@@ -3,6 +3,7 @@ import { errorMessage } from './helpers'
 import { isPermissionError } from './send-mode'
 
 export const NEAR_BOTTOM_THRESHOLD_PX = 56
+export const MAX_HISTORY_CATCH_UP_ATTEMPTS = 4
 
 export type ListPageStepResult = {
   readonly page: Page
@@ -38,6 +39,10 @@ export type HistoryErrorResult = {
 export function isStaleOrGapError(err: unknown): boolean {
   const code = errorMessage(err).trim().toLowerCase()
   return code === 'stale' || code === 'gap'
+}
+
+export function isCatchingUpError(err: unknown): boolean {
+  return errorMessage(err).trim() === 'catchingUp'
 }
 
 export function applyListPageStep(
@@ -130,12 +135,24 @@ export async function readHistoryStep(
   current: () => boolean,
   read: (position: { before: string } | { after: string } | { anchor: string }) => Promise<Page>
 ): Promise<HistoryPageStepResult> {
-  try {
-    const page = await read(older ? { before: cursor } : { after: cursor })
-    const result = applyHistoryPageStep(pages, page, older, cursor, maxPages)
-    if (result.ok) return result
-  } catch (err) {
-    if (!isStaleOrGapError(err)) throw err
+  const position = older ? { before: cursor } : { after: cursor }
+  for (let attempt = 0; attempt < MAX_HISTORY_CATCH_UP_ATTEMPTS; attempt += 1) {
+    if (!current()) {
+      return { ok: false, error: 'gap' }
+    }
+    try {
+      const page = await read(position)
+      const result = applyHistoryPageStep(pages, page, older, cursor, maxPages)
+      if (result.ok) return result
+      break
+    } catch (err) {
+      if (isCatchingUpError(err)) {
+        if (attempt + 1 < MAX_HISTORY_CATCH_UP_ATTEMPTS) continue
+        throw err
+      }
+      if (!isStaleOrGapError(err)) throw err
+      break
+    }
   }
   if (!current() || !anchor || !pages.some((p) => p.items.some((row) => row.id === anchor))) {
     return { ok: false, error: 'gap' }

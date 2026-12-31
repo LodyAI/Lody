@@ -24,6 +24,8 @@ export interface Copy {
   statusRunning: string
   statusIdle: string
   statusError: string
+  projectFilterLabel: string
+  projectAll: string
   noProject: string
   untitledSession: string
   noSessions: string
@@ -50,6 +52,7 @@ export interface Copy {
   roleUser: string
   roleAssistant: string
   roleSystem: string
+  copyCode: string
   copyMessageId: string
   copiedMessageId: string
   copyMessageIdFailed: string
@@ -95,6 +98,7 @@ export interface Copy {
   creatingSession: string
   createFailed: string
   choicesLoadFailed: string
+  openInNewWindow: string
   now: string
   minutesAgo: (n: number) => string
   hoursAgo: (n: number) => string
@@ -119,6 +123,8 @@ const EN: Copy = {
   statusRunning: 'Running',
   statusIdle: 'Idle',
   statusError: 'Error',
+  projectFilterLabel: 'Filter by project',
+  projectAll: 'All projects',
   noProject: 'General',
   untitledSession: 'Untitled session',
   noSessions: 'No sessions yet',
@@ -145,6 +151,7 @@ const EN: Copy = {
   roleUser: 'You',
   roleAssistant: 'Assistant',
   roleSystem: 'System',
+  copyCode: 'Copy code',
   copyMessageId: 'Copy ID',
   copiedMessageId: 'Copied',
   copyMessageIdFailed: 'Copy failed',
@@ -190,6 +197,7 @@ const EN: Copy = {
   creatingSession: 'Creating…',
   createFailed: 'Could not create session.',
   choicesLoadFailed: 'Could not load options.',
+  openInNewWindow: 'Open in new window',
   now: 'now',
   minutesAgo: (n) => `${n}m`,
   hoursAgo: (n) => `${n}h`,
@@ -214,6 +222,8 @@ const ZH: Copy = {
   statusRunning: '运行中',
   statusIdle: '空闲',
   statusError: '错误',
+  projectFilterLabel: '按项目筛选',
+  projectAll: '全部项目',
   noProject: '未关联项目',
   untitledSession: '未命名会话',
   noSessions: '暂无会话',
@@ -240,6 +250,7 @@ const ZH: Copy = {
   roleUser: '你',
   roleAssistant: '助手',
   roleSystem: '系统',
+  copyCode: '复制代码',
   copyMessageId: '复制 ID',
   copiedMessageId: '已复制',
   copyMessageIdFailed: '复制失败',
@@ -285,6 +296,7 @@ const ZH: Copy = {
   creatingSession: '创建中…',
   createFailed: '创建对话失败。',
   choicesLoadFailed: '加载选项失败。',
+  openInNewWindow: '在新窗口打开',
   now: '刚刚',
   minutesAgo: (n) => `${n}分钟`,
   hoursAgo: (n) => `${n}小时`,

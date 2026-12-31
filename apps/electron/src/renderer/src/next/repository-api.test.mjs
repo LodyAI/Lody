@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  MAX_REPO_CURSOR_STACK,
   buildCommitPayload,
   canStageItem,
   canUnstageItem,
+  isRepoAuthLossError,
+  isRepoStaleError,
   isValidRepoBranchName,
+  pushRepoCursor,
   repositoryApi,
   validateRepoOpaqueId
 } from './repository-api.ts'
@@ -126,4 +130,23 @@ void test('validateRepoOpaqueId rejects empty, oversized, and control-character 
     throw new Error('must not call')
   })
   assert.throws(() => api.projectWorktrees('bad\x00id'), /invalidRequest/)
+})
+
+void test('pushRepoCursor caps cursor history and error classifiers separate auth loss from CAS stale', () => {
+  let stack = []
+  for (let i = 0; i < MAX_REPO_CURSOR_STACK + 10; i += 1) {
+    stack = pushRepoCursor(stack, i === 0 ? undefined : `c${i}`)
+  }
+  assert.equal(stack.length, MAX_REPO_CURSOR_STACK)
+  assert.equal(stack[0], 'c10')
+  assert.equal(stack[stack.length - 1], `c${MAX_REPO_CURSOR_STACK + 9}`)
+
+  assert.equal(isRepoAuthLossError(new Error('unauthorized')), true)
+  assert.equal(isRepoAuthLossError(new Error('closed')), true)
+  assert.equal(isRepoAuthLossError(new Error('revoked')), true)
+  assert.equal(isRepoAuthLossError(new Error('stale')), false)
+  assert.equal(isRepoAuthLossError(new Error('busy')), false)
+
+  assert.equal(isRepoStaleError(new Error('stale')), true)
+  assert.equal(isRepoStaleError(new Error('unauthorized')), false)
 })

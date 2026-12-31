@@ -1763,6 +1763,7 @@ mod mobile_next {
             active_turn_id: None,
             is_pinned: true,
             unread: false,
+            failed_user_msg_id: None,
         });
         for at in [
             wire::Position::Before("older".into()),
@@ -2039,5 +2040,99 @@ mod mobile_next {
             client.finish(stop.id, correct).unwrap(),
             MobileNextCompletion::StopApplied
         );
+    }
+
+    #[test]
+    fn badge_queries_are_rejected_and_unexposed_details_do_not_leak() {
+        let client = MobileNextClient::new(SCOPE, CAPS);
+        let badge_query = wire::Query::Badge {
+            workspace_id: wire::WorkspaceId("lw_test".into()),
+        };
+        let badge_watch = frame(&wire::Watch {
+            query: badge_query.clone(),
+            window: wire::Window::tail(1, 1_024),
+            push: Some(wire::Push {
+                frames: 1,
+                bytes: 1_024,
+                replace: true,
+            }),
+        });
+        let badge_read = frame(&wire::PageRequest {
+            query: badge_query,
+            window: wire::Window::tail(1, 1_024),
+        });
+        assert_eq!(
+            client.watch(badge_watch.clone()),
+            Err(MobileNextError::Unsupported)
+        );
+        assert_eq!(
+            client.read(badge_read.clone()),
+            Err(MobileNextError::Unsupported)
+        );
+
+        // Rejected badge requests must not consume request IDs or watch slots.
+        let valid = client.watch(frame(&watch())).unwrap();
+        assert_eq!(valid.id, 1);
+
+        let mut rows = page();
+        rows.items[0].detail = Some(wire::RowDetail::Badge {
+            unread: 7,
+            waiting: 3,
+        });
+        rows.items[1].detail = Some(wire::RowDetail::Session {
+            machine_id: "machine".into(),
+            project_id: None,
+            project_name: None,
+            updated_at: 2,
+            created_at: 1,
+            status: "failed".into(),
+            archived: false,
+            active_turn_id: None,
+            is_pinned: false,
+            unread: true,
+            failed_user_msg_id: Some("err-secret".into()),
+        });
+        let delivered = through_ffi(
+            client
+                .receive(valid.id, reply(valid.id, SCOPE, rows, true))
+                .unwrap(),
+        );
+        assert_eq!(
+            delivered.items[0].detail,
+            Some(MobileNextDetail::Unavailable)
+        );
+        assert_eq!(
+            delivered.items[1].detail,
+            Some(MobileNextDetail::Session {
+                machine_id: "machine".into(),
+                project_id: None,
+                project_name: None,
+                updated_at: 2,
+                created_at: 1,
+                status: "failed".into(),
+                archived: false,
+                active_turn_id: None,
+                is_pinned: false,
+                unread: true,
+            })
+        );
+
+        assert_eq!(
+            client.notice(revoke(SCOPE)).unwrap(),
+            MobileNextNotice::Invalidated
+        );
+        assert_eq!(
+            client.watch(badge_watch.clone()),
+            Err(MobileNextError::Closed)
+        );
+        assert_eq!(
+            client.read(badge_read.clone()),
+            Err(MobileNextError::Closed)
+        );
+
+        let released = MobileNextClient::new(SCOPE + 1, CAPS);
+        released.release();
+        assert_eq!(released.watch(badge_watch), Err(MobileNextError::Closed));
+        assert_eq!(released.read(badge_read), Err(MobileNextError::Closed));
     }
 }

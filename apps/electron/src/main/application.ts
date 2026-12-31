@@ -409,7 +409,9 @@ export function startApplication(
       productName: PRODUCT_NAME,
       openOrFocusMainWindow: () => openOrFocusMainWindow({ icon })
     })
-    const windowBadgeService = new WindowBadgeService()
+    const windowBadgeService = new WindowBadgeService({
+      dedupeSingleWorkspace: nextBuild && !nextCloudBuild
+    })
     const publicBrowserService = new PublicBrowserService()
     const browserCookieImportService = new BrowserCookieImportService()
     bindWindowBadgeToBrowserWindows(windowBadgeService)

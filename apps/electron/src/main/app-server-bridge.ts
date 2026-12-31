@@ -65,8 +65,15 @@ const nextCloudBuild =
   typeof __LODY_NEXT_CLOUD_BUILD__ !== 'undefined' && __LODY_NEXT_CLOUD_BUILD__ === true
 
 // The Rust directory and its window-bound readers own scope and session checks.
-const NEXT_CLOUD_NO_WORKSPACE_OPS = new Set<string>(['list', 'close', 'historyClose'])
+const NEXT_CLOUD_NO_WORKSPACE_OPS = new Set<string>([
+  'list',
+  'close',
+  'historyClose',
+  'accountProfile'
+])
 const NEXT_CLOUD_REQUIRED_WORKSPACE_OPS = new Set<string>([
+  'accountEntitlement',
+  'accountUsage',
   'reconnect',
   'open',
   'sessions',

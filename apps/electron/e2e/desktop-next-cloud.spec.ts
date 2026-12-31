@@ -1,3 +1,4 @@
+import { verifyNextCloudAccount } from './next-cloud-account'
 import { verifyNextCloudEncrypted, verifyNextCloudPairing } from './next-cloud-encrypted'
 import { verifyNextCloudLogin } from './next-cloud-login'
 import { appendFile, readFile } from 'node:fs/promises'
@@ -411,6 +412,11 @@ test('desktop next cloud: T2 seeded session history paging and live ownership re
   try {
     const seed = await seedNextCloudHistory(ctx)
     next = await signInAndOpenNextSessions(ctx)
+    await verifyNextCloudAccount(next.page, {
+      workspaceId: ctx.readyInfo.workspaceId,
+      email: ctx.readyInfo.testAccount.email,
+      consoleLines: next.consoleLines
+    })
     await verifyNextCloudHistory(next.page, seed)
     const sent = await verifyNextCloudSend(next.page, ctx, seed)
     const stopped = await verifyNextCloudStop(next.page, ctx, sent)

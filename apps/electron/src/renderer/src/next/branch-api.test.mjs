@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { branchApi, buildForkPayload, isCanonicalUuidV4 } from './branch-api.ts'
+import {
+  branchApi,
+  buildCreateTabPayload,
+  buildForkPayload,
+  isCanonicalUuidV4,
+  validateTabTitle
+} from './branch-api.ts'
 
 const TARGET = 'a1111111-b222-4c33-8d44-e5555555555f'
 
@@ -150,4 +156,118 @@ void test('branchApi setParent supports detach null and rejects mismatched reply
 
   const bad = branchApi(async () => ({ sessionId: 'other', parentConversationId: null }))
   await assert.rejects(() => bad.setParent('s-1', 'p-1'), /unconfirmed/)
+})
+
+void test('branchApi createTab and setTabClosed enforce strict IDs, titles, and replies', async () => {
+  assert.equal(validateTabTitle('  Plan A  '), 'Plan A')
+  assert.throws(() => validateTabTitle('   '), /invalidRequest/)
+  assert.throws(() => validateTabTitle('bad\ntitle'), /invalidRequest/)
+  assert.throws(() => validateTabTitle('a'.repeat(257)), /invalidRequest/)
+
+  assert.deepEqual(
+    buildCreateTabPayload({ parentSessionId: 'root-1', sessionId: TARGET, title: '  Tab 1 ' }),
+    { op: 'createTab', parentSessionId: 'root-1', sessionId: TARGET, title: 'Tab 1' }
+  )
+  assert.throws(
+    () => buildCreateTabPayload({ parentSessionId: 'root-1', sessionId: 'root-1', title: 'X' }),
+    /invalidRequest/
+  )
+  assert.throws(
+    () => buildCreateTabPayload({ parentSessionId: 'ps1_bad', sessionId: TARGET, title: 'X' }),
+    /unauthorized/
+  )
+  assert.throws(
+    () =>
+      buildCreateTabPayload({
+        parentSessionId: 'root-1',
+        sessionId: TARGET.toUpperCase(),
+        title: 'X'
+      }),
+    /invalidRequest/
+  )
+
+  const seen = []
+  const api = branchApi(async (data) => {
+    seen.push(data)
+    if (data.op === 'createTab') {
+      return {
+        sessionId: data.sessionId,
+        parentSessionId: 'root-normalized',
+        title: data.title,
+        isTabClosed: false,
+        created: true
+      }
+    }
+    if (data.op === 'setTabClosed') {
+      return {
+        sessionId: data.sessionId,
+        parentSessionId: 'root-normalized',
+        isTabClosed: data.closed
+      }
+    }
+    throw new Error('unexpected')
+  })
+
+  assert.deepEqual(
+    await api.createTab({ parentSessionId: 'child-1', sessionId: TARGET, title: 'Tab 1' }),
+    {
+      sessionId: TARGET,
+      parentSessionId: 'root-normalized',
+      title: 'Tab 1',
+      isTabClosed: false,
+      created: true
+    }
+  )
+  assert.deepEqual(await api.setTabClosed(TARGET, true), {
+    sessionId: TARGET,
+    parentSessionId: 'root-normalized',
+    isTabClosed: true
+  })
+  assert.deepEqual(await api.setTabClosed(TARGET, false), {
+    sessionId: TARGET,
+    parentSessionId: 'root-normalized',
+    isTabClosed: false
+  })
+  assert.equal(seen.length, 3)
+
+  await assert.rejects(() => api.setTabClosed('ps1_bad', true), /unauthorized/)
+  const bad = branchApi(async () => ({
+    sessionId: TARGET,
+    parentSessionId: 'root-1',
+    isTabClosed: false
+  }))
+  await assert.rejects(() => bad.setTabClosed(TARGET, true), /unconfirmed/)
+  const badCreate = branchApi(async () => ({
+    sessionId: 'other',
+    parentSessionId: 'root-1',
+    title: 'Tab 1',
+    isTabClosed: false,
+    created: true
+  }))
+  await assert.rejects(
+    () => badCreate.createTab({ parentSessionId: 'root-1', sessionId: TARGET, title: 'Tab 1' }),
+    /unconfirmed/
+  )
+})
+
+void test('tab receipts reject self-parent, renamed and unexpectedly closed targets', async () => {
+  for (const patch of [
+    { parentSessionId: TARGET },
+    { parentSessionId: 'ps1_private' },
+    { title: 'other' },
+    { isTabClosed: true }
+  ]) {
+    const api = branchApi(async () => ({
+      sessionId: TARGET,
+      parentSessionId: 'root',
+      title: 'child',
+      isTabClosed: false,
+      created: true,
+      ...patch
+    }))
+    await assert.rejects(
+      () => api.createTab({ parentSessionId: 'root', sessionId: TARGET, title: 'child' }),
+      /unconfirmed/
+    )
+  }
 })

@@ -39,6 +39,8 @@ struct MockRoostState {
     empty_nonterminal_events: bool,
     /// One-shot flag simulating a peer committing the same CAS changes first (returns `committed=false`).
     simulate_peer_cas_win: bool,
+    /// Persistent flag rejecting every CAS write without modifying state (simulates contention exhaustion).
+    always_reject_cas: bool,
     /// Optional simulated frame-budget cap for `RoostQuery::Events`.
     max_events_limit: Option<usize>,
     /// Optional simulated frame-budget cap for `RoostQuery::IndexScan`.
@@ -64,6 +66,7 @@ impl MockRoostState {
             tamper_event_cursor_gap: false,
             empty_nonterminal_events: false,
             simulate_peer_cas_win: false,
+            always_reject_cas: false,
             max_events_limit: None,
             max_scan_limit: None,
             on_sync_rooms: None,
@@ -121,6 +124,7 @@ fn spawn_mock_roost_server(
                         }
                         let peer_win = std::mem::take(&mut st.simulate_peer_cas_win);
                         let matched = !peer_win
+                            && !st.always_reject_cas
                             && expected.iter().all(|e| {
                                 let k = STANDARD.decode(&e.key_b64).unwrap_or_default();
                                 let exp_v = e
@@ -1932,5 +1936,543 @@ async fn advance_next_index_propagates_errors_rejects_cursor_gap_and_handles_sam
         (meta.event_cursor, meta.generation, meta.rebuilding),
         (4, seeded.generation, false)
     );
+    srv.abort();
+}
+
+#[tokio::test]
+async fn advance_index_step_respects_budget_and_completes_across_explicit_retries() {
+    let owner = "a".repeat(64);
+    let state = Arc::new(Mutex::new(MockRoostState::new()));
+    {
+        let mut st = state.lock();
+        for i in 1..=250_u32 {
+            st.push_turn(user_turn(
+                &hex_tid(i),
+                &owner,
+                &format!("u-{i}"),
+                "handled",
+                &format!("m-{i}"),
+            ));
+        }
+    }
+    let (client, srv) = spawn_mock_roost_server(Arc::clone(&state));
+    let ws = WorkspaceId("ws-next-step".to_string());
+    let sid = SessionId("s-next-step".to_string());
+    let ns = client.namespace(&ws.0, NamespaceConfig::default());
+    let roost = ns.roost(crate::rooms::session_roost_id(&ws, &sid));
+    let meta_key = (MC_IDX_META_TABLE.to_string(), MC_IDX_META_KEY.to_vec());
+    let read_meta = || -> McIndexMeta {
+        decode_index_json(
+            state.lock().index_tables.get(&meta_key).expect("meta"),
+            MC_IDX_META_TABLE,
+        )
+        .expect("meta json")
+    };
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+
+    assert_eq!(
+        advance_index_step_for_mode(&roost, 250, false, 100, true, &cancel)
+            .await
+            .expect("step 1"),
+        StepOutcome::Progressed {
+            cursor: 100,
+            reset: false
+        }
+    );
+    assert_eq!(read_meta().event_cursor, 100);
+    assert!(!read_meta().rebuilding);
+
+    assert_eq!(
+        advance_index_step_for_mode(&roost, 250, false, 100, false, &cancel)
+            .await
+            .expect("step 2"),
+        StepOutcome::Progressed {
+            cursor: 200,
+            reset: false
+        }
+    );
+    assert_eq!(read_meta().event_cursor, 200);
+    assert!(!read_meta().rebuilding);
+
+    assert_eq!(
+        advance_index_step_for_mode(&roost, 250, false, 100, false, &cancel)
+            .await
+            .expect("step 3"),
+        StepOutcome::Ready
+    );
+    assert_eq!(read_meta().event_cursor, 250);
+    assert!(!read_meta().rebuilding);
+
+    let expected: Vec<String> = (1..=250_u32).map(|i| format!("u-{i}")).collect();
+    assert_eq!(visible_user_turns(&ns, &ws, &sid).await, expected);
+    srv.abort();
+}
+
+#[tokio::test]
+async fn advance_index_step_large_history_over_512_completes_and_honors_cancel() {
+    const TOTAL: u32 = 1_200;
+    let owner = "a".repeat(64);
+    let state = Arc::new(Mutex::new(MockRoostState::new()));
+    {
+        let mut st = state.lock();
+        for i in 1..=TOTAL {
+            st.push_turn(user_turn(
+                &hex_tid(i),
+                &owner,
+                &format!("u-{i}"),
+                "handled",
+                &format!("m-{i}"),
+            ));
+        }
+    }
+    let (client, srv) = spawn_mock_roost_server(Arc::clone(&state));
+    let ws = WorkspaceId("ws-next-step-large".to_string());
+    let sid = SessionId("s-next-step-large".to_string());
+    let ns = client.namespace(&ws.0, NamespaceConfig::default());
+    let roost = ns.roost(crate::rooms::session_roost_id(&ws, &sid));
+    let meta_key = (MC_IDX_META_TABLE.to_string(), MC_IDX_META_KEY.to_vec());
+    let read_meta = || -> McIndexMeta {
+        decode_index_json(
+            state.lock().index_tables.get(&meta_key).expect("meta"),
+            MC_IDX_META_TABLE,
+        )
+        .expect("meta json")
+    };
+    let cancel = tokio_util::sync::CancellationToken::new();
+
+    // First bounded segment of NEXT_CATCH_UP_MAX_EVENTS (512) advances durably without finishing.
+    assert_eq!(
+        advance_index_step_for_mode(
+            &roost,
+            u64::from(TOTAL),
+            false,
+            NEXT_CATCH_UP_MAX_EVENTS,
+            true,
+            &cancel
+        )
+        .await
+        .expect("segment 1"),
+        StepOutcome::Progressed {
+            cursor: 512,
+            reset: false
+        }
+    );
+    assert_eq!(read_meta().event_cursor, 512);
+    assert!(!read_meta().rebuilding);
+
+    // Cancelling stops subsequent catch-up immediately without advancing the cursor.
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    assert!(
+        advance_index_step_for_mode(
+            &roost,
+            u64::from(TOTAL),
+            false,
+            NEXT_CATCH_UP_MAX_EVENTS,
+            false,
+            &cancelled
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(read_meta().event_cursor, 512);
+
+    // Remaining segments complete within 2 more steps (512 -> 1024 -> 1200) and match all turns.
+    assert_eq!(
+        advance_index_step_for_mode(
+            &roost,
+            u64::from(TOTAL),
+            false,
+            NEXT_CATCH_UP_MAX_EVENTS,
+            false,
+            &cancel
+        )
+        .await
+        .expect("segment 2"),
+        StepOutcome::Progressed {
+            cursor: 1_024,
+            reset: false
+        }
+    );
+    assert_eq!(read_meta().event_cursor, 1_024);
+    assert_eq!(
+        advance_index_step_for_mode(
+            &roost,
+            u64::from(TOTAL),
+            false,
+            NEXT_CATCH_UP_MAX_EVENTS,
+            false,
+            &cancel
+        )
+        .await
+        .expect("segment 3"),
+        StepOutcome::Ready
+    );
+    assert_eq!(read_meta().event_cursor, u64::from(TOTAL));
+    assert!(!read_meta().rebuilding);
+
+    let expected: Vec<String> = (1..=TOTAL).map(|i| format!("u-{i}")).collect();
+    assert_eq!(visible_user_turns(&ns, &ws, &sid).await, expected);
+    srv.abort();
+}
+
+#[tokio::test]
+async fn advance_index_step_rejects_repeated_resets_cas_exhaustion_and_stale_ahead_meta() {
+    let owner = "a".repeat(64);
+    let state = Arc::new(Mutex::new(MockRoostState::new()));
+    {
+        let mut st = state.lock();
+        for i in 1..=200_u32 {
+            st.push_turn(user_turn(
+                &hex_tid(i),
+                &owner,
+                &format!("u-{i}"),
+                "handled",
+                &format!("m-{i}"),
+            ));
+        }
+    }
+    let (client, srv) = spawn_mock_roost_server(Arc::clone(&state));
+    let ws = WorkspaceId("ws-next-step-guards".to_string());
+    let sid = SessionId("s-next-step-guards".to_string());
+    let ns = client.namespace(&ws.0, NamespaceConfig::default());
+    let roost = ns.roost(crate::rooms::session_roost_id(&ws, &sid));
+    let meta_key = (MC_IDX_META_TABLE.to_string(), MC_IDX_META_KEY.to_vec());
+    let cancel = tokio_util::sync::CancellationToken::new();
+
+    // 1. A `rebuilding: true` fence is rejected without wiping when `allow_reset = false`.
+    let fenced_bytes = encode_json_bytes(&McIndexMeta {
+        version: MC_IDX_VERSION,
+        encrypted: false,
+        event_cursor: 50,
+        rebuilding: true,
+        generation: 42,
+    })
+    .expect("fenced bytes");
+    state
+        .lock()
+        .index_tables
+        .insert(meta_key.clone(), fenced_bytes.clone());
+    let err = advance_index_step_for_mode(&roost, 200, false, 100, false, &cancel)
+        .await
+        .expect_err("disallow reset");
+    assert!(matches!(
+        err,
+        RoostReadError::Port(ref e) if e.kind == PortErrorKind::Conflict && e.message == "cloud_roost_index_reset_exhausted"
+    ));
+    assert_eq!(
+        state.lock().index_tables.get(&meta_key),
+        Some(&fenced_bytes)
+    );
+
+    // 2. With `allow_reset = true`, it resets once and marks `reset: true`.
+    assert_eq!(
+        advance_index_step_for_mode(&roost, 200, false, 100, true, &cancel)
+            .await
+            .expect("single reset"),
+        StepOutcome::Progressed {
+            cursor: 100,
+            reset: true
+        }
+    );
+
+    // 3. Persistent CAS contention returns Conflict error (never Progressed).
+    state.lock().always_reject_cas = true;
+    let err = advance_index_step_for_mode(&roost, 200, false, 100, false, &cancel)
+        .await
+        .expect_err("cas exhausted");
+    assert!(matches!(
+        err,
+        RoostReadError::Port(ref e) if e.kind == PortErrorKind::Conflict && e.message == "cloud_roost_index_cas_exhausted"
+    ));
+    state.lock().always_reject_cas = false;
+
+    // 4. Meta already ahead of `target` without reset permission returns Conflict (not Progressed).
+    let ahead_bytes = encode_json_bytes(&McIndexMeta {
+        version: MC_IDX_VERSION,
+        encrypted: false,
+        event_cursor: 200,
+        rebuilding: false,
+        generation: 99,
+    })
+    .expect("ahead bytes");
+    state
+        .lock()
+        .index_tables
+        .insert(meta_key.clone(), ahead_bytes.clone());
+    let err = advance_index_step_for_mode(&roost, 150, false, 100, false, &cancel)
+        .await
+        .expect_err("ahead meta");
+    assert!(matches!(
+        err,
+        RoostReadError::Port(ref e) if e.kind == PortErrorKind::Conflict && e.message == "cloud_roost_changed"
+    ));
+    assert_eq!(state.lock().index_tables.get(&meta_key), Some(&ahead_bytes));
+    srv.abort();
+}
+
+#[tokio::test]
+async fn advance_index_step_fails_fast_on_oversized_single_event_without_fence_or_reset_race() {
+    const SUPERSEDE_COUNT: u32 = 600;
+    let owner = "c".repeat(64);
+    let state = Arc::new(Mutex::new(MockRoostState::new()));
+    let meta_key = (MC_IDX_META_TABLE.to_string(), MC_IDX_META_KEY.to_vec());
+    let (target_after_base, mega_cursor) = {
+        let mut st = state.lock();
+        st.push_turn(user_turn(&hex_tid(1), &owner, "u-1", "handled", "m-1"));
+        let base_cursor = st.max_cursor();
+        let targets: Vec<String> = (100..100 + SUPERSEDE_COUNT).map(hex_tid).collect();
+        st.push_turn(json!({
+            "turn_id": hex_tid(2),
+            "owner": owner,
+            "parents": [],
+            "next_seq": 1,
+            "sealed": true,
+            "body_verified": true,
+            "hash_verified": true,
+            "content": {
+                "lodyHistory": {
+                    "version": "1",
+                    "kind": "supersession",
+                    "businessId": "sup-step-mega",
+                    "segmentId": "supersession"
+                },
+                "content": {
+                    "version": "1",
+                    "supersedes": targets
+                }
+            }
+        }));
+        (base_cursor, st.max_cursor())
+    };
+    let (client, srv) = spawn_mock_roost_server(Arc::clone(&state));
+    let ws = WorkspaceId("ws-next-step-atomic".to_string());
+    let sid = SessionId("s-next-step-atomic".to_string());
+    let ns = client.namespace(&ws.0, NamespaceConfig::default());
+    let roost = ns.roost(crate::rooms::session_roost_id(&ws, &sid));
+    let cancel = tokio_util::sync::CancellationToken::new();
+
+    // Commit the first valid ordinary turn (cursor = 1).
+    assert_eq!(
+        advance_index_step_for_mode(&roost, target_after_base, false, 100, true, &cancel)
+            .await
+            .expect("base turn"),
+        StepOutcome::Ready
+    );
+    let saved_meta = state
+        .lock()
+        .index_tables
+        .get(&meta_key)
+        .cloned()
+        .expect("saved meta");
+    assert_eq!(
+        read_valid_index_cursor(&roost, false)
+            .await
+            .expect("index cursor"),
+        Some(1)
+    );
+
+    // Stepping into the >500-key single supersession event fails fast without
+    // writing a `rebuilding: true` fence or overwriting the valid cursor=1 index.
+    let err = advance_index_step_for_mode(&roost, mega_cursor, false, 100, true, &cancel)
+        .await
+        .expect_err("oversized single event must fail fast");
+    assert!(matches!(
+        err,
+        RoostReadError::Port(ref e)
+            if e.kind == PortErrorKind::CapabilityUnavailable
+                && e.message == "cloud_roost_index_atomic_limit"
+    ));
+    assert_eq!(state.lock().index_tables.get(&meta_key), Some(&saved_meta));
+    assert_eq!(
+        read_valid_index_cursor(&roost, false)
+            .await
+            .expect("index cursor"),
+        Some(1)
+    );
+
+    // A CAS race during reset must NOT burn `did_cursor_reset` and falsely fail
+    // with `cloud_roost_index_reset_exhausted` when retrying against a peer fence.
+    let fenced_bytes = encode_json_bytes(&McIndexMeta {
+        version: MC_IDX_VERSION,
+        encrypted: false,
+        event_cursor: 1,
+        rebuilding: true,
+        generation: 77,
+    })
+    .expect("fenced bytes");
+    {
+        let mut st = state.lock();
+        st.index_tables.insert(meta_key.clone(), fenced_bytes);
+        st.on_before_cas = Some(Box::new(move |tables| {
+            let peer_fence = encode_json_bytes(&McIndexMeta {
+                version: MC_IDX_VERSION,
+                encrypted: false,
+                event_cursor: 1,
+                rebuilding: true,
+                generation: 88,
+            })
+            .expect("peer fence");
+            tables.insert(
+                (MC_IDX_META_TABLE.to_string(), MC_IDX_META_KEY.to_vec()),
+                peer_fence,
+            );
+        }));
+    }
+    assert_eq!(
+        read_valid_index_cursor(&roost, false)
+            .await
+            .expect("index cursor"),
+        None
+    );
+    assert_eq!(
+        advance_index_step_for_mode(&roost, target_after_base, false, 100, true, &cancel)
+            .await
+            .expect("reset retries after losing CAS race"),
+        StepOutcome::Ready
+    );
+    assert_eq!(
+        read_valid_index_cursor(&roost, false)
+            .await
+            .expect("index cursor"),
+        Some(1)
+    );
+    srv.abort();
+}
+
+#[tokio::test]
+async fn advance_index_step_recovers_safely_after_mid_chunk_fence_interruption() {
+    const SUPERSEDE_COUNT: u32 = 600;
+    let owner = "d".repeat(64);
+    let t_sup = hex_tid(12);
+    let t_keep = hex_tid(11);
+    let t_del = hex_tid(10);
+    let state = Arc::new(Mutex::new(MockRoostState::new()));
+    let meta_key = (MC_IDX_META_TABLE.to_string(), MC_IDX_META_KEY.to_vec());
+    let total_cursor = {
+        let mut st = state.lock();
+        let mut targets: Vec<String> = vec![t_del.clone()];
+        targets.extend((100..99 + SUPERSEDE_COUNT).map(hex_tid));
+        // Place the >500-key supersession at cursor 1 so chunk 0 lays the
+        // `rebuilding: true` fence on CAS #1 and chunk 1 fails on CAS #2.
+        st.push_turn(json!({
+            "turn_id": t_sup,
+            "owner": owner,
+            "parents": [{ "id": t_del, "hash": "f".repeat(64) }],
+            "next_seq": 1,
+            "sealed": true,
+            "body_verified": true,
+            "hash_verified": true,
+            "content": {
+                "lodyHistory": {
+                    "version": "1",
+                    "kind": "supersession",
+                    "businessId": "sup-chunk-recover",
+                    "segmentId": "supersession"
+                },
+                "content": {
+                    "version": "1",
+                    "supersedes": targets
+                }
+            }
+        }));
+        st.push_turn(user_turn(&t_keep, &owner, "u-keep", "handled", "m-keep"));
+        st.push_turn(user_turn(&t_del, &owner, "u-del", "handled", "m-del"));
+        st.fail_cas_on = Some(2);
+        st.max_cursor()
+    };
+    let (client, srv) = spawn_mock_roost_server(Arc::clone(&state));
+    let ws = WorkspaceId("ws-next-chunk-recover".to_string());
+    let sid = SessionId("s-next-chunk-recover".to_string());
+    let ns = client.namespace(&ws.0, NamespaceConfig::default());
+    let roost = ns.roost(crate::rooms::session_roost_id(&ws, &sid));
+    let cancel = tokio_util::sync::CancellationToken::new();
+
+    // 1. Mid-chunk failure leaves a durable `rebuilding: true` fence.
+    assert!(
+        ensure_client_roost_index_caught_up(&roost, false)
+            .await
+            .is_err()
+    );
+    let fence_bytes = state
+        .lock()
+        .index_tables
+        .get(&meta_key)
+        .cloned()
+        .expect("fence meta");
+    let fence_meta: McIndexMeta =
+        decode_index_json(&fence_bytes, MC_IDX_META_TABLE).expect("fence json");
+    assert!(fence_meta.rebuilding);
+    assert_eq!(state.lock().cas_writes, 1);
+    assert_eq!(
+        read_valid_index_cursor(&roost, false)
+            .await
+            .expect("index cursor"),
+        None
+    );
+
+    // 2. Tail read and `allow_reset = false` step must not wipe or alter the fence.
+    assert!(
+        !advance_next_index_for_mode(&roost, total_cursor, false)
+            .await
+            .expect("tail skips fenced index")
+    );
+    assert_eq!(state.lock().index_tables.get(&meta_key), Some(&fence_bytes));
+    let err = advance_index_step_for_mode(
+        &roost,
+        total_cursor,
+        false,
+        NEXT_CATCH_UP_MAX_EVENTS,
+        false,
+        &cancel,
+    )
+    .await
+    .expect_err("step without reset permission refuses fenced index");
+    assert!(matches!(
+        err,
+        RoostReadError::Port(ref e)
+            if e.kind == PortErrorKind::Conflict && e.message == "cloud_roost_index_reset_exhausted"
+    ));
+    assert_eq!(state.lock().index_tables.get(&meta_key), Some(&fence_bytes));
+
+    // 3. `allow_reset = true` clears the fence once, then fails fast on the
+    // oversized event without leaving a broken `rebuilding: true` fence behind.
+    let err = advance_index_step_for_mode(
+        &roost,
+        total_cursor,
+        false,
+        NEXT_CATCH_UP_MAX_EVENTS,
+        true,
+        &cancel,
+    )
+    .await
+    .expect_err("oversized event still fails fast after fence reset");
+    assert!(matches!(
+        err,
+        RoostReadError::Port(ref e)
+            if e.kind == PortErrorKind::CapabilityUnavailable
+                && e.message == "cloud_roost_index_atomic_limit"
+    ));
+    let reset_meta: McIndexMeta = decode_index_json(
+        state
+            .lock()
+            .index_tables
+            .get(&meta_key)
+            .expect("reset meta"),
+        MC_IDX_META_TABLE,
+    )
+    .expect("reset json");
+    assert_eq!((reset_meta.event_cursor, reset_meta.rebuilding), (0, false));
+
+    // 4. Explicit full catch-up recovers cleanly and preserves out-of-order supersession.
+    let final_meta = ensure_client_roost_index_caught_up(&roost, false)
+        .await
+        .expect("full recovery succeeds");
+    assert_eq!(
+        (final_meta.event_cursor, final_meta.rebuilding),
+        (total_cursor, false)
+    );
+    assert_eq!(visible_user_turns(&ns, &ws, &sid).await, vec!["u-keep"]);
     srv.abort();
 }

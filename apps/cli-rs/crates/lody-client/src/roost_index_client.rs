@@ -29,6 +29,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
 
 use crate::error::map_client_err;
 use crate::rooms::json_from_wire_value;
@@ -55,6 +56,9 @@ const MC_IDX_VERSION: u32 = 2;
 const EVENTS_PAGE_LIMIT: usize = 128;
 const MAX_CAS_KEYS: usize = 500;
 const MAX_CAS_RETRIES: usize = 8;
+const STEP_MAX_ATTEMPTS: usize = 16;
+/// Bounded event budget per explicit catch-up step for Cloud non-tail paging.
+pub(crate) const NEXT_CATCH_UP_MAX_EVENTS: usize = 512;
 const SCAN_PAGE_LIMIT: usize = 500;
 const NEXT_INDEX_MAX_EVENTS: u64 = 64;
 
@@ -1341,6 +1345,70 @@ async fn build_index_batch_changes(
     Ok(Some(data_changes))
 }
 
+#[derive(Clone, Copy)]
+enum UpdateMode {
+    /// Full catch-up for existing local callers (`ensure_client_roost_index_caught_up`).
+    Full,
+    /// Single small atomic probe for tail opens (`advance_next_index_for_mode`).
+    Tail(u64),
+    /// Budgeted, yielding catch-up step for Cloud non-tail paging.
+    Step {
+        target: u64,
+        max_events: usize,
+        allow_reset: bool,
+    },
+}
+
+/// Outcome of a single bounded `Step` catch-up attempt. Distinguishes durable
+/// forward progress from zero-progress contention or exhaustion so callers
+/// never blindly retry stalled steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StepOutcome {
+    Ready,
+    Progressed { cursor: u64, reset: bool },
+}
+
+enum UpdateOutcome {
+    Done(McIndexMeta),
+    Progressed { cursor: u64, reset: bool },
+    Stopped,
+}
+
+impl UpdateMode {
+    const fn is_tail(self) -> bool {
+        matches!(self, Self::Tail(_))
+    }
+
+    const fn is_step(self) -> bool {
+        matches!(self, Self::Step { .. })
+    }
+}
+
+fn step_budget_stop(
+    committed_events: u64,
+    cursor: u64,
+    reset: bool,
+) -> Result<UpdateOutcome, RoostReadError> {
+    if committed_events > 0 {
+        Ok(UpdateOutcome::Progressed { cursor, reset })
+    } else {
+        Err(RoostReadError::Port(PortError::new(
+            PortErrorKind::Conflict,
+            "cloud_roost_index_budget_exhausted",
+        )))
+    }
+}
+
+fn check_step_cancelled(cancel: Option<&CancellationToken>) -> Result<(), RoostReadError> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(RoostReadError::Port(PortError::new(
+            PortErrorKind::Conflict,
+            "cloud_roost_cancelled",
+        )));
+    }
+    Ok(())
+}
+
 /// Advances the 6 derived tables (`lody_mc_meta_v1`, `lody_mc_biz_v1`, `lody_mc_turn_v1`,
 /// `lody_mc_st_v1`, `lody_mc_perm_v1`, `lody_mc_reply_v1`) to the current local Roost event
 /// cursor (`REQ-E2EE-19..20`).
@@ -1357,12 +1425,15 @@ pub(crate) async fn ensure_client_roost_index_caught_up(
     roost: &RoostHandle,
     encrypted: bool,
 ) -> Result<McIndexMeta, RoostReadError> {
-    update_index(roost, encrypted, None).await?.ok_or_else(|| {
-        RoostReadError::Port(PortError::new(
-            PortErrorKind::Conflict,
-            "client roost index CAS retry budget exhausted",
-        ))
-    })
+    match update_index(roost, encrypted, UpdateMode::Full, None).await? {
+        UpdateOutcome::Done(meta) => Ok(meta),
+        UpdateOutcome::Progressed { .. } | UpdateOutcome::Stopped => {
+            Err(RoostReadError::Port(PortError::new(
+                PortErrorKind::Conflict,
+                "client roost index CAS retry budget exhausted",
+            )))
+        }
+    }
 }
 
 /// With a verified local stream head, a tail read may advance an existing
@@ -1382,9 +1453,45 @@ pub(crate) async fn advance_next_index_for_mode(
     target: u64,
     encrypted: bool,
 ) -> Result<bool, RoostReadError> {
-    Ok(update_index(roost, encrypted, Some(target))
-        .await?
-        .is_some())
+    Ok(matches!(
+        update_index(roost, encrypted, UpdateMode::Tail(target), None).await?,
+        UpdateOutcome::Done(_)
+    ))
+}
+
+/// Advances the derived Roost index by at most `max_events` contiguous events,
+/// yielding between committed pages and stopping promptly when `cancel` fires.
+/// Allows at most one derived-table reset when `allow_reset` is true and
+/// returns an error (never `Progressed`) on zero-progress conflicts or exhaustion.
+pub(crate) async fn advance_index_step_for_mode(
+    roost: &RoostHandle,
+    target: u64,
+    encrypted: bool,
+    max_events: usize,
+    allow_reset: bool,
+    cancel: &CancellationToken,
+) -> Result<StepOutcome, RoostReadError> {
+    match update_index(
+        roost,
+        encrypted,
+        UpdateMode::Step {
+            target,
+            max_events: max_events.max(1),
+            allow_reset,
+        },
+        Some(cancel),
+    )
+    .await?
+    {
+        UpdateOutcome::Done(_) => Ok(StepOutcome::Ready),
+        UpdateOutcome::Progressed { cursor, reset } => {
+            Ok(StepOutcome::Progressed { cursor, reset })
+        }
+        UpdateOutcome::Stopped => Err(RoostReadError::Port(PortError::new(
+            PortErrorKind::Conflict,
+            "cloud_roost_index_cas_exhausted",
+        ))),
+    }
 }
 
 pub(crate) async fn read_index_header(
@@ -1399,24 +1506,62 @@ pub(crate) async fn read_index_header(
     )
 }
 
+/// Returns the durable committed `event_cursor` when a valid, non-fenced
+/// index header matching `encrypted` is present.
+pub(crate) async fn read_valid_index_cursor(
+    roost: &RoostHandle,
+    encrypted: bool,
+) -> Result<Option<u64>, RoostReadError> {
+    Ok(read_index_header(roost)
+        .await?
+        .as_deref()
+        .and_then(|raw| parse_valid_meta(raw, encrypted))
+        .map(|meta| meta.event_cursor))
+}
+
 async fn update_index(
     roost: &RoostHandle,
     encrypted: bool,
-    tail: Option<u64>,
-) -> Result<Option<McIndexMeta>, RoostReadError> {
+    mode: UpdateMode,
+    cancel: Option<&CancellationToken>,
+) -> Result<UpdateOutcome, RoostReadError> {
     let mut did_cursor_reset = false;
+    let mut step_attempts: usize = 0;
+    let mut committed_events: u64 = 0;
+    let mut step_budget = match mode {
+        UpdateMode::Step { max_events, .. } => max_events.max(1),
+        UpdateMode::Full | UpdateMode::Tail(_) => usize::MAX,
+    };
     'cas_retry: for _attempt in 0..MAX_CAS_RETRIES {
+        check_step_cancelled(cancel)?;
         let raw = read_index_header(roost).await?;
         let valid = raw.as_deref().and_then(|v| parse_valid_meta(v, encrypted));
         let (mut meta, mut expected_meta_bytes) = match (valid, raw) {
             (Some(parsed), bytes) => (parsed, bytes),
-            (None, _) if tail.is_some() => return Ok(None),
+            (None, _) if mode.is_tail() => return Ok(UpdateOutcome::Stopped),
             (None, Some(bytes)) => {
+                if let UpdateMode::Step { allow_reset, .. } = mode
+                    && (!allow_reset || did_cursor_reset)
+                {
+                    return Err(RoostReadError::Port(PortError::new(
+                        PortErrorKind::Conflict,
+                        "cloud_roost_index_reset_exhausted",
+                    )));
+                }
                 let Some((clean_meta, clean_bytes)) =
                     reset_derived_tables_and_cursor(roost, encrypted, Some(bytes)).await?
                 else {
+                    if mode.is_step() {
+                        step_attempts = step_attempts.saturating_add(1);
+                        if step_attempts >= STEP_MAX_ATTEMPTS {
+                            return step_budget_stop(committed_events, 0, did_cursor_reset);
+                        }
+                    }
                     continue 'cas_retry;
                 };
+                if mode.is_step() {
+                    did_cursor_reset = true;
+                }
                 (clean_meta, Some(clean_bytes))
             }
             (None, None) => (
@@ -1430,15 +1575,68 @@ async fn update_index(
                 None,
             ),
         };
-        let mut page_limit = match tail {
-            None => EVENTS_PAGE_LIMIT,
-            Some(target) => match target.checked_sub(meta.event_cursor) {
-                Some(0) => return Ok(Some(meta)),
+        let mut page_limit = match mode {
+            UpdateMode::Full => EVENTS_PAGE_LIMIT,
+            UpdateMode::Tail(target) => match target.checked_sub(meta.event_cursor) {
+                Some(0) => return Ok(UpdateOutcome::Done(meta)),
                 Some(lag) if lag <= NEXT_INDEX_MAX_EVENTS => lag as usize,
-                _ => return Ok(None),
+                _ => return Ok(UpdateOutcome::Stopped),
+            },
+            UpdateMode::Step {
+                target,
+                allow_reset,
+                ..
+            } => match target.checked_sub(meta.event_cursor) {
+                Some(0) => return Ok(UpdateOutcome::Done(meta)),
+                Some(lag) => {
+                    if step_budget == 0 {
+                        return step_budget_stop(
+                            committed_events,
+                            meta.event_cursor,
+                            did_cursor_reset,
+                        );
+                    }
+                    let capped = usize::try_from(lag).unwrap_or(usize::MAX);
+                    EVENTS_PAGE_LIMIT.min(step_budget).min(capped)
+                }
+                None => {
+                    if allow_reset
+                        && !did_cursor_reset
+                        && read_roost_event_cursor(roost).await? < meta.event_cursor
+                    {
+                        let Some((clean_meta, clean_bytes)) =
+                            reset_derived_tables_and_cursor(roost, encrypted, expected_meta_bytes)
+                                .await?
+                        else {
+                            step_attempts = step_attempts.saturating_add(1);
+                            if step_attempts >= STEP_MAX_ATTEMPTS {
+                                return step_budget_stop(
+                                    committed_events,
+                                    meta.event_cursor,
+                                    did_cursor_reset,
+                                );
+                            }
+                            continue 'cas_retry;
+                        };
+                        did_cursor_reset = true;
+                        meta = clean_meta;
+                        expected_meta_bytes = Some(clean_bytes);
+                        let capped = usize::try_from(target).unwrap_or(usize::MAX);
+                        if capped == 0 {
+                            return Ok(UpdateOutcome::Done(meta));
+                        }
+                        EVENTS_PAGE_LIMIT.min(step_budget).min(capped)
+                    } else {
+                        return Err(RoostReadError::Port(PortError::new(
+                            PortErrorKind::Conflict,
+                            "cloud_roost_changed",
+                        )));
+                    }
+                }
             },
         };
         loop {
+            check_step_cancelled(cancel)?;
             let ev_res = roost
                 .read(
                     RoostQuery::Events {
@@ -1459,17 +1657,21 @@ async fn update_index(
                     return Err(RoostReadError::ReceiveHalted);
                 }
                 Err(ClientError::Rpc(RepoError::InvalidPatch(_))) => {
-                    if tail.is_some() {
-                        return Ok(None);
+                    if mode.is_tail() {
+                        return Ok(UpdateOutcome::Stopped);
                     }
                     // Distinguish cursor-ahead-of-stream (`meta.event_cursor > stream_cursor`)
                     // from frame-budget overflow (`Events` returns `InvalidPatch` for both!):
                     // reset derived tables ONLY when the cursor is genuinely ahead (capped to 1
-                    // reset per call); otherwise halve `page_limit` so large pages never spin.
-                    if meta.event_cursor > 0 && !did_cursor_reset {
+                    // reset per call, and forbidden in `Step` when `allow_reset` is false);
+                    // otherwise halve `page_limit` so large pages never spin.
+                    let step_allows_reset = match mode {
+                        UpdateMode::Step { allow_reset, .. } => allow_reset,
+                        UpdateMode::Full | UpdateMode::Tail(_) => true,
+                    };
+                    if meta.event_cursor > 0 && !did_cursor_reset && step_allows_reset {
                         let stream_cursor = read_roost_event_cursor(roost).await?;
                         if meta.event_cursor > stream_cursor {
-                            did_cursor_reset = true;
                             let Some((clean_meta, clean_bytes)) = reset_derived_tables_and_cursor(
                                 roost,
                                 encrypted,
@@ -1477,15 +1679,41 @@ async fn update_index(
                             )
                             .await?
                             else {
+                                if mode.is_step() {
+                                    step_attempts = step_attempts.saturating_add(1);
+                                    if step_attempts >= STEP_MAX_ATTEMPTS {
+                                        return step_budget_stop(
+                                            committed_events,
+                                            meta.event_cursor,
+                                            did_cursor_reset,
+                                        );
+                                    }
+                                }
                                 continue 'cas_retry;
                             };
+                            did_cursor_reset = true;
                             meta = clean_meta;
                             expected_meta_bytes = Some(clean_bytes);
-                            page_limit = EVENTS_PAGE_LIMIT;
+                            page_limit = match mode {
+                                UpdateMode::Step { target, .. } => EVENTS_PAGE_LIMIT
+                                    .min(step_budget)
+                                    .min(usize::try_from(target).unwrap_or(usize::MAX)),
+                                UpdateMode::Full | UpdateMode::Tail(_) => EVENTS_PAGE_LIMIT,
+                            };
                             continue;
                         }
                     }
                     if page_limit > 1 {
+                        if mode.is_step() {
+                            step_attempts = step_attempts.saturating_add(1);
+                            if step_attempts >= STEP_MAX_ATTEMPTS {
+                                return step_budget_stop(
+                                    committed_events,
+                                    meta.event_cursor,
+                                    did_cursor_reset,
+                                );
+                            }
+                        }
                         page_limit = (page_limit / 2).max(1);
                         continue;
                     }
@@ -1517,9 +1745,10 @@ async fn update_index(
                 })
                 && cursor == next_cursor
                 && (!events.is_empty() || !has_more);
-            if let Some(target) = tail {
+            let event_count = events.len();
+            if let UpdateMode::Tail(target) = mode {
                 if !contiguous || has_more || next_cursor != target {
-                    return Ok(None);
+                    return Ok(UpdateOutcome::Stopped);
                 }
             } else if !contiguous {
                 return Err(RoostReadError::Port(PortError::new(
@@ -1527,20 +1756,45 @@ async fn update_index(
                     "roost events did not cover the requested interval",
                 )));
             } else if events.is_empty() {
-                return Ok(Some(meta));
+                return match mode {
+                    UpdateMode::Step { target, .. } if meta.event_cursor == target => {
+                        Ok(UpdateOutcome::Done(meta))
+                    }
+                    UpdateMode::Step { .. } => Err(RoostReadError::Port(PortError::new(
+                        PortErrorKind::Conflict,
+                        "cloud_roost_changed",
+                    ))),
+                    UpdateMode::Full | UpdateMode::Tail(_) => Ok(UpdateOutcome::Done(meta)),
+                };
             }
             let Some(mut data_changes) =
-                build_index_batch_changes(roost, encrypted, events, tail.is_some()).await?
+                build_index_batch_changes(roost, encrypted, events, mode.is_tail()).await?
             else {
-                return Ok(None);
+                if mode.is_step() {
+                    return Err(RoostReadError::Port(PortError::new(
+                        PortErrorKind::Conflict,
+                        "cloud_roost_index_incomplete",
+                    )));
+                }
+                return Ok(UpdateOutcome::Stopped);
             };
-            if tail.is_some() && data_changes.len() >= MAX_CAS_KEYS {
-                return Ok(None);
+            if mode.is_tail() && data_changes.len() >= MAX_CAS_KEYS {
+                return Ok(UpdateOutcome::Stopped);
             }
 
             // Prefer fitting an entire Events page into a single `<= 500` atomic CAS batch.
-            if data_changes.len().saturating_add(1) > MAX_CAS_KEYS && events.len() > 1 {
-                page_limit = (events.len() / 2).max(1);
+            if data_changes.len().saturating_add(1) > MAX_CAS_KEYS && event_count > 1 {
+                if mode.is_step() {
+                    step_attempts = step_attempts.saturating_add(1);
+                    if step_attempts >= STEP_MAX_ATTEMPTS {
+                        return step_budget_stop(
+                            committed_events,
+                            meta.event_cursor,
+                            did_cursor_reset,
+                        );
+                    }
+                }
+                page_limit = (event_count / 2).max(1);
                 continue;
             }
 
@@ -1559,31 +1813,52 @@ async fn update_index(
             )];
 
             if data_changes.len().saturating_add(1) <= MAX_CAS_KEYS {
+                check_step_cancelled(cancel)?;
                 data_changes.push(index_entry(
                     MC_IDX_META_TABLE,
                     MC_IDX_META_KEY,
                     Some(&new_meta_bytes),
                 ));
                 if !cas_index(roost, expected, data_changes).await? {
-                    if tail.is_some() {
+                    if mode.is_tail() {
                         // A sibling window may have committed the same event
                         // page. Only accept that exact generation and cursor.
                         return Ok(read_index_header(roost)
                             .await?
                             .filter(|v| v == &new_meta_bytes)
-                            .map(|_| candidate_meta));
+                            .map_or(UpdateOutcome::Stopped, |_| {
+                                UpdateOutcome::Done(candidate_meta)
+                            }));
+                    }
+                    if mode.is_step() {
+                        step_attempts = step_attempts.saturating_add(1);
+                        if step_attempts >= STEP_MAX_ATTEMPTS {
+                            return step_budget_stop(
+                                committed_events,
+                                meta.event_cursor,
+                                did_cursor_reset,
+                            );
+                        }
                     }
                     continue 'cas_retry;
                 }
-                if let Some(target) = tail {
+                if let UpdateMode::Tail(target) = mode {
                     lody_telemetry::tracing::debug!(
-                        events = events.len(),
+                        events = event_count,
                         from = meta.event_cursor,
                         to = target,
                         "Next history index advanced"
                     );
-                    return Ok(Some(candidate_meta));
+                    return Ok(UpdateOutcome::Done(candidate_meta));
                 }
+            } else if mode.is_step() {
+                // A single event exceeding `MAX_CAS_KEYS` cannot commit atomically.
+                // Fail fast without laying a `rebuilding: true` fence or destroying
+                // the existing valid index across repeated page retries.
+                return Err(RoostReadError::Port(PortError::new(
+                    PortErrorKind::CapabilityUnavailable,
+                    "cloud_roost_index_atomic_limit",
+                )));
             } else {
                 // The first chunk and its fence commit together. Until the final
                 // chunk publishes the new cursor, readers decline the index and
@@ -1617,15 +1892,46 @@ async fn update_index(
 
             meta = candidate_meta;
             expected_meta_bytes = Some(new_meta_bytes);
-            if page_limit < EVENTS_PAGE_LIMIT {
+            committed_events = committed_events.saturating_add(event_count as u64);
+            if let UpdateMode::Step { target, .. } = mode {
+                if next_cursor == target {
+                    return Ok(UpdateOutcome::Done(meta));
+                }
+                if next_cursor > target {
+                    return Err(RoostReadError::Port(PortError::new(
+                        PortErrorKind::Conflict,
+                        "cloud_roost_changed",
+                    )));
+                }
+                step_budget = step_budget.saturating_sub(event_count);
+                if step_budget == 0 {
+                    return Ok(UpdateOutcome::Progressed {
+                        cursor: next_cursor,
+                        reset: did_cursor_reset,
+                    });
+                }
+                tokio::task::yield_now().await;
+                check_step_cancelled(cancel)?;
+                let remaining = usize::try_from(target - next_cursor).unwrap_or(usize::MAX);
+                page_limit = EVENTS_PAGE_LIMIT.min(step_budget).min(remaining);
+            } else if page_limit < EVENTS_PAGE_LIMIT {
                 page_limit = EVENTS_PAGE_LIMIT;
             }
             if !has_more {
-                return Ok(Some(meta));
+                return match mode {
+                    UpdateMode::Step { target, .. } if next_cursor == target => {
+                        Ok(UpdateOutcome::Done(meta))
+                    }
+                    UpdateMode::Step { .. } => Err(RoostReadError::Port(PortError::new(
+                        PortErrorKind::Conflict,
+                        "cloud_roost_changed",
+                    ))),
+                    UpdateMode::Full | UpdateMode::Tail(_) => Ok(UpdateOutcome::Done(meta)),
+                };
             }
         }
     }
-    Ok(None)
+    Ok(UpdateOutcome::Stopped)
 }
 
 /// Resolves the authoritative primary `turn_id` for each requested `business_id` using the

@@ -1,3 +1,7 @@
+.nx-session-row-wrap {
+  position: relative;
+}
+
 .nx-action-row {
   position: relative;
 }
@@ -19,9 +23,9 @@
   color: var(--nx-label-2);
 }
 
-.nx-session-more {
+.nx-session-more,
+.nx-session-open-window {
   position: absolute;
-  inset-inline-end: 6px;
   top: 5px;
   display: grid;
   place-items: center;
@@ -35,20 +39,38 @@
   opacity: 0;
 }
 
+.nx-session-more {
+  inset-inline-end: 6px;
+}
+
+.nx-session-open-window {
+  inset-inline-end: 34px;
+}
+
+.nx-session-row-wrap:is(:hover, :focus-within) .nx-session-item,
 .nx-action-row:is(:hover, :focus-within) .nx-session-item {
   padding-inline-end: 38px;
 }
 
+.nx-session-row-wrap:has(.nx-session-open-window:enabled):is(:hover, :focus-within)
+  .nx-session-item {
+  padding-inline-end: 64px;
+}
+
+.nx-session-row-wrap:is(:hover, :focus-within) .nx-session-time,
 .nx-action-row:is(:hover, :focus-within) .nx-session-time {
   display: none;
 }
 
-.nx-action-row:is(:hover, :focus-within) .nx-session-more:enabled {
+.nx-session-row-wrap:is(:hover, :focus-within) .nx-session-more:enabled,
+.nx-action-row:is(:hover, :focus-within) .nx-session-more:enabled,
+.nx-session-row-wrap:is(:hover, :focus-within) .nx-session-open-window:enabled {
   opacity: 1;
 }
 
 .nx-session-more:hover,
 .nx-session-more[aria-expanded='true'],
+.nx-session-open-window:enabled:hover,
 .nx-action-menu button:enabled:is(:hover, :focus-visible) {
   color: var(--nx-label);
   background: var(--nx-selected);

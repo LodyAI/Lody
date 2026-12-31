@@ -213,6 +213,53 @@ pub(crate) fn session_edit_and_resend(
     params: Value,
 ) -> PortResult<Value> {
     runtime.ensure_connected_member_plaintext_workspace(principal, workspace_id)?;
+    run_edit(runtime, principal, workspace_id, params, None)
+}
+
+/// The desktop caller never supplies serialized attachment references or the
+/// stored turn through RPC. The authenticated native host reads both itself.
+struct LocalEdit<'a> {
+    runtime: &'a DaemonRuntime,
+    caller: &'a VerifiedPrincipal,
+    machine: &'a lody_ports::MachineId,
+    observed: &'a Value,
+}
+
+impl DaemonRuntime {
+    /// Replace a verified local Roost turn. The source snapshot is checked
+    /// again under the same Session lock as the mutation. Legacy control RPCs
+    /// cannot opt into this path or supply a claimed "original" in JSON.
+    pub fn edit_local_roost(
+        &self,
+        caller: &VerifiedPrincipal,
+        machine: &lody_ports::MachineId,
+        ws: &WorkspaceId,
+        observed: &Value,
+        params: Value,
+    ) -> PortResult<Value> {
+        self.authorize_local_roost(caller, machine, ws)?;
+        run_edit(
+            self,
+            caller,
+            ws,
+            params,
+            Some(LocalEdit {
+                runtime: self,
+                caller,
+                machine,
+                observed,
+            }),
+        )
+    }
+}
+
+fn run_edit(
+    runtime: &DaemonRuntime,
+    principal: &VerifiedPrincipal,
+    workspace_id: &WorkspaceId,
+    params: Value,
+    local: Option<LocalEdit<'_>>,
+) -> PortResult<Value> {
     let params: EditParams = parse(principal, params, "session/edit-and-resend")?;
     let named = params.user_id.as_deref();
     require_own_name(principal, named)?;
@@ -220,7 +267,16 @@ pub(crate) fn session_edit_and_resend(
     let trust = runtime.e2ee_gateway.trust_port();
     let outcome = runtime.block_on_sync("tokio runtime unavailable", async {
         Ok(match &runtime.loro_runner {
-            Some(runner) => edit_and_resend(runner, trust.as_ref(), workspace_id, &params).await,
+            Some(runner) => {
+                edit_and_resend(
+                    runner,
+                    trust.as_ref(),
+                    workspace_id,
+                    &params,
+                    local.as_ref(),
+                )
+                .await
+            }
             None => Err(refusal("INTERNAL_ERROR", "Session storage is unavailable.")),
         })
     })?;
@@ -230,8 +286,10 @@ pub(crate) fn session_edit_and_resend(
         "replacementUserTurnId": params.replacement_user_turn_id,
         "success": outcome.is_ok(),
     });
-    if let Err((code, message)) = outcome {
-        response["error"] = json!({ "code": code, "message": message });
+    match outcome {
+        Ok(true) if local.is_some() => response["deduplicated"] = json!(true),
+        Ok(_) => {}
+        Err((code, message)) => response["error"] = json!({ "code": code, "message": message }),
     }
     Ok(response)
 }
@@ -241,7 +299,8 @@ async fn edit_and_resend(
     trust: &dyn crate::E2eeWorkspaceTrustPort,
     workspace_id: &WorkspaceId,
     params: &EditParams,
-) -> Result<(), Refusal> {
+    local: Option<&LocalEdit<'_>>,
+) -> Result<bool, Refusal> {
     let session_id = params.session_id.as_str();
     let expected = params.expected_user_turn_id.as_str();
     let replacement = params.replacement_user_turn_id.as_str();
@@ -277,18 +336,79 @@ async fn edit_and_resend(
         ));
     }
     let is_roost = meta.history_backend.as_deref() == Some("roost");
+    if let Some(local) = local {
+        let owner = meta.owner_user_id.as_deref();
+        if !is_roost
+            || owner != Some(&params.requested_by_user_id)
+            || text(local.observed, "userId") != owner
+            || text(local.observed, "role") != Some("user")
+            || text(local.observed, "id") != Some(expected)
+            || !matches!(local.caller, VerifiedPrincipal::LocalHost { account_id: Some(id), .. } if Some(id.0.as_str()) == owner)
+        {
+            return Err(refusal(
+                "MACHINE_ACCESS_DENIED",
+                "The original turn is not available.",
+            ));
+        }
+        let with_media = params
+            .input_config
+            .get("inputBlocks")
+            .and_then(Value::as_array)
+            .is_some_and(|blocks| {
+                blocks
+                    .iter()
+                    .any(|block| text(block, "type") != Some("text"))
+            });
+        local
+            .runtime
+            .local_roost_input_config(
+                local.caller,
+                local.machine,
+                workspace_id,
+                &lody_ports::SessionId(session_id.to_owned()),
+                with_media,
+            )
+            .map_err(|_| {
+                refusal(
+                    "MACHINE_ACCESS_DENIED",
+                    "The original session is not available.",
+                )
+            })?;
+    }
     let history = data_plane
         .read_history_entries(workspace_id, session_id, is_roost)
         .map_err(internal)?;
-    let last_user = history
+    let last_entry = history
         .iter()
         .rev()
-        .find(|entry| text(entry, "role") == Some("user"))
-        .and_then(|entry| text(entry, "id"));
+        .find(|entry| text(entry, "role") == Some("user"));
+    let last_user = last_entry.and_then(|entry| text(entry, "id"));
     // The reply to an accepted request was lost: the turn is already there.
     if last_user == Some(replacement) {
+        if local.is_some() {
+            // A concurrent window may already have won the lock. Replays
+            // never reschedule work. The host also verifies dispatch metadata.
+            if last_entry.is_none_or(|entry| !replacement_matches(entry, params)) {
+                return Err(refusal(
+                    "STALE_USER_TURN",
+                    "The replacement has different content.",
+                ));
+            }
+            return Ok(true);
+        }
         runner.schedule_session_drain(workspace_id.clone(), session_id.to_string());
-        return Ok(());
+        return Ok(true);
+    }
+    if let Some(local) = local
+        && (last_entry.is_none_or(|entry| !same_edit_source(local.observed, entry))
+            || history
+                .iter()
+                .any(|entry| text(entry, "id") == Some(replacement)))
+    {
+        return Err(refusal(
+            "STALE_USER_TURN",
+            "The original message has changed.",
+        ));
     }
     if last_user != Some(expected) {
         return Err(refusal(
@@ -321,6 +441,11 @@ async fn edit_and_resend(
         ));
     }
 
+    if local.is_some() {
+        // Only the edited text block may differ. Do not admit an attachment
+        // from another turn, even when both turns belong to the same user.
+        verify_local_blocks(&tail.input_config, &params.input_config)?;
+    }
     let mut input_config = tail.input_config;
     input_config.extend(params.input_config.clone());
     input_config.remove("resume");
@@ -390,6 +515,7 @@ async fn edit_and_resend(
                 turn_id: replacement.to_string(),
                 user_id: params.requested_by_user_id.clone(),
                 text: prompt,
+                items: local.and_then(|_| input_config_val.get("inputBlocks")?.as_array().cloned()),
                 input_config: input_config_val,
                 timestamp: params.timestamp.clone(),
                 e2ee_intent,
@@ -399,6 +525,61 @@ async fn edit_and_resend(
         .await
         .map_err(|detail| ("HISTORY_WRITE_FAILED", detail))?;
     runner.schedule_session_drain(workspace_id.clone(), session_id.to_string());
+    Ok(false)
+}
+
+fn same_edit_source(observed: &Value, stored: &Value) -> bool {
+    [
+        "id",
+        "role",
+        "userId",
+        "author",
+        "derivedFrom",
+        "inputConfig",
+        "items",
+        "text",
+    ]
+    .into_iter()
+    .all(|field| observed.get(field) == stored.get(field))
+}
+
+fn replacement_matches(entry: &Value, params: &EditParams) -> bool {
+    text(entry, "userId") == Some(params.requested_by_user_id.as_str())
+        && entry
+            .get("inputConfig")
+            .and_then(Value::as_object)
+            .is_some_and(|config| {
+                config.get("prompt") == params.input_config.get("prompt")
+                    && config.get("inputBlocks") == params.input_config.get("inputBlocks")
+            })
+}
+
+fn verify_local_blocks(
+    original: &Map<String, Value>,
+    edited: &Map<String, Value>,
+) -> Result<(), Refusal> {
+    fn media(config: &Map<String, Value>) -> &[Value] {
+        let blocks = config
+            .get("inputBlocks")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if blocks.first().and_then(|item| text(item, "type")) == Some("text") {
+            &blocks[1..]
+        } else {
+            blocks
+        }
+    }
+    if !edited
+        .keys()
+        .all(|key| matches!(key.as_str(), "prompt" | "inputBlocks"))
+        || media(original) != media(edited)
+    {
+        return Err(refusal(
+            "USER_TURN_NOT_EDITABLE",
+            "The original media must be preserved.",
+        ));
+    }
     Ok(())
 }
 
@@ -490,4 +671,50 @@ fn editable_tail(history: &[Value], expected: &str) -> Option<EditableTail> {
         previous_user_turn_id,
         input_config,
     })
+}
+
+#[cfg(test)]
+mod local_edit_tests {
+    use super::*;
+
+    #[test]
+    fn replay_and_edit_cannot_substitute_another_turns_media() {
+        let original = json!({
+            "id": "u1", "role": "user", "userId": "local:owner",
+            "inputConfig": { "prompt": "old", "inputBlocks": [
+                { "type": "text", "text": "old" },
+                { "type": "image", "localImageId": "first" }
+            ]}
+        });
+        let cfg = original["inputConfig"].as_object().unwrap();
+        let mut params = EditParams {
+            session_id: "s".into(),
+            expected_user_turn_id: "u1".into(),
+            replacement_user_turn_id: "u2".into(),
+            requested_by_user_id: "local:owner".into(),
+            timestamp: "2026-12-31T00:00:00Z".into(),
+            input_config: cfg.clone(),
+            user_id: None,
+        };
+        params.input_config.insert("prompt".into(), json!("new"));
+        params.input_config.get_mut("inputBlocks").unwrap()[0]["text"] = json!("new");
+        let accepted = json!({
+            "id": "u2", "role": "user", "userId": "local:owner",
+            "inputConfig": params.input_config,
+        });
+        verify_local_blocks(cfg, &params.input_config).unwrap();
+        assert!(replacement_matches(&accepted, &params));
+        let mut stale = original.clone();
+        stale["inputConfig"]["inputBlocks"][1]["localImageId"] = json!("second");
+        assert!(!same_edit_source(&original, &stale));
+        params.input_config.get_mut("inputBlocks").unwrap()[1]["localImageId"] = json!("second");
+        assert!(verify_local_blocks(cfg, &params.input_config).is_err());
+        assert!(!replacement_matches(&accepted, &params));
+        params.input_config.remove("inputBlocks");
+        assert!(verify_local_blocks(cfg, &params.input_config).is_err());
+        params
+            .input_config
+            .insert("localAttachments".into(), json!(["injected"]));
+        assert!(verify_local_blocks(&Map::new(), &params.input_config).is_err());
+    }
 }

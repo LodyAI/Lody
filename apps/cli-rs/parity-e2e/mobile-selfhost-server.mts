@@ -1776,12 +1776,61 @@ export async function startMobileSelfhostServer(
         }
 
         if (path === 'billing:getWorkspaceBillingEntitlement') {
+          const caller = req ? resolveAuthorizedUser(req) : null;
+          if (!caller) return null;
+          const ws = String(input.workspaceId ?? '');
+          const org = organizations.get(ws);
+          if (!org?.members.some((m) => m.userId === caller.id)) return null;
           return {
+            workspaceId: ws,
             planTier: 'plus',
             effectivePlanTier: 'plus',
             entitlementSource: 'stripe',
             promotionalEntitlementEndsAt: null,
             checkoutPending: false,
+          };
+        }
+
+        if (path === 'usage:getWorkspaceUsageSummary') {
+          const caller = req ? resolveAuthorizedUser(req) : null;
+          if (!caller) throw new Error('unauthorized');
+          const ws = String(input.workspaceId ?? '');
+          const org = organizations.get(ws);
+          if (!org || !org.members.some((m) => m.userId === caller.id)) {
+            throw new Error('unauthorized');
+          }
+          const range = String(input.range ?? 'month');
+          if (!['day', 'week', 'month', 'total'].includes(range)) {
+            throw new Error('invalid_request');
+          }
+          return {
+            workspaceId: ws,
+            range,
+            totals: {
+              tokens: 150,
+              costUSD: 0.25,
+              modelUsage: {
+                'gpt-5': { inputTokens: 100, outputTokens: 50, costUSD: 0.25 },
+              },
+            },
+            byUser: [
+              {
+                userId: caller.id,
+                tokens: 50,
+                costUSD: 0.1,
+                modelUsage: {
+                  'gpt-5': { inputTokens: 30, outputTokens: 20, costUSD: 0.1 },
+                },
+              },
+              {
+                userId: 'other-member-k6-sentinel',
+                tokens: 100,
+                costUSD: 0.15,
+                modelUsage: {
+                  'gpt-5': { inputTokens: 70, outputTokens: 30, costUSD: 0.15 },
+                },
+              },
+            ],
           };
         }
 

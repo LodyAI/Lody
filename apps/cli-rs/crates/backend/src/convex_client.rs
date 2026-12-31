@@ -644,6 +644,53 @@ impl HostOrganizations {
         serde_json::from_slice(&bytes).map_err(|_| unavailable())
     }
 
+    /// Reads the authenticated Better Auth session profile without following
+    /// redirects so the host session bearer can never leave the issuer origin.
+    pub async fn session(&self, session: &str, max_bytes: usize) -> PortResult<Value> {
+        if session.trim().is_empty() || crate::convex_auth::is_three_segment_jwt(session) {
+            return Err(PortError::auth_revoked("expected a host session"));
+        }
+        let unavailable = || PortError::retryable("profile session unavailable", None);
+        let mut response = self
+            .http
+            .get(self.issuer.get_session_url())
+            .bearer_auth(session)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send()
+            .await
+            .map_err(|_| unavailable())?;
+        if response.status() == StatusCode::UNAUTHORIZED {
+            return Err(PortError::auth_revoked("profile session expired"));
+        }
+        if !response.status().is_success() {
+            return Err(unavailable());
+        }
+        if response
+            .content_length()
+            .is_some_and(|len| len > max_bytes as u64)
+        {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "profile session too large",
+            ));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
+            if bytes.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "profile session too large",
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let value: Value = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
+        if value.is_null() {
+            return Err(PortError::auth_revoked("profile session expired"));
+        }
+        Ok(value)
+    }
+
     /// Use the same non-redirecting issuer and verify the session principal
     /// before asking for the selected organization's role.
     pub async fn role(

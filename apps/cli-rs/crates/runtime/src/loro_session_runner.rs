@@ -77,6 +77,7 @@ mod cancel;
 mod github_cred;
 mod pending_evidence;
 mod room_sync;
+pub(crate) use room_sync::StopInstanceOutcome;
 mod roost_steer;
 mod rpc_turns;
 mod settlement;

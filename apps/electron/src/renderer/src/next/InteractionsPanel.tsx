@@ -1,9 +1,12 @@
-import { useEffect, useRef, useState } from 'react'
-import { detectLocale } from './i18n'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import { detectLocale, type Locale } from './i18n'
 import {
   interactionKey,
   isAllowOptionKind,
+  nextExpiryDelayMs,
+  pruneExpiredInteractions,
   reconcileSelection,
+  type InteractionApi,
   type InteractionItem
 } from './interaction-api'
 import {
@@ -15,9 +18,9 @@ import {
 } from './WorkspaceTools'
 import './interactions.css'
 
-type Draft = { key: string; option: string; notes: string }
+export type InteractionDraft = { key: string; option: string; notes: string }
 
-const labels = {
+export const interactionLabels = {
   en: {
     loading: 'Loading…',
     empty: 'No pending requests.',
@@ -26,6 +29,7 @@ const labels = {
     sending: 'Sending…',
     notes: 'Notes (optional)',
     accepted: 'Decision sent.',
+    expired: 'Approval expired. Refresh to check for new requests.',
     expires: 'Expires',
     turn: 'Turn',
     tool: 'Tool',
@@ -45,6 +49,7 @@ const labels = {
     sending: '提交中…',
     notes: '备注（可选）',
     accepted: '已提交决定。',
+    expired: '审批已过期，请刷新确认是否仍有待处理请求。',
     expires: '截止',
     turn: '轮次',
     tool: '工具',
@@ -56,25 +61,50 @@ const labels = {
   }
 }
 
-export function InteractionsPanel({ client, sessionId, onClose, onChange }: PanelProps) {
-  const t = labels[detectLocale()]
+export interface UseInteractionsOptions {
+  interaction: InteractionApi | null
+  sessionId: string | null
+  enabled: boolean
+  locale?: Locale
+  autoExpandSingle?: boolean
+  onChange?: (() => void) | undefined
+}
+
+export function useInteractions({
+  interaction,
+  sessionId,
+  enabled,
+  locale,
+  autoExpandSingle = false,
+  onChange
+}: UseInteractionsOptions) {
+  const t = interactionLabels[locale ?? detectLocale()]
   const generation = useToolGeneration()
   const inFlightRef = useRef(false)
+  const onChangeRef = useRef(onChange)
+  onChangeRef.current = onChange
   const [items, setItems] = useState<InteractionItem[]>()
-  const [draft, setDraft] = useState<Draft | null>(null)
-  const [busy, setBusy] = useState<'list' | 'reply' | null>('list')
+  const [draft, setDraft] = useState<InteractionDraft | null>(null)
+  const draftRef = useRef<InteractionDraft | null>(null)
+  draftRef.current = draft
+  const [busy, setBusy] = useState<'list' | 'reply' | null>(null)
   const [notice, setNotice] = useState<ToolNotice>(null)
-  const { interaction } = client
 
-  async function refresh() {
-    if (!sessionId) return
+  const refresh = useCallback(async () => {
+    if (!enabled || !interaction || !sessionId) return
     const id = ++generation.current
     setBusy('list')
     try {
       const response = await interaction.list(sessionId)
       if (generation.current !== id) return
       setItems(response.items)
-      setDraft((prev) => (prev && reconcileSelection(response.items, prev.key) ? prev : null))
+      setDraft((prev) => {
+        if (prev && reconcileSelection(response.items, prev.key)) return prev
+        if (autoExpandSingle && response.items.length === 1) {
+          return { key: interactionKey(response.items[0]), option: '', notes: '' }
+        }
+        return null
+      })
     } catch (error) {
       if (generation.current !== id) return
       setItems(undefined)
@@ -83,89 +113,140 @@ export function InteractionsPanel({ client, sessionId, onClose, onChange }: Pane
     } finally {
       if (generation.current === id) setBusy(null)
     }
-  }
+  }, [autoExpandSingle, enabled, generation, interaction, sessionId])
 
   useEffect(() => {
+    // Invalidate any in-flight list/reply on session, client, connection, or status change.
+    generation.current += 1
     inFlightRef.current = false
-    setDraft(null)
-    void refresh()
-  }, [interaction, sessionId])
-
-  async function submit(item: InteractionItem, cancelled: boolean) {
-    if (!sessionId || busy || inFlightRef.current || !draft || interactionKey(item) !== draft.key) {
-      return
-    }
-    const submittedDraft = draft
-    const selectedOption = item.options.find((opt) => opt.optionId === submittedDraft.option)
-    if (!cancelled) {
-      if (!selectedOption) {
-        setNotice({ tone: 'error', text: t.invalidOptionsHint })
-        return
-      }
-      if (isAllowOptionKind(selectedOption.kind) && !item.contextComplete) {
-        setNotice({ tone: 'error', text: t.missingContextHint })
-        return
-      }
-    }
-    const id = ++generation.current
-    inFlightRef.current = true
-    setBusy('reply')
+    setItems(undefined)
     setDraft(null)
     setNotice(null)
-    try {
-      await interaction.reply(
-        sessionId,
-        item,
-        cancelled
-          ? { cancelled: true, notes: submittedDraft.notes }
-          : {
-              cancelled: false,
-              selectedOptionId: submittedDraft.option,
-              notes: submittedDraft.notes
-            }
-      )
-      if (generation.current !== id) return
-      setItems((prev) => prev?.filter((entry) => interactionKey(entry) !== submittedDraft.key))
-      setNotice({ tone: 'ok', text: t.accepted })
-      onChange()
-      await refresh()
-    } catch (error) {
-      if (generation.current !== id) return
-      const code = error instanceof Error ? error.message : ''
-      if (code === 'stale' || code === 'unauthorized' || code === 'unconfirmed') {
-        setItems(undefined)
-      } else {
-        setDraft(submittedDraft)
-      }
-      if (code === 'missingContext') {
-        setNotice({ tone: 'error', text: t.missingContextHint })
-      } else if (code === 'invalidRequest') {
-        setNotice({ tone: 'error', text: t.invalid })
-      } else {
-        setNotice(toolError(error))
-      }
-    } finally {
-      if (generation.current === id) {
-        inFlightRef.current = false
-        setBusy(null)
-      }
+    if (!enabled || !interaction || !sessionId) {
+      setBusy(null)
+      return
     }
-  }
+    void refresh()
+  }, [enabled, generation, interaction, refresh, sessionId])
+
+  // Schedule a single local timer for the soonest finite approval deadline (no polling).
+  useEffect(() => {
+    if (!items || items.length === 0) return
+    const delay = nextExpiryDelayMs(items)
+    if (delay === null) return
+    const timer = setTimeout(() => {
+      const pruned = pruneExpiredInteractions(items)
+      if (pruned === items) return
+      const activeDraft = draftRef.current
+      const activeExpired = Boolean(activeDraft && !reconcileSelection(pruned, activeDraft.key))
+      setItems(pruned)
+      if (activeExpired) {
+        setDraft(null)
+        setNotice({ tone: 'warn', text: t.expired })
+      }
+    }, delay)
+    return () => clearTimeout(timer)
+  }, [items, t.expired])
+
+  const submit = useCallback(
+    async (item: InteractionItem, cancelled: boolean) => {
+      if (
+        !enabled ||
+        !interaction ||
+        !sessionId ||
+        busy ||
+        inFlightRef.current ||
+        !draft ||
+        interactionKey(item) !== draft.key
+      ) {
+        return
+      }
+      const submittedDraft = draft
+      const selectedOption = item.options.find((opt) => opt.optionId === submittedDraft.option)
+      if (!cancelled) {
+        if (!selectedOption) {
+          setNotice({ tone: 'error', text: t.invalidOptionsHint })
+          return
+        }
+        if (isAllowOptionKind(selectedOption.kind) && !item.contextComplete) {
+          setNotice({ tone: 'error', text: t.missingContextHint })
+          return
+        }
+      }
+      const id = ++generation.current
+      inFlightRef.current = true
+      setBusy('reply')
+      setDraft(null)
+      setNotice(null)
+      try {
+        await interaction.reply(
+          sessionId,
+          item,
+          cancelled
+            ? { cancelled: true, notes: submittedDraft.notes }
+            : {
+                cancelled: false,
+                selectedOptionId: submittedDraft.option,
+                notes: submittedDraft.notes
+              }
+        )
+        if (generation.current !== id) return
+        inFlightRef.current = false
+        setItems((prev) => prev?.filter((entry) => interactionKey(entry) !== submittedDraft.key))
+        setNotice({ tone: 'ok', text: t.accepted })
+        onChangeRef.current?.()
+        await refresh()
+      } catch (error) {
+        if (generation.current !== id) return
+        const code = error instanceof Error ? error.message : ''
+        if (code === 'stale' || code === 'unauthorized' || code === 'unconfirmed') {
+          setItems(undefined)
+          if (code === 'stale') onChangeRef.current?.()
+        } else {
+          setDraft(submittedDraft)
+        }
+        if (code === 'missingContext') {
+          setNotice({ tone: 'error', text: t.missingContextHint })
+        } else if (code === 'invalidRequest') {
+          setNotice({ tone: 'error', text: t.invalid })
+        } else {
+          setNotice(toolError(error))
+        }
+      } finally {
+        if (generation.current === id) {
+          inFlightRef.current = false
+          setBusy(null)
+        }
+      }
+    },
+    [busy, draft, enabled, generation, interaction, refresh, sessionId, t]
+  )
+
+  return { t, items, draft, setDraft, busy, notice, setNotice, refresh, submit }
+}
+
+export interface InteractionListProps {
+  items: InteractionItem[] | undefined
+  draft: InteractionDraft | null
+  busy: 'list' | 'reply' | null
+  locale?: Locale
+  onSelect: (draft: InteractionDraft | null) => void
+  onSubmit: (item: InteractionItem, cancelled: boolean) => void
+}
+
+export function InteractionList({
+  items,
+  draft,
+  busy,
+  locale,
+  onSelect,
+  onSubmit
+}: InteractionListProps) {
+  const t = interactionLabels[locale ?? detectLocale()]
+  const radioScope = useId()
 
   return (
-    <ToolPanel
-      tool="interactions"
-      onClose={onClose}
-      notice={notice}
-      refresh={
-        busy
-          ? null
-          : () => {
-              setNotice(null)
-              void refresh()
-            }
-      }
-    >
+    <>
       {busy ? (
         <span className="nx-tool-muted" role="status">
           {busy === 'reply' ? t.sending : t.loading}
@@ -191,7 +272,7 @@ export function InteractionsPanel({ client, sessionId, onClose, onChange }: Pane
               disabled={!!busy}
               data-testid="next-interaction-item"
               aria-expanded={active}
-              onClick={() => setDraft(active ? null : { key, option: '', notes: '' })}
+              onClick={() => onSelect(active ? null : { key, option: '', notes: '' })}
             >
               <span className="nxi-summary">
                 <span
@@ -266,12 +347,12 @@ export function InteractionsPanel({ client, sessionId, onClose, onChange }: Pane
                     >
                       <input
                         type="radio"
-                        name="permission"
+                        name={`permission-${radioScope}`}
                         value={opt.optionId}
                         disabled={!!busy || (allowOption && !item.contextComplete)}
                         checked={draft.option === opt.optionId}
                         data-testid="next-interaction-option"
-                        onChange={() => setDraft({ ...draft, option: opt.optionId })}
+                        onChange={() => onSelect({ ...draft, option: opt.optionId })}
                       />
                       <span>{opt.name}</span>
                       <span className="nx-tool-muted">{opt.kind}</span>
@@ -285,7 +366,7 @@ export function InteractionsPanel({ client, sessionId, onClose, onChange }: Pane
                   value={draft.notes}
                   disabled={!!busy}
                   rows={2}
-                  onChange={(event) => setDraft({ ...draft, notes: event.target.value })}
+                  onChange={(event) => onSelect({ ...draft, notes: event.target.value })}
                 />
                 <div className="nx-tool-row">
                   <button
@@ -293,7 +374,7 @@ export function InteractionsPanel({ client, sessionId, onClose, onChange }: Pane
                     className="nx-btn-stop nx-focusable"
                     data-testid="next-interaction-reject"
                     disabled={!!busy}
-                    onClick={() => void submit(item, true)}
+                    onClick={() => onSubmit(item, true)}
                   >
                     {t.reject}
                   </button>
@@ -302,7 +383,7 @@ export function InteractionsPanel({ client, sessionId, onClose, onChange }: Pane
                     className="nx-send nx-focusable"
                     data-testid="next-interaction-submit"
                     disabled={!!busy || !canSubmit}
-                    onClick={() => void submit(item, false)}
+                    onClick={() => onSubmit(item, false)}
                   >
                     {t.approve}
                   </button>
@@ -312,6 +393,42 @@ export function InteractionsPanel({ client, sessionId, onClose, onChange }: Pane
           </div>
         )
       })}
+    </>
+  )
+}
+
+export function InteractionsPanel({ client, sessionId, onClose, onChange }: PanelProps) {
+  const locale = detectLocale()
+  const { items, draft, setDraft, busy, notice, setNotice, refresh, submit } = useInteractions({
+    interaction: client.interaction,
+    sessionId,
+    enabled: Boolean(sessionId),
+    locale,
+    onChange
+  })
+
+  return (
+    <ToolPanel
+      tool="interactions"
+      onClose={onClose}
+      notice={notice}
+      refresh={
+        busy
+          ? null
+          : () => {
+              setNotice(null)
+              void refresh()
+            }
+      }
+    >
+      <InteractionList
+        items={items}
+        draft={draft}
+        busy={busy}
+        locale={locale}
+        onSelect={setDraft}
+        onSubmit={(item, cancelled) => void submit(item, cancelled)}
+      />
     </ToolPanel>
   )
 }

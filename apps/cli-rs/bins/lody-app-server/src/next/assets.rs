@@ -365,18 +365,22 @@ fn validate_turn_id(id: &str) -> Result<(), Error> {
 }
 
 fn sanitize_name(raw: Option<&Value>) -> Option<String> {
+    sanitize_asset_name(raw, MAX_ASSET_NAME_BYTES)
+}
+
+pub(super) fn sanitize_asset_name(raw: Option<&Value>, max_bytes: usize) -> Option<String> {
     let s = raw.and_then(Value::as_str)?.trim();
     if s.is_empty() {
         return None;
     }
     let normalized = s.replace('\\', "/");
     let base = normalized.rsplit('/').next().unwrap_or(&normalized);
-    let mut out = String::with_capacity(base.len().min(MAX_ASSET_NAME_BYTES));
+    let mut out = String::with_capacity(base.len().min(max_bytes));
     for ch in base.chars() {
         if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '\0') {
             continue;
         }
-        if out.len().saturating_add(ch.len_utf8()) > MAX_ASSET_NAME_BYTES {
+        if out.len().saturating_add(ch.len_utf8()) > max_bytes {
             break;
         }
         out.push(ch);
@@ -385,7 +389,7 @@ fn sanitize_name(raw: Option<&Value>) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-fn non_empty_trimmed(value: Option<&Value>) -> Option<&str> {
+pub(super) fn non_empty_trimmed(value: Option<&Value>) -> Option<&str> {
     value
         .and_then(Value::as_str)
         .map(str::trim)
@@ -429,7 +433,7 @@ fn is_valid_sha256_hex(raw: &str) -> bool {
     raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn extract_local_attachment_filename<'a>(
+pub(super) fn extract_local_attachment_filename<'a>(
     raw_path: &'a str,
     expected_sid: &str,
 ) -> Result<&'a str, &'static str> {
@@ -1072,6 +1076,87 @@ fn resolve_candidate(
             }
         }
     }
+}
+
+/// Reopen only the exact files represented in the original user turn.
+/// Unlike preview, a resend passes the stored path back to the prompt
+/// resolver. Matching just the tail of that path would not be sufficient.
+pub(super) fn rewrite_asset_digests(
+    media: Arc<dyn SessionAttachmentPort>,
+    data_dir: PathBuf,
+    ws: &WorkspaceId,
+    machine_id: &str,
+    sid: &str,
+    blocks: &[Value],
+) -> Result<Vec<[u8; 32]>, Error> {
+    let _permit = global_limiter().try_acquire()?;
+    let store = SessionFilesStore {
+        media,
+        data_dir,
+        machine_id: machine_id.to_owned(),
+    };
+    let mut digests = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        let candidate = match block.get("type").and_then(Value::as_str) {
+            Some("image") => extract_image_candidate(block, sid, machine_id),
+            Some("local_attachment") => extract_local_attachment_candidate(block, sid, machine_id),
+            _ => return Err(Error::Unsupported),
+        };
+        let (mut verified, expected_sha256) =
+            resolve_candidate(&store, ws, sid, &candidate).map_err(|_| Error::Unsupported)?;
+        if let CandidateSource::LocalAttachment { file_name, .. } = &candidate.source {
+            let base =
+                fs::canonicalize(store.session_files_dir(ws)).map_err(|_| Error::Unsupported)?;
+            let expected = base.join(sid).join("attachments").join(file_name);
+            let raw = block
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or(Error::Unsupported)?;
+            if expected.as_os_str() != std::ffi::OsStr::new(raw) {
+                return Err(Error::Unsupported);
+            }
+        }
+        if block.get("sizeBytes").and_then(Value::as_u64) != Some(verified.size_bytes) {
+            return Err(Error::Stale);
+        }
+        let digest = if verified.kind == "text" {
+            let bytes = read_and_validate_text_file(
+                &mut verified.file,
+                verified.size_bytes,
+                expected_sha256.as_deref(),
+            )
+            .map_err(|_| Error::Unsupported)?;
+            Sha256::digest(&*bytes)
+        } else {
+            let mut hash = Sha256::new();
+            let mut buffer = [0; READ_BUF_BYTES];
+            verified.file.rewind().map_err(|_| Error::Unsupported)?;
+            let mut remaining = verified.size_bytes;
+            while remaining > 0 {
+                let count = remaining.min(READ_BUF_BYTES as u64) as usize;
+                verified
+                    .file
+                    .read_exact(&mut buffer[..count])
+                    .map_err(|_| Error::Stale)?;
+                hash.update(&buffer[..count]);
+                remaining -= count as u64;
+            }
+            hash.finalize()
+        };
+        let after = verified.file.metadata().map_err(|_| Error::Stale)?;
+        if file_stamp(&after) != verified.stamp {
+            return Err(Error::Stale);
+        }
+        if block.get("sha256").is_some_and(|v| {
+            !v.is_null()
+                && v.as_str()
+                    .is_none_or(|declared| !declared.eq_ignore_ascii_case(&hex::encode(digest)))
+        }) {
+            return Err(Error::Stale);
+        }
+        digests.push(digest.into());
+    }
+    Ok(digests)
 }
 
 pub(super) fn list_assets_with(

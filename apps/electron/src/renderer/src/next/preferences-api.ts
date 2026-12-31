@@ -57,6 +57,42 @@ export interface PreferencesChangeResult {
 
 export type PreferencesCall = <T>(data: unknown) => Promise<T>
 
+export interface PreferencesViewState {
+  entries: PreferenceEntry[]
+  gaps: PreferenceGap[]
+  nextCursor: string | null
+  titleDraft: string | null
+  mcpDraft: string | null
+}
+
+export function emptyPreferencesViewState(): PreferencesViewState {
+  return { entries: [], gaps: [], nextCursor: null, titleDraft: null, mcpDraft: null }
+}
+
+export function isPreferenceAccessLostError(error: unknown): boolean {
+  const code = error instanceof Error ? error.message : ''
+  return code === 'unauthorized' || code === 'closed'
+}
+
+export function reducePreferenceFailure(
+  current: PreferencesViewState,
+  error: unknown
+): { state: PreferencesViewState; accessLost: boolean; retryableConflict: boolean } {
+  if (isPreferenceAccessLostError(error)) {
+    return {
+      state: emptyPreferencesViewState(),
+      accessLost: true,
+      retryableConflict: false
+    }
+  }
+  const code = error instanceof Error ? error.message : ''
+  return {
+    state: current,
+    accessLost: false,
+    retryableConflict: code === 'stale'
+  }
+}
+
 export const MAX_PREF_ID_BYTES = 128
 export const MAX_MCP_DEFAULT_IDS = 64
 export const MAX_PREF_TITLE_BYTES = 256

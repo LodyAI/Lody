@@ -5,9 +5,10 @@ const wait = { timeout: 15000 }
 /**
  * Verifies the read-only Desktop Next Workflow resource browser against real
  * `nextWorkflow` (`op: "resources"`) IPC: switches across Role/Prompt/Schedule
- * tabs, steps through pagination if `next-workflow-more` is present without
- * duplicating item IDs, refreshes cleanly, confirms no preview/install controls
- * remain, and preserves the composer draft and focus restoration on close.
+ * tabs, validates single-page replacement and bidirectional pagination (Next,
+ * Previous, First) with disjoint cross-page IDs when more pages exist, refreshes
+ * cleanly, confirms no preview/install controls remain, and preserves the
+ * composer draft and focus restoration on close.
  */
 export async function verifyNextWorkflow(page: Page): Promise<void> {
   const composer = page.getByTestId('next-input')
@@ -38,23 +39,61 @@ export async function verifyNextWorkflow(page: Page): Promise<void> {
     await expect(items.or(empty).first()).toBeVisible(wait)
     await expect(panel.getByTestId('next-workflow-notice')).toHaveCount(0)
 
-    // Walk bounded pagination when more pages exist; ensure no duplicate IDs appear.
-    const loadMore = panel.getByTestId('next-workflow-more')
-    let prevCount = await items.count()
+    const readPageIds = async (): Promise<string[]> =>
+      items
+        .locator('.nxw-mono')
+        .evaluateAll((els) =>
+          els.map((el) => el.textContent ?? '').filter((s) => s && !s.startsWith('/'))
+        )
+
+    const firstBtn = panel.getByTestId('next-workflow-first')
+    const prevBtn = panel.getByTestId('next-workflow-prev')
+    const nextBtn = panel.getByTestId('next-workflow-more')
+    await expect(firstBtn).toHaveCount(0)
+    await expect(prevBtn).toHaveCount(0)
+
+    // Walk bounded single-page forward pagination; verify page cap and disjoint IDs across pages.
+    const firstPageIds = await readPageIds()
+    expect(firstPageIds.length).toBeLessThanOrEqual(20)
+    expect(new Set(firstPageIds).size).toBe(firstPageIds.length)
+    const seenIds = new Set<string>(firstPageIds)
+    const visitedPages: string[][] = [firstPageIds]
+
     for (let step = 0; step < 5; step += 1) {
-      if ((await loadMore.count()) === 0) break
-      await loadMore.click()
+      if ((await nextBtn.count()) === 0) break
+      const prevIds = visitedPages[visitedPages.length - 1]
+      await nextBtn.click()
       await expect(panel.getByTestId('next-workflow-refresh')).toBeEnabled(wait)
-      const nextCount = await items.count()
-      expect(nextCount).toBeGreaterThanOrEqual(prevCount)
-      prevCount = nextCount
+      await expect
+        .poll(async () => JSON.stringify(await readPageIds()), wait)
+        .not.toBe(JSON.stringify(prevIds))
+      const pageIds = await readPageIds()
+      expect(pageIds.length).toBeLessThanOrEqual(20)
+      expect(new Set(pageIds).size).toBe(pageIds.length)
+      for (const id of pageIds) {
+        expect(seenIds.has(id)).toBe(false)
+        seenIds.add(id)
+      }
+      visitedPages.push(pageIds)
     }
-    const ids = await items
-      .locator('.nxw-mono')
-      .evaluateAll((els) =>
-        els.map((el) => el.textContent ?? '').filter((s) => s && !s.startsWith('/'))
-      )
-    expect(new Set(ids).size).toBe(ids.length)
+
+    // Verify backward navigation restores previous page and First returns cleanly to page 1.
+    if (visitedPages.length > 1) {
+      await expect(prevBtn).toBeVisible(wait)
+      await expect(firstBtn).toBeVisible(wait)
+      await prevBtn.click()
+      await expect(panel.getByTestId('next-workflow-refresh')).toBeEnabled(wait)
+      await expect.poll(readPageIds, wait).toEqual(visitedPages[visitedPages.length - 2])
+
+      if (visitedPages.length > 2) {
+        await expect(firstBtn).toBeVisible(wait)
+        await firstBtn.click()
+        await expect(panel.getByTestId('next-workflow-refresh')).toBeEnabled(wait)
+        await expect.poll(readPageIds, wait).toEqual(firstPageIds)
+      }
+      await expect(firstBtn).toHaveCount(0, wait)
+      await expect(prevBtn).toHaveCount(0, wait)
+    }
   }
 
   // Refresh reloads the active tab cleanly without errors.

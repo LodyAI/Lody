@@ -41,6 +41,7 @@ use loro_repo_client::loro_repo_types::{
 use loro_repo_client::{ClientError, Namespace, Observed, ReadMode, RoostHandle};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use tokio_util::sync::CancellationToken;
 
 use self::projection::{
     PlannedHistoryAction, SESSION_HISTORY_READ_MAX_PAGE, build_directory_row,
@@ -55,9 +56,9 @@ use crate::error::{map_client_err, push_rooms};
 use crate::port::WorkspaceRolePolicy;
 use crate::rooms::{json_from_wire_value, session_doc_id, session_roost_id};
 use crate::roost_index_client::{
-    MC_IDX_SUPP_TABLE, McTurnIndex, ensure_client_roost_index_caught_up, load_suppressed_turn_ids,
-    read_biz_entries_batch, resolve_authoritative_primary_turn_ids, scan_all_turn_entries,
-    scan_turn_entries,
+    MC_IDX_SUPP_TABLE, McTurnIndex, StepOutcome, advance_index_step_for_mode,
+    ensure_client_roost_index_caught_up, load_suppressed_turn_ids, read_biz_entries_batch,
+    resolve_authoritative_primary_turn_ids, scan_all_turn_entries, scan_turn_entries,
 };
 use crate::roost_turns::{
     RoostPrimary, authoritative_primaries, authoritative_turn_id, project_entries, read_entries,
@@ -369,6 +370,54 @@ impl OpenRoost<'_> {
         lody_telemetry::tracing::debug!("Desktop Roost index catch-up");
         ensure_client_roost_index_caught_up(&self.roost, self.encrypted).await?;
         Ok(())
+    }
+
+    /// Advances the derived index by at most `max_events` under the shared
+    /// `IndexWriter` guard, yielding between committed pages and stopping
+    /// promptly when `cancel` or window closure fires.
+    async fn catch_up_step(
+        &self,
+        target: u64,
+        max_events: usize,
+        allow_reset: bool,
+        cancel: &CancellationToken,
+    ) -> Result<StepOutcome, RoostReadError> {
+        let writer = IndexWriter::acquire(self);
+        let closed = self.window.closed_token();
+        let _index = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                return Err(PortError::new(PortErrorKind::Conflict, "cloud_roost_changed").into());
+            }
+            () = closed.cancelled() => {
+                return Err(PortError::new(PortErrorKind::Unavailable, "desktop window closed").into());
+            }
+            guard = writer.lock.lock() => guard,
+        };
+        let ws = self.session.workspace_id();
+        self.window.require_attached(ws)?;
+        check_not_halted(self.window.runtime(), ws)?;
+        if workspace_encrypted(self.window.runtime(), ws)? != self.encrypted {
+            return Err(PortError::new(PortErrorKind::Forbidden, "workspace mode changed").into());
+        }
+        if cancel.is_cancelled() {
+            return Err(PortError::new(PortErrorKind::Conflict, "cloud_roost_changed").into());
+        }
+        lody_telemetry::tracing::debug!(
+            target,
+            max_events,
+            allow_reset,
+            "Desktop Roost bounded index step"
+        );
+        advance_index_step_for_mode(
+            &self.roost,
+            target,
+            self.encrypted,
+            max_events,
+            allow_reset,
+            cancel,
+        )
+        .await
     }
 
     async fn projection_options(&self) -> Result<RoostProjectionOptions, RoostReadError> {

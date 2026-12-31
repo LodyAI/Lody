@@ -3196,6 +3196,7 @@ test('explicit Next cloud restricts UiClient to nextCloud, validates envelope, a
   // Directory/status/close ops allow omitted workspaceId even with an empty window scope.
   for (const payload of [
     { op: 'list' },
+    { op: 'accountProfile' },
     { op: 'status' },
     { op: 'close', scopeId: 's-1' },
     { op: 'historyClose', scopeId: 's-1', historyId: 'h1' }
@@ -3215,6 +3216,8 @@ test('explicit Next cloud restricts UiClient to nextCloud, validates envelope, a
 
   // Workspace-scoped ops require matching authorized workspaceId.
   for (const payload of [
+    { op: 'accountEntitlement', workspaceId: 'ws-allowed' },
+    { op: 'accountUsage', workspaceId: 'ws-allowed', range: 'week' },
     { op: 'status', workspaceId: 'ws-allowed' },
     { op: 'open', workspaceId: 'ws-allowed' },
     { op: 'sessions', workspaceId: 'ws-allowed', scopeId: 's-1' },
@@ -3265,6 +3268,13 @@ test('explicit Next cloud restricts UiClient to nextCloud, validates envelope, a
 
   // Rejects conflicts, wrong workspace, missing/extraneous workspaceId, unknown ops, and non-nextCloud actions.
   const deniedCloud = [
+    nextCmd('nextCloud', { op: 'accountProfile', workspaceId: 'ws-allowed' }),
+    nextCmd('nextCloud', { op: 'accountEntitlement' }),
+    nextCmd('nextCloud', { op: 'accountUsage', range: 'month' }),
+    nextCmd('nextCloud', { op: 'accountUsage', workspaceId: 'ws-other' }),
+    nextCmd('nextCloud', { op: 'accountEntitlement', workspaceId: 'ws-other' }),
+    nextCmd('nextCloud', { op: 'createBillingPortalSession', workspaceId: 'ws-allowed' }),
+    nextCmd('nextCloud', { op: 'createCheckoutSession', workspaceId: 'ws-allowed' }),
     nextCmd('nextCloud', { op: 'open', workspaceId: 'ws-other' }),
     nextCmd('nextCloud', { op: 'status', workspaceId: 'ws-other' }),
     nextCmd('nextCloud', { op: 'open' }),
@@ -3291,6 +3301,22 @@ test('explicit Next cloud restricts UiClient to nextCloud, validates envelope, a
   }
 
   // Local Next strictly rejects nextCloud.
+  for (const payload of [
+    { op: 'accountProfile' },
+    { op: 'accountEntitlement', workspaceId: 'ws-allowed' },
+    { op: 'accountUsage', workspaceId: 'ws-allowed', range: 'week' }
+  ]) {
+    assert.equal(
+      authorizeUiClientRpc(
+        METHOD_CLIENT_EXECUTE,
+        nextCmd('nextCloud', payload),
+        cloudScope,
+        true,
+        false
+      ).ok,
+      false
+    )
+  }
   assert.equal(
     authorizeUiClientRpc(
       METHOD_CLIENT_EXECUTE,

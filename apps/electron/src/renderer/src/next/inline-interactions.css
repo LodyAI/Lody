@@ -1,0 +1,55 @@
+.nx-inline-perm {
+  max-width: 760px;
+  width: 100%;
+  margin-inline: auto;
+  margin-block-end: 8px;
+  padding-inline: 12px;
+  padding-block: 8px;
+  border-radius: var(--nx-radius-md);
+  background: var(--nx-warning-bg);
+  border: 1px solid hsl(43 96% 56% / 0.22);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.nx-inline-perm-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.nx-inline-perm-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--nx-warning);
+}
+
+.nx-inline-perm-notice {
+  padding: 6px 8px;
+  border-radius: var(--nx-radius-sm);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.nx-inline-perm-notice[data-tone='ok'] {
+  color: var(--nx-success);
+  background: hsl(151 60% 52% / 0.12);
+}
+
+.nx-inline-perm-notice[data-tone='warn'] {
+  color: var(--nx-warning);
+  background: hsl(43 96% 56% / 0.14);
+}
+
+.nx-inline-perm-notice[data-tone='error'] {
+  color: var(--nx-danger);
+  background: var(--nx-danger-bg);
+}
+
+.nx-inline-perm-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}

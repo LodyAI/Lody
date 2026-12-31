@@ -8,7 +8,10 @@ import {
   buildCommitPayload,
   canStageItem,
   canUnstageItem,
+  isRepoAuthLossError,
+  isRepoStaleError,
   isValidRepoBranchName,
+  pushRepoCursor,
   repositoryApi,
   utf8Bytes,
   validateRepoOpaqueId,
@@ -189,11 +192,61 @@ export function RepositoryPanel({ client, sessionId, onClose, onChange }: PanelP
   const [busy, setBusy] = useState<string | null>(null)
   const [notice, setNotice] = useState<ToolNotice>(null)
 
+  const clearAllRepoState = () => {
+    tabGenRef.current += 1
+    projectWtGenRef.current += 1
+    setSummary(null)
+    setStatusPage(null)
+    setStatusStack([])
+    setStatusCursor(undefined)
+    setBranchPage(null)
+    setBranchQuery('')
+    setBranchStack([])
+    setBranchCursor(undefined)
+    setNewBranchName('')
+    setCommitPage(null)
+    setCommitRef('')
+    setCommitStack([])
+    setCommitCursor(undefined)
+    setWorktreePage(null)
+    setWorktreeStack([])
+    setWorktreeCursor(undefined)
+    setProjectQueryId(null)
+    setProjectWtPage(null)
+    setProjectWtStack([])
+    setProjectWtCursor(undefined)
+    setCommitMessage('')
+    setLoading(false)
+    setBusy(null)
+  }
+
+  const handlePanelError = (error: unknown) => {
+    if (isRepoAuthLossError(error)) {
+      clearAllRepoState()
+    }
+    setNotice(toolError(error))
+  }
+
   const loadSummary = async (sid: string, gen: number): Promise<RepoSummaryResult | null> => {
     if (!api) return null
     const res = await api.summary(sid)
     if (generation.current !== gen) return null
     setSummary(res)
+    if (!res.git) {
+      tabGenRef.current += 1
+      setStatusPage(null)
+      setStatusStack([])
+      setStatusCursor(undefined)
+      setBranchPage(null)
+      setBranchStack([])
+      setBranchCursor(undefined)
+      setCommitPage(null)
+      setCommitStack([])
+      setCommitCursor(undefined)
+      setWorktreePage(null)
+      setWorktreeStack([])
+      setWorktreeCursor(undefined)
+    }
     return res
   }
 
@@ -251,7 +304,7 @@ export function RepositoryPanel({ client, sessionId, onClose, onChange }: PanelP
       }
     } catch (error) {
       if (generation.current !== gen || tabGenRef.current !== tGen) return
-      setNotice(toolError(error))
+      handlePanelError(error)
     } finally {
       if (generation.current === gen && tabGenRef.current === tGen) setLoading(false)
     }
@@ -285,11 +338,14 @@ export function RepositoryPanel({ client, sessionId, onClose, onChange }: PanelP
               : worktreeStack
       await loadTab(sessionId, targetTab, cur, stack, gen)
     } catch (error) {
-      if (generation.current === gen) setNotice(toolError(error))
+      if (generation.current === gen) handlePanelError(error)
     }
   }
 
   useEffect(() => {
+    clearAllRepoState()
+    setTab('status')
+    setNotice(null)
     if (!api) {
       setNotice(toolError(new Error('unsupported')))
       return
@@ -302,7 +358,7 @@ export function RepositoryPanel({ client, sessionId, onClose, onChange }: PanelP
         return undefined
       })
       .catch((error: unknown) => {
-        if (generation.current === gen) setNotice(toolError(error))
+        if (generation.current === gen) handlePanelError(error)
       })
   }, [client, sessionId])
 
@@ -327,7 +383,14 @@ export function RepositoryPanel({ client, sessionId, onClose, onChange }: PanelP
     try {
       await work(gen)
     } catch (error) {
-      if (generation.current === gen) setNotice(toolError(error))
+      if (generation.current === gen) {
+        // Keep view and draft intact on CAS `stale` conflicts so user can refresh/retry;
+        // wipe all repo state immediately only on lost authority (`unauthorized`/`closed`/`revoked`).
+        if (isRepoAuthLossError(error)) {
+          clearAllRepoState()
+        }
+        setNotice(toolError(error))
+      }
     } finally {
       if (generation.current === gen) setBusy(null)
     }
@@ -421,10 +484,14 @@ export function RepositoryPanel({ client, sessionId, onClose, onChange }: PanelP
       setProjectWtStack(stack)
     } catch (error) {
       if (generation.current !== gen || projectWtGenRef.current !== pGen) return
-      setProjectQueryId(null)
-      setProjectWtPage(null)
-      setProjectWtCursor(undefined)
-      setProjectWtStack([])
+      if (isRepoAuthLossError(error)) {
+        clearAllRepoState()
+      } else if (!isRepoStaleError(error)) {
+        setProjectQueryId(null)
+        setProjectWtPage(null)
+        setProjectWtCursor(undefined)
+        setProjectWtStack([])
+      }
       setNotice(toolError(error))
     } finally {
       if (generation.current === gen && projectWtGenRef.current === pGen) setLoading(false)
@@ -533,7 +600,7 @@ export function RepositoryPanel({ client, sessionId, onClose, onChange }: PanelP
                 type="button"
                 className="nx-btn-ghost nx-focusable"
                 disabled={loading}
-                onClick={() => onPage(page.nextCursor ?? undefined, [...stack, cursor])}
+                onClick={() => onPage(page.nextCursor ?? undefined, pushRepoCursor(stack, cursor))}
               >
                 {t.next}
               </button>
@@ -751,7 +818,7 @@ export function RepositoryPanel({ client, sessionId, onClose, onChange }: PanelP
                           sessionId,
                           'status',
                           statusPage.nextCursor ?? undefined,
-                          [...statusStack, statusCursor],
+                          pushRepoCursor(statusStack, statusCursor),
                           generation.current
                         )
                       }
@@ -912,7 +979,7 @@ export function RepositoryPanel({ client, sessionId, onClose, onChange }: PanelP
                           sessionId,
                           'branches',
                           branchPage.nextCursor ?? undefined,
-                          [...branchStack, branchCursor],
+                          pushRepoCursor(branchStack, branchCursor),
                           generation.current
                         )
                       }
@@ -998,7 +1065,7 @@ export function RepositoryPanel({ client, sessionId, onClose, onChange }: PanelP
                           sessionId,
                           'commits',
                           commitPage.nextCursor ?? undefined,
-                          [...commitStack, commitCursor],
+                          pushRepoCursor(commitStack, commitCursor),
                           generation.current
                         )
                       }

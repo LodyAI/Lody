@@ -9,9 +9,18 @@ import {
 } from './helpers'
 import { formatRelativeTime, type Copy } from './i18n'
 import { NewSession } from './NewSession'
+import { ProjectPicker } from './ProjectPicker'
+import { hasActiveSessionFilters } from './session-filters'
 import { SessionActionError, SessionActions } from './SessionActions'
 import { projectSessionEdits, sessionActions, type SessionEdits } from './session-actions'
 import { WorkspaceTools } from './WorkspaceTools'
+
+// Matches apps/electron/src/main/session-windows.ts parseWindowTarget.
+const WINDOW_TARGET_ID = /^[a-zA-Z0-9_-]{1,128}$/
+
+function isValidWindowTarget(workspace: string, sessionId: string): boolean {
+  return WINDOW_TARGET_ID.test(workspace) && WINDOW_TARGET_ID.test(sessionId)
+}
 
 interface SessionSidebarProps {
   client: Client | null
@@ -22,6 +31,7 @@ interface SessionSidebarProps {
   sort: SessionSort
   group: SessionGroup
   statusFilter: string
+  projectFilter: string | null
   listPage: Page | null
   listLoading: boolean
   listError: string | null
@@ -34,6 +44,7 @@ interface SessionSidebarProps {
   onSortChange: (sort: SessionSort) => void
   onGroupChange: (group: SessionGroup) => void
   onStatusFilterChange: (status: string) => void
+  onProjectFilterChange: (projectId: string | null) => void
   onLocate: (sessionId: string, turnId?: string) => void
   onSelectSession: (sessionId: string) => void
   onStepList: (direction: 'prev' | 'next') => void
@@ -50,6 +61,7 @@ export function SessionSidebar({
   sort,
   group,
   statusFilter,
+  projectFilter,
   listPage,
   listLoading,
   listError,
@@ -62,6 +74,7 @@ export function SessionSidebar({
   onSortChange,
   onGroupChange,
   onStatusFilterChange,
+  onProjectFilterChange,
   onLocate,
   onSelectSession,
   onStepList,
@@ -70,21 +83,33 @@ export function SessionSidebar({
 }: SessionSidebarProps) {
   const [creatingOpen, setCreatingOpen] = useState(false)
   const [edits, setEdits] = useState<SessionEdits>(() => new Map())
+  const [openingIds, setOpeningIds] = useState<ReadonlySet<string>>(() => new Set())
+  const [openWindowErrorId, setOpenWindowErrorId] = useState<string | null>(null)
+  const openingRef = useRef<Set<string>>(new Set())
+  const openWindowEpochRef = useRef(0)
   const actions = useRef<ReturnType<typeof sessionActions> | null>(null)
   const managed = useRef(onManaged)
   useLayoutEffect(() => {
     managed.current = onManaged
   }, [onManaged])
   useLayoutEffect(() => {
+    openWindowEpochRef.current += 1
+    openingRef.current.clear()
+    setOpeningIds(new Set())
+    setOpenWindowErrorId(null)
     setEdits(new Map())
     if (!client) return
     const active = sessionActions(client.manage, setEdits, (id) => managed.current(id))
     actions.current = active
     return () => {
+      openWindowEpochRef.current += 1
       active.dispose()
       actions.current = null
     }
   }, [client])
+  useLayoutEffect(() => {
+    setOpenWindowErrorId(null)
+  }, [selectedSessionId])
   useLayoutEffect(() => {
     actions.current?.observed()
   }, [listPage])
@@ -93,6 +118,47 @@ export function SessionSidebar({
     listPage ? [...listPage.items].reverse() : [],
     edits
   )
+  const hasOpenWindowBridge =
+    typeof window !== 'undefined' && typeof window.ipc?.invoke === 'function'
+  const clearOpening = (sessionId: string, epoch: number) => {
+    if (openWindowEpochRef.current !== epoch) return
+    openingRef.current.delete(sessionId)
+    setOpeningIds((prev) => {
+      if (!prev.has(sessionId)) return prev
+      const next = new Set(prev)
+      next.delete(sessionId)
+      return next
+    })
+  }
+  const openInNewWindow = (sessionId: string) => {
+    if (!client || !hasOpenWindowBridge || !isValidWindowTarget(client.workspaceId, sessionId)) {
+      return
+    }
+    if (openingRef.current.has(sessionId)) return
+    const epoch = openWindowEpochRef.current
+    openingRef.current.add(sessionId)
+    setOpeningIds((prev) => {
+      const next = new Set(prev)
+      next.add(sessionId)
+      return next
+    })
+    setOpenWindowErrorId((current) => (current === sessionId ? null : current))
+    try {
+      void window.ipc
+        .invoke('app.openWindow', {
+          workspace: client.workspaceId,
+          sessionId
+        })
+        .catch(() => {
+          if (openWindowEpochRef.current !== epoch) return
+          setOpenWindowErrorId(sessionId)
+        })
+        .finally(() => clearOpening(sessionId, epoch))
+    } catch {
+      setOpenWindowErrorId(sessionId)
+      clearOpening(sessionId, epoch)
+    }
+  }
   const sections = groupSessionRows(orderedRows, group, copy)
   const hasPrev = Boolean(listPage?.after)
   const hasNext = Boolean(listPage?.before)
@@ -105,6 +171,22 @@ export function SessionSidebar({
         event.preventDefault()
         setCreatingOpen(false)
       }
+      return
+    }
+    if (
+      event.target instanceof HTMLElement &&
+      event.target.closest('[data-testid="next-project-filter-picker"]')
+    ) {
+      if (event.key === 'Escape' && projectFilter) {
+        event.preventDefault()
+        onProjectFilterChange(null)
+      }
+      return
+    }
+    if (
+      event.target instanceof HTMLSelectElement &&
+      (event.key === 'ArrowDown' || event.key === 'ArrowUp')
+    ) {
       return
     }
     if (event.key === 'ArrowDown') {
@@ -231,14 +313,39 @@ export function SessionSidebar({
             className="nx-select nx-focusable"
             data-testid="next-status-filter"
             aria-label={copy.statusAll}
-            value={statusFilter}
+            disabled={archived}
+            value={archived ? '' : statusFilter}
             onChange={(event) => onStatusFilterChange(event.target.value)}
           >
             <option value="">{copy.statusAll}</option>
             <option value="running">{copy.statusRunning}</option>
+            <option value="waiting_permission">{copy.statusWaiting}</option>
             <option value="idle">{copy.statusIdle}</option>
             <option value="error">{copy.statusError}</option>
           </select>
+        </div>
+
+        <div className="nx-filter-row">
+          {client ? (
+            <ProjectPicker
+              client={client}
+              value={projectFilter}
+              onSelect={onProjectFilterChange}
+              testIdPrefix="next-project-filter"
+              placeholder={copy.projectAll}
+              ariaLabel={copy.projectFilterLabel}
+            />
+          ) : (
+            <select
+              className="nx-select nx-focusable"
+              data-testid="next-project-filter-select"
+              aria-label={copy.projectFilterLabel}
+              value=""
+              disabled
+            >
+              <option value="">{copy.projectAll}</option>
+            </select>
+          )}
         </div>
       </div>
 
@@ -269,7 +376,12 @@ export function SessionSidebar({
             <div className="nx-list-empty">
               {listLoading
                 ? copy.loadingMessages
-                : search.trim() || archived || statusFilter
+                : hasActiveSessionFilters({
+                      search,
+                      archived,
+                      statusFilter,
+                      projectId: projectFilter
+                    })
                   ? copy.noMatchingSessions
                   : copy.noSessions}
             </div>
@@ -290,8 +402,12 @@ export function SessionSidebar({
                   : ''
                 const projectText = detail?.projectName?.trim() || ''
                 const edit = edits.get(row.id)
+                const isOpeningWindow = openingIds.has(row.id)
+                const canOpenWindow = Boolean(
+                  client && hasOpenWindowBridge && isValidWindowTarget(client.workspaceId, row.id)
+                )
                 return (
-                  <div key={row.id}>
+                  <div key={row.id} className="nx-session-row-wrap">
                     <SessionActions
                       client={client}
                       copy={copy}
@@ -343,6 +459,56 @@ export function SessionSidebar({
                         ) : null}
                       </button>
                     </SessionActions>
+                    {canOpenWindow ? (
+                      <button
+                        type="button"
+                        className="nx-session-open-window nx-no-drag nx-focusable"
+                        data-testid="next-session-open-window"
+                        data-session-id={row.id}
+                        aria-label={`${copy.openInNewWindow} · ${title}`}
+                        title={copy.openInNewWindow}
+                        disabled={isOpeningWindow}
+                        aria-busy={isOpeningWindow || undefined}
+                        onClick={() => openInNewWindow(row.id)}
+                      >
+                        <svg
+                          width="13"
+                          height="13"
+                          viewBox="0 0 16 16"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="1.4"
+                          aria-hidden="true"
+                        >
+                          <path
+                            d="M9.5 2.5h4v4M13.5 2.5 7.5 8.5M12.5 9.5v3a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1h3"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          />
+                        </svg>
+                      </button>
+                    ) : null}
+                    {openWindowErrorId === row.id ? (
+                      <div
+                        role="alert"
+                        className="nx-action-error nx-no-drag"
+                        data-testid="next-session-open-window-error"
+                      >
+                        <span>
+                          {copy.send === '发送'
+                            ? '无法在新窗口打开。'
+                            : 'Could not open in a new window.'}
+                        </span>
+                        <button
+                          type="button"
+                          className="nx-btn-ghost nx-focusable"
+                          aria-label={copy.dismiss}
+                          onClick={() => setOpenWindowErrorId(null)}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    ) : null}
                     {edit?.state === 'failed' ? (
                       <SessionActionError
                         copy={copy}

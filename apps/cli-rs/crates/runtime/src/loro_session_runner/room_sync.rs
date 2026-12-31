@@ -14,7 +14,7 @@ use crate::worktree_archive::is_safe_worktree_segment;
 use lody_kernel::{KernelEvent, SessionPhase};
 use lody_ports::{
     DataPlaneRoom, LocalProjectId, LoroMetaSessionInfo, MachineSessionLifecycleScan, SessionId,
-    WorkspaceId, WorktreeLease,
+    UserId, WorkspaceId, WorktreeLease,
 };
 use lody_telemetry::ResultObserveExt as _;
 use std::collections::BTreeSet;
@@ -22,7 +22,164 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SessionRuntimeInstance {
+    pub agent_instance_id: String,
+    pub active_turn_id: Option<String>,
+    pub stopping: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StopInstanceOutcome {
+    /// Target matched under `slot.lock()`, was stopped and evicted.
+    Stopped { rescan_requested: bool },
+    /// Slot missing, ownership lost, archived, or instance/turn/requester did not match.
+    /// No pending queue entries, cancel tokens, or slot state were modified.
+    StaleOrMismatch,
+    /// The slot is changing turns or already being retired.
+    Busy,
+    /// Retirement failed, ownership changed, or the drain did not finish.
+    Unconfirmed,
+}
+
 impl LoroSessionRunner {
+    pub(crate) fn session_runtime_instance(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> Option<SessionRuntimeInstance> {
+        let slot = self
+            .slots
+            .lock()
+            .get(&(workspace_id.0.clone(), session_id.to_string()))
+            .cloned()?;
+        let guard = slot.lock();
+        if guard.ownership_lost || guard.state.is_archived() {
+            return None;
+        }
+        let warm = guard.warm.as_ref()?;
+        Some(SessionRuntimeInstance {
+            agent_instance_id: warm.instance_id.clone(),
+            active_turn_id: active_turn_id(&guard.state).map(ToOwned::to_owned),
+            stopping: guard.stopping,
+        })
+    }
+
+    /// Atomically verifies `(agent_instance_id, active_turn_id, requester)` under `slot.lock()`
+    /// before entering shutdown. Unlike `stop_session_runtime`, this never clears
+    /// `rpc_pending_turns` or startup recovery records and never retires a different warm agent.
+    pub(crate) async fn stop_session_instance(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        expected_instance_id: &str,
+        expected_turn_id: Option<&str>,
+        requester: &UserId,
+    ) -> StopInstanceOutcome {
+        let Some(slot) = self
+            .slots
+            .lock()
+            .get(&(workspace_id.0.clone(), session_id.to_string()))
+            .cloned()
+        else {
+            return StopInstanceOutcome::StaleOrMismatch;
+        };
+        let (is_roost, warm, turn_id, actions, retire_guard) = {
+            let mut guard = slot.lock();
+            if guard.ownership_lost {
+                return StopInstanceOutcome::StaleOrMismatch;
+            }
+            if guard.stopping {
+                return StopInstanceOutcome::Busy;
+            }
+            if guard.state.is_archived() {
+                return StopInstanceOutcome::StaleOrMismatch;
+            }
+            let turn_id = active_turn_id(&guard.state).map(ToOwned::to_owned);
+            if turn_id.as_deref() != expected_turn_id {
+                return StopInstanceOutcome::StaleOrMismatch;
+            }
+            if turn_id.is_some() && guard.in_flight_human_requester.as_ref() != Some(requester) {
+                return StopInstanceOutcome::StaleOrMismatch;
+            }
+            // The drain can claim a new turn before SubmitInput advances the
+            // kernel. An idle snapshot must not be used to stop that turn.
+            if turn_id.is_none() && (guard.drain_active || guard.in_flight_turn_id.is_some()) {
+                return StopInstanceOutcome::Busy;
+            }
+            let Ok(retire_guard) = Arc::clone(&guard.retire_lock).try_lock_owned() else {
+                return StopInstanceOutcome::Busy;
+            };
+            // Claim the exact port before interrupting the kernel. Background
+            // retirement would swallow the acknowledgement of terminate().
+            let Some(warm) = guard
+                .warm
+                .take_if(|warm| warm.instance_id == expected_instance_id)
+            else {
+                return StopInstanceOutcome::StaleOrMismatch;
+            };
+            guard.stopping = true;
+            guard.turn_cancel.cancel();
+            guard.resolve_cancel_waiters();
+            guard.drain_wake.notify_one();
+            guard
+                .history_sync_tx
+                .send_modify(|seq| *seq = seq.wrapping_add(1));
+            guard.resolved_workdir = None;
+            let actions = self.step_locked(
+                &mut guard,
+                session_id,
+                KernelEvent::ArchiveRequested,
+                "archive_requested",
+            );
+            (guard.is_roost, warm, turn_id, actions, retire_guard)
+        };
+        if let (Some(turn_id), Some(acp_turn_id)) = (turn_id, warm.port.last_adapter_turn_id()) {
+            self.history_sink_for(workspace_id, session_id, is_roost)
+                .record_adapter_turn_id(&format!("assistant-{turn_id}"), &acp_turn_id)
+                .await;
+        }
+        let stopped = {
+            SessionSlot::stop_idle_pump(&slot).await;
+            let sink = self.history_sink_for(workspace_id, session_id, is_roost);
+            self.execute_cancel_action_sequence(
+                workspace_id,
+                session_id,
+                &slot,
+                &sink,
+                Some(&warm.port),
+                actions,
+            )
+            .await;
+            warm.active_generation
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            matches!(
+                tokio::task::spawn_blocking(move || warm.port.terminate()).await,
+                Ok(Ok(()))
+            )
+        };
+        // An ownership handoff finishing the drain also needs this per-slot lock.
+        drop(retire_guard);
+        let drain_wait = self.cancel_drain_timeout + self.settling_timeout + Duration::from_secs(2);
+        wait_for_slot_drain_finish(&slot, drain_wait).await;
+        let drained = {
+            let mut guard = slot.lock();
+            guard.resolved_workdir = None;
+            drop(guard.worktree_lease.take());
+            !guard.drain_active && !guard.ownership_lost
+        };
+        let (evicted, rescan_requested) =
+            evict_slot_and_take_rescan(&self.slots, workspace_id, session_id, &slot);
+        if evicted {
+            self.push_presence(&workspace_id.0, session_id, None);
+        }
+        if stopped && drained && evicted {
+            StopInstanceOutcome::Stopped { rescan_requested }
+        } else {
+            StopInstanceOutcome::Unconfirmed
+        }
+    }
+
     pub(crate) async fn archive_session(&self, workspace_id: &WorkspaceId, session_id: &str) {
         self.close_session_all_resources(workspace_id, session_id, true)
             .await;

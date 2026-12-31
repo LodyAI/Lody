@@ -907,6 +907,7 @@ fn sessions_query_and_row_detail_round_trip_and_reject_invalid_inputs() -> Resul
             active_turn_id: Some("t9".into()),
             is_pinned: false,
             unread: false,
+            failed_user_msg_id: None,
         },
         RowDetail::Message {
             role: "assistant".into(),

@@ -448,8 +448,9 @@ pub(crate) fn parse_meta_session_info(
 
 mod meta_io;
 pub(crate) use meta_io::{
-    create_session_meta_if_absent, is_meta_doc_deleted, list_session_meta_fields,
-    read_session_meta_entry, read_session_meta_fields, update_loro_session_meta_fields,
+    create_session_meta_if_absent, create_session_meta_if_absent_guarded, is_meta_doc_deleted,
+    list_session_meta_fields, read_session_meta_entry, read_session_meta_fields,
+    update_loro_session_meta_fields, update_loro_session_meta_fields_guarded,
     write_session_meta_entry,
 };
 
@@ -990,6 +991,7 @@ fn mutate_roost_session_entries_locked(
             input_config,
             timestamp,
             e2ee_intent,
+            items,
         } => {
             let entry = write::user_turn_entry(
                 turn_id,
@@ -997,7 +999,7 @@ fn mutate_roost_session_entries_locked(
                 None,
                 "pending",
                 text,
-                None,
+                items.as_deref(),
                 input_config,
                 timestamp,
                 e2ee_intent.as_deref(),
@@ -2126,6 +2128,7 @@ pub(crate) fn mutate_loro_session_doc(
             input_config,
             timestamp,
             e2ee_intent,
+            items,
         } => {
             let (start, _) =
                 find_history_entry_index_and_map(&history, from_turn_id).ok_or_else(|| {
@@ -2152,7 +2155,7 @@ pub(crate) fn mutate_loro_session_doc(
                 None,
                 "pending",
                 text,
-                None,
+                items.as_deref(),
                 input_config,
                 timestamp,
                 e2ee_intent.as_deref(),

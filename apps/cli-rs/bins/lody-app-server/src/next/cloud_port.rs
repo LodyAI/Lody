@@ -1,6 +1,6 @@
 //! Only the desktop service can construct this source. Cookies, bearer tokens,
 //! role replies, member lists and profile URLs never enter renderer responses.
-use super::{Admission, DEADLINE, Directory, Error, Owner, Row, Session, Source};
+use super::{Admission, DEADLINE, Directory, Error, Owner, Row, Session, Source, account};
 use crate::{
     auth::DesktopHostCoordinator, connected_rpc::ProfileE2eeCloudRpc,
     ports::RemoteDesktopHostBridge,
@@ -22,8 +22,15 @@ use lody_env::{HostEnv, InstallationPlatform};
 use lody_ports::{
     ClockPort, PlatformCapability, PortError, PortErrorKind, WorkspaceId, WorkspaceSecurityMode,
 };
-use serde_json::Value;
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 const MAX_ROWS: usize = 4096;
 
@@ -124,6 +131,42 @@ impl Connected {
         })
         .await
         .map_err(|_| Error::Unconfirmed)
+    }
+
+    async fn query_account(&self, owner: &Owner, path: &str, args: &Value) -> Result<Value, Error> {
+        let url = self
+            .profile
+            .control_api_url()
+            .and_then(|api| api.convex_rpc_url("query"))
+            .map_err(|_| Error::Unconfirmed)?;
+        let login_changed = AtomicBool::new(false);
+        let (args, url, login_changed) = (args, &url, &login_changed);
+        let value = with_convex_auth_retry(self.rpc.as_ref(), |bearer| async move {
+            let valid =
+                bearer.as_deref().and_then(parse_jwt_sub).as_deref() == Some(owner.user.0.as_str());
+            if !valid || self.epoch() != Some(owner.epoch) {
+                login_changed.store(true, Ordering::SeqCst);
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "desktop login changed",
+                ));
+            }
+            post_convex_rpc(&self.http, url, path, args, bearer.as_deref()).await
+        })
+        .await
+        .map_err(|err| {
+            if login_changed.load(Ordering::SeqCst) {
+                Error::Stale
+            } else if err.kind == PortErrorKind::Unauthorized {
+                Error::Unauthorized
+            } else {
+                Error::Unconfirmed
+            }
+        })?;
+        if self.epoch() != Some(owner.epoch) {
+            return Err(Error::Stale);
+        }
+        Ok(value)
     }
 }
 
@@ -235,6 +278,78 @@ impl Source for Connected {
         })
         .await
         .map_err(|_| Error::Unconfirmed)?
+    }
+
+    fn account_supports(&self, capability: PlatformCapability) -> bool {
+        self.profile.supports(capability)
+    }
+
+    async fn account_member(&self, session: &Session, ws: &WorkspaceId) -> Result<(), Error> {
+        // Check the current session's own role. Neither the renderer nor the
+        // directory can nominate a different user for the membership lookup.
+        let role = self
+            .organizations
+            .role(&session.token, ws, &session.owner.user)
+            .await
+            .map_err(|err| match err.kind {
+                PortErrorKind::Unauthorized => Error::Unauthorized,
+                _ => Error::Unconfirmed,
+            })?;
+        match role.as_deref() {
+            Some("owner" | "admin" | "member" | "guest") => Ok(()),
+            None => Err(Error::Unauthorized),
+            _ => Err(Error::Unconfirmed),
+        }
+    }
+
+    async fn account_profile(&self, session: &Session) -> Result<Value, Error> {
+        let raw = self
+            .organizations
+            .session(&session.token, account::MAX_RESPONSE_BYTES)
+            .await
+            .map_err(|err| match err.kind {
+                PortErrorKind::Unauthorized => Error::Unauthorized,
+                PortErrorKind::InvalidInput => Error::BudgetTooSmall,
+                _ => Error::Unconfirmed,
+            })?;
+        if self.epoch() != Some(session.owner.epoch) {
+            return Err(Error::Stale);
+        }
+        let dto = account::project_profile(&session.owner.user.0, &raw)?;
+        serde_json::to_value(dto).map_err(|_| Error::Unconfirmed)
+    }
+
+    async fn account_entitlement(
+        &self,
+        session: &Session,
+        ws: &WorkspaceId,
+    ) -> Result<Value, Error> {
+        let raw = self
+            .query_account(
+                &session.owner,
+                "billing:getWorkspaceBillingEntitlement",
+                &json!({ "workspaceId": ws.0 }),
+            )
+            .await?;
+        let dto = account::project_entitlement(&ws.0, &raw)?;
+        serde_json::to_value(dto).map_err(|_| Error::Unconfirmed)
+    }
+
+    async fn account_usage(
+        &self,
+        session: &Session,
+        ws: &WorkspaceId,
+        range: account::UsageRange,
+    ) -> Result<Value, Error> {
+        let raw = self
+            .query_account(
+                &session.owner,
+                "usage:getWorkspaceUsageSummary",
+                &json!({ "workspaceId": ws.0, "range": range.as_str() }),
+            )
+            .await?;
+        let dto = account::project_usage(&ws.0, range, &session.owner.user.0, &raw)?;
+        serde_json::to_value(dto).map_err(|_| Error::Unconfirmed)
     }
 }
 

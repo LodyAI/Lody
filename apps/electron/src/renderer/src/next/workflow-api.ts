@@ -32,6 +32,75 @@ export interface WorkflowApi {
 
 export const WORKFLOW_DEFAULT_LIMIT = 20
 export const WORKFLOW_MAX_LIMIT = 50
+export const WORKFLOW_MAX_CURSOR_HISTORY = 64
+
+export type WorkflowPageCursor = string | number | undefined
+
+export interface WorkflowPageState {
+  kind: WorkflowResourceKind
+  items: WorkflowResourceItem[]
+  cursor: WorkflowPageCursor
+  history: WorkflowPageCursor[]
+  nextCursor?: string
+  nextOffset?: number
+}
+
+export function emptyWorkflowPageState(kind: WorkflowResourceKind): WorkflowPageState {
+  return { kind, items: [], cursor: undefined, history: [] }
+}
+
+export function applyWorkflowPageResult(
+  kind: WorkflowResourceKind,
+  cursor: WorkflowPageCursor,
+  history: readonly WorkflowPageCursor[],
+  res: WorkflowResourcesResponse,
+  limit = WORKFLOW_DEFAULT_LIMIT
+): WorkflowPageState {
+  const safeLimit = Math.max(1, Math.min(WORKFLOW_MAX_LIMIT, limit))
+  const items = res.items.slice(0, safeLimit)
+  const boundedHistory = history.slice(0, WORKFLOW_MAX_CURSOR_HISTORY)
+  const state: WorkflowPageState = {
+    kind,
+    items,
+    cursor,
+    history: boundedHistory
+  }
+  const canPushMore = boundedHistory.length < WORKFLOW_MAX_CURSOR_HISTORY
+  if (kind === 'schedule') {
+    const candidate = res.nextOffset
+    if (
+      canPushMore &&
+      candidate !== undefined &&
+      candidate !== cursor &&
+      (typeof cursor !== 'number' || candidate > cursor) &&
+      !boundedHistory.includes(candidate)
+    ) {
+      state.nextOffset = candidate
+    }
+  } else {
+    const candidate = res.nextCursor
+    if (
+      canPushMore &&
+      candidate !== undefined &&
+      candidate !== cursor &&
+      !boundedHistory.includes(candidate)
+    ) {
+      state.nextCursor = candidate
+    }
+  }
+  return state
+}
+
+export function shouldClearWorkflowOnError(error: unknown): boolean {
+  const code = error instanceof Error ? error.message : String(error)
+  return (
+    code === 'unauthorized' ||
+    code === 'stale' ||
+    code === 'closed' ||
+    code === 'forbidden' ||
+    code === 'revoked'
+  )
+}
 
 const MAX_TEXT_BYTES = 1024
 const encoder = new TextEncoder()
@@ -168,13 +237,20 @@ export function sanitizeResourcesResponse(
     } else if (
       page?.hasMore === true &&
       typeof page.offset === 'number' &&
-      Number.isInteger(page.offset)
+      Number.isInteger(page.offset) &&
+      items.length > 0
     ) {
       out.nextOffset = Math.max(0, page.offset) + items.length
     }
   } else {
     const cursor = page?.nextCursor ?? page?.next
-    if (typeof cursor === 'string' && cursor.length > 0 && !hasControlChars(cursor)) {
+    if (
+      typeof cursor === 'string' &&
+      cursor.length > 0 &&
+      cursor.length <= 256 &&
+      cursor.trim() === cursor &&
+      !hasControlChars(cursor)
+    ) {
       out.nextCursor = cursor
     }
   }

@@ -5,6 +5,7 @@ export type SessionAction =
   | { sessionId: string; action: 'archive'; archived: boolean }
   | { sessionId: string; action: 'pin'; pinned: boolean }
   | { sessionId: string; action: 'markRead' }
+  | { sessionId: string; action: 'acknowledgeFailure'; failedUserMsgId: string }
 
 export type SessionActionResult = true
 export type SessionEdit = {
@@ -48,6 +49,13 @@ export function projectSessionEdits(rows: Row[], edits: SessionEdits): Row[] {
         break
       case 'markRead':
         next.push({ ...row, detail: { ...detail, unread: false } })
+        break
+      case 'acknowledgeFailure':
+        next.push(
+          detail.failedUserMsgId === cmd.failedUserMsgId
+            ? { ...row, detail: { ...detail, failedUserMsgId: null } }
+            : row
+        )
         break
     }
   }

@@ -34,6 +34,10 @@ enum Action {
     MarkUnread {
         session_id: SessionId,
     },
+    AcknowledgeFailure {
+        session_id: SessionId,
+        failed_user_msg_id: String,
+    },
     Pin {
         session_id: SessionId,
         pinned: bool,
@@ -55,11 +59,22 @@ impl Action {
                 return Err(Error::InvalidRequest);
             }
         }
+        if let Self::AcknowledgeFailure {
+            failed_user_msg_id, ..
+        } = self
+            && (failed_user_msg_id.is_empty()
+                || failed_user_msg_id.len() > 128
+                || failed_user_msg_id.trim() != failed_user_msg_id
+                || failed_user_msg_id.chars().any(char::is_control))
+        {
+            return Err(Error::InvalidRequest);
+        }
         let id = match self {
             Self::Rename { session_id, .. }
             | Self::Archive { session_id, .. }
             | Self::MarkRead { session_id }
             | Self::MarkUnread { session_id }
+            | Self::AcknowledgeFailure { session_id, .. }
             | Self::Pin { session_id, .. }
             | Self::Related { session_id } => session_id,
             Self::Batch { .. } => return Err(Error::InvalidRequest),
@@ -134,6 +149,22 @@ impl Action {
                     set("lastSeenFailedUserMsgId", json!(failed));
                 }
             }
+            Self::AcknowledgeFailure {
+                failed_user_msg_id, ..
+            } => {
+                if local_roost::archived(meta) {
+                    return Err(Error::InvalidRequest);
+                }
+                let current_failed = meta
+                    .get("lastFailedUserMsgId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or(Error::Stale)?;
+                if current_failed != failed_user_msg_id.as_str() {
+                    return Err(Error::Stale);
+                }
+                set("lastSeenFailedUserMsgId", json!(failed_user_msg_id));
+            }
             Self::MarkUnread { .. } | Self::Batch { .. } | Self::Related { .. } => {
                 return Err(Error::InvalidRequest);
             }
@@ -144,6 +175,9 @@ impl Action {
 
 impl Host {
     pub(super) async fn manage(&self, data: Value) -> Result<Value, Error> {
+        if super::terminate::is_action(&data) {
+            return Box::pin(self.terminate(data)).await;
+        }
         let action: Action = parse(data)?;
         match action {
             Action::Batch {
@@ -283,5 +317,63 @@ mod tests {
         assert!(fields["unreadMessageAt"].is_null());
         fields.insert("unreadMessageAt".into(), json!(150));
         assert_eq!(action.patch(fields, 160)["lastReadAt"], 150);
+    }
+
+    #[test]
+    fn acknowledge_failure_matches_exact_id_without_advancing_last_read_at() {
+        let cmd = json!({"action":"acknowledgeFailure","sessionId":"s","failedUserMsgId":"err-1"});
+        let action: Action = parse(cmd.clone()).unwrap();
+        assert_eq!(action.session_id().unwrap().0, "s");
+        for extra in ["userId", "machineId", "lastReadAt"] {
+            let mut forged = cmd.clone();
+            forged[extra] = json!("bad");
+            assert!(parse::<Action>(forged).is_err());
+        }
+        for bad_id in [
+            "".to_owned(),
+            " err-1 ".to_owned(),
+            "err\n1".to_owned(),
+            "x".repeat(257),
+        ] {
+            let bad = Action::AcknowledgeFailure {
+                session_id: SessionId("s".into()),
+                failed_user_msg_id: bad_id,
+            };
+            assert!(matches!(bad.session_id(), Err(Error::InvalidRequest)));
+        }
+
+        let mut meta = json!({
+            "lastReadAt": 50,
+            "lastMessageAt": 200,
+            "lastFailedUserMsgId": "err-1",
+            "lastHandledUserMsgId": "newer-ok"
+        });
+        let fields = meta.as_object_mut().unwrap();
+        let patch = action.try_patch(fields, 300).unwrap();
+        assert_eq!(patch.len(), 1);
+        assert_eq!(patch["lastSeenFailedUserMsgId"], "err-1");
+        assert!(!patch.contains_key("lastReadAt"));
+        fields.extend(patch);
+        assert_eq!(fields["lastReadAt"], 50);
+        assert_eq!(fields["lastFailedUserMsgId"], "err-1");
+        assert!(action.try_patch(fields, 301).unwrap().is_empty());
+
+        let stale = Action::AcknowledgeFailure {
+            session_id: SessionId("s".into()),
+            failed_user_msg_id: "err-other".into(),
+        };
+        assert!(matches!(stale.try_patch(fields, 302), Err(Error::Stale)));
+
+        let missing = json!({"lastReadAt": 50});
+        assert!(matches!(
+            action.try_patch(missing.as_object().unwrap(), 302),
+            Err(Error::Stale)
+        ));
+
+        let archived = json!({"isArchived": true, "lastFailedUserMsgId": "err-1"});
+        assert!(matches!(
+            action.try_patch(archived.as_object().unwrap(), 302),
+            Err(Error::InvalidRequest)
+        ));
     }
 }

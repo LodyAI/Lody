@@ -732,6 +732,28 @@ mod tests {
         );
     }
 
+    fn seed_ledger(store: &NextPendingStore, scope: &PendingScope, entries: Vec<StoredEntry>) {
+        let digest = scope.digest_hex().expect("digest");
+        let ordered: BTreeMap<String, StoredEntry> = entries
+            .into_iter()
+            .map(|entry| (entry.input_id.clone(), entry))
+            .collect();
+        store
+            .save_entries(scope, &digest, &ordered)
+            .expect("seed ledger");
+    }
+
+    fn seeded_entry(scope: &PendingScope, n: u64, state: PendingState) -> StoredEntry {
+        StoredEntry {
+            input_id: id(u128::from(n)),
+            session_id: scope.session_id.0.clone(),
+            recorded_at_ms: n,
+            updated_at_ms: n,
+            state,
+            binding: None,
+        }
+    }
+
     #[test]
     fn tombstone_and_rejected_retention_are_bounded_without_blocking() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -739,7 +761,17 @@ mod tests {
         let s = scope("local:owner", "local", "m-1", "sess-1");
         let other = scope("local:owner", "local", "m-1", "sess-2");
 
-        for i in 0..(MAX_TOMBSTONE_ENTRIES + 5) {
+        // Prefill to one below the tombstone cap to avoid hundreds of redundant fsyncs,
+        // then exercise the final entries across the cap through the real API.
+        let prefill_tombstones = (0..(MAX_TOMBSTONE_ENTRIES - 1))
+            .map(|i| {
+                let ts = u64::try_from(i + 1).expect("u64");
+                seeded_entry(&s, ts, PendingState::Dismissed)
+            })
+            .collect();
+        seed_ledger(&store, &s, prefill_tombstones);
+
+        for i in (MAX_TOMBSTONE_ENTRIES - 1)..(MAX_TOMBSTONE_ENTRIES + 5) {
             let cur = id(u128::try_from(i + 1).expect("u128"));
             let ts = u64::try_from(i + 1).expect("u64");
             assert_eq!(store.freeze(&s, &cur, ts), Ok(None));
@@ -758,7 +790,24 @@ mod tests {
             Ok(Some(Receipt::Unknown))
         );
 
-        for i in 0..(MAX_RESOLVED_RETAINED + 5) {
+        let mut combined: Vec<StoredEntry> = store
+            .load_entries(&s, &s.digest_hex().expect("digest"))
+            .expect("reload tombstones")
+            .into_values()
+            .collect();
+        for i in 0..(MAX_RESOLVED_RETAINED - 1) {
+            let ts = u64::try_from(10_000 + i).expect("u64");
+            combined.push(seeded_entry(
+                &s,
+                ts,
+                PendingState::Confirmed {
+                    receipt: Receipt::Rejected,
+                },
+            ));
+        }
+        seed_ledger(&store, &s, combined);
+
+        for i in (MAX_RESOLVED_RETAINED - 1)..(MAX_RESOLVED_RETAINED + 5) {
             let cur = id(u128::try_from(10_000 + i).expect("u128"));
             let ts = u64::try_from(10_000 + i).expect("u64");
             assert_eq!(store.freeze(&s, &cur, ts), Ok(None));
@@ -837,15 +886,26 @@ mod tests {
         let store = NextPendingStore::new(dir.path());
         let s = scope("local:owner", "local", "m-1", "sess-1");
 
-        for i in 0..MAX_UNRESOLVED_ENTRIES {
-            store
-                .freeze(
-                    &s,
-                    &id(u128::try_from(i + 1).expect("u128")),
-                    u64::try_from(i).expect("u64"),
-                )
-                .expect("within cap");
-        }
+        // Prefill to one below the unresolved cap, then hit the real cap via freeze.
+        let prefill_unresolved = (0..(MAX_UNRESOLVED_ENTRIES - 1))
+            .map(|i| {
+                let n = u64::try_from(i + 1).expect("u64");
+                StoredEntry {
+                    recorded_at_ms: u64::try_from(i).expect("u64"),
+                    updated_at_ms: u64::try_from(i).expect("u64"),
+                    ..seeded_entry(&s, n, PendingState::InFlight)
+                }
+            })
+            .collect();
+        seed_ledger(&store, &s, prefill_unresolved);
+        let last_idx = MAX_UNRESOLVED_ENTRIES - 1;
+        store
+            .freeze(
+                &s,
+                &id(u128::try_from(last_idx + 1).expect("u128")),
+                u64::try_from(last_idx).expect("u64"),
+            )
+            .expect("within cap");
         assert_eq!(store.freeze(&s, &id(99_999), 99_999), Err(Error::Busy));
         assert_eq!(
             store.list_unresolved(

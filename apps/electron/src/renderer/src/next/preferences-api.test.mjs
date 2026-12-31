@@ -10,9 +10,12 @@ import {
   buildProjectDefaultMcpChange,
   buildSessionPinChange,
   buildSessionTitleSet,
+  emptyPreferencesViewState,
+  isPreferenceAccessLostError,
   mergePreferenceEntries,
   parseMcpServerIdListInput,
   preferencesApi,
+  reducePreferenceFailure,
   validateMcpServerIds
 } from './preferences-api.ts'
 
@@ -175,4 +178,34 @@ void test('preferencesApi enforces scope, CAS, read-only, bounds, and merge sema
     { key: 'session.title', effective: 'Old' },
     { key: 'session.isPinned', effective: true }
   ])
+})
+
+void test('reducePreferenceFailure clears state only on access loss and preserves drafts on stale CAS', () => {
+  const populated = {
+    entries: [{ key: 'session.title', effective: 'Current' }],
+    gaps: [{ scope: 'workspace', reason: 'unsupported', detail: 'n/a' }],
+    nextCursor: 'cursor-2',
+    titleDraft: 'My Draft',
+    mcpDraft: 'mcp-a'
+  }
+
+  for (const code of ['unauthorized', 'closed']) {
+    const err = new Error(code)
+    assert.equal(isPreferenceAccessLostError(err), true)
+    const out = reducePreferenceFailure(populated, err)
+    assert.equal(out.accessLost, true)
+    assert.equal(out.retryableConflict, false)
+    assert.deepEqual(out.state, emptyPreferencesViewState())
+  }
+
+  const stale = reducePreferenceFailure(populated, new Error('stale'))
+  assert.equal(isPreferenceAccessLostError(new Error('stale')), false)
+  assert.equal(stale.accessLost, false)
+  assert.equal(stale.retryableConflict, true)
+  assert.deepEqual(stale.state, populated)
+
+  const busy = reducePreferenceFailure(populated, new Error('busy'))
+  assert.equal(busy.accessLost, false)
+  assert.equal(busy.retryableConflict, false)
+  assert.deepEqual(busy.state, populated)
 })

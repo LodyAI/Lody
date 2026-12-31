@@ -36,6 +36,7 @@ import {
   type BoundedListPage
 } from './cloud-list-paging'
 import { CloudAccount } from './CloudAccount'
+import { CloudAccountDetails } from './CloudAccountDetails'
 import { CloudComposer } from './CloudComposer'
 import { CloudCreate } from './CloudCreate'
 import { CloudPairing } from './CloudPairing'
@@ -70,6 +71,7 @@ export type CloudScopedCall = <T>(
 ) => Promise<T>
 
 const PAIRING_OPS = new Set(['pairStart', 'pairCheck', 'pairCancel', 'pairInspect'])
+const ACCOUNT_OPS = new Set(['accountProfile', 'accountEntitlement', 'accountUsage'])
 
 function composerStorageKey(workspaceId: string, sessionId: string, encrypted: boolean): string {
   return `${encrypted ? 'encrypted' : 'plain'}\0${workspaceId}\0${sessionId}`
@@ -155,6 +157,8 @@ const COPY = {
     closeHistory: 'Close history',
     older: 'Older',
     newer: 'Newer',
+    continueOlder: 'Continue to older messages',
+    continueNewer: 'Continue to newer messages',
     latest: 'Latest',
     noMessages: 'No messages yet',
     partialEmpty: 'Empty slice — continue paging',
@@ -239,6 +243,8 @@ const COPY = {
     closeHistory: '关闭历史',
     older: '更早',
     newer: '较新',
+    continueOlder: '继续加载更早消息',
+    continueNewer: '继续加载较新消息',
     latest: '最新',
     noMessages: '暂无消息',
     partialEmpty: '当前分片为空，可继续翻页',
@@ -468,12 +474,14 @@ export function CloudEntry({ connect = connectCloud, locale }: CloudEntryProps) 
   const [historyId, setHistoryId] = useState<string | null>(null)
   const historyPageRef = useRef<CloudHistoryPage | null>(null)
   const [historyPage, setHistoryPage] = useState<CloudHistoryPage | null>(null)
+  const [historyProgress, setHistoryProgress] = useState<'before' | 'after' | null>(null)
   const historyLoadingRef = useRef(false)
   const [historyLoading, setHistoryLoading] = useState(false)
   const [historyError, setHistoryError] = useState<CloudErrorCode | null>(null)
 
   const updateHistoryPage = useCallback((next: CloudHistoryPage | null) => {
     historyPageRef.current = next
+    setHistoryProgress(null)
     setHistoryPage(next)
   }, [])
 
@@ -1388,7 +1396,10 @@ export function CloudEntry({ connect = connectCloud, locale }: CloudEntryProps) 
       if (at !== 'tail') {
         const currentPage = historyPageRef.current
         const step = validateHistoryStep(
-          prevHistory && currentPage
+          prevHistory &&
+            prevHistory.scopeId === activeScopeId &&
+            prevHistory.sessionId === sessionId &&
+            currentPage
             ? {
                 historyId: prevHistory.historyId,
                 revision: currentPage.revision,
@@ -1446,6 +1457,20 @@ export function CloudEntry({ connect = connectCloud, locale }: CloudEntryProps) 
               historyId: res.historyId
             })
           }
+          return
+        }
+        if (
+          !isTail &&
+          (historyRef.current !== prevHistory ||
+            historyPageRef.current?.revision !== expectedRevision)
+        ) {
+          return
+        }
+        if (res.page === null) {
+          // Keep the same page, its opaque edge and the outstanding historyWait.
+          // Another explicit click advances the next bounded segment.
+          historyTokenRef.current = token
+          setHistoryProgress('before' in res.catchingUp ? 'before' : 'after')
           return
         }
         historyRef.current = {
@@ -1556,6 +1581,7 @@ export function CloudEntry({ connect = connectCloud, locale }: CloudEntryProps) 
             }
             if (res.changed) {
               // Clear page and cursors immediately, then load a fresh tail only while visible.
+              guardRef.current.nextHistory()
               clearHistoryState()
               if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
                 void loadHistoryRef.current?.(
@@ -1589,12 +1615,15 @@ export function CloudEntry({ connect = connectCloud, locale }: CloudEntryProps) 
               fromWait: true,
               busyRetryUsed: true
             })
+            // Retire any continuation still in flight, even when its caller
+            // receives a progress reply after this observation was invalidated.
+            const retired = guardRef.current.nextHistory()
             clearHistoryState()
             if (action === 'revoke') {
               clearAllInMemoryDrafts()
               revokeAndClear('revoked', code)
             } else if (action === 'probeScope') {
-              void probeHistoryScope(code, watchToken, watchWorkspaceId, watchEncrypted)
+              void probeHistoryScope(code, retired, watchWorkspaceId, watchEncrypted)
             } else {
               setHistoryError(code)
             }
@@ -1759,6 +1788,21 @@ export function CloudEntry({ connect = connectCloud, locale }: CloudEntryProps) 
     return await conn.send(data as CloudRequest)
   }, [])
 
+  const accountCall = useCallback(async (data: unknown): Promise<unknown> => {
+    const conn = connRef.current
+    if (!conn?.send) throw new Error('closed')
+    if (
+      typeof data !== 'object' ||
+      data === null ||
+      Array.isArray(data) ||
+      typeof (data as { op?: unknown }).op !== 'string' ||
+      !ACCOUNT_OPS.has((data as { op: string }).op)
+    ) {
+      throw new Error('invalidRequest')
+    }
+    return await conn.send(data as CloudRequest)
+  }, [])
+
   const handleCloseSessions = useCallback(() => {
     const conn = connRef.current
     const activeScope = scopeIdRef.current
@@ -1839,6 +1883,17 @@ export function CloudEntry({ connect = connectCloud, locale }: CloudEntryProps) 
               void establishConnection(true)
             }}
           />
+          {isVerified && connRef.current?.send ? (
+            <CloudAccountDetails
+              key={`${identityEpochRef.current}\0${selectedWorkspace?.workspaceId ?? ''}`}
+              workspaceId={selectedWorkspace?.workspaceId ?? null}
+              call={accountCall}
+              locale={locale ?? detectLocale()}
+              onRevoked={(code) => {
+                revokeAndClear(code === 'unauthorized' ? 'revoked' : 'disconnected', code)
+              }}
+            />
+          ) : null}
           <button
             type="button"
             className="nxc-btn"
@@ -2389,7 +2444,7 @@ export function CloudEntry({ connect = connectCloud, locale }: CloudEntryProps) 
                             }
                           }}
                         >
-                          {text.older}
+                          {historyProgress === 'before' ? text.continueOlder : text.older}
                         </button>
                         <button
                           type="button"
@@ -2403,7 +2458,7 @@ export function CloudEntry({ connect = connectCloud, locale }: CloudEntryProps) 
                             }
                           }}
                         >
-                          {text.newer}
+                          {historyProgress === 'after' ? text.continueNewer : text.newer}
                         </button>
                       </div>
                     ) : null}

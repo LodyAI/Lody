@@ -4,6 +4,31 @@ export const MAX_REPO_REF_BYTES = 256
 export const MAX_REPO_QUERY_BYTES = 128
 export const MAX_REPO_ID_BYTES = 128
 export const MAX_REPO_COMMIT_MSG_BYTES = 4096
+export const MAX_REPO_CURSOR_STACK = 32
+
+const AUTH_LOSS_CODES = new Set(['unauthorized', 'closed', 'revoked'])
+
+export function isRepoAuthLossError(error: unknown): boolean {
+  const code =
+    error instanceof Error ? error.message.trim() : typeof error === 'string' ? error.trim() : ''
+  return AUTH_LOSS_CODES.has(code)
+}
+
+export function isRepoStaleError(error: unknown): boolean {
+  const code =
+    error instanceof Error ? error.message.trim() : typeof error === 'string' ? error.trim() : ''
+  return code === 'stale'
+}
+
+export function pushRepoCursor(
+  stack: readonly (string | undefined)[],
+  cursor: string | undefined
+): (string | undefined)[] {
+  const next = [...stack, cursor]
+  return next.length > MAX_REPO_CURSOR_STACK
+    ? next.slice(next.length - MAX_REPO_CURSOR_STACK)
+    : next
+}
 
 export interface RepoCapabilities {
   read: boolean

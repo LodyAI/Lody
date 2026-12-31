@@ -32,17 +32,19 @@ import { verifyNewSessionDraft } from './next-composer'
 import { verifyNextProvider } from './next-provider'
 import { exerciseDrafts } from './next-drafts'
 import { verifyNextPermission } from './next-permission'
+import { verifyNextInstance } from './next-instance'
 import { verifyNextDaily } from './next-daily'
 import { verifyNextRelations } from './next-relations'
 import { verifyNextAutomation } from './next-automation'
 import { verifyNextBots } from './next-bots'
+import { verifyNextProjectFilter } from './next-project-filter'
 import { verifyNextWorkflow } from './next-workflow'
 import { verifyNextAssets } from './next-assets'
 import { verifyNextQuotes } from './next-quotes'
 import { verifyNextProposal } from './next-proposal'
 import { verifyNextSearch } from './next-search'
 import { verifyNextOrganize } from './next-organize'
-import { verifyNextBranch } from './next-branch'
+import { verifyNextBranch, verifyNextRichEdit } from './next-branch'
 import { verifyNextDiff } from './next-diff'
 import { verifyNextProjectWorktrees, verifyNextRepository } from './next-repository'
 import { verifyNextPreferences } from './next-preferences'
@@ -239,6 +241,7 @@ async function readSessionRows(page: Page): Promise<{ id: string; text: string }
 const ACTIVE_SESSION_COUNT = 60
 
 interface ListIndexEvent {
+  catalog: boolean
   rebuild: boolean
   examined: number
   visited: number
@@ -276,6 +279,7 @@ function readListIndexEvents(lines: string[]): ListIndexEvent[] {
   return parseTraceFields(lines, 'Next session list index').map((fields) => {
     expect(typeof fields.rebuild, 'rebuild').toBe('boolean')
     return {
+      catalog: fields.catalog === true,
       rebuild: fields.rebuild as boolean,
       examined: expectInt(fields.examined, 'examined'),
       visited: expectInt(fields.visited, 'visited'),
@@ -288,7 +292,8 @@ function readListIndexEvents(lines: string[]): ListIndexEvent[] {
 function assertListIndexSlice(events: ListIndexEvent[], maxRebuilds: number): void {
   expect(events.filter((e) => e.rebuild).length).toBeLessThanOrEqual(maxRebuilds)
   for (const event of events) {
-    expect(event.rows).toBe(ACTIVE_SESSION_COUNT)
+    // Catalog updates include the archived seed. Default views omit it.
+    expect(event.rows).toBe(ACTIVE_SESSION_COUNT + Number(event.catalog))
     if (!event.rebuild) {
       expect(event.examined).toBe(0)
       expect(event.visited).toBeLessThan(event.rows)
@@ -326,6 +331,8 @@ test('desktop next: queue, refresh, reorder, withdraw, stop, steer and interrupt
   runDesktop('s3'))
 test('desktop next: real approval and stale decisions across windows', async () =>
   runDesktop('permissions'))
+test('desktop next: stale termination and failure acknowledgement across windows', async () =>
+  runDesktop('instance'))
 test('desktop next: two windows edit a daily outline', async () => runDesktop('daily'))
 test('desktop next: bounded message search, labels and related sessions', async () =>
   runDesktop('find'))
@@ -363,6 +370,7 @@ async function runDesktop(
     | 'manage'
     | 's3'
     | 'permissions'
+    | 'instance'
     | 'daily'
     | 'find'
     | 'review'
@@ -475,9 +483,9 @@ async function runDesktop(
     await mkdir(homeDir, { recursive: true })
     await mkdir(profileDir, { recursive: true })
 
-    const toolsFixture = ['permissions', 'prefs', 'review', 'find', 'daily', 'tools'].includes(
-      fixture
-    )
+    const pairedFixture = fixture === 'permissions' || fixture === 'instance'
+    const toolsFixture =
+      pairedFixture || ['prefs', 'review', 'find', 'daily', 'tools'].includes(fixture)
     const seedEnv = buildLocalEnv(
       homeDir,
       dataDir,
@@ -493,7 +501,7 @@ async function runDesktop(
         ...(fixture === 'seeded' ||
         fixture === 'manage' ||
         fixture === 's3' ||
-        (toolsFixture && fixture !== 'prefs')
+        (toolsFixture && fixture !== 'prefs' && fixture !== 'find')
           ? []
           : ['--' + fixture])
       ],
@@ -532,16 +540,110 @@ async function runDesktop(
       LODY_ELECTRON_PLAINTEXT_AUTH_STORAGE: '1'
     })
 
+    const mainEntry = join(electronDir, 'out/main/index.js')
+    const badgeProbePath = fixture === 'manage' ? join(tmpRoot, 'badge-probe.cjs') : null
+    if (badgeProbePath) {
+      await writeFile(
+        badgeProbePath,
+        [
+          "const { app, BrowserWindow, ipcMain } = require('electron')",
+          'app.setAppPath(process.env.LODY_BADGE_PROBE_APP_PATH)',
+          'const osCalls = []',
+          'const ipcCalls = []',
+          'globalThis.__lodyBadgeSpy = osCalls',
+          'globalThis.__lodyBadgeIpcSpy = ipcCalls',
+          'const origCount = app.setBadgeCount.bind(app)',
+          'app.setBadgeCount = (count) => {',
+          '  osCalls.push(count ?? 0)',
+          '  return origCount(count)',
+          '}',
+          "if (process.platform === 'darwin' && app.dock) {",
+          '  const origDock = app.dock.setBadge.bind(app.dock)',
+          '  app.dock.setBadge = (text) => {',
+          "    osCalls.push(text === '' ? 0 : Number.parseInt(text, 10))",
+          '    return origDock(text)',
+          '  }',
+          '}',
+          'const origHandle = ipcMain.handle.bind(ipcMain)',
+          'ipcMain.handle = (channel, handler) =>',
+          '  origHandle(channel, (event, ...args) => {',
+          "    if (channel === 'app.setWindowBadge') {",
+          '      const win = BrowserWindow.fromWebContents(event.sender)',
+          '      ipcCalls.push({ windowId: win ? win.id : null, badge: args[0] })',
+          '    }',
+          '    return handler(event, ...args)',
+          '  })',
+          'require(process.env.LODY_BADGE_PROBE_MAIN)',
+          ''
+        ].join('\n')
+      )
+    }
+    const readBadgeSpy = async (
+      target: ElectronApplication
+    ): Promise<{
+      openIds: number[]
+      os: number[]
+      ipc: { windowId: number | null; badge: { unread: number; waiting: number } }[]
+    }> =>
+      target.evaluate(({ BrowserWindow }) => {
+        const g = globalThis as Record<string, unknown>
+        const openIds = BrowserWindow.getAllWindows()
+          .filter((win) => !win.isDestroyed())
+          .map((win) => win.id)
+        const os = Array.isArray(g.__lodyBadgeSpy) ? (g.__lodyBadgeSpy as number[]).slice() : []
+        const ipc = Array.isArray(g.__lodyBadgeIpcSpy)
+          ? (
+              g.__lodyBadgeIpcSpy as {
+                windowId: number | null
+                badge: { unread: number; waiting: number }
+              }[]
+            ).slice()
+          : []
+        return { openIds, os, ipc }
+      })
+    const expectBadge = async (
+      target: ElectronApplication,
+      expectedUnread: number,
+      expectedWindows: number,
+      timeout = 15000
+    ): Promise<void> => {
+      await expect
+        .poll(
+          async () => {
+            const { openIds, os, ipc } = await readBadgeSpy(target)
+            if (openIds.length !== expectedWindows) return false
+            if (ipc.some((entry) => entry.windowId === null)) return false
+            const byWindow = new Map<number, { unread: number; waiting: number }>()
+            for (const entry of ipc) {
+              byWindow.set(entry.windowId!, entry.badge)
+            }
+            const windowsOk = openIds.every((id) => {
+              const latest = byWindow.get(id)
+              return latest?.unread === expectedUnread && latest?.waiting === 0
+            })
+            const osOk = process.platform === 'win32' || os.at(-1) === expectedUnread
+            return windowsOk && osOk
+          },
+          { timeout }
+        )
+        .toBe(true)
+    }
     const launchDesktopApp = async (): Promise<ElectronApplication> => {
       const launched = await _electron.launch({
         executablePath,
         cwd: electronDir,
-        env: electronEnv,
+        env: badgeProbePath
+          ? {
+              ...electronEnv,
+              LODY_BADGE_PROBE_APP_PATH: electronDir,
+              LODY_BADGE_PROBE_MAIN: mainEntry
+            }
+          : electronEnv,
         args: [
           ...(process.platform === 'linux' && (process.env.CI || process.getuid?.() === 0)
             ? ['--no-sandbox', '--disable-dev-shm-usage']
             : []),
-          join(electronDir, 'out/main/index.js'),
+          badgeProbePath ?? mainEntry,
           '--user-data-dir=' + profileDir,
           '--lang=en-US',
           '--disable-background-networking',
@@ -896,12 +998,16 @@ async function runDesktop(
         timeout: 15000
       })
 
-      if (fixture === 'permissions') {
+      if (pairedFixture) {
         const second = await openSessionWindow(LARGE_SESSION_ID)
         await expect(second.getByTestId('next-message').last()).toContainText(NEWEST_MARKER)
-        await verifyNextPermission(first, second)
+        if (fixture === 'instance') {
+          await verifyNextInstance(first, second, tmpRoot, () => readAcpEvents(tmpRoot))
+        } else {
+          await verifyNextPermission(first, second)
+        }
         await second.close()
-        await sampleMemory('permissions-done', [['win-0', first]])
+        await sampleMemory(`${fixture}-done`, [['win-0', first]])
         await saveMeasurements()
         expect(pageErrors).toEqual([])
         expect(reactErrors).toEqual([])
@@ -924,8 +1030,11 @@ async function runDesktop(
         await verifyNextAssets(first)
         await verifyNextSearch(first)
         await verifyNextOrganize(first)
-        await verifyNextBranch(first)
         await verifyNextRelations(first)
+        await verifyNextBranch(first)
+        const rich = await openSessionWindow('next-session-58')
+        await verifyNextRichEdit(rich)
+        await rich.close()
         await sampleMemory('find-done', [['win-0', first]])
         await saveMeasurements()
         expect(pageErrors).toEqual([])
@@ -1003,11 +1112,15 @@ async function runDesktop(
         page.locator(`[data-testid="next-session-actions"][data-session-id="${MANAGE_SESSION_ID}"]`)
       const readIds = async (page: Page) => (await readSessionRows(page)).map((row) => row.id)
       const openSessionWindow = async (host: Page, label: string): Promise<Page> => {
-        const openingWin = app!.waitForEvent('window')
-        await host.evaluate(
-          (target) => Reflect.get(window, 'ipc').invoke('app.openWindow', target),
-          { workspace: workspaceId || 'local', sessionId: MANAGE_SESSION_ID }
+        const row = sessionRow(host)
+        await expect(row).toBeVisible({ timeout: 15000 })
+        await row.hover()
+        const openButton = host.locator(
+          `[data-testid="next-session-open-window"][data-session-id="${MANAGE_SESSION_ID}"]`
         )
+        await expect(openButton).toBeVisible({ timeout: 15000 })
+        const openingWin = app!.waitForEvent('window')
+        await openButton.click()
         const win = await openingWin
         attachWindowGuards(win)
         await monitorWindow(label, win)
@@ -1034,6 +1147,46 @@ async function runDesktop(
         second.getByRole('heading', { level: 1, name: MANAGE_SESSION_TITLE })
       ).toBeVisible({ timeout: 15000 })
       await expect(sessionRow(second)).toHaveAttribute('data-pinned', 'false')
+      await expectBadge(app!, ACTIVE_SESSION_COUNT, 2)
+
+      // Paging, search, and archive filter must not drift the deduplicated badge.
+      const badgeBeforeFilters = await readBadgeSpy(app!)
+      await first.getByTestId('next-list-next').click()
+      await expect(first.getByTestId('next-session')).toHaveCount(20, { timeout: 15000 })
+      await first.getByTestId('next-list-prev').click()
+      await expect(first.getByTestId('next-session')).toHaveCount(40, { timeout: 15000 })
+      const search = first.getByTestId('next-search')
+      await search.fill(SEARCH_SESSION_TITLE)
+      await expect(
+        first.getByTestId('next-session').filter({ hasText: SEARCH_SESSION_TITLE })
+      ).toBeVisible({ timeout: 15000 })
+      await search.fill('')
+      await expect(first.getByTestId('next-session')).toHaveCount(40, { timeout: 15000 })
+      await first.getByTestId('next-archived').click()
+      await expect(
+        first.getByTestId('next-session').filter({ hasText: ARCHIVED_SESSION_TITLE })
+      ).toBeVisible({ timeout: 15000 })
+      await first.getByTestId('next-archived').click()
+      await expect(first.getByTestId('next-session')).toHaveCount(40, { timeout: 15000 })
+      const afterFilters = await readBadgeSpy(app!)
+      expect(
+        afterFilters.ipc
+          .slice(badgeBeforeFilters.ipc.length)
+          .every(
+            (entry) =>
+              entry.windowId !== null &&
+              entry.badge.unread === ACTIVE_SESSION_COUNT &&
+              entry.badge.waiting === 0
+          )
+      ).toBe(true)
+      if (process.platform !== 'win32') {
+        expect(
+          afterFilters.os
+            .slice(badgeBeforeFilters.os.length)
+            .every((n) => n === ACTIVE_SESSION_COUNT)
+        ).toBe(true)
+        expect(afterFilters.os.every((n) => n <= ACTIVE_SESSION_COUNT)).toBe(true)
+      }
 
       // Pin in window 1: pinned row moves first while non-pinned relative order stays intact.
       await sessionActions(first).click()
@@ -1068,6 +1221,19 @@ async function runDesktop(
         await page.getByTestId('next-archived').click()
         await expect(sessionRow(page)).toHaveCount(0, { timeout: 15000 })
       }
+      await expectBadge(app!, ACTIVE_SESSION_COUNT - 1, 2)
+      const archivedBadge = await readBadgeSpy(app!)
+      expect(
+        archivedBadge.ipc.every(
+          (entry) =>
+            entry.windowId !== null &&
+            entry.badge.waiting === 0 &&
+            entry.badge.unread <= ACTIVE_SESSION_COUNT
+        )
+      ).toBe(true)
+      if (process.platform !== 'win32') {
+        expect(archivedBadge.os.every((n) => n <= ACTIVE_SESSION_COUNT)).toBe(true)
+      }
       await sampleMemory('manage-archived', [
         ['win-0', first],
         ['win-1', second]
@@ -1091,6 +1257,7 @@ async function runDesktop(
       await waitForConnection(restarted, 30000)
       await expect(restarted.getByTestId('next-session')).toHaveCount(40, { timeout: 30000 })
       await expect(sessionRow(restarted)).toHaveCount(0)
+      await expectBadge(app!, ACTIVE_SESSION_COUNT - 1, 1)
 
       await restarted.getByTestId('next-archived').click()
       await expect(sessionRow(restarted)).toContainText(renamedTitle, { timeout: 15000 })
@@ -1124,10 +1291,36 @@ async function runDesktop(
           })
           .toEqual(nonPinnedOrder)
       }
+      await expectBadge(app!, ACTIVE_SESSION_COUNT, 2)
+      await sessionActions(restarted).click()
+      await restarted.getByTestId('next-session-mark-read').click()
+      for (const page of [restarted, restartedSecond]) {
+        await expect(sessionRow(page)).toHaveAttribute('data-unread', 'false', { timeout: 15000 })
+      }
+      await expectBadge(app!, ACTIVE_SESSION_COUNT - 1, 2)
       await sampleMemory('manage-unarchived', [
         ['win-0-restarted', restarted],
         ['win-1-restarted', restartedSecond]
       ])
+      // Drain the last sample before the intentional close destroys its CDP session.
+      const monitored = watched.findIndex(([, page]) => page === restartedSecond)
+      expect(monitored).toBeGreaterThanOrEqual(0)
+      watched.splice(monitored, 1)
+      await sampling
+      await restartedSecond.close()
+      await expectBadge(app!, ACTIVE_SESSION_COUNT - 1, 1, 5000)
+      const finalBadge = await readBadgeSpy(app!)
+      expect(
+        finalBadge.ipc.every(
+          (entry) =>
+            entry.windowId !== null &&
+            entry.badge.waiting === 0 &&
+            entry.badge.unread <= ACTIVE_SESSION_COUNT
+        )
+      ).toBe(true)
+      if (process.platform !== 'win32') {
+        expect(finalBadge.os.every((n) => n <= ACTIVE_SESSION_COUNT)).toBe(true)
+      }
       await restarted.screenshot({ path: test.info().outputPath('managed.png') })
       await saveMeasurements()
       expect(pageErrors).toEqual([])
@@ -1201,6 +1394,7 @@ async function runDesktop(
 
     // 2. Search, archive toggle, sort, and group controls.
     await waitForListEvent(0, (e) => e.rebuild)
+    await verifyNextProjectFilter(first, readSeedField(seedResult.stdout, 'projectId'))
     const traceBeforeControls = (await trace()).length
     const search = first.getByTestId('next-search')
     await search.fill(ARCHIVED_SESSION_TITLE)

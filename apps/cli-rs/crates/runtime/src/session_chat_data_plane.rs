@@ -32,6 +32,22 @@ pub(crate) enum SessionStorageKind {
     NonLocal,
 }
 
+/// Exact identity of a live warm agent instance inside one `DaemonRuntime` lifetime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalSessionRuntimeInstance {
+    pub runtime_id: String,
+    pub agent_instance_id: String,
+    pub active_turn_id: Option<String>,
+    pub stopping: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalTerminateOutcome {
+    Stopped,
+    StaleOrMismatch,
+    Busy,
+}
+
 /// One admission attempt. Dropping it before commit abandons only this attempt.
 pub struct LocalRoostSubmission<'a> {
     runtime: &'a DaemonRuntime,
@@ -203,6 +219,127 @@ impl DaemonRuntime {
             config["configOptionValues"] = json!(options);
         }
         Ok(config)
+    }
+
+    fn authorized_local_runner(
+        &self,
+        caller: &VerifiedPrincipal,
+        machine: &MachineId,
+        ws: &WorkspaceId,
+        sid: &SessionId,
+    ) -> PortResult<(
+        &crate::loro_session_runner::LoroSessionRunner,
+        lody_ports::UserId,
+    )> {
+        let (owner, data) = self.authorize_local_roost(caller, machine, ws)?;
+        let meta = data
+            .read_session_meta_entry(ws, &sid.0)?
+            .filter(|meta| meta.session_id == sid.0)
+            .ok_or_else(|| PortError::new(PortErrorKind::Forbidden, "session unavailable"))?;
+        self.require_local_roost(caller, machine, ws, &meta)?;
+        let runner = self
+            .loro_runner
+            .as_ref()
+            .filter(|_| !self.root_cancel.is_cancelled())
+            .ok_or_else(|| PortError::capability_unavailable("sessionTerminate"))?;
+        Ok((runner, lody_ports::UserId(owner.to_owned())))
+    }
+
+    pub fn local_session_runtime_instance(
+        &self,
+        caller: &VerifiedPrincipal,
+        machine: &MachineId,
+        ws: &WorkspaceId,
+        sid: &SessionId,
+    ) -> PortResult<Option<LocalSessionRuntimeInstance>> {
+        let (runner, _) = self.authorized_local_runner(caller, machine, ws, sid)?;
+        Ok(runner
+            .session_runtime_instance(ws, &sid.0)
+            .map(|inst| LocalSessionRuntimeInstance {
+                runtime_id: self.code_collab_v3_host_instance.clone(),
+                agent_instance_id: inst.agent_instance_id,
+                active_turn_id: inst.active_turn_id,
+                stopping: inst.stopping,
+            }))
+    }
+
+    /// A window can close or time out after the runner has marked a slot stopping.
+    /// Once admitted, retirement and rescheduling belong to the daemon's scope.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn terminate_local_session_instance(
+        &self,
+        caller: &VerifiedPrincipal,
+        window_closed: tokio_util::sync::CancellationToken,
+        machine: &MachineId,
+        ws: &WorkspaceId,
+        sid: &SessionId,
+        expected_runtime_id: &str,
+        expected_agent_instance_id: &str,
+        expected_turn_id: Option<&str>,
+    ) -> PortResult<LocalTerminateOutcome> {
+        use crate::loro_session_runner::StopInstanceOutcome;
+
+        let unavailable = || PortError::capability_unavailable("sessionTerminate");
+        let spawner = self
+            .root_scope
+            .lock()
+            .as_ref()
+            .map(crate::TaskScope::spawner)
+            .ok_or_else(unavailable)?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let runtime = self.clone();
+        let caller = caller.clone();
+        let machine = machine.clone();
+        let ws = ws.clone();
+        let sid = sid.clone();
+        let runtime_id = expected_runtime_id.to_owned();
+        let instance = expected_agent_instance_id.to_owned();
+        let turn = expected_turn_id.map(str::to_owned);
+        drop(spawner.spawn_cooperative(move |shutdown| async move {
+            if tx.is_closed() || shutdown.is_cancelled() {
+                return;
+            }
+            let result = async {
+                let (runner, requester) =
+                    runtime.authorized_local_runner(&caller, &machine, &ws, &sid)?;
+                // A revoked window may have lost its grant while this daemon
+                // task was queued. Once admitted, cleanup must still finish.
+                if window_closed.is_cancelled() {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "local window closed",
+                    ));
+                }
+                if runtime_id != runtime.code_collab_v3_host_instance || instance.is_empty() {
+                    return Ok(LocalTerminateOutcome::StaleOrMismatch);
+                }
+                if tx.is_closed() || shutdown.is_cancelled() {
+                    return Err(unavailable());
+                }
+                match runner
+                    .stop_session_instance(&ws, &sid.0, &instance, turn.as_deref(), &requester)
+                    .await
+                {
+                    StopInstanceOutcome::Stopped { rescan_requested } => {
+                        if rescan_requested || runner.has_rpc_pending_turn(&ws.0, &sid.0) {
+                            runner.reschedule_if_owned_in_meta(&ws, &sid.0).await;
+                        }
+                        Ok(LocalTerminateOutcome::Stopped)
+                    }
+                    StopInstanceOutcome::StaleOrMismatch => {
+                        Ok(LocalTerminateOutcome::StaleOrMismatch)
+                    }
+                    StopInstanceOutcome::Busy => Ok(LocalTerminateOutcome::Busy),
+                    StopInstanceOutcome::Unconfirmed => Err(PortError::new(
+                        PortErrorKind::Internal,
+                        "session termination unconfirmed",
+                    )),
+                }
+            }
+            .await;
+            let _delivered = tx.send(result);
+        }));
+        rx.await.map_err(|_| unavailable())?
     }
 
     /// Serialize receipt lookup through local publication, across windows.

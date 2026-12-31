@@ -12,6 +12,8 @@ export type RelationRef = {
 
 export type SessionRelations = {
   sessionId: string
+  archived: boolean
+  isTabClosed: boolean | null
   parentSessionId: RelationRef | null
   parentConversationId: RelationRef | null
   openedBySessionId: RelationRef | null
@@ -66,10 +68,31 @@ export type SetParentResult = {
   parentConversationId: string | null
 }
 
+export type CreateTabInput = {
+  parentSessionId: string
+  sessionId: string
+  title: string
+}
+
+export type CreateTabResult = {
+  sessionId: string
+  parentSessionId: string
+  title: string
+  isTabClosed: boolean
+  created: boolean
+}
+
+export type SetTabClosedResult = {
+  sessionId: string
+  parentSessionId: string
+  isTabClosed: boolean
+}
+
 export type BranchCall = <T>(data: unknown) => Promise<T>
 
 export const MAX_BRANCH_SESSION_ID_BYTES = 128
 export const MAX_BRANCH_TURN_ID_BYTES = 256
+export const MAX_BRANCH_TAB_TITLE_BYTES = 256
 
 const UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 const DISPOSITIONS = new Set<ForkDisposition>([
@@ -83,7 +106,7 @@ const encoder = new TextEncoder()
 function hasControlChars(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
     const code = value.charCodeAt(i)
-    if (code < 0x20 || code === 0x7f) return true
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) return true
   }
   return false
 }
@@ -198,6 +221,8 @@ function parseRelations(raw: unknown, expectedSessionId: string): SessionRelatio
   if (!isRecord(raw)) throw new Error('unconfirmed')
   if (
     raw.sessionId !== expectedSessionId ||
+    (raw.archived !== undefined && typeof raw.archived !== 'boolean') ||
+    (raw.isTabClosed != null && typeof raw.isTabClosed !== 'boolean') ||
     raw.children !== null ||
     raw.childrenAvailable !== false ||
     typeof raw.childrenReason !== 'string'
@@ -206,6 +231,8 @@ function parseRelations(raw: unknown, expectedSessionId: string): SessionRelatio
   }
   return {
     sessionId: expectedSessionId,
+    archived: raw.archived === true,
+    isTabClosed: typeof raw.isTabClosed === 'boolean' ? raw.isTabClosed : null,
     parentSessionId: parseRelationRef(raw.parentSessionId),
     parentConversationId: parseRelationRef(raw.parentConversationId),
     openedBySessionId: parseRelationRef(raw.openedBySessionId),
@@ -293,6 +320,88 @@ function parseForkResponse(
   return out
 }
 
+export function validateTabTitle(title: string): string {
+  if (typeof title !== 'string') throw new Error('invalidRequest')
+  const trimmed = title.trim()
+  if (
+    !trimmed ||
+    encoder.encode(trimmed).byteLength > MAX_BRANCH_TAB_TITLE_BYTES ||
+    hasControlChars(trimmed)
+  ) {
+    throw new Error('invalidRequest')
+  }
+  return trimmed
+}
+
+export function buildCreateTabPayload(input: CreateTabInput): {
+  op: 'createTab'
+  parentSessionId: string
+  sessionId: string
+  title: string
+} {
+  const parentSessionId = validateBranchSessionId(input.parentSessionId)
+  const sessionId = validateBranchSessionId(input.sessionId)
+  if (parentSessionId.startsWith('ps1_') || sessionId.startsWith('ps1_')) {
+    throw new Error('unauthorized')
+  }
+  if (parentSessionId === sessionId || !isCanonicalUuidV4(sessionId)) {
+    throw new Error('invalidRequest')
+  }
+  const title = validateTabTitle(input.title)
+  return { op: 'createTab', parentSessionId, sessionId, title }
+}
+
+function parseCreateTabResult(
+  raw: unknown,
+  expectedSessionId: string,
+  title: string
+): CreateTabResult {
+  if (!isRecord(raw)) throw new Error('unconfirmed')
+  if (
+    raw.sessionId !== expectedSessionId ||
+    typeof raw.parentSessionId !== 'string' ||
+    !raw.parentSessionId ||
+    raw.title !== title ||
+    raw.parentSessionId === expectedSessionId ||
+    raw.parentSessionId.startsWith('ps1_') ||
+    (raw.created === true && raw.isTabClosed === true) ||
+    typeof raw.isTabClosed !== 'boolean' ||
+    typeof raw.created !== 'boolean'
+  ) {
+    throw new Error('unconfirmed')
+  }
+  return {
+    sessionId: raw.sessionId,
+    parentSessionId: raw.parentSessionId,
+    title: raw.title,
+    isTabClosed: raw.isTabClosed,
+    created: raw.created
+  }
+}
+
+function parseSetTabClosedResult(
+  raw: unknown,
+  expectedSessionId: string,
+  expectedClosed: boolean
+): SetTabClosedResult {
+  if (!isRecord(raw)) throw new Error('unconfirmed')
+  if (
+    raw.sessionId !== expectedSessionId ||
+    typeof raw.parentSessionId !== 'string' ||
+    !raw.parentSessionId ||
+    raw.parentSessionId === expectedSessionId ||
+    raw.parentSessionId.startsWith('ps1_') ||
+    raw.isTabClosed !== expectedClosed
+  ) {
+    throw new Error('unconfirmed')
+  }
+  return {
+    sessionId: raw.sessionId,
+    parentSessionId: raw.parentSessionId,
+    isTabClosed: raw.isTabClosed
+  }
+}
+
 export function branchApi(call: BranchCall) {
   return {
     relations: async (sessionId: string): Promise<SessionRelations> => {
@@ -313,6 +422,18 @@ export function branchApi(call: BranchCall) {
         parentConversationId: parent
       })
       return parseSetParent(raw, id)
+    },
+    createTab: async (input: CreateTabInput): Promise<CreateTabResult> => {
+      const payload = buildCreateTabPayload(input)
+      const raw = await call<unknown>(payload)
+      return parseCreateTabResult(raw, payload.sessionId, payload.title)
+    },
+    setTabClosed: async (sessionId: string, closed: boolean): Promise<SetTabClosedResult> => {
+      const id = validateBranchSessionId(sessionId)
+      if (id.startsWith('ps1_')) throw new Error('unauthorized')
+      if (typeof closed !== 'boolean') throw new Error('invalidRequest')
+      const raw = await call<unknown>({ op: 'setTabClosed', sessionId: id, closed })
+      return parseSetTabClosedResult(raw, id, closed)
     },
     fork: async (input: ForkRequestInput): Promise<ForkResponse> => {
       const payload = buildForkPayload(input)

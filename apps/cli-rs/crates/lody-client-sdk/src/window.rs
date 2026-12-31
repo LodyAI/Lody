@@ -5,7 +5,7 @@ use crate::{Connection, PendingRead, PendingReceipt, PendingStop, Update, View};
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use lody_app_protocol::next::{
     Ack, CONTROL_BYTES, Call, Capabilities, Change, Changed, ClientRole, Error, InputKey,
-    MESSAGE_BYTES, Notice, Page, PageInfo, PageRequest, Receipt, Reply, Revision, ScopeId,
+    MESSAGE_BYTES, Notice, Page, PageInfo, PageRequest, Query, Receipt, Reply, Revision, ScopeId,
     Snapshot, StopOutcome, StopTurn, Submit, TurnId, Watch, WatchId, decode,
 };
 
@@ -107,11 +107,22 @@ impl WindowClient {
 
     /// Request initial state and register the observation before any reply.
     pub fn watch(&mut self, input: &[u8]) -> Result<Call, Error> {
+        self.watch_if(input, |_| Ok(()))
+    }
+
+    /// Request initial state after checking caller-level query support on the
+    /// single decoded request.
+    pub fn watch_if(
+        &mut self,
+        input: &[u8],
+        allow: impl FnOnce(&Query) -> Result<(), Error>,
+    ) -> Result<Call, Error> {
         self.reserve(false)?;
         if self.watches.len() >= MAX_WATCHES {
             return Err(Error::Busy);
         }
         let watch: Watch = decode(input, MESSAGE_BYTES)?;
+        allow(&watch.query)?;
         let (view, call) = self.connection.observe(self.scope, watch)?;
         self.watches.insert(call.id, view);
         self.pending
@@ -121,8 +132,19 @@ impl WindowClient {
 
     /// Read a bounded page at the supplied position without subscribing.
     pub fn read(&mut self, input: &[u8]) -> Result<Call, Error> {
+        self.read_if(input, |_| Ok(()))
+    }
+
+    /// Read a bounded page after checking caller-level query support on the
+    /// single decoded request.
+    pub fn read_if(
+        &mut self,
+        input: &[u8],
+        allow: impl FnOnce(&Query) -> Result<(), Error>,
+    ) -> Result<Call, Error> {
         self.reserve(false)?;
         let request: PageRequest = decode(input, MESSAGE_BYTES)?;
+        allow(&request.query)?;
         let (pending, call) = self.connection.read(self.scope, request)?;
         self.pending.insert(call.id, Pending::Read(pending));
         Ok(call)
@@ -395,5 +417,57 @@ mod tests {
         assert_eq!(window.read(request), Err(Error::Closed));
         window.release();
         assert_eq!(window.watch(&[]), Err(Error::Closed));
+    }
+
+    #[test]
+    fn query_policy_runs_once_after_capacity_and_decode_checks() {
+        fn reject_badge(query: &Query) -> Result<(), Error> {
+            if matches!(query, Query::Badge { .. }) {
+                Err(Error::Unsupported)
+            } else {
+                Ok(())
+            }
+        }
+
+        let mut window = WindowClient::new(
+            ScopeId(7),
+            Capabilities {
+                role: ClientRole::UiClient,
+                history: true,
+                submit: false,
+                input_receipt: false,
+                turn_stop: false,
+                view_delta: None,
+            },
+        );
+        let badge = br#"{
+            "query":{"kind":"badge","workspaceId":"lw_test"},
+            "window":{"at":"tail","rows":1,"bytes":1024}
+        }"#;
+        let history = br#"{
+            "query":{"kind":"history","workspaceId":"lw_test","sessionId":"s1","projection":"messages"},
+            "window":{"at":"tail","rows":1,"bytes":1024}
+        }"#;
+
+        assert_eq!(
+            window.watch_if(badge, reject_badge),
+            Err(Error::Unsupported)
+        );
+        assert_eq!(window.read_if(badge, reject_badge), Err(Error::Unsupported));
+        assert_eq!(
+            window.watch_if(&[0xff], reject_badge),
+            Err(Error::InvalidRequest)
+        );
+        assert_eq!(window.watch_if(history, reject_badge).unwrap().id, 1);
+
+        for _ in 1..MAX_WATCHES {
+            window.watch_if(history, reject_badge).unwrap();
+        }
+        assert_eq!(window.watch_if(badge, reject_badge), Err(Error::Busy));
+        assert_eq!(window.read_if(badge, reject_badge), Err(Error::Unsupported));
+
+        window.release();
+        assert_eq!(window.watch_if(badge, reject_badge), Err(Error::Closed));
+        assert_eq!(window.read_if(badge, reject_badge), Err(Error::Closed));
     }
 }

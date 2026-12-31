@@ -456,6 +456,47 @@ test('history parser validates scopeId, sessionId, historyId, revision, and part
   assert.equal(parseCloudHistoryWaitResult({ changed: 'yes' }), null)
 })
 
+test('bounded history progress preserves only the requested edge of the same observation', async () => {
+  const selection = { workspaceId: 'w1', scopeId: 'scope', sessionId: 's1' }
+  const bound = { ...selection, historyId: 'history' }
+  const at = { before: 'issued-edge' }
+  const request = { ...selection, at, expectedHistoryId: 'history', expectedRevision: 7 }
+  const progress = { ...bound, page: null, catchingUp: at }
+  let result = progress
+  const api = cloudApi(async () => result)
+  assert.deepEqual(await api.history(request), progress)
+  await assert.rejects(() => api.history({ ...request, at: 'tail' }), /stale/)
+  await assert.rejects(() => api.history({ ...selection, at }), /stale/)
+  for (const changed of [
+    { workspaceId: 'other' },
+    { scopeId: 'other' },
+    { sessionId: 'other' },
+    { historyId: 'replaced' },
+    { catchingUp: { after: 'issued-edge' } },
+    { catchingUp: { before: 'new-edge' } },
+    { catchingUp: { ...at, after: 'other' } },
+    { catchingUp: null }
+  ]) {
+    result = { ...progress, ...changed }
+    await assert.rejects(() => api.history(request), /stale/)
+  }
+  const page = {
+    revision: 7,
+    items: [{ id: 'old', body: 'earlier text', version: 1 }],
+    before: null,
+    after: 'newer-edge',
+    coverage: 'complete',
+    consistency: 'snapshot',
+    sync: 'local'
+  }
+  result = { ...progress, page }
+  await assert.rejects(() => api.history(request), /stale/)
+  result = { ...bound, page }
+  assert.deepEqual(await api.history(request), result)
+  result = { ...progress, catchingUp: { after: page.after } }
+  assert.deepEqual(await api.history({ ...request, at: { after: page.after } }), result)
+})
+
 test('history guard invalidates previous history and cloudApi forwards historyClose', async () => {
   const guard = createCloudRequestGuard()
   guard.nextConnection()

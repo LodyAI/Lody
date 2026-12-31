@@ -278,7 +278,7 @@ impl Task<'_> {
                     let target = match &self.request.query {
                         Query::Session { session_id, .. }
                         | Query::History { session_id, .. } => Some(session_id.0.as_str()),
-                        Query::Sessions { .. } => None,
+                        Query::Sessions { .. } | Query::Badge { .. } => None,
                     };
                     let (next_rev, changed) = self
                         .host
@@ -392,5 +392,97 @@ mod tests {
         );
         assert_eq!(refresh_outcome(false, Some(Error::Busy)), Ok(false));
         assert_eq!(refresh_outcome(false, None), Ok(true));
+    }
+
+    #[test]
+    fn badge_watch_coalesces_unchanged_replaces_changes_and_revokes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ToggleAuth(AtomicBool);
+        impl Authority for ToggleAuth {
+            fn check(&self, q: &Query) -> Access {
+                if self.0.load(Ordering::SeqCst)
+                    && matches!(q, Query::Badge { workspace_id } if workspace_id.0 == "ws-1")
+                {
+                    Access::Allowed(ScopeId(9))
+                } else {
+                    Access::Denied
+                }
+            }
+        }
+
+        let auth = ToggleAuth(AtomicBool::new(true));
+        let source = crate::next::source::badge_source_for_test(10, 2, 1);
+        let watch = Watch {
+            query: Query::Badge {
+                workspace_id: WorkspaceId("ws-1".to_owned()),
+            },
+            window: Window::tail(1, MESSAGE_BYTES),
+            push: Some(Push {
+                frames: 1,
+                bytes: MESSAGE_BYTES,
+                replace: true,
+            }),
+        };
+        let (mut obs, reply) =
+            lody_app_service::open(&auth, &source, CAPS, WatchId(5), watch).expect("open badge");
+        assert_eq!(reply.result.page.revision, Revision(10));
+        assert_eq!(reply.result.page.items.len(), 1);
+        assert_eq!(
+            reply.result.page.items[0].id,
+            TurnId(crate::next::source::BADGE_ROW_ID.to_owned())
+        );
+        assert!(reply.result.page.items[0].body.is_empty());
+        assert_eq!(
+            reply.result.page.items[0].detail,
+            Some(RowDetail::Badge {
+                unread: 2,
+                waiting: 1
+            })
+        );
+
+        // Unchanged counts with the same revision emit no notification.
+        source.replace(crate::next::source::badge_source_for_test(10, 2, 1));
+        obs.changed();
+        assert_eq!(obs.poll(&auth), Ok(None));
+
+        // Changed counts with a newer revision emit a single Replace frame.
+        source.replace(crate::next::source::badge_source_for_test(11, 0, 3));
+        obs.changed();
+        let Some(Notice::Changed(changed)) = obs.poll(&auth).expect("poll replace") else {
+            panic!("expected Change::Replace notice");
+        };
+        assert_eq!(changed.watch_id, WatchId(5));
+        assert_eq!(changed.seq, 1);
+        let Change::Replace { base, page } = changed.change else {
+            panic!("expected Replace");
+        };
+        assert_eq!(base, Revision(10));
+        assert_eq!(page.revision, Revision(11));
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(
+            page.items[0].detail,
+            Some(RowDetail::Badge {
+                unread: 0,
+                waiting: 3
+            })
+        );
+        assert!(obs.acknowledge(Ack {
+            watch_id: WatchId(5),
+            seen_seq: 1,
+            revision: Revision(11),
+        }));
+
+        // Revocation invalidates the scope instead of leaking new counts.
+        auth.0.store(false, Ordering::SeqCst);
+        source.replace(crate::next::source::badge_source_for_test(12, 9, 9));
+        obs.changed();
+        assert_eq!(
+            obs.poll(&auth),
+            Ok(Some(Notice::Invalidated(Invalidation {
+                scope_id: ScopeId(9),
+            })))
+        );
+        assert_eq!(obs.poll(&auth), Err(Error::Closed));
     }
 }

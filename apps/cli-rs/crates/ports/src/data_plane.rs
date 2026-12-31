@@ -1313,6 +1313,8 @@ pub enum LoroSessionDocMutation {
         timestamp: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         e2ee_intent: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        items: Option<Vec<Value>>,
     },
     PromoteFirstQueuedMessage {
         new_turn_id: String,
@@ -1651,6 +1653,11 @@ pub struct StorageWriteFailureSnapshot {
     pub last_seen_at_ms: u64,
     pub count: u64,
 }
+
+/// A bounded Meta snapshot read in the same conditional batch as a
+/// session mutation. Missing or deleted session ids resolve to `None`.
+pub type SessionMetaGuard<'a, T> = dyn Fn(&std::collections::BTreeMap<String, Option<serde_json::Map<String, Value>>>) -> PortResult<T>
+    + 'a;
 
 pub trait DataPlaneSyncPort: Send + Sync {
     /// Register the daemon's push sink so direct engine writes outside `runtime`
@@ -2401,6 +2408,41 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Err(PortError::new(
             PortErrorKind::Unavailable,
             "conditional session meta creation is not supported by this data plane",
+        ))
+    }
+
+    /// Atomically checks `extra_session_ids` inside the same conditional Meta
+    /// `read_set` as `session_id` before creating `session_id` if absent.
+    /// Returns `Ok(None)` when newly created, `Ok(Some(existing))` without
+    /// mutating when `e[session_id] == true`, and never writes if `check` fails.
+    fn create_loro_session_meta_if_absent_guarded(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+        _extra_session_ids: &[String],
+        _fields: &std::collections::BTreeMap<String, Value>,
+        _check: &SessionMetaGuard<'_, ()>,
+    ) -> PortResult<Option<serde_json::Map<String, Value>>> {
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "guarded conditional session meta creation is not supported by this data plane",
+        ))
+    }
+
+    /// Atomically validates `session_id` and `extra_session_ids` inside one
+    /// conditional Meta `read_set` before updating `fields`. Returns `Ok(false)`
+    /// without writing when `check` returns `Ok(false)`.
+    fn update_loro_session_meta_fields_guarded(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+        _extra_session_ids: &[String],
+        _fields: &std::collections::BTreeMap<String, Value>,
+        _check: &SessionMetaGuard<'_, bool>,
+    ) -> PortResult<bool> {
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "guarded conditional session meta update is not supported by this data plane",
         ))
     }
 

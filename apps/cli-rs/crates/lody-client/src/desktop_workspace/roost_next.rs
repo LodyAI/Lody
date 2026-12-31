@@ -5,6 +5,7 @@ mod cloud;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use lody_mobile_projection::roost_history::{ProjectedRoostEntry, RoostProjectionOptions};
 use lody_ports::{
@@ -22,13 +23,14 @@ use super::projection::{
     SESSION_HISTORY_READ_MAX_PAGE, invalid_input, validate_roost_session_id, validate_workspace_id,
 };
 use super::{
-    AuthorizedSession, DesktopWindow, RoostPrimary, SessionAccess, check_not_halted, map_read_err,
-    open_roost, workspace_encrypted,
+    AuthorizedSession, DesktopWindow, OpenRoost, RoostPrimary, SessionAccess, check_not_halted,
+    map_read_err, open_roost, workspace_encrypted,
 };
 use crate::rooms::session_doc_id;
 use crate::roost_index_client::{
-    McTurnIndex, McTurnKind, advance_next_index, next_suppressed, read_biz_entries_batch,
-    read_index_header, read_roost_event_cursor, reset_derived_tables_and_cursor, scan_turn_entries,
+    McTurnIndex, McTurnKind, NEXT_CATCH_UP_MAX_EVENTS, StepOutcome, advance_next_index,
+    next_suppressed, read_biz_entries_batch, read_index_header, read_roost_event_cursor,
+    read_valid_index_cursor, reset_derived_tables_and_cursor, scan_turn_entries,
 };
 use crate::roost_turns::{
     LinkedTurnIds, linked_turn_ids, project_entries, read_linked_entry_turns,
@@ -44,6 +46,180 @@ const NEXT_BODY_LIMIT: usize = 512;
 const NEXT_SCAN_MIN: usize = 32;
 const NEXT_SCAN_MAX: usize = 128;
 const NEXT_MAX_READ_ATTEMPTS: usize = 5;
+// Match cloud_roost.rs segmented catch-up budget so local non-tail paging and
+// explicit repair yield writer locks, honor close/auth revocation, and never
+// run an unbounded UpdateMode::Full rebuild.
+const NEXT_CATCH_UP_MAX_STEPS: usize = 8;
+const NEXT_CATCH_UP_STEP_BUDGET: Duration = Duration::from_millis(5_750);
+const NEXT_CATCH_UP_TOTAL_BUDGET: Duration = Duration::from_millis(6_000);
+
+enum CatchUpExit {
+    Closed,
+    Cancelled,
+    AccessChanged,
+    RevisionChanged,
+    CatchingUp,
+    Busy,
+}
+
+enum CatchUpErr {
+    Exit(CatchUpExit),
+    Read(RoostReadError),
+}
+
+fn revision_changed() -> PortError {
+    PortError::new(PortErrorKind::Conflict, "next_roost_revision_changed")
+}
+
+fn has_durable_progress(
+    last_cursor: Option<u64>,
+    start_cursor: Option<u64>,
+    current_cursor: Option<u64>,
+) -> bool {
+    current_cursor.is_some_and(|now| match last_cursor {
+        Some(committed) => committed > 0 && now >= committed,
+        None => now > start_cursor.unwrap_or(0),
+    })
+}
+
+async fn catch_up_core<F, Fut>(
+    open: &OpenRoost<'_>,
+    target: u64,
+    closed: &CancellationToken,
+    stop: &CancellationToken,
+    authority: &watch::Receiver<u64>,
+    attempted_repair: &mut bool,
+    mut before_step: F,
+) -> Result<(), CatchUpErr>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(), RoostReadError>>,
+{
+    let child = stop.child_token();
+    let mut auth_rx = authority.clone();
+    let work = async {
+        let start_cursor = read_valid_index_cursor(&open.roost, open.encrypted)
+            .await
+            .map_err(CatchUpErr::Read)?;
+        let mut last_cursor = None;
+        let step_loop = async {
+            for _ in 0..NEXT_CATCH_UP_MAX_STEPS {
+                before_step().await.map_err(CatchUpErr::Read)?;
+                if read_roost_event_cursor(&open.roost)
+                    .await
+                    .map_err(CatchUpErr::Read)?
+                    != target
+                {
+                    return Err(CatchUpErr::Exit(CatchUpExit::RevisionChanged));
+                }
+                let allow_reset = !*attempted_repair;
+                match open
+                    .catch_up_step(target, NEXT_CATCH_UP_MAX_EVENTS, allow_reset, &child)
+                    .await
+                    .map_err(CatchUpErr::Read)?
+                {
+                    StepOutcome::Ready => return Ok(true),
+                    StepOutcome::Progressed { cursor, reset } => {
+                        if !reset && last_cursor.is_some_and(|prev| cursor <= prev) {
+                            return Err(CatchUpErr::Exit(CatchUpExit::RevisionChanged));
+                        }
+                        if reset {
+                            *attempted_repair = true;
+                        }
+                        last_cursor = Some(cursor);
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+            Ok(false)
+        };
+        // Inner 5750ms timeout reserves 250ms inside the outer 6000ms budget
+        // for durable cursor and room-revision checks without Instant::now().
+        match tokio::time::timeout(NEXT_CATCH_UP_STEP_BUDGET, step_loop).await {
+            Ok(result) => {
+                if result? {
+                    return Ok(());
+                }
+            }
+            Err(_) => lody_telemetry::tracing::debug!(
+                "Next history catch-up reached its time budget; checking durable progress"
+            ),
+        }
+        let now_cursor = read_valid_index_cursor(&open.roost, open.encrypted)
+            .await
+            .map_err(CatchUpErr::Read)?;
+        if read_roost_event_cursor(&open.roost)
+            .await
+            .map_err(CatchUpErr::Read)?
+            != target
+            || now_cursor.is_some_and(|cursor| cursor > target)
+        {
+            return Err(CatchUpErr::Exit(CatchUpExit::RevisionChanged));
+        }
+        Err(CatchUpErr::Exit(
+            if has_durable_progress(last_cursor, start_cursor, now_cursor) {
+                CatchUpExit::CatchingUp
+            } else {
+                CatchUpExit::Busy
+            },
+        ))
+    };
+    let outcome = tokio::select! {
+        biased;
+        () = child.cancelled() => Err(CatchUpErr::Exit(CatchUpExit::Cancelled)),
+        () = closed.cancelled() => Err(CatchUpErr::Exit(CatchUpExit::Closed)),
+        _ = auth_rx.changed() => Err(CatchUpErr::Exit(CatchUpExit::AccessChanged)),
+        result = tokio::time::timeout(NEXT_CATCH_UP_TOTAL_BUDGET, work) => {
+            result.unwrap_or(Err(CatchUpErr::Exit(CatchUpExit::Busy)))
+        }
+    };
+    if outcome.is_err() {
+        child.cancel();
+    }
+    outcome
+}
+
+async fn catch_up_local_bounded(
+    window: &Arc<DesktopWindow>,
+    open: &OpenRoost<'_>,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+    target: u64,
+    attempted_repair: &mut bool,
+) -> Result<(), RoostReadError> {
+    let closed = window.closed_token();
+    let authority = window.subscribe_access_changes();
+    let stop = CancellationToken::new();
+    catch_up_core(
+        open,
+        target,
+        &closed,
+        &stop,
+        &authority,
+        attempted_repair,
+        || async {
+            authorize_local_plaintext_check(window, ws, sid)
+                .await
+                .map_err(Into::into)
+        },
+    )
+    .await
+    .map_err(|err| match err {
+        CatchUpErr::Read(read) => read,
+        CatchUpErr::Exit(CatchUpExit::Closed) => {
+            PortError::new(PortErrorKind::Unavailable, "desktop window closed").into()
+        }
+        CatchUpErr::Exit(CatchUpExit::CatchingUp) => {
+            PortError::new(PortErrorKind::Unavailable, "next_roost_catching_up").into()
+        }
+        CatchUpErr::Exit(CatchUpExit::Busy) => {
+            PortError::new(PortErrorKind::Unavailable, "next_roost_index_busy").into()
+        }
+        CatchUpErr::Exit(
+            CatchUpExit::Cancelled | CatchUpExit::AccessChanged | CatchUpExit::RevisionChanged,
+        ) => revision_changed().into(),
+    })
+}
 
 /// One visible Roost entry keyed by its 32-char lowercase hex physical `TurnId`.
 #[derive(Debug, Clone, PartialEq)]
@@ -509,7 +685,19 @@ impl DesktopWindow {
                     if !reverse && boundary.is_none() {
                         return Err(invalid_input("forward paging requires a cursor").into());
                     }
-                    open.catch_up().await?;
+                    catch_up_local_bounded(self, &open, ws, sid, rev_before, &mut attempted_repair)
+                        .await?;
+                    return hot_page(
+                        self,
+                        &open.roost,
+                        reverse,
+                        boundary.as_deref(),
+                        limit,
+                        rev_before,
+                        false,
+                    )
+                    .await
+                    .map(Some);
                 }
                 Ok(None)
             }
@@ -535,7 +723,19 @@ impl DesktopWindow {
                             "Next history repairing damaged derived index"
                         );
                         if reset.is_some() {
-                            open.catch_up().await.map_err(map_read_err)?;
+                            let target = read_roost_event_cursor(&open.roost)
+                                .await
+                                .map_err(map_read_err)?;
+                            catch_up_local_bounded(
+                                self,
+                                &open,
+                                ws,
+                                sid,
+                                target,
+                                &mut attempted_repair,
+                            )
+                            .await
+                            .map_err(map_read_err)?;
                         }
                     } else {
                         repair_guard =
@@ -694,5 +894,16 @@ mod tests {
         assert!(validate_page_args(&ws, &sid, None, SESSION_HISTORY_READ_MAX_PAGE + 1).is_err());
         assert!(validate_page_args(&ws, &sid, Some("not-hex"), 1).is_err());
         assert!(validate_page_args(&ws, &sid, Some("abcd"), 1).is_err());
+    }
+
+    #[test]
+    fn has_durable_progress_requires_monotonic_valid_cursor() {
+        assert!(has_durable_progress(Some(512), Some(0), Some(512)));
+        assert!(has_durable_progress(Some(512), Some(0), Some(600)));
+        assert!(!has_durable_progress(Some(512), Some(0), Some(100)));
+        assert!(!has_durable_progress(Some(0), Some(0), Some(0)));
+        assert!(!has_durable_progress(Some(512), Some(0), None));
+        assert!(has_durable_progress(None, Some(10), Some(20)));
+        assert!(!has_durable_progress(None, Some(10), Some(10)));
     }
 }

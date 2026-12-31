@@ -1,9 +1,9 @@
 //! Operations on a freshly authorized session. The local-only entry
-//! points are unchanged. A cloud reader cannot invoke index repair or writing.
+//! points are unchanged. Only explicit cloud seeks can rebuild derived tables.
 use super::{
-    AuthorizedSession, DesktopWindow, NextRoostPage, Observed, PortError, PortErrorKind,
-    PortResult, RoostQuery, cold_page, corrupt_index, hot_page, map_read_err, open_roost,
-    read_roost_event_cursor, validate_page_args,
+    AuthorizedSession, CatchUpErr, CatchUpExit, DesktopWindow, NextRoostPage, Observed, OpenRoost,
+    PortError, PortErrorKind, PortResult, RoostQuery, catch_up_core, cold_page, corrupt_index,
+    hot_page, map_read_err, open_roost, read_roost_event_cursor, validate_page_args,
 };
 use crate::roost_index_client::advance_next_index_for_mode;
 use loro_repo_client::RoostHandle;
@@ -12,6 +12,46 @@ use tokio_util::sync::CancellationToken;
 
 fn stale() -> PortError {
     PortError::new(PortErrorKind::Conflict, "cloud_roost_changed")
+}
+
+fn index_catching_up() -> PortError {
+    PortError::new(PortErrorKind::Unavailable, "cloud_roost_catching_up")
+}
+
+fn index_busy() -> PortError {
+    PortError::new(PortErrorKind::Unavailable, "cloud_roost_index_busy")
+}
+
+async fn catch_up_bounded(
+    window: &DesktopWindow,
+    open: &OpenRoost<'_>,
+    before: u64,
+    stop: &CancellationToken,
+    authority: &watch::Receiver<u64>,
+) -> PortResult<()> {
+    let closed = window.closed_token();
+    let mut attempted_repair = false;
+    catch_up_core(
+        open,
+        before,
+        &closed,
+        stop,
+        authority,
+        &mut attempted_repair,
+        || async { Ok(()) },
+    )
+    .await
+    .map_err(|err| match err {
+        CatchUpErr::Read(read) => map_read_err(read),
+        CatchUpErr::Exit(CatchUpExit::CatchingUp) => index_catching_up(),
+        CatchUpErr::Exit(CatchUpExit::Busy) => index_busy(),
+        CatchUpErr::Exit(
+            CatchUpExit::Closed
+            | CatchUpExit::Cancelled
+            | CatchUpExit::AccessChanged
+            | CatchUpExit::RevisionChanged,
+        ) => stale(),
+    })
 }
 
 /// Return None only for an advancing tail. Older cursors and rollbacks
@@ -35,7 +75,8 @@ async fn finish_page(
     Ok(Some(page))
 }
 
-/// Only an explicit cursor may wait for full derived-index catch-up.
+/// Only an explicit cursor advances the derived index, in bounded steps
+/// that return `cloud_roost_catching_up` when more catch-up is required.
 /// Opening the conversation uses the existing bounded index probe and
 /// the physical tail when no compatible index is ready.
 async fn tail_if_cold(
@@ -103,6 +144,7 @@ impl DesktopWindow {
         Ok(changes_rx)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::desktop_workspace) async fn cloud_roost_page(
         &self,
         session: &AuthorizedSession,
@@ -110,6 +152,9 @@ impl DesktopWindow {
         boundary: Option<&str>,
         limit: usize,
         encrypted: bool,
+        stop: &CancellationToken,
+        authority: &watch::Receiver<u64>,
+        observed_revision: Option<u64>,
     ) -> PortResult<Option<NextRoostPage>> {
         let boundary = validate_page_args(
             session.workspace_id(),
@@ -129,14 +174,19 @@ impl DesktopWindow {
             .await
             .map_err(map_read_err)?;
         let cold = match boundary.as_deref() {
-            None if reverse => tail_if_cold(&open.roost, before, limit, open.encrypted).await?,
+            None if reverse && observed_revision.is_none() => {
+                tail_if_cold(&open.roost, before, limit, open.encrypted).await?
+            }
             None => return Err(stale()),
             Some(_) => {
+                if observed_revision != Some(before) {
+                    return Err(stale());
+                }
                 if !advance_next_index_for_mode(&open.roost, before, open.encrypted)
                     .await
                     .map_err(map_read_err)?
                 {
-                    open.catch_up().await.map_err(map_read_err)?;
+                    catch_up_bounded(self, &open, before, stop, authority).await?;
                 }
                 None
             }
@@ -161,6 +211,7 @@ impl DesktopWindow {
 
 #[cfg(test)]
 mod tests {
+    use super::super::has_durable_progress;
     use super::*;
     use crate::desktop_workspace::test_support::spawn_duplex_repo_server;
     use crate::rooms::{session_roost_id, wire_value_from_json};
@@ -300,5 +351,35 @@ mod tests {
             })
         ));
         server.server_task.abort();
+    }
+
+    #[test]
+    fn catching_up_error_is_retryable_unavailable_distinct_from_stale() {
+        let catching_up = index_catching_up();
+        assert_eq!(catching_up.kind, PortErrorKind::Unavailable);
+        assert_eq!(catching_up.message, "cloud_roost_catching_up");
+        let conflict = stale();
+        assert_eq!(conflict.kind, PortErrorKind::Conflict);
+        assert_ne!(catching_up.kind, conflict.kind);
+        let busy = index_busy();
+        assert_eq!(busy.kind, PortErrorKind::Unavailable);
+        assert_ne!(busy.message, catching_up.message);
+    }
+
+    #[test]
+    fn durable_progress_detects_step_zero_commits_before_timeout() {
+        assert!(!has_durable_progress(None, None, None));
+        assert!(!has_durable_progress(None, None, Some(0)));
+        assert!(!has_durable_progress(None, Some(128), Some(128)));
+        assert!(!has_durable_progress(None, Some(128), None));
+        assert!(!has_durable_progress(None, Some(128), Some(64)));
+        assert!(!has_durable_progress(None, Some(128), Some(0)));
+        assert!(has_durable_progress(None, None, Some(128)));
+        assert!(has_durable_progress(None, Some(128), Some(256)));
+        assert!(!has_durable_progress(Some(512), Some(0), Some(0)));
+        assert!(!has_durable_progress(Some(512), Some(0), None));
+        assert!(!has_durable_progress(Some(512), Some(0), Some(256)));
+        assert!(has_durable_progress(Some(512), Some(0), Some(512)));
+        assert!(has_durable_progress(Some(512), Some(0), Some(640)));
     }
 }

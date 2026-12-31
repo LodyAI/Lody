@@ -2,9 +2,13 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { detectLocale } from './i18n'
 import {
   WORKFLOW_DEFAULT_LIMIT,
+  applyWorkflowPageResult,
+  emptyWorkflowPageState,
+  shouldClearWorkflowOnError,
   workflowApi,
   type WorkflowCall,
-  type WorkflowResourceItem,
+  type WorkflowPageCursor,
+  type WorkflowPageState,
   type WorkflowResourceKind
 } from './workflow-api'
 import { toolError, type ToolNotice } from './WorkspaceTools'
@@ -34,7 +38,9 @@ const labels = {
     schedule: 'Schedules',
     loading: 'Loading…',
     empty: 'No items yet.',
-    loadMore: 'Load more',
+    first: 'First',
+    prev: 'Previous',
+    loadMore: 'Next',
     enabled: 'Enabled',
     disabled: 'Disabled'
   },
@@ -49,7 +55,9 @@ const labels = {
     schedule: '定时任务',
     loading: '加载中…',
     empty: '暂无条目。',
-    loadMore: '加载更多',
+    first: '首页',
+    prev: '上一页',
+    loadMore: '下一页',
     enabled: '已启用',
     disabled: '已禁用'
   }
@@ -57,30 +65,37 @@ const labels = {
 
 export function WorkflowPanel({ client, sessionId: _sessionId, onClose }: WorkflowPanelProps) {
   const t = labels[detectLocale()]
-  const [api] = useState(() => workflowApi(client.workflow))
+  const apiRef = useRef<{ call: WorkflowCall; api: ReturnType<typeof workflowApi> } | null>(null)
+  if (!apiRef.current || apiRef.current.call !== client.workflow) {
+    apiRef.current = { call: client.workflow, api: workflowApi(client.workflow) }
+  }
+  const api = apiRef.current.api
+
   const [kind, setKind] = useState<WorkflowResourceKind>('role')
-  const [items, setItems] = useState<WorkflowResourceItem[]>([])
-  const [nextCursor, setNextCursor] = useState<string | undefined>(undefined)
-  const [nextOffset, setNextOffset] = useState<number | undefined>(undefined)
+  const [page, setPage] = useState<WorkflowPageState>(() => emptyWorkflowPageState('role'))
   const [loading, setLoading] = useState(false)
   const [notice, setNotice] = useState<ToolNotice>(null)
 
   const panelRef = useRef<HTMLElement>(null)
+  const mountedRef = useRef(true)
   const generation = useRef(0)
 
   useEffect(() => {
+    mountedRef.current = true
     panelRef.current
       ?.querySelector<HTMLButtonElement>('[data-testid="next-workflow-close"]')
       ?.focus()
     return () => {
+      mountedRef.current = false
       generation.current += 1
     }
   }, [])
 
-  const loadResources = useCallback(
+  const loadPage = useCallback(
     async (
       targetKind: WorkflowResourceKind,
-      opts?: { after?: string; offset?: number; append?: boolean }
+      targetCursor: WorkflowPageCursor,
+      nextHistory: readonly WorkflowPageCursor[]
     ) => {
       const gen = ++generation.current
       setLoading(true)
@@ -89,40 +104,47 @@ export function WorkflowPanel({ client, sessionId: _sessionId, onClose }: Workfl
         const res = await api.resources({
           kind: targetKind,
           limit: WORKFLOW_DEFAULT_LIMIT,
-          ...(opts?.after !== undefined ? { after: opts.after } : {}),
-          ...(opts?.offset !== undefined ? { offset: opts.offset } : {})
+          ...(targetKind === 'schedule'
+            ? typeof targetCursor === 'number'
+              ? { offset: targetCursor }
+              : {}
+            : typeof targetCursor === 'string'
+              ? { after: targetCursor }
+              : {})
         })
-        if (generation.current !== gen) return
-        setItems((prev) => {
-          if (!opts?.append) return res.items
-          const seen = new Set(prev.map((row) => row.id))
-          return [...prev, ...res.items.filter((row) => !seen.has(row.id))]
-        })
-        setNextCursor(res.nextCursor)
-        setNextOffset(res.nextOffset)
+        if (!mountedRef.current || generation.current !== gen) return
+        setPage(
+          applyWorkflowPageResult(
+            targetKind,
+            targetCursor,
+            nextHistory,
+            res,
+            WORKFLOW_DEFAULT_LIMIT
+          )
+        )
       } catch (error) {
-        if (generation.current !== gen) return
-        if (!opts?.append) {
-          setItems([])
-          setNextCursor(undefined)
-          setNextOffset(undefined)
+        if (!mountedRef.current || generation.current !== gen) return
+        if (shouldClearWorkflowOnError(error) || nextHistory.length === 0) {
+          setPage(emptyWorkflowPageState(targetKind))
         }
         setNotice(toolError(error))
       } finally {
-        if (generation.current === gen) setLoading(false)
+        if (mountedRef.current && generation.current === gen) setLoading(false)
       }
     },
     [api]
   )
 
   useEffect(() => {
-    setItems([])
-    setNextCursor(undefined)
-    setNextOffset(undefined)
-    void loadResources(kind)
-  }, [kind, loadResources])
+    setPage(emptyWorkflowPageState(kind))
+    void loadPage(kind, undefined, [])
+  }, [kind, loadPage])
 
-  const hasMore = kind === 'schedule' ? nextOffset !== undefined : nextCursor !== undefined
+  const activePage = page.kind === kind ? page : emptyWorkflowPageState(kind)
+  const items = activePage.items
+  const canGoBack = activePage.history.length > 0
+  const hasMore =
+    kind === 'schedule' ? activePage.nextOffset !== undefined : activePage.nextCursor !== undefined
 
   return (
     <section
@@ -138,7 +160,7 @@ export function WorkflowPanel({ client, sessionId: _sessionId, onClose }: Workfl
           className="nx-btn-ghost nx-focusable"
           data-testid="next-workflow-refresh"
           disabled={loading}
-          onClick={() => void loadResources(kind)}
+          onClick={() => void loadPage(kind, undefined, [])}
         >
           {t.refresh}
         </button>
@@ -217,22 +239,53 @@ export function WorkflowPanel({ client, sessionId: _sessionId, onClose }: Workfl
           </ul>
         )}
 
-        {hasMore && (
-          <div>
-            <button
-              type="button"
-              className="nx-btn-ghost nx-focusable"
-              data-testid="next-workflow-more"
-              disabled={loading}
-              onClick={() =>
-                void loadResources(kind, {
-                  append: true,
-                  ...(kind === 'schedule' ? { offset: nextOffset } : { after: nextCursor })
-                })
-              }
-            >
-              {loading ? t.loading : t.loadMore}
-            </button>
+        {(canGoBack || hasMore) && (
+          <div className="nxw-meta">
+            {canGoBack && (
+              <>
+                <button
+                  type="button"
+                  className="nx-btn-ghost nx-focusable"
+                  data-testid="next-workflow-first"
+                  disabled={loading}
+                  onClick={() => void loadPage(kind, undefined, [])}
+                >
+                  {t.first}
+                </button>
+                <button
+                  type="button"
+                  className="nx-btn-ghost nx-focusable"
+                  data-testid="next-workflow-prev"
+                  disabled={loading}
+                  onClick={() =>
+                    void loadPage(
+                      kind,
+                      activePage.history[activePage.history.length - 1],
+                      activePage.history.slice(0, -1)
+                    )
+                  }
+                >
+                  {t.prev}
+                </button>
+              </>
+            )}
+            {hasMore && (
+              <button
+                type="button"
+                className="nx-btn-ghost nx-focusable"
+                data-testid="next-workflow-more"
+                disabled={loading}
+                onClick={() =>
+                  void loadPage(
+                    kind,
+                    kind === 'schedule' ? activePage.nextOffset : activePage.nextCursor,
+                    [...activePage.history, activePage.cursor]
+                  )
+                }
+              >
+                {loading ? t.loading : t.loadMore}
+              </button>
+            )}
           </div>
         )}
       </div>

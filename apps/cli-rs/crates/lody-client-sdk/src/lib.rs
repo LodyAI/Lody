@@ -18,6 +18,7 @@
 
 extern crate alloc;
 
+pub mod transport;
 pub mod window;
 
 #[cfg(not(feature = "atomic-ids"))]

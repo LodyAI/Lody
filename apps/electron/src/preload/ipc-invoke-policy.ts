@@ -130,6 +130,7 @@ export const CLIENT_LOSS_PROBE_POLICY = {
 const NEXT_COMMON_INVOKE_CHANNELS = new Set<string>(['app.notifyRendererMounted', 'app.openWindow'])
 const NEXT_LOCAL_INVOKE_CHANNELS = new Set<string>([
   'app.openExternalUrl',
+  'app.setWindowBadge',
   'localProjects.chooseNextDirectory'
 ])
 const NEXT_CLOUD_INVOKE_CHANNELS = new Set<string>([

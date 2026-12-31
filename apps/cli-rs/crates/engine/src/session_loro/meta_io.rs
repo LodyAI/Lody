@@ -89,6 +89,62 @@ fn decode_meta_rows(
     Ok((has_live, has_deleted, fields))
 }
 
+const MAX_GUARDED_EXTRA_SESSIONS: usize = 4;
+const META_GUARDED_READ_BUDGET: FlockReadBudget = FlockReadBudget {
+    max_rows: 256,
+    max_bytes: 128 * 1024,
+};
+
+fn build_guarded_session_selectors(
+    session_id: &str,
+    extra_session_ids: &[String],
+) -> PortResult<Vec<FlockReadSelector>> {
+    if extra_session_ids.len() > MAX_GUARDED_EXTRA_SESSIONS
+        || extra_session_ids.iter().any(|id| id == session_id)
+    {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid guarded session meta ids",
+        ));
+    }
+    let mut selectors = Vec::with_capacity((1 + extra_session_ids.len()) * 2);
+    let mut push_session = |id: &str| {
+        let doc_id = format!("session-{id}");
+        selectors.push(FlockReadSelector::Key {
+            key: flock_key(&["e", &doc_id]),
+        });
+        selectors.push(FlockReadSelector::Prefix {
+            prefix: flock_key(&["m", &doc_id]),
+        });
+    };
+    push_session(session_id);
+    for id in extra_session_ids {
+        push_session(id);
+    }
+    Ok(selectors)
+}
+
+fn decode_guard_session_entry(
+    id: &str,
+    e_rows: &[FlockStateEntry],
+    m_rows: &[FlockStateEntry],
+) -> PortResult<Option<serde_json::Map<String, Value>>> {
+    if let Some(entry) = e_rows.iter().find(|row| !row.deleted) {
+        return match wire_to_value(&entry.value)?.as_bool() {
+            Some(true) => {
+                let (_, _, fields) = decode_meta_rows(m_rows)?;
+                Ok(Some(fields))
+            }
+            Some(false) => Ok(None),
+            None => Err(PortError::new(
+                PortErrorKind::Conflict,
+                format!("session '{id}' has non-boolean meta existence marker"),
+            )),
+        };
+    }
+    Ok(None)
+}
+
 /// Atomically creates `e[session-<id>] = true` and `fields` only when both
 /// `e` and `m` for this session are strictly absent. Returns `Ok(None)` when
 /// newly created, `Ok(Some(existing_fields))` without mutating when `e == true`,
@@ -100,17 +156,45 @@ pub(crate) fn create_session_meta_if_absent(
     session_id: &str,
     fields: &BTreeMap<String, Value>,
 ) -> PortResult<Option<serde_json::Map<String, Value>>> {
+    create_session_meta_if_absent_guarded(hub, workspace_id, session_id, &[], fields, &|_| Ok(()))
+}
+
+fn check_session_snapshot<T>(
+    session_id: &str,
+    target: Option<serde_json::Map<String, Value>>,
+    extra_session_ids: &[String],
+    results: &[Vec<FlockStateEntry>],
+    check: &lody_ports::data_plane::SessionMetaGuard<'_, T>,
+) -> PortResult<T> {
+    let mut snapshot = BTreeMap::from([(session_id.to_owned(), target)]);
+    for (idx, id) in extra_session_ids.iter().enumerate() {
+        let offset = (idx + 1) * 2;
+        let entry = results.get(offset).map(Vec::as_slice).unwrap_or_default();
+        let fields = results
+            .get(offset + 1)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        snapshot.insert(id.clone(), decode_guard_session_entry(id, entry, fields)?);
+    }
+    check(&snapshot)
+}
+
+/// Atomically creates `session_id` only when `e[session-<id>]` and `m[session-<id>]`
+/// are strictly absent and `check` succeeds over `extra_session_ids` read inside the
+/// same `FlockBatchConditional` `read_set`. On `e[session-<id>] == true` replay,
+/// `check` also runs against the same snapshot before returning existing fields.
+pub(crate) fn create_session_meta_if_absent_guarded(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    extra_session_ids: &[String],
+    fields: &BTreeMap<String, Value>,
+    check: &lody_ports::data_plane::SessionMetaGuard<'_, ()>,
+) -> PortResult<Option<serde_json::Map<String, Value>>> {
     let meta_room = RoomKey::meta();
     hub.ensure_room(workspace_id, &meta_room, BTreeMap::new())?;
     let room_id = format!("session-{session_id}");
-    let selectors = vec![
-        FlockReadSelector::Key {
-            key: flock_key(&["e", &room_id]),
-        },
-        FlockReadSelector::Prefix {
-            prefix: flock_key(&["m", &room_id]),
-        },
-    ];
+    let selectors = build_guarded_session_selectors(session_id, extra_session_ids)?;
     for attempt in 0..META_SESSION_CONDITIONAL_RETRIES {
         let RpcResult::FlockReadMany {
             results, read_set, ..
@@ -118,7 +202,11 @@ pub(crate) fn create_session_meta_if_absent(
             namespace: workspace_id.0.clone(),
             room: meta_room.clone(),
             selectors: selectors.clone(),
-            budget: META_CREATE_READ_BUDGET,
+            budget: if extra_session_ids.is_empty() {
+                META_CREATE_READ_BUDGET
+            } else {
+                META_GUARDED_READ_BUDGET
+            },
         })?
         else {
             return Err(PortError::new(
@@ -131,7 +219,16 @@ pub(crate) fn create_session_meta_if_absent(
         let (has_live_m, has_deleted_m, existing_fields) = decode_meta_rows(m_rows)?;
         if let Some(entry) = e_rows.iter().find(|row| !row.deleted) {
             return match wire_to_value(&entry.value)?.as_bool() {
-                Some(true) => Ok(Some(existing_fields)),
+                Some(true) => {
+                    check_session_snapshot(
+                        session_id,
+                        Some(existing_fields.clone()),
+                        extra_session_ids,
+                        &results,
+                        check,
+                    )?;
+                    Ok(Some(existing_fields))
+                }
                 Some(false) => Err(PortError::session_deleted(session_id)),
                 None => Err(PortError::new(
                     PortErrorKind::Conflict,
@@ -148,6 +245,7 @@ pub(crate) fn create_session_meta_if_absent(
                 format!("session '{session_id}' already has metadata without existence marker"),
             ));
         }
+        check_session_snapshot(session_id, None, extra_session_ids, &results, check)?;
         let mut ops = Vec::with_capacity(fields.len() + 1);
         ops.push(FlockOp::Put {
             key: flock_key(&["e", &room_id]),
@@ -374,6 +472,97 @@ pub(crate) fn update_loro_session_meta_fields(
         PortErrorKind::Conflict,
         format!(
             "session '{session_id}' meta field update conflicted after bounded conditional retries"
+        ),
+    ))
+}
+
+/// Atomically reads `session_id` and `extra_session_ids` inside one
+/// `FlockReadMany` / `FlockBatchConditional` read set, runs `check`, and only
+/// applies `fields` when `check` returns `Ok(true)`.
+pub(crate) fn update_loro_session_meta_fields_guarded(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    extra_session_ids: &[String],
+    fields: &BTreeMap<String, Value>,
+    check: &lody_ports::data_plane::SessionMetaGuard<'_, bool>,
+) -> PortResult<bool> {
+    if fields.is_empty() {
+        return Ok(false);
+    }
+    let meta_room = RoomKey::meta();
+    hub.ensure_room(workspace_id, &meta_room, BTreeMap::new())?;
+    let room_id = format!("session-{session_id}");
+    let selectors = build_guarded_session_selectors(session_id, extra_session_ids)?;
+    for attempt in 0..META_SESSION_CONDITIONAL_RETRIES {
+        let RpcResult::FlockReadMany {
+            results, read_set, ..
+        } = hub.execute(ClientRequest::FlockReadMany {
+            namespace: workspace_id.0.clone(),
+            room: meta_room.clone(),
+            selectors: selectors.clone(),
+            budget: META_GUARDED_READ_BUDGET,
+        })?
+        else {
+            return Err(PortError::new(
+                PortErrorKind::Internal,
+                "unexpected rpc result for flock_read_many on guarded session meta update",
+            ));
+        };
+        let e_rows = results.first().map(Vec::as_slice).unwrap_or(&[]);
+        let m_rows = results.get(1).map(Vec::as_slice).unwrap_or(&[]);
+        let Some(entry) = e_rows.iter().find(|row| !row.deleted) else {
+            return if e_rows.iter().any(|row| row.deleted) {
+                Err(PortError::session_deleted(session_id))
+            } else {
+                Err(PortError::new(
+                    PortErrorKind::NotFound,
+                    format!("session '{session_id}' meta not found"),
+                ))
+            };
+        };
+        match wire_to_value(&entry.value)?.as_bool() {
+            Some(true) => {}
+            Some(false) => return Err(PortError::session_deleted(session_id)),
+            None => {
+                return Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    format!("session '{session_id}' has non-boolean meta existence marker"),
+                ));
+            }
+        }
+        let (_, _, session_fields) = decode_meta_rows(m_rows)?;
+        if !check_session_snapshot(
+            session_id,
+            Some(session_fields),
+            extra_session_ids,
+            &results,
+            check,
+        )? {
+            return Ok(false);
+        }
+        let ops = build_session_meta_field_ops(&room_id, fields)?;
+        match hub.execute(ClientRequest::FlockBatchConditional {
+            namespace: workspace_id.0.clone(),
+            room: meta_room.clone(),
+            ops,
+            read_set,
+            writer: None,
+        }) {
+            Ok(_) => return Ok(true),
+            Err(err)
+                if err.kind == PortErrorKind::Conflict
+                    && attempt + 1 < META_SESSION_CONDITIONAL_RETRIES =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(PortError::new(
+        PortErrorKind::Conflict,
+        format!(
+            "session '{session_id}' guarded meta update conflicted after bounded conditional retries"
         ),
     ))
 }

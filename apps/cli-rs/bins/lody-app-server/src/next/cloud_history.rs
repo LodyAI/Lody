@@ -72,6 +72,17 @@ pub(in crate::next::cloud) enum Request {
     },
 }
 
+fn is_catching_up_error(error: &lody_ports::PortError) -> bool {
+    error.kind == lody_ports::PortErrorKind::Unavailable
+        && error.message == "cloud_roost_catching_up"
+}
+
+#[derive(Debug, PartialEq)]
+pub(in crate::next::cloud) enum HistoryStep {
+    Page(NextRoostPage),
+    CatchingUp,
+}
+
 #[async_trait]
 pub(in crate::next::cloud) trait Stream: Send + Sync {
     fn sender(&self) -> Option<&dyn send::Sender> {
@@ -89,6 +100,18 @@ pub(in crate::next::cloud) trait Stream: Send + Sync {
         boundary: Option<&str>,
         limit: usize,
     ) -> Result<NextRoostPage, Error>;
+    /// Progress is distinct from a busy reader. Only the native Roost
+    /// adapter can attest durable progress on a continuation.
+    async fn page_step(
+        &self,
+        reverse: bool,
+        boundary: Option<&str>,
+        limit: usize,
+    ) -> Result<HistoryStep, Error> {
+        self.page(reverse, boundary, limit)
+            .await
+            .map(HistoryStep::Page)
+    }
 }
 
 #[async_trait]
@@ -118,6 +141,20 @@ impl Stream for NextCloudHistory {
         NextCloudHistory::page(self, reverse, boundary, limit)
             .await
             .map_err(reader_error)
+    }
+    async fn page_step(
+        &self,
+        reverse: bool,
+        boundary: Option<&str>,
+        limit: usize,
+    ) -> Result<HistoryStep, Error> {
+        match NextCloudHistory::page(self, reverse, boundary, limit).await {
+            Ok(page) => Ok(HistoryStep::Page(page)),
+            Err(error) if boundary.is_some() && is_catching_up_error(&error) => {
+                Ok(HistoryStep::CatchingUp)
+            }
+            Err(error) => Err(reader_error(error)),
+        }
     }
 }
 
@@ -377,21 +414,40 @@ impl Directory {
             .checked_sub(u32::try_from(overhead).map_err(|_| Error::BudgetTooSmall)?)
             .ok_or(Error::BudgetTooSmall)?;
         let rows = usize::from(limits.rows);
+        let at = limits.at.clone();
         let seek = current.projection.seek(limits)?;
-        let raw = tokio::select! {
+        let step = tokio::select! {
             biased;
             () = current.stop.cancelled() => return Err(Error::Closed),
             () = flight.invalidated() => return Err(Error::Stale),
             () = current.stream.changed(), if !tail => return Err(Error::Stale),
-            read = current.stream.page(seek.reverse, seek.boundary.as_deref(), rows) => read?,
+            read = current.stream.page_step(seek.reverse, seek.boundary.as_deref(), rows) => read?,
         };
+        if matches!(step, HistoryStep::CatchingUp) {
+            if tail {
+                return Err(Error::Stale);
+            }
+            // A continuation keeps the displayed text and its live grant. Renew
+            // the native reader's device/machine proof just as for a full page.
+            tokio::select! {
+                biased;
+                () = current.stop.cancelled() => return Err(Error::Closed),
+                () = flight.invalidated() => return Err(Error::Stale),
+                () = current.stream.changed() => return Err(Error::Stale),
+                verified = current.stream.verify() => verified?,
+            }
+        }
         self.confirm(login).await?;
         scope.authorized(flight).await?;
         if !current.publishable(tail) {
             return Err(Error::Stale);
         }
-        *result.get_mut("page").ok_or(Error::InvalidRequest)? =
-            wire(current.projection.page(seek, raw)?)?;
+        match step {
+            HistoryStep::Page(raw) => result["page"] = wire(current.projection.page(seek, raw)?)?,
+            // Echo the verified opaque edge only. Do not advance the projection
+            // or disclose the Roost cursor, the index header or intermediate rows.
+            HistoryStep::CatchingUp => result["catchingUp"] = wire(at)?,
+        }
         check_size(&json!({"value":result}), budget)?;
         Ok(result)
     }
@@ -697,5 +753,106 @@ mod tests {
         assert_eq!(state.machine("s-late"), Err(Error::Unauthorized));
         assert!(state.created.is_empty());
         assert!(state.issued.is_empty());
+    }
+
+    #[test]
+    fn only_cloud_roost_catching_up_keeps_observation_alive() {
+        use lody_ports::{PortError, PortErrorKind};
+        assert!(super::is_catching_up_error(&PortError::new(
+            PortErrorKind::Unavailable,
+            "cloud_roost_catching_up"
+        )));
+        assert!(!super::is_catching_up_error(&PortError::new(
+            PortErrorKind::Unavailable,
+            "cloud_reader_busy"
+        )));
+        assert!(!super::is_catching_up_error(&PortError::new(
+            PortErrorKind::Conflict,
+            "cloud_roost_catching_up"
+        )));
+        assert!(!super::is_catching_up_error(&PortError::new(
+            PortErrorKind::Forbidden,
+            "cloud_roost_catching_up"
+        )));
+    }
+
+    #[tokio::test]
+    async fn page_step_default_never_keeps_observation_and_release_preserves_only_when_disarmed() {
+        use super::{
+            HistoryProjection, NextRoostPage, Observation, ReleaseOnFailure, SessionId, Stream,
+        };
+        use async_trait::async_trait;
+        use lody_app_protocol::next::WorkspaceId;
+        use std::sync::Arc;
+        use tokio_util::sync::CancellationToken;
+
+        struct StallStream;
+
+        #[async_trait]
+        impl Stream for StallStream {
+            fn current(&self) -> bool {
+                true
+            }
+            async fn changed(&self) {
+                std::future::pending::<()>().await;
+            }
+            async fn verify(&self) -> Result<(), Error> {
+                Ok(())
+            }
+            async fn page(
+                &self,
+                _reverse: bool,
+                _boundary: Option<&str>,
+                _limit: usize,
+            ) -> Result<NextRoostPage, Error> {
+                Err(Error::Stale)
+            }
+        }
+
+        let stream = StallStream;
+        assert_eq!(
+            Stream::page_step(&stream, true, None, 1).await,
+            Err(Error::Stale)
+        );
+
+        let slot = Slot::default();
+        slot.remember([1u8; 32], vec![("s-1".into(), "S1".into(), "m-1".into())]);
+        let stop = CancellationToken::new();
+        let obs = Arc::new(Observation {
+            id: "obs-1".into(),
+            session: "s-1".into(),
+            machine: "m-1".into(),
+            projection: HistoryProjection::new(
+                WorkspaceId("ws-1".into()),
+                SessionId("s-1".into()),
+                stop.clone(),
+            ),
+            stream: Arc::new(stream),
+            stop,
+            waiting: Default::default(),
+            input: Default::default(),
+        });
+        slot.state.lock().current = Some(Arc::clone(&obs));
+
+        // Disarming `ReleaseOnFailure` on `cloud_roost_catching_up` keeps the live observation.
+        {
+            let mut release = ReleaseOnFailure {
+                slot: &slot,
+                id: Some(obs.id.clone()),
+            };
+            release.id = None;
+        }
+        assert!(slot.existing("s-1").is_ok());
+        assert!(!obs.stop.is_cancelled());
+
+        // Dropping `ReleaseOnFailure` on non-progress errors closes and cancels it.
+        {
+            let _release = ReleaseOnFailure {
+                slot: &slot,
+                id: Some(obs.id.clone()),
+            };
+        }
+        assert_eq!(slot.existing("s-1").err(), Some(Error::Stale));
+        assert!(obs.stop.is_cancelled());
     }
 }

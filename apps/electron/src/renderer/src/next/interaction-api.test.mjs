@@ -2,9 +2,13 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   buildReplyPayload,
+  canFetchInlineInteractions,
   filterLiveInteractions,
   interactionApi,
   interactionKey,
+  isWaitingPermissionStatus,
+  nextExpiryDelayMs,
+  pruneExpiredInteractions,
   reconcileSelection
 } from './interaction-api.ts'
 
@@ -194,4 +198,103 @@ void test('strips sensitive raw fields and blocks blind approval when context is
     'deny'
   )
   assert.equal(buildReplyPayload('s1', items[1], { cancelled: true }, 2000).cancelled, true)
+})
+
+void test('gates inline fetch strictly on waiting status, connection, valid session and active state', () => {
+  for (const status of [
+    'waiting_permission',
+    'WaitingPermission',
+    'waiting',
+    'requestPermission'
+  ]) {
+    assert.equal(isWaitingPermissionStatus(status), true, status)
+  }
+  for (const status of ['running', 'idle', 'error', '', 'permission_denied', null, undefined]) {
+    assert.equal(isWaitingPermissionStatus(status), false, String(status))
+  }
+  assert.equal(
+    canFetchInlineInteractions({
+      hasClient: true,
+      sessionId: 's1',
+      sessionStatus: 'waiting_permission',
+      connected: true,
+      archived: false
+    }),
+    true
+  )
+  assert.equal(
+    canFetchInlineInteractions({
+      hasClient: true,
+      sessionId: 's1',
+      sessionStatus: 'waiting_permission',
+      connected: false
+    }),
+    false
+  )
+  assert.equal(
+    canFetchInlineInteractions({
+      hasClient: true,
+      sessionId: 's1',
+      sessionStatus: 'waiting_permission',
+      connected: true,
+      archived: true
+    }),
+    false
+  )
+  assert.equal(
+    canFetchInlineInteractions({
+      hasClient: true,
+      sessionId: ' bad ',
+      sessionStatus: 'waiting_permission',
+      connected: true
+    }),
+    false
+  )
+  assert.equal(
+    canFetchInlineInteractions({
+      hasClient: false,
+      sessionId: 's1',
+      sessionStatus: 'waiting_permission',
+      connected: true
+    }),
+    false
+  )
+  assert.equal(
+    canFetchInlineInteractions({
+      hasClient: true,
+      sessionId: 's1',
+      sessionStatus: 'running',
+      connected: true
+    }),
+    false
+  )
+})
+
+void test('prunes expired items locally and computes bounded expiry delay', () => {
+  const soon = sample({ requestId: 'req-soon', deadlineMs: 3500 })
+  const later = sample({ requestId: 'req-later', deadlineMs: 9000 })
+  const none = sample({ requestId: 'req-none', deadlineMs: null })
+  const far = sample({ requestId: 'req-far', deadlineMs: 2000 + 3_000_000_000 })
+  const items = [later, soon, none]
+
+  assert.equal(pruneExpiredInteractions(items, 2000), items)
+  assert.equal(nextExpiryDelayMs(items, 2000), 1500)
+  assert.equal(nextExpiryDelayMs([none, far], 2000), null)
+  assert.equal(nextExpiryDelayMs([soon], 3500), 0)
+
+  const pruned = pruneExpiredInteractions(items, 3500)
+  assert.deepEqual(
+    pruned.map((item) => item.requestId),
+    ['req-later', 'req-none']
+  )
+})
+
+void test('interactionApi rejects invalid sessionId and malformed responses', async () => {
+  const api = interactionApi(async () => null)
+  await assert.rejects(() => api.list(' s1 '), /invalidRequest/)
+  await assert.rejects(() => api.list('s1'), /unconfirmed/)
+  await assert.rejects(
+    () => api.reply('s1', sample({ deadlineMs: null }), { cancelled: true }),
+    /unconfirmed/
+  )
 })

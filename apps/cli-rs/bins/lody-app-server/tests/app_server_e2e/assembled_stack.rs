@@ -2940,10 +2940,34 @@ async fn next_roost_page_cold_and_hot_stay_bounded_without_full_scan() {
             .iter()
             .all(|query| !matches!(query, RoostQuery::Events { .. }))
     );
-    let repaired = window
-        .next_roost_page(&ws, &sid, false, Some(&dup_new_tid), PAGE_LIMIT)
-        .await
-        .expect("recover on explicit page");
+    // A damaged index spans several bounded catch-up requests. Only retry
+    // this explicit page while the persisted event cursor advances.
+    let mut previous_cursor = 0;
+    let mut repaired = None;
+    for attempt in 0..8 {
+        let result = window
+            .next_roost_page(&ws, &sid, false, Some(&dup_new_tid), PAGE_LIMIT)
+            .await;
+        if let Err(err) = &result {
+            assert_eq!(err.kind, lody_ports::PortErrorKind::Unavailable, "{err:?}");
+            assert_eq!(err.message, "next_roost_catching_up");
+        }
+        let cursor = meta_writes
+            .lock()
+            .last()
+            .and_then(|m| m["event_cursor"].as_u64())
+            .expect("repair must persist progress");
+        assert!(
+            cursor > previous_cursor,
+            "repair stalled at {cursor} on attempt {attempt}"
+        );
+        previous_cursor = cursor;
+        if let Ok(page) = result {
+            repaired = Some(page);
+            break;
+        }
+    }
+    let repaired = repaired.expect("recover on explicit page within the client retry budget");
     assert_eq!(repaired, forward);
     assert_eq!(
         meta_writes
@@ -3023,6 +3047,177 @@ async fn next_roost_page_cold_and_hot_stay_bounded_without_full_scan() {
         cursor = next.continuation;
     }
     assert!(cursor.is_none());
+
+    // Unindexed large conversation: tail read stays cold/read-only, and an immediate
+    // non-tail page must catch up > 512 events without any manual next_roost_repair.
+    const AUTO_TURNS: usize = 300; // 600 sealed events (> NEXT_CATCH_UP_MAX_EVENTS = 512).
+    let sid_auto = SessionId("sess-next-auto-catchup".to_string());
+    let doc_auto = format!("session-{}", sid_auto.0);
+    ns.meta()
+        .batch(
+            vec![
+                set_doc_meta_field(
+                    doc_auto.clone(),
+                    "historyBackend",
+                    serde_json::from_value(json!("roost")).expect("wire roost"),
+                ),
+                set_doc_meta_field(
+                    doc_auto.clone(),
+                    "machineId",
+                    serde_json::from_value(json!(machine_id.0)).expect("wire mid"),
+                ),
+                set_doc_meta_field(
+                    doc_auto,
+                    "userId",
+                    serde_json::from_value(json!("local:owner")).expect("wire uid"),
+                ),
+            ],
+            None,
+        )
+        .await
+        .expect("seed auto-catchup session meta");
+    let roost_auto = ns.roost(format!("{}:sh:{}", ws.0, sid_auto.0));
+    for start in (0..AUTO_TURNS).step_by(20) {
+        let end = (start + 20).min(AUTO_TURNS);
+        let batch = (start..end)
+            .flat_map(|i| {
+                let biz = format!("auto-{i:04}");
+                let is_user = i % 2 == 0;
+                let mut content = json!({
+                    "id": biz,
+                    "role": if is_user { "user" } else { "assistant" },
+                    "status": "handled",
+                    "timestamp": format!("2026-01-04T{:02}:{:02}:00.000Z", (i / 60) % 24, i % 60),
+                    "items": [{ "type": "text", "text": format!("auto-turn-{i:04}") }],
+                });
+                if !is_user {
+                    content["userTurnId"] = json!(format!("auto-{:04}", i - 1));
+                }
+                sealed(&biz, "primary", content)
+            })
+            .collect();
+        roost_auto
+            .write_batch(
+                batch,
+                RoostWriteBatchOpts {
+                    owner_b64: owner_b64.clone(),
+                    ..RoostWriteBatchOpts::default()
+                },
+            )
+            .await
+            .expect("seed auto-catchup turns");
+    }
+
+    reads.lock().clear();
+    writes.store(0, Ordering::SeqCst);
+    let auto_cold = window
+        .next_roost_page(&ws, &sid_auto, true, None, PAGE_LIMIT)
+        .await
+        .expect("auto-catchup cold tail");
+    assert!(auto_cold.partial && auto_cold.more);
+    assert!(auto_cold.scanned <= MAX_CANDIDATES);
+    assert_eq!(auto_cold.entries.len(), PAGE_LIMIT);
+    for (i, row) in auto_cold.entries.iter().enumerate() {
+        assert_eq!(
+            row.entry.as_ref().expect("verified entry")["id"],
+            format!("auto-{:04}", AUTO_TURNS - 1 - i)
+        );
+    }
+    verify_cost(false, true);
+
+    reads.lock().clear();
+    writes.store(0, Ordering::SeqCst);
+    meta_writes.lock().clear();
+    *index_stats.lock() = (0, 0);
+    let auto_older = window
+        .next_roost_page(
+            &ws,
+            &sid_auto,
+            true,
+            auto_cold.continuation.as_deref(),
+            PAGE_LIMIT,
+        )
+        .await
+        .expect("immediate non-tail page without manual repair");
+    let auto_events_after: Vec<u64> = reads
+        .lock()
+        .drain(..)
+        .filter_map(|query| match query {
+            RoostQuery::Events { after, .. } => {
+                Some(after.parse::<u64>().expect("numeric event cursor"))
+            }
+            _ => None,
+        })
+        .collect();
+    let auto_meta: Vec<Value> = meta_writes.lock().drain(..).collect();
+    assert!(!auto_events_after.is_empty(), "expected event catch-up");
+    assert!(writes.swap(0, Ordering::SeqCst) >= 1 && !auto_meta.is_empty());
+    assert_eq!(index_stats.lock().0, 0, "unexpected index delete/reset");
+    let mut auto_cursor = 0u64;
+    let mut auto_gen = 0u64;
+    for m in &auto_meta {
+        assert_eq!(m["rebuilding"].as_bool(), Some(false));
+        let generation = m["generation"].as_u64().expect("meta generation");
+        let cur = m["event_cursor"].as_u64().expect("meta event_cursor");
+        assert!(
+            generation != 0 && cur > auto_cursor,
+            "stalled or reset: {m}"
+        );
+        if auto_gen == 0 {
+            auto_gen = generation;
+        } else {
+            assert_eq!(generation, auto_gen);
+        }
+        auto_cursor = cur;
+    }
+    assert!(!auto_older.partial && auto_older.more && auto_older.revision == auto_cursor);
+    assert_eq!(auto_older.entries.len(), PAGE_LIMIT);
+    for (i, row) in auto_older.entries.iter().enumerate() {
+        assert_eq!(
+            row.entry.as_ref().expect("verified entry")["id"],
+            format!("auto-{:04}", AUTO_TURNS - PAGE_LIMIT - 1 - i)
+        );
+    }
+    let auto_anchor = auto_older.entries.first().expect("older head");
+    assert_ne!(
+        auto_anchor.key,
+        auto_cold.entries.last().expect("cold tail last").key
+    );
+
+    let mut auto_newer = window
+        .next_roost_page(&ws, &sid_auto, false, Some(&auto_anchor.key), PAGE_LIMIT)
+        .await
+        .expect("auto-catchup forward page");
+    auto_newer.entries.reverse();
+    assert_eq!(auto_newer.entries, auto_cold.entries);
+    assert!(!auto_newer.more && !auto_newer.partial);
+    verify_cost(true, false);
+
+    let auto_past_head = window
+        .next_roost_page(
+            &ws,
+            &sid_auto,
+            false,
+            auto_cold.entries.first().map(|e| e.key.as_str()),
+            PAGE_LIMIT,
+        )
+        .await
+        .expect("auto-catchup EOF past head");
+    assert!(auto_past_head.entries.is_empty() && !auto_past_head.more && !auto_past_head.partial);
+    let (headers, candidates, _, bodies) = measured(false);
+    assert!(headers <= 1 && (1..=MAX_CANDIDATES).contains(&candidates) && bodies == 0);
+
+    let auto_hot = window
+        .next_roost_page(&ws, &sid_auto, true, None, PAGE_LIMIT)
+        .await
+        .expect("auto-catchup hot tail");
+    assert!(
+        !auto_hot.partial
+            && auto_hot.more
+            && auto_hot.revision == auto_cursor
+            && auto_hot.entries == auto_cold.entries
+    );
+    verify_cost(true, true);
 
     drop(window);
     state.agent_subsystem.shutdown().await;

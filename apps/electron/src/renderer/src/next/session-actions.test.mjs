@@ -89,3 +89,44 @@ void test('renaming obeys both the title length and Desktop UTF-8 row budget', (
   assert.equal(validSessionTitle('会'.repeat(85) + '1'), true)
   assert.equal(validSessionTitle('会'.repeat(86)), false)
 })
+
+void test('acknowledgeFailure clears only the exact failedUserMsgId without affecting unread', async () => {
+  const row = {
+    id: 'S',
+    body: 'Session',
+    version: 1,
+    detail: {
+      kind: 'session',
+      machineId: 'local',
+      archived: false,
+      status: 'error',
+      unread: true,
+      failedUserMsgId: 'err-1'
+    }
+  }
+  const req = Promise.withResolvers()
+  let edits = new Map()
+  const actions = sessionActions(
+    () => req.promise,
+    (value) => {
+      edits = value
+    },
+    () => {}
+  )
+  const run = actions.apply({
+    action: 'acknowledgeFailure',
+    sessionId: 'S',
+    failedUserMsgId: 'err-1'
+  })
+  const [optimistic] = projectSessionEdits([row], edits)
+  assert.equal(optimistic.detail.failedUserMsgId, null)
+  assert.equal(optimistic.detail.unread, true)
+
+  // A newer failure arriving concurrently must remain visible.
+  const newer = { ...row, detail: { ...row.detail, failedUserMsgId: 'err-2' } }
+  assert.equal(projectSessionEdits([newer], edits)[0].detail.failedUserMsgId, 'err-2')
+
+  req.reject(new Error('busy'))
+  await run
+  assert.equal(projectSessionEdits([row], edits)[0].detail.failedUserMsgId, 'err-1')
+})

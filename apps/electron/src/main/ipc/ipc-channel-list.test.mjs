@@ -32,7 +32,11 @@ void test('invoke policy allows methods only within renderer-facing service grou
     assert.equal(isNextIpcInvokeChannel(channel, false), true)
     assert.equal(isNextIpcInvokeChannel(channel, true), true)
   }
-  for (const channel of ['app.openExternalUrl', 'localProjects.chooseNextDirectory']) {
+  for (const channel of [
+    'app.openExternalUrl',
+    'app.setWindowBadge',
+    'localProjects.chooseNextDirectory'
+  ]) {
     assert.equal(isNextIpcInvokeChannel(channel, false), true)
     assert.equal(isNextIpcInvokeChannel(channel, true), false)
   }
@@ -245,6 +249,11 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
   nextGuard.assertProductWindowSender(primary, 'app.openExternalUrl')
   assert.throws(
     () => nextCloudGuard.assertProductWindowSender(primary, 'app.openExternalUrl'),
+    /untrusted renderer/
+  )
+  nextGuard.assertProductWindowSender(primary, 'app.setWindowBadge')
+  assert.throws(
+    () => nextCloudGuard.assertProductWindowSender(primary, 'app.setWindowBadge'),
     /untrusted renderer/
   )
   for (const channel of [
@@ -1577,6 +1586,7 @@ void test('preload exposes only the filtered IPC bridge, the dropped-file path b
         emitLogin({ revision: 7, phase: 'idle', error: null })
         assert.equal(received.length, 3)
         await assert.rejects(exposed.ipc.invoke('app.openExternalUrl'), /Blocked IPC invoke/)
+        await assert.rejects(exposed.ipc.invoke('app.setWindowBadge'), /Blocked IPC invoke/)
         await assert.rejects(exposed.ipc.invoke(chooser), /Blocked IPC invoke/)
         assert.equal(click, undefined)
         assert.deepEqual(transmitted, [
@@ -1594,6 +1604,7 @@ void test('preload exposes only the filtered IPC bridge, the dropped-file path b
         /Blocked IPC on/
       )
       assert.equal(await exposed.ipc.invoke('app.openExternalUrl'), 'state')
+      assert.equal(await exposed.ipc.invoke('app.setWindowBadge'), 'state')
       for (const blocked of [
         'auth.startLogin',
         'auth.cancelLogin',
@@ -1611,7 +1622,12 @@ void test('preload exposes only the filtered IPC bridge, the dropped-file path b
       await assert.rejects(exposed.ipc.invoke(chooser), /project_selection_unavailable/)
       click(key)
       await assert.rejects(exposed.ipc.invoke(chooser, '/forged'), /project_selection_unavailable/)
-      const base = ['app.notifyRendererMounted', 'app.openWindow', 'app.openExternalUrl']
+      const base = [
+        'app.notifyRendererMounted',
+        'app.openWindow',
+        'app.openExternalUrl',
+        'app.setWindowBadge'
+      ]
       assert.deepEqual(transmitted, base)
       click(key)
       const result = await chooseProject(async (action, data) => {

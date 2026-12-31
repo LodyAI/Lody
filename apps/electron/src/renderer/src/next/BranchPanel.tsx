@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useState } from 'react'
 import {
   branchApi,
+  validateTabTitle,
   type BranchClient,
   type ForkResponse,
   type ForkTargetContext,
@@ -58,7 +59,23 @@ const labels = {
     targetId: 'Target session',
     reason: 'Reason',
     partial: 'Partial result',
-    invalidRequest: 'Check the session ID or turn ID and try again.'
+    invalidRequest: 'Check the session ID or turn ID and try again.',
+    tabsTitle: 'Tabs',
+    tabTitleLabel: 'New tab title',
+    tabTitlePlaceholder: 'Short tab title',
+    openTab: 'Go to tab',
+    createTab: 'Create tab',
+    creatingTab: 'Creating…',
+    closeTab: 'Close tab',
+    reopenTab: 'Reopen tab',
+    tabCreated: 'Tab created.',
+    tabAlreadyExists: 'Tab already exists (reused).',
+    tabClosed: 'Tab closed.',
+    tabReopened: 'Tab reopened.',
+    tabParentUnavailable: 'Parent session link is missing, inaccessible, or archived.',
+    tabOpenState: 'Open',
+    tabClosedState: 'Closed',
+    invalidTabTitle: 'Enter a valid tab title (1–256 UTF-8 bytes, no control characters).'
   },
   zh: {
     relationsTitle: '会话关系',
@@ -98,7 +115,23 @@ const labels = {
     targetId: '目标会话',
     reason: '原因',
     partial: '部分完成',
-    invalidRequest: '请检查会话 ID 或轮次 ID 后重试。'
+    invalidRequest: '请检查会话 ID 或轮次 ID 后重试。',
+    tabsTitle: '标签页',
+    tabTitleLabel: '新标签页标题',
+    tabTitlePlaceholder: '输入简短标题',
+    openTab: '前往标签页',
+    createTab: '新建标签页',
+    creatingTab: '创建中…',
+    closeTab: '关闭标签页',
+    reopenTab: '重新打开标签页',
+    tabCreated: '标签页已创建。',
+    tabAlreadyExists: '标签页已存在（已复用）。',
+    tabClosed: '标签页已关闭。',
+    tabReopened: '标签页已重新打开。',
+    tabParentUnavailable: '父会话关联缺失、无权访问或已归档，不可操作。',
+    tabOpenState: '已打开',
+    tabClosedState: '已关闭',
+    invalidTabTitle: '请输入有效的标签页标题（1–256 UTF-8 字节，不含控制字符）。'
   }
 }
 
@@ -121,9 +154,10 @@ function renderRef(ref: RelationRef | null, t: (typeof labels)['en']) {
   )
 }
 
-export function BranchPanel({ client, sessionId, onClose, onChange }: PanelProps) {
+export function BranchPanel({ client, sessionId, onClose, onChange, onLocate }: PanelProps) {
   const t = labels[detectLocale()]
   const parentFieldId = useId()
+  const tabTitleFieldId = useId()
   const turnFieldId = useId()
   const contextFieldId = useId()
   const generation = useToolGeneration()
@@ -137,10 +171,18 @@ export function BranchPanel({ client, sessionId, onClose, onChange }: PanelProps
   }, [client])
 
   const [relations, setRelations] = useState<SessionRelations | null>(null)
-  const [busy, setBusy] = useState<'relations' | 'setParent' | 'fork' | null>('relations')
+  const [busy, setBusy] = useState<'relations' | 'setParent' | 'fork' | 'tab' | null>('relations')
   const [notice, setNotice] = useState<ToolNotice>(null)
 
   const [parentInput, setParentInput] = useState('')
+  const [tabTitleInput, setTabTitleInput] = useState('')
+  const [pendingTabId, setPendingTabId] = useState<string | null>(null)
+  const [lastTab, setLastTab] = useState<{
+    sessionId: string
+    parentSessionId: string
+    title?: string
+    isTabClosed: boolean
+  } | null>(null)
   const [turnInput, setTurnInput] = useState('')
   const [contextKind, setContextKind] = useState<ContextKind>('shared')
   const [sidePanel, setSidePanel] = useState(false)
@@ -149,6 +191,18 @@ export function BranchPanel({ client, sessionId, onClose, onChange }: PanelProps
 
   const disabled = !sessionId || busy !== null
   const isChildTab = Boolean(relations?.parentSessionId)
+  const parentAccessible = Boolean(
+    relations?.parentSessionId?.exists &&
+    relations.parentSessionId.accessible &&
+    !relations.parentSessionId.archived
+  )
+  const parentId = relations?.parentSessionId?.id ?? sessionId
+  const canToggleCurrentTab = Boolean(
+    relations && !relations.archived && parentAccessible && relations.isTabClosed !== null
+  )
+  const canCreateTab = Boolean(
+    relations && !relations.archived && (!isChildTab || canToggleCurrentTab)
+  )
   const dirtyPending =
     forkResult?.disposition === 'confirmation-required' &&
     forkResult.reason === 'SOURCE_WORKTREE_DIRTY' &&
@@ -176,6 +230,8 @@ export function BranchPanel({ client, sessionId, onClose, onChange }: PanelProps
     setNotice(null)
     setForkResult(null)
     setPendingTargetId(null)
+    setPendingTabId(null)
+    setLastTab(null)
     if (!sessionId) {
       setBusy(null)
       return
@@ -186,6 +242,90 @@ export function BranchPanel({ client, sessionId, onClose, onChange }: PanelProps
   function resetForkAttempt() {
     setPendingTargetId(null)
     setForkResult(null)
+  }
+
+  async function submitCreateTab() {
+    if (disabled || !sessionId || !canCreateTab) return
+    let validTitle: string
+    try {
+      validTitle = validateTabTitle(tabTitleInput)
+    } catch {
+      setNotice({ tone: 'error', text: t.invalidTabTitle })
+      return
+    }
+    const targetSessionId = pendingTabId ?? makeTargetSessionId()
+    const id = ++generation.current
+    setPendingTabId(targetSessionId)
+    setBusy('tab')
+    setNotice(null)
+    try {
+      const created = await api.createTab({
+        parentSessionId: sessionId,
+        sessionId: targetSessionId,
+        title: validTitle
+      })
+      if (generation.current !== id) return
+      if (created.parentSessionId !== parentId) throw new Error('unconfirmed')
+      setPendingTabId(null)
+      setTabTitleInput('')
+      setLastTab({
+        sessionId: created.sessionId,
+        parentSessionId: created.parentSessionId,
+        title: created.title,
+        isTabClosed: created.isTabClosed
+      })
+      setNotice({ tone: 'ok', text: created.created ? t.tabCreated : t.tabAlreadyExists })
+      onChange()
+    } catch (error) {
+      if (generation.current !== id) return
+      // Keep `pendingTabId` on unconfirmed/timeout so explicit retry reuses the same ID.
+      const code = error instanceof Error ? error.message : ''
+      if (code === 'invalidRequest' || code === 'unauthorized' || code === 'stale') {
+        setPendingTabId(null)
+      }
+      setNotice(
+        code === 'invalidRequest' ? { tone: 'error', text: t.invalidTabTitle } : toolError(error)
+      )
+    } finally {
+      if (generation.current === id) setBusy(null)
+    }
+  }
+
+  async function submitTabClosed(targetTabId: string, closed: boolean) {
+    if (disabled || !sessionId) return
+    const allowedCurrent = canToggleCurrentTab && targetTabId === sessionId
+    const allowedKnown = lastTab !== null && lastTab.sessionId === targetTabId
+    if (!allowedCurrent && !allowedKnown) return
+    const id = ++generation.current
+    setBusy('tab')
+    setNotice(null)
+    try {
+      const updated = await api.setTabClosed(targetTabId, closed)
+      if (generation.current !== id) return
+      if (updated.parentSessionId !== parentId) throw new Error('unconfirmed')
+      if (allowedCurrent) {
+        setRelations((prev) => prev && { ...prev, isTabClosed: updated.isTabClosed })
+        onChange()
+        if (updated.isTabClosed && onLocate) {
+          onClose()
+          onLocate(updated.parentSessionId)
+        }
+        return
+      }
+      setLastTab((prev) => ({
+        sessionId: updated.sessionId,
+        parentSessionId: updated.parentSessionId,
+        title: prev && prev.sessionId === updated.sessionId ? prev.title : undefined,
+        isTabClosed: updated.isTabClosed
+      }))
+      setNotice({ tone: 'ok', text: updated.isTabClosed ? t.tabClosed : t.tabReopened })
+      onChange()
+    } catch (error) {
+      if (generation.current !== id) return
+      setNotice(toolError(error))
+    } finally {
+      if (generation.current === id) setBusy(null)
+    }
   }
 
   async function submitParent(nextParent: string | null) {
@@ -378,6 +518,99 @@ export function BranchPanel({ client, sessionId, onClose, onChange }: PanelProps
             {t.detachParent}
           </button>
         </div>
+      </section>
+
+      <section className="nxb-section" data-testid="next-branch-tabs">
+        <h3>{t.tabsTitle}</h3>
+        {isChildTab && !parentAccessible && (
+          <div className="nx-tool-muted" data-testid="next-branch-tab-locked">
+            {t.tabParentUnavailable}
+          </div>
+        )}
+        <div className="nxb-field">
+          <label htmlFor={tabTitleFieldId}>{t.tabTitleLabel}</label>
+          <input
+            id={tabTitleFieldId}
+            type="text"
+            className="nx-new-input nx-focusable"
+            data-testid="next-branch-tab-title-input"
+            placeholder={t.tabTitlePlaceholder}
+            value={tabTitleInput}
+            disabled={disabled || !canCreateTab}
+            onChange={(event) => {
+              setTabTitleInput(event.target.value)
+              setPendingTabId(null)
+            }}
+          />
+        </div>
+        <div className="nx-tool-row">
+          <button
+            type="button"
+            className="nx-send nx-focusable"
+            data-testid="next-branch-tab-create"
+            disabled={disabled || !canCreateTab || !tabTitleInput.trim()}
+            onClick={() => void submitCreateTab()}
+          >
+            {busy === 'tab' ? t.creatingTab : t.createTab}
+          </button>
+          {canToggleCurrentTab && sessionId && (
+            <button
+              type="button"
+              className="nx-btn-ghost nx-focusable"
+              data-testid={
+                relations?.isTabClosed
+                  ? 'next-branch-tab-reopen-current'
+                  : 'next-branch-tab-close-current'
+              }
+              disabled={disabled}
+              onClick={() => void submitTabClosed(sessionId, !relations?.isTabClosed)}
+            >
+              {relations?.isTabClosed ? t.reopenTab : t.closeTab}
+            </button>
+          )}
+        </div>
+        {lastTab && (
+          <div
+            className="nxb-result"
+            data-testid="next-branch-tab-result"
+            data-closed={lastTab.isTabClosed ? 'true' : 'false'}
+          >
+            <div>
+              {lastTab.title ? <span>{lastTab.title} </span> : null}
+              <span className="nxb-id">{lastTab.sessionId}</span>{' '}
+              <span className="nxb-badge">
+                {lastTab.isTabClosed ? t.tabClosedState : t.tabOpenState}
+              </span>
+            </div>
+            <div className="nx-tool-row">
+              {onLocate && !lastTab.isTabClosed && (
+                <button
+                  type="button"
+                  className="nx-btn-ghost nx-focusable"
+                  data-testid="next-branch-tab-open"
+                  disabled={disabled}
+                  onClick={() => {
+                    onClose()
+                    onLocate(lastTab.sessionId)
+                  }}
+                >
+                  {t.openTab}
+                </button>
+              )}
+              <button
+                type="button"
+                className="nx-btn-ghost nx-focusable"
+                data-testid={
+                  lastTab.isTabClosed ? 'next-branch-tab-reopen' : 'next-branch-tab-close'
+                }
+                disabled={disabled}
+                onClick={() => void submitTabClosed(lastTab.sessionId, !lastTab.isTabClosed)}
+              >
+                {lastTab.isTabClosed ? t.reopenTab : t.closeTab}
+              </button>
+            </div>
+          </div>
+        )}
       </section>
 
       <section className="nxb-section" data-testid="next-branch-fork-section">

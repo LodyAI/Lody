@@ -15,7 +15,9 @@ const LABELS = {
     first: 'First',
     prev: 'Previous',
     next: 'Next',
-    failed: 'Could not load projects.'
+    failed: 'Could not load projects.',
+    selectedUnavailable: (id: string) => `Selected (${id})`,
+    selectedLoading: (id: string) => `Loading (${id})…`
   },
   zh: {
     label: '项目',
@@ -25,9 +27,16 @@ const LABELS = {
     first: '第一页',
     prev: '上一页',
     next: '下一页',
-    failed: '无法加载项目列表。'
+    failed: '无法加载项目列表。',
+    selectedUnavailable: (id: string) => `已选 (${id})`,
+    selectedLoading: (id: string) => `正在加载 (${id})…`
   }
 } as const
+
+function shortProjectLabel(projectId: string): string {
+  const cleaned = Array.from(projectId.trim()).slice(0, 24).join('')
+  return projectId.trim().length > 24 ? `${cleaned}…` : cleaned
+}
 
 export interface ProjectPickerProps {
   client: Client
@@ -35,6 +44,8 @@ export interface ProjectPickerProps {
   onSelect: (projectId: string | null) => void
   disabled?: boolean
   testIdPrefix: string
+  placeholder?: string
+  ariaLabel?: string
 }
 
 /**
@@ -47,7 +58,9 @@ export function ProjectPicker({
   value,
   onSelect,
   disabled = false,
-  testIdPrefix
+  testIdPrefix,
+  placeholder,
+  ariaLabel
 }: ProjectPickerProps) {
   const t = LABELS[detectLocale()]
   const genRef = useRef(0)
@@ -132,7 +145,8 @@ export function ProjectPicker({
     retainedSelected && !items.some((item) => item.projectId === retainedSelected.projectId)
       ? [retainedSelected, ...items]
       : items
-  const selectedValid = value !== null && options.some((item) => item.projectId === value)
+  const selectedInOptions = value !== null && options.some((item) => item.projectId === value)
+  const missingSelectedId = value !== null && !selectedInOptions ? value : null
   const canGoBack = cursorStack.length > 0
 
   return (
@@ -144,10 +158,10 @@ export function ProjectPicker({
     >
       <select
         className="nx-new-input nx-focusable"
-        aria-label={t.label}
+        aria-label={ariaLabel ?? t.label}
         data-testid={`${testIdPrefix}-select`}
-        disabled={disabled || (loading && options.length === 0)}
-        value={selectedValid ? value : ''}
+        disabled={disabled || (loading && value === null && options.length === 0)}
+        value={value ?? ''}
         onChange={(event) => {
           const picked = event.target.value
           if (!picked) {
@@ -162,7 +176,18 @@ export function ProjectPicker({
           }
         }}
       >
-        <option value="">{loading && options.length === 0 ? t.loading : t.placeholder}</option>
+        <option value="">
+          {loading && options.length === 0 && value === null
+            ? t.loading
+            : (placeholder ?? t.placeholder)}
+        </option>
+        {missingSelectedId !== null && (
+          <option value={missingSelectedId}>
+            {loading
+              ? t.selectedLoading(shortProjectLabel(missingSelectedId))
+              : t.selectedUnavailable(shortProjectLabel(missingSelectedId))}
+          </option>
+        )}
         {options.map((item) => (
           <option key={item.projectId} value={item.projectId}>
             {item.name}

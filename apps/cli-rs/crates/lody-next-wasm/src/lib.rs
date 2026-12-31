@@ -18,6 +18,7 @@
 use lody_app_protocol::next::{
     Call, Capabilities, ClientRole, Error, MESSAGE_BYTES, Notice, Page, ScopeId, encode,
 };
+use lody_client_sdk::transport::{DisconnectReason, Phase, Transport};
 use lody_client_sdk::window::{Completion, Effect, WindowClient};
 use serde::Serialize;
 use wasm_bindgen::prelude::{JsValue, wasm_bindgen};
@@ -132,6 +133,7 @@ fn error_code(err: Error) -> &'static str {
         Error::Unsupported => "unsupported",
         Error::BudgetTooSmall => "budgetTooSmall",
         Error::Busy => "busy",
+        Error::CatchingUp => "catchingUp",
         Error::Stale => "stale",
         Error::Closed => "closed",
         Error::Gap => "gap",
@@ -206,6 +208,83 @@ impl NextClient {
 
     pub fn fail(&mut self, id: u32) {
         self.0.fail(id);
+    }
+}
+
+#[derive(Serialize)]
+struct TransportSnapshot {
+    generation: u32,
+    phase: &'static str,
+    reason: Option<&'static str>,
+}
+
+fn phase_name(phase: Phase) -> &'static str {
+    match phase {
+        Phase::Connecting => "connecting",
+        Phase::Connected => "connected",
+        Phase::Disconnected => "disconnected",
+    }
+}
+
+fn reason_name(reason: DisconnectReason) -> &'static str {
+    match reason {
+        DisconnectReason::Lost => "lost",
+        DisconnectReason::Revoked => "revoked",
+        DisconnectReason::Failed => "failed",
+    }
+}
+
+fn parse_reason(reason: &str) -> Result<DisconnectReason, Error> {
+    match reason {
+        "lost" => Ok(DisconnectReason::Lost),
+        "revoked" => Ok(DisconnectReason::Revoked),
+        "failed" => Ok(DisconnectReason::Failed),
+        _ => Err(Error::InvalidRequest),
+    }
+}
+
+/// Portable connection lifecycle state for one renderer window.
+#[wasm_bindgen]
+pub struct NextTransport(Transport);
+
+impl Default for NextTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[wasm_bindgen]
+impl NextTransport {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> NextTransport {
+        Self(Transport::new())
+    }
+
+    pub fn state(&self) -> Result<String, JsValue> {
+        let state = self.0.state();
+        encode_json(&TransportSnapshot {
+            generation: state.generation,
+            phase: phase_name(state.phase),
+            reason: state.reason.map(reason_name),
+        })
+        .map_err(to_js)
+    }
+
+    pub fn reconnect(&mut self) -> Option<u32> {
+        self.0.reconnect()
+    }
+
+    pub fn connected(&mut self, generation: u32) -> bool {
+        self.0.connected(generation)
+    }
+
+    pub fn disconnect(&mut self, generation: u32, reason: &str) -> Result<bool, JsValue> {
+        let reason = parse_reason(reason).map_err(to_js)?;
+        Ok(self.0.disconnect(generation, reason))
+    }
+
+    pub fn is_current(&self, generation: u32) -> bool {
+        self.0.is_current(generation)
     }
 }
 
@@ -624,5 +703,48 @@ mod tests {
         let escalated = snapshot_reply(legacy_call.id, SCOPE, push, 1, "bad");
         assert_eq!(client.receive(&escalated), Err(Error::InvalidRequest));
         assert_eq!(client.0.take_page(legacy_call.id), Err(Error::Stale));
+    }
+
+    #[test]
+    fn transport_serializes_state_coalesces_reconnect_and_rejects_bad_reason() {
+        let mut transport = Transport::new();
+        let initial = encode_json(&TransportSnapshot {
+            generation: transport.state().generation,
+            phase: phase_name(transport.state().phase),
+            reason: transport.state().reason.map(reason_name),
+        })
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&initial).unwrap(),
+            serde_json::json!({"generation": 0, "phase": "disconnected", "reason": null})
+        );
+        assert!(!transport.disconnect(0, parse_reason("lost").unwrap()));
+        for bad in ["", "Lost", " lost", "other"] {
+            assert_eq!(parse_reason(bad), Err(Error::InvalidRequest));
+        }
+
+        let g1 = transport.reconnect().unwrap();
+        assert_eq!(transport.reconnect(), None);
+        assert!(transport.connected(g1));
+        assert_eq!(phase_name(transport.state().phase), "connected");
+        assert!(transport.is_current(g1));
+        assert!(transport.disconnect(g1, parse_reason("failed").unwrap()));
+        assert_eq!(transport.state().reason.map(reason_name), Some("failed"));
+
+        let g2 = transport.reconnect().unwrap();
+        assert_ne!(g1, g2);
+        assert!(!transport.disconnect(g1, DisconnectReason::Revoked));
+        assert!(transport.is_current(g2));
+        let encoded = encode_json(&TransportSnapshot {
+            generation: transport.state().generation,
+            phase: phase_name(transport.state().phase),
+            reason: transport.state().reason.map(reason_name),
+        })
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&encoded).unwrap(),
+            serde_json::json!({"generation": g2, "phase": "connecting", "reason": null})
+        );
+        assert_eq!(error_code(Error::CatchingUp), "catchingUp");
     }
 }

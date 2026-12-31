@@ -2,7 +2,7 @@
 // Usage:
 //   LODY_PARITY_RUST_BIN=/path/to/lody \
 //   LODY_SCRIPTED_ACP_BIN=/path/to/lody-scripted-acp \
-//   node --experimental-strip-types apps/cli-rs/parity-e2e/next-seed.mts <empty-data-dir> [--empty|--blank|--large|--prefs]
+//   node --experimental-strip-types apps/cli-rs/parity-e2e/next-seed.mts <empty-data-dir> [--empty|--blank|--large|--prefs|--find]
 //
 // Starts the real Rust daemon in local-only mode, seeds:
 // - one local git project
@@ -92,10 +92,13 @@ async function seedAutomationWait(daemon: DaemonHandle): Promise<string> {
 async function main(): Promise<void> {
   const mode = process.argv[3];
   const isBlank = mode === '--blank';
+  // Only the branch/edit fixture contains an intentionally unconfigured
+  // builtin Session. Exercise durable local admission without provider access.
+  const editSessionId = mode === '--find' ? 'next-session-58' : null;
   const rawDataDir = process.argv[2]?.trim();
   if (!rawDataDir) {
     throw new Error(
-      'Usage: node --experimental-strip-types apps/cli-rs/parity-e2e/next-seed.mts <empty-data-dir> [--empty|--blank|--large|--prefs]'
+      'Usage: node --experimental-strip-types apps/cli-rs/parity-e2e/next-seed.mts <empty-data-dir> [--empty|--blank|--large|--prefs|--find]'
     );
   }
   const rustBin = requireExecutableEnv('LODY_PARITY_RUST_BIN');
@@ -210,9 +213,9 @@ async function main(): Promise<void> {
           id: sessionId,
           machineId: scoped.machineId,
           userId: scoped.userId,
-          cliType: 'custom',
-          agentType: 'scripted-conformance',
-          agentConfigId,
+          cliType: sessionId === editSessionId ? 'builtin' : 'custom',
+          agentType: sessionId === editSessionId ? 'claude' : 'scripted-conformance',
+          agentConfigId: sessionId === editSessionId ? 'cfg-next-unconfigured' : agentConfigId,
           title: `Session ${label}`,
           titleSource: 'user',
           isArchived: archived,
@@ -316,6 +319,59 @@ async function main(): Promise<void> {
     for (let i = 0; i < extraSessionIds.length; i += 1) {
       const sid = extraSessionIds[i]!;
       const label = String(i).padStart(2, '0');
+      if (sid === editSessionId) {
+        const dir = path.join(dataDir, 'session-files', sid, 'attachments');
+        fs.mkdirSync(dir, { recursive: true });
+        const file = path.join(dir, 'report.data');
+        const content = 'Retained text in the original attachment.';
+        fs.writeFileSync(file, content, 'utf8');
+        const prose = 'Original rich message';
+        const quote = 'Quoted observation';
+        const prompt =
+          prose +
+          '\n\n<message-quote>\nQuoted message (context):\n> ' +
+          quote +
+          '\n</message-quote>';
+        const blocks = [
+          {
+            type: 'text',
+            text: prompt,
+            spans: [
+              {
+                start: prose.length + 2,
+                end: prompt.length,
+                kind: 'message_quote',
+                label: quote,
+                target: 'quote-1',
+                quoteVersion: 1,
+              },
+            ],
+          },
+          {
+            type: 'local_attachment',
+            machineId: scoped.machineId,
+            kind: 'file',
+            path: fs.realpathSync(file),
+            fileName: 'report.txt',
+            mimeType: 'text/plain',
+            sizeBytes: Buffer.byteLength(content),
+          },
+        ];
+        await copyHistoryBatch(scoped, sid, [
+          {
+            ...buildTextEntry(
+              'msg-0000',
+              'user',
+              prompt,
+              isoAt(BASE_TIME_MS + i * 60_000 + 10_000),
+              scoped.userId
+            ),
+            inputConfig: { prompt, inputBlocks: blocks },
+            items: blocks,
+          },
+        ]);
+        continue;
+      }
       await copyHistoryBatch(scoped, sid, [
         buildTextEntry(
           'msg-0000',

@@ -46,6 +46,7 @@ struct Binding {
 
 struct Snapshot {
     revision: u64,
+    roost_revision: u64,
     changes: watch::Receiver<()>,
 }
 
@@ -226,7 +227,16 @@ impl NextCloudHistory {
         let encrypted = self.reader.encrypted.is_some();
         if !tail {
             let page = window
-                .cloud_roost_page(&session, reverse, boundary, limit, encrypted)
+                .cloud_roost_page(
+                    &session,
+                    reverse,
+                    boundary,
+                    limit,
+                    encrypted,
+                    &self.stop,
+                    &self.reader.authority,
+                    Some(self.snapshot.get().ok_or_else(stale)?.roost_revision),
+                )
                 .await?
                 .ok_or_else(stale)?;
             self.verify().await?;
@@ -241,7 +251,16 @@ impl NextCloudHistory {
             let mut changes = self.changes.clone();
             drop(changes.borrow_and_update());
             let Some(page) = window
-                .cloud_roost_page(&session, true, None, limit, encrypted)
+                .cloud_roost_page(
+                    &session,
+                    true,
+                    None,
+                    limit,
+                    encrypted,
+                    &self.stop,
+                    &self.reader.authority,
+                    None,
+                )
                 .await?
             else {
                 continue;
@@ -257,7 +276,11 @@ impl NextCloudHistory {
             // Never consume a wake after the page read. historyWait must
             // immediately invalidate that page if a newer turn has arrived.
             self.snapshot
-                .set(Snapshot { revision, changes })
+                .set(Snapshot {
+                    revision,
+                    roost_revision: page.revision,
+                    changes,
+                })
                 .map_err(|_| stale())?;
             return Ok(page);
         }

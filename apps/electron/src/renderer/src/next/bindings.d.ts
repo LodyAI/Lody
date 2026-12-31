@@ -1,6 +1,15 @@
 // Only the opt-in Desktop build generates the bridge and Wasm binary.
 declare module '*/generated/lody_next_wasm.js' {
   export default function init(input: { module_or_path: Uint8Array }): Promise<unknown>
+  export class NextTransport {
+    constructor()
+    state(): string
+    reconnect(): number | undefined
+    connected(generation: number): boolean
+    disconnect(generation: number, reason: string): boolean
+    is_current(generation: number): boolean
+    free(): void
+  }
   export class NextClient {
     constructor(scope: number, inputSubmit: boolean, inputReceipt: boolean, turnStop: boolean)
     watch(input: string): string

@@ -3867,6 +3867,7 @@ async fn encrypted_roost_turn_auth_gate_covers_direct_queued_steer_and_edit_and_
                 input_config: json!({ "prompt": "unsigned roost replacement" }),
                 timestamp: "2026-01-01T00:00:22.000Z".to_string(),
                 e2ee_intent: None,
+                items: None,
             },
         )
         .expect("roost replace editable tail unsigned");
@@ -3917,6 +3918,7 @@ async fn encrypted_roost_turn_auth_gate_covers_direct_queued_steer_and_edit_and_
                 input_config: json!({ "prompt": "tampered roost replacement" }),
                 timestamp: "2026-01-01T00:00:23.000Z".to_string(),
                 e2ee_intent: Some(edit_bad_sig),
+                items: None,
             },
         )
         .expect("roost replace editable tail wrongly signed");

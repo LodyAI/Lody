@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { connect, type Client, type Page, type Query, type Row } from './client'
+import {
+  connect,
+  createTransport,
+  type Client,
+  type Page,
+  type Query,
+  type Row,
+  type Transport
+} from './client'
 import {
   ConversationPane,
   type ConnectionState,
@@ -20,6 +28,12 @@ import {
 import { detectLocale, getCopy } from './i18n'
 import { SessionSidebar } from './SessionSidebar'
 import { useDraft } from './useDraft'
+import { useWindowBadge } from './useWindowBadge'
+import {
+  buildSessionsQuery,
+  hasActiveSessionFilters,
+  resetFiltersForNewSession
+} from './session-filters'
 import { isPermissionError, type ComposeMode } from './send-mode'
 import type { AttachmentSubmitPayload } from './Attachments'
 import {
@@ -49,31 +63,11 @@ import {
   validateRewriteSubmit,
   type PendingEditState
 } from './rewrite-api'
+import { formatTerminateError, terminateApi, type TerminatePromptState } from './terminate-api'
 
 const LIST_PAGE_ROWS = 40
 const HISTORY_PAGE_ROWS = 24
 const MAX_HISTORY_WINDOW_PAGES = 3
-
-function buildSessionsQuery(
-  workspaceId: string,
-  search: string,
-  archived: boolean,
-  sort: SessionSort,
-  group: SessionGroup,
-  statusFilter: string
-): Query {
-  return {
-    kind: 'sessions',
-    workspaceId,
-    filter: {
-      search: search.trim(),
-      archived,
-      ...(statusFilter ? { status: statusFilter } : {})
-    },
-    sort,
-    group
-  }
-}
 
 function buildHistoryQuery(workspaceId: string, sessionId: string): Query {
   return {
@@ -123,7 +117,7 @@ export function App() {
   const [connectionError, setConnectionError] = useState<string | null>(null)
   const previousOwner = useRef<string | null>(null)
   const [workspaceId, setWorkspaceId] = useState<string | null>(null)
-  const [connectSeq, setConnectSeq] = useState(0)
+  const reconnectRef = useRef<(() => boolean) | null>(null)
   const attempts = useRef(0)
   const reconnectTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
 
@@ -132,10 +126,12 @@ export function App() {
   const [sort, setSort] = useState<SessionSort>('updated')
   const [group, setGroup] = useState<SessionGroup>('none')
   const [statusFilter, setStatusFilter] = useState('')
+  const [projectFilter, setProjectFilter] = useState<string | null>(null)
   const [listPage, setListPage] = useState<Page | null>(null)
   const [listLoading, setListLoading] = useState(false)
   const [listError, setListError] = useState<string | null>(null)
   const [listDetached, setListDetached] = useState(false)
+  const [listWatchSeq, setListWatchSeq] = useState(0)
 
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null)
   const [sessionHeader, setSessionHeader] = useState<Row | null>(null)
@@ -163,6 +159,17 @@ export function App() {
   >({})
   const pendingEditBySessionRef = useRef<Record<string, PendingEditState>>({})
   pendingEditBySessionRef.current = pendingEditBySession
+  const [failureAckBySession, setFailureAckBySession] = useState<
+    Record<string, { id: string; state: 'pending' | 'acked' | 'failed'; error?: string }>
+  >({})
+  const failureAckBySessionRef = useRef<
+    Record<string, { id: string; state: 'pending' | 'acked' | 'failed'; error?: string }>
+  >({})
+  failureAckBySessionRef.current = failureAckBySession
+  const [terminatePrompt, setTerminatePrompt] = useState<TerminatePromptState | null>(null)
+  const terminatePromptRef = useRef<TerminatePromptState | null>(null)
+  terminatePromptRef.current = terminatePrompt
+  const terminateGenRef = useRef(0)
   const [clearedAttachmentInput, setClearedAttachmentInput] = useState<{
     sessionId: string
     inputId: string
@@ -187,6 +194,15 @@ export function App() {
   const activePending = selectedSessionId ? (pendingBySession[selectedSessionId] ?? null) : null
   const activePendingEdit = selectedSessionId
     ? (pendingEditBySession[selectedSessionId] ?? null)
+    : null
+  useEffect(() => {
+    terminateGenRef.current += 1
+    terminatePromptRef.current = null
+    setTerminatePrompt(null)
+  }, [selectedSessionId])
+
+  const activeFailureAck = selectedSessionId
+    ? (failureAckBySession[selectedSessionId] ?? null)
     : null
   const { error: draftError, clearSent } = useDraft({
     client: clientRef.current,
@@ -285,14 +301,14 @@ export function App() {
     )
   }, [clearExpandedBodies, connectionState, selectedSessionId, stopHistoryWatch])
 
-  // Establish and recover connection.
+  // Each window owns one SDK transport across its bridge reconnects.
   useEffect(() => {
     mountedRef.current = true
     let activeClient: Client | null = null
+    let transport: Transport | null = null
+    let unwatch: (() => void) | undefined
+    let opening: AbortController | null = null
     let cancelled = false
-
-    setConnectionState('connecting')
-    setConnectionError(null)
 
     const onDisconnect = (reason: 'lost' | 'revoked') => {
       if (cancelled || !mountedRef.current) return
@@ -303,7 +319,7 @@ export function App() {
       stopListWatch()
       stopHistoryWatch()
       clientRef.current = null
-      setConnectionState('disconnected')
+      activeClient = null
       setListDetached(false)
       setHistoryDetached(false)
       setListPage(null)
@@ -325,17 +341,41 @@ export function App() {
         previousOwner.current = null
         pendingBySessionRef.current = {}
         pendingEditBySessionRef.current = {}
+        failureAckBySessionRef.current = {}
         quotesBySessionRef.current = {}
+        terminateGenRef.current += 1
+        terminatePromptRef.current = null
         setWorkspaceId(null)
         setSelectedSessionId(null)
+        setProjectFilter(null)
         setDraftsBySession({})
         setQuotesBySession({})
         setQuoteErrorBySession({})
         setPendingBySession({})
         setPendingEditBySession({})
+        setFailureAckBySession({})
+        setTerminatePrompt(null)
         return
       }
       // Clear in-flight flags and preserve drafts/quotes so user can re-verify or start a new input after reconnecting.
+      terminateGenRef.current += 1
+      terminatePromptRef.current = null
+      setTerminatePrompt(null)
+      setFailureAckBySession((prev) => {
+        let changed = false
+        const next: Record<
+          string,
+          { id: string; state: 'pending' | 'acked' | 'failed'; error?: string }
+        > = {}
+        for (const [sid, entry] of Object.entries(prev)) {
+          if (entry.state === 'pending') {
+            changed = true
+          } else {
+            next[sid] = entry
+          }
+        }
+        return changed ? next : prev
+      })
       setPendingEditBySession((prev) => {
         let changed = false
         const next: Record<string, PendingEditState> = {}
@@ -416,9 +456,30 @@ export function App() {
       }
     }
 
-    void connect(onDisconnect).then(
-      (nextClient) => {
-        if (cancelled || !mountedRef.current) {
+    async function open(controller: AbortController) {
+      let generation: number | null = null
+      try {
+        if (!transport) {
+          const next = await createTransport()
+          if (cancelled) {
+            next.dispose()
+            return
+          }
+          transport = next
+          unwatch = next.watch((snapshot) => {
+            if (!cancelled && snapshot.generation !== 0) setConnectionState(snapshot.phase)
+          })
+        }
+        const current = transport
+        generation = current.reconnect()
+        if (generation === null) throw new Error('closed')
+        const nextClient = await connect(onDisconnect, {
+          generation,
+          isCurrent: current.isCurrent,
+          disconnect: current.disconnect,
+          signal: controller.signal
+        })
+        if (cancelled || !current.connected(generation)) {
           nextClient.dispose()
           return
         }
@@ -432,29 +493,55 @@ export function App() {
         ])
         if (previousOwner.current !== owner) {
           previousOwner.current = owner
+          pendingBySessionRef.current = {}
+          quotesBySessionRef.current = {}
           pendingEditBySessionRef.current = {}
+          failureAckBySessionRef.current = {}
+          terminateGenRef.current += 1
+          terminatePromptRef.current = null
           setSelectedSessionId(windowSession(nextClient.workspaceId))
+          setProjectFilter(null)
           setDraftsBySession({})
           setQuotesBySession({})
           setQuoteErrorBySession({})
           setPendingBySession({})
           setPendingEditBySession({})
+          setFailureAckBySession({})
+          setTerminatePrompt(null)
         }
         setWorkspaceId(nextClient.workspaceId)
-        setConnectionState('connected')
         setConnectionError(null)
-      },
-      (err: unknown) => {
-        if (cancelled || !mountedRef.current) return
-        clientRef.current = null
-        setConnectionState('disconnected')
+      } catch (err) {
+        if (cancelled) return
+        if (generation !== null && transport) {
+          if (transport.state().generation !== generation) return
+          transport.disconnect(generation, 'failed')
+        } else {
+          setConnectionState('disconnected')
+        }
         setConnectionError(errorMessage(err) || copy.connectionFailed)
+      } finally {
+        if (opening === controller) opening = null
       }
-    )
+    }
+
+    const reconnect = () => {
+      if (cancelled || opening || activeClient) return false
+      opening = new AbortController()
+      if (!transport) setConnectionState('connecting')
+      setConnectionError(null)
+      void open(opening)
+      return true
+    }
+    reconnectRef.current = reconnect
+    reconnect()
 
     return () => {
       cancelled = true
       mountedRef.current = false
+      reconnectRef.current = null
+      unwatch?.()
+      opening?.abort()
       listEpochRef.current += 1
       historyPageEpochRef.current += 1
       bodyEpochRef.current += 1
@@ -464,15 +551,22 @@ export function App() {
         if (clientRef.current === activeClient) clientRef.current = null
         activeClient.dispose()
       }
+      transport?.dispose()
     }
-  }, [connectSeq, copy.connectionFailed, copy.disconnected, stopHistoryWatch, stopListWatch])
+  }, [
+    copy.connectionFailed,
+    copy.disconnected,
+    copy.send,
+    copy.sendUnknown,
+    stopHistoryWatch,
+    stopListWatch
+  ])
 
   useEffect(() => {
     if (connectionState !== 'disconnected' || attempts.current >= 3) return
     const handle = setTimeout(
       () => {
-        attempts.current++
-        setConnectSeq((n) => n + 1)
+        if (reconnectRef.current?.()) attempts.current++
       },
       500 * 2 ** attempts.current
     )
@@ -480,13 +574,23 @@ export function App() {
     return () => clearTimeout(handle)
   }, [connectionState])
 
+  // Local-only WindowBadge watch: resets to zero on disconnect, reconnect, or unmount.
+  useWindowBadge(connectionState === 'connected' ? clientRef.current : null, workspaceId)
+
   // Subscribe session list tail whenever filters or connection change.
   const listQuery = useMemo(
     () =>
       workspaceId
-        ? buildSessionsQuery(workspaceId, search, archived, sort, group, statusFilter)
+        ? buildSessionsQuery(workspaceId, {
+            search,
+            archived,
+            sort,
+            group,
+            statusFilter,
+            projectId: projectFilter
+          })
         : null,
-    [archived, group, search, sort, statusFilter, workspaceId]
+    [archived, group, projectFilter, search, sort, statusFilter, workspaceId]
   )
 
   useEffect(() => {
@@ -494,12 +598,13 @@ export function App() {
     if (!client || connectionState !== 'connected' || !listQuery) return
     if (listDetached) return
 
-    listEpochRef.current += 1
+    const listEpoch = ++listEpochRef.current
     stopListWatch()
     setListLoading(true)
     setListError(null)
     listLoadingRef.current = true
     const done = (err: Error | null) => {
+      if (listEpochRef.current !== listEpoch || !mountedRef.current) return
       listLoadingRef.current = false
       setListLoading(false)
       setListError(err?.message ?? null)
@@ -512,6 +617,7 @@ export function App() {
       listQuery,
       LIST_PAGE_ROWS,
       (page) => {
+        if (listEpochRef.current !== listEpoch || !mountedRef.current) return
         done(null)
         setListPage(page)
         setSelectedSessionId((current) => current ?? page.items.at(-1)?.id ?? null)
@@ -519,7 +625,7 @@ export function App() {
       done
     )
     return stopListWatch
-  }, [connectionState, listDetached, listQuery, stopListWatch])
+  }, [connectionState, listDetached, listQuery, listWatchSeq, stopListWatch])
 
   const resetListToTail = useCallback(() => {
     listEpochRef.current += 1
@@ -528,6 +634,7 @@ export function App() {
     setListDetached(false)
     setListPage(null)
     setListError(null)
+    setListWatchSeq((n) => n + 1)
   }, [stopListWatch])
 
   const stepList = useCallback(
@@ -1349,6 +1456,9 @@ export function App() {
           originalPrompt: draft.prompt,
           prompt: draft.prompt,
           replacementUserTurnId: draft.replacementUserTurnId,
+          ...(draft.sourceVersion !== undefined ? { expectedVersion: draft.sourceVersion } : {}),
+          ...(draft.fingerprint !== undefined ? { expectedFingerprint: draft.fingerprint } : {}),
+          ...(draft.preserved !== undefined ? { preserved: draft.preserved } : {}),
           checking: false
         })
       } catch (error) {
@@ -1463,9 +1573,25 @@ export function App() {
       })
       return
     }
+    const hasPreserved = Boolean(
+      pending.preserved &&
+      (pending.preserved.attachments.length > 0 || pending.preserved.quoteCount > 0)
+    )
+    if (hasPreserved && (!pending.expectedFingerprint || pending.expectedVersion === undefined)) {
+      setPendingEditBySession((prev) => {
+        const current = prev[sid]
+        if (!current || current.expectedUserTurnId !== pending.expectedUserTurnId) return prev
+        return {
+          ...prev,
+          [sid]: { ...current, phase: 'error', error: formatRewriteError('stale', zh) }
+        }
+      })
+      return
+    }
     const cleanPrompt = pending.prompt.trim()
     const expectedUserTurnId = pending.expectedUserTurnId
     const replacementUserTurnId = pending.replacementUserTurnId
+    const expectedFingerprint = pending.expectedFingerprint
     const sendingEntry: PendingEditState = {
       ...pending,
       prompt: cleanPrompt,
@@ -1497,7 +1623,11 @@ export function App() {
         sessionId: sid,
         expectedUserTurnId,
         replacementUserTurnId,
-        prompt: cleanPrompt
+        prompt: cleanPrompt,
+        ...(pending.expectedVersion !== undefined
+          ? { expectedVersion: pending.expectedVersion }
+          : {}),
+        ...(expectedFingerprint !== undefined ? { expectedFingerprint } : {})
       })
       if (!mountedRef.current || clientRef.current !== activeClient) return
       setPendingEditBySession((prev) => {
@@ -1546,6 +1676,27 @@ export function App() {
     }
     const targetReplacementId = pending.replacementUserTurnId
     const expectedPrompt = pending.prompt.trim()
+    const expectedFingerprint = pending.expectedFingerprint
+    const hasPreserved = Boolean(
+      pending.preserved &&
+      (pending.preserved.attachments.length > 0 || pending.preserved.quoteCount > 0)
+    )
+    if (hasPreserved && !expectedFingerprint) {
+      setPendingEditBySession((prev) => {
+        const current = prev[sid]
+        if (!current || current.replacementUserTurnId !== targetReplacementId) return prev
+        return {
+          ...prev,
+          [sid]: {
+            ...current,
+            phase: 'unknown',
+            checking: false,
+            error: formatRewriteError('unconfirmed', zh)
+          }
+        }
+      })
+      return
+    }
     pendingEditBySessionRef.current = {
       ...pendingEditBySessionRef.current,
       [sid]: { ...pending, checking: true }
@@ -1560,7 +1711,8 @@ export function App() {
         sessionId: sid,
         expectedUserTurnId: pending.expectedUserTurnId,
         replacementUserTurnId: targetReplacementId,
-        expectedPrompt
+        expectedPrompt,
+        ...(expectedFingerprint !== undefined ? { expectedFingerprint } : {})
       })
       if (!mountedRef.current || clientRef.current !== activeClient) return
       setPendingEditBySession((prev) => {
@@ -1615,6 +1767,160 @@ export function App() {
       })
     }
   }, [copy.send, selectedSessionId])
+
+  const handleAcknowledgeFailure = useCallback(
+    async (failedUserMsgId: string) => {
+      const activeClient = clientRef.current
+      const sid = selectedSessionId
+      if (!activeClient || !sid || !failedUserMsgId) return
+      const existing = failureAckBySessionRef.current[sid]
+      if (
+        existing &&
+        existing.id === failedUserMsgId &&
+        (existing.state === 'pending' || existing.state === 'acked')
+      ) {
+        return
+      }
+      const nextPending = { id: failedUserMsgId, state: 'pending' as const }
+      failureAckBySessionRef.current = {
+        ...failureAckBySessionRef.current,
+        [sid]: nextPending
+      }
+      setFailureAckBySession((prev) => ({ ...prev, [sid]: nextPending }))
+      try {
+        const ok = await activeClient.manage({
+          action: 'acknowledgeFailure',
+          sessionId: sid,
+          failedUserMsgId
+        })
+        if (!mountedRef.current || clientRef.current !== activeClient) return
+        if (ok !== true) throw new Error('unconfirmed')
+        setFailureAckBySession((prev) => {
+          const current = prev[sid]
+          if (current && current.id !== failedUserMsgId) return prev
+          return { ...prev, [sid]: { id: failedUserMsgId, state: 'acked' } }
+        })
+      } catch {
+        if (!mountedRef.current || clientRef.current !== activeClient) return
+        const zh = copy.send === '发送'
+        setFailureAckBySession((prev) => {
+          const current = prev[sid]
+          if (current && current.id !== failedUserMsgId) return prev
+          return {
+            ...prev,
+            [sid]: {
+              id: failedUserMsgId,
+              state: 'failed',
+              error: zh
+                ? '未能确认该失败提醒，请稍后重试。'
+                : 'Could not acknowledge failure. Try again.'
+            }
+          }
+        })
+      }
+    },
+    [copy.send, selectedSessionId]
+  )
+
+  const handleRequestTerminate = useCallback(async () => {
+    const activeClient = clientRef.current
+    const sid = selectedSessionId
+    if (!activeClient || typeof activeClient.organize !== 'function' || !sid) return
+    const current = terminatePromptRef.current
+    if (current && (current.phase === 'loading' || current.phase === 'terminating')) return
+    const gen = ++terminateGenRef.current
+    const loading: TerminatePromptState = { sessionId: sid, phase: 'loading', target: null }
+    terminatePromptRef.current = loading
+    setTerminatePrompt(loading)
+    try {
+      const res = await terminateApi(activeClient.organize).target(sid)
+      if (
+        !mountedRef.current ||
+        clientRef.current !== activeClient ||
+        historySessionRef.current !== sid ||
+        terminateGenRef.current !== gen
+      ) {
+        return
+      }
+      if (res.target?.stopping) throw new Error('busy')
+      setTerminatePrompt({ sessionId: sid, phase: 'confirm', target: res.target })
+    } catch (err) {
+      if (
+        !mountedRef.current ||
+        clientRef.current !== activeClient ||
+        historySessionRef.current !== sid ||
+        terminateGenRef.current !== gen
+      ) {
+        return
+      }
+      setTerminatePrompt({
+        sessionId: sid,
+        phase: 'error',
+        target: null,
+        error: formatTerminateError(err, copy.send === '发送')
+      })
+    }
+  }, [copy.send, selectedSessionId])
+
+  const handleConfirmTerminate = useCallback(async () => {
+    const activeClient = clientRef.current
+    const sid = selectedSessionId
+    const current = terminatePromptRef.current
+    if (
+      !activeClient ||
+      typeof activeClient.organize !== 'function' ||
+      !sid ||
+      !current ||
+      current.sessionId !== sid ||
+      current.phase !== 'confirm' ||
+      !current.target
+    ) {
+      return
+    }
+    const boundTarget = current.target
+    const gen = ++terminateGenRef.current
+    const running: TerminatePromptState = {
+      sessionId: sid,
+      phase: 'terminating',
+      target: boundTarget
+    }
+    terminatePromptRef.current = running
+    setTerminatePrompt(running)
+    try {
+      await terminateApi(activeClient.organize).execute(sid, boundTarget)
+      if (
+        !mountedRef.current ||
+        clientRef.current !== activeClient ||
+        historySessionRef.current !== sid ||
+        terminateGenRef.current !== gen
+      ) {
+        return
+      }
+      setTerminatePrompt(null)
+    } catch (err) {
+      if (
+        !mountedRef.current ||
+        clientRef.current !== activeClient ||
+        historySessionRef.current !== sid ||
+        terminateGenRef.current !== gen
+      ) {
+        return
+      }
+      setTerminatePrompt({
+        sessionId: sid,
+        phase: 'error',
+        target: null,
+        error: formatTerminateError(err, copy.send === '发送')
+      })
+    }
+  }, [copy.send, selectedSessionId])
+
+  const handleCancelTerminate = useCallback(() => {
+    if (terminatePromptRef.current?.phase === 'terminating') return
+    terminateGenRef.current += 1
+    terminatePromptRef.current = null
+    setTerminatePrompt(null)
+  }, [])
 
   const handleStop = useCallback(
     async (turnId: string) => {
@@ -1701,10 +2007,30 @@ export function App() {
         }}
         client={clientRef.current}
         onCreated={(id) => {
-          setSearch('')
-          setArchived(false)
-          setStatusFilter('')
-          setListDetached(false)
+          const needsReset =
+            hasActiveSessionFilters({
+              search,
+              archived,
+              statusFilter,
+              projectId: projectFilter
+            }) ||
+            listDetached ||
+            listUnsubRef.current === null
+          if (needsReset) {
+            const next = resetFiltersForNewSession({
+              search,
+              archived,
+              sort,
+              group,
+              statusFilter,
+              projectId: projectFilter
+            })
+            resetListToTail()
+            setSearch(next.search)
+            setArchived(next.archived)
+            setStatusFilter(next.statusFilter)
+            setProjectFilter(next.projectId)
+          }
           selectSession(id)
         }}
         copy={copy}
@@ -1714,6 +2040,7 @@ export function App() {
         sort={sort}
         group={group}
         statusFilter={statusFilter}
+        projectFilter={projectFilter}
         listPage={listPage}
         listLoading={listLoading}
         listError={listError}
@@ -1726,6 +2053,7 @@ export function App() {
         onArchivedToggle={() => {
           resetListToTail()
           setArchived((v) => !v)
+          setStatusFilter('')
         }}
         onSortChange={(nextSort) => {
           resetListToTail()
@@ -1738,6 +2066,10 @@ export function App() {
         onStatusFilterChange={(nextStatus) => {
           resetListToTail()
           setStatusFilter(nextStatus)
+        }}
+        onProjectFilterChange={(nextProjectId) => {
+          resetListToTail()
+          setProjectFilter(nextProjectId)
         }}
         onSelectSession={selectSession}
         onStepList={(direction) => void stepList(direction)}
@@ -1772,13 +2104,14 @@ export function App() {
         composerRef={composerRef}
         pendingSend={activePending}
         pendingEdit={activePendingEdit}
+        failureAck={activeFailureAck}
+        terminatePrompt={terminatePrompt}
         clearedAttachmentInput={clearedAttachmentInput}
         stopping={stopping}
         onReconnect={() => {
           if (connectionState !== 'disconnected') return
           clearTimeout(reconnectTimer.current)
-          attempts.current = 0
-          setConnectSeq((n) => n + 1)
+          if (reconnectRef.current?.()) attempts.current = 0
         }}
         onLoadOlder={loadOlder}
         onLoadNewer={loadNewer}
@@ -1876,6 +2209,10 @@ export function App() {
         onSubmitEdit={() => void handleSubmitEdit()}
         onCheckEdit={() => void handleCheckEdit()}
         onCancelEdit={handleCancelEdit}
+        onAcknowledgeFailure={(failedUserMsgId) => void handleAcknowledgeFailure(failedUserMsgId)}
+        onRequestTerminate={() => void handleRequestTerminate()}
+        onConfirmTerminate={() => void handleConfirmTerminate()}
+        onCancelTerminate={handleCancelTerminate}
       />
     </div>
   )

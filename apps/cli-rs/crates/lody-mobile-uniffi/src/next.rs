@@ -3,7 +3,8 @@
 //! window's bounded SDK state and never runs the existing mobile runtime.
 use lody_app_protocol::next::{
     CONTROL_BYTES, Call, Capabilities, ClientRole, Consistency, Coverage, Error, MESSAGE_BYTES,
-    Notice, Page, PageInfo, Receipt, RowDetail, ScopeId, StopOutcome, Sync as PageSync, encode,
+    Notice, Page, PageInfo, Query, Receipt, RowDetail, ScopeId, StopOutcome, Sync as PageSync,
+    encode,
 };
 use lody_client_sdk::window::{Completion, Delivery, Effect, WindowClient};
 use std::{
@@ -43,7 +44,7 @@ impl From<Error> for MobileNextError {
             Error::InvalidRequest => Self::InvalidRequest,
             Error::Unsupported => Self::Unsupported,
             Error::BudgetTooSmall => Self::BudgetTooSmall,
-            Error::Busy => Self::Busy,
+            Error::Busy | Error::CatchingUp => Self::Busy,
             Error::Stale => Self::Stale,
             Error::Closed => Self::Closed,
             Error::Gap => Self::Gap,
@@ -193,6 +194,8 @@ impl From<RowDetail> for MobileNextDetail {
     fn from(detail: RowDetail) -> Self {
         match detail {
             RowDetail::Unavailable {} => Self::Unavailable,
+            // Mobile does not expose workspace badge rows through Next views.
+            RowDetail::Badge { .. } => Self::Unavailable,
             RowDetail::Session {
                 machine_id,
                 project_id,
@@ -204,6 +207,7 @@ impl From<RowDetail> for MobileNextDetail {
                 active_turn_id,
                 is_pinned,
                 unread,
+                ..
             } => Self::Session {
                 machine_id,
                 project_id,
@@ -315,6 +319,13 @@ impl From<Delivery> for MobileNextUpdate {
     }
 }
 
+fn allow_mobile_query(query: &Query) -> Result<(), Error> {
+    if matches!(query, Query::Badge { .. }) {
+        return Err(Error::Unsupported);
+    }
+    Ok(())
+}
+
 /// Open one handle per authorized attachment. No callback, transport or
 /// foreign code executes while the handle's state is locked.
 #[derive(uniffi::Object)]
@@ -348,12 +359,12 @@ impl MobileNextClient {
 
     /// Start observing a tail. The initial request ID is also the watch ID.
     pub fn watch(&self, request: Vec<u8>) -> Result<MobileNextCall, MobileNextError> {
-        MobileNextCall::new(&self.locked()?.watch(&request)?)
+        MobileNextCall::new(&self.locked()?.watch_if(&request, allow_mobile_query)?)
     }
 
     /// Read exactly one bounded page, including older and newer cursors.
     pub fn read(&self, request: Vec<u8>) -> Result<MobileNextCall, MobileNextError> {
-        MobileNextCall::new(&self.locked()?.read(&request)?)
+        MobileNextCall::new(&self.locked()?.read_if(&request, allow_mobile_query)?)
     }
 
     /// Submit the original typed intent, without an implicit resend policy.

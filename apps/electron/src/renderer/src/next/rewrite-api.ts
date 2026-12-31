@@ -10,12 +10,24 @@ interface PrepareEditRequest {
   expectedUserTurnId: string
 }
 
+export interface PreservedAttachmentSummary {
+  kind: 'image' | 'file'
+  name: string | null
+}
+
+export interface PreservedTurnSummary {
+  attachments: PreservedAttachmentSummary[]
+  quoteCount: number
+}
+
 export interface EditAndResendRequest {
   op: 'editAndResend'
   sessionId: string
   expectedUserTurnId: string
   replacementUserTurnId: string
   prompt: string
+  expectedVersion?: number
+  expectedFingerprint?: string
 }
 
 export interface CheckEditRequest {
@@ -24,6 +36,7 @@ export interface CheckEditRequest {
   expectedUserTurnId: string
   replacementUserTurnId: string
   expectedPrompt: string
+  expectedFingerprint?: string
 }
 
 export type RewriteRequest = PrepareEditRequest | EditAndResendRequest | CheckEditRequest
@@ -63,6 +76,9 @@ export interface PendingEditState {
   replacementUserTurnId: string | null
   originalPrompt: string
   prompt: string
+  expectedVersion?: number
+  expectedFingerprint?: string
+  preserved?: PreservedTurnSummary
   phase: 'editing' | 'sending' | 'unknown' | 'error'
   checking?: boolean
   error?: string
@@ -124,6 +140,41 @@ export function validRewriteId(raw: string, maxBytes: number): boolean {
   return raw.length > 0 && utf8Bytes(raw) <= maxBytes && raw.trim() === raw && !hasControlChar(raw)
 }
 
+export function validRewriteFingerprint(raw: string): boolean {
+  return /^[0-9a-f]{64}$/.test(raw)
+}
+
+function parsePreservedSummary(raw: unknown): PreservedTurnSummary | null {
+  if (!raw || typeof raw !== 'object') return null
+  const obj = raw as Record<string, unknown>
+  if (!Array.isArray(obj.attachments) || obj.attachments.length > 16) return null
+  if (
+    typeof obj.quoteCount !== 'number' ||
+    !Number.isInteger(obj.quoteCount) ||
+    obj.quoteCount < 0 ||
+    obj.quoteCount > 8
+  ) {
+    return null
+  }
+  const attachments: PreservedAttachmentSummary[] = []
+  for (const item of obj.attachments) {
+    if (!item || typeof item !== 'object') return null
+    const entry = item as Record<string, unknown>
+    if (entry.kind !== 'image' && entry.kind !== 'file') return null
+    if (
+      entry.name !== null &&
+      (typeof entry.name !== 'string' ||
+        !entry.name.trim() ||
+        utf8Bytes(entry.name) > 120 ||
+        hasControlChar(entry.name) ||
+        /[\\/:]/.test(entry.name))
+    )
+      return null
+    attachments.push({ kind: entry.kind, name: entry.name })
+  }
+  return { attachments, quoteCount: obj.quoteCount }
+}
+
 export function validateRewritePrompt(raw: string): 'empty' | 'too_large' | 'nul' | null {
   if (utf8Bytes(raw) > MAX_REWRITE_PROMPT_BYTES) return 'too_large'
   if (raw.includes('\0')) return 'nul'
@@ -142,7 +193,7 @@ export function validateRewriteSubmit(
 }
 
 /**
- * Return the single last visible user row eligible for plain-text inline edit & resend.
+ * Return the single last visible user row eligible for inline edit and resend.
  * Backend `rewrite.rs` remains the authoritative gate for attachments, quotes, spans,
  * steer, and pending/unknown delivery state.
  */
@@ -248,6 +299,10 @@ export function formatRewriteError(code: RewriteErrorCode, zh: boolean): string 
   }
 }
 
+function validSourceVersion(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 0xffffffff
+}
+
 export function rewriteApi(call: RewriteCall) {
   return {
     async prepareEdit(sessionId: string, expectedUserTurnId: string) {
@@ -268,25 +323,57 @@ export function rewriteApi(call: RewriteCall) {
         typeof result.replacementUserTurnId !== 'string' ||
         !validRewriteId(result.replacementUserTurnId, MAX_REWRITE_ID_BYTES) ||
         result.replacementUserTurnId === expectedUserTurnId ||
+        (result.sourceVersion !== undefined && !validSourceVersion(result.sourceVersion)) ||
         typeof result.prompt !== 'string' ||
-        validateRewritePrompt(result.prompt) !== null
+        (result.prompt !== '' && validateRewritePrompt(result.prompt) !== null)
       ) {
         throw new Error('unconfirmed')
       }
-      return { replacementUserTurnId: result.replacementUserTurnId, prompt: result.prompt }
+      if (result.fingerprint !== undefined) {
+        if (
+          typeof result.fingerprint !== 'string' ||
+          !validRewriteFingerprint(result.fingerprint)
+        ) {
+          throw new Error('unconfirmed')
+        }
+      }
+      let preserved: PreservedTurnSummary | undefined
+      if (result.preserved !== undefined) {
+        const parsed = parsePreservedSummary(result.preserved)
+        if (!parsed) throw new Error('unconfirmed')
+        if (
+          (parsed.attachments.length > 0 || parsed.quoteCount > 0) &&
+          (!result.fingerprint || result.sourceVersion === undefined)
+        ) {
+          throw new Error('unconfirmed')
+        }
+        preserved = parsed
+      }
+      // The editable prose may be empty when the original contains only
+      // retained media or quote cards. A replacement still needs new text.
+      if (result.prompt === '' && !preserved?.attachments.length && !preserved?.quoteCount) {
+        throw new Error('unconfirmed')
+      }
+      return {
+        replacementUserTurnId: result.replacementUserTurnId,
+        prompt: result.prompt,
+        ...(typeof result.sourceVersion === 'number'
+          ? { sourceVersion: result.sourceVersion }
+          : {}),
+        ...(typeof result.fingerprint === 'string' ? { fingerprint: result.fingerprint } : {}),
+        ...(preserved ? { preserved } : {})
+      }
     },
 
-    async editAndResend(input: {
-      sessionId: string
-      expectedUserTurnId: string
-      replacementUserTurnId: string
-      prompt: string
-    }): Promise<EditAndResendResult> {
+    async editAndResend(input: Omit<EditAndResendRequest, 'op'>): Promise<EditAndResendResult> {
       if (
+        (input.expectedVersion !== undefined && !validSourceVersion(input.expectedVersion)) ||
         !validRewriteId(input.sessionId, MAX_REWRITE_SESSION_ID_BYTES) ||
         !validRewriteId(input.expectedUserTurnId, MAX_REWRITE_ID_BYTES) ||
         !validRewriteId(input.replacementUserTurnId, MAX_REWRITE_ID_BYTES) ||
-        input.expectedUserTurnId === input.replacementUserTurnId
+        input.expectedUserTurnId === input.replacementUserTurnId ||
+        (input.expectedFingerprint !== undefined &&
+          !validRewriteFingerprint(input.expectedFingerprint))
       ) {
         throw new Error('invalidRequest')
       }
@@ -298,7 +385,11 @@ export function rewriteApi(call: RewriteCall) {
         sessionId: input.sessionId,
         expectedUserTurnId: input.expectedUserTurnId,
         replacementUserTurnId: input.replacementUserTurnId,
-        prompt: input.prompt
+        prompt: input.prompt,
+        ...(input.expectedVersion !== undefined ? { expectedVersion: input.expectedVersion } : {}),
+        ...(input.expectedFingerprint !== undefined
+          ? { expectedFingerprint: input.expectedFingerprint }
+          : {})
       }
       const res = await call<unknown>(payload)
       if (
@@ -320,12 +411,15 @@ export function rewriteApi(call: RewriteCall) {
       expectedUserTurnId: string
       replacementUserTurnId: string
       expectedPrompt: string
+      expectedFingerprint?: string
     }): Promise<CheckEditResult> {
       if (
         !validRewriteId(input.sessionId, MAX_REWRITE_SESSION_ID_BYTES) ||
         !validRewriteId(input.expectedUserTurnId, MAX_REWRITE_ID_BYTES) ||
         !validRewriteId(input.replacementUserTurnId, MAX_REWRITE_ID_BYTES) ||
-        input.expectedUserTurnId === input.replacementUserTurnId
+        input.expectedUserTurnId === input.replacementUserTurnId ||
+        (input.expectedFingerprint !== undefined &&
+          !validRewriteFingerprint(input.expectedFingerprint))
       ) {
         throw new Error('invalidRequest')
       }
@@ -337,7 +431,10 @@ export function rewriteApi(call: RewriteCall) {
         sessionId: input.sessionId,
         expectedUserTurnId: input.expectedUserTurnId,
         replacementUserTurnId: input.replacementUserTurnId,
-        expectedPrompt: input.expectedPrompt
+        expectedPrompt: input.expectedPrompt,
+        ...(input.expectedFingerprint !== undefined
+          ? { expectedFingerprint: input.expectedFingerprint }
+          : {})
       }
       const res = await call<unknown>(payload)
       if (

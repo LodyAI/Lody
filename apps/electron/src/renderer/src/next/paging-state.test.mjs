@@ -7,7 +7,9 @@ import {
   applyListPageStep,
   clearHistoryCursorsOnError,
   hasPartialCoverage,
+  isCatchingUpError,
   isNearBottom,
+  MAX_HISTORY_CATCH_UP_ATTEMPTS,
   readHistoryStep,
   shouldEnableBackToLatest
 } from './paging-state.ts'
@@ -224,6 +226,13 @@ test('history stale/gap errors clear expired cursors while keeping visible messa
   assert.equal(busy.pages[0].before, 'b1')
   assert.equal(busy.pages[1].after, 'a2')
 
+  const catchingUp = clearHistoryCursorsOnError(pages, new Error('catchingUp'))
+  assert.equal(catchingUp.clearCursors, false)
+  assert.equal(catchingUp.detached, true)
+  assert.equal(catchingUp.error, 'catchingUp')
+  assert.equal(catchingUp.pages[0].before, 'b1')
+  assert.equal(catchingUp.pages[1].after, 'a2')
+
   const revoked = clearHistoryCursorsOnError(pages, new Error('unauthorized'))
   assert.equal(revoked.clearCursors, true)
   assert.deepEqual(revoked.pages, [])
@@ -245,6 +254,124 @@ test('partial coverage detection, tail follow scroll threshold, and back-to-late
   assert.equal(shouldEnableBackToLatest(true, false, false, true), true)
   assert.equal(shouldEnableBackToLatest(false, true, false, true), true)
   assert.equal(shouldEnableBackToLatest(true, true, true, false), false)
+})
+
+test('history continues catchingUp with same cursor up to 4 total attempts and never retries busy', async () => {
+  assert.equal(MAX_HISTORY_CATCH_UP_ATTEMPTS, 4)
+  assert.equal(isCatchingUpError(new Error('catchingUp')), true)
+  assert.equal(isCatchingUpError(new Error('busy')), false)
+  assert.equal(isCatchingUpError(new Error('catchingup')), false)
+
+  const pages = [makePage({ items: [makeRow('m2')], revision: 1, before: 'b1', after: 'a1' })]
+  const nextOlder = makePage({
+    items: [makeRow('m1')],
+    revision: 1,
+    before: 'b0',
+    after: 'a0'
+  })
+
+  // Succeeds on the 4th attempt using the exact original cursor.
+  const okPositions = []
+  const ok = await readHistoryStep(
+    pages,
+    true,
+    'b1',
+    3,
+    'm2',
+    () => true,
+    async (at) => {
+      okPositions.push(at)
+      if (okPositions.length < 4) throw new Error('catchingUp')
+      return nextOlder
+    }
+  )
+  assert.equal(ok.ok, true)
+  assert.deepEqual(okPositions, [
+    { before: 'b1' },
+    { before: 'b1' },
+    { before: 'b1' },
+    { before: 'b1' }
+  ])
+
+  // Exceeding 4 attempts throws catchingUp without reopening anchor or dropping cursor.
+  const capPositions = []
+  await assert.rejects(
+    readHistoryStep(
+      pages,
+      false,
+      'a1',
+      3,
+      'm2',
+      () => true,
+      async (at) => {
+        capPositions.push(at)
+        throw new Error('catchingUp')
+      }
+    ),
+    /^Error: catchingUp$/
+  )
+  assert.deepEqual(capPositions, [
+    { after: 'a1' },
+    { after: 'a1' },
+    { after: 'a1' },
+    { after: 'a1' }
+  ])
+
+  // Stops immediately when current() becomes false before the next retry.
+  let active = true
+  let cancelledCalls = 0
+  const cancelled = await readHistoryStep(
+    pages,
+    true,
+    'b1',
+    3,
+    'm2',
+    () => active,
+    async () => {
+      cancelledCalls += 1
+      active = false
+      throw new Error('catchingUp')
+    }
+  )
+  assert.deepEqual(cancelled, { ok: false, error: 'gap' })
+  assert.equal(cancelledCalls, 1)
+
+  // Never retries busy, either initially or after catchingUp.
+  let busyCalls = 0
+  await assert.rejects(
+    readHistoryStep(
+      pages,
+      true,
+      'b1',
+      3,
+      'm2',
+      () => true,
+      async () => {
+        busyCalls += 1
+        throw new Error('busy')
+      }
+    ),
+    /^Error: busy$/
+  )
+  assert.equal(busyCalls, 1)
+
+  let afterProgressCalls = 0
+  await assert.rejects(
+    readHistoryStep(
+      pages,
+      true,
+      'b1',
+      3,
+      'm2',
+      () => true,
+      async () => {
+        afterProgressCalls += 1
+        throw new Error(afterProgressCalls === 1 ? 'catchingUp' : 'busy')
+      }
+    ),
+    /^Error: busy$/
+  )
+  assert.equal(afterProgressCalls, 2)
 })
 
 test('flattenHistoryPages deduplicates overlapping boundary rows keeping newer version', () => {

@@ -41,6 +41,7 @@ mod rewrite;
 mod schedule;
 mod search;
 mod terminal;
+mod terminate;
 #[cfg(test)]
 #[path = "test_support.rs"]
 mod test_support;
@@ -678,7 +679,9 @@ impl Authority for Host {
             return Access::Denied;
         }
         match q {
-            Query::Sessions { workspace_id, .. } if workspace_id == &self.owner.ws => {
+            Query::Badge { workspace_id } | Query::Sessions { workspace_id, .. }
+                if workspace_id == &self.owner.ws =>
+            {
                 Access::Allowed(self.scope)
             }
             Query::Session {

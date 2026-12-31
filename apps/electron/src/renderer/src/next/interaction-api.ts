@@ -69,6 +69,7 @@ const MAX_ID_BYTES = 256
 const MAX_TITLE_BYTES = 256
 const MAX_KIND_BYTES = 64
 const MAX_NOTES_BYTES = 4096
+const MAX_TIMEOUT_MS = 2_147_483_647
 const encoder = new TextEncoder()
 
 function sanitizeText(raw: unknown, maxBytes: number): string | undefined {
@@ -115,6 +116,68 @@ export function interactionKey(item: InteractionItem): string {
 
 export function isExpired(item: InteractionItem, nowMs = Date.now()): boolean {
   return item.deadlineMs !== null && nowMs >= item.deadlineMs
+}
+
+export function isWaitingPermissionStatus(status: string | null | undefined): boolean {
+  if (typeof status !== 'string') return false
+  const normalized = status.trim().toLowerCase()
+  return (
+    normalized === 'waiting_permission' ||
+    normalized === 'waitingpermission' ||
+    normalized === 'waiting' ||
+    normalized === 'requestpermission'
+  )
+}
+
+export function canFetchInlineInteractions(state: {
+  hasClient: boolean
+  sessionId: string | null | undefined
+  sessionStatus: string | null | undefined
+  connected: boolean
+  archived?: boolean | undefined
+}): boolean {
+  return (
+    state.hasClient &&
+    state.connected &&
+    state.archived !== true &&
+    isValidId(state.sessionId) &&
+    isWaitingPermissionStatus(state.sessionStatus)
+  )
+}
+
+export function pruneExpiredInteractions(
+  items: readonly InteractionItem[],
+  nowMs = Date.now()
+): InteractionItem[] {
+  let expired = false
+  for (const item of items) {
+    if (isExpired(item, nowMs)) {
+      expired = true
+      break
+    }
+  }
+  return expired ? items.filter((item) => !isExpired(item, nowMs)) : (items as InteractionItem[])
+}
+
+/**
+ * Returns the delay (ms) until the soonest finite approval deadline so the UI can
+ * schedule a single local prune timer (never polling). Returns `null` if no item has
+ * a deadline within the 32-bit `setTimeout` range.
+ */
+export function nextExpiryDelayMs(
+  items: readonly InteractionItem[],
+  nowMs = Date.now()
+): number | null {
+  let minDelay: number | null = null
+  for (const item of items) {
+    if (item.deadlineMs === null || !Number.isSafeInteger(item.deadlineMs)) continue
+    const delay = item.deadlineMs - nowMs
+    if (delay <= 0) return 0
+    if (delay <= MAX_TIMEOUT_MS && (minDelay === null || delay < minDelay)) {
+      minDelay = delay
+    }
+  }
+  return minDelay
 }
 
 export function filterLiveInteractions(
@@ -204,7 +267,7 @@ export function buildReplyPayload(
   decision: InteractionDecision,
   nowMs = Date.now()
 ): InteractionReplyPayload {
-  if (!sessionId || !item.requestId || isExpired(item, nowMs)) {
+  if (!isValidId(sessionId) || !isValidId(item.requestId) || isExpired(item, nowMs)) {
     throw new Error('stale')
   }
   const notes = decision.notes
@@ -251,8 +314,9 @@ export function buildReplyPayload(
 export function interactionApi(call: InteractionCall) {
   return {
     async list(sessionId: string): Promise<InteractionListResponse> {
-      if (!sessionId) throw new Error('invalidRequest')
+      if (!isValidId(sessionId)) throw new Error('invalidRequest')
       const res = await call<InteractionListResponse>('nextInteraction', { op: 'list', sessionId })
+      if (!res || typeof res !== 'object') throw new Error('unconfirmed')
       if (res.sessionId !== sessionId) throw new Error('stale')
       return { sessionId: res.sessionId, items: filterLiveInteractions(res, sessionId) }
     },
@@ -264,6 +328,8 @@ export function interactionApi(call: InteractionCall) {
       const payload = buildReplyPayload(sessionId, item, decision)
       const res = await call<InteractionReplyResponse>('nextInteraction', payload)
       if (
+        !res ||
+        typeof res !== 'object' ||
         res.accepted !== true ||
         res.sessionId !== sessionId ||
         res.requestId !== item.requestId

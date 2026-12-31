@@ -16,6 +16,7 @@ export interface SessionRowDetail {
   archived: boolean
   isPinned?: boolean
   unread?: boolean
+  failedUserMsgId?: string | null
   activeTurnId?: string | null
 }
 

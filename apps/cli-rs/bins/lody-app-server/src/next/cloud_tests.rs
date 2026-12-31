@@ -705,6 +705,7 @@ impl open::Reader for Reader {
 #[derive(Default)]
 struct Transcript {
     page: Gate,
+    catching_up: AtomicBool,
     changed: CancellationToken,
     revision: AtomicU64,
     long_tail: AtomicBool,
@@ -749,7 +750,27 @@ impl open::history::Stream for ObservedHistory {
     }
 
     async fn verify(&self) -> Result<(), Error> {
+        if self.data.catching_up.load(Ordering::SeqCst)
+            && self.data.lost_binding.load(Ordering::SeqCst)
+        {
+            return Err(Error::Unauthorized);
+        }
         self.current().then_some(()).ok_or(Error::Stale)
+    }
+
+    async fn page_step(
+        &self,
+        reverse: bool,
+        boundary: Option<&str>,
+        limit: usize,
+    ) -> Result<open::history::HistoryStep, Error> {
+        if boundary.is_some() && self.data.catching_up.load(Ordering::SeqCst) {
+            self.data.page.enter().await;
+            return Ok(open::history::HistoryStep::CatchingUp);
+        }
+        self.page(reverse, boundary, limit)
+            .await
+            .map(open::history::HistoryStep::Page)
     }
 
     async fn page(
@@ -1122,6 +1143,48 @@ async fn ordinary_history_seeks_in_both_directions_with_private_edges_and_a_byte
         history(&dir, &a, live).await.unwrap()["historyId"],
         bounded["historyId"]
     );
+}
+
+#[tokio::test]
+async fn history_progress_keeps_the_exact_edge_until_native_authority_is_lost() {
+    let (dir, source, _) = fixture();
+    *source.role.lock() = Admission::Owner;
+    let (window, desktop) = (Window::default(), Desktop::default());
+    let tail = select_history(&dir, &window, &desktop).await;
+    let first = history(&dir, &window, tail.clone()).await.unwrap();
+    let mut older = tail.clone();
+    older["at"] = json!({"before":first["page"]["before"]});
+    desktop.transcript.catching_up.store(true, Ordering::SeqCst);
+    let progress = history(&dir, &window, older.clone()).await.unwrap();
+    assert_eq!(
+        progress,
+        json!({
+            "workspaceId":"a","scopeId":tail["scopeId"],"sessionId":"s0",
+            "historyId":first["historyId"],"page":null,"catchingUp":older["at"]
+        })
+    );
+    desktop
+        .transcript
+        .catching_up
+        .store(false, Ordering::SeqCst);
+    let page = history(&dir, &window, older).await.unwrap();
+    assert_eq!(page["historyId"], first["historyId"]);
+    assert_eq!(page["page"]["items"][0]["id"], "u999997");
+
+    let mut newer = tail;
+    newer["at"] = json!({"after":page["page"]["after"]});
+    desktop.transcript.catching_up.store(true, Ordering::SeqCst);
+    let release = desktop.transcript.page.suspend();
+    let (reply, ()) = tokio::join!(history(&dir, &window, newer.clone()), async {
+        desktop.transcript.page.entered.notified().await;
+        desktop
+            .transcript
+            .lost_binding
+            .store(true, Ordering::SeqCst);
+        release.send(()).unwrap();
+    });
+    assert_eq!(reply, Err(Error::Unauthorized));
+    assert_eq!(history(&dir, &window, newer).await, Err(Error::Stale));
 }
 
 #[tokio::test]

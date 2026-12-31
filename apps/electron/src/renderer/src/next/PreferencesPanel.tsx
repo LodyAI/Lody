@@ -12,6 +12,7 @@ import {
   mergePreferenceEntries,
   parseMcpServerIdListInput,
   preferencesApi,
+  reducePreferenceFailure,
   utf8Bytes,
   validatePrefId,
   validateSessionTitle,
@@ -153,7 +154,59 @@ export function PreferencesPanel({ client, sessionId, onClose, onChange }: Panel
   const [titleDraft, setTitleDraft] = useState<string | null>(null)
   const [mcpDraft, setMcpDraft] = useState<string | null>(null)
   const [projectQueryId, setProjectQueryId] = useState<string | null>(null)
+  const [accessLost, setAccessLost] = useState(false)
   const loadedRef = useRef(false)
+  const keepNoticeRef = useRef(false)
+
+  function clearScopeState(clearProjectQuery = false) {
+    loadedRef.current = false
+    setEntries([])
+    setGaps([])
+    setNextCursor(null)
+    setTitleDraft(null)
+    setMcpDraft(null)
+    if (clearProjectQuery) {
+      setProjectQueryId((cur) => {
+        if (cur !== null && !client.revoked.aborted) keepNoticeRef.current = true
+        return null
+      })
+    }
+  }
+
+  function handlePreferenceFailure(error: unknown, fallback: () => ToolNotice) {
+    const reduced = reducePreferenceFailure(
+      { entries, gaps, nextCursor, titleDraft, mcpDraft },
+      error
+    )
+    if (reduced.accessLost) {
+      setAccessLost(true)
+      clearScopeState(true)
+      setNotice(toolError(error))
+      return
+    }
+    if (reduced.retryableConflict) {
+      setNotice({ tone: 'warn', text: t.conflict })
+      return
+    }
+    setNotice(fallback())
+  }
+
+  useEffect(() => {
+    const onRevoked = () => {
+      generation.current += 1
+      setAccessLost(true)
+      clearScopeState(true)
+      setBusy(null)
+      setNotice(toolError(new Error('unauthorized')))
+    }
+    if (client.revoked.aborted) {
+      onRevoked()
+      return
+    }
+    setAccessLost(false)
+    client.revoked.addEventListener('abort', onRevoked, { once: true })
+    return () => client.revoked.removeEventListener('abort', onRevoked)
+  }, [client])
 
   function currentScope(activeTab: ScopeTab): PreferenceScope | null {
     switch (activeTab) {
@@ -171,6 +224,13 @@ export function PreferencesPanel({ client, sessionId, onClose, onChange }: Panel
   }
 
   async function loadScope(activeTab: ScopeTab, cursor?: string) {
+    if (client.revoked.aborted) {
+      setAccessLost(true)
+      clearScopeState(true)
+      setBusy(null)
+      setNotice(toolError(new Error('unauthorized')))
+      return
+    }
     const scope = currentScope(activeTab)
     if (!scope) {
       setEntries([])
@@ -185,28 +245,32 @@ export function PreferencesPanel({ client, sessionId, onClose, onChange }: Panel
     try {
       const res = await api.list(scope, { limit: 20, cursor })
       if (generation.current !== id) return
+      setAccessLost(false)
       loadedRef.current = true
       setEntries((prev) => (cursor ? mergePreferenceEntries(prev, res.items) : res.items))
       setGaps(res.gaps)
       setNextCursor(res.nextCursor)
     } catch (error) {
       if (generation.current !== id) return
-      setNotice(toolError(error))
+      handlePreferenceFailure(error, () => toolError(error))
     } finally {
       if (generation.current === id) setBusy(null)
     }
   }
 
   useEffect(() => {
-    loadedRef.current = false
-    setEntries([])
-    setGaps([])
-    setNextCursor(null)
-    setTitleDraft(null)
-    setMcpDraft(null)
+    clearScopeState()
+    if (client.revoked.aborted) {
+      keepNoticeRef.current = false
+      return
+    }
+    if (keepNoticeRef.current) {
+      keepNoticeRef.current = false
+      return
+    }
     setNotice(null)
     void loadScope(tab)
-  }, [api, sessionId, tab, projectQueryId])
+  }, [api, client, sessionId, tab, projectQueryId])
 
   async function apply(
     scope: PreferenceScope,
@@ -214,7 +278,7 @@ export function PreferencesPanel({ client, sessionId, onClose, onChange }: Panel
     submittedTitle?: string,
     submittedMcp?: string
   ) {
-    if (busy) return
+    if (busy || accessLost || client.revoked.aborted) return
     const id = ++generation.current
     setBusy('save')
     setNotice(null)
@@ -236,7 +300,7 @@ export function PreferencesPanel({ client, sessionId, onClose, onChange }: Panel
       if (res.status === 'applied') onChange()
     } catch (error) {
       if (generation.current !== id) return
-      setNotice(
+      handlePreferenceFailure(error, () =>
         submittedTitle !== undefined && error instanceof Error && error.message === 'invalidRequest'
           ? { tone: 'error', text: t.titleInvalid }
           : submittedMcp !== undefined &&
@@ -291,7 +355,7 @@ export function PreferencesPanel({ client, sessionId, onClose, onChange }: Panel
     titleDraft ?? (typeof titleEntry?.effective === 'string' ? titleEntry.effective : '')
   const trimmedTitle = titleValue.trim()
   const scope = currentScope(tab)
-  const canRefresh = Boolean(scope) && busy === null
+  const canRefresh = Boolean(scope) && busy === null && !accessLost && !client.revoked.aborted
 
   return (
     <ToolPanel

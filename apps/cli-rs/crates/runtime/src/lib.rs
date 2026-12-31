@@ -219,6 +219,7 @@ pub use pr_poller_runner::{
 use schedule_runner::tick_workspace_schedules;
 use serde_json::{Value, json};
 use session_chat_data_plane::SessionStorageKind;
+pub use session_chat_data_plane::{LocalSessionRuntimeInstance, LocalTerminateOutcome};
 pub use session_history_sink::UnsavedTurnSummary;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

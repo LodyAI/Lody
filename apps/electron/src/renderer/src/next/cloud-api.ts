@@ -4,6 +4,8 @@
  * account IDs, or arbitrary RPC methods.
  */
 
+import type { CloudAccountRequest } from './cloud-account-api'
+
 export const CLOUD_LIST_LIMIT = 25
 export const CLOUD_SESSION_LIMIT = 25
 export const CLOUD_HISTORY_LIMIT = 25
@@ -71,6 +73,7 @@ export type CloudRequest =
   | { op: 'pairCheck'; workspaceId: string; attemptId: string }
   | { op: 'pairCancel'; workspaceId: string; attemptId: string }
   | { op: 'pairInspect'; workspaceId: string; scopeId: string }
+  | CloudAccountRequest
   | {
       op: 'history'
       workspaceId: string
@@ -216,8 +219,7 @@ export type CloudHistoryResult = {
   scopeId: string
   sessionId: string
   historyId: string
-  page: CloudHistoryPage
-}
+} & ({ page: CloudHistoryPage } | { page: null; catchingUp: Exclude<CloudHistoryAt, 'tail'> })
 
 export type CloudHistoryWaitResult = {
   changed: boolean
@@ -598,6 +600,7 @@ export function parseCloudHistoryPage(
     sessionId: string
     historyId?: string
     revision?: number
+    at?: CloudHistoryAt
   }
 ): CloudHistoryResult | null {
   if (!isRecord(raw)) return null
@@ -606,6 +609,37 @@ export function parseCloudHistoryPage(
   if (raw.sessionId !== expected.sessionId) return null
   if (!isNonEmptyString(raw.historyId)) return null
   if (expected.historyId !== undefined && raw.historyId !== expected.historyId) return null
+  if ('catchingUp' in raw) {
+    // Only a previously issued, revision-bound edge can keep the current
+    // observation alive. Generic busy errors and partial pages cannot.
+    const at = expected.at
+    if (
+      raw.page !== null ||
+      !expected.historyId ||
+      expected.revision === undefined ||
+      !Number.isSafeInteger(expected.revision) ||
+      expected.revision < 0 ||
+      !at ||
+      at === 'tail' ||
+      !isRecord(raw.catchingUp) ||
+      Object.keys(raw.catchingUp).length !== 1
+    ) {
+      return null
+    }
+    if ('before' in at) {
+      if (!isNonEmptyString(at.before) || raw.catchingUp.before !== at.before) return null
+    } else if (!isNonEmptyString(at.after) || raw.catchingUp.after !== at.after) {
+      return null
+    }
+    return {
+      workspaceId: expected.workspaceId,
+      scopeId: expected.scopeId,
+      sessionId: expected.sessionId,
+      historyId: raw.historyId,
+      page: null,
+      catchingUp: at
+    }
+  }
   if (!isRecord(raw.page)) return null
   const p = raw.page
   if (typeof p.revision !== 'number' || !Number.isSafeInteger(p.revision) || p.revision < 0) {
@@ -934,7 +968,8 @@ export function cloudApi(call: CloudCall) {
         scopeId: options.scopeId,
         sessionId: options.sessionId,
         historyId: options.expectedHistoryId,
-        revision: options.expectedRevision
+        revision: options.expectedRevision,
+        at: req.at
       })
       if (!parsed) throw new Error('stale')
       return parsed

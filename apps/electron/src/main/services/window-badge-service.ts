@@ -20,22 +20,31 @@ export type AggregatedBadge = {
 }
 
 const ZERO_BADGE: WindowBadge = { unread: 0, waiting: 0 }
+const MAX_WINDOW_BADGE_COUNT = 1_000_000
 
 /**
- * Pure aggregator. Sums unread and waiting counts across all windows. We sum
- * (rather than max) so multi-window setups across workspaces accumulate
- * correctly: two windows with 3 unread in workspace A + 2 unread in workspace
- * B should surface "5 things to read" on the dock.
+ * Pure aggregator. Regular/cloud builds sum unread and waiting counts across
+ * all windows so multi-workspace setups accumulate correctly. Next local builds
+ * host a single workspace across multiple windows, so `dedupeSingleWorkspace`
+ * takes the per-field maximum instead of double-counting.
  *
  * `bounce` is purely a signal — the caller decides whether to translate it
  * into a real dock bounce, and only on rising edge.
  */
-export function aggregateBadges(badges: Iterable<WindowBadge>): AggregatedBadge {
+export function aggregateBadges(
+  badges: Iterable<WindowBadge>,
+  dedupeSingleWorkspace = false
+): AggregatedBadge {
   let unread = 0
   let waiting = 0
   for (const b of badges) {
-    unread += b.unread
-    waiting += b.waiting
+    if (dedupeSingleWorkspace) {
+      unread = Math.max(unread, b.unread)
+      waiting = Math.max(waiting, b.waiting)
+    } else {
+      unread += b.unread
+      waiting += b.waiting
+    }
   }
   return { unread, waiting, bounce: waiting > 0 }
 }
@@ -45,12 +54,26 @@ export function badgeTotalCount(b: AggregatedBadge): number {
 }
 
 export function parseWindowBadge(raw: unknown): WindowBadge | undefined {
-  if (!raw || typeof raw !== 'object') return undefined
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
   const r = raw as Record<string, unknown>
   const unread = r.unread
   const waiting = r.waiting
-  if (typeof unread !== 'number' || !Number.isInteger(unread) || unread < 0) return undefined
-  if (typeof waiting !== 'number' || !Number.isInteger(waiting) || waiting < 0) return undefined
+  if (
+    typeof unread !== 'number' ||
+    !Number.isSafeInteger(unread) ||
+    unread < 0 ||
+    unread > MAX_WINDOW_BADGE_COUNT
+  ) {
+    return undefined
+  }
+  if (
+    typeof waiting !== 'number' ||
+    !Number.isSafeInteger(waiting) ||
+    waiting < 0 ||
+    waiting > MAX_WINDOW_BADGE_COUNT
+  ) {
+    return undefined
+  }
   return { unread, waiting }
 }
 
@@ -60,6 +83,8 @@ type Platform = NodeJS.Platform
 
 type WindowBadgeServiceOptions = {
   platform?: Platform
+  /** Deduplicate counts across multiple windows of Next's single local workspace. */
+  dedupeSingleWorkspace?: boolean
   /** Allow tests to inject mock dock/app APIs. */
   getDock?: () => DockApi | undefined
   getApp?: () => AppApi
@@ -69,17 +94,23 @@ export class WindowBadgeService {
   private readonly badges = new Map<number, WindowBadge>()
   private last: AggregatedBadge = { unread: 0, waiting: 0, bounce: false }
   private readonly platform: Platform
+  private readonly dedupeSingleWorkspace: boolean
   private readonly getDock: () => DockApi | undefined
   private readonly getApp: () => AppApi
 
   constructor(options: WindowBadgeServiceOptions = {}) {
     this.platform = options.platform ?? process.platform
+    this.dedupeSingleWorkspace = options.dedupeSingleWorkspace === true
     this.getDock = options.getDock ?? (() => app.dock)
     this.getApp = options.getApp ?? (() => app)
   }
 
   setBadge(windowId: number, badge: WindowBadge): void {
-    this.badges.set(windowId, badge)
+    if (this.dedupeSingleWorkspace && badge.unread === 0 && badge.waiting === 0) {
+      this.badges.delete(windowId)
+    } else {
+      this.badges.set(windowId, badge)
+    }
     this.apply()
   }
 
@@ -102,7 +133,7 @@ export class WindowBadgeService {
   }
 
   private apply(): void {
-    const next = aggregateBadges(this.badges.values())
+    const next = aggregateBadges(this.badges.values(), this.dedupeSingleWorkspace)
     const shouldBounce = next.bounce && !this.last.bounce
     this.last = next
     this.write(next, shouldBounce)

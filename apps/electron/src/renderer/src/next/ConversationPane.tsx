@@ -1,18 +1,21 @@
-import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import type { Client, Row } from './client'
 import { ConnectionPanel } from './ConnectionPanel'
 import type { ConnectionState } from './connection-status'
 import { asMessageDetail, asSessionDetail } from './helpers'
 import type { Copy } from './i18n'
 import { SettingsPanel } from './SettingsPanel'
+import { MessageText } from './MessageText'
 import { MessageAssets } from './MessageAssets'
 import { MessageBlocks } from './MessageBlocks'
 import { PendingPanel } from './PendingPanel'
 import { QueuePanel } from './QueuePanel'
+import { InlineInteractions } from './InlineInteractions'
 import { Attachments, type AttachmentsHandle, type AttachmentSubmitPayload } from './Attachments'
 import { extractPastedFiles } from './attachment-api'
 import { extractQuoteText, type Quote } from './quotes'
 import { findLastEditableUserRow, type PendingEditState } from './rewrite-api'
+import type { TerminatePromptState } from './terminate-api'
 import {
   getS3Copy,
   resolveComposeMode,
@@ -86,6 +89,8 @@ interface ConversationPaneProps {
   composerRef: RefObject<HTMLTextAreaElement | null>
   pendingSend: PendingSendState | null
   pendingEdit: PendingEditState | null
+  failureAck?: { id: string; state: 'pending' | 'acked' | 'failed'; error?: string } | null
+  terminatePrompt?: TerminatePromptState | null
   clearedAttachmentInput?: { sessionId: string; inputId: string; token: number } | null
   stopping: boolean
   onReconnect: () => void
@@ -113,6 +118,10 @@ interface ConversationPaneProps {
   onSubmitEdit: () => void
   onCheckEdit: () => void
   onCancelEdit: () => void
+  onAcknowledgeFailure: (failedUserMsgId: string) => void
+  onRequestTerminate?: () => void
+  onConfirmTerminate?: () => void
+  onCancelTerminate?: () => void
 }
 
 function roleLabel(role: string, copy: Copy): string {
@@ -147,6 +156,8 @@ export function ConversationPane({
   composerRef,
   pendingSend,
   pendingEdit,
+  failureAck = null,
+  terminatePrompt = null,
   clearedAttachmentInput,
   stopping,
   onReconnect,
@@ -173,7 +184,11 @@ export function ConversationPane({
   onEditChange,
   onSubmitEdit,
   onCheckEdit,
-  onCancelEdit
+  onCancelEdit,
+  onAcknowledgeFailure,
+  onRequestTerminate,
+  onConfirmTerminate,
+  onCancelTerminate
 }: ConversationPaneProps) {
   const scrollerRef = useRef<HTMLDivElement | null>(null)
   const jumpInputRef = useRef<HTMLInputElement | null>(null)
@@ -184,6 +199,14 @@ export function ConversationPane({
   const lazyBusyRef = useRef(false)
   const mountedRef = useRef(true)
   const handledJumpTokenRef = useRef(0)
+  const codeLabels = useMemo(
+    () => ({
+      copy: copy.copyCode,
+      copied: copy.copiedMessageId,
+      failed: copy.copyMessageIdFailed
+    }),
+    [copy]
+  )
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const [composeChoice, setComposeChoice] = useState<ActiveComposeChoice>('queue')
@@ -202,6 +225,21 @@ export function ConversationPane({
   const sessionId = session?.id ?? null
   const sessionDetail = session ? asSessionDetail(session) : null
   const activeTurnId = sessionDetail?.activeTurnId?.trim() || null
+  const failedUserMsgId =
+    sessionDetail &&
+    !sessionDetail.archived &&
+    typeof sessionDetail.failedUserMsgId === 'string' &&
+    sessionDetail.failedUserMsgId.length > 0
+      ? sessionDetail.failedUserMsgId
+      : null
+  const matchingFailureAck =
+    failedUserMsgId && failureAck?.id === failedUserMsgId ? failureAck : null
+  const showFailureBanner =
+    Boolean(failedUserMsgId) &&
+    connectionState === 'connected' &&
+    (!matchingFailureAck || matchingFailureAck.state === 'failed')
+  const activeTerminatePrompt =
+    terminatePrompt && sessionId && terminatePrompt.sessionId === sessionId ? terminatePrompt : null
   const lastEditableUserRow =
     client && typeof client.rewrite === 'function'
       ? findLastEditableUserRow(messages, {
@@ -500,6 +538,31 @@ export function ConversationPane({
               onClick={() => onStop(activeTurnId)}
             >
               {stopping ? copy.stopping : copy.stop}
+            </button>
+          ) : null}
+          {client &&
+          typeof client.organize === 'function' &&
+          session &&
+          !sessionDetail?.archived &&
+          onRequestTerminate ? (
+            <button
+              type="button"
+              data-testid="next-terminate"
+              className="nx-btn-ghost nx-focusable"
+              disabled={
+                connectionState !== 'connected' ||
+                activeTerminatePrompt?.phase === 'loading' ||
+                activeTerminatePrompt?.phase === 'terminating'
+              }
+              onClick={onRequestTerminate}
+            >
+              {activeTerminatePrompt?.phase === 'terminating'
+                ? isZh
+                  ? '正在终止…'
+                  : 'Terminating…'
+                : isZh
+                  ? '终止实例'
+                  : 'Terminate'}
             </button>
           ) : null}
 
@@ -858,6 +921,33 @@ export function ConversationPane({
                               }
                             }}
                           />
+                          {pendingEdit.preserved &&
+                            (pendingEdit.preserved.attachments.length > 0 ||
+                              pendingEdit.preserved.quoteCount > 0) && (
+                              <small className="nx-tool-muted" data-testid="next-edit-preserved">
+                                {isZh ? '保留' : 'Keeping'}{' '}
+                                {[
+                                  ...pendingEdit.preserved.attachments.map(
+                                    (item) =>
+                                      item.name ??
+                                      (item.kind === 'image'
+                                        ? isZh
+                                          ? '图片'
+                                          : 'Image'
+                                        : isZh
+                                          ? '文件'
+                                          : 'File')
+                                  ),
+                                  ...(pendingEdit.preserved.quoteCount > 0
+                                    ? [
+                                        isZh
+                                          ? `${pendingEdit.preserved.quoteCount} 条引用`
+                                          : `${pendingEdit.preserved.quoteCount} ${pendingEdit.preserved.quoteCount === 1 ? 'quote' : 'quotes'}`
+                                      ]
+                                    : [])
+                                ].join(isZh ? '、' : ', ')}
+                              </small>
+                            )}
                           {pendingEdit.error ? (
                             <div
                               data-testid="next-edit-error"
@@ -931,7 +1021,9 @@ export function ConversationPane({
                           </div>
                         </div>
                       ) : (
-                        <div className="nx-message-body">{displayBody}</div>
+                        <div className="nx-message-body">
+                          <MessageText text={displayBody} labels={codeLabels} />
+                        </div>
                       )}
                       {client && sessionId && (
                         <MessageAssets
@@ -999,6 +1091,96 @@ export function ConversationPane({
           </div>
 
           <div className="nx-composer-dock nx-no-drag">
+            {activeTerminatePrompt && activeTerminatePrompt.phase !== 'terminating' ? (
+              <div
+                className="nx-banner"
+                role={
+                  activeTerminatePrompt.phase === 'confirm' && activeTerminatePrompt.target
+                    ? 'alertdialog'
+                    : 'status'
+                }
+                aria-label={isZh ? '确认终止运行实例' : 'Confirm instance termination'}
+                data-testid="next-terminate-confirm"
+                data-phase={activeTerminatePrompt.phase}
+                data-tone={activeTerminatePrompt.phase === 'error' ? 'error' : 'warning'}
+              >
+                <span
+                  data-testid={
+                    activeTerminatePrompt.phase === 'error' ? 'next-terminate-error' : undefined
+                  }
+                >
+                  {activeTerminatePrompt.phase === 'loading'
+                    ? isZh
+                      ? '正在读取当前运行实例…'
+                      : 'Inspecting active runtime instance…'
+                    : activeTerminatePrompt.phase === 'error'
+                      ? activeTerminatePrompt.error
+                      : activeTerminatePrompt.target
+                        ? isZh
+                          ? activeTerminatePrompt.target.activeTurnId
+                            ? '终止当前实例并停止这一轮回复？'
+                            : '终止当前空闲实例？'
+                          : activeTerminatePrompt.target.activeTurnId
+                            ? 'Terminate this agent and stop the current reply?'
+                            : 'Terminate this idle agent?'
+                        : isZh
+                          ? '当前会话没有可终止的运行实例。'
+                          : 'No active runtime instance for this session.'}
+                </span>
+                <div className="nx-banner-actions">
+                  {activeTerminatePrompt.phase === 'confirm' && activeTerminatePrompt.target ? (
+                    <button
+                      type="button"
+                      className="nx-btn-stop nx-focusable"
+                      data-testid="next-terminate-submit"
+                      disabled={connectionState !== 'connected'}
+                      onClick={onConfirmTerminate}
+                    >
+                      {isZh ? '确认终止' : 'Confirm terminate'}
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="nx-btn-ghost nx-focusable"
+                    data-testid="next-terminate-cancel"
+                    onClick={onCancelTerminate}
+                  >
+                    {activeTerminatePrompt.phase === 'confirm' && activeTerminatePrompt.target
+                      ? isZh
+                        ? '取消'
+                        : 'Cancel'
+                      : copy.dismiss}
+                  </button>
+                </div>
+              </div>
+            ) : null}
+            {showFailureBanner && failedUserMsgId ? (
+              <div
+                className="nx-banner"
+                role="status"
+                data-testid="next-failure-banner"
+                data-failed-id={failedUserMsgId}
+                data-tone="warning"
+              >
+                <span>
+                  {matchingFailureAck?.state === 'failed' && matchingFailureAck.error
+                    ? matchingFailureAck.error
+                    : isZh
+                      ? '有一条消息执行失败，确认后不再提示。'
+                      : 'A message failed to run. Acknowledge to dismiss this alert.'}
+                </span>
+                <div className="nx-banner-actions">
+                  <button
+                    type="button"
+                    className="nx-btn-ghost nx-focusable"
+                    data-testid="next-failure-ack"
+                    onClick={() => onAcknowledgeFailure(failedUserMsgId)}
+                  >
+                    {isZh ? '知道了' : 'Acknowledge'}
+                  </button>
+                </div>
+              </div>
+            ) : null}
             {pendingEdit && !pendingEditRowVisible ? (
               <div
                 className="nx-banner"
@@ -1112,6 +1294,14 @@ export function ConversationPane({
               </div>
             ) : null}
 
+            <InlineInteractions
+              client={client}
+              sessionId={sessionId}
+              sessionStatus={sessionDetail?.status}
+              connectionState={connectionState}
+              archived={Boolean(sessionDetail?.archived)}
+              copy={copy}
+            />
             {client && sessionId && (
               <PendingPanel
                 key={sessionId}

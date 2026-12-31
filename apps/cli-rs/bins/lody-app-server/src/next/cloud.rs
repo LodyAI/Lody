@@ -1,5 +1,7 @@
 //! Discovery and separately authorized, read-only scopes for connected DesktopHost
 //! installations only. The local Next owner gate stays separate.
+#[path = "cloud_account.rs"]
+mod account;
 #[path = "cloud_open.rs"]
 mod open;
 #[path = "cloud_port.rs"]
@@ -36,6 +38,7 @@ type ResolveMode = Pin<Box<dyn Future<Output = PortResult<()>> + Send>>;
 #[serde(untagged)]
 enum Input {
     Directory(Request),
+    Account(account::Request),
     Workspace(open::Request),
     History(open::history::Request),
     Create(open::create::Request),
@@ -134,6 +137,30 @@ trait Source: Send + Sync {
         _owner: &Owner,
         _params: lody_app_protocol::HostPersonalPairingParams<'_>,
     ) -> Result<lody_app_protocol::HostPersonalPairingResult, Error> {
+        Err(Error::Unsupported)
+    }
+    fn account_supports(&self, _capability: lody_ports::PlatformCapability) -> bool {
+        false
+    }
+    async fn account_member(&self, _session: &Session, _ws: &WorkspaceId) -> Result<(), Error> {
+        Err(Error::Unsupported)
+    }
+    async fn account_profile(&self, _session: &Session) -> Result<Value, Error> {
+        Err(Error::Unsupported)
+    }
+    async fn account_entitlement(
+        &self,
+        _session: &Session,
+        _ws: &WorkspaceId,
+    ) -> Result<Value, Error> {
+        Err(Error::Unsupported)
+    }
+    async fn account_usage(
+        &self,
+        _session: &Session,
+        _ws: &WorkspaceId,
+        _range: account::UsageRange,
+    ) -> Result<Value, Error> {
         Err(Error::Unsupported)
     }
 }
@@ -811,6 +838,7 @@ impl Connection {
                         )
                         .await
                 }
+                Input::Account(request) => directory.account(&self.cloud, request).await,
                 Input::Workspace(request) => {
                     directory.workspace(&self.cloud, window, request).await
                 }

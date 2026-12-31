@@ -129,7 +129,7 @@ pub(super) struct ChildEntry {
 
 pub(super) enum ProjectedRow {
     TopLevel(Candidate),
-    Child(ChildEntry),
+    Child { entry: ChildEntry, unread: bool },
 }
 
 fn child_parent_edge(id: &str, obj: &Map<String, Value>) -> Option<(ChildKind, String)> {
@@ -161,22 +161,28 @@ impl ProjectedRow {
         let (kind, parent_id) = child_parent_edge(id, obj)?;
         let message = header(id, obj)?;
         let Some(RowDetail::Session {
-            status, archived, ..
+            status,
+            archived,
+            unread,
+            ..
         }) = message.detail
         else {
             return None;
         };
-        Some(Self::Child(ChildEntry {
-            id: id.to_owned(),
-            parent_id,
-            kind,
-            title: message.body,
-            status,
-            archived,
-            is_tab_closed: obj.get("isTabClosed").and_then(Value::as_bool) == Some(true),
-            collaboration_stopped: obj.get("collaborationStopped").and_then(Value::as_bool)
-                == Some(true),
-        }))
+        Some(Self::Child {
+            entry: ChildEntry {
+                id: id.to_owned(),
+                parent_id,
+                kind,
+                title: message.body,
+                status,
+                archived,
+                is_tab_closed: obj.get("isTabClosed").and_then(Value::as_bool) == Some(true),
+                collaboration_stopped: obj.get("collaborationStopped").and_then(Value::as_bool)
+                    == Some(true),
+            },
+            unread,
+        })
     }
 }
 
@@ -185,6 +191,7 @@ impl ProjectedRow {
 #[derive(PartialEq, Eq)]
 pub(super) struct Candidate {
     message: Arc<Message>,
+    tab_closed: bool,
     full: Option<Box<Labels>>,
 }
 
@@ -234,7 +241,11 @@ impl Candidate {
                 machine: machine.to_owned(),
             })
         });
-        Some(Self { message, full })
+        Some(Self {
+            message,
+            tab_closed: obj.get("isTabClosed").and_then(Value::as_bool) == Some(true),
+            full,
+        })
     }
 
     pub(super) fn select(&self, filter: &SessionFilter) -> Option<Arc<Message>> {
@@ -313,6 +324,21 @@ pub(super) fn header(id: &str, obj: &Map<String, Value>) -> Option<Message> {
                 .and_then(Value::as_f64)
                 .is_none_or(|read| at > read)
         });
+    let last_failed = obj
+        .get("lastFailedUserMsgId")
+        .and_then(Value::as_str)
+        .filter(|s| {
+            !s.is_empty()
+                && s.trim() == *s
+                && s.len() <= MAX_ID_BYTES
+                && !s.chars().any(char::is_control)
+        });
+    let last_seen_failed = obj.get("lastSeenFailedUserMsgId").and_then(Value::as_str);
+    let failed_user_msg_id = (!archived)
+        .then_some(last_failed)
+        .flatten()
+        .filter(|id| last_seen_failed != Some(*id))
+        .map(str::to_owned);
     let created_at = parse_timestamp_ms(obj.get("createdAt")).unwrap_or(0);
     let updated_at = parse_timestamp_ms(obj.get("lastMessageAt"))
         .or_else(|| parse_timestamp_ms(obj.get("updatedAt")))
@@ -342,6 +368,7 @@ pub(super) fn header(id: &str, obj: &Map<String, Value>) -> Option<Message> {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             unread,
+            failed_user_msg_id,
             active_turn_id: active_turn_raw.map(|t| truncate_utf8(t, MAX_ID_BYTES)),
         }),
     })
@@ -594,6 +621,57 @@ impl ChildIndex {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BadgeState {
+    None,
+    Unread,
+    Waiting,
+}
+
+impl BadgeState {
+    const fn combine(unread: bool, waiting: bool) -> Self {
+        if waiting {
+            Self::Waiting
+        } else if unread {
+            Self::Unread
+        } else {
+            Self::None
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ChildBadgeCounts {
+    unread: u32,
+    waiting: u32,
+}
+
+fn compute_badge_state(row: Option<&Candidate>, kids: ChildBadgeCounts) -> BadgeState {
+    let Some(row) = row else {
+        return BadgeState::None;
+    };
+    let (self_unread, self_waiting, archived) = match row.message.detail.as_ref() {
+        Some(RowDetail::Session {
+            archived,
+            status,
+            unread,
+            ..
+        }) => (
+            *unread && !row.tab_closed,
+            status == "waiting_permission",
+            *archived,
+        ),
+        _ => (false, false, true),
+    };
+    if archived {
+        return BadgeState::None;
+    }
+    BadgeState::combine(
+        self_unread || kids.unread > 0,
+        self_waiting || kids.waiting > 0,
+    )
+}
+
 /// A single owner projection feeds a bounded working set of sorted views.
 /// Full Meta is visited only for the first snapshot or a gap in the ID log.
 #[derive(Default)]
@@ -601,6 +679,10 @@ pub(super) struct Catalog {
     pub(super) through: Option<u64>,
     sessions: HashMap<String, Candidate>,
     children: ChildIndex,
+    child_badge_by_id: HashMap<String, (String, bool, bool)>,
+    child_badges_by_parent: HashMap<String, ChildBadgeCounts>,
+    unread_count: u32,
+    waiting_count: u32,
     recent: VecDeque<View>,
 }
 
@@ -623,21 +705,128 @@ impl Catalog {
         )
     }
 
+    fn apply_badge_delta(&mut self, old: BadgeState, new: BadgeState) {
+        if old == new {
+            return;
+        }
+        match old {
+            BadgeState::Unread => self.unread_count = self.unread_count.saturating_sub(1),
+            BadgeState::Waiting => self.waiting_count = self.waiting_count.saturating_sub(1),
+            BadgeState::None => {}
+        }
+        match new {
+            BadgeState::Unread => self.unread_count = self.unread_count.saturating_add(1),
+            BadgeState::Waiting => self.waiting_count = self.waiting_count.saturating_add(1),
+            BadgeState::None => {}
+        }
+    }
+
+    fn adjust_parent_child_badge(
+        &mut self,
+        parent_id: &str,
+        unread: bool,
+        waiting: bool,
+        add: bool,
+    ) {
+        let old_counts = self
+            .child_badges_by_parent
+            .get(parent_id)
+            .copied()
+            .unwrap_or_default();
+        let old_state = compute_badge_state(self.sessions.get(parent_id), old_counts);
+        let mut next_counts = old_counts;
+        if add {
+            if unread {
+                next_counts.unread = next_counts.unread.saturating_add(1);
+            }
+            if waiting {
+                next_counts.waiting = next_counts.waiting.saturating_add(1);
+            }
+        } else {
+            if unread {
+                next_counts.unread = next_counts.unread.saturating_sub(1);
+            }
+            if waiting {
+                next_counts.waiting = next_counts.waiting.saturating_sub(1);
+            }
+        }
+        if next_counts.unread == 0 && next_counts.waiting == 0 {
+            self.child_badges_by_parent.remove(parent_id);
+        } else {
+            self.child_badges_by_parent
+                .insert(parent_id.to_owned(), next_counts);
+        }
+        let new_state = compute_badge_state(self.sessions.get(parent_id), next_counts);
+        self.apply_badge_delta(old_state, new_state);
+    }
+
+    fn update_child_badge(&mut self, id: &str, next: Option<(&ChildEntry, bool)>) -> bool {
+        let new_contrib = next.and_then(|(entry, raw_unread)| {
+            if entry.kind != ChildKind::Physical || entry.archived || entry.is_tab_closed {
+                return None;
+            }
+            let waiting = entry.status == "waiting_permission";
+            (raw_unread || waiting).then(|| (entry.parent_id.clone(), raw_unread, waiting))
+        });
+        if self.child_badge_by_id.get(id) == new_contrib.as_ref() {
+            return false;
+        }
+        if let Some((old_pid, old_unread, old_waiting)) = self.child_badge_by_id.remove(id) {
+            self.adjust_parent_child_badge(&old_pid, old_unread, old_waiting, false);
+        }
+        if let Some((new_pid, new_unread, new_waiting)) = new_contrib {
+            self.adjust_parent_child_badge(&new_pid, new_unread, new_waiting, true);
+            self.child_badge_by_id
+                .insert(id.to_owned(), (new_pid, new_unread, new_waiting));
+        }
+        true
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.sessions.len()
+    }
+
+    /// Returns `(unread, waiting)` counts for visible top-level non-archived
+    /// sessions (waiting takes precedence per row, matching `use-workspace-badge.ts`),
+    /// rolling up active physical children in O(1) per update and ignoring filters.
+    pub(super) fn badge(&self) -> (u32, u32) {
+        (self.unread_count, self.waiting_count)
+    }
+
     pub(super) fn advance_with_children(
         &mut self,
         cut: u64,
         changes: Vec<(String, Option<ProjectedRow>)>,
     ) -> usize {
+        if self.through.is_none() && self.recent.is_empty() {
+            // Seed the default active view during cold rebuild so a badge-first
+            // sync populates it in the same single pass without re-scanning rows.
+            self.recent.push_front(View {
+                filter: SessionFilter::default(),
+                rows: Ordered::new(SessionSort::Updated, SessionGroup::None),
+                revision: cut,
+            });
+        }
         let mut changed = 0;
         for (id, next) in changes {
-            let (next_top, next_child) = match next {
-                Some(ProjectedRow::TopLevel(c)) => (Some(c), None),
-                Some(ProjectedRow::Child(e)) => (None, Some(e)),
-                None => (None, None),
+            let (next_top, next_child, next_child_unread) = match next {
+                Some(ProjectedRow::TopLevel(c)) => (Some(c), None, false),
+                Some(ProjectedRow::Child { entry, unread }) => (None, Some(entry), unread),
+                None => (None, None, false),
             };
+            let child_badge_changed =
+                self.update_child_badge(&id, next_child.as_ref().map(|e| (e, next_child_unread)));
             let child_changed = self.children.update(cut, &id, next_child);
             let top_changed = self.sessions.get(&id) != next_top.as_ref();
             if top_changed {
+                let kids = self
+                    .child_badges_by_parent
+                    .get(&id)
+                    .copied()
+                    .unwrap_or_default();
+                let old_state = compute_badge_state(self.sessions.get(&id), kids);
+                let new_state = compute_badge_state(next_top.as_ref(), kids);
+                self.apply_badge_delta(old_state, new_state);
                 for view in &mut self.recent {
                     let message = next_top
                         .as_ref()
@@ -652,7 +841,7 @@ impl Catalog {
                     self.sessions.remove(&id);
                 }
             }
-            if top_changed || child_changed {
+            if top_changed || child_changed || child_badge_changed {
                 changed += 1;
             }
         }
@@ -923,6 +1112,7 @@ mod tests {
                     archived: status == "archived",
                     is_pinned: false,
                     unread: false,
+                    failed_user_msg_id: None,
                     active_turn_id: None,
                 }),
             };
@@ -1276,8 +1466,9 @@ mod tests {
         ];
         assert_eq!(catalog.advance(1, seed), 5);
 
+        // Cold advance pre-seeds the default (empty/updated/none) view in the same pass.
         let (rev, examined, all_ids) = q(&mut catalog, &all_f)?;
-        assert_eq!((rev, examined, all_ids.len()), (1, 5, 5));
+        assert_eq!((rev, examined, all_ids.len()), (1, 0, 5));
         assert_eq!(
             q(&mut catalog, &alpha_f)?,
             (1, 5, vec!["s-2".into(), "s-1".into()])
@@ -1479,6 +1670,264 @@ mod tests {
         assert!(flags(&row("s-u", &fallback, &empty_filter()).expect("re-unread row")).1);
         fallback.insert("lastReadAt".into(), json!(2_500));
         assert!(!flags(&row("s-u", &fallback, &empty_filter()).expect("cleared row")).1);
+
+        let failed_id =
+            |meta: &Map<String, Value>| match header("s-f", meta).expect("session row").detail {
+                Some(RowDetail::Session {
+                    failed_user_msg_id, ..
+                }) => failed_user_msg_id,
+                other => panic!("unexpected detail: {other:?}"),
+            };
+        let mut failing = session_meta("Fail", Some("alpha"), "idle", 2_000, 100, false);
+        assert_eq!(failed_id(&failing), None);
+        failing.insert("lastFailedUserMsgId".into(), json!("err-1"));
+        assert_eq!(failed_id(&failing).as_deref(), Some("err-1"));
+        failing.insert("lastSeenFailedUserMsgId".into(), json!("err-0"));
+        assert_eq!(failed_id(&failing).as_deref(), Some("err-1"));
+        failing.insert("lastSeenFailedUserMsgId".into(), json!("err-1"));
+        assert_eq!(failed_id(&failing), None);
+        failing.insert("lastFailedUserMsgId".into(), json!("err-2"));
+        assert_eq!(failed_id(&failing).as_deref(), Some("err-2"));
+        failing.insert("isArchived".into(), json!(true));
+        assert_eq!(failed_id(&failing), None);
+        failing.insert("isArchived".into(), json!(false));
+        failing.insert("lastFailedUserMsgId".into(), json!("bad\nid"));
+        assert_eq!(failed_id(&failing), None);
+        failing.insert("lastFailedUserMsgId".into(), json!(" err-2 "));
+        assert_eq!(failed_id(&failing), None);
+        failing.insert(
+            "lastFailedUserMsgId".into(),
+            json!("x".repeat(MAX_ID_BYTES + 1)),
+        );
+        assert_eq!(failed_id(&failing), None);
+        Ok(())
+    }
+
+    #[test]
+    fn badge_tracks_top_level_and_physical_children_without_double_counting() -> Result<(), Error> {
+        let mut catalog = Catalog::default();
+        assert_eq!(catalog.badge(), (0, 0));
+
+        let mut s1_unread = session_meta("Unread", Some("alpha"), "idle", 2_000, 100, false);
+        s1_unread.remove("unreadMessageAt");
+        let mut s2_wait_read = session_meta(
+            "Waiting",
+            Some("beta"),
+            "requestPermission",
+            1_000,
+            100,
+            false,
+        );
+        s2_wait_read.insert("lastReadAt".into(), json!(1_000));
+        let mut quiet = session_meta("Quiet", Some("alpha"), "idle", 3_000, 100, false);
+        quiet.insert("unreadMessageAt".into(), Value::Null);
+        let mut closed_top_unread =
+            session_meta("ClosedTop", Some("alpha"), "idle", 3_500, 100, false);
+        closed_top_unread.remove("unreadMessageAt");
+        closed_top_unread.insert("isTabClosed".into(), json!(true));
+        let mut archived_wait = session_meta(
+            "Archived",
+            Some("alpha"),
+            "waiting_permission",
+            4_000,
+            100,
+            true,
+        );
+        archived_wait.remove("unreadMessageAt");
+
+        // Physical active child waiting upgrades `s-1` from unread -> waiting (no double count).
+        let mut child_phys = session_meta(
+            "ChildTab",
+            Some("alpha"),
+            "waiting_permission",
+            5_000,
+            100,
+            false,
+        );
+        child_phys.insert("parentSessionId".into(), json!("s-1"));
+        child_phys.insert("lastReadAt".into(), json!(5_000));
+
+        // Logical child waiting does NOT roll up into physical parent badge.
+        let mut child_logic = session_meta(
+            "ChildLogic",
+            Some("alpha"),
+            "requestPermission",
+            6_000,
+            100,
+            false,
+        );
+        child_logic.insert("parentConversationId".into(), json!("s-1"));
+
+        catalog.advance_with_children(
+            1,
+            vec![
+                ("s-1".into(), ProjectedRow::from_meta("s-1", &s1_unread)),
+                ("s-2".into(), ProjectedRow::from_meta("s-2", &s2_wait_read)),
+                ("s-q".into(), ProjectedRow::from_meta("s-q", &quiet)),
+                (
+                    "s-c".into(),
+                    ProjectedRow::from_meta("s-c", &closed_top_unread),
+                ),
+                ("s-a".into(), ProjectedRow::from_meta("s-a", &archived_wait)),
+                ("c-1".into(), ProjectedRow::from_meta("c-1", &child_phys)),
+                ("c-2".into(), ProjectedRow::from_meta("c-2", &child_logic)),
+            ],
+        );
+        // s-1 -> waiting (child overrides unread), s-2 -> waiting; quiet/closed/archived/logical excluded.
+        assert_eq!(catalog.badge(), (0, 2));
+
+        // Second waiting child under s-2 keeps waiting counted once.
+        let mut child_s2_a = child_phys.clone();
+        child_s2_a.insert("parentSessionId".into(), json!("s-2"));
+        let mut child_s2_b = child_phys.clone();
+        child_s2_b.insert("parentSessionId".into(), json!("s-2"));
+        catalog.advance_with_children(
+            2,
+            vec![
+                (
+                    "c-s2a".into(),
+                    ProjectedRow::from_meta("c-s2a", &child_s2_a),
+                ),
+                (
+                    "c-s2b".into(),
+                    ProjectedRow::from_meta("c-s2b", &child_s2_b),
+                ),
+            ],
+        );
+        assert_eq!(catalog.badge(), (0, 2));
+
+        // Narrow filters never affect global badge.
+        let filtered = SessionFilter {
+            search: "Archived".to_string(),
+            archived: true,
+            project_id: Some("beta".to_string()),
+            machine_id: Some("m-1".to_string()),
+            status: Some("idle".to_string()),
+        };
+        let _ = catalog.select(filtered, SessionSort::Updated, SessionGroup::Project)?;
+        assert_eq!(catalog.badge(), (0, 2));
+
+        // Closing c-1 drops its waiting contribution, so s-1 reverts to unread.
+        let mut c1_closed = child_phys.clone();
+        c1_closed.insert("isTabClosed".into(), json!(true));
+        catalog.advance_with_children(
+            3,
+            vec![("c-1".into(), ProjectedRow::from_meta("c-1", &c1_closed))],
+        );
+        assert_eq!(catalog.badge(), (1, 1));
+
+        // Moving waiting child from s-2 to s-3 (read idle top-level) transfers waiting only when active.
+        let mut s3_idle = session_meta("IdleRoot", Some("alpha"), "idle", 100, 100, false);
+        s3_idle.insert("lastReadAt".into(), json!(100));
+        let mut c_s2a_moved = child_s2_a.clone();
+        c_s2a_moved.insert("parentSessionId".into(), json!("s-3"));
+        catalog.advance_with_children(
+            4,
+            vec![
+                ("s-3".into(), ProjectedRow::from_meta("s-3", &s3_idle)),
+                (
+                    "c-s2a".into(),
+                    ProjectedRow::from_meta("c-s2a", &c_s2a_moved),
+                ),
+            ],
+        );
+        // s-1 unread, s-2 waiting (self + c-s2b), s-3 waiting (c-s2a).
+        assert_eq!(catalog.badge(), (1, 2));
+
+        // Deleting c-s2a clears s-3 waiting; deleting c-s2b keeps s-2 waiting (self).
+        catalog.advance_with_children(5, vec![("c-s2a".into(), None), ("c-s2b".into(), None)]);
+        assert_eq!(catalog.badge(), (1, 1));
+
+        // Deleting s-1 and changing s-2 to running clears all counts.
+        let mut s2_running = s2_wait_read.clone();
+        s2_running.insert("status".into(), json!({ "type": "running" }));
+        catalog.advance_with_children(
+            6,
+            vec![
+                ("s-1".into(), None),
+                ("s-2".into(), ProjectedRow::from_meta("s-2", &s2_running)),
+            ],
+        );
+        assert_eq!(catalog.badge(), (0, 0));
+
+        // TopLevel -> Child (unread under s-3) rolls up once; Child -> TopLevel counts directly.
+        catalog.advance_with_children(
+            7,
+            vec![("s-4".into(), ProjectedRow::from_meta("s-4", &s1_unread))],
+        );
+        assert_eq!(catalog.badge(), (1, 0));
+        let mut s4_under_s3 = s1_unread.clone();
+        s4_under_s3.insert("parentSessionId".into(), json!("s-3"));
+        catalog.advance_with_children(
+            8,
+            vec![("s-4".into(), ProjectedRow::from_meta("s-4", &s4_under_s3))],
+        );
+        assert_eq!(catalog.badge(), (1, 0));
+        // Archiving s-3 hides its rolled-up child unread.
+        let mut s3_arch = s3_idle.clone();
+        s3_arch.insert("isArchived".into(), json!(true));
+        catalog.advance_with_children(
+            9,
+            vec![("s-3".into(), ProjectedRow::from_meta("s-3", &s3_arch))],
+        );
+        assert_eq!(catalog.badge(), (0, 0));
+        // Promoting s-4 back to top-level restores unread independently.
+        catalog.advance_with_children(
+            10,
+            vec![("s-4".into(), ProjectedRow::from_meta("s-4", &s1_unread))],
+        );
+        assert_eq!(catalog.badge(), (1, 0));
+        // Reopening s-c (top-level closed -> open) immediately surfaces unread.
+        let mut s_c_open = closed_top_unread.clone();
+        s_c_open.insert("isTabClosed".into(), json!(false));
+        catalog.advance_with_children(
+            11,
+            vec![("s-c".into(), ProjectedRow::from_meta("s-c", &s_c_open))],
+        );
+        assert_eq!(catalog.badge(), (2, 0));
+        // Remaining top-level sessions: s-2, s-q, s-c, s-a, s-3, s-4.
+        assert_eq!(catalog.len(), 6);
+        Ok(())
+    }
+
+    #[test]
+    fn badge_first_cold_rebuild_serves_default_list_without_rescan() -> Result<(), Error> {
+        let mut catalog = Catalog::default();
+        let mut seed = Vec::with_capacity(61);
+        for i in 0..60_u32 {
+            let mut m = session_meta(
+                &format!("Session {i:02}"),
+                Some("alpha"),
+                "idle",
+                1_000 + i64::from(i),
+                1_000,
+                false,
+            );
+            m.insert("lastReadAt".into(), json!(1_058));
+            seed.push((
+                format!("s-{i:02}"),
+                ProjectedRow::from_meta(&format!("s-{i:02}"), &m),
+            ));
+        }
+        let arch = session_meta("Archived", Some("alpha"), "idle", 9_999, 1_000, true);
+        seed.push(("s-arch".into(), ProjectedRow::from_meta("s-arch", &arch)));
+
+        assert_eq!(catalog.advance_with_children(7, seed), 61);
+        // Simulate `badge()` running first before the default list query.
+        assert_eq!(catalog.badge(), (1, 0));
+        assert_eq!(catalog.len(), 61);
+
+        let (view, examined) = catalog.select(
+            SessionFilter::default(),
+            SessionSort::Updated,
+            SessionGroup::None,
+        )?;
+        assert_eq!(examined, 0);
+        assert_eq!(view.revision, 7);
+        assert_eq!(view.rows.len(), 60);
+        let first_page = view.rows.page(None, true, 2)?;
+        assert_eq!(first_page[0].0.id.0, "s-59");
+        assert_eq!(first_page[1].0.id.0, "s-58");
         Ok(())
     }
 }

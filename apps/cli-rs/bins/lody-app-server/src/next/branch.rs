@@ -1,13 +1,5 @@
-//! Authorized local session fork, upward relation lookup, and logical parent editing (`nextBranch`).
-//!
-//! Reuses the existing `SessionForkPort` (`RuntimeSessionFork`) and `window.next_edit_session`
-//! Meta CAS boundary. Never rewrites source history, never performs full Meta scans, and
-//! fails closed (`Error::Unsupported`) for proposal and child-session creation APIs that the
-//! underlying client/runtime layers do not yet expose.
-//!
-//! Wiring in `next/mod.rs`:
-//! - `mod branch;`
-//! - In `Host::run`: `"nextBranch" => self.branch(data(payload)?).await`
+//! Authorized local session fork, child tabs, upward relations and logical parent editing.
+//! Child tab changes use the runtime's conditional Meta operations.
 
 use super::{Host, list, port, wire};
 use lody_app::{ApplicationService as _, local_roost};
@@ -20,9 +12,12 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 const MAX_SESSION_ID_BYTES: usize = 128;
+const MAX_TAB_TITLE_BYTES: usize = 256;
 const MAX_PARENT_HOPS: usize = 64;
+const TAB_OP_DEADLINE: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
@@ -44,6 +39,14 @@ enum BranchRequest {
         session_id: SessionId,
         parent_conversation_id: Option<SessionId>,
     },
+    #[serde(rename_all = "camelCase")]
+    CreateTab {
+        parent_session_id: SessionId,
+        session_id: SessionId,
+        title: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    SetTabClosed { session_id: SessionId, closed: bool },
     #[serde(rename_all = "camelCase")]
     ProposalInspect {
         #[serde(rename = "sessionId")]
@@ -207,6 +210,8 @@ fn project_relations(
 ) -> Result<Value, Error> {
     Ok(json!({
         "sessionId": session_id,
+        "archived": local_roost::archived(meta),
+        "isTabClosed": confirmed_tab_closed(meta),
         "parentSessionId": project_relation_ref(non_empty_meta_str(meta, "parentSessionId"), &lookup, &visible)?,
         "parentConversationId": project_relation_ref(non_empty_meta_str(meta, "parentConversationId"), &lookup, &visible)?,
         "openedBySessionId": project_relation_ref(non_empty_meta_str(meta, "openedBySessionId"), &lookup, &visible)?,
@@ -280,9 +285,144 @@ fn resolve_set_parent_target(
     Err(Error::InvalidRequest)
 }
 
+fn validate_create_tab(
+    parent_session_id: &SessionId,
+    session_id: &SessionId,
+    title: &str,
+) -> Result<String, Error> {
+    validate_session_id(parent_session_id)?;
+    validate_session_id(session_id)?;
+    if parent_session_id.0.starts_with("ps1_") || session_id.0.starts_with("ps1_") {
+        return Err(Error::Unauthorized);
+    }
+    if parent_session_id == session_id || !is_canonical_uuid_v4(&session_id.0) {
+        return Err(Error::InvalidRequest);
+    }
+    let trimmed = title.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_TAB_TITLE_BYTES
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(Error::InvalidRequest);
+    }
+    Ok(trimmed.to_string())
+}
+
+fn map_tab_port_error(err: PortError) -> Error {
+    match err.kind {
+        PortErrorKind::NotFound | PortErrorKind::Conflict => Error::Stale,
+        _ => port(err),
+    }
+}
+
+fn confirmed_tab_closed(meta: &Map<String, Value>) -> Option<bool> {
+    if non_empty_meta_str(meta, "parentSessionId").is_none()
+        || meta.get("openedBySessionId").is_some_and(|v| !v.is_null())
+        || meta
+            .get("openedByRootSessionId")
+            .is_some_and(|v| !v.is_null())
+    {
+        return None;
+    }
+    meta.get("isTabClosed").and_then(Value::as_bool)
+}
+
+fn precheck_create_tab_parent(
+    parent_session_id: &SessionId,
+    parent_meta: &Map<String, Value>,
+    lookup: impl Fn(&str) -> Result<Option<Map<String, Value>>, Error>,
+    visible: impl Fn(&str, &Map<String, Value>) -> bool,
+) -> Result<SessionId, Error> {
+    if local_roost::archived(parent_meta) {
+        return Err(Error::InvalidRequest);
+    }
+    let (root_id, root_meta) =
+        if let Some(root_id) = non_empty_meta_str(parent_meta, "parentSessionId") {
+            if confirmed_tab_closed(parent_meta).is_none() {
+                return Err(Error::InvalidRequest);
+            }
+            let root_meta = lookup(root_id)?.ok_or(Error::Stale)?;
+            if !visible(root_id, &root_meta) {
+                return Err(Error::Unauthorized);
+            }
+            if non_empty_meta_str(&root_meta, "parentSessionId").is_some() {
+                return Err(Error::InvalidRequest);
+            }
+            (SessionId(root_id.to_owned()), root_meta)
+        } else {
+            (parent_session_id.clone(), parent_meta.clone())
+        };
+    if local_roost::archived(&root_meta) {
+        return Err(Error::InvalidRequest);
+    }
+    Ok(root_id)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TabProjectionVerdict {
+    Ready,
+    Wait,
+    Stale,
+    Unauthorized,
+}
+
+fn tab_projection_verdict(
+    session_id: &str,
+    meta: Option<&Map<String, Value>>,
+    expected_parent_id: &str,
+    closed: bool,
+    owner: &str,
+    machine: &str,
+) -> TabProjectionVerdict {
+    let Some(meta) = meta else {
+        return TabProjectionVerdict::Stale;
+    };
+    if !list::visible(session_id, meta, owner, machine) {
+        return TabProjectionVerdict::Unauthorized;
+    }
+    if local_roost::archived(meta)
+        || non_empty_meta_str(meta, "parentSessionId") != Some(expected_parent_id)
+        || confirmed_tab_closed(meta).is_none()
+    {
+        return TabProjectionVerdict::Stale;
+    }
+    if (meta.get("isTabClosed").and_then(Value::as_bool) == Some(true)) == closed {
+        TabProjectionVerdict::Ready
+    } else {
+        TabProjectionVerdict::Wait
+    }
+}
+
+fn precheck_tab_set_closed(
+    tab_meta: &Map<String, Value>,
+    lookup: impl Fn(&str) -> Result<Option<Map<String, Value>>, Error>,
+    visible: impl Fn(&str, &Map<String, Value>) -> bool,
+) -> Result<String, Error> {
+    let Some(parent_id) = non_empty_meta_str(tab_meta, "parentSessionId") else {
+        return Err(Error::InvalidRequest);
+    };
+    // Match `local_conversation::is_confirmed_tab_meta`: reject delegated or ambiguous records.
+    if confirmed_tab_closed(tab_meta).is_none() {
+        return Err(Error::InvalidRequest);
+    }
+    if local_roost::archived(tab_meta) {
+        return Err(Error::InvalidRequest);
+    }
+    let parent_meta = lookup(parent_id)?.ok_or(Error::Stale)?;
+    if !visible(parent_id, &parent_meta) {
+        return Err(Error::Unauthorized);
+    }
+    if non_empty_meta_str(&parent_meta, "parentSessionId").is_some()
+        || local_roost::archived(&parent_meta)
+    {
+        return Err(Error::InvalidRequest);
+    }
+    Ok(parent_id.to_owned())
+}
+
 impl Host {
-    /// Handles `nextBranch` (`fork`, `relations`, `setParent`).
-    /// Proposal and child-session creation fail closed with `Error::Unsupported`.
+    /// Handles `nextBranch` (`fork`, `relations`, `setParent`, `createTab`, `setTabClosed`).
+    /// Proposal and generic child-session creation fail closed with `Error::Unsupported`.
     pub(super) async fn branch(&self, data: Value) -> Result<Value, Error> {
         let req: BranchRequest = serde_json::from_value(data).map_err(|_| Error::InvalidRequest)?;
         self.verify().await?;
@@ -420,6 +560,192 @@ impl Host {
                     "sessionId": session_id.0,
                     "parentConversationId": resolved_parent,
                 })
+            }
+            BranchRequest::CreateTab {
+                parent_session_id,
+                session_id,
+                title,
+            } => {
+                let title = validate_create_tab(&parent_session_id, &session_id, &title)?;
+                let parent_meta = self.session(&parent_session_id)?;
+                let root_sid = precheck_create_tab_parent(
+                    &parent_session_id,
+                    &parent_meta,
+                    |id| self.meta.session(id).map(|(_, m)| m).map_err(port),
+                    |id, m| list::visible(id, m, &self.owner.user.0, &self.owner.machine.0),
+                )?;
+                if let (_, Some(existing)) = self.meta.session(&session_id.0).map_err(port)?
+                    && !list::visible(
+                        &session_id.0,
+                        &existing,
+                        &self.owner.user.0,
+                        &self.owner.machine.0,
+                    )
+                {
+                    return Err(Error::Unauthorized);
+                }
+                let runtime = self
+                    .server
+                    .agent_subsystem
+                    .active_runtime()
+                    .ok_or(Error::Busy)?;
+                let caller = self.caller();
+                let machine = self.owner.machine.clone();
+                let ws = self.owner.ws.clone();
+                let cancel = self.cancel.clone();
+                let root_for_op = root_sid.clone();
+                let parent_for_op = parent_session_id;
+                let tab_for_op = session_id.clone();
+                let created = tokio::select! {
+                    biased;
+                    () = self.cancel.cancelled() => return Err(Error::Closed),
+                    res = tokio::time::timeout(
+                        TAB_OP_DEADLINE,
+                        tokio::task::spawn_blocking(move || {
+                            if cancel.is_cancelled() {
+                                return Err(Error::Closed);
+                            }
+                            runtime
+                                .create_local_tab(
+                                    &caller,
+                                    &machine,
+                                    &ws,
+                                    (&parent_for_op, &root_for_op),
+                                    &tab_for_op,
+                                    &title,
+                                )
+                                .map_err(map_tab_port_error)
+                        }),
+                    ) => res
+                        .map_err(|_| Error::Unconfirmed)?
+                        .map_err(|_| Error::Unconfirmed)??,
+                };
+                // Wait briefly for the Meta projection before returning so follow-up
+                // history/relations reads do not race the commit. Timeout reports
+                // `Unconfirmed` without retrying.
+                let wait_meta = async {
+                    loop {
+                        let (rev, session) = self.meta.session(&session_id.0).map_err(port)?;
+                        if session.is_some() {
+                            return Ok::<_, Error>(());
+                        }
+                        self.meta.changed(rev).await.map_err(port)?;
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    () = self.cancel.cancelled() => return Err(Error::Closed),
+                    res = tokio::time::timeout(TAB_OP_DEADLINE, wait_meta) => {
+                        res.map_err(|_| Error::Unconfirmed)??;
+                    }
+                }
+                let projected = self.session(&session_id)?;
+                let root = self.session(&root_sid)?;
+                let closed = created
+                    .get("isTabClosed")
+                    .and_then(Value::as_bool)
+                    .ok_or(Error::Unconfirmed)?;
+                if local_roost::archived(&root)
+                    || non_empty_meta_str(&root, "parentSessionId").is_some()
+                    || tab_projection_verdict(
+                        &session_id.0,
+                        Some(&projected),
+                        &root_sid.0,
+                        closed,
+                        &self.owner.user.0,
+                        &self.owner.machine.0,
+                    ) != TabProjectionVerdict::Ready
+                    || projected.get("title") != created.get("title")
+                {
+                    return Err(Error::Stale);
+                }
+                created
+            }
+            BranchRequest::SetTabClosed { session_id, closed } => {
+                validate_session_id(&session_id)?;
+                if session_id.0.starts_with("ps1_") {
+                    return Err(Error::Unauthorized);
+                }
+                let tab_meta = self.session(&session_id)?;
+                let expected_parent_id = precheck_tab_set_closed(
+                    &tab_meta,
+                    |id| self.meta.session(id).map(|(_, m)| m).map_err(port),
+                    |id, m| list::visible(id, m, &self.owner.user.0, &self.owner.machine.0),
+                )?;
+                let runtime = self
+                    .server
+                    .agent_subsystem
+                    .active_runtime()
+                    .ok_or(Error::Busy)?;
+                let caller = self.caller();
+                let machine = self.owner.machine.clone();
+                let ws = self.owner.ws.clone();
+                let cancel = self.cancel.clone();
+                let tab_for_op = session_id.clone();
+                let parent_for_op = expected_parent_id.clone();
+                let updated = tokio::select! {
+                    biased;
+                    () = self.cancel.cancelled() => return Err(Error::Closed),
+                    res = tokio::time::timeout(
+                        TAB_OP_DEADLINE,
+                        tokio::task::spawn_blocking(move || {
+                            if cancel.is_cancelled() {
+                                return Err(Error::Closed);
+                            }
+                            runtime
+                                .set_local_tab_closed(
+                                    &caller,
+                                    &machine,
+                                    &ws,
+                                    &tab_for_op,
+                                    &parent_for_op,
+                                    closed,
+                                )
+                                .map_err(map_tab_port_error)
+                        }),
+                    ) => res
+                        .map_err(|_| Error::Unconfirmed)?
+                        .map_err(|_| Error::Unconfirmed)??,
+                };
+                // Wait for the incremental Meta projection to reflect `isTabClosed`
+                // while failing immediately on deletion, owner change, archive,
+                // reparent, or loss of tab shape rather than stalling until timeout.
+                let wait_projected = async {
+                    loop {
+                        let (rev, session) = self.meta.session(&session_id.0).map_err(port)?;
+                        match tab_projection_verdict(
+                            &session_id.0,
+                            session.as_ref(),
+                            &expected_parent_id,
+                            closed,
+                            &self.owner.user.0,
+                            &self.owner.machine.0,
+                        ) {
+                            TabProjectionVerdict::Ready => return Ok::<_, Error>(()),
+                            TabProjectionVerdict::Stale => return Err(Error::Stale),
+                            TabProjectionVerdict::Unauthorized => {
+                                return Err(Error::Unauthorized);
+                            }
+                            TabProjectionVerdict::Wait => {
+                                self.meta.changed(rev).await.map_err(port)?;
+                            }
+                        }
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    () = self.cancel.cancelled() => return Err(Error::Closed),
+                    res = tokio::time::timeout(TAB_OP_DEADLINE, wait_projected) => {
+                        res.map_err(|_| Error::Unconfirmed)??;
+                    }
+                }
+                let root = self.session(&SessionId(expected_parent_id))?;
+                if local_roost::archived(&root)
+                    || non_empty_meta_str(&root, "parentSessionId").is_some()
+                {
+                    return Err(Error::Stale);
+                }
+                updated
             }
             BranchRequest::ProposalInspect { .. }
             | BranchRequest::ProposalDecide { .. }

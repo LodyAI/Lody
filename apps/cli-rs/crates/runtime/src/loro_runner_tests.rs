@@ -709,6 +709,7 @@ struct HandoffAcpState {
     prompt_count: std::sync::atomic::AtomicUsize,
     terminate_entered_tx: Mutex<Option<tokio::sync::watch::Sender<usize>>>,
     terminate_entered_count: std::sync::atomic::AtomicUsize,
+    fail_terminate: std::sync::atomic::AtomicBool,
     terminate_gates: Mutex<std::collections::VecDeque<std::sync::mpsc::Receiver<()>>>,
     sinks: Mutex<std::collections::VecDeque<Arc<dyn AcpEventSink>>>,
 }
@@ -795,6 +796,16 @@ impl AcpSessionPort for HandoffAcpSession {
         }
         if let Some(rx) = gate {
             assert!(rx.recv().is_ok(), "terminate gate released");
+        }
+        if self
+            .state
+            .fail_terminate
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "terminate failed",
+            ));
         }
         self.state
             .events
@@ -3504,4 +3515,257 @@ async fn imported_fenced_queue_item_stays_held_and_new_message_runs_alone() {
         "old fenced queue item must remain untouched after new turn"
     );
     assert_eq!(mq_after_new_turn[0]["userTurnId"], json!("q-fenced"));
+}
+
+async fn wait_for_idle_target(runner: &LoroSessionRunner, ws: &WorkspaceId, sid: &str) {
+    let mut active = runner.slot_for(ws, sid).lock().drain_active_tx.subscribe();
+    tokio::time::timeout(Duration::from_secs(3), active.wait_for(|active| !*active))
+        .await
+        .expect("drain settled")
+        .expect("drain watch");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn targeted_terminate_rejects_stale_instance_turn_and_requester_without_clearing_queue() {
+    use crate::loro_session_runner::StopInstanceOutcome;
+    use std::sync::atomic::Ordering;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().join("data");
+    std::fs::create_dir_all(&data_dir).expect("create data_dir");
+    let mid_a = MachineId("m_a".to_string());
+    let sid = "s_targeted_reject";
+    let (hub, runner, acp_state, mut prompt_rx, _term_rx, _push_sink, mut meta_rx, ws) =
+        setup_handoff_runner(&data_dir, &mid_a, sid);
+
+    let disp1 = runner
+        .offer_rpc_turn(&ws, sid, make_rpc_turn("t1", "turn-1"))
+        .expect("offer t1");
+    assert_eq!(disp1, "accepted");
+    tokio::time::timeout(Duration::from_secs(3), prompt_rx.wait_for(|&c| c >= 1))
+        .await
+        .expect("prompt 1 entered")
+        .expect("prompt watch");
+    // The fake provider owns this sender for the whole warm session. Dropping
+    // it after t1 tells the runner the provider crashed before t2.
+    let provider = acp_state.next_sink();
+    provider.on_acp_event(lody_ports::AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    wait_meta_handled(&hub, &ws, sid, "t1", &mut meta_rx).await;
+    wait_for_idle_target(&runner, &ws, sid).await;
+    let owner = lody_ports::UserId("u_host".to_string());
+    let snap_idle = runner
+        .session_runtime_instance(&ws, sid)
+        .expect("warm instance snapshot");
+    assert_eq!(snap_idle.active_turn_id, None);
+    assert!(!snap_idle.stopping);
+
+    assert_eq!(
+        runner
+            .stop_session_instance(&ws, sid, "loro-warm-999", None, &owner)
+            .await,
+        StopInstanceOutcome::StaleOrMismatch
+    );
+    // Late terminate naming finished turn t1 after session returned to idle must fail closed.
+    assert_eq!(
+        runner
+            .stop_session_instance(&ws, sid, &snap_idle.agent_instance_id, Some("t1"), &owner)
+            .await,
+        StopInstanceOutcome::StaleOrMismatch
+    );
+    assert_eq!(acp_state.terminate_entered_count.load(Ordering::SeqCst), 0);
+
+    // Start t2 on the same warm agent instance.
+    let disp2 = runner
+        .offer_rpc_turn(&ws, sid, make_rpc_turn("t2", "turn-2"))
+        .expect("offer t2");
+    assert_eq!(disp2, "accepted");
+    tokio::time::timeout(Duration::from_secs(3), prompt_rx.wait_for(|&c| c >= 2))
+        .await
+        .expect("prompt 2 entered")
+        .expect("prompt watch");
+
+    let running = runner
+        .session_runtime_instance(&ws, sid)
+        .expect("active target");
+    assert_eq!(running.agent_instance_id, snap_idle.agent_instance_id);
+    assert_eq!(running.active_turn_id.as_deref(), Some("t2"));
+    let bob = lody_ports::UserId("bob".to_string());
+
+    // Old idle snapshot (turn=None), old turn id (t1), and another user (bob) must all fail closed.
+    assert_eq!(
+        runner
+            .stop_session_instance(&ws, sid, &snap_idle.agent_instance_id, None, &owner)
+            .await,
+        StopInstanceOutcome::StaleOrMismatch
+    );
+    assert_eq!(
+        runner
+            .stop_session_instance(&ws, sid, &snap_idle.agent_instance_id, Some("t1"), &owner,)
+            .await,
+        StopInstanceOutcome::StaleOrMismatch
+    );
+    assert_eq!(
+        runner
+            .stop_session_instance(&ws, sid, &snap_idle.agent_instance_id, Some("t2"), &bob,)
+            .await,
+        StopInstanceOutcome::StaleOrMismatch
+    );
+    assert_eq!(acp_state.terminate_entered_count.load(Ordering::SeqCst), 0);
+
+    // Matching instance + turn + requester stops only the target and preserves queued t3.
+    let disp3 = runner
+        .offer_rpc_turn(&ws, sid, make_rpc_turn("t3", "turn-3"))
+        .expect("offer queued t3");
+    assert_eq!(disp3, "accepted");
+    assert_eq!(
+        runner.session_runtime_instance(&ws, sid).as_ref(),
+        Some(&running)
+    );
+    assert_eq!(
+        runner
+            .slot_for(&ws, sid)
+            .lock()
+            .in_flight_human_requester
+            .as_ref(),
+        Some(&owner)
+    );
+    let outcome = runner
+        .stop_session_instance(&ws, sid, &running.agent_instance_id, Some("t2"), &owner)
+        .await;
+    assert!(
+        matches!(outcome, StopInstanceOutcome::Stopped { .. }),
+        "{outcome:?} after {:?}",
+        acp_state.events.lock()
+    );
+    assert_eq!(acp_state.terminate_entered_count.load(Ordering::SeqCst), 1);
+    assert!(
+        runner.has_rpc_pending_turn(&ws.0, sid),
+        "targeted terminate must not discard queued rpc turn t3"
+    );
+    drop(provider);
+    runner.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn targeted_terminate_concurrent_race_stops_once_and_preserves_rescan() {
+    use crate::loro_session_runner::StopInstanceOutcome;
+    use std::sync::atomic::Ordering;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().join("data");
+    std::fs::create_dir_all(&data_dir).expect("create data_dir");
+    let mid_a = MachineId("m_a".to_string());
+    let sid = "s_targeted_race";
+    let (hub, runner, acp_state, mut prompt_rx, mut term_rx, _push_sink, mut meta_rx, ws) =
+        setup_handoff_runner(&data_dir, &mid_a, sid);
+
+    let disp1 = runner
+        .offer_rpc_turn(&ws, sid, make_rpc_turn("t1", "turn-1"))
+        .expect("offer t1");
+    assert_eq!(disp1, "accepted");
+    tokio::time::timeout(Duration::from_secs(3), prompt_rx.wait_for(|&c| c >= 1))
+        .await
+        .expect("prompt 1 entered")
+        .expect("prompt watch");
+    let provider = acp_state.next_sink();
+    provider.on_acp_event(lody_ports::AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    wait_meta_handled(&hub, &ws, sid, "t1", &mut meta_rx).await;
+    wait_for_idle_target(&runner, &ws, sid).await;
+    let old_slot = runner.slot_for(&ws, sid);
+    let owner = lody_ports::UserId("u_host".to_string());
+    let snap = runner
+        .session_runtime_instance(&ws, sid)
+        .expect("warm instance snapshot");
+    let gate_tx = acp_state.arm_terminate_gate();
+
+    let r1 = runner.clone();
+    let owner1 = owner.clone();
+    let ws1 = ws.clone();
+    let inst1 = snap.agent_instance_id.clone();
+    let turn1 = snap.active_turn_id.clone();
+    let first = tokio::spawn(async move {
+        r1.stop_session_instance(&ws1, sid, &inst1, turn1.as_deref(), &owner1)
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), term_rx.wait_for(|&c| c >= 1))
+        .await
+        .expect("first terminate entered")
+        .expect("term watch");
+
+    // Concurrent second targeted terminate on the same instance must return Busy without
+    // entering `acp.terminate()` a second time.
+    assert_eq!(
+        runner
+            .stop_session_instance(
+                &ws,
+                sid,
+                &snap.agent_instance_id,
+                snap.active_turn_id.as_deref(),
+                &owner,
+            )
+            .await,
+        StopInstanceOutcome::Busy
+    );
+    assert_eq!(acp_state.terminate_entered_count.load(Ordering::SeqCst), 1);
+
+    // A new turn offered while the target is terminating must reschedule on a fresh slot.
+    let disp2 = runner
+        .offer_rpc_turn(&ws, sid, make_rpc_turn("t2", "turn-2"))
+        .expect("offer t2 during terminate");
+    assert_eq!(disp2, "accepted");
+    runner.schedule_session_drain(ws.clone(), sid.to_string());
+    assert_eq!(acp_state.launch_count.load(Ordering::SeqCst), 1);
+
+    gate_tx.send(()).expect("release terminate gate");
+    assert_eq!(
+        first.await.expect("first join"),
+        StopInstanceOutcome::Stopped {
+            rescan_requested: true,
+        }
+    );
+    drop(provider);
+    runner.reschedule_if_owned_in_meta(&ws, sid).await;
+
+    tokio::time::timeout(Duration::from_secs(3), prompt_rx.wait_for(|&c| c >= 2))
+        .await
+        .expect("prompt 2 started on fresh slot")
+        .expect("prompt watch");
+    let new_slot = runner.slot_for(&ws, sid);
+    assert!(!Arc::ptr_eq(&new_slot, &old_slot));
+    assert_eq!(acp_state.terminate_entered_count.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *acp_state.events.lock(),
+        vec![
+            "launch#1",
+            "prompt:turn-1",
+            "terminate_enter#1",
+            "terminate_exit#1",
+            "launch#2",
+            "prompt:turn-2",
+        ]
+    );
+    let next = runner
+        .session_runtime_instance(&ws, sid)
+        .expect("new target");
+    assert_ne!(next.agent_instance_id, snap.agent_instance_id);
+    acp_state.fail_terminate.store(true, Ordering::SeqCst);
+    assert_eq!(
+        runner
+            .stop_session_instance(
+                &ws,
+                sid,
+                &next.agent_instance_id,
+                next.active_turn_id.as_deref(),
+                &owner
+            )
+            .await,
+        StopInstanceOutcome::Unconfirmed,
+        "a failed ACP termination must never be reported as stopped"
+    );
+    runner.shutdown().await;
 }

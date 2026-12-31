@@ -232,6 +232,7 @@ pub enum Error {
     Unsupported,
     BudgetTooSmall,
     Busy,
+    CatchingUp,
     Stale,
     Closed,
     Gap,
@@ -290,6 +291,9 @@ pub enum SessionGroup {
     deny_unknown_fields
 )]
 pub enum Query {
+    /// One workspace-wide badge summary (unread / waiting counts), independent
+    /// of list filters, sorting, and pagination.
+    Badge { workspace_id: WorkspaceId },
     /// One session header, independent of the current list filters and page.
     Session {
         workspace_id: WorkspaceId,
@@ -390,6 +394,8 @@ pub struct Watch {
 pub enum RowDetail {
     /// A visible position with no verified body at this revision.
     Unavailable {},
+    /// Aggregate badge counts for authorized top-level sessions in one workspace.
+    Badge { unread: u32, waiting: u32 },
     Session {
         machine_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -406,6 +412,8 @@ pub enum RowDetail {
         is_pinned: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         unread: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failed_user_msg_id: Option<String>,
     },
     Message {
         role: String,
@@ -750,6 +758,9 @@ impl Query {
             return Err(Error::Unsupported);
         }
         let invalid_query = match self {
+            Query::Badge { workspace_id } => {
+                workspace_id.0.trim().is_empty() || window.rows != 1 || window.at != Position::Tail
+            }
             Query::Session {
                 workspace_id,
                 session_id,
@@ -1344,6 +1355,7 @@ mod tests {
                 active_turn_id: None,
                 is_pinned: false,
                 unread: false,
+                failed_user_msg_id: None,
             }
         );
 
@@ -1351,6 +1363,7 @@ mod tests {
         let legacy_json: serde_json::Value = serde_json::from_slice(&encoded_legacy).unwrap();
         assert!(legacy_json.get("isPinned").is_none());
         assert!(legacy_json.get("unread").is_none());
+        assert!(legacy_json.get("failedUserMsgId").is_none());
 
         let flagged = RowDetail::Session {
             machine_id: "m-1".to_string(),
@@ -1363,11 +1376,16 @@ mod tests {
             active_turn_id: None,
             is_pinned: true,
             unread: true,
+            failed_user_msg_id: Some("err-1".to_string()),
         };
         let encoded_flagged = encode(&flagged, MESSAGE_BYTES).unwrap();
         let flagged_json: serde_json::Value = serde_json::from_slice(&encoded_flagged).unwrap();
         assert_eq!(flagged_json.get("isPinned"), Some(&serde_json::json!(true)));
         assert_eq!(flagged_json.get("unread"), Some(&serde_json::json!(true)));
+        assert_eq!(
+            flagged_json.get("failedUserMsgId"),
+            Some(&serde_json::json!("err-1"))
+        );
         assert_eq!(
             decode::<RowDetail>(&encoded_flagged, MESSAGE_BYTES).unwrap(),
             flagged
@@ -1436,6 +1454,9 @@ mod tests {
             Err(Error::InvalidRequest)
         );
         for non_history in [
+            Query::Badge {
+                workspace_id: WorkspaceId("ws-1".to_string()),
+            },
             Query::Session {
                 workspace_id: WorkspaceId("ws-1".to_string()),
                 session_id: SessionId("s-1".to_string()),
@@ -1518,5 +1539,122 @@ mod tests {
             Err(Error::Unsupported)
         );
         assert_eq!(DesktopNextAction::classify("rewrite", 1), Ok(None));
+    }
+
+    #[test]
+    fn badge_query_and_detail_round_trip_and_validate_tail_only() {
+        let caps = submit_caps();
+        let query = Query::Badge {
+            workspace_id: WorkspaceId("ws-1".to_string()),
+        };
+        let encoded_query = encode(&query, MESSAGE_BYTES).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&encoded_query).unwrap(),
+            serde_json::json!({ "kind": "badge", "workspaceId": "ws-1" })
+        );
+        assert_eq!(
+            decode::<Query>(&encoded_query, MESSAGE_BYTES).unwrap(),
+            query
+        );
+
+        let detail = RowDetail::Badge {
+            unread: 3,
+            waiting: 1,
+        };
+        let encoded_detail = encode(&detail, MESSAGE_BYTES).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&encoded_detail).unwrap(),
+            serde_json::json!({ "kind": "badge", "unread": 3, "waiting": 1 })
+        );
+        assert_eq!(
+            decode::<RowDetail>(&encoded_detail, MESSAGE_BYTES).unwrap(),
+            detail
+        );
+
+        for bad in [
+            br#"{"kind":"badge","workspaceId":"ws-1","extra":true}"#.as_slice(),
+            br#"{"kind":"badge","workspace_id":"ws-1"}"#.as_slice(),
+        ] {
+            assert_eq!(
+                decode::<Query>(bad, MESSAGE_BYTES),
+                Err(Error::InvalidRequest)
+            );
+        }
+        for bad in [
+            br#"{"kind":"badge","unread":-1,"waiting":0}"#.as_slice(),
+            br#"{"kind":"badge","unread":"1","waiting":0}"#.as_slice(),
+            br#"{"kind":"badge","unread":1,"waiting":0,"extra":1}"#.as_slice(),
+        ] {
+            assert_eq!(
+                decode::<RowDetail>(bad, MESSAGE_BYTES),
+                Err(Error::InvalidRequest)
+            );
+        }
+
+        let valid_window = Window::tail(1, MESSAGE_BYTES);
+        assert_eq!(
+            PageRequest {
+                query: query.clone(),
+                window: valid_window.clone(),
+            }
+            .validate(caps),
+            Ok(())
+        );
+        assert_eq!(
+            Watch {
+                query: query.clone(),
+                window: valid_window,
+                push: None,
+            }
+            .validate(caps),
+            Ok(())
+        );
+        for bad_window in [
+            Window::tail(2, MESSAGE_BYTES),
+            Window {
+                at: Position::Before("c0".to_string()),
+                rows: 1,
+                bytes: MESSAGE_BYTES,
+            },
+            Window {
+                at: Position::After("c0".to_string()),
+                rows: 1,
+                bytes: MESSAGE_BYTES,
+            },
+            Window {
+                at: Position::Anchor(TurnId("badge".to_string())),
+                rows: 1,
+                bytes: MESSAGE_BYTES,
+            },
+        ] {
+            assert_eq!(
+                PageRequest {
+                    query: query.clone(),
+                    window: bad_window,
+                }
+                .validate(caps),
+                Err(Error::InvalidRequest)
+            );
+        }
+        assert_eq!(
+            PageRequest {
+                query: Query::Badge {
+                    workspace_id: WorkspaceId(" ".to_string()),
+                },
+                window: Window::tail(1, MESSAGE_BYTES),
+            }
+            .validate(caps),
+            Err(Error::InvalidRequest)
+        );
+    }
+
+    #[test]
+    fn catching_up_error_round_trips_as_camel_case() {
+        let encoded = encode(&Error::CatchingUp, MESSAGE_BYTES).unwrap();
+        assert_eq!(encoded, br#""catchingUp""#);
+        assert_eq!(
+            decode::<Error>(&encoded, MESSAGE_BYTES).unwrap(),
+            Error::CatchingUp
+        );
     }
 }

@@ -1,6 +1,6 @@
 import { METHOD_CLIENT_EXECUTE } from '@lody/shared/app-server-wire'
 import { AppServerBridgeClient, BridgePortClosedError } from '../app-server-bridge-client'
-import initialize, { NextClient } from './generated/lody_next_wasm.js'
+import initialize, { NextClient, NextTransport } from './generated/lody_next_wasm.js'
 import moduleUrl from './generated/lody_next_wasm_bg.wasm?url&inline'
 import type { SessionGroup, SessionSort, SessionRowDetail, MessageRowDetail } from './helpers'
 import type { SessionAction, SessionActionResult } from './session-actions'
@@ -31,10 +31,16 @@ import { blocksApi } from './blocks-api'
 import { pendingApi } from './pending-api'
 import { attachmentsApi, type AttachmentDescriptor } from './attachment-api'
 import { sanitizeQuotesForWire, type Quote } from './quotes'
-import type { ConnectionStatus } from './connection-status'
+import type { ConnectionState, ConnectionStatus } from './connection-status'
 import { fetchDiagnosticsSummary } from './diagnostics-api'
 
+export type BadgeRowDetail = {
+  kind: 'badge'
+  unread: number
+  waiting: number
+}
 export type Query =
+  | { kind: 'badge'; workspaceId: string }
   | { kind: 'session'; workspaceId: string; sessionId: string }
   | { kind: 'history'; workspaceId: string; sessionId: string; projection: 'messages' }
   | {
@@ -54,7 +60,7 @@ export type Row = {
   id: string
   body: string
   version: number
-  detail?: SessionRowDetail | MessageRowDetail | { kind: 'unavailable' }
+  detail?: SessionRowDetail | MessageRowDetail | BadgeRowDetail | { kind: 'unavailable' }
 }
 export type Page = {
   items: Row[]
@@ -107,13 +113,99 @@ function asError(reason: unknown): Error {
   return reason instanceof Error ? reason : new Error(String(reason))
 }
 
+export type DisconnectReason = 'lost' | 'revoked' | 'failed'
+export type TransportSnapshot = {
+  generation: number
+  phase: ConnectionState
+  reason: DisconnectReason | null
+}
+export type Transport = Awaited<ReturnType<typeof createTransport>>
+
+/** Thin JS shell over the portable `lody-client-sdk::transport::Transport`. */
+export async function createTransport() {
+  await wasm()
+  let inner: NextTransport | undefined = new NextTransport()
+  const listeners = new Set<(snapshot: TransportSnapshot) => void>()
+  let snapshot: TransportSnapshot = { generation: 0, phase: 'disconnected', reason: null }
+
+  function sync(): TransportSnapshot {
+    if (inner) {
+      snapshot = Object.freeze(JSON.parse(inner.state()) as TransportSnapshot)
+    }
+    return snapshot
+  }
+
+  function emit(): void {
+    const current = sync()
+    for (const listener of listeners) listener(current)
+  }
+
+  sync()
+  return {
+    state: () => snapshot,
+    watch(listener: (state: TransportSnapshot) => void): () => void {
+      if (inner) listeners.add(listener)
+      listener(snapshot)
+      return () => {
+        listeners.delete(listener)
+      }
+    },
+    // Compare before crossing Wasm so JS numbers cannot wrap to a live u32.
+    isCurrent: (generation: number) =>
+      generation === snapshot.generation && (inner?.is_current(generation) ?? false),
+    reconnect(): number | null {
+      if (!inner) return null
+      const next = inner.reconnect()
+      if (next !== undefined && next !== null) {
+        emit()
+        return next
+      }
+      return null
+    },
+    connected(generation: number): boolean {
+      if (!inner || generation !== snapshot.generation) return false
+      const changed = inner.connected(generation)
+      if (changed) emit()
+      return changed
+    },
+    disconnect(generation: number, reason: DisconnectReason): boolean {
+      if (!inner || generation !== snapshot.generation) return false
+      const changed = inner.disconnect(generation, reason)
+      if (changed) emit()
+      return changed
+    },
+    dispose(): void {
+      if (!inner) return
+      const current = snapshot
+      if (current.phase !== 'disconnected') {
+        inner.disconnect(current.generation, 'lost')
+        sync()
+      }
+      inner.free()
+      inner = undefined
+      listeners.clear()
+    }
+  }
+}
+
 export type Client = Awaited<ReturnType<typeof connect>>
 
-export async function connect(onDisconnect: (reason: 'lost' | 'revoked') => void) {
+export async function connect(
+  onDisconnect: (reason: 'lost' | 'revoked') => void,
+  attempt?: {
+    generation: number
+    isCurrent: (generation: number) => boolean
+    disconnect: (generation: number, reason: DisconnectReason) => boolean
+    signal: AbortSignal
+  }
+) {
   const ipc = window.ipc
   const acquire = ipc?.acquireBridgePort
   if (!acquire) throw new Error('Desktop bridge unavailable')
   await wasm()
+  if (attempt?.signal.aborted || (attempt && !attempt.isCurrent(attempt.generation))) {
+    throw new Error('stale')
+  }
   const bridge = new AppServerBridgeClient({ defaultRequestTimeoutMs: 15000 })
   const views = new Map<number, View>()
   let sdk: NextClient | undefined
@@ -123,6 +215,7 @@ export async function connect(onDisconnect: (reason: 'lost' | 'revoked') => void
   function dispose() {
     if (closed) return
     closed = true
+    attempt?.signal.removeEventListener('abort', dispose)
     views.clear()
     const cancel = cancelPendingWait
     cancelPendingWait = undefined
@@ -130,13 +223,17 @@ export async function connect(onDisconnect: (reason: 'lost' | 'revoked') => void
     sdk?.free()
     sdk = undefined
     bridge.close()
+    attempt?.disconnect(attempt.generation, 'lost')
   }
   const revoked = new AbortController()
   function disconnect(reason?: unknown) {
     if (closed) return
-    if (reason === 'revoked') revoked.abort()
+    const normalized: DisconnectReason =
+      reason === 'revoked' ? 'revoked' : reason === 'failed' ? 'failed' : 'lost'
+    if (normalized === 'revoked') revoked.abort()
+    const sealed = attempt ? attempt.disconnect(attempt.generation, normalized) : true
     dispose()
-    if (attached) onDisconnect(reason === 'revoked' ? 'revoked' : 'lost')
+    if (attached && sealed) onDisconnect(normalized === 'revoked' ? 'revoked' : 'lost')
   }
   function waitOrCancel(ms: number): Promise<void> {
     if (closed) return Promise.reject(new BridgePortClosedError('closed'))
@@ -179,10 +276,13 @@ export async function connect(onDisconnect: (reason: 'lost' | 'revoked') => void
   }
   let access: Access
   try {
-    bridge.onFenceUpdated(disconnect)
+    attempt?.signal.addEventListener('abort', dispose, { once: true })
+    // Main only forwards changed account/workspace fences to affected windows.
+    bridge.onFenceUpdated(() => disconnect('revoked'))
     bridge.onError(disconnect)
     bridge.enablePortReissue(ipc.subscribeBridgePortReissue)
     await bridge.connect(acquire, 8000)
+    if (closed) throw new BridgePortClosedError('closed')
     await new Promise<void>((resolve, reject) => {
       let started = false
       let stopReady: (() => void) | undefined
@@ -229,6 +329,7 @@ export async function connect(onDisconnect: (reason: 'lost' | 'revoked') => void
       }
     }
     if (!grant) throw new Error('Workspace not ready')
+    if (attempt && !attempt.isCurrent(attempt.generation)) throw new Error('stale')
     access = grant
     sdk = new NextClient(
       access.scopeId,
@@ -238,6 +339,7 @@ export async function connect(onDisconnect: (reason: 'lost' | 'revoked') => void
     )
     attached = true
   } catch (error) {
+    attempt?.disconnect(attempt.generation, 'failed')
     dispose()
     throw error
   }

@@ -31,8 +31,31 @@ async function closeInteractions(page: Page): Promise<void> {
   await expect.poll(() => more.evaluate((el) => document.activeElement === el)).toBe(true)
 }
 
-async function waitForReadyItemByTitle(panel: Locator, expectedTitle: string): Promise<Locator> {
-  const refresh = panel.getByTestId('next-interactions-refresh')
+async function openInlineInteractions(page: Page): Promise<Locator> {
+  const inline = page.getByTestId('next-inline-interactions')
+  await expect(inline).toBeVisible(pollWait)
+  return inline
+}
+
+async function assertInlineResolved(inline: Locator): Promise<void> {
+  await expect
+    .poll(async () => {
+      if ((await inline.count()) === 0) return 'closed'
+      const tone = await inline
+        .getByTestId('next-inline-interactions-notice')
+        .getAttribute('data-tone', { timeout: 1000 })
+        .catch(() => null)
+      return tone === 'ok' ? 'ok' : null
+    }, wait)
+    .toMatch(/^(ok|closed)$/)
+}
+
+async function waitForReadyItemByTitle(
+  panel: Locator,
+  expectedTitle: string,
+  refreshTestId = 'next-interactions-refresh'
+): Promise<Locator> {
+  const refresh = panel.getByTestId(refreshTestId)
   const matching = panel.getByTestId('next-interaction-item').filter({
     hasText: expectedTitle
   })
@@ -60,9 +83,10 @@ function parseMetaValue(raw: string): string {
 async function expandAndVerifyContext(
   panel: Locator,
   expectedTitle: string,
-  expectedKind: string
+  expectedKind: string,
+  refreshTestId = 'next-interactions-refresh'
 ): Promise<InteractionContext> {
-  const item = await waitForReadyItemByTitle(panel, expectedTitle)
+  const item = await waitForReadyItemByTitle(panel, expectedTitle, refreshTestId)
   const summaryTitle = item.locator('.nxi-summary-title')
   await expect(summaryTitle).toHaveText(expectedTitle, wait)
   await expect(summaryTitle).not.toHaveAttribute('data-missing', 'true')
@@ -79,7 +103,9 @@ async function expandAndVerifyContext(
   }
 
   await expect(item).toBeEnabled(wait)
-  await item.click()
+  if ((await item.getAttribute('aria-expanded')) !== 'true') {
+    await item.click()
+  }
   await expect(item).toHaveAttribute('aria-expanded', 'true', wait)
 
   const context = panel.getByTestId('next-interaction-context')
@@ -146,13 +172,18 @@ async function waitForOutcome(page: Page, expected: string): Promise<void> {
  * same `LARGE_SESSION_ID` conversation (e.g. right after `verifyNextServices(first, fresh)`).
  */
 export async function verifyNextPermission(first: Page, second: Page): Promise<void> {
-  // 1. Allow once on `first`; verify both windows match full context and `second` cannot replay.
+  // 1. Allow once inline on `first`; keep tool panel open on `second` and verify it cannot replay.
   const allowTitle = `Approve synthetic allow ${randomUUID().slice(0, 8)}`
   await sendPrompt(first, `[MARK:${allowTitle}] [SCRIPTED:PERMISSION:${allowTitle}]`)
 
-  const allowFirst = await openInteractions(first)
+  const allowFirst = await openInlineInteractions(first)
   const allowSecond = await openInteractions(second)
-  const allowCtxFirst = await expandAndVerifyContext(allowFirst, allowTitle, 'edit')
+  const allowCtxFirst = await expandAndVerifyContext(
+    allowFirst,
+    allowTitle,
+    'edit',
+    'next-inline-interactions-refresh'
+  )
   const allowCtxSecond = await expandAndVerifyContext(allowSecond, allowTitle, 'edit')
   expect(allowCtxSecond).toEqual(allowCtxFirst)
 
@@ -162,12 +193,7 @@ export async function verifyNextPermission(first: Page, second: Page): Promise<v
   const firstSubmit = allowFirst.getByTestId('next-interaction-submit')
   await expect(firstSubmit).toBeEnabled(wait)
   await firstSubmit.click()
-  await expect(allowFirst.getByTestId('next-interactions-notice')).toHaveAttribute(
-    'data-tone',
-    'ok',
-    wait
-  )
-  await expect(allowFirst.getByTestId('next-interactions-empty')).toBeVisible(wait)
+  await assertInlineResolved(allowFirst)
 
   const secondReject = allowSecond.getByTestId('next-interaction-reject')
   await expect(secondReject).toBeEnabled(wait)
@@ -175,19 +201,24 @@ export async function verifyNextPermission(first: Page, second: Page): Promise<v
   await assertStaleReplayRejected(allowSecond)
 
   await closeInteractions(second)
-  await closeInteractions(first)
+  await expect(allowFirst).toHaveCount(0, wait)
 
   await waitForOutcome(first, 'Permission outcome: allow-once')
   await waitForOutcome(second, 'Permission outcome: allow-once')
 
-  // 2. Decline/cancel on `first`. Match by unique title and turn ID because `scripted-acp`
-  //    reuses `tool-call-1` if its subprocess restarts between turns.
+  // 2. Decline/cancel inline on `first`; confirm `second`'s tool panel cannot replay allow-once.
+  //    Match by unique title and turn ID because `scripted-acp` reuses `tool-call-1` on restart.
   const cancelTitle = `Approve synthetic cancel ${randomUUID().slice(0, 8)}`
   await sendPrompt(first, `[MARK:${cancelTitle}] [SCRIPTED:PERMISSION:${cancelTitle}]`)
 
-  const cancelFirst = await openInteractions(first)
+  const cancelFirst = await openInlineInteractions(first)
   const cancelSecond = await openInteractions(second)
-  const cancelCtxFirst = await expandAndVerifyContext(cancelFirst, cancelTitle, 'edit')
+  const cancelCtxFirst = await expandAndVerifyContext(
+    cancelFirst,
+    cancelTitle,
+    'edit',
+    'next-inline-interactions-refresh'
+  )
   const cancelCtxSecond = await expandAndVerifyContext(cancelSecond, cancelTitle, 'edit')
   expect(cancelCtxSecond).toEqual(cancelCtxFirst)
   expect(cancelCtxFirst.userTurnId).not.toBe(allowCtxFirst.userTurnId)
@@ -195,12 +226,7 @@ export async function verifyNextPermission(first: Page, second: Page): Promise<v
   const firstReject = cancelFirst.getByTestId('next-interaction-reject')
   await expect(firstReject).toBeEnabled(wait)
   await firstReject.click()
-  await expect(cancelFirst.getByTestId('next-interactions-notice')).toHaveAttribute(
-    'data-tone',
-    'ok',
-    wait
-  )
-  await expect(cancelFirst.getByTestId('next-interactions-empty')).toBeVisible(wait)
+  await assertInlineResolved(cancelFirst)
 
   await cancelSecond
     .locator('input[data-testid="next-interaction-option"][value="allow-once"]')
@@ -211,7 +237,7 @@ export async function verifyNextPermission(first: Page, second: Page): Promise<v
   await assertStaleReplayRejected(cancelSecond)
 
   await closeInteractions(second)
-  await closeInteractions(first)
+  await expect(cancelFirst).toHaveCount(0, wait)
 
   await waitForOutcome(first, 'Permission outcome: cancelled')
   await waitForOutcome(second, 'Permission outcome: cancelled')

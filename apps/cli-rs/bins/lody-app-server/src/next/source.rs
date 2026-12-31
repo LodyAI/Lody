@@ -8,6 +8,7 @@ use super::{Host, Owner, list, message, port};
 use lody_app_protocol::next::*;
 use lody_app_service::{Access, Authority, IndexedMessage, LocalHistory, LocalRead, LocalWindow};
 use lody_client::desktop_workspace::{NextMeta, NextRoostPage};
+use lody_ports::{PortError, PortErrorKind};
 use parking_lot::Mutex;
 use std::{
     collections::VecDeque,
@@ -125,10 +126,44 @@ impl ListRegistry {
         let index = Arc::new(ListIndex {
             owner: owner.clone(),
             source: meta.clone(),
-            catalog: Mutex::default(),
+            state: Mutex::default(),
         });
         *entry = Arc::downgrade(&index);
         index
+    }
+}
+
+pub(super) const BADGE_ROW_ID: &str = "badge";
+
+#[derive(Default)]
+struct IndexState {
+    catalog: list::Catalog,
+    badge: Option<(u32, (u32, u32))>,
+}
+
+fn next_badge_revision(prev: Option<(u32, (u32, u32))>, counts: (u32, u32)) -> (u32, (u32, u32)) {
+    match prev {
+        Some((rev, prev_counts)) if prev_counts == counts => (rev, prev_counts),
+        Some((rev, _)) => (rev.wrapping_add(1).max(1), counts),
+        None => (1, counts),
+    }
+}
+
+fn badge_frame(revision: u32, unread: u32, waiting: u32) -> Frame {
+    Frame {
+        revision: u64::from(revision),
+        rows: vec![Row {
+            message: Message {
+                id: TurnId(BADGE_ROW_ID.to_owned()),
+                version: Revision(revision),
+                body: String::new(),
+                detail: Some(RowDetail::Badge { unread, waiting }),
+            },
+            before: None,
+            after: None,
+        }],
+        partial: false,
+        continuation: None,
     }
 }
 
@@ -137,7 +172,26 @@ pub(super) struct ListIndex {
     // Identity only. Use the caller's live handle for every read so closing
     // the first window never cancels the other readers.
     source: NextMeta,
-    catalog: Mutex<list::Catalog>,
+    state: Mutex<IndexState>,
+}
+
+fn log_list_index(
+    catalog: bool,
+    rebuild: bool,
+    visited: usize,
+    changed: usize,
+    examined: usize,
+    rows: usize,
+) {
+    lody_telemetry::tracing::debug!(
+        catalog,
+        rebuild,
+        visited,
+        changed,
+        examined,
+        rows,
+        "Next session list index"
+    );
 }
 
 impl ListIndex {
@@ -187,6 +241,23 @@ impl ListIndex {
         Ok((delta.is_none(), visited, changed))
     }
 
+    /// Reads workspace-wide unread/waiting counts from the same incremental
+    /// Catalog as session lists, keeping revision stable while counts match.
+    fn badge(&self, meta: &NextMeta) -> Result<Frame, Error> {
+        let mut state = self.state.lock();
+        let (rebuild, visited, changed) = self.sync_locked(&mut state.catalog, meta, true)?;
+        if rebuild || visited != 0 {
+            // Record the real rebuild cost here so callers running `badge()` before
+            // the first `page()` do not lose the initial `rebuild = true` telemetry.
+            log_list_index(true, rebuild, visited, changed, 0, state.catalog.len());
+        }
+        let counts = state.catalog.badge();
+        let next = next_badge_revision(state.badge, counts);
+        state.badge = Some(next);
+        let (revision, (unread, waiting)) = next;
+        Ok(badge_frame(revision, unread, waiting))
+    }
+
     /// Reads one bounded, incremental child page without rescanning full Meta
     /// on cursor continuation or invalidation.
     pub(super) fn children_page(
@@ -196,9 +267,13 @@ impl ListIndex {
         after: Option<(u64, &str)>,
         limit: usize,
     ) -> Result<(u64, Vec<list::ChildEntry>, bool), Error> {
-        let mut catalog = self.catalog.lock();
-        self.sync_locked(&mut catalog, meta, after.is_none())?;
-        catalog.children_page(parent_id, after, limit)
+        let mut state = self.state.lock();
+        let (rebuild, visited, changed) =
+            self.sync_locked(&mut state.catalog, meta, after.is_none())?;
+        if rebuild || visited != 0 {
+            log_list_index(true, rebuild, visited, changed, 0, state.catalog.len());
+        }
+        state.catalog.children_page(parent_id, after, limit)
     }
 
     /// Runs on a blocking worker. Serialize only readers of this owner, never
@@ -220,20 +295,14 @@ impl ListIndex {
         else {
             return Err(Error::InvalidRequest);
         };
-        let mut catalog = self.catalog.lock();
+        let mut state = self.state.lock();
         // A cursor seek fails stale immediately when the delta log wraps instead
         // of triggering an O(N) rebuild before rejecting the old anchor.
-        let (rebuild, visited, changed) = self.sync_locked(&mut catalog, meta, seek.is_none())?;
-        let (view, examined) = catalog.select(filter, sort, group)?;
+        let (rebuild, visited, changed) =
+            self.sync_locked(&mut state.catalog, meta, seek.is_none())?;
+        let (view, examined) = state.catalog.select(filter, sort, group)?;
         let revision = view.revision;
-        lody_telemetry::tracing::debug!(
-            rebuild,
-            visited,
-            changed,
-            examined,
-            rows = view.rows.len(),
-            "Next session list index"
-        );
+        log_list_index(false, rebuild, visited, changed, examined, view.rows.len());
         let anchor = match &seek {
             Some((rev, Anchor::List(id))) if *rev == revision => Some(id.as_str()),
             None => None,
@@ -368,6 +437,22 @@ impl Host {
         let reverse = !matches!(window.at, Position::After(_));
         let limit = usize::from(window.rows);
         let frame = match query {
+            Query::Badge { .. } => {
+                if window.at != Position::Tail || window.rows != 1 {
+                    return Err(Error::InvalidRequest);
+                }
+                let meta = self.meta.clone();
+                let cache = self.list_index.lock().clone().ok_or(Error::Closed)?;
+                let cancel = self.cancel.clone();
+                tokio::task::spawn_blocking(move || {
+                    if cancel.is_cancelled() {
+                        return Err(Error::Closed);
+                    }
+                    cache.badge(&meta)
+                })
+                .await
+                .map_err(|_| Error::Busy)??
+            }
             Query::Session { session_id, .. } => {
                 if matches!(window.at, Position::Anchor(_)) {
                     return Err(Error::InvalidRequest);
@@ -422,7 +507,7 @@ impl Host {
                             limit,
                         )
                         .await
-                        .map_err(port)?;
+                        .map_err(|e| history_page_error(boundary.is_some(), e))?;
                     lody_telemetry::tracing::debug!(
                         tail = seek.is_none(),
                         scanned = raw.scanned,
@@ -494,6 +579,14 @@ pub(super) fn anchored_history_frame(
         frame.rows.drain(..idx);
     }
     Ok(frame)
+}
+
+#[cfg(test)]
+pub(super) fn badge_source_for_test(revision: u32, unread: u32, waiting: u32) -> Source {
+    Source {
+        frame: Arc::new(Mutex::new(Some(badge_frame(revision, unread, waiting)))),
+        cursors: Arc::new(Mutex::new(Cursors::default())),
+    }
 }
 
 #[cfg(test)]
@@ -572,6 +665,15 @@ pub(super) fn replay_history_cursor(
     let reply = lody_app_service::read(&tests::Allow, &src, super::CAPS, 0, &req)?;
     reply.result.validate(0, &req.window)?;
     Ok((reply.result.page, boundary))
+}
+
+fn history_page_error(has_boundary: bool, e: PortError) -> Error {
+    if has_boundary && e.kind == PortErrorKind::Unavailable && e.message == "next_roost_catching_up"
+    {
+        Error::CatchingUp
+    } else {
+        port(e)
+    }
 }
 
 fn history_boundary(seek: Option<&(u64, Anchor)>, reverse: bool) -> Result<Option<String>, Error> {
@@ -1027,5 +1129,81 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn badge_revision_is_monotonic_and_suppresses_unchanged_counts() {
+        assert_eq!(next_badge_revision(None, (0, 0)), (1, (0, 0)));
+        // Initial revision is fixed at 1, independent of Meta cut.
+        let initial = next_badge_revision(None, (1, 0));
+        assert_eq!(initial, (1, (1, 0)));
+
+        // Unrelated Meta edits leaving counts unchanged keep the revision stable across views.
+        let unchanged = next_badge_revision(Some(initial), (1, 0));
+        assert_eq!(unchanged, (1, (1, 0)));
+
+        // Count changes bump strictly monotonically and never regress on revert.
+        let bumped = next_badge_revision(Some(unchanged), (2, 0));
+        assert_eq!(bumped, (2, (2, 0)));
+        let reverted = next_badge_revision(Some(bumped), (1, 0));
+        assert_eq!(reverted, (3, (1, 0)));
+        assert_eq!(
+            next_badge_revision(Some((u32::MAX, (0, 0))), (0, 1)),
+            (1, (0, 1))
+        );
+
+        let frame = badge_frame(reverted.0, reverted.1.0, reverted.1.1);
+        assert_eq!(frame.revision, 3);
+        assert!(!frame.partial);
+        assert!(frame.continuation.is_none());
+        assert_eq!(frame.rows.len(), 1);
+        let row = &frame.rows[0];
+        assert_eq!(row.message.id, TurnId(BADGE_ROW_ID.to_owned()));
+        assert_eq!(row.message.version, Revision(3));
+        assert!(row.message.body.is_empty());
+        assert_eq!(
+            row.message.detail,
+            Some(RowDetail::Badge {
+                unread: 1,
+                waiting: 0
+            })
+        );
+        assert!(row.before.is_none());
+        assert!(row.after.is_none());
+    }
+
+    #[test]
+    fn history_page_error_maps_catching_up_only_for_bounded_unavailable() {
+        let catching_up = || PortError::new(PortErrorKind::Unavailable, "next_roost_catching_up");
+        assert_eq!(history_page_error(true, catching_up()), Error::CatchingUp);
+        assert_eq!(history_page_error(false, catching_up()), Error::Busy);
+        assert_eq!(
+            history_page_error(
+                true,
+                PortError::new(PortErrorKind::Unavailable, "next_roost_index_busy"),
+            ),
+            Error::Busy
+        );
+        assert_eq!(
+            history_page_error(
+                true,
+                PortError::new(PortErrorKind::Conflict, "next_roost_catching_up"),
+            ),
+            Error::Busy
+        );
+        assert_eq!(
+            history_page_error(
+                true,
+                PortError::new(PortErrorKind::Forbidden, "next_roost_catching_up"),
+            ),
+            Error::Unauthorized
+        );
+        assert_eq!(
+            history_page_error(
+                true,
+                PortError::new(PortErrorKind::InvalidInput, "next_roost_catching_up"),
+            ),
+            Error::InvalidRequest
+        );
     }
 }

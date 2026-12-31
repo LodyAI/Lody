@@ -1650,6 +1650,24 @@ impl DataPlaneSyncPort for LoroEngineHub {
         crate::session_loro::update_loro_session_meta_fields(self, workspace_id, session_id, fields)
     }
 
+    fn update_loro_session_meta_fields_guarded(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        extra_session_ids: &[String],
+        fields: &BTreeMap<String, Value>,
+        check: &lody_ports::data_plane::SessionMetaGuard<'_, bool>,
+    ) -> PortResult<bool> {
+        crate::session_loro::update_loro_session_meta_fields_guarded(
+            self,
+            workspace_id,
+            session_id,
+            extra_session_ids,
+            fields,
+            check,
+        )
+    }
+
     fn session_doc_writer(
         self: std::sync::Arc<Self>,
         workspace_id: &WorkspaceId,
@@ -2072,6 +2090,32 @@ impl DataPlaneSyncPort for LoroEngineHub {
             let session_room = RoomKey::doc(format!("session-{session_id}"));
             self.ensure_room(workspace_id, &session_room, BTreeMap::new())?;
         }
+        Ok(existing)
+    }
+
+    fn create_loro_session_meta_if_absent_guarded(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        extra_session_ids: &[String],
+        fields: &BTreeMap<String, Value>,
+        check: &lody_ports::data_plane::SessionMetaGuard<'_, ()>,
+    ) -> PortResult<Option<serde_json::Map<String, Value>>> {
+        let existing = crate::session_loro::create_session_meta_if_absent_guarded(
+            self,
+            workspace_id,
+            session_id,
+            extra_session_ids,
+            fields,
+            check,
+        )?;
+        // Existing fields have already passed the caller's guard. A retry
+        // may only need to finish room creation after a committed Meta write.
+        self.ensure_room(
+            workspace_id,
+            &RoomKey::doc(format!("session-{session_id}")),
+            BTreeMap::new(),
+        )?;
         Ok(existing)
     }
 
