@@ -47,7 +47,7 @@ and the isolation of Roost reads alongside authorization, execution, and handove
   `missingHistoryUserMsgIds`, read legacy acknowledgements, and surface `chat_failed`.
 - Retire a terminal stale activation into `settledActivationUserMsgId`; never claim the
   marker or rewrite `latestUserMsgId`, and report settled only if none survives.
-- Never replay late history or infer failure over Inbox decisions. Recovery requires
+- Never replay late history or override Inbox decisions, including Steer. Recovery requires
   resending. Use each ID's last row and stop stalled repairs.
   Honor [Rust completion receipts](README.md#rust-completion-receipts).
 - Use only `hasPendingUserTurnActivation`, never pointer comparisons.

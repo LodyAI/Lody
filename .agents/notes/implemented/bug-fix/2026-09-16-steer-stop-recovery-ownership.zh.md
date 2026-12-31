@@ -42,10 +42,8 @@ mutation 前检查目标 signal，但已经发出的配置调用仍纳入收尾�
 尚未结束时，重复 Stop 也不能中断仍在收尾的 owner。结果写入失败通过 `finally` 释放 application lease。
 
 恢复 map 不回写 `latestUserMsgId`，也不清除其他输入的 missing-history tombstone；所有修改在
-执行服务中串行化。watcher 先投影结果，再选择待执行输入。已应用的 steer provenance 排除普通
-重启调度；失去执行 owner 的 applied-processing 投影变为 canceled。未知结果使用正式声明的
-`delivery_unknown` 历史状态，既不调度，也不能编辑重放。恢复对话框提示可能重复执行后，才允许
-创建新的用户轮次。
+执行服务中串行化。监听器先写回结果，再选择待执行输入。已应用的引导不会再次参与普通调度。
+[Roost 补写](../architecture/2026-12-30-roost-turn-control-isolation.zh.md)按绑定的输入和回复核对已记录的执行结果。执行位释放后，输入可能已禁止重放，但结果仍然未知。只有缺少 Inbox 证据的旧版恢复逻辑才会把失去执行者的已应用引导视为 `handled`。投递结果未知时使用 `delivery_unknown`，既不调度，也不能编辑重放。恢复对话框提示可能重复执行后，才允许创建新的用户轮次。
 
 新 daemon 响应声明恢复所有权。promotion 失败只通过该 owner 重试一次，持续失败则向用户报错。
 旧响应保留原有前端 fallback；这不是对旧版执行状态写入者的任意兼容保证。
@@ -56,18 +54,11 @@ mutation 前检查目标 signal，但已经发出的配置调用仍纳入收尾�
 新输入；仅增加队列时间戳也无法保留究竟是哪条被拒绝输入仍在等待历史。精确 ID 投影同时避免
 这两个问题，而不把 provider 投递决策搬进 dispatch。
 
-本次不增加完整持久 receipt/admission ledger。队列行仍在历史接受时交接；生产者在发出 steer
-之前崩溃，以及进程在记录 provider 结果前退出，都不具备事务性恢复。已记录结果使用既有元数据
-持久化，但不能证明尚未记录的结果。缺少历史的结果投影保留到对应行到达；普通恢复输入沿用有界
-历史等待。没有声称 live provider 的发生频率或普遍的 exactly-once 保证。
+队列行仍在历史接受时交接。生产者在发出引导前崩溃，或进程在记录服务商结果前退出，都可能导致投递结果无法确认。已记录的结果保存在元数据或本地 Inbox 中。待写的结果等对应历史到达后再补写。普通恢复输入缺少历史时仍使用原有的限时等待机制。
 
 ## 验证
 
-确定性 executor 测试覆盖文档加载、prompt block 和配置等待中的 Stop/自然结束、第二条排队
+[执行器测试](../../../../apps/cli/tests/session-execution-service.test.ts)覆盖文档加载、prompt block 和配置等待中的 Stop/自然结束、第二条排队
 steer、主 prompt 结束后的原始请求收尾、晚于被让出 prompt 返回的 handoff 结论（applied 或拒绝）、历史晚到前的 applied/refused/unknown 结果、较新激活
-不被覆盖，以及后续普通消息执行。共享测试通过真正的 HistoryWriter 和 Loro peer import 验证
-终态保护及 unknown 状态。前端测试覆盖终态之后的迟到 ACK 与 unknown 重发确认。原有终止失败
-和内部取消测试继续保留。
-
-当前 checkout 的 CLI 类型检查受已有 DeepSeek 子模块/profile 导出不匹配阻塞；文档检查也已存在
-DSH usage-test 链接缺失。本次不改动这些已有子模块 checkout，未进行 live provider 验证。
+不被覆盖，以及后续普通消息执行。共享测试使用真实的 HistoryWriter 和 Loro peer import 验证
+终态保护及 unknown 状态。前端测试覆盖终态之后的迟到 ACK 与 unknown 重发确认。[Roost 原生测试](../../../../apps/cli/tests/roost-session-backend-contract-queries-part-2.test.ts)使用模拟服务商覆盖输入晚到、执行中断和终态冲突。真实服务商响应取消的行为需要单独验证。

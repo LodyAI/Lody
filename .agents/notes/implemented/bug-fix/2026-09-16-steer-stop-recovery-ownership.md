@@ -49,9 +49,12 @@ main prompt returned. Outcome-write failure releases the application lease in `f
 
 The recovery map never rewrites `latestUserMsgId` or clears another input's missing-history
 tombstone. All map changes serialize in the execution service. The watcher projects results
-before selecting work. Applied provenance is excluded from ordinary restart dispatch;
-an abandoned applied-processing projection becomes canceled. Unknown is stored as the
-declared `delivery_unknown` history status and never selected for dispatch or edit-and-resend.
+before selecting work. Applied steers never return to ordinary dispatch.
+[Roost repair](../architecture/2026-12-30-roost-turn-control-isolation.md) reconciles
+a recorded outcome with the bound input and reply. A released input can be
+ineligible for replay while its outcome is unknown. Only legacy recovery without
+Inbox evidence treats abandoned applied processing as handled. Unknown delivery
+uses `delivery_unknown` and is excluded from dispatch and edit-and-resend.
 Its dialog warns about possible duplicate work before authorizing a new user turn.
 
 New daemon responses identify recovery ownership. A failed promotion is retried once through
@@ -65,24 +68,21 @@ Repointing the latest input can erase a newer producer activation; a queue times
 does not retain which refused input still needs its late history. The exact-id projection
 avoids both without moving provider delivery decisions into dispatch.
 
-A full durable receipt/admission ledger was not added. Queue rows still hand off on history
-acceptance; producer crash before offering a steer and process death before recording a
-provider verdict are not transactionally recovered. A recorded result survives via existing
-metadata persistence, but cannot prove an unrecorded result. Missing result projections remain
-until the matching row arrives; missing ordinary recovery inputs use the existing bounded
-history wait. No live-provider frequency or universal exactly-once guarantee is claimed.
+Queue rows still hand off on history acceptance. A producer crash before offering a
+steer or process death before recording a provider verdict can leave delivery
+unconfirmed. A recorded result survives via metadata or a local Inbox decision.
+Pending projections wait for matching history. Missing ordinary recovery inputs
+use the existing bounded wait.
 
 ## Verification
 
-Deterministic executor tests cover Stop and natural completion during document, prompt-block,
+[Executor tests](../../../../apps/cli/tests/session-execution-service.test.ts)
+cover Stop and natural completion during document, prompt-block,
 and configuration waits, a second queued steer, raw request drain after main prompt completion,
 a handoff verdict (applied or refused) that trails the yielded prompt's answer,
 late applied/refused/unknown results before history, newer activation preservation, and later
 ordinary execution. Shared tests exercise terminal guards and unknown status through real
 HistoryWriter/Loro peer import. Renderer tests cover delayed terminal ACKs and explicit unknown
-resend confirmation. Existing termination-failure and internal-cancellation suites remain.
-
-CLI typechecking is blocked by pre-existing DeepSeek submodule/profile export mismatches in
-this checkout. Documentation checks also already report missing DSH usage-test links. The
-pre-existing submodule checkouts are not modified by this change. Live provider testing is
-not part of this verification.
+resend confirmation. [Native Roost tests](../../../../apps/cli/tests/roost-session-backend-contract-queries-part-2.test.ts)
+exercise late input, interrupted execution and terminal status conflicts with a
+simulated provider. Live provider cancellation requires separate evidence.

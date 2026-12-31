@@ -386,7 +386,7 @@ export class CoordinatorWorkflow {
             const key = getOperationProgressTargetKey(target);
             const handoff = yield* this.followSteerHandoff(
               backend,
-              meta,
+              target.sessionId,
               target.userTurnId,
               output
             );
@@ -419,7 +419,7 @@ export class CoordinatorWorkflow {
     function* (
       this: CoordinatorWorkflow,
       backend: CoordinatorHistory,
-      meta: SessionMeta,
+      sessionId: SessionId,
       inputId: string,
       output: SessionHistoryInput[]
     ): Effect.fn.Return<SteerHandoffOutcome | undefined, unknown> {
@@ -451,11 +451,15 @@ export class CoordinatorWorkflow {
           return { _tag: 'Failed', error: targetFailureError(output, assistant?.id, this.now()) };
         if (!assistant || !isTerminalAssistantEntry(assistant))
           return sealed ? { _tag: 'Running' } : undefined;
-        // Roost can finish a reply before the input verdict is repaired.
-        // Only a positive input verdict permits an irreversible success.
-        if (meta.historyBackend === 'roost' && user?.status !== 'handled')
+        // The executor publishes an applied handoff before sealing its source.
+        // Observe the ledger after each sealed reply, including intermediate hops.
+        const current = yield* this.ports.metadata(sessionId);
+        if (!current || current.meta.historyBackend !== backend.meta.historyBackend)
           return { _tag: 'Running' };
-        const next = findSteerSuccessor(meta, assistant.id);
+        // Roost can finish a reply before the input verdict is repaired.
+        if (current.meta.historyBackend === 'roost' && user?.status !== 'handled')
+          return { _tag: 'Running' };
+        const next = findSteerSuccessor(current.meta, assistant.id);
         if (next === undefined) return { _tag: 'Done', assistant };
         if (hop === MAX_STEER_HANDOFF_HOPS) break;
         sealed = assistant;
@@ -694,7 +698,7 @@ export class CoordinatorWorkflow {
       const targetOutput = yield* backend.readTurnOutput(item.target.userTurnId);
       const handoff = yield* this.followSteerHandoff(
         backend,
-        metaRecord.meta as SessionMeta,
+        item.target.sessionId,
         item.target.userTurnId,
         targetOutput
       );

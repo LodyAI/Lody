@@ -78,6 +78,28 @@ class FakeRoostPort implements RoostHistoryPort {
 }
 
 describe('Roost logical history projection', () => {
+  it('finds a reply preceding its user only when no later linked reply exists', async () => {
+    const early = { ...assistant('primary', { finished: true }), businessId: 'assistant:user-1' };
+    const wrong = {
+      ...assistant('primary', { userTurnId: 'other' }),
+      businessId: 'assistant:user-2',
+    };
+    const rows = [early, wrong, user(), user('user-2')];
+    const reader = createRoostHistoryReader(new FakeRoostPort(rows));
+    expect((await reader.readTurnOutput('user-1')).map((turn) => turn.id)).toEqual([
+      'user-1',
+      'assistant:user-1',
+    ]);
+    expect((await reader.readTurnOutput('user-2')).map((turn) => turn.id)).toEqual(['user-2']);
+    const withLater = createRoostHistoryReader(
+      new FakeRoostPort([...rows, assistant('primary', { finished: true })])
+    );
+    expect((await withLater.readTurnOutput('user-1')).map((turn) => turn.id)).toEqual([
+      'user-1',
+      'assistant-1',
+    ]);
+  });
+
   it('groups successor segments into one logical turn without mutating the primary', () => {
     const segments = [
       user(),

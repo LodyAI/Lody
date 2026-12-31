@@ -65,6 +65,8 @@ import {
   selectAuthoritativeRoostPrimary,
   jsonStringifyRoostSafe,
   stripMutableUserTurnFields,
+  assistantTurnIdCandidates,
+  pickDirectoryScalars,
   selectTurnOutput,
   selectHistoryActionRows,
   selectAgentHistoryRows,
@@ -2158,6 +2160,24 @@ const createNodeServicesForLease = async (
       return result;
     });
 
+  // A delayed input from a peer can sort after its reply. Keep the normal
+  // first-following selection, then check both writers' exact reply IDs in
+  // the same cursor observation. The ID alone never proves the association.
+  const includeEarlierReply = async (source: NodeLodyHistory, output: SessionEntry[]) => {
+    const user = output[0];
+    if (!user || output.some((entry) => entry.role === 'assistant')) return output;
+    for (const id of assistantTurnIdCandidates(user.id)) {
+      const candidate = choosePreferredVisibleEntry(await source.readVisibleByBusinessId(id));
+      if (!candidate || !isAuthoritativeExecutionPrimary(candidate.primary)) continue;
+      const entry = projectVisibleEntryWithoutPermissions(candidate);
+      if (entry.role !== 'assistant' || entry.userTurnId !== user.id) continue;
+      const [reply] = await projectVisibleEntries(source, [candidate]);
+      if (reply) output.splice(1, 0, reply);
+      break;
+    }
+    return output;
+  };
+
   const history: SessionHistoryReader = {
     waitForChanges: async (checkpoint, signal) => {
       if (closing || disposed || signal.aborted) throw new Error('History observer closed');
@@ -2285,12 +2305,13 @@ const createNodeServicesForLease = async (
             )
           ).map((entry) => [entry.id, entry])
         );
-        return selectTurnOutput(
+        const output = selectTurnOutput(
           selected.length,
           userTurnId,
           (position) => index.inspection(selected[position]!).scalars,
           (position) => bodies.get(selected[position]!.entry.id)
         );
+        return includeEarlierReply(source, output);
       }),
     observe(listener): SessionObservation {
       if (disposed) {
@@ -4725,17 +4746,18 @@ const createNodeServicesForLease = async (
       const start = positionById.get(inputId);
       if (start !== undefined && !isEncryptedExecutionSession) {
         // The resident window is a complete suffix ending at this cursor.
-        return selectTurnOutput(
+        const output = selectTurnOutput(
           entries.length - start,
           inputId,
           (i) => directory[start + i]?.scalars,
           (i) => clone(entries[start + i])
-        ) as SessionHistoryInput[];
+        );
+        return includeEarlierReply(source, output);
       }
       const input = choosePreferredVisibleEntry(await source.readVisibleByBusinessId(inputId));
       if (!input) return [];
-      const user = projectVisibleEntryWithoutPermissions(input);
-      if (user.role !== 'user') return [];
+      const user = pickDirectoryScalars(projectVisibleEntryWithoutPermissions(input));
+      if (user?.role !== 'user') return [];
       const selected: VisibleMessageEntry[] = [];
       let after = input.primary.turnId;
       let found = false;
@@ -4759,11 +4781,11 @@ const createNodeServicesForLease = async (
         if ((found && user.status !== 'failed') || !page.hasMore || !page.newestTurnId) break;
         after = page.newestTurnId;
       }
-      return [
-        { ...createRoostDirectoryRow(0, user).scalars, role: 'user', items: [], fileDiff: [] },
+      return includeEarlierReply(source, [
+        { ...user, items: [], fileDiff: [] },
         ...(await projectVisibleEntries(source, selected)),
-      ] as SessionHistoryInput[];
-    });
+      ]);
+    }) as Promise<SessionHistoryInput[]>;
 
   const turnSettlement: RoostSessionBackendServices['turnSettlement'] = remotePeerWrite
     ? undefined
@@ -5250,9 +5272,9 @@ const createNodeServicesForLease = async (
       let result: SessionEditableTailResult | undefined,
         writeAttempted = false;
       try {
-        const querySnapshot = prepareQuerySnapshot();
+        const querySnapshot = prepareMemberSnapshot();
         await withWrites(operationId, async () => {
-          const snapshot = querySnapshot();
+          const snapshot = await querySnapshot();
           const localGoalIds = isEncryptedExecutionSession
             ? new Set(
                 (await filterLocalOwnedDispatchRows(roostHistory, snapshot.rows)).map(

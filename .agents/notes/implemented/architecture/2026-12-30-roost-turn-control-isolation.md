@@ -35,8 +35,11 @@ its own queries and discovery of the next prompt.
 
 A read outside the writer can still prevent Stop if it holds the session
 rewrite lease. Queue promotion reads the projection first and validates the
-draft and its Stop status under the lease. Interrupted encrypted claims use
-primary history pages to find completion evidence while holding that lease.
+draft and its Stop status under the lease. Edit and resend also inspects the
+index before acquiring the lease. Inside it, the editor rechecks the goal,
+latest input and preceding boundary (including agent switches) from primary
+records. The writer validates membership again at commit. Interrupted encrypted
+claims use primary history pages to find completion evidence under the lease.
 
 ## Where Stop takes effect
 
@@ -93,11 +96,21 @@ late, repair settles the other when authorized and retains the decision.
 Dispatch checks for that decision again after reading history. A late input
 cannot be marked missing or failed merely because its execution already ended.
 
+An applied Steer records provider acceptance. Its execution can still fail
+or be canceled. While an Inbox decision awaits repair, only the bound pair
+can establish its outcome. Repair keeps the delivery marker on a late input,
+records the observed verdict and clears the transient status before
+acknowledgment. A released binding without a verdict stays interruptible.
+A superseded binding cannot assign a verdict to its replacement.
+
 The [Operation coordinator](../../../../apps/cli/src/orchestration/coordinator-workflow.ts)
 can read between the two terminal writes. A finished reply alone cannot
 establish success while its input still awaits repair. Progress cards and
-results require a handled Roost input at each completed handoff. Local
-observations use one cursor and remain available during an index rebuild.
+results check the Steer ledger after each terminal reply and require a
+handled Roost input at every completed hop. Clock skew can sort the reply
+before its input. If no following reply matches, readers check the Node and
+Rust reply IDs, role and input link. Local reads check execution ownership
+at the same cursor and remain available during an index rebuild.
 Failure notices have a stable ID for each binding. A lost acknowledgement
 preserves the detailed notice. A missing notice gets a generic explanation,
 keeping provider messages out of control storage. Once the pair and its claim

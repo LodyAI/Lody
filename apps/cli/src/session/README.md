@@ -309,8 +309,10 @@ status change would not wake an idle watcher, while reusing the latest pointer c
 newer send. The shared activation predicate includes these exact-id pending records; ordinary
 claim and missing-history failure acknowledge only that record. The same map retains steer
 status/provenance until the exact history row arrives. Terminal projections clear their
-records; applied processing stays recorded until execution ends. After restart, an abandoned
-applied processing record becomes canceled, never an ordinary replay.
+records. The local Roost owner checks Inbox decisions before inferring an outcome
+for an applied steer. An interrupted input cannot run again. With no recorded
+outcome, Stop can still cancel its released reply. Legacy recovery without
+Inbox evidence treats an abandoned applied steer as handled.
 
 The execution service does not decide that interruption means non-delivery. AgentClient returns
 `applied`, `not-applied`, or `unknown`; only `not-applied` can move a steer back to ordinary
@@ -788,7 +790,10 @@ is asynchronous and bounded. A missed update leaves an older cursor for the
 next reader to detect. Stop and terminal writes use the execution binding.
 When ACP finalization needs additional context, it reads authoritative members.
 This includes the goal snapshot for a pending goal clear. A stalled goal cache
-read cannot hold the finalization queue.
+read cannot hold the finalization queue. Edit and resend can wait for inspection
+before taking the rewrite barrier. Inside it, the service reads the latest user
+and provider boundary through primary pages. The writer revalidates eligibility,
+the boundary and active goals against authoritative membership at commit.
 See [turn control during index failure](../../../../.agents/notes/implemented/architecture/2026-12-30-roost-turn-control-isolation.md).
 
 Positional range reads use the same certified projection's position-to-business-ID

@@ -3292,10 +3292,15 @@ export class SessionExecutionService {
       const backend = await createSessionBackend(sessionDoc, meta);
       const statuses = { ...(await backend.getSteerTurnStatuses()) };
       let changed = false;
-      const hasActiveTurn = this.getExecutionSnapshot(sessionId).hasActiveTurn;
       const ledger = { ...((await backend.getSteerOperationLedger()) ?? {}) };
+      if (!Object.keys(statuses).length && !Object.keys(ledger).length) return;
+      const hasActiveTurn = this.getExecutionSnapshot(sessionId).hasActiveTurn;
+      // Delivery proves that the provider accepted the steer, not how it ended.
+      // Leave released bindings to the generation-checked pair repair, even if
+      // the input arrived since the watcher's last repair attempt.
+      const pending = backend.turnSettlement && this.pendingTurnInputIds(sessionId);
       for (const [operationId, existing] of Object.entries(ledger)) {
-        if (hasActiveTurn) continue;
+        if (hasActiveTurn || pending?.has(existing.userTurnId)) continue;
         if (existing.phase === 'prepared' && existing.delivery === 'not_submitted') {
           const operation: SessionSteerOperationRecord = {
             ...existing,
@@ -3315,6 +3320,16 @@ export class SessionExecutionService {
           continue;
         }
         if (existing.phase === 'submitted' && existing.delivery === 'applied') {
+          // An interrupted or superseded execution also closes admission.
+          // Retire only the transient projection. A later Stop still owns
+          // the interrupted binding, and a replacement owns its own history.
+          if (backend.turnSettlement && this.isInboxInputEnded(sessionId, existing.userTurnId)) {
+            if (statuses[existing.userTurnId] === 'processing') {
+              delete statuses[existing.userTurnId];
+              changed = true;
+            }
+            continue;
+          }
           const operation: SessionSteerOperationRecord = {
             ...existing,
             phase: 'settled',
@@ -3359,6 +3374,7 @@ export class SessionExecutionService {
         }
       }
       for (const [turnId, status] of Object.entries(statuses)) {
+        if (pending?.has(turnId) && this.getActiveUserTurnId(sessionId) !== turnId) continue;
         const turn = await backend.readTurn(turnId);
         if (turn.state !== 'ready' || turn.turn.role !== 'user') continue;
         const operationId = getSteerOperationId(turnId);
@@ -8047,14 +8063,18 @@ export class SessionExecutionService {
     try {
       const { turnSettlement } = await createSessionBackend(doc);
       if (!turnSettlement || this.operationInbox !== inbox) return 'unchanged';
+      const before = await doc.getMetaState();
       let firstFailure: { cause: unknown } | undefined;
       let noticePending = false;
       for (const decision of pending) {
         if (this.operationInbox !== inbox) break;
         let result: TurnHistoryRepairResult | undefined;
         try {
+          const steer = before?.steerOperationLedger?.[getSteerOperationId(decision.inputId)];
+          const applied = steer?.delivery === 'applied' && steer.userTurnId === decision.inputId;
           result = await turnSettlement.repair({
             ...decision,
+            ...(applied ? { deliveredSteer: true } : {}),
             cancellationReason:
               decision.status === 'canceled'
                 ? this.getInboxInputCancellationReason(sessionId, decision.inputId)
@@ -8073,12 +8093,22 @@ export class SessionExecutionService {
               changed = true;
             }
           }
-          if (
-            input === 'pending' ||
-            input === 'missing-input' ||
-            (typeof result === 'object' && !result.replyPresent)
-          )
-            continue;
+          if (input === 'pending' || input === 'missing-input') continue;
+          // Retire stale projections before acknowledging a superseded binding.
+          // Only a verified input can publish a verdict, including a retained one.
+          if (applied && this.operationInbox === inbox) {
+            const settled =
+              status && (steer.phase !== 'settled' || steer.status !== status)
+                ? { ...steer, phase: 'settled' as const, status, updatedAt: Date.now() }
+                : undefined;
+            if (settled || before?.steerTurnStatuses?.[decision.inputId]) {
+              await this.updateSteerTurnStatus(sessionId, decision.inputId, undefined, {
+                sessionDoc: doc,
+                operation: settled,
+              });
+            }
+          }
+          if (typeof result === 'object' && !result.replyPresent) continue;
           if (
             input === 'settled' &&
             (decision.status === 'failed' || decision.status === 'delivery_unknown')

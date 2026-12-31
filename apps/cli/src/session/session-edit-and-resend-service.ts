@@ -28,7 +28,6 @@ import {
   type McpServerId,
   type SessionEditAndResendResponse,
   type SessionEditAndResendSpec,
-  type SessionHistoryInput,
   type SessionId,
   type SessionLegacyMetaFields,
   type SessionMeta,
@@ -47,7 +46,11 @@ import { formatErrorMessage } from '@/utils/format-error';
 import type { SessionExecutionService } from './session-execution-service';
 import type { ISession, SessionManager } from './session-manager';
 import type { SessionUserResolver } from './session-user-resolver';
-import { createSessionBackend, type SessionHistoryReadPort } from './session-backend';
+import {
+  createSessionBackend,
+  readRecentTurnDirectory,
+  type SessionHistoryReadPort,
+} from './session-backend';
 
 function isSameSessionProviderBinding(
   a: Pick<SessionMeta, 'machineId' | 'agentConfigId' | 'cliType' | 'agentType' | 'acpSessionId'>,
@@ -60,12 +63,33 @@ function isSameSessionProviderBinding(
   );
 }
 
-const readEditableHistory = async (
-  backend: Pick<SessionHistoryReadPort, 'history' | 'readHistoryQuery'>
-) =>
-  typeof backend.readHistoryQuery === 'function'
-    ? await backend.readHistoryQuery()
-    : await readSessionHistoryMetadata(backend.history);
+/** Under the rewrite barrier, read Roost membership directly. The shared planner
+ * needs the latest user and the preceding boundary, including switch notices. */
+async function readEditableHistory(
+  backend: SessionHistoryReadPort
+): Promise<readonly EditableTailTurn[]> {
+  if (backend.kind !== 'roost')
+    return typeof backend.readHistoryQuery === 'function'
+      ? backend.readHistoryQuery()
+      : readSessionHistoryMetadata(backend.history);
+
+  const tail: EditableTailTurn[] = [];
+  for await (const row of readRecentTurnDirectory(backend.history)) {
+    const turn = row.scalars;
+    if (!turn) return [];
+    if (!tail.length) {
+      if (turn.role === 'user') tail.push({ ...turn, inputConfig: row.inputConfig });
+    } else if (turn.role === 'system') {
+      const notice = await backend.readTurn(turn.id);
+      if (notice.state !== 'ready') return [];
+      tail.push(notice.turn);
+    } else {
+      tail.push(turn);
+      if (turn.role === 'assistant' || turn.role === 'user') break;
+    }
+  }
+  return tail.reverse();
+}
 
 export type SessionEditAndResendInput = Omit<SessionEditAndResendSpec, 'inputConfig'> & {
   inputConfig: SessionTurnInputConfig;
@@ -335,7 +359,8 @@ export class SessionEditAndResendService {
           );
         }
         const freshLegacyMeta = freshMeta as SessionMeta & SessionLegacyMetaFields;
-        const freshGoal = (await backend.readLatestGoal()) ?? freshLegacyMeta.latestGoal;
+        const freshGoal =
+          (await backend.readLatestGoal({ forWrite: true })) ?? freshLegacyMeta.latestGoal;
         const freshExecution = this.deps.executionService.getExecutionSnapshot(spec.sessionId);
         if (isSessionGoalActive(freshGoal)) {
           await discardPrepared();
@@ -405,13 +430,16 @@ export class SessionEditAndResendService {
             'The session changed before the replacement could be committed.'
           );
         };
-        let original: SessionHistoryInput | undefined;
+        let original: SessionTurn | undefined;
         try {
-          [original] = await backend.readHistorySelection((rows) => {
-            for (let index = rows.length - 1; index >= 0; index--)
-              if (rows[index]?.role === 'user') return [index];
-            return [];
-          });
+          if (backend.kind === 'roost') original = await backend.readLatestTurn('user');
+          else {
+            [original] = await backend.readHistorySelection((rows) => {
+              for (let index = rows.length - 1; index >= 0; index--)
+                if (rows[index]?.role === 'user') return [index];
+              return [];
+            });
+          }
         } catch (error) {
           if (!(error instanceof Error) || !('code' in error) || error.code !== 'superseded')
             throw error;
@@ -618,7 +646,7 @@ export class SessionEditAndResendService {
 
   private buildReplacementInputConfig(
     meta: SessionMeta,
-    original: SessionHistoryInput,
+    original: SessionTurn,
     replacement: SessionTurnInputConfig,
     preparedSessionId: ACPSessionId
   ): SessionTurnInputConfig {

@@ -113,6 +113,7 @@ export {
   readLatestUserId,
   readSessionHistory,
   readSessionHistoryMetadata,
+  assistantTurnIdCandidates,
   selectTurnOutput,
 } from './read';
 export {

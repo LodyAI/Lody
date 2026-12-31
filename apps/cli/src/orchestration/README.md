@@ -122,15 +122,20 @@ For local Roost turns, `inbox_turn_history` binds the execution to each input,
 assistant and history generation. Submission and the first terminal decision are
 durable. Stop decides cancellation in the pause transaction. A later Stop still
 pauses pending work but preserves a decided result. Ambiguous transport failure
-stays `delivery_unknown`. Acknowledgement retires the decision once both records
-and any failure notice have settled.
+stays `delivery_unknown`. Acknowledgement waits for both records, any failure
+notice and the applied Steer projection. A superseded binding retires its
+projection without applying the old verdict to replacement history.
 
 Operation results and progress follow the same Steer handoffs. A finished
 Roost reply can precede a failed or uncertain input write. Success therefore
 requires a handled input and a terminal reply. The local coordinator reads
-both at one history cursor. It uses the resident suffix or pages forward
-from the input, including later notices for a failed input. Progress updates
-use authoritative members to include legacy duplicate cards during index repair.
+both at one history cursor. It prefers the first linked reply following the
+input. When a peer's input sorts after its reply, it checks the Node and Rust
+reply IDs and verifies the input link and execution authority. The host records
+an applied Steer before sealing its source, so the coordinator checks the
+ledger after each terminal reply, including intermediate replies. Progress
+updates use authoritative members to include legacy duplicate cards during
+index repair.
 
 `inbox_turn_control` retains the Node release target even if the diagnostic
 receipt fails. A different release inserted by Rust or an older owner clears

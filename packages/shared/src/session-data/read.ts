@@ -111,6 +111,11 @@ export function readSessionHistory(reader: { readAll(): readonly unknown[] }): S
     }));
 }
 
+/** Stable reply identities emitted by the Node and Rust execution owners. */
+export function assistantTurnIdCandidates(inputId: string): readonly string[] {
+  return [`assistant:${inputId}`, `assistant-${inputId}`];
+}
+
 /** Adapter-side selection for a consistent output observation. `scalars` never
  * reads items; only the selected assistant (and failure notices) needs a body. */
 export function selectTurnOutput(
@@ -119,8 +124,17 @@ export function selectTurnOutput(
   scalars: (index: number) => import('./domain').SessionDirectoryScalars | undefined,
   body: (index: number) => SessionEntry | undefined
 ): SessionEntry[] {
+  // Across writers a reply can sort before its input. Keep the existing
+  // first-following choice when both are present and load only the winner.
+  let earlier: number | undefined;
   for (let i = 0; i < count; i++) {
     const user = scalars(i);
+    if (
+      user?.role === 'assistant' &&
+      user.userTurnId === userTurnId &&
+      assistantTurnIdCandidates(userTurnId).includes(user.id)
+    )
+      earlier ??= i;
     if (user?.id !== userTurnId || user.role !== 'user') continue;
     const selected: SessionEntry[] = [{ ...user, role: 'user', items: [], fileDiff: [] }];
     let assistantFound = false;
@@ -134,6 +148,10 @@ export function selectTurnOutput(
         if (assistant) assistantFound = true;
       }
       if (assistantFound && user.status !== 'failed') break;
+    }
+    if (!assistantFound && earlier !== undefined) {
+      const reply = body(earlier);
+      if (reply) selected.splice(1, 0, reply);
     }
     return selected;
   }

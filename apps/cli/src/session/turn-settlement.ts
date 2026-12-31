@@ -18,6 +18,7 @@ export function isTerminalInputStatus(
 
 export type InputSettlement = Pick<InboxTurnDecision, 'generation' | 'inputId' | 'status'> & {
   cancellationReason?: 'user_stop' | 'machine_update';
+  deliveredSteer?: boolean;
 };
 export type TurnSettlement = InputSettlement & Pick<InboxTurnDecision, 'assistantId' | 'endedAt'>;
 
@@ -53,6 +54,7 @@ export function planInputSettlement(
       kind: 'user-status',
       turnId: input.id,
       status: decision.status,
+      ...(decision.deliveredSteer ? { deliveredSteer: true } : {}),
       ...(decision.status === 'canceled'
         ? { cancellationReason: decision.cancellationReason }
         : {}),

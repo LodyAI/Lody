@@ -521,6 +521,114 @@ describe('Roost target settlement', () => {
   registerRoostNativeBackendSuite();
 
   it.each([
+    ['during-read', 'failed', 'failed'],
+    ['second-hop', 'canceled', 'cancelled'],
+    ['reply-first', 'failed', 'failed'],
+    ['reply-first', 'handled', 'succeeded'],
+  ] as const)('follows the last applied steer (%s) through %s', async (order, verdict, result) => {
+    const { backend, doc, close } = await nativeFixture();
+    const requester = await nativeFixture();
+    const h = await makeHarness({ roost: { target: doc, requester: requester.doc }, busy: true });
+    const store = new LodyOperationStore(h.storePath, () => TEST_NOW_MS);
+    const operation = () => store.get(h.requesterSessionId, 'review-round-1');
+    const progress = () =>
+      requester.backend.readTurn(`operation-progress:${h.requesterSessionId}:review-round-1`);
+    const handoff = (from: string, to: string) => {
+      const meta = h.metas.get(h.targetSessionId);
+      if (!meta) throw new Error('Missing target');
+      const id = `steer:${to}`;
+      h.metas.set(h.targetSessionId, {
+        ...meta,
+        steerOperationLedger: {
+          ...meta.steerOperationLedger,
+          [id]: {
+            operationId: id,
+            userTurnId: to,
+            expectedTurnId: `assistant:${from}`,
+            cancellationPolicy: 'promote',
+            phase: 'submitted',
+            delivery: 'applied',
+            status: 'processing',
+            updatedAt: TEST_NOW_MS,
+          },
+        },
+      });
+    };
+    const reply = (userTurnId: string, finished: boolean) =>
+      backend.appendHistoryTurn({
+        ...nativeAssistant(`assistant:${userTurnId}`),
+        userTurnId,
+        finished,
+      });
+    const setStatus = (turnId: string, status: 'handled' | 'failed' | 'canceled') =>
+      backend.applyHistoryAction({ kind: 'user-status', turnId, status });
+    try {
+      const current = order === 'second-hop' ? 'middle' : 'turn-1';
+      if (current === 'middle') {
+        await backend.appendHistoryTurn({ ...nativeUser('turn-1'), status: 'handled' });
+        await reply('turn-1', true);
+        handoff('turn-1', current);
+      }
+      await backend.appendHistoryTurn({ ...nativeUser(current), status: 'processing' });
+      await reply(current, false);
+      const advance = async () => {
+        handoff(current, 'next');
+        await backend.applyHistoryAction({
+          kind: 'finish-assistant',
+          turnId: `assistant:${current}`,
+          endedAt: 37,
+        });
+        await setStatus(current, 'handled');
+        if (order === 'reply-first') await reply('next', true);
+        await backend.appendHistoryTurn({ ...nativeUser('next'), status: 'processing' });
+        if (order !== 'reply-first') await reply('next', true);
+      };
+      if (order === 'reply-first') {
+        await advance();
+      } else {
+        const settlement = backend.turnSettlement;
+        if (!settlement) throw new Error('Missing turn settlement');
+        const read = settlement.readOutput.bind(settlement);
+        let advanced = false;
+        vi.spyOn(settlement, 'readOutput').mockImplementation(async (id) => {
+          if (id === current && !advanced) {
+            advanced = true;
+            await advance();
+          }
+          return read(id);
+        });
+      }
+      vi.spyOn(RoostDispatchIndex.prototype, 'checkpoint').mockRejectedValue(new Error('Offline'));
+      h.coordinator.start();
+      await h.coordinator.idle();
+      expect(operation()).toMatchObject({ state: 'active', items: [{ status: 'active' }] });
+      expect(await progress()).toMatchObject({
+        turn: { items: [{ items: [{ status: 'running' }] }] },
+      });
+      await setStatus('next', verdict);
+      await h.coordinator.wake('successor verdict');
+      await h.coordinator.idle();
+      expect(operation()).toMatchObject({
+        state: 'finished',
+        items: [
+          {
+            status: result,
+            ...(result === 'succeeded' ? { assistantTurnId: 'assistant:next' } : {}),
+          },
+        ],
+      });
+      expect(await progress()).toMatchObject({
+        turn: { items: [{ items: [{ status: result }] }] },
+      });
+    } finally {
+      await h.coordinator.stop();
+      store.close();
+      await requester.close();
+      await close();
+    }
+  });
+
+  it.each([
     ['failed', 'failed', false],
     ['delivery_unknown', 'failed', false],
     ['handled', 'succeeded', false],

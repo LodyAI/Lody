@@ -17,8 +17,8 @@
   non-paged readers scan directory scalars. Display reads project child runs to a bounded latest-step preview; only an opened run
   reads its transcript via `readSubagentRun`. Authoritative `readTurn`/`readAll` stay complete. Status queries use
   the directory; explicit export/replay uses one consistent `readAll` observation.
-  `readTurnOutput` reads the selected assistant and relevant failure notices in
-  one observation instead of serializing the transcript on every token.
+  `readTurnOutput` reads only the linked reply and relevant failure notices in
+  one observation. Verify the input link even for known reply IDs.
 - Display projection caches hold weak values and bounded container metadata. Invalidate
   affected items for local/import/checkout edits and bypass cached values after pending
   writes; list/parent edits invalidate membership. Authoritative reads stay detached.
