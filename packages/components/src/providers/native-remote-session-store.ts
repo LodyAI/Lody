@@ -21,11 +21,19 @@ import { sessionDocSchema } from '@lody/shared/session-doc-schemas';
 import type { SessionDocState, SessionDocStore } from '@/atoms/runtime';
 import { createConversationViewFromReader } from '@/lib/conversation-view/create-conversation-view-from-reader';
 import type { CreateConversationViewFromReaderOptions } from '@/lib/conversation-view/create-conversation-view-from-reader';
+import { getCanonicalWorkspaceTransportProvider } from './canonical-app-server-registry';
+import {
+  createCanonicalNextHistoryReader,
+  type CanonicalHistoryTransport,
+} from './canonical-next-history-reader';
 import {
   createRendererNativeRoostPort,
   createRendererRemoteSessionPort,
   type RendererNativeRoostPort,
 } from './native-workspace-meta';
+
+/** 32 MiB soft hydration cap within the 128 MB renderer budget. */
+const CANONICAL_MAX_HYDRATED_BYTES = 32 * 1024 * 1024;
 
 /** Every root but `history`: small, read whole, refreshed when a path below changes. */
 let controlRoots: readonly string[] | undefined;
@@ -145,10 +153,17 @@ export async function createNativeRemoteSessionStore(options: {
   readonly isLocalTarget?: () => boolean;
   readonly controlPort?: RemoteSessionDocPort;
   readonly roostPort?: RendererNativeRoostPort;
+  readonly canonicalHistoryTransport?: CanonicalHistoryTransport;
   readonly view?: Omit<CreateConversationViewFromReaderOptions, 'sessionId'>;
 }): Promise<SessionDocStore> {
   const { sessionId, roomId, workspaceId } = options;
   const historyBackend: SessionHistoryBackendKind = options.historyBackend ?? 'loro';
+  const canonicalHistoryTransport =
+    options.canonicalHistoryTransport ??
+    (historyBackend === 'roost'
+      ? (getCanonicalWorkspaceTransportProvider()?.createHistoryTransport(workspaceId, sessionId) ??
+        undefined)
+      : undefined);
   const port = shareObservation(
     options.controlPort ?? createRendererRemoteSessionPort(workspaceId, roomId)
   );
@@ -179,7 +194,38 @@ export async function createNativeRemoteSessionStore(options: {
   let getHistorySync: (() => RoostHistorySyncState | undefined) | undefined;
   let subscribeHistorySync: ((listener: () => void) => () => void) | undefined;
 
-  if (historyBackend === 'roost') {
+  if (canonicalHistoryTransport) {
+    const canonicalReader = createCanonicalNextHistoryReader({
+      workspaceId,
+      sessionId,
+      transport: canonicalHistoryTransport,
+    });
+    reader = canonicalReader;
+    getHistorySync = () => canonicalReader.getHistorySync();
+    subscribeHistorySync = (listener) => canonicalReader.subscribeHistorySync(listener);
+    disposeHistoryTransport = () => {
+      canonicalReader.dispose();
+    };
+    sessionData = {
+      sessionId,
+      history: canonicalReader,
+      commands: {
+        applyHistoryAction: unsupported('applyHistoryAction'),
+        appendTurn: unsupported('appendTurn'),
+        replaceTurn: unsupported('replaceTurn'),
+        respondPermission: unsupported('respondPermission'),
+        replaceEditableTail: async () => ({
+          status: 'rejected',
+          reason: { code: 'unsupported' },
+        }),
+        applyHistoryImport: unsupported('applyHistoryImport'),
+      },
+      snapshots: {
+        capture: unsupported('capture'),
+        copyFrom: unsupported('copyFrom'),
+      },
+    };
+  } else if (historyBackend === 'roost') {
     const roost = options.roostPort ?? createRendererNativeRoostPort(workspaceId, sessionId);
     const changeListeners = new Set<SessionDataChangeListener>();
     const activeObserveCleanups = new Set<() => void>();
@@ -750,7 +796,11 @@ export async function createNativeRemoteSessionStore(options: {
     };
   }
 
-  const history = createConversationViewFromReader(reader, { sessionId, ...options.view });
+  const history = createConversationViewFromReader(reader, {
+    sessionId,
+    ...(canonicalHistoryTransport ? { maxHydratedBytes: CANONICAL_MAX_HYDRATED_BYTES } : {}),
+    ...options.view,
+  });
   const openedAt = Date.now();
   let leaseCount = 0;
   let observing = true;

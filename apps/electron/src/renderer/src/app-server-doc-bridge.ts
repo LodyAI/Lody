@@ -1,7 +1,15 @@
 import { formatE2eeDeviceLabel } from '@lody/shared/e2ee-device-notes'
 import { METHOD_CLIENT_EXECUTE } from '@lody/shared/app-server-wire'
 import { base64ToBytes, bytesToBase64 } from '@lody/shared/local-loro-data-plane'
+import type { CanonicalWorkspaceTransportProvider } from '@lody/components/providers/canonical-app-server-registry'
+import type { CanonicalHistoryTransport } from '@lody/components/providers/canonical-next-history-reader'
 import { AppServerBridgeClient, type BridgeNotificationEvent } from './app-server-bridge-client'
+import {
+  createCanonicalWorkspaceClient,
+  type CanonicalBridgeLike,
+  type CanonicalWasmModuleLike,
+  type CanonicalWorkspaceClient
+} from './app-server-canonical-client'
 import { createAppServerTerminalAndFilesBridge } from './app-server-terminal-files'
 import { createAppServerWorkspace, WORKSPACE_CHANNEL_PREFIX } from './app-server-workspace'
 
@@ -683,6 +691,171 @@ function translateE2eePushNotification(event: BridgeNotificationEvent): {
   return null
 }
 
+export interface CanonicalWorkspaceClientRegistry {
+  getClient(workspaceId: string): Promise<CanonicalWorkspaceClient>
+  createHistoryTransport(workspaceId: string, sessionId: string): CanonicalHistoryTransport
+  forgetWorkspace(workspaceId: string): void
+  dispose(): void
+  readonly provider: CanonicalWorkspaceTransportProvider
+}
+
+function assertCanonicalWorkspaceMatch(
+  requestedWorkspaceId: string,
+  boundWorkspaceId: string
+): void {
+  if (requestedWorkspaceId !== boundWorkspaceId) {
+    throw new Error(
+      `canonical_workspace_scope_mismatch:${requestedWorkspaceId}:${boundWorkspaceId}`
+    )
+  }
+}
+
+/**
+ * Maintains one lazily attached `CanonicalWorkspaceClient` per `workspaceId` so
+ * sessions within a workspace share a single canonical scope and teardown stays
+ * isolated per workspace.
+ */
+export function createCanonicalWorkspaceClientRegistry(options: {
+  readonly client: CanonicalBridgeLike
+  readonly wasm: CanonicalWasmModuleLike
+}): CanonicalWorkspaceClientRegistry {
+  interface WorkspaceEntry {
+    readonly client: CanonicalWorkspaceClient
+    ready: Promise<CanonicalWorkspaceClient>
+    attached: boolean
+    disposed: boolean
+  }
+
+  const entries = new Map<string, WorkspaceEntry>()
+  let disposed = false
+
+  const getClient = (workspaceId: string): Promise<CanonicalWorkspaceClient> => {
+    if (disposed) {
+      return Promise.reject(new Error('canonical_workspace_registry_disposed'))
+    }
+    const existing = entries.get(workspaceId)
+    if (existing) {
+      if (
+        !existing.disposed &&
+        !existing.client.isRevoked() &&
+        !existing.client.isDetached() &&
+        (!existing.attached || existing.client.isAttached())
+      ) {
+        return existing.ready
+      }
+      entries.delete(workspaceId)
+      if (!existing.disposed) {
+        existing.disposed = true
+        void existing.client.detach().catch(() => {})
+      }
+    }
+
+    const canonicalClient = createCanonicalWorkspaceClient({
+      bridge: options.client,
+      wasm: options.wasm,
+      workspaceId
+    })
+    const entry: WorkspaceEntry = {
+      client: canonicalClient,
+      ready: Promise.resolve(canonicalClient),
+      attached: false,
+      disposed: false
+    }
+    entry.ready = canonicalClient.attach().then(
+      () => {
+        if (
+          disposed ||
+          entry.disposed ||
+          canonicalClient.isRevoked() ||
+          canonicalClient.isDetached()
+        ) {
+          if (entries.get(workspaceId) === entry) {
+            entries.delete(workspaceId)
+          }
+          if (!canonicalClient.isDetached()) {
+            void canonicalClient.detach().catch(() => {})
+          }
+          throw new Error('canonical_workspace_client_closed')
+        }
+        entry.attached = true
+        return canonicalClient
+      },
+      (error: unknown) => {
+        if (entries.get(workspaceId) === entry) {
+          entries.delete(workspaceId)
+        }
+        throw error
+      }
+    )
+    entries.set(workspaceId, entry)
+    return entry.ready
+  }
+
+  const forgetWorkspace = (workspaceId: string): void => {
+    const entry = entries.get(workspaceId)
+    if (!entry) return
+    entries.delete(workspaceId)
+    entry.disposed = true
+    void entry.client.detach().catch(() => {})
+  }
+
+  const dispose = (): void => {
+    if (disposed) return
+    disposed = true
+    const active = [...entries.values()]
+    entries.clear()
+    for (const entry of active) {
+      entry.disposed = true
+      void entry.client.detach().catch(() => {})
+    }
+  }
+
+  const createHistoryTransport = (
+    workspaceId: string,
+    sessionId: string
+  ): CanonicalHistoryTransport => ({
+    async watchHistory(params, onEvent) {
+      assertCanonicalWorkspaceMatch(params.workspaceId, workspaceId)
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.createHistoryTransport(sessionId).watchHistory(params, onEvent)
+    },
+    async readHistoryPage(params) {
+      assertCanonicalWorkspaceMatch(params.workspaceId, workspaceId)
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.createHistoryTransport(sessionId).readHistoryPage(params)
+    },
+    async readRange(params) {
+      assertCanonicalWorkspaceMatch(params.workspaceId, workspaceId)
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.createHistoryTransport(sessionId).readRange(params)
+    },
+    async readTurnOrder(params) {
+      assertCanonicalWorkspaceMatch(params.workspaceId, workspaceId)
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.createHistoryTransport(sessionId).readTurnOrder(params)
+    },
+    async readSessionFacts(params) {
+      assertCanonicalWorkspaceMatch(params.workspaceId, workspaceId)
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.createHistoryTransport(sessionId).readSessionFacts(params)
+    }
+  })
+
+  const provider: CanonicalWorkspaceTransportProvider = {
+    createHistoryTransport: (workspaceId, sessionId) =>
+      disposed ? null : createHistoryTransport(workspaceId, sessionId),
+    disposeWorkspace: (workspaceId) => forgetWorkspace(workspaceId)
+  }
+
+  return {
+    getClient,
+    createHistoryTransport,
+    forgetWorkspace,
+    dispose,
+    provider
+  }
+}
+
 /**
  * What the page reaches through `window.ipc` in Rust mode: workspace data and encryption go
  * straight to `lody-app-server`; what only the desktop shell can do stays on Electron Main.
@@ -690,7 +863,19 @@ function translateE2eePushNotification(event: BridgeNotificationEvent): {
 export function createAppServerIpcRouter(options: {
   readonly client: AppServerBridgeClient
   readonly fallbackIpc: RendererIpcFallback
+  readonly canonicalWasm?: CanonicalWasmModuleLike
+  readonly enableCanonicalHistory?: boolean
+  readonly canonicalRegistry?: CanonicalWorkspaceClientRegistry | null
 }): RendererIpcFallback {
+  const canonicalRegistry =
+    options.canonicalRegistry !== undefined
+      ? options.canonicalRegistry
+      : options.canonicalWasm && options.enableCanonicalHistory !== false
+        ? createCanonicalWorkspaceClientRegistry({
+            client: options.client,
+            wasm: options.canonicalWasm
+          })
+        : null
   /** Active E2EE reader leases per workspace, keyed by `readerOwner`, to reopen on reconnect. */
   const openedE2ee = new Map<string, Map<string, Record<string, unknown>>>()
   const e2eeAccessLostListeners = new Set<(payload: unknown) => void>()
@@ -789,11 +974,16 @@ export function createAppServerIpcRouter(options: {
     whenConnected: workspace.whenConnected
   })
 
+  const forgetWorkspace = (workspaceId: string): void => {
+    workspace.forgetWorkspace(workspaceId)
+    canonicalRegistry?.forgetWorkspace(workspaceId)
+  }
+
   const routeContext: E2eeRouteContext = {
     execute: executeE2ee,
     fallbackIpc: options.fallbackIpc,
     openedE2ee,
-    forgetWorkspace: (workspaceId) => workspace.forgetWorkspace(workspaceId),
+    forgetWorkspace,
     emitRecoveryProgress: (payload) => {
       for (const listener of [...e2eeRecoveryProgressListeners]) {
         listener(payload)
@@ -835,10 +1025,10 @@ export function createAppServerIpcRouter(options: {
           }
           if (leases.size === 0) {
             openedE2ee.delete(workspaceId)
-            workspace.forgetWorkspace(workspaceId)
+            forgetWorkspace(workspaceId)
           }
         } else {
-          workspace.forgetWorkspace(workspaceId)
+          forgetWorkspace(workspaceId)
         }
       }
       await workspace.whenConnected()
@@ -884,7 +1074,13 @@ export function createAppServerIpcRouter(options: {
 export interface RendererAppServerSession {
   readonly client: AppServerBridgeClient
   readonly router: RendererIpcFallback
+  readonly canonicalProvider: CanonicalWorkspaceTransportProvider | null
   dispose(): void
+}
+
+export interface InitRendererAppServerBridgeOptions {
+  readonly canonicalWasm?: CanonicalWasmModuleLike
+  readonly enableCanonicalHistory?: boolean
 }
 
 let activeRendererBridge: RendererAppServerSession | null = null
@@ -901,7 +1097,8 @@ export function getRendererAppServerBridge(): RendererAppServerSession | null {
 export async function initRendererAppServerBridge(
   ipc: RendererIpcFallback | undefined = typeof window !== 'undefined'
     ? (window.ipc as RendererIpcFallback | undefined)
-    : undefined
+    : undefined,
+  options?: InitRendererAppServerBridgeOptions
 ): Promise<RendererAppServerSession | null> {
   if (activeRendererBridge) return activeRendererBridge
   if (!ipc || typeof ipc.acquireBridgePort !== 'function') return null
@@ -927,15 +1124,26 @@ export async function initRendererAppServerBridge(
   void connect()
   const stopReissue = client.enablePortReissue(ipc.subscribeBridgePortReissue)
 
+  const canonicalRegistry =
+    options?.canonicalWasm && options.enableCanonicalHistory !== false
+      ? createCanonicalWorkspaceClientRegistry({
+          client,
+          wasm: options.canonicalWasm
+        })
+      : null
+
   const router = createAppServerIpcRouter({
     client,
-    fallbackIpc: ipc
+    fallbackIpc: ipc,
+    canonicalRegistry
   })
 
   const session: RendererAppServerSession = {
     client,
     router,
+    canonicalProvider: canonicalRegistry?.provider ?? null,
     dispose: () => {
+      canonicalRegistry?.dispose()
       stopReissue()
       if (activeRendererBridge === session) {
         activeRendererBridge = null

@@ -16,6 +16,13 @@ import {
   type SessionTurn,
 } from '@lody/shared/session-data';
 import { createNativeRemoteSessionStore } from './native-remote-session-store';
+import { setCanonicalWorkspaceTransportProvider } from './canonical-app-server-registry';
+import type {
+  CanonicalHistoryTransport,
+  NextHistoryPage,
+  NextHistoryWatchEvent,
+  NextMessageRow,
+} from './canonical-next-history-reader';
 import {
   createRendererNativeFlockDocs,
   createRendererNativeReplicaDocs,
@@ -1989,6 +1996,356 @@ describe('createNativeRemoteSessionStore (roost cursor-addressed bounds)', () =>
       expect(readSnapshotSpy).not.toHaveBeenCalled();
     } finally {
       store.dispose();
+    }
+  });
+});
+
+function createFakeCanonicalHistoryTransport(options?: {
+  readonly rows?: NextMessageRow[];
+  readonly anchorRows?: Record<string, NextMessageRow[]>;
+  readonly blocksById?: Record<string, unknown[]>;
+}) {
+  const rows = [...(options?.rows ?? [])];
+  const blocksById = options?.blocksById ?? {};
+  const anchorRows = options?.anchorRows ?? {};
+  const watchCalls: Array<{ workspaceId: string; sessionId: string }> = [];
+  const readPageCalls: Array<{ at: unknown; rows: number }> = [];
+  const readRangeCalls: Array<{ id: string; field: unknown }> = [];
+  const readFactsCalls: Array<{ workspaceId: string; sessionId: string }> = [];
+  let closeCalls = 0;
+  let activeListener: ((event: NextHistoryWatchEvent) => void) | null = null;
+
+  const makePage = (items: NextMessageRow[], revision = 1): NextHistoryPage => ({
+    revision,
+    items,
+    info: {
+      before: null,
+      after: null,
+      consistency: 'live',
+      coverage: 'complete',
+      sync: 'local',
+    },
+  });
+
+  const transport: CanonicalHistoryTransport = {
+    watchHistory: async (params, onEvent) => {
+      watchCalls.push({ workspaceId: params.workspaceId, sessionId: params.sessionId });
+      activeListener = onEvent;
+      queueMicrotask(() => {
+        if (activeListener === onEvent) {
+          onEvent({ kind: 'snapshot', page: makePage(rows) });
+        }
+      });
+      return {
+        close: () => {
+          closeCalls += 1;
+          if (activeListener === onEvent) activeListener = null;
+        },
+      };
+    },
+    readHistoryPage: async (params) => {
+      readPageCalls.push({ at: params.at, rows: params.rows });
+      if (typeof params.at === 'object' && params.at !== null && 'anchor' in params.at) {
+        const id = params.at.anchor;
+        const custom = anchorRows[id];
+        if (custom) return makePage(custom);
+        const found = rows.filter((row) => row.id === id);
+        return makePage(found);
+      }
+      if (typeof params.at === 'object' && params.at !== null && 'before' in params.at) {
+        return makePage([]);
+      }
+      if (typeof params.at === 'object' && params.at !== null && 'after' in params.at) {
+        return makePage([]);
+      }
+      return makePage(rows.slice(-params.rows));
+    },
+    readRange: async (params) => {
+      readRangeCalls.push({ id: params.id, field: params.field });
+      const blocks = blocksById[params.id] ?? [];
+      return {
+        scopeId: 1,
+        id: params.id,
+        version: params.version,
+        start: params.start,
+        data: JSON.stringify(blocks),
+        next: null,
+      };
+    },
+    readTurnOrder: async ({ left, right }) => {
+      const a = rows.findIndex((row) => row.id === left);
+      const b = rows.findIndex((row) => row.id === right);
+      if (a < 0 || b < 0) return 'unknown';
+      return a < b ? 'before' : a > b ? 'after' : 'equal';
+    },
+    readSessionFacts: async (params) => {
+      readFactsCalls.push({ workspaceId: params.workspaceId, sessionId: params.sessionId });
+      return {
+        sessionId: params.sessionId,
+        turnCount: rows.length,
+        lastTurnId: rows.at(-1)?.id ?? null,
+        lastUserTurnId: 'u-1',
+        activeTurnId: null,
+        latestGoal: {
+          type: 'goal',
+          threadId: 'g-1',
+          objective: 'Ship phase 3B wire',
+          status: 'active',
+        },
+        latestProposedPlan: null,
+        pendingPermissionIds: ['perm-1'],
+        scheduledTaskRefs: [],
+        editedFileCount: 2,
+        sync: 'local',
+        coverage: 'complete',
+      };
+    },
+  };
+
+  return {
+    transport,
+    watchCalls,
+    readPageCalls,
+    readRangeCalls,
+    readFactsCalls,
+    getCloseCalls: () => closeCalls,
+    emitInvalidated: (reason = 'session_revoked') => {
+      activeListener?.({ kind: 'invalidated', scopeId: 1, reason });
+    },
+  };
+}
+
+describe('createNativeRemoteSessionStore (canonical history transport)', () => {
+  afterEach(() => {
+    setCanonicalWorkspaceTransportProvider(null);
+  });
+
+  it('drives ConversationView strictly through CanonicalHistoryTransport with 0 roost calls, preserves tool-only turns, supports jumpToAnchor and readSessionFacts, and enforces scope/invalidated cleanup', async () => {
+    const userRow: NextMessageRow = {
+      id: 'u-1',
+      version: 1,
+      body: 'Run checks',
+      detail: {
+        kind: 'turn',
+        role: 'user',
+        timestampMs: Date.parse('2026-12-09T00:00:00.000Z'),
+        itemCount: 1,
+        planCount: 0,
+        toolCallCount: 0,
+        thoughtCount: 0,
+        fileDiffCount: 0,
+        fileDiffAdd: 0,
+        fileDiffDel: 0,
+      },
+    };
+    const toolOnlyRow: NextMessageRow = {
+      id: 'a-tool-1',
+      version: 1,
+      body: '',
+      detail: {
+        kind: 'turn',
+        role: 'assistant',
+        userTurnId: 'u-1',
+        timestampMs: Date.parse('2026-12-09T00:00:01.000Z'),
+        itemCount: 0,
+        planCount: 0,
+        toolCallCount: 1,
+        thoughtCount: 0,
+        fileDiffCount: 0,
+        fileDiffAdd: 0,
+        fileDiffDel: 0,
+      },
+    };
+    const anchoredRow: NextMessageRow = {
+      id: 'u-anchor-9',
+      version: 1,
+      body: 'Older anchor turn',
+      detail: {
+        kind: 'turn',
+        role: 'user',
+        timestampMs: Date.parse('2026-12-08T12:00:00.000Z'),
+        itemCount: 1,
+        planCount: 0,
+        toolCallCount: 0,
+        thoughtCount: 0,
+        fileDiffCount: 0,
+        fileDiffAdd: 0,
+        fileDiffDel: 0,
+      },
+    };
+
+    const canonical = createFakeCanonicalHistoryTransport({
+      rows: [userRow, toolOnlyRow],
+      anchorRows: { 'u-anchor-9': [anchoredRow] },
+      blocksById: {
+        'u-1': [{ type: 'text', text: 'Run checks' }],
+        'a-tool-1': [{ type: 'tool_call', id: 'tc-1', title: 'bash', status: 'completed' }],
+        'u-anchor-9': [{ type: 'text', text: 'Older anchor turn' }],
+      },
+    });
+
+    const roost = createFakeRoostPort([]);
+    const roostSpies = {
+      observe: vi.spyOn(roost.port, 'observe'),
+      readPage: vi.spyOn(roost.port, 'readPage'),
+      readSnapshot: vi.spyOn(roost.port, 'readSnapshot'),
+      readTurns: vi.spyOn(roost.port, 'readTurns'),
+      readMetadata: vi.spyOn(roost.port, 'readMetadata'),
+      count: vi.spyOn(roost.port, 'count'),
+      syncState: vi.spyOn(roost.port, 'syncState'),
+    };
+
+    const store = await createNativeRemoteSessionStore({
+      sessionId: 'sess-canon-1' as SessionId,
+      roomId: 'session-sess-canon-1',
+      workspaceId: 'ws-canon',
+      historyBackend: 'roost',
+      controlPort: createFakeControlPort(),
+      roostPort: roost.port,
+      canonicalHistoryTransport: canonical.transport,
+    });
+    try {
+      await store.history.ready;
+      expect(canonical.watchCalls).toEqual([
+        { workspaceId: 'ws-canon', sessionId: 'sess-canon-1' },
+      ]);
+      expect(store.getHistorySync?.()).toEqual({ source: 'machine', phase: 'ready' });
+      expect(store.history.turnCount).toBe(2);
+      expect(store.history.index(1)?.id).toBe('a-tool-1');
+      expect(store.history.index(1)?.itemCount).toBe(1);
+
+      // Hydrate tool-only turn through canonical readRange.
+      const toolRead = await store.sessionData.history.readTurn('a-tool-1');
+      expect(toolRead.state).toBe('ready');
+      if (toolRead.state === 'ready') {
+        expect(toolRead.turn.items).toEqual([
+          { type: 'tool_call', id: 'tc-1', title: 'bash', status: 'completed' },
+        ]);
+      }
+
+      // jumpToAnchor routes through canonical readHistoryPage({ at: { anchor } }).
+      expect(store.history.jumpToAnchor).toBeDefined();
+      const jumped = await store.history.jumpToAnchor!('u-anchor-9');
+      expect(jumped).toBe(true);
+      expect(
+        canonical.readPageCalls.some(
+          (call) =>
+            typeof call.at === 'object' &&
+            call.at !== null &&
+            (call.at as { anchor?: string }).anchor === 'u-anchor-9'
+        )
+      ).toBe(true);
+
+      // readSessionFacts routes through canonical transport.
+      expect(store.history.readSessionFacts).toBeDefined();
+      const facts = await store.history.readSessionFacts!();
+      expect(facts).toMatchObject({
+        latestGoal: {
+          type: 'goal',
+          threadId: 'g-1',
+          objective: 'Ship phase 3B wire',
+          status: 'active',
+        },
+        pendingPermissionIds: ['perm-1'],
+        editedFileCount: 2,
+      });
+      expect(canonical.readFactsCalls).toEqual([
+        { workspaceId: 'ws-canon', sessionId: 'sess-canon-1' },
+      ]);
+
+      // Zero legacy roost.* calls anywhere on the canonical path.
+      for (const spy of Object.values(roostSpies)) {
+        expect(spy).not.toHaveBeenCalled();
+      }
+
+      // scope/invalidated closes the watch handle and blocks subsequent reads.
+      canonical.emitInvalidated('revoked_test');
+      expect(canonical.getCloseCalls()).toBe(1);
+      await expect(store.sessionData.history.readTurn('u-1')).rejects.toThrow(
+        'next_scope_invalidated:revoked_test'
+      );
+      await expect(store.history.readSessionFacts!()).rejects.toThrow(
+        'next_scope_invalidated:revoked_test'
+      );
+    } finally {
+      store.dispose();
+    }
+  });
+
+  it('activates canonical reader automatically when registered via setCanonicalWorkspaceTransportProvider and reverts when cleared', async () => {
+    const row: NextMessageRow = {
+      id: 'u-reg-1',
+      version: 1,
+      body: 'via registry',
+      detail: {
+        kind: 'turn',
+        role: 'user',
+        timestampMs: Date.parse('2026-12-09T01:00:00.000Z'),
+        itemCount: 1,
+        planCount: 0,
+        toolCallCount: 0,
+        thoughtCount: 0,
+        fileDiffCount: 0,
+        fileDiffAdd: 0,
+        fileDiffDel: 0,
+      },
+    };
+    const canonical = createFakeCanonicalHistoryTransport({ rows: [row] });
+    const createCalls: Array<{ workspaceId: string; sessionId: string }> = [];
+    setCanonicalWorkspaceTransportProvider({
+      createHistoryTransport(workspaceId, sessionId) {
+        createCalls.push({ workspaceId, sessionId });
+        return canonical.transport;
+      },
+    });
+
+    const roost = createFakeRoostPort([
+      {
+        id: 'legacy-u-1',
+        role: 'user',
+        timestamp: '2026-12-09T00:00:00.000Z',
+        items: [{ type: 'text', text: 'legacy' }],
+      } as SessionEntry,
+    ]);
+    const roostObserveSpy = vi.spyOn(roost.port, 'observe');
+    const roostReadPageSpy = vi.spyOn(roost.port, 'readPage');
+    const roostReadSnapshotSpy = vi.spyOn(roost.port, 'readSnapshot');
+
+    const canonicalStore = await createNativeRemoteSessionStore({
+      sessionId: 'sess-reg-1' as SessionId,
+      roomId: 'session-sess-reg-1',
+      workspaceId: 'ws-reg',
+      historyBackend: 'roost',
+      controlPort: createFakeControlPort(),
+      roostPort: roost.port,
+    });
+    try {
+      await canonicalStore.history.ready;
+      expect(createCalls).toEqual([{ workspaceId: 'ws-reg', sessionId: 'sess-reg-1' }]);
+      expect(canonicalStore.history.index(0)?.id).toBe('u-reg-1');
+      expect(roostObserveSpy).not.toHaveBeenCalled();
+      expect(roostReadPageSpy).not.toHaveBeenCalled();
+      expect(roostReadSnapshotSpy).not.toHaveBeenCalled();
+    } finally {
+      canonicalStore.dispose();
+    }
+
+    setCanonicalWorkspaceTransportProvider(null);
+    const legacyStore = await createNativeRemoteSessionStore({
+      sessionId: 'sess-legacy-1' as SessionId,
+      roomId: 'session-sess-legacy-1',
+      workspaceId: 'ws-reg',
+      historyBackend: 'roost',
+      controlPort: createFakeControlPort(),
+      roostPort: roost.port,
+    });
+    try {
+      await legacyStore.history.ready;
+      expect(legacyStore.history.index(0)?.id).toBe('legacy-u-1');
+      expect(roostObserveSpy).toHaveBeenCalledOnce();
+      expect(roostReadPageSpy).toHaveBeenCalledOnce();
+    } finally {
+      legacyStore.dispose();
     }
   });
 });

@@ -2,11 +2,17 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
-import { METHOD_CLIENT_EXECUTE } from '@lody/shared/app-server-wire'
+import {
+  METHOD_CLIENT_EXECUTE,
+  METHOD_VIEW_READ,
+  METHOD_WORKSPACE_ATTACH,
+  METHOD_WORKSPACE_DETACH
+} from '@lody/shared/app-server-wire'
 import { AppServerBridgeClient } from './app-server-bridge-client.ts'
 import {
   E2EE_BRIDGE_ALLOWED_METHODS,
   createAppServerIpcRouter,
+  createCanonicalWorkspaceClientRegistry,
   initRendererAppServerBridge
 } from './app-server-doc-bridge.ts'
 
@@ -1294,5 +1300,411 @@ void test('PR1 round-2 P1-2: close while disconnected skips reopen and close dur
   port2.postMessage({ type: 'ready', connectionEpoch: 4, accountEpoch: 1, workspaceEpoch: 1 })
   await new Promise((r) => setTimeout(r, 20))
   assert.deepEqual(events, [])
+  client.close('test_done')
+})
+
+function createMockCanonicalWasmModule() {
+  let nextId = 1
+  let freedCount = 0
+  const createdScopes = []
+  return {
+    getFreedCount: () => freedCount,
+    createdScopes,
+    createClient(scopeId) {
+      createdScopes.push(scopeId)
+      const pending = new Map()
+      let closed = false
+      const allocId = () => {
+        const id = nextId
+        nextId += 1
+        return id
+      }
+      return {
+        watch(json) {
+          const id = allocId()
+          pending.set(id, 'watch')
+          return JSON.stringify({ id, method: 'view/watch', params: JSON.parse(json) })
+        },
+        read(json) {
+          const id = allocId()
+          pending.set(id, 'read')
+          return JSON.stringify({ id, method: METHOD_VIEW_READ, params: JSON.parse(json) })
+        },
+        submit(json) {
+          const id = allocId()
+          pending.set(id, 'submit')
+          return JSON.stringify({ id, method: 'input/submit', params: JSON.parse(json) })
+        },
+        lookup(json) {
+          const id = allocId()
+          pending.set(id, 'lookup')
+          return JSON.stringify({ id, method: METHOD_VIEW_READ, params: JSON.parse(json) })
+        },
+        stop(json) {
+          const id = allocId()
+          pending.set(id, 'stop')
+          return JSON.stringify({ id, method: 'turn/stop', params: JSON.parse(json) })
+        },
+        finish(id, json) {
+          pending.delete(id)
+          return JSON.stringify(JSON.parse(json).result)
+        },
+        receive(json) {
+          const reply = JSON.parse(json)
+          pending.delete(reply.id)
+          if (reply.result?.scopeId !== scopeId) throw 'unauthorized'
+          return JSON.stringify(reply.result.page)
+        },
+        notice() {
+          return JSON.stringify({})
+        },
+        close() {},
+        fail(id) {
+          pending.delete(id)
+        },
+        free() {
+          if (!closed) {
+            closed = true
+            freedCount += 1
+          }
+        }
+      }
+    }
+  }
+}
+
+void test('createCanonicalWorkspaceClientRegistry lazily attaches per workspace, shares clients across sessions, detaches cleanly, and isolates scopes', async () => {
+  const client = new AppServerBridgeClient()
+  const { port1, port2 } = createMockRendererPortPair()
+  client.attachPort(port1)
+  announceReady(port2)
+
+  const attachCalls = []
+  const detachCalls = []
+  const readCalls = []
+  const scopeByWorkspace = new Map()
+  let nextScopeId = 10
+
+  port2.on('message', ({ data }) => {
+    if (!data || data.type !== 'rpc-request') return
+    if (data.method === METHOD_WORKSPACE_ATTACH) {
+      const { workspaceId } = data.params
+      attachCalls.push(workspaceId)
+      const scopeId = nextScopeId
+      nextScopeId += 1
+      scopeByWorkspace.set(workspaceId, scopeId)
+      port2.postMessage({
+        type: 'rpc-response',
+        id: data.id,
+        result: {
+          scopeId,
+          workspaceId,
+          machineId: 'machine-1',
+          userId: 'user-1',
+          capabilities: {
+            history: true,
+            inputSubmit: true,
+            inputReceipt: true,
+            turnStop: true
+          }
+        }
+      })
+      return
+    }
+    if (data.method === METHOD_WORKSPACE_DETACH) {
+      detachCalls.push(data.params.scopeId)
+      port2.postMessage({ type: 'rpc-response', id: data.id, result: { detached: true } })
+      return
+    }
+    if (data.method === METHOD_VIEW_READ) {
+      const { query } = data.params
+      readCalls.push(query)
+      const scopeId = scopeByWorkspace.get(query.workspaceId)
+      port2.postMessage({
+        type: 'rpc-response',
+        id: data.id,
+        result: {
+          scopeId,
+          page: {
+            revision: 1,
+            items: [
+              {
+                id: `row-${query.workspaceId}-${query.sessionId}`,
+                version: 1,
+                body: 'ok',
+                detail: { kind: 'unavailable' }
+              }
+            ],
+            before: null,
+            after: null,
+            consistency: 'live',
+            coverage: 'complete',
+            sync: 'local'
+          }
+        }
+      })
+    }
+  })
+
+  const wasm = createMockCanonicalWasmModule()
+  const registry = createCanonicalWorkspaceClientRegistry({ client, wasm })
+
+  const ws1Sess1 = registry.createHistoryTransport('ws-1', 'sess-1')
+  const ws1Sess2 = registry.createHistoryTransport('ws-1', 'sess-2')
+  const ws2Sess1 = registry.createHistoryTransport('ws-2', 'sess-1')
+
+  // No eager attach before the first history call.
+  assert.deepEqual(attachCalls, [])
+
+  // Concurrent reads from two sessions in ws-1 share a single workspace/attach.
+  const [p1, p2] = await Promise.all([
+    ws1Sess1.readHistoryPage({
+      workspaceId: 'ws-1',
+      sessionId: 'sess-1',
+      projection: 'turns',
+      at: 'tail',
+      rows: 20,
+      bytes: 65_536
+    }),
+    ws1Sess2.readHistoryPage({
+      workspaceId: 'ws-1',
+      sessionId: 'sess-2',
+      projection: 'turns',
+      at: 'tail',
+      rows: 20,
+      bytes: 65_536
+    })
+  ])
+  assert.equal(p1.items[0].id, 'row-ws-1-sess-1')
+  assert.equal(p2.items[0].id, 'row-ws-1-sess-2')
+  assert.deepEqual(attachCalls, ['ws-1'])
+
+  // Cross-workspace calls on a bound transport are rejected without touching ws-2.
+  await assert.rejects(
+    () =>
+      ws1Sess1.readHistoryPage({
+        workspaceId: 'ws-2',
+        sessionId: 'sess-1',
+        projection: 'turns',
+        at: 'tail',
+        rows: 20,
+        bytes: 65_536
+      }),
+    /canonical_workspace_scope_mismatch:ws-2:ws-1/
+  )
+  assert.deepEqual(attachCalls, ['ws-1'])
+
+  // Separate workspace attaches its own isolated client and scopeId.
+  const p3 = await ws2Sess1.readHistoryPage({
+    workspaceId: 'ws-2',
+    sessionId: 'sess-1',
+    projection: 'turns',
+    at: 'tail',
+    rows: 20,
+    bytes: 65_536
+  })
+  assert.equal(p3.items[0].id, 'row-ws-2-sess-1')
+  assert.deepEqual(attachCalls, ['ws-1', 'ws-2'])
+  assert.deepEqual(wasm.createdScopes, [10, 11])
+
+  // forgetWorkspace('ws-1') detaches only scopeId 10 and leaves ws-2 attached.
+  registry.forgetWorkspace('ws-1')
+  await flushMicrotasks(8)
+  assert.deepEqual(detachCalls, [10])
+  assert.equal(wasm.getFreedCount(), 1)
+
+  const ws2Client = await registry.getClient('ws-2')
+  assert.equal(ws2Client.isAttached(), true)
+
+  // Re-reading ws-1 after forget attaches a fresh scope.
+  await ws1Sess1.readHistoryPage({
+    workspaceId: 'ws-1',
+    sessionId: 'sess-1',
+    projection: 'turns',
+    at: 'tail',
+    rows: 20,
+    bytes: 65_536
+  })
+  assert.deepEqual(attachCalls, ['ws-1', 'ws-2', 'ws-1'])
+
+  // dispose() detaches all remaining workspaces and closes the provider.
+  registry.dispose()
+  await flushMicrotasks(8)
+  assert.deepEqual(detachCalls, [10, 11, 12])
+  assert.equal(wasm.getFreedCount(), 3)
+  assert.equal(registry.provider.createHistoryTransport('ws-1', 'sess-1'), null)
+  await assert.rejects(() => registry.getClient('ws-1'), /canonical_workspace_registry_disposed/)
+  assert.equal(readCalls.length, 4)
+
+  client.close('test_done')
+})
+
+void test('initRendererAppServerBridge exposes canonicalProvider only when canonicalWasm is supplied and detaches on dispose', async () => {
+  const { port1, port2 } = createMockRendererPortPair()
+  const detachCalls = []
+  port2.on('message', ({ data }) => {
+    if (!data || data.type !== 'rpc-request') return
+    if (data.method === METHOD_WORKSPACE_ATTACH) {
+      port2.postMessage({
+        type: 'rpc-response',
+        id: data.id,
+        result: {
+          scopeId: 77,
+          workspaceId: data.params.workspaceId,
+          machineId: 'machine-1',
+          userId: 'user-1',
+          capabilities: {
+            history: true,
+            inputSubmit: true,
+            inputReceipt: true,
+            turnStop: true
+          }
+        }
+      })
+      return
+    }
+    if (data.method === METHOD_WORKSPACE_DETACH) {
+      detachCalls.push(data.params.scopeId)
+      port2.postMessage({ type: 'rpc-response', id: data.id, result: { detached: true } })
+      return
+    }
+    if (data.method === METHOD_VIEW_READ) {
+      port2.postMessage({
+        type: 'rpc-response',
+        id: data.id,
+        result: {
+          scopeId: 77,
+          page: {
+            revision: 1,
+            items: [],
+            before: null,
+            after: null,
+            consistency: 'live',
+            coverage: 'complete',
+            sync: 'local'
+          }
+        }
+      })
+    }
+  })
+
+  const ipc = {
+    async invoke(channel) {
+      return channel === 'app.getAppServerCutoverSwitch' ? { enabled: true } : null
+    },
+    on: () => () => {},
+    send: () => {},
+    acquireBridgePort(nonce) {
+      port1.postMessage({ type: 'init', nonce })
+      queueMicrotask(() => {
+        globalThis.dispatchEvent?.(new Event('message'))
+      })
+      queueMicrotask(() => {
+        announceReady(port2)
+      })
+    }
+  }
+
+  // Without canonicalWasm, canonicalProvider is null.
+  const withoutWasm = await initRendererAppServerBridge({
+    ...ipc,
+    acquireBridgePort: () => {}
+  })
+  assert.ok(withoutWasm)
+  assert.equal(withoutWasm.canonicalProvider, null)
+  withoutWasm.dispose()
+
+  // With canonicalWasm, canonicalProvider attaches lazily and detaches on session.dispose().
+  const wasm = createMockCanonicalWasmModule()
+  const session = await initRendererAppServerBridge(
+    {
+      ...ipc,
+      acquireBridgePort: () => {}
+    },
+    { canonicalWasm: wasm, enableCanonicalHistory: true }
+  )
+  assert.ok(session)
+  assert.ok(session.canonicalProvider)
+  session.client.attachPort(port1)
+  announceReady(port2)
+
+  const transport = session.canonicalProvider.createHistoryTransport('ws-bridge', 'sess-1')
+  assert.ok(transport)
+  await transport.readHistoryPage({
+    workspaceId: 'ws-bridge',
+    sessionId: 'sess-1',
+    projection: 'turns',
+    at: 'tail',
+    rows: 10,
+    bytes: 65_536
+  })
+  assert.deepEqual(wasm.createdScopes, [77])
+
+  session.dispose()
+  await flushMicrotasks(8)
+  assert.deepEqual(detachCalls, [77])
+})
+
+void test('createAppServerIpcRouter forgets canonical workspace scope when last e2ee lease closes', async () => {
+  const client = new AppServerBridgeClient()
+  const { port1, port2 } = createMockRendererPortPair()
+  client.attachPort(port1)
+  announceReady(port2)
+
+  const detachCalls = []
+  port2.on('message', ({ data }) => {
+    if (!data || data.type !== 'rpc-request') return
+    if (data.method === METHOD_CLIENT_EXECUTE) {
+      port2.postMessage({
+        type: 'rpc-response',
+        id: data.id,
+        result: { reply: { kind: 'json', schema_version: 1, data: { ok: true } } }
+      })
+      return
+    }
+    if (data.method === METHOD_WORKSPACE_ATTACH) {
+      port2.postMessage({
+        type: 'rpc-response',
+        id: data.id,
+        result: {
+          scopeId: 88,
+          workspaceId: data.params.workspaceId,
+          machineId: 'machine-1',
+          userId: 'user-1',
+          capabilities: {
+            history: true,
+            inputSubmit: true,
+            inputReceipt: true,
+            turnStop: true
+          }
+        }
+      })
+      return
+    }
+    if (data.method === METHOD_WORKSPACE_DETACH) {
+      detachCalls.push(data.params.scopeId)
+      port2.postMessage({ type: 'rpc-response', id: data.id, result: { detached: true } })
+    }
+  })
+
+  const wasm = createMockCanonicalWasmModule()
+  const canonicalRegistry = createCanonicalWorkspaceClientRegistry({ client, wasm })
+  const router = createAppServerIpcRouter({
+    client,
+    fallbackIpc: {
+      invoke: async () => assert.fail('must not fall back to Main'),
+      on: () => () => {},
+      send() {}
+    },
+    canonicalRegistry
+  })
+
+  await router.invoke('e2ee.open', 'ws-close', { length: 1 }, 'acct-1', 'reader-a')
+  await canonicalRegistry.getClient('ws-close')
+  assert.deepEqual(wasm.createdScopes, [88])
+
+  await router.invoke('e2ee.close', 'ws-close', 'acct-1', 'reader-a')
+  await flushMicrotasks(8)
+  assert.deepEqual(detachCalls, [88])
   client.close('test_done')
 })
