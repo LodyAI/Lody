@@ -21,7 +21,6 @@ import {
   type SessionMeta,
   type SessionPullRequestView,
   type WorkspaceBot,
-  type WorkspaceId,
 } from '@lody/shared';
 import coordinatorIdleAvatarUrl from '../../assets/bot-avatar/idle.png';
 import {
@@ -68,7 +67,7 @@ import { useMySessionScope, useVisibleSessionMetas } from '@/hooks/use-visible-s
 import { useBotHostedSessions } from '@/hooks/use-bot-hosted-sessions';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { useVisibleLocalProjectsFromMachineIndex } from '@/hooks/use-visible-local-projects';
-import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms/workspace-context';
+import { currentWorkspaceSlugAtom } from '@/atoms/workspace-context';
 import { formatCompactRelativeTime } from '@/lib/format-relative-time';
 import { useStableNow } from '@/hooks/use-stable-now';
 import { useSessionActions } from '@/hooks/use-session-actions';
@@ -936,7 +935,6 @@ export function BotTaskBoard({
   hideTitle?: boolean;
 }) {
   const router = useRouter();
-  const { t } = useTranslation();
   const conversationVersion = useConversationVersion(conversationView);
   const taskContextByKey = useMemo(
     () => extractBotTaskLatestContext(conversationView),
@@ -945,7 +943,6 @@ export function BotTaskBoard({
   );
   const { cancelRequest, canCancel: canCancelCollab } = useCancelBotCollabRequest();
   const sendBotAction = useSendBotCollabAction();
-  const workspaceId = useAtomValue(currentWorkspaceIdAtom) as WorkspaceId | null;
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const target = useResolvedBotTaskTarget(coordinatorSessionId);
   const { currentUserId } = target;
