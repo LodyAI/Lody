@@ -10,7 +10,8 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useOrganization } from '@/hooks/useOrganization';
 import { useAtomValue, useSetAtom } from 'jotai';
-import { runtimeInitializingAtom, userAtom } from '@/atoms';
+import { runtimeAtom, runtimeInitializingAtom, userAtom } from '@/atoms';
+import { workspaceContentModeAtom } from '@/atoms/workspace-content-mode';
 import { useStableSession } from '@/hooks/useStableSession';
 import { useOnlineMachineIds } from '@/hooks/use-machine-online-status';
 import { usePostHog } from '@/lib/posthog-context';
@@ -35,6 +36,7 @@ import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { useFireOncePerKey } from '@/hooks/use-fire-once';
 import { type LodyLiveActivityBridge, useLodyLiveActivity } from '@/hooks/use-lody-live-activity';
 import { isNativeIOSAppShell } from '@/lib/native-platform';
+import { isAdmittedEncryptedWorkspace } from '@/lib/workspace-route-guard';
 import { useResolvedWorkspaceScope } from '../../hooks/use-resolved-workspace-scope';
 import { WorkspaceSyncStuckReporter } from '@/components/workspace-sync-stuck-reporter';
 import {
@@ -396,6 +398,11 @@ function AuthedLayoutRoutes({
   } = useOrganization({ targetSlug: workspaceName });
   const user = useAtomValue(userAtom);
   const { workspaceId: currentWorkspaceId } = useResolvedWorkspaceScope();
+  const mode = useAtomValue(workspaceContentModeAtom);
+  const runtime = useAtomValue(runtimeAtom);
+  // An encrypted workspace that is open here closes at the gate above, which says why.
+  const inNoWorkspace =
+    organizations?.length === 0 && !isAdmittedEncryptedWorkspace(workspaceName, mode, runtime);
   const [orgSettled, setOrgSettled] = useState(!organizationsLoading);
   const [userSettled, setUserSettled] = useState(Boolean(user) && Boolean(currentWorkspaceId));
   useRecordWorkspaceDataReady(currentWorkspaceId ? workspaceName : null, user?.id ?? null);
@@ -413,7 +420,7 @@ function AuthedLayoutRoutes({
   }, [currentWorkspaceId, user]);
 
   if (hasLocalToken) {
-    if (orgSettled && organizations !== undefined && organizations.length === 0) {
+    if (orgSettled && inNoWorkspace) {
       return <BootNavigate to="/workspace/create" replace />;
     }
 
@@ -486,7 +493,7 @@ function AuthedLayoutRoutes({
     );
   }
 
-  if (organizations.length === 0) {
+  if (inNoWorkspace) {
     return <BootNavigate to="/workspace/create" replace />;
   }
 

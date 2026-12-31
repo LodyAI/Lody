@@ -10,6 +10,7 @@ import { Card } from '@lody/ui/card';
 import { useAtomValue } from 'jotai';
 import { useNavigate } from '@tanstack/react-router';
 import { currentWorkspaceSlugAtom, userAtom } from '@/atoms';
+import { someoneWaitsToJoinAtom } from '@/atoms/member-join-standing';
 import { isNativeAppShell } from '@/lib/native-platform';
 import { useAppCapability } from '@/lib/app-platform';
 import { useOrganization } from '@/hooks/useOrganization';
@@ -18,6 +19,7 @@ import {
   type SettingsTabConfig,
   SETTINGS_NAV_SECTIONS,
 } from './settings-tabs';
+import { AttentionDot } from './e2ee/attention-dot';
 import { SettingsAccountEntry } from './settings-account-entry';
 import { FocusScope, useListKeyboardNavigation } from '@/ui/focus-scope';
 import { settingsSurface as surface } from './surface';
@@ -224,6 +226,7 @@ const styles = stylex.create({
   },
   /** Fixed 24px icon slot centering an 18px glyph so label x-origin stays locked at 52px. */
   rowIcon: {
+    position: 'relative',
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
@@ -559,6 +562,8 @@ function SettingsCategoryRow({
   hasDivider: boolean;
   onSelect: () => void;
 }) {
+  const { t } = useTranslation();
+  const someoneWaits = useAtomValue(someoneWaitsToJoinAtom);
   const Icon = tab.icon;
   return (
     <button
@@ -573,6 +578,9 @@ function SettingsCategoryRow({
     >
       <span {...stylex.props(styles.rowIcon)}>
         <Icon {...stylex.props(styles.glyph)} aria-hidden="true" />
+        {tab.id === 'people' && someoneWaits && (
+          <AttentionDot label={t('e2ee.joinRequest.someoneWaits')} />
+        )}
       </span>
       <span {...stylex.props(styles.rowLabel)}>{label}</span>
       <ChevronRight {...stylex.props(styles.chevron)} aria-hidden="true" />

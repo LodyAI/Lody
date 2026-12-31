@@ -2,31 +2,23 @@ import { notifyE2eeLedgerChanged } from '../../../providers/e2ee-runtime-notific
 import { useEffect, useRef, useState } from 'react';
 import { atom, useAtom, useAtomValue, useSetAtom } from 'jotai';
 import { usePlatformSession, usePlatform } from '@lody/platform/react';
-import type { E2eeManagementState, E2eeWorkspaceRuntime } from '@lody/platform';
+import type { E2eeManagementState } from '@lody/platform';
 import { useTranslation } from 'react-i18next';
 import { Settings } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
-import { colors } from '@lody/ui/tokens/colors.stylex';
 import type { E2eeDeviceProfile, E2eeWorkspaceMemberProfiles } from '@lody/cloud-api';
 import { collectE2eeDeviceProfile, currentE2eeDeviceLabel } from '@/lib/e2ee-device-profile';
 import { LODY_APP_INFO_UPDATED_EVENT } from '@/lib/native-app-info';
 import { recordClientError } from '@/lib/client-log';
+import { someoneWaitsToJoinAtom } from '@/atoms/member-join-standing';
 import { workspaceContentModeAtom } from '@/atoms/workspace-content-mode';
+import { AttentionDot } from './attention-dot';
 const refreshAtom = atom(0);
 const snapshotAtom = atom<{ key: string; data?: E2eeManagementState; error?: unknown } | undefined>(
   undefined
 );
 const styles = stylex.create({
   icon: { position: 'relative', display: 'inline-flex', width: '100%', height: '100%' },
-  dot: {
-    position: 'absolute',
-    width: 6,
-    height: 6,
-    borderRadius: '50%',
-    top: 0,
-    right: 0,
-    backgroundColor: colors.destructive,
-  },
 });
 
 /** Poll only native verified facts, scoped to the routed encrypted workspace/account. */
@@ -152,95 +144,31 @@ export function useSecurityState() {
 }
 
 export function E2eeSettingsIcon() {
-  const { state, encrypted, native, workspaceId, accountId } = useSecurityState();
-  const admissionAttention = useMemberJoinAttention(
-    native,
-    workspaceId,
-    accountId,
-    !!state.data?.mayRotate
+  const { t } = useTranslation();
+  const { state, encrypted } = useSecurityState();
+  const someoneWaits = useAtomValue(someoneWaitsToJoinAtom);
+  const keyNeedsReplacing =
+    state.data?.mayRotate && (state.data.rotationRequired || state.data.updatePending);
+  return (
+    <E2eeSettingsGlyph
+      attention={
+        !encrypted
+          ? undefined
+          : someoneWaits
+            ? t('e2ee.joinRequest.someoneWaits')
+            : keyNeedsReplacing
+              ? t('e2ee.security.attention')
+              : undefined
+      }
+    />
   );
-  const attention = !!(
-    encrypted &&
-    ((state.data?.mayRotate && (state.data.rotationRequired || state.data.updatePending)) ||
-      admissionAttention)
-  );
-  return <E2eeSettingsGlyph attention={attention} />;
 }
 
-/** True while a link or email join request waits for this manager; woken by push hints with 15 s fallback. */
-export function useMemberJoinAttention(
-  native: E2eeWorkspaceRuntime | undefined,
-  workspaceId: string | null,
-  accountId: string | null | undefined,
-  mayManage: boolean
-) {
-  const key = JSON.stringify([accountId, workspaceId]);
-  const [snapshot, setSnapshot] = useState<{ key: string; attention: boolean }>();
-  useEffect(() => {
-    if (!workspaceId || !accountId || !mayManage || !native?.memberJoinRequests) return undefined;
-    let active = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let inFlight = false;
-    let queued = false;
-    const schedule = () => {
-      clearTimeout(timer);
-      if (active) timer = setTimeout(() => void load(), 15_000);
-    };
-    const load = async () => {
-      if (!active) return;
-      if (inFlight) {
-        queued = true;
-        return;
-      }
-      inFlight = true;
-      clearTimeout(timer);
-      try {
-        do {
-          queued = false;
-          try {
-            const requests = await native.memberJoinRequests!(workspaceId);
-            if (active)
-              setSnapshot({
-                key,
-                attention: requests.items.some(
-                  (request) =>
-                    (request.source === 'link' || request.source === 'email') &&
-                    ['pending', 'admitting'].includes(request.state)
-                ),
-              });
-          } catch {
-            // An unavailable invitation queue does not hide key-update attention or pause work.
-          }
-        } while (queued && active);
-      } finally {
-        inFlight = false;
-        schedule();
-      }
-    };
-    const unsubscribe = native.subscribePendingMemberRequests?.(workspaceId, () => {
-      if (active) void load();
-    });
-    void load();
-    return () => {
-      active = false;
-      clearTimeout(timer);
-      unsubscribe?.();
-    };
-  }, [native, workspaceId, accountId, mayManage, key]);
-  return mayManage && snapshot?.key === key && snapshot.attention;
-}
-export function E2eeSettingsGlyph({ attention }: { attention: boolean }) {
-  const { t } = useTranslation();
+export function E2eeSettingsGlyph({ attention }: { attention: string | undefined }) {
   return (
     <span {...stylex.props(styles.icon)}>
       <Settings width="100%" height="100%" strokeWidth={1.5} />
-      {attention && (
-        <span
-          role="status"
-          aria-label={t('e2ee.security.attention')}
-          {...stylex.props(styles.dot)}
-        />
-      )}
+      {attention && <AttentionDot label={attention} />}
     </span>
   );
 }

@@ -595,6 +595,7 @@ const addsDevice = (event: LedgerEventSummary) =>
 
 function MembersSection(props: {
   overview: LedgerOverview;
+  workspaceName?: string | undefined;
   deviceNotes?: E2eeDeviceNotes | undefined;
   names: ReturnType<typeof useMemberNames>;
   management?: E2eeMemberManagement;
@@ -620,6 +621,8 @@ function MembersSection(props: {
           const profile = names.profile(member.membershipId);
           const name = names.name(member);
           const role = t(`e2ee.values.${member.role}`);
+          // The machine that runs agents and the recovery device are not devices to a person.
+          const devices = member.devices.filter((device) => device.kind === 'personal');
           return (
             <div
               data-testid="e2ee-member"
@@ -638,20 +641,16 @@ function MembersSection(props: {
                   {names.self === member.membershipId ? `${name}${t('e2ee.control.you')}` : name}
                 </p>
                 <p
-                  title={member.devices
+                  title={devices
                     .map((device) =>
-                      [
-                        noteLabel(props.deviceNotes?.get(device.key)?.label, t),
-                        shortId(device.key),
-                        t(`e2ee.values.${device.kind}`),
-                      ]
+                      [noteLabel(props.deviceNotes?.get(device.key)?.label, t), shortId(device.key)]
                         .filter(Boolean)
                         .join(' · ')
                     )
                     .join('\n')}
                   {...stylex.props(surface.rowHelper)}
                 >
-                  {t('e2ee.control.deviceCount', { count: member.devices.length })}
+                  {t('e2ee.control.deviceCount', { count: devices.length })}
                 </p>
               </div>
               <span {...stylex.props(styles.muted)}>{role}</span>
@@ -659,6 +658,7 @@ function MembersSection(props: {
                 <E2eeMemberActions
                   member={member}
                   name={name}
+                  workspaceName={props.workspaceName}
                   management={props.management}
                   replaceKey={props.replaceKey}
                   onError={(message) =>
@@ -793,6 +793,12 @@ export function E2eeWorkspaceControlPage(props: E2eeWorkspaceControlPageProps) {
         ? 'e2ee.members.rotateRetryFailed'
         : failureKind && `e2ee.members.rotateError.${failureKind}`;
 
+  const loadingStatus = props.loading && !history && (
+    <p role="status" {...stylex.props(styles.quiet, styles.loadingRow)}>
+      <Spinner size="small" />
+      {t('e2ee.control.loading')}
+    </p>
+  );
   const statusNotices = (
     <>
       {props.unavailable === true && (
@@ -820,12 +826,7 @@ export function E2eeWorkspaceControlPage(props: E2eeWorkspaceControlPageProps) {
         </Alert.Root>
       )}
       {props.notices}
-      {props.loading && !history && (
-        <p role="status" {...stylex.props(styles.quiet, styles.loadingRow)}>
-          <Spinner size="small" />
-          {t('e2ee.control.loading')}
-        </p>
-      )}
+      {presentation !== 'members' && loadingStatus}
       {presentation === 'members' && keyUpdateMessage && (
         <Alert.Root
           tone={replacement.running ? 'neutral' : 'warning'}
@@ -1083,6 +1084,7 @@ export function E2eeWorkspaceControlPage(props: E2eeWorkspaceControlPageProps) {
         {history && overview ? (
           <MembersSection
             overview={overview}
+            workspaceName={props.workspaceName}
             deviceNotes={props.deviceNotes}
             names={names}
             management={props.memberManagement}
@@ -1092,6 +1094,7 @@ export function E2eeWorkspaceControlPage(props: E2eeWorkspaceControlPageProps) {
         ) : (
           props.membersFallback
         )}
+        {loadingStatus}
         {sections.get('members')}
       </div>
     );

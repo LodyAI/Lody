@@ -46,12 +46,14 @@ export class NotificationsIpc extends ProductWindowIpcService {
   @IpcMethod()
   async showDevicePairingRequest(input: {
     requestId: string
+    phone: boolean
     language: DevicePairingNotificationLanguage
   }) {
     if (
       !input ||
       typeof input.requestId !== 'string' ||
       !/^[0-9a-f]{32}$/.test(input.requestId) ||
+      typeof input.phone !== 'boolean' ||
       typeof input.language !== 'string' ||
       !ALLOWED_DEVICE_PAIRING_LANGUAGES.has(input.language)
     )
@@ -61,7 +63,10 @@ export class NotificationsIpc extends ProductWindowIpcService {
     if (this.pairingHints.has(input.requestId) || this.pairingHints.size >= 10)
       return { shown: false }
     this.pairingHints.set(input.requestId, now + 600_000)
-    return getIpcServiceDeps().notificationService.showDevicePairingRequest(input.language)
+    return getIpcServiceDeps().notificationService.showDevicePairingRequest(
+      input.phone ? 'phone' : 'computer',
+      input.language
+    )
   }
 
   @IpcMethod()

@@ -52,6 +52,7 @@ export function CompactNavigationDialog({
     >
       <Dialog.Content
         container={container}
+        data-compact-navigation=""
         aria-label={t('sidebar.navigationMenu')}
         aria-modal="true"
         data-state={open ? 'open' : 'closed'}

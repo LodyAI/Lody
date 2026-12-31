@@ -53,6 +53,7 @@ import {
   settingsMachineOwnerFilterAtom,
   settingsEncryptionSectionAtom,
 } from '@/atoms';
+import { someoneWaitsToJoinAtom } from '@/atoms/member-join-standing';
 import { ScrollArea } from '@lody/ui/scroll-area';
 import { Dialog } from '@/ui/dialog';
 import { useIsMobile } from '@/hooks/use-mobile';
@@ -66,6 +67,7 @@ import {
   type SettingsTabConfig,
   type SettingsTabId,
 } from './settings-tabs';
+import { AttentionDot } from './e2ee/attention-dot';
 import { SettingsAccountEntry } from './settings-account-entry';
 const WorkspaceSettings = lazy(loadWorkspaceSettings);
 const MemorySetting = lazy(loadMemorySetting);
@@ -170,6 +172,7 @@ const styles = stylex.create({
   navGroupRows: { display: 'flex', flexDirection: 'column', gap: '2px' },
   /** On the rail a row is its icon, centred in the icon column. */
   navRowRail: { justifyContent: { default: null, [NARROW]: 'center' } },
+  navRowIcon: { position: 'relative' },
   /** A rail row's words leave the rail; its name still reaches the a11y tree. */
   navRowLabelRail: { display: { default: null, [NARROW]: 'none' } },
   content: {
@@ -515,6 +518,7 @@ export function SettingsModalNav({
   const currentNavTab = activeConfig ? getSettingsNavTabId(activeConfig) : activeTab;
   const accountTab = tabs.find((tab) => tab.section === 'account') ?? null;
   const navTabs = tabs.filter((tab) => tab.parent === undefined);
+  const someoneWaits = useAtomValue(someoneWaitsToJoinAtom);
   const [navScroller, setNavScroller] = useState<HTMLElement | null>(null);
   /** Below the rail threshold the nav answers with icons; labels hide in CSS. */
   const [navIsRail, setNavIsRail] = useState(false);
@@ -589,13 +593,15 @@ export function SettingsModalNav({
                   const Icon = tab.icon;
                   const active = currentNavTab === tab.id;
                   const label = t(tab.labelKey);
+                  const attention =
+                    tab.id === 'people' && someoneWaits && t('e2ee.joinRequest.someoneWaits');
                   return (
                     <Tooltip.Root key={tab.id}>
                       <Tooltip.Trigger
                         render={
                           <button
                             type="button"
-                            aria-label={label}
+                            aria-label={attention ? `${label}, ${attention}` : label}
                             aria-current={active ? 'page' : undefined}
                             data-id={`settings:${tab.id}`}
                             data-scope-item="row"
@@ -609,14 +615,21 @@ export function SettingsModalNav({
                             )}
                             onClick={() => onSelect(tab.id)}
                           >
-                            <Icon
+                            <span
                               {...stylex.props(
                                 surface.listRowIcon,
-                                active && surface.listRowIconSelected
+                                active && surface.listRowIconSelected,
+                                styles.navRowIcon
                               )}
-                              strokeWidth={1.75}
-                              aria-hidden="true"
-                            />
+                            >
+                              <Icon
+                                width="100%"
+                                height="100%"
+                                strokeWidth={1.75}
+                                aria-hidden="true"
+                              />
+                              {attention && <AttentionDot label={attention} />}
+                            </span>
                             <span {...stylex.props(surface.listRowLabel, styles.navRowLabelRail)}>
                               {label}
                             </span>

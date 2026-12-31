@@ -1,208 +1,127 @@
-import { offerAddPhonePrompt } from '@/lib/e2ee-add-phone-prompt';
+import { recordE2eeArrival } from '@/lib/e2ee-setup-state';
 import {
-  isLocalStorageFailure,
   isRequestUnavailable,
-  localStorageFailureKey,
+  managementFailureKind,
   requestFailureCode,
 } from '../../lib/e2ee-actionable-failure';
-import { isWasmUnavailableError } from '@/lib/e2ee-control-failure';
 import { isElectronRenderer } from '@/lib/electron';
-import { isWebAssemblyCryptoAvailable } from '@lody/e2ee-core/protocol';
+import { hasBlockingOverlay } from '@/lib/blocking-overlay';
+import { hasFailureCode } from '@/lib/has-failure-code';
+import { memberInvitationUrl } from '@/lib/member-invitation-url';
+import { memberJoinFailureKey } from '@/lib/member-join-failure-key';
+import { isAndroidRuntimeEnvironment } from '@/lib/native-platform';
+import { parseRecoveryAnchor } from '@/lib/parse-recovery-anchor';
+import { toast } from '@/lib/toast';
+import {
+  memberJoinWithdrawalAtom,
+  type MemberJoinWithdrawal,
+} from '@/atoms/member-join-withdrawal';
+import { lacksWasmCrypto } from '@/lib/lacks-wasm-crypto';
 import { isWebE2eeShell } from './e2ee-pairing-shared';
+import { CopyCodeButton } from '../e2ee/e2ee-copy-code-button';
+import { E2eeBrowserConsent } from '../e2ee/e2ee-browser-consent';
+import { E2eeCodeToCompare } from '../e2ee/e2ee-code-to-compare';
+import { E2eeCopyMessage } from '../e2ee/e2ee-copy-message';
+import { E2eeDownloadLink } from '../e2ee/e2ee-download-link';
+import { E2eeNamedButton } from '../e2ee/e2ee-named-button';
+import { E2eeOpenInvitation } from '../e2ee/e2ee-open-invitation';
+import { E2eeSignedInAs } from '../e2ee/e2ee-signed-in-as';
+import { E2eeStep } from '../e2ee/e2ee-step';
+import { E2eePairingPage } from '../e2ee/e2ee-pairing-page';
+import { E2eeWaitingLine } from '../e2ee/e2ee-waiting-line';
 import { E2eeWasmUnavailableCard } from '../e2ee/e2ee-wasm-unavailable-card';
-import { useEffect, useRef, useState, useSyncExternalStore, type RefObject } from 'react';
+import {
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ComponentProps,
+  type RefObject,
+} from 'react';
 import { useTranslation } from 'react-i18next';
+import { useAtom } from 'jotai';
 import * as stylex from '@stylexjs/stylex';
 import { useCloudQueryState, usePlatform } from '@lody/platform/react';
 import type { E2eeWorkspaceRuntime } from '@lody/platform';
 import type { E2eeMemberOffer, E2eeMemberReplies } from '@lody/cloud-api';
+import { Accordion } from '@lody/ui/accordion';
 import { Button } from '@lody/ui/button';
-import { Card } from '@lody/ui/card';
+import { disclosure } from '@lody/ui/disclosure/disclosure.tokens.stylex';
+import { Input } from '@lody/ui/input';
 import { Spinner } from '@lody/ui/spinner';
-import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
-import { Check } from 'lucide-react';
+import { space, text } from '@lody/ui/tokens/scales.stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { useOptionalAuthenticatedConvex } from '@/hooks/use-authenticated-convex';
-import { useStableSession } from '@/hooks/useStableSession';
-import { E2eeMemberWaitingArt } from '../e2ee/e2ee-illustrations';
+import { useDelayedFlag } from '@/hooks/use-delayed-flag';
+import { cancelToastId, useMemberJoinLogin } from '@/hooks/use-member-join-login';
+import { useLatestRef } from '@/hooks/use-latest-ref';
+import { StableSessionSupervisorContext, useStableSession } from '@/hooks/useStableSession';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import {
+  chooseBrowserForJoin,
   clearPendingJoinLinkSecret,
   desktopMemberJoinLink,
-  parseMemberOffer,
+  isBrowserChosenForJoin,
   sameMemberOffer,
 } from '@/lib/e2ee-member-offer';
 import { memberOfferWithGenesis } from '@lody/e2ee-client/member';
-import {
-  attemptDesktopInviteHandoff,
-  canAttemptDesktopInviteHandoff,
-} from '@/lib/desktop-invite-deep-link';
-
-const DESKTOP_DOWNLOAD_URL = 'https://lody.ai/download';
 
 const styles = stylex.create({
-  page: {
-    boxSizing: 'border-box',
-    minHeight: '100dvh',
-    display: 'flex',
-    flexDirection: 'column',
-    alignItems: 'center',
-    justifyContent: 'flex-start',
-    paddingTop: 'clamp(24px, 14dvh, 160px)',
-    paddingBottom: space[8],
-    paddingInline: space[4],
-    backgroundColor: colors.background,
-  },
-  card: { width: '100%', maxWidth: 460 },
-  stack: { display: 'flex', flexDirection: 'column', gap: space[4] },
-  actions: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: space[2] },
-  steps: {
-    listStyle: 'none',
+  problem: {
     margin: 0,
-    paddingBlock: space[3],
-    paddingInline: space[3],
-    borderRadius: radius.medium,
-    backgroundColor: colors.secondaryBackground,
-    borderWidth: '1px',
-    borderStyle: 'solid',
-    borderColor: colors.separator,
-    display: 'flex',
-    flexDirection: 'column',
-  },
-  step: { display: 'grid', gridTemplateColumns: '20px minmax(0, 1fr)', columnGap: space[3] },
-  rail: { display: 'flex', flexDirection: 'column', alignItems: 'center' },
-  dot: {
-    width: 20,
-    height: 20,
-    borderRadius: '50%',
-    display: 'grid',
-    placeItems: 'center',
-    fontSize: text.captionSize,
-    fontWeight: 600,
-    fontVariantNumeric: 'tabular-nums',
-    backgroundColor: colors.elevatedBackground,
-    borderWidth: '1px',
-    borderStyle: 'solid',
-    borderColor: colors.separator,
-    color: colors.tertiaryLabel,
-  },
-  dotDone: { backgroundColor: colors.success, borderColor: colors.success, color: '#ffffff' },
-  dotCurrent: {
-    backgroundColor: colors.label,
-    borderColor: colors.label,
-    color: colors.background,
-  },
-  line: { width: '1.5px', flexGrow: 1, minHeight: space[3], backgroundColor: colors.separator },
-  lineDone: { backgroundColor: colors.success },
-  stepText: {
-    paddingBottom: space[3],
-    fontSize: text.subheadlineSize,
-    lineHeight: '20px',
-    color: colors.tertiaryLabel,
-  },
-  stepTextLast: { paddingBottom: 0 },
-  stepTextActive: { color: colors.label },
-  stepTextCurrent: { fontWeight: 600 },
-  signedInNote: {
-    margin: 0,
-    color: colors.tertiaryLabel,
-    fontSize: text.footnoteSize,
-    lineHeight: text.footnoteLeading,
-    overflowWrap: 'anywhere',
-  },
-  signedInNoteEmphasis: { color: colors.secondaryLabel },
-  art: { marginBottom: space[2] },
-  waitingPanel: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: space[2],
-    padding: space[3],
-    borderRadius: radius.medium,
-    backgroundColor: colors.secondaryBackground,
-    borderWidth: '1px',
-    borderStyle: 'solid',
-    borderColor: colors.separator,
-  },
-  waitingTitle: {
-    margin: 0,
-    display: 'flex',
-    alignItems: 'center',
-    gap: space[2],
     fontSize: text.subheadlineSize,
     lineHeight: text.subheadlineLeading,
-    fontWeight: 600,
-    color: colors.label,
+    color: colors.warning,
+    overflowWrap: 'anywhere',
   },
-  muted: {
-    margin: 0,
-    color: colors.secondaryLabel,
-    fontSize: text.footnoteSize,
-    lineHeight: text.footnoteLeading,
-  },
-  link: { color: colors.label, textDecoration: 'underline', textUnderlineOffset: '3px' },
-  anchorInput: {
-    width: '100%',
-    paddingBlock: space[2],
-    paddingInline: space[3],
-    borderRadius: radius.medium,
-    borderWidth: '1px',
-    borderStyle: 'solid',
-    borderColor: colors.separator,
-    backgroundColor: colors.background,
-    color: colors.label,
-    fontSize: text.footnoteSize,
-    fontFamily: 'monospace',
-  },
+  loading: { display: 'grid', justifyItems: 'start', gap: space[4] },
+  waiting: { display: 'grid', gap: space[4], [disclosure.separator]: 'transparent' },
+  field: { display: 'flex', flexDirection: 'column', gap: space[2], overflowWrap: 'anywhere' },
+  label: { fontSize: text.subheadlineSize, lineHeight: text.subheadlineLeading, fontWeight: 500 },
+  arrival: { display: 'grid', marginBlock: 'auto', paddingBlockEnd: space[8], gap: space[4] },
+  welcome: { display: 'block', textAlign: 'center' },
 });
 
-const JOIN_STEPS = ['accept', 'approval', 'key', 'open'] as const;
+/** What this page asks for, one thing at a time. */
+type Step =
+  | 'loading'
+  | 'failed'
+  | 'upgrade'
+  | 'anchor'
+  | 'newLink'
+  | 'incomplete'
+  | 'member'
+  | 'app'
+  | 'android'
+  | 'consent'
+  | 'elsewhere'
+  | 'signIn'
+  | 'verify'
+  | 'inbox'
+  | 'previous'
+  | 'wrongEmail'
+  | 'ask'
+  | 'waiting'
+  | 'cancelled'
+  | 'key'
+  | 'ready';
 
-/** One card, four steps: where the request is and whom it waits on. Display only. */
-function JoinProgress(props: { current: number }) {
-  const { t } = useTranslation();
-  return (
-    <ol aria-label={t('e2ee.team.progress')} {...stylex.props(styles.steps)}>
-      {JOIN_STEPS.map((step, index) => {
-        const done = index < props.current;
-        const current = index === props.current;
-        return (
-          <li
-            key={step}
-            data-join-step={step}
-            aria-current={current ? 'step' : undefined}
-            {...stylex.props(styles.step)}
-          >
-            <span {...stylex.props(styles.rail)}>
-              <span
-                {...stylex.props(styles.dot, done && styles.dotDone, current && styles.dotCurrent)}
-              >
-                {done ? <Check size={12} aria-hidden="true" /> : index + 1}
-              </span>
-              {index < JOIN_STEPS.length - 1 && (
-                <span {...stylex.props(styles.line, done && styles.lineDone)} />
-              )}
-            </span>
-            <span
-              {...stylex.props(
-                styles.stepText,
-                index === JOIN_STEPS.length - 1 && styles.stepTextLast,
-                (done || current) && styles.stepTextActive,
-                current && styles.stepTextCurrent
-              )}
-            >
-              {t(`e2ee.team.steps.${step}`)}
-            </span>
-          </li>
-        );
-      })}
-    </ol>
-  );
-}
+/** Failures that only a new link gets past. */
+const DEAD_LINK = new Set<string | null>([
+  'e2ee.team.inviteExpired',
+  'e2ee.team.inviteRevoked',
+  'e2ee.memberJoin.linkSpent',
+]);
+
 type Runtime = Pick<
   E2eeWorkspaceRuntime,
   'prepareMemberJoin' | 'pendingMemberJoin' | 'claimMemberJoin'
 > &
   Partial<Pick<E2eeWorkspaceRuntime, 'cancelPendingMemberJoin'>>;
+type PendingJoin = NonNullable<
+  Awaited<ReturnType<NonNullable<E2eeWorkspaceRuntime['pendingMemberJoin']>>>
+>;
 type Props = {
   offer: E2eeMemberOffer;
   linkSecret?: string;
@@ -217,22 +136,27 @@ type Props = {
   previewError?: unknown;
   alreadyMember?: boolean;
   alreadyMemberSlug?: string | null;
+  alreadyMemberName?: string;
   workspacesLoading?: boolean;
   onRetryPreview?: () => void;
   onSignInRequested: () => void;
   onEmailVerificationRequested: () => void;
   onSendEmailVerification?: () => Promise<void> | void;
+  /** Reads again whether the address is confirmed; rejects when that could not be read. */
+  onCheckEmailVerified?: () => Promise<unknown>;
   onSwitchAccountRequested?: () => void;
   onWorkspaceRequested: (workspaceSlug: string | null, workspaceId?: string) => void;
   onHomeRequested: () => void;
 };
+/** After this long the invitation still loads, and the page offers the way out. */
+const LOADING_STALLED_MS = 8_000;
 const CLAIM_FAST_WINDOW_MS = 30_000;
 const CLAIM_MEDIUM_WINDOW_MS = 90_000;
 const claimPollDelayMs = (elapsedMs: number): number =>
   elapsedMs < CLAIM_FAST_WINDOW_MS ? 1_500 : elapsedMs < CLAIM_MEDIUM_WINDOW_MS ? 3_000 : 5_000;
 /** While the request is committed and the key not yet installed. */
 const KEY_WAIT_INTERVALS_MS = [500, 1000, 2000, 3000];
-/** Upper bound of the faster cadence, after which claims return to 10 s. */
+/** Upper bound of the faster cadence, after which `claimPollDelayMs` sets the pace again. */
 const KEY_WAIT_FAST_MS = 120_000;
 /** Surface the explanatory slow-wait hint after 20 s while keeping the 120 s fast cadence. */
 const KEY_WAIT_SLOW_UI_MS = 20_000;
@@ -277,12 +201,16 @@ export function E2eeMemberJoinSurface(
     () => LOADING_WORKSPACES
   );
   const session = useStableSession();
-  const sessionLoading = session.isPending || session.isRetrying || session.isOptimistic;
+  const sessionSupervisor = useContext(StableSessionSupervisorContext);
+  // A failed refresh keeps the user it had, and the page goes on with them.
+  const sessionLoading =
+    session.isPending || session.isOptimistic || (session.isRetrying && !session.hasRawUser);
   const accountId = session.data?.user?.id ?? null;
   const [haltState, setHaltState] = useState<'checking' | 'clear' | 'halted' | 'failed'>(
     runtime?.pendingMemberJoin ? 'checking' : 'clear'
   );
   const [haltError, setHaltError] = useState<unknown>(null);
+  const [haltCheck, setHaltCheck] = useState(0);
   useEffect(() => {
     let disposed = false;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -307,7 +235,7 @@ export function E2eeMemberJoinSurface(
         })
         .catch((cause: unknown) => {
           if (disposed) return;
-          if (isUpgradeRequired(cause)) {
+          if (hasFailureCode(cause, 'upgrade-required')) {
             setHaltState('halted');
             return;
           }
@@ -335,7 +263,7 @@ export function E2eeMemberJoinSurface(
       disposed = true;
       clearTimeout(retryTimer);
     };
-  }, [runtime, props.offer.workspaceId, sessionLoading, accountId]);
+  }, [runtime, props.offer.workspaceId, sessionLoading, accountId, haltCheck]);
   const existingWorkspace =
     workspaces.status === 'ready'
       ? workspaces.workspaces.find((workspace) => workspace.id === props.offer.workspaceId)
@@ -349,6 +277,13 @@ export function E2eeMemberJoinSurface(
     loading: sessionLoading || haltState === 'checking',
     alreadyMember: Boolean(existingWorkspace),
     alreadyMemberSlug: existingWorkspace?.slug ?? null,
+    alreadyMemberName: existingWorkspace?.name,
+    onCheckEmailVerified: async () => {
+      await session.refetch({ query: { disableCookieCache: true } });
+      // A refetch never rejects: its failure shows only in the session.
+      const read = sessionSupervisor?.getSnapshot();
+      if (read?.isRetrying || read?.error) throw new Error('session_unavailable');
+    },
     workspacesLoading: Boolean(
       workspacesStore &&
       accountId &&
@@ -364,119 +299,27 @@ export function E2eeMemberJoinSurface(
         initialUpgradeRequired={haltState === 'halted'}
         preview={undefined}
         previewError={haltState === 'failed' ? haltError : null}
+        onRetryPreview={() => setHaltCheck((check) => check + 1)}
       />
     );
   }
   return <MemberJoinPreviewRoute {...shared} watchClaim />;
 }
-function isSnapshotBudgetExceeded(cause: unknown): boolean {
-  const code = requestFailureCode(cause);
-  if (code === 'snapshot-budget-exceeded' || code === 'e2ee_snapshot-budget-exceeded') return true;
-  if (cause && typeof cause === 'object' && 'code' in cause) {
-    if ((cause as { code?: unknown }).code === 'snapshot-budget-exceeded') return true;
-  }
-  return cause instanceof Error && cause.message.includes('snapshot-budget-exceeded');
-}
-function isUpgradeRequired(cause: unknown): boolean {
-  const code = requestFailureCode(cause);
-  if (code === 'upgrade-required' || code === 'e2ee_upgrade-required') return true;
-  if (cause && typeof cause === 'object' && 'code' in cause) {
-    if ((cause as { code?: unknown }).code === 'upgrade-required') return true;
-  }
-  return cause instanceof Error && cause.message.includes('upgrade-required');
-}
-function parseRecoveryAnchor(
-  raw: string,
-  expected: { workspaceId: string; genesisHash: string }
-): { checkpointPosition: number; checkpointHash: string } | null {
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 20_480) return null;
-  const pair = /^(\d+):([0-9a-f]{64})$/i.exec(trimmed);
-  if (pair) {
-    const position = Number(pair[1]);
-    const checkpointHash = pair[2]!.toLowerCase();
-    if (Number.isSafeInteger(position) && position >= 0) {
-      if (position === 0 && checkpointHash !== expected.genesisHash) return null;
-      return { checkpointPosition: position, checkpointHash };
-    }
-    return null;
-  }
-  let candidateJson = trimmed;
-  const e2eeIndex = trimmed.lastIndexOf('e2ee=');
-  if (e2eeIndex >= 0) {
-    const extracted = new URLSearchParams(trimmed.slice(e2eeIndex)).get('e2ee');
-    if (extracted) candidateJson = extracted;
-  } else if (trimmed.includes('memberOffer=')) {
-    const queryIndex = trimmed.indexOf('?');
-    if (queryIndex >= 0) {
-      const extracted = new URLSearchParams(trimmed.slice(queryIndex + 1)).get('memberOffer');
-      if (extracted) candidateJson = extracted;
-    }
-  }
-  const offer = parseMemberOffer(candidateJson);
-  if (offer) {
-    if (offer.workspaceId !== expected.workspaceId || offer.genesisHash !== expected.genesisHash)
-      return null;
-    return {
-      checkpointPosition: offer.checkpointPosition,
-      checkpointHash: offer.checkpointHash,
-    };
-  }
+const isOver = (state: string) => state === 'rejected' || state === 'cancelled';
+/** What became of a request that this device made with another invitation. Where nobody can
+ * say, it counts as waiting, and so does one that never left: asking about it would send it. */
+async function previousState(
+  runtime: Runtime,
+  workspaceId: string,
+  requestId: string,
+  submitted = true
+): Promise<string> {
+  if (!submitted) return 'pending';
   try {
-    const parsed = JSON.parse(candidateJson) as Record<string, unknown>;
-    if (
-      parsed &&
-      typeof parsed === 'object' &&
-      Number.isSafeInteger(parsed.checkpointPosition) &&
-      (parsed.checkpointPosition as number) >= 0 &&
-      typeof parsed.checkpointHash === 'string' &&
-      /^[0-9a-f]{64}$/.test(parsed.checkpointHash)
-    ) {
-      if (parsed.workspaceId !== undefined && parsed.workspaceId !== expected.workspaceId)
-        return null;
-      if (parsed.genesisHash !== undefined && parsed.genesisHash !== expected.genesisHash)
-        return null;
-      if (parsed.checkpointPosition === 0 && parsed.checkpointHash !== expected.genesisHash)
-        return null;
-      return {
-        checkpointPosition: parsed.checkpointPosition as number,
-        checkpointHash: parsed.checkpointHash,
-      };
-    }
+    return (await runtime.claimMemberJoin?.(workspaceId, requestId))?.state ?? 'pending';
   } catch {
-    return null;
+    return 'pending';
   }
-  return null;
-}
-function errorMessage(cause: unknown) {
-  return cause instanceof Error ? cause.message : undefined;
-}
-function memberJoinFailureKey(cause: unknown) {
-  if (isWasmUnavailableError(cause)) return 'e2ee.failure.wasmUnavailable.body';
-  if (isLocalStorageFailure(cause)) return localStorageFailureKey('team');
-  if (isSnapshotBudgetExceeded(cause)) return 'e2ee.team.snapshotBudgetExceeded';
-  const code = requestFailureCode(cause) ?? errorMessage(cause) ?? '';
-  if (code === 'already_member') return 'e2ee.team.alreadyMember';
-  if (
-    /^(?:e2ee_)?(?:(?:invite|invitation|member[-_]invitation|member[-_]join)[-_])?revoked$/.test(
-      code
-    )
-  )
-    return 'e2ee.team.inviteRevoked';
-  if (
-    /^(?:e2ee_)?(?:(?:invite|invitation|member[-_]invitation|member[-_]join|member[-_]management)[-_])?unauthorized$/.test(
-      code
-    )
-  )
-    return 'e2ee.team.error.unauthorized';
-  if (
-    /^(?:e2ee_)?(?:invite|invitation|member[-_]invitation|member[-_]join)[-_](?:expired|invalid|not[-_]found|unavailable|rejected|used|mismatch)$/.test(
-      code
-    )
-  )
-    return 'e2ee.team.inviteExpired';
-  if (isRequestUnavailable(cause)) return 'e2ee.team.error.network';
-  return 'e2ee.team.retryOriginal';
 }
 function MemberClaimHint({
   workspaceId,
@@ -518,12 +361,14 @@ function JoinSession({
   previewError,
   alreadyMember,
   alreadyMemberSlug,
+  alreadyMemberName,
   workspacesLoading,
   onRetryPreview,
   loading,
   onSignInRequested,
   onEmailVerificationRequested,
   onSendEmailVerification,
+  onCheckEmailVerified,
   onSwitchAccountRequested,
   onWorkspaceRequested,
   onHomeRequested,
@@ -535,7 +380,17 @@ function JoinSession({
     requestId: string;
     offer: E2eeMemberOffer;
   } | null>(null);
-  const [verifyState, setVerifyState] = useState<'idle' | 'sending' | 'sent' | 'failed'>('idle');
+  const [verifyState, setVerifyState] = useState<
+    'idle' | 'sending' | 'failed' | 'sent' | 'checking' | 'unconfirmed' | 'unchecked'
+  >('idle');
+  /** Where a browser visitor wants the workspace. The answer survives signing in. */
+  const [browser, setBrowser] = useState<'undecided' | 'asking' | 'chosen'>(() =>
+    isBrowserChosenForJoin(offer.token) ? 'chosen' : 'undecided'
+  );
+  const sameLogin = useMemberJoinLogin();
+  const [withdrawals, setWithdrawals] = useAtom(memberJoinWithdrawalAtom);
+  /** Of the request the host retained, to read out to an approver who calls. */
+  const [safetyNumber, setSafetyNumber] = useState<string>();
   // This device's un-admitted request from another invitation for the same workspace.
   const [otherPending, setOtherPending] = useState<{ requestId: string } | null>(null);
   const [ready, setReady] = useState(false);
@@ -562,13 +417,29 @@ function JoinSession({
   const [anchorInput, setAnchorInput] = useState('');
   /** Rechecks now; `manual` marks a click, the only check that shows progress. */
   const wake = useRef<((reset?: boolean, manual?: boolean) => void) | undefined>(undefined);
+  /** Whether the join completes on this page. Someone who comes back later decides again. */
+  const opensItself = useRef(true);
   // The fast claim window ended while committed: say why the member is still waiting.
   const [slowWait, setSlowWait] = useState(false);
   const live = useRef(true);
-  const owner = useRef(runtime);
-  owner.current = runtime;
+  const owner = useLatestRef(runtime);
   const working = useRef(false);
-  const current = () => live.current && owner.current === runtime;
+  const current = () => live.current && owner.current === runtime && sameLogin();
+  /** The new request takes the place of one that is over, and one that was allowed goes on.
+   * Only one that still waits is worth a question. */
+  const meetPrevious = (requestId: string, state: string) => {
+    if (state === 'pending') setOtherPending({ requestId });
+    else if (!isOver(state)) setRequest({ requestId, state });
+  };
+  /** Goes on with the request that this device retained for this invitation. Returns whether
+   * it was sent; one that never left can be sent again. */
+  const adopt = (requestId: string, pending: PendingJoin) => {
+    setSafetyNumber(pending.safetyNumber);
+    const sent = Boolean(pending.joined) || pending.submitted !== false;
+    setUnsubmitted(sent ? null : { requestId, offer: pending.offer });
+    if (sent) setRequest({ requestId, state: pending.joined ? 'committed' : 'pending' });
+    return sent;
+  };
   useEffect(() => {
     live.current = true;
     return () => {
@@ -577,40 +448,35 @@ function JoinSession({
   }, []);
   useEffect(() => {
     let disposed = false;
-    if (!accountId || !runtime?.pendingMemberJoin) {
+    if (!accountId || !runtime?.pendingMemberJoin || !sameLogin()) {
       setRecovering(false);
       return undefined;
     }
     setRecovering(true);
     void runtime
       .pendingMemberJoin(offer.workspaceId)
-      .then((pending) => {
-        if (disposed) return;
+      .then(async (pending) => {
+        if (disposed || !sameLogin()) return;
         if (pending?.upgradeRequired) {
           setUpgradeRequired(true);
           return;
         }
         if (pending?.requestId && sameMemberOffer(pending.offer, offer)) {
-          if (pending.joined || pending.submitted !== false) {
-            setUnsubmitted(null);
-            setRequest({
-              requestId: pending.requestId,
-              state: pending.joined ? 'committed' : 'pending',
-            });
-            if (pending.joined) {
-              setReady(true);
-              setUnconfirmed(true);
-            }
-          } else {
-            setUnsubmitted({ requestId: pending.requestId, offer: pending.offer });
+          adopt(pending.requestId, pending);
+          if (pending.joined) {
+            opensItself.current = false;
+            setReady(true);
+            setUnconfirmed(true);
           }
         } else if (pending?.requestId && !pending.joined) {
-          setOtherPending({ requestId: pending.requestId });
+          const { requestId, submitted } = pending;
+          const state = await previousState(runtime, offer.workspaceId, requestId, submitted);
+          if (!disposed && sameLogin()) meetPrevious(requestId, state);
         }
       })
       .catch((cause: unknown) => {
-        if (!disposed) {
-          if (isUpgradeRequired(cause)) {
+        if (!disposed && sameLogin()) {
+          if (hasFailureCode(cause, 'upgrade-required')) {
             setUpgradeRequired(true);
             return;
           }
@@ -623,18 +489,22 @@ function JoinSession({
     return () => {
       disposed = true;
     };
-  }, [runtime, accountId, offer]);
+  }, [runtime, accountId, offer, sameLogin]);
   const confirmed = ready && !unconfirmed;
   useEffect(() => {
-    if (confirmed && accountId) offerAddPhonePrompt(localStorage, accountId, offer.workspaceId);
+    if (confirmed && accountId)
+      recordE2eeArrival(localStorage, accountId, offer.workspaceId, 'joined');
   }, [confirmed, accountId, offer.workspaceId]);
   const requestId = request?.requestId;
-  const requestTerminal = request ? ['rejected', 'cancelled'].includes(request.state) : false;
+  /** What became of the person's own cancel, also one from an earlier visit of this page. */
+  const withdrawal = requestId === undefined ? undefined : withdrawals.get(requestId);
+  const requestTerminal = request ? isOver(request.state) : false;
   const claimActive = Boolean(
     requestId &&
     runtime?.claimMemberJoin &&
     (!ready || unconfirmed) &&
     !requestTerminal &&
+    withdrawal !== 'sent' &&
     !budgetExceeded &&
     !upgradeRequired
   );
@@ -659,6 +529,7 @@ function JoinSession({
       }, KEY_WAIT_SLOW_UI_MS);
     };
     const claim = async () => {
+      if (!sameLogin()) return;
       let delay = claimPollDelayMs(Date.now() - waitingSince);
       checking = true;
       const manual = manualPending;
@@ -669,42 +540,56 @@ function JoinSession({
           requestId,
           recoveryAnchor ?? undefined
         );
-        if (disposed) return;
+        if (disposed || !sameLogin()) return;
         setRequest((previous) =>
           previous?.requestId === requestId ? { ...previous, state: result.state } : previous
         );
+        if (!result.ready) opensItself.current = true;
         setReady(result.ready);
         setUnconfirmed(false);
         setBudgetExceeded(false);
         setError(null);
-        if (result.ready || ['rejected', 'cancelled'].includes(result.state)) return;
+        // An admission that did not go through after all: the request can be cancelled again.
+        if (result.state === 'pending')
+          setWithdrawals((all) =>
+            all.get(requestId) === 'late' ? new Map(all).set(requestId, 'failed') : all
+          );
+        if (isOver(result.state)) {
+          // Only the reply to the cancel was lost, or nothing is left to cancel.
+          toast.dismiss(cancelToastId(requestId));
+          return;
+        }
+        if (result.ready) return;
         if (result.state === 'committed') {
           committedSince ??= Date.now();
           const elapsed = Date.now() - committedSince;
-          if (elapsed >= KEY_WAIT_SLOW_UI_MS) setSlowWait(true);
-          else armSlowWait();
+          armSlowWait();
           if (elapsed < KEY_WAIT_FAST_MS) {
             delay = KEY_WAIT_INTERVALS_MS[keyWaitAttempt]!;
             keyWaitAttempt = Math.min(keyWaitAttempt + 1, KEY_WAIT_INTERVALS_MS.length - 1);
           }
         }
       } catch (cause) {
+        if (!sameLogin()) return;
         if (!disposed) {
-          if (isUpgradeRequired(cause)) {
+          if (hasFailureCode(cause, 'upgrade-required')) {
             setUpgradeRequired(true);
             setError(memberJoinFailureKey(cause));
             return;
           }
-          if (isSnapshotBudgetExceeded(cause)) {
+          if (hasFailureCode(cause, 'snapshot-budget-exceeded')) {
             setRecoveryAnchor(null);
             setBudgetExceeded(true);
-            setError(memberJoinFailureKey(cause));
+            // The link that was pasted is too old as well.
+            setError(
+              recoveryAnchor ? 'e2ee.team.recoveryAnchorInvalid' : memberJoinFailureKey(cause)
+            );
             return;
           }
           if (recoveryAnchor && !isRequestUnavailable(cause)) {
             setRecoveryAnchor(null);
             setBudgetExceeded(true);
-            setError(memberJoinFailureKey(cause));
+            setError('e2ee.team.recoveryAnchorInvalid');
             return;
           }
           setError(memberJoinFailureKey(cause));
@@ -752,46 +637,77 @@ function JoinSession({
       window.removeEventListener('online', reconnect);
       setCheckingKey(false);
     };
-  }, [runtime, offer.workspaceId, requestId, claimActive, recoveryAnchor]);
+  }, [
+    runtime,
+    offer.workspaceId,
+    requestId,
+    claimActive,
+    recoveryAnchor,
+    setWithdrawals,
+    sameLogin,
+  ]);
   const accept = async () => {
-    if (working.current || !runtime?.prepareMemberJoin) return;
+    if (working.current || !runtime?.prepareMemberJoin || !current()) return;
+    if (otherPending && offer.expiresAt <= Date.now()) {
+      setError('e2ee.team.inviteExpired');
+      return;
+    }
     working.current = true;
     setBusy(true);
     setError(null);
     if (available && pinMatches) setSubmittedPreview(available);
     try {
+      // Validate the replacement before withdrawing a request that still works.
+      const target = memberOfferWithGenesis(
+        offer,
+        available?.genesisRecordHex ??
+          submittedPreview?.genesisRecordHex ??
+          unsubmitted?.offer.genesisRecordHex
+      );
+      if (otherPending && runtime.cancelPendingMemberJoin) {
+        const { state } = await runtime.cancelPendingMemberJoin(
+          offer.workspaceId,
+          otherPending.requestId
+        );
+        if (!current()) return;
+        toast.dismiss(cancelToastId(otherPending.requestId));
+        setOtherPending(null);
+        if (state !== 'cancelled') {
+          setRequest({ requestId: otherPending.requestId, state });
+          return;
+        }
+      }
       const result = await runtime.prepareMemberJoin(
-        memberOfferWithGenesis(
-          offer,
-          available?.genesisRecordHex ??
-            submittedPreview?.genesisRecordHex ??
-            unsubmitted?.offer.genesisRecordHex
-        ),
+        target,
         linkSecret ? { linkSecret } : undefined
       );
+      if (!sameLogin()) return;
       clearPendingJoinLinkSecret(offer.token);
+      // Read back from what this device retained before switching to the waiting step:
+      // the reply could name another device, and batching avoids a jump when the code arrives.
+      const retained = await runtime.pendingMemberJoin?.(offer.workspaceId).catch(() => null);
       if (current()) {
+        if (retained?.requestId === result.requestId) setSafetyNumber(retained.safetyNumber);
         setUnsubmitted(null);
         setOtherPending(null);
         setRequest({ requestId: result.requestId, state: result.state });
       }
     } catch (cause) {
-      if (current()) setError(memberJoinFailureKey(cause));
+      if (!current()) return;
+      setError(memberJoinFailureKey(cause));
       try {
         const pending = await runtime.pendingMemberJoin?.(offer.workspaceId);
-        if (current() && pending?.requestId) {
-          if (sameMemberOffer(pending.offer, offer)) {
-            if (pending.joined || pending.submitted !== false) {
-              setUnsubmitted(null);
-              setRequest({
-                requestId: pending.requestId,
-                state: pending.joined ? 'committed' : 'pending',
-              });
-            } else {
-              setUnsubmitted({ requestId: pending.requestId, offer: pending.offer });
-            }
-          } else if (!pending.joined) setOtherPending({ requestId: pending.requestId });
+        if (!current()) return;
+        if (pending?.requestId && !sameMemberOffer(pending.offer, offer)) {
+          const { requestId, submitted, joined } = pending;
+          if (joined) return;
+          const state = await previousState(runtime, offer.workspaceId, requestId, submitted);
+          if (current()) meetPrevious(requestId, state);
+          return;
         }
+        if (pending?.requestId && adopt(pending.requestId, pending)) return;
+        // This link already carried a request of this account, and takes no second one.
+        if (managementFailureKind(cause) === 'conflict') setError('e2ee.memberJoin.linkSpent');
       } catch {
         /* Keep saved originals and the first failure. */
       }
@@ -800,47 +716,54 @@ function JoinSession({
       if (current()) setBusy(false);
     }
   };
-  /** Cancel this device's earlier, never-admitted request, then submit this invitation.
-   * An earlier request that is already being admitted is resumed instead. */
-  const cancelPreviousAndAccept = async () => {
-    if (working.current || !runtime?.cancelPendingMemberJoin || !otherPending) return;
-    working.current = true;
-    setBusy(true);
-    setError(null);
-    if (available && pinMatches) setSubmittedPreview(available);
-    let proceed = false;
+  /** Takes the request back. An admission that came first stands, and is followed as usual.
+   * The person may have left by the time either comes to light, so a toast tells them. */
+  const cancelRequest = async () => {
+    if (!requestId || !runtime?.cancelPendingMemberJoin || !sameLogin()) return;
+    const id = cancelToastId(requestId);
+    const mark = (state: MemberJoinWithdrawal) =>
+      setWithdrawals((all) => new Map(all).set(requestId, state));
+    toast.dismiss(id);
+    mark('sent');
     try {
-      const result = await runtime.cancelPendingMemberJoin(
-        offer.workspaceId,
-        otherPending.requestId
-      );
-      if (!current()) return;
-      if (result.state === 'cancelled') proceed = true;
-      else setRequest({ requestId: otherPending.requestId, state: result.state });
-      setOtherPending(null);
-    } catch (cause) {
-      if (current()) setError(memberJoinFailureKey(cause));
-    } finally {
-      working.current = false;
-      if (current()) setBusy(false);
+      const { state } = await runtime.cancelPendingMemberJoin(offer.workspaceId, requestId);
+      if (!sameLogin() || isOver(state)) return;
+      mark('late');
+      if (current()) setRequest({ requestId, state });
+      else toast(t('e2ee.memberJoin.cancelLate', { workspace }), { id, duration: 0 });
+    } catch {
+      if (!sameLogin()) return;
+      mark('failed');
+      if (current()) return;
+      toast.error(t('e2ee.memberJoin.cancelFailed', { workspace }), {
+        id,
+        description: t('e2ee.memberJoin.cancelFailedHelp'),
+        duration: 0,
+        action: { label: t('e2ee.team.checkStatus'), onClick: () => void cancelRequest() },
+      });
     }
-    if (proceed) await accept();
   };
-  // The relay or a fresh membership check can report membership after submission.
-  const memberAlready = alreadyMember || error === 'e2ee.team.alreadyMember';
   const available = preview?.status === 'available' ? preview : null;
   const displayPreview = available ?? (busy || request || ready ? submittedPreview : null);
   const pinMatches = Boolean(available && sameMemberOffer(available.offer, offer));
+  // A public preview does not yet establish who an email invitation is for.
+  const eligibleRecipient = available?.matchesRecipient ?? offer.mode === 'link';
   const hasSavedUnsubmitted = Boolean(unsubmitted);
   const native = Boolean(
     runtime?.prepareMemberJoin && runtime.pendingMemberJoin && runtime.claimMemberJoin
   );
-  const terminal = requestTerminal;
   const previewFailed = Boolean(previewError) && preview === undefined && !request && !busy;
   const previewFailure = previewFailed ? memberJoinFailureKey(previewError) : null;
-  const canOpenDesktop = canAttemptDesktopInviteHandoff();
-  const webDesktopOnly = !native && !runtime;
-  const offerReadyForDesktop = Boolean(available && pinMatches);
+  const workspaceSlug = alreadyMemberSlug ?? displayPreview?.workspaceSlug ?? null;
+  const openWorkspace = () => onWorkspaceRequested(workspaceSlug, offer.workspaceId);
+  const openRef = useLatestRef(openWorkspace);
+  useEffect(() => {
+    // The route of a workspace that the directory does not list yet leads elsewhere.
+    if (!confirmed || !alreadyMemberSlug || withdrawal || !opensItself.current || !sameLogin())
+      return;
+    opensItself.current = false;
+    if (!hasBlockingOverlay(document)) openRef.current();
+  }, [confirmed, alreadyMemberSlug, withdrawal, sameLogin, openRef]);
   const startEmailVerification = async () => {
     if (!onSendEmailVerification) {
       onEmailVerificationRequested();
@@ -855,6 +778,16 @@ function JoinSession({
       if (current()) setVerifyState('failed');
     }
   };
+  const checkEmailVerified = async () => {
+    setVerifyState('checking');
+    try {
+      await onCheckEmailVerified?.();
+      // A confirmed address has left this step by now.
+      if (current()) setVerifyState('unconfirmed');
+    } catch {
+      if (current()) setVerifyState('unchecked');
+    }
+  };
   const waitingWorkspaceMembership = Boolean(
     workspacesLoading &&
     preview?.status === 'unavailable' &&
@@ -863,57 +796,506 @@ function JoinSession({
     !ready &&
     !busy
   );
-  let message = 'e2ee.team.joinHelp';
-  if (
-    loading ||
-    recovering ||
-    waitingWorkspaceMembership ||
-    (preview === undefined && !previewFailed && !request && !busy)
-  )
-    message = 'e2ee.team.loading';
-  else if (previewFailure)
-    message =
-      previewFailure === 'e2ee.team.error.network' ? 'invite.error.network' : previewFailure;
-  else if (ready) message = 'e2ee.team.ready';
-  else if (busy) message = 'e2ee.team.joinHelp';
-  else if (alreadyMember && !request && !hasSavedUnsubmitted) message = 'e2ee.team.alreadyMember';
-  else if (!request && !hasSavedUnsubmitted && !available) message = 'e2ee.team.inviteExpired';
-  else if (!request && !hasSavedUnsubmitted && !pinMatches) message = 'e2ee.team.pinMismatch';
-  else if (webDesktopOnly && !accountId && offerReadyForDesktop)
-    message = 'e2ee.team.desktopRequired';
-  else if (!accountId) message = 'e2ee.team.signInHelp';
-  else if (!emailVerified) message = 'e2ee.team.verifyHelp';
-  else if (!native) message = runtime ? 'e2ee.team.joinUpgrade' : 'e2ee.team.desktopRequired';
-  else if (otherPending && !request) message = 'e2ee.team.previousJoinPending';
-  else if (terminal) message = 'e2ee.team.rejected';
-  else if (request?.state === 'committed') message = 'e2ee.team.waitingKey';
-  else if (request) message = 'e2ee.team.waitingApproval';
-  else if (available?.matchesRecipient === false) message = 'e2ee.team.wrongEmail';
-  const inviteInvalid =
-    message === 'e2ee.team.inviteExpired' || message === 'e2ee.team.pinMismatch';
-  const terminalPreviewFailure =
-    previewFailure === 'e2ee.team.unavailable' ||
-    previewFailure === 'e2ee.team.inviteExpired' ||
-    previewFailure === 'e2ee.team.inviteRevoked' ||
-    previewFailure === 'e2ee.team.alreadyMember';
+  const continueInBrowser = () => {
+    chooseBrowserForJoin(offer.token);
+    setBrowser('chosen');
+  };
+  const inBrowser = isWebE2eeShell();
+  const onAndroid = isAndroidRuntimeEnvironment();
   const wasmUnavailable =
-    (!isElectronRenderer() && !isWebAssemblyCryptoAvailable()) ||
-    error === 'e2ee.failure.wasmUnavailable.body';
-  const showDesktopHandoff =
-    !loading &&
-    !previewError &&
-    canOpenDesktop &&
-    offerReadyForDesktop &&
-    !request &&
-    (!accountId || (webDesktopOnly && emailVerified));
-  const descriptionText =
-    message === 'e2ee.team.wrongEmail' && available?.recipientEmailMasked
-      ? t('e2ee.team.wrongEmailFor', { invited: available.recipientEmailMasked })
-      : message === 'e2ee.team.desktopRequired' && !canOpenDesktop
-        ? t('e2ee.team.mobileBrowserUnsupported')
-        : t(message);
+    lacksWasmCrypto() || [error, previewFailure].includes('e2ee.failure.wasmUnavailable.body');
+  // A visitor may get this browser's runtime only by signing in, so a missing one says
+  // nothing before that.
+  const joinsHere = !wasmUnavailable && (native || (!accountId && !runtime));
+  /** Where this device cannot join: every browser but Android's can hand the link to the app. */
+  const otherHost = inBrowser && !onAndroid ? 'app' : 'elsewhere';
+
+  const currentStep = (): Step => {
+    // This device already asked, or is asking.
+    const started = Boolean(request || unsubmitted || otherPending || busy);
+    if (wasmUnavailable && (started || previewFailed)) return otherHost;
+    if (upgradeRequired) return 'upgrade';
+    if (budgetExceeded && requestId) return 'anchor';
+    if (
+      loading ||
+      recovering ||
+      waitingWorkspaceMembership ||
+      (preview === undefined && !previewFailed && !request && !busy)
+    )
+      return 'loading';
+    if (ready) return 'ready';
+    if (request) {
+      if (
+        withdrawal === 'sent' ||
+        request.state === 'cancelled' ||
+        // The person ended it, whatever the relay calls it: never put it down to the inviter.
+        (withdrawal && requestTerminal)
+      )
+        return 'cancelled';
+      if (requestTerminal || DEAD_LINK.has(error)) return 'newLink';
+      return request.state === 'committed' || withdrawal === 'late' ? 'key' : 'waiting';
+    }
+    // The relay or a fresh membership check can report membership after submission.
+    if (
+      previewFailure === 'e2ee.team.alreadyMember' ||
+      error === 'e2ee.team.alreadyMember' ||
+      (alreadyMember && !hasSavedUnsubmitted && !busy)
+    )
+      return 'member';
+    if (DEAD_LINK.has(previewFailure) || DEAD_LINK.has(error)) return 'newLink';
+    if (previewFailed) return 'failed';
+    if (!busy && (!hasSavedUnsubmitted || otherPending)) {
+      if (!pinMatches) return 'newLink';
+      // Asking without the link's secret would read as an attack on the owner's device.
+      if (offer.mode === 'link' && !linkSecret) return 'incomplete';
+    }
+    if (!started) {
+      if (!joinsHere) return isElectronRenderer() && !wasmUnavailable ? 'upgrade' : otherHost;
+      if (inBrowser && browser !== 'chosen')
+        return browser === 'asking' ? 'consent' : onAndroid ? 'android' : 'app';
+    }
+    if (!accountId) return 'signIn';
+    if (!emailVerified)
+      return ['sent', 'checking', 'unconfirmed', 'unchecked'].includes(verifyState)
+        ? 'inbox'
+        : 'verify';
+    if (available?.matchesRecipient === false) return 'wrongEmail';
+    if (otherPending && !eligibleRecipient) return 'failed';
+    return otherPending ? 'previous' : 'ask';
+  };
+  const step = currentStep();
+  // Without a connection some of these reads never answer.
+  const stalled = useDelayedFlag(step === 'loading', LOADING_STALLED_MS);
+  const cancelFailed = withdrawal === 'failed';
+  useEffect(() => {
+    // On return, the request itself offers the retry instead of the toast.
+    if (requestId && cancelFailed && step === 'waiting' && sameLogin())
+      toast.dismiss(cancelToastId(requestId));
+  }, [requestId, cancelFailed, step, sameLogin]);
+
+  const knownName = displayPreview?.workspaceName || alreadyMemberName;
+  const workspace = knownName || t('e2ee.join.unnamed');
+  /** Where the name begins the sentence. */
+  const workspaceFirst = knownName || t('e2ee.join.unnamedFirst');
+  const quiet = (label: string, onClick: () => void) => (
+    <Button variant="ghost" size="small" onClick={onClick}>
+      {t(label)}
+    </Button>
+  );
+  const notNow = quiet('e2ee.memberJoin.notNow', onHomeRequested);
+  const backHome = quiet('e2ee.team.home', onHomeRequested);
+  const problem = (message: string | null) =>
+    message && (
+      <p role="status" {...stylex.props(styles.problem)}>
+        {t(message, { workspace })}
+      </p>
+    );
+  const switchAccount = onSwitchAccountRequested ?? onEmailVerificationRequested;
+  const signedInAs = email && <E2eeSignedInAs email={email} onSwitch={switchAccount} />;
+  const homeAction = (
+    <Button size="large" onClick={onHomeRequested}>
+      {t('e2ee.team.home')}
+    </Button>
+  );
+  const askForLink = (message: string) => (
+    <Accordion.Root>
+      <Accordion.Item>
+        <Accordion.Trigger>{t('e2ee.memberJoin.askForLink')}</Accordion.Trigger>
+        <Accordion.Panel keepMounted>
+          <E2eeCopyMessage message={message} />
+        </Accordion.Panel>
+      </Accordion.Item>
+    </Accordion.Root>
+  );
+  /** A check that failed runs again by itself; this only spares the wait. */
+  const checkAgain = error && (
+    <Button size="large" disabled={checkingKey} onClick={() => wake.current?.(true, true)}>
+      {checkingKey && <Spinner size="small" label={null} />}
+      {t('e2ee.team.checkStatus')}
+    </Button>
+  );
+  const late = withdrawal === 'late' ? 'e2ee.memberJoin.cancelLate' : null;
+
+  const view = (): ComponentProps<typeof E2eeStep> => {
+    switch (step) {
+      case 'failed':
+        return {
+          title: t('e2ee.memberJoin.failedTitle'),
+          text: t(
+            previewFailure === 'e2ee.team.retryOriginal'
+              ? 'e2ee.team.error.network'
+              : (previewFailure ?? 'e2ee.team.retryOriginal'),
+            { workspace }
+          ),
+          actions: onRetryPreview && (
+            <Button size="large" onClick={onRetryPreview}>
+              {t('common.retry')}
+            </Button>
+          ),
+          links: notNow,
+        };
+      case 'upgrade':
+        return {
+          testId: 'e2ee-upgrade-required-panel',
+          title: t('e2ee.memberJoin.upgradeTitle', { workspace }),
+          text: t(inBrowser ? 'e2ee.web.joinUpgrade' : 'e2ee.team.joinUpgrade'),
+          actions: inBrowser ? (
+            <Button size="large" onClick={() => window.location.reload()}>
+              {t('common.refresh')}
+            </Button>
+          ) : (
+            <Button size="large" render={<E2eeDownloadLink />}>
+              {t('e2ee.team.updateClient')}
+            </Button>
+          ),
+          links: notNow,
+        };
+      case 'anchor':
+        return {
+          testId: 'e2ee-recovery-anchor-panel',
+          title: t('e2ee.memberJoin.anchorTitle'),
+          text: t('e2ee.team.snapshotBudgetExceeded', { workspace }),
+          children: (
+            <>
+              <div {...stylex.props(styles.field)}>
+                <label htmlFor="e2ee-recovery-anchor-input" {...stylex.props(styles.label)}>
+                  {t('e2ee.team.recoveryAnchorLabel')}
+                </label>
+                <Input
+                  id="e2ee-recovery-anchor-input"
+                  data-testid="e2ee-recovery-anchor-input"
+                  value={anchorInput}
+                  onChange={(event) => setAnchorInput(event.target.value)}
+                  placeholder={t('e2ee.team.recoveryAnchorPlaceholder')}
+                  aria-invalid={error === 'e2ee.team.recoveryAnchorInvalid' || undefined}
+                />
+                {error !== 'e2ee.team.snapshotBudgetExceeded' && problem(error)}
+              </div>
+              {askForLink(t('e2ee.memberJoin.anchorMessage', { workspace }))}
+            </>
+          ),
+          actions: (
+            <Button
+              size="large"
+              data-testid="e2ee-recovery-anchor-submit"
+              disabled={checkingKey}
+              onClick={() => {
+                const parsed = parseRecoveryAnchor(anchorInput, {
+                  workspaceId: offer.workspaceId,
+                  genesisHash: offer.genesisHash,
+                });
+                if (!parsed) {
+                  setError('e2ee.team.recoveryAnchorInvalid');
+                  return;
+                }
+                setError(null);
+                setRecoveryAnchor(parsed);
+                setBudgetExceeded(false);
+              }}
+            >
+              {t('e2ee.team.retry')}
+            </Button>
+          ),
+          links: backHome,
+        };
+      case 'newLink':
+        return {
+          title: t('e2ee.memberJoin.newLink'),
+          text: t(
+            requestTerminal
+              ? 'e2ee.team.rejected'
+              : DEAD_LINK.has(error)
+                ? error!
+                : (previewFailure ??
+                  (available ? 'e2ee.team.pinMismatch' : 'e2ee.team.inviteExpired')),
+            { workspace }
+          ),
+          children: (
+            <div {...stylex.props(styles.field)}>
+              <E2eeCopyMessage
+                variant="primary"
+                message={t('e2ee.memberJoin.newLinkMessage', { workspace })}
+              />
+              {notNow}
+            </div>
+          ),
+        };
+      case 'incomplete':
+        return {
+          title: t('e2ee.memberJoin.incomplete'),
+          text: t('e2ee.memberJoin.incompleteHelp'),
+          links: notNow,
+        };
+      case 'app':
+        return {
+          title: t('e2ee.team.joinTitle', { workspace }),
+          text: t('e2ee.team.desktopRequired', { workspace: workspaceFirst }),
+          children: wasmUnavailable && <E2eeWasmUnavailableCard />,
+          note: t('e2ee.memberJoin.appNote'),
+          actions: (
+            <>
+              <Button size="large" render={<E2eeDownloadLink />}>
+                {t('e2ee.team.downloadDesktop')}
+              </Button>
+              <Button
+                size="large"
+                variant="secondary"
+                onClick={() => window.location.assign(desktopMemberJoinLink(offer, linkSecret))}
+              >
+                {t('e2ee.team.openDesktop')}
+              </Button>
+            </>
+          ),
+          links: joinsHere && quiet('e2ee.memberJoin.useBrowser', () => setBrowser('asking')),
+        };
+      case 'android':
+        return {
+          title: t('e2ee.team.joinTitle', { workspace }),
+          text: t('e2ee.memberJoin.android'),
+          note: t('e2ee.memberJoin.androidNote', { workspace }),
+          actions: (
+            <Button size="large" data-testid="e2ee-invitation-browser" onClick={continueInBrowser}>
+              {t('e2ee.memberJoin.continueInBrowser')}
+            </Button>
+          ),
+          links: notNow,
+        };
+      case 'elsewhere':
+        return {
+          title: t('e2ee.team.joinTitle', { workspace }),
+          text: t('e2ee.team.mobileBrowserUnsupported', { workspace }),
+          children: (
+            <>
+              {wasmUnavailable && <E2eeWasmUnavailableCard />}
+              <div>
+                <CopyCodeButton
+                  variant="primary"
+                  value={memberInvitationUrl(offer, linkSecret)}
+                  label={t('e2ee.team.copyLink')}
+                />
+              </div>
+            </>
+          ),
+          links: notNow,
+        };
+      case 'signIn':
+        return {
+          title: t('e2ee.memberJoin.signInTitle', { workspace }),
+          text: t('e2ee.team.signInHelp'),
+          note:
+            available?.recipientEmailMasked &&
+            t('e2ee.memberJoin.signInFor', { invited: available.recipientEmailMasked }),
+          actions: (
+            <Button size="large" onClick={onSignInRequested}>
+              {t('e2ee.team.signIn')}
+            </Button>
+          ),
+          links: notNow,
+        };
+      case 'verify':
+        return {
+          title: t('e2ee.memberJoin.verifyTitle'),
+          text: t('e2ee.team.verifyHelp', { email }),
+          children: verifyState === 'failed' && problem('e2ee.team.verifyFailed'),
+          actions: (
+            <Button
+              size="large"
+              disabled={verifyState === 'sending'}
+              onClick={() => void startEmailVerification()}
+            >
+              {verifyState === 'sending' && <Spinner size="small" label={null} />}
+              {t('e2ee.team.verify')}
+            </Button>
+          ),
+          links: (
+            <>
+              {quiet('e2ee.team.switchAccount', switchAccount)}
+              {notNow}
+            </>
+          ),
+        };
+      case 'inbox':
+        return {
+          title: t('e2ee.memberJoin.inboxTitle'),
+          text: t('e2ee.team.verifySent', { email }),
+          children:
+            verifyState === 'unconfirmed'
+              ? problem('e2ee.memberJoin.notVerifiedYet')
+              : verifyState === 'unchecked' && problem('e2ee.team.error.network'),
+          actions: onCheckEmailVerified && (
+            <Button
+              size="large"
+              disabled={verifyState === 'checking'}
+              onClick={() => void checkEmailVerified()}
+            >
+              {verifyState === 'checking' && <Spinner size="small" label={null} />}
+              {t('e2ee.memberJoin.openedEmail')}
+            </Button>
+          ),
+          links: (
+            <>
+              {quiet('e2ee.memberJoin.sendAgain', () => void startEmailVerification())}
+              {quiet('e2ee.team.switchAccount', switchAccount)}
+              {notNow}
+            </>
+          ),
+        };
+      case 'previous':
+        return {
+          title: t('e2ee.team.previousJoinPending', { workspace }),
+          text: t('e2ee.memberJoin.previousHelp'),
+          children: problem(error),
+          actions: (
+            <Button
+              size="large"
+              data-testid="e2ee-invitation-cancel-previous"
+              disabled={busy}
+              onClick={() => void accept()}
+            >
+              {busy && <Spinner size="small" label={null} />}
+              {t('e2ee.team.cancelPreviousJoin')}
+            </Button>
+          ),
+          links: notNow,
+          footer: signedInAs,
+        };
+      case 'wrongEmail':
+        return {
+          title: t('e2ee.memberJoin.wrongEmailTitle'),
+          text: available?.recipientEmailMasked
+            ? t('e2ee.team.wrongEmailFor', { invited: available.recipientEmailMasked, workspace })
+            : t('e2ee.team.wrongEmail', { workspace }),
+          actions: (
+            <Button size="large" onClick={switchAccount}>
+              {t('e2ee.team.switchAccount')}
+            </Button>
+          ),
+          links: notNow,
+          footer: email && <E2eeSignedInAs email={email} />,
+        };
+      case 'waiting':
+        // Someone trying to withdraw must not be prompted to ask for approval instead.
+        if (cancelFailed)
+          return {
+            title: t('e2ee.memberJoin.cancelFailed', { workspace }),
+            text: t('e2ee.memberJoin.cancelFailedHelp'),
+            actions: runtime?.cancelPendingMemberJoin && (
+              <Button size="large" onClick={() => void cancelRequest()}>
+                {t('e2ee.team.checkStatus')}
+              </Button>
+            ),
+            links: backHome,
+          };
+        return {
+          title: t('e2ee.team.waitingApproval'),
+          text: t('e2ee.memberJoin.waitingReturn', { workspace }),
+          children: (
+            <div {...stylex.props(styles.waiting)}>
+              {problem(error)}
+              <Accordion.Root>
+                <Accordion.Item>
+                  <Accordion.Trigger>{t('e2ee.memberJoin.remind')}</Accordion.Trigger>
+                  <Accordion.Panel>
+                    <E2eeCopyMessage
+                      message={t('e2ee.memberJoin.waitingMessage', { workspace, email })}
+                    />
+                  </Accordion.Panel>
+                </Accordion.Item>
+                {safetyNumber && (
+                  <Accordion.Item>
+                    <Accordion.Trigger>{t('e2ee.memberJoin.callCode')}</Accordion.Trigger>
+                    <Accordion.Panel keepMounted>
+                      <div {...stylex.props(styles.field)}>
+                        {t('e2ee.memberJoin.readOutCode', { workspace })}
+                        <E2eeCodeToCompare code={safetyNumber} />
+                      </div>
+                    </Accordion.Panel>
+                  </Accordion.Item>
+                )}
+              </Accordion.Root>
+            </div>
+          ),
+          actions: checkAgain || homeAction,
+          links: (
+            <>
+              {error && backHome}
+              {runtime?.cancelPendingMemberJoin &&
+                quiet('e2ee.memberJoin.cancel', () => void cancelRequest())}
+            </>
+          ),
+        };
+      case 'cancelled':
+        return {
+          title: t('e2ee.memberJoin.cancelled'),
+          text: t('e2ee.memberJoin.cancelledHelp'),
+          children: askForLink(t('e2ee.memberJoin.cancelledMessage', { workspace })),
+          actions: homeAction,
+        };
+      case 'key':
+        return {
+          title: t('e2ee.team.waitingKey', { workspace }),
+          children: (
+            <>
+              {problem(late)}
+              {error ? (
+                problem(error)
+              ) : (
+                <E2eeWaitingLine>{t('e2ee.memberJoin.waitingForKey')}</E2eeWaitingLine>
+              )}
+              {slowWait && !error && (
+                <>
+                  <div role="status" {...stylex.props(styles.field)}>
+                    {t('e2ee.team.waitingKeySlow', { workspace })}
+                  </div>
+                  <E2eeCopyMessage
+                    variant="primary"
+                    message={t('e2ee.memberJoin.keyMessage', { workspace })}
+                  />
+                </>
+              )}
+            </>
+          ),
+          actions: checkAgain,
+          links: backHome,
+        };
+      case 'member':
+        return {
+          title: t('e2ee.team.alreadyMember', { workspace }),
+          children: problem(late),
+          actions: (
+            <E2eeNamedButton size="large" onClick={openWorkspace}>
+              {t('e2ee.team.openWorkspace', { workspace })}
+            </E2eeNamedButton>
+          ),
+          links: backHome,
+        };
+      default:
+        return {
+          title: t('e2ee.team.joinTitle', { workspace }),
+          text: t('e2ee.team.joinHelp', { workspace: workspaceFirst }),
+          children: (
+            <>
+              {signedInAs}
+              {problem(error)}
+            </>
+          ),
+          actions: (
+            <Button
+              size="large"
+              data-testid="e2ee-invitation-submit"
+              disabled={busy}
+              onClick={() => void accept()}
+            >
+              {busy && <Spinner size="small" label={null} />}
+              {t('e2ee.team.submit')}
+            </Button>
+          ),
+          links: notNow,
+        };
+    }
+  };
   return (
-    <main data-testid="e2ee-invitation" {...stylex.props(styles.page)}>
+    <>
       {watchClaim && accountId && requestId && claimActive && (
         <MemberClaimHint
           key={requestId}
@@ -922,300 +1304,45 @@ function JoinSession({
           wake={wake}
         />
       )}
-      <div {...stylex.props(styles.card)}>
-        <Card.Root>
-          <Card.Header>
-            {request && !ready && !terminal && (
-              <div {...stylex.props(styles.art)}>
-                <E2eeMemberWaitingArt />
-              </div>
-            )}
-            <Card.Title as="h1">
-              {displayPreview?.workspaceName
-                ? t('e2ee.team.joinTitle', { workspace: displayPreview.workspaceName })
-                : t('e2ee.team.join')}
-            </Card.Title>
-            {message !== 'e2ee.team.waitingKey' &&
-              !(message === 'e2ee.team.loading' && (upgradeRequired || wasmUnavailable)) && (
-                <Card.Description>{descriptionText}</Card.Description>
-              )}
-          </Card.Header>
-          <div {...stylex.props(styles.stack)}>
-            {!loading &&
-              accountId &&
-              emailVerified &&
-              native &&
-              (pinMatches || request || busy) &&
-              !terminal && (
-                <JoinProgress
-                  current={ready ? 4 : request?.state === 'committed' ? 2 : request ? 1 : 0}
-                />
-              )}
-            {!accountId &&
-              !loading &&
-              !previewError &&
-              webDesktopOnly &&
-              !showDesktopHandoff &&
-              offerReadyForDesktop && (
-                <p {...stylex.props(styles.muted)}>
-                  {t('e2ee.team.desktopHint')}{' '}
-                  <a
-                    href={DESKTOP_DOWNLOAD_URL}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    {...stylex.props(styles.link)}
-                  >
-                    {t('e2ee.team.downloadDesktop')}
-                  </a>
-                </p>
-              )}
-            {verifyState === 'sent' && email && (
-              <p role="status" {...stylex.props(styles.muted)}>
-                {t('e2ee.team.verifySent', { email })}
-              </p>
-            )}
-            {verifyState === 'failed' && (
-              <p role="status" {...stylex.props(styles.muted)}>
-                {t('e2ee.team.verifyFailed')}
-              </p>
-            )}
-            {wasmUnavailable ? (
-              <E2eeWasmUnavailableCard />
-            ) : upgradeRequired ? (
-              <div data-testid="e2ee-upgrade-required-panel" {...stylex.props(styles.waitingPanel)}>
-                <p role="status" {...stylex.props(styles.muted)}>
-                  {t(isWebE2eeShell() ? 'e2ee.web.joinUpgrade' : 'e2ee.team.joinUpgrade')}
-                </p>
-                <div {...stylex.props(styles.actions)}>
-                  {isWebE2eeShell() ? (
-                    <Button onClick={() => window.location.reload()}>{t('common.refresh')}</Button>
-                  ) : (
-                    <Button
-                      render={
-                        <a href={DESKTOP_DOWNLOAD_URL} target="_blank" rel="noopener noreferrer" />
-                      }
-                    >
-                      {t('e2ee.team.updateClient', 'Update Lody')}
-                    </Button>
-                  )}
-                </div>
-              </div>
-            ) : budgetExceeded && requestId ? (
-              <div data-testid="e2ee-recovery-anchor-panel" {...stylex.props(styles.waitingPanel)}>
-                {error && (
-                  <p id="e2ee-recovery-anchor-error" role="status" {...stylex.props(styles.muted)}>
-                    {t(error)}
-                  </p>
-                )}
-                <label htmlFor="e2ee-recovery-anchor-input" {...stylex.props(styles.muted)}>
-                  {t('e2ee.team.recoveryAnchorLabel')}
-                </label>
-                <input
-                  id="e2ee-recovery-anchor-input"
-                  data-testid="e2ee-recovery-anchor-input"
-                  type="text"
-                  value={anchorInput}
-                  onChange={(event) => setAnchorInput(event.target.value)}
-                  placeholder={t('e2ee.team.recoveryAnchorPlaceholder')}
-                  aria-invalid={error === 'e2ee.team.recoveryAnchorInvalid' || undefined}
-                  aria-describedby={error ? 'e2ee-recovery-anchor-error' : undefined}
-                  {...stylex.props(styles.anchorInput)}
-                />
-                <div {...stylex.props(styles.actions)}>
-                  <Button
-                    data-testid="e2ee-recovery-anchor-submit"
-                    disabled={checkingKey}
-                    onClick={() => {
-                      const parsed = parseRecoveryAnchor(anchorInput, {
-                        workspaceId: offer.workspaceId,
-                        genesisHash: offer.genesisHash,
-                      });
-                      if (!parsed) {
-                        setError('e2ee.team.recoveryAnchorInvalid');
-                        return;
-                      }
-                      setError(null);
-                      setRecoveryAnchor(parsed);
-                      setBudgetExceeded(false);
-                    }}
-                  >
-                    {t('e2ee.team.retry')}
-                  </Button>
-                </div>
-              </div>
-            ) : message === 'e2ee.team.waitingKey' ? (
-              <div {...stylex.props(styles.waitingPanel)}>
-                <h2 {...stylex.props(styles.waitingTitle)}>
-                  <Spinner size="small" />
-                  <span>{t(message)}</span>
-                </h2>
-                <p {...stylex.props(styles.muted)}>{t('e2ee.team.waitingKeyGuide')}</p>
-                {error ? (
-                  <p role="status" {...stylex.props(styles.muted)}>
-                    {t(error)}
-                  </p>
-                ) : (
-                  slowWait && (
-                    <p role="status" {...stylex.props(styles.muted)}>
-                      {t('e2ee.team.waitingKeySlow')}
-                    </p>
-                  )
-                )}
-                <div {...stylex.props(styles.actions)}>
-                  <Button disabled={checkingKey} onClick={() => wake.current?.(true, true)}>
-                    {checkingKey && <Spinner size="small" />}
-                    {t('e2ee.team.checkKeyAgain')}
-                  </Button>
-                </div>
-              </div>
-            ) : (
-              error && (
-                <p role="status" {...stylex.props(styles.muted)}>
-                  {t(error)}
-                </p>
-              )
-            )}
-            <div {...stylex.props(styles.actions)}>
-              {previewFailed && !terminalPreviewFailure && onRetryPreview && (
-                <Button onClick={onRetryPreview}>{t('common.retry')}</Button>
-              )}
-              {showDesktopHandoff && (
-                <>
-                  <Button
-                    onClick={() =>
-                      attemptDesktopInviteHandoff(desktopMemberJoinLink(offer, linkSecret))
-                    }
-                  >
-                    {t('e2ee.team.openDesktop')}
-                  </Button>
-                  <Button
-                    variant="secondary"
-                    render={
-                      <a href={DESKTOP_DOWNLOAD_URL} target="_blank" rel="noopener noreferrer" />
-                    }
-                  >
-                    {t('e2ee.team.downloadDesktop')}
-                  </Button>
-                </>
-              )}
-              {!accountId && !loading && !previewError && !inviteInvalid && (
-                <Button
-                  variant={showDesktopHandoff ? 'secondary' : 'primary'}
-                  onClick={onSignInRequested}
-                >
-                  {t('e2ee.team.signIn')}
-                </Button>
-              )}
-              {!loading && accountId && !emailVerified && !inviteInvalid && (
-                <Button
-                  disabled={verifyState === 'sending'}
-                  onClick={() => void startEmailVerification()}
-                >
-                  {verifyState === 'sending' && <Spinner size="small" />}
-                  {t('e2ee.team.verify')}
-                </Button>
-              )}
-              {!loading &&
-                !wasmUnavailable &&
-                accountId &&
-                emailVerified &&
-                native &&
-                !recovering &&
-                !ready &&
-                !memberAlready &&
-                !terminal &&
-                pinMatches &&
-                available?.matchesRecipient !== false &&
-                !request &&
-                otherPending &&
-                runtime?.cancelPendingMemberJoin && (
-                  <Button
-                    data-testid="e2ee-invitation-cancel-previous"
-                    disabled={busy}
-                    onClick={() => void cancelPreviousAndAccept()}
-                  >
-                    {t('e2ee.team.cancelPreviousJoin')}
-                  </Button>
-                )}
-              {!loading &&
-                !wasmUnavailable &&
-                accountId &&
-                emailVerified &&
-                native &&
-                !recovering &&
-                !ready &&
-                (!memberAlready ||
-                  busy ||
-                  (hasSavedUnsubmitted && error !== 'e2ee.team.alreadyMember')) &&
-                !terminal &&
-                (pinMatches || hasSavedUnsubmitted || busy) &&
-                available?.matchesRecipient !== false &&
-                !request &&
-                !(otherPending && runtime?.cancelPendingMemberJoin) && (
-                  <Button
-                    data-testid="e2ee-invitation-submit"
-                    disabled={busy}
-                    onClick={() => void accept()}
-                  >
-                    {t(offer.mode === 'email' ? 'e2ee.team.accept' : 'e2ee.team.submit')}
-                  </Button>
-                )}
-              {!loading && request && request.state !== 'committed' && !ready && !terminal && (
-                <Button
-                  variant="secondary"
-                  disabled={checkingKey}
-                  onClick={() => {
-                    wake.current?.(true, true);
-                  }}
-                >
-                  {checkingKey && <Spinner size="small" />}
-                  {t('e2ee.team.checkStatus')}
-                </Button>
-              )}
-              {!loading &&
-                (ready || (memberAlready && !request && !hasSavedUnsubmitted && !busy)) && (
-                  <Button
-                    onClick={() =>
-                      onWorkspaceRequested(
-                        alreadyMemberSlug ?? displayPreview?.workspaceSlug ?? null,
-                        offer.workspaceId
-                      )
-                    }
-                  >
-                    {t('e2ee.team.openWorkspace')}
-                  </Button>
-                )}
-              {!loading &&
-                !recovering &&
-                accountId &&
-                emailVerified &&
-                available?.matchesRecipient === false &&
-                !request && (
-                  <Button
-                    variant="secondary"
-                    onClick={onSwitchAccountRequested ?? onEmailVerificationRequested}
-                  >
-                    {t('e2ee.team.switchAccount')}
-                  </Button>
-                )}
-              <Button variant="secondary" onClick={onHomeRequested}>
-                {t('e2ee.team.home')}
-              </Button>
-            </div>
-            {email && (
-              <p
-                data-testid="e2ee-invitation-account"
-                {...stylex.props(
-                  styles.signedInNote,
-                  message === 'e2ee.team.wrongEmail' && styles.signedInNoteEmphasis
-                )}
-              >
-                {t('e2ee.team.signedInAs', { email })}
-              </p>
-            )}
+      <E2eePairingPage step={step} stepTestId="e2ee-invitation" private={false}>
+        {step === 'loading' ? (
+          <div {...stylex.props(styles.loading)}>
+            <E2eeWaitingLine>{t('e2ee.team.loading')}</E2eeWaitingLine>
+            {stalled && backHome}
           </div>
-        </Card.Root>
-      </div>
-    </main>
+        ) : step === 'consent' ? (
+          <E2eeBrowserConsent
+            workspaceName={workspace}
+            onConfirm={continueInBrowser}
+            onGetApp={() => setBrowser('undecided')}
+          />
+        ) : step === 'ready' ? (
+          <div {...stylex.props(styles.arrival)}>
+            <E2eeOpenInvitation />
+            <E2eeStep
+              title={
+                <span {...stylex.props(styles.welcome)}>
+                  {t('e2ee.memberJoin.welcome', { workspace })}
+                </span>
+              }
+              actions={
+                <Button
+                  size="large"
+                  aria-label={t('e2ee.team.openWorkspace', { workspace })}
+                  onClick={openWorkspace}
+                >
+                  {t('common.open')}
+                </Button>
+              }
+              links={backHome}
+            >
+              {problem(late)}
+            </E2eeStep>
+          </div>
+        ) : (
+          <E2eeStep {...view()} />
+        )}
+      </E2eePairingPage>
+    </>
   );
 }

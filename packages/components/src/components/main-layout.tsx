@@ -4,6 +4,7 @@ import { MagpieImportDialogContainer } from './settings/magpie-import-dialog-con
 import { useWorkspaceBadge } from '@/hooks/use-workspace-badge';
 import { useAgentRoleSchemaReconciliation } from '@/hooks/use-agent-role-schema-reconciliation';
 import { useE2eeDeviceNotesWriter } from '@/hooks/use-e2ee-device-notes';
+import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { currentWorkspaceSlugAtom } from '@/atoms/workspace-context';
 import { useWorkspaceWindowOwner, WorkspaceWindowOwnerContext } from '@/lib/desktop-window';
 import { type ReactNode, lazy, Suspense, useEffect, useState, useLayoutEffect } from 'react';
@@ -98,6 +99,26 @@ function E2eeDeviceNotesWriter() {
   return null;
 }
 
+// Only encrypted workspaces load it.
+const E2eeJoinRequests = lazy(() =>
+  import('./e2ee-join-requests').then((module) => ({ default: module.E2eeJoinRequests }))
+);
+
+function OpenWorkspaceJoinRequests() {
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  if (runtime?.contentMode !== 'e2ee' || !runtime.accountId) return null;
+  const { accountId, workspaceId } = runtime;
+  return (
+    <Suspense fallback={null}>
+      <E2eeJoinRequests
+        key={`${accountId}:${workspaceId}`}
+        accountId={accountId}
+        workspaceId={workspaceId}
+      />
+    </Suspense>
+  );
+}
+
 function ScheduleRegistrySync() {
   useScheduleRegistrySync();
   return null;
@@ -143,6 +164,7 @@ export function MainLayout({
           {owner && workspaceReady ? <WorkspaceBadge /> : null}
           {owner && workspaceReady ? <AgentRoleSchemaReconciliation /> : null}
           {owner && workspaceReady ? <E2eeDeviceNotesWriter /> : null}
+          {workspaceReady ? <OpenWorkspaceJoinRequests /> : null}
           {workspaceReady ? <BugReportDialogContainer /> : null}
           <JoinCommunityDialogContainer />
           <StuckConnectionBannerContainer />

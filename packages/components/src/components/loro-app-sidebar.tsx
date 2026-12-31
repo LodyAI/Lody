@@ -18,7 +18,9 @@ import {
   toggleTaskMachineSelection,
   toggleTaskOwnerSelection,
 } from '@/lib/session-visibility';
-import { E2eeDeviceRequestsButton } from '@/components/pages/e2ee-automatic-pairing';
+import { E2eeDeviceRequestsButton } from '@/components/pages/e2ee-device-requests-button';
+import { E2eeAddDeviceMenuItems } from '@/components/e2ee-add-device-menu-items';
+import { E2eeNotOpenHere } from '@/components/e2ee/e2ee-not-open-here';
 import { E2eeSettingsIcon } from './settings/e2ee/security-state';
 import { openSessionOnModifiedClick } from '@/lib/desktop-window';
 import { buildSessionLink } from '@lody/shared/session-link';
@@ -477,7 +479,10 @@ import {
 } from '@/components/sidebar-updated-session-list';
 import { SidebarPromoBannerHost } from '@/components/sidebar-promo-banner';
 import { useSidebarDesktopUpdate } from '@/components/sidebar-update-banner';
-import { useIsMobile } from '@/hooks/use-mobile';
+import { useIsHandheldScanner, useIsMobile } from '@/hooks/use-mobile';
+import { useEncryptedWorkspaceAccess } from '@/hooks/use-encrypted-workspace-access';
+import { useMayInvite } from '@/hooks/use-may-invite';
+import { someoneWaitsToJoinAtom } from '@/atoms/member-join-standing';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import { canManageWorkspaceProject, useWorkspaceProjects } from '@/hooks/use-workspace-projects';
 import { useOrganization } from '@/hooks/useOrganization';
@@ -5329,6 +5334,8 @@ export function LoroAppSidebar({
       ? activeOrganization.members?.length
       : undefined) ??
     (sharingMembers.length || null);
+  const { unopened: unopenedWorkspaces } = useEncryptedWorkspaceAccess();
+  const device = useIsHandheldScanner() ? 'phone' : 'computer';
   const listedWorkspaces = useMemo<LoroSidebarWorkspace[]>(() => {
     return workspaceNavigation.workspaces
       .filter((org) => Boolean(org))
@@ -5340,13 +5347,18 @@ export function LoroAppSidebar({
         planTier: planTierByWorkspaceId.get(org.id) ?? null,
         memberCount: org.id === resolvedWorkspaceId ? memberCount : null,
         encrypted: isListedEncryptedWorkspace(org),
+        detail: unopenedWorkspaces.some((item) => item.workspaceId === org.id) ? (
+          <E2eeNotOpenHere workspaceId={org.id} device={device} />
+        ) : undefined,
       }));
   }, [
     memberCount,
     resolvedWorkspaceId,
+    device,
     multiWorkspaceAvailable,
     workspaceNavigation.workspaces,
     planTierByWorkspaceId,
+    unopenedWorkspaces,
   ]);
   const localWorkspaceMenu = useLocalWorkspaceMenu({
     currentWorkspaceId: resolvedWorkspaceId || null,
@@ -5706,11 +5718,15 @@ export function LoroAppSidebar({
     void router.navigate({ to: '/workspace/create', search: { allowExisting: true } });
   }, [closeMobileDrawer, router]);
 
+  const someoneWaitsToJoin = useAtomValue(someoneWaitsToJoinAtom);
   const handleSettingsClicked = useCallback(() => {
     if (!workspaceSlug) return;
     closeMobileDrawer();
-    openSettings();
-  }, [closeMobileDrawer, openSettings, workspaceSlug]);
+    // Where the dot on the gear leads.
+    openSettings(someoneWaitsToJoin ? 'people' : undefined);
+  }, [closeMobileDrawer, openSettings, someoneWaitsToJoin, workspaceSlug]);
+
+  const mayInvite = useMayInvite();
 
   const handleInviteClicked = useCallback(() => {
     if (!workspaceSlug) return;
@@ -5959,7 +5975,12 @@ export function LoroAppSidebar({
         currentWorkspaceId={resolvedWorkspaceId}
         scrollStateKey={workspaceSlug}
         workspaceSwitcherEnabled={multiWorkspaceAvailable || localWorkspaceMenu.enabled}
-        workspaceMenuItems={localWorkspaceMenu.menuItems}
+        workspaceMenuItems={
+          <>
+            <E2eeAddDeviceMenuItems />
+            {localWorkspaceMenu.menuItems}
+          </>
+        }
         workspaceCloudActionsEnabled={multiWorkspaceAvailable}
         connectionUiState={connectionUiState}
         offlineDetail={<E2eeOfflineSummary workspaceId={resolvedWorkspaceId} />}
@@ -5999,7 +6020,7 @@ export function LoroAppSidebar({
             />
           ) : undefined
         }
-        deviceRequestsBanner={<E2eeDeviceRequestsButton {...stylex.props(themeStyles.glyph)} />}
+        deviceRequestsBanner={<E2eeDeviceRequestsButton xstyle={themeStyles.glyph} />}
         topContent={localProjectsTopContent ?? undefined}
         desktopFilterAction={sidebarFilterMenu ?? undefined}
         afterSessionListContent={sidebarChatsContent ?? undefined}
@@ -6111,7 +6132,7 @@ export function LoroAppSidebar({
         onSettingsClicked={handleSettingsClicked}
         onSettingsIntent={() => preloadSettings()}
         settingsIcon={<E2eeSettingsIcon />}
-        onInviteClicked={handleInviteClicked}
+        onInviteClicked={mayInvite ? handleInviteClicked : undefined}
         onLinkRepoClicked={handleLinkRepoClicked}
         overlay={overlay}
         rail={

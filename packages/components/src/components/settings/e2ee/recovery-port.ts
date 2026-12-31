@@ -2,6 +2,7 @@ import { useAtomValue } from 'jotai';
 import { createContext, useContext, useState, type ComponentType } from 'react';
 import { e2eeRecoveryVaultFeatureEnabledAtom } from '@/atoms/settings';
 import { getIpcServices } from '@/lib/electron-ipc-client';
+import type { LedgerDevices } from './backed-up-elsewhere';
 import { desktopRecoveryPort } from './recovery-desktop-port';
 
 /**
@@ -141,6 +142,9 @@ export type RecoveryPort = {
 export type RecoveryReplacementStep = 'setup' | 'revoke';
 export type RecoveryReplacementResult = {
   readonly outcome: RecoveryCommitOutcome;
+  /** With `Committed`: the ids of the workspaces that the new vault was proved to open.
+   * The service lists the workspaces, so one it left out is only missing here. */
+  readonly proven?: readonly string[];
   /** Workspace that stopped the replacement when `outcome === 'Pending'`. */
   readonly workspace?: string;
   readonly step?: RecoveryReplacementStep;
@@ -259,6 +263,8 @@ export const E2eeRecoveryHostContext = createContext<E2eeRecoveryHost | null>(nu
 export type RecoverySectionPlacement = {
   /** The open workspace, which then leads the section with its own status and action. */
   workspaceId?: string;
+  /** Of the open workspace. */
+  ledgerDevices?: LedgerDevices;
   /** Opens another workspace that this device cannot back up from here. */
   onOpenOtherWorkspace?: (workspaceId: string) => void;
   /** For someone who cannot open a workspace: no backup lists or setup. */

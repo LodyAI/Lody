@@ -16,38 +16,92 @@ import {
 } from './notification-permission'
 import { showNativeNotification } from './notification-delivery'
 
-const DEVICE_PAIRING_COPY: Record<SupportedLanguage, { title: string; body: string }> = {
+type DevicePairingCopy = { title: string; body: string }
+
+/** What the waiting device needs: a phone scans a code from here, a computer shows its own. */
+const DEVICE_PAIRING_COPY: Record<
+  SupportedLanguage,
+  { phone: DevicePairingCopy; computer: DevicePairingCopy }
+> = {
   en: {
-    title: 'Device approval requested',
-    body: 'Open Lody and compare the codes on both of your devices before authorizing.'
+    phone: {
+      title: 'Did you just open Lody on a phone?',
+      body: 'Click to show the code it needs.'
+    },
+    computer: {
+      title: 'Did you just open Lody on a computer?',
+      body: 'Click to type the code it shows.'
+    }
   },
   zh_CN: {
-    title: '新设备请求授权',
-    body: '打开 Lody，在你的两台设备上核对配对码后授权。'
+    phone: {
+      title: '你刚才是在手机上打开了 Lody 吗？',
+      body: '点击即可显示手机需要的配对码。'
+    },
+    computer: {
+      title: '你刚才是在电脑上打开了 Lody 吗？',
+      body: '点击即可输入那台电脑显示的配对码。'
+    }
   },
   zh_Hant: {
-    title: '新裝置請求授權',
-    body: '開啟 Lody，在你的兩台裝置上核對配對碼後再授權。'
+    phone: {
+      title: '你剛剛是在手機上開啟 Lody 嗎？',
+      body: '點擊即可顯示手機需要的配對碼。'
+    },
+    computer: {
+      title: '你剛剛是在電腦上開啟 Lody 嗎？',
+      body: '點擊即可輸入那台電腦顯示的配對碼。'
+    }
   },
   ja: {
-    title: '新しいデバイスから承認リクエスト',
-    body: 'Lody を開き、両方のデバイスでコードを確認してから承認してください。'
+    phone: {
+      title: '今、スマートフォンで Lody を開きましたか？',
+      body: 'クリックすると、必要なコードが表示されます。'
+    },
+    computer: {
+      title: '今、コンピューターで Lody を開きましたか？',
+      body: 'クリックして、そこに表示されているコードを入力してください。'
+    }
   },
   ko: {
-    title: '새 기기 승인 요청',
-    body: 'Lody를 열고 두 기기의 코드를 비교한 후 승인하세요.'
+    phone: {
+      title: '방금 휴대전화에서 Lody를 여셨나요?',
+      body: '클릭하면 휴대전화에 필요한 코드가 표시됩니다.'
+    },
+    computer: {
+      title: '방금 컴퓨터에서 Lody를 여셨나요?',
+      body: '클릭해서 그 컴퓨터에 표시된 코드를 입력하세요.'
+    }
   },
   es: {
-    title: 'Solicitud de aprobación de dispositivo',
-    body: 'Abre Lody y compara los códigos en ambos dispositivos antes de autorizar.'
+    phone: {
+      title: '¿Acabas de abrir Lody en un teléfono?',
+      body: 'Haz clic para mostrar el código que necesita.'
+    },
+    computer: {
+      title: '¿Acabas de abrir Lody en un ordenador?',
+      body: 'Haz clic para escribir el código que muestra.'
+    }
   },
   fr: {
-    title: 'Demande d’approbation d’appareil',
-    body: 'Ouvrez Lody et comparez les codes sur vos deux appareils avant d’autoriser.'
+    phone: {
+      title: 'Vous venez d’ouvrir Lody sur un téléphone ?',
+      body: 'Cliquez pour afficher le code dont il a besoin.'
+    },
+    computer: {
+      title: 'Vous venez d’ouvrir Lody sur un ordinateur ?',
+      body: 'Cliquez pour saisir le code qu’il affiche.'
+    }
   },
   ru: {
-    title: 'Запрос на одобрение устройства',
-    body: 'Откройте Lody и сравните коды на обоих устройствах перед подтверждением.'
+    phone: {
+      title: 'Вы только что открыли Lody на телефоне?',
+      body: 'Нажмите, чтобы показать нужный ему код.'
+    },
+    computer: {
+      title: 'Вы только что открыли Lody на компьютере?',
+      body: 'Нажмите, чтобы ввести код с его экрана.'
+    }
   }
 }
 
@@ -117,11 +171,12 @@ export class NotificationService {
 
   /** Discovery hint only: no device name, code, key, account or authorization. */
   async showDevicePairingRequest(
+    device: 'phone' | 'computer',
     language: DevicePairingNotificationLanguage
   ): Promise<{ shown: boolean }> {
     if (!Notification.isSupported() || [...productWindows].some((window) => window.isFocused()))
       return { shown: false }
-    const copy = DEVICE_PAIRING_COPY[normalizeSupportedLanguage(language) ?? 'en']
+    const copy = DEVICE_PAIRING_COPY[normalizeSupportedLanguage(language) ?? 'en'][device]
     const notification = new Notification({
       title: copy.title,
       body: copy.body,

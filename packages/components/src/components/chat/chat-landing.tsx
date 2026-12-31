@@ -20,13 +20,11 @@ import { isSessionInMyScope } from '@/lib/session-visibility';
 import { McpDefaultsRecovery } from './mcp-defaults-recovery';
 import { useLegacyWorkspaceMutation } from '@/hooks/use-legacy-workspace-query';
 import { useLegacyWorkspaceQueryStatus } from '@/hooks/use-workspace-feature';
-import { E2eeLocalAgentApproval, localAgentRunsWorkspace } from '../e2ee-local-agent-approval';
-import { useIsMoveTarget } from '../local-workspaces/local-workspace-notices';
-import { E2eeRecoveryNotice } from '../e2ee-recovery-notice';
-import { E2eeAddPhoneNotice } from '../e2ee-add-phone-notice';
-import { E2eeNewDeviceNotice } from '../e2ee-new-device-notice';
-import { useScanToJoinEntry } from '../e2ee-scan-to-join-entry';
-import { useElectronCliDaemon } from '@/hooks/use-electron-cli-daemon';
+import { E2eeHomeNotices } from '../e2ee-home-notices';
+import { useE2eeDeviceRequests } from '../pages/e2ee-device-requests';
+import { localAgentStartAtom } from '@/atoms/local-agent-start';
+import { useLocalAgentComesUp } from '@/hooks/use-local-agent-comes-up';
+import { useEncryptedWorkspaceAccess } from '@/hooks/use-encrypted-workspace-access';
 import { useProviderQuotaRefresh } from '@/hooks/use-provider-quota-refresh';
 import {
   bindAgentRoleTarget,
@@ -298,12 +296,6 @@ import {
 } from '../../style/theme-scale.stylex';
 
 const landingStyles = stylex.create({
-  e2eeNotices: {
-    display: { default: 'flex', ':empty': 'none' },
-    flexDirection: 'column',
-    gap: themeSpace[3],
-    marginBottom: themeSpace[3],
-  },
   inlineValue: {
     display: 'flex',
     minWidth: 0,
@@ -703,6 +695,7 @@ import {
   resolveMobileNewChatTargetLabel,
 } from '@/components/mobile/mobile-new-chat-target';
 import { MobileWorkspaceSwitcherSheet } from '@/components/mobile/mobile-workspace-switcher-sheet';
+import { E2eeFirstTaskList } from '@/components/e2ee/e2ee-first-task-list';
 import { isListedEncryptedWorkspace } from '@/components/e2ee/encrypted-workspace-mark';
 import { MobileCreateWorkspaceSheet } from '@/components/mobile/mobile-create-workspace-sheet';
 import { ChatComposer } from '@/components/chat/chat-composer';
@@ -1064,12 +1057,9 @@ function WorkspaceChatLanding({
   const { openSettings } = useOpenSettings();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const isE2eeWorkspace = runtime?.contentMode === 'e2ee';
-  const localAgentEnabled = useAtomValue(localAgentEnabledAtom);
-  const e2eeWorkspacesPort = usePlatform().e2eeWorkspaces;
-  const nativeE2ee = e2eeWorkspacesPort?.runtime;
-  const scanToJoin = useScanToJoinEntry();
-  const { state: localCliState } = useElectronCliDaemon();
-  const isMoveTarget = useIsMoveTarget(runtime?.workspaceId ?? null);
+  const nativeE2ee = usePlatform().e2eeWorkspaces?.runtime;
+  const deviceRequests = useE2eeDeviceRequests();
+  const { unopened: unopenedWorkspaces } = useEncryptedWorkspaceAccess();
   const workspaceRuntime = useAtomValue(runtimeAtom);
   const postHog = usePostHog();
   const multiWorkspaceAvailable = useAppCapability('multiWorkspace');
@@ -4014,7 +4004,13 @@ function WorkspaceChatLanding({
     }
     if (!selectedAgent || !selectedConfig) {
       captureSessionInputBlocked('missing_agent_config');
-      setComposerError(t('chat.validation.missingAgent'));
+      if (!offersLocalAgent) setComposerError(t('chat.validation.missingAgent'));
+      else if (!localAgentEnabled) setComposerError(t('localAgent.disabled.description'));
+      else if (localAgentStart?.workspaceId !== workspaceId)
+        setComposerError(t('e2ee.localAgent.neededToSend'));
+      else if (localAgentStart?.state === 'late')
+        setComposerError(t('e2ee.localAgent.lateToSend', { action: t('e2ee.action.check') }));
+      else setComposerError(t('e2ee.localAgent.startingToSend'));
       return;
     }
     // The selection still comes from defaults that were never read; sending now
@@ -6348,6 +6344,14 @@ function WorkspaceChatLanding({
     hasNoAgentConfig,
     isInitialDataLoading,
   });
+  // In an encrypted workspace agents run here only where the person allowed it. Until then no
+  // daemon is late, and what waits above the composer offers to turn them on.
+  const localAgentComesUp = useLocalAgentComesUp(workspaceId ?? '');
+  const localAgentEnabled = useAtomValue(localAgentEnabledAtom);
+  const localAgentStart = useAtomValue(localAgentStartAtom);
+  const offersLocalAgent =
+    hintType === 'no-machine' && isE2eeWorkspace && isElectron && !localAgentComesUp;
+  const shownHintType = offersLocalAgent ? null : hintType;
 
   // Web/mobile users without any machine need the desktop client; send them to
   // the download page (localized) in their browser / external shell.
@@ -6564,7 +6568,7 @@ function WorkspaceChatLanding({
   // flicker across re-renders, no Math.random().
   const headings = [t('chat.heading'), t('chat.heading2')];
   const title = headings[Math.floor(getServerNow() / 86_400_000) % headings.length];
-  const mobileHomeMachines = useMemo<MobileHomeMachine[]>(() => {
+  const mobileHomeMachines = useMemo<(MobileHomeMachine & { id: MachineId })[]>(() => {
     if (!isMobile) return [];
     return Array.from(machines.entries())
       .map(([machineId, machine]) => ({
@@ -8506,43 +8510,36 @@ function WorkspaceChatLanding({
       setPiMigrationBusy(false);
     }
   };
-  const e2eeLocalAgentNode =
-    runtime?.contentMode === 'e2ee' && localAgentEnabled && isElectron ? (
-      <E2eeLocalAgentApproval
-        key={`${runtime.accountId}:${runtime.workspaceId}`}
-        workspaceId={runtime.workspaceId}
-        runtime={nativeE2ee}
-        enabled
-        localAgentRunning={localAgentRunsWorkspace(localCliState, runtime.workspaceId)}
-        askNow={isMoveTarget}
+  const isConnectingE2eeWorkspace =
+    !runtime &&
+    Boolean(
+      activeOrganization &&
+      'contentMode' in activeOrganization &&
+      activeOrganization.contentMode === 'e2ee'
+    );
+  const e2eeNoticesScope =
+    isE2eeWorkspace && !isEmbedded && runtime?.accountId
+      ? `${runtime.accountId}:${runtime.workspaceId}`
+      : null;
+  const [e2eeNoticesSettledScope, setE2eeNoticesSettledScope] = useState<string | null>(null);
+  const handleE2eeNoticesSettled = useCallback(() => {
+    if (e2eeNoticesScope) setE2eeNoticesSettledScope(e2eeNoticesScope);
+  }, [e2eeNoticesScope]);
+  const e2eeNoticesWaiting =
+    !isEmbedded &&
+    (isConnectingE2eeWorkspace ||
+      Boolean(e2eeNoticesScope && e2eeNoticesSettledScope !== e2eeNoticesScope));
+  const e2eeNoticesNode =
+    isE2eeWorkspace || !isEmbedded ? (
+      <E2eeHomeNotices
+        embedded={isEmbedded}
+        nothingRuns={hintType === 'no-machine'}
+        onSettled={handleE2eeNoticesSettled}
       />
     ) : null;
-  const e2eeRecoveryNoticeNode =
-    !isEmbedded && runtime?.contentMode === 'e2ee' ? (
-      <E2eeRecoveryNotice
-        key={`recovery:${runtime.accountId}:${runtime.workspaceId}`}
-        workspaceId={runtime.workspaceId}
-        accountId={runtime.accountId}
-        onSetup={() => openSettings('encryption', { encryptionSection: 'recovery' })}
-      >
-        {runtime.accountId ? (
-          <E2eeNewDeviceNotice
-            workspaceId={runtime.workspaceId}
-            accountId={runtime.accountId}
-            runtime={nativeE2ee}
-            memberProfiles={e2eeWorkspacesPort?.memberProfiles}
-            onReview={() => openSettings('encryption', { encryptionSection: 'devices' })}
-          />
-        ) : null}
-        {runtime.accountId ? (
-          <E2eeAddPhoneNotice
-            workspaceId={runtime.workspaceId}
-            accountId={runtime.accountId}
-            runtime={nativeE2ee}
-          />
-        ) : null}
-      </E2eeRecoveryNotice>
-    ) : null;
+  // Page notices live on Home, outside the composer's error boundary. Only the
+  // embedded form needs its local-agent offer inside the composer column.
+  const composerE2eeNoticesNode = isEmbedded ? e2eeNoticesNode : null;
   // Pi migration and the sharing review are page guidance; an embedded
   // landing keeps only the notices that concern the send itself.
   const landingSharingReviewNoticeNode = isEmbedded ? null : sharingReviewNoticeNode;
@@ -8598,14 +8595,15 @@ function WorkspaceChatLanding({
           : t('privateChat.start', 'Start a private chat')}
       </Button>
     ) : null;
-  const composerNoticeNode =
+  const hasOwnNotice = Boolean(
     privateOption ||
     mcpSelection.defaultsFailed ||
-    e2eeLocalAgentNode ||
-    e2eeRecoveryNoticeNode ||
     landingSharingReviewNoticeNode ||
     sessionLimitNoticeNode ||
-    (!isEmbedded && canMigratePi) ? (
+    (!isEmbedded && canMigratePi)
+  );
+  const composerNoticeNode =
+    hasOwnNotice || composerE2eeNoticesNode ? (
       <>
         {isEmbedded ? null : (
           <PiProviderMigrationCard
@@ -8624,14 +8622,7 @@ function WorkspaceChatLanding({
           />
         ) : null}
         {privateOption}
-        {/* Encrypted-workspace prompts are cards: keep them apart and off the composer's
-            selectors. The stack collapses while every prompt is still deciding to show. */}
-        {e2eeLocalAgentNode || e2eeRecoveryNoticeNode ? (
-          <div {...stylex.props(landingStyles.e2eeNotices)}>
-            {e2eeLocalAgentNode}
-            {e2eeRecoveryNoticeNode}
-          </div>
-        ) : null}
+        {composerE2eeNoticesNode}
         {landingSharingReviewNoticeNode}
         {sessionLimitNoticeNode}
       </>
@@ -9148,19 +9139,37 @@ function WorkspaceChatLanding({
     isE2eeWorkspace && machinePairingUnavailableReason === null;
 
   if (isMobile) {
+    const openMobileNewChat = () => {
+      setRestoreMobileProject(!prompt.trim() && imageItems.length === 0 && fileItems.length === 0);
+      setMobileNewChatOpen(true);
+    };
     return (
       <>
-        {scanToJoin.dialog}
         <MobileHomeScreen
           workspace={mobileHomeWorkspace}
           workspaceOptions={mobileHomeWorkspaceOptions}
+          notices={e2eeNoticesNode}
+          firstTask={
+            // Whatever the list below filters, scopes or files away counts as a chat.
+            isE2eeWorkspace && visibleSessions.length + visibleArchivedSessions.length === 0 ? (
+              <E2eeFirstTaskList
+                machines={mobileHomeMachines}
+                presenceSynced={presenceSynced}
+                agents={executorConfigs}
+                hasProject={hasLocalProjects}
+                onChooseAgent={handleGoToAgentSettings}
+                onAddProject={() => openAddProjectDialog()}
+                onNewChat={openMobileNewChat}
+              />
+            ) : undefined
+          }
           machines={mobileHomeMachines}
           inboxItems={mobileInboxItems}
           inboxLoading={showMobileInbox && inboxRows === undefined}
           onInboxItemSelect={handleMobileInboxItemSelect}
           onInboxItemDismiss={handleMobileInboxItemDismiss}
           connectionUiState={mobileHomeConnectionUiState}
-          isInitialDataLoading={isInitialDataLoading}
+          isInitialDataLoading={isInitialDataLoading || e2eeNoticesWaiting}
           onPullToRefresh={handleMobileHomePullToRefresh}
           selectedTab={effectiveMobileHomeTab}
           showInboxTab={showMobileInbox}
@@ -9302,38 +9311,17 @@ function WorkspaceChatLanding({
                computer via share sheet or clipboard instead. */
             onboarding: isE2eeWorkspace
               ? {
-                  title: t('e2ee.remoteMachine.title', 'Remote machine pairing'),
-                  description: t(
-                    'e2ee.remoteMachine.description',
-                    'Connect a machine to this encrypted workspace. Run the command only on the machine you intend to authorize.'
-                  ),
-                  commandHeading: t(
-                    'e2ee.remoteMachine.disclosure',
-                    'Connect a remote server or CLI machine'
-                  ),
-                  commandHint: t(
-                    'e2ee.remoteMachine.commandHelp',
-                    'Expires in 30 minutes. You can resume by running the same command. Never send it to an untrusted machine.'
-                  ),
+                  title: t('e2ee.firstMachine.title'),
+                  description: t('e2ee.firstMachine.description', {
+                    workspace: mobileHomeWorkspace.name,
+                  }),
+                  commandHeading: t('e2ee.firstMachine.server'),
+                  commandHint: t('e2ee.firstMachine.serverHelp'),
                   encryptedActionLabel: hasE2eeRemoteMachinePairingRuntime
-                    ? t('e2ee.remoteMachine.create', 'Create connection command')
+                    ? t('e2ee.firstMachine.createCommand')
                     : t('settings.tabs.workspaceGeneral', 'General'),
-                  nextStepsHeading: t(
-                    'chat.mobileHome.onboarding.nextStepsHeading',
-                    'Once a machine is online'
-                  ),
-                  nextStepMachine: t(
-                    'e2ee.remoteMachine.status.ready',
-                    'Paired. The machine verified approval and installed the current workspace key.'
-                  ),
-                  nextStepProject: t(
-                    'chat.mobileHome.onboarding.nextStepProject',
-                    'Add a project folder on it from Projects → +.'
-                  ),
-                  nextStepAgent: t(
-                    'chat.mobileHome.onboarding.nextStepAgent',
-                    'Pick an agent in Settings → AI Providers, then send your first task.'
-                  ),
+                  nextStepsHeading: t('e2ee.firstMachine.next'),
+                  encryptedNextSteps: t('e2ee.firstMachine.appears'),
                 }
               : {
                   title: t('chat.mobileHome.onboarding.title', 'Connect a machine to start'),
@@ -9444,12 +9432,7 @@ function WorkspaceChatLanding({
           /* New-chat chip opens the bottom-sheet composer. Stays on the
              home screen behind the overlay so the user can cancel and
              return to the project / chat list without navigation. */
-          onNewChat={() => {
-            setRestoreMobileProject(
-              !prompt.trim() && imageItems.length === 0 && fileItems.length === 0
-            );
-            setMobileNewChatOpen(true);
-          }}
+          onNewChat={openMobileNewChat}
           showArchived={mobileHomeShowArchived}
           onShowArchivedToggle={() => setMobileHomeShowArchived((prev) => !prev)}
           /* The localized download URL is the payload the guide's share/copy
@@ -9477,8 +9460,10 @@ function WorkspaceChatLanding({
               onOpenChange={setMobileWorkspaceSheetOpen}
               userEmail={currentUser?.email ?? null}
               workspaces={mobileHomeWorkspaceOptions}
+              unopened={unopenedWorkspaces}
               onSelect={handleMobileHomeWorkspaceSelect}
-              onScanToJoin={scanToJoin.open}
+              onAddPhone={deviceRequests?.addPhone}
+              onAddComputer={deviceRequests?.addComputer}
               /* "Create Workspace" pops the dedicated mobile create sheet
                  below — it's a 2-field form (name + slug), so a focused
                  bottom-sheet beats a full-screen settings detour. The
@@ -9498,7 +9483,6 @@ function WorkspaceChatLanding({
               labels={{
                 title: t('organization.switchWorkspace', '切换工作空间'),
                 workspacesHeading: t('organization.workspaces', 'Workspaces'),
-                scanToJoin: t('e2ee.scanJoin.action'),
                 createWorkspace: t('organization.createNew', 'Create Workspace'),
                 inviteMembers: t('organization.inviteMembers', 'Invite members'),
               }}
@@ -9583,8 +9567,9 @@ function WorkspaceChatLanding({
               isEmbedded ? null : (
                 <LandingCornerAccessoryHost
                   tone={tone}
-                  hasLandingHint={hintType != null}
-                  hasComposerNotice={composerNoticeNode != null}
+                  hasLandingHint={shownHintType != null}
+                  // An encrypted Home shows its own prompts, so no promotion joins them.
+                  hasComposerNotice={hasOwnNotice || isE2eeWorkspace}
                   hasActiveDraft={
                     prompt.trim().length > 0 || imageItems.length > 0 || fileItems.length > 0
                   }
@@ -9625,7 +9610,9 @@ function WorkspaceChatLanding({
             }
             footerSelector={footerSelectorNode}
             bottomBar={bottomBarNode}
+            homeNotices={isEmbedded ? null : e2eeNoticesNode}
             composerNotice={composerNoticeNode}
+            settling={e2eeNoticesWaiting}
             composerStatusMessage={visibleComposerStatus?.message}
             composerStatusTone={visibleComposerStatus?.tone}
             submitDisabled={submitDisabled}
@@ -9637,7 +9624,7 @@ function WorkspaceChatLanding({
             submittingLabel={t('chat.submitting')}
             onCancel={embedding?.onCancel}
             cancelLabel={t('common.cancel', 'Cancel')}
-            hintType={hintType}
+            hintType={shownHintType}
             noMachineVariant={isElectron ? 'daemon-starting' : 'download-client'}
             hintDownloadClientTitle={t('chat.cliHint.downloadClientTitle')}
             hintDownloadClientMessage={t('chat.cliHint.downloadClient')}
@@ -9645,9 +9632,17 @@ function WorkspaceChatLanding({
             hintDaemonStartingTitle={t('chat.cliHint.daemonStartingTitle')}
             hintDaemonStartingMessage={t('chat.cliHint.daemonStarting')}
             hintReportBugLabel={t('chat.cliHint.reportBug')}
-            hintNoAgentConfigMessage={t('chat.cliHint.noAgentConfig')}
+            hintNoAgentConfigMessage={t(
+              !isE2eeWorkspace
+                ? 'chat.cliHint.noAgentConfig'
+                : visibleLocalMachineId
+                  ? 'e2ee.firstTask.computerReady'
+                  : 'e2ee.firstTask.machineReady'
+            )}
             hintSetupLodyAgentLabel={t('chat.cliHint.setupLodyAgent', 'Set up Lody Agent')}
-            hintGoToSettingsLabel={t('chat.cliHint.goToSettings')}
+            hintGoToSettingsLabel={t(
+              isE2eeWorkspace ? 'e2ee.firstTask.agent' : 'chat.cliHint.goToSettings'
+            )}
             hintDiscordMessage={t(
               'chat.cliHint.discordMessage',
               'Have questions? Join our Discord community for help.'

@@ -23,11 +23,8 @@ import { LandingStageContext, type LandingStage } from './landing-stage';
 import { useLandingCornerSlotPlacement } from './use-landing-corner-slot';
 
 /*
- * The stage above the docked composer: the heading, the ambient boards and the context switch
- * sit centred in THIS band, not on the whole page, so the group reads a touch above the page's
- * middle (the docked composer keeps its own height at the bottom). Both spacers shrink to
- * nothing before the content does, and the stage scrolls when the iPad soft keyboard shrinks
- * the area (the composer band lifts itself).
+ * The heading and boards centre in the room above the notices. When space runs out they
+ * scroll with the notices, leaving the composer (or its fallback) docked and usable.
  */
 const stage = stylex.create({
   root: {
@@ -36,17 +33,18 @@ const stage = stylex.create({
     flexDirection: 'column',
     minHeight: 0,
     overflow: 'auto',
-    paddingInline: space[4],
   },
-  above: { flex: '1 1 0%', minHeight: 0 },
-  below: { flex: '1 1 0%', minHeight: 0 },
+  spacer: { flex: '1 1 0%', minHeight: space[3] },
   group: {
     display: 'flex',
     flexShrink: 0,
     flexDirection: 'column',
     alignItems: 'center',
+    paddingInline: space[4],
     gap: '20px',
   },
+  settling: { visibility: 'hidden' },
+  notices: { flexShrink: 0 },
   /* A plain heading in the interface font. */
   heading: {
     margin: 0,
@@ -121,6 +119,7 @@ export type WebChatLandingScreenProps = {
   /** Quiet corner card shown when the stage has collision-free space. */
   cornerAccessory?: ReactNode;
   contextSwitch?: ReactNode;
+  homeNotices?: ReactNode;
   composer: ReactNode;
   noMachineHint?: ReactNode;
   agentConfigHint?: ReactNode;
@@ -134,6 +133,8 @@ export type WebChatLandingScreenProps = {
   /** Scope root for keyboard navigation — wraps the title, context switch and composer
    *  so arrow/Esc nav covers the config controls but not the surrounding page chrome. */
   navRootRef?: Ref<HTMLDivElement>;
+  /** Only the centred group changes position as the first Home notices arrive. */
+  settling?: boolean;
 };
 
 export function WebChatLandingScreen({
@@ -142,11 +143,13 @@ export function WebChatLandingScreen({
   ambient,
   cornerAccessory,
   contextSwitch,
+  homeNotices,
   composer,
   noMachineHint,
   agentConfigHint,
   leftSidebarExpandSlot,
   navRootRef,
+  settling = false,
   dropActive = false,
   dropKind = 'session-mention',
   dropHandlers,
@@ -158,9 +161,13 @@ export function WebChatLandingScreen({
   // The stage and its group, for what in the group fits itself to the window (`landing-stage.ts`).
   const [stageElement, setStageElement] = useState<HTMLElement | null>(null);
   const [groupElement, setGroupElement] = useState<HTMLElement | null>(null);
+  const [noticesElement, setNoticesElement] = useState<HTMLElement | null>(null);
   const landingStage = useMemo<LandingStage | null>(
-    () => (stageElement && groupElement ? { stage: stageElement, group: groupElement } : null),
-    [stageElement, groupElement]
+    () =>
+      stageElement && groupElement
+        ? { stage: stageElement, group: groupElement, notices: noticesElement }
+        : null,
+    [stageElement, groupElement, noticesElement]
   );
 
   const screenRef = useRef<HTMLDivElement | null>(null);
@@ -211,8 +218,13 @@ export function WebChatLandingScreen({
         }}
       >
         <div ref={setStageElement} {...stylex.props(stage.root)}>
-          <div aria-hidden="true" {...stylex.props(stage.above)} />
-          <div ref={setGroupElement} {...stylex.props(stage.group)}>
+          <div aria-hidden="true" {...stylex.props(stage.spacer)} />
+          <div
+            ref={setGroupElement}
+            inert={settling}
+            aria-hidden={settling || undefined}
+            {...stylex.props(stage.group, settling && stage.settling)}
+          >
             {topNotice}
             <h1 {...stylex.props(stage.heading)}>{title}</h1>
             {/* The same column as the composer, so the card and the input share edges. */}
@@ -223,7 +235,12 @@ export function WebChatLandingScreen({
             ) : null}
             {contextSwitch}
           </div>
-          <div aria-hidden="true" {...stylex.props(stage.below)} />
+          <div aria-hidden="true" {...stylex.props(stage.spacer)} />
+          {homeNotices != null ? (
+            <div ref={setNoticesElement} {...stylex.props(stage.notices)}>
+              <ConversationColumn>{homeNotices}</ConversationColumn>
+            </div>
+          ) : null}
         </div>
 
         {/* The workspace root owns the native keyboard lift; the composer shell

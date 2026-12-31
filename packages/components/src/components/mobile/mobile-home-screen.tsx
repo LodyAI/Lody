@@ -846,6 +846,7 @@ const styles = stylex.create({
     paddingBottom: 'calc(var(--mobile-tabbar-height) + var(--k-safe-area-bottom, 0px) + 1rem)',
     scrollbarGutter: 'auto',
   },
+  inset: { paddingInline: themeSpace[4] },
   schedulesColumn: {
     display: 'flex',
     minHeight: 0,
@@ -1377,6 +1378,8 @@ export type MobileHomeOnboardingLabels = {
   copyDownloadLabel?: string;
   /** Heading for the "what happens next" numbered steps. */
   nextStepsHeading?: string;
+  /** One sentence about all that follows, in place of the steps in an encrypted workspace. */
+  encryptedNextSteps?: string;
   /** Step 1 — the machine appears in this workspace. */
   nextStepMachine?: string;
   /** Step 2 — add a project folder on that machine. */
@@ -1595,6 +1598,10 @@ export type MobileHomeScreenLabels = {
 export type MobileHomeScreenProps = {
   workspace: MobileHomeWorkspace;
   workspaceOptions?: MobileHomeWorkspaceOption[];
+  /** What waits for the person, above whichever list is open. */
+  notices?: ReactNode;
+  /** What is left to do before the first chat, in place of the empty Chat list. */
+  firstTask?: ReactNode;
   machines: MobileHomeMachine[];
   inboxItems?: MobileInboxItem[];
   inboxLoading?: boolean;
@@ -2481,6 +2488,8 @@ export function filterMobileInboxItems(
 export function MobileHomeScreen({
   workspace,
   workspaceOptions = [],
+  notices,
+  firstTask,
   machines,
   inboxItems = [],
   inboxLoading = false,
@@ -2607,14 +2616,14 @@ export function MobileHomeScreen({
      of a bare "no conversations" line. Gated to the live Chat list (not
      the archive view, an active filter, or an in-progress search) so it
      only ever stands in for the genuine empty workspace. */
-  const showChatOnboarding =
+  const noChatsYet =
     selectedTab === 'chat' &&
     !isInitialDataLoading &&
     !showArchived &&
     !hasActiveChatFilters &&
     normalizedQuery.length === 0 &&
-    machines.length === 0 &&
     chats.length === 0;
+  const showChatOnboarding = noChatsYet && machines.length === 0;
 
   /* Machine lookup table for the secondary line on Local + Chat rows.
      Each row carries a `machineId`; we resolve it to `{name, isOnline}`
@@ -2941,6 +2950,10 @@ export function MobileHomeScreen({
                 'mobile-home-list-region scrollbar-pro'
               )}
             >
+              {/* A search and the archive are about one list alone. */}
+              {notices && !normalizedQuery && !showArchived ? (
+                <div {...stylex.props(styles.inset)}>{notices}</div>
+              ) : null}
               {selectedTab === 'inbox' ? (
                 <InboxTabView
                   label={labels.inboxTab ?? t('chat.contextSwitch.inbox', 'Inbox')}
@@ -2983,6 +2996,8 @@ export function MobileHomeScreen({
                     downloadUrl={onboardingDownloadUrl}
                     onConnectMachine={onOnboardingConnectMachine}
                   />
+                ) : noChatsYet && firstTask ? (
+                  <div {...stylex.props(styles.inset)}>{firstTask}</div>
                 ) : (
                   <ChatsFlatView
                     chats={chats}
@@ -3832,7 +3847,7 @@ export function MobileHomeOnboarding({
             <div {...stylex.props(styles.onboardingCardActions)}>
               <Button
                 type="button"
-                variant="primary"
+                variant="secondary"
                 size="small"
                 data-testid="mobile-e2ee-connect-machine"
                 onClick={onConnectMachine}
@@ -3956,14 +3971,20 @@ export function MobileHomeOnboarding({
           <p {...stylex.props(styles.onboardingStepsHeading)}>
             {labels.nextStepsHeading ?? '机器上线之后'}
           </p>
-          <ol {...stylex.props(styles.onboardingStepList)}>
-            {nextSteps.map((step, index) => (
-              <li key={index} {...stylex.props(styles.onboardingStep)}>
-                <span {...stylex.props(styles.onboardingStepNumber)}>{index + 1}</span>
-                <span {...stylex.props(styles.onboardingStepText)}>{step}</span>
-              </li>
-            ))}
-          </ol>
+          {onConnectMachine ? (
+            <p {...stylex.props(styles.onboardingStepList, styles.onboardingStepText)}>
+              {labels.encryptedNextSteps}
+            </p>
+          ) : (
+            <ol {...stylex.props(styles.onboardingStepList)}>
+              {nextSteps.map((step, index) => (
+                <li key={index} {...stylex.props(styles.onboardingStep)}>
+                  <span {...stylex.props(styles.onboardingStepNumber)}>{index + 1}</span>
+                  <span {...stylex.props(styles.onboardingStepText)}>{step}</span>
+                </li>
+              ))}
+            </ol>
+          )}
         </section>
       </div>
     </div>

@@ -14,6 +14,7 @@ import { Select } from '@lody/ui/select';
 import { useReferralPolicyRefresh } from '@/hooks/use-referral-policy-refresh';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import { Dialog } from '@/ui/dialog';
+import { SeatCostRow } from './seat-cost-row';
 import { settingsSurface as surface } from './surface';
 import { discountBadgeValues, resolvePromoCampaignName } from './discount-badge-values';
 
@@ -45,6 +46,10 @@ const styles = stylex.create({
   amount: { fontVariantNumeric: 'tabular-nums' },
   amountGroup: { display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: space[1.5] },
   amountRegular: { color: colors.secondaryLabel, fontVariantNumeric: 'tabular-nums' },
+  /** The amounts of an approval, short enough to stay beside its buttons. */
+  amounts: { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: space[2], margin: 0 },
+  phrase: { display: 'block' },
+  afterAmounts: { marginTop: space[2] },
   costNote: {
     margin: 0,
     marginTop: space[1],
@@ -352,7 +357,7 @@ export function SeatCostNotice({
   onOpenBilling?: () => void;
   onRefresh?: () => void;
   refreshing?: boolean;
-  mode?: 'invite' | 'approve';
+  mode?: 'invite' | 'approve' | 'approve-compact';
 }) {
   const { t, i18n } = useTranslation();
   const locale = toIntlLocaleOrEn(i18n?.resolvedLanguage ?? i18n?.language);
@@ -361,6 +366,7 @@ export function SeatCostNotice({
     preview?.status === 'billed' ? preview.promoEndsAt : undefined,
     refreshPromoBoundary
   );
+  const compact = mode === 'approve-compact';
   const formatDate = (value: number) =>
     new Intl.DateTimeFormat(locale, { dateStyle: 'medium' }).format(value);
 
@@ -409,6 +415,24 @@ export function SeatCostNotice({
     // A free workspace has no seat billing at all — say nothing rather than
     // adding an empty cost box below the form.
     if (preview.reason === 'free') return null;
+    if (compact && preview.availableSeats !== 0)
+      return (
+        <dl {...stylex.props(surface.formBlock, styles.amounts)}>
+          <SeatCostRow
+            label={t(
+              preview.availableSeats === undefined
+                ? 'workspace.invite.seat.inPlan'
+                : 'workspace.invite.seat.prepaidSeat'
+            )}
+            detail={
+              preview.availableSeats !== undefined &&
+              t('workspace.invite.seat.prepaidLeft', { count: preview.availableSeats })
+            }
+          >
+            {t('workspace.invite.seat.noCharge')}
+          </SeatCostRow>
+        </dl>
+      );
     return (
       <p {...stylex.props(surface.formBlock, styles.note)}>
         {preview.availableSeats !== undefined
@@ -440,45 +464,115 @@ export function SeatCostNotice({
     preview.regularProratedAmount > effectiveProratedAmount;
   const paymentBlocked =
     preview.paymentAction === 'payment_required' || preview.paymentAction === 'method_required';
+  const endDate = preview.currentPeriodEnd == null ? null : formatDate(preview.currentPeriodEnd);
+  const invoiceDate = preview.invoiceAt == null ? null : formatDate(preview.invoiceAt);
+  const billedAtRenewal =
+    mode !== 'invite' && !yearly && endDate !== null && endDate === invoiceDate;
+  const promoBadge =
+    promoPercent > 0 ? (
+      <Badge tone="success">
+        {(() => {
+          const badgeText = t(
+            yearly ? 'billing.promoYearlyExtraBadge' : 'billing.promoMonthlyOfferBadge',
+            discountBadgeValues(promoPercent)
+          );
+          return customPromoName ? `${customPromoName} · ${badgeText}` : badgeText;
+        })()}
+      </Badge>
+    ) : null;
+  const regularAmount = showRegularProrated ? (
+    <s {...stylex.props(styles.amountRegular)}>{formatAmount(preview.regularProratedAmount!)}</s>
+  ) : null;
+  const amountDue = t('workspace.invite.seat.approxAmount', {
+    amount: formatAmount(effectiveProratedAmount),
+  });
+  const paymentNote = preview.paymentAction && (
+    <p role="status" {...stylex.props(styles.costNote, compact && styles.afterAmounts)}>
+      {t(
+        preview.paymentAction === 'method_required'
+          ? 'workspace.invite.seat.methodRequired'
+          : preview.paymentAction === 'payment_required'
+            ? 'workspace.invite.seat.paymentRequired'
+            : 'workspace.invite.seat.paymentCheck'
+      )}
+    </p>
+  );
+  const promoNote =
+    promoPercent > 0 && preview.promoEndsAt != null ? (
+      <p {...stylex.props(styles.costNote, compact && styles.afterAmounts)}>
+        {t(
+          yearly
+            ? 'workspace.invite.seat.promoNoteYearlyUntil'
+            : 'workspace.invite.seat.promoNoteUntil',
+          {
+            ...discountBadgeValues(promoPercent),
+            date: formatDate(preview.promoEndsAt - 1),
+          }
+        )}
+      </p>
+    ) : null;
+  if (compact)
+    return (
+      <div {...stylex.props(surface.formBlock)}>
+        <dl {...stylex.props(styles.amounts)}>
+          <SeatCostRow
+            label={t('workspace.invite.seat.newSeats', { count: preview.addedSeats ?? 1 })}
+            detail={
+              <>
+                <span>
+                  {invoiceDate
+                    ? t('workspace.invite.seat.due', { date: invoiceDate })
+                    : t(
+                        yearly
+                          ? 'workspace.invite.seat.dueMonthlyBill'
+                          : 'workspace.invite.seat.dueRenewal'
+                      )}
+                </span>
+                {endDate && !billedAtRenewal ? (
+                  <span {...stylex.props(styles.phrase)}>
+                    {t('workspace.invite.seat.proratedThrough', { date: endDate })}
+                  </span>
+                ) : (
+                  <> · {t('workspace.invite.seat.prorated')}</>
+                )}
+                {promoBadge && <> {promoBadge}</>}
+              </>
+            }
+          >
+            {regularAmount} {amountDue}
+          </SeatCostRow>
+          <SeatCostRow
+            label={t(
+              yearly
+                ? 'workspace.invite.seat.newYearlyTotal'
+                : 'workspace.invite.seat.newMonthlyTotal'
+            )}
+            detail={
+              preview.nextRenewalAmount === null
+                ? t('workspace.invite.seat.totalUnknownDetail')
+                : t('workspace.invite.seat.memberCount', { count: preview.nextSeatCount })
+            }
+          >
+            {preview.nextRenewalAmount === null
+              ? t('workspace.invite.seat.totalUnknown')
+              : formatAmount(preview.nextRenewalAmount)}
+          </SeatCostRow>
+        </dl>
+        {paymentNote}
+        {promoNote}
+      </div>
+    );
   return (
     <div {...stylex.props(surface.formBlock)}>
       <div {...stylex.props(styles.costLine)}>
         <span>{t('workspace.invite.seat.addsSeats', { count: preview.addedSeats ?? 1 })}</span>
         <span {...stylex.props(styles.amountGroup)}>
-          {promoPercent > 0 ? (
-            <Badge tone="success">
-              {(() => {
-                const badgeText = t(
-                  yearly ? 'billing.promoYearlyExtraBadge' : 'billing.promoMonthlyOfferBadge',
-                  discountBadgeValues(promoPercent)
-                );
-                return customPromoName ? `${customPromoName} · ${badgeText}` : badgeText;
-              })()}
-            </Badge>
-          ) : null}
-          {showRegularProrated ? (
-            <s {...stylex.props(styles.amountRegular)}>
-              {formatAmount(preview.regularProratedAmount!)}
-            </s>
-          ) : null}
-          <span {...stylex.props(styles.amount)}>
-            {t('workspace.invite.seat.approxAmount', {
-              amount: formatAmount(effectiveProratedAmount),
-            })}
-          </span>
+          {promoBadge}
+          {regularAmount}
+          <span {...stylex.props(styles.amount)}>{amountDue}</span>
         </span>
       </div>
-      {preview.paymentAction && (
-        <p role="status" {...stylex.props(styles.costNote)}>
-          {t(
-            preview.paymentAction === 'method_required'
-              ? 'workspace.invite.seat.methodRequired'
-              : preview.paymentAction === 'payment_required'
-                ? 'workspace.invite.seat.paymentRequired'
-                : 'workspace.invite.seat.paymentCheck'
-          )}
-        </p>
-      )}
+      {paymentNote}
       {preview.paymentAction && onOpenBilling && (
         <div {...stylex.props(styles.billingAction)}>
           <Button variant="secondary" size="small" onClick={onOpenBilling}>
@@ -488,20 +582,8 @@ export function SeatCostNotice({
       )}
       {!paymentBlocked && (
         <>
-          {promoPercent > 0 && preview.promoEndsAt != null ? (
-            <p {...stylex.props(styles.costNote)}>
-              {t(
-                yearly
-                  ? 'workspace.invite.seat.promoNoteYearlyUntil'
-                  : 'workspace.invite.seat.promoNoteUntil',
-                {
-                  ...discountBadgeValues(promoPercent),
-                  date: formatDate(preview.promoEndsAt - 1),
-                }
-              )}
-            </p>
-          ) : null}
-          {preview.invoiceAt != null && preview.currentPeriodEnd != null ? (
+          {promoNote}
+          {invoiceDate && endDate ? (
             <p {...stylex.props(styles.costNote)}>
               {t(
                 yearly
@@ -510,11 +592,10 @@ export function SeatCostNotice({
                     : 'workspace.invite.seat.summaryApproveYear'
                   : mode === 'invite'
                     ? 'workspace.invite.seat.summaryInviteMonth'
-                    : 'workspace.invite.seat.summaryApproveMonth',
-                {
-                  endDate: formatDate(preview.currentPeriodEnd),
-                  invoiceDate: formatDate(preview.invoiceAt),
-                }
+                    : billedAtRenewal
+                      ? 'workspace.invite.seat.summaryApproveAtRenewal'
+                      : 'workspace.invite.seat.summaryApproveMonth',
+                { endDate, invoiceDate }
               )}
             </p>
           ) : (
@@ -536,19 +617,20 @@ export function SeatCostNotice({
               {t('workspace.invite.seat.renewalUnknown')}
             </p>
           )}
-          {preview.currentPeriodEnd !== null && preview.nextRenewalAmount !== null && (
+          {endDate && preview.nextRenewalAmount !== null && (
             <p {...stylex.props(styles.costNote, styles.renewal)}>
-              {yearly
-                ? t('workspace.invite.seat.renewalYear', {
-                    date: formatDate(preview.currentPeriodEnd),
-                    amount: formatAmount(preview.nextRenewalAmount),
-                    seats: preview.nextSeatCount,
-                  })
-                : t('workspace.invite.seat.renewalMonth', {
-                    date: formatDate(preview.currentPeriodEnd),
-                    amount: formatAmount(preview.nextRenewalAmount),
-                    seats: preview.nextSeatCount,
-                  })}
+              {t(
+                yearly
+                  ? 'workspace.invite.seat.renewalYear'
+                  : billedAtRenewal
+                    ? 'workspace.invite.seat.renewalMonthlyTotal'
+                    : 'workspace.invite.seat.renewalMonth',
+                {
+                  date: endDate,
+                  amount: formatAmount(preview.nextRenewalAmount),
+                  seats: preview.nextSeatCount,
+                }
+              )}
             </p>
           )}
         </>

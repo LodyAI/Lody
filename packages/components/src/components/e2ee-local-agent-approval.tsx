@@ -1,20 +1,46 @@
 import { rememberE2eeDeviceApproval } from '@/lib/e2ee-device-notes';
 import { currentE2eeDeviceLabel } from '@/lib/e2ee-device-profile';
 import { E2eeIdentityRecovery } from './pages/e2ee-identity-recovery';
-import { useEffect, useRef, useState } from 'react';
+import * as stylex from '@stylexjs/stylex';
+import { Bot } from 'lucide-react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useSetAtom } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import type { E2eeWorkspaceRuntime } from '@lody/platform';
-import type { ElectronCliState } from '@lody/shared';
 import { Button } from '@lody/ui/button';
+import { colors } from '@lody/ui/tokens/colors.stylex';
+import { space, text } from '@lody/ui/tokens/scales.stylex';
 // The product adapter mounts the window drag strip on the overlay, so the desktop
 // window stays movable while the confirmation is open.
 import { AlertDialog } from '@/ui/dialog';
-import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
-import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
-import * as stylex from '@stylexjs/stylex';
-import { Cpu } from 'lucide-react';
+import { localAgentStartAtom } from '@/atoms/local-agent-start';
+import { classifyE2eeControlFailure } from '@/lib/e2ee-control-failure';
+import { E2eeAgentStart } from './e2ee/e2ee-agent-start';
+import { E2eeSetupRow } from './e2ee/e2ee-setup-row';
+
+const styles = stylex.create({
+  details: {
+    display: 'grid',
+    gridTemplateColumns: 'fit-content(35%) minmax(0, 1fr)',
+    alignItems: 'baseline',
+    columnGap: space[4],
+    rowGap: space[2],
+    marginTop: space[2],
+    overflowWrap: 'anywhere',
+    textWrap: 'pretty',
+    lineHeight: text.subheadlineLeading,
+    fontSize: text.subheadlineSize,
+  },
+  value: { color: colors.label, fontWeight: 500 },
+  // The recovery region brings its own inset; here its text lines up with the row's.
+  recovery: {
+    display: { default: 'block', ':empty': 'none' },
+    margin: `calc(-1 * ${space[4]})`,
+  },
+});
 
 type Pairing = Awaited<ReturnType<NonNullable<E2eeWorkspaceRuntime['prepareLocalAgent']>>>;
+type Stall = 'notYet' | 'pending' | 'failed';
 /** A click, a bounded check while waiting, or the page asking on the user's behalf. */
 type Trigger = 'click' | 'recheck' | 'ask';
 type Runtime = Pick<
@@ -26,8 +52,13 @@ type Runtime = Pick<
  * working past it; the view moves to waiting, and an exact retry rejoins that work. */
 export const LOCAL_AGENT_STEP_DEADLINE_MS = 45_000;
 /** While waiting, check again after these delays; then wait for the user to retry. */
-export const LOCAL_AGENT_RECHECK_DELAYS_MS = [3_000, 6_000, 12_000, 24_000, 30_000, 30_000];
+export const LOCAL_AGENT_RECHECK_DELAYS_MS: readonly number[] = [
+  3_000, 6_000, 12_000, 24_000, 30_000, 30_000,
+];
 const PENDING = 'e2ee_local_agent_pending';
+/** Clears by itself, unlike a damaged or locked identity that the person has to act on. */
+const isPassing = (error: unknown) =>
+  ['network', 'server', 'identity-busy'].includes(classifyE2eeControlFailure(error).kind);
 const withinDeadline = <T,>(work: Promise<T>) =>
   new Promise<T>((resolve, reject) => {
     const timer = window.setTimeout(() => reject(new Error(PENDING)), LOCAL_AGENT_STEP_DEADLINE_MS);
@@ -42,102 +73,52 @@ const withinDeadline = <T,>(work: Promise<T>) =>
       }
     );
   });
-// The same card as the other encrypted-workspace prompts above the composer.
-const styles = stylex.create({
-  notice: {
-    boxSizing: 'border-box',
-    display: 'flex',
-    alignItems: 'center',
-    gap: space[4],
-    padding: space[4],
-    borderRadius: radius.large,
-    cornerShape: corner.shape,
-    backgroundColor: colors.elevatedBackground,
-    boxShadow: shadow.card,
-    color: colors.label,
-  },
-  icon: { flexShrink: 0, color: colors.secondaryLabel },
-  body: {
-    display: 'flex',
-    flexGrow: 1,
-    flexWrap: 'wrap',
-    alignItems: 'center',
-    columnGap: space[3],
-    rowGap: space[2],
-    minWidth: 0,
-  },
-  copy: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: '2px',
-    flexGrow: 1,
-    flexBasis: '16rem',
-    minWidth: 0,
-  },
-  title: {
-    margin: 0,
-    fontSize: text.bodySize,
-    lineHeight: text.bodyLeading,
-    fontWeight: 500,
-  },
-  message: {
-    margin: 0,
-    fontSize: text.subheadlineSize,
-    lineHeight: text.subheadlineLeading,
-    color: colors.secondaryLabel,
-  },
-});
 
-/** Whether the local CLI currently runs this workspace, from its reported runtime state;
- * `null` until the first snapshot. Only an activated identity starts an encrypted
- * workspace, so a listed workspace already has a working local agent. */
-export function localAgentRunsWorkspace(
-  state: ElectronCliState | null,
-  workspaceId: string
-): boolean | null {
-  if (!state) return null;
-  // A stopped, failed or (re)starting process may still carry its last runtime snapshot.
-  if (!['running', 'degraded', 'reconnecting', 'offline'].includes(state.phase)) return false;
-  return state.runtime?.connectedWorkspaces?.some((item) => item.id === workspaceId) === true;
-}
+type ApprovalProps = {
+  workspaceId: string;
+  workspaceName: string;
+  runtime: Runtime | undefined;
+  /** `null` until it is known whether this computer runs agents at all. */
+  enabled: boolean | null;
+  localAgentRunning: boolean | null;
+  /** Opens the confirmation without a click. Consent itself stays with the user. */
+  askNow?: boolean;
+  /** Places the offer, an `E2eeSetupRow`: `undefined` until it is known whether there is
+   * one, `null` while there is none. The question itself opens wherever that is. `on` is the
+   * same line without an offer, once the agents are on. */
+  children: (row: ReactNode, on?: ReactNode) => ReactNode;
+};
 
 /** Each new local pairing session requires consent, including an already admitted machine.
  * The offer is shown only while the local agent does not already run this workspace:
  * component state is per mount, so the running workspace is the durable answer. */
-export function E2eeLocalAgentApproval(props: {
-  workspaceId: string;
-  runtime: Runtime | undefined;
-  enabled: boolean;
-  localAgentRunning: boolean | null;
-  /** Opens the confirmation without a click. Consent itself stays with the user. */
-  askNow?: boolean;
-}) {
+export function E2eeLocalAgentApproval(props: ApprovalProps) {
   // No pairing, approval or phase crosses to another workspace.
   return <LocalAgentApproval key={props.workspaceId} {...props} />;
 }
 
 function LocalAgentApproval({
   workspaceId,
+  workspaceName,
   runtime,
   enabled,
   localAgentRunning,
   askNow = false,
-}: {
-  workspaceId: string;
-  runtime: Runtime | undefined;
-  enabled: boolean;
-  localAgentRunning: boolean | null;
-  askNow?: boolean;
-}) {
+  children,
+}: ApprovalProps) {
   const { t } = useTranslation();
   const [phase, setPhase] = useState<
     'idle' | 'preparing' | 'confirm' | 'admitting' | 'waiting' | 'error' | 'ready'
   >('idle');
   const [recoveryError, setRecoveryError] = useState('');
   const [recoveryMachine, setRecoveryMachine] = useState(true);
-  const [admitted, setAdmitted] = useState(false);
+  // `notYet` and `notStarted` follow only a confirmed admission: access is approved, and the
+  // agents still have to start. A timeout proves neither outcome.
+  const [stalled, setStalled] = useState<Stall | 'stillNot' | 'notStarted' | null>(null);
+  const retried = useRef(false);
+  // This attempt is the user's own check, after the automatic ones found nothing.
+  const lastCheck = useRef(false);
   const [pairing, setPairing] = useState<Pairing | null>(null);
-  const pairingRef = useRef<Pairing | null>(null);
   const approved = useRef(false);
   const [available, setAvailable] = useState<boolean | null>(null);
   useEffect(() => {
@@ -205,29 +186,46 @@ function LocalAgentApproval({
       visibilityWait?.();
     };
   }, [phase, recheck, runningHere]);
-  if (
-    !enabled ||
-    localAgentRunning === null ||
-    runningHere ||
-    available === false ||
-    (available === null && phase !== 'error') ||
-    !runtime?.prepareLocalAgent ||
-    !runtime.admitLocalAgent ||
-    phase === 'ready'
-  )
-    return null;
-  const prepareLocalAgent = runtime.prepareLocalAgent;
-  const admitLocalAgent = runtime.admitLocalAgent;
+  const checksUsedUp = recheck >= LOCAL_AGENT_RECHECK_DELAYS_MS.length;
+  const waitsForStart = phase === 'ready' || stalled === 'notYet' || stalled === 'notStarted';
+  const start =
+    !enabled || localAgentRunning || !waitsForStart
+      ? null
+      : phase !== 'ready' && (checksUsedUp || stalled === 'notStarted')
+        ? 'late'
+        : 'starting';
+  // The composer names the same state as this row, for as long as the row is here.
+  const setStart = useSetAtom(localAgentStartAtom);
+  useEffect(() => {
+    if (!start) return undefined;
+    const own = { workspaceId, state: start } as const;
+    setStart(own);
+    return () => setStart((shown) => (shown === own ? null : shown));
+  }, [setStart, start, workspaceId]);
   const busy = phase === 'preparing' || phase === 'admitting';
-  const fail = (owner: number, error: unknown) => {
+  const reset = () => {
+    setStalled(null);
+    setPhase('idle');
+  };
+  const stall = (reason: Stall) => {
+    if (reason === 'notYet') {
+      retried.current = false;
+      setStalled(lastCheck.current ? 'notStarted' : reason);
+    } else setStalled(retried.current ? 'stillNot' : reason);
+  };
+  const fail = (owner: number, error: unknown, deviceRead: boolean) => {
     if (!current(owner)) return;
+    const pending = error instanceof Error && error.message.includes(PENDING);
+    if (deviceRead) stall(pending ? 'pending' : 'failed');
+    else setStalled(null);
     if (error instanceof Error) {
       setRecoveryError(error.message);
       setRecoveryMachine(/\be2ee_machine_/.test(error.message));
     }
-    setPhase(error instanceof Error && error.message.includes(PENDING) ? 'waiting' : 'error');
+    setPhase(pending ? 'waiting' : 'error');
   };
   const admit = async (material: Pairing, owner = ++attempt.current) => {
+    if (!runtime?.admitLocalAgent) return;
     approved.current = true;
     setPhase('admitting');
     // Same computer, so this host's own name and system describe the agent too. A machine
@@ -238,122 +236,179 @@ function LocalAgentApproval({
         currentE2eeDeviceLabel()
       );
     try {
-      const result = await withinDeadline(admitLocalAgent(workspaceId, material.pairingSessionId));
+      const result = await withinDeadline(
+        runtime.admitLocalAgent(workspaceId, material.pairingSessionId)
+      );
       if (!current(owner)) return;
-      setAdmitted(true);
+      if (!result.ready) stall('notYet');
       setPhase(result.ready ? 'ready' : 'waiting');
     } catch (error) {
-      fail(owner, error);
+      fail(owner, error, true);
     }
   };
   const prepare = async (trigger: Trigger) => {
-    if (busy) return;
-    // A click starts a fresh round of automatic checks; an automatic check uses one.
-    setRecheck((count) => (trigger === 'recheck' ? count + 1 : 0));
+    if (busy || !runtime?.prepareLocalAgent) return;
+    if (trigger === 'click') {
+      retried.current = stalled !== null;
+      lastCheck.current = checksUsedUp && (stalled === 'notYet' || stalled === 'notStarted');
+    }
+    // A click starts a fresh round of automatic checks, except for the one check it asks for
+    // once they are used up; an automatic check uses one.
+    if (trigger === 'recheck') setRecheck((count) => count + 1);
+    else if (!lastCheck.current) setRecheck(0);
     const owner = ++attempt.current;
     setPhase('preparing');
+    let deviceRead = false;
     try {
       const status = await withinDeadline(runtime.status(workspaceId));
       if (!current(owner)) return;
+      deviceRead = true;
       setAvailable(status.hasDeviceCredential === true);
       if (!status.hasDeviceCredential) {
-        setPhase('idle');
+        reset();
         return;
       }
-      const material = await withinDeadline(prepareLocalAgent(workspaceId));
+      const material = await withinDeadline(runtime.prepareLocalAgent(workspaceId));
       if (!current(owner)) return;
-      const previousSession = pairingRef.current?.pairingSessionId;
-      pairingRef.current = material;
       setPairing(material);
-      setAdmitted(material.admitted);
       // Only the session the user already approved, or the same already-admitted machine
       // after main rotated the settled session while activation was still finishing,
       // continues without asking again. A lost CLI identity (`admitted: false`) asks again.
-      if (approved.current && (previousSession === material.pairingSessionId || material.admitted))
+      if (
+        approved.current &&
+        (pairing?.pairingSessionId === material.pairingSessionId || material.admitted)
+      )
         await admit(material, owner);
       // An admitted machine that is still starting needs no question of its own accord.
-      else if (trigger === 'ask' && material.admitted) setPhase('idle');
+      else if (trigger === 'ask' && material.admitted) reset();
       else {
         approved.current = false;
+        setStalled(null);
         setPhase('confirm');
       }
     } catch (error) {
-      fail(owner, error);
+      // An automatic check that never got an answer learned nothing: go on waiting.
+      if (trigger === 'recheck' && !deviceRead && isPassing(error)) {
+        if (current(owner)) setPhase('waiting');
+      } else fail(owner, error, deviceRead);
     }
   };
-  prepareRef.current = prepare;
+  useLayoutEffect(() => {
+    prepareRef.current = prepare;
+  });
+  if (
+    enabled === false ||
+    runningHere ||
+    available === false ||
+    !runtime?.prepareLocalAgent ||
+    !runtime.admitLocalAgent ||
+    phase === 'ready'
+  )
+    return (
+      <>
+        {children(
+          null,
+          // An activated agent still has to open the workspace. Only its own report ticks it.
+          enabled && (localAgentRunning || phase === 'ready') && (
+            <E2eeSetupRow
+              icon={Bot}
+              title={t(localAgentRunning ? 'e2ee.localAgent.on' : 'e2ee.localAgent.title')}
+              done={localAgentRunning === true}
+              action={<E2eeAgentStart />}
+            />
+          )
+        )}
+      </>
+    );
+  if (enabled === null || localAgentRunning === null || (available === null && phase !== 'error'))
+    return <>{children(undefined)}</>;
+  const feedback =
+    stalled ?? (phase === 'waiting' ? 'pending' : phase === 'error' ? 'checkFailed' : null);
   return (
     <>
-      <section {...stylex.props(styles.notice)} aria-label={t('e2ee.localAgent.title')}>
-        <Cpu size={24} aria-hidden="true" {...stylex.props(styles.icon)} />
-        <div {...stylex.props(styles.body)}>
-          <div {...stylex.props(styles.copy)}>
-            <p {...stylex.props(styles.title)}>{t('e2ee.localAgent.title')}</p>
-            <p {...stylex.props(styles.message)} role={phase === 'error' ? 'alert' : 'status'}>
-              {t(
-                phase === 'waiting'
-                  ? admitted
-                    ? 'e2ee.localAgent.waiting'
-                    : 'e2ee.localAgent.preparationPending'
-                  : phase === 'error'
-                    ? admitted
-                      ? 'e2ee.localAgent.admittedRetry'
-                      : approved.current
-                        ? 'e2ee.localAgent.approvedRetry'
-                        : 'e2ee.localAgent.retryHelp'
-                    : 'e2ee.localAgent.description'
-              )}
-            </p>
-          </div>
-          <Button
-            size="small"
-            variant="secondary"
-            shape="pill"
-            disabled={busy}
-            onClick={() => void prepare('click')}
-          >
-            {t(
-              busy
-                ? 'e2ee.localAgent.working'
-                : phase === 'waiting' || phase === 'error'
-                  ? 'common.tryAgain'
-                  : 'e2ee.localAgent.enable'
-            )}
-          </Button>
-        </div>
-      </section>
-      {phase === 'error' && (
-        <E2eeIdentityRecovery
-          layout="region"
-          error={recoveryError}
-          runtime={runtime}
-          workspaceId={workspaceId}
-          machine={recoveryMachine}
-          onReset={() => {
-            approved.current = false;
-            pairingRef.current = null;
-            setPairing(null);
-            setRecoveryError('');
-            setPhase('idle');
-          }}
-        />
+      {children(
+        <E2eeSetupRow
+          icon={Bot}
+          title={t('e2ee.localAgent.title')}
+          text={
+            stalled !== 'notYet' &&
+            feedback &&
+            t(`e2ee.localAgent.${feedback}`, { workspace: workspaceName })
+          }
+          textRole={phase === 'error' ? 'alert' : 'status'}
+          action={
+            stalled === 'notYet' ? (
+              <E2eeAgentStart
+                onCheck={checksUsedUp && !busy ? () => void prepare('click') : undefined}
+              />
+            ) : (
+              <Button
+                size="small"
+                variant="secondary"
+                disabled={busy}
+                onClick={() => void prepare('click')}
+              >
+                {t(
+                  busy
+                    ? 'e2ee.localAgent.working'
+                    : stalled === 'notStarted'
+                      ? 'e2ee.action.check'
+                      : feedback
+                        ? 'e2ee.lostAccess.retry'
+                        : 'e2ee.localAgent.enable'
+                )}
+              </Button>
+            )
+          }
+        >
+          {phase === 'error' && (
+            <div {...stylex.props(styles.recovery)}>
+              <E2eeIdentityRecovery
+                layout="region"
+                error={recoveryError}
+                runtime={runtime}
+                workspaceId={workspaceId}
+                machine={recoveryMachine}
+                onReset={() => {
+                  approved.current = false;
+                  setPairing(null);
+                  setRecoveryError('');
+                  reset();
+                }}
+              />
+            </div>
+          )}
+        </E2eeSetupRow>
       )}
       <AlertDialog.Root
         open={phase === 'confirm'}
         onOpenChange={(open) => {
           if (!open && phase === 'confirm' && !approved.current) {
-            pairingRef.current = null;
             setPairing(null);
-            setPhase('idle');
+            reset();
           }
         }}
       >
-        <AlertDialog.Content>
+        <AlertDialog.Content width={400}>
           <AlertDialog.Header>
             <AlertDialog.Title>{t('e2ee.localAgent.confirm')}</AlertDialog.Title>
-            <AlertDialog.Description>
-              {t('e2ee.localAgent.confirmHelp')}
-              {pairing?.protection === 'file' ? ` ${t('e2ee.localAgent.fileProtection')}` : ''}
+            <AlertDialog.Description xstyle={styles.details}>
+              <span>{t('e2ee.localAgent.access')}</span>
+              <span {...stylex.props(styles.value)}>
+                {t('e2ee.localAgent.confirmHelp', { workspace: workspaceName })}
+              </span>
+              {pairing && (
+                <>
+                  <span>{t('e2ee.localAgent.keyStorage')}</span>
+                  <span {...stylex.props(styles.value)}>
+                    {t(
+                      pairing.protection === 'file'
+                        ? 'e2ee.localAgent.keysInFile'
+                        : 'e2ee.localAgent.keysInSystem'
+                    )}
+                  </span>
+                </>
+              )}
             </AlertDialog.Description>
           </AlertDialog.Header>
           <AlertDialog.Footer>
@@ -363,7 +418,11 @@ function LocalAgentApproval({
             <Button
               variant="primary"
               onClick={() => {
-                if (pairing) void admit(pairing);
+                if (!pairing) return;
+                // A new approval gets its own round of automatic checks.
+                retried.current = lastCheck.current = false;
+                setRecheck(0);
+                void admit(pairing);
               }}
             >
               {t('e2ee.localAgent.allow')}

@@ -13,15 +13,21 @@ import {
   text,
 } from '@lody/ui/tokens/scales.stylex';
 import { useTranslation } from 'react-i18next';
-import { ArrowLeft, ArrowRight, Check } from 'lucide-react';
+import { ArrowLeft, ArrowRight } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import type { ReactNode } from 'react';
 import lodyLogo from '@/assets/lody-icon.png';
+import { useWorkspaceSlugFeedback } from '@/hooks/use-workspace-slug-feedback';
+import { E2eeNamedButton } from '../e2ee/e2ee-named-button';
+import { WorkspaceSlugHint } from './workspace-slug-hint';
+import { WorkspaceSlugStatus } from './workspace-slug-status';
 
 import { Button } from '@lody/ui/button';
-import { Card } from '@/ui/card';
+import { Alert } from '@lody/ui/alert';
+import { Card } from '@lody/ui/card';
 import { Input } from '@lody/ui/input';
 import { Field as UiField } from '@lody/ui/field';
+import { field } from '@lody/ui/field/field.tokens.stylex';
 import { PricingPageLink } from '../shared/pricing-page-link';
 import { SubscribeConsentNotice } from '../shared/subscribe-consent-notice';
 import { formatUsd } from '../settings/billing-setting-pure';
@@ -37,10 +43,14 @@ const layoutStyles = stylex.create({
     flexDirection: 'column',
     alignItems: 'center',
     backgroundColor: colors.background,
-    paddingBlock: space[4],
+    paddingTop: `max(${space[4]}, env(safe-area-inset-top, 0px))`,
+    paddingBottom: `max(${space[4]}, env(safe-area-inset-bottom, 0px))`,
     paddingInline: space[4],
   },
   content: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[4],
     width: '100%',
     maxWidth: '28rem',
     flexShrink: 0,
@@ -49,7 +59,6 @@ const layoutStyles = stylex.create({
 });
 
 const FOCUS_RING = `0 0 0 ${focus.ringWidth} ${colors.accent}`;
-const WORKSPACE_NAME_ERROR_ID = 'workspace-name-error';
 const WORKSPACE_SLUG_ERROR_ID = 'workspace-slug-error';
 
 export interface CreateWorkspacePricing {
@@ -67,12 +76,15 @@ export interface CreateWorkspacePageProps {
   creatingLabel?: string;
   submitDisabled?: boolean;
   creationOptions?: ReactNode;
+  /** A quiet way on under the button. */
+  belowSubmit?: ReactNode;
   savedRequests?: ReactNode;
   slugChecking?: boolean;
   slugAvailable?: boolean;
   slugErrorType?: string | null;
   canResetSlug?: boolean;
   hasExistingWorkspaces?: boolean;
+  onSwitchAccount?: () => void;
   /** The new workspace receives a local workspace's content. */
   movingLocalWorkspace?: boolean;
   paidRequired?: boolean;
@@ -97,12 +109,14 @@ export function CreateWorkspacePage({
   creatingLabel,
   submitDisabled = false,
   creationOptions,
+  belowSubmit,
   savedRequests,
   slugChecking = false,
   slugAvailable = false,
   slugErrorType = null,
   canResetSlug = false,
   hasExistingWorkspaces = false,
+  onSwitchAccount,
   movingLocalWorkspace = false,
   paidRequired = false,
   billingInterval = 'year',
@@ -116,19 +130,37 @@ export function CreateWorkspacePage({
   onSubmit,
 }: CreateWorkspacePageProps) {
   const { t } = useTranslation();
+  const name = workspaceName.trim();
   const canSubmit =
     !creating &&
     !submitDisabled &&
-    Boolean(workspaceName.trim()) &&
+    Boolean(name) &&
     !slugChecking &&
     !slugErrorType &&
     slugAvailable;
+  const feedback = useWorkspaceSlugFeedback({
+    name,
+    slug: workspaceSlug,
+    error: slugErrorType,
+    creating,
+  });
+  const notInAny = !hasExistingWorkspaces && !movingLocalWorkspace;
+  const description = movingLocalWorkspace
+    ? t(paidRequired ? 'localWorkspace.move.descriptionPaid' : 'localWorkspace.move.description')
+    : paidRequired
+      ? t(
+          'organization.createPlusWorkspaceDescription',
+          'Your free workspace limit is full. This workspace will activate after checkout.'
+        )
+      : hasExistingWorkspaces
+        ? null
+        : t('organization.welcomeDescription', "Let's create your first workspace to get started");
 
   return (
     <div data-testid="create-workspace-page" {...stylex.props(layoutStyles.page)}>
       <div {...stylex.props(layoutStyles.content)}>
         {onBackToWorkspace ? (
-          <Button
+          <E2eeNamedButton
             type="button"
             variant="ghost"
             size="small"
@@ -138,256 +170,212 @@ export function CreateWorkspacePage({
           >
             <ArrowLeft {...stylex.props(surface.smallIcon)} />
             {t('organization.backToPreviousWorkspace', 'Back to previous workspace')}
-          </Button>
+          </E2eeNamedButton>
         ) : null}
 
+        {savedRequests}
         <Card.Root xstyle={styles.card}>
-          <Card.Header {...stylex.props(surface.center)}>
+          <Card.Header {...stylex.props(surface.center, surface.authTitle)}>
             <div {...stylex.props(styles.hero)} aria-hidden="true">
               <img src={lodyLogo} alt="" draggable={false} {...stylex.props(styles.heroMark)} />
             </div>
-            <Card.Title as="h1" {...stylex.props(surface.authTitle, styles.title)}>
+            <Card.Title as="h1">
               {movingLocalWorkspace
                 ? t('localWorkspace.move.title')
                 : paidRequired
                   ? t('organization.createPlusWorkspaceTitle', 'Create a Plus workspace')
                   : hasExistingWorkspaces
-                    ? t('organization.createNewWorkspace', 'Create new workspace')
+                    ? t('workspace.newWorkspace')
                     : t('organization.welcomeTitle', 'Welcome to Lody')}
             </Card.Title>
-            <Card.Description {...stylex.props(styles.description)}>
-              {movingLocalWorkspace
-                ? t(
-                    paidRequired
-                      ? 'localWorkspace.move.descriptionPaid'
-                      : 'localWorkspace.move.description'
-                  )
-                : paidRequired
-                  ? t(
-                      'organization.createPlusWorkspaceDescription',
-                      'Your free workspace limit is full. This workspace will activate after checkout.'
-                    )
-                  : hasExistingWorkspaces
-                    ? t('organization.createNewWorkspaceDescription')
-                    : t(
-                        'organization.welcomeDescription',
-                        "Let's create your first workspace to get started"
-                      )}
-            </Card.Description>
+            {description && (
+              <Card.Description {...stylex.props(styles.description)}>
+                {description}
+              </Card.Description>
+            )}
           </Card.Header>
-          <Card.Content>
-            <form
-              noValidate
-              onSubmit={(event) => {
-                event.preventDefault();
-                if (canSubmit) onSubmit();
-              }}
-              {...stylex.props(styles.formStack)}
-            >
-              {savedRequests}
-              <div {...stylex.props(styles.fieldStack)}>
-                <UiField.Label htmlFor="workspace-name">
-                  {t('organization.workspaceName', 'Workspace name')}
+          <form
+            noValidate
+            onSubmit={(event) => {
+              event.preventDefault();
+              if (canSubmit) onSubmit();
+            }}
+            {...stylex.props(styles.formStack)}
+          >
+            <div {...stylex.props(styles.fieldStack)}>
+              <UiField.Label htmlFor="workspace-name">
+                {t('organization.workspaceName', 'Workspace name')}
+              </UiField.Label>
+              <Input
+                id="workspace-name"
+                type="text"
+                placeholder={t('organization.workspaceNamePlaceholder', 'My workspace')}
+                value={workspaceName}
+                onChange={(event) => {
+                  if (!canResetSlug) feedback.onEdit();
+                  onWorkspaceNameChange(event.target.value);
+                }}
+                onBlur={feedback.onBlur}
+                disabled={creating}
+              />
+            </div>
+
+            <div {...stylex.props(styles.fieldStack)}>
+              <div {...stylex.props(styles.labelRow)}>
+                <UiField.Label htmlFor="workspace-slug">
+                  {t('organization.workspaceSlug', 'Workspace handle')}
                 </UiField.Label>
-                <Input
-                  id="workspace-name"
-                  type="text"
-                  placeholder={t('organization.workspaceNamePlaceholder', 'My workspace')}
-                  value={workspaceName}
-                  onChange={(event) => onWorkspaceNameChange(event.target.value)}
-                  disabled={creating}
-                  aria-invalid={Boolean(error) || undefined}
-                  aria-describedby={error ? WORKSPACE_NAME_ERROR_ID : undefined}
+                <WorkspaceSlugStatus
+                  workspaceName={workspaceName}
+                  checking={feedback.showStatus && slugChecking}
+                  available={feedback.showStatus && slugAvailable}
+                  onReset={canResetSlug && !creating ? onResetWorkspaceSlug : undefined}
                 />
-                {error ? (
-                  <p id={WORKSPACE_NAME_ERROR_ID} role="alert" {...stylex.props(surface.error)}>
-                    {error}
-                  </p>
-                ) : null}
+              </div>
+              <Input
+                id="workspace-slug"
+                type="text"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                placeholder={t('organization.workspaceSlugPlaceholder', 'my-workspace')}
+                value={workspaceSlug}
+                onChange={(event) => {
+                  feedback.onEdit();
+                  onWorkspaceSlugChange(event.target.value);
+                }}
+                onBlur={feedback.onBlur}
+                disabled={creating}
+                aria-invalid={Boolean(feedback.error) || undefined}
+                aria-describedby={WORKSPACE_SLUG_ERROR_ID}
+                xstyle={styles.slug}
+              />
+              <WorkspaceSlugHint id={WORKSPACE_SLUG_ERROR_ID} error={feedback.error} />
+            </div>
+
+            {creationOptions}
+
+            {paidRequired ? (
+              <div {...stylex.props(styles.fieldStack)}>
+                <div {...stylex.props(styles.billingHeading)}>
+                  {t('organization.plusBillingInterval', 'Billing interval')}
+                </div>
+                <div
+                  role="radiogroup"
+                  aria-label={t('organization.plusBillingInterval', 'Billing interval')}
+                  {...stylex.props(styles.intervals)}
+                >
+                  {(['year', 'month'] as const).map((value) => {
+                    const option = resolveCheckoutOffer({
+                      interval: value,
+                      pricing,
+                      referralOffer,
+                    });
+                    const selected = billingInterval === value;
+                    return (
+                      <button
+                        key={value}
+                        type="button"
+                        role="radio"
+                        aria-checked={selected}
+                        onClick={() => onBillingIntervalChange?.(value)}
+                        disabled={creating}
+                        {...stylex.props(
+                          styles.interval,
+                          selected ? styles.intervalSelected : styles.intervalUnselected
+                        )}
+                      >
+                        <span {...stylex.props(styles.intervalLabel)}>
+                          {value === 'year'
+                            ? `${t('billing.yearly', 'Yearly')} (${t('billing.yearlySaveBadge', 'Save 20%')})`
+                            : t('billing.monthly', 'Monthly')}
+                        </span>
+                        {option.regularPerSeatMonthCents !== null ? (
+                          <span {...stylex.props(styles.intervalPrice)}>
+                            {option.discountedPerSeatMonthCents !== null ? (
+                              <>
+                                <s>{formatUsd(option.regularPerSeatMonthCents)}</s>{' '}
+                              </>
+                            ) : null}
+                            {t('organization.plusPricePerSeatMonth', {
+                              price: formatUsd(
+                                option.discountedPerSeatMonthCents ??
+                                  option.regularPerSeatMonthCents
+                              ),
+                            })}
+                            {value === 'year' ? (
+                              <>
+                                {' · '}
+                                {t('organization.plusPriceBilledYearly')}
+                              </>
+                            ) : null}
+                          </span>
+                        ) : null}
+                      </button>
+                    );
+                  })}
+                </div>
+                <CheckoutOfferNotice
+                  notice={
+                    resolveCheckoutOffer({
+                      interval: billingInterval,
+                      pricing,
+                      referralOffer,
+                    }).notice
+                  }
+                  disabled={creating}
+                />
                 <p {...stylex.props(surface.hint)}>
                   {t(
-                    'organization.workspaceNameHint',
-                    'You can change this name later in settings'
+                    'organization.plusBillingHelp',
+                    'Plus is billed per accepted workspace member. Stripe shows the final total before payment.'
                   )}
                 </p>
+                <PricingPageLink />
               </div>
+            ) : null}
 
-              <div {...stylex.props(styles.fieldStack)}>
-                <div {...stylex.props(styles.between)}>
-                  <UiField.Label htmlFor="workspace-slug">
-                    {t('organization.workspaceSlug', 'Workspace slug')}
-                  </UiField.Label>
-                  <div {...stylex.props(styles.row)}>
-                    {canResetSlug ? (
-                      <button
-                        type="button"
-                        {...stylex.props(styles.reset)}
-                        onClick={onResetWorkspaceSlug}
-                        disabled={creating}
-                      >
-                        {t('organization.workspaceSlugReset')}
-                      </button>
-                    ) : null}
-                    {workspaceSlug && !slugErrorType && (slugChecking || slugAvailable) ? (
-                      <span
-                        role="status"
-                        aria-live="polite"
-                        {...stylex.props(
-                          styles.slugStatus,
-                          slugAvailable && !slugChecking && styles.slugStatusAvailable
-                        )}
-                      >
-                        {slugChecking ? (
-                          <>
-                            <Spinner size="small" />
-                            {t('organization.workspaceSlugChecking', 'Checking availability…')}
-                          </>
-                        ) : (
-                          <>
-                            <Check size={13} strokeWidth={2} aria-hidden="true" />
-                            {t('organization.workspaceSlugAvailable', 'Slug available')}
-                          </>
-                        )}
-                      </span>
-                    ) : null}
-                  </div>
-                </div>
-
-                <Input
-                  id="workspace-slug"
-                  type="text"
-                  placeholder={t('organization.workspaceSlugPlaceholder', 'my-workspace')}
-                  value={workspaceSlug}
-                  onChange={(event) => onWorkspaceSlugChange(event.target.value)}
-                  disabled={creating}
-                  aria-invalid={Boolean(slugErrorType) || undefined}
-                  aria-describedby={slugErrorType ? WORKSPACE_SLUG_ERROR_ID : undefined}
-                  xstyle={styles.slugInput}
-                />
-                {slugErrorType ? (
-                  <p
-                    id={WORKSPACE_SLUG_ERROR_ID}
-                    role="alert"
-                    {...stylex.props(surface.smallError)}
-                  >
-                    {t(`organization.workspaceSlugError.${slugErrorType}`)}
-                  </p>
-                ) : null}
-              </div>
-
-              {creationOptions}
-
-              {paidRequired ? (
-                <div {...stylex.props(styles.fieldStack, styles.billing)}>
-                  <div {...stylex.props(styles.billingHeading)}>
-                    {t('organization.plusBillingInterval', 'Billing interval')}
-                  </div>
-                  <div
-                    role="radiogroup"
-                    aria-label={t('organization.plusBillingInterval', 'Billing interval')}
-                    {...stylex.props(styles.intervals)}
-                  >
-                    {(['year', 'month'] as const).map((value) => {
-                      const option = resolveCheckoutOffer({
-                        interval: value,
-                        pricing,
-                        referralOffer,
-                      });
-                      const selected = billingInterval === value;
-                      return (
-                        <button
-                          key={value}
-                          type="button"
-                          role="radio"
-                          aria-checked={selected}
-                          onClick={() => onBillingIntervalChange?.(value)}
-                          disabled={creating}
-                          {...stylex.props(
-                            styles.interval,
-                            selected ? styles.intervalSelected : styles.intervalUnselected
-                          )}
-                        >
-                          <span {...stylex.props(styles.intervalLabel)}>
-                            {value === 'year'
-                              ? `${t('billing.yearly', 'Yearly')} (${t('billing.yearlySaveBadge', 'Save 20%')})`
-                              : t('billing.monthly', 'Monthly')}
-                          </span>
-                          {option.regularPerSeatMonthCents !== null ? (
-                            <span {...stylex.props(styles.intervalPrice)}>
-                              {option.discountedPerSeatMonthCents !== null ? (
-                                <>
-                                  <s>{formatUsd(option.regularPerSeatMonthCents)}</s>{' '}
-                                </>
-                              ) : null}
-                              {t('organization.plusPricePerSeatMonth', {
-                                price: formatUsd(
-                                  option.discountedPerSeatMonthCents ??
-                                    option.regularPerSeatMonthCents
-                                ),
-                              })}
-                              {value === 'year' ? (
-                                <>
-                                  {' · '}
-                                  {t('organization.plusPriceBilledYearly')}
-                                </>
-                              ) : null}
-                            </span>
-                          ) : null}
-                        </button>
-                      );
-                    })}
-                  </div>
-                  <CheckoutOfferNotice
-                    notice={
-                      resolveCheckoutOffer({
-                        interval: billingInterval,
-                        pricing,
-                        referralOffer,
-                      }).notice
-                    }
-                    disabled={creating}
-                  />
-                  <p {...stylex.props(surface.hint)}>
-                    {t(
-                      'organization.plusBillingHelp',
-                      'Plus is billed per accepted workspace member. Stripe shows the final total before payment.'
-                    )}
-                  </p>
-                  <PricingPageLink />
-                </div>
-              ) : null}
-
-              <Button
-                type="submit"
-                size="large"
-                disabled={!canSubmit}
-                xstyle={[surface.fullWidth, styles.submit]}
-              >
-                {creating ? (
-                  <span {...stylex.props(surface.row)}>
-                    <Spinner
-                      diameter="calc(var(--spacing) * 4)"
-                      className={stylex.props(surface.spinnerMargin).className}
-                    />
-                    {creatingLabel ??
-                      (paidRequired
-                        ? t('billing.startingCheckout', 'Starting checkout…')
-                        : t('common.creating', 'Creating…'))}
-                  </span>
-                ) : (
-                  <span {...stylex.props(surface.row)}>
-                    {paidRequired
-                      ? t('organization.continueToCheckout', 'Continue to checkout')
+            <Button
+              type="submit"
+              size="large"
+              disabled={!canSubmit}
+              xstyle={[surface.fullWidth, styles.submit]}
+            >
+              {creating && <Spinner size="small" />}
+              <span {...stylex.props(styles.truncate)}>
+                {creating
+                  ? (creatingLabel ??
+                    (paidRequired
+                      ? t('billing.startingCheckout', 'Starting checkout…')
+                      : t('common.creating', 'Creating…')))
+                  : paidRequired
+                    ? t('organization.continueToCheckout', 'Continue to checkout')
+                    : name
+                      ? t('organization.createWorkspaceNamed', { name })
                       : t('organization.createWorkspace', 'Create workspace')}
-                    <ArrowRight {...stylex.props(surface.smallIcon, styles.trailingIcon)} />
-                  </span>
-                )}
-              </Button>
+              </span>
+              {!creating && <ArrowRight {...stylex.props(surface.smallIcon)} aria-hidden="true" />}
+            </Button>
+            {/* Below the button, which stays under the pointer for the next try. */}
+            {error && (
+              <Alert.Root tone="danger">
+                <Alert.Description>{error}</Alert.Description>
+              </Alert.Root>
+            )}
 
-              {paidRequired ? <SubscribeConsentNotice {...stylex.props(surface.center)} /> : null}
-            </form>
-          </Card.Content>
+            {paidRequired ? <SubscribeConsentNotice {...stylex.props(surface.center)} /> : null}
+          </form>
         </Card.Root>
+        {belowSubmit || (notInAny && onSwitchAccount) ? (
+          <div {...stylex.props(styles.links)}>
+            {belowSubmit}
+            {notInAny && onSwitchAccount && (
+              <Button variant="ghost" size="small" disabled={creating} onClick={onSwitchAccount}>
+                {t('e2ee.team.switchAccount')}
+              </Button>
+            )}
+          </div>
+        ) : null}
       </div>
     </div>
   );
@@ -395,11 +383,10 @@ export function CreateWorkspacePage({
 
 const styles = stylex.create({
   card: {
-    padding: space[6],
+    padding: { default: space[6], '@media (max-width: 420px)': space[4] },
     gap: space[6],
   },
   hero: {
-    boxSizing: 'border-box',
     marginInline: 'auto',
     marginBottom: space[2],
     display: 'flex',
@@ -420,9 +407,6 @@ const styles = stylex.create({
     userSelect: 'none',
     pointerEvents: 'none',
   },
-  title: {
-    textWrap: 'balance',
-  },
   description: {
     whiteSpace: 'pre-line',
     textWrap: 'balance',
@@ -435,54 +419,26 @@ const styles = stylex.create({
   fieldStack: {
     display: 'flex',
     flexDirection: 'column',
-    gap: space[1.5],
+    gap: field.gap,
+    // Safari on a phone zooms into a field with smaller text.
+    [field.text]: { default: text.subheadlineSize, '@media (max-width: 520px)': text.headlineSize },
   },
-  submit: {
-    marginTop: space[1],
-  },
-  slugInput: {
-    fontFamily: 'var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)',
-  },
-  back: { marginBottom: space[2], marginLeft: `calc(${space[2]} * -1)` },
-  between: {
+  labelRow: {
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: space[2],
+    // The label keeps its line, whatever its status says: a second one would move the form.
+    whiteSpace: 'nowrap',
   },
-  row: { display: 'flex', alignItems: 'center', gap: space[2] },
-  slugStatus: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: space[1],
-    fontSize: text.footnoteSize,
-    lineHeight: text.footnoteLeading,
-    color: colors.secondaryLabel,
-  },
-  slugStatusAvailable: {
-    color: colors.success,
-  },
-  reset: {
-    padding: 0,
-    borderWidth: 0,
-    borderStyle: 'none',
-    backgroundColor: 'transparent',
-    borderRadius: radius.mini,
-    fontFamily: 'inherit',
-    fontSize: text.footnoteSize,
-    lineHeight: text.footnoteLeading,
-    color: { default: colors.secondaryLabel, ':hover': colors.label },
-    cursor: { default: 'pointer', ':disabled': 'default' },
-    opacity: { default: 1, ':disabled': control.disabledOpacity },
-    pointerEvents: { default: 'auto', ':disabled': 'none' },
-    outlineStyle: 'none',
-    boxShadow: { default: 'none', ':focus-visible': FOCUS_RING },
-  },
-  billing: {
-    borderTopWidth: '1px',
-    borderTopStyle: 'solid',
-    borderTopColor: colors.separator,
-    paddingTop: space[4],
+  slug: { fontFamily: 'var(--font-mono)' },
+  truncate: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' },
+  submit: { marginTop: space[1] },
+  links: { display: 'flex', flexWrap: 'wrap', justifyContent: 'center', gap: space[2] },
+  back: {
+    alignSelf: 'flex-start',
+    marginInlineStart: `calc(${space[2]} * -1)`,
+    textAlign: 'start',
   },
   billingHeading: {
     fontSize: text.subheadlineSize,
@@ -546,5 +502,4 @@ const styles = stylex.create({
     textWrap: 'balance',
     color: colors.secondaryLabel,
   },
-  trailingIcon: { marginLeft: space[2] },
 });

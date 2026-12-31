@@ -47,10 +47,17 @@ function isBlockingOverlayVisible(element: HTMLElement): boolean {
 
 export function hasBlockingOverlay(
   doc: Document,
-  options: { readonly includeMenus?: boolean; readonly checkVisibility?: boolean } = {}
+  options: {
+    readonly includeMenus?: boolean;
+    readonly checkVisibility?: boolean;
+    /** Overlays that this caller may open over. */
+    readonly except?: string;
+  } = {}
 ): boolean {
   const selector = options.includeMenus ? BLOCKING_LAYER_SELECTOR : MODAL_OVERLAY_SELECTOR;
-  const matches = Array.from(doc.querySelectorAll<HTMLElement>(selector));
+  const matches = Array.from(doc.querySelectorAll<HTMLElement>(selector)).filter(
+    (element) => !options.except || !element.matches(options.except)
+  );
   if (options.checkVisibility === false) return matches.length > 0;
   return matches.some(isBlockingOverlayVisible);
 }

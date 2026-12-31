@@ -3,8 +3,19 @@ import { parseMemberLinkSecret } from '@lody/e2ee-client/member';
 const hash = /^[0-9a-f]{64}$/;
 const INVITE_LINK_SECRETS_STORAGE_KEY = 'lody:e2ee:invite-link-secrets:v1';
 const PENDING_JOIN_SECRET_PREFIX = 'lody:e2ee:join-link-secret:';
+const BROWSER_JOIN_PREFIX = 'lody:e2ee:join-in-browser:';
 
-type StoredLinkSecrets = Record<string, { secret: string; expiresAt: number }>;
+type StoredLinkSecrets = Record<
+  string,
+  {
+    secret: string;
+    expiresAt: number;
+    /** What this device signed; absent once the link must not be handed out again. */
+    offer?: E2eeMemberOffer;
+  }
+>;
+
+const linkKey = (workspaceId: string, token: string) => `${workspaceId}:${token}`;
 
 function readStoredLinkSecrets(now = Date.now()): StoredLinkSecrets {
   if (typeof window === 'undefined' || !window.localStorage) return {};
@@ -24,9 +35,11 @@ function readStoredLinkSecrets(now = Date.now()): StoredLinkSecrets {
         (entry as { expiresAt: number }).expiresAt > now &&
         parseMemberLinkSecret((entry as { secret: string }).secret) !== null
       ) {
+        const offer = parseMemberOffer(JSON.stringify('offer' in entry ? entry.offer : null));
         next[key] = {
           secret: (entry as { secret: string }).secret.trim(),
           expiresAt: (entry as { expiresAt: number }).expiresAt,
+          ...(offer && linkKey(offer.workspaceId, offer.token) === key ? { offer } : {}),
         };
       } else {
         changed = true;
@@ -52,16 +65,35 @@ function writeStoredLinkSecrets(entries: StoredLinkSecrets): void {
   }
 }
 
-/** Persist the creating device's local `#fragment` link secret (never sent to the server). */
-export function saveMemberInviteLinkSecret(
-  workspaceId: string,
-  token: string,
-  secret: string,
-  expiresAt: number
-): void {
+/** Persist a link this device made: its `#fragment` secret, never sent to the server, and the
+ * offer this device signed. */
+export function saveMemberInviteLink(offer: E2eeMemberOffer, secret: string): void {
   if (parseMemberLinkSecret(secret) === null) return;
   const entries = readStoredLinkSecrets();
-  entries[`${workspaceId}:${token}`] = { secret: secret.trim(), expiresAt };
+  entries[linkKey(offer.workspaceId, offer.token)] = {
+    secret: secret.trim(),
+    expiresAt: offer.expiresAt,
+    offer: publicMemberOffer(offer),
+  };
+  writeStoredLinkSecrets(entries);
+}
+
+/** A link this device made, from its own signed offer: the server's list could name another
+ * genesis or checkpoint under the same token. Null for every other link. */
+export function readMemberInviteLink(
+  workspaceId: string,
+  token: string
+): { offer: E2eeMemberOffer; secret: string } | null {
+  const entry = readStoredLinkSecrets()[linkKey(workspaceId, token)];
+  return entry?.offer ? { offer: entry.offer, secret: entry.secret } : null;
+}
+
+/** Hand this link out no more. Its secret stays: it still checks requests that came through it. */
+export function retireMemberInviteLink(workspaceId: string, token: string): void {
+  const entries = readStoredLinkSecrets();
+  const entry = entries[linkKey(workspaceId, token)];
+  if (!entry?.offer) return;
+  delete entry.offer;
   writeStoredLinkSecrets(entries);
 }
 
@@ -72,16 +104,7 @@ export function readMemberInviteLinkSecret(
   now = Date.now()
 ): string | null {
   const entries = readStoredLinkSecrets(now);
-  return entries[`${workspaceId}:${token}`]?.secret ?? null;
-}
-
-/** Remove the locally stored `#fragment` link secret once revoked or expired. */
-export function deleteMemberInviteLinkSecret(workspaceId: string, token: string): void {
-  const entries = readStoredLinkSecrets();
-  const key = `${workspaceId}:${token}`;
-  if (!(key in entries)) return;
-  delete entries[key];
-  writeStoredLinkSecrets(entries);
+  return entries[linkKey(workspaceId, token)]?.secret ?? null;
 }
 
 /** Clear the invitee's transient tab-scoped `#fragment` secret after submitting a join request. */
@@ -110,6 +133,24 @@ function loadPendingJoinLinkSecret(token: string): string | undefined {
     return raw && parseMemberLinkSecret(raw) !== null ? raw.trim() : undefined;
   } catch {
     return undefined;
+  }
+}
+
+/** The person said that this browser is theirs, so it may join. Kept for the tab, because
+ * signing in leaves the invitation and comes back to it. */
+export function chooseBrowserForJoin(token: string): void {
+  try {
+    window.sessionStorage.setItem(`${BROWSER_JOIN_PREFIX}${token}`, '1');
+  } catch {
+    /* Restricted sessionStorage: the page asks again after signing in. */
+  }
+}
+
+export function isBrowserChosenForJoin(token: string): boolean {
+  try {
+    return window.sessionStorage.getItem(`${BROWSER_JOIN_PREFIX}${token}`) === '1';
+  } catch {
+    return false;
   }
 }
 

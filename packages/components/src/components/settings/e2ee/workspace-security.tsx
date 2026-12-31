@@ -9,6 +9,7 @@ import {
   settingsDialogOpenAtom,
   type EncryptionSettingsSection,
 } from '@/atoms';
+import { someoneWaitsToJoinAtom } from '@/atoms/member-join-standing';
 import { workspaceContentModeAtom } from '@/atoms/workspace-content-mode';
 import { getMachineMetaMapAtom } from '@/atoms/machines';
 import { useOpenSettings } from '@/hooks/use-open-settings';
@@ -22,7 +23,7 @@ import {
 } from './security-panel';
 import { useKeyReplacement } from './key-replacement';
 import { useE2eeDeviceNotes } from '@/hooks/use-e2ee-device-notes';
-import { useLocalDeviceLabel, useMemberJoinAttention, useSecurityState } from './security-state';
+import { useLocalDeviceLabel, useSecurityState } from './security-state';
 import { AccountSettingsComponent, type EncryptedMembersContext } from '../account-setting';
 import { E2eeWorkspaceConsole } from '@/components/pages/e2ee-workspace-console';
 import { E2eeConsoleSection, type E2eeConsoleTab } from '@/components/pages/e2ee-console-section';
@@ -36,12 +37,7 @@ function useSecurityActions(scope: SecurityScope) {
   const reportFailure = usePageFailure();
   const [acting, setActing] = useState(false);
   const [failure, setFailure] = useState<{ at: 'key' | 'devices'; error: unknown }>();
-  const joinRequests = useMemberJoinAttention(
-    scope.native,
-    scope.workspaceId,
-    scope.accountId,
-    !!scope.state.data?.mayRotate
-  );
+  const joinRequests = useAtomValue(someoneWaitsToJoinAtom);
   const replacement = useKeyReplacement(
     scope.accountId,
     scope.workspaceId,
@@ -207,7 +203,7 @@ function EncryptionSettings({
   const machines = useAtomValue(getMachineMetaMapAtom);
   const notes = useE2eeDeviceNotes(workspaceId);
   const localLabel = useLocalDeviceLabel();
-  const { native } = scope;
+  const { native, state } = scope;
   const workspaceName =
     workspaces.status === 'ready'
       ? workspaces.workspaces.find((workspace) => workspace.id === workspaceId)?.name
@@ -217,6 +213,9 @@ function EncryptionSettings({
       {...host.console}
       presentation="encryption"
       {...(section ? { initialTab: section } : {})}
+      ledgerDevices={
+        state.data?.devices ?? (state.error || !native?.managementState ? null : undefined)
+      }
       onOpenOtherWorkspace={(otherId) => {
         const slug =
           workspaces.status === 'ready'
