@@ -580,12 +580,6 @@ pub(crate) async fn capture_navigation_frame(
                 Ok((meta_rev, sessions))
             },
         )?;
-        let part_kind = match &part {
-            NavigationPart::Groups {} => "groups",
-            NavigationPart::Roots { .. } => "roots",
-            NavigationPart::Children { .. } => "children",
-            NavigationPart::Locate { .. } => "locate",
-        };
         let rows: Vec<_> = frame
             .rows
             .into_iter()
@@ -598,7 +592,13 @@ pub(crate) async fn capture_navigation_frame(
             })
             .collect();
         lody_telemetry::tracing::debug!(
-            part = part_kind,
+            target: "lody_app_server::next::navigation_source",
+            part = match &part {
+                NavigationPart::Groups {} => "groups",
+                NavigationPart::Roots { .. } => "roots",
+                NavigationPart::Children { .. } => "children",
+                NavigationPart::Locate { .. } => "locate",
+            },
             rows = rows.len(),
             revision = frame.revision,
             "Next navigation capture"
