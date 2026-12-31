@@ -70,6 +70,14 @@ export const QuotaOnly: Story = {
   },
 };
 
+export const Refreshing: Story = {
+  args: {
+    rateLimits: codexLimits,
+    showRateLimitWithoutContext: true,
+    onRefreshQuota: () => new Promise((resolve) => setTimeout(() => resolve(true), 2500)),
+  },
+};
+
 export const WeeklyOnly: Story = {
   args: {
     contextWindowUsage: { size: 258_000, used: 119_000 },

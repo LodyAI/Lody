@@ -27,6 +27,11 @@ lives in its `README.md`.
 5. **Before send.** One hook rewrites the ranges that need rewriting, and the
    resulting spans are frozen into the message.
 
+The Codex picker scans `~/.codex/skills` for user skills and
+`~/.codex/skills/.system` separately for built-in skills. For a Codex-Magpie
+profile, it keeps ordinary user skills and applies profile-local overrides to the
+two gateway-linked Magpie skills.
+
 ## Scheduled task prompts
 
 `ScheduleMentionForm` connects the shared mention input to `ScheduleForm`'s prompt

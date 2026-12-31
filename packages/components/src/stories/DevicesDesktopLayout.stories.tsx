@@ -20,9 +20,12 @@ import {
   MachineConnectedResources,
   type MachineConnectedProject,
 } from '@/components/settings/my-machine-connected-resources';
+import { CompactSection } from '@/components/settings/compact-layout';
 import {
   WorkspaceMachineCollapsedRow,
   WorkspaceMachineExpandedSection,
+  WorkspaceMachineFleetHeader,
+  WorkspaceMachineFleetRow,
   type WorkspaceMachineAccordionMeta,
 } from '@/components/settings/workspace-machine-accordion';
 import type { MachineSettingsFilter } from '@/atoms/settings-machine-tab';
@@ -562,6 +565,74 @@ function MachineOnlineStatusPreview() {
 
 export const OnlineStatusMotion: Story = {
   render: () => <MachineOnlineStatusPreview />,
+};
+
+const fleetMeta = (
+  name: string,
+  overrides: Partial<WorkspaceMachineAccordionMeta>
+): WorkspaceMachineAccordionMeta => ({
+  machine: {
+    id: `fleet-${name}` as MachineId,
+    name,
+    os: 'linux',
+    cliVersion: '0.124.0',
+    sessions: [],
+    raceLimits: {},
+  },
+  isOnline: true,
+  isLocal: false,
+  isPrivate: false,
+  owner: machineOwners.get('user-teammate') ?? null,
+  directoryCount: 0,
+  agentCount: 7,
+  ...overrides,
+});
+
+const fleetCloudDisplay = {
+  shape: 'b-16',
+  region: 'ap-southeast-1',
+  provisionStage: null,
+} as const;
+
+/** Owner and Status stay in their columns whatever the length of a row's status. */
+export const FleetStatusLengths: Story = {
+  render: () => (
+    <CompactSection boxed>
+      <WorkspaceMachineFleetHeader />
+      <WorkspaceMachineFleetRow
+        meta={fleetMeta('Lody Cloud Machine', {
+          owner: null,
+          cloudDisplay: { ...fleetCloudDisplay, displayState: 'asleep' },
+        })}
+        isOwn={false}
+        onOpen={fn()}
+      />
+      <WorkspaceMachineFleetRow
+        meta={fleetMeta('Resizing Cloud Machine', {
+          owner: null,
+          cloudDisplay: { ...fleetCloudDisplay, displayState: 'updating_spec' },
+        })}
+        isOwn={false}
+        onOpen={fn()}
+      />
+      <WorkspaceMachineFleetRow
+        meta={fleetMeta('Teammate Mac Studio', {})}
+        isOwn={false}
+        onOpen={fn()}
+      />
+      <WorkspaceMachineFleetRow
+        meta={fleetMeta('Offline server', { isOnline: false })}
+        isOwn={false}
+        onOpen={fn()}
+      />
+      <WorkspaceMachineFleetRow
+        meta={fleetMeta('My laptop', { owner: machineOwners.get('user-story') ?? null })}
+        isOwn
+        onPing={fn()}
+        onOpen={fn()}
+      />
+    </CompactSection>
+  ),
 };
 
 /** The nested desktop detail's one card for a machine's folders and agents. */
