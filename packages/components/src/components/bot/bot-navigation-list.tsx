@@ -3,10 +3,18 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { Button } from '@lody/ui/button';
 import { Plus, Settings2 } from 'lucide-react';
-import type { ReactNode } from 'react';
+import type { SessionId } from '@lody/shared';
+import { differenceInCalendarDays, format } from 'date-fns';
+import { useInView } from 'framer-motion';
+import { useMemo, useRef, type ReactNode } from 'react';
+import { useConversationTail } from '@/hooks/use-conversation-view';
+import { useSessionDoc } from '@/hooks/use-session-doc';
+import { useStableNow } from '@/hooks/use-stable-now';
+import { latestBotMessagePreview } from './bot-stream-model';
 import { useTranslation } from 'react-i18next';
 import { startSessionMentionDrag } from '@/lib/session-mention-drag';
 import { themeColors } from '../../style/theme-colors.stylex';
+import { themeRadius } from '../../style/theme-scale.stylex';
 import { sidebarSurface } from '../sidebar-surface';
 import { SIDEBAR_GROUP_LABEL_CLASS, SIDEBAR_ROW_TEXT_CLASS } from '../sidebar-row-shared';
 import type { BotTaskBoardBucket } from './bot-task-board-model';
@@ -23,6 +31,7 @@ export type BotNavigationItem = {
   readonly id: string;
   readonly name: string;
   readonly description?: string;
+  readonly previewSessionId?: SessionId;
   readonly avatarUrl?: string | null;
   readonly ownerLabel?: string;
   readonly canManage?: boolean;
@@ -158,6 +167,64 @@ function BotGroup({
   );
 }
 
+function BotMessageTime({
+  timestamp,
+  editable,
+}: {
+  timestamp: string | number;
+  editable?: boolean;
+}) {
+  const { t } = useTranslation();
+  const now = useStableNow();
+  const date = new Date(timestamp);
+  if (!Number.isFinite(date.getTime())) return null;
+  const days = differenceInCalendarDays(now, date);
+  const label =
+    days === 0
+      ? format(date, 'HH:mm')
+      : days === 1
+        ? t('chat.mobileHome.groupLabels.yesterday', 'Yesterday')
+        : format(date, 'MM/dd');
+  return (
+    <time
+      dateTime={date.toISOString()}
+      {...stylex.props(styles.time, editable && styles.editableTime)}
+    >
+      {label}
+    </time>
+  );
+}
+
+function BotRowLines({ item }: { item: BotNavigationItem }) {
+  const sessionId = item.previewSessionId;
+  const { t } = useTranslation();
+  const ref = useRef<HTMLSpanElement>(null);
+  const visible = useInView(ref);
+  // Only visible rows need a live tail. The child task list is unrelated to the chat preview.
+  const { history, ready } = useSessionDoc(sessionId ?? ('' as SessionId), {
+    enabled: visible && !!sessionId,
+  });
+  const { availableTurns } = useConversationTail(visible && sessionId ? history : null);
+  const message = useMemo(() => latestBotMessagePreview(availableTurns), [availableTurns]);
+  const preview = message
+    ? message.body || t('scheduledMessage.attachment', 'Attachment')
+    : ready && history?.turnCount === 0
+      ? t('sharing.empty', 'No messages yet')
+      : '';
+  return (
+    <span ref={ref} {...stylex.props(styles.lines)}>
+      <span {...stylex.props(styles.nameLine)}>
+        <span {...stylex.props(styles.name)}>{item.name}</span>
+        {item.ownerLabel ? <span {...stylex.props(styles.owner)}>{item.ownerLabel}</span> : null}
+        {message && <BotMessageTime timestamp={message.timestamp} editable={item.canManage} />}
+      </span>
+      <span data-bot-message-preview="" {...stylex.props(styles.summary)}>
+        {preview}
+      </span>
+    </span>
+  );
+}
+
 function BotRow({
   item,
   selectedBotId,
@@ -168,8 +235,6 @@ function BotRow({
 }: { item: BotNavigationItem } & BotRowActions) {
   const { t } = useTranslation();
   const active = item.id === selectedBotId;
-  const needsYou = item.conversations.filter((row) => row.bucket === 'needsYou').length;
-  const working = item.conversations.filter((row) => row.bucket === 'working').length;
 
   return (
     <div data-bot-navigation-row={item.id}>
@@ -188,32 +253,15 @@ function BotRow({
           onClick={() => onSelectBot(item.id)}
           {...stylex.props(styles.main)}
         >
-          <BotSidebarAvatar avatarUrl={item.avatarUrl} active={active} size={28} />
-          <span {...stylex.props(styles.lines)}>
-            <span {...stylex.props(styles.nameLine)}>
-              <span {...withClass(SIDEBAR_ROW_TEXT_CLASS, styles.name)}>{item.name}</span>
-              {item.ownerLabel ? (
-                <span {...stylex.props(styles.owner)}>{item.ownerLabel}</span>
-              ) : null}
-            </span>
-            <span {...stylex.props(styles.summary)}>
-              {needsYou > 0 ? (
-                <span {...stylex.props(styles.needsYou)}>
-                  {t('bot.navigation.needsYou', '{{count}} waiting for you', { count: needsYou })}
-                </span>
-              ) : null}
-              {needsYou > 0 && working > 0 ? ' · ' : null}
-              {working > 0
-                ? t('bot.navigation.working', '{{count}} in progress', { count: working })
-                : null}
-              {needsYou + working === 0 ? t('bot.navigation.idle', 'Nothing in progress') : null}
-            </span>
+          <span {...stylex.props(styles.avatar)}>
+            <BotSidebarAvatar avatarUrl={item.avatarUrl} active={active} size={36} />
+            {item.badgeCount && item.badgeCount > 0 ? (
+              <span data-bot-navigation-badge={item.id} {...stylex.props(styles.badge)}>
+                {item.badgeCount > 99 ? '99+' : item.badgeCount}
+              </span>
+            ) : null}
           </span>
-          {item.badgeCount && item.badgeCount > 0 ? (
-            <span data-bot-navigation-badge={item.id} {...stylex.props(styles.badge)}>
-              {item.badgeCount > 99 ? '99+' : item.badgeCount}
-            </span>
-          ) : null}
+          <BotRowLines key={item.previewSessionId} item={item} />
         </button>
         {item.canManage ? (
           <button
@@ -278,7 +326,7 @@ function BotRow({
 }
 
 const styles = stylex.create({
-  root: { display: 'flex', flexDirection: 'column', gap: space[3] },
+  root: { display: 'flex', flexDirection: 'column', gap: space[2] },
   groupHeader: {
     display: 'flex',
     alignItems: 'center',
@@ -288,17 +336,23 @@ const styles = stylex.create({
     marginBottom: 2,
   },
   smallButton: { width: 22, height: 22 },
-  row: { display: 'flex', alignItems: 'center', borderRadius: radius.medium },
+  row: {
+    position: 'relative',
+    display: 'flex',
+    alignItems: 'center',
+    borderRadius: themeRadius.md,
+  },
   main: {
     display: 'flex',
     alignItems: 'center',
     gap: space[2],
     flexGrow: 1,
     minWidth: 0,
-    paddingBlock: space[1.5],
+    minHeight: 56,
+    paddingBlock: space[2],
     paddingInline: space[2],
     borderWidth: 0,
-    borderRadius: radius.medium,
+    borderRadius: 'inherit',
     backgroundColor: 'transparent',
     color: 'inherit',
     textAlign: 'start',
@@ -306,9 +360,27 @@ const styles = stylex.create({
     outlineStyle: { default: 'none', '@media (forced-colors: active)': 'solid' },
     boxShadow: { default: null, ':focus-visible': 'inset 0 0 0 2px hsl(var(--sidebar-ring))' },
   },
-  lines: { display: 'flex', flexDirection: 'column', flexGrow: 1, minWidth: 0 },
+  avatar: { position: 'relative', flexShrink: 0 },
+  lines: { display: 'flex', flexDirection: 'column', gap: space[1], flexGrow: 1, minWidth: 0 },
+  time: {
+    flexShrink: 0,
+    marginInlineStart: 'auto',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    color: colors.tertiaryLabel,
+    fontVariantNumeric: 'tabular-nums',
+  },
+  editableTime: {
+    opacity: {
+      default: 1,
+      [stylex.when.ancestor(':hover')]: 0,
+      [stylex.when.ancestor(':has(:focus-visible)')]: 0,
+    },
+  },
   nameLine: { display: 'flex', alignItems: 'baseline', gap: space[1.5], minWidth: 0 },
   name: {
+    fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
     minWidth: 0,
     overflow: 'hidden',
     textOverflow: 'ellipsis',
@@ -328,11 +400,15 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: text.captionSize,
+    minHeight: text.footnoteLeading,
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     color: colors.secondaryLabel,
   },
-  needsYou: { color: colors.warning, fontWeight: 500 },
   badge: {
+    position: 'absolute',
+    top: -3,
+    insetInlineEnd: -4,
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
@@ -349,10 +425,12 @@ const styles = stylex.create({
     fontVariantNumeric: 'tabular-nums',
   },
   edit: {
-    marginInlineEnd: space[1],
+    position: 'absolute',
+    top: space[2],
+    insetInlineEnd: space[1],
     opacity: {
       default: 0,
-      ':focus-visible': 1,
+      [stylex.when.ancestor(':has(:focus-visible)')]: 1,
       [stylex.when.ancestor(':hover')]: 1,
     },
   },
@@ -360,7 +438,7 @@ const styles = stylex.create({
     listStyle: 'none',
     margin: 0,
     paddingBlock: 2,
-    paddingInlineStart: 24,
+    paddingInlineStart: 38,
     paddingInlineEnd: 0,
   },
   conversation: {
@@ -386,7 +464,8 @@ const styles = stylex.create({
     display: 'flex',
     alignItems: 'center',
     gap: space[2],
-    paddingBlock: space[1.5],
+    minHeight: 30,
+    paddingBlock: space[1],
     borderWidth: 0,
     cursor: 'pointer',
     backgroundColor: 'transparent',

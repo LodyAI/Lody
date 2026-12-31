@@ -84,6 +84,7 @@ import {
   readVerifiedWorkspaceBotByIdStrict,
   readVerifiedWorkspaceBotForSessionStrict,
   readVerifiedWorkspaceBotsFromRepo,
+  syncBotRequestsFlock,
   upsertBotWorkItemInRepo,
   writeBotCollabRequestInRepo,
 } from '@/bot/bot-catalog';
@@ -1860,7 +1861,7 @@ export function registerBotTools(deps: BotToolsDeps): void {
             });
           }
 
-          const candidates = await (async (): Promise<BotCollabRequestDoc[]> => {
+          const readCandidates = async (): Promise<BotCollabRequestDoc[]> => {
             if (args.targetBotId) {
               const targetRead = await readVerifiedWorkspaceBotByIdStrict(
                 daemon.manager.repo,
@@ -1894,18 +1895,36 @@ export function registerBotTools(deps: BotToolsDeps): void {
                 .map((bot) => bot.id)
             );
             return allRequests.filter((req) => readableBotIds.has(req.toBotId));
-          })();
-          const matching = candidates
-            .filter(
-              (req) => req.fromUserId === requesterUserId || req.toOwnerUserId === requesterUserId
-            )
-            .sort((a, b) => b.updatedAt - a.updatedAt);
+          };
+          const filterAndSort = (candidates: readonly BotCollabRequestDoc[]) =>
+            candidates
+              .filter(
+                (req) => req.fromUserId === requesterUserId || req.toOwnerUserId === requesterUserId
+              )
+              .sort((a, b) => b.updatedAt - a.updatedAt);
+
+          if (args.action === 'list') {
+            await syncBotRequestsFlock(daemon.manager, workspaceId, 'mcp-bot-request-list').catch(
+              () => undefined
+            );
+          }
+
+          let matching = filterAndSort(await readCandidates());
 
           if (args.action === 'status') {
             if (!args.requestId) {
               throw new Error('requestId is required for action="status"');
             }
-            const found = matching.find((item) => item.id === args.requestId);
+            let found = matching.find((item) => item.id === args.requestId);
+            if (!found) {
+              await syncBotRequestsFlock(
+                daemon.manager,
+                workspaceId,
+                'mcp-bot-request-status'
+              ).catch(() => undefined);
+              matching = filterAndSort(await readCandidates());
+              found = matching.find((item) => item.id === args.requestId);
+            }
             if (!found) {
               throw new Error(`Collaboration request not found: ${args.requestId}`);
             }

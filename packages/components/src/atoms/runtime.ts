@@ -994,6 +994,10 @@ export type WorkspaceRuntime = {
     machineId: MachineId,
     operation: import('@lody/shared').MachineGitHostControlOperation
   ) => Promise<import('@lody/shared').MachineGitHostControlResult>;
+  requestMachineBotTriggers: (
+    machineId: MachineId,
+    operation: import('@lody/shared').MachineBotTriggersOperation
+  ) => Promise<import('@lody/shared').SessionBotTriggersResponse>;
   requestMachinePiExtensions: (
     machineId: MachineId,
     options?: { configId?: AgentConfigId }

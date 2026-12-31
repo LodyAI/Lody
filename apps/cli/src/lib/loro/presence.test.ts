@@ -571,6 +571,41 @@ describe('native workspace presence ownership', () => {
       })
   );
 
+  effectIt.effect('reports a clone only while its heartbeat keeps advancing', () =>
+    Effect.gen(function* () {
+      const fixture = yield* nativeFixture();
+      const room = yield* readyNative(fixture);
+      fixture.owner.replica.setMachineOnline(MACHINE_ID, 10);
+      const receive = (instanceId: string, updatedAt: number) => {
+        // Written directly: merging two encoded updates orders them by wall clock.
+        room.store.set(`machine:${MACHINE_ID}:${instanceId}`, {
+          kind: 'machine',
+          machineId: MACHINE_ID,
+          instanceId,
+          updatedAt,
+        });
+      };
+      const duplicateStages = () =>
+        fixture.events.flatMap(({ stage }) => (stage.startsWith('duplicate') ? [stage] : []));
+
+      receive('01020304-1111-4222-8333-0102030405aa', 5); // left by a crash
+      receive('01020304-1111-4222-8333-0102030405bb', 5);
+      yield* TestClock.adjust(LODY_PRESENCE_HEARTBEAT_MS * 2);
+      expect(duplicateStages()).toEqual([]);
+
+      receive('01020304-1111-4222-8333-0102030405bb', 6);
+      yield* TestClock.adjust(LODY_PRESENCE_HEARTBEAT_MS);
+      expect(duplicateStages()).toEqual(['duplicate-machine']);
+
+      yield* TestClock.adjust(LODY_PRESENCE_TTL_MS);
+      expect(duplicateStages()).toEqual(['duplicate-machine', 'duplicate-machine-cleared']);
+      yield* Deferred.succeed(room.released, undefined);
+      yield* fixture.owner.stop;
+
+      return undefined;
+    })
+  );
+
   effectIt.effect('keeps origin partition and local heartbeat after cloud revoke', () =>
     Effect.gen(function* () {
       const fixture = yield* nativeFixture();

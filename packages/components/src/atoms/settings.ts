@@ -258,13 +258,17 @@ export const settingsContextAtom = atom(
 
 export type SettingsActionIntent = {
   id: number;
-  action: Extract<AppActionLink, { kind: 'settings' }>;
+  // In-app creation shortcuts are not external deep-link targets.
+  action:
+    | Extract<AppActionLink, { kind: 'settings' }>
+    | { kind: 'add-provider'; tab: 'agents' }
+    | { kind: 'invite-member'; tab: 'people' };
 };
 
 let nextSettingsActionIntentId = 0;
 
 export function nextSettingsActionIntent(
-  action: Extract<AppActionLink, { kind: 'settings' }>
+  action: SettingsActionIntent['action']
 ): SettingsActionIntent {
   nextSettingsActionIntentId += 1;
   return { id: nextSettingsActionIntentId, action };

@@ -1,5 +1,5 @@
 import { encryptedGithubTokenPort } from './e2ee/runtime-cloud-port';
-import { BotTriggerService } from '@/automations/connectors/service';
+import { BotTriggerService, dispatchBotTriggersAction } from '@/automations/connectors/service';
 import { BotCollabRequestService } from '@/bot/bot-collab-request-service';
 import { SessionUserResolver } from '@/session/session-user-resolver';
 import { projectConfigStore } from '../plugins/project-config-store';
@@ -111,6 +111,7 @@ import { Logger } from '@/utils/logger';
 import { traceAsync } from '@/utils/trace-span';
 import type { CloudAccessSnapshot, CloudPort } from '@lody/platform';
 import {
+  DUPLICATE_MACHINE_ID_ISSUE_CODE,
   type AutoRegisteredBuiltinAgentType,
   MachineId,
   WorkspaceId,
@@ -1647,6 +1648,17 @@ export class LodyFleet {
             else this.runtimeStateReporter.clearIssue(code);
           },
           onStorageWriteFailure: () => this.runtimeStateReporter.reportStorageWriteFailure(),
+          onDuplicateMachineChange: (duplicate) => {
+            const code = `${DUPLICATE_MACHINE_ID_ISSUE_CODE}:${workspace.id}`;
+            if (duplicate)
+              this.runtimeStateReporter.upsertIssue({
+                code,
+                severity: 'warning',
+                recoverable: true,
+                message: `Another computer is running Lody with this machine's ID in ${workspaceLabel}. Both may run the same tasks; quit Lody on one of them.`,
+              });
+            else this.runtimeStateReporter.clearIssue(code);
+          },
           onInboxAvailabilityChange: (message) => {
             const code = `inbox_unavailable:${workspace.id}`;
             if (message)
@@ -2691,14 +2703,19 @@ export class LodyFleet {
     }
 
     if (message.type === 'session/bot-triggers') {
-      const response: LocalSessionControlResponse = runtime.botTriggers
-        ? await runtime.botTriggers.handleAction(message.sessionId, message.action)
-        : {
-            type: 'session/bot-triggers_response',
-            sessionId: message.sessionId,
-            ok: false,
-            error: 'Coordinator trigger service unavailable',
-          };
+      const response: LocalSessionControlResponse =
+        message.machineId !== this.machineId
+          ? {
+              type: 'session/bot-triggers_response',
+              sessionId: message.sessionId,
+              ok: false,
+              error: 'Bot is hosted on another machine',
+            }
+          : await dispatchBotTriggersAction(
+              runtime.botTriggers,
+              { sessionId: message.sessionId, action: message.action },
+              { actorUserId: this.userId }
+            );
       options.onResponse?.(response);
       return [response];
     }

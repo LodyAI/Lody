@@ -201,20 +201,23 @@ owner, archived ancestors are passed over, and a missing parent or a cycle leave
 top-level row. Fold state is the sidebar's own atom, and a folded row draws the
 sidebar's folded-children status.
 
-It differs in five ways:
+It differs in six ways:
 
 - **Depth.** It draws up to four levels (`buildNestedSessionTree`), because a Worker's
   own Workers matter there; deeper tasks join the last level.
-- **An inset panel, no connector lines.** A trunk through several two-line rows read as
+- **A tinted band, no connector lines.** A trunk through several two-line rows read as
   clutter, and indentation alone left parent and sub-task looking alike. All sub-tasks of a
-  top-level task share one tinted panel with lighter titles and actions; deeper levels only
-  indent inside it. A sub-task names its repository or machine only when it differs from its
-  parent's, and takes one line when it has nothing else to say.
+  top-level task share one full-width band under it, so both end on the same edge. A
+  sub-task takes one line: title, then status, time and details in fixed columns, 16px
+  further right per level. It adds a second line only for a failure, a request for the user,
+  a pull request, or a repository or machine that differs from its parent's.
+- **Status.** Rows draw the Sidebar's end slot. Only a task without sub-tasks under In
+  progress leaves out the working mark, since the heading already says so.
 - **Section.** A tree stands in the section of its most urgent open task, as a task with
   several conversations already did. Following the parent, as the Status view does, would
-  hide a running or waiting sub-task under To review, where Accept all would take it.
-  Each row keeps its own acceptance: the section count and Accept all cover only tasks
-  whose own state is that section's, and accepting a parent accepts nothing below it.
+  hide a running or waiting sub-task under To review. Each row keeps its own acceptance:
+  the section count covers only tasks whose own state is that section's, and accepting a
+  parent accepts nothing below it.
 - **Accepted and ignored tasks** are listed apart like settled rows, without a
   placeholder parent; an open task under an accepted one moves up to the next open
   ancestor or to top level.

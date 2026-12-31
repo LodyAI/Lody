@@ -2,19 +2,18 @@ import * as stylex from '@stylexjs/stylex';
 import { Button } from '@lody/ui/button';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, duration, ease, radius, space, text } from '@lody/ui/tokens/scales.stylex';
-import { ChevronDown, ChevronRight, TextSearch } from 'lucide-react';
-import { useId, useState, type ComponentPropsWithoutRef, type ReactNode } from 'react';
+import { Popover } from '@lody/ui/popover';
+import { ChevronDown, ChevronRight, TextSearch, X } from 'lucide-react';
+import { useState, type ComponentPropsWithoutRef, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { startSessionMentionDrag } from '@/lib/session-mention-drag';
 import { Tooltip } from '@/ui/armed-overlays';
 import { botSurface } from './bot-surface';
 
-/** Shared by section headings so their dots and labels sit on the rows' columns. */
 const LEAD_WIDTH = 24;
 const NARROW_BOARD = '@container board (max-width: 440px)';
-/** Sub-tasks share one inset panel, so only the levels inside it indent. */
-const TREE_INDENT = 20;
-const levelInset = (depth: number) => `${Math.max(0, depth - 1) * TREE_INDENT}px`;
+/** One step of the tree: a sub-task's title sits this far right of its parent's. */
+const TREE_INDENT = 16;
 
 const styles = stylex.create({
   list: {
@@ -23,49 +22,57 @@ const styles = stylex.create({
     minWidth: 0,
     borderRadius: radius.large,
     cornerShape: corner.shape,
-    backgroundColor: colors.elevatedBackground,
-    boxShadow: shadow.card,
+    backgroundColor: `color-mix(in oklab, ${colors.raisedBackground}, ${colors.trayRaised} 25%)`,
+    boxShadow: {
+      default: shadow.card,
+      ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))': `0 0 0 1px color-mix(in oklab, ${colors.label} 11%, transparent), ${shadow.card}`,
+    },
     overflow: 'hidden',
   },
   item: {
-    position: 'relative',
     minWidth: 0,
     borderTopWidth: { default: 1, ':first-child': 0 },
     borderTopStyle: 'solid',
-    borderTopColor: colors.separator,
-  },
-  nestedItem: { borderTopWidth: 0 },
-  /** Starts at the parent's title, so the panel reads as part of that task. */
-  subtasks: {
-    minWidth: 0,
-    marginInlineStart: {
-      default: `calc(${space[2]} + ${LEAD_WIDTH}px)`,
-      [NARROW_BOARD]: space[3],
+    borderTopColor: {
+      default: `color-mix(in oklab, ${colors.label} 6%, transparent)`,
+      ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))': `color-mix(in oklab, ${colors.label} 13%, transparent)`,
     },
-    marginInlineEnd: space[2],
-    marginBlockEnd: space[2],
-    paddingBlock: 2,
-    borderRadius: radius.medium,
-    cornerShape: corner.shape,
-    overflow: 'hidden',
   },
-  nestedRow: { paddingBlock: 6 },
-  nestedTitle: { fontSize: text.footnoteSize, fontWeight: 500 },
-  level: (inset: string) => ({
-    paddingInlineStart: `calc(${space[2]} + ${inset})`,
+  // A full-width band, so its rows end on the same edge as their parent's.
+  subtasks: { minWidth: 0, paddingBlock: space[1] },
+  // One line, plus a second only for what the title and status cannot say.
+  nestedRow: (titleInset: number) => ({
+    gridTemplateColumns: 'minmax(0, 1fr) auto auto',
+    columnGap: space[2],
+    rowGap: 0,
+    paddingBlock: space[1],
+    paddingInlineStart: titleInset,
   }),
+  nestedTitleLine: { gridColumn: 1, height: 24 },
+  nestedTitle: { fontSize: text.footnoteSize, lineHeight: text.footnoteLeading, fontWeight: 500 },
+  // Holds the mark's column while empty, so what sits before it stays put.
+  nestedStatus: { gridColumn: 2, minWidth: 48, justifyContent: 'flex-end' },
+  nestedControls: { gridColumn: 3, minWidth: 60, justifyContent: 'flex-end' },
+  nestedSubLine: { gridColumn: '1 / -1', gridRow: 2, height: 20 },
   // Every row is these two fixed lines; anything longer waits in the details.
   row: {
     position: 'relative',
-    display: 'flex',
+    display: 'grid',
+    gridTemplateColumns: 'minmax(0, 1fr) auto',
     alignItems: 'center',
-    gap: space[1.5],
+    columnGap: space[1.5],
+    rowGap: 2,
     minWidth: 0,
     paddingBlock: space[2],
-    paddingInline: space[2],
+    paddingInlineStart: space[3],
+    paddingInlineEnd: space[2],
     transitionProperty: 'background-color',
     transitionDuration: duration.fast,
     transitionTimingFunction: ease.standard,
+  },
+  withLocate: {
+    gridTemplateColumns: `${LEAD_WIDTH}px minmax(0, 1fr) auto`,
+    paddingInlineStart: space[2],
   },
   lead: {
     position: 'relative',
@@ -78,56 +85,35 @@ const styles = stylex.create({
     height: text.bodyLeading,
     flexShrink: 0,
   },
-  leadColumn: {
+  titleLine: {
+    gridColumn: '-3 / -1',
     display: 'flex',
-    flexDirection: 'column',
     alignItems: 'center',
-    alignSelf: 'flex-start',
-    gap: 2,
-    flexShrink: 0,
+    gap: space[1],
+    minWidth: 0,
+    height: text.bodyLeading,
   },
-  disclosure: {
+  more: {
     position: 'relative',
     zIndex: 1,
     display: 'inline-flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    width: LEAD_WIDTH,
-    height: 22,
-  },
-  leadDot: {
-    width: 4,
-    height: 4,
-    borderRadius: radius.full,
-    backgroundColor: colors.tertiaryLabel,
-  },
-  main: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: 2,
-    flex: 1,
-    minWidth: 0,
-  },
-  titleLine: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: space[2],
-    height: text.bodyLeading,
-    minWidth: 0,
+    flexShrink: 0,
   },
   subLine: {
+    gridColumn: '-3',
     display: 'flex',
     alignItems: 'center',
     gap: space[2],
-    height: 22,
+    height: 24,
     minWidth: 0,
     overflowX: 'clip',
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
     color: colors.secondaryLabel,
   },
-  context: { display: 'inline-flex', flexShrink: 1, maxWidth: '45%', minWidth: 0 },
+  context: { display: 'inline-flex', minWidth: 0, maxWidth: '100%' },
   update: {
+    display: 'block',
     flex: 1,
     minWidth: 0,
     overflow: 'hidden',
@@ -161,21 +147,16 @@ const styles = stylex.create({
     '::after': { content: '""', position: 'absolute', inset: 0 },
   },
   titleQuiet: { color: colors.secondaryLabel, fontWeight: 500 },
-  // A fixed column after the actions, so times line up whatever a row offers.
   status: {
     display: 'inline-flex',
     alignItems: 'center',
-    justifyContent: 'flex-end',
-    minWidth: 56,
-    gap: space[1.5],
     flexShrink: 0,
     fontSize: text.captionSize,
     lineHeight: text.captionLeading,
     fontVariantNumeric: 'tabular-nums',
-    color: colors.tertiaryLabel,
+    color: colors.secondaryLabel,
     whiteSpace: 'nowrap',
   },
-  statusBesideActions: { minWidth: { default: 56, [NARROW_BOARD]: 0 } },
   subEnd: {
     position: 'relative',
     zIndex: 1,
@@ -186,6 +167,7 @@ const styles = stylex.create({
     marginInlineStart: 'auto',
   },
   controls: {
+    gridColumn: '-2',
     position: 'relative',
     zIndex: 1,
     display: 'inline-flex',
@@ -193,37 +175,28 @@ const styles = stylex.create({
     gap: space[1],
     flexShrink: 0,
   },
-  details: {
+  detailHeading: {
     display: 'flex',
-    flexDirection: 'column',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
     gap: space[2],
-    minWidth: 0,
-    paddingBlockEnd: space[3],
-    paddingInlineEnd: space[3],
+    overflowWrap: 'anywhere',
   },
-  // Continues the title column: row inset + lead + gap.
-  detailsLevel: (inset: string) => ({
-    paddingInlineStart: `calc(${space[2]} + ${LEAD_WIDTH}px + ${space[1.5]} + ${inset})`,
-  }),
 });
 
 /** One card holding every record of a section, separated by rules. */
 export function BotTaskBoardList({
-  needsYou = false,
   children,
   ...rest
-}: { needsYou?: boolean; children: ReactNode } & Omit<
-  ComponentPropsWithoutRef<'div'>,
-  'className' | 'style'
->) {
+}: { children: ReactNode } & Omit<ComponentPropsWithoutRef<'div'>, 'className' | 'style'>) {
   return (
-    <div {...rest} {...stylex.props(styles.list, needsYou && botSurface.cardNeedsYouRing)}>
+    <div {...rest} {...stylex.props(styles.list)}>
       {children}
     </div>
   );
 }
 
-/** The sub-tasks of one top-level task, set into its card as a quieter block. */
+/** The sub-tasks of one top-level task, on a quieter band of its card. */
 export function BotTaskSubtasks({ children }: { children: ReactNode }) {
   return (
     <div data-bot-task-subtasks="" {...stylex.props(styles.subtasks, botSurface.subtleFill)}>
@@ -235,10 +208,18 @@ export function BotTaskSubtasks({ children }: { children: ReactNode }) {
 /** Where a row sits in its tree, and the control that folds what it opened. */
 export type BotTaskTreePlace = {
   readonly depth: number;
+  /** Whether the top-level row's title is pushed right by its source shortcut. */
+  readonly rootHasLocate: boolean;
   readonly childCount: number;
   readonly expanded: boolean;
   readonly onToggle: () => void;
 };
+
+/** Where a top-level title starts: the row inset, or the source shortcut beside it. */
+const ROOT_TITLE_INSET = 12;
+const LOCATED_TITLE_INSET = 8 + LEAD_WIDTH + 6;
+const nestedTitleInset = ({ depth, rootHasLocate }: BotTaskTreePlace) =>
+  (rootHasLocate ? LOCATED_TITLE_INSET : ROOT_TITLE_INSET) + depth * TREE_INDENT;
 
 function TreeDisclosure({ childCount, expanded, onToggle }: BotTaskTreePlace) {
   const { t } = useTranslation();
@@ -251,29 +232,24 @@ function TreeDisclosure({ childCount, expanded, onToggle }: BotTaskTreePlace) {
       });
   const Chevron = expanded ? ChevronDown : ChevronRight;
   return (
-    <span {...stylex.props(styles.disclosure)}>
-      <Button
-        icon
-        size="mini"
-        variant="ghost"
-        labelColor={colors.tertiaryLabel}
-        aria-label={label}
-        title={label}
-        aria-expanded={expanded}
-        data-bot-task-tree-toggle=""
-        onClick={onToggle}
-      >
-        <Chevron size={14} aria-hidden="true" />
-      </Button>
-    </span>
+    <Button
+      size="mini"
+      variant="ghost"
+      labelColor={colors.secondaryLabel}
+      aria-label={label}
+      title={label}
+      aria-expanded={expanded}
+      data-bot-task-tree-toggle=""
+      onClick={onToggle}
+    >
+      {childCount}
+      <Chevron size={12} aria-hidden="true" />
+    </Button>
   );
 }
 
-/**
- * The board's only row shape: a lead column that locates the source message, a
- * title line, a one-line update, then actions, status and the details toggle. Tasks and
- * colleague messages share it, so every collapsed row has the same height.
- */
+// Give the title its own line. The time and actions stay at opposite ends
+// of the second line, with secondary context only where it fits.
 export function BotTaskBoardListRow({
   title,
   titleTooltip,
@@ -289,6 +265,7 @@ export function BotTaskBoardListRow({
   updateTone = 'default',
   subEnd,
   actions,
+  more,
   details,
   detailsLabel,
   tree,
@@ -303,177 +280,174 @@ export function BotTaskBoardListRow({
   onLocate?: () => void;
   locateTurnId?: string;
   status?: ReactNode;
-  /** Where the work runs; a narrow panel drops it in favour of the update. */
+  /** Where the work runs when there is no recent update. */
   context?: ReactNode;
   badge?: ReactNode;
-  /** One line while collapsed; `details` carries the full text once expanded. */
+  /** On wide boards the summary previews the full text in the popover. */
   update?: string | null;
   updateTone?: 'default' | 'strong' | 'error';
   subEnd?: ReactNode;
   actions?: ReactNode;
+  more?: ReactNode;
   details?: ReactNode;
   detailsLabel?: string;
   tree?: BotTaskTreePlace;
 } & Omit<ComponentPropsWithoutRef<'article'>, 'title' | 'className' | 'style'>) {
   const { t } = useTranslation();
-  const [expanded, setExpanded] = useState(false);
-  const detailsId = useId();
+  const [open, setOpen] = useState(false);
   const locateLabel = t('bot.needsYouIsland.jumpToMessage', 'Jump to message');
-  const toggleLabel = detailsLabel ?? t('bot.board.details', 'Details');
-  const Chevron = expanded ? ChevronDown : ChevronRight;
-  const depth = tree?.depth ?? 0;
-  const nested = depth > 0;
-  // A sub-task with nothing to add beyond its title takes one line.
-  const hasSubLine = !nested || Boolean(badge || context || subEnd || (update && !expanded));
-  // Takes the lead column's place unless the row also jumps to its source message.
-  const disclosure = tree && tree.childCount > 0 ? <TreeDisclosure {...tree} /> : null;
+  const showDetails = !onOpen && details ? () => setOpen(true) : undefined;
+  const nested = tree !== undefined && tree.depth > 0;
+  const locate = onLocate ? (
+    <Tooltip.Root>
+      <Tooltip.Trigger
+        delay={300}
+        render={
+          <Button
+            icon
+            size="mini"
+            variant="ghost"
+            labelColor={colors.secondaryLabel}
+            aria-label={locateLabel}
+            data-bot-task-board-jump-turn={locateTurnId}
+            onClick={onLocate}
+          >
+            <TextSearch size={14} aria-hidden="true" />
+          </Button>
+        }
+      />
+      <Tooltip.Content side="top">{locateLabel}</Tooltip.Content>
+    </Tooltip.Root>
+  ) : null;
+  const statusMark = status ? (
+    <span {...stylex.props(styles.status, nested && styles.nestedStatus)}>{status}</span>
+  ) : null;
+  const titleStyles = [
+    styles.title,
+    nested && styles.nestedTitle,
+    quiet && styles.titleQuiet,
+  ] as const;
 
   return (
     <article
       {...rest}
-      data-bot-task-tree-depth={tree ? depth : undefined}
-      {...stylex.props(styles.item, nested && styles.nestedItem)}
+      data-bot-task-tree-depth={tree?.depth}
+      {...stylex.props(!nested && styles.item)}
     >
       <div
         {...stylex.props(
           styles.row,
-          styles.level(levelInset(depth)),
-          nested && styles.nestedRow,
-          onOpen && botSurface.subtleHover
+          onLocate && !nested && styles.withLocate,
+          nested && styles.nestedRow(nestedTitleInset(tree)),
+          (onOpen || showDetails) && botSurface.subtleHover
         )}
       >
-        <span {...stylex.props(styles.leadColumn)}>
-          <span {...stylex.props(styles.lead)}>
-            {onLocate ? (
-              <Tooltip.Root>
-                <Tooltip.Trigger
-                  delay={300}
-                  render={
-                    <Button
-                      icon
-                      size="mini"
-                      variant="ghost"
-                      labelColor={colors.tertiaryLabel}
-                      aria-label={locateLabel}
-                      data-bot-task-board-jump-turn={locateTurnId}
-                      onClick={onLocate}
-                    >
-                      <TextSearch size={14} aria-hidden="true" />
-                    </Button>
-                  }
-                />
-                <Tooltip.Content side="top">{locateLabel}</Tooltip.Content>
-              </Tooltip.Root>
-            ) : (
-              (disclosure ?? <span {...stylex.props(styles.leadDot)} aria-hidden="true" />)
-            )}
-          </span>
-          {onLocate ? disclosure : null}
-        </span>
+        {locate && !nested ? <span {...stylex.props(styles.lead)}>{locate}</span> : null}
 
-        <div {...stylex.props(styles.main)}>
-          <div {...stylex.props(styles.titleLine)}>
-            {onOpen ? (
-              <button
-                type="button"
-                title={titleTooltip}
-                onClick={onOpen}
-                draggable={mention ? true : undefined}
-                onDragStart={
-                  mention
-                    ? (event) => startSessionMentionDrag(event, { ...mention, placeable: false })
-                    : undefined
-                }
-                {...stylex.props(
-                  styles.title,
-                  styles.titleButton,
-                  nested && styles.nestedTitle,
-                  quiet && styles.titleQuiet
-                )}
-              >
-                {title}
-              </button>
-            ) : (
-              <span
-                title={titleTooltip}
-                {...stylex.props(
-                  styles.title,
-                  nested && styles.nestedTitle,
-                  quiet && styles.titleQuiet
-                )}
-              >
-                {title}
-              </span>
-            )}
-          </div>
-          {hasSubLine ? (
-            <div {...stylex.props(styles.subLine)}>
-              {badge}
-              {context ? (
-                <span
-                  {...stylex.props(
-                    styles.context,
-                    Boolean(update) && !expanded && !subEnd && styles.hiddenWhenNarrow
-                  )}
-                >
-                  {context}
-                </span>
-              ) : null}
-              {update && !expanded ? (
-                <span
-                  data-bot-task-board-status=""
-                  {...stylex.props(
-                    styles.update,
-                    updateTone === 'strong' && styles.updateStrong,
-                    updateTone === 'error' && styles.updateError,
-                    Boolean(subEnd) && styles.updateHiddenWhenNarrow
-                  )}
-                >
-                  {update}
-                </span>
-              ) : null}
-              {subEnd ? <span {...stylex.props(styles.subEnd)}>{subEnd}</span> : null}
-            </div>
+        <div {...stylex.props(styles.titleLine, nested && styles.nestedTitleLine)}>
+          {onOpen || showDetails ? (
+            <button
+              type="button"
+              title={titleTooltip}
+              onClick={onOpen ?? showDetails}
+              draggable={mention ? true : undefined}
+              onDragStart={
+                mention
+                  ? (event) => startSessionMentionDrag(event, { ...mention, placeable: false })
+                  : undefined
+              }
+              {...stylex.props(...titleStyles, styles.titleButton)}
+            >
+              {title}
+            </button>
+          ) : (
+            <span title={titleTooltip} {...stylex.props(...titleStyles)}>
+              {title}
+            </span>
+          )}
+          {tree?.childCount || more || (nested && locate) ? (
+            <span {...stylex.props(styles.more)}>
+              {nested ? locate : null}
+              {tree?.childCount ? <TreeDisclosure {...tree} /> : null}
+              {more}
+            </span>
           ) : null}
         </div>
-
-        {actions || status || details ? (
-          <div {...stylex.props(styles.controls)}>
-            {actions}
-            {status ? (
-              <span
-                {...stylex.props(styles.status, Boolean(actions) && styles.statusBesideActions)}
-              >
-                {status}
+        {nested ? statusMark : null}
+        {nested && !(badge || context || update || subEnd) ? null : (
+          <div {...stylex.props(styles.subLine, nested && styles.nestedSubLine)}>
+            {nested ? null : statusMark}
+            {badge ? (
+              <span {...stylex.props(!nested && Boolean(details) && styles.hiddenWhenNarrow)}>
+                {badge}
               </span>
             ) : null}
-            {details ? (
-              <Button
-                icon
-                size="mini"
-                variant="ghost"
-                labelColor={colors.tertiaryLabel}
-                aria-label={toggleLabel}
-                title={toggleLabel}
-                aria-expanded={expanded}
-                aria-controls={expanded ? detailsId : undefined}
-                data-bot-task-board-details-toggle=""
-                onClick={() => setExpanded((current) => !current)}
+            {context ? (
+              <span
+                {...stylex.props(
+                  styles.context,
+                  !nested && Boolean(details) && styles.hiddenWhenNarrow
+                )}
               >
-                <Chevron size={14} aria-hidden="true" />
-              </Button>
+                {context}
+              </span>
+            ) : null}
+            {update ? (
+              <span
+                data-bot-task-board-status=""
+                {...stylex.props(
+                  styles.update,
+                  updateTone === 'strong' && styles.updateStrong,
+                  updateTone === 'error' && styles.updateError,
+                  !nested && Boolean(details) && styles.updateHiddenWhenNarrow
+                )}
+              >
+                {update}
+              </span>
+            ) : null}
+            {subEnd ? <span {...stylex.props(styles.subEnd)}>{subEnd}</span> : null}
+          </div>
+        )}
+        {actions || details ? (
+          <div {...stylex.props(styles.controls, nested && styles.nestedControls)}>
+            {actions}
+            {details ? (
+              <Popover.Root open={open} onOpenChange={setOpen}>
+                <Popover.Trigger
+                  render={<Button size="mini" variant="ghost" data-bot-task-board-details="" />}
+                >
+                  {detailsLabel ?? t('bot.board.details', 'Details')}
+                </Popover.Trigger>
+                <Popover.Content
+                  side="bottom"
+                  align="end"
+                  width={360}
+                  maxWidth="calc(100vw - 24px)"
+                  maxHeight="min(70vh, 480px)"
+                >
+                  <div {...stylex.props(styles.detailHeading)}>
+                    <Popover.Title>{title}</Popover.Title>
+                    <Popover.Close
+                      render={
+                        <Button
+                          size="mini"
+                          icon
+                          variant="ghost"
+                          aria-label={t('common.close', 'Close')}
+                        />
+                      }
+                    >
+                      <X size={14} aria-hidden="true" />
+                    </Popover.Close>
+                  </div>
+                  {badge}
+                  {details}
+                </Popover.Content>
+              </Popover.Root>
             ) : null}
           </div>
         ) : null}
       </div>
-      {details && expanded ? (
-        <div
-          id={detailsId}
-          {...stylex.props(styles.details, styles.detailsLevel(levelInset(depth)))}
-        >
-          {details}
-        </div>
-      ) : null}
     </article>
   );
 }

@@ -18,6 +18,7 @@ import { Button } from '@lody/ui/button';
 import { Menu } from '@/ui/menu';
 import { Tooltip } from '@lody/ui/tooltip';
 import { cn } from '@lody/views/lib/cn';
+import { useRailPageHeader } from '../workspace-frame';
 import { SidebarHistoryControls } from '../sidebar-history-controls';
 
 type ArchiveScope = 'my' | 'team';
@@ -147,6 +148,7 @@ export function WebArchiveScreen({
   // Hidden sidebar and no pinned Today in front: this page owns the window's left edge.
   const isLeftSidebarHidden = useAtomValue(mainPageAtWindowEdgeAtom);
   const showNavigationSidebar = useSetAtom(showNavigationSidebarAtom);
+  const railHeader = useRailPageHeader();
   const windowDragStyle = useWindowDragRegionStyle();
   const windowsCaptionPadStyle = useWindowsCaptionPadStyle();
   const macTrafficLightRowPadStyle = useMacTrafficLightRowPadStyle({
@@ -174,7 +176,8 @@ export function WebArchiveScreen({
             windowDragStyle,
             windowsCaptionPadStyle,
             windowsCaptionRowPadStyle,
-            macTrafficLightRowPadStyle
+            macTrafficLightRowPadStyle,
+            railHeader?.header
           )}
         >
           {isLeftSidebarHidden ? (
@@ -232,7 +235,7 @@ export function WebArchiveScreen({
             </>
           ) : (
             <>
-              {onBack ? (
+              {onBack && !railHeader ? (
                 <Button
                   type="button"
                   variant="ghost"
@@ -246,7 +249,9 @@ export function WebArchiveScreen({
                   <ArrowLeft {...stylex.props(styles.glyph)} strokeWidth={1.5} aria-hidden="true" />
                 </Button>
               ) : null}
-              <h1 {...stylex.props(styles.title)}>{t('archive.title', 'Archive')}</h1>
+              <h1 {...stylex.props(styles.title, railHeader?.title)}>
+                {t('archive.title', 'Archive')}
+              </h1>
               <div {...stylex.props(styles.spacer)} />
               <div {...stylex.props(styles.scope)}>
                 <Menu.Root>

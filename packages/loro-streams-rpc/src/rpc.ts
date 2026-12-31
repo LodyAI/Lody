@@ -283,6 +283,8 @@ import {
   type SorbetRemoteControlResponse,
   MachineGitHostRemoteControlResponseSchema,
   type MachineGitHostRemoteControlResponse,
+  MachineBotTriggersRemoteControlResponseSchema,
+  type MachineBotTriggersRemoteControlResponse,
   AgentConfigExchangeParamsSchema,
   AgentConfigRpcResultSchema,
   type AgentConfigControlOperation,
@@ -398,6 +400,7 @@ export const LoroStreamsRpcMethodSchema = z.enum([
   'machine/acp-authenticate',
   'machine/sorbet-control',
   'machine/git-host-control',
+  'machine/bot-triggers',
   'machine/agent-config',
   'machine/acp-binary-status',
   'machine/acp-binary-install',
@@ -636,19 +639,36 @@ const createSealedControlRpcParamsSchema = (
       .strict(),
   ]);
 
+export const SEALED_CONTROL_RESPONSE_SCHEMAS = {
+  'machine/sorbet-control': SorbetRemoteControlResponseSchema,
+  'machine/git-host-control': MachineGitHostRemoteControlResponseSchema,
+  'machine/bot-triggers': MachineBotTriggersRemoteControlResponseSchema,
+} as const;
+
+export type SealedControlRpcMethod = keyof typeof SEALED_CONTROL_RESPONSE_SCHEMAS;
+export type SealedControlRpcResponseType<
+  M extends SealedControlRpcMethod = SealedControlRpcMethod,
+> = `${M}_response`;
+export type SealedControlRpcResponseMap = {
+  [M in SealedControlRpcMethod]: z.infer<(typeof SEALED_CONTROL_RESPONSE_SCHEMAS)[M]>;
+};
+
+export const isSealedControlRpcMethod = (method: string): method is SealedControlRpcMethod =>
+  Object.hasOwn(SEALED_CONTROL_RESPONSE_SCHEMAS, method);
+
 const SealedControlRpcParamsSchema = createSealedControlRpcParamsSchema(RpcSecretEnvelopeV2Schema);
 const GitHostSealedControlRpcParamsSchema = createSealedControlRpcParamsSchema(
   MachineGitHostRequestSecretEnvelopeSchema
 );
-type SealedControlRpcParams = z.infer<typeof SealedControlRpcParamsSchema>;
+export type SealedControlRpcParams = z.infer<typeof SealedControlRpcParamsSchema>;
 
 /**
- * A sealed control request (Sorbet, Git host) that the machine refused or that never
- * reached it. `error` is the RPC error code and `message` its text, so callers can say
- * why instead of reporting a generic preparation failure.
+ * A sealed control request (Sorbet, Git host, Bot connectors) that the machine refused
+ * or that never reached it. `error` is the RPC error code and `message` its text, so
+ * callers can say why instead of reporting a generic preparation failure.
  */
 export type SealedControlRpcFailure = {
-  type: 'machine/sorbet-control_response' | 'machine/git-host-control_response';
+  type: SealedControlRpcResponseType;
   machineId: string;
   success: false;
   /** Absent, so `response.action` narrows a sealed control response without a guard. */
@@ -665,6 +685,11 @@ export const LoroMachineSorbetControlRpcRequestSchema = BaseRpcRequestSchema.ext
 export const LoroMachineGitHostControlRpcRequestSchema = BaseRpcRequestSchema.extend({
   method: z.literal('machine/git-host-control'),
   params: GitHostSealedControlRpcParamsSchema,
+}).strict();
+
+export const LoroMachineBotTriggersRpcRequestSchema = BaseRpcRequestSchema.extend({
+  method: z.literal('machine/bot-triggers'),
+  params: SealedControlRpcParamsSchema,
 }).strict();
 
 /** Ordinary workspaces send only the sealed exchange; a plain operation does not parse here. */
@@ -1136,6 +1161,7 @@ export const LoroStreamsRpcRequestSchema = z.discriminatedUnion('method', [
   LoroMachineAcpAuthenticateRpcRequestSchema,
   LoroMachineSorbetControlRpcRequestSchema,
   LoroMachineGitHostControlRpcRequestSchema,
+  LoroMachineBotTriggersRpcRequestSchema,
   LoroMachineAgentConfigRpcRequestSchema,
   LoroMachineAcpBinaryStatusRpcRequestSchema,
   LoroMachineAcpBinaryInstallRpcRequestSchema,
@@ -2354,6 +2380,7 @@ export type LoroMachineRpcResult =
   | MachineBugReportResponse
   | SorbetRemoteControlResponse
   | MachineGitHostRemoteControlResponse
+  | MachineBotTriggersRemoteControlResponse
   | SealedControlRpcFailure
   | AgentConfigRpcResult
   | SessionCancelResponse
@@ -2427,7 +2454,7 @@ const toLegacyRpcErrorResponse = (
   historyContext?: { sessionId: string; operation?: SessionHistoryWriteOperation },
   historyFailure?: SessionHistoryRpcFailure
 ): LoroMachineRpcResult => {
-  if (method === 'machine/sorbet-control' || method === 'machine/git-host-control')
+  if (isSealedControlRpcMethod(method))
     return {
       type: `${method}_response`,
       machineId,
@@ -2955,12 +2982,8 @@ const parseRpcSuccessResult = async (
     const parsed = MachineAcpAuthenticateResponseSchema.safeParse(response.result);
     return parsed.success ? (parsed.data as MachineAcpAuthenticateResponse) : null;
   }
-  if (response.method === 'machine/sorbet-control') {
-    const parsed = SorbetRemoteControlResponseSchema.safeParse(response.result);
-    return parsed.success ? parsed.data : null;
-  }
-  if (response.method === 'machine/git-host-control') {
-    const parsed = MachineGitHostRemoteControlResponseSchema.safeParse(response.result);
+  if (isSealedControlRpcMethod(response.method)) {
+    const parsed = SEALED_CONTROL_RESPONSE_SCHEMAS[response.method].safeParse(response.result);
     return parsed.success ? parsed.data : null;
   }
   if (response.method === 'machine/agent-config') {
@@ -4311,34 +4334,37 @@ export class LoroStreamsMachineRpcClient {
     })) as MachineProviderRateLimitsRefreshResponse | null;
   }
 
-  async requestMachineSorbetControl(
-    params:
-      | { action: 'prepare'; requestId: string; rpcSecretVersion: 2 }
-      | {
-          action: 'execute';
-          requestId: string;
-          runtimeNonce: string;
-          operationEnvelope: z.infer<typeof RpcSecretEnvelopeV2Schema>;
-          responseKey: z.infer<typeof RpcSecretPublicKeyV2Schema>;
-        },
-    timeoutMs = 35_000
-  ): Promise<SorbetRemoteControlResponse | SealedControlRpcFailure | null> {
+  private async requestSealedControl<M extends SealedControlRpcMethod>(
+    method: M,
+    params: SealedControlRpcParams,
+    timeoutMs: number
+  ): Promise<SealedControlRpcResponseMap[M] | SealedControlRpcFailure | null> {
     return (await this.sendRequest({
-      method: 'machine/sorbet-control',
+      method,
       params,
       timeoutMs,
-    })) as SorbetRemoteControlResponse | SealedControlRpcFailure | null;
+    })) as SealedControlRpcResponseMap[M] | SealedControlRpcFailure | null;
+  }
+
+  async requestMachineSorbetControl(
+    params: SealedControlRpcParams,
+    timeoutMs = 35_000
+  ): Promise<SorbetRemoteControlResponse | SealedControlRpcFailure | null> {
+    return await this.requestSealedControl('machine/sorbet-control', params, timeoutMs);
   }
 
   async requestMachineGitHostControl(
     params: SealedControlRpcParams,
     timeoutMs = 35_000
   ): Promise<MachineGitHostRemoteControlResponse | SealedControlRpcFailure | null> {
-    return (await this.sendRequest({
-      method: 'machine/git-host-control',
-      params,
-      timeoutMs,
-    })) as MachineGitHostRemoteControlResponse | SealedControlRpcFailure | null;
+    return await this.requestSealedControl('machine/git-host-control', params, timeoutMs);
+  }
+
+  async requestMachineBotTriggers(
+    params: SealedControlRpcParams,
+    timeoutMs = 45_000
+  ): Promise<MachineBotTriggersRemoteControlResponse | SealedControlRpcFailure | null> {
+    return await this.requestSealedControl('machine/bot-triggers', params, timeoutMs);
   }
 
   /** This route names no requesting device, so both sides bind an empty one. */
@@ -5598,12 +5624,7 @@ export class LoroStreamsMachineRpcClient {
               };
         }
       | {
-          method: 'machine/sorbet-control';
-          timeoutMs: number;
-          params: SealedControlRpcParams;
-        }
-      | {
-          method: 'machine/git-host-control';
+          method: SealedControlRpcMethod;
           timeoutMs: number;
           params: SealedControlRpcParams;
         }
@@ -6237,6 +6258,7 @@ export class LoroStreamsMachineRpcClient {
           break;
         case 'machine/sorbet-control':
         case 'machine/git-host-control':
+        case 'machine/bot-triggers':
           request = { ...envelope, method: args.method, params: args.params };
           break;
         case 'machine/agent-config':

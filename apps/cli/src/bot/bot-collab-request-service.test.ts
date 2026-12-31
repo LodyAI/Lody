@@ -21,9 +21,12 @@ import {
   type WorkspaceId,
 } from '@lody/shared';
 import { SessionDocument, type LoroDocumentManager } from '@/lib/loro/doc';
+import { makePromiseRepoNetwork } from '@/lib/loro/promise-repo-network.test-support';
+import { STREAMS_TRANSPORT_ID } from '@/lib/loro/streams-room-binding';
 import { createSessionBackend } from '@/session/session-backend';
 import type { Logger } from '@/utils/logger';
 import { composeTestSessionDoc } from '../../tests/session-doc-fixture';
+import { watchFlockKeyPrefix, writeBotCollabRequestInRepo } from './bot-catalog';
 import { BotCollabRequestService } from './bot-collab-request-service';
 import { resolveBotMentionsPromptHeader } from './bot-mention-context';
 
@@ -1039,5 +1042,389 @@ describe('BotCollabRequestService', () => {
     expect(enqueueNew).toHaveBeenCalledWith(bobNewSessionId);
     const queued = await fixture.readQueue(bobNewSessionId);
     expect(queued.map((entry) => entry.userTurnId)).toEqual(['bot_collab_result:req-after-switch']);
+  });
+
+  it('syncs colleague requests across separate peer repos on live join and on-demand handleAction, propagating decisions back', async () => {
+    const network = makePromiseRepoNetwork();
+    const colleagueRepo = await LoroRepo.create({});
+    const ownerRepo = await LoroRepo.create({});
+    await colleagueRepo.addTransport(STREAMS_TRANSPORT_ID, network.transport());
+    await ownerRepo.addTransport(STREAMS_TRANSPORT_ID, network.transport());
+
+    const docs = new Map<SessionId, SessionDocument>();
+    activeCleanups.push(async () => {
+      for (const doc of docs.values()) {
+        await doc.destroy();
+      }
+      docs.clear();
+      await ownerRepo.destroy();
+      await colleagueRepo.destroy();
+    });
+
+    const ownerManager = {
+      repo: ownerRepo,
+      isEncryptedWorkspace: () => false,
+      syncFlockDocOrThrow: async (docId: string) => {
+        await ownerRepo.sync({ scope: 'doc', flockDocIds: [docId] });
+      },
+      getOrCreateSessionDoc: async (sessionId: SessionId) => {
+        let doc = docs.get(sessionId);
+        if (!doc) {
+          doc = new SessionDocument(ownerRepo, sessionId, async () => {}, silentLogger);
+          composeTestSessionDoc(doc);
+          docs.set(sessionId, doc);
+        }
+        return doc;
+      },
+    } as unknown as LoroDocumentManager;
+
+    // Seed Alice's Primary Bot on ownerRepo; colleague writes requests only on colleagueRepo.
+    const { flock: ownerCatalogFlock } = await ownerRepo.openFlockDoc(flockDocId);
+    const aliceBot = makeBot({
+      id: alicePrimaryBotId,
+      kind: 'primary',
+      ownerUserId: 'alice',
+      visibility: 'workspace',
+      name: 'Alice Assistant',
+      activeSessionId: alicePrimarySessionId,
+    });
+    writeWorkspaceBotToFlock(ownerCatalogFlock, aliceBot);
+    await ownerRepo.upsertDocMeta(getSessionRoomId(alicePrimarySessionId), {
+      id: alicePrimarySessionId,
+      machineId: aliceMachine,
+      userId: 'alice',
+      createdAt: '2026-12-31T04:00:00.000Z',
+      cliType: 'builtin',
+      agentType: 'sorbet',
+      bot: { version: 1, botId: alicePrimaryBotId },
+    } as never);
+
+    const requestsDocId = getBotRequestsFlockDocId(workspaceId);
+    const colleagueRequestsHandle = await colleagueRepo.openFlockDoc(requestsDocId);
+    const colleagueRoomSub = await colleagueRequestsHandle.joinRoom();
+    activeCleanups.push(async () => {
+      colleagueRoomSub.unsubscribe();
+    });
+
+    // 1. Cold daemon (start() not called yet; ownerRepo has zero local :br rows):
+    //    handleAction pulls {workspaceId}:br on demand instead of returning "Collaboration request not found".
+    const coldRequest: BotCollabRequestDoc = {
+      v: 1,
+      id: 'req-cold-remote',
+      toBotId: alicePrimaryBotId,
+      toOwnerUserId: 'alice',
+      toBotName: 'Alice Assistant',
+      fromUserId: 'bob',
+      fromUserName: 'Bob',
+      fromSessionId: 'sess-bob-home' as SessionId,
+      prompt: 'Can you deploy the frontend?',
+      status: 'pending',
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    await writeBotCollabRequestInRepo(colleagueRepo, workspaceId, alicePrimaryBotId, coldRequest);
+
+    const enqueueSessionCheck = vi.fn();
+    const ownerService = new BotCollabRequestService({
+      workspaceId,
+      machineId: aliceMachine,
+      userId: 'alice',
+      manager: ownerManager,
+      logger: silentLogger,
+      now: () => 2000,
+      enqueueSessionCheck,
+    });
+
+    const coldApprove = await ownerService.handleAction(alicePrimarySessionId, {
+      kind: 'approve',
+      toBotId: alicePrimaryBotId,
+      requestId: 'req-cold-remote',
+    });
+    expect(coldApprove).toMatchObject({
+      ok: true,
+      requestId: 'req-cold-remote',
+      status: 'running',
+    });
+    expect(enqueueSessionCheck).toHaveBeenCalledTimes(1);
+    // Decision persisted and synced back to colleagueRepo even while ownerService wasn't joined live.
+    expect(
+      readBotRequestsForBotFromFlock(colleagueRequestsHandle.flock, alicePrimaryBotId)[
+        'req-cold-remote'
+      ]
+    ).toMatchObject({ status: 'running' });
+
+    // 2. Live daemon: start() joins {workspaceId}:br so requests sent later arrive immediately.
+    await ownerService.start();
+    const liveNotify: BotCollabRequestDoc = {
+      v: 1,
+      id: 'req-live-remote',
+      kind: 'notify',
+      toBotId: alicePrimaryBotId,
+      toOwnerUserId: 'alice',
+      toBotName: 'Alice Assistant',
+      fromUserId: 'bob',
+      fromUserName: 'Bob',
+      fromSessionId: 'sess-bob-home' as SessionId,
+      prompt: 'Build finished.',
+      status: 'pending',
+      createdAt: 3000,
+      updatedAt: 3000,
+    };
+    await writeBotCollabRequestInRepo(colleagueRepo, workspaceId, alicePrimaryBotId, liveNotify);
+
+    const liveAck = await ownerService.handleAction(alicePrimarySessionId, {
+      kind: 'acknowledge',
+      toBotId: alicePrimaryBotId,
+      requestId: 'req-live-remote',
+      replyText: 'Got it!',
+    });
+    expect(liveAck).toMatchObject({ ok: true, requestId: 'req-live-remote', status: 'completed' });
+    expect(
+      readBotRequestsForBotFromFlock(colleagueRequestsHandle.flock, alicePrimaryBotId)[
+        'req-live-remote'
+      ]
+    ).toMatchObject({ status: 'completed', replyText: 'Got it!' });
+
+    await ownerService.dispose();
+  });
+
+  it('distinguishes on-demand {workspaceId}:br sync failure from authoritative not-found in handleAction', async () => {
+    const fixture = await createTestHarness();
+    await seedAlicePrimary(fixture);
+
+    let failSync = true;
+    const managerWithSync = {
+      ...fixture.manager,
+      syncFlockDocOrThrow: vi.fn(async () => {
+        if (failSync) throw new Error('streams offline');
+      }),
+    } as unknown as LoroDocumentManager;
+
+    const service = new BotCollabRequestService({
+      workspaceId,
+      machineId: aliceMachine,
+      userId: 'alice',
+      manager: managerWithSync,
+      logger: silentLogger,
+    });
+
+    const syncFailed = await service.handleAction(alicePrimarySessionId, {
+      kind: 'approve',
+      toBotId: alicePrimaryBotId,
+      requestId: 'req-missing',
+    });
+    expect(syncFailed).toMatchObject({
+      ok: false,
+      requestId: 'req-missing',
+      error: 'Unable to sync collaboration request right now. Please try again.',
+    });
+
+    failSync = false;
+    const confirmedMissing = await service.handleAction(alicePrimarySessionId, {
+      kind: 'approve',
+      toBotId: alicePrimaryBotId,
+      requestId: 'req-missing',
+    });
+    expect(confirmedMissing).toMatchObject({
+      ok: false,
+      requestId: 'req-missing',
+      error: 'Collaboration request not found',
+    });
+  });
+
+  it('wakes requester Primary Bot across peer repos when a colleague settles a wakeOnSettle request, and skips joining :br until the user owns an active Bot', async () => {
+    const network = makePromiseRepoNetwork();
+    const bobRepo = await LoroRepo.create({});
+    const aliceRepo = await LoroRepo.create({});
+    await bobRepo.addTransport(STREAMS_TRANSPORT_ID, network.transport());
+    await aliceRepo.addTransport(STREAMS_TRANSPORT_ID, network.transport());
+
+    const bobDocs = new Map<SessionId, SessionDocument>();
+    activeCleanups.push(async () => {
+      for (const doc of bobDocs.values()) {
+        await doc.destroy();
+      }
+      bobDocs.clear();
+      await bobRepo.destroy();
+      await aliceRepo.destroy();
+    });
+
+    const bobMachine = 'machine-bob' as MachineId;
+    const bobPrimaryBotId = derivePrimaryBotId(workspaceId, 'bob');
+    const bobPrimarySessionId = 'sess-bob-home' as SessionId;
+    const baseNow = Date.parse('2026-12-31T04:00:00.000Z');
+    const requestsDocId = getBotRequestsFlockDocId(workspaceId);
+
+    const openFlockSpy = vi.spyOn(bobRepo, 'openFlockDoc');
+    let resolveWoken!: (sessionId: SessionId) => void;
+    const wokenPromise = new Promise<SessionId>((resolve) => {
+      resolveWoken = resolve;
+    });
+    const bobManager = {
+      repo: bobRepo,
+      isEncryptedWorkspace: () => false,
+      getOrCreateSessionDoc: async (sessionId: SessionId) => {
+        let doc = bobDocs.get(sessionId);
+        if (!doc) {
+          doc = new SessionDocument(bobRepo, sessionId, async () => {}, silentLogger);
+          composeTestSessionDoc(doc);
+          bobDocs.set(sessionId, doc);
+        }
+        return doc;
+      },
+    } as unknown as LoroDocumentManager;
+
+    const bobService = new BotCollabRequestService({
+      workspaceId,
+      machineId: bobMachine,
+      userId: 'bob',
+      manager: bobManager,
+      logger: silentLogger,
+      now: () => baseNow + 1_000,
+      enqueueSessionCheck: (sessionId) => resolveWoken(sessionId),
+    });
+
+    // Before Bob owns any Bot, start() must NOT open or join {workspaceId}:br.
+    await bobService.start();
+    expect(openFlockSpy.mock.calls.some(([docId]) => docId === requestsDocId)).toBe(false);
+
+    // Once Bob creates his Primary Bot in {workspaceId}:wf, the watcher joins {workspaceId}:br.
+    const { flock: bobCatalogFlock } = await bobRepo.openFlockDoc(flockDocId);
+    await bobRepo.upsertDocMeta(getSessionRoomId(bobPrimarySessionId), {
+      id: bobPrimarySessionId,
+      machineId: bobMachine,
+      userId: 'bob',
+      createdAt: new Date(baseNow - 10_000).toISOString(),
+      cliType: 'builtin',
+      agentType: 'sorbet',
+      bot: { version: 1, botId: bobPrimaryBotId },
+    } as never);
+    writeWorkspaceBotToFlock(
+      bobCatalogFlock,
+      makeBot({
+        id: bobPrimaryBotId,
+        kind: 'primary',
+        ownerUserId: 'bob',
+        visibility: 'workspace',
+        name: 'Bob Assistant',
+        activeSessionId: bobPrimarySessionId,
+        machineId: bobMachine,
+      })
+    );
+
+    // Alice settles the request on her separate peer repo.
+    const aliceRequestsHandle = await aliceRepo.openFlockDoc(requestsDocId);
+    const aliceRoomSub = await aliceRequestsHandle.joinRoom();
+    activeCleanups.push(async () => {
+      aliceRoomSub.unsubscribe();
+    });
+    await writeBotCollabRequestInRepo(aliceRepo, workspaceId, alicePrimaryBotId, {
+      v: 1,
+      id: 'req-cross-peer-wake',
+      toBotId: alicePrimaryBotId,
+      toOwnerUserId: 'alice',
+      toBotName: 'Alice Assistant',
+      fromUserId: 'bob',
+      fromUserName: 'Bob',
+      fromSessionId: bobPrimarySessionId,
+      fromBotId: bobPrimaryBotId,
+      prompt: 'Share deployment status',
+      wakeOnSettle: true,
+      status: 'completed',
+      replyText: 'Deployed to staging.',
+      createdAt: baseNow - 5_000,
+      updatedAt: baseNow,
+      completedAt: baseNow,
+    });
+
+    await expect(wokenPromise).resolves.toBe(bobPrimarySessionId);
+    const bobQueue = (
+      await (await bobManager.getOrCreateSessionDoc(bobPrimarySessionId)).getDocState()
+    )?.mq;
+    expect(bobQueue?.map((entry) => entry.userTurnId)).toEqual([
+      'bot_collab_result:req-cross-peer-wake',
+    ]);
+    await bobService.dispose();
+  });
+
+  it('watchFlockKeyPrefix joins live room, never spins on detached, rejoins on recoverable errors, and cleans up on dispose', async () => {
+    vi.useFakeTimers();
+    try {
+      type Status = 'detached' | 'connecting' | 'joined' | 'disconnected' | 'error';
+      const statusListeners: Array<(status: Status) => void> = [];
+      const firstSyncResolvers: Array<() => void> = [];
+      const unsubscribed: number[] = [];
+      let joinCount = 0;
+
+      const repo = {
+        openFlockDoc: async () => ({
+          flock: {
+            scan: () => [],
+            subscribe: () => () => {},
+          },
+          joinRoom: async () => {
+            const index = ++joinCount;
+            let status: Status = index === 1 ? 'detached' : 'joined';
+            const firstSyncedWithRemote = new Promise<void>((resolve) => {
+              firstSyncResolvers.push(resolve);
+            });
+            return {
+              subscription: () => ({
+                get status() {
+                  return status;
+                },
+                onStatusChange: (listener: (next: Status) => void) => {
+                  statusListeners.push(listener);
+                  return () => {};
+                },
+                firstSyncedWithRemote,
+                rejoin: () => {},
+                waitUntilSynced: async () => {},
+              }),
+              unsubscribe: () => {
+                unsubscribed.push(index);
+              },
+            } as never;
+          },
+        }),
+      };
+
+      let disposed = false;
+      const onSynced = vi.fn();
+      const watcher = await watchFlockKeyPrefix({
+        repo,
+        docId: getBotRequestsFlockDocId(workspaceId),
+        keyPrefix: 'request',
+        joinRoom: true,
+        isDisposed: () => disposed,
+        onChange: () => {},
+        onSynced,
+        logger: silentLogger,
+      });
+
+      // Detached status must never trigger rejoin retries.
+      expect(joinCount).toBe(1);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(joinCount).toBe(1);
+      expect(unsubscribed).toEqual([]);
+
+      // Recoverable room failure releases the failed sub and schedules bounded rejoin.
+      statusListeners[0]!('error');
+      expect(unsubscribed).toEqual([1]);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(joinCount).toBe(2);
+
+      // Resolving firstSyncedWithRemote on the live replacement notifies onSynced once.
+      firstSyncResolvers[1]!();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(onSynced).toHaveBeenCalledTimes(1);
+
+      disposed = true;
+      watcher.dispose();
+      expect(unsubscribed).toEqual([1, 2]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

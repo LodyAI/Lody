@@ -464,6 +464,7 @@ import {
   sidebarUpdatedShowProjectNamesAtom,
   sidebarUpdatedBucketCollapseStateAtom,
   sidebarUpdatedBucketRevealedRowsAtom,
+  todayPinnedAtom,
   type SidebarOrganizeMode,
 } from '@/atoms/sidebar-state';
 import {
@@ -2200,6 +2201,7 @@ export function LoroAppSidebar({
   });
   const isMobile = useIsMobile();
   const multiWorkspaceAvailable = useAppCapability('multiWorkspace');
+  const githubAvailable = useAppCapability('githubIntegration');
   const { openSettings, preloadSettings } = useOpenSettings();
 
   const user = useAtomValue(userAtom);
@@ -2294,6 +2296,7 @@ export function LoroAppSidebar({
   // A Bot's conversations live on its page. Only the rail layout has the list that
   // leads there, so every other layout keeps them among the Sessions.
   const showsRail = railContainer !== null && !isMobile;
+  const todayPinned = useAtomValue(todayPinnedAtom);
   const botHostedSessions = useBotHostedSessions();
   const sessions = useMemo(
     () =>
@@ -5321,6 +5324,11 @@ export function LoroAppSidebar({
     [paidPlanTiers]
   );
   const resolvedWorkspaceId = expectedWorkspaceId ?? workspaceId ?? '';
+  const memberCount =
+    (resolvedWorkspaceId === activeOrganization?.id
+      ? activeOrganization.members?.length
+      : undefined) ??
+    (sharingMembers.length || null);
   const listedWorkspaces = useMemo<LoroSidebarWorkspace[]>(() => {
     return workspaceNavigation.workspaces
       .filter((org) => Boolean(org))
@@ -5330,12 +5338,12 @@ export function LoroAppSidebar({
         name: org.name,
         logo: resolveWorkspaceIdentityLogo(org.logo, multiWorkspaceAvailable),
         planTier: planTierByWorkspaceId.get(org.id) ?? null,
-        memberCount:
-          org.id === activeOrganization?.id ? (activeOrganization.members?.length ?? null) : null,
+        memberCount: org.id === resolvedWorkspaceId ? memberCount : null,
         encrypted: isListedEncryptedWorkspace(org),
       }));
   }, [
-    activeOrganization,
+    memberCount,
+    resolvedWorkspaceId,
     multiWorkspaceAvailable,
     workspaceNavigation.workspaces,
     planTierByWorkspaceId,
@@ -5707,8 +5715,11 @@ export function LoroAppSidebar({
   const handleInviteClicked = useCallback(() => {
     if (!workspaceSlug) return;
     closeMobileDrawer();
-    openSettings('people');
-  }, [closeMobileDrawer, openSettings, workspaceSlug]);
+    openSettings(
+      'people',
+      showsRail ? { action: { kind: 'invite-member', tab: 'people' } } : undefined
+    );
+  }, [closeMobileDrawer, openSettings, showsRail, workspaceSlug]);
 
   const handleLinkRepoClicked = useCallback(() => {
     if (!workspaceSlug) return;
@@ -6111,6 +6122,11 @@ export function LoroAppSidebar({
                 sectionIsCurrent: pageSection !== null,
                 onSectionClicked: handleSectionClicked,
                 botBadge: allBotsBadge,
+                onCreateBot: () => setSpecialistBotDialog({ open: true, mode: 'create' }),
+                onAddProvider: () =>
+                  openSettings('agents', { action: { kind: 'add-provider', tab: 'agents' } }),
+                onConnectFolder: isElectron && runtime ? handleImportLocalProject : undefined,
+                onConnectGithub: githubAvailable ? handleLinkRepoClicked : undefined,
                 botList: (
                   <BotNavigationList
                     {...botNavigation}
@@ -6120,7 +6136,7 @@ export function LoroAppSidebar({
                         ? (botHostedSessions.get(selectedSessionId) ?? null)
                         : null)
                     }
-                    showConversations={activeNav === 'today'}
+                    showConversations={overlay ? activeNav === 'today' : todayPinned}
                     onSelectBot={navigateToBot}
                     onEditBot={(botId) =>
                       setSpecialistBotDialog({ open: true, mode: 'edit', botId })

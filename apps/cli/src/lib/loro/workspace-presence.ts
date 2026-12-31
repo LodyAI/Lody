@@ -14,6 +14,7 @@ import {
   Semaphore,
 } from 'effect';
 import {
+  DuplicateMachineDetector,
   LODY_PRESENCE_HEARTBEAT_MS,
   LODY_PRESENCE_TTL_MS,
   LORO_STREAMS_BUCKET_ID,
@@ -75,7 +76,16 @@ export class PresenceTransport extends Context.Service<
   }
 >()('lody/loro/PresenceTransport') {}
 export interface PresenceDiagnostic {
-  readonly stage: 'heartbeat' | 'bootstrap' | 'joined' | 'retry' | 'barrier' | 'stall' | 'release';
+  readonly stage:
+    | 'heartbeat'
+    | 'bootstrap'
+    | 'joined'
+    | 'retry'
+    | 'barrier'
+    | 'stall'
+    | 'release'
+    | 'duplicate-machine'
+    | 'duplicate-machine-cleared';
   readonly generation: number;
   readonly attempt?: number;
   readonly code?: string;
@@ -140,10 +150,19 @@ type Generation = {
 const JOIN_BACKOFF = [1_000, 2_000, 4_000, 8_000, 15_000, 30_000];
 const REJOIN_BACKOFF = [2_000, 5_000, 10_000, 30_000, 60_000];
 
+export interface WorkspacePresenceOptions {
+  readonly minimal?: boolean;
+  /** Another running daemon started or stopped publishing this machine's ID here. */
+  readonly onDuplicateMachineChange?: (duplicate: boolean) => void;
+}
+
 /** Workspace child owner. No execution runtime, Promise coordinator, or transport queue. */
 export const makeWorkspacePresence = Effect.fnUntraced(function* (
   workspaceId: WorkspaceId,
-  options: { releaseTimeoutMs?: number; bootstrapTimeoutMs?: number; minimal?: boolean } = {}
+  options: WorkspacePresenceOptions & {
+    releaseTimeoutMs?: number;
+    bootstrapTimeoutMs?: number;
+  } = {}
 ): Effect.fn.Return<WorkspacePresence, never, PresenceTransport | PresenceHost | Scope.Scope> {
   const transport = yield* PresenceTransport;
   const host = yield* PresenceHost;
@@ -256,10 +275,27 @@ export const makeWorkspacePresence = Effect.fnUntraced(function* (
 
     return undefined;
   });
+  const duplicates = new DuplicateMachineDetector();
+  let duplicateMachine = false;
+  // Sampled with the heartbeat, so it adds no presence write and no per-update parsing.
+  const checkDuplicateMachine = (time: number, g?: Generation) => {
+    const states = replica.getPresenceStates();
+    const ids = duplicates.observe(states, time);
+    const machineId = replica.publishedMachineId;
+    const duplicate = machineId !== undefined && ids.has(machineId);
+    if (duplicate === duplicateMachine) return;
+    duplicateMachine = duplicate;
+    report({
+      stage: duplicate ? 'duplicate-machine' : 'duplicate-machine-cleared',
+      generation: g?.id ?? sequence,
+    });
+    options.onDuplicateMachineChange?.(duplicate);
+  };
   const heartbeatOnce = Effect.gen(function* () {
     const time = yield* now;
     if (!replica.heartbeat(time)) return undefined;
     const g = generation;
+    checkDuplicateMachine(time, g);
     report({ stage: 'heartbeat', generation: g?.id ?? sequence, stats: g?.stream?.stats });
     if (g?.active) yield* startProbe(g);
 
@@ -633,7 +669,7 @@ export class WorkspacePresenceOwners extends Context.Service<
   {
     readonly create: (
       workspaceId: WorkspaceId,
-      options?: { minimal?: boolean }
+      options?: WorkspacePresenceOptions
     ) => Effect.Effect<WorkspacePresence, PresenceReleaseFailed>;
   }
 >()('lody/loro/WorkspacePresenceOwners') {}

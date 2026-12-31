@@ -38,15 +38,23 @@ export const compactDesktopLayoutAtom = atom(false);
 export const compactSidebarSuppressedAtom = atom(false);
 
 /**
+ * True while a full-page rail destination (Today, Pull Requests, Schedules,
+ * Archive) is active in the desktop rail shell, hiding the secondary list
+ * without modifying the user's persisted `sidebarCollapsedAtom`.
+ */
+export const railFullPageActiveAtom = atom(false);
+
+/**
  * Effective on-screen visibility of the nav sidebar: the persisted/zen state
- * minus the compact auto-suppression. Surfaces use this (not
- * `navigationSidebarHiddenAtom`) for expand affordances and chrome insets so
- * they respond to what is actually on screen.
+ * minus compact auto-suppression and full-page rail overrides. Surfaces use
+ * this (not `navigationSidebarHiddenAtom`) for expand affordances and chrome
+ * insets so they respond to what is actually on screen.
  */
 export const navigationSidebarVisibleAtom = atom(
   (get) =>
     !get(navigationSidebarHiddenAtom) &&
-    !(get(compactDesktopLayoutAtom) && get(compactSidebarSuppressedAtom))
+    !(get(compactDesktopLayoutAtom) && get(compactSidebarSuppressedAtom)) &&
+    !get(railFullPageActiveAtom)
 );
 
 /**
@@ -57,7 +65,7 @@ export const navigationRailShownAtom = atom(
   (get) =>
     get(botModeFeatureEnabledAtom) &&
     !get(zenLayoutModeAtom) &&
-    (get(navigationSidebarVisibleAtom) || !isSessionWindow())
+    (!get(navigationSidebarHiddenAtom) || !isSessionWindow())
 );
 
 /** The rail stands in the layout; compact shows it only inside the navigation dialog. */

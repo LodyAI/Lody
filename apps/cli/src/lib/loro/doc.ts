@@ -14,7 +14,7 @@ import {
 import { isNativeMigrationDeferred } from '@lody/shared/native-legacy-backlog';
 import { createHistoryWriter } from '@lody/shared/history-writer';
 import { createSessionControlPlaneMirror } from '@lody/shared/session-control-plane';
-import { isNativeSessionDocId } from '@lody/shared/native-workspace-meta-ipc';
+import { isNativeFlockDocId, isNativeSessionDocId } from '@lody/shared/native-workspace-meta-ipc';
 import { Cause, Effect, Semaphore } from 'effect';
 import { isDeepStrictEqual } from 'node:util';
 import { reportIfLoroMemoryLimit } from './wasm-memory-recovery';
@@ -26,7 +26,11 @@ import { createSessionAgentWrites, type SessionAgentWrites } from './session-age
 import { WorkspaceCatalogSyncLegacy } from './workspace-catalog-sync-legacy';
 import { createSessionBackend, disposeSessionBackend } from '@/session/session-backend';
 import { getLoroSessionHistoryStreamId } from '@lody/shared';
-import { nativeNamespaceRemote, type NativeRoostRepoClient } from '@lody/shared/node/native-repo';
+import {
+  nativeNamespaceRemote,
+  pullNativeRooms,
+  type NativeRoostRepoClient,
+} from '@lody/shared/node/native-repo';
 import {
   createNativeRoostSessionServices,
   guardRemoteEncryptedNativeRoostServices,
@@ -2364,6 +2368,7 @@ export class LoroDocumentManager {
       sessionHistoryFactory?: SessionBackendFactory;
       ownerHistoryRouter?: SessionBackendFactory;
       onStorageWriteFailure?: (error: Error) => void;
+      onDuplicateMachineChange?: (duplicate: boolean) => void;
     } = {}
   ): Promise<LoroDocumentManager> {
     // Configure the CLI's global HTTP dispatcher once (proxy/H2/diagnostics). This
@@ -2527,6 +2532,7 @@ export class LoroDocumentManager {
       // Streams sink is attached later by the remote bridge.
       presenceRuntime = await createCliPresenceRuntimeLegacy(workspaceId, {
         minimal: !!options.encryptedWorkspace,
+        onDuplicateMachineChange: options.onDuplicateMachineChange,
       });
       const machineMonitorRuntime = new CliMachineMonitorRuntime({ workspaceId, logger });
       const promptSuggestions = new CliPromptSuggestions(workspaceId, logger);
@@ -3386,6 +3392,37 @@ export class LoroDocumentManager {
       options.timeoutMs ??
       readTimeoutEnv('LODY_LORO_SYNC_MACHINE_FLOCK_TIMEOUT_MS', SYNC_CONFIRMATION_TIMEOUT_MS);
     const timeoutMessage = `Timeout waiting for Flock document sync (doc=${flockDocId})`;
+
+    if (this.nativeRepoClient && isNativeFlockDocId(this.workspaceId, flockDocId)) {
+      const hasRemote =
+        nativeNamespaceRemote(this.nativeRepoClient, this.workspaceId) !== undefined;
+      if (!hasRemote) {
+        if (
+          options.requireRemoteConfirmation &&
+          (this.streamsTokens !== null || this.remoteStreamsGeneration > 0)
+        ) {
+          throw new FlockSyncUnavailableError({
+            message: 'No remote Streams route confirmed Flock synchronization',
+            reason: 'no-route',
+          });
+        }
+        return;
+      }
+      await this.repo.openFlockDoc(flockDocId);
+      const pulled = await pullNativeRooms(
+        this.nativeRepoClient,
+        this.workspaceId,
+        [{ kind: 'flock', id: flockDocId }],
+        timeoutMs
+      );
+      if (!pulled) {
+        throw new FlockSyncUnavailableError({
+          message: `Flock document sync failed for ${flockDocId} (${reason}): native pull did not complete`,
+          reason: 'no-route',
+        });
+      }
+      return;
+    }
 
     let activeSync = this.activeFlockDocSyncs.get(flockDocId);
     if (!activeSync) {

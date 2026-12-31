@@ -59,12 +59,10 @@ export function resolveBotTaskOrigin(
   const project = session.project;
   if (project?.kind === 'local') {
     const key = `${session.machineId}:${project.localProjectId}`;
-    const projectName = options?.localProjectNamesByKey?.get(key)?.trim() || project.localProjectId;
-    return {
-      kind: 'local',
-      label: projectName,
-      detail: machineName,
-    };
+    const projectName = options?.localProjectNamesByKey?.get(key)?.trim();
+    if (projectName) return { kind: 'local', label: projectName, detail: machineName };
+    // An opaque local project ID is not a useful substitute for a folder name.
+    return machineName ? { kind: 'machine', label: machineName } : null;
   }
   const rawRepo =
     project?.kind === 'github' ? project.repoFullName : (session.repoFullName ?? undefined);

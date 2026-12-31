@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
-import { buildNotificationPermission } from './build-notification-permission.mjs'
+import { buildNotificationPermission, buildWindowButtons } from './build-mac-addons.mjs'
 
 import {
   stagedRoostBindingPath,
@@ -168,6 +168,7 @@ export default async function afterPack(context) {
     resourcesDir = path.join(appDir, 'Contents', 'Resources')
     // Compile for this target before the app and its nested binaries are signed.
     buildNotificationPermission(resourcesDir, archName)
+    buildWindowButtons(resourcesDir, archName)
   } else {
     const executableName =
       context.packager.platformSpecificBuildOptions?.executableName ?? productFilename

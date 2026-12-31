@@ -28,10 +28,10 @@ import type {
   LoroSidebarProps,
 } from '@/components/loro-sidebar';
 import { LoroSidebar } from '@/components/loro-sidebar';
-import { getNavigationRailWidth } from '@/components/navigation-rail';
+import { NAVIGATION_RAIL_WIDTH, navigationRailChromeStyles } from '@/components/navigation-rail';
 import { SidebarUpdateBanner } from '@/components/sidebar-update-banner';
 import { SidebarFilterMenu } from '@/components/sidebar-filter-menu';
-import { WorkspaceCard } from '@/components/workspace-frame';
+import { WorkspaceCard, WorkspaceColumns } from '@/components/workspace-frame';
 import { sidebarCollapsedAtom, sidebarLastWidthAtom } from '@/atoms/sidebar-state';
 import { CollapsedSidebarShellFrame } from '@/components/sessions/collapsed-sidebar-shell-frame';
 import { DesktopSessionDetailLayout } from '@/components/sessions/desktop-session-detail-layout';
@@ -1007,35 +1007,46 @@ function CollapsedPage() {
 /** The navigation rail beside the list; the discs stand where macOS draws the window buttons. */
 function WithNavigationRail({ collapsed, ...args }: LoroSidebarProps & { collapsed?: boolean }) {
   const [container, setContainer] = useState<HTMLDivElement | null>(null);
+  const [workspaceId, setWorkspaceId] = useState(args.currentWorkspaceId);
+  const workspace = args.workspaces.find((ws) => ws.id === workspaceId);
   return (
-    <div style={{ position: 'relative', display: 'flex', height: 640, width: 360 }}>
-      <div
-        ref={setContainer}
-        style={{ height: '100%', width: getNavigationRailWidth(Boolean(collapsed)) }}
-      />
-      {container ? (
-        <div style={{ display: collapsed ? 'none' : 'contents' }}>
-          <LoroSidebar
-            {...args}
-            rail={{
-              container,
-              section: 'session',
-              sectionIsCurrent: true,
-              onSectionClicked: () => {},
-              botBadge: 0,
-              botList: null,
-            }}
-          />
-        </div>
-      ) : null}
-      {collapsed ? <CollapsedPage /> : null}
-      {[16, 39, 62].map((left) => (
+    <div
+      {...stylex.props(navigationRailChromeStyles.surface)}
+      style={{ position: 'relative', display: 'flex', height: 640, width: 800 }}
+    >
+      <div ref={setContainer} style={{ height: '100%', width: NAVIGATION_RAIL_WIDTH }} />
+      <WorkspaceColumns shared mode={collapsed ? 'collapsed' : 'list'}>
+        {container ? (
+          <div style={{ display: collapsed ? 'none' : 'contents' }}>
+            <LoroSidebar
+              {...args}
+              currentWorkspaceId={workspaceId}
+              workspaceName={workspace?.name ?? args.workspaceName}
+              onWorkspaceSelected={setWorkspaceId}
+              rail={{
+                container,
+                section: 'session',
+                sectionIsCurrent: true,
+                onSectionClicked: () => {},
+                botBadge: 0,
+                botList: null,
+                onCreateBot: () => {},
+                onAddProvider: () => {},
+                onConnectFolder: () => {},
+                onConnectGithub: args.onLinkRepoClicked,
+              }}
+            />
+          </div>
+        ) : null}
+        {collapsed ? <CollapsedPage /> : <WorkspaceCard>{null}</WorkspaceCard>}
+      </WorkspaceColumns>
+      {[8, 26, 44].map((left) => (
         <span
           key={left}
           data-story-window-button=""
           style={{
             position: 'absolute',
-            top: 16,
+            top: 10,
             left,
             zIndex: 20,
             width: 14,

@@ -174,6 +174,7 @@ export interface AccountSettingsPureProps {
   };
   role: 'owner' | 'admin' | 'member';
   hasAdminPermission: boolean;
+  initialInviteOpen?: boolean;
   members: AccountMember[];
   pendingInvitations: Invitation[];
   workspaceJoinRequestsSlot?: ReactNode;
@@ -255,6 +256,7 @@ export function AccountSettingsPure({
   organization,
   role,
   hasAdminPermission,
+  initialInviteOpen = false,
   members,
   pendingInvitations: initialPendingInvitations,
   workspaceJoinRequestsSlot,
@@ -317,6 +319,9 @@ export function AccountSettingsPure({
   const isMembersSurface = surface === 'members';
   const workspaceSubpages = useAvailableSettingsSubpages(['shares', 'data']);
   const [inviteDialogOpen, setInviteDialogOpen] = useState(false);
+  useEffect(() => {
+    if (initialInviteOpen && isMembersSurface && hasAdminPermission) setInviteDialogOpen(true);
+  }, [initialInviteOpen, isMembersSurface, hasAdminPermission]);
   const inviteDialogOpenRef = useRef(inviteDialogOpen);
   inviteDialogOpenRef.current = inviteDialogOpen;
   const [failedInvite, setFailedInvite] = useState<InviteDraft | null>(null);

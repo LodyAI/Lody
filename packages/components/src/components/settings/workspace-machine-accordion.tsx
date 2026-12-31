@@ -1,6 +1,7 @@
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { useEffect, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useAtomValue } from 'jotai';
 import type { MachineViewMeta } from '@lody/shared';
 import { Bot, ChevronDown, ChevronRight, Folder, Laptop, LockKeyhole } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
@@ -10,6 +11,7 @@ import { Spinner } from '@lody/ui/spinner';
 import { Tooltip } from '@lody/ui/tooltip';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { corner, duration, ease, focus, radius, space } from '@lody/ui/tokens/scales.stylex';
+import { duplicateMachineIdsAtom } from '@/atoms/presence';
 import { UserAvatar } from '@/components/user-avatar';
 import { withClassName } from '@/lib/stylex';
 import {
@@ -559,6 +561,7 @@ export function WorkspaceMachineFleetRow({
   const { t } = useTranslation();
   const machineName = meta.machine.name || meta.machine.id;
   const cloudDisplay = meta.cloudDisplay;
+  const hasDuplicate = useAtomValue(duplicateMachineIdsAtom).has(meta.machine.id);
   const statusLabel = cloudDisplay
     ? formatCloudMachineDisplayStateLabel(cloudDisplay.displayState, t)
     : meta.isOnline
@@ -612,6 +615,11 @@ export function WorkspaceMachineFleetRow({
           {meta.isLocal ? (
             <Badge className={stylex.props(styles.fleetBadge).className}>
               {t('workspace.machines.thisDevice', 'This machine')}
+            </Badge>
+          ) : null}
+          {hasDuplicate ? (
+            <Badge tone="warning" className={stylex.props(styles.fleetBadge).className}>
+              {t('settings.machines.duplicateIdBadge', 'Running twice')}
             </Badge>
           ) : null}
           {hasUpdate ? (
