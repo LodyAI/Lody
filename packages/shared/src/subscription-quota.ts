@@ -74,9 +74,10 @@ const GROK_ACCOUNT_ENV = new Set([
 ]);
 
 // agy ACP and its zero-turn /usage command receive the same environment.
-// Only these proxy/locale settings are known not to change credential discovery;
+// Only these updater, proxy and locale settings are known not to change credential discovery;
 // unknown keys stay ineligible until their account semantics have been audited.
 const ANTIGRAVITY_NON_ACCOUNT_ENV = new Set([
+  'AGY_CLI_DISABLE_AUTO_UPDATE',
   'HTTP_PROXY',
   'HTTPS_PROXY',
   'ALL_PROXY',
