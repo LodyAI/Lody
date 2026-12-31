@@ -30,7 +30,19 @@ import {
   reimport,
 } from './conversation-view-fixtures';
 import { useConversationStreamItems } from '../src/hooks/use-conversation-stream-items';
-import { useSessionTurnFacts } from '../src/components/sessions/session-turn-facts';
+import {
+  latestGoalFromFacts,
+  latestProposedPlanFromFacts,
+  permissionRequestsFromFacts,
+  schedulingEntriesFromFacts,
+  useSessionTurnFacts,
+} from '../src/components/sessions/session-turn-facts';
+import type {
+  SessionDataChangeListener,
+  SessionHistoryReader,
+  SessionTurn,
+  SessionTurnFactsSnapshot,
+} from '@lody/shared/session-data';
 import { useSessionMcpSelection } from '../src/hooks/use-session-mcp-selection';
 import { FloatingPermissionRequest } from '../src/components/sessions/floating-permission-request';
 import { initI18n } from '../src/i18n';
@@ -743,3 +755,220 @@ it.each([false, true])(
   },
   MCP_SELECTION_HYDRATION_TIMEOUT_MS
 );
+
+it('uses readSessionFacts without scanning directory pages and coalesces version bumps', async () => {
+  const allTurns = buildFixtureHistory(40);
+  let listener: SessionDataChangeListener | undefined;
+  let readOlderCalls = 0;
+  let readDirectoryCalls = 0;
+  let readTurnCalls = 0;
+  let factsCalls = 0;
+  let pendingResolve: ((value: SessionTurnFactsSnapshot | null) => void) | undefined;
+  let currentFacts: SessionTurnFactsSnapshot = {
+    latestGoal: {
+      type: 'goal',
+      threadId: 'goal-1',
+      objective: 'Ship bounded facts',
+      status: 'active',
+    },
+    latestProposedPlan: {
+      key: 'a-5:plan-1',
+      entryId: 'a-5',
+      turnId: 'plan-1',
+    },
+    pendingPermissionIds: ['perm-1'],
+    scheduledTaskRefs: [
+      {
+        turnId: 'a-2',
+        timestamp: '2026-12-01T00:00:00.000Z',
+        items: [
+          {
+            type: 'tool_call',
+            toolCallId: 'cron-1',
+            title: 'CronCreate',
+            status: 'completed',
+          } as never,
+        ],
+      },
+    ],
+  };
+
+  const reader: SessionHistoryReader = {
+    maxDirectoryPageLimit: 128,
+    count: async () => allTurns.length,
+    readAt: async () => {
+      throw new Error('unexpected readAt');
+    },
+    readTurn: async (id) => {
+      readTurnCalls += 1;
+      const found = allTurns.find((entry) => entry.id === id);
+      return found ? { state: 'ready', turn: found as SessionTurn } : { state: 'missing' };
+    },
+    readRange: async () => {
+      throw new Error('unexpected readRange');
+    },
+    readDirectory: async () => {
+      readDirectoryCalls += 1;
+      return [];
+    },
+    readAll: async () => allTurns,
+    readTurnOutput: async () => [],
+    readLatestDirectoryPage: async (limit) => {
+      const slice = allTurns.slice(-limit);
+      return {
+        rows: slice.map((entry) => ({
+          state: 'ready' as const,
+          turnId: entry.id,
+          scalars: {
+            id: entry.id,
+            role: entry.role,
+            timestamp: entry.timestamp,
+          },
+        })),
+        hasMoreOlder: allTurns.length > slice.length,
+        cursor: allTurns.length > slice.length ? `id:${slice[0]!.id}` : null,
+      };
+    },
+    readOlderDirectoryPage: async () => {
+      readOlderCalls += 1;
+      return { rows: [], hasMoreOlder: false, cursor: null };
+    },
+    readSessionFacts: async () => {
+      factsCalls += 1;
+      if (pendingResolve) {
+        return new Promise<SessionTurnFactsSnapshot | null>((resolve) => {
+          pendingResolve = resolve;
+        });
+      }
+      return currentFacts;
+    },
+    observe: (cb) => {
+      listener = cb;
+      const latest = allTurns.slice(-10);
+      return {
+        initial: Promise.resolve(
+          latest.map((entry) => ({
+            state: 'ready' as const,
+            turnId: entry.id,
+            scalars: {
+              id: entry.id,
+              role: entry.role,
+              timestamp: entry.timestamp,
+            },
+          }))
+        ),
+        initialPage: Promise.resolve({
+          rows: latest.map((entry) => ({
+            state: 'ready' as const,
+            turnId: entry.id,
+            scalars: {
+              id: entry.id,
+              role: entry.role,
+              timestamp: entry.timestamp,
+            },
+          })),
+          hasMoreOlder: true,
+          cursor: `id:${latest[0]!.id}`,
+        }),
+        unsubscribe: () => {
+          listener = undefined;
+        },
+      };
+    },
+  };
+
+  const idle = createManualIdle();
+  const view = createConversationViewFromReader(reader, {
+    sessionId: FIXTURE_SESSION_ID,
+    tailKeep: 0,
+    maxHydrated: 4,
+    scheduleIdle: idle.scheduleIdle,
+  });
+  views.push(view);
+  const acquireDirectorySpy = vi.spyOn(view, 'acquireDirectory');
+  const readDetachedSpy = vi.spyOn(view, 'readDetached');
+
+  let result!: ReturnType<typeof useSessionTurnFacts>;
+  function Probe() {
+    result = useSessionTurnFacts(view, true);
+    return <span data-complete={String(result.complete)}>{result.ordered.length}</span>;
+  }
+
+  await act(async () => {
+    root.render(<Probe />);
+  });
+  await flush();
+  await act(async () => {
+    idle.runAll();
+    await Promise.resolve();
+  });
+  await view.ready;
+
+  expect(result.complete).toBe(true);
+  expect(latestGoalFromFacts(result.ordered)?.objective).toBe('Ship bounded facts');
+  expect(latestProposedPlanFromFacts(result.ordered)).toEqual({
+    key: 'a-5:plan-1',
+    entryId: 'a-5',
+    turnId: 'plan-1',
+  });
+  expect(schedulingEntriesFromFacts(result.ordered)).toHaveLength(1);
+  expect(permissionRequestsFromFacts(result.ordered).map((entry) => entry.requestId)).toEqual([
+    'perm-1',
+  ]);
+  expect(factsCalls).toBe(1);
+  expect(acquireDirectorySpy).not.toHaveBeenCalled();
+  expect(readDetachedSpy).not.toHaveBeenCalled();
+  expect(readOlderCalls).toBe(0);
+  expect(readDirectoryCalls).toBe(0);
+  expect(readTurnCalls).toBe(0);
+
+  // Trigger a slow in-flight facts read and bump the view version multiple times.
+  const resolvers: Array<(value: SessionTurnFactsSnapshot | null) => void> = [];
+  reader.readSessionFacts = () =>
+    new Promise<SessionTurnFactsSnapshot | null>((resolve) => {
+      factsCalls += 1;
+      resolvers.push(resolve);
+    });
+
+  await act(async () => {
+    listener?.({ kind: 'changed', ids: [allTurns.at(-1)!.id] });
+    await Promise.resolve();
+    await vi.runAllTimersAsync();
+  });
+  expect(factsCalls).toBe(2);
+  expect(resolvers).toHaveLength(1);
+
+  await act(async () => {
+    listener?.({ kind: 'changed', ids: [allTurns.at(-1)!.id] });
+    listener?.({ kind: 'changed', ids: [allTurns.at(-1)!.id] });
+    await vi.runAllTimersAsync();
+  });
+  // Still only 1 in-flight request; additional bumps coalesce into a single rerun.
+  expect(factsCalls).toBe(2);
+
+  currentFacts = {
+    latestGoal: {
+      type: 'goal',
+      threadId: 'goal-2',
+      objective: 'Updated goal',
+      status: 'active',
+    },
+  };
+  await act(async () => {
+    resolvers[0]!(currentFacts);
+    await Promise.resolve();
+    await vi.runAllTimersAsync();
+  });
+  expect(factsCalls).toBe(3);
+  expect(resolvers).toHaveLength(2);
+
+  await act(async () => {
+    resolvers[1]!(currentFacts);
+    await Promise.resolve();
+    await vi.runAllTimersAsync();
+  });
+  expect(latestGoalFromFacts(result.ordered)?.objective).toBe('Updated goal');
+  expect(acquireDirectorySpy).not.toHaveBeenCalled();
+  expect(readOlderCalls).toBe(0);
+  expect(readDirectoryCalls).toBe(0);
+});

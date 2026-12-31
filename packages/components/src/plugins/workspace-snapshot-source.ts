@@ -116,11 +116,57 @@ export function workspaceSnapshotSource(
           identity: id,
           read: async () => {
             signal.throwIfAborted();
-            const count = t.turnIds ? 0 : await reader.count();
-            tailStart = Math.max(0, count - limit);
-            const rows = t.turnIds
-              ? await Promise.all(t.turnIds.map((id) => reader.readTurn(id)))
-              : await reader.readRange(tailStart, count);
+            let rows;
+            if (t.turnIds) {
+              rows = reader.readTurns
+                ? await reader.readTurns(t.turnIds)
+                : await Promise.all(t.turnIds.map((turnId) => reader.readTurn(turnId)));
+            } else if (reader.readLatestDirectoryPage) {
+              tailStart = 0;
+              const maxPage =
+                reader.maxDirectoryPageLimit !== undefined && reader.maxDirectoryPageLimit >= 1
+                  ? Math.trunc(reader.maxDirectoryPageLimit)
+                  : limit;
+              const seen = new Set<string>();
+              const pages: string[][] = [];
+              let collected = 0;
+              let page = await reader.readLatestDirectoryPage(
+                Math.max(1, Math.min(limit, maxPage))
+              );
+              for (;;) {
+                const pageIds = page.rows.flatMap((row) =>
+                  row.state === 'ready' && row.turnId ? [row.turnId] : []
+                );
+                pages.unshift(pageIds);
+                collected += pageIds.length;
+                if (
+                  collected >= limit ||
+                  !page.hasMoreOlder ||
+                  !page.cursor ||
+                  !reader.readOlderDirectoryPage ||
+                  seen.has(page.cursor)
+                ) {
+                  break;
+                }
+                seen.add(page.cursor);
+                page = await reader.readOlderDirectoryPage(
+                  page.cursor,
+                  Math.max(1, Math.min(limit - collected, maxPage))
+                );
+              }
+              const ordered = pages.flat();
+              const targetIds = ordered.slice(Math.max(0, ordered.length - limit));
+              rows =
+                targetIds.length === 0
+                  ? []
+                  : reader.readTurns
+                    ? await reader.readTurns(targetIds)
+                    : await Promise.all(targetIds.map((turnId) => reader.readTurn(turnId)));
+            } else {
+              const count = await reader.count();
+              tailStart = Math.max(0, count - limit);
+              rows = await reader.readRange(tailStart, count);
+            }
             signal.throwIfAborted();
             const turns = rows.flatMap((r) => (r.state === 'ready' ? [r.turn] : []));
             keys = new Set(t.turnIds ?? turns.map((r) => r.id));

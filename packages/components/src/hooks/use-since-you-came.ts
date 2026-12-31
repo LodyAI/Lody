@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useAtomValue } from 'jotai';
 import type { SessionId } from '@lody/shared';
+import type { SessionHistoryReader } from '@lody/shared/session-data';
 import { userAtom } from '@/atoms';
 import { createStorySessionsAtom } from '@/atoms/annual-review';
 import { getAllAgentConfigAtom } from '@/atoms/agents';
@@ -84,11 +85,84 @@ const QUOTES_GRACE_MS = 1500;
 /** Folder names come from their machines, which may be offline. */
 const PROJECT_NAMES_GRACE_MS = 1500;
 
+async function readTurnsByIds(history: SessionHistoryReader, turnIds: readonly string[]) {
+  if (turnIds.length === 0) return [];
+  const entries = history.readTurns
+    ? await history.readTurns(turnIds)
+    : await Promise.all(turnIds.map((id) => history.readTurn(id)));
+  return entries.flatMap((entry) => (entry.state === 'ready' ? [entry.turn] : []));
+}
+
+async function readTurnsWithCursor(
+  history: SessionHistoryReader,
+  from: 'start' | 'end',
+  limit: number
+) {
+  const maxPage =
+    history.maxDirectoryPageLimit !== undefined && history.maxDirectoryPageLimit >= 1
+      ? Math.trunc(history.maxDirectoryPageLimit)
+      : limit;
+  const pageStep = (remaining: number) => Math.max(1, Math.min(remaining, maxPage));
+  const ids: string[] = [];
+  if (from === 'start') {
+    if (!history.readOldestDirectoryPage) return null;
+    const seen = new Set<string>();
+    let page = await history.readOldestDirectoryPage(pageStep(limit));
+    for (;;) {
+      for (const row of page.rows) {
+        if (row.state === 'ready' && row.turnId) ids.push(row.turnId);
+        if (ids.length >= limit) break;
+      }
+      if (
+        ids.length >= limit ||
+        !page.hasMoreNewer ||
+        !page.forwardCursor ||
+        !history.readNewerDirectoryPage ||
+        seen.has(page.forwardCursor)
+      ) {
+        break;
+      }
+      seen.add(page.forwardCursor);
+      page = await history.readNewerDirectoryPage(page.forwardCursor, pageStep(limit - ids.length));
+    }
+    return readTurnsByIds(history, ids.slice(0, limit));
+  }
+  if (!history.readLatestDirectoryPage) return null;
+  const seen = new Set<string>();
+  const pages: string[][] = [];
+  let collected = 0;
+  let page = await history.readLatestDirectoryPage(pageStep(limit));
+  for (;;) {
+    const pageIds = page.rows.flatMap((row) =>
+      row.state === 'ready' && row.turnId ? [row.turnId] : []
+    );
+    pages.unshift(pageIds);
+    collected += pageIds.length;
+    if (
+      collected >= limit ||
+      !page.hasMoreOlder ||
+      !page.cursor ||
+      !history.readOlderDirectoryPage ||
+      seen.has(page.cursor)
+    ) {
+      break;
+    }
+    seen.add(page.cursor);
+    page = await history.readOlderDirectoryPage(page.cursor, pageStep(limit - collected));
+  }
+  const ordered = pages.flat();
+  return readTurnsByIds(history, ordered.slice(Math.max(0, ordered.length - limit)));
+}
+
 const readTurnsFrom =
   (runtime: WorkspaceRuntime): ReadStoryTurns =>
   (sessionId, from, limit) =>
     runtime.withSessionStore(sessionId as SessionId, async (store) => {
+      if (limit <= 0) return [];
       const history = store.sessionData.history;
+      const cursorTurns = await readTurnsWithCursor(history, from, limit);
+      if (cursorTurns !== null) return cursorTurns;
+      if (history.readLatestDirectoryPage || history.readOldestDirectoryPage) return [];
       const count = await history.count();
       const start = from === 'start' ? 0 : Math.max(0, count - limit);
       const entries = await history.readRange(start, Math.min(count, start + limit));

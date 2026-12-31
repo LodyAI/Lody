@@ -57,6 +57,13 @@ export type CreateConversationViewFromReaderOptions = {
   sessionId: SessionId;
   /** Hydrated turns kept beyond the pinned ranges and the tail. */
   maxHydrated?: number;
+  /**
+   * Optional approximate UTF-8/serialized byte budget for hydrated turns beyond
+   * pinned ranges and the tail. When set, oldest unpinned offscreen turns are
+   * evicted whenever either `hydratedCount > maxHydrated` OR
+   * `hydratedBytes > maxHydratedBytes`.
+   */
+  maxHydratedBytes?: number;
   /** Trailing turns that are always hydrated (streaming lands here). */
   tailKeep?: number;
   /** Background pass scheduler; defaults to `requestIdleCallback` (or a timer). */
@@ -126,6 +133,47 @@ const unloadedRow = (position: number): TurnIndexRow => ({
   id: unloadedTurnId(position),
 });
 
+const estimateUtf8Bytes = (value: string): number => {
+  let bytes = 0;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff) {
+      bytes += 4;
+      i += 1;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+};
+
+const estimateValueBytes = (value: unknown, depth: number, seen: WeakSet<object>): number => {
+  if (value === null || value === undefined || typeof value === 'boolean') return 4;
+  if (typeof value === 'number') return 8;
+  if (typeof value === 'string') return estimateUtf8Bytes(value) + 2;
+  if (typeof value !== 'object') return 8;
+  if (depth > 32 || seen.has(value)) return 64;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    let total = 2;
+    for (let i = 0; i < value.length; i += 1) {
+      total += estimateValueBytes(value[i], depth + 1, seen) + 1;
+    }
+    return total;
+  }
+  let total = 2;
+  for (const [key, entry] of Object.entries(value)) {
+    if (entry === undefined) continue;
+    total += estimateUtf8Bytes(key) + 3 + estimateValueBytes(entry, depth + 1, seen) + 1;
+  }
+  return total;
+};
+
+const estimateTurnBytes = (turn: SessionHistory): number =>
+  estimateValueBytes(turn, 0, new WeakSet<object>());
+
 const isPositionalPage = (
   page: SessionHistoryDirectoryPage
 ): page is SessionHistoryDirectoryPage & {
@@ -186,7 +234,28 @@ export function createConversationViewFromReader(
   options: CreateConversationViewFromReaderOptions
 ): ConversationView {
   const maxHydrated = options.maxHydrated ?? DEFAULT_MAX_HYDRATED;
+  const maxHydratedBytes =
+    options.maxHydratedBytes !== undefined &&
+    Number.isFinite(options.maxHydratedBytes) &&
+    options.maxHydratedBytes >= 0
+      ? options.maxHydratedBytes
+      : undefined;
   const tailKeep = options.tailKeep ?? DEFAULT_TAIL_KEEP;
+  const readerMaxDirectoryPage =
+    reader.maxDirectoryPageLimit !== undefined &&
+    Number.isFinite(reader.maxDirectoryPageLimit) &&
+    reader.maxDirectoryPageLimit >= 1
+      ? Math.trunc(reader.maxDirectoryPageLimit)
+      : undefined;
+  const clampDirectoryPageLimit = (limit: number): number => {
+    const normalized = Math.max(1, Math.trunc(limit));
+    return readerMaxDirectoryPage !== undefined
+      ? Math.min(normalized, readerMaxDirectoryPage)
+      : normalized;
+  };
+  const initialDirectoryPageSize = clampDirectoryPageLimit(DIRECTORY_PAGE_SIZE);
+  const firstLeasePageSize = clampDirectoryPageLimit(DIRECTORY_LEASE_FIRST_PAGE);
+  const maxLeasePageSize = clampDirectoryPageLimit(DIRECTORY_LEASE_MAX_PAGE);
   const scheduleIdle = options.scheduleIdle ?? defaultScheduleIdle;
   const yieldToEventLoop = options.yieldToEventLoop ?? defaultYield;
   const hydrateChunkSize = options.hydrateChunkSize ?? 64;
@@ -256,6 +325,8 @@ export function createConversationViewFromReader(
   const indexById = new Map<string, number>();
   /** Insertion order is LRU order: `touch` moves a turn to the end. */
   const hydrated = new Map<string, SessionHistory>();
+  const hydratedSizes = new Map<string, number>();
+  let hydratedBytes = 0;
   const pins = new Map<string, number>();
   const listeners = new Set<ConversationViewListener>();
   let version = 0;
@@ -411,20 +482,59 @@ export function createConversationViewFromReader(
     for (const listener of listeners) listener(change);
   };
 
-  const touch = (id: string, turn: SessionHistory) => {
+  const setHydrated = (id: string, turn: SessionHistory) => {
+    const existing = hydrated.get(id);
+    if (existing === turn) {
+      hydrated.delete(id);
+      hydrated.set(id, turn);
+      return;
+    }
+    const previousSize = hydratedSizes.get(id);
+    if (previousSize !== undefined) {
+      hydratedBytes -= previousSize;
+      hydratedSizes.delete(id);
+    }
     hydrated.delete(id);
     hydrated.set(id, turn);
+    if (maxHydratedBytes !== undefined) {
+      const nextSize = estimateTurnBytes(turn);
+      hydratedSizes.set(id, nextSize);
+      hydratedBytes += nextSize;
+    }
   };
 
+  const deleteHydrated = (id: string) => {
+    const previousSize = hydratedSizes.get(id);
+    if (previousSize !== undefined) {
+      hydratedBytes -= previousSize;
+      hydratedSizes.delete(id);
+    }
+    hydrated.delete(id);
+  };
+
+  const clearHydrated = () => {
+    hydrated.clear();
+    hydratedSizes.clear();
+    hydratedBytes = 0;
+  };
+
+  const touch = (id: string, turn: SessionHistory) => {
+    setHydrated(id, turn);
+  };
+
+  const overHydrationBudget = () =>
+    hydrated.size > maxHydrated ||
+    (maxHydratedBytes !== undefined && hydratedBytes > maxHydratedBytes);
+
   const evict = () => {
-    if (hydrated.size <= maxHydrated) return;
+    if (!overHydrationBudget()) return;
     const tailFrom = tailStart();
     for (const id of hydrated.keys()) {
-      if (hydrated.size <= maxHydrated) break;
+      if (!overHydrationBudget()) break;
       if ((pins.get(id) ?? 0) > 0) continue;
       const index = indexById.get(id);
       if (index !== undefined && index >= tailFrom) continue;
-      hydrated.delete(id);
+      deleteHydrated(id);
     }
   };
 
@@ -605,13 +715,13 @@ export function createConversationViewFromReader(
           if (read.state !== 'ready') {
             // The turn vanished under us: drop the stale body; the directory row
             // already reflects the current state.
-            hydrated.delete(id);
+            deleteHydrated(id);
             return;
           }
           const turn = displayBody(read);
           if (hydrated.get(id) === turn) return;
           const pos = indexById.get(id);
-          hydrated.set(id, turn);
+          setHydrated(id, turn);
           if (pos === undefined) return;
           rows[pos] = withBodyFacts(rows[pos]!, turn);
           lo = Math.min(lo, pos);
@@ -748,12 +858,12 @@ export function createConversationViewFromReader(
           }
           const read = reads[i];
           if (!read || read.state !== 'ready') {
-            hydrated.delete(id);
+            deleteHydrated(id);
             continue;
           }
           const turn = displayBody(read);
           const pos = indexById.get(id);
-          hydrated.set(id, turn);
+          setHydrated(id, turn);
           if (pos !== undefined) {
             rows[pos] = withBodyFacts(rows[pos]!, turn);
             loPositions.push(pos);
@@ -920,7 +1030,7 @@ export function createConversationViewFromReader(
       const existing = rows[i]!;
       oldById.set(existing.id, existing);
       if (surviving.has(existing.id)) continue;
-      hydrated.delete(existing.id);
+      deleteHydrated(existing.id);
       pins.delete(existing.id);
     }
     rows.length = fromIndex;
@@ -1010,7 +1120,9 @@ export function createConversationViewFromReader(
     throughPosition?: number
   ): Promise<SessionHistoryDirectoryPage> => {
     if (!pagedReader) throw new Error('History reader does not support older pages');
-    const first = await pagedReader.readLatest(Math.min(500, Math.max(1, targetCount)));
+    const first = await pagedReader.readLatest(
+      clampDirectoryPageLimit(Math.min(500, Math.max(1, targetCount)))
+    );
     validatePage(first, true);
     if (!isPositionalPage(first)) return first;
     const pages: (SessionHistoryDirectoryPage & {
@@ -1027,7 +1139,7 @@ export function createConversationViewFromReader(
     while (pages[0]!.startPosition > desiredStart && cursor) {
       const older = await pagedReader.readOlder(
         cursor,
-        Math.min(500, pages[0]!.startPosition - desiredStart)
+        clampDirectoryPageLimit(Math.min(500, pages[0]!.startPosition - desiredStart))
       );
       validatePage(older);
       const newer = pages[0]!;
@@ -1178,7 +1290,7 @@ export function createConversationViewFromReader(
     }
     for (const id of previousById.keys()) {
       if (nextIdSet.has(id)) continue;
-      hydrated.delete(id);
+      deleteHydrated(id);
       pins.delete(id);
       bumpTurn(id);
     }
@@ -1368,7 +1480,7 @@ export function createConversationViewFromReader(
     }
     for (const id of previousIds) {
       if (nextIdSet.has(id)) continue;
-      hydrated.delete(id);
+      deleteHydrated(id);
       pins.delete(id);
       bumpTurn(id);
     }
@@ -1465,6 +1577,7 @@ export function createConversationViewFromReader(
             !rebasing &&
             retainedCount &&
             affected &&
+            affected.size + 1 <= (readerMaxDirectoryPage ?? Infinity) &&
             [...affected].every((id) => !indexById.has(id))
           ) {
             let suffix: SessionHistoryDirectoryPage;
@@ -1478,7 +1591,7 @@ export function createConversationViewFromReader(
               // reuse the body while both its membership and content match.
               if (result.turn?.id === id && acceptsToken(id, token)) body = result.turn;
             } else {
-              suffix = await pagedReader.readLatest(affected.size + 1);
+              suffix = await pagedReader.readLatest(clampDirectoryPageLimit(affected.size + 1));
             }
             validatePage(suffix, true);
             if (disposed) return;
@@ -1492,14 +1605,16 @@ export function createConversationViewFromReader(
             }
           }
           const targetCount = rebasing
-            ? DIRECTORY_PAGE_SIZE
-            : Math.max(DIRECTORY_PAGE_SIZE, retainedCount);
-          const firstLimit = Math.min(targetCount, SESSION_HISTORY_READ_MAX_PAGE);
+            ? initialDirectoryPageSize
+            : Math.max(initialDirectoryPageSize, retainedCount);
+          const firstLimit = clampDirectoryPageLimit(
+            Math.min(targetCount, SESSION_HISTORY_READ_MAX_PAGE)
+          );
           const latest = await pagedReader.readLatest(firstLimit);
           validatePage(latest, true);
           if (disposed) return;
           if (structureEpoch !== structureBefore) {
-            mergeDirty(0, Math.max(ids.length, DIRECTORY_PAGE_SIZE));
+            mergeDirty(0, Math.max(ids.length, initialDirectoryPageSize));
             return;
           }
           if (isPositionalPage(latest)) {
@@ -1526,9 +1641,8 @@ export function createConversationViewFromReader(
             }
           }
           while (!rebasing && nextHasMore && nextCursor && collectedCount < desiredCount) {
-            const remaining = Math.min(
-              SESSION_HISTORY_READ_MAX_PAGE,
-              desiredCount - collectedCount
+            const remaining = clampDirectoryPageLimit(
+              Math.min(SESSION_HISTORY_READ_MAX_PAGE, desiredCount - collectedCount)
             );
             const older = await pagedReader.readOlder(nextCursor, remaining);
             validatePage(older);
@@ -1819,7 +1933,7 @@ export function createConversationViewFromReader(
         pagedReader && observation.initialPage
           ? await observation.initialPage
           : pagedReader
-            ? await reader.readLatestDirectoryPage!(DIRECTORY_PAGE_SIZE)
+            ? await reader.readLatestDirectoryPage!(initialDirectoryPageSize)
             : undefined;
       const entries = initialPage?.rows ?? (await observation.initial);
       if (disposed) return;
@@ -1885,9 +1999,10 @@ export function createConversationViewFromReader(
     }
   };
 
-  const loadOlder = (limit = DIRECTORY_PAGE_SIZE): Promise<boolean> => {
+  const loadOlder = (limit = initialDirectoryPageSize): Promise<boolean> => {
     if (!pagedReader || disposed) return Promise.resolve(false);
     if (olderPageRequest) return olderPageRequest;
+    const boundedLimit = clampDirectoryPageLimit(limit);
     const request = (async () => {
       if (cursorAddressed) {
         if (rebasePending && flushRetryPending) {
@@ -1907,7 +2022,7 @@ export function createConversationViewFromReader(
         expectedEpoch: number
       ): Promise<SessionHistoryDirectoryPage | undefined> => {
         try {
-          const next = await pagedReader.readOlder(targetCursor, limit);
+          const next = await pagedReader.readOlder(targetCursor, boundedLimit);
           validatePage(next);
           return disposed || structureEpoch !== expectedEpoch ? undefined : next;
         } catch (error) {
@@ -2098,7 +2213,7 @@ export function createConversationViewFromReader(
       try {
         await ready;
         let retryDelay = 50;
-        let pageSize = DIRECTORY_LEASE_FIRST_PAGE;
+        let pageSize = firstLeasePageSize;
         for (;;) {
           if (released || disposed) return;
           const readyNow = isDirectoryReady();
@@ -2110,7 +2225,7 @@ export function createConversationViewFromReader(
             if (throughTurnId !== undefined || released || disposed) return;
             await park();
             retryDelay = 50;
-            pageSize = DIRECTORY_LEASE_FIRST_PAGE;
+            pageSize = firstLeasePageSize;
             continue;
           }
           try {
@@ -2118,7 +2233,7 @@ export function createConversationViewFromReader(
             if (released || disposed) return;
             if (progressed) {
               retryDelay = 50;
-              pageSize = Math.min(DIRECTORY_LEASE_MAX_PAGE, pageSize * 2);
+              pageSize = Math.min(maxLeasePageSize, pageSize * 2);
               await yieldToEventLoop();
               continue;
             }
@@ -2138,6 +2253,29 @@ export function createConversationViewFromReader(
     })();
     return { ready: leaseReady, release: entry.release };
   };
+
+  const jumpToAnchor = reader.readAnchorPage
+    ? async (turnId: string): Promise<boolean> => {
+        await ready;
+        if (disposed) return false;
+        if (indexById.has(turnId)) return true;
+        const structureBefore = structureEpoch;
+        const page = await reader.readAnchorPage!(turnId, initialDirectoryPageSize);
+        if (!page || page.rows.length === 0 || disposed || structureEpoch !== structureBefore) {
+          return indexById.has(turnId);
+        }
+        validatePage(page);
+        if (!isPositionalPage(page)) {
+          cursorAddressed = true;
+          await applyCursorWindow(page.rows, page.hasMoreOlder, page.cursor, {
+            expectedStructureEpoch: structureBefore,
+          });
+          return indexById.has(turnId);
+        }
+        await applyPagedWindow(page, { expectedStructureEpoch: structureBefore });
+        return indexById.has(turnId);
+      }
+    : undefined;
 
   const view: ConversationView = {
     sessionId: options.sessionId,
@@ -2239,6 +2377,12 @@ export function createConversationViewFromReader(
     loadOlder: () => loadOlder(),
     readDetached,
     acquireDirectory,
+    ...(reader.readSessionFacts
+      ? {
+          readSessionFacts: () => (disposed ? Promise.resolve(null) : reader.readSessionFacts!()),
+        }
+      : {}),
+    ...(jumpToAnchor ? { jumpToAnchor } : {}),
     subscribe: (listener: ConversationViewListener) => {
       listeners.add(listener);
       return () => {
@@ -2267,7 +2411,7 @@ export function createConversationViewFromReader(
       pagedDirectoryRows.clear();
       turnEpoch.clear();
       pendingBodies.clear();
-      hydrated.clear();
+      clearHydrated();
       pins.clear();
       listeners.clear();
       resolveReady();

@@ -1,4 +1,4 @@
-import { useMemo, useRef } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   isAskUserQuestionPermissionMeta,
   resolveLatestSessionGoalFromHistory,
@@ -7,7 +7,12 @@ import {
   type SessionHistory,
   type ToolKind,
 } from '@lody/shared';
-import { useConversationDerivation, useConversationIndexRows } from '@/hooks/use-conversation-view';
+import type { SessionTurnFactsSnapshot } from '@lody/shared/session-data';
+import {
+  useConversationDerivation,
+  useConversationIndexRows,
+  useConversationVersion,
+} from '@/hooks/use-conversation-view';
 import {
   findLatestCompletedCodexProposedPlan,
   type CompletedCodexProposedPlan,
@@ -103,7 +108,7 @@ export type SessionTurnFacts = {
   /** The turn's latest completed Codex proposed plan. */
   proposedPlan: CompletedCodexProposedPlan | null;
   permissionRequests: PermissionScanEntry[];
-  fileDiff: SessionHistory['fileDiff'];
+  fileDiff?: SessionHistory['fileDiff'];
 };
 
 export const deriveSessionTurnFacts: DeriveTurnFact<SessionTurnFacts> = Object.assign(
@@ -141,10 +146,57 @@ export type SessionTurnFactsResult = {
 
 const EMPTY_ORDERED: readonly SessionTurnFacts[] = [];
 
+const factsFromSnapshot = (
+  snapshot: SessionTurnFactsSnapshot | null
+): readonly SessionTurnFacts[] => {
+  if (!snapshot) return EMPTY_ORDERED;
+  const list: SessionTurnFacts[] = [];
+  if (snapshot.scheduledTaskRefs?.length) {
+    for (let i = 0; i < snapshot.scheduledTaskRefs.length; i += 1) {
+      const ref = snapshot.scheduledTaskRefs[i]!;
+      list.push({
+        id: ref.turnId ?? `__facts_scheduled__:${i}`,
+        role: 'assistant',
+        goal: null,
+        scheduling: {
+          timestamp: ref.timestamp,
+          startedAt: ref.startedAt,
+          endedAt: ref.endedAt,
+          items: [...ref.items],
+        },
+        proposedPlan: null,
+        permissionRequests: [],
+      });
+    }
+  }
+  const pendingPermissions: PermissionScanEntry[] = (snapshot.pendingPermissionIds ?? []).map(
+    (requestId) => ({
+      requestId,
+      requestKind: 'tool_permission',
+      toolKind: null,
+      hasOutcome: false,
+      decision: 'other',
+    })
+  );
+  if (snapshot.latestGoal || snapshot.latestProposedPlan || pendingPermissions.length > 0) {
+    list.push({
+      id: snapshot.latestProposedPlan?.entryId ?? '__facts_latest__',
+      role: 'assistant',
+      goal: snapshot.latestGoal ?? null,
+      scheduling: null,
+      proposedPlan: snapshot.latestProposedPlan ? { ...snapshot.latestProposedPlan } : null,
+      permissionRequests: pendingPermissions,
+    });
+  }
+  return list.length > 0 ? list : EMPTY_ORDERED;
+};
+
 /**
  * One fact table per session, shared by every "latest X anywhere in history"
- * reader. The newest turns are derived first, so readers converge from the
- * tail outward while the background pass runs.
+ * reader. When the view supports `readSessionFacts()`, reads bounded
+ * server-indexed facts directly (coalesced on view version changes) without
+ * calling `acquireDirectory()` or walking history. Otherwise falls back to the
+ * legacy directory + derivation pass from the tail outward.
  */
 export function useSessionTurnFacts(
   view: ConversationView | null | undefined,
@@ -152,14 +204,101 @@ export function useSessionTurnFacts(
 ): SessionTurnFactsResult {
   const documentVisible = useDocumentVisible();
   const active = enabled && documentVisible;
-  const rows = useConversationIndexRows(view, { includeSummary: false, enabled: active });
+  const hasServerFacts = typeof view?.readSessionFacts === 'function';
+  const serverFactsVersion = useConversationVersion(hasServerFacts && active ? view : null);
+  const [serverState, setServerState] = useState<{
+    view: ConversationView | null;
+    ordered: readonly SessionTurnFacts[];
+    complete: boolean;
+  }>({ view: null, ordered: EMPTY_ORDERED, complete: false });
+  const triggerServerFetchRef = useRef<(() => void) | null>(null);
+  const serverFactsVersionRef = useRef(serverFactsVersion);
+  serverFactsVersionRef.current = serverFactsVersion;
+  const lastFetchedVersionRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!hasServerFacts || !view || !active) {
+      triggerServerFetchRef.current = null;
+      lastFetchedVersionRef.current = null;
+      return undefined;
+    }
+    let cancelled = false;
+    let inFlight = false;
+    let rerunPending = false;
+    const runFetch = () => {
+      if (cancelled) return;
+      if (inFlight) {
+        rerunPending = true;
+        return;
+      }
+      inFlight = true;
+      rerunPending = false;
+      void Promise.resolve(view.readSessionFacts!())
+        .then(
+          (snapshot) => {
+            if (cancelled) return;
+            const nextOrdered = factsFromSnapshot(snapshot);
+            setServerState((previous) => {
+              if (
+                previous.view === view &&
+                previous.complete &&
+                jsonValueEqual(previous.ordered, nextOrdered)
+              ) {
+                return previous;
+              }
+              return { view, ordered: nextOrdered, complete: true };
+            });
+          },
+          () => {
+            if (cancelled) return;
+            setServerState((previous) =>
+              previous.view === view
+                ? previous.complete
+                  ? { ...previous, complete: false }
+                  : previous
+                : { view, ordered: EMPTY_ORDERED, complete: false }
+            );
+          }
+        )
+        .finally(() => {
+          inFlight = false;
+          if (!cancelled && rerunPending) {
+            rerunPending = false;
+            runFetch();
+          }
+        });
+    };
+    triggerServerFetchRef.current = runFetch;
+    lastFetchedVersionRef.current = serverFactsVersionRef.current;
+    runFetch();
+    return () => {
+      cancelled = true;
+      rerunPending = false;
+      if (triggerServerFetchRef.current === runFetch) {
+        triggerServerFetchRef.current = null;
+      }
+    };
+  }, [view, hasServerFacts, active]);
+
+  useEffect(() => {
+    if (!hasServerFacts || !active) return;
+    if (lastFetchedVersionRef.current === serverFactsVersion) return;
+    lastFetchedVersionRef.current = serverFactsVersion;
+    triggerServerFetchRef.current?.();
+  }, [hasServerFacts, active, serverFactsVersion]);
+
+  const rows = useConversationIndexRows(view, {
+    includeSummary: false,
+    enabled: active && !hasServerFacts,
+  });
   const { facts, complete, version } = useConversationDerivation(
     view,
     deriveSessionTurnFacts,
-    active
+    active && !hasServerFacts
   );
   const previousOrderedRef = useRef<readonly SessionTurnFacts[]>(EMPTY_ORDERED);
   const ordered = useMemo(() => {
+    if (hasServerFacts) return EMPTY_ORDERED;
     if (facts.size === 0) {
       previousOrderedRef.current = EMPTY_ORDERED;
       return EMPTY_ORDERED;
@@ -181,8 +320,14 @@ export function useSessionTurnFacts(
     return result;
     // `version` is the change signal for the fact table.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [facts, rows, version]);
-  return useMemo(() => ({ ordered, complete }), [ordered, complete]);
+  }, [hasServerFacts, facts, rows, version]);
+  const serverOrdered = view && serverState.view === view ? serverState.ordered : EMPTY_ORDERED;
+  const serverComplete = view && serverState.view === view ? serverState.complete : false;
+  return useMemo(
+    () =>
+      hasServerFacts ? { ordered: serverOrdered, complete: serverComplete } : { ordered, complete },
+    [hasServerFacts, serverOrdered, serverComplete, ordered, complete]
+  );
 }
 
 /** The newest goal item anywhere in the conversation. */

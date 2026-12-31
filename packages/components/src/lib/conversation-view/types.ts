@@ -1,4 +1,8 @@
-import type { SessionHistoryMetadata, SessionSubagentRun } from '@lody/shared/session-data';
+import type {
+  SessionHistoryMetadata,
+  SessionSubagentRun,
+  SessionTurnFactsSnapshot,
+} from '@lody/shared/session-data';
 import type { SessionHistory, SessionId, SessionTurnInputConfig } from '@lody/shared';
 
 /** Display-only capability, attached non-enumerably to a projected task.
@@ -183,6 +187,13 @@ export interface ConversationView {
   /** Load the complete directory, or stop once a requested turn is found.
    * Bodies remain windowed. Releasing the lease cancels further page requests. */
   acquireDirectory?(throughTurnId?: string): ConversationRange;
+  /** Optional bounded server-indexed facts snapshot forwarded from the reader. */
+  readSessionFacts?(): Promise<SessionTurnFactsSnapshot | null>;
+  /**
+   * Optional O(1) seek to `turnId` using `reader.readAnchorPage` when supported.
+   * Resolves `true` if `turnId` is present in the view's index after the seek.
+   */
+  jumpToAnchor?(turnId: string): Promise<boolean>;
   subscribe(listener: ConversationViewListener): () => void;
   dispose(): void;
 }

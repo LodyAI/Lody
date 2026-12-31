@@ -440,6 +440,107 @@ it('resolves a bounded raw Loro transcript from the authorized workspace and rel
   }
 });
 
+it('reads a bounded tail transcript via cursor pages without calling readRange or count', async () => {
+  const { workspaceSnapshotSource } = await import('../src/plugins/workspace-snapshot-source');
+  const { snapshotBindings } = await import('../src/plugins/raw-snapshots');
+  const { FIXTURE_SESSION_ID } = await import('./conversation-view-fixtures');
+  const turns = [
+    { id: 'u-1', role: 'user', timestamp: '2026-12-01T00:00:00.000Z', items: [] },
+    { id: 'a-1', role: 'assistant', timestamp: '2026-12-01T00:00:01.000Z', items: [] },
+    { id: 'u-2', role: 'user', timestamp: '2026-12-01T00:00:02.000Z', items: [] },
+  ];
+  const cursorHistory = {
+    maxDirectoryPageLimit: 2,
+    count: async () => {
+      throw new Error('unexpected count');
+    },
+    readRange: async () => {
+      throw new Error('unexpected readRange');
+    },
+    readTurn: async (id: string) => {
+      const found = turns.find((entry) => entry.id === id);
+      return found ? { state: 'ready' as const, turn: found } : { state: 'missing' as const };
+    },
+    readTurns: async (ids: readonly string[]) =>
+      ids.map((id) => {
+        const found = turns.find((entry) => entry.id === id);
+        return found ? { state: 'ready' as const, turn: found } : { state: 'missing' as const };
+      }),
+    readLatestDirectoryPage: async (limit: number) => {
+      expect(limit).toBeLessThanOrEqual(2);
+      const slice = turns.slice(-limit);
+      return {
+        rows: slice.map((entry) => ({
+          state: 'ready' as const,
+          turnId: entry.id,
+          scalars: { id: entry.id, role: entry.role, timestamp: entry.timestamp },
+        })),
+        hasMoreOlder: true,
+        cursor: `id:${slice[0]!.id}`,
+      };
+    },
+    readOlderDirectoryPage: async (cursor: string, limit: number) => {
+      expect(cursor).toBe('id:a-1');
+      expect(limit).toBeLessThanOrEqual(2);
+      return {
+        rows: [
+          {
+            state: 'ready' as const,
+            turnId: 'u-1',
+            scalars: { id: 'u-1', role: 'user', timestamp: turns[0]!.timestamp },
+          },
+        ],
+        hasMoreOlder: false,
+        cursor: null,
+      };
+    },
+  };
+  let leased = 0;
+  const runtime = {
+    workspaceId: 'w',
+    async acquireSessionStore() {
+      leased++;
+      return { sessionData: { history: cursorHistory }, history: { subscribe: () => () => {} } };
+    },
+    releaseSessionStoreRef() {
+      leased--;
+    },
+  };
+  const session = {
+    id: FIXTURE_SESSION_ID,
+    machineId: 'm',
+    createdByPluginId: 'mine',
+    businessKey: 'owned',
+  };
+  const src = workspaceSnapshotSource(
+    runtime as never,
+    'actor',
+    [session as never],
+    [],
+    new Map(),
+    [],
+    []
+  );
+  const port = snapshotBindings(
+    'w',
+    'mine',
+    new AbortController().signal,
+    () => src,
+    () => () => {}
+  );
+  const snapshot = await port.unstable.readSnapshot({
+    kind: 'session-transcript',
+    session: {
+      workspaceId: 'w',
+      machineId: 'm',
+      sessionId: FIXTURE_SESSION_ID,
+    } as import('@lody/plugin-sdk').SessionRef,
+    limit: 3,
+  });
+  expect(snapshot.doc.turns.map((turn: { id: string }) => turn.id)).toEqual(['u-1', 'a-1', 'u-2']);
+  expect(leased).toBe(0);
+});
+
 it('keeps the Session reader leased until a plugin subagent lookup finishes', async () => {
   const { readPluginHistory } = await import('../src/plugins/workspace-history');
   const started = Promise.withResolvers<void>();

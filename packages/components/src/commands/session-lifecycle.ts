@@ -8,19 +8,56 @@ import {
   type SessionId,
   type SessionHistory,
 } from '@lody/shared';
+import type { SessionDirectoryRow, SessionHistoryReader } from '@lody/shared/session-data';
 import type { WorkspaceRuntime } from '../atoms/runtime';
 import { buildDraftUserHistoryEntry } from '../lib/session-attachment-draft';
 import { acceptSessionUserTurn } from '../lib/session-send-admission';
 import type { SessionActions } from '../hooks/use-session-actions';
 
+const DIRECTORY_SCAN_PAGE_SIZE = 128;
+
+async function scanDirectoryFromTail<T>(
+  history: SessionHistoryReader,
+  match: (rows: readonly SessionDirectoryRow[]) => { done: boolean; value?: T }
+): Promise<T | undefined> {
+  if (history.readLatestDirectoryPage) {
+    const pageLimit =
+      history.maxDirectoryPageLimit !== undefined && history.maxDirectoryPageLimit >= 1
+        ? Math.min(DIRECTORY_SCAN_PAGE_SIZE, Math.trunc(history.maxDirectoryPageLimit))
+        : DIRECTORY_SCAN_PAGE_SIZE;
+    const seenCursors = new Set<string>();
+    let page = await history.readLatestDirectoryPage(pageLimit);
+    for (;;) {
+      if (page.rows.some((row) => row.state !== 'ready' || !row.scalars)) {
+        throw Error('Session history unavailable');
+      }
+      const result = match(page.rows);
+      if (result.done) return result.value;
+      if (
+        !page.hasMoreOlder ||
+        !page.cursor ||
+        !history.readOlderDirectoryPage ||
+        seenCursors.has(page.cursor)
+      ) {
+        return undefined;
+      }
+      seenCursors.add(page.cursor);
+      page = await history.readOlderDirectoryPage(page.cursor, pageLimit);
+    }
+  }
+  const rows = await history.readDirectory(0, await history.count());
+  if (rows.some((row) => row.state !== 'ready' || !row.scalars))
+    throw Error('Session history unavailable');
+  return match(rows).value;
+}
+
 async function activeTurn(runtime: WorkspaceRuntime, sessionId: SessionId) {
-  return runtime.sendResources.withSessionStore(sessionId, async (store) => {
-    const history = store.sessionData.history;
-    const rows = await history.readDirectory(0, await history.count());
-    if (rows.some((row) => row.state !== 'ready' || !row.scalars))
-      throw Error('Session history unavailable');
-    return resolveActiveAssistantTurnId(rows.map((row) => row.scalars));
-  });
+  return runtime.sendResources.withSessionStore(sessionId, async (store) =>
+    scanDirectoryFromTail(store.sessionData.history, (rows) => {
+      if (!rows.some((row) => row.scalars?.role === 'assistant')) return { done: false };
+      return { done: true, value: resolveActiveAssistantTurnId(rows.map((row) => row.scalars)) };
+    })
+  );
 }
 
 export async function executeSessionLifecycle(
@@ -38,17 +75,16 @@ export async function executeSessionLifecycle(
       const opts = inputs[id].parse(input);
       const sourceTurnId =
         opts?.fromTurnId ??
-        (await runtime.sendResources.withSessionStore(sessionId, async (store) => {
-          const h = store.sessionData.history;
-          const rows = await h.readDirectory(0, await h.count());
-          if (rows.some((r) => r.state !== 'ready' || !r.scalars))
-            throw Error('Session history unavailable');
-          return rows.findLast(
-            (r) =>
-              r.scalars?.role === 'assistant' &&
-              (r.scalars.finished || r.scalars.endedAt !== undefined)
-          )?.turnId;
-        }));
+        (await runtime.sendResources.withSessionStore(sessionId, async (store) =>
+          scanDirectoryFromTail(store.sessionData.history, (rows) => {
+            const found = rows.findLast(
+              (r) =>
+                r.scalars?.role === 'assistant' &&
+                (r.scalars.finished || r.scalars.endedAt !== undefined)
+            );
+            return found ? { done: true, value: found.turnId } : { done: false };
+          })
+        ));
       signal.throwIfAborted();
       if (!sourceTurnId) throw Error('No assistant turn to fork');
       const targetSessionId = crypto.randomUUID() as SessionId;

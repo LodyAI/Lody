@@ -246,9 +246,20 @@ function resolveQuoteOrigin(
     const match = findMatch(toQuoteSourceCandidate(turn, index));
     return match ? { status: 'found', match, turn } : { status: 'not-found' };
   }
-  if (index < 0 && !view.acquireDirectory) return { status: 'not-found' };
+  if (index < 0 && !view.jumpToAnchor && !view.acquireDirectory) return { status: 'not-found' };
   return (async (): Promise<QuoteSourceResolution> => {
-    const directory = index < 0 ? view.acquireDirectory?.(messageId) : undefined;
+    let resolvedIndex = index;
+    if (resolvedIndex < 0 && view.jumpToAnchor) {
+      try {
+        const jumped = await view.jumpToAnchor(messageId);
+        if (isCancelled()) return { status: 'cancelled' };
+        if (jumped) resolvedIndex = view.indexOf(messageId);
+      } catch {
+        if (isCancelled()) return { status: 'cancelled' };
+      }
+    }
+    const directory =
+      resolvedIndex < 0 && view.acquireDirectory ? view.acquireDirectory(messageId) : undefined;
     try {
       await directory?.ready;
       if (isCancelled()) return { status: 'cancelled' };

@@ -1954,3 +1954,41 @@ describe('awaitNativeSessionReaderMetadata', () => {
     await expect(waiting).rejects.toThrow('Runtime disposed');
   });
 });
+
+describe('createNativeRemoteSessionStore (roost cursor-addressed bounds)', () => {
+  it('rejects positional readAt, readRange, and readDirectory without calling readSnapshot', async () => {
+    const u1 = {
+      id: 'u-1',
+      role: 'user',
+      timestamp: '2026-12-09T00:00:00.000Z',
+      items: [{ type: 'text', text: 'first' }],
+    } as SessionEntry;
+    const fake = createFakeRoostPort([u1]);
+    const readSnapshotSpy = vi.spyOn(fake.port, 'readSnapshot');
+
+    const store = await createNativeRemoteSessionStore({
+      sessionId: 'sess-roost-bounded' as SessionId,
+      roomId: 'session-sess-roost-bounded',
+      workspaceId: 'ws-1',
+      historyBackend: 'roost',
+      targetMachineId: 'machine-1' as MachineId,
+      controlPort: createFakeControlPort(),
+      roostPort: fake.port,
+    });
+    try {
+      await store.history.ready;
+      await expect(store.sessionData.history.readAt(0)).rejects.toThrow(
+        'remote_session_command_unsupported:readAt'
+      );
+      await expect(store.sessionData.history.readRange(0, 1)).rejects.toThrow(
+        'remote_session_command_unsupported:readRange'
+      );
+      await expect(store.sessionData.history.readDirectory(0, 1)).rejects.toThrow(
+        'remote_session_command_unsupported:readDirectory'
+      );
+      expect(readSnapshotSpy).not.toHaveBeenCalled();
+    } finally {
+      store.dispose();
+    }
+  });
+});

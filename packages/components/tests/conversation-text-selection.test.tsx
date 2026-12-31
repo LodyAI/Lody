@@ -1387,3 +1387,73 @@ it('prevents an older quote highlight timer from clearing a newer highlight on t
   second.clear();
   expect(rootEl.dataset.quoteSourceHighlight).toBeUndefined();
 });
+
+it('uses view.jumpToAnchor fast path in resolveQuoteSource before falling back to acquireDirectory', async () => {
+  const targetTurn = {
+    id: 'older-a-2',
+    role: 'assistant' as const,
+    timestamp: '2026-12-01T00:00:00.000Z',
+    items: [{ type: 'text' as const, text: 'Anchored passage' }],
+  };
+  let loaded = false;
+  let jumpCalls = 0;
+  let acquireDirectoryCalls = 0;
+  const view = {
+    sessionId: 'sess-anchor' as import('@lody/shared').SessionId,
+    get turnCount() {
+      return loaded ? 1 : 0;
+    },
+    version: 1,
+    structureVersion: 1,
+    lastUpdateAt: null,
+    ready: Promise.resolve(),
+    loadedFrom: 0,
+    index: (i: number) =>
+      loaded && i === 0
+        ? { id: targetTurn.id, role: targetTurn.role, timestamp: targetTurn.timestamp }
+        : undefined,
+    indexOf: (id: string) => (loaded && id === targetTurn.id ? 0 : -1),
+    readAll: async () => [targetTurn],
+    readMetadata: async () => [],
+    turn: (i: number) => (loaded && i === 0 ? targetTurn : undefined),
+    isHydrated: (i: number) => loaded && i === 0,
+    acquireRange: () => ({ ready: Promise.resolve(), release: () => {} }),
+    jumpToAnchor: async (turnId: string) => {
+      jumpCalls += 1;
+      if (turnId === targetTurn.id) {
+        loaded = true;
+        return true;
+      }
+      return false;
+    },
+    acquireDirectory: () => {
+      acquireDirectoryCalls += 1;
+      return { ready: Promise.resolve(), release: () => {} };
+    },
+    subscribe: () => () => {},
+    dispose: () => {},
+  };
+
+  const found = await resolveQuoteSource(view, {
+    snapshot: 'Anchored passage',
+    source: {
+      messageId: targetTurn.id,
+      passages: [{ itemIndex: 0, start: 0, end: 'Anchored passage'.length }],
+    },
+  });
+  expect(found).toMatchObject({ status: 'found', match: { messageId: targetTurn.id } });
+  expect(jumpCalls).toBe(1);
+  expect(acquireDirectoryCalls).toBe(0);
+
+  // When jumpToAnchor cannot locate the turn, fall back to acquireDirectory.
+  const missing = await resolveQuoteSource(view, {
+    snapshot: 'Missing passage',
+    source: {
+      messageId: 'missing-id',
+      passages: [{ itemIndex: 0, start: 0, end: 7 }],
+    },
+  });
+  expect(missing).toEqual({ status: 'not-found' });
+  expect(jumpCalls).toBe(2);
+  expect(acquireDirectoryCalls).toBe(1);
+});

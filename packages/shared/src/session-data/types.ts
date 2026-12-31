@@ -132,6 +132,50 @@ export type SessionDataChange =
 
 export type SessionDataChangeListener = (change: SessionDataChange) => void;
 
+/** Completed proposed plan locator carried in a server-indexed facts snapshot. */
+export type SessionFactsProposedPlan = {
+  readonly key: string;
+  readonly entryId: string;
+  readonly turnId: string;
+};
+
+/** Reference to a turn holding completed scheduling tool calls. */
+export type SessionFactsScheduledTaskRef = {
+  readonly turnId?: string;
+  readonly timestamp?: string;
+  readonly startedAt?: number;
+  readonly endedAt?: number;
+  readonly items: readonly MessageContent[];
+};
+
+/**
+ * Bounded, server-indexed session facts snapshot consumed by
+ * `useSessionTurnFacts` without scanning every directory page or turn body.
+ */
+export type SessionTurnFactsSnapshot = {
+  readonly latestGoal?: SessionGoalMessage | null;
+  readonly latestProposedPlan?: SessionFactsProposedPlan | null;
+  readonly pendingPermissionIds?: readonly string[];
+  readonly scheduledTaskRefs?: readonly SessionFactsScheduledTaskRef[];
+  readonly editedFileCount?: number;
+  readonly latestModelInfo?: {
+    readonly modelId?: string;
+    readonly name?: string;
+  } | null;
+};
+
+/** One bounded UTF-8 byte-range slice of a versioned turn field. */
+export type SessionFieldRangeRead = {
+  readonly turnId: string;
+  readonly field: string;
+  readonly version: string;
+  /** Actual byte offset where `content` starts. */
+  readonly startOffset: number;
+  readonly content: string;
+  /** Next unread byte offset, or `null` at end of field. */
+  readonly nextOffset: number | null;
+};
+
 /** One bounded directory window from a backend with pagination. */
 export type SessionHistoryDirectoryPage = {
   /** Optional owner-scoped checkpoint, negotiated separately from paging. */
@@ -241,6 +285,24 @@ export interface SessionHistoryReader {
   ): Promise<SessionHistoryChanges>;
   /** Bounded commit observation; it owns no database transaction while waiting. */
   waitForChanges?(checkpoint: string, signal: AbortSignal): Promise<void>;
+  /**
+   * Optional per-request ceiling for directory page sizes (e.g. `128` for
+   * canonical bounded Next views). Callers such as `acquireDirectory` clamp
+   * requested limits to this value when set.
+   */
+  readonly maxDirectoryPageLimit?: number;
+  /** Optional bounded server-indexed facts snapshot, avoiding full-history scans. */
+  readSessionFacts?(): Promise<SessionTurnFactsSnapshot | null>;
+  /** Optional O(1) directory page seek centered around/anchored on `turnId`. */
+  readAnchorPage?(turnId: string, limit: number): Promise<SessionHistoryDirectoryPage | null>;
+  /** Optional version-pinned bounded byte-range read for a long turn field. */
+  readFieldRange?(input: {
+    readonly turnId: string;
+    readonly field: string;
+    readonly offset: number;
+    readonly maxBytes: number;
+    readonly version?: string;
+  }): Promise<SessionFieldRangeRead | null>;
   /** Latest bounded directory page for windowed-history backends. */
   readLatestDirectoryPage?(limit: number): Promise<SessionHistoryDirectoryPage>;
   /** Latest two rows plus the requested new tail body when available, in one read. */

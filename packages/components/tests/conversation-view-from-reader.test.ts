@@ -2571,3 +2571,209 @@ it('defers the initial structure notification until eager tail hydration finishe
     doc.free();
   }
 });
+
+it('evicts unleased offscreen turns to stay within maxHydratedBytes while preserving leased ranges', async () => {
+  const history = buildFixtureHistory(6);
+  // Make each turn body large (~4 KiB) with multi-byte UTF-8 characters.
+  for (let i = 0; i < history.length; i += 1) {
+    history[i]!.items = [{ type: 'text', text: '你'.repeat(1_200) + `-${i}` }];
+  }
+  const doc = buildSessionDoc(history);
+  const data = createLoroSessionData({ doc, sessionId: FIXTURE_SESSION_ID });
+  const idle = createManualIdle();
+  const view = createConversationViewFromReader(data.history, {
+    sessionId: FIXTURE_SESSION_ID,
+    maxHydrated: 100, // count budget intentionally high so byte budget drives eviction
+    maxHydratedBytes: 9_000, // holds ~2 turns (~3.6 KiB each)
+    tailKeep: 0,
+    scheduleIdle: idle.scheduleIdle,
+    yieldToEventLoop: () => Promise.resolve(),
+  });
+  try {
+    await flushReaderChanges();
+    idle.runAll();
+    await view.ready;
+
+    // Lease turns 0..2 and keep them pinned.
+    const pinned = view.acquireRange(0, 2);
+    await pinned.ready;
+    expect(view.isHydrated(0)).toBe(true);
+    expect(view.isHydrated(1)).toBe(true);
+
+    // Hydrate turns 2..5 and immediately release them. Pinned turns 0..1 stay
+    // hydrated while unleased turns are evicted to respect maxHydratedBytes.
+    const unpinned = view.acquireRange(2, 5);
+    await unpinned.ready;
+    expect(view.isHydrated(0)).toBe(true);
+    expect(view.isHydrated(1)).toBe(true);
+    expect(view.isHydrated(2)).toBe(true);
+    expect(view.isHydrated(3)).toBe(true);
+    expect(view.isHydrated(4)).toBe(true);
+
+    unpinned.release();
+    // Pinned range survives; unpinned older turns are evicted first.
+    expect(view.isHydrated(0)).toBe(true);
+    expect(view.isHydrated(1)).toBe(true);
+    expect(view.isHydrated(2)).toBe(false);
+    expect(view.isHydrated(3)).toBe(false);
+    expect(view.isHydrated(4)).toBe(false);
+
+    // Once released, the remaining hydrated turns are evicted down to the byte budget.
+    pinned.release();
+    expect(view.isHydrated(0)).toBe(true);
+    expect(view.isHydrated(1)).toBe(true);
+
+    const newer = view.acquireRange(4, 6);
+    await newer.ready;
+    newer.release();
+    expect(view.isHydrated(0)).toBe(false);
+    expect(view.isHydrated(1)).toBe(false);
+    expect(view.isHydrated(4)).toBe(true);
+    expect(view.isHydrated(5)).toBe(true);
+  } finally {
+    view.dispose();
+    data.dispose();
+    doc.free();
+  }
+});
+
+it('clamps directory page requests to reader.maxDirectoryPageLimit and seeks with jumpToAnchor', async () => {
+  const turns = buildFixtureHistory(160);
+  const olderLimits: number[] = [];
+  const latestLimits: number[] = [];
+  const anchorCalls: Array<{ turnId: string; limit: number }> = [];
+  const makeRow = (entry: SessionHistory): SessionDirectoryRow => ({
+    state: 'ready',
+    turnId: entry.id,
+    scalars: {
+      id: entry.id,
+      role: entry.role,
+      timestamp: entry.timestamp,
+    },
+  });
+  const sliceOlderPage = (cursor: string, limit: number) => {
+    const endId = cursor.slice(3);
+    const endIndex = turns.findIndex((entry) => entry.id === endId);
+    const startIndex = Math.max(0, endIndex - limit);
+    const rows = turns.slice(startIndex, endIndex).map(makeRow);
+    return {
+      rows,
+      hasMoreOlder: startIndex > 0,
+      cursor: startIndex > 0 ? `id:${rows[0]!.turnId}` : null,
+    };
+  };
+
+  const reader: SessionHistoryReader = {
+    maxDirectoryPageLimit: 128,
+    count: async () => turns.length,
+    readAt: async () => {
+      throw new Error('unexpected readAt');
+    },
+    readTurn: async (id) => {
+      const found = turns.find((entry) => entry.id === id);
+      return found ? { state: 'ready', turn: found as SessionTurn } : { state: 'missing' };
+    },
+    readRange: async () => {
+      throw new Error('unexpected readRange');
+    },
+    readDirectory: async () => {
+      throw new Error('unexpected readDirectory');
+    },
+    readAll: async () => turns,
+    readTurnOutput: async () => [],
+    readLatestDirectoryPage: async (limit) => {
+      latestLimits.push(limit);
+      const bounded = Math.min(limit, 128);
+      const slice = turns.slice(-bounded);
+      return {
+        rows: slice.map(makeRow),
+        hasMoreOlder: turns.length > slice.length,
+        cursor: turns.length > slice.length ? `id:${slice[0]!.id}` : null,
+      };
+    },
+    readOlderDirectoryPage: async (cursor, limit) => {
+      olderLimits.push(limit);
+      return sliceOlderPage(cursor, limit);
+    },
+    readAnchorPage: async (turnId, limit) => {
+      anchorCalls.push({ turnId, limit });
+      const idx = turns.findIndex((entry) => entry.id === turnId);
+      if (idx < 0) return null;
+      const half = Math.floor(limit / 2);
+      const start = Math.max(0, idx - half);
+      const end = Math.min(turns.length, start + limit);
+      const rows = turns.slice(start, end).map(makeRow);
+      return {
+        rows,
+        hasMoreOlder: start > 0,
+        cursor: start > 0 ? `id:${rows[0]!.turnId}` : null,
+      };
+    },
+    observe: () => {
+      const initialSlice = turns.slice(-20);
+      const initialPage = {
+        rows: initialSlice.map(makeRow),
+        hasMoreOlder: true,
+        cursor: `id:${initialSlice[0]!.id}`,
+      };
+      return {
+        initial: Promise.resolve(initialPage.rows),
+        initialPage: Promise.resolve(initialPage),
+        unsubscribe: () => {},
+      };
+    },
+  };
+
+  const idle1 = createManualIdle();
+  const view = createConversationViewFromReader(reader, {
+    sessionId: FIXTURE_SESSION_ID,
+    tailKeep: 0,
+    maxHydrated: 4,
+    scheduleIdle: idle1.scheduleIdle,
+    yieldToEventLoop: () => Promise.resolve(),
+  });
+  try {
+    await flushReaderChanges();
+    idle1.runAll();
+    await view.ready;
+    expect(view.turnCount).toBe(20);
+    expect(view.indexOf('u-2')).toBe(-1);
+
+    // 1. jumpToAnchor seeks directly to an older turn in 1 call without paging.
+    expect(await view.jumpToAnchor?.('non-existent-turn')).toBe(false);
+    expect(view.turnCount).toBe(20);
+    expect(await view.jumpToAnchor?.('u-2')).toBe(true);
+    expect(view.indexOf('u-2')).toBeGreaterThanOrEqual(0);
+    expect(olderLimits).toEqual([]);
+    expect(anchorCalls).toEqual([
+      { turnId: 'non-existent-turn', limit: 40 },
+      { turnId: 'u-2', limit: 40 },
+    ]);
+
+    // 2. acquireDirectory clamps page sizes to maxDirectoryPageLimit (128).
+    const idle2 = createManualIdle();
+    const view2 = createConversationViewFromReader(reader, {
+      sessionId: FIXTURE_SESSION_ID,
+      tailKeep: 0,
+      maxHydrated: 4,
+      scheduleIdle: idle2.scheduleIdle,
+      yieldToEventLoop: () => Promise.resolve(),
+    });
+    try {
+      await flushReaderChanges();
+      idle2.runAll();
+      await view2.ready;
+      const lease = view2.acquireDirectory!();
+      await lease.ready;
+      lease.release();
+      expect(olderLimits.length).toBeGreaterThan(0);
+      expect(Math.max(...olderLimits)).toBeLessThanOrEqual(128);
+      expect(latestLimits.every((limit) => limit <= 128)).toBe(true);
+      expect(view2.turnCount).toBe(turns.length);
+    } finally {
+      view2.dispose();
+    }
+  } finally {
+    view.dispose();
+  }
+});

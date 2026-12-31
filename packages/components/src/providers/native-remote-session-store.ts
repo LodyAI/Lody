@@ -9,7 +9,6 @@ import {
   createRemoteControlState,
   createRemoteHistoryCommands,
   createRemoteLoroHistoryReader,
-  createRoostDirectoryRow,
   shareObservation,
   type RemoteSessionDocPort,
   type SessionData,
@@ -522,30 +521,11 @@ export async function createNativeRemoteSessionStore(options: {
 
     reader = {
       count: () => roost.count(),
-      readAt: async (position) => {
-        const all = await roost.readSnapshot();
-        const entry = all[position];
-        return entry ? { state: 'ready', turn: entry as SessionTurn } : { state: 'missing' };
-      },
+      readAt: unsupported('readAt'),
       readTurn: async (turnId) => (await roost.readTurns([turnId]))[0] ?? { state: 'missing' },
       readTurns: (turnIds) => roost.readTurns(turnIds),
-      readRange: async (from, to) => {
-        const all = await roost.readSnapshot();
-        const lo = Math.max(0, Math.min(from, all.length));
-        const hi = Math.max(lo, Math.min(to, all.length));
-        return all.slice(lo, hi).map((turn) => ({
-          state: 'ready' as const,
-          turn: turn as SessionTurn,
-        }));
-      },
-      readDirectory: async (from, to) => {
-        const all = await roost.readSnapshot();
-        const lo = Math.max(0, Math.min(from, all.length));
-        const hi = Math.max(lo, Math.min(to, all.length));
-        return all
-          .slice(lo, hi)
-          .map((entry, offset) => createRoostDirectoryRow(lo + offset, entry));
-      },
+      readRange: unsupported('readRange'),
+      readDirectory: unsupported('readDirectory'),
       readMetadata: () => roost.readMetadata(),
       readLatestDirectoryPage: (limit) => roost.readPage({ direction: 'latest', limit }),
       readAppend: async (appendTurnId) => {
