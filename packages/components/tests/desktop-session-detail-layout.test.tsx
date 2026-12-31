@@ -192,19 +192,34 @@ describe('DesktopSessionDetailLayout', () => {
     expect(openWrapper?.className).toBe(restoredClass);
   });
 
-  it('resizes an open sidebar that mounted collapsed from persisted 0% state', () => {
-    sidebarPanelMock.getSize.mockReturnValue(0);
-    sidebarPanelMock.isCollapsed.mockReturnValue(true);
-
-    renderLayout({
-      defaultSizes: { main: 64, sidebar: 36 },
+  it('overlays the Bot task panel once and restores the same chat when the card widens', () => {
+    const content = {
+      chatSurfaces: <textarea defaultValue="Draft" />,
+      secondaryPanel: <button>Tasks</button>,
       sidebarOpen: true,
-    });
+    };
+    const mounted = renderLayout(content);
+    const draft = mounted.querySelector('textarea')!;
+    draft.value = 'Unsent';
+    const split = mounted.querySelector('[data-panel-id="sidebar"]')!;
+    expect(split.contains(mounted.querySelector('button'))).toBe(true);
 
-    expect(sidebarPanelMock.resize).toHaveBeenCalledWith(36);
+    renderLayout({ ...content, overlaySidebar: true });
+    expect(draft.closest('[inert]')).not.toBeNull();
+    expect(mounted.querySelectorAll('button')).toHaveLength(1);
+    expect(split.contains(mounted.querySelector('button'))).toBe(false);
+    expect(mounted.querySelector('button')?.closest('[inert]')).toBeNull();
+
+    renderLayout(content);
+    expect(mounted.querySelector('textarea')).toBe(draft);
+    expect(draft.value).toBe('Unsent');
+    expect(draft.closest('[inert]')).toBeNull();
+    expect(mounted.querySelectorAll('button')).toHaveLength(1);
+    expect(split.contains(mounted.querySelector('button'))).toBe(true);
   });
 
   it('opens at its default width when the last page left the panel collapsed', () => {
+    sidebarPanelMock.isCollapsed.mockReturnValue(true);
     let size = 0;
     sidebarPanelMock.getSize.mockImplementation(() => size);
     sidebarPanelMock.resize.mockImplementation((next: number) => {

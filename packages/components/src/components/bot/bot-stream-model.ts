@@ -5,6 +5,7 @@ import {
   parseBotTriggerWakePrompt,
   parseBotWatchdogWakePrompt,
   type MessageContent,
+  type SessionHistory,
   type SessionHistoryParsed,
 } from '@lody/shared';
 import type { ReactNode } from 'react';
@@ -12,6 +13,8 @@ import type {
   OperationProgressGroup,
   OperationProgressGroupKind,
 } from '@/components/ai-gui/created-session-list';
+import { parseHistoryItemsForRender } from '@/components/ai-gui/build-chat-stream-items';
+import { formatBotTaskPreviewText } from './bot-task-board-model';
 import { shouldRenderSystemRowItem } from '@/components/ai-gui/message-content-guards';
 import { hasVisibleOperationContent } from '@/components/ai-gui/operation-completion-visibility';
 import type {
@@ -47,6 +50,43 @@ export const isHiddenBotUserTurn = (
   if (!isHumanOrLegacyMessageAuthor(message.author)) return true;
   return isHiddenBotWakePrompt(getTextContentFromMessageItems(message.items));
 };
+
+// The task formatter deliberately omits fenced code. Keep a code-only message
+// visible in the chat list instead of mislabeling it as an attachment.
+function chatPreviewText(raw: string) {
+  return formatBotTaskPreviewText(raw) || raw.trim().replace(/\s+/g, ' ').slice(0, 220);
+}
+
+/** Match the visible chat bubbles, never the raw assistant trace or a background wake. */
+export function latestBotMessagePreview(
+  turns: readonly Pick<
+    SessionHistory | SessionHistoryParsed,
+    'role' | 'author' | 'timestamp' | 'items'
+  >[]
+) {
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const turn = turns[i]!;
+    if (turn.role === 'system') continue;
+    const items = parseHistoryItemsForRender(turn.items);
+    if (turn.role === 'user') {
+      if (isHiddenBotUserTurn({ role: turn.role, author: turn.author, items })) continue;
+      const raw = getTextContentFromMessageItems(items);
+      if (parseBotTriggerWakePrompt(raw)) continue;
+      const body = chatPreviewText(raw);
+      if (body || items.some((item) => item.type === 'image' || item.type === 'file')) {
+        return { body, timestamp: turn.timestamp };
+      }
+      continue;
+    }
+    for (let j = items.length - 1; j >= 0; j--) {
+      const item = items[j]!;
+      if (item.type !== 'bot_message' || (!hasBotBubbleBody(item) && !item.card)) continue;
+      const body = chatPreviewText(item.body) || formatBotTaskPreviewText(item.card?.title);
+      return { body, timestamp: item.createdAt ?? turn.timestamp };
+    }
+  }
+  return null;
+}
 
 /** Pure `operation_progress` rows for Bot conversations (excludes completion receipts). */
 export function getBotOperationProgressGroup(

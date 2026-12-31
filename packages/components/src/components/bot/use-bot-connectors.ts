@@ -17,10 +17,36 @@ import {
   type SessionId,
   type WorkspaceId,
 } from '@lody/shared';
+import { useAtomValue } from 'jotai';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { sendLocalSessionControl } from '@/lib/electron-ipc-client';
+import { activeWorkspaceRuntimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
 import { toast } from '@/lib/toast';
+
+/**
+ * Dispatches a Bot trigger/connector control action to the Bot's host machine via the
+ * workspace runtime's plane-aware RPC bridge. Fails closed when no runtime is mounted so
+ * remote Bot requests can never fall back to local Electron IPC.
+ */
+export async function sendBotTriggerControl(args: {
+  readonly runtime: Pick<WorkspaceRuntime, 'requestMachineBotTriggers'> | null | undefined;
+  readonly machineId: MachineId;
+  readonly sessionId: SessionId;
+  readonly action: BotTriggerAction;
+}): Promise<SessionBotTriggersResponse> {
+  if (!args.runtime) {
+    return {
+      type: 'session/bot-triggers_response',
+      sessionId: args.sessionId,
+      ok: false,
+      error: 'Workspace runtime unavailable',
+    };
+  }
+  return await args.runtime.requestMachineBotTriggers(args.machineId, {
+    sessionId: args.sessionId,
+    action: args.action,
+  });
+}
 
 export interface BotConnectorDaemonState {
   readonly connectorsStatus: BotConnectorStatusSummary | null;
@@ -119,6 +145,7 @@ export function useBotConnectorDaemonState({
   active = true,
 }: UseBotConnectorDaemonStateOptions): UseBotConnectorDaemonStateResult {
   const { t } = useTranslation();
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const [state, setState] = useState<BotConnectorDaemonState>(EMPTY_BOT_CONNECTOR_DAEMON_STATE);
   const [initialLoading, setInitialLoading] = useState<boolean>(
     () => Boolean(active && workspaceId && machineId)
@@ -133,25 +160,20 @@ export function useBotConnectorDaemonState({
     if (!workspaceId || !machineId) return;
     const epoch = scopeEpochRef.current;
     try {
-      const res = await sendLocalSessionControl({
-        type: 'session/bot-triggers',
+      const reply = await sendBotTriggerControl({
+        runtime,
         machineId,
-        workspaceId: workspaceId as WorkspaceId,
         sessionId: coordinatorSessionId,
         action: { kind: 'status' },
       });
       if (scopeEpochRef.current !== epoch) return;
-      if (!res.ok || !Array.isArray(res.responses)) return;
-      const reply = res.responses.find(
-        (item): item is SessionBotTriggersResponse => item.type === 'session/bot-triggers_response'
-      );
-      if (reply?.ok) {
+      if (reply.ok) {
         applyReply(reply, false);
       }
     } catch {
       // Ignore transient daemon status poll failures.
     }
-  }, [applyReply, coordinatorSessionId, machineId, workspaceId]);
+  }, [applyReply, coordinatorSessionId, machineId, runtime, workspaceId]);
 
   const dispatchAction = useCallback(
     async (action: BotTriggerAction): Promise<SessionBotTriggersResponse | null> => {
@@ -165,25 +187,14 @@ export function useBotConnectorDaemonState({
           ? t('bot.triggers.channel.pairingFailed', 'Pairing failed')
           : t('bot.triggers.saveError', 'Failed to save connector');
       try {
-        const res = await sendLocalSessionControl({
-          type: 'session/bot-triggers',
+        const reply = await sendBotTriggerControl({
+          runtime,
           machineId,
-          workspaceId: workspaceId as WorkspaceId,
           sessionId: coordinatorSessionId,
           action,
         });
-        if (!res.ok) {
-          toast.error(errorTitle, { description: res.error });
-          return null;
-        }
-        const reply = Array.isArray(res.responses)
-          ? res.responses.find(
-              (item): item is SessionBotTriggersResponse =>
-                item.type === 'session/bot-triggers_response'
-            )
-          : undefined;
-        if (!reply?.ok) {
-          toast.error(errorTitle, { description: reply?.error });
+        if (!reply.ok) {
+          toast.error(errorTitle, { description: reply.error });
           return null;
         }
         if (scopeEpochRef.current === epoch) {
@@ -197,7 +208,7 @@ export function useBotConnectorDaemonState({
         return null;
       }
     },
-    [applyReply, coordinatorSessionId, machineId, t, workspaceId]
+    [applyReply, coordinatorSessionId, machineId, runtime, t, workspaceId]
   );
 
   // Reset daemon snapshot atomically whenever the target bot/machine/workspace changes.

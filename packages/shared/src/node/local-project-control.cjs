@@ -361,6 +361,7 @@ function isLocalProjectControlRequest(value) {
   if (value.type === 'local-project/add') {
     return (
       typeof value.rootPath === 'string' &&
+      isOptionalString(value.name) &&
       (typeof value.workspace === 'undefined' || typeof value.workspace === 'string') &&
       isOptionalBoolean(value.allWorkspaces)
     );
@@ -390,6 +391,14 @@ function isLocalProjectControlRequest(value) {
 
   if (value.type === 'local-project/delete') {
     return typeof value.workspaceId === 'string' && typeof value.localProjectId === 'string';
+  }
+
+  if (value.type === 'local-project/rename') {
+    return (
+      typeof value.workspaceId === 'string' &&
+      typeof value.localProjectId === 'string' &&
+      typeof value.name === 'string'
+    );
   }
 
   if (value.type === 'local-project/removal-preflight') {
@@ -602,7 +611,7 @@ function isLocalProjectControlResponse(value) {
     return isObjectRecord(value.result) && typeof value.result.path === 'string';
   }
 
-  if (value.type === 'local-project/delete') {
+  if (value.type === 'local-project/delete' || value.type === 'local-project/rename') {
     return (
       isObjectRecord(value.result) &&
       typeof value.result.localProjectId === 'string' &&

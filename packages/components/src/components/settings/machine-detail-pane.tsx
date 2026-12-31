@@ -71,6 +71,7 @@ import { Tooltip } from '@lody/ui/tooltip';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { corner, radius, space } from '@lody/ui/tokens/scales.stylex';
 import { useIsMobile } from '@/hooks/use-mobile';
+import { duplicateMachineIdsAtom } from '@/atoms/presence';
 import { useMachineOnlineStatus, useRealOnlineMachineIds } from '@/hooks/use-machine-online-status';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import { useMachineActionState } from '@/hooks/use-machine-action-state';
@@ -669,6 +670,7 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
     contentMode.descriptor.contentMode !== 'e2ee';
   const isMobile = useIsMobile();
   const inSettingsPane = useInSettingsPane();
+  const hasDuplicate = useAtomValue(duplicateMachineIdsAtom).has(machine.id);
   const monitoredOnline = useMachineOnlineStatus(machine.id) === 'online';
   // The accordion list already owns the workspace-wide presence snapshot. Reuse
   // it so collapsing and expanding a row cannot briefly change the status dot.
@@ -1702,6 +1704,14 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
               ) : !isMobile ? (
                 <div {...stylex.props(styles.metaRow)}>{metaBadges}</div>
               ) : null}
+              {hasDuplicate && (
+                <div role="status" {...stylex.props(surface.formBlock, styles.update)}>
+                  {t(
+                    'settings.machines.duplicateId',
+                    'Two computers are running Lody as this machine and may run the same tasks. Quit Lody on one of them.'
+                  )}
+                </div>
+              )}
               {daemonUpdateStatus && (
                 <div role="status" {...stylex.props(surface.formBlock, styles.update)}>
                   {t(`settings.agent.machineLifecycle.phase.${daemonUpdateStatus.phase}`, {

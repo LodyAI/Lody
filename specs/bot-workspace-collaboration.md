@@ -23,7 +23,7 @@ Each member has exactly one personal Primary Bot per workspace and may create mu
 
 - **Personal Primary Bot**. A member asks via `@` in their own conversation. The owner sees the requester and the request and can accept or decline. In this POC each approval covers one request. The Bot cannot retrieve data or act for the owner before consent. The answer or rejection returns to the original conversation. The requester cannot enter the owner's private chat.
 - **Private Team Bot**. Only the owner can see or use it. Other members cannot discover it through listings, search, mention suggestions or tools, or invoke it by link or ID.
-- **Shared Team Bot**. Members can open and continue their own conversations without individual owner approvals for ordinary chat. Sharing does not automatically grant access to other people's transcripts, settings management or additional resources. Returning to private blocks new work from others even through old entry points.
+- **Shared Team Bot**. Members share a single conversation thread with the Bot without individual owner approvals for ordinary chat. Sharing does not grant settings management, conversation resets, or additional machine/resource permissions. Returning to private blocks new work from others even through old entry points.
 
 ## How one Bot works
 

@@ -12,6 +12,7 @@ import {
   CodeCollabSessionFileProvider,
   type CodeCollabSessionFileProviderRuntime,
 } from '../src/lib/code-collab-session-file-provider';
+import { useFileWorkspaceTree } from '../src/hooks/use-code-session';
 import { manifestEntryToDiff } from '../src/lib/diff-blob-client';
 import { useSessionAllChangesDiffData } from '../src/components/sessions/use-session-all-changes-diff-data';
 import { PagedFileViewer } from '../src/components/sessions/paged-file-viewer';
@@ -751,6 +752,99 @@ describe('useSessionConversationDiffData', () => {
     } finally {
       globalThis.ResizeObserver = prevResizeObserver;
     }
+  });
+
+  it('hydrates cached turn diffs synchronously on Frame 0 and skips the 1,200ms delay for >16 files with v3 batching', async () => {
+    vi.useFakeTimers();
+    const manyPaths = Array.from(
+      { length: 18 },
+      (_, i) => `src/file-${String(i).padStart(2, '0')}.ts`
+    );
+    const getDiffCalls: string[] = [];
+    const prefetchedBatches: Array<readonly string[]> = [];
+    const provider = {
+      ...createDiffProvider(async (path) => {
+        getDiffCalls.push(path);
+        return {
+          status: 'ready',
+          path,
+          oldSnapshot: { kind: 'text', text: `old:${path}` },
+          newSnapshot: { kind: 'text', text: `new:${path}` },
+        };
+      }),
+      prefetchViewportDiffs: async (paths: readonly string[]) => {
+        prefetchedBatches.push(paths);
+      },
+    } as SessionFileProvider;
+
+    let latest: ReturnType<typeof useSessionConversationDiffData> | undefined;
+    render(
+      <DiffDataHarness
+        mode="conversation"
+        filePaths={manyPaths}
+        loadFilePaths={manyPaths}
+        priorityFilePath={manyPaths[0]}
+        fileProvider={provider}
+        onUpdate={(next) => {
+          latest = next;
+        }}
+      />
+    );
+    // Advance only microtasks (0ms wall time): non-priority files must NOT wait 1,200ms!
+    await flushMicrotasks(12);
+    expect(prefetchedBatches.length).toBeGreaterThan(0);
+    expect(getDiffCalls.length).toBeGreaterThanOrEqual(4);
+    expect(latest?.resolvedByPath[manyPaths[1]]?.status).toBe('ready');
+
+    // Unmount and remount on the same cached turn: Frame 0 hits resolvedDiffCache synchronously.
+    act(() => root!.unmount());
+    root = null;
+    container?.remove();
+    container = null;
+
+    let firstFrame: { hasFile0: boolean; hasFile1: boolean } | null = null;
+    const cachedSubset = manyPaths.slice(0, 2);
+    const stalledProvider = createDiffProvider(() => new Promise(() => {}));
+    function SyncCacheProbe() {
+      const result = useSessionConversationDiffData({
+        sessionId: 'session-1' as SessionId,
+        turnId: 'turn-1',
+        mode: 'conversation',
+        filePaths: cachedSubset,
+        loadFilePaths: cachedSubset,
+        fileProvider: stalledProvider,
+      });
+      if (!firstFrame) {
+        firstFrame = {
+          hasFile0: result.resolvedByPath[manyPaths[0]]?.status === 'ready',
+          hasFile1: result.resolvedByPath[manyPaths[1]]?.status === 'ready',
+        };
+      }
+      return null;
+    }
+    render(<SyncCacheProbe />);
+    expect(firstFrame).toEqual({ hasFile0: true, hasFile1: true });
+  });
+
+  it('hydrates useFileWorkspaceTree synchronously from CodeCollabSessionFileProvider.getCachedFiles on Frame 0', () => {
+    const provider = new CodeCollabSessionFileProvider({
+      files: [
+        { path: 'src/index.ts', kind: 'text', sourceState: 'live-readonly' },
+        { path: 'README.md', kind: 'text', sourceState: 'live-readonly' },
+      ],
+    });
+    expect(provider.getCachedFiles()).toHaveLength(2);
+
+    let firstFrame: { ready: boolean; rootCount: number } | null = null;
+    function TreeProbe() {
+      const tree = useFileWorkspaceTree(provider);
+      if (!firstFrame) {
+        firstFrame = { ready: tree.ready, rootCount: tree.state.length };
+      }
+      return null;
+    }
+    render(<TreeProbe />);
+    expect(firstFrame).toEqual({ ready: true, rootCount: 2 });
   });
 });
 

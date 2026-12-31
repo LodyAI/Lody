@@ -128,6 +128,29 @@ describe('Later countdown and presets', () => {
 });
 
 describe('logical parent, quiet unread, and watermark planning', () => {
+  it('suppresses attached rows even when the parent is outside the layout and preserves standalone unread', () => {
+    const child = {
+      id: 'child',
+      openedBySessionId: 'parent',
+      lastMessageAt: NOW,
+      unreadMessageAt: NOW,
+    } as SessionMeta;
+    const detached = { ...child, id: 'detached' as SessionId, parentConversationId: null };
+    const sessions = statusViewSessionsFromMetas([child, detached]);
+    const layout = buildStatusViewLayout({
+      sessions,
+      sections: [],
+      sectionsLoaded: true,
+      canManageSections: true,
+      nowMs: NOW,
+    });
+    expect(layout.focus.find((row) => row.id === child.id)).toMatchObject({
+      unread: false,
+      activityAt: NOW,
+    });
+    expect(layout.focus.find((row) => row.id === detached.id)).toMatchObject({ unread: true });
+  });
+
   it('routes quiet unreadMessageAt through buildStatusViewLayout without losing activity or snooze wake', () => {
     const metas: SessionMeta[] = [
       {

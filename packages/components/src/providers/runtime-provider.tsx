@@ -68,6 +68,7 @@ import {
 import {
   clearLodyPresenceStatesAtom,
   setLodyPresenceNowMsAtom,
+  setDuplicateMachineIdsAtom,
   setLodyPresenceStatesAtom,
   setLodyPresenceSyncStateAtom,
 } from '@/atoms/presence';
@@ -286,6 +287,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   const clearDocMetaCache = useSetAtom(clearDocMetaCacheAtom);
   const clearPresenceStates = useSetAtom(clearLodyPresenceStatesAtom);
   const setPresenceStates = useSetAtom(setLodyPresenceStatesAtom);
+  const setDuplicateMachineIds = useSetAtom(setDuplicateMachineIdsAtom);
   const setPresenceNowMs = useSetAtom(setLodyPresenceNowMsAtom);
   const setPresenceSyncState = useSetAtom(setLodyPresenceSyncStateAtom);
   const visibleMachineIndex = useVisibleMachineMetas({
@@ -1662,6 +1664,12 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
             }
             setPresenceStates(states);
           },
+          onDuplicateMachineIds: (machineIds) => {
+            if (disposed || retired) {
+              return;
+            }
+            setDuplicateMachineIds(machineIds);
+          },
           onPresenceSyncStateChange: (state) => {
             if (disposed || retired) {
               return;
@@ -1774,6 +1782,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     setRuntimeInitFailure,
     startup,
     setPresenceStates,
+    setDuplicateMachineIds,
     setPresenceSyncState,
     store,
     telemetryEnabled,

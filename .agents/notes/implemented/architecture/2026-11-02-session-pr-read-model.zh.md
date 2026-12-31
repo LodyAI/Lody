@@ -18,7 +18,7 @@ Translation: current
 
 ## 决定
 
-1. **唯一来源**：PR 状态、CI、合并状态、就绪度的摘要只来自会话元数据。客户端从 GitHub 拉取的数据只用于 PR 标签页和 CI run 列表，既不覆盖摘要，也不参与操作可用性判断。
+1. **唯一来源**：PR 状态、CI、合并状态、就绪度的摘要只来自会话元数据。客户端从 GitHub 拉取的数据只用于 PR 标签页和 CI run 列表，既不覆盖摘要，也不参与操作可用性判断。会列出未被任何活跃会话跟踪的 PR 的界面（PR 总览、对话中的 PR 标签）从 GitHub 读取这些 PR。
 2. **统一读取**：`packages/shared/src/session-pull-requests.ts` 中的 `resolveSessionPullRequestViews(meta)` 按关联顺序返回全部关联 PR。每个视图含 URL、仓库、编号、解析后的状态、`ci`、`merge`、`readiness`，以及 `current`（是否为所属仓库的最后一个 PR）。`selectPrimarySessionPullRequest(views, repository?)` 沿用原有规则：不给仓库时取旧字段 `reportedAt` 最新的一项，没有则取最后一项；给定仓库名时只看该仓库的 PR；为 `null` 时没有 PR。`resolveSessionPrimaryPullRequest(meta, activeRepository?)` 应用 Info Bar 的仓库规则。侧边栏、任务列表、首页、聊天落地页、归档、项目成员行以及 `getSessionGitHubState` 都使用这些函数。
 3. **多仓库一致**：多仓库项目会话的侧边栏行显示其旧版仓库（`project` 的仓库，否则 `repoFullName`）的 PR，即 Info Bar 未选择成员时显示的那个 PR。
 4. **订阅接口点**：显式关联记录（`prLink:*`）已使用此接口点：`resolveSessionPullRequests` 对所有读取方隐藏已取消关联的 URL，`resolveSessionPullRequestLinkList` 列出已关联与待确认的关联。仍只有协调器把关联记录变成关联列表成员。见[显式 PR 关联](../feature/2026-11-21-session-explicit-pr-links.zh.md)。

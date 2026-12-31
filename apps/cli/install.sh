@@ -81,6 +81,15 @@ Installs the Lody daemon for this user, signs in and starts it.
   fi
   case "$(uname -s)" in Darwin) os=darwin ;; Linux) os=linux ;; *) echo 'Use the PowerShell installer on Windows; this OS is unsupported.' >&2; exit 1 ;; esac
   case "$(uname -m)" in x86_64|amd64) arch=x64 ;; arm64|aarch64) arch=arm64 ;; *) echo 'Unsupported CPU architecture' >&2; exit 1 ;; esac
+  if [ "$os-$arch" = darwin-x64 ]; then
+    # A Rosetta shell reports x86_64 on Apple Silicon. Real Intel Macs may only uninstall.
+    if [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || true)" = 1 ]; then
+      arch=arm64
+    elif [ "$uninstall" != true ]; then
+      echo 'Lody no longer supports Intel Macs; it requires a Mac with Apple silicon. An existing installation is left unchanged.' >&2
+      exit 1
+    fi
+  fi
   platform=$os-$arch
   print_missing_lib_help() {
     missing_lib=$1

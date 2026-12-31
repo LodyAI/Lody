@@ -105,10 +105,13 @@ Register and list local project directories, or browse the workspace project cat
 | --- | --- |
 | `lody project add [path]` | Register a local project directory on this machine |
 | `lody project list` | List local projects via the local daemon, or query the cloud workspace catalog |
+| `lody project rename <project> <name>` | Change the name Lody shows for a project, by id, name, or path |
 | `lody project delete` | Remove registered local projects |
 
 ```bash
 lody project add .
+lody project add ./api --name "Billing API"
+lody project rename ./api "Payments API"
 lody project list
 lody project list --workspace my-team --kind local --machine build-box --json
 lody project list --workspace my-team --kind github --all-pages --json

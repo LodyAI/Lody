@@ -81,7 +81,7 @@ export function SubConversationsPanel(props: PanelProps) {
   return <SubConversationList {...props} sessions={allActiveSessions} />;
 }
 
-const order = ['unread', 'idle', 'working', 'settled'] as const;
+const order = ['idle', 'working', 'settled'] as const;
 type Group = (typeof order)[number];
 type Row = { session: SessionMeta; activity: EffectiveSessionActivitySummary };
 
@@ -107,7 +107,7 @@ export function SubConversationList({
     void tick;
     const now = getServerNow();
     const tabs = buildChildSessionsByParent(descendants);
-    const result: Record<Group, Row[]> = { unread: [], idle: [], working: [], settled: [] };
+    const result: Record<Group, Row[]> = { idle: [], working: [], settled: [] };
     for (const session of descendants) {
       if (session.parentSessionId) continue;
       const activity = getEffectiveSessionActivitySummary(session, tabs, live, now);
@@ -119,13 +119,7 @@ export function SubConversationList({
         },
         now
       );
-      const group = activity.isWorking
-        ? 'working'
-        : tier === 'settled'
-          ? 'settled'
-          : activity.hasUnreadMessages
-            ? 'unread'
-            : 'idle';
+      const group = activity.isWorking ? 'working' : tier === 'settled' ? 'settled' : 'idle';
       result[group].push({ session, activity });
     }
     for (const rows of Object.values(result)) {
@@ -139,7 +133,6 @@ export function SubConversationList({
   }, [descendants, live, tick]);
 
   const labels = {
-    unread: t('today.status.unread', 'Unread'),
     idle: t('sessions.status.idle', 'Idle'),
     working: t('sessions.working', 'Working'),
     settled: t('sidebar.status.settled', 'Settled'),

@@ -15,7 +15,7 @@ import {
 const selection = {
   enabled: '1',
   macPackaging: true,
-  architectures: ['arm64', 'x64'],
+  architectures: ['arm64'],
   addonDirectory: '/tmp/addons',
   provisioningProfile: '/tmp/profile'
 }
@@ -33,6 +33,7 @@ test('passkey packages target only associated cloud macOS apps and require every
     { macPackaging: false },
     { appId: 'ai.lody.desktop.other' },
     { architectures: ['universal'] },
+    { architectures: ['arm64', 'x64'] },
     { addonDirectory: undefined },
     { provisioningProfile: undefined }
   ]) {
@@ -42,7 +43,7 @@ test('passkey packages target only associated cloud macOS apps and require every
   assert.equal(plan.appId, 'ai.lody.desktop')
   assert.deepEqual(
     plan.addons.map(({ arch }) => arch),
-    ['arm64', 'x64']
+    ['arm64']
   )
   assert.equal(plan.resource.to, 'passkey_bridge.node')
   assert.equal(plan.resource.from, '/tmp/addons/${arch}/passkey_bridge.node')
@@ -50,7 +51,7 @@ test('passkey packages target only associated cloud macOS apps and require every
   const nightlyPlan = passkeyPackagingPlan({ ...selection, appId: 'ai.lody.desktop.nightly' })
   assert.equal(nightlyPlan.appId, 'ai.lody.desktop.nightly')
 })
-for (const arch of ['arm64', 'x64'])
+for (const arch of ['arm64'])
   test(
     `opted-in ${arch} packaging preserves main safety entitlements and keeps vault rights out of Helpers`,
     { skip: process.platform !== 'darwin' },
@@ -59,8 +60,8 @@ for (const arch of ['arm64', 'x64'])
       try {
         const header = Buffer.alloc(32)
         header.writeUInt32LE(0xfeedfacf, 0)
-        header.writeUInt32LE(arch === 'arm64' ? 0x100000c : 0x1000007, 4)
-        header.writeUInt32LE(arch === 'arm64' ? 0 : 3, 8)
+        header.writeUInt32LE(0x100000c, 4)
+        header.writeUInt32LE(0, 8)
         header.writeUInt32LE(8, 12)
         mkdirSync(path.join(directory, arch))
         writeFileSync(path.join(directory, arch, 'passkey_bridge.node'), header)
@@ -105,7 +106,7 @@ for (const arch of ['arm64', 'x64'])
             config: {},
             plan: {
               ...plan,
-              addons: [{ arch: arch === 'arm64' ? 'x64' : 'arm64', file: plan.addons[0].file }]
+              addons: [{ arch: 'x86_64', file: plan.addons[0].file }]
             },
             repoRoot,
             generatedDirectory: directory
@@ -124,11 +125,12 @@ test('build-passkey-addons resolves the pinned Electron version and local node-g
   const gypBin = resolveNodeGypBin()
   assert.equal(existsSync(gypBin), true, `Missing resolved node-gyp binary: ${gypBin}`)
 
-  const parsed = parseBuildArgs(['--out', '/tmp/passkey-out', '--arches', 'arm64,x64'])
+  const parsed = parseBuildArgs(['--out', '/tmp/passkey-out', '--arches', 'arm64'])
   assert.equal(parsed.outDir, path.resolve('/tmp/passkey-out'))
-  assert.deepEqual(parsed.arches, ['arm64', 'x64'])
+  assert.deepEqual(parsed.arches, ['arm64'])
 
   assert.throws(() => parseBuildArgs([]))
-  assert.throws(() => parseBuildArgs(['--out', '/tmp/passkey-out', '--arches', 'universal']))
+  for (const arches of ['universal', 'arm64,x64'])
+    assert.throws(() => parseBuildArgs(['--out', '/tmp/passkey-out', '--arches', arches]))
   assert.throws(() => parseBuildArgs(['--out', '/tmp/passkey-out', '--arches', 'arm64,arm64']))
 })

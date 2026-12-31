@@ -5,6 +5,7 @@ export function parseAntigravityCliQuota(value: unknown): RateLimitsSnapshot {
   const bucket = z.object({
     id: z.string().min(1).max(160),
     window: z.enum(['weekly', '5h']),
+    disabled: z.boolean().optional(),
     remaining_fraction: z.number().min(0).max(1),
     reset_time: z.iso.datetime({ offset: true }).optional(),
   });
@@ -29,12 +30,14 @@ export function parseAntigravityCliQuota(value: unknown): RateLimitsSnapshot {
     })
     .parse(value);
   const windows = result.command.data.groups.flatMap((group) =>
-    group.buckets.map((b) => ({
-      label: group.name,
-      usedPercent: (1 - b.remaining_fraction) * 100,
-      windowDurationSeconds: b.window === 'weekly' ? 604_800 : 18_000,
-      resetsAtEpochSeconds: b.reset_time ? Date.parse(b.reset_time) / 1000 : null,
-    }))
+    group.buckets
+      .filter((b) => !b.disabled)
+      .map((b) => ({
+        label: group.name,
+        usedPercent: (1 - b.remaining_fraction) * 100,
+        windowDurationSeconds: b.window === 'weekly' ? 604_800 : 18_000,
+        resetsAtEpochSeconds: b.reset_time ? Date.parse(b.reset_time) / 1000 : null,
+      }))
   );
   return {
     rateLimits: [{ limitId: 'antigravity', scope: { providerId: 'antigravity' }, windows }],

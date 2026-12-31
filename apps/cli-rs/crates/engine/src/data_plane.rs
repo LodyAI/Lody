@@ -2165,6 +2165,13 @@ impl DataPlaneSyncPort for LoroEngineHub {
         LoroEngineHub::republish_machine_agents(self, workspace_id)
     }
 
+    fn republish_machine_agents_scheduled(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<lody_ports::AgentRepublishStep> {
+        LoroEngineHub::republish_machine_agents_scheduled(self, workspace_id)
+    }
+
     fn delete_machine_flock_session_launch_config(
         &self,
         workspace_id: &WorkspaceId,

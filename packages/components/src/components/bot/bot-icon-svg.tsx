@@ -1,5 +1,26 @@
 import type { SVGProps } from 'react';
 
+/** The rail uses the same 24-unit stroke grid as its Lucide neighbors. */
+export function LodyBotOutlineIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <svg
+      width={24}
+      height={24}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.6}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      {...props}
+    >
+      <path d="M4.6 10C3 7.5 3 5.7 4.5 4.6a10.6 10.6 0 0 1 14.9 14.9C18.3 21 16.5 21 14 19.4" />
+      <path d="M4.5 4.6c3.7-2.5 17.4 11.2 14.9 14.9M8 10l-6 6m9.5-3.5-8 8M14 16l-6 6" />
+    </svg>
+  );
+}
+
 export function LodyBotIcon({ size = 16, ...props }: SVGProps<SVGSVGElement> & { size?: number }) {
   return (
     <svg

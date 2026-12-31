@@ -1,9 +1,12 @@
 // @vitest-environment jsdom
+import { QueryClientProvider } from '@tanstack/react-query';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Provider, createStore } from 'jotai';
 import type { GetNotificationPermissionStatusResult } from '@lody/shared/electron-ipc';
+
+import { createLodyQueryClient } from '../src/lib/query-client';
 
 import { GeneralSettingsComponent } from '../src/components/settings/general-setting';
 import {
@@ -562,5 +565,168 @@ describe('Preferences page', () => {
     store.set(developerModeEnabledAtom, true);
     await render(<EarlyAccessSection />, false, platform, store);
     expect(text()).not.toContain('Runtime');
+  });
+
+  it('paints cached Electron IPC toggles synchronously on remount and reconciles external changes', async () => {
+    vi.stubGlobal('__LODY_ELECTRON__', true);
+    vi.stubGlobal('__LODY_PLATFORM__', { os: 'darwin' });
+    const ipcCalls: string[] = [];
+    let autoLaunchEnabled = false;
+    let cliAutoStartEnabled = true;
+    let preventSleepEnabled = true;
+    let pendingAutoLaunch: PromiseWithResolvers<{
+      supported: boolean;
+      enabled: boolean;
+      hideWindowOnAutoLaunch: boolean;
+    }> | null = null;
+    let pendingCliAutoStart: PromiseWithResolvers<{ enabled: boolean }> | null = null;
+    let pendingPreventSleep: PromiseWithResolvers<{ enabled: boolean }> | null = null;
+
+    setElectronIpcBridgeOverride({
+      async invoke(channel, ...args) {
+        ipcCalls.push(channel);
+        if (channel === 'notifications.getPermissionStatus') {
+          return { supported: true, source: 'system', permission: 'granted', appName: 'Lody' };
+        }
+        if (channel === 'app.getAutoLaunchStatus') {
+          if (pendingAutoLaunch) return pendingAutoLaunch.promise;
+          return {
+            supported: true,
+            enabled: autoLaunchEnabled,
+            hideWindowOnAutoLaunch: false,
+          };
+        }
+        if (channel === 'app.setAutoLaunchEnabled') {
+          autoLaunchEnabled = Boolean(args[0]);
+          return {
+            ok: true,
+            supported: true,
+            enabled: autoLaunchEnabled,
+            hideWindowOnAutoLaunch: false,
+          };
+        }
+        if (channel === 'cli.getAutoStartEnabled') {
+          if (pendingCliAutoStart) return pendingCliAutoStart.promise;
+          return { enabled: cliAutoStartEnabled };
+        }
+        if (channel === 'cli.setAutoStartEnabled') {
+          cliAutoStartEnabled = Boolean(args[0]);
+          return { ok: true, enabled: cliAutoStartEnabled };
+        }
+        if (channel === 'app.getPreventSleepEnabled') {
+          if (pendingPreventSleep) return pendingPreventSleep.promise;
+          return { enabled: preventSleepEnabled };
+        }
+        if (channel === 'app.setPreventSleepEnabled') {
+          preventSleepEnabled = Boolean(args[0]);
+          return { ok: true, enabled: preventSleepEnabled };
+        }
+        return { ok: true };
+      },
+    });
+
+    const queryClient = createLodyQueryClient();
+    const mount = async () => {
+      await render(
+        <QueryClientProvider client={queryClient}>
+          <GeneralSettingsComponent />
+        </QueryClientProvider>
+      );
+    };
+
+    await mount();
+    expect(ipcCalls.filter((c) => c === 'app.getAutoLaunchStatus')).toHaveLength(1);
+    expect(ipcCalls.filter((c) => c === 'cli.getAutoStartEnabled')).toHaveLength(1);
+    expect(ipcCalls.filter((c) => c === 'app.getPreventSleepEnabled')).toHaveLength(1);
+
+    await act(async () =>
+      container!.querySelector<HTMLButtonElement>('#auto-launch-toggle')!.click()
+    );
+    await act(async () =>
+      container!.querySelector<HTMLButtonElement>('#cli-auto-start-toggle')!.click()
+    );
+    const advanced = [...container!.querySelectorAll('button')].find(
+      (button) => button.textContent === 'Advanced'
+    )!;
+    await act(async () => advanced.click());
+    await act(async () =>
+      container!.querySelector<HTMLButtonElement>('#prevent-sleep-toggle')!.click()
+    );
+
+    expect(
+      container!
+        .querySelector<HTMLButtonElement>('#auto-launch-toggle')
+        ?.getAttribute('aria-checked')
+    ).toBe('true');
+    expect(
+      container!
+        .querySelector<HTMLButtonElement>('#cli-auto-start-toggle')
+        ?.getAttribute('aria-checked')
+    ).toBe('false');
+    expect(
+      container!
+        .querySelector<HTMLButtonElement>('#prevent-sleep-toggle')
+        ?.getAttribute('aria-checked')
+    ).toBe('false');
+
+    // Simulate external writers changing settings before remount while holding IPC reads pending.
+    pendingAutoLaunch = Promise.withResolvers();
+    pendingCliAutoStart = Promise.withResolvers();
+    pendingPreventSleep = Promise.withResolvers();
+
+    await act(async () => root?.unmount());
+    container?.remove();
+    await mount();
+
+    // Frame 0 paints cached values immediately (no loading spinner) while IPC reconciles.
+    expect(ipcCalls.filter((c) => c === 'app.getAutoLaunchStatus')).toHaveLength(2);
+    expect(ipcCalls.filter((c) => c === 'cli.getAutoStartEnabled')).toHaveLength(2);
+    expect(ipcCalls.filter((c) => c === 'app.getPreventSleepEnabled')).toHaveLength(2);
+    expect(
+      container!
+        .querySelector<HTMLButtonElement>('#auto-launch-toggle')
+        ?.getAttribute('aria-checked')
+    ).toBe('true');
+    expect(
+      container!
+        .querySelector<HTMLButtonElement>('#cli-auto-start-toggle')
+        ?.getAttribute('aria-checked')
+    ).toBe('false');
+    const advancedRemounted = [...container!.querySelectorAll('button')].find(
+      (button) => button.textContent === 'Advanced'
+    )!;
+    await act(async () => advancedRemounted.click());
+    expect(
+      container!
+        .querySelector<HTMLButtonElement>('#prevent-sleep-toggle')
+        ?.getAttribute('aria-checked')
+    ).toBe('false');
+
+    // Once background IPC completes with externally updated values, switches reconcile.
+    await act(async () => {
+      pendingAutoLaunch!.resolve({
+        supported: true,
+        enabled: false,
+        hideWindowOnAutoLaunch: false,
+      });
+      pendingCliAutoStart!.resolve({ enabled: true });
+      pendingPreventSleep!.resolve({ enabled: true });
+    });
+
+    expect(
+      container!
+        .querySelector<HTMLButtonElement>('#auto-launch-toggle')
+        ?.getAttribute('aria-checked')
+    ).toBe('false');
+    expect(
+      container!
+        .querySelector<HTMLButtonElement>('#cli-auto-start-toggle')
+        ?.getAttribute('aria-checked')
+    ).toBe('true');
+    expect(
+      container!
+        .querySelector<HTMLButtonElement>('#prevent-sleep-toggle')
+        ?.getAttribute('aria-checked')
+    ).toBe('true');
   });
 });

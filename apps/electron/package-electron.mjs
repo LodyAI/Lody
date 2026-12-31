@@ -15,9 +15,9 @@ import {
 import {
   assertBuiltElectronUpdateConfig,
   isMacPackaging,
+  requireAppleSiliconMacPackaging,
   resolveCloudElectronUpdateConfig,
-  resolveCloudElectronPackageEnvironment,
-  resolveSparkleRebuildArch
+  resolveCloudElectronPackageEnvironment
 } from './sparkle-packaging.mjs'
 
 const cloudPackagePath = fileURLToPath(new URL('./package.json', import.meta.url))
@@ -59,7 +59,7 @@ export function createCloudPackagingPlan({
   const linuxArtifactArch = resolveLinuxNightlyArtifactArch(electronBuilderArguments)
   const macPackaging = isMacPackaging(electronBuilderArguments, process.platform)
   const sparkleArch = macPackaging
-    ? resolveSparkleRebuildArch(electronBuilderArguments, process.arch)
+    ? requireAppleSiliconMacPackaging(electronBuilderArguments, process.arch)
     : undefined
   const updateConfig = resolveCloudElectronUpdateConfig({
     environment: updateEnvironment,

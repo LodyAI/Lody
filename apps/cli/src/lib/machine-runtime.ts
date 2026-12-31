@@ -57,12 +57,14 @@ export class MachineRuntime {
     request: import('@lody/shared/local-machine-rpc').LocalMachineRpcRequest,
     context?: EncryptedFeatureContext
   ) {
-    // Sorbet's credential/Provider stores and machine Git host stores are the
-    // owner's: every method, read or write, needs the verified signer context.
+    // Sorbet's credential/Provider stores, machine Git host stores, memory repos,
+    // and Bot trigger/connector stores are the owner's: every method, read or write,
+    // needs the verified signer context.
     if (
       (request.method.startsWith('sorbet/') ||
         request.method === 'machine/git-host-control' ||
-        request.method === 'machine/memory-repo') &&
+        request.method === 'machine/memory-repo' ||
+        request.method === 'machine/bot-triggers') &&
       !context
     )
       throw new Error('e2ee_feature_unavailable');
@@ -188,8 +190,16 @@ export class MachineRuntime {
     // device, so account memory providers stay with the local channel.
     if (request.method === 'machine/memory' && isLocalOnlyMemoryProvider(request.params.providerId))
       throw new Error('e2ee_feature_unavailable');
+    if (
+      request.method === 'machine/bot-triggers' &&
+      (!context?.requester || context.requester.accountId !== config.userId)
+    )
+      throw new Error('Verified machine owner required');
     return this.dispatchLocalMachineRpc(request, context?.signal, {
       allowMachineOwnerGitHubCredentials: context?.machineOwner === true,
+      ...(context?.requester?.accountId
+        ? { verifiedActorUserId: context.requester.accountId }
+        : {}),
     });
   }
   async workflowProjectExists(id: string) {
@@ -528,7 +538,7 @@ export class MachineRuntime {
   async dispatchLocalMachineRpc(
     message: LocalMachineRpcRequestValidated,
     signal?: AbortSignal,
-    options?: { allowMachineOwnerGitHubCredentials?: boolean }
+    options?: { allowMachineOwnerGitHubCredentials?: boolean; verifiedActorUserId?: string }
   ): Promise<LocalMachineRpcResponse> {
     if (
       this.options.handlerConfig.encryptedWorkspace &&

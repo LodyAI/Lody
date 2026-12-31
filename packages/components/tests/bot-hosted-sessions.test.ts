@@ -6,7 +6,7 @@ const session = (id: string, fields: Record<string, unknown> = {}) =>
   ({ id, userId: 'me', ...fields }) as unknown as SessionMeta;
 const chat = (id: string, botId: string, contextKind?: string) =>
   session(id, { bot: { version: 1, botId, ...(contextKind ? { contextKind } : {}) } });
-const own: BotSessionHost = { botId: 'atlas', chatSessionId: 'atlas-chat', owned: true };
+const own: BotSessionHost = { botId: 'atlas', chatSessionId: 'atlas-chat', access: 'own-private' };
 
 const resolve = (sessions: SessionMeta[], hosts: BotSessionHost[] = [own]) =>
   Object.fromEntries(resolveBotHostedSessions(sessions, hosts, 'me'));
@@ -62,23 +62,56 @@ describe('resolveBotHostedSessions', () => {
     expect(resolve([chat('gone-chat', 'gone'), child], [])).toEqual({});
   });
 
-  it("shows only the user's own share of a teammate's Bot", () => {
-    const team: BotSessionHost = { botId: 'team', chatSessionId: 'my-team-chat', owned: false };
-    expect(
-      resolve(
-        [
-          chat('my-team-chat', 'team'),
-          session('for-me', { openedByBotId: 'team', openedBySessionId: 'my-team-chat' }),
-          session('for-them', {
-            userId: 'them',
-            openedByBotId: 'team',
-            openedBySessionId: 'their-team-chat',
-          }),
-          chat('their-channel', 'team', 'channel'),
-        ],
-        [team]
-      )
-    ).toEqual({ 'for-me': 'team' });
+  it('hosts team conversations for shared-team and own-team Bots while keeping background contexts and their children owner-only', () => {
+    const sharedTeam: BotSessionHost = {
+      botId: 'team',
+      chatSessionId: 'team-shared-chat',
+      access: 'shared-team',
+    };
+    const ownTeam: BotSessionHost = {
+      botId: 'team',
+      chatSessionId: 'team-shared-chat',
+      access: 'own-team',
+    };
+    const sessions = [
+      chat('team-shared-chat', 'team'),
+      chat('team-old-chat', 'team'),
+      session('for-me', { openedByBotId: 'team', openedBySessionId: 'team-shared-chat' }),
+      session('for-them', {
+        userId: 'them',
+        openedByBotId: 'team',
+        openedBySessionId: 'team-shared-chat',
+      }),
+      session('grandchild', { userId: 'third', openedBySessionId: 'for-them' }),
+      session('before-reset', {
+        userId: 'them',
+        openedByBotId: 'team',
+        openedBySessionId: 'team-old-chat',
+      }),
+      session('handed-theirs', { userId: 'them', workItemId: 'w1', openedByBotId: 'team' }),
+      session('unrelated-theirs', { userId: 'them' }),
+      chat('their-channel', 'team', 'channel'),
+      session('channel-child', {
+        userId: 'them',
+        openedByBotId: 'team',
+        openedBySessionId: 'their-channel',
+      }),
+    ];
+
+    expect(resolve(sessions, [sharedTeam])).toEqual({
+      'for-me': 'team',
+      'for-them': 'team',
+      grandchild: 'team',
+      'before-reset': 'team',
+    });
+    expect(resolve(sessions, [ownTeam])).toEqual({
+      'for-me': 'team',
+      'for-them': 'team',
+      grandchild: 'team',
+      'before-reset': 'team',
+      'their-channel': 'team',
+      'channel-child': 'team',
+    });
   });
 
   it('survives a cycle of openers', () => {

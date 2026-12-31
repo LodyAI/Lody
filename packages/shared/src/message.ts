@@ -1370,6 +1370,8 @@ export type LocalProjectControlRequest =
       type: 'local-project/add';
       machineId: MachineId;
       rootPath: string;
+      /** Omitted: a registered project keeps its name, a new one takes its folder's. */
+      name?: string;
       workspace?: string;
       allWorkspaces?: boolean;
     }
@@ -1405,6 +1407,13 @@ export type LocalProjectControlRequest =
       machineId: MachineId;
       workspaceId: WorkspaceId;
       localProjectId: LocalProjectId;
+    }
+  | {
+      type: 'local-project/rename';
+      machineId: MachineId;
+      workspaceId: WorkspaceId;
+      localProjectId: LocalProjectId;
+      name: string;
     }
   | {
       type: 'local-project/removal-preflight';
@@ -1627,6 +1636,15 @@ export type LocalProjectControlResponse =
   | LocalProjectControlOkResponse<'local-project/create-directory', { path: string }>
   | LocalProjectControlOkResponse<
       'local-project/delete',
+      {
+        localProjectId: LocalProjectId;
+        name: string;
+        rootPath: string;
+        workspaceIds: WorkspaceId[];
+      }
+    >
+  | LocalProjectControlOkResponse<
+      'local-project/rename',
       {
         localProjectId: LocalProjectId;
         name: string;

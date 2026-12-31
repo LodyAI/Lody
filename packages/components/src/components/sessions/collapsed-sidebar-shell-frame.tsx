@@ -5,6 +5,7 @@ import { cn } from '@lody/views/lib/cn';
 import * as stylex from '@stylexjs/stylex';
 import { useAtomValue, useSetAtom } from 'jotai';
 import { mainPageAtWindowEdgeAtom, showNavigationSidebarAtom } from '@/atoms/layout-state';
+import { useRailPageHeader } from '../workspace-frame';
 import { SidebarHistoryControls } from '@/components/sidebar-history-controls';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { useMacWindowControlsOverPage } from '@/hooks/use-mac-window-controls';
@@ -52,6 +53,7 @@ const styles = stylex.create({
 });
 
 function CollapsedSidebarShellHeader() {
+  const rail = useRailPageHeader();
   const isMobile = useIsMobile();
   const isLeftSidebarHidden = useAtomValue(mainPageAtWindowEdgeAtom);
   const showNavigationSidebar = useSetAtom(showNavigationSidebarAtom);
@@ -77,7 +79,8 @@ function CollapsedSidebarShellHeader() {
         windowDragStyle,
         windowsCaptionPadStyle,
         windowsCaptionRowPadStyle,
-        macTrafficLightRowPadStyle
+        macTrafficLightRowPadStyle,
+        rail?.header
       )}
     >
       <SidebarHistoryControls

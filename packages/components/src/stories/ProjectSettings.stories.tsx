@@ -209,6 +209,16 @@ function StoryWrapper({
         isLoading={isLoading}
         githubProjectsLoading={false}
         initialProjectKey={initialProjectKey}
+        onRename={async (row, name) => {
+          setCurrentSections((prev) =>
+            prev.map((section) => ({
+              ...section,
+              rows: section.rows.map((item) =>
+                item.key === row.key ? { ...item, project: { ...item.project, name } } : item
+              ),
+            }))
+          );
+        }}
         onSharedWithTeamChange={async (row, sharedWithTeam) => {
           setCurrentSections((prev) =>
             prev.map((section) =>

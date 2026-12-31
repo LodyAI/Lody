@@ -308,7 +308,8 @@ export function E2eBridgeMount() {
             ? derivePrimaryBotId(String(runtime.workspaceId), ownerUserId)
             : createSpecialistBotId(ownerUserId, crypto.randomUUID()))) as BotId;
         const requestedAgentConfigId = input.agentConfigId?.trim();
-        const shouldCreateSession = ownerUserId === localUserId && input.createSession !== false;
+        const shouldCreateSession =
+          input.createSession !== undefined ? input.createSession : ownerUserId === localUserId;
         let activeSessionId: SessionId;
         if (shouldCreateSession) {
           if (!requestedAgentConfigId) {

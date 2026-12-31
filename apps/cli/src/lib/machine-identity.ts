@@ -104,22 +104,6 @@ export function resolveLinuxMachineId(
   return null;
 }
 
-export function deriveDeterministicMachineId(input: {
-  namespace: string;
-  userIdentity: string;
-  rawHardwareId: string;
-}): MachineId {
-  const digest = crypto
-    .createHmac('sha256', input.rawHardwareId)
-    .update(`lody:machine-id:v1:${input.namespace}:${input.userIdentity}`)
-    .digest();
-  const bytes = Buffer.from(digest.subarray(0, 16));
-  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x50;
-  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
-  const hex = bytes.toString('hex');
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}` as MachineId;
-}
-
 function readOptionalFile(filePath: string): string | null {
   try {
     return fs.readFileSync(filePath, 'utf8');
@@ -183,16 +167,6 @@ function computeHostFingerprintHash(
     .createHash('sha256')
     .update(`lody:host-fingerprint:v1:${platform}:${rawHardwareId}`)
     .digest('hex') as HostFingerprintHash;
-}
-
-function resolveUserIdentity(explicit?: string): string {
-  if (explicit !== undefined) return explicit.trim().toLowerCase();
-  try {
-    const username = os.userInfo().username.trim();
-    if (username) return username.toLowerCase();
-  } catch {}
-  const fallback = process.env.USER?.trim() || process.env.USERNAME?.trim() || os.homedir();
-  return fallback.trim().toLowerCase();
 }
 
 function getAnchorFilePath(platform: NodeJS.Platform): string {
@@ -346,7 +320,7 @@ export function createMachineIdentityStore(
     }
   }
 
-  function recoverFromAnchorOrHardware(): MachineId | null {
+  function recoverFromAnchor(): MachineId | null {
     const rawHardwareId = resolveHardwareId();
     if (!rawHardwareId) return null;
 
@@ -356,11 +330,7 @@ export function createMachineIdentityStore(
       return anchor.machineId;
     }
 
-    return deriveDeterministicMachineId({
-      namespace: getInstallationProfile().namespace,
-      userIdentity: resolveUserIdentity(options.userIdentity),
-      rawHardwareId,
-    });
+    return null;
   }
 
   function persistMachineId(
@@ -433,7 +403,7 @@ export function createMachineIdentityStore(
       }
 
       const candidate = isDefaultLodyDataDir(dataDir)
-        ? (recoverFromAnchorOrHardware() ?? (crypto.randomUUID() as MachineId))
+        ? (recoverFromAnchor() ?? (crypto.randomUUID() as MachineId))
         : (crypto.randomUUID() as MachineId);
       const created = createMachineIdFile(candidate, dataDir);
       if (isDefaultLodyDataDir(dataDir)) {

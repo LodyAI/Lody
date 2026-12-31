@@ -209,6 +209,21 @@ export type LocalProjectMeta = {
   currentBranch?: string | null;
 };
 
+/** Longest name a user may give a local project. Folder names are not cut to it. */
+export const LOCAL_PROJECT_NAME_MAX_LENGTH = 100;
+
+/** A user-typed project name on one line, or `null` when nothing is left of it. */
+export function normalizeLocalProjectName(raw: string): string | null {
+  const name = raw.replace(/[\s\p{Cc}]+/gu, ' ').trim();
+  return name || null;
+}
+
+/** The name a project has until it is given another: its folder's. */
+export function getLocalProjectFolderName(rootPath: string): string {
+  const separator = rootPath.startsWith('/') ? '/' : /[\\/]/;
+  return rootPath.split(separator).filter(Boolean).at(-1) ?? rootPath;
+}
+
 const DEFAULT_BASE_BRANCH = 'main';
 
 function getTrimmedNonEmptyString(value: unknown): string | undefined {

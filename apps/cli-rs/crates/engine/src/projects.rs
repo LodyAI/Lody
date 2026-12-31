@@ -240,6 +240,40 @@ impl ProjectStorePort for FlockProjectStore {
         Ok(true)
     }
 
+    fn rename_project(
+        &self,
+        project_id: &LocalProjectId,
+        name: &str,
+    ) -> PortResult<Option<LocalProjectRecord>> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "project name cannot be blank",
+            ));
+        }
+        let room = self.machine_flock_room();
+        let key = ["localProject", project_id.0.as_str()];
+        let Some(mut value) = self
+            .hub
+            .flock_get_optional(&self.workspace_id, &room, &key)?
+        else {
+            return Ok(None);
+        };
+        value["name"] = json!(name);
+        let record = serde_json::from_value::<LocalProjectRecord>(value.clone())
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        self.hub
+            .flock_put(&self.workspace_id, &room, &key, &value)?;
+        self.hub.notify_push_sink(
+            &self.workspace_id.0,
+            DataPlaneRoom::FlockDoc {
+                flock_doc_id: format!("{}:mf:{}", self.workspace_id.0, self.hub.machine_id().0),
+            },
+        );
+        Ok(Some(record))
+    }
+
     fn get_project(&self, project_id: &LocalProjectId) -> PortResult<Option<LocalProjectRecord>> {
         let Some(val) = self.hub.flock_get_optional(
             &self.workspace_id,

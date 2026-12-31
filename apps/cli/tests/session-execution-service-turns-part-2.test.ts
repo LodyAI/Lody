@@ -4523,6 +4523,57 @@ describe('Operation Inbox execution boundary', () => {
     }
   });
 
+  it('rejects cross-user steer on a Bot session so another member promotes to a new turn', async () => {
+    const started = createDeferred<void>();
+    const originalDone = createDeferred<unknown>();
+    const f = inboxExecutionFixture(async () => {
+      started.resolve();
+      return await originalDone.promise;
+    });
+    const steerPrompt = vi.fn();
+    Object.assign(f.session, {
+      getExposeBotTools: () => 'owner_specialist' as const,
+    });
+    Object.assign(f.client, {
+      getAcknowledgedSteerCapability: () => ({
+        provider: 'claudeCode',
+        appliedNotificationMethod: 'claude/steerApplied',
+        upstreamTurn: 'handoff',
+        configPolicy: 'apply',
+      }),
+      steerPrompt,
+    });
+    try {
+      await f.accept();
+      const running = f.service.continueSession(f.message, {});
+      await started.promise;
+      const source = (await (await createSessionBackend(f.doc)).readHistory())[0]!;
+      await f.doc.sessionData.commands.applyHistoryAction({
+        kind: 'upsert-turn',
+        turn: { ...source, id: 'teammate-steer', userId: 'user-2', status: 'pending_apply' },
+      });
+      await expect(
+        f.service.steerSession({
+          sessionId: f.message.sessionId,
+          expectedTurnId: 'assistant:human-input',
+          userTurnId: 'teammate-steer',
+          userId: 'user-2',
+          timestamp: '2026-10-12T00:00:00Z',
+          inputConfig: f.message.acpSessionConfig,
+        })
+      ).resolves.toMatchObject({ applied: false, disposition: 'unsupported' });
+      expect(steerPrompt).not.toHaveBeenCalled();
+      expect(f.service.getActiveInvocationContext(f.message.sessionId)).toMatchObject({
+        requesterUserId: 'user-1',
+      });
+      originalDone.resolve({ stopReason: 'end_turn' });
+      await running;
+    } finally {
+      originalDone.resolve({});
+      await f.close();
+    }
+  });
+
   it('releases before a stalled batch history projection and keeps the committed outcome', async () => {
     const settling = createDeferred<void>();
     const settle = createDeferred<void>();

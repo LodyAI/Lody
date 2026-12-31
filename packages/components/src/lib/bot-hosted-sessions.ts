@@ -6,13 +6,15 @@ import {
 } from '@lody/shared';
 import { isSessionInMyScope } from './session-visibility';
 
+/** Access tier governing which conversations a Bot hosts for the current viewer. */
+export type BotSessionHostAccess = 'own-private' | 'own-team' | 'shared-team';
+
 /** A Bot the current user can open, and how its page finds its own conversations. */
 export type BotSessionHost = {
   readonly botId: string;
   /** The conversation this user has with the Bot. */
   readonly chatSessionId: string | null;
-  /** A teammate's shared Bot shows this user only what their own chat started. */
-  readonly owned: boolean;
+  readonly access: BotSessionHostAccess;
 };
 
 type HostedSessionInput = Pick<
@@ -42,12 +44,22 @@ export function resolveBotHostedSessions(
 ): ReadonlyMap<string, string> {
   const hosted = new Map<string, string>();
   if (hosts.length === 0) return hosted;
-  const ownedBotIds = new Set(hosts.filter((host) => host.owned).map((host) => host.botId));
+  const hostByBotId = new Map(hosts.map((host) => [host.botId, host] as const));
   const botIdByChatId = new Map(
     hosts.flatMap((host) => (host.chatSessionId ? [[host.chatSessionId, host.botId] as const] : []))
   );
   const byId = new Map(sessions.map((session) => [session.id as string, session]));
   const resolved = new Map<string, string | null>();
+
+  const hostsBackground = (botId: string): boolean => {
+    const access = hostByBotId.get(botId)?.access;
+    return access === 'own-private' || access === 'own-team';
+  };
+
+  const hostsConversation = (botId: string, inMyScope: boolean): boolean => {
+    const access = hostByBotId.get(botId)?.access;
+    return access === 'own-team' || access === 'shared-team' || (access === 'own-private' && inMyScope);
+  };
 
   const resolveHost = (session: HostedSessionInput): string | null => {
     const known = resolved.get(session.id);
@@ -64,25 +76,29 @@ export function resolveBotHostedSessions(
     if (chatHost) return chatHost;
     if (isBotSession(session)) {
       const botId = readSessionBotId(session);
-      return botId && ownedBotIds.has(botId) ? botId : null;
+      return botId && hostsBackground(botId) ? botId : null;
     }
     if (session.parentSessionId) {
       const parent = byId.get(session.parentSessionId);
       return parent ? resolveHost(parent) : null;
     }
-    if (!isSessionInMyScope(session, currentUserId)) return null;
+    const inMyScope = isSessionInMyScope(session, currentUserId);
     const opener =
       byId.get(session.openedBySessionId ?? '') ?? byId.get(session.openedByRootSessionId ?? '');
     const openerHost = opener ? resolveHost(opener) : null;
-    if (session.openedByBotId && ownedBotIds.has(session.openedByBotId)) {
+    const stampedBotId = session.openedByBotId;
+    if (stampedBotId && hostsConversation(stampedBotId, inMyScope)) {
       // A Bot also stamps itself on a conversation it was handed. The opener, which
-      // never changes, tells that apart from one the Bot started.
+      // never changes, tells that apart from one the Bot started. Keep children of
+      // owner-only background contexts (channels/triggers) hidden from non-owners.
+      const openedByHiddenBackground =
+        opener != null && isBotBackgroundContextSession(opener) && !hostsBackground(stampedBotId);
       const startedByUser = opener
         ? !openerHost && !isBotSession(opener)
         : !session.openedBySessionId;
-      if (!startedByUser) return session.openedByBotId;
+      if (!openedByHiddenBackground && !startedByUser) return stampedBotId;
     }
-    return openerHost;
+    return openerHost && hostsConversation(openerHost, inMyScope) ? openerHost : null;
   };
 
   for (const session of sessions) {

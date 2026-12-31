@@ -77,7 +77,7 @@ test(
     const childSessionId = await childCard.getAttribute('data-bot-task-board-session-id');
     if (!childSessionId) throw new Error('Expected the child card to name its Session');
     await navigationSection(desktop.page, 'session').click();
-    await expect(desktop.page.getByRole('button', { name: 'New chat', exact: true })).toBeVisible();
+    await expect(desktop.page.locator('[data-rail-list="session"]')).toBeVisible();
     await expect(desktop.page.locator(`[data-sidebar-session-id="${childSessionId}"]`)).toHaveCount(
       0
     );
@@ -105,15 +105,24 @@ test(
       'aria-current',
       'page'
     );
-    await expect(botEntry).toBeVisible();
-    await expect(childEntry).toHaveCount(0);
+    await expect(botEntry).toBeHidden();
     await desktop.page.locator('[data-navigation-rail-item="today"]').click();
+    const pin = desktop.page.getByRole('button', { name: 'Pin to sidebar', exact: true });
+    await pin.click();
+    await expect(pin).toHaveAttribute('aria-pressed', 'true');
+    await navigationSection(desktop.page, 'bot').click();
+    await expect(botEntry).toBeVisible();
     await childEntry.dragTo(desktop.page.locator('[data-today-scroller]').first());
     await expect(
       desktop.page.locator('[data-today-scroller]').getByText(CHILD_TASK_TITLE).first()
     ).toBeVisible({ timeout: 10_000 });
 
+    await pin.click();
+    await expect(childEntry).toHaveCount(0);
+
     // Choosing a list leaves Today for where that list was left.
+    await desktop.page.locator('[data-navigation-rail-item="today"]').click();
+    await expect(pin).toHaveAttribute('aria-pressed', 'false');
     await navigationSection(desktop.page, 'bot').click();
     await expect(desktop.page).toHaveURL(botUrlPattern(bot.id), { timeout: 15_000 });
     await expect(navigationSection(desktop.page, 'bot')).toHaveAttribute('aria-current', 'page');
@@ -124,7 +133,7 @@ test(
       'aria-current',
       'page'
     );
-    await expect(desktop.page.getByRole('button', { name: 'New chat', exact: true })).toBeVisible();
+    await expect(desktop.page.locator('[data-rail-list="session"]')).toBeVisible();
 
     await desktop.deleteAgentConfig(seededAgent.id);
   }

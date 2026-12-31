@@ -51,6 +51,12 @@ Pipeline background: [ui-mentions.md](../../../../../.agents/docs/ui-mentions.md
   entry, and only explicit gestures pass `refresh({ force: true })`. An unasked
   source reports `loading`, never `ready` with zero rows. See
   [ui-mentions.md](../../../../../.agents/docs/ui-mentions.md#activation-is-not-revalidation).
+- Skills are the exception to lazy activation: a composer with a skill source
+  preloads its catalog in the background, shares one in-flight load per cache
+  key with other hooks (including before-send expansion), and seeds the first
+  paint from the memory cache, so `$` and `@skill:` read a warm list instead
+  of starting a scan on open. The menu still reports `loading` until that first
+  cache entry or result arrives.
 - The file index loads only on Files activation or an `@` in the draft. Remote
   projects use `local-project/search-files` after checking the
   `localProjectFileSearch` capability, falling back to the full list only for

@@ -1,3 +1,7 @@
+import {
+  sidebarRowHasUnreadMessages,
+  type SidebarRowRelationFields,
+} from '@/lib/session-opened-by-tree';
 import { text } from '@lody/ui/tokens/scales.stylex';
 import {
   sidebarSectionHeaderMarker,
@@ -1712,7 +1716,7 @@ export function SidebarRowEndSlot({
   );
 }
 
-type SessionRowStatusFlags = {
+type SessionRowStatusFlags = SidebarRowRelationFields & {
   isWaitingPermission?: boolean;
   isWorking?: boolean;
   hasFailedTurn?: boolean;
@@ -1818,7 +1822,7 @@ export function summarizeSidebarGroupActivity<Row extends SessionRowStatusFlags>
     else if (row.isWorking) working += 1;
     else if (sendState === 'sending') sending += 1;
     else if (row.hasFailedTurn) failedTurn += 1;
-    else if (row.hasUnreadMessages) unread += 1;
+    else if (sidebarRowHasUnreadMessages(row)) unread += 1;
   }
   if (!failed && !waiting && !working && !sending && !failedTurn && !unread) {
     return EMPTY_SIDEBAR_GROUP_ACTIVITY;

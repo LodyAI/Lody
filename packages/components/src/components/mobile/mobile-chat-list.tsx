@@ -39,6 +39,7 @@ import {
   pinnedFirstRootRank,
   placeOpenedSessionsWithOpeners,
   resolveSidebarRowParentId,
+  sidebarRowHasUnreadMessages,
 } from '@/lib/session-opened-by-tree';
 import {
   sidebarCollapsedOpenedBySessionsAtom,
@@ -2060,7 +2061,7 @@ export function MobileChatList({
     const buildSectionMenuActions = (): MobileSessionMenuAction[] => {
       if (archived || disablePreviewCaps || id === FLAT_UNPINNED_BUCKET_ID) return [];
       const actions: MobileSessionMenuAction[] = [];
-      const unreadIds = realItems.filter((item) => item.hasUnreadMessages).map((item) => item.id);
+      const unreadIds = realItems.filter(sidebarRowHasUnreadMessages).map((item) => item.id);
       const isProjectBucket =
         groupBy === 'project' && !isPinnedBucketId(id) && !tier && labeledItem != null;
       const isChatsBucket = groupBy === 'project' && id === NO_PROJECT_BUCKET_ID;
