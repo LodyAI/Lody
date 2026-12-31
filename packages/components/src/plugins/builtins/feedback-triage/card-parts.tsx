@@ -1,16 +1,11 @@
 import { memo } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import {
-  ArrowLeft,
-  ArrowRight,
   ChevronDown,
   CircleDot,
-  ExternalLink,
   GitPullRequest,
-  History,
   MessageSquareText,
   Shapes,
-  SkipForward,
   UserPlus,
   X,
 } from 'lucide-react';
@@ -31,9 +26,6 @@ import type { FeedbackTriageCopy } from './copy';
 
 const WIDE_CARD = '@container triage-card (min-width: 520px)';
 
-/** How much of each waiting card shows above the one in front of it. */
-export const CARD_TAB_HEIGHT = 38;
-
 const styles = stylex.create({
   icon: { width: '14px', height: '14px', flexShrink: 0 },
   sourceMark: {
@@ -49,6 +41,15 @@ const styles = stylex.create({
     color: colors.label,
     whiteSpace: 'nowrap',
   },
+  sourceLink: {
+    padding: 0,
+    borderWidth: 0,
+    backgroundColor: 'transparent',
+    fontFamily: 'inherit',
+    cursor: 'pointer',
+    textDecorationLine: { default: 'none', ':hover': 'underline' },
+    textUnderlineOffset: '3px',
+  },
   sourceIcon: { display: 'inline-flex', color: colors.secondaryLabel },
   face: {
     height: '100%',
@@ -58,43 +59,25 @@ const styles = stylex.create({
     containerType: 'inline-size',
     containerName: 'triage-card',
   },
-  tab: {
-    boxSizing: 'border-box',
-    position: 'relative',
+  header: {
     display: 'flex',
     alignItems: 'center',
     gap: space[2],
-    height: `${CARD_TAB_HEIGHT}px`,
-    paddingInlineStart: space[4],
-    paddingInlineEnd: space[2],
     flexShrink: 0,
+    paddingTop: { default: space[3], [WIDE_CARD]: space[4] },
+    paddingInlineStart: { default: space[4], [WIDE_CARD]: space[8] },
+    paddingInlineEnd: { default: space[2], [WIDE_CARD]: space[6] },
   },
-  tabDetail: { position: 'relative', flexGrow: 1, minWidth: 0, height: '16px' },
-  tabText: {
-    position: 'absolute',
-    inset: 0,
+  headerRepo: {
+    flexGrow: 1,
+    minWidth: 0,
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
     color: colors.secondaryLabel,
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    transitionProperty: 'opacity',
-    transitionDuration: duration.regular,
-    transitionTimingFunction: ease.standard,
   },
-  hidden: { opacity: 0 },
-  tabActions: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: space[1],
-    flexShrink: 0,
-    transitionProperty: 'opacity',
-    transitionDuration: duration.regular,
-    transitionTimingFunction: ease.standard,
-  },
-  // Out of the way, so a waiting card's title runs the width of its line.
-  tabActionsAway: { position: 'absolute', insetInlineEnd: space[2], opacity: 0 },
   scroll: {
     flex: '1 1 0%',
     minHeight: 0,
@@ -105,7 +88,7 @@ const styles = stylex.create({
     display: 'flex',
     flexDirection: 'column',
     gap: space[6],
-    paddingInline: { default: space[4], [WIDE_CARD]: '28px' },
+    paddingInline: { default: space[4], [WIDE_CARD]: space[8] },
     paddingTop: { default: space[3], [WIDE_CARD]: '20px' },
     paddingBottom: space[8],
   },
@@ -190,17 +173,16 @@ const styles = stylex.create({
   },
   advice: {
     display: 'flex',
-    alignItems: 'flex-start',
+    alignItems: 'center',
     gap: space[3],
     flexShrink: 0,
     paddingBlock: space[3],
-    paddingInlineStart: { default: space[4], [WIDE_CARD]: '28px' },
+    paddingInlineStart: { default: space[4], [WIDE_CARD]: space[8] },
     paddingInlineEnd: space[3],
     backgroundColor: `color-mix(in oklab, transparent, ${colors.label} 3.5%)`,
     fontSize: text.footnoteSize,
     lineHeight: 1.5,
   },
-  adviceMark: { display: 'inline-flex', paddingTop: '2px', color: colors.accent },
   adviceText: { flexGrow: 1, minWidth: 0, margin: 0, color: colors.secondaryLabel },
   adviceVerdict: { fontWeight: 600, color: colors.label },
   adviceReason: {
@@ -231,23 +213,37 @@ function SourceIcon({ kind }: { kind: TriageSourceKind }) {
   return <Shapes {...stylex.props(styles.icon)} />;
 }
 
-/** Where a card came from, written the same way on every surface that shows one. */
+/** Where a card came from, on every surface that shows one. With a link, it opens the source. */
 export function SourceMark({
   kind,
   sourceId,
+  url,
   copy,
 }: {
   kind: TriageSourceKind;
   sourceId: string;
+  url?: string;
   copy: FeedbackTriageCopy;
 }) {
-  return (
-    <span {...stylex.props(styles.sourceMark)}>
+  const lody = useLody();
+  const content = (
+    <>
       <span aria-hidden="true" {...stylex.props(styles.sourceIcon)}>
         <SourceIcon kind={kind} />
       </span>
       {sourceLabel(kind, copy)} {sourceId}
-    </span>
+    </>
+  );
+  if (!url) return <span {...stylex.props(styles.sourceMark)}>{content}</span>;
+  return (
+    <button
+      type="button"
+      title={copy.actions.openSource}
+      onClick={() => void lody.ui.openExternalUrl(url)}
+      {...stylex.props(styles.sourceMark, styles.sourceLink)}
+    >
+      {content}
+    </button>
   );
 }
 
@@ -310,22 +306,14 @@ export function AssignMenu({
   );
 }
 
-function AdviceIcon({ action }: { action: NonNullable<TriageCard['suggestedAction']> }) {
-  if (action === 'left') return <ArrowLeft {...stylex.props(styles.icon)} />;
-  if (action === 'right') return <ArrowRight {...stylex.props(styles.icon)} />;
-  return <SkipForward {...stylex.props(styles.icon)} />;
-}
-
 /**
- * Everything printed on one card. A waiting card shows only its top line above
- * the card in front, so that line carries the title until the card arrives.
+ * Everything printed on one card.
  *
  * Memoized: a drag re-renders the deck on every pointer move, and none of this
  * changes while a card is moving.
  */
 export const TriageCardFace = memo(function TriageCardFace({
   card,
-  front,
   copy,
   members,
   leftLabel,
@@ -334,7 +322,6 @@ export const TriageCardFace = memo(function TriageCardFace({
   onOpenSession,
 }: {
   card: TriageCard;
-  front: boolean;
   copy: FeedbackTriageCopy;
   members: readonly WorkspaceMemberSummary[];
   leftLabel: string;
@@ -342,7 +329,6 @@ export const TriageCardFace = memo(function TriageCardFace({
   onAssign: (card: TriageCard, member: WorkspaceMemberSummary | null) => void;
   onOpenSession: (sessionId: string) => void;
 }) {
-  const lody = useLody();
   const date = formatCompactDate(card.sourceCreatedAt);
   const suggestedLabel =
     card.suggestedAction === 'left'
@@ -353,30 +339,11 @@ export const TriageCardFace = memo(function TriageCardFace({
 
   return (
     <div {...stylex.props(styles.face)}>
-      <div {...stylex.props(styles.tab)}>
-        <SourceMark kind={card.sourceKind} sourceId={card.sourceId} copy={copy} />
+      <div {...stylex.props(styles.header)}>
+        <SourceMark kind={card.sourceKind} sourceId={card.sourceId} url={card.url} copy={copy} />
         <PriorityBadge priority={card.priority} />
-        <span {...stylex.props(styles.tabDetail)}>
-          <span {...stylex.props(styles.tabText, !front && styles.hidden)}>{card.repo}</span>
-          <span aria-hidden="true" {...stylex.props(styles.tabText, front && styles.hidden)}>
-            {card.title}
-          </span>
-        </span>
-        <span {...stylex.props(styles.tabActions, !front && styles.tabActionsAway)}>
-          <AssignMenu card={card} members={members} copy={copy} onAssign={onAssign} />
-          {card.url ? (
-            <Button
-              icon
-              size="mini"
-              variant="ghost"
-              aria-label={copy.actions.openSource}
-              title={copy.actions.openSource}
-              onClick={() => void lody.ui.openExternalUrl(card.url!)}
-            >
-              <ExternalLink {...stylex.props(styles.icon)} />
-            </Button>
-          ) : null}
-        </span>
+        <span {...stylex.props(styles.headerRepo)}>{card.repo}</span>
+        <AssignMenu card={card} members={members} copy={copy} onAssign={onAssign} />
       </div>
 
       <ScrollArea {...stylex.props(styles.scroll)}>
@@ -442,11 +409,6 @@ export const TriageCardFace = memo(function TriageCardFace({
 
       {card.suggestedAction || card.createdBySessionId ? (
         <div {...stylex.props(styles.advice)}>
-          {card.suggestedAction ? (
-            <span aria-hidden="true" {...stylex.props(styles.adviceMark)}>
-              <AdviceIcon action={card.suggestedAction} />
-            </span>
-          ) : null}
           <div {...stylex.props(styles.adviceText)}>
             {card.suggestedAction ? (
               <span {...stylex.props(styles.adviceVerdict)}>
@@ -461,14 +423,11 @@ export const TriageCardFace = memo(function TriageCardFace({
           </div>
           {card.createdBySessionId ? (
             <Button
-              icon
               size="mini"
               variant="ghost"
-              aria-label={copy.actions.analyzerSession}
-              title={copy.actions.analyzerSession}
               onClick={() => onOpenSession(card.createdBySessionId!)}
             >
-              <History {...stylex.props(styles.icon)} />
+              {copy.actions.analyzerSession}
             </Button>
           ) : null}
         </div>

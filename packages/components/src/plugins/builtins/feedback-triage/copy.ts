@@ -61,7 +61,6 @@ export interface FeedbackTriageCopy {
     readonly suggests: (label: string) => string;
   };
   readonly status: {
-    readonly remaining: (count: number) => string;
     readonly emptyDeck: string;
     readonly emptyList: string;
     readonly emptyFiltered: string;
@@ -165,7 +164,7 @@ const EN_COPY: FeedbackTriageCopy = {
     send: 'Send',
     retry: 'Retry',
     openSession: 'Open session',
-    analyzerSession: 'Open analyzer session',
+    analyzerSession: 'View analysis',
     restore: 'Restore',
     delete: 'Delete',
     openDeck: 'Open Deck',
@@ -178,7 +177,6 @@ const EN_COPY: FeedbackTriageCopy = {
     suggests: (label) => `Agent suggests “${label}”`,
   },
   status: {
-    remaining: (count) => `${count} remaining`,
     emptyDeck: 'Every card is reviewed',
     emptyList: 'No cards in this view',
     emptyFiltered: 'No cards match these filters',
@@ -282,7 +280,7 @@ const ZH_COPY: FeedbackTriageCopy = {
     send: '发送',
     retry: '重试',
     openSession: '打开会话',
-    analyzerSession: '查看分析会话',
+    analyzerSession: '查看分析过程',
     restore: '放回待审阅',
     delete: '删除',
     openDeck: '打开审阅台',
@@ -295,7 +293,6 @@ const ZH_COPY: FeedbackTriageCopy = {
     suggests: (label) => `Agent 建议「${label}」`,
   },
   status: {
-    remaining: (count) => `剩余 ${count} 张`,
     emptyDeck: '反馈都看完了',
     emptyList: '当前视图暂无卡片',
     emptyFiltered: '没有符合筛选条件的卡片',

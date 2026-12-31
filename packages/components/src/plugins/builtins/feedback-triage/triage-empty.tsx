@@ -6,7 +6,7 @@ import type { FeedbackTriageCopy } from './copy';
 
 const REDUCED_MOTION = '@media (prefers-reduced-motion: reduce)';
 
-const fanOut = stylex.keyframes({ from: { opacity: 0, transform: 'translate(0, 0)' } });
+const fanOut = stylex.keyframes({ from: { opacity: 0, transform: 'none' } });
 const settle = stylex.keyframes({ from: { opacity: 0, translate: '0 8px' } });
 
 const styles = stylex.create({
@@ -19,11 +19,11 @@ const styles = stylex.create({
     padding: space[6],
   },
   // The deck's own outline, with nobody left in it.
-  deck: { position: 'relative', width: '100%', maxWidth: '440px', paddingTop: '28px' },
+  deck: { position: 'relative', width: '100%', maxWidth: '440px' },
   outline: {
     position: 'absolute',
+    transformOrigin: '50% 100%',
     inset: 0,
-    top: '28px',
     borderRadius: radius.large,
     cornerShape: corner.shape,
     borderWidth: '1.5px',
@@ -34,8 +34,8 @@ const styles = stylex.create({
     animationDuration: '520ms',
     animationTimingFunction: 'cubic-bezier(0.22, 1, 0.36, 1)',
   },
-  outlineBack: { transform: 'translate(20px, -28px)', opacity: 0.45 },
-  outlineMiddle: { transform: 'translate(10px, -14px)', opacity: 0.7 },
+  outlineBack: { transform: 'translateY(14px) scale(0.956)', opacity: 0.45 },
+  outlineMiddle: { transform: 'translateY(7px) scale(0.978)', opacity: 0.7 },
   content: {
     position: 'relative',
     boxSizing: 'border-box',

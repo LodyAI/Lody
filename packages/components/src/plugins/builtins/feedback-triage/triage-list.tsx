@@ -1,6 +1,6 @@
 import * as stylex from '@stylexjs/stylex';
-import { ExternalLink, RotateCcw, Trash2 } from 'lucide-react';
-import { useLody, type WorkspaceMemberSummary } from '@lody/plugin-sdk/client';
+import { Trash2 } from 'lucide-react';
+import type { WorkspaceMemberSummary } from '@lody/plugin-sdk/client';
 import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
@@ -102,7 +102,6 @@ export function TriageList({
   onDelete: (card: TriageCard) => void;
   onOpenSession: (sessionId: string) => void;
 }) {
-  const lody = useLody();
   return (
     <div {...stylex.props(styles.page)}>
       <ul {...stylex.props(styles.records)}>
@@ -110,7 +109,12 @@ export function TriageList({
           <li key={card.sourceKey} {...stylex.props(styles.row, index > 0 && styles.rowRuled)}>
             <div {...stylex.props(styles.head)}>
               <div {...stylex.props(styles.group)}>
-                <SourceMark kind={card.sourceKind} sourceId={card.sourceId} copy={copy} />
+                <SourceMark
+                  kind={card.sourceKind}
+                  sourceId={card.sourceId}
+                  url={card.url}
+                  copy={copy}
+                />
                 <PriorityBadge priority={card.priority} />
                 <Badge tone={card.status === 'dispatched' ? 'running' : 'neutral'}>
                   {statusLabel(card, copy)}
@@ -128,23 +132,10 @@ export function TriageList({
                 ) : null}
                 {card.status !== 'pending' ? (
                   <Button size="mini" variant="ghost" onClick={() => onRestore(card)}>
-                    <RotateCcw {...stylex.props(styles.icon)} />
                     {copy.actions.restore}
                   </Button>
                 ) : null}
                 <AssignMenu card={card} members={members} copy={copy} onAssign={onAssign} />
-                {card.url ? (
-                  <Button
-                    icon
-                    size="mini"
-                    variant="ghost"
-                    aria-label={copy.actions.openSource}
-                    title={copy.actions.openSource}
-                    onClick={() => void lody.ui.openExternalUrl(card.url!)}
-                  >
-                    <ExternalLink {...stylex.props(styles.icon)} />
-                  </Button>
-                ) : null}
                 <Button
                   icon
                   size="mini"

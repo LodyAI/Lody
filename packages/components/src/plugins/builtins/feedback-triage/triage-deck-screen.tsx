@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
-import { ArrowUpDown, Download, ExternalLink, Settings } from 'lucide-react';
+import { Settings } from 'lucide-react';
 import {
   lodyQueries,
   useLody,
@@ -594,7 +594,6 @@ function ActiveDeckBody({
               data-testid="triage-sort-select"
               xstyle={styles.select}
             >
-              <ArrowUpDown {...stylex.props(styles.icon)} />
               <Select.Value />
             </Select.Trigger>
             <Select.Content>
@@ -608,7 +607,6 @@ function ActiveDeckBody({
 
           {intakeSession ? (
             <Button size="small" variant="ghost" onClick={() => lody.sessions.open(intakeSession)}>
-              <ExternalLink {...stylex.props(styles.icon)} />
               {copy.actions.openIntake}
             </Button>
           ) : null}
@@ -619,7 +617,6 @@ function ActiveDeckBody({
             disabled={intakePending || !settings}
             onClick={() => void handleStartIntake()}
           >
-            <Download {...stylex.props(styles.icon)} />
             {intakePending ? copy.actions.syncing : copy.actions.syncCards}
           </Button>
 
