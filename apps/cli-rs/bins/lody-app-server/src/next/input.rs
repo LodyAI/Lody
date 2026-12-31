@@ -3,7 +3,7 @@
 use super::{Host, attachments::Offer, port};
 pub(super) use crate::router_helpers::next_commands::{compose_input, validate_quotes};
 use crate::router_helpers::next_commands::{
-    derive_session_title, validate_submit_extensions, verify_run_config_matches_live,
+    derive_session_title, run_config_override_json, validate_submit_extensions,
 };
 use lody_app::{AppResponse, VerifiedPrincipal};
 use lody_app_protocol::next::*;
@@ -66,6 +66,16 @@ impl Host {
         id: &str,
         text: Option<&str>,
     ) -> Result<Option<Receipt>, Error> {
+        self.prior_with_run_config(sid, id, text, None).await
+    }
+
+    async fn prior_with_run_config(
+        &self,
+        sid: &SessionId,
+        id: &str,
+        text: Option<&str>,
+        run_config_override: Option<Value>,
+    ) -> Result<Option<Receipt>, Error> {
         if id.trim().is_empty() || id.len() > 256 {
             return Err(Error::InvalidRequest);
         }
@@ -88,12 +98,23 @@ impl Host {
             let scope = self.pending_scope(sid)?;
             let now = self.server.ports.clock.now_epoch_ms().as_u64();
             (state, expected) = tokio::task::spawn_blocking(move || {
-                let expected =
+                let mut expected =
                     super::attachments::expected_config(&dir, &pending, &scope, &input, now)?;
                 if let (Some(text), Some(config)) = (original.as_deref(), expected.as_ref())
                     && config["prompt"] != text
                 {
                     return Err(Error::InvalidRequest);
+                }
+                if let (Some(config), Some(ov)) = (expected.as_mut(), run_config_override.as_ref())
+                {
+                    runtime
+                        .apply_local_roost_run_config_override(
+                            config,
+                            ov,
+                            &owner.ws,
+                            &owner.machine,
+                        )
+                        .map_err(port)?;
                 }
                 let prompt = original.map(|text| json!({"prompt":text}));
                 let state = runtime
@@ -134,9 +155,13 @@ impl Host {
                 "cliType",
                 "agentType",
                 "agentConfigId",
+                "agentRoleId",
+                "agentRoleRevision",
                 "modeId",
                 "modelId",
                 "configOptionValues",
+                "mcpServerIds",
+                "memory",
                 "inputBlocks",
             ] {
                 if config.get(field) != actual.get(field) {
@@ -237,29 +262,14 @@ impl Host {
         Ok(())
     }
 
-    async fn verify_run_config_matches_session(
-        &self,
-        runtime: &std::sync::Arc<lody_runtime::DaemonRuntime>,
-        sid: &SessionId,
-        cfg: &TurnRunConfig,
-    ) -> Result<(), Error> {
-        let rt = std::sync::Arc::clone(runtime);
-        let caller = self.caller();
-        let machine = self.owner.machine.clone();
-        let ws = self.owner.ws.clone();
-        let session = sid.clone();
-        let live = tokio::task::spawn_blocking(move || {
-            rt.local_roost_input_config(&caller, &machine, &ws, &session, false)
-                .map_err(port)
-        })
-        .await
-        .map_err(|_| Error::Unconfirmed)??;
-        verify_run_config_matches_live(&live, cfg)
-    }
-
     pub(super) async fn send(&self, input: Submit) -> Result<Receipt, Error> {
         self.validate_input(&input)?;
         let composed = compose_input(&input.text, &input.quotes)?;
+        let run_config_override = input
+            .run_config
+            .as_ref()
+            .map(run_config_override_json)
+            .transpose()?;
         let target = &input.target;
         let runtime = self
             .server
@@ -267,18 +277,15 @@ impl Host {
             .active_runtime()
             .ok_or(Error::Busy)?;
         self.ensure_created_session(&runtime, &input).await?;
-        if let Some(cfg) = &input.run_config {
-            self.verify_run_config_matches_session(&runtime, &target.session_id, cfg)
-                .await?;
-        }
         let submission = runtime
             .local_roost_submission(&target.workspace_id, &target.session_id)
             .await;
         let prior = self
-            .prior(
+            .prior_with_run_config(
                 &target.session_id,
                 &input.input_id.0,
                 Some(&composed.prompt),
+                run_config_override.clone(),
             )
             .await?;
         if self
@@ -314,7 +321,11 @@ impl Host {
                 {
                     blocks.insert(0, text_block);
                 }
-                submission.bind_local_input(config, blocks)
+                let bound = submission.bind_local_input(config, blocks);
+                match run_config_override {
+                    Some(ov) => bound.with_run_config_override(ov),
+                    None => bound,
+                }
             }
         };
         let tid = TurnId(input.input_id.0.clone());

@@ -10,8 +10,9 @@ use lody_app_protocol::{
     APP_PROTOCOL_VERSION, ClientRole, DaemonStartParams, InitializeParams, InitializeResult,
     InitializedNotification, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
     METHOD_DRAFT_CLEAR, METHOD_DRAFT_SAVE, METHOD_INITIALIZE, METHOD_INITIALIZED,
-    METHOD_INPUT_ABANDON, METHOD_INPUT_RETRY, METHOD_INTERACTION_RESPOND, METHOD_QUEUE_EDIT,
-    METHOD_QUEUE_MOVE, METHOD_QUEUE_PROMOTE, METHOD_QUEUE_WITHDRAW, METHOD_WORKSPACE_ATTACH,
+    METHOD_INPUT_ABANDON, METHOD_INPUT_RETRY, METHOD_INPUT_SUBMIT, METHOD_INTERACTION_RESPOND,
+    METHOD_QUEUE_EDIT, METHOD_QUEUE_MOVE, METHOD_QUEUE_PROMOTE, METHOD_QUEUE_WITHDRAW,
+    METHOD_WORKSPACE_ATTACH,
     RequestId, WireFrame, WireFrameKind, WireFrameReassembler, error_codes, split_into_wire_chunks,
 };
 use lody_app_server::transport::start_uds_server;
@@ -198,12 +199,30 @@ async fn phase3c_canonical_commands_roundtrip_over_uds_with_real_jsonrpc_errors(
     let (cid_a, cid_b) = {
         let hub = LoroEngineHub::open_dir(&dir, machine_id.clone()).expect("open hub");
         let machine_key = format!("machine-{}", machine_id.0);
+        let mf_room = DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:mf:{}", ws.0, machine_id.0),
+        };
         hub.flock_put_batch(
             &ws,
             &DataPlaneRoom::Meta,
             &[(&["m", &machine_key, "ownerUserId"], &json!("local:owner"))],
         )
         .expect("seed machine owner");
+        hub.flock_put_batch(
+            &ws,
+            &mf_room,
+            &[(
+                &["agentConfig", "cfg-override"],
+                &json!({
+                    "id": "cfg-override",
+                    "machineId": machine_id.0,
+                    "cliType": "custom",
+                    "agentType": "codex",
+                    "enabled": true
+                }),
+            )],
+        )
+        .expect("seed override agent config");
         hub.create_loro_session_meta(
             &ws,
             sid,
@@ -668,8 +687,108 @@ async fn phase3c_canonical_commands_roundtrip_over_uds_with_real_jsonrpc_errors(
         .await;
     assert_eq!(empty_token["error"]["code"], error_codes::INVALID_PARAMS);
 
+    // input/submit with allowlisted per-turn runConfig overrides succeeds and retries idempotently.
+    let override_input_id = uuid::Uuid::from_u128(0x201).to_string();
+    let override_submit_params = json!({
+        "target": target,
+        "inputId": override_input_id,
+        "text": "override turn",
+        "mode": "queue",
+        "runConfig": {
+            "agentConfigId": "cfg-override",
+            "modeId": "plan",
+            "modelId": "model-override",
+            "configOptionValues": { "effort": "high", "fast": false },
+            "mcpServerIds": ["mcp-a"],
+            "memory": { "providerId": "nowledge-mem", "memoryId": "mem-9" },
+            "agentRoleId": "role-1",
+            "agentRoleRevision": 2
+        }
+    });
+    let override_resp = ui
+        .request(60, METHOD_INPUT_SUBMIT, override_submit_params.clone())
+        .await;
+    assert!(
+        override_resp.get("result").is_some(),
+        "override submit failed: {override_resp}"
+    );
+    let override_retry = ui
+        .request(61, METHOD_INPUT_SUBMIT, override_submit_params)
+        .await;
+    assert!(
+        override_retry.get("result").is_some(),
+        "override retry failed: {override_retry}"
+    );
+
+    // Disallowed keys, unpaired agentRoleRevision, and unknown agentConfigId fail closed.
+    for (req_id, bad_cfg) in [
+        (62, json!({ "cliType": "evil" })),
+        (63, json!({ "agentRoleSnapshot": { "name": "Spoofed" } })),
+        (64, json!({ "env": { "SECRET": "1" } })),
+        (65, json!({ "customAcp": { "command": "/bin/sh" } })),
+        (66, json!({ "agentRoleRevision": 2 })),
+        (67, json!({ "agentConfigId": "cfg-does-not-exist" })),
+    ] {
+        let bad_resp = ui
+            .request(
+                req_id,
+                METHOD_INPUT_SUBMIT,
+                json!({
+                    "target": target,
+                    "inputId": uuid::Uuid::from_u128(0x300 + u128::from(req_id)).to_string(),
+                    "text": "should fail",
+                    "mode": "queue",
+                    "runConfig": bad_cfg,
+                }),
+            )
+            .await;
+        assert_eq!(
+            bad_resp["error"]["code"],
+            error_codes::INVALID_PARAMS,
+            "req {req_id} must fail with INVALID_PARAMS: {bad_resp}"
+        );
+    }
+
     ui.close().await;
     drop(server);
     state.agent_subsystem.shutdown().await;
     state.shutdown_storage().await;
+
+    // Confirm the persisted item (in queue or already promoted to history) captured every
+    // allowlisted override and resolved cliType/agentType from the machine config store.
+    let hub = LoroEngineHub::open_dir(&dir, machine_id).expect("reopen hub");
+    let mq = hub
+        .read_loro_session_mq_entries(&ws, sid)
+        .expect("read mq entries");
+    let history = hub
+        .roost_read_raw_entries(&ws, sid)
+        .expect("read roost history");
+    let cfg = mq
+        .iter()
+        .find(|entry| entry["userTurnId"] == override_input_id)
+        .map(|entry| entry["acpSessionConfig"].clone())
+        .or_else(|| {
+            history
+                .iter()
+                .find(|entry| entry["id"] == override_input_id && entry["role"] == "user")
+                .map(|entry| entry["inputConfig"].clone())
+        })
+        .expect("persisted override input in queue or history");
+    assert_eq!(cfg["agentConfigId"], json!("cfg-override"));
+    assert_eq!(cfg["cliType"], json!("custom"));
+    assert_eq!(cfg["agentType"], json!("codex"));
+    assert_eq!(cfg["modeId"], json!("plan"));
+    assert_eq!(cfg["modelId"], json!("model-override"));
+    assert_eq!(
+        cfg["configOptionValues"],
+        json!({ "effort": "high", "fast": false })
+    );
+    assert_eq!(cfg["mcpServerIds"], json!(["mcp-a"]));
+    assert_eq!(
+        cfg["memory"],
+        json!({ "providerId": "nowledge-mem", "memoryId": "mem-9" })
+    );
+    assert_eq!(cfg["agentRoleId"], json!("role-1"));
+    assert_eq!(cfg["agentRoleRevision"], json!(2));
+    assert!(cfg.get("agentRoleSnapshot").is_none());
 }

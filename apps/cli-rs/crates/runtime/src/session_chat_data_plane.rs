@@ -55,6 +55,7 @@ pub struct LocalRoostSubmission<'a> {
     session: &'a SessionId,
     permit: tokio::sync::OwnedMutexGuard<()>,
     frozen: Option<Value>,
+    run_config_override: Option<Value>,
     blocks: Vec<Value>,
 }
 
@@ -358,6 +359,7 @@ impl DaemonRuntime {
             session,
             permit,
             frozen: None,
+            run_config_override: None,
             blocks: Vec::new(),
         }
     }
@@ -454,8 +456,14 @@ impl DaemonRuntime {
         let (input_config, items, permit) = match local_roost {
             Some((machine, submission)) => {
                 let config = self.require_local_roost(caller, machine, workspace_id, &meta)?;
-                let config =
-                    local_input::bind(config, submission.frozen, prompt, submission.blocks)?;
+                let config = local_input::bind_with_override(
+                    config,
+                    submission.frozen,
+                    submission.run_config_override.as_ref(),
+                    prompt,
+                    submission.blocks,
+                    Some((dp.as_ref(), workspace_id, machine)),
+                )?;
                 let items = config.get("inputBlocks").and_then(Value::as_array).cloned();
                 (config, items, Some(submission.permit))
             }

@@ -2,8 +2,7 @@
 //! shared by the canonical Phase 3C command adapters in `crate::next`.
 
 use lody_app_protocol::commands::{
-    ConfigOptionValue, CreateSessionParams, CreateSessionSource, QueueEditAction, QueueEditParams,
-    TurnRunConfig,
+    CreateSessionParams, CreateSessionSource, QueueEditAction, QueueEditParams, TurnRunConfig,
 };
 use lody_app_protocol::next::{
     Error, MESSAGE_BYTES, Quote, ScopeId, SessionId, Submit, check_size,
@@ -948,12 +947,10 @@ pub(crate) fn compose_input(text: &str, quotes: &[Quote]) -> Result<ComposedInpu
 pub(crate) fn validate_submit_extensions(input: &Submit) -> Result<(), Error> {
     if let Some(cfg) = &input.run_config {
         cfg.validate()?;
-        if cfg.agent_role_id.is_some()
-            || cfg.agent_role_revision.is_some()
-            || cfg.mcp_server_ids.is_some()
-            || cfg.memory.is_some()
+        if cfg.agent_role_revision.is_some()
+            && (cfg.agent_role_id.is_none() || cfg.agent_role_revision == Some(0))
         {
-            return Err(Error::Unsupported);
+            return Err(Error::InvalidRequest);
         }
     }
     if let Some(create) = &input.create_session {
@@ -990,29 +987,6 @@ pub(crate) fn derive_session_title(create: &CreateSessionParams, text: &str) -> 
         })
 }
 
-pub(crate) fn verify_run_config_matches_live(live: &Value, cfg: &TurnRunConfig) -> Result<(), Error> {
-    for (key, expected) in [
-        ("agentConfigId", cfg.agent_config_id.as_deref()),
-        ("modeId", cfg.mode_id.as_deref()),
-        ("modelId", cfg.model_id.as_deref()),
-    ] {
-        if let Some(val) = expected
-            && live.get(key).and_then(Value::as_str) != Some(val)
-        {
-            return Err(Error::Unsupported);
-        }
-    }
-    if !cfg.config_option_values.is_empty() {
-        let live_opts = live.get("configOptionValues").and_then(Value::as_object);
-        for (k, v) in &cfg.config_option_values {
-            let expected_json = match v {
-                ConfigOptionValue::String(s) => Value::String(s.clone()),
-                ConfigOptionValue::Bool(b) => Value::Bool(*b),
-            };
-            if live_opts.and_then(|o| o.get(k)) != Some(&expected_json) {
-                return Err(Error::Unsupported);
-            }
-        }
-    }
-    Ok(())
+pub(crate) fn run_config_override_json(cfg: &TurnRunConfig) -> Result<Value, Error> {
+    serde_json::to_value(cfg).map_err(|_| Error::InvalidRequest)
 }

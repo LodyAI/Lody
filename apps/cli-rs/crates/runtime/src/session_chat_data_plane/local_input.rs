@@ -86,17 +86,392 @@ fn validate_text_spans(text: &str, raw_spans: &Value) -> PortResult<()> {
     Ok(())
 }
 
-pub(super) fn bind(
+const MAX_RUN_CONFIG_ID_BYTES: usize = 256;
+const MAX_RUN_CONFIG_OPTIONS: usize = 64;
+const MAX_RUN_CONFIG_MCP_SERVERS: usize = 64;
+const MAX_MEMORY_PROVIDER_BYTES: usize = 100;
+const MAX_MEMORY_ID_BYTES: usize = 200;
+
+fn validate_run_config_str<'a>(
+    val: &'a Value,
+    label: &str,
+    max_bytes: usize,
+) -> PortResult<&'a str> {
+    let Some(raw) = val.as_str() else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("{label} must be a string"),
+        ));
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed != raw
+        || raw.len() > max_bytes
+        || raw.chars().any(char::is_control)
+    {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("invalid {label}"),
+        ));
+    }
+    Ok(raw)
+}
+
+fn verify_machine_agent_config_override(
+    lookup: Option<(&dyn DataPlaneSyncPort, &WorkspaceId, &MachineId)>,
+    target_id: &str,
+) -> PortResult<(String, String)> {
+    let Some((dp, ws, machine)) = lookup else {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "agent config override unavailable",
+        ));
+    };
+    let raw = dp
+        .read_agent_config(ws, &machine.0, target_id)?
+        .ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                "agent config not found on this machine",
+            )
+        })?;
+    if raw.get("enabled").and_then(Value::as_bool) == Some(false)
+        || raw.get("needsReview").and_then(Value::as_bool) == Some(true)
+    {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "agent config is not selectable",
+        ));
+    }
+    if let Some(raw_id) = raw.get("id").and_then(Value::as_str).map(str::trim)
+        && !raw_id.is_empty()
+        && raw_id != target_id
+    {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "agent config id mismatch",
+        ));
+    }
+    if let Some(raw_machine) = raw.get("machineId").and_then(Value::as_str).map(str::trim)
+        && !raw_machine.is_empty()
+        && raw_machine != machine.0
+    {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "agent config belongs to another machine",
+        ));
+    }
+    let cli_type = raw
+        .get("cliType")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            PortError::new(PortErrorKind::InvalidInput, "agent config missing cliType")
+        })?;
+    let agent_type = raw
+        .get("agentType")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                "agent config missing agentType",
+            )
+        })?;
+    Ok((cli_type.to_owned(), agent_type.to_owned()))
+}
+
+/// Applies strictly allowlisted per-turn `TurnRunConfig` overrides onto a
+/// verified base session config *after* the optimistic concurrency check.
+/// Rejects unknown or privileged keys (such as `cliType`, `agentType`,
+/// `agentRoleSnapshot`, `customAcp`, `env`) with `InvalidInput`, and verifies
+/// any changed `agentConfigId` against this machine's live config store.
+pub(super) fn apply_allowlisted_run_config_override(
+    base_config: &mut Value,
+    override_cfg: &Value,
+    agent_lookup: Option<(&dyn DataPlaneSyncPort, &WorkspaceId, &MachineId)>,
+) -> PortResult<()> {
+    let Some(obj) = override_cfg.as_object() else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "runConfig override must be an object",
+        ));
+    };
+    if !base_config.is_object() {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "base run config must be an object",
+        ));
+    }
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "agentConfigId"
+                | "agentRoleId"
+                | "agentRoleRevision"
+                | "modeId"
+                | "modelId"
+                | "configOptionValues"
+                | "mcpServerIds"
+                | "memory"
+        ) {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("disallowed runConfig key: {key}"),
+            ));
+        }
+    }
+
+    let mode_id = obj
+        .get("modeId")
+        .map(|v| validate_run_config_str(v, "modeId", MAX_RUN_CONFIG_ID_BYTES))
+        .transpose()?
+        .map(ToOwned::to_owned);
+    let model_id = obj
+        .get("modelId")
+        .map(|v| validate_run_config_str(v, "modelId", MAX_RUN_CONFIG_ID_BYTES))
+        .transpose()?
+        .map(ToOwned::to_owned);
+    let agent_role_id = obj
+        .get("agentRoleId")
+        .map(|v| validate_run_config_str(v, "agentRoleId", MAX_RUN_CONFIG_ID_BYTES))
+        .transpose()?
+        .map(ToOwned::to_owned);
+    let agent_role_revision = match obj.get("agentRoleRevision") {
+        Some(raw) => {
+            if agent_role_id.is_none() {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "agentRoleRevision requires agentRoleId",
+                ));
+            }
+            let Some(rev) = raw.as_u64().filter(|&n| n >= 1) else {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "agentRoleRevision must be a positive integer",
+                ));
+            };
+            Some(rev)
+        }
+        None => None,
+    };
+
+    let config_option_values = match obj.get("configOptionValues") {
+        Some(raw_opts) => {
+            let Some(opts) = raw_opts.as_object() else {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "configOptionValues must be an object",
+                ));
+            };
+            if opts.len() > MAX_RUN_CONFIG_OPTIONS {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "too many configOptionValues entries",
+                ));
+            }
+            let mut validated = serde_json::Map::with_capacity(opts.len());
+            for (k, v) in opts {
+                let key = k.trim();
+                if key.is_empty()
+                    || key != k
+                    || k.len() > MAX_RUN_CONFIG_ID_BYTES
+                    || k.chars().any(char::is_control)
+                {
+                    return Err(PortError::new(
+                        PortErrorKind::InvalidInput,
+                        "invalid configOptionValues key",
+                    ));
+                }
+                let clean = match v {
+                    Value::Bool(b) => Value::Bool(*b),
+                    Value::String(s) => {
+                        if s.len() > MAX_RUN_CONFIG_ID_BYTES || s.chars().any(char::is_control) {
+                            return Err(PortError::new(
+                                PortErrorKind::InvalidInput,
+                                "invalid configOptionValues string value",
+                            ));
+                        }
+                        Value::String(s.clone())
+                    }
+                    _ => {
+                        return Err(PortError::new(
+                            PortErrorKind::InvalidInput,
+                            "configOptionValues values must be strings or booleans",
+                        ));
+                    }
+                };
+                validated.insert(k.clone(), clean);
+            }
+            Some(validated)
+        }
+        None => None,
+    };
+
+    let mcp_server_ids = match obj.get("mcpServerIds") {
+        Some(raw_ids) => {
+            let Some(ids) = raw_ids.as_array() else {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "mcpServerIds must be an array",
+                ));
+            };
+            if ids.len() > MAX_RUN_CONFIG_MCP_SERVERS {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "too many mcpServerIds entries",
+                ));
+            }
+            let mut clean = Vec::with_capacity(ids.len());
+            for raw_id in ids {
+                let id = validate_run_config_str(raw_id, "mcpServerIds[]", MAX_RUN_CONFIG_ID_BYTES)?;
+                if clean.iter().any(|prev: &Value| prev.as_str() == Some(id)) {
+                    return Err(PortError::new(
+                        PortErrorKind::InvalidInput,
+                        "duplicate mcpServerIds entry",
+                    ));
+                }
+                clean.push(Value::String(id.to_owned()));
+            }
+            Some(Value::Array(clean))
+        }
+        None => None,
+    };
+
+    let memory = match obj.get("memory") {
+        Some(raw_mem) => {
+            let Some(mem_obj) = raw_mem.as_object() else {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "memory must be an object",
+                ));
+            };
+            for k in mem_obj.keys() {
+                if !matches!(k.as_str(), "providerId" | "memoryId") {
+                    return Err(PortError::new(
+                        PortErrorKind::InvalidInput,
+                        format!("disallowed memory key: {k}"),
+                    ));
+                }
+            }
+            let (Some(raw_provider), Some(raw_id)) =
+                (mem_obj.get("providerId"), mem_obj.get("memoryId"))
+            else {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "memory requires providerId and memoryId",
+                ));
+            };
+            let provider_id = validate_run_config_str(
+                raw_provider,
+                "memory.providerId",
+                MAX_MEMORY_PROVIDER_BYTES,
+            )?;
+            let memory_id =
+                validate_run_config_str(raw_id, "memory.memoryId", MAX_MEMORY_ID_BYTES)?;
+            let binding = json!({
+                "providerId": provider_id,
+                "memoryId": memory_id,
+            });
+            let validated_env = crate::memory_providers::memory_environment(Some(&binding))?;
+            drop(validated_env);
+            Some(binding)
+        }
+        None => None,
+    };
+
+    let agent_override = match obj.get("agentConfigId") {
+        Some(raw_id) => {
+            let target_id =
+                validate_run_config_str(raw_id, "agentConfigId", MAX_RUN_CONFIG_ID_BYTES)?;
+            let current_id = base_config
+                .get("agentConfigId")
+                .and_then(Value::as_str)
+                .map(str::trim);
+            if current_id != Some(target_id) {
+                let (cli_type, agent_type) =
+                    verify_machine_agent_config_override(agent_lookup, target_id)?;
+                Some((target_id.to_owned(), cli_type, agent_type))
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+
+    let Some(base_obj) = base_config.as_object_mut() else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "base run config must be an object",
+        ));
+    };
+    if let Some((agent_id, cli_type, agent_type)) = agent_override {
+        base_obj.insert("agentConfigId".to_owned(), Value::String(agent_id));
+        base_obj.insert("cliType".to_owned(), Value::String(cli_type));
+        base_obj.insert("agentType".to_owned(), Value::String(agent_type));
+    }
+    if let Some(mode) = mode_id {
+        base_obj.insert("modeId".to_owned(), Value::String(mode));
+    }
+    if let Some(model) = model_id {
+        base_obj.insert("modelId".to_owned(), Value::String(model));
+    }
+    if let Some(opts) = config_option_values
+        && !opts.is_empty()
+    {
+        let entry = base_obj
+            .entry("configOptionValues".to_owned())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if !entry.is_object() {
+            *entry = Value::Object(serde_json::Map::new());
+        }
+        if let Some(target_opts) = entry.as_object_mut() {
+            target_opts.extend(opts);
+        }
+    }
+    if let Some(mcp_ids) = mcp_server_ids {
+        base_obj.insert("mcpServerIds".to_owned(), mcp_ids);
+    }
+    if let Some(mem) = memory {
+        base_obj.insert("memory".to_owned(), mem);
+    }
+    if let Some(role_id) = agent_role_id {
+        let same_role =
+            base_obj.get("agentRoleId").and_then(Value::as_str) == Some(role_id.as_str());
+        let same_rev =
+            base_obj.get("agentRoleRevision").and_then(Value::as_u64) == agent_role_revision;
+        base_obj.insert("agentRoleId".to_owned(), Value::String(role_id));
+        if let Some(rev) = agent_role_revision {
+            base_obj.insert("agentRoleRevision".to_owned(), json!(rev));
+            if !same_role || !same_rev {
+                base_obj.remove("agentRoleSnapshot");
+            }
+        } else if !same_role {
+            base_obj.remove("agentRoleRevision");
+            base_obj.remove("agentRoleSnapshot");
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn bind_with_override(
     mut config: Value,
     frozen: Option<Value>,
+    override_cfg: Option<&Value>,
     text: &str,
     mut blocks: Vec<Value>,
+    agent_lookup: Option<(&dyn DataPlaneSyncPort, &WorkspaceId, &MachineId)>,
 ) -> PortResult<Value> {
     if frozen.is_some_and(|captured| captured != config) {
         return Err(PortError::new(
             PortErrorKind::Conflict,
             "local run settings changed",
         ));
+    }
+    if let Some(ov) = override_cfg {
+        apply_allowlisted_run_config_override(&mut config, ov, agent_lookup)?;
     }
     config["prompt"] = json!(text);
     if !blocks.is_empty() {
@@ -117,6 +492,16 @@ pub(super) fn bind(
         config["inputBlocks"] = Value::Array(blocks);
     }
     Ok(config)
+}
+
+#[cfg(test)]
+pub(super) fn bind(
+    config: Value,
+    frozen: Option<Value>,
+    text: &str,
+    blocks: Vec<Value>,
+) -> PortResult<Value> {
+    bind_with_override(config, frozen, None, text, blocks, None)
 }
 
 impl DaemonRuntime {
@@ -177,6 +562,25 @@ impl DaemonRuntime {
             }
         }
         Ok(session.config)
+    }
+
+    /// Applies a strictly allowlisted per-turn `TurnRunConfig` override onto a
+    /// base local Roost input config using this daemon's live agent config store.
+    pub fn apply_local_roost_run_config_override(
+        &self,
+        base_config: &mut Value,
+        override_cfg: &Value,
+        ws: &WorkspaceId,
+        machine: &MachineId,
+    ) -> PortResult<()> {
+        if &self.deps.machine_id != machine {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "local machine mismatch",
+            ));
+        }
+        let lookup = self.data_plane.as_deref().map(|dp| (dp, ws, machine));
+        apply_allowlisted_run_config_override(base_config, override_cfg, lookup)
     }
 
     /// Only the verified local human's drafts are visible.
@@ -300,6 +704,14 @@ impl Session<'_> {
 }
 
 impl LocalRoostSubmission<'_> {
+    /// Attaches a strictly allowlisted per-turn `TurnRunConfig` override. The
+    /// base `frozen` config check still runs first, so concurrent Meta drift
+    /// continues to fail closed with `Conflict`.
+    pub fn with_run_config_override(mut self, override_cfg: Value) -> Self {
+        self.run_config_override = Some(override_cfg);
+        self
+    }
+
     /// Stop and interrupt-and-send have different queue semantics. Serialize
     /// the pause with local admissions so newer drafts never inherit this Stop.
     pub(super) async fn stop(
@@ -388,6 +800,7 @@ impl LocalRoostSubmission<'_> {
     ) -> PortResult<bool> {
         let mut submission = self;
         let frozen = submission.frozen.take();
+        let run_config_override = submission.run_config_override.take();
         let blocks = std::mem::take(&mut submission.blocks);
         submission
             .write(caller, machine, move |s, permit| {
@@ -404,7 +817,14 @@ impl LocalRoostSubmission<'_> {
                 s.daemon.tonbo_hold.mark_activity("user-turn");
                 let item = json!({
                     "userTurnId":input.0, "userId":s.uid, "task":text,
-                    "acpSessionConfig":bind(s.config.clone(), frozen, &text, blocks)?,
+                    "acpSessionConfig":bind_with_override(
+                        s.config.clone(),
+                        frozen,
+                        run_config_override.as_ref(),
+                        &text,
+                        blocks,
+                        Some((s.data.as_ref(), s.ws, &s.daemon.deps.machine_id)),
+                    )?,
                     "timestamp":s.daemon.deps.clock.now_iso_utc(),
                     "createdAt":s.daemon.deps.clock.now_epoch_ms().as_i64(),
                 });
@@ -463,6 +883,7 @@ impl LocalRoostSubmission<'_> {
     ) -> PortResult<bool> {
         let mut submission = self;
         let frozen = submission.frozen.take();
+        let run_config_override = submission.run_config_override.take();
         let blocks = std::mem::take(&mut submission.blocks);
         let result = submission
             .write(caller, machine, move |s, _permit| {
@@ -482,7 +903,14 @@ impl LocalRoostSubmission<'_> {
                     return Err(unconfirmed());
                 }
                 s.daemon.tonbo_hold.mark_activity("user-turn");
-                let input_config = bind(s.config.clone(), frozen, &text, blocks)?;
+                let input_config = bind_with_override(
+                    s.config.clone(),
+                    frozen,
+                    run_config_override.as_ref(),
+                    &text,
+                    blocks,
+                    Some((s.data.as_ref(), s.ws, &s.daemon.deps.machine_id)),
+                )?;
                 let items = input_config
                     .get("inputBlocks")
                     .and_then(Value::as_array)
@@ -497,7 +925,7 @@ impl LocalRoostSubmission<'_> {
                     status: status.to_string(),
                     text: text.clone(),
                     items,
-                    input_config,
+                    input_config: input_config.clone(),
                     timestamp: s.daemon.deps.clock.now_iso_utc(),
                     e2ee_intent: None,
                     derived_from: None,
@@ -525,13 +953,29 @@ impl LocalRoostSubmission<'_> {
                     prompt: text,
                     input_blocks,
                     mcp_server_ids,
-                    agent_config_id: s.meta.agent_config_id,
-                    cli_type: Some(s.meta.cli_type),
-                    agent_type: Some(s.meta.agent_type),
-                    mode_id: s.config["modeId"].as_str().map(str::to_owned),
-                    model_id: s.config["modelId"].as_str().map(str::to_owned),
-                    config_option_values: s.config["configOptionValues"]
-                        .as_object()
+                    agent_config_id: lody_ports::read_turn_agent_config_id(Some(&input_config))
+                        .or(s.meta.agent_config_id),
+                    cli_type: input_config
+                        .get("cliType")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .or(Some(s.meta.cli_type)),
+                    agent_type: input_config
+                        .get("agentType")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .or(Some(s.meta.agent_type)),
+                    mode_id: input_config
+                        .get("modeId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    model_id: input_config
+                        .get("modelId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    config_option_values: input_config
+                        .get("configOptionValues")
+                        .and_then(Value::as_object)
                         .into_iter()
                         .flatten()
                         .map(|(k, v)| (k.clone(), v.clone()))
@@ -1909,5 +2353,198 @@ mod tests {
         assert!(hub.read_loro_session_mq_entries(&ws, &sid.0)?.is_empty());
         runtime.shutdown().await;
         Ok(())
+    }
+
+    #[test]
+    fn apply_allowlisted_run_config_override_preserves_drift_check_and_rejects_privileged_keys() {
+        let machine = MachineId("m-local".into());
+        let ws = WorkspaceId("lw_override".into());
+        let hub = LoroEngineHub::in_memory(machine.clone());
+        let mf_room = DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:mf:{}", ws.0, machine.0),
+        };
+        hub.flock_put_batch(
+            &ws,
+            &mf_room,
+            &[
+                (
+                    &["agentConfig", "cfg-alt"],
+                    &json!({
+                        "id": "cfg-alt",
+                        "machineId": machine.0,
+                        "cliType": "custom",
+                        "agentType": "codex",
+                        "enabled": true
+                    }),
+                ),
+                (
+                    &["agentConfig", "cfg-disabled"],
+                    &json!({
+                        "id": "cfg-disabled",
+                        "machineId": machine.0,
+                        "cliType": "custom",
+                        "agentType": "codex",
+                        "enabled": false
+                    }),
+                ),
+                (
+                    &["agentConfig", "cfg-other-machine"],
+                    &json!({
+                        "id": "cfg-other-machine",
+                        "machineId": "m-other",
+                        "cliType": "custom",
+                        "agentType": "codex",
+                        "enabled": true
+                    }),
+                ),
+                (
+                    &["agentConfig", "cfg-review"],
+                    &json!({
+                        "id": "cfg-review",
+                        "machineId": machine.0,
+                        "cliType": "custom",
+                        "agentType": "codex",
+                        "needsReview": true
+                    }),
+                ),
+            ],
+        )
+        .expect("seed agent configs");
+
+        let base = json!({
+            "cliType": "builtin",
+            "agentType": "claude",
+            "agentConfigId": "cfg-base",
+            "modelId": "model-base",
+            "modeId": "default",
+            "configOptionValues": { "keep": true, "effort": "low" },
+            "agentRoleId": "role-old",
+            "agentRoleRevision": 1,
+            "agentRoleSnapshot": { "name": "Old Role" }
+        });
+
+        // Concurrent Meta drift still fails closed with Conflict even when override is supplied.
+        let mut drifted = base.clone();
+        drifted["modelId"] = json!("model-drifted");
+        let drift_err = bind_with_override(
+            drifted,
+            Some(base.clone()),
+            Some(&json!({ "modelId": "model-override" })),
+            "hello",
+            Vec::new(),
+            Some((hub.as_ref(), &ws, &machine)),
+        )
+        .expect_err("drift must fail closed");
+        assert_eq!(drift_err.kind, PortErrorKind::Conflict);
+
+        // Allowlisted overrides apply cleanly and resolve cliType/agentType from machine store.
+        let applied = bind_with_override(
+            base.clone(),
+            Some(base.clone()),
+            Some(&json!({
+                "agentConfigId": "cfg-alt",
+                "modelId": "model-override",
+                "modeId": "plan",
+                "configOptionValues": { "effort": "high", "fast": false },
+                "mcpServerIds": ["mcp-a", "mcp-b"],
+                "memory": { "providerId": "nowledge-mem", "memoryId": "mem-42" },
+                "agentRoleId": "role-new",
+                "agentRoleRevision": 3
+            })),
+            "hello",
+            Vec::new(),
+            Some((hub.as_ref(), &ws, &machine)),
+        )
+        .expect("allowlisted override");
+        assert_eq!(applied["agentConfigId"], json!("cfg-alt"));
+        assert_eq!(applied["cliType"], json!("custom"));
+        assert_eq!(applied["agentType"], json!("codex"));
+        assert_eq!(applied["modelId"], json!("model-override"));
+        assert_eq!(applied["modeId"], json!("plan"));
+        assert_eq!(
+            applied["configOptionValues"],
+            json!({ "keep": true, "effort": "high", "fast": false })
+        );
+        assert_eq!(applied["mcpServerIds"], json!(["mcp-a", "mcp-b"]));
+        assert_eq!(
+            applied["memory"],
+            json!({ "providerId": "nowledge-mem", "memoryId": "mem-42" })
+        );
+        assert_eq!(applied["agentRoleId"], json!("role-new"));
+        assert_eq!(applied["agentRoleRevision"], json!(3));
+        assert!(
+            applied.get("agentRoleSnapshot").is_none(),
+            "changing role/revision must drop stale agentRoleSnapshot"
+        );
+
+        // Switching agentRoleId without revision drops stale revision and snapshot.
+        let role_only = bind_with_override(
+            base.clone(),
+            Some(base.clone()),
+            Some(&json!({ "agentRoleId": "role-solo" })),
+            "hello",
+            Vec::new(),
+            None,
+        )
+        .expect("role-only override");
+        assert_eq!(role_only["agentRoleId"], json!("role-solo"));
+        assert!(role_only.get("agentRoleRevision").is_none());
+        assert!(role_only.get("agentRoleSnapshot").is_none());
+
+        // Same agentConfigId requires no lookup context.
+        let same_cfg = bind_with_override(
+            base.clone(),
+            Some(base.clone()),
+            Some(&json!({ "agentConfigId": "cfg-base", "mcpServerIds": [] })),
+            "hello",
+            Vec::new(),
+            None,
+        )
+        .expect("same agentConfigId with empty mcpServerIds");
+        assert_eq!(same_cfg["agentConfigId"], json!("cfg-base"));
+        assert_eq!(same_cfg["mcpServerIds"], json!([]));
+
+        // Disallowed/privileged keys fail closed with InvalidInput and never mutate base.
+        for bad in [
+            json!({ "cliType": "custom" }),
+            json!({ "agentType": "evil" }),
+            json!({ "agentRoleSnapshot": { "name": "Spoofed" } }),
+            json!({ "customAcp": { "command": "/bin/sh" } }),
+            json!({ "env": { "SECRET": "1" } }),
+            json!({ "agentRoleRevision": 2 }),
+            json!({ "agentRoleId": "r1", "agentRoleRevision": 0 }),
+            json!({ "memory": { "providerId": "nowledge-mem", "memoryId": "m", "token": "x" } }),
+            json!({ "memory": { "providerId": "untrusted-mem", "memoryId": "m" } }),
+            json!({ "mcpServerIds": ["dup", "dup"] }),
+            json!({ "configOptionValues": { "bad": 42 } }),
+        ] {
+            let mut candidate = base.clone();
+            let err = apply_allowlisted_run_config_override(
+                &mut candidate,
+                &bad,
+                Some((hub.as_ref(), &ws, &machine)),
+            )
+            .expect_err(&format!("must reject {bad}"));
+            assert_eq!(err.kind, PortErrorKind::InvalidInput, "bad={bad}");
+            assert_eq!(candidate, base, "failed override must not mutate base");
+        }
+
+        // Changed agentConfigId must exist, be enabled/selectable, and belong to this machine.
+        for (bad_id, expected_kind) in [
+            ("cfg-missing", PortErrorKind::InvalidInput),
+            ("cfg-disabled", PortErrorKind::InvalidInput),
+            ("cfg-review", PortErrorKind::InvalidInput),
+            ("cfg-other-machine", PortErrorKind::Forbidden),
+        ] {
+            let mut candidate = base.clone();
+            let err = apply_allowlisted_run_config_override(
+                &mut candidate,
+                &json!({ "agentConfigId": bad_id }),
+                Some((hub.as_ref(), &ws, &machine)),
+            )
+            .expect_err(&format!("must reject {bad_id}"));
+            assert_eq!(err.kind, expected_kind, "bad_id={bad_id}");
+            assert_eq!(candidate, base);
+        }
     }
 }
