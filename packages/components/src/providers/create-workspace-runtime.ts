@@ -2949,6 +2949,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
 
   const {
     requestSessionAutomationControl,
+    requestSessionInteractions,
     requestSessionLiveStatus,
     requestSessionCancel,
     requestSessionSteer,
@@ -7416,6 +7417,10 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   };
   const isEagerSyncSessionVisible = (sessionId: SessionId): boolean =>
     eagerSyncVisibleSessionIds?.has(sessionId) ?? false;
+  const requestSessionPrefetch = (sessionId: SessionId) => {
+    if (disposePromise) return;
+    backgroundSyncCoordinator?.requestPrefetch(sessionId);
+  };
 
   const beginBackgroundSyncCoordinator = () => {
     if (backgroundSyncCoordinator || backgroundSyncCoordinatorStartPromise || disposePromise) {
@@ -8199,6 +8204,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       }),
     setLocalMachineId,
     setEagerSyncVisibleSessionIds,
+    requestSessionPrefetch,
     setAuthToken,
     subscribePromptSuggestion: (machineId, sessionId, listener) =>
       promptSuggestions.subscribeSession(machineId, sessionId, listener),
@@ -8245,7 +8251,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     withScheduleStore: async <T>(
       id: string,
       fn: (store: ScheduleDocStore) => Promise<T> | T,
-      options?: { create?: boolean }
+      options?: { create?: boolean; deletion?: boolean }
     ): Promise<T> => {
       // A provisional ordinary Repo is for local input/read access, not for
       // accepting a scheduled body into a namespace that E2EE may retire.
@@ -8281,6 +8287,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     subscribeMachineAcpBinaryProgress,
     getMachineAcpBinaryProgress,
     requestSessionAutomationControl,
+    requestSessionInteractions,
     requestSessionLiveStatus,
     requestSessionCancel,
     requestSessionSteer,

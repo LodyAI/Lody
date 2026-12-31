@@ -1,10 +1,10 @@
 import {
   canReadWorkspaceBot,
-  findBotMemberChatSession,
   getSessionRoomId,
   isBotBackgroundContextSession,
+  isOwnedActivePrimaryBot,
   readWorkspaceBotFromFlock,
-  verifyWorkspaceBotOwnership,
+  verifyWorkspaceBot,
   type BotId,
   type SessionId,
   type SessionInputBlock,
@@ -90,7 +90,6 @@ export async function resolveBotMentionsPromptHeader(args: {
   readonly requesterUserId?: string;
   readonly inputBlocks: readonly SessionInputBlock[];
   readonly authoredInputBlocks?: readonly SessionInputBlock[];
-  readonly listSessionMetas?: () => Promise<readonly SessionMeta[]>;
   readonly resolveUserDisplayName?: (userId: string) => Promise<string | undefined>;
 }): Promise<string | undefined> {
   const {
@@ -100,7 +99,6 @@ export async function resolveBotMentionsPromptHeader(args: {
     requesterUserId,
     inputBlocks,
     authoredInputBlocks,
-    listSessionMetas,
     resolveUserDisplayName,
   } = args;
 
@@ -136,27 +134,15 @@ export async function resolveBotMentionsPromptHeader(args: {
   );
   if (!flockSnapshot) return undefined;
   const { callerBot, mentionedBots } = flockSnapshot;
-  const isOwnPrimaryBot = Boolean(
-    callerBot &&
-    !callerBot.isArchived &&
-    callerBot.kind === 'primary' &&
-    callerBot.ownerUserId === normalizedRequester &&
-    verifyWorkspaceBotOwnership(callerBot, workspaceId)
+  const isOwnPrimaryBot = isOwnedActivePrimaryBot(
+    verifyWorkspaceBot(callerBot, workspaceId),
+    normalizedRequester
   );
-
-  let cachedSessionMetas: readonly SessionMeta[] | undefined;
-  const getSessionMetas = async (): Promise<readonly SessionMeta[]> => {
-    if (!listSessionMetas) return [];
-    cachedSessionMetas ??= await listSessionMetas().catch(() => []);
-    return cachedSessionMetas;
-  };
 
   const lines: string[] = [];
   for (const ref of refs) {
-    const bot = mentionedBots.get(ref.botId);
-    if (!bot || bot.isArchived) continue;
-    if (!canReadWorkspaceBot(bot, normalizedRequester)) continue;
-    if (!verifyWorkspaceBotOwnership(bot, workspaceId)) continue;
+    const bot = verifyWorkspaceBot(mentionedBots.get(ref.botId), workspaceId);
+    if (!bot || bot.isArchived || !canReadWorkspaceBot(bot, normalizedRequester)) continue;
 
     const displayLabel = sanitizeInline(ref.label || bot.name);
     const botName = sanitizeInline(bot.name);
@@ -196,25 +182,16 @@ export async function resolveBotMentionsPromptHeader(args: {
       ? await resolveUserDisplayName(bot.ownerUserId).catch(() => undefined)
       : undefined;
     const ownerPart = ownerName ? `, owner: "${sanitizeInline(ownerName)}"` : '';
-    const memberSession = findBotMemberChatSession(
-      await getSessionMetas(),
-      bot,
-      normalizedRequester
-    );
-    if (isOwnPrimaryBot) {
-      const memberSessionPart = memberSession
-        ? `; or \`lody_session_chat\` with \`sessionId: "${memberSession.id}"\``
-        : '';
+    if (bot.activeSessionId === sessionId) {
       lines.push(
-        `- [Bot: ${displayLabel} (botId: ${bot.id})] — Shared Team Bot (name: "${botName}"${ownerPart})${descPart}. Reach via \`lody_bot_request\` with \`action: "send"\`, \`targetBotId: "${bot.id}"\`, \`prompt\`, and optional \`kind\` (\`"notify"\` or \`"request"\`)${memberSessionPart}.`
-      );
-    } else if (memberSession) {
-      lines.push(
-        `- [Bot: ${displayLabel} (botId: ${bot.id})] — Shared Team Bot (name: "${botName}"${ownerPart})${descPart} (sessionId: "${memberSession.id}"). Reach via \`lody_session_chat\` with \`sessionId: "${memberSession.id}"\`.`
+        `- [Bot: ${displayLabel} (botId: ${bot.id})] — This Bot (current shared conversation).`
       );
     } else {
+      const requestFallback = isOwnPrimaryBot
+        ? `, or \`lody_bot_request\` with \`action: "send"\`, \`targetBotId: "${bot.id}"\`, \`prompt\`, and optional \`kind\` (\`"notify"\` or \`"request"\`)`
+        : '';
       lines.push(
-        `- [Bot: ${displayLabel} (botId: ${bot.id})] — Shared Team Bot (name: "${botName}"${ownerPart})${descPart}. No direct conversation exists yet; the user can open this Team Bot once to start one, or message it from their Primary Bot.`
+        `- [Bot: ${displayLabel} (botId: ${bot.id})] — Shared Team Bot (name: "${botName}"${ownerPart})${descPart} (sessionId: "${bot.activeSessionId}"). Reach via \`lody_session_chat\` with \`sessionId: "${bot.activeSessionId}"\`${requestFallback}.`
       );
     }
   }

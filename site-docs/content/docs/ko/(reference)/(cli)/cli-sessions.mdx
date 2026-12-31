@@ -99,10 +99,13 @@ echo '{"text":"CI build #412 failed on linux-x64"}' | \
 | --- | --- |
 | `lody project add [path]` | 이 머신에 로컬 프로젝트 디렉터리 등록 |
 | `lody project list` | 로컬 데몬을 통한 로컬 프로젝트 목록 또는 클라우드 워크스페이스 카탈로그 조회 |
+| `lody project rename <project> <name>` | Lody에 표시되는 프로젝트 이름 변경 (ID, 이름 또는 경로로 지정) |
 | `lody project delete` | 등록된 로컬 프로젝트 제거 |
 
 ```bash
 lody project add .
+lody project add ./api --name "Billing API"
+lody project rename ./api "Payments API"
 lody project list
 lody project list --workspace my-team --kind local --machine build-box --json
 lody project list --workspace my-team --kind github --all-pages --json

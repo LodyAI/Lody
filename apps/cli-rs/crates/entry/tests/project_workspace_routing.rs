@@ -751,8 +751,46 @@ fn cli_and_ipc_route_to_each_workspace_before_and_after_restart() {
         .map(|w| w["workspaceId"].as_str().unwrap())
         .collect();
     assert_eq!(listed_all_ws, vec![A, B]);
-    // Clean up shared-all from A and B so the assertions below stay unchanged.
     let shared_all_id = added_all["result"]["localProjectId"].as_str().unwrap();
+    // A name is the workspace's own, and adding the folder again keeps it.
+    let rename = |name: &str| {
+        project_control(
+            &daemon,
+            json!({
+                "type": "local-project/rename", "workspaceId": A,
+                "localProjectId": shared_all_id, "name": name,
+            }),
+        )
+    };
+    assert_eq!(rename("  My \n app ")["result"]["name"], "My app");
+    let meta = daemon.meta.as_ref().unwrap();
+    let (status, body) = send_unix_http(
+        Path::new(&meta.control_socket_path),
+        "POST",
+        "/project-control",
+        meta.token.as_deref(),
+        Some(&json!({
+            "type": "local-project/rename", "workspaceId": A,
+            "localProjectId": shared_all_id, "name": "  ",
+        })),
+    )
+    .unwrap();
+    assert_eq!(status, 400, "{body}");
+    for (workspace, name) in [(A, "My app"), (B, "shared-all")] {
+        let added = project_control(
+            &daemon,
+            json!({"type": "local-project/add", "rootPath": shared_all, "workspace": workspace}),
+        );
+        assert_eq!(added["result"]["name"], name, "{added}");
+    }
+    let named = project_control(
+        &daemon,
+        json!({
+            "type": "local-project/add", "rootPath": shared_all, "workspace": A, "name": "Named",
+        }),
+    );
+    assert_eq!(named["result"]["name"], "Named", "{named}");
+    // Clean up shared-all from A and B so the assertions below stay unchanged.
     for ws in [A, B] {
         let rm = project_control(
             &daemon,

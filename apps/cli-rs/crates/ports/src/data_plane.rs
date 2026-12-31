@@ -2673,6 +2673,20 @@ pub trait DataPlaneSyncPort: Send + Sync {
     fn republish_machine_agents(&self, _workspace_id: &WorkspaceId) -> PortResult<bool> {
         Ok(false)
     }
+
+    /// Re-publishes this machine's authoritative private Agent configs through
+    /// the per-workspace circuit breaker, returning whether any row changed and
+    /// any timer delay (ms) the caller should schedule for `OPEN -> HALF_OPEN`
+    /// probe or `HALF_OPEN` settle.
+    fn republish_machine_agents_scheduled(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<AgentRepublishStep> {
+        Ok(AgentRepublishStep {
+            published: self.republish_machine_agents(workspace_id)?,
+            next_timer_ms: None,
+        })
+    }
     /// Removes a legacy `["sessionLaunchConfig", session_id]` row from this machine's
     /// `MachineFlock` document when a session is permanently deleted. Returns `Ok(true)`
     /// iff a row existed and was deleted.
@@ -2684,6 +2698,12 @@ pub trait DataPlaneSyncPort: Send + Sync {
     ) -> PortResult<bool> {
         Ok(false)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AgentRepublishStep {
+    pub published: bool,
+    pub next_timer_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -110,7 +110,7 @@ describe('BotTaskBoardView', () => {
       sessions,
       childSessionsByParent: buildChildSessionsByParent(sessions),
       coordinatorSessionId: coordinatorId,
-      currentUserId: 'user-1',
+      sessionScope: { kind: 'owner_only', ownerUserId: 'user-1' },
       liveSessionStatuses: new Map(),
       sendStates: {},
       workItems: {
@@ -262,7 +262,7 @@ describe('BotTaskBoardView', () => {
       sessions,
       childSessionsByParent: buildChildSessionsByParent(sessions),
       coordinatorSessionId: coordinatorId,
-      currentUserId: 'user-1',
+      sessionScope: { kind: 'owner_only', ownerUserId: 'user-1' },
       liveSessionStatuses: new Map([['sess-plain', { type: 'running' } as SessionStatus]]),
       sendStates: {},
       workItems: {

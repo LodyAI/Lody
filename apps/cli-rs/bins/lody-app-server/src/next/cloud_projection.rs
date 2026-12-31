@@ -92,6 +92,7 @@ impl HistoryProjection {
                 message: row.message.clone(),
                 before: row.before.clone(),
                 after: row.after.clone(),
+                loro_idx: row.loro_idx,
             });
             let (revision, partial) = (frame.revision, frame.partial);
             let src = Source {

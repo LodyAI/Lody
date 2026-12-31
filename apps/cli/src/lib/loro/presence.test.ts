@@ -202,6 +202,22 @@ describe('presence replica and local-origin contracts', () => {
     }
   });
 
+  it('publishes and refreshes minimal presence for a legacy 32-hex machine ID', () => {
+    const machineId = '0123456789abcdef'.repeat(2) as MachineId;
+    const replica = new PresenceReplica(REMOTE_INSTANCE_ID, { minimal: true });
+    try {
+      replica.setMachineOnline(machineId, 0);
+      const readMachine = (now: number) =>
+        findFreshMachinePresenceState(replica.getPresenceStates(), machineId, now);
+      expect(readMachine(0)?.updatedAt).toBe(0);
+
+      replica.heartbeat(LODY_PRESENCE_HEARTBEAT_MS);
+      expect(readMachine(LODY_PRESENCE_HEARTBEAT_MS)?.updatedAt).toBe(LODY_PRESENCE_HEARTBEAT_MS);
+    } finally {
+      replica.destroy();
+    }
+  });
+
   it('discards invalid IDs throughout publish, heartbeat and clear without wire bytes', () => {
     for (const instance of [
       REMOTE_INSTANCE_ID,
@@ -212,6 +228,9 @@ describe('presence replica and local-origin contracts', () => {
       const detach = replica.store.subscribeLocalUpdates((bytes) => wire.push(bytes));
       try {
         replica.setMachineOnline('private machine /path' as MachineId, 100);
+        for (const invalid of ['a'.repeat(31), 'a'.repeat(33), 'A'.repeat(32), 'g'.repeat(32)]) {
+          replica.setMachineOnline(invalid as MachineId, 100);
+        }
         for (const sessionId of [
           'private session /path',
           '1790000000000-privateroadmap',

@@ -1149,6 +1149,12 @@ export class Lody {
     return this.runtime.getMessageHandler()?.hasAutomationSessionWork(sessionId) ?? true;
   }
 
+  sessionInteractions(sessionId: SessionId, command: import('@lody/shared').InteractionCommand) {
+    const handler = this.runtime.getMessageHandler();
+    if (!handler) throw new Error('Session owner unavailable');
+    return handler.sessionInteractions(sessionId, command);
+  }
+
   getAutomationSessionAuthority() {
     const handler = this.runtime.getMessageHandler();
     if (!handler) throw new Error('AUTOMATION_SESSION_OWNER_UNAVAILABLE');

@@ -1,6 +1,6 @@
 ---
 title: "Worktree"
-description: "Как Lody использует изолированные Git worktree для GitHub, GitLab и локальных Git-проектов — включая структуру каталогов, скрипты setup/cleanup и правила автоматической очистки при архивации."
+description: "Как Lody изолирует Git worktree для GitHub, GitLab и локальных проектов: структура папок, скрипты setup/cleanup и автоочистка при архивации."
 ---
 
 # Worktree
@@ -156,5 +156,11 @@ Remove-Item -Recurse -Force node_modules, .next -ErrorAction SilentlyContinue
   </Card>
   <Card href="/ru/docs/local-project" title="Локальные проекты">
     Посмотрите, как локальные Git-проекты выбирают локальные и удалённые ветки при создании worktree.
+  </Card>
+  <Card href="/ru/blog/guides/mobile-conductor-alternative/" title="Мобильная альтернатива Conductor для параллельных Git worktree">
+    Сравнение рабочих пространств с параллельными Git worktree для десктопа и мобильных.
+  </Card>
+  <Card href="/ru/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/" title="Как оркестрировать любых кодинг-агентов в Lody">
+    Координируйте несколько агентов и параллельные worktree-сессии из одного диалога.
   </Card>
 </Cards>

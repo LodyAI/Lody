@@ -5,7 +5,7 @@ import type {
   SessionMeta,
   SessionStatus,
 } from '@lody/shared';
-import { resolveProjectRepoLabel } from '@lody/shared';
+import { isAttachedConversation, resolveProjectRepoLabel } from '@lody/shared';
 import type { TaskListTask, TaskListTaskOwner } from '@/components/task-list';
 import { getLineChangeDeltaForScope, type LineChangeScope } from '@/lib/file-change-category';
 import { getLatestPullRequestInfo } from './session-list-rows';
@@ -140,7 +140,7 @@ export function getEffectiveSessionActivitySummary(
   return {
     isWorking,
     isWaitingPermission,
-    hasUnreadMessages,
+    hasUnreadMessages: !isAttachedConversation(session) && hasUnreadMessages,
     latestMessageAt,
   };
 }

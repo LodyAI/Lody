@@ -56,7 +56,7 @@ export class PluginQueryRegistry {
       current?.abort();
       const controller = new AbortController();
       current = controller;
-      update({ status: 'loading' });
+      if (snapshot.status !== 'ready') update({ status: 'loading' });
       void Promise.resolve()
         .then(() => {
           controller.signal.throwIfAborted();

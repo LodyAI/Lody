@@ -50,7 +50,7 @@ Screenshot notes live in
 - The hero and closing section share `landing-hero-download.tsx` and
   `landing-platform-download.ts`. The unhydrated primary link opens the
   localized all-platform page. Keep one download action, with other platforms
-  and Intel Mac as text links. Link to GitHub in the header and beside
+  as a text link; macOS is Apple silicon only. Link to GitHub in the header and beside
   the hero download. Keep the Web App,
   X and Discord links in the footer, and the install command at `#connect`.
 - Featured agent marks follow the order of `BUILTIN_OPTIONS` in the

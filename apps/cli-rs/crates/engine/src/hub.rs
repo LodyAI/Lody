@@ -321,6 +321,8 @@ pub struct LoroEngineHub {
     workspace_e2ee: RwLock<BTreeMap<WorkspaceId, WorkspaceE2eeState>>,
     workspace_e2ee_lifecycle: Arc<RwLock<BTreeMap<WorkspaceId, WorkspaceE2eeLifecycleRecord>>>,
     pub(crate) agents: Mutex<BTreeMap<WorkspaceId, crate::agent_store::AgentStore>>,
+    pub(crate) agent_publish_breakers:
+        Mutex<BTreeMap<WorkspaceId, crate::agent_store::AgentPublishBreaker>>,
     session_doc_locks: SessionDocLockMap,
     push_sink_slot: RwLock<Option<Arc<dyn DataPlanePushSink>>>,
     pub(crate) lifecycle_scans: crate::session_loro::LifecycleScans,
@@ -537,6 +539,7 @@ impl LoroEngineHub {
             workspace_e2ee_lifecycle,
             active_v3_contexts: Mutex::default(),
             agents: Mutex::new(BTreeMap::new()),
+            agent_publish_breakers: Mutex::new(BTreeMap::new()),
             session_doc_locks: Mutex::new(BTreeMap::new()),
             push_sink_slot: RwLock::new(None),
             lifecycle_scans: Default::default(),
@@ -591,6 +594,7 @@ impl LoroEngineHub {
             workspace_e2ee_lifecycle,
             active_v3_contexts: Mutex::default(),
             agents: Mutex::new(BTreeMap::new()),
+            agent_publish_breakers: Mutex::new(BTreeMap::new()),
             session_doc_locks: Mutex::new(BTreeMap::new()),
             push_sink_slot: RwLock::new(None),
             lifecycle_scans: Default::default(),
@@ -1877,6 +1881,33 @@ impl LoroEngineHub {
             || {},
         )?;
         Ok(state.0)
+    }
+
+    pub(crate) fn now_epoch_ms(&self) -> u64 {
+        self.clock
+            .read()
+            .as_ref()
+            .map_or(0, |c| c.now_epoch_ms().as_u64())
+    }
+
+    pub(crate) fn flock_apply_ops(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &RoomKey,
+        ops: Vec<FlockOp>,
+    ) -> PortResult<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        self.ensure_room(workspace_id, room, BTreeMap::new())?;
+        drop(self.execute(ClientRequest::FlockBatch {
+            namespace: workspace_id.0.clone(),
+            room: room.clone(),
+            ops,
+            precondition: None,
+            writer: None,
+        })?);
+        Ok(())
     }
 
     pub fn flock_put(

@@ -713,7 +713,7 @@ impl DaemonRuntime {
     fn register_workspace_project(
         &self,
         workspace_id: &WorkspaceId,
-        name: &str,
+        name: Option<&str>,
         root_path: &Path,
     ) -> PortResult<AppResponse> {
         let descriptors = project_ops::git_host_descriptors(self);
@@ -723,7 +723,11 @@ impl DaemonRuntime {
             .inspect_git_summary_with_hosts(root_path, &descriptors);
         let now_ms = self.deps.clock.now_epoch_ms().as_u64();
         let mut record = project_ops::with_project_store(&self.deps, workspace_id, |store| {
-            store.register_project_with_git_summary(name, root_path, now_ms, Some(&git_summary))
+            let name = match name {
+                Some(name) => name.to_owned(),
+                None => project_ops::default_project_name(store, root_path)?,
+            };
+            store.register_project_with_git_summary(&name, root_path, now_ms, Some(&git_summary))
         })?;
         self.notify_project_catalog_changed(workspace_id);
         if record.git_summary.is_none() {
@@ -1514,7 +1518,7 @@ impl DaemonRuntime {
             }
             AppCommand::RegisterProject { name, root_path } => {
                 let (workspace_id, _) = self.resolve_project_workspace(None)?;
-                self.register_workspace_project(&workspace_id, &name, &root_path)
+                self.register_workspace_project(&workspace_id, Some(&name), &root_path)
             }
             AppCommand::RegisterWorkspaceProject {
                 workspace_id,
@@ -1522,7 +1526,22 @@ impl DaemonRuntime {
                 root_path,
             } => {
                 let (workspace_id, _) = self.resolve_project_workspace(Some(&workspace_id))?;
-                self.register_workspace_project(&workspace_id, &name, &root_path)
+                self.register_workspace_project(&workspace_id, name.as_deref(), &root_path)
+            }
+            AppCommand::RenameProject {
+                workspace_id,
+                local_project_id,
+                name,
+            } => {
+                let (workspace_id, _) = self.resolve_project_workspace(Some(&workspace_id))?;
+                let rec = project_ops::rename_project(
+                    &self.deps,
+                    &workspace_id,
+                    &local_project_id,
+                    &name,
+                )?;
+                self.notify_project_catalog_changed(&workspace_id);
+                Ok(AppResponse::ProjectRenamed(rec))
             }
             AppCommand::DeleteProject {
                 workspace_id,

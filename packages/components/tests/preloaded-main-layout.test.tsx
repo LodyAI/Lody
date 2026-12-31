@@ -219,3 +219,39 @@ it('retiring a failed mobile layout cancels its recovery and preserves the repla
   expect(container.querySelector('input')?.value).toBe('draft');
   expect(container.querySelector('[data-lody-boot-shell]')).toBeNull();
 });
+
+it('peeks preloaded route components synchronously and warms settings/pinned column before heavy document viewers', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const { loadArchiveView, peekArchiveView } = await import('../src/lib/workspace-route-code');
+  await loadArchiveView();
+  const ArchiveView = peekArchiveView();
+  expect(ArchiveView).toBeTypeOf('function');
+
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  roots.push(root);
+  let fellBack = false;
+  function FallbackProbe() {
+    fellBack = true;
+    return null;
+  }
+  const Resolved = ArchiveView!;
+  act(() =>
+    root.render(
+      <React.Suspense fallback={<FallbackProbe />}>
+        <Resolved />
+      </React.Suspense>
+    )
+  );
+  expect(fellBack).toBe(false);
+
+  const actualSurface = await vi.importActual<
+    typeof import('../src/components/workspace-surface-code')
+  >('../src/components/workspace-surface-code');
+  const { loadSettingsModal } = await import('../src/components/settings/settings-code');
+  const { preloadTodayPinnedColumn } =
+    await import('../src/components/today/today-pinned-column-code');
+  const loaders = [...actualSurface.workspaceSurfaceCode({ mobile: false, electron: false })];
+  expect(loaders[0]).toBe(loadSettingsModal);
+  expect(loaders[1]).toBe(preloadTodayPinnedColumn);
+});

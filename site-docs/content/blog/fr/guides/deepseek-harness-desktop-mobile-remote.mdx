@@ -1,7 +1,7 @@
 ---
 title: "DeepSeek Harness sur bureau, mobile et hôtes partagés"
 date: 2026-12-28
-description: "Téléchargez l'application de bureau officielle DeepSeek Harness, connectez votre téléphone à dsh web avec Tailscale et le jumelage QR, ou comparez ds-harness-remote, Liveshare et Lody."
+description: "Installez l’app bureau DeepSeek Harness, connectez votre téléphone via Tailscale et QR ou comparez ds-harness-remote, Liveshare et Lody."
 image: /_docs-assets/deepseek-harness-remote/cover.jpg
 imageAlt: "Schéma d'une station de travail exécutant DeepSeek Harness reliée à un téléphone, un second ordinateur et un coéquipier."
 tag: Guide
@@ -327,3 +327,9 @@ Principales différences face à Claude Code et Codex sur ACP (matrice complète
 - **Clients et mode purement local :** Les clients bureau, CLI, iOS et Android sont sous licence Apache 2.0. Les installeurs bureau précompilés utilisent les espaces de travail hébergés ; compiler la cible `local` depuis [LodyAI/Lody](https://github.com/LodyAI/Lody) fonctionne en local sans compte cloud ni limite de sessions.
 - **Confidentialité de la synchronisation hébergée :** Le jumelage multi-hôte, l'accès mobile et le partage d'équipe en direct utilisent les espaces de travail hébergés. Dans les **espaces de travail hébergés standard** (utilisés dans ce guide), les transcriptions synchronisées et les diffs transitent par TLS et sont lisibles côté serveur sur les serveurs de Lody ([Politique de confidentialité](/fr/privacy/)). Les espaces de travail chiffrés sont séparés et ne sont pas activés automatiquement avec Plus ([Tarifs](/fr/price/)). Le backend de synchronisation n'est pas encore auto-hébergeable.
 - **Tarifs :** Les tokens API du modèle sont facturés directement par votre fournisseur (BYOK). L'offre hébergée **Free** inclut 2 espaces de travail, 200 sessions par espace de travail, des tours illimités, l'accès mobile et jusqu'à 3 membres. **Plus** est à 8 $/siège/mois facturé annuellement (10 $/siège/mois au mois) et supprime les plafonds de sessions et de membres ; les coéquipiers supplémentaires sur Plus sont facturés par siège ([Tarifs](/fr/price/)).
+
+## Guides associés
+
+- [Contrôler Claude Code et Codex depuis votre téléphone](/fr/blog/guides/remote-control-claude-code-codex-from-phone/) — Comparez les apps officielles, SSH + tmux, Happy et Lody pour diffs et validations mobiles.
+- [Passer de Claude Code à Codex ou Antigravity](/fr/blog/guides/switch-claude-code-codex-antigravity/) — Poursuivez dans la même conversation et le même worktree lorsque vous atteignez une limite.
+- [Comment orchestrer n’importe quel agent de code dans Lody](/fr/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/) — Coordonnez plusieurs agents ou sessions parallèles en worktrees Git depuis un seul chat.

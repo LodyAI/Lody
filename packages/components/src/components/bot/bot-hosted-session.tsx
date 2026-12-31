@@ -132,8 +132,8 @@ export function BotFollowingButton({
   const enabled = useAtomValue(botModeFeatureEnabledAtom);
   const hosted = useBotHostedSessions().has(session.id);
   const openConversation = useOpenBotConversation();
-  const { primaryBot, specialistBots, avatarsByBotId } = useWorkspaceBotsCatalog();
-  const bot = [primaryBot, ...specialistBots].find(
+  const { primaryBot, specialistBots, sharedBots, avatarsByBotId } = useWorkspaceBotsCatalog();
+  const bot = [primaryBot, ...specialistBots, ...sharedBots].find(
     (candidate) => candidate && candidate.id === session.openedByBotId
   );
   if (!enabled || hosted || !bot) return null;

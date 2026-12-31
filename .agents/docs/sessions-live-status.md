@@ -7,6 +7,11 @@ pointer to this page live in
 [that directory's AGENTS.md](../../packages/components/src/components/sessions/AGENTS.md);
 this page is the full text of the rules summarised there.
 
+- For machines advertising `pendingInteractions` v1, `usePendingInteractions`
+  reads the executing CLI on open, reconnect, foreground and live status changes.
+  Presence and Inbox can prompt a refresh. The owner supplies the entire active
+  queue and receives decisions scoped to the exact request instance. Older
+  machines keep the history-based path. Read-only views remain history-only.
 - `floating-permission-request.tsx` owns the live permission/question queue and
   hidden-composer mobile keyboard lift/scroll. Pending question forms retain their
   local state by session and request identity; inactive forms remain hidden, inert,

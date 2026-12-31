@@ -20,6 +20,29 @@ const guards = [
 const scope = { machineId: 'machine-1', workspaceId: 'workspace-1' };
 
 describe.each(guards)('local project control %s guards', (_name, guard) => {
+  it('admits a rename, a named add and the rename result', () => {
+    const rename = {
+      ...scope,
+      type: 'local-project/rename',
+      localProjectId: 'lp-1',
+      name: 'My app',
+    };
+    expect(guard.isLocalProjectControlRequest(rename)).toBe(true);
+    expect(guard.isLocalProjectControlRequest({ ...rename, name: undefined })).toBe(false);
+    const add = { machineId: 'machine-1', type: 'local-project/add', rootPath: '/repo' };
+    expect(guard.isLocalProjectControlRequest({ ...add, name: 'My app' })).toBe(true);
+    expect(guard.isLocalProjectControlRequest({ ...add, name: 1 })).toBe(false);
+    const result = { localProjectId: 'lp-1', name: 'My app', rootPath: '/repo' };
+    const response = { ok: true, type: 'local-project/rename' };
+    expect(
+      guard.isLocalProjectControlResponse({
+        ...response,
+        result: { ...result, workspaceIds: ['workspace-1'] },
+      })
+    ).toBe(true);
+    expect(guard.isLocalProjectControlResponse({ ...response, result })).toBe(false);
+  });
+
   it('admits host-side file search and its result', () => {
     expect(
       guard.isLocalProjectControlRequest({

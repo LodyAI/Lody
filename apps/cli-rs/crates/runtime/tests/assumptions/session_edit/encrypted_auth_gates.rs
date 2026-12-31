@@ -448,6 +448,16 @@ async fn encrypted_turn_auth_gate_refuses_unsigned_and_unshared_before_workdir_o
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn encrypted_synced_permission_response_ignores_unverified_and_accepts_signed_or_local_owner()
 {
+    exercise_encrypted_permission(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encrypted_interaction_rejects_unsigned_and_unshared_answers_before_accepting_the_signed_owner()
+ {
+    exercise_encrypted_permission(true).await;
+}
+
+async fn exercise_encrypted_permission(direct: bool) {
     use lody_app::AppCommand;
     use lody_core::{ExecutionIntentSubject, ExecutionIntentV2, IntentKind};
     use lody_runtime::E2eeLedgerDeviceRecord;
@@ -596,6 +606,29 @@ async fn encrypted_synced_permission_response_ignores_unverified_and_accepts_sig
         .find(|item| item["toolCallId"] == "tc-1" && item["permissionRequest"].is_object())
         .expect("tc-1 tool item");
 
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: Some(UserId(USER.to_string())),
+    };
+    let interactions = |reply: Option<&Value>| {
+        fx.runtime
+            .session_interactions(&caller, &fx.ws, &SessionId(sid.to_owned()), reply)
+            .expect("interaction owner")
+    };
+    if direct {
+        fx.wait_until("executable encrypted request", || {
+            interactions(None)["pending"][0]["interactionId"].is_string()
+        })
+        .await;
+    }
+    let pending = interactions(None)["pending"][0].clone();
+    let answer = |outcome: &Value| {
+        let reply = json!({
+            "turnId":pending["turnId"],"interactionId":pending["interactionId"],"requestId":"perm-1",
+            "responseId":"a7f7332c-ff55-4aed-af1a-bbbb55104130","outcome":outcome,
+        });
+        interactions(Some(&reply))["disposition"].clone()
+    };
     let write_outcome = |outcome_val: Value| {
         let mut req = tool_item["permissionRequest"].clone();
         req["outcome"] = outcome_val;
@@ -625,8 +658,13 @@ async fn encrypted_synced_permission_response_ignores_unverified_and_accepts_sig
     };
 
     // 1. Unsigned outcome must be IGNORED; prompt stays open.
-    write_outcome(json!({ "outcome": "selected", "optionId": "allow_once" }));
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let unsigned = json!({ "outcome":"selected","optionId":"allow_once" });
+    if direct {
+        assert_eq!(answer(&unsigned), "rejected");
+    } else {
+        write_outcome(unsigned);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
     assert!(
         fx.acp
             .permission_replies
@@ -637,7 +675,12 @@ async fn encrypted_synced_permission_response_ignores_unverified_and_accepts_sig
     );
 
     // 2. Outcome signed by an unshared member must ALSO be ignored.
-    let prompt_binding = lody_core::permission_prompt_binding(&tool_item).expect("prompt binding");
+    let prompt = if direct {
+        &pending["toolCall"]
+    } else {
+        &tool_item
+    };
+    let prompt_binding = lody_core::permission_prompt_binding(prompt).expect("prompt binding");
     let raw_outcome = json!({ "outcome": "selected", "optionId": "allow_once" });
     let perm_canon =
         lody_core::permission_response_content(&raw_outcome, &prompt_binding).expect("perm canon");
@@ -668,12 +711,15 @@ async fn encrypted_synced_permission_response_ignores_unverified_and_accepts_sig
     };
 
     let unshared_perm_intent = sign_perm(unshared_device_id, unshared_key.private_scalar());
-    write_outcome(json!({
-        "outcome": "selected",
-        "optionId": "allow_once",
-        "e2eeIntent": unshared_perm_intent,
-    }));
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let unshared = json!({
+        "outcome":"selected", "optionId":"allow_once", "e2eeIntent":unshared_perm_intent,
+    });
+    if direct {
+        assert_eq!(answer(&unshared), "rejected");
+    } else {
+        write_outcome(unshared);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
     assert!(
         fx.acp
             .permission_replies
@@ -685,11 +731,15 @@ async fn encrypted_synced_permission_response_ignores_unverified_and_accepts_sig
 
     // 3. Outcome validly signed by owner IS accepted and finishes the turn.
     let owner_perm_intent = sign_perm(member_device_id, &member_scalar);
-    write_outcome(json!({
-        "outcome": "selected",
-        "optionId": "allow_once",
-        "e2eeIntent": owner_perm_intent,
-    }));
+    let signed = json!({
+        "outcome":"selected", "optionId":"allow_once", "e2eeIntent":owner_perm_intent,
+    });
+    if direct {
+        assert_eq!(answer(&signed), "accepted");
+        assert_eq!(interactions(None)["pending"], json!([]));
+    } else {
+        write_outcome(signed);
+    }
     fx.wait_roost_turn_handled(sid, "u-perm-1").await;
     assert_eq!(
         fx.acp.permission_replies.lock().expect("replies").len(),

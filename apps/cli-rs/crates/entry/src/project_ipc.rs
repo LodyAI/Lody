@@ -237,7 +237,7 @@ struct ProjectControlSimpleErr<'a> {
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-struct AddedProjectResult<'a> {
+struct ProjectMutationResult<'a> {
     local_project_id: &'a str,
     name: &'a str,
     root_path: &'a Path,
@@ -607,6 +607,27 @@ async fn execute_scoped_project_control(
     }
 }
 
+const PROJECT_NAME_MAX_CHARS: usize = 100;
+
+/// Same rule as `LocalProjectNameSchema`: one line, 1 to 100 UTF-16 units.
+fn parse_project_name(kind: &'static str, raw: &Value) -> Result<String, ProjectControlError> {
+    let raw = raw
+        .as_str()
+        .ok_or_else(|| invalid_request_error(kind, "name must be a string"))?;
+    let name = raw
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if name.is_empty() || name.encode_utf16().count() > PROJECT_NAME_MAX_CHARS {
+        return Err(invalid_request_error(
+            kind,
+            "name must be 1 to 100 characters",
+        ));
+    }
+    Ok(name)
+}
+
 async fn handle_project_control_inner(
     st: ProjectControlHost,
     caller: VerifiedPrincipal,
@@ -659,10 +680,10 @@ async fn handle_project_control_inner(
                 Err(err) => return Ok(project_control_err_json("local-project/add", &err)),
             };
             let root_path = PathBuf::from(&root_str);
-            let name = root_path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "project".to_string());
+            let name = match payload.get("name") {
+                None => None,
+                Some(raw) => Some(parse_project_name("local-project/add", raw)?),
+            };
             if all_workspaces {
                 let svc = Arc::clone(&service);
                 let caller_clone = caller.clone();
@@ -708,7 +729,7 @@ async fn handle_project_control_inner(
                 return Ok(serialize_project_response(ProjectControlOk {
                     ok: true,
                     kind: "local-project/add",
-                    result: AddedProjectResult {
+                    result: ProjectMutationResult {
                         local_project_id: &rec.project_id.0,
                         name: &rec.name,
                         root_path: &rec.root_path,
@@ -865,6 +886,60 @@ async fn handle_project_control_inner(
                 }
                 Ok(_) => Err(internal_error("unexpected response")),
                 Err(err) => Ok(project_control_err_json("local-project/delete", &err)),
+            }
+        }
+        "local-project/rename" => {
+            let Some(local_project_id) = payload
+                .get("localProjectId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| LocalProjectId(s.to_owned()))
+            else {
+                return Err(invalid_request_error(
+                    "local-project/rename",
+                    "localProjectId is required",
+                ));
+            };
+            let name = parse_project_name(
+                "local-project/rename",
+                payload.get("name").unwrap_or(&Value::Null),
+            )?;
+            let (workspace_id, _) = match resolve_project_catalog(
+                Arc::clone(&service),
+                caller.clone(),
+                st.data_dir.clone(),
+                &payload,
+            )
+            .await
+            {
+                Ok(scope) => scope,
+                Err(err) => return Ok(project_control_err_json("local-project/rename", &err)),
+            };
+            let ws_out = workspace_id.0.clone();
+            let cmd = AppCommand::RenameProject {
+                workspace_id,
+                local_project_id,
+                name,
+            };
+            let resp = tokio::task::spawn_blocking(move || service.execute(&caller, cmd))
+                .await
+                .map_err(|e| internal_error(e.to_string()))?;
+            match resp {
+                Ok(AppResponse::ProjectRenamed(rec)) => {
+                    Ok(serialize_project_response(ProjectControlOk {
+                        ok: true,
+                        kind: "local-project/rename",
+                        result: ProjectMutationResult {
+                            local_project_id: &rec.project_id.0,
+                            name: &rec.name,
+                            root_path: &rec.root_path,
+                            workspace_ids: vec![ws_out],
+                        },
+                    }))
+                }
+                Ok(_) => Err(internal_error("unexpected response")),
+                Err(err) => Ok(project_control_err_json("local-project/rename", &err)),
             }
         }
         "local-project/removal-preflight" => {

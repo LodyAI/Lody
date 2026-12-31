@@ -774,6 +774,7 @@ async fn grok_always_approve_transition_resolves_card_agent_and_kernel_pending_s
         slot.lock().pending_perm_meta.insert(
             req_id.to_string(),
             PendingPermMeta {
+                interaction: Default::default(),
                 owner: PermissionOwner {
                     generation: Generation(1),
                     user_turn_id: "t_grok_1".to_string(),
@@ -868,6 +869,7 @@ async fn grok_always_approve_transition_resolves_card_agent_and_kernel_pending_s
         slot.lock().pending_perm_meta.insert(
             "req-late".to_string(),
             PendingPermMeta {
+                interaction: Default::default(),
                 owner: PermissionOwner {
                     generation: Generation(1),
                     user_turn_id: "t_grok_1".to_string(),

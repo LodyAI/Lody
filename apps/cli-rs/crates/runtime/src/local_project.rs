@@ -612,7 +612,7 @@ impl DaemonRuntime {
             }
         };
         let AppResponse::ProjectRegistered(record) =
-            self.register_workspace_project(ws, &final_name, &canonical_root)?
+            self.register_workspace_project(ws, Some(&final_name), &canonical_root)?
         else {
             return Err(err(
                 PortErrorKind::Internal,

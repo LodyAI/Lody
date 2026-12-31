@@ -141,6 +141,14 @@ pub trait ProjectStorePort: Send + Sync {
         name: &str,
         root_path: &std::path::Path,
     ) -> PortResult<LocalProjectRecord>;
+    /// Changes only the display name; `Ok(None)` when the project is not registered.
+    fn rename_project(
+        &self,
+        _project_id: &LocalProjectId,
+        _name: &str,
+    ) -> PortResult<Option<LocalProjectRecord>> {
+        Ok(None)
+    }
     fn get_project(&self, project_id: &LocalProjectId) -> PortResult<Option<LocalProjectRecord>>;
     fn list_projects(&self) -> PortResult<Vec<LocalProjectRecord>>;
     fn delete_project(

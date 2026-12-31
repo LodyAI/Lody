@@ -1,4 +1,4 @@
-import { findBotMemberChatSession } from '@lody/shared';
+import { isSharedTeamBot } from '@lody/shared';
 import { useAtomValue } from 'jotai';
 import { useMemo, useRef } from 'react';
 import { allSessionsIncludingArchivedAtom } from '@/atoms/doc-meta';
@@ -22,18 +22,27 @@ export function useBotHostedSessions(): ReadonlyMap<string, string> {
 
   const hosts = useMemo<BotSessionHost[]>(
     () => [
-      ...[...(primaryBot ? [primaryBot] : []), ...specialistBots].map((bot) => ({
+      ...(primaryBot
+        ? [
+            {
+              botId: primaryBot.id,
+              chatSessionId: primaryBot.activeSessionId,
+              access: 'own-private' as const,
+            },
+          ]
+        : []),
+      ...specialistBots.map((bot) => ({
         botId: bot.id,
         chatSessionId: bot.activeSessionId,
-        owned: true,
+        access: isSharedTeamBot(bot) ? ('own-team' as const) : ('own-private' as const),
       })),
       ...sharedBots.map((bot) => ({
         botId: bot.id,
-        chatSessionId: findBotMemberChatSession(sessions, bot, currentUserId)?.id ?? null,
-        owned: false,
+        chatSessionId: bot.activeSessionId,
+        access: 'shared-team' as const,
       })),
     ],
-    [currentUserId, primaryBot, sessions, sharedBots, specialistBots]
+    [primaryBot, sharedBots, specialistBots]
   );
   const next = useMemo(
     () => (enabled ? resolveBotHostedSessions(sessions, hosts, currentUserId) : NONE),

@@ -173,6 +173,11 @@ import {
   HistoryEntryWriteSchema,
   parseHistoryWrite,
   PermissionOutcomeSchema,
+  PendingInteractionSchema,
+  type PendingInteraction,
+  type InteractionReply,
+  type InteractionResult,
+  type InteractionCommand,
   applyPermissionRequestToToolCall,
   extractPermissionResponsePrompt,
   extractPermissionResponsePromptFromRequest,
@@ -972,6 +977,11 @@ export type MessageDispatchContext = {
   send: (message: unknown) => void;
 };
 
+type ActiveInteraction = {
+  interaction: PendingInteraction;
+  respond: (reply: InteractionReply) => Promise<boolean>;
+};
+
 type ACPUpdateGroup = {
   readonly target: ACPUpdateTarget;
   readonly updates: BufferedACPUpdate[];
@@ -1200,7 +1210,58 @@ export class MessageHandler {
   private static readonly CODE_COLLAB_EVIDENCE_RETRY_MAX_DELAY_MS = 1_600;
   private static readonly CONTEXT_WINDOW_USAGE_THROTTLE_MS = 10_000;
   private readonly permissionRequestStartTimes = new Map<string, number>();
-  private readonly pendingPermissionRequests = new Map<SessionId, Set<string>>();
+  private readonly pendingPermissionRequests = new Map<SessionId, Map<string, ActiveInteraction>>();
+  private readonly interactionReceipts = new Map<string, string>();
+  private readonly interactionResponses = new Map<string, Promise<boolean>>();
+
+  /** Same registry for RPC, history responses, provider deadlines and Stop. */
+  async sessionInteractions(
+    sessionId: SessionId,
+    command: InteractionCommand
+  ): Promise<InteractionResult> {
+    const pending = this.pendingPermissionRequests.get(sessionId);
+    if (command.action === 'list') {
+      return {
+        type: 'session/list-interactions_response',
+        sessionId,
+        pending: Array.from(pending?.values() ?? [], (wait) => wait.interaction),
+      };
+    }
+    const { reply } = command;
+    const result = {
+      type: 'session/respond-interaction_response' as const,
+      sessionId,
+      responseId: reply.responseId,
+    };
+    const receipt = crypto
+      .createHash('sha256')
+      .update(JSON.stringify([sessionId, reply]))
+      .digest('hex');
+    const prior = this.interactionReceipts.get(reply.interactionId);
+    if (prior) return { ...result, disposition: prior === receipt ? 'accepted' : 'stale' };
+    const inFlight = this.interactionResponses.get(receipt);
+    if (inFlight) return { ...result, disposition: (await inFlight) ? 'accepted' : 'rejected' };
+    const wait = pending?.get(reply.requestId);
+    if (
+      !wait ||
+      wait.interaction.interactionId !== reply.interactionId ||
+      wait.interaction.turnId !== reply.turnId
+    )
+      return { ...result, disposition: 'stale' };
+    const delivery = wait.respond(reply);
+    this.interactionResponses.set(receipt, delivery);
+    try {
+      if (!(await delivery)) return { ...result, disposition: 'rejected' };
+    } finally {
+      this.interactionResponses.delete(receipt);
+    }
+    this.interactionReceipts.set(reply.interactionId, receipt);
+    if (this.interactionReceipts.size > 256) {
+      const oldest = this.interactionReceipts.keys().next().value;
+      if (oldest) this.interactionReceipts.delete(oldest);
+    }
+    return { ...result, disposition: 'accepted' };
+  }
   private readonly authenticToolCallsBySession = new Map<
     SessionId,
     Map<string, SessionHistoryInput>
@@ -10304,6 +10365,16 @@ export class MessageHandler {
           workspaceId: this.workspaceId,
           ...request.params,
         });
+      case 'session/list-interactions':
+      case 'session/respond-interaction':
+        if (request.machineId !== this.machineId || request.workspaceId !== this.workspaceId)
+          throw new Error('Interaction target mismatch');
+        return this.sessionInteractions(
+          request.params.sessionId as SessionId,
+          request.method === 'session/list-interactions'
+            ? { action: 'list' }
+            : { action: 'respond', reply: request.params.reply }
+        );
       case 'session/live-status':
         return await this.readSessionLiveStatus(
           request.params.sessionId as SessionId,
@@ -14078,6 +14149,7 @@ export class MessageHandler {
         extractPermissionResponsePromptFromRequest(requestId, request, toolCall)
       );
     };
+    let promptTool: unknown;
     let unsubscribeAuthenticToolCall: (() => void) | undefined;
     if (this.workspaceDocument.isEncryptedWorkspace?.()) {
       unsubscribeAuthenticToolCall = this.subscribeAuthenticEncryptedToolCall(
@@ -14092,31 +14164,64 @@ export class MessageHandler {
         request
       );
       recordAuthenticToolCallPrompt(initialToolCall);
+      promptTool = initialToolCall;
     }
 
-    const pendingRequests = this.pendingPermissionRequests.get(sessionId) ?? new Set<string>();
-    pendingRequests.add(requestId);
-    this.pendingPermissionRequests.set(sessionId, pendingRequests);
-    permissionHold?.beginPermissionWait(requestId);
+    // Preserve streamed details (command, paths, plan) even if no renderer has
+    // hydrated this turn. Encrypted prompts always come from the ACP owner.
+    let ownerId = permissionAssistantEntryId;
+    if (!ownerId) {
+      // Legacy and background adapters can request approval outside an active turn.
+      const [owner] = await backend
+        .readHistorySelection((rows) => {
+          const index = rows.findIndex(
+            (row) =>
+              row.role === 'assistant' &&
+              row.items?.some(
+                (item) =>
+                  item.type === 'tool_call' &&
+                  (item.permissionRequest as { requestId?: unknown } | undefined)?.requestId ===
+                    requestId
+              )
+          );
+          return index < 0 ? [] : [index];
+        })
+        .catch(() => []);
+      ownerId = owner?.id;
+    }
+    if (
+      !promptTool &&
+      permissionAssistantEntryId &&
+      !this.workspaceDocument.isEncryptedWorkspace?.()
+    ) {
+      const read = await backend.readTurn(permissionAssistantEntryId).catch(() => undefined);
+      if (read?.state === 'ready') {
+        promptTool = (read.turn as SessionHistoryInput).items?.find(
+          (item) => item.type === 'tool_call' && item.toolCallId === request.toolCall.toolCallId
+        );
+      }
+    }
+    const parsed = PendingInteractionSchema.safeParse({
+      interactionId: crypto.randomUUID(),
+      turnId: ownerId,
+      createdAt: getServerNow(),
+      toolCall: applyPermissionRequestToToolCall(requestId, request, promptTool),
+    });
+    if (
+      !parsed.success ||
+      signal?.aborted ||
+      this.deletedSessionIds.has(sessionId) ||
+      (permissionHold && !permissionHold.isCurrentTurn())
+    ) {
+      unsubscribeAuthenticToolCall?.();
+      await persistCancellationIfNeeded();
+      this.logger.warn(`[${sessionId}] Cannot publish permission request, cancelling`);
+      return { outcome: { outcome: 'cancelled' } };
+    }
+    const pendingRequests =
+      this.pendingPermissionRequests.get(sessionId) ?? new Map<string, ActiveInteraction>();
 
     let releasePermissionPresence: (() => void) | undefined;
-    try {
-      // The durable marker rides the same meta write as the status. Status is
-      // repaired to idle by the heartbeat TTL; this is not, because an offline
-      // machine mid-question is still waiting on the user.
-      await doc.setStatus(SessionStatusFactory.requestPermission(), {
-        awaitingUserSince: getServerNow(),
-      });
-      this.setSessionActivePresencePhase(sessionId, 'requestPermission');
-      releasePermissionPresence = this.sessionActivePresence?.beginPermissionWait?.(sessionId);
-    } catch (error) {
-      this.logger.error(
-        `[${sessionId}] Failed to mark session as waiting for permission: ${formatErrorMessage(
-          error
-        )}`
-      );
-    }
-
     let resolved = false;
     const permissionUserId = historyUserId ?? metaUserId ?? this.userId;
 
@@ -14134,47 +14239,6 @@ export class MessageHandler {
       toolKind: request.toolCall.kind ?? undefined,
       requestKind: requestKind === 'ask_user_question' ? requestKind : undefined,
     };
-    const permissionInboxRecordPromise = notificationService
-      ? notificationService.recordPermissionRequested(notificationInput)
-      : Promise.resolve();
-    if (notificationService) {
-      void this.runTurnCloudSideEffect(
-        sessionId,
-        'permission inbox record',
-        () => permissionInboxRecordPromise
-      );
-    }
-
-    if (notificationService) {
-      // Ordinary push owns the alert. Live Activity remains a silent projection;
-      // provider acceptance is not proof that the user saw a permission request.
-      void this.runTurnCloudSideEffect(sessionId, 'permission notification', async () => {
-        if (this.isRecipientDesktopOpen(permissionUserId)) {
-          // The open Lody desktop shows the request; only the mobile push is skipped.
-          this.logger.debug(`[${sessionId}] Permission push skipped: recipient desktop is open`);
-          return;
-        }
-        const invocation = this.executionService.getActiveInvocationContext(sessionId);
-        const presentation =
-          invocation && invocation.requesterUserId === permissionUserId
-            ? await this.buildNotificationPresentation(
-                sessionId,
-                invocation.notificationOriginTurnIds.length
-                  ? invocation.notificationOriginTurnIds
-                  : [invocation.sourceTurnId]
-              )
-            : undefined;
-        if (!resolved)
-          await notificationService.notifyPermissionRequested({
-            ...notificationInput,
-            presentation,
-          });
-      });
-      void this.syncLiveActivitySummary(permissionUserId, { urgent: true });
-    }
-
-    this.permissionRequestStartTimes.set(requestId, Date.now());
-
     return new Promise<RequestPermissionResponse>((resolve) => {
       let unsubscribe: (() => void) | null = null;
       let unsubscribeConfig: (() => void) | undefined;
@@ -14206,10 +14270,12 @@ export class MessageHandler {
 
       const resolveWithOutcome = async (
         outcome: RequestPermissionResponse['outcome'],
-        persistOutcome = false
-      ) => {
-        if (resolved || resolving) return;
+        persistOutcome = false,
+        directReply = false
+      ): Promise<boolean> => {
+        if (resolved || resolving) return false;
         resolving = true;
+        let accepted = true;
         let effectiveOutcome = stripPermissionOutcomeE2eeIntent(
           outcome as PermissionOutcome
         ) as RequestPermissionResponse['outcome'];
@@ -14223,19 +14289,25 @@ export class MessageHandler {
             ) {
               const storedOutcome = stopSignal?.aborted ? undefined : await readStoredOutcome();
               if (storedOutcome) {
+                accepted = false;
                 effectiveOutcome = stripPermissionOutcomeE2eeIntent(
                   storedOutcome as PermissionOutcome
                 ) as RequestPermissionResponse['outcome'];
               }
             } else {
-              const applied = await updatePermissionOutcomeInHistory(
-                doc,
-                requestId,
-                effectiveOutcome,
-                this.logger,
-                backend
-              );
+              const applied = directReply
+                ? await backend.respondPermission(requestId, outcome as PermissionOutcome, {
+                    turnId: ownerId,
+                  })
+                : await updatePermissionOutcomeInHistory(
+                    doc,
+                    requestId,
+                    effectiveOutcome,
+                    this.logger,
+                    backend
+                  );
               if (!applied && !stopSignal?.aborted) {
+                accepted = false;
                 // A user decision may have committed while the automatic path was
                 // awaiting its history read. The history writer is conditional;
                 // adopt the already-persisted outcome instead of returning the
@@ -14252,6 +14324,7 @@ export class MessageHandler {
             this.logger.error(
               `[${sessionId}] Failed to persist automatic permission outcome: ${formatErrorMessage(error)}`
             );
+            accepted = false;
             effectiveOutcome = { outcome: 'cancelled' };
           }
         }
@@ -14261,16 +14334,31 @@ export class MessageHandler {
         // (if sealed) so all devices converge even when concurrent responses race.
         if (backend.kind === 'roost' && backend.adoptPermissionOutcome) {
           try {
-            await backend.adoptPermissionOutcome(requestId, effectiveOutcome, {
-              ...(permissionAssistantEntryId ? { turnId: permissionAssistantEntryId } : {}),
-            });
+            const adopted = await backend.adoptPermissionOutcome(
+              requestId,
+              directReply && accepted ? outcome : effectiveOutcome,
+              {
+                ...(permissionAssistantEntryId ? { turnId: permissionAssistantEntryId } : {}),
+              }
+            );
+            if (directReply && this.workspaceDocument.isEncryptedWorkspace?.() && !adopted) {
+              accepted = false;
+              effectiveOutcome = { outcome: 'cancelled' };
+            }
           } catch (error) {
+            if (directReply && this.workspaceDocument.isEncryptedWorkspace?.()) {
+              accepted = false;
+              effectiveOutcome = { outcome: 'cancelled' };
+            }
             this.logger.debug(
               `[${sessionId}] Failed to persist adopted Roost permission outcome ${requestId}: ${formatErrorMessage(error)}`
             );
           }
         }
 
+        // Publication may still be in flight when a second device answers.
+        // Finish it before releasing presence and restoring the running state.
+        await waitingStatus;
         resolved = true;
         resolving = false;
         cleanup();
@@ -14288,8 +14376,11 @@ export class MessageHandler {
         }
 
         // A drained tool must not clear a still-pending question's waiting state.
-        pendingRequests.delete(requestId);
-        if (pendingRequests.size === 0) {
+        if (pendingRequests.get(requestId) === wait) pendingRequests.delete(requestId);
+        if (
+          pendingRequests.size === 0 &&
+          this.pendingPermissionRequests.get(sessionId) === pendingRequests
+        ) {
           this.pendingPermissionRequests.delete(sessionId);
           try {
             await doc.clearAwaitingUser();
@@ -14373,7 +14464,8 @@ export class MessageHandler {
 
         // A decision can finish persisting concurrently with Stop. Never release
         // an approval to the adapter once its owning turn has been stopped.
-        resolve({ outcome: stopSignal?.aborted ? { outcome: 'cancelled' } : effectiveOutcome });
+        resolve({ outcome: signal?.aborted ? { outcome: 'cancelled' } : effectiveOutcome });
+        return accepted && !signal?.aborted;
       };
 
       // Check if outcome already exists (e.g., from a previous device). Reads the
@@ -14487,6 +14579,98 @@ export class MessageHandler {
           checkingHistory = false;
         }
       };
+
+      const wait: ActiveInteraction = {
+        interaction: parsed.data,
+        respond: async ({ outcome }) => {
+          if (
+            outcome.outcome === 'selected' &&
+            !request.options.some((o) => o.optionId === outcome.optionId)
+          )
+            return false;
+          if (this.workspaceDocument.isEncryptedWorkspace?.()) {
+            const prompt = extractPermissionResponsePrompt(wait.interaction.toolCall);
+            if (!prompt) return false;
+            const verified = await this.workspaceDocument.verifyEncryptedPermissionResponse({
+              sessionId,
+              requestId,
+              prompt,
+              outcome: outcome as PermissionOutcome,
+              localProjectIds: await this.resolveSessionExecutionScope(sessionId),
+            });
+            if (!verified.allowed) return false;
+          }
+          if (
+            signal?.aborted ||
+            this.deletedSessionIds.has(sessionId) ||
+            this.pendingPermissionRequests.get(sessionId)?.get(requestId) !== wait ||
+            (permissionHold && !permissionHold.isCurrentTurn())
+          )
+            return false;
+          return resolveWithOutcome(outcome as PermissionOutcome, true, true);
+        },
+      };
+      pendingRequests.set(requestId, wait);
+      this.pendingPermissionRequests.set(sessionId, pendingRequests);
+      permissionHold?.beginPermissionWait(requestId);
+      const waitingStatus = (async () => {
+        try {
+          // The durable marker rides the same meta write as the status. Status is
+          // repaired to idle by the heartbeat TTL; this is not, because an offline
+          // machine mid-question is still waiting on the user.
+          await doc.setStatus(SessionStatusFactory.requestPermission(), {
+            awaitingUserSince: getServerNow(),
+          });
+          this.setSessionActivePresencePhase(sessionId, 'requestPermission');
+          releasePermissionPresence = this.sessionActivePresence?.beginPermissionWait?.(sessionId);
+        } catch (error) {
+          this.logger.error(
+            `[${sessionId}] Failed to mark session as waiting for permission: ${formatErrorMessage(
+              error
+            )}`
+          );
+        }
+      })();
+      const permissionInboxRecordPromise = notificationService
+        ? notificationService.recordPermissionRequested(notificationInput)
+        : Promise.resolve();
+      if (notificationService) {
+        void this.runTurnCloudSideEffect(
+          sessionId,
+          'permission inbox record',
+          () => permissionInboxRecordPromise
+        );
+      }
+
+      if (notificationService) {
+        // Ordinary push owns the alert. Live Activity remains a silent projection;
+        // provider acceptance is not proof that the user saw a permission request.
+        void this.runTurnCloudSideEffect(sessionId, 'permission notification', async () => {
+          if (this.isRecipientDesktopOpen(permissionUserId)) {
+            // The open Lody desktop shows the request; only the mobile push is skipped.
+            this.logger.debug(`[${sessionId}] Permission push skipped: recipient desktop is open`);
+            return;
+          }
+          const invocation = this.executionService.getActiveInvocationContext(sessionId);
+          const presentation =
+            invocation && invocation.requesterUserId === permissionUserId
+              ? await this.buildNotificationPresentation(
+                  sessionId,
+                  invocation.notificationOriginTurnIds.length
+                    ? invocation.notificationOriginTurnIds
+                    : [invocation.sourceTurnId]
+                )
+              : undefined;
+          if (!resolved)
+            await notificationService.notifyPermissionRequested({
+              ...notificationInput,
+              presentation,
+            });
+        });
+        void this.syncLiveActivitySummary(permissionUserId, { urgent: true });
+      }
+
+      this.permissionRequestStartTimes.set(requestId, Date.now());
 
       unsubscribe = subscribeSessionChanges(doc, () => {
         void checkForOutcome();
@@ -15009,18 +15193,21 @@ export class MessageHandler {
       }
 
       const addedProject = this.localProjectControlService.prepareProject(request.rootPath);
-      await this.upsertLocalProjectMetaInCurrentWorkspace({
-        localProjectId: addedProject.localProjectId,
-        name: addedProject.name,
-        rootPath: addedProject.rootPath,
-      });
+      const stored = await this.upsertLocalProjectMetaInCurrentWorkspace(
+        {
+          localProjectId: addedProject.localProjectId,
+          name: addedProject.name,
+          rootPath: addedProject.rootPath,
+        },
+        request.name
+      );
 
       return {
         ok: true,
         type: 'local-project/add',
         result: {
           localProjectId: addedProject.localProjectId,
-          name: addedProject.name,
+          name: stored.name,
           rootPath: addedProject.rootPath,
           workspaceIds: [this.workspaceId],
         },
@@ -15080,11 +15267,10 @@ export class MessageHandler {
     return rootPaths as Record<LocalProjectId, string>;
   }
 
-  private async upsertLocalProjectMetaInCurrentWorkspace(entry: {
-    localProjectId: LocalProjectId;
-    name: string;
-    rootPath: string;
-  }): Promise<void> {
+  private async upsertLocalProjectMetaInCurrentWorkspace(
+    entry: { localProjectId: LocalProjectId; name: string; rootPath: string },
+    requestedName?: string
+  ): Promise<{ name: string }> {
     const existing = await readMachineLocalProjects(
       this.workspaceDocument.repo,
       this.workspaceId,
@@ -15093,14 +15279,14 @@ export class MessageHandler {
     const previous = existing[entry.localProjectId];
     const nowMs = getServerNow();
 
-    await upsertMachineLocalProject(
+    return await upsertMachineLocalProject(
       this.workspaceDocument.repo,
       this.workspaceId,
       this.machineId,
       {
         ...(previous ?? {}),
         id: entry.localProjectId,
-        name: entry.name,
+        name: previous?.name ?? entry.name,
         rootPath: entry.rootPath,
         createdAtMs: previous?.createdAtMs ?? nowMs,
         lastOpenedAtMs: nowMs,
@@ -15111,6 +15297,7 @@ export class MessageHandler {
         reason: 'local-project-add',
         refreshGitHubRemote: true,
         standaloneVisible: true,
+        name: requestedName,
       }
     );
   }

@@ -97,6 +97,13 @@ fn validate_remote_operation(op: &Value) -> bool {
                     .get("after")
                     .is_none_or(|v| validate_id(Some(v)).is_some())
         }
+        Some("interactions") => {
+            obj.len() == 2
+                && obj
+                    .get("commandJson")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty() && s.len() <= 65_536)
+        }
         Some("settings") => obj.len() == 1,
         Some("configure") => obj.len() == 2 && obj.get("settings").is_some_and(Value::is_object),
         Some("cancel") => obj.len() == 2 && validate_id(obj.get("id")).is_some(),
@@ -276,6 +283,15 @@ impl CloudCoordinator {
             return fail("AUTOMATION_SESSION_UNAVAILABLE");
         }
 
+        // Bind the exact command without sending answers to the proof issuer.
+        let signed_operation = if let Some(command) =
+            parsed.operation.get("commandJson").and_then(Value::as_str)
+        {
+            use sha2::{Digest, Sha256};
+            json!({"type":"interactions","digest":hex::encode(Sha256::digest(command.as_bytes()))})
+        } else {
+            parsed.operation.clone()
+        };
         let intent = json!({
             "workspaceId": ws,
             "machineId": self.ctx.machine_id,
@@ -284,7 +300,7 @@ impl CloudCoordinator {
             "runtimeNonce": expected_nonce,
             "requestId": parsed.request_id,
             "responseKey": parsed.response_key,
-            "operation": parsed.operation,
+            "operation": signed_operation,
         });
         let cfg = self.session.current_config();
         let url = format!("{}{VERIFY_PATH}", cfg.auth_base_url.trim_end_matches('/'));
@@ -489,9 +505,12 @@ mod tests {
         let now = 1_800_000_000_000u64;
         let verify_mode = Arc::new(Mutex::new("allow".to_string()));
         let verify_mode_srv = Arc::clone(&verify_mode);
+        let verified_operation = Arc::new(Mutex::new(Value::Null));
+        let observed = Arc::clone(&verified_operation);
         let app = Router::new().route(
             VERIFY_PATH,
             post(move |Json(body): Json<Value>| {
+                *observed.lock() = body["intent"]["operation"].clone();
                 let mode = verify_mode_srv.lock().clone();
                 async move {
                     match mode.as_str() {
@@ -607,6 +626,25 @@ mod tests {
         .await;
         assert_eq!(ok["success"], true);
         assert_eq!(ok["result"]["type"], "list");
+
+        // Only the command digest goes to the proof service. The owner must
+        // receive the very same UTF-8 bytes that were authorized.
+        let command = r#"{"action":"respond","reply":{"answer":"你好"}}"#;
+        let op = json!({"type":"interactions","commandJson":command});
+        let response = call_session(
+            "8ab38140-a184-405e-a9cd-f0cf0931d24c".into(),
+            nonce.clone(),
+            "u_member",
+            op.clone(),
+        )
+        .await;
+        assert_eq!(response["success"], true);
+        assert_eq!(calls.lock().last().expect("owner call").2, op);
+        use sha2::{Digest, Sha256};
+        assert_eq!(
+            *verified_operation.lock(),
+            json!({"type":"interactions","digest":hex::encode(Sha256::digest(command.as_bytes()))})
+        );
 
         // 2. Replayed requestId is refused.
         let replay = call_session(r1, nonce.clone(), "u_member", json!({ "type": "list" })).await;

@@ -48,10 +48,10 @@ test('Linux builds link glibc 2.28 through zig and macOS builds use plain cargo,
   assert.equal(linux.env.CARGO_PROFILE_RELEASE_STRIP, 'debuginfo');
   assert.equal(linux.env.PATH, '/usr/bin');
 
-  const mac = planRustDaemonBuild({ platform: 'darwin-x64', env: endpoints, repoRoot: '/repo' });
+  const mac = planRustDaemonBuild({ platform: 'darwin-arm64', env: endpoints, repoRoot: '/repo' });
   assert.equal(mac.args[0], 'build');
-  assert.equal(mac.args.at(-1), 'x86_64-apple-darwin');
-  assert.equal(mac.binary, '/repo/apps/cli-rs/target/x86_64-apple-darwin/release/lody');
+  assert.equal(mac.args.at(-1), 'aarch64-apple-darwin');
+  assert.equal(mac.binary, '/repo/apps/cli-rs/target/aarch64-apple-darwin/release/lody');
 });
 
 test('the build embeds the cloud composition a standalone install cannot supply, and refuses to build without it', () => {
@@ -87,14 +87,14 @@ test('the build embeds the cloud composition a standalone install cannot supply,
       () => planRustDaemonBuild({ platform: 'linux-x64', env: { ...endpoints, [missing]: ' ' } }),
       new RegExp(`${missing} is required`)
     );
-  for (const platform of ['win32-x64', 'win32-arm64', 'freebsd-x64'])
+  for (const platform of ['darwin-x64', 'win32-x64', 'win32-arm64', 'freebsd-x64'])
     assert.throws(() => planRustDaemonBuild({ platform, env: endpoints }), /No Rust daemon/);
 });
 
-test('only nightly, nightly-numbered versions on the four native platforms are packaged', () => {
+test('only nightly, nightly-numbered versions on supported native platforms are packaged', () => {
   const release = { channel: 'nightly', version: '0.124.0-nightly.3', platform: 'linux-x64' };
   requireRustDaemonRelease(release);
-  assert.deepEqual(rustDaemonPlatforms, ['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64']);
+  assert.deepEqual(rustDaemonPlatforms, ['darwin-arm64', 'linux-arm64', 'linux-x64']);
   for (const channel of ['stable', 'next', undefined])
     assert.throws(() => requireRustDaemonRelease({ ...release, channel }), /nightly only/);
   for (const version of [

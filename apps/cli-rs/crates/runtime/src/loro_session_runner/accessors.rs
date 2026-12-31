@@ -382,8 +382,16 @@ impl LoroSessionRunner {
         session_id: &str,
         decision: &PermissionDecision,
     ) -> bool {
-        self.apply_permission_reply_with_mode(workspace_id, session_id, decision, None, true, false)
-            .await
+        self.apply_permission_reply_with_mode(
+            workspace_id,
+            session_id,
+            decision,
+            None,
+            None,
+            true,
+            false,
+        )
+        .await
     }
 
     pub(crate) async fn reply_local_permission(
@@ -398,6 +406,7 @@ impl LoroSessionRunner {
             session_id,
             decision,
             Some(expected),
+            None,
             true,
             true,
         )
@@ -410,13 +419,15 @@ impl LoroSessionRunner {
         session_id: &str,
         decision: &PermissionDecision,
         stored: Option<(&PermissionOwner, &str)>,
+        direct: Option<(&str, &serde_json::Value)>,
     ) -> bool {
         self.apply_permission_reply_with_mode(
             workspace_id,
             session_id,
             decision,
             stored,
-            stored.is_none(),
+            direct,
+            stored.is_none() && direct.is_none(),
             false,
         )
         .await
@@ -428,11 +439,19 @@ impl LoroSessionRunner {
         session_id: &str,
         decision: &PermissionDecision,
         stored: Option<(&PermissionOwner, &str)>,
+        direct: Option<(&str, &serde_json::Value)>,
         persist: bool,
         check_option_and_deadline: bool,
     ) -> bool {
         let targets = self.existing_targets(workspace_id, session_id);
         for (ws, slot) in targets {
+            // Direct requests hold the same gate through receipt publication.
+            let gate = Arc::clone(&slot.lock().interaction_gate);
+            let _claim = if direct.is_none() {
+                Some(gate.lock().await)
+            } else {
+                None
+            };
             let (actions, is_roost, port, active_tid, perm_meta) = {
                 let mut guard = slot.lock();
                 // Claim the reply in the same critical section as the ownership
@@ -448,6 +467,9 @@ impl LoroSessionRunner {
                 };
                 if meta.owner.generation != running.generation
                     || meta.tool_call_id != pending.tool_call_id
+                    || direct.is_some_and(|(id, _)| {
+                        running.cancelling || meta.interaction.interaction_id != id
+                    })
                     || stored.is_some_and(|(owner, tool)| {
                         owner != &meta.owner || tool != meta.tool_call_id
                     })
@@ -532,6 +554,13 @@ impl LoroSessionRunner {
                         let resolve_req_id = request_id.clone();
                         let resolve_tcid = perm_meta.tool_call_id.clone();
                         let resolve_opt = selected_option_id.clone();
+                        let persisted = if let Some((_, outcome)) = direct {
+                            sink.persist_interaction_outcome(&perm_meta, outcome, now_ms)
+                                .await
+                                && matches!(&slot.lock().state.phase, SessionPhase::Running(r) if r.generation == perm_meta.owner.generation && !r.cancelling)
+                        } else {
+                            true
+                        };
                         if forward_loro_permission_reply(
                             &sink,
                             &perm_meta,
@@ -540,10 +569,10 @@ impl LoroSessionRunner {
                             session_id,
                             persist,
                             request_id,
-                            selected_option_id,
-                            cancelled,
+                            selected_option_id.filter(|_| persisted),
+                            cancelled || !persisted,
                             decision.notes.clone(),
-                            decision.meta.clone(),
+                            decision.meta.clone().filter(|_| persisted),
                             now_ms,
                         )
                         .await
@@ -562,11 +591,11 @@ impl LoroSessionRunner {
                                     active_tid.as_deref(),
                                     &resolve_req_id,
                                     &perm_meta.options,
-                                    resolve_opt.as_deref(),
-                                    cancelled,
+                                    resolve_opt.as_deref().filter(|_| persisted),
+                                    cancelled || !persisted,
                                 );
                             }
-                            forwarded = true;
+                            forwarded = persisted;
                         }
                     }
                     LoroActionStep::PublishRunningPresence { reason } => {

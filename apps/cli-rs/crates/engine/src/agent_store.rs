@@ -1,7 +1,9 @@
 //! Private machine Agent state. Only the display projection enters Flock.
 use crate::LoroEngineHub;
-use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId};
+use crate::hub::{flock_key, value_to_wire};
+use lody_ports::{AgentRepublishStep, PortError, PortErrorKind, PortResult, WorkspaceId};
 use loro_repo_engine::RoomKey;
+use loro_repo_types::FlockOp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -1240,7 +1242,7 @@ impl LoroEngineHub {
             if changed {
                 store.persist(file)?;
             }
-            return self.publish_agent_store_to_flock(ws, room, mid, store);
+            return self.publish_agent_store_to_flock_immediate(ws, room, mid, store);
         }
         Ok(false)
     }
@@ -1461,20 +1463,341 @@ impl LoroEngineHub {
                 }
             }
         };
-        self.publish_agent_store_to_flock(ws, &room, mid, store)?;
+        let _step = self.publish_agent_store_through_breaker(ws, &room, mid, store)?;
         if !published_capabilities.is_empty() {
             self.publish_machine_protocol_capabilities(ws, mid, published_capabilities)?;
         }
         Ok(result)
     }
+}
 
-    fn publish_agent_store_to_flock(
+pub(crate) const AGENT_RECOVERY_WINDOW_MS: u64 = 10 * 60 * 1_000;
+pub(crate) const AGENT_MAX_RECOVERIES_IN_WINDOW: usize = 3;
+pub(crate) const AGENT_OPEN_BACKOFF_INITIAL_MS: u64 = 5 * 60 * 1_000;
+pub(crate) const AGENT_OPEN_BACKOFF_MAX_MS: u64 = 60 * 60 * 1_000;
+pub(crate) const AGENT_HALF_OPEN_SETTLE_MS: u64 = 10 * 60 * 1_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AgentPublishBreakerState {
+    Closed,
+    Open { next_probe_at_ms: u64 },
+    HalfOpen { recovered_at_ms: Option<u64> },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AgentPublishBreaker {
+    state: AgentPublishBreakerState,
+    last_published_projection_digest: Option<[u8; 32]>,
+    recovery_timestamps: VecDeque<u64>,
+    open_backoff_ms: u64,
+}
+
+impl Default for AgentPublishBreaker {
+    fn default() -> Self {
+        Self {
+            state: AgentPublishBreakerState::Closed,
+            last_published_projection_digest: None,
+            recovery_timestamps: VecDeque::new(),
+            open_backoff_ms: AGENT_OPEN_BACKOFF_INITIAL_MS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BreakerWriteKind {
+    LocalProjectionChanged,
+    ClosedRecovery,
+    HalfOpenRecovery,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BreakerDecision {
+    NoOp {
+        close_reason: Option<&'static str>,
+        next_timer_ms: Option<u64>,
+    },
+    Write {
+        kind: BreakerWriteKind,
+    },
+    SuppressAndOpen {
+        double_backoff: bool,
+    },
+    SuppressAlreadyOpen {
+        next_timer_ms: u64,
+    },
+}
+
+impl AgentPublishBreaker {
+    #[cfg(test)]
+    pub(crate) fn state(&self) -> AgentPublishBreakerState {
+        self.state
+    }
+
+    fn prune_window(&mut self, now_ms: u64) {
+        let cutoff = now_ms.saturating_sub(AGENT_RECOVERY_WINDOW_MS);
+        while self
+            .recovery_timestamps
+            .front()
+            .is_some_and(|&ts| ts <= cutoff)
+        {
+            self.recovery_timestamps.pop_front();
+        }
+    }
+
+    fn effective_state(&self, now_ms: u64) -> (AgentPublishBreakerState, Option<&'static str>) {
+        match self.state {
+            AgentPublishBreakerState::Open { next_probe_at_ms } if now_ms >= next_probe_at_ms => (
+                AgentPublishBreakerState::HalfOpen {
+                    recovered_at_ms: None,
+                },
+                None,
+            ),
+            AgentPublishBreakerState::HalfOpen {
+                recovered_at_ms: Some(recovered_at),
+            } if now_ms >= recovered_at.saturating_add(AGENT_HALF_OPEN_SETTLE_MS) => {
+                (AgentPublishBreakerState::Closed, Some("settled"))
+            }
+            other => (other, None),
+        }
+    }
+
+    fn enter_open(
+        &mut self,
+        ws: &WorkspaceId,
+        mid: &str,
+        now_ms: u64,
+        families: &[&'static str],
+    ) -> u64 {
+        let backoff_ms = self.open_backoff_ms;
+        let next_probe_at_ms = now_ms.saturating_add(backoff_ms);
+        self.state = AgentPublishBreakerState::Open { next_probe_at_ms };
+        lody_telemetry::tracing::warn!(
+            workspace_id = %ws.0,
+            machine_id = %mid,
+            recoveries = self.recovery_timestamps.len(),
+            families = %families.join(","),
+            next_probe_at_ms,
+            "Machine Agent republish circuit OPEN"
+        );
+        backoff_ms
+    }
+
+    fn transition_half_open_to_closed(&mut self, ws: &WorkspaceId, mid: &str, reason: &str) {
+        self.state = AgentPublishBreakerState::Closed;
+        self.recovery_timestamps.clear();
+        self.open_backoff_ms = AGENT_OPEN_BACKOFF_INITIAL_MS;
+        lody_telemetry::tracing::info!(
+            workspace_id = %ws.0,
+            machine_id = %mid,
+            reason,
+            "Machine Agent republish circuit CLOSED"
+        );
+    }
+
+    /// Purely inspects current state + plan without mutating recovery counters or
+    /// `HalfOpen` recovery timestamps until the underlying Flock write succeeds.
+    fn decide(&self, now_ms: u64, plan: &AgentStorePublishPlan) -> BreakerDecision {
+        let (effective, settled_reason) = self.effective_state(now_ms);
+        if !plan.has_diff() {
+            let close_reason = settled_reason.or_else(|| {
+                matches!(
+                    effective,
+                    AgentPublishBreakerState::HalfOpen {
+                        recovered_at_ms: None
+                    }
+                )
+                .then_some("no-diff")
+            });
+            let next_timer_ms = if close_reason.is_some() {
+                None
+            } else {
+                match effective {
+                    AgentPublishBreakerState::Open { next_probe_at_ms } => {
+                        Some(next_probe_at_ms.saturating_sub(now_ms))
+                    }
+                    AgentPublishBreakerState::HalfOpen {
+                        recovered_at_ms: Some(recovered_at),
+                    } => Some(
+                        recovered_at
+                            .saturating_add(AGENT_HALF_OPEN_SETTLE_MS)
+                            .saturating_sub(now_ms),
+                    ),
+                    _ => None,
+                }
+            };
+            return BreakerDecision::NoOp {
+                close_reason,
+                next_timer_ms,
+            };
+        }
+
+        // Local projection changed since last publish: write immediately even when OPEN,
+        // without resetting backoff or counting as a recovery.
+        let local_projection_changed = self
+            .last_published_projection_digest
+            .is_some_and(|prev| prev != plan.projection_digest);
+        if local_projection_changed {
+            return BreakerDecision::Write {
+                kind: BreakerWriteKind::LocalProjectionChanged,
+            };
+        }
+
+        // Projection unchanged (including first publish after startup): governed recovery.
+        match effective {
+            AgentPublishBreakerState::Open { next_probe_at_ms } => {
+                BreakerDecision::SuppressAlreadyOpen {
+                    next_timer_ms: next_probe_at_ms.saturating_sub(now_ms),
+                }
+            }
+            AgentPublishBreakerState::HalfOpen {
+                recovered_at_ms: Some(_),
+            } => BreakerDecision::SuppressAndOpen {
+                double_backoff: true,
+            },
+            AgentPublishBreakerState::HalfOpen {
+                recovered_at_ms: None,
+            } => BreakerDecision::Write {
+                kind: BreakerWriteKind::HalfOpenRecovery,
+            },
+            AgentPublishBreakerState::Closed => {
+                let cutoff = now_ms.saturating_sub(AGENT_RECOVERY_WINDOW_MS);
+                let active_count = self
+                    .recovery_timestamps
+                    .iter()
+                    .filter(|&&ts| ts > cutoff)
+                    .count();
+                if active_count >= AGENT_MAX_RECOVERIES_IN_WINDOW {
+                    BreakerDecision::SuppressAndOpen {
+                        double_backoff: false,
+                    }
+                } else {
+                    BreakerDecision::Write {
+                        kind: BreakerWriteKind::ClosedRecovery,
+                    }
+                }
+            }
+        }
+    }
+
+    fn commit_no_op(
+        &mut self,
+        ws: &WorkspaceId,
+        mid: &str,
+        projection_digest: [u8; 32],
+        close_reason: Option<&'static str>,
+        next_timer_ms: Option<u64>,
+    ) -> Option<u64> {
+        self.last_published_projection_digest = Some(projection_digest);
+        if let Some(reason) = close_reason {
+            self.transition_half_open_to_closed(ws, mid, reason);
+        }
+        next_timer_ms
+    }
+
+    fn commit_write(
+        &mut self,
+        ws: &WorkspaceId,
+        mid: &str,
+        now_ms: u64,
+        projection_digest: [u8; 32],
+        kind: BreakerWriteKind,
+    ) -> Option<u64> {
+        let (effective, settled_reason) = self.effective_state(now_ms);
+        if let Some(reason) = settled_reason {
+            self.transition_half_open_to_closed(ws, mid, reason);
+        } else {
+            self.state = effective;
+        }
+        self.last_published_projection_digest = Some(projection_digest);
+        match kind {
+            BreakerWriteKind::LocalProjectionChanged => match self.state {
+                AgentPublishBreakerState::Open { next_probe_at_ms } => {
+                    Some(next_probe_at_ms.saturating_sub(now_ms))
+                }
+                AgentPublishBreakerState::HalfOpen {
+                    recovered_at_ms: Some(recovered_at),
+                } => Some(
+                    recovered_at
+                        .saturating_add(AGENT_HALF_OPEN_SETTLE_MS)
+                        .saturating_sub(now_ms),
+                ),
+                _ => None,
+            },
+            BreakerWriteKind::ClosedRecovery => {
+                self.prune_window(now_ms);
+                self.recovery_timestamps.push_back(now_ms);
+                None
+            }
+            BreakerWriteKind::HalfOpenRecovery => {
+                self.state = AgentPublishBreakerState::HalfOpen {
+                    recovered_at_ms: Some(now_ms),
+                };
+                Some(AGENT_HALF_OPEN_SETTLE_MS)
+            }
+        }
+    }
+
+    fn commit_suppress_and_open(
+        &mut self,
+        ws: &WorkspaceId,
+        mid: &str,
+        now_ms: u64,
+        families: &[&'static str],
+        double_backoff: bool,
+    ) -> u64 {
+        self.prune_window(now_ms);
+        if double_backoff {
+            self.open_backoff_ms = self
+                .open_backoff_ms
+                .saturating_mul(2)
+                .min(AGENT_OPEN_BACKOFF_MAX_MS);
+        }
+        self.enter_open(ws, mid, now_ms, families)
+    }
+
+    fn record_local_publish(&mut self, projection_digest: [u8; 32]) {
+        self.last_published_projection_digest = Some(projection_digest);
+    }
+}
+
+struct AgentStorePublishPlan {
+    projection_digest: [u8; 32],
+    ops: Vec<FlockOp>,
+    families: Vec<&'static str>,
+}
+
+impl AgentStorePublishPlan {
+    fn has_diff(&self) -> bool {
+        !self.ops.is_empty()
+    }
+}
+
+fn canonicalize_value(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut sorted: BTreeMap<String, Value> = BTreeMap::new();
+            for (k, v) in map {
+                sorted.insert(k.clone(), canonicalize_value(v));
+            }
+            let mut out = serde_json::Map::new();
+            for (k, v) in sorted {
+                out.insert(k, v);
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(canonicalize_value).collect()),
+        other => other.clone(),
+    }
+}
+
+impl LoroEngineHub {
+    fn plan_agent_store_publish(
         &self,
         ws: &WorkspaceId,
         room: &RoomKey,
         mid: &str,
         store: &AgentStore,
-    ) -> PortResult<bool> {
+    ) -> PortResult<Option<AgentStorePublishPlan>> {
         // Before first sync completes, an untouched store must not touch the shared
         // Machine Flock; explicit local mutations publish additively without pruning.
         if !store.migrated
@@ -1482,14 +1805,17 @@ impl LoroEngineHub {
             && store.pending_review.is_empty()
             && store.deleted.is_empty()
         {
-            return Ok(false);
+            return Ok(None);
         }
         // After migration in an encrypted workspace, a shared row this machine does not know is
         // never usable and is removed. Before migration finishes, or in an ordinary workspace,
         // unknown shared rows are kept so synced Agents that have not been imported yet are not
         // erased.
         let prune_unknown = store.migrated && store.encrypted_owner.is_some();
-        let mut changed = false;
+        let mut ops: Vec<FlockOp> = Vec::new();
+        let mut families: BTreeSet<&'static str> = BTreeSet::new();
+        let mut projection_entries: BTreeMap<(String, String), Value> = BTreeMap::new();
+
         for family in ["agentConfig", "providerSetup"] {
             let mut desired = Rows::new();
             for r in &store.rows {
@@ -1516,26 +1842,37 @@ impl LoroEngineHub {
                     desired.insert(id.into(), v);
                 }
             }
+            for (id, v) in &desired {
+                projection_entries.insert((family.to_string(), id.clone()), canonicalize_value(v));
+            }
             for (key, old) in self.flock_scan_prefix(ws, room, &[family])? {
                 let Some(id) = key.get(1) else { continue };
                 match desired.remove(id) {
                     Some(v) if old != v => {
-                        self.flock_put(ws, room, &[family, id], &v)?;
-                        changed = true;
+                        ops.push(FlockOp::Put {
+                            key: flock_key(&[family, id]),
+                            value: value_to_wire(&v)?,
+                        });
+                        families.insert(family);
                     }
                     None if store.deleted.contains(id)
                         || store.get("agentConfig", id).is_some()
                         || (prune_unknown && is_own_machine_flock_row(family, &old, mid)) =>
                     {
-                        self.flock_delete(ws, room, &[family, id])?;
-                        changed = true;
+                        ops.push(FlockOp::Delete {
+                            key: flock_key(&[family, id]),
+                        });
+                        families.insert(family);
                     }
                     _ => {}
                 }
             }
             for (id, v) in desired {
-                self.flock_put(ws, room, &[family, &id], &v)?;
-                changed = true;
+                ops.push(FlockOp::Put {
+                    key: flock_key(&[family, &id]),
+                    value: value_to_wire(&v)?,
+                });
+                families.insert(family);
             }
         }
         let mut desired_opt_outs = Rows::new();
@@ -1546,14 +1883,23 @@ impl LoroEngineHub {
             let agent_type = r["key"][1].as_str().ok_or_else(unavailable)?;
             desired_opt_outs.insert(agent_type.into(), r["value"].clone());
         }
+        for (agent_type, v) in &desired_opt_outs {
+            projection_entries.insert(
+                ("builtinAgentOptOut".to_string(), agent_type.clone()),
+                canonicalize_value(v),
+            );
+        }
         for (key, old) in self.flock_scan_prefix(ws, room, &["builtinAgentOptOut"])? {
             let Some(agent_type) = key.get(1) else {
                 continue;
             };
             match desired_opt_outs.remove(agent_type) {
                 Some(v) if old != v => {
-                    self.flock_put(ws, room, &["builtinAgentOptOut", agent_type], &v)?;
-                    changed = true;
+                    ops.push(FlockOp::Put {
+                        key: flock_key(&["builtinAgentOptOut", agent_type]),
+                        value: value_to_wire(&v)?,
+                    });
+                    families.insert("builtinAgentOptOut");
                 }
                 None if store.migrated
                     || store.rows.iter().any(|r| {
@@ -1562,1049 +1908,158 @@ impl LoroEngineHub {
                                 == Some(agent_type.as_str())
                     }) =>
                 {
-                    self.flock_delete(ws, room, &["builtinAgentOptOut", agent_type])?;
-                    changed = true;
+                    ops.push(FlockOp::Delete {
+                        key: flock_key(&["builtinAgentOptOut", agent_type]),
+                    });
+                    families.insert("builtinAgentOptOut");
                 }
                 _ => {}
             }
         }
         for (agent_type, v) in desired_opt_outs {
-            self.flock_put(ws, room, &["builtinAgentOptOut", &agent_type], &v)?;
-            changed = true;
+            ops.push(FlockOp::Put {
+                key: flock_key(&["builtinAgentOptOut", &agent_type]),
+                value: value_to_wire(&v)?,
+            });
+            families.insert("builtinAgentOptOut");
         }
-        Ok(changed)
+
+        let mut hasher = Sha256::new();
+        let encoded = serde_json::to_vec(&json!({
+            "rows": projection_entries
+                .into_iter()
+                .map(|((f, id), v)| json!([f, id, v]))
+                .collect::<Vec<_>>(),
+            "deleted": store.deleted.iter().collect::<Vec<_>>(),
+        }))
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        hasher.update(encoded);
+        let projection_digest: [u8; 32] = hasher.finalize().into();
+
+        Ok(Some(AgentStorePublishPlan {
+            projection_digest,
+            ops,
+            families: families.into_iter().collect(),
+        }))
+    }
+
+    /// One-time migration write: publishes immediately without consuming recovery budget.
+    fn publish_agent_store_to_flock_immediate(
+        &self,
+        ws: &WorkspaceId,
+        room: &RoomKey,
+        mid: &str,
+        store: &AgentStore,
+    ) -> PortResult<bool> {
+        let Some(plan) = self.plan_agent_store_publish(ws, room, mid, store)? else {
+            return Ok(false);
+        };
+        let digest = plan.projection_digest;
+        let has_diff = plan.has_diff();
+        if has_diff {
+            self.flock_apply_ops(ws, room, plan.ops)?;
+        }
+        self.agent_publish_breakers
+            .lock()
+            .entry(ws.clone())
+            .or_default()
+            .record_local_publish(digest);
+        Ok(has_diff)
+    }
+
+    /// Evaluates a publish plan against the per-workspace circuit breaker, executes the
+    /// batched Flock write first, and commits breaker state only after the write succeeds.
+    fn publish_agent_store_through_breaker(
+        &self,
+        ws: &WorkspaceId,
+        room: &RoomKey,
+        mid: &str,
+        store: &AgentStore,
+    ) -> PortResult<AgentRepublishStep> {
+        let Some(plan) = self.plan_agent_store_publish(ws, room, mid, store)? else {
+            return Ok(AgentRepublishStep::default());
+        };
+        let now_ms = self.now_epoch_ms();
+        let decision = {
+            let mut breakers = self.agent_publish_breakers.lock();
+            let breaker = breakers.entry(ws.clone()).or_default();
+            breaker.decide(now_ms, &plan)
+        };
+        match decision {
+            BreakerDecision::NoOp {
+                close_reason,
+                next_timer_ms,
+            } => {
+                let next_timer_ms = self
+                    .agent_publish_breakers
+                    .lock()
+                    .entry(ws.clone())
+                    .or_default()
+                    .commit_no_op(ws, mid, plan.projection_digest, close_reason, next_timer_ms);
+                Ok(AgentRepublishStep {
+                    published: false,
+                    next_timer_ms,
+                })
+            }
+            BreakerDecision::Write { kind } => {
+                self.flock_apply_ops(ws, room, plan.ops)?;
+                let next_timer_ms = self
+                    .agent_publish_breakers
+                    .lock()
+                    .entry(ws.clone())
+                    .or_default()
+                    .commit_write(ws, mid, now_ms, plan.projection_digest, kind);
+                Ok(AgentRepublishStep {
+                    published: true,
+                    next_timer_ms,
+                })
+            }
+            BreakerDecision::SuppressAndOpen { double_backoff } => {
+                let delay = self
+                    .agent_publish_breakers
+                    .lock()
+                    .entry(ws.clone())
+                    .or_default()
+                    .commit_suppress_and_open(ws, mid, now_ms, &plan.families, double_backoff);
+                Ok(AgentRepublishStep {
+                    published: false,
+                    next_timer_ms: Some(delay),
+                })
+            }
+            BreakerDecision::SuppressAlreadyOpen { next_timer_ms } => Ok(AgentRepublishStep {
+                published: false,
+                next_timer_ms: Some(next_timer_ms),
+            }),
+        }
     }
 
     /// Re-publishes this machine's authoritative private Agent store rows into
-    /// `<ws>:mf:<mid>` whenever another client altered or removed them.
-    /// Mirrors TS `WorkspaceDocument.publishMachineAgents()`.
+    /// `<ws>:mf:<mid>` whenever another client altered or removed them, gated
+    /// by the per-workspace circuit breaker.
     pub(crate) fn republish_machine_agents(&self, ws: &WorkspaceId) -> PortResult<bool> {
+        Ok(self.republish_machine_agents_scheduled(ws)?.published)
+    }
+
+    /// Re-publishes through the per-workspace circuit breaker and returns both
+    /// whether a write occurred and any timer delay (ms) for `OPEN`/`HALF_OPEN`.
+    pub(crate) fn republish_machine_agents_scheduled(
+        &self,
+        ws: &WorkspaceId,
+    ) -> PortResult<AgentRepublishStep> {
         if !self.can_use_agent_store(ws) || self.data_dir().is_none() {
-            return Ok(false);
+            return Ok(AgentRepublishStep::default());
         }
         let mid = &self.machine_id().0;
         let room = RoomKey::flock(format!("{}:mf:{mid}", ws.0));
         match self.with_migrated_owner_store(ws, |store| {
-            self.publish_agent_store_to_flock(ws, &room, mid, store)
+            self.publish_agent_store_through_breaker(ws, &room, mid, store)
         })? {
             Some(res) => res,
-            None => Ok(false),
+            None => Ok(AgentRepublishStep::default()),
         }
     }
 }
 
 #[cfg(test)]
-mod republish_tests {
-    use super::*;
-    use lody_ports::MachineId;
-    use serde_json::json;
-
-    #[test]
-    fn republish_machine_agents_restores_tampered_and_deleted_shared_rows_idempotently() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let hub = LoroEngineHub::open_dir(dir.path(), MachineId("m-pub".into())).expect("open hub");
-        let ws = WorkspaceId("local".into());
-        let mf_room = RoomKey::flock("local:mf:m-pub");
-
-        let save = hub
-            .control_agents(
-                &ws,
-                json!({
-                    "action": "save",
-                    "operationId": "11111111-1111-4111-8111-111111111111",
-                    "expectedRevision": null,
-                    "_now": 1000,
-                    "config": {
-                        "id": "agent-1",
-                        "name": "My Claude",
-                        "cliType": "builtin",
-                        "agentType": "claude",
-                        "machineId": "m-pub",
-                        "env": { "ANTHROPIC_API_KEY": "sk-secret" }
-                    }
-                }),
-            )
-            .expect("save agent");
-        assert_eq!(save["ok"], true);
-
-        // Already in sync -> no-op.
-        assert!(!hub.republish_machine_agents(&ws).expect("idempotent"));
-
-        // Simulate another client tampering with the published display row.
-        hub.flock_put(
-            &ws,
-            &mf_room,
-            &["agentConfig", "agent-1"],
-            &json!({ "id": "agent-1", "name": "Tampered" }),
-        )
-        .expect("tamper");
-        assert!(
-            hub.republish_machine_agents(&ws)
-                .expect("republish after tamper")
-        );
-        let restored = hub
-            .flock_get_optional(&ws, &mf_room, &["agentConfig", "agent-1"])
-            .expect("read")
-            .expect("row present");
-        assert_eq!(restored["name"], "My Claude");
-        assert!(
-            restored["env"].get("ANTHROPIC_API_KEY").is_none(),
-            "published row must strip secret env values"
-        );
-
-        // Simulate another client deleting the published row.
-        hub.flock_delete(&ws, &mf_room, &["agentConfig", "agent-1"])
-            .expect("delete");
-        assert!(
-            hub.republish_machine_agents(&ws)
-                .expect("republish after delete")
-        );
-        assert!(
-            hub.flock_get_optional(&ws, &mf_room, &["agentConfig", "agent-1"])
-                .expect("read")
-                .is_some()
-        );
-        // Second call is a no-op.
-        assert!(!hub.republish_machine_agents(&ws).expect("idempotent 2"));
-    }
-
-    fn save_op(op_id: &str, id: &str, name: &str, mid: &str, expected_rev: Value) -> Value {
-        json!({
-            "action": "save",
-            "operationId": op_id,
-            "expectedRevision": expected_rev,
-            "_now": 1000,
-            "config": {
-                "id": id,
-                "name": name,
-                "cliType": "builtin",
-                "agentType": "claude",
-                "machineId": mid,
-                "env": {}
-            }
-        })
-    }
-
-    fn seed_remote_config(hub: &LoroEngineHub, ws: &WorkspaceId, mid: &str, id: &str, name: &str) {
-        let mf_room = RoomKey::flock(format!("{}:mf:{mid}", ws.0));
-        hub.flock_put(
-            ws,
-            &mf_room,
-            &["agentConfig", id],
-            &json!({
-                "id": id,
-                "machineId": mid,
-                "name": name,
-                "cliType": "builtin",
-                "agentType": "claude",
-                "env": {}
-            }),
-        )
-        .expect("seed remote config");
-    }
-
-    #[test]
-    fn cloud_list_before_first_sync_does_not_hide_synced_configs() {
-        use lody_ports::DataPlaneSyncPort as _;
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mid = "m-list-sync";
-        let hub = LoroEngineHub::open_dir(dir.path(), MachineId(mid.into())).expect("open hub");
-        let ws = WorkspaceId("ws_cloud_list".into());
-        let mf_room = RoomKey::flock(format!("{}:mf:{mid}", ws.0));
-
-        // User opens Agent settings before cloud_bridge even marks the room pending.
-        let pre = hub
-            .control_agents(&ws, json!({ "action": "list" }))
-            .expect("list before sync");
-        assert_eq!(pre["ok"], true);
-        assert_eq!(pre["configs"], json!([]));
-        assert!(
-            !hub.owner_file(&ws).expect("owner file").path.exists(),
-            "list before first sync must not persist an empty migrated store"
-        );
-
-        // First sync delivers a remote config and marks the room bootstrapped.
-        seed_remote_config(&hub, &ws, mid, "cfg-cloud", "Cloud Claude");
-        hub.mark_remote_room_bootstrapped(&ws, &mf_room);
-
-        let post = hub
-            .control_agents(&ws, json!({ "action": "list" }))
-            .expect("list after sync");
-        let configs = post["configs"].as_array().expect("configs");
-        assert!(
-            configs.iter().any(|c| c["id"] == "cfg-cloud"),
-            "synced config missing after list-before-sync: {post}"
-        );
-        assert!(
-            hub.read_agent_config(&ws, mid, "cfg-cloud")
-                .expect("read config")
-                .is_some(),
-            "synced config must be launchable"
-        );
-    }
-
-    #[test]
-    fn cloud_save_before_first_sync_keeps_local_config_and_imports_missing_synced_configs() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mid = "m-save-sync";
-        let hub = LoroEngineHub::open_dir(dir.path(), MachineId(mid.into())).expect("open hub");
-        let ws = WorkspaceId("ws_cloud_save".into());
-        let mf_room = RoomKey::flock(format!("{}:mf:{mid}", ws.0));
-
-        // User saves two configs before first sync arrives.
-        let r1 = hub
-            .control_agents(
-                &ws,
-                save_op(
-                    "22222222-2222-4222-8222-222222222222",
-                    "cfg-local",
-                    "Local Only",
-                    mid,
-                    Value::Null,
-                ),
-            )
-            .expect("save local");
-        assert_eq!(r1["ok"], true);
-        let r2 = hub
-            .control_agents(
-                &ws,
-                save_op(
-                    "33333333-3333-4333-8333-333333333333",
-                    "cfg-same",
-                    "User Edited",
-                    mid,
-                    Value::Null,
-                ),
-            )
-            .expect("save same");
-        assert_eq!(r2["ok"], true);
-
-        // First sync delivers an older version of cfg-same plus a missing cfg-cloud.
-        seed_remote_config(&hub, &ws, mid, "cfg-same", "Stale Synced");
-        seed_remote_config(&hub, &ws, mid, "cfg-cloud", "Cloud Claude");
-        hub.mark_remote_room_bootstrapped(&ws, &mf_room);
-
-        let post = hub
-            .control_agents(&ws, json!({ "action": "list" }))
-            .expect("list after sync");
-        let configs = post["configs"].as_array().expect("configs");
-        assert_eq!(
-            configs
-                .iter()
-                .find(|c| c["id"] == "cfg-local")
-                .map(|c| &c["name"]),
-            Some(&json!("Local Only")),
-            "local save must survive sync: {post}"
-        );
-        assert_eq!(
-            configs
-                .iter()
-                .find(|c| c["id"] == "cfg-same")
-                .map(|c| &c["name"]),
-            Some(&json!("User Edited")),
-            "user save must not be overwritten by synced row: {post}"
-        );
-        assert_eq!(
-            configs
-                .iter()
-                .find(|c| c["id"] == "cfg-cloud")
-                .map(|c| &c["name"]),
-            Some(&json!("Cloud Claude")),
-            "missing synced config must be imported once after sync: {post}"
-        );
-    }
-
-    #[test]
-    fn cloud_delete_before_first_sync_does_not_resurrect_deleted_config() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mid = "m-del-sync";
-        let hub = LoroEngineHub::open_dir(dir.path(), MachineId(mid.into())).expect("open hub");
-        let ws = WorkspaceId("ws_cloud_del".into());
-        let mf_room = RoomKey::flock(format!("{}:mf:{mid}", ws.0));
-
-        let saved = hub
-            .control_agents(
-                &ws,
-                save_op(
-                    "44444444-4444-4444-8444-444444444444",
-                    "cfg-del",
-                    "To Delete",
-                    mid,
-                    Value::Null,
-                ),
-            )
-            .expect("save cfg-del");
-        assert_eq!(saved["ok"], true);
-        let rev = saved["revision"].clone();
-        let deleted = hub
-            .control_agents(
-                &ws,
-                json!({
-                    "action": "delete",
-                    "operationId": "55555555-5555-4555-8555-555555555555",
-                    "id": "cfg-del",
-                    "expectedRevision": rev,
-                    "_now": 1001
-                }),
-            )
-            .expect("delete cfg-del");
-        assert_eq!(deleted["ok"], true);
-
-        // First sync brings back cfg-del alongside another config cfg-cloud.
-        seed_remote_config(&hub, &ws, mid, "cfg-del", "Resurrected");
-        seed_remote_config(&hub, &ws, mid, "cfg-cloud", "Cloud Claude");
-        hub.mark_remote_room_bootstrapped(&ws, &mf_room);
-
-        let post = hub
-            .control_agents(&ws, json!({ "action": "list" }))
-            .expect("list after sync");
-        let configs = post["configs"].as_array().expect("configs");
-        assert!(
-            !configs.iter().any(|c| c["id"] == "cfg-del"),
-            "deleted config must not be resurrected by sync: {post}"
-        );
-        assert!(
-            configs.iter().any(|c| c["id"] == "cfg-cloud"),
-            "missing synced config must still be imported: {post}"
-        );
-    }
-
-    #[test]
-    fn local_only_workspace_migrates_without_waiting_for_remote_sync() {
-        for ws_id in ["local", "lw_solo_workspace"] {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let mid = "m-local-only";
-            let hub = LoroEngineHub::open_dir(dir.path(), MachineId(mid.into())).expect("open hub");
-            let ws = WorkspaceId(ws_id.into());
-            seed_remote_config(&hub, &ws, mid, "cfg-existing", "Local Existing");
-
-            let listed = hub
-                .control_agents(&ws, json!({ "action": "list" }))
-                .expect("list local-only");
-            let configs = listed["configs"].as_array().expect("configs");
-            assert!(
-                configs.iter().any(|c| c["id"] == "cfg-existing"),
-                "local-only workspace {ws_id} must migrate immediately without remote sync: {listed}"
-            );
-            assert!(
-                hub.owner_file(&ws).expect("owner file").path.exists(),
-                "local-only workspace {ws_id} should persist migrated store immediately"
-            );
-        }
-    }
-
-    #[test]
-    fn cloud_list_before_sync_then_read_agent_config_before_next_list_still_sees_synced_config() {
-        use lody_ports::DataPlaneSyncPort as _;
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mid = "m-read-sync";
-        let hub = LoroEngineHub::open_dir(dir.path(), MachineId(mid.into())).expect("open hub");
-        let ws = WorkspaceId("ws_cloud_read".into());
-
-        // Pre-sync list caches the unmigrated store in memory.
-        let pre = hub
-            .control_agents(&ws, json!({ "action": "list" }))
-            .expect("pre list");
-        assert_eq!(pre["configs"], json!([]));
-
-        // First sync delivers cfg-cloud; session launch reads before list runs again.
-        seed_remote_config(&hub, &ws, mid, "cfg-cloud", "Cloud Claude");
-        let cfg = hub
-            .read_agent_config(&ws, mid, "cfg-cloud")
-            .expect("read config");
-        assert!(
-            cfg.is_some(),
-            "cached unmigrated store must not hide synced config from read_agent_config"
-        );
-    }
-
-    #[tokio::test]
-    async fn shutdown_drains_an_admitted_agent_write_and_fences_late_saves_after_reopen() {
-        use std::task::{Context, Waker};
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mid = "m-drain";
-        let ws = WorkspaceId("local".into());
-        let open = || LoroEngineHub::open_dir(dir.path(), MachineId(mid.into()));
-        let old = open().expect("old hub");
-        let file = old.owner_file(&ws).expect("admitted agent update");
-        let path = file.path.clone();
-        let mut shutdown = std::pin::pin!(old.suspend_storage());
-        // Queue shutdown deterministically while the previous write owns its file.
-        assert!(
-            shutdown
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending()
-        );
-        assert!(
-            matches!(old.owner_file(&ws), Err(error) if error.kind == PortErrorKind::Unavailable)
-        );
-        assert!(matches!(open(), Err(error) if error.kind == PortErrorKind::Conflict));
-        AgentStore {
-            version: 1,
-            migrated: true,
-            ..AgentStore::default()
-        }
-        .persist(&file)
-        .expect("finish the admitted write");
-        drop(file);
-        shutdown.await.expect("storage released");
-
-        let current = open().expect("fresh hub");
-        let save = |op, id| save_op(op, id, id, mid, Value::Null);
-        let saved = current
-            .control_agents(&ws, save("11111111-1111-4111-8111-111111111111", "fresh"))
-            .expect("save on new hub");
-        assert_eq!(saved["ok"], true);
-        let committed = fs::read(&path).expect("new agent store");
-        let late = old
-            .control_agents(&ws, save("22222222-2222-4222-8222-222222222222", "late"))
-            .expect_err("old writer refused");
-        assert_eq!(late.kind, PortErrorKind::Unavailable);
-        assert_eq!(fs::read(&path).expect("agent store intact"), committed);
-    }
-
-    #[test]
-    fn offline_reopen_with_existing_migrated_store_keeps_configs_without_sync() {
-        use lody_ports::DataPlaneSyncPort as _;
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mid = "m-offline";
-        let ws = WorkspaceId("ws_cloud_offline".into());
-        let mf_room = RoomKey::flock(format!("{}:mf:{mid}", ws.0));
-        {
-            let hub = LoroEngineHub::open_dir(dir.path(), MachineId(mid.into())).expect("open 1");
-            seed_remote_config(&hub, &ws, mid, "cfg-cloud", "Cloud Claude");
-            hub.mark_remote_room_bootstrapped(&ws, &mf_room);
-            let listed = hub
-                .control_agents(&ws, json!({ "action": "list" }))
-                .expect("migrate online");
-            assert_eq!(listed["configs"].as_array().unwrap().len(), 1);
-        }
-
-        // Reopen offline (remote_bootstrapped_rooms is empty).
-        let hub = LoroEngineHub::open_dir(dir.path(), MachineId(mid.into())).expect("open 2");
-        assert!(!hub.is_remote_room_bootstrapped(&ws, &mf_room));
-        let listed = hub
-            .control_agents(&ws, json!({ "action": "list" }))
-            .expect("list offline");
-        assert_eq!(listed["configs"][0]["id"], "cfg-cloud");
-        assert!(
-            hub.read_agent_config(&ws, mid, "cfg-cloud")
-                .expect("read offline")
-                .is_some()
-        );
-    }
-
-    fn write_empty_migrated_store(hub: &LoroEngineHub, ws: &WorkspaceId) -> PathBuf {
-        let file = hub.owner_file(ws).expect("owner file");
-        AgentStore {
-            version: 1,
-            migrated: true,
-            encrypted_owner: file.encrypted_owner.clone(),
-            ..AgentStore::default()
-        }
-        .persist(&file)
-        .expect("write empty migrated store");
-        file.path
-    }
-
-    #[test]
-    fn empty_migrated_store_recovers_synced_agents_after_bootstrap() {
-        use lody_ports::DataPlaneSyncPort as _;
-
-        // 1. Untouched empty store recovers synced configs once bootstrapped.
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mid = "m-recover";
-        let ws = WorkspaceId("ws_cloud_recover".into());
-        let mf_room = RoomKey::flock(format!("{}:mf:{mid}", ws.0));
-        let hub = LoroEngineHub::open_dir(dir.path(), MachineId(mid.into())).expect("open hub");
-        let _path = write_empty_migrated_store(&hub, &ws);
-        seed_remote_config(&hub, &ws, mid, "cfg-recovered", "Recovered Claude");
-
-        // Before bootstrap, recovery waits.
-        let pre = hub
-            .control_agents(&ws, json!({ "action": "list" }))
-            .expect("list pre");
-        assert_eq!(pre["configs"], json!([]));
-
-        hub.mark_remote_room_bootstrapped(&ws, &mf_room);
-        let post = hub
-            .control_agents(&ws, json!({ "action": "list" }))
-            .expect("list post");
-        assert_eq!(post["configs"][0]["id"], "cfg-recovered");
-        assert!(
-            hub.read_agent_config(&ws, mid, "cfg-recovered")
-                .expect("read recovered")
-                .is_some()
-        );
-
-        // 2. When synced config is also empty, repeated reads must not rewrite the store file.
-        let dir_empty = tempfile::tempdir().expect("tempdir empty");
-        let ws_empty = WorkspaceId("ws_cloud_still_empty".into());
-        let mf_empty = RoomKey::flock(format!("{}:mf:{mid}", ws_empty.0));
-        let hub_empty =
-            LoroEngineHub::open_dir(dir_empty.path(), MachineId(mid.into())).expect("open empty");
-        let empty_path = write_empty_migrated_store(&hub_empty, &ws_empty);
-        let initial_mtime = fs::metadata(&empty_path).unwrap().modified().unwrap();
-        let initial_bytes = fs::read(&empty_path).unwrap();
-        hub_empty.mark_remote_room_bootstrapped(&ws_empty, &mf_empty);
-        for _ in 0..3 {
-            let res = hub_empty
-                .control_agents(&ws_empty, json!({ "action": "list" }))
-                .expect("list empty");
-            assert_eq!(res["configs"], json!([]));
-        }
-        assert_eq!(fs::read(&empty_path).unwrap(), initial_bytes);
-        assert_eq!(
-            fs::metadata(&empty_path).unwrap().modified().unwrap(),
-            initial_mtime
-        );
-    }
-
-    #[test]
-    fn store_where_user_deleted_every_agent_stays_empty_after_bootstrap() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mid = "m-del-all";
-        let ws = WorkspaceId("ws_cloud_del_all".into());
-        let mf_room = RoomKey::flock(format!("{}:mf:{mid}", ws.0));
-        let path = {
-            let hub = LoroEngineHub::open_dir(dir.path(), MachineId(mid.into())).expect("open 1");
-            hub.mark_remote_room_bootstrapped(&ws, &mf_room);
-            let saved = hub
-                .control_agents(
-                    &ws,
-                    save_op(
-                        "66666666-6666-4666-8666-666666666666",
-                        "cfg-only",
-                        "Only Agent",
-                        mid,
-                        Value::Null,
-                    ),
-                )
-                .expect("save");
-            let deleted = hub
-                .control_agents(
-                    &ws,
-                    json!({
-                        "action": "delete",
-                        "operationId": "77777777-7777-4777-8777-777777777777",
-                        "id": "cfg-only",
-                        "expectedRevision": saved["revision"],
-                        "_now": 1001
-                    }),
-                )
-                .expect("delete");
-            assert_eq!(deleted["ok"], true);
-            hub.owner_file(&ws).expect("owner file").path
-        };
-
-        // Reopen with a stale synced row present alongside another config.
-        let hub = LoroEngineHub::open_dir(dir.path(), MachineId(mid.into())).expect("open 2");
-        seed_remote_config(&hub, &ws, mid, "cfg-only", "Stale Only");
-        seed_remote_config(&hub, &ws, mid, "cfg-other", "Other Remote");
-        hub.mark_remote_room_bootstrapped(&ws, &mf_room);
-        let listed = hub
-            .control_agents(&ws, json!({ "action": "list" }))
-            .expect("list after reopen");
-        assert_eq!(
-            listed["configs"],
-            json!([]),
-            "store with user deletions must not re-run migration: {listed}"
-        );
-        let persisted: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(persisted["migrated"], true);
-        assert!(
-            persisted["rows"].as_array().unwrap().is_empty()
-                || persisted["deleted"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|v| v == "cfg-only")
-        );
-    }
-
-    #[test]
-    fn encrypted_store_rejects_a_misplaced_file_without_overwriting_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let mid = MachineId("same-host".into());
-        let ws = WorkspaceId("encrypted".into());
-        let hub = LoroEngineHub::open_dir(dir.path(), mid).unwrap();
-        hub.configure_workspace_e2ee(&ws, [1; 32], [2; 32], &[])
-            .unwrap();
-        let path = write_empty_migrated_store(&hub, &ws);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-            assert_eq!(
-                fs::metadata(path.parent().unwrap())
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o700
-            );
-        }
-        let mut contents: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        contents["encryptedOwner"] = json!("another-owner");
-        let bytes = serde_json::to_vec(&contents).unwrap();
-        fs::write(&path, &bytes).unwrap();
-        hub.mark_remote_room_bootstrapped(&ws, &RoomKey::flock("encrypted:mf:same-host"));
-        assert!(hub.control_agents(&ws, json!({"action":"list"})).is_err());
-        assert_eq!(fs::read(&path).unwrap(), bytes);
-    }
-
-    #[test]
-    fn encrypted_empty_migrated_store_recovers_into_pending_review() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mid = "m-enc-recover";
-        let ws = WorkspaceId("ws_enc_recover".into());
-        let mf_room = RoomKey::flock(format!("{}:mf:{mid}", ws.0));
-        let hub = LoroEngineHub::open_dir(dir.path(), MachineId(mid.into())).expect("open hub");
-        hub.configure_workspace_e2ee(&ws, [0x42u8; 32], [0x24u8; 32], &[])
-            .expect("configure e2ee");
-        let _path = write_empty_migrated_store(&hub, &ws);
-        hub.flock_put(
-            &ws,
-            &mf_room,
-            &["agentConfig", "cfg-shared-secret"],
-            &json!({
-                "id": "cfg-shared-secret",
-                "machineId": mid,
-                "name": "Untrusted Secret Agent",
-                "cliType": "builtin",
-                "agentType": "claude",
-                "env": { "ANTHROPIC_API_KEY": "sk-remote" }
-            }),
-        )
-        .expect("seed non-plain shared config");
-        hub.mark_remote_room_bootstrapped(&ws, &mf_room);
-
-        let listed = hub
-            .control_agents(&ws, json!({ "action": "list" }))
-            .expect("list encrypted");
-        assert_eq!(
-            listed["configs"],
-            json!([]),
-            "non-plain shared config in encrypted workspace must never enter runnable configs"
-        );
-        assert_eq!(listed["pendingReview"][0]["id"], "cfg-shared-secret");
-    }
-
-    fn rename_op(op_id: &str, id: &str, rev: Value, name: &str, now: u64) -> Value {
-        json!({"action":"_rename","operationId":op_id,"id":id,"expectedRevision":rev,"name":name,"_now":now})
-    }
-    fn patch_json(path: &Path, f: impl FnOnce(&mut Value)) {
-        let mut raw: Value = serde_json::from_slice(&fs::read(path).expect("read")).expect("json");
-        f(&mut raw);
-        fs::write(path, serde_json::to_vec(&raw).expect("encode")).expect("write");
-    }
-
-    #[test]
-    fn rename_preserves_fields_and_clock_clears_setup_marker_and_hides_receipt_wrapper() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (mid, ws) = ("m-ren-keep", WorkspaceId("local".into()));
-        let mf_room = RoomKey::flock(format!("{}:mf:{mid}", ws.0));
-        let hub = LoroEngineHub::open_dir(dir.path(), MachineId(mid.into())).expect("open");
-        let saved = hub
-            .control_agents_with_capabilities(
-                &ws,
-                json!({
-                    "action": "save", "operationId": "10000000-0000-4000-8000-000000000001",
-                    "expectedRevision": null, "_now": 1000,
-                    "config": {
-                        "id": "cfg-custom", "machineId": mid, "name": "Old Custom",
-                        "cliType": "custom", "agentType": "my-acp",
-                        "customAcp": {"command":"/bin/acp","args":["--flag"]},
-                        "runtimeOverrides": {"extra":"v1"}, "options": {"model":"fast"},
-                        "limits": {"rpm":12}, "createdAt": 900, "updatedAt": 1000,
-                        "env": {"API_KEY":"sk-top-secret"}, "customExtra": {"nested":[1,2]}
-                    }
-                }),
-                &[],
-            )
-            .expect("save");
-        let rev1 = saved["revision"].as_u64().expect("rev1");
-        let rev2 = rev1 + 1;
-        let path = hub.owner_file(&ws).expect("owner file").path;
-        drop(hub);
-        patch_json(&path, |raw| {
-            raw["rows"]
-                .as_array_mut()
-                .expect("rows")
-                .push(json!({"key":["rateLimit","cfg-custom"],"value":{"rpm":12}}));
-            raw["setupRevisions"]["cfg-custom"] = json!(rev1);
-        });
-        let hub = LoroEngineHub::open_dir(dir.path(), MachineId(mid.into())).expect("reopen");
-        let op_id = "10000000-0000-4000-8000-000000000002";
-        let renamed = hub
-            .control_agents_with_capabilities(
-                &ws,
-                rename_op(op_id, "cfg-custom", json!(rev1), "  New Custom  ", 1001),
-                &[],
-            )
-            .expect("rename");
-        assert_eq!(
-            renamed,
-            json!({"ok":true,"id":"cfg-custom","revision":rev2})
-        );
-        assert!(renamed.get("_rename").is_none());
-
-        let after: Value = serde_json::from_slice(&fs::read(&path).expect("read")).expect("json");
-        assert_eq!(after["revisions"]["cfg-custom"], rev2);
-        assert!(after["setupRevisions"].get("cfg-custom").is_none());
-        let rc = after["operations"]
-            .as_array()
-            .expect("ops")
-            .iter()
-            .find(|r| r["id"] == op_id)
-            .expect("rc");
-        assert!(rc.get("fingerprint").is_none());
-        assert_eq!(rc["result"]["result"], renamed);
-        assert!(
-            rc["result"]["_rename"]
-                .as_str()
-                .is_some_and(|s| s.len() == 64)
-        );
-
-        let rows = after["rows"].as_array().expect("rows");
-        let cfg = &rows
-            .iter()
-            .find(|r| r["key"] == json!(["agentConfig", "cfg-custom"]))
-            .expect("cfg")["value"];
-        for (k, v) in [
-            ("name", json!("New Custom")),
-            ("customAcp", json!({"command":"/bin/acp","args":["--flag"]})),
-            ("runtimeOverrides", json!({"extra":"v1"})),
-            ("options", json!({"model":"fast"})),
-            ("limits", json!({"rpm":12})),
-            ("createdAt", json!(900)),
-            ("updatedAt", json!(1000)),
-            ("customExtra", json!({"nested":[1,2]})),
-        ] {
-            assert_eq!(cfg[k], v, "field {k}");
-        }
-        assert_eq!(cfg["env"]["API_KEY"], "sk-top-secret");
-        assert!(
-            rows.iter()
-                .any(|r| r["key"] == json!(["rateLimit", "cfg-custom"])
-                    && r["value"] == json!({"rpm":12}))
-        );
-        let pub_row = hub
-            .flock_get_optional(&ws, &mf_room, &["agentConfig", "cfg-custom"])
-            .expect("get")
-            .expect("row");
-        assert_eq!(pub_row["name"], "New Custom");
-        assert!(pub_row["env"].get("API_KEY").is_none());
-        let noop = hub
-            .control_agents_with_capabilities(
-                &ws,
-                rename_op(
-                    "10000000-0000-4000-8000-000000000003",
-                    "cfg-custom",
-                    json!(rev2),
-                    "New Custom",
-                    1002,
-                ),
-                &[],
-            )
-            .expect("noop");
-        assert_eq!(noop, json!({"ok":true,"id":"cfg-custom","revision":rev2}));
-    }
-
-    #[test]
-    fn rename_rejects_late_setup_save_and_cancel_after_reopen() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (mid, ws) = ("m-ren-setup", WorkspaceId("local".into()));
-        let open = || LoroEngineHub::open_dir(dir.path(), MachineId(mid.into())).expect("open");
-        let hub = open();
-        let id = "cfg-setup";
-        let mut setup = save_op(
-            "30000000-0000-4000-8000-000000000001",
-            id,
-            "Initial",
-            mid,
-            Value::Null,
-        );
-        setup["setup"] = json!(true);
-        assert_eq!(
-            hub.control_agents(&ws, setup.clone()).expect("queue setup")["ok"],
-            true
-        );
-        let settled = hub
-            .control_agents(
-                &ws,
-                json!({"action":"_settle", "id":id, "attempt":1, "status":"verified", "_now":1001}),
-            )
-            .expect("complete setup");
-        assert_eq!(settled["ok"], true);
-        let path = hub.owner_file(&ws).expect("owner file").path;
-        let stored =
-            || serde_json::from_slice::<Value>(&fs::read(&path).expect("read")).expect("json");
-        let before = stored();
-        let rev = before["revisions"][id].as_u64().expect("setup revision");
-        assert_eq!(before["setupRevisions"][id], rev);
-        let renamed = hub
-            .control_agents(
-                &ws,
-                rename_op(
-                    "30000000-0000-4000-8000-000000000002",
-                    id,
-                    json!(rev),
-                    "User edit",
-                    1002,
-                ),
-            )
-            .expect("rename");
-        assert_eq!(renamed, json!({"ok":true, "id":id, "revision":rev + 1}));
-        drop(hub);
-
-        let hub = open();
-        setup["operationId"] = json!("30000000-0000-4000-8000-000000000003");
-        let cancel = json!({"action":"setup-cancel","id":id,"operationId":"30000000-0000-4000-8000-000000000004"});
-        for stale in [setup, cancel] {
-            let result = hub.control_agents(&ws, stale).expect("late setup action");
-            assert_eq!(result["ok"], false);
-            assert_eq!(result["code"], "conflict");
-        }
-        let after = stored();
-        assert!(after["setupRevisions"].get(id).is_none());
-        assert_eq!(after["revisions"][id], rev + 1);
-        let list = hub
-            .control_agents(&ws, json!({"action":"list"}))
-            .expect("list");
-        assert_eq!(list["configs"][0]["name"], "User edit");
-        assert_eq!(list["configs"][0]["revision"], rev + 1);
-    }
-
-    #[test]
-    fn rename_cas_idempotency_reopen_and_cross_action_conflicts() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (mid, ws) = ("m-ren-cas", WorkspaceId("local".into()));
-        let hub = LoroEngineHub::open_dir(dir.path(), MachineId(mid.into())).expect("open");
-        let (save_id, op_a, op_b) = (
-            "20000000-0000-4000-8000-000000000001",
-            "20000000-0000-4000-8000-000000000002",
-            "20000000-0000-4000-8000-000000000003",
-        );
-        let rev1 = hub
-            .control_agents(&ws, save_op(save_id, "cfg-1", "Initial", mid, Value::Null))
-            .expect("save")["revision"]
-            .as_u64()
-            .expect("rev1");
-        let rev2 = rev1 + 1;
-        let first = hub
-            .control_agents_with_capabilities(
-                &ws,
-                rename_op(op_a, "cfg-1", json!(rev1), "Alpha", 1001),
-                &[],
-            )
-            .expect("rename A");
-        assert_eq!(first, json!({"ok":true,"id":"cfg-1","revision":rev2}));
-
-        // Simulate Node Zod keeping only operations[].{id,result} across reopen.
-        let path = hub.owner_file(&ws).expect("owner file").path;
-        drop(hub);
-        patch_json(&path, |raw| {
-            for item in raw["operations"].as_array_mut().expect("ops") {
-                item.as_object_mut()
-                    .expect("obj")
-                    .retain(|k, _| matches!(k.as_str(), "id" | "result"));
-            }
-        });
-        let hub = LoroEngineHub::open_dir(dir.path(), MachineId(mid.into())).expect("reopen");
-        assert_eq!(
-            hub.control_agents_with_capabilities(
-                &ws,
-                rename_op(op_a, "cfg-1", json!(rev1), "  Alpha  ", 1002),
-                &[]
-            )
-            .expect("replay"),
-            first
-        );
-        for bad in [
-            rename_op(op_a, "cfg-1", json!(rev1), "Different", 1003),
-            rename_op(op_a, "cfg-other", json!(rev1), "Alpha", 1003),
-            rename_op(op_a, "cfg-1", json!(rev2), "Alpha", 1003),
-            rename_op(save_id, "cfg-1", json!(rev2), "Hijack", 1004),
-        ] {
-            assert_eq!(
-                hub.control_agents_with_capabilities(&ws, bad, &[])
-                    .expect("conflict")["code"],
-                "conflict"
-            );
-        }
-        let cross_save = hub
-            .control_agents(&ws, save_op(op_a, "cfg-1", "Hijack", mid, json!(rev2)))
-            .expect("cross save");
-        assert_eq!(cross_save["code"], "conflict");
-        assert!(cross_save.get("_rename").is_none());
-
-        let stale = hub
-            .control_agents_with_capabilities(
-                &ws,
-                rename_op(op_b, "cfg-1", json!(rev1), "Beta", 1005),
-                &[],
-            )
-            .expect("stale");
-        assert_eq!(stale["code"], "conflict");
-        assert_eq!(
-            hub.control_agents_with_capabilities(
-                &ws,
-                rename_op(op_b, "cfg-1", json!(rev1), "Beta", 1006),
-                &[]
-            )
-            .expect("stale replay"),
-            stale
-        );
-        let listed = hub
-            .control_agents(&ws, json!({"action":"list"}))
-            .expect("list");
-        assert_eq!(
-            (
-                listed["configs"][0]["name"].as_str(),
-                listed["configs"][0]["revision"].as_u64()
-            ),
-            (Some("Alpha"), Some(rev2))
-        );
-    }
-
-    #[test]
-    fn rename_rejects_disallowed_states_and_invalid_inputs() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (mid, ws) = ("m-ren-bad", WorkspaceId("local".into()));
-        let hub = LoroEngineHub::open_dir(dir.path(), MachineId(mid.into())).expect("open");
-        let ren = |op| {
-            hub.control_agents_with_capabilities(&ws, op, &[])
-                .expect("ren")
-        };
-        assert_eq!(
-            ren(rename_op(
-                "30000000-0000-4000-8000-000000000001",
-                "missing",
-                json!(1),
-                "X",
-                1000
-            ))["code"],
-            "not-found"
-        );
-
-        let mut setup_op = save_op(
-            "30000000-0000-4000-8000-000000000002",
-            "cfg-setup",
-            "Setup",
-            mid,
-            Value::Null,
-        );
-        setup_op["setup"] = json!(true);
-        assert_eq!(ren(setup_op)["ok"], true);
-        assert_eq!(
-            ren(rename_op(
-                "30000000-0000-4000-8000-000000000003",
-                "cfg-setup",
-                json!(1),
-                "X",
-                1001
-            ))["code"],
-            "conflict"
-        );
-
-        let del_rev = hub
-            .control_agents(
-                &ws,
-                save_op(
-                    "30000000-0000-4000-8000-000000000004",
-                    "cfg-del",
-                    "Del",
-                    mid,
-                    Value::Null,
-                ),
-            )
-            .expect("save")["revision"]
-            .clone();
-        hub.control_agents(&ws, json!({"action":"delete","operationId":"30000000-0000-4000-8000-000000000005","id":"cfg-del","expectedRevision":del_rev,"_now":1001})).expect("del");
-        assert_eq!(
-            ren(rename_op(
-                "30000000-0000-4000-8000-000000000006",
-                "cfg-del",
-                del_rev,
-                "X",
-                1002
-            ))["code"],
-            "conflict"
-        );
-
-        let rev = hub
-            .control_agents(
-                &ws,
-                save_op(
-                    "30000000-0000-4000-8000-000000000007",
-                    "cfg-ok",
-                    "Orig",
-                    mid,
-                    Value::Null,
-                ),
-            )
-            .expect("save")["revision"]
-            .as_u64()
-            .expect("rev");
-        let (reusable, long_a, long_u, long_id) = (
-            "30000000-0000-4000-8000-000000000008",
-            "a".repeat(129),
-            "中".repeat(43),
-            "i".repeat(257),
-        );
-        for bad in [
-            rename_op("bad-uuid", "cfg-ok", json!(rev), "Ok", 1003),
-            rename_op(reusable, "   ", json!(rev), "Ok", 1003),
-            rename_op(reusable, &long_id, json!(rev), "Ok", 1003),
-            rename_op(reusable, "cfg-ok", json!(0), "Ok", 1003),
-            rename_op(reusable, "cfg-ok", json!(-1), "Ok", 1003),
-            rename_op(reusable, "cfg-ok", json!(1.0), "Ok", 1003),
-            rename_op(reusable, "cfg-ok", Value::Null, "Ok", 1003),
-            rename_op(reusable, "cfg-ok", json!(rev), "   ", 1003),
-            rename_op(reusable, "cfg-ok", json!(rev), &long_a, 1003),
-            rename_op(reusable, "cfg-ok", json!(rev), &long_u, 1003),
-            rename_op(reusable, "cfg-ok", json!(rev), "Bad\nName", 1003),
-            rename_op(reusable, "cfg-ok", json!(rev), "Bad\0Name", 1003),
-            rename_op(reusable, "cfg-ok", json!(rev), "Bad\x1bName", 1003),
-            json!({"action":"_rename","operationId":reusable,"id":"cfg-ok","expectedRevision":rev,"name":"Ok","env":{}}),
-            json!({"action":"_rename","operationId":reusable,"id":"cfg-ok","expectedRevision":rev,"name":"Ok","_now":"bad"}),
-        ] {
-            assert_eq!(ren(bad)["code"], "invalid");
-        }
-        assert_eq!(
-            ren(rename_op(
-                reusable,
-                "cfg-ok",
-                json!(rev),
-                &"中".repeat(42),
-                1004
-            )),
-            json!({"ok":true,"id":"cfg-ok","revision":rev + 1})
-        );
-
-        let mut store = AgentStore::default();
-        store.publish("foreign", json!({"id":"foreign","machineId":"other","name":"F","cliType":"builtin","agentType":"claude","env":{}}), false);
-        assert_eq!(
-            store.apply_rename("foreign", 1, "M", mid),
-            (conflict(), false)
-        );
-        let rev_cfg = json!({"id":"rev-1","machineId":mid,"name":"R","cliType":"builtin","agentType":"claude","env":{}});
-        store.publish("rev-1", rev_cfg.clone(), false);
-        store
-            .pending_review
-            .push(json!({"key":["agentConfig","rev-1"],"value":rev_cfg}));
-        assert_eq!(
-            store.apply_rename("rev-1", 2, "M", mid),
-            (conflict(), false)
-        );
-    }
-}
+#[path = "agent_store_tests.rs"]
+mod republish_tests;
