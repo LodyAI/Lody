@@ -76,7 +76,9 @@ that structure select Workspace through the sidebar filter popover;
 `sidebar-state.sidebarOrganizeModeAtom` persists the choice. Individual session
 actions remain available in every mode: rename, pin, archive, copy URL, copy
 branch, and open PR. [`loro-sidebar.tsx`](loro-sidebar.tsx) passes these actions
-to the corresponding row lists.
+to the corresponding row lists. In Electron, middle-clicking a writable session row
+asks for archive confirmation even when it has no sub-conversations. Row controls
+and links keep their own actions, including native browser link handling.
 
 The sidebar filter menu is one flat list: the View, Tasks, and (when a workspace has
 two or more online or session-bearing machines) Machine pickers open submenus that

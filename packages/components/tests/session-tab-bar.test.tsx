@@ -124,6 +124,70 @@ describe('session-tab-bar', () => {
       expect(onClose).toHaveBeenCalledWith(parentSession.id);
     });
 
+    it('middle-click closes only the targeted tab and leaves the last tab open', async () => {
+      const draft = createDraftSessionTab({
+        cliType: 'builtin',
+        agentType: 'codex',
+        modeId: null,
+        modelId: null,
+      });
+      function Tabs() {
+        const [active, select] = useState<string>(parentSession.id);
+        const [closed, setClosed] = useState<string[]>([]);
+        const [viewerOpen, setViewerOpen] = useState(true);
+        return (
+          <SessionTabBar
+            parentSession={{ ...parentSession, isTabClosed: closed.includes(parentSession.id) }}
+            childSessions={closed.includes(childSession.id) ? [] : [childSession]}
+            draftTabs={closed.includes(draft.id) ? [] : [draft]}
+            archivedChildSessions={[]}
+            viewerTabs={viewerOpen ? [{ id: 'review', type: 'diff', label: 'Diff' }] : []}
+            activeTabSessionId={active}
+            onTabSelect={select}
+            onTabRename={() => {}}
+            onTabClose={(id) => setClosed((ids) => [...ids, id])}
+            onViewerTabClose={(id) => setViewerOpen(id !== 'review')}
+          />
+        );
+      }
+      await act(async () =>
+        root.render(
+          <Tooltip.Provider>
+            <Tabs />
+          </Tooltip.Provider>
+        )
+      );
+      const click = async (target: Element, button = 1) => {
+        const init = { bubbles: true, cancelable: true, button };
+        const down = new MouseEvent('mousedown', init);
+        const auxClick = new MouseEvent('auxclick', init);
+        await act(async () => {
+          target.dispatchEvent(down);
+          target.dispatchEvent(auxClick);
+        });
+        return [down.defaultPrevented, auxClick.defaultPrevented];
+      };
+      const parent = container.querySelector('#session-tab-session-parent')!;
+      const child = container.querySelector('#session-tab-session-child')!;
+      expect(await click(child, 2)).toEqual([false, false]);
+      await act(async () => {
+        child.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+      });
+      const input = child.querySelector('input')!;
+      expect(await click(input)).toEqual([false, false]);
+      expect(await click(child.querySelector('span')!)).toEqual([true, false]);
+      expect(input.isConnected).toBe(true);
+      await act(async () => input.blur());
+      expect(await click(child.querySelector('span')!)).toEqual([true, true]);
+      expect(child.isConnected).toBe(false);
+      expect(parent.getAttribute('aria-selected')).toBe('true');
+      await click(container.querySelector('[data-id^="draft-tab:"]')!);
+      await click(container.querySelector('#viewer-tab-review')!);
+      expect(container.querySelectorAll('[role="tab"]')).toHaveLength(1);
+      expect(await click(parent)).toEqual([false, false]);
+      expect(parent.isConnected).toBe(true);
+    });
+
     it('closes the last main tab to one local draft and retains the closed-list reopen action', async () => {
       function Harness() {
         const [parent, setParent] = useState({

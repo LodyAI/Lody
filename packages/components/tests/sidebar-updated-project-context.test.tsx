@@ -5,6 +5,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
 import { createStore, Provider } from 'jotai';
+import type { SessionId } from '@lody/shared';
+import {
+  SessionSubConversationConfirmationDialog,
+  useArchiveSessionWithConfirmation,
+} from '../src/components/sessions/session-sub-conversation-confirmation';
 import {
   SidebarUpdatedSessionList,
   type SidebarUpdatedItem,
@@ -344,6 +349,7 @@ describe('sidebar-share-only-menu', () => {
       container?.remove();
       container = undefined;
       vi.restoreAllMocks();
+      vi.unstubAllGlobals();
     });
 
     function openContextMenu(row: Element | null) {
@@ -365,6 +371,69 @@ describe('sidebar-share-only-menu', () => {
         node.textContent?.includes('Share with team')
       );
     }
+
+    function auxClick(target: Element, button = 1) {
+      const event = new MouseEvent('auxclick', { bubbles: true, cancelable: true, button });
+      flushSync(() => target.dispatchEvent(event));
+      return event.defaultPrevented;
+    }
+
+    it('asks before archiving the middle-clicked desktop row, even without sub-conversations', async () => {
+      const archived: string[] = [];
+      function Sidebar({ href }: { href?: string }) {
+        const archive = useArchiveSessionWithConfirmation(async (id) => {
+          archived.push(id);
+        });
+        return (
+          <>
+            <SidebarUpdatedSessionList
+              now={new Date(100)}
+              items={[
+                {
+                  id: 'chat',
+                  kind: 'chat',
+                  title: 'Chat',
+                  sectionLabel: 'Chats',
+                  latestMessageAt: 100,
+                },
+              ]}
+              getItemHref={() => href}
+              onArchiveItem={(id, options) => void archive(id as SessionId, options)}
+            />
+            <SessionSubConversationConfirmationDialog />
+          </>
+        );
+      }
+      function renderRow(href?: string) {
+        flushSync(() =>
+          root?.render(
+            <Provider>
+              <Sidebar href={href} />
+            </Provider>
+          )
+        );
+        return container!.querySelector('[data-sidebar-session-id="chat"]')!;
+      }
+      const webRow = renderRow('/chat');
+      expect(auxClick(webRow)).toBe(false);
+      expect(auxClick(webRow.querySelector('a')!)).toBe(false);
+      vi.stubGlobal('__LODY_ELECTRON__', true);
+      const row = renderRow();
+      expect(auxClick(row, 2)).toBe(false);
+      expect(auxClick(row.querySelector('button')!)).toBe(false);
+      expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+      for (const answer of ['Cancel', 'Archive']) {
+        expect(auxClick(row)).toBe(true);
+        const dialog = document.querySelector('[role="alertdialog"]')!;
+        expect(dialog.textContent).toContain('Archive chat?');
+        expect(archived).toEqual([]);
+        const action = [...dialog.querySelectorAll('button')].find(
+          (b) => b.textContent === answer
+        )!;
+        await React.act(async () => action.click());
+      }
+      expect(archived).toEqual(['chat']);
+    });
 
     it('keeps the SessionList menu reachable when Share is its only action', () => {
       const onShareSessionWithTeam = vi.fn();
@@ -394,7 +463,7 @@ describe('sidebar-share-only-menu', () => {
         );
       });
 
-      openContextMenu(container?.querySelector('[data-sidebar-session-id="task-list-session"]'));
+      openContextMenu(container!.querySelector('[data-sidebar-session-id="task-list-session"]'));
       const shareItem = getShareMenuItem();
       expect(shareItem).not.toBeUndefined();
 
@@ -426,7 +495,7 @@ describe('sidebar-share-only-menu', () => {
         );
       });
 
-      openContextMenu(container?.querySelector('[data-sidebar-updated-id="updated-session"]'));
+      openContextMenu(container!.querySelector('[data-sidebar-updated-id="updated-session"]'));
       const shareItem = getShareMenuItem();
       expect(shareItem).not.toBeUndefined();
 
@@ -438,6 +507,7 @@ describe('sidebar-share-only-menu', () => {
     it.each(['sessions', 'updated'] as const)(
       'hides management controls but retains read preferences in %s rows',
       (surface) => {
+        vi.stubGlobal('__LODY_ELECTRON__', true);
         const sharing: SessionSharingState = {
           ...PRIVATE_SHARING,
           visibility: 'team',
@@ -480,6 +550,7 @@ describe('sidebar-share-only-menu', () => {
               />
             ) : (
               <SidebarUpdatedSessionList
+                now={new Date(100)}
                 items={[
                   {
                     id: 'read-only',
@@ -509,6 +580,7 @@ describe('sidebar-share-only-menu', () => {
         expect(
           row?.querySelector('[aria-label="Archive session"], [aria-label="Archive Session"]')
         ).toBeNull();
+        expect(auxClick(row!)).toBe(false);
         for (const label of ['Pin Session', 'Mark as unread']) {
           openContextMenu(row);
           const items = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')];
