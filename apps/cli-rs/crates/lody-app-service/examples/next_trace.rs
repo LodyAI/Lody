@@ -140,6 +140,8 @@ fn scenario() -> Result<Vec<Value>, Error> {
         text: "继续".into(),
         attachments: Vec::new(),
         quotes: Vec::new(),
+        run_config: None,
+        create_session: None,
         mode: SendMode::Send {},
     })?;
     let Call {
@@ -455,6 +457,8 @@ fn submit_modes() -> Result<Value, Error> {
             text: text.into(),
             attachments: Vec::new(),
             quotes: Vec::new(),
+            run_config: None,
+            create_session: None,
             mode: mode.clone(),
         };
         let call = connection.submit(submit)?;
@@ -490,6 +494,8 @@ fn submit_modes() -> Result<Value, Error> {
         text: "空目标".into(),
         attachments: Vec::new(),
         quotes: Vec::new(),
+        run_config: None,
+        create_session: None,
         mode: SendMode::InterruptAndSend {
             expected_turn_id: TurnId(String::new()),
         },

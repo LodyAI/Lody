@@ -820,6 +820,8 @@ mod tests {
             input_id: InputId(uuid::Uuid::from_u128(7).to_string()),
             text: String::new(),
             quotes: Vec::new(),
+            run_config: None,
+            create_session: None,
             mode: SendMode::Queue {},
             attachments: vec![Attachment {
                 kind: AttachmentKind::File,

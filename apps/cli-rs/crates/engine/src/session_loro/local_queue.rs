@@ -7,7 +7,7 @@ use super::{
 use crate::hub::LoroEngineHub;
 use lody_ports::{
     PortError, PortErrorKind, PortResult, WorkspaceId,
-    data_plane::{LocalQueueEditOp, LocalQueueOp, LocalQueueState},
+    data_plane::{LocalDraftSaveContent, LocalQueueEditOp, LocalQueueOp, LocalQueueState},
 };
 use loro::{ContainerTrait, LoroMap, LoroMovableList, ValueOrContainer};
 use loro_repo_engine::RoomKey;
@@ -278,27 +278,28 @@ pub(crate) fn apply(
                 ..
             } = op
             {
-                // Stop retains the original receipt. Reactivating that ID would
-                // make a late RPC for the old draft eligible for dispatch.
+                // Stop retains the original receipt. Legacy resend mints a fresh ID
+                // (`resumed_id: Some`). `queue/promote` passes `None` to reuse the
+                // queued row's original `inputId` without minting a replacement.
                 if field(&row, "paused") == true {
-                    if resumed_id == id
-                        || resumed_id.trim().is_empty()
-                        || resumed_id.len() > 256
-                        || !field(&receipts, resumed_id).is_null()
-                    {
-                        return Err(invalid());
-                    }
-                    row.insert("userTurnId", resumed_id).map_err(failure)?;
-                    // The previous queue promotion may already have a terminal
-                    // receipt. Give a resumed legacy row the fresh default key.
-                    if !field(&row, "operationId").is_null() {
-                        row.delete("operationId").map_err(failure)?;
+                    if let Some(new_id) = resumed_id {
+                        if new_id == id
+                            || new_id.trim().is_empty()
+                            || new_id.len() > 256
+                            || !field(&receipts, new_id).is_null()
+                        {
+                            return Err(invalid());
+                        }
+                        row.insert("userTurnId", new_id).map_err(failure)?;
+                        if !field(&row, "operationId").is_null() {
+                            row.delete("operationId").map_err(failure)?;
+                        }
+                        receipts
+                            .insert(new_id, json_to_loro_value(&json!({"userId":uid})))
+                            .map_err(failure)?;
                     }
                     row.insert("timestamp", timestamp).map_err(failure)?;
                     row.insert("paused", false).map_err(failure)?;
-                    receipts
-                        .insert(resumed_id, json_to_loro_value(&json!({"userId":uid})))
-                        .map_err(failure)?;
                 }
                 if idx != 0 {
                     queue.mov(idx, 0).map_err(failure)?;
@@ -325,10 +326,6 @@ fn not_found(message: &'static str) -> PortError {
     PortError::new(PortErrorKind::NotFound, message)
 }
 
-fn unsupported(message: &'static str) -> PortError {
-    PortError::capability_unavailable(message)
-}
-
 fn parse_u64_json(val: &Value) -> Option<u64> {
     val.as_u64().or_else(|| {
         val.as_f64()
@@ -348,51 +345,71 @@ fn has_media_blocks(cfg: &Value) -> bool {
     })
 }
 
-/// Rejects drafts whose `inputBlocks` contain spans, multiple text blocks,
-/// non-allowlisted reference blocks, or top-level quotes/spans that plain-text
-/// editing cannot preserve losslessly.
-fn is_plain_text_editable(cfg: &Value) -> bool {
-    if cfg.is_null() {
-        return true;
+fn has_quotes(cfg: &Value) -> bool {
+    cfg["quotes"]
+        .as_array()
+        .is_some_and(|quotes| !quotes.is_empty())
+}
+
+const ALLOWED_RUN_CONFIG_KEYS: &[&str] = &[
+    "agentConfigId",
+    "agentRoleId",
+    "agentRoleRevision",
+    "modeId",
+    "modelId",
+    "configOptionValues",
+    "mcpServerIds",
+    "memory",
+];
+
+fn validate_quote_values(quotes: &[Value]) -> PortResult<()> {
+    if quotes.len() > 8 {
+        return Err(invalid());
     }
-    let Some(obj) = cfg.as_object() else {
-        return false;
-    };
-    if obj
-        .get("quotes")
-        .is_some_and(|v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty()))
-    {
-        return false;
-    }
-    if obj
-        .get("spans")
-        .is_some_and(|v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty()))
-    {
-        return false;
-    }
-    let Some(raw_blocks) = obj.get("inputBlocks").filter(|v| !v.is_null()) else {
-        return true;
-    };
-    let Some(blocks) = raw_blocks.as_array() else {
-        return false;
-    };
-    let mut text_count = 0usize;
-    for block in blocks {
-        let Some(map) = block.as_object() else {
-            return false;
+    let mut bytes_left = 8_192usize;
+    for (idx, quote) in quotes.iter().enumerate() {
+        let Some(obj) = quote.as_object() else {
+            return Err(invalid());
         };
-        match map.get("type").and_then(Value::as_str) {
-            Some("text") => {
-                text_count += 1;
-                if text_count > 1 || map.keys().any(|k| !matches!(k.as_str(), "type" | "text")) {
-                    return false;
-                }
-            }
-            Some("image" | "local_attachment" | "file") => {}
-            _ => return false,
+        let Some(qid) = obj.get("id").and_then(Value::as_str) else {
+            return Err(invalid());
+        };
+        let Some(qtext) = obj.get("text").and_then(Value::as_str) else {
+            return Err(invalid());
+        };
+        if qid.trim().is_empty()
+            || qid.len() > 256
+            || qid.trim() != qid
+            || qtext.trim().is_empty()
+            || quotes
+                .iter()
+                .take(idx)
+                .any(|prev| prev.get("id").and_then(Value::as_str) == Some(qid))
+        {
+            return Err(invalid());
+        }
+        bytes_left = bytes_left.checked_sub(qtext.len()).ok_or_else(invalid)?;
+    }
+    Ok(())
+}
+
+fn validate_block_values(blocks: &[Value]) -> PortResult<()> {
+    if blocks.len() > 64 {
+        return Err(invalid());
+    }
+    for block in blocks {
+        let Some(obj) = block.as_object() else {
+            return Err(invalid());
+        };
+        if obj
+            .get("type")
+            .and_then(Value::as_str)
+            .is_none_or(|t| t.trim().is_empty() || t.len() > 256)
+        {
+            return Err(invalid());
         }
     }
-    true
+    Ok(())
 }
 
 fn draft_version(
@@ -419,20 +436,73 @@ fn is_hex64_lower(raw: &str) -> bool {
     raw.len() == 64 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn updated_config_for_text(existing: &Value, text: &str) -> Value {
+/// Applies full editable composer content onto the existing `acpSessionConfig`
+/// while preserving any omitted fields verbatim.
+fn updated_config_for_save(existing: &Value, content: &LocalDraftSaveContent) -> PortResult<Value> {
     let mut cfg = existing.as_object().cloned().unwrap_or_default();
+    let text = content.text.as_str();
     cfg.insert("prompt".to_owned(), json!(text));
-    if let Some(existing_blocks) = cfg.get("inputBlocks").and_then(Value::as_array) {
+
+    if let Some(quotes) = &content.quotes {
+        validate_quote_values(quotes)?;
+        if quotes.is_empty() {
+            cfg.remove("quotes");
+        } else {
+            cfg.insert("quotes".to_owned(), Value::Array(quotes.clone()));
+        }
+    }
+
+    if let Some(blocks) = &content.input_blocks {
+        validate_block_values(blocks)?;
+        let mut next_blocks = blocks.clone();
+        let has_text_block = next_blocks
+            .iter()
+            .any(|b| b.get("type").and_then(Value::as_str) == Some("text"));
+        if !has_text_block && !text.trim().is_empty() {
+            next_blocks.insert(0, json!({ "type": "text", "text": text }));
+        }
+        if next_blocks.is_empty() {
+            cfg.remove("inputBlocks");
+        } else {
+            cfg.insert("inputBlocks".to_owned(), Value::Array(next_blocks));
+        }
+    } else if let Some(existing_blocks) = cfg.get("inputBlocks").and_then(Value::as_array) {
         let mut next_blocks = existing_blocks.clone();
         let text_idx = next_blocks
             .iter()
             .position(|block| block.get("type").and_then(Value::as_str) == Some("text"));
         match (text_idx, !text.trim().is_empty()) {
             (Some(idx), true) => {
-                next_blocks[idx] = json!({ "type": "text", "text": text });
+                if let Some(obj) = next_blocks.get_mut(idx).and_then(Value::as_object_mut) {
+                    let unchanged = obj.get("text").and_then(Value::as_str) == Some(text);
+                    if !unchanged {
+                        obj.insert("text".to_owned(), json!(text));
+                        if let Some(spans) = obj.get("spans").and_then(Value::as_array) {
+                            let max_u16 = text.encode_utf16().count() as u64;
+                            let kept: Vec<Value> = spans
+                                .iter()
+                                .filter(|s| {
+                                    s.get("end").and_then(Value::as_u64).is_none_or(|e| e <= max_u16)
+                                })
+                                .cloned()
+                                .collect();
+                            if kept.is_empty() {
+                                obj.remove("spans");
+                            } else {
+                                obj.insert("spans".to_owned(), Value::Array(kept));
+                            }
+                        }
+                    }
+                }
             }
             (Some(idx), false) => {
-                next_blocks.remove(idx);
+                let text_count = next_blocks
+                    .iter()
+                    .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+                    .count();
+                if text_count == 1 {
+                    next_blocks.remove(idx);
+                }
             }
             (None, true) => {
                 next_blocks.insert(0, json!({ "type": "text", "text": text }));
@@ -441,7 +511,24 @@ fn updated_config_for_text(existing: &Value, text: &str) -> Value {
         }
         cfg.insert("inputBlocks".to_owned(), Value::Array(next_blocks));
     }
-    Value::Object(cfg)
+
+    if let Some(run_config) = &content.run_config {
+        let Some(overrides) = run_config.as_object() else {
+            return Err(invalid());
+        };
+        for (key, value) in overrides {
+            if !ALLOWED_RUN_CONFIG_KEYS.contains(&key.as_str()) {
+                return Err(invalid());
+            }
+            if value.is_null() {
+                cfg.remove(key);
+            } else {
+                cfg.insert(key.clone(), value.clone());
+            }
+        }
+    }
+
+    Ok(Value::Object(cfg))
 }
 
 fn ensure_active_lease(
@@ -492,6 +579,7 @@ pub(crate) fn edit(
     }
     let cid = match op {
         LocalQueueEditOp::Start { cid, .. }
+        | LocalQueueEditOp::Renew { cid, .. }
         | LocalQueueEditOp::Save { cid, .. }
         | LocalQueueEditOp::Cancel { cid, .. } => cid,
     };
@@ -534,6 +622,7 @@ pub(crate) fn edit(
     let paused = field(&row, "paused") == true;
     let is_editing = field(&row, "isEditing") == true;
     let has_attachments = has_media_blocks(&current_cfg);
+    let current_has_quotes = has_quotes(&current_cfg);
 
     match op {
         LocalQueueEditOp::Start {
@@ -544,9 +633,6 @@ pub(crate) fn edit(
         } => {
             if edit_token.trim().is_empty() || edit_token.len() > 256 {
                 return Err(invalid());
-            }
-            if !is_plain_text_editable(&current_cfg) {
-                return Err(unsupported("draft contains structured blocks"));
             }
             if current_task.len() > MAX_EDIT_TEXT_BYTES {
                 return Err(invalid());
@@ -579,6 +665,7 @@ pub(crate) fn edit(
                             "editToken": edit_token,
                             "version": version,
                             "hasAttachments": has_attachments,
+                            "hasQuotes": current_has_quotes,
                             "replayed": true,
                         }));
                     }
@@ -602,27 +689,58 @@ pub(crate) fn edit(
                 "editToken": edit_token,
                 "version": version,
                 "hasAttachments": has_attachments,
+                "hasQuotes": current_has_quotes,
+            }))
+        }
+        LocalQueueEditOp::Renew {
+            edit_token,
+            expected_started_at,
+            now_ms,
+            ..
+        } => {
+            if edit_token.trim().is_empty() || edit_token.len() > 256 {
+                return Err(invalid());
+            }
+            ensure_active_lease(&row, is_editing, edit_token, expected_started_at, now_ms)?;
+            let renewed_at = now_ms.max(expected_started_at);
+            let renewed_i64 = i64::try_from(renewed_at).map_err(|_| invalid())?;
+            let version = draft_version(
+                cid,
+                id,
+                current_task,
+                &current_cfg,
+                paused,
+                Some(renewed_at),
+            )?;
+            row.insert("editingStartedAt", renewed_i64)
+                .map_err(failure)?;
+            commit_session_doc_delta(hub, ws, &room, &doc, &before_vv)?;
+            Ok(json!({
+                "queueItemId": cid,
+                "inputId": id,
+                "paused": paused,
+                "editing": true,
+                "editingStartedAt": renewed_at,
+                "editToken": edit_token,
+                "version": version,
+                "hasAttachments": has_attachments,
+                "hasQuotes": current_has_quotes,
             }))
         }
         LocalQueueEditOp::Save {
             edit_token,
             expected_started_at,
             expected_version,
-            text,
+            content,
             now_ms,
             ..
         } => {
+            let text = content.text.as_str();
             if edit_token.trim().is_empty()
                 || edit_token.len() > 256
                 || !is_hex64_lower(expected_version)
                 || text.len() > MAX_EDIT_TEXT_BYTES
             {
-                return Err(invalid());
-            }
-            if !is_plain_text_editable(&current_cfg) {
-                return Err(unsupported("draft contains structured blocks"));
-            }
-            if text.trim().is_empty() && !has_attachments {
                 return Err(invalid());
             }
             ensure_active_lease(&row, is_editing, edit_token, expected_started_at, now_ms)?;
@@ -637,22 +755,34 @@ pub(crate) fn edit(
             if actual_version != expected_version {
                 return Err(conflict("draft version mismatch"));
             }
-            let next_cfg = updated_config_for_text(&current_cfg, text);
+            let next_cfg = updated_config_for_save(&current_cfg, content)?;
+            let next_has_attachments = has_media_blocks(&next_cfg);
+            let next_has_quotes = has_quotes(&next_cfg);
+            if text.trim().is_empty() && !next_has_attachments && !next_has_quotes {
+                return Err(invalid());
+            }
             let next_version = draft_version(cid, id, text, &next_cfg, paused, None)?;
             row.insert("task", text).map_err(failure)?;
             row.insert("acpSessionConfig", json_to_loro_value(&next_cfg))
                 .map_err(failure)?;
             clear_edit_lock(&row)?;
             commit_session_doc_delta(hub, ws, &room, &doc, &before_vv)?;
-            Ok(json!({
+            let mut reply = json!({
                 "queueItemId": cid,
                 "inputId": id,
                 "text": text,
                 "paused": paused,
                 "editing": false,
                 "version": next_version,
-                "hasAttachments": has_attachments,
-            }))
+                "hasAttachments": next_has_attachments,
+                "hasQuotes": next_has_quotes,
+            });
+            if let Some(op_id) = &content.operation_id
+                && let Some(obj) = reply.as_object_mut()
+            {
+                obj.insert("operationId".to_owned(), Value::String(op_id.clone()));
+            }
+            Ok(reply)
         }
         LocalQueueEditOp::Cancel {
             edit_token,
@@ -684,6 +814,13 @@ mod tests {
     use crate::session_loro::meta_io::write_session_meta_entry;
     use lody_ports::{DataPlaneSyncPort as _, MachineId};
     use std::collections::BTreeMap;
+
+    fn text_save(text: &str) -> LocalDraftSaveContent {
+        LocalDraftSaveContent {
+            text: text.to_owned(),
+            ..LocalDraftSaveContent::default()
+        }
+    }
 
     #[test]
     fn edit_start_save_cancel_enforce_cas_lease_and_preserve_attachments() {
@@ -803,6 +940,10 @@ mod tests {
         );
 
         // Expired lease rejects save/cancel even with matching tok-1.
+        let late_content = text_save("late");
+        let updated_content = text_save("updated");
+        let overwrite_content = text_save("overwrite-legacy");
+        let empty_content = text_save("");
         assert_eq!(
             hub.local_roost_queue_edit(
                 &ws,
@@ -814,7 +955,7 @@ mod tests {
                     edit_token: "tok-1",
                     expected_started_at: 1_000,
                     expected_version: &ver1,
-                    text: "late",
+                    content: &late_content,
                     now_ms: 1_000 + EDITING_LEASE_MS,
                 }
             )
@@ -835,7 +976,7 @@ mod tests {
                     edit_token: "wrong-tok",
                     expected_started_at: 1_000,
                     expected_version: &ver1,
-                    text: "updated",
+                    content: &updated_content,
                     now_ms: 1_001,
                 }
             )
@@ -854,7 +995,7 @@ mod tests {
                     edit_token: "tok-1",
                     expected_started_at: 1_000,
                     expected_version: &"0".repeat(64),
-                    text: "updated",
+                    content: &updated_content,
                     now_ms: 1_001,
                 }
             )
@@ -886,7 +1027,7 @@ mod tests {
                     edit_token: "tok-1",
                     expected_started_at: 1_000,
                     expected_version: &ver1,
-                    text: "overwrite-legacy",
+                    content: &overwrite_content,
                     now_ms: 2_001,
                 }
             )
@@ -930,6 +1071,27 @@ mod tests {
             PortErrorKind::Conflict
         );
 
+        // Renew extends the lease and rotates the version without losing attachments.
+        let renewed = hub
+            .local_roost_queue_edit(
+                &ws,
+                sid,
+                "local:u",
+                "u-1",
+                LocalQueueEditOp::Renew {
+                    cid: &cid,
+                    edit_token: "tok-2",
+                    expected_started_at: reclaimed_started,
+                    now_ms: reclaimed_started + 60_000,
+                },
+            )
+            .unwrap();
+        assert_eq!(renewed["editing"], true);
+        let renewed_started = renewed["editingStartedAt"].as_u64().unwrap();
+        let ver2_renewed = renewed["version"].as_str().unwrap().to_owned();
+        assert_eq!(renewed_started, reclaimed_started + 60_000);
+        assert_ne!(ver2_renewed, ver2);
+
         // Empty text allowed because draft retains an image block; config/media preserved.
         let saved = hub
             .local_roost_queue_edit(
@@ -940,10 +1102,10 @@ mod tests {
                 LocalQueueEditOp::Save {
                     cid: &cid,
                     edit_token: "tok-2",
-                    expected_started_at: reclaimed_started,
-                    expected_version: &ver2,
-                    text: "",
-                    now_ms: reclaimed_started + 1,
+                    expected_started_at: renewed_started,
+                    expected_version: &ver2_renewed,
+                    content: &empty_content,
+                    now_ms: renewed_started + 1,
                 },
             )
             .unwrap();
@@ -970,8 +1132,8 @@ mod tests {
                 LocalQueueEditOp::Cancel {
                     cid: &cid,
                     edit_token: "tok-2",
-                    expected_started_at: reclaimed_started,
-                    now_ms: reclaimed_started + 2,
+                    expected_started_at: renewed_started,
+                    now_ms: renewed_started + 2,
                 }
             )
             .unwrap_err()
@@ -981,7 +1143,7 @@ mod tests {
     }
 
     #[test]
-    fn edit_rejects_spans_mixed_blocks_empty_text_only_and_legacy_lock() {
+    fn edit_preserves_spans_quotes_refs_and_enforces_run_config_allowlist() {
         let hub = LoroEngineHub::in_memory(MachineId("m".into()));
         let ws = WorkspaceId("lw_local".into());
         let sid = "session-edit-2";
@@ -1050,26 +1212,120 @@ mod tests {
             r5.id().to_string(),
         );
 
-        // Structured spans and unknown reference blocks fail closed with Unsupported.
-        for (turn, cid) in [("spans", &cid3), ("ref", &cid5)] {
-            assert_eq!(
-                hub.local_roost_queue_edit(
-                    &ws,
-                    sid,
-                    "local:u",
-                    turn,
-                    LocalQueueEditOp::Start {
-                        cid,
-                        edit_token: "tok-s",
-                        allow_replay: false,
-                        now_ms: 100,
-                    }
-                )
-                .unwrap_err()
-                .kind,
-                PortErrorKind::CapabilityUnavailable
-            );
-        }
+        // Structured spans and comment reference blocks are now editable without downgrade.
+        let span_started = hub
+            .local_roost_queue_edit(
+                &ws,
+                sid,
+                "local:u",
+                "spans",
+                LocalQueueEditOp::Start {
+                    cid: &cid3,
+                    edit_token: "tok-s",
+                    allow_replay: false,
+                    now_ms: 100,
+                },
+            )
+            .unwrap();
+        let forged_cfg = LocalDraftSaveContent {
+            text: "quoted!".to_owned(),
+            run_config: Some(json!({ "agentRoleSnapshot": { "evil": true } })),
+            ..LocalDraftSaveContent::default()
+        };
+        assert_eq!(
+            hub.local_roost_queue_edit(
+                &ws,
+                sid,
+                "local:u",
+                "spans",
+                LocalQueueEditOp::Save {
+                    cid: &cid3,
+                    edit_token: "tok-s",
+                    expected_started_at: 100,
+                    expected_version: span_started["version"].as_str().unwrap(),
+                    content: &forged_cfg,
+                    now_ms: 101,
+                },
+            )
+            .unwrap_err()
+            .kind,
+            PortErrorKind::InvalidInput
+        );
+        let span_save = LocalDraftSaveContent {
+            text: "quoted-updated".to_owned(),
+            quotes: Some(vec![json!({ "id": "q-1", "text": "snippet" })]),
+            run_config: Some(json!({ "modelId": "m-next", "agentRoleRevision": 3 })),
+            operation_id: Some("op-save-1".to_owned()),
+            input_blocks: None,
+        };
+        let span_saved = hub
+            .local_roost_queue_edit(
+                &ws,
+                sid,
+                "local:u",
+                "spans",
+                LocalQueueEditOp::Save {
+                    cid: &cid3,
+                    edit_token: "tok-s",
+                    expected_started_at: 100,
+                    expected_version: span_started["version"].as_str().unwrap(),
+                    content: &span_save,
+                    now_ms: 102,
+                },
+            )
+            .unwrap();
+        assert_eq!(span_saved["operationId"], "op-save-1");
+        assert_eq!(span_saved["hasQuotes"], true);
+        let (_, doc) = load_session_doc(&hub, &ws, sid).unwrap();
+        let span_cfg = field(
+            &row_at(&doc.get_movable_list("mq"), 2).unwrap(),
+            "acpSessionConfig",
+        );
+        assert_eq!(span_cfg["modelId"], "m-next");
+        assert_eq!(span_cfg["agentRoleRevision"], 3);
+        assert_eq!(span_cfg["quotes"], json!([{ "id": "q-1", "text": "snippet" }]));
+        assert_eq!(
+            span_cfg["inputBlocks"][0]["spans"],
+            json!([{ "kind": "message_quote", "quoteVersion": 1 }])
+        );
+
+        let ref_started = hub
+            .local_roost_queue_edit(
+                &ws,
+                sid,
+                "local:u",
+                "ref",
+                LocalQueueEditOp::Start {
+                    cid: &cid5,
+                    edit_token: "tok-r",
+                    allow_replay: false,
+                    now_ms: 100,
+                },
+            )
+            .unwrap();
+        let ref_save = text_save("comment-updated");
+        hub.local_roost_queue_edit(
+            &ws,
+            sid,
+            "local:u",
+            "ref",
+            LocalQueueEditOp::Save {
+                cid: &cid5,
+                edit_token: "tok-r",
+                expected_started_at: 100,
+                expected_version: ref_started["version"].as_str().unwrap(),
+                content: &ref_save,
+                now_ms: 101,
+            },
+        )
+        .unwrap();
+        let (_, doc) = load_session_doc(&hub, &ws, sid).unwrap();
+        let ref_cfg = field(
+            &row_at(&doc.get_movable_list("mq"), 4).unwrap(),
+            "acpSessionConfig",
+        );
+        assert_eq!(ref_cfg["inputBlocks"][0]["text"], "comment-updated");
+        assert_eq!(ref_cfg["inputBlocks"][1]["type"], "comment_reference");
 
         // Single plain text block after an image updates in place without reordering.
         let ord = hub
@@ -1086,6 +1342,7 @@ mod tests {
                 },
             )
             .unwrap();
+        let ord_save = text_save("after-updated");
         hub.local_roost_queue_edit(
             &ws,
             sid,
@@ -1096,7 +1353,7 @@ mod tests {
                 edit_token: "tok-o",
                 expected_started_at: 100,
                 expected_version: ord["version"].as_str().unwrap(),
-                text: "after-updated",
+                content: &ord_save,
                 now_ms: 101,
             },
         )
@@ -1142,6 +1399,7 @@ mod tests {
                 },
             )
             .unwrap();
+        let blank_save = text_save("   ");
         assert_eq!(
             hub.local_roost_queue_edit(
                 &ws,
@@ -1153,7 +1411,7 @@ mod tests {
                     edit_token: "tok-p",
                     expected_started_at: 100,
                     expected_version: started["version"].as_str().unwrap(),
-                    text: "   ",
+                    content: &blank_save,
                     now_ms: 101,
                 }
             )

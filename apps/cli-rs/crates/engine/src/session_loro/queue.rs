@@ -972,7 +972,7 @@ mod tests {
         let send = Op::Send {
             cid,
             timestamp: "T",
-            resumed_id: "resumed",
+            resumed_id: Some("resumed"),
         };
         assert_eq!(run("u-16", send), State::Changed);
         assert_eq!(run("u-16", send), State::Missing);

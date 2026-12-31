@@ -629,14 +629,63 @@ fn extract_safe_blocks(entry: &Value) -> Value {
                 } else {
                     kind
                 };
-                items.push(json!({
+                let mut block = json!({
                     "index": index,
                     "kind": "media",
                     "mediaKind": media_kind,
+                    "sourceKind": kind,
                     "name": item.get("fileName").or_else(|| item.get("name")).and_then(Value::as_str),
                     "mimeType": item.get("mimeType").and_then(Value::as_str),
                     "sizeBytes": item.get("sizeBytes").and_then(Value::as_u64),
-                }));
+                });
+                if let Some(obj) = block.as_object_mut() {
+                    if let Some(id) = item
+                        .get("fileId")
+                        .or_else(|| item.get("imageId"))
+                        .or_else(|| item.get("attachmentId"))
+                        .or_else(|| item.get("id"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty() && s.len() <= 256)
+                    {
+                        obj.insert("id".to_owned(), Value::String(id.to_owned()));
+                    }
+                    if let Some(transport) = item
+                        .get("transport")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty() && s.len() <= 64)
+                    {
+                        obj.insert("transport".to_owned(), Value::String(transport.to_owned()));
+                    }
+                    if let Some(sha256) = item
+                        .get("sha256")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty() && s.len() <= 128)
+                    {
+                        obj.insert("sha256".to_owned(), Value::String(sha256.to_owned()));
+                    }
+                    if let Some(uploaded_at) = item.get("uploadedAt") {
+                        match uploaded_at {
+                            Value::String(s) if !s.is_empty() && s.len() <= 64 => {
+                                obj.insert("uploadedAt".to_owned(), Value::String(s.clone()));
+                            }
+                            Value::Number(n) if n.is_u64() || n.is_i64() => {
+                                obj.insert("uploadedAt".to_owned(), Value::Number(n.clone()));
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(text_preview) = item.get("textPreview").and_then(Value::as_bool) {
+                        obj.insert("textPreview".to_owned(), Value::Bool(text_preview));
+                    }
+                    if let Some(machine_id) = item
+                        .get("machineId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty() && s.len() <= 256)
+                    {
+                        obj.insert("machineId".to_owned(), Value::String(machine_id.to_owned()));
+                    }
+                }
+                items.push(block);
             }
             "image_group" => {
                 if let Some(images) = item.get("images").and_then(Value::as_array) {
@@ -1783,11 +1832,81 @@ mod tests {
         assert_eq!(blocks[0]["text"], "check attachment");
         assert_eq!(blocks[1]["kind"], "media");
         assert_eq!(blocks[1]["mediaKind"], "file");
+        assert_eq!(blocks[1]["sourceKind"], "local_attachment");
+        assert_eq!(blocks[1]["machineId"], "m-local");
         assert_eq!(blocks[1]["name"], "steer-note.txt");
         assert_eq!(blocks[1]["mimeType"], "text/plain");
         assert_eq!(blocks[1]["sizeBytes"], 42);
+        assert!(blocks[1].get("transport").is_none());
         assert_eq!(blocks[2]["kind"], "media");
         assert_eq!(blocks[2]["mediaKind"], "image");
         assert_eq!(blocks[2]["name"], "shot.png");
+    }
+
+    #[test]
+    fn extract_safe_blocks_emits_bounded_media_scalars_without_fabricating_local_transport() {
+        let entry = json!({
+            "id": "u-media",
+            "role": "user",
+            "items": [
+                {
+                    "type": "file",
+                    "fileId": "file-r2-1",
+                    "fileName": "report.pdf",
+                    "mimeType": "application/pdf",
+                    "sizeBytes": 1024,
+                    "transport": "r2",
+                    "sha256": "deadbeef",
+                    "uploadedAt": "2026-01-01T00:00:00.000Z",
+                    "textPreview": true
+                },
+                {
+                    "type": "file",
+                    "id": "file-no-transport",
+                    "name": "legacy.txt",
+                    "sizeBytes": 12
+                },
+                {
+                    "type": "local_attachment",
+                    "attachmentId": "att-local-1",
+                    "kind": "file",
+                    "fileName": "pending.txt",
+                    "mimeType": "text/plain",
+                    "sizeBytes": 55,
+                    "transport": "local",
+                    "machineId": "m-1",
+                    "uploadedAt": 1735689600000u64,
+                    "textPreview": false
+                }
+            ]
+        });
+        let rows = project_turns(&entry);
+        let blocks_raw =
+            extract_field_text(&entry, "u-media", rows[0].version, &FieldTarget::Blocks)
+                .expect("blocks");
+        let blocks: Vec<Value> = serde_json::from_str(&blocks_raw).expect("valid blocks json");
+        assert_eq!(blocks.len(), 3);
+
+        assert_eq!(blocks[0]["sourceKind"], "file");
+        assert_eq!(blocks[0]["id"], "file-r2-1");
+        assert_eq!(blocks[0]["transport"], "r2");
+        assert_eq!(blocks[0]["sha256"], "deadbeef");
+        assert_eq!(blocks[0]["uploadedAt"], "2026-01-01T00:00:00.000Z");
+        assert_eq!(blocks[0]["textPreview"], true);
+        assert!(blocks[0].get("machineId").is_none());
+
+        assert_eq!(blocks[1]["sourceKind"], "file");
+        assert_eq!(blocks[1]["id"], "file-no-transport");
+        assert!(
+            blocks[1].get("transport").is_none(),
+            "committed file block must never fabricate transport: local"
+        );
+
+        assert_eq!(blocks[2]["sourceKind"], "local_attachment");
+        assert_eq!(blocks[2]["id"], "att-local-1");
+        assert_eq!(blocks[2]["transport"], "local");
+        assert_eq!(blocks[2]["machineId"], "m-1");
+        assert_eq!(blocks[2]["uploadedAt"], 1735689600000u64);
+        assert_eq!(blocks[2]["textPreview"], false);
     }
 }

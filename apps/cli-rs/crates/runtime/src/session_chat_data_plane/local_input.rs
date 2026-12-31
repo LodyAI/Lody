@@ -593,9 +593,22 @@ impl LocalRoostSubmission<'_> {
         cid: String,
         change: LocalDraftChange,
     ) -> PortResult<bool> {
-        self.write(caller, machine, move |s, _permit| {
+        self.write(caller, machine, move |s, permit| {
             let timestamp = s.daemon.deps.clock.now_iso_utc();
             let resumed_id;
+            let interrupt_target = match &change {
+                LocalDraftChange::Promote {
+                    interrupt_expected_turn_id: Some(expected),
+                } => {
+                    let Some((target, _)) =
+                        s.runner.observed_assistant(s.ws, &s.sid.0, &expected.0)
+                    else {
+                        return Ok(false);
+                    };
+                    Some(target)
+                }
+                _ => None,
+            };
             let op = match &change {
                 LocalDraftChange::Withdraw => LocalQueueOp::Withdraw { cid: &cid },
                 LocalDraftChange::Move { before } => LocalQueueOp::Move {
@@ -607,27 +620,59 @@ impl LocalRoostSubmission<'_> {
                     LocalQueueOp::Send {
                         cid: &cid,
                         timestamp: &timestamp,
-                        resumed_id: &resumed_id,
+                        resumed_id: Some(&resumed_id),
                     }
                 }
+                LocalDraftChange::Promote { .. } => LocalQueueOp::Send {
+                    cid: &cid,
+                    timestamp: &timestamp,
+                    resumed_id: None,
+                },
             };
             if s.op(&input.0, op)? != LocalQueueState::Changed {
                 return Ok(false);
             }
-            match change {
+            match &change {
                 LocalDraftChange::Withdraw => {
                     s.runner.retire_withdrawn_draft(s.ws, &s.sid.0, &input.0)
                 }
-                LocalDraftChange::Send => s.runner.unpause_session_inbox(s.ws, &s.sid.0),
+                LocalDraftChange::Send | LocalDraftChange::Promote { .. } => {
+                    s.runner.unpause_session_inbox(s.ws, &s.sid.0)
+                }
                 LocalDraftChange::Move { .. } => {}
             }
             s.changed(true);
+            if let Some(target) = interrupt_target {
+                let runner = s.runner.clone();
+                let ws = s.ws.clone();
+                let sid = s.sid.clone();
+                let input_id = input.0;
+                s.runner
+                    .spawn_tracked_task(&tokio::runtime::Handle::current(), async move {
+                        let observed = runner.observed_assistant(&ws, &sid.0, &target);
+                        drop(permit);
+                        if let Some((_, invocation)) = observed {
+                            let marker = format!("promote-{input_id}");
+                            runner
+                                .cancel_session_targeted(
+                                    &ws,
+                                    &sid.0,
+                                    Some(&invocation),
+                                    None,
+                                    Some(&marker),
+                                    false,
+                                )
+                                .await
+                                .log_warn_if_err("runtime.local_queue_promote_interrupt");
+                        }
+                    });
+            }
             Ok(true)
         })
         .await
     }
 
-    /// CAS-protected edit lock, save, and cancel for an owned local queue draft.
+    /// CAS-protected edit lock, renew, save, and cancel for an owned local queue draft.
     pub async fn edit_queue(
         self,
         caller: &VerifiedPrincipal,
@@ -638,7 +683,10 @@ impl LocalRoostSubmission<'_> {
     ) -> PortResult<Value> {
         self.write(caller, machine, move |s, _permit| {
             let now_ms = s.daemon.deps.clock.now_epoch_ms().as_u64();
-            let is_start = matches!(edit, LocalDraftEdit::Start { .. });
+            let holds_lock = matches!(
+                edit,
+                LocalDraftEdit::Start { .. } | LocalDraftEdit::Renew { .. }
+            );
             let op = match &edit {
                 LocalDraftEdit::Start {
                     edit_token,
@@ -649,17 +697,26 @@ impl LocalRoostSubmission<'_> {
                     allow_replay: *allow_replay,
                     now_ms,
                 },
+                LocalDraftEdit::Renew {
+                    edit_token,
+                    expected_started_at,
+                } => LocalQueueEditOp::Renew {
+                    cid: &cid,
+                    edit_token,
+                    expected_started_at: *expected_started_at,
+                    now_ms,
+                },
                 LocalDraftEdit::Save {
                     edit_token,
                     expected_started_at,
                     expected_version,
-                    text,
+                    content,
                 } => LocalQueueEditOp::Save {
                     cid: &cid,
                     edit_token,
                     expected_started_at: *expected_started_at,
                     expected_version,
-                    text,
+                    content,
                     now_ms,
                 },
                 LocalDraftEdit::Cancel {
@@ -680,7 +737,7 @@ impl LocalRoostSubmission<'_> {
                 // Only update messageQueueUpdatedAt (never lastActivityAt/lastMessageAt),
                 // and only schedule drain when unlocking a non-paused draft.
                 let drain =
-                    !is_start && result.get("paused").and_then(Value::as_bool) == Some(false);
+                    !holds_lock && result.get("paused").and_then(Value::as_bool) == Some(false);
                 s.queue_edited(drain);
             }
             Ok(result)
@@ -1712,6 +1769,144 @@ mod tests {
             }),
             "assistant reply text must be persisted"
         );
+        runtime.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn local_roost_queue_promote_interrupts_without_pausing_queue_or_minting_new_id()
+    -> PortResult<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let Setup {
+            runtime,
+            ws,
+            machine,
+            sid,
+            caller,
+            hub,
+            mut events,
+        } = setup(&dir)?;
+        let runner = runtime.loro_runner.as_ref().unwrap();
+        let offer = || runtime.local_roost_submission(&ws, &sid);
+        let first = TurnId("turn-active".into());
+        let queued_head = TurnId("queued-original-id".into());
+        let queued_tail = TurnId("queued-tail-id".into());
+
+        offer()
+            .await
+            .send(&caller, &machine, &first, "working")
+            .await?;
+        let Event::Prompt(text, _sink) = next(&mut events).await else {
+            panic!("initial prompt must run")
+        };
+        assert!(text.contains("working"));
+
+        assert!(
+            offer()
+                .await
+                .enqueue(
+                    &caller,
+                    &machine,
+                    queued_head.clone(),
+                    "promote me".into(),
+                    None
+                )
+                .await?
+        );
+        assert!(
+            offer()
+                .await
+                .enqueue(
+                    &caller,
+                    &machine,
+                    queued_tail.clone(),
+                    "stay queued unpaused".into(),
+                    None
+                )
+                .await?
+        );
+        let page = runtime.local_roost_queue_page(&caller, &machine, &ws, &sid, None)?;
+        let cid = page["items"][0]["queueItemId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Stale expected_turn_id does not interrupt or promote.
+        assert!(
+            !offer()
+                .await
+                .change_queue(
+                    &caller,
+                    &machine,
+                    queued_head.clone(),
+                    cid.clone(),
+                    LocalDraftChange::Promote {
+                        interrupt_expected_turn_id: Some(TurnId("stale-turn".into())),
+                    },
+                )
+                .await?
+        );
+
+        // Matching expected_turn_id interrupts without pausing the queue and reuses original inputId.
+        assert!(
+            offer()
+                .await
+                .change_queue(
+                    &caller,
+                    &machine,
+                    queued_head.clone(),
+                    cid,
+                    LocalDraftChange::Promote {
+                        interrupt_expected_turn_id: Some(first),
+                    },
+                )
+                .await?
+        );
+        assert!(matches!(next(&mut events).await, Event::Cancel));
+        let Event::Prompt(text, sink) = next(&mut events).await else {
+            panic!("promoted head item must run immediately without pausing queue")
+        };
+        assert!(text.contains("promote me"));
+
+        // Queue remained unpaused: finishing promoted item automatically runs tail item.
+        sink.on_acp_event(AcpInboundEvent::PromptFinished {
+            stop_reason: "end_turn".into(),
+        });
+        let Event::Prompt(text, sink) = next(&mut events).await else {
+            panic!("queue must stay unpaused after promote interrupt")
+        };
+        assert!(text.contains("stay queued unpaused"));
+
+        let mut active = runner
+            .slot_for(&ws, &sid.0)
+            .lock()
+            .drain_active_tx
+            .subscribe();
+        sink.on_acp_event(AcpInboundEvent::PromptFinished {
+            stop_reason: "end_turn".into(),
+        });
+        timeout(
+            Duration::from_secs(10),
+            active.wait_for(|running| !*running),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let history = hub.roost_read_raw_entries(&ws, &sid.0)?;
+        assert!(
+            history
+                .iter()
+                .any(|entry| entry["id"] == queued_head.0 && entry["role"] == "user"),
+            "promoted row must keep its original inputId in history"
+        );
+        assert!(
+            history
+                .iter()
+                .any(|entry| entry["id"] == queued_tail.0 && entry["role"] == "user"),
+            "remaining queued row must run without manual unpause"
+        );
+        assert!(hub.read_loro_session_mq_entries(&ws, &sid.0)?.is_empty());
         runtime.shutdown().await;
         Ok(())
     }

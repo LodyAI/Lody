@@ -518,6 +518,15 @@ const normalizeCanonicalBlock = (
           ...(name ? { fileName: name } : {}),
         };
       }
+      const transport = raw.transport === 'local' ? 'local' : 'r2';
+      const machineId = nonEmptyString(raw.machineId);
+      const uploadedAt =
+        finiteNumber(raw.uploadedAt) ??
+        (typeof raw.uploadedAt === 'string' && Number.isFinite(Date.parse(raw.uploadedAt))
+          ? Date.parse(raw.uploadedAt)
+          : undefined) ??
+        finiteNumber(timestampMs) ??
+        0;
       return {
         type: 'file',
         fileId: nonEmptyString(raw.id) ?? `media-${index}`,
@@ -525,9 +534,10 @@ const normalizeCanonicalBlock = (
         mimeType,
         sizeBytes,
         sha256: nonEmptyString(raw.sha256) ?? '',
-        textPreview: false,
-        transport: 'local',
-        uploadedAt: finiteNumber(timestampMs) ?? 0,
+        textPreview: raw.textPreview === true,
+        transport,
+        ...(machineId ? { machineId } : {}),
+        uploadedAt,
       };
     }
     case 'proposed_plan': {

@@ -15,6 +15,10 @@
 //! Typed Lody Next calls. Only the opt-in local Desktop adapter carries them over its UI channel.
 
 pub use crate::ClientRole;
+pub use crate::commands::{
+    ConfigOptionValue, CreateSessionParams, CreateSessionSource, MemoryBinding,
+    ProjectGroupMemberBranch, TurnRunConfig,
+};
 pub use crate::navigation::{
     ArchiveSort, NAVIGATION_DEFAULT_PAGE_LIMIT, NAVIGATION_MAX_FILTER_COUNT,
     NAVIGATION_MAX_ID_BYTES, NAVIGATION_MAX_KEY_BYTES, NAVIGATION_MAX_PAGE_LIMIT,
@@ -210,6 +214,10 @@ pub struct Submit {
     pub attachments: Vec<Attachment>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quotes: Vec<Quote>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_config: Option<TurnRunConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create_session: Option<CreateSessionParams>,
     #[serde(flatten)]
     pub mode: SendMode,
 }
@@ -1240,6 +1248,7 @@ pub struct Invalidation {
 /// Typed request payloads on the canonical `UiClient` wire protocol.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", deny_unknown_fields)]
+#[allow(clippy::large_enum_variant)]
 pub enum Request {
     #[serde(rename = "view/watch")]
     Watch(Watch),
@@ -1581,6 +1590,12 @@ impl Submit {
             remaining = remaining
                 .checked_sub(part.size_bytes)
                 .ok_or(Error::InvalidRequest)?;
+        }
+        if let Some(run_config) = &self.run_config {
+            run_config.validate()?;
+        }
+        if let Some(create_session) = &self.create_session {
+            create_session.validate()?;
         }
         Ok(())
     }

@@ -790,6 +790,8 @@ mod tests {
             text: "hi".into(),
             attachments: Vec::new(),
             quotes: Vec::new(),
+            run_config: None,
+            create_session: None,
             mode: SendMode::Send {},
         })
         .unwrap();

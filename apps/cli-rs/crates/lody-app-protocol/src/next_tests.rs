@@ -42,6 +42,8 @@ fn sample_submit(mode: SendMode) -> Submit {
         text: "hello".to_string(),
         attachments: Vec::new(),
         quotes: Vec::new(),
+        run_config: None,
+        create_session: None,
         mode,
     }
 }
@@ -1414,4 +1416,44 @@ fn navigation_query_and_row_details_round_trip_and_validate_bounds() {
         decode::<RowDetail>(&enc_l, MESSAGE_BYTES).unwrap(),
         nav_locate
     );
+}
+
+#[test]
+fn submit_keeps_legacy_json_compat_and_validates_run_config_and_create_session() {
+    let legacy_json = serde_json::json!({
+        "target": { "workspaceId": "ws-1", "sessionId": "s-1", "machineId": "m-1" },
+        "inputId": "in-1",
+        "text": "hello",
+        "mode": "send"
+    });
+    let parsed: Submit = serde_json::from_value(legacy_json).unwrap();
+    assert_eq!(parsed.run_config, None);
+    assert_eq!(parsed.create_session, None);
+    assert_eq!(parsed.validate(submit_caps()), Ok(()));
+    let serialized = serde_json::to_value(&parsed).unwrap();
+    assert!(serialized.get("runConfig").is_none());
+    assert!(serialized.get("createSession").is_none());
+
+    let mut with_opts = parsed;
+    with_opts.run_config = Some(TurnRunConfig {
+        model_id: Some("m-1".into()),
+        mode_id: Some("plan".into()),
+        agent_role_id: Some("role-1".into()),
+        agent_role_revision: Some(2),
+        ..TurnRunConfig::default()
+    });
+    with_opts.create_session = Some(CreateSessionParams {
+        source: CreateSessionSource::Project {
+            project_id: lody_ports::LocalProjectId("proj-1".into()),
+        },
+        title: Some("First turn".into()),
+        base_branch: Some("main".into()),
+    });
+    assert_eq!(with_opts.validate(submit_caps()), Ok(()));
+    let wire = serde_json::to_value(&with_opts).unwrap();
+    assert_eq!(serde_json::from_value::<Submit>(wire.clone()).unwrap(), with_opts);
+
+    let mut forged = wire;
+    forged["runConfig"]["agentRoleSnapshot"] = serde_json::json!({ "evil": true });
+    assert!(serde_json::from_value::<Submit>(forged).is_err());
 }

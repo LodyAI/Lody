@@ -232,9 +232,8 @@ impl Host {
                     input_id,
                     Err(LocalDraftEdit::Save {
                         edit_token: stored_token(&self.connection_id, self.scope, &raw_token),
-                        expected_started_at,
-                        expected_version,
-                        text,
+                        expected_started_at, expected_version,
+                        content: lody_ports::data_plane::LocalDraftSaveContent { text, ..Default::default() },
                     }),
                 )
             }

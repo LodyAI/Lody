@@ -906,6 +906,8 @@ mod tests {
             text: "once".into(),
             attachments: alloc::vec![],
             quotes: alloc::vec![],
+            run_config: None,
+            create_session: None,
         };
         let key = input.key();
         let (pending, sent) = Connection::new(CAPS).submit_tracked(SCOPE, input)?;

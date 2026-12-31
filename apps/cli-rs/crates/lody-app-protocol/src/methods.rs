@@ -63,6 +63,15 @@ pub const METHOD_VIEW_READ: &str = "view/read";
 pub const METHOD_WATCH_CLOSE: &str = "watch/close";
 pub const METHOD_CALL_CANCEL: &str = "call/cancel";
 pub const METHOD_INPUT_SUBMIT: &str = "input/submit";
+pub const METHOD_INPUT_RETRY: &str = "input/retry";
+pub const METHOD_INPUT_ABANDON: &str = "input/abandon";
+pub const METHOD_QUEUE_MOVE: &str = "queue/move";
+pub const METHOD_QUEUE_EDIT: &str = "queue/edit";
+pub const METHOD_QUEUE_PROMOTE: &str = "queue/promote";
+pub const METHOD_QUEUE_WITHDRAW: &str = "queue/withdraw";
+pub const METHOD_INTERACTION_RESPOND: &str = "interaction/respond";
+pub const METHOD_DRAFT_SAVE: &str = "draft/save";
+pub const METHOD_DRAFT_CLEAR: &str = "draft/clear";
 pub const METHOD_TURN_STOP: &str = "turn/stop";
 pub const METHOD_ATTACHMENT_STAGE: &str = "attachment/stage";
 pub const METHOD_ATTACHMENT_CANCEL: &str = "attachment/cancel";
@@ -70,7 +79,7 @@ pub const METHOD_VIEW_CHANGED: &str = "view/changed";
 pub const METHOD_VIEW_ACK: &str = "view/ack";
 pub const METHOD_SCOPE_INVALIDATED: &str = "scope/invalidated";
 
-/// Returns `true` when `method` is one of the 13 canonical `UiClient` wire methods.
+/// Returns `true` when `method` is one of the canonical `UiClient` wire methods.
 pub fn is_canonical_ui_method(method: &str) -> bool {
     matches!(
         method,
@@ -81,6 +90,15 @@ pub fn is_canonical_ui_method(method: &str) -> bool {
             | METHOD_WATCH_CLOSE
             | METHOD_CALL_CANCEL
             | METHOD_INPUT_SUBMIT
+            | METHOD_INPUT_RETRY
+            | METHOD_INPUT_ABANDON
+            | METHOD_QUEUE_MOVE
+            | METHOD_QUEUE_EDIT
+            | METHOD_QUEUE_PROMOTE
+            | METHOD_QUEUE_WITHDRAW
+            | METHOD_INTERACTION_RESPOND
+            | METHOD_DRAFT_SAVE
+            | METHOD_DRAFT_CLEAR
             | METHOD_TURN_STOP
             | METHOD_ATTACHMENT_STAGE
             | METHOD_ATTACHMENT_CANCEL
@@ -99,6 +117,7 @@ pub fn is_canonical_ui_control_method(method: &str) -> bool {
             | METHOD_CALL_CANCEL
             | METHOD_TURN_STOP
             | METHOD_ATTACHMENT_CANCEL
+            | METHOD_INPUT_ABANDON
             | METHOD_VIEW_ACK
     )
 }
@@ -522,6 +541,78 @@ pub const METHOD_CATALOG: &[MethodDescriptor] = &[
         params_type: "Submit",
         result_type: Some("ScopedResult<InputKey, Receipt>"),
         summary: "Submit frozen user input under its business identity.",
+    },
+    MethodDescriptor {
+        method: METHOD_INPUT_RETRY,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "InputRetryParams",
+        result_type: Some("InputRetryResult"),
+        summary: "Resume only missing safe retry steps for an existing input ID.",
+    },
+    MethodDescriptor {
+        method: METHOD_INPUT_ABANDON,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "InputAbandonParams",
+        result_type: Some("InputAbandonResult"),
+        summary: "Durably stop local redelivery for an unresolved input ID.",
+    },
+    MethodDescriptor {
+        method: METHOD_QUEUE_MOVE,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "QueueMoveParams",
+        result_type: Some("QueueMoveResult"),
+        summary: "Reorder a queued draft relative to its neighbor.",
+    },
+    MethodDescriptor {
+        method: METHOD_QUEUE_EDIT,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "QueueEditParams",
+        result_type: Some("QueueEditResult"),
+        summary: "Acquire, renew, save full editable composer content, or release a queue edit lease.",
+    },
+    MethodDescriptor {
+        method: METHOD_QUEUE_PROMOTE,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "QueuePromoteParams",
+        result_type: Some("QueuePromoteResult"),
+        summary: "Promote a queued row under its original inputId, optionally interrupting the observed active turn without pausing the queue.",
+    },
+    MethodDescriptor {
+        method: METHOD_QUEUE_WITHDRAW,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "QueueWithdrawParams",
+        result_type: Some("QueueWithdrawResult"),
+        summary: "Withdraw a queued row and report withdrawn, started, or unconfirmed.",
+    },
+    MethodDescriptor {
+        method: METHOD_INTERACTION_RESPOND,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "InteractionRespondParams",
+        result_type: Some("InteractionRespondResult"),
+        summary: "Answer a pending interaction request using an opaque server-issued binding token.",
+    },
+    MethodDescriptor {
+        method: METHOD_DRAFT_SAVE,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "DraftSaveParams",
+        result_type: Some("DraftSaveResult"),
+        summary: "Save a versioned composer draft for a session target.",
+    },
+    MethodDescriptor {
+        method: METHOD_DRAFT_CLEAR,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "DraftClearParams",
+        result_type: Some("DraftClearResult"),
+        summary: "Clear a versioned composer draft for a session target.",
     },
     MethodDescriptor {
         method: METHOD_TURN_STOP,

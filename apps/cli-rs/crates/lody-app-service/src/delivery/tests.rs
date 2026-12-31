@@ -13,6 +13,8 @@ fn send(session: &str, id: &str) -> Submit {
         text: format!("消息 {id}"),
         attachments: Vec::new(),
         quotes: Vec::new(),
+        run_config: None,
+        create_session: None,
         mode: SendMode::Send {},
     }
 }
