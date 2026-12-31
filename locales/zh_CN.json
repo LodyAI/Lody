@@ -11095,5 +11095,11 @@
   "sessions.annotation.tool.cover": "遮挡（隐藏内容）",
   "sessions.annotation.tool.eraser": "橡皮擦",
   "sessions.videoPreview.frameLocation": "第 {{time}} 帧",
-  "sessions.videoPreview.annotateFrame": "标注当前暂停帧"
+  "sessions.videoPreview.annotateFrame": "标注当前暂停帧",
+  "bot": {
+    "coordinator": {
+      "blockedStatus": "等待回复",
+      "sleepingStatus": "休眠中"
+    }
+  }
 }

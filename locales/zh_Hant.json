@@ -11099,5 +11099,11 @@
   "sessions.annotation.tool.cover": "遮蔽（隱藏內容）",
   "sessions.annotation.tool.eraser": "橡皮擦",
   "sessions.videoPreview.frameLocation": "第 {{time}} 影格",
-  "sessions.videoPreview.annotateFrame": "標註暫停畫面"
+  "sessions.videoPreview.annotateFrame": "標註暫停畫面",
+  "bot": {
+    "coordinator": {
+      "blockedStatus": "等待回覆",
+      "sleepingStatus": "休眠中"
+    }
+  }
 }
