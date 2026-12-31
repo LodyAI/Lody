@@ -475,6 +475,19 @@ impl Queue<'_> {
         Ok(decision_progress(receipt, true))
     }
 
+    // The old client can still publish an ordinary follow-up after a refused
+    // Steer. The absence of an activation or history row does not free its ID.
+    fn legacy_conflict(&self, id: &str) -> PortResult<bool> {
+        Ok(
+            Admission::new(self.meta, &self.ctx.workspace_id.0).retired(id)
+                || self.meta["steerTurnStatuses"].get(id).is_some()
+                || self.meta["steerOperationLedger"]
+                    .get(format!("steer:{id}"))
+                    .is_some()
+                || history(self.hub, self.ctx, self.doc, self.roost, id)?.is_some(),
+        )
+    }
+
     fn evaluate(
         &mut self,
         command: &QueueCommand,
@@ -511,10 +524,7 @@ impl Queue<'_> {
                     return Err(invalid());
                 }
                 result.input_id = Some(input_id.clone());
-                if head(self.doc, input_id)?.is_some()
-                    || Admission::new(self.meta, &ctx.workspace_id.0).retired(input_id)
-                    || history(self.hub, ctx, self.doc, self.roost, input_id)?.is_some()
-                {
+                if head(self.doc, input_id)?.is_some() || self.legacy_conflict(input_id)? {
                     return Ok(deny(result, "input_conflict"));
                 }
                 if !direct && !self.doc.get_movable_list("mq").is_empty() {
@@ -551,9 +561,6 @@ impl Queue<'_> {
                 if direct {
                     // No editable interval. A lost storage ACK must leave either
                     // zero effects or a recoverable claim with its exact body.
-                    if self.meta["steerTurnStatuses"].get(input_id).is_some() {
-                        return Ok(deny(result, "destination_conflict"));
-                    }
                     self.list.push(encode(&row)?).map_err(storage_error)?;
                     self.rows.push(row);
                     return self.claim(self.rows.len() - 1, result);
@@ -578,8 +585,7 @@ impl Queue<'_> {
                         result.destination_id = prior.destination_id;
                         result.outcome = Some("recorded".into());
                     }
-                } else if Admission::new(self.meta, &ctx.workspace_id.0).retired(input_id)
-                    || history(self.hub, ctx, self.doc, self.roost, input_id)?.is_some()
+                } else if self.legacy_conflict(input_id)?
                     || !self.doc.get_movable_list("mq").is_empty()
                 {
                     return Ok(deny(result, "input_conflict"));
@@ -744,18 +750,12 @@ impl Queue<'_> {
     }
 
     fn claim(&mut self, i: usize, mut receipt: QueueReceipt) -> PortResult<QueueReceipt> {
-        let ctx = self.ctx;
         let row = &self.rows[i];
         let destination = row.destination();
         if receipt.action != "dispatch" && self.rows.iter().any(|r| r.claim.is_some()) {
             return Ok(deny(receipt, "busy"));
         }
-        let gate = Admission::new(self.meta, &ctx.workspace_id.0);
-        if receipt.action != "dispatch"
-            && (gate.retired(&destination)
-                || self.meta["steerTurnStatuses"].get(&destination).is_some()
-                || history(self.hub, ctx, self.doc, self.roost, &destination)?.is_some())
-        {
+        if receipt.action != "dispatch" && self.legacy_conflict(&destination)? {
             return Ok(deny(receipt, "destination_conflict"));
         }
         let row = &mut self.rows[i];

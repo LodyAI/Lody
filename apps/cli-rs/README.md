@@ -177,6 +177,15 @@ queue row. Once the daemon sees that row, the request only wakes the queue.
 The stored message supplies the content. Withdrawing it also retires its pending
 request, so a retry cannot submit the original text.
 
+A legacy plaintext `session/steer` can reach the Rust host before its history
+row. Loro and Roost share the Session lock and record the attempt in
+`steerOperationLedger` before calling the Agent. New receipts bind the verified
+sender, input and target. A matching retry reuses an applied result or an
+explicit refusal. After a refusal the Loro client must publish the follow-up
+before recovery can show it as queued. The Roost host owns that step. A
+conflicting retry or an uncertain delivery stays unresolved. History dispatch
+and queue promotion both honor `steerTurnStatuses` when a late row arrives.
+
 A workspace scan can finish after a newly created Session accepts input.
 Before releasing a missing Session, the daemon reads its current Meta entry.
 A live Session on this machine goes through the usual account and dispatch

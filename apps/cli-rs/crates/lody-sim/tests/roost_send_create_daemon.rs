@@ -1388,18 +1388,21 @@ async fn owner_edit_preserves_the_new_revision_across_a_stale_mobile_tap() {
         rt.runtime_call(Some(&ws), "openSession", json!({"sessionId":sid}))
             .await
             .unwrap();
-        let ack = rt
-            .runtime_call(
-                Some(&ws),
-                "sendTurn",
-                json!({"sessionId":sid,"machineId":mid.0,"userId":"user-1",
-            "id":"queued","text":"before","queue":true}),
-            )
+        let mut args = json!({"sessionId":sid,"machineId":mid.0,"userId":"user-1",
+            "id":"queued","text":"before","queue":true});
+        let prepared = rt
+            .runtime_call(Some(&ws), "sendTurn", args.clone())
             .await
             .unwrap();
+        assert_eq!(prepared["state"], "prepared", "{backend}: {prepared}");
+        args["ownedRequest"] = prepared["ownedRequest"].clone();
+        args["ownedRevision"] = prepared["ownedRevision"].clone();
+        let ack = rt.runtime_call(Some(&ws), "sendTurn", args).await.unwrap();
         assert_eq!(ack["state"], "queued", "{backend}: {ack}");
+        assert_eq!(ack["revisionId"], prepared["ownedRevision"]);
         let id = ack["revisionId"].as_str().unwrap();
-        let probe = json!({"sessionId":sid,"inputId":"queued","readOnly":true});
+        let probe = json!({"sessionId":sid,"inputId":"queued","readOnly":true,
+            "ownedRequest":prepared["ownedRequest"],"ownedRevision":id});
         let ready = rt
             .runtime_call(Some(&ws), "retryPendingInput", probe.clone())
             .await

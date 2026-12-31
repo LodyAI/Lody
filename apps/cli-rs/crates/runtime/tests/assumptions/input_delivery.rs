@@ -113,6 +113,20 @@ async fn document_and_rpc_wake_one_execution_and_settle_each_owned_input() {
         changes
             .until(|| (inspect(&fx, &third).outcome.as_deref() == Some("applied")).then_some(()))
             .await;
+        // The desktop and phone can promote the same mq row through different
+        // protocols. Neither order may reserve a second delivery before sync.
+        assert_eq!(
+            legacy_steer(&fx, sid, "c", target).unwrap_err().kind(),
+            lody_ports::PortErrorKind::Conflict
+        );
+        assert!(legacy_steer(&fx, sid, "late", target).unwrap().applied);
+        let competing = request(sid, backend, "late", Some(target));
+        let refused = control(&fx, method, competing).await;
+        assert_eq!(refused["receipt"]["state"], "rejected", "{refused}");
+        assert_eq!(refused["receipt"]["outcome"], "input_conflict");
+        assert!(legacy_steer(&fx, sid, "late", target).unwrap().applied);
+        post(&fx, sid, backend, "late", "late");
+
         // The next Steer loses its external ACK. Neither a document event
         // nor another authenticated storage request can repeat this call.
         *fx.acp.steer_result.lock().unwrap() = Some(SteerVerdict::Unknown);
@@ -145,9 +159,12 @@ async fn document_and_rpc_wake_one_execution_and_settle_each_owned_input() {
         assert_eq!(fx.acp.prompts.lock().unwrap().len(), 1);
         assert_eq!(
             fx.acp.steers.lock().unwrap().as_slice(),
-            ["b", "b2", "c", "d"]
+            ["b", "b2", "c", "late", "d"]
         );
-        assert_eq!(user_turns(&fx, sid, backend), ["a", "b", "b2", "c", "d"]);
+        assert_eq!(
+            user_turns(&fx, sid, backend),
+            ["a", "b", "b2", "c", "late", "d"]
+        );
         fx.runtime.shutdown().await;
     }
 }
@@ -183,6 +200,38 @@ fn legacy_steer(
         Some(target),
         legacy,
     )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn refused_legacy_loro_steer_allows_one_follow_up_but_no_second_dispatch() {
+    let fx = builtin_fixture();
+    let sid = "loro-fallback";
+    seed(&fx, sid, "loro");
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    *fx.acp.held_events.lock().unwrap() = Some(tx);
+    fx.acp.hold_prompts.store(true, Ordering::SeqCst);
+    post(&fx, sid, "loro", "a", "a");
+    let current = events.recv().await.unwrap();
+    let steer = || legacy_steer(&fx, sid, "b", "assistant-a").unwrap();
+    *fx.acp.steer_result.lock().unwrap() = Some(SteerVerdict::NotApplied);
+    let refusal = steer();
+    assert_eq!(refusal.disposition, "no-active-turn");
+    assert!(!refusal.recovery_owned);
+    let competing = request(sid, "loro", "b", Some("assistant-a"));
+    let reply = control(&fx, "session/queue-operation", competing).await;
+    assert_eq!(reply["receipt"]["outcome"], "input_conflict", "{reply}");
+    assert_eq!(steer(), refusal);
+
+    fx.acp.hold_prompts.store(false, Ordering::SeqCst);
+    current.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".into(),
+    });
+    send(&fx, sid, "loro", "b", "b").await;
+    assert!(steer().recovery_owned);
+    assert_eq!(fx.acp.steers.lock().unwrap().as_slice(), ["b"]);
+    assert_eq!(fx.acp.prompts.lock().unwrap().len(), 2);
+    assert_eq!(user_turns(&fx, sid, "loro"), ["a", "b"]);
+    fx.runtime.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]

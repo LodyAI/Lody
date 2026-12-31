@@ -308,6 +308,7 @@ pub(super) fn commit_input_meta(
         "lastMissingHistoryUserMsgId",
         "missingHistoryUserMsgIds",
         "steerTurnStatuses",
+        "steerOperationLedger",
         "externalHistory",
         "importFence",
         "queueActivation",

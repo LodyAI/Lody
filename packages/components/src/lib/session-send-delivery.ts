@@ -38,13 +38,14 @@ const log = debug('lody:session-send');
 /**
  * What happens after the local write. `history` only appends; `queue` writes a
  * message-queue row instead; `dispatch` also activates the turn; `guide` offers
- * the `pending_apply` turn to the running assistant turn.
+ * the `pending_apply` turn to the running assistant turn. An mq source selects
+ * the legacy path at admission. Retries use the already chosen owner.
  */
 export type SessionSendDelivery =
   | { kind: 'history' }
   | { kind: 'queue' }
-  | { kind: 'dispatch'; interruptTurnId?: string }
-  | { kind: 'guide'; expectedTurnId: string };
+  | { kind: 'dispatch'; interruptTurnId?: string; source?: 'mq' }
+  | { kind: 'guide'; expectedTurnId: string; source?: 'mq' };
 
 export type HistorySendDelivery = Exclude<SessionSendDelivery, { kind: 'queue' }>;
 

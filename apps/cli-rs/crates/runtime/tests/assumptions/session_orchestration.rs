@@ -130,6 +130,7 @@ struct RecordingAcpState {
     prompt_notify: WatchSignal,
     prompt_blocks_notify: WatchSignal,
     steer_entered: WatchSignal,
+    steer_result: Mutex<Option<SteerVerdict>>,
     steer_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     sinks: Mutex<VecDeque<Arc<dyn AcpEventSink>>>,
 }
@@ -149,6 +150,7 @@ impl Default for RecordingAcpState {
             prompt_notify: WatchSignal::default(),
             prompt_blocks_notify: WatchSignal::default(),
             steer_entered: WatchSignal::default(),
+            steer_result: Mutex::default(),
             steer_gate: Mutex::new(None),
             sinks: Mutex::new(VecDeque::new()),
         }
@@ -193,13 +195,24 @@ impl AcpSessionPort for RecordingAcpSession {
         self.send_prompt(&combined)
     }
 
-    fn steer(&self, _: &str) -> PortResult<SteerVerdict> {
+    fn steer(&self, prompt: &str) -> PortResult<SteerVerdict> {
+        self.state
+            .actions
+            .lock()
+            .unwrap()
+            .push(format!("steer:{prompt}"));
         let rx = self.state.steer_gate.lock().expect("steer_gate").take();
         if let Some(rx) = rx {
             self.state.steer_entered.signal();
             rx.recv().expect("steer gate released");
         }
-        Ok(SteerVerdict::Applied)
+        Ok(self
+            .state
+            .steer_result
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or(SteerVerdict::Applied))
     }
 
     fn reply_permission(&self, decision: &PermissionDecision) -> PortResult<()> {

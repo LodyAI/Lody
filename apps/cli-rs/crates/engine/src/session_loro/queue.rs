@@ -512,10 +512,8 @@ pub(super) fn promote_first_queued_message(
                     .as_str()
                     .map(ToOwned::to_owned);
                 let steer_status = meta["steerTurnStatuses"][&queued_turn_id].as_str();
-                let steer_settled = matches!(steer_status, Some(s) if s != "pending");
                 if ledger_state.as_deref() == Some("queue_consumed")
                     || admission.is_queued_turn_settled_by_meta(&queued_turn_id)
-                    || steer_settled
                 {
                     GateOutcome::ConsumeStale
                 } else if cancel_turn_id.as_deref() == Some(queued_turn_id.as_str()) {

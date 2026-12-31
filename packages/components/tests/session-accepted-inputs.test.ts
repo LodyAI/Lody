@@ -19,6 +19,7 @@ import { LoroRepo } from 'loro-repo';
 import { createLoroSessionData, createRoostDirectoryRow } from '@lody/shared/session-data';
 import {
   CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+  queueDestinationId,
   sessionInputEvidence,
   sessionQueueFingerprint,
   type SessionQueueOperation,
@@ -27,6 +28,7 @@ import {
 } from '@lody/shared';
 import { createConversationSession } from '../src/lib/conversation-view';
 import { createDirectWorkspaceWriter } from '../src/providers/workspace-writer-impl';
+import { deliverUserTurn } from '../src/lib/session-send-delivery';
 import { createWorkspacePendingSends } from '../src/providers/workspace-pending-sends';
 import { acceptSessionUserTurn } from '../src/lib/session-send-admission';
 import { createSessionSubmission } from '../src/lib/session-submission';
@@ -391,6 +393,56 @@ describe.each(['loro', 'roost'] as const)('versioned Session input (%s)', (backe
   const neverLegacy = async () => {
     throw new Error('Legacy acceptance must not own this version');
   };
+  it.each([
+    { kind: 'guide', paused: false },
+    { kind: 'guide', paused: true },
+    { kind: 'dispatch', paused: false },
+    { kind: 'dispatch', paused: true },
+  ] as const)(
+    'delivers legacy mq via $kind with its original identity (paused=$paused)',
+    async ({ kind, paused }) => {
+      const { input, sessionId, owner, delivered, makeRuntime } = await workspaceHarness({
+        versioned: {
+          backend,
+          request: async () => {
+            throw new Error('Legacy queue transfer must not create a new dispatch');
+          },
+        },
+        accept: async (entry, history) => {
+          await history.commands.appendTurn(entry);
+          return { status: 'accepted', turnId: entry.id, active: true };
+        },
+      });
+      const { runtime, pending } = makeRuntime();
+      const id = queueDestinationId(input.id, paused);
+      const entry = {
+        ...input.entry,
+        id,
+        status: kind === 'guide' ? ('pending_apply' as const) : ('pending' as const),
+      };
+      const delivery = kind === 'guide' ? { kind, expectedTurnId: 'assistant-active' } : { kind };
+      runtime.requestSessionSteer = async (_, request) => {
+        delivered.push(request.userTurnId);
+        return {
+          type: 'session/steer_response',
+          sessionId,
+          userTurnId: request.userTurnId,
+          applied: true,
+          disposition: 'applied',
+        };
+      };
+      const admission = await acceptSessionUserTurn(runtime, sessionId, entry, {
+        ...delivery,
+        source: 'mq',
+      });
+      expect(admission).toBe(backend === 'roost' ? 'pending' : 'written');
+      if (admission === 'written') await deliverUserTurn(runtime, { sessionId, entry, delivery });
+      else await when(pending, () => !pending.has(id) || !!pending.getSnapshot()[0]?.error);
+      expect(delivered).toEqual([paused ? 'queue-resend:first' : 'first']);
+      expect(await owner.history.readTurn(id)).toMatchObject({ state: 'ready', turn: { id } });
+    }
+  );
+
   it('projects the same owner, Steer and queue events from the renderer mirror', async () => {
     const fixture = await workspaceHarness({
       accept: neverLegacy,

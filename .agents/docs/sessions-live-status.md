@@ -112,8 +112,13 @@ and paused drafts offer Interrupt & Send whenever the latest assistant is unfini
 including when native Steer is available. A normal row keeps its ID and position
 until daemon promotion. For legacy rows a missing cancellation reply leaves the action retryable. A [versioned transfer](../../apps/cli-rs/README.md#versioned-queue-operations) keeps its source revision and original target until the owner decides.
 The [owner handles cleanup and queue wakeup](../../apps/cli/src/session/README.md#dead-turns).
-Explicitly
-sending a paused row creates a fresh input with its frozen configuration; other paused rows stay
-out of automatic dispatch even when a later message clears the Inbox pause. Host cancellation
-receipts remain final. The [Inbox decision](../notes/implemented/architecture/2026-10-12-operation-inbox.md)
+An explicit resend keeps the paused draft's configuration and gives it a separate,
+stable `queue-resend:` ID. Desktop and iOS send legacy `mq` rows through the same
+history and Steer paths, so a retry on either device can use the original receipt.
+Legacy Send and Steer keep the queue timestamp and the original human sender’s
+stored name. Paused items omit the old name. Roost compares the entire input record.
+Desktop chooses the path before saving the request. Versioned rows keep their
+revision-bound queue commands. Direct `dispatch` reserves that prefix for queue
+destinations. Other paused rows stay out of automatic dispatch even when a later
+message clears the Inbox pause. Host cancellation receipts remain final. The [Inbox decision](../notes/implemented/architecture/2026-10-12-operation-inbox.md)
 explains the split between retained drafts and retired execution eligibility.

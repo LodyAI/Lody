@@ -404,7 +404,7 @@ import { Input } from '@lody/ui/input';
 import { Separator } from '@lody/ui/separator';
 import { Tooltip } from '@lody/ui/tooltip';
 import { useSessionDoc } from '@/hooks/use-session-doc';
-import { isSessionQueueRevision } from '@lody/shared';
+import { isSessionQueueRevision, queueDestinationId } from '@lody/shared';
 import { moveOwnerRow, projectedQueue, sessionInputDocument } from '@/lib/session-queue-owner';
 import { getSessionRunConfigDraftTargetKey } from '@/atoms/session-run-config-drafts';
 import { sessionProjectMemberSelectionAtomFamily } from '@/atoms/session-project-member-selection';
@@ -7832,11 +7832,12 @@ export const SessionChatInterface = memo(
               currentUser?.id ??
               session.userId)
             : item.userId;
+          // A retry on another device must match the same Roost history entry.
           const pendingHistoryEntry = buildDraftUserHistoryEntry({
             userId: promotedUserId,
-            userName: item.paused ? ownDisplayName(currentUser, promotedUserId) : item.userName,
+            userName: item.paused ? undefined : item.userName,
             inputBlocks,
-            timestamp: item.paused ? new Date().toISOString() : item.timestamp,
+            timestamp: item.timestamp,
             inputConfig,
             status: guide ? 'pending_apply' : 'pending',
           });
@@ -7844,7 +7845,7 @@ export const SessionChatInterface = memo(
           const originalTurnId = item.userTurnId?.trim() || `queued-${item.$cid}`;
           // Stop's cancellation receipt stays final. An explicit resend owns a
           // distinct, stable id so retries cannot revive or duplicate the old input.
-          const userTurnId = item.paused ? `queue-resend:${originalTurnId}` : originalTurnId;
+          const userTurnId = queueDestinationId(originalTurnId, !!item.paused);
           const queuedAuthor = !item.paused ? readMessageAuthor(item.author) : undefined;
           const delivery: HistorySendDelivery =
             guide && targetTurnId
@@ -7859,7 +7860,7 @@ export const SessionChatInterface = memo(
               id: userTurnId,
               ...(queuedAuthor ? { author: queuedAuthor } : {}),
             },
-            { delivery }
+            { delivery: { ...delivery, source: 'mq' } }
           );
           await removeMessageQueueItem(item.$cid, 'after-send');
           if (accepted !== 'pending') trackMessageSend(entry.id);

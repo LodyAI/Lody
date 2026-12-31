@@ -300,6 +300,7 @@ export async function chooseInputOwner(
     runtime.accountId === send.entry.userId &&
     !send.creation &&
     send.delivery.kind !== 'history' &&
+    (send.delivery.kind === 'queue' || send.delivery.source !== 'mq') &&
     (!revision || boundEdit)
       ? await resolveInputOwner(runtime, meta, runtime.accountId, !send.queue)
       : undefined;
