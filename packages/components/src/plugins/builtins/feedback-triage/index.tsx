@@ -2,7 +2,14 @@ import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import i18next from 'i18next';
 import * as stylex from '@stylexjs/stylex';
-import { ExternalLink, Layers } from 'lucide-react';
+import {
+  CircleDot,
+  ExternalLink,
+  GitPullRequest,
+  Layers,
+  MessageSquareText,
+  Sparkles,
+} from 'lucide-react';
 import {
   SidebarRow,
   defineClientPlugin,
@@ -17,7 +24,7 @@ import {
 } from '@lody/plugin-sdk/client';
 import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
-import { colors } from '@lody/ui/tokens/colors.stylex';
+import { colors, shadow, sheen } from '@lody/ui/tokens/colors.stylex';
 import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import {
   FEEDBACK_TRIAGE_PLUGIN_ID,
@@ -36,14 +43,27 @@ const styles = stylex.create({
     height: '16px',
   },
   toolCard: {
+    position: 'relative',
     marginTop: space[2],
-    padding: space[3],
-    borderRadius: radius.medium,
+    borderRadius: radius.large,
     cornerShape: corner.shape,
     borderWidth: '1px',
     borderStyle: 'solid',
-    borderColor: colors.separator,
+    borderColor: `color-mix(in oklab, transparent, ${colors.accent} 24%)`,
     backgroundColor: colors.raisedBackground,
+    backgroundImage: sheen.raised,
+    boxShadow: shadow.card,
+    overflow: 'hidden',
+    display: 'flex',
+    flexDirection: 'column',
+  },
+  toolAccentBar: {
+    height: '2px',
+    width: '100%',
+    backgroundImage: `linear-gradient(90deg, ${colors.accent}, ${colors.success})`,
+  },
+  toolBody: {
+    padding: space[3],
     display: 'flex',
     flexDirection: 'column',
     gap: space[2],
@@ -126,6 +146,16 @@ function InlineUpsertCardPreview({ call, session }: MatchedToolRenderProps) {
   const output =
     call.status === 'completed' ? TriageUpsertCardOutputSchema.safeParse(call.rawOutput) : null;
 
+  const sourceKind = output?.success
+    ? output.data.card.sourceKind
+    : input.success
+      ? input.data.sourceKind
+      : null;
+  const priority = output?.success
+    ? output.data.card.priority
+    : input.success
+      ? input.data.priority
+      : undefined;
   const title = output?.success
     ? output.data.card.title
     : input.success
@@ -148,28 +178,55 @@ function InlineUpsertCardPreview({ call, session }: MatchedToolRenderProps) {
 
   return (
     <div {...stylex.props(styles.toolCard)}>
-      <div {...stylex.props(styles.toolHeader)}>
-        <div {...stylex.props(styles.toolMeta)}>
-          {badgeText ? (
-            <Badge tone={output?.success && output.data.deduplicated ? 'neutral' : 'running'}>
-              {badgeText}
-            </Badge>
-          ) : null}
-          {output?.success ? <Badge tone="neutral">{output.data.sourceKey}</Badge> : null}
+      <div {...stylex.props(styles.toolAccentBar)} aria-hidden="true" />
+      <div {...stylex.props(styles.toolBody)}>
+        <div {...stylex.props(styles.toolHeader)}>
+          <div {...stylex.props(styles.toolMeta)}>
+            {badgeText ? (
+              <Badge tone={output?.success && output.data.deduplicated ? 'neutral' : 'running'}>
+                {sourceKind === 'github_issue' ? (
+                  <CircleDot {...stylex.props(styles.icon14)} />
+                ) : sourceKind === 'github_pr' ? (
+                  <GitPullRequest {...stylex.props(styles.icon14)} />
+                ) : sourceKind === 'lody_feedback' ? (
+                  <MessageSquareText {...stylex.props(styles.icon14)} />
+                ) : (
+                  <Sparkles {...stylex.props(styles.icon14)} />
+                )}
+                {badgeText}
+              </Badge>
+            ) : null}
+            {priority ? (
+              <Badge
+                tone={
+                  priority === 'p0'
+                    ? 'danger'
+                    : priority === 'p1'
+                      ? 'warning'
+                      : priority === 'p2'
+                        ? 'running'
+                        : 'neutral'
+                }
+              >
+                {priority.toUpperCase()}
+              </Badge>
+            ) : null}
+            {output?.success ? <Badge tone="neutral">{output.data.sourceKey}</Badge> : null}
+          </div>
+          <Button
+            size="mini"
+            variant="secondary"
+            onClick={() =>
+              lody.screens.open({ workspaceId: session.workspaceId } as WorkspaceRef, 'deck')
+            }
+          >
+            <ExternalLink {...stylex.props(styles.icon14)} />
+            {copy.actions.openDeck}
+          </Button>
         </div>
-        <Button
-          size="mini"
-          variant="secondary"
-          onClick={() =>
-            lody.screens.open({ workspaceId: session.workspaceId } as WorkspaceRef, 'deck')
-          }
-        >
-          <ExternalLink {...stylex.props(styles.icon14)} />
-          {copy.actions.openDeck}
-        </Button>
+        <p {...stylex.props(styles.toolTitle)}>{title}</p>
+        {summary ? <p {...stylex.props(styles.toolSummary)}>{summary}</p> : null}
       </div>
-      <p {...stylex.props(styles.toolTitle)}>{title}</p>
-      {summary ? <p {...stylex.props(styles.toolSummary)}>{summary}</p> : null}
     </div>
   );
 }
