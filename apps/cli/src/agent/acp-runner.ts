@@ -107,6 +107,7 @@ import {
 import { ACP_STARTUP_QUEUE_WAIT_TIMEOUT_MS } from '@lody/shared/acp-startup-budget';
 import { withLoopbackNoProxy } from '@lody/shared/proxy-env';
 import { withAcpSessionStartSlot } from './acp-session-start-gate';
+import { resolveAntigravityBrainDir } from './antigravity-compaction';
 
 export type CreateAcpClientOptions = {
   resolveWorktreeProject?: AgentClientOptions['resolveWorktreeProject'];
@@ -119,6 +120,7 @@ export type CreateAcpClientOptions = {
     cliType: AgentConfigCliType;
     agentType: string;
   };
+  antigravityBrainDir?: AgentClientOptions['antigravityBrainDir'];
   modelId?: AgentClientOptions['modelId'];
   configOptionValues?: AgentClientOptions['configOptionValues'];
   systemPrompt?: AgentClientOptions['systemPrompt'];
@@ -177,6 +179,7 @@ export const createAcpClient = async (options: CreateAcpClientOptions) => {
     machineId: options.machineId,
     terminalManager: options.terminalManager,
     agentConfig: options.agentConfig,
+    antigravityBrainDir: options.antigravityBrainDir,
     modelId: options.modelId,
     configOptionValues: options.configOptionValues,
     systemPrompt: options.systemPrompt,
@@ -465,6 +468,7 @@ type LocalAcpConnectionOptions = Pick<
   'stream' | 'startupAbort' | 'launcher' | 'startupTimeouts' | 'onStartupStage'
 > & {
   capabilitySourceVersion?: string;
+  antigravityBrainDir?: string;
 };
 
 export const startLocalAcpAgent = (options: StartLocalAcpAgentOptions) =>
@@ -843,6 +847,7 @@ async function startLocalAcpProtocol<T>(
 
     let agentProcess: ChildProcess;
     let preparedLaunch: PreparedProfileLaunch | undefined;
+    let antigravityBrainDir: string | undefined;
     try {
       let spawnEnv = envWithAcpStartup;
       let spawnArgs = [...attemptArgs];
@@ -854,6 +859,7 @@ async function startLocalAcpProtocol<T>(
         spawnEnv = preparedLaunch.env;
         spawnArgs = [...preparedLaunch.prependArgs, ...attemptArgs];
       }
+      antigravityBrainDir = resolveAntigravityBrainDir({ args: spawnArgs, env: spawnEnv });
       agentProcess = spawnAcpProcess({
         cliType: options.cliType,
         agentType: options.agentType,
@@ -982,6 +988,7 @@ async function startLocalAcpProtocol<T>(
         startupTimeouts,
         onStartupStage,
         capabilitySourceVersion: launch.capabilitySourceVersion,
+        antigravityBrainDir,
         startupAbort: signalAbort
           ? Promise.race([startupMonitor.abortPromise, signalAbort])
           : startupMonitor.abortPromise,

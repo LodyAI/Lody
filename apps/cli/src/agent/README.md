@@ -387,6 +387,15 @@ buckets. Standard context observations are not cumulative billable tokens. Optio
 telemetry cannot fail the prompt. The existing delivery contract remains in
 [usage snapshots](../../../../specs/usage-delivery.md).
 
+`antigravity-compaction.ts` works around silent `/compact` completion on `agy`
+(`usage_update` + `stopReason: "end_turn"` with no message or activity card):
+only for native `/compact` turns with no visible output, it checks whether the
+session's local `transcript.jsonl` appended a new `"type":"CHECKPOINT"` line
+and emits one terminal `context_compaction` `tool_call` without reading summary
+text. Missing files, unreadable paths, truncations, symlink replacements, or
+absent checkpoints fail closed to the ordinary `agent_no_output` outcome. Delete
+`antigravity-compaction.ts` once `agy` emits native ACP compaction events.
+
 ### Managed runtimes
 
 For callers that opt in with `includeRuntimeUpdate`, `machine/acp-binary-status`

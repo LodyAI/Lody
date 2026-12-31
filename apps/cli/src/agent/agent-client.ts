@@ -1,4 +1,12 @@
 import { readAntigravityPromptUsage } from './antigravity-usage';
+import {
+  buildAntigravityCompactionNotification,
+  captureAntigravityCompactionBaseline,
+  hasNewAntigravityCheckpoint,
+  isNativeCompactPrompt,
+  resolveAntigravityBrainDir,
+  resolveAntigravityTranscriptPath,
+} from './antigravity-compaction';
 import { getCliEntrypoint, getCliNodeExecutable } from '@/lib/managed-daemon-release';
 import { daemonLossObserver } from '@/lib/e2ee/client-loss-observer';
 import type { LodyClientExtensionCapabilities, LodyWorktreeProject } from 'acp-extension-core';
@@ -598,6 +606,8 @@ export interface AgentClientOptions {
     cliType: AgentConfigCliType;
     agentType: string;
   };
+  /** Pre-resolved local Antigravity brain directory derived from the child launch args and env. */
+  antigravityBrainDir?: string;
   /** Config selected before ACP session establishment. */
   modelId?: SessionTurnInputConfig['modelId'];
   configOptionValues?: SessionTurnInputConfig['configOptionValues'];
@@ -1267,12 +1277,7 @@ export class AgentClient {
       }
 
       if (notification.update.sessionUpdate === 'available_commands_update') {
-        this.availableCommands = notification.update.availableCommands.map(
-          ({ name, description }) => ({
-            name,
-            description: description ?? undefined,
-          })
-        );
+        this.availableCommands = readSessionAvailableCommands(params.update);
       }
 
       this.handleGoalSessionInfoUpdate(notification);
@@ -3688,8 +3693,19 @@ export class AgentClient {
 
       // V1 prompt path: tracked in both `sessionRuntime.runRawExecution` (shutdown drain)
       // and `pendingPrompts` (synchronous `pendingPromptCompletion` for SessionExecutionService).
-      const antigravityModel = this.isAntigravityServer() ? this.currentModel?.modelId : undefined;
+      const isAntigravity = this.isAntigravityServer();
+      const antigravityModel = isAntigravity ? this.currentModel?.modelId : undefined;
       const usageAccountingId = antigravityModel ? `${sessionId}:scope:${randomUUID()}` : undefined;
+      const compactionTranscriptPath = isAntigravity
+        ? resolveAntigravityTranscriptPath(
+            sessionId,
+            this.options.antigravityBrainDir ?? resolveAntigravityBrainDir()
+          )
+        : undefined;
+      const compactionBaseline =
+        compactionTranscriptPath && isNativeCompactPrompt(effectiveBlocks, this.availableCommands)
+          ? await captureAntigravityCompactionBaseline(compactionTranscriptPath)
+          : undefined;
       const rawPromptPromise = transport.connection.prompt({
         sessionId,
         prompt: healWireImageBlocks(effectiveBlocks),
@@ -3764,6 +3780,14 @@ export class AgentClient {
           message: verificationMessage,
           failureCode: 'antigravity_verification_required',
         });
+      }
+      if (
+        compactionBaseline &&
+        result.stopReason === 'end_turn' &&
+        !trackedPromptCompletion.sawAssistantOutput &&
+        (await hasNewAntigravityCheckpoint(compactionBaseline))
+      ) {
+        this.options.onUpdateMessage(buildAntigravityCompactionNotification(sessionId));
       }
       span.end({ outcome: 'returned' });
       this.logger.debug(`[${this.options.sessionId}] connection.prompt returned`);
