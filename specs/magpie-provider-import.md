@@ -85,6 +85,10 @@ are not hot-reloaded when Magpie's model catalog changes.
   skill picker resolves those same entries on the execution machine.
 - Pi receives a generated `models.json` in an isolated Lody-owned Pi profile, using
   OpenAI Chat Completions. Native global profile extensions/settings are not imported.
+  When a model declares `supported_reasoning_levels` in Magpie's catalog, its Pi
+  entry carries a `thinkingLevelMap` mapping `none` to `off`, supported Pi tiers
+  to themselves, and unsupported tiers to `null`; absent or empty levels keep it
+  omitted.
 - Kimi Code receives an isolated `KIMI_CODE_HOME/config.toml` with a provider and model catalog.
 - Grok receives an isolated `GROK_HOME/config.toml`; picker and auxiliary models are limited to Magpie models.
 - Bub receives `BUB_MODEL`, `BUB_API_BASE` and `BUB_API_KEY`, defaulting to the first

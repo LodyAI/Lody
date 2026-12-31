@@ -151,6 +151,86 @@ describe('Magpie runtime preparation', () => {
     });
     expect(Object.keys(g.model as object)).toEqual([selected, 'magpie/second/model']);
   });
+  it('projects Magpie reasoning levels into Pi thinkingLevelMap', async () => {
+    const directory = await root();
+    const catalog: typeof fetch = async (input, init) =>
+      String(input).endsWith('/models')
+        ? Response.json({
+            data: [
+              {
+                id: 'none-low-high-max/model',
+                reasoning: true,
+                supported_reasoning_levels: [
+                  { effort: 'none' },
+                  { effort: 'low' },
+                  { effort: 'high' },
+                  { effort: 'max' },
+                ],
+              },
+              {
+                id: 'tiers/model',
+                reasoning: true,
+                supported_reasoning_levels: [
+                  { effort: 'low' },
+                  { effort: 'medium' },
+                  { effort: 'high' },
+                  { effort: 'xhigh' },
+                  { effort: 'max' },
+                ],
+              },
+              {
+                id: 'vendor-words/model',
+                reasoning: true,
+                supported_reasoning_levels: [{ effort: 'light' }, { effort: 'max' }],
+              },
+              { id: 'empty/model', reasoning: true, supported_reasoning_levels: [] },
+              { id: 'absent/model', reasoning: true },
+            ],
+          })
+        : fetcher(input, init);
+    const pi = await prepareMagpieRuntime('pi', gateway, undefined, directory, catalog);
+    const piCatalog = JSON.parse(
+      await readFile(join(pi.env.PI_CODING_AGENT_DIR ?? '', 'models.json'), 'utf8')
+    );
+    const maps = Object.fromEntries(
+      piCatalog.providers.magpie.models.map(
+        (model: { id: string; thinkingLevelMap?: Record<string, string | null> }) => [
+          model.id,
+          model.thinkingLevelMap,
+        ]
+      )
+    );
+    expect(maps['none-low-high-max/model']).toEqual({
+      off: 'none',
+      minimal: null,
+      low: 'low',
+      medium: null,
+      high: 'high',
+      xhigh: null,
+      max: 'max',
+    });
+    expect(maps['tiers/model']).toEqual({
+      off: null,
+      minimal: null,
+      low: 'low',
+      medium: 'medium',
+      high: 'high',
+      xhigh: 'xhigh',
+      max: 'max',
+    });
+    expect(maps['vendor-words/model']).toEqual({
+      off: null,
+      minimal: null,
+      low: null,
+      medium: null,
+      high: null,
+      xhigh: null,
+      max: 'max',
+    });
+    expect(maps['empty/model']).toBeUndefined();
+    expect(maps['absent/model']).toBeUndefined();
+    expect(piCatalog.providers.magpie.models[3]).not.toHaveProperty('thinkingLevelMap');
+  });
   it('accepts unbounded vendor metadata and scopes Grok to its own ladder', async () => {
     const directory = await root();
     const catalog: typeof fetch = async (input, init) =>

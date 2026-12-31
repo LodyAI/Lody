@@ -272,6 +272,37 @@ fn toml_string_array(values: &[String]) -> String {
     format!("[{}]", items.join(", "))
 }
 
+const PI_THINKING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// Project Magpie's reasoning levels onto Pi's ladder; null hides an unsupported level.
+fn build_magpie_pi_thinking_level_map(m: &MagpieModel) -> Option<Value> {
+    let levels = m.supported_reasoning_levels.as_deref()?;
+    if levels.is_empty() {
+        return None;
+    }
+    let supported: BTreeSet<&str> = levels
+        .iter()
+        .filter_map(|level| match level.effort.as_str() {
+            "none" => Some("off"),
+            effort if PI_THINKING_LEVELS.contains(&effort) && effort != "off" => Some(effort),
+            _ => None,
+        })
+        .collect();
+    let map = PI_THINKING_LEVELS
+        .iter()
+        .map(|level| {
+            let mapped = if supported.contains(level) {
+                let value = if *level == "off" { "none" } else { *level };
+                Value::String(value.to_string())
+            } else {
+                Value::Null
+            };
+            ((*level).to_string(), mapped)
+        })
+        .collect();
+    Some(Value::Object(map))
+}
+
 pub fn build_magpie_pi_catalog(gateway: &str, models: &[MagpieModel]) -> Value {
     let entries: Vec<Value> = models
         .iter()
@@ -281,7 +312,7 @@ pub fn build_magpie_pi_catalog(gateway: &str, models: &[MagpieModel]) -> Value {
             } else {
                 vec!["text"]
             };
-            json!({
+            let mut entry = json!({
                 "id": m.id,
                 "name": m.display_name.as_deref().unwrap_or(&m.id),
                 "reasoning": m.reasoning.unwrap_or(false),
@@ -289,7 +320,11 @@ pub fn build_magpie_pi_catalog(gateway: &str, models: &[MagpieModel]) -> Value {
                 "contextWindow": m.context_window.unwrap_or(128_000),
                 "maxTokens": m.max_output_tokens.unwrap_or(8_192),
                 "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
-            })
+            });
+            if let Some(thinking_level_map) = build_magpie_pi_thinking_level_map(m) {
+                entry["thinkingLevelMap"] = thinking_level_map;
+            }
+            entry
         })
         .collect();
     json!({
@@ -592,4 +627,94 @@ pub fn prepare_magpie_runtime(
     }
 
     Ok(MagpieOverlay { env, args })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model(
+        id: &str,
+        supported_reasoning_levels: Option<Vec<MagpieReasoningLevel>>,
+    ) -> MagpieModel {
+        MagpieModel {
+            id: id.to_string(),
+            display_name: Some("Test model".to_string()),
+            reasoning: Some(true),
+            supported_reasoning_levels,
+            context_window: Some(64_000),
+            max_output_tokens: Some(4_096),
+            modalities: None,
+        }
+    }
+
+    fn levels(efforts: &[&str]) -> Option<Vec<MagpieReasoningLevel>> {
+        Some(
+            efforts
+                .iter()
+                .map(|effort| MagpieReasoningLevel {
+                    effort: (*effort).to_string(),
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn pi_catalog_projects_magpie_reasoning_levels_to_thinking_level_map() {
+        let catalog = build_magpie_pi_catalog(
+            "http://127.0.0.1:3425",
+            &[
+                model(
+                    "none-low-high-max/model",
+                    levels(&["none", "low", "high", "max"]),
+                ),
+                model(
+                    "tiers/model",
+                    levels(&["low", "medium", "high", "xhigh", "max"]),
+                ),
+                model("vendor-words/model", levels(&["light", "max"])),
+                model("empty/model", Some(Vec::new())),
+                model("absent/model", None),
+            ],
+        );
+        let models = &catalog["providers"]["magpie"]["models"];
+        assert_eq!(
+            models[0]["thinkingLevelMap"],
+            json!({
+                "off": "none",
+                "minimal": null,
+                "low": "low",
+                "medium": null,
+                "high": "high",
+                "xhigh": null,
+                "max": "max"
+            })
+        );
+        assert_eq!(
+            models[1]["thinkingLevelMap"],
+            json!({
+                "off": null,
+                "minimal": null,
+                "low": "low",
+                "medium": "medium",
+                "high": "high",
+                "xhigh": "xhigh",
+                "max": "max"
+            })
+        );
+        assert_eq!(
+            models[2]["thinkingLevelMap"],
+            json!({
+                "off": null,
+                "minimal": null,
+                "low": null,
+                "medium": null,
+                "high": null,
+                "xhigh": null,
+                "max": "max"
+            })
+        );
+        assert!(models[3].get("thinkingLevelMap").is_none());
+        assert!(models[4].get("thinkingLevelMap").is_none());
+    }
 }
