@@ -4,6 +4,7 @@ import {
   canonicalInboxPrKey,
   escalateInboxEffort,
   expireDueSnoozedCards,
+  findOpenPrCardConflict,
   reconcilePacing,
   resetStalePriorities,
 } from '../src/bot-inbox-attention';
@@ -71,5 +72,24 @@ describe('Bot Inbox attention rules', () => {
     expect(
       canonicalInboxPrKey({ subject: { kind: 'pr', url: 'https://GitHub.com/A/B/pull/1/' } })
     ).toBe('https://github.com/a/b/pull/1');
+    const existing = card('pr-1', {
+      subject: { kind: 'pr', url: 'https://github.com/a/b/pull/1', headSha: 'aaa', base: 'main' },
+    });
+    expect(
+      findOpenPrCardConflict([existing], {
+        id: 'pr-2',
+        forUserId: 'alice',
+        botId: existing.botId,
+        subject: { kind: 'pr', url: 'https://github.com/a/b/pull/1', headSha: 'aaa', base: 'main' },
+      })
+    ).toBeNull();
+    expect(
+      findOpenPrCardConflict([existing], {
+        id: 'pr-2',
+        forUserId: 'alice',
+        botId: existing.botId,
+        subject: { kind: 'pr', url: 'https://github.com/a/b/pull/1', headSha: 'bbb', base: 'main' },
+      })?.id
+    ).toBe('pr-1');
   });
 });

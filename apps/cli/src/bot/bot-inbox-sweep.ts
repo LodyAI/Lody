@@ -2,6 +2,7 @@ import {
   expireDueSnoozedCards,
   getServerNow,
   getSessionRoomId,
+  hasFailedLatestTurn,
   isBotSession,
   reconcilePacing,
   resetStalePriorities,
@@ -10,11 +11,16 @@ import {
   type MachineId,
   type WorkspaceId,
 } from '@lody/shared';
+import { listAliveSessionMetas } from '@/lib/command-runtime';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 import { getAliveDocMeta } from '@/lib/loro/repo-existence';
 import { formatErrorMessage } from '@/utils/format-error';
 import type { Logger } from '@/utils/logger';
-import { readBotInboxCardsFromRepo, upsertBotInboxCardInRepo } from './bot-catalog';
+import {
+  readBotInboxCardsFromRepo,
+  readWorkspaceBotsFromRepo,
+  upsertBotInboxCardInRepo,
+} from './bot-catalog';
 import { enqueueBotSessionTurn } from './bot-turn-enqueue';
 
 export interface BotInboxSweepDeps {
@@ -112,8 +118,36 @@ export class BotInboxSweep {
       }
     }
 
+    const archivedBotIds = new Set<string>();
+    const failedTreeIds = new Set<string>();
+    try {
+      const bots = await readWorkspaceBotsFromRepo(this.deps.manager.repo, this.deps.workspaceId);
+      for (const bot of Object.values(bots)) {
+        if (bot?.isArchived && bot.id) archivedBotIds.add(bot.id);
+      }
+    } catch (error) {
+      this.deps.logger.debug(
+        `[bot-inbox-sweep] bot archive lookup skipped: ${formatErrorMessage(error)}`
+      );
+    }
+    try {
+      const sessions = await listAliveSessionMetas(this.deps.manager);
+      for (const entry of sessions) {
+        if (entry.meta.id && hasFailedLatestTurn(entry.meta)) {
+          failedTreeIds.add(entry.meta.id);
+        }
+      }
+    } catch (error) {
+      this.deps.logger.debug(
+        `[bot-inbox-sweep] failed session lookup skipped: ${formatErrorMessage(error)}`
+      );
+    }
+
     const expiredResult = expireDueSnoozedCards(list, now);
-    const resetResult = resetStalePriorities(expiredResult.cards, now);
+    const resetResult = resetStalePriorities(expiredResult.cards, now, {
+      archivedBotIds,
+      failedTreeIds,
+    });
     const pacingResult = reconcilePacing(resetResult.cards, now);
 
     const changedIds = new Set<string>([

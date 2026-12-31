@@ -7,6 +7,7 @@ import {
   canonicalInboxPrKey,
   createAgentInboxCardDoc,
   escalateInboxEffort,
+  findOpenPrCardConflict,
   getServerNow,
   getSessionRoomId,
   isBotSession,
@@ -187,6 +188,7 @@ export class BotInboxService {
         if (!input.kind) throw new Error('kind is required for create');
         if (!input.title?.trim()) throw new Error('title is required for create');
         const { sourceSessionId, sourceTurnId, botId } = this.resolveContext(context);
+        const cardId = randomUUID();
         const prKey = input.subject ? canonicalInboxPrKey({ subject: input.subject }) : null;
         if (prKey) {
           const existingCards = await readBotInboxCardsFromRepo(
@@ -194,18 +196,59 @@ export class BotInboxService {
             this.deps.workspaceId,
             this.deps.userId
           );
-          const existing = Object.values(existingCards).find(
+          const allCards = Object.values(existingCards);
+          const conflict = findOpenPrCardConflict(allCards, {
+            id: cardId,
+            forUserId: this.deps.userId,
+            botId,
+            subject: input.subject,
+          });
+          if (conflict) {
+            throw new Error(
+              `a conflicting open Inbox card already exists for this pull request: ${conflict.id}`
+            );
+          }
+          const sameIdentity = allCards.find(
             (card) =>
+              card.forUserId === this.deps.userId &&
               (card.status === 'active' || card.status === 'snoozed') &&
               canonicalInboxPrKey(card) === prKey
           );
-          if (existing) {
-            throw new Error(
-              `an open Inbox card already exists for this pull request: ${existing.id}`
+          if (sameIdentity) {
+            const effort = escalateInboxEffort({
+              kind: sameIdentity.kind,
+              effort: input.effort ?? sameIdentity.effort,
+              subject: input.subject ?? sameIdentity.subject,
+              options: input.options ?? sameIdentity.options,
+            });
+            const updated = applyAgentInboxMutation(
+              sameIdentity,
+              {
+                title: input.title,
+                ...(input.summary !== undefined ? { summary: input.summary } : {}),
+                ...(input.details !== undefined ? { details: input.details } : {}),
+                ...(input.options !== undefined ? { options: input.options } : {}),
+                ...(input.subject !== undefined ? { subject: input.subject } : {}),
+                ...(input.attachments !== undefined ? { attachments: input.attachments } : {}),
+                ...(input.tickets !== undefined ? { tickets: input.tickets } : {}),
+                ...(input.connections !== undefined ? { connections: input.connections } : {}),
+                ...(input.priority !== undefined ? { priority: input.priority } : {}),
+                ...(input.isBlocking !== undefined ? { isBlocking: input.isBlocking } : {}),
+                ...(input.urgency !== undefined ? { urgency: input.urgency } : {}),
+                ...(effort !== undefined ? { effort } : {}),
+              },
+              now
             );
+            const saved = await upsertBotInboxCardInRepo(
+              this.deps.manager.repo,
+              this.deps.workspaceId,
+              this.deps.userId,
+              sameIdentity.id,
+              () => updated
+            );
+            return { item: saved };
           }
         }
-        const cardId = randomUUID();
         const effort = escalateInboxEffort({
           kind: input.kind,
           effort: input.effort,

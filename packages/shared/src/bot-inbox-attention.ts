@@ -186,9 +186,14 @@ export function findOpenPrCardConflict(
   if (!key) return null;
   const conflict = cards.find((card) => {
     if (card.id === candidate.id) return false;
+    if (card.forUserId !== candidate.forUserId) return false;
     if (card.status !== 'active' && card.status !== 'snoozed') return false;
     if (canonicalInboxPrKey(card) !== key) return false;
-    return card.botId !== candidate.botId;
+    return (
+      card.botId !== candidate.botId ||
+      card.subject?.headSha !== candidate.subject?.headSha ||
+      card.subject?.base !== candidate.subject?.base
+    );
   });
   return conflict ?? null;
 }

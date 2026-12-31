@@ -121,4 +121,37 @@ describe('BotInboxSweep', () => {
     expect(queue[0]).toMatchObject({ operationId: 'botInboxSnooze:due:2000' });
     await sweep.stop();
   });
+
+  it('resets priority for archived Bots and failed session trees', async () => {
+    const h = await harness();
+    const failedSessionId = 'sess-failed' as SessionId;
+    await h.repo.upsertDocMeta(getSessionRoomId(failedSessionId), {
+      ...h.meta,
+      id: failedSessionId,
+      lastHandledUserMsgId: 'u-1',
+      lastFailedUserMsgId: 'u-1',
+    } as never);
+    const failedCard = createAgentInboxCardDoc({
+      id: 'failed-card',
+      forUserId: 'alice',
+      botId: 'bot:primary:ws-sweep:alice' as BotId,
+      sourceSessionId: failedSessionId,
+      kind: 'fyi',
+      title: 'Failed tree card',
+      priority: 15,
+      createdAt: 1000,
+    });
+    await upsertBotInboxCardInRepo(h.repo, workspaceId, 'alice', failedCard.id, () => failedCard);
+    const sweep = new BotInboxSweep({
+      workspaceId,
+      machineId,
+      userId: 'alice',
+      manager: h.manager,
+      logger: silentLogger,
+      intervalMs: 60_000,
+    });
+    const result = await sweep.scanOnce(2000);
+    expect(result.reset).toBe(1);
+    await sweep.stop();
+  });
 });
