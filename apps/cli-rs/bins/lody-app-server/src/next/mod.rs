@@ -770,6 +770,7 @@ impl Host {
             SessionDomain::Manage => self.manage(payload).await,
         }
     }
+    pub(crate) async fn dispatch_doc(self: &Arc<Self>, payload: Value) -> Result<Value, Error> { self.doc(payload).await }
 }
 
 impl Authority for Host {

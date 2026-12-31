@@ -489,8 +489,8 @@ async fn phase3g_all_15_session_and_proposal_methods_over_uds() {
         serde_json::from_value(ack_ok["result"].clone()).expect("ack res");
     assert!(ack_res.acknowledged);
 
-    // Pre-existing limitation: `meta_session_actions.rs:42-50` omits `parentConversationId`
-    // from `field_ops()` allowlist, so `Host::branch` (`SetParent`) fails with `unauthorized`.
+    // Reparent and explicit null detach succeed live over UDS now that
+    // `meta_session_actions::field_ops` allows `parentConversationId`.
     let reparent = ui
         .request(
             req_id(),
@@ -502,12 +502,23 @@ async fn phase3g_all_15_session_and_proposal_methods_over_uds() {
             }),
         )
         .await;
-    assert_rpc_err(
-        &reparent,
-        error_codes::UNAUTHORIZED,
-        "unauthorized",
-        "reparent blocked by meta_session_actions allowlist",
-    );
+    assert!(reparent.get("error").is_none(), "reparent failed: {reparent}");
+    assert_eq!(reparent["result"]["sessionId"], root_b);
+    assert_eq!(reparent["result"]["parentConversationId"], root_a);
+
+    // Cycle check: root_a -> root_b while root_b -> root_a must be rejected.
+    let cycle = ui
+        .request(
+            req_id(),
+            METHOD_SESSION_SET_PARENT,
+            json!({
+                "workspaceId": ws.0,
+                "sessionId": root_a,
+                "parentConversationId": root_b
+            }),
+        )
+        .await;
+    assert_rpc_err(&cycle, error_codes::INVALID_PARAMS, "invalidRequest", "reparent cycle");
 
     let detach = ui
         .request(
@@ -520,12 +531,9 @@ async fn phase3g_all_15_session_and_proposal_methods_over_uds() {
             }),
         )
         .await;
-    assert_rpc_err(
-        &detach,
-        error_codes::UNAUTHORIZED,
-        "unauthorized",
-        "detach blocked by meta_session_actions allowlist",
-    );
+    assert!(detach.get("error").is_none(), "detach failed: {detach}");
+    assert_eq!(detach["result"]["sessionId"], root_b);
+    assert!(detach["result"]["parentConversationId"].is_null(), "detach: {detach}");
 
     let tab_stale = ui
         .request(

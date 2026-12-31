@@ -41,6 +41,10 @@ import {
   METHOD_DAEMON_START,
   METHOD_DAEMON_STOP,
   METHOD_DESKTOP_WORKSPACE_EVENT,
+  METHOD_DOC_CLOSE,
+  METHOD_DOC_EDIT,
+  METHOD_DOC_OPEN,
+  METHOD_DOC_READ,
   METHOD_DRAFT_CLEAR,
   METHOD_DRAFT_SAVE,
   METHOD_INITIALIZE,
@@ -51,10 +55,15 @@ import {
   METHOD_INTERACTION_RESPOND,
   METHOD_LEDGER_AUDIT,
   METHOD_LEDGER_COMPARE,
+  METHOD_MACHINE_PING,
   METHOD_MACHINE_RESOLVE_CONFLICTS,
+  METHOD_MACHINE_RESTART,
+  METHOD_MACHINE_SAMPLE,
+  METHOD_MACHINE_UPGRADE,
   METHOD_NAVIGATION_MOVE_SECTION,
   METHOD_NAVIGATION_MOVE_SESSION,
   METHOD_PAIRING_START,
+  METHOD_PLUGIN_INVOKE,
   METHOD_PROJECT_ADD,
   METHOD_PROJECT_ARCHIVE,
   METHOD_PROJECT_ENABLE,
@@ -64,6 +73,8 @@ import {
   METHOD_PROVIDER_AUTHENTICATE,
   METHOD_PROVIDER_INSTALL,
   METHOD_PROVIDER_PROBE,
+  METHOD_PUSH_REGISTER,
+  METHOD_PUSH_UNREGISTER,
   METHOD_QUEUE_EDIT,
   METHOD_QUEUE_MOVE,
   METHOD_QUEUE_PROMOTE,
@@ -94,6 +105,9 @@ import {
   METHOD_SESSION_TERMINATE,
   METHOD_SESSION_UNDO_STATUS,
   METHOD_SETTINGS_CHANGE,
+  METHOD_SHARE_INTAKE,
+  METHOD_SHARE_PUBLISH,
+  METHOD_SURFACE_UPDATE,
   METHOD_TURN_STOP,
   METHOD_UI_MINT_TOKEN,
   METHOD_VIEW_ACK,
@@ -3584,6 +3598,10 @@ void test('Phase 1C: canonical wire constants and strict fail-closed auth matrix
     'catalog/create',
     'catalog/delete',
     'catalog/update',
+    'doc/close',
+    'doc/edit',
+    'doc/open',
+    'doc/read',
     'draft/clear',
     'draft/save',
     'input/abandon',
@@ -3592,10 +3610,15 @@ void test('Phase 1C: canonical wire constants and strict fail-closed auth matrix
     'interaction/respond',
     'ledger/audit',
     'ledger/compare',
+    'machine/ping',
     'machine/resolveConflicts',
+    'machine/restart',
+    'machine/sample',
+    'machine/upgrade',
     'navigation/moveSection',
     'navigation/moveSession',
     'pairing/start',
+    'plugin/invoke',
     'project/add',
     'project/archive',
     'project/enable',
@@ -3634,6 +3657,8 @@ void test('Phase 1C: canonical wire constants and strict fail-closed auth matrix
     'session/terminate',
     'session/undoStatus',
     'settings/change',
+    'share/publish',
+    'surface/update',
     'turn/stop',
     'view/read',
     'view/watch',
@@ -3655,6 +3680,7 @@ void test('Phase 1C: canonical wire constants and strict fail-closed auth matrix
     'auth/signOut',
     'automation/cancel',
     'call/cancel',
+    'doc/close',
     'input/abandon',
     'session/terminate',
     'turn/stop',
@@ -4810,6 +4836,62 @@ void test('Phase 3G: all 15 Spec §3.3 session & proposal canonical methods enfo
       authorizeUiClientRpc(method, null, wsScope, true, true).ok,
       false,
       `${method} non-object params rejected`
+    )
+  }
+})
+
+void test('Phase 5.2a: final 14 Spec §§3.4-3.6 methods enforce workspace scope, P0 doc/close, and reject host-only methods', () => {
+  const wsScope = {
+    accountId: 'acct-1',
+    workspaceIds: ['ws-a'],
+    accountEpoch: 1,
+    workspaceEpoch: 1
+  }
+  const ui11 = [
+    METHOD_DOC_OPEN,
+    METHOD_DOC_READ,
+    METHOD_DOC_EDIT,
+    METHOD_DOC_CLOSE,
+    METHOD_PLUGIN_INVOKE,
+    METHOD_MACHINE_PING,
+    METHOD_MACHINE_SAMPLE,
+    METHOD_MACHINE_RESTART,
+    METHOD_MACHINE_UPGRADE,
+    METHOD_SURFACE_UPDATE,
+    METHOD_SHARE_PUBLISH
+  ]
+  const host3 = [METHOD_PUSH_REGISTER, METHOD_PUSH_UNREGISTER, METHOD_SHARE_INTAKE]
+
+  for (const method of ui11) {
+    assert.equal(CANONICAL_UI_REQUEST_METHODS.has(method), true, method)
+    assert.equal(
+      CANONICAL_UI_CONTROL_METHODS.has(method),
+      method === METHOD_DOC_CLOSE,
+      `${method} control lane classification`
+    )
+    assert.deepEqual(
+      authorizeUiClientRpc(method, { workspaceId: 'ws-a' }, wsScope, true, true),
+      { ok: true, workspaceId: 'ws-a' },
+      `${method} authorized workspace`
+    )
+    assert.equal(
+      authorizeUiClientRpc(method, { workspaceId: 'ws-foreign' }, wsScope, true, true).ok,
+      false,
+      `${method} foreign workspace rejected`
+    )
+    assert.equal(
+      authorizeUiClientRpc(method, {}, wsScope, true, true).ok,
+      false,
+      `${method} missing workspaceId rejected`
+    )
+  }
+
+  for (const method of host3) {
+    assert.equal(CANONICAL_UI_REQUEST_METHODS.has(method), false, method)
+    assert.equal(
+      authorizeUiClientRpc(method, { workspaceId: 'ws-a' }, wsScope, true, true).ok,
+      false,
+      `${method} host-only method must be rejected for UiClient`
     )
   }
 })

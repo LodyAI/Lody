@@ -49,15 +49,17 @@ use lody_app_protocol::{
     METHOD_AGENT_SELECT_SESSION_MODEL, METHOD_ATTACHMENT_CANCEL, METHOD_ATTACHMENT_STAGE,
     METHOD_AUTH_CANCEL, METHOD_AUTH_RETRY, METHOD_AUTH_SIGN_OUT, METHOD_AUTH_START,
     METHOD_AUTOMATION_CANCEL, METHOD_AUTOMATION_CONFIGURE, METHOD_CALL_CANCEL,
-    METHOD_CATALOG_CREATE, METHOD_CATALOG_DELETE, METHOD_CATALOG_UPDATE, METHOD_DRAFT_CLEAR,
-    METHOD_DRAFT_SAVE, METHOD_INPUT_ABANDON, METHOD_INPUT_RETRY, METHOD_INPUT_SUBMIT,
-    METHOD_INTERACTION_RESPOND, METHOD_LEDGER_AUDIT, METHOD_LEDGER_COMPARE,
-    METHOD_MACHINE_RESOLVE_CONFLICTS, METHOD_NAVIGATION_MOVE_SECTION,
-    METHOD_NAVIGATION_MOVE_SESSION, METHOD_PAIRING_START, METHOD_PROJECT_ADD,
-    METHOD_PROJECT_ARCHIVE, METHOD_PROJECT_ENABLE, METHOD_PROJECT_REMOVE, METHOD_PROJECT_STOP,
+    METHOD_CATALOG_CREATE, METHOD_CATALOG_DELETE, METHOD_CATALOG_UPDATE, METHOD_DOC_CLOSE,
+    METHOD_DOC_EDIT, METHOD_DOC_OPEN, METHOD_DOC_READ, METHOD_DRAFT_CLEAR, METHOD_DRAFT_SAVE,
+    METHOD_INPUT_ABANDON, METHOD_INPUT_RETRY, METHOD_INPUT_SUBMIT, METHOD_INTERACTION_RESPOND,
+    METHOD_LEDGER_AUDIT, METHOD_LEDGER_COMPARE, METHOD_MACHINE_PING,
+    METHOD_MACHINE_RESOLVE_CONFLICTS, METHOD_MACHINE_RESTART, METHOD_MACHINE_SAMPLE,
+    METHOD_MACHINE_UPGRADE, METHOD_NAVIGATION_MOVE_SECTION, METHOD_NAVIGATION_MOVE_SESSION,
+    METHOD_PAIRING_START, METHOD_PLUGIN_INVOKE, METHOD_PROJECT_ADD, METHOD_PROJECT_ARCHIVE,
+    METHOD_PROJECT_ENABLE, METHOD_PROJECT_REMOVE, METHOD_PROJECT_STOP, METHOD_PROPOSAL_DECIDE,
     METHOD_PROVIDER_AUTHENTICATE, METHOD_PROVIDER_INSTALL, METHOD_PROVIDER_PROBE,
-    METHOD_PROPOSAL_DECIDE, METHOD_QUEUE_EDIT, METHOD_QUEUE_MOVE, METHOD_QUEUE_PROMOTE,
-    METHOD_QUEUE_WITHDRAW, METHOD_SCHEDULE_RUN, METHOD_SCHEDULE_SAVE,
+    METHOD_PUSH_REGISTER, METHOD_PUSH_UNREGISTER, METHOD_QUEUE_EDIT, METHOD_QUEUE_MOVE,
+    METHOD_QUEUE_PROMOTE, METHOD_QUEUE_WITHDRAW, METHOD_SCHEDULE_RUN, METHOD_SCHEDULE_SAVE,
     METHOD_SESSION_ACKNOWLEDGE_FAILURE, METHOD_SESSION_BATCH, METHOD_SESSION_CREATE,
     METHOD_SESSION_CREATE_TAB, METHOD_SESSION_DELETE, METHOD_SESSION_EDIT_AND_RESEND,
     METHOD_SESSION_FORK, METHOD_SESSION_GOAL, METHOD_SESSION_MARK_READ,
@@ -65,9 +67,11 @@ use lody_app_protocol::{
     METHOD_SESSION_RETRY_SYNC, METHOD_SESSION_SET_ARCHIVED,
     METHOD_SESSION_SET_COLLABORATION_STOPPED, METHOD_SESSION_SET_PARENT, METHOD_SESSION_SET_PINNED,
     METHOD_SESSION_SET_STATUS, METHOD_SESSION_SET_TAB_CLOSED, METHOD_SESSION_SUGGEST_TITLE,
-    METHOD_SESSION_TERMINATE, METHOD_SESSION_UNDO_STATUS, METHOD_SETTINGS_CHANGE, METHOD_TURN_STOP, METHOD_VIEW_READ, METHOD_VIEW_WATCH,
-    METHOD_WATCH_CLOSE, METHOD_WORKSPACE_ATTACH, METHOD_WORKSPACE_CREATE, METHOD_WORKSPACE_DETACH,
-    METHOD_WORKSPACE_RECONNECT, METHOD_WORKSPACE_SELECT, is_canonical_ui_control_method,
+    METHOD_SESSION_TERMINATE, METHOD_SESSION_UNDO_STATUS, METHOD_SETTINGS_CHANGE,
+    METHOD_SHARE_INTAKE, METHOD_SHARE_PUBLISH, METHOD_SURFACE_UPDATE, METHOD_TURN_STOP,
+    METHOD_VIEW_READ, METHOD_VIEW_WATCH, METHOD_WATCH_CLOSE, METHOD_WORKSPACE_ATTACH,
+    METHOD_WORKSPACE_CREATE, METHOD_WORKSPACE_DETACH, METHOD_WORKSPACE_RECONNECT,
+    METHOD_WORKSPACE_SELECT, is_canonical_ui_control_method,
 };
 use lody_client::desktop_workspace::{
     DESKTOP_WORKSPACE_NAMESPACE, DesktopEventSink, DesktopWindow,
@@ -196,6 +200,8 @@ pub(crate) struct ConnectionSubscriptions {
     #[cfg(feature = "desktop-next")]
     arrivals: parking_lot::Mutex<ArrivalState>,
     #[cfg(feature = "desktop-next")]
+    pub(crate) surface: parking_lot::Mutex<crate::router_helpers::ext_commands::SurfaceVisibilityState>,
+    #[cfg(feature = "desktop-next")]
     pub(crate) lifecycle_user: std::sync::OnceLock<Arc<()>>,
     desktop_window: std::sync::OnceLock<Option<Arc<DesktopWindow>>>,
     closed: AtomicBool,
@@ -208,6 +214,8 @@ impl ConnectionSubscriptions {
             next: crate::next::Connection::default(),
             #[cfg(feature = "desktop-next")]
             arrivals: parking_lot::Mutex::default(),
+            #[cfg(feature = "desktop-next")]
+            surface: parking_lot::Mutex::default(),
             #[cfg(feature = "desktop-next")]
             lifecycle_user: std::sync::OnceLock::new(),
             desktop_window: std::sync::OnceLock::new(),
@@ -325,6 +333,8 @@ impl ConnectionSubscriptions {
         }
         #[cfg(feature = "desktop-next")]
         self.next.close();
+        #[cfg(feature = "desktop-next")]
+        self.surface.lock().clear();
         if let Some(Some(window)) = self.desktop_window.get() {
             window.close();
         }
@@ -800,6 +810,13 @@ impl ReadySessionContext {
             None
         };
         match method {
+            #[cfg(feature = "desktop-next")]
+            METHOD_PUSH_REGISTER | METHOD_PUSH_UNREGISTER | METHOD_SHARE_INTAKE => {
+                match crate::router_helpers::ext_commands::run_ext_host_command(method, params) {
+                    Ok(res) => self.send_next_ok(&call, WirePriority::P1, &res),
+                    Err(err) => self.send_next_err(&call, err, None, WirePriority::P1),
+                }
+            }
             METHOD_DAEMON_START => {
                 self.handle_rpc(
                     call,
@@ -1612,6 +1629,35 @@ impl ReadySessionContext {
                 };
                 match Box::pin(crate::router_helpers::session_commands::run_session_command(
                     &self.subscriptions.next,
+                    call.method,
+                    params,
+                ))
+                .await
+                {
+                    Ok(res) => self.send_next_ok(&call, priority, &res),
+                    Err(err) => self.send_next_err(&call, err, None, priority),
+                }
+                return;
+            }
+            METHOD_DOC_OPEN
+            | METHOD_DOC_READ
+            | METHOD_DOC_EDIT
+            | METHOD_DOC_CLOSE
+            | METHOD_PLUGIN_INVOKE
+            | METHOD_MACHINE_PING
+            | METHOD_MACHINE_SAMPLE
+            | METHOD_MACHINE_RESTART
+            | METHOD_MACHINE_UPGRADE
+            | METHOD_SURFACE_UPDATE
+            | METHOD_SHARE_PUBLISH => {
+                let priority = if call.method == METHOD_DOC_CLOSE {
+                    WirePriority::P0
+                } else {
+                    WirePriority::P1
+                };
+                match Box::pin(crate::router_helpers::ext_commands::run_ext_ui_command(
+                    &self.subscriptions.next,
+                    &self.subscriptions.surface,
                     call.method,
                     params,
                 ))

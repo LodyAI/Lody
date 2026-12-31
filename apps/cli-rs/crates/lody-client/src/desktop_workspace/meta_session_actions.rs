@@ -47,6 +47,7 @@ fn field_ops(
                         | "lastReadAt"
                         | "unreadMessageAt"
                         | "lastSeenFailedUserMsgId"
+                        | "parentConversationId"
                 )
             };
             if !allowed {
@@ -64,6 +65,21 @@ fn field_ops(
                 return Err(PortError::new(
                     PortErrorKind::Forbidden,
                     "invalid unreadMessageAt",
+                ));
+            }
+            if model_root.is_none()
+                && field == "parentConversationId"
+                && !(value.is_null()
+                    || value.as_str().is_some_and(|s| {
+                        !s.is_empty()
+                            && s.trim() == s
+                            && s.len() <= 128
+                            && !s.chars().any(char::is_control)
+                    }))
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "invalid parentConversationId",
                 ));
             }
             let key = flock_key(&["m", &doc, &field])?;
@@ -344,5 +360,44 @@ mod tests {
             Map::from_iter([("lastMessageAt".to_owned(), json!(1000))]),
         )]);
         assert!(field_ops(forbidden, None, None).is_err());
+    }
+
+    #[test]
+    fn parent_conversation_id_allows_null_detach_and_valid_session_id_only_on_session_edit() {
+        let reparent = BTreeMap::from([(
+            "child".to_owned(),
+            Map::from_iter([("parentConversationId".to_owned(), json!("parent-1"))]),
+        )]);
+        assert!(field_ops(reparent.clone(), Some("child"), None).is_err());
+        let ops = field_ops(reparent, None, None).expect("reparent allowed");
+        assert_eq!(ops.len(), 1);
+        assert!(matches!(&ops[0], FlockOp::Put { key, value }
+            if key == &flock_key(&["m", "session-child", "parentConversationId"]).unwrap()
+                && json_from_wire_value(value.clone()).unwrap() == json!("parent-1")));
+
+        let detach = BTreeMap::from([(
+            "child".to_owned(),
+            Map::from_iter([("parentConversationId".to_owned(), Value::Null)]),
+        )]);
+        let ops = field_ops(detach, None, None).expect("null detach allowed");
+        assert_eq!(ops.len(), 1);
+        assert!(matches!(&ops[0], FlockOp::Put { key, value }
+            if key == &flock_key(&["m", "session-child", "parentConversationId"]).unwrap()
+                && json_from_wire_value(value.clone()).unwrap().is_null()));
+
+        for bad in [
+            json!(""),
+            json!(" padded"),
+            json!("bad\nid"),
+            json!(123),
+            json!(true),
+            json!("a".repeat(129)),
+        ] {
+            let patches = BTreeMap::from([(
+                "child".to_owned(),
+                Map::from_iter([("parentConversationId".to_owned(), bad)]),
+            )]);
+            assert!(field_ops(patches, None, None).is_err());
+        }
     }
 }

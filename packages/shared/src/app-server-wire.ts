@@ -226,6 +226,21 @@ export const METHOD_SESSION_SET_STATUS = 'session/setStatus' as const;
 export const METHOD_SESSION_UNDO_STATUS = 'session/undoStatus' as const;
 export const METHOD_SESSION_TERMINATE = 'session/terminate' as const;
 
+export const METHOD_DOC_OPEN = 'doc/open' as const;
+export const METHOD_DOC_READ = 'doc/read' as const;
+export const METHOD_DOC_EDIT = 'doc/edit' as const;
+export const METHOD_DOC_CLOSE = 'doc/close' as const;
+export const METHOD_PLUGIN_INVOKE = 'plugin/invoke' as const;
+export const METHOD_MACHINE_PING = 'machine/ping' as const;
+export const METHOD_MACHINE_SAMPLE = 'machine/sample' as const;
+export const METHOD_MACHINE_RESTART = 'machine/restart' as const;
+export const METHOD_MACHINE_UPGRADE = 'machine/upgrade' as const;
+export const METHOD_SURFACE_UPDATE = 'surface/update' as const;
+export const METHOD_PUSH_REGISTER = 'push/register' as const;
+export const METHOD_PUSH_UNREGISTER = 'push/unregister' as const;
+export const METHOD_SHARE_INTAKE = 'share/intake' as const;
+export const METHOD_SHARE_PUBLISH = 'share/publish' as const;
+
 export const CANONICAL_UI_REQUEST_METHODS: ReadonlySet<string> = new Set<string>([
   METHOD_WORKSPACE_ATTACH,
   METHOD_WORKSPACE_DETACH,
@@ -302,6 +317,17 @@ export const CANONICAL_UI_REQUEST_METHODS: ReadonlySet<string> = new Set<string>
   METHOD_SESSION_SET_STATUS,
   METHOD_SESSION_UNDO_STATUS,
   METHOD_SESSION_TERMINATE,
+  METHOD_DOC_OPEN,
+  METHOD_DOC_READ,
+  METHOD_DOC_EDIT,
+  METHOD_DOC_CLOSE,
+  METHOD_PLUGIN_INVOKE,
+  METHOD_MACHINE_PING,
+  METHOD_MACHINE_SAMPLE,
+  METHOD_MACHINE_RESTART,
+  METHOD_MACHINE_UPGRADE,
+  METHOD_SURFACE_UPDATE,
+  METHOD_SHARE_PUBLISH,
 ]);
 
 export const CANONICAL_UI_CLIENT_NOTIFICATIONS: ReadonlySet<string> = new Set<string>([
@@ -324,6 +350,7 @@ export const CANONICAL_UI_CONTROL_METHODS: ReadonlySet<string> = new Set<string>
   METHOD_AUTH_CANCEL,
   METHOD_AUTH_SIGN_OUT,
   METHOD_SESSION_TERMINATE,
+  METHOD_DOC_CLOSE,
   METHOD_VIEW_ACK,
 ]);
 

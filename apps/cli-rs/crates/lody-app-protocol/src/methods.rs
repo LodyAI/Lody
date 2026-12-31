@@ -142,6 +142,23 @@ pub const METHOD_SESSION_SET_STATUS: &str = "session/setStatus";
 pub const METHOD_SESSION_UNDO_STATUS: &str = "session/undoStatus";
 pub const METHOD_SESSION_TERMINATE: &str = "session/terminate";
 
+/// Canonical Phase 5.2a document, plugin, machine, surface, push, and share methods
+/// (`specs/rust-app-server-protocol.md` §§3.4–3.6, `specs/workspace-plugins.md` §3.2).
+pub const METHOD_DOC_OPEN: &str = "doc/open";
+pub const METHOD_DOC_READ: &str = "doc/read";
+pub const METHOD_DOC_EDIT: &str = "doc/edit";
+pub const METHOD_DOC_CLOSE: &str = "doc/close";
+pub const METHOD_PLUGIN_INVOKE: &str = "plugin/invoke";
+pub const METHOD_MACHINE_PING: &str = "machine/ping";
+pub const METHOD_MACHINE_SAMPLE: &str = "machine/sample";
+pub const METHOD_MACHINE_RESTART: &str = "machine/restart";
+pub const METHOD_MACHINE_UPGRADE: &str = "machine/upgrade";
+pub const METHOD_SURFACE_UPDATE: &str = "surface/update";
+pub const METHOD_PUSH_REGISTER: &str = "push/register";
+pub const METHOD_PUSH_UNREGISTER: &str = "push/unregister";
+pub const METHOD_SHARE_INTAKE: &str = "share/intake";
+pub const METHOD_SHARE_PUBLISH: &str = "share/publish";
+
 /// Returns `true` when `method` is one of the canonical `UiClient` wire methods.
 pub fn is_canonical_ui_method(method: &str) -> bool {
     matches!(
@@ -224,6 +241,17 @@ pub fn is_canonical_ui_method(method: &str) -> bool {
             | METHOD_SESSION_SET_STATUS
             | METHOD_SESSION_UNDO_STATUS
             | METHOD_SESSION_TERMINATE
+            | METHOD_DOC_OPEN
+            | METHOD_DOC_READ
+            | METHOD_DOC_EDIT
+            | METHOD_DOC_CLOSE
+            | METHOD_PLUGIN_INVOKE
+            | METHOD_MACHINE_PING
+            | METHOD_MACHINE_SAMPLE
+            | METHOD_MACHINE_RESTART
+            | METHOD_MACHINE_UPGRADE
+            | METHOD_SURFACE_UPDATE
+            | METHOD_SHARE_PUBLISH
     )
 }
 
@@ -241,6 +269,7 @@ pub fn is_canonical_ui_control_method(method: &str) -> bool {
             | METHOD_AUTH_CANCEL
             | METHOD_AUTH_SIGN_OUT
             | METHOD_SESSION_TERMINATE
+            | METHOD_DOC_CLOSE
             | METHOD_VIEW_ACK
     )
 }
@@ -1232,6 +1261,118 @@ pub const METHOD_CATALOG: &[MethodDescriptor] = &[
         params_type: "SessionTerminateParams",
         result_type: Some("SessionTerminateResult"),
         summary: "Terminate an observed machine session instance on the P0 control lane.",
+    },
+    MethodDescriptor {
+        method: METHOD_DOC_OPEN,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "DocOpenParams",
+        result_type: Some("DocOpenResult"),
+        summary: "Open a scoped daily outline document handle.",
+    },
+    MethodDescriptor {
+        method: METHOD_DOC_READ,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "DocReadParams",
+        result_type: Some("Value"),
+        summary: "Read a bounded page of an open document handle and lookup receipts.",
+    },
+    MethodDescriptor {
+        method: METHOD_DOC_EDIT,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "DocEditParams",
+        result_type: Some("DocEditResult"),
+        summary: "Apply a receipt-backed edit using a ticket issued by doc/read.",
+    },
+    MethodDescriptor {
+        method: METHOD_DOC_CLOSE,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "DocCloseParams",
+        result_type: None,
+        summary: "Close an open document handle on the P0 control lane.",
+    },
+    MethodDescriptor {
+        method: METHOD_PLUGIN_INVOKE,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "PluginInvokeParams",
+        result_type: Some("PluginInvokeResult"),
+        summary: "Invoke a bound, versioned workspace plugin action.",
+    },
+    MethodDescriptor {
+        method: METHOD_MACHINE_PING,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "MachinePingParams",
+        result_type: Some("MachinePingResult"),
+        summary: "Measure a single reachability round trip to the target machine.",
+    },
+    MethodDescriptor {
+        method: METHOD_MACHINE_SAMPLE,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "MachineSampleParams",
+        result_type: Some("MachineSampleResult"),
+        summary: "Request a fresh resource sample from the target machine.",
+    },
+    MethodDescriptor {
+        method: METHOD_MACHINE_RESTART,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "MachineRestartParams",
+        result_type: Some("MachineRestartResult"),
+        summary: "Request a non-retried restart of the target machine.",
+    },
+    MethodDescriptor {
+        method: METHOD_MACHINE_UPGRADE,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "MachineUpgradeParams",
+        result_type: Some("MachineUpgradeResult"),
+        summary: "Request a generation-bound managed upgrade on the target machine.",
+    },
+    MethodDescriptor {
+        method: METHOD_SURFACE_UPDATE,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "SurfaceUpdateParams",
+        result_type: Some("SurfaceUpdateResult"),
+        summary: "Publish or clear bounded ephemeral window visibility with server-assigned expiry.",
+    },
+    MethodDescriptor {
+        method: METHOD_PUSH_REGISTER,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::DesktopHost],
+        params_type: "PushRegisterParams",
+        result_type: Some("PushRegisterResult"),
+        summary: "Register a versioned push or live-activity binding from a trusted host.",
+    },
+    MethodDescriptor {
+        method: METHOD_PUSH_UNREGISTER,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::DesktopHost],
+        params_type: "PushUnregisterParams",
+        result_type: Some("PushUnregisterResult"),
+        summary: "Revoke a prior versioned push binding from a trusted host.",
+    },
+    MethodDescriptor {
+        method: METHOD_SHARE_INTAKE,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::DesktopHost],
+        params_type: "ShareIntakeParams",
+        result_type: Some("ShareIntakeResult"),
+        summary: "Accept a host-staged share manifest for an ordinary confirmed workspace.",
+    },
+    MethodDescriptor {
+        method: METHOD_SHARE_PUBLISH,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "SharePublishParams",
+        result_type: Some("SharePublishResult"),
+        summary: "Create, update, reset, revoke, or abandon a frozen outbound share.",
     },
 ];
 
