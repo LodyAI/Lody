@@ -1,7 +1,7 @@
 /- The local handoff safety argument, independent of the TLC chain bound.
    Inputs are numbered in commit order. An ordinal stands for a fresh pair
    of immutable input/reply IDs. The SQLite and host traces check this premise.
-   Failure, delivery, output flushing and retries are stutters here. -/
+   The independent Drain argument below tracks output and process loss. -/
 namespace TurnHandoff
 
 structure Slot where
@@ -66,5 +66,62 @@ theorem target {s t} (h : Run s t) (hs : ordered s) (r other : Nat) (fresh : oth
   · simp [ticket, ← same, Ne.symm fresh]
   · intro late
     simp [ticket, show t.visible ≠ r by omega]
+
+-- A stable finite chain with all edges visible can be read to its tail.
+-- The number of hops comes from the actual chain, with no delegation bound.
+def follow (s : Slot) (i : Nat) : Nat → Nat
+  | 0 => i
+  | n+1 => match s.next i with
+    | none => i
+    | some j => follow s j n
+
+theorem reachesTail {s : Slot} (hs : ordered s) (i n : Nat) (remaining : i+n = s.bound) :
+    follow s i n = s.bound := by
+  induction n generalizing i with
+  | zero => simpa [follow] using remaining
+  | succ n ih =>
+    have before : i < s.bound := by omega
+    simp [follow, hs.2.2 i, before]
+    exact ih (i+1) (by omega)
+
+-- For one reply epoch, update IDs survive retries. Committing an ID and
+-- consuming it from memory are separate steps. Rejecting a bad update
+-- still allows its siblings to persist, but disables success for this epoch.
+abbrev IDs := Nat → Prop
+
+inductive Drain (required : IDs) : IDs → IDs → Bool → Bool → Prop where
+  | start : Drain required required (fun _ => False) true false
+  | write {q s live} (i : Nat) : Drain required q s live false →
+      Drain required q (fun j => s j ∨ j = i) live false
+  | ack {q s live} (i : Nat) : Drain required q s live false → s i →
+      Drain required (fun j => q j ∧ j ≠ i) s live false
+  | reject {q s live} (i : Nat) : Drain required q s live false →
+      Drain required (fun j => q j ∧ j ≠ i) s false false
+  | confirm {q s} : Drain required q s true false → (∀ i, ¬ q i) →
+      Drain required q s true true
+  | crash {q s live success} : Drain required q s live success →
+      Drain required (fun _ => False) s false success
+
+-- No bound on the batch count, order, duplicate writes or lost receipts.
+-- A restart loses memory and cannot create a new success from an empty queue.
+theorem coverage {required q s live success} (h : Drain required q s live success)
+    (i : Nat) (wanted : required i) :
+    (live = true → q i ∨ s i) ∧ (success = true → s i) := by
+  induction h with
+  | start => exact ⟨fun _ => .inl wanted, by simp⟩
+  | write _ _ ih =>
+    exact ⟨fun ok => (ih.1 ok).imp_right Or.inl, by simp⟩
+  | ack j _ saved ih =>
+    refine ⟨fun ok => ?_, by simp⟩
+    by_cases eq : i = j
+    · exact .inr (eq.symm ▸ saved)
+    · exact (ih.1 ok).imp_left (fun p => ⟨p, eq⟩)
+  | reject => simp
+  | confirm _ empty ih =>
+    exact ⟨ih.1, fun _ => (ih.1 rfl).resolve_left (empty i)⟩
+  | crash _ ih => exact ⟨by simp, ih.2⟩
+
+theorem successCoversOutput {required q s live} (h : Drain required q s live true) :
+    ∀ i, required i → s i := fun i wanted => (coverage h i wanted).2 rfl
 
 end TurnHandoff

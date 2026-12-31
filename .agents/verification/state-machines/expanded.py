@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """Check the delivery, output, shared writer and turn settlement slices of the single Session Inbox verification skill."""
 from pathlib import Path
-import argparse,hashlib,json,re,subprocess,sys,tempfile
+import argparse,hashlib,json,os,re,subprocess,sys,tempfile
 import check as base
-PROFILES=[('BusyScan','busy-scan'),('Delivery','delivery-safety'),('Delivery','delivery-progress'),('Delivery','delivery-partition'),('OutputGate','gate-current'),('OutputGate','gate-completing'),('TurnSettlement','turn-settlement'),('TurnHandoff','turn-handoff')]
+PROFILES=[('BusyScan','busy-scan'),('Delivery','delivery-safety'),('Delivery','delivery-progress'),('Delivery','delivery-partition'),('OutputGate','gate-current'),('OutputGate','gate-completing'),('TurnSettlement','turn-settlement'),('TurnHandoff','turn-handoff'),('TurnRecovery','turn-recovery')]
 
 def check_turn_mutations(java,jar,skill,out,results,module='TurnSettlement'):
  source=(skill/(module+'.tla')).read_text().replace('MODULE '+module,'MODULE Model',1)
- config=(skill/('turn-handoff.cfg' if module=='TurnHandoff' else 'turn-settlement.cfg')).read_text()
- variants=[('SplitBinding','StopEffective',12),('LoseEdge','UniqueSuccessor',12),
+ config=(skill/(dict(PROFILES)[module]+'.cfg')).read_text()
+ variants={'TurnHandoff':[('SplitBinding','StopEffective',12),('LoseEdge','UniqueSuccessor',12),
            ('RecheckReply','StopEffective',12),('ForgetDelivery','DeliveryRetained',12),
            ('ReadLedger','FinalAnswer',12),('SignalLatest','StopEffective',12),
-           ('EarlyRelease','NoEarlyRelease',12),('IndexForDrain','ExitProgress',13)] if module=='TurnHandoff' else [
+           ('EarlyRelease','NoEarlyRelease',12),('IndexForDrain','ExitProgress',13)],
+           'TurnSettlement':[
                           ('RequireIndexForStop','StopSettles',13),
                           ('RequireIndexForRepair','DecisionSettles',13),
                           ('ReplaceOutcome','FirstOutcomeWins',12),
@@ -21,7 +22,11 @@ def check_turn_mutations(java,jar,skill,out,results,module='TurnSettlement'):
                           ('IgnoreRetained','CorrectPointer',12),
                           ('SplitIdle','IdleOnRetire',12),
                           ('DropSteer','SteerSettled',12),
-                          ('EarlyAck','EvidenceRetained',12)]
+                          ('EarlyAck','EvidenceRetained',12)],
+           'TurnRecovery':[('TrustStash','AckOwnsDelivery',12),('TrustOldCut','CurrentBoundary',12),
+            ('SkipFlush','CompleteOutput',12),('IgnoreRejection','CompleteOutput',12),
+            ('LoseTail','RestartSettles',13),('ReplaySteer','NoReplay',12),
+            ('IgnoreIntent','UserWins',12),('SkipSealed','SteerOutcome',12)]}[module]
  for switch,prop,code in variants:
   broken=config.replace(switch+' = FALSE',switch+' = TRUE')
   if switch=='SplitBinding':
@@ -36,11 +41,33 @@ def check_turn_mutations(java,jar,skill,out,results,module='TurnSettlement'):
   base.require(result['exit']==code and failure in result['output'],'Turn mutation missed '+prop)
   results[key]={'result':'CAUGHT','property':prop,'exit':code,'distinctStates':result['distinctStates']}
 
+def native_recovery(root,out,required):
+ # Portable model/source runs work without a pnpm checkout. A requested
+ # native run must never pass on a missing runner, skipped test or empty filter.
+ cli=root/'apps/cli';runner=cli/'node_modules/vitest/vitest.mjs';report=out/'native-recovery.json'
+ if not runner.is_file():
+  return {'result':'BLOCKED' if required else 'NOT RUN','reason':'Install workspace dependencies for native Roost witnesses'}
+ with tempfile.TemporaryDirectory() as home:
+  run=subprocess.run(['node',str(runner),'run','--no-cache','--maxWorkers=1','--reporter=json',
+     '--outputFile='+str(report),'tests/roost-session-backend-contract-queries-part-2.test.ts',
+     '-t','Native turn recovery'],cwd=cli,env={**os.environ,'HOME':home},capture_output=True,text=True,timeout=180)
+ (out/'native-recovery.log').write_text(run.stdout+run.stderr)
+ if not report.exists():return {'result':'BLOCKED','reason':'Missing Vitest report'}
+ tests=[t for suite in json.loads(report.read_text())['testResults'] for t in suite['assertionResults']
+        if 'Native turn recovery' in t['ancestorTitles']]
+ # Reject skipped cases and a filter that silently stopped selecting one of the paths.
+ expected={'requires the last ACP batch':6,'recovers a published Steer':6,
+           'retires a Steer interrupted':3,'preserves the exact chain':1,'keeps a post-Stop RPC':2}
+ missing=[title for title,n in expected.items() if sum(t['title'].startswith(title) for t in tests)<n]
+ ok=run.returncode==0 and not missing and all(t['status']=='passed' for t in tests)
+ return {'result':'PASS' if ok else 'FAIL','cases':len(tests),'missing':missing,'report':report.name}
+
 def main():
  parser=argparse.ArgumentParser(description=__doc__)
  parser.add_argument('--root',type=Path,default=Path(__file__).resolve().parents[3])
  parser.add_argument('--tools',type=Path,default=base.default_tools())
  parser.add_argument('--out',type=Path)
+ parser.add_argument('--native',action='store_true',help='Require the integrated CLI, browser sender and native Roost witnesses.')
  parser.add_argument('--source-only',action='store_true',help='Run real-source witnesses only; do not claim model verification.')
  parser.add_argument('--safety-only',action='store_true',help='Use TLC DFID at maximum depth 100, omit temporal properties, and report liveness as NOT RUN. Avoids TLC BFS local RMI.')
  args=parser.parse_args();root=args.root.resolve();here=Path(__file__).resolve().parent
@@ -84,8 +111,8 @@ def main():
    result=base.run_tlc(java,jar,source,(skill/(name+'.cfg')).read_text(),out/name)
    base.require(result['exit']==exit_code and expected in result['output'],'Broken model behavior was not caught: '+name)
    results[name]={'result':'CAUGHT','exit':result['exit'],'distinctStates':result['distinctStates']}
-  check_turn_mutations(java,jar,skill,out,results)
-  check_turn_mutations(java,jar,skill,out,results,'TurnHandoff')
+  for module,name in PROFILES:
+   if module.startswith('Turn'):check_turn_mutations(java,jar,skill,out,results,module)
  for file in ('sync-replay.mjs','decision-replay.mjs','turn-replay.mjs'):
   variant='current'
   run=subprocess.run(['node',str(here/file),str(root),str(args.tools),variant],capture_output=True,text=True,timeout=60)
@@ -99,7 +126,7 @@ def main():
    base.require(data['cancelDecisions']=={'result':'PASS','cases':140} and data['payloadArrivalOrders']=={'result':'PASS','cases':30},'Delivery decision regression')
   else:
    base.require(data['turnSettlement']=={'result':'PASS','cases':108},'Missing turn settlement schedules')
-   base.require(data['handoffs']=={'result':'PASS','cases':3},'Missing handoff Stop witnesses')
+   base.require(data['handoffs']=={'result':'PASS','cases':5},'Missing handoff Stop or restart witnesses')
   if run.returncode: results[key]['result']='FAIL'
   print(key,'FAIL' if run.returncode else 'PASS',flush=True)
  mutations=[]
@@ -116,7 +143,9 @@ def main():
   ('turn-replay.mjs','lose-interrupt','VisibleStop'),
   ('turn-replay.mjs','no-binding','DurableTransfer'),
   ('turn-replay.mjs','no-edge','DurableTransfer'),
+  ('turn-replay.mjs','lose-tail','InterruptedHandoff'),
   ('turn-replay.mjs','ack-failure','EvidenceRetained'),
+  ('turn-replay.mjs','ack-absent-reply','MissingReply'),
   ('turn-replay.mjs','ignore-retained','PointerFollowsPrimary'),
   ('turn-replay.mjs','clear-successor','PreserveSuccessor')]:
   mutation=subprocess.run(['node',str(here/file),str(root),str(args.tools),variant],capture_output=True,text=True,timeout=60)
@@ -130,6 +159,9 @@ def main():
   base.require(mutation.returncode==1 and caught,'Source mutation did not fail behaviorally: '+variant)
   mutations.append({'variant':variant,'property':property_name,'result':'CAUGHT'})
  results['sourceMutations']=mutations
+ native=results['native-recovery']=native_recovery(root,out,args.native)
+ if native['result']=='BLOCKED':blocked.append('native-recovery')
+ print('native-recovery',native,flush=True)
  failures=[]
  if results.get('sync-replay-current',{}).get('outputGate',{}).get('result')=='FAIL':failures.append('OUTPUT_GATE_DISPOSE_DOES_NOT_RELEASE')
  if results.get('decision-replay-current',{}).get('negativeAck',{}).get('result')=='FAIL':failures.append('MISSING_HISTORY_ACK_REPLACED')

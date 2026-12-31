@@ -65,6 +65,8 @@ if (variant === 'index-repair') {
 }
 if (variant === 'recheck-reply')
   methods = mutate(methods, 'owner ? undefined : targetTurnId', 'targetTurnId');
+if (variant === 'ack-absent-reply')
+  methods = mutate(methods, "if (typeof result === 'object' && !result.replyPresent) continue;", '');
 if (variant === 'ack-failure')
   methods = mutate(
     methods,
@@ -142,6 +144,7 @@ await build({
           'replace-outcome': ['status=COALESCE(status,@status)', 'status=@status'],
           'no-binding': ['if (binding) this.bindTurn(next.workspaceId, owner, binding, true);', ''],
           'no-edge': ['continued_by=?', 'continued_by=CASE WHEN ? IS NULL THEN NULL END'],
+          'lose-tail': ['submitted=1 AND input_id=@inputId', 'submitted=0 AND input_id=@inputId'],
         }[variant];
         if (changes) {
           builder.onLoad({ filter: /\/inbox\/sqlite\.ts$/ }, async ({ path }) => ({
@@ -224,6 +227,7 @@ async function replay(status, order, newer, prior) {
     const meta = { processingUserMsgId: newer ? 'B' : 'A', status: { type: 'running' } };
     let leaseBusy = true;
     let fault = true;
+    let replyPresent = false;
     const doc = {
       stopInputIds: () => ['draft'],
       getMetaState: async () => ({ ...meta }),
@@ -243,7 +247,7 @@ async function replay(status, order, newer, prior) {
               fault = false;
               throw new Error('Injected write failure');
             }
-            return { input: await settleInput(decision), replyPresent: true };
+            return { input: await settleInput(decision), replyPresent };
           },
           async ensureFailureNotice(_generation, notice) {
             notices.add(notice.id);
@@ -293,7 +297,7 @@ async function replay(status, order, newer, prior) {
       assert.equal(inbox.inputCanceled('w', 's', 'draft'), true);
       assert.equal(inbox.stopBoundary('s').cancelId, 'exact');
     };
-    if (order === 'handoff' || order === 'interrupt') {
+    if (['handoff', 'interrupt', 'crash'].includes(order)) {
       // A and B are different from the stable execution id. An acknowledged
       // transfer changes the input under admission before output can drain.
       for (const id of ['B', 'C']) {
@@ -319,6 +323,30 @@ async function replay(status, order, newer, prior) {
             return result;
           };
         }
+      }
+      if (order === 'crash') {
+        // Reopen without cancel, finish, release or any provider callback.
+        const previous = inbox;
+        const first = db;
+        open('replacement');
+        try {
+          const edge = inbox.pendingTurns('s').at(-1);
+          assert.equal(edge.continuedBy, 'C', 'DurableTransfer: missing tail edge');
+          assert.equal(previous.interruptHandoff(edge), undefined, 'Old owner retired the tail');
+          assert.equal(inbox.interruptHandoff({ ...edge, generation: 'other' }), undefined);
+          const tail = inbox.interruptHandoff(edge);
+          assert.equal(tail?.status, 'canceled', 'InterruptedHandoff: unresolved submitted tail');
+          assert.equal(tail.inputId, 'C');
+          assert.equal(inbox.inputCanceled('w', 's', 'C'), false, 'Invented a user Stop');
+          assert.equal(inbox.interruptHandoff(edge), undefined);
+          assert.equal(sql.begin({ ...input, inputId: 'C' }, 'again', 'replacement'), false);
+          assert.deepEqual(inbox.pendingTurns('s').map(d => d.status), ['handled', 'handled', 'canceled']);
+        } finally {
+          await previous.close();
+          first.close();
+        }
+        handoffs++;
+        return;
       }
       const request = {
         sessionId: 's',
@@ -414,6 +442,11 @@ async function replay(status, order, newer, prior) {
     );
     await independent(service.repairTurnHistory('s', doc));
     assertSettlement();
+    assert.deepEqual(inbox.pendingTurns('s'), [decision], 'MissingReply: receipt dropped before the assistant arrived');
+    assert.equal(notices.size, 0);
+    replyPresent = true;
+    await independent(service.repairTurnHistory('s', doc));
+    assertSettlement();
     assert.equal(meta.status.type, newer ? 'running' : 'idle');
     assert.equal(
       notices.size,
@@ -442,7 +475,10 @@ try {
           'delivery_unknown',
         ])
           await replay(status, order, newer, prior);
-  for (const published of [false, true]) await replay('canceled', 'handoff', published);
+  for (const published of [false, true]) {
+    await replay('canceled', 'handoff', published);
+    await replay('canceled', 'crash', published);
+  }
   await replay('canceled', 'interrupt', false);
   console.log(
     JSON.stringify({

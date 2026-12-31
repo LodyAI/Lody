@@ -12,8 +12,10 @@ Use for the covered delivery, dispatch recovery, Inbox service, SQLite, executio
 From the repository root:
 
 ```sh
-python3 .agents/verification/state-machines/check.py
+python3 .agents/verification/state-machines/check.py --native
 ```
+
+Use `--native` for release evidence. It requires the workspace dependencies and runs the CLI's native recovery suite in a temporary home. Check `expanded/native-recovery.json` for individual results. A portable checkout without Vitest can omit the flag. Its native result then reads `NOT RUN`.
 
 On a new machine or after a verifier lock change, add `--prepare-tools` once with a dedicated `--tools` directory. It installs the portable locked dependencies in an external temporary directory, never in the app. The lockfile pins transitive packages and integrity checks for `npm ci`; keep it for reproducible native-SQLite replays. `--tools` selects an existing exact-version tool tree; `--out` must be fresh and outside the repo. Use the supported Node runtime, Python 3 and Java 11+. Set `JAVA` to the Java executable if discovery fails. Set `TLA2TOOLS` for an existing TLC 1.7.4 JAR. The checker verifies the same checksum for local and downloaded copies. BFS temporal checking needs local RMI socket access; unavailable execution is not PASS.
 
@@ -27,13 +29,14 @@ The current corrected baseline checks:
 - Two-client history/RPC/receipt/activation delivery, permanent first-input partition, per-ID negative acknowledgements, and eventual explicit outcome under the declared fairness assumptions.
 - Output waiting with a hung pre-open callback: the original deadline or disposal releases waiters, and cooperative late callbacks do not issue stale writes. Progress does not assume the user eventually presses Stop.
 - Real Effect/SQLite source traces, two batch-local SQL faults (trigger and native capacity limit), independent retry categories, prepare/report/launch failures, 336 Stop/new-input/epoch timelines, 140 cancellation snapshots and 30 arrival-order snapshots.
-- [Turn handoff](TurnHandoff.tla) checks two transfers, delayed and repeated Stop, interruption during local publication, delivery evidence and final answer selection. Three source schedules stop an execution across the second publication with both queue policies and reopen SQLite.
-- [Turn settlement](TurnSettlement.tla) checks Stop, late records, primary conflicts, claim and idle retirement, failure pointers, Steer and notices with a permanently unavailable projection. The 108 source schedules exercise live completion or recovery with native SQLite, a busy lease, a failed write and a reopen.
+- [Turn handoff](TurnHandoff.tla) checks two transfers, delayed and repeated Stop, interruption during local publication, delivery evidence and final answer selection. Three source schedules stop an execution across the second publication. Two more reopen SQLite without stopping or releasing the execution.
+- [Turn settlement](TurnSettlement.tla) checks Stop, late records, primary conflicts, claim and idle retirement, failure pointers, Steer and notices with a permanently unavailable projection. The 108 source schedules exercise live completion or recovery with native SQLite, a busy lease, a failed write, a reopen and a late reply.
+- [Recovery](TurnRecovery.tla) links post-Stop RPC admission, activation, provider acceptance, adoption, publication, ACP output, process loss and observation. Native cases exercise the sender, startup watcher, v2 adapter, MessageHandler, Roost, SQLite and coordinator across these cuts. See [the assumptions](requirements.md#restart-between-independent-commits).
 - Broken model/source variants that restore scan blocking, drop receipts, bypass start/owner fences, forget negative acknowledgements or strand output waiters.
 
 `expanded.py --source-only` runs the additional source witnesses. `--safety-only` uses exhaustive DFID safety checks and explicitly omits temporal properties. It requires TLC's completion message, not merely reaching its depth budget. Neither option is a replacement for the default full check.
 
-The independent [Lean proof](TurnHandoff.lean) checks ownership, edge uniqueness and stale target isolation for arbitrary finite sequences of fresh pairs. Run it separately with `elan run leanprover/lean4:v4.37.0-rc1 lean .agents/skills/verify-session-execution/TurnHandoff.lean`. The default checker reports only TLC and source evidence.
+The independent [Lean proof](TurnHandoff.lean) checks ownership, edge uniqueness and stale target isolation for arbitrary finite sequences of fresh pairs. It proves traversal reaches the tail of a stable chain and that confirmed output covers the required update IDs under the writer contract. Run it separately with `elan run leanprover/lean4:v4.37.0-rc1 lean .agents/skills/verify-session-execution/TurnHandoff.lean`. The default checker reports only TLC and source evidence.
 
 ## Preserve the boundary
 

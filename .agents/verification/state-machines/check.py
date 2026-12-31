@@ -66,6 +66,7 @@ def checked_coverage(root,filename):
 def main():
  parser=argparse.ArgumentParser(description=__doc__)
  parser.add_argument('--tools',type=Path,default=default_tools())
+ parser.add_argument('--native',action='store_true',help='Require the integrated CLI, browser sender and native Roost witnesses.')
  parser.add_argument('--prepare-tools',action='store_true',help='Install the locked verifier dependencies into the external tools directory.')
  parser.add_argument('--out',type=Path)
  args=parser.parse_args()
@@ -123,7 +124,7 @@ def main():
  require(results['source-current-sqlite-full']['progress']['result']==results['progress']['result'],'Model/native SQLITE_FULL replay disagree.')
  require(results['progress']['result']==results['source-current']['progress']['result'],'Model/source progress results disagree; investigate mapping.')
  status=results['progress']['result']
- expanded_run=subprocess.run([sys.executable,str(HERE/'expanded.py'),'--tools',str(tools),'--out',str(out/'expanded')],text=True)
+ expanded_run=subprocess.run([sys.executable,str(HERE/'expanded.py'),'--tools',str(tools),'--out',str(out/'expanded')]+(['--native'] if args.native else []),text=True)
  require(expanded_run.returncode in (0,1,2),'Expanded verifier crashed.')
  expanded_summary=out/'expanded'/'summary.json'
  require(expanded_summary.exists(),'Expanded verifier did not produce evidence.')
