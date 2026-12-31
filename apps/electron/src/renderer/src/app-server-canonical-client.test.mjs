@@ -430,8 +430,12 @@ function setupBridge() {
   const reply = (id, result) => {
     pair.port2.postMessage({ type: 'rpc-response', id, result })
   }
-  const replyError = (id, code, message) => {
-    pair.port2.postMessage({ type: 'rpc-response', id, error: { code, message } })
+  const replyError = (id, code, message, data) => {
+    pair.port2.postMessage({
+      type: 'rpc-response',
+      id,
+      error: { code, message, ...(data !== undefined ? { data } : {}) }
+    })
   }
   const notify = (method, params, control = false) => {
     pair.port2.postMessage({
@@ -623,6 +627,10 @@ void test('watch lifecycle buffers early notices, applies UTF-8 append/replaceRo
     }
     if (msg.method === METHOD_WATCH_CLOSE) {
       srv.reply(msg.id, {})
+      return
+    }
+    if (msg.method === 'navigation/moveSession' || msg.method === 'navigation/moveSection') {
+      srv.replyError(msg.id, -32601, 'Method not found')
     }
   })
 
@@ -1088,6 +1096,10 @@ void test('createHistoryTransport satisfies CanonicalHistoryTransport end-to-end
     }
     if (msg.method === METHOD_WATCH_CLOSE) {
       srv.reply(msg.id, {})
+      return
+    }
+    if (msg.method === 'navigation/moveSession' || msg.method === 'navigation/moveSection') {
+      srv.replyError(msg.id, -32601, 'Method not found')
     }
   })
 
@@ -1615,6 +1627,10 @@ void test('createNavigationTransport encodes Query::Navigation wire envelopes, u
     }
     if (msg.method === METHOD_WATCH_CLOSE) {
       srv.reply(msg.id, {})
+      return
+    }
+    if (msg.method === 'navigation/moveSession' || msg.method === 'navigation/moveSection') {
+      srv.replyError(msg.id, -32601, 'Method not found')
     }
   })
 
@@ -2233,6 +2249,400 @@ test('Phase 3C canonical commands wire exact shapes, control lane on abandon, er
     () => input.clearDraft({ sessionId: 's-1', draftId: 'd-2' }),
     (err) => err instanceof CanonicalClientError && err.code === 'unauthorized'
   )
+
+  srv.assertNoLegacyWireTraffic()
+  srv.close()
+})
+
+test('Phase 3E navigation/move* and createWorkspaceDataTransport speak canonical queries with exact wire shapes and fail closed', async () => {
+  const srv = setupBridge()
+  const wasm = createHarnessWasm()
+  const received = []
+  let failNextMethodWith = null
+
+  srv.setHandler((msg) => {
+    received.push({ method: msg.method, params: msg.params })
+    if (msg.method === METHOD_WORKSPACE_ATTACH) {
+      srv.reply(msg.id, {
+        scopeId: 33,
+        workspaceId: 'lw_p3e',
+        machineId: 'm-1',
+        userId: 'u-1',
+        capabilities: {
+          history: true,
+          pageReplace: true,
+          viewDelta: 1,
+          turnStop: true,
+          inputSubmit: true,
+          inputReceipt: true
+        }
+      })
+      return
+    }
+    if (failNextMethodWith && msg.method === failNextMethodWith.method) {
+      const err = failNextMethodWith.error
+      failNextMethodWith = null
+      srv.replyError(msg.id, err.code, err.message, err.data)
+      return
+    }
+    if (msg.method === 'navigation/moveSession') {
+      srv.reply(msg.id, { sessionId: msg.params.sessionId, layoutRevision: 7, orderKey: '0F' })
+      return
+    }
+    if (msg.method === 'navigation/moveSection') {
+      srv.reply(msg.id, { sectionId: msg.params.sectionId, layoutRevision: 8, orderKey: '1A' })
+      return
+    }
+    if (msg.method === METHOD_WATCH_CLOSE) {
+      srv.reply(msg.id, { closed: true })
+      return
+    }
+    if (msg.method === METHOD_VIEW_READ) {
+      const q = msg.params.query
+      if (q.kind === 'runtimeState') {
+        srv.reply(msg.id, {
+          scopeId: 33,
+          page: makeWirePage(
+            1,
+            [
+              {
+                id: 'runtime-state',
+                version: 1,
+                body: '',
+                detail: {
+                  kind: 'runtimeState',
+                  state: {
+                    agent: 'running',
+                    access: 'owner',
+                    meta: 'ready',
+                    permissions: 'readWrite',
+                    cloud: 'notApplicable'
+                  }
+                }
+              }
+            ],
+            { consistency: 'live' }
+          )
+        })
+        return
+      }
+      if (q.kind === 'session') {
+        srv.reply(msg.id, {
+          scopeId: 33,
+          page: makeWirePage(
+            2,
+            [
+              {
+                id: q.sessionId,
+                version: 1,
+                body: 'Loaded session title',
+                detail: {
+                  kind: 'session',
+                  machineId: 'm-1',
+                  projectId: 'proj-1',
+                  projectName: 'Demo',
+                  updatedAt: 200,
+                  createdAt: 100,
+                  status: 'idle',
+                  archived: false,
+                  isPinned: true,
+                  unread: false,
+                  readOnly: false
+                }
+              }
+            ],
+            { consistency: 'live' }
+          )
+        })
+        return
+      }
+    }
+    if (msg.method === METHOD_VIEW_WATCH) {
+      const q = msg.params.query
+      if (q.kind === 'workspaceCatalog') {
+        srv.reply(msg.id, {
+          scopeId: 33,
+          page: makeWirePage(
+            3,
+            [
+              {
+                id: 'ps-1',
+                version: 1,
+                body: 'Favorites',
+                detail: {
+                  kind: 'workspaceCatalog',
+                  entry: {
+                    kind: 'pinSection',
+                    id: 'ps-1',
+                    label: 'Favorites',
+                    orderKey: '0A',
+                    collapsedByDefault: false,
+                    revision: 1
+                  }
+                }
+              }
+            ],
+            { consistency: 'live' }
+          )
+        })
+        return
+      }
+      if (q.kind === 'machineFlock') {
+        srv.reply(msg.id, {
+          scopeId: 33,
+          page: makeWirePage(
+            3,
+            [
+              {
+                id: 'cfg-1',
+                version: 1,
+                body: 'Claude',
+                detail: {
+                  kind: 'machineFlock',
+                  entry: {
+                    kind: 'agentConfig',
+                    id: 'cfg-1',
+                    machineId: q.machineId,
+                    name: 'Claude',
+                    agentType: 'claude',
+                    cliType: 'claude',
+                    enabled: true,
+                    hasAuth: true,
+                    updatedAtMs: 123,
+                    revision: 1
+                  }
+                }
+              }
+            ],
+            { consistency: 'live' }
+          )
+        })
+        return
+      }
+      if (q.kind === 'schedules') {
+        srv.reply(msg.id, {
+          scopeId: 33,
+          page: makeWirePage(
+            3,
+            [
+              {
+                id: 'sched-1',
+                version: 1,
+                body: 'Morning report',
+                detail: {
+                  kind: 'schedule',
+                  schedule: {
+                    scheduleId: 'sched-1',
+                    title: 'Morning report',
+                    machineId: 'm-1',
+                    ownerId: 'u-1',
+                    enabled: true,
+                    status: 'scheduled',
+                    triggerKind: 'cron',
+                    contentRevision: 1,
+                    activationId: 'act-1',
+                    definitionFingerprint: 'a'.repeat(64),
+                    updatedAtMs: 500
+                  }
+                }
+              }
+            ],
+            { consistency: 'live' }
+          )
+        })
+        return
+      }
+      if (q.kind === 'bots') {
+        srv.reply(msg.id, {
+          scopeId: 33,
+          page: makeWirePage(
+            3,
+            [
+              {
+                id: 'bot-1',
+                version: 1,
+                body: 'Helper',
+                detail: {
+                  kind: 'bot',
+                  bot: {
+                    id: 'bot-1',
+                    botKind: 'primary',
+                    visibility: 'private',
+                    ownerUserId: 'u-1',
+                    name: 'Helper',
+                    machineId: 'm-1',
+                    isOwner: true,
+                    canDirectChat: true,
+                    canManage: true,
+                    sessionStatus: 'idle',
+                    hasAvatar: false,
+                    hasMemory: false,
+                    hasRunConfig: true,
+                    mcpServerCount: 0,
+                    skillCount: 0,
+                    createdAtMs: 1,
+                    updatedAtMs: 2,
+                    revision: 1
+                  }
+                }
+              }
+            ],
+            { consistency: 'live' }
+          )
+        })
+        return
+      }
+      if (q.kind === 'interactions') {
+        srv.reply(msg.id, {
+          scopeId: 33,
+          page: makeWirePage(
+            3,
+            [
+              {
+                id: 'req-1',
+                version: 1,
+                body: 'Approve',
+                detail: {
+                  kind: 'interaction',
+                  interaction: {
+                    requestId: 'req-1',
+                    bindingToken: 'bt_secret_opaque_1',
+                    title: 'Approve command',
+                    kind: 'execute',
+                    options: [{ optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' }],
+                    requestedAtMs: 1000,
+                    deadlineMs: null,
+                    contextComplete: true
+                  }
+                }
+              }
+            ],
+            { consistency: 'live' }
+          )
+        })
+        return
+      }
+    }
+  })
+
+  const client = createCanonicalWorkspaceClient({
+    bridge: srv.bridge,
+    wasm,
+    workspaceId: 'lw_p3e'
+  })
+  await client.attach()
+
+  const nav = client.createNavigationTransport()
+  await nav.moveSession('s-1', { area: 'pinned', sectionId: 'sec-1' }, 's-0')
+  await nav.moveSession('s-2', { area: 'focus' }, null)
+  await nav.moveSection('sec-1', 'sec-0')
+
+  const moveSessionCalls = received.filter((r) => r.method === 'navigation/moveSession')
+  assert.deepEqual(moveSessionCalls[0].params, {
+    workspaceId: 'lw_p3e',
+    sessionId: 's-1',
+    targetGroup: 'pinned:sec-1',
+    beforeSessionId: 's-0'
+  })
+  assert.deepEqual(moveSessionCalls[1].params, {
+    workspaceId: 'lw_p3e',
+    sessionId: 's-2',
+    targetGroup: 'focus'
+  })
+  assert.deepEqual(received.filter((r) => r.method === 'navigation/moveSection')[0].params, {
+    workspaceId: 'lw_p3e',
+    sectionId: 'sec-1',
+    beforeSectionId: 'sec-0'
+  })
+
+  // Self-target move fails closed locally.
+  await assert.rejects(
+    () => nav.moveSession('s-1', { area: 'focus' }, 's-1'),
+    (err) => err instanceof CanonicalClientError && err.code === 'invalidRequest'
+  )
+  await assert.rejects(
+    () => nav.moveSection('sec-1', 'sec-1'),
+    (err) => err instanceof CanonicalClientError && err.code === 'invalidRequest'
+  )
+
+  // Error normalization maps METHOD_NOT_FOUND and UNAVAILABLE codes accurately.
+  failNextMethodWith = {
+    method: 'navigation/moveSection',
+    error: { code: -32601, message: 'Method not found' }
+  }
+  await assert.rejects(
+    () => nav.moveSection('sec-1', null),
+    (err) => err instanceof CanonicalClientError && err.code === 'unsupported'
+  )
+  failNextMethodWith = {
+    method: 'navigation/moveSection',
+    error: { code: -32005, message: 'Unavailable', data: { code: 'unsupported' } }
+  }
+  await assert.rejects(
+    () => nav.moveSection('sec-1', null),
+    (err) => err instanceof CanonicalClientError && err.code === 'unsupported'
+  )
+  failNextMethodWith = {
+    method: 'navigation/moveSection',
+    error: { code: -32005, message: 'Unavailable', data: { code: 'catchingUp' } }
+  }
+  await assert.rejects(
+    () => nav.moveSection('sec-1', null),
+    (err) => err instanceof CanonicalClientError && err.code === 'catchingUp'
+  )
+
+  const data = client.createWorkspaceDataTransport()
+  const rt = await data.readRuntimeState()
+  assert.equal(rt?.agent, 'running')
+  assert.equal(rt?.access, 'owner')
+  const rtRead = received.find(
+    (r) => r.method === METHOD_VIEW_READ && r.params.query.kind === 'runtimeState'
+  )
+  assert.deepEqual(rtRead.params.window, { at: 'tail', rows: 1, bytes: 65536 })
+
+  const sessMeta = await data.readSessionMeta('s-99')
+  assert.equal(sessMeta?.id, 's-99')
+  assert.equal(sessMeta?.title, 'Loaded session title')
+  assert.equal(sessMeta?.isPinned, true)
+
+  const catalogEvents = []
+  const wCat = await data.watchWorkspaceCatalog((ev) => catalogEvents.push(ev))
+  assert.equal(catalogEvents[0].kind, 'snapshot')
+  assert.equal(catalogEvents[0].items[0].kind, 'pinSection')
+
+  const flockEvents = []
+  const wFlock = await data.watchMachineFlock('m-1', ['agentConfig'], (ev) => flockEvents.push(ev))
+  assert.equal(flockEvents[0].items[0].kind, 'agentConfig')
+  const flockWatchCall = received.find(
+    (r) => r.method === METHOD_VIEW_WATCH && r.params.query.kind === 'machineFlock'
+  )
+  assert.deepEqual(flockWatchCall.params.query.families, ['agentConfig'])
+
+  const schedEvents = []
+  const wSched = await data.watchSchedules((ev) => schedEvents.push(ev))
+  assert.equal(schedEvents[0].items[0].scheduleId, 'sched-1')
+
+  const botEvents = []
+  const wBot = await data.watchBots((ev) => botEvents.push(ev))
+  assert.equal(botEvents[0].items[0].id, 'bot-1')
+
+  const intEvents = []
+  const wInt = await data.watchInteractions('s-1', (ev) => intEvents.push(ev))
+  assert.equal(intEvents[0].items[0].bindingToken, 'bt_secret_opaque_1')
+
+  // Invalidation closes active data watches and poisons subsequent calls.
+  srv.notify(METHOD_SCOPE_INVALIDATED, { scopeId: 33 }, true)
+  assert.equal(catalogEvents.at(-1).kind, 'invalidated')
+  assert.equal(intEvents.at(-1).kind, 'invalidated')
+  await assert.rejects(
+    () => data.readRuntimeState(),
+    (err) => err instanceof CanonicalClientError && err.code === 'unauthorized'
+  )
+  await wCat.close()
+  await wFlock.close()
+  await wSched.close()
+  await wBot.close()
+  await wInt.close()
 
   srv.assertNoLegacyWireTraffic()
   srv.close()

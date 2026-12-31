@@ -22,6 +22,11 @@ import {
   type WorkspaceProject,
 } from '@lody/shared';
 import type { WorkspaceRuntime } from '@/atoms/runtime';
+import {
+  getCanonicalWorkspaceTransportProvider,
+  isCanonicalUnsupportedError,
+  type CanonicalWorkspaceCatalogRow,
+} from '../providers/canonical-app-server-registry';
 
 /**
  * The workspace document's catalogs, as one snapshot.
@@ -191,7 +196,152 @@ function publish(room: SharedCatalogRoom, rows: WorkspaceFlockRowMap, synced: bo
   });
 }
 
-function startRoom(runtime: WorkspaceRuntime, room: SharedCatalogRoom): void {
+function projectCanonicalCatalogRows(
+  entries: Iterable<CanonicalWorkspaceCatalogRow>
+): Omit<WorkspaceCatalogSnapshot, 'loaded' | 'failed' | 'synced'> {
+  const servers: WorkspaceMcpServerMeta[] = [];
+  const roles: AgentRole[] = [];
+  const bots: WorkspaceBot[] = [];
+  const projects: WorkspaceProject[] = [];
+  const pinSections: PinSection[] = [];
+  const memberGitIdentities: Record<string, MemberGitIdentityPreference> = {};
+
+  for (const entry of entries) {
+    switch (entry.kind) {
+      case 'pinSection':
+        pinSections.push({
+          id: entry.id,
+          name: entry.label,
+          orderKey: entry.orderKey ?? '',
+        });
+        break;
+      case 'mcpServer':
+        servers.push({
+          id: entry.id,
+          name: entry.name,
+          ...(entry.description !== undefined ? { description: entry.description } : {}),
+          createdAt: 0,
+          updatedAt: 0,
+        } as unknown as WorkspaceMcpServerMeta);
+        break;
+      case 'agentRole':
+        roles.push({
+          v: 1,
+          id: entry.id,
+          ownerUserId: '',
+          visibility: entry.visibility === 'workspace' ? 'workspace' : 'private',
+          name: entry.name,
+          ...(entry.description !== undefined ? { description: entry.description } : {}),
+          ...(entry.emoji !== undefined ? { emoji: entry.emoji } : {}),
+          mentionSlug: entry.name.toLowerCase(),
+          revision: 1,
+          createdAt: 0,
+          updatedAt: 0,
+        } as unknown as AgentRole);
+        break;
+      case 'bot':
+        bots.push({
+          id: entry.id,
+          kind: entry.botKind,
+          visibility: entry.visibility,
+          ownerUserId: entry.ownerUserId,
+          name: entry.name,
+          ...(entry.description !== undefined ? { description: entry.description } : {}),
+          machineId: entry.machineId,
+          isArchived: entry.isArchived,
+          updatedAtMs: entry.updatedAtMs,
+          revision: entry.revision,
+        } as unknown as WorkspaceBot);
+        break;
+      case 'projectGroup':
+        projects.push({
+          v: 1,
+          id: entry.id,
+          name: entry.name,
+          ownerUserId: '',
+          createdAtMs: 0,
+          revision: entry.revision,
+          members: (entry.memberProjectIds ?? []).map((localProjectId) => ({
+            kind: 'local',
+            localProjectId,
+          })),
+        } as unknown as WorkspaceProject);
+        break;
+      case 'gitCommitIdentity':
+        memberGitIdentities[entry.id] = {
+          mode: 'custom',
+          overrideMyMachine: false,
+          customName: entry.name,
+          customEmail: entry.email,
+          updatedAt: entry.revision,
+        };
+        break;
+    }
+  }
+
+  return {
+    servers,
+    roles,
+    bots,
+    memoryRepos: [],
+    projects,
+    pinSections,
+    projectMcpDefaults: {},
+    memberGitIdentities,
+  };
+}
+
+function publishCanonical(
+  room: SharedCatalogRoom,
+  entries: Iterable<CanonicalWorkspaceCatalogRow>,
+  synced: boolean
+): void {
+  const previous = room.snapshot;
+  const projected = projectCanonicalCatalogRows(entries);
+  const servers = reuseUnchanged(previous.servers, projected.servers);
+  const roles = reuseUnchanged(previous.roles, projected.roles);
+  const bots = reuseUnchanged(previous.bots, projected.bots);
+  const memoryRepos = reuseUnchanged(previous.memoryRepos, projected.memoryRepos);
+  const projects = reuseUnchanged(previous.projects, projected.projects);
+  const pinSections = reuseUnchanged(previous.pinSections, projected.pinSections);
+  const projectMcpDefaults = reuseUnchangedRecord(
+    previous.projectMcpDefaults,
+    projected.projectMcpDefaults as Record<string, ProjectMcpDefault>
+  );
+  const memberGitIdentities = reuseUnchangedRecord(
+    previous.memberGitIdentities,
+    projected.memberGitIdentities as Record<string, MemberGitIdentityPreference>
+  );
+  if (
+    servers === previous.servers &&
+    roles === previous.roles &&
+    bots === previous.bots &&
+    memoryRepos === previous.memoryRepos &&
+    projects === previous.projects &&
+    pinSections === previous.pinSections &&
+    projectMcpDefaults === previous.projectMcpDefaults &&
+    memberGitIdentities === previous.memberGitIdentities &&
+    previous.loaded &&
+    previous.synced === synced
+  ) {
+    return;
+  }
+  emit(room, {
+    servers,
+    roles,
+    bots,
+    memoryRepos,
+    projects,
+    pinSections,
+    projectMcpDefaults,
+    memberGitIdentities,
+    loaded: true,
+    failed: false,
+    synced,
+  });
+}
+
+function startFlockRoom(runtime: WorkspaceRuntime, room: SharedCatalogRoom): void {
   if (room.cancelled || room.inFlight) return;
   clearTimeout(room.retryTimer);
   room.inFlight = true;
@@ -229,11 +379,100 @@ function startRoom(runtime: WorkspaceRuntime, room: SharedCatalogRoom): void {
       // read snapshot stays usable while the remote room is unavailable.
       if (!room.snapshot.loaded) {
         emit(room, { ...room.snapshot, failed: true });
+        room.retryTimer = setTimeout(() => startFlockRoom(runtime, room), room.retryDelay);
+        room.retryDelay = Math.min(room.retryDelay * 2, 30_000);
+      }
+    } finally {
+      room.inFlight = false;
+    }
+  })();
+}
+
+function startRoom(runtime: WorkspaceRuntime, room: SharedCatalogRoom): void {
+  if (room.cancelled || room.inFlight) return;
+  const dataTransport = getCanonicalWorkspaceTransportProvider()?.createWorkspaceDataTransport?.(
+    runtime.workspaceId
+  );
+  if (!dataTransport) {
+    startFlockRoom(runtime, room);
+    return;
+  }
+
+  clearTimeout(room.retryTimer);
+  room.inFlight = true;
+  let fallbackToFlock = false;
+  void (async () => {
+    try {
+      const entriesByKey = new Map<string, CanonicalWorkspaceCatalogRow>();
+      const keysById = new Map<string, Set<string>>();
+      const rowKey = (entry: CanonicalWorkspaceCatalogRow) => `${entry.kind}:${entry.id}`;
+      const putEntry = (entry: CanonicalWorkspaceCatalogRow) => {
+        const key = rowKey(entry);
+        entriesByKey.set(key, entry);
+        let keys = keysById.get(entry.id);
+        if (!keys) {
+          keys = new Set();
+          keysById.set(entry.id, keys);
+        }
+        keys.add(key);
+      };
+      const removeById = (id: string) => {
+        const keys = keysById.get(id);
+        if (!keys) return;
+        keysById.delete(id);
+        for (const key of keys) entriesByKey.delete(key);
+      };
+
+      const handle = await dataTransport.watchWorkspaceCatalog((event) => {
+        if (room.cancelled) return;
+        switch (event.kind) {
+          case 'snapshot':
+          case 'replace':
+            entriesByKey.clear();
+            keysById.clear();
+            for (const item of event.items) putEntry(item);
+            publishCanonical(room, entriesByKey.values(), event.consistency === 'live');
+            break;
+          case 'upsert':
+            for (const item of event.items) putEntry(item);
+            publishCanonical(room, entriesByKey.values(), room.snapshot.synced);
+            break;
+          case 'remove':
+            for (const id of event.ids) removeById(id);
+            publishCanonical(room, entriesByKey.values(), room.snapshot.synced);
+            break;
+          case 'closed':
+          case 'invalidated':
+            if (!room.snapshot.loaded) {
+              emit(room, { ...room.snapshot, failed: true });
+            }
+            break;
+        }
+      });
+      if (room.cancelled) {
+        void handle.close();
+        return;
+      }
+      room.teardown.add(() => {
+        void handle.close();
+      });
+    } catch (error) {
+      if (room.cancelled) return;
+      if (isCanonicalUnsupportedError(error)) {
+        fallbackToFlock = true;
+        return;
+      }
+      console.error('Failed to sync canonical workspace catalog', error);
+      if (!room.snapshot.loaded) {
+        emit(room, { ...room.snapshot, failed: true });
         room.retryTimer = setTimeout(() => startRoom(runtime, room), room.retryDelay);
         room.retryDelay = Math.min(room.retryDelay * 2, 30_000);
       }
     } finally {
       room.inFlight = false;
+      if (fallbackToFlock && !room.cancelled) {
+        startFlockRoom(runtime, room);
+      }
     }
   })();
 }

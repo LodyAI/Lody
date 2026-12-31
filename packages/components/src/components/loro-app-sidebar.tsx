@@ -4002,21 +4002,35 @@ export function LoroAppSidebar({
     [runStatusViewCommand, t]
   );
   const pinSectionActions = useMemo<SidebarPinSectionActions | undefined>(() => {
-    if (!runtime || !statusViewWritable) return undefined;
+    if (!runtime || (!statusViewWritable && !navTransport)) return undefined;
     return {
       onDropItem: (itemId, sectionId, toIndex) => {
+        const beforeId = pinnedDropBeforeId(statusLayoutRef.current, sectionId, itemId, toIndex);
+        if (navTransport) {
+          void navigationViewRef.current
+            .moveSession(itemId, { area: 'pinned', sectionId }, beforeId)
+            .catch(reportStatusViewError);
+          return;
+        }
         void runSidebarStatusViewCommand({
           type: 'move',
           sessionId: itemId,
           to: { area: 'pinned', sectionId },
-          beforeId: pinnedDropBeforeId(statusLayoutRef.current, sectionId, itemId, toIndex),
+          beforeId,
         }).catch(reportStatusViewError);
       },
       onMoveSection: (sectionId, toIndex) => {
+        const beforeId = sectionDropBeforeId(statusLayoutRef.current, sectionId, toIndex);
+        if (navTransport) {
+          void navigationViewRef.current
+            .moveSection(sectionId, beforeId)
+            .catch(reportStatusViewError);
+          return;
+        }
         void runSidebarStatusViewCommand({
           type: 'moveSection',
           sectionId,
-          beforeId: sectionDropBeforeId(statusLayoutRef.current, sectionId, toIndex),
+          beforeId,
         }).catch(reportStatusViewError);
       },
       onCreateSection: async (name, moveItemId) => {
@@ -4068,6 +4082,8 @@ export function LoroAppSidebar({
       },
     };
   }, [
+    navTransport,
+    navigationViewRef,
     reportStatusViewError,
     router,
     workspaceSlug,

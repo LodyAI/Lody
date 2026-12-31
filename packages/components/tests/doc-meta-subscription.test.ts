@@ -26,6 +26,7 @@ import {
   pendingSendSessionMetasAtom,
   docMetaCacheScopeAtom,
   docMetaSubscriptionAtom,
+  ensureSessionMetaLoaded,
   readReadyDocMetaCache,
   waitForDocMetaCache,
   machineMetaCacheAtom,
@@ -36,6 +37,7 @@ import {
   triggerDocMetaRescanAtom,
   withBatchedLocalDocMetaEvents,
 } from '../src/atoms/doc-meta';
+import { setCanonicalWorkspaceTransportProvider } from '../src/providers/canonical-app-server-registry';
 import { createWorkspaceIncompleteRecoveryStore } from '../src/providers/workspace-repo-storage';
 import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
 import {
@@ -1164,6 +1166,111 @@ describe('session metadata identity projection', () => {
       unmount();
       await remote.destroy();
       await repo.destroy();
+    }
+  });
+
+  it('skips bulk session scan in lean canonical mode and hydrates a single session on demand', async () => {
+    const machineId = 'm-lean-1' as MachineId;
+    const agentConfigId = 'a-lean-1' as AgentConfigId;
+    const sessionId = 's-lean-1' as SessionId;
+    const machineDocId = getMachineRoomId(machineId);
+    const agentDocId = getAgentConfigRoomId(agentConfigId);
+    const sessionDocId = getSessionRoomId(sessionId);
+
+    const listDocCalls: Array<{ prefix?: string } | undefined> = [];
+    const repoDouble = {
+      listDoc: async (opts?: { prefix?: string }) => {
+        listDocCalls.push(opts);
+        if (opts?.prefix === 'machine-') {
+          return [{ docId: machineDocId, meta: { id: machineId, name: 'Local Mac' } }];
+        }
+        if (opts?.prefix === 'agent-') {
+          return [{ docId: agentDocId, meta: { id: agentConfigId, name: 'Claude' } }];
+        }
+        return [
+          { docId: machineDocId, meta: { id: machineId, name: 'Local Mac' } },
+          { docId: agentDocId, meta: { id: agentConfigId, name: 'Claude' } },
+          { docId: sessionDocId, meta: { id: sessionId, title: 'Should not bulk load' } },
+        ];
+      },
+      getDocMeta: async () => undefined,
+      watch: () => ({ unsubscribe: () => {} }),
+    } as unknown as LoroRepo;
+
+    const readSessionMeta = vi.fn(async (id: string) => ({
+      id,
+      title: 'On-demand session',
+      machineId,
+      updatedAt: 2_000,
+      createdAt: 1_000,
+      status: 'idle',
+      archived: false,
+      isPinned: false,
+      unread: false,
+      readOnly: false,
+    }));
+
+    setCanonicalWorkspaceTransportProvider({
+      createHistoryTransport: () => null,
+      createNavigationTransport: () => ({
+        watchGroups: async () => ({ close: () => {} }),
+        watchRoots: async () => ({ close: () => {} }),
+        watchChildren: async () => ({ close: () => {} }),
+        readMoreGroups: async () => ({
+          layoutRevision: 0,
+          items: [],
+          after: null,
+          hasAfter: false,
+          consistency: 'live',
+        }),
+        readMoreRoots: async () => ({
+          layoutRevision: 0,
+          items: [],
+          after: null,
+          hasAfter: false,
+          consistency: 'live',
+        }),
+        readMoreChildren: async () => ({
+          layoutRevision: 0,
+          items: [],
+          after: null,
+          hasAfter: false,
+          consistency: 'live',
+        }),
+        locate: async () => null,
+        moveSession: async () => {},
+        moveSection: async () => {},
+      }),
+      createWorkspaceDataTransport: () => ({
+        readRuntimeState: async () => null,
+        watchWorkspaceCatalog: async () => ({ close: () => {} }),
+        watchMachineFlock: async () => ({ close: () => {} }),
+        watchSchedules: async () => ({ close: () => {} }),
+        watchBots: async () => ({ close: () => {} }),
+        watchInteractions: async () => ({ close: () => {} }),
+        readSessionMeta,
+      }),
+    });
+
+    const store = createStore();
+    const runtime = createRuntime(repoDouble);
+    const unmount = store.sub(docMetaSubscriptionAtom, () => {});
+    try {
+      store.set(runtimeAtom, runtime);
+      await vi.waitFor(() => {
+        expect(store.get(docMetaCacheReadyAtom)).toBe(true);
+      });
+      expect(listDocCalls.map((c) => c?.prefix)).toEqual(['machine-', 'agent-']);
+      expect(store.get(machineMetaCacheAtom)[machineDocId]?.name).toBe('Local Mac');
+      expect(store.get(sessionMetaCacheAtom)).toEqual({});
+
+      const hydrated = await ensureSessionMetaLoaded(store, runtime, sessionId);
+      expect(readSessionMeta).toHaveBeenCalledWith(sessionId, undefined);
+      expect(hydrated?.title).toBe('On-demand session');
+      expect(store.get(sessionMetaCacheAtom)[sessionDocId]?.title).toBe('On-demand session');
+    } finally {
+      unmount();
+      setCanonicalWorkspaceTransportProvider(null);
     }
   });
 });

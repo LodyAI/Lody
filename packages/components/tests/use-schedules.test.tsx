@@ -7,6 +7,7 @@ import type { WorkspaceRuntime } from '../src/atoms/runtime';
 import { activeWorkspaceRuntimeAtom } from '../src/atoms/runtime';
 import { scheduleRegistryAtom } from '../src/atoms/schedules';
 import { useScheduleRegistrySync, useSchedules } from '../src/hooks/use-schedules';
+import { setCanonicalWorkspaceTransportProvider } from '../src/providers/canonical-app-server-registry';
 
 const scope = vi.hoisted(() => ({ workspaceId: 'workspace-a', enabled: true }));
 vi.mock('../src/atoms/runtime', async () => {
@@ -388,4 +389,105 @@ describe('Schedule Registry recovery', () => {
       expect(next.rooms.size).toBe(0);
     }
   );
+
+  it('uses canonical watchSchedules without opening Flock doc', async () => {
+    const close = vi.fn();
+    setCanonicalWorkspaceTransportProvider({
+      createHistoryTransport: () => null,
+      createWorkspaceDataTransport: () => ({
+        readRuntimeState: async () => null,
+        watchWorkspaceCatalog: async () => ({ close: vi.fn() }),
+        watchMachineFlock: async () => ({ close: vi.fn() }),
+        watchSchedules: async (onEvent) => {
+          onEvent({
+            kind: 'snapshot',
+            revision: 1,
+            consistency: 'live',
+            items: [
+              {
+                scheduleId: 'sched-canon-1',
+                title: 'Canonical schedule',
+                machineId: 'machine-1',
+                ownerId: 'u-1',
+                enabled: true,
+                status: 'scheduled',
+                triggerKind: 'cron',
+                nextRunAtMs: 12345,
+                contentRevision: 1,
+                activationId: 'act-1',
+                definitionFingerprint: '0'.repeat(64),
+                updatedAtMs: 999,
+              },
+            ],
+          });
+          return { close };
+        },
+        watchBots: async () => ({ close: vi.fn() }),
+        watchInteractions: async () => ({ close: vi.fn() }),
+        readSessionMeta: async () => null,
+      }),
+    });
+    try {
+      const h = harness('workspace-a');
+      await mount(h);
+      expect(h.opens).toBe(0);
+      expect(snapshot().ready).toBe(true);
+      expect(snapshot().rows).toHaveLength(1);
+      expect(snapshot().rows[0]!.scheduleId).toBe('sched-canon-1');
+      expect(snapshot().runtimes).toHaveLength(1);
+      act(() => root.unmount());
+      expect(close).toHaveBeenCalledTimes(1);
+    } finally {
+      setCanonicalWorkspaceTransportProvider(null);
+    }
+  });
+
+  it('does not fall back to openFlockDoc on non-unsupported canonical errors', async () => {
+    setCanonicalWorkspaceTransportProvider({
+      createHistoryTransport: () => null,
+      createWorkspaceDataTransport: () => ({
+        readRuntimeState: async () => null,
+        watchWorkspaceCatalog: async () => ({ close: vi.fn() }),
+        watchMachineFlock: async () => ({ close: vi.fn() }),
+        watchSchedules: async () => {
+          throw Object.assign(new Error('unauthorized'), { code: 'unauthorized' });
+        },
+        watchBots: async () => ({ close: vi.fn() }),
+        watchInteractions: async () => ({ close: vi.fn() }),
+        readSessionMeta: async () => null,
+      }),
+    });
+    try {
+      const hFail = harness('workspace-a');
+      await mount(hFail);
+      expect(hFail.opens).toBe(0);
+      expect(snapshot().error).toBe('REGISTRY_UNAVAILABLE');
+    } finally {
+      setCanonicalWorkspaceTransportProvider(null);
+    }
+  });
+
+  it('falls back to openFlockDoc when canonical watchSchedules reports unsupported', async () => {
+    setCanonicalWorkspaceTransportProvider({
+      createHistoryTransport: () => null,
+      createWorkspaceDataTransport: () => ({
+        readRuntimeState: async () => null,
+        watchWorkspaceCatalog: async () => ({ close: vi.fn() }),
+        watchMachineFlock: async () => ({ close: vi.fn() }),
+        watchSchedules: async () => {
+          throw Object.assign(new Error('unsupported'), { code: -32601 });
+        },
+        watchBots: async () => ({ close: vi.fn() }),
+        watchInteractions: async () => ({ close: vi.fn() }),
+        readSessionMeta: async () => null,
+      }),
+    });
+    try {
+      const hFallback = harness('workspace-a');
+      await mount(hFallback);
+      expect(hFallback.opens).toBe(1);
+    } finally {
+      setCanonicalWorkspaceTransportProvider(null);
+    }
+  });
 });

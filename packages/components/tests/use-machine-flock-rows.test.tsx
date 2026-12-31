@@ -37,6 +37,7 @@ import {
 import { useSessionForkCapabilities } from '../src/hooks/use-session-fork-capabilities';
 import { useSessionAcpSelectorContext } from '../src/hooks/use-session-acp-selector-context';
 import { useResolvedMachineMeta } from '../src/hooks/use-resolved-machine-meta';
+import { setCanonicalWorkspaceTransportProvider } from '../src/providers/canonical-app-server-registry';
 
 const postHogEvents = vi.hoisted(() => [] as { name: string; properties: unknown }[]);
 vi.mock('../src/lib/deferred-posthog', () => ({
@@ -1671,5 +1672,119 @@ describe('Machine Flock Phase 0 optimizations', () => {
     catchupDeferred.resolve();
     await flushMicrotasks();
     expect(readinessUpdates.at(-1)).toBe(true);
+  });
+
+  it('uses canonical watchMachineFlock without openFlockDoc and falls back only on unsupported', async () => {
+    const workspaceId = 'ws-canonical-mf' as WorkspaceId;
+    const machineId = 'machine-canon-1' as MachineId;
+    const openFlockDoc = vi.fn(async () => {
+      throw new Error('should not open flock');
+    });
+    const close = vi.fn();
+    let capturedFamilies: readonly string[] | undefined;
+
+    setCanonicalWorkspaceTransportProvider({
+      createHistoryTransport: () => null,
+      createWorkspaceDataTransport: () => ({
+        readRuntimeState: async () => null,
+        watchWorkspaceCatalog: async () => ({ close: vi.fn() }),
+        watchMachineFlock: async (_mid, families, onEvent) => {
+          capturedFamilies = families;
+          onEvent({
+            kind: 'snapshot',
+            revision: 1,
+            consistency: 'live',
+            items: [
+              {
+                kind: 'agentConfig',
+                id: 'cfg-canon-1',
+                machineId,
+                name: 'Claude Canon',
+                agentType: 'claude',
+                cliType: 'claude',
+                enabled: true,
+                hasAuth: true,
+                updatedAtMs: 100,
+                revision: 1,
+              },
+            ],
+          });
+          return { close };
+        },
+        watchSchedules: async () => ({ close: vi.fn() }),
+        watchBots: async () => ({ close: vi.fn() }),
+        watchInteractions: async () => ({ close: vi.fn() }),
+        readSessionMeta: async () => null,
+      }),
+    });
+
+    try {
+      const store = createStore();
+      store.set(runtimeAtom, {
+        workspaceId,
+        workspaceSlug: 'canonical-mf',
+        repo: { openFlockDoc },
+      } as unknown as WorkspaceRuntime);
+
+      const snapshots: MachineFlockRowMap[] = [];
+      const remoteFlags: boolean[] = [];
+      const Probe = () => {
+        const state = useMachineFlockRowsByMachineIdsState([machineId], {
+          families: ['agentConfig'],
+        });
+        useEffect(() => {
+          snapshots.push(state.rowsByMachineId.get(machineId) ?? {});
+          remoteFlags.push(state.remoteSyncedMachineIds.has(machineId));
+        });
+        return null;
+      };
+      render(createElement(Provider, { store }, createElement(Probe)));
+      await flushMicrotasks();
+
+      expect(openFlockDoc).not.toHaveBeenCalled();
+      expect(capturedFamilies).toEqual(['agentConfig']);
+      const rowKey = serializeMachineFlockKey(
+        machineFlockKeys.agentConfig('cfg-canon-1' as AgentConfigId)
+      );
+      expect((snapshots.at(-1)?.[rowKey]?.value as { name?: string } | undefined)?.name).toBe(
+        'Claude Canon'
+      );
+      expect(remoteFlags.at(-1)).toBe(true);
+      unmountCurrentRoot();
+      expect(close).toHaveBeenCalledTimes(1);
+
+      // Auth failure must NOT fall back to openFlockDoc.
+      setCanonicalWorkspaceTransportProvider({
+        createHistoryTransport: () => null,
+        createWorkspaceDataTransport: () => ({
+          readRuntimeState: async () => null,
+          watchWorkspaceCatalog: async () => ({ close: vi.fn() }),
+          watchMachineFlock: async () => {
+            throw Object.assign(new Error('unauthorized'), { code: 'unauthorized' });
+          },
+          watchSchedules: async () => ({ close: vi.fn() }),
+          watchBots: async () => ({ close: vi.fn() }),
+          watchInteractions: async () => ({ close: vi.fn() }),
+          readSessionMeta: async () => null,
+        }),
+      });
+      const failedFlags: boolean[] = [];
+      const FailProbe = () => {
+        const state = useMachineFlockRowsByMachineIdsState([machineId], {
+          families: ['agentConfig'],
+        });
+        useEffect(() => {
+          failedFlags.push(state.localFailedMachineIds.has(machineId));
+        });
+        return null;
+      };
+      render(createElement(Provider, { store }, createElement(FailProbe)));
+      await flushMicrotasks();
+      expect(openFlockDoc).not.toHaveBeenCalled();
+      expect(failedFlags.at(-1)).toBe(true);
+      unmountCurrentRoot();
+    } finally {
+      setCanonicalWorkspaceTransportProvider(null);
+    }
   });
 });

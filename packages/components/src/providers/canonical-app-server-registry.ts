@@ -304,6 +304,319 @@ export interface CanonicalWorkspaceInputTransport {
 }
 
 /**
+ * Secret-free live runtime status matching `lody-app-protocol::RuntimeStateRow`.
+ */
+export interface CanonicalRuntimeStateRow {
+  readonly agent: 'starting' | 'running' | 'draining' | 'stopped';
+  readonly access: 'owner' | 'unconfirmed';
+  readonly meta: 'ready' | 'unavailable' | 'unknown';
+  readonly permissions: 'readWrite' | 'readOnly' | 'unknown';
+  readonly cloud: 'notApplicable' | 'offline' | 'connecting' | 'connected' | 'unauthorized';
+}
+
+export interface CanonicalInteractionOptionRow {
+  readonly optionId: string;
+  readonly name: string;
+  readonly kind: string;
+}
+
+/**
+ * Secret-free pending interaction matching `lody-app-protocol::InteractionRow`.
+ */
+export interface CanonicalInteractionRow {
+  readonly requestId: string;
+  readonly bindingToken: string;
+  readonly title?: string;
+  readonly kind?: string;
+  readonly options: readonly CanonicalInteractionOptionRow[];
+  readonly requestedAtMs: number;
+  readonly deadlineMs: number | null;
+  readonly contextComplete: boolean;
+}
+
+export type CanonicalBotKind = 'primary' | 'specialist';
+export type CanonicalBotVisibility = 'private' | 'workspace';
+export type CanonicalBotSessionStatus =
+  | 'idle'
+  | 'running'
+  | 'waitingPermission'
+  | 'error'
+  | 'unavailable';
+
+export interface CanonicalBotWorkItemSummary {
+  readonly id: string;
+  readonly status: string;
+  readonly updatedAtMs: number;
+  readonly title?: string;
+}
+
+/**
+ * Secret-free tagged union matching `lody-app-protocol::WorkspaceCatalogRow`.
+ */
+export type CanonicalWorkspaceCatalogRow =
+  | {
+      readonly kind: 'pinSection';
+      readonly id: string;
+      readonly label: string;
+      readonly orderKey?: string;
+      readonly collapsedByDefault: boolean;
+      readonly revision: number;
+    }
+  | {
+      readonly kind: 'mcpServer';
+      readonly id: string;
+      readonly name: string;
+      readonly description?: string;
+      readonly enabledByDefault: boolean;
+      readonly revisionHash: string;
+      readonly canEdit: boolean;
+      readonly canDelete: boolean;
+    }
+  | {
+      readonly kind: 'agentRole';
+      readonly id: string;
+      readonly name: string;
+      readonly description?: string;
+      readonly visibility: string;
+      readonly emoji?: string;
+      readonly targetCount: number;
+      readonly revisionHash: string;
+      readonly canEdit: boolean;
+      readonly canDelete: boolean;
+    }
+  | {
+      readonly kind: 'bot';
+      readonly id: string;
+      readonly name: string;
+      readonly description?: string;
+      readonly botKind: CanonicalBotKind;
+      readonly visibility: CanonicalBotVisibility;
+      readonly ownerUserId: string;
+      readonly machineId: string;
+      readonly isArchived: boolean;
+      readonly updatedAtMs: number;
+      readonly revision: number;
+    }
+  | {
+      readonly kind: 'projectGroup';
+      readonly id: string;
+      readonly name: string;
+      readonly memberProjectIds?: readonly string[];
+      readonly orderKey?: string;
+      readonly revision: number;
+    }
+  | {
+      readonly kind: 'gitCommitIdentity';
+      readonly id: string;
+      readonly label: string;
+      readonly name: string;
+      readonly email: string;
+      readonly isDefault: boolean;
+      readonly revision: number;
+    };
+
+/**
+ * Secret-free tagged union matching `lody-app-protocol::MachineFlockRow`.
+ */
+export type CanonicalMachineFlockRow =
+  | {
+      readonly kind: 'agentConfig';
+      readonly id: string;
+      readonly machineId: string;
+      readonly name: string;
+      readonly agentType: string;
+      readonly cliType: string;
+      readonly modelId?: string;
+      readonly modeId?: string;
+      readonly enabled: boolean;
+      readonly hasAuth: boolean;
+      readonly capabilityFlags?: readonly string[];
+      readonly updatedAtMs: number;
+      readonly revision: number;
+    }
+  | {
+      readonly kind: 'localProject';
+      readonly id: string;
+      readonly machineId: string;
+      readonly name: string;
+      readonly repoFullName?: string;
+      readonly repoProvider?: string;
+      readonly enabled: boolean;
+      readonly archived: boolean;
+      readonly hasGit: boolean;
+      readonly updatedAtMs: number;
+      readonly revision: number;
+    }
+  | {
+      readonly kind: 'dotlodyPath';
+      readonly id: string;
+      readonly machineId: string;
+      readonly label: string;
+      readonly relativePath: string;
+      readonly pathKind: string;
+      readonly exists: boolean;
+      readonly revision: number;
+    }
+  | {
+      readonly kind: 'capability';
+      readonly id: string;
+      readonly machineId: string;
+      readonly name: string;
+      readonly enabled: boolean;
+      readonly version?: string;
+      readonly status: string;
+      readonly revision: number;
+    };
+
+/**
+ * Secret-free schedule registry row matching `lody-app-protocol::ScheduleRow`.
+ */
+export interface CanonicalScheduleRow {
+  readonly scheduleId: string;
+  readonly title: string;
+  readonly machineId: string;
+  readonly ownerId: string;
+  readonly enabled: boolean;
+  readonly status: string;
+  readonly triggerKind: string;
+  readonly timeZone?: string;
+  readonly nextRunAtMs?: number;
+  readonly lastRunAtMs?: number;
+  readonly lastRunStatus?: string;
+  readonly destinationSessionId?: string;
+  readonly contentRevision: number;
+  readonly activationId: string;
+  readonly definitionFingerprint: string;
+  readonly updatedAtMs: number;
+}
+
+/**
+ * Secret-free bot catalog row matching `lody-app-protocol::BotRow`.
+ */
+export interface CanonicalBotRow {
+  readonly id: string;
+  readonly botKind: CanonicalBotKind;
+  readonly visibility: CanonicalBotVisibility;
+  readonly ownerUserId: string;
+  readonly name: string;
+  readonly description?: string;
+  readonly machineId: string;
+  readonly isOwner: boolean;
+  readonly canDirectChat: boolean;
+  readonly canManage: boolean;
+  readonly sessionStatus: CanonicalBotSessionStatus;
+  readonly activeSessionId?: string;
+  readonly hasAvatar: boolean;
+  readonly hasMemory: boolean;
+  readonly hasRunConfig: boolean;
+  readonly mcpServerCount: number;
+  readonly skillCount: number;
+  readonly workItems?: readonly CanonicalBotWorkItemSummary[];
+  readonly createdAtMs: number;
+  readonly updatedAtMs: number;
+  readonly revision: number;
+}
+
+/**
+ * Secret-free single session header returned by `Query::Session`.
+ */
+export interface CanonicalSessionMetaRow {
+  readonly id: string;
+  readonly title: string;
+  readonly machineId: string;
+  readonly projectId?: string;
+  readonly projectName?: string;
+  readonly updatedAt: number;
+  readonly createdAt: number;
+  readonly status: string;
+  readonly archived: boolean;
+  readonly activeTurnId?: string;
+  readonly isPinned: boolean;
+  readonly unread: boolean;
+  readonly failedUserMsgId?: string;
+  readonly readOnly: boolean;
+}
+
+export interface CanonicalDataWatchHandle {
+  close(): void | Promise<void>;
+}
+
+export type CanonicalViewWatchEvent<T> =
+  | {
+      readonly kind: 'snapshot';
+      readonly items: readonly T[];
+      readonly revision: number;
+      readonly consistency: 'snapshot' | 'live';
+    }
+  | {
+      readonly kind: 'replace';
+      readonly items: readonly T[];
+      readonly revision: number;
+      readonly consistency: 'snapshot' | 'live';
+    }
+  | {
+      readonly kind: 'upsert';
+      readonly items: readonly T[];
+      readonly revision: number;
+    }
+  | {
+      readonly kind: 'remove';
+      readonly ids: readonly string[];
+      readonly revision: number;
+    }
+  | { readonly kind: 'closed'; readonly reason?: string }
+  | { readonly kind: 'invalidated'; readonly scopeId?: number; readonly reason?: string };
+
+/**
+ * Platform-neutral canonical workspace data transport backed by
+ * `Query::{RuntimeState, WorkspaceCatalog, MachineFlock, Schedules, Bots, Interactions, Session}`.
+ */
+export interface CanonicalWorkspaceDataTransport {
+  readRuntimeState(signal?: AbortSignal): Promise<CanonicalRuntimeStateRow | null>;
+  watchWorkspaceCatalog(
+    onEvent: (event: CanonicalViewWatchEvent<CanonicalWorkspaceCatalogRow>) => void
+  ): Promise<CanonicalDataWatchHandle>;
+  watchMachineFlock(
+    machineId: string,
+    families: readonly string[] | undefined,
+    onEvent: (event: CanonicalViewWatchEvent<CanonicalMachineFlockRow>) => void
+  ): Promise<CanonicalDataWatchHandle>;
+  watchSchedules(
+    onEvent: (event: CanonicalViewWatchEvent<CanonicalScheduleRow>) => void
+  ): Promise<CanonicalDataWatchHandle>;
+  watchBots(
+    onEvent: (event: CanonicalViewWatchEvent<CanonicalBotRow>) => void
+  ): Promise<CanonicalDataWatchHandle>;
+  watchInteractions(
+    sessionId: string,
+    onEvent: (event: CanonicalViewWatchEvent<CanonicalInteractionRow>) => void
+  ): Promise<CanonicalDataWatchHandle>;
+  readSessionMeta(sessionId: string, signal?: AbortSignal): Promise<CanonicalSessionMetaRow | null>;
+}
+
+/**
+ * Returns true only when a canonical transport explicitly reports the method
+ * or query is unsupported during incremental rollout (`unsupported`, JSON-RPC
+ * `-32601` METHOD_NOT_FOUND, or `-32005` UNAVAILABLE with `data.code: "unsupported"`).
+ * Auth, network, timeout, conflict, and busy errors return false.
+ */
+export function isCanonicalUnsupportedError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const candidate = error as { code?: unknown; data?: unknown };
+  if (candidate.code === 'unsupported') return true;
+  if (candidate.code === -32601) return true;
+  if (
+    candidate.code === -32005 &&
+    typeof candidate.data === 'object' &&
+    candidate.data !== null &&
+    (candidate.data as { code?: unknown }).code === 'unsupported'
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
  * Platform-neutral factory that lets host shells (e.g. Electron renderer's
  * `app-server-doc-bridge`) supply canonical `lody-app-protocol` history and
  * input transports to `@lody/components` without introducing any host import.
@@ -312,6 +625,7 @@ export interface CanonicalWorkspaceTransportProvider {
   createHistoryTransport(workspaceId: string, sessionId: string): CanonicalHistoryTransport | null;
   createInputTransport?(workspaceId: string): CanonicalWorkspaceInputTransport | null;
   createNavigationTransport?(workspaceId: string): CanonicalNavigationTransport | null;
+  createWorkspaceDataTransport?(workspaceId: string): CanonicalWorkspaceDataTransport | null;
   disposeWorkspace?(workspaceId: string): void;
 }
 

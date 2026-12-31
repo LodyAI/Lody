@@ -1337,8 +1337,8 @@ test('main desktop canonical: 10,000-session workspace cold open paginates sideb
     await sampleMemory(ctx, 'final-post-gc', page, { collectGc: true })
     await page.screenshot({ path: test.info().outputPath('many-10k-sessions-cold-open.png') })
 
-    // Record exact 10,000-session renderer memory pre-Phase-3E-2b (doc-meta.ts still loads Meta flock);
-    // tighten enforcePostGcBudget + enforceAmbientBudget to true immediately once Phase 3E-2b lands!
+    // Enforce retained post-GC heap < 128 MiB even with 10,001 seeded sessions in Meta
+    // (lean doc-meta.ts + on-demand ensureSessionMetaLoaded + Query::Navigation pagination).
     await finalizeReport(
       ctx,
       '10k-sessions-cold-open',
@@ -1348,7 +1348,7 @@ test('main desktop canonical: 10,000-session workspace cold open paginates sideb
         seededExtraSessions: 10_000,
         navCaptureCount: navCaptures.length
       },
-      { enforceAmbientBudget: false, enforcePostGcBudget: false }
+      { enforceAmbientBudget: false, enforcePostGcBudget: true }
     )
     expect(ctx.pageErrors).toEqual([])
     expect(ctx.reactErrors).toEqual([])

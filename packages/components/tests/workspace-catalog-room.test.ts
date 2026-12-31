@@ -17,6 +17,7 @@ import {
   acquireWorkspaceCatalog,
   type WorkspaceCatalogSnapshot,
 } from '../src/lib/workspace-catalog-room';
+import { setCanonicalWorkspaceTransportProvider } from '../src/providers/canonical-app-server-registry';
 import {
   createTourStore,
   DEFAULT_TOUR_IDENTITY,
@@ -225,6 +226,133 @@ describe('tour-repo', () => {
       expect(() =>
         handle.flock.set(workspaceFlockKeys.mcpServer('mcp-1' as McpServerId), { id: 'mcp-1' })
       ).toThrow(/does not persist/);
+    });
+  });
+
+  describe('canonical workspace catalog transport', () => {
+    afterEach(() => {
+      setCanonicalWorkspaceTransportProvider(null);
+    });
+
+    it('subscribes to watchWorkspaceCatalog without opening Flock doc', async () => {
+      const openFlockDoc = vi.fn(async () => {
+        throw new Error('should not open flock');
+      });
+      const close = vi.fn();
+      setCanonicalWorkspaceTransportProvider({
+        createHistoryTransport: () => null,
+        createWorkspaceDataTransport: () => ({
+          readRuntimeState: async () => null,
+          watchWorkspaceCatalog: async (onEvent) => {
+            onEvent({
+              kind: 'snapshot',
+              revision: 1,
+              consistency: 'live',
+              items: [
+                {
+                  kind: 'pinSection',
+                  id: 'ps-1',
+                  label: 'Pinned',
+                  orderKey: '0A',
+                  collapsedByDefault: false,
+                  revision: 1,
+                },
+              ],
+            });
+            return { close };
+          },
+          watchMachineFlock: async () => ({ close: vi.fn() }),
+          watchSchedules: async () => ({ close: vi.fn() }),
+          watchBots: async () => ({ close: vi.fn() }),
+          watchInteractions: async () => ({ close: vi.fn() }),
+          readSessionMeta: async () => null,
+        }),
+      });
+
+      const runtime = {
+        workspaceId: 'ws-canonical-cat',
+        repo: { openFlockDoc },
+      } as unknown as WorkspaceRuntime;
+      const snapshots: WorkspaceCatalogSnapshot[] = [];
+      const lease = acquireWorkspaceCatalog(runtime, (snap) => snapshots.push(snap));
+      await settle();
+
+      expect(openFlockDoc).not.toHaveBeenCalled();
+      const latest = snapshots.at(-1) ?? lease.snapshot;
+      expect(latest.loaded).toBe(true);
+      expect(latest.synced).toBe(true);
+      expect(latest.pinSections).toEqual([{ id: 'ps-1', name: 'Pinned', orderKey: '0A' }]);
+      lease.release();
+      expect(close).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not fall back to openFlockDoc on non-unsupported errors', async () => {
+      const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const openFlockDoc = vi.fn();
+      setCanonicalWorkspaceTransportProvider({
+        createHistoryTransport: () => null,
+        createWorkspaceDataTransport: () => ({
+          readRuntimeState: async () => null,
+          watchWorkspaceCatalog: async () => {
+            throw Object.assign(new Error('unauthorized'), { code: 'unauthorized' });
+          },
+          watchMachineFlock: async () => ({ close: vi.fn() }),
+          watchSchedules: async () => ({ close: vi.fn() }),
+          watchBots: async () => ({ close: vi.fn() }),
+          watchInteractions: async () => ({ close: vi.fn() }),
+          readSessionMeta: async () => null,
+        }),
+      });
+
+      const runtime = {
+        workspaceId: 'ws-canonical-auth-fail',
+        repo: { openFlockDoc },
+      } as unknown as WorkspaceRuntime;
+      const snapshots: WorkspaceCatalogSnapshot[] = [];
+      const lease = acquireWorkspaceCatalog(runtime, (snap) => snapshots.push(snap));
+      await settle();
+
+      expect(openFlockDoc).not.toHaveBeenCalled();
+      expect((snapshots.at(-1) ?? lease.snapshot).failed).toBe(true);
+      expect(errors).toHaveBeenCalled();
+      lease.release();
+    });
+
+    it('falls back to openFlockDoc only when canonical transport reports unsupported', async () => {
+      const openFlockDoc = vi.fn(async () => ({
+        flock: {
+          scan: () => [],
+          subscribe: () => () => {},
+        },
+        joinRoom: async () => ({
+          unsubscribe: vi.fn(),
+          firstSyncedWithRemote: Promise.resolve(),
+        }),
+      }));
+      setCanonicalWorkspaceTransportProvider({
+        createHistoryTransport: () => null,
+        createWorkspaceDataTransport: () => ({
+          readRuntimeState: async () => null,
+          watchWorkspaceCatalog: async () => {
+            throw Object.assign(new Error('unsupported'), { code: 'unsupported' });
+          },
+          watchMachineFlock: async () => ({ close: vi.fn() }),
+          watchSchedules: async () => ({ close: vi.fn() }),
+          watchBots: async () => ({ close: vi.fn() }),
+          watchInteractions: async () => ({ close: vi.fn() }),
+          readSessionMeta: async () => null,
+        }),
+      });
+
+      const runtime = {
+        workspaceId: 'ws-canonical-fallback',
+        repo: { openFlockDoc },
+      } as unknown as WorkspaceRuntime;
+      const lease = acquireWorkspaceCatalog(runtime, () => {});
+      await settle();
+
+      expect(openFlockDoc).toHaveBeenCalledTimes(1);
+      lease.release();
     });
   });
 });

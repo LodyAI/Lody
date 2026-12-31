@@ -1,9 +1,13 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
-import { useAtomValue } from 'jotai';
+import { useAtomValue, useStore } from 'jotai';
 import { usePlatform } from '@lody/platform/react';
 import { selectAtom } from 'jotai/utils';
 import { getSessionRoomId, type SessionId } from '@lody/shared';
-import { sessionMetaAtomFamily, sessionMetaCacheSettledAtomFamily } from '@/atoms/doc-meta';
+import {
+  ensureSessionMetaLoaded,
+  sessionMetaAtomFamily,
+  sessionMetaCacheSettledAtomFamily,
+} from '@/atoms/doc-meta';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import {
   useVisibleLocalProjectKeySet,
@@ -67,6 +71,7 @@ export function SessionHistoryAccessBoundary({
   const platform = usePlatform();
   const localOnly = !platform.capabilities.has('teamSharing');
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const store = useStore();
   const routed = useSessionTarget(sessionId);
   const parent = useSessionTarget((routed?.parentSessionId ?? sessionId) as SessionId);
   const root = isContainedSession(routed, parent) ? parent : routed;
@@ -76,6 +81,19 @@ export function SessionHistoryAccessBoundary({
   const selectedId = (tab.kind === 'session' ? tab.sessionId : sessionId) as SessionId;
   const selected = useSessionTarget(selectedId);
   const selectedSettled = useAtomValue(sessionMetaCacheSettledAtomFamily(selectedId));
+
+  // Hydrate opened/routed session metadata on demand in lean canonical mode
+  // where `buildDocMetaCache` skips bulk `session-*` scanning.
+  useEffect(() => {
+    if (!runtime) return;
+    const ac = new AbortController();
+    const ids = new Set<SessionId>([sessionId, selectedId]);
+    if (routed?.parentSessionId) ids.add(routed.parentSessionId as SessionId);
+    for (const id of ids) {
+      void ensureSessionMetaLoaded(store, runtime, id, ac.signal).catch(() => undefined);
+    }
+    return () => ac.abort();
+  }, [runtime, store, sessionId, selectedId, routed?.parentSessionId]);
   const access = useSessionAccess();
   const {
     visibleMachineIds,

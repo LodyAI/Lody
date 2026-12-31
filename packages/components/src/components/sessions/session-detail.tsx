@@ -207,6 +207,7 @@ import {
   setDocMetaByRoomIdAtom,
   sideSessionsAtomFamily,
   docMetaCacheReadyAtom,
+  ensureSessionMetaLoaded,
   sessionMetaCacheSettledAtomFamily,
 } from '@/atoms/doc-meta';
 import { sessionLiveStatusAtomFamily } from '@/atoms/presence';
@@ -1752,6 +1753,12 @@ const SessionDetail = ({
   );
   const jotaiStore = useStore();
   const session = useAtomValue(sessionMetaAtom);
+  useEffect(() => {
+    if (!runtime || session) return;
+    const ac = new AbortController();
+    void ensureSessionMetaLoaded(jotaiStore, runtime, sessionId, ac.signal).catch(() => undefined);
+    return () => ac.abort();
+  }, [runtime, jotaiStore, session, sessionId]);
   const activeOptimisticWorktreeFork = useOptimisticForkRecord(sessionId);
   const docMetaCacheReady = useAtomValue(docMetaCacheReadyAtom);
   const docMetaCacheSettled = useAtomValue(sessionMetaCacheSettledAtomFamily(sessionId));

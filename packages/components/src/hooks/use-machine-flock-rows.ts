@@ -27,6 +27,11 @@ import { activeWorkspaceRuntimeAtom, type WorkspaceRuntime } from '@/atoms/runti
 import { deferredPostHog } from '@/lib/deferred-posthog';
 import { capturePostHogEvent } from '@/lib/posthog-analytics';
 import { readinessBinding } from '@/lib/room-readiness';
+import {
+  getCanonicalWorkspaceTransportProvider,
+  isCanonicalUnsupportedError,
+  type CanonicalMachineFlockRow,
+} from '../providers/canonical-app-server-registry';
 
 type MachineFlockDocHandle = Awaited<ReturnType<WorkspaceRuntime['repo']['openFlockDoc']>>;
 type MachineFlock = MachineFlockDocHandle['flock'];
@@ -763,6 +768,80 @@ function mergeAppliedCapabilityOverrides(
   return result ?? rows;
 }
 
+const CANONICAL_MACHINE_FLOCK_FAMILIES: ReadonlySet<MachineFlockRowFamily> = new Set([
+  'agentConfig',
+  'localProject',
+  'dotlodyPath',
+]);
+
+function supportsCanonicalMachineFlockFamilies(
+  families: readonly MachineFlockRowFamily[] | undefined
+): boolean {
+  return (
+    Array.isArray(families) &&
+    families.length > 0 &&
+    families.every((family) => CANONICAL_MACHINE_FLOCK_FAMILIES.has(family))
+  );
+}
+
+function projectCanonicalMachineFlockRows(
+  entries: Iterable<CanonicalMachineFlockRow>
+): MachineFlockRowMap {
+  const map: MachineFlockRowMap = {};
+  for (const entry of entries) {
+    switch (entry.kind) {
+      case 'agentConfig': {
+        const key = machineFlockKeys.agentConfig(entry.id as AgentConfigId);
+        map[serializeMachineFlockKey(key)] = {
+          key,
+          value: {
+            id: entry.id,
+            machineId: entry.machineId,
+            name: entry.name,
+            agentType: entry.agentType,
+            cliType: entry.cliType,
+            ...(entry.modelId !== undefined ? { modelId: entry.modelId } : {}),
+            ...(entry.modeId !== undefined ? { modeId: entry.modeId } : {}),
+            enabled: entry.enabled,
+            hasAuth: entry.hasAuth,
+            updatedAt: entry.updatedAtMs,
+          },
+        } as unknown as MachineFlockRow;
+        break;
+      }
+      case 'localProject': {
+        const key = machineFlockKeys.localProject(entry.id as never);
+        map[serializeMachineFlockKey(key)] = {
+          key,
+          value: {
+            id: entry.id,
+            machineId: entry.machineId,
+            name: entry.name,
+            ...(entry.repoFullName !== undefined ? { repoFullName: entry.repoFullName } : {}),
+            ...(entry.repoProvider !== undefined ? { repoProvider: entry.repoProvider } : {}),
+            enabled: entry.enabled,
+            archived: entry.archived,
+            hasGit: entry.hasGit,
+            updatedAt: entry.updatedAtMs,
+          },
+        } as unknown as MachineFlockRow;
+        break;
+      }
+      case 'dotlodyPath': {
+        const key = machineFlockKeys.dotlodyPath();
+        map[serializeMachineFlockKey(key)] = {
+          key,
+          value: entry.relativePath,
+        } as unknown as MachineFlockRow;
+        break;
+      }
+      case 'capability':
+        break;
+    }
+  }
+  return map;
+}
+
 /**
  * Merge a freshly returned ACP capability into the in-memory Machine Flock cache overlay
  * without touching `openFlockDoc` or performing any network I/O.
@@ -1137,6 +1216,92 @@ export function useMachineFlockRowsByMachineIdsState(
 
       void (async () => {
         addCleanup(subscribeMachineFlockRowsCache(cacheKey, publishSnapshot));
+
+        const dataTransport = supportsCanonicalMachineFlockFamilies(readOptions?.families)
+          ? getCanonicalWorkspaceTransportProvider()?.createWorkspaceDataTransport?.(
+              runtime.workspaceId
+            )
+          : undefined;
+        if (dataTransport) {
+          let fallbackToFlock = false;
+          try {
+            const entriesByKey = new Map<string, CanonicalMachineFlockRow>();
+            const keysById = new Map<string, Set<string>>();
+            const rowKey = (entry: CanonicalMachineFlockRow) => `${entry.kind}:${entry.id}`;
+            const putEntry = (entry: CanonicalMachineFlockRow) => {
+              const key = rowKey(entry);
+              entriesByKey.set(key, entry);
+              let keys = keysById.get(entry.id);
+              if (!keys) {
+                keys = new Set();
+                keysById.set(entry.id, keys);
+              }
+              keys.add(key);
+            };
+            const removeById = (id: string) => {
+              const keys = keysById.get(id);
+              if (!keys) return;
+              keysById.delete(id);
+              for (const key of keys) entriesByKey.delete(key);
+            };
+            const publishCanonical = (syncedRemote: boolean) => {
+              if (!isCurrent()) return;
+              const projected = mergeAppliedCapabilityOverrides(
+                runtime,
+                machineId,
+                readOptions,
+                projectCanonicalMachineFlockRows(entriesByKey.values())
+              );
+              publishSnapshot({
+                rows: projected,
+                mode: 'merge',
+                preserveExistingOnEmpty: true,
+                syncedRemote,
+              });
+              if (readLocal) markLocalLoad('loaded');
+            };
+
+            const watchHandle = await dataTransport.watchMachineFlock(
+              machineId,
+              readOptions?.families,
+              (event) => {
+                if (!isCurrent()) return;
+                switch (event.kind) {
+                  case 'snapshot':
+                  case 'replace':
+                    entriesByKey.clear();
+                    keysById.clear();
+                    for (const item of event.items) putEntry(item);
+                    publishCanonical(event.consistency === 'live');
+                    break;
+                  case 'upsert':
+                    for (const item of event.items) putEntry(item);
+                    publishCanonical(false);
+                    break;
+                  case 'remove':
+                    for (const id of event.ids) removeById(id);
+                    publishCanonical(false);
+                    break;
+                  case 'closed':
+                  case 'invalidated':
+                    if (readLocal) markLocalLoad('failed');
+                    break;
+                }
+              }
+            );
+            addCleanup(() => {
+              void watchHandle.close();
+            });
+            return;
+          } catch (error) {
+            if (!isCurrent()) return;
+            if (!isCanonicalUnsupportedError(error)) {
+              throw error;
+            }
+            fallbackToFlock = true;
+          }
+          if (!fallbackToFlock) return;
+        }
 
         const handle = await openMachineFlockDoc(runtime, machineId);
         if (!isCurrent()) return;

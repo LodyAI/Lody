@@ -4325,6 +4325,9 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   let startupAcpCapabilitiesRefreshAbortController: AbortController | null = null;
   let cancelDelayedStartupAcpCapabilitiesRefresh: (() => void) | null = null;
   let startupAcpWindowLockPending = false;
+  const hasCanonicalLocalWorkspaceTransport = () =>
+    (deps.syncMode === 'local' || nativeMeta !== null) &&
+    Boolean(getCanonicalWorkspaceTransportProvider()?.createWorkspaceDataTransport?.(workspaceId));
   const executeStartupAcpCapabilitiesPass = async (): Promise<void> => {
     if (
       startupAcpCapabilitiesRefreshCompleted ||
@@ -6113,7 +6116,8 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   const eagerSyncScope = workspaceId;
   const materializedSessionIds = new Set<SessionId>();
   // The engine already keeps every Session on disk; a page-side copy would sync it twice.
-  const prefetchesSessions = !protectedContent && !nativeMeta;
+  const prefetchesSessions =
+    !protectedContent && !nativeMeta && !hasCanonicalLocalWorkspaceTransport();
   eagerSyncWorkerClient = !prefetchesSessions
     ? null
     : createEagerSyncWorkerClient({
@@ -7572,7 +7576,12 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   };
 
   startBackgroundSyncCoordinator = () => {
-    if (!prefetchesSessions || deps.backgroundWork === false) return;
+    if (
+      !prefetchesSessions ||
+      deps.backgroundWork === false ||
+      hasCanonicalLocalWorkspaceTransport()
+    )
+      return;
     if (
       backgroundSyncCoordinator ||
       backgroundSyncCoordinatorStartPromise ||

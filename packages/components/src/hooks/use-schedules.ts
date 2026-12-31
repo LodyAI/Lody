@@ -15,6 +15,45 @@ import { useResolvedWorkspaceScope } from './use-resolved-workspace-scope';
 import { scheduleRegistryAtom, scheduleRegistryRetryAtom } from '@/atoms/schedules';
 import { readinessBinding } from '@/lib/room-readiness';
 import { recordClientError } from '@/lib/client-log';
+import {
+  getCanonicalWorkspaceTransportProvider,
+  isCanonicalUnsupportedError,
+  type CanonicalScheduleRow,
+} from '../providers/canonical-app-server-registry';
+
+function projectCanonicalScheduleRow(row: CanonicalScheduleRow): ScheduleRegistryRow {
+  return {
+    scheduleId: row.scheduleId,
+    title: row.title,
+    ownerId: row.ownerId,
+    machineId: row.machineId,
+    enabled: row.enabled,
+    activationId: row.activationId,
+    definitionFingerprint: row.definitionFingerprint,
+    updatedAt: row.updatedAtMs,
+    ...(row.destinationSessionId
+      ? { destination: { kind: 'session', sessionId: row.destinationSessionId } }
+      : {}),
+  } as unknown as ScheduleRegistryRow;
+}
+
+function projectCanonicalScheduleRuntime(row: CanonicalScheduleRow): ScheduleRuntimeRow | null {
+  if (
+    row.nextRunAtMs === undefined &&
+    row.lastRunAtMs === undefined &&
+    row.lastRunStatus === undefined
+  ) {
+    return null;
+  }
+  return {
+    scheduleId: row.scheduleId,
+    machineId: row.machineId,
+    status: row.status,
+    ...(row.nextRunAtMs !== undefined ? { nextRunAt: row.nextRunAtMs } : {}),
+    ...(row.lastRunAtMs !== undefined ? { lastRunAt: row.lastRunAtMs } : {}),
+    ...(row.lastRunStatus !== undefined ? { lastRunStatus: row.lastRunStatus } : {}),
+  } as unknown as ScheduleRuntimeRow;
+}
 
 /** Mounted once by the workspace shell, never once per list/detail consumer. */
 export function useScheduleRegistrySync(): void {
@@ -67,13 +106,111 @@ export function useScheduleRegistrySync(): void {
       off = undefined;
       local = undefined;
     };
+    let canonicalHandle: { close(): void | Promise<void> } | undefined;
+    let useFlockFallback = false;
+    const releaseCanonical = () => {
+      if (canonicalHandle) {
+        const current = canonicalHandle;
+        canonicalHandle = undefined;
+        void current.close();
+      }
+    };
     const run = async () => {
       if (disposed || running) return;
       running = true;
       failed = false;
       if (timer !== undefined) clearTimeout(timer);
       releaseRoom();
+      releaseCanonical();
       setSnapshot((current) => ({ ...current, retrying: true }));
+
+      const dataTransport = !useFlockFallback
+        ? getCanonicalWorkspaceTransportProvider()?.createWorkspaceDataTransport?.(
+            runtime.workspaceId
+          )
+        : null;
+      if (dataTransport) {
+        try {
+          const byId = new Map<string, CanonicalScheduleRow>();
+          const publishCanonical = (ready: boolean) => {
+            if (disposed) return;
+            const rows: ScheduleRegistryRow[] = [];
+            const runtimes: ScheduleRuntimeRow[] = [];
+            for (const entry of byId.values()) {
+              rows.push(projectCanonicalScheduleRow(entry));
+              const rt = projectCanonicalScheduleRuntime(entry);
+              if (rt) runtimes.push(rt);
+            }
+            setSnapshot({
+              workspaceId: runtime.workspaceId,
+              rows,
+              runtimes,
+              ready,
+              retrying: !ready,
+              error: undefined,
+            });
+          };
+          canonicalHandle = await dataTransport.watchSchedules((event) => {
+            if (disposed) return;
+            switch (event.kind) {
+              case 'snapshot':
+              case 'replace':
+                byId.clear();
+                for (const item of event.items) byId.set(item.scheduleId, item);
+                synced = event.consistency === 'live';
+                publishCanonical(true);
+                break;
+              case 'upsert':
+                for (const item of event.items) byId.set(item.scheduleId, item);
+                publishCanonical(true);
+                break;
+              case 'remove':
+                for (const id of event.ids) byId.delete(id);
+                publishCanonical(true);
+                break;
+              case 'closed':
+              case 'invalidated':
+                setSnapshot((current) => ({
+                  ...current,
+                  ready: true,
+                  retrying: false,
+                  error: 'REGISTRY_UNAVAILABLE',
+                }));
+                break;
+            }
+          });
+          if (disposed) {
+            releaseCanonical();
+          }
+          running = false;
+          return;
+        } catch (error) {
+          if (disposed) {
+            running = false;
+            return;
+          }
+          if (isCanonicalUnsupportedError(error)) {
+            useFlockFallback = true;
+          } else {
+            failed = true;
+            recordClientError('schedules.registry_load_failed', error, {
+              roomId,
+              stage: 'canonical-watch',
+            });
+            setSnapshot((current) => ({
+              ...current,
+              ready: true,
+              retrying: false,
+              error: 'REGISTRY_UNAVAILABLE',
+            }));
+            const delay = retryDelays[retries++];
+            if (delay !== undefined) timer = setTimeout(() => void run(), delay);
+            running = false;
+            return;
+          }
+        }
+      }
+
       let stage = 'open';
       try {
         if (!local) {
@@ -215,6 +352,7 @@ export function useScheduleRegistrySync(): void {
       disposed = true;
       if (timer !== undefined) clearTimeout(timer);
       window.removeEventListener('online', onOnline);
+      releaseCanonical();
       releaseRoom();
       releaseLocal();
     };

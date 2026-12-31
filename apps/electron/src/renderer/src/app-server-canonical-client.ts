@@ -9,6 +9,8 @@ import {
   METHOD_INPUT_RETRY,
   METHOD_INPUT_SUBMIT,
   METHOD_INTERACTION_RESPOND,
+  METHOD_NAVIGATION_MOVE_SECTION,
+  METHOD_NAVIGATION_MOVE_SESSION,
   METHOD_QUEUE_EDIT,
   METHOD_QUEUE_MOVE,
   METHOD_QUEUE_PROMOTE,
@@ -36,6 +38,7 @@ import type {
   NavigationWatchEvent
 } from '@lody/components/hooks/use-navigation-view'
 import type {
+  CanonicalBotRow,
   CanonicalCreateSessionParams,
   CanonicalDraftClearResult,
   CanonicalDraftSaveResult,
@@ -44,14 +47,22 @@ import type {
   CanonicalInteractionAnswer,
   CanonicalInteractionRespondOutcome,
   CanonicalInteractionRespondResult,
+  CanonicalInteractionRow,
+  CanonicalMachineFlockRow,
   CanonicalQueueEditAction,
   CanonicalQueueEditResult,
   CanonicalQueueMoveResult,
   CanonicalQueuePromoteResult,
   CanonicalQueueWithdrawOutcome,
   CanonicalQueueWithdrawResult,
+  CanonicalRuntimeStateRow,
+  CanonicalScheduleRow,
+  CanonicalSessionMetaRow,
   CanonicalTurnRunConfig,
+  CanonicalViewWatchEvent,
   CanonicalWorkspaceAttachmentUpload,
+  CanonicalWorkspaceCatalogRow,
+  CanonicalWorkspaceDataTransport,
   CanonicalWorkspaceSendMode
 } from '@lody/components/providers/canonical-app-server-registry'
 import type {
@@ -86,6 +97,8 @@ const MAX_U32_ID = 0xffff_ffff
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000
 const DEFAULT_WATCH_PUSH_BYTES = 65_536
 const MAX_BUFFERED_NOTICES_PER_WATCH = 128
+const DEFAULT_DATA_VIEW_WINDOW_BYTES = 65_536
+const DEFAULT_DATA_VIEW_MAX_ROWS = 128
 export const ATTACHMENT_STAGE_CHUNK_BYTES = 32_768
 
 export type CanonicalErrorCode =
@@ -606,6 +619,7 @@ export interface CanonicalWorkspaceClient {
   createHistoryTransport(sessionId: string): CanonicalHistoryTransport
   createInputTransport(sessionId: string, machineId?: string): CanonicalInputTransport
   createNavigationTransport(): CanonicalNavigationTransport
+  createWorkspaceDataTransport(): CanonicalWorkspaceDataTransport
 }
 
 interface ParsedCall {
@@ -705,6 +719,20 @@ function toCanonicalError(reason: unknown): Error {
           : reason.message
       const normalized =
         wireCode === 'closed' || wireCode === 'gap' || wireCode === 'stale' ? wireCode : 'stale'
+      return new CanonicalClientError(normalized, reason.message, { cause: reason })
+    }
+    if (reason.code === JSONRPC_ERROR_CODES.METHOD_NOT_FOUND) {
+      return new CanonicalClientError('unsupported', reason.message, { cause: reason })
+    }
+    if (reason.code === JSONRPC_ERROR_CODES.UNAVAILABLE) {
+      const wireCode =
+        isPlainRecord(reason.data) && typeof reason.data.code === 'string'
+          ? reason.data.code
+          : reason.message
+      const normalized =
+        wireCode === 'unsupported' || wireCode === 'unconfirmed' || wireCode === 'catchingUp'
+          ? wireCode
+          : 'unconfirmed'
       return new CanonicalClientError(normalized, reason.message, { cause: reason })
     }
     if (
@@ -1021,6 +1049,182 @@ function unwrapNavLocateRow(row: CanonicalRow): NavLocateRow | null {
   if (!isPlainRecord(detail) || detail.kind === 'unavailable') return null
   if (detail.kind !== 'navLocate' || !isPlainRecord(detail.locate)) return null
   return detail.locate as unknown as NavLocateRow
+}
+
+function unwrapRuntimeStateRow(row: CanonicalRow): CanonicalRuntimeStateRow | null {
+  const detail = row.detail
+  if (!isPlainRecord(detail) || detail.kind === 'unavailable') return null
+  if (detail.kind !== 'runtimeState' || !isPlainRecord(detail.state)) return null
+  const s = detail.state
+  if (
+    typeof s.agent !== 'string' ||
+    typeof s.access !== 'string' ||
+    typeof s.meta !== 'string' ||
+    typeof s.permissions !== 'string' ||
+    typeof s.cloud !== 'string'
+  ) {
+    return null
+  }
+  return s as unknown as CanonicalRuntimeStateRow
+}
+
+function unwrapInteractionRow(row: CanonicalRow): CanonicalInteractionRow | null {
+  const detail = row.detail
+  if (!isPlainRecord(detail) || detail.kind === 'unavailable') return null
+  if (detail.kind !== 'interaction' || !isPlainRecord(detail.interaction)) return null
+  const item = detail.interaction
+  if (
+    !isNonEmptyString(item.requestId) ||
+    !isNonEmptyString(item.bindingToken) ||
+    !Array.isArray(item.options) ||
+    typeof item.requestedAtMs !== 'number'
+  ) {
+    return null
+  }
+  return item as unknown as CanonicalInteractionRow
+}
+
+function unwrapWorkspaceCatalogRow(row: CanonicalRow): CanonicalWorkspaceCatalogRow | null {
+  const detail = row.detail
+  if (!isPlainRecord(detail) || detail.kind === 'unavailable') return null
+  if (detail.kind !== 'workspaceCatalog' || !isPlainRecord(detail.entry)) return null
+  const entry = detail.entry
+  if (!isNonEmptyString(entry.id) || typeof entry.kind !== 'string') return null
+  if (
+    entry.kind !== 'pinSection' &&
+    entry.kind !== 'mcpServer' &&
+    entry.kind !== 'agentRole' &&
+    entry.kind !== 'bot' &&
+    entry.kind !== 'projectGroup' &&
+    entry.kind !== 'gitCommitIdentity'
+  ) {
+    return null
+  }
+  return entry as unknown as CanonicalWorkspaceCatalogRow
+}
+
+function unwrapMachineFlockRow(row: CanonicalRow): CanonicalMachineFlockRow | null {
+  const detail = row.detail
+  if (!isPlainRecord(detail) || detail.kind === 'unavailable') return null
+  if (detail.kind !== 'machineFlock' || !isPlainRecord(detail.entry)) return null
+  const entry = detail.entry
+  if (!isNonEmptyString(entry.id) || typeof entry.kind !== 'string') return null
+  if (
+    entry.kind !== 'agentConfig' &&
+    entry.kind !== 'localProject' &&
+    entry.kind !== 'dotlodyPath' &&
+    entry.kind !== 'capability'
+  ) {
+    return null
+  }
+  return entry as unknown as CanonicalMachineFlockRow
+}
+
+function unwrapScheduleRow(row: CanonicalRow): CanonicalScheduleRow | null {
+  const detail = row.detail
+  if (!isPlainRecord(detail) || detail.kind === 'unavailable') return null
+  if (detail.kind !== 'schedule' || !isPlainRecord(detail.schedule)) return null
+  const sched = detail.schedule
+  if (!isNonEmptyString(sched.scheduleId) || typeof sched.title !== 'string') return null
+  return sched as unknown as CanonicalScheduleRow
+}
+
+function unwrapBotRow(row: CanonicalRow): CanonicalBotRow | null {
+  const detail = row.detail
+  if (!isPlainRecord(detail) || detail.kind === 'unavailable') return null
+  if (detail.kind !== 'bot' || !isPlainRecord(detail.bot)) return null
+  const bot = detail.bot
+  if (!isNonEmptyString(bot.id) || typeof bot.name !== 'string') return null
+  return bot as unknown as CanonicalBotRow
+}
+
+function unwrapSessionMetaRow(row: CanonicalRow): CanonicalSessionMetaRow | null {
+  const detail = row.detail
+  if (!isPlainRecord(detail) || detail.kind === 'unavailable') return null
+  if (detail.kind !== 'session' || !isNonEmptyString(detail.machineId)) return null
+  return {
+    id: row.id,
+    title: row.body,
+    machineId: detail.machineId,
+    ...(typeof detail.projectId === 'string' ? { projectId: detail.projectId } : {}),
+    ...(typeof detail.projectName === 'string' ? { projectName: detail.projectName } : {}),
+    updatedAt: typeof detail.updatedAt === 'number' ? detail.updatedAt : 0,
+    createdAt: typeof detail.createdAt === 'number' ? detail.createdAt : 0,
+    status: typeof detail.status === 'string' ? detail.status : 'idle',
+    archived: detail.archived === true,
+    ...(typeof detail.activeTurnId === 'string' ? { activeTurnId: detail.activeTurnId } : {}),
+    isPinned: detail.isPinned === true,
+    unread: detail.unread === true,
+    ...(typeof detail.failedUserMsgId === 'string'
+      ? { failedUserMsgId: detail.failedUserMsgId }
+      : {}),
+    readOnly: detail.readOnly === true
+  }
+}
+
+function mapWatchEventToCanonicalData<T>(
+  event: CanonicalWatchEvent,
+  unwrap: (row: CanonicalRow) => T | null
+): CanonicalViewWatchEvent<T> | null {
+  const unwrapAll = (page: CanonicalPage): T[] => {
+    const items: T[] = []
+    for (const row of page.items) {
+      const item = unwrap(row)
+      if (item !== null) items.push(item)
+    }
+    return items
+  }
+  switch (event.kind) {
+    case 'snapshot':
+      return {
+        kind: 'snapshot',
+        items: unwrapAll(event.page),
+        revision: event.page.revision,
+        consistency: event.page.consistency
+      }
+    case 'replacePage':
+      return {
+        kind: 'replace',
+        items: unwrapAll(event.page),
+        revision: event.page.revision,
+        consistency: event.page.consistency
+      }
+    case 'replaceRow': {
+      const item = unwrap(event.row)
+      if (item === null) {
+        return { kind: 'remove', ids: [event.row.id], revision: event.revision }
+      }
+      return { kind: 'upsert', items: [item], revision: event.revision }
+    }
+    case 'append':
+      return null
+    case 'closed':
+      return {
+        kind: 'closed',
+        ...(event.reason !== undefined ? { reason: event.reason } : {})
+      }
+    case 'invalidated':
+      return {
+        kind: 'invalidated',
+        scopeId: event.scopeId,
+        ...(event.reason !== undefined ? { reason: event.reason } : {})
+      }
+  }
+}
+
+function parseNavigationMoveResult(raw: unknown, idField: 'sessionId' | 'sectionId'): void {
+  if (
+    !isPlainRecord(raw) ||
+    !isNonEmptyString(raw[idField]) ||
+    typeof raw.layoutRevision !== 'number' ||
+    !Number.isInteger(raw.layoutRevision) ||
+    raw.layoutRevision < 0
+  ) {
+    throw new CanonicalClientError(
+      'invalidRequest',
+      `Malformed navigation move result for '${idField}'`
+    )
+  }
 }
 
 function toNavPage<T>(page: CanonicalPage, unwrap: (row: CanonicalRow) => T | null): NavPage<T> {
@@ -3026,21 +3230,135 @@ export function createCanonicalWorkspaceClient(
       if (!first) return null
       return unwrapNavLocateRow(first)
     },
-    moveSession() {
-      return Promise.reject(
-        new CanonicalClientError(
-          'unsupported',
-          'Canonical navigation moveSession method is not yet available in lody-app-protocol'
+    async moveSession(sessionId, to, beforeId) {
+      if (!isNonEmptyString(sessionId)) {
+        throw new CanonicalClientError(
+          'invalidRequest',
+          'navigation/moveSession requires sessionId'
         )
+      }
+      if (beforeId !== null && beforeId === sessionId) {
+        throw new CanonicalClientError(
+          'invalidRequest',
+          'navigation/moveSession beforeSessionId cannot equal sessionId'
+        )
+      }
+      const targetGroup =
+        to.area === 'focus' ? 'focus' : to.sectionId ? `pinned:${to.sectionId}` : 'pinned'
+      await executeCanonicalCommand(
+        METHOD_NAVIGATION_MOVE_SESSION,
+        {
+          workspaceId,
+          sessionId,
+          targetGroup,
+          ...(beforeId !== null ? { beforeSessionId: beforeId } : {})
+        },
+        undefined,
+        (raw) => parseNavigationMoveResult(raw, 'sessionId')
       )
     },
-    moveSection() {
-      return Promise.reject(
-        new CanonicalClientError(
-          'unsupported',
-          'Canonical navigation moveSection method is not yet available in lody-app-protocol'
+    async moveSection(sectionId, beforeId) {
+      if (!isNonEmptyString(sectionId)) {
+        throw new CanonicalClientError(
+          'invalidRequest',
+          'navigation/moveSection requires sectionId'
         )
+      }
+      if (beforeId !== null && beforeId === sectionId) {
+        throw new CanonicalClientError(
+          'invalidRequest',
+          'navigation/moveSection beforeSectionId cannot equal sectionId'
+        )
+      }
+      await executeCanonicalCommand(
+        METHOD_NAVIGATION_MOVE_SECTION,
+        {
+          workspaceId,
+          sectionId,
+          ...(beforeId !== null ? { beforeSectionId: beforeId } : {})
+        },
+        undefined,
+        (raw) => parseNavigationMoveResult(raw, 'sectionId')
       )
+    }
+  })
+
+  const createWorkspaceDataTransport = (): CanonicalWorkspaceDataTransport => ({
+    async readRuntimeState(signal) {
+      const page = await readPage(
+        { kind: 'runtimeState', workspaceId },
+        { at: 'tail', rows: 1, bytes: DEFAULT_DATA_VIEW_WINDOW_BYTES },
+        signal ? { signal } : undefined
+      )
+      const first = page.items[0]
+      return first ? unwrapRuntimeStateRow(first) : null
+    },
+    watchWorkspaceCatalog(onEvent) {
+      return watch(
+        { kind: 'workspaceCatalog', workspaceId },
+        { at: 'head', rows: DEFAULT_DATA_VIEW_MAX_ROWS, bytes: DEFAULT_DATA_VIEW_WINDOW_BYTES },
+        (event) => {
+          const mapped = mapWatchEventToCanonicalData(event, unwrapWorkspaceCatalogRow)
+          if (mapped) onEvent(mapped)
+        }
+      )
+    },
+    watchMachineFlock(machineId, families, onEvent) {
+      const query: Record<string, unknown> = {
+        kind: 'machineFlock',
+        workspaceId,
+        machineId
+      }
+      if (families && families.length > 0) {
+        query.families = [...families]
+      }
+      return watch(
+        query,
+        { at: 'head', rows: DEFAULT_DATA_VIEW_MAX_ROWS, bytes: DEFAULT_DATA_VIEW_WINDOW_BYTES },
+        (event) => {
+          const mapped = mapWatchEventToCanonicalData(event, unwrapMachineFlockRow)
+          if (mapped) onEvent(mapped)
+        }
+      )
+    },
+    watchSchedules(onEvent) {
+      return watch(
+        { kind: 'schedules', workspaceId },
+        { at: 'head', rows: DEFAULT_DATA_VIEW_MAX_ROWS, bytes: DEFAULT_DATA_VIEW_WINDOW_BYTES },
+        (event) => {
+          const mapped = mapWatchEventToCanonicalData(event, unwrapScheduleRow)
+          if (mapped) onEvent(mapped)
+        }
+      )
+    },
+    watchBots(onEvent) {
+      return watch(
+        { kind: 'bots', workspaceId },
+        { at: 'head', rows: DEFAULT_DATA_VIEW_MAX_ROWS, bytes: DEFAULT_DATA_VIEW_WINDOW_BYTES },
+        (event) => {
+          const mapped = mapWatchEventToCanonicalData(event, unwrapBotRow)
+          if (mapped) onEvent(mapped)
+        }
+      )
+    },
+    watchInteractions(sessionId, onEvent) {
+      return watch(
+        { kind: 'interactions', workspaceId, sessionId },
+        { at: 'tail', rows: DEFAULT_DATA_VIEW_MAX_ROWS, bytes: DEFAULT_DATA_VIEW_WINDOW_BYTES },
+        (event) => {
+          const mapped = mapWatchEventToCanonicalData(event, unwrapInteractionRow)
+          if (mapped) onEvent(mapped)
+        }
+      )
+    },
+    async readSessionMeta(sessionId, signal) {
+      const page = await readPage(
+        { kind: 'session', workspaceId, sessionId },
+        { at: 'tail', rows: 1, bytes: DEFAULT_DATA_VIEW_WINDOW_BYTES },
+        signal ? { signal } : undefined
+      )
+      const first = page.items[0]
+      return first ? unwrapSessionMetaRow(first) : null
     }
   })
 
@@ -3073,7 +3391,8 @@ export function createCanonicalWorkspaceClient(
     clearDraft,
     createHistoryTransport,
     createInputTransport,
-    createNavigationTransport
+    createNavigationTransport,
+    createWorkspaceDataTransport
   }
 }
 
