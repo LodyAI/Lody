@@ -1,9 +1,30 @@
 export type Locale = 'en' | 'zh'
 
-export function detectLocale(): Locale {
+export const LANGUAGE_STORAGE_KEY = 'lody-language'
+
+export function parseStoredLocale(value: unknown): Locale | null {
+  return value === 'en' || value === 'zh' ? value : null
+}
+
+export function detectSystemLocale(): Locale {
   if (typeof navigator === 'undefined') return 'en'
   const lang = (navigator.language || '').toLowerCase()
   return lang.startsWith('zh') ? 'zh' : 'en'
+}
+
+export function detectLocale(): Locale {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const raw = window.localStorage.getItem(LANGUAGE_STORAGE_KEY)
+      if (raw !== null) {
+        const parsed = parseStoredLocale(JSON.parse(raw))
+        if (parsed !== null) return parsed
+      }
+    }
+  } catch {
+    // Ignore unreadable storage and fall back to the system locale.
+  }
+  return detectSystemLocale()
 }
 
 export interface Copy {

@@ -193,7 +193,25 @@ describe('owner operations', () => {
       const store = prepared();
       expect(store.control(save(codex('second')))).toMatchObject({ ok: true });
       expect(setups(store)).toEqual({});
-      expect(configs(store.flock)[id]?.name).toBe('second');
+      const reopened = open();
+      expect(
+        reopened.control({ action: 'setup-cancel', operationId: operationId(), id })
+      ).toMatchObject({ ok: false, code: 'conflict' });
+      expect(configs(reopened.flock)[id]?.name).toBe('second');
+    });
+
+    it('honors cancellation racing an unchanged setup publication across restarts', () => {
+      const cancel = { action: 'setup-cancel', operationId: operationId(), id } as const;
+      finish(prepared());
+      const answer = open().control(cancel);
+      expect(answer).toEqual({ ok: true, id });
+      const reopened = open();
+      expect(reopened.control(cancel)).toEqual(answer);
+      expect(configs(reopened.flock)).toEqual({});
+      expect(reopened.control(save(codex('late'), null, { setup: true }))).toMatchObject({
+        ok: false,
+        code: 'conflict',
+      });
     });
 
     it('changes the finished Agent, also after a restart', () => {
@@ -207,14 +225,18 @@ describe('owner operations', () => {
 
     it('does not overwrite a change another device made to the finished Agent', () => {
       const store = prepared();
+      const cancel = { action: 'setup-cancel', operationId: operationId(), id } as const;
       finish(store);
       const listed = store.control({ action: 'list' });
-      const revision = listed.ok ? listed.configs![0]!.revision : 0;
+      const revision = listed.ok ? listed.configs?.[0]?.revision : undefined;
+      if (!revision) throw new Error('Expected the finished setup revision');
       expect(store.control(save(codex('elsewhere'), revision))).toMatchObject({ ok: true });
-      expect(store.control(save(codex('second'), null, { setup: true }))).toMatchObject({
+      const reopened = open();
+      expect(reopened.control(cancel)).toMatchObject({ ok: false, code: 'conflict' });
+      expect(reopened.control(save(codex('second'), null, { setup: true }))).toMatchObject({
         code: 'conflict',
       });
-      expect(configs(store.flock)[id]?.name).toBe('elsewhere');
+      expect(configs(open().flock)[id]?.name).toBe('elsewhere');
     });
 
     it('does not bring back an Agent deleted after its setup', () => {
@@ -227,6 +249,20 @@ describe('owner operations', () => {
         code: 'conflict',
       });
     });
+  });
+
+  it('does not reserve missing IDs or remove ordinary Agents through setup cancellation', () => {
+    const id = 'a' as AgentConfigId;
+    const store = open();
+    const cancel = () => store.control({ action: 'setup-cancel', operationId: operationId(), id });
+    expect(cancel()).toMatchObject({ ok: false, code: 'not-found' });
+    expect(store.control(save(draft(id)))).toMatchObject({ ok: true, revision: 1 });
+    expect(cancel()).toMatchObject({ ok: false, code: 'conflict' });
+    expect(configs(open().flock)[id]?.env).toEqual({ ANTHROPIC_API_KEY: SECRET });
+    expect(
+      store.control({ action: 'delete', operationId: operationId(), id, expectedRevision: 1 })
+    ).toMatchObject({ ok: true });
+    expect(configs(open().flock)).toEqual({});
   });
 
   it('queues a new builtin for setup and cancels it for good', () => {

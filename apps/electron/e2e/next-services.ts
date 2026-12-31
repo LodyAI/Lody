@@ -114,6 +114,87 @@ export async function verifyNextServices(first: Page, second: Page) {
   await terminals.getByTestId('next-terminal-item').click()
   await expect(canvas).toHaveAttribute('data-ready', 'true', wait)
   await canvas.locator('textarea').focus()
+
+  // Live preference updates from another window (real cross-window `storage` events)
+  // must keep the same xterm DOM node, preserve scrollback and typed input, and allow
+  // continuing on the active PTY.
+  const origPrefs = await second.evaluate(() => ({
+    lang: window.localStorage.getItem('lody-language'),
+    font: window.localStorage.getItem('lody-terminal-font-size')
+  }))
+  const origFontAttr = await canvas.getAttribute('data-font-size')
+  const origDocLang = await first.evaluate(() => document.documentElement.lang)
+  const nextLang = origDocLang.toLowerCase().startsWith('zh') ? 'en' : 'zh'
+  const nextFont = origFontAttr === '18' ? 14 : 18
+  const rows = canvas.locator('.xterm-rows')
+  let failed = false
+  try {
+    await first.evaluate(() => {
+      const el = document.querySelector('[data-testid="next-terminal-canvas"] .xterm')
+      if (!el) throw new Error('missing .xterm element')
+      Reflect.set(window, '__liveXtermRef', el)
+    })
+    await first.keyboard.type("printf 'BUF_%s\\n' KEEP")
+    await first.keyboard.press('Enter')
+    await expect(rows).toContainText('BUF_KEEP', wait)
+    await first.keyboard.type("printf 'LIVE_%s\\n' ")
+    await expect(rows).toContainText("printf 'LIVE_%s\\n'", wait)
+
+    await second.evaluate(
+      (prefs) => {
+        window.localStorage.setItem('lody-language', JSON.stringify(prefs.lang))
+        window.localStorage.setItem('lody-terminal-font-size', JSON.stringify(prefs.font))
+      },
+      { lang: nextLang, font: nextFont }
+    )
+    await expect(canvas).toHaveAttribute('data-font-size', String(nextFont), wait)
+    await expect
+      .poll(() => first.evaluate(() => document.documentElement.lang), wait)
+      .toBe(nextLang)
+    await expect(canvas).toHaveAttribute('data-ready', 'true')
+    expect(
+      await first.evaluate(() => {
+        const current = document.querySelector('[data-testid="next-terminal-canvas"] .xterm')
+        return current !== null && current === Reflect.get(window, '__liveXtermRef')
+      })
+    ).toBe(true)
+    await expect(rows).toContainText('BUF_KEEP')
+    await expect(rows).toContainText("printf 'LIVE_%s\\n'")
+
+    await first.keyboard.type('OK')
+    await first.keyboard.press('Enter')
+    await expect(rows).toContainText('LIVE_OK', wait)
+    expect(
+      await first.evaluate(() => {
+        const current = document.querySelector('[data-testid="next-terminal-canvas"] .xterm')
+        return current !== null && current === Reflect.get(window, '__liveXtermRef')
+      })
+    ).toBe(true)
+  } catch (error) {
+    failed = true
+    throw error
+  } finally {
+    await second
+      .evaluate((prefs) => {
+        if (prefs.lang === null) window.localStorage.removeItem('lody-language')
+        else window.localStorage.setItem('lody-language', prefs.lang)
+        if (prefs.font === null) window.localStorage.removeItem('lody-terminal-font-size')
+        else window.localStorage.setItem('lody-terminal-font-size', prefs.font)
+      }, origPrefs)
+      .catch(() => {})
+    await first
+      .evaluate(() => {
+        Reflect.deleteProperty(window, '__liveXtermRef')
+      })
+      .catch(() => {})
+    if (!failed && origFontAttr !== null) {
+      await expect(canvas).toHaveAttribute('data-font-size', origFontAttr, wait)
+      await expect
+        .poll(() => first.evaluate(() => document.documentElement.lang), wait)
+        .toBe(origDocLang)
+    }
+  }
+
   await first.keyboard.type('exit 17')
   await first.keyboard.press('Enter')
   await expect(terminals.getByTestId('next-terminal-exit')).toHaveAttribute('data-code', '17', wait)

@@ -15,8 +15,12 @@ mod automation_capacity;
 #[path = "automation_cancel.rs"]
 mod automation_cancel;
 
+#[path = "automation_settings.rs"]
+mod automation_settings;
+
 use crate::{SqliteDataLayout, map_sql_err, sha256_hex};
 use automation_cancel::cancel_receipt_tx;
+use automation_settings::read_session_settings_conn;
 use lody_ports::{
     AutomationActivityCursor, AutomationActivityPage, AutomationMatchResult,
     AutomationReceiptPatch, AutomationReceiptRecord, AutomationReceiptState,
@@ -2061,136 +2065,45 @@ impl AutomationStorePort for SqliteAutomationStore {
         settings: &Value,
         now_ms: i64,
     ) -> PortResult<Value> {
-        let Some(settings_obj) = settings.as_object() else {
-            return Err(PortError::new(
-                PortErrorKind::InvalidInput,
-                "settings must be a JSON object",
-            ));
-        };
+        automation_settings::configure_session_settings_impl(
+            self, scope, session_id, user_id, settings, now_ms,
+        )
+    }
+
+    fn read_session_settings_with_revisions(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        session_id: &SessionId,
+    ) -> PortResult<Value> {
         let conn_arc = self.connection_for(scope)?;
         let mut conn = conn_arc.lock();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(map_sql_err)?;
-
-        let activation_sequence: i64 = tx
-            .query_row("SELECT COALESCE(MAX(sequence), 0) FROM events", [], |r| {
-                r.get(0)
-            })
-            .map_err(map_sql_err)?;
-
-        let specs = [
-            (
-                "archiveAfterMerge",
-                "archive-after-merge",
-                vec!["github.pr.merged", "session.archive.enabled_with_merged_pr"],
-                "session.archive",
-                false,
-                8,
-            ),
-            (
-                "recoverCapacity",
-                "recover-capacity",
-                vec!["provider.quota.exhausted", "provider.model.overloaded"],
-                "agent.invoke",
-                true,
-                8,
-            ),
-            (
-                "compactWhenIdle",
-                "compact-idle",
-                vec!["session.turn.finalized"],
-                "session.compact",
-                false,
-                8,
-            ),
-            (
-                "autoDeliver",
-                "auto-deliver",
-                vec!["session.delivery.step"],
-                "agent.invoke",
-                false,
-                64,
-            ),
-        ];
-
-        for (field, policy_name, events, action, allow_capacity, max_corr) in specs {
-            let Some(val) = settings_obj.get(field) else {
-                continue;
-            };
-            let rule_id = automation_identity_json(&[
-                json!("session-policy"),
-                json!(&session_id.0),
-                json!(policy_name),
-            ]);
-            let prior_raw: Option<String> = tx
-                .query_row(
-                    "SELECT payload FROM rules WHERE id = ?1",
-                    params![&rule_id],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(map_sql_err)?;
-            let prior_rev = prior_raw
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                .and_then(|v| v.get("revision").and_then(Value::as_u64))
-                .unwrap_or(0);
-            let created_at = prior_raw
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                .and_then(|v| v.get("createdAt").and_then(Value::as_i64))
-                .unwrap_or(now_ms);
-            let enabled = val != &Value::Bool(false);
-            let options = if val.is_object() {
-                val.clone()
-            } else {
-                json!({})
-            };
-            let rule_doc = json!({
-                "id": rule_id,
-                "revision": prior_rev + 1,
-                "name": policy_name,
-                "ownerUserId": user_id.0,
-                "ownerMachineId": scope.machine_id.0,
-                "activationSequence": activation_sequence,
-                "scope": {
-                    "workspaceId": scope.workspace_id.0,
-                    "sessionId": session_id.0
-                },
-                "selector": { "types": events },
-                "enabled": enabled,
-                "handler": {
-                    "kind": "policy",
-                    "policy": policy_name,
-                    "options": options
-                },
-                "grants": {
-                    "actions": [action],
-                    "sessionIds": [session_id.0],
-                    "bindingIds": [],
-                    "agentRoleIds": [],
-                    "allowLinkedSession": false,
-                    "allowCapacityAttempt": allow_capacity
-                },
-                "budget": {
-                    "maxActionsPerEvent": 1,
-                    "maxInvocationsPerCorrelation": max_corr,
-                    "maxPendingActions": 128,
-                    "maxDepth": 8
-                },
-                "createdAt": created_at,
-                "updatedAt": now_ms
-            });
-            tx.execute(
-                "INSERT OR REPLACE INTO rules (id, payload) VALUES (?1, ?2)",
-                params![&rule_id, rule_doc.to_string()],
-            )
-            .map_err(map_sql_err)?;
-        }
-
+        let tx = conn.transaction().map_err(map_sql_err)?;
+        let settings =
+            automation_settings::read_session_settings_with_revisions_tx(&tx, &session_id.0)?;
         tx.commit().map_err(map_sql_err)?;
-        read_session_settings_conn(&conn, &session_id.0)
+        Ok(settings)
+    }
+
+    fn configure_session_settings_if(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        session_id: &SessionId,
+        user_id: &UserId,
+        settings: &Value,
+        expected: &Value,
+        expected_revision: u64,
+        now_ms: i64,
+    ) -> PortResult<Value> {
+        automation_settings::configure_session_settings_if_impl(
+            self,
+            scope,
+            session_id,
+            user_id,
+            settings,
+            expected,
+            expected_revision,
+            now_ms,
+        )
     }
 
     fn list_activities(
@@ -2942,55 +2855,6 @@ impl AutomationStorePort for SqliteAutomationStore {
 }
 
 use automation_capacity::query_enabled_policy_rules_conn;
-
-fn read_session_settings_conn(conn: &Connection, session_id: &str) -> PortResult<Value> {
-    let mut out = Map::new();
-    let specs = [
-        ("archiveAfterMerge", "archive-after-merge"),
-        ("recoverCapacity", "recover-capacity"),
-        ("compactWhenIdle", "compact-idle"),
-        ("autoDeliver", "auto-deliver"),
-    ];
-    for (field, policy_name) in specs {
-        let rule_id = automation_identity_json(&[
-            json!("session-policy"),
-            json!(session_id),
-            json!(policy_name),
-        ]);
-        let raw: Option<String> = conn
-            .query_row(
-                "SELECT payload FROM rules WHERE id = ?1",
-                params![&rule_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(map_sql_err)?;
-        let Some(raw) = raw else {
-            out.insert(field.to_string(), Value::Bool(false));
-            continue;
-        };
-        let parsed: Value = serde_json::from_str(&raw)
-            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-        let enabled = parsed
-            .get("enabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if !enabled {
-            out.insert(field.to_string(), Value::Bool(false));
-            continue;
-        }
-        let options = parsed
-            .pointer("/handler/options")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        if field == "compactWhenIdle" || field == "autoDeliver" {
-            out.insert(field.to_string(), options);
-        } else {
-            out.insert(field.to_string(), Value::Bool(true));
-        }
-    }
-    Ok(Value::Object(out))
-}
 
 #[cfg(test)]
 #[path = "automation_schema_tests.rs"]

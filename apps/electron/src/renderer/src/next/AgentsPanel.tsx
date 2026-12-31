@@ -64,6 +64,12 @@ type TextPack = {
   confirmDelete: (name: string) => string
   confirm: string
   cancel: string
+  rename: string
+  renameSave: string
+  renaming: string
+  renamePlaceholder: string
+  renamed: string
+  renameFailed: string
   apply: string
   applying: string
   clearModel: string
@@ -119,6 +125,12 @@ const EN_TEXT: TextPack = {
   confirmDelete: (name) => `Delete "${name}"?`,
   confirm: 'Confirm delete',
   cancel: 'Cancel',
+  rename: 'Rename',
+  renameSave: 'Save',
+  renaming: 'Saving…',
+  renamePlaceholder: 'Agent name',
+  renamed: 'Agent renamed.',
+  renameFailed: 'Rename failed.',
   apply: 'Apply to session',
   applying: 'Applying…',
   clearModel: 'Clear model',
@@ -175,6 +187,12 @@ const ZH_TEXT: TextPack = {
   confirmDelete: (name) => `确认删除「${name}」？`,
   confirm: '确认删除',
   cancel: '取消',
+  rename: '重命名',
+  renameSave: '保存',
+  renaming: '保存中…',
+  renamePlaceholder: 'Agent 名称',
+  renamed: '已重命名 Agent。',
+  renameFailed: '重命名失败。',
   apply: '应用到当前会话',
   applying: '应用中…',
   clearModel: '清除模型',
@@ -236,6 +254,16 @@ function newOperationId(): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
 }
 
+type RenameDraftState = {
+  configId: string
+  revision: number
+  value: string
+  operationId: string | null
+  fingerprint: string | null
+  error: string | null
+  conflict: boolean
+}
+
 export function AgentsPanel({ client, copy, sessionId, onClose, onChange }: AgentsPanelProps) {
   const zh = copy.send === '发送'
   const t = zh ? ZH_TEXT : EN_TEXT
@@ -271,9 +299,12 @@ export function AgentsPanel({ client, copy, sessionId, onClose, onChange }: Agen
   const [binaryLoading, setBinaryLoading] = useState(false)
 
   const [busyAction, setBusyAction] = useState<
-    'probe' | 'install' | 'rate' | 'delete' | 'apply' | null
+    'probe' | 'install' | 'rate' | 'delete' | 'apply' | 'rename' | null
   >(null)
   const [notice, setNotice] = useState<NoticeState>(null)
+  const renameBusyRef = useRef(false)
+  const renameOpRef = useRef(0)
+  const [renameDraft, setRenameDraft] = useState<RenameDraftState | null>(null)
 
   const [staged, setStaged] = useState<StagedSelection | null>(null)
   const selection =
@@ -320,6 +351,21 @@ export function AgentsPanel({ client, copy, sessionId, onClose, onChange }: Agen
         const id =
           preferred ?? (initial ? (sessionId ? res.currentAgentId : res.items[0]?.id) : prev?.id)
         return agentOnPage(res, id)
+      })
+      setRenameDraft((prev) => {
+        if (!prev || renameBusyRef.current) return prev
+        const latest = agentOnPage(res, prev.configId)
+        if (!latest) return null
+        if (latest.revision <= prev.revision) return prev
+        // After reloading a conflicted rename, keep typed input and re-anchor revision & opId.
+        return {
+          ...prev,
+          revision: latest.revision,
+          operationId: null,
+          fingerprint: null,
+          conflict: false,
+          error: null
+        }
       })
     } catch (err) {
       if (clientGenRef.current !== cGen || listGenRef.current !== lGen) return
@@ -459,6 +505,9 @@ export function AgentsPanel({ client, copy, sessionId, onClose, onChange }: Agen
     setBinary(null)
     setBinaryUnsupported(false)
     setDeleteConfirm(null)
+    setRenameDraft(null)
+    renameBusyRef.current = false
+    renameOpRef.current += 1
     setBusyAction(null)
     setNotice(null)
     clearStagedSession()
@@ -471,6 +520,8 @@ export function AgentsPanel({ client, copy, sessionId, onClose, onChange }: Agen
       binGenRef.current += 1
       configGenRef.current += 1
       sessionGenRef.current += 1
+      renameOpRef.current += 1
+      renameBusyRef.current = false
     }
   }, [client, sessionId])
 
@@ -487,6 +538,7 @@ export function AgentsPanel({ client, copy, sessionId, onClose, onChange }: Agen
     setCapError(null)
     setCapFailedAfter(undefined)
     setDeleteConfirm(null)
+    setRenameDraft((prev) => (prev && prev.configId === selectedId ? prev : null))
     setBusyAction(null)
     clearStagedSession()
     if (!selectedId || !selectedAgentType || !selectedCliType) {
@@ -613,6 +665,128 @@ export function AgentsPanel({ client, copy, sessionId, onClose, onChange }: Agen
       if (clientGenRef.current !== cGen || configGenRef.current !== cfgGen) return
       setNotice({ tone: 'error', text: errorText(err, zh) })
     } finally {
+      if (clientGenRef.current === cGen && configGenRef.current === cfgGen) setBusyAction(null)
+    }
+  }
+
+  const handleRenameOpen = () => {
+    if (!selected || busyAction !== null || renameBusyRef.current) return
+    setDeleteConfirm(null)
+    setNotice(null)
+    setRenameDraft({
+      configId: selected.id,
+      revision: selected.revision,
+      value: selected.name,
+      operationId: null,
+      fingerprint: null,
+      error: null,
+      conflict: false
+    })
+  }
+
+  const handleRenameSave = async () => {
+    if (
+      !selected ||
+      !renameDraft ||
+      renameDraft.conflict ||
+      busyAction !== null ||
+      renameBusyRef.current
+    ) {
+      return
+    }
+    if (renameDraft.configId !== selected.id) {
+      setRenameDraft(null)
+      return
+    }
+    const targetId = renameDraft.configId
+    const expectedRevision = renameDraft.revision
+    const nextName = renameDraft.value.trim()
+    const fingerprint = `${targetId}:${expectedRevision}:${nextName}`
+    const operationId =
+      renameDraft.operationId && renameDraft.fingerprint === fingerprint
+        ? renameDraft.operationId
+        : newOperationId()
+    const cGen = clientGenRef.current
+    const cfgGen = configGenRef.current
+    const opToken = ++renameOpRef.current
+    const isCurrent = () =>
+      mountedRef.current &&
+      activeClientRef.current === client &&
+      clientGenRef.current === cGen &&
+      configGenRef.current === cfgGen &&
+      renameOpRef.current === opToken
+
+    // Invalidate any earlier in-flight loadList so a stale snapshot cannot overwrite this rename.
+    listGenRef.current += 1
+    setListLoading(false)
+    renameBusyRef.current = true
+    setBusyAction('rename')
+    setNotice(null)
+    setRenameDraft((prev) =>
+      prev && prev.configId === targetId
+        ? { ...prev, value: nextName, operationId, fingerprint, error: null, conflict: false }
+        : prev
+    )
+    try {
+      // Validation (UUID, positive revision, 1..128 UTF-8 bytes, no C0/C1 controls) lives in agents-api.ts.
+      const res = await client.agents.rename(operationId, targetId, expectedRevision, nextName)
+      if (!isCurrent()) return
+      if (!res.ok) {
+        const rawCode = `${res.code ?? ''} ${res.error ?? ''}`.toLowerCase()
+        const isConflict = rawCode.includes('stale') || rawCode.includes('conflict')
+        const msg = isConflict
+          ? errorText('stale', zh)
+          : res.error
+            ? `${t.renameFailed} ${res.error}`
+            : res.code
+              ? errorText(res.code, zh)
+              : t.renameFailed
+        if (isConflict) {
+          listGenRef.current += 1
+          setListLoading(false)
+        }
+        setRenameDraft((prev) =>
+          prev && prev.configId === targetId ? { ...prev, error: msg, conflict: isConflict } : prev
+        )
+        setNotice({ tone: 'error', text: msg })
+        return
+      }
+      const nextRevision =
+        typeof res.revision === 'number' && Number.isSafeInteger(res.revision) && res.revision >= 1
+          ? res.revision
+          : expectedRevision
+      setRenameDraft(null)
+      setList((prev) =>
+        prev
+          ? {
+              ...prev,
+              items: prev.items.map((item) =>
+                item.id === targetId ? { ...item, name: nextName, revision: nextRevision } : item
+              )
+            }
+          : prev
+      )
+      setSelected((prev) =>
+        prev && prev.id === targetId ? { ...prev, name: nextName, revision: nextRevision } : prev
+      )
+      setNotice({ tone: 'ok', text: t.renamed })
+      onChange()
+      void loadList(listAfter)
+    } catch (err) {
+      if (!isCurrent()) return
+      const msg = errorText(err, zh)
+      const lower = (err instanceof Error ? err.message : String(err)).toLowerCase()
+      const isConflict = lower.includes('stale') || lower.includes('conflict')
+      if (isConflict) {
+        listGenRef.current += 1
+        setListLoading(false)
+      }
+      setRenameDraft((prev) =>
+        prev && prev.configId === targetId ? { ...prev, error: msg, conflict: isConflict } : prev
+      )
+      setNotice({ tone: 'error', text: msg })
+    } finally {
+      if (renameOpRef.current === opToken) renameBusyRef.current = false
       if (clientGenRef.current === cGen && configGenRef.current === cfgGen) setBusyAction(null)
     }
   }
@@ -984,6 +1158,15 @@ export function AgentsPanel({ client, copy, sessionId, onClose, onChange }: Agen
             <button
               type="button"
               className="nx-ag-btn nx-ag-focus"
+              data-testid="next-agent-rename"
+              disabled={busyAction !== null}
+              onClick={handleRenameOpen}
+            >
+              {t.rename}
+            </button>
+            <button
+              type="button"
+              className="nx-ag-btn nx-ag-focus"
               disabled={busyAction !== null}
               onClick={() => void handleRateLimits()}
             >
@@ -995,17 +1178,91 @@ export function AgentsPanel({ client, copy, sessionId, onClose, onChange }: Agen
               data-tone="danger"
               data-testid="nx-ag-delete"
               disabled={busyAction !== null}
-              onClick={() =>
+              onClick={() => {
+                setRenameDraft(null)
                 setDeleteConfirm({
                   configId: selected.id,
                   revision: selected.revision,
                   operationId: newOperationId()
                 })
-              }
+              }}
             >
               {t.delete}
             </button>
           </div>
+
+          {renameDraft && renameDraft.configId === selected.id ? (
+            <form
+              className="nx-ag-rename"
+              onSubmit={(event) => {
+                event.preventDefault()
+                void handleRenameSave()
+              }}
+            >
+              <input
+                type="text"
+                className="nx-ag-input nx-ag-focus"
+                data-testid="next-agent-name-input"
+                aria-label={t.renamePlaceholder}
+                placeholder={t.renamePlaceholder}
+                value={renameDraft.value}
+                disabled={busyAction === 'rename'}
+                autoFocus
+                onChange={(event) => {
+                  const value = event.target.value
+                  setRenameDraft((prev) =>
+                    prev && prev.configId === selected.id ? { ...prev, value, error: null } : prev
+                  )
+                }}
+                onKeyDown={(event) => {
+                  const composing =
+                    event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229
+                  if (composing && event.key === 'Enter') {
+                    event.preventDefault()
+                    return
+                  }
+                  if (event.key === 'Escape' && !composing) {
+                    event.preventDefault()
+                    setRenameDraft(null)
+                  }
+                }}
+              />
+              <div className="nx-ag-row-wrap">
+                <button
+                  type="submit"
+                  className="nx-ag-btn nx-ag-focus"
+                  data-tone="accent"
+                  data-testid="next-agent-rename-save"
+                  disabled={busyAction !== null || renameDraft.conflict}
+                >
+                  {busyAction === 'rename' ? t.renaming : t.renameSave}
+                </button>
+                {renameDraft.conflict ? (
+                  <button
+                    type="button"
+                    className="nx-ag-btn nx-ag-focus"
+                    disabled={listLoading || busyAction !== null}
+                    onClick={() => void loadList(listAfter)}
+                  >
+                    {t.refresh}
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  className="nx-ag-btn nx-ag-focus"
+                  disabled={busyAction === 'rename'}
+                  onClick={() => setRenameDraft(null)}
+                >
+                  {t.cancel}
+                </button>
+              </div>
+              {renameDraft.error ? (
+                <div className="nx-ag-notice" data-tone="error" role="alert">
+                  {renameDraft.error}
+                </div>
+              ) : null}
+            </form>
+          ) : null}
 
           {selected.cliType === 'builtin' && !binaryUnsupported ? (
             <div className="nx-ag-row">

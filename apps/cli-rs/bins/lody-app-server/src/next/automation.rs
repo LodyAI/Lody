@@ -1,11 +1,13 @@
 //! Bounded local automation adapter for Desktop Next (`nextAutomation`).
 //!
 //! Exposes only SQLite-paginated run history (`AutomationActivities`), sanitized
-//! wait inspection, per-session settings, and cancellation of an inspected
-//! wait or its unsubmitted continuation by the verified local plaintext owner.
+//! wait inspection, per-session settings, toggling the two safe boolean policy
+//! flags (`recoverCapacity`, `archiveAfterMerge`), and cancellation of an
+//! inspected wait or its unsubmitted continuation by the verified local plaintext
+//! owner.
 
 use super::{Host, Owner, parse, wire};
-use lody_app::{AppQuery, AppResponse, VerifiedPrincipal};
+use lody_app::{AppQuery, AppResponse, VerifiedPrincipal, local_roost};
 use lody_app_protocol::next::{Error, SessionId};
 use lody_ports::{
     AutomationActivityCursor, AutomationWaitState, PortError, PortErrorKind, is_local_workspace_id,
@@ -18,6 +20,7 @@ use std::sync::Arc;
 const DEFAULT_ACTIVITY_LIMIT: usize = 20;
 const MAX_ACTIVITY_LIMIT: usize = 50;
 const MAX_ITEM_ID_BYTES: usize = 128;
+const MAX_JS_SAFE_INT: u64 = 9_007_199_254_740_991;
 
 const SAFE_WAIT_KEYS: &[&str] = &[
     "id",
@@ -48,6 +51,22 @@ where
     T::deserialize(deserializer).map(Some)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum AutomationFlagKey {
+    RecoverCapacity,
+    ArchiveAfterMerge,
+}
+
+impl AutomationFlagKey {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::RecoverCapacity => "recoverCapacity",
+            Self::ArchiveAfterMerge => "archiveAfterMerge",
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
 enum AutomationRequest {
@@ -64,6 +83,14 @@ enum AutomationRequest {
     Show { item_id: String },
     #[serde(rename_all = "camelCase")]
     Settings { session_id: SessionId },
+    #[serde(rename_all = "camelCase")]
+    Configure {
+        session_id: SessionId,
+        key: AutomationFlagKey,
+        expected: bool,
+        enabled: bool,
+        expected_revision: u64,
+    },
     #[serde(rename_all = "camelCase")]
     Cancel {
         item_id: String,
@@ -117,6 +144,21 @@ fn validate_request(req: &AutomationRequest) -> Result<(), Error> {
             }
             Ok(())
         }
+        AutomationRequest::Configure {
+            session_id,
+            expected,
+            enabled,
+            expected_revision,
+            ..
+        } => {
+            if !is_valid_token(&session_id.0, MAX_ITEM_ID_BYTES)
+                || expected == enabled
+                || *expected_revision > MAX_JS_SAFE_INT
+            {
+                return Err(Error::InvalidRequest);
+            }
+            Ok(())
+        }
         AutomationRequest::Cancel {
             item_id,
             session_id,
@@ -134,13 +176,84 @@ fn validate_request(req: &AutomationRequest) -> Result<(), Error> {
             if !eligible
                 || !is_valid_token(item_id, MAX_ITEM_ID_BYTES)
                 || !is_valid_token(&session_id.0, MAX_ITEM_ID_BYTES)
-                || !(0..=9_007_199_254_740_991).contains(expected_updated_at)
+                || !(0..=MAX_JS_SAFE_INT as i64).contains(expected_updated_at)
             {
                 return Err(Error::InvalidRequest);
             }
             Ok(())
         }
     }
+}
+
+fn check_configure_target(
+    session_id: &SessionId,
+    meta: &Map<String, Value>,
+    owner: &Owner,
+) -> Result<(), Error> {
+    if !local_roost::visible(&session_id.0, meta, &owner.user.0, &owner.machine.0) {
+        return Err(Error::Unauthorized);
+    }
+    if local_roost::archived(meta) {
+        return Err(Error::InvalidRequest);
+    }
+    Ok(())
+}
+
+fn read_safe_revision(obj: &Map<String, Value>, key: &str) -> Result<u64, Error> {
+    obj.get(key)
+        .and_then(Value::as_u64)
+        .filter(|&rev| rev <= MAX_JS_SAFE_INT)
+        .ok_or(Error::Unconfirmed)
+}
+
+fn project_settings_response(
+    session_id: &SessionId,
+    mut payload: Value,
+) -> Result<(Value, u64, u64), Error> {
+    let obj = payload.as_object_mut().ok_or(Error::Unconfirmed)?;
+    let rev_val = obj.remove("revisions").ok_or(Error::Unconfirmed)?;
+    let rev_obj = rev_val.as_object().ok_or(Error::Unconfirmed)?;
+    if rev_obj.len() != 2 {
+        return Err(Error::Unconfirmed);
+    }
+    let recover_rev = read_safe_revision(rev_obj, AutomationFlagKey::RecoverCapacity.as_str())?;
+    let archive_rev = read_safe_revision(rev_obj, AutomationFlagKey::ArchiveAfterMerge.as_str())?;
+    let out = json!({
+        "op": "settings",
+        "sessionId": session_id,
+        "settings": payload,
+        "revisions": {
+            "recoverCapacity": recover_rev,
+            "archiveAfterMerge": archive_rev,
+        },
+    });
+    Ok((out, recover_rev, archive_rev))
+}
+
+fn project_configured_settings(
+    session_id: &SessionId,
+    key: AutomationFlagKey,
+    enabled: bool,
+    expected_revision: u64,
+    payload: Value,
+) -> Result<Value, Error> {
+    if payload
+        .as_object()
+        .and_then(|obj| obj.get(key.as_str()))
+        .and_then(Value::as_bool)
+        != Some(enabled)
+    {
+        return Err(Error::Unconfirmed);
+    }
+    let (out, recover_rev, archive_rev) = project_settings_response(session_id, payload)?;
+    let updated_rev = match key {
+        AutomationFlagKey::RecoverCapacity => recover_rev,
+        AutomationFlagKey::ArchiveAfterMerge => archive_rev,
+    };
+    if updated_rev <= expected_revision {
+        return Err(Error::Unconfirmed);
+    }
+    Ok(out)
 }
 
 fn map_automation_error(err: PortError) -> Error {
@@ -315,25 +428,32 @@ async fn execute_automation(
             Ok(json!({ "op": "show", "item": item }))
         }
         AutomationRequest::Settings { session_id } => {
-            let resp = runtime
-                .query_async(
+            let payload = runtime
+                .local_automation_settings(caller, &owner.machine, &owner.ws, &session_id)
+                .await
+                .map_err(map_automation_error)?;
+            project_settings_response(&session_id, payload).map(|(out, _, _)| out)
+        }
+        AutomationRequest::Configure {
+            session_id,
+            key,
+            expected,
+            enabled,
+            expected_revision,
+        } => {
+            let payload = runtime
+                .configure_local_automation_flag(
                     caller,
-                    AppQuery::AutomationSettings {
-                        workspace_id: owner.ws.clone(),
-                        invoking_session_id: None,
-                        target_session_id: Some(session_id.clone()),
-                    },
+                    &owner.machine,
+                    &owner.ws,
+                    &session_id,
+                    key.as_str(),
+                    expected,
+                    expected_revision,
                 )
                 .await
                 .map_err(map_automation_error)?;
-            let AppResponse::AutomationResult { payload } = resp else {
-                return Err(Error::Unconfirmed);
-            };
-            Ok(json!({
-                "op": "settings",
-                "sessionId": session_id,
-                "settings": payload,
-            }))
+            project_configured_settings(&session_id, key, enabled, expected_revision, payload)
         }
         AutomationRequest::Cancel {
             item_id,
@@ -379,12 +499,17 @@ impl Host {
         let runtime = self.server.agent_subsystem.active_runtime();
         self.verify().await?;
         let runtime = runtime.ok_or(Error::Busy)?;
+        let is_configure = matches!(req, AutomationRequest::Configure { .. });
+        let is_write = is_configure || matches!(req, AutomationRequest::Cancel { .. });
         let scoped_session = match &req {
             AutomationRequest::Activities {
                 session_id: Some(sid),
                 ..
             }
             | AutomationRequest::Settings { session_id: sid }
+            | AutomationRequest::Configure {
+                session_id: sid, ..
+            }
             | AutomationRequest::Cancel {
                 session_id: sid, ..
             } => Some(sid.clone()),
@@ -394,9 +519,12 @@ impl Host {
             | AutomationRequest::Show { .. } => None,
         };
         if let Some(ref sid) = scoped_session {
-            self.session(sid)?;
+            let meta = self.session(sid)?;
+            if is_configure {
+                check_configure_target(sid, &meta, &self.owner)?;
+            }
         }
-        if matches!(req, AutomationRequest::Cancel { .. }) {
+        if is_write {
             let active = self.server.agent_subsystem.active_runtime();
             if self.cancel.is_cancelled() {
                 return Err(Error::Closed);
@@ -409,7 +537,10 @@ impl Host {
         let value = execute_automation(&runtime, &caller, &self.owner, req).await?;
         self.verify().await?;
         if let Some(ref sid) = scoped_session {
-            self.session(sid)?;
+            let meta = self.session(sid)?;
+            if is_configure && local_roost::archived(&meta) {
+                return Err(Error::Stale);
+            }
         } else if let Some(item) = value.get("item") {
             let id = item
                 .get("sessionId")

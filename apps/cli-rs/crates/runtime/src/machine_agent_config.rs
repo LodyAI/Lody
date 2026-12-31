@@ -56,6 +56,8 @@ const LOCAL_AGENT_CONFIG_SETUP_CAPABILITIES: &[&str] =
 const PROVIDER_SETUP_UNSUPPORTED_MSG: &str =
     "Provider setup is not supported on local machine RPC.";
 const PROVIDER_SETUP_JOB_TIMEOUT: Duration = Duration::from_secs(310);
+const LOCAL_AGENT_RENAME_MAX_ID_BYTES: usize = 256;
+const LOCAL_AGENT_RENAME_MAX_NAME_BYTES: usize = 128;
 pub(crate) fn list_dsh_providers(
     runtime: &DaemonRuntime,
     workspace_id: Option<&WorkspaceId>,
@@ -111,7 +113,7 @@ pub(crate) fn control_machine_agent_config(
     authorize_machine_agent_config_caller(caller, workspace_id)?;
 
     let parsed = parse_machine_agent_config_rpc_params(&params)?;
-    let (action, mut normalized, setup_requested) = match parsed {
+    let (action, normalized, setup_requested) = match parsed {
         ParsedMachineAgentConfigRpc::Exchange { .. } => {
             return Err(PortError::new(
                 PortErrorKind::CapabilityUnavailable,
@@ -157,39 +159,150 @@ pub(crate) fn control_machine_agent_config(
         }));
     }
 
-    normalized["_now"] = json!(runtime.deps.clock.now_epoch_ms().as_u64());
-    let capabilities = if has_setup_checker {
+    let notify_on_ok = !matches!(action.as_str(), "list" | "approvals");
+    let outcome = execute_agent_config_op(
+        runtime,
+        dp.as_ref(),
+        workspace_id,
+        normalized,
+        notify_on_ok,
+        true,
+    )?;
+    if notify_on_ok
+        && outcome.get("ok").and_then(Value::as_bool) == Some(true)
+        && has_setup_checker
+        && (setup_requested || matches!(action.as_str(), "setup-retry" | "setup-cancel"))
+    {
+        kick_provider_setup_worker(runtime, workspace_id, Arc::clone(dp));
+    }
+
+    Ok(outcome)
+}
+
+fn execute_agent_config_op(
+    runtime: &DaemonRuntime,
+    dp: &dyn DataPlaneSyncPort,
+    workspace_id: &WorkspaceId,
+    mut op: Value,
+    notify_on_ok: bool,
+    include_error_msg: bool,
+) -> PortResult<Value> {
+    op["_now"] = json!(runtime.deps.clock.now_epoch_ms().as_u64());
+    let capabilities = if runtime.provider_setup_checker.read().is_some() {
         LOCAL_AGENT_CONFIG_SETUP_CAPABILITIES
     } else {
         LOCAL_AGENT_CONFIG_CAPABILITIES
     };
-
-    let outcome =
-        match dp.control_machine_agents_with_capabilities(workspace_id, normalized, capabilities) {
-            Ok(val) => val,
-            Err(err) if err.kind == PortErrorKind::Unavailable => {
-                return Ok(json!({
-                    "ok": false,
-                    "code": "unavailable",
-                    "error": err.message,
-                }));
-            }
-            Err(err) => return Err(err),
-        };
-
-    if !matches!(action.as_str(), "list" | "approvals")
-        && outcome.get("ok").and_then(Value::as_bool) == Some(true)
+    let outcome = match dp.control_machine_agents_with_capabilities(workspace_id, op, capabilities)
     {
+        Ok(val) => val,
+        Err(err) if err.kind == PortErrorKind::Unavailable => {
+            let mut body = json!({ "ok": false, "code": "unavailable" });
+            if include_error_msg {
+                body["error"] = json!(err.message);
+            }
+            return Ok(body);
+        }
+        Err(err) => return Err(err),
+    };
+    if notify_on_ok && outcome.get("ok").and_then(Value::as_bool) == Some(true) {
         runtime.schedule_workspace_profile_reconcile(workspace_id);
         notify_agent_config_rooms_changed(runtime, workspace_id);
-        if has_setup_checker
-            && (setup_requested || matches!(action.as_str(), "setup-retry" | "setup-cancel"))
-        {
-            kick_provider_setup_worker(runtime, workspace_id, Arc::clone(dp));
-        }
     }
-
     Ok(outcome)
+}
+
+fn validate_rename_text<'a>(raw: &'a str, max_bytes: usize, label: &str) -> PortResult<&'a str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > max_bytes || trimmed.chars().any(char::is_control) {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("{label} must be 1..={max_bytes} UTF-8 bytes without control characters"),
+        ));
+    }
+    Ok(trimmed)
+}
+
+impl DaemonRuntime {
+    /// Renames a local machine Agent config for the plaintext local owner without
+    /// expanding the public `machine/agent-config` RPC surface.
+    pub fn rename_local_machine_agent(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        operation_id: &str,
+        config_id: &str,
+        expected_revision: u64,
+        name: &str,
+    ) -> PortResult<Value> {
+        self.ensure_not_shutting_down()?;
+        if !caller.has_local_host_authority()
+            || !(workspace_id.0 == LOCAL_WORKSPACE_ID
+                || lody_ports::is_local_workspace_id(&workspace_id.0))
+        {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "local agent rename requires local host authority",
+            ));
+        }
+        authorize_machine_agent_config_caller(caller, workspace_id)?;
+        let op_id = uuid::Uuid::parse_str(operation_id)
+            .ok()
+            .filter(|_| operation_id.len() == 36)
+            .map(|u| u.hyphenated().to_string())
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "operationId must be a valid UUID",
+                )
+            })?;
+        let id = validate_rename_text(config_id, LOCAL_AGENT_RENAME_MAX_ID_BYTES, "configId")?;
+        if expected_revision == 0 {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "expectedRevision must be a positive integer",
+            ));
+        }
+        let trimmed_name = validate_rename_text(name, LOCAL_AGENT_RENAME_MAX_NAME_BYTES, "name")?;
+
+        let dp = self.data_plane.as_ref().ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Unavailable,
+                "local data plane is not attached to runtime",
+            )
+        })?;
+        verify_workspace_and_owner(self, dp.as_ref(), caller, workspace_id)?;
+        if !matches!(
+            self.resolve_workspace_mode(workspace_id)?,
+            WorkspaceSecurityMode::Plaintext
+        ) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "local agent rename requires a plaintext workspace",
+            ));
+        }
+
+        let op = json!({
+            "action": "_rename",
+            "operationId": op_id,
+            "id": id,
+            "expectedRevision": expected_revision,
+            "name": trimmed_name,
+        });
+        let outcome = execute_agent_config_op(self, dp.as_ref(), workspace_id, op, true, false)?;
+        let mut out = serde_json::Map::new();
+        out.insert(
+            "ok".to_string(),
+            Value::Bool(outcome.get("ok").and_then(Value::as_bool).unwrap_or(false)),
+        );
+        if let Some(rev) = outcome.get("revision").and_then(Value::as_u64) {
+            out.insert("revision".to_string(), Value::from(rev));
+        }
+        if let Some(code) = outcome.get("code").and_then(Value::as_str) {
+            out.insert("code".to_string(), Value::String(code.to_string()));
+        }
+        Ok(Value::Object(out))
+    }
 }
 
 fn kick_provider_setup_worker(
@@ -846,4 +959,124 @@ fn is_local_workspace_row(row: &Value, ws_id: &str) -> bool {
     ws_id == LOCAL_WORKSPACE_ID
         || lody_ports::is_local_workspace_id(ws_id)
         || row.get("slug").and_then(Value::as_str) == Some("local")
+}
+
+#[cfg(test)]
+mod rename_local_agent_tests {
+    use super::*;
+    use lody_engine::{LoroEngineHub, RepoEngineClient};
+    use lody_ports::{MachineId, SessionId, UserId};
+
+    #[test]
+    fn rename_enforces_authority_validation_cas_receipts_and_sanitizes_output() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mid = MachineId("m-ren".to_string());
+        let ws = WorkspaceId("local".to_string());
+        let hub = LoroEngineHub::open_dir(dir.path(), mid.clone()).expect("open hub");
+        let mut deps = crate::test_support::noop_deps(mid);
+        deps.engine = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
+        let runtime = DaemonRuntime::with_settling_timeout(deps, Duration::from_secs(2))
+            .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>)
+            .with_data_dir(dir.path().to_path_buf());
+        let caller = VerifiedPrincipal::LocalHost {
+            caller_pid: None,
+            account_id: Some(UserId("local".to_string())),
+        };
+        let saved = control_machine_agent_config(
+            &runtime,
+            &caller,
+            &ws,
+            json!({
+                "action": "save",
+                "operationId": "00000000-0000-4000-8000-000000000001",
+                "expectedRevision": null,
+                "config": {
+                    "id": "cfg-1",
+                    "name": "Old Name",
+                    "machineId": "m-ren",
+                    "cliType": "builtin",
+                    "agentType": "claude",
+                    "env": { "API_KEY": "secret" },
+                }
+            }),
+        )
+        .expect("save ok");
+        assert_eq!(saved["ok"], true);
+        let rev = saved["revision"].as_u64().expect("saved revision");
+
+        let op_id = "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE";
+        let renamed = runtime
+            .rename_local_machine_agent(&caller, &ws, op_id, " cfg-1 ", rev, "  New Name  ")
+            .expect("rename ok");
+        assert_eq!(renamed, json!({ "ok": true, "revision": rev + 1 }));
+        assert_eq!(
+            runtime
+                .rename_local_machine_agent(
+                    &caller,
+                    &ws,
+                    &op_id.to_lowercase(),
+                    "cfg-1",
+                    rev,
+                    "New Name"
+                )
+                .expect("idempotent replay"),
+            renamed
+        );
+        let mismatch = runtime
+            .rename_local_machine_agent(&caller, &ws, op_id, "cfg-1", rev, "Different")
+            .expect("fingerprint conflict");
+        assert_eq!(mismatch["ok"], false);
+        assert!(mismatch.get("code").is_some());
+        let stale = runtime
+            .rename_local_machine_agent(
+                &caller,
+                &ws,
+                "11111111-2222-4333-8444-555555555555",
+                "cfg-1",
+                rev,
+                "Stale",
+            )
+            .expect("stale cas");
+        assert_eq!(stale["ok"], false);
+
+        let listed =
+            control_machine_agent_config(&runtime, &caller, &ws, json!({ "action": "list" }))
+                .expect("list ok");
+        let cfg = listed["configs"]
+            .as_array()
+            .and_then(|a| a.first())
+            .expect("cfg");
+        assert_eq!(cfg["name"], "New Name");
+
+        let agent_caller = VerifiedPrincipal::AgentSession {
+            workspace_id: ws.clone(),
+            session_id: SessionId("s-1".to_string()),
+            machine_id: MachineId("m-ren".to_string()),
+            account_id: Some(UserId("local".to_string())),
+        };
+        assert_eq!(
+            runtime
+                .rename_local_machine_agent(&agent_caller, &ws, op_id, "cfg-1", rev + 1, "X")
+                .expect_err("forbid")
+                .kind,
+            PortErrorKind::Forbidden
+        );
+        for (bad_op, bad_rev, bad_name) in [
+            ("bad-uuid", 1, "Ok"),
+            ("22222222-3333-4444-8555-666666666666", 0, "Ok"),
+            ("22222222-3333-4444-8555-666666666666", 1, "   "),
+            ("22222222-3333-4444-8555-666666666666", 1, "Bad\nName"),
+        ] {
+            assert_eq!(
+                runtime
+                    .rename_local_machine_agent(&caller, &ws, bad_op, "cfg-1", bad_rev, bad_name)
+                    .expect_err("invalid")
+                    .kind,
+                PortErrorKind::InvalidInput
+            );
+        }
+        assert!(parse_machine_agent_config_rpc_params(&json!({
+            "action": "_rename", "operationId": op_id, "id": "cfg-1", "expectedRevision": 1, "name": "Ok"
+        })).is_err());
+    }
 }

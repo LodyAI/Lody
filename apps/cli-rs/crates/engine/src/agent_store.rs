@@ -161,8 +161,64 @@ fn invalid() -> Value {
 fn conflict() -> Value {
     json!({"ok":false,"code":"conflict","error":"This Agent changed on another device."})
 }
+fn operation_conflict() -> Value {
+    json!({"ok":false,"code":"conflict","error":"operationId was already used with different parameters."})
+}
 fn missing() -> Value {
     json!({"ok":false,"code":"not-found","error":"This entry no longer exists."})
+}
+fn parse_rename_op(op: &Value) -> Option<(String, String, u64, String)> {
+    let o = op.as_object()?;
+    let allowed = [
+        "action",
+        "operationId",
+        "id",
+        "expectedRevision",
+        "name",
+        "_now",
+    ];
+    if o.keys().any(|k| !allowed.contains(&k.as_str()))
+        || o.get("_now").is_some_and(|v| v.as_u64().is_none())
+    {
+        return None;
+    }
+    let op_id = o.get("operationId").and_then(Value::as_str).filter(|s| {
+        s.len() == 36
+            && s.bytes().enumerate().all(|(i, b)| {
+                if matches!(i, 8 | 13 | 18 | 23) {
+                    b == b'-'
+                } else {
+                    b.is_ascii_hexdigit()
+                }
+            })
+    })?;
+    let id = o
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|v| !v.trim().is_empty() && v.len() <= 256)?;
+    let rev = o
+        .get("expectedRevision")
+        .and_then(Value::as_u64)
+        .filter(|&n| n >= 1)?;
+    let name = o
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && v.len() <= 128 && !v.chars().any(char::is_control))?;
+    Some((op_id.to_owned(), id.to_owned(), rev, name.to_owned()))
+}
+fn rename_fingerprint(id: &str, rev: u64, name: &str) -> String {
+    let p = json!({"action":"_rename","id":id,"expectedRevision":rev,"name":name});
+    hex::encode(Sha256::digest(p.to_string().as_bytes()))
+}
+fn wrap_rename_receipt(fp: String, result: &Value) -> Value {
+    json!({"_rename": fp, "result": result})
+}
+fn unwrap_rename_receipt(v: &Value) -> Option<(&str, &Value)> {
+    let o = v.as_object()?;
+    (o.len() == 2)
+        .then(|| Some((o.get("_rename")?.as_str()?, o.get("result")?)))
+        .flatten()
 }
 
 fn strip_display_only_fields(c: &mut Value) {
@@ -479,6 +535,43 @@ impl AgentStore {
             self.setup_revisions.remove(id);
         }
         json!({"ok":true,"id":id,"revision":self.sequence})
+    }
+    fn apply_rename(
+        &mut self,
+        id: &str,
+        expected_rev: u64,
+        name: &str,
+        mid: &str,
+    ) -> (Value, bool) {
+        if self.deleted.contains(id)
+            || self.has_pending_review(id)
+            || self.get("providerSetup", id).is_some()
+        {
+            return (conflict(), false);
+        }
+        let (Some(mut c), Some(current)) = (
+            self.get("agentConfig", id).cloned(),
+            self.revisions.get(id).copied(),
+        ) else {
+            return (missing(), false);
+        };
+        if !valid_migrated_agent_config(&c, id, mid) || current != expected_rev {
+            return (conflict(), false);
+        }
+        if c.get("name").and_then(Value::as_str) == Some(name) {
+            return (json!({"ok":true,"id":id,"revision":current}), false);
+        }
+        let Some(obj) = c.as_object_mut() else {
+            return (conflict(), false);
+        };
+        obj.insert("name".into(), json!(name));
+        // A user edit ends the setup window. Both Rust and older Node stores
+        // accept a null-revision save while the setup marker matches.
+        self.setup_revisions.remove(id);
+        self.sequence += 1;
+        self.revisions.insert(id.into(), self.sequence);
+        self.put("agentConfig", id, c);
+        (json!({"ok":true,"id":id,"revision":self.sequence}), true)
     }
     pub(crate) fn apply(&mut self, mut op: Value, mid: &str, now: u64) -> Value {
         let action = op["action"].as_str().unwrap_or_default().to_owned();
@@ -1311,6 +1404,34 @@ impl LoroEngineHub {
                 *store = next;
                 json!({"ok":true})
             }
+            Some("_rename") => {
+                let Some((op_id, id, rev, name)) = parse_rename_op(&op) else {
+                    return Ok(invalid());
+                };
+                let fp = rename_fingerprint(&id, rev, &name);
+                if let Some(prev) = store.operations.iter().find(|r| r.id == op_id) {
+                    return Ok(match unwrap_rename_receipt(&prev.result) {
+                        Some((saved_fp, res)) if saved_fp == fp => res.clone(),
+                        _ => operation_conflict(),
+                    });
+                }
+                let mut next = store.clone();
+                let (result, changed) = next.apply_rename(&id, rev, &name, mid);
+                let stored = wrap_rename_receipt(fp, &result);
+                next.operations.push_back(Receipt {
+                    id: op_id,
+                    result: stored,
+                });
+                while next.operations.len() > 256 {
+                    next.operations.pop_front();
+                }
+                next.persist(&file)?;
+                *store = next;
+                if !changed {
+                    return Ok(result);
+                }
+                result
+            }
             _ => {
                 let Some(id) = op["operationId"]
                     .as_str()
@@ -1320,6 +1441,9 @@ impl LoroEngineHub {
                     return Ok(invalid());
                 };
                 if let Some(prev) = store.operations.iter().find(|r| r.id == id) {
+                    if unwrap_rename_receipt(&prev.result).is_some() {
+                        return Ok(operation_conflict());
+                    }
                     prev.result.clone()
                 } else {
                     let mut next = store.clone();
@@ -2072,5 +2196,415 @@ mod republish_tests {
             "non-plain shared config in encrypted workspace must never enter runnable configs"
         );
         assert_eq!(listed["pendingReview"][0]["id"], "cfg-shared-secret");
+    }
+
+    fn rename_op(op_id: &str, id: &str, rev: Value, name: &str, now: u64) -> Value {
+        json!({"action":"_rename","operationId":op_id,"id":id,"expectedRevision":rev,"name":name,"_now":now})
+    }
+    fn patch_json(path: &Path, f: impl FnOnce(&mut Value)) {
+        let mut raw: Value = serde_json::from_slice(&fs::read(path).expect("read")).expect("json");
+        f(&mut raw);
+        fs::write(path, serde_json::to_vec(&raw).expect("encode")).expect("write");
+    }
+
+    #[test]
+    fn rename_preserves_fields_and_clock_clears_setup_marker_and_hides_receipt_wrapper() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mid, ws) = ("m-ren-keep", WorkspaceId("local".into()));
+        let mf_room = RoomKey::flock(format!("{}:mf:{mid}", ws.0));
+        let hub = LoroEngineHub::open_dir(dir.path(), MachineId(mid.into())).expect("open");
+        let saved = hub
+            .control_agents_with_capabilities(
+                &ws,
+                json!({
+                    "action": "save", "operationId": "10000000-0000-4000-8000-000000000001",
+                    "expectedRevision": null, "_now": 1000,
+                    "config": {
+                        "id": "cfg-custom", "machineId": mid, "name": "Old Custom",
+                        "cliType": "custom", "agentType": "my-acp",
+                        "customAcp": {"command":"/bin/acp","args":["--flag"]},
+                        "runtimeOverrides": {"extra":"v1"}, "options": {"model":"fast"},
+                        "limits": {"rpm":12}, "createdAt": 900, "updatedAt": 1000,
+                        "env": {"API_KEY":"sk-top-secret"}, "customExtra": {"nested":[1,2]}
+                    }
+                }),
+                &[],
+            )
+            .expect("save");
+        let rev1 = saved["revision"].as_u64().expect("rev1");
+        let rev2 = rev1 + 1;
+        let path = hub.owner_file(&ws).expect("owner file").path;
+        drop(hub);
+        patch_json(&path, |raw| {
+            raw["rows"]
+                .as_array_mut()
+                .expect("rows")
+                .push(json!({"key":["rateLimit","cfg-custom"],"value":{"rpm":12}}));
+            raw["setupRevisions"]["cfg-custom"] = json!(rev1);
+        });
+        let hub = LoroEngineHub::open_dir(dir.path(), MachineId(mid.into())).expect("reopen");
+        let op_id = "10000000-0000-4000-8000-000000000002";
+        let renamed = hub
+            .control_agents_with_capabilities(
+                &ws,
+                rename_op(op_id, "cfg-custom", json!(rev1), "  New Custom  ", 1001),
+                &[],
+            )
+            .expect("rename");
+        assert_eq!(
+            renamed,
+            json!({"ok":true,"id":"cfg-custom","revision":rev2})
+        );
+        assert!(renamed.get("_rename").is_none());
+
+        let after: Value = serde_json::from_slice(&fs::read(&path).expect("read")).expect("json");
+        assert_eq!(after["revisions"]["cfg-custom"], rev2);
+        assert!(after["setupRevisions"].get("cfg-custom").is_none());
+        let rc = after["operations"]
+            .as_array()
+            .expect("ops")
+            .iter()
+            .find(|r| r["id"] == op_id)
+            .expect("rc");
+        assert!(rc.get("fingerprint").is_none());
+        assert_eq!(rc["result"]["result"], renamed);
+        assert!(
+            rc["result"]["_rename"]
+                .as_str()
+                .is_some_and(|s| s.len() == 64)
+        );
+
+        let rows = after["rows"].as_array().expect("rows");
+        let cfg = &rows
+            .iter()
+            .find(|r| r["key"] == json!(["agentConfig", "cfg-custom"]))
+            .expect("cfg")["value"];
+        for (k, v) in [
+            ("name", json!("New Custom")),
+            ("customAcp", json!({"command":"/bin/acp","args":["--flag"]})),
+            ("runtimeOverrides", json!({"extra":"v1"})),
+            ("options", json!({"model":"fast"})),
+            ("limits", json!({"rpm":12})),
+            ("createdAt", json!(900)),
+            ("updatedAt", json!(1000)),
+            ("customExtra", json!({"nested":[1,2]})),
+        ] {
+            assert_eq!(cfg[k], v, "field {k}");
+        }
+        assert_eq!(cfg["env"]["API_KEY"], "sk-top-secret");
+        assert!(
+            rows.iter()
+                .any(|r| r["key"] == json!(["rateLimit", "cfg-custom"])
+                    && r["value"] == json!({"rpm":12}))
+        );
+        let pub_row = hub
+            .flock_get_optional(&ws, &mf_room, &["agentConfig", "cfg-custom"])
+            .expect("get")
+            .expect("row");
+        assert_eq!(pub_row["name"], "New Custom");
+        assert!(pub_row["env"].get("API_KEY").is_none());
+        let noop = hub
+            .control_agents_with_capabilities(
+                &ws,
+                rename_op(
+                    "10000000-0000-4000-8000-000000000003",
+                    "cfg-custom",
+                    json!(rev2),
+                    "New Custom",
+                    1002,
+                ),
+                &[],
+            )
+            .expect("noop");
+        assert_eq!(noop, json!({"ok":true,"id":"cfg-custom","revision":rev2}));
+    }
+
+    #[test]
+    fn rename_rejects_late_setup_save_and_cancel_after_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mid, ws) = ("m-ren-setup", WorkspaceId("local".into()));
+        let open = || LoroEngineHub::open_dir(dir.path(), MachineId(mid.into())).expect("open");
+        let hub = open();
+        let id = "cfg-setup";
+        let mut setup = save_op(
+            "30000000-0000-4000-8000-000000000001",
+            id,
+            "Initial",
+            mid,
+            Value::Null,
+        );
+        setup["setup"] = json!(true);
+        assert_eq!(
+            hub.control_agents(&ws, setup.clone()).expect("queue setup")["ok"],
+            true
+        );
+        let settled = hub
+            .control_agents(
+                &ws,
+                json!({"action":"_settle", "id":id, "attempt":1, "status":"verified", "_now":1001}),
+            )
+            .expect("complete setup");
+        assert_eq!(settled["ok"], true);
+        let path = hub.owner_file(&ws).expect("owner file").path;
+        let stored =
+            || serde_json::from_slice::<Value>(&fs::read(&path).expect("read")).expect("json");
+        let before = stored();
+        let rev = before["revisions"][id].as_u64().expect("setup revision");
+        assert_eq!(before["setupRevisions"][id], rev);
+        let renamed = hub
+            .control_agents(
+                &ws,
+                rename_op(
+                    "30000000-0000-4000-8000-000000000002",
+                    id,
+                    json!(rev),
+                    "User edit",
+                    1002,
+                ),
+            )
+            .expect("rename");
+        assert_eq!(renamed, json!({"ok":true, "id":id, "revision":rev + 1}));
+        drop(hub);
+
+        let hub = open();
+        setup["operationId"] = json!("30000000-0000-4000-8000-000000000003");
+        let cancel = json!({"action":"setup-cancel","id":id,"operationId":"30000000-0000-4000-8000-000000000004"});
+        for stale in [setup, cancel] {
+            let result = hub.control_agents(&ws, stale).expect("late setup action");
+            assert_eq!(result["ok"], false);
+            assert_eq!(result["code"], "conflict");
+        }
+        let after = stored();
+        assert!(after["setupRevisions"].get(id).is_none());
+        assert_eq!(after["revisions"][id], rev + 1);
+        let list = hub
+            .control_agents(&ws, json!({"action":"list"}))
+            .expect("list");
+        assert_eq!(list["configs"][0]["name"], "User edit");
+        assert_eq!(list["configs"][0]["revision"], rev + 1);
+    }
+
+    #[test]
+    fn rename_cas_idempotency_reopen_and_cross_action_conflicts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mid, ws) = ("m-ren-cas", WorkspaceId("local".into()));
+        let hub = LoroEngineHub::open_dir(dir.path(), MachineId(mid.into())).expect("open");
+        let (save_id, op_a, op_b) = (
+            "20000000-0000-4000-8000-000000000001",
+            "20000000-0000-4000-8000-000000000002",
+            "20000000-0000-4000-8000-000000000003",
+        );
+        let rev1 = hub
+            .control_agents(&ws, save_op(save_id, "cfg-1", "Initial", mid, Value::Null))
+            .expect("save")["revision"]
+            .as_u64()
+            .expect("rev1");
+        let rev2 = rev1 + 1;
+        let first = hub
+            .control_agents_with_capabilities(
+                &ws,
+                rename_op(op_a, "cfg-1", json!(rev1), "Alpha", 1001),
+                &[],
+            )
+            .expect("rename A");
+        assert_eq!(first, json!({"ok":true,"id":"cfg-1","revision":rev2}));
+
+        // Simulate Node Zod keeping only operations[].{id,result} across reopen.
+        let path = hub.owner_file(&ws).expect("owner file").path;
+        drop(hub);
+        patch_json(&path, |raw| {
+            for item in raw["operations"].as_array_mut().expect("ops") {
+                item.as_object_mut()
+                    .expect("obj")
+                    .retain(|k, _| matches!(k.as_str(), "id" | "result"));
+            }
+        });
+        let hub = LoroEngineHub::open_dir(dir.path(), MachineId(mid.into())).expect("reopen");
+        assert_eq!(
+            hub.control_agents_with_capabilities(
+                &ws,
+                rename_op(op_a, "cfg-1", json!(rev1), "  Alpha  ", 1002),
+                &[]
+            )
+            .expect("replay"),
+            first
+        );
+        for bad in [
+            rename_op(op_a, "cfg-1", json!(rev1), "Different", 1003),
+            rename_op(op_a, "cfg-other", json!(rev1), "Alpha", 1003),
+            rename_op(op_a, "cfg-1", json!(rev2), "Alpha", 1003),
+            rename_op(save_id, "cfg-1", json!(rev2), "Hijack", 1004),
+        ] {
+            assert_eq!(
+                hub.control_agents_with_capabilities(&ws, bad, &[])
+                    .expect("conflict")["code"],
+                "conflict"
+            );
+        }
+        let cross_save = hub
+            .control_agents(&ws, save_op(op_a, "cfg-1", "Hijack", mid, json!(rev2)))
+            .expect("cross save");
+        assert_eq!(cross_save["code"], "conflict");
+        assert!(cross_save.get("_rename").is_none());
+
+        let stale = hub
+            .control_agents_with_capabilities(
+                &ws,
+                rename_op(op_b, "cfg-1", json!(rev1), "Beta", 1005),
+                &[],
+            )
+            .expect("stale");
+        assert_eq!(stale["code"], "conflict");
+        assert_eq!(
+            hub.control_agents_with_capabilities(
+                &ws,
+                rename_op(op_b, "cfg-1", json!(rev1), "Beta", 1006),
+                &[]
+            )
+            .expect("stale replay"),
+            stale
+        );
+        let listed = hub
+            .control_agents(&ws, json!({"action":"list"}))
+            .expect("list");
+        assert_eq!(
+            (
+                listed["configs"][0]["name"].as_str(),
+                listed["configs"][0]["revision"].as_u64()
+            ),
+            (Some("Alpha"), Some(rev2))
+        );
+    }
+
+    #[test]
+    fn rename_rejects_disallowed_states_and_invalid_inputs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mid, ws) = ("m-ren-bad", WorkspaceId("local".into()));
+        let hub = LoroEngineHub::open_dir(dir.path(), MachineId(mid.into())).expect("open");
+        let ren = |op| {
+            hub.control_agents_with_capabilities(&ws, op, &[])
+                .expect("ren")
+        };
+        assert_eq!(
+            ren(rename_op(
+                "30000000-0000-4000-8000-000000000001",
+                "missing",
+                json!(1),
+                "X",
+                1000
+            ))["code"],
+            "not-found"
+        );
+
+        let mut setup_op = save_op(
+            "30000000-0000-4000-8000-000000000002",
+            "cfg-setup",
+            "Setup",
+            mid,
+            Value::Null,
+        );
+        setup_op["setup"] = json!(true);
+        assert_eq!(ren(setup_op)["ok"], true);
+        assert_eq!(
+            ren(rename_op(
+                "30000000-0000-4000-8000-000000000003",
+                "cfg-setup",
+                json!(1),
+                "X",
+                1001
+            ))["code"],
+            "conflict"
+        );
+
+        let del_rev = hub
+            .control_agents(
+                &ws,
+                save_op(
+                    "30000000-0000-4000-8000-000000000004",
+                    "cfg-del",
+                    "Del",
+                    mid,
+                    Value::Null,
+                ),
+            )
+            .expect("save")["revision"]
+            .clone();
+        hub.control_agents(&ws, json!({"action":"delete","operationId":"30000000-0000-4000-8000-000000000005","id":"cfg-del","expectedRevision":del_rev,"_now":1001})).expect("del");
+        assert_eq!(
+            ren(rename_op(
+                "30000000-0000-4000-8000-000000000006",
+                "cfg-del",
+                del_rev,
+                "X",
+                1002
+            ))["code"],
+            "conflict"
+        );
+
+        let rev = hub
+            .control_agents(
+                &ws,
+                save_op(
+                    "30000000-0000-4000-8000-000000000007",
+                    "cfg-ok",
+                    "Orig",
+                    mid,
+                    Value::Null,
+                ),
+            )
+            .expect("save")["revision"]
+            .as_u64()
+            .expect("rev");
+        let (reusable, long_a, long_u, long_id) = (
+            "30000000-0000-4000-8000-000000000008",
+            "a".repeat(129),
+            "中".repeat(43),
+            "i".repeat(257),
+        );
+        for bad in [
+            rename_op("bad-uuid", "cfg-ok", json!(rev), "Ok", 1003),
+            rename_op(reusable, "   ", json!(rev), "Ok", 1003),
+            rename_op(reusable, &long_id, json!(rev), "Ok", 1003),
+            rename_op(reusable, "cfg-ok", json!(0), "Ok", 1003),
+            rename_op(reusable, "cfg-ok", json!(-1), "Ok", 1003),
+            rename_op(reusable, "cfg-ok", json!(1.0), "Ok", 1003),
+            rename_op(reusable, "cfg-ok", Value::Null, "Ok", 1003),
+            rename_op(reusable, "cfg-ok", json!(rev), "   ", 1003),
+            rename_op(reusable, "cfg-ok", json!(rev), &long_a, 1003),
+            rename_op(reusable, "cfg-ok", json!(rev), &long_u, 1003),
+            rename_op(reusable, "cfg-ok", json!(rev), "Bad\nName", 1003),
+            rename_op(reusable, "cfg-ok", json!(rev), "Bad\0Name", 1003),
+            rename_op(reusable, "cfg-ok", json!(rev), "Bad\x1bName", 1003),
+            json!({"action":"_rename","operationId":reusable,"id":"cfg-ok","expectedRevision":rev,"name":"Ok","env":{}}),
+            json!({"action":"_rename","operationId":reusable,"id":"cfg-ok","expectedRevision":rev,"name":"Ok","_now":"bad"}),
+        ] {
+            assert_eq!(ren(bad)["code"], "invalid");
+        }
+        assert_eq!(
+            ren(rename_op(
+                reusable,
+                "cfg-ok",
+                json!(rev),
+                &"中".repeat(42),
+                1004
+            )),
+            json!({"ok":true,"id":"cfg-ok","revision":rev + 1})
+        );
+
+        let mut store = AgentStore::default();
+        store.publish("foreign", json!({"id":"foreign","machineId":"other","name":"F","cliType":"builtin","agentType":"claude","env":{}}), false);
+        assert_eq!(
+            store.apply_rename("foreign", 1, "M", mid),
+            (conflict(), false)
+        );
+        let rev_cfg = json!({"id":"rev-1","machineId":mid,"name":"R","cliType":"builtin","agentType":"claude","env":{}});
+        store.publish("rev-1", rev_cfg.clone(), false);
+        store
+            .pending_review
+            .push(json!({"key":["agentConfig","rev-1"],"value":rev_cfg}));
+        assert_eq!(
+            store.apply_rename("rev-1", 2, "M", mid),
+            (conflict(), false)
+        );
     }
 }

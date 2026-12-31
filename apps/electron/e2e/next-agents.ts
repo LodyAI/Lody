@@ -160,4 +160,99 @@ export async function verifyAgentSettings(first: Page, second: Page) {
   await second.keyboard.press('Escape')
   await expect(siblingAfter).toHaveCount(0)
   await second.locator('[data-testid="next-session"][data-session-id="next-large"]').click()
+
+  // K1: rename the local Agent config, verify persistence after closing and
+  // reopening the panel, then restore the original name for later scenarios.
+  const renamePanel = await open(first)
+  const itemName = renamePanel.getByTestId(agentId).locator('.nx-ag-item-name')
+  const originalName = (await itemName.textContent())?.trim() ?? ''
+  expect(originalName.length).toBeGreaterThan(0)
+  const renamedName = `${originalName} R`
+
+  await renamePanel.getByTestId('next-agent-rename').click()
+  const nameInput = renamePanel.getByTestId('next-agent-name-input')
+  await expect(nameInput).toBeVisible(wait)
+  await expect(nameInput).toHaveValue(originalName, wait)
+  await nameInput.fill(renamedName)
+  await renamePanel.getByTestId('next-agent-rename-save').click()
+  await expect(itemName).toHaveText(renamedName, wait)
+  await close(renamePanel)
+
+  const renamedReopen = await open(first)
+  const reopenedItemName = renamedReopen.getByTestId(agentId).locator('.nx-ag-item-name')
+  await expect(reopenedItemName).toHaveText(renamedName, wait)
+  await renamedReopen.getByTestId('next-agent-rename').click()
+  const restoreInput = renamedReopen.getByTestId('next-agent-name-input')
+  await expect(restoreInput).toBeVisible(wait)
+  await expect(restoreInput).toHaveValue(renamedName, wait)
+  await restoreInput.fill(originalName)
+  await renamedReopen.getByTestId('next-agent-rename-save').click()
+  await expect(reopenedItemName).toHaveText(originalName, wait)
+  await close(renamedReopen)
+
+  const restoredReopen = await open(first)
+  await expect(restoredReopen.getByTestId(agentId).locator('.nx-ag-item-name')).toHaveText(
+    originalName,
+    wait
+  )
+  await close(restoredReopen)
+
+  // K1: two-window optimistic rename conflict. Both windows open the rename form at
+  // the same revision; A commits first, B hits stale conflict (save disabled until
+  // refreshed, typed input retained), B refreshes and retries, then restores originalName.
+  const renameA = await open(first)
+  const renameB = await open(second)
+  const aName = renameA.getByTestId(agentId).locator('.nx-ag-item-name')
+  const bName = renameB.getByTestId(agentId).locator('.nx-ag-item-name')
+  await expect(aName).toHaveText(originalName, wait)
+  await expect(bName).toHaveText(originalName, wait)
+
+  await renameA.getByTestId('next-agent-rename').click()
+  await renameB.getByTestId('next-agent-rename').click()
+  const aInput = renameA.getByTestId('next-agent-name-input')
+  const bInput = renameB.getByTestId('next-agent-name-input')
+  const bForm = renameB.locator('form.nx-ag-rename')
+  const bSave = renameB.getByTestId('next-agent-rename-save')
+  await expect(aInput).toHaveValue(originalName, wait)
+  await expect(bInput).toHaveValue(originalName, wait)
+
+  const winnerName = `${originalName} A`
+  const staleName = `${originalName} B`
+  await aInput.fill(winnerName)
+  await renameA.getByTestId('next-agent-rename-save').click()
+  await expect(aName).toHaveText(winnerName, wait)
+
+  await bInput.fill(staleName)
+  await bSave.click()
+  const bAlert = bForm.getByRole('alert')
+  const bRefresh = bForm.getByRole('button', { name: /^(Refresh|刷新)$/u })
+  await expect(bAlert).toBeVisible(wait)
+  await expect(bRefresh).toBeVisible(wait)
+  await expect(bInput).toHaveValue(staleName)
+  await expect(bSave).toBeDisabled(wait)
+
+  await bRefresh.click()
+  await expect(bRefresh).toHaveCount(0, wait)
+  await expect(bAlert).toHaveCount(0, wait)
+  await expect(bName).toHaveText(winnerName, wait)
+  await expect(bInput).toHaveValue(staleName)
+  await expect(bSave).toBeEnabled(wait)
+  await bSave.click()
+  await expect(bName).toHaveText(staleName, wait)
+
+  await renameB.getByTestId('next-agent-rename').click()
+  const finalRestoreInput = renameB.getByTestId('next-agent-name-input')
+  await expect(finalRestoreInput).toHaveValue(staleName, wait)
+  await finalRestoreInput.fill(originalName)
+  await renameB.getByTestId('next-agent-rename-save').click()
+  await expect(bName).toHaveText(originalName, wait)
+  await close(renameB)
+  await close(renameA)
+
+  const afterConflict = await open(first)
+  await expect(afterConflict.getByTestId(agentId).locator('.nx-ag-item-name')).toHaveText(
+    originalName,
+    wait
+  )
+  await close(afterConflict)
 }

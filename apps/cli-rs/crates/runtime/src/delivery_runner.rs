@@ -14,7 +14,8 @@
 use crate::DaemonRuntime;
 use crate::automation_runner::unwrap_source_checkpoint;
 use lody_app::{
-    PortError, PortErrorKind, PortResult, SessionId, StorageLeaseMode, UserId, WorkspaceId,
+    PortError, PortErrorKind, PortResult, SessionId, StorageLeaseMode, UserId, VerifiedPrincipal,
+    WorkspaceId,
 };
 use lody_kernel::{
     AutoDeliverOptions, DELIVERY_EVENT_SOURCE, DELIVERY_EVENT_TYPE, DecideDeliveryInput,
@@ -28,7 +29,7 @@ use lody_kernel::{
 };
 use lody_ports::{
     AutomationReceiptPatch, AutomationReceiptRecord, AutomationReceiptState, AutomationStorePort,
-    AutomationWorkspaceScope, SessionRunStatus,
+    AutomationWorkspaceScope, MachineId, SessionRunStatus,
 };
 use lody_telemetry::ResultObserveExt as _;
 use serde_json::{Value, json};
@@ -579,6 +580,152 @@ pub(crate) async fn advance_workspace_delivery(
     Ok(Some(now_ms.saturating_add(DELIVERY_RECONCILE_INTERVAL_MS)))
 }
 
+struct LocalFlagEdit {
+    caller: VerifiedPrincipal,
+    expected: Value,
+    expected_revision: u64,
+}
+
+fn verify_local_automation_session(
+    runtime: &DaemonRuntime,
+    caller: &VerifiedPrincipal,
+    scope: &AutomationWorkspaceScope,
+    session_id: &SessionId,
+    principal: &UserId,
+    write: bool,
+) -> PortResult<()> {
+    // Recheck the live owner, storage mode and full visibility policy after waiting
+    // for delivery. The typed session summary omits privacy and import fences.
+    let (owner, dp) =
+        runtime.authorize_local_roost(caller, &scope.machine_id, &scope.workspace_id)?;
+    let missing = || PortError::new(PortErrorKind::NotFound, "AUTOMATION_SESSION_UNAVAILABLE");
+    let meta = runtime
+        .deps
+        .engine
+        .read_session_meta(&scope.workspace_id, session_id)?
+        .filter(|meta| !meta.deleted)
+        .ok_or_else(missing)?;
+    let fields = dp
+        .read_session_meta_fields_map(&scope.workspace_id, &session_id.0)?
+        .ok_or_else(missing)?;
+    let visible = if write {
+        lody_app::local_roost::visible
+    } else {
+        lody_app::local_roost::visible_history
+    };
+    if meta.workspace_id != scope.workspace_id
+        || meta.session_id != *session_id
+        || meta.owner_machine_id != scope.machine_id
+        || meta.owner_user_id != *principal
+        || principal.0 != owner
+        || !visible(&session_id.0, &fields, owner, &scope.machine_id.0)
+    {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "AUTOMATION_PERMISSION_DENIED",
+        ));
+    }
+    if meta.status == SessionRunStatus::Archived || lody_app::local_roost::archived(&fields) {
+        return Err(PortError::new(
+            PortErrorKind::Conflict,
+            "AUTOMATION_SESSION_ARCHIVED",
+        ));
+    }
+    Ok(())
+}
+
+impl DaemonRuntime {
+    async fn local_automation_scope(
+        &self,
+        caller: &VerifiedPrincipal,
+        machine: &MachineId,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+    ) -> PortResult<(UserId, AutomationWorkspaceScope)> {
+        let (owner, _) = self.authorize_local_roost(caller, machine, workspace_id)?;
+        let (principal, target) = self
+            .authorize_automation_context(caller, workspace_id, None, Some(session_id), true)
+            .await?;
+        if principal.0 != owner || target.as_ref() != Some(session_id) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "AUTOMATION_PERMISSION_DENIED",
+            ));
+        }
+        Ok((
+            principal,
+            AutomationWorkspaceScope {
+                machine_id: machine.clone(),
+                workspace_id: workspace_id.clone(),
+            },
+        ))
+    }
+
+    /// Reads one consistent snapshot, preserving the unversioned API for legacy callers.
+    pub async fn local_automation_settings(
+        &self,
+        caller: &VerifiedPrincipal,
+        machine: &MachineId,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+    ) -> PortResult<Value> {
+        let (principal, scope) = self
+            .local_automation_scope(caller, machine, workspace_id, session_id)
+            .await?;
+        let runtime = self.clone();
+        let caller = caller.clone();
+        let sid = session_id.clone();
+        tokio::task::spawn_blocking(move || {
+            verify_local_automation_session(&runtime, &caller, &scope, &sid, &principal, false)?;
+            runtime
+                .deps
+                .automation_store
+                .read_session_settings_with_revisions(&scope, &sid)
+        })
+        .await
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
+    }
+
+    /// Changes one verified local Roost policy only if its value and revision still match.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn configure_local_automation_flag(
+        &self,
+        caller: &VerifiedPrincipal,
+        machine: &MachineId,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        key: &str,
+        expected: bool,
+        expected_revision: u64,
+    ) -> PortResult<Value> {
+        if !matches!(key, "recoverCapacity" | "archiveAfterMerge") {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "unsupported automation setting",
+            ));
+        }
+        let (principal, scope) = self
+            .local_automation_scope(caller, machine, workspace_id, session_id)
+            .await?;
+        let payload = configure_session_settings_with_delivery_inner(
+            self,
+            scope,
+            session_id.clone(),
+            principal.clone(),
+            json!({ key: !expected }),
+            Some(LocalFlagEdit {
+                caller: caller.clone(),
+                expected: json!({ key: expected }),
+                expected_revision,
+            }),
+            self.deps.clock.now_epoch_ms().as_i64(),
+        )
+        .await?;
+        self.wake_automation(workspace_id, &principal).await;
+        Ok(payload)
+    }
+}
+
 /// Applies `configure_session_settings` serialized with `delivery_status_lock`, then releases
 /// the lock before cancelling any unsent delivery receipts (AB-BA lock order).
 pub(crate) async fn configure_session_settings_with_delivery(
@@ -589,31 +736,76 @@ pub(crate) async fn configure_session_settings_with_delivery(
     settings: Value,
     now_ms: i64,
 ) -> PortResult<Value> {
+    configure_session_settings_with_delivery_inner(
+        runtime,
+        scope,
+        session_id,
+        principal_uid,
+        settings,
+        None,
+        now_ms,
+    )
+    .await
+}
+
+async fn configure_session_settings_with_delivery_inner(
+    runtime: &DaemonRuntime,
+    scope: AutomationWorkspaceScope,
+    session_id: SessionId,
+    principal_uid: UserId,
+    settings: Value,
+    local: Option<LocalFlagEdit>,
+    now_ms: i64,
+) -> PortResult<Value> {
     let delivery_lock = delivery_status_lock_for(runtime, &scope.workspace_id);
     let settings_for_archive = settings.clone();
     let ws_for_wake = scope.workspace_id.clone();
     let activate_recovery = settings.get("recoverCapacity") == Some(&Value::Bool(true));
     let (payload, cancel_req, activated_recovery) = {
-        let _status_guard = delivery_lock.lock().await;
+        let status_guard = delivery_lock.clone().lock_owned().await;
         let rt_clone = runtime.clone();
         let scope_c = scope.clone();
         let sid_c = session_id.clone();
         tokio::task::spawn_blocking(
             move || -> PortResult<(Value, Option<CancelDeliveryRequest>, bool)> {
+                // A cancelled caller cannot release the lock while the store is still writing.
+                let _status_guard = status_guard;
                 let store = rt_clone.deps.automation_store.as_ref();
-                let previous = store
-                    .read_session_settings(&scope_c, &sid_c)
-                    .unwrap_or(Value::Null);
-                let updated = store.configure_session_settings(
-                    &scope_c,
-                    &sid_c,
-                    &principal_uid,
-                    &settings,
-                    now_ms,
-                )?;
-                let cancel_ev = apply_auto_deliver_configure_locked(
-                    &rt_clone, &scope_c, &sid_c, &previous, &settings, now_ms,
-                );
+                let (updated, cancel_ev) = if let Some(edit) = local {
+                    verify_local_automation_session(
+                        &rt_clone,
+                        &edit.caller,
+                        &scope_c,
+                        &sid_c,
+                        &principal_uid,
+                        true,
+                    )?;
+                    let updated = store.configure_session_settings_if(
+                        &scope_c,
+                        &sid_c,
+                        &principal_uid,
+                        &settings,
+                        &edit.expected,
+                        edit.expected_revision,
+                        now_ms,
+                    )?;
+                    (updated, None)
+                } else {
+                    let previous = store
+                        .read_session_settings(&scope_c, &sid_c)
+                        .unwrap_or(Value::Null);
+                    let updated = store.configure_session_settings(
+                        &scope_c,
+                        &sid_c,
+                        &principal_uid,
+                        &settings,
+                        now_ms,
+                    )?;
+                    let cancel_ev = apply_auto_deliver_configure_locked(
+                        &rt_clone, &scope_c, &sid_c, &previous, &settings, now_ms,
+                    );
+                    (updated, cancel_ev)
+                };
                 let activated = activate_recovery
                     && crate::automation_capacity::activate_current_capacity_failure_if_enabled(
                         &rt_clone.deps,
@@ -1077,4 +1269,152 @@ fn cancel_unsent_delivery_receipts(
                 && r.reason.as_deref() == Some(DELIVERY_RETUNE_WITHDRAWN_REASON)
         });
     (needs_wake, all_confirmed_withdrawn)
+}
+
+#[cfg(test)]
+mod local_flag_tests {
+    use super::*;
+    use crate::DaemonDependencies;
+    use lody_engine::{LoroEngineHub, RepoEngineClient};
+    use lody_ports::DataPlaneSyncPort;
+    use lody_sqlite::{SqliteAutomationStore, SqliteDataLayout};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn local_flags_require_visible_owned_roost_and_only_admit_after_a_matching_edit()
+    -> PortResult<()> {
+        let temp = tempfile::tempdir().unwrap();
+        let mid = MachineId("m_flags".into());
+        let ws = WorkspaceId("lw_flags".into());
+        let owner = UserId("local:owner".into());
+        let caller = VerifiedPrincipal::LocalHost {
+            account_id: Some(owner.clone()),
+            caller_pid: None,
+        };
+        let hub = LoroEngineHub::in_memory(mid.clone());
+        let seed = |id: &str, key: &str, value: Value| -> PortResult<SessionId> {
+            let mut fields = BTreeMap::from([
+                ("id".into(), json!(id)),
+                ("machineId".into(), json!(mid.0)),
+                ("userId".into(), json!(owner.0)),
+                ("historyBackend".into(), json!("roost")),
+                ("status".into(), json!({"type": "idle"})),
+            ]);
+            fields.insert(key.to_owned(), value);
+            hub.create_loro_session_meta(&ws, id, &fields)?;
+            Ok(SessionId(id.into()))
+        };
+        let store = Arc::new(SqliteAutomationStore::new(
+            SqliteDataLayout::with_machine_id(temp.path(), mid.0.clone()),
+        ));
+        let scope = AutomationWorkspaceScope {
+            machine_id: mid.clone(),
+            workspace_id: ws.clone(),
+        };
+        let runtime = DaemonRuntime::with_settling_timeout(
+            DaemonDependencies {
+                default_cwd: temp.path().to_path_buf(),
+                engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
+                automation_store: store.clone(),
+                ..crate::test_support::noop_deps(mid.clone())
+            },
+            Duration::from_millis(50),
+        )
+        .with_data_plane(hub.clone());
+        let pr = "https://github.com/org/repo/pull/99";
+        let sid = seed(
+            "ok",
+            "pullRequests",
+            json!([{"url": pr, "status": "merged"}]),
+        )?;
+        let recover = "recoverCapacity";
+        let archive = "archiveAfterMerge";
+        let denied = PortErrorKind::Forbidden;
+        for (machine, workspace, key, kind) in [
+            (&mid, &ws, "autoDeliver", PortErrorKind::InvalidInput),
+            (&MachineId("other".into()), &ws, recover, denied),
+            (&mid, &WorkspaceId("cloud".into()), recover, denied),
+        ] {
+            let err = runtime
+                .configure_local_automation_flag(&caller, machine, workspace, &sid, key, false, 0)
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind, kind);
+        }
+        for (field, value, kind) in [
+            ("historyBackend", json!("loro"), denied),
+            ("isArchived", json!(true), PortErrorKind::Conflict),
+            ("userId", json!("local:other"), PortErrorKind::Unavailable),
+            ("importFence", json!({"token": "import"}), denied),
+            ("isPrivate", json!(true), denied),
+        ] {
+            let target = seed(field, field, value)?;
+            let err = runtime
+                .configure_local_automation_flag(&caller, &mid, &ws, &target, recover, false, 0)
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind, kind, "{field}");
+            assert_eq!(
+                store.read_session_settings(&scope, &target)?[recover],
+                false
+            );
+        }
+        let read = || runtime.local_automation_settings(&caller, &mid, &ws, &sid);
+        let set = |key: &'static str, expected, revision| {
+            runtime
+                .configure_local_automation_flag(&caller, &mid, &ws, &sid, key, expected, revision)
+        };
+        assert_eq!(
+            read().await?["revisions"],
+            json!({"recoverCapacity":0, "archiveAfterMerge":0})
+        );
+        assert_eq!(set(recover, false, 0).await?[recover], true);
+        assert_eq!(
+            set(recover, false, 0).await.unwrap_err().kind,
+            PortErrorKind::Conflict
+        );
+
+        // A matching merged PR and checkpoint make enabling the flag actionable.
+        // A stale window must neither change the rule nor create an archive receipt.
+        store.write_source_checkpoint(
+            &scope,
+            &pull_request_checkpoint_id(&sid.0, pr),
+            &json!({"revision":"merged:true","observedAt":1000,
+                "data":{"provider":"github","prUrl":pr,"status":"merged"}}),
+        )?;
+        store.configure_session_settings(
+            &scope,
+            &sid,
+            &owner,
+            &json!({"archiveAfterMerge":true}),
+            1000,
+        )?;
+        assert_eq!(
+            set(archive, false, 0).await.unwrap_err().kind,
+            PortErrorKind::Conflict
+        );
+        assert_eq!(set(archive, true, 1).await?[archive], false);
+        assert_eq!(
+            set(archive, false, 0).await.unwrap_err().kind,
+            PortErrorKind::Conflict
+        );
+        assert!(store.actionable_receipts(&scope, i64::MAX, 8)?.is_empty());
+        let settings = set(archive, false, 2).await?;
+        assert_eq!(
+            settings["revisions"],
+            json!({"recoverCapacity":1, "archiveAfterMerge":3})
+        );
+        assert_eq!(read().await?, settings);
+        assert_eq!(settings[archive], true);
+        assert_eq!(settings[recover], true);
+        let receipts = store.actionable_receipts(&scope, i64::MAX, 8)?;
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(
+            receipts[0].event["type"],
+            "session.archive.enabled_with_merged_pr"
+        );
+        runtime.shutdown().await;
+        Ok(())
+    }
 }

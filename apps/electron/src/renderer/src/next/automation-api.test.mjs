@@ -7,9 +7,12 @@ import {
   appendActivityItems,
   automationApi,
   buildCancelWaitPayload,
+  buildConfigureFlagPayload,
   canCancelWait,
+  isAutomationFlag,
   sanitizeActivityPage,
   sanitizeCancelResponse,
+  sanitizeConfigureResponse,
   sanitizeSettingsResponse,
   sanitizeWaitDetail
 } from './automation-api.ts'
@@ -82,22 +85,91 @@ void test('sanitizeWaitDetail strips program, run, causal, result, reads, eviden
   }
 })
 
-void test('sanitizeSettingsResponse enforces session match, cap and redaction', () => {
+void test('sanitizeSettingsResponse enforces session match, revisions, booleans, cap and redaction', () => {
+  const validRevisions = { recoverCapacity: 2, archiveAfterMerge: 0 }
   assert.throws(
-    () => sanitizeSettingsResponse({ op: 'settings', sessionId: 'other', settings: {} }, 'sess-1'),
+    () =>
+      sanitizeSettingsResponse(
+        { op: 'settings', sessionId: 'other', settings: {}, revisions: validRevisions },
+        'sess-1'
+      ),
     /stale/
   )
+
+  const inheritedRevs = Object.create(validRevisions)
+  for (const badRevisions of [
+    undefined,
+    null,
+    [],
+    {},
+    { recoverCapacity: 0 },
+    { archiveAfterMerge: 0 },
+    inheritedRevs,
+    { recoverCapacity: -1, archiveAfterMerge: 0 },
+    { recoverCapacity: 1.5, archiveAfterMerge: 0 },
+    { recoverCapacity: Number.NaN, archiveAfterMerge: 0 },
+    { recoverCapacity: Number.POSITIVE_INFINITY, archiveAfterMerge: 0 },
+    { recoverCapacity: Number.MAX_SAFE_INTEGER + 1, archiveAfterMerge: 0 },
+    { recoverCapacity: '0', archiveAfterMerge: 0 },
+    { recoverCapacity: false, archiveAfterMerge: 0 }
+  ]) {
+    assert.throws(
+      () =>
+        sanitizeSettingsResponse(
+          { op: 'settings', sessionId: 'sess-1', settings: {}, revisions: badRevisions },
+          'sess-1'
+        ),
+      /unconfirmed/
+    )
+  }
+
+  for (const badFlagValue of ['false', 0, null, undefined, {}]) {
+    assert.throws(
+      () =>
+        sanitizeSettingsResponse(
+          {
+            op: 'settings',
+            sessionId: 'sess-1',
+            settings: { recoverCapacity: badFlagValue },
+            revisions: validRevisions
+          },
+          'sess-1'
+        ),
+      /unconfirmed/
+    )
+  }
+
+  // Missing flags must not be synthesized as false.
+  const sparse = sanitizeSettingsResponse(
+    { op: 'settings', sessionId: 'sess-1', settings: {}, revisions: validRevisions },
+    'sess-1'
+  )
+  assert.deepEqual(sparse, {
+    op: 'settings',
+    sessionId: 'sess-1',
+    settings: [],
+    revisions: validRevisions
+  })
 
   const rawSettings = Object.fromEntries(
     Array.from({ length: AUTOMATION_MAX_SETTINGS_ENTRIES + 8 }, (_, i) => [`k${i}`, i])
   )
   rawSettings.apiToken = 'super-secret'
   const res = sanitizeSettingsResponse(
-    { op: 'settings', sessionId: 'sess-1', settings: rawSettings },
+    {
+      op: 'settings',
+      sessionId: 'sess-1',
+      settings: rawSettings,
+      revisions: { recoverCapacity: 3, archiveAfterMerge: Number.MAX_SAFE_INTEGER }
+    },
     'sess-1'
   )
   assert.equal(res.settings.length, AUTOMATION_MAX_SETTINGS_ENTRIES)
   assert.equal(res.settings.find((entry) => entry.key === 'apiToken')?.value, '[redacted]')
+  assert.deepEqual(res.revisions, {
+    recoverCapacity: 3,
+    archiveAfterMerge: Number.MAX_SAFE_INTEGER
+  })
 })
 
 void test('automationApi omits optional keys and validates bounds', async () => {
@@ -106,7 +178,12 @@ void test('automationApi omits optional keys and validates bounds', async () => 
     calls.push(data)
     if (data.op === 'activities') return { op: 'activities', items: [] }
     if (data.op === 'show') return { op: 'show', item: { id: data.itemId } }
-    return { op: 'settings', sessionId: data.sessionId, settings: { enabled: true } }
+    return {
+      op: 'settings',
+      sessionId: data.sessionId,
+      settings: { enabled: true },
+      revisions: { recoverCapacity: 0, archiveAfterMerge: 0 }
+    }
   })
 
   await api.activities()
@@ -236,5 +313,151 @@ void test('cancel binds the inspected wait or its exact unsubmitted continuation
     assert.throws(() =>
       sanitizeCancelResponse({ op: 'cancel', item: invalid }, buildCancelWaitPayload(matched))
     )
+  }
+})
+
+void test('configure binds per-key boolean and revision CAS and verifies exact confirmation', async () => {
+  assert.equal(isAutomationFlag('recoverCapacity'), true)
+  assert.equal(isAutomationFlag('archiveAfterMerge'), true)
+  assert.equal(isAutomationFlag('otherFlag'), false)
+
+  assert.throws(() => buildConfigureFlagPayload('', 'recoverCapacity', false, 0), /invalidRequest/)
+  assert.throws(() => buildConfigureFlagPayload('sess-1', 'badFlag', false, 0), /invalidRequest/)
+  for (const badExpected of [undefined, null, 'true', 0]) {
+    assert.throws(
+      () => buildConfigureFlagPayload('sess-1', 'recoverCapacity', badExpected, 0),
+      /invalidRequest/
+    )
+  }
+  for (const badRev of [
+    undefined,
+    null,
+    -1,
+    1.5,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    Number.MAX_SAFE_INTEGER + 1,
+    '0',
+    false
+  ]) {
+    assert.throws(
+      () => buildConfigureFlagPayload('sess-1', 'recoverCapacity', false, badRev),
+      /invalidRequest/
+    )
+  }
+
+  const calls = []
+  const api = automationApi(async (data) => {
+    calls.push(data)
+    return {
+      op: 'settings',
+      sessionId: data.sessionId,
+      settings: { [data.key]: data.enabled, apiToken: 'secret' },
+      revisions: {
+        recoverCapacity: data.key === 'recoverCapacity' ? data.expectedRevision + 1 : 7,
+        archiveAfterMerge: data.key === 'archiveAfterMerge' ? data.expectedRevision + 1 : 2
+      }
+    }
+  })
+
+  const res = await api.configure('sess-1', 'recoverCapacity', false, 0)
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0], {
+    op: 'configure',
+    sessionId: 'sess-1',
+    key: 'recoverCapacity',
+    expected: false,
+    expectedRevision: 0,
+    enabled: true
+  })
+  assert.equal(res.op, 'settings')
+  assert.equal(res.sessionId, 'sess-1')
+  assert.deepEqual(
+    res.settings.find((entry) => entry.key === 'recoverCapacity'),
+    { key: 'recoverCapacity', value: 'true' }
+  )
+  assert.equal(res.settings.find((entry) => entry.key === 'apiToken')?.value, '[redacted]')
+  assert.deepEqual(res.revisions, { recoverCapacity: 1, archiveAfterMerge: 2 })
+
+  const expectedPayload = buildConfigureFlagPayload('sess-1', 'archiveAfterMerge', true, 4)
+  assert.deepEqual(expectedPayload, {
+    op: 'configure',
+    sessionId: 'sess-1',
+    key: 'archiveAfterMerge',
+    expected: true,
+    expectedRevision: 4,
+    enabled: false
+  })
+  const validRevisions = { recoverCapacity: 1, archiveAfterMerge: 5 }
+  // Rejects wrong session, wrong op, missing key, non-boolean, bad revisions, and tampered/unchanged values.
+  assert.throws(
+    () =>
+      sanitizeConfigureResponse(
+        {
+          op: 'settings',
+          sessionId: 'other',
+          settings: { archiveAfterMerge: false },
+          revisions: validRevisions
+        },
+        expectedPayload
+      ),
+    /stale/
+  )
+  for (const bad of [
+    null,
+    {
+      op: 'show',
+      sessionId: 'sess-1',
+      settings: { archiveAfterMerge: false },
+      revisions: validRevisions
+    },
+    { op: 'settings', sessionId: 'sess-1', settings: null, revisions: validRevisions },
+    { op: 'settings', sessionId: 'sess-1', settings: [], revisions: validRevisions },
+    { op: 'settings', sessionId: 'sess-1', settings: {}, revisions: validRevisions },
+    {
+      op: 'settings',
+      sessionId: 'sess-1',
+      settings: { archiveAfterMerge: 'false' },
+      revisions: validRevisions
+    },
+    {
+      op: 'settings',
+      sessionId: 'sess-1',
+      settings: { archiveAfterMerge: 0 },
+      revisions: validRevisions
+    },
+    {
+      op: 'settings',
+      sessionId: 'sess-1',
+      settings: { archiveAfterMerge: true },
+      revisions: validRevisions
+    },
+    {
+      op: 'settings',
+      sessionId: 'sess-1',
+      settings: { recoverCapacity: false },
+      revisions: validRevisions
+    },
+    { op: 'settings', sessionId: 'sess-1', settings: { archiveAfterMerge: false } },
+    {
+      op: 'settings',
+      sessionId: 'sess-1',
+      settings: { archiveAfterMerge: false },
+      revisions: { recoverCapacity: 1, archiveAfterMerge: -1 }
+    },
+    {
+      op: 'settings',
+      sessionId: 'sess-1',
+      settings: { archiveAfterMerge: false },
+      revisions: { recoverCapacity: 1, archiveAfterMerge: 1.5 }
+    },
+    {
+      op: 'settings',
+      sessionId: 'sess-1',
+      settings: { archiveAfterMerge: false },
+      revisions: { recoverCapacity: 1, archiveAfterMerge: Number.MAX_SAFE_INTEGER + 1 }
+    }
+  ]) {
+    assert.throws(() => sanitizeConfigureResponse(bad, expectedPayload), /unconfirmed/)
   }
 })

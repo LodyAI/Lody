@@ -472,6 +472,14 @@ export class MachineAgentStore {
         return { ok: true, id };
       }
       case 'setup-cancel':
+        // An ID-only cancellation may race setup publication, but it cannot
+        // remove a configuration the owner subsequently edited.
+        if (this.configs()[id]) {
+          if (!this.isCurrent(id, this.state.setupRevisions[id]))
+            return failure('conflict', 'This Agent was changed on another device.');
+        } else if (!this.setups()[id]) {
+          return failure('not-found', 'This Agent is no longer being set up.');
+        }
         applyProviderSetupCancellationToFlock(this.staging, {
           v: 1,
           id,
@@ -528,7 +536,9 @@ export class MachineAgentStore {
         const setupKey = machineFlockKeys.providerSetup(configId as AgentConfigId);
         if (row) {
           revisions[configId] = ++sequence;
-          if (this.staged.get(JSON.stringify(setupKey)) === null)
+          // A direct save can replace an unfinished setup and delete its queue
+          // row too. Only the setup worker's publication leaves a setup revision.
+          if (!change.operations && this.staged.get(JSON.stringify(setupKey)) === null)
             setupRevisions[configId] = sequence;
         } else {
           delete revisions[configId];
@@ -598,7 +608,7 @@ export class MachineAgentStore {
   }
 
   private isCurrent(id: string, revision: number | undefined): boolean {
-    return this.state.revisions[id] === revision;
+    return typeof revision === 'number' && this.state.revisions[id] === revision;
   }
 
   private view(config: AgentConfigMeta) {

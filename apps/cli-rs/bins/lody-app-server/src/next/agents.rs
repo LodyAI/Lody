@@ -71,6 +71,15 @@ enum Request {
         #[serde(rename = "expectedRevision")]
         expected_revision: u64,
     },
+    Rename {
+        #[serde(rename = "operationId")]
+        operation_id: String,
+        #[serde(rename = "configId")]
+        config_id: String,
+        #[serde(rename = "expectedRevision")]
+        expected_revision: u64,
+        name: String,
+    },
     SelectSessionModel {
         #[serde(rename = "sessionId")]
         session_id: String,
@@ -855,6 +864,48 @@ fn read_cached_capability(
         .map_err(port)
 }
 
+enum AgentMutation {
+    Delete,
+    Rename(String),
+}
+
+fn validate_agent_mutation(
+    operation_id: &str,
+    config_id: &str,
+    expected_revision: u64,
+) -> Result<(String, String), Error> {
+    let op_id = operation_id.trim().to_string();
+    if op_id.len() != 36 || Uuid::parse_str(&op_id).is_err() {
+        return Err(Error::InvalidRequest);
+    }
+    let cfg_id = validate_id(config_id, MAX_ID_BYTES)?.to_string();
+    if expected_revision == 0 {
+        return Err(Error::InvalidRequest);
+    }
+    Ok((op_id, cfg_id))
+}
+
+fn project_mutation_outcome(outcome: &Value, include_error: bool) -> Value {
+    let mut out = Map::new();
+    out.insert(
+        "ok".to_string(),
+        json!(outcome.get("ok").and_then(Value::as_bool) == Some(true)),
+    );
+    if let Some(code) = non_empty_trimmed(outcome.get("code")) {
+        out.insert("code".to_string(), json!(truncate_utf8(code, MAX_ID_BYTES)));
+    }
+    if let Some(error) = non_empty_trimmed(outcome.get("error")).filter(|_| include_error) {
+        out.insert(
+            "error".to_string(),
+            json!(truncate_utf8(error, MAX_TEXT_BYTES)),
+        );
+    }
+    if let Some(rev) = outcome.get("revision").and_then(Value::as_u64) {
+        out.insert("revision".to_string(), json!(rev));
+    }
+    Value::Object(out)
+}
+
 fn require_owner_config(
     runtime: &lody_runtime::DaemonRuntime,
     caller: &VerifiedPrincipal,
@@ -873,6 +924,60 @@ fn require_owner_config(
 }
 
 impl Host {
+    async fn run_agent_mutation(
+        &self,
+        runtime: Arc<lody_runtime::DaemonRuntime>,
+        operation_id: &str,
+        config_id: &str,
+        expected_revision: u64,
+        mutation: AgentMutation,
+    ) -> Result<Value, Error> {
+        let (operation_id, config_id) =
+            validate_agent_mutation(operation_id, config_id, expected_revision)?;
+        let caller = self.caller();
+        let ws = self.owner.ws.clone();
+        let machine_id = self.owner.machine.0.clone();
+        let cancel = self.cancel.clone();
+        let include_error = matches!(mutation, AgentMutation::Delete);
+        let outcome = tokio::task::spawn_blocking(move || {
+            if cancel.is_cancelled() {
+                return Err(Error::Closed);
+            }
+            let _cfg = require_owner_config(&runtime, &caller, &ws, &machine_id, &config_id)?;
+            let res = match mutation {
+                AgentMutation::Delete => runtime.control_machine_agent_config(
+                    &caller,
+                    &ws,
+                    json!({
+                        "action": "delete",
+                        "operationId": operation_id,
+                        "id": config_id,
+                        "expectedRevision": expected_revision,
+                    }),
+                ),
+                AgentMutation::Rename(name) => runtime.rename_local_machine_agent(
+                    &caller,
+                    &ws,
+                    &operation_id,
+                    &config_id,
+                    expected_revision,
+                    &name,
+                ),
+            };
+            res.map_err(|err| {
+                if err.kind == PortErrorKind::Conflict {
+                    Error::Stale
+                } else {
+                    port(err)
+                }
+            })
+        })
+        .await
+        .map_err(|_| Error::Unconfirmed)??;
+        self.verify().await?;
+        Ok(project_mutation_outcome(&outcome, include_error))
+    }
+
     /// Handles safe, owner-scoped local Agent configuration, capability, and
     /// session-model selection operations for Desktop Next.
     pub(super) async fn agents(&self, data: Value) -> Result<Value, Error> {
@@ -1067,60 +1172,30 @@ impl Host {
                 config_id,
                 expected_revision,
             } => {
-                let operation_id = operation_id.trim().to_string();
-                if operation_id.len() != 36 || Uuid::parse_str(&operation_id).is_err() {
-                    return Err(Error::InvalidRequest);
-                }
-                let config_id = validate_id(&config_id, MAX_ID_BYTES)?.to_string();
-                if expected_revision == 0 {
-                    return Err(Error::InvalidRequest);
-                }
-                let outcome = tokio::task::spawn_blocking(move || {
-                    if cancel.is_cancelled() {
-                        return Err(Error::Closed);
-                    }
-                    let _cfg =
-                        require_owner_config(&runtime, &caller, &ws, &machine_id, &config_id)?;
-                    runtime
-                        .control_machine_agent_config(
-                            &caller,
-                            &ws,
-                            json!({
-                                "action": "delete",
-                                "operationId": operation_id,
-                                "id": config_id,
-                                "expectedRevision": expected_revision,
-                            }),
-                        )
-                        .map_err(|err| {
-                            if err.kind == PortErrorKind::Conflict {
-                                Error::Stale
-                            } else {
-                                port(err)
-                            }
-                        })
-                })
+                self.run_agent_mutation(
+                    runtime,
+                    &operation_id,
+                    &config_id,
+                    expected_revision,
+                    AgentMutation::Delete,
+                )
                 .await
-                .map_err(|_| Error::Unconfirmed)??;
-                self.verify().await?;
-                let mut out = Map::new();
-                out.insert(
-                    "ok".to_string(),
-                    json!(outcome.get("ok").and_then(Value::as_bool) == Some(true)),
-                );
-                if let Some(code) = non_empty_trimmed(outcome.get("code")) {
-                    out.insert("code".to_string(), json!(truncate_utf8(code, MAX_ID_BYTES)));
-                }
-                if let Some(error) = non_empty_trimmed(outcome.get("error")) {
-                    out.insert(
-                        "error".to_string(),
-                        json!(truncate_utf8(error, MAX_TEXT_BYTES)),
-                    );
-                }
-                if let Some(rev) = outcome.get("revision").and_then(Value::as_u64) {
-                    out.insert("revision".to_string(), json!(rev));
-                }
-                Ok(Value::Object(out))
+            }
+            Request::Rename {
+                operation_id,
+                config_id,
+                expected_revision,
+                name,
+            } => {
+                let name = validate_id(&name, MAX_NAME_BYTES)?.to_owned();
+                self.run_agent_mutation(
+                    runtime,
+                    &operation_id,
+                    &config_id,
+                    expected_revision,
+                    AgentMutation::Rename(name),
+                )
+                .await
             }
             Request::SelectSessionModel {
                 session_id,
@@ -1288,12 +1363,84 @@ mod tests {
             json!({ "action": "save", "config": {} }),
             json!({ "action": "authenticate", "code": "123456" }),
             json!({ "action": "selectSessionModel", "sessionId":"s", "modelId":"old" }),
+            json!({
+                "action": "rename",
+                "operationId": "11111111-1111-4111-8111-111111111111",
+                "configId": "cfg-1",
+                "expectedRevision": 1,
+                "name": "Ok",
+                "env": { "SECRET": "x" }
+            }),
         ] {
             assert!(
                 serde_json::from_value::<Request>(forbidden.clone()).is_err(),
                 "must reject {forbidden}"
             );
         }
+        assert!(
+            serde_json::from_value::<Request>(json!({
+                "action": "rename",
+                "operationId": "11111111-1111-4111-8111-111111111111",
+                "configId": "cfg-1",
+                "expectedRevision": 1,
+                "name": "Renamed"
+            }))
+            .is_ok()
+        );
+        assert_eq!(
+            validate_agent_mutation("not-a-uuid", "cfg-1", 1).err(),
+            Some(Error::InvalidRequest)
+        );
+        assert_eq!(
+            validate_agent_mutation("11111111-1111-4111-8111-111111111111", "cfg-1", 0).err(),
+            Some(Error::InvalidRequest)
+        );
+        assert_eq!(
+            validate_id("  New Name  ", MAX_NAME_BYTES).ok(),
+            Some("New Name")
+        );
+        assert_eq!(
+            validate_id(&"a".repeat(MAX_NAME_BYTES), MAX_NAME_BYTES)
+                .ok()
+                .map(str::len),
+            Some(MAX_NAME_BYTES)
+        );
+        for bad in [
+            "",
+            "   ",
+            "bad\nname",
+            "bad\0name",
+            "bad\tname",
+            &"a".repeat(MAX_NAME_BYTES + 1),
+            &"好".repeat(43),
+        ] {
+            assert_eq!(
+                validate_id(bad, MAX_NAME_BYTES).err(),
+                Some(Error::InvalidRequest),
+                "must reject {bad:?}"
+            );
+        }
+        let raw_outcome = json!({
+            "ok": true,
+            "revision": 3,
+            "code": "conflict",
+            "error": "sensitive detail",
+            "config": { "env": { "API_KEY": "secret" } },
+            "command": "/usr/local/bin/agent"
+        });
+        assert_eq!(
+            project_mutation_outcome(&raw_outcome, false),
+            json!({ "ok": true, "code": "conflict", "revision": 3 })
+        );
+        assert_eq!(
+            project_mutation_outcome(&raw_outcome, true),
+            json!({
+                "ok": true,
+                "code": "conflict",
+                "error": "sensitive detail",
+                "revision": 3
+            })
+        );
         assert_eq!(
             validate_page(None, Some(0)).err(),
             Some(Error::InvalidRequest)

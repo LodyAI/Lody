@@ -2,7 +2,7 @@ import { FitAddon } from '@xterm/addon-fit'
 import { Terminal } from '@xterm/xterm'
 import '@xterm/xterm/css/xterm.css'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { detectLocale } from './i18n'
+import { useLocalePreference, useTerminalFontSize } from './useSettings'
 import {
   filterPollBatch,
   terminalInput,
@@ -59,9 +59,21 @@ type ConsoleProps = {
   leave: (error?: unknown) => void
 }
 
+function applyFontSize(term: Terminal, size: number): boolean {
+  if (!Number.isFinite(size) || size <= 0 || term.options.fontSize === size) return false
+  term.options.fontSize = size
+  return true
+}
+
 function ConsoleView({ api, sessionId, terminalId, onClose, leave }: ConsoleProps) {
-  const t = labels[detectLocale()]
+  const t = labels[useLocalePreference()]
+  const fontSize = useTerminalFontSize()
   const host = useRef<HTMLDivElement>(null)
+  const termRef = useRef<Terminal | null>(null)
+  const fitRef = useRef<FitAddon | null>(null)
+  const readyRef = useRef(false)
+  const labelsRef = useRef(t)
+  const fontSizeRef = useRef(fontSize)
   const generation = useToolGeneration()
   const [title, setTitle] = useState('')
   const [exitCode, setExitCode] = useState<number | null>(null)
@@ -73,25 +85,48 @@ function ConsoleView({ api, sessionId, terminalId, onClose, leave }: ConsoleProp
   const skipDetach = useRef(false)
 
   useLayoutEffect(() => {
+    labelsRef.current = t
+  }, [t])
+
+  useLayoutEffect(() => {
+    fontSizeRef.current = fontSize
+  }, [fontSize])
+
+  useLayoutEffect(() => {
     const el = host.current
     if (!el) return
     let active = true
     let bound = false
     let release = true
     skipDetach.current = false
+    const initialFontSize =
+      Number.isFinite(fontSizeRef.current) && fontSizeRef.current > 0
+        ? fontSizeRef.current
+        : undefined
     const term = new Terminal({
       scrollback: 2000,
       cursorBlink: true,
       disableStdin: true,
       fontFamily: getComputedStyle(el).getPropertyValue('--nx-mono'),
+      ...(initialFontSize !== undefined ? { fontSize: initialFontSize } : {}),
       // Keep OSC-8 links inside the terminal. This surface has no URL opener.
       linkHandler: { activate() {} }
     })
     const fit = new FitAddon()
+    termRef.current = term
+    let lastCols = 0
+    let lastRows = 0
     let input = terminalInput((data) => api.input(sessionId, terminalId, data), fail)
     const observer = new ResizeObserver(() => {
       if (active && el.clientWidth && el.clientHeight) fit.fit()
     })
+
+    function sendResize(cols: number, rows: number) {
+      if (!active || !bound || (cols === lastCols && rows === lastRows)) return
+      lastCols = cols
+      lastRows = rows
+      void api.resize(sessionId, terminalId, cols, rows).catch(fail)
+    }
 
     function resetInput() {
       input.stop()
@@ -100,6 +135,7 @@ function ConsoleView({ api, sessionId, terminalId, onClose, leave }: ConsoleProp
 
     function halt() {
       active = false
+      readyRef.current = false
       term.options.disableStdin = true
       input.stop()
       observer.disconnect()
@@ -109,7 +145,7 @@ function ConsoleView({ api, sessionId, terminalId, onClose, leave }: ConsoleProp
       halt()
       setState('failed')
       setConfirm(false)
-      setNotice({ tone: 'error', text: t.stopped })
+      setNotice({ tone: 'error', text: labelsRef.current.stopped })
     }
     stop.current = halt
 
@@ -123,30 +159,38 @@ function ConsoleView({ api, sessionId, terminalId, onClose, leave }: ConsoleProp
     }
     async function attach() {
       bound = false
+      readyRef.current = false
       term.options.disableStdin = true
       // Abort any queued pre-reattach keystrokes so stale paste chunks never
       // fire blindly into the reattached PTY.
       resetInput()
       setState('connecting')
+      const attachedCols = term.cols
+      const attachedRows = term.rows
       const frame = await api.attach(sessionId, terminalId, term)
       if (!active) return
       term.reset()
       setTitle(frame.title)
-      if (frame.truncated) setNotice({ tone: 'warn', text: t.truncated })
+      if (frame.truncated) setNotice({ tone: 'warn', text: labelsRef.current.truncated })
       await paint(frame.scrollback, true)
       if (!active) return
       bound = true
+      readyRef.current = true
+      lastCols = attachedCols
+      lastRows = attachedRows
       term.options.disableStdin = false
+      applyFontSize(term, fontSizeRef.current)
       fit.fit()
+      sendResize(term.cols, term.rows)
       setState('ready')
     }
     async function connect(element: HTMLDivElement) {
       term.loadAddon(fit)
       term.open(element)
+      fitRef.current = fit
+      applyFontSize(term, fontSizeRef.current)
       fit.fit()
-      term.onResize(({ cols, rows }) => {
-        if (active && bound) void api.resize(sessionId, terminalId, cols, rows).catch(fail)
-      })
+      term.onResize(({ cols, rows }) => sendResize(cols, rows))
       term.onData((data) => {
         if (active && bound && !term.options.disableStdin) void input.push(data)
       })
@@ -161,7 +205,7 @@ function ConsoleView({ api, sessionId, terminalId, onClose, leave }: ConsoleProp
         const batch = filterPollBatch(await api.poll(), terminalId)
         if (!active) return
         if (batch.needsReattach) {
-          setNotice({ tone: 'warn', text: t.truncated })
+          setNotice({ tone: 'warn', text: labelsRef.current.truncated })
           if (!batch.exit) {
             await attach()
             continue
@@ -183,11 +227,23 @@ function ConsoleView({ api, sessionId, terminalId, onClose, leave }: ConsoleProp
     return () => {
       stop.current = null
       halt()
+      termRef.current = null
+      fitRef.current = null
       term.dispose()
       if (release && !skipDetach.current)
         void api.detach(sessionId, terminalId).catch(() => undefined)
     }
-  }, [api, sessionId, terminalId, attempt, t])
+  }, [api, sessionId, terminalId, attempt])
+
+  // Apply font-size updates live without rebuilding the PTY or touching stdin.
+  useEffect(() => {
+    const term = termRef.current
+    const el = host.current
+    if (!term || !el || !applyFontSize(term, fontSize)) return
+    if (readyRef.current && fitRef.current && el.clientWidth && el.clientHeight) {
+      fitRef.current.fit()
+    }
+  }, [fontSize])
 
   async function end() {
     const id = generation.current
@@ -245,6 +301,7 @@ function ConsoleView({ api, sessionId, terminalId, onClose, leave }: ConsoleProp
         title={t.escape}
         data-testid="next-terminal-canvas"
         data-ready={state === 'ready' && exitCode === null}
+        data-font-size={fontSize}
       />
       <div className="nx-tool-row">
         {exitCode !== null ? (
@@ -294,7 +351,7 @@ function ConsoleView({ api, sessionId, terminalId, onClose, leave }: ConsoleProp
 }
 
 export function TerminalPanel({ client, sessionId, onClose }: PanelProps) {
-  const t = labels[detectLocale()]
+  const t = labels[useLocalePreference()]
   const generation = useToolGeneration()
   const [items, setItems] = useState<TerminalEntry[]>()
   const [selected, setSelected] = useState<string | null>(null)

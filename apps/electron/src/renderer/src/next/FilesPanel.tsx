@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent
+} from 'react'
 import type { Client } from './client'
 import {
   FILES_CHUNK_BYTES,
@@ -89,6 +97,7 @@ type OpenFileState = {
 }
 
 type PendingNav = { kind: 'file'; path: string } | { kind: 'back' } | { kind: 'close' }
+type NavLoading = 'idle' | 'dir' | 'search' | 'file'
 
 type PagedListState<T> = {
   entries: (T | FilesItemTooLarge)[]
@@ -296,12 +305,18 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
           },
     [isZh]
   )
+  // Keep latest localized copy in a ref so locale changes never re-run lifecycle effects or callbacks.
+  const textRef = useRef(text)
+  useLayoutEffect(() => {
+    textRef.current = text
+  }, [text])
 
   // Generation fence invalidates every in-flight response on session/client switch or unmount.
   const scopeGenRef = useRef(0)
   const navReqRef = useRef(0)
   const fileReqRef = useRef(0)
   const ownerKeyRef = useRef<string | null>(null)
+  const initializedRef = useRef(false)
   const stayBtnRef = useRef<HTMLButtonElement | null>(null)
   const guardRef = useRef<HTMLDivElement | null>(null)
   const saveStateRef = useRef<SavePhase>({ phase: 'idle' })
@@ -325,20 +340,40 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
 
   const [dirPath, setDirPath] = useState('')
   const [dirPage, setDirPage] = useState<PagedListState<FilesDirEntry>>(() => emptyPagedList())
-  const [dirLoading, setDirLoading] = useState(false)
 
   const [searchDraft, setSearchDraft] = useState('')
   const [activeQuery, setActiveQuery] = useState<string | null>(null)
   const [searchPage, setSearchPage] = useState<PagedListState<FilesSearchEntry>>(() =>
     emptyPagedList()
   )
-  const [searchLoading, setSearchLoading] = useState(false)
 
   const [openFile, setOpenFile] = useState<OpenFileState | null>(null)
-  const [fileLoading, setFileLoading] = useState(false)
+  const [navLoading, setNavLoading] = useState<NavLoading>('idle')
   const [saveState, setSaveState] = useState<SavePhase>({ phase: 'idle' })
   const [checkingStatus, setCheckingStatus] = useState(false)
   const [pendingNav, setPendingNav] = useState<PendingNav | null>(null)
+
+  const dirLoading = navLoading === 'dir'
+  const searchLoading = navLoading === 'search'
+  const fileLoading = navLoading === 'file'
+  const navBusy = navLoading !== 'idle'
+
+  const beginNav = useCallback((kind: Exclude<NavLoading, 'idle'>): number => {
+    const reqId = ++navReqRef.current
+    setNavLoading(kind)
+    return reqId
+  }, [])
+
+  const cancelNav = useCallback(() => {
+    navReqRef.current += 1
+    setNavLoading('idle')
+  }, [])
+
+  const finishNav = useCallback((gen: number, reqId: number) => {
+    if (scopeGenRef.current === gen && navReqRef.current === reqId) {
+      setNavLoading('idle')
+    }
+  }, [])
 
   useEffect(() => {
     saveStateRef.current = saveState
@@ -387,7 +422,7 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
       // reject mixed-revision cursor pages client-side so entries never merge across versions.
       if (opts.cursor !== undefined && expected !== null && res.revision !== expected) {
         setPage(emptyPagedList())
-        setBanner({ tone: 'warning', message: text.revisionChanged })
+        setBanner({ tone: 'warning', message: textRef.current.revisionChanged })
         return
       }
       // A filtered page can be empty even when the scan has advanced.
@@ -396,7 +431,7 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
         (!res.nextCursor || res.nextCursor === opts.cursor || prevCursors.includes(res.nextCursor))
       ) {
         setPage(emptyPagedList())
-        setBanner({ tone: 'warning', message: text.cursorStalled })
+        setBanner({ tone: 'warning', message: textRef.current.cursorStalled })
         return
       }
       setPage({
@@ -410,7 +445,7 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
         limitedReason: res.limitedReason
       })
     },
-    [text.cursorStalled, text.revisionChanged]
+    []
   )
 
   const loadDir = useCallback(
@@ -421,9 +456,8 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
       path: string,
       opts: PageLoadOpts = {}
     ) => {
-      const reqId = ++navReqRef.current
+      const reqId = beginNav('dir')
       const ifRevision = opts.cursor === undefined ? opts.ifRevision : undefined
-      setDirLoading(true)
       if (opts.cursor === undefined) setBanner(null)
       try {
         const res = await client.files({
@@ -441,7 +475,11 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
           setBanner({ tone: 'error', message: res.code, code: res.code })
           return
         }
-        if (res.status === 'unchanged') return
+        if (res.status === 'unchanged') {
+          initializedRef.current = true
+          return
+        }
+        initializedRef.current = true
         setDirPath(path)
         applyPagedResponse(res, opts, (entry) => entry.name, setDirPage)
       } catch (err) {
@@ -449,10 +487,10 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
         const code = rawErrorCode(err)
         setBanner({ tone: 'error', message: code, code })
       } finally {
-        if (scopeGenRef.current === gen && navReqRef.current === reqId) setDirLoading(false)
+        finishNav(gen, reqId)
       }
     },
-    [applyPagedResponse, client]
+    [applyPagedResponse, beginNav, client, finishNav]
   )
 
   const loadSearch = useCallback(
@@ -463,9 +501,8 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
       query: string,
       opts: PageLoadOpts = {}
     ) => {
-      const reqId = ++navReqRef.current
+      const reqId = beginNav('search')
       const ifRevision = opts.cursor === undefined ? opts.ifRevision : undefined
-      setSearchLoading(true)
       if (opts.cursor === undefined) setBanner(null)
       try {
         const res = await client.files({
@@ -483,7 +520,11 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
           setBanner({ tone: 'error', message: res.code, code: res.code })
           return
         }
-        if (res.status === 'unchanged') return
+        if (res.status === 'unchanged') {
+          initializedRef.current = true
+          return
+        }
+        initializedRef.current = true
         setActiveQuery(query)
         applyPagedResponse(res, opts, (entry) => entry.path, setSearchPage)
       } catch (err) {
@@ -491,10 +532,10 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
         const code = rawErrorCode(err)
         setBanner({ tone: 'error', message: code, code })
       } finally {
-        if (scopeGenRef.current === gen && navReqRef.current === reqId) setSearchLoading(false)
+        finishNav(gen, reqId)
       }
     },
-    [applyPagedResponse, client]
+    [applyPagedResponse, beginNav, client, finishNav]
   )
 
   const loadContextAndRoot = useCallback(
@@ -517,8 +558,11 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
         setCtx(nextCtx)
         if (res.capabilities.codeCollabV3LocalBrowse === 1) {
           if (!preserveView) await loadDir(nextCtx, activeSessionId, gen, '')
-        } else if (!preserveView) {
-          setBanner({ tone: 'warning', message: text.noBrowseCap })
+        } else {
+          initializedRef.current = true
+          if (!preserveView) {
+            setBanner({ tone: 'warning', message: textRef.current.noBrowseCap })
+          }
         }
       } catch (err) {
         if (scopeGenRef.current !== gen) return
@@ -529,7 +573,7 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
         if (scopeGenRef.current === gen) setCtxLoading(false)
       }
     },
-    [client, loadDir, text.noBrowseCap]
+    [client, loadDir]
   )
 
   useEffect(() => {
@@ -537,10 +581,14 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
       ? `${client.workspaceId}\0${client.machineId}\0${client.userId}\0${sessionId}`
       : null
     const sameOwner = ownerKey !== null && ownerKeyRef.current === ownerKey
+    // StrictMode remounts after cleanup invalidates mount #1's generation;
+    // only preserve view state once this owner has completed initial load.
+    const preserveView = sameOwner && initializedRef.current
     ownerKeyRef.current = ownerKey
     const gen = ++scopeGenRef.current
-    navReqRef.current += 1
+    cancelNav()
     if (!sameOwner) {
+      initializedRef.current = false
       fileReqRef.current += 1
       fileStreamRef.current = null
       committingSaveIdRef.current = null
@@ -553,7 +601,6 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
       setActiveQuery(null)
       setSearchPage(emptyPagedList())
       setOpenFile(null)
-      setFileLoading(false)
       setSaveState({ phase: 'idle' })
       setCheckingStatus(false)
       setPendingNav(null)
@@ -565,45 +612,46 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
       const inFlightCommitId = committingSaveIdRef.current
       if (inFlightCommitId) {
         committingSaveIdRef.current = null
-        setSaveState({ phase: 'unknown', saveId: inFlightCommitId, detail: text.saveUnknown })
+        setSaveState({
+          phase: 'unknown',
+          saveId: inFlightCommitId,
+          detail: textRef.current.saveUnknown
+        })
       } else if (prevSave.phase === 'staged' || (prevSave.phase === 'saving' && prevSave.saveId)) {
         saveSnapshotRef.current = null
         setSaveState({ phase: 'idle' })
-        setBanner({ tone: 'warning', message: text.stagedLost })
+        setBanner({ tone: 'warning', message: textRef.current.stagedLost })
       } else if (prevSave.phase === 'saving') {
         saveSnapshotRef.current = null
         setSaveState({ phase: 'idle' })
       }
     }
     if (sessionId) {
-      void loadContextAndRoot(sessionId, gen, sameOwner)
+      void loadContextAndRoot(sessionId, gen, preserveView)
     }
     return () => {
       scopeGenRef.current += 1
+      navReqRef.current += 1
     }
-  }, [client, loadContextAndRoot, sessionId, text.saveUnknown, text.stagedLost])
+  }, [cancelNav, client, loadContextAndRoot, sessionId])
 
   useEffect(() => {
     if (pendingNav) stayBtnRef.current?.focus()
   }, [pendingNav])
 
-  const formatStreamError = useCallback(
-    (code: FileBlockErrorCode): string => {
-      if (code === 'too_large') return text.tooLargeSave
-      if (code === 'mixed_eol') return text.mixedEol
-      return `${text.fileIntegrityError}: ${code}`
-    },
-    [text.fileIntegrityError, text.mixedEol, text.tooLargeSave]
-  )
+  const formatStreamError = useCallback((code: FileBlockErrorCode): string => {
+    if (code === 'too_large') return textRef.current.tooLargeSave
+    if (code === 'mixed_eol') return textRef.current.mixedEol
+    return `${textRef.current.fileIntegrityError}: ${code}`
+  }, [])
 
   const openFilePath = useCallback(
     async (path: string) => {
       if (!ctx || !sessionId || !canBrowse) return
       const gen = scopeGenRef.current
-      const reqId = ++navReqRef.current
+      const reqId = beginNav('file')
       const fReqId = ++fileReqRef.current
       fileStreamRef.current = null
-      setFileLoading(true)
       setBanner(null)
       saveSnapshotRef.current = null
       setSaveState({ phase: 'idle' })
@@ -708,7 +756,11 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
               return
             }
             if (decoded.error !== 'unsupported_encoding' && decoded.error !== 'invalid_encoding') {
-              setBanner({ tone: 'error', message: text.fileIntegrityError, code: decoded.error })
+              setBanner({
+                tone: 'error',
+                message: textRef.current.fileIntegrityError,
+                code: decoded.error
+              })
               return
             }
           }
@@ -814,16 +866,10 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
         const code = rawErrorCode(err)
         setBanner({ tone: 'error', message: code, code })
       } finally {
-        if (
-          scopeGenRef.current === gen &&
-          navReqRef.current === reqId &&
-          fileReqRef.current === fReqId
-        ) {
-          setFileLoading(false)
-        }
+        if (fileReqRef.current === fReqId) finishNav(gen, reqId)
       }
     },
-    [canBrowse, client, ctx, formatStreamError, sessionId, text.fileIntegrityError]
+    [beginNav, canBrowse, client, ctx, finishNav, formatStreamError, sessionId]
   )
 
   const abortStagedIfNeeded = useCallback(
@@ -839,6 +885,7 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
       abortStagedIfNeeded(saveState)
       setPendingNav(null)
       if (nav.kind === 'close') {
+        cancelNav()
         fileReqRef.current += 1
         fileStreamRef.current = null
         saveSnapshotRef.current = null
@@ -849,6 +896,7 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
         void openFilePath(nav.path)
         return
       }
+      cancelNav()
       fileReqRef.current += 1
       fileStreamRef.current = null
       setOpenFile(null)
@@ -856,7 +904,7 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
       setSaveState({ phase: 'idle' })
       setBanner(null)
     },
-    [abortStagedIfNeeded, onClose, openFilePath, saveState]
+    [abortStagedIfNeeded, cancelNav, onClose, openFilePath, saveState]
   )
 
   const requestNav = useCallback(
@@ -1578,6 +1626,7 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
     if (!ctx || !sessionId || !canBrowse) return
     const trimmed = searchDraft.trim()
     if (!trimmed) {
+      cancelNav()
       setActiveQuery(null)
       void loadDir(ctx, sessionId, scopeGenRef.current, dirPath)
       return
@@ -1596,7 +1645,7 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
             <button
               type="button"
               className="nxf-btn nx-focusable"
-              disabled={ctxLoading || dirLoading || fileLoading || Boolean(pendingNav)}
+              disabled={ctxLoading || navBusy || Boolean(pendingNav)}
               onClick={() => {
                 if (openFile) requestNav({ kind: 'file', path: openFile.path })
                 else if (ctx && canBrowse && activeQuery) {
@@ -1952,6 +2001,7 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
                       type="button"
                       className="nxf-btn nx-focusable"
                       onClick={() => {
+                        cancelNav()
                         setSearchDraft('')
                         setActiveQuery(null)
                         if (ctx && canBrowse) {

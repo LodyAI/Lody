@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { agentOnPage, sessionModelChange } from './agents-api.ts'
+import { agentOnPage, agentsApi, sessionModelChange } from './agents-api.ts'
 
 const selected = { id: 'a', enabled: true, needsReview: false }
 const selection = {
@@ -66,4 +66,48 @@ void test('an older page, another session and a native ACP binding cannot supply
     agentOnPage({ items: [{ ...selected, enabled: false }] }, selected.id).enabled,
     false
   )
+})
+
+void test('rename trims valid inputs, dispatches nextAgents rename payload, and rejects invalid inputs', async () => {
+  const sent = []
+  const api = agentsApi(async (action, data) => {
+    sent.push({ action, data })
+    return { ok: true, revision: 4 }
+  })
+  const op = '550e8400-e29b-41d4-a716-446655440000'
+  const cjkExact = '名'.repeat(42) + 'ab' // 42 * 3 + 2 = 128 UTF-8 bytes
+  assert.deepEqual(await api.rename(` ${op} `, ' cfg-1 ', 3, `  ${cjkExact}  `), {
+    ok: true,
+    revision: 4
+  })
+  assert.deepEqual(sent, [
+    {
+      action: 'nextAgents',
+      data: {
+        action: 'rename',
+        operationId: op,
+        configId: 'cfg-1',
+        expectedRevision: 3,
+        name: cjkExact
+      }
+    }
+  ])
+
+  for (const args of [
+    ['not-a-uuid', 'cfg-1', 1, 'Agent'],
+    [op, '   ', 1, 'Agent'],
+    [op, 'cfg\u00001', 1, 'Agent'],
+    [op, 'cfg-1', 0, 'Agent'],
+    [op, 'cfg-1', -2, 'Agent'],
+    [op, 'cfg-1', 1.5, 'Agent'],
+    [op, 'cfg-1', Number.NaN, 'Agent'],
+    [op, 'cfg-1', Number.MAX_SAFE_INTEGER + 1, 'Agent'],
+    [op, 'cfg-1', 1, '   '],
+    [op, 'cfg-1', 1, 'bad\nname'],
+    [op, 'cfg-1', 1, 'bad\u007fname'],
+    [op, 'cfg-1', 1, '名'.repeat(43)] // 129 UTF-8 bytes
+  ]) {
+    assert.throws(() => api.rename(...args), /^Error: invalidRequest$/)
+  }
+  assert.equal(sent.length, 1)
 })

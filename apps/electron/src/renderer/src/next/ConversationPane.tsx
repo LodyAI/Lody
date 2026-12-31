@@ -236,8 +236,6 @@ export function ConversationPane({
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const [composeChoice, setComposeChoice] = useState<ActiveComposeChoice>('queue')
   const attachmentsRef = useRef<AttachmentsHandle | null>(null)
-  const [pastedFiles, setPastedFiles] = useState<File[]>([])
-  const pendingFilesBatchRef = useRef(false)
   const [dragActive, setDragActive] = useState(false)
   const [dropNotice, setDropNotice] = useState<string | null>(null)
   const dragDepthRef = useRef(0)
@@ -276,31 +274,25 @@ export function ConversationPane({
     connectionState === 'connected' &&
     Boolean(client && typeof client.blocks === 'function')
   const activeSessionIdRef = useRef<string | null>(sessionId)
-  activeSessionIdRef.current = sessionId
   const clientRef = useRef<Client | null>(client)
-  clientRef.current = client
   const connectedRef = useRef(connectionState === 'connected')
-  connectedRef.current = connectionState === 'connected'
   const uploadEpochRef = useRef(0)
-  const prevUploadScopeRef = useRef<{
-    client: Client | null
-    sessionId: string | null
-    connected: boolean
-  }>({ client, sessionId, connected: connectionState === 'connected' })
-  if (
-    prevUploadScopeRef.current.client !== client ||
-    prevUploadScopeRef.current.sessionId !== sessionId ||
-    prevUploadScopeRef.current.connected !== (connectionState === 'connected')
-  ) {
-    uploadEpochRef.current += 1
-    prevUploadScopeRef.current = {
-      client,
-      sessionId,
-      connected: connectionState === 'connected'
-    }
-  }
   const canMutateRef = useRef(canMutate)
-  canMutateRef.current = canMutate
+  useLayoutEffect(() => {
+    const connected = connectionState === 'connected'
+    if (
+      clientRef.current !== client ||
+      activeSessionIdRef.current !== sessionId ||
+      connectedRef.current !== connected ||
+      canMutateRef.current !== canMutate
+    ) {
+      uploadEpochRef.current += 1
+    }
+    clientRef.current = client
+    activeSessionIdRef.current = sessionId
+    connectedRef.current = connected
+    canMutateRef.current = canMutate
+  }, [canMutate, client, connectionState, sessionId])
   const canSuggestFiles =
     canMutate &&
     connectionState === 'connected' &&
@@ -374,7 +366,7 @@ export function ConversationPane({
     !sessionDetail?.archived
 
   const triggerSend = () => {
-    if (!canSend || pendingFilesBatchRef.current) return
+    if (!canSend) return
     const handle = attachmentsRef.current
     if (handle?.isBusy()) return
     if (handle?.hasStagedFiles()) {
@@ -400,18 +392,16 @@ export function ConversationPane({
   }
 
   const enqueueIncomingFiles = (files: File[]): boolean => {
-    if (files.length === 0) return false
-    if (pendingFilesBatchRef.current) {
-      setDropNotice(
-        isZh
-          ? '上一批附件尚未处理完，请稍后再添加。'
-          : 'The previous attachment batch is still pending. Please try again in a moment.'
-      )
+    if (
+      files.length === 0 ||
+      !client ||
+      !sessionId ||
+      !canMutate ||
+      connectionState !== 'connected'
+    ) {
       return false
     }
-    pendingFilesBatchRef.current = true
-    setPastedFiles(files)
-    return true
+    return Boolean(attachmentsRef.current?.appendFiles(files))
   }
 
   useEffect(() => {
@@ -434,8 +424,6 @@ export function ConversationPane({
       clearTimeout(copyTimerRef.current)
       clearTimeout(highlightTimerRef.current)
       setComposeChoice('queue')
-      pendingFilesBatchRef.current = false
-      setPastedFiles([])
       setStagedAttachmentCount(0)
       setAttachmentUploading(false)
       setJumpOpen(false)
@@ -460,8 +448,6 @@ export function ConversationPane({
 
   useEffect(() => {
     if (connectionState !== 'connected') {
-      pendingFilesBatchRef.current = false
-      setPastedFiles([])
       dragDepthRef.current = 0
       setDragActive(false)
       setDropNotice(null)
@@ -777,10 +763,10 @@ export function ConversationPane({
     if (event.nativeEvent.isComposing || composingRef.current || event.keyCode === 229) {
       return
     }
-    if (justEndedCompositionRef.current) {
+    if (justEndedCompositionRef.current && event.key === 'Enter') {
       justEndedCompositionRef.current = false
       clearTimeout(compositionResetTimerRef.current)
-      if (event.key === 'Enter') return
+      return
     }
     if (mentionTrigger) {
       if (event.key === 'Escape') {
@@ -1928,16 +1914,17 @@ export function ConversationPane({
                       draftText={draft}
                       draftQuotes={quotes}
                       composeMode={composeMode}
-                      pastedFiles={pastedFiles}
-                      onPastedConsumed={() => {
-                        pendingFilesBatchRef.current = false
-                        setPastedFiles([])
-                      }}
                       onStagedCountChange={setStagedAttachmentCount}
                       onUploadingChange={setAttachmentUploading}
                       clearedInputId={clearedAttachmentInput}
                       onReadySubmit={(payload) => {
-                        if (mountedRef.current && connectedRef.current && canMutateRef.current) {
+                        if (
+                          mountedRef.current &&
+                          connectedRef.current &&
+                          canMutateRef.current &&
+                          activeSessionIdRef.current === sessionId &&
+                          clientRef.current === client
+                        ) {
                           onSend(payload.mode, payload)
                         }
                       }}
@@ -2025,8 +2012,9 @@ export function ConversationPane({
                     onPaste={(event) => {
                       const files = extractPastedFiles(event.clipboardData)
                       if (files.length > 0) {
-                        event.preventDefault()
-                        enqueueIncomingFiles(files)
+                        const accepted = enqueueIncomingFiles(files)
+                        const hasText = Boolean(event.clipboardData?.getData('text/plain'))
+                        if (accepted || !hasText) event.preventDefault()
                       }
                     }}
                     onKeyDown={handleComposerKeyDown}

@@ -28,6 +28,9 @@ function makeSizedText(marker: string, totalBytes: number): Buffer {
  * 4. Lost/unconfirmed `begin` acknowledgement keeps the original `inputId` draft;
  *    `Resume` checks `status` first, uploads with that same `inputId` without
  *    replaying `begin` or submitting, then cancels cleanly.
+ * 5. Mixed synthetic paste (plain text + 9 files > MAX_ATTACHMENTS) without OS
+ *    clipboard keeps the existing draft, surfaces the rejection reason, stages
+ *    or sends nothing, and verifies text default paste is not prevented.
  *
  * Uses no sleeps, no permission short-circuits, and cleans up synthetic files.
  */
@@ -331,6 +334,58 @@ export async function verifyAttachments(page: Page, tmpRoot: string): Promise<vo
         })
         .catch(() => {})
     }
+
+    // 5. Mixed synthetic paste (plain text + 9 files > MAX_ATTACHMENTS=8), no OS clipboard:
+    // keep draft text, show exact rejection reason, stage/send nothing, and do not swallow
+    // the plain-text paste default event.
+    const pasteDraft = `paste-draft-${tag}`
+    const mixedText = `mixed-paste-text-${tag}`
+    const excessPrefix = `paste-excess-${tag}-`
+    await input.fill(pasteDraft)
+    const pasteResult = await input.evaluate(
+      (el, payload) => {
+        const dt = new DataTransfer()
+        dt.setData('text/plain', payload.mixedText)
+        for (let i = 0; i < 9; i += 1) {
+          dt.items.add(
+            new File([`${payload.prefix}${i}\n`], `${payload.prefix}${i}.txt`, {
+              type: 'text/plain'
+            })
+          )
+        }
+        const paste = new ClipboardEvent('paste', {
+          bubbles: true,
+          cancelable: true,
+          clipboardData: dt
+        })
+        el.dispatchEvent(paste)
+        return {
+          defaultPrevented: paste.defaultPrevented,
+          textData: dt.getData('text/plain'),
+          fileCount: dt.files.length
+        }
+      },
+      { mixedText, prefix: excessPrefix }
+    )
+    expect(pasteResult.textData).toBe(mixedText)
+    expect(pasteResult.fileCount).toBe(9)
+    await expect(attachError).toBeVisible({ timeout: WAIT_TIMEOUT_MS })
+    await expect(attachError).toHaveText(/^(最多 8 个附件。|At most 8 attachments\.)$/)
+    await expect(page.getByTestId('next-attach-item')).toHaveCount(0)
+    await expect(draftPanel).toHaveCount(0)
+    const valueAfterPaste = await input.inputValue()
+    if (valueAfterPaste === pasteDraft) {
+      // Chromium synthetic paste does not perform default insertion; verify it was not prevented.
+      expect(pasteResult.defaultPrevented).toBe(false)
+    } else {
+      expect(valueAfterPaste).toContain(pasteDraft)
+      expect(valueAfterPaste).toContain(mixedText)
+    }
+    await expect(allMessages).toHaveCount(baseTotal + 4)
+    await expect(userMessages).toHaveCount(baseUser + 2)
+    await expect(assistantMessages).toHaveCount(baseAssistant + 2)
+    await expect(allMessages.filter({ hasText: excessPrefix })).toHaveCount(0)
+    await input.fill('')
   } finally {
     await rm(attachDir, { recursive: true, force: true }).catch(() => {})
   }

@@ -1,4 +1,12 @@
-import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react'
+import {
+  forwardRef,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useLayoutEffect,
+  useRef,
+  useState
+} from 'react'
 import {
   attachmentDraftGuards,
   describeFile,
@@ -34,6 +42,8 @@ export interface AttachmentsHandle {
   isBusy: () => boolean
   /** Explicitly uploads staged files and returns the ready payload only if this attempt succeeded. */
   uploadForSend: (text: string, mode: ComposeMode) => Promise<AttachmentSubmitPayload | null>
+  /** Synchronously validates and appends pasted/dropped files to the active scope only. */
+  appendFiles: (files: File[]) => boolean
 }
 
 export interface AttachmentsProps {
@@ -46,9 +56,6 @@ export interface AttachmentsProps {
   draftText: string
   draftQuotes?: readonly Quote[]
   composeMode: ComposeMode
-  /** Optional files appended from a textarea paste event; caller resets via `onPastedConsumed`. */
-  pastedFiles?: File[]
-  onPastedConsumed?: () => void
   onStagedCountChange?: (count: number) => void
   onUploadingChange?: (uploading: boolean) => void
   /** Clears an active draft only if its `inputId` matches a confirmed/accepted send. */
@@ -123,8 +130,6 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
     draftText,
     draftQuotes,
     composeMode,
-    pastedFiles,
-    onPastedConsumed,
     onStagedCountChange,
     onUploadingChange,
     clearedInputId,
@@ -144,8 +149,6 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
   const opTokenRef = useRef(0)
   const apiRef = useRef(api)
   const sessionRef = useRef(sessionId)
-  apiRef.current = api
-  sessionRef.current = sessionId
 
   const [staged, setStaged] = useState<Array<{ descriptor: AttachmentDescriptor; file: File }>>([])
   const [draft, setDraft] = useState<ActiveDraft | null>(null)
@@ -155,9 +158,14 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
   const [error, setError] = useState<string | null>(null)
 
   const stagedRef = useRef(staged)
-  stagedRef.current = staged
   const draftRef = useRef(draft)
-  draftRef.current = draft
+
+  useLayoutEffect(() => {
+    apiRef.current = api
+    sessionRef.current = sessionId
+    stagedRef.current = staged
+    draftRef.current = draft
+  }, [api, draft, sessionId, staged])
 
   useEffect(() => {
     onStagedCountChange?.(staged.length)
@@ -201,25 +209,25 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
     }
   }, [])
 
-  // Clear all local file references and state when switching session, api, or disconnecting.
-  useEffect(() => {
+  // Clear all local file references and state synchronously before paint on scope change.
+  useLayoutEffect(() => {
     resetAll()
   }, [api, resetAll, sessionId])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!connected) resetAll()
   }, [connected, resetAll])
 
   const appendFiles = useCallback(
-    (incoming: File[]) => {
-      if (incoming.length === 0) return
-      if (!connected || archived) {
+    (incoming: File[]): boolean => {
+      if (incoming.length === 0) return false
+      if (!apiRef.current || !sessionRef.current || !connected || archived) {
         setError(
           isZh
             ? '当前会话不可添加附件。'
             : 'Attachments cannot be added to this conversation right now.'
         )
-        return
+        return false
       }
       if (draftRef.current || opInFlightRef.current) {
         setError(
@@ -227,7 +235,7 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
             ? '当前已有待发附件草稿，请先完成或取消后再添加文件。'
             : 'Finish or cancel the active attachment draft before adding files.'
         )
-        return
+        return false
       }
       const next = [...stagedRef.current]
       for (const file of incoming) {
@@ -239,20 +247,15 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
       )
       if (err) {
         setError(validationText(err, isZh))
-        return
+        return false
       }
       setError(null)
       stagedRef.current = next
       setStaged(next)
+      return true
     },
     [archived, composeMode, connected, isZh]
   )
-
-  useEffect(() => {
-    if (!pastedFiles || pastedFiles.length === 0) return
-    appendFiles(pastedFiles)
-    onPastedConsumed?.()
-  }, [appendFiles, onPastedConsumed, pastedFiles])
 
   const runUpload = async (
     target: ActiveDraft,
@@ -452,7 +455,8 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
     hasStagedFiles: () =>
       stagedRef.current.length > 0 && !draftRef.current && !opInFlightRef.current,
     isBusy: () => opInFlightRef.current || Boolean(draftRef.current?.uploading),
-    uploadForSend: (text, mode) => startUploadWith(text, mode)
+    uploadForSend: (text, mode) => startUploadWith(text, mode),
+    appendFiles
   }))
 
   const handleResumeUpload = async () => {
@@ -717,7 +721,15 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
           const idx = reselectIndexRef.current
           reselectIndexRef.current = null
           const current = draftRef.current
-          if (!file || idx === null || !current || current.canceling || current.state?.submitted)
+          if (
+            !file ||
+            idx === null ||
+            !current ||
+            opInFlightRef.current ||
+            current.uploading ||
+            current.canceling ||
+            current.state?.submitted
+          )
             return
           const expected = current.descriptors[idx]
           if (!expected || !matchesDescriptor(file, expected)) {
@@ -729,12 +741,11 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
             return
           }
           setError(null)
-          setDraft((prev) => {
-            if (!prev || prev.inputId !== current.inputId || prev.canceling) return prev
-            const nextFiles = [...prev.files]
-            nextFiles[idx] = file
-            return { ...prev, files: nextFiles }
-          })
+          const nextFiles = [...current.files]
+          nextFiles[idx] = file
+          const nextDraft = { ...current, files: nextFiles }
+          draftRef.current = nextDraft
+          setDraft(nextDraft)
         }}
       />
 
@@ -798,7 +809,12 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
                 type="button"
                 className="nx-btn-ghost nx-focusable"
                 data-testid="next-attach-remove"
-                onClick={() => setStaged((prev) => prev.filter((_, i) => i !== idx))}
+                onClick={() => {
+                  if (opInFlightRef.current || draftRef.current) return
+                  const next = stagedRef.current.filter((_, i) => i !== idx)
+                  stagedRef.current = next
+                  setStaged(next)
+                }}
               >
                 {isZh ? '移除' : 'Remove'}
               </button>

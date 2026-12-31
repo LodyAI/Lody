@@ -154,6 +154,13 @@ export type AgentsRequest =
   | { action: 'installBinary'; agentType: string }
   | { action: 'rateLimits'; configId: string }
   | { action: 'delete'; operationId: string; configId: string; expectedRevision: number }
+  | {
+      action: 'rename'
+      operationId: string
+      configId: string
+      expectedRevision: number
+      name: string
+    }
   | ({ action: 'selectSessionModel' } & SelectSessionModelInput)
 
 export type AgentsResult =
@@ -169,6 +176,54 @@ export type AgentsResult =
 export type AgentsCall = <T>(action: string, data: unknown) => Promise<T>
 
 const MAX_PAGE = 50
+const MAX_ID_BYTES = 256
+const MAX_AGENT_NAME_BYTES = 128
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const utf8Encoder = new TextEncoder()
+
+function utf8Length(value: string): number {
+  return utf8Encoder.encode(value).byteLength
+}
+
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i)
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) return true
+  }
+  return false
+}
+
+function normalizeRenameInput(
+  operationId: string,
+  configId: string,
+  expectedRevision: number,
+  name: string
+): { operationId: string; configId: string; expectedRevision: number; name: string } {
+  if (
+    typeof operationId !== 'string' ||
+    typeof configId !== 'string' ||
+    typeof name !== 'string' ||
+    !Number.isSafeInteger(expectedRevision) ||
+    expectedRevision < 1
+  ) {
+    throw new Error('invalidRequest')
+  }
+  const op = operationId.trim()
+  const cfg = configId.trim()
+  const trimmedName = name.trim()
+  if (
+    !UUID_PATTERN.test(op) ||
+    !cfg ||
+    hasControlChar(cfg) ||
+    utf8Length(cfg) > MAX_ID_BYTES ||
+    !trimmedName ||
+    hasControlChar(trimmedName) ||
+    utf8Length(trimmedName) > MAX_AGENT_NAME_BYTES
+  ) {
+    throw new Error('invalidRequest')
+  }
+  return { operationId: op, configId: cfg, expectedRevision, name: trimmedName }
+}
 
 export function agentOnPage(page: AgentListResult, id: string | null | undefined) {
   return page.items.find((item) => item.id === id) ?? null
@@ -303,6 +358,11 @@ export function agentsApi(call: AgentsCall) {
         operationId,
         configId,
         expectedRevision
+      }),
+    rename: (operationId: string, configId: string, expectedRevision: number, name: string) =>
+      send<AgentDeleteResult>(call, {
+        action: 'rename',
+        ...normalizeRenameInput(operationId, configId, expectedRevision, name)
       }),
     selectSessionModel: (input: SelectSessionModelInput) =>
       send<SelectSessionModelResult>(call, {

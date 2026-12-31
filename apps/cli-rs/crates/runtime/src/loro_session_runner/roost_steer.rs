@@ -723,35 +723,15 @@ impl LoroSessionRunner {
         session_id: &str,
         user_turn_id: &str,
     ) -> PortResult<SessionSteerRpcOutcome> {
-        let (fields, entries) = self
-            .read_roost_steer_meta_and_entries(workspace_id, session_id)
-            .await?;
-        let op_id = format!("steer:{user_turn_id}");
-        if let Some(op) = fields
-            .get("steerOperationLedger")
-            .and_then(|l| l.get(&op_id))
-        {
-            if op["delivery"].as_str() == Some("applied") {
-                return Ok(steer_rpc_outcome(true, false, "applied", None));
-            }
-            if op["delivery"].as_str() == Some("unknown") {
-                return Ok(steer_rpc_outcome(false, true, "delivery-unknown", None));
-            }
-            if op["cancellationPolicy"].as_str() == Some("preserve") {
-                return Ok(steer_rpc_outcome(false, true, "stale-turn", None));
-            }
-            return Ok(steer_rpc_outcome(false, true, "no-active-turn", None));
-        }
-        let steered = entries
-            .iter()
-            .rev()
-            .find(|e| e["role"] == "user" && e["id"].as_str() == Some(user_turn_id))
-            .is_some_and(|e| e["inputConfig"]["_lodyDeliveryKind"].as_str() == Some("steer"));
-        if steered {
-            Ok(steer_rpc_outcome(true, false, "applied", None))
-        } else {
-            Ok(steer_rpc_outcome(false, true, "no-active-turn", None))
-        }
+        let dp = Arc::clone(&self.data_plane);
+        let ws = workspace_id.clone();
+        let sid = session_id.to_string();
+        let tid = user_turn_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            inspect_roost_existing_steer_outcome_sync(dp.as_ref(), &ws, &sid, &tid)
+        })
+        .await
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
     }
 
     async fn check_roost_steer_already_decided(
@@ -1421,5 +1401,182 @@ fn classify_roost_history_steer(
         }
         Some("pending" | "seen") => RoostHistorySteerState::AlreadyPending,
         _ => RoostHistorySteerState::AlreadySettled,
+    }
+}
+
+fn inspect_roost_existing_steer_outcome_sync(
+    dp: &dyn lody_ports::DataPlaneSyncPort,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    user_turn_id: &str,
+) -> PortResult<SessionSteerRpcOutcome> {
+    let fields = dp
+        .read_session_meta_fields_map(workspace_id, session_id)?
+        .unwrap_or_default();
+    let op_id = format!("steer:{user_turn_id}");
+    if let Some(op) = fields
+        .get("steerOperationLedger")
+        .and_then(|l| l.get(&op_id))
+    {
+        if op["delivery"].as_str() == Some("applied") {
+            return Ok(steer_rpc_outcome(true, false, "applied", None));
+        }
+        if op["delivery"].as_str() == Some("unknown") {
+            return Ok(steer_rpc_outcome(false, true, "delivery-unknown", None));
+        }
+        if op["cancellationPolicy"].as_str() == Some("preserve") {
+            return Ok(steer_rpc_outcome(false, true, "stale-turn", None));
+        }
+        return Ok(steer_rpc_outcome(false, true, "no-active-turn", None));
+    }
+    let steered = match dp.roost_read_raw_entry(workspace_id, session_id, user_turn_id)? {
+        None => false,
+        Some(e) if e["role"] == "user" => {
+            e["inputConfig"]["_lodyDeliveryKind"].as_str() == Some("steer")
+        }
+        // Preserve legacy `role == "user"` reverse scan if a non-user entry reused this id.
+        Some(_) => dp
+            .roost_read_raw_entries(workspace_id, session_id)?
+            .iter()
+            .rev()
+            .find(|e| e["role"] == "user" && e["id"].as_str() == Some(user_turn_id))
+            .is_some_and(|e| e["inputConfig"]["_lodyDeliveryKind"].as_str() == Some("steer")),
+    };
+    if steered {
+        Ok(steer_rpc_outcome(true, false, "applied", None))
+    } else {
+        Ok(steer_rpc_outcome(false, true, "no-active-turn", None))
+    }
+}
+
+#[cfg(test)]
+mod inspect_steer_outcome_tests {
+    use super::*;
+    use lody_ports::{
+        DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult,
+        LoroSessionDocMutation,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingDp {
+        meta: Option<Map<String, Value>>,
+        entries: Vec<Value>,
+        point_calls: AtomicUsize,
+        full_calls: AtomicUsize,
+    }
+
+    impl DataPlaneSyncPort for CountingDp {
+        fn export_room_delta(
+            &self,
+            _: &WorkspaceId,
+            _: &DataPlaneRoom,
+            _: Option<&str>,
+        ) -> PortResult<DataPlaneSyncResult> {
+            Ok(DataPlaneSyncResult {
+                server_version: None,
+                payload: None,
+            })
+        }
+        fn import_room_delta(
+            &self,
+            _: &WorkspaceId,
+            _: &DataPlaneRoom,
+            _: DataPlaneDelta,
+        ) -> PortResult<Option<String>> {
+            Ok(None)
+        }
+        fn mutate_loro_session_doc(
+            &self,
+            _: &WorkspaceId,
+            _: &str,
+            _: bool,
+            _: &LoroSessionDocMutation,
+        ) -> PortResult<Option<String>> {
+            Ok(None)
+        }
+        fn read_session_meta_fields_map(
+            &self,
+            _: &WorkspaceId,
+            _: &str,
+        ) -> PortResult<Option<Map<String, Value>>> {
+            Ok(self.meta.clone())
+        }
+        fn roost_read_raw_entry(
+            &self,
+            _: &WorkspaceId,
+            _: &str,
+            entry_id: &str,
+        ) -> PortResult<Option<Value>> {
+            self.point_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self
+                .entries
+                .iter()
+                .rev()
+                .find(|e| e.get("id").and_then(Value::as_str) == Some(entry_id))
+                .cloned())
+        }
+        fn roost_read_raw_entries(&self, _: &WorkspaceId, _: &str) -> PortResult<Vec<Value>> {
+            self.full_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.entries.clone())
+        }
+    }
+
+    #[test]
+    fn ledger_hit_skips_roost_and_point_lookup_preserves_role_collision_fallback() {
+        let ws = WorkspaceId("ws-steer-point".into());
+        let ledger_meta = json!({
+            "steerOperationLedger": { "steer:u1": { "delivery": "applied" } }
+        })
+        .as_object()
+        .cloned();
+        let dp = CountingDp {
+            meta: ledger_meta,
+            entries: vec![],
+            point_calls: AtomicUsize::new(0),
+            full_calls: AtomicUsize::new(0),
+        };
+        let out = inspect_roost_existing_steer_outcome_sync(&dp, &ws, "s1", "u1").unwrap();
+        assert_eq!((out.applied, out.disposition), (true, "applied"));
+        assert_eq!(dp.point_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(dp.full_calls.load(Ordering::SeqCst), 0);
+
+        let steer_entry = json!({
+            "id": "u2",
+            "role": "user",
+            "inputConfig": { "_lodyDeliveryKind": "steer" }
+        });
+        let dp = CountingDp {
+            meta: None,
+            entries: vec![steer_entry.clone()],
+            point_calls: AtomicUsize::new(0),
+            full_calls: AtomicUsize::new(0),
+        };
+        let out = inspect_roost_existing_steer_outcome_sync(&dp, &ws, "s1", "u2").unwrap();
+        assert_eq!((out.applied, out.disposition), (true, "applied"));
+        assert_eq!(dp.point_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(dp.full_calls.load(Ordering::SeqCst), 0);
+
+        let dp = CountingDp {
+            meta: None,
+            entries: vec![steer_entry.clone()],
+            point_calls: AtomicUsize::new(0),
+            full_calls: AtomicUsize::new(0),
+        };
+        let out = inspect_roost_existing_steer_outcome_sync(&dp, &ws, "s1", "missing").unwrap();
+        assert_eq!((out.applied, out.disposition), (false, "no-active-turn"));
+        assert_eq!(dp.point_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(dp.full_calls.load(Ordering::SeqCst), 0);
+
+        // Non-user entry reusing `u2` falls back to full reverse scan to match legacy `role == "user"`.
+        let dp = CountingDp {
+            meta: None,
+            entries: vec![steer_entry, json!({ "id": "u2", "role": "assistant" })],
+            point_calls: AtomicUsize::new(0),
+            full_calls: AtomicUsize::new(0),
+        };
+        let out = inspect_roost_existing_steer_outcome_sync(&dp, &ws, "s1", "u2").unwrap();
+        assert_eq!((out.applied, out.disposition), (true, "applied"));
+        assert_eq!(dp.point_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(dp.full_calls.load(Ordering::SeqCst), 1);
     }
 }

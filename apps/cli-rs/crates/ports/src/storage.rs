@@ -1495,6 +1495,35 @@ pub trait AutomationStorePort: Send + Sync {
         settings: &Value,
         now_ms: i64,
     ) -> PortResult<Value>;
+    /// Reads the settings and their per-flag revisions in the same snapshot.
+    /// A missing flag starts disabled at revision zero.
+    fn read_session_settings_with_revisions(
+        &self,
+        _scope: &AutomationWorkspaceScope,
+        _session_id: &SessionId,
+    ) -> PortResult<Value> {
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "versioned session settings unavailable",
+        ))
+    }
+    /// Compares one flag's value and rule revision before writing in one transaction.
+    #[allow(clippy::too_many_arguments)]
+    fn configure_session_settings_if(
+        &self,
+        _scope: &AutomationWorkspaceScope,
+        _session_id: &SessionId,
+        _user_id: &UserId,
+        _settings: &Value,
+        _expected: &Value,
+        _expected_revision: u64,
+        _now_ms: i64,
+    ) -> PortResult<Value> {
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "conditional session settings update unsupported",
+        ))
+    }
     fn list_activities(
         &self,
         scope: &AutomationWorkspaceScope,

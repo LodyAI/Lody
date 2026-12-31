@@ -60,6 +60,35 @@ export function sanitizeQuotesForWire(quotes?: readonly Quote[]): Quote[] | unde
   return quotes.map((q) => ({ id: q.id.trim(), text: q.text.trim() }))
 }
 
+/** Deletes an own key when present, preserving `prev` by reference if already absent. */
+export function omitRecordKey<T>(prev: Record<string, T>, key: string): Record<string, T> {
+  if (!Object.prototype.hasOwnProperty.call(prev, key)) return prev
+  const next = { ...prev }
+  delete next[key]
+  return next
+}
+
+/** Stores non-empty text or quote arrays, or deletes `key` when empty/null/undefined. */
+export function setSessionContent<T extends string | Quote[]>(
+  prev: Record<string, T>,
+  key: string,
+  value: T | null | undefined
+): Record<string, T> {
+  if (!value || value.length === 0) return omitRecordKey(prev, key)
+  if (Object.prototype.hasOwnProperty.call(prev, key) && prev[key] === value) return prev
+  return { ...prev, [key]: value }
+}
+
+/** Restores a sent value only when the session has no newer content in place. */
+export function restoreSessionContent<T extends string | Quote[]>(
+  prev: Record<string, T>,
+  key: string,
+  value: T | null | undefined
+): Record<string, T> {
+  if (Object.prototype.hasOwnProperty.call(prev, key) && prev[key].length > 0) return prev
+  return setSessionContent(prev, key, value)
+}
+
 /**
  * Uses the user's active selection when both endpoints sit inside `container`;
  * otherwise returns the provided visible message body (never fabricates text).

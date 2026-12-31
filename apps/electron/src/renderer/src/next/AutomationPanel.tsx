@@ -10,6 +10,7 @@ import {
   type ActivityCursor,
   type ActivityItem,
   type AutomationCall,
+  type AutomationFlag,
   type SafeSettingEntry,
   type SafeWaitRecord
 } from './automation-api'
@@ -47,6 +48,15 @@ const labels = {
     settingsTitle: 'Session settings',
     selectSession: 'Select a session to inspect its settings.',
     emptySettings: 'No automation settings recorded.',
+    emptyOtherSettings: 'No other automation settings recorded.',
+    flagRecoverTitle: 'Recover from capacity limits',
+    flagRecoverDesc: 'Retry turns after quota or overload failures.',
+    flagArchiveTitle: 'Archive after merge',
+    flagArchiveDesc: 'Archive this session after its PR merges.',
+    flagSaving: 'Saving…',
+    flagSaved: 'Setting updated.',
+    flagFailedHint: 'Reload settings before trying again.',
+    reloadSettings: 'Reload settings',
     updated: 'Updated',
     attempts: 'Attempts',
     checks: 'Checks',
@@ -87,6 +97,15 @@ const labels = {
     settingsTitle: '会话配置',
     selectSession: '请选择会话以查看自动化配置。',
     emptySettings: '暂无自动化配置记录。',
+    emptyOtherSettings: '暂无其他自动化配置记录。',
+    flagRecoverTitle: '容量故障自动恢复',
+    flagRecoverDesc: '配额耗尽或服务过载后自动重试当前回合。',
+    flagArchiveTitle: '合并后自动归档',
+    flagArchiveDesc: '关联 PR 合并后自动归档此会话。',
+    flagSaving: '保存中…',
+    flagSaved: '配置已更新。',
+    flagFailedHint: '请重新加载配置后再试。',
+    reloadSettings: '重新加载配置',
     updated: '更新',
     attempts: '重试',
     checks: '检查',
@@ -110,6 +129,59 @@ const labels = {
   }
 }
 
+const FLAG_KEYS: readonly AutomationFlag[] = ['recoverCapacity', 'archiveAfterMerge']
+
+type FlagRevisions = Record<AutomationFlag, number>
+
+interface SettingsSnapshot {
+  sessionId: string
+  settings: SafeSettingEntry[]
+  revisions: FlagRevisions
+}
+
+function isSafeRevision(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
+function extractSnapshot(raw: unknown, expectedSessionId: string): SettingsSnapshot {
+  if (!raw || typeof raw !== 'object') throw new Error('unconfirmed')
+  const obj = raw as {
+    sessionId?: unknown
+    settings?: unknown
+    revisions?: Partial<Record<AutomationFlag, unknown>>
+  }
+  if (obj.sessionId !== expectedSessionId) throw new Error('stale')
+  if (!Array.isArray(obj.settings) || !obj.revisions || typeof obj.revisions !== 'object') {
+    throw new Error('unconfirmed')
+  }
+  const recoverCapacity = obj.revisions.recoverCapacity
+  const archiveAfterMerge = obj.revisions.archiveAfterMerge
+  if (!isSafeRevision(recoverCapacity) || !isSafeRevision(archiveAfterMerge)) {
+    throw new Error('unconfirmed')
+  }
+  return {
+    sessionId: expectedSessionId,
+    settings: obj.settings as SafeSettingEntry[],
+    revisions: { recoverCapacity, archiveAfterMerge }
+  }
+}
+
+function isFlagKey(key: string): key is AutomationFlag {
+  return key === 'recoverCapacity' || key === 'archiveAfterMerge'
+}
+
+function parseFlagValue(
+  settings: readonly SafeSettingEntry[] | null,
+  key: AutomationFlag
+): boolean | null {
+  if (settings === null) return null
+  const entry = settings.find((item) => item.key === key)
+  if (!entry) return false
+  if (entry.value === 'true') return true
+  if (entry.value === 'false') return false
+  return null
+}
+
 function formatTime(value: number | undefined): string {
   if (value === undefined || !Number.isFinite(value) || value <= 0) return ''
   return new Date(value).toLocaleString()
@@ -126,6 +198,7 @@ export function AutomationPanel({ client, sessionId, onClose }: AutomationPanelP
   const api = apiRef.current.api
 
   // Independent generation counters keep errors and slow responses isolated per section.
+  const mountedRef = useRef(true)
   const activitiesGenRef = useRef(0)
   const detailGenRef = useRef(0)
   const settingsGenRef = useRef(0)
@@ -148,9 +221,13 @@ export function AutomationPanel({ client, sessionId, onClose }: AutomationPanelP
   const [blockedCancelKey, setBlockedCancelKey] = useState<string | null>(null)
   const cancelInFlightRef = useRef(false)
 
-  const [settings, setSettings] = useState<SafeSettingEntry[] | null>(null)
+  const [snapshot, setSnapshot] = useState<SettingsSnapshot | null>(null)
   const [settingsBusy, setSettingsBusy] = useState(false)
   const [settingsNotice, setSettingsNotice] = useState<ToolNotice>(null)
+  const [flagBusyKey, setFlagBusyKey] = useState<AutomationFlag | null>(null)
+  const flagInFlightRef = useRef(false)
+  const settings = snapshot && snapshot.sessionId === sessionId ? snapshot.settings : null
+  const settingsReadOnly = settingsNotice?.tone === 'error'
 
   const activeScopeSession = scopeMode === 'session' ? (sessionId ?? undefined) : undefined
 
@@ -185,26 +262,131 @@ export function AutomationPanel({ client, sessionId, onClose }: AutomationPanelP
 
   const loadSettings = useCallback(async () => {
     const gen = ++settingsGenRef.current
+    const targetCall = client.automation
+    flagInFlightRef.current = false
+    setFlagBusyKey(null)
     if (!sessionId) {
-      setSettings(null)
+      setSnapshot(null)
       setSettingsBusy(false)
       setSettingsNotice(null)
       return
     }
+    const targetSessionId = sessionId
     setSettingsBusy(true)
     setSettingsNotice(null)
     try {
-      const response = await api.settings(sessionId)
-      if (settingsGenRef.current !== gen) return
-      setSettings(response.settings)
+      const response = await api.settings(targetSessionId)
+      if (
+        !mountedRef.current ||
+        apiRef.current?.call !== targetCall ||
+        settingsGenRef.current !== gen
+      ) {
+        return
+      }
+      setSnapshot(extractSnapshot(response, targetSessionId))
     } catch (error) {
-      if (settingsGenRef.current !== gen) return
-      setSettings(null)
+      if (
+        !mountedRef.current ||
+        apiRef.current?.call !== targetCall ||
+        settingsGenRef.current !== gen
+      ) {
+        return
+      }
+      setSnapshot(null)
       setSettingsNotice(toolError(error))
     } finally {
-      if (settingsGenRef.current === gen) setSettingsBusy(false)
+      if (
+        mountedRef.current &&
+        apiRef.current?.call === targetCall &&
+        settingsGenRef.current === gen
+      ) {
+        setSettingsBusy(false)
+      }
     }
-  }, [api, sessionId])
+  }, [api, client.automation, sessionId])
+
+  const handleToggleFlag = useCallback(
+    async (key: AutomationFlag, expected: boolean) => {
+      if (
+        !sessionId ||
+        settingsBusy ||
+        flagInFlightRef.current ||
+        settingsReadOnly ||
+        !snapshot ||
+        snapshot.sessionId !== sessionId
+      ) {
+        return
+      }
+      const current = parseFlagValue(snapshot.settings, key)
+      const expectedRevision = snapshot.revisions[key]
+      if (current === null || current !== expected || !isSafeRevision(expectedRevision)) return
+      const prevSnapshot = snapshot
+      const targetSessionId = sessionId
+      const targetCall = client.automation
+      const optimisticValue = !expected
+      const valueText = optimisticValue ? 'true' : 'false'
+      const optimisticSettings = prevSnapshot.settings.some((entry) => entry.key === key)
+        ? prevSnapshot.settings.map((entry) =>
+            entry.key === key ? { ...entry, value: valueText } : entry
+          )
+        : [...prevSnapshot.settings, { key, value: valueText }]
+      const gen = ++settingsGenRef.current
+      flagInFlightRef.current = true
+      setFlagBusyKey(key)
+      setSettingsNotice(null)
+      setSnapshot({ ...prevSnapshot, settings: optimisticSettings })
+      try {
+        const response = await api.configure(targetSessionId, key, expected, expectedRevision)
+        if (
+          !mountedRef.current ||
+          apiRef.current?.call !== targetCall ||
+          settingsGenRef.current !== gen
+        ) {
+          return
+        }
+        const confirmed = extractSnapshot(response, targetSessionId)
+        if (parseFlagValue(confirmed.settings, key) !== optimisticValue) {
+          throw new Error('unconfirmed')
+        }
+        setSnapshot(confirmed)
+        setSettingsNotice({ tone: 'ok', text: t.flagSaved })
+      } catch (error) {
+        if (
+          !mountedRef.current ||
+          apiRef.current?.call !== targetCall ||
+          settingsGenRef.current !== gen
+        ) {
+          return
+        }
+        // Roll back to the last server-confirmed snapshot; lock panel read-only until reloaded.
+        setSnapshot(prevSnapshot)
+        const base = toolError(error).text
+        setSettingsNotice({
+          tone: 'error',
+          text: base ? `${base} ${t.flagFailedHint}` : t.flagFailedHint
+        })
+      } finally {
+        if (
+          mountedRef.current &&
+          apiRef.current?.call === targetCall &&
+          settingsGenRef.current === gen
+        ) {
+          flagInFlightRef.current = false
+          setFlagBusyKey(null)
+        }
+      }
+    },
+    [
+      api,
+      client.automation,
+      sessionId,
+      settingsBusy,
+      settingsReadOnly,
+      snapshot,
+      t.flagFailedHint,
+      t.flagSaved
+    ]
+  )
 
   const loadDetail = useCallback(
     async (targetId: string) => {
@@ -288,9 +470,20 @@ export function AutomationPanel({ client, sessionId, onClose }: AutomationPanelP
   }, [loadActivities])
 
   useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  useEffect(() => {
+    setSnapshot(null)
+    flagInFlightRef.current = false
+    setFlagBusyKey(null)
     void loadSettings()
     return () => {
       settingsGenRef.current += 1
+      flagInFlightRef.current = false
     }
   }, [loadSettings])
 
@@ -309,9 +502,28 @@ export function AutomationPanel({ client, sessionId, onClose }: AutomationPanelP
   }
 
   const handleRefreshAll = () => {
+    if (flagInFlightRef.current || cancelInFlightRef.current) return
     void loadActivities()
     void loadSettings()
     if (detail) void loadDetail(detail.id)
+  }
+
+  const editableFlags =
+    settings === null
+      ? []
+      : FLAG_KEYS.flatMap((key) => {
+          const value = parseFlagValue(settings, key)
+          return value === null ? [] : [{ key, value }]
+        })
+  const otherSettings =
+    settings === null
+      ? []
+      : settings.filter(
+          (entry) => !isFlagKey(entry.key) || parseFlagValue(settings, entry.key) === null
+        )
+  const flagMeta: Record<AutomationFlag, { title: string; desc: string }> = {
+    recoverCapacity: { title: t.flagRecoverTitle, desc: t.flagRecoverDesc },
+    archiveAfterMerge: { title: t.flagArchiveTitle, desc: t.flagArchiveDesc }
   }
 
   return (
@@ -326,7 +538,9 @@ export function AutomationPanel({ client, sessionId, onClose }: AutomationPanelP
           type="button"
           className="nx-btn-ghost nx-focusable"
           data-testid="next-automation-refresh"
-          disabled={activitiesBusy || settingsBusy || detailBusy || cancelBusy}
+          disabled={
+            activitiesBusy || settingsBusy || detailBusy || cancelBusy || flagBusyKey !== null
+          }
           onClick={handleRefreshAll}
         >
           {t.refresh}
@@ -607,13 +821,26 @@ export function AutomationPanel({ client, sessionId, onClose }: AutomationPanelP
         </div>
 
         {settingsNotice ? (
-          <div
-            className="nx-tool-notice"
-            data-tone={settingsNotice.tone}
-            role="alert"
-            data-testid="next-automation-settings-notice"
-          >
-            {settingsNotice.text}
+          <div className="nxa-settings-actions">
+            <div
+              className="nx-tool-notice"
+              data-tone={settingsNotice.tone}
+              role="alert"
+              data-testid="next-automation-settings-notice"
+            >
+              {settingsNotice.text}
+            </div>
+            {settingsNotice.tone === 'error' && sessionId ? (
+              <button
+                type="button"
+                className="nx-btn-ghost nx-focusable"
+                data-testid="next-automation-settings-reload"
+                disabled={settingsBusy || flagBusyKey !== null}
+                onClick={() => void loadSettings()}
+              >
+                {t.reloadSettings}
+              </button>
+            ) : null}
           </div>
         ) : null}
 
@@ -623,19 +850,54 @@ export function AutomationPanel({ client, sessionId, onClose }: AutomationPanelP
           <span className="nx-tool-muted" role="status">
             {t.loading}
           </span>
-        ) : settings && settings.length > 0 ? (
-          <dl className="nxa-kv" data-testid="next-automation-settings-list">
-            {settings.map((entry) => (
-              <div key={entry.key} className="nxa-kv-row">
-                <dt className="nxa-mono">{entry.key}</dt>
-                <dd>{entry.value}</dd>
+        ) : settings !== null ? (
+          <>
+            {editableFlags.length > 0 ? (
+              <div className="nxa-flags">
+                {editableFlags.map(({ key, value }) => {
+                  const rowDisabled = settingsBusy || flagBusyKey !== null || settingsReadOnly
+                  const savingThis = flagBusyKey === key
+                  const meta = flagMeta[key]
+                  return (
+                    <label
+                      key={key}
+                      className="nxa-flag-row"
+                      data-flag={key}
+                      data-disabled={rowDisabled}
+                    >
+                      <input
+                        type="checkbox"
+                        className="nxa-flag-checkbox nx-focusable"
+                        data-testid={`next-automation-flag-${key}`}
+                        checked={value}
+                        disabled={rowDisabled}
+                        onChange={() => void handleToggleFlag(key, value)}
+                      />
+                      <span className="nxa-flag-copy">
+                        <span className="nxa-flag-label">{meta.title}</span>
+                        <span className="nxa-flag-desc">{meta.desc}</span>
+                      </span>
+                      {savingThis ? <span className="nxa-flag-status">{t.flagSaving}</span> : null}
+                    </label>
+                  )
+                })}
               </div>
-            ))}
-          </dl>
-        ) : !settingsNotice ? (
-          <span className="nx-tool-muted" data-testid="next-automation-settings-empty">
-            {t.emptySettings}
-          </span>
+            ) : null}
+            {otherSettings.length > 0 ? (
+              <dl className="nxa-kv" data-testid="next-automation-settings-list">
+                {otherSettings.map((entry) => (
+                  <div key={entry.key} className="nxa-kv-row">
+                    <dt className="nxa-mono">{entry.key}</dt>
+                    <dd>{entry.value}</dd>
+                  </div>
+                ))}
+              </dl>
+            ) : !settingsNotice || settingsNotice.tone === 'ok' ? (
+              <span className="nx-tool-muted" data-testid="next-automation-settings-empty">
+                {settings.length > 0 ? t.emptyOtherSettings : t.emptySettings}
+              </span>
+            ) : null}
+          </>
         ) : null}
       </section>
     </section>

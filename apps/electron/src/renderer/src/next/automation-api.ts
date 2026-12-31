@@ -67,6 +67,24 @@ export interface CancelWaitPayload {
   expectedInvocationId?: string
 }
 
+export type AutomationFlag = 'recoverCapacity' | 'archiveAfterMerge'
+
+export const AUTOMATION_FLAGS: readonly AutomationFlag[] = ['recoverCapacity', 'archiveAfterMerge']
+
+export interface AutomationFlagRevisions {
+  recoverCapacity: number
+  archiveAfterMerge: number
+}
+
+export interface ConfigureFlagPayload {
+  op: 'configure'
+  sessionId: string
+  key: AutomationFlag
+  expected: boolean
+  expectedRevision: number
+  enabled: boolean
+}
+
 export interface SafeSettingEntry {
   key: string
   value: string
@@ -76,6 +94,7 @@ export interface AutomationSettingsResponse {
   op: 'settings'
   sessionId: string
   settings: SafeSettingEntry[]
+  revisions: AutomationFlagRevisions
 }
 
 export type AutomationCall = <T>(data: unknown) => Promise<T>
@@ -88,6 +107,12 @@ export interface AutomationApi {
   }) => Promise<ActivityPage>
   show: (itemId: string) => Promise<SafeWaitResponse>
   settings: (sessionId: string) => Promise<AutomationSettingsResponse>
+  configure: (
+    sessionId: string,
+    key: AutomationFlag,
+    expected: boolean,
+    expectedRevision: number
+  ) => Promise<AutomationSettingsResponse>
   cancel: (item: SafeWaitRecord) => Promise<SafeCancelResponse>
 }
 
@@ -387,11 +412,33 @@ function formatSettingValue(raw: unknown): string {
   return ''
 }
 
+function sanitizeFlagRevisions(raw: unknown): AutomationFlagRevisions {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('unconfirmed')
+  }
+  const obj = raw as Record<string, unknown>
+  if (
+    !Object.prototype.hasOwnProperty.call(obj, 'recoverCapacity') ||
+    !Object.prototype.hasOwnProperty.call(obj, 'archiveAfterMerge')
+  ) {
+    throw new Error('unconfirmed')
+  }
+  const recoverCapacity = sanitizeNonNegInt(obj.recoverCapacity)
+  const archiveAfterMerge = sanitizeNonNegInt(obj.archiveAfterMerge)
+  if (recoverCapacity === undefined || archiveAfterMerge === undefined) {
+    throw new Error('unconfirmed')
+  }
+  return {
+    recoverCapacity: recoverCapacity === 0 ? 0 : recoverCapacity,
+    archiveAfterMerge: archiveAfterMerge === 0 ? 0 : archiveAfterMerge
+  }
+}
+
 export function sanitizeSettingsResponse(
   raw: unknown,
   expectedSessionId: string
 ): AutomationSettingsResponse {
-  if (!raw || typeof raw !== 'object') throw new Error('unconfirmed')
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('unconfirmed')
   const obj = raw as Record<string, unknown>
   if (obj.op !== 'settings' || obj.sessionId !== expectedSessionId) {
     throw new Error('stale')
@@ -399,18 +446,85 @@ export function sanitizeSettingsResponse(
   if (!obj.settings || typeof obj.settings !== 'object' || Array.isArray(obj.settings)) {
     throw new Error('unconfirmed')
   }
+  const rawSettings = obj.settings as Record<string, unknown>
+  for (const flag of AUTOMATION_FLAGS) {
+    if (
+      Object.prototype.hasOwnProperty.call(rawSettings, flag) &&
+      typeof rawSettings[flag] !== 'boolean'
+    ) {
+      throw new Error('unconfirmed')
+    }
+  }
+  const revisions = sanitizeFlagRevisions(obj.revisions)
   const settings: SafeSettingEntry[] = []
-  const keys = Object.keys(obj.settings).sort()
+  const keys = Object.keys(rawSettings).sort()
   for (const rawKey of keys) {
     if (settings.length >= AUTOMATION_MAX_SETTINGS_ENTRIES) break
     const key = sanitizeText(rawKey, 64)
     if (!key) continue
     const value = SENSITIVE_KEY_RE.test(key)
       ? '[redacted]'
-      : formatSettingValue((obj.settings as Record<string, unknown>)[rawKey])
+      : formatSettingValue(rawSettings[rawKey])
     settings.push({ key, value })
   }
-  return { op: 'settings', sessionId: expectedSessionId, settings }
+  return { op: 'settings', sessionId: expectedSessionId, settings, revisions }
+}
+
+export function isAutomationFlag(raw: unknown): raw is AutomationFlag {
+  return raw === 'recoverCapacity' || raw === 'archiveAfterMerge'
+}
+
+export function buildConfigureFlagPayload(
+  sessionId: string,
+  key: AutomationFlag,
+  expected: boolean,
+  expectedRevision: number
+): ConfigureFlagPayload {
+  const rev = sanitizeNonNegInt(expectedRevision)
+  if (
+    !isValidId(sessionId, MAX_SESSION_ID_BYTES) ||
+    !isAutomationFlag(key) ||
+    typeof expected !== 'boolean' ||
+    rev === undefined
+  ) {
+    throw new Error('invalidRequest')
+  }
+  return {
+    op: 'configure',
+    sessionId,
+    key,
+    expected,
+    expectedRevision: rev === 0 ? 0 : rev,
+    enabled: !expected
+  }
+}
+
+export function sanitizeConfigureResponse(
+  raw: unknown,
+  payload: ConfigureFlagPayload
+): AutomationSettingsResponse {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('unconfirmed')
+  }
+  const obj = raw as Record<string, unknown>
+  if (obj.op !== 'settings') {
+    throw new Error('unconfirmed')
+  }
+  if (obj.sessionId !== payload.sessionId) {
+    throw new Error('stale')
+  }
+  if (!obj.settings || typeof obj.settings !== 'object' || Array.isArray(obj.settings)) {
+    throw new Error('unconfirmed')
+  }
+  const settings = obj.settings as Record<string, unknown>
+  if (
+    !Object.prototype.hasOwnProperty.call(settings, payload.key) ||
+    typeof settings[payload.key] !== 'boolean' ||
+    settings[payload.key] !== payload.enabled
+  ) {
+    throw new Error('unconfirmed')
+  }
+  return sanitizeSettingsResponse(raw, payload.sessionId)
 }
 
 export function validateItemId(raw: string): string {
@@ -455,6 +569,17 @@ export function automationApi(call: AutomationCall): AutomationApi {
         throw new Error('invalidRequest')
       }
       return sanitizeSettingsResponse(await call<unknown>({ op: 'settings', sessionId }), sessionId)
+    },
+
+    async configure(
+      sessionId: string,
+      key: AutomationFlag,
+      expected: boolean,
+      expectedRevision: number
+    ) {
+      const payload = buildConfigureFlagPayload(sessionId, key, expected, expectedRevision)
+      const res = await call<unknown>(payload)
+      return sanitizeConfigureResponse(res, payload)
     },
 
     async cancel(item: SafeWaitRecord) {

@@ -170,6 +170,14 @@ fn maps_port_errors_without_leaking_internals() {
         Error::Stale
     );
     assert_eq!(
+        map_automation_error(PortError::new(PortErrorKind::Conflict, "changed")),
+        Error::Stale
+    );
+    assert_eq!(
+        map_automation_error(PortError::new(PortErrorKind::Internal, "unknown")),
+        Error::Unconfirmed
+    );
+    assert_eq!(
         map_automation_error(PortError::new(PortErrorKind::InvalidInput, "bad")),
         Error::InvalidRequest
     );
@@ -212,5 +220,244 @@ fn cancel_request_requires_cancellable_state_valid_ids_and_timestamp() {
     ] {
         let parsed: AutomationRequest = serde_json::from_value(ok.clone()).expect("parse cancel");
         assert_eq!(validate_request(&parsed), Ok(()), "expected ok for {ok}");
+    }
+}
+
+#[test]
+fn configure_request_only_allows_two_boolean_flags_with_flip_and_no_passthrough() {
+    for bad in [
+        json!({ "op": "configure", "sessionId": "s1", "key": "compactWhenIdle", "expected": false, "enabled": true, "expectedRevision": 0 }),
+        json!({ "op": "configure", "sessionId": "s1", "key": "autoDeliver", "expected": false, "enabled": true, "expectedRevision": 0 }),
+        json!({ "op": "configure", "sessionId": "s1", "key": "recover_capacity", "expected": false, "enabled": true, "expectedRevision": 0 }),
+        json!({ "op": "configure", "sessionId": "s1", "key": "recoverCapacity", "expected": false, "enabled": false, "expectedRevision": 0 }),
+        json!({ "op": "configure", "sessionId": "s1", "key": "archiveAfterMerge", "expected": true, "enabled": true, "expectedRevision": 1 }),
+        json!({ "op": "configure", "sessionId": "", "key": "recoverCapacity", "expected": false, "enabled": true, "expectedRevision": 0 }),
+        json!({ "op": "configure", "sessionId": " s1 ", "key": "recoverCapacity", "expected": false, "enabled": true, "expectedRevision": 0 }),
+        json!({ "op": "configure", "sessionId": "s1", "key": "recoverCapacity", "expected": null, "enabled": true, "expectedRevision": 0 }),
+        json!({ "op": "configure", "sessionId": "s1", "key": "recoverCapacity", "expected": false, "enabled": "true", "expectedRevision": 0 }),
+        json!({ "op": "configure", "sessionId": "s1", "key": "recoverCapacity", "expected": false, "enabled": true }),
+        json!({ "op": "configure", "sessionId": "s1", "key": "recoverCapacity", "expected": false, "enabled": true, "expectedRevision": null }),
+        json!({ "op": "configure", "sessionId": "s1", "key": "recoverCapacity", "expected": false, "enabled": true, "expectedRevision": -1 }),
+        json!({ "op": "configure", "sessionId": "s1", "key": "recoverCapacity", "expected": false, "enabled": true, "expectedRevision": 1.5 }),
+        json!({ "op": "configure", "sessionId": "s1", "key": "recoverCapacity", "expected": false, "enabled": true, "expectedRevision": "1" }),
+        json!({ "op": "configure", "sessionId": "s1", "key": "recoverCapacity", "expected": false, "enabled": true, "expectedRevision": 9_007_199_254_740_992_u64 }),
+        json!({ "op": "configure", "sessionId": "s1", "key": "recoverCapacity", "expected": false, "enabled": true, "expectedRevision": 0, "settings": { "recoverCapacity": true } }),
+        json!({ "op": "configure", "sessionId": "s1", "key": "recoverCapacity", "expected": false, "enabled": true, "expectedRevision": 0, "workspaceId": "lw_evil" }),
+    ] {
+        let parsed = serde_json::from_value::<AutomationRequest>(bad.clone());
+        let valid = parsed.ok().and_then(|req| validate_request(&req).ok());
+        assert!(valid.is_none(), "expected rejection for {bad}");
+    }
+
+    for (key, expected, enabled, expected_revision) in [
+        ("recoverCapacity", false, true, 0_u64),
+        ("recoverCapacity", true, false, 1_u64),
+        ("archiveAfterMerge", false, true, 0_u64),
+        ("archiveAfterMerge", true, false, MAX_JS_SAFE_INT),
+    ] {
+        let req: AutomationRequest = serde_json::from_value(json!({
+            "op": "configure",
+            "sessionId": "s1",
+            "key": key,
+            "expected": expected,
+            "enabled": enabled,
+            "expectedRevision": expected_revision,
+        }))
+        .expect("parse configure");
+        assert_eq!(validate_request(&req), Ok(()));
+    }
+}
+
+#[test]
+fn configure_target_requires_active_writable_non_legacy_owned_roost_session() {
+    let owner = test_owner("lw_auto_1", "local:alice", "m_1");
+    let sid = SessionId("s-1".to_owned());
+    let make_meta = |backend: Option<&str>, archived: bool, status: Value| {
+        let mut obj = json!({
+            "userId": "local:alice",
+            "machineId": "m_1",
+            "status": status,
+            "isArchived": archived,
+        })
+        .as_object()
+        .expect("meta obj")
+        .clone();
+        if let Some(b) = backend {
+            obj.insert("historyBackend".to_owned(), json!(b));
+        }
+        obj
+    };
+
+    assert_eq!(
+        check_configure_target(
+            &sid,
+            &make_meta(Some("roost"), false, json!({ "type": "idle" })),
+            &owner
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        check_configure_target(
+            &sid,
+            &make_meta(Some("roost"), true, json!({ "type": "idle" })),
+            &owner
+        ),
+        Err(Error::InvalidRequest)
+    );
+    assert_eq!(
+        check_configure_target(
+            &sid,
+            &make_meta(Some("roost"), false, json!("archived")),
+            &owner
+        ),
+        Err(Error::InvalidRequest)
+    );
+    for denied in [
+        make_meta(Some("loro"), false, json!({ "type": "idle" })),
+        make_meta(None, false, json!({ "type": "idle" })),
+        make_meta(Some("roost"), false, json!("deleted")),
+    ] {
+        assert_eq!(
+            check_configure_target(&sid, &denied, &owner),
+            Err(Error::Unauthorized)
+        );
+    }
+    let valid_roost = make_meta(Some("roost"), false, json!({ "type": "idle" }));
+    assert_eq!(
+        check_configure_target(
+            &sid,
+            &valid_roost,
+            &test_owner("lw_auto_1", "local:bob", "m_1")
+        ),
+        Err(Error::Unauthorized)
+    );
+    assert_eq!(
+        check_configure_target(
+            &sid,
+            &valid_roost,
+            &test_owner("lw_auto_1", "local:alice", "m_2")
+        ),
+        Err(Error::Unauthorized)
+    );
+}
+
+#[test]
+fn project_configured_settings_preserves_shape_and_rejects_unconfirmed_value() {
+    let sid = SessionId("s-1".to_owned());
+    let payload = json!({
+        "recoverCapacity": true,
+        "archiveAfterMerge": false,
+        "compactWhenIdle": { "cacheTtlMs": 60_000 },
+        "autoDeliver": false,
+        "unknownSetting": { "kept": true },
+        "revisions": {
+            "recoverCapacity": 1,
+            "archiveAfterMerge": 0,
+        },
+    });
+    let expected_settings = json!({
+        "recoverCapacity": true,
+        "archiveAfterMerge": false,
+        "compactWhenIdle": { "cacheTtlMs": 60_000 },
+        "autoDeliver": false,
+        "unknownSetting": { "kept": true },
+    });
+    let (settings_wire, recover_rev, archive_rev) =
+        project_settings_response(&sid, payload.clone()).expect("settings wire");
+    assert_eq!((recover_rev, archive_rev), (1, 0));
+    assert_eq!(
+        settings_wire,
+        json!({
+            "op": "settings",
+            "sessionId": "s-1",
+            "settings": expected_settings,
+            "revisions": {
+                "recoverCapacity": 1,
+                "archiveAfterMerge": 0,
+            },
+        })
+    );
+    assert!(settings_wire["settings"].get("revisions").is_none());
+
+    assert_eq!(
+        project_configured_settings(
+            &sid,
+            AutomationFlagKey::RecoverCapacity,
+            true,
+            0,
+            payload.clone()
+        ),
+        Ok(settings_wire.clone())
+    );
+    // ABA / unbumped revision echo must be rejected as Unconfirmed.
+    assert_eq!(
+        project_configured_settings(&sid, AutomationFlagKey::RecoverCapacity, true, 1, payload),
+        Err(Error::Unconfirmed)
+    );
+    // Independent sibling revision: toggling archiveAfterMerge from rev 0 -> 1 succeeds
+    // even while recoverCapacity already sits at rev 2 after an ABA round-trip.
+    let aba_after_sibling = json!({
+        "recoverCapacity": false,
+        "archiveAfterMerge": true,
+        "compactWhenIdle": { "cacheTtlMs": 60_000 },
+        "autoDeliver": false,
+        "revisions": {
+            "recoverCapacity": 2,
+            "archiveAfterMerge": 1,
+        },
+    });
+    assert_eq!(
+        project_configured_settings(
+            &sid,
+            AutomationFlagKey::ArchiveAfterMerge,
+            true,
+            0,
+            aba_after_sibling,
+        )
+        .expect("sibling toggle stays independent"),
+        json!({
+            "op": "settings",
+            "sessionId": "s-1",
+            "settings": {
+                "recoverCapacity": false,
+                "archiveAfterMerge": true,
+                "compactWhenIdle": { "cacheTtlMs": 60_000 },
+                "autoDeliver": false,
+            },
+            "revisions": {
+                "recoverCapacity": 2,
+                "archiveAfterMerge": 1,
+            },
+        })
+    );
+
+    for bad in [
+        json!({ "recoverCapacity": false, "revisions": { "recoverCapacity": 1, "archiveAfterMerge": 0 } }),
+        json!({ "archiveAfterMerge": true, "revisions": { "recoverCapacity": 1, "archiveAfterMerge": 0 } }),
+        json!({ "recoverCapacity": "true", "revisions": { "recoverCapacity": 1, "archiveAfterMerge": 0 } }),
+        json!({ "recoverCapacity": true }),
+        json!({ "recoverCapacity": true, "revisions": null }),
+        json!({ "recoverCapacity": true, "revisions": { "recoverCapacity": 1 } }),
+        json!({ "recoverCapacity": true, "revisions": { "recoverCapacity": 1, "archiveAfterMerge": 0, "extra": 0 } }),
+        json!({ "recoverCapacity": true, "revisions": { "recoverCapacity": -1, "archiveAfterMerge": 0 } }),
+        json!({ "recoverCapacity": true, "revisions": { "recoverCapacity": 1.0, "archiveAfterMerge": 0 } }),
+        json!({ "recoverCapacity": true, "revisions": { "recoverCapacity": "1", "archiveAfterMerge": 0 } }),
+        json!({ "recoverCapacity": true, "revisions": { "recoverCapacity": 9_007_199_254_740_992_u64, "archiveAfterMerge": 0 } }),
+        json!(null),
+    ] {
+        assert_eq!(
+            project_configured_settings(&sid, AutomationFlagKey::RecoverCapacity, true, 0, bad),
+            Err(Error::Unconfirmed)
+        );
+    }
+    // Missing or malformed revisions are also rejected on read-only settings.
+    for bad_read in [
+        json!({ "recoverCapacity": false, "archiveAfterMerge": false }),
+        json!({ "recoverCapacity": false, "archiveAfterMerge": false, "revisions": { "recoverCapacity": 0 } }),
+    ] {
+        assert_eq!(
+            project_settings_response(&sid, bad_read),
+            Err(Error::Unconfirmed)
+        );
     }
 }

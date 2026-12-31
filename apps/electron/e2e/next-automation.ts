@@ -103,12 +103,116 @@ export async function verifyNextAutomation(page: Page, other: Page, waitId: stri
   await second.getByTestId('next-automation-cancel-refresh').click()
   await expect(second.getByTestId('next-automation-show-state')).toHaveText('cancelled', wait)
   await expect(second.getByTestId('next-automation-cancel')).toHaveCount(0)
+
+  // Both windows toggle only `recoverCapacity` on the synthetic idle session;
+  // `archiveAfterMerge` must remain independent and unchanged throughout.
+  const recoverA = panel.getByTestId('next-automation-flag-recoverCapacity')
+  const archiveA = panel.getByTestId('next-automation-flag-archiveAfterMerge')
+  const recoverB = second.getByTestId('next-automation-flag-recoverCapacity')
+  const archiveB = second.getByTestId('next-automation-flag-archiveAfterMerge')
+  for (const box of [recoverA, archiveA, recoverB, archiveB]) {
+    await expect(box).toBeVisible(wait)
+    await expect(box).toBeEnabled(wait)
+  }
+  const initRecover = await recoverA.isChecked()
+  const initArchive = await archiveA.isChecked()
+  await expect(recoverB).toBeChecked({ checked: initRecover, ...wait })
+  await expect(archiveB).toBeChecked({ checked: initArchive, ...wait })
+
+  // Window A toggles `recoverCapacity`; no error notice and `archiveAfterMerge` stays untouched.
+  await recoverA.click()
+  await expect(recoverA).toBeChecked({ checked: !initRecover, ...wait })
+  await expect(recoverA).toBeEnabled(wait)
+  await expect(archiveA).toBeChecked({ checked: initArchive, ...wait })
+  await expect(
+    settings.locator('[data-testid="next-automation-settings-notice"][data-tone="error"]')
+  ).toHaveCount(0, wait)
+
+  // Window B submits from its stale snapshot -> rejected with conflict error (no blind replay).
+  // Both switches must stay disabled until manual refresh.
+  await recoverB.click()
+  await expect(second.getByTestId('next-automation-settings-notice')).toHaveAttribute(
+    'data-tone',
+    'error',
+    wait
+  )
+  await expect(recoverB).toBeDisabled(wait)
+  await expect(archiveB).toBeDisabled(wait)
+  await expect(archiveB).toBeChecked({ checked: initArchive, ...wait })
+
+  // Refresh Window B to observe Window A's persisted toggle and confirm both flags stay independent.
+  await second.getByTestId('next-automation-refresh').click()
+  await expect(second.getByTestId('next-automation-refresh')).toBeEnabled(wait)
+  await expect(recoverB).toBeChecked({ checked: !initRecover, ...wait })
+  await expect(recoverB).toBeEnabled(wait)
+  await expect(archiveB).toBeEnabled(wait)
+  await expect(archiveB).toBeChecked({ checked: initArchive, ...wait })
+  await expect(
+    second.locator('[data-testid="next-automation-settings-notice"][data-tone="error"]')
+  ).toHaveCount(0, wait)
+
+  // Window B restores `recoverCapacity` back to its initial value.
+  await recoverB.click()
+  await expect(recoverB).toBeChecked({ checked: initRecover, ...wait })
+  await expect(recoverB).toBeEnabled(wait)
+  await expect(archiveB).toBeChecked({ checked: initArchive, ...wait })
+  await expect(
+    second.locator('[data-testid="next-automation-settings-notice"][data-tone="error"]')
+  ).toHaveCount(0, wait)
+
+  // ABA revision CAS: sync Window A to Window B's snapshot, toggle `recoverCapacity`
+  // away and back (value returns to `initRecover`, revision advances twice), and confirm
+  // Window B's stale snapshot still conflicts and disables both switches until refresh.
+  await panel.getByTestId('next-automation-refresh').click()
+  await expect(panel.getByTestId('next-automation-refresh')).toBeEnabled(wait)
+  await expect(recoverA).toBeChecked({ checked: initRecover, ...wait })
+  await expect(archiveA).toBeChecked({ checked: initArchive, ...wait })
+  await expect(recoverA).toBeEnabled(wait)
+  await expect(archiveA).toBeEnabled(wait)
+
+  await recoverA.click()
+  await expect(recoverA).toBeChecked({ checked: !initRecover, ...wait })
+  await expect(recoverA).toBeEnabled(wait)
+  await recoverA.click()
+  await expect(recoverA).toBeChecked({ checked: initRecover, ...wait })
+  await expect(recoverA).toBeEnabled(wait)
+  await expect(archiveA).toBeChecked({ checked: initArchive, ...wait })
+  await expect(
+    settings.locator('[data-testid="next-automation-settings-notice"][data-tone="error"]')
+  ).toHaveCount(0, wait)
+
+  await recoverB.click()
+  await expect(second.getByTestId('next-automation-settings-notice')).toHaveAttribute(
+    'data-tone',
+    'error',
+    wait
+  )
+  await expect(recoverB).toBeDisabled(wait)
+  await expect(archiveB).toBeDisabled(wait)
+  await expect(recoverB).toBeChecked({ checked: initRecover, ...wait })
+  await expect(archiveB).toBeChecked({ checked: initArchive, ...wait })
+
+  await second.getByTestId('next-automation-refresh').click()
+  await expect(second.getByTestId('next-automation-refresh')).toBeEnabled(wait)
+  await expect(recoverB).toBeEnabled(wait)
+  await expect(archiveB).toBeEnabled(wait)
+  await expect(recoverB).toBeChecked({ checked: initRecover, ...wait })
+  await expect(archiveB).toBeChecked({ checked: initArchive, ...wait })
+  await expect(
+    second.locator('[data-testid="next-automation-settings-notice"][data-tone="error"]')
+  ).toHaveCount(0, wait)
+
   await second.getByTestId('next-automation-close').click()
 
-  // Rereading the original ID must keep the persisted decision and composer.
+  // Rereading the original ID must keep the persisted decision, restored flags, and composer.
   await panel.getByTestId('next-automation-refresh').click()
   await expect(panel.getByTestId('next-automation-refresh')).toBeEnabled(wait)
   await expect(panel.getByTestId('next-automation-show-state')).toHaveText('cancelled', wait)
+  await expect(recoverA).toBeChecked({ checked: initRecover, ...wait })
+  await expect(archiveA).toBeChecked({ checked: initArchive, ...wait })
+  await expect(
+    settings.locator('[data-testid="next-automation-settings-notice"][data-tone="error"]')
+  ).toHaveCount(0, wait)
 
   await dialog.getByTestId('next-automation-close').click()
   await expect(dialog).toHaveCount(0, wait)

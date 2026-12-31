@@ -27,6 +27,7 @@ import {
   type SessionSort
 } from './helpers'
 import { detectLocale, getCopy } from './i18n'
+import { useLocalePreference } from './useSettings'
 import { SessionSidebar } from './SessionSidebar'
 import { useDraft } from './useDraft'
 import { useWindowBadge } from './useWindowBadge'
@@ -55,8 +56,11 @@ import { isPermissionError, type ComposeMode } from './send-mode'
 import type { AttachmentSubmitPayload } from './Attachments'
 import {
   addQuote,
+  omitRecordKey,
   removeQuote,
+  restoreSessionContent,
   sanitizeQuotesForWire,
+  setSessionContent,
   validateQuotes,
   type Quote,
   type QuoteValidationError
@@ -113,7 +117,8 @@ function windowSession(workspace: string): string | null {
 }
 
 export function App() {
-  const copy = useMemo(() => getCopy(detectLocale()), [])
+  const locale = useLocalePreference()
+  const copy = useMemo(() => getCopy(locale), [locale])
 
   const clientRef = useRef<Client | null>(null)
   const mountedRef = useRef(true)
@@ -174,8 +179,17 @@ export function App() {
   const [draftsBySession, setDraftsBySession] = useState<Record<string, string>>({})
   const [quotesBySession, setQuotesBySession] = useState<Record<string, Quote[]>>({})
   const quotesBySessionRef = useRef<Record<string, Quote[]>>({})
-  quotesBySessionRef.current = quotesBySession
-  const [quoteErrorBySession, setQuoteErrorBySession] = useState<Record<string, string | null>>({})
+  const [quoteErrorBySession, setQuoteErrorBySession] = useState<Record<string, string>>({})
+
+  const updateQuotesBySession = useCallback(
+    (updater: (prev: Record<string, Quote[]>) => Record<string, Quote[]>) => {
+      const next = updater(quotesBySessionRef.current)
+      if (next === quotesBySessionRef.current) return
+      quotesBySessionRef.current = next
+      setQuotesBySession(next)
+    },
+    []
+  )
   const [pendingBySession, setPendingBySession] = useState<Record<string, PendingSendState>>({})
   const pendingBySessionRef = useRef<Record<string, PendingSendState>>({})
   pendingBySessionRef.current = pendingBySession
@@ -259,15 +273,10 @@ export function App() {
     pending: activePending?.phase === 'sending' || activePending?.phase === 'unknown',
     value: activeDraft,
     setValue(sid, body) {
-      setDraftsBySession((prev) => (prev[sid] ? prev : { ...prev, [sid]: body }))
+      setDraftsBySession((prev) => restoreSessionContent(prev, sid, body))
     },
     onStored(sid, body) {
-      setDraftsBySession((prev) => {
-        if (prev[sid] !== body) return prev
-        const next = { ...prev }
-        delete next[sid]
-        return next
-      })
+      setDraftsBySession((prev) => (prev[sid] === body ? omitRecordKey(prev, sid) : prev))
     }
   })
   const messages = useMemo(() => flattenHistoryPages(historyPages), [historyPages])
@@ -380,7 +389,7 @@ export function App() {
     return stop
   }, [clearExpandedBodies, connectionState, selectedSessionId, stopHeaderWatch, stopHistoryWatch])
 
-  // Each window owns one SDK transport across its bridge reconnects.
+  // Read translations at failure time. A language change must keep the window’s SDK transport alive.
   useEffect(() => {
     mountedRef.current = true
     let activeClient: Client | null = null
@@ -413,6 +422,7 @@ export function App() {
       historyPagesRef.current = []
       setHistoryPages([])
       setExpandedBodies({})
+      const copy = getCopy(detectLocale())
       setConnectionError(copy.disconnected)
       setListLoading(false)
       setHistoryLoading(false)
@@ -432,7 +442,7 @@ export function App() {
         pendingBySessionRef.current = {}
         pendingEditBySessionRef.current = {}
         failureAckBySessionRef.current = {}
-        quotesBySessionRef.current = {}
+        updateQuotesBySession(() => ({}))
         terminateGenRef.current += 1
         terminatePromptRef.current = null
         setWorkspaceId(null)
@@ -448,7 +458,6 @@ export function App() {
         setListError(null)
         setHistoryError(null)
         setDraftsBySession({})
-        setQuotesBySession({})
         setQuoteErrorBySession({})
         setPendingBySession({})
         setPendingEditBySession({})
@@ -541,7 +550,7 @@ export function App() {
         })
       }
       if (disconnectedQuotes.length > 0) {
-        setQuotesBySession((prev) => {
+        updateQuotesBySession((prev) => {
           let changed = false
           const next = { ...prev }
           for (const [sid, q] of disconnectedQuotes) {
@@ -597,7 +606,7 @@ export function App() {
         if (previousOwner.current !== owner) {
           previousOwner.current = owner
           pendingBySessionRef.current = {}
-          quotesBySessionRef.current = {}
+          updateQuotesBySession(() => ({}))
           pendingEditBySessionRef.current = {}
           failureAckBySessionRef.current = {}
           terminateGenRef.current += 1
@@ -609,7 +618,6 @@ export function App() {
           setSessionHeader(null)
           setProjectFilter(null)
           setDraftsBySession({})
-          setQuotesBySession({})
           setQuoteErrorBySession({})
           setPendingBySession({})
           setPendingEditBySession({})
@@ -630,7 +638,7 @@ export function App() {
           setConnectionState('disconnected')
           setDisconnectReason('failed')
         }
-        setConnectionError(errorMessage(err) || copy.connectionFailed)
+        setConnectionError(errorMessage(err) || getCopy(detectLocale()).connectionFailed)
       } finally {
         if (opening === controller) opening = null
       }
@@ -665,15 +673,7 @@ export function App() {
       }
       transport?.dispose()
     }
-  }, [
-    copy.connectionFailed,
-    copy.disconnected,
-    copy.send,
-    copy.sendUnknown,
-    stopHeaderWatch,
-    stopHistoryWatch,
-    stopListWatch
-  ])
+  }, [stopHeaderWatch, stopHistoryWatch, stopListWatch, updateQuotesBySession])
 
   useEffect(() => {
     const effectiveReason = revokedRef.current ? 'revoked' : disconnectReason
@@ -1467,7 +1467,7 @@ export function App() {
       const rawQuotes = prepared ? (prepared.quotes ?? []) : (quotesBySessionRef.current[sid] ?? [])
       const quoteErr = validateQuotes(rawQuotes)
       if (quoteErr) {
-        setQuoteErrorBySession((prev) => ({ ...prev, [sid]: quoteErrorText(quoteErr) }))
+        setQuoteErrorBySession((prev) => setSessionContent(prev, sid, quoteErrorText(quoteErr)))
         return
       }
       const wireQuotes = sanitizeQuotesForWire(rawQuotes)
@@ -1487,20 +1487,20 @@ export function App() {
       }
       pendingBySessionRef.current = { ...pendingBySessionRef.current, [sid]: nextPending }
       setPendingBySession(pendingBySessionRef.current)
-      setQuoteErrorBySession((prev) => ({ ...prev, [sid]: null }))
+      setQuoteErrorBySession((prev) => omitRecordKey(prev, sid))
       // Only clear composer draft/quotes when they match what is being submitted.
       setDraftsBySession((prev) => {
-        if (!prepared) return { ...prev, [sid]: '' }
-        return (prev[sid] ?? '').trim() === text ? { ...prev, [sid]: '' } : prev
+        if (!prepared || (prev[sid] ?? '').trim() === text) {
+          return omitRecordKey(prev, sid)
+        }
+        return prev
       })
       if (wireQuotes) {
         const sentIds = JSON.stringify(wireQuotes.map((q) => [q.id, q.text]))
-        setQuotesBySession((prev) => {
+        updateQuotesBySession((prev) => {
           const cur = prev[sid] ?? []
           if (!prepared || JSON.stringify(cur.map((q) => [q.id, q.text])) === sentIds) {
-            const next = { ...prev }
-            delete next[sid]
-            return next
+            return omitRecordKey(prev, sid)
           }
           return prev
         })
@@ -1508,7 +1508,7 @@ export function App() {
 
       const restoreQuotesIfEmpty = () => {
         if (!wireQuotes) return
-        setQuotesBySession((prev) => (prev[sid]?.length ? prev : { ...prev, [sid]: wireQuotes }))
+        updateQuotesBySession((prev) => restoreSessionContent(prev, sid, wireQuotes))
       }
 
       const isStillCurrent = () =>
@@ -1609,7 +1609,8 @@ export function App() {
       historyDetached,
       quoteErrorText,
       selectedSessionId,
-      canMutate
+      canMutate,
+      updateQuotesBySession
     ]
   )
 
@@ -1635,17 +1636,19 @@ export function App() {
                 token: ++clearedAttachmentTokenRef.current
               })
             } else {
-              setQuoteErrorBySession((prev) => ({
-                ...prev,
-                [sid]: receipt === 'rejected' ? copy.sendRejected : copy.sendStillUnknown
-              }))
+              setQuoteErrorBySession((prev) =>
+                setSessionContent(
+                  prev,
+                  sid,
+                  receipt === 'rejected' ? copy.sendRejected : copy.sendStillUnknown
+                )
+              )
             }
           } catch (err) {
             if (!mountedRef.current || clientRef.current !== activeClient) return
-            setQuoteErrorBySession((prev) => ({
-              ...prev,
-              [sid]: `${copy.sendStillUnknown} (${errorMessage(err)})`
-            }))
+            setQuoteErrorBySession((prev) =>
+              setSessionContent(prev, sid, `${copy.sendStillUnknown} (${errorMessage(err)})`)
+            )
           }
           return
         }
@@ -1700,7 +1703,7 @@ export function App() {
           // Only discard the automatically restored copy. The user may have
           // started a different draft while the receipt query was in flight.
           setDraftsBySession((prev) =>
-            matchedText && prev[sid]?.trim() === matchedText ? { ...prev, [sid]: '' } : prev
+            matchedText && prev[sid]?.trim() === matchedText ? omitRecordKey(prev, sid) : prev
           )
         }
         setPendingBySession((prev) => {
@@ -2455,32 +2458,34 @@ export function App() {
         onCollapseBody={handleCollapseBody}
         onDraftChange={(value) => {
           if (!selectedSessionId || !canMutate(selectedSessionId)) return
-          setDraftsBySession((prev) => ({ ...prev, [selectedSessionId]: value }))
+          setDraftsBySession((prev) => setSessionContent(prev, selectedSessionId, value))
         }}
         onAddQuote={(quote) => {
           if (!selectedSessionId || !canMutate(selectedSessionId)) return
           const res = addQuote(quotesBySessionRef.current[selectedSessionId] ?? [], quote)
           if (!res.ok) {
-            setQuoteErrorBySession((prev) => ({
-              ...prev,
-              [selectedSessionId]: quoteErrorText(res.error)
-            }))
+            setQuoteErrorBySession((prev) =>
+              setSessionContent(prev, selectedSessionId, quoteErrorText(res.error))
+            )
             return
           }
-          setQuoteErrorBySession((prev) => ({ ...prev, [selectedSessionId]: null }))
-          setQuotesBySession((prev) => ({ ...prev, [selectedSessionId]: res.quotes }))
+          setQuoteErrorBySession((prev) => omitRecordKey(prev, selectedSessionId))
+          updateQuotesBySession((prev) => setSessionContent(prev, selectedSessionId, res.quotes))
         }}
         onRemoveQuote={(id) => {
           if (!selectedSessionId) return
-          setQuoteErrorBySession((prev) => ({ ...prev, [selectedSessionId]: null }))
-          setQuotesBySession((prev) => ({
-            ...prev,
-            [selectedSessionId]: removeQuote(prev[selectedSessionId] ?? [], id)
-          }))
+          setQuoteErrorBySession((prev) => omitRecordKey(prev, selectedSessionId))
+          updateQuotesBySession((prev) =>
+            setSessionContent(
+              prev,
+              selectedSessionId,
+              removeQuote(prev[selectedSessionId] ?? [], id)
+            )
+          )
         }}
         onClearQuoteError={() => {
           if (!selectedSessionId) return
-          setQuoteErrorBySession((prev) => ({ ...prev, [selectedSessionId]: null }))
+          setQuoteErrorBySession((prev) => omitRecordKey(prev, selectedSessionId))
         }}
         onSend={(mode, prepared) => void handleSend(mode, prepared)}
         onLookupAttachment={(inputId) => void handleCheckStatus(inputId)}
@@ -2488,14 +2493,13 @@ export function App() {
         onCheckStatus={() => void handleCheckStatus()}
         onRestoreDraft={() => {
           if (!selectedSessionId || !activePending) return
-          setDraftsBySession((prev) => ({
-            ...prev,
-            [selectedSessionId]: prev[selectedSessionId] || activePending.text
-          }))
+          setDraftsBySession((prev) =>
+            restoreSessionContent(prev, selectedSessionId, activePending.text)
+          )
           if (activePending.quotes?.length) {
             const restored = activePending.quotes
-            setQuotesBySession((prev) =>
-              prev[selectedSessionId]?.length ? prev : { ...prev, [selectedSessionId]: restored }
+            updateQuotesBySession((prev) =>
+              restoreSessionContent(prev, selectedSessionId, restored)
             )
           }
         }}
@@ -2505,14 +2509,11 @@ export function App() {
           if (!pending || pending.phase !== 'unknown') return
           // Keep the unconfirmed inputId available for retryable lookup while letting
           // the user explicitly compose and send a new input with a fresh inputId.
-          setDraftsBySession((prev) => ({
-            ...prev,
-            [selectedSessionId]: prev[selectedSessionId] || pending.text
-          }))
+          setDraftsBySession((prev) => restoreSessionContent(prev, selectedSessionId, pending.text))
           if (pending.quotes?.length) {
             const restored = pending.quotes
-            setQuotesBySession((prev) =>
-              prev[selectedSessionId]?.length ? prev : { ...prev, [selectedSessionId]: restored }
+            updateQuotesBySession((prev) =>
+              restoreSessionContent(prev, selectedSessionId, restored)
             )
           }
           setPendingBySession((prev) => {
