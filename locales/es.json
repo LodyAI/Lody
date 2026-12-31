@@ -11103,10 +11103,6 @@
   "sessions.annotation.tool.eraser": "Borrador",
   "sessions.videoPreview.frameLocation": "Fotograma {{time}}",
   "sessions.videoPreview.annotateFrame": "Anotar fotograma en pausa",
-  "bot": {
-    "coordinator": {
-      "blockedStatus": "Esperando respuesta",
-      "sleepingStatus": "En reposo"
-    }
-  }
+  "bot.coordinator.blockedStatus": "Esperando respuesta",
+  "bot.coordinator.sleepingStatus": "En reposo"
 }

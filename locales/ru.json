@@ -11271,10 +11271,6 @@
   "sessions.annotation.tool.eraser": "Ластик",
   "sessions.videoPreview.frameLocation": "Кадр {{time}}",
   "sessions.videoPreview.annotateFrame": "Аннотировать текущий кадр",
-  "bot": {
-    "coordinator": {
-      "blockedStatus": "Ожидание ответа",
-      "sleepingStatus": "В режиме сна"
-    }
-  }
+  "bot.coordinator.blockedStatus": "Ожидание ответа",
+  "bot.coordinator.sleepingStatus": "В режиме сна"
 }

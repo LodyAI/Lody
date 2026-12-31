@@ -11101,10 +11101,6 @@
   "sessions.annotation.tool.eraser": "消しゴム",
   "sessions.videoPreview.frameLocation": "フレーム {{time}}",
   "sessions.videoPreview.annotateFrame": "一時停止中のフレームに注釈を付ける",
-  "bot": {
-    "coordinator": {
-      "blockedStatus": "返信待ち",
-      "sleepingStatus": "スリープ中"
-    }
-  }
+  "bot.coordinator.blockedStatus": "返信待ち",
+  "bot.coordinator.sleepingStatus": "スリープ中"
 }

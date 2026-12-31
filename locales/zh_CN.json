@@ -11096,10 +11096,6 @@
   "sessions.annotation.tool.eraser": "橡皮擦",
   "sessions.videoPreview.frameLocation": "第 {{time}} 帧",
   "sessions.videoPreview.annotateFrame": "标注当前暂停帧",
-  "bot": {
-    "coordinator": {
-      "blockedStatus": "等待回复",
-      "sleepingStatus": "休眠中"
-    }
-  }
+  "bot.coordinator.blockedStatus": "等待回复",
+  "bot.coordinator.sleepingStatus": "休眠中"
 }

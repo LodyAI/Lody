@@ -11100,10 +11100,6 @@
   "sessions.annotation.tool.eraser": "Eraser",
   "sessions.videoPreview.frameLocation": "Frame {{time}}",
   "sessions.videoPreview.annotateFrame": "Annotate paused frame",
-  "bot": {
-    "coordinator": {
-      "blockedStatus": "Waiting for response",
-      "sleepingStatus": "Sleeping"
-    }
-  }
+  "bot.coordinator.blockedStatus": "Waiting for response",
+  "bot.coordinator.sleepingStatus": "Sleeping"
 }
