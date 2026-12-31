@@ -261,32 +261,34 @@ impl LoroSessionRunner {
         let runner = self.clone();
         let cancel = self.shutdown_token.clone();
         self.spawn_tracked_task(&rt_handle, async move {
-            const COALESCE_DELAY: Duration = Duration::from_secs(1);
-            const ERROR_RETRY_DELAY: Duration = Duration::from_secs(30);
-            let mut coalesce_deadline: Option<tokio::time::Instant> = None;
-            let mut probe_deadline: Option<tokio::time::Instant> = None;
+            const COALESCE_DELAY_MS: u64 = 1_000;
+            const ERROR_RETRY_DELAY_MS: u64 = 30_000;
+            let mut coalesce_deadline_ms: Option<u64> = None;
+            let mut probe_deadline_ms: Option<u64> = None;
 
             loop {
                 if cancel.is_cancelled() {
                     break;
                 }
-                if signal.dirty.swap(false, Ordering::AcqRel) && coalesce_deadline.is_none() {
+                let now_ms = runner.deps.clock.now_monotonic_ms().as_u64();
+                if signal.dirty.swap(false, Ordering::AcqRel) && coalesce_deadline_ms.is_none() {
                     // Fixed 1s coalesce window from the first event; later events do not reset it.
-                    coalesce_deadline = Some(tokio::time::Instant::now() + COALESCE_DELAY);
+                    coalesce_deadline_ms = Some(now_ms.saturating_add(COALESCE_DELAY_MS));
                 }
-                let next_deadline = match (coalesce_deadline, probe_deadline) {
+                let next_deadline_ms = match (coalesce_deadline_ms, probe_deadline_ms) {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (Some(a), None) => Some(a),
                     (None, Some(b)) => Some(b),
                     (None, None) => None,
                 };
-                match next_deadline {
-                    Some(deadline) => {
+                match next_deadline_ms {
+                    Some(deadline_ms) => {
+                        let remaining_ms = deadline_ms.saturating_sub(now_ms);
                         tokio::select! {
                             biased;
                             () = cancel.cancelled() => break,
                             () = signal.notify.notified() => continue,
-                            () = tokio::time::sleep_until(deadline) => {}
+                            () = tokio::time::sleep(Duration::from_millis(remaining_ms)) => {}
                         }
                     }
                     None => {
@@ -300,12 +302,17 @@ impl LoroSessionRunner {
                 if cancel.is_cancelled() {
                     break;
                 }
-                let now = tokio::time::Instant::now();
-                if coalesce_deadline.is_some_and(|d| now >= d) {
-                    coalesce_deadline = None;
+                let fired_ms = runner
+                    .deps
+                    .clock
+                    .now_monotonic_ms()
+                    .as_u64()
+                    .max(next_deadline_ms.unwrap_or(0));
+                if coalesce_deadline_ms.is_some_and(|d| fired_ms >= d) {
+                    coalesce_deadline_ms = None;
                 }
-                if probe_deadline.is_some_and(|d| now >= d) {
-                    probe_deadline = None;
+                if probe_deadline_ms.is_some_and(|d| fired_ms >= d) {
+                    probe_deadline_ms = None;
                 }
                 let dp_a = Arc::clone(&runner.data_plane);
                 let ws_a = workspace_id.clone();
@@ -313,6 +320,7 @@ impl LoroSessionRunner {
                     dp_a.republish_machine_agents_scheduled(&ws_a)
                 })
                 .await;
+                let after_ms = runner.deps.clock.now_monotonic_ms().as_u64();
                 match res {
                     Ok(Ok(step)) => {
                         if step.published && !cancel.is_cancelled() {
@@ -323,14 +331,13 @@ impl LoroSessionRunner {
                                 },
                             );
                         }
-                        probe_deadline = step
-                            .next_timer_ms
-                            .map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
+                        probe_deadline_ms =
+                            step.next_timer_ms.map(|ms| after_ms.saturating_add(ms));
                     }
                     Ok(Err(_)) | Err(_) => {
                         // Preserve/re-arm probe retry on transient errors so OPEN/HALF_OPEN never stalls.
-                        if probe_deadline.is_none() {
-                            probe_deadline = Some(tokio::time::Instant::now() + ERROR_RETRY_DELAY);
+                        if probe_deadline_ms.is_none() {
+                            probe_deadline_ms = Some(after_ms.saturating_add(ERROR_RETRY_DELAY_MS));
                         }
                     }
                 }
@@ -1234,21 +1241,22 @@ mod deleted_row_cleanup_tests {
 
     fn make_republish_test_runner(
         dp: Arc<ScriptedRepublishDataPlane>,
+        clock: Arc<lody_ports::VirtualClock>,
     ) -> (tempfile::TempDir, LoroSessionRunner) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
+        let clock_port: Arc<dyn ClockPort> = clock;
         let ids: Arc<dyn IdGeneratorPort> = Arc::new(SystemIdGenerator::new());
         let mid = MachineId("m-repub".to_string());
         let attachments: Arc<dyn SessionAttachmentPort> =
             Arc::new(LocalSessionAttachmentStore::new(
                 mid.0.clone(),
                 dir.path().to_path_buf(),
-                Arc::clone(&clock),
+                Arc::clone(&clock_port),
                 Arc::clone(&ids),
             ));
         let deps = Arc::new(DaemonDependencies {
             default_cwd: dir.path().to_path_buf(),
-            clock,
+            clock: clock_port,
             ids,
             ..crate::test_support::noop_deps(mid)
         });
@@ -1265,26 +1273,36 @@ mod deleted_row_cleanup_tests {
         (dir, runner)
     }
 
-    async fn wait_for_calls(dp: &ScriptedRepublishDataPlane, expected: usize) {
+    async fn advance_both(clock: &lody_ports::VirtualClock, dur: Duration) {
+        clock.advance_ms(dur.as_millis() as u64);
+        tokio::time::advance(dur).await;
+    }
+
+    async fn wait_for_calls(
+        clock: &lody_ports::VirtualClock,
+        dp: &ScriptedRepublishDataPlane,
+        expected: usize,
+    ) {
         for _ in 0..100 {
             if dp.calls.load(Ordering::SeqCst) >= expected {
-                // Allow the worker task to resume from `spawn_blocking` and arm its next `sleep_until`.
+                // Allow the worker task to resume from `spawn_blocking` and arm its next sleep.
                 for _ in 0..10 {
                     tokio::task::yield_now().await;
                 }
                 return;
             }
             tokio::task::yield_now().await;
-            tokio::time::advance(Duration::from_millis(1)).await;
+            advance_both(clock, Duration::from_millis(1)).await;
         }
     }
 
     #[tokio::test(start_paused = true)]
     async fn machine_agent_republish_worker_coalesces_probes_retries_errors_and_stops_on_shutdown()
     {
-        use lody_ports::AgentRepublishStep;
+        use lody_ports::{AgentRepublishStep, VirtualClock};
         use std::collections::VecDeque;
 
+        let clock = Arc::new(VirtualClock::new(1_000_000));
         let dp = Arc::new(ScriptedRepublishDataPlane {
             calls: AtomicUsize::new(0),
             script: parking_lot::Mutex::new(VecDeque::from([
@@ -1307,40 +1325,40 @@ mod deleted_row_cleanup_tests {
                 }),
             ])),
         });
-        let (_dir, runner) = make_republish_test_runner(Arc::clone(&dp));
+        let (_dir, runner) = make_republish_test_runner(Arc::clone(&dp), Arc::clone(&clock));
         let ws = WorkspaceId("ws-timer".to_string());
         let mf = "ws-timer:mf:m-repub".to_string();
 
         // 1) Burst of 5 events within 1s coalesces into ONE execution.
         for _ in 0..5 {
             runner.schedule_coalesced_machine_agent_republish(ws.clone(), mf.clone());
-            tokio::time::advance(Duration::from_millis(100)).await;
+            advance_both(&clock, Duration::from_millis(100)).await;
         }
         assert_eq!(dp.calls.load(Ordering::SeqCst), 0);
-        tokio::time::advance(Duration::from_millis(600)).await;
-        wait_for_calls(&dp, 1).await;
+        advance_both(&clock, Duration::from_millis(600)).await;
+        wait_for_calls(&clock, &dp, 1).await;
         assert_eq!(dp.calls.load(Ordering::SeqCst), 1);
 
         // 2) Timer-only OPEN -> 5m probe fires and encounters transient error.
-        tokio::time::advance(Duration::from_secs(5 * 60)).await;
-        wait_for_calls(&dp, 2).await;
+        advance_both(&clock, Duration::from_secs(5 * 60)).await;
+        wait_for_calls(&clock, &dp, 2).await;
         assert_eq!(dp.calls.load(Ordering::SeqCst), 2);
 
         // 3) Error retry timer (30s) fires -> HALF_OPEN recovery executes.
-        tokio::time::advance(Duration::from_secs(30)).await;
-        wait_for_calls(&dp, 3).await;
+        advance_both(&clock, Duration::from_secs(30)).await;
+        wait_for_calls(&clock, &dp, 3).await;
         assert_eq!(dp.calls.load(Ordering::SeqCst), 3);
 
         // 4) 10m settle timer fires -> CLOSED, no further timer calls.
-        tokio::time::advance(Duration::from_secs(10 * 60)).await;
-        wait_for_calls(&dp, 4).await;
+        advance_both(&clock, Duration::from_secs(10 * 60)).await;
+        wait_for_calls(&clock, &dp, 4).await;
         assert_eq!(dp.calls.load(Ordering::SeqCst), 4);
 
         // 5) After shutdown, scheduling new events performs zero writes.
         runner.shutdown_token.cancel();
         tokio::task::yield_now().await;
         runner.schedule_coalesced_machine_agent_republish(ws, mf);
-        tokio::time::advance(Duration::from_secs(60)).await;
+        advance_both(&clock, Duration::from_secs(60)).await;
         tokio::task::yield_now().await;
         assert_eq!(dp.calls.load(Ordering::SeqCst), 4);
     }
