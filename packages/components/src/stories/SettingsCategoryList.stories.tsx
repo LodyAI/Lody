@@ -6,8 +6,10 @@ import {
 } from '@/components/settings/settings-category-list';
 import { RoutedStory, SettingsStoryProviders } from './settings-story-shell';
 import { Provider, createStore } from 'jotai';
+import { useHydrateAtoms } from 'jotai/utils';
 import { useState, type ReactNode } from 'react';
 import { currentWorkspaceSlugAtom, userAtom } from '@/atoms';
+import { joinRequestsAtom } from '@/atoms/member-join-standing';
 function CategoryStoryContext({ children }: { children: ReactNode }) {
   const [store] = useState(() => {
     const next = createStore();
@@ -83,6 +85,28 @@ export const Mobile: Story = {
     },
   },
 };
+
+function SomeoneWaits() {
+  useHydrateAtoms([
+    [
+      joinRequestsAtom,
+      {
+        accountId: 'settings-story-user',
+        workspaceId: 'settings-story-workspace',
+        items: [{ requestId: 'settings-story-request' } as never],
+      },
+    ],
+  ]);
+  return (
+    // Without an account there are no Members.
+    <SettingsStoryProviders capabilities={['cloudAccount']}>
+      <SettingsCategoryList />
+    </SettingsStoryProviders>
+  );
+}
+
+/** Someone asked to join the encrypted workspace: Members carries the dot of the gear. */
+export const SomeoneWaitsToJoin: Story = { render: () => <SomeoneWaits /> };
 
 /**
  * 平板端视图

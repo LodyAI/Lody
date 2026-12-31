@@ -151,12 +151,9 @@ function bundleControlRoute() {
               ({ path }) => ({ path: testRequire.resolve(path) })
             );
             builder.onResolve({ filter: /^@stylexjs\/stylex$/ }, () => ({ path: stylexStub }));
-            // Relatively imported lost-access display page and hosted workspace removal.
+            // Relatively imported hosted workspace removal.
             builder.onResolve(
-              {
-                filter:
-                  /^(?:\.\/|(?:\.\.\/)+components\/pages\/)e2ee-(?:lost-access|workspace-removal)$/,
-              },
+              { filter: /^(?:\.\.\/)+components\/pages\/e2ee-workspace-removal$/ },
               () => ({ path: ports })
             );
             builder.onResolve(

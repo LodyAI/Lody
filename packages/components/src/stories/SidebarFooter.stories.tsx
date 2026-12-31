@@ -1,5 +1,6 @@
 import type { Meta, StoryObj } from '@storybook/react';
 import { useState } from 'react';
+import { userEvent, within } from 'storybook/test';
 import { LoroSidebar, type LoroSidebarProps } from '@/components/loro-sidebar';
 import { SidebarUpdateReadyButton } from '@/components/sidebar-update-banner';
 import lodyLogo from '@/assets/lody-icon.png';
@@ -57,6 +58,18 @@ export const LongName: Story = {
     ],
     defaultWidth: 240,
   },
+};
+
+/** The current workspace's plan gives way to its name. */
+export const WorkspaceMenu: Story = {
+  args: {
+    workspaces: [
+      { id: 'studio', name: 'Lin’s Studio', encrypted: true, memberCount: 1, planTier: null },
+      { id: 'demo', name: 'Demo workspace' },
+    ],
+  },
+  play: async ({ canvasElement }) =>
+    userEvent.click(await within(canvasElement).findByTestId('workspace-ready')),
 };
 
 export const Syncing: Story = { args: { workspaceSyncing: true } };

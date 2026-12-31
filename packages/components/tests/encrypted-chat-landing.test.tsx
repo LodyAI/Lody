@@ -33,10 +33,15 @@ import {
   TOUR_MACHINE_ID,
   buildTourMachine,
   buildTourAgentConfig,
+  buildTourSession,
 } from '../src/components/onboarding/tour/tour-fixtures';
 import { runtimeAtom } from '../src/atoms/runtime';
 import { runtimeInitializingAtom } from '../src/atoms/control-connection';
-import { localProbeAttemptedAtom, localProbeResultAtom } from '../src/atoms/local-probe';
+import {
+  localProbeAttemptedAtom,
+  localProbeEffectAtom,
+  localProbeResultAtom,
+} from '../src/atoms/local-probe';
 import {
   agentConfigMetaCacheAtom,
   docMetaCacheReadyAtom,
@@ -62,6 +67,7 @@ import {
   type SessionMeta,
   type MachineId,
   type SessionId,
+  type ElectronCliState,
 } from '@lody/shared';
 import { createDirectWorkspaceWriter } from '../src/providers/workspace-writer-impl';
 import type { MobileHomeScreenProps } from '../src/components/mobile/mobile-home-screen';
@@ -80,6 +86,7 @@ import {
   chatLandingPendingImagesAtomFamily,
 } from '../src/atoms/chat-landing-draft';
 import { chatLandingSessionStateAtomFamily } from '../src/atoms/local-storage-cache';
+import { recordE2eeArrival } from '../src/lib/e2ee-setup-state';
 import { createSessionSendResources } from '../src/lib/session-send-resources';
 import { createPendingSessionSends } from '../src/lib/session-pending-sends';
 import {
@@ -154,7 +161,9 @@ vi.mock('../src/providers/convex-provider', async (original) => ({
 vi.mock('../src/components/chat/chat-landing-view', () => ({
   ChatLandingView: (props: landingView.ChatLandingViewProps) => (
     <div data-layout={props.layout ?? 'page'}>
+      {props.homeNotices}
       {props.topSelector}
+      {props.composerNotice}
       <textarea
         aria-label="New chat"
         placeholder={props.compactPlaceholderName ?? undefined}
@@ -181,6 +190,7 @@ vi.mock('../src/components/chat/chat-landing-view', () => ({
         </button>
       ) : null}
       <p data-composer-status>{props.composerStatusMessage}</p>
+      <p data-hint>{props.hintType === 'no-machine' ? props.noMachineVariant : props.hintType}</p>
     </div>
   ),
 }));
@@ -192,7 +202,9 @@ vi.mock('../src/hooks/use-mobile', async (original) => ({
 vi.mock('../src/components/mobile/mobile-home-screen', () => ({
   MobileHomeScreen: (props: MobileHomeScreenProps) => (
     <>
+      <div data-home-notices>{props.notices}</div>
       <output>{JSON.stringify(props.chats.map((chat) => chat.id))}</output>
+      <button onClick={props.onNewChat}>New chat</button>
       <button onClick={props.onShowArchivedToggle}>Show archive</button>
       <button onClick={() => props.onChatArchive?.('private-history')}>Archive history</button>
       <button onClick={() => props.onChatRestore?.('private-history')}>Restore history</button>
@@ -213,6 +225,7 @@ vi.mock('../src/components/mobile/mobile-home-screen', () => ({
           Connect E2EE machine
         </button>
       ) : null}
+      {props.firstTask}
     </>
   ),
 }));
@@ -230,6 +243,7 @@ import {
   sidebarOrganizeModeAtom,
 } from '../src/atoms/sidebar-state';
 import {
+  lodyPresenceSyncStateAtom,
   sessionLiveStatusesAtom,
   setLodyPresenceNowMsAtom,
   setLodyPresenceStatesAtom,
@@ -305,6 +319,8 @@ async function renderLanding(
   const refused: string[] = [];
   const notifications: string[] = [];
   const useQuery: CloudApi['useQuery'] = (operation, args) => {
+    if (args !== 'skip' && store.get(runtimeAtom)?.contentMode !== 'e2ee')
+      return (operation.name === 'machines:listVisibleMachines' ? [] : undefined) as never;
     if (
       args !== 'skip' &&
       ['inbox:listMine', 'inbox:getSharingReviewState'].includes(operation.name)
@@ -417,6 +433,77 @@ it('renders encrypted chat with its own Inbox while legacy machine, project and 
   );
   expect(container.querySelector('textarea[aria-label="New chat"]')).not.toBeNull();
 });
+
+it.each([
+  ['on a computer above the composer', false, '[data-layout]'],
+  ['on a phone above its list, not on the new-chat page', true, '[data-home-notices]'],
+])('shows what an encrypted workspace waits for once: %s', async (_, phone, place) => {
+  mobile.enabled = phone;
+  recordE2eeArrival(localStorage, TOUR_USER_ID, TOUR_WORKSPACE_ID, 'created');
+  await renderLanding();
+  if (phone) {
+    await act(async () =>
+      [...container.querySelectorAll('button')]
+        .find((button) => button.textContent === 'New chat')!
+        .click()
+    );
+    expect(document.querySelector('[data-testid="composer-send"]')).not.toBeNull();
+  }
+  const cards = document.querySelectorAll('[data-testid="e2ee-setup-card"]');
+  expect(cards).toHaveLength(1);
+  expect(cards[0]!.closest(place)).not.toBeNull();
+  localStorage.clear();
+});
+
+it.each([
+  // Nobody allowed agents here yet: nothing starts, and the setup card above offers it.
+  ['encrypted', 'while agents are off here', 'running', [], ''],
+  ['encrypted', 'while they only run another workspace', 'running', ['another'], ''],
+  ['encrypted', 'once they stopped', 'stopped', [TOUR_WORKSPACE_ID], ''],
+  ['encrypted', 'while they start', 'starting', [], 'daemon-starting'],
+  [
+    'encrypted',
+    'while they run it and only the machine is missing',
+    'running',
+    [TOUR_WORKSPACE_ID],
+    'daemon-starting',
+  ],
+  ['encrypted', 'in a browser', undefined, [], 'download-client'],
+  ['ordinary', 'on any computer without a machine', 'running', [], 'daemon-starting'],
+] as const)(
+  'explains a missing machine in an %s workspace %s',
+  async (mode, _, phase, connected, hint) => {
+    const state = {
+      phase,
+      startupStage: phase === 'starting' ? 'bootstrap' : 'ready',
+      localAgentEnabled: true,
+      runtime: { connectedWorkspaces: connected.map((id) => ({ id })) },
+    } as unknown as ElectronCliState;
+    if (phase) {
+      vi.stubGlobal('__LODY_ELECTRON__', true);
+      vi.stubGlobal('ipc', {
+        invoke: async (channel: string) => (channel === 'cli.getState' ? state : undefined),
+        on: () => () => {},
+        send: () => {},
+      });
+    }
+    let unsubscribe = () => {};
+    try {
+      await renderLanding((store) => {
+        store.set(runtimeInitializingAtom, false);
+        store.set(docMetaCacheReadyAtom, true);
+        store.set(machineMetaCacheAtom, {});
+        if (mode === 'ordinary')
+          store.set(runtimeAtom, { ...store.get(runtimeAtom)!, contentMode: 'plaintext' });
+        unsubscribe = store.sub(localProbeEffectAtom, () => {});
+      });
+      expect(container.querySelector('[data-hint]')?.textContent).toBe(hint);
+    } finally {
+      unsubscribe();
+      vi.unstubAllGlobals();
+    }
+  }
+);
 
 // Derived from the independent review probe; only the mobile view leaf is replaced.
 // The controller, action hook, writer, target discovery and LoroRepo are real.
@@ -1100,6 +1187,68 @@ it.each(['', 'Existing question'])(
     expect(container.querySelector('textarea')?.value).toBe(prompt);
   }
 );
+
+it('asks to turn agents on only until they were allowed here, then to wait for them', async () => {
+  const state = {
+    phase: 'running',
+    startupStage: 'ready',
+    localAgentEnabled: true,
+    runtime: { connectedWorkspaces: [] },
+  } as unknown as ElectronCliState;
+  vi.stubGlobal('__LODY_ELECTRON__', true);
+  vi.stubGlobal('ipc', {
+    invoke: async (channel: string) => (channel === 'cli.getState' ? state : undefined),
+    on: () => () => {},
+    send: () => {},
+  });
+  recordE2eeArrival(localStorage, TOUR_USER_ID, TOUR_WORKSPACE_ID, 'created');
+  let unsubscribe = () => {};
+  try {
+    await renderLanding(
+      (store) => {
+        store.set(runtimeInitializingAtom, false);
+        store.set(docMetaCacheReadyAtom, true);
+        store.set(machineMetaCacheAtom, {});
+        store.set(agentConfigMetaCacheAtom, {});
+        unsubscribe = store.sub(localProbeEffectAtom, () => {});
+      },
+      'chat',
+      undefined,
+      {
+        status: async () => ({ hasDeviceCredential: true }) as never,
+        prepareLocalAgent: async () => ({
+          pairingSessionId: 'session',
+          protection: 'file',
+          admitted: false,
+        }),
+        admitLocalAgent: async () => ({ admitted: true, ready: false }),
+      } as Partial<E2eeWorkspaceRuntime>
+    );
+    const press = async (label: string) => {
+      const button = [...document.querySelectorAll('button')].findLast(
+        (item) => item.textContent === label
+      );
+      if (!button) throw new Error(`missing button ${label}`);
+      await act(async () => button.click());
+    };
+    await act(async () => composerIn(container).edit('Hello'));
+    const send = () =>
+      act(async () =>
+        container.querySelector<HTMLButtonElement>('[data-testid="composer-send"]')!.click()
+      );
+    await send();
+    expect(container.textContent).toContain('No agent runs here yet.');
+    await press('Turn on');
+    await press('Turn on');
+    await send();
+    expect(container.textContent).not.toContain('No agent runs here yet.');
+    expect(container.textContent).toContain('Agents are starting here.');
+  } finally {
+    unsubscribe();
+    vi.unstubAllGlobals();
+    localStorage.clear();
+  }
+});
 
 it('a setup-target draft in the local context selects a project on the configured machine', async () => {
   const agentId = 'configured-sorbet' as AgentConfigId;
@@ -1835,6 +1984,80 @@ it('mounts E2eeRemoteMachinePairingDialog in mobile home so mobile E2EE onboardi
   );
   expect(dialog).not.toBeNull();
   expect(dialog!.textContent).toContain('Remote machine pairing');
+});
+
+it('guides a phone from its first machine to its first chat, by what the workspace holds', async () => {
+  mobile.enabled = true;
+  const machine = {
+    ...buildTourMachine(DEFAULT_TOUR_IDENTITY),
+    ownerUserId: TOUR_USER_ID,
+  };
+  const machines = (localProjects: typeof machine.localProjects) => ({
+    [getMachineRoomId(TOUR_MACHINE_ID)]: { ...machine, localProjects },
+  });
+  const session = { ...buildTourSession(), id: 'first-chat' as SessionId };
+  const { store } = await renderLanding((store) => {
+    store.set(runtimeInitializingAtom, false);
+    store.set(docMetaCacheReadyAtom, true);
+    store.set(localProbeAttemptedAtom, true);
+    store.set(machineMetaCacheAtom, machines({}));
+    store.set(agentConfigMetaCacheAtom, {});
+    store.set(sessionMetaCacheAtom, {});
+  });
+  const guide = () => container.querySelector('[data-testid="e2ee-first-task"]');
+  /** The lines that still have something to press. */
+  const open = () =>
+    [...(guide()?.querySelectorAll<HTMLElement>('button') ?? [])].map(
+      ({ dataset }) => dataset.testid
+    );
+  const agent = 'e2ee-first-task-agent';
+  const project = 'e2ee-first-task-project';
+  const chat = 'e2ee-first-task-chat';
+
+  // Nothing can be done on a machine once it is known to be offline.
+  expect(open()).toEqual([agent, project]);
+  await act(async () => store.set(lodyPresenceSyncStateAtom, 'synced'));
+  expect(open()).toEqual([]);
+  const instanceId = 'first-task-instance' as LodyPresenceInstanceId;
+  await act(async () =>
+    store.set(setLodyPresenceStatesAtom, {
+      [getLodyMachinePresenceKey(TOUR_MACHINE_ID, instanceId)]: {
+        kind: 'machine',
+        machineId: TOUR_MACHINE_ID,
+        instanceId,
+        updatedAt: getServerNow(),
+      },
+    })
+  );
+  expect(open()).toEqual([agent, project]);
+
+  await act(async () =>
+    store.set(agentConfigMetaCacheAtom, {
+      [getAgentConfigRoomId(TOUR_AGENT_CONFIG_ID)]: buildTourAgentConfig(DEFAULT_TOUR_IDENTITY),
+    })
+  );
+  expect(open()).toEqual([project, chat]);
+  await act(async () => store.set(machineMetaCacheAtom, machines(machine.localProjects)));
+  expect(open()).toEqual([chat]);
+  await act(async () => guide()!.querySelector('button')!.click());
+  expect(document.querySelector('[data-testid="composer-send"]')).not.toBeNull();
+
+  // A chat that was filed away is a first chat, too.
+  for (const isArchived of [false, true]) {
+    await act(async () =>
+      store.set(sessionMetaCacheAtom, {
+        [getSessionRoomId(session.id)]: { ...session, isArchived },
+      })
+    );
+    expect(guide()).toBeNull();
+  }
+  await act(async () => store.set(sessionMetaCacheAtom, {}));
+  expect(guide()).not.toBeNull();
+  // An ordinary workspace keeps its own guide.
+  await act(async () =>
+    store.set(runtimeAtom, { ...store.get(runtimeAtom)!, contentMode: 'plaintext' })
+  );
+  expect(guide()).toBeNull();
 });
 
 function seedGitLabLandingStore(

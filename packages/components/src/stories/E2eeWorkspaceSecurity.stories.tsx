@@ -79,7 +79,7 @@ export const Devices: Story = {
 export const SettingsEntryAttention: Story = {
   render: () => (
     <span style={{ display: 'inline-flex', width: 20, height: 20 }}>
-      <E2eeSettingsGlyph attention />
+      <E2eeSettingsGlyph attention="The workspace key needs replacing" />
     </span>
   ),
 };

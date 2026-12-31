@@ -85,6 +85,10 @@ vi.mock('@/atoms/runtime', async () => {
   const runtime = atom(null);
   return { activeWorkspaceRuntimeAtom: runtime, runtimeAtom: runtime };
 });
+// The way from a device request to its settings needs a router and every settings atom.
+vi.mock('@/hooks/use-open-settings', () => ({
+  useOpenSettings: () => ({ openSettings: () => {} }),
+}));
 vi.mock('@/atoms/local-probe', () => ({ localAgentEnabledAtom: 'local-agent' }));
 vi.mock('@/lib/electron', () => ({ isElectronRenderer: () => fixture.electron }));
 vi.mock('@/lib/electron-ipc-client', async (importOriginal) => {
@@ -1164,6 +1168,37 @@ describe('CloudPlatformProvider', () => {
     expect(mounts).toBe(1);
     expect(unmounts).toBe(0);
     expect(container.querySelector('[data-testid="child-app"]')?.textContent).toBe('draft-1');
+  });
+
+  it('lets other devices in only once the account lists an encrypted workspace', async () => {
+    let requests: ReturnType<typeof useE2eeDeviceRequests> = null;
+    function Menu() {
+      requests = useE2eeDeviceRequests();
+      return null;
+    }
+    const show = () =>
+      act(async () => root.render(createElement(CloudPlatformProvider, null, createElement(Menu))));
+    fixture.electron = true;
+    fixture.native = { e2ee: {} } as never;
+    refetch('A');
+    await show();
+    expect(requests).toMatchObject({ count: 0 });
+    expect(requests).not.toHaveProperty('addPhone');
+    expect(requests).not.toHaveProperty('addComputer');
+
+    fixture.organization = {
+      ...fixture.organization,
+      organizations: [
+        { id: 'w', name: 'Acme', slug: 'acme', contentMode: 'e2ee', genesisHash: '11'.repeat(32) },
+      ],
+    };
+    await show();
+    expect(requests).toMatchObject({
+      addPhone: expect.any(Function),
+      addComputer: expect.any(Function),
+    });
+    // The app is where the browser would move to.
+    expect(requests).not.toHaveProperty('moveToApp');
   });
 });
 

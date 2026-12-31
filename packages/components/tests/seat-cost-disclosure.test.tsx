@@ -232,8 +232,8 @@ it('shows only the concise blocker while seat admission is blocked, and restores
     interval: 'month' as const,
     unitAmount: 1000,
     proratedAmount: 567,
-    currentPeriodEnd: Date.UTC(2026, 11, 24),
-    invoiceAt: Date.UTC(2026, 11, 24),
+    currentPeriodEnd: new Date(2026, 11, 24).getTime(),
+    invoiceAt: new Date(2026, 11, 24, 12).getTime(),
     seatCount: 28,
     nextSeatCount: 29,
     nextRenewalAmount: 29000,
@@ -259,6 +259,69 @@ it('shows only the concise blocker while seat admission is blocked, and restores
   expect(container.textContent).toContain('Prorated through');
   expect(container.textContent).toContain('added to your next renewal');
   expect(container.textContent).not.toContain('Sending an invitation is free');
+  expect(container.textContent?.split('Dec 24, 2026')).toHaveLength(2);
+  expect(container.textContent).toContain('$5.67');
+  expect(container.textContent).toContain('$290.00 per month for 29 members');
+
+  await act(async () =>
+    root.render(
+      createElement(SeatCostNotice, {
+        preview: { ...basePreview, invoiceAt: new Date(2026, 11, 26).getTime() },
+        mode: 'approve',
+      })
+    )
+  );
+  expect(container.textContent).toContain('Prorated through Dec 24, 2026');
+  expect(container.textContent).toContain('next renewal on Dec 26, 2026');
+});
+
+it('distinguishes the deferred seat fee from the recurring team price on encrypted approvals', async () => {
+  const preview = {
+    status: 'billed' as const,
+    interval: 'month' as const,
+    unitAmount: 2000,
+    proratedAmount: 973,
+    currentPeriodEnd: new Date(2027, 0, 13).getTime(),
+    invoiceAt: new Date(2027, 0, 13, 12).getTime(),
+    seatCount: 2,
+    nextSeatCount: 3,
+    nextRenewalAmount: 6000,
+  };
+  await act(async () => root.render(<SeatCostNotice mode="approve-compact" preview={preview} />));
+  expect(container.textContent).toContain('1 new paid seat');
+  expect(container.textContent).toContain('≈ $9.73');
+  expect(container.textContent).toContain('Due Jan 13, 2027 · Prorated');
+  expect(container.textContent).toContain('New monthly total3 members');
+  expect(container.textContent).toContain('$60.00');
+
+  await act(async () =>
+    root.render(
+      <SeatCostNotice mode="approve-compact" preview={{ ...preview, currentPeriodEnd: null }} />
+    )
+  );
+  expect(container.textContent).toContain('Due Jan 13, 2027 · Prorated');
+  expect(container.textContent).toContain('New monthly total3 members');
+  expect(container.textContent).toContain('$60.00');
+
+  const yearly = {
+    ...preview,
+    interval: 'year' as const,
+    unitAmount: 9600,
+    currentPeriodEnd: new Date(2027, 10, 13).getTime(),
+    nextRenewalAmount: 28800,
+  };
+  await act(async () => root.render(<SeatCostNotice mode="approve-compact" preview={yearly} />));
+  expect(container.textContent).toContain('Prorated through Nov 13, 2027');
+  expect(container.textContent).toContain('Due Jan 13, 2027');
+  expect(container.textContent).toContain('New annual total3 members');
+  expect(container.textContent).toContain('$288.00');
+
+  await act(async () =>
+    root.render(<SeatCostNotice mode="approve-compact" preview={{ ...yearly, invoiceAt: null }} />)
+  );
+  expect(container.textContent).toContain('Due on your next monthly billing date');
+  expect(container.textContent).toContain('Nov 13, 2027');
+  expect(container.textContent).not.toContain('Jan 13, 2027');
 });
 
 it('opens a failed invitation again with the address and role that were sent', async () => {

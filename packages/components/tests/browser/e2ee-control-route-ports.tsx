@@ -32,8 +32,17 @@ export const getIpcServices = () => undefined;
 export const useRecoveryPort = () => null;
 export const useE2eeRecoverySection = () => undefined;
 export const useE2eeDeviceNotes = () => new Map();
+export const useBrowserRecovery = () => undefined;
+export const useDocumentVisible = () => true;
+export const useIsHandheldScanner = () => false;
+export const useNameList = () => (items: readonly { name: string }[]) =>
+  items.map(({ name }) => name).join(', ');
+export const setE2eeWorkspaceAccess = noop;
+export const useEncryptedWorkspaceAccess = () => ({ unopened: [] });
+export const toast = { success: noop };
 export const useLocalDeviceLabel = () => undefined;
 export const isElectronRenderer = () => false;
+export const lacksWasmCrypto = () => false;
 export const isNativeAppShell = () => false;
 export const setWorkspaceContextAtom = {};
 export const mintAdmittedWorkspaceTicket = (input: {
@@ -62,7 +71,7 @@ export const usePlatformWorkspaces = () => ({ status: 'ready', workspaces: [] })
 export const getPreferredOrdinaryWorkspaceSlug = () => null;
 export const readPreferredWorkspaceSlug = () => null;
 export const isNavigableWorkspaceSlug = () => false;
-export const offerAddPhonePrompt = noop;
+export const recordE2eeArrival = noop;
 export const useTranslation = () => ({ t: (key: string) => key });
 export const readWorkspaceModeEvidence = () => ({});
 export const readE2eeGenesisPin = () => fixture.genesisHash;
@@ -111,11 +120,9 @@ export const E2eeAddDeviceCard = () => null;
 export const E2eeIdentityRecovery = () => null;
 export const E2eeTeamSettingsHost = () => null;
 export const E2eeAutomaticPairingPage = () => null;
-export const E2eeAccountPairingRequest = () => null;
-export const E2eeAccountPairingApprove = () => null;
+// This host retains no invitation.
+export const E2eeFinishJoining = ({ children }: { children: ReactNode }) => children;
 export const E2eeAccountPairingKeyRetry = () => null;
-// The lost-access entry is a styled display page; this suite exercises the route.
-export const E2eeLostAccessEntry = () => null;
 // No hosted account here, so the lost-access page offers no workspace removal.
 export const useE2eeWorkspaceRemoval = () => undefined;
 // The approval guide replaces the full page only for devices that still need approval.

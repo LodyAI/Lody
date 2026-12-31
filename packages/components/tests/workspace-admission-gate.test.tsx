@@ -165,7 +165,7 @@ describe('WorkspaceAdmissionGate', () => {
     fail({ errorType: 'e2ee_member_removed' });
     await render();
     expect(text()).toContain('Workspace access removed');
-    expect(text()).toContain('Rejoining requires a new invitation');
+    expect(text()).toContain('you need a new invitation');
     expect(text()).not.toContain('workspace content');
     const button = container.querySelector('button');
     expect(button?.textContent).toBe('Back to workspaces');
@@ -180,7 +180,7 @@ describe('WorkspaceAdmissionGate', () => {
     fail({ errorType: 'e2ee_device_revoked', workspaceId: 'workspace-1' });
     await render();
     expect(text()).toContain('This device was removed from the workspace');
-    expect(text()).not.toContain('Rejoining requires a new invitation');
+    expect(text()).not.toContain('you need a new invitation');
     expect(text()).not.toContain('workspace content');
     const button = container.querySelector('button');
     expect(button?.textContent).toBe('Pair this device again');

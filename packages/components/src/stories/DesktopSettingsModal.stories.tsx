@@ -10,7 +10,9 @@ import {
   currentWorkspaceIdAtom,
   currentWorkspaceSlugAtom,
 } from '@/atoms';
+import { joinRequestsAtom } from '@/atoms/member-join-standing';
 import { runtimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
+import { localAgentEnabledAtom } from '@/atoms/local-probe';
 import { developerModeEnabledAtom, lodyAgentBetaEnabledAtom } from '@/atoms/settings';
 import { installCloudHttpPort } from '@/lib/cloud-http-port';
 import {
@@ -63,10 +65,13 @@ import type {
 function OpenModalAt({
   tab,
   encrypted = false,
+  someoneWaits = false,
   children,
 }: {
   tab: SettingsTabId;
   encrypted?: boolean;
+  /** Someone asked to join the encrypted workspace. */
+  someoneWaits?: boolean;
   children: ReactNode;
 }) {
   const descriptor: NonNullable<WorkspaceContentMode['descriptor']> = encrypted
@@ -97,6 +102,16 @@ function OpenModalAt({
         workspaceSlug: 'lody',
         descriptor,
       },
+    ],
+    [
+      joinRequestsAtom,
+      someoneWaits
+        ? {
+            accountId: 'settings-story-user',
+            workspaceId: 'settings-story-workspace',
+            items: [{ requestId: 'settings-story-request' } as never],
+          }
+        : null,
     ],
   ] as const);
   return <>{children}</>;
@@ -483,11 +498,17 @@ function MachinesCatalogFixture({
   allPrivate = false,
   initialSelectedMachineId = previewSourceId,
   tab = 'machines',
+  encrypted = false,
+  empty = false,
 }: {
   /** The page to open over the machine fixture (Machines, Projects or AI Providers). */
   tab?: SettingsTabId;
   allPrivate?: boolean;
   initialSelectedMachineId?: MachineId | null;
+  /** An encrypted workspace, with a host that can turn on agents on this computer. */
+  encrypted?: boolean;
+  /** No machine is connected. */
+  empty?: boolean;
 }) {
   useLayoutEffect(() => {
     const originalFetch = window.fetch;
@@ -521,8 +542,26 @@ function MachinesCatalogFixture({
       ...parent,
       kind: 'cloud' as const,
       cloudApi: allPrivate ? privatePreviewCloudApi : previewCloudApi,
+      // Partial host: only what turning agents on and connecting a machine asks for.
+      ...(encrypted && {
+        e2eeWorkspaces: {
+          runtime: {
+            status: async () => ({ hasDeviceCredential: true }),
+            prepareLocalAgent: async () => ({
+              pairingSessionId: 'preview',
+              protection: 'file',
+              admitted: false,
+            }),
+            admitLocalAgent: async () => ({ admitted: true, ready: true }),
+            beginRemoteMachinePairing: async () => {},
+            inspectRemoteMachinePairing: async () => {},
+            approveRemoteMachinePairing: async () => {},
+            cancelRemoteMachinePairing: async () => {},
+          },
+        } as never,
+      }),
     }),
-    [parent, allPrivate]
+    [parent, allPrivate, encrypted]
   );
   const [store] = useState(() => {
     const next = createStore();
@@ -567,7 +606,7 @@ function MachinesCatalogFixture({
     const runtime = {
       workspaceId: previewWorkspaceId,
       workspaceSlug: 'lody',
-      contentMode: 'plaintext',
+      contentMode: encrypted ? 'e2ee' : 'plaintext',
       accountId: previewOwnerId,
       repo: {
         openFlockDoc: async () => ({
@@ -630,12 +669,12 @@ function MachinesCatalogFixture({
     next.set(
       machineMetaCacheAtom,
       Object.fromEntries(
-        [...previewMachines, ...(allPrivate ? [] : [previewTeammateMachine])].map((machine) => [
-          getMachineRoomId(machine.id),
-          machine,
-        ])
+        (empty ? [] : [...previewMachines, ...(allPrivate ? [] : [previewTeammateMachine])]).map(
+          (machine) => [getMachineRoomId(machine.id), machine]
+        )
       )
     );
+    next.set(localAgentEnabledAtom, encrypted);
     next.set(lodyPresenceSyncStateAtom, 'synced');
     next.set(lodyPresenceNowMsAtom, getServerNow());
     next.set(
@@ -723,7 +762,9 @@ function SettingsModalStory({
   solo = false,
   noneShared = false,
   machinesListOnly = false,
+  noMachines = false,
   encrypted = false,
+  someoneWaits = false,
   queriesOverride,
 }: {
   tab: SettingsTabId;
@@ -735,7 +776,9 @@ function SettingsModalStory({
   noneShared?: boolean;
   /** Start on the Machines fleet list instead of opening a specific machine detail. */
   machinesListOnly?: boolean;
+  noMachines?: boolean;
   encrypted?: boolean;
+  someoneWaits?: boolean;
   queriesOverride?: Record<string, unknown>;
 }) {
   return (
@@ -753,11 +796,13 @@ function SettingsModalStory({
             initialSelectedMachineId={
               machinesListOnly || tab !== 'machines' ? null : previewSourceId
             }
+            encrypted={encrypted}
+            empty={noMachines}
           />
         ) : (
           <CloudPreviewPlatform queriesOverride={queriesOverride}>
             <Provider>
-              <OpenModalAt tab={tab} encrypted={encrypted}>
+              <OpenModalAt tab={tab} encrypted={encrypted} someoneWaits={someoneWaits}>
                 {tab === 'agent-roles' ? (
                   <RolesCatalogFixture roles={roles}>
                     <DesktopSettingsModal />
@@ -855,6 +900,36 @@ export const MachinesNoneShared: Story = {
   render: () => <SettingsModalStory tab="machines" noneShared />,
 };
 
+/** The desktop app, whose agents run no workspace that this story opens. */
+const agentsOffHere = () => {
+  window.__LODY_ELECTRON__ = true;
+  window.ipc = {
+    invoke: async (channel) =>
+      channel === 'cli.getState'
+        ? { phase: 'running', localAgentEnabled: true, runtime: { connectedWorkspaces: [] } }
+        : undefined,
+    on: () => () => {},
+    send: () => {},
+  };
+  return () => {
+    delete window.__LODY_ELECTRON__;
+    delete window.ipc;
+  };
+};
+
+/** An encrypted workspace with other machines, while this computer runs no agents for it: they
+ * can be turned on here after Hide on Home, too. */
+export const MachinesAgentsOff: Story = {
+  beforeEach: agentsOffHere,
+  render: () => <SettingsModalStory tab="machines" solo encrypted machinesListOnly />,
+};
+
+/** The same before any machine runs agents. */
+export const MachinesAgentsOffEmpty: Story = {
+  beforeEach: agentsOffHere,
+  render: () => <SettingsModalStory tab="machines" solo encrypted noMachines machinesListOnly />,
+};
+
 export const PromptsTab: Story = {
   render: () => <SettingsModalStory tab="prompt-shortcuts" />,
 };
@@ -879,6 +954,11 @@ export const WorkspaceGeneralTab: Story = {
 /** An encrypted workspace adds Encryption to the Workspace group. */
 export const EncryptedWorkspaceGeneralTab: Story = {
   render: () => <SettingsModalStory tab="workspace" encrypted />,
+};
+
+/** Someone asked to join: Members carries the same dot as the gear. */
+export const SomeoneWaitsToJoin: Story = {
+  render: () => <SettingsModalStory tab="workspace" encrypted someoneWaits />,
 };
 
 /** Workspace › Members: the member list, invitations and the invite action. */

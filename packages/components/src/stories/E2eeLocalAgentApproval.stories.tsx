@@ -2,11 +2,9 @@ import type { Meta, StoryObj } from '@storybook/react';
 import { userEvent, within } from 'storybook/test';
 import type { E2eeWorkspaceRuntime } from '@lody/platform';
 import { E2eeLocalAgentApproval } from '@/components/e2ee-local-agent-approval';
+import { E2eeSetupList } from '@/components/e2ee/e2ee-setup-list';
 
-const native = (
-  protection: 'file' | 'os-keystore',
-  ready = true
-): Pick<E2eeWorkspaceRuntime, 'prepareLocalAgent' | 'admitLocalAgent' | 'status'> => ({
+const native: Pick<E2eeWorkspaceRuntime, 'prepareLocalAgent' | 'admitLocalAgent' | 'status'> = {
   status: async () => ({
     workspaceId: 'synthetic-workspace',
     genesisHash: '00'.repeat(32),
@@ -23,40 +21,41 @@ const native = (
   }),
   prepareLocalAgent: async () => ({
     pairingSessionId: 'synthetic-local-pairing',
-    protection,
+    protection: 'os-keystore',
     admitted: false,
   }),
-  admitLocalAgent: async () => ({ admitted: true, ready }),
-});
+  admitLocalAgent: async () => ({ admitted: true, ready: true }),
+};
 const meta = {
   title: 'Components/E2eeLocalAgentApproval',
   component: E2eeLocalAgentApproval,
   args: {
     workspaceId: 'synthetic-workspace',
+    workspaceName: 'Acme',
     enabled: true,
     localAgentRunning: false,
-    runtime: native('file'),
+    runtime: native,
+    children: (row) => row && <E2eeSetupList testId="story">{row}</E2eeSetupList>,
   },
-  parameters: { layout: 'centered' },
+  parameters: { layout: 'padded' },
 } satisfies Meta<typeof E2eeLocalAgentApproval>;
 export default meta;
 type Story = StoryObj<typeof meta>;
-export const Enable: Story = {};
-export const FileProtectionConfirmation: Story = {
-  play: async ({ canvasElement }) => {
-    await userEvent.click(await within(canvasElement).findByRole('button'));
-  },
-};
 export const OsProtectionConfirmation: Story = {
-  args: { runtime: native('os-keystore') },
-  play: FileProtectionConfirmation.play,
-};
-export const ApprovedWaitingForKey: Story = {
-  args: { runtime: native('file', false) },
   play: async ({ canvasElement }) => {
     await userEvent.click(await within(canvasElement).findByRole('button'));
-    const dialog = await within(document.body).findByRole('alertdialog');
-    const buttons = within(dialog).getAllByRole('button');
-    await userEvent.click(buttons[buttons.length - 1]!);
   },
+};
+/** The keys of the agents here are damaged: the way out sits in the same line. */
+export const LostIdentity: Story = {
+  args: {
+    runtime: {
+      ...native,
+      prepareLocalAgent: async () => {
+        throw new Error('e2ee_machine_corrupt');
+      },
+      resetLocalAgent: async () => {},
+    },
+  },
+  play: OsProtectionConfirmation.play,
 };

@@ -9,6 +9,7 @@ import { fn, userEvent, within } from 'storybook/test';
 import { developerModeEnabledAtom, e2eeRecoveryVaultEnabledAtom } from '@/atoms/settings';
 import { MobileSettingsLayout } from '@/components/mobile/mobile-settings-layout';
 import { E2eeConsoleSection } from '@/components/pages/e2ee-console-section';
+import { E2eeDeviceRequestsContext } from '@/components/pages/e2ee-device-requests';
 import { E2eeAddDeviceCard } from '@/components/pages/e2ee-instant-qr';
 import { E2eeRemoteMachineDisclosure } from '@/components/pages/e2ee-remote-machine-pairing';
 import { E2eeWorkspaceControlPage } from '@/components/pages/e2ee-workspace-control-page';
@@ -60,6 +61,7 @@ const security = {
     { key: 'a1', kind: 'personal' as const, machineId: null, self: true, mayRevoke: true },
     { key: 'b2', kind: 'personal' as const, machineId: null, self: false, mayRevoke: true },
     { key: 'c3', kind: 'machine' as const, machineId: 'build', self: false, mayRevoke: true },
+    { key: 'd4', kind: 'recovery' as const, machineId: null, self: false, mayRevoke: true },
   ].map((device) => ({
     ...device,
     deviceId: device.key.repeat(32),
@@ -138,6 +140,8 @@ interface HarnessProps {
   phone?: boolean;
   /** Null when the backup status cannot be read. */
   plan: object | null;
+  /** No device of this person has set recovery up in this workspace. */
+  noRecoveryDevice?: boolean;
   rotationRequired?: boolean;
   passkey?: boolean;
   replaceable?: boolean;
@@ -184,7 +188,11 @@ function Harness(props: HarnessProps) {
   const store = createStore();
   store.set(developerModeEnabledAtom, true);
   store.set(e2eeRecoveryVaultEnabledAtom, true);
-  const state = { ...security, rotationRequired: props.rotationRequired ?? false };
+  const state = {
+    ...security,
+    devices: security.devices.filter(({ kind }) => !props.noRecoveryDevice || kind !== 'recovery'),
+    rotationRequired: props.rotationRequired ?? false,
+  };
   const management = { actorRole: 'owner' as const, remove: fn(), setRole: fn(), rotate: never };
   const ledger = (
     <E2eeWorkspaceControlPage
@@ -192,7 +200,7 @@ function Harness(props: HarnessProps) {
       genesisHash={genesisHash}
       workspaceName="Cipher Lab"
       presentation={props.page === 'blocked' ? 'page' : props.page}
-      history={props.page === 'blocked' ? null : history(props.page === 'members' ? 6 : 15)}
+      history={props.page === 'blocked' ? null : history(props.page === 'members' ? 9 : 15)}
       loading={false}
       failure={
         props.page === 'blocked' ? { kind: 'approval-required', code: 'approval-required' } : null
@@ -222,21 +230,18 @@ function Harness(props: HarnessProps) {
         />
       </E2eeConsoleSection>
       <E2eeConsoleSection tab="devices">
-        <E2eeAddDeviceCard
-          runtime={{
-            accountPairingCode: never,
-            inspectAccountPairing: never,
-            approveAccountPairing: never,
-            declineAccountPairing: never,
-          }}
-        />
+        <E2eeDeviceRequestsContext
+          value={{ count: 0, review: fn(), addPhone: fn(), addComputer: fn() }}
+        >
+          <E2eeAddDeviceCard />
+        </E2eeDeviceRequestsContext>
       </E2eeConsoleSection>
       <E2eeConsoleSection tab="recovery">
         <RecoverySectionPlacementContext
           value={
             props.page === 'blocked'
               ? { restoreOnly: true }
-              : { workspaceId, onOpenOtherWorkspace: fn() }
+              : { workspaceId, ledgerDevices: state.devices, onOpenOtherWorkspace: fn() }
           }
         >
           <RecoveryVaultSection />
@@ -291,7 +296,10 @@ export default meta;
 type Story = StoryObj<typeof meta>;
 
 export const BackedUp: Story = {};
-export const NotBackedUp: Story = { args: { plan: vault('notSet') } };
+/** This device has no record of the backup, but its recovery device is in the ledger. */
+export const BackedUpOnAnotherDevice: Story = { args: { plan: vault('notSet') } };
+const notBackedUp = { plan: vault('notSet'), noRecoveryDevice: true };
+export const NotBackedUp: Story = { args: notBackedUp };
 /** Another device saved it, but this one has not verified it: never shown as backed up. */
 export const NotConfirmedOnThisDevice: Story = { args: { plan: vault('saved') } };
 export const NoBackupYet: Story = {
@@ -307,12 +315,12 @@ export const NoBackupYet: Story = {
 };
 export const KeyReplacementNeeded: Story = { args: { rotationRequired: true } };
 export const OtherWorkspacesOpen: Story = {
-  args: { plan: vault('notSet') },
+  args: notBackedUp,
   play: async ({ canvasElement }) => {
     await userEvent.click(await within(canvasElement).findByTestId('e2ee-recovery-others'));
   },
 };
-export const Phone: Story = { args: { phone: true, plan: vault('notSet') } };
+export const Phone: Story = { args: { phone: true, ...notBackedUp } };
 export const Members: Story = { args: { page: 'members' } };
 export const MembersPhone: Story = { args: { page: 'members', phone: true } };
 /** The full-screen page, for a device that cannot open the workspace. */
