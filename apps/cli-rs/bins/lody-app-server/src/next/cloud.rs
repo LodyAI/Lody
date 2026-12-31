@@ -12,8 +12,9 @@ mod tests;
 
 use super::{Connection, DEADLINE, parse, wire};
 use async_trait::async_trait;
-use lody_app_protocol::next::Error;
+use lody_app_protocol::next::{Error, Position, Query, WorkspaceId as NextWorkspaceId};
 use lody_client::desktop_workspace::DesktopWindow;
+use lody_mobile_projection::next_cursors::{Anchor, Cursors, PageCursor};
 use lody_ports::{ClockPort, PortResult, UserId, WorkspaceId, WorkspaceSecurityMode};
 use parking_lot::Mutex;
 use serde::Deserialize;
@@ -201,17 +202,89 @@ enum Check {
     Finished(u64, Result<Admission, Error>),
 }
 
-struct PageCursor {
-    flight: Weak<Flight>,
-    token: String,
-    offset: usize,
-    revision: u64,
+#[derive(Default)]
+pub(super) struct IdSeq(Mutex<u32>);
+
+impl IdSeq {
+    pub(super) fn next(&self) -> Result<u32, Error> {
+        let mut cur = self.0.lock();
+        let next = cur.checked_add(1).ok_or(Error::Busy)?;
+        *cur = next;
+        Ok(next)
+    }
 }
 
 #[derive(Default)]
-struct PageEdges {
-    previous: Option<PageCursor>,
-    next: Option<PageCursor>,
+pub(super) struct OffsetEdges {
+    cursors: Cursors,
+}
+
+impl OffsetEdges {
+    pub(super) fn clear(&mut self) {
+        self.cursors.clear();
+    }
+
+    pub(super) fn resolve(
+        &self,
+        query: &Query,
+        expected_revision: Option<u64>,
+        after: Option<String>,
+        before: Option<String>,
+        limit: usize,
+    ) -> Result<(Option<u64>, usize, usize, bool), Error> {
+        let (at, older) = match (after, before) {
+            (Some(_), Some(_)) => return Err(Error::InvalidRequest),
+            (Some(token), None) => (Position::After(token), false),
+            (None, Some(token)) => (Position::Before(token), true),
+            (None, None) => return Ok((None, 0, limit, false)),
+        };
+        let Some((rev, Anchor::List(raw))) = self.cursors.seek(query, &at)? else {
+            return Err(Error::Stale);
+        };
+        if expected_revision.is_some_and(|e| e != rev) {
+            return Err(Error::Stale);
+        }
+        let offset = raw.parse::<usize>().map_err(|_| Error::Stale)?;
+        if !older {
+            return Ok((Some(rev), offset, limit, false));
+        }
+        let start = offset.saturating_sub(limit);
+        let count = offset.saturating_sub(start);
+        if count == 0 {
+            return Err(Error::Stale);
+        }
+        Ok((Some(rev), start, count, true))
+    }
+
+    pub(super) fn issue(
+        &mut self,
+        query: Arc<Query>,
+        revision: u64,
+        prev_offset: Option<usize>,
+        next_offset: Option<usize>,
+    ) -> (Option<String>, Option<String>) {
+        self.cursors.clear();
+        let mut push = |older, offset: Option<usize>| {
+            offset.map(|n| {
+                let token = Uuid::new_v4().to_string();
+                self.cursors.remember(PageCursor {
+                    token: token.clone(),
+                    query: Arc::clone(&query),
+                    revision,
+                    older,
+                    anchor: Anchor::List(n.to_string()),
+                });
+                token
+            })
+        };
+        (push(true, prev_offset), push(false, next_offset))
+    }
+}
+
+#[derive(Default)]
+struct DirectoryEdges {
+    flight: Weak<Flight>,
+    edges: OffsetEdges,
 }
 
 /// One connection cannot follow an old cursor into another account or another
@@ -220,19 +293,32 @@ struct PageEdges {
 pub(crate) struct Window {
     login: OnceLock<Weak<Login>>,
     origin: Arc<()>,
-    page: Mutex<PageEdges>,
+    page: Mutex<DirectoryEdges>,
     authority: OnceLock<watch::Receiver<u64>>,
     desktop: OnceLock<Weak<DesktopWindow>>,
     selection: open::Selection,
 }
 
 impl Window {
+    fn ensure_flight(&self, login: &Arc<Login>, flight: &Arc<Flight>) -> Result<(), Error> {
+        let bound = self
+            .login
+            .get()
+            .is_some_and(|w| w.ptr_eq(&Arc::downgrade(login)));
+        let active = login
+            .current
+            .lock()
+            .as_ref()
+            .is_some_and(|f| Arc::ptr_eq(f, flight));
+        (bound && active).then_some(()).ok_or(Error::Stale)
+    }
+
     pub(super) fn clear(&self) {
         if let Some(login) = self.login.get().and_then(Weak::upgrade) {
             login.pairing.clear(Some(&self.origin));
         }
         self.selection.clear();
-        *self.page.lock() = PageEdges::default();
+        *self.page.lock() = DirectoryEdges::default();
     }
 }
 
@@ -408,16 +494,6 @@ impl Directory {
         Ok(flight)
     }
 
-    fn start_check(
-        self: &Arc<Self>,
-        flight: &Arc<Flight>,
-        login: Arc<Login>,
-        session: Session,
-        ws: WorkspaceId,
-    ) -> Result<&'static str, Error> {
-        self.start_verification(flight, login, session, ws, None)
-    }
-
     fn start_verification(
         self: &Arc<Self>,
         flight: &Arc<Flight>,
@@ -567,6 +643,7 @@ impl Directory {
                 };
                 generation = Some(Arc::clone(&flight));
                 window.read(
+                    &self.server,
                     &flight,
                     self.now(),
                     after,
@@ -665,8 +742,10 @@ impl Directory {
 }
 
 impl Window {
+    #[allow(clippy::too_many_arguments)]
     fn read(
         &self,
+        server: &lody_core::ServerId,
         flight: &Arc<Flight>,
         now: u64,
         after: Option<String>,
@@ -678,44 +757,27 @@ impl Window {
         if !fresh(now, catalog.verified_at) {
             return Err(Error::Stale);
         }
+        let query = Arc::new(Query::WorkspaceCatalog {
+            workspace_id: NextWorkspaceId(format!("cloud-directory:{}", server.as_str())),
+        });
         let mut page = self.page.lock();
-        let (start, end) = match (after, before) {
-            (Some(_), Some(_)) => return Err(Error::InvalidRequest),
-            (Some(cursor), None) => {
-                let edge = page
-                    .next
-                    .as_ref()
-                    .filter(|p| {
-                        p.token == cursor
-                            && p.flight.ptr_eq(&Arc::downgrade(flight))
-                            && p.revision == catalog.verified_at
-                    })
-                    .ok_or(Error::Stale)?;
-                let start = edge.offset;
-                if start > catalog.rows.len() {
-                    return Err(Error::Stale);
-                }
-                (start, (start + limit).min(catalog.rows.len()))
+        let continuing = after.is_some() || before.is_some();
+        if continuing && !page.flight.ptr_eq(&Arc::downgrade(flight)) {
+            return Err(Error::Stale);
+        }
+        let (_, start, count, is_before) =
+            page.edges
+                .resolve(&query, Some(catalog.verified_at), after, before, limit)?;
+        let end = if is_before {
+            start.checked_add(count).ok_or(Error::Stale)?
+        } else {
+            if start > catalog.rows.len() {
+                return Err(Error::Stale);
             }
-            (None, Some(cursor)) => {
-                let edge = page
-                    .previous
-                    .as_ref()
-                    .filter(|p| {
-                        p.token == cursor
-                            && p.flight.ptr_eq(&Arc::downgrade(flight))
-                            && p.revision == catalog.verified_at
-                    })
-                    .ok_or(Error::Stale)?;
-                let end = edge.offset;
-                if end == 0 || end > catalog.rows.len() {
-                    return Err(Error::Stale);
-                }
-                (end.saturating_sub(limit), end)
-            }
-            (None, None) => (0, limit.min(catalog.rows.len())),
+            start.saturating_add(count).min(catalog.rows.len())
         };
-        let items: Vec<_> = catalog.rows[start..end]
+        let slice = catalog.rows.get(start..end).ok_or(Error::Stale)?;
+        let items: Vec<_> = slice
             .iter()
             .map(|row| {
                 let encrypted = row.encrypted
@@ -730,25 +792,23 @@ impl Window {
                 })
             })
             .collect();
-        let previous = (start > 0).then(|| PageCursor {
-            flight: Arc::downgrade(flight),
-            token: Uuid::new_v4().to_string(),
-            offset: start,
-            revision: catalog.verified_at,
-        });
-        let next = (end < catalog.rows.len()).then(|| PageCursor {
-            flight: Arc::downgrade(flight),
-            token: Uuid::new_v4().to_string(),
-            offset: end,
-            revision: catalog.verified_at,
-        });
+        let mut next_edges = OffsetEdges::default();
+        let (previous, next) = next_edges.issue(
+            query,
+            catalog.verified_at,
+            (start > 0).then_some(start),
+            (end < catalog.rows.len()).then_some(end),
+        );
         let value = wire(json!({
             "items": items,
-            "previousCursor": previous.as_ref().map(|p| &p.token),
-            "nextCursor": next.as_ref().map(|p| &p.token),
+            "previousCursor": previous,
+            "nextCursor": next,
             "verifiedAt": catalog.verified_at
         }))?;
-        *page = PageEdges { previous, next };
+        *page = DirectoryEdges {
+            flight: Arc::downgrade(flight),
+            edges: next_edges,
+        };
         Ok(value)
     }
 }

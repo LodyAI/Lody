@@ -6,9 +6,16 @@ pub(super) mod create;
 pub(super) mod history;
 #[path = "cloud_pairing.rs"]
 pub(super) mod pairing;
-use super::{Admission, Check, Directory, Error, Flight, Login, Session, Window, fresh, wire};
+use super::{
+    Admission, Check, Directory, Error, Flight, IdSeq, Login, OffsetEdges, Session, Window, fresh,
+    wire,
+};
 use crate::next::port;
 use async_trait::async_trait;
+use lody_app_protocol::next::{
+    Query, ScopeId, SessionFilter, SessionGroup, SessionSort, WatchId,
+    WorkspaceId as NextWorkspaceId,
+};
 use lody_client::desktop_workspace::{DesktopWindow, NextCloudPage, NextCloudReader};
 use lody_core::ServerId;
 use lody_ports::{UserId, WorkspaceId, WorkspaceSecurityMode};
@@ -233,31 +240,48 @@ fn reader_error(error: lody_ports::PortError) -> Error {
     }
 }
 
-struct Cursor {
-    token: String,
-    offset: usize,
-    revision: u64,
-    visibility: [u8; 32],
-}
-
 #[derive(Default)]
-struct CursorEdges {
-    previous: Option<Cursor>,
-    next: Option<Cursor>,
+struct SessionEdges {
+    edges: OffsetEdges,
     observed: Option<(u64, [u8; 32])>,
 }
 
-struct Scope {
+fn sessions_query(workspace_id: &WorkspaceId) -> Arc<Query> {
+    Arc::new(Query::Sessions {
+        workspace_id: NextWorkspaceId(workspace_id.0.clone()),
+        filter: SessionFilter::default(),
+        sort: SessionSort::Updated,
+        group: SessionGroup::None,
+    })
+}
+
+pub(super) struct Scope {
+    pub(super) scope_id: ScopeId,
     id: String,
     workspace: WorkspaceId,
     flight: Weak<Flight>,
     reader: Arc<dyn Reader>,
     encrypted: bool,
     waiting: tokio::sync::Mutex<()>,
-    cursor: Mutex<CursorEdges>,
-    history: history::Slot,
+    cursor: Mutex<SessionEdges>,
+    pub(super) history: history::Slot,
     creation: create::Draft,
     cancel: CancellationToken,
+}
+
+impl Scope {
+    pub(super) fn resolve_scope(&self, raw_scope_id: &str) -> Result<ScopeId, Error> {
+        (self.id == raw_scope_id)
+            .then_some(self.scope_id)
+            .ok_or(Error::Stale)
+    }
+
+    pub(super) fn matches(&self, workspace_id: &str, raw_scope_id: &str) -> Result<ScopeId, Error> {
+        if self.workspace.0 != workspace_id {
+            return Err(Error::Stale);
+        }
+        self.resolve_scope(raw_scope_id)
+    }
 }
 
 impl Drop for Scope {
@@ -270,9 +294,22 @@ impl Drop for Scope {
 pub(super) struct Selection {
     active: Arc<Mutex<Option<Arc<Scope>>>>,
     reading: tokio::sync::Mutex<()>,
+    // Monotonic connection-local IDs; never reset by `clear()` so retired
+    // scopes and observations cannot alias freshly opened ones.
+    next_scope: IdSeq,
+    next_watch: IdSeq,
 }
 
 impl Selection {
+    #[cfg(test)]
+    pub(super) fn active_scope(&self) -> Option<Arc<Scope>> {
+        self.active.lock().clone()
+    }
+
+    pub(super) fn next_watch_id(&self) -> Result<WatchId, Error> {
+        self.next_watch.next().map(WatchId)
+    }
+
     pub(super) fn clear(&self) {
         if let Some(old) = self.active.lock().take() {
             old.cancel.cancel();
@@ -287,9 +324,12 @@ impl Selection {
         })
     }
 
-    fn close(&self, id: &str) -> Result<Value, Error> {
+    fn close(&self, raw_id: &str) -> Result<Value, Error> {
         let mut active = self.active.lock();
-        if active.as_ref().is_some_and(|s| s.id != id) {
+        if active
+            .as_ref()
+            .is_some_and(|s| s.resolve_scope(raw_id).is_err())
+        {
             return Err(Error::Stale);
         }
         if let Some(scope) = active.take() {
@@ -364,25 +404,15 @@ impl Directory {
             .lock()
             .clone()
             .ok_or(Error::Closed)?;
-        if scope.encrypted != encrypted || scope.workspace.0 != workspace || scope.id != scope_id {
+        if scope.encrypted != encrypted {
             return Err(Error::Stale);
         }
+        scope.matches(workspace, scope_id)?;
         let _wait = scope.waiting.try_lock().map_err(|_| Error::Busy)?;
         let cancel_on_loss = encrypted.then(|| scope.cancel.clone().drop_guard());
         let flight = scope.flight.upgrade().ok_or(Error::Stale)?;
         let (login, _) = self.authenticate().await?;
-        if !window
-            .login
-            .get()
-            .is_some_and(|bound| bound.ptr_eq(&Arc::downgrade(&login)))
-            || !login
-                .current
-                .lock()
-                .as_ref()
-                .is_some_and(|f| Arc::ptr_eq(&flight, f))
-        {
-            return Err(Error::Stale);
-        }
+        window.ensure_flight(&login, &flight)?;
         let Some(cancel_on_loss) = cancel_on_loss else {
             // A page can replace this proof while the wait drains. Never
             // advance its pagination cursors or invalidate the newer page.
@@ -402,8 +432,7 @@ impl Directory {
                 // This wait may finish after a history took over, with its
                 // result intentionally ignored. Keep the last displayed
                 // binding for the next wait until a fresh page replaces it.
-                edges.previous = None;
-                edges.next = None;
+                edges.edges.clear();
             } else {
                 edges.observed = Some((revision, observed.1));
             }
@@ -436,7 +465,7 @@ impl Directory {
         session: Session,
         workspace: &WorkspaceId,
     ) -> Result<(), Error> {
-        self.start_check(flight, login.clone(), session, workspace.clone())?;
+        self.start_verification(flight, login.clone(), session, workspace.clone(), None)?;
         match flight.check(&workspace.0, true).await? {
             Some(Check::Finished(_, Ok(Admission::Owner))) => self.confirm(login).await,
             Some(Check::Finished(_, Err(err))) => Err(err),
@@ -507,7 +536,7 @@ impl Directory {
         if let Some(id) = requested.as_deref() {
             if !previous
                 .as_ref()
-                .is_some_and(|s| s.id == id && s.workspace.0 == workspace)
+                .is_some_and(|s| s.matches(&workspace, id).is_ok())
             {
                 return Err(Error::Stale);
             }
@@ -632,8 +661,10 @@ impl Directory {
                     (false, None) => CancellationToken::new(),
                     _ => return Err(Error::Unauthorized),
                 };
+                let scope_id = ScopeId(selected.next_scope.next()?);
                 Arc::new(Scope {
                     id: Uuid::new_v4().to_string(),
+                    scope_id,
                     workspace: row.id.clone(),
                     flight: Arc::downgrade(&flight),
                     reader,
@@ -646,43 +677,16 @@ impl Directory {
                 })
             }
         };
-        let (expected, offset, fetch_limit) = match (after, before) {
-            (Some(_), Some(_)) => return Err(Error::InvalidRequest),
-            (Some(token), None) => {
-                let edges = scope.cursor.lock();
-                let cursor = edges
-                    .next
-                    .as_ref()
-                    .filter(|c| c.token == token)
-                    .ok_or(Error::Stale)?;
-                (
-                    Some((cursor.offset, cursor.revision, cursor.visibility)),
-                    cursor.offset,
-                    limit,
-                )
-            }
-            (None, Some(token)) => {
-                let edges = scope.cursor.lock();
-                let cursor = edges
-                    .previous
-                    .as_ref()
-                    .filter(|c| c.token == token)
-                    .ok_or(Error::Stale)?;
-                if cursor.offset == 0 {
-                    return Err(Error::Stale);
-                }
-                let start = cursor.offset.saturating_sub(limit);
-                let fetch_limit = cursor.offset.saturating_sub(start);
-                if fetch_limit == 0 {
-                    return Err(Error::Stale);
-                }
-                (
-                    Some((cursor.offset, cursor.revision, cursor.visibility)),
-                    start,
-                    fetch_limit,
-                )
-            }
-            (None, None) => (None, 0, limit),
+        let query = sessions_query(&scope.workspace);
+        let (expected, offset, fetch_limit) = {
+            let edges = scope.cursor.lock();
+            let (rev, offset, fetch_limit, _) =
+                edges.edges.resolve(&query, None, after, before, limit)?;
+            let expected = match rev {
+                Some(rev) => Some((rev, edges.observed.ok_or(Error::Stale)?.1)),
+                None => None,
+            };
+            (expected, offset, fetch_limit)
         };
         let result = tokio::select! {
             biased;
@@ -693,7 +697,7 @@ impl Directory {
         let page = match result {
             Ok(page) => page,
             Err(error) => {
-                *scope.cursor.lock() = CursorEdges::default();
+                *scope.cursor.lock() = SessionEdges::default();
                 if encrypted || error != Error::Stale {
                     selected.clear();
                 }
@@ -707,24 +711,19 @@ impl Directory {
             selected.clear();
             return Err(Error::Stale);
         }
-        if expected.is_some_and(|(_, revision, visible)| {
+        if expected.is_some_and(|(revision, visible)| {
             page.revision != revision || page.visibility != visible
         }) {
-            *scope.cursor.lock() = CursorEdges::default();
+            *scope.cursor.lock() = SessionEdges::default();
             return Err(Error::Stale);
         }
-        let previous = (offset > 0).then(|| Cursor {
-            token: Uuid::new_v4().to_string(),
-            offset,
-            revision: page.revision,
-            visibility: page.visibility,
-        });
-        let next = page.next.map(|next_offset| Cursor {
-            token: Uuid::new_v4().to_string(),
-            offset: next_offset,
-            revision: page.revision,
-            visibility: page.visibility,
-        });
+        let mut next_edges = OffsetEdges::default();
+        let (previous, next) = next_edges.issue(
+            query,
+            page.revision,
+            (offset > 0).then_some(offset),
+            page.next,
+        );
         let items: Vec<_> = page
             .titles
             .iter()
@@ -735,8 +734,8 @@ impl Directory {
             "scopeId": scope.id,
             "readOnly": true,
             "items": items,
-            "previousCursor": previous.as_ref().map(|cursor| &cursor.token),
-            "nextCursor": next.as_ref().map(|cursor| &cursor.token)
+            "previousCursor": previous,
+            "nextCursor": next
         });
         if encrypted {
             let fields = reply.as_object_mut().ok_or(Error::InvalidRequest)?;
@@ -744,9 +743,8 @@ impl Directory {
             fields.insert("historyAvailable".to_owned(), json!(true));
         }
         let reply = wire(reply)?;
-        *scope.cursor.lock() = CursorEdges {
-            previous,
-            next,
+        *scope.cursor.lock() = SessionEdges {
+            edges: next_edges,
             observed: Some((page.revision, page.visibility)),
         };
         scope.history.remember(page.visibility, page.titles);

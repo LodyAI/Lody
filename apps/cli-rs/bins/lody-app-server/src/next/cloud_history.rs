@@ -6,7 +6,7 @@ pub(in crate::next::cloud) mod send;
 use super::{Admission, Check, Directory, Error, Flight, Login, Scope, Window, reader_error, wire};
 use crate::next::source::cloud_projection::HistoryProjection;
 use async_trait::async_trait;
-use lody_app_protocol::next::{Position, SessionId, Window as Limits, check_size};
+use lody_app_protocol::next::{Position, SessionId, WatchId, Window as Limits, check_size};
 use lody_client::desktop_workspace::{NextCloudHistory, NextRoostPage};
 use parking_lot::Mutex;
 use serde::Deserialize;
@@ -159,6 +159,7 @@ impl Stream for NextCloudHistory {
 }
 
 struct Observation {
+    watch_id: WatchId,
     id: String,
     session: String,
     machine: String,
@@ -212,7 +213,7 @@ impl State {
 }
 
 #[derive(Default)]
-pub(super) struct Slot {
+pub(in crate::next::cloud) struct Slot {
     state: Mutex<State>,
     reading: tokio::sync::Mutex<()>,
 }
@@ -276,9 +277,28 @@ impl Slot {
         }
     }
 
-    fn close(&self, id: &str) -> Result<Value, Error> {
+    pub(in crate::next::cloud) fn resolve_watch(&self, raw_id: &str) -> Result<WatchId, Error> {
+        let state = self.state.lock();
+        state
+            .current
+            .as_ref()
+            .filter(|o| o.id == raw_id)
+            .map(|o| o.watch_id)
+            .ok_or(Error::Stale)
+    }
+
+    fn close_wire(&self, raw_id: &str) -> Result<Value, Error> {
         let mut state = self.state.lock();
-        if state.current.as_ref().is_some_and(|o| o.id != id) {
+        if state.current.as_ref().is_some_and(|o| o.id != raw_id) {
+            return Err(Error::Stale);
+        }
+        state.retire();
+        wire(json!({"closed":true}))
+    }
+
+    fn close(&self, id: WatchId) -> Result<Value, Error> {
+        let mut state = self.state.lock();
+        if state.current.as_ref().is_some_and(|o| o.watch_id != id) {
             return Err(Error::Stale);
         }
         state.retire();
@@ -300,12 +320,12 @@ impl Slot {
 /// on that path, even when the caller never gets a reply to close it.
 struct ReleaseOnFailure<'a> {
     slot: &'a Slot,
-    id: Option<String>,
+    id: Option<WatchId>,
 }
 
 impl Drop for ReleaseOnFailure<'_> {
     fn drop(&mut self) {
-        if let Some(id) = &self.id {
+        if let Some(id) = self.id {
             let _closed = self.slot.close(id);
         }
     }
@@ -350,7 +370,7 @@ impl Directory {
         let _waiting = current.waiting.try_lock().map_err(|_| Error::Busy)?;
         let mut release = ReleaseOnFailure {
             slot: &scope.history,
-            id: Some(current.id.clone()),
+            id: Some(current.watch_id),
         };
         let flight = scope.flight.upgrade().ok_or(Error::Stale)?;
         let heartbeat = async {
@@ -459,18 +479,7 @@ impl Directory {
         flight: &Arc<Flight>,
     ) -> Result<Arc<Login>, Error> {
         let (login, session) = self.authenticate().await?;
-        if !window
-            .login
-            .get()
-            .is_some_and(|bound| bound.ptr_eq(&Arc::downgrade(&login)))
-            || !login
-                .current
-                .lock()
-                .as_ref()
-                .is_some_and(|active| Arc::ptr_eq(active, flight))
-        {
-            return Err(Error::Stale);
-        }
+        window.ensure_flight(&login, flight)?;
         if !scope.encrypted {
             self.check_owner(&login, flight, session, &scope.workspace)
                 .await?;
@@ -505,17 +514,11 @@ impl Directory {
                 input_id,
                 text,
             } => {
-                let target = send::Target {
-                    workspace_id,
-                    scope_id,
-                    session_id,
-                    history_id,
-                };
                 return self
                     .input(
                         window,
                         &scope,
-                        target,
+                        send::Target::new(workspace_id, scope_id, session_id, history_id),
                         send::Action::Submit {
                             target: target_id,
                             id: input_id,
@@ -532,17 +535,11 @@ impl Directory {
                 target_id,
                 input_id,
             } => {
-                let target = send::Target {
-                    workspace_id,
-                    scope_id,
-                    session_id,
-                    history_id,
-                };
                 return self
                     .input(
                         window,
                         &scope,
-                        target,
+                        send::Target::new(workspace_id, scope_id, session_id, history_id),
                         send::Action::Receipt {
                             target: target_id,
                             id: input_id,
@@ -558,17 +555,11 @@ impl Directory {
                 target_id,
                 expected_turn_id,
             } => {
-                let target = send::Target {
-                    workspace_id,
-                    scope_id,
-                    session_id,
-                    history_id,
-                };
                 return self
                     .input(
                         window,
                         &scope,
-                        target,
+                        send::Target::new(workspace_id, scope_id, session_id, history_id),
                         send::Action::Stop {
                             target: target_id,
                             expected: expected_turn_id,
@@ -580,10 +571,8 @@ impl Directory {
                 scope_id,
                 history_id,
             } => {
-                if scope.id != scope_id {
-                    return Err(Error::Stale);
-                }
-                return scope.history.close(&history_id);
+                scope.resolve_scope(&scope_id)?;
+                return scope.history.close_wire(&history_id);
             }
             Request::HistoryWait {
                 workspace_id,
@@ -591,11 +580,10 @@ impl Directory {
                 session_id,
                 history_id,
             } => {
-                if scope.workspace.0 != workspace_id || scope.id != scope_id {
-                    return Err(Error::Stale);
-                }
+                scope.matches(&workspace_id, &scope_id)?;
+                let watch_id = scope.history.resolve_watch(&history_id)?;
                 let current = scope.history.existing(&session_id)?;
-                if current.id != history_id {
+                if current.watch_id != watch_id {
                     return Err(Error::Stale);
                 }
                 return self.wait_history(window, &scope, &current).await;
@@ -616,9 +604,7 @@ impl Directory {
                 bytes.unwrap_or(32768),
             ),
         };
-        if scope.workspace.0 != workspace || scope.id != scope_id {
-            return Err(Error::Stale);
-        }
+        scope.matches(&workspace, &scope_id)?;
         if !(1..=40).contains(&rows)
             || !(1024..=49152).contains(&bytes)
             || !matches!(
@@ -649,7 +635,7 @@ impl Directory {
         };
         let mut release = ReleaseOnFailure {
             slot: &scope.history,
-            id: previous.as_ref().map(|current| current.id.clone()),
+            id: previous.as_ref().map(|current| current.watch_id),
         };
         let flight = scope.flight.upgrade().ok_or(Error::Stale)?;
         let login = self.history_owner(window, &scope, &flight).await?;
@@ -663,12 +649,16 @@ impl Directory {
                 () = flight.invalidated() => return Err(Error::Stale),
                 read = scope.reader.history(&session_id, &machine, stop.clone()) => read?,
             };
+            let watch_id = window.selection.next_watch_id()?;
             let projection = HistoryProjection::new(
+                scope.scope_id,
+                watch_id,
                 scope.workspace.clone(),
                 SessionId(session_id.clone()),
                 stop.clone(),
             );
             Arc::new(Observation {
+                watch_id,
                 id: Uuid::new_v4().to_string(),
                 session: session_id,
                 machine,
@@ -780,9 +770,10 @@ mod tests {
     async fn page_step_default_never_keeps_observation_and_release_preserves_only_when_disarmed() {
         use super::{
             HistoryProjection, NextRoostPage, Observation, ReleaseOnFailure, SessionId, Stream,
+            WatchId,
         };
         use async_trait::async_trait;
-        use lody_app_protocol::next::WorkspaceId;
+        use lody_app_protocol::next::{ScopeId, WorkspaceId};
         use std::sync::Arc;
         use tokio_util::sync::CancellationToken;
 
@@ -819,10 +810,13 @@ mod tests {
         slot.remember([1u8; 32], vec![("s-1".into(), "S1".into(), "m-1".into())]);
         let stop = CancellationToken::new();
         let obs = Arc::new(Observation {
-            id: "obs-1".into(),
+            watch_id: WatchId(1),
+            id: "1".into(),
             session: "s-1".into(),
             machine: "m-1".into(),
             projection: HistoryProjection::new(
+                ScopeId(1),
+                WatchId(1),
                 WorkspaceId("ws-1".into()),
                 SessionId("s-1".into()),
                 stop.clone(),
@@ -838,7 +832,7 @@ mod tests {
         {
             let mut release = ReleaseOnFailure {
                 slot: &slot,
-                id: Some(obs.id.clone()),
+                id: Some(obs.watch_id),
             };
             release.id = None;
         }
@@ -849,7 +843,7 @@ mod tests {
         {
             let _release = ReleaseOnFailure {
                 slot: &slot,
-                id: Some(obs.id.clone()),
+                id: Some(obs.watch_id),
             };
         }
         assert_eq!(slot.existing("s-1").err(), Some(Error::Stale));

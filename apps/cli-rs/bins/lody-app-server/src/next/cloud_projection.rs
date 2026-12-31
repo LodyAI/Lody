@@ -5,17 +5,17 @@ use super::{Anchor, Cursors, Frame, Row, Source, history, history_boundary};
 use crate::next::CAPS;
 use lody_app_protocol::next::{
     Capabilities, Error, Page, PageRequest, Position, Projection, Query, RowDetail, ScopeId,
-    SessionId, Window, WorkspaceId,
+    SessionId, WatchId, Window, WorkspaceId,
 };
 use lody_app_service::{Access, Authority};
 use lody_client::desktop_workspace::NextRoostPage;
 use parking_lot::Mutex;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 
 pub(crate) struct HistoryProjection {
     scope: ScopeId,
+    watch_id: WatchId,
     query: Query,
     cursors: Arc<Mutex<Cursors>>,
     stop: CancellationToken,
@@ -45,12 +45,15 @@ impl Authority for HistoryProjection {
 
 impl HistoryProjection {
     pub(crate) fn new(
+        scope: ScopeId,
+        watch_id: WatchId,
         workspace_id: WorkspaceId,
         session_id: SessionId,
         stop: CancellationToken,
     ) -> Self {
         Self {
-            scope: ScopeId(Uuid::new_v4().as_fields().0),
+            scope,
+            watch_id,
             query: Query::History {
                 workspace_id,
                 session_id,
@@ -100,7 +103,7 @@ impl HistoryProjection {
                 frame: Arc::new(Mutex::new(Some(frame))),
                 cursors: self.cursors.clone(),
             };
-            match lody_app_service::read(self, &src, READ_ONLY, 1, &seek.request) {
+            match lody_app_service::read(self, &src, READ_ONLY, self.watch_id.0, &seek.request) {
                 Ok(reply) => return Ok(reply.result.page),
                 Err(Error::BudgetTooSmall) => {}
                 Err(error) => return Err(error),

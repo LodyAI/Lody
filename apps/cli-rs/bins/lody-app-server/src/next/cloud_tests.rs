@@ -2137,3 +2137,273 @@ async fn host_preemption_releases_idle_windows_before_the_next_read() {
         Err(Error::Stale)
     );
 }
+
+#[tokio::test]
+async fn scope_and_watch_ids_are_monotonic_connection_local_and_isolated_at_wire_boundary() {
+    let (dir, source, _) = fixture();
+    *source.role.lock() = Admission::Owner;
+    let desktop = Desktop::default();
+    let conn_a = Window::default();
+    let conn_b = Window::default();
+    call(&dir, &conn_a, json!({"op":"list"})).await.unwrap();
+    call(&dir, &conn_b, json!({"op":"list"})).await.unwrap();
+
+    // Connection A allocates internal ScopeId(1), WatchId(1), WatchId(2) behind opaque wire tokens.
+    let open_a1 = workspace(
+        &dir,
+        &conn_a,
+        &desktop,
+        json!({"op":"open","workspaceId":"a","limit":1}),
+    )
+    .await
+    .unwrap();
+    let scope_a1_wire = open_a1["scopeId"].as_str().unwrap().to_owned();
+    let scope_a1 = conn_a.selection.active_scope().unwrap();
+    assert_eq!(scope_a1.scope_id, lody_app_protocol::next::ScopeId(1));
+    assert_eq!(
+        scope_a1.resolve_scope(&scope_a1_wire),
+        Ok(scope_a1.scope_id)
+    );
+
+    let tail_a = json!({"op":"history","workspaceId":"a","scopeId":scope_a1_wire,"sessionId":"s0","limit":1});
+    let h1 = history(&dir, &conn_a, tail_a.clone()).await.unwrap();
+    let h1_wire = h1["historyId"].as_str().unwrap().to_owned();
+    assert_eq!(
+        scope_a1.history.resolve_watch(&h1_wire),
+        Ok(lody_app_protocol::next::WatchId(1))
+    );
+    let h2 = history(&dir, &conn_a, tail_a.clone()).await.unwrap();
+    let h2_wire = h2["historyId"].as_str().unwrap().to_owned();
+    assert_eq!(
+        scope_a1.history.resolve_watch(&h2_wire),
+        Ok(lody_app_protocol::next::WatchId(2))
+    );
+    assert_eq!(scope_a1.history.resolve_watch(&h1_wire), Err(Error::Stale));
+
+    // Connection B has an independent monotonic sequence starting at ScopeId(1) / WatchId(1),
+    // yet its wire token stays distinct from connection A's so cross-window replay fails Stale.
+    let open_b1 = workspace(
+        &dir,
+        &conn_b,
+        &desktop,
+        json!({"op":"open","workspaceId":"a","limit":1}),
+    )
+    .await
+    .unwrap();
+    let scope_b1_wire = open_b1["scopeId"].as_str().unwrap().to_owned();
+    let scope_b1 = conn_b.selection.active_scope().unwrap();
+    assert_eq!(scope_b1.scope_id, lody_app_protocol::next::ScopeId(1));
+    assert_ne!(scope_a1_wire, scope_b1_wire);
+    assert_eq!(
+        history(&dir, &conn_b, tail_a.clone()).await,
+        Err(Error::Stale)
+    );
+    let hb1 = history(
+        &dir,
+        &conn_b,
+        json!({"op":"history","workspaceId":"a","scopeId":scope_b1_wire,"sessionId":"s0","limit":1}),
+    )
+    .await
+    .unwrap();
+    let hb1_wire = hb1["historyId"].as_str().unwrap().to_owned();
+    assert_eq!(
+        scope_b1.history.resolve_watch(&hb1_wire),
+        Ok(lody_app_protocol::next::WatchId(1))
+    );
+    assert_ne!(hb1_wire, h1_wire);
+
+    // Close and reopen on connection A never resets or reuses ScopeId or WatchId.
+    workspace(
+        &dir,
+        &conn_a,
+        &desktop,
+        json!({"op":"close","scopeId":scope_a1_wire}),
+    )
+    .await
+    .unwrap();
+    let open_a2 = workspace(
+        &dir,
+        &conn_a,
+        &desktop,
+        json!({"op":"open","workspaceId":"a","limit":1}),
+    )
+    .await
+    .unwrap();
+    let scope_a2_wire = open_a2["scopeId"].as_str().unwrap().to_owned();
+    let scope_a2 = conn_a.selection.active_scope().unwrap();
+    assert_eq!(scope_a2.scope_id, lody_app_protocol::next::ScopeId(2));
+    let h3 = history(
+        &dir,
+        &conn_a,
+        json!({"op":"history","workspaceId":"a","scopeId":scope_a2_wire,"sessionId":"s0","limit":1}),
+    )
+    .await
+    .unwrap();
+    let h3_wire = h3["historyId"].as_str().unwrap().to_owned();
+    assert_eq!(
+        scope_a2.history.resolve_watch(&h3_wire),
+        Ok(lody_app_protocol::next::WatchId(3))
+    );
+
+    // Stale wire tokens from the closed scope and earlier watch are rejected.
+    assert_eq!(history(&dir, &conn_a, tail_a).await, Err(Error::Stale));
+    assert_eq!(
+        history(
+            &dir,
+            &conn_a,
+            json!({"op":"historyClose","scopeId":scope_a2_wire,"historyId":h2_wire})
+        )
+        .await,
+        Err(Error::Stale)
+    );
+
+    // Exhausted IdSeq fails closed instead of wrapping to 0.
+    let seq = IdSeq(Mutex::new(u32::MAX));
+    assert_eq!(seq.next(), Err(Error::Busy));
+}
+
+#[test]
+fn offset_edges_reuses_shared_cursors_with_direction_and_query_scoping() {
+    use lody_app_protocol::next::WorkspaceId as NextWorkspaceId;
+    let q_a = Arc::new(Query::WorkspaceCatalog {
+        workspace_id: NextWorkspaceId("ws-a".into()),
+    });
+    let q_b = Arc::new(Query::WorkspaceCatalog {
+        workspace_id: NextWorkspaceId("ws-b".into()),
+    });
+    let mut edges = OffsetEdges::default();
+    let (prev, next) = edges.issue(Arc::clone(&q_a), 42, Some(10), Some(20));
+    let (prev, next) = (prev.unwrap(), next.unwrap());
+
+    // Wrong query and wrong direction both fail closed as Stale.
+    assert_eq!(
+        edges.resolve(&q_b, Some(42), Some(next.clone()), None, 5),
+        Err(Error::Stale)
+    );
+    assert_eq!(
+        edges.resolve(&q_a, Some(42), Some(prev.clone()), None, 5),
+        Err(Error::Stale)
+    );
+    assert_eq!(
+        edges.resolve(&q_a, Some(42), None, Some(next.clone()), 5),
+        Err(Error::Stale)
+    );
+    assert_eq!(
+        edges.resolve(&q_a, Some(99), Some(next.clone()), None, 5),
+        Err(Error::Stale)
+    );
+    assert_eq!(
+        edges.resolve(&q_a, Some(42), Some(next.clone()), None, 5),
+        Ok((Some(42), 20, 5, false))
+    );
+    assert_eq!(
+        edges.resolve(&q_a, Some(42), None, Some(prev.clone()), 4),
+        Ok((Some(42), 6, 4, true))
+    );
+
+    // Re-issuing replaces the active page edges immediately.
+    let (_p2, _n2) = edges.issue(Arc::clone(&q_a), 43, None, Some(5));
+    assert_eq!(
+        edges.resolve(&q_a, Some(42), Some(next), None, 5),
+        Err(Error::Stale)
+    );
+    assert_eq!(
+        edges.resolve(&q_a, Some(42), None, Some(prev), 4),
+        Err(Error::Stale)
+    );
+}
+
+#[test]
+fn history_projection_enforces_cursors_direction_and_scope_isolation() {
+    use crate::next::source::cloud_projection::HistoryProjection;
+    use lody_app_protocol::next::{
+        Position, ScopeId, SessionId, WatchId, Window as Limits, WorkspaceId as NextWorkspaceId,
+    };
+    use lody_client::desktop_workspace::{NextPrimary, NextRoostPage};
+
+    let stop = CancellationToken::new();
+    let proj_a = HistoryProjection::new(
+        ScopeId(7),
+        WatchId(11),
+        NextWorkspaceId("ws-a".into()),
+        SessionId("s-1".into()),
+        stop.clone(),
+    );
+    let proj_b = HistoryProjection::new(
+        ScopeId(8),
+        WatchId(12),
+        NextWorkspaceId("ws-a".into()),
+        SessionId("s-2".into()),
+        stop.clone(),
+    );
+
+    let seek = proj_a
+        .seek(Limits {
+            at: Position::Tail,
+            rows: 2,
+            bytes: 4096,
+        })
+        .unwrap();
+    let raw = NextRoostPage {
+        continuation: Some(format!("{:032x}", 100u64)),
+        scanned: 2,
+        entries: vec![
+            NextPrimary {
+                key: format!("{:032x}", 102u64),
+                entry: Some(
+                    json!({"id":"m2","role":"user","items":[{"type":"text","text":"two"}]}),
+                ),
+            },
+            NextPrimary {
+                key: format!("{:032x}", 101u64),
+                entry: Some(
+                    json!({"id":"m1","role":"user","items":[{"type":"text","text":"one"}]}),
+                ),
+            },
+        ],
+        more: true,
+        partial: true,
+        revision: 5,
+    };
+    let page = proj_a.page(seek, raw).unwrap();
+    let before = page.info.before.unwrap();
+
+    // Valid Before cursor works on owning projection; wrong direction and cross-session fail Stale.
+    assert!(
+        proj_a
+            .check_position(&Position::Before(before.clone()))
+            .is_ok()
+    );
+    assert_eq!(
+        proj_a.check_position(&Position::After(before.clone())),
+        Err(Error::Stale)
+    );
+    assert_eq!(
+        proj_b.check_position(&Position::Before(before)),
+        Err(Error::Stale)
+    );
+
+    // Revoking the stop token fails closed on further seeks.
+    stop.cancel();
+    let seek_after_cancel = proj_a
+        .seek(Limits {
+            at: Position::Tail,
+            rows: 1,
+            bytes: 1024,
+        })
+        .unwrap();
+    assert_eq!(
+        proj_a.page(
+            seek_after_cancel,
+            NextRoostPage {
+                continuation: None,
+                scanned: 0,
+                entries: vec![],
+                more: false,
+                partial: false,
+                revision: 5,
+            }
+        ),
+        Err(Error::Unauthorized)
+    );
+}

@@ -20,6 +20,22 @@ pub(in crate::next::cloud) struct Target {
     pub(super) history_id: String,
 }
 
+impl Target {
+    pub(super) fn new(
+        workspace_id: String,
+        scope_id: String,
+        session_id: String,
+        history_id: String,
+    ) -> Self {
+        Self {
+            workspace_id,
+            scope_id,
+            session_id,
+            history_id,
+        }
+    }
+}
+
 pub(super) enum Action {
     State,
     Submit {
@@ -149,13 +165,10 @@ impl Directory {
         if scope.cancel.is_cancelled() {
             return Err(Error::Closed);
         }
-        if scope.workspace.0 != target.workspace_id || scope.id != target.scope_id {
-            return Err(Error::Stale);
-        }
+        scope.matches(&target.workspace_id, &target.scope_id)?;
+        let watch_id = scope.history.resolve_watch(&target.history_id)?;
         let current: Arc<Observation> = scope.history.existing(&target.session_id)?;
-        if current.id != target.history_id
-            || current.stop.is_cancelled()
-            || !current.stream.current()
+        if current.watch_id != watch_id || current.stop.is_cancelled() || !current.stream.current()
         {
             return Err(Error::Stale);
         }
