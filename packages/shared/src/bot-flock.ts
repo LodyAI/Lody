@@ -16,10 +16,7 @@ import {
   type BotWorkItemDoc,
 } from './bot-work-items';
 import type { BotId, WorkspaceId } from './ids';
-import {
-  isValidLoroStreamsResourceId,
-  isValidLoroStreamsSpaceId,
-} from './loro-streams-routing';
+import { isValidLoroStreamsResourceId, isValidLoroStreamsSpaceId } from './loro-streams-routing';
 import { BOT_AVATAR_REV_MAX_CHARS, BOT_AVATAR_URL_MAX_CHARS } from './workspace-bot';
 
 /**
@@ -177,7 +174,8 @@ export type BotFlockWritable<TKey extends readonly string[] = readonly string[]>
   };
 
 const jsonEqual = (left: unknown, right: unknown): boolean =>
-  left === right || (left !== undefined && right !== undefined && JSON.stringify(left) === JSON.stringify(right));
+  left === right ||
+  (left !== undefined && right !== undefined && JSON.stringify(left) === JSON.stringify(right));
 
 const readExactRow = (
   flock: BotFlockReadable,
@@ -273,7 +271,8 @@ export const applyBotWorkItemFlockEvents = (
     const workItemId = normalizeWorkItemId(event.key[1]);
     if (!workItemId) continue;
     const current = next ?? previous;
-    const parsed = event.value === undefined ? undefined : parseBotWorkItemRow(event.key, event.value);
+    const parsed =
+      event.value === undefined ? undefined : parseBotWorkItemRow(event.key, event.value);
     if (!parsed) {
       if (Object.prototype.hasOwnProperty.call(current, workItemId)) {
         delete mutable()[workItemId];

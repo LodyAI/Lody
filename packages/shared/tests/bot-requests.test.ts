@@ -10,10 +10,7 @@ import {
   resolveBotCollabRequestKind,
   type BotId,
 } from '../src/bot-requests';
-import {
-  readBotCollabHistoryFromBotFlock,
-  saveBotCollabHistoryToBotFlock,
-} from '../src/bot-flock';
+import { readBotCollabHistoryFromBotFlock, saveBotCollabHistoryToBotFlock } from '../src/bot-flock';
 
 const toBotId = 'bot:primary:ws-collab-1:alice' as BotId;
 
@@ -195,7 +192,13 @@ describe('collaboration message content and conversation', () => {
         fromBotId: toBotId,
         prompt: 'fyi from alice',
       }),
-      doc('other', { createdAt: 16, fromUserId: 'carol', status: 'completed', replyText: 'x', completedAt: 17 }),
+      doc('other', {
+        createdAt: 16,
+        fromUserId: 'carol',
+        status: 'completed',
+        replyText: 'x',
+        completedAt: 17,
+      }),
     ];
     const current = doc('now', { createdAt: 20 });
     expect(

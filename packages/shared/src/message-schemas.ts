@@ -162,15 +162,10 @@ export const BuiltinRuntimeOverridesSchema = z
     piPath: SharedOptionalStringSchema,
     piExtensions: z
       .array(
-        z
-          .string()
-          .trim()
-          .min(1)
-          .max(PI_EXTENSION_PATH_MAX_LENGTH)
-          .refine(isValidPiExtensionPath, {
-            message:
-              'Pi extension path must be an absolute path or start with ~/ without NUL bytes or leading -',
-          })
+        z.string().trim().min(1).max(PI_EXTENSION_PATH_MAX_LENGTH).refine(isValidPiExtensionPath, {
+          message:
+            'Pi extension path must be an absolute path or start with ~/ without NUL bytes or leading -',
+        })
       )
       .max(PI_EXTENSIONS_MAX_SELECTIONS)
       .optional(),
