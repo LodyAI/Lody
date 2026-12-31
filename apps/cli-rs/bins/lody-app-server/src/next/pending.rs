@@ -531,21 +531,16 @@ fn merge_state(current: PendingState, candidate: Receipt) -> PendingState {
         };
     }
     match current {
-        // Align with `lody_app_service::delivery::Delivery::record`:
-        // - `Accepted` may still advance to `SavedInOrder`/`Taken` or be withdrawn/rejected
-        //   (`Rejected`/`Abandoned`) before ordering is released.
-        // - `SavedInOrder` has released ordering, so only `Taken` may supersede it.
-        // - `Taken`, `Rejected`, and `Abandoned` are terminal here (no late overwrite).
-        PendingState::Confirmed { receipt } => match (receipt, candidate) {
-            (
-                Receipt::Accepted,
-                Receipt::SavedInOrder | Receipt::Taken | Receipt::Rejected | Receipt::Abandoned,
-            )
-            | (Receipt::SavedInOrder, Receipt::Taken) => {
-                PendingState::Confirmed { receipt: candidate }
-            }
-            _ => PendingState::Confirmed { receipt },
-        },
+        PendingState::Confirmed { receipt } => {
+            // In the single-slot v1 desktop ledger, `Accepted` may be locally
+            // abandoned before ordering is released, and `Abandoned` is terminal.
+            let next = if receipt == Receipt::Accepted && candidate == Receipt::Abandoned {
+                Receipt::Abandoned
+            } else {
+                lody_app_service::delivery::advance_receipt(receipt, candidate)
+            };
+            PendingState::Confirmed { receipt: next }
+        }
         _ => PendingState::Confirmed { receipt: candidate },
     }
 }

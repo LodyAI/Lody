@@ -16,6 +16,8 @@ const MAX_PRODUCTION_UNWRAP: usize = 0;
 const MAX_PRODUCTION_EXPECT: usize = 38;
 const MAX_ENTRY_JSON_MACROS: usize = 233;
 const MAX_RUNTIME_MESSAGE_MATCHING: usize = 0;
+const MAX_DESKTOP_NEXT_ACTION_VARIANTS: usize = 43;
+const MAX_APP_SERVER_NEXT_PROD_LOC: usize = 32_592;
 
 const DAEMON_CRATES: [&str; 8] = [
     "lody-kernel",
@@ -238,7 +240,10 @@ fn allowed_internal_map() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
     for layer in PORTABLE_APP_LAYERS {
         allowed_internal.insert(layer, BTreeSet::from(["lody-app-protocol", "lody-ports"]));
     }
-    allowed_internal.insert("lody-mobile-projection", BTreeSet::new());
+    allowed_internal.insert(
+        "lody-mobile-projection",
+        BTreeSet::from(["lody-app-protocol"]),
+    );
     allowed_internal.insert("lody-win-pipe-acl", BTreeSet::new());
     allowed_internal.insert(
         "lody-core",
@@ -257,6 +262,7 @@ fn allowed_internal_map() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
         "lody-mobile-uniffi",
         BTreeSet::from([
             "lody-app-protocol",
+            "lody-app-service",
             "lody-backend",
             "lody-client",
             "lody-client-sdk",
@@ -2279,4 +2285,122 @@ fn prod_after() -> usize {
     assert!(!stripped.contains("let _ = 1"));
     assert!(!stripped.contains("1.unwrap()"));
     assert_eq!(stripped.lines().count(), sample.lines().count());
+}
+
+fn count_enum_variants(source: &str, enum_name: &str) -> Result<usize, String> {
+    let cleaned = strip_comments_preserve_newlines(source);
+    let needle = format!("pub enum {enum_name}");
+    let mut search_from = 0usize;
+    let body_start = loop {
+        let Some(rel) = cleaned[search_from..].find(&needle) else {
+            return Err(format!("could not find `pub enum {enum_name}`"));
+        };
+        let after_name = search_from + rel + needle.len();
+        let next_char = cleaned[after_name..].chars().next();
+        if next_char.is_some_and(is_ascii_ident_char) {
+            search_from = after_name;
+            continue;
+        }
+        let Some(open_rel) = cleaned[after_name..].find('{') else {
+            return Err(format!("could not find opening brace for `{enum_name}`"));
+        };
+        break after_name + open_rel + 1;
+    };
+
+    let mut idx = body_start;
+    let mut brace_depth = 1usize;
+    let mut paren_depth = 0usize;
+    let mut angle_depth = 0usize;
+    let mut variant_start = body_start;
+    let mut count = 0usize;
+
+    let count_segment = |segment: &str| -> bool {
+        let mut rest = segment.trim();
+        while let Some(attr_end) = parse_attribute_end(rest, 0) {
+            rest = rest[attr_end..].trim();
+        }
+        !rest.is_empty()
+    };
+
+    while idx < cleaned.len() && brace_depth > 0 {
+        if let Some(next) = try_skip_token(&cleaned, idx) {
+            idx = next;
+            continue;
+        }
+        let Some(ch) = cleaned[idx..].chars().next() else {
+            break;
+        };
+        match ch {
+            '{' => brace_depth += 1,
+            '}' => {
+                brace_depth -= 1;
+                if brace_depth == 0 {
+                    if count_segment(&cleaned[variant_start..idx]) {
+                        count += 1;
+                    }
+                    return Ok(count);
+                }
+            }
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            '<' => angle_depth += 1,
+            '>' => angle_depth = angle_depth.saturating_sub(1),
+            ',' if brace_depth == 1 && paren_depth == 0 && angle_depth == 0 => {
+                if count_segment(&cleaned[variant_start..idx]) {
+                    count += 1;
+                }
+                variant_start = idx + 1;
+            }
+            _ => {}
+        }
+        idx += ch.len_utf8();
+    }
+
+    Err(format!("unterminated `pub enum {enum_name}`"))
+}
+
+fn app_server_next_prod_loc(root: &Path) -> usize {
+    let next_dir = root.join("bins/lody-app-server/src/next");
+    let mut files = Vec::new();
+    collect_rs_files(&next_dir, &mut files);
+    let test_modules = cfg_test_path_modules(&files);
+    files
+        .into_iter()
+        .filter(|file| {
+            file.file_name().and_then(|n| n.to_str()) != Some("test_support.rs")
+                && !test_modules.contains(&fs::canonicalize(file).unwrap_or_else(|_| file.clone()))
+        })
+        .map(|file| {
+            let content = fs::read_to_string(&file).expect("read next rs file");
+            strip_cfg_test_items(&content)
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .count()
+        })
+        .sum()
+}
+
+#[test]
+fn desktop_next_action_variants_never_grow() {
+    let root = workspace_root();
+    let path = root.join("crates/lody-app-protocol/src/next.rs");
+    let content = fs::read_to_string(&path).expect("read lody-app-protocol/src/next.rs");
+    let variant_count = count_enum_variants(&content, "DesktopNextAction")
+        .expect("parse DesktopNextAction enum");
+    assert!(
+        variant_count <= MAX_DESKTOP_NEXT_ACTION_VARIANTS,
+        "DesktopNextAction ratchet exceeded: {variant_count} > {MAX_DESKTOP_NEXT_ACTION_VARIANTS}. \
+         Do not add new DesktopNextAction variants; add canonical typed methods to METHOD_CATALOG in lody-app-protocol instead."
+    );
+}
+
+#[test]
+fn app_server_next_prod_loc_never_grows() {
+    let root = workspace_root();
+    let loc = app_server_next_prod_loc(&root);
+    assert!(
+        loc <= MAX_APP_SERVER_NEXT_PROD_LOC,
+        "bins/lody-app-server/src/next production LOC ratchet exceeded: {loc} > {MAX_APP_SERVER_NEXT_PROD_LOC}. \
+         Do not grow bins/lody-app-server/src/next; move domain logic into lody-app-service, lody-mobile-projection, or lody-client instead."
+    );
 }

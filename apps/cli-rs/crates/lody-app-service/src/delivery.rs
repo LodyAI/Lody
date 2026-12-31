@@ -62,6 +62,27 @@ pub struct Delivery {
     phase: Phase,
 }
 
+/// Monotonic lattice for delivery receipts.
+///
+/// `Abandoned` is a local fence handled explicitly by callers: `Delivery`
+/// tracks abandonment separately in `Phase::Abandoned` so late remote evidence
+/// can still advance the receipt, while single-slot ledgers decide when
+/// `Abandoned` may be entered and treat it as terminal.
+pub fn advance_receipt(current: Receipt, candidate: Receipt) -> Receipt {
+    if current == Receipt::Abandoned || candidate == Receipt::Abandoned {
+        return current;
+    }
+    match (current, candidate) {
+        (Receipt::Unknown, _)
+        | (
+            Receipt::Accepted,
+            Receipt::SavedInOrder | Receipt::Taken | Receipt::Rejected,
+        )
+        | (Receipt::SavedInOrder, Receipt::Taken) => candidate,
+        _ => current,
+    }
+}
+
 fn can_retry_acceptance(mode: &SendMode) -> bool {
     match mode {
         SendMode::Send {} => true,
@@ -122,16 +143,8 @@ impl Delivery {
             if !self.order_released() {
                 self.phase = Phase::Abandoned;
             }
-        } else if matches!(
-            (self.receipt, receipt),
-            (Receipt::Unknown, _)
-                | (
-                    Receipt::Accepted,
-                    Receipt::SavedInOrder | Receipt::Taken | Receipt::Rejected
-                )
-                | (Receipt::SavedInOrder, Receipt::Taken)
-        ) {
-            self.receipt = receipt;
+        } else {
+            self.receipt = advance_receipt(self.receipt, receipt);
         }
     }
 

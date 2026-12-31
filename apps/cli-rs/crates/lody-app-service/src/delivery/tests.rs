@@ -31,6 +31,38 @@ fn accept(history: &mut Vec<Submit>, input: &Submit) -> Receipt {
 }
 
 #[test]
+fn advance_receipt_enforces_monotonic_lattice_and_leaves_abandonment_to_callers() {
+    use Receipt::*;
+
+    let all = [Unknown, Accepted, SavedInOrder, Taken, Rejected, Abandoned];
+    let allowed = [
+        (Unknown, Accepted),
+        (Unknown, SavedInOrder),
+        (Unknown, Taken),
+        (Unknown, Rejected),
+        (Accepted, SavedInOrder),
+        (Accepted, Taken),
+        (Accepted, Rejected),
+        (SavedInOrder, Taken),
+    ];
+
+    for current in all {
+        for candidate in all {
+            let expected = if allowed.contains(&(current, candidate)) {
+                candidate
+            } else {
+                current
+            };
+            assert_eq!(
+                advance_receipt(current, candidate),
+                expected,
+                "advance_receipt({current:?}, {candidate:?})"
+            );
+        }
+    }
+}
+
+#[test]
 fn offline_burst_survives_loss_before_or_after_commit() -> Result<(), &'static str> {
     for lost_reply in [false, true] {
         let mut history = Vec::new();
