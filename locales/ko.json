@@ -3803,6 +3803,8 @@
   "sessions.queueEditError": "메시지 수정에 실패했습니다",
   "sessions.queueError": "메시지 대기열 추가에 실패했습니다",
   "sessions.queueRemoveError": "대기열에서 메시지 제거에 실패했습니다",
+  "sessions.queueWithdrawStarted": "대기 중인 메시지가 이미 시작되었습니다",
+  "sessions.queueWithdrawUnconfirmed": "대기 중인 메시지 제거를 확인할 수 없습니다",
   "sessions.queueReorderError": "메시지 순서 변경에 실패했습니다",
   "sessions.removeImage": "이미지 제거",
   "sessions.resendUndelivered.action": "메시지 다시 보내기",

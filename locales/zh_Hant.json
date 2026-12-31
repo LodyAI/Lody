@@ -4090,6 +4090,8 @@
   "sessions.queueEditError": "編輯訊息失敗",
   "sessions.queueError": "訊息加入佇列失敗",
   "sessions.queueRemoveError": "從佇列移除訊息失敗",
+  "sessions.queueWithdrawStarted": "佇列中的訊息已開始執行",
+  "sessions.queueWithdrawUnconfirmed": "無法確認佇列中的訊息是否已移除",
   "sessions.queueReorderError": "重新排序訊息失敗",
   "sessions.removeImage": "移除圖片",
   "sessions.resendUndelivered.action": "重新傳送訊息",

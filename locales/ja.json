@@ -3803,6 +3803,8 @@
   "sessions.queueEditError": "メッセージの編集に失敗しました",
   "sessions.queueError": "メッセージのキュー追加に失敗しました",
   "sessions.queueRemoveError": "キューからのメッセージ削除に失敗しました",
+  "sessions.queueWithdrawStarted": "キュー内のメッセージはすでに開始されています",
+  "sessions.queueWithdrawUnconfirmed": "キューからのメッセージ削除を確認できませんでした",
   "sessions.queueReorderError": "メッセージの並び替えに失敗しました",
   "sessions.removeImage": "画像を削除",
   "sessions.resendUndelivered.action": "メッセージを再送信",

@@ -3973,6 +3973,8 @@
   "sessions.queueEditError": "编辑消息失败",
   "sessions.queueError": "消息入队失败",
   "sessions.queueRemoveError": "移除消息失败",
+  "sessions.queueWithdrawStarted": "排队消息已开始执行",
+  "sessions.queueWithdrawUnconfirmed": "无法确认排队消息是否已移除",
   "sessions.queueReorderError": "调整消息顺序失败",
   "sessions.removeImage": "移除图片",
   "sessions.resendUndelivered.action": "重新发送上一条消息",

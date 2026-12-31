@@ -3805,6 +3805,8 @@
   "sessions.queueEditError": "Не удалось изменить сообщение",
   "sessions.queueError": "Не удалось поставить сообщение в очередь",
   "sessions.queueRemoveError": "Не удалось удалить сообщение из очереди",
+  "sessions.queueWithdrawStarted": "Сообщение из очереди уже начало выполняться",
+  "sessions.queueWithdrawUnconfirmed": "Не удалось подтвердить удаление сообщения из очереди",
   "sessions.queueReorderError": "Не удалось изменить порядок сообщений",
   "sessions.removeImage": "Удалить изображение",
   "sessions.resendUndelivered.action": "Отправить повторно",

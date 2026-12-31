@@ -3803,6 +3803,8 @@
   "sessions.queueEditError": "Échec de la modification du message",
   "sessions.queueError": "Échec de la mise en file d'attente du message",
   "sessions.queueRemoveError": "Échec de la suppression du message de la file d'attente",
+  "sessions.queueWithdrawStarted": "Le message en file d'attente a déjà démarré",
+  "sessions.queueWithdrawUnconfirmed": "Impossible de confirmer la suppression du message en file d'attente",
   "sessions.queueReorderError": "Échec de la réorganisation des messages",
   "sessions.removeImage": "Supprimer l'image",
   "sessions.resendUndelivered.action": "Renvoyer le message",

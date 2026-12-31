@@ -3803,6 +3803,8 @@
   "sessions.queueEditError": "No se pudo editar el mensaje",
   "sessions.queueError": "No se pudo poner el mensaje en cola",
   "sessions.queueRemoveError": "No se pudo quitar el mensaje de la cola",
+  "sessions.queueWithdrawStarted": "El mensaje en cola ya ha comenzado",
+  "sessions.queueWithdrawUnconfirmed": "No se pudo confirmar la eliminación del mensaje en cola",
   "sessions.queueReorderError": "No se pudieron reordenar los mensajes",
   "sessions.removeImage": "Quitar imagen",
   "sessions.resendUndelivered.action": "Reenviar mensaje",

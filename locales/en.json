@@ -3973,6 +3973,8 @@
   "sessions.queueEditError": "Failed to edit message",
   "sessions.queueError": "Failed to queue message",
   "sessions.queueRemoveError": "Failed to remove message from queue",
+  "sessions.queueWithdrawStarted": "Queued message has already started",
+  "sessions.queueWithdrawUnconfirmed": "Could not confirm queued message removal",
   "sessions.queueReorderError": "Failed to reorder messages",
   "sessions.removeImage": "Remove image",
   "sessions.resendUndelivered.action": "Resend message",
