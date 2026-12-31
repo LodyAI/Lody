@@ -1,6 +1,6 @@
 {
   "system": "Session Inbox delivery, admission, submission, continuation scheduling and turn settlement",
-  "syncCommit": "6a0abf75b7fcf5bc765a9cce808fe8190f944058",
+  "syncCommit": "5a435ece00ea30c41de1f46430445bc92f9ff2c2",
   "sources": [
     {
       "path": "apps/cli/src/session/session-dispatch-logic.ts",
@@ -12,7 +12,7 @@
     },
     {
       "path": "apps/cli/src/session/session-execution-service.ts",
-      "sha256": "977492601f68204d1a2792865a0a82de4cdd6cb78ae40aaf37937c45bf88c2a3"
+      "sha256": "e60367154ee46f1c2567d2bf676c9e2d5ee76b821f7c3c85d82b47c6ce620c22"
     },
     {
       "path": "apps/cli/src/session/turn-history-gate.ts",
@@ -72,7 +72,7 @@
     },
     {
       "path": "apps/cli/src/session/session-edit-and-resend-service.ts",
-      "sha256": "b4216a4e613cca995933638c9a547aff1a938d51a8b71c9ae01644f700005490"
+      "sha256": "de23ba5f397e1c6484bb290cce21e6ba5334a5673c1b6d7793ae30587a9f61cb"
     },
     {
       "path": "apps/cli/src/commands/session.ts",
@@ -180,7 +180,7 @@
     },
     {
       "path": "apps/cli/src/session/roost-node-session.ts",
-      "sha256": "ff46f6b73f187ab358053181ba2084e4fbbef30a9e55807ae501359f561e7d43"
+      "sha256": "285ae11a186330fbcb909737fc58a0296d32cc5613d6aa1f016049e3e159d042"
     },
     {
       "path": "apps/cli/src/session/roost-dispatch-index.ts",
@@ -196,7 +196,7 @@
     },
     {
       "path": "apps/cli/src/session/turn-settlement.ts",
-      "sha256": "d05b73cd1a1d4024f06240cdaa4571cbc2910020c3fc1f9b3e5eb8b8474cbd4b"
+      "sha256": "643d679c48b38da7db89703de05360f58dc2d9d280206c0e8ef9c43580347418"
     },
     {
       "path": "apps/cli/src/session/machine-turn-admission.ts",
@@ -254,7 +254,7 @@
     "RequestStop/Pause/Signal": "resolveSessionCancelAction gates the request. SessionExecutionService.cancelSession enters OperationInbox.pause, InboxSqlite.pause fixes the first decision, and cancelTurnWorkflow signals the exact handle.",
     "Reply": "SessionExecutionService.decideTurnHistory and InboxSqlite.decideTurn preserve the first committed status and end time. The callback may race Stop.",
     "Release": "Execution owner finishWork and TurnControl.release retire local ownership. The model abstracts this interval and assumes an already-safe handoff on restart.",
-    "FailWrite/Repair/ClearClaim/Ack": "SessionExecutionService.settlePendingHistory requests a retry on a busy rewrite lease and runs turnSettlement.repair by generation and ID. The source replay checks contention. The model assumes eventual lease availability. Live completion and repair use planInputSettlement and terminalDispatchPatch. They respect existing terminal status and clear only matching claims. InboxSqlite.acknowledgeTurn removes the exact decision after repair. Roost projection reads stay outside this path."
+    "FailWrite/Repair/ClearClaim/Ack": "SessionExecutionService.settlePendingHistory requests a retry on a busy rewrite lease and runs turnSettlement.repair by generation and ID. The source replay checks contention. The model assumes eventual lease availability. Live completion and repair use planInputSettlement and terminalDispatchPatch. They respect existing terminal status and clear only matching claims. InboxSqlite.acknowledgeTurn removes the exact decision after repair. Applied Steer reconciliation precedes acknowledgment. Native tests cover the delivery ledger and edit contention outside this single-pair model. Roost projection reads stay outside this path."
   },
   "syncWorkingTree": false
 }
