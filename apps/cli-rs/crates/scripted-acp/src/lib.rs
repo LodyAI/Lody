@@ -1974,7 +1974,18 @@ fn wait_for_release_or_cancel<W: Write>(
                     }
                 }),
             )?;
-            emit_text_chunk(writer, session_id, &format!("Steered: {}", text.trim()))?;
+            let (steer_images, steer_links, _) = summarize_prompt_attachments(&params);
+            let steered_chunk = if steer_images > 0 || !steer_links.is_empty() {
+                format!(
+                    "Steered: {} [attachments: images={} links={}]",
+                    text.trim(),
+                    steer_images,
+                    steer_links.join(",")
+                )
+            } else {
+                format!("Steered: {}", text.trim())
+            };
+            emit_text_chunk(writer, session_id, &steered_chunk)?;
             recorder.record(RecordedAcpEvent {
                 pid,
                 event: "session-steer".to_string(),

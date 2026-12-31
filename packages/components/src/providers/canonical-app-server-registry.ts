@@ -250,6 +250,8 @@ export interface CanonicalWorkspaceInputTransport {
       readonly mode: CanonicalWorkspaceSendMode;
       readonly expectedTurnId?: string;
       readonly quotes?: readonly CanonicalWorkspaceQuote[];
+      readonly runConfig?: CanonicalTurnRunConfig;
+      readonly createSession?: CanonicalCreateSessionParams;
       readonly attachments: readonly CanonicalWorkspaceAttachmentUpload[];
     },
     signal?: AbortSignal

@@ -510,6 +510,7 @@ export function useSessionDoc(
           }
         }
         const unprepared = (attachments ?? []).filter((item) => !item.ready);
+        const runConfig = extractCanonicalTurnRunConfig(inputConfig);
         if (unprepared.length > 0) {
           const uploads: CanonicalWorkspaceAttachmentUpload[] = [];
           for (const attachment of unprepared) {
@@ -535,13 +536,13 @@ export function useSessionDoc(
             text,
             mode: 'queue',
             ...(quotes.length > 0 ? { quotes } : {}),
+            ...(runConfig !== undefined ? { runConfig } : {}),
             attachments: uploads,
           });
         }
         if (inputBlocks.length === 0 && unprepared.length === 0 && text.trim().length === 0) {
           throw new Error('Queued message has no effective input');
         }
-        const runConfig = extractCanonicalTurnRunConfig(inputConfig);
         await canonicalInput.editQueuedItem({
           sessionId,
           queueItemId: cid,

@@ -251,6 +251,7 @@ import { adoptEagerSyncCheckpoint } from './eager-sync-checkpoint';
 import { isRemoteCursorDebugEnabled } from '@/lib/remote-cursor-debug';
 import { META_REMOTE_CURSOR_BYPASS_STORAGE_KEY_PREFIX } from '@/lib/clear-local-cache';
 import { runStartupAcpCapabilitiesRefresh } from './startup-acp-capabilities-refresh';
+import { getCanonicalWorkspaceTransportProvider } from './canonical-app-server-registry';
 import { createLocalLoroDataPlaneConnection } from './local-loro-data-plane-connection';
 import { createWorkspaceMachineRpcFacade } from './workspace-machine-rpc-facade';
 import {
@@ -6320,7 +6321,13 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
             protocolCapabilities: await getMachineProtocolCapabilities(machineId),
           });
         }
-        if (!(await isRendererNativeRoostSupported(deps.workspaceId))) {
+        const hasCanonicalHistory = Boolean(
+          getCanonicalWorkspaceTransportProvider()?.createHistoryTransport(
+            deps.workspaceId,
+            sessionId
+          )
+        );
+        if (!hasCanonicalHistory && !(await isRendererNativeRoostSupported(deps.workspaceId))) {
           throw new Error(
             `Native engine host does not support Roost session ${sessionId}; update the CLI/engine`
           );

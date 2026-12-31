@@ -321,6 +321,13 @@ export function createWorkspaceAcceptedInputs(args: {
         await validateCanonicalTarget(send);
         const messageText = extractCanonicalText(send);
         const { mode, expectedTurnId } = mapCanonicalDelivery(send.delivery);
+        const runConfig = extractCanonicalTurnRunConfig(
+          send.entry.inputConfig ?? send.queue?.acpSessionConfig
+        );
+        if (send.creation) {
+          await prepareUserTurnWrite(runtime, send, signal);
+        }
+        throwIfSendAborted(signal);
         let descriptors: CanonicalWorkspaceAttachmentDescriptor[] = [];
         if (send.attachments.length > 0) {
           const stashed = pendingAttachmentSources.get(send.id);
@@ -349,6 +356,7 @@ export function createWorkspaceAcceptedInputs(args: {
                 text: messageText,
                 mode,
                 ...(expectedTurnId !== undefined ? { expectedTurnId } : {}),
+                ...(runConfig !== undefined ? { runConfig } : {}),
                 attachments: uploads,
               },
               signal
@@ -360,13 +368,7 @@ export function createWorkspaceAcceptedInputs(args: {
             );
           }
         }
-        if (send.creation) {
-          await prepareUserTurnWrite(runtime, send, signal);
-        }
         throwIfSendAborted(signal);
-        const runConfig = extractCanonicalTurnRunConfig(
-          send.entry.inputConfig ?? send.queue?.acpSessionConfig
-        );
         try {
           return await canonicalInput.submit(
             {

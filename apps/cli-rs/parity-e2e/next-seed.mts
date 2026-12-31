@@ -2,7 +2,7 @@
 // Usage:
 //   LODY_PARITY_RUST_BIN=/path/to/lody \
 //   LODY_SCRIPTED_ACP_BIN=/path/to/lody-scripted-acp \
-//   node --experimental-strip-types apps/cli-rs/parity-e2e/next-seed.mts <empty-data-dir> [--empty|--blank|--large|--prefs|--find]
+//   node --experimental-strip-types apps/cli-rs/parity-e2e/next-seed.mts <empty-data-dir> [--empty|--blank|--large|--many-sessions|--prefs|--find]
 //
 // Starts the real Rust daemon in local-only mode, seeds:
 // - one local git project
@@ -32,8 +32,9 @@ import {
 } from './next-seed-helpers.mts';
 
 const LARGE_SESSION_ID = 'next-large';
-const LARGE_MESSAGE_COUNT = process.argv[3] === '--large' ? 10_000 : 1_000;
-const EXTRA_SESSION_COUNT = 60;
+const IS_MANY_SESSIONS = process.argv[3] === '--many-sessions';
+const LARGE_MESSAGE_COUNT = process.argv[3] === '--large' ? 10_000 : IS_MANY_SESSIONS ? 24 : 1_000;
+const EXTRA_SESSION_COUNT = IS_MANY_SESSIONS ? 10_000 : 60;
 const BASE_TIME_MS = Date.UTC(2026, 0, 1, 0, 0, 0);
 
 function ensureEmptyOrMissingDir(dir: string): void {
@@ -98,7 +99,7 @@ async function main(): Promise<void> {
   const rawDataDir = process.argv[2]?.trim();
   if (!rawDataDir) {
     throw new Error(
-      'Usage: node --experimental-strip-types apps/cli-rs/parity-e2e/next-seed.mts <empty-data-dir> [--empty|--blank|--large|--prefs|--find]'
+      'Usage: node --experimental-strip-types apps/cli-rs/parity-e2e/next-seed.mts <empty-data-dir> [--empty|--blank|--large|--many-sessions|--prefs|--find]'
     );
   }
   const rustBin = requireExecutableEnv('LODY_PARITY_RUST_BIN');
@@ -182,38 +183,74 @@ async function main(): Promise<void> {
     }
     const dp = await scoped.connectDataPlane();
     const metaPeer = 'next-seed-meta';
-    const meta = new Flock(metaPeer);
-    const setSessionMeta = (sessionId: string, fields: Record<string, unknown>) =>
-      writeSessionMeta(meta, sessionId, fields);
 
     // The automatic read receipt must never acknowledge a watermark past the Roost tail.
     const largeMessageAt = (index: number) =>
       BASE_TIME_MS + EXTRA_SESSION_COUNT * 60_000 + index * 1_000;
     const largeLastMessageAt = largeMessageAt(LARGE_MESSAGE_COUNT - 1);
     const extraSessionIds: string[] = [];
+    const META_BATCH_SIZE = 500;
+    const observer = IS_MANY_SESSIONS ? await scoped.connectDataPlane() : null;
     try {
       await dp.join(scoped.workspaceId, metaPeer, { scope: 'meta' });
+      if (observer) {
+        await observer.join(scoped.workspaceId, 'next-seed-meta-observer', { scope: 'meta' });
+      }
 
-      // Seed 60 additional sessions (last one archived) for search, archive, pagination, sort, and group.
+      const flushMetaBatch = async (batchFlock: Flock, batchIndex: number) => {
+        const beforeCount = observer ? observer.messages.length : 0;
+        dp.sendUpdate(
+          scoped.workspaceId,
+          metaPeer,
+          { scope: 'meta' },
+          { kind: 'flock-json', bundle: batchFlock.exportJson() }
+        );
+        if (observer) {
+          await waitUntil(
+            () =>
+              observer.messages
+                .slice(beforeCount)
+                .some((m) => m.type === 'update' && m.room?.scope === 'meta'),
+            `meta batch ${batchIndex} persisted and broadcast`,
+            30_000,
+            25
+          );
+          observer.messages.length = 0;
+        }
+      };
+
+      // Seed additional sessions (last one archived) for search, archive, pagination, sort, and group.
       const otherProjectMeta = {
         kind: 'local' as const,
         localProjectId: 'proj-other',
         name: 'beta-repo',
         rootPath: path.join(repoParent, 'beta-repo'),
       };
+      const labelPadWidth = EXTRA_SESSION_COUNT >= 1000 ? 4 : 2;
+      const errIdxA = EXTRA_SESSION_COUNT - 5;
+      const errIdxB = EXTRA_SESSION_COUNT - 4;
+      const otherIdxA = EXTRA_SESSION_COUNT - 7;
+      const otherIdxB = EXTRA_SESSION_COUNT - 6;
+      const swapUpdatedIdx = EXTRA_SESSION_COUNT - 3;
+      const swapAnchorIdx = EXTRA_SESSION_COUNT - 2;
+      let batch = new Flock(metaPeer);
+      let batchCount = 0;
+      let batchIndex = 0;
       for (let i = 0; i < EXTRA_SESSION_COUNT; i += 1) {
-        const label = String(i).padStart(2, '0');
+        const label = String(i).padStart(labelPadWidth, '0');
         const sessionId = `next-session-${label}`;
         const archived = i === EXTRA_SESSION_COUNT - 1;
-        const isError = i === 55 || i === 56;
-        const otherProject = i === 53 || i === 54;
+        const isError = i === errIdxA || i === errIdxB;
+        const otherProject = i === otherIdxA || i === otherIdxB;
         const createdAt = isoAt(BASE_TIME_MS + i * 60_000);
-        // Make #57 updated after #58 (still before large) so created vs updated sorts differ.
+        // Make swapUpdatedIdx updated after swapAnchorIdx (still before large) so created vs updated sorts differ.
         const updatedAt = isoAt(
-          i === 57 ? BASE_TIME_MS + 58 * 60_000 + 45_000 : BASE_TIME_MS + i * 60_000 + 30_000
+          i === swapUpdatedIdx
+            ? BASE_TIME_MS + swapAnchorIdx * 60_000 + 45_000
+            : BASE_TIME_MS + i * 60_000 + 30_000
         );
         extraSessionIds.push(sessionId);
-        setSessionMeta(sessionId, {
+        writeSessionMeta(batch, sessionId, {
           id: sessionId,
           machineId: scoped.machineId,
           userId: scoped.userId,
@@ -233,11 +270,18 @@ async function main(): Promise<void> {
           lastHandledUserMsgId: 'msg-0000',
           project: otherProject ? otherProjectMeta : projectMeta,
         });
+        batchCount += 1;
+        if (IS_MANY_SESSIONS && batchCount >= META_BATCH_SIZE) {
+          await flushMetaBatch(batch, batchIndex);
+          batchIndex += 1;
+          batch = new Flock(`${metaPeer}-${batchIndex}`);
+          batchCount = 0;
+        }
       }
 
       // Seed the primary resumable Roost session with newest timestamps.
       const lastUserId = `msg-${String(LARGE_MESSAGE_COUNT - 2).padStart(4, '0')}`;
-      setSessionMeta(LARGE_SESSION_ID, {
+      writeSessionMeta(batch, LARGE_SESSION_ID, {
         id: LARGE_SESSION_ID,
         machineId: scoped.machineId,
         userId: scoped.userId,
@@ -259,34 +303,33 @@ async function main(): Promise<void> {
         project: projectMeta,
       });
 
-      dp.sendUpdate(
-        scoped.workspaceId,
-        metaPeer,
-        { scope: 'meta' },
-        { kind: 'flock-json', bundle: meta.exportJson() }
-      );
+      await flushMetaBatch(batch, batchIndex);
 
-      await waitUntil(async () => {
-        const reader = await scoped.connectDataPlane();
-        try {
-          const joined = await reader.join(
-            scoped.workspaceId,
-            `next-seed-meta-reader-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
-            { scope: 'meta' }
-          );
-          const check = new Flock('next-seed-meta-reader');
-          if (joined.payload?.bundle) check.importJson(joined.payload.bundle);
-          return (
-            check.get(['e', `session-${LARGE_SESSION_ID}`]) === true &&
-            check.get(['m', `session-${LARGE_SESSION_ID}`, 'historyBackend']) === 'roost' &&
-            check.get(['m', `session-${LARGE_SESSION_ID}`, 'lastMessageAt']) === largeLastMessageAt &&
-            check.get(['m', `session-${extraSessionIds.at(-1)}`, 'isArchived']) === true
-          );
-        } finally {
-          reader.close();
-        }
-      }, 'seeded session metadata visible in meta flock');
+      if (!IS_MANY_SESSIONS) {
+        await waitUntil(async () => {
+          const reader = await scoped.connectDataPlane();
+          try {
+            const joined = await reader.join(
+              scoped.workspaceId,
+              `next-seed-meta-reader-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
+              { scope: 'meta' }
+            );
+            const check = new Flock('next-seed-meta-reader');
+            if (joined.payload?.bundle) check.importJson(joined.payload.bundle);
+            return (
+              check.get(['e', `session-${LARGE_SESSION_ID}`]) === true &&
+              check.get(['m', `session-${LARGE_SESSION_ID}`, 'historyBackend']) === 'roost' &&
+              check.get(['m', `session-${LARGE_SESSION_ID}`, 'lastMessageAt']) ===
+                largeLastMessageAt &&
+              check.get(['m', `session-${extraSessionIds.at(-1)}`, 'isArchived']) === true
+            );
+          } finally {
+            reader.close();
+          }
+        }, 'seeded session metadata visible in meta flock');
+      }
     } finally {
+      observer?.close();
       dp.close();
     }
 
@@ -318,10 +361,14 @@ async function main(): Promise<void> {
       'history-' + String(LARGE_MESSAGE_COUNT - 1).padStart(4, '0')
     );
 
-    // Seed one minimal Roost entry for each extra session so opening any list item works.
+    // Seed one minimal Roost entry for each extra session (or top/bottom window in --many-sessions mode).
+    const labelPadWidth = EXTRA_SESSION_COUNT >= 1000 ? 4 : 2;
     for (let i = 0; i < extraSessionIds.length; i += 1) {
+      if (IS_MANY_SESSIONS && i >= 2 && i < extraSessionIds.length - 12) {
+        continue;
+      }
       const sid = extraSessionIds[i]!;
-      const label = String(i).padStart(2, '0');
+      const label = String(i).padStart(labelPadWidth, '0');
       if (sid === editSessionId) {
         const dir = path.join(dataDir, 'session-files', sid, 'attachments');
         fs.mkdirSync(dir, { recursive: true });

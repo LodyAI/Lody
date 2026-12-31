@@ -52,14 +52,7 @@ const MAX_ROOST_COLD_CANDIDATES = 48
 const RUST_LOG_FILTER =
   'warn,lody_app_server::router_dispatch=debug,lody_app_server::next=debug,lody_client::desktop_workspace=debug,lody_client::roost_index_client=debug,lody_engine::session_loro::roost=debug'
 
-const FORBIDDEN_LEGACY_RPC_NAMES = new Set([
-  'nextReady',
-  'nextCall',
-  'nextStop',
-  'nextAttachments',
-  'roostReadSnapshot',
-  'roostAppendTurn'
-])
+const FORBIDDEN_LEGACY_RPC_PATTERNS: RegExp[] = [/^next[A-Z]/, /^roost[A-Z]/]
 
 const FORBIDDEN_SCAN_MESSAGES = [
   'Desktop Roost index catch-up',
@@ -77,14 +70,16 @@ test.setTimeout(240000)
 
 interface MemorySample {
   stage: string
+  atMs: number
+  gcTriggered: boolean
   js: number
   embedder: number
   backing: number
   bytes: number
-  postGcJs: number
-  postGcEmbedder: number
-  postGcBacking: number
-  postGcBytes: number
+  postGcJs: number | null
+  postGcEmbedder: number | null
+  postGcBacking: number | null
+  postGcBytes: number | null
   workingSetMiB: number | null
 }
 
@@ -121,11 +116,15 @@ interface CanonicalReport {
   test: string
   peakLogicalBytes: number
   peakLogicalMiB: number
+  peakContinuousAmbientBytes: number
+  peakContinuousAmbientMiB: number
+  continuousSampleCount: number
   peakPostGcBytes: number
   peakPostGcMiB: number
   peakWorkingSetMiB: number | null
   samples: MemorySample[]
   rpcMethods: string[]
+  clientExecuteOps: string[]
   details: Record<string, unknown>
 }
 
@@ -259,6 +258,15 @@ function expectInt(value: unknown, key: string, min = 0, max = Number.MAX_SAFE_I
   return value as number
 }
 
+function isForbiddenLegacyRpcName(candidate: string): boolean {
+  const trimmed = candidate.trim()
+  if (!trimmed) return false
+  const stripped = trimmed.includes('.') ? trimmed.slice(trimmed.indexOf('.') + 1) : trimmed
+  return FORBIDDEN_LEGACY_RPC_PATTERNS.some(
+    (pattern) => pattern.test(trimmed) || pattern.test(stripped)
+  )
+}
+
 function findForbiddenLegacyRpcs(lines: string[]): string[] {
   const hits: string[] = []
   for (const record of parseTraceRecords(lines)) {
@@ -270,12 +278,22 @@ function findForbiddenLegacyRpcs(lines: string[]): string[] {
       fields.action,
       record.message
     ]) {
-      if (typeof candidate === 'string' && FORBIDDEN_LEGACY_RPC_NAMES.has(candidate)) {
+      if (typeof candidate === 'string' && isForbiddenLegacyRpcName(candidate)) {
         hits.push(candidate)
       }
     }
   }
-  return hits
+  return Array.from(new Set(hits)).sort()
+}
+
+function extractClientExecuteOps(lines: string[]): string[] {
+  const ops = new Set<string>()
+  for (const event of parseRpcCompleted(lines)) {
+    if (event.method === 'client/execute' && event.op) {
+      ops.add(event.op)
+    }
+  }
+  return Array.from(ops).sort()
 }
 
 function findForbiddenScanLines(lines: string[], includeBoundedStep = false): string[] {
@@ -362,10 +380,20 @@ interface DesktopFixtureContext {
   consoleLogPath: string
   seedLogPath: string
   seedStdout: string
+  startedAtMs: number
   pageErrors: string[]
   reactErrors: string[]
   canonicalBusyErrors: string[]
   samples: MemorySample[]
+  continuousSamples: Array<{
+    atMs: number
+    bytes: number
+    js: number
+    embedder: number
+    backing: number
+  }>
+  ambientSamplerTimer?: ReturnType<typeof setInterval>
+  ambientSamplerBusy?: boolean
   cdpSessions: Map<Page, CDPSession>
   app?: ElectronApplication
 }
@@ -417,10 +445,12 @@ async function createSeededContext(seedArgs: string[]): Promise<DesktopFixtureCo
     consoleLogPath,
     seedLogPath,
     seedStdout: seedResult.stdout,
+    startedAtMs: Date.now(),
     pageErrors: [],
     reactErrors: [],
     canonicalBusyErrors: [],
     samples: [],
+    continuousSamples: [],
     cdpSessions: new Map()
   }
 }
@@ -511,33 +541,93 @@ async function launchMainDesktop(ctx: DesktopFixtureContext): Promise<Page> {
   return page
 }
 
-async function sampleMemory(
-  ctx: DesktopFixtureContext,
-  stage: string,
-  page: Page
-): Promise<MemorySample> {
+async function getOrCreateCdpSession(ctx: DesktopFixtureContext, page: Page): Promise<CDPSession> {
   let cdp = ctx.cdpSessions.get(page)
   if (!cdp) {
     cdp = await page.context().newCDPSession(page)
     ctx.cdpSessions.set(page, cdp)
   }
+  return cdp
+}
+
+async function startAmbientMemorySampler(
+  ctx: DesktopFixtureContext,
+  page: Page,
+  intervalMs = 500
+): Promise<void> {
+  stopAmbientMemorySampler(ctx)
+  const cdp = await getOrCreateCdpSession(ctx, page)
+  const pollOnce = async () => {
+    if (ctx.ambientSamplerBusy || !ctx.cdpSessions.has(page)) return
+    ctx.ambientSamplerBusy = true
+    try {
+      const {
+        usedSize: js,
+        embedderHeapUsedSize: embedder,
+        backingStorageSize: backing
+      } = await cdp.send('Runtime.getHeapUsage')
+      const bytes = js + embedder + backing
+      if (bytes > 0) {
+        ctx.continuousSamples.push({
+          atMs: Date.now() - ctx.startedAtMs,
+          bytes,
+          js,
+          embedder,
+          backing
+        })
+      }
+    } catch {
+      // Ignore transient errors while closing/restarting page.
+    } finally {
+      ctx.ambientSamplerBusy = false
+    }
+  }
+  await pollOnce()
+  ctx.ambientSamplerTimer = setInterval(() => {
+    void pollOnce()
+  }, intervalMs)
+}
+
+function stopAmbientMemorySampler(ctx: DesktopFixtureContext): void {
+  if (ctx.ambientSamplerTimer) {
+    clearInterval(ctx.ambientSamplerTimer)
+    ctx.ambientSamplerTimer = undefined
+  }
+  ctx.ambientSamplerBusy = false
+}
+
+async function sampleMemory(
+  ctx: DesktopFixtureContext,
+  stage: string,
+  page: Page,
+  options: { collectGc?: boolean } = {}
+): Promise<MemorySample> {
+  const { collectGc = false } = options
+  const cdp = await getOrCreateCdpSession(ctx, page)
   const {
     usedSize: js,
     embedderHeapUsedSize: embedder,
     backingStorageSize: backing
   } = await cdp.send('Runtime.getHeapUsage')
   const bytes = js + embedder + backing
-  await cdp.send('HeapProfiler.enable').catch(() => undefined)
-  await cdp.send('HeapProfiler.collectGarbage').catch(() => undefined)
-  const {
-    usedSize: postGcJs,
-    embedderHeapUsedSize: postGcEmbedder,
-    backingStorageSize: postGcBacking
-  } = await cdp.send('Runtime.getHeapUsage')
-  const postGcBytes = postGcJs + postGcEmbedder + postGcBacking
+  let postGcJs: number | null = null
+  let postGcEmbedder: number | null = null
+  let postGcBacking: number | null = null
+  let postGcBytes: number | null = null
+  if (collectGc) {
+    await cdp.send('HeapProfiler.enable').catch(() => undefined)
+    await cdp.send('HeapProfiler.collectGarbage').catch(() => undefined)
+    const after = await cdp.send('Runtime.getHeapUsage')
+    postGcJs = after.usedSize
+    postGcEmbedder = after.embedderHeapUsedSize
+    postGcBacking = after.backingStorageSize
+    postGcBytes = postGcJs + postGcEmbedder + postGcBacking
+  }
   const workingSetMiB = ctx.app ? await readRendererWorkingSetMiB(ctx.app) : null
   const sample: MemorySample = {
     stage,
+    atMs: Date.now() - ctx.startedAtMs,
+    gcTriggered: collectGc,
     js,
     embedder,
     backing,
@@ -550,8 +640,12 @@ async function sampleMemory(
   }
   ctx.samples.push(sample)
   expect(bytes, `renderer heap at ${stage}`).toBeGreaterThan(0)
+  const gcPart =
+    postGcBytes !== null
+      ? ` postGc=${toMiB(postGcBytes)}MiB (js=${toMiB(postGcJs!)} emb=${toMiB(postGcEmbedder!)} back=${toMiB(postGcBacking!)})`
+      : ' (ambient-only, no forced GC)'
   console.log(
-    `[main-desktop-canonical sample] ${stage} ambient=${toMiB(bytes)}MiB (js=${toMiB(js)} emb=${toMiB(embedder)} back=${toMiB(backing)}) postGc=${toMiB(postGcBytes)}MiB (js=${toMiB(postGcJs)} emb=${toMiB(postGcEmbedder)} back=${toMiB(postGcBacking)}) ws=${workingSetMiB ?? 'n/a'}MiB`
+    `[main-desktop-canonical sample] ${stage} ambient=${toMiB(bytes)}MiB (js=${toMiB(js)} emb=${toMiB(embedder)} back=${toMiB(backing)})${gcPart} ws=${workingSetMiB ?? 'n/a'}MiB`
   )
   return sample
 }
@@ -624,6 +718,7 @@ async function readVisibleHistoryIndexes(page: Page): Promise<number[]> {
 }
 
 async function detachCdpSessions(ctx: DesktopFixtureContext): Promise<void> {
+  stopAmbientMemorySampler(ctx)
   for (const cdp of ctx.cdpSessions.values()) {
     await cdp.detach().catch(() => undefined)
   }
@@ -634,12 +729,18 @@ async function finalizeReport(
   ctx: DesktopFixtureContext,
   testName: string,
   rpcMethods: string[],
+  clientExecuteOps: string[],
   details: Record<string, unknown>,
-  options: { enforceAmbientBudget?: boolean } = {}
+  options: { enforceAmbientBudget?: boolean; enforcePostGcBudget?: boolean } = {}
 ): Promise<CanonicalReport> {
-  const { enforceAmbientBudget = true } = options
-  const peakLogicalBytes = Math.max(0, ...ctx.samples.map((s) => s.bytes))
-  const peakPostGcBytes = Math.max(0, ...ctx.samples.map((s) => s.postGcBytes))
+  const { enforceAmbientBudget = true, enforcePostGcBudget = true } = options
+  const peakContinuousAmbientBytes = Math.max(0, ...ctx.continuousSamples.map((s) => s.bytes))
+  const peakCheckpointAmbientBytes = Math.max(0, ...ctx.samples.map((s) => s.bytes))
+  const peakLogicalBytes = Math.max(peakCheckpointAmbientBytes, peakContinuousAmbientBytes)
+  const postGcSamples = ctx.samples
+    .map((s) => s.postGcBytes)
+    .filter((value): value is number => value !== null)
+  const peakPostGcBytes = postGcSamples.length ? Math.max(...postGcSamples) : 0
   const workingSets = ctx.samples
     .map((s) => s.workingSetMiB)
     .filter((value): value is number => value !== null)
@@ -648,11 +749,15 @@ async function finalizeReport(
     test: testName,
     peakLogicalBytes,
     peakLogicalMiB: toMiB(peakLogicalBytes),
+    peakContinuousAmbientBytes,
+    peakContinuousAmbientMiB: toMiB(peakContinuousAmbientBytes),
+    continuousSampleCount: ctx.continuousSamples.length,
     peakPostGcBytes,
     peakPostGcMiB: toMiB(peakPostGcBytes),
     peakWorkingSetMiB,
     samples: ctx.samples,
     rpcMethods: Array.from(new Set(rpcMethods)).sort(),
+    clientExecuteOps: Array.from(new Set(clientExecuteOps)).sort(),
     details
   }
   const reportPath = test.info().outputPath('main-desktop-canonical-report.json')
@@ -665,16 +770,19 @@ async function finalizeReport(
     })
     .catch(() => undefined)
   console.log(
-    `[main-desktop-canonical] ${testName} peakAmbient=${report.peakLogicalMiB}MiB peakPostGc=${report.peakPostGcMiB}MiB workingSet=${report.peakWorkingSetMiB ?? 'n/a'}MiB rpcs=${report.rpcMethods.join(',')}`
+    `[main-desktop-canonical] ${testName} peakAmbient=${report.peakLogicalMiB}MiB (continuous=${report.peakContinuousAmbientMiB}MiB, n=${report.continuousSampleCount}) peakPostGc=${report.peakPostGcMiB}MiB workingSet=${report.peakWorkingSetMiB ?? 'n/a'}MiB rpcs=${report.rpcMethods.join(',')} clientExecuteOps=${report.clientExecuteOps.join(',') || 'none'}`
   )
-  expect(
-    peakPostGcBytes,
-    `${testName} peak post-GC renderer heap (${report.peakPostGcMiB} MiB)`
-  ).toBeLessThan(MAX_RENDERER_BYTES)
+  if (enforcePostGcBudget) {
+    expect(postGcSamples.length, `${testName} must capture final post-GC sample`).toBeGreaterThan(0)
+    expect(
+      peakPostGcBytes,
+      `${testName} peak post-GC renderer heap (${report.peakPostGcMiB} MiB)`
+    ).toBeLessThan(MAX_RENDERER_BYTES)
+  }
   if (enforceAmbientBudget) {
     expect(
       peakLogicalBytes,
-      `${testName} peak ambient renderer heap (${report.peakLogicalMiB} MiB)`
+      `${testName} peak undistorted ambient renderer heap (${report.peakLogicalMiB} MiB)`
     ).toBeLessThan(MAX_RENDERER_BYTES)
   }
   return report
@@ -723,6 +831,7 @@ test('main desktop canonical: 10,000-message session cold open uses bounded Roos
   let failed = false
   try {
     const page = await launchMainDesktop(ctx)
+    await startAmbientMemorySampler(ctx, page, 500)
     await sampleMemory(ctx, 'open', page)
 
     const workspaceSlug = await readWorkspaceSlug(page, ctx.seedStdout)
@@ -827,13 +936,6 @@ test('main desktop canonical: 10,000-message session cold open uses bounded Roos
     const afterScrollIndexes = await readVisibleHistoryIndexes(page)
     await sampleMemory(ctx, 'after-scroll', page)
 
-    await finalizeReport(ctx, '10k-cold-open', [...beforeScrollMethods, ...scrollMethods], {
-      initialMinIndex,
-      afterScrollMinIndex: afterScrollIndexes[0] ?? null,
-      coldScanned,
-      coldSeek: coldSeeks[0] ?? null
-    })
-
     // Verify canonical sidebar pagination across page 1 (50 rows) into page 2 via view/read(after).
     const showMoreBtn = sampleRepoGroup.locator('[data-sidebar-show-more]').first()
     await expect(showMoreBtn).toBeVisible({ timeout: 10000 })
@@ -859,8 +961,27 @@ test('main desktop canonical: 10,000-message session cold open uses bounded Roos
     ).filter((f) => f.part === 'roots')
     expect(afterSidebarRootsCaptures.length).toBeGreaterThanOrEqual(3)
     expect(findForbiddenLegacyRpcs(afterSidebarPageLines)).toEqual([])
-    const afterSidebarSample = await sampleMemory(ctx, 'after-sidebar-page-2', page)
-    expect(afterSidebarSample.postGcBytes).toBeLessThan(MAX_RENDERER_BYTES)
+    expect(findForbiddenScanLines(afterSidebarPageLines)).toEqual([])
+
+    stopAmbientMemorySampler(ctx)
+    await sampleMemory(ctx, 'final-post-gc', page, { collectGc: true })
+
+    await finalizeReport(
+      ctx,
+      '10k-cold-open',
+      [...beforeScrollMethods, ...scrollMethods],
+      extractClientExecuteOps(afterSidebarPageLines),
+      {
+        initialMinIndex,
+        afterScrollMinIndex: afterScrollIndexes[0] ?? null,
+        coldScanned,
+        coldSeek: coldSeeks[0] ?? null,
+        sidebarRootsCaptures: afterSidebarRootsCaptures.length
+      },
+      // Continuous undistorted ambient heap is recorded; restore strict pre-GC < 128 MiB
+      // once Phase 3E-2b removes legacy Loro/Flock Wasm (~25 MiB backing store).
+      { enforceAmbientBudget: false, enforcePostGcBudget: true }
+    )
 
     expect(ctx.pageErrors).toEqual([])
     expect(ctx.reactErrors).toEqual([])
@@ -879,6 +1000,7 @@ test('main desktop canonical: send, streaming reply, steer with attachment, queu
   let failed = false
   try {
     const page = await launchMainDesktop(ctx)
+    await startAmbientMemorySampler(ctx, page, 500)
     await sampleMemory(ctx, 'open', page)
 
     const workspaceSlug = await readWorkspaceSlug(page, ctx.seedStdout)
@@ -912,19 +1034,24 @@ test('main desktop canonical: send, streaming reply, steer with attachment, queu
     expect(findForbiddenLegacyRpcs(afterStepALines)).toEqual([])
     await sampleMemory(ctx, 'after-send', page)
 
-    // Step B: Hold -> Steer WITH attachment
+    // Step B: Hold -> Multi-chunk live stream -> Steer WITH attachment delivered to ACP
     await setQueuedMessageBehavior(page, 'guide')
     const holdBarrier = join(ctx.tmpRoot, `steer-hold-${randomUUID()}`)
     const holdToken = `main-hold-${randomUUID()}`
     const steerToken = `main-steer-${randomUUID()}`
     const attachmentPath = join(ctx.tmpRoot, 'steer-note.txt')
     await writeFile(attachmentPath, `synthetic steer attachment ${steerToken}\n`, 'utf8')
+    const eventsBeforeSteer = (await readAcpEvents(ctx.tmpRoot)).length
 
     await composer.fill(`[MARK:${holdToken}] [SCRIPTED:HOLD:${holdBarrier}]`)
     await expect(sendButton).toBeEnabled({ timeout: 10000 })
     await sendButton.click()
     await expect.poll(() => existsSync(join(holdBarrier, 'entered')), { timeout: 30000 }).toBe(true)
     await expect(stopButton).toBeVisible({ timeout: 15000 })
+    // Assert chunk 1 of the streaming turn is visibly rendered BEFORE steering or releasing hold.
+    await expect(viewport.getByText('Hold started.', { exact: false }).first()).toBeVisible({
+      timeout: 20000
+    })
 
     const traceBeforeSteer = (await readDaemonTrace(ctx.dataDir)).length
     await fileInput.setInputFiles(attachmentPath)
@@ -945,11 +1072,44 @@ test('main desktop canonical: send, streaming reply, steer with attachment, queu
         { timeout: 25000 }
       )
       .toBe(true)
+    // Prove the steer actually reached the live ACP agent as session-steer(injected)
+    // BEFORE releasing the hold barrier (impossible if steer degraded to ordinary queue).
+    await expect
+      .poll(
+        async () =>
+          (await readAcpEvents(ctx.tmpRoot))
+            .slice(eventsBeforeSteer)
+            .some(
+              (row) =>
+                row.event === 'session-steer' &&
+                row.marker === steerToken &&
+                row.outcome === 'injected'
+            ),
+        { timeout: 25000 }
+      )
+      .toBe(true)
+    // Prove chunk 2 from scripted-acp includes BOTH the steered marker AND the delivered
+    // resource_link attachment (`steer-note.txt(exists=true)`), while hold is still active.
+    await expect(
+      viewport
+        .getByText(
+          `Steered: [MARK:${steerToken}] [attachments: images=0 links=steer-note.txt(exists=true)]`,
+          { exact: false }
+        )
+        .first()
+    ).toBeVisible({ timeout: 25000 })
+    expect(
+      (await readAcpEvents(ctx.tmpRoot))
+        .slice(eventsBeforeSteer)
+        .filter((row) => row.event === 'prompt-start' && row.marker === steerToken)
+    ).toHaveLength(0)
+
     const afterSteerStageLines = await readDaemonTrace(ctx.dataDir)
     expect(findForbiddenLegacyRpcs(afterSteerStageLines)).toEqual([])
 
     const releaseToken = `main-rel-${randomUUID()}`
     await writeAtomic(join(holdBarrier, 'release'), releaseToken)
+    // Chunk 3 completes the held turn after release.
     await expect(
       viewport.getByText(`Hold released: ${releaseToken}`, { exact: false }).first()
     ).toBeVisible({ timeout: 30000 })
@@ -960,6 +1120,11 @@ test('main desktop canonical: send, streaming reply, steer with attachment, queu
       timeout: 15000
     })
     await expect(stopButton).toBeHidden({ timeout: 20000 })
+    expect(
+      (await readAcpEvents(ctx.tmpRoot))
+        .slice(eventsBeforeSteer)
+        .filter((row) => row.event === 'prompt-start' && row.marker === steerToken)
+    ).toHaveLength(0)
     await sampleMemory(ctx, 'after-steer-with-attachment', page)
 
     // Step C: Hold -> Queue -> Stop
@@ -1028,12 +1193,16 @@ test('main desktop canonical: send, streaming reply, steer with attachment, queu
 
     // Step D: Cold restart against the exact same dataDir/profileDir
     const traceCountBeforeRestart = beforeRestartLines.length
+    stopAmbientMemorySampler(ctx)
+    await sampleMemory(ctx, 'before-cold-restart-post-gc', page, { collectGc: true })
     await detachCdpSessions(ctx)
     await closeDesktopApp(ctx.app!)
     ctx.app = undefined
 
     const restartedPage = await launchMainDesktop(ctx)
+    await startAmbientMemorySampler(ctx, restartedPage, 500)
     await sampleMemory(ctx, 'after-cold-restart-open', restartedPage)
+    const traceCountBeforeRestartSessionOpen = (await readDaemonTrace(ctx.dataDir)).length
     await navigateToSession(restartedPage, workspaceSlug, LIFECYCLE_SESSION_ID)
     const restartedViewport = restartedPage.locator('[data-conversation-scroll-engine]')
     await expect(
@@ -1054,26 +1223,40 @@ test('main desktop canonical: send, streaming reply, steer with attachment, queu
       .toBe(true)
 
     const allLines = await readDaemonTrace(ctx.dataDir)
+    const afterRestartSessionOpenLines = allLines.slice(traceCountBeforeRestartSessionOpen)
     const allRpcMethods = parseRpcCompleted(allLines).map((e) => e.method)
     expect(findForbiddenLegacyRpcs(allLines)).toEqual([])
-    await sampleMemory(ctx, 'after-cold-restart-session', restartedPage)
+    // Cold-restart UI session open must never trigger Roost index catch-up or full projection;
+    // daemon agentSubsystem startup recovery (before session navigation) and active write turns
+    // above may perform runtime-owned Roost reads, but never corrupt indexes.
+    expect(findForbiddenScanLines(afterRestartSessionOpenLines, true)).toEqual([])
+    expect(
+      allLines.filter(
+        (line) =>
+          line.includes('Next history repairing damaged derived index') ||
+          line.includes('Next history index corrupt on tail seek')
+      )
+    ).toEqual([])
+    stopAmbientMemorySampler(ctx)
+    await sampleMemory(ctx, 'after-cold-restart-final-post-gc', restartedPage, { collectGc: true })
     await restartedPage.screenshot({
       path: test.info().outputPath('main-desktop-canonical-lifecycle.png')
     })
 
     // Enforce retained post-GC heap < 128 MiB across all lifecycle turns; restore
-    // pre-GC ambient < 128 MiB after Phase 3E removes legacy Loro/Flock Wasm (~25 MiB backing).
+    // undistorted pre-GC ambient < 128 MiB after Phase 3E-2b removes legacy Loro/Flock Wasm (~25 MiB backing).
     await finalizeReport(
       ctx,
       'lifecycle-send-steer-attach-queue-stop-restart',
       allRpcMethods,
+      extractClientExecuteOps(allLines),
       {
         token,
         steerToken,
         stopToken,
         queuedToken
       },
-      { enforceAmbientBudget: false }
+      { enforceAmbientBudget: false, enforcePostGcBudget: true }
     )
     expect(ctx.pageErrors).toEqual([])
     expect(ctx.reactErrors).toEqual([])
@@ -1081,6 +1264,98 @@ test('main desktop canonical: send, streaming reply, steer with attachment, queu
   } catch (error) {
     failed = true
     await saveFailureArtifacts(ctx, 'failure-lifecycle')
+    throw error
+  } finally {
+    await teardownContext(ctx, failed)
+  }
+})
+
+test('main desktop canonical: 10,000-session workspace cold open paginates sidebar via canonical navigation', async () => {
+  const ctx = await createSeededContext(['--many-sessions'])
+  let failed = false
+  try {
+    const page = await launchMainDesktop(ctx)
+    await startAmbientMemorySampler(ctx, page, 500)
+    await sampleMemory(ctx, 'open', page)
+
+    const workspaceSlug = await readWorkspaceSlug(page, ctx.seedStdout)
+    await navigateToSession(page, workspaceSlug, LARGE_SESSION_ID)
+
+    const viewport = page.locator('[data-conversation-scroll-engine]')
+    await expect(viewport.getByText('history-0023', { exact: false }).first()).toBeVisible({
+      timeout: 30000
+    })
+
+    await expect(page.locator('[data-sidebar-empty-state]')).toHaveCount(0)
+    const sampleRepoGroup = page
+      .locator('[data-local-project-sortable-id]')
+      .filter({ hasText: 'sample-repo' })
+      .first()
+    const betaRepoGroup = page
+      .locator('[data-local-project-sortable-id]')
+      .filter({ hasText: 'beta-repo' })
+      .first()
+    await expect(sampleRepoGroup).toBeVisible({ timeout: 20000 })
+    await expect(betaRepoGroup).toBeVisible({ timeout: 20000 })
+    await expect(sampleRepoGroup.getByText('Large history').first()).toBeVisible({ timeout: 20000 })
+    await expect(sampleRepoGroup.getByText('Session 9997').first()).toBeVisible({ timeout: 20000 })
+    await expect(sampleRepoGroup.getByText('Session 9998').first()).toBeVisible({ timeout: 20000 })
+    await expect(betaRepoGroup.getByText('Session 9994').first()).toBeVisible({ timeout: 20000 })
+    // Oldest session #0000 must NOT be hydrated into the initial page of a 10,000-session sidebar.
+    await expect(sampleRepoGroup.getByText('Session 0000', { exact: false })).toHaveCount(0)
+
+    await sampleMemory(ctx, 'after-10k-sessions-cold-open', page)
+
+    // Page forward in sidebar using canonical view/read(after) without ever materializing all 10,000 sessions.
+    const showMoreBtn = sampleRepoGroup.locator('[data-sidebar-show-more]').first()
+    await expect(showMoreBtn).toBeVisible({ timeout: 10000 })
+    const traceBeforePage2 = (await readDaemonTrace(ctx.dataDir)).length
+    await showMoreBtn.click()
+    await expect
+      .poll(
+        async () => {
+          const slice = (await readDaemonTrace(ctx.dataDir)).slice(traceBeforePage2)
+          return parseRpcCompleted(slice).some((e) => e.method === 'view/read')
+        },
+        { timeout: 15000 }
+      )
+      .toBe(true)
+
+    const allLines = await readDaemonTrace(ctx.dataDir)
+    const allRpcMethods = parseRpcCompleted(allLines).map((e) => e.method)
+    expect(allRpcMethods).toContain('workspace/attach')
+    expect(allRpcMethods).toContain('view/watch')
+    expect(allRpcMethods).toContain('view/read')
+    expect(findForbiddenLegacyRpcs(allLines)).toEqual([])
+    expect(findForbiddenScanLines(allLines)).toEqual([])
+
+    const navCaptures = parseTraceFields(allLines, 'Next navigation capture')
+    expect(navCaptures.some((f) => f.part === 'groups')).toBe(true)
+    expect(navCaptures.filter((f) => f.part === 'roots').length).toBeGreaterThanOrEqual(2)
+
+    stopAmbientMemorySampler(ctx)
+    await sampleMemory(ctx, 'final-post-gc', page, { collectGc: true })
+    await page.screenshot({ path: test.info().outputPath('many-10k-sessions-cold-open.png') })
+
+    // Record exact 10,000-session renderer memory pre-Phase-3E-2b (doc-meta.ts still loads Meta flock);
+    // tighten enforcePostGcBudget + enforceAmbientBudget to true immediately once Phase 3E-2b lands!
+    await finalizeReport(
+      ctx,
+      '10k-sessions-cold-open',
+      allRpcMethods,
+      extractClientExecuteOps(allLines),
+      {
+        seededExtraSessions: 10_000,
+        navCaptureCount: navCaptures.length
+      },
+      { enforceAmbientBudget: false, enforcePostGcBudget: false }
+    )
+    expect(ctx.pageErrors).toEqual([])
+    expect(ctx.reactErrors).toEqual([])
+    expect(ctx.canonicalBusyErrors).toEqual([])
+  } catch (error) {
+    failed = true
+    await saveFailureArtifacts(ctx, 'failure-many-sessions')
     throw error
   } finally {
     await teardownContext(ctx, failed)

@@ -411,6 +411,8 @@ export interface CanonicalStageAttachmentsRequest {
   readonly mode: CanonicalWorkspaceSendMode
   readonly expectedTurnId?: string
   readonly quotes?: readonly CanonicalQuote[]
+  readonly runConfig?: CanonicalTurnRunConfig
+  readonly createSession?: CanonicalCreateSessionParams
   readonly attachments: readonly CanonicalWorkspaceAttachmentUpload[]
 }
 
@@ -2347,6 +2349,12 @@ export function createCanonicalWorkspaceClient(
     }
     if (request.quotes && request.quotes.length > 0) {
       beginParams.quotes = request.quotes.map(({ id, text }) => ({ id, text }))
+    }
+    if (request.runConfig !== undefined) {
+      beginParams.runConfig = request.runConfig
+    }
+    if (request.createSession !== undefined) {
+      beginParams.createSession = request.createSession
     }
     try {
       await bridge.request(METHOD_ATTACHMENT_STAGE, beginParams, { timeoutMs })
