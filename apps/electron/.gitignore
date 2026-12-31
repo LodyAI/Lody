@@ -7,3 +7,4 @@ out
 *.log*
 .sparkle-local
 src/renderer/src/next/generated
+src/renderer/src/generated/lody-next-wasm

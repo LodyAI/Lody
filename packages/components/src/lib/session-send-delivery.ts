@@ -32,6 +32,7 @@ import {
 } from './encrypted-dispatch-outcome';
 import { throwIfSendAborted } from './session-send-resources';
 import type { SessionHistoryReader } from '@lody/shared/session-data';
+import { getCanonicalWorkspaceTransportProvider } from '../providers/canonical-app-server-registry';
 
 const log = debug('lody:session-send');
 
@@ -72,6 +73,7 @@ export type SessionSendRuntime = Pick<
 } & Partial<
     Pick<
       WorkspaceRuntime,
+      | 'workspaceId'
       | 'nativeEngine'
       | 'isMachineRpcUnreachable'
       | 'isLocalControlMachine'
@@ -831,11 +833,20 @@ export async function cancelSessionTurn(
   const existing = await runtime.repo.getDocMeta(roomId);
   if (isLoroRepoDocDeleted(existing)) return;
   const meta = existing?.meta as SessionMeta | undefined;
+  const isInterrupt = options.mode === 'interrupt';
+  if (!isInterrupt && meta?.historyBackend === 'roost' && runtime.workspaceId) {
+    const canonicalInput = getCanonicalWorkspaceTransportProvider()?.createInputTransport?.(
+      runtime.workspaceId
+    );
+    if (canonicalInput) {
+      await canonicalInput.stopTurn(sessionId, turnId);
+      return;
+    }
+  }
   const resolvedMachineId = options.machineId ?? (meta?.machineId as MachineId | undefined);
   const machine = resolvedMachineId
     ? await runtime.repo.getDocMeta(getMachineRoomId(resolvedMachineId))
     : undefined;
-  const isInterrupt = options.mode === 'interrupt';
   const supportsInbox = machineSupportsProtocolCapability(
     machine?.meta,
     MACHINE_PROTOCOL_CAPABILITIES.operationInbox,

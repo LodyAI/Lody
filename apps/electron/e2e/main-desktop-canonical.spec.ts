@@ -1,0 +1,930 @@
+import { execFile } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { existsSync } from 'node:fs'
+import {
+  appendFile,
+  cp,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  writeFile
+} from 'node:fs/promises'
+import { createServer } from 'node:net'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { promisify } from 'node:util'
+import {
+  test,
+  expect,
+  _electron,
+  type CDPSession,
+  type ElectronApplication,
+  type Page
+} from '../../../e2e/node_modules/@playwright/test'
+
+const execFileAsync = promisify(execFile)
+const executablePath = require('electron') as string
+const electronDir = resolve(__dirname, '..')
+const repoRoot = resolve(electronDir, '../..')
+const mainEntry = join(electronDir, 'out/main/index.js')
+const nextSeedScript = 'apps/cli-rs/parity-e2e/next-seed.mts'
+const tsResolveHook = './apps/electron/scripts/node-test-ts-resolve.mjs'
+
+const defaultTargetBin = (name: string) => join(repoRoot, 'apps/cli-rs/target/debug', name)
+const appServerBin = process.env.LODY_APP_SERVER_BIN?.trim() || defaultTargetBin('lody-app-server')
+const rustCliBin =
+  process.env.LODY_PARITY_RUST_BIN?.trim() ||
+  process.env.LODY_RUST_CLI_BIN?.trim() ||
+  defaultTargetBin('lody')
+const scriptedAcpBin =
+  process.env.LODY_SCRIPTED_ACP_BIN?.trim() || join(dirname(appServerBin), 'lody-scripted-acp')
+
+const LARGE_SESSION_ID = 'next-large'
+const LIFECYCLE_SESSION_ID = 'next-session-58'
+const OLDEST_LARGE_MARKER = 'history-0000'
+const NEWEST_LARGE_MARKER = 'history-9999'
+const MAX_RENDERER_BYTES = 128 * 1024 * 1024
+const MAX_ROOST_COLD_CANDIDATES = 48
+const RUST_LOG_FILTER =
+  'warn,lody_app_server::router_dispatch=debug,lody_app_server::next=debug,lody_client::desktop_workspace=debug,lody_client::roost_index_client=debug,lody_engine::session_loro::roost=debug'
+
+const FORBIDDEN_LEGACY_RPC_NAMES = new Set([
+  'nextReady',
+  'nextCall',
+  'nextStop',
+  'nextAttachments',
+  'roostReadSnapshot',
+  'roostAppendTurn'
+])
+
+const FORBIDDEN_SCAN_MESSAGES = [
+  'Desktop Roost index catch-up',
+  'Roost full room projection',
+  'Next history repairing damaged derived index',
+  'Next history index corrupt on tail seek'
+]
+
+test.setTimeout(240000)
+
+interface MemorySample {
+  stage: string
+  js: number
+  embedder: number
+  backing: number
+  bytes: number
+  workingSetMiB: number | null
+}
+
+interface TraceRecord {
+  target?: unknown
+  message?: unknown
+  fields?: Record<string, unknown>
+}
+
+interface RpcCompletedEvent {
+  target: string
+  method: string
+  op: string
+  workspaceId: string
+  sessionId: string
+  durationMs: number | null
+}
+
+interface AcpEvent {
+  pid: number
+  event: string
+  session_id?: string
+  mode?: string
+  marker?: string
+  outcome?: string
+  stop_reason?: string
+}
+
+interface CanonicalReport {
+  test: string
+  peakLogicalBytes: number
+  peakLogicalMiB: number
+  peakWorkingSetMiB: number | null
+  samples: MemorySample[]
+  rpcMethods: string[]
+  details: Record<string, unknown>
+}
+
+function getFreePort(): Promise<number> {
+  return new Promise((resolvePort, reject) => {
+    const server = createServer()
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address()
+      if (!addr || typeof addr === 'string') {
+        server.close(() => reject(new Error('Failed to bind ephemeral port')))
+        return
+      }
+      server.close(() => resolvePort(addr.port))
+    })
+    server.on('error', reject)
+  })
+}
+
+function buildMainDesktopEnv(
+  homeDir: string,
+  dataDir: string,
+  extra: Record<string, string> = {}
+): Record<string, string> {
+  const env: Record<string, string> = {}
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined) continue
+    if (key.startsWith('LODY_') || key.startsWith('VITE_')) continue
+    env[key] = value
+  }
+  const built: Record<string, string> = {
+    ...env,
+    HOME: homeDir,
+    LODY_PLATFORM: 'local',
+    LODY_DESKTOP_APP_SERVER: '1',
+    LODY_CLI_RUNTIME: 'rust-strict',
+    LODY_E2E: '1',
+    LODY_E2E_SHOW_WINDOW: '1',
+    LODY_DATA_DIR: dataDir,
+    LODY_APP_SERVER_BIN: appServerBin,
+    LODY_PARITY_RUST_BIN: rustCliBin,
+    LODY_RUST_CLI_BIN: rustCliBin,
+    LODY_SCRIPTED_ACP_BIN: scriptedAcpBin,
+    LODY_ELECTRON_DISABLE_SHELL_ENV: '1',
+    LODY_ELECTRON_DISABLE_SYSTEM_PROXY_ENV: '1',
+    LODY_ELECTRON_PLAINTEXT_AUTH_STORAGE: '1',
+    RUST_LOG: RUST_LOG_FILTER,
+    ...extra
+  }
+  delete built.LODY_NEXT
+  return built
+}
+
+function writeAtomic(filePath: string, content: string): Promise<void> {
+  const tmpPath = `${filePath}.${randomUUID()}.tmp`
+  return writeFile(tmpPath, content, 'utf8').then(() => rename(tmpPath, filePath))
+}
+
+function parseTraceRecords(lines: string[]): TraceRecord[] {
+  const records: TraceRecord[] = []
+  for (const line of lines) {
+    try {
+      const parsed = JSON.parse(line) as TraceRecord
+      if (parsed && typeof parsed === 'object') records.push(parsed)
+    } catch {
+      // Ignore partial or non-JSON log lines.
+    }
+  }
+  return records
+}
+
+function parseTraceFields(lines: string[], message: string): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = []
+  for (const record of parseTraceRecords(lines)) {
+    if (record.message === message && record.fields && typeof record.fields === 'object') {
+      out.push(record.fields)
+    }
+  }
+  return out
+}
+
+function parseRpcCompleted(lines: string[]): RpcCompletedEvent[] {
+  const out: RpcCompletedEvent[] = []
+  for (const record of parseTraceRecords(lines)) {
+    if (record.message !== 'rpc completed') continue
+    if (record.target !== 'lody_app_server::router_dispatch') continue
+    const fields = record.fields ?? {}
+    out.push({
+      target: String(record.target),
+      method: typeof fields.method === 'string' ? fields.method : '',
+      op: typeof fields.op === 'string' ? fields.op : '',
+      workspaceId: typeof fields.workspace_id === 'string' ? fields.workspace_id : '',
+      sessionId: typeof fields.session_id === 'string' ? fields.session_id : '',
+      durationMs: typeof fields.duration_ms === 'number' ? fields.duration_ms : null
+    })
+  }
+  return out
+}
+
+function expectInt(value: unknown, key: string, min = 0, max = Number.MAX_SAFE_INTEGER): number {
+  expect(typeof value, key).toBe('number')
+  expect(Number.isInteger(value), key).toBe(true)
+  expect(value as number, key).toBeGreaterThanOrEqual(min)
+  expect(value as number, key).toBeLessThanOrEqual(max)
+  return value as number
+}
+
+function findForbiddenLegacyRpcs(lines: string[]): string[] {
+  const hits: string[] = []
+  for (const record of parseTraceRecords(lines)) {
+    const fields = record.fields ?? {}
+    for (const candidate of [fields.method, fields.op, fields.action, record.message]) {
+      if (typeof candidate === 'string' && FORBIDDEN_LEGACY_RPC_NAMES.has(candidate)) {
+        hits.push(candidate)
+      }
+    }
+  }
+  return hits
+}
+
+function findForbiddenScanLines(lines: string[]): string[] {
+  return lines.filter((line) => FORBIDDEN_SCAN_MESSAGES.some((msg) => line.includes(msg)))
+}
+
+function parseHistoryIndex(text: string): number | null {
+  const match = text.match(/history-(\d{4})/)
+  return match ? Number.parseInt(match[1]!, 10) : null
+}
+
+function toMiB(bytes: number): number {
+  return Number((bytes / (1024 * 1024)).toFixed(2))
+}
+
+async function readDaemonTrace(dataDir: string): Promise<string[]> {
+  const root = join(dataDir, 'logs')
+  if (!existsSync(root)) return []
+  const files = (await readdir(root)).filter((name) => /^daemon-.*\.jsonl$/.test(name)).sort()
+  const contents = await Promise.all(files.map((name) => readFile(join(root, name), 'utf8')))
+  return contents.join('').split('\n').filter(Boolean)
+}
+
+async function readAcpEvents(tmpRoot: string): Promise<AcpEvent[]> {
+  const eventLog = join(tmpRoot, 'data-aux', 'scripted-acp-events.jsonl')
+  if (!existsSync(eventLog)) return []
+  const raw = await readFile(eventLog, 'utf8')
+  return raw
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as AcpEvent)
+}
+
+async function readWorkspaceSlug(page: Page, seedStdout: string): Promise<string> {
+  const hashMatch = /^#\/([^/?#]+)\//u.exec(new URL(page.url()).hash)
+  if (hashMatch?.[1]) return decodeURIComponent(hashMatch[1])
+  const start = seedStdout.indexOf('{')
+  const end = seedStdout.lastIndexOf('}')
+  if (start >= 0 && end > start) {
+    try {
+      const parsed = JSON.parse(seedStdout.slice(start, end + 1)) as { workspaceId?: unknown }
+      if (typeof parsed.workspaceId === 'string' && parsed.workspaceId.length > 0) {
+        return parsed.workspaceId
+      }
+    } catch {
+      // Fall through to local.
+    }
+  }
+  return 'local'
+}
+
+async function closeDesktopApp(app: ElectronApplication, quitTimeoutMs = 20000): Promise<void> {
+  const child = app.process()
+  const timer = setTimeout(() => child.kill('SIGKILL'), quitTimeoutMs)
+  try {
+    await app.close()
+  } finally {
+    clearTimeout(timer)
+  }
+  expect(child.signalCode).toBeNull()
+  expect(child.exitCode).toBe(0)
+}
+
+async function readRendererWorkingSetMiB(app: ElectronApplication): Promise<number | null> {
+  const metrics = await app
+    .evaluate(({ app: electronApp }) =>
+      electronApp
+        .getAppMetrics()
+        .filter((item) => item.type === 'Tab')
+        .map((item) => item.memory?.workingSetSize ?? 0)
+    )
+    .catch(() => [] as number[])
+  if (!metrics.length) return null
+  const maxKiB = Math.max(...metrics)
+  return maxKiB > 0 ? Number((maxKiB / 1024).toFixed(2)) : null
+}
+
+interface DesktopFixtureContext {
+  tmpRoot: string
+  dataDir: string
+  homeDir: string
+  profileDir: string
+  consoleLogPath: string
+  seedLogPath: string
+  seedStdout: string
+  pageErrors: string[]
+  reactErrors: string[]
+  samples: MemorySample[]
+  cdpSessions: Map<Page, CDPSession>
+  app?: ElectronApplication
+}
+
+async function createSeededContext(seedArgs: string[]): Promise<DesktopFixtureContext> {
+  const tmpRoot = await mkdtemp(join(tmpdir(), 'lody-main-canonical-e2e-'))
+  const dataDir = join(tmpRoot, 'data')
+  const homeDir = join(tmpRoot, 'home')
+  const profileDir = join(tmpRoot, 'profile')
+  const consoleLogPath = join(tmpRoot, 'console.log')
+  const seedLogPath = join(tmpRoot, 'seed.log')
+
+  await mkdir(dataDir, { recursive: true })
+  await mkdir(homeDir, { recursive: true })
+  await mkdir(profileDir, { recursive: true })
+  // Pre-seed completed onboarding state matching apps/electron/src/main/onboarding-state.ts.
+  await writeFile(
+    join(profileDir, 'onboarding-state.json'),
+    JSON.stringify({ completed: true }, null, 2),
+    'utf8'
+  )
+
+  const seedEnv = buildMainDesktopEnv(homeDir, dataDir)
+  expect('LODY_NEXT' in seedEnv).toBe(false)
+
+  const seedResult = await execFileAsync(
+    process.execPath,
+    ['--import', tsResolveHook, nextSeedScript, dataDir, ...seedArgs],
+    {
+      cwd: repoRoot,
+      env: seedEnv,
+      timeout: 120000,
+      maxBuffer: 16 * 1024 * 1024
+    }
+  )
+  await writeFile(seedLogPath, `STDOUT:\n${seedResult.stdout}\nSTDERR:\n${seedResult.stderr}\n`)
+
+  // Isolate live main Desktop daemon logs from seeder logs.
+  const logDir = join(dataDir, 'logs')
+  if (existsSync(logDir)) {
+    await rename(logDir, join(tmpRoot, 'seed-logs'))
+  }
+
+  return {
+    tmpRoot,
+    dataDir,
+    homeDir,
+    profileDir,
+    consoleLogPath,
+    seedLogPath,
+    seedStdout: seedResult.stdout,
+    pageErrors: [],
+    reactErrors: [],
+    samples: [],
+    cdpSessions: new Map()
+  }
+}
+
+async function launchMainDesktop(ctx: DesktopFixtureContext): Promise<Page> {
+  const localHostPort = await getFreePort()
+  const electronEnv = buildMainDesktopEnv(ctx.homeDir, ctx.dataDir, {
+    LODY_E2E_LOCAL_CLI_HOST_PORT: String(localHostPort),
+    LODY_ELECTRON_USER_DATA_DIR: ctx.profileDir
+  })
+  expect('LODY_NEXT' in electronEnv).toBe(false)
+
+  const app = await _electron.launch({
+    executablePath,
+    cwd: electronDir,
+    env: electronEnv,
+    args: [
+      ...(process.platform === 'linux' && (process.env.CI || process.getuid?.() === 0)
+        ? ['--no-sandbox', '--disable-dev-shm-usage']
+        : []),
+      mainEntry,
+      '--user-data-dir=' + ctx.profileDir,
+      '--lang=en-US',
+      '--disable-background-networking',
+      '--no-proxy-server',
+      '--use-mock-keychain',
+      '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1'
+    ],
+    timeout: 60000
+  })
+  ctx.app = app
+
+  const electronCtx = app.context()
+  electronCtx.on('weberror', (err) => {
+    ctx.pageErrors.push(err.error().message)
+  })
+  electronCtx.on('console', (msg) => {
+    const text = msg.text()
+    if (
+      msg.type() === 'error' &&
+      /react error|react-dom|react\.dev\/errors|error occurred in the </i.test(text)
+    ) {
+      ctx.reactErrors.push(text)
+    }
+    void appendFile(ctx.consoleLogPath, `[${msg.type()}] ${text}\n`)
+  })
+
+  const page = await app.firstWindow({ timeout: 60000 })
+  page.on('dialog', (dialog) => {
+    const action = dialog.type() === 'beforeunload' ? dialog.accept() : dialog.dismiss()
+    void action.catch(() => undefined)
+  })
+
+  // Confirm real main.tsx Desktop (never parallel src/renderer/src/next/ shell).
+  await expect(page.locator('#chat-prompt')).toBeEditable({ timeout: 45000 })
+  expect(await page.locator('[data-testid="next-connection"]').count()).toBe(0)
+
+  await expect
+    .poll(
+      async () =>
+        page.evaluate(async () => {
+          const bridge = (
+            window as unknown as {
+              __LODY_E2E_BRIDGE__?: {
+                getState: () => { runtimeReady?: boolean }
+                isAgentStoreReady?: () => Promise<boolean>
+              }
+            }
+          ).__LODY_E2E_BRIDGE__
+          if (!bridge?.getState().runtimeReady) return false
+          return bridge.isAgentStoreReady ? await bridge.isAgentStoreReady() : true
+        }),
+      { timeout: 45000, intervals: [100, 250, 500] }
+    )
+    .toBe(true)
+
+  const bridgeStatus = await page.evaluate(() =>
+    (window as unknown as { ipc?: { invoke: (channel: string) => Promise<unknown> } }).ipc?.invoke(
+      'app.getAppServerBridgeStatus'
+    )
+  )
+  expect(bridgeStatus).toMatchObject({ active: true, bridgeReady: true })
+  expect(await page.locator('[data-testid="next-connection"]').count()).toBe(0)
+
+  return page
+}
+
+async function sampleMemory(
+  ctx: DesktopFixtureContext,
+  stage: string,
+  page: Page
+): Promise<MemorySample> {
+  let cdp = ctx.cdpSessions.get(page)
+  if (!cdp) {
+    cdp = await page.context().newCDPSession(page)
+    ctx.cdpSessions.set(page, cdp)
+  }
+  const {
+    usedSize: js,
+    embedderHeapUsedSize: embedder,
+    backingStorageSize: backing
+  } = await cdp.send('Runtime.getHeapUsage')
+  const bytes = js + embedder + backing
+  const workingSetMiB = ctx.app ? await readRendererWorkingSetMiB(ctx.app) : null
+  const sample: MemorySample = { stage, js, embedder, backing, bytes, workingSetMiB }
+  ctx.samples.push(sample)
+  expect(bytes, `renderer heap at ${stage}`).toBeGreaterThan(0)
+  expect(bytes, `renderer heap at ${stage} (${toMiB(bytes)} MiB)`).toBeLessThan(MAX_RENDERER_BYTES)
+  return sample
+}
+
+async function navigateToSession(
+  page: Page,
+  workspaceSlug: string,
+  sessionId: string
+): Promise<void> {
+  await page.evaluate(
+    async ({ slug, sid }) => {
+      const bridge = (
+        window as unknown as {
+          __LODY_E2E_BRIDGE__?: { navigate: (to: string) => Promise<void> }
+        }
+      ).__LODY_E2E_BRIDGE__
+      if (bridge) {
+        await bridge.navigate(`/${slug}/sessions/${sid}`)
+      } else {
+        window.location.hash = `#/${slug}/sessions/${sid}`
+      }
+    },
+    { slug: workspaceSlug, sid: sessionId }
+  )
+  await expect(page).toHaveURL(new RegExp(`#/[^/]+/sessions/${sessionId}(?:\\?.*)?$`, 'u'), {
+    timeout: 30000
+  })
+  await expect(page.locator(`[data-window-session-stream-ready="${sessionId}"]`)).toBeVisible({
+    timeout: 30000
+  })
+  await expect(page.locator('#chat-prompt')).toBeEditable({ timeout: 20000 })
+  expect(await page.locator('[data-testid="next-connection"]').count()).toBe(0)
+}
+
+async function setQueuedMessageBehavior(page: Page, mode: 'queue' | 'guide'): Promise<void> {
+  const settingsButton = page.getByRole('button', { name: /^(Settings|设置)$/u }).first()
+  await settingsButton.click()
+  const dialog = page
+    .getByRole('dialog')
+    .filter({ has: page.getByRole('navigation', { name: /^(Settings|设置)$/u }) })
+  await expect(dialog).toBeVisible({ timeout: 15000 })
+
+  const group = dialog.getByRole('radiogroup', {
+    name: /^(Queued message behavior|排队消息行为)$/u
+  })
+  const radioName = mode === 'queue' ? /^(Queue|排队)$/u : /^(Steer|引导)$/u
+  const radio = group.getByRole('radio', { name: radioName })
+  await radio.click()
+  await expect(radio).toHaveAttribute('aria-checked', 'true')
+
+  await page.evaluate(() => {
+    const bridge = (window as unknown as { __LODY_E2E_BRIDGE__?: { closeOverlays?: () => void } })
+      .__LODY_E2E_BRIDGE__
+    bridge?.closeOverlays?.()
+  })
+  if (await dialog.isVisible().catch(() => false)) {
+    await page.keyboard.press('Escape')
+    await expect(dialog).toBeHidden({ timeout: 10000 })
+  }
+}
+
+async function readVisibleHistoryIndexes(page: Page): Promise<number[]> {
+  const texts = await page
+    .locator('[data-conversation-scroll-engine] [data-conversation-turn-id]')
+    .evaluateAll((nodes) => nodes.map((node) => node.textContent ?? ''))
+  return texts
+    .map(parseHistoryIndex)
+    .filter((value): value is number => value !== null)
+    .sort((a, b) => a - b)
+}
+
+async function detachCdpSessions(ctx: DesktopFixtureContext): Promise<void> {
+  for (const cdp of ctx.cdpSessions.values()) {
+    await cdp.detach().catch(() => undefined)
+  }
+  ctx.cdpSessions.clear()
+}
+
+async function finalizeReport(
+  ctx: DesktopFixtureContext,
+  testName: string,
+  rpcMethods: string[],
+  details: Record<string, unknown>
+): Promise<CanonicalReport> {
+  const peakLogicalBytes = Math.max(0, ...ctx.samples.map((s) => s.bytes))
+  const workingSets = ctx.samples
+    .map((s) => s.workingSetMiB)
+    .filter((value): value is number => value !== null)
+  const peakWorkingSetMiB = workingSets.length ? Math.max(...workingSets) : null
+  const report: CanonicalReport = {
+    test: testName,
+    peakLogicalBytes,
+    peakLogicalMiB: toMiB(peakLogicalBytes),
+    peakWorkingSetMiB,
+    samples: ctx.samples,
+    rpcMethods: Array.from(new Set(rpcMethods)).sort(),
+    details
+  }
+  const reportPath = test.info().outputPath('main-desktop-canonical-report.json')
+  await writeFile(reportPath, JSON.stringify(report, null, 2), 'utf8')
+  await test
+    .info()
+    .attach('main-desktop-canonical-report.json', {
+      path: reportPath,
+      contentType: 'application/json'
+    })
+    .catch(() => undefined)
+  console.log(
+    `[main-desktop-canonical] ${testName} peakHeap=${report.peakLogicalMiB}MiB workingSet=${report.peakWorkingSetMiB ?? 'n/a'}MiB rpcs=${report.rpcMethods.join(',')}`
+  )
+  return report
+}
+
+async function saveFailureArtifacts(ctx: DesktopFixtureContext, prefix: string): Promise<void> {
+  for (const [index, win] of (ctx.app?.windows() ?? []).entries()) {
+    const shotPath = test.info().outputPath(`${prefix}-${index}.png`)
+    await win
+      .screenshot({ path: shotPath, timeout: 5000 })
+      .then(() =>
+        test.info().attach(`${prefix}-${index}.png`, { path: shotPath, contentType: 'image/png' })
+      )
+      .catch(() => undefined)
+  }
+  if (existsSync(join(ctx.dataDir, 'logs'))) {
+    await cp(join(ctx.dataDir, 'logs'), test.info().outputPath('logs'), { recursive: true }).catch(
+      () => undefined
+    )
+  }
+  if (existsSync(ctx.consoleLogPath)) {
+    await cp(ctx.consoleLogPath, test.info().outputPath('console.log')).catch(() => undefined)
+  }
+  if (existsSync(ctx.seedLogPath)) {
+    await cp(ctx.seedLogPath, test.info().outputPath('seed.log')).catch(() => undefined)
+  }
+}
+
+async function teardownContext(ctx: DesktopFixtureContext, failed: boolean): Promise<void> {
+  await detachCdpSessions(ctx)
+  if (ctx.app) {
+    await closeDesktopApp(ctx.app).catch((closeError) => {
+      if (!failed) throw closeError
+    })
+    ctx.app = undefined
+  }
+  if (!failed && process.env.LODY_E2E_KEEP_TMP !== '1') {
+    await rm(ctx.tmpRoot, { recursive: true, force: true }).catch(() => undefined)
+  } else if (failed) {
+    console.log('[main-desktop-canonical] preserved temp root:', ctx.tmpRoot)
+  }
+}
+
+test('main desktop canonical: 10,000-message session cold open uses bounded Roost paging without full scan', async () => {
+  const ctx = await createSeededContext(['--large'])
+  let failed = false
+  try {
+    const page = await launchMainDesktop(ctx)
+    await sampleMemory(ctx, 'open', page)
+
+    const workspaceSlug = await readWorkspaceSlug(page, ctx.seedStdout)
+    await navigateToSession(page, workspaceSlug, LARGE_SESSION_ID)
+
+    const viewport = page.locator('[data-conversation-scroll-engine]')
+    await expect(viewport.getByText(NEWEST_LARGE_MARKER, { exact: false }).first()).toBeVisible({
+      timeout: 30000
+    })
+    await expect(viewport.getByText(OLDEST_LARGE_MARKER, { exact: false })).toHaveCount(0)
+
+    const initialIndexes = await readVisibleHistoryIndexes(page)
+    expect(initialIndexes.length).toBeGreaterThan(0)
+    expect(initialIndexes).toContain(9999)
+    expect(initialIndexes).not.toContain(0)
+    const initialMinIndex = initialIndexes[0]!
+
+    await sampleMemory(ctx, 'after-10k-cold-open', page)
+    await page.screenshot({ path: test.info().outputPath('large-10k-cold-open.png') })
+
+    // Verify server traces BEFORE scrolling: canonical attach/watch, zero legacy RPCs/scans, bounded tail candidates.
+    await expect
+      .poll(
+        async () => {
+          const methods = new Set(
+            parseRpcCompleted(await readDaemonTrace(ctx.dataDir)).map((e) => e.method)
+          )
+          return methods.has('workspace/attach') && methods.has('view/watch')
+        },
+        { timeout: 15000 }
+      )
+      .toBe(true)
+
+    const beforeScrollLines = await readDaemonTrace(ctx.dataDir)
+    const beforeScrollRpcs = parseRpcCompleted(beforeScrollLines)
+    const beforeScrollMethods = beforeScrollRpcs.map((e) => e.method)
+    expect(beforeScrollMethods).toContain('workspace/attach')
+    expect(beforeScrollMethods).toContain('view/watch')
+    expect(findForbiddenLegacyRpcs(beforeScrollLines)).toEqual([])
+    expect(findForbiddenScanLines(beforeScrollLines)).toEqual([])
+
+    const coldSeeks = parseTraceFields(beforeScrollLines, 'Next history seek')
+    expect(coldSeeks.length).toBe(1)
+    expect(coldSeeks[0]).toMatchObject({ tail: true, partial: true })
+    const coldScanned = expectInt(
+      coldSeeks[0]?.scanned,
+      'cold seek scanned',
+      0,
+      MAX_ROOST_COLD_CANDIDATES
+    )
+    expect(coldScanned).toBeLessThanOrEqual(MAX_ROOST_COLD_CANDIDATES)
+
+    // Scroll upward to trigger loading older messages via canonical view/read.
+    const traceCountBeforeScroll = beforeScrollLines.length
+    await viewport.evaluate((el) => {
+      el.scrollTop = 0
+      el.dispatchEvent(new Event('scroll', { bubbles: false }))
+    })
+
+    await expect
+      .poll(
+        async () => {
+          const indexes = await readVisibleHistoryIndexes(page)
+          return indexes.length > 0 && indexes[0]! < initialMinIndex
+        },
+        { timeout: 60000 }
+      )
+      .toBe(true)
+
+    const afterScrollLines = await readDaemonTrace(ctx.dataDir)
+    const scrollSlice = afterScrollLines.slice(traceCountBeforeScroll)
+    const scrollMethods = parseRpcCompleted(scrollSlice).map((e) => e.method)
+    expect(scrollMethods).toContain('view/read')
+    expect(findForbiddenLegacyRpcs(afterScrollLines)).toEqual([])
+    expect(findForbiddenScanLines(afterScrollLines)).toEqual([])
+
+    const afterScrollIndexes = await readVisibleHistoryIndexes(page)
+    await sampleMemory(ctx, 'after-scroll', page)
+
+    await finalizeReport(ctx, '10k-cold-open', [...beforeScrollMethods, ...scrollMethods], {
+      initialMinIndex,
+      afterScrollMinIndex: afterScrollIndexes[0] ?? null,
+      coldScanned,
+      coldSeek: coldSeeks[0] ?? null
+    })
+    expect(ctx.pageErrors).toEqual([])
+    expect(ctx.reactErrors).toEqual([])
+  } catch (error) {
+    failed = true
+    await saveFailureArtifacts(ctx, 'failure-large')
+    throw error
+  } finally {
+    await teardownContext(ctx, failed)
+  }
+})
+
+test('main desktop canonical: send, streaming reply, steer with attachment, queue, stop, and cold restart', async () => {
+  const ctx = await createSeededContext([])
+  let failed = false
+  try {
+    const page = await launchMainDesktop(ctx)
+    await sampleMemory(ctx, 'open', page)
+
+    const workspaceSlug = await readWorkspaceSlug(page, ctx.seedStdout)
+    await navigateToSession(page, workspaceSlug, LIFECYCLE_SESSION_ID)
+
+    const viewport = page.locator('[data-conversation-scroll-engine]')
+    const composer = page.locator('#chat-prompt')
+    const sendButton = page.getByTestId('composer-send')
+    const stopButton = page.getByTestId('composer-stop')
+    const fileInput = page.locator('input[type="file"][multiple]').first()
+
+    // Step A: Send + streaming reply
+    const token = `main-send-${randomUUID()}`
+    await composer.fill(`[MARK:${token}]`)
+    await expect(sendButton).toBeEnabled({ timeout: 10000 })
+    await sendButton.click()
+    await expect(viewport.getByText(`Echo: [MARK:${token}]`, { exact: false }).first()).toBeVisible(
+      { timeout: 30000 }
+    )
+
+    await expect
+      .poll(
+        async () =>
+          parseRpcCompleted(await readDaemonTrace(ctx.dataDir)).some(
+            (e) => e.method === 'input/submit'
+          ),
+        { timeout: 15000 }
+      )
+      .toBe(true)
+    const afterStepALines = await readDaemonTrace(ctx.dataDir)
+    expect(findForbiddenLegacyRpcs(afterStepALines)).toEqual([])
+    await sampleMemory(ctx, 'after-send', page)
+
+    // Step B: Hold -> Steer WITH attachment
+    await setQueuedMessageBehavior(page, 'guide')
+    const holdBarrier = join(ctx.tmpRoot, `steer-hold-${randomUUID()}`)
+    const holdToken = `main-hold-${randomUUID()}`
+    const steerToken = `main-steer-${randomUUID()}`
+    const attachmentPath = join(ctx.tmpRoot, 'steer-note.txt')
+    await writeFile(attachmentPath, `synthetic steer attachment ${steerToken}\n`, 'utf8')
+
+    await composer.fill(`[MARK:${holdToken}] [SCRIPTED:HOLD:${holdBarrier}]`)
+    await expect(sendButton).toBeEnabled({ timeout: 10000 })
+    await sendButton.click()
+    await expect.poll(() => existsSync(join(holdBarrier, 'entered')), { timeout: 30000 }).toBe(true)
+    await expect(stopButton).toBeVisible({ timeout: 15000 })
+
+    await fileInput.setInputFiles(attachmentPath)
+    await composer.fill(`[MARK:${steerToken}]`)
+    await expect(sendButton).toBeEnabled({ timeout: 15000 })
+    await sendButton.click()
+
+    await expect
+      .poll(
+        async () => {
+          const methods = new Set(
+            parseRpcCompleted(await readDaemonTrace(ctx.dataDir)).map((e) => e.method)
+          )
+          return methods.has('attachment/stage') && methods.has('input/submit')
+        },
+        { timeout: 25000 }
+      )
+      .toBe(true)
+    const afterSteerStageLines = await readDaemonTrace(ctx.dataDir)
+    expect(findForbiddenLegacyRpcs(afterSteerStageLines)).toEqual([])
+
+    const releaseToken = `main-rel-${randomUUID()}`
+    await writeAtomic(join(holdBarrier, 'release'), releaseToken)
+    await expect(
+      viewport.getByText(`Hold released: ${releaseToken}`, { exact: false }).first()
+    ).toBeVisible({ timeout: 30000 })
+    await expect(viewport.getByText(`[MARK:${steerToken}]`, { exact: false }).first()).toBeVisible({
+      timeout: 30000
+    })
+    await expect(viewport.getByText('steer-note.txt', { exact: false }).first()).toBeVisible({
+      timeout: 15000
+    })
+    await expect(stopButton).toBeHidden({ timeout: 20000 })
+    await sampleMemory(ctx, 'after-steer-with-attachment', page)
+
+    // Step C: Hold -> Queue -> Stop
+    await setQueuedMessageBehavior(page, 'queue')
+    const stopBarrier = join(ctx.tmpRoot, `stop-hold-${randomUUID()}`)
+    const stopToken = `main-stop-${randomUUID()}`
+    const queuedToken = `main-queue-${randomUUID()}`
+    const eventsBeforeStopHold = (await readAcpEvents(ctx.tmpRoot)).length
+
+    await composer.fill(`[MARK:${stopToken}] [SCRIPTED:HOLD:${stopBarrier}]`)
+    await expect(sendButton).toBeEnabled({ timeout: 10000 })
+    await sendButton.click()
+    await expect.poll(() => existsSync(join(stopBarrier, 'entered')), { timeout: 30000 }).toBe(true)
+    const stopAcpSessionId = (await readFile(join(stopBarrier, 'entered'), 'utf8')).trim()
+    expect(stopAcpSessionId.length).toBeGreaterThan(0)
+    await expect(stopButton).toBeVisible({ timeout: 15000 })
+
+    const traceBeforeQueue = (await readDaemonTrace(ctx.dataDir)).length
+    await composer.fill(`[MARK:${queuedToken}]`)
+    await expect(sendButton).toBeEnabled({ timeout: 10000 })
+    await sendButton.click()
+    const queuedRow = page.locator('[data-message-queue-row]').filter({ hasText: queuedToken })
+    await expect(queuedRow).toBeVisible({ timeout: 20000 })
+    await expect
+      .poll(
+        async () =>
+          parseRpcCompleted((await readDaemonTrace(ctx.dataDir)).slice(traceBeforeQueue)).some(
+            (e) => e.method === 'input/submit'
+          ),
+        { timeout: 15000 }
+      )
+      .toBe(true)
+
+    await expect(stopButton).toBeVisible({ timeout: 15000 })
+    await stopButton.click()
+    await expect(stopButton).toBeHidden({ timeout: 25000 })
+
+    await expect
+      .poll(
+        async () => {
+          const events = (await readAcpEvents(ctx.tmpRoot)).slice(eventsBeforeStopHold)
+          const cancelled = events.some(
+            (row) => row.event === 'session-cancel' && row.session_id === stopAcpSessionId
+          )
+          const ended = events.filter(
+            (row) => row.event === 'prompt-end' && row.marker === stopToken
+          )
+          return cancelled && ended.length === 1 && ended[0]?.stop_reason === 'cancelled'
+        },
+        { timeout: 25000 }
+      )
+      .toBe(true)
+
+    await expect
+      .poll(
+        async () =>
+          parseRpcCompleted(await readDaemonTrace(ctx.dataDir)).some(
+            (e) => e.method === 'turn/stop'
+          ),
+        { timeout: 15000 }
+      )
+      .toBe(true)
+    const beforeRestartLines = await readDaemonTrace(ctx.dataDir)
+    expect(findForbiddenLegacyRpcs(beforeRestartLines)).toEqual([])
+    await sampleMemory(ctx, 'after-queue-stop', page)
+
+    // Step D: Cold restart against the exact same dataDir/profileDir
+    const traceCountBeforeRestart = beforeRestartLines.length
+    await detachCdpSessions(ctx)
+    await closeDesktopApp(ctx.app!)
+    ctx.app = undefined
+
+    const restartedPage = await launchMainDesktop(ctx)
+    await sampleMemory(ctx, 'after-cold-restart-open', restartedPage)
+    await navigateToSession(restartedPage, workspaceSlug, LIFECYCLE_SESSION_ID)
+    const restartedViewport = restartedPage.locator('[data-conversation-scroll-engine]')
+    await expect(
+      restartedViewport.getByText(`[MARK:${token}]`, { exact: false }).first()
+    ).toBeVisible({ timeout: 30000 })
+    await expect(
+      restartedViewport.getByText(`[MARK:${steerToken}]`, { exact: false }).first()
+    ).toBeVisible({ timeout: 30000 })
+
+    await expect
+      .poll(
+        async () =>
+          parseRpcCompleted(
+            (await readDaemonTrace(ctx.dataDir)).slice(traceCountBeforeRestart)
+          ).some((e) => e.method === 'view/watch'),
+        { timeout: 15000 }
+      )
+      .toBe(true)
+
+    const allLines = await readDaemonTrace(ctx.dataDir)
+    const allRpcMethods = parseRpcCompleted(allLines).map((e) => e.method)
+    expect(findForbiddenLegacyRpcs(allLines)).toEqual([])
+    await sampleMemory(ctx, 'after-cold-restart-session', restartedPage)
+    await restartedPage.screenshot({
+      path: test.info().outputPath('main-desktop-canonical-lifecycle.png')
+    })
+
+    await finalizeReport(ctx, 'lifecycle-send-steer-attach-queue-stop-restart', allRpcMethods, {
+      token,
+      steerToken,
+      stopToken,
+      queuedToken
+    })
+    expect(ctx.pageErrors).toEqual([])
+    expect(ctx.reactErrors).toEqual([])
+  } catch (error) {
+    failed = true
+    await saveFailureArtifacts(ctx, 'failure-lifecycle')
+    throw error
+  } finally {
+    await teardownContext(ctx, failed)
+  }
+})

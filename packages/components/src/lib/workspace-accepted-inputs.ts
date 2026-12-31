@@ -7,10 +7,12 @@ import {
   machineSupportsSessionInputDispatch,
   normalizeSessionInputBlocks,
   type MachineMeta,
+  type MessageQueueItem,
   type SessionMeta,
   type SessionId,
 } from '@lody/shared';
 import i18next from 'i18next';
+import { createAppServerInputPorts } from './app-server-input-owner';
 import { createAcceptedSessionInputs, SessionInputNotSentError } from './session-accepted-inputs';
 import { createSessionInputStorage } from './session-input-storage';
 import { assertProtectedAttachmentReferences } from './encrypted-session-attachment';
@@ -26,8 +28,80 @@ import {
 } from './session-send-delivery';
 import type { PendingSessionSend } from './session-pending-sends';
 import { throwIfSendAborted } from './session-send-resources';
+import {
+  getCanonicalWorkspaceTransportProvider,
+  type CanonicalWorkspaceAttachmentDescriptor,
+  type CanonicalWorkspaceAttachmentUpload,
+  type CanonicalWorkspaceSendMode,
+} from '../providers/canonical-app-server-registry';
 
 type InputPorts = Parameters<typeof createAcceptedSessionInputs>[0];
+
+function extractTextFromBlocks(blocks: unknown): string {
+  if (!Array.isArray(blocks)) return '';
+  return blocks
+    .flatMap((block) => {
+      if (
+        block &&
+        typeof block === 'object' &&
+        (block as { type?: unknown }).type === 'text' &&
+        typeof (block as { text?: unknown }).text === 'string'
+      ) {
+        return [(block as { text: string }).text];
+      }
+      return [];
+    })
+    .join('\n');
+}
+
+function extractCanonicalText(send: PendingSessionSend): string {
+  const prompt = send.entry.inputConfig?.prompt;
+  if (typeof prompt === 'string' && prompt.length > 0) return prompt;
+  const fromBlocks = extractTextFromBlocks(send.entry.inputConfig?.inputBlocks);
+  if (fromBlocks.length > 0) return fromBlocks;
+  const fromItems = extractTextFromBlocks(send.entry.items);
+  if (fromItems.length > 0) return fromItems;
+  if (send.queue) {
+    const acpConfig = send.queue.acpSessionConfig;
+    if (
+      acpConfig &&
+      typeof acpConfig === 'object' &&
+      typeof (acpConfig as { prompt?: unknown }).prompt === 'string'
+    ) {
+      const queuedPrompt = (acpConfig as { prompt: string }).prompt;
+      if (queuedPrompt.length > 0) return queuedPrompt;
+    }
+    if (typeof send.queue.task === 'string' && send.queue.task.length > 0) {
+      return send.queue.task;
+    }
+  }
+  return '';
+}
+
+function mapCanonicalDelivery(delivery: PendingSessionSend['delivery']): {
+  mode: CanonicalWorkspaceSendMode;
+  expectedTurnId?: string;
+} {
+  switch (delivery.kind) {
+    case 'dispatch':
+      return delivery.interruptTurnId
+        ? { mode: 'interruptAndSend', expectedTurnId: delivery.interruptTurnId }
+        : { mode: 'send' };
+    case 'guide':
+      return { mode: 'steer', expectedTurnId: delivery.expectedTurnId };
+    case 'queue':
+      return { mode: 'queue' };
+    case 'history':
+      throw new SessionInputNotSentError(
+        'History-only send is not supported on canonical transport'
+      );
+  }
+}
+
+function sanitizeAttachmentFileName(raw: string): string {
+  const base = raw.split(/[/\\]/).pop()?.trim() ?? '';
+  return base.length > 0 ? base : 'attachment';
+}
 
 /** Own ready Roost input for one workspace. The host supplies its existing document and RPC ports. */
 export function createWorkspaceAcceptedInputs(args: {
@@ -48,6 +122,187 @@ export function createWorkspaceAcceptedInputs(args: {
   const text = (key: string) => i18next.t(key) ?? key;
   if (runtime.contentMode === 'e2ee' && !args.localIdentity)
     throw new Error('e2ee_local_identity_required');
+  const canonicalInput =
+    getCanonicalWorkspaceTransportProvider()?.createInputTransport?.(args.workspaceId) ?? null;
+
+  if (canonicalInput) {
+    // `createMemoryInputEchoStore` intentionally strips `attachment.source` from
+    // echo rows; retain live Blob handles here only until submit/cancel settles
+    // so retries after a staging failure can still upload the original bytes.
+    const pendingAttachmentSources = new Map<string, Map<string, Blob>>();
+    const stashAttachmentSources = (send: Pick<PendingSessionSend, 'id' | 'attachments'>) => {
+      const blobs = new Map<string, Blob>();
+      for (const attachment of send.attachments) {
+        if (attachment.source) blobs.set(attachment.id, attachment.source);
+      }
+      if (blobs.size > 0) pendingAttachmentSources.set(send.id, blobs);
+    };
+
+    const validateCanonicalTarget = async (send: PendingSessionSend) => {
+      const found = await runtime.repo.getDocMeta(getSessionRoomId(send.sessionId));
+      const meta = found?.meta as SessionMeta | undefined;
+      if (isLoroRepoDocDeleted(found) || meta?.isArchived)
+        throw new SessionInputNotSentError(text('sessions.inputTargetUnavailable'));
+      const target = meta?.machineId ?? send.creation?.machineId;
+      const backend = meta?.historyBackend ?? send.creation?.historyBackend;
+      if (backend !== 'roost') {
+        throw new SessionInputNotSentError(text('sessions.inputTargetChanged'));
+      }
+      if (send.targetMachineId && target && target !== send.targetMachineId) {
+        throw new SessionInputNotSentError(text('sessions.inputTargetChanged'));
+      }
+      if (runtime.contentMode === 'e2ee') {
+        const machineId = send.targetMachineId ?? target;
+        const machine = machineId
+          ? await runtime.repo.getDocMeta(getMachineRoomId(machineId))
+          : undefined;
+        requireEncryptedRoostStreamsOwner(machine?.meta as MachineMeta | undefined);
+        if (send.entry.userId !== args.accountId)
+          throw new SessionInputNotSentError(text('sessions.sendError'));
+      }
+    };
+
+    const ports = createAppServerInputPorts({
+      resources: runtime.sendResources,
+      accountId: args.accountId,
+      workspaceId: args.workspaceId,
+      paused: args.paused,
+      listPending: async () => [],
+      submit: async (send, signal) => {
+        await validateCanonicalTarget(send);
+        const messageText = extractCanonicalText(send);
+        const { mode, expectedTurnId } = mapCanonicalDelivery(send.delivery);
+        let descriptors: CanonicalWorkspaceAttachmentDescriptor[] = [];
+        if (send.attachments.length > 0) {
+          const stashed = pendingAttachmentSources.get(send.id);
+          const uploads: CanonicalWorkspaceAttachmentUpload[] = [];
+          for (const attachment of send.attachments) {
+            const source = attachment.source ?? stashed?.get(attachment.id);
+            if (!source) {
+              throw new SessionInputNotSentError(text('sessions.sendError'));
+            }
+            const bytes = new Uint8Array(await source.arrayBuffer());
+            const descriptor: CanonicalWorkspaceAttachmentDescriptor = {
+              kind: attachment.kind,
+              fileName: sanitizeAttachmentFileName(attachment.name),
+              mimeType: attachment.mimeType?.trim() || 'application/octet-stream',
+              sizeBytes: bytes.byteLength,
+            };
+            descriptors.push(descriptor);
+            uploads.push({ ...descriptor, bytes });
+          }
+          throwIfSendAborted(signal);
+          try {
+            await canonicalInput.stageAttachments(
+              {
+                sessionId: send.sessionId,
+                inputId: send.id,
+                text: messageText,
+                mode,
+                ...(expectedTurnId !== undefined ? { expectedTurnId } : {}),
+                attachments: uploads,
+              },
+              signal
+            );
+          } catch (error) {
+            if (error instanceof SessionInputNotSentError) throw error;
+            throw new SessionInputNotSentError(
+              error instanceof Error ? error.message : text('sessions.sendError')
+            );
+          }
+        }
+        if (send.creation) {
+          await prepareUserTurnWrite(runtime, send, signal);
+        }
+        throwIfSendAborted(signal);
+        try {
+          return await canonicalInput.submit(
+            {
+              sessionId: send.sessionId,
+              inputId: send.id,
+              text: messageText,
+              mode,
+              ...(expectedTurnId !== undefined ? { expectedTurnId } : {}),
+              ...(descriptors.length > 0 ? { attachments: descriptors } : {}),
+            },
+            signal
+          );
+        } finally {
+          pendingAttachmentSources.delete(send.id);
+        }
+      },
+      lookupReceipt: (sessionId, inputId, signal) =>
+        canonicalInput.lookupReceipt(sessionId, inputId, signal),
+      abandonInput: async (sessionId, inputId) => {
+        pendingAttachmentSources.delete(inputId);
+        await canonicalInput.cancelAttachmentStaging(sessionId, inputId).catch(() => false);
+      },
+      isVisible: (sessionId, inputId, delivery, signal) => {
+        if (delivery.kind === 'queue') {
+          return runtime.sendResources.withSessionStore(
+            sessionId,
+            (store) => {
+              const queued = ((store.getState().mq ?? []) as MessageQueueItem[]).some(
+                (item) => item.userTurnId === inputId
+              );
+              if (queued) return true;
+              const index = store.history.indexOf(inputId);
+              return index >= 0 && store.history.turn(index) !== undefined;
+            },
+            signal
+          );
+        }
+        return args.visible(
+          {
+            id: inputId,
+            sessionId,
+            workspaceId: args.workspaceId,
+            sequence: 1,
+            delivery,
+            entry: {
+              id: inputId,
+              role: 'user',
+              timestamp: '',
+              status: 'pending',
+              read: false,
+              finished: true,
+              fileDiff: [],
+              items: [],
+            },
+            attachments: [],
+          },
+          signal
+        );
+      },
+      confirmed: (send) => {
+        if (send.delivery.kind !== 'guide') args.onDelivered?.(send.sessionId, send.id);
+      },
+      unknownMessage: () => text('sessions.inputOutcomeUnknown'),
+      diagnose: args.diagnose,
+    });
+    const inputOwner = createAcceptedSessionInputs(ports);
+    return {
+      ...inputOwner,
+      enqueue(send: Omit<PendingSessionSend, 'sequence' | 'error'>) {
+        stashAttachmentSources(send);
+        try {
+          inputOwner.enqueue(send);
+        } catch (error) {
+          pendingAttachmentSources.delete(send.id);
+          throw error;
+        }
+      },
+      cancel: async (id: string) => {
+        pendingAttachmentSources.delete(id);
+        await inputOwner.cancel(id);
+      },
+      async dispose() {
+        pendingAttachmentSources.clear();
+        await inputOwner.dispose();
+      },
+    };
+  }
+
   const scope = args.localIdentity
     ? encryptedLocalInstance(args.localIdentity)
     : JSON.stringify([args.accountId, args.workspaceId]);

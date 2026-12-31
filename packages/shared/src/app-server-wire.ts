@@ -152,6 +152,8 @@ export const METHOD_WATCH_CLOSE = 'watch/close' as const;
 export const METHOD_CALL_CANCEL = 'call/cancel' as const;
 export const METHOD_INPUT_SUBMIT = 'input/submit' as const;
 export const METHOD_TURN_STOP = 'turn/stop' as const;
+export const METHOD_ATTACHMENT_STAGE = 'attachment/stage' as const;
+export const METHOD_ATTACHMENT_CANCEL = 'attachment/cancel' as const;
 export const METHOD_VIEW_CHANGED = 'view/changed' as const;
 export const METHOD_VIEW_ACK = 'view/ack' as const;
 export const METHOD_SCOPE_INVALIDATED = 'scope/invalidated' as const;
@@ -165,6 +167,8 @@ export const CANONICAL_UI_REQUEST_METHODS: ReadonlySet<string> = new Set<string>
   METHOD_CALL_CANCEL,
   METHOD_INPUT_SUBMIT,
   METHOD_TURN_STOP,
+  METHOD_ATTACHMENT_STAGE,
+  METHOD_ATTACHMENT_CANCEL,
 ]);
 
 export const CANONICAL_UI_CLIENT_NOTIFICATIONS: ReadonlySet<string> = new Set<string>([
@@ -181,6 +185,7 @@ export const CANONICAL_UI_CONTROL_METHODS: ReadonlySet<string> = new Set<string>
   METHOD_WATCH_CLOSE,
   METHOD_CALL_CANCEL,
   METHOD_TURN_STOP,
+  METHOD_ATTACHMENT_CANCEL,
   METHOD_VIEW_ACK,
 ]);
 

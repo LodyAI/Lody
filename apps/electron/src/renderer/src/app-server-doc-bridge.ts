@@ -1,12 +1,17 @@
 import { formatE2eeDeviceLabel } from '@lody/shared/e2ee-device-notes'
 import { METHOD_CLIENT_EXECUTE } from '@lody/shared/app-server-wire'
 import { base64ToBytes, bytesToBase64 } from '@lody/shared/local-loro-data-plane'
-import type { CanonicalWorkspaceTransportProvider } from '@lody/components/providers/canonical-app-server-registry'
+import type {
+  CanonicalWorkspaceInputTransport,
+  CanonicalWorkspaceTransportProvider
+} from '@lody/components/providers/canonical-app-server-registry'
 import type { CanonicalHistoryTransport } from '@lody/components/providers/canonical-next-history-reader'
 import { AppServerBridgeClient, type BridgeNotificationEvent } from './app-server-bridge-client'
 import {
+  CanonicalClientError,
   createCanonicalWorkspaceClient,
   type CanonicalBridgeLike,
+  type CanonicalSendMode,
   type CanonicalWasmModuleLike,
   type CanonicalWorkspaceClient
 } from './app-server-canonical-client'
@@ -694,6 +699,7 @@ function translateE2eePushNotification(event: BridgeNotificationEvent): {
 export interface CanonicalWorkspaceClientRegistry {
   getClient(workspaceId: string): Promise<CanonicalWorkspaceClient>
   createHistoryTransport(workspaceId: string, sessionId: string): CanonicalHistoryTransport
+  createInputTransport(workspaceId: string): CanonicalWorkspaceInputTransport
   forgetWorkspace(workspaceId: string): void
   dispose(): void
   readonly provider: CanonicalWorkspaceTransportProvider
@@ -841,15 +847,98 @@ export function createCanonicalWorkspaceClientRegistry(options: {
     }
   })
 
+  const createInputTransport = (workspaceId: string): CanonicalWorkspaceInputTransport => ({
+    async submit(params, signal) {
+      const wsClient = await getClient(workspaceId)
+      const machineId = wsClient.getAttachInfo()?.machineId
+      if (!machineId) {
+        throw new CanonicalClientError('closed', 'Canonical workspace client is not attached')
+      }
+      let modePart: CanonicalSendMode
+      if (params.mode === 'steer' || params.mode === 'interruptAndSend') {
+        if (!params.expectedTurnId) {
+          throw new CanonicalClientError(
+            'invalidRequest',
+            `expectedTurnId is required for ${params.mode}`
+          )
+        }
+        modePart = { mode: params.mode, expectedTurnId: params.expectedTurnId }
+      } else {
+        modePart = { mode: params.mode }
+      }
+      return await wsClient.submit(
+        {
+          target: {
+            workspaceId,
+            sessionId: params.sessionId,
+            machineId
+          },
+          inputId: params.inputId,
+          text: params.text,
+          ...(params.attachments?.length ? { attachments: params.attachments } : {}),
+          ...(params.quotes?.length ? { quotes: params.quotes } : {}),
+          ...modePart
+        },
+        signal ? { signal } : undefined
+      )
+    },
+    async lookupReceipt(sessionId, inputId, signal) {
+      const wsClient = await getClient(workspaceId)
+      const machineId = wsClient.getAttachInfo()?.machineId
+      if (!machineId) {
+        throw new CanonicalClientError('closed', 'Canonical workspace client is not attached')
+      }
+      return await wsClient.lookupReceipt(
+        {
+          target: {
+            workspaceId,
+            sessionId,
+            machineId
+          },
+          inputId
+        },
+        signal ? { signal } : undefined
+      )
+    },
+    async stopTurn(sessionId, expectedTurnId, signal) {
+      const wsClient = await getClient(workspaceId)
+      const machineId = wsClient.getAttachInfo()?.machineId
+      if (!machineId) {
+        throw new CanonicalClientError('closed', 'Canonical workspace client is not attached')
+      }
+      return await wsClient.stopTurn(
+        {
+          target: {
+            workspaceId,
+            sessionId,
+            machineId
+          },
+          expectedTurnId
+        },
+        signal ? { signal } : undefined
+      )
+    },
+    async stageAttachments(params, signal) {
+      const wsClient = await getClient(workspaceId)
+      await wsClient.stageAttachments(params, signal ? { signal } : undefined)
+    },
+    async cancelAttachmentStaging(sessionId, inputId) {
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.cancelAttachmentStaging(sessionId, inputId)
+    }
+  })
+
   const provider: CanonicalWorkspaceTransportProvider = {
     createHistoryTransport: (workspaceId, sessionId) =>
       disposed ? null : createHistoryTransport(workspaceId, sessionId),
+    createInputTransport: (workspaceId) => (disposed ? null : createInputTransport(workspaceId)),
     disposeWorkspace: (workspaceId) => forgetWorkspace(workspaceId)
   }
 
   return {
     getClient,
     createHistoryTransport,
+    createInputTransport,
     forgetWorkspace,
     dispose,
     provider
@@ -1080,6 +1169,7 @@ export interface RendererAppServerSession {
 
 export interface InitRendererAppServerBridgeOptions {
   readonly canonicalWasm?: CanonicalWasmModuleLike
+  readonly loadCanonicalWasm?: () => Promise<CanonicalWasmModuleLike | null>
   readonly enableCanonicalHistory?: boolean
 }
 
@@ -1124,11 +1214,17 @@ export async function initRendererAppServerBridge(
   void connect()
   const stopReissue = client.enablePortReissue(ipc.subscribeBridgePortReissue)
 
+  const canonicalWasm =
+    options?.enableCanonicalHistory !== false
+      ? (options?.canonicalWasm ??
+        (options?.loadCanonicalWasm ? await options.loadCanonicalWasm().catch(() => null) : null))
+      : null
+
   const canonicalRegistry =
-    options?.canonicalWasm && options.enableCanonicalHistory !== false
+    canonicalWasm && options?.enableCanonicalHistory !== false
       ? createCanonicalWorkspaceClientRegistry({
           client,
-          wasm: options.canonicalWasm
+          wasm: canonicalWasm
         })
       : null
 

@@ -21,6 +21,7 @@ import {
   writeUserTurn,
   type SessionSendDelivery,
 } from './session-send-delivery';
+import { getCanonicalWorkspaceTransportProvider } from '../providers/canonical-app-server-registry';
 
 /**
  * Every user-message entry point shares this admission. A ready send is written
@@ -48,8 +49,14 @@ export async function acceptSessionUserTurn(
   const found = creation ? undefined : await runtime.repo.getDocMeta(getSessionRoomId(sessionId));
   if (isLoroRepoDocDeleted(found)) throw new Error('Target conversation was deleted');
   const meta = creation ?? (found?.meta as SessionMeta | undefined);
+  const roostBackend = meta?.historyBackend === 'roost';
+  const hasCanonicalInput = Boolean(
+    getCanonicalWorkspaceTransportProvider()?.createInputTransport?.(runtime.workspaceId)
+  );
+  const canonicalDirect = hasCanonicalInput && roostBackend && !queueReplace;
 
   if (
+    !canonicalDirect &&
     attachments?.some(
       (attachment) =>
         !attachment.ready ||
@@ -103,7 +110,6 @@ export async function acceptSessionUserTurn(
           attachments,
         })
       : { entry, queue };
-  const roostBackend = meta?.historyBackend === 'roost';
   if (pending && (unprepared || pending.hasSession(sessionId) || roostBackend)) {
     const targetMachineId = meta?.machineId;
     if (roostBackend && (delivery.kind === 'dispatch' || runtime.contentMode === 'e2ee')) {
@@ -112,7 +118,11 @@ export async function acceptSessionUserTurn(
         : undefined;
       const owner = machine?.meta as MachineMeta | undefined;
       if (runtime.contentMode === 'e2ee') requireEncryptedRoostStreamsOwner(owner);
-      if (delivery.kind === 'dispatch' && !machineSupportsSessionInputDispatch(owner))
+      if (
+        !canonicalDirect &&
+        delivery.kind === 'dispatch' &&
+        !machineSupportsSessionInputDispatch(owner)
+      )
         throw new SessionInputNotSentError(i18next.t('sessions.inputOwnerNeedsUpdate'));
     }
     // Publish routing before a row can acquire its backend, after capability

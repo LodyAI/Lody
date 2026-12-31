@@ -21,6 +21,8 @@ import {
   JSONRPC_ERROR_CODES,
   JSONRPC_VERSION,
   LOCAL_WORKSPACES_SCOPE,
+  METHOD_ATTACHMENT_CANCEL,
+  METHOD_ATTACHMENT_STAGE,
   METHOD_CALL_CANCEL,
   METHOD_CLIENT_EXECUTE,
   METHOD_DAEMON_START,
@@ -3376,6 +3378,8 @@ void test('Phase 1C: canonical wire constants and strict fail-closed auth matrix
   assert.equal(JSONRPC_ERROR_CODES.NOT_FOUND, -32008)
   assert.equal(JSONRPC_ERROR_CODES.CANCELLED, -32009)
   assert.deepEqual([...CANONICAL_UI_REQUEST_METHODS].sort(), [
+    'attachment/cancel',
+    'attachment/stage',
     'call/cancel',
     'input/submit',
     'turn/stop',
@@ -3391,6 +3395,7 @@ void test('Phase 1C: canonical wire constants and strict fail-closed auth matrix
     'view/changed'
   ])
   assert.deepEqual([...CANONICAL_UI_CONTROL_METHODS].sort(), [
+    'attachment/cancel',
     'call/cancel',
     'turn/stop',
     'view/ack',
@@ -3645,6 +3650,69 @@ void test('Phase 1C: canonical wire constants and strict fail-closed auth matrix
       ).ok,
       false
     )
+
+    // attachment/stage and attachment/cancel require authorized AND attached workspaceId.
+    for (const method of [METHOD_ATTACHMENT_STAGE, METHOD_ATTACHMENT_CANCEL]) {
+      assert.equal(
+        authorizeUiClientRpc(
+          method,
+          { workspaceId: 'ws-a', sessionId: 's1', inputId: 'i1', op: 'begin' },
+          wsScope,
+          isNextBuild,
+          false,
+          ctx
+        ).ok,
+        true,
+        `${method} should allow authorized attached workspace`
+      )
+      assert.equal(
+        authorizeUiClientRpc(
+          method,
+          { workspaceId: 'ws-b', sessionId: 's1', inputId: 'i1' },
+          wsScope,
+          isNextBuild,
+          false,
+          ctx
+        ).ok,
+        false,
+        `${method} should reject foreign workspace`
+      )
+      assert.equal(
+        authorizeUiClientRpc(
+          method,
+          { sessionId: 's1', inputId: 'i1' },
+          wsScope,
+          isNextBuild,
+          false,
+          ctx
+        ).ok,
+        false,
+        `${method} should reject missing workspaceId`
+      )
+      assert.equal(
+        authorizeUiClientRpc(
+          method,
+          { workspaceId: 'ws-a', sessionId: 's1', inputId: 'i1' },
+          wsScope,
+          isNextBuild,
+          false,
+          { ...ctx, attachedScopes: new Map() }
+        ).ok,
+        false,
+        `${method} should reject unattached workspace`
+      )
+      assert.equal(
+        authorizeUiClientRpc(
+          method,
+          { workspaceId: 'ws-a', sessionId: 's1', inputId: 'i1' },
+          wsScope,
+          isNextBuild,
+          false
+        ).ok,
+        false,
+        `${method} should fail closed when auth context is omitted`
+      )
+    }
 
     // view/ack is permitted only as C→S notification for an active watch.
     assert.equal(

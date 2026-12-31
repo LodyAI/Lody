@@ -44,7 +44,9 @@ import { createRendererErrorReporting, type RendererFatalScope } from './rendere
 import { installAppIconBridge } from './app-icon'
 import { LocalE2eeRepairWizardHost } from './local-e2ee-repair-wizard'
 import { AppServerRecoveryBannerHost } from './app-server-recovery-banner'
+import { setCanonicalWorkspaceTransportProvider } from '@lody/components/providers/canonical-app-server-registry'
 import { initRendererAppServerBridge } from './app-server-doc-bridge'
+import { loadCanonicalWasmModule } from './app-server-wasm-loader'
 import { markTodayWindowBoot } from '@lody/components/lib/today/today-window-boot-timeline'
 
 const DesktopDevbar = lazy(() =>
@@ -278,11 +280,17 @@ try {
     getIpcServices()
       ?.app.getDevbarConfig()
       .catch(() => null),
-    initRendererAppServerBridge().catch(() => null)
+    initRendererAppServerBridge(undefined, {
+      loadCanonicalWasm: loadCanonicalWasmModule
+    }).catch(() => null)
   ])
   if (appServerSession) {
+    if (appServerSession.canonicalProvider) {
+      setCanonicalWorkspaceTransportProvider(appServerSession.canonicalProvider)
+    }
     setElectronIpcBridgeOverride(appServerSession.router)
     const disposeSession = (): void => {
+      setCanonicalWorkspaceTransportProvider(null)
       setElectronIpcBridgeOverride(null)
       appServerSession.dispose()
     }

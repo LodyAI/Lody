@@ -47,6 +47,11 @@ import {
 import { createSessionInputStorage } from '../src/lib/session-input-storage';
 import { createSessionSendResources } from '../src/lib/session-send-resources';
 import { initI18n } from '../src/i18n';
+import { cancelSessionTurn } from '../src/lib/session-send-delivery';
+import {
+  setCanonicalWorkspaceTransportProvider,
+  type CanonicalWorkspaceInputTransport,
+} from '../src/providers/canonical-app-server-registry';
 import type { PendingSessionSend } from '../src/lib/session-pending-sends';
 import type {
   AgentConfigId,
@@ -2166,5 +2171,401 @@ describe('app-server volatile input owner', () => {
     await store.patch('cap-1', { state: 'confirmed' });
     await store.save(send('cap-3'));
     expect((await store.list()).map((row) => row.id)).toEqual(['cap-2', 'cap-3']);
+  });
+});
+
+describe('canonical workspace input transport wiring', () => {
+  afterEach(() => {
+    setCanonicalWorkspaceTransportProvider(null);
+  });
+
+  function makeCanonicalRuntime(opts?: {
+    sessionMeta?: Record<string, unknown> | null;
+    deleted?: boolean;
+    mq?: Array<{ userTurnId?: string; paused?: boolean }>;
+    historyIds?: string[];
+  }) {
+    const requestSessionCancel = vi.fn(async () => ({ success: true }));
+    const upsertDocMeta = vi.fn(async () => {});
+    const setState = vi.fn();
+    const enqueueSessionMessage = vi.fn(async () => {});
+    const appendSessionTurn = vi.fn(async () => {});
+    const mq = opts?.mq ?? [];
+    const historyIds = new Set(opts?.historyIds ?? []);
+    const sessionMeta =
+      opts?.sessionMeta === null
+        ? undefined
+        : {
+            id: 'input-session',
+            machineId: 'target-machine',
+            historyBackend: 'roost',
+            ...opts?.sessionMeta,
+          };
+    const runtime = {
+      workspaceId: 'input-workspace',
+      contentMode: 'plaintext' as const,
+      repo: {
+        getDocMeta: async (roomId: string) => {
+          if (roomId === getSessionRoomId('input-session' as SessionId)) {
+            if (opts?.deleted) return { deleted: true, meta: sessionMeta };
+            return sessionMeta ? { meta: sessionMeta } : undefined;
+          }
+          if (roomId === getMachineRoomId('target-machine')) {
+            return { meta: { id: 'target-machine' } };
+          }
+          return undefined;
+        },
+      },
+      writer: {
+        upsertDocMeta,
+        enqueueSessionMessage,
+        appendSessionTurn,
+        updateSessionMessage: vi.fn(async () => {}),
+      },
+      sendResources: createSessionSendResources({
+        acquire: async () =>
+          ({
+            getState: () => ({ mq }),
+            setState,
+            history: {
+              indexOf: (id: string) => (historyIds.has(id) ? 0 : -1),
+              turn: (idx: number) => (idx >= 0 ? { id: 'visible' } : undefined),
+            },
+          }) as never,
+        releaseRef: () => {},
+      }),
+      requestSessionDispatchTurn: vi.fn(async () => null),
+      requestSessionSteer: vi.fn(async () => null),
+      requestSessionCancel,
+    };
+    return {
+      runtime,
+      requestSessionCancel,
+      upsertDocMeta,
+      setState,
+      enqueueSessionMessage,
+      appendSessionTurn,
+      mq,
+      historyIds,
+    };
+  }
+
+  it('routes Send, Queue (with attachment), Steer (with attachment), and InterruptAndSend canonically with zero IndexedDB/BroadcastChannel/locks', async () => {
+    const idbOpen = vi.fn(() => {
+      throw new Error('IndexedDB must not be touched');
+    });
+    const bcCtor = vi.fn(() => {
+      throw new Error('BroadcastChannel must not be touched');
+    });
+    const lockReq = vi.fn(() => {
+      throw new Error('navigator.locks must not be touched');
+    });
+    vi.stubGlobal('indexedDB', { open: idbOpen });
+    vi.stubGlobal('BroadcastChannel', bcCtor);
+    vi.stubGlobal('navigator', { locks: { request: lockReq } });
+
+    const callOrder: string[] = [];
+    const staged: unknown[] = [];
+    const submitted: unknown[] = [];
+    const canceled: unknown[] = [];
+    const transport: CanonicalWorkspaceInputTransport = {
+      submit: vi.fn(async (params) => {
+        callOrder.push(`submit:${params.inputId}:${params.mode}`);
+        submitted.push(params);
+        return params.mode === 'queue' ? 'savedInOrder' : 'accepted';
+      }),
+      lookupReceipt: vi.fn(async () => 'unknown'),
+      stopTurn: vi.fn(async () => 'applied'),
+      stageAttachments: vi.fn(async (params) => {
+        callOrder.push(`stage:${params.inputId}:${params.mode}`);
+        staged.push(params);
+      }),
+      cancelAttachmentStaging: vi.fn(async (sessionId, inputId) => {
+        canceled.push({ sessionId, inputId });
+        return true;
+      }),
+    };
+    setCanonicalWorkspaceTransportProvider({
+      createHistoryTransport: () => null,
+      createInputTransport: (wsId) => (wsId === 'input-workspace' ? transport : null),
+    });
+
+    const rt = makeCanonicalRuntime();
+    const pending = createWorkspacePendingSends({
+      runtime: rt.runtime as never,
+      accountId: 'source-user',
+      workspaceId: 'input-workspace',
+      token: () => null,
+      localMachineId: () => null,
+    });
+    cleanup.push(() => pending.dispose());
+
+    // 1. Plain send (dispatch) via acceptSessionUserTurn
+    const sendEntry = send('c-send', {
+      entry: {
+        ...send('c-send').entry,
+        inputConfig: {
+          cliType: 'builtin',
+          agentType: 'codex',
+          prompt: 'hello with expanded quote',
+          inputBlocks: [
+            {
+              type: 'text',
+              text: 'hello with expanded quote',
+              spans: [{ kind: 'message_quote', start: 0, end: 5, value: 'q1', label: 'Quote' }],
+            } as never,
+          ],
+        },
+      },
+    });
+    await acceptSessionUserTurn(
+      { ...rt.runtime, pendingSends: pending } as unknown as WorkspaceRuntime,
+      sendEntry.sessionId,
+      sendEntry.entry,
+      { kind: 'dispatch' }
+    );
+
+    // 2. Steer WITH unprepared attachment (must stage BEFORE submit, no cloud auth failure)
+    const steerFile = new Blob([new Uint8Array([1, 2, 3, 4])], { type: 'text/plain' });
+    const steerEntry = send('c-steer', {
+      delivery: { kind: 'guide', expectedTurnId: 'turn-live' },
+      attachments: [
+        {
+          id: 'att-1',
+          kind: 'file',
+          source: steerFile,
+          name: 'notes/steer.txt',
+          mimeType: 'text/plain',
+          lastModified: 0,
+        },
+      ],
+    });
+    await acceptSessionUserTurn(
+      { ...rt.runtime, pendingSends: pending } as unknown as WorkspaceRuntime,
+      steerEntry.sessionId,
+      steerEntry.entry,
+      { kind: 'guide', expectedTurnId: 'turn-live' },
+      undefined,
+      undefined,
+      steerEntry.attachments
+    );
+
+    // 3. Queue WITH unprepared attachment
+    const queueFile = new Blob([new Uint8Array([9, 8])], { type: 'image/png' });
+    const queueEntry = send('c-queue', {
+      delivery: { kind: 'queue' },
+      attachments: [
+        {
+          id: 'att-2',
+          kind: 'image',
+          source: queueFile,
+          name: 'pic.png',
+          mimeType: 'image/png',
+          lastModified: 0,
+        },
+      ],
+    });
+    await acceptSessionUserTurn(
+      { ...rt.runtime, pendingSends: pending } as unknown as WorkspaceRuntime,
+      queueEntry.sessionId,
+      queueEntry.entry,
+      { kind: 'queue' },
+      undefined,
+      { userTurnId: 'c-queue', task: 'queued task' },
+      queueEntry.attachments
+    );
+
+    // 4. InterruptAndSend
+    const interruptEntry = send('c-int');
+    await acceptSessionUserTurn(
+      { ...rt.runtime, pendingSends: pending } as unknown as WorkspaceRuntime,
+      interruptEntry.sessionId,
+      interruptEntry.entry,
+      { kind: 'dispatch', interruptTurnId: 'turn-old' }
+    );
+
+    // Make all submitted inputs visible in history / mq.
+    rt.historyIds.add('c-send');
+    rt.historyIds.add('c-steer');
+    rt.mq.push({ userTurnId: 'c-queue' });
+    rt.historyIds.add('c-int');
+
+    await vi.waitFor(() => {
+      expect(submitted).toHaveLength(4);
+    });
+
+    expect(callOrder).toEqual([
+      'submit:c-send:send',
+      'stage:c-steer:steer',
+      'submit:c-steer:steer',
+      'stage:c-queue:queue',
+      'submit:c-queue:queue',
+      'submit:c-int:interruptAndSend',
+    ]);
+    // Expanded prompt sent as-is without duplicating quote spans.
+    expect(submitted[0]).toMatchObject({
+      inputId: 'c-send',
+      mode: 'send',
+      text: 'hello with expanded quote',
+    });
+    expect(submitted[0]).not.toHaveProperty('quotes');
+    expect(submitted[1]).toMatchObject({
+      inputId: 'c-steer',
+      mode: 'steer',
+      expectedTurnId: 'turn-live',
+      attachments: [{ kind: 'file', fileName: 'steer.txt', mimeType: 'text/plain', sizeBytes: 4 }],
+    });
+    expect(submitted[2]).toMatchObject({
+      inputId: 'c-queue',
+      mode: 'queue',
+      attachments: [{ kind: 'image', fileName: 'pic.png', mimeType: 'image/png', sizeBytes: 2 }],
+    });
+    expect(submitted[3]).toMatchObject({
+      inputId: 'c-int',
+      mode: 'interruptAndSend',
+      expectedTurnId: 'turn-old',
+    });
+    expect(staged).toHaveLength(2);
+    expect(rt.enqueueSessionMessage).not.toHaveBeenCalled();
+    expect(rt.appendSessionTurn).not.toHaveBeenCalled();
+    expect(idbOpen).not.toHaveBeenCalled();
+    expect(bcCtor).not.toHaveBeenCalled();
+    expect(lockReq).not.toHaveBeenCalled();
+  });
+
+  it('routes cancelSessionTurn(stop) to canonical turn/stop without mutating mq or lastCanceledTurn', async () => {
+    const stopTurn = vi.fn(async () => 'applied' as const);
+    setCanonicalWorkspaceTransportProvider({
+      createHistoryTransport: () => null,
+      createInputTransport: () => ({
+        submit: vi.fn(async () => 'accepted' as const),
+        lookupReceipt: vi.fn(async () => 'unknown' as const),
+        stopTurn,
+        stageAttachments: vi.fn(async () => {}),
+        cancelAttachmentStaging: vi.fn(async () => false),
+      }),
+    });
+
+    const rt = makeCanonicalRuntime({ mq: [{ userTurnId: 'q1', paused: false }] });
+    await cancelSessionTurn(rt.runtime as never, 'input-session' as SessionId, 'turn-running', {
+      mode: 'stop',
+    });
+
+    expect(stopTurn).toHaveBeenCalledWith('input-session', 'turn-running');
+    expect(rt.requestSessionCancel).not.toHaveBeenCalled();
+    expect(rt.setState).not.toHaveBeenCalled();
+    expect(rt.upsertDocMeta).not.toHaveBeenCalled();
+    expect(rt.mq[0]?.paused).toBe(false);
+  });
+
+  it('never auto-resubmits on unknown submit outcome, allows retry after stage failure, and cancels staging on abandon', async () => {
+    let stageShouldFail = true;
+    const cancelAttachmentStaging = vi.fn(async () => true);
+    const submit = vi.fn(async () => 'unknown' as const);
+    const lookupReceipt = vi.fn(async () => 'unknown' as const);
+    const stageAttachments = vi.fn(async () => {
+      if (stageShouldFail) throw new Error('staging network blip');
+    });
+    setCanonicalWorkspaceTransportProvider({
+      createHistoryTransport: () => null,
+      createInputTransport: () => ({
+        submit,
+        lookupReceipt,
+        stopTurn: vi.fn(async () => 'applied' as const),
+        stageAttachments,
+        cancelAttachmentStaging,
+      }),
+    });
+
+    const rt = makeCanonicalRuntime();
+    const pending = createWorkspacePendingSends({
+      runtime: rt.runtime as never,
+      accountId: 'source-user',
+      workspaceId: 'input-workspace',
+      token: () => null,
+      localMachineId: () => null,
+    });
+    cleanup.push(() => pending.dispose());
+
+    const withFile = send('c-retry', {
+      attachments: [
+        {
+          id: 'att-r',
+          kind: 'file',
+          source: new Blob([new Uint8Array([1, 2])], { type: 'application/octet-stream' }),
+          name: 'retry.bin',
+          mimeType: 'application/octet-stream',
+          lastModified: 0,
+        },
+      ],
+    });
+    pending.enqueue(withFile);
+    await vi.waitFor(() => {
+      expect(pending.getSnapshot()[0]?.error).toContain('staging network blip');
+    });
+    expect(submit).not.toHaveBeenCalled();
+
+    // Retry after staging recovers: proceeds to submit, gets 'unknown', never resubmits.
+    stageShouldFail = false;
+    pending.retry('c-retry');
+    await vi.waitFor(() => {
+      expect(pending.getSnapshot()[0]?.inputState).toBe('unknown');
+    });
+    expect(submit).toHaveBeenCalledTimes(1);
+
+    pending.retry('c-retry');
+    await vi.waitFor(() => {
+      expect(lookupReceipt).toHaveBeenCalledWith('input-session', 'c-retry', expect.anything());
+    });
+    expect(submit).toHaveBeenCalledTimes(1);
+
+    // Abandoning calls cancelAttachmentStaging.
+    await pending.cancel('c-retry');
+    expect(cancelAttachmentStaging).toHaveBeenCalledWith('input-session', 'c-retry');
+  });
+
+  it('fails closed on deleted session before staging or submitting', async () => {
+    const stageAttachments = vi.fn(async () => {});
+    const submit = vi.fn(async () => 'accepted' as const);
+    setCanonicalWorkspaceTransportProvider({
+      createHistoryTransport: () => null,
+      createInputTransport: () => ({
+        submit,
+        lookupReceipt: vi.fn(async () => 'unknown' as const),
+        stopTurn: vi.fn(async () => 'applied' as const),
+        stageAttachments,
+        cancelAttachmentStaging: vi.fn(async () => false),
+      }),
+    });
+
+    const rt = makeCanonicalRuntime({ deleted: true });
+    const pending = createWorkspacePendingSends({
+      runtime: rt.runtime as never,
+      accountId: 'source-user',
+      workspaceId: 'input-workspace',
+      token: () => null,
+      localMachineId: () => null,
+    });
+    cleanup.push(() => pending.dispose());
+
+    pending.enqueue(
+      send('c-del', {
+        attachments: [
+          {
+            id: 'att-d',
+            kind: 'file',
+            source: new Blob([new Uint8Array([1])], { type: 'application/octet-stream' }),
+            name: 'd.bin',
+            mimeType: 'application/octet-stream',
+            lastModified: 0,
+          },
+        ],
+      })
+    );
+    await vi.waitFor(() => {
+      expect(pending.getSnapshot()[0]?.error).toBeTruthy();
+    });
+    expect(stageAttachments).not.toHaveBeenCalled();
+    expect(submit).not.toHaveBeenCalled();
   });
 });

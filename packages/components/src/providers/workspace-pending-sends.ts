@@ -22,6 +22,7 @@ import {
 } from '../lib/session-send-delivery';
 import { throwIfSendAborted } from '../lib/session-send-resources';
 import { QUEUED_EDIT_RENEW_INTERVAL_MS } from '../lib/queued-edit-lease';
+import { getCanonicalWorkspaceTransportProvider } from './canonical-app-server-registry';
 
 /** Refresh a held edit's row lease every interval until stopped. */
 function holdQueuedEditLease(runtime: SessionSendRuntime, sessionId: SessionId, cid: string) {
@@ -53,6 +54,9 @@ export function createWorkspacePendingSends(args: {
   const content = {
     mode: runtime.contentMode === 'e2ee' ? 'protected' : 'plaintext',
   } as const;
+  const hasCanonicalInput = Boolean(
+    getCanonicalWorkspaceTransportProvider()?.createInputTransport?.(args.workspaceId)
+  );
   const inputOwner = createWorkspaceAcceptedInputs({
     ...args,
     visible: (send, signal) =>
@@ -184,6 +188,13 @@ export function createWorkspacePendingSends(args: {
       }
       admissionOrder.set(send.id, ++nextAdmission);
       if (
+        hasCanonicalInput &&
+        send.historyBackend === 'roost' &&
+        !send.queueReplace &&
+        !held.hasSession(send.sessionId)
+      ) {
+        inputOwner.enqueue(send);
+      } else if (
         send.historyBackend === 'roost' &&
         !send.queue &&
         !send.attachments.some((attachment) => !attachment.ready) &&

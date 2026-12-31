@@ -31,6 +31,8 @@ import {
   JSONRPC_VERSION,
   LOCAL_WORKSPACES_SCOPE,
   MAX_CONTROL_MESSAGE_BYTES,
+  METHOD_ATTACHMENT_CANCEL,
+  METHOD_ATTACHMENT_STAGE,
   METHOD_CALL_CANCEL,
   METHOD_CLIENT_EXECUTE,
   METHOD_DESKTOP_WORKSPACE_EVENT,
@@ -616,6 +618,21 @@ export function authorizeUiClientRpc(
     const ws = readNonEmptyString(params.target.workspaceId)
     if (!ws) {
       return { ok: false, message: `${normalized} requires a non-empty target.workspaceId` }
+    }
+    workspaceId = ws
+  } else if (normalized === METHOD_ATTACHMENT_STAGE || normalized === METHOD_ATTACHMENT_CANCEL) {
+    if (!isPlainObject(params)) {
+      return { ok: false, message: `${normalized} requires a params object` }
+    }
+    const ws = readNonEmptyString(params.workspaceId)
+    if (!ws) {
+      return { ok: false, message: `${normalized} requires a non-empty workspaceId` }
+    }
+    if (!context?.attachedScopes || ![...context.attachedScopes.values()].includes(ws)) {
+      return {
+        ok: false,
+        message: `${normalized} requires an attached scope for workspace '${ws}'`
+      }
     }
     workspaceId = ws
   } else if (normalized === METHOD_CLIENT_EXECUTE) {

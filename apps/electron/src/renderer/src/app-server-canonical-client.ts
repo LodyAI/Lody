@@ -1,5 +1,7 @@
 import {
   JSONRPC_ERROR_CODES,
+  METHOD_ATTACHMENT_CANCEL,
+  METHOD_ATTACHMENT_STAGE,
   METHOD_CALL_CANCEL,
   METHOD_INPUT_SUBMIT,
   METHOD_SCOPE_INVALIDATED,
@@ -12,7 +14,12 @@ import {
   METHOD_WORKSPACE_ATTACH,
   METHOD_WORKSPACE_DETACH
 } from '@lody/shared/app-server-wire'
+import { bytesToBase64 } from '@lody/shared/local-loro-data-plane'
 import type { AppServerInputReceipt } from '@lody/components/lib/app-server-input-owner'
+import type {
+  CanonicalWorkspaceAttachmentUpload,
+  CanonicalWorkspaceSendMode
+} from '@lody/components/providers/canonical-app-server-registry'
 import type {
   CanonicalHistoryTransport,
   CanonicalWatchHandle,
@@ -45,6 +52,7 @@ const MAX_U32_ID = 0xffff_ffff
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000
 const DEFAULT_WATCH_PUSH_BYTES = 65_536
 const MAX_BUFFERED_NOTICES_PER_WATCH = 128
+export const ATTACHMENT_STAGE_CHUNK_BYTES = 32_768
 
 export type CanonicalErrorCode =
   | 'unauthorized'
@@ -298,6 +306,16 @@ export interface CreateCanonicalWorkspaceClientOptions {
   readonly requestTimeoutMs?: number
 }
 
+export interface CanonicalStageAttachmentsRequest {
+  readonly sessionId: string
+  readonly inputId: string
+  readonly text: string
+  readonly mode: CanonicalWorkspaceSendMode
+  readonly expectedTurnId?: string
+  readonly quotes?: readonly CanonicalQuote[]
+  readonly attachments: readonly CanonicalWorkspaceAttachmentUpload[]
+}
+
 export interface CanonicalInputTransport {
   submit(
     input: CanonicalSubmitRequest,
@@ -308,6 +326,13 @@ export interface CanonicalInputTransport {
     inputId: string,
     signal?: AbortSignal
   ): Promise<AppServerInputReceipt>
+  stopTurn(
+    sessionId: string,
+    expectedTurnId: string,
+    signal?: AbortSignal
+  ): Promise<CanonicalStopOutcome>
+  stageAttachments(params: CanonicalStageAttachmentsRequest, signal?: AbortSignal): Promise<void>
+  cancelAttachmentStaging(sessionId: string, inputId: string): Promise<boolean>
 }
 
 export interface CanonicalWorkspaceClient {
@@ -353,6 +378,15 @@ export interface CanonicalWorkspaceClient {
     request: CanonicalStopTurnRequest,
     options?: CanonicalCallOptions
   ): Promise<CanonicalStopOutcome>
+  stageAttachments(
+    request: CanonicalStageAttachmentsRequest,
+    options?: CanonicalCallOptions
+  ): Promise<void>
+  cancelAttachmentStaging(
+    sessionId: string,
+    inputId: string,
+    options?: CanonicalCallOptions
+  ): Promise<boolean>
   createHistoryTransport(sessionId: string): CanonicalHistoryTransport
   createInputTransport(sessionId: string, machineId?: string): CanonicalInputTransport
 }
@@ -1722,6 +1756,92 @@ export function createCanonicalWorkspaceClient(
     })
   }
 
+  const stageAttachments = async (
+    request: CanonicalStageAttachmentsRequest,
+    callOptions?: CanonicalCallOptions
+  ): Promise<void> => {
+    requireOpenClient()
+    const signal = callOptions?.signal
+    const timeoutMs = callOptions?.timeoutMs ?? defaultTimeoutMs
+    if (signal?.aborted) {
+      throw createAbortError()
+    }
+    const beginParams: Record<string, unknown> = {
+      workspaceId,
+      sessionId: request.sessionId,
+      inputId: request.inputId,
+      op: 'begin',
+      text: request.text,
+      mode: request.mode,
+      attachments: request.attachments.map(({ kind, fileName, mimeType, sizeBytes }) => ({
+        kind,
+        fileName,
+        mimeType,
+        sizeBytes
+      }))
+    }
+    if (request.expectedTurnId !== undefined) {
+      beginParams.expectedTurnId = request.expectedTurnId
+    }
+    if (request.quotes && request.quotes.length > 0) {
+      beginParams.quotes = request.quotes.map(({ id, text }) => ({ id, text }))
+    }
+    try {
+      await bridge.request(METHOD_ATTACHMENT_STAGE, beginParams, { timeoutMs })
+      for (let index = 0; index < request.attachments.length; index += 1) {
+        const attachment = request.attachments[index]!
+        const bytes = attachment.bytes
+        for (let offset = 0; offset < bytes.byteLength; offset += ATTACHMENT_STAGE_CHUNK_BYTES) {
+          if (signal?.aborted) {
+            throw createAbortError()
+          }
+          const chunk = bytes.subarray(
+            offset,
+            Math.min(offset + ATTACHMENT_STAGE_CHUNK_BYTES, bytes.byteLength)
+          )
+          await bridge.request(
+            METHOD_ATTACHMENT_STAGE,
+            {
+              workspaceId,
+              sessionId: request.sessionId,
+              inputId: request.inputId,
+              op: 'chunk',
+              index,
+              offset,
+              base64: bytesToBase64(chunk)
+            },
+            { timeoutMs }
+          )
+        }
+      }
+    } catch (err) {
+      throw getAliveError() ?? toCanonicalError(err)
+    }
+  }
+
+  const cancelAttachmentStaging = async (
+    sessionId: string,
+    inputId: string,
+    callOptions?: CanonicalCallOptions
+  ): Promise<boolean> => {
+    requireOpenClient()
+    if (callOptions?.signal?.aborted) {
+      throw createAbortError()
+    }
+    try {
+      const result = await bridge.request<boolean | { canceled?: boolean }>(
+        METHOD_ATTACHMENT_CANCEL,
+        { workspaceId, sessionId, inputId },
+        { control: true, timeoutMs: callOptions?.timeoutMs ?? defaultTimeoutMs }
+      )
+      return isPlainRecord(result) && typeof result.canceled === 'boolean'
+        ? result.canceled
+        : Boolean(result)
+    } catch (err) {
+      throw getAliveError() ?? toCanonicalError(err)
+    }
+  }
+
   const createHistoryTransport = (defaultSessionId: string): CanonicalHistoryTransport => ({
     watchHistory(params, onEvent) {
       const targetSessionId = params.sessionId || defaultSessionId
@@ -1804,6 +1924,32 @@ export function createCanonicalWorkspaceClient(
         },
         signal ? { signal } : undefined
       )
+    },
+    stopTurn(targetSessionId, expectedTurnId, signal) {
+      const machineId = explicitMachineId ?? attachInfo?.machineId
+      if (!machineId) {
+        return Promise.reject(
+          getAliveError() ??
+            new CanonicalClientError('closed', 'Canonical workspace client is not attached')
+        )
+      }
+      return stopTurn(
+        {
+          target: {
+            workspaceId,
+            sessionId: targetSessionId || defaultSessionId,
+            machineId
+          },
+          expectedTurnId
+        },
+        signal ? { signal } : undefined
+      )
+    },
+    stageAttachments(params, signal) {
+      return stageAttachments(params, signal ? { signal } : undefined)
+    },
+    cancelAttachmentStaging(targetSessionId, inputId) {
+      return cancelAttachmentStaging(targetSessionId || defaultSessionId, inputId)
     }
   })
 
@@ -1823,6 +1969,8 @@ export function createCanonicalWorkspaceClient(
     lookupReceipt,
     submit,
     stopTurn,
+    stageAttachments,
+    cancelAttachmentStaging,
     createHistoryTransport,
     createInputTransport
   }

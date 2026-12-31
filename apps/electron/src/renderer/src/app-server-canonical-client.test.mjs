@@ -3,6 +3,8 @@ import { EventEmitter } from 'node:events'
 import test from 'node:test'
 import {
   APP_SERVER_PORT_WINDOW_BYTES,
+  METHOD_ATTACHMENT_CANCEL,
+  METHOD_ATTACHMENT_STAGE,
   METHOD_CALL_CANCEL,
   METHOD_CLIENT_EXECUTE,
   METHOD_DESKTOP_WORKSPACE_EVENT,
@@ -19,6 +21,7 @@ import {
 } from '@lody/shared/app-server-wire'
 import { AppServerBridgeClient } from './app-server-bridge-client.ts'
 import {
+  ATTACHMENT_STAGE_CHUNK_BYTES,
   CanonicalClientError,
   createCanonicalWorkspaceClient
 } from './app-server-canonical-client.ts'
@@ -1175,4 +1178,135 @@ void test('createHistoryTransport satisfies CanonicalHistoryTransport end-to-end
   )
   baseSrv.assertNoLegacyWireTraffic()
   baseSrv.close()
+})
+
+void test('stageAttachments sends begin then 32 KiB base64 chunks and cancelAttachmentStaging uses control: true', async () => {
+  const srv = setupBridge()
+  const wasm = createHarnessWasm()
+  const stageCalls = []
+  const cancelCalls = []
+
+  srv.setHandler((msg) => {
+    if (msg.method === METHOD_WORKSPACE_ATTACH) {
+      srv.reply(msg.id, VALID_ATTACH)
+      return
+    }
+    if (msg.method === METHOD_ATTACHMENT_STAGE) {
+      stageCalls.push(msg.params)
+      srv.reply(msg.id, { ready: true })
+      return
+    }
+    if (msg.method === METHOD_ATTACHMENT_CANCEL) {
+      cancelCalls.push({ params: msg.params, control: msg.control })
+      srv.reply(msg.id, true)
+      return
+    }
+    if (msg.method === METHOD_TURN_STOP) {
+      srv.reply(msg.id, 'applied')
+    }
+  })
+
+  const client = createCanonicalWorkspaceClient({
+    bridge: srv.bridge,
+    wasm,
+    workspaceId: 'lw_alpha'
+  })
+  await client.attach()
+
+  const payloadBytes = new Uint8Array(ATTACHMENT_STAGE_CHUNK_BYTES * 2 + 123)
+  for (let i = 0; i < payloadBytes.byteLength; i += 1) {
+    payloadBytes[i] = i & 0xff
+  }
+
+  const inputTransport = client.createInputTransport('s1')
+  await inputTransport.stageAttachments({
+    sessionId: 's1',
+    inputId: 'inp-stage-1',
+    text: 'steer with file',
+    mode: 'steer',
+    expectedTurnId: 'turn-running',
+    quotes: [{ id: 'q1', text: 'quoted' }],
+    attachments: [
+      {
+        kind: 'file',
+        fileName: 'data.bin',
+        mimeType: 'application/octet-stream',
+        sizeBytes: payloadBytes.byteLength,
+        bytes: payloadBytes
+      }
+    ]
+  })
+
+  assert.equal(stageCalls.length, 4)
+  assert.deepEqual(stageCalls[0], {
+    workspaceId: 'lw_alpha',
+    sessionId: 's1',
+    inputId: 'inp-stage-1',
+    op: 'begin',
+    text: 'steer with file',
+    mode: 'steer',
+    expectedTurnId: 'turn-running',
+    quotes: [{ id: 'q1', text: 'quoted' }],
+    attachments: [
+      {
+        kind: 'file',
+        fileName: 'data.bin',
+        mimeType: 'application/octet-stream',
+        sizeBytes: payloadBytes.byteLength
+      }
+    ]
+  })
+
+  const reassembled = Buffer.concat(
+    stageCalls.slice(1).map((call, idx) => {
+      assert.equal(call.op, 'chunk')
+      assert.equal(call.index, 0)
+      assert.equal(call.offset, idx * ATTACHMENT_STAGE_CHUNK_BYTES)
+      assert.equal(call.workspaceId, 'lw_alpha')
+      return Buffer.from(call.base64, 'base64')
+    })
+  )
+  assert.deepEqual(new Uint8Array(reassembled), payloadBytes)
+
+  const canceled = await inputTransport.cancelAttachmentStaging('s1', 'inp-stage-1')
+  assert.equal(canceled, true)
+  assert.deepEqual(cancelCalls, [
+    {
+      params: { workspaceId: 'lw_alpha', sessionId: 's1', inputId: 'inp-stage-1' },
+      control: true
+    }
+  ])
+
+  const stopped = await inputTransport.stopTurn('s1', 'turn-running')
+  assert.equal(stopped, 'applied')
+
+  // Pre-aborted signal rejects without sending attachment/stage.
+  const ac = new AbortController()
+  ac.abort()
+  await assert.rejects(
+    () =>
+      inputTransport.stageAttachments(
+        {
+          sessionId: 's1',
+          inputId: 'inp-aborted',
+          text: 'nope',
+          mode: 'send',
+          attachments: [
+            {
+              kind: 'image',
+              fileName: 'a.png',
+              mimeType: 'image/png',
+              sizeBytes: 3,
+              bytes: new Uint8Array([1, 2, 3])
+            }
+          ]
+        },
+        ac.signal
+      ),
+    (err) => err.name === 'AbortError'
+  )
+  assert.equal(stageCalls.length, 4)
+
+  srv.assertNoLegacyWireTraffic()
+  srv.close()
 })

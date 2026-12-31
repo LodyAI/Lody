@@ -3,7 +3,11 @@ import { EventEmitter } from 'node:events'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import {
+  METHOD_ATTACHMENT_CANCEL,
+  METHOD_ATTACHMENT_STAGE,
   METHOD_CLIENT_EXECUTE,
+  METHOD_INPUT_SUBMIT,
+  METHOD_TURN_STOP,
   METHOD_VIEW_READ,
   METHOD_WORKSPACE_ATTACH,
   METHOD_WORKSPACE_DETACH
@@ -1707,4 +1711,138 @@ void test('createAppServerIpcRouter forgets canonical workspace scope when last 
   await flushMicrotasks(8)
   assert.deepEqual(detachCalls, [88])
   client.close('test_done')
+})
+
+void test('initRendererAppServerBridge skips loadCanonicalWasm when cutover disabled and loads once when enabled', async () => {
+  let loadCalls = 0
+  const wasm = createMockCanonicalWasmModule()
+  const loadCanonicalWasm = async () => {
+    loadCalls += 1
+    return wasm
+  }
+
+  const disabledSession = await initRendererAppServerBridge(
+    {
+      async invoke(channel) {
+        return channel === 'app.getAppServerCutoverSwitch' ? { enabled: false } : null
+      },
+      on: () => () => {},
+      send: () => {},
+      acquireBridgePort() {}
+    },
+    { loadCanonicalWasm }
+  )
+  assert.equal(disabledSession, null)
+  assert.equal(loadCalls, 0)
+
+  const { port1, port2 } = createMockRendererPortPair()
+  const seen = []
+  port2.on('message', ({ data }) => {
+    if (!data || data.type !== 'rpc-request') return
+    seen.push({ method: data.method, params: data.params, control: data.control })
+    if (data.method === METHOD_WORKSPACE_ATTACH) {
+      port2.postMessage({
+        type: 'rpc-response',
+        id: data.id,
+        result: {
+          scopeId: 91,
+          workspaceId: data.params.workspaceId,
+          machineId: 'm-91',
+          userId: 'u-91',
+          capabilities: {
+            history: true,
+            inputSubmit: true,
+            inputReceipt: true,
+            turnStop: true
+          }
+        }
+      })
+    } else if (data.method === METHOD_INPUT_SUBMIT) {
+      port2.postMessage({ type: 'rpc-response', id: data.id, result: 'accepted' })
+    } else if (data.method === METHOD_VIEW_READ) {
+      port2.postMessage({ type: 'rpc-response', id: data.id, result: 'savedInOrder' })
+    } else if (data.method === METHOD_TURN_STOP) {
+      port2.postMessage({ type: 'rpc-response', id: data.id, result: 'applied' })
+    } else if (data.method === METHOD_ATTACHMENT_STAGE) {
+      port2.postMessage({ type: 'rpc-response', id: data.id, result: { ready: true } })
+    } else if (data.method === METHOD_ATTACHMENT_CANCEL) {
+      port2.postMessage({ type: 'rpc-response', id: data.id, result: true })
+    } else if (data.method === METHOD_WORKSPACE_DETACH) {
+      port2.postMessage({ type: 'rpc-response', id: data.id, result: {} })
+    }
+  })
+
+  const enabledSession = await initRendererAppServerBridge(
+    {
+      async invoke(channel) {
+        return channel === 'app.getAppServerCutoverSwitch' ? { enabled: true } : null
+      },
+      on: () => () => {},
+      send: () => {},
+      acquireBridgePort() {}
+    },
+    { loadCanonicalWasm }
+  )
+  assert.ok(enabledSession)
+  assert.ok(enabledSession.canonicalProvider)
+  assert.equal(loadCalls, 1)
+  enabledSession.client.attachPort(port1)
+  announceReady(port2)
+
+  const input = enabledSession.canonicalProvider.createInputTransport?.('ws-input')
+  assert.ok(input)
+
+  await input.stageAttachments({
+    sessionId: 'sess-91',
+    inputId: 'inp-91',
+    text: 'hi',
+    mode: 'steer',
+    expectedTurnId: 'turn-run',
+    attachments: [
+      {
+        kind: 'image',
+        fileName: 'shot.png',
+        mimeType: 'image/png',
+        sizeBytes: 3,
+        bytes: new Uint8Array([1, 2, 3])
+      }
+    ]
+  })
+  assert.equal(
+    await input.submit({
+      sessionId: 'sess-91',
+      inputId: 'inp-91',
+      text: 'hi',
+      mode: 'steer',
+      expectedTurnId: 'turn-run',
+      attachments: [
+        {
+          kind: 'image',
+          fileName: 'shot.png',
+          mimeType: 'image/png',
+          sizeBytes: 3
+        }
+      ]
+    }),
+    'accepted'
+  )
+  assert.equal(await input.lookupReceipt('sess-91', 'inp-91'), 'savedInOrder')
+  assert.equal(await input.stopTurn('sess-91', 'turn-run'), 'applied')
+  assert.equal(await input.cancelAttachmentStaging('sess-91', 'inp-91'), true)
+
+  const submitMsg = seen.find((m) => m.method === METHOD_INPUT_SUBMIT)
+  assert.deepEqual(submitMsg?.params.target, {
+    workspaceId: 'ws-input',
+    sessionId: 'sess-91',
+    machineId: 'm-91'
+  })
+  assert.equal(submitMsg?.params.mode, 'steer')
+  assert.equal(submitMsg?.params.expectedTurnId, 'turn-run')
+  const stopMsg = seen.find((m) => m.method === METHOD_TURN_STOP)
+  assert.equal(stopMsg?.control, true)
+  const cancelMsg = seen.find((m) => m.method === METHOD_ATTACHMENT_CANCEL)
+  assert.equal(cancelMsg?.control, true)
+
+  enabledSession.dispose()
+  await flushMicrotasks(8)
 })
