@@ -1349,8 +1349,9 @@ async fn build_index_batch_changes(
 enum UpdateMode {
     /// Full catch-up for existing local callers (`ensure_client_roost_index_caught_up`).
     Full,
-    /// Single small atomic probe for tail opens (`advance_next_index_for_mode`).
-    Tail(u64),
+    /// Single small atomic probe for tail opens (`advance_next_index_for_mode`
+    /// and the opt-in partial step variant `advance_next_index_tail_step`).
+    Tail { target: u64, allow_partial: bool },
     /// Budgeted, yielding catch-up step for Cloud non-tail paging.
     Step {
         target: u64,
@@ -1376,7 +1377,7 @@ enum UpdateOutcome {
 
 impl UpdateMode {
     const fn is_tail(self) -> bool {
-        matches!(self, Self::Tail(_))
+        matches!(self, Self::Tail { .. })
     }
 
     const fn is_step(self) -> bool {
@@ -1454,7 +1455,41 @@ pub(crate) async fn advance_next_index_for_mode(
     encrypted: bool,
 ) -> Result<bool, RoostReadError> {
     Ok(matches!(
-        update_index(roost, encrypted, UpdateMode::Tail(target), None).await?,
+        update_index(
+            roost,
+            encrypted,
+            UpdateMode::Tail {
+                target,
+                allow_partial: false,
+            },
+            None,
+        )
+        .await?,
+        UpdateOutcome::Done(_)
+    ))
+}
+
+/// Opt-in tail probe for local plaintext latest-page reads. Preserves
+/// `advance_next_index` when caught up or within `NEXT_INDEX_MAX_EVENTS`, and
+/// for an existing healthy non-zero index lagging further behind
+/// (`0 < cursor < target`) advances at most one contiguous page via a single
+/// atomic CAS while still returning `Ok(false)` until caught up to `target`
+/// (including when a same-generation sibling commits that same partial page).
+pub(crate) async fn advance_next_index_tail_step(
+    roost: &RoostHandle,
+    target: u64,
+) -> Result<bool, RoostReadError> {
+    Ok(matches!(
+        update_index(
+            roost,
+            false,
+            UpdateMode::Tail {
+                target,
+                allow_partial: true,
+            },
+            None,
+        )
+        .await?,
         UpdateOutcome::Done(_)
     ))
 }
@@ -1530,7 +1565,7 @@ async fn update_index(
     let mut committed_events: u64 = 0;
     let mut step_budget = match mode {
         UpdateMode::Step { max_events, .. } => max_events.max(1),
-        UpdateMode::Full | UpdateMode::Tail(_) => usize::MAX,
+        UpdateMode::Full | UpdateMode::Tail { .. } => usize::MAX,
     };
     'cas_retry: for _attempt in 0..MAX_CAS_RETRIES {
         check_step_cancelled(cancel)?;
@@ -1577,9 +1612,13 @@ async fn update_index(
         };
         let mut page_limit = match mode {
             UpdateMode::Full => EVENTS_PAGE_LIMIT,
-            UpdateMode::Tail(target) => match target.checked_sub(meta.event_cursor) {
+            UpdateMode::Tail {
+                target,
+                allow_partial,
+            } => match target.checked_sub(meta.event_cursor) {
                 Some(0) => return Ok(UpdateOutcome::Done(meta)),
                 Some(lag) if lag <= NEXT_INDEX_MAX_EVENTS => lag as usize,
+                Some(_) if allow_partial && meta.event_cursor > 0 => NEXT_INDEX_MAX_EVENTS as usize,
                 _ => return Ok(UpdateOutcome::Stopped),
             },
             UpdateMode::Step {
@@ -1667,7 +1706,7 @@ async fn update_index(
                     // otherwise halve `page_limit` so large pages never spin.
                     let step_allows_reset = match mode {
                         UpdateMode::Step { allow_reset, .. } => allow_reset,
-                        UpdateMode::Full | UpdateMode::Tail(_) => true,
+                        UpdateMode::Full | UpdateMode::Tail { .. } => true,
                     };
                     if meta.event_cursor > 0 && !did_cursor_reset && step_allows_reset {
                         let stream_cursor = read_roost_event_cursor(roost).await?;
@@ -1698,7 +1737,7 @@ async fn update_index(
                                 UpdateMode::Step { target, .. } => EVENTS_PAGE_LIMIT
                                     .min(step_budget)
                                     .min(usize::try_from(target).unwrap_or(usize::MAX)),
-                                UpdateMode::Full | UpdateMode::Tail(_) => EVENTS_PAGE_LIMIT,
+                                UpdateMode::Full | UpdateMode::Tail { .. } => EVENTS_PAGE_LIMIT,
                             };
                             continue;
                         }
@@ -1746,10 +1785,23 @@ async fn update_index(
                 && cursor == next_cursor
                 && (!events.is_empty() || !has_more);
             let event_count = events.len();
-            if let UpdateMode::Tail(target) = mode {
-                if !contiguous || has_more || next_cursor != target {
+            let mut tail_caught_up = true;
+            if let UpdateMode::Tail {
+                target,
+                allow_partial,
+            } = mode
+            {
+                let full_tail = contiguous && !has_more && next_cursor == target;
+                let partial_tail = allow_partial
+                    && meta.event_cursor > 0
+                    && target.saturating_sub(meta.event_cursor) > NEXT_INDEX_MAX_EVENTS
+                    && contiguous
+                    && !events.is_empty()
+                    && next_cursor < target;
+                if !full_tail && !partial_tail {
                     return Ok(UpdateOutcome::Stopped);
                 }
+                tail_caught_up = full_tail;
             } else if !contiguous {
                 return Err(RoostReadError::Port(PortError::new(
                     PortErrorKind::Internal,
@@ -1764,7 +1816,7 @@ async fn update_index(
                         PortErrorKind::Conflict,
                         "cloud_roost_changed",
                     ))),
-                    UpdateMode::Full | UpdateMode::Tail(_) => Ok(UpdateOutcome::Done(meta)),
+                    UpdateMode::Full | UpdateMode::Tail { .. } => Ok(UpdateOutcome::Done(meta)),
                 };
             }
             let Some(mut data_changes) =
@@ -1821,6 +1873,11 @@ async fn update_index(
                 ));
                 if !cas_index(roost, expected, data_changes).await? {
                     if mode.is_tail() {
+                        // Never report a partial step as caught up even if a
+                        // sibling committed the same generation and cursor.
+                        if !tail_caught_up {
+                            return Ok(UpdateOutcome::Stopped);
+                        }
                         // A sibling window may have committed the same event
                         // page. Only accept that exact generation and cursor.
                         return Ok(read_index_header(roost)
@@ -1842,14 +1899,20 @@ async fn update_index(
                     }
                     continue 'cas_retry;
                 }
-                if let UpdateMode::Tail(target) = mode {
+                if let UpdateMode::Tail { target, .. } = mode {
                     lody_telemetry::tracing::debug!(
                         events = event_count,
                         from = meta.event_cursor,
-                        to = target,
+                        to = next_cursor,
+                        target,
+                        caught_up = tail_caught_up,
                         "Next history index advanced"
                     );
-                    return Ok(UpdateOutcome::Done(candidate_meta));
+                    return Ok(if tail_caught_up {
+                        UpdateOutcome::Done(candidate_meta)
+                    } else {
+                        UpdateOutcome::Stopped
+                    });
                 }
             } else if mode.is_step() {
                 // A single event exceeding `MAX_CAS_KEYS` cannot commit atomically.
@@ -1926,7 +1989,7 @@ async fn update_index(
                         PortErrorKind::Conflict,
                         "cloud_roost_changed",
                     ))),
-                    UpdateMode::Full | UpdateMode::Tail(_) => Ok(UpdateOutcome::Done(meta)),
+                    UpdateMode::Full | UpdateMode::Tail { .. } => Ok(UpdateOutcome::Done(meta)),
                 };
             }
         }

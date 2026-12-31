@@ -29,8 +29,9 @@ use super::{
 use crate::rooms::session_doc_id;
 use crate::roost_index_client::{
     McTurnIndex, McTurnKind, NEXT_CATCH_UP_MAX_EVENTS, StepOutcome, advance_next_index,
-    next_suppressed, read_biz_entries_batch, read_index_header, read_roost_event_cursor,
-    read_valid_index_cursor, reset_derived_tables_and_cursor, scan_turn_entries,
+    advance_next_index_tail_step, next_suppressed, read_biz_entries_batch, read_index_header,
+    read_roost_event_cursor, read_valid_index_cursor, reset_derived_tables_and_cursor,
+    scan_turn_entries,
 };
 use crate::roost_turns::{
     LinkedTurnIds, linked_turn_ids, project_entries, read_linked_entry_turns,
@@ -700,7 +701,16 @@ impl DesktopWindow {
                 .await
                 .map_err(map_read_err)?;
             let indexed: Result<_, RoostReadError> = async {
-                if advance_next_index(&open.roost, rev_before).await? {
+                let ready = if !is_tail {
+                    advance_next_index(&open.roost, rev_before).await?
+                } else if attempt == 0 {
+                    advance_next_index_tail_step(&open.roost, rev_before).await?
+                } else {
+                    // A moving tail may require a fresh read, but the first
+                    // attempt already spent this request's one-page budget.
+                    read_valid_index_cursor(&open.roost, false).await? == Some(rev_before)
+                };
+                if ready {
                     return hot_page(
                         self,
                         &open.roost,

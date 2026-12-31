@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  GLOBAL_SEARCH_BLOCK_SELECTOR,
   buildSessionsQuery,
   hasActiveSessionFilters,
+  isGlobalSearchTargetBlocked,
   normalizeProjectFilter,
   resetFiltersForNewSession,
+  resolveGlobalSearchShortcut,
   shouldIgnoreSidebarKey
 } from './session-filters.ts'
 
@@ -163,4 +166,58 @@ test('shouldIgnoreSidebarKey skips IME composition, modifiers, and blocked targe
     assert.equal(shouldIgnoreSidebarKey(key, { blocked: true }), true)
   }
   assert.equal(shouldIgnoreSidebarKey('Escape', { blocked: true }), false)
+})
+
+test('resolveGlobalSearchShortcut and target guard avoid stealing IME, dialog, editor, terminal, and tool keys', () => {
+  assert.equal(resolveGlobalSearchShortcut('k', { ctrlKey: true }), 'focus-select')
+  assert.equal(resolveGlobalSearchShortcut('K', { metaKey: true }), 'focus-select')
+  assert.equal(resolveGlobalSearchShortcut('/', {}), 'focus')
+
+  // Chords with extra modifiers never trigger search.
+  assert.equal(resolveGlobalSearchShortcut('k', { ctrlKey: true, shiftKey: true }), null)
+  assert.equal(resolveGlobalSearchShortcut('k', { metaKey: true, altKey: true }), null)
+  assert.equal(resolveGlobalSearchShortcut('/', { ctrlKey: true }), null)
+  assert.equal(resolveGlobalSearchShortcut('/', { altKey: true }), null)
+
+  // IME, already-handled events, blocked targets, and open modals suppress both shortcuts.
+  for (const blockedFlags of [
+    { defaultPrevented: true },
+    { composing: true },
+    { keyCode: 229 },
+    { blocked: true },
+    { hasOpenModal: true }
+  ]) {
+    assert.equal(resolveGlobalSearchShortcut('k', { ctrlKey: true, ...blockedFlags }), null)
+    assert.equal(resolveGlobalSearchShortcut('/', blockedFlags), null)
+  }
+
+  // Target checks cover editable nodes, code editors, terminals, dialogs, and tool panels.
+  assert.equal(isGlobalSearchTargetBlocked(null), false)
+  assert.equal(isGlobalSearchTargetBlocked({ isContentEditable: true }), true)
+  let seenSelector = ''
+  assert.equal(
+    isGlobalSearchTargetBlocked({
+      closest: (selector) => {
+        seenSelector = selector
+        return selector.includes('.xterm') ? {} : null
+      }
+    }),
+    true
+  )
+  assert.equal(seenSelector, GLOBAL_SEARCH_BLOCK_SELECTOR)
+  for (const token of [
+    'input',
+    'textarea',
+    'select',
+    '[role="dialog"]',
+    'dialog[open]',
+    '[data-testid="next-workspace-tool"]',
+    '.nx-tool-panel',
+    '[data-testid="next-terminal-canvas"]',
+    '.xterm',
+    '.cm-editor',
+    '.monaco-editor'
+  ]) {
+    assert.ok(GLOBAL_SEARCH_BLOCK_SELECTOR.includes(token), `missing guard selector ${token}`)
+  }
 })

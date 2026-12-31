@@ -579,11 +579,28 @@ button:disabled {
 
 /* Conversation pane */
 .nx-main {
+  position: relative;
   display: flex;
   flex-direction: column;
   min-width: 0;
   min-height: 0;
   background: var(--nx-bg);
+}
+
+.nx-drop-overlay {
+  position: absolute;
+  inset: 12px;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  border: 1.5px dashed color-mix(in oklab, var(--nx-accent) 72%, transparent);
+  border-radius: 12px;
+  background: color-mix(in oklab, var(--nx-bg) 84%, var(--nx-accent) 8%);
+  color: var(--nx-label-1);
+  font-size: 13px;
+  font-weight: 500;
 }
 
 .nx-header {

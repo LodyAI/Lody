@@ -660,3 +660,177 @@ export function encodeTextForSave(text: string, format: FileEditFormat): Uint8Ar
   const withBom = format.hasBom ? `\uFEFF${formatted}` : formatted
   return new TextEncoder().encode(withBom)
 }
+
+export const FILES_LARGE_TEXT_WINDOW_BYTES = FILES_READ_PAGE_BYTES
+
+export type FileWindowRange = {
+  offset: number
+  length: number
+}
+
+export type FileTextWindowResult =
+  | { ok: true; startOffset: number; endOffset: number; text: string }
+  | { ok: false; error: FileBlockErrorCode }
+
+function isUtf8Continuation(byte: number): boolean {
+  return (byte & 0xc0) === 0x80
+}
+
+function hasBinaryControlByte(bytes: Uint8Array): boolean {
+  for (let i = 0; i < bytes.byteLength; i += 1) {
+    const b = bytes[i]!
+    // Reject NUL and C0 control bytes except TAB (0x09), LF (0x0A), and CR (0x0D).
+    if (b <= 0x08 || b === 0x0b || b === 0x0c || (b >= 0x0e && b <= 0x1f)) {
+      return true
+    }
+  }
+  return false
+}
+
+function utf8LeadLength(byte: number): number {
+  if (byte >= 0xc2 && byte <= 0xdf) return 2
+  if (byte >= 0xe0 && byte <= 0xef) return 3
+  if (byte >= 0xf0 && byte <= 0xf4) return 4
+  return 0
+}
+
+export function computePrevWindowRange(
+  currentStartOffset: number,
+  pageBytes: number = FILES_LARGE_TEXT_WINDOW_BYTES
+): FileWindowRange | null {
+  if (
+    !Number.isSafeInteger(currentStartOffset) ||
+    currentStartOffset <= 0 ||
+    !Number.isSafeInteger(pageBytes) ||
+    pageBytes <= 0
+  ) {
+    return null
+  }
+  const offset = Math.max(0, currentStartOffset - pageBytes)
+  return { offset, length: currentStartOffset - offset }
+}
+
+export function computeNextWindowRange(
+  currentEndOffset: number,
+  rawBytes: number,
+  pageBytes: number = FILES_LARGE_TEXT_WINDOW_BYTES
+): FileWindowRange | null {
+  if (
+    !Number.isSafeInteger(currentEndOffset) ||
+    !Number.isSafeInteger(rawBytes) ||
+    !Number.isSafeInteger(pageBytes) ||
+    currentEndOffset < 0 ||
+    pageBytes <= 0 ||
+    currentEndOffset >= rawBytes
+  ) {
+    return null
+  }
+  return { offset: currentEndOffset, length: Math.min(pageBytes, rawBytes - currentEndOffset) }
+}
+
+/**
+ * Validates and decodes a single bounded (<= 32 KiB) read-only UTF-8 window pinned
+ * to one `(version, rawBytes)` snapshot. Trims at most 3 leading continuation bytes
+ * when `alignStart` is set and at most 3 trailing incomplete bytes when `alignEnd` is set.
+ * Never caches prior pages and rejects NUL bytes or corrupt UTF-8 strictly.
+ */
+export function decodeFileWindow(
+  descriptor: Pick<FilesDescriptor, 'version' | 'rawBytes'>,
+  requestOffset: number,
+  maxBytes: number,
+  blocks: readonly FilesDataBlock[] | undefined,
+  opts: { alignStart?: boolean; alignEnd?: boolean } = {}
+): FileTextWindowResult {
+  const validSize = Number.isSafeInteger(descriptor.rawBytes) && descriptor.rawBytes >= 0
+  const validOffset = Number.isSafeInteger(requestOffset) && requestOffset >= 0
+  const validMax =
+    Number.isSafeInteger(maxBytes) && maxBytes > 0 && maxBytes <= FILES_LARGE_TEXT_WINDOW_BYTES
+  if (!validSize || !validOffset || !validMax) return { ok: false, error: 'invalid_length' }
+  if (requestOffset >= descriptor.rawBytes) return { ok: false, error: 'block_gap' }
+
+  const list = blocks ?? []
+  if (list.length === 0) return { ok: false, error: 'no_progress' }
+
+  const parts: Uint8Array[] = []
+  let cursor = requestOffset
+  let totalRead = 0
+  for (const block of list) {
+    if (block.version !== descriptor.version) return { ok: false, error: 'version_mismatch' }
+    if (!Number.isSafeInteger(block.totalBytes) || block.totalBytes !== descriptor.rawBytes) {
+      return { ok: false, error: 'version_mismatch' }
+    }
+    if (block.encoding !== 'raw') return { ok: false, error: 'unsupported_encoding' }
+    if (!Number.isSafeInteger(block.offset) || block.offset !== cursor) {
+      return { ok: false, error: 'block_gap' }
+    }
+    if (!Number.isSafeInteger(block.rawLength) || block.rawLength <= 0) {
+      return { ok: false, error: 'no_progress' }
+    }
+    const nextTotal = totalRead + block.rawLength
+    if (nextTotal > maxBytes) return { ok: false, error: 'too_large' }
+    if (cursor + block.rawLength > descriptor.rawBytes) {
+      return { ok: false, error: 'invalid_length' }
+    }
+    const bytes = decodeBase64Strict(block.data)
+    if (bytes === null) return { ok: false, error: 'invalid_base64' }
+    if (bytes.byteLength !== block.rawLength) return { ok: false, error: 'invalid_length' }
+    parts.push(bytes)
+    cursor += block.rawLength
+    totalRead = nextTotal
+  }
+
+  let merged: Uint8Array
+  if (parts.length === 1) {
+    merged = parts[0]!
+  } else {
+    merged = new Uint8Array(totalRead)
+    let pos = 0
+    for (const part of parts) {
+      merged.set(part, pos)
+      pos += part.byteLength
+    }
+  }
+
+  if (hasBinaryControlByte(merged)) return { ok: false, error: 'unsupported_encoding' }
+
+  let startTrim = 0
+  if (opts.alignStart && requestOffset > 0) {
+    while (
+      startTrim < 3 &&
+      startTrim < merged.byteLength &&
+      isUtf8Continuation(merged[startTrim]!)
+    ) {
+      startTrim += 1
+    }
+  }
+
+  let sliceEnd = merged.byteLength
+  if (cursor < descriptor.rawBytes && (opts.alignEnd || cursor < requestOffset + maxBytes)) {
+    let k = sliceEnd - 1
+    let steps = 0
+    while (k >= startTrim && steps < 3 && isUtf8Continuation(merged[k]!)) {
+      k -= 1
+      steps += 1
+    }
+    if (k >= startTrim) {
+      const expected = utf8LeadLength(merged[k]!)
+      if (expected > 0 && sliceEnd - k < expected) {
+        sliceEnd = k
+      }
+    }
+  }
+
+  if (sliceEnd <= startTrim) return { ok: false, error: 'invalid_encoding' }
+  const slice = merged.subarray(startTrim, sliceEnd)
+  try {
+    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(slice)
+    return {
+      ok: true,
+      startOffset: requestOffset + startTrim,
+      endOffset: requestOffset + sliceEnd,
+      text
+    }
+  } catch {
+    return { ok: false, error: 'invalid_encoding' }
+  }
+}

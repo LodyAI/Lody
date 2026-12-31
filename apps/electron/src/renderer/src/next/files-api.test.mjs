@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  FILES_LARGE_TEXT_WINDOW_BYTES,
   FILES_MAX_EDIT_BYTES,
   FILES_READ_PAGE_BYTES,
   appendFileBlocks,
+  computeNextWindowRange,
+  computePrevWindowRange,
   createFileStreamState,
+  decodeFileWindow,
   encodeTextForSave,
   finalizeTextFormat,
   isDescriptorFormatEditable,
@@ -227,4 +231,105 @@ test('rejects budget overflow, version mismatch, gaps, unknown encoding, and bad
     { requireProgress: true }
   )
   assert.equal(b64State.error, 'invalid_base64')
+})
+
+test('decodes bounded >10 MiB read-only UTF-8 windows cleanly across multi-byte boundaries', () => {
+  const totalBytes = FILES_MAX_EDIT_BYTES + 100
+  const prefix = Buffer.from('a'.repeat(FILES_LARGE_TEXT_WINDOW_BYTES - 2), 'utf8')
+  const emoji = Buffer.from('😀', 'utf8') // 4 bytes straddling 32 KiB boundary
+  const tail = Buffer.from('尾', 'utf8') // 3 bytes
+  const page0Raw = Buffer.concat([prefix, emoji.subarray(0, 2)])
+  assert.equal(page0Raw.byteLength, FILES_LARGE_TEXT_WINDOW_BYTES)
+
+  const page0 = decodeFileWindow(
+    { version: 'v1', rawBytes: totalBytes },
+    0,
+    FILES_LARGE_TEXT_WINDOW_BYTES,
+    [makeBlock({ offset: 0, bytes: page0Raw, totalBytes })],
+    { alignStart: false, alignEnd: true }
+  )
+  assert.equal(page0.ok, true)
+  if (!page0.ok) return
+  assert.equal(page0.startOffset, 0)
+  assert.equal(page0.endOffset, FILES_LARGE_TEXT_WINDOW_BYTES - 2)
+  assert.equal(page0.text.length, FILES_LARGE_TEXT_WINDOW_BYTES - 2)
+
+  // Next window starts at the exact trimmed UTF-8 boundary with zero lost/duplicated bytes.
+  const nextRange = computeNextWindowRange(page0.endOffset, totalBytes)
+  assert.deepEqual(nextRange, {
+    offset: FILES_LARGE_TEXT_WINDOW_BYTES - 2,
+    length: FILES_LARGE_TEXT_WINDOW_BYTES
+  })
+  const page1Raw = Buffer.concat([emoji, tail])
+  const page1 = decodeFileWindow(
+    { version: 'v1', rawBytes: totalBytes },
+    page0.endOffset,
+    FILES_LARGE_TEXT_WINDOW_BYTES,
+    [makeBlock({ offset: page0.endOffset, bytes: page1Raw, totalBytes })],
+    { alignStart: false, alignEnd: true }
+  )
+  assert.deepEqual(page1, {
+    ok: true,
+    startOffset: page0.endOffset,
+    endOffset: page0.endOffset + page1Raw.byteLength,
+    text: '😀尾'
+  })
+
+  // Prev window starting mid-codepoint skips leading continuation bytes cleanly.
+  const midStart = 100
+  const midRaw = Buffer.concat([emoji.subarray(2), Buffer.from('ok', 'utf8')])
+  const prevWin = decodeFileWindow(
+    { version: 'v1', rawBytes: totalBytes },
+    midStart,
+    FILES_LARGE_TEXT_WINDOW_BYTES,
+    [makeBlock({ offset: midStart, bytes: midRaw, totalBytes })],
+    { alignStart: true, alignEnd: false }
+  )
+  assert.deepEqual(prevWin, {
+    ok: true,
+    startOffset: midStart + 2,
+    endOffset: midStart + midRaw.byteLength,
+    text: 'ok'
+  })
+  assert.equal(computePrevWindowRange(0), null)
+  assert.deepEqual(computePrevWindowRange(100), { offset: 0, length: 100 })
+  assert.equal(computeNextWindowRange(totalBytes, totalBytes), null)
+})
+
+test('decodeFileWindow rejects NUL, invalid UTF-8, version mismatch, gap, and >32 KiB pages', () => {
+  const totalBytes = FILES_MAX_EDIT_BYTES + 10
+  const nul = Buffer.from('abc\0def', 'utf8')
+  assert.deepEqual(
+    decodeFileWindow({ version: 'v1', rawBytes: totalBytes }, 0, FILES_LARGE_TEXT_WINDOW_BYTES, [
+      makeBlock({ offset: 0, bytes: nul, totalBytes })
+    ]),
+    { ok: false, error: 'unsupported_encoding' }
+  )
+  const badUtf8 = Buffer.from([0xff, 0xfe, 0x41])
+  assert.deepEqual(
+    decodeFileWindow({ version: 'v1', rawBytes: totalBytes }, 0, FILES_LARGE_TEXT_WINDOW_BYTES, [
+      makeBlock({ offset: 0, bytes: badUtf8, totalBytes })
+    ]),
+    { ok: false, error: 'invalid_encoding' }
+  )
+  const ok = Buffer.from('hello', 'utf8')
+  assert.deepEqual(
+    decodeFileWindow({ version: 'v1', rawBytes: totalBytes }, 0, FILES_LARGE_TEXT_WINDOW_BYTES, [
+      makeBlock({ version: 'v2', offset: 0, bytes: ok, totalBytes })
+    ]),
+    { ok: false, error: 'version_mismatch' }
+  )
+  assert.deepEqual(
+    decodeFileWindow({ version: 'v1', rawBytes: totalBytes }, 0, FILES_LARGE_TEXT_WINDOW_BYTES, [
+      makeBlock({ offset: 2, bytes: ok, totalBytes })
+    ]),
+    { ok: false, error: 'block_gap' }
+  )
+  const overPage = Buffer.alloc(FILES_LARGE_TEXT_WINDOW_BYTES + 1, 0x61)
+  assert.deepEqual(
+    decodeFileWindow({ version: 'v1', rawBytes: totalBytes }, 0, FILES_LARGE_TEXT_WINDOW_BYTES, [
+      makeBlock({ offset: 0, bytes: overPage, totalBytes })
+    ]),
+    { ok: false, error: 'too_large' }
+  )
 })

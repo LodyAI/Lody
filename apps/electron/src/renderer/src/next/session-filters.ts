@@ -75,3 +75,81 @@ export function shouldIgnoreSidebarKey(
   }
   return key === 'Escape' && Boolean(flags.modifier)
 }
+
+export const GLOBAL_SEARCH_MODAL_SELECTOR =
+  'dialog[open], [data-testid="next-workspace-tool"], [role="dialog"][data-state="open"], ' +
+  '[role="alertdialog"][data-state="open"], [aria-modal="true"]:not([data-state="closed"]):not([data-closed])'
+
+export const GLOBAL_SEARCH_BLOCK_SELECTOR = [
+  'input',
+  'textarea',
+  'select',
+  '[contenteditable=""]',
+  '[contenteditable="true"]',
+  '[contenteditable="plaintext-only"]',
+  '[role="textbox"]',
+  '[role="combobox"]',
+  '[role="searchbox"]',
+  '[role="dialog"]',
+  '[role="alertdialog"]',
+  '[role="menu"]',
+  '[aria-modal="true"]',
+  'dialog[open]',
+  '[data-testid="next-workspace-tool"]',
+  '.nx-tool-panel',
+  '[data-testid="next-terminal-canvas"]',
+  '.xterm',
+  '.cm-editor',
+  '.monaco-editor'
+].join(', ')
+
+type ShortcutTargetLike = {
+  isContentEditable?: boolean
+  closest?: (selector: string) => unknown
+}
+
+export function isGlobalSearchTargetBlocked(
+  target: EventTarget | ShortcutTargetLike | null
+): boolean {
+  if (!target || typeof target !== 'object') return false
+  const el = target as ShortcutTargetLike
+  if (el.isContentEditable === true) return true
+  return typeof el.closest === 'function' && el.closest(GLOBAL_SEARCH_BLOCK_SELECTOR) !== null
+}
+
+/**
+ * Resolves global search shortcuts (`Cmd/Ctrl+K` or `/`) without stealing keys from
+ * IME composition, terminal control chords, dialogs, code editors, or tool panel inputs.
+ */
+export function resolveGlobalSearchShortcut(
+  key: string,
+  flags: {
+    defaultPrevented?: boolean
+    composing?: boolean
+    keyCode?: number
+    metaKey?: boolean
+    ctrlKey?: boolean
+    altKey?: boolean
+    shiftKey?: boolean
+    blocked?: boolean
+    hasOpenModal?: boolean
+  }
+): 'focus-select' | 'focus' | null {
+  if (
+    flags.defaultPrevented ||
+    flags.composing ||
+    flags.keyCode === 229 ||
+    flags.blocked ||
+    flags.hasOpenModal
+  ) {
+    return null
+  }
+  const hasPrimary = Boolean(flags.metaKey || flags.ctrlKey)
+  if (hasPrimary && !flags.altKey && !flags.shiftKey && key.toLowerCase() === 'k') {
+    return 'focus-select'
+  }
+  if (!hasPrimary && !flags.altKey && key === '/') {
+    return 'focus'
+  }
+  return null
+}

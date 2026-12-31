@@ -3,10 +3,14 @@ import type { Client } from './client'
 import {
   FILES_CHUNK_BYTES,
   FILES_INLINE_BUDGET_BYTES,
+  FILES_LARGE_TEXT_WINDOW_BYTES,
   FILES_MAX_EDIT_BYTES,
   FILES_READ_PAGE_BYTES,
   appendFileBlocks,
+  computeNextWindowRange,
+  computePrevWindowRange,
   createFileStreamState,
+  decodeFileWindow,
   encodeTextForSave,
   finalizeTextFormat,
   isDescriptorFormatEditable,
@@ -28,6 +32,7 @@ import './files.css'
 import type { Copy } from './i18n'
 
 const LIST_LIMIT = 32
+const MAX_PAGE_CURSORS = 32
 const READ_BYTES = FILES_INLINE_BUDGET_BYTES
 const READ_PAGE_BYTES = FILES_READ_PAGE_BYTES
 const CHUNK_BYTES = FILES_CHUNK_BYTES
@@ -75,6 +80,7 @@ type OpenFileState = {
   loadedBytes: number
   eof: boolean
   nextOffset: number | null
+  largeWindow?: { startOffset: number; endOffset: number }
   editFormat: FileEditFormat | null
   streamError: FileBlockErrorCode | null
   loadingMore: boolean
@@ -83,6 +89,53 @@ type OpenFileState = {
 }
 
 type PendingNav = { kind: 'file'; path: string } | { kind: 'back' } | { kind: 'close' }
+
+type PagedListState<T> = {
+  entries: (T | FilesItemTooLarge)[]
+  revision: string | null
+  currentCursor: string | undefined
+  prevCursors: (string | undefined)[]
+  pageNumber: number
+  nextCursor: string | null
+  coverage: 'complete' | 'partial' | 'limited'
+  limitedReason?: string
+}
+
+type PageLoadOpts = {
+  cursor?: string
+  ifRevision?: string
+  expectedRevision?: string | null
+  prevCursors?: (string | undefined)[]
+  pageNumber?: number
+}
+
+function emptyPagedList<T>(): PagedListState<T> {
+  return {
+    entries: [],
+    revision: null,
+    currentCursor: undefined,
+    prevCursors: [],
+    pageNumber: 1,
+    nextCursor: null,
+    coverage: 'complete'
+  }
+}
+
+function dedupePagedEntries<T extends FilesDirEntry | FilesSearchEntry>(
+  entries: readonly (T | FilesItemTooLarge)[],
+  keyOf: (entry: T) => string
+): (T | FilesItemTooLarge)[] {
+  const seen = new Set<string>()
+  const out: (T | FilesItemTooLarge)[] = []
+  for (const entry of entries) {
+    const key = isTooLarge(entry) ? `tl:${entry.itemId}` : `e:${keyOf(entry)}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(entry)
+    if (out.length >= LIST_LIMIT) break
+  }
+  return out
+}
 
 export interface FilesPanelProps {
   client: Client
@@ -150,6 +203,12 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
             clear: '清除',
             root: '根目录',
             loadMore: '加载更多',
+            firstPage: '首页',
+            prevPage: '上一页',
+            nextPage: '下一页',
+            pageBadge: (n: number) => `第 ${n} 页`,
+            revisionChanged: '列表已变更，请刷新重读。',
+            cursorStalled: '分页游标未推进，请刷新重读。',
             partial: '部分结果',
             limited: '已受限',
             readOnly: '只读',
@@ -196,6 +255,12 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
             clear: 'Clear',
             root: 'root',
             loadMore: 'Load more',
+            firstPage: 'First',
+            prevPage: 'Previous',
+            nextPage: 'Next',
+            pageBadge: (n: number) => `Page ${n}`,
+            revisionChanged: 'Listing changed; refresh to reload.',
+            cursorStalled: 'Pagination cursor did not advance; refresh to reload.',
             partial: 'Partial',
             limited: 'Limited',
             readOnly: 'Read-only',
@@ -259,18 +324,13 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
   const [banner, setBanner] = useState<PanelBanner | null>(null)
 
   const [dirPath, setDirPath] = useState('')
-  const [dirEntries, setDirEntries] = useState<(FilesDirEntry | FilesItemTooLarge)[]>([])
-  const [dirCursor, setDirCursor] = useState<string | null>(null)
-  const [dirCoverage, setDirCoverage] = useState<'complete' | 'partial' | 'limited'>('complete')
-  const [dirLimitedReason, setDirLimitedReason] = useState<string | undefined>(undefined)
+  const [dirPage, setDirPage] = useState<PagedListState<FilesDirEntry>>(() => emptyPagedList())
   const [dirLoading, setDirLoading] = useState(false)
 
   const [searchDraft, setSearchDraft] = useState('')
   const [activeQuery, setActiveQuery] = useState<string | null>(null)
-  const [searchEntries, setSearchEntries] = useState<(FilesSearchEntry | FilesItemTooLarge)[]>([])
-  const [searchCursor, setSearchCursor] = useState<string | null>(null)
-  const [searchCoverage, setSearchCoverage] = useState<'complete' | 'partial' | 'limited'>(
-    'complete'
+  const [searchPage, setSearchPage] = useState<PagedListState<FilesSearchEntry>>(() =>
+    emptyPagedList()
   )
   const [searchLoading, setSearchLoading] = useState(false)
 
@@ -308,17 +368,63 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
     openFile.loadedBytes === openFile.descriptor.rawBytes
   const saveLocked = saveState.phase === 'saving' || saveState.phase === 'unknown' || checkingStatus
 
+  const applyPagedResponse = useCallback(
+    <T extends FilesDirEntry | FilesSearchEntry>(
+      res: {
+        revision: string
+        entries: (T | FilesItemTooLarge)[]
+        nextCursor: string | null
+        coverage: 'complete' | 'partial' | 'limited'
+        limitedReason?: string
+      },
+      opts: PageLoadOpts,
+      keyOf: (entry: T) => string,
+      setPage: (next: PagedListState<T>) => void
+    ) => {
+      const prevCursors = (opts.prevCursors ?? []).slice(-MAX_PAGE_CURSORS)
+      const expected = opts.expectedRevision ?? null
+      // Code Collab v3 forbids combining `cursor` and `ifRevision` on the wire;
+      // reject mixed-revision cursor pages client-side so entries never merge across versions.
+      if (opts.cursor !== undefined && expected !== null && res.revision !== expected) {
+        setPage(emptyPagedList())
+        setBanner({ tone: 'warning', message: text.revisionChanged })
+        return
+      }
+      // A filtered page can be empty even when the scan has advanced.
+      if (
+        res.nextCursor !== null &&
+        (!res.nextCursor || res.nextCursor === opts.cursor || prevCursors.includes(res.nextCursor))
+      ) {
+        setPage(emptyPagedList())
+        setBanner({ tone: 'warning', message: text.cursorStalled })
+        return
+      }
+      setPage({
+        entries: dedupePagedEntries(res.entries, keyOf),
+        revision: res.revision,
+        currentCursor: opts.cursor,
+        prevCursors,
+        pageNumber: opts.pageNumber ?? 1,
+        nextCursor: res.nextCursor,
+        coverage: res.coverage,
+        limitedReason: res.limitedReason
+      })
+    },
+    [text.cursorStalled, text.revisionChanged]
+  )
+
   const loadDir = useCallback(
     async (
       activeCtx: ContextState,
       activeSessionId: string,
       gen: number,
       path: string,
-      cursor?: string
+      opts: PageLoadOpts = {}
     ) => {
       const reqId = ++navReqRef.current
+      const ifRevision = opts.cursor === undefined ? opts.ifRevision : undefined
       setDirLoading(true)
-      if (!cursor) setBanner(null)
+      if (opts.cursor === undefined) setBanner(null)
       try {
         const res = await client.files({
           op: 'dir',
@@ -327,7 +433,8 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
           capabilityGeneration: activeCtx.capabilityGeneration,
           path,
           limit: LIST_LIMIT,
-          ...(cursor ? { cursor } : {})
+          ...(opts.cursor ? { cursor: opts.cursor } : {}),
+          ...(ifRevision ? { ifRevision } : {})
         })
         if (scopeGenRef.current !== gen || navReqRef.current !== reqId) return
         if (res.status === 'error') {
@@ -336,10 +443,7 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
         }
         if (res.status === 'unchanged') return
         setDirPath(path)
-        setDirCursor(res.nextCursor)
-        setDirCoverage(res.coverage)
-        setDirLimitedReason(res.limitedReason)
-        setDirEntries((prev) => (cursor ? [...prev, ...res.entries] : res.entries))
+        applyPagedResponse(res, opts, (entry) => entry.name, setDirPage)
       } catch (err) {
         if (scopeGenRef.current !== gen || navReqRef.current !== reqId) return
         const code = rawErrorCode(err)
@@ -348,7 +452,7 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
         if (scopeGenRef.current === gen && navReqRef.current === reqId) setDirLoading(false)
       }
     },
-    [client]
+    [applyPagedResponse, client]
   )
 
   const loadSearch = useCallback(
@@ -357,11 +461,12 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
       activeSessionId: string,
       gen: number,
       query: string,
-      cursor?: string
+      opts: PageLoadOpts = {}
     ) => {
       const reqId = ++navReqRef.current
+      const ifRevision = opts.cursor === undefined ? opts.ifRevision : undefined
       setSearchLoading(true)
-      if (!cursor) setBanner(null)
+      if (opts.cursor === undefined) setBanner(null)
       try {
         const res = await client.files({
           op: 'search',
@@ -370,7 +475,8 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
           capabilityGeneration: activeCtx.capabilityGeneration,
           q: query,
           limit: LIST_LIMIT,
-          ...(cursor ? { cursor } : {})
+          ...(opts.cursor ? { cursor: opts.cursor } : {}),
+          ...(ifRevision ? { ifRevision } : {})
         })
         if (scopeGenRef.current !== gen || navReqRef.current !== reqId) return
         if (res.status === 'error') {
@@ -379,9 +485,7 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
         }
         if (res.status === 'unchanged') return
         setActiveQuery(query)
-        setSearchCursor(res.nextCursor)
-        setSearchCoverage(res.coverage)
-        setSearchEntries((prev) => (cursor ? [...prev, ...res.entries] : res.entries))
+        applyPagedResponse(res, opts, (entry) => entry.path, setSearchPage)
       } catch (err) {
         if (scopeGenRef.current !== gen || navReqRef.current !== reqId) return
         const code = rawErrorCode(err)
@@ -390,7 +494,7 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
         if (scopeGenRef.current === gen && navReqRef.current === reqId) setSearchLoading(false)
       }
     },
-    [client]
+    [applyPagedResponse, client]
   )
 
   const loadContextAndRoot = useCallback(
@@ -444,15 +548,10 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
       setCtx(null)
       setBanner(null)
       setDirPath('')
-      setDirEntries([])
-      setDirCursor(null)
-      setDirCoverage('complete')
-      setDirLimitedReason(undefined)
+      setDirPage(emptyPagedList())
       setSearchDraft('')
       setActiveQuery(null)
-      setSearchEntries([])
-      setSearchCursor(null)
-      setSearchCoverage('complete')
+      setSearchPage(emptyPagedList())
       setOpenFile(null)
       setFileLoading(false)
       setSaveState({ phase: 'idle' })
@@ -499,7 +598,7 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
 
   const openFilePath = useCallback(
     async (path: string) => {
-      if (!ctx || !sessionId) return
+      if (!ctx || !sessionId || !canBrowse) return
       const gen = scopeGenRef.current
       const reqId = ++navReqRef.current
       const fReqId = ++fileReqRef.current
@@ -510,7 +609,7 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
       setSaveState({ phase: 'idle' })
       setPendingNav(null)
       try {
-        const res = await client.files({
+        let res = await client.files({
           op: 'file',
           sessionId,
           hostInstance: ctx.hostInstance,
@@ -526,6 +625,27 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
         ) {
           return
         }
+        // >10 MiB local files are rejected when `requireDigest: true`. Retry once
+        // with `requireDigest: false` and a fixed 32 KiB inline window so Rust opens
+        // a read-only chunked handle without reading or hashing the whole file.
+        if (res.status === 'error' && res.code === 'too_large') {
+          res = await client.files({
+            op: 'file',
+            sessionId,
+            hostInstance: ctx.hostInstance,
+            capabilityGeneration: ctx.capabilityGeneration,
+            path,
+            requireDigest: false,
+            inlineBudgetBytes: FILES_LARGE_TEXT_WINDOW_BYTES
+          })
+          if (
+            scopeGenRef.current !== gen ||
+            navReqRef.current !== reqId ||
+            fileReqRef.current !== fReqId
+          ) {
+            return
+          }
+        }
         if (res.status === 'error') {
           setBanner({ tone: 'error', message: res.code, code: res.code })
           return
@@ -534,6 +654,64 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
         const desc = res.file
         const isBinary = desc.kind === 'binary'
         if (isBinary) {
+          if (desc.rawBytes > MAX_EDIT_BYTES) {
+            let initialBlocks = res.inlineBlocks
+            if (!initialBlocks || initialBlocks.length === 0) {
+              const firstWin = await client.files({
+                op: 'read',
+                sessionId,
+                hostInstance: ctx.hostInstance,
+                capabilityGeneration: ctx.capabilityGeneration,
+                handle: desc.handle,
+                offset: 0,
+                length: Math.min(FILES_LARGE_TEXT_WINDOW_BYTES, desc.rawBytes)
+              })
+              if (
+                scopeGenRef.current !== gen ||
+                navReqRef.current !== reqId ||
+                fileReqRef.current !== fReqId
+              ) {
+                return
+              }
+              if (firstWin.status === 'error') {
+                setBanner({ tone: 'error', message: firstWin.code, code: firstWin.code })
+                return
+              }
+              initialBlocks = firstWin.blocks
+            }
+            const decoded = decodeFileWindow(
+              desc,
+              0,
+              FILES_LARGE_TEXT_WINDOW_BYTES,
+              initialBlocks,
+              {
+                alignStart: false,
+                alignEnd: true
+              }
+            )
+            if (decoded.ok) {
+              setOpenFile({
+                path,
+                descriptor: desc,
+                text: decoded.text,
+                draft: decoded.text,
+                loadedBytes: decoded.endOffset - decoded.startOffset,
+                eof: decoded.endOffset >= desc.rawBytes,
+                nextOffset: decoded.endOffset < desc.rawBytes ? decoded.endOffset : null,
+                largeWindow: { startOffset: decoded.startOffset, endOffset: decoded.endOffset },
+                editFormat: null,
+                streamError: null,
+                loadingMore: false,
+                editing: false,
+                loadingForEdit: false
+              })
+              return
+            }
+            if (decoded.error !== 'unsupported_encoding' && decoded.error !== 'invalid_encoding') {
+              setBanner({ tone: 'error', message: text.fileIntegrityError, code: decoded.error })
+              return
+            }
+          }
           setOpenFile({
             path,
             descriptor: desc,
@@ -645,7 +823,7 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
         }
       }
     },
-    [client, ctx, formatStreamError, sessionId]
+    [canBrowse, client, ctx, formatStreamError, sessionId, text.fileIntegrityError]
   )
 
   const abortStagedIfNeeded = useCallback(
@@ -714,6 +892,123 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
     } else if (!event.shiftKey && document.activeElement === last) {
       event.preventDefault()
       first.focus()
+    }
+  }
+
+  const handleTurnLargeWindow = async (direction: 'first' | 'prev' | 'next') => {
+    if (!ctx || !sessionId || !canBrowse || !openFile?.largeWindow || openFile.loadingMore) return
+    const desc = openFile.descriptor
+    const range =
+      direction === 'first'
+        ? { offset: 0, length: Math.min(FILES_LARGE_TEXT_WINDOW_BYTES, desc.rawBytes) }
+        : direction === 'prev'
+          ? computePrevWindowRange(openFile.largeWindow.startOffset, FILES_LARGE_TEXT_WINDOW_BYTES)
+          : computeNextWindowRange(
+              openFile.largeWindow.endOffset,
+              desc.rawBytes,
+              FILES_LARGE_TEXT_WINDOW_BYTES
+            )
+    if (!range) return
+    const gen = scopeGenRef.current
+    const fReqId = fileReqRef.current
+    const targetPath = openFile.path
+    const handle = desc.handle
+    const version = desc.version
+    setOpenFile((prev) =>
+      prev && prev.path === targetPath && prev.descriptor.handle === handle
+        ? { ...prev, loadingMore: true }
+        : prev
+    )
+    setBanner(null)
+    try {
+      const res = await client.files({
+        op: 'read',
+        sessionId,
+        hostInstance: ctx.hostInstance,
+        capabilityGeneration: ctx.capabilityGeneration,
+        handle,
+        offset: range.offset,
+        length: range.length
+      })
+      if (scopeGenRef.current !== gen || fileReqRef.current !== fReqId) return
+      if (res.status === 'error') {
+        setBanner({ tone: 'error', message: res.code, code: res.code })
+        setOpenFile((prev) =>
+          prev && prev.path === targetPath && prev.descriptor.handle === handle
+            ? { ...prev, loadingMore: false }
+            : prev
+        )
+        return
+      }
+      const decoded = decodeFileWindow(
+        desc,
+        range.offset,
+        FILES_LARGE_TEXT_WINDOW_BYTES,
+        res.blocks,
+        {
+          alignStart: direction === 'prev' && range.offset > 0,
+          alignEnd: direction !== 'prev'
+        }
+      )
+      if (!decoded.ok) {
+        if (decoded.error === 'unsupported_encoding' || decoded.error === 'invalid_encoding') {
+          // A later window revealed binary/invalid UTF-8 bytes; fall back to binary view.
+          setOpenFile((prev) =>
+            prev &&
+            prev.path === targetPath &&
+            prev.descriptor.handle === handle &&
+            prev.descriptor.version === version
+              ? {
+                  ...prev,
+                  text: '',
+                  draft: '',
+                  loadedBytes: 0,
+                  eof: true,
+                  nextOffset: null,
+                  largeWindow: undefined,
+                  loadingMore: false
+                }
+              : prev
+          )
+          return
+        }
+        setBanner({ tone: 'error', message: text.fileIntegrityError, code: decoded.error })
+        setOpenFile((prev) =>
+          prev && prev.path === targetPath && prev.descriptor.handle === handle
+            ? { ...prev, loadingMore: false }
+            : prev
+        )
+        return
+      }
+      // Replace window text directly without caching prior pages.
+      setOpenFile((prev) => {
+        if (
+          !prev ||
+          prev.path !== targetPath ||
+          prev.descriptor.handle !== handle ||
+          prev.descriptor.version !== version
+        ) {
+          return prev
+        }
+        return {
+          ...prev,
+          text: decoded.text,
+          draft: decoded.text,
+          loadedBytes: decoded.endOffset - decoded.startOffset,
+          eof: decoded.endOffset >= desc.rawBytes,
+          nextOffset: decoded.endOffset < desc.rawBytes ? decoded.endOffset : null,
+          largeWindow: { startOffset: decoded.startOffset, endOffset: decoded.endOffset },
+          loadingMore: false
+        }
+      })
+    } catch (err) {
+      if (scopeGenRef.current !== gen || fileReqRef.current !== fReqId) return
+      setBanner({ tone: 'error', message: err instanceof Error ? err.message : 'error' })
+      setOpenFile((prev) =>
+        prev && prev.path === targetPath && prev.descriptor.handle === handle
+          ? { ...prev, loadingMore: false }
+          : prev
+      )
     }
   }
 
@@ -1304,7 +1599,17 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
               disabled={ctxLoading || dirLoading || fileLoading || Boolean(pendingNav)}
               onClick={() => {
                 if (openFile) requestNav({ kind: 'file', path: openFile.path })
-                else void loadContextAndRoot(sessionId, scopeGenRef.current, false)
+                else if (ctx && canBrowse && activeQuery) {
+                  void loadSearch(ctx, sessionId, scopeGenRef.current, activeQuery, {
+                    ifRevision:
+                      searchPage.pageNumber === 1 ? (searchPage.revision ?? undefined) : undefined
+                  })
+                } else if (ctx && canBrowse) {
+                  void loadDir(ctx, sessionId, scopeGenRef.current, dirPath, {
+                    ifRevision:
+                      dirPage.pageNumber === 1 ? (dirPage.revision ?? undefined) : undefined
+                  })
+                } else void loadContextAndRoot(sessionId, scopeGenRef.current, false)
               }}
             >
               {text.refresh}
@@ -1411,7 +1716,9 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
                       {text.unsaved}
                     </span>
                   ) : null}
-                  {openFile.descriptor.kind === 'binary' ? (
+                  {openFile.largeWindow ? (
+                    <span className="nxf-badge">{text.tooLargeSave}</span>
+                  ) : openFile.descriptor.kind === 'binary' ? (
                     <span className="nxf-badge">{text.binary}</span>
                   ) : !canEditFile ? (
                     <span className="nxf-badge">
@@ -1513,7 +1820,7 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
                 </div>
               ) : null}
 
-              {openFile.descriptor.kind === 'binary' ? (
+              {openFile.descriptor.kind === 'binary' && !openFile.largeWindow ? (
                 <div className="nxf-empty">
                   {text.binary} · {openFile.descriptor.rawBytes} {text.bytesUnit}
                 </div>
@@ -1522,10 +1829,16 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
                   className="nxf-editor nx-scroll"
                   data-testid="next-files-editor"
                   value={openFile.draft}
-                  readOnly={!canEditFile || saveState.phase === 'unknown' || Boolean(pendingNav)}
+                  readOnly={
+                    Boolean(openFile.largeWindow) ||
+                    !canEditFile ||
+                    saveState.phase === 'unknown' ||
+                    Boolean(pendingNav)
+                  }
                   disabled={Boolean(pendingNav)}
                   spellCheck={false}
                   onChange={(event) => {
+                    if (openFile.largeWindow) return
                     const value = event.target.value
                     setOpenFile((prev) => (prev ? { ...prev, draft: value } : prev))
                     if (saveState.phase === 'saved') setSaveState({ phase: 'idle' })
@@ -1534,11 +1847,55 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
               )}
 
               <footer className="nxf-viewer-foot">
-                <span className="nxf-code">
-                  {openFile.descriptor.rawBytes} {text.bytesUnit}
+                <span className="nxf-code" data-testid="next-files-range">
+                  {openFile.largeWindow
+                    ? `${openFile.largeWindow.startOffset}–${openFile.largeWindow.endOffset} / ${openFile.descriptor.rawBytes} ${text.bytesUnit}`
+                    : `${openFile.descriptor.rawBytes} ${text.bytesUnit}`}
                 </span>
                 <div className="nxf-foot-actions">
-                  {openFile.nextOffset !== null && openFile.descriptor.kind !== 'binary' ? (
+                  {openFile.largeWindow ? (
+                    <>
+                      <button
+                        type="button"
+                        className="nxf-btn nx-focusable"
+                        data-testid="next-files-win-first"
+                        disabled={
+                          openFile.loadingMore ||
+                          Boolean(pendingNav) ||
+                          openFile.largeWindow.startOffset === 0
+                        }
+                        onClick={() => void handleTurnLargeWindow('first')}
+                      >
+                        {text.firstPage}
+                      </button>
+                      <button
+                        type="button"
+                        className="nxf-btn nx-focusable"
+                        data-testid="next-files-win-prev"
+                        disabled={
+                          openFile.loadingMore ||
+                          Boolean(pendingNav) ||
+                          openFile.largeWindow.startOffset === 0
+                        }
+                        onClick={() => void handleTurnLargeWindow('prev')}
+                      >
+                        {text.prevPage}
+                      </button>
+                      <button
+                        type="button"
+                        className="nxf-btn nx-focusable"
+                        data-testid="next-files-win-next"
+                        disabled={
+                          openFile.loadingMore ||
+                          Boolean(pendingNav) ||
+                          openFile.largeWindow.endOffset >= openFile.descriptor.rawBytes
+                        }
+                        onClick={() => void handleTurnLargeWindow('next')}
+                      >
+                        {openFile.loadingMore ? text.loading : text.nextPage}
+                      </button>
+                    </>
+                  ) : openFile.nextOffset !== null && openFile.descriptor.kind !== 'binary' ? (
                     <button
                       type="button"
                       className="nxf-btn nx-focusable"
@@ -1652,15 +2009,21 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
                 {ctxLoading || fileLoading ? (
                   <div className="nxf-empty">{text.loading}</div>
                 ) : activeQuery ? (
-                  searchEntries.length === 0 ? (
+                  searchPage.entries.length === 0 &&
+                  !searchPage.nextCursor &&
+                  searchPage.pageNumber === 1 ? (
                     <div className="nxf-empty">
                       {searchLoading ? text.loading : text.emptySearch}
                     </div>
                   ) : (
                     <>
-                      {searchEntries.map((entry, idx) =>
+                      {searchPage.entries.map((entry, idx) =>
                         isTooLarge(entry) ? (
-                          <div key={`tl-${idx}`} className="nxf-row" data-muted="true">
+                          <div
+                            key={`tl-${entry.itemId}-${idx}`}
+                            className="nxf-row"
+                            data-muted="true"
+                          >
                             <span className="nxf-row-icon">!</span>
                             <span className="nxf-row-name">{text.itemTooLarge}</span>
                           </div>
@@ -1678,28 +2041,82 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
                           </button>
                         )
                       )}
-                      {searchCursor || searchCoverage !== 'complete' ? (
+                      {searchPage.nextCursor ||
+                      searchPage.pageNumber > 1 ||
+                      searchPage.coverage !== 'complete' ? (
                         <div className="nxf-more">
                           <span>
-                            {searchCoverage === 'limited'
+                            {searchPage.coverage === 'limited'
                               ? text.limited
-                              : searchCoverage === 'partial'
+                              : searchPage.coverage === 'partial'
                                 ? text.partial
                                 : ''}
+                            {searchPage.pageNumber > 1 || searchPage.nextCursor
+                              ? `${searchPage.coverage !== 'complete' ? ' · ' : ''}${text.pageBadge(searchPage.pageNumber)}`
+                              : ''}
                           </span>
-                          {searchCursor ? (
+                          {searchPage.pageNumber > 1 ? (
                             <button
                               type="button"
                               className="nxf-btn nx-focusable"
                               disabled={searchLoading}
                               onClick={() => {
                                 if (ctx) {
+                                  void loadSearch(ctx, sessionId, scopeGenRef.current, activeQuery)
+                                }
+                              }}
+                            >
+                              {text.firstPage}
+                            </button>
+                          ) : null}
+                          {searchPage.prevCursors.length > 0 ? (
+                            <button
+                              type="button"
+                              className="nxf-btn nx-focusable"
+                              disabled={searchLoading}
+                              onClick={() => {
+                                if (ctx) {
+                                  const prevCursor =
+                                    searchPage.prevCursors[searchPage.prevCursors.length - 1]
                                   void loadSearch(
                                     ctx,
                                     sessionId,
                                     scopeGenRef.current,
                                     activeQuery,
-                                    searchCursor
+                                    {
+                                      cursor: prevCursor,
+                                      prevCursors: searchPage.prevCursors.slice(0, -1),
+                                      pageNumber: Math.max(1, searchPage.pageNumber - 1),
+                                      expectedRevision: searchPage.revision
+                                    }
+                                  )
+                                }
+                              }}
+                            >
+                              {text.prevPage}
+                            </button>
+                          ) : null}
+                          {searchPage.nextCursor ? (
+                            <button
+                              type="button"
+                              className="nxf-btn nx-focusable"
+                              disabled={searchLoading}
+                              onClick={() => {
+                                if (ctx && searchPage.nextCursor) {
+                                  void loadSearch(
+                                    ctx,
+                                    sessionId,
+                                    scopeGenRef.current,
+                                    activeQuery,
+                                    {
+                                      cursor: searchPage.nextCursor,
+                                      prevCursors: [
+                                        ...searchPage.prevCursors,
+                                        searchPage.currentCursor
+                                      ],
+                                      pageNumber: searchPage.pageNumber + 1,
+                                      expectedRevision: searchPage.revision
+                                    }
                                   )
                                 }
                               }}
@@ -1727,13 +2144,17 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
                         <span className="nxf-row-name">..</span>
                       </button>
                     ) : null}
-                    {dirEntries.length === 0 ? (
+                    {dirPage.entries.length === 0 ? (
                       <div className="nxf-empty">{dirLoading ? text.loading : text.emptyDir}</div>
                     ) : (
-                      dirEntries.map((entry, idx) => {
+                      dirPage.entries.map((entry, idx) => {
                         if (isTooLarge(entry)) {
                           return (
-                            <div key={`tl-${idx}`} className="nxf-row" data-muted="true">
+                            <div
+                              key={`tl-${entry.itemId}-${idx}`}
+                              className="nxf-row"
+                              data-muted="true"
+                            >
                               <span className="nxf-row-icon">!</span>
                               <span className="nxf-row-name">{text.itemTooLarge}</span>
                             </div>
@@ -1768,29 +2189,68 @@ export function FilesPanel({ client, copy, sessionId, onClose, onChange }: Files
                         )
                       })
                     )}
-                    {dirCursor || dirCoverage !== 'complete' ? (
+                    {dirPage.nextCursor ||
+                    dirPage.pageNumber > 1 ||
+                    dirPage.coverage !== 'complete' ? (
                       <div className="nxf-more">
-                        <span title={dirLimitedReason}>
-                          {dirCoverage === 'limited'
+                        <span title={dirPage.limitedReason}>
+                          {dirPage.coverage === 'limited'
                             ? text.limited
-                            : dirCoverage === 'partial'
+                            : dirPage.coverage === 'partial'
                               ? text.partial
                               : ''}
+                          {dirPage.pageNumber > 1 || dirPage.nextCursor
+                            ? `${dirPage.coverage !== 'complete' ? ' · ' : ''}${text.pageBadge(dirPage.pageNumber)}`
+                            : ''}
                         </span>
-                        {dirCursor ? (
+                        {dirPage.pageNumber > 1 ? (
                           <button
                             type="button"
                             className="nxf-btn nx-focusable"
                             disabled={dirLoading}
                             onClick={() => {
                               if (ctx) {
-                                void loadDir(
-                                  ctx,
-                                  sessionId,
-                                  scopeGenRef.current,
-                                  dirPath,
-                                  dirCursor
-                                )
+                                void loadDir(ctx, sessionId, scopeGenRef.current, dirPath)
+                              }
+                            }}
+                          >
+                            {text.firstPage}
+                          </button>
+                        ) : null}
+                        {dirPage.prevCursors.length > 0 ? (
+                          <button
+                            type="button"
+                            className="nxf-btn nx-focusable"
+                            disabled={dirLoading}
+                            onClick={() => {
+                              if (ctx) {
+                                const prevCursor =
+                                  dirPage.prevCursors[dirPage.prevCursors.length - 1]
+                                void loadDir(ctx, sessionId, scopeGenRef.current, dirPath, {
+                                  cursor: prevCursor,
+                                  prevCursors: dirPage.prevCursors.slice(0, -1),
+                                  pageNumber: Math.max(1, dirPage.pageNumber - 1),
+                                  expectedRevision: dirPage.revision
+                                })
+                              }
+                            }}
+                          >
+                            {text.prevPage}
+                          </button>
+                        ) : null}
+                        {dirPage.nextCursor ? (
+                          <button
+                            type="button"
+                            className="nxf-btn nx-focusable"
+                            disabled={dirLoading}
+                            onClick={() => {
+                              if (ctx && dirPage.nextCursor) {
+                                void loadDir(ctx, sessionId, scopeGenRef.current, dirPath, {
+                                  cursor: dirPage.nextCursor,
+                                  prevCursors: [...dirPage.prevCursors, dirPage.currentCursor],
+                                  pageNumber: dirPage.pageNumber + 1,
+                                  expectedRevision: dirPage.revision
+                                })
                               }
                             }}
                           >

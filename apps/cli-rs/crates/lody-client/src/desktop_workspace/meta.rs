@@ -18,7 +18,9 @@ use loro_repo_client::{ClientError, ConnectionState, Namespace, Observed, ReadMo
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{Map, Number, Value, json};
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Bound;
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
@@ -884,6 +886,28 @@ impl SharedMetaState {
             log.lock().record(self.revision, doc_ids);
         }
     }
+
+    fn can_diff_snapshot(&self) -> bool {
+        self.initialized && self.failed.is_none() && self.next_log.upgrade().is_some()
+    }
+
+    fn record_snapshot_diff(&mut self, changed_sessions: Option<BTreeSet<String>>) {
+        match changed_sessions {
+            Some(changed) => self.advance_delta(&changed),
+            None => self.advance_snapshot(),
+        }
+    }
+
+    fn apply_snapshot_and_advance(
+        &mut self,
+        snap: &RepoMetaSnapshot,
+        legacy_docs: BTreeMap<String, Map<String, Value>>,
+    ) {
+        let changed = self
+            .projection
+            .apply_snapshot(snap, legacy_docs, self.can_diff_snapshot());
+        self.record_snapshot_diff(changed);
+    }
 }
 
 struct SubscriberGuard {
@@ -1180,8 +1204,7 @@ async fn observe_meta_once(
                     .filter(|id| !snap.docs.contains_key(id.as_str()))
                     .count();
                 let mut st = shared.state.lock();
-                st.projection.apply_snapshot(&snap, legacy_docs);
-                st.advance_snapshot();
+                st.apply_snapshot_and_advance(&snap, legacy_docs);
                 st.snapshot_gen = st.snapshot_gen.saturating_add(1);
                 let was_initialized = st.initialized;
                 st.initialized = true;
@@ -1361,7 +1384,7 @@ async fn observe_meta_once(
 // Incremental Meta Projection
 // ---------------------------------------------------------------------------
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 struct DocState {
     exists: Option<bool>,
     /// Base fields from legacy 2-element `["m", docId]` whole-object rows.
@@ -1387,7 +1410,11 @@ impl MetaProjection {
         &mut self,
         snap: &RepoMetaSnapshot,
         legacy_docs: BTreeMap<String, Map<String, Value>>,
-    ) {
+        track_session_diff: bool,
+    ) -> Option<BTreeSet<String>> {
+        // Move the previous map out without deep-cloning it so reconnect snapshots
+        // can emit exact bounded session deltas instead of resetting `NextChangeLog`.
+        let old_docs = track_session_diff.then(|| std::mem::take(&mut self.docs));
         self.docs.clear();
         self.flocks.clear();
         for (id, rec) in &snap.docs {
@@ -1409,6 +1436,10 @@ impl MetaProjection {
         for (id, legacy_meta) in legacy_docs {
             self.docs.entry(id).or_default().legacy_meta = legacy_meta;
         }
+        let changed = old_docs
+            .as_ref()
+            .and_then(|prev| diff_session_docs(prev, &self.docs, MAX_NEXT_LOG_IDS));
+        drop(old_docs);
         for (id, rec) in &snap.flocks {
             self.flocks.insert(
                 id.clone(),
@@ -1418,6 +1449,7 @@ impl MetaProjection {
                 },
             );
         }
+        changed
     }
 
     fn apply_delta(&mut self, entries: &[FlockStateEntry]) -> (BTreeSet<String>, BTreeSet<String>) {
@@ -1526,6 +1558,73 @@ impl MetaProjection {
     }
 }
 
+fn push_changed(changed: &mut BTreeSet<String>, id: &str, max_changes: usize) -> bool {
+    if changed.len() >= max_changes {
+        return false;
+    }
+    changed.insert(id.to_owned());
+    true
+}
+
+fn diff_session_docs(
+    old_docs: &BTreeMap<String, DocState>,
+    new_docs: &BTreeMap<String, DocState>,
+    max_changes: usize,
+) -> Option<BTreeSet<String>> {
+    let mut changed = BTreeSet::new();
+    let mut old_iter = old_docs
+        .range::<str, _>((Bound::Included(SESSION_DOC_PREFIX), Bound::Unbounded))
+        .take_while(|(id, _)| id.starts_with(SESSION_DOC_PREFIX))
+        .filter(|(id, _)| is_native_session_doc_id(id))
+        .peekable();
+    let mut new_iter = new_docs
+        .range::<str, _>((Bound::Included(SESSION_DOC_PREFIX), Bound::Unbounded))
+        .take_while(|(id, _)| id.starts_with(SESSION_DOC_PREFIX))
+        .filter(|(id, _)| is_native_session_doc_id(id))
+        .peekable();
+
+    loop {
+        match (old_iter.peek().copied(), new_iter.peek().copied()) {
+            (Some((old_id, old_doc)), Some((new_id, new_doc))) => match old_id.cmp(new_id) {
+                Ordering::Less => {
+                    if !push_changed(&mut changed, old_id.as_str(), max_changes) {
+                        return None;
+                    }
+                    old_iter.next();
+                }
+                Ordering::Greater => {
+                    if !push_changed(&mut changed, new_id.as_str(), max_changes) {
+                        return None;
+                    }
+                    new_iter.next();
+                }
+                Ordering::Equal => {
+                    if old_doc != new_doc
+                        && !push_changed(&mut changed, old_id.as_str(), max_changes)
+                    {
+                        return None;
+                    }
+                    old_iter.next();
+                    new_iter.next();
+                }
+            },
+            (Some((old_id, _)), None) => {
+                if !push_changed(&mut changed, old_id.as_str(), max_changes) {
+                    return None;
+                }
+                old_iter.next();
+            }
+            (None, Some((new_id, _))) => {
+                if !push_changed(&mut changed, new_id.as_str(), max_changes) {
+                    return None;
+                }
+                new_iter.next();
+            }
+            (None, None) => return Some(changed),
+        }
+    }
+}
+
 fn live_row(rows: &[FlockStateEntry]) -> Option<&FlockStateEntry> {
     rows.iter().find(|row| !row.deleted)
 }
@@ -1626,5 +1725,160 @@ pub(super) async fn wait_revision_gt_for_test(handle: &SharedMetaTestHandle, min
     let mut rx = handle.0.progress_tx.subscribe();
     while handle.0.current_revision() <= min_exclusive {
         rx.changed().await.expect("meta progress channel open");
+    }
+}
+
+#[cfg(test)]
+mod snapshot_diff_tests {
+    use super::*;
+
+    fn doc(exists: Option<bool>, legacy: Value, field: Value) -> DocState {
+        DocState {
+            exists,
+            legacy_meta: legacy.as_object().cloned().unwrap_or_default(),
+            field_meta: field.as_object().cloned().unwrap_or_default(),
+        }
+    }
+
+    #[test]
+    fn diff_session_docs_tracks_full_row_changes_and_bounds_overflow() {
+        let mut old = BTreeMap::from([
+            (
+                "session-same".to_owned(),
+                doc(Some(true), json!({"l": 1}), json!({"title": "ok"})),
+            ),
+            (
+                "session-exists".to_owned(),
+                doc(Some(true), json!({}), json!({"title": "t"})),
+            ),
+            (
+                "session-legacy".to_owned(),
+                doc(Some(true), json!({"l": 1}), json!({})),
+            ),
+            (
+                "session-field".to_owned(),
+                doc(Some(true), json!({}), json!({"title": "old"})),
+            ),
+            (
+                "session-removed".to_owned(),
+                doc(Some(true), json!({}), json!({})),
+            ),
+            (
+                "machine-m1".to_owned(),
+                doc(Some(true), json!({}), json!({"a": 1})),
+            ),
+            (
+                "session-comment-skip".to_owned(),
+                doc(Some(true), json!({}), json!({"a": 1})),
+            ),
+        ]);
+        let mut new = BTreeMap::from([
+            (
+                "session-same".to_owned(),
+                doc(Some(true), json!({"l": 1}), json!({"title": "ok"})),
+            ),
+            (
+                "session-exists".to_owned(),
+                doc(Some(false), json!({}), json!({"title": "t"})),
+            ),
+            (
+                "session-legacy".to_owned(),
+                doc(Some(true), json!({"l": 2}), json!({})),
+            ),
+            (
+                "session-field".to_owned(),
+                doc(Some(true), json!({}), json!({"title": "new"})),
+            ),
+            (
+                "session-added".to_owned(),
+                doc(Some(true), json!({}), json!({})),
+            ),
+            (
+                "machine-m2".to_owned(),
+                doc(Some(true), json!({}), json!({"a": 2})),
+            ),
+            (
+                "session-comment-skip".to_owned(),
+                doc(Some(true), json!({}), json!({"a": 2})),
+            ),
+        ]);
+
+        assert_eq!(
+            diff_session_docs(&old, &old, MAX_NEXT_LOG_IDS),
+            Some(BTreeSet::new())
+        );
+        assert_eq!(
+            diff_session_docs(&old, &new, MAX_NEXT_LOG_IDS),
+            Some(BTreeSet::from([
+                "session-added".to_owned(),
+                "session-exists".to_owned(),
+                "session-field".to_owned(),
+                "session-legacy".to_owned(),
+                "session-removed".to_owned(),
+            ]))
+        );
+
+        for i in 0..MAX_NEXT_LOG_IDS {
+            let id = format!("session-overflow-{i:04}");
+            old.insert(id.clone(), doc(Some(true), json!({}), json!({"v": 0})));
+            new.insert(id, doc(Some(true), json!({}), json!({"v": 1})));
+        }
+        assert_eq!(diff_session_docs(&old, &new, MAX_NEXT_LOG_IDS), None);
+    }
+
+    #[test]
+    fn snapshot_diff_preserves_log_when_bounded_and_resets_when_untrusted() {
+        let mut st = SharedMetaState {
+            revision: 10,
+            initialized: false,
+            ..SharedMetaState::default()
+        };
+        let log = Arc::new(Mutex::new(NextChangeLog::new(st.revision)));
+        st.next_log = Arc::downgrade(&log);
+        let snap = RepoMetaSnapshot::from_entries(&[]);
+        let legacy = |title: &str| {
+            BTreeMap::from([(
+                "session-s1".to_owned(),
+                Map::from_iter([("title".to_owned(), json!(title))]),
+            )])
+        };
+
+        // Cold start cannot diff and resets log.
+        assert!(!st.can_diff_snapshot());
+        st.apply_snapshot_and_advance(&snap, legacy("old"));
+        assert_eq!(st.revision, 11);
+        assert!(log.lock().since(10, st.revision).is_none());
+
+        // Identical reconnect snapshot advances revision without resetting log.
+        st.initialized = true;
+        let rev_before = st.revision;
+        assert!(st.can_diff_snapshot());
+        st.apply_snapshot_and_advance(&snap, legacy("old"));
+        assert_eq!(st.revision, rev_before + 1);
+        let seen_empty: Vec<String> = log
+            .lock()
+            .since(rev_before, st.revision)
+            .expect("empty diff preserves log")
+            .map(str::to_owned)
+            .collect();
+        assert!(seen_empty.is_empty());
+
+        // Small diff preserves log and reports only changed session IDs.
+        let rev_mid = st.revision;
+        st.apply_snapshot_and_advance(&snap, legacy("new"));
+        let seen_one: Vec<String> = log
+            .lock()
+            .since(rev_mid, st.revision)
+            .expect("small diff preserves log")
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(seen_one, vec!["s1".to_owned()]);
+
+        // Failed state forbids diffing and forces reset.
+        let rev_fail = st.revision;
+        st.failed = Some("transient".to_owned());
+        assert!(!st.can_diff_snapshot());
+        st.apply_snapshot_and_advance(&snap, BTreeMap::new());
+        assert!(log.lock().since(rev_fail, st.revision).is_none());
     }
 }

@@ -5,7 +5,7 @@ use crate::desktop_workspace::test_support::{
 use crate::e2ee::{ClientE2eeEngine, E2eeStateV2, PlaintextStubE2eeEngine};
 use crate::port::{ClientStartConfig, LodyClientPort};
 use crate::rooms::wire_value_from_json;
-use crate::roost_index_client::MC_IDX_TURN_TABLE;
+use crate::roost_index_client::{MC_IDX_META_TABLE, MC_IDX_TURN_TABLE, McIndexMeta};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lody_core::ExecutionIntentV2;
@@ -77,6 +77,11 @@ struct TestRoostStore {
     events: Vec<(u64, Value)>, // (cursor, change)
     index_tables: BTreeMap<(String, Vec<u8>), Vec<u8>>,
     index_conflicts: usize,
+    event_queries: Vec<(u64, usize)>,
+    header_queries: Vec<(usize, usize)>, // (limit, returned)
+    cas_writes: usize,
+    reset_writes: usize,
+    append_after_index_commit: Option<(String, Value)>,
     hold_index_header: Option<(
         tokio::sync::oneshot::Sender<()>,
         tokio::sync::oneshot::Receiver<()>,
@@ -98,6 +103,11 @@ impl TestRoostStore {
             events: Vec::new(),
             index_tables: BTreeMap::new(),
             index_conflicts: 0,
+            event_queries: Vec::new(),
+            header_queries: Vec::new(),
+            cas_writes: 0,
+            reset_writes: 0,
+            append_after_index_commit: None,
             hold_index_header: None,
             once_keys: HashMap::new(),
             next_turn_seq: 1,
@@ -224,14 +234,16 @@ fn spawn_test_roost_engine(
                                 None => 0,
                             };
                             let end = (start + limit).min(newest.len());
+                            let has_more = end < newest.len();
                             let headers: Vec<Value> = newest[start..end]
                                 .iter()
                                 .map(|t| json!({ "status": "found", "header": t }))
                                 .collect();
+                            st.header_queries.push((limit, headers.len()));
                             json!({
                                 "data": {
                                     "headers": headers,
-                                    "has_more": end < newest.len(),
+                                    "has_more": has_more,
                                 }
                             })
                         }
@@ -269,6 +281,7 @@ fn spawn_test_roost_engine(
                         }
                         RoostQuery::Events { after, limit } => {
                             let after_val = after.parse::<u64>().unwrap_or(0);
+                            st.event_queries.push((after_val, limit));
                             let page: Vec<_> = st
                                 .events
                                 .iter()
@@ -367,6 +380,17 @@ fn spawn_test_roost_engine(
                 ClientRequest::RoostCompareAndWriteIndex {
                     expected, changes, ..
                 } => {
+                    st.cas_writes += 1;
+                    for ch in &changes {
+                        if ch.table == MC_IDX_META_TABLE
+                            && let Some(ref b) = ch.value_b64
+                            && let Ok(raw) = STANDARD.decode(b)
+                            && let Ok(meta) = serde_json::from_slice::<McIndexMeta>(&raw)
+                            && (meta.event_cursor == 0 || meta.rebuilding)
+                        {
+                            st.reset_writes += 1;
+                        }
+                    }
                     let matched = expected.iter().all(|e| {
                         let k = STANDARD.decode(&e.key_b64).unwrap_or_default();
                         let exp_v = e
@@ -390,6 +414,9 @@ fn spawn_test_roost_engine(
                                     st.index_tables.remove(&(ch.table, k));
                                 }
                             }
+                        }
+                        if let Some((owner, entry)) = st.append_after_index_commit.take() {
+                            st.push_turn(&owner, &entry);
                         }
                     }
                     Some(ServerMessage::Ok {
@@ -1675,4 +1702,254 @@ async fn roost_observe_unregisters_cleanly_when_invalidated_before_and_after_ini
         tokio::task::yield_now().await;
     }
     assert_eq!(win.active_observation_count(), 0);
+}
+
+#[tokio::test]
+async fn next_local_tail_reads_converge_past_64_events_without_reset_or_cold_replay() {
+    let ws = WorkspaceId("lw_tail_converge".to_owned());
+    let sid = SessionId("s-tail-converge".to_owned());
+    let (runtime, store, owner, server) =
+        setup_runtime(&ws, WorkspaceSecurityMode::Plaintext).await;
+    let (window, _, _) = make_window(&runtime, &sid.0);
+    let meta_key = (MC_IDX_META_TABLE.to_string(), b"state".to_vec());
+    let read_meta = |st: &TestRoostStore| -> Option<McIndexMeta> {
+        st.index_tables
+            .get(&meta_key)
+            .map(|bytes| serde_json::from_slice(bytes).expect("decode index meta"))
+    };
+    let tail_ids = |page: &NextRoostPage| -> Vec<String> {
+        page.entries
+            .iter()
+            .map(|row| {
+                row.entry.as_ref().expect("entry body")["id"]
+                    .as_str()
+                    .expect("entry id")
+                    .to_owned()
+            })
+            .collect()
+    };
+
+    // 1. Seed 3 turns with NO derived index. Cold tail read must not replay events or create meta.
+    {
+        let mut st = store.lock();
+        for i in 1..=3_u32 {
+            let id = format!("u-{i}");
+            st.push_turn(
+                &owner,
+                &build_lody_message_envelope(&id, "primary", &user_turn(&id, &id, "handled")),
+            );
+        }
+    }
+    let cold = window
+        .next_roost_page(&ws, &sid, true, None, 2)
+        .await
+        .expect("cold tail read");
+    assert!(cold.partial);
+    assert_eq!(tail_ids(&cold), vec!["u-3", "u-2"]);
+    {
+        let st = store.lock();
+        assert!(
+            st.event_queries.is_empty(),
+            "cold start must not replay events"
+        );
+        assert_eq!(st.cas_writes, 0, "cold start must not write index");
+        assert!(
+            read_meta(&st).is_none(),
+            "cold start must not initialize meta"
+        );
+    }
+
+    // 2. Build a real healthy index at non-zero event_cursor = 3.
+    window
+        .next_roost_repair(&ws, &sid)
+        .await
+        .expect("build healthy index");
+    let initial_meta = read_meta(&store.lock()).expect("healthy meta");
+    assert_eq!(initial_meta.event_cursor, 3);
+    assert!(!initial_meta.encrypted);
+    assert!(!initial_meta.rebuilding);
+    assert_ne!(initial_meta.generation, 0);
+
+    // 3. Append 130 new events (target = 133, > 2 * 64) and read ONLY the latest page repeatedly.
+    {
+        let mut st = store.lock();
+        st.event_queries.clear();
+        st.header_queries.clear();
+        st.cas_writes = 0;
+        st.reset_writes = 0;
+        for i in 4..=133_u32 {
+            let id = format!("u-{i}");
+            st.push_turn(
+                &owner,
+                &build_lody_message_envelope(&id, "primary", &user_turn(&id, &id, "handled")),
+            );
+        }
+    }
+
+    const MAX_TAIL_READS: usize = 8;
+    const STEP_CAP: u64 = 64;
+    let base_cursor = initial_meta.event_cursor;
+    let target_cursor = 133_u64;
+    let mut prev_cursor = base_cursor;
+    let mut converged_at = None;
+
+    for read_idx in 0..MAX_TAIL_READS {
+        {
+            let mut st = store.lock();
+            st.event_queries.clear();
+            st.header_queries.clear();
+        }
+        let page = window
+            .next_roost_page(&ws, &sid, true, None, 2)
+            .await
+            .expect("tail read");
+        assert_eq!(tail_ids(&page), vec!["u-133", "u-132"]);
+
+        let st = store.lock();
+        let meta = read_meta(&st).expect("meta preserved");
+        assert_eq!(meta.version, initial_meta.version);
+        assert_eq!(meta.generation, initial_meta.generation, "must not reset");
+        assert!(!meta.encrypted);
+        assert!(!meta.rebuilding);
+        assert_eq!(st.reset_writes, 0, "must never issue a reset CAS");
+        assert_eq!(st.event_queries.len(), 1, "exactly one event page per read");
+        assert_eq!(st.cas_writes, read_idx + 1, "one commit per advancing read");
+        assert!(
+            st.event_queries
+                .iter()
+                .all(|&(after, limit)| after >= base_cursor
+                    && (1..=STEP_CAP as usize).contains(&limit)),
+            "read {read_idx}: event queries {:?} must stay >= {base_cursor} and <= {STEP_CAP}",
+            st.event_queries
+        );
+        let headers_fetched: usize = st.header_queries.iter().map(|&(_, n)| n).sum();
+        assert!(
+            st.header_queries.iter().all(|&(limit, _)| limit <= 128)
+                && headers_fetched < target_cursor as usize,
+            "read {read_idx}: headers {:?} must stay bounded (no full scan)",
+            st.header_queries
+        );
+
+        if read_idx == 0 {
+            let &(first_after, first_limit) = st
+                .event_queries
+                .first()
+                .expect("first tail read must advance healthy index");
+            assert_eq!(first_after, base_cursor);
+            assert!(first_limit <= STEP_CAP as usize);
+            assert!(
+                meta.event_cursor > base_cursor && meta.event_cursor <= base_cursor + STEP_CAP,
+                "first step cursor {} must advance within (base={}, base+{STEP_CAP}]",
+                meta.event_cursor,
+                base_cursor
+            );
+        } else {
+            assert!(
+                meta.event_cursor > prev_cursor || prev_cursor == target_cursor,
+                "read {read_idx}: cursor {} must advance past {prev_cursor}",
+                meta.event_cursor
+            );
+            assert!(
+                meta.event_cursor <= prev_cursor.saturating_add(STEP_CAP),
+                "read {read_idx}: cursor {} jumped more than {STEP_CAP} from {prev_cursor}",
+                meta.event_cursor
+            );
+        }
+        prev_cursor = meta.event_cursor;
+        if !page.partial {
+            assert_eq!(meta.event_cursor, target_cursor);
+            assert_eq!(page.revision, target_cursor);
+            converged_at = Some(read_idx + 1);
+            break;
+        }
+    }
+
+    let reads = converged_at.expect("tail reads must converge within bounded attempts");
+    assert!(
+        reads >= 2,
+        "130-event lag must require more than one <=64 step"
+    );
+
+    // 4. Subsequent tail read after convergence is a hot idempotent hit with zero events/CAS.
+    {
+        let mut st = store.lock();
+        st.event_queries.clear();
+        st.header_queries.clear();
+        st.cas_writes = 0;
+    }
+    let steady = window
+        .next_roost_page(&ws, &sid, true, None, 2)
+        .await
+        .expect("steady hot tail read");
+    assert!(!steady.partial);
+    assert_eq!(steady.revision, target_cursor);
+    assert_eq!(tail_ids(&steady), vec!["u-133", "u-132"]);
+    {
+        let st = store.lock();
+        assert!(st.event_queries.is_empty());
+        // open_roost always probes room access with Headers(limit=1).
+        // A hot read must not issue any additional header scan.
+        assert_eq!(st.header_queries, [(1, 1)]);
+        assert_eq!(st.cas_writes, 0);
+        assert_eq!(st.reset_writes, 0);
+    }
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn next_local_tail_revision_retry_cannot_commit_a_second_event_page() {
+    let ws = WorkspaceId("lw_tail_retry".to_owned());
+    let sid = SessionId("s-tail-retry".to_owned());
+    let (runtime, store, owner, server) =
+        setup_runtime(&ws, WorkspaceSecurityMode::Plaintext).await;
+    let (window, _, _) = make_window(&runtime, &sid.0);
+    let envelope = |n| {
+        let id = format!("u-{n}");
+        build_lody_message_envelope(&id, "primary", &user_turn(&id, &id, "handled"))
+    };
+    store.lock().push_turn(&owner, &envelope(1));
+    window
+        .next_roost_repair(&ws, &sid)
+        .await
+        .expect("healthy index");
+    {
+        let mut st = store.lock();
+        st.event_queries.clear();
+        st.cas_writes = 0;
+        st.reset_writes = 0;
+        for i in 2..=66 {
+            st.push_turn(&owner, &envelope(i));
+        }
+        // Force a revision change after the 64-event CAS and before the final head check.
+        st.append_after_index_commit = Some((owner, envelope(67)));
+    }
+
+    let tail = window
+        .next_roost_page(&ws, &sid, true, None, 2)
+        .await
+        .expect("moving tail");
+    assert_eq!(tail.revision, 67);
+    assert_eq!(
+        tail.entries[0].entry.as_ref().expect("latest")["id"],
+        "u-67"
+    );
+    {
+        let st = store.lock();
+        assert_eq!(st.event_queries, [(1, 64)]);
+        assert_eq!(st.cas_writes, 1);
+        assert_eq!(st.reset_writes, 0);
+        let key = (MC_IDX_META_TABLE.to_string(), b"state".to_vec());
+        let meta: McIndexMeta = serde_json::from_slice(&st.index_tables[&key]).expect("meta");
+        assert_eq!(meta.event_cursor, 65);
+        assert!(tail.partial);
+    }
+    let hot = window
+        .next_roost_page(&ws, &sid, true, None, 2)
+        .await
+        .expect("next request");
+    assert_eq!(hot.revision, 67);
+    assert!(!hot.partial);
+    assert_eq!(store.lock().event_queries, [(1, 64), (65, 2)]);
+    server.abort();
 }

@@ -720,7 +720,7 @@ impl LoroSessionRunner {
             armed: true,
         };
         let mut skip_auto_promote = false;
-        loop {
+        'drain: loop {
             {
                 let mut guard = slot.lock();
                 if self.shutdown_token.is_cancelled() || guard.ownership_lost || guard.stopping {
@@ -952,49 +952,57 @@ impl LoroSessionRunner {
             }
             self.clear_pending_evidence_backoff(&workspace_id, &session_id);
 
-            // Atomically verify no new work landed and clear `drain_active` while holding `slot`.
-            let (should_continue, exited_archived, rescan_req) = {
-                let mut guard = slot.lock();
-                if guard.stopping {
-                    guard.set_drain_active(false);
-                    drain_guard.armed = false;
-                    (false, false, false)
-                } else if self.shutdown_token.is_cancelled()
-                    || guard.state.is_archived()
-                    || guard.ownership_lost
+            // An idle drain must check history once more. Keep ownership, release the
+            // slot during the read and check for racing Stop, handoff and wakeups again
+            // under the same lock that clears drain_active.
+            let mut pending_read = None;
+            let (exited_archived, rescan_req) = loop {
                 {
-                    let archived = guard.state.is_archived() || guard.ownership_lost;
-                    let rescan = if guard.ownership_lost {
-                        false
-                    } else {
-                        std::mem::take(&mut guard.drain_rescan_requested)
-                    };
-                    guard.set_drain_active(false);
-                    drain_guard.armed = false;
-                    (false, archived, rescan)
-                } else {
-                    let more_pending = guard.drain_rescan_requested
-                        || guard.doc_repair_requested
-                        || self
-                            .data_plane
-                            .read_pending_loro_session_turns(&workspace_id, &session_id)
-                            .ok()
-                            .is_some_and(|v| !v.is_empty())
-                        || self.has_rpc_pending_turn(&workspace_id.0, &session_id);
-                    if more_pending {
-                        guard.drain_rescan_requested = false;
-                        (true, false, false)
-                    } else {
+                    let mut guard = slot.lock();
+                    if guard.stopping {
                         guard.set_drain_active(false);
                         drain_guard.armed = false;
-                        (false, false, false)
+                        return;
+                    }
+                    if self.shutdown_token.is_cancelled()
+                        || guard.state.is_archived()
+                        || guard.ownership_lost
+                    {
+                        let archived = guard.state.is_archived() || guard.ownership_lost;
+                        let rescan = if guard.ownership_lost {
+                            false
+                        } else {
+                            std::mem::take(&mut guard.drain_rescan_requested)
+                        };
+                        guard.set_drain_active(false);
+                        drain_guard.armed = false;
+                        break (archived, rescan);
+                    }
+                    if guard.drain_rescan_requested
+                        || guard.doc_repair_requested
+                        || pending_read == Some(true)
+                        || self.has_rpc_pending_turn(&workspace_id.0, &session_id)
+                    {
+                        // A Stop during the read can pause an idle slot without a
+                        // cancelled turn. A late rescan must not run an unrelated draft.
+                        skip_auto_promote |= guard.state.inbox.paused;
+                        guard.drain_rescan_requested = false;
+                        continue 'drain;
+                    }
+                    if pending_read.is_some() {
+                        guard.set_drain_active(false);
+                        drain_guard.armed = false;
+                        return;
                     }
                 }
+                let pending = dp_read_pending_turns(
+                    Arc::clone(&self.data_plane),
+                    workspace_id.clone(),
+                    session_id.clone(),
+                )
+                .await;
+                pending_read = Some(!pending.is_empty());
             };
-            if should_continue {
-                // A rescan (including a withdrawal) does not lift Stop's queue restriction.
-                continue;
-            }
             if exited_archived {
                 self.finish_archived_drain_and_reschedule(
                     &workspace_id,

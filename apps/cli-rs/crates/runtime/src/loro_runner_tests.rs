@@ -1190,8 +1190,17 @@ async fn natural_completion_observes_remote_queue_removal_before_promoting_the_n
         };
         check_history(&hub);
         assert_eq!(*acp.prompts.lock(), ["slow", "keep"]);
+        let slots = Arc::downgrade(&runner.slots);
         runner.shutdown().await;
         drop(runner);
+        assert!(!*active.borrow(), "the final pending read has not settled");
+        assert!(
+            slots.upgrade().is_none(),
+            "a task still owns the old runner"
+        );
+        // Background notifications can retain the engine after the runner exits.
+        // Drain its storage and release the writer before testing a fresh open.
+        hub.suspend_storage().await.expect("release local writer");
         drop(hub);
         let reopened =
             lody_engine::LoroEngineHub::open_dir(temp.path(), MachineId("owner".into())).unwrap();
@@ -1533,6 +1542,12 @@ async fn handoff_foreign_retire_does_not_reschedule_while_b_owns_and_reschedules
     runner.shutdown().await;
 }
 
+struct PendingExitGate {
+    skip_initial: bool,
+    entered: tokio::sync::oneshot::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
 struct GatedForeignMetaDp {
     inner: Arc<lody_engine::LoroEngineHub>,
     withdraw_before_promotion: Mutex<Option<String>>,
@@ -1544,6 +1559,7 @@ struct GatedForeignMetaDp {
         Mutex<std::collections::VecDeque<PortResult<Option<lody_ports::LoroMetaSessionInfo>>>>,
     override_consumed_count: std::sync::atomic::AtomicUsize,
     override_consumed_tx: tokio::sync::watch::Sender<usize>,
+    pending_exit_gate: Mutex<Option<PendingExitGate>>,
 }
 
 impl GatedForeignMetaDp {
@@ -1567,8 +1583,25 @@ impl GatedForeignMetaDp {
             meta_overrides: Mutex::new(std::collections::VecDeque::new()),
             override_consumed_count: std::sync::atomic::AtomicUsize::new(0),
             override_consumed_tx: override_tx,
+            pending_exit_gate: Mutex::new(None),
         });
         (dp, rx, override_rx)
+    }
+
+    fn arm_pending_exit_gate(
+        &self,
+    ) -> (
+        std::sync::mpsc::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let (release, rx) = std::sync::mpsc::channel();
+        let (entered, wait) = tokio::sync::oneshot::channel();
+        *self.pending_exit_gate.lock() = Some(PendingExitGate {
+            skip_initial: true,
+            entered,
+            release: rx,
+        });
+        (release, wait)
     }
 
     fn arm_foreign_read_gate(&self) -> std::sync::mpsc::Sender<()> {
@@ -1665,7 +1698,31 @@ impl DataPlaneSyncPort for GatedForeignMetaDp {
         ws: &WorkspaceId,
         sid: &str,
     ) -> PortResult<Vec<lody_ports::LoroPendingUserTurn>> {
-        self.inner.read_pending_loro_session_turns(ws, sid)
+        let pending = self.inner.read_pending_loro_session_turns(ws, sid)?;
+        // An empty drain first looks for work, then checks for a race before retiring.
+        // Hold that second snapshot after the engine has released its own locks.
+        let gate = {
+            let mut armed = self.pending_exit_gate.lock();
+            if armed
+                .as_mut()
+                .is_some_and(|g| std::mem::take(&mut g.skip_initial))
+            {
+                None
+            } else {
+                armed.take()
+            }
+        };
+        if let Some(gate) = gate
+            && gate.entered.send(()).is_ok()
+        {
+            // A failed assertion drops the only sender. Bound even a broken test.
+            assert_ne!(
+                gate.release.recv_timeout(Duration::from_secs(10)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+                "pending read gate timed out",
+            );
+        }
+        Ok(pending)
     }
 
     fn rpc_turn_state(
@@ -2045,6 +2102,112 @@ async fn handoff_stale_foreign_meta_read_preserves_new_rpc_and_drops_pre_loss_rp
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn handoff_stale_foreign_meta_read_retains_new_rpc_when_recheck_unavailable() {
     run_stale_foreign_meta_read_case("s_stale_meta_recheck_err", true).await;
+}
+
+async fn run_pending_read_unlocks_slot_case(sid: &str, send_stop: bool) -> PortResult<()> {
+    use std::sync::atomic::Ordering;
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut gate = None;
+    let (hub, runner, acp, mut prompts, _term, _sync, mut meta, ws) =
+        setup_handoff_runner_with_dp(temp.path(), &MachineId("owner".into()), sid, |hub| {
+            let (dp, _, _) = GatedForeignMetaDp::new(Arc::clone(hub), "other".into());
+            gate = Some(Arc::clone(&dp));
+            dp
+        });
+    let bound = Duration::from_secs(3);
+    // Fetch the slot before starting the drain: slot_for itself takes the same lock.
+    let slot = runner.slot_for(&ws, sid);
+    let (release, entered) = gate.unwrap().arm_pending_exit_gate();
+    runner.schedule_session_drain(ws.clone(), sid.to_owned());
+    tokio::time::timeout(bound, entered)
+        .await
+        .expect("idle drain reached its final pending read")
+        .expect("pending gate");
+    let mut active = {
+        let guard = slot
+            .try_lock()
+            .expect("slot lock must not be held across the final pending read");
+        assert!(
+            guard.drain_active,
+            "keep ownership until the pending read completes"
+        );
+        guard.drain_active_tx.subscribe()
+    };
+
+    // No RPC copy: only a rescan can promote this draft after the empty snapshot.
+    hub.mutate_loro_session_doc(
+        &ws,
+        sid,
+        false,
+        &lody_ports::LoroSessionDocMutation::EnqueueMqMessage {
+            item: json!({"userTurnId": "t_after", "task": "after-read", "userId": "u_host"}),
+        },
+    )?;
+    if send_stop {
+        let stop = tokio::time::timeout(
+            bound,
+            runner.apply_cancel_event_targeted(&ws, sid, None, true, None, false),
+        )
+        .await
+        .expect("Stop finished before the pending read returned");
+        assert!(stop.paused_inbox);
+    }
+    // A late queue notification may arrive even after Stop has paused the inbox.
+    runner.schedule_session_drain(ws.clone(), sid.to_owned());
+    assert!(*active.borrow(), "a wakeup cannot retire the pending read");
+    release.send(()).expect("pending read still waiting");
+
+    if !send_stop {
+        tokio::time::timeout(bound, prompts.wait_for(|&n| n == 1))
+            .await
+            .expect("rescan executed the queued turn")
+            .expect("prompt watch");
+        acp.next_sink()
+            .on_acp_event(lody_ports::AcpInboundEvent::PromptFinished {
+                stop_reason: "end_turn".to_string(),
+            });
+        wait_meta_handled(&hub, &ws, sid, "t_after", &mut meta).await;
+    }
+    tokio::time::timeout(bound, async {
+        tokio::select! {
+            res = active.wait_for(|running| !*running) => { res.expect("drain watch"); }
+            _ = prompts.changed() => panic!("unexpected prompt: {:?}", acp.prompts.lock()),
+        }
+    })
+    .await
+    .expect("drain exited");
+    let mq = hub.read_loro_session_mq_entries(&ws, sid)?;
+    if send_stop {
+        assert!(
+            runner
+                .deps
+                .engine
+                .is_message_queue_paused(&ws, &SessionId(sid.into()))?
+        );
+        assert_eq!(mq.len(), 1);
+        assert_eq!(mq[0]["userTurnId"], "t_after");
+        assert!(acp.prompts.lock().is_empty());
+        assert_eq!(acp.launch_count.load(Ordering::SeqCst), 0);
+    } else {
+        assert!(mq.is_empty());
+        assert_eq!(*acp.prompts.lock(), vec!["after-read".to_string()]);
+        assert_eq!(acp.launch_count.load(Ordering::SeqCst), 1);
+    }
+    tokio::time::timeout(bound, runner.shutdown())
+        .await
+        .expect("runner shut down");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drain_pending_check_releases_slot_lock_and_honors_rescan() -> PortResult<()> {
+    run_pending_read_unlocks_slot_case("s_pending_rescan", false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drain_pending_check_releases_slot_lock_and_honors_stop() -> PortResult<()> {
+    run_pending_read_unlocks_slot_case("s_pending_stop", true).await
 }
 
 #[cfg(test)]

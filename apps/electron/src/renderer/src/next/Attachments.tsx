@@ -30,6 +30,8 @@ export interface AttachmentSubmitPayload {
 
 export interface AttachmentsHandle {
   hasStagedFiles: () => boolean
+  /** Synchronous busy flag covering manual/send uploads and in-flight draft operations. */
+  isBusy: () => boolean
   /** Explicitly uploads staged files and returns the ready payload only if this attempt succeeded. */
   uploadForSend: (text: string, mode: ComposeMode) => Promise<AttachmentSubmitPayload | null>
 }
@@ -93,6 +95,20 @@ function validationText(err: ValidationError, isZh: boolean): string {
   return map[err][isZh ? 0 : 1]
 }
 
+function isDefinitiveBeginRejection(err: unknown): boolean {
+  const code = err instanceof Error ? err.message.trim().toLowerCase() : ''
+  return (
+    code === 'invalidrequest' ||
+    code === 'unauthorized' ||
+    code === 'unsupported' ||
+    code === 'busy'
+  )
+}
+
+function isStaleAttachmentError(err: unknown): boolean {
+  return err instanceof Error && err.message.trim().toLowerCase() === 'stale'
+}
+
 /**
  * Lightweight composer attachment picker, chunked uploader, and resumable draft panel.
  * Performs zero global caching, zero crypto, zero background polling, and never auto-sends.
@@ -124,6 +140,8 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
   const mountedRef = useRef(true)
   const epochRef = useRef(0)
   const savedEpochRef = useRef(0)
+  const opInFlightRef = useRef(false)
+  const opTokenRef = useRef(0)
   const apiRef = useRef(api)
   const sessionRef = useRef(sessionId)
   apiRef.current = api
@@ -151,6 +169,9 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
 
   useEffect(() => {
     if (!clearedInputId || clearedInputId.sessionId !== sessionId) return
+    if (draftRef.current?.inputId === clearedInputId.inputId) {
+      draftRef.current = null
+    }
     setDraft((prev) => (prev && prev.inputId === clearedInputId.inputId ? null : prev))
     setSavedItems((prev) => prev.filter((item) => item.inputId !== clearedInputId.inputId))
   }, [clearedInputId, sessionId])
@@ -158,6 +179,10 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
   const resetAll = useCallback(() => {
     epochRef.current += 1
     savedEpochRef.current += 1
+    opTokenRef.current += 1
+    opInFlightRef.current = false
+    stagedRef.current = []
+    draftRef.current = null
     setStaged([])
     setDraft(null)
     setSavedOpen(false)
@@ -187,8 +212,24 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
 
   const appendFiles = useCallback(
     (incoming: File[]) => {
-      if (incoming.length === 0 || draft) return
-      const next = [...staged]
+      if (incoming.length === 0) return
+      if (!connected || archived) {
+        setError(
+          isZh
+            ? '当前会话不可添加附件。'
+            : 'Attachments cannot be added to this conversation right now.'
+        )
+        return
+      }
+      if (draftRef.current || opInFlightRef.current) {
+        setError(
+          isZh
+            ? '当前已有待发附件草稿，请先完成或取消后再添加文件。'
+            : 'Finish or cancel the active attachment draft before adding files.'
+        )
+        return
+      }
+      const next = [...stagedRef.current]
       for (const file of incoming) {
         next.push({ descriptor: describeFile(file), file })
       }
@@ -201,9 +242,10 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
         return
       }
       setError(null)
+      stagedRef.current = next
       setStaged(next)
     },
-    [composeMode, draft, isZh, staged]
+    [archived, composeMode, connected, isZh]
   )
 
   useEffect(() => {
@@ -226,8 +268,15 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
       sessionRef.current !== reqSession ||
       epochRef.current !== reqEpoch
 
+    const uploadingDraft: ActiveDraft = {
+      ...target,
+      state: initialState,
+      uploading: true,
+      canceling: false
+    }
     setError(null)
-    setDraft({ ...target, state: initialState, uploading: true, canceling: false })
+    draftRef.current = uploadingDraft
+    setDraft(uploadingDraft)
 
     try {
       const done = await uploadAttachmentChunks({
@@ -240,6 +289,9 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
         isCancelled,
         onProgress: (state) => {
           if (!isCancelled()) {
+            if (draftRef.current?.inputId === target.inputId) {
+              draftRef.current = { ...draftRef.current, state }
+            }
             setDraft((prev) =>
               prev && prev.inputId === target.inputId ? { ...prev, state } : prev
             )
@@ -247,12 +299,18 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
         }
       })
       if (isCancelled() || !done) return null
+      if (draftRef.current?.inputId === target.inputId) {
+        draftRef.current = { ...draftRef.current, state: done, uploading: false }
+      }
       setDraft((prev) =>
         prev && prev.inputId === target.inputId ? { ...prev, state: done, uploading: false } : prev
       )
       return done
     } catch (err) {
       if (isCancelled()) return null
+      if (draftRef.current?.inputId === target.inputId) {
+        draftRef.current = { ...draftRef.current, uploading: false }
+      }
       setDraft((prev) =>
         prev && prev.inputId === target.inputId ? { ...prev, uploading: false } : prev
       )
@@ -266,7 +324,15 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
     mode: ComposeMode
   ): Promise<AttachmentSubmitPayload | null> => {
     const items = stagedRef.current
-    if (!api || !sessionId || !connected || archived || draftRef.current || items.length === 0) {
+    if (
+      !api ||
+      !sessionId ||
+      !connected ||
+      archived ||
+      opInFlightRef.current ||
+      draftRef.current ||
+      items.length === 0
+    ) {
       return null
     }
     const err = validateAttachments(
@@ -289,11 +355,12 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
     const reqApi = api
     const reqSession = sessionId
     const reqEpoch = ++epochRef.current
-    const isCancelled = () =>
-      !mountedRef.current ||
-      apiRef.current !== reqApi ||
-      sessionRef.current !== reqSession ||
-      epochRef.current !== reqEpoch
+    const ownsLock = () =>
+      mountedRef.current &&
+      apiRef.current === reqApi &&
+      sessionRef.current === reqSession &&
+      epochRef.current === reqEpoch
+    const isCancelled = () => !ownsLock()
 
     setError(null)
     const active: ActiveDraft = {
@@ -308,6 +375,10 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
       uploading: true,
       canceling: false
     }
+    const reqOp = ++opTokenRef.current
+    opInFlightRef.current = true
+    draftRef.current = active
+    stagedRef.current = []
     setDraft(active)
     setStaged([])
 
@@ -323,13 +394,17 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
       })
       if (isCancelled()) return null
       if (state.submitted) {
-        setDraft({ ...active, state, uploading: false })
+        const nextDraft = { ...active, state, uploading: false }
+        draftRef.current = nextDraft
+        setDraft(nextDraft)
         return null
       }
       const done = state.ready ? state : await runUpload(active, state)
       if (!done || !done.ready || done.submitted) return null
       if (done === state) {
-        setDraft({ ...active, state: done, uploading: false })
+        const nextDraft = { ...active, state: done, uploading: false }
+        draftRef.current = nextDraft
+        setDraft(nextDraft)
       }
       return {
         inputId,
@@ -340,10 +415,32 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
       }
     } catch (err) {
       if (isCancelled()) return null
-      setDraft(null)
-      setStaged(descriptors.map((descriptor, idx) => ({ descriptor, file: files[idx]! })))
-      setError(`${isZh ? '初始化上传失败' : 'Could not start upload'}: ${errorMessage(err)}`)
+      if (isDefinitiveBeginRejection(err)) {
+        const restored = descriptors.map((descriptor, idx) => ({ descriptor, file: files[idx]! }))
+        draftRef.current = null
+        stagedRef.current = restored
+        setDraft(null)
+        setStaged(restored)
+        setError(`${isZh ? '初始化上传失败' : 'Could not start upload'}: ${errorMessage(err)}`)
+      } else {
+        // Keep the original inputId and files on indeterminate begin errors to avoid duplicates.
+        const unconfirmedDraft: ActiveDraft = {
+          ...active,
+          state: null,
+          uploading: false,
+          canceling: false
+        }
+        draftRef.current = unconfirmedDraft
+        setDraft(unconfirmedDraft)
+        setError(
+          isZh
+            ? `初始化上传结果未确认（${errorMessage(err)}），已保留原草稿，请点击“继续上传”先向服务核实后再重试。`
+            : `Upload start unconfirmed (${errorMessage(err)}). Original draft kept; click Resume to verify with the host before retrying.`
+        )
+      }
       return null
+    } finally {
+      if (opTokenRef.current === reqOp) opInFlightRef.current = false
     }
   }
 
@@ -352,19 +449,23 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
   }
 
   useImperativeHandle(ref, () => ({
-    hasStagedFiles: () => stagedRef.current.length > 0 && !draftRef.current,
+    hasStagedFiles: () =>
+      stagedRef.current.length > 0 && !draftRef.current && !opInFlightRef.current,
+    isBusy: () => opInFlightRef.current || Boolean(draftRef.current?.uploading),
     uploadForSend: (text, mode) => startUploadWith(text, mode)
   }))
 
   const handleResumeUpload = async () => {
+    const target = draftRef.current
     if (
       !api ||
       !sessionId ||
       !connected ||
-      !draft ||
-      draft.uploading ||
-      draft.canceling ||
-      draft.state?.submitted
+      !target ||
+      opInFlightRef.current ||
+      target.uploading ||
+      target.canceling ||
+      target.state?.submitted
     )
       return
     const reqApi = api
@@ -376,41 +477,88 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
       sessionRef.current !== reqSession ||
       epochRef.current !== reqEpoch
 
+    const reqOp = ++opTokenRef.current
+    opInFlightRef.current = true
     setError(null)
     try {
-      const fresh = await reqApi.status(reqSession, draft.inputId)
+      let fresh: AttachmentUploadState
+      try {
+        fresh = await reqApi.status(reqSession, target.inputId)
+      } catch (err) {
+        if (isCancelled()) return
+        // Only replay begin with the same inputId when the host confirms it is absent (stale).
+        if (target.state === null && isStaleAttachmentError(err)) {
+          fresh = await reqApi.begin({
+            sessionId: reqSession,
+            inputId: target.inputId,
+            text: target.text,
+            mode: target.mode,
+            expectedTurnId: target.expectedTurnId,
+            attachments: target.descriptors,
+            ...(target.quotes ? { quotes: target.quotes } : {})
+          })
+          if (isCancelled()) return
+        } else {
+          throw err
+        }
+      }
       if (isCancelled()) return
       if (fresh.ready || fresh.submitted) {
-        setDraft({ ...draft, state: fresh, uploading: false })
+        const nextDraft = { ...target, state: fresh, uploading: false }
+        draftRef.current = nextDraft
+        setDraft(nextDraft)
         return
       }
-      await runUpload(draft, fresh)
+      await runUpload(target, fresh)
     } catch (err) {
       if (isCancelled()) return
       setError(`${isZh ? '查询进度失败' : 'Could not check progress'}: ${errorMessage(err)}`)
+    } finally {
+      if (opTokenRef.current === reqOp) opInFlightRef.current = false
     }
   }
 
   const handleCancelDraft = async () => {
-    if (!api || !sessionId || !connected || !draft || draft.state?.submitted || draft.canceling)
+    const target = draftRef.current
+    if (
+      !api ||
+      !sessionId ||
+      !connected ||
+      !target ||
+      opInFlightRef.current ||
+      target.uploading ||
+      target.state?.submitted ||
+      target.canceling
+    )
       return
     const reqApi = api
     const reqSession = sessionId
     const reqEpoch = ++epochRef.current
-    const targetId = draft.inputId
+    const targetId = target.inputId
     const isCancelled = () =>
       !mountedRef.current ||
       apiRef.current !== reqApi ||
       sessionRef.current !== reqSession ||
       epochRef.current !== reqEpoch
 
+    const reqOp = ++opTokenRef.current
+    opInFlightRef.current = true
     setError(null)
-    draftRef.current = { ...draft, canceling: true }
+    draftRef.current = { ...target, canceling: true }
     setDraft((prev) => (prev && prev.inputId === targetId ? { ...prev, canceling: true } : prev))
     try {
       const ok = await reqApi.cancel(reqSession, targetId)
       if (isCancelled()) return
-      if (ok) {
+      let confirmedAbsent = ok
+      if (!ok && target.state === null) {
+        try {
+          await reqApi.status(reqSession, targetId)
+        } catch (statusErr) {
+          if (isCancelled()) return
+          confirmedAbsent = isStaleAttachmentError(statusErr)
+        }
+      }
+      if (confirmedAbsent) {
         savedEpochRef.current += 1
         setSavedLoading(false)
         draftRef.current = null
@@ -434,6 +582,8 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
       }
       setDraft((prev) => (prev && prev.inputId === targetId ? { ...prev, canceling: false } : prev))
       setError(`${isZh ? '取消失败' : 'Cancel failed'}: ${errorMessage(err)}`)
+    } finally {
+      if (opTokenRef.current === reqOp) opInFlightRef.current = false
     }
   }
 
@@ -463,7 +613,15 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
   }
 
   const handleRestoreDraft = async (inputId: string) => {
-    if (!api || !sessionId || !connected || draftRef.current?.canceling) return
+    if (
+      !api ||
+      !sessionId ||
+      !connected ||
+      opInFlightRef.current ||
+      draftRef.current?.uploading ||
+      draftRef.current?.canceling
+    )
+      return
     const reqApi = api
     const reqSession = sessionId
     const reqEpoch = ++epochRef.current
@@ -473,15 +631,19 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
       sessionRef.current !== reqSession ||
       epochRef.current !== reqEpoch
 
+    const reqOp = ++opTokenRef.current
+    opInFlightRef.current = true
     setError(null)
     try {
       const orig = await reqApi.original(reqSession, inputId)
       if (isCancelled()) return
       const st = await reqApi.status(reqSession, inputId)
       if (isCancelled()) return
+      reselectIndexRef.current = null
+      stagedRef.current = []
       setStaged([])
       const restoredQuotes = sanitizeQuotesForWire(orig.quotes)
-      setDraft({
+      const restored: ActiveDraft = {
         inputId,
         text: orig.text,
         mode: orig.mode,
@@ -492,11 +654,15 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
         state: st,
         uploading: false,
         canceling: false
-      })
+      }
+      draftRef.current = restored
+      setDraft(restored)
       setSavedOpen(false)
     } catch (err) {
       if (isCancelled()) return
       setError(`${isZh ? '恢复草稿失败' : 'Could not restore draft'}: ${errorMessage(err)}`)
+    } finally {
+      if (opTokenRef.current === reqOp) opInFlightRef.current = false
     }
   }
 
@@ -773,7 +939,7 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
                     type="button"
                     className="nx-btn-ghost nx-focusable"
                     data-testid="next-attach-restore"
-                    disabled={!canRestore}
+                    disabled={!canRestore || Boolean(draft?.uploading)}
                     onClick={() => void handleRestoreDraft(item.inputId)}
                   >
                     {item.submitted ? (isZh ? '查看' : 'View') : isZh ? '恢复' : 'Restore'}

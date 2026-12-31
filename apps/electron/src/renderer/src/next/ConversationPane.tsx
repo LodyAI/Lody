@@ -237,6 +237,10 @@ export function ConversationPane({
   const [composeChoice, setComposeChoice] = useState<ActiveComposeChoice>('queue')
   const attachmentsRef = useRef<AttachmentsHandle | null>(null)
   const [pastedFiles, setPastedFiles] = useState<File[]>([])
+  const pendingFilesBatchRef = useRef(false)
+  const [dragActive, setDragActive] = useState(false)
+  const [dropNotice, setDropNotice] = useState<string | null>(null)
+  const dragDepthRef = useRef(0)
   const [stagedAttachmentCount, setStagedAttachmentCount] = useState(0)
   const [attachmentUploading, setAttachmentUploading] = useState(false)
   const [jumpOpen, setJumpOpen] = useState(false)
@@ -273,6 +277,28 @@ export function ConversationPane({
     Boolean(client && typeof client.blocks === 'function')
   const activeSessionIdRef = useRef<string | null>(sessionId)
   activeSessionIdRef.current = sessionId
+  const clientRef = useRef<Client | null>(client)
+  clientRef.current = client
+  const connectedRef = useRef(connectionState === 'connected')
+  connectedRef.current = connectionState === 'connected'
+  const uploadEpochRef = useRef(0)
+  const prevUploadScopeRef = useRef<{
+    client: Client | null
+    sessionId: string | null
+    connected: boolean
+  }>({ client, sessionId, connected: connectionState === 'connected' })
+  if (
+    prevUploadScopeRef.current.client !== client ||
+    prevUploadScopeRef.current.sessionId !== sessionId ||
+    prevUploadScopeRef.current.connected !== (connectionState === 'connected')
+  ) {
+    uploadEpochRef.current += 1
+    prevUploadScopeRef.current = {
+      client,
+      sessionId,
+      connected: connectionState === 'connected'
+    }
+  }
   const canMutateRef = useRef(canMutate)
   canMutateRef.current = canMutate
   const canSuggestFiles =
@@ -348,12 +374,23 @@ export function ConversationPane({
     !sessionDetail?.archived
 
   const triggerSend = () => {
-    if (!canSend) return
+    if (!canSend || pendingFilesBatchRef.current) return
     const handle = attachmentsRef.current
+    if (handle?.isBusy()) return
     if (handle?.hasStagedFiles()) {
       const originSessionId = sessionId
+      const originClient = client
+      const originEpoch = uploadEpochRef.current
       void handle.uploadForSend(draft, composeMode).then((payload) => {
-        if (payload && activeSessionIdRef.current === originSessionId && canMutateRef.current) {
+        if (
+          payload &&
+          mountedRef.current &&
+          uploadEpochRef.current === originEpoch &&
+          clientRef.current === originClient &&
+          activeSessionIdRef.current === originSessionId &&
+          connectedRef.current &&
+          canMutateRef.current
+        ) {
           onSend(payload.mode, payload)
         }
       })
@@ -362,10 +399,26 @@ export function ConversationPane({
     onSend(composeMode)
   }
 
+  const enqueueIncomingFiles = (files: File[]): boolean => {
+    if (files.length === 0) return false
+    if (pendingFilesBatchRef.current) {
+      setDropNotice(
+        isZh
+          ? '上一批附件尚未处理完，请稍后再添加。'
+          : 'The previous attachment batch is still pending. Please try again in a moment.'
+      )
+      return false
+    }
+    pendingFilesBatchRef.current = true
+    setPastedFiles(files)
+    return true
+  }
+
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      uploadEpochRef.current += 1
       clearTimeout(copyTimerRef.current)
       clearTimeout(highlightTimerRef.current)
       clearTimeout(compositionResetTimerRef.current)
@@ -381,6 +434,7 @@ export function ConversationPane({
       clearTimeout(copyTimerRef.current)
       clearTimeout(highlightTimerRef.current)
       setComposeChoice('queue')
+      pendingFilesBatchRef.current = false
       setPastedFiles([])
       setStagedAttachmentCount(0)
       setAttachmentUploading(false)
@@ -398,8 +452,21 @@ export function ConversationPane({
       justEndedCompositionRef.current = false
       clearTimeout(compositionResetTimerRef.current)
       pendingCaretRef.current = null
+      dragDepthRef.current = 0
+      setDragActive(false)
+      setDropNotice(null)
     }
   }, [sessionId])
+
+  useEffect(() => {
+    if (connectionState !== 'connected') {
+      pendingFilesBatchRef.current = false
+      setPastedFiles([])
+      dragDepthRef.current = 0
+      setDragActive(false)
+      setDropNotice(null)
+    }
+  }, [connectionState])
 
   useEffect(() => {
     if (!canSuggestFiles) {
@@ -759,8 +826,106 @@ export function ConversationPane({
     }
   }
 
+  const canAcceptFileDrop =
+    canMutate &&
+    connectionState === 'connected' &&
+    Boolean(client?.attachments) &&
+    !sessionDetail?.archived &&
+    !pendingEdit &&
+    !attachmentUploading &&
+    pendingSend?.phase !== 'sending' &&
+    (pendingSend?.phase !== 'unknown' || Boolean(pendingSend.allowNewInput))
+
+  const hasDraggedFiles = (dt: DataTransfer | null) =>
+    Boolean(dt && Array.from(dt.types ?? []).includes('Files'))
+
+  const hasOpenModal = () =>
+    Array.from(
+      document.querySelectorAll(
+        '[role="dialog"], [aria-modal="true"], [data-testid="next-workspace-tool"]'
+      )
+    ).some((el) =>
+      el.hasAttribute('popover') ? el.matches(':popover-open') : el.getClientRects().length > 0
+    )
+
+  const handleDragEnter = (event: React.DragEvent<HTMLElement>) => {
+    if (!hasDraggedFiles(event.dataTransfer)) return
+    event.preventDefault()
+    dragDepthRef.current += 1
+    if (canAcceptFileDrop && !hasOpenModal()) {
+      setDragActive(true)
+    }
+  }
+
+  const handleDragOver = (event: React.DragEvent<HTMLElement>) => {
+    if (!hasDraggedFiles(event.dataTransfer)) return
+    event.preventDefault()
+    const allowed = canAcceptFileDrop && !hasOpenModal()
+    event.dataTransfer.dropEffect = allowed ? 'copy' : 'none'
+    setDragActive(allowed)
+  }
+
+  const handleDragLeave = (event: React.DragEvent<HTMLElement>) => {
+    if (!hasDraggedFiles(event.dataTransfer)) return
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1)
+    if (dragDepthRef.current === 0) {
+      setDragActive(false)
+    }
+  }
+
+  const handleDrop = (event: React.DragEvent<HTMLElement>) => {
+    if (!hasDraggedFiles(event.dataTransfer)) return
+    event.preventDefault()
+    dragDepthRef.current = 0
+    setDragActive(false)
+    if (!canAcceptFileDrop || hasOpenModal()) return
+
+    const dt = event.dataTransfer
+    const files: File[] = []
+    let skippedDirectory = false
+    if (dt.items && dt.items.length > 0) {
+      for (let i = 0; i < dt.items.length; i += 1) {
+        const item = dt.items[i]
+        if (!item || item.kind !== 'file') continue
+        const entry = (
+          item as DataTransferItem & {
+            webkitGetAsEntry?: () => { isDirectory?: boolean } | null
+          }
+        ).webkitGetAsEntry?.()
+        if (entry?.isDirectory) {
+          skippedDirectory = true
+          continue
+        }
+        const file = item.getAsFile()
+        if (file) files.push(file)
+      }
+    } else {
+      files.push(...extractPastedFiles(dt))
+    }
+
+    if (skippedDirectory) {
+      setDropNotice(isZh ? '不支持拖放文件夹。' : 'Folders cannot be dropped.')
+    } else {
+      setDropNotice(null)
+    }
+    if (files.length > 0) {
+      enqueueIncomingFiles(files)
+    }
+  }
+
   return (
-    <main className="nx-main">
+    <main
+      className="nx-main"
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
+      {dragActive ? (
+        <div className="nx-drop-overlay" data-testid="next-drop-overlay" aria-hidden="true">
+          <span>{isZh ? '松开以添加附件' : 'Drop files to attach'}</span>
+        </div>
+      ) : null}
       <header className="nx-header nx-drag-region">
         <div className="nx-header-main">
           {session ? (
@@ -1648,6 +1813,24 @@ export function ConversationPane({
                   </div>
                 )}
 
+                {dropNotice ? (
+                  <div
+                    role="status"
+                    className="nx-banner"
+                    data-tone="warning"
+                    data-testid="next-drop-notice"
+                  >
+                    <span>{dropNotice}</span>
+                    <button
+                      type="button"
+                      className="nx-btn-ghost nx-focusable"
+                      onClick={() => setDropNotice(null)}
+                    >
+                      {copy.dismiss}
+                    </button>
+                  </div>
+                ) : null}
+
                 {quoteError ? (
                   <div role="status" className="nx-banner" data-tone="error">
                     <span>{quoteError}</span>
@@ -1746,12 +1929,17 @@ export function ConversationPane({
                       draftQuotes={quotes}
                       composeMode={composeMode}
                       pastedFiles={pastedFiles}
-                      onPastedConsumed={() => setPastedFiles([])}
+                      onPastedConsumed={() => {
+                        pendingFilesBatchRef.current = false
+                        setPastedFiles([])
+                      }}
                       onStagedCountChange={setStagedAttachmentCount}
                       onUploadingChange={setAttachmentUploading}
                       clearedInputId={clearedAttachmentInput}
                       onReadySubmit={(payload) => {
-                        if (canMutateRef.current) onSend(payload.mode, payload)
+                        if (mountedRef.current && connectedRef.current && canMutateRef.current) {
+                          onSend(payload.mode, payload)
+                        }
                       }}
                       onLookupSubmitted={onLookupAttachment}
                     />
@@ -1838,7 +2026,7 @@ export function ConversationPane({
                       const files = extractPastedFiles(event.clipboardData)
                       if (files.length > 0) {
                         event.preventDefault()
-                        setPastedFiles(files)
+                        enqueueIncomingFiles(files)
                       }
                     }}
                     onKeyDown={handleComposerKeyDown}

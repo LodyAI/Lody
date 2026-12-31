@@ -44,9 +44,12 @@ import {
   type TailVisibilityState
 } from './auto-read'
 import {
+  GLOBAL_SEARCH_MODAL_SELECTOR,
   buildSessionsQuery,
   hasActiveSessionFilters,
-  resetFiltersForNewSession
+  isGlobalSearchTargetBlocked,
+  resetFiltersForNewSession,
+  resolveGlobalSearchShortcut
 } from './session-filters'
 import { isPermissionError, type ComposeMode } from './send-mode'
 import type { AttachmentSubmitPayload } from './Attachments'
@@ -2286,29 +2289,25 @@ export function App() {
     [orderedSessionRows, selectSession, selectedSessionId]
   )
 
-  // Global keyboard shortcuts: Cmd/Ctrl+K or '/' focuses search.
+  // Global keyboard shortcuts: Cmd/Ctrl+K or '/' focuses search without stealing
+  // keys from IME composition, dialogs, code editors, terminals, or tool panels.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
-        event.preventDefault()
-        searchRef.current?.focus()
-        searchRef.current?.select()
-        return
-      }
-      if (
-        event.key === '/' &&
-        !event.metaKey &&
-        !event.ctrlKey &&
-        !event.altKey &&
-        !(
-          event.target instanceof HTMLInputElement ||
-          event.target instanceof HTMLTextAreaElement ||
-          event.target instanceof HTMLSelectElement
-        )
-      ) {
-        event.preventDefault()
-        searchRef.current?.focus()
-      }
+      const action = resolveGlobalSearchShortcut(event.key, {
+        defaultPrevented: event.defaultPrevented,
+        composing: event.isComposing,
+        keyCode: event.keyCode,
+        metaKey: event.metaKey,
+        ctrlKey: event.ctrlKey,
+        altKey: event.altKey,
+        shiftKey: event.shiftKey,
+        blocked: isGlobalSearchTargetBlocked(event.target),
+        hasOpenModal: Boolean(document.querySelector(GLOBAL_SEARCH_MODAL_SELECTOR))
+      })
+      if (!action) return
+      event.preventDefault()
+      searchRef.current?.focus()
+      if (action === 'focus-select') searchRef.current?.select()
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)

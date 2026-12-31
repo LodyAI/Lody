@@ -394,6 +394,47 @@ fn load_vec_entries(
     Ok(())
 }
 
+fn decode_index_meta(raw: Option<Vec<u8>>) -> Option<(RsIndexMeta, Option<Vec<u8>>)> {
+    match raw {
+        Some(bytes) => {
+            let parsed = serde_json::from_slice::<RsIndexMeta>(&bytes).ok()?;
+            (parsed.version == IDX_VERSION).then_some((parsed, Some(bytes)))
+        }
+        None => Some((
+            RsIndexMeta {
+                version: IDX_VERSION,
+                event_cursor: 0,
+                latest_sealed_id: None,
+                latest_sealed_hash: None,
+            },
+            None,
+        )),
+    }
+}
+
+fn events_page_contiguous(
+    events: &[Value],
+    from_cursor: u64,
+    next_cursor: u64,
+    has_more: bool,
+    page_limit: usize,
+) -> bool {
+    let mut cursor = from_cursor;
+    events.len() <= page_limit
+        && events.iter().all(|event| {
+            let Some(expected) = cursor.checked_add(1) else {
+                return false;
+            };
+            cursor = expected;
+            event
+                .get("cursor")
+                .and_then(|c| c.as_u64().or_else(|| c.as_str()?.parse().ok()))
+                == Some(expected)
+        })
+        && cursor == next_cursor
+        && (!events.is_empty() || !has_more)
+}
+
 pub(super) fn ensure_roost_index_caught_up(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
@@ -409,33 +450,13 @@ pub(super) fn ensure_roost_index_caught_up(
         .into_iter()
         .next()
         .flatten();
-        let (mut meta, mut expected_meta_bytes) = match raw_meta_opt {
-            Some(bytes) => match serde_json::from_slice::<RsIndexMeta>(&bytes) {
-                Ok(parsed) if parsed.version == IDX_VERSION => (parsed, Some(bytes)),
-                Ok(_) | Err(_) => (
-                    RsIndexMeta {
-                        version: IDX_VERSION,
-                        event_cursor: 0,
-                        latest_sealed_id: None,
-                        latest_sealed_hash: None,
-                    },
-                    Some(bytes),
-                ),
-            },
-            None => (
-                RsIndexMeta {
-                    version: IDX_VERSION,
-                    event_cursor: 0,
-                    latest_sealed_id: None,
-                    latest_sealed_hash: None,
-                },
-                None,
-            ),
+        let Some((mut meta, mut expected_meta_bytes)) = decode_index_meta(raw_meta_opt) else {
+            return Ok(IndexCatchupOutcome::UseFullProjection);
         };
 
         let mut page_limit = EVENTS_PAGE_LIMIT;
         loop {
-            let Some(ev_val) = roost_read_query(
+            let Some(ev_val) = (match roost_read_query(
                 hub,
                 workspace_id,
                 room,
@@ -443,8 +464,20 @@ pub(super) fn ensure_roost_index_caught_up(
                     after: meta.event_cursor.to_string(),
                     limit: page_limit,
                 },
-            )?
-            else {
+            ) {
+                Ok(val) => val,
+                Err(err) if err.kind == PortErrorKind::InvalidInput && meta.event_cursor > 0 => {
+                    // Only query Changes on InvalidInput to confirm cursor-ahead-of-stream;
+                    // normal gap-free catchup incurs no extra Changes read.
+                    if roost_repair::read_room_event_cursor(hub, workspace_id, room)?
+                        .is_some_and(|stream_cursor| meta.event_cursor > stream_cursor)
+                    {
+                        return Ok(IndexCatchupOutcome::UseFullProjection);
+                    }
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            }) else {
                 return Ok(IndexCatchupOutcome::Ready {
                     meta,
                     expected_meta_bytes,
@@ -474,13 +507,11 @@ pub(super) fn ensure_roost_index_caught_up(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
 
-            if events.is_empty() && !has_more {
-                return Ok(IndexCatchupOutcome::Ready {
-                    meta,
-                    expected_meta_bytes,
-                });
+            if !events_page_contiguous(events, meta.event_cursor, next_cursor, has_more, page_limit)
+            {
+                return Ok(IndexCatchupOutcome::UseFullProjection);
             }
-            if events.is_empty() && next_cursor == meta.event_cursor {
+            if events.is_empty() {
                 return Ok(IndexCatchupOutcome::Ready {
                     meta,
                     expected_meta_bytes,
@@ -1848,5 +1879,216 @@ mod point_read_tests {
             roost_read_raw_entry(&hub, &ws, sid, "").expect("empty id"),
             full_find(&hub, &ws, sid, "")
         );
+    }
+
+    #[test]
+    fn index_meta_decode_and_events_contiguity_fall_back_on_corruption_or_gaps() {
+        let valid = encode_json_bytes(&RsIndexMeta {
+            version: IDX_VERSION,
+            event_cursor: 7,
+            latest_sealed_id: None,
+            latest_sealed_hash: None,
+        })
+        .expect("encode valid meta");
+        let future = encode_json_bytes(&RsIndexMeta {
+            version: IDX_VERSION + 1,
+            event_cursor: 7,
+            latest_sealed_id: None,
+            latest_sealed_hash: None,
+        })
+        .expect("encode future meta");
+        assert_eq!(decode_index_meta(None).expect("empty").0.event_cursor, 0);
+        assert_eq!(
+            decode_index_meta(Some(valid))
+                .expect("valid")
+                .0
+                .event_cursor,
+            7
+        );
+        assert!(decode_index_meta(Some(future)).is_none());
+        assert!(decode_index_meta(Some(b"{not-json".to_vec())).is_none());
+
+        let page = [json!({"cursor": "4"}), json!({"cursor": 5})];
+        assert!(events_page_contiguous(&page, 3, 5, true, 2));
+        assert!(events_page_contiguous(&[], 5, 5, false, 2));
+        assert!(!events_page_contiguous(&[], 5, 5, true, 2));
+        assert!(!events_page_contiguous(&[], 5, 6, false, 2));
+        assert!(!events_page_contiguous(&page, 2, 5, false, 2));
+        assert!(!events_page_contiguous(&page, 3, 6, false, 2));
+        assert!(!events_page_contiguous(&page, 3, 5, false, 1));
+        assert!(!events_page_contiguous(
+            &[json!({"cursor": 0})],
+            u64::MAX,
+            0,
+            false,
+            1
+        ));
+    }
+    fn read_meta_bytes(hub: &LoroEngineHub, ws: &WorkspaceId, room: &RoomKey) -> Option<Vec<u8>> {
+        index_read_batch(hub, ws, room, &[index_key(IDX_META_TABLE, IDX_META_KEY)])
+            .expect("read meta")
+            .into_iter()
+            .next()
+            .flatten()
+    }
+
+    #[test]
+    fn bad_or_oversized_meta_uses_full_projection_without_overwriting_meta() {
+        for case in ["corrupt", "future_version", "oversized_cursor"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mid = lody_ports::MachineId(format!("m-meta-{case}"));
+            let hub = LoroEngineHub::open_dir(dir.path(), mid.clone()).expect("open hub");
+            let ws = WorkspaceId(format!("lw_meta_{case}"));
+            let sid = "sess-meta";
+            let room = canonical_roost_room(&ws, sid).expect("room");
+
+            let u1 = json!({"id":"u-1","role":"user","status":"done","text":"first"});
+            let u2 = json!({"id":"u-2","role":"user","status":"done","text":"second"});
+            roost_append_raw_entry(&hub, &ws, sid, &u1).expect("append u1");
+            roost_append_raw_entry(&hub, &ws, sid, &u2).expect("append u2");
+
+            // Healthy baseline still uses the caught-up index.
+            assert!(
+                matches!(
+                    ensure_roost_index_caught_up(&hub, &ws, &room).expect("healthy catchup"),
+                    IndexCatchupOutcome::Ready { .. }
+                ),
+                "{case}: healthy room should be Ready"
+            );
+            assert!(
+                matches!(
+                    read_raw_entry_indexed(&hub, &ws, &room, "u-1").expect("healthy lookup"),
+                    IndexedRawEntry::Found(_)
+                ),
+                "{case}: healthy room should hit index"
+            );
+
+            let u1_key = sha256_bytes(b"u-1");
+            let dirty_key = sha256_bytes(b"dirty-biz");
+            let initial = index_read_batch(
+                &hub,
+                &ws,
+                &room,
+                &[
+                    index_key(IDX_META_TABLE, IDX_META_KEY),
+                    index_key(IDX_BIZ_TABLE, &u1_key),
+                    index_key(IDX_BIZ_TABLE, &dirty_key),
+                ],
+            )
+            .expect("read initial index");
+            let initial_meta = initial[0].clone().expect("healthy meta");
+            let u1_biz = initial[1].clone().expect("healthy u1 biz");
+            assert!(initial[2].is_none(), "{case}: dirty key starts absent");
+
+            let parsed_meta: RsIndexMeta =
+                serde_json::from_slice(&initial_meta).expect("decode healthy meta");
+            let bad_meta = match case {
+                "corrupt" => b"{corrupt-meta".to_vec(),
+                "future_version" => encode_json_bytes(&RsIndexMeta {
+                    version: IDX_VERSION + 1,
+                    event_cursor: 0,
+                    latest_sealed_id: None,
+                    latest_sealed_hash: None,
+                })
+                .expect("encode future meta"),
+                "oversized_cursor" => encode_json_bytes(&RsIndexMeta {
+                    version: IDX_VERSION,
+                    event_cursor: parsed_meta.event_cursor.saturating_add(100),
+                    latest_sealed_id: parsed_meta.latest_sealed_id.clone(),
+                    latest_sealed_hash: parsed_meta.latest_sealed_hash.clone(),
+                })
+                .expect("encode oversized meta"),
+                _ => unreachable!(),
+            };
+
+            // Atomically poison meta, drop u-1's biz row (catches false Missing),
+            // and inject a dirty biz row pointing at u-1's real turn.
+            let poisoned = cas_index(
+                &hub,
+                &ws,
+                &room,
+                vec![
+                    index_entry(IDX_META_TABLE, IDX_META_KEY, Some(&initial_meta)),
+                    index_entry(IDX_BIZ_TABLE, &u1_key, Some(&u1_biz)),
+                    index_entry(IDX_BIZ_TABLE, &dirty_key, None),
+                ],
+                vec![
+                    index_entry(IDX_META_TABLE, IDX_META_KEY, Some(&bad_meta)),
+                    index_entry(IDX_BIZ_TABLE, &u1_key, None),
+                    index_entry(IDX_BIZ_TABLE, &dirty_key, Some(&u1_biz)),
+                ],
+            )
+            .expect("poison index");
+            assert!(poisoned, "{case}: poison CAS must commit");
+
+            let assert_full_projection = |h: &LoroEngineHub, phase: &str, ids: &[&str]| {
+                assert!(
+                    matches!(
+                        ensure_roost_index_caught_up(h, &ws, &room).expect("catchup"),
+                        IndexCatchupOutcome::UseFullProjection
+                    ),
+                    "{case} ({phase}): must fall back to UseFullProjection"
+                );
+                for id in ids {
+                    assert!(
+                        matches!(
+                            read_raw_entry_indexed(h, &ws, &room, id).expect("indexed read"),
+                            IndexedRawEntry::Fallback
+                        ),
+                        "{case} ({phase}): indexed read for {id} must return Fallback"
+                    );
+                    assert_eq!(
+                        roost_read_raw_entry(h, &ws, sid, id).expect("point read"),
+                        full_find(h, &ws, sid, id),
+                        "{case} ({phase}): point read mismatch for {id}"
+                    );
+                }
+                assert_eq!(
+                    read_meta_bytes(h, &ws, &room),
+                    Some(bad_meta.clone()),
+                    "{case} ({phase}): meta bytes must not be overwritten"
+                );
+            };
+
+            assert_full_projection(
+                &hub,
+                "before_append",
+                &["u-1", "u-2", "dirty-biz", "absent"],
+            );
+            assert!(
+                roost_read_raw_entry(&hub, &ws, sid, "u-1")
+                    .expect("u1 present")
+                    .is_some(),
+                "{case}: u-1 must stay visible"
+            );
+            assert!(
+                roost_read_raw_entry(&hub, &ws, sid, "dirty-biz")
+                    .expect("dirty absent")
+                    .is_none(),
+                "{case}: dirty-biz must not resolve"
+            );
+
+            let u_new = json!({"id":"u-new","role":"user","status":"done","text":"after-poison"});
+            roost_append_raw_entry(&hub, &ws, sid, &u_new).expect("append u-new");
+            assert_full_projection(
+                &hub,
+                "after_append",
+                &["u-1", "u-2", "u-new", "dirty-biz", "absent"],
+            );
+
+            drop(hub);
+            let reopened = LoroEngineHub::open_dir(dir.path(), mid).expect("reopen hub");
+            assert_full_projection(
+                &reopened,
+                "after_reopen",
+                &["u-1", "u-2", "u-new", "dirty-biz", "absent"],
+            );
+            assert!(
+                roost_read_raw_entry(&reopened, &ws, sid, "u-new")
+                    .expect("u-new after reopen")
+                    .is_some(),
+                "{case}: u-new must persist across reopen"
+            );
+        }
     }
 }
