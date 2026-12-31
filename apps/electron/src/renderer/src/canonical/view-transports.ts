@@ -1,0 +1,361 @@
+import {
+  METHOD_NAVIGATION_MOVE_SECTION,
+  METHOD_NAVIGATION_MOVE_SESSION
+} from '@lody/shared/app-server-wire'
+import type { CanonicalNavigationTransport } from '@lody/components/hooks/use-navigation-view'
+import type { CanonicalWorkspaceDataTransport } from '@lody/components/providers/canonical-app-server-registry'
+import type {
+  CanonicalHistoryTransport,
+  CanonicalWatchHandle,
+  NextRangeResult,
+  NextSessionFactsResult,
+  NextTurnOrdering
+} from '@lody/components/providers/canonical-next-history-reader'
+import {
+  CanonicalClientError,
+  DEFAULT_DATA_VIEW_MAX_ROWS,
+  DEFAULT_DATA_VIEW_WINDOW_BYTES,
+  isNonEmptyString,
+  type CanonicalCallOptions,
+  type CanonicalPage,
+  type CanonicalRangeRequest,
+  type CanonicalSessionFactsRequest,
+  type CanonicalTurnOrderRequest,
+  type CanonicalWatchEvent,
+  type CanonicalWatchOptions,
+  type CanonicalWindow,
+  type ExecuteCanonicalCommandFn
+} from './errors-and-validation'
+import {
+  DEFAULT_NAVIGATION_WINDOW_BYTES,
+  buildNavigationQuery,
+  clampNavigationRows,
+  mapWatchEventToCanonicalData,
+  mapWatchEventToHistory,
+  mapWatchEventToNavigation,
+  parseNavigationMoveResult,
+  toNavPage,
+  toNextHistoryPage,
+  unwrapBotRow,
+  unwrapInteractionRow,
+  unwrapMachineFlockRow,
+  unwrapNavGroupRow,
+  unwrapNavLocateRow,
+  unwrapNavSessionRow,
+  unwrapRuntimeStateRow,
+  unwrapScheduleRow,
+  unwrapSessionMetaRow,
+  unwrapWorkspaceCatalogRow
+} from './view-decoders'
+
+export interface ViewTransportDeps {
+  readonly workspaceId: string
+  readonly watch: (
+    query: Record<string, unknown>,
+    window: CanonicalWindow,
+    onEvent: (event: CanonicalWatchEvent) => void,
+    watchOptions?: CanonicalWatchOptions
+  ) => Promise<CanonicalWatchHandle>
+  readonly readPage: (
+    query: Record<string, unknown>,
+    window: CanonicalWindow,
+    callOptions?: CanonicalCallOptions
+  ) => Promise<CanonicalPage>
+  readonly readRange: (
+    request: CanonicalRangeRequest,
+    callOptions?: CanonicalCallOptions
+  ) => Promise<NextRangeResult>
+  readonly readTurnOrder: (
+    request: CanonicalTurnOrderRequest,
+    callOptions?: CanonicalCallOptions
+  ) => Promise<NextTurnOrdering>
+  readonly readSessionFacts: (
+    request: CanonicalSessionFactsRequest,
+    callOptions?: CanonicalCallOptions
+  ) => Promise<NextSessionFactsResult | null>
+  readonly executeCanonicalCommand: ExecuteCanonicalCommandFn
+}
+
+export function createCanonicalHistoryTransport(
+  deps: ViewTransportDeps,
+  defaultSessionId: string
+): CanonicalHistoryTransport {
+  const { workspaceId, watch, readPage, readRange, readTurnOrder, readSessionFacts } = deps
+  return {
+    watchHistory(params, onEvent) {
+      const targetSessionId = params.sessionId || defaultSessionId
+      return watch(
+        {
+          kind: 'history',
+          workspaceId: params.workspaceId || workspaceId,
+          sessionId: targetSessionId,
+          projection: params.projection
+        },
+        { at: 'tail', rows: params.rows, bytes: params.bytes },
+        (event) => {
+          onEvent(mapWatchEventToHistory(event))
+        }
+      )
+    },
+    async readHistoryPage(params) {
+      const page = await readPage(
+        {
+          kind: 'history',
+          workspaceId: params.workspaceId || workspaceId,
+          sessionId: params.sessionId || defaultSessionId,
+          projection: params.projection
+        },
+        { at: params.at, rows: params.rows, bytes: params.bytes }
+      )
+      return toNextHistoryPage(page)
+    },
+    readRange(params) {
+      return readRange({
+        workspaceId: params.workspaceId || workspaceId,
+        sessionId: params.sessionId || defaultSessionId,
+        id: params.id,
+        version: params.version,
+        field: params.field,
+        start: params.start,
+        bytes: params.bytes,
+        ...(params.rows !== undefined ? { rows: params.rows } : {})
+      })
+    },
+    readTurnOrder(params) {
+      return readTurnOrder({
+        workspaceId: params.workspaceId || workspaceId,
+        sessionId: params.sessionId || defaultSessionId,
+        left: params.left,
+        right: params.right
+      })
+    },
+    readSessionFacts(params) {
+      return readSessionFacts({
+        workspaceId: params.workspaceId || workspaceId,
+        sessionId: params.sessionId || defaultSessionId
+      })
+    }
+  }
+}
+
+export function createCanonicalNavigationTransport(
+  deps: ViewTransportDeps
+): CanonicalNavigationTransport {
+  const { workspaceId, watch, readPage, executeCanonicalCommand } = deps
+  return {
+    watchGroups(params, onEvent) {
+      return watch(
+        buildNavigationQuery(workspaceId, params.list, { kind: 'groups' }),
+        {
+          at: 'head',
+          rows: clampNavigationRows(params.limit),
+          bytes: DEFAULT_NAVIGATION_WINDOW_BYTES
+        },
+        (event) => {
+          const mapped = mapWatchEventToNavigation(event, unwrapNavGroupRow)
+          if (mapped) onEvent(mapped)
+        }
+      )
+    },
+    watchRoots(params, onEvent) {
+      return watch(
+        buildNavigationQuery(workspaceId, params.list, params.part),
+        {
+          at: 'head',
+          rows: clampNavigationRows(params.limit),
+          bytes: DEFAULT_NAVIGATION_WINDOW_BYTES
+        },
+        (event) => {
+          const mapped = mapWatchEventToNavigation(event, unwrapNavSessionRow)
+          if (mapped) onEvent(mapped)
+        }
+      )
+    },
+    watchChildren(params, onEvent) {
+      return watch(
+        buildNavigationQuery(workspaceId, params.list, params.part),
+        {
+          at: 'head',
+          rows: clampNavigationRows(params.limit),
+          bytes: DEFAULT_NAVIGATION_WINDOW_BYTES
+        },
+        (event) => {
+          const mapped = mapWatchEventToNavigation(event, unwrapNavSessionRow)
+          if (mapped) onEvent(mapped)
+        }
+      )
+    },
+    async readMoreGroups(params) {
+      const page = await readPage(
+        buildNavigationQuery(workspaceId, params.list, { kind: 'groups' }),
+        {
+          at: { after: params.after },
+          rows: clampNavigationRows(params.limit),
+          bytes: DEFAULT_NAVIGATION_WINDOW_BYTES
+        }
+      )
+      return toNavPage(page, unwrapNavGroupRow)
+    },
+    async readMoreRoots(params) {
+      const page = await readPage(buildNavigationQuery(workspaceId, params.list, params.part), {
+        at: { after: params.after },
+        rows: clampNavigationRows(params.limit),
+        bytes: DEFAULT_NAVIGATION_WINDOW_BYTES
+      })
+      return toNavPage(page, unwrapNavSessionRow)
+    },
+    async readMoreChildren(params) {
+      const page = await readPage(buildNavigationQuery(workspaceId, params.list, params.part), {
+        at: { after: params.after },
+        rows: clampNavigationRows(params.limit),
+        bytes: DEFAULT_NAVIGATION_WINDOW_BYTES
+      })
+      return toNavPage(page, unwrapNavSessionRow)
+    },
+    async locate(params) {
+      const page = await readPage(buildNavigationQuery(workspaceId, params.list, params.part), {
+        at: 'tail',
+        rows: 1,
+        bytes: DEFAULT_NAVIGATION_WINDOW_BYTES
+      })
+      const first = page.items[0]
+      if (!first) return null
+      return unwrapNavLocateRow(first)
+    },
+    async moveSession(sessionId, to, beforeId) {
+      if (!isNonEmptyString(sessionId)) {
+        throw new CanonicalClientError(
+          'invalidRequest',
+          'navigation/moveSession requires sessionId'
+        )
+      }
+      if (beforeId !== null && beforeId === sessionId) {
+        throw new CanonicalClientError(
+          'invalidRequest',
+          'navigation/moveSession beforeSessionId cannot equal sessionId'
+        )
+      }
+      const targetGroup =
+        to.area === 'focus' ? 'focus' : to.sectionId ? `pinned:${to.sectionId}` : 'pinned'
+      await executeCanonicalCommand(
+        METHOD_NAVIGATION_MOVE_SESSION,
+        {
+          workspaceId,
+          sessionId,
+          targetGroup,
+          ...(beforeId !== null ? { beforeSessionId: beforeId } : {})
+        },
+        undefined,
+        (raw) => parseNavigationMoveResult(raw, 'sessionId')
+      )
+    },
+    async moveSection(sectionId, beforeId) {
+      if (!isNonEmptyString(sectionId)) {
+        throw new CanonicalClientError(
+          'invalidRequest',
+          'navigation/moveSection requires sectionId'
+        )
+      }
+      if (beforeId !== null && beforeId === sectionId) {
+        throw new CanonicalClientError(
+          'invalidRequest',
+          'navigation/moveSection beforeSectionId cannot equal sectionId'
+        )
+      }
+      await executeCanonicalCommand(
+        METHOD_NAVIGATION_MOVE_SECTION,
+        {
+          workspaceId,
+          sectionId,
+          ...(beforeId !== null ? { beforeSectionId: beforeId } : {})
+        },
+        undefined,
+        (raw) => parseNavigationMoveResult(raw, 'sectionId')
+      )
+    }
+  }
+}
+
+export function createCanonicalWorkspaceDataTransport(
+  deps: ViewTransportDeps
+): CanonicalWorkspaceDataTransport {
+  const { workspaceId, watch, readPage } = deps
+  return {
+    async readRuntimeState(signal) {
+      const page = await readPage(
+        { kind: 'runtimeState', workspaceId },
+        { at: 'tail', rows: 1, bytes: DEFAULT_DATA_VIEW_WINDOW_BYTES },
+        signal ? { signal } : undefined
+      )
+      const first = page.items[0]
+      return first ? unwrapRuntimeStateRow(first) : null
+    },
+    watchWorkspaceCatalog(onEvent) {
+      return watch(
+        { kind: 'workspaceCatalog', workspaceId },
+        { at: 'head', rows: DEFAULT_DATA_VIEW_MAX_ROWS, bytes: DEFAULT_DATA_VIEW_WINDOW_BYTES },
+        (event) => {
+          const mapped = mapWatchEventToCanonicalData(event, unwrapWorkspaceCatalogRow)
+          if (mapped) onEvent(mapped)
+        }
+      )
+    },
+    watchMachineFlock(machineId, families, onEvent) {
+      const query: Record<string, unknown> = {
+        kind: 'machineFlock',
+        workspaceId,
+        machineId
+      }
+      if (families && families.length > 0) {
+        query.families = [...families]
+      }
+      return watch(
+        query,
+        { at: 'head', rows: DEFAULT_DATA_VIEW_MAX_ROWS, bytes: DEFAULT_DATA_VIEW_WINDOW_BYTES },
+        (event) => {
+          const mapped = mapWatchEventToCanonicalData(event, unwrapMachineFlockRow)
+          if (mapped) onEvent(mapped)
+        }
+      )
+    },
+    watchSchedules(onEvent) {
+      return watch(
+        { kind: 'schedules', workspaceId },
+        { at: 'head', rows: DEFAULT_DATA_VIEW_MAX_ROWS, bytes: DEFAULT_DATA_VIEW_WINDOW_BYTES },
+        (event) => {
+          const mapped = mapWatchEventToCanonicalData(event, unwrapScheduleRow)
+          if (mapped) onEvent(mapped)
+        }
+      )
+    },
+    watchBots(onEvent) {
+      return watch(
+        { kind: 'bots', workspaceId },
+        { at: 'head', rows: DEFAULT_DATA_VIEW_MAX_ROWS, bytes: DEFAULT_DATA_VIEW_WINDOW_BYTES },
+        (event) => {
+          const mapped = mapWatchEventToCanonicalData(event, unwrapBotRow)
+          if (mapped) onEvent(mapped)
+        }
+      )
+    },
+    watchInteractions(sessionId, onEvent) {
+      return watch(
+        { kind: 'interactions', workspaceId, sessionId },
+        { at: 'tail', rows: DEFAULT_DATA_VIEW_MAX_ROWS, bytes: DEFAULT_DATA_VIEW_WINDOW_BYTES },
+        (event) => {
+          const mapped = mapWatchEventToCanonicalData(event, unwrapInteractionRow)
+          if (mapped) onEvent(mapped)
+        }
+      )
+    },
+    async readSessionMeta(sessionId, signal) {
+      const page = await readPage(
+        { kind: 'session', workspaceId, sessionId },
+        { at: 'tail', rows: 1, bytes: DEFAULT_DATA_VIEW_WINDOW_BYTES },
+        signal ? { signal } : undefined
+      )
+      const first = page.items[0]
+      return first ? unwrapSessionMetaRow(first) : null
+    }
+  }
+}
