@@ -3,7 +3,12 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { createStore, Provider } from 'jotai';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { SessionHistory, SessionId, SessionMeta } from '@lody/shared';
+import {
+  formatMessageQuote,
+  type SessionHistory,
+  type SessionId,
+  type SessionMeta,
+} from '@lody/shared';
 import type { RoomSyncState } from '../src/lib/room-sync-state';
 import {
   runtimeAtom,
@@ -13,6 +18,7 @@ import {
 } from '../src/atoms/runtime';
 import { activeWorkspaceRuntimeAtom } from '../src/atoms/runtime';
 import { useSessionDoc, useSessionDocSyncState } from '../src/hooks/use-session-doc';
+import { setCanonicalWorkspaceTransportProvider } from '../src/providers/canonical-app-server-registry';
 import { useOptimisticForkChatSurface } from '../src/hooks/use-optimistic-session-fork';
 import {
   acceptOptimisticFork,
@@ -327,5 +333,265 @@ describe('useSessionDoc opening', () => {
     expect(jotaiStore.get(optimisticForkRegistryAtom).active[targetId]).toBeUndefined();
     forkData.dispose();
     forkDoc.free();
+  });
+
+  it('routes useSessionDoc remove/reorder/saveMessageQueueEdit through canonical Phase 3C queue commands', async () => {
+    const mq = [
+      {
+        $cid: 'cid-a',
+        userTurnId: 'in-a',
+        task: 'first',
+        userId: 'u-1',
+        timestamp: '2026-12-31T10:00:00.000Z',
+        isEditing: false,
+      },
+      {
+        $cid: 'cid-b',
+        userTurnId: 'in-b',
+        task: 'second',
+        userId: 'u-1',
+        timestamp: '2026-12-31T10:00:01.000Z',
+        isEditing: false,
+      },
+      {
+        $cid: 'cid-c',
+        userTurnId: 'in-c',
+        task: 'third',
+        userId: 'u-1',
+        timestamp: '2026-12-31T10:00:02.000Z',
+        isEditing: false,
+      },
+    ];
+    const open = await openStore();
+    const state = { session: { id: FIXTURE_SESSION_ID }, mq } as unknown as SessionDocState;
+    const storeLike = {
+      ...open,
+      getState: () => state,
+    } as unknown as SessionDocStore;
+
+    const callOrder: string[] = [];
+    let withdrawOutcome: 'withdrawn' | 'missing' | 'started' | 'unconfirmed' = 'withdrawn';
+    const withdrawQueuedItem = vi.fn(async (params: { queueItemId: string; inputId: string }) => ({
+      queueItemId: params.queueItemId,
+      inputId: params.inputId,
+      outcome: withdrawOutcome,
+    }));
+    const moveQueuedItem = vi.fn(async (params: { queueItemId: string; inputId: string }) => ({
+      moved: true,
+      queueItemId: params.queueItemId,
+      inputId: params.inputId,
+    }));
+    const stageAttachments = vi.fn(async () => {
+      callOrder.push('stage');
+    });
+    const editQueuedItem = vi.fn(async (params: { queueItemId: string; inputId: string }) => {
+      callOrder.push('edit');
+      return {
+        queueItemId: params.queueItemId,
+        inputId: params.inputId,
+        editing: false,
+        paused: false,
+      };
+    });
+    const legacyRemove = vi.fn(async () => {});
+    const legacyReorder = vi.fn(async () => {});
+
+    setCanonicalWorkspaceTransportProvider({
+      createHistoryTransport: () => null,
+      createInputTransport: (wsId) =>
+        wsId === 'ws-queue'
+          ? {
+              submit: vi.fn(async () => 'accepted' as const),
+              lookupReceipt: vi.fn(async () => 'unknown' as const),
+              stopTurn: vi.fn(async () => 'applied' as const),
+              stageAttachments,
+              cancelAttachmentStaging: vi.fn(async () => false),
+              withdrawQueuedItem,
+              moveQueuedItem,
+              editQueuedItem,
+            }
+          : null,
+    });
+
+    let hook!: ReturnType<typeof useSessionDoc>;
+    const jotaiStore = createStore();
+    jotaiStore.set(runtimeAtom, {
+      workspaceId: 'ws-queue',
+      workspaceSlug: 'ws-queue',
+      peekSessionStore: () => storeLike,
+      acquireSessionStore: async () => storeLike,
+      releaseSessionStoreRef: () => {},
+      withSessionStore: async (_id: SessionId, fn: (s: SessionDocStore) => unknown) =>
+        fn(storeLike),
+      writer: {
+        removeSessionMessage: legacyRemove,
+        reorderSessionMessages: legacyReorder,
+      },
+    } as unknown as WorkspaceRuntime);
+
+    function Probe() {
+      hook = useSessionDoc(FIXTURE_SESSION_ID);
+      return null;
+    }
+
+    try {
+      await act(async () => {
+        root.render(
+          <Provider store={jotaiStore}>
+            <Probe />
+          </Provider>
+        );
+      });
+
+      // queue/withdraw: withdrawn & missing succeed; started & unconfirmed throw; after-send skips
+      await hook.removeMessageQueueItem('cid-a');
+      expect(withdrawQueuedItem).toHaveBeenCalledWith({
+        sessionId: FIXTURE_SESSION_ID,
+        queueItemId: 'cid-a',
+        inputId: 'in-a',
+      });
+      expect(legacyRemove).not.toHaveBeenCalled();
+
+      withdrawOutcome = 'missing';
+      await expect(hook.removeMessageQueueItem('cid-a')).resolves.toBeUndefined();
+
+      withdrawOutcome = 'started';
+      await expect(hook.removeMessageQueueItem('cid-a')).rejects.toThrow(/already started/i);
+
+      withdrawOutcome = 'unconfirmed';
+      await expect(hook.removeMessageQueueItem('cid-a')).rejects.toThrow(/could not confirm/i);
+
+      await hook.removeMessageQueueItem('cid-a', 'after-send');
+      expect(legacyRemove).toHaveBeenCalledWith(FIXTURE_SESSION_ID, 'cid-a', 'after-send');
+
+      // queue/move: moving cid-c before cid-a passes beforeQueueItemId: 'cid-a';
+      // moving cid-a to end omits beforeQueueItemId.
+      await hook.reorderMessageQueueItem('cid-c', 'cid-a');
+      expect(moveQueuedItem).toHaveBeenNthCalledWith(1, {
+        sessionId: FIXTURE_SESSION_ID,
+        queueItemId: 'cid-c',
+        inputId: 'in-c',
+        beforeQueueItemId: 'cid-a',
+      });
+      await hook.reorderMessageQueueItem('cid-a', 'cid-c');
+      expect(moveQueuedItem).toHaveBeenNthCalledWith(2, {
+        sessionId: FIXTURE_SESSION_ID,
+        queueItemId: 'cid-a',
+        inputId: 'in-a',
+      });
+      expect(legacyReorder).not.toHaveBeenCalled();
+
+      // queue/edit save: stages new attachment before saving full blocks/quotes/allowlisted config
+      const hexVer = 'c'.repeat(64);
+      const quoteText = formatMessageQuote('quoted snippet');
+      const shotBytes = new Uint8Array([7, 8, 9]);
+      const shotBlob = Object.assign(new Blob([shotBytes], { type: 'image/png' }), {
+        arrayBuffer: async () =>
+          shotBytes.buffer.slice(shotBytes.byteOffset, shotBytes.byteOffset + shotBytes.byteLength),
+      });
+      await hook.saveMessageQueueEdit(
+        'cid-b',
+        {
+          task: 'updated with quote',
+          userId: 'editor',
+          userName: 'Editor',
+          author: undefined,
+          isEditing: false,
+          editingStartedAt: undefined,
+          acpSessionConfig: {
+            cliType: 'builtin',
+            agentType: 'codex',
+            prompt: `${quoteText}\nupdated with quote`,
+            modelId: 'm-2',
+            agentRoleId: 'role-9',
+            agentRoleRevision: 5,
+            inputBlocks: [
+              {
+                type: 'text',
+                text: `${quoteText}\nupdated with quote`,
+                spans: [
+                  {
+                    kind: 'message_quote',
+                    start: 0,
+                    end: quoteText.length,
+                    label: 'Quote',
+                    target: 'msg-quoted',
+                    quoteVersion: 1,
+                  },
+                ],
+              },
+            ],
+          } as never,
+        },
+        {
+          attachments: [
+            {
+              id: 'att-new',
+              kind: 'image',
+              source: shotBlob,
+              name: 'dir/shot.png',
+              mimeType: 'image/png',
+              lastModified: 0,
+            },
+          ],
+          canonicalLease: {
+            editToken: 'tok-save',
+            version: hexVer,
+            operationId: 'op-fixed',
+          },
+        }
+      );
+
+      expect(callOrder).toEqual(['stage', 'edit']);
+      expect(stageAttachments).toHaveBeenCalledWith({
+        sessionId: FIXTURE_SESSION_ID,
+        inputId: 'in-b',
+        text: `${quoteText}\nupdated with quote`,
+        mode: 'queue',
+        quotes: [{ id: 'msg-quoted', text: quoteText }],
+        attachments: [
+          expect.objectContaining({
+            kind: 'image',
+            fileName: 'shot.png',
+            mimeType: 'image/png',
+            sizeBytes: 3,
+          }),
+        ],
+      });
+      expect(editQueuedItem).toHaveBeenCalledWith({
+        sessionId: FIXTURE_SESSION_ID,
+        queueItemId: 'cid-b',
+        inputId: 'in-b',
+        action: 'save',
+        editToken: 'tok-save',
+        expectedVersion: hexVer,
+        operationId: 'op-fixed',
+        text: `${quoteText}\nupdated with quote`,
+        quotes: [{ id: 'msg-quoted', text: quoteText }],
+        inputBlocks: [
+          {
+            type: 'text',
+            text: `${quoteText}\nupdated with quote`,
+            spans: [
+              {
+                kind: 'message_quote',
+                start: 0,
+                end: quoteText.length,
+                label: 'Quote',
+                target: 'msg-quoted',
+                quoteVersion: 1,
+              },
+            ],
+          },
+        ],
+        runConfig: {
+          modelId: 'm-2',
+          agentRoleId: 'role-9',
+          agentRoleRevision: 5,
+        },
+      });
+    } finally {
+      setCanonicalWorkspaceTransportProvider(null);
+    }
   });
 });

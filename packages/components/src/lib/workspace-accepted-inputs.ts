@@ -34,10 +34,104 @@ import type { PendingSessionSend } from './session-pending-sends';
 import { throwIfSendAborted } from './session-send-resources';
 import {
   getCanonicalWorkspaceTransportProvider,
+  type CanonicalConfigOptionValue,
+  type CanonicalTurnRunConfig,
   type CanonicalWorkspaceAttachmentDescriptor,
   type CanonicalWorkspaceAttachmentUpload,
   type CanonicalWorkspaceSendMode,
 } from '../providers/canonical-app-server-registry';
+
+/**
+ * Projects a session/queue `inputConfig` onto the strictly allowlisted
+ * `TurnRunConfig` wire contract (`lody-app-protocol::commands::TurnRunConfig`).
+ * Never forwards `agentRoleSnapshot`, `cliType`, `agentType`, executables,
+ * commands, environment variables, or working directories.
+ */
+export function extractCanonicalTurnRunConfig(
+  inputConfig: unknown
+): CanonicalTurnRunConfig | undefined {
+  if (!inputConfig || typeof inputConfig !== 'object' || Array.isArray(inputConfig)) {
+    return undefined;
+  }
+  const raw = inputConfig as Record<string, unknown>;
+  const nonEmpty = (value: unknown): string | undefined => {
+    if (typeof value !== 'string') return undefined;
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+  };
+  const agentConfigId = nonEmpty(raw.agentConfigId);
+  const agentRoleId = nonEmpty(raw.agentRoleId);
+  const agentRoleRevision =
+    typeof raw.agentRoleRevision === 'number' &&
+    Number.isInteger(raw.agentRoleRevision) &&
+    raw.agentRoleRevision >= 0
+      ? raw.agentRoleRevision
+      : undefined;
+  const modeId = nonEmpty(raw.modeId);
+  const modelId = nonEmpty(raw.modelId);
+
+  let configOptionValues: Record<string, CanonicalConfigOptionValue> | undefined;
+  if (
+    raw.configOptionValues &&
+    typeof raw.configOptionValues === 'object' &&
+    !Array.isArray(raw.configOptionValues)
+  ) {
+    const entries: Array<[string, CanonicalConfigOptionValue]> = [];
+    for (const [key, value] of Object.entries(raw.configOptionValues)) {
+      if (key.trim().length === 0) continue;
+      if (typeof value === 'string' || typeof value === 'boolean') {
+        entries.push([key, value]);
+      }
+    }
+    if (entries.length > 0) {
+      configOptionValues = Object.fromEntries(entries);
+    }
+  }
+
+  let mcpServerIds: string[] | undefined;
+  if (Array.isArray(raw.mcpServerIds)) {
+    const seen = new Set<string>();
+    for (const id of raw.mcpServerIds) {
+      const normalized = nonEmpty(id);
+      if (normalized) seen.add(normalized);
+    }
+    mcpServerIds = [...seen];
+  }
+
+  let memory: { providerId: string; memoryId: string } | undefined;
+  if (raw.memory && typeof raw.memory === 'object' && !Array.isArray(raw.memory)) {
+    const rawMemory = raw.memory as Record<string, unknown>;
+    const providerId = nonEmpty(rawMemory.providerId);
+    const memoryId = nonEmpty(rawMemory.memoryId);
+    if (providerId && memoryId) {
+      memory = { providerId, memoryId };
+    }
+  }
+
+  if (
+    agentConfigId === undefined &&
+    agentRoleId === undefined &&
+    agentRoleRevision === undefined &&
+    modeId === undefined &&
+    modelId === undefined &&
+    configOptionValues === undefined &&
+    mcpServerIds === undefined &&
+    memory === undefined
+  ) {
+    return undefined;
+  }
+
+  return {
+    ...(agentConfigId !== undefined ? { agentConfigId } : {}),
+    ...(agentRoleId !== undefined ? { agentRoleId } : {}),
+    ...(agentRoleRevision !== undefined ? { agentRoleRevision } : {}),
+    ...(modeId !== undefined ? { modeId } : {}),
+    ...(modelId !== undefined ? { modelId } : {}),
+    ...(configOptionValues !== undefined ? { configOptionValues } : {}),
+    ...(mcpServerIds !== undefined ? { mcpServerIds } : {}),
+    ...(memory !== undefined ? { memory } : {}),
+  };
+}
 
 type InputPorts = Parameters<typeof createAcceptedSessionInputs>[0];
 
@@ -270,6 +364,9 @@ export function createWorkspaceAcceptedInputs(args: {
           await prepareUserTurnWrite(runtime, send, signal);
         }
         throwIfSendAborted(signal);
+        const runConfig = extractCanonicalTurnRunConfig(
+          send.entry.inputConfig ?? send.queue?.acpSessionConfig
+        );
         try {
           return await canonicalInput.submit(
             {
@@ -279,6 +376,7 @@ export function createWorkspaceAcceptedInputs(args: {
               mode,
               ...(expectedTurnId !== undefined ? { expectedTurnId } : {}),
               ...(descriptors.length > 0 ? { attachments: descriptors } : {}),
+              ...(runConfig !== undefined ? { runConfig } : {}),
             },
             signal
           );
@@ -290,8 +388,23 @@ export function createWorkspaceAcceptedInputs(args: {
         canonicalInput.lookupReceipt(sessionId, inputId, signal),
       abandonInput: async (sessionId, inputId) => {
         pendingAttachmentSources.delete(inputId);
+        if (canonicalInput.abandonInput) {
+          await canonicalInput.abandonInput({
+            sessionId,
+            inputId,
+            acknowledgeRemoteMayRun: true,
+          });
+        }
         await canonicalInput.cancelAttachmentStaging(sessionId, inputId).catch(() => false);
       },
+      ...(canonicalInput.retryInput
+        ? {
+            retryInput: async (sessionId: SessionId, inputId: string, signal: AbortSignal) => {
+              const res = await canonicalInput.retryInput!({ sessionId, inputId }, signal);
+              return res.receipt;
+            },
+          }
+        : {}),
       isVisible: isCanonicalVisible,
       confirmed: (send) => {
         if (send.delivery.kind !== 'guide') args.onDelivered?.(send.sessionId, send.id);
@@ -354,6 +467,21 @@ export function createWorkspaceAcceptedInputs(args: {
           pendingAttachmentSources.delete(send.id);
           throw error;
         }
+      },
+      retry(id: string) {
+        const snapshot = inputOwner.getSnapshot().find((item) => item.id === id);
+        if (snapshot?.inputState === 'unknown' && canonicalInput.retryInput) {
+          void canonicalInput
+            .retryInput({ sessionId: snapshot.sessionId, inputId: id })
+            .catch(() => undefined)
+            .finally(() => {
+              if (!legacyDrainController.signal.aborted) {
+                inputOwner.retry(id);
+              }
+            });
+          return;
+        }
+        inputOwner.retry(id);
       },
       cancel: async (id: string) => {
         pendingAttachmentSources.delete(id);

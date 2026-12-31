@@ -849,86 +849,179 @@ export function createCanonicalWorkspaceClientRegistry(options: {
     }
   })
 
-  const createInputTransport = (workspaceId: string): CanonicalWorkspaceInputTransport => ({
-    async submit(params, signal) {
+  const createInputTransport = (workspaceId: string): CanonicalWorkspaceInputTransport => {
+    const requireTarget = async (sessionId: string) => {
       const wsClient = await getClient(workspaceId)
       const machineId = wsClient.getAttachInfo()?.machineId
       if (!machineId) {
         throw new CanonicalClientError('closed', 'Canonical workspace client is not attached')
       }
-      let modePart: CanonicalSendMode
-      if (params.mode === 'steer' || params.mode === 'interruptAndSend') {
-        if (!params.expectedTurnId) {
-          throw new CanonicalClientError(
-            'invalidRequest',
-            `expectedTurnId is required for ${params.mode}`
-          )
+      return {
+        wsClient,
+        target: {
+          workspaceId,
+          sessionId,
+          machineId
         }
-        modePart = { mode: params.mode, expectedTurnId: params.expectedTurnId }
-      } else {
-        modePart = { mode: params.mode }
       }
-      return await wsClient.submit(
-        {
-          target: {
-            workspaceId,
-            sessionId: params.sessionId,
-            machineId
-          },
-          inputId: params.inputId,
-          text: params.text,
-          ...(params.attachments?.length ? { attachments: params.attachments } : {}),
-          ...(params.quotes?.length ? { quotes: params.quotes } : {}),
-          ...modePart
-        },
-        signal ? { signal } : undefined
-      )
-    },
-    async lookupReceipt(sessionId, inputId, signal) {
-      const wsClient = await getClient(workspaceId)
-      const machineId = wsClient.getAttachInfo()?.machineId
-      if (!machineId) {
-        throw new CanonicalClientError('closed', 'Canonical workspace client is not attached')
-      }
-      return await wsClient.lookupReceipt(
-        {
-          target: {
-            workspaceId,
-            sessionId,
-            machineId
-          },
-          inputId
-        },
-        signal ? { signal } : undefined
-      )
-    },
-    async stopTurn(sessionId, expectedTurnId, signal) {
-      const wsClient = await getClient(workspaceId)
-      const machineId = wsClient.getAttachInfo()?.machineId
-      if (!machineId) {
-        throw new CanonicalClientError('closed', 'Canonical workspace client is not attached')
-      }
-      return await wsClient.stopTurn(
-        {
-          target: {
-            workspaceId,
-            sessionId,
-            machineId
-          },
-          expectedTurnId
-        },
-        signal ? { signal } : undefined
-      )
-    },
-    async stageAttachments(params, signal) {
-      const wsClient = await getClient(workspaceId)
-      await wsClient.stageAttachments(params, signal ? { signal } : undefined)
-    },
-    async cancelAttachmentStaging(sessionId, inputId) {
-      const wsClient = await getClient(workspaceId)
-      return await wsClient.cancelAttachmentStaging(sessionId, inputId)
     }
-  })
+
+    return {
+      async submit(params, signal) {
+        const { wsClient, target } = await requireTarget(params.sessionId)
+        let modePart: CanonicalSendMode
+        if (params.mode === 'steer' || params.mode === 'interruptAndSend') {
+          if (!params.expectedTurnId) {
+            throw new CanonicalClientError(
+              'invalidRequest',
+              `expectedTurnId is required for ${params.mode}`
+            )
+          }
+          modePart = { mode: params.mode, expectedTurnId: params.expectedTurnId }
+        } else {
+          modePart = { mode: params.mode }
+        }
+        return await wsClient.submit(
+          {
+            target,
+            inputId: params.inputId,
+            text: params.text,
+            ...(params.attachments?.length ? { attachments: params.attachments } : {}),
+            ...(params.quotes?.length ? { quotes: params.quotes } : {}),
+            ...(params.runConfig !== undefined ? { runConfig: params.runConfig } : {}),
+            ...(params.createSession !== undefined ? { createSession: params.createSession } : {}),
+            ...modePart
+          },
+          signal ? { signal } : undefined
+        )
+      },
+      async lookupReceipt(sessionId, inputId, signal) {
+        const { wsClient, target } = await requireTarget(sessionId)
+        return await wsClient.lookupReceipt({ target, inputId }, signal ? { signal } : undefined)
+      },
+      async stopTurn(sessionId, expectedTurnId, signal) {
+        const { wsClient, target } = await requireTarget(sessionId)
+        return await wsClient.stopTurn({ target, expectedTurnId }, signal ? { signal } : undefined)
+      },
+      async stageAttachments(params, signal) {
+        const wsClient = await getClient(workspaceId)
+        await wsClient.stageAttachments(params, signal ? { signal } : undefined)
+      },
+      async cancelAttachmentStaging(sessionId, inputId) {
+        const wsClient = await getClient(workspaceId)
+        return await wsClient.cancelAttachmentStaging(sessionId, inputId)
+      },
+      async retryInput(params, signal) {
+        const { wsClient, target } = await requireTarget(params.sessionId)
+        return await wsClient.retryInput(
+          {
+            target,
+            inputId: params.inputId,
+            ...(params.requestId !== undefined ? { requestId: params.requestId } : {})
+          },
+          signal ? { signal } : undefined
+        )
+      },
+      async abandonInput(params, signal) {
+        const { wsClient, target } = await requireTarget(params.sessionId)
+        return await wsClient.abandonInput(
+          {
+            target,
+            inputId: params.inputId,
+            acknowledgeRemoteMayRun: params.acknowledgeRemoteMayRun
+          },
+          signal ? { signal } : undefined
+        )
+      },
+      async moveQueuedItem(params, signal) {
+        const { wsClient, target } = await requireTarget(params.sessionId)
+        return await wsClient.moveQueuedItem(
+          {
+            target,
+            queueItemId: params.queueItemId,
+            inputId: params.inputId,
+            ...(params.beforeQueueItemId !== undefined
+              ? { beforeQueueItemId: params.beforeQueueItemId }
+              : {})
+          },
+          signal ? { signal } : undefined
+        )
+      },
+      async editQueuedItem(params, signal) {
+        const { wsClient, target } = await requireTarget(params.sessionId)
+        const { sessionId: _sessionId, ...rest } = params
+        return await wsClient.editQueuedItem({ target, ...rest }, signal ? { signal } : undefined)
+      },
+      async promoteQueuedItem(params, signal) {
+        const { wsClient, target } = await requireTarget(params.sessionId)
+        return await wsClient.promoteQueuedItem(
+          {
+            target,
+            queueItemId: params.queueItemId,
+            inputId: params.inputId,
+            ...(params.interruptExpectedTurnId !== undefined
+              ? { interruptExpectedTurnId: params.interruptExpectedTurnId }
+              : {})
+          },
+          signal ? { signal } : undefined
+        )
+      },
+      async withdrawQueuedItem(params, signal) {
+        const { wsClient, target } = await requireTarget(params.sessionId)
+        return await wsClient.withdrawQueuedItem(
+          {
+            target,
+            queueItemId: params.queueItemId,
+            inputId: params.inputId
+          },
+          signal ? { signal } : undefined
+        )
+      },
+      async respondInteraction(params, signal) {
+        const { wsClient, target } = await requireTarget(params.sessionId)
+        return await wsClient.respondInteraction(
+          {
+            target,
+            requestId: params.requestId,
+            bindingToken: params.bindingToken,
+            answer: params.answer,
+            ...(params.notes !== undefined ? { notes: params.notes } : {})
+          },
+          signal ? { signal } : undefined
+        )
+      },
+      async saveDraft(params, signal) {
+        const { wsClient, target } = await requireTarget(params.sessionId)
+        return await wsClient.saveDraft(
+          {
+            target,
+            draftId: params.draftId,
+            ...(params.expectedVersion !== undefined
+              ? { expectedVersion: params.expectedVersion }
+              : {}),
+            text: params.text,
+            ...(params.quotes !== undefined ? { quotes: params.quotes } : {}),
+            ...(params.attachments !== undefined ? { attachments: params.attachments } : {}),
+            ...(params.runConfig !== undefined ? { runConfig: params.runConfig } : {})
+          },
+          signal ? { signal } : undefined
+        )
+      },
+      async clearDraft(params, signal) {
+        const { wsClient, target } = await requireTarget(params.sessionId)
+        return await wsClient.clearDraft(
+          {
+            target,
+            draftId: params.draftId,
+            ...(params.expectedVersion !== undefined
+              ? { expectedVersion: params.expectedVersion }
+              : {})
+          },
+          signal ? { signal } : undefined
+        )
+      }
+    }
+  }
 
   const createNavigationTransport = (workspaceId: string): CanonicalNavigationTransport => ({
     async watchGroups(params, onEvent) {

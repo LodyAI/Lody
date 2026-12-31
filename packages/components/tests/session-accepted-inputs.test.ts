@@ -3132,4 +3132,176 @@ describe('Phase 3C legacy IndexedDB outbox drain & reconciliation', () => {
     expect(await checkEnd.list()).toEqual([]);
     await checkEnd.close();
   });
+
+  it('wires Phase 3C abandonInput (retaining legacy IDB on failure), retryInput without resubmitting, and allowlisted submit runConfig', async () => {
+    const factory = new IDBFactory();
+    const legacy = createSessionInputStorage('source-user', 'input-workspace', factory);
+    await legacy.save(send('p3c-unknown'));
+    await legacy.patch('p3c-unknown', { state: 'unknown', deliveryStarted: true });
+    await legacy.close();
+
+    const submitted: unknown[] = [];
+    const submit = vi.fn(async (params: { inputId: string }): Promise<AppServerInputReceipt> => {
+      submitted.push(params);
+      return 'accepted';
+    });
+    const lookupReceipt = vi.fn(async (): Promise<AppServerInputReceipt> => 'unknown');
+    const retryInput = vi.fn(async (params: { sessionId: string; inputId: string }) => ({
+      key: {
+        target: {
+          workspaceId: 'input-workspace',
+          sessionId: params.sessionId,
+          machineId: 'target-machine',
+        },
+        inputId: params.inputId,
+      },
+      receipt: 'unknown' as const,
+      retried: true,
+    }));
+    const abandonInput = vi.fn(
+      async (params: { sessionId: string; inputId: string; acknowledgeRemoteMayRun: boolean }) => {
+        if (params.inputId === 'p3c-unknown' && abandonInput.mock.calls.length === 1) {
+          throw new Error('abandon failed');
+        }
+        return {
+          key: {
+            target: {
+              workspaceId: 'input-workspace',
+              sessionId: params.sessionId,
+              machineId: 'target-machine',
+            },
+            inputId: params.inputId,
+          },
+          abandoned: true,
+          receipt: 'abandoned' as const,
+        };
+      }
+    );
+    const cancelAttachmentStaging = vi.fn(async () => true);
+
+    setCanonicalWorkspaceTransportProvider({
+      createHistoryTransport: () => null,
+      createInputTransport: () => ({
+        submit,
+        lookupReceipt,
+        stopTurn: vi.fn(async () => 'applied' as const),
+        stageAttachments: vi.fn(async () => {}),
+        cancelAttachmentStaging,
+        retryInput,
+        abandonInput,
+      }),
+    });
+
+    const resources = createSessionSendResources({
+      acquire: async () =>
+        ({
+          getState: () => ({ mq: [] }),
+          setState: () => {},
+          history: { indexOf: () => -1, turn: () => undefined },
+        }) as never,
+      releaseRef: () => {},
+    });
+    const owner = createWorkspaceAcceptedInputs({
+      runtime: {
+        workspaceId: 'input-workspace',
+        contentMode: 'plaintext',
+        repo: {
+          getDocMeta: async (roomId: string) =>
+            roomId === getSessionRoomId('input-session' as SessionId)
+              ? {
+                  meta: {
+                    id: 'input-session',
+                    machineId: 'target-machine',
+                    historyBackend: 'roost',
+                  },
+                }
+              : roomId ===
+                  getMachineRoomId(
+                    'target-machine' as NonNullable<PendingSessionSend['targetMachineId']>
+                  )
+                ? { meta: { id: 'target-machine' } }
+                : undefined,
+        },
+        sendResources: resources,
+      } as unknown as WorkspaceRuntime,
+      accountId: 'source-user',
+      workspaceId: 'input-workspace',
+      idbFactory: factory,
+      visible: async () => false,
+    });
+    cleanup.push(async () => {
+      await owner.dispose();
+      await resources.dispose();
+    });
+
+    await vi.waitFor(() => {
+      expect(owner.getSnapshot().find((r) => r.id === 'p3c-unknown')?.inputState).toBe('unknown');
+    });
+    expect(submit).toHaveBeenCalledTimes(0);
+
+    // Explicit retry on unknown calls retryInput + lookupReceipt, NEVER submit.
+    owner.retry('p3c-unknown');
+    await vi.waitFor(() => {
+      expect(retryInput).toHaveBeenCalledWith({
+        sessionId: 'input-session',
+        inputId: 'p3c-unknown',
+      });
+    });
+    expect(submit).toHaveBeenCalledTimes(0);
+
+    // Failing abandonInput retains both echo row and legacy IDB entry.
+    await expect(owner.cancel('p3c-unknown')).rejects.toThrow('abandon failed');
+    expect(abandonInput).toHaveBeenCalledWith({
+      sessionId: 'input-session',
+      inputId: 'p3c-unknown',
+      acknowledgeRemoteMayRun: true,
+    });
+    const midStorage = createSessionInputStorage('source-user', 'input-workspace', factory);
+    expect((await midStorage.list()).map((r) => r.id)).toEqual(['p3c-unknown']);
+    await midStorage.close();
+
+    // Succeeding abandonInput clears echo row, legacy IDB row, and staging.
+    await owner.cancel('p3c-unknown');
+    expect(cancelAttachmentStaging).toHaveBeenCalledWith('input-session', 'p3c-unknown');
+    const endStorage = createSessionInputStorage('source-user', 'input-workspace', factory);
+    expect(await endStorage.list()).toEqual([]);
+    await endStorage.close();
+
+    // New submit forwards strictly allowlisted runConfig fields only.
+    const raw = send('p3c-config');
+    owner.enqueue({
+      ...raw,
+      entry: {
+        ...raw.entry,
+        inputConfig: {
+          cliType: 'builtin',
+          agentType: 'codex',
+          agentConfigId: 'cfg-1',
+          agentRoleId: 'role-1',
+          agentRoleRevision: 2,
+          agentRoleSnapshot: { shouldBeStripped: true },
+          modeId: 'plan',
+          modelId: 'm-fast',
+          configOptionValues: { effort: 'high', stream: true, ignored: 42 },
+          mcpServerIds: ['mcp-a', 'mcp-a', 'mcp-b'],
+          memory: { providerId: 'mem-p', memoryId: 'mem-1' },
+          cwd: '/secret',
+          command: 'rm -rf /',
+        } as never,
+      },
+    });
+    await vi.waitFor(() => {
+      expect(submitted).toHaveLength(1);
+    });
+    expect((submitted[0] as { runConfig?: unknown }).runConfig).toEqual({
+      agentConfigId: 'cfg-1',
+      agentRoleId: 'role-1',
+      agentRoleRevision: 2,
+      modeId: 'plan',
+      modelId: 'm-fast',
+      configOptionValues: { effort: 'high', stream: true },
+      mcpServerIds: ['mcp-a', 'mcp-b'],
+      memory: { providerId: 'mem-p', memoryId: 'mem-1' },
+    });
+  });
 });

@@ -8,6 +8,7 @@ import type { MessageQueueItem, SessionId, WorkspaceId } from '@lody/shared';
 import { MessageQueueDisplay } from '../src/components/sessions/message-queue';
 import { currentWorkspaceIdAtom } from '../src/atoms';
 import { authTokenAtom, runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
+import { setCanonicalWorkspaceTransportProvider } from '../src/providers/canonical-app-server-registry';
 import type { PendingSessionSend } from '../src/lib/session-pending-sends';
 import { initI18n } from '../src/i18n';
 import { ForceMobileLayoutProvider } from '../src/hooks/use-mobile';
@@ -1406,6 +1407,167 @@ describe('composer edit of a queued message', () => {
     } finally {
       await act(async () => root.unmount());
       container.remove();
+    }
+  });
+
+  it('acquires, renews, passes canonicalLease on save, and cancels via canonical queue/edit', async () => {
+    await initI18n('en');
+    const hexVersion1 = 'a'.repeat(64);
+    const hexVersion2 = 'b'.repeat(64);
+    const editCalls: Array<Record<string, unknown>> = [];
+    const editQueuedItem = vi.fn(async (params: Record<string, unknown>) => {
+      editCalls.push(params);
+      if (params.action === 'start') {
+        return {
+          queueItemId: String(params.queueItemId),
+          inputId: String(params.inputId),
+          editing: true,
+          paused: false,
+          editToken: 'tok-lease-1',
+          version: hexVersion1,
+          editingStartedAt: Date.now(),
+        };
+      }
+      if (params.action === 'renew') {
+        return {
+          queueItemId: String(params.queueItemId),
+          inputId: String(params.inputId),
+          editing: true,
+          paused: false,
+          editToken: 'tok-lease-1',
+          version: hexVersion2,
+          editingStartedAt: Date.now(),
+        };
+      }
+      return {
+        queueItemId: String(params.queueItemId),
+        inputId: String(params.inputId),
+        editing: false,
+        paused: false,
+      };
+    });
+
+    setCanonicalWorkspaceTransportProvider({
+      createHistoryTransport: () => null,
+      createInputTransport: () => ({
+        submit: vi.fn(async () => 'accepted' as const),
+        lookupReceipt: vi.fn(async () => 'unknown' as const),
+        stopTurn: vi.fn(async () => 'applied' as const),
+        stageAttachments: vi.fn(async () => {}),
+        cancelAttachmentStaging: vi.fn(async () => false),
+        editQueuedItem: editQueuedItem as never,
+      }),
+    });
+
+    const store = createStore();
+    store.set(currentWorkspaceIdAtom, 'ws-canon' as WorkspaceId);
+    const saves: Array<{ cid: string; options?: unknown }> = [];
+    const legacyUpdates: string[] = [];
+    let shouldFailSave = true;
+    let current!: ReturnType<typeof useQueuedMessageComposerEdit>;
+
+    const item = { ...makeItem(), userTurnId: 'in-queue-1' } as MessageQueueItem;
+    const composer = { beginQueueEdit: () => {}, finishQueueEdit: () => {} };
+
+    function Probe() {
+      current = useQueuedMessageComposerEdit({
+        sessionId: 'session-canon' as SessionId,
+        items: [item],
+        ready: true,
+        visible: true,
+        composerRef: { current: composer },
+        updateMessageQueueItem: async (cid) => {
+          legacyUpdates.push(cid);
+        },
+        saveMessageQueueEdit: async (cid, _patch, options) => {
+          saves.push({ cid, options });
+          if (shouldFailSave) throw new Error('conflict');
+        },
+        editor: { userId: 'editor', userName: 'Editor' },
+        finishDraftWithoutComposer: () => {},
+      });
+      return null;
+    }
+
+    vi.useFakeTimers({
+      now: Date.parse('2026-12-31T10:00:00Z'),
+      toFake: ['setInterval', 'clearInterval', 'Date'],
+    });
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => {
+        root.render(createElement(Provider, { store }, createElement(Probe)));
+      });
+      await act(async () => {
+        await current.start(item);
+      });
+      expect(editCalls[0]).toMatchObject({
+        sessionId: 'session-canon',
+        queueItemId: item.$cid,
+        inputId: 'in-queue-1',
+        action: 'start',
+      });
+      expect(legacyUpdates).toEqual([]);
+
+      // Renew updates the active version in the lease.
+      await act(async () => {
+        vi.advanceTimersByTime(QUEUED_EDIT_RENEW_INTERVAL_MS);
+      });
+      expect(editCalls[1]).toMatchObject({
+        action: 'renew',
+        editToken: 'tok-lease-1',
+      });
+
+      // Failed save keeps the lease intact so the user can retry.
+      let ok = true;
+      await act(async () => {
+        ok = await current.save({
+          composerBlocks: [{ type: 'text', text: 'Updated prompt' }],
+          attachments: [],
+          runConfig: queuedRunConfigOf(item),
+          buildConfig: () => item.acpSessionConfig!,
+        });
+      });
+      expect(ok).toBe(false);
+      expect(saves[0]?.options).toMatchObject({
+        canonicalLease: { editToken: 'tok-lease-1', version: hexVersion2 },
+      });
+
+      // Retried save succeeds and clears the lease without sending cancel.
+      shouldFailSave = false;
+      await act(async () => {
+        ok = await current.save({
+          composerBlocks: [{ type: 'text', text: 'Updated prompt' }],
+          attachments: [],
+          runConfig: queuedRunConfigOf(item),
+          buildConfig: () => item.acpSessionConfig!,
+        });
+      });
+      expect(ok).toBe(true);
+      expect(editCalls.some((c) => c.action === 'cancel')).toBe(false);
+
+      // Starting again and canceling sends canonical action: 'cancel'.
+      await act(async () => {
+        await current.start(item);
+      });
+      await act(async () => {
+        current.cancel();
+      });
+      expect(editCalls.at(-1)).toMatchObject({
+        sessionId: 'session-canon',
+        queueItemId: item.$cid,
+        inputId: 'in-queue-1',
+        action: 'cancel',
+        editToken: 'tok-lease-1',
+      });
+      expect(legacyUpdates).toEqual([]);
+    } finally {
+      setCanonicalWorkspaceTransportProvider(null);
+      await act(async () => root.unmount());
+      container.remove();
+      vi.useRealTimers();
     }
   });
 });

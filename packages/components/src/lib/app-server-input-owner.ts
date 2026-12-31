@@ -413,6 +413,12 @@ export type AppServerInputPortsOptions = {
   ) => Promise<AppServerInputReceipt>;
   /** Durably stops server-side redelivery (`input/abandon`). */
   abandonInput: (sessionId: SessionId, inputId: string) => Promise<void>;
+  /** Resumes only missing safe retry steps on the server without re-submitting (`input/retry`). */
+  retryInput?: (
+    sessionId: SessionId,
+    inputId: string,
+    signal: AbortSignal
+  ) => Promise<AppServerInputReceipt>;
   /** True once the input is visible in the authoritative conversation view. */
   isVisible: (
     sessionId: SessionId,
@@ -433,6 +439,11 @@ export type AppServerInputPortsOptions = {
 
 export type AppServerInputPorts = InputPorts & {
   storage: MemoryInputEchoStore;
+  retryInput?: (
+    sessionId: SessionId,
+    inputId: string,
+    signal: AbortSignal
+  ) => Promise<AppServerInputReceipt>;
 };
 
 /**
@@ -462,6 +473,7 @@ export function createAppServerInputPorts(
   return {
     resources: options.resources,
     storage,
+    ...(options.retryInput ? { retryInput: options.retryInput } : {}),
     paused: options.paused,
     lock: async <T>(
       _sessionId: SessionId,

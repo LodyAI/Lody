@@ -2,6 +2,13 @@ import { buildDraftUserHistoryEntry } from '@/lib/session-attachment-draft';
 import type { SessionAttachmentDraft } from '@/lib/session-attachment-draft';
 import { acceptSessionUserTurn } from '../lib/session-send-admission';
 import { replaceQueueItem } from '../lib/session-send-delivery';
+import { extractCanonicalTurnRunConfig } from '../lib/workspace-accepted-inputs';
+import {
+  getCanonicalWorkspaceTransportProvider,
+  type CanonicalWorkspaceAttachmentUpload,
+  type CanonicalWorkspaceQuote,
+} from '../providers/canonical-app-server-registry';
+import i18next from 'i18next';
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { arrayMove } from '@dnd-kit/sortable';
 import {
@@ -95,7 +102,15 @@ export type UseSessionDocResult = {
   saveMessageQueueEdit: (
     cid: string,
     patch: QueuedMessageEditPatch,
-    options?: { attachments?: SessionAttachmentDraft[]; onAccepted?: () => void }
+    options?: {
+      attachments?: SessionAttachmentDraft[];
+      onAccepted?: () => void;
+      canonicalLease?: {
+        editToken: string;
+        version: string;
+        operationId?: string;
+      };
+    }
   ) => Promise<void>;
   removeMessageQueueItem: (cid: string, reason?: 'after-send') => Promise<void>;
   updateMessageQueueItem: (
@@ -447,6 +462,103 @@ export function useSessionDoc(
       const userTurnId = current.userTurnId;
       const attachments = saveOptions?.attachments;
       const inputConfig = normalizeSessionTurnInputConfig(patch.acpSessionConfig);
+      const canonicalInput =
+        getCanonicalWorkspaceTransportProvider()?.createInputTransport?.(runtime.workspaceId) ??
+        null;
+      const canonicalLease = saveOptions?.canonicalLease;
+
+      if (canonicalLease && canonicalInput?.editQueuedItem) {
+        const baseBlocks = normalizeSessionInputBlocks(
+          inputConfig?.inputBlocks,
+          patch.acpSessionConfig?.prompt ?? (attachments?.length ? '' : patch.task)
+        );
+        const readyAttachmentBlocks = (attachments ?? []).flatMap((item) =>
+          item.ready ? [item.ready] : []
+        );
+        const inputBlocks = [...baseBlocks, ...readyAttachmentBlocks];
+        const text =
+          typeof patch.acpSessionConfig?.prompt === 'string' &&
+          patch.acpSessionConfig.prompt.length > 0
+            ? patch.acpSessionConfig.prompt
+            : inputBlocks
+                .flatMap((block) => (block.type === 'text' ? [block.text] : []))
+                .join('\n\n');
+        const encoder = new TextEncoder();
+        const quotes: CanonicalWorkspaceQuote[] = [];
+        const seenQuoteIds = new Set<string>();
+        let quoteBytesLeft = 8_192;
+        for (const block of inputBlocks) {
+          if (block.type !== 'text' || !Array.isArray(block.spans)) continue;
+          for (const span of block.spans) {
+            if (quotes.length >= 8) break;
+            if (span.kind !== 'message_quote' || !span.target) continue;
+            const quoteId = span.target.trim();
+            if (
+              !quoteId ||
+              quoteId !== span.target ||
+              encoder.encode(quoteId).byteLength > 256 ||
+              seenQuoteIds.has(quoteId)
+            ) {
+              continue;
+            }
+            const quoteText = block.text.slice(span.start, span.end);
+            const byteLen = encoder.encode(quoteText).byteLength;
+            if (!quoteText.trim() || byteLen > quoteBytesLeft) continue;
+            seenQuoteIds.add(quoteId);
+            quoteBytesLeft -= byteLen;
+            quotes.push({ id: quoteId, text: quoteText });
+          }
+        }
+        const unprepared = (attachments ?? []).filter((item) => !item.ready);
+        if (unprepared.length > 0) {
+          const uploads: CanonicalWorkspaceAttachmentUpload[] = [];
+          for (const attachment of unprepared) {
+            if (!attachment.source) {
+              throw new Error(
+                i18next.t('sessions.sendError', { defaultValue: 'Failed to stage attachment' }) ||
+                  'Failed to stage attachment'
+              );
+            }
+            const bytes = new Uint8Array(await attachment.source.arrayBuffer());
+            const baseName = attachment.name.split(/[/\\]/).pop()?.trim() ?? '';
+            uploads.push({
+              kind: attachment.kind,
+              fileName: baseName.length > 0 ? baseName : 'attachment',
+              mimeType: attachment.mimeType?.trim() || 'application/octet-stream',
+              sizeBytes: bytes.byteLength,
+              bytes,
+            });
+          }
+          await canonicalInput.stageAttachments({
+            sessionId,
+            inputId: userTurnId,
+            text,
+            mode: 'queue',
+            ...(quotes.length > 0 ? { quotes } : {}),
+            attachments: uploads,
+          });
+        }
+        if (inputBlocks.length === 0 && unprepared.length === 0 && text.trim().length === 0) {
+          throw new Error('Queued message has no effective input');
+        }
+        const runConfig = extractCanonicalTurnRunConfig(inputConfig);
+        await canonicalInput.editQueuedItem({
+          sessionId,
+          queueItemId: cid,
+          inputId: userTurnId,
+          action: 'save',
+          editToken: canonicalLease.editToken,
+          expectedVersion: canonicalLease.version,
+          operationId: canonicalLease.operationId ?? `queue-edit:${uuidv4()}`,
+          text,
+          ...(quotes.length > 0 ? { quotes } : {}),
+          inputBlocks: inputBlocks as unknown as Record<string, unknown>[],
+          ...(runConfig !== undefined ? { runConfig } : {}),
+        });
+        saveOptions?.onAccepted?.();
+        return;
+      }
+
       const pendingTurn = buildDraftUserHistoryEntry(
         {
           userId: patch.userId,
@@ -481,9 +593,40 @@ export function useSessionDoc(
       if (!runtime) {
         throw new Error('Runtime not ready');
       }
+      if (reason !== 'after-send') {
+        const canonicalInput =
+          getCanonicalWorkspaceTransportProvider()?.createInputTransport?.(runtime.workspaceId) ??
+          null;
+        if (canonicalInput?.withdrawQueuedItem) {
+          const mq = await withStore((store) => (store.getState().mq ?? []) as MessageQueueItem[]);
+          const current = mq.find((item) => item.$cid === cid);
+          if (current?.userTurnId) {
+            const result = await canonicalInput.withdrawQueuedItem({
+              sessionId,
+              queueItemId: cid,
+              inputId: current.userTurnId,
+            });
+            if (result.outcome === 'withdrawn' || result.outcome === 'missing') {
+              return;
+            }
+            if (result.outcome === 'started') {
+              throw new Error(
+                i18next.t('sessions.queueWithdrawStarted', {
+                  defaultValue: 'Queued message has already started',
+                }) || 'Queued message has already started'
+              );
+            }
+            throw new Error(
+              i18next.t('sessions.queueWithdrawUnconfirmed', {
+                defaultValue: 'Could not confirm queued message removal',
+              }) || 'Could not confirm queued message removal'
+            );
+          }
+        }
+      }
       await runtime.writer.removeSessionMessage(sessionId, cid, reason);
     },
-    [runtime, sessionId]
+    [runtime, sessionId, withStore]
   );
 
   const updateMessageQueueItem = useCallback(
@@ -527,7 +670,26 @@ export function useSessionDoc(
       }
       // Full-order is idempotent and robust across the intent wire; compute the
       // resulting `$cid` order renderer-side.
-      const orderedItemIds = arrayMove(mq, fromIndex, toIndex).map((item) => item.$cid);
+      const nextOrder = arrayMove(mq, fromIndex, toIndex);
+      const canonicalInput =
+        getCanonicalWorkspaceTransportProvider()?.createInputTransport?.(runtime.workspaceId) ??
+        null;
+      const activeItem = mq[fromIndex] as MessageQueueItem;
+      if (canonicalInput?.moveQueuedItem && activeItem.userTurnId) {
+        const nextIndex = nextOrder.findIndex((item) => item.$cid === activeCid);
+        const beforeQueueItemId =
+          nextIndex >= 0 && nextIndex + 1 < nextOrder.length
+            ? nextOrder[nextIndex + 1]!.$cid
+            : null;
+        await canonicalInput.moveQueuedItem({
+          sessionId,
+          queueItemId: activeCid,
+          inputId: activeItem.userTurnId,
+          ...(beforeQueueItemId !== null ? { beforeQueueItemId } : {}),
+        });
+        return;
+      }
+      const orderedItemIds = nextOrder.map((item) => item.$cid);
       await runtime.writer.reorderSessionMessages(sessionId, orderedItemIds);
     },
     [withStore, runtime, sessionId]

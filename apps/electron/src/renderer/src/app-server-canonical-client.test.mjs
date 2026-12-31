@@ -8,7 +8,16 @@ import {
   METHOD_CALL_CANCEL,
   METHOD_CLIENT_EXECUTE,
   METHOD_DESKTOP_WORKSPACE_EVENT,
+  METHOD_DRAFT_CLEAR,
+  METHOD_DRAFT_SAVE,
+  METHOD_INPUT_ABANDON,
+  METHOD_INPUT_RETRY,
   METHOD_INPUT_SUBMIT,
+  METHOD_INTERACTION_RESPOND,
+  METHOD_QUEUE_EDIT,
+  METHOD_QUEUE_MOVE,
+  METHOD_QUEUE_PROMOTE,
+  METHOD_QUEUE_WITHDRAW,
   METHOD_SCOPE_INVALIDATED,
   METHOD_TURN_STOP,
   METHOD_VIEW_ACK,
@@ -1811,6 +1820,420 @@ void test('createNavigationTransport encodes Query::Navigation wire envelopes, u
   assert.ok(groupsWatchId > 0)
 
   await groupsHandle.close()
+  srv.assertNoLegacyWireTraffic()
+  srv.close()
+})
+
+test('Phase 3C canonical commands wire exact shapes, control lane on abandon, error mapping, and scope/invalidated fail-closed', async () => {
+  const srv = setupBridge()
+  const wasm = createHarnessWasm()
+  const client = createCanonicalWorkspaceClient({
+    bridge: srv.bridge,
+    wasm,
+    workspaceId: 'lw_p3c'
+  })
+
+  const received = []
+  let holdMethod = null
+  let holdId = null
+  const hexVersion = 'a'.repeat(64)
+  const target = { workspaceId: 'lw_p3c', sessionId: 's-1', machineId: 'm-1' }
+
+  srv.setHandler((msg) => {
+    received.push(msg)
+    if (msg.method === METHOD_WORKSPACE_ATTACH) {
+      srv.reply(msg.id, {
+        scopeId: 21,
+        workspaceId: 'lw_p3c',
+        machineId: 'm-1',
+        userId: 'u-1',
+        capabilities: {
+          history: true,
+          inputSubmit: true,
+          inputReceipt: true,
+          turnStop: true
+        }
+      })
+      return
+    }
+    if (holdMethod && msg.method === holdMethod) {
+      holdId = msg.id
+      return
+    }
+    switch (msg.method) {
+      case METHOD_INPUT_SUBMIT:
+        srv.reply(msg.id, {
+          scopeId: 21,
+          key: { target: msg.params.target, inputId: msg.params.inputId },
+          result: 'accepted'
+        })
+        return
+      case METHOD_INPUT_RETRY:
+        if (msg.params.inputId === 'in-stale') {
+          srv.replyError(msg.id, -32004, 'stale')
+          return
+        }
+        srv.reply(msg.id, {
+          key: { target, inputId: msg.params.inputId },
+          receipt: 'accepted',
+          retried: true
+        })
+        return
+      case METHOD_INPUT_ABANDON:
+        srv.reply(msg.id, {
+          key: { target, inputId: msg.params.inputId },
+          abandoned: true,
+          receipt: 'abandoned'
+        })
+        return
+      case METHOD_QUEUE_MOVE:
+        srv.reply(msg.id, {
+          moved: true,
+          queueItemId: msg.params.queueItemId,
+          inputId: msg.params.inputId
+        })
+        return
+      case METHOD_QUEUE_EDIT:
+        srv.reply(msg.id, {
+          queueItemId: msg.params.queueItemId,
+          inputId: msg.params.inputId,
+          editing: msg.params.action === 'start' || msg.params.action === 'renew',
+          paused: false,
+          editToken: 'tok-1',
+          version: hexVersion,
+          editingStartedAt: 12345,
+          operationId: msg.params.operationId
+        })
+        return
+      case METHOD_QUEUE_PROMOTE:
+        srv.reply(msg.id, {
+          promoted: true,
+          queueItemId: msg.params.queueItemId,
+          inputId: msg.params.inputId,
+          ...(msg.params.interruptExpectedTurnId
+            ? { interruptedTurnId: msg.params.interruptExpectedTurnId }
+            : {}),
+          queuePaused: false
+        })
+        return
+      case METHOD_QUEUE_WITHDRAW:
+        srv.reply(msg.id, {
+          queueItemId: msg.params.queueItemId,
+          inputId: msg.params.inputId,
+          outcome: 'withdrawn'
+        })
+        return
+      case METHOD_INTERACTION_RESPOND:
+        if (msg.params.bindingToken === 'expired-token') {
+          srv.replyError(msg.id, -32002, 'forbidden')
+          return
+        }
+        srv.reply(msg.id, {
+          requestId: msg.params.requestId,
+          outcome: 'accepted'
+        })
+        return
+      case METHOD_DRAFT_SAVE:
+        srv.reply(msg.id, {
+          draftId: msg.params.draftId,
+          version: 3,
+          updatedAtMs: 999
+        })
+        return
+      case METHOD_DRAFT_CLEAR:
+        srv.reply(msg.id, {
+          draftId: msg.params.draftId,
+          cleared: true
+        })
+        return
+    }
+  })
+
+  await client.attach()
+  const input = client.createInputTransport('s-1')
+
+  // submit forwards optional runConfig & createSession
+  const submitReceipt = await input.submit({
+    target,
+    inputId: 'in-create',
+    text: 'first turn',
+    mode: 'send',
+    runConfig: {
+      modelId: 'm-fast',
+      modeId: 'plan',
+      configOptionValues: { effort: 'high', stream: true }
+    },
+    createSession: {
+      source: { kind: 'project', projectId: 'proj-1' },
+      title: 'New chat',
+      baseBranch: 'main'
+    }
+  })
+  assert.equal(submitReceipt, 'accepted')
+  const submitMsg = received.find((m) => m.method === METHOD_INPUT_SUBMIT)
+  assert.deepEqual(submitMsg.params.runConfig, {
+    modelId: 'm-fast',
+    modeId: 'plan',
+    configOptionValues: { effort: 'high', stream: true }
+  })
+  assert.deepEqual(submitMsg.params.createSession, {
+    source: { kind: 'project', projectId: 'proj-1' },
+    title: 'New chat',
+    baseBranch: 'main'
+  })
+
+  // 1. input/retry
+  const retried = await input.retryInput({
+    sessionId: 's-1',
+    inputId: 'in-1',
+    requestId: 'req-r1'
+  })
+  assert.deepEqual(retried, {
+    key: { target, inputId: 'in-1' },
+    receipt: 'accepted',
+    retried: true
+  })
+  const retryMsg = received.find((m) => m.method === METHOD_INPUT_RETRY)
+  assert.deepEqual(retryMsg.params, { target, inputId: 'in-1', requestId: 'req-r1' })
+
+  // JSON-RPC -32004 CONFLICT maps to 'stale'
+  await assert.rejects(
+    () => input.retryInput({ sessionId: 's-1', inputId: 'in-stale' }),
+    (err) => err instanceof CanonicalClientError && err.code === 'stale'
+  )
+
+  // 2. input/abandon requires acknowledgeRemoteMayRun: true and uses control: true
+  await assert.rejects(
+    () =>
+      input.abandonInput({
+        sessionId: 's-1',
+        inputId: 'in-2',
+        acknowledgeRemoteMayRun: false
+      }),
+    (err) => err instanceof CanonicalClientError && err.code === 'invalidRequest'
+  )
+  const abandoned = await input.abandonInput({
+    sessionId: 's-1',
+    inputId: 'in-2',
+    acknowledgeRemoteMayRun: true
+  })
+  assert.deepEqual(abandoned, {
+    key: { target, inputId: 'in-2' },
+    abandoned: true,
+    receipt: 'abandoned'
+  })
+  const abandonMsg = received.find((m) => m.method === METHOD_INPUT_ABANDON)
+  assert.equal(abandonMsg.control, true)
+  assert.deepEqual(abandonMsg.params, {
+    target,
+    inputId: 'in-2',
+    acknowledgeRemoteMayRun: true
+  })
+
+  // 3. queue/move (rejects self-move, sends beforeQueueItemId when provided)
+  await assert.rejects(
+    () =>
+      input.moveQueuedItem({
+        sessionId: 's-1',
+        queueItemId: 'cid-1',
+        inputId: 'in-q1',
+        beforeQueueItemId: 'cid-1'
+      }),
+    (err) => err instanceof CanonicalClientError && err.code === 'invalidRequest'
+  )
+  const moved = await input.moveQueuedItem({
+    sessionId: 's-1',
+    queueItemId: 'cid-2',
+    inputId: 'in-q2',
+    beforeQueueItemId: 'cid-1'
+  })
+  assert.deepEqual(moved, { moved: true, queueItemId: 'cid-2', inputId: 'in-q2' })
+  assert.deepEqual(received.find((m) => m.method === METHOD_QUEUE_MOVE).params, {
+    target,
+    queueItemId: 'cid-2',
+    inputId: 'in-q2',
+    beforeQueueItemId: 'cid-1'
+  })
+
+  // 4. queue/edit start -> renew -> save -> cancel (flattened action tag)
+  const editStart = await input.editQueuedItem({
+    sessionId: 's-1',
+    queueItemId: 'cid-1',
+    inputId: 'in-q1',
+    action: 'start'
+  })
+  assert.equal(editStart.editing, true)
+  assert.equal(editStart.editToken, 'tok-1')
+  assert.equal(editStart.version, hexVersion)
+
+  await input.editQueuedItem({
+    sessionId: 's-1',
+    queueItemId: 'cid-1',
+    inputId: 'in-q1',
+    action: 'renew',
+    editToken: 'tok-1'
+  })
+
+  const editSave = await input.editQueuedItem({
+    sessionId: 's-1',
+    queueItemId: 'cid-1',
+    inputId: 'in-q1',
+    action: 'save',
+    editToken: 'tok-1',
+    expectedVersion: hexVersion,
+    operationId: 'op-save-1',
+    text: 'edited prompt',
+    quotes: [{ id: 'msg-1', text: 'quoted' }],
+    inputBlocks: [{ type: 'text', text: 'edited prompt' }],
+    runConfig: { modelId: 'm-2', agentRoleId: 'role-1', agentRoleRevision: 4 }
+  })
+  assert.equal(editSave.editing, false)
+  assert.equal(editSave.operationId, 'op-save-1')
+
+  await input.editQueuedItem({
+    sessionId: 's-1',
+    queueItemId: 'cid-1',
+    inputId: 'in-q1',
+    action: 'cancel',
+    editToken: 'tok-1'
+  })
+  const editMsgs = received.filter((m) => m.method === METHOD_QUEUE_EDIT)
+  assert.deepEqual(
+    editMsgs.map((m) => m.params.action),
+    ['start', 'renew', 'save', 'cancel']
+  )
+  assert.deepEqual(editMsgs[2].params, {
+    target,
+    queueItemId: 'cid-1',
+    inputId: 'in-q1',
+    action: 'save',
+    editToken: 'tok-1',
+    expectedVersion: hexVersion,
+    operationId: 'op-save-1',
+    text: 'edited prompt',
+    quotes: [{ id: 'msg-1', text: 'quoted' }],
+    inputBlocks: [{ type: 'text', text: 'edited prompt' }],
+    runConfig: { modelId: 'm-2', agentRoleId: 'role-1', agentRoleRevision: 4 }
+  })
+
+  // 5. queue/promote (with interruptExpectedTurnId)
+  const promoted = await input.promoteQueuedItem({
+    sessionId: 's-1',
+    queueItemId: 'cid-1',
+    inputId: 'in-q1',
+    interruptExpectedTurnId: 'turn-live'
+  })
+  assert.deepEqual(promoted, {
+    promoted: true,
+    queueItemId: 'cid-1',
+    inputId: 'in-q1',
+    interruptedTurnId: 'turn-live',
+    queuePaused: false
+  })
+  assert.deepEqual(received.find((m) => m.method === METHOD_QUEUE_PROMOTE).params, {
+    target,
+    queueItemId: 'cid-1',
+    inputId: 'in-q1',
+    interruptExpectedTurnId: 'turn-live'
+  })
+
+  // 6. queue/withdraw
+  const withdrawn = await input.withdrawQueuedItem({
+    sessionId: 's-1',
+    queueItemId: 'cid-1',
+    inputId: 'in-q1'
+  })
+  assert.deepEqual(withdrawn, {
+    queueItemId: 'cid-1',
+    inputId: 'in-q1',
+    outcome: 'withdrawn'
+  })
+
+  // 7. interaction/respond (requires bindingToken, maps -32002 to unauthorized)
+  await assert.rejects(
+    () =>
+      input.respondInteraction({
+        sessionId: 's-1',
+        requestId: 'ir-1',
+        bindingToken: '',
+        answer: { kind: 'select', optionIds: ['allow_once'] }
+      }),
+    (err) => err instanceof CanonicalClientError && err.code === 'invalidRequest'
+  )
+  await assert.rejects(
+    () =>
+      input.respondInteraction({
+        sessionId: 's-1',
+        requestId: 'ir-1',
+        bindingToken: 'expired-token',
+        answer: { kind: 'decline' }
+      }),
+    (err) => err instanceof CanonicalClientError && err.code === 'unauthorized'
+  )
+  const responded = await input.respondInteraction({
+    sessionId: 's-1',
+    requestId: 'ir-1',
+    bindingToken: 'opaque-token-1',
+    answer: { kind: 'select', optionIds: ['allow_once'] },
+    notes: 'approved'
+  })
+  assert.deepEqual(responded, { requestId: 'ir-1', outcome: 'accepted' })
+  assert.deepEqual(received.filter((m) => m.method === METHOD_INTERACTION_RESPOND)[1].params, {
+    target,
+    requestId: 'ir-1',
+    bindingToken: 'opaque-token-1',
+    answer: { kind: 'select', optionIds: ['allow_once'] },
+    notes: 'approved'
+  })
+
+  // 8. draft/save & 9. draft/clear
+  const savedDraft = await input.saveDraft({
+    sessionId: 's-1',
+    draftId: 'd-1',
+    expectedVersion: 2,
+    text: 'my draft',
+    quotes: [{ id: 'm-1', text: 'q' }],
+    runConfig: { modeId: 'code' }
+  })
+  assert.deepEqual(savedDraft, { draftId: 'd-1', version: 3, updatedAtMs: 999 })
+
+  const clearedDraft = await input.clearDraft({
+    sessionId: 's-1',
+    draftId: 'd-1',
+    expectedVersion: 3
+  })
+  assert.deepEqual(clearedDraft, { draftId: 'd-1', cleared: true })
+
+  // Cross-workspace target fails closed locally.
+  await assert.rejects(
+    () =>
+      client.withdrawQueuedItem({
+        target: { workspaceId: 'lw_other', sessionId: 's-1', machineId: 'm-1' },
+        queueItemId: 'cid-1',
+        inputId: 'in-q1'
+      }),
+    (err) => err instanceof CanonicalClientError && err.code === 'unauthorized'
+  )
+
+  // scope/invalidated immediately rejects in-flight command and poisons subsequent calls.
+  holdMethod = METHOD_DRAFT_SAVE
+  const inFlightSave = input.saveDraft({
+    sessionId: 's-1',
+    draftId: 'd-2',
+    text: 'will be invalidated'
+  })
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  assert.ok(holdId !== null)
+  srv.notify(METHOD_SCOPE_INVALIDATED, { scopeId: 21 }, true)
+  await assert.rejects(
+    () => inFlightSave,
+    (err) => err instanceof CanonicalClientError && err.code === 'unauthorized'
+  )
+  await assert.rejects(
+    () => input.clearDraft({ sessionId: 's-1', draftId: 'd-2' }),
+    (err) => err instanceof CanonicalClientError && err.code === 'unauthorized'
+  )
+
   srv.assertNoLegacyWireTraffic()
   srv.close()
 })

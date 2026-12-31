@@ -26,6 +26,7 @@ import {
 import type { PendingSessionSend } from '@/lib/session-pending-sends';
 import { toast } from '@/lib/toast';
 import type { UseSessionDocResult } from '@/hooks/use-session-doc';
+import { getCanonicalWorkspaceTransportProvider } from '../../../providers/canonical-app-server-registry';
 import { getComposerInlineAttachmentsPolicy } from '../../../plugins/composer-contributions';
 import {
   QUEUED_EDIT_RENEW_INTERVAL_MS,
@@ -104,8 +105,21 @@ export function useQueuedMessageComposerEdit({
   const position = edit ? items.findIndex((item) => item.$cid === edit.cid) + 1 : 0;
   // When this device last wrote the lock; the synced row can lag one render.
   const lockedAtRef = useRef(0);
+  const canonicalLeaseRef = useRef<{
+    cid: string;
+    inputId: string;
+    editToken: string;
+    version: string;
+  } | null>(null);
   const scopeRef = useRef(runConfigDraftScope);
   scopeRef.current = runConfigDraftScope;
+
+  const getCanonicalEditTransport = useCallback(() => {
+    const wsId = store.get(currentWorkspaceIdAtom);
+    if (!wsId) return null;
+    const transport = getCanonicalWorkspaceTransportProvider()?.createInputTransport?.(wsId);
+    return transport?.editQueuedItem ? transport : null;
+  }, [store]);
 
   /** Forget the edit's local state: its run-config draft and Role choice. */
   const retire = useCallback(
@@ -122,11 +136,57 @@ export function useQueuedMessageComposerEdit({
 
   const releaseLock = useCallback(
     async (cid: string) => {
+      const lease = canonicalLeaseRef.current;
+      const canonicalInput = getCanonicalEditTransport();
+      if (lease && lease.cid === cid && canonicalInput?.editQueuedItem) {
+        canonicalLeaseRef.current = null;
+        await canonicalInput.editQueuedItem({
+          sessionId,
+          queueItemId: lease.cid,
+          inputId: lease.inputId,
+          action: 'cancel',
+          editToken: lease.editToken,
+        });
+        return;
+      }
       await updateMessageQueueItem(cid, (current) =>
         current.isEditing ? { ...current, isEditing: false, editingStartedAt: undefined } : current
       );
     },
-    [updateMessageQueueItem]
+    [getCanonicalEditTransport, sessionId, updateMessageQueueItem]
+  );
+
+  const acquireLock = useCallback(
+    async (item: MessageQueueItem) => {
+      const canonicalInput = getCanonicalEditTransport();
+      if (canonicalInput?.editQueuedItem && item.userTurnId) {
+        const res = await canonicalInput.editQueuedItem({
+          sessionId,
+          queueItemId: item.$cid,
+          inputId: item.userTurnId,
+          action: 'start',
+        });
+        if (!res.editToken || !res.version) {
+          throw new Error('Queued edit lease response missing editToken or version');
+        }
+        canonicalLeaseRef.current = {
+          cid: item.$cid,
+          inputId: item.userTurnId,
+          editToken: res.editToken,
+          version: res.version,
+        };
+        lockedAtRef.current = res.editingStartedAt ?? getServerNow();
+        return;
+      }
+      const startedAt = getServerNow();
+      await updateMessageQueueItem(item.$cid, (current) => ({
+        ...current,
+        isEditing: true,
+        editingStartedAt: startedAt,
+      }));
+      lockedAtRef.current = startedAt;
+    },
+    [getCanonicalEditTransport, sessionId, updateMessageQueueItem]
   );
 
   const start = useCallback(
@@ -134,13 +194,7 @@ export function useQueuedMessageComposerEdit({
       if (edit) return;
       try {
         // Only the lock is written now; content and configuration wait for save.
-        const startedAt = getServerNow();
-        await updateMessageQueueItem(item.$cid, (current) => ({
-          ...current,
-          isEditing: true,
-          editingStartedAt: startedAt,
-        }));
-        lockedAtRef.current = startedAt;
+        await acquireLock(item);
       } catch (error) {
         console.error('Failed to start editing queued message', error);
         toast.error(t('sessions.queueEditError', 'Failed to edit message'));
@@ -155,7 +209,7 @@ export function useQueuedMessageComposerEdit({
       composerRef.current?.beginQueueEdit(next.text, next.attachmentMentions);
       onEvent?.('session/queue_item_edit_started', { queue_item_id: item.$cid });
     },
-    [composerRef, edit, onEvent, setEdit, store, t, updateMessageQueueItem]
+    [acquireLock, composerRef, edit, onEvent, setEdit, store, t]
   );
 
   /** The composer already restored its own draft. */
@@ -177,6 +231,9 @@ export function useQueuedMessageComposerEdit({
       try {
         if (!(await removeRow(edit.cid))) return;
         if (store.get(queuedMessageEditAtomFamily(sessionId)) !== edit) return;
+        if (canonicalLeaseRef.current?.cid === edit.cid) {
+          canonicalLeaseRef.current = null;
+        }
         retire(edit);
         const composer = composerRef.current;
         if (composer) composer.finishQueueEdit('restore');
@@ -219,10 +276,16 @@ export function useQueuedMessageComposerEdit({
         void releaseLock(edit.cid).catch(() => undefined);
         return true;
       }
+      const lease = canonicalLeaseRef.current;
+      const canonicalLease =
+        lease && lease.cid === edit.cid
+          ? { editToken: lease.editToken, version: lease.version }
+          : undefined;
       try {
         await saveMessageQueueEdit(edit.cid, result.patch, {
           attachments: [...args.attachments],
           onAccepted: args.onAccepted,
+          ...(canonicalLease ? { canonicalLease } : {}),
         });
       } catch (error) {
         console.error('Failed to save queued message edit', error);
@@ -231,6 +294,9 @@ export function useQueuedMessageComposerEdit({
         });
         onEvent?.('session/queue_item_edit_save_failed', { queue_item_id: edit.cid });
         return false;
+      }
+      if (canonicalLease && canonicalLeaseRef.current?.editToken === canonicalLease.editToken) {
+        canonicalLeaseRef.current = null;
       }
       retire(edit);
       onEvent?.('session/queue_item_edit_saved', {
@@ -261,6 +327,31 @@ export function useQueuedMessageComposerEdit({
       )
         return;
       lockedAtRef.current = now;
+      const lease = canonicalLeaseRef.current;
+      const canonicalInput = getCanonicalEditTransport();
+      if (lease && lease.cid === cid && canonicalInput?.editQueuedItem) {
+        void canonicalInput
+          .editQueuedItem({
+            sessionId,
+            queueItemId: lease.cid,
+            inputId: lease.inputId,
+            action: 'renew',
+            editToken: lease.editToken,
+          })
+          .then((res) => {
+            if (canonicalLeaseRef.current?.editToken === lease.editToken) {
+              canonicalLeaseRef.current = {
+                ...canonicalLeaseRef.current,
+                ...(res.editToken ? { editToken: res.editToken } : {}),
+                ...(res.version ? { version: res.version } : {}),
+              };
+            }
+          })
+          .catch((error: unknown) => {
+            console.warn('Failed to renew a queued edit lease', error);
+          });
+        return;
+      }
       void updateMessageQueueItem(cid, (current) => ({
         ...current,
         isEditing: true,
@@ -272,12 +363,15 @@ export function useQueuedMessageComposerEdit({
     renew(false);
     const timer = setInterval(() => renew(true), QUEUED_EDIT_RENEW_INTERVAL_MS);
     return () => clearInterval(timer);
-  }, [cid, renewing, updateMessageQueueItem]);
+  }, [cid, getCanonicalEditTransport, renewing, sessionId, updateMessageQueueItem]);
 
   // The row ran or was removed meanwhile: the edit becomes an ordinary draft.
   const gone = !deleting && ready && edit !== undefined && editingItem === undefined;
   useEffect(() => {
     if (!gone || !edit) return;
+    if (canonicalLeaseRef.current?.cid === edit.cid) {
+      canonicalLeaseRef.current = null;
+    }
     retire(edit);
     const composer = composerRef.current;
     if (composer) composer.finishQueueEdit('keep');
@@ -304,13 +398,7 @@ export function useQueuedMessageComposerEdit({
     async (item: MessageQueueItem, pendingEdit: PendingSessionSend) => {
       if (edit) return;
       try {
-        const startedAt = getServerNow();
-        await updateMessageQueueItem(item.$cid, (current) => ({
-          ...current,
-          isEditing: true,
-          editingStartedAt: startedAt,
-        }));
-        lockedAtRef.current = startedAt;
+        await acquireLock(item);
       } catch (error) {
         console.error('Failed to resume editing queued message', error);
         toast.error(t('sessions.queueEditError', 'Failed to edit message'));
@@ -336,7 +424,7 @@ export function useQueuedMessageComposerEdit({
       });
       onEvent?.('session/queue_item_edit_started', { queue_item_id: item.$cid });
     },
-    [composerRef, edit, onEvent, setEdit, store, t, updateMessageQueueItem]
+    [acquireLock, composerRef, edit, onEvent, setEdit, store, t]
   );
 
   return {

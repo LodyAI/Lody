@@ -3,7 +3,16 @@ import {
   METHOD_ATTACHMENT_CANCEL,
   METHOD_ATTACHMENT_STAGE,
   METHOD_CALL_CANCEL,
+  METHOD_DRAFT_CLEAR,
+  METHOD_DRAFT_SAVE,
+  METHOD_INPUT_ABANDON,
+  METHOD_INPUT_RETRY,
   METHOD_INPUT_SUBMIT,
+  METHOD_INTERACTION_RESPOND,
+  METHOD_QUEUE_EDIT,
+  METHOD_QUEUE_MOVE,
+  METHOD_QUEUE_PROMOTE,
+  METHOD_QUEUE_WITHDRAW,
   METHOD_SCOPE_INVALIDATED,
   METHOD_TURN_STOP,
   METHOD_VIEW_ACK,
@@ -27,6 +36,21 @@ import type {
   NavigationWatchEvent
 } from '@lody/components/hooks/use-navigation-view'
 import type {
+  CanonicalCreateSessionParams,
+  CanonicalDraftClearResult,
+  CanonicalDraftSaveResult,
+  CanonicalInputAbandonResult,
+  CanonicalInputRetryResult,
+  CanonicalInteractionAnswer,
+  CanonicalInteractionRespondOutcome,
+  CanonicalInteractionRespondResult,
+  CanonicalQueueEditAction,
+  CanonicalQueueEditResult,
+  CanonicalQueueMoveResult,
+  CanonicalQueuePromoteResult,
+  CanonicalQueueWithdrawOutcome,
+  CanonicalQueueWithdrawResult,
+  CanonicalTurnRunConfig,
   CanonicalWorkspaceAttachmentUpload,
   CanonicalWorkspaceSendMode
 } from '@lody/components/providers/canonical-app-server-registry'
@@ -210,7 +234,71 @@ export type CanonicalSubmitRequest = {
   readonly text: string
   readonly attachments?: readonly CanonicalAttachment[]
   readonly quotes?: readonly CanonicalQuote[]
+  readonly runConfig?: CanonicalTurnRunConfig
+  readonly createSession?: CanonicalCreateSessionParams
 } & CanonicalSendMode
+
+export interface CanonicalInputRetryRequest {
+  readonly target: CanonicalTarget
+  readonly inputId: string
+  readonly requestId?: string
+}
+
+export interface CanonicalInputAbandonRequest {
+  readonly target: CanonicalTarget
+  readonly inputId: string
+  readonly acknowledgeRemoteMayRun: boolean
+}
+
+export interface CanonicalQueueMoveRequest {
+  readonly target: CanonicalTarget
+  readonly queueItemId: string
+  readonly inputId: string
+  readonly beforeQueueItemId?: string | null
+}
+
+export type CanonicalQueueEditRequest = {
+  readonly target: CanonicalTarget
+  readonly queueItemId: string
+  readonly inputId: string
+} & CanonicalQueueEditAction
+
+export interface CanonicalQueuePromoteRequest {
+  readonly target: CanonicalTarget
+  readonly queueItemId: string
+  readonly inputId: string
+  readonly interruptExpectedTurnId?: string
+}
+
+export interface CanonicalQueueWithdrawRequest {
+  readonly target: CanonicalTarget
+  readonly queueItemId: string
+  readonly inputId: string
+}
+
+export interface CanonicalInteractionRespondRequest {
+  readonly target: CanonicalTarget
+  readonly requestId: string
+  readonly bindingToken: string
+  readonly answer: CanonicalInteractionAnswer
+  readonly notes?: string
+}
+
+export interface CanonicalDraftSaveRequest {
+  readonly target: CanonicalTarget
+  readonly draftId: string
+  readonly expectedVersion?: number
+  readonly text: string
+  readonly quotes?: readonly CanonicalQuote[]
+  readonly attachments?: readonly CanonicalAttachment[]
+  readonly runConfig?: CanonicalTurnRunConfig
+}
+
+export interface CanonicalDraftClearRequest {
+  readonly target: CanonicalTarget
+  readonly draftId: string
+  readonly expectedVersion?: number
+}
 
 export interface CanonicalStopTurnRequest {
   readonly target: CanonicalTarget
@@ -343,6 +431,86 @@ export interface CanonicalInputTransport {
   ): Promise<CanonicalStopOutcome>
   stageAttachments(params: CanonicalStageAttachmentsRequest, signal?: AbortSignal): Promise<void>
   cancelAttachmentStaging(sessionId: string, inputId: string): Promise<boolean>
+  retryInput(
+    params: {
+      readonly sessionId: string
+      readonly inputId: string
+      readonly requestId?: string
+    },
+    signal?: AbortSignal
+  ): Promise<CanonicalInputRetryResult>
+  abandonInput(
+    params: {
+      readonly sessionId: string
+      readonly inputId: string
+      readonly acknowledgeRemoteMayRun: boolean
+    },
+    signal?: AbortSignal
+  ): Promise<CanonicalInputAbandonResult>
+  moveQueuedItem(
+    params: {
+      readonly sessionId: string
+      readonly queueItemId: string
+      readonly inputId: string
+      readonly beforeQueueItemId?: string | null
+    },
+    signal?: AbortSignal
+  ): Promise<CanonicalQueueMoveResult>
+  editQueuedItem(
+    params: {
+      readonly sessionId: string
+      readonly queueItemId: string
+      readonly inputId: string
+    } & CanonicalQueueEditAction,
+    signal?: AbortSignal
+  ): Promise<CanonicalQueueEditResult>
+  promoteQueuedItem(
+    params: {
+      readonly sessionId: string
+      readonly queueItemId: string
+      readonly inputId: string
+      readonly interruptExpectedTurnId?: string
+    },
+    signal?: AbortSignal
+  ): Promise<CanonicalQueuePromoteResult>
+  withdrawQueuedItem(
+    params: {
+      readonly sessionId: string
+      readonly queueItemId: string
+      readonly inputId: string
+    },
+    signal?: AbortSignal
+  ): Promise<CanonicalQueueWithdrawResult>
+  respondInteraction(
+    params: {
+      readonly sessionId: string
+      readonly requestId: string
+      readonly bindingToken: string
+      readonly answer: CanonicalInteractionAnswer
+      readonly notes?: string
+    },
+    signal?: AbortSignal
+  ): Promise<CanonicalInteractionRespondResult>
+  saveDraft(
+    params: {
+      readonly sessionId: string
+      readonly draftId: string
+      readonly expectedVersion?: number
+      readonly text: string
+      readonly quotes?: readonly CanonicalQuote[]
+      readonly attachments?: readonly CanonicalAttachment[]
+      readonly runConfig?: CanonicalTurnRunConfig
+    },
+    signal?: AbortSignal
+  ): Promise<CanonicalDraftSaveResult>
+  clearDraft(
+    params: {
+      readonly sessionId: string
+      readonly draftId: string
+      readonly expectedVersion?: number
+    },
+    signal?: AbortSignal
+  ): Promise<CanonicalDraftClearResult>
 }
 
 export interface CanonicalWorkspaceClient {
@@ -397,6 +565,42 @@ export interface CanonicalWorkspaceClient {
     inputId: string,
     options?: CanonicalCallOptions
   ): Promise<boolean>
+  retryInput(
+    request: CanonicalInputRetryRequest,
+    options?: CanonicalCallOptions
+  ): Promise<CanonicalInputRetryResult>
+  abandonInput(
+    request: CanonicalInputAbandonRequest,
+    options?: CanonicalCallOptions
+  ): Promise<CanonicalInputAbandonResult>
+  moveQueuedItem(
+    request: CanonicalQueueMoveRequest,
+    options?: CanonicalCallOptions
+  ): Promise<CanonicalQueueMoveResult>
+  editQueuedItem(
+    request: CanonicalQueueEditRequest,
+    options?: CanonicalCallOptions
+  ): Promise<CanonicalQueueEditResult>
+  promoteQueuedItem(
+    request: CanonicalQueuePromoteRequest,
+    options?: CanonicalCallOptions
+  ): Promise<CanonicalQueuePromoteResult>
+  withdrawQueuedItem(
+    request: CanonicalQueueWithdrawRequest,
+    options?: CanonicalCallOptions
+  ): Promise<CanonicalQueueWithdrawResult>
+  respondInteraction(
+    request: CanonicalInteractionRespondRequest,
+    options?: CanonicalCallOptions
+  ): Promise<CanonicalInteractionRespondResult>
+  saveDraft(
+    request: CanonicalDraftSaveRequest,
+    options?: CanonicalCallOptions
+  ): Promise<CanonicalDraftSaveResult>
+  clearDraft(
+    request: CanonicalDraftClearRequest,
+    options?: CanonicalCallOptions
+  ): Promise<CanonicalDraftClearResult>
   createHistoryTransport(sessionId: string): CanonicalHistoryTransport
   createInputTransport(sessionId: string, machineId?: string): CanonicalInputTransport
   createNavigationTransport(): CanonicalNavigationTransport
@@ -896,19 +1100,203 @@ function parseStopOutcome(rawJson: string): CanonicalStopOutcome {
   )
 }
 
+const QUEUE_WITHDRAW_OUTCOMES: ReadonlySet<string> = new Set<string>([
+  'withdrawn',
+  'started',
+  'unconfirmed',
+  'missing'
+])
+
+const INTERACTION_RESPOND_OUTCOMES: ReadonlySet<string> = new Set<string>([
+  'accepted',
+  'alreadyAnswered',
+  'expired',
+  'stale',
+  'withdrawn'
+])
+
+function isReceiptValue(value: unknown): value is AppServerInputReceipt {
+  return (
+    value === 'unknown' ||
+    value === 'accepted' ||
+    value === 'savedInOrder' ||
+    value === 'taken' ||
+    value === 'rejected' ||
+    value === 'abandoned'
+  )
+}
+
 function parseReceipt(rawJson: string): AppServerInputReceipt {
   const parsed = JSON.parse(rawJson) as unknown
-  if (
-    parsed === 'unknown' ||
-    parsed === 'accepted' ||
-    parsed === 'savedInOrder' ||
-    parsed === 'taken' ||
-    parsed === 'rejected' ||
-    parsed === 'abandoned'
-  ) {
+  if (isReceiptValue(parsed)) {
     return parsed
   }
   throw new CanonicalClientError('invalidRequest', `Unexpected receipt outcome: ${String(parsed)}`)
+}
+
+function parseInputKey(raw: unknown, label: string): CanonicalInputKey {
+  if (
+    !isPlainRecord(raw) ||
+    !isNonEmptyString(raw.inputId) ||
+    !isPlainRecord(raw.target) ||
+    !isNonEmptyString(raw.target.workspaceId) ||
+    !isNonEmptyString(raw.target.sessionId) ||
+    !isNonEmptyString(raw.target.machineId)
+  ) {
+    throw new CanonicalClientError('invalidRequest', `Malformed ${label} key`)
+  }
+  return {
+    target: {
+      workspaceId: raw.target.workspaceId,
+      sessionId: raw.target.sessionId,
+      machineId: raw.target.machineId
+    },
+    inputId: raw.inputId
+  }
+}
+
+function parseInputRetryResult(raw: unknown): CanonicalInputRetryResult {
+  if (!isPlainRecord(raw) || !isReceiptValue(raw.receipt) || typeof raw.retried !== 'boolean') {
+    throw new CanonicalClientError('invalidRequest', 'Malformed input/retry result')
+  }
+  return {
+    key: parseInputKey(raw.key, 'input/retry'),
+    receipt: raw.receipt,
+    retried: raw.retried
+  }
+}
+
+function parseInputAbandonResult(raw: unknown): CanonicalInputAbandonResult {
+  if (!isPlainRecord(raw) || !isReceiptValue(raw.receipt) || typeof raw.abandoned !== 'boolean') {
+    throw new CanonicalClientError('invalidRequest', 'Malformed input/abandon result')
+  }
+  return {
+    key: parseInputKey(raw.key, 'input/abandon'),
+    abandoned: raw.abandoned,
+    receipt: raw.receipt
+  }
+}
+
+function parseQueueMoveResult(raw: unknown): CanonicalQueueMoveResult {
+  if (
+    !isPlainRecord(raw) ||
+    typeof raw.moved !== 'boolean' ||
+    !isNonEmptyString(raw.queueItemId) ||
+    !isNonEmptyString(raw.inputId)
+  ) {
+    throw new CanonicalClientError('invalidRequest', 'Malformed queue/move result')
+  }
+  return {
+    moved: raw.moved,
+    queueItemId: raw.queueItemId,
+    inputId: raw.inputId
+  }
+}
+
+function parseQueueEditResult(raw: unknown): CanonicalQueueEditResult {
+  if (
+    !isPlainRecord(raw) ||
+    !isNonEmptyString(raw.queueItemId) ||
+    !isNonEmptyString(raw.inputId) ||
+    typeof raw.editing !== 'boolean' ||
+    typeof raw.paused !== 'boolean'
+  ) {
+    throw new CanonicalClientError('invalidRequest', 'Malformed queue/edit result')
+  }
+  return {
+    queueItemId: raw.queueItemId,
+    inputId: raw.inputId,
+    editing: raw.editing,
+    paused: raw.paused,
+    ...(typeof raw.text === 'string' ? { text: raw.text } : {}),
+    ...(typeof raw.editToken === 'string' ? { editToken: raw.editToken } : {}),
+    ...(typeof raw.editingStartedAt === 'number' ? { editingStartedAt: raw.editingStartedAt } : {}),
+    ...(typeof raw.version === 'string' ? { version: raw.version } : {}),
+    ...(typeof raw.operationId === 'string' ? { operationId: raw.operationId } : {}),
+    ...(typeof raw.hasAttachments === 'boolean' ? { hasAttachments: raw.hasAttachments } : {}),
+    ...(typeof raw.hasQuotes === 'boolean' ? { hasQuotes: raw.hasQuotes } : {}),
+    ...(typeof raw.replayed === 'boolean' ? { replayed: raw.replayed } : {})
+  }
+}
+
+function parseQueuePromoteResult(raw: unknown): CanonicalQueuePromoteResult {
+  if (
+    !isPlainRecord(raw) ||
+    typeof raw.promoted !== 'boolean' ||
+    !isNonEmptyString(raw.queueItemId) ||
+    !isNonEmptyString(raw.inputId) ||
+    typeof raw.queuePaused !== 'boolean'
+  ) {
+    throw new CanonicalClientError('invalidRequest', 'Malformed queue/promote result')
+  }
+  return {
+    promoted: raw.promoted,
+    queueItemId: raw.queueItemId,
+    inputId: raw.inputId,
+    ...(typeof raw.interruptedTurnId === 'string'
+      ? { interruptedTurnId: raw.interruptedTurnId }
+      : {}),
+    queuePaused: raw.queuePaused
+  }
+}
+
+function parseQueueWithdrawResult(raw: unknown): CanonicalQueueWithdrawResult {
+  if (
+    !isPlainRecord(raw) ||
+    !isNonEmptyString(raw.queueItemId) ||
+    !isNonEmptyString(raw.inputId) ||
+    typeof raw.outcome !== 'string' ||
+    !QUEUE_WITHDRAW_OUTCOMES.has(raw.outcome)
+  ) {
+    throw new CanonicalClientError('invalidRequest', 'Malformed queue/withdraw result')
+  }
+  return {
+    queueItemId: raw.queueItemId,
+    inputId: raw.inputId,
+    outcome: raw.outcome as CanonicalQueueWithdrawOutcome
+  }
+}
+
+function parseInteractionRespondResult(raw: unknown): CanonicalInteractionRespondResult {
+  if (
+    !isPlainRecord(raw) ||
+    !isNonEmptyString(raw.requestId) ||
+    typeof raw.outcome !== 'string' ||
+    !INTERACTION_RESPOND_OUTCOMES.has(raw.outcome)
+  ) {
+    throw new CanonicalClientError('invalidRequest', 'Malformed interaction/respond result')
+  }
+  return {
+    requestId: raw.requestId,
+    outcome: raw.outcome as CanonicalInteractionRespondOutcome
+  }
+}
+
+function parseDraftSaveResult(raw: unknown): CanonicalDraftSaveResult {
+  if (
+    !isPlainRecord(raw) ||
+    !isNonEmptyString(raw.draftId) ||
+    typeof raw.version !== 'number' ||
+    !Number.isInteger(raw.version) ||
+    raw.version < 0
+  ) {
+    throw new CanonicalClientError('invalidRequest', 'Malformed draft/save result')
+  }
+  return {
+    draftId: raw.draftId,
+    version: raw.version,
+    ...(typeof raw.updatedAtMs === 'number' ? { updatedAtMs: raw.updatedAtMs } : {})
+  }
+}
+
+function parseDraftClearResult(raw: unknown): CanonicalDraftClearResult {
+  if (!isPlainRecord(raw) || !isNonEmptyString(raw.draftId) || typeof raw.cleared !== 'boolean') {
+    throw new CanonicalClientError('invalidRequest', 'Malformed draft/clear result')
+  }
+  return {
+    draftId: raw.draftId,
+    cleared: raw.cleared
+  }
 }
 
 function assertExpectedScope(result: unknown, expectedScopeId: number): void {
@@ -942,6 +1330,7 @@ export function createCanonicalWorkspaceClient(
 
   const watches = new Map<number, ActiveWatchEntry>()
   const inFlight = new Map<number, InFlightRequest>()
+  const commandInFlight = new Set<InFlightRequest>()
 
   const getAliveError = (): CanonicalClientError | null => {
     if (revoked) return new CanonicalClientError('unauthorized', 'Canonical scope invalidated')
@@ -995,6 +1384,11 @@ export function createCanonicalWorkspaceClient(
     inFlight.clear()
     for (const [id, entry] of pending) {
       cancelQueuedSafely(id)
+      entry.reject(error)
+    }
+    const pendingCommands = [...commandInFlight]
+    commandInFlight.clear()
+    for (const entry of pendingCommands) {
       entry.reject(error)
     }
   }
@@ -2010,6 +2404,280 @@ export function createCanonicalWorkspaceClient(
     }
   }
 
+  const assertTargetWorkspace = (target: CanonicalTarget): void => {
+    if (target.workspaceId !== workspaceId) {
+      throw new CanonicalClientError(
+        'unauthorized',
+        `Target workspaceId '${target.workspaceId}' does not match attached workspace '${workspaceId}'`
+      )
+    }
+  }
+
+  const executeCanonicalCommand = async <T>(
+    method: string,
+    params: Record<string, unknown>,
+    callOptions: CanonicalCallOptions | undefined,
+    decode: (raw: unknown) => T,
+    requestOptions?: { readonly control?: boolean }
+  ): Promise<T> => {
+    requireOpenClient()
+    const signal = callOptions?.signal
+    if (signal?.aborted) {
+      throw createAbortError()
+    }
+    return new Promise<T>((resolve, reject) => {
+      let settled = false
+      const entry: InFlightRequest = {
+        reject: (err) => {
+          if (settled) return
+          settled = true
+          signal?.removeEventListener('abort', onAbort)
+          commandInFlight.delete(entry)
+          reject(err)
+        }
+      }
+      const onAbort = (): void => {
+        entry.reject(createAbortError())
+      }
+      commandInFlight.add(entry)
+      signal?.addEventListener('abort', onAbort, { once: true })
+
+      void bridge
+        .request(method, params, {
+          ...(requestOptions?.control ? { control: true } : {}),
+          timeoutMs: callOptions?.timeoutMs ?? defaultTimeoutMs
+        })
+        .then(
+          (rawResult) => {
+            if (settled) return
+            settled = true
+            signal?.removeEventListener('abort', onAbort)
+            commandInFlight.delete(entry)
+            const aliveErr = getAliveError()
+            if (aliveErr) {
+              reject(aliveErr)
+              return
+            }
+            try {
+              resolve(decode(rawResult))
+            } catch (err) {
+              reject(toCanonicalError(err))
+            }
+          },
+          (rawError) => {
+            if (settled) return
+            settled = true
+            signal?.removeEventListener('abort', onAbort)
+            commandInFlight.delete(entry)
+            reject(getAliveError() ?? toCanonicalError(rawError))
+          }
+        )
+    })
+  }
+
+  const retryInput = async (
+    request: CanonicalInputRetryRequest,
+    callOptions?: CanonicalCallOptions
+  ): Promise<CanonicalInputRetryResult> => {
+    assertTargetWorkspace(request.target)
+    return executeCanonicalCommand(
+      METHOD_INPUT_RETRY,
+      {
+        target: request.target,
+        inputId: request.inputId,
+        ...(request.requestId !== undefined ? { requestId: request.requestId } : {})
+      },
+      callOptions,
+      parseInputRetryResult
+    )
+  }
+
+  const abandonInput = async (
+    request: CanonicalInputAbandonRequest,
+    callOptions?: CanonicalCallOptions
+  ): Promise<CanonicalInputAbandonResult> => {
+    assertTargetWorkspace(request.target)
+    if (request.acknowledgeRemoteMayRun !== true) {
+      throw new CanonicalClientError(
+        'invalidRequest',
+        'input/abandon requires acknowledgeRemoteMayRun: true'
+      )
+    }
+    return executeCanonicalCommand(
+      METHOD_INPUT_ABANDON,
+      {
+        target: request.target,
+        inputId: request.inputId,
+        acknowledgeRemoteMayRun: true
+      },
+      callOptions,
+      parseInputAbandonResult,
+      { control: true }
+    )
+  }
+
+  const moveQueuedItem = async (
+    request: CanonicalQueueMoveRequest,
+    callOptions?: CanonicalCallOptions
+  ): Promise<CanonicalQueueMoveResult> => {
+    assertTargetWorkspace(request.target)
+    if (request.beforeQueueItemId === request.queueItemId) {
+      throw new CanonicalClientError(
+        'invalidRequest',
+        'queue/move beforeQueueItemId cannot equal queueItemId'
+      )
+    }
+    return executeCanonicalCommand(
+      METHOD_QUEUE_MOVE,
+      {
+        target: request.target,
+        queueItemId: request.queueItemId,
+        inputId: request.inputId,
+        ...(request.beforeQueueItemId !== undefined && request.beforeQueueItemId !== null
+          ? { beforeQueueItemId: request.beforeQueueItemId }
+          : {})
+      },
+      callOptions,
+      parseQueueMoveResult
+    )
+  }
+
+  const editQueuedItem = async (
+    request: CanonicalQueueEditRequest,
+    callOptions?: CanonicalCallOptions
+  ): Promise<CanonicalQueueEditResult> => {
+    assertTargetWorkspace(request.target)
+    const params: Record<string, unknown> = {
+      target: request.target,
+      queueItemId: request.queueItemId,
+      inputId: request.inputId,
+      action: request.action
+    }
+    switch (request.action) {
+      case 'start':
+        if (request.requestId !== undefined) params.requestId = request.requestId
+        break
+      case 'renew':
+      case 'cancel':
+        params.editToken = request.editToken
+        break
+      case 'save':
+        params.editToken = request.editToken
+        params.expectedVersion = request.expectedVersion
+        params.operationId = request.operationId
+        params.text = request.text
+        if (request.quotes !== undefined) params.quotes = request.quotes
+        if (request.inputBlocks !== undefined) params.inputBlocks = request.inputBlocks
+        if (request.runConfig !== undefined) params.runConfig = request.runConfig
+        break
+    }
+    return executeCanonicalCommand(METHOD_QUEUE_EDIT, params, callOptions, parseQueueEditResult)
+  }
+
+  const promoteQueuedItem = async (
+    request: CanonicalQueuePromoteRequest,
+    callOptions?: CanonicalCallOptions
+  ): Promise<CanonicalQueuePromoteResult> => {
+    assertTargetWorkspace(request.target)
+    return executeCanonicalCommand(
+      METHOD_QUEUE_PROMOTE,
+      {
+        target: request.target,
+        queueItemId: request.queueItemId,
+        inputId: request.inputId,
+        ...(request.interruptExpectedTurnId !== undefined
+          ? { interruptExpectedTurnId: request.interruptExpectedTurnId }
+          : {})
+      },
+      callOptions,
+      parseQueuePromoteResult
+    )
+  }
+
+  const withdrawQueuedItem = async (
+    request: CanonicalQueueWithdrawRequest,
+    callOptions?: CanonicalCallOptions
+  ): Promise<CanonicalQueueWithdrawResult> => {
+    assertTargetWorkspace(request.target)
+    return executeCanonicalCommand(
+      METHOD_QUEUE_WITHDRAW,
+      {
+        target: request.target,
+        queueItemId: request.queueItemId,
+        inputId: request.inputId
+      },
+      callOptions,
+      parseQueueWithdrawResult
+    )
+  }
+
+  const respondInteraction = async (
+    request: CanonicalInteractionRespondRequest,
+    callOptions?: CanonicalCallOptions
+  ): Promise<CanonicalInteractionRespondResult> => {
+    assertTargetWorkspace(request.target)
+    if (!isNonEmptyString(request.bindingToken)) {
+      throw new CanonicalClientError(
+        'invalidRequest',
+        'interaction/respond requires a non-empty bindingToken'
+      )
+    }
+    return executeCanonicalCommand(
+      METHOD_INTERACTION_RESPOND,
+      {
+        target: request.target,
+        requestId: request.requestId,
+        bindingToken: request.bindingToken,
+        answer: request.answer,
+        ...(request.notes !== undefined ? { notes: request.notes } : {})
+      },
+      callOptions,
+      parseInteractionRespondResult
+    )
+  }
+
+  const saveDraft = async (
+    request: CanonicalDraftSaveRequest,
+    callOptions?: CanonicalCallOptions
+  ): Promise<CanonicalDraftSaveResult> => {
+    assertTargetWorkspace(request.target)
+    return executeCanonicalCommand(
+      METHOD_DRAFT_SAVE,
+      {
+        target: request.target,
+        draftId: request.draftId,
+        ...(request.expectedVersion !== undefined
+          ? { expectedVersion: request.expectedVersion }
+          : {}),
+        text: request.text,
+        ...(request.quotes !== undefined ? { quotes: request.quotes } : {}),
+        ...(request.attachments !== undefined ? { attachments: request.attachments } : {}),
+        ...(request.runConfig !== undefined ? { runConfig: request.runConfig } : {})
+      },
+      callOptions,
+      parseDraftSaveResult
+    )
+  }
+
+  const clearDraft = async (
+    request: CanonicalDraftClearRequest,
+    callOptions?: CanonicalCallOptions
+  ): Promise<CanonicalDraftClearResult> => {
+    assertTargetWorkspace(request.target)
+    return executeCanonicalCommand(
+      METHOD_DRAFT_CLEAR,
+      {
+        target: request.target,
+        draftId: request.draftId,
+        ...(request.expectedVersion !== undefined
+          ? { expectedVersion: request.expectedVersion }
+          : {})
+      },
+      callOptions,
+      parseDraftClearResult
+    )
+  }
+
   const createHistoryTransport = (defaultSessionId: string): CanonicalHistoryTransport => ({
     watchHistory(params, onEvent) {
       const targetSessionId = params.sessionId || defaultSessionId
@@ -2069,57 +2737,206 @@ export function createCanonicalWorkspaceClient(
   const createInputTransport = (
     defaultSessionId: string,
     explicitMachineId?: string
-  ): CanonicalInputTransport => ({
-    submit(input, callOptions) {
-      return submit(input, callOptions)
-    },
-    lookupReceipt(targetSessionId, inputId, signal) {
+  ): CanonicalInputTransport => {
+    const resolveTarget = (targetSessionId: string): CanonicalTarget => {
       const machineId = explicitMachineId ?? attachInfo?.machineId
       if (!machineId) {
-        return Promise.reject(
+        throw (
           getAliveError() ??
-            new CanonicalClientError('closed', 'Canonical workspace client is not attached')
+          new CanonicalClientError('closed', 'Canonical workspace client is not attached')
         )
       }
-      return lookupReceipt(
-        {
-          target: {
-            workspaceId,
-            sessionId: targetSessionId || defaultSessionId,
-            machineId
-          },
-          inputId
-        },
-        signal ? { signal } : undefined
-      )
-    },
-    stopTurn(targetSessionId, expectedTurnId, signal) {
-      const machineId = explicitMachineId ?? attachInfo?.machineId
-      if (!machineId) {
-        return Promise.reject(
-          getAliveError() ??
-            new CanonicalClientError('closed', 'Canonical workspace client is not attached')
-        )
+      return {
+        workspaceId,
+        sessionId: targetSessionId || defaultSessionId,
+        machineId
       }
-      return stopTurn(
-        {
-          target: {
-            workspaceId,
-            sessionId: targetSessionId || defaultSessionId,
-            machineId
-          },
-          expectedTurnId
-        },
-        signal ? { signal } : undefined
-      )
-    },
-    stageAttachments(params, signal) {
-      return stageAttachments(params, signal ? { signal } : undefined)
-    },
-    cancelAttachmentStaging(targetSessionId, inputId) {
-      return cancelAttachmentStaging(targetSessionId || defaultSessionId, inputId)
     }
-  })
+
+    return {
+      submit(input, callOptions) {
+        return submit(input, callOptions)
+      },
+      lookupReceipt(targetSessionId, inputId, signal) {
+        let target: CanonicalTarget
+        try {
+          target = resolveTarget(targetSessionId)
+        } catch (err) {
+          return Promise.reject(err)
+        }
+        return lookupReceipt({ target, inputId }, signal ? { signal } : undefined)
+      },
+      stopTurn(targetSessionId, expectedTurnId, signal) {
+        let target: CanonicalTarget
+        try {
+          target = resolveTarget(targetSessionId)
+        } catch (err) {
+          return Promise.reject(err)
+        }
+        return stopTurn({ target, expectedTurnId }, signal ? { signal } : undefined)
+      },
+      stageAttachments(params, signal) {
+        return stageAttachments(params, signal ? { signal } : undefined)
+      },
+      cancelAttachmentStaging(targetSessionId, inputId) {
+        return cancelAttachmentStaging(targetSessionId || defaultSessionId, inputId)
+      },
+      retryInput(params, signal) {
+        let target: CanonicalTarget
+        try {
+          target = resolveTarget(params.sessionId)
+        } catch (err) {
+          return Promise.reject(err)
+        }
+        return retryInput(
+          {
+            target,
+            inputId: params.inputId,
+            ...(params.requestId !== undefined ? { requestId: params.requestId } : {})
+          },
+          signal ? { signal } : undefined
+        )
+      },
+      abandonInput(params, signal) {
+        let target: CanonicalTarget
+        try {
+          target = resolveTarget(params.sessionId)
+        } catch (err) {
+          return Promise.reject(err)
+        }
+        return abandonInput(
+          {
+            target,
+            inputId: params.inputId,
+            acknowledgeRemoteMayRun: params.acknowledgeRemoteMayRun
+          },
+          signal ? { signal } : undefined
+        )
+      },
+      moveQueuedItem(params, signal) {
+        let target: CanonicalTarget
+        try {
+          target = resolveTarget(params.sessionId)
+        } catch (err) {
+          return Promise.reject(err)
+        }
+        return moveQueuedItem(
+          {
+            target,
+            queueItemId: params.queueItemId,
+            inputId: params.inputId,
+            ...(params.beforeQueueItemId !== undefined
+              ? { beforeQueueItemId: params.beforeQueueItemId }
+              : {})
+          },
+          signal ? { signal } : undefined
+        )
+      },
+      editQueuedItem(params, signal) {
+        let target: CanonicalTarget
+        try {
+          target = resolveTarget(params.sessionId)
+        } catch (err) {
+          return Promise.reject(err)
+        }
+        const { sessionId: _sessionId, ...rest } = params
+        return editQueuedItem({ target, ...rest }, signal ? { signal } : undefined)
+      },
+      promoteQueuedItem(params, signal) {
+        let target: CanonicalTarget
+        try {
+          target = resolveTarget(params.sessionId)
+        } catch (err) {
+          return Promise.reject(err)
+        }
+        return promoteQueuedItem(
+          {
+            target,
+            queueItemId: params.queueItemId,
+            inputId: params.inputId,
+            ...(params.interruptExpectedTurnId !== undefined
+              ? { interruptExpectedTurnId: params.interruptExpectedTurnId }
+              : {})
+          },
+          signal ? { signal } : undefined
+        )
+      },
+      withdrawQueuedItem(params, signal) {
+        let target: CanonicalTarget
+        try {
+          target = resolveTarget(params.sessionId)
+        } catch (err) {
+          return Promise.reject(err)
+        }
+        return withdrawQueuedItem(
+          {
+            target,
+            queueItemId: params.queueItemId,
+            inputId: params.inputId
+          },
+          signal ? { signal } : undefined
+        )
+      },
+      respondInteraction(params, signal) {
+        let target: CanonicalTarget
+        try {
+          target = resolveTarget(params.sessionId)
+        } catch (err) {
+          return Promise.reject(err)
+        }
+        return respondInteraction(
+          {
+            target,
+            requestId: params.requestId,
+            bindingToken: params.bindingToken,
+            answer: params.answer,
+            ...(params.notes !== undefined ? { notes: params.notes } : {})
+          },
+          signal ? { signal } : undefined
+        )
+      },
+      saveDraft(params, signal) {
+        let target: CanonicalTarget
+        try {
+          target = resolveTarget(params.sessionId)
+        } catch (err) {
+          return Promise.reject(err)
+        }
+        return saveDraft(
+          {
+            target,
+            draftId: params.draftId,
+            ...(params.expectedVersion !== undefined
+              ? { expectedVersion: params.expectedVersion }
+              : {}),
+            text: params.text,
+            ...(params.quotes !== undefined ? { quotes: params.quotes } : {}),
+            ...(params.attachments !== undefined ? { attachments: params.attachments } : {}),
+            ...(params.runConfig !== undefined ? { runConfig: params.runConfig } : {})
+          },
+          signal ? { signal } : undefined
+        )
+      },
+      clearDraft(params, signal) {
+        let target: CanonicalTarget
+        try {
+          target = resolveTarget(params.sessionId)
+        } catch (err) {
+          return Promise.reject(err)
+        }
+        return clearDraft(
+          {
+            target,
+            draftId: params.draftId,
+            ...(params.expectedVersion !== undefined
+              ? { expectedVersion: params.expectedVersion }
+              : {})
+          },
+          signal ? { signal } : undefined
+        )
+      }
+    }
+  }
 
   const createNavigationTransport = (): CanonicalNavigationTransport => ({
     watchGroups(params, onEvent) {
@@ -2237,6 +3054,15 @@ export function createCanonicalWorkspaceClient(
     stopTurn,
     stageAttachments,
     cancelAttachmentStaging,
+    retryInput,
+    abandonInput,
+    moveQueuedItem,
+    editQueuedItem,
+    promoteQueuedItem,
+    withdrawQueuedItem,
+    respondInteraction,
+    saveDraft,
+    clearDraft,
     createHistoryTransport,
     createInputTransport,
     createNavigationTransport

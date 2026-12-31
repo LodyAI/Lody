@@ -1,4 +1,5 @@
 import { usePendingInteractions } from '@/components/sessions/use-pending-interactions';
+import { getCanonicalWorkspaceTransportProvider } from '../../providers/canonical-app-server-registry';
 import { useGithubWorkspaceQuery, useGithubWorkspaceStatus } from '@/hooks/use-github-workspace';
 import { radius as sharedRadius, text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { colors, colors as uiColors } from '@lody/ui/tokens/colors.stylex';
@@ -7790,6 +7791,22 @@ export const SessionChatInterface = memo(
             if (!current) return;
             item = current as MessageQueueItem;
           }
+          const canonicalInput = runtime
+            ? getCanonicalWorkspaceTransportProvider()?.createInputTransport?.(runtime.workspaceId)
+            : null;
+          if (!guide && canonicalInput?.promoteQueuedItem && item.userTurnId) {
+            await canonicalInput.promoteQueuedItem({
+              sessionId: session.id,
+              queueItemId: item.$cid,
+              inputId: item.userTurnId,
+              ...(targetTurnId ? { interruptExpectedTurnId: targetTurnId } : {}),
+            });
+            void ensureCloudMachineAwake(session.machineId, { reason: 'send' });
+            if (!targetTurnId) {
+              anchorChatToMessage(item.userTurnId);
+            }
+            return;
+          }
           if (targetTurnId && !guide && !item.paused) {
             // The head is already durable. Leave it available for retry if the
             // machine is offline or never confirms release. Only the owner
@@ -7941,7 +7958,12 @@ export const SessionChatInterface = memo(
     const tryRemoveQueueItem = useCallback(
       async (itemId: string) => {
         try {
-          if (runtime?.writer?.withdrawSessionMessage) {
+          const canonicalInput = runtime
+            ? getCanonicalWorkspaceTransportProvider()?.createInputTransport?.(runtime.workspaceId)
+            : null;
+          if (canonicalInput?.withdrawQueuedItem) {
+            await removeMessageQueueItem(itemId);
+          } else if (runtime?.writer?.withdrawSessionMessage) {
             await runtime.writer.withdrawSessionMessage(session.machineId, session.id, itemId);
           } else {
             await removeMessageQueueItem(itemId);
