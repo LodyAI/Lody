@@ -11109,12 +11109,17 @@
   "inbox.bot.snoozeHour": "Snooze 1 hour",
   "inbox.bot.unsnooze": "Unsnooze",
   "inbox.bot.dismiss": "Dismiss",
-  "inbox": {
-    "bot": {
-      "snoozeTomorrow": "Tomorrow",
-      "snoozeMonday": "Monday",
-      "onHoldBadge": "On hold",
-      "snoozedBadge": "Snoozed"
-    }
-  }
+  "inbox.bot.snoozeTomorrow": "Tomorrow",
+  "inbox.bot.snoozeMonday": "Monday",
+  "inbox.bot.onHoldBadge": "On hold",
+  "inbox.bot.snoozedBadge": "Snoozed",
+  "inbox.bot.recommended": "Recommended",
+  "inbox.bot.blocking": "Blocking",
+  "inbox.bot.lowPriority": "Low priority",
+  "inbox.bot.effortQuick": "Quick",
+  "inbox.bot.effortShort": "Short",
+  "inbox.bot.effortDeep": "Deep",
+  "inbox.bot.snoozeLabel": "Snooze",
+  "inbox.bot.snoozeOneHour": "1h",
+  "inbox.bot.openPr": "Open PR"
 }

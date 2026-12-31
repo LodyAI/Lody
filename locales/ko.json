@@ -11110,12 +11110,17 @@
   "inbox.bot.snoozeHour": "Snooze 1 hour",
   "inbox.bot.unsnooze": "Unsnooze",
   "inbox.bot.dismiss": "Dismiss",
-  "inbox": {
-    "bot": {
-      "snoozeTomorrow": "내일",
-      "snoozeMonday": "월요일",
-      "onHoldBadge": "보류 중",
-      "snoozedBadge": "미뤄짐"
-    }
-  }
+  "inbox.bot.snoozeTomorrow": "내일",
+  "inbox.bot.snoozeMonday": "월요일",
+  "inbox.bot.onHoldBadge": "보류 중",
+  "inbox.bot.snoozedBadge": "미뤄짐",
+  "inbox.bot.recommended": "추천",
+  "inbox.bot.blocking": "차단",
+  "inbox.bot.lowPriority": "낮은 우선순위",
+  "inbox.bot.effortQuick": "빠름",
+  "inbox.bot.effortShort": "짧음",
+  "inbox.bot.effortDeep": "긴 작업",
+  "inbox.bot.snoozeLabel": "다시 알림",
+  "inbox.bot.snoozeOneHour": "1시간",
+  "inbox.bot.openPr": "PR 열기"
 }

@@ -11280,12 +11280,17 @@
   "inbox.bot.snoozeHour": "Snooze 1 hour",
   "inbox.bot.unsnooze": "Unsnooze",
   "inbox.bot.dismiss": "Dismiss",
-  "inbox": {
-    "bot": {
-      "snoozeTomorrow": "Завтра",
-      "snoozeMonday": "В понедельник",
-      "onHoldBadge": "Отложено",
-      "snoozedBadge": "Отложено"
-    }
-  }
+  "inbox.bot.snoozeTomorrow": "Завтра",
+  "inbox.bot.snoozeMonday": "В понедельник",
+  "inbox.bot.onHoldBadge": "Отложено",
+  "inbox.bot.snoozedBadge": "Отложено",
+  "inbox.bot.recommended": "Рекомендуется",
+  "inbox.bot.blocking": "Блокирует",
+  "inbox.bot.lowPriority": "Низкий приоритет",
+  "inbox.bot.effortQuick": "Быстро",
+  "inbox.bot.effortShort": "Коротко",
+  "inbox.bot.effortDeep": "Требует времени",
+  "inbox.bot.snoozeLabel": "Отложить",
+  "inbox.bot.snoozeOneHour": "1 ч",
+  "inbox.bot.openPr": "Открыть PR"
 }

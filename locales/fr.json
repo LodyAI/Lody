@@ -11112,12 +11112,17 @@
   "inbox.bot.snoozeHour": "Snooze 1 hour",
   "inbox.bot.unsnooze": "Unsnooze",
   "inbox.bot.dismiss": "Dismiss",
-  "inbox": {
-    "bot": {
-      "snoozeTomorrow": "Demain",
-      "snoozeMonday": "Lundi",
-      "onHoldBadge": "En attente",
-      "snoozedBadge": "Reporté"
-    }
-  }
+  "inbox.bot.snoozeTomorrow": "Demain",
+  "inbox.bot.snoozeMonday": "Lundi",
+  "inbox.bot.onHoldBadge": "En attente",
+  "inbox.bot.snoozedBadge": "Reporté",
+  "inbox.bot.recommended": "Recommandé",
+  "inbox.bot.blocking": "Bloquant",
+  "inbox.bot.lowPriority": "Priorité basse",
+  "inbox.bot.effortQuick": "Rapide",
+  "inbox.bot.effortShort": "Court",
+  "inbox.bot.effortDeep": "Approfondi",
+  "inbox.bot.snoozeLabel": "Reporter",
+  "inbox.bot.snoozeOneHour": "1 h",
+  "inbox.bot.openPr": "Ouvrir la PR"
 }

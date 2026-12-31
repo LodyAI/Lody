@@ -11112,12 +11112,17 @@
   "inbox.bot.snoozeHour": "Snooze 1 hour",
   "inbox.bot.unsnooze": "Unsnooze",
   "inbox.bot.dismiss": "Dismiss",
-  "inbox": {
-    "bot": {
-      "snoozeTomorrow": "Mañana",
-      "snoozeMonday": "Lunes",
-      "onHoldBadge": "En espera",
-      "snoozedBadge": "Pospuesto"
-    }
-  }
+  "inbox.bot.snoozeTomorrow": "Mañana",
+  "inbox.bot.snoozeMonday": "Lunes",
+  "inbox.bot.onHoldBadge": "En espera",
+  "inbox.bot.snoozedBadge": "Pospuesto",
+  "inbox.bot.recommended": "Recomendado",
+  "inbox.bot.blocking": "Bloqueante",
+  "inbox.bot.lowPriority": "Prioridad baja",
+  "inbox.bot.effortQuick": "Rápido",
+  "inbox.bot.effortShort": "Breve",
+  "inbox.bot.effortDeep": "Profundo",
+  "inbox.bot.snoozeLabel": "Posponer",
+  "inbox.bot.snoozeOneHour": "1 h",
+  "inbox.bot.openPr": "Abrir PR"
 }

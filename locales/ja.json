@@ -11110,12 +11110,17 @@
   "inbox.bot.snoozeHour": "Snooze 1 hour",
   "inbox.bot.unsnooze": "Unsnooze",
   "inbox.bot.dismiss": "Dismiss",
-  "inbox": {
-    "bot": {
-      "snoozeTomorrow": "明日",
-      "snoozeMonday": "月曜",
-      "onHoldBadge": "保留中",
-      "snoozedBadge": "スヌーズ中"
-    }
-  }
+  "inbox.bot.snoozeTomorrow": "明日",
+  "inbox.bot.snoozeMonday": "月曜",
+  "inbox.bot.onHoldBadge": "保留中",
+  "inbox.bot.snoozedBadge": "スヌーズ中",
+  "inbox.bot.recommended": "推奨",
+  "inbox.bot.blocking": "ブロッキング",
+  "inbox.bot.lowPriority": "低優先度",
+  "inbox.bot.effortQuick": "すぐ",
+  "inbox.bot.effortShort": "短時間",
+  "inbox.bot.effortDeep": "じっくり",
+  "inbox.bot.snoozeLabel": "スヌーズ",
+  "inbox.bot.snoozeOneHour": "1時間",
+  "inbox.bot.openPr": "PRを開く"
 }

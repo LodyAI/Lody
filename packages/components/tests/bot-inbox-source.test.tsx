@@ -78,6 +78,7 @@ describe('projectBotInboxCards', () => {
     expect(b.urgency).toBe('notice');
     const s = items.find((item) => item.id === 'bot-inbox:s')!;
     expect(s).toMatchObject({
+      eyebrow: bot.name,
       urgency: 'notice',
       badge: 'Snoozed',
       suppressedFromPeek: true,

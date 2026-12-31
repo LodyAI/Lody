@@ -3,11 +3,19 @@ import type { BotInboxCardDoc, MachineId, WorkspaceId } from '@lody/shared';
 import { Button } from '@lody/ui/button';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
+import { Clock, ExternalLink } from 'lucide-react';
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { BotAttachmentList } from '@/components/bot/bot-attachment-list';
 import { sendBotInboxAction } from '@/lib/bot-inbox-client';
 import { openExternalUrl } from '@/lib/native-browser';
+
+const NARROW = '@media (max-width: 599px), (max-height: 479px)';
+const ACCENT_SURFACE = `color-mix(in oklab, ${colors.secondaryBackground}, ${colors.accent} 6%)`;
+const ACCENT_BORDER = `color-mix(in oklab, ${colors.separator}, ${colors.accent} 42%)`;
+const ACCENT_BADGE_BG = `color-mix(in oklab, transparent, ${colors.accent} 12%)`;
+const BLOCKING_BG = `color-mix(in oklab, transparent, ${colors.warning} 14%)`;
+const BLOCKING_BORDER = `color-mix(in oklab, transparent, ${colors.warning} 34%)`;
 
 const isSafeHttpUrl = (value: string | undefined): value is string => {
   if (!value) return false;
@@ -27,100 +35,18 @@ const styles = stylex.create({
   root: {
     display: 'flex',
     flexDirection: 'column',
-    gap: space[3],
+    gap: space[4],
     minWidth: 0,
-    paddingBlock: space[1],
-  },
-  header: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: 4,
-    minWidth: 0,
-  },
-  eyebrow: {
-    fontSize: text.captionSize,
-    lineHeight: text.captionLeading,
-    color: colors.secondaryLabel,
-  },
-  title: {
-    margin: 0,
-    fontSize: text.headlineSize,
-    lineHeight: text.headlineLeading,
-    fontWeight: 600,
-    color: colors.label,
-    overflowWrap: 'anywhere',
+    paddingBlock: space[4],
+    paddingInline: { default: space[6], [NARROW]: space[3] },
   },
   body: {
+    margin: 0,
     fontSize: text.subheadlineSize,
-    lineHeight: text.subheadlineLeading,
+    lineHeight: 1.55,
     color: colors.label,
     whiteSpace: 'pre-wrap',
     overflowWrap: 'anywhere',
-  },
-  options: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: space[2],
-  },
-  option: {
-    display: 'flex',
-    flexDirection: 'column',
-    alignItems: 'flex-start',
-    gap: 2,
-    paddingBlock: space[2],
-    paddingInline: space[3],
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: colors.separator,
-    borderRadius: radius.medium,
-    cornerShape: corner.shape,
-    backgroundColor: {
-      default: colors.secondaryBackground,
-      ':hover': colors.hoverFill,
-    },
-    textAlign: 'start',
-    cursor: 'pointer',
-  },
-  optionPrimary: {
-    borderColor: colors.accent,
-  },
-  optionLabel: {
-    fontSize: text.subheadlineSize,
-    lineHeight: text.subheadlineLeading,
-    fontWeight: 500,
-    color: colors.label,
-  },
-  optionDescription: {
-    fontSize: text.captionSize,
-    lineHeight: text.captionLeading,
-    color: colors.secondaryLabel,
-  },
-  note: {
-    minHeight: 64,
-    paddingBlock: space[2],
-    paddingInline: space[3],
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: colors.separator,
-    borderRadius: radius.medium,
-    cornerShape: corner.shape,
-    backgroundColor: colors.wellBackground,
-    color: colors.label,
-    fontFamily: 'inherit',
-    fontSize: text.footnoteSize,
-    lineHeight: text.footnoteLeading,
-    resize: 'vertical',
-  },
-  actions: {
-    display: 'flex',
-    flexWrap: 'wrap',
-    gap: space[2],
-    alignItems: 'center',
-  },
-  error: {
-    fontSize: text.footnoteSize,
-    lineHeight: text.footnoteLeading,
-    color: colors.destructive,
   },
   metaRow: {
     display: 'flex',
@@ -131,21 +57,188 @@ const styles = stylex.create({
   metaChip: {
     display: 'inline-flex',
     alignItems: 'center',
-    paddingBlock: 2,
+    gap: 5,
+    height: 24,
     paddingInline: space[2],
     borderWidth: 1,
     borderStyle: 'solid',
     borderColor: colors.separator,
-    borderRadius: radius.medium,
-    cornerShape: corner.shape,
+    borderRadius: radius.full,
+    cornerShape: corner.round,
     backgroundColor: colors.secondaryBackground,
     color: colors.secondaryLabel,
     fontSize: text.captionSize,
     lineHeight: text.captionLeading,
+    fontWeight: 500,
+    whiteSpace: 'nowrap',
+  },
+  metaChipBlocking: {
+    backgroundColor: BLOCKING_BG,
+    borderColor: BLOCKING_BORDER,
+    color: colors.warning,
   },
   metaLink: {
     cursor: 'pointer',
+    fontFamily: 'inherit',
     color: colors.accent,
+    backgroundColor: {
+      default: ACCENT_SURFACE,
+      ':hover': ACCENT_BADGE_BG,
+    },
+    borderColor: ACCENT_BORDER,
+  },
+  metaMono: {
+    fontFamily:
+      'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace',
+    fontSize: '0.6875rem',
+    letterSpacing: '-0.01em',
+  },
+  options: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[2],
+  },
+  option: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'flex-start',
+    gap: 3,
+    width: '100%',
+    paddingBlock: space[2.5],
+    paddingInline: space[3.5],
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    borderRadius: radius.large,
+    cornerShape: corner.shape,
+    backgroundColor: {
+      default: colors.secondaryBackground,
+      ':hover': colors.hoverFill,
+    },
+    fontFamily: 'inherit',
+    textAlign: 'start',
+    cursor: 'pointer',
+    transitionProperty: 'background-color, border-color',
+    transitionDuration: '120ms',
+  },
+  optionPrimary: {
+    backgroundColor: {
+      default: ACCENT_SURFACE,
+      ':hover': ACCENT_BADGE_BG,
+    },
+    borderColor: ACCENT_BORDER,
+  },
+  optionHeader: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
+    width: '100%',
+    minWidth: 0,
+  },
+  optionLabel: {
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+    fontWeight: 600,
+    color: colors.label,
+    overflowWrap: 'anywhere',
+  },
+  recommendedBadge: {
+    flexShrink: 0,
+    display: 'inline-flex',
+    alignItems: 'center',
+    height: 18,
+    paddingInline: 7,
+    borderRadius: radius.full,
+    cornerShape: corner.round,
+    backgroundColor: ACCENT_BADGE_BG,
+    color: colors.accent,
+    fontSize: '0.6875rem',
+    lineHeight: 1,
+    fontWeight: 600,
+  },
+  optionDescription: {
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: colors.secondaryLabel,
+    overflowWrap: 'anywhere',
+  },
+  note: {
+    boxSizing: 'border-box',
+    width: '100%',
+    minHeight: 72,
+    paddingBlock: space[2.5],
+    paddingInline: space[3],
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: {
+      default: colors.separator,
+      ':focus': colors.accent,
+    },
+    borderRadius: radius.large,
+    cornerShape: corner.shape,
+    backgroundColor: colors.wellBackground,
+    color: colors.label,
+    fontFamily: 'inherit',
+    fontSize: text.footnoteSize,
+    lineHeight: 1.5,
+    resize: 'vertical',
+    outlineStyle: 'none',
+  },
+  footer: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
+    paddingTop: space[3],
+    borderTopWidth: 1,
+    borderTopStyle: 'solid',
+    borderTopColor: colors.separator,
+  },
+  footerLeft: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: space[2],
+    minWidth: 0,
+  },
+  snoozeGroup: {
+    display: 'inline-flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: space[1],
+  },
+  snoozeLabel: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 4,
+    marginInlineStart: space[1],
+    marginInlineEnd: 2,
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    color: colors.tertiaryLabel,
+  },
+  domainCallout: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[2],
+    paddingBlock: space[3],
+    paddingInline: space[3.5],
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    borderRadius: radius.large,
+    cornerShape: corner.shape,
+    backgroundColor: colors.secondaryBackground,
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: colors.secondaryLabel,
+  },
+  error: {
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: colors.destructive,
   },
 });
 
@@ -163,17 +256,18 @@ const snoozeUntil = (preset: 'hour' | 'tomorrow' | 'monday'): number => {
   return date.getTime();
 };
 
+const shortSha = (sha: string): string => sha.trim().slice(0, 8);
+
 export function BotInboxDetailView({
   card,
   workspaceId,
   machineId,
-  onOpenBot,
   onDone,
 }: {
   card: BotInboxCardDoc;
   workspaceId: WorkspaceId;
   machineId: MachineId;
-  onOpenBot: () => void;
+  onOpenBot?: () => void;
   onDone: () => void;
 }) {
   const { t } = useTranslation();
@@ -204,28 +298,43 @@ export function BotInboxDetailView({
     onDone();
   };
 
+  const effortLabel =
+    card.effort === 'quick'
+      ? t('inbox.bot.effortQuick', 'Quick')
+      : card.effort === 'short'
+        ? t('inbox.bot.effortShort', 'Short')
+        : card.effort === 'deep'
+          ? t('inbox.bot.effortDeep', 'Deep')
+          : null;
+
+  const hasMeta = Boolean(
+    effortLabel ||
+    card.urgency === 'blocking' ||
+    card.urgency === 'low' ||
+    card.subject?.url ||
+    card.subject?.headSha ||
+    card.tickets?.length ||
+    card.connections?.length
+  );
+
   return (
     <div {...stylex.props(styles.root)} data-bot-inbox-detail="">
-      <div {...stylex.props(styles.header)}>
-        <span {...stylex.props(styles.eyebrow)}>
-          {t('bot.needsYouIsland.peekEyebrow', 'Needs your call')}
-        </span>
-        <h3 {...stylex.props(styles.title)}>{card.title}</h3>
-      </div>
       {card.summary || card.details ? (
-        <div {...stylex.props(styles.body)}>{card.details || card.summary}</div>
+        <p {...stylex.props(styles.body)}>{card.details || card.summary}</p>
       ) : null}
-      {card.effort ||
-      card.urgency === 'blocking' ||
-      card.urgency === 'low' ||
-      card.subject?.url ||
-      card.tickets?.length ||
-      card.connections?.length ? (
+
+      {hasMeta ? (
         <div {...stylex.props(styles.metaRow)} data-bot-inbox-meta="">
-          {card.urgency === 'blocking' || card.urgency === 'low' ? (
-            <span {...stylex.props(styles.metaChip)}>{card.urgency}</span>
+          {card.urgency === 'blocking' ? (
+            <span {...stylex.props(styles.metaChip, styles.metaChipBlocking)}>
+              {t('inbox.bot.blocking', 'Blocking')}
+            </span>
+          ) : card.urgency === 'low' ? (
+            <span {...stylex.props(styles.metaChip)}>
+              {t('inbox.bot.lowPriority', 'Low priority')}
+            </span>
           ) : null}
-          {card.effort ? <span {...stylex.props(styles.metaChip)}>{card.effort}</span> : null}
+          {effortLabel ? <span {...stylex.props(styles.metaChip)}>{effortLabel}</span> : null}
           {card.subject?.url ? (
             isSafeHttpUrl(card.subject.url) ? (
               <button
@@ -233,9 +342,12 @@ export function BotInboxDetailView({
                 onClick={() => void openExternalUrl(card.subject!.url!)}
                 {...stylex.props(styles.metaChip, styles.metaLink)}
               >
-                {card.subject.approvalLabel ||
-                  card.subject.filename ||
-                  card.subject.kind.toUpperCase()}
+                <span>
+                  {card.subject.approvalLabel ||
+                    card.subject.filename ||
+                    card.subject.kind.toUpperCase()}
+                </span>
+                <ExternalLink size={11} aria-hidden="true" />
               </button>
             ) : card.subject.approvalLabel || card.subject.filename ? (
               <span {...stylex.props(styles.metaChip)}>
@@ -243,8 +355,13 @@ export function BotInboxDetailView({
               </span>
             ) : null
           ) : null}
+          {card.subject?.headSha ? (
+            <span {...stylex.props(styles.metaChip, styles.metaMono)}>
+              {shortSha(card.subject.headSha)}
+            </span>
+          ) : null}
           {card.tickets?.map((ticket) => (
-            <span key={ticket} {...stylex.props(styles.metaChip)}>
+            <span key={ticket} {...stylex.props(styles.metaChip, styles.metaMono)}>
               {ticket}
             </span>
           ))}
@@ -255,20 +372,22 @@ export function BotInboxDetailView({
           ))}
         </div>
       ) : null}
+
       {card.attachments?.length ? (
         <BotAttachmentList
           attachments={card.attachments}
           sessionId={card.sourceSessionId as never}
         />
       ) : null}
+
       {isDomain ? (
-        <div {...stylex.props(styles.body)}>
+        <div {...stylex.props(styles.domainCallout)}>
           {t('inbox.bot.domainOwned', 'This card is handled in its own surface.')}
         </div>
       ) : (
         <>
           {card.options?.length ? (
-            <div {...stylex.props(styles.options)}>
+            <div {...stylex.props(styles.options)} role="group">
               {card.options.map((option) => (
                 <button
                   key={option.id}
@@ -279,7 +398,14 @@ export function BotInboxDetailView({
                   }
                   {...stylex.props(styles.option, option.recommended && styles.optionPrimary)}
                 >
-                  <span {...stylex.props(styles.optionLabel)}>{option.label}</span>
+                  <span {...stylex.props(styles.optionHeader)}>
+                    <span {...stylex.props(styles.optionLabel)}>{option.label}</span>
+                    {option.recommended ? (
+                      <span {...stylex.props(styles.recommendedBadge)}>
+                        {t('inbox.bot.recommended', 'Recommended')}
+                      </span>
+                    ) : null}
+                  </span>
                   {option.description ? (
                     <span {...stylex.props(styles.optionDescription)}>{option.description}</span>
                   ) : null}
@@ -287,61 +413,71 @@ export function BotInboxDetailView({
               ))}
             </div>
           ) : null}
+
           <textarea
             value={note}
             onChange={(event) => setNote(event.target.value)}
             placeholder={t('inbox.bot.notePlaceholder', 'Add a note or answer…')}
             {...stylex.props(styles.note)}
           />
-          <div {...stylex.props(styles.actions)}>
-            <Button
-              size="small"
-              variant="secondary"
-              disabled={busy || note.trim().length === 0}
-              onClick={() => void run({ kind: 'resolve', cardId: card.id, note: note.trim() })}
-            >
-              {t('inbox.bot.reply', 'Reply')}
-            </Button>
-            <Button
-              size="small"
-              variant="secondary"
-              disabled={busy}
-              onClick={() =>
-                void run({ kind: 'snooze', cardId: card.id, until: snoozeUntil('hour') })
-              }
-            >
-              {t('inbox.bot.snoozeHour', 'Snooze 1 hour')}
-            </Button>
-            <Button
-              size="small"
-              variant="secondary"
-              disabled={busy}
-              onClick={() =>
-                void run({ kind: 'snooze', cardId: card.id, until: snoozeUntil('tomorrow') })
-              }
-            >
-              {t('inbox.bot.snoozeTomorrow', 'Tomorrow')}
-            </Button>
-            <Button
-              size="small"
-              variant="secondary"
-              disabled={busy}
-              onClick={() =>
-                void run({ kind: 'snooze', cardId: card.id, until: snoozeUntil('monday') })
-              }
-            >
-              {t('inbox.bot.snoozeMonday', 'Monday')}
-            </Button>
-            {card.status === 'snoozed' ? (
+
+          <div {...stylex.props(styles.footer)}>
+            <div {...stylex.props(styles.footerLeft)}>
               <Button
                 size="small"
-                variant="secondary"
-                disabled={busy}
-                onClick={() => void run({ kind: 'unsnooze', cardId: card.id })}
+                variant={note.trim().length > 0 ? 'primary' : 'secondary'}
+                disabled={busy || note.trim().length === 0}
+                onClick={() => void run({ kind: 'resolve', cardId: card.id, note: note.trim() })}
               >
-                {t('inbox.bot.unsnooze', 'Unsnooze')}
+                {t('inbox.bot.reply', 'Reply')}
               </Button>
-            ) : null}
+              <div {...stylex.props(styles.snoozeGroup)}>
+                <span {...stylex.props(styles.snoozeLabel)}>
+                  <Clock size={12} aria-hidden="true" />
+                  {t('inbox.bot.snoozeLabel', 'Snooze')}
+                </span>
+                <Button
+                  size="small"
+                  variant="secondary"
+                  disabled={busy}
+                  onClick={() =>
+                    void run({ kind: 'snooze', cardId: card.id, until: snoozeUntil('hour') })
+                  }
+                >
+                  {t('inbox.bot.snoozeOneHour', '1h')}
+                </Button>
+                <Button
+                  size="small"
+                  variant="secondary"
+                  disabled={busy}
+                  onClick={() =>
+                    void run({ kind: 'snooze', cardId: card.id, until: snoozeUntil('tomorrow') })
+                  }
+                >
+                  {t('inbox.bot.snoozeTomorrow', 'Tomorrow')}
+                </Button>
+                <Button
+                  size="small"
+                  variant="secondary"
+                  disabled={busy}
+                  onClick={() =>
+                    void run({ kind: 'snooze', cardId: card.id, until: snoozeUntil('monday') })
+                  }
+                >
+                  {t('inbox.bot.snoozeMonday', 'Monday')}
+                </Button>
+                {card.status === 'snoozed' ? (
+                  <Button
+                    size="small"
+                    variant="secondary"
+                    disabled={busy}
+                    onClick={() => void run({ kind: 'unsnooze', cardId: card.id })}
+                  >
+                    {t('inbox.bot.unsnooze', 'Unsnooze')}
+                  </Button>
+                ) : null}
+              </div>
+            </div>
             <Button
               size="small"
               variant="ghost"
@@ -353,18 +489,7 @@ export function BotInboxDetailView({
           </div>
         </>
       )}
-      <div {...stylex.props(styles.actions)}>
-        <Button
-          size="small"
-          variant="secondary"
-          onClick={() => {
-            onOpenBot();
-            onDone();
-          }}
-        >
-          {t('inbox.openConversation', 'Open conversation')}
-        </Button>
-      </div>
+
       {error ? <div {...stylex.props(styles.error)}>{error}</div> : null}
     </div>
   );

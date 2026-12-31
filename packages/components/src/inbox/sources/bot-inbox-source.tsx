@@ -51,11 +51,9 @@ export function projectBotInboxCards(args: {
       urgency: lowNotice ? 'notice' : 'action',
       dedupeKey: `bot-inbox:${card.id}`,
       priority: isSnoozed ? card.priority - 500 : card.priority + (card.isBlocking ? 1000 : 0),
-      eyebrow: `${bot?.name ?? card.botId} · ${
-        isSnoozed
-          ? snoozeBadge
-          : args.translate('bot.needsYouIsland.peekEyebrow', 'Needs your call')
-      }`,
+      eyebrow: isSnoozed
+        ? (bot?.name ?? card.botId)
+        : `${bot?.name ?? card.botId} · ${args.translate('bot.needsYouIsland.peekEyebrow', 'Needs your call')}`,
       title: card.title,
       ...(subtitle ? { subtitle } : {}),
       ...(snoozeBadge ? { badge: snoozeBadge } : {}),

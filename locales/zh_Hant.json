@@ -11109,12 +11109,17 @@
   "inbox.bot.snoozeHour": "延后 1 小时",
   "inbox.bot.unsnooze": "取消延后",
   "inbox.bot.dismiss": "忽略",
-  "inbox": {
-    "bot": {
-      "snoozeTomorrow": "明天",
-      "snoozeMonday": "週一",
-      "onHoldBadge": "暫緩中",
-      "snoozedBadge": "已延後"
-    }
-  }
+  "inbox.bot.snoozeTomorrow": "明天",
+  "inbox.bot.snoozeMonday": "週一",
+  "inbox.bot.onHoldBadge": "暫緩中",
+  "inbox.bot.snoozedBadge": "已延後",
+  "inbox.bot.recommended": "推薦",
+  "inbox.bot.blocking": "阻塞",
+  "inbox.bot.lowPriority": "低優先級",
+  "inbox.bot.effortQuick": "很快",
+  "inbox.bot.effortShort": "簡短",
+  "inbox.bot.effortDeep": "較耗時",
+  "inbox.bot.snoozeLabel": "延後",
+  "inbox.bot.snoozeOneHour": "1 小時",
+  "inbox.bot.openPr": "開啟 PR"
 }
