@@ -72,6 +72,11 @@ import type {
   CanonicalAutomationConfigureCommandResult,
   CanonicalBotRow,
   CanonicalCatalogCreateCommandResult,
+  CanonicalAcpCommandSummary,
+  CanonicalAcpConfigOption,
+  CanonicalAcpConfigOptionChoice,
+  CanonicalAcpModelSummary,
+  CanonicalAcpSessionModeSummary,
   CanonicalCatalogDeleteCommandResult,
   CanonicalCatalogEntityKind,
   CanonicalCatalogUpdateCommandResult,
@@ -1162,21 +1167,283 @@ function unwrapWorkspaceCatalogRow(row: CanonicalRow): CanonicalWorkspaceCatalog
   return entry as unknown as CanonicalWorkspaceCatalogRow
 }
 
+function parseOptionalString(
+  value: unknown
+): { ok: true; value: string | undefined } | { ok: false } {
+  if (value === undefined) return { ok: true, value: undefined }
+  if (typeof value !== 'string') return { ok: false }
+  return { ok: true, value }
+}
+
+function parseOptionalBool(
+  value: unknown
+): { ok: true; value: boolean | undefined } | { ok: false } {
+  if (value === undefined) return { ok: true, value: undefined }
+  if (typeof value !== 'boolean') return { ok: false }
+  return { ok: true, value }
+}
+
+function parseOptionalNonNegativeInt(
+  value: unknown
+): { ok: true; value: number | undefined } | { ok: false } {
+  if (value === undefined) return { ok: true, value: undefined }
+  if (!isNonNegativeInt(value)) return { ok: false }
+  return { ok: true, value }
+}
+
+function parseAcpSessionModes(value: unknown): readonly CanonicalAcpSessionModeSummary[] | null {
+  if (!Array.isArray(value)) return null
+  const out: CanonicalAcpSessionModeSummary[] = []
+  for (const item of value) {
+    if (!isPlainRecord(item) || !isNonEmptyString(item.id) || typeof item.name !== 'string') {
+      return null
+    }
+    const desc = parseOptionalString(item.description)
+    if (!desc.ok) return null
+    out.push({
+      id: item.id,
+      name: item.name,
+      ...(desc.value !== undefined ? { description: desc.value } : {})
+    })
+  }
+  return out
+}
+
+function parseAcpModels(value: unknown): readonly CanonicalAcpModelSummary[] | null {
+  if (!Array.isArray(value)) return null
+  const out: CanonicalAcpModelSummary[] = []
+  for (const item of value) {
+    if (!isPlainRecord(item) || !isNonEmptyString(item.modelId) || typeof item.name !== 'string') {
+      return null
+    }
+    const desc = parseOptionalString(item.description)
+    if (!desc.ok) return null
+    out.push({
+      modelId: item.modelId,
+      name: item.name,
+      ...(desc.value !== undefined ? { description: desc.value } : {})
+    })
+  }
+  return out
+}
+
+function parseAcpConfigOptionChoices(
+  value: unknown
+): readonly CanonicalAcpConfigOptionChoice[] | null {
+  if (!Array.isArray(value)) return null
+  const out: CanonicalAcpConfigOptionChoice[] = []
+  for (const item of value) {
+    if (!isPlainRecord(item) || !isNonEmptyString(item.value) || typeof item.name !== 'string') {
+      return null
+    }
+    const desc = parseOptionalString(item.description)
+    if (!desc.ok) return null
+    out.push({
+      value: item.value,
+      name: item.name,
+      ...(desc.value !== undefined ? { description: desc.value } : {})
+    })
+  }
+  return out
+}
+
+function parseAcpConfigOptions(value: unknown): readonly CanonicalAcpConfigOption[] | null {
+  if (!Array.isArray(value)) return null
+  const out: CanonicalAcpConfigOption[] = []
+  for (const item of value) {
+    if (!isPlainRecord(item) || !isNonEmptyString(item.id) || typeof item.name !== 'string') {
+      return null
+    }
+    const category = parseOptionalString(item.category)
+    const currentValue = parseOptionalString(item.currentValue)
+    if (!category.ok || !currentValue.ok) return null
+    let options: readonly CanonicalAcpConfigOptionChoice[] | undefined
+    if (item.options !== undefined) {
+      const parsedOptions = parseAcpConfigOptionChoices(item.options)
+      if (!parsedOptions) return null
+      options = parsedOptions
+    }
+    out.push({
+      id: item.id,
+      name: item.name,
+      ...(category.value !== undefined ? { category: category.value } : {}),
+      ...(currentValue.value !== undefined ? { currentValue: currentValue.value } : {}),
+      ...(options !== undefined ? { options } : {})
+    })
+  }
+  return out
+}
+
+function parseAcpCommands(value: unknown): readonly CanonicalAcpCommandSummary[] | null {
+  if (!Array.isArray(value)) return null
+  const out: CanonicalAcpCommandSummary[] = []
+  for (const item of value) {
+    if (!isPlainRecord(item) || !isNonEmptyString(item.name)) return null
+    const desc = parseOptionalString(item.description)
+    if (!desc.ok) return null
+    out.push({
+      name: item.name,
+      ...(desc.value !== undefined ? { description: desc.value } : {})
+    })
+  }
+  return out
+}
+
+function parseCanonicalMachineFlockRow(entry: unknown): CanonicalMachineFlockRow | null {
+  if (!isPlainRecord(entry) || !isNonEmptyString(entry.id) || typeof entry.kind !== 'string') {
+    return null
+  }
+  switch (entry.kind) {
+    case 'agentConfig':
+    case 'localProject':
+    case 'dotlodyPath':
+    case 'capability':
+      return entry as unknown as CanonicalMachineFlockRow
+    case 'acpCapability': {
+      if (
+        !isNonEmptyString(entry.machineId) ||
+        !isNonEmptyString(entry.cliType) ||
+        !isNonEmptyString(entry.agentType) ||
+        !isNonNegativeInt(entry.fetchedAt) ||
+        !isNonNegativeInt(entry.revision)
+      ) {
+        return null
+      }
+      const cacheVersion = parseOptionalNonNegativeInt(entry.cacheVersion)
+      const provenance = parseOptionalString(entry.provenance)
+      const sourceVersion = parseOptionalString(entry.sourceVersion)
+      const acknowledgedSteer = parseOptionalBool(entry.acknowledgedSteer)
+      const sessionFork = parseOptionalBool(entry.sessionFork)
+      const sessionTitle = parseOptionalBool(entry.sessionTitle)
+      const systemPrompt = parseOptionalBool(entry.systemPrompt)
+      const sessionForkWorktree = parseOptionalBool(entry.sessionForkWorktree)
+      if (
+        !cacheVersion.ok ||
+        !provenance.ok ||
+        !sourceVersion.ok ||
+        !acknowledgedSteer.ok ||
+        !sessionFork.ok ||
+        !sessionTitle.ok ||
+        !systemPrompt.ok ||
+        !sessionForkWorktree.ok
+      ) {
+        return null
+      }
+      let goalActions: readonly string[] | undefined
+      if (entry.goalActions !== undefined) {
+        if (!Array.isArray(entry.goalActions) || !entry.goalActions.every(isNonEmptyString)) {
+          return null
+        }
+        goalActions = [...entry.goalActions]
+      }
+      let modes: readonly CanonicalAcpSessionModeSummary[] | undefined
+      if (entry.modes !== undefined) {
+        const parsed = parseAcpSessionModes(entry.modes)
+        if (!parsed) return null
+        modes = parsed
+      }
+      let models: readonly CanonicalAcpModelSummary[] | undefined
+      if (entry.models !== undefined) {
+        const parsed = parseAcpModels(entry.models)
+        if (!parsed) return null
+        models = parsed
+      }
+      let configOptions: readonly CanonicalAcpConfigOption[] | undefined
+      if (entry.configOptions !== undefined) {
+        const parsed = parseAcpConfigOptions(entry.configOptions)
+        if (!parsed) return null
+        configOptions = parsed
+      }
+      let availableCommands: readonly CanonicalAcpCommandSummary[] | undefined
+      if (entry.availableCommands !== undefined) {
+        const parsed = parseAcpCommands(entry.availableCommands)
+        if (!parsed) return null
+        availableCommands = parsed
+      }
+      return {
+        kind: 'acpCapability',
+        id: entry.id,
+        machineId: entry.machineId,
+        cliType: entry.cliType,
+        agentType: entry.agentType,
+        ...(cacheVersion.value !== undefined ? { cacheVersion: cacheVersion.value } : {}),
+        ...(provenance.value !== undefined ? { provenance: provenance.value } : {}),
+        ...(sourceVersion.value !== undefined ? { sourceVersion: sourceVersion.value } : {}),
+        ...(acknowledgedSteer.value !== undefined
+          ? { acknowledgedSteer: acknowledgedSteer.value }
+          : {}),
+        ...(sessionFork.value !== undefined ? { sessionFork: sessionFork.value } : {}),
+        ...(sessionTitle.value !== undefined ? { sessionTitle: sessionTitle.value } : {}),
+        ...(systemPrompt.value !== undefined ? { systemPrompt: systemPrompt.value } : {}),
+        ...(sessionForkWorktree.value !== undefined
+          ? { sessionForkWorktree: sessionForkWorktree.value }
+          : {}),
+        ...(goalActions !== undefined ? { goalActions } : {}),
+        ...(modes !== undefined ? { modes } : {}),
+        ...(models !== undefined ? { models } : {}),
+        ...(configOptions !== undefined ? { configOptions } : {}),
+        ...(availableCommands !== undefined ? { availableCommands } : {}),
+        fetchedAt: entry.fetchedAt,
+        revision: entry.revision
+      }
+    }
+    case 'providerSetup': {
+      if (
+        !isNonEmptyString(entry.machineId) ||
+        !isNonEmptyString(entry.provider) ||
+        !isNonEmptyString(entry.status) ||
+        !isNonNegativeInt(entry.updatedAtMs) ||
+        !isNonNegativeInt(entry.revision)
+      ) {
+        return null
+      }
+      return {
+        kind: 'providerSetup',
+        id: entry.id,
+        machineId: entry.machineId,
+        provider: entry.provider,
+        status: entry.status,
+        updatedAtMs: entry.updatedAtMs,
+        revision: entry.revision
+      }
+    }
+    case 'rateLimit': {
+      if (
+        !isNonEmptyString(entry.machineId) ||
+        !isNonEmptyString(entry.limitId) ||
+        !isNonEmptyString(entry.status) ||
+        !isNonNegativeInt(entry.updatedAtMs) ||
+        !isNonNegativeInt(entry.revision)
+      ) {
+        return null
+      }
+      const agentConfigId = parseOptionalString(entry.agentConfigId)
+      const cliType = parseOptionalString(entry.cliType)
+      const resetAtMs = parseOptionalNonNegativeInt(entry.resetAtMs)
+      if (!agentConfigId.ok || !cliType.ok || !resetAtMs.ok) return null
+      return {
+        kind: 'rateLimit',
+        id: entry.id,
+        machineId: entry.machineId,
+        ...(agentConfigId.value !== undefined ? { agentConfigId: agentConfigId.value } : {}),
+        ...(cliType.value !== undefined ? { cliType: cliType.value } : {}),
+        limitId: entry.limitId,
+        status: entry.status,
+        ...(resetAtMs.value !== undefined ? { resetAtMs: resetAtMs.value } : {}),
+        updatedAtMs: entry.updatedAtMs,
+        revision: entry.revision
+      }
+    }
+    default:
+      return null
+  }
+}
+
 function unwrapMachineFlockRow(row: CanonicalRow): CanonicalMachineFlockRow | null {
   const detail = row.detail
   if (!isPlainRecord(detail) || detail.kind === 'unavailable') return null
   if (detail.kind !== 'machineFlock' || !isPlainRecord(detail.entry)) return null
-  const entry = detail.entry
-  if (!isNonEmptyString(entry.id) || typeof entry.kind !== 'string') return null
-  if (
-    entry.kind !== 'agentConfig' &&
-    entry.kind !== 'localProject' &&
-    entry.kind !== 'dotlodyPath' &&
-    entry.kind !== 'capability'
-  ) {
-    return null
-  }
-  return entry as unknown as CanonicalMachineFlockRow
+  return parseCanonicalMachineFlockRow(detail.entry)
 }
 
 function unwrapScheduleRow(row: CanonicalRow): CanonicalScheduleRow | null {

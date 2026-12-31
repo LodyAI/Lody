@@ -6,7 +6,12 @@ import { Provider, createStore } from 'jotai';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ACP_CAPABILITY_CACHE_VERSION,
+  ACP_CAPABILITY_ROW_FAMILIES,
+  getMachineFlockAcpCapabilities,
+  getMachineFlockProviderSetups,
+  getMachineFlockRateLimits,
   getMachineRoomId,
+  getRateLimitEntryKey,
   getBuiltinRuntimeOverrideSourceVersionSuffix,
   type AcpCapabilityCacheEntry,
   machineFlockKeys,
@@ -1782,6 +1787,381 @@ describe('Machine Flock Phase 0 optimizations', () => {
       await flushMicrotasks();
       expect(openFlockDoc).not.toHaveBeenCalled();
       expect(failedFlags.at(-1)).toBe(true);
+      unmountCurrentRoot();
+    } finally {
+      setCanonicalWorkspaceTransportProvider(null);
+    }
+  });
+
+  it('projects all 7 canonical MachineFlock families (default undefined, explicit, and mixed ACP families) with zero openFlockDoc calls', async () => {
+    const workspaceId = 'ws-canonical-mf-all7' as WorkspaceId;
+    const machineId = 'machine-canon-all7' as MachineId;
+    const openFlockDoc = vi.fn(async () => {
+      throw new Error('should not open flock');
+    });
+    const recordedFamilies: Array<readonly string[] | undefined> = [];
+
+    setCanonicalWorkspaceTransportProvider({
+      createHistoryTransport: () => null,
+      createWorkspaceDataTransport: () => ({
+        readRuntimeState: async () => null,
+        watchWorkspaceCatalog: async () => ({ close: vi.fn() }),
+        watchMachineFlock: async (_mid, families, onEvent) => {
+          recordedFamilies.push(families);
+          onEvent({
+            kind: 'snapshot',
+            revision: 5,
+            consistency: 'live',
+            items: [
+              {
+                kind: 'agentConfig',
+                id: 'cfg-1',
+                machineId,
+                name: 'Claude',
+                agentType: 'claude',
+                cliType: 'builtin',
+                enabled: true,
+                hasAuth: true,
+                updatedAtMs: 100,
+                revision: 1,
+              },
+              {
+                kind: 'localProject',
+                id: 'proj-1',
+                machineId,
+                name: 'Lody',
+                enabled: true,
+                archived: false,
+                hasGit: true,
+                updatedAtMs: 101,
+                revision: 1,
+              },
+              {
+                kind: 'dotlodyPath',
+                id: 'dotlodyPath',
+                machineId,
+                label: 'dotlody',
+                relativePath: '.lody',
+                pathKind: 'dataDir',
+                exists: true,
+                revision: 1,
+              },
+              {
+                kind: 'capability',
+                id: 'cap-1',
+                machineId,
+                name: 'pty',
+                enabled: true,
+                status: 'ready',
+                revision: 1,
+              },
+              {
+                kind: 'acpCapability',
+                id: 'cfg-1',
+                machineId,
+                cliType: 'builtin',
+                agentType: 'claude',
+                cacheVersion: ACP_CAPABILITY_CACHE_VERSION,
+                provenance: 'runtime',
+                sourceVersion: 'builtin-claude-acp:1.0.0',
+                acknowledgedSteer: true,
+                sessionFork: true,
+                sessionTitle: true,
+                systemPrompt: true,
+                sessionForkWorktree: true,
+                goalActions: ['pause', 'resume'],
+                modes: [{ id: 'default', name: 'Default', description: 'Default mode' }],
+                models: [{ modelId: 'claude-sonnet-4', name: 'Sonnet 4' }],
+                configOptions: [
+                  {
+                    id: 'reasoning_effort',
+                    name: 'Thinking',
+                    category: 'thought_level',
+                    currentValue: 'high',
+                    options: [
+                      { value: 'low', name: 'Low' },
+                      { value: 'high', name: 'High', description: 'Thorough' },
+                    ],
+                  },
+                  {
+                    id: 'fast_mode',
+                    name: 'Fast Mode',
+                    currentValue: 'true',
+                  },
+                  {
+                    id: 'model',
+                    name: 'Model',
+                    category: 'model',
+                    currentValue: 'true',
+                    options: [],
+                  },
+                ],
+                availableCommands: [{ name: 'help', description: 'Show help' }],
+                fetchedAt: 999,
+                revision: 5,
+              },
+              {
+                kind: 'providerSetup',
+                id: 'setup-1',
+                machineId,
+                provider: 'sorbet',
+                status: 'awaiting-auth',
+                updatedAtMs: 500,
+                revision: 2,
+              },
+              {
+                kind: 'rateLimit',
+                id: 'codex::codex',
+                machineId,
+                cliType: 'codex',
+                limitId: 'codex',
+                status: 'limited',
+                resetAtMs: 1700000000000,
+                updatedAtMs: 600,
+                revision: 3,
+              },
+              {
+                kind: 'rateLimit',
+                id: 'provider::cfg-1::claude::claude',
+                machineId,
+                agentConfigId: 'cfg-1',
+                cliType: 'claude',
+                limitId: 'claude',
+                status: 'ok',
+                updatedAtMs: 601,
+                revision: 4,
+              },
+            ],
+          });
+          return { close: vi.fn() };
+        },
+        watchSchedules: async () => ({ close: vi.fn() }),
+        watchBots: async () => ({ close: vi.fn() }),
+        watchInteractions: async () => ({ close: vi.fn() }),
+        readSessionMeta: async () => null,
+      }),
+    });
+
+    try {
+      const store = createStore();
+      const runtime = {
+        workspaceId,
+        workspaceSlug: 'canonical-mf-all7',
+        repo: { openFlockDoc },
+      } as unknown as WorkspaceRuntime;
+      store.set(runtimeAtom, runtime);
+
+      const snapshots: MachineFlockRowMap[] = [];
+      // 1. Default families: undefined -> canonical watch with undefined (all 7).
+      render(
+        createElement(
+          Provider,
+          { store },
+          createElement(RowsProbe, {
+            machineId,
+            onRows: (rows) => snapshots.push(rows),
+          })
+        )
+      );
+      await flushMicrotasks();
+
+      expect(openFlockDoc).not.toHaveBeenCalled();
+      expect(recordedFamilies[0]).toBeUndefined();
+
+      const rows = snapshots.at(-1) ?? {};
+      const acpCaps = getMachineFlockAcpCapabilities(rows);
+      expect(acpCaps['cfg-1']).toEqual({
+        cliType: 'builtin',
+        agentType: 'claude',
+        cacheVersion: ACP_CAPABILITY_CACHE_VERSION,
+        provenance: 'runtime',
+        sourceVersion: 'builtin-claude-acp:1.0.0',
+        acknowledgedSteer: true,
+        sessionFork: true,
+        sessionTitle: true,
+        systemPrompt: true,
+        sessionForkWorktree: true,
+        goalActions: ['pause', 'resume'],
+        modes: [{ id: 'default', name: 'Default', description: 'Default mode' }],
+        models: [{ modelId: 'claude-sonnet-4', name: 'Sonnet 4' }],
+        configOptions: [
+          {
+            id: 'reasoning_effort',
+            name: 'Thinking',
+            category: 'thought_level',
+            type: 'select',
+            currentValue: 'high',
+            options: [
+              { value: 'low', name: 'Low' },
+              { value: 'high', name: 'High', description: 'Thorough' },
+            ],
+          },
+          {
+            id: 'fast_mode',
+            name: 'Fast Mode',
+            type: 'boolean',
+            currentValue: true,
+            options: [],
+          },
+          {
+            id: 'model',
+            name: 'Model',
+            category: 'model',
+            type: 'select',
+            currentValue: 'true',
+            options: [],
+          },
+        ],
+        availableCommands: [{ name: 'help', description: 'Show help' }],
+        fetchedAt: 999,
+      });
+
+      const setups = getMachineFlockProviderSetups(rows);
+      expect(setups['setup-1' as AgentConfigId]).toMatchObject({
+        v: 1,
+        id: 'setup-1',
+        machineId,
+        status: 'awaiting-auth',
+        updatedAt: 500,
+        config: {
+          id: 'setup-1',
+          machineId,
+          agentType: 'sorbet',
+          cliType: 'builtin',
+        },
+      });
+
+      const limits = getMachineFlockRateLimits(rows);
+      expect(limits[getRateLimitEntryKey('codex', 'codex')]).toMatchObject({
+        limitId: 'codex',
+        status: 'limited',
+        resetAtMs: 1700000000000,
+        resetsAtEpochSeconds: 1700000000,
+      });
+      expect(
+        limits[getRateLimitEntryKey('claude', 'claude', 'cfg-1' as AgentConfigId)]
+      ).toMatchObject({
+        limitId: 'claude',
+        status: 'ok',
+      });
+      unmountCurrentRoot();
+
+      // 2. Explicit ['acpCapability', 'providerSetup', 'rateLimit'] -> zero openFlockDoc calls.
+      render(
+        createElement(
+          Provider,
+          { store },
+          createElement(RowsProbe, {
+            machineId,
+            families: ['acpCapability', 'providerSetup', 'rateLimit'],
+            onRows: () => undefined,
+          })
+        )
+      );
+      await flushMicrotasks();
+      expect(recordedFamilies[1]).toEqual(['acpCapability', 'providerSetup', 'rateLimit']);
+      expect(openFlockDoc).not.toHaveBeenCalled();
+      unmountCurrentRoot();
+
+      // 3. Mixed families (e.g. useResolvedMachineMeta / ACP_CAPABILITY_ROW_FAMILIES) -> filtered canonical families, zero openFlockDoc calls.
+      render(
+        createElement(
+          Provider,
+          { store },
+          createElement(RowsProbe, {
+            machineId,
+            families: [
+              'dotlodyPath',
+              'localProject',
+              'deleteLocalProjectCommand',
+              ...ACP_CAPABILITY_ROW_FAMILIES,
+              'rateLimit',
+            ],
+            onRows: () => undefined,
+          })
+        )
+      );
+      await flushMicrotasks();
+      expect(recordedFamilies[2]).toEqual([
+        'acpCapability',
+        'dotlodyPath',
+        'localProject',
+        'rateLimit',
+      ]);
+      expect(openFlockDoc).not.toHaveBeenCalled();
+      unmountCurrentRoot();
+
+      // 4. resyncMachineFlockRows uses canonical watchMachineFlock without openFlockDoc.
+      await resyncMachineFlockRows(runtime, machineId, { requireRemoteSync: true });
+      expect(openFlockDoc).not.toHaveBeenCalled();
+      expect(recordedFamilies[3]).toBeUndefined();
+    } finally {
+      setCanonicalWorkspaceTransportProvider(null);
+    }
+  });
+
+  it('falls back to openFlockDoc on canonical unsupported error', async () => {
+    const workspaceId = 'ws-canonical-mf-unsupported' as WorkspaceId;
+    const machineId = 'machine-canon-unsupported' as MachineId;
+    const openFlockDoc = vi.fn(async () => ({
+      flock: {
+        scan: vi.fn(() => [
+          {
+            key: machineFlockKeys.dotlodyPath(),
+            value: '/fallback/.lody',
+          },
+        ]),
+        subscribe: vi.fn(() => vi.fn()),
+      },
+      syncOnce: vi.fn(async () => ({
+        ok: true,
+        transports: [{ transportId: 'cloud', ok: true, failures: [] }],
+      })),
+      joinRoom: liveRoom(Promise.resolve()).joinRoom,
+    }));
+
+    setCanonicalWorkspaceTransportProvider({
+      createHistoryTransport: () => null,
+      createWorkspaceDataTransport: () => ({
+        readRuntimeState: async () => null,
+        watchWorkspaceCatalog: async () => ({ close: vi.fn() }),
+        watchMachineFlock: async () => {
+          throw Object.assign(new Error('not found'), { code: -32601 });
+        },
+        watchSchedules: async () => ({ close: vi.fn() }),
+        watchBots: async () => ({ close: vi.fn() }),
+        watchInteractions: async () => ({ close: vi.fn() }),
+        readSessionMeta: async () => null,
+      }),
+    });
+
+    try {
+      const store = createStore();
+      store.set(runtimeAtom, {
+        workspaceId,
+        workspaceSlug: 'canonical-mf-unsupported',
+        repo: { openFlockDoc },
+      } as unknown as WorkspaceRuntime);
+
+      const snapshots: MachineFlockRowMap[] = [];
+      render(
+        createElement(
+          Provider,
+          { store },
+          createElement(RowsProbe, {
+            machineId,
+            families: ['dotlodyPath'],
+            syncRemote: false,
+            onRows: (rows) => snapshots.push(rows),
+          })
+        )
+      );
+      await flushMicrotasks();
+
+      expect(openFlockDoc).toHaveBeenCalledTimes(1);
+      expect(
+        snapshots.at(-1)?.[serializeMachineFlockKey(machineFlockKeys.dotlodyPath())]?.value
+      ).toBe('/fallback/.lody');
       unmountCurrentRoot();
     } finally {
       setCanonicalWorkspaceTransportProvider(null);

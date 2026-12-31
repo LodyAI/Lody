@@ -415,6 +415,37 @@ export type CanonicalWorkspaceCatalogRow =
       readonly revision: number;
     };
 
+export interface CanonicalAcpSessionModeSummary {
+  readonly id: string;
+  readonly name: string;
+  readonly description?: string;
+}
+
+export interface CanonicalAcpModelSummary {
+  readonly modelId: string;
+  readonly name: string;
+  readonly description?: string;
+}
+
+export interface CanonicalAcpConfigOptionChoice {
+  readonly value: string;
+  readonly name: string;
+  readonly description?: string;
+}
+
+export interface CanonicalAcpConfigOption {
+  readonly id: string;
+  readonly name: string;
+  readonly category?: string;
+  readonly currentValue?: string;
+  readonly options?: readonly CanonicalAcpConfigOptionChoice[];
+}
+
+export interface CanonicalAcpCommandSummary {
+  readonly name: string;
+  readonly description?: string;
+}
+
 /**
  * Secret-free tagged union matching `lody-app-protocol::MachineFlockRow`.
  */
@@ -465,6 +496,49 @@ export type CanonicalMachineFlockRow =
       readonly enabled: boolean;
       readonly version?: string;
       readonly status: string;
+      readonly revision: number;
+    }
+  | {
+      readonly kind: 'acpCapability';
+      readonly id: string;
+      readonly machineId: string;
+      readonly cliType: string;
+      readonly agentType: string;
+      readonly cacheVersion?: number;
+      readonly provenance?: string;
+      readonly sourceVersion?: string;
+      readonly acknowledgedSteer?: boolean;
+      readonly sessionFork?: boolean;
+      readonly sessionTitle?: boolean;
+      readonly systemPrompt?: boolean;
+      readonly sessionForkWorktree?: boolean;
+      readonly goalActions?: readonly string[];
+      readonly modes?: readonly CanonicalAcpSessionModeSummary[];
+      readonly models?: readonly CanonicalAcpModelSummary[];
+      readonly configOptions?: readonly CanonicalAcpConfigOption[];
+      readonly availableCommands?: readonly CanonicalAcpCommandSummary[];
+      readonly fetchedAt: number;
+      readonly revision: number;
+    }
+  | {
+      readonly kind: 'providerSetup';
+      readonly id: string;
+      readonly machineId: string;
+      readonly provider: string;
+      readonly status: string;
+      readonly updatedAtMs: number;
+      readonly revision: number;
+    }
+  | {
+      readonly kind: 'rateLimit';
+      readonly id: string;
+      readonly machineId: string;
+      readonly agentConfigId?: string;
+      readonly cliType?: string;
+      readonly limitId: string;
+      readonly status: string;
+      readonly resetAtMs?: number;
+      readonly updatedAtMs: number;
       readonly revision: number;
     };
 
@@ -1117,4 +1191,10 @@ export function setCanonicalWorkspaceTransportProvider(
 
 export function getCanonicalWorkspaceTransportProvider(): CanonicalWorkspaceTransportProvider | null {
   return canonicalWorkspaceTransportProvider;
+}
+
+export function getCanonicalWorkspaceDataTransport(
+  workspaceId: string
+): CanonicalWorkspaceDataTransport | null {
+  return canonicalWorkspaceTransportProvider?.createWorkspaceDataTransport?.(workspaceId) ?? null;
 }

@@ -17,6 +17,7 @@ import { useSessionActions } from '@/hooks/use-session-actions';
 import { useStatusViewWritable } from '@/hooks/use-status-view-writable';
 import { pinnedDropBeforeId, statusViewSessionsFromMetas } from '@/lib/status-view-state';
 import { acquireWorkspaceCatalog, peekWorkspaceCatalog } from '@/lib/workspace-catalog-room';
+import { getCanonicalWorkspaceDataTransport } from '../providers/canonical-app-server-registry';
 
 const EMPTY_PIN_SECTIONS: readonly PinSection[] = Object.freeze([]);
 
@@ -26,7 +27,13 @@ const EMPTY_PIN_SECTIONS: readonly PinSection[] = Object.freeze([]);
  */
 export function useOptionalWorkspacePinSections(enabled: boolean): readonly PinSection[] {
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
-  const canSubscribe = enabled && typeof runtime?.repo?.openFlockDoc === 'function';
+  const canSubscribe =
+    enabled &&
+    Boolean(
+      runtime &&
+      (getCanonicalWorkspaceDataTransport(runtime.workspaceId)?.watchWorkspaceCatalog ||
+        typeof runtime.repo?.openFlockDoc === 'function')
+    );
   const [state, setState] = useState<{
     runtime: WorkspaceRuntime | null;
     pinSections: readonly PinSection[];

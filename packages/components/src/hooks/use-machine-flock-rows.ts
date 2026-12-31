@@ -7,8 +7,13 @@ import {
   readMachineFlockRowsFromFlock,
   serializeMachineFlockKey,
   type AcpCapabilityCacheEntry,
+  type AcpCommandSummary,
+  type AcpConfigOptionSummary,
+  type AgentConfigCliType,
   type AgentConfigId,
+  type AgentType,
   type BuiltinRuntimeOverrides,
+  type CliType,
   type MachineFlockEvent,
   type MachineFlockRowFamily,
   type MachineFlockRow,
@@ -16,6 +21,7 @@ import {
   type MachineFlockRowMap,
   type MachineId,
   type ReadMachineFlockRowsOptions,
+  type SessionGoalAction,
 } from '@lody/shared';
 import {
   applyMachineFlockRowEventsForMachineAtom,
@@ -28,8 +34,9 @@ import { deferredPostHog } from '@/lib/deferred-posthog';
 import { capturePostHogEvent } from '@/lib/posthog-analytics';
 import { readinessBinding } from '@/lib/room-readiness';
 import {
-  getCanonicalWorkspaceTransportProvider,
+  getCanonicalWorkspaceDataTransport,
   isCanonicalUnsupportedError,
+  type CanonicalDataWatchHandle,
   type CanonicalMachineFlockRow,
 } from '../providers/canonical-app-server-registry';
 
@@ -768,20 +775,28 @@ function mergeAppliedCapabilityOverrides(
   return result ?? rows;
 }
 
-const CANONICAL_MACHINE_FLOCK_FAMILIES: ReadonlySet<MachineFlockRowFamily> = new Set([
+const CANONICAL_MACHINE_FLOCK_FAMILIES: ReadonlySet<string> = new Set([
   'agentConfig',
   'localProject',
   'dotlodyPath',
+  'capability',
+  'acpCapability',
+  'providerSetup',
+  'rateLimit',
 ]);
 
-function supportsCanonicalMachineFlockFamilies(
+/**
+ * Resolves the family list to pass to `Query::MachineFlock`:
+ * - `undefined` / `[]`: `undefined` (all 7 canonical families).
+ * - non-empty list with at least one canonical family: filtered canonical families.
+ * - non-empty list with only non-canonical families (e.g. `sorbetStore`, `mcpReadiness`): `null`.
+ */
+function resolveCanonicalMachineFlockFamilies(
   families: readonly MachineFlockRowFamily[] | undefined
-): boolean {
-  return (
-    Array.isArray(families) &&
-    families.length > 0 &&
-    families.every((family) => CANONICAL_MACHINE_FLOCK_FAMILIES.has(family))
-  );
+): readonly string[] | undefined | null {
+  if (!families || families.length === 0) return undefined;
+  const supported = families.filter((family) => CANONICAL_MACHINE_FLOCK_FAMILIES.has(family));
+  return supported.length > 0 ? supported : null;
 }
 
 function projectCanonicalMachineFlockRows(
@@ -832,6 +847,121 @@ function projectCanonicalMachineFlockRows(
         map[serializeMachineFlockKey(key)] = {
           key,
           value: entry.relativePath,
+        } as unknown as MachineFlockRow;
+        break;
+      }
+      case 'acpCapability': {
+        const key = machineFlockKeys.acpCapability(entry.id as AgentConfigId);
+        const configOptions: AcpConfigOptionSummary[] | undefined = entry.configOptions?.map(
+          (option) => {
+            const options = (option.options ?? []).map((choice) => ({
+              value: choice.value,
+              name: choice.name,
+              ...(choice.description !== undefined ? { description: choice.description } : {}),
+            }));
+            const isBoolean =
+              options.length === 0 &&
+              option.category !== 'model' &&
+              (option.currentValue === 'true' || option.currentValue === 'false');
+            return {
+              id: option.id,
+              name: option.name,
+              ...(option.category !== undefined ? { category: option.category } : {}),
+              type: isBoolean ? ('boolean' as const) : ('select' as const),
+              currentValue: isBoolean
+                ? option.currentValue === 'true'
+                : (option.currentValue ?? options[0]?.value ?? ''),
+              options,
+            };
+          }
+        );
+        const availableCommands: AcpCommandSummary[] | undefined = entry.availableCommands?.map(
+          (cmd) => ({
+            name: cmd.name,
+            ...(cmd.description !== undefined ? { description: cmd.description } : {}),
+          })
+        );
+        const value: AcpCapabilityCacheEntry = {
+          cliType: entry.cliType as AgentConfigCliType,
+          agentType: entry.agentType as AgentType,
+          ...(entry.cacheVersion !== undefined ? { cacheVersion: entry.cacheVersion } : {}),
+          ...(entry.provenance === 'runtime' ? { provenance: 'runtime' as const } : {}),
+          ...(entry.sourceVersion !== undefined ? { sourceVersion: entry.sourceVersion } : {}),
+          ...(entry.acknowledgedSteer !== undefined
+            ? { acknowledgedSteer: entry.acknowledgedSteer }
+            : {}),
+          ...(entry.sessionFork !== undefined ? { sessionFork: entry.sessionFork } : {}),
+          ...(entry.sessionTitle !== undefined ? { sessionTitle: entry.sessionTitle } : {}),
+          ...(entry.systemPrompt !== undefined ? { systemPrompt: entry.systemPrompt } : {}),
+          ...(entry.sessionForkWorktree !== undefined
+            ? { sessionForkWorktree: entry.sessionForkWorktree }
+            : {}),
+          ...(entry.goalActions && entry.goalActions.length > 0
+            ? { goalActions: [...entry.goalActions] as SessionGoalAction[] }
+            : {}),
+          modes: (entry.modes ?? []).map((mode) => ({
+            id: mode.id,
+            name: mode.name,
+            ...(mode.description !== undefined ? { description: mode.description } : {}),
+          })),
+          models: (entry.models ?? []).map((model) => ({
+            modelId: model.modelId,
+            name: model.name,
+            ...(model.description !== undefined ? { description: model.description } : {}),
+          })),
+          ...(configOptions !== undefined ? { configOptions } : {}),
+          ...(availableCommands !== undefined ? { availableCommands } : {}),
+          fetchedAt: entry.fetchedAt,
+        };
+        map[serializeMachineFlockKey(key)] = {
+          key,
+          value,
+        } as unknown as MachineFlockRow;
+        break;
+      }
+      case 'providerSetup': {
+        const key = machineFlockKeys.providerSetup(entry.id as AgentConfigId);
+        map[serializeMachineFlockKey(key)] = {
+          key,
+          value: {
+            v: 1,
+            id: entry.id as AgentConfigId,
+            machineId: entry.machineId as MachineId,
+            provider: entry.provider,
+            config: {
+              id: entry.id as AgentConfigId,
+              machineId: entry.machineId as MachineId,
+              name: entry.provider,
+              agentType: entry.provider,
+              cliType: 'builtin',
+            },
+            status: entry.status,
+            attempt: 1,
+            createdAt: entry.updatedAtMs,
+            updatedAt: entry.updatedAtMs,
+          },
+        } as unknown as MachineFlockRow;
+        break;
+      }
+      case 'rateLimit': {
+        const cliType = entry.cliType ?? entry.limitId;
+        const key = entry.agentConfigId
+          ? machineFlockKeys.rateLimit(entry.agentConfigId as AgentConfigId, cliType, entry.limitId)
+          : machineFlockKeys.legacyRateLimit(cliType as CliType, entry.limitId);
+        map[serializeMachineFlockKey(key)] = {
+          key,
+          value: {
+            limitId: entry.limitId,
+            status: entry.status,
+            ...(entry.resetAtMs !== undefined
+              ? {
+                  resetAtMs: entry.resetAtMs,
+                  resetsAtEpochSeconds: Math.round(entry.resetAtMs / 1000),
+                }
+              : {}),
+            updatedAt: entry.updatedAtMs,
+            windows: [],
+          },
         } as unknown as MachineFlockRow;
         break;
       }
@@ -954,6 +1084,58 @@ export async function resyncMachineFlockRows(
   if (!runtime || !normalizedMachineId) return;
   applyRefreshedCapability(runtime, normalizedMachineId, options.refreshedCapability);
   const cacheKey = getMachineFlockRowsCacheKey(runtime.workspaceId, normalizedMachineId);
+  const dataTransport = getCanonicalWorkspaceDataTransport(runtime.workspaceId);
+  if (dataTransport?.watchMachineFlock) {
+    let fallbackToFlock = false;
+    try {
+      let syncedRemote = false;
+      let resolveFirst: (() => void) | null = null;
+      const firstSnapshot = new Promise<void>((resolve) => {
+        resolveFirst = resolve;
+      });
+      const watchHandle: CanonicalDataWatchHandle = await dataTransport.watchMachineFlock(
+        normalizedMachineId,
+        undefined,
+        (event) => {
+          if (event.kind === 'snapshot' || event.kind === 'replace') {
+            syncedRemote = event.consistency === 'live';
+            const projected = mergeAppliedCapabilityOverrides(
+              runtime,
+              normalizedMachineId,
+              undefined,
+              projectCanonicalMachineFlockRows(event.items)
+            );
+            notifyMachineFlockRowsCache(cacheKey, {
+              rows: projected,
+              mode: 'merge',
+              preserveExistingOnEmpty: true,
+              syncedRemote,
+            });
+            resolveFirst?.();
+            resolveFirst = null;
+          } else if (event.kind === 'closed' || event.kind === 'invalidated') {
+            resolveFirst?.();
+            resolveFirst = null;
+          }
+        }
+      );
+      try {
+        await firstSnapshot;
+      } finally {
+        await watchHandle.close();
+      }
+      if (options.requireRemoteSync && !syncedRemote) {
+        throw new Error(`Failed to sync Machine Flock rows for ${normalizedMachineId}`);
+      }
+      return;
+    } catch (error) {
+      if (!isCanonicalUnsupportedError(error)) {
+        throw error;
+      }
+      fallbackToFlock = true;
+    }
+    if (!fallbackToFlock) return;
+  }
   const handle = await openMachineFlockDoc(runtime, normalizedMachineId);
   const syncResult = await syncMachineFlockRowsOnce(cacheKey, handle, {
     force: true,
@@ -1217,12 +1399,12 @@ export function useMachineFlockRowsByMachineIdsState(
       void (async () => {
         addCleanup(subscribeMachineFlockRowsCache(cacheKey, publishSnapshot));
 
-        const dataTransport = supportsCanonicalMachineFlockFamilies(readOptions?.families)
-          ? getCanonicalWorkspaceTransportProvider()?.createWorkspaceDataTransport?.(
-              runtime.workspaceId
-            )
-          : undefined;
-        if (dataTransport) {
+        const canonicalFamilies = resolveCanonicalMachineFlockFamilies(readOptions?.families);
+        const dataTransport =
+          canonicalFamilies !== null
+            ? getCanonicalWorkspaceDataTransport(runtime.workspaceId)
+            : null;
+        if (dataTransport && canonicalFamilies !== null) {
           let fallbackToFlock = false;
           try {
             const entriesByKey = new Map<string, CanonicalMachineFlockRow>();
@@ -1239,6 +1421,17 @@ export function useMachineFlockRowsByMachineIdsState(
               keys.add(key);
             };
             const removeById = (id: string) => {
+              if (entriesByKey.delete(id)) {
+                const colonIdx = id.indexOf(':');
+                if (colonIdx !== -1) {
+                  const bareId = id.slice(colonIdx + 1);
+                  const keys = keysById.get(bareId);
+                  if (keys) {
+                    keys.delete(id);
+                    if (keys.size === 0) keysById.delete(bareId);
+                  }
+                }
+              }
               const keys = keysById.get(id);
               if (!keys) return;
               keysById.delete(id);
@@ -1263,7 +1456,7 @@ export function useMachineFlockRowsByMachineIdsState(
 
             const watchHandle = await dataTransport.watchMachineFlock(
               machineId,
-              readOptions?.families,
+              canonicalFamilies,
               (event) => {
                 if (!isCurrent()) return;
                 switch (event.kind) {

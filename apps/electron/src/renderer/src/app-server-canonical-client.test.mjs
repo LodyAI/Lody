@@ -2421,7 +2421,7 @@ test('Phase 3E navigation/move* and createWorkspaceDataTransport speak canonical
             3,
             [
               {
-                id: 'cfg-1',
+                id: 'agentConfig:cfg-1',
                 version: 1,
                 body: 'Claude',
                 detail: {
@@ -2436,6 +2436,231 @@ test('Phase 3E navigation/move* and createWorkspaceDataTransport speak canonical
                     enabled: true,
                     hasAuth: true,
                     updatedAtMs: 123,
+                    revision: 1
+                  }
+                }
+              },
+              {
+                id: 'localProject:proj-1',
+                version: 1,
+                body: 'Repo',
+                detail: {
+                  kind: 'machineFlock',
+                  entry: {
+                    kind: 'localProject',
+                    id: 'proj-1',
+                    machineId: q.machineId,
+                    name: 'Lody',
+                    repoFullName: 'LodyAI/lody',
+                    repoProvider: 'github',
+                    enabled: true,
+                    archived: false,
+                    hasGit: true,
+                    updatedAtMs: 124,
+                    revision: 1
+                  }
+                }
+              },
+              {
+                id: 'dotlodyPath:dotlodyPath',
+                version: 1,
+                body: '.lody',
+                detail: {
+                  kind: 'machineFlock',
+                  entry: {
+                    kind: 'dotlodyPath',
+                    id: 'dotlodyPath',
+                    machineId: q.machineId,
+                    label: 'dotlody',
+                    relativePath: '.lody',
+                    pathKind: 'dataDir',
+                    exists: true,
+                    revision: 1
+                  }
+                }
+              },
+              {
+                id: 'capability:cap-1',
+                version: 1,
+                body: 'pty',
+                detail: {
+                  kind: 'machineFlock',
+                  entry: {
+                    kind: 'capability',
+                    id: 'cap-1',
+                    machineId: q.machineId,
+                    name: 'pty',
+                    enabled: true,
+                    version: '1.0.0',
+                    status: 'ready',
+                    revision: 1
+                  }
+                }
+              },
+              {
+                id: 'acpCapability:cfg-1',
+                version: 2,
+                body: 'claude',
+                detail: {
+                  kind: 'machineFlock',
+                  entry: {
+                    kind: 'acpCapability',
+                    id: 'cfg-1',
+                    machineId: q.machineId,
+                    cliType: 'builtin',
+                    agentType: 'claude',
+                    cacheVersion: 14,
+                    provenance: 'runtime',
+                    sourceVersion: 'builtin-claude-acp:1.0.0',
+                    acknowledgedSteer: true,
+                    sessionFork: true,
+                    sessionTitle: true,
+                    systemPrompt: true,
+                    sessionForkWorktree: false,
+                    goalActions: ['pause', 'resume'],
+                    modes: [{ id: 'default', name: 'Default', description: 'Standard mode' }],
+                    models: [{ modelId: 'claude-sonnet-4', name: 'Sonnet 4' }],
+                    configOptions: [
+                      {
+                        id: 'reasoning_effort',
+                        name: 'Thinking',
+                        category: 'thought_level',
+                        currentValue: 'high',
+                        options: [
+                          { value: 'low', name: 'Low' },
+                          { value: 'high', name: 'High', description: 'Thorough' }
+                        ]
+                      }
+                    ],
+                    availableCommands: [{ name: 'help', description: 'Show help' }],
+                    fetchedAt: 999,
+                    revision: 2
+                  }
+                }
+              },
+              {
+                id: 'providerSetup:setup-1',
+                version: 1,
+                body: 'codex',
+                detail: {
+                  kind: 'machineFlock',
+                  entry: {
+                    kind: 'providerSetup',
+                    id: 'setup-1',
+                    machineId: q.machineId,
+                    provider: 'codex',
+                    status: 'awaiting-auth',
+                    updatedAtMs: 555,
+                    revision: 1
+                  }
+                }
+              },
+              {
+                id: 'rateLimit:codex::codex',
+                version: 1,
+                body: 'codex',
+                detail: {
+                  kind: 'machineFlock',
+                  entry: {
+                    kind: 'rateLimit',
+                    id: 'codex::codex',
+                    machineId: q.machineId,
+                    cliType: 'codex',
+                    limitId: 'codex',
+                    status: 'limited',
+                    resetAtMs: 1700000000000,
+                    updatedAtMs: 600,
+                    revision: 1
+                  }
+                }
+              },
+              {
+                id: 'rateLimit:provider::cfg-1::claude::claude',
+                version: 1,
+                body: 'claude',
+                detail: {
+                  kind: 'machineFlock',
+                  entry: {
+                    kind: 'rateLimit',
+                    id: 'provider::cfg-1::claude::claude',
+                    machineId: q.machineId,
+                    agentConfigId: 'cfg-1',
+                    cliType: 'claude',
+                    limitId: 'claude',
+                    status: 'ok',
+                    updatedAtMs: 601,
+                    revision: 2
+                  }
+                }
+              },
+              // Malformed rows must be rejected strictly.
+              {
+                id: 'acpCapability:bad-steer',
+                version: 1,
+                body: 'bad',
+                detail: {
+                  kind: 'machineFlock',
+                  entry: {
+                    kind: 'acpCapability',
+                    id: 'bad-steer',
+                    machineId: q.machineId,
+                    cliType: 'builtin',
+                    agentType: 'claude',
+                    acknowledgedSteer: 'yes',
+                    fetchedAt: 1,
+                    revision: 1
+                  }
+                }
+              },
+              {
+                id: 'acpCapability:bad-choice',
+                version: 1,
+                body: 'bad',
+                detail: {
+                  kind: 'machineFlock',
+                  entry: {
+                    kind: 'acpCapability',
+                    id: 'bad-choice',
+                    machineId: q.machineId,
+                    cliType: 'builtin',
+                    agentType: 'claude',
+                    configOptions: [
+                      { id: 'effort', name: 'Effort', options: [{ value: '', name: 'Empty' }] }
+                    ],
+                    fetchedAt: 1,
+                    revision: 1
+                  }
+                }
+              },
+              {
+                id: 'providerSetup:bad-setup',
+                version: 1,
+                body: 'bad',
+                detail: {
+                  kind: 'machineFlock',
+                  entry: {
+                    kind: 'providerSetup',
+                    id: 'bad-setup',
+                    machineId: q.machineId,
+                    provider: 'codex',
+                    updatedAtMs: 1,
+                    revision: 1
+                  }
+                }
+              },
+              {
+                id: 'rateLimit:bad-limit',
+                version: 1,
+                body: 'bad',
+                detail: {
+                  kind: 'machineFlock',
+                  entry: {
+                    kind: 'rateLimit',
+                    id: 'bad-limit',
+                    machineId: q.machineId,
+                    limitId: 'codex',
+                    status: 'ok',
+                    updatedAtMs: 1.5,
                     revision: 1
                   }
                 }
@@ -2639,11 +2864,77 @@ test('Phase 3E navigation/move* and createWorkspaceDataTransport speak canonical
 
   const flockEvents = []
   const wFlock = await data.watchMachineFlock('m-1', ['agentConfig'], (ev) => flockEvents.push(ev))
-  assert.equal(flockEvents[0].items[0].kind, 'agentConfig')
+  assert.equal(flockEvents[0].items.length, 8)
+  assert.deepEqual(
+    flockEvents[0].items.map((item) => item.kind),
+    [
+      'agentConfig',
+      'localProject',
+      'dotlodyPath',
+      'capability',
+      'acpCapability',
+      'providerSetup',
+      'rateLimit',
+      'rateLimit'
+    ]
+  )
+  const acpItem = flockEvents[0].items.find((item) => item.kind === 'acpCapability')
+  assert.equal(acpItem.acknowledgedSteer, true)
+  assert.equal(acpItem.cacheVersion, 14)
+  assert.equal(acpItem.provenance, 'runtime')
+  assert.equal(acpItem.sourceVersion, 'builtin-claude-acp:1.0.0')
+  assert.equal(acpItem.sessionFork, true)
+  assert.equal(acpItem.sessionTitle, true)
+  assert.equal(acpItem.systemPrompt, true)
+  assert.equal(acpItem.sessionForkWorktree, false)
+  assert.deepEqual(acpItem.goalActions, ['pause', 'resume'])
+  assert.deepEqual(acpItem.modes, [
+    { id: 'default', name: 'Default', description: 'Standard mode' }
+  ])
+  assert.deepEqual(acpItem.models, [{ modelId: 'claude-sonnet-4', name: 'Sonnet 4' }])
+  assert.deepEqual(acpItem.configOptions, [
+    {
+      id: 'reasoning_effort',
+      name: 'Thinking',
+      category: 'thought_level',
+      currentValue: 'high',
+      options: [
+        { value: 'low', name: 'Low' },
+        { value: 'high', name: 'High', description: 'Thorough' }
+      ]
+    }
+  ])
+  assert.deepEqual(acpItem.availableCommands, [{ name: 'help', description: 'Show help' }])
+  assert.equal(acpItem.fetchedAt, 999)
+
+  const setupItem = flockEvents[0].items.find((item) => item.kind === 'providerSetup')
+  assert.deepEqual(setupItem, {
+    kind: 'providerSetup',
+    id: 'setup-1',
+    machineId: 'm-1',
+    provider: 'codex',
+    status: 'awaiting-auth',
+    updatedAtMs: 555,
+    revision: 1
+  })
+  const rateLimits = flockEvents[0].items.filter((item) => item.kind === 'rateLimit')
+  assert.equal(rateLimits[0].agentConfigId, undefined)
+  assert.equal(rateLimits[0].resetAtMs, 1700000000000)
+  assert.equal(rateLimits[1].agentConfigId, 'cfg-1')
+  assert.equal(rateLimits[1].id, 'provider::cfg-1::claude::claude')
+
   const flockWatchCall = received.find(
     (r) => r.method === METHOD_VIEW_WATCH && r.params.query.kind === 'machineFlock'
   )
   assert.deepEqual(flockWatchCall.params.query.families, ['agentConfig'])
+
+  const flockAllEvents = []
+  const wFlockAll = await data.watchMachineFlock('m-1', undefined, (ev) => flockAllEvents.push(ev))
+  const flockAllCalls = received.filter(
+    (r) => r.method === METHOD_VIEW_WATCH && r.params.query.kind === 'machineFlock'
+  )
+  assert.equal(flockAllCalls[1].params.query.families, undefined)
+  assert.equal(flockAllEvents[0].items.length, 8)
 
   const schedEvents = []
   const wSched = await data.watchSchedules((ev) => schedEvents.push(ev))
@@ -2667,6 +2958,7 @@ test('Phase 3E navigation/move* and createWorkspaceDataTransport speak canonical
   )
   await wCat.close()
   await wFlock.close()
+  await wFlockAll.close()
   await wSched.close()
   await wBot.close()
   await wInt.close()
