@@ -28,6 +28,7 @@ interface SessionSidebarProps {
   searchRef: RefObject<HTMLInputElement | null>
   search: string
   archived: boolean
+  unreadOnly: boolean
   sort: SessionSort
   group: SessionGroup
   statusFilter: string
@@ -42,6 +43,7 @@ interface SessionSidebarProps {
   onManaged: (sessionId: string) => void
   onSearchChange: (value: string) => void
   onArchivedToggle: () => void
+  onUnreadOnlyToggle: () => void
   onSortChange: (sort: SessionSort) => void
   onGroupChange: (group: SessionGroup) => void
   onStatusFilterChange: (status: string) => void
@@ -59,6 +61,7 @@ export function SessionSidebar({
   searchRef,
   search,
   archived,
+  unreadOnly,
   sort,
   group,
   statusFilter,
@@ -73,6 +76,7 @@ export function SessionSidebar({
   onManaged,
   onSearchChange,
   onArchivedToggle,
+  onUnreadOnlyToggle,
   onSortChange,
   onGroupChange,
   onStatusFilterChange,
@@ -349,6 +353,16 @@ export function SessionSidebar({
             <option value="idle">{copy.statusIdle}</option>
             <option value="error">{copy.statusError}</option>
           </select>
+
+          <label className="nx-check-toggle">
+            <input
+              type="checkbox"
+              data-testid="next-unread-only"
+              checked={unreadOnly}
+              onChange={onUnreadOnlyToggle}
+            />
+            <span>{copy.send === '发送' ? '只看未读' : 'Unread only'}</span>
+          </label>
         </div>
 
         <div className="nx-filter-row">
@@ -402,7 +416,8 @@ export function SessionSidebar({
             <div className="nx-list-empty">
               {listLoading
                 ? copy.loadingMessages
-                : hasActiveSessionFilters({
+                : unreadOnly ||
+                    hasActiveSessionFilters({
                       search,
                       archived,
                       statusFilter,

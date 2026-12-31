@@ -1466,6 +1466,56 @@ async function runDesktop(
         await expect(sessionRow(page)).toHaveAttribute('data-unread', 'false', { timeout: 15000 })
       }
       await expectBadge(app!, ACTIVE_SESSION_COUNT - 1, 2)
+      const unreadOnly = restartedSecond.getByTestId('next-unread-only')
+      await expect(unreadOnly).not.toBeChecked()
+      await unreadOnly.check()
+      await expect(unreadOnly).toBeChecked()
+      await expect(sessionRow(restartedSecond)).toHaveCount(0, { timeout: 15000 })
+      await expect(restartedSecond.getByTestId('next-session')).toHaveCount(40, { timeout: 15000 })
+      await expect
+        .poll(
+          () =>
+            restartedSecond
+              .getByTestId('next-session')
+              .evaluateAll(
+                (nodes) =>
+                  nodes.length > 0 && nodes.every((n) => n.getAttribute('data-unread') === 'true')
+              ),
+          { timeout: 15000 }
+        )
+        .toBe(true)
+      await expect(
+        restartedSecond.getByRole('heading', { level: 1, name: renamedTitle })
+      ).toBeVisible({ timeout: 15000 })
+      await expect(restartedSecond.getByTestId('next-history')).toBeVisible({ timeout: 15000 })
+      await expect(restartedSecond.getByTestId('next-input')).toBeEditable({ timeout: 15000 })
+      await sessionActions(restarted).click()
+      await restarted.getByTestId('next-session-mark-unread').click()
+      await expect(sessionRow(restarted)).toHaveAttribute('data-unread', 'true', { timeout: 15000 })
+      await expect(sessionRow(restartedSecond)).toHaveAttribute('data-unread', 'true', {
+        timeout: 15000
+      })
+      await expectBadge(app!, ACTIVE_SESSION_COUNT, 2)
+      await sessionActions(restarted).click()
+      await restarted.getByTestId('next-session-mark-read').click()
+      await expect(sessionRow(restartedSecond)).toHaveCount(0, { timeout: 15000 })
+      await expect(
+        restartedSecond.getByRole('heading', { level: 1, name: renamedTitle })
+      ).toBeVisible({ timeout: 15000 })
+      await expect(restartedSecond.getByTestId('next-history')).toBeVisible({ timeout: 15000 })
+      await expect(restartedSecond.getByTestId('next-input')).toBeEditable({ timeout: 15000 })
+      await expectBadge(app!, ACTIVE_SESSION_COUNT - 1, 2)
+      await unreadOnly.uncheck()
+      await expect(unreadOnly).not.toBeChecked()
+      await expect(sessionRow(restartedSecond)).toHaveAttribute('data-unread', 'false', {
+        timeout: 15000
+      })
+      await expect
+        .poll(
+          async () => (await readIds(restartedSecond)).filter((id) => id !== MANAGE_SESSION_ID),
+          { timeout: 15000 }
+        )
+        .toEqual(nonPinnedOrder)
       await sampleMemory('manage-unarchived', [
         ['win-0-restarted', restarted],
         ['win-1-restarted', restartedSecond]

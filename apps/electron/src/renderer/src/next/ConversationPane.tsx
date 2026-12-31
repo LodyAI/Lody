@@ -281,6 +281,11 @@ export function ConversationPane({
   const activeMentionItems =
     currentMentionKey && mentionResult.key === currentMentionKey ? mentionResult.items : []
   const activeTurnId = canMutate ? sessionDetail?.activeTurnId?.trim() || null : null
+  const lastLiveHistoryRow =
+    !isDetached && !hasNewer && messages.length > 0 ? messages[messages.length - 1] : null
+  const interactionRefreshSignal = canMutate
+    ? `${session?.version ?? ''}\0${activeTurnId ?? ''}\0${lastLiveHistoryRow ? `${lastLiveHistoryRow.id}:${lastLiveHistoryRow.version}` : ''}`
+    : undefined
   const failedUserMsgId =
     canMutate &&
     sessionDetail &&
@@ -1571,6 +1576,7 @@ export function ConversationPane({
                       client={client}
                       sessionId={sessionId}
                       sessionStatus={sessionDetail?.status}
+                      refreshSignal={interactionRefreshSignal}
                       connectionState={connectionState}
                       archived={Boolean(sessionDetail?.archived)}
                       copy={copy}

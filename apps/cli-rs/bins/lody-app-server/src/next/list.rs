@@ -204,6 +204,25 @@ struct Labels {
     machine: String,
 }
 
+fn is_lowercased(s: &str) -> bool {
+    if s.is_ascii() {
+        return !s.bytes().any(|b| b.is_ascii_uppercase());
+    }
+    !s.chars().any(|ch| {
+        let mut lower = ch.to_lowercase();
+        lower.next() != Some(ch) || lower.next().is_some()
+    })
+}
+
+/// Fast path for lowercase ASCII and CJK/lowercase Unicode without allocating.
+fn contains_lowercased(label: &str, needle_lower: &str) -> bool {
+    if is_lowercased(label) {
+        label.contains(needle_lower)
+    } else {
+        label.to_lowercase().contains(needle_lower)
+    }
+}
+
 fn normalize(filter: &mut SessionFilter) {
     let trimmed = |s: &Option<String>| {
         s.as_deref()
@@ -256,6 +275,7 @@ impl Candidate {
             project_name,
             status,
             archived,
+            unread,
             ..
         }) = &self.message.detail
         else {
@@ -276,6 +296,7 @@ impl Candidate {
             ),
         };
         if *archived != filter.archived
+            || (filter.unread_only && !*unread)
             || filter.machine_id.as_deref().is_some_and(|v| v != machine)
             || filter.project_id.as_deref().is_some_and(|v| Some(v) != pid)
             || filter
@@ -286,7 +307,7 @@ impl Candidate {
                 && ![Some(title), pid, name]
                     .into_iter()
                     .flatten()
-                    .any(|label| label.to_lowercase().contains(&filter.search)))
+                    .any(|label| contains_lowercased(label, &filter.search)))
         {
             return None;
         }
@@ -298,6 +319,7 @@ impl Candidate {
             project_id,
             status,
             archived,
+            unread,
             ..
         }) = &self.message.detail
         else {
@@ -309,6 +331,7 @@ impl Candidate {
         };
         Some(FacetRefs {
             archived: *archived,
+            unread: *unread,
             project_id: pid,
             status: status.as_str(),
         })
@@ -318,6 +341,7 @@ impl Candidate {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FacetRefs<'a> {
     archived: bool,
+    unread: bool,
     project_id: Option<&'a str>,
     status: &'a str,
 }
@@ -383,6 +407,7 @@ impl BucketMap {
 #[derive(Default)]
 struct FacetIndex {
     archived: HashSet<Arc<str>>,
+    unread: [HashSet<Arc<str>>; 2],
     by_project: BucketMap,
     by_status: BucketMap,
 }
@@ -392,6 +417,9 @@ impl FacetIndex {
         let key: Arc<str> = Arc::from(id);
         if facets.archived {
             self.archived.insert(Arc::clone(&key));
+        }
+        if facets.unread {
+            self.unread[usize::from(facets.archived)].insert(Arc::clone(&key));
         }
         if let Some(pid) = facets.project_id {
             self.by_project.insert(facets.archived, pid, &key);
@@ -403,6 +431,9 @@ impl FacetIndex {
     fn remove(&mut self, id: &str, facets: FacetRefs<'_>) {
         if facets.archived {
             self.archived.remove(id);
+        }
+        if facets.unread {
+            self.unread[usize::from(facets.archived)].remove(id);
         }
         if let Some(pid) = facets.project_id {
             self.by_project.remove(facets.archived, pid, id);
@@ -423,6 +454,9 @@ impl FacetIndex {
                 .status
                 .as_deref()
                 .map(|value| self.by_status.get(filter.archived, value)),
+            filter
+                .unread_only
+                .then_some(Some(&self.unread[usize::from(filter.archived)])),
             filter.archived.then_some(Some(&self.archived)),
         ]
         .into_iter()
@@ -965,6 +999,7 @@ impl Catalog {
                     (None, None) => false,
                     (Some(old), Some(new)) => {
                         old.archived != new.archived
+                            || old.unread != new.unread
                             || old.project_id != new.project_id
                             || !old.status.eq_ignore_ascii_case(new.status)
                     }
@@ -1056,6 +1091,7 @@ impl Catalog {
                 .filter(|v| {
                     let other = &v.filter;
                     other.archived == filter.archived
+                        && (!other.unread_only || filter.unread_only)
                         && (other.machine_id.is_none() || other.machine_id == filter.machine_id)
                         && (other.project_id.is_none() || other.project_id == filter.project_id)
                         && (other.status.is_none() || other.status == filter.status)
@@ -1152,6 +1188,7 @@ mod tests {
             project_id: None,
             machine_id: None,
             status: None,
+            unread_only: false,
         }
     }
 
@@ -1283,6 +1320,7 @@ mod tests {
             status: Some("waiting_permission".to_string()),
             archived: false,
             search: String::new(),
+            unread_only: false,
         };
         normalize(&mut filter);
         assert!(cand.select(&filter).is_some());
@@ -1997,6 +2035,7 @@ mod tests {
             project_id: Some("beta".to_string()),
             machine_id: Some("m-1".to_string()),
             status: Some("idle".to_string()),
+            unread_only: false,
         };
         let _ = catalog.select(filtered, SessionSort::Updated, SessionGroup::Project)?;
         assert_eq!(catalog.badge(), (0, 2));
@@ -2555,5 +2594,263 @@ mod tests {
             bad.insert(key.into(), value);
             assert!(!visible_history("s-1", &bad, "local:owner", "m-1"), "{key}");
         }
+    }
+
+    #[test]
+    fn contains_lowercased_preserves_unicode_and_label_boundaries() {
+        for (label, raw_needle, expected) in [
+            ("proj-1", "proj", true),
+            ("Fix Router", "router", true),
+            ("café 路由", "路由", true),
+            ("ΑΣ", "ας", true),
+            ("ΑΣ", "ασ", false),
+            ("İstanbul", "i\u{0307}stanbul", true),
+            ("\u{212a}elvin", "kelvin", true),
+            ("\u{01c5}ub", "\u{01c6}ub", true),
+        ] {
+            let needle = raw_needle.to_lowercase();
+            assert_eq!(contains_lowercased(label, &needle), expected, "{label:?}");
+        }
+        let meta = base_meta();
+        let search = |raw: &str| {
+            let mut f = SessionFilter {
+                search: raw.into(),
+                ..empty_filter()
+            };
+            normalize(&mut f);
+            row("s-1", &meta, &f).is_some()
+        };
+        assert!(!search("Router proj-1"));
+        assert!(search("lody core"));
+    }
+
+    #[test]
+    fn unread_only_filters_facets_recent_reuse_and_incremental_updates() -> Result<(), Error> {
+        let with_read = |id: &str, arch: bool, unread_at: Value, read_at: i64| {
+            let mut m = session_meta(id, Some("p1"), "idle", 200, 100, arch);
+            m.insert("unreadMessageAt".into(), unread_at);
+            m.insert("lastReadAt".into(), json!(read_at));
+            (id.to_owned(), Candidate::new(id, &m))
+        };
+        let mut child = session_meta("c1", Some("p1"), "idle", 200, 100, false);
+        child.insert("parentSessionId".into(), json!("r-read"));
+        let mut catalog = Catalog::default();
+        catalog.advance_with_children(
+            1,
+            vec![
+                (
+                    "u1".into(),
+                    with_read("u1", false, json!(200), 100)
+                        .1
+                        .map(ProjectedRow::TopLevel),
+                ),
+                (
+                    "r-read".into(),
+                    with_read("r-read", false, json!(100), 100)
+                        .1
+                        .map(ProjectedRow::TopLevel),
+                ),
+                (
+                    "au".into(),
+                    with_read("au", true, json!(200), 100)
+                        .1
+                        .map(ProjectedRow::TopLevel),
+                ),
+                (
+                    "ar".into(),
+                    with_read("ar", true, json!(100), 100)
+                        .1
+                        .map(ProjectedRow::TopLevel),
+                ),
+                ("c1".into(), ProjectedRow::from_meta("c1", &child)),
+            ],
+        );
+        let ids = |c: &mut Catalog, f: SessionFilter| -> Result<(u64, usize, Vec<String>), Error> {
+            let (v, ex) = c.select(f, SessionSort::Updated, SessionGroup::None)?;
+            Ok((
+                v.revision,
+                ex,
+                v.rows
+                    .page(None, true, 10)?
+                    .into_iter()
+                    .map(|(m, _, _)| m.id.0)
+                    .collect(),
+            ))
+        };
+        let unread_f = SessionFilter {
+            unread_only: true,
+            ..empty_filter()
+        };
+        let arch_unread = SessionFilter {
+            archived: true,
+            unread_only: true,
+            ..empty_filter()
+        };
+        // Querying unread_only first must not cause unread_only=false to drop read rows.
+        assert_eq!(
+            ids(&mut catalog, unread_f.clone())?,
+            (1, 1, vec!["u1".into()])
+        );
+        assert_eq!(
+            ids(&mut catalog, empty_filter())?.2,
+            vec!["r-read".to_string(), "u1".to_string()]
+        );
+        assert_eq!(
+            ids(&mut catalog, arch_unread.clone())?,
+            (1, 1, vec!["au".into()])
+        );
+        assert_eq!(catalog.badge(), (2, 0));
+        // Incremental mark-read / mark-unread updates unread facets and cached views.
+        catalog.advance(
+            2,
+            vec![
+                with_read("u1", false, json!(200), 200),
+                with_read("r-read", false, json!(250), 100),
+            ],
+        );
+        assert_eq!(
+            ids(&mut catalog, unread_f.clone())?,
+            (2, 0, vec!["r-read".into()])
+        );
+        assert_eq!(catalog.facets.unread[0].len(), 1);
+        assert_eq!(catalog.facets.unread[1].len(), 1);
+        assert!(catalog.facets.unread[0].contains("r-read"));
+        Ok(())
+    }
+
+    #[test]
+    fn ten_thousand_sessions_hot_update_and_keyword_filters_stay_isolated() -> Result<(), Error> {
+        let base_ts = 1_767_225_660_000i64;
+        let row = |i: usize, title: &str, status: &str, user: &str, machine: &str| {
+            let mut m = base_meta();
+            m.insert("userId".into(), json!(user));
+            m.insert("machineId".into(), json!(machine));
+            m.insert("title".into(), json!(title));
+            m.insert("lastMessageAt".into(), json!(base_ts + i as i64 * 1_000));
+            m.insert("status".into(), json!({ "type": status }));
+            m.insert(
+                "project".into(),
+                json!({ "kind": "local", "localProjectId": format!("proj-{:02}", i % 20) }),
+            );
+            m
+        };
+        let ids = |v: &View, n: usize| -> Result<Vec<String>, Error> {
+            Ok(v.rows
+                .page(None, true, n)?
+                .into_iter()
+                .map(|(m, _, _)| m.id.0)
+                .collect())
+        };
+        let mut catalog = Catalog::default();
+        let mut batch = Vec::with_capacity(10_002);
+        for i in 0..10_000usize {
+            let id = format!("s-{i:05}");
+            let title = if i == 77 || i == 8_888 {
+                "needle"
+            } else {
+                "regular"
+            };
+            let status = if i == 123 || i == 456 {
+                "error"
+            } else {
+                "idle"
+            };
+            let m = row(i, title, status, "local:owner", "m-1");
+            if visible(&id, &m, "local:owner", "m-1") {
+                batch.push((id.clone(), ProjectedRow::from_meta(&id, &m)));
+            }
+        }
+        for (id, m) in [
+            (
+                "s-other-user",
+                row(17, "needle", "error", "local:other", "m-1"),
+            ),
+            (
+                "s-other-box",
+                row(37, "needle", "error", "local:owner", "m-2"),
+            ),
+        ] {
+            if visible(id, &m, "local:owner", "m-1") {
+                batch.push((id.into(), ProjectedRow::from_meta(id, &m)));
+            }
+        }
+        catalog.advance_with_children(1, batch);
+        assert_eq!(catalog.len(), 10_000);
+
+        let err_f = SessionFilter {
+            status: Some("error".into()),
+            ..empty_filter()
+        };
+        let hit_f = SessionFilter {
+            search: "needle".into(),
+            ..empty_filter()
+        };
+        let miss_f = SessionFilter {
+            search: "no-such-needle".into(),
+            ..empty_filter()
+        };
+        let proj_f = SessionFilter {
+            project_id: Some("proj-17".into()),
+            search: "needle".into(),
+            ..empty_filter()
+        };
+        let q = |c: &mut Catalog,
+                 f: &SessionFilter,
+                 n: usize,
+                 max_ex: usize|
+         -> Result<(u64, Vec<String>), Error> {
+            let (v, ex) = c.select(f.clone(), SessionSort::Updated, SessionGroup::None)?;
+            assert!(ex <= max_ex, "examined {ex} > {max_ex} for {f:?}");
+            Ok((v.revision, ids(v, n)?))
+        };
+
+        let (_, top20) = q(&mut catalog, &empty_filter(), 20, 0)?;
+        assert_eq!(
+            (top20[0].as_str(), top20[19].as_str()),
+            ("s-09999", "s-09980")
+        );
+        assert_eq!(
+            q(&mut catalog, &err_f, 10, 2)?.1,
+            vec!["s-00456", "s-00123"]
+        );
+        assert_eq!(
+            q(&mut catalog, &hit_f, 10, 10_000)?.1,
+            vec!["s-08888", "s-00077"]
+        );
+        assert!(q(&mut catalog, &miss_f, 10, 2)?.1.is_empty());
+        assert_eq!(q(&mut catalog, &proj_f, 10, 2)?.1, vec!["s-00077"]);
+
+        let mut moved = row(42, "Updated needle", "idle", "local:owner", "m-1");
+        moved.insert("lastMessageAt".into(), json!(base_ts + 20_000_000));
+        assert_eq!(
+            catalog.advance_with_children(
+                2,
+                vec![("s-00042".into(), ProjectedRow::from_meta("s-00042", &moved))]
+            ),
+            1
+        );
+
+        let (_, top21) = q(&mut catalog, &empty_filter(), 21, 0)?;
+        assert_eq!(top21[0], "s-00042");
+        assert_eq!(&top21[1..], top20.as_slice());
+        assert_eq!(
+            q(&mut catalog, &err_f, 10, 0)?,
+            (1, vec!["s-00456".into(), "s-00123".into()])
+        );
+        assert_eq!(
+            q(&mut catalog, &hit_f, 10, 0)?.1,
+            vec!["s-00042", "s-08888", "s-00077"]
+        );
+        assert_eq!(q(&mut catalog, &miss_f, 10, 0)?, (1, Vec::new()));
+        assert_eq!(
+            q(&mut catalog, &proj_f, 10, 0)?,
+            (1, vec!["s-00077".into()])
+        );
+        let miss2_f = SessionFilter {
+            search: "needle-missing-2".into(),
+            ..empty_filter()
+        };
+        assert!(q(&mut catalog, &miss2_f, 10, 3)?.1.is_empty());
+        Ok(())
     }
 }

@@ -140,6 +140,7 @@ export function App() {
 
   const [search, setSearch] = useState('')
   const [archived, setArchived] = useState(false)
+  const [unreadOnly, setUnreadOnly] = useState(false)
   const [sort, setSort] = useState<SessionSort>('updated')
   const [group, setGroup] = useState<SessionGroup>('none')
   const [statusFilter, setStatusFilter] = useState('')
@@ -435,6 +436,7 @@ export function App() {
         setSelectedSessionId(null)
         setSearch('')
         setArchived(false)
+        setUnreadOnly(false)
         setSort('updated')
         setGroup('none')
         setStatusFilter('')
@@ -793,10 +795,11 @@ export function App() {
             sort,
             group,
             statusFilter,
-            projectId: projectFilter
+            projectId: projectFilter,
+            unreadOnly
           })
         : null,
-    [archived, group, projectFilter, search, sort, statusFilter, workspaceId]
+    [archived, group, projectFilter, search, sort, statusFilter, unreadOnly, workspaceId]
   )
 
   useEffect(() => {
@@ -2328,7 +2331,8 @@ export function App() {
               search,
               archived,
               statusFilter,
-              projectId: projectFilter
+              projectId: projectFilter,
+              unreadOnly
             }) ||
             listDetached ||
             listUnsubRef.current === null
@@ -2339,11 +2343,13 @@ export function App() {
               sort,
               group,
               statusFilter,
-              projectId: projectFilter
+              projectId: projectFilter,
+              unreadOnly
             })
             resetListToTail()
             setSearch(next.search)
             setArchived(next.archived)
+            setUnreadOnly(next.unreadOnly === true)
             setStatusFilter(next.statusFilter)
             setProjectFilter(next.projectId)
           }
@@ -2353,6 +2359,7 @@ export function App() {
         searchRef={searchRef}
         search={search}
         archived={archived}
+        unreadOnly={unreadOnly}
         sort={sort}
         group={group}
         statusFilter={statusFilter}
@@ -2371,6 +2378,10 @@ export function App() {
           resetListToTail()
           setArchived((v) => !v)
           setStatusFilter('')
+        }}
+        onUnreadOnlyToggle={() => {
+          resetListToTail()
+          setUnreadOnly((v) => !v)
         }}
         onSortChange={(nextSort) => {
           resetListToTail()

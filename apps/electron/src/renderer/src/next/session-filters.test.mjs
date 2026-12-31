@@ -32,7 +32,7 @@ test('buildSessionsQuery includes normalized projectId, waiting_permission, and 
     }
   )
 
-  // Archived sessions have fixed status "archived" in Rust; status filter must be omitted while keeping projectId/search.
+  // Archived sessions have fixed status "archived" in Rust; status filter must be omitted while keeping projectId/search/unreadOnly.
   assert.deepEqual(
     buildSessionsQuery('ws-local', {
       search: 'roadmap',
@@ -40,7 +40,8 @@ test('buildSessionsQuery includes normalized projectId, waiting_permission, and 
       sort: 'created',
       group: 'project',
       statusFilter: 'waiting_permission',
-      projectId: 'proj-1'
+      projectId: 'proj-1',
+      unreadOnly: true
     }),
     {
       kind: 'sessions',
@@ -48,12 +49,41 @@ test('buildSessionsQuery includes normalized projectId, waiting_permission, and 
       filter: {
         search: 'roadmap',
         archived: true,
-        projectId: 'proj-1'
+        projectId: 'proj-1',
+        unreadOnly: true
       },
       sort: 'created',
       group: 'project'
     }
   )
+
+  // Unread-only true is emitted on non-archived queries; false/omitted stays omitted on wire.
+  assert.deepEqual(
+    buildSessionsQuery('ws-local', {
+      search: '',
+      archived: false,
+      sort: 'updated',
+      group: 'none',
+      statusFilter: '',
+      projectId: null,
+      unreadOnly: true
+    }).filter,
+    {
+      search: '',
+      archived: false,
+      unreadOnly: true
+    }
+  )
+  const omittedFalse = buildSessionsQuery('ws-local', {
+    search: '',
+    archived: false,
+    sort: 'updated',
+    group: 'none',
+    statusFilter: '',
+    projectId: null,
+    unreadOnly: false
+  })
+  assert.equal('unreadOnly' in omittedFalse.filter, false)
 
   // Blank or null projectId is omitted cleanly so Rust returns all projects.
   assert.deepEqual(
@@ -93,6 +123,8 @@ test('hasActiveSessionFilters detects projectId and resetFiltersForNewSession cl
   assert.equal(hasActiveSessionFilters(base), false)
   assert.equal(hasActiveSessionFilters({ ...base, projectId: 'proj-2' }), true)
   assert.equal(hasActiveSessionFilters({ ...base, projectId: '   ' }), false)
+  assert.equal(hasActiveSessionFilters({ ...base, unreadOnly: false }), false)
+  assert.equal(hasActiveSessionFilters({ ...base, unreadOnly: true }), true)
 
   const filtered = {
     search: 'bug',
@@ -100,9 +132,11 @@ test('hasActiveSessionFilters detects projectId and resetFiltersForNewSession cl
     sort: 'title',
     group: 'status',
     statusFilter: 'error',
-    projectId: 'proj-2'
+    projectId: 'proj-2',
+    unreadOnly: true
   }
-  assert.deepEqual(resetFiltersForNewSession(filtered), {
+  const reset = resetFiltersForNewSession(filtered)
+  assert.deepEqual(reset, {
     search: '',
     archived: false,
     sort: 'title',
@@ -110,6 +144,7 @@ test('hasActiveSessionFilters detects projectId and resetFiltersForNewSession cl
     statusFilter: '',
     projectId: null
   })
+  assert.equal('unreadOnly' in reset, false)
 })
 
 test('shouldIgnoreSidebarKey skips IME composition, modifiers, and blocked targets', () => {

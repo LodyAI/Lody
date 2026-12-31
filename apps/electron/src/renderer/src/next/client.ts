@@ -34,6 +34,7 @@ import { sanitizeQuotesForWire, type Quote } from './quotes'
 import type { ConnectionState, ConnectionStatus } from './connection-status'
 import { fetchDiagnosticsSummary } from './diagnostics-api'
 import { applyPageAppend, hasStableWatchProgress, type PageAppend } from './append-page'
+import { closeWatchWithRetry } from './notifications'
 
 export type BadgeRowDetail = {
   kind: 'badge'
@@ -53,6 +54,7 @@ export type Query =
         projectId?: string
         machineId?: string
         status?: string
+        unreadOnly?: boolean
       }
       sort: SessionSort
       group: SessionGroup
@@ -220,6 +222,7 @@ export async function connect(
   }
   const bridge = new AppServerBridgeClient({ defaultRequestTimeoutMs: 15000 })
   const views = new Map<number, View>()
+  const closeAbort = new AbortController()
   let sdk: NextClient | undefined
   let attached = false
   let closed = false
@@ -227,6 +230,7 @@ export async function connect(
   function dispose() {
     if (closed) return
     closed = true
+    closeAbort.abort()
     attempt?.signal.removeEventListener('abort', dispose)
     views.clear()
     const cancel = cancelPendingWait
@@ -391,14 +395,13 @@ export async function connect(
       sdk.close(id)
     }
     if (!closed)
-      void invoke('nextClose', { workspaceId, watchId: id }).catch((error: unknown) => {
-        // Single-watch closed/busy/stale responses must not drop the whole window.
-        if (
-          error instanceof BridgePortClosedError ||
-          !['closed', 'stale', 'busy', 'unconfirmed'].includes(asError(error).message)
-        )
-          disconnect()
-      })
+      void closeWatchWithRetry(
+        () => invoke('nextClose', { workspaceId, watchId: id }),
+        closeAbort.signal,
+        (error) => error instanceof BridgePortClosedError,
+        () => disconnect(),
+        (code, attempts) => console.warn('Desktop Next watch close incomplete', { code, attempts })
+      )
   }
   async function receive(request: Call): Promise<Page> {
     try {

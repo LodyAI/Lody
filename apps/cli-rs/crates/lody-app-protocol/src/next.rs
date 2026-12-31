@@ -262,6 +262,8 @@ pub struct SessionFilter {
     pub machine_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unread_only: bool,
 }
 
 /// Stable ordering for session list views.

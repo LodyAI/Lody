@@ -497,6 +497,8 @@ impl LocalRoostSubmission<'_> {
                     .get("inputBlocks")
                     .and_then(Value::as_array)
                     .cloned();
+                let input_blocks = items.clone().unwrap_or_default();
+                let mcp_server_ids = lody_ports::read_turn_mcp_server_ids(Some(&input_config));
                 let status = "pending_apply";
                 let row = LoroSessionDocMutation::AppendSignedUserTurn {
                     turn_id: input.0.clone(),
@@ -531,8 +533,8 @@ impl LocalRoostSubmission<'_> {
                     turn_id: input.0,
                     user_id: Some(s.uid.to_owned()),
                     prompt: text,
-                    input_blocks: Vec::new(),
-                    mcp_server_ids: Vec::new(),
+                    input_blocks,
+                    mcp_server_ids,
                     agent_config_id: s.meta.agent_config_id,
                     cli_type: Some(s.meta.cli_type),
                     agent_type: Some(s.meta.agent_type),
@@ -1385,5 +1387,121 @@ mod tests {
         // Legacy empty-blocks path omits inputBlocks (keeps steer items: None).
         let plain = bind(base, None, "hi", Vec::new()).expect("plain");
         assert!(plain.get("inputBlocks").is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn local_roost_quote_steer_not_applied_preserves_spans_and_keeps_unset_mcp_empty()
+    -> PortResult<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let Setup {
+            runtime,
+            ws,
+            machine,
+            sid,
+            caller,
+            hub,
+            mut events,
+        } = setup(&dir)?;
+        let config = runtime.local_roost_input_config(&caller, &machine, &ws, &sid, false)?;
+        assert!(config.get("mcpServerIds").is_none());
+        assert!(lody_ports::read_turn_mcp_server_ids(Some(&config)).is_empty());
+
+        let offer = || runtime.local_roost_submission(&ws, &sid);
+        let first = TurnId("turn-base".into());
+        offer()
+            .await
+            .send(&caller, &machine, &first, "start")
+            .await?;
+        let Event::Prompt(text, sink) = next(&mut events).await else {
+            panic!("initial prompt must run")
+        };
+        assert!(text.contains("start"));
+
+        let quote_text = "follow up";
+        let quote_block = json!({
+            "type": "text",
+            "text": quote_text,
+            "spans": [{
+                "start": 0,
+                "end": quote_text.encode_utf16().count(),
+                "kind": "message_quote",
+                "label": "quoted",
+                "target": "msg-1"
+            }]
+        });
+        assert!(
+            offer()
+                .await
+                .bind_local_input(config, vec![quote_block.clone()])
+                .steer(
+                    &caller,
+                    &machine,
+                    TurnId("quote-follow".into()),
+                    quote_text.into(),
+                    first,
+                )
+                .await?
+        );
+        // Direct ACP steer still receives plain prompt text only.
+        assert!(matches!(next(&mut events).await, Event::Steer(t) if t == quote_text));
+        sink.on_acp_event(AcpInboundEvent::MessageChunk {
+            text: "base reply".into(),
+        });
+        sink.on_acp_event(AcpInboundEvent::PromptFinished {
+            stop_reason: "end_turn".into(),
+        });
+        let Event::Prompt(promoted, sink) = next(&mut events).await else {
+            panic!("NotApplied quote steer must be promoted")
+        };
+        assert!(promoted.contains(quote_text));
+        let mut active = runtime
+            .loro_runner
+            .as_ref()
+            .unwrap()
+            .slot_for(&ws, &sid.0)
+            .lock()
+            .drain_active_tx
+            .subscribe();
+        let promoted_reply = "quote reply";
+        sink.on_acp_event(AcpInboundEvent::MessageChunk {
+            text: promoted_reply.into(),
+        });
+        sink.on_acp_event(AcpInboundEvent::PromptFinished {
+            stop_reason: "end_turn".into(),
+        });
+        timeout(
+            Duration::from_secs(10),
+            active.wait_for(|running| !*running),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let history = hub.roost_read_raw_entries(&ws, &sid.0)?;
+        let row = history
+            .iter()
+            .find(|entry| entry["id"] == "quote-follow")
+            .expect("persisted quote steer row");
+        assert_eq!(row["items"], json!([quote_block]));
+        assert_eq!(row["inputConfig"]["inputBlocks"], json!([quote_block]));
+        assert_eq!(row["status"], "handled");
+        assert!(row["inputConfig"].get("mcpServerIds").is_none());
+        let assistant = history
+            .iter()
+            .find(|entry| entry["role"] == "assistant" && entry["userTurnId"] == "quote-follow")
+            .expect("persisted assistant reply for promoted quote steer");
+        assert!(
+            assistant["items"].as_array().is_some_and(|items| {
+                items.iter().any(|item| {
+                    item["type"] == "text"
+                        && item["text"]
+                            .as_str()
+                            .is_some_and(|t| t.contains(promoted_reply))
+                })
+            }),
+            "assistant reply text must be persisted"
+        );
+        runtime.shutdown().await;
+        Ok(())
     }
 }

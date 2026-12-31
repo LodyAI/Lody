@@ -59,6 +59,23 @@ fn by_cid(queue: &LoroMovableList, cid: &str) -> Option<usize> {
     (0..queue.len()).find(|&idx| row_at(queue, idx).is_some_and(|row| row.id().to_string() == cid))
 }
 
+fn check_frozen_config(
+    row: &LoroMap,
+    expected_task: &Value,
+    expected_cfg: &Value,
+    strict: bool,
+) -> PortResult<()> {
+    if field(row, "task") != *expected_task {
+        return Err(invalid());
+    }
+    if (strict || expected_cfg.get("cliType").is_some())
+        && field(row, "acpSessionConfig") != *expected_cfg
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 pub(crate) fn page(
     hub: &LoroEngineHub,
     ws: &WorkspaceId,
@@ -176,14 +193,7 @@ pub(crate) fn apply(
         Lookup { expected } => {
             if let Some((_, row)) = existing {
                 if let Some(original) = expected {
-                    if field(&row, "task") != original["prompt"] {
-                        return Err(invalid());
-                    }
-                    if original.get("cliType").is_some()
-                        && field(&row, "acpSessionConfig") != *original
-                    {
-                        return Err(invalid());
-                    }
+                    check_frozen_config(&row, &original["prompt"], original, false)?;
                 }
                 return Ok(Queued);
             }
@@ -209,9 +219,7 @@ pub(crate) fn apply(
                 return Err(invalid());
             }
             if let Some((_, row)) = existing {
-                if field(&row, "task") != item["task"] {
-                    return Err(invalid());
-                }
+                check_frozen_config(&row, &item["task"], &item["acpSessionConfig"], true)?;
                 return Ok(Queued);
             }
             if !receipt.is_null() {
@@ -1169,5 +1177,102 @@ mod tests {
             .unwrap();
         assert_eq!(cancelled["editing"], false);
         assert!(parse_u64_json(&json!(f64::NAN)).is_none());
+    }
+
+    #[test]
+    fn enqueue_replay_validates_frozen_config_and_preserves_original_row() {
+        let hub = LoroEngineHub::in_memory(MachineId("m".into()));
+        let ws = WorkspaceId("lw_local".into());
+        let sid = "session-enqueue-replay";
+        write_session_meta_entry(&hub, &ws, sid, true, &BTreeMap::new()).unwrap();
+        let enqueue = |uid: &str, id: &str, item: &Value, first: bool| {
+            hub.local_roost_queue_op(&ws, sid, uid, id, LocalQueueOp::Enqueue { item, first })
+        };
+        let cfg = |model: &str, img: &str| {
+            json!({
+                "prompt": "same", "cliType": "claude", "modelId": model,
+                "inputBlocks": [
+                    { "type": "text", "text": "same" },
+                    { "type": "image", "localImageId": img, "transport": "local" }
+                ]
+            })
+        };
+        let item = |id: &str, task: &str, cfg: Option<Value>| {
+            let mut v = json!({ "userTurnId": id, "userId": "local:u", "task": task });
+            if let Some(c) = cfg {
+                v["acpSessionConfig"] = c;
+            }
+            v
+        };
+
+        let original_cfg = cfg("m1", "img-1");
+        let base = item("u-1", "same", Some(original_cfg.clone()));
+        assert_eq!(
+            enqueue("local:u", "u-1", &base, false).unwrap(),
+            LocalQueueState::Changed
+        );
+        assert_eq!(
+            enqueue("local:other", "u-1", &base, false)
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Forbidden
+        );
+        assert_eq!(
+            enqueue("local:u", "u-1", &base, false).unwrap(),
+            LocalQueueState::Queued
+        );
+
+        for bad in [
+            item("u-1", "same", Some(cfg("m2", "img-1"))),
+            item("u-1", "same", Some(cfg("m1", "img-2"))),
+            item("u-1", "same", None),
+        ] {
+            assert_eq!(
+                enqueue("local:u", "u-1", &bad, true).unwrap_err().kind,
+                PortErrorKind::InvalidInput
+            );
+        }
+        let (_, doc) = load_session_doc(&hub, &ws, sid).unwrap();
+        let mq = doc.get_movable_list("mq");
+        assert_eq!(mq.len(), 1);
+        let row = row_at(&mq, 0).unwrap();
+        assert_eq!(field(&row, "task"), json!("same"));
+        assert_eq!(field(&row, "acpSessionConfig"), original_cfg);
+
+        // Legacy row without cliType: Enqueue rejects mutated model; prompt-only Lookup passes.
+        let legacy = item(
+            "u-legacy",
+            "legacy",
+            Some(json!({ "prompt": "legacy", "modelId": "old" })),
+        );
+        let mutated = item(
+            "u-legacy",
+            "legacy",
+            Some(json!({ "prompt": "legacy", "modelId": "new" })),
+        );
+        assert_eq!(
+            enqueue("local:u", "u-legacy", &legacy, false).unwrap(),
+            LocalQueueState::Changed
+        );
+        assert_eq!(
+            enqueue("local:u", "u-legacy", &mutated, false)
+                .unwrap_err()
+                .kind,
+            PortErrorKind::InvalidInput
+        );
+        let prompt_only = json!({ "prompt": "legacy" });
+        assert_eq!(
+            hub.local_roost_queue_op(
+                &ws,
+                sid,
+                "local:u",
+                "u-legacy",
+                LocalQueueOp::Lookup {
+                    expected: Some(&prompt_only)
+                }
+            )
+            .unwrap(),
+            LocalQueueState::Queued
+        );
     }
 }

@@ -4,6 +4,8 @@ import {
   MAX_BADGE_COUNT,
   MAX_BADGE_REVISION,
   NEXT_BADGE_INVOKE_CHANNEL,
+  WATCH_CLOSE_RETRY_DELAYS_MS,
+  closeWatchWithRetry,
   observeWindowBadge,
   parseBadgePage
 } from './notifications.ts'
@@ -211,4 +213,77 @@ test('observeWindowBadge fails closed when app.setWindowBadge is blocked by prel
   await Promise.resolve()
   dispose()
   assert.ok(rejectCount >= 1)
+})
+
+test('closeWatchWithRetry compensates busy/unconfirmed up to 2 retries and honors abort', async () => {
+  const run = async (errors, opts = {}) => {
+    const delays = []
+    const fatals = []
+    const exhausted = []
+    const ac = new AbortController()
+    let sends = 0
+    await closeWatchWithRetry(
+      () => {
+        const next = errors[sends++]
+        if (opts.abortInFlight) ac.abort()
+        return next ? Promise.reject(next) : Promise.resolve(null)
+      },
+      ac.signal,
+      opts.isPortClosed ?? (() => false),
+      (e) => fatals.push(e),
+      (code, attempts) => exhausted.push({ code, attempts }),
+      (ms, signal) => {
+        delays.push(ms)
+        if (opts.abortOnSleep) ac.abort()
+        return signal.aborted ? Promise.reject(new Error('aborted')) : Promise.resolve()
+      }
+    )
+    return { sends, delays, fatals, exhausted }
+  }
+  const portErr = new Error('busy')
+  const authErr = new Error('unauthorized')
+  assert.deepEqual(await run([new Error('busy'), new Error('unconfirmed')]), {
+    sends: 3,
+    delays: [...WATCH_CLOSE_RETRY_DELAYS_MS],
+    fatals: [],
+    exhausted: []
+  })
+  assert.deepEqual(await run([new Error('busy'), new Error('busy'), new Error('unconfirmed')]), {
+    sends: 3,
+    delays: [...WATCH_CLOSE_RETRY_DELAYS_MS],
+    fatals: [],
+    exhausted: [{ code: 'unconfirmed', attempts: 3 }]
+  })
+  assert.deepEqual(await run([new Error('busy')], { abortOnSleep: true }), {
+    sends: 1,
+    delays: [100],
+    fatals: [],
+    exhausted: []
+  })
+  assert.deepEqual(await run([new Error('unconfirmed')], { abortInFlight: true }), {
+    sends: 1,
+    delays: [],
+    fatals: [],
+    exhausted: []
+  })
+  for (const code of ['closed', 'stale']) {
+    assert.deepEqual(await run([new Error(code)]), {
+      sends: 1,
+      delays: [],
+      fatals: [],
+      exhausted: []
+    })
+  }
+  assert.deepEqual(await run([portErr], { isPortClosed: () => true }), {
+    sends: 1,
+    delays: [],
+    fatals: [portErr],
+    exhausted: []
+  })
+  assert.deepEqual(await run([authErr]), {
+    sends: 1,
+    delays: [],
+    fatals: [authErr],
+    exhausted: []
+  })
 })

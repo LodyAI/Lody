@@ -35,6 +35,7 @@ fn empty_filter() -> SessionFilter {
         project_id: None,
         machine_id: None,
         status: None,
+        unread_only: false,
     }
 }
 

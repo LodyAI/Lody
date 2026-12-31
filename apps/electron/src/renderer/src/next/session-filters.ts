@@ -8,6 +8,7 @@ export interface SessionListFilterState {
   readonly group: SessionGroup
   readonly statusFilter: string
   readonly projectId: string | null
+  readonly unreadOnly?: boolean
 }
 
 export function normalizeProjectFilter(raw: string | null | undefined): string | null {
@@ -21,6 +22,7 @@ export function buildSessionsQuery(workspaceId: string, state: SessionListFilter
   const projectId = normalizeProjectFilter(state.projectId)
   // Rust fixes archived sessions to status "archived", so ignore status filters when archived.
   const status = state.archived ? '' : state.statusFilter.trim()
+  const unreadOnly = state.unreadOnly === true
   return {
     kind: 'sessions',
     workspaceId,
@@ -28,7 +30,8 @@ export function buildSessionsQuery(workspaceId: string, state: SessionListFilter
       search: state.search.trim(),
       archived: state.archived,
       ...(status ? { status } : {}),
-      ...(projectId ? { projectId } : {})
+      ...(projectId ? { projectId } : {}),
+      ...(unreadOnly ? { unreadOnly: true } : {})
     },
     sort: state.sort,
     group: state.group
@@ -36,19 +39,24 @@ export function buildSessionsQuery(workspaceId: string, state: SessionListFilter
 }
 
 export function hasActiveSessionFilters(
-  state: Pick<SessionListFilterState, 'search' | 'archived' | 'statusFilter' | 'projectId'>
+  state: Pick<
+    SessionListFilterState,
+    'search' | 'archived' | 'statusFilter' | 'projectId' | 'unreadOnly'
+  >
 ): boolean {
   return Boolean(
     state.search.trim() ||
     state.archived ||
     (!state.archived && state.statusFilter.trim()) ||
-    normalizeProjectFilter(state.projectId)
+    normalizeProjectFilter(state.projectId) ||
+    state.unreadOnly === true
   )
 }
 
 export function resetFiltersForNewSession(state: SessionListFilterState): SessionListFilterState {
+  const { unreadOnly: _unreadOnly, ...rest } = state
   return {
-    ...state,
+    ...rest,
     search: '',
     archived: false,
     statusFilter: '',

@@ -130,3 +130,51 @@ export function observeWindowBadge(
     write(ZERO_BADGE)
   }
 }
+
+export const WATCH_CLOSE_RETRY_DELAYS_MS = [100, 400] as const
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(new Error('aborted'))
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(new Error('aborted'))
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+/** Retries idempotent `nextClose` on `busy`/`unconfirmed` without kicking the window. */
+export async function closeWatchWithRetry(
+  send: () => Promise<unknown>,
+  signal: AbortSignal,
+  isPortClosed: (error: unknown) => boolean,
+  onFatal: (error: unknown) => void,
+  onExhausted: (code: 'busy' | 'unconfirmed', attempts: number) => void,
+  sleep: (ms: number, signal: AbortSignal) => Promise<void> = sleepAbortable
+): Promise<void> {
+  for (let attempt = 0; attempt <= WATCH_CLOSE_RETRY_DELAYS_MS.length; attempt += 1) {
+    if (signal.aborted) return
+    try {
+      await send()
+      return
+    } catch (error) {
+      if (signal.aborted) return
+      if (isPortClosed(error)) return onFatal(error)
+      const code = (error instanceof Error ? error.message : String(error)).trim().toLowerCase()
+      if (code === 'closed' || code === 'stale') return
+      if (code !== 'busy' && code !== 'unconfirmed') return onFatal(error)
+      const delay = WATCH_CLOSE_RETRY_DELAYS_MS[attempt]
+      if (delay === undefined) return onExhausted(code, attempt + 1)
+      try {
+        await sleep(delay, signal)
+      } catch {
+        return
+      }
+    }
+  }
+}

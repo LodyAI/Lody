@@ -381,6 +381,46 @@ button:disabled {
   transform: scale(0.96);
 }
 
+.nx-check-toggle {
+  height: 26px;
+  padding-inline: 8px;
+  border-radius: 7px;
+  background: var(--nx-tray);
+  color: var(--nx-label-2);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  user-select: none;
+  transition-property: background-color, color, box-shadow;
+  transition-duration: 120ms;
+}
+
+.nx-check-toggle:hover {
+  background: var(--nx-hover);
+  color: var(--nx-label);
+}
+
+.nx-check-toggle:has(input:checked) {
+  background: var(--nx-bg-elevated);
+  color: var(--nx-label);
+  box-shadow: var(--nx-shadow-raised);
+}
+
+.nx-check-toggle:focus-within {
+  box-shadow: 0 0 0 1px color-mix(in oklab, var(--nx-accent) 65%, transparent);
+}
+
+.nx-check-toggle input {
+  margin: 0;
+  accent-color: var(--nx-accent);
+  cursor: pointer;
+}
+
 .nx-select {
   height: 26px;
   min-width: 0;

@@ -9,6 +9,7 @@ export interface InlineInteractionsProps {
   client: Pick<Client, 'interaction'> | null
   sessionId: string | null
   sessionStatus: string | undefined
+  refreshSignal?: string | undefined
   connectionState: ConnectionState
   archived?: boolean | undefined
   copy?: Copy | undefined
@@ -31,6 +32,7 @@ export function InlineInteractions({
   client,
   sessionId,
   sessionStatus,
+  refreshSignal,
   connectionState,
   archived,
   copy,
@@ -49,6 +51,7 @@ export function InlineInteractions({
     interaction: client?.interaction ?? null,
     sessionId,
     enabled,
+    refreshSignal,
     locale,
     autoExpandSingle: true,
     onChange

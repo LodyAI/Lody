@@ -61,10 +61,13 @@ export const interactionLabels = {
   }
 }
 
+const SILENT_REFRESH_DEBOUNCE_MS = 250
+
 export interface UseInteractionsOptions {
   interaction: InteractionApi | null
   sessionId: string | null
   enabled: boolean
+  refreshSignal?: string | undefined
   locale?: Locale
   autoExpandSingle?: boolean
   onChange?: (() => void) | undefined
@@ -74,6 +77,7 @@ export function useInteractions({
   interaction,
   sessionId,
   enabled,
+  refreshSignal,
   locale,
   autoExpandSingle = false,
   onChange
@@ -81,6 +85,9 @@ export function useInteractions({
   const t = interactionLabels[locale ?? detectLocale()]
   const generation = useToolGeneration()
   const inFlightRef = useRef(false)
+  const pendingRefreshRef = useRef(false)
+  const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const lastSignalRef = useRef<{ scope: string; signal: string } | null>(null)
   const onChangeRef = useRef(onChange)
   onChangeRef.current = onChange
   const [items, setItems] = useState<InteractionItem[]>()
@@ -90,33 +97,57 @@ export function useInteractions({
   const [busy, setBusy] = useState<'list' | 'reply' | null>(null)
   const [notice, setNotice] = useState<ToolNotice>(null)
 
-  const refresh = useCallback(async () => {
-    if (!enabled || !interaction || !sessionId) return
-    const id = ++generation.current
-    setBusy('list')
-    try {
-      const response = await interaction.list(sessionId)
-      if (generation.current !== id) return
-      setItems(response.items)
-      setDraft((prev) => {
-        if (prev && reconcileSelection(response.items, prev.key)) return prev
-        if (autoExpandSingle && response.items.length === 1) {
-          return { key: interactionKey(response.items[0]), option: '', notes: '' }
-        }
-        return null
-      })
-    } catch (error) {
-      if (generation.current !== id) return
-      setItems(undefined)
-      setDraft(null)
-      setNotice(toolError(error))
-    } finally {
-      if (generation.current === id) setBusy(null)
-    }
-  }, [autoExpandSingle, enabled, generation, interaction, sessionId])
+  const refresh = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      if (!enabled || !interaction || !sessionId) return
+      if (opts?.silent && inFlightRef.current) {
+        pendingRefreshRef.current = true
+        return
+      }
+      const id = ++generation.current
+      if (!opts?.silent) setBusy('list')
+      try {
+        const response = await interaction.list(sessionId)
+        if (generation.current !== id) return
+        setItems(response.items)
+        setDraft((prev) => {
+          if (prev && reconcileSelection(response.items, prev.key)) return prev
+          if (autoExpandSingle && response.items.length === 1) {
+            return { key: interactionKey(response.items[0]), option: '', notes: '' }
+          }
+          return null
+        })
+      } catch (error) {
+        if (generation.current !== id) return
+        if (opts?.silent) return
+        setItems(undefined)
+        setDraft(null)
+        setNotice(toolError(error))
+      } finally {
+        if (generation.current === id) setBusy(null)
+      }
+    },
+    [autoExpandSingle, enabled, generation, interaction, sessionId]
+  )
+
+  const scheduleSilentRefresh = useCallback(() => {
+    clearTimeout(refreshTimerRef.current)
+    refreshTimerRef.current = setTimeout(() => {
+      refreshTimerRef.current = undefined
+      if (inFlightRef.current) {
+        pendingRefreshRef.current = true
+        return
+      }
+      void refresh({ silent: true })
+    }, SILENT_REFRESH_DEBOUNCE_MS)
+  }, [refresh])
 
   useEffect(() => {
     // Invalidate any in-flight list/reply on session, client, connection, or status change.
+    clearTimeout(refreshTimerRef.current)
+    refreshTimerRef.current = undefined
+    pendingRefreshRef.current = false
+    lastSignalRef.current = null
     generation.current += 1
     inFlightRef.current = false
     setItems(undefined)
@@ -127,7 +158,30 @@ export function useInteractions({
       return
     }
     void refresh()
+    return () => {
+      clearTimeout(refreshTimerRef.current)
+      refreshTimerRef.current = undefined
+    }
   }, [enabled, generation, interaction, refresh, sessionId])
+
+  // Re-fetch once (debounced, non-interrupting) when live history/turn metadata advances
+  // while `waiting_permission` itself stays unchanged. Never polls.
+  useEffect(() => {
+    if (!enabled || !interaction || !sessionId || refreshSignal === undefined) return
+    const scope = `${sessionId}\0${enabled ? '1' : '0'}`
+    const prev = lastSignalRef.current
+    if (!prev || prev.scope !== scope) {
+      lastSignalRef.current = { scope, signal: refreshSignal }
+      return
+    }
+    if (prev.signal === refreshSignal) return
+    lastSignalRef.current = { scope, signal: refreshSignal }
+    if (inFlightRef.current) {
+      pendingRefreshRef.current = true
+      return
+    }
+    scheduleSilentRefresh()
+  }, [enabled, interaction, refreshSignal, scheduleSilentRefresh, sessionId])
 
   // Schedule a single local timer for the soonest finite approval deadline (no polling).
   useEffect(() => {
@@ -174,6 +228,9 @@ export function useInteractions({
         }
       }
       const id = ++generation.current
+      clearTimeout(refreshTimerRef.current)
+      refreshTimerRef.current = undefined
+      let refreshedAfterReply = false
       inFlightRef.current = true
       setBusy('reply')
       setDraft(null)
@@ -192,6 +249,8 @@ export function useInteractions({
         )
         if (generation.current !== id) return
         inFlightRef.current = false
+        pendingRefreshRef.current = false
+        refreshedAfterReply = true
         setItems((prev) => prev?.filter((entry) => interactionKey(entry) !== submittedDraft.key))
         setNotice({ tone: 'ok', text: t.accepted })
         onChangeRef.current?.()
@@ -216,10 +275,14 @@ export function useInteractions({
         if (generation.current === id) {
           inFlightRef.current = false
           setBusy(null)
+          if (!refreshedAfterReply && pendingRefreshRef.current) {
+            pendingRefreshRef.current = false
+            scheduleSilentRefresh()
+          }
         }
       }
     },
-    [busy, draft, enabled, generation, interaction, refresh, sessionId, t]
+    [busy, draft, enabled, generation, interaction, refresh, scheduleSilentRefresh, sessionId, t]
   )
 
   return { t, items, draft, setDraft, busy, notice, setNotice, refresh, submit }

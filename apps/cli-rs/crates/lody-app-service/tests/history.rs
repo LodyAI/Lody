@@ -753,6 +753,7 @@ fn sessions_query_and_row_detail_round_trip_and_reject_invalid_inputs() -> Resul
         project_id: None,
         machine_id: None,
         status: None,
+        unread_only: false,
     };
     let sessions_req = |filter: SessionFilter, sort, group| PageRequest {
         query: Query::Sessions {
@@ -783,6 +784,7 @@ fn sessions_query_and_row_detail_round_trip_and_reject_invalid_inputs() -> Resul
             project_id: Some("p1".into()),
             machine_id: Some("m1".into()),
             status: Some("focus".into()),
+            unread_only: false,
         },
         sort: SessionSort::Title,
         group: SessionGroup::Project,
@@ -792,8 +794,37 @@ fn sessions_query_and_row_detail_round_trip_and_reject_invalid_inputs() -> Resul
     assert_eq!(encoded_query["kind"], "sessions");
     assert_eq!(encoded_query["filter"]["projectId"], "p1");
     assert_eq!(encoded_query["filter"]["machineId"], "m1");
+    assert!(encoded_query["filter"].get("unreadOnly").is_none());
     assert_eq!(encoded_query["sort"], "title");
     assert_eq!(encoded_query["group"], "project");
+
+    let unread_req = sessions_req(
+        SessionFilter {
+            archived: true,
+            unread_only: true,
+            ..base_filter.clone()
+        },
+        SessionSort::Updated,
+        SessionGroup::None,
+    );
+    unread_req.validate(CAPS)?;
+    let unread_bytes = encode(&unread_req, MESSAGE_BYTES)?;
+    assert_eq!(
+        decode::<PageRequest>(&unread_bytes, MESSAGE_BYTES)?,
+        unread_req
+    );
+    let mut unread_json: serde_json::Value = decode(&unread_bytes, MESSAGE_BYTES)?;
+    assert_eq!(unread_json["query"]["filter"]["unreadOnly"], true);
+    assert_eq!(unread_json["query"]["filter"]["archived"], true);
+
+    for invalid in [
+        serde_json::Value::Null,
+        serde_json::json!("true"),
+        serde_json::json!(1),
+    ] {
+        unread_json["query"]["filter"]["unreadOnly"] = invalid;
+        assert!(serde_json::from_value::<PageRequest>(unread_json.clone()).is_err());
+    }
 
     // Required keys and deny_unknown_fields fail closed for Sessions and RowDetail.
     let missing_search = serde_json::json!({
