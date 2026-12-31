@@ -125,6 +125,21 @@ mod cases {
                 matches!(pending().as_slice(), [turn] if turn.turn_id == "task"),
                 "{sid}"
             );
+            // A late activation and a stale copy cannot revive an input already offered to ACP.
+            for status in ["processing", "delivery_unknown", "handled"] {
+                update_loro_session_meta_fields(
+                    &hub,
+                    &ws,
+                    sid,
+                    &BTreeMap::from([("steerTurnStatuses".into(), json!({"task":status}))]),
+                )
+                .unwrap();
+                assert!(pending().is_empty(), "{sid} {status}");
+                assert_eq!(
+                    rpc_turn_state(&hub, &ws, sid, "task").unwrap(),
+                    lody_ports::RpcTurnState::Retired
+                );
+            }
         }
     }
 
