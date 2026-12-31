@@ -7,7 +7,7 @@ import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import type { TriageCard } from '@lody/shared/plugins/feedback-triage';
 import { renderInlineMarkdown } from '../../../components/settings/skill-markdown';
-import { AssignMenu, PriorityBadge, SourceMark } from './card-parts';
+import { AssignMenu, CardDate, PriorityBadge, SourceMark } from './card-parts';
 import type { FeedbackTriageCopy } from './copy';
 
 const styles = stylex.create({
@@ -52,6 +52,11 @@ const styles = stylex.create({
   },
   group: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: space[2] },
   actions: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: space[1] },
+  date: {
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: colors.secondaryLabel,
+  },
   title: {
     margin: 0,
     fontSize: text.bodySize,
@@ -119,6 +124,9 @@ export function TriageList({
                 <Badge tone={card.status === 'dispatched' ? 'running' : 'neutral'}>
                   {statusLabel(card, copy)}
                 </Badge>
+                <span {...stylex.props(styles.date)}>
+                  <CardDate card={card} copy={copy} />
+                </span>
               </div>
               <div {...stylex.props(styles.actions)}>
                 {card.dispatchedSessionId ? (

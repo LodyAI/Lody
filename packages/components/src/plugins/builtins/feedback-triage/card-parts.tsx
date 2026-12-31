@@ -4,6 +4,7 @@ import {
   ChevronDown,
   CircleDot,
   GitPullRequest,
+  GitPullRequestClosed,
   MessageSquareText,
   Shapes,
   UserPlus,
@@ -22,7 +23,9 @@ import {
   SkillMarkdownFallback,
   renderInlineMarkdown,
 } from '../../../components/settings/skill-markdown';
+import { useStableNow } from '../../../hooks/use-stable-now';
 import type { FeedbackTriageCopy } from './copy';
+import { triageCardDate } from './triage-date';
 
 const WIDE_CARD = '@container triage-card (min-width: 520px)';
 
@@ -116,6 +119,7 @@ const styles = stylex.create({
     color: colors.secondaryLabel,
     fontVariantNumeric: 'tabular-nums',
   },
+  date: { whiteSpace: 'nowrap' },
   summary: {
     margin: 0,
     fontSize: text.calloutSize,
@@ -253,15 +257,13 @@ export function PriorityBadge({ priority }: { priority: TriageCard['priority'] }
   return <Badge tone={tone}>{priority.toUpperCase()}</Badge>;
 }
 
-export function formatCompactDate(raw: string | undefined): string | null {
-  const value = raw?.trim();
-  if (!value) return null;
-  const time = /^\d+$/.test(value)
-    ? Number(value) * (value.length <= 10 ? 1000 : 1)
-    : Date.parse(value);
-  if (!Number.isFinite(time)) return null;
-  const date = new Date(time);
-  return `${date.getMonth() + 1}/${date.getDate()}`;
+export function CardDate({ card, copy }: { card: TriageCard; copy: FeedbackTriageCopy }) {
+  const date = triageCardDate(card, useStableNow(), copy.locale);
+  return (
+    <time dateTime={date.iso} title={date.absolute} {...stylex.props(styles.date)}>
+      {copy.sections[date.kind](date.relative)}
+    </time>
+  );
 }
 
 export function AssignMenu({
@@ -320,6 +322,7 @@ export const TriageCardFace = memo(function TriageCardFace({
   rightLabel,
   onAssign,
   onOpenSession,
+  onClosePr,
 }: {
   card: TriageCard;
   copy: FeedbackTriageCopy;
@@ -328,8 +331,9 @@ export const TriageCardFace = memo(function TriageCardFace({
   rightLabel: string;
   onAssign: (card: TriageCard, member: WorkspaceMemberSummary | null) => void;
   onOpenSession: (sessionId: string) => void;
+  /** Set only when this card's pull request can be closed from here. */
+  onClosePr?: () => void;
 }) {
-  const date = formatCompactDate(card.sourceCreatedAt);
   const suggestedLabel =
     card.suggestedAction === 'left'
       ? leftLabel
@@ -343,6 +347,18 @@ export const TriageCardFace = memo(function TriageCardFace({
         <SourceMark kind={card.sourceKind} sourceId={card.sourceId} url={card.url} copy={copy} />
         <PriorityBadge priority={card.priority} />
         <span {...stylex.props(styles.headerRepo)}>{card.repo}</span>
+        {onClosePr ? (
+          <Button
+            size="mini"
+            variant="ghost"
+            tone="destructive"
+            data-testid="triage-close-pr"
+            onClick={onClosePr}
+          >
+            <GitPullRequestClosed {...stylex.props(styles.icon)} />
+            {copy.actions.closePr}
+          </Button>
+        ) : null}
         <AssignMenu card={card} members={members} copy={copy} onAssign={onAssign} />
       </div>
 
@@ -350,15 +366,13 @@ export const TriageCardFace = memo(function TriageCardFace({
         <div {...stylex.props(styles.body)}>
           <div {...stylex.props(styles.lead)}>
             <h2 {...stylex.props(styles.title)}>{card.title}</h2>
-            {card.author || date || card.labels.length > 0 ? (
-              <div {...stylex.props(styles.provenance)}>
-                {card.author ? <span>@{card.author}</span> : null}
-                {date ? <span>{date}</span> : null}
-                {card.labels.map((label) => (
-                  <Badge key={label}>{label}</Badge>
-                ))}
-              </div>
-            ) : null}
+            <div {...stylex.props(styles.provenance)}>
+              {card.author ? <span>@{card.author}</span> : null}
+              <CardDate card={card} copy={copy} />
+              {card.labels.map((label) => (
+                <Badge key={label}>{label}</Badge>
+              ))}
+            </div>
           </div>
 
           <p {...stylex.props(styles.summary)}>{renderInlineMarkdown(card.summary, 'summary')}</p>

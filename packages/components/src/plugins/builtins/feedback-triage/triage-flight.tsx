@@ -20,7 +20,7 @@ const SLAM = 'cubic-bezier(0.34, 1.8, 0.64, 1)';
 const SPARKS = 14;
 
 type Side = 'left' | 'right';
-export type Exit = Side | 'skip' | 'reply';
+export type Exit = Side | 'close' | 'skip' | 'reply';
 
 export interface FlightSpec {
   id: number;
@@ -174,7 +174,8 @@ export function Flight({ flight, children }: { flight: FlightSpec; children: Rea
   const opacity = useMotionValue(1);
   const heat = useMotionValue(Math.min(1, Math.abs(from.x) / COMMIT_PX));
   const rotate = useTransform(x, (value) => (reduced ? 0 : tiltOf(value, from.grip)));
-  const side: Side | null = exit === 'skip' ? null : exit === 'left' ? 'left' : 'right';
+  const side: Side | null =
+    exit === 'skip' ? null : exit === 'left' || exit === 'close' ? 'left' : 'right';
 
   useEffect(() => {
     if (reduced) {
@@ -182,8 +183,8 @@ export function Flight({ flight, children }: { flight: FlightSpec; children: Rea
       return () => fade.stop();
     }
     const running: { stop: () => void }[] = [];
-    if (exit === 'left' || exit === 'right') {
-      const sign = exit === 'left' ? -1 : 1;
+    if (exit === 'left' || exit === 'close' || exit === 'right') {
+      const sign = exit === 'right' ? 1 : -1;
       const out = sign * (stage.width / 2 + box.width * 0.7);
       running.push(animate(heat, 1, { duration: 0.12 }));
       if (from.x !== 0) {

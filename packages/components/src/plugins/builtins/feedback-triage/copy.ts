@@ -1,6 +1,8 @@
 import type { TriageSortBy } from '@lody/shared/plugins/feedback-triage';
 
 export interface FeedbackTriageCopy {
+  /** The language this copy is written in, for dates inside its sentences. */
+  readonly locale: string;
   readonly title: string;
   readonly tabs: {
     readonly deck: string;
@@ -42,6 +44,8 @@ export interface FeedbackTriageCopy {
     readonly unassign: string;
     readonly noMembers: string;
     readonly skip: string;
+    readonly closePr: string;
+    readonly reopenPr: string;
     readonly chooseRightAction: string;
     readonly customReplyPlaceholder: string;
     readonly customReplyAction: string;
@@ -59,6 +63,8 @@ export interface FeedbackTriageCopy {
     readonly nextSteps: string;
     readonly originalExcerpt: string;
     readonly suggests: (label: string) => string;
+    readonly opened: (when: string) => string;
+    readonly added: (when: string) => string;
   };
   readonly status: {
     readonly emptyDeck: string;
@@ -74,6 +80,10 @@ export interface FeedbackTriageCopy {
     readonly machineOfflineLabel: (name: string) => string;
     readonly dispatchedToast: (label: string) => string;
     readonly dispatchFailed: (label: string, error: string) => string;
+    readonly prClosed: (number: number) => string;
+    readonly prAlreadyMerged: (number: number) => string;
+    readonly prCloseFailed: (number: number, error: string) => string;
+    readonly prReopenFailed: (number: number, error: string) => string;
     readonly intakeStarted: string;
     readonly intakeFailed: (error: string) => string;
     readonly deduplicated: string;
@@ -117,6 +127,7 @@ export interface FeedbackTriageCopy {
 }
 
 const EN_COPY: FeedbackTriageCopy = {
+  locale: 'en',
   title: 'Feedback Triage',
   tabs: {
     deck: 'Deck',
@@ -158,6 +169,8 @@ const EN_COPY: FeedbackTriageCopy = {
     unassign: 'Unassign',
     noMembers: 'No members',
     skip: 'Skip',
+    closePr: 'Close PR',
+    reopenPr: 'Reopen',
     chooseRightAction: 'Choose right action',
     customReplyPlaceholder: 'Custom reply…',
     customReplyAction: 'Custom reply',
@@ -174,6 +187,8 @@ const EN_COPY: FeedbackTriageCopy = {
     background: 'Background',
     nextSteps: 'Next steps',
     originalExcerpt: 'Original excerpt',
+    opened: (when) => `Opened ${when}`,
+    added: (when) => `Added ${when}`,
     suggests: (label) => `Agent suggests “${label}”`,
   },
   status: {
@@ -190,6 +205,10 @@ const EN_COPY: FeedbackTriageCopy = {
     machineOfflineLabel: (name) => `${name} (offline)`,
     dispatchedToast: (label) => `Dispatched "${label}" to Agent`,
     dispatchFailed: (label, error) => `Failed to dispatch "${label}": ${error}`,
+    prClosed: (number) => `PR #${number} closed`,
+    prAlreadyMerged: (number) => `PR #${number} was already merged`,
+    prCloseFailed: (number, error) => `Failed to close PR #${number}: ${error}`,
+    prReopenFailed: (number, error) => `Failed to reopen PR #${number}: ${error}`,
     intakeStarted: 'Agent is analyzing new items…',
     intakeFailed: (error) => `Failed to start intake Agent: ${error}`,
     deduplicated: 'Already in deck',
@@ -232,7 +251,11 @@ const EN_COPY: FeedbackTriageCopy = {
   },
 };
 
+/** `Intl` writes "3天前"; the product's Chinese keeps a space after a number. */
+const spaced = (when: string) => when.replace(/^(\d+)(?=\D)/, '$1 ').replace(/ {2,}/, ' ');
+
 const ZH_COPY: FeedbackTriageCopy = {
+  locale: 'zh-CN',
   title: '反馈审阅',
   tabs: {
     deck: '待审阅',
@@ -274,6 +297,8 @@ const ZH_COPY: FeedbackTriageCopy = {
     unassign: '取消指派',
     noMembers: '暂无成员',
     skip: '跳过',
+    closePr: '关闭 PR',
+    reopenPr: '重新打开',
     chooseRightAction: '选择右滑动作',
     customReplyPlaceholder: '自定义回复…',
     customReplyAction: '自定义回复',
@@ -290,6 +315,8 @@ const ZH_COPY: FeedbackTriageCopy = {
     background: '问题背景',
     nextSteps: '建议下一步',
     originalExcerpt: '原始内容摘录',
+    opened: (when) => `${spaced(when)}提出`,
+    added: (when) => `${spaced(when)}收录`,
     suggests: (label) => `Agent 建议「${label}」`,
   },
   status: {
@@ -306,6 +333,10 @@ const ZH_COPY: FeedbackTriageCopy = {
     machineOfflineLabel: (name) => `${name}（离线）`,
     dispatchedToast: (label) => `已派发「${label}」给 Agent`,
     dispatchFailed: (label, error) => `派发「${label}」失败：${error}`,
+    prClosed: (number) => `已关闭 PR #${number}`,
+    prAlreadyMerged: (number) => `PR #${number} 此前已合并`,
+    prCloseFailed: (number, error) => `关闭 PR #${number} 失败：${error}`,
+    prReopenFailed: (number, error) => `重新打开 PR #${number} 失败：${error}`,
     intakeStarted: '已启动 Agent 分析新反馈…',
     intakeFailed: (error) => `启动采集 Agent 失败：${error}`,
     deduplicated: '卡片已存在',

@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ComponentProps,
@@ -34,6 +35,7 @@ import type {
 } from '@lody/shared/plugins/feedback-triage';
 import { TriageCardFace } from './card-parts';
 import type { FeedbackTriageCopy } from './copy';
+import { pullRequestOfCard, type TriagePullRequest } from './pull-request';
 import {
   Burst,
   COMMIT_PX,
@@ -379,6 +381,7 @@ export function TriageDeck({
   onChooseRightAction,
   onReply,
   onSkip,
+  onClosePr,
   onAssign,
   onOpenSession,
 }: {
@@ -394,6 +397,8 @@ export function TriageDeck({
   onChooseRightAction: (id: string) => void;
   onReply: (card: TriageCard, reply: string) => void;
   onSkip: (card: TriageCard) => void;
+  /** Absent when this host cannot act on GitHub. */
+  onClosePr?: (card: TriageCard, pr: TriagePullRequest) => void;
   onAssign: (card: TriageCard, member: WorkspaceMemberSummary | null) => void;
   onOpenSession: (sessionId: string) => void;
 }) {
@@ -508,6 +513,18 @@ export function TriageDeck({
     sendAway(front, 'skip', copy.actions.skip);
     onSkip(front);
   }, [copy.actions.skip, front, onSkip, sendAway]);
+
+  const frontPr = useMemo(() => pullRequestOfCard(front), [front]);
+  const closePr = useMemo(
+    () =>
+      onClosePr && frontPr
+        ? () => {
+            sendAway(front, 'close', copy.actions.closePr);
+            onClosePr(front, frontPr);
+          }
+        : undefined,
+    [copy.actions.closePr, front, frontPr, onClosePr, sendAway]
+  );
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -660,7 +677,11 @@ export function TriageDeck({
             >
               {index < 2 ? (
                 <div {...stylex.props(styles.face, index > 0 && styles.faceCovered)}>
-                  <TriageCardFace card={card} {...faceProps} />
+                  <TriageCardFace
+                    card={card}
+                    {...faceProps}
+                    onClosePr={index === 0 ? closePr : undefined}
+                  />
                 </div>
               ) : null}
               {index === 0 ? (

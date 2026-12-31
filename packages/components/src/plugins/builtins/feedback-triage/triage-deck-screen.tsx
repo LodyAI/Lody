@@ -16,6 +16,7 @@ import {
   type SessionRef,
   type WorkspaceMemberSummary,
 } from '@lody/plugin-sdk/client';
+import { usePlatformCapability } from '@lody/platform/react';
 import { Alert } from '@lody/ui/alert';
 import { Button } from '@lody/ui/button';
 import { ScrollArea } from '@lody/ui/scroll-area';
@@ -44,6 +45,8 @@ import {
   useWindowsCaptionPadStyle,
   useWindowsCaptionRowPadStyle,
 } from '../../../ui/window-drag-region';
+import { isGitHubOperationTokenConnectionLostError } from '../../../lib/github-token';
+import { toast } from '../../../lib/toast';
 import { getFeedbackTriageCopy, getTriageSortOptions, type FeedbackTriageCopy } from './copy';
 import {
   applyCardActionDescriptor,
@@ -51,6 +54,7 @@ import {
   getDeckDescriptor,
   triageMachineInstallations,
 } from './descriptors';
+import { setTriagePullRequestState, type TriagePullRequest } from './pull-request';
 import { TriageDeck } from './triage-deck';
 import { TriageEmptyDeck } from './triage-empty';
 import { TriageList } from './triage-list';
@@ -206,6 +210,7 @@ function ActiveDeckBody({
   copy: FeedbackTriageCopy;
 }) {
   const lody = useLody();
+  const canActOnGitHub = usePlatformCapability('githubIntegration');
 
   const [tab, setTab] = useState<DeckTab>('pending');
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all');
@@ -376,6 +381,59 @@ function ActiveDeckBody({
       }
     },
     [applyAction, hideOptimistically, revealOptimistically]
+  );
+
+  const reopenPr = useCallback(
+    async (card: TriageCard, pr: TriagePullRequest) => {
+      setErrorBanner(null);
+      try {
+        await setTriagePullRequestState(workspaceId, pr, 'open');
+        await applyAction.mutate({ kind: 'restore', sourceKey: card.sourceKey });
+        revealOptimistically(card.sourceKey);
+      } catch (err) {
+        setErrorBanner(
+          copy.status.prReopenFailed(pr.number, err instanceof Error ? err.message : String(err))
+        );
+      }
+    },
+    [applyAction, copy.status, revealOptimistically, workspaceId]
+  );
+
+  const handleClosePr = useCallback(
+    async (card: TriageCard, pr: TriagePullRequest) => {
+      setErrorBanner(null);
+      hideOptimistically(card.sourceKey);
+      try {
+        const { merged } = await setTriagePullRequestState(workspaceId, pr, 'closed');
+        await applyAction.mutate({
+          kind: 'archive',
+          sourceKey: card.sourceKey,
+          note: merged ? 'Pull request already merged' : 'Pull request closed',
+        });
+        if (merged) toast(copy.status.prAlreadyMerged(pr.number));
+        else {
+          toast.success(copy.status.prClosed(pr.number), {
+            action: { label: copy.actions.reopenPr, onClick: () => void reopenPr(card, pr) },
+          });
+        }
+      } catch (err) {
+        revealOptimistically(card.sourceKey);
+        // The host already shows that it is reconnecting.
+        if (isGitHubOperationTokenConnectionLostError(err)) return;
+        setErrorBanner(
+          copy.status.prCloseFailed(pr.number, err instanceof Error ? err.message : String(err))
+        );
+      }
+    },
+    [
+      applyAction,
+      copy.actions.reopenPr,
+      copy.status,
+      hideOptimistically,
+      reopenPr,
+      revealOptimistically,
+      workspaceId,
+    ]
   );
 
   const handleAssign = useCallback(
@@ -554,6 +612,7 @@ function ActiveDeckBody({
         onChooseRightAction={setSelectedRightId}
         onReply={handleReply}
         onSkip={handleSkip}
+        onClosePr={canActOnGitHub ? handleClosePr : undefined}
         onAssign={handleAssign}
         onOpenSession={openSession}
       />

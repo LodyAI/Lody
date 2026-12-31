@@ -377,7 +377,7 @@ function FeedbackTriageStoryHarness({
 
   return (
     <div style={{ height: '100vh', width: '100vw', overflow: 'hidden' }}>
-      <SettingsStoryProviders>
+      <SettingsStoryProviders capabilities={['githubIntegration']}>
         <ClientHostProvider value={bindings as never}>
           {surface === 'deck' ? (
             <FeedbackTriageScreen workspace={WORKSPACE_REF} params={{}} />

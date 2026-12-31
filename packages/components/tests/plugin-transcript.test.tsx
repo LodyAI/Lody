@@ -2249,6 +2249,31 @@ it('FeedbackTriageScreen dispatches customizable left/right/reply actions to Age
       }) as unknown as import('@lody/plugin-sdk/client').LodyClient,
   };
 
+  const { installGitHubTokenPort } = await import('../src/lib/github-token-port');
+  const uninstallGitHubTokenPort = installGitHubTokenPort({
+    getRepoToken: async () => ({ success: true, token: 'synthetic' }),
+    getOperationToken: async () => ({ success: true, token: 'synthetic', tokenSource: 'app' }),
+  });
+  const githubRequests: unknown[] = [];
+  let githubFails = true;
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    githubRequests.push({ url, method: init.method, body: JSON.parse(String(init.body)) });
+    if (githubFails) return new Response('server error', { status: 500 });
+    const state = (JSON.parse(String(init.body)) as { state: string }).state;
+    return Response.json({
+      number: 5572,
+      node_id: 'PR_synthetic',
+      title: 'Preload composer skill catalog',
+      state,
+      html_url: 'https://github.com/LodyAI/Lody/pull/5572',
+      base: { ref: 'main' },
+      head: { ref: 'synthetic', sha: 'synthetic' },
+      user: null,
+      created_at: '2026-12-30T00:00:00Z',
+      updated_at: '2026-12-30T00:00:00Z',
+    });
+  });
+
   const container = document.body.appendChild(document.createElement('div'));
   const root = createRoot(container);
   const prevActEnv = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean })
@@ -2257,7 +2282,7 @@ it('FeedbackTriageScreen dispatches customizable left/right/reply actions to Age
   try {
     await act(async () => {
       root.render(
-        <SettingsStoryProviders>
+        <SettingsStoryProviders capabilities={['githubIntegration']}>
           <ClientHostProvider value={bindings as never}>
             <FeedbackTriageScreen workspace={workspaceRef} params={{}} />
           </ClientHostProvider>
@@ -2268,6 +2293,53 @@ it('FeedbackTriageScreen dispatches customizable left/right/reply actions to Age
     expect(container.textContent).toContain('Preload composer skill catalog');
     expect(container.textContent).toContain('Not planned');
     expect(container.textContent).toContain('Review it');
+    // Without a source date the card still says when it was added.
+    expect(container.querySelector('time')?.textContent).toMatch(/^Added \d+ years ago$/);
+
+    // Closing the pull request acts on GitHub at once; a refusal puts the card back.
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="triage-close-pr"]')!.click();
+    });
+    await vi.waitFor(async () => {
+      await act(async () => {});
+      expect(container.textContent).toContain('Failed to close PR #5572');
+    });
+    expect(githubRequests).toEqual([
+      {
+        url: 'https://api.github.com/repos/LodyAI/Lody/pulls/5572',
+        method: 'PATCH',
+        body: { state: 'closed' },
+      },
+    ]);
+    expect(appliedMutations).toHaveLength(0);
+    expect(container.textContent).toContain('Preload composer skill catalog');
+
+    // Once closed the card is archived, and the toast can take it back.
+    githubFails = false;
+    const everyCard = cards;
+    const { toastManager } = await import('../src/lib/toast');
+    const toasts = vi.spyOn(toastManager, 'add');
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="triage-close-pr"]')!.click();
+    });
+    await vi.waitFor(() => expect(toasts).toHaveBeenCalled());
+    await act(async () => {});
+    expect(appliedMutations).toEqual([
+      expect.objectContaining({ input: expect.objectContaining({ kind: 'archive' }) }),
+    ]);
+    expect(container.textContent).not.toContain('Failed to close');
+    const reopen = toasts.mock.calls[0]![0].actionProps!;
+    toasts.mockRestore();
+    expect(reopen.children).toBe('Reopen');
+    await act(async () => {
+      reopen.onClick!({} as never);
+    });
+    await vi.waitFor(() => expect(appliedMutations).toHaveLength(2));
+    expect(githubRequests.at(-1)).toMatchObject({ body: { state: 'open' } });
+    expect(appliedMutations[1]).toMatchObject({ input: { kind: 'restore' } });
+    cards = everyCard;
+    appliedMutations.length = 0;
+    await act(async () => {});
 
     // Change deck sort order via the top-bar selector and verify getDeck receives sortBy.
     const sortTrigger = container.querySelector<HTMLButtonElement>(
@@ -2366,6 +2438,8 @@ it('FeedbackTriageScreen dispatches customizable left/right/reply actions to Age
     expect(container.querySelector('[data-testid="triage-active-card"]')).toBeNull();
   } finally {
     vi.useRealTimers();
+    vi.unstubAllGlobals();
+    uninstallGitHubTokenPort();
     await act(async () => root.unmount());
     container.remove();
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = prevActEnv;
