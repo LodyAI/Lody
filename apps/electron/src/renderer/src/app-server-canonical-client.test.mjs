@@ -3,9 +3,17 @@ import { EventEmitter } from 'node:events'
 import test from 'node:test'
 import {
   APP_SERVER_PORT_WINDOW_BYTES,
+  METHOD_AGENT_DELETE,
+  METHOD_AGENT_RENAME,
+  METHOD_AGENT_SELECT_SESSION_MODEL,
   METHOD_ATTACHMENT_CANCEL,
   METHOD_ATTACHMENT_STAGE,
+  METHOD_AUTOMATION_CANCEL,
+  METHOD_AUTOMATION_CONFIGURE,
   METHOD_CALL_CANCEL,
+  METHOD_CATALOG_CREATE,
+  METHOD_CATALOG_DELETE,
+  METHOD_CATALOG_UPDATE,
   METHOD_CLIENT_EXECUTE,
   METHOD_DESKTOP_WORKSPACE_EVENT,
   METHOD_DRAFT_CLEAR,
@@ -14,11 +22,30 @@ import {
   METHOD_INPUT_RETRY,
   METHOD_INPUT_SUBMIT,
   METHOD_INTERACTION_RESPOND,
+  METHOD_PROJECT_ADD,
+  METHOD_PROJECT_ARCHIVE,
+  METHOD_PROJECT_ENABLE,
+  METHOD_PROJECT_REMOVE,
+  METHOD_PROJECT_STOP,
+  METHOD_PROVIDER_AUTHENTICATE,
+  METHOD_PROVIDER_INSTALL,
+  METHOD_PROVIDER_PROBE,
   METHOD_QUEUE_EDIT,
   METHOD_QUEUE_MOVE,
   METHOD_QUEUE_PROMOTE,
   METHOD_QUEUE_WITHDRAW,
+  METHOD_SCHEDULE_RUN,
+  METHOD_SCHEDULE_SAVE,
   METHOD_SCOPE_INVALIDATED,
+  METHOD_SESSION_BATCH,
+  METHOD_SESSION_CREATE,
+  METHOD_SESSION_CREATE_TAB,
+  METHOD_SESSION_DELETE,
+  METHOD_SESSION_NEW_CHILD,
+  METHOD_SESSION_RENAME,
+  METHOD_SESSION_SET_ARCHIVED,
+  METHOD_SESSION_SET_PINNED,
+  METHOD_SETTINGS_CHANGE,
   METHOD_TURN_STOP,
   METHOD_VIEW_ACK,
   METHOD_VIEW_CHANGED,
@@ -2643,6 +2670,396 @@ test('Phase 3E navigation/move* and createWorkspaceDataTransport speak canonical
   await wSched.close()
   await wBot.close()
   await wInt.close()
+
+  srv.assertNoLegacyWireTraffic()
+  srv.close()
+})
+
+test('Phase 3F createWorkspaceCommandTransport speaks all 27 domain commands with exact wire shapes, control lane, error mapping, and scope/invalidated fail-closed', async () => {
+  const srv = setupBridge()
+  const wasm = createHarnessWasm()
+  const received = []
+  let failNext = null
+  let malformedNextMethod = null
+  let holdNextMethod = null
+  let resolveHoldSeen = null
+  const holdSeen = new Promise((resolve) => {
+    resolveHoldSeen = resolve
+  })
+  const hex64 = 'a'.repeat(64)
+
+  const cannedReplies = new Map([
+    [METHOD_SESSION_CREATE, { sessionId: 's-new', created: true }],
+    [METHOD_SESSION_RENAME, { sessionId: 's-1', title: 'Renamed', revision: 2 }],
+    [METHOD_SESSION_SET_ARCHIVED, { sessionId: 's-1', archived: true, revision: 3 }],
+    [
+      METHOD_SESSION_SET_PINNED,
+      { sessionId: 's-1', pinned: true, pinSectionId: 'sec-1', revision: 4 }
+    ],
+    [METHOD_SESSION_DELETE, { sessionId: 's-1', deleted: true }],
+    [METHOD_SESSION_BATCH, { op: 'archive', outcomes: [{ sessionId: 's-1', applied: true }] }],
+    [METHOD_SESSION_CREATE_TAB, { parentSessionId: 's-1', tabSessionId: 's-tab', created: true }],
+    [
+      METHOD_SESSION_NEW_CHILD,
+      { parentSessionId: 's-1', childSessionId: 's-child', created: true }
+    ],
+    [METHOD_SETTINGS_CHANGE, { scope: 'workspace', targetId: 't-1', version: 'v2', applied: true }],
+    [
+      METHOD_SCHEDULE_SAVE,
+      { scheduleId: 'sched-1', contentRevision: 5, activationId: 'act-1', saved: true }
+    ],
+    [METHOD_SCHEDULE_RUN, { scheduleId: 'sched-1', runId: 'run-1', accepted: true }],
+    [METHOD_AUTOMATION_CONFIGURE, { sessionId: 's-1', optionKey: 'autoApprove', revision: 6 }],
+    [METHOD_AUTOMATION_CANCEL, { waitId: 'wait-1', canceled: true }],
+    [METHOD_PROVIDER_INSTALL, { jobId: 'job-1', stage: 'queued' }],
+    [METHOD_PROVIDER_PROBE, { agentConfigId: 'cfg-1', stage: 'ok', version: '1.2.3' }],
+    [METHOD_PROVIDER_AUTHENTICATE, { attemptId: 'auth-1', stage: 'pending' }],
+    [METHOD_CATALOG_CREATE, { kind: 'mcp', id: 'mcp-1', version: hex64 }],
+    [METHOD_CATALOG_UPDATE, { kind: 'role', id: 'role-1', version: hex64 }],
+    [METHOD_CATALOG_DELETE, { kind: 'pinSection', id: 'sec-1', deleted: true }],
+    [METHOD_PROJECT_ADD, { projectId: 'proj-1', added: true }],
+    [METHOD_PROJECT_REMOVE, { projectId: 'proj-1', removed: true }],
+    [METHOD_PROJECT_ARCHIVE, { projectId: 'proj-1', archived: true }],
+    [METHOD_PROJECT_ENABLE, { projectId: 'proj-1', enabled: true }],
+    [METHOD_PROJECT_STOP, { projectId: 'proj-1', stopped: true }],
+    [METHOD_AGENT_RENAME, { agentConfigId: 'cfg-1', name: 'Renamed Agent', revision: 7 }],
+    [METHOD_AGENT_DELETE, { agentConfigId: 'cfg-1', deleted: true }],
+    [
+      METHOD_AGENT_SELECT_SESSION_MODEL,
+      { sessionId: 's-1', agentConfigId: 'cfg-1', modelId: 'claude-4', modeId: 'code' }
+    ]
+  ])
+
+  srv.setHandler((msg) => {
+    received.push({ method: msg.method, params: msg.params, control: msg.control === true })
+    if (msg.method === METHOD_WORKSPACE_ATTACH) {
+      srv.reply(msg.id, {
+        scopeId: 44,
+        workspaceId: 'lw_p3f',
+        machineId: 'm-1',
+        userId: 'u-1',
+        capabilities: {
+          history: true,
+          pageReplace: true,
+          viewDelta: 1,
+          turnStop: true,
+          inputSubmit: true,
+          inputReceipt: true
+        }
+      })
+      return
+    }
+    if (holdNextMethod === msg.method) {
+      holdNextMethod = null
+      resolveHoldSeen()
+      return
+    }
+    if (failNext && failNext.method === msg.method) {
+      const err = failNext
+      failNext = null
+      srv.replyError(msg.id, err.code, err.message, err.data)
+      return
+    }
+    if (malformedNextMethod === msg.method) {
+      malformedNextMethod = null
+      srv.reply(msg.id, { unexpected: true })
+      return
+    }
+    if (cannedReplies.has(msg.method)) {
+      srv.reply(msg.id, cannedReplies.get(msg.method))
+    }
+  })
+
+  const client = createCanonicalWorkspaceClient({
+    bridge: srv.bridge,
+    wasm,
+    workspaceId: 'lw_p3f'
+  })
+  await client.attach()
+  const cmd = client.createWorkspaceCommandTransport()
+
+  assert.deepEqual(
+    await cmd.createSession({
+      machineId: 'm-1',
+      sessionId: 's-new',
+      title: 'Hello',
+      projectId: 'proj-1',
+      agentConfigId: 'cfg-1',
+      baseBranch: 'main'
+    }),
+    { sessionId: 's-new', created: true }
+  )
+  assert.deepEqual(
+    await cmd.renameSession({ sessionId: 's-1', title: 'Renamed', expectedRevision: 1 }),
+    { sessionId: 's-1', title: 'Renamed', revision: 2 }
+  )
+  assert.deepEqual(
+    await cmd.setSessionArchived({ sessionId: 's-1', archived: true, expectedRevision: 2 }),
+    { sessionId: 's-1', archived: true, revision: 3 }
+  )
+  assert.deepEqual(
+    await cmd.setSessionPinned({
+      sessionId: 's-1',
+      pinned: true,
+      pinSectionId: 'sec-1',
+      expectedRevision: 3
+    }),
+    { sessionId: 's-1', pinned: true, pinSectionId: 'sec-1', revision: 4 }
+  )
+  assert.deepEqual(await cmd.deleteSession({ sessionId: 's-1', expectedRevision: 4 }), {
+    sessionId: 's-1',
+    deleted: true
+  })
+  assert.deepEqual(
+    await cmd.batchSessions({ op: 'archive', sessionIds: ['s-1'], requestId: 'req-1' }),
+    { op: 'archive', outcomes: [{ sessionId: 's-1', applied: true }] }
+  )
+  assert.deepEqual(
+    await cmd.createSessionTab({
+      parentSessionId: 's-1',
+      tabSessionId: 's-tab',
+      title: 'Tab',
+      agentConfigId: 'cfg-1'
+    }),
+    { parentSessionId: 's-1', tabSessionId: 's-tab', created: true }
+  )
+  assert.deepEqual(
+    await cmd.createChildSession({
+      parentSessionId: 's-1',
+      childSessionId: 's-child',
+      title: 'Child',
+      agentConfigId: 'cfg-1'
+    }),
+    { parentSessionId: 's-1', childSessionId: 's-child', created: true }
+  )
+  assert.deepEqual(
+    await cmd.changeSettings({
+      scope: 'workspace',
+      targetId: 't-1',
+      expectedVersion: 'v1',
+      changes: { theme: 'dark' }
+    }),
+    { scope: 'workspace', targetId: 't-1', version: 'v2', applied: true }
+  )
+  assert.deepEqual(
+    await cmd.saveSchedule({
+      scheduleId: 'sched-1',
+      requestId: 'req-s1',
+      expectedContentRevision: 4,
+      expectedActivationId: 'act-0',
+      draft: { enabled: true }
+    }),
+    { scheduleId: 'sched-1', contentRevision: 5, activationId: 'act-1', saved: true }
+  )
+  assert.deepEqual(
+    await cmd.runSchedule({
+      scheduleId: 'sched-1',
+      requestId: 'req-r1',
+      expectedContentRevision: 5
+    }),
+    { scheduleId: 'sched-1', runId: 'run-1', accepted: true }
+  )
+  assert.deepEqual(
+    await cmd.configureAutomation({
+      sessionId: 's-1',
+      optionKey: 'autoApprove',
+      value: true,
+      expectedRevision: 5
+    }),
+    { sessionId: 's-1', optionKey: 'autoApprove', revision: 6 }
+  )
+  assert.deepEqual(await cmd.cancelAutomation({ waitId: 'wait-1', sessionId: 's-1' }), {
+    waitId: 'wait-1',
+    canceled: true
+  })
+  assert.deepEqual(
+    await cmd.installProvider({
+      machineId: 'm-1',
+      providerKind: 'claude',
+      targetVersion: '2.0.0',
+      requestId: 'req-p1'
+    }),
+    { jobId: 'job-1', stage: 'queued' }
+  )
+  assert.deepEqual(
+    await cmd.probeProvider({ machineId: 'm-1', agentConfigId: 'cfg-1', requestId: 'req-pr1' }),
+    { agentConfigId: 'cfg-1', stage: 'ok', version: '1.2.3' }
+  )
+  assert.deepEqual(
+    await cmd.authenticateProvider({
+      machineId: 'm-1',
+      agentConfigId: 'cfg-1',
+      flow: 'oauth',
+      requestId: 'req-a1'
+    }),
+    { attemptId: 'auth-1', stage: 'pending' }
+  )
+  assert.deepEqual(
+    await cmd.createCatalogEntity({ kind: 'mcp', id: 'mcp-1', fields: { name: 'Docs' } }),
+    { kind: 'mcp', id: 'mcp-1', version: hex64 }
+  )
+  assert.deepEqual(
+    await cmd.updateCatalogEntity({
+      kind: 'role',
+      id: 'role-1',
+      expectedVersion: hex64,
+      fields: { name: 'Reviewer' }
+    }),
+    { kind: 'role', id: 'role-1', version: hex64 }
+  )
+  assert.deepEqual(
+    await cmd.deleteCatalogEntity({ kind: 'pinSection', id: 'sec-1', expectedVersion: hex64 }),
+    { kind: 'pinSection', id: 'sec-1', deleted: true }
+  )
+  assert.deepEqual(
+    await cmd.addProject({
+      machineId: 'm-1',
+      projectId: 'proj-1',
+      displayName: 'App',
+      selectionToken: 'tok-1'
+    }),
+    { projectId: 'proj-1', added: true }
+  )
+  assert.deepEqual(await cmd.removeProject({ machineId: 'm-1', projectId: 'proj-1' }), {
+    projectId: 'proj-1',
+    removed: true
+  })
+  assert.deepEqual(
+    await cmd.archiveProject({ machineId: 'm-1', projectId: 'proj-1', archived: true }),
+    { projectId: 'proj-1', archived: true }
+  )
+  assert.deepEqual(
+    await cmd.enableProject({ machineId: 'm-1', projectId: 'proj-1', enabled: true }),
+    { projectId: 'proj-1', enabled: true }
+  )
+  assert.deepEqual(await cmd.stopProject({ machineId: 'm-1', projectId: 'proj-1' }), {
+    projectId: 'proj-1',
+    stopped: true
+  })
+  assert.deepEqual(
+    await cmd.renameAgent({
+      machineId: 'm-1',
+      agentConfigId: 'cfg-1',
+      name: 'Renamed Agent',
+      expectedRevision: 6
+    }),
+    { agentConfigId: 'cfg-1', name: 'Renamed Agent', revision: 7 }
+  )
+  assert.deepEqual(
+    await cmd.deleteAgent({ machineId: 'm-1', agentConfigId: 'cfg-1', expectedRevision: 7 }),
+    { agentConfigId: 'cfg-1', deleted: true }
+  )
+  assert.deepEqual(
+    await cmd.selectSessionModel({
+      sessionId: 's-1',
+      runConfig: { agentConfigId: 'cfg-1', modelId: 'claude-4', modeId: 'code' }
+    }),
+    { sessionId: 's-1', agentConfigId: 'cfg-1', modelId: 'claude-4', modeId: 'code' }
+  )
+
+  const commandCalls = received.filter((r) => r.method !== METHOD_WORKSPACE_ATTACH)
+  assert.equal(commandCalls.length, 27)
+  for (const call of commandCalls) {
+    assert.equal(call.params.workspaceId, 'lw_p3f', `${call.method} must include workspaceId`)
+    if (call.method === METHOD_AUTOMATION_CANCEL) {
+      assert.equal(call.control, true, 'automation/cancel must use control lane')
+    } else {
+      assert.equal(call.control, false, `${call.method} must not use control lane`)
+    }
+  }
+
+  // Exact camelCase wire shape checks.
+  assert.deepEqual(received.find((r) => r.method === METHOD_SESSION_CREATE).params, {
+    workspaceId: 'lw_p3f',
+    machineId: 'm-1',
+    sessionId: 's-new',
+    title: 'Hello',
+    projectId: 'proj-1',
+    agentConfigId: 'cfg-1',
+    baseBranch: 'main'
+  })
+  assert.deepEqual(received.find((r) => r.method === METHOD_AUTOMATION_CANCEL).params, {
+    workspaceId: 'lw_p3f',
+    waitId: 'wait-1',
+    sessionId: 's-1'
+  })
+  assert.deepEqual(received.find((r) => r.method === METHOD_SESSION_BATCH).params, {
+    workspaceId: 'lw_p3f',
+    op: 'archive',
+    sessionIds: ['s-1'],
+    requestId: 'req-1'
+  })
+
+  // Client-side validation rejects invalid batch / self-parent calls before wire traffic.
+  await assert.rejects(
+    () => cmd.batchSessions({ op: 'archive', sessionIds: [] }),
+    (err) => err instanceof CanonicalClientError && err.code === 'invalidRequest'
+  )
+  await assert.rejects(
+    () => cmd.batchSessions({ op: 'archive', sessionIds: ['s-1', 's-1'] }),
+    (err) => err instanceof CanonicalClientError && err.code === 'invalidRequest'
+  )
+  await assert.rejects(
+    () => cmd.createSessionTab({ parentSessionId: 's-1', tabSessionId: 's-1' }),
+    (err) => err instanceof CanonicalClientError && err.code === 'invalidRequest'
+  )
+  await assert.rejects(
+    () => cmd.createChildSession({ parentSessionId: 's-1', childSessionId: 's-1' }),
+    (err) => err instanceof CanonicalClientError && err.code === 'invalidRequest'
+  )
+
+  // Strict response validation rejects malformed results.
+  malformedNextMethod = METHOD_SESSION_SET_ARCHIVED
+  await assert.rejects(
+    () => cmd.setSessionArchived({ sessionId: 's-1', archived: true }),
+    (err) => err instanceof CanonicalClientError && err.code === 'invalidRequest'
+  )
+
+  // JSON-RPC error mapping via toCanonicalError.
+  failNext = { method: METHOD_SESSION_RENAME, code: -32601, message: 'Method not found' }
+  await assert.rejects(
+    () => cmd.renameSession({ sessionId: 's-1', title: 'X' }),
+    (err) => err instanceof CanonicalClientError && err.code === 'unsupported'
+  )
+  failNext = {
+    method: METHOD_SESSION_RENAME,
+    code: -32005,
+    message: 'Unavailable',
+    data: { code: 'unsupported' }
+  }
+  await assert.rejects(
+    () => cmd.renameSession({ sessionId: 's-1', title: 'X' }),
+    (err) => err instanceof CanonicalClientError && err.code === 'unsupported'
+  )
+  failNext = { method: METHOD_SESSION_SET_ARCHIVED, code: -32006, message: 'Unauthorized' }
+  await assert.rejects(
+    () => cmd.setSessionArchived({ sessionId: 's-1', archived: true }),
+    (err) => err instanceof CanonicalClientError && err.code === 'unauthorized'
+  )
+  failNext = {
+    method: METHOD_SESSION_SET_ARCHIVED,
+    code: -32004,
+    message: 'Conflict',
+    data: { code: 'stale' }
+  }
+  await assert.rejects(
+    () => cmd.setSessionArchived({ sessionId: 's-1', archived: true }),
+    (err) => err instanceof CanonicalClientError && err.code === 'stale'
+  )
+
+  // scope/invalidated fails closed for both in-flight and subsequent commands.
+  holdNextMethod = METHOD_SESSION_DELETE
+  const inFlightDelete = cmd.deleteSession({ sessionId: 's-1' })
+  await holdSeen
+  srv.notify(METHOD_SCOPE_INVALIDATED, { scopeId: 44 }, true)
+  await assert.rejects(
+    () => inFlightDelete,
+    (err) => err instanceof CanonicalClientError && err.code === 'unauthorized'
+  )
+  await assert.rejects(
+    () => cmd.setSessionPinned({ sessionId: 's-1', pinned: false }),
+    (err) => err instanceof CanonicalClientError && err.code === 'unauthorized'
+  )
 
   srv.assertNoLegacyWireTraffic()
   srv.close()

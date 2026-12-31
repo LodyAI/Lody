@@ -111,8 +111,28 @@ import {
   type StartSessionResult,
 } from '@/lib/session-submission';
 import { cancelSessionTurn } from '@/lib/session-send-delivery';
+import {
+  getCanonicalWorkspaceTransportProvider,
+  isCanonicalUnsupportedError,
+  type CanonicalWorkspaceCommandTransport,
+} from '../providers/canonical-app-server-registry';
 
 const log = debug('lody:session-actions');
+
+function getCanonicalCommandTransport(
+  workspaceId: string
+): CanonicalWorkspaceCommandTransport | null {
+  return (
+    getCanonicalWorkspaceTransportProvider()?.createWorkspaceCommandTransport?.(workspaceId) ?? null
+  );
+}
+
+function createCanonicalBatchOutcomeError(errorCode: string | undefined): Error {
+  return Object.assign(
+    new Error(errorCode ?? 'canonical_session_batch_failed'),
+    errorCode ? { code: errorCode } : {}
+  );
+}
 
 type RepoDocMetaPatch = Parameters<WorkspaceRuntime['repo']['upsertDocMeta']>[1];
 
@@ -759,6 +779,30 @@ export function useSessionActions(): SessionActions {
     async (sessionId: SessionId, patch: Record<string, unknown>) => {
       if (!runtime) throw new Error('Runtime not ready');
       await assertCanManageSessions([sessionId]);
+      const keys = Object.keys(patch);
+      const isPlainTitleRename =
+        !sessionId.startsWith('ps1_') &&
+        keys.length > 0 &&
+        keys.every((key) => key === 'title' || key === 'titleSource') &&
+        typeof patch.title === 'string' &&
+        patch.title.trim().length > 0 &&
+        (patch.titleSource === undefined || patch.titleSource === 'user');
+      if (isPlainTitleRename) {
+        const commandTransport = getCanonicalCommandTransport(runtime.workspaceId);
+        if (commandTransport) {
+          try {
+            await commandTransport.renameSession({
+              sessionId,
+              title: (patch.title as string).trim(),
+            });
+            return;
+          } catch (error) {
+            if (!isCanonicalUnsupportedError(error)) {
+              throw error;
+            }
+          }
+        }
+      }
       await runtime.writer.upsertDocMeta(getSessionRoomId(sessionId), patch);
     },
     [runtime, assertCanManageSessions]
@@ -1409,15 +1453,63 @@ export function useSessionActions(): SessionActions {
         .catch((error: unknown) => {
           recordClientError('session.archive_late_tabs_failed', error, { sessionId }, 'warn');
         });
+      let wroteLegacy = false;
       try {
-        for (const id of targetIds) await writeSessionArchived(updateSessionMetadata, id);
+        const commandTransport = getCanonicalCommandTransport(runtime.workspaceId);
+        let usedCanonical = false;
+        if (commandTransport) {
+          let batchResult: Awaited<ReturnType<typeof commandTransport.batchSessions>> | null = null;
+          try {
+            if (targetIds.length === 1) {
+              await assertCanManageSessions(targetIds);
+              await commandTransport.setSessionArchived({
+                sessionId: targetIds[0]!,
+                archived: true,
+              });
+              closeSessionTerminalBestEffort(targetIds[0]!);
+              usedCanonical = true;
+            } else if (targetIds.length > 1) {
+              await assertCanManageSessions(targetIds);
+              batchResult = await commandTransport.batchSessions({
+                sessionIds: targetIds,
+                op: 'archive',
+              });
+              usedCanonical = true;
+            }
+          } catch (error) {
+            if (!isCanonicalUnsupportedError(error)) {
+              throw error;
+            }
+          }
+          if (batchResult) {
+            const appliedById = new Map(
+              batchResult.outcomes.map((outcome) => [outcome.sessionId, outcome])
+            );
+            let batchFailure: Error | undefined;
+            for (const id of targetIds) {
+              const outcome = appliedById.get(id);
+              if (outcome?.applied) {
+                closeSessionTerminalBestEffort(id);
+              } else {
+                batchFailure ??= createCanonicalBatchOutcomeError(outcome?.errorCode);
+              }
+            }
+            if (batchFailure) throw batchFailure;
+          }
+        }
+        if (!usedCanonical) {
+          wroteLegacy = true;
+          for (const id of targetIds) await writeSessionArchived(updateSessionMetadata, id);
+        }
       } finally {
         resolveWritesSettled();
         // Start persistence now rather than after the meta debounce; nothing waits
         // for it, so unrelated dirty documents never delay the archive.
-        flushArchiveInBackground(runtime, store, `archive-flush-failed:${sessionId}`, {
-          sessionId,
-        });
+        if (wroteLegacy) {
+          flushArchiveInBackground(runtime, store, `archive-flush-failed:${sessionId}`, {
+            sessionId,
+          });
+        }
       }
 
       log('[session-archive] archived', {
@@ -1706,31 +1798,74 @@ export function useSessionActions(): SessionActions {
                 }
 
                 const writeResults = new Map<SessionId, boolean>();
+                let wroteLegacy = false;
                 try {
-                  await withBatchedLocalDocMetaEvents(runtime.repo, async () => {
-                    const settled = await Promise.allSettled(
-                      authorizedTargetIds.map(async (id) => {
-                        await runtime.writer.upsertDocMeta(getSessionRoomId(id), archivePatch);
-                        closeSessionTerminalBestEffort(id);
-                        return id;
-                      })
-                    );
-                    for (let i = 0; i < settled.length; i++) {
-                      const id = authorizedTargetIds[i]!;
-                      const outcome = settled[i]!;
-                      if (outcome.status === 'fulfilled') {
-                        writeResults.set(id, true);
-                      } else {
-                        writeResults.set(id, false);
-                        firstError ??= outcome.reason;
+                  const commandTransport = getCanonicalCommandTransport(runtime.workspaceId);
+                  let usedCanonical = false;
+                  if (commandTransport) {
+                    let batchResult: Awaited<
+                      ReturnType<typeof commandTransport.batchSessions>
+                    > | null = null;
+                    try {
+                      batchResult = await commandTransport.batchSessions({
+                        sessionIds: authorizedTargetIds,
+                        op: 'archive',
+                      });
+                      usedCanonical = true;
+                    } catch (error) {
+                      if (!isCanonicalUnsupportedError(error)) {
+                        usedCanonical = true;
+                        firstError ??= error;
+                        for (const id of authorizedTargetIds) {
+                          writeResults.set(id, false);
+                        }
                       }
                     }
-                  });
+                    if (batchResult) {
+                      const appliedById = new Map(
+                        batchResult.outcomes.map((outcome) => [outcome.sessionId, outcome])
+                      );
+                      for (const id of authorizedTargetIds) {
+                        const outcome = appliedById.get(id);
+                        if (outcome?.applied) {
+                          writeResults.set(id, true);
+                          closeSessionTerminalBestEffort(id);
+                        } else {
+                          writeResults.set(id, false);
+                          firstError ??= createCanonicalBatchOutcomeError(outcome?.errorCode);
+                        }
+                      }
+                    }
+                  }
+                  if (!usedCanonical) {
+                    wroteLegacy = true;
+                    await withBatchedLocalDocMetaEvents(runtime.repo, async () => {
+                      const settled = await Promise.allSettled(
+                        authorizedTargetIds.map(async (id) => {
+                          await runtime.writer.upsertDocMeta(getSessionRoomId(id), archivePatch);
+                          closeSessionTerminalBestEffort(id);
+                          return id;
+                        })
+                      );
+                      for (let i = 0; i < settled.length; i++) {
+                        const id = authorizedTargetIds[i]!;
+                        const outcome = settled[i]!;
+                        if (outcome.status === 'fulfilled') {
+                          writeResults.set(id, true);
+                        } else {
+                          writeResults.set(id, false);
+                          firstError ??= outcome.reason;
+                        }
+                      }
+                    });
+                  }
                 } finally {
                   resolveWritesSettled();
-                  flushArchiveInBackground(runtime, store, 'archive-batch-flush-failed', {
-                    sessionCount: authorizedTargetIds.length,
-                  });
+                  if (wroteLegacy) {
+                    flushArchiveInBackground(runtime, store, 'archive-batch-flush-failed', {
+                      sessionCount: authorizedTargetIds.length,
+                    });
+                  }
                 }
 
                 for (const group of authorizedGroups) {
@@ -1827,14 +1962,52 @@ export function useSessionActions(): SessionActions {
         throw new Error('Workspace changed before restoring');
       }
       // Restore is a lifecycle change only; every tab keeps its close flag.
-      for (const session of restoreTargets) {
-        await updateSessionMetadata(session.id, {
-          isArchived: false,
-        } as Partial<SessionMeta>);
+      const restoreTargetIds = restoreTargets.map((session) => session.id);
+      const commandTransport = getCanonicalCommandTransport(runtime.workspaceId);
+      let usedCanonical = false;
+      if (commandTransport) {
+        let batchResult: Awaited<ReturnType<typeof commandTransport.batchSessions>> | null = null;
+        try {
+          if (restoreTargetIds.length === 1) {
+            await commandTransport.setSessionArchived({
+              sessionId: restoreTargetIds[0]!,
+              archived: false,
+            });
+            usedCanonical = true;
+          } else if (restoreTargetIds.length > 1) {
+            batchResult = await commandTransport.batchSessions({
+              sessionIds: restoreTargetIds,
+              op: 'unarchive',
+            });
+            usedCanonical = true;
+          }
+        } catch (error) {
+          if (!isCanonicalUnsupportedError(error)) {
+            throw error;
+          }
+        }
+        if (batchResult) {
+          const appliedById = new Map(
+            batchResult.outcomes.map((outcome) => [outcome.sessionId, outcome])
+          );
+          for (const id of restoreTargetIds) {
+            const outcome = appliedById.get(id);
+            if (!outcome?.applied) {
+              throw createCanonicalBatchOutcomeError(outcome?.errorCode);
+            }
+          }
+        }
+      }
+      if (!usedCanonical) {
+        for (const session of restoreTargets) {
+          await updateSessionMetadata(session.id, {
+            isArchived: false,
+          } as Partial<SessionMeta>);
+        }
       }
       log('[session-restore] restored', {
         sessionId,
-        targetSessionIds: restoreTargets.map((session) => session.id),
+        targetSessionIds: restoreTargetIds,
       });
     },
     [runtime, store, assertCanManageSessions, updateSessionMetadata]
@@ -2068,6 +2241,30 @@ export function useSessionActions(): SessionActions {
         command,
         { nowMs: getServerNow(), randomByte }
       );
+      if (
+        command.type === 'setPinned' &&
+        writes.length === 1 &&
+        writes[0]?.type === 'session' &&
+        writes[0].patch.pinSectionId == null &&
+        !('settledAt' in writes[0].patch) &&
+        !('snoozedUntil' in writes[0].patch)
+      ) {
+        const commandTransport = getCanonicalCommandTransport(runtime.workspaceId);
+        if (commandTransport) {
+          await assertReadablePreferences([command.sessionId as SessionId]);
+          try {
+            await commandTransport.setSessionPinned({
+              sessionId: command.sessionId,
+              pinned: command.pinned,
+            });
+            return writes;
+          } catch (error) {
+            if (!isCanonicalUnsupportedError(error)) {
+              throw error;
+            }
+          }
+        }
+      }
       await applyStatusViewWrites(writes);
       return writes;
     },

@@ -595,6 +595,479 @@ export interface CanonicalWorkspaceDataTransport {
 }
 
 /**
+ * Closed set of operations supported by `session/batch` matching
+ * `lody-app-protocol::workspace_commands::SessionBatchOp`.
+ */
+export type CanonicalSessionBatchOp =
+  | 'archive'
+  | 'unarchive'
+  | 'pin'
+  | 'unpin'
+  | 'delete'
+  | 'markRead'
+  | 'markUnread';
+
+/**
+ * Closed catalog entity families addressed by `catalog/{create,update,delete}`
+ * matching `lody-app-protocol::workspace_commands::CatalogEntityKind`.
+ */
+export type CanonicalCatalogEntityKind =
+  | 'mcp'
+  | 'role'
+  | 'shortcut'
+  | 'pinSection'
+  | 'projectGroup'
+  | 'gitCommitIdentity';
+
+export interface CanonicalSessionCreateCommandParams {
+  readonly machineId: string;
+  readonly sessionId: string;
+  readonly title: string;
+  readonly projectId?: string;
+  readonly agentConfigId?: string;
+  readonly baseBranch?: string;
+}
+
+export interface CanonicalSessionCreateCommandResult {
+  readonly sessionId: string;
+  readonly created: boolean;
+}
+
+export interface CanonicalSessionRenameCommandParams {
+  readonly sessionId: string;
+  readonly title: string;
+  readonly expectedRevision?: number;
+}
+
+export interface CanonicalSessionRenameCommandResult {
+  readonly sessionId: string;
+  readonly title: string;
+  readonly revision: number;
+}
+
+export interface CanonicalSessionSetArchivedCommandParams {
+  readonly sessionId: string;
+  readonly archived: boolean;
+  readonly expectedRevision?: number;
+}
+
+export interface CanonicalSessionSetArchivedCommandResult {
+  readonly sessionId: string;
+  readonly archived: boolean;
+  readonly revision: number;
+}
+
+export interface CanonicalSessionSetPinnedCommandParams {
+  readonly sessionId: string;
+  readonly pinned: boolean;
+  readonly pinSectionId?: string;
+  readonly expectedRevision?: number;
+}
+
+export interface CanonicalSessionSetPinnedCommandResult {
+  readonly sessionId: string;
+  readonly pinned: boolean;
+  readonly pinSectionId?: string;
+  readonly revision: number;
+}
+
+export interface CanonicalSessionDeleteCommandParams {
+  readonly sessionId: string;
+  readonly expectedRevision?: number;
+}
+
+export interface CanonicalSessionDeleteCommandResult {
+  readonly sessionId: string;
+  readonly deleted: boolean;
+}
+
+export interface CanonicalSessionBatchCommandParams {
+  readonly op: CanonicalSessionBatchOp;
+  readonly sessionIds: readonly string[];
+  readonly requestId?: string;
+}
+
+export interface CanonicalSessionBatchItemOutcome {
+  readonly sessionId: string;
+  readonly applied: boolean;
+  readonly errorCode?: string;
+}
+
+export interface CanonicalSessionBatchCommandResult {
+  readonly op: CanonicalSessionBatchOp;
+  readonly outcomes: readonly CanonicalSessionBatchItemOutcome[];
+}
+
+export interface CanonicalSessionCreateTabCommandParams {
+  readonly parentSessionId: string;
+  readonly tabSessionId: string;
+  readonly title?: string;
+  readonly agentConfigId?: string;
+}
+
+export interface CanonicalSessionCreateTabCommandResult {
+  readonly parentSessionId: string;
+  readonly tabSessionId: string;
+  readonly created: boolean;
+}
+
+export interface CanonicalSessionNewChildCommandParams {
+  readonly parentSessionId: string;
+  readonly childSessionId: string;
+  readonly title?: string;
+  readonly agentConfigId?: string;
+}
+
+export interface CanonicalSessionNewChildCommandResult {
+  readonly parentSessionId: string;
+  readonly childSessionId: string;
+  readonly created: boolean;
+}
+
+export interface CanonicalSettingsChangeCommandParams {
+  readonly scope: string;
+  readonly targetId?: string;
+  readonly expectedVersion?: string;
+  readonly changes: Readonly<Record<string, unknown>>;
+}
+
+export interface CanonicalSettingsChangeCommandResult {
+  readonly scope: string;
+  readonly targetId?: string;
+  readonly version: string;
+  readonly applied: boolean;
+}
+
+export interface CanonicalScheduleSaveCommandParams {
+  readonly scheduleId: string;
+  readonly requestId: string;
+  readonly expectedContentRevision?: number;
+  readonly expectedActivationId?: string;
+  readonly draft: Readonly<Record<string, unknown>>;
+}
+
+export interface CanonicalScheduleSaveCommandResult {
+  readonly scheduleId: string;
+  readonly contentRevision: number;
+  readonly activationId: string;
+  readonly saved: boolean;
+}
+
+export interface CanonicalScheduleRunCommandParams {
+  readonly scheduleId: string;
+  readonly requestId: string;
+  readonly expectedContentRevision?: number;
+}
+
+export interface CanonicalScheduleRunCommandResult {
+  readonly scheduleId: string;
+  readonly runId: string;
+  readonly accepted: boolean;
+}
+
+export interface CanonicalAutomationConfigureCommandParams {
+  readonly sessionId: string;
+  readonly optionKey: string;
+  readonly value: unknown;
+  readonly expectedRevision?: number;
+}
+
+export interface CanonicalAutomationConfigureCommandResult {
+  readonly sessionId: string;
+  readonly optionKey: string;
+  readonly revision: number;
+}
+
+export interface CanonicalAutomationCancelCommandParams {
+  readonly waitId: string;
+  readonly sessionId?: string;
+}
+
+export interface CanonicalAutomationCancelCommandResult {
+  readonly waitId: string;
+  readonly canceled: boolean;
+}
+
+export interface CanonicalProviderInstallCommandParams {
+  readonly machineId: string;
+  readonly providerKind: string;
+  readonly targetVersion?: string;
+  readonly requestId: string;
+}
+
+export interface CanonicalProviderInstallCommandResult {
+  readonly jobId: string;
+  readonly stage: string;
+}
+
+export interface CanonicalProviderProbeCommandParams {
+  readonly machineId: string;
+  readonly agentConfigId: string;
+  readonly requestId?: string;
+}
+
+export interface CanonicalProviderProbeCommandResult {
+  readonly agentConfigId: string;
+  readonly stage: string;
+  readonly version?: string;
+}
+
+export interface CanonicalProviderAuthenticateCommandParams {
+  readonly machineId: string;
+  readonly agentConfigId: string;
+  readonly flow: string;
+  readonly requestId: string;
+}
+
+export interface CanonicalProviderAuthenticateCommandResult {
+  readonly attemptId: string;
+  readonly stage: string;
+}
+
+export interface CanonicalCatalogCreateCommandParams {
+  readonly kind: CanonicalCatalogEntityKind;
+  readonly id: string;
+  readonly fields: Readonly<Record<string, unknown>>;
+}
+
+export interface CanonicalCatalogCreateCommandResult {
+  readonly kind: CanonicalCatalogEntityKind;
+  readonly id: string;
+  readonly version: string;
+}
+
+export interface CanonicalCatalogUpdateCommandParams {
+  readonly kind: CanonicalCatalogEntityKind;
+  readonly id: string;
+  readonly expectedVersion: string;
+  readonly fields: Readonly<Record<string, unknown>>;
+}
+
+export interface CanonicalCatalogUpdateCommandResult {
+  readonly kind: CanonicalCatalogEntityKind;
+  readonly id: string;
+  readonly version: string;
+}
+
+export interface CanonicalCatalogDeleteCommandParams {
+  readonly kind: CanonicalCatalogEntityKind;
+  readonly id: string;
+  readonly expectedVersion: string;
+}
+
+export interface CanonicalCatalogDeleteCommandResult {
+  readonly kind: CanonicalCatalogEntityKind;
+  readonly id: string;
+  readonly deleted: boolean;
+}
+
+export interface CanonicalProjectAddCommandParams {
+  readonly machineId: string;
+  readonly projectId?: string;
+  readonly displayName?: string;
+  readonly selectionToken?: string;
+}
+
+export interface CanonicalProjectAddCommandResult {
+  readonly projectId: string;
+  readonly added: boolean;
+}
+
+export interface CanonicalProjectRemoveCommandParams {
+  readonly machineId: string;
+  readonly projectId: string;
+}
+
+export interface CanonicalProjectRemoveCommandResult {
+  readonly projectId: string;
+  readonly removed: boolean;
+}
+
+export interface CanonicalProjectArchiveCommandParams {
+  readonly machineId: string;
+  readonly projectId: string;
+  readonly archived: boolean;
+}
+
+export interface CanonicalProjectArchiveCommandResult {
+  readonly projectId: string;
+  readonly archived: boolean;
+}
+
+export interface CanonicalProjectEnableCommandParams {
+  readonly machineId: string;
+  readonly projectId: string;
+  readonly enabled: boolean;
+}
+
+export interface CanonicalProjectEnableCommandResult {
+  readonly projectId: string;
+  readonly enabled: boolean;
+}
+
+export interface CanonicalProjectStopCommandParams {
+  readonly machineId: string;
+  readonly projectId: string;
+}
+
+export interface CanonicalProjectStopCommandResult {
+  readonly projectId: string;
+  readonly stopped: boolean;
+}
+
+export interface CanonicalAgentRenameCommandParams {
+  readonly machineId: string;
+  readonly agentConfigId: string;
+  readonly name: string;
+  readonly expectedRevision?: number;
+}
+
+export interface CanonicalAgentRenameCommandResult {
+  readonly agentConfigId: string;
+  readonly name: string;
+  readonly revision: number;
+}
+
+export interface CanonicalAgentDeleteCommandParams {
+  readonly machineId: string;
+  readonly agentConfigId: string;
+  readonly expectedRevision?: number;
+}
+
+export interface CanonicalAgentDeleteCommandResult {
+  readonly agentConfigId: string;
+  readonly deleted: boolean;
+}
+
+export interface CanonicalAgentSelectSessionModelCommandParams {
+  readonly sessionId: string;
+  readonly runConfig: CanonicalTurnRunConfig;
+}
+
+export interface CanonicalAgentSelectSessionModelCommandResult {
+  readonly sessionId: string;
+  readonly agentConfigId?: string;
+  readonly modelId?: string;
+  readonly modeId?: string;
+}
+
+/**
+ * Platform-neutral canonical workspace domain command transport covering the
+ * Phase 3E §3.5 mutations (alongside `navigation/{moveSession,moveSection}` on
+ * `CanonicalNavigationTransport`).
+ */
+export interface CanonicalWorkspaceCommandTransport {
+  createSession(
+    params: CanonicalSessionCreateCommandParams,
+    signal?: AbortSignal
+  ): Promise<CanonicalSessionCreateCommandResult>;
+  renameSession(
+    params: CanonicalSessionRenameCommandParams,
+    signal?: AbortSignal
+  ): Promise<CanonicalSessionRenameCommandResult>;
+  setSessionArchived(
+    params: CanonicalSessionSetArchivedCommandParams,
+    signal?: AbortSignal
+  ): Promise<CanonicalSessionSetArchivedCommandResult>;
+  setSessionPinned(
+    params: CanonicalSessionSetPinnedCommandParams,
+    signal?: AbortSignal
+  ): Promise<CanonicalSessionSetPinnedCommandResult>;
+  deleteSession(
+    params: CanonicalSessionDeleteCommandParams,
+    signal?: AbortSignal
+  ): Promise<CanonicalSessionDeleteCommandResult>;
+  batchSessions(
+    params: CanonicalSessionBatchCommandParams,
+    signal?: AbortSignal
+  ): Promise<CanonicalSessionBatchCommandResult>;
+  createSessionTab(
+    params: CanonicalSessionCreateTabCommandParams,
+    signal?: AbortSignal
+  ): Promise<CanonicalSessionCreateTabCommandResult>;
+  createChildSession(
+    params: CanonicalSessionNewChildCommandParams,
+    signal?: AbortSignal
+  ): Promise<CanonicalSessionNewChildCommandResult>;
+  changeSettings(
+    params: CanonicalSettingsChangeCommandParams,
+    signal?: AbortSignal
+  ): Promise<CanonicalSettingsChangeCommandResult>;
+  saveSchedule(
+    params: CanonicalScheduleSaveCommandParams,
+    signal?: AbortSignal
+  ): Promise<CanonicalScheduleSaveCommandResult>;
+  runSchedule(
+    params: CanonicalScheduleRunCommandParams,
+    signal?: AbortSignal
+  ): Promise<CanonicalScheduleRunCommandResult>;
+  configureAutomation(
+    params: CanonicalAutomationConfigureCommandParams,
+    signal?: AbortSignal
+  ): Promise<CanonicalAutomationConfigureCommandResult>;
+  cancelAutomation(
+    params: CanonicalAutomationCancelCommandParams,
+    signal?: AbortSignal
+  ): Promise<CanonicalAutomationCancelCommandResult>;
+  installProvider(
+    params: CanonicalProviderInstallCommandParams,
+    signal?: AbortSignal
+  ): Promise<CanonicalProviderInstallCommandResult>;
+  probeProvider(
+    params: CanonicalProviderProbeCommandParams,
+    signal?: AbortSignal
+  ): Promise<CanonicalProviderProbeCommandResult>;
+  authenticateProvider(
+    params: CanonicalProviderAuthenticateCommandParams,
+    signal?: AbortSignal
+  ): Promise<CanonicalProviderAuthenticateCommandResult>;
+  createCatalogEntity(
+    params: CanonicalCatalogCreateCommandParams,
+    signal?: AbortSignal
+  ): Promise<CanonicalCatalogCreateCommandResult>;
+  updateCatalogEntity(
+    params: CanonicalCatalogUpdateCommandParams,
+    signal?: AbortSignal
+  ): Promise<CanonicalCatalogUpdateCommandResult>;
+  deleteCatalogEntity(
+    params: CanonicalCatalogDeleteCommandParams,
+    signal?: AbortSignal
+  ): Promise<CanonicalCatalogDeleteCommandResult>;
+  addProject(
+    params: CanonicalProjectAddCommandParams,
+    signal?: AbortSignal
+  ): Promise<CanonicalProjectAddCommandResult>;
+  removeProject(
+    params: CanonicalProjectRemoveCommandParams,
+    signal?: AbortSignal
+  ): Promise<CanonicalProjectRemoveCommandResult>;
+  archiveProject(
+    params: CanonicalProjectArchiveCommandParams,
+    signal?: AbortSignal
+  ): Promise<CanonicalProjectArchiveCommandResult>;
+  enableProject(
+    params: CanonicalProjectEnableCommandParams,
+    signal?: AbortSignal
+  ): Promise<CanonicalProjectEnableCommandResult>;
+  stopProject(
+    params: CanonicalProjectStopCommandParams,
+    signal?: AbortSignal
+  ): Promise<CanonicalProjectStopCommandResult>;
+  renameAgent(
+    params: CanonicalAgentRenameCommandParams,
+    signal?: AbortSignal
+  ): Promise<CanonicalAgentRenameCommandResult>;
+  deleteAgent(
+    params: CanonicalAgentDeleteCommandParams,
+    signal?: AbortSignal
+  ): Promise<CanonicalAgentDeleteCommandResult>;
+  selectSessionModel(
+    params: CanonicalAgentSelectSessionModelCommandParams,
+    signal?: AbortSignal
+  ): Promise<CanonicalAgentSelectSessionModelCommandResult>;
+}
+
+/**
  * Returns true only when a canonical transport explicitly reports the method
  * or query is unsupported during incremental rollout (`unsupported`, JSON-RPC
  * `-32601` METHOD_NOT_FOUND, or `-32005` UNAVAILABLE with `data.code: "unsupported"`).
@@ -626,6 +1099,7 @@ export interface CanonicalWorkspaceTransportProvider {
   createInputTransport?(workspaceId: string): CanonicalWorkspaceInputTransport | null;
   createNavigationTransport?(workspaceId: string): CanonicalNavigationTransport | null;
   createWorkspaceDataTransport?(workspaceId: string): CanonicalWorkspaceDataTransport | null;
+  createWorkspaceCommandTransport?(workspaceId: string): CanonicalWorkspaceCommandTransport | null;
   disposeWorkspace?(workspaceId: string): void;
 }
 

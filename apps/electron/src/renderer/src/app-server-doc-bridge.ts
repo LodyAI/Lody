@@ -3,6 +3,7 @@ import { METHOD_CLIENT_EXECUTE } from '@lody/shared/app-server-wire'
 import { base64ToBytes, bytesToBase64 } from '@lody/shared/local-loro-data-plane'
 import type { CanonicalNavigationTransport } from '@lody/components/hooks/use-navigation-view'
 import type {
+  CanonicalWorkspaceCommandTransport,
   CanonicalWorkspaceDataTransport,
   CanonicalWorkspaceInputTransport,
   CanonicalWorkspaceTransportProvider
@@ -704,6 +705,7 @@ export interface CanonicalWorkspaceClientRegistry {
   createInputTransport(workspaceId: string): CanonicalWorkspaceInputTransport
   createNavigationTransport(workspaceId: string): CanonicalNavigationTransport
   createWorkspaceDataTransport(workspaceId: string): CanonicalWorkspaceDataTransport
+  createWorkspaceCommandTransport(workspaceId: string): CanonicalWorkspaceCommandTransport
   forgetWorkspace(workspaceId: string): void
   dispose(): void
   readonly provider: CanonicalWorkspaceTransportProvider
@@ -1097,6 +1099,119 @@ export function createCanonicalWorkspaceClientRegistry(options: {
     }
   })
 
+  const createWorkspaceCommandTransport = (
+    workspaceId: string
+  ): CanonicalWorkspaceCommandTransport => ({
+    async createSession(params, signal) {
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.createWorkspaceCommandTransport().createSession(params, signal)
+    },
+    async renameSession(params, signal) {
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.createWorkspaceCommandTransport().renameSession(params, signal)
+    },
+    async setSessionArchived(params, signal) {
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.createWorkspaceCommandTransport().setSessionArchived(params, signal)
+    },
+    async setSessionPinned(params, signal) {
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.createWorkspaceCommandTransport().setSessionPinned(params, signal)
+    },
+    async deleteSession(params, signal) {
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.createWorkspaceCommandTransport().deleteSession(params, signal)
+    },
+    async batchSessions(params, signal) {
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.createWorkspaceCommandTransport().batchSessions(params, signal)
+    },
+    async createSessionTab(params, signal) {
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.createWorkspaceCommandTransport().createSessionTab(params, signal)
+    },
+    async createChildSession(params, signal) {
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.createWorkspaceCommandTransport().createChildSession(params, signal)
+    },
+    async changeSettings(params, signal) {
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.createWorkspaceCommandTransport().changeSettings(params, signal)
+    },
+    async saveSchedule(params, signal) {
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.createWorkspaceCommandTransport().saveSchedule(params, signal)
+    },
+    async runSchedule(params, signal) {
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.createWorkspaceCommandTransport().runSchedule(params, signal)
+    },
+    async configureAutomation(params, signal) {
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.createWorkspaceCommandTransport().configureAutomation(params, signal)
+    },
+    async cancelAutomation(params, signal) {
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.createWorkspaceCommandTransport().cancelAutomation(params, signal)
+    },
+    async installProvider(params, signal) {
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.createWorkspaceCommandTransport().installProvider(params, signal)
+    },
+    async probeProvider(params, signal) {
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.createWorkspaceCommandTransport().probeProvider(params, signal)
+    },
+    async authenticateProvider(params, signal) {
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.createWorkspaceCommandTransport().authenticateProvider(params, signal)
+    },
+    async createCatalogEntity(params, signal) {
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.createWorkspaceCommandTransport().createCatalogEntity(params, signal)
+    },
+    async updateCatalogEntity(params, signal) {
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.createWorkspaceCommandTransport().updateCatalogEntity(params, signal)
+    },
+    async deleteCatalogEntity(params, signal) {
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.createWorkspaceCommandTransport().deleteCatalogEntity(params, signal)
+    },
+    async addProject(params, signal) {
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.createWorkspaceCommandTransport().addProject(params, signal)
+    },
+    async removeProject(params, signal) {
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.createWorkspaceCommandTransport().removeProject(params, signal)
+    },
+    async archiveProject(params, signal) {
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.createWorkspaceCommandTransport().archiveProject(params, signal)
+    },
+    async enableProject(params, signal) {
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.createWorkspaceCommandTransport().enableProject(params, signal)
+    },
+    async stopProject(params, signal) {
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.createWorkspaceCommandTransport().stopProject(params, signal)
+    },
+    async renameAgent(params, signal) {
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.createWorkspaceCommandTransport().renameAgent(params, signal)
+    },
+    async deleteAgent(params, signal) {
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.createWorkspaceCommandTransport().deleteAgent(params, signal)
+    },
+    async selectSessionModel(params, signal) {
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.createWorkspaceCommandTransport().selectSessionModel(params, signal)
+    }
+  })
+
   const provider: CanonicalWorkspaceTransportProvider = {
     createHistoryTransport: (workspaceId, sessionId) =>
       disposed ? null : createHistoryTransport(workspaceId, sessionId),
@@ -1105,6 +1220,8 @@ export function createCanonicalWorkspaceClientRegistry(options: {
       disposed ? null : createNavigationTransport(workspaceId),
     createWorkspaceDataTransport: (workspaceId) =>
       disposed ? null : createWorkspaceDataTransport(workspaceId),
+    createWorkspaceCommandTransport: (workspaceId) =>
+      disposed ? null : createWorkspaceCommandTransport(workspaceId),
     disposeWorkspace: (workspaceId) => forgetWorkspace(workspaceId)
   }
 
@@ -1114,6 +1231,7 @@ export function createCanonicalWorkspaceClientRegistry(options: {
     createInputTransport,
     createNavigationTransport,
     createWorkspaceDataTransport,
+    createWorkspaceCommandTransport,
     forgetWorkspace,
     dispose,
     provider
