@@ -1,0 +1,898 @@
+import { describe, expect, it } from 'vitest';
+import type { SessionId } from '@lody/shared';
+import type { SessionDataChange } from '@lody/shared/session-data';
+import { createConversationViewFromReader } from '@/lib/conversation-view/create-conversation-view-from-reader';
+import { isEmptyAssistantIndexRow } from '@/lib/conversation-view/index-row';
+import {
+  createCanonicalNextHistoryReader,
+  type CanonicalHistoryTransport,
+  type NextFieldTarget,
+  type NextHistoryPage,
+  type NextHistoryPageInfo,
+  type NextHistorySyncKind,
+  type NextHistoryWatchEvent,
+  type NextMessageRow,
+  type NextRangeResult,
+  type NextSessionFactsResult,
+  type NextTurnOrdering,
+  type NextTurnSummaryDetail,
+} from './canonical-next-history-reader';
+
+const SESSION_ID = 'sess-next-1' as SessionId;
+const WORKSPACE_ID = 'ws-next-1';
+
+interface SyntheticTurn {
+  row: NextMessageRow;
+  blocks?: unknown[];
+  blocksRaw?: string;
+  plan?: unknown[];
+  fileDiffs?: unknown[];
+  subagentRuns?: Record<string, unknown>;
+  fieldChunks?: Record<string, string>;
+}
+
+const makeTurnRow = (
+  id: string,
+  version: number,
+  body: string,
+  detail: Partial<NextTurnSummaryDetail> & { role: 'user' | 'assistant' | 'system' }
+): NextMessageRow => ({
+  id,
+  version,
+  body,
+  detail: {
+    kind: 'turn',
+    itemCount: body.length > 0 ? 1 : 0,
+    planCount: 0,
+    toolCallCount: 0,
+    thoughtCount: 0,
+    fileDiffCount: 0,
+    fileDiffAdd: 0,
+    fileDiffDel: 0,
+    ...detail,
+  },
+});
+
+const defaultInfo = (overrides: Partial<NextHistoryPageInfo> = {}): NextHistoryPageInfo => ({
+  before: null,
+  after: null,
+  consistency: 'live',
+  coverage: 'complete',
+  sync: 'local',
+  ...overrides,
+});
+
+function createFakeTransport(initialTurns: SyntheticTurn[]) {
+  const turns = [...initialTurns];
+  const watchListeners = new Set<(event: NextHistoryWatchEvent) => void>();
+  let watchCount = 0;
+  let watchCloseCount = 0;
+  let revision = 1;
+  let syncKind: NextHistorySyncKind = 'local';
+  let syncDetail: string | undefined;
+  let activeRangeInFlight = 0;
+  let maxRangeInFlight = 0;
+  let rangeGate: (() => Promise<void>) | null = null;
+  let failOptionalFields = false;
+  let sessionFacts: NextSessionFactsResult | null = null;
+  const pageCalls: Parameters<CanonicalHistoryTransport['readHistoryPage']>[0][] = [];
+  const rangeCalls: Parameters<CanonicalHistoryTransport['readRange']>[0][] = [];
+  const orderCalls: Parameters<CanonicalHistoryTransport['readTurnOrder']>[0][] = [];
+  const factsCalls: Parameters<CanonicalHistoryTransport['readSessionFacts']>[0][] = [];
+
+  const slicePage = (
+    at: Parameters<CanonicalHistoryTransport['readHistoryPage']>[0]['at'],
+    limit: number
+  ): NextHistoryPage => {
+    let start = 0;
+    let end = turns.length;
+    if (at === 'tail') {
+      start = Math.max(0, turns.length - limit);
+      end = turns.length;
+    } else if (at === 'head') {
+      start = 0;
+      end = Math.min(turns.length, limit);
+    } else if ('before' in at) {
+      const idx = turns.findIndex((t) => t.row.id === at.before);
+      if (idx <= 0) {
+        return {
+          revision,
+          items: [],
+          info: defaultInfo({
+            before: null,
+            after: turns[0]?.row.id ?? null,
+            sync: syncKind,
+            syncDetail,
+          }),
+        };
+      }
+      end = idx;
+      start = Math.max(0, end - limit);
+    } else if ('after' in at) {
+      const idx = turns.findIndex((t) => t.row.id === at.after);
+      if (idx < 0 || idx + 1 >= turns.length) {
+        return {
+          revision,
+          items: [],
+          info: defaultInfo({
+            before: turns[turns.length - 1]?.row.id ?? null,
+            after: null,
+            sync: syncKind,
+            syncDetail,
+          }),
+        };
+      }
+      start = idx + 1;
+      end = Math.min(turns.length, start + limit);
+    } else {
+      const targetId = 'anchor' in at ? at.anchor : at.around;
+      const idx = turns.findIndex((t) => t.row.id === targetId);
+      if (idx < 0) {
+        return {
+          revision,
+          items: [],
+          info: defaultInfo({ anchor: { missing: {} }, sync: syncKind, syncDetail }),
+        };
+      }
+      if (limit === 1) {
+        start = idx;
+        end = idx + 1;
+      } else {
+        const half = Math.floor(limit / 2);
+        start = Math.max(0, idx - half);
+        end = Math.min(turns.length, start + limit);
+        start = Math.max(0, end - limit);
+      }
+    }
+
+    const items = turns.slice(start, end).map((t) => t.row);
+    const before = start > 0 ? (items[0]?.id ?? null) : null;
+    const after = end < turns.length ? (items[items.length - 1]?.id ?? null) : null;
+    return {
+      revision,
+      items,
+      info: defaultInfo({
+        before,
+        after,
+        sync: syncKind,
+        syncDetail,
+        ...(typeof at === 'object' && ('anchor' in at || 'around' in at) ? { anchor: 'hit' } : {}),
+      }),
+    };
+  };
+
+  const resolveFieldData = (turn: SyntheticTurn, field: NextFieldTarget): string => {
+    if (field.kind === 'blocks') {
+      if (turn.blocksRaw !== undefined) return turn.blocksRaw;
+      return JSON.stringify(turn.blocks ?? []);
+    }
+    if (field.kind === 'plan') return JSON.stringify(turn.plan ?? []);
+    if (field.kind === 'fileDiffs') return JSON.stringify(turn.fileDiffs ?? []);
+    if (field.kind === 'body') return turn.fieldChunks?.body ?? turn.row.body;
+    if (field.kind === 'subagentRun') {
+      const run = turn.subagentRuns?.[`${field.sessionId}:${field.runId}`];
+      return run ? JSON.stringify(run) : '';
+    }
+    if (field.kind === 'blockDetail') {
+      return turn.fieldChunks?.[`block:${field.itemIndex}:${field.subField}`] ?? '';
+    }
+    if (field.kind === 'assetBytes') {
+      return turn.fieldChunks?.[`asset:${field.assetId}`] ?? '';
+    }
+    return turn.fieldChunks?.[field.kind] ?? '';
+  };
+
+  const emit = (event: NextHistoryWatchEvent) => {
+    for (const listener of [...watchListeners]) listener(event);
+  };
+
+  const transport: CanonicalHistoryTransport = {
+    async watchHistory(params, onEvent) {
+      watchCount += 1;
+      watchListeners.add(onEvent);
+      queueMicrotask(() => {
+        if (!watchListeners.has(onEvent)) return;
+        onEvent({ kind: 'snapshot', page: slicePage('tail', params.rows) });
+      });
+      return {
+        close() {
+          if (watchListeners.delete(onEvent)) watchCloseCount += 1;
+        },
+      };
+    },
+    async readHistoryPage(params) {
+      pageCalls.push(params);
+      return slicePage(params.at, params.rows);
+    },
+    async readRange(params): Promise<NextRangeResult> {
+      rangeCalls.push(params);
+      activeRangeInFlight += 1;
+      maxRangeInFlight = Math.max(maxRangeInFlight, activeRangeInFlight);
+      try {
+        if (rangeGate) {
+          await rangeGate();
+        }
+        if (
+          failOptionalFields &&
+          (params.field.kind === 'plan' || params.field.kind === 'fileDiffs')
+        ) {
+          throw new Error('optional_detail_unavailable');
+        }
+        const turn = turns.find((t) => t.row.id === params.id);
+        const full = turn ? resolveFieldData(turn, params.field) : '';
+        const encoder = new TextEncoder();
+        const decoder = new TextDecoder();
+        const buf = encoder.encode(full);
+        const offset = 'offset' in params.start ? params.start.offset : 0;
+        const end = Math.min(buf.length, offset + params.bytes);
+        const chunk = decoder.decode(buf.slice(offset, end));
+        return {
+          scopeId: 1,
+          id: params.id,
+          version: turn?.row.version ?? params.version,
+          start: { offset },
+          data: chunk,
+          next: end < buf.length ? { offset: end } : null,
+        };
+      } finally {
+        activeRangeInFlight -= 1;
+      }
+    },
+    async readTurnOrder(params): Promise<NextTurnOrdering> {
+      orderCalls.push(params);
+      const li = turns.findIndex((t) => t.row.id === params.left);
+      const ri = turns.findIndex((t) => t.row.id === params.right);
+      if (li < 0 || ri < 0) return 'unknown';
+      if (li < ri) return 'before';
+      if (li > ri) return 'after';
+      return 'equal';
+    },
+    async readSessionFacts(params) {
+      factsCalls.push(params);
+      return sessionFacts;
+    },
+  };
+
+  return {
+    transport,
+    turns,
+    pageCalls,
+    rangeCalls,
+    orderCalls,
+    factsCalls,
+    get watchCount() {
+      return watchCount;
+    },
+    get watchCloseCount() {
+      return watchCloseCount;
+    },
+    get maxRangeInFlight() {
+      return maxRangeInFlight;
+    },
+    setRangeGate(gate: (() => Promise<void>) | null) {
+      rangeGate = gate;
+    },
+    setFailOptionalFields(fail: boolean) {
+      failOptionalFields = fail;
+    },
+    setSync(kind: NextHistorySyncKind, detail?: string) {
+      syncKind = kind;
+      syncDetail = detail;
+    },
+    setSessionFacts(facts: NextSessionFactsResult | null) {
+      sessionFacts = facts;
+    },
+    appendTurn(turn: SyntheticTurn) {
+      revision += 1;
+      turns.push(turn);
+      emit({
+        kind: 'append',
+        revision,
+        items: [turn.row],
+        info: defaultInfo({
+          before: turns.length > 1 ? turns[0]!.row.id : null,
+          after: null,
+          sync: syncKind,
+          syncDetail,
+        }),
+      });
+    },
+    replaceTurn(turn: SyntheticTurn) {
+      revision += 1;
+      const idx = turns.findIndex((t) => t.row.id === turn.row.id);
+      if (idx >= 0) turns[idx] = turn;
+      emit({ kind: 'replaceRow', revision, row: turn.row });
+    },
+    emitReplacePage(page: NextHistoryPage) {
+      revision = page.revision;
+      emit({ kind: 'replacePage', page });
+    },
+    emitInvalidated(reason?: string) {
+      emit({ kind: 'invalidated', scopeId: 1, reason });
+    },
+    emitSnapshot(page: NextHistoryPage) {
+      emit({ kind: 'snapshot', page });
+    },
+  };
+}
+
+const flushMicrotasks = async (rounds = 8) => {
+  for (let i = 0; i < rounds; i += 1) {
+    await Promise.resolve();
+  }
+};
+
+const runIdleImmediately = (task: (deadline: { timeRemaining(): number }) => void) => {
+  let cancelled = false;
+  queueMicrotask(() => {
+    if (!cancelled) task({ timeRemaining: () => 50 });
+  });
+  return () => {
+    cancelled = true;
+  };
+};
+
+const makeConversationTurns = (count: number): SyntheticTurn[] =>
+  Array.from({ length: count }, (_, idx) => {
+    const id = `t-${idx + 1}`;
+    const role = idx % 2 === 0 ? 'user' : 'assistant';
+    const text = `Turn ${idx + 1} content ${'x'.repeat(24)}`;
+    return {
+      row: makeTurnRow(id, 1, text, {
+        role,
+        timestampMs: Date.UTC(2026, 0, 1, 0, 0, idx),
+        finished: true,
+        status: role === 'user' ? 'handled' : undefined,
+        itemCount: 1,
+        ...(role === 'user'
+          ? {
+              userId: 'user-1',
+              authorName: 'Alice',
+              agentConfigId: 'cfg-1',
+              agentRoleId: 'role-1',
+              modeId: 'code',
+              modelId: 'model-a',
+            }
+          : {
+              userTurnId: `t-${idx}`,
+              modelId: 'model-a',
+              modelName: 'Model A',
+              inputTokens: 100,
+              outputTokens: 50,
+            }),
+      }),
+      blocks: [{ type: 'text', text }],
+    };
+  });
+
+describe('createCanonicalNextHistoryReader', () => {
+  it('supports tail cold open, backward loadOlder, and jumpToAnchor in real ConversationView with maxHydratedBytes', async () => {
+    const fake = createFakeTransport(makeConversationTurns(100));
+    const reader = createCanonicalNextHistoryReader({
+      workspaceId: WORKSPACE_ID,
+      sessionId: SESSION_ID,
+      transport: fake.transport,
+      maxRows: 64,
+      maxBytes: 65_536,
+    });
+    expect(reader.maxDirectoryPageLimit).toBe(64);
+
+    const view = createConversationViewFromReader(reader, {
+      sessionId: SESSION_ID,
+      maxHydrated: 10,
+      maxHydratedBytes: 4_096,
+      tailKeep: 4,
+      scheduleIdle: runIdleImmediately,
+    });
+
+    await view.ready;
+    expect(view.turnCount).toBe(64);
+    expect(view.hasMoreOlder).toBe(true);
+    expect(view.index(0)?.id).toBe('t-37');
+    expect(view.index(view.turnCount - 1)?.id).toBe('t-100');
+    expect(view.isHydrated(view.turnCount - 1)).toBe(true);
+
+    // Every directory call stayed bounded; zero full-history scan happened.
+    expect(fake.pageCalls.every((call) => call.rows <= 64)).toBe(true);
+
+    // Backward paging prepends older turns using cursor.
+    const loaded = await view.loadOlder!();
+    expect(loaded).toBe(true);
+    expect(view.turnCount).toBe(100);
+    expect(view.hasMoreOlder).toBe(false);
+    expect(view.index(0)?.id).toBe('t-1');
+    expect(fake.pageCalls.some((call) => typeof call.at === 'object' && 'before' in call.at)).toBe(
+      true
+    );
+
+    // Create a second view starting at tail and jump directly to an unloaded anchor.
+    const view2 = createConversationViewFromReader(reader, {
+      sessionId: SESSION_ID,
+      maxHydrated: 10,
+      maxHydratedBytes: 4_096,
+      tailKeep: 2,
+      scheduleIdle: runIdleImmediately,
+    });
+    await view2.ready;
+    expect(view2.indexOf('t-5')).toBe(-1);
+
+    const jumped = await view2.jumpToAnchor!('t-5');
+    expect(jumped).toBe(true);
+    expect(view2.indexOf('t-5')).toBeGreaterThanOrEqual(0);
+    expect(fake.pageCalls.some((call) => typeof call.at === 'object' && 'anchor' in call.at)).toBe(
+      true
+    );
+
+    view.dispose();
+    view2.dispose();
+    // Single shared watch opened across both views and closed after last dispose.
+    expect(fake.watchCount).toBe(1);
+    expect(fake.watchCloseCount).toBe(1);
+  });
+
+  it('preserves and hydrates tool-only and thought-only assistant turns via FieldTarget::Blocks', async () => {
+    const fake = createFakeTransport([
+      {
+        row: makeTurnRow('u-1', 1, 'Run checks', { role: 'user', finished: true, itemCount: 1 }),
+        blocks: [{ type: 'text', text: 'Run checks' }],
+      },
+      {
+        row: makeTurnRow('a-tools', 1, '', {
+          role: 'assistant',
+          userTurnId: 'u-1',
+          finished: false,
+          // Even when itemCount is 0, toolCallCount > 0 must preserve the turn.
+          itemCount: 0,
+          toolCallCount: 2,
+          thoughtCount: 0,
+          hasPendingPermission: true,
+        }),
+        blocks: [
+          { type: 'tool_call', toolCallId: 'tc-1', title: 'Read', status: 'completed' },
+          { type: 'tool_call', toolCallId: 'tc-2', title: 'Exec', status: 'pending' },
+        ],
+      },
+      {
+        row: makeTurnRow('a-thought', 1, '', {
+          role: 'assistant',
+          userTurnId: 'u-1',
+          finished: false,
+          itemCount: 0,
+          toolCallCount: 0,
+          thoughtCount: 1,
+        }),
+        blocks: [{ type: 'thought', text: 'Thinking about layout...' }],
+      },
+    ]);
+
+    const reader = createCanonicalNextHistoryReader({
+      workspaceId: WORKSPACE_ID,
+      sessionId: SESSION_ID,
+      transport: fake.transport,
+    });
+    const view = createConversationViewFromReader(reader, {
+      sessionId: SESSION_ID,
+      tailKeep: 3,
+      scheduleIdle: runIdleImmediately,
+    });
+
+    await view.ready;
+    expect(view.turnCount).toBe(3);
+
+    const toolRow = view.index(1)!;
+    const thoughtRow = view.index(2)!;
+    expect(toolRow.id).toBe('a-tools');
+    expect(toolRow.finished).toBe(false);
+    expect(isEmptyAssistantIndexRow(toolRow)).toBe(false);
+    expect(isEmptyAssistantIndexRow(thoughtRow)).toBe(false);
+
+    const hydratedTools = view.turn(1);
+    const hydratedThought = view.turn(2);
+    expect(hydratedTools?.items).toHaveLength(2);
+    expect(hydratedThought?.items).toEqual([{ type: 'thought', text: 'Thinking about layout...' }]);
+    expect(fake.rangeCalls.some((c) => c.id === 'a-tools' && c.field.kind === 'blocks')).toBe(true);
+    expect(fake.rangeCalls.some((c) => c.id === 'a-thought' && c.field.kind === 'blocks')).toBe(
+      true
+    );
+
+    view.dispose();
+  });
+
+  it('handles streaming append and replaceRow updates without structural reload on replaceRow', async () => {
+    const fake = createFakeTransport([
+      {
+        row: makeTurnRow('u-1', 1, 'Hello', { role: 'user', finished: true }),
+        blocks: [{ type: 'text', text: 'Hello' }],
+      },
+      {
+        row: makeTurnRow('a-1', 1, 'Hi', {
+          role: 'assistant',
+          userTurnId: 'u-1',
+          finished: false,
+          itemCount: 1,
+        }),
+        blocks: [{ type: 'text', text: 'Hi' }],
+      },
+    ]);
+
+    const reader = createCanonicalNextHistoryReader({
+      workspaceId: WORKSPACE_ID,
+      sessionId: SESSION_ID,
+      transport: fake.transport,
+    });
+
+    const readerEvents: SessionDataChange[] = [];
+    const obs = reader.observe((change) => readerEvents.push(change));
+    await obs.initialPage;
+
+    const view = createConversationViewFromReader(reader, {
+      sessionId: SESSION_ID,
+      tailKeep: 4,
+      scheduleIdle: runIdleImmediately,
+    });
+    await view.ready;
+
+    // 1. Streaming replaceRow triggers targeted `{ kind: 'changed', ids }` and bumps version without structureVersion bump.
+    const versionBeforeReplace = view.version;
+    const structureBeforeReplace = view.structureVersion;
+    fake.replaceTurn({
+      row: makeTurnRow('a-1', 2, 'Hi there!', {
+        role: 'assistant',
+        userTurnId: 'u-1',
+        finished: true,
+        itemCount: 1,
+      }),
+      blocks: [{ type: 'text', text: 'Hi there!' }],
+    });
+    await flushMicrotasks(12);
+
+    expect(readerEvents).toContainEqual({ kind: 'changed', ids: ['a-1'] });
+    expect(view.version).toBeGreaterThan(versionBeforeReplace);
+    expect(view.structureVersion).toBe(structureBeforeReplace);
+    expect(view.turn(1)?.items).toEqual([{ type: 'text', text: 'Hi there!' }]);
+    expect(view.index(1)?.finished).toBe(true);
+
+    // 2. Streaming append adds new turn via incremental cursor append.
+    const pageCallsBeforeAppend = fake.pageCalls.length;
+    fake.appendTurn({
+      row: makeTurnRow('u-2', 1, 'Next?', { role: 'user', finished: true }),
+      blocks: [{ type: 'text', text: 'Next?' }],
+    });
+    await flushMicrotasks(12);
+
+    expect(view.turnCount).toBe(3);
+    expect(view.index(2)?.id).toBe('u-2');
+    expect(view.turn(2)?.items).toEqual([{ type: 'text', text: 'Next?' }]);
+    // Append only requested the 2-row tail suffix (prev tail + appended row), not the full window.
+    expect(fake.pageCalls.slice(pageCallsBeforeAppend).every((call) => call.rows <= 2)).toBe(true);
+
+    // 3. replacePage with identical ordered IDs emits targeted changed ids.
+    const versionBeforePage = view.version;
+    const structureBeforePage = view.structureVersion;
+    fake.emitReplacePage({
+      revision: 10,
+      items: [
+        fake.turns[0]!.row,
+        { ...fake.turns[1]!.row, version: 3, body: 'Hi there!!' },
+        fake.turns[2]!.row,
+      ],
+      info: defaultInfo({ before: null, after: null, sync: 'local' }),
+    });
+    await flushMicrotasks(12);
+    expect(readerEvents).toContainEqual({ kind: 'changed', ids: ['a-1'] });
+    expect(view.version).toBeGreaterThan(versionBeforePage);
+    expect(view.structureVersion).toBe(structureBeforePage);
+
+    // 4. replacePage with changed membership emits structure.
+    fake.emitReplacePage({
+      revision: 11,
+      items: [fake.turns[0]!.row, fake.turns[2]!.row],
+      info: defaultInfo({ before: null, after: null, sync: 'local' }),
+    });
+    await flushMicrotasks(4);
+    expect(readerEvents[readerEvents.length - 1]).toEqual({ kind: 'structure' });
+
+    view.dispose();
+    obs.unsubscribe();
+    expect(fake.watchCloseCount).toBe(1);
+  });
+
+  it('routes compareTurnOrder, readSessionFacts, readFieldRange, and readSubagentRun via targeted queries', async () => {
+    const longOutput = '0123456789'.repeat(20);
+    const fake = createFakeTransport([
+      {
+        row: makeTurnRow('t-1', 1, 'Start', { role: 'user' }),
+        blocks: [{ type: 'text', text: 'Start' }],
+      },
+      {
+        row: makeTurnRow('t-2', 3, 'Middle', {
+          role: 'assistant',
+          hasSubagentTask: true,
+          itemCount: 1,
+        }),
+        blocks: [
+          {
+            type: 'subagent_task',
+            taskId: 'run-1',
+            run: { sessionId: 'child-1', status: 'completed', items: [] },
+          },
+        ],
+        subagentRuns: {
+          'child-1:run-1': {
+            sessionId: 'child-1',
+            status: 'completed',
+            items: [{ type: 'text', text: 'Subagent done' }],
+          },
+        },
+        fieldChunks: {
+          'block:0:output': longOutput,
+        },
+      },
+    ]);
+    fake.setSessionFacts({
+      sessionId: SESSION_ID,
+      turnCount: 2,
+      lastTurnId: 't-2',
+      lastUserTurnId: 't-1',
+      latestGoal: {
+        type: 'goal',
+        threadId: 'g-1',
+        objective: 'Ship Phase 3B',
+        status: 'active',
+      },
+      latestProposedPlan: {
+        key: 'p-1',
+        entryId: 't-2',
+        turnId: 't-2',
+      },
+      pendingPermissionIds: ['perm-1'],
+      scheduledTaskRefs: [
+        {
+          turnId: 't-2',
+          timestampMs: Date.UTC(2026, 0, 1),
+          items: [
+            { type: 'tool_call', toolCallId: 'sc-1', title: 'ScheduleWakeup', status: 'completed' },
+          ],
+        },
+      ],
+      editedFileCount: 4,
+      sync: 'pendingUpload',
+      coverage: 'complete',
+    });
+
+    const reader = createCanonicalNextHistoryReader({
+      workspaceId: WORKSPACE_ID,
+      sessionId: SESSION_ID,
+      transport: fake.transport,
+    });
+
+    expect(await reader.compareTurnOrder!('t-1', 't-2')).toBe(-1);
+    expect(await reader.compareTurnOrder!('t-2', 't-2')).toBe(0);
+    expect(await reader.compareTurnOrder!('t-2', 't-1')).toBe(1);
+    expect(await reader.compareTurnOrder!('t-1', 'missing')).toBeNull();
+
+    const facts = await reader.readSessionFacts!();
+    expect(facts).toEqual({
+      latestGoal: {
+        type: 'goal',
+        threadId: 'g-1',
+        objective: 'Ship Phase 3B',
+        status: 'active',
+      },
+      latestProposedPlan: { key: 'p-1', entryId: 't-2', turnId: 't-2' },
+      pendingPermissionIds: ['perm-1'],
+      scheduledTaskRefs: [
+        {
+          turnId: 't-2',
+          timestamp: '2026-01-01T00:00:00.000Z',
+          items: [
+            { type: 'tool_call', toolCallId: 'sc-1', title: 'ScheduleWakeup', status: 'completed' },
+          ],
+        },
+      ],
+      editedFileCount: 4,
+    });
+    expect(reader.getHistorySync()).toEqual({ source: 'streams', phase: 'pending' });
+
+    const slice1 = await reader.readFieldRange!({
+      turnId: 't-2',
+      field: 'block:0:output',
+      offset: 0,
+      maxBytes: 50,
+    });
+    expect(slice1).toEqual({
+      turnId: 't-2',
+      field: 'block:0:output',
+      version: '3',
+      startOffset: 0,
+      content: longOutput.slice(0, 50),
+      nextOffset: 50,
+    });
+    const slice2 = await reader.readFieldRange!({
+      turnId: 't-2',
+      field: 'block:0:output',
+      offset: slice1!.nextOffset!,
+      maxBytes: 200,
+      version: slice1!.version,
+    });
+    expect(slice2?.nextOffset).toBeNull();
+    expect(slice2?.content).toBe(longOutput.slice(50));
+
+    expect(await reader.readSubagentRun!('t-2', 'child-1', 'run-1')).toEqual({
+      sessionId: 'child-1',
+      status: 'completed',
+      items: [{ type: 'text', text: 'Subagent done' }],
+    });
+  });
+
+  it('bounds readTurns concurrency, degrades gracefully on malformed chunks/optional errors, and clamps limits to 128', async () => {
+    const turns = makeConversationTurns(20);
+    turns[0]!.blocksRaw = '{malformed json';
+    turns[0]!.row = makeTurnRow('t-1', 1, 'Fallback body', {
+      role: 'assistant',
+      itemCount: 1,
+      planCount: 1,
+      fileDiffCount: 1,
+    });
+    const fake = createFakeTransport(turns);
+    const pendingReleases: (() => void)[] = [];
+    fake.setRangeGate(
+      () =>
+        new Promise<void>((resolve) => {
+          pendingReleases.push(resolve);
+        })
+    );
+    fake.setFailOptionalFields(true);
+
+    const reader = createCanonicalNextHistoryReader({
+      workspaceId: WORKSPACE_ID,
+      sessionId: SESSION_ID,
+      transport: fake.transport,
+      maxRows: 500, // clamped to 128
+    });
+    expect(reader.maxDirectoryPageLimit).toBe(128);
+
+    await reader.readLatestDirectoryPage!(999);
+    expect(fake.pageCalls[0]?.rows).toBe(128);
+
+    const resultsPromise = reader.readTurns!(turns.map((t) => t.row.id));
+    let settled = false;
+    void resultsPromise.finally(() => {
+      settled = true;
+    });
+    while (!settled) {
+      await flushMicrotasks(4);
+      while (pendingReleases.length > 0) {
+        pendingReleases.shift()!();
+      }
+      await flushMicrotasks(4);
+    }
+    const results = await resultsPromise;
+    expect(results).toHaveLength(20);
+    expect(fake.maxRangeInFlight).toBeLessThanOrEqual(8);
+    expect(results[0]).toMatchObject({
+      state: 'ready',
+      turn: {
+        id: 't-1',
+        items: [{ type: 'text', text: 'Fallback body' }],
+        fileDiff: [],
+      },
+    });
+    // Preserves input order.
+    expect(results.map((r) => (r.state === 'ready' ? r.turn.id : null))).toEqual(
+      turns.map((t) => t.row.id)
+    );
+  });
+
+  it('maps sync states including write refusal and poisons reader state on scope/invalidated (Protocol §6.5)', async () => {
+    const fake = createFakeTransport(makeConversationTurns(2));
+    fake.setSync('failed', 'HTTP 403 write refused');
+
+    const reader = createCanonicalNextHistoryReader({
+      workspaceId: WORKSPACE_ID,
+      sessionId: SESSION_ID,
+      transport: fake.transport,
+    });
+    const syncEvents: string[] = [];
+    const unsubSync = reader.subscribeHistorySync(() =>
+      syncEvents.push(reader.getHistorySync().phase)
+    );
+
+    await reader.readLatestDirectoryPage!(10);
+    expect(reader.getHistorySync()).toEqual({
+      source: 'streams',
+      phase: 'refused',
+      httpStatus: 403,
+      writeBlocked: true,
+    });
+    expect(syncEvents).toContain('refused');
+
+    const obsChanges: SessionDataChange[] = [];
+    const obs = reader.observe((change) => obsChanges.push(change));
+    await obs.initialPage;
+
+    fake.emitInvalidated('grant_revoked');
+    expect(reader.isInvalidated()).toBe(true);
+    expect(obsChanges).toContainEqual({ kind: 'structure' });
+    expect(fake.watchCloseCount).toBe(1);
+
+    // Late pushes after invalidation are ignored.
+    const countBeforeLate = obsChanges.length;
+    fake.replaceTurn({
+      row: makeTurnRow('t-1', 99, 'Late ghost', { role: 'user' }),
+      blocks: [{ type: 'text', text: 'Late ghost' }],
+    });
+    expect(obsChanges).toHaveLength(countBeforeLate);
+
+    // Subsequent reads reject immediately without touching cache or transport.
+    await expect(reader.readTurn('t-1')).rejects.toThrow('next_scope_invalidated');
+    await expect(reader.readLatestDirectoryPage!(10)).rejects.toThrow('next_scope_invalidated');
+    await expect(reader.readSessionFacts!()).rejects.toThrow('next_scope_invalidated');
+    await expect(reader.compareTurnOrder!('t-1', 't-2')).rejects.toThrow('next_scope_invalidated');
+
+    unsubSync();
+    obs.unsubscribe();
+  });
+
+  it('rejects positional methods fail-closed and maps Message/Unavailable row details', async () => {
+    const fake = createFakeTransport([
+      {
+        row: {
+          id: 'm-1',
+          version: 1,
+          body: 'truncated...',
+          detail: { kind: 'message', role: 'assistant', turnId: 'u-0', truncated: true },
+        },
+        fieldChunks: { body: 'full message body' },
+      },
+      {
+        row: {
+          id: 'x-1',
+          version: 1,
+          body: '',
+          detail: { kind: 'unavailable' },
+        },
+      },
+    ]);
+
+    const reader = createCanonicalNextHistoryReader({
+      workspaceId: WORKSPACE_ID,
+      sessionId: SESSION_ID,
+      transport: fake.transport,
+    });
+
+    await expect(reader.count()).rejects.toThrow('remote_session_command_unsupported:count');
+    await expect(reader.readAt(0)).rejects.toThrow('remote_session_command_unsupported:readAt');
+    await expect(reader.readRange(0, 1)).rejects.toThrow(
+      'remote_session_command_unsupported:readRange'
+    );
+    await expect(reader.readDirectory(0, 1)).rejects.toThrow(
+      'remote_session_command_unsupported:readDirectory'
+    );
+    await expect(reader.readAll()).rejects.toThrow('remote_session_command_unsupported:readAll');
+    await expect(reader.readTurnOutput('u-0')).rejects.toThrow(
+      'remote_session_command_unsupported:readTurnOutput'
+    );
+
+    const page = await reader.readLatestDirectoryPage!(10);
+    expect(page.rows[0]).toMatchObject({
+      state: 'ready',
+      turnId: 'm-1',
+      scalars: { id: 'm-1', role: 'assistant', userTurnId: 'u-0' },
+      itemCount: 1,
+    });
+    expect(page.rows[1]).toMatchObject({
+      state: 'unavailable',
+      turnId: 'x-1',
+      reason: 'incomplete',
+    });
+    expect(await reader.readTurn('x-1')).toEqual({ state: 'unavailable', reason: 'incomplete' });
+    expect(await reader.readTurn('m-1')).toMatchObject({
+      state: 'ready',
+      turn: {
+        id: 'm-1',
+        items: [{ type: 'text', text: 'full message body' }],
+      },
+    });
+  });
+});
