@@ -2,7 +2,7 @@ import type { SessionMeta } from '../schema';
 import type { StatusViewSession } from './layout';
 import type { StatusViewSessionPatch } from './command';
 import { resolveStatusViewParentRowId } from './opened-by-tree';
-import { normalizeUnreadMessageAt } from './tiers';
+import { isAttachedConversation, normalizeUnreadMessageAt } from './tiers';
 /**
  * Adapters between Session metadata and the shared Status view planner
  * (`@lody/shared` `planStatusViewCommand`). Presence and permissions are not
@@ -81,7 +81,9 @@ export function statusViewSessionFromMeta(
   openedById: string | null
 ): StatusViewSession {
   const lastMessageAt = finite(meta.lastMessageAt);
-  const unreadMessageAt = normalizeUnreadMessageAt(meta.unreadMessageAt);
+  const unreadMessageAt = isAttachedConversation(meta)
+    ? null
+    : normalizeUnreadMessageAt(meta.unreadMessageAt);
   return {
     id: meta.id,
     title: meta.title ?? '',

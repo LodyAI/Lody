@@ -95,7 +95,7 @@ export const setupStyles = stylex.create({
   cornerBottomStart: { bottom: '-3.5px', insetInlineStart: '-3.5px' },
   cornerBottomEnd: { bottom: '-3.5px', insetInlineEnd: '-3.5px' },
 
-  body: { overflow: 'hidden', borderRadius: `${hx.rLg} ${hx.rLg} 0 0` },
+  body: { overflow: 'clip', borderRadius: `${hx.rLg} ${hx.rLg} 0 0` },
   bodyInner: {
     position: 'relative',
     padding: {

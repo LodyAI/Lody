@@ -454,7 +454,9 @@ function estimateOpenCacheEntryBytes(entry: CodeCollabSessionOpenTextCacheEntry)
 }
 
 export class CodeCollabSessionFileProvider implements SessionFileProvider {
+  private static nextInstanceId = 0;
   readonly kind = 'code-collab';
+  readonly instanceId = `code-collab:${++CodeCollabSessionFileProvider.nextInstanceId}`;
   // The first negotiated blob read needs a signal. If negotiation selects the
   // legacy RPC, the hook retains its valid in-flight result even after abort.
   private blobReadsSupported = true;
@@ -768,6 +770,18 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
       sourceState: this.runtime === undefined ? 'degraded' : this.sourceState,
       ...(this.message === undefined ? {} : { message: this.message }),
     };
+  }
+
+  getCachedFiles(): readonly SessionFileProviderEntry[] | null {
+    if (
+      this.effectiveFiles.length === 0 &&
+      this.supportsOnDemandQueries &&
+      this.v3DirStates.size === 0 &&
+      this.onDemandDirEntries.size === 0
+    ) {
+      return null;
+    }
+    return this.effectiveFiles;
   }
 
   async listFiles(): Promise<readonly SessionFileProviderEntry[]> {

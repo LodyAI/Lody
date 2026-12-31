@@ -13,7 +13,7 @@ Translation: current
 
 本变更扩展[通知设计](../architecture/2026-10-13-agent-native-attention.zh.md)的展示能力，包括此前手机载荷仅带名称的取舍。执行事实携带可选 `assistantTurnId`，不改变资格、收件人、投递身份、取消或生命周期。MessageHandler 在执行释放后读取确切输出，沿用已有有界来源读取；输出缺失或不可读时保留原上下文。读取最新回复会与后续执行竞态；用最初输入定位会在自动汇总时读到旧输出，因此都不采用。
 
-`resolveNotificationPresentation` 根据会话元数据选择摘录。普通会话取最后一段非空的 assistant 顶层 text，Bot 会话只取明确发出的 `bot_message.body`。两者都排除思考、工具和子 agent 输出。它折叠空白及控制字符，超长以省略号截断。可选 `presentation.replyPreview` 允许 400 个 UTF-16 单元以容纳 200 个 Unicode 码点。共享格式化在原上下文后换行追加摘录，无上下文时直接使用摘录。授权、提问和待处理通知忽略此字段。不新增模型调用、meta 载荷、历史扫描或重试。
+`resolveNotificationPresentation` 根据会话元数据选择摘录。普通会话取最后一段非空的 assistant 顶层 text。Bot 会话中，这个函数和 [Rust 通知模块](../../../../apps/cli-rs/crates/runtime/src/notifications.rs)只取带非空 ID 的[正式消息](2026-12-29-bot-visible-replies.zh.md)正文。遇到未知版本的非空 Bot 标记时，普通文本仍保持私密。两端都排除思考、工具和子 agent 输出，折叠空白及控制字符，超长以省略号截断。可选 `presentation.replyPreview` 允许 400 个 UTF-16 单元以容纳 200 个 Unicode 码点。共享格式化在原上下文后换行追加摘录，无上下文时直接使用摘录。授权、提问和待处理通知忽略此字段。不新增模型调用、meta 载荷、历史扫描或重试。
 
 交互式 Bot 在无需发送气泡时用简短的内部纯文本状态收尾，避免要求模型返回 Sorbet 可能拒绝的空响应。把这段状态放入通知会泄露隐藏内容。卡片和附件即使没有文字也可能需要用户处理，因此不能仅凭摘录为空就静默。重启后仍可通过队列回执识别 watchdog 唤醒。仅当本轮只有 watchdog 输入且执行成功时，才按释放前固定的回复 ID 检查可见内容。通知和界面共用 `hasBotBubbleBody` 判断气泡，另行检查卡片和系统提示。确认回复仅含内部内容后，保留原未读时间并跳过终态提醒。迟到的 ACP 更新在串行写入活动时间时核对原始输入的回执。
 

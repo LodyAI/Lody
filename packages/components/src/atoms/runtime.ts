@@ -255,7 +255,7 @@ export type WorkspaceRuntime = {
   withScheduleStore: <T>(
     scheduleId: string,
     fn: (store: ScheduleDocStore) => Promise<T> | T,
-    options?: { create?: boolean }
+    options?: { create?: boolean; deletion?: boolean }
   ) => Promise<T>;
   acquireScheduleStore: (scheduleId: string) => Promise<ScheduleDocStore>;
   /** Today outline pages and member date indexes (specs/today-outline.md). */
@@ -362,6 +362,11 @@ export type WorkspaceRuntime = {
     sourceId: string,
     sessionIds: readonly SessionId[] | null
   ) => void;
+  /**
+   * Nudge the background eager-sync coordinator to catch up a session in the
+   * off-thread worker without materializing a foreground UI store.
+   */
+  requestSessionPrefetch?: (sessionId: SessionId) => void;
   setAuthToken: (token: string | null) => Promise<void>;
   subscribePromptSuggestion: (
     machineId: MachineId,
@@ -495,6 +500,12 @@ export type WorkspaceRuntime = {
       pauseInbox?: boolean;
     }
   ) => Promise<SessionCancelResponse | null>;
+  requestSessionInteractions?: (
+    machineId: MachineId,
+    sessionId: SessionId,
+    requesterUserId: string,
+    command: import('@lody/shared').InteractionCommand
+  ) => Promise<import('@lody/shared').InteractionResult>;
   requestSessionLiveStatus?: (
     machineId: MachineId,
     sessionId: SessionId,

@@ -23,10 +23,17 @@ will run, and edit a message in the composer before it is sent.
   the existing retry/cancel controls; local pending rows remain outside the sortable
   queue and acquire no edit or steer action.
 
+## Row actions
+
+- A wide desktop row shows one primary action (Steer, Send or Send now, whichever
+  applies) and one More button. More holds the rest: Send now when Steer is the
+  primary action, move to top, details, edit and, set apart at the end, delete.
+- On phones, touch devices and sheets narrower than 520 px the primary action
+  moves into More as well.
+
 ## Details
 
-- Every row has a details action (inside More on phones and on sheets narrower
-  than 520 px). It shows the full message, its attachments, the sender, when it
+- Every row has a details action inside More. It shows the full message, its attachments, the sender, when it
   was queued and its frozen run configuration: Role, Agent, model, reasoning,
   mode, Plan and Fast. It offers Edit.
 - When the workspace has several members and someone else has queued in this

@@ -99,6 +99,7 @@ quit/retry dialog. See the
 ## App-server runtime and local sockets
 
 - `AppServerRuntime` uses discriminated-union FSM types (`RuntimeState`, `ServerOwnershipState`, `HostSlotState`, `UpgradeStatus`, `RecoveryState`, and `AgentSubsystemState`) so active resources exist only in `ActiveRuntimeState`; keep `BUG-020` cookie coverage in `app-server-runtime.test.mjs`.
+- Only ordinary host session requests may reuse a [recent cookie verification](../../../../../.agents/notes/implemented/bug-fix/2026-12-29-desktop-roost-message-latency.md). Keep origin, cookie, generation and expiry checks. Forced refresh and CLI credentials bypass reuse.
 - Share Electron-free local socket primitives (`LocalTerminalChannel`, `LocalDataPlaneChannel`, `createBoundedJsonLineSplitter`, and Zod frame parsers) from `local-socket-channels.ts` across `app-server-bridge.ts`, `terminal-relay.ts`, and `loro-data-plane-relay.ts`. See [utility bridge](../../../../../.agents/docs/electron-app-server-utility-bridge.md).
 
 ## E2EE runtime

@@ -31,6 +31,15 @@ function prefersEagerMount(): boolean {
 
 const FOCUSABLE =
   'a[href], button, input, select, textarea, [tabindex]:not([tabindex="-1"]), [contenteditable="true"]';
+const TOOLTIP_TRIGGER = '[data-armed-tooltip-trigger], [data-base-ui-tooltip-trigger]';
+
+type PendingTooltipHover = {
+  root: HTMLElement;
+  index: number;
+  clientX: number;
+  clientY: number;
+  pointerType: string;
+};
 
 /**
  * Arms on the first pointer entry or keyboard focus into the element the
@@ -40,7 +49,9 @@ const FOCUSABLE =
  *
  * - Pointer entry commits synchronously. React schedules a `pointerenter`
  *   update at continuous priority, which can otherwise commit between the
- *   pointerdown and pointerup of an immediate click.
+ *   pointerdown and pointerup of an immediate click. When entry lands directly
+ *   on a tooltip trigger, the hover entry is replayed onto the newly mounted
+ *   Base UI trigger once its listeners attach so edge tooltips still open.
  * - A press that starts on an unarmed boundary (no entry seen, for example a
  *   row scrolled under a still pointer) keeps the plain trigger: its focus does
  *   not arm, and arming waits until the press and its click are dispatched.
@@ -51,6 +62,7 @@ export function useInteractionArm(): {
   armed: boolean;
   armHandlers: {
     onPointerEnter: (event: React.PointerEvent<HTMLElement>) => void;
+    onPointerLeave: () => void;
     onPointerDownCapture: (event: React.PointerEvent<HTMLElement>) => void;
     onFocusCapture: (event: React.FocusEvent<HTMLElement>) => void;
   };
@@ -60,14 +72,38 @@ export function useInteractionArm(): {
   armedRef.current = armed;
   const pressingRef = React.useRef(false);
   const pendingFocusRef = React.useRef<{ root: HTMLElement; index: number } | null>(null);
+  const pendingHoverRef = React.useRef<PendingTooltipHover | null>(null);
 
-  const onPointerEnter = React.useCallback(() => {
+  const onPointerEnter = React.useCallback((event: React.PointerEvent<HTMLElement>) => {
     if (armedRef.current || pressingRef.current) return;
+    const root = event.currentTarget;
+    if (event.pointerType !== 'touch' && event.target instanceof Element) {
+      const trigger = event.target.closest<HTMLElement>(TOOLTIP_TRIGGER);
+      if (trigger && root.contains(trigger)) {
+        const index = Array.from(root.querySelectorAll<HTMLElement>(TOOLTIP_TRIGGER)).indexOf(
+          trigger
+        );
+        if (index >= 0) {
+          pendingHoverRef.current = {
+            root,
+            index,
+            clientX: event.clientX,
+            clientY: event.clientY,
+            pointerType: event.pointerType || 'mouse',
+          };
+        }
+      }
+    }
     armedRef.current = true;
     flushSync(() => setArmed(true));
   }, []);
 
+  const onPointerLeave = React.useCallback(() => {
+    pendingHoverRef.current = null;
+  }, []);
+
   const onPointerDownCapture = React.useCallback(() => {
+    pendingHoverRef.current = null;
     if (armedRef.current || pressingRef.current) return;
     pressingRef.current = true;
     const view = window;
@@ -104,5 +140,37 @@ export function useInteractionArm(): {
     });
   }, [armed]);
 
-  return { armed, armHandlers: { onPointerEnter, onPointerDownCapture, onFocusCapture } };
+  // Runs after child `useEffect`s have mounted Base UI's native `mouseenter`
+  // listeners on the newly armed tooltip trigger.
+  React.useEffect(() => {
+    const pending = pendingHoverRef.current;
+    pendingHoverRef.current = null;
+    if (!armed || !pending || !pending.root.isConnected) return;
+    const trigger = pending.root.querySelectorAll<HTMLElement>(TOOLTIP_TRIGGER)[pending.index];
+    if (!trigger || !trigger.isConnected) return;
+    // In real browsers, skip replay if the pointer has already moved off the
+    // trigger; jsdom never matches `:hover`, so only trust a positive root hit.
+    if (pending.root.matches(':hover') && !trigger.matches(':hover')) return;
+    const PointerCtor = typeof PointerEvent === 'function' ? PointerEvent : MouseEvent;
+    trigger.dispatchEvent(
+      new PointerCtor('pointerover', {
+        bubbles: true,
+        clientX: pending.clientX,
+        clientY: pending.clientY,
+        ...(PointerCtor === PointerEvent ? { pointerType: pending.pointerType } : {}),
+      })
+    );
+    trigger.dispatchEvent(
+      new MouseEvent('mouseenter', {
+        bubbles: false,
+        clientX: pending.clientX,
+        clientY: pending.clientY,
+      })
+    );
+  }, [armed]);
+
+  return {
+    armed,
+    armHandlers: { onPointerEnter, onPointerLeave, onPointerDownCapture, onFocusCapture },
+  };
 }

@@ -160,6 +160,21 @@ bill a mention aimed somewhere else. The fetch timestamp rides on the cached ent
 stored beside the entry instead, every reload would look unfetched and refetch on
 the first `@`.
 
+## Skills preload
+
+Skills do not wait for menu activation. A composer with a skill source, and the
+before-send expansion hook in the same tree, preload `useProjectSkills` as soon
+as the source is known. Hooks for one cache key share a single in-flight load,
+and a memory-cache hit seeds the first paint as `refreshing`, so the `$` menu
+shows cached skills while the fingerprint validation runs in the background.
+A cold cache still reports `loading` until the first RPC result arrives; the
+desktop settings tab and mobile skills sheet keep their own open-time loads.
+A successful validation stays fresh for 60 seconds, so rapid session or project
+switching reuses the cached entry instead of rescanning; an explicit refresh
+bypasses that window. This intentionally trades the old "no skills RPC until
+asked" rule for an instant `$` menu; coalescing keeps it to one validation per
+source rather than one per composer.
+
 ## Drafts, hydration, and the reasons behind them
 
 A mention that had to be rebuilt from text needed its source loaded, so it spent

@@ -337,8 +337,9 @@ Capability probes and real new/load/resume session snapshots use the same
 normalizer to project the builtin Antigravity quota reader. Session
 startup must not erase that declaration while updating the Provider cache;
 native Core declarations remain authoritative. Builtin quota display accepts
-only audited proxy and locale environment overrides. Credential/home overrides,
-unknown environment keys, and Magpie routing remain ineligible.
+the updater opt-out and audited proxy and locale environment overrides. Disabled
+quota windows are omitted. Credential/home overrides, unknown environment keys,
+and Magpie routing remain ineligible.
 
 Native `ask_question` forms use each `qN.title` as the prompt, numbered option
 IDs with labels in `oneOf[].title` / `items.anyOf[].title`, and a `qN_other`
@@ -659,9 +660,12 @@ owner-approved standing guidance (writable for `chat`/`trigger`/`channel`, read-
 for `collab_request`), and the bootstrapped `SOUL.md` / `MEMORY.md` snapshot stays
 frozen for the lifetime of the resident ACP session to preserve prompt caching.
 
-Interactive Bots finish turns that need no chat bubble with a brief private text
-status. This gives the provider a nonempty final response. Only explicit Bot
-messages can supply a [notification excerpt](../lib/notifications/AGENTS.md).
+The [reporting guidance](../../../../.agents/notes/implemented/feature/2026-12-29-bot-visible-replies.md)
+distinguishes a finished worker turn from the outcome the user requested.
+When no bubble is needed, a brief private status gives the provider a nonempty
+final response. Only explicit Bot messages can supply a
+[notification excerpt](../lib/notifications/AGENTS.md). External chats also need
+a short acknowledgment for longer work because recipients cannot see dispatch records.
 
 Support is read from `initialize`: an object at
 `agentCapabilities.sessionCapabilities.systemPrompt` means the agent accepts append mode.

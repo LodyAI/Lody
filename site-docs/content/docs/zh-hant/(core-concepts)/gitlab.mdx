@@ -122,7 +122,7 @@ lody git-host list --probe
 - **審查與合併操作**：支援評論、回覆與解決討論、**核准 / 取消核准**、**標記為可審查**、**Merge / Squash / Rebase**、**關閉 / 重開**以及合併後刪除來源分支。
 - **免手動 Clone 的託管工作樹**：在新建對話直接選擇已啟用的 GitLab 儲存庫與基線分支。Lody 會在目標機器上維護共享 bare 儲存庫與獨立的工作階段[工作樹](/zh-hant/docs/worktrees)，並按次注入主機憑證與私有 CA 憑證，絕不把 Token 寫入 `.git/config`。
 - **自動關聯徽標與舊版相容**：側邊欄與工作階段頂欄即時同步 Open、Draft、Merged 與 Closed 狀態徽標，並自動相容較舊或介面受限的自部署 GitLab 版本。
-- **GitLab 自動交付（Auto Delivery）**：為 GitLab MR 工作階段開啟[自動交付](/zh-hant/docs/automations)，讓 Lody 自動建立或就緒草稿 MR、修復失敗的 CI 管線、解決合併衝突並推動 MR 自動合併。
+- **GitLab 自動交付（Auto Delivery）**：為 GitLab MR 工作階段開啟[自動交付](/zh-hant/docs/automations/)，讓 Lody 自動建立或就緒草稿 MR、修復失敗的 CI 管線、解決合併衝突、追蹤 **GitLab Merge Trains**（含修復 train 失敗、逾時、合併錯誤或衝突），並推動 MR 自動合併——即使儲存庫未設定 CI 亦適用（在回報零項檢查時會先經過 60 秒確認）。
 
 ## 常見問題
 

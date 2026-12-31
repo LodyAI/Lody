@@ -3,9 +3,11 @@ import {
   formatBotWatchdogWakePrompt,
   isBotBackgroundContextSession,
   isBotSession,
+  isChildSessionInBotScope,
   isSessionOwnedByBotWorkItems,
   normalizeBotWorkItemsMap,
   readSessionBotId,
+  type BotChildSessionScope,
   type BotWatchdogReason,
   type BotWatchdogWakePayload,
   type MachineId,
@@ -38,7 +40,10 @@ export type BotChildWatchdogPorts = {
   readonly now?: () => number;
   readonly listSessionMetas: () => Promise<readonly SessionMeta[]>;
   readonly readSessionMeta: (sessionId: SessionId) => Promise<SessionMeta | undefined>;
-  readonly readBotWorkItems: (coordinatorSessionId: SessionId) => Promise<unknown>;
+  readonly readCoordinatorWorkContext: (coordinator: SessionMeta) => Promise<{
+    readonly workItems: unknown;
+    readonly childScope: BotChildSessionScope | null;
+  }>;
   readonly hasLocalActiveTurn: (sessionId: SessionId) => boolean;
   readonly readMachinePresence: (
     machineId: MachineId
@@ -430,11 +435,11 @@ export const makeBotChildWatchdog = Effect.fnUntraced(function* (
 
     const activeKeys = new Set<string>();
     for (const coordinator of coordinators) {
-      const workItemsResult = yield* Effect.result(
-        callPort(() => ports.readBotWorkItems(coordinator.id))
+      const contextResult = yield* Effect.result(
+        callPort(() => ports.readCoordinatorWorkContext(coordinator))
       );
-      if (Result.isFailure(workItemsResult)) {
-        reportIfWasmFault(workItemsResult.failure);
+      if (Result.isFailure(contextResult)) {
+        reportIfWasmFault(contextResult.failure);
         const current = yield* Ref.get(tracked);
         const prefix = `${coordinator.id}\0`;
         for (const trackedKey of current.keys()) {
@@ -444,16 +449,18 @@ export const makeBotChildWatchdog = Effect.fnUntraced(function* (
         }
         ports.logger.warn(
           `[watchdog] Failed to read work items for coordinator ${coordinator.id}`,
-          workItemsResult.failure
+          contextResult.failure
         );
         continue;
       }
 
-      const workItems = normalizeBotWorkItemsMap(workItemsResult.success);
+      const { childScope } = contextResult.success;
+      if (!childScope) continue;
+      const workItems = normalizeBotWorkItemsMap(contextResult.success.workItems);
       const coordinatorBotId = readSessionBotId(coordinator);
       const activeChildren = allMetas.filter(
         (child) =>
-          child.userId === coordinator.userId &&
+          isChildSessionInBotScope(child, childScope) &&
           !child.isArchived &&
           Boolean(child.processingUserMsgId) &&
           isSessionOwnedByBotWorkItems(child, coordinator.id, workItems, coordinatorBotId)

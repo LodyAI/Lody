@@ -434,8 +434,8 @@ export type BotPrSignatureInput = {
 };
 
 /**
- * Canonical PR digest shared by CLI delta cursors and the UI observability
- * audit so both sides agree on whether a session's pull requests changed.
+ * Canonical PR digest for the CLI delta cursors: equal digests mean a session's
+ * pull requests have not changed.
  */
 export function buildBotPrSignature(prs: readonly BotPrSignatureInput[]): string {
   if (prs.length === 0) return '';

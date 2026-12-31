@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { buildChatStreamItems } from '../src/components/ai-gui/build-chat-stream-items';
 import {
+  SCROLL_TO_LATEST_HIDE_THRESHOLD_PX,
   SCROLL_TO_LATEST_THRESHOLD_PX,
   SessionChatStreamView,
   shouldShowScrollToLatestFab,
@@ -1066,6 +1067,26 @@ describe('live agent status', () => {
         isSticky: true,
       })
     ).toBe(false);
+    // Hysteresis: once visible, the FAB stays steady until scrolled within 48px
+    // of the bottom so streaming around the 120px mark does not flicker it.
+    expect(
+      shouldShowScrollToLatestFab({
+        scrollHeight: 1400,
+        clientHeight: 600,
+        scrollTop: 1400 - 600 - (SCROLL_TO_LATEST_HIDE_THRESHOLD_PX + 1),
+        isSticky: false,
+        currentlyVisible: true,
+      })
+    ).toBe(true);
+    expect(
+      shouldShowScrollToLatestFab({
+        scrollHeight: 1400,
+        clientHeight: 600,
+        scrollTop: 1400 - 600 - SCROLL_TO_LATEST_HIDE_THRESHOLD_PX,
+        isSticky: false,
+        currentlyVisible: true,
+      })
+    ).toBe(false);
 
     // Component integration: short chat with reply room never mounts [data-scroll-to-latest]
     // even after releasing follow (`scrollTop: 100` lets `canScroll(true)` enter read mode).
@@ -1100,9 +1121,21 @@ describe('live agent status', () => {
     expect(fab).not.toBeNull();
     expect(fab?.closest('[inert]')).toBeNull();
 
+    // Hysteresis: returning to 80px from bottom keeps the already-visible FAB steady.
     Object.defineProperty(viewport, 'scrollTop', {
       configurable: true,
       get: () => 920,
+      set: () => {},
+    });
+    await act(async () => {
+      viewport.dispatchEvent(new Event('scroll'));
+    });
+    expect(container.querySelector('[data-scroll-to-latest]')).not.toBeNull();
+
+    // Returning within 48px (hide threshold) marks the exiting overlay inert and clears [data-scroll-to-latest].
+    Object.defineProperty(viewport, 'scrollTop', {
+      configurable: true,
+      get: () => 960,
       set: () => {},
     });
     await act(async () => {

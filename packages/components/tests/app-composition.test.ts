@@ -10,6 +10,13 @@ import {
   startLocalWorkspaceMove,
 } from '../src/components/local-workspaces/start-move';
 import { LocalWorkspaceMoveCard } from '../src/components/local-workspaces/local-workspace-notices';
+import { QueryClientProvider } from '@tanstack/react-query';
+import { createStore, Provider as JotaiProvider } from 'jotai';
+import type { WorkspaceId } from '@lody/shared';
+import { currentWorkspaceIdAtom } from '../src/atoms/workspace-context';
+import { createTestQueryClient } from '../src/lib/query-client';
+import { clearLocalAuthState } from '../src/lib/auth';
+import { MachineRpcQueryCacheGuard } from '../src/routes/__root';
 import { createTestI18n, withTestI18n } from './test-i18n';
 
 const { move, list } = vi.hoisted(() => ({
@@ -220,6 +227,94 @@ describe('LocalWorkspaceMoveCard', () => {
     } finally {
       await act(async () => root.unmount());
       container.remove();
+    }
+  });
+});
+
+describe('MachineRpcQueryCacheGuard', () => {
+  it('clears the entire QueryClient cache when local auth state is cleared', async () => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    const queryClient = createTestQueryClient();
+    queryClient.setQueryData(['convex-swr', 'session-1', 'projects:list', '{}'], {
+      value: [{ id: 'p-1' }],
+    });
+    queryClient.setQueryData(['machine-rpc', 'ws-1', 'm-1'], { ok: true });
+    queryClient.setQueryData(['account', 'me'], { id: 'u-1' });
+    expect(queryClient.getQueryCache().getAll()).toHaveLength(3);
+
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    try {
+      await act(async () =>
+        root.render(
+          createElement(
+            QueryClientProvider,
+            { client: queryClient },
+            createElement(MachineRpcQueryCacheGuard)
+          )
+        )
+      );
+
+      await act(async () => {
+        clearLocalAuthState();
+      });
+
+      expect(queryClient.getQueryCache().getAll()).toHaveLength(0);
+    } finally {
+      await act(async () => root.unmount());
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('evicts machine-rpc and pr-diff queries for the previous workspace on workspace switch', async () => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    const queryClient = createTestQueryClient();
+    const store = createStore();
+    store.set(currentWorkspaceIdAtom, 'ws-1' as WorkspaceId);
+
+    queryClient.setQueryData(['machine-rpc', 'ws-1', 'm-1'], { ok: true });
+    queryClient.setQueryData(['pr-diff', 'ws-1', 'u-1', 'repo-1', 'changes'], { files: [] });
+    queryClient.setQueryData(['pr-diff', 'ws-1', 'u-1', 'repo-1', 'file', 'a', 'b', 'x.ts'], {
+      content: 'old',
+    });
+    queryClient.setQueryData(['machine-rpc', 'ws-2', 'm-2'], { ok: true });
+    queryClient.setQueryData(['pr-diff', 'ws-2', 'u-1', 'repo-2', 'changes'], { files: [] });
+
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    try {
+      await act(async () =>
+        root.render(
+          createElement(
+            JotaiProvider,
+            { store },
+            createElement(
+              QueryClientProvider,
+              { client: queryClient },
+              createElement(MachineRpcQueryCacheGuard)
+            )
+          )
+        )
+      );
+
+      await act(async () => {
+        store.set(currentWorkspaceIdAtom, 'ws-2' as WorkspaceId);
+      });
+
+      expect(queryClient.getQueryData(['machine-rpc', 'ws-1', 'm-1'])).toBeUndefined();
+      expect(
+        queryClient.getQueryData(['pr-diff', 'ws-1', 'u-1', 'repo-1', 'changes'])
+      ).toBeUndefined();
+      expect(
+        queryClient.getQueryData(['pr-diff', 'ws-1', 'u-1', 'repo-1', 'file', 'a', 'b', 'x.ts'])
+      ).toBeUndefined();
+      expect(queryClient.getQueryData(['machine-rpc', 'ws-2', 'm-2'])).toEqual({ ok: true });
+      expect(queryClient.getQueryData(['pr-diff', 'ws-2', 'u-1', 'repo-2', 'changes'])).toEqual({
+        files: [],
+      });
+    } finally {
+      await act(async () => root.unmount());
+      vi.unstubAllGlobals();
     }
   });
 });

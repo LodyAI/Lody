@@ -76,14 +76,14 @@
              .await
              .map_err(|e| classify_transport_error("e2ee-rpc tail check HEAD", e))?;
          let status = resp.status();
-@@ -665,7 +666,7 @@
-             .bearer_auth(token)
-             .header(reqwest::header::CONTENT_TYPE, JSON_CONTENT_TYPE)
-             .header("Stream-TTL", E2EE_RPC_STREAM_TTL_SECS.to_string())
--            .send()
-+            .send_stream()
-             .await
-             .map_err(|e| classify_transport_error("e2ee-rpc ensure JSON stream PUT", e))?;
+@@ -664,7 +665,7 @@
+             token,
+         )
+         .header("Stream-TTL", E2EE_RPC_STREAM_TTL_SECS.to_string())
+-        .send()
++        .send_stream()
+         .await
+         .map_err(|e| classify_transport_error("e2ee-rpc ensure JSON stream PUT", e))?;
  
 @@ -680,7 +681,7 @@
                  .short_http_client()
@@ -121,7 +121,7 @@
  use lody_ports::{
      BackendNetworkPolicy, PortError, PortErrorKind, PortResult, RpcStreamHttpError, RpcStreamsHttp,
      RpcStreamsHttpFuture, encode_uri_component,
-@@ -76,8 +77,8 @@
+@@ -91,8 +92,8 @@
      async fn perform(
          request: reqwest::RequestBuilder,
          creating: bool,

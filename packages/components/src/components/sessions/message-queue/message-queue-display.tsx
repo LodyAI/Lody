@@ -78,6 +78,8 @@ export type MessageQueueDisplayProps = {
   sendWhileIdle?: boolean;
   /** Row currently handing off to the execution owner (interrupting / finalizing). */
   pendingSendCid?: string | null;
+  /** Additional rows whose Send / Steer submission is currently in flight. */
+  pendingSendCids?: ReadonlySet<string>;
   renderItemFooter?: (item: MessageQueueItem) => ReactNode;
   /** A sender face per row; omitted when the queue has a single sender. */
   renderSenderAvatar?: (item: MessageQueueItem) => ReactNode;
@@ -252,6 +254,7 @@ export function MessageQueueDisplay({
   nativeSteerAvailable = false,
   sendWhileIdle = false,
   pendingSendCid = null,
+  pendingSendCids,
   renderItemFooter,
   renderSenderAvatar,
   describeRunConfig,
@@ -287,6 +290,8 @@ export function MessageQueueDisplay({
   const rowCount = items.length + pending.length + dedicatedScheduled.length;
   const failedCount = pending.filter((record) => Boolean(record.error)).length;
   const onlyScheduled = items.length + pending.length === 0 && dedicatedScheduled.length > 0;
+  const allPaused =
+    items.length > 0 && pending.length === 0 && items.every((item) => item.paused === true);
   const scheduledFailedCount = dedicatedScheduled.filter((item) => item.state === 'failed').length;
   const preparingCount = pending.length - failedCount;
 
@@ -361,7 +366,7 @@ export function MessageQueueDisplay({
         showSteerAction={showSteerAction}
         nativeSteerAvailable={nativeSteerAvailable}
         sendWhileIdle={sendWhileIdle}
-        sending={pendingSendCid === item.$cid}
+        sending={pendingSendCid === item.$cid || Boolean(pendingSendCids?.has(item.$cid))}
         canReorder={canReorder}
         isEditing={editingCid === item.$cid}
         editBlocked={editBlocked}
@@ -448,16 +453,23 @@ export function MessageQueueDisplay({
             {title ??
               (onlyScheduled
                 ? t('sessions.messageQueue.scheduledTitle', 'Scheduled')
-                : t('sessions.messageQueue.upNext', 'Up next'))}
+                : allPaused
+                  ? t('sessions.messageQueue.pausedTitle', 'Paused drafts')
+                  : t('sessions.messageQueue.upNext', 'Up next'))}
           </span>
           {!title && !onlyScheduled && (
             <span {...stylex.props(styles.count)}>
               {[
                 items.length + pending.length > 0
-                  ? t('sessions.messageQueue.queuedCount', {
-                      count: items.length + pending.length,
-                      defaultValue: '{{count}} queued',
-                    })
+                  ? allPaused
+                    ? t('sessions.messageQueue.pausedCount', {
+                        count: items.length,
+                        defaultValue: '{{count}} paused',
+                      })
+                    : t('sessions.messageQueue.queuedCount', {
+                        count: items.length + pending.length,
+                        defaultValue: '{{count}} queued',
+                      })
                   : null,
                 dedicatedScheduled.length > 0
                   ? t('sessions.messageQueue.scheduledCount', {

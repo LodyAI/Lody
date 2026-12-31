@@ -3,12 +3,13 @@ use crate::acp_ipc::{
     format_acp_binary_install_response, format_acp_binary_progress_response,
     format_acp_capabilities_refresh_response,
 };
-pub use crate::daemon_lifecycle::{
-    DEFAULT_DAEMON_SHUTDOWN_BUDGET, DeferredRemoteSyncResolver, LocalDaemonOptions,
-};
 use crate::daemon_lifecycle::{
-    DaemonCleanupState, EntryTaskScope, run_http_servers_with_bounded_shutdown,
-    spawn_parent_stdin_eof_watcher,
+    ClassifiedDeferredRemoteSync, DaemonCleanupState, EntryTaskScope, StartupRemoteSync,
+    run_http_servers_with_bounded_shutdown, spawn_parent_stdin_eof_watcher,
+};
+pub use crate::daemon_lifecycle::{
+    DEFAULT_DAEMON_SHUTDOWN_BUDGET, DeferredRemoteSyncOutcome, DeferredRemoteSyncResolver,
+    LocalDaemonOptions,
 };
 #[cfg(unix)]
 pub(crate) use crate::socket_paths::ensure_private_dir_entry;
@@ -1713,10 +1714,17 @@ async fn serve_local_daemon_inner(
     let default_machine_name = resolve_local_machine_name(&machine_id);
     let catalog_path = data_dir.join("workspace-catalog.json");
 
-    let paired_workspace = remote_sync
+    let startup_remote_sync = StartupRemoteSync::classify(remote_sync, deferred_remote_sync);
+    let (immediate_remote, deferred_resolver, local_only_proof) = match startup_remote_sync {
+        StartupRemoteSync::Immediate(bridge) => (Some(bridge), None, None),
+        StartupRemoteSync::Deferred(resolver) => (None, Some(resolver), None),
+        StartupRemoteSync::LocalOnly(proof) => (None, None, Some(proof)),
+    };
+
+    let paired_workspace = immediate_remote
         .as_ref()
         .and_then(|bridge| bridge.paired_workspace().map(str::to_owned));
-    let remote_bootstrap_result = if let Some(bridge) = remote_sync.as_ref() {
+    let remote_bootstrap_result = if let Some(bridge) = immediate_remote.as_ref() {
         let bridge_owned = Arc::clone(bridge);
         let dd = data_dir.to_path_buf();
         let mid = machine_id.clone();
@@ -1793,16 +1801,22 @@ async fn serve_local_daemon_inner(
         }
         boot.user_id.clone()
     } else {
-        let derived_ws = crate::workspace_move::default_workspace_id(data_dir, &machine_id);
-        crate::local_workspaces_ipc::ensure_local_catalog(
-            data_dir,
-            &machine_id,
-            &default_machine_name,
-            &local_identity,
-            &derived_ws,
-            now_ms,
-            !folder_workspaces.is_empty(),
-        );
+        // Only confirmed unauthenticated local-only startup holds a proof to provision a
+        // default `slug: "local"` workspace synchronously; deferred cloud resolution waits
+        // until the resolver confirms `DeferredRemoteSyncOutcome::Unauthenticated`.
+        if let Some(proof) = local_only_proof {
+            let derived_ws = crate::workspace_move::default_workspace_id(data_dir, &machine_id);
+            crate::local_workspaces_ipc::ensure_local_catalog(
+                data_dir,
+                &machine_id,
+                &default_machine_name,
+                &local_identity,
+                &derived_ws,
+                now_ms,
+                !folder_workspaces.is_empty(),
+                proof,
+            );
+        }
         local_identity.clone()
     };
 
@@ -1843,7 +1857,7 @@ async fn serve_local_daemon_inner(
     };
     let local_user_id_slot = Arc::new(parking_lot::RwLock::new(local_user_id.clone()));
     local_machine_cfg.machine_monitor_sampler = service.machine_monitor_sampler();
-    local_machine_cfg.defer_initial_registration = deferred_remote_sync.is_some()
+    local_machine_cfg.defer_initial_registration = deferred_resolver.is_some()
         || remote_bootstrap
             .as_ref()
             .is_some_and(|bootstrap| !bootstrap.user_id.starts_with("local:"));
@@ -1872,7 +1886,7 @@ async fn serve_local_daemon_inner(
         cleanup.dp_task = Some(task);
 
         let remote_start_bootstrap = remote_bootstrap.clone().or_else(|| {
-            (bootstrap_failed_offline && remote_sync.is_some()).then(|| {
+            (bootstrap_failed_offline && immediate_remote.is_some()).then(|| {
                 let fallback_uid = if desktop_host_managed {
                     authenticated_user_id.clone()
                 } else {
@@ -1886,7 +1900,7 @@ async fn serve_local_daemon_inner(
             })
         });
         let started_remote =
-            if let (Some(bridge), Some(boot)) = (remote_sync, remote_start_bootstrap) {
+            if let (Some(bridge), Some(boot)) = (immediate_remote, remote_start_bootstrap) {
                 let local_sink: Arc<dyn DataPlanePushSink> = Arc::new(broadcaster.clone());
                 let ctx = RemoteAttach {
                     data_dir,
@@ -1961,7 +1975,7 @@ async fn serve_local_daemon_inner(
             }
         }));
         if started_remote.is_none()
-            && let Some(resolver) = deferred_remote_sync
+            && let Some(resolver) = deferred_resolver
         {
             deferred_cloud_ctx = Some((
                 resolver,
@@ -2048,6 +2062,7 @@ async fn serve_local_daemon_inner(
         let cloud_active_bg = cloud_sync_active_flag.clone();
         let cloud_settled_bg = cloud_sync_settled_tx.clone();
         let default_user_bg = default_user_id.clone();
+        let local_identity_bg = local_identity.clone();
         drop(entry_scope.tracker.spawn(async move {
             let settle = |tx: &Option<tokio::sync::watch::Sender<bool>>| {
                 if let Some(tx) = tx {
@@ -2061,9 +2076,75 @@ async fn serve_local_daemon_inner(
                 }
                 res = resolver.resolve(machine_id_bg.clone()) => res,
             };
-            let Some((bridge, auth_uid)) = resolved else {
-                settle(&cloud_settled_bg);
-                return;
+            let (bridge, auth_uid) = match resolved.classify() {
+                ClassifiedDeferredRemoteSync::Attached {
+                    bridge,
+                    authenticated_user_id,
+                } => (bridge, authenticated_user_id),
+                ClassifiedDeferredRemoteSync::Unauthenticated(proof) => {
+                    if let Some(svc) = service_weak.upgrade() {
+                        let now_ms_bg = svc.clock().now_epoch_ms().as_u64();
+                        let has_folders = svc
+                            .local_workspaces()
+                            .is_some_and(|workspaces| !workspaces.list().is_empty());
+                        let derived_ws = crate::workspace_move::default_workspace_id(
+                            &data_dir_bg,
+                            &machine_id_bg,
+                        );
+                        crate::local_workspaces_ipc::ensure_local_catalog(
+                            &data_dir_bg,
+                            &machine_id_bg,
+                            &default_mname_bg,
+                            &local_identity_bg,
+                            &derived_ws,
+                            now_ms_bg,
+                            has_folders,
+                            proof,
+                        );
+                        let local_cfg = read_local_machine_data_plane_config(
+                            &catalog_path_bg,
+                            &machine_id_bg,
+                            &version_bg,
+                            &local_identity_bg,
+                            &default_mname_bg,
+                            None,
+                            desktop_host_managed,
+                            svc.clock(),
+                            svc.ids(),
+                        );
+                        let local_ws_ids: Vec<String> =
+                            local_cfg.workspace_owners.keys().cloned().collect();
+                        broadcaster
+                            .update_local_machine_identity(
+                                local_cfg.registration.owner_user_id,
+                                local_cfg.registration.machine_name,
+                                local_cfg.workspace_owners,
+                            )
+                            .await;
+                        let supervisor_started =
+                            crate::startup_workspaces::bootstrap_cold_start_supervisors(
+                                &svc,
+                                &catalog_path_bg,
+                                &machine_id_bg,
+                                &local_identity_bg,
+                            )
+                            .await;
+                        for ws in local_ws_ids {
+                            if !supervisor_started.contains(&ws) {
+                                svc.notify_data_plane_room_changed(
+                                    &WorkspaceId(ws),
+                                    &DataPlaneRoom::Meta,
+                                );
+                            }
+                        }
+                    }
+                    settle(&cloud_settled_bg);
+                    return;
+                }
+                ClassifiedDeferredRemoteSync::Unavailable => {
+                    settle(&cloud_settled_bg);
+                    return;
+                }
             };
             let bridge_boot = Arc::clone(&bridge);
             let dd_boot = data_dir_bg.clone();

@@ -466,6 +466,7 @@ export function NoticeBanner({
   icon,
   action,
   role = 'status',
+  sticky = false,
   children,
 }: {
   tone?: 'neutral' | 'info' | 'warning' | 'danger';
@@ -473,6 +474,7 @@ export function NoticeBanner({
   icon?: ReactNode;
   action?: ReactNode;
   role?: 'status' | 'alert';
+  sticky?: boolean;
   children: ReactNode;
 }) {
   const defaultIcon =
@@ -480,11 +482,13 @@ export function NoticeBanner({
   return (
     <div
       role={role}
+      data-sticky={sticky ? 'true' : undefined}
       {...stylex.props(
         parts.notice,
         tone === 'info' && parts.noticeInfo,
         tone === 'warning' && parts.noticeWarning,
-        tone === 'danger' && parts.noticeDanger
+        tone === 'danger' && parts.noticeDanger,
+        sticky && parts.noticeSticky
       )}
     >
       <div {...stylex.props(parts.noticeLead)}>

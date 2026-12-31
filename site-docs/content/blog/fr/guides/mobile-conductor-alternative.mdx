@@ -1,7 +1,7 @@
 ---
 title: "Une alternative mobile à Conductor pour les worktrees Git en parallèle"
 date: 2026-12-28
-description: "Comparez Conductor, T3 Code, Orca, Claude Squad, Paradev et Lody pour exécuter des worktrees Git en parallèle sur macOS, Windows et Linux avec contrôle iOS/Android et portes de sortie local-first."
+description: "Comparez Conductor, T3 Code, Orca, Claude Squad, Paradev et Lody pour des worktrees Git parallèles sur macOS, Windows, Linux, iOS et Android."
 image: /_docs-assets/conductor-alternative/cover.jpg
 imageAlt: "Branches de worktree Git en parallèle reliées par des lignes pointillées à un smartphone."
 tag: Guide
@@ -35,7 +35,7 @@ Pour les configurations incluant iOS ou Android :
 | **Worktrees** | Par espace de travail | Par tâche | Par fil ou sur place | Auto sur GitHub/GitLab ; opt-in sur dossiers locaux |
 | **Agents** | Claude Code, Codex, Antigravity, Cursor, OpenCode | Claude Code, Codex, OpenCode, Grok, Gemini CLI | Claude Code, Codex, Cursor, Copilot, Antigravity | Claude Code, Codex, Antigravity, [agents ACP](/fr/docs/ai-providers/) |
 | **Relais / confidentialité** | Meta / Conductor Cloud | Direct / autogéré | LAN/Tailscale direct ; T3 Connect passe par Cloudflare Tunnels (non E2EE) | Relais TLS hébergé (lisible par le serveur ; sans entraînement de modèles) |
-| **Tarifs** | Mac local gratuit ; ~50 $/mois Cloud et iOS | Gratuit (BYOK) | Gratuit (BYOK) | Gratuit (200 sessions, 30 prompts utilisateur/session) ou [Plus](/fr/price/) (8–10 $/mois) |
+| **Tarifs** | Mac local gratuit ; ~50 $/mois Cloud et iOS | Gratuit (BYOK) | Gratuit (BYOK) | Gratuit (2 espaces de travail, 200 sessions/espace, tours illimités) ou [Plus](/fr/price/) (8–10 $/mois) |
 
 ### Choisir entre T3 Code, Orca, Conductor et Lody
 
@@ -55,7 +55,7 @@ Si vous voulez écarter le cloud entièrement, le dépôt public Apache 2.0 ([Lo
 
 Sur les espaces hébergés, votre arborescence source, vos clés API et vos jetons OAuth restent sur votre machine. Les transcriptions synchronisées et les diffs ouverts sur mobile transitent sur TLS et sont stockés de façon lisible par le serveur chez Lody afin que l'app mobile puisse charger l'historique à tout moment. Nous n'entraînons aucun modèle sur vos données et vous pouvez supprimer vos espaces ou données de compte quand vous voulez ([Politique de confidentialité](/fr/privacy/)). Si votre entreprise interdit tout relais lisible par le serveur, choisissez T3 Code sur Tailscale ou Orca.
 
-Les espaces Free hébergés comprennent 2 espaces de travail, jusqu'à 200 sessions existantes par espace et 30 prompts utilisateur par session, accès mobile inclus. L'archivage nettoie le dossier worktree d'une session et la masque de la barre latérale tout en conservant l'historique. Il faut **supprimer** d'anciennes sessions pour libérer des emplacements sous le plafond des 200. Plus (8 $/siège/mois en annuel ou 10 $/mois) supprime ces deux limites.
+Les espaces Free hébergés comprennent 2 espaces de travail, jusqu'à 200 sessions existantes par espace, des tours illimités par session, jusqu'à 3 membres d'équipe et l'accès mobile. L'archivage nettoie le dossier worktree d'une session et la masque de la barre latérale tout en conservant l'historique. Il faut **supprimer** d'anciennes sessions pour libérer des emplacements sous le plafond des 200. Plus (8 $/siège/mois en annuel ou 10 $/mois) supprime les plafonds d'espaces de travail, de sessions et de membres.
 
 ## Débloquer des worktrees parallèles depuis iOS et Android
 
@@ -78,6 +78,8 @@ Sur iOS, les worktrees actifs restent épinglés dans Dynamic Island et les Live
 Lorsqu'un agent s'arrête pour demander l'approbation d'un outil, toucher l'alerte push ouvre la commande exacte et le diff pour confirmer ou refuser depuis votre téléphone. Si le téléphone perd le réseau dans un train, les exécutions locales poursuivent leur travail sur le démon hôte et les réponses en file partent dès le retour du signal. Si l'hôte passe hors ligne en cours de tour, l'exécution se met en pause jusqu'à la reconnexion du démon.
 
 Vous pouvez aussi toucher **+ New** sur mobile pour ouvrir un worktree sur n'importe quel hôte Mac, Windows ou Linux en ligne, déposer des commentaires en ligne dans la [visionneuse de diffs](/fr/docs/diff-viewer/) ou [passer un fil bloqué de Claude Code à Codex](/fr/blog/guides/switch-claude-code-codex-antigravity/) sur la même machine. Le passage de relais transmet un résumé de votre demande et des derniers tours tout en gardant les fichiers non commités sur disque — efficace pour finir un test qui échoue, même s'il ne transportera pas tout le contexte profond d'un gros refactoring multi-fichiers.
+
+Pour une comparaison plus approfondie des configurations de contrôle distant depuis un téléphone — incluant Claude Code `/rc`, le jumelage ChatGPT Desktop, SSH + `tmux` sur Tailscale, Happy et des configurations de permissions autonomes sûres — consultez [Contrôler Claude Code et Codex à distance depuis son téléphone](/fr/blog/guides/remote-control-claude-code-codex-from-phone/).
 
 <div className="guide-media-grid">
   <figure className="guide-media">
@@ -139,3 +141,9 @@ Basculer un projet existant prend quelques minutes :
 - Sur les serveurs Linux headless, lancez `loginctl enable-linger "$USER"` pour que `lody daemon` survive aux déconnexions SSH ([Machines et connexions](/fr/docs/machines/)).
 
 Les versions bureau, mobile et CLI se trouvent sur la [page de téléchargement](/fr/download/), et le code source sur [GitHub](https://github.com/LodyAI/Lody).
+
+## Guides associés
+
+- [Contrôler Claude Code et Codex depuis votre téléphone](/fr/blog/guides/remote-control-claude-code-codex-from-phone/) — Comparez les apps officielles, SSH + tmux, Happy et Lody pour diffs et validations mobiles.
+- [Comment orchestrer n’importe quel agent de code dans Lody](/fr/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/) — Coordonnez plusieurs agents ou sessions parallèles en worktrees Git depuis un seul chat.
+- [Passer de Claude Code à Codex ou Antigravity](/fr/blog/guides/switch-claude-code-codex-antigravity/) — Poursuivez dans la même conversation et le même worktree lorsque vous atteignez une limite.

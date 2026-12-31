@@ -15,7 +15,7 @@ Child directories such as `sessions/`, `mobile/`, `chat/`, and `archive/` own th
 
 ## Workspace code warm-up
 
-After the workspace is ready, Web and the main Electron window [warm UI code](workspace-code-warmup.ts) one import per idle turn. Lazy page modules come from the [router](../lib/workspace-route-code.ts); independently split controls, editors and previews belong in the [surface list](workspace-surface-code.ts) for the layouts that use them. Warming code does not navigate, run route data loaders or mount the features. User navigation does not wait for the queue.
+After the workspace is ready, Web and the main Electron window [warm UI code](workspace-code-warmup.ts) one import per idle turn. Lazy page modules come from the [router](../lib/workspace-route-code.ts). The [surface list](workspace-surface-code.ts) selects independently split controls for each layout. Web also preloads Monaco, Office and PDF viewers. Electron loads these bundled viewers from disk on first use to keep their code out of chat-only windows. Warming code does not navigate, run route data loaders or mount the features. User navigation does not wait for the queue.
 
 ## About notices
 
@@ -108,6 +108,9 @@ section, so the switch never moves a conversation between sections. Under
 closes the menu, writes a read receipt for every unread row in the current task
 scope across all organize modes (including local projects, woken snoozes, open
 child Tabs, and collapsed groups), and stays disabled while nothing is unread.
+Attached sub-conversations leave unread indicators and actions to their parent,
+even when folded. They still show pending approvals, running work and failures.
+Detaching restores independent unread status using the existing read receipt.
 
 On desktop, hovering a section header or focusing its **…** button reveals the
 section menu (`sidebar-section-menu.tsx`). Its **Mark all as read** uses the same
@@ -269,9 +272,14 @@ into the neighbor the planner takes, for the sidebar and the Storybook playgroun
   [`workspace inset browser suite`](../../tests/e2e/workspace-layout-insets.spec.ts)
   checks the real composer fixtures, local inset readers, natural keyboard-padding
   transition, focus and draft retention against a running Storybook build.
-- Sidebar toggle: `WebWorkspaceLayout` retains the full-width sidebar, animates
-  its transform and the adjacent content width together, and honors reduced motion.
-  `SidebarVisibilityGate` pauses sidebar-only sources while hidden. Compact
+- Sidebar toggle: `WebWorkspaceLayout` retains the full-width sidebar and slides
+  both the sidebar and main pane together on the GPU compositor (transform-only
+  push-slide, settling flex width once on completion; reduced motion applies
+  immediately). `sidebar-layout-transition.ts` coordinates the 220 ms slide so
+  `WorkingGrid` pauses WAAPI compositor layers and `EngineConversationScroller` /
+  `DesktopComposerFooterStrip` defer per-frame resize reactions until the slide
+  settles; `SidebarVisibilityGate` pauses sidebar-only sources while hidden, and
+  page roots isolate hidden-sidebar controls in leaf subscribers. Compact
   navigation uses [`CompactNavigationDialog`](compact-navigation-dialog.tsx) for
   focus containment, nested dismissal and return focus; its content scope is inert
   while open. See [desktop layout intent](../../../../specs/desktop-windows.md).

@@ -46,6 +46,8 @@ client's 15 s poll to the reconciler's 20 s high lane; this is not measured.
 1. **One source.** Summaries of PR status, CI, merge state and readiness come
    only from session metadata. Client GitHub fetches feed only the PR tab and
    the CI run list. They neither override summaries nor enter action gating.
+   Lists that name PRs no active Session tracks (the PR overview, conversation PR
+   chips) read those from GitHub.
 2. **One reader.** `resolveSessionPullRequestViews(meta)` in
    `packages/shared/src/session-pull-requests.ts` returns every associated PR
    in association order. Each view carries URL, repository, number, resolved

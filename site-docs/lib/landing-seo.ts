@@ -475,7 +475,8 @@ const FEATURES_BY_LOCALE: Record<LandingSeoLocale, readonly LandingFeatureItem[]
     },
     {
       name: 'Sessions partagées et passage de relais',
-      description: 'Passez le relais et poursuivez une session en direct sur n’importe quel appareil.',
+      description:
+        'Passez le relais et poursuivez une session en direct sur n’importe quel appareil.',
     },
     {
       name: 'PR, CI et fusion',
@@ -622,7 +623,7 @@ export function landingJsonLd(locale: LandingSeoLocale) {
     name: 'Lody',
     alternateName: ['Lody AI', 'LodyAI'],
     disambiguatingDescription:
-      'Open-source local-first workspace and control plane for AI coding agents including Claude Code, Codex, Antigravity, and ACP-compatible CLIs.',
+      'Lody (Lody AI) is an open-source, local-first software workspace and control plane for AI coding agents (Claude Code, Codex, Antigravity, and ACP-compatible CLIs), distinct from Polish "lody" (ice cream) and unrelated consumer brands.',
     url: home,
     logo: absoluteSiteUrl('/_docs-assets/logo-180.png'),
     sameAs: [
@@ -632,6 +633,7 @@ export function landingJsonLd(locale: LandingSeoLocale) {
       'https://www.npmjs.com/package/lody',
       'https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528',
       'https://play.google.com/store/apps/details?id=ai.lody.android',
+      'https://agentclientprotocol.com/clients',
     ],
   };
   const app = {

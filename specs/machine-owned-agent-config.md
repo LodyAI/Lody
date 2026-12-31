@@ -23,8 +23,10 @@ for display: ID, name, description, type, icon, kind of account (no details), pr
 session defaults, models and setup status.
 
 The machine writes that copy and never reads it back. If another writer changes or adds
-a row, the machine restores its own version. A session request names an Agent by ID;
-the command, environment and account always come from the machine's file.
+a row, the machine restores its own version under a per-workspace debounce and bounded
+recovery circuit breaker (preventing infinite overwrite loops if two hosts collide on the
+same machine ID). A session request names an Agent by ID; the command, environment and
+account always come from the machine's file.
 
 ## Who may change it
 

@@ -541,3 +541,105 @@ async fn daemon_stop_propagates_drain_timeout_ms_and_dispatch_preserves_p0_and_e
     session.on_disconnect();
     session.on_disconnect();
 }
+
+#[test]
+fn client_execute_trace_metadata_and_slow_rpc_diagnostics_capture_op_and_workspace() {
+    use crate::diagnostics::{
+        DiagnosticTracker, SLOW_RPC_WARN_MS, emit_rpc_error_diagnostic_with_op,
+        emit_slow_rpc_diagnostic,
+    };
+    use crate::router_helpers::{extract_client_command_trace_meta, extract_workspace_id};
+
+    // Nested desktopWorkspace payload carries workspaceId for RPC correlation.
+    let nested_params = json!({
+        "command": {
+            "domain": "extended",
+            "namespace": "desktopWorkspace",
+            "action": "roostReadPage",
+            "payload": {
+                "workspaceId": "ws-nested-1",
+                "sessionId": "sess-abc-123"
+            }
+        }
+    });
+    assert_eq!(
+        extract_workspace_id(&nested_params).as_deref(),
+        Some("ws-nested-1")
+    );
+
+    let roost_cmd = ClientCommand::Extended {
+        namespace: "desktopWorkspace".to_owned(),
+        action: "roostReadPage".to_owned(),
+        schema_version: 1,
+        payload: json!({
+            "workspaceId": "ws-nested-1",
+            "sessionId": "sess-abc-123"
+        }),
+    };
+    let (op, ws, sid) = extract_client_command_trace_meta(&roost_cmd);
+    assert_eq!(op, "desktopWorkspace.roostReadPage");
+    assert_eq!(ws.as_deref(), Some("ws-nested-1"));
+    assert_eq!(sid.as_deref(), Some("sess-abc-123"));
+
+    // Arbitrary free-text / whitespace is never emitted as a trace session_id.
+    let unsafe_cmd = ClientCommand::Extended {
+        namespace: "desktopWorkspace".to_owned(),
+        action: "commit".to_owned(),
+        schema_version: 1,
+        payload: json!({
+            "workspaceId": "ws-nested-1",
+            "sessionId": "contains spaces / secret text"
+        }),
+    };
+    let (_, _, unsafe_sid) = extract_client_command_trace_meta(&unsafe_cmd);
+    assert_eq!(unsafe_sid, None);
+
+    let e2ee_cmd = ClientCommand::E2ee {
+        workspace_id: WorkspaceId("ws-e2ee-2".to_owned()),
+        action: "desktop_open".to_owned(),
+        payload: json!({}),
+    };
+    let (e2ee_op, e2ee_ws, e2ee_sid) = extract_client_command_trace_meta(&e2ee_cmd);
+    assert_eq!(e2ee_op, "e2ee.desktop_open");
+    assert_eq!(e2ee_ws.as_deref(), Some("ws-e2ee-2"));
+    assert_eq!(e2ee_sid, None);
+
+    let tracker = DiagnosticTracker::new(1_000);
+    let clock = lody_ports::VirtualClock::new(2_500);
+    emit_slow_rpc_diagnostic(
+        &tracker,
+        2_500,
+        "conn-1",
+        ClientRole::UiClient,
+        "req-1",
+        METHOD_CLIENT_EXECUTE,
+        Some("desktopWorkspace.roostReadPage"),
+        Some("ws-nested-1"),
+        Some("sess-abc-123"),
+        SLOW_RPC_WARN_MS + 250,
+    );
+    emit_rpc_error_diagnostic_with_op(
+        &tracker,
+        &clock,
+        "conn-1",
+        Some(ClientRole::UiClient),
+        "req-2",
+        METHOD_CLIENT_EXECUTE,
+        Some("e2ee.desktop_open"),
+        Some("ws-e2ee-2"),
+        None,
+        2_000,
+        ErrorClass::Actionable,
+        -32004,
+        "e2ee_missing-binding",
+    );
+
+    let events = tracker.recent_events();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].event, "slow_rpc");
+    assert_eq!(events[0].workspace_id.as_deref(), Some("ws-nested-1"));
+    assert!(events[0].summary.contains("desktopWorkspace.roostReadPage"));
+    assert_eq!(events[1].event, "rpc_error");
+    assert_eq!(events[1].workspace_id.as_deref(), Some("ws-e2ee-2"));
+    assert!(events[1].summary.contains("e2ee.desktop_open"));
+}

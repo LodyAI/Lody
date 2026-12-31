@@ -7,7 +7,7 @@ imageAlt: "DeepSeek Harness를 실행 중인 워크스테이션이 스마트폰,
 tag: '가이드'
 ---
 
-*안내: 저희가 직접 Lody를 만들고 있습니다.*
+*마지막 확인: 2026년 12월. 안내: 저희가 직접 Lody를 만들고 있습니다.*
 
 컴퓨터 한 대에서 DeepSeek Harness(`@deepseek-ai/dsh`)를 로컬로만 쓸 계획이라면 [DeepSeek 다운로드 페이지](https://www.deepseek.com/en/download/)의 **공식 데스크톱 앱**을 설치하세요(macOS, Windows, Linux x64 AppImage 제공; 같은 페이지의 iOS·Android 링크는 Harness 원격 클라이언트가 아니라 일반 DeepSeek 채팅 앱입니다).
 
@@ -327,3 +327,9 @@ ACP 기준 Claude Code·Codex 대비 주요 차이점(전체 표는 [ACP 기능 
 - **클라이언트 및 로컬 전용 모드:** 데스크톱, CLI, iOS, Android 클라이언트는 Apache 2.0입니다. 사전 빌드된 데스크톱 설치 파일은 호스팅 워크스페이스를 사용하며, [LodyAI/Lody](https://github.com/LodyAI/Lody)에서 `local` 타깃을 빌드하면 클라우드 계정이나 세션 제한 없이 로컬로만 실행할 수 있습니다.
 - **호스팅 동기화 개인정보 보호:** 다중 호스트 페어링, 모바일 접속, 실시간 팀 공유는 호스팅 워크스페이스를 사용합니다. 이 가이드에서 사용한 **표준 호스팅 워크스페이스**에서는 동기화된 대화 기록과 diff가 TLS로 전송되어 Lody 서버에 서버 판독 가능한 상태로 보관됩니다([개인정보 처리방침](/ko/privacy/)). 암호화 워크스페이스는 별도 기능이며 Plus에서 자동으로 켜지지 않습니다([요금제](/ko/price/)). 동기화 백엔드는 아직 자체 호스팅할 수 없습니다.
 - **요금:** 모델 API 토큰은 제공업체에 직접 과금됩니다(BYOK). 호스팅 **Free** 플랜에는 워크스페이스 2개, 워크스페이스당 200개 세션, 무제한 턴, 모바일 접속, 최대 3명의 멤버가 포함됩니다. **Plus**는 연간 결제 시 시트당 월 $8(월간 결제 시 시트당 월 $10)이며 세션 및 멤버 수 제한이 해제됩니다. Plus에서 추가 팀원은 시트당 과금됩니다([요금제](/ko/price/)).
+
+## 관련 가이드
+
+- [휴대폰으로 Claude Code와 Codex 원격 제어하기](/ko/blog/guides/remote-control-claude-code-codex-from-phone/) — 공식 앱, SSH + tmux, Happy, Lody의 모바일 Diff 리뷰와 권한 승인 방식을 비교합니다.
+- [Claude Code, Codex, Antigravity 전환하기](/ko/blog/guides/switch-claude-code-codex-antigravity/) — 사용량 한도에 도달했을 때 같은 대화와 작업 트리에서 다른 에이전트로 바로 전환하세요.
+- [Lody에서 모든 코딩 에이전트 오케스트레이션하기](/ko/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/) — 하나의 채팅에서 여러 에이전트나 병렬 워크트리 작업 세션을 조율하는 방법을 알아보세요.

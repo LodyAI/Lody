@@ -1,3 +1,4 @@
+import { useQuery } from '@tanstack/react-query';
 import { useId, useMemo, useRef, useState, useEffect, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronRight, Trash2 } from 'lucide-react';
@@ -45,6 +46,12 @@ import { GitCommitIdentitySection } from './git-commit-identity-setting';
 import { SettingsSubpageRow } from './settings-subpage-row';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { useElectronAutoLaunch } from '@/hooks/use-electron-auto-launch';
+import { useLodyQueryClient } from '@/lib/query-client';
+import {
+  electronCliAutoStartQueryOptions,
+  electronIpcQueryKeys,
+  electronPreventSleepQueryOptions,
+} from '@/queries/settings';
 
 const styles = stylex.create({
   /** A row a deep link can land on, clear of the sticky header above it. */
@@ -161,41 +168,6 @@ function scrollAdvancedIntoView(toggleEl: HTMLElement, contentEl: HTMLElement) {
 }
 
 /**
- * Fetches a boolean "enabled" Electron setting from the main process on mount and
- * feeds it into local state. No-op outside Electron or before the preload bridge
- * exposes the getter. Shared by the prevent-sleep and run-local-agent toggles.
- */
-function useElectronEnabledSetting(
-  isElectron: boolean,
-  apiMethod: 'getPreventSleepEnabled' | 'getCliAutoStartEnabled',
-  setEnabled: (enabled: boolean) => void
-) {
-  useEffect(() => {
-    if (typeof window === 'undefined') {
-      return undefined;
-    }
-    const services = getIpcServices();
-    if (!isElectron || !services) {
-      return undefined;
-    }
-    const getter =
-      apiMethod === 'getPreventSleepEnabled'
-        ? services.app.getPreventSleepEnabled.bind(services.app)
-        : services.cli.getAutoStartEnabled.bind(services.cli);
-
-    let active = true;
-    void getter().then((result) => {
-      if (active && typeof result?.enabled === 'boolean') {
-        setEnabled(result.enabled);
-      }
-    });
-    return () => {
-      active = false;
-    };
-  }, [isElectron, apiMethod, setEnabled]);
-}
-
-/**
  * 通用设置页面组件
  * 包含通知、输入和桌面客户端设置，支持移动端响应式布局
  */
@@ -240,15 +212,18 @@ function DesktopGeneralSettings() {
   const [steerForceInterrupt, setSteerForceInterrupt] = useAtom(steerForceInterruptAtom);
   const [prLinkOpenDestination, setPrLinkOpenDestination] = useAtom(prLinkOpenDestinationAtom);
   const [prImagesEnabled, setPrImagesEnabled] = useAtom(prRemoteImagesEnabledAtom);
-  const [preventSleepEnabled, setPreventSleepEnabled] = useState(true);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const advancedToggleRef = useRef<HTMLButtonElement>(null);
   const advancedContentRef = useRef<HTMLDivElement>(null);
-  const [cliAutoStartEnabled, setCliAutoStartEnabled] = useState(true);
   const [cliAutoStartLoading, setCliAutoStartLoading] = useState(false);
   const clearCache = useClearCache();
   const isElectron = typeof window !== 'undefined' && window.__LODY_ELECTRON__ === true;
   const electronPlatform = isElectron ? window.__LODY_PLATFORM__?.os : 'unknown';
+  const queryClient = useLodyQueryClient();
+  const preventSleepQuery = useQuery(electronPreventSleepQueryOptions(isElectron), queryClient);
+  const cliAutoStartQuery = useQuery(electronCliAutoStartQueryOptions(isElectron), queryClient);
+  const preventSleepEnabled = preventSleepQuery.data ?? true;
+  const cliAutoStartEnabled = cliAutoStartQuery.data ?? true;
   const autoLaunch = useElectronAutoLaunch(isElectron);
   const isNative = !isElectron && isNativeAppShell();
   const showMobileInputSettings = isNative;
@@ -288,9 +263,6 @@ function DesktopGeneralSettings() {
     desktopHint,
     handleToggleNotifications,
   } = useNotificationSettings('settings');
-
-  useElectronEnabledSetting(isElectron, 'getPreventSleepEnabled', setPreventSleepEnabled);
-  useElectronEnabledSetting(isElectron, 'getCliAutoStartEnabled', setCliAutoStartEnabled);
 
   useEffect(() => {
     if (!advancedOpen || typeof window === 'undefined') {
@@ -354,25 +326,34 @@ function DesktopGeneralSettings() {
   ]);
 
   const handleToggleCliAutoStart = async (checked: boolean) => {
-    if (!isElectron || !getIpcServices()) {
+    const services = getIpcServices();
+    if (!isElectron || !services) {
       return;
     }
 
-    const previous = cliAutoStartEnabled;
-    setCliAutoStartEnabled(checked);
     setCliAutoStartLoading(true);
+    await queryClient.cancelQueries({ queryKey: electronIpcQueryKeys.cliAutoStart, exact: true });
+    queryClient.setQueryData<boolean>(electronIpcQueryKeys.cliAutoStart, checked);
     try {
-      const result = await getIpcServices()!.cli.setAutoStartEnabled(checked);
+      const result = await services.cli.setAutoStartEnabled(checked);
       if (result?.ok && typeof result.enabled === 'boolean') {
-        setCliAutoStartEnabled(result.enabled);
+        queryClient.setQueryData<boolean>(electronIpcQueryKeys.cliAutoStart, result.enabled);
       } else {
-        setCliAutoStartEnabled(previous);
+        queryClient.setQueryData<boolean>(electronIpcQueryKeys.cliAutoStart, !checked);
+        void queryClient.invalidateQueries({
+          queryKey: electronIpcQueryKeys.cliAutoStart,
+          exact: true,
+        });
         toast.error(
           t('settings.general.cliAutoStart.toggleFailed', 'Failed to update local agent setting')
         );
       }
     } catch {
-      setCliAutoStartEnabled(previous);
+      queryClient.setQueryData<boolean>(electronIpcQueryKeys.cliAutoStart, !checked);
+      void queryClient.invalidateQueries({
+        queryKey: electronIpcQueryKeys.cliAutoStart,
+        exact: true,
+      });
       toast.error(
         t('settings.general.cliAutoStart.toggleFailed', 'Failed to update local agent setting')
       );
@@ -657,11 +638,38 @@ function DesktopGeneralSettings() {
                         checked={preventSleepEnabled}
                         onCheckedChange={(checked) => {
                           void (async () => {
-                            setPreventSleepEnabled(checked);
-                            const result =
-                              await getIpcServices()?.app.setPreventSleepEnabled(checked);
-                            if (typeof result?.enabled === 'boolean') {
-                              setPreventSleepEnabled(result.enabled);
+                            const services = getIpcServices();
+                            if (!services) return;
+                            await queryClient.cancelQueries({
+                              queryKey: electronIpcQueryKeys.preventSleep,
+                              exact: true,
+                            });
+                            queryClient.setQueryData<boolean>(
+                              electronIpcQueryKeys.preventSleep,
+                              checked
+                            );
+                            try {
+                              const result = await services.app.setPreventSleepEnabled(checked);
+                              if (typeof result?.enabled === 'boolean') {
+                                queryClient.setQueryData<boolean>(
+                                  electronIpcQueryKeys.preventSleep,
+                                  result.enabled
+                                );
+                              } else {
+                                void queryClient.invalidateQueries({
+                                  queryKey: electronIpcQueryKeys.preventSleep,
+                                  exact: true,
+                                });
+                              }
+                            } catch {
+                              queryClient.setQueryData<boolean>(
+                                electronIpcQueryKeys.preventSleep,
+                                !checked
+                              );
+                              void queryClient.invalidateQueries({
+                                queryKey: electronIpcQueryKeys.preventSleep,
+                                exact: true,
+                              });
                             }
                           })();
                         }}

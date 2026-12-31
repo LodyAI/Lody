@@ -715,8 +715,8 @@ const SESSION_WRITE: E2eeRpcPolicy = E2eeRpcPolicy::new(E2eeRpcLane::Write, E2ee
 const SESSION_CONTROL: E2eeRpcPolicy =
     E2eeRpcPolicy::new(E2eeRpcLane::Write, E2eeRpcScope::Session).with_remote_control();
 
-/// Complete `E2EE_RPC_POLICIES` table matching `packages/shared/src/e2ee-rpc.ts` (80 methods).
-pub const E2EE_RPC_POLICIES: [(&str, E2eeRpcPolicy); 80] = [
+/// Complete `E2EE_RPC_POLICIES` table matching `packages/shared/src/e2ee-rpc.ts` (82 methods).
+pub const E2EE_RPC_POLICIES: [(&str, E2eeRpcPolicy); 82] = [
     ("plugin/control", MACHINE_WRITE),
     ("plugin/catalog", MACHINE_WRITE),
     ("plugin/session-create", MACHINE_WRITE),
@@ -725,6 +725,8 @@ pub const E2EE_RPC_POLICIES: [(&str, E2eeRpcPolicy); 80] = [
     ("plugin/attachment-search", MACHINE_WRITE),
     ("plugin/attachment-resolve", MACHINE_WRITE),
     ("session/live-status", SESSION_READ),
+    ("session/list-interactions", SESSION_READ),
+    ("session/respond-interaction", SESSION_CONTROL),
     ("code-collab/open-diff-manifest", SESSION_READ),
     ("code-collab/read-blob", SESSION_READ),
     ("code-collab/v3-diff", SESSION_READ),
@@ -1165,7 +1167,15 @@ mod tests {
     #[test]
     fn e2ee_rpc_policies_cover_all_scopes_lanes_and_reject_all_local_only_methods() {
         assert_eq!(E2EE_LOCAL_ONLY_METHODS.len(), 11);
-        assert_eq!(E2EE_RPC_POLICIES.len(), 80);
+        assert_eq!(E2EE_RPC_POLICIES.len(), 82);
+        assert_eq!(
+            e2ee_rpc_policy("session/list-interactions"),
+            Some(SESSION_READ)
+        );
+        assert_eq!(
+            e2ee_rpc_policy("session/respond-interaction"),
+            Some(SESSION_CONTROL)
+        );
         assert_eq!(
             e2ee_rpc_policy("machine/memory-repo"),
             Some(MACHINE_WRITE.with_remote_control().with_owner_only())

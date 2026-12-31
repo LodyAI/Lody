@@ -75,6 +75,7 @@ const DEFAULT_OFFERED_MESSAGE_WAIT: Duration = Duration::from_secs(60);
 mod accessors;
 mod cancel;
 mod github_cred;
+mod interactions;
 mod pending_evidence;
 mod room_sync;
 mod roost_steer;
@@ -156,6 +157,8 @@ pub(crate) struct LoroSessionRunner {
     cleaned_deleted_session_rows: Arc<Mutex<BTreeSet<(String, String)>>>,
     meta_lifecycle: Arc<WorkspaceMetaLifecycleState>,
     local_project_delete: Arc<LocalProjectDeleteCoordinator>,
+    pub(crate) agent_republish_workers:
+        Arc<Mutex<BTreeMap<String, Arc<room_sync::AgentRepublishWorkerSignal>>>>,
     archived_sessions: Arc<RwLock<Option<ArchiveTombstoneMap>>>,
     provider_quota_updates: crate::rate_limits::ProviderQuotaRevisions,
     warm_agent_seq: Arc<AtomicU64>,
@@ -258,6 +261,7 @@ impl LoroSessionRunner {
             cleaned_deleted_session_rows: Arc::new(Mutex::new(BTreeSet::new())),
             meta_lifecycle: Arc::new(WorkspaceMetaLifecycleState::default()),
             local_project_delete: Arc::new(LocalProjectDeleteCoordinator::default()),
+            agent_republish_workers: Arc::new(Mutex::new(BTreeMap::new())),
             archived_sessions: Arc::new(RwLock::new(None)),
             provider_quota_updates: Arc::new(Mutex::new(BTreeMap::new())),
             local_e2ee_control: Arc::new(RwLock::new(None)),

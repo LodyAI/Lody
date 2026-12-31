@@ -126,6 +126,48 @@ test(
   }
 );
 test(
+  'an Intel Mac is refused before any download but can uninstall, while a Rosetta shell installs arm64',
+  { skip: process.platform === 'win32' },
+  () => {
+    const f = fixture();
+    try {
+      fs.writeFileSync(
+        path.join(f.bin, 'uname'),
+        '#!/bin/sh\ncase "$1" in -s) echo Darwin;; -m) echo x86_64;; esac\n'
+      );
+      const translated = (value) =>
+        fs.writeFileSync(path.join(f.bin, 'sysctl'), `#!/bin/sh\necho ${value}\n`, {
+          mode: 0o700,
+        });
+      const requests = path.join(f.root, 'requests');
+      translated(0);
+      const intel = f.run(['--no-start']);
+      assert.equal(intel.status, 1);
+      assert.match(intel.stderr, /no longer supports Intel Macs/);
+      assert.equal(fs.existsSync(requests), false);
+      assert.equal(fs.existsSync(path.join(f.root, 'invocation')), false);
+
+      f.lines[5] = 'darwin-x64';
+      f.save();
+      const uninstall = f.run(['--uninstall']);
+      assert.equal(uninstall.status, 0, uninstall.stderr);
+      assert.match(fs.readFileSync(requests, 'utf8'), /darwin-x64/);
+      fs.rmSync(requests);
+
+      translated(1);
+      f.lines[5] = 'darwin-arm64';
+      f.save();
+      const rosetta = f.run(['--no-start']);
+      assert.equal(rosetta.status, 0, rosetta.stderr);
+      const requested = fs.readFileSync(requests, 'utf8');
+      assert.match(requested, /darwin-arm64/);
+      assert.equal(requested.includes('darwin-x64'), false);
+    } finally {
+      fs.rmSync(f.root, { recursive: true, force: true });
+    }
+  }
+);
+test(
   'an encrypted pairing command installs without sign-in and reaches only the installed pairing step',
   { skip: process.platform === 'win32' },
   () => {

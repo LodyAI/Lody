@@ -359,7 +359,13 @@ describe('BotTriggerService & pluggable connectors', () => {
     await h.service.runPass();
 
     const contextMeta = h.findTriggerContextSession('trg_auto')!;
-    const wakeTurnId = (await h.getQueue(contextMeta.id))[0]!.userTurnId;
+    const wake = (await h.getQueue(contextMeta.id))[0]!;
+    const wakeTurnId = wake.userTurnId;
+    expect(parseBotTriggerWakePrompt(wake.acpSessionConfig.prompt)).toMatchObject({
+      policyMode: 'auto_delegate',
+      allowedRoleIds: ['role-triage'],
+      maxChildrenPerRun: 2,
+    });
 
     await expect(
       h.service.assertDelegationAllowed({
@@ -820,7 +826,24 @@ describe('BotTriggerService & pluggable connectors', () => {
     expect(runNowRes.ok).toBe(true);
     expect(runNowRes.matchedCount).toBe(1);
     expect(scheduleContexts()).toHaveLength(2);
-    expect(scheduleContexts().find((m) => m.id !== firstRunCtx.id)?.isArchived).toBe(false);
+    const secondRunCtx = scheduleContexts().find((m) => m.id !== firstRunCtx.id)!;
+    expect(secondRunCtx.isArchived).toBe(false);
+
+    // A missing assistant entry is a failed read, not an intentional silent result.
+    await h.service.handleTurnOutcome({
+      sessionId: secondRunCtx.id,
+      turnId: (await h.getQueue(secondRunCtx.id))[0]!.userTurnId!,
+      outcomeKind: 'succeeded',
+    });
+    expect(
+      Object.values(readBotWorkItemsFromBotFlock(await h.getBotStateFlock())).find(
+        (wi) => wi.contextSessionId === secondRunCtx.id
+      )
+    ).toMatchObject({ stage: 'blocked' });
+    expect((await h.getHistory(newSessionId)).at(-1)?.items?.[0]).toMatchObject({
+      name: 'bot_trigger_receipt',
+      meta: { outcome: 'failed' },
+    });
 
     h.setNow(Date.parse('2026-12-13T12:00:00.000Z'));
     await h.service.runPass();

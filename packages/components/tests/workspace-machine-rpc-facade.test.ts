@@ -313,6 +313,117 @@ describe('createWorkspaceMachineRpcFacade', () => {
     }
   );
 
+  it('binds a remote answer to the exact bytes delivered to its owner without disclosing the answer to the proof issuer', async () => {
+    const operations: unknown[] = [];
+    const uninstall = installCloudHttpPort({
+      authBaseUrl: 'https://auth.test',
+      serverBaseUrl: null,
+      mintAutomationControlProof: async (intent) => {
+        operations.push(intent.operation);
+        return {
+          runtimeNonce: intent.runtimeNonce,
+          requestId: intent.requestId,
+          requestToken: 'proof',
+        };
+      },
+    });
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      getSessionToken: () => 'token',
+      getMachineProtocolCapabilities: async () => ({
+        pendingInteractions: 1,
+        remoteAutomationControl: 1,
+        rpcSecretV2: 1,
+      }),
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineRpcClient: async () =>
+        ({
+          requestAutomationControlHandshake: async () => ({
+            success: true,
+            runtimeNonce: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+          }),
+          requestSessionAutomationControl: async ({
+            operation,
+          }: {
+            operation: { commandJson: string };
+          }) => {
+            expect(operations).toEqual([
+              {
+                type: 'interactions',
+                digest: createHash('sha256').update(operation.commandJson).digest('hex'),
+              },
+            ]);
+            const { reply } = JSON.parse(operation.commandJson);
+            expect(reply.outcome._meta.answer).toBe('private response');
+            return {
+              sessionId,
+              success: true,
+              result: {
+                type: 'interactions',
+                result: {
+                  type: 'session/respond-interaction_response',
+                  sessionId,
+                  responseId: reply.responseId,
+                  disposition: 'accepted',
+                },
+              },
+            };
+          },
+        }) as never,
+    });
+    try {
+      expect(
+        await facade.requestSessionInteractions(remoteMachineId, sessionId, 'user', {
+          action: 'respond',
+          reply: {
+            interactionId: crypto.randomUUID(),
+            turnId: 'turn',
+            requestId: 'request',
+            responseId: crypto.randomUUID(),
+            outcome: {
+              outcome: 'selected',
+              optionId: 'confirm',
+              _meta: { answer: 'private response' },
+            },
+          },
+        })
+      ).toMatchObject({ disposition: 'accepted' });
+    } finally {
+      uninstall();
+    }
+  });
+
+  it('rejects a mismatched encrypted interaction snapshot without reading a plaintext channel', async () => {
+    const plaintext = vi.fn();
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      protectedContent: true,
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      getMachineRpcClient: plaintext,
+      requestEncryptedFeature: async (request) => {
+        expect(request).toMatchObject({
+          method: 'session/list-interactions',
+          params: { sessionId },
+        });
+        return {
+          ok: true,
+          result: { type: 'session/list-interactions_response', sessionId: 'other', pending: [] },
+        };
+      },
+    });
+    await expect(
+      facade.requestSessionInteractions(remoteMachineId, sessionId, 'user', { action: 'list' })
+    ).rejects.toThrow('target mismatch');
+    expect(plaintext).not.toHaveBeenCalled();
+  });
+
   it('retrieves every remote wait page using a separately authorized cursor', async () => {
     const claims: unknown[] = [];
     const uninstall = installCloudHttpPort({

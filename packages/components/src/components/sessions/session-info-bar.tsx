@@ -582,52 +582,70 @@ export function SessionInfoBar({
   const dockStrokeRectRef = useRef<SVGRectElement>(null);
   const dockDividerLineRef = useRef<SVGLineElement>(null);
 
-  const syncDockMaskGeometry = useCallback(() => {
-    const dock = dockRef.current;
-    const maskRect = dockMaskRectRef.current;
-    const strokeSvg = dockStrokeSvgRef.current;
-    const strokeRect = dockStrokeRectRef.current;
-    const divider = dockDividerLineRef.current;
-    const content = dockContentRef.current;
-    if (!dock || !maskRect || !strokeSvg || !strokeRect || !divider || !content) return;
-    const rect = dock.getBoundingClientRect();
-    const w = rect.width;
-    const h = rect.height;
-    if (w <= 0 || h <= 0) return;
-    const r = Math.min(DOCK_RADIUS_PX, w / 2, h / 2);
-    const rStroke = Math.max(0, r - 0.25);
-    const qh = queueSlotRef.current?.getBoundingClientRect().height ?? 0;
+  const lastMaskUrlRef = useRef<string | null>(null);
+  const syncDockMaskGeometry = useCallback(
+    (observedSize?: { width: number; height: number }) => {
+      const dock = dockRef.current;
+      const maskRect = dockMaskRectRef.current;
+      const strokeSvg = dockStrokeSvgRef.current;
+      const strokeRect = dockStrokeRectRef.current;
+      const divider = dockDividerLineRef.current;
+      const content = dockContentRef.current;
+      if (!dock || !maskRect || !strokeSvg || !strokeRect || !divider || !content) return;
+      let w = observedSize?.width ?? 0;
+      let h = observedSize?.height ?? 0;
+      if (w <= 0 || h <= 0) {
+        const rect = dock.getBoundingClientRect();
+        w = rect.width;
+        h = rect.height;
+      }
+      if (w <= 0 || h <= 0) return;
+      const r = Math.min(DOCK_RADIUS_PX, w / 2, h / 2);
+      const rStroke = Math.max(0, r - 0.25);
+      const qh = queueSlotRef.current ? queueSlotRef.current.offsetHeight : 0;
 
-    maskRect.setAttribute('width', `${w}`);
-    maskRect.setAttribute('height', `${h}`);
-    maskRect.setAttribute('rx', `${r}`);
-    maskRect.setAttribute('ry', `${r}`);
+      maskRect.setAttribute('width', `${w}`);
+      maskRect.setAttribute('height', `${h}`);
+      maskRect.setAttribute('rx', `${r}`);
+      maskRect.setAttribute('ry', `${r}`);
 
-    strokeSvg.setAttribute('viewBox', `0 0 ${w} ${h}`);
-    strokeRect.setAttribute('x', '0.25');
-    strokeRect.setAttribute('y', '0.25');
-    strokeRect.setAttribute('width', `${Math.max(0, w - 0.5)}`);
-    strokeRect.setAttribute('height', `${Math.max(0, h - 0.5)}`);
-    strokeRect.setAttribute('rx', `${rStroke}`);
-    strokeRect.setAttribute('ry', `${rStroke}`);
+      strokeSvg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+      strokeRect.setAttribute('x', '0.25');
+      strokeRect.setAttribute('y', '0.25');
+      strokeRect.setAttribute('width', `${Math.max(0, w - 0.5)}`);
+      strokeRect.setAttribute('height', `${Math.max(0, h - 0.5)}`);
+      strokeRect.setAttribute('rx', `${rStroke}`);
+      strokeRect.setAttribute('ry', `${rStroke}`);
 
-    divider.setAttribute('x1', '0');
-    divider.setAttribute('x2', `${w}`);
-    divider.setAttribute('y1', `${qh}`);
-    divider.setAttribute('y2', `${qh}`);
+      divider.setAttribute('x1', '0');
+      divider.setAttribute('x2', `${w}`);
+      divider.setAttribute('y1', `${qh}`);
+      divider.setAttribute('y2', `${qh}`);
 
-    const maskUrl = `url(#${dockMaskId})`;
-    content.style.mask = maskUrl;
-    content.style.webkitMask = maskUrl;
-    content.style.borderRadius = '0';
-  }, [dockMaskId]);
+      const maskUrl = `url(#${dockMaskId})`;
+      if (lastMaskUrlRef.current !== maskUrl) {
+        lastMaskUrlRef.current = maskUrl;
+        content.style.mask = maskUrl;
+        content.style.webkitMask = maskUrl;
+        content.style.borderRadius = '0';
+      }
+    },
+    [dockMaskId]
+  );
 
   useLayoutEffect(() => {
     if (!hasInfoBar) return undefined;
     syncDockMaskGeometry();
     const dock = dockRef.current;
     if (!dock || typeof ResizeObserver === 'undefined') return undefined;
-    const observer = new ResizeObserver(syncDockMaskGeometry);
+    const observer = new ResizeObserver((entries) => {
+      const box = entries[0]?.borderBoxSize?.[0];
+      if (box && box.inlineSize > 0 && box.blockSize > 0) {
+        syncDockMaskGeometry({ width: box.inlineSize, height: box.blockSize });
+      } else {
+        syncDockMaskGeometry();
+      }
+    });
     observer.observe(dock);
     return () => observer.disconnect();
   }, [hasInfoBar, hasQueue, queuePhase, syncDockMaskGeometry]);

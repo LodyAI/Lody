@@ -632,35 +632,38 @@ describe('CombinedMentionTextarea mention enablement and activation', () => {
     expect(commands.execute('mention.toggleSessionProjectScope')).toBe(false);
   });
 
-  it.each(['$', '￥', '¥'])('opens skills from %s and commits the dollar form', async (trigger) => {
-    for (const token of ['review', 'research']) {
-      skillItems.push({
-        token,
-        dir: '.agents/skills',
-        scope: 'project',
-        skill: {
-          id: token,
-          name: token,
-          relativePath: `.agents/skills/${token}/SKILL.md`,
-          isSymlink: false,
-        },
+  it.each(['$', '￥', '¥'])(
+    'preloads on mount, opens skills from %s and commits the dollar form',
+    async (trigger) => {
+      for (const token of ['review', 'research']) {
+        skillItems.push({
+          token,
+          dir: '.agents/skills',
+          scope: 'project',
+          skill: {
+            id: token,
+            name: token,
+            relativePath: `.agents/skills/${token}/SKILL.md`,
+            isSymlink: false,
+          },
+        });
+      }
+      await render({ value: '', skillAgent: { machineId: 'machine-1' } });
+      expect(skillScanEnabled).toContain(true);
+      await typeInto(`Use ${trigger}`);
+      expect(document.body.textContent).toContain('review');
+      expect(document.body.textContent).toContain('research');
+      await typeInto(`Use ${trigger}rev`);
+      expect(document.body.textContent).toContain('review');
+      expect(document.body.textContent).not.toContain('research');
+      await act(async () => {
+        textarea()!.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+        );
       });
+      expect(textarea()!.value.trimEnd()).toBe('Use $review');
     }
-    await render({ value: '', skillAgent: { machineId: 'machine-1' } });
-    expect(skillScanEnabled).not.toContain(true);
-    await typeInto(`Use ${trigger}`);
-    expect(document.body.textContent).toContain('review');
-    expect(document.body.textContent).toContain('research');
-    await typeInto(`Use ${trigger}rev`);
-    expect(document.body.textContent).toContain('review');
-    expect(document.body.textContent).not.toContain('research');
-    await act(async () => {
-      textarea()!.dispatchEvent(
-        new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
-      );
-    });
-    expect(textarea()!.value.trimEnd()).toBe('Use $review');
-  });
+  );
 
   it.each(['$', '￥', '¥'])('keeps %s plain when skills are unavailable', async (trigger) => {
     await render({ value: '', availableCommands: [{ name: 'review', description: 'Review' }] });

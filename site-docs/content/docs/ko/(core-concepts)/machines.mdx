@@ -74,7 +74,9 @@ loginctl enable-linger "$USER"
 </Tab>
 </Tabs>
 
-설치 프로그램은 체크섬을 검증하고 `~/.local/bin`에 `lody`를 설치한 뒤 머신을 페어링하고 데몬(`lody daemon start`)을 시작하며 로그인 시 자동 실행을 등록합니다. `npm`/`npx` 설치 및 데몬 플래그는 [CLI 레퍼런스](/ko/docs/cli)를 참고하세요.
+설치 프로그램은 체크섬을 검증하고 `~/.local/bin`에 `lody`를 설치한 뒤 머신을 페어링하고 데몬(`lody daemon start`)을 시작하며 로그인 시 자동 실행을 등록합니다. `npm`/`npx` 설치 및 데몬 플래그는 [CLI 레퍼런스](/ko/docs/cli/)를 참고하세요.
+
+헤드리스 Linux 머신에서 Claude Code나 Codex를 실행하고 iOS 또는 Android에서 제어하고 싶으신가요? `/rc`, Tailscale + `tmux`, Happy와의 비교는 [스마트폰(iOS 및 Android)에서 Claude Code와 Codex 원격 제어하기](/ko/blog/guides/remote-control-claude-code-codex-from-phone/)를 참고하세요.
 
 </Step>
 </Steps>
@@ -95,7 +97,7 @@ loginctl enable-linger "$USER"
 **Settings → Machines**에서 워크스페이스에 연결된 모든 머신을 확인하고 제어할 수 있습니다.
 
 - **검색 및 필터링:** 머신 이름, 소유자 또는 운영체제(`Search name, owner, or OS…`)로 필터링해 규모가 큰 팀에서도 원하는 서버를 빠르게 찾습니다.
-- **일괄 업데이트:** **Update all my machines**를 클릭해 각 머신의 설정된 채널 기준 최신 릴리스를 한 번에 배포합니다. 관리형 데몬은 시작 상태를 검증하며 새 버전이 정상 기동되지 않으면 자동으로 롤백합니다.
+- **일괄 업데이트:** **Update all my machines**를 클릭해 각 머신의 설정된 채널 기준 최신 릴리스를 한 번에 배포합니다. 관리형 데몬은 시작 상태를 검증하며 새 버전이 정상 기동되지 않으면 자동으로 롤백합니다. Intel Mac은 현재 버전에 머무릅니다. 새 릴리스에는 Apple Silicon이 필요합니다.
 - **실시간 리소스 사용량:** 머신 화면에서 CPU, 메모리 및 상주 에이전트 세션을 확인할 수 있습니다. 자세한 내용은 [기기 리소스 모니터링](/ko/docs/device-resource-monitoring)을 참고하세요.
 
 ### 머신별 제어 작업

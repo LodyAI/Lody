@@ -6,7 +6,11 @@ export type BlogLocale = SiteLocale;
 
 type BlogFrontmatter = {
   title: string;
+  seoTitle?: string;
   date?: string | Date;
+  updatedAt?: string | Date;
+  dateModified?: string | Date;
+  updated?: string | Date;
   author?: string;
   authorLink?: string;
   description?: string;
@@ -23,13 +27,17 @@ export type BlogSourceEntry = BlogFrontmatter & {
   };
 };
 
-export type BlogEntry = Omit<BlogFrontmatter, 'date' | 'image'> & {
+export type BlogEntry = Omit<
+  BlogFrontmatter,
+  'date' | 'updatedAt' | 'dateModified' | 'updated' | 'image'
+> & {
   /** Estimated read time in minutes, computed from the MDX body at build time. */
   readingMinutes?: number;
   locale: BlogLocale;
   slug: string;
   translations?: BlogLocale[];
   date?: string;
+  updatedAt?: string;
   image?: string;
   url: string;
   docPath: string;
@@ -77,9 +85,11 @@ export function normalizeBlogEntries(locale: BlogLocale, entries: BlogSourceEntr
     .map((entry): BlogEntry => {
       const slug = mdxSlug(entry.info.path);
       const date = asDateString(entry.date);
+      const updatedAt = asDateString(entry.updatedAt ?? entry.dateModified ?? entry.updated);
 
       return {
         title: entry.title,
+        seoTitle: entry.seoTitle,
         author: entry.author,
         authorLink: entry.authorLink === SITE_URL ? absolutePageUrl('/') : entry.authorLink,
         description: entry.description,
@@ -89,6 +99,7 @@ export function normalizeBlogEntries(locale: BlogLocale, entries: BlogSourceEntr
         locale,
         slug,
         date,
+        updatedAt,
         image: normalizeImagePath(entry.image),
         imageAlt: entry.imageAlt,
         readingMinutes: blogReadingMinutes[locale]?.[slug],

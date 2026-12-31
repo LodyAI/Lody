@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { BundledLanguage, ThemedToken } from 'shiki';
 import { useAtomValue } from 'jotai';
 import { extendedCodeLanguagesEnabledAtom } from '@/atoms';
@@ -114,19 +114,27 @@ const highlightOnMainThread = async (
   return tokenizeMarkdownCode(highlighter, code, language).tokens;
 };
 
+const STREAMING_HIGHLIGHT_THROTTLE_MS = 120;
+
 // Tokenizing a large block took 60–80ms of main thread, so it runs in the
 // shared worker; without one (tests, a crashed worker) the same highlighter
 // runs here.
 const requestTokens = async (
   code: string,
   language: BundledLanguage,
-  extendedLanguagesEnabled: boolean
+  extendedLanguagesEnabled: boolean,
+  blockKey?: string
 ): Promise<MarkdownCodeToken[][]> => {
   const worker = getMarkdownHighlightWorker();
   if (worker) {
     try {
-      return (await worker.highlight(code, language, extendedLanguagesEnabled)).tokens;
-    } catch {
+      return (await worker.highlight(code, language, extendedLanguagesEnabled, blockKey)).tokens;
+    } catch (error) {
+      // A coalesced streaming prefix was intentionally superseded by a newer one;
+      // never fall back to main-thread tokenization for obsolete prefixes.
+      if (worker.usable && error instanceof Error && error.message.includes('Superseded')) {
+        throw error;
+      }
       return highlightOnMainThread(code, language, extendedLanguagesEnabled);
     }
   }
@@ -159,22 +167,47 @@ export function useMarkdownCodeTokens(
   const language = resolveMarkdownCodeLanguage(languageId, extendedLanguagesEnabled);
   const key = language ? `${language}\0${code}` : null;
   const cacheable = !isIncomplete && code.length <= HIGHLIGHT_CACHE_MAX_CODE_CHARS;
+  const blockKey = useId();
+  const lastRequestedAtRef = useRef(0);
   const [resolved, setResolved] = useState<ResolvedTokens | null>(null);
 
   useEffect(() => {
     if (!key || !language || highlightCache.has(key)) return undefined;
     let cancelled = false;
-    void requestTokens(code, language, extendedLanguagesEnabled).then(
-      (tokens) => {
-        if (cacheable) writeHighlightCache(key, code.length, tokens);
-        if (!cancelled) setResolved({ key, code, tokens });
-      },
-      () => {}
-    );
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const dispatch = () => {
+      if (cancelled) return;
+      lastRequestedAtRef.current = Date.now();
+      void requestTokens(code, language, extendedLanguagesEnabled, blockKey).then(
+        (tokens) => {
+          if (cacheable) writeHighlightCache(key, code.length, tokens);
+          if (!cancelled) setResolved({ key, code, tokens });
+        },
+        () => {}
+      );
+    };
+
+    if (!isIncomplete) {
+      dispatch();
+    } else {
+      // Trailing-throttle streaming prefixes so long fences do not queue O(N^2)
+      // tokenization work in the shared highlight worker on every token.
+      const elapsed = Date.now() - lastRequestedAtRef.current;
+      const delay =
+        elapsed >= STREAMING_HIGHLIGHT_THROTTLE_MS ? 0 : STREAMING_HIGHLIGHT_THROTTLE_MS - elapsed;
+      if (delay === 0) {
+        dispatch();
+      } else {
+        timer = setTimeout(dispatch, delay);
+      }
+    }
+
     return () => {
       cancelled = true;
+      if (timer !== null) clearTimeout(timer);
     };
-  }, [cacheable, code, key, language, extendedLanguagesEnabled]);
+  }, [blockKey, cacheable, code, isIncomplete, key, language, extendedLanguagesEnabled]);
 
   return useMemo(() => {
     if (!key) return createPlainTokens(code);

@@ -246,6 +246,22 @@ export const parts = stylex.create({
   },
   noticeBody: { minWidth: 0, flex: 1 },
   noticeTitle: { display: 'block', fontWeight: 560, color: hx.ink, marginBottom: '1px' },
+  noticeDetail: {
+    display: 'block',
+    marginTop: '4px',
+    fontFamily: 'var(--font-mono, ui-monospace, "SF Mono", Menlo, monospace)',
+    fontSize: text.captionSize,
+    lineHeight: 1.4,
+    color: hx.muted,
+    overflowWrap: 'anywhere',
+    wordBreak: 'break-word',
+  },
+  noticeSticky: {
+    position: 'sticky',
+    top: '0px',
+    zIndex: 3,
+    boxShadow: `${hx.float}, inset 0 0 0 1px color-mix(in oklab, ${hx.err} 28%, ${hx.lineSoft})`,
+  },
   noticeAction: { flexShrink: 0, display: 'inline-flex', alignItems: 'center', gap: '6px' },
 
   /** Calm architectural loading placeholders preserving exact row geometry. */

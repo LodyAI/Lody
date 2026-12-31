@@ -53,6 +53,7 @@ import {
 import { isWorkspaceMcpServerMeta, type WorkspaceMcpServerMeta } from './workspace-mcp';
 import { LocalFileResolutionSchema } from './local-file-preview';
 import { MachinePiExtensionsResponseSchema } from './pi-extensions';
+import { InteractionReplySchema, InteractionResultSchema } from './pending-interaction';
 import { z } from 'zod';
 import {
   LocalProjectBranchListResultSchema,
@@ -1091,6 +1092,14 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
       .strict(),
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('session/list-interactions'),
+    params: z.object({ sessionId: z.string().min(1) }).strict(),
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('session/respond-interaction'),
+    params: z.object({ sessionId: z.string().min(1), reply: InteractionReplySchema }).strict(),
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('session/live-status'),
     params: z
       .object({
@@ -1643,6 +1652,7 @@ export const LocalMachineRpcResultSchema = z.union([
   MachinePingResponseSchema,
   MachineAcpBinaryStatusResponseSchema,
   SessionLiveStatusResponseSchema,
+  InteractionResultSchema,
   FileDownloadResponseSchema,
   ProjectProbeLocalMemberResultSchema,
   LocalProjectListBranchesRpcResponseSchema,

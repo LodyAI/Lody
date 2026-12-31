@@ -26,9 +26,12 @@ would race with successor work; using an original input would select stale outpu
 for an automatic summary. Neither is used.
 
 `resolveNotificationPresentation` uses Session metadata to select the last nonempty
-top-level assistant text for ordinary sessions and only explicit `bot_message.body`
-text for Bots. It excludes thoughts, tools and child-agent output, collapses
-whitespace and control characters, and truncates with an ellipsis. The
+top-level assistant text for ordinary sessions. For Bots, both this selector and
+the [Rust dispatcher](../../../../apps/cli-rs/crates/runtime/src/notifications.rs)
+take only the body of an [explicit Bot message](2026-12-29-bot-visible-replies.md)
+with a nonblank ID. Unknown non-null Bot markers also keep ordinary text private.
+Both paths exclude thoughts, tools and child output, collapse whitespace and control
+characters, and truncate with an ellipsis. The
 optional `presentation.replyPreview` allows 400 UTF-16 units for 200 Unicode code
 points. Shared formatting appends it on a new line after existing context, or uses
 it alone when context is absent. Permission/question/attention notifications ignore

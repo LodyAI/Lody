@@ -22,6 +22,7 @@ import {
   text,
 } from '@lody/ui/tokens/scales.stylex';
 import * as stylex from '@stylexjs/stylex';
+import { QueryClientContext } from '@tanstack/react-query';
 import { useAtomValue } from 'jotai';
 import {
   BookOpen,
@@ -46,9 +47,19 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+} from 'react';
 import { useTranslation } from 'react-i18next';
 import { localMachineIdAtom } from '@/atoms/local-probe';
+import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
+import { currentWorkspaceIdAtom } from '@/atoms/workspace-context';
 import { SkillMarkdownFallback } from '@/components/settings/skill-markdown';
 import { useMemoryRepoActions } from '@/hooks/use-memory-catalog';
 import { useAppCapability } from '@/lib/app-platform';
@@ -56,6 +67,7 @@ import { isElectronRenderer } from '@/lib/electron';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import { useWindowClipboard } from '@/lib/popup-window-context';
+import { MACHINE_RPC_DEFAULT_GC_TIME_MS, machineRpcKeys } from '@/lib/query-client';
 import {
   normalizeSessionFileActionPlatform,
   resolveOpenFolderInFileManagerLabel,
@@ -756,6 +768,12 @@ const dynamic = stylex.create({
   }),
 });
 
+type CachedMemoryFile = {
+  readonly path: string;
+  readonly content: string;
+  readonly revision: number;
+};
+
 /** Markdown repository browser and editor for a single Lody Memory repository. */
 export function MemoryRepoBrowser({
   repo,
@@ -769,6 +787,10 @@ export function MemoryRepoBrowser({
 }: MemoryRepoBrowserProps) {
   const { t, i18n } = useTranslation();
   const actions = useMemoryRepoActions();
+  const queryClient = useContext(QueryClientContext);
+  const currentWorkspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const runtimeWorkspaceId = useAtomValue(activeWorkspaceRuntimeAtom)?.workspaceId ?? null;
+  const workspaceId = currentWorkspaceId ?? runtimeWorkspaceId ?? 'local';
   const cloudMemory = useAppCapability('cloudMemory');
   const localMachineId = useAtomValue(localMachineIdAtom);
   const { copyTextToClipboard } = useWindowClipboard();
@@ -824,12 +846,24 @@ export function MemoryRepoBrowser({
   const canUseDirectCloud = isCloud && actions.canUseDirectCloud;
   const offline = canUseDirectCloud ? false : !machineId || machineOnline === false;
   const effectiveMachineId = canUseDirectCloud ? (machineId ?? null) : machineId;
+  const cacheMachineKey = canUseDirectCloud ? 'cloud' : (effectiveMachineId ?? 'none');
   const canViewHistory = !offline;
   const dirty = selectedPath !== null && loadedFilePath === selectedPath && draft !== loadedContent;
   selectedPathRef.current = selectedPath;
   loadedFilePathRef.current = loadedFilePath;
   dirtyRef.current = dirty;
   initialPathRef.current = initialPath;
+
+  const repoFilesQueryKeyPrefix = useMemo(
+    () =>
+      [...machineRpcKeys.machine(workspaceId, cacheMachineKey), 'memory-file', repo.id] as const,
+    [cacheMachineKey, repo.id, workspaceId]
+  );
+
+  const getFileQueryKey = useCallback(
+    (filePath: string) => [...repoFilesQueryKeyPrefix, filePath] as const,
+    [repoFilesQueryKeyPrefix]
+  );
 
   const fileEntries = useMemo(() => sortFileEntries(entries), [entries]);
   const treeNodes = useMemo(() => buildFileTree(fileEntries), [fileEntries]);
@@ -844,40 +878,84 @@ export function MemoryRepoBrowser({
   );
 
   const openFile = useCallback(
-    async (filePath: string) => {
+    async (filePath: string, options?: { readonly ignoreCache?: boolean }) => {
       if (offline || (!canUseDirectCloud && !effectiveMachineId)) return;
       const gen = ++fileGenRef.current;
+      const fileQueryKey = getFileQueryKey(filePath);
+      const cached =
+        !options?.ignoreCache && queryClient
+          ? (queryClient.getQueryData<CachedMemoryFile>(fileQueryKey) ?? null)
+          : null;
+
       selectedPathRef.current = filePath;
       setSelectedPath(filePath);
-      setFileLoading(true);
       setSaving(false);
       setError(null);
       setNotice(null);
       setConflict(false);
       setRenaming(false);
       setConfirmingDelete(false);
-      try {
+
+      const applyLoadedFile = (file: CachedMemoryFile) => {
+        loadedFilePathRef.current = file.path;
+        dirtyRef.current = false;
+        setLoadedFilePath(file.path);
+        setLoadedContent(file.content);
+        setDraft(file.content);
+        setLoadedRevision(file.revision);
+      };
+
+      if (cached) {
+        applyLoadedFile(cached);
+        setFileLoading(false);
+      } else {
+        setFileLoading(true);
+      }
+
+      const fetchFile = async (): Promise<CachedMemoryFile> => {
         const response = await actions.readFile(effectiveMachineId, {
           memoryId: repo.id,
           path: filePath,
         });
-        if (fileGenRef.current !== gen) return;
-        setFileLoading(false);
         if (!response.ok || !response.file) {
-          setError(
+          throw new Error(
             (!response.ok ? response.error : undefined) ||
               t('memoryBrowser.readFailed', 'Could not read file.')
           );
-          return;
         }
-        loadedFilePathRef.current = response.file.path;
-        setLoadedFilePath(response.file.path);
-        setLoadedContent(response.file.content);
-        setDraft(response.file.content);
-        setLoadedRevision(response.file.revision);
+        return {
+          path: response.file.path,
+          content: response.file.content,
+          revision: response.file.revision,
+        };
+      };
+
+      try {
+        const fresh = queryClient
+          ? await queryClient.fetchQuery<CachedMemoryFile>({
+              queryKey: fileQueryKey,
+              staleTime: 0,
+              gcTime: MACHINE_RPC_DEFAULT_GC_TIME_MS,
+              retry: false,
+              queryFn: fetchFile,
+            })
+          : await fetchFile();
+        if (fileGenRef.current !== gen) return;
+        setFileLoading(false);
+        if (cached) {
+          const changedRemotely =
+            fresh.revision !== cached.revision || fresh.content !== cached.content;
+          if (dirtyRef.current) {
+            if (changedRemotely) setConflict(true);
+            return;
+          }
+          if (!changedRemotely) return;
+        }
+        applyLoadedFile(fresh);
       } catch (readError) {
         if (fileGenRef.current !== gen) return;
         setFileLoading(false);
+        if (cached) return;
         setError(
           readError instanceof Error
             ? readError.message
@@ -885,7 +963,16 @@ export function MemoryRepoBrowser({
         );
       }
     },
-    [actions, canUseDirectCloud, effectiveMachineId, offline, repo.id, t]
+    [
+      actions,
+      canUseDirectCloud,
+      effectiveMachineId,
+      getFileQueryKey,
+      offline,
+      queryClient,
+      repo.id,
+      t,
+    ]
   );
 
   const loadFiles = useCallback(
@@ -934,7 +1021,7 @@ export function MemoryRepoBrowser({
           options?.forceReloadOpen ||
           (options?.reloadOpen && !dirtyRef.current)
         ) {
-          void openFile(nextSelected);
+          void openFile(nextSelected, { ignoreCache: Boolean(options?.forceReloadOpen) });
         } else if (nextSelected !== currentSelected) {
           setSelectedPath(nextSelected);
         }
@@ -1151,6 +1238,13 @@ export function MemoryRepoBrowser({
         setError(null);
         setNotice(null);
         dirtyRef.current = false;
+        if (targetPath) {
+          queryClient?.removeQueries({ queryKey: getFileQueryKey(targetPath), exact: true });
+        } else {
+          queryClient?.removeQueries({
+            queryKey: repoFilesQueryKeyPrefix,
+          });
+        }
         toast.success(
           targetPath
             ? t('memoryBrowser.revertFileSuccess', 'Restored {{path}}', { path: targetPath })
@@ -1172,9 +1266,12 @@ export function MemoryRepoBrowser({
       canUseDirectCloud,
       canViewHistory,
       effectiveMachineId,
+      getFileQueryKey,
       historyTargetPath,
       loadFiles,
+      queryClient,
       repo.id,
+      repoFilesQueryKeyPrefix,
       revertingSha,
       t,
     ]
@@ -1184,7 +1281,10 @@ export function MemoryRepoBrowser({
     async (overwrite = false) => {
       if (offline || (!canUseDirectCloud && !effectiveMachineId) || !selectedPath || saving) return;
       if (!overwrite && !dirty) return;
-      const gen = fileGenRef.current;
+      const scope = scopeKeyRef.current;
+      const gen = ++fileGenRef.current;
+      const fileQueryKey = getFileQueryKey(selectedPath);
+      void queryClient?.cancelQueries({ queryKey: fileQueryKey, exact: true });
       const contentToSave = draft;
       setSaving(true);
       setError(null);
@@ -1197,6 +1297,16 @@ export function MemoryRepoBrowser({
           mode: 'replace',
           ...(!overwrite && loadedRevision !== null ? { expectedRevision: loadedRevision } : {}),
         });
+        const nextRevision = response.ok
+          ? (response.writeResult?.revision ?? response.revision ?? loadedRevision)
+          : null;
+        if (response.ok && nextRevision !== null && scopeKeyRef.current === scope) {
+          queryClient?.setQueryData<CachedMemoryFile>(fileQueryKey, {
+            path: selectedPath,
+            content: contentToSave,
+            revision: nextRevision,
+          });
+        }
         if (fileGenRef.current !== gen) return;
         setSaving(false);
         if (!response.ok) {
@@ -1209,7 +1319,7 @@ export function MemoryRepoBrowser({
         }
         setConflict(false);
         setLoadedContent(contentToSave);
-        setLoadedRevision(response.writeResult?.revision ?? response.revision ?? loadedRevision);
+        setLoadedRevision(nextRevision);
         setNotice(t('memoryBrowser.saved', 'Saved'));
       } catch (saveError) {
         if (fileGenRef.current !== gen) return;
@@ -1227,8 +1337,10 @@ export function MemoryRepoBrowser({
       dirty,
       draft,
       effectiveMachineId,
+      getFileQueryKey,
       loadedRevision,
       offline,
+      queryClient,
       repo.id,
       saving,
       selectedPath,
@@ -1267,7 +1379,13 @@ export function MemoryRepoBrowser({
       setLoadedFilePath(validated.path);
       setLoadedContent('');
       setDraft('');
-      setLoadedRevision(response.writeResult?.revision ?? response.revision ?? 0);
+      const createdRevision = response.writeResult?.revision ?? response.revision ?? 0;
+      setLoadedRevision(createdRevision);
+      queryClient?.setQueryData<CachedMemoryFile>(getFileQueryKey(validated.path), {
+        path: validated.path,
+        content: '',
+        revision: createdRevision,
+      });
       setFileLoading(false);
       setConflict(false);
       setMode('edit');
@@ -1288,9 +1406,11 @@ export function MemoryRepoBrowser({
     canUseDirectCloud,
     creatingBusy,
     effectiveMachineId,
+    getFileQueryKey,
     loadFiles,
     newFilePath,
     offline,
+    queryClient,
     repo.id,
     t,
   ]);
@@ -1333,6 +1453,7 @@ export function MemoryRepoBrowser({
       }
       setRenaming(false);
       setRenamePath('');
+      queryClient?.removeQueries({ queryKey: getFileQueryKey(sourcePath), exact: true });
       if (selectedPathRef.current === sourcePath) {
         fileGenRef.current += 1;
         selectedPathRef.current = validated.path;
@@ -1342,6 +1463,11 @@ export function MemoryRepoBrowser({
         const nextRevision = response.writeResult?.revision ?? response.revision;
         if (nextRevision !== undefined) {
           setLoadedRevision(nextRevision);
+          queryClient?.setQueryData<CachedMemoryFile>(getFileQueryKey(validated.path), {
+            path: validated.path,
+            content: loadedContent,
+            revision: nextRevision,
+          });
         }
         void loadFiles({ preferredPath: validated.path });
       } else {
@@ -1360,9 +1486,12 @@ export function MemoryRepoBrowser({
     actions,
     canUseDirectCloud,
     effectiveMachineId,
+    getFileQueryKey,
     loadFiles,
+    loadedContent,
     loadedRevision,
     offline,
+    queryClient,
     renameBusy,
     renamePath,
     repo.id,
@@ -1402,6 +1531,7 @@ export function MemoryRepoBrowser({
         return;
       }
       setConfirmingDelete(false);
+      queryClient?.removeQueries({ queryKey: getFileQueryKey(targetPath), exact: true });
       if (selectedPathRef.current === targetPath) {
         selectedPathRef.current = null;
         loadedFilePathRef.current = null;
@@ -1423,9 +1553,11 @@ export function MemoryRepoBrowser({
     canUseDirectCloud,
     deleteBusy,
     effectiveMachineId,
+    getFileQueryKey,
     loadFiles,
     loadedRevision,
     offline,
+    queryClient,
     repo.id,
     selectedPath,
     t,
@@ -2274,7 +2406,7 @@ export function MemoryRepoBrowser({
                         variant="secondary"
                         data-memory-conflict-reload=""
                         disabled={saving}
-                        onClick={() => void openFile(selectedPath)}
+                        onClick={() => void openFile(selectedPath, { ignoreCache: true })}
                       >
                         {t('memoryBrowser.reloadLatest', 'Reload latest')}
                       </Button>

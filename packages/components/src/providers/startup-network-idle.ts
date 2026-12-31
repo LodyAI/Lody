@@ -11,6 +11,7 @@ type StartupNavigationCooldownClock = {
 
 type StartupNavigationCooldownOptions = {
   cooldownMs?: number;
+  maxWaitMs?: number;
   scheduler?: StartupNavigationCooldownScheduler;
   clock?: StartupNavigationCooldownClock;
   navigationSource?: StartupNavigationCooldownSource;
@@ -21,7 +22,8 @@ export type StartupNavigationCooldownSource = {
   subscribe: (listener: () => void) => () => void;
 };
 
-export const STARTUP_NAVIGATION_COOLDOWN_MS = 10_000;
+export const STARTUP_NAVIGATION_COOLDOWN_MS = 2_500;
+export const STARTUP_NAVIGATION_MAX_WAIT_MS = 5_000;
 
 const getDefaultClock = (): StartupNavigationCooldownClock =>
   typeof performance !== 'undefined' && typeof performance.now === 'function'
@@ -55,12 +57,14 @@ export function scheduleAfterStartupNavigationCooldown(
   options: StartupNavigationCooldownOptions = {}
 ): () => void {
   const cooldownMs = options.cooldownMs ?? STARTUP_NAVIGATION_COOLDOWN_MS;
+  const maxWaitMs = options.maxWaitMs ?? Math.max(STARTUP_NAVIGATION_MAX_WAIT_MS, cooldownMs);
   const scheduler = options.scheduler ?? {
     setTimeout: (handler, ms) => setTimeout(handler, ms),
     clearTimeout: (handle) => clearTimeout(handle),
   };
   const clock = options.clock ?? getDefaultClock();
   const navigationSource = options.navigationSource ?? defaultNavigationSource;
+  const deadlineMs = clock.now() + maxWaitMs;
 
   let cancelled = false;
   let timer: TimerHandle | null = null;
@@ -95,7 +99,8 @@ export function scheduleAfterStartupNavigationCooldown(
     cleanup();
     const now = clock.now();
     const lastNavigationAtMs = navigationSource.getLastNavigationAtMs() ?? now;
-    const delayMs = Math.max(0, lastNavigationAtMs + cooldownMs - now);
+    const targetAtMs = Math.min(lastNavigationAtMs + cooldownMs, deadlineMs);
+    const delayMs = Math.max(0, targetAtMs - now);
     timer = scheduler.setTimeout(run, delayMs);
   };
 

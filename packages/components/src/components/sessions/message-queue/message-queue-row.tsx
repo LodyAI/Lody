@@ -188,13 +188,9 @@ export const queueRowStyles = stylex.create({
   },
   sender: { display: 'flex', flexShrink: 0, alignItems: 'center', paddingTop: '2px' },
   roomySender: { paddingTop: 0 },
-  configTag: {
+  tag: {
     display: 'inline-block',
-    maxWidth: '40%',
-    flexShrink: 1,
-    minWidth: 0,
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
+    flexShrink: 0,
     whiteSpace: 'nowrap',
     verticalAlign: 'top',
     marginInlineEnd: themeSpace[1.5],
@@ -206,6 +202,13 @@ export const queueRowStyles = stylex.create({
     fontWeight: themeFontWeight.medium,
     backgroundColor: 'hsl(var(--foreground) / 0.06)',
     color: 'hsl(var(--muted-foreground) / 1)',
+  },
+  configTag: {
+    maxWidth: '40%',
+    flexShrink: 1,
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
   },
   overflowCount: { fontSize: type.captionSize, color: MUTED_FOREGROUND_70 },
   externalOrigin: {
@@ -341,7 +344,7 @@ export type MessageQueueRowProps = {
   footer?: ReactNode;
   footerPosition?: 'below' | 'start' | 'end' | 'inline';
   roomy?: boolean | 'airy';
-  /** The sheet is too narrow for inline actions: fold them into More. */
+  /** The sheet is too narrow for an inline primary action: fold it into More. */
   compact?: boolean;
   /** Native Capacitor shell or coarse pointer: always use touch rows and More menu. */
   touch?: boolean;
@@ -583,8 +586,16 @@ function RowBody(props: MessageQueueRowProps & { imageBlocks: QueuedImageBlock[]
             ),
           }}
         >
+          {item.paused === true ? (
+            <span {...stylex.props(queueRowStyles.tag)} data-queue-paused-tag="">
+              {t('sessions.messageQueue.pausedTag', 'Paused')}
+            </span>
+          ) : null}
           {tag ? (
-            <span {...stylex.props(queueRowStyles.configTag)} data-queue-config-tag="">
+            <span
+              {...stylex.props(queueRowStyles.tag, queueRowStyles.configTag)}
+              data-queue-config-tag=""
+            >
               {tag}
             </span>
           ) : null}
@@ -829,8 +840,58 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
 
   const sendingLabel = t('sessions.messageSending', 'Sending…');
 
-  // Phones, native Capacitor shells, coarse-pointer devices, and any sheet too
-  // narrow for inline actions fold every action into More.
+  // Every row ends in More. A wide desktop row keeps its one primary action beside
+  // it; phones, native Capacitor shells, coarse-pointer devices and any sheet too
+  // narrow for that fold the primary action into the menu as well.
+  const menu = (
+    <Menu.Root>
+      <Menu.Trigger render={<MoreTrigger fine={fine} />} />
+      <Menu.Content align="end" width="compact">
+        {useMenu && sending ? (
+          <Menu.Item icon={Send} disabled>
+            {sendingLabel}
+          </Menu.Item>
+        ) : useMenu && steer ? (
+          <Menu.Item icon={Send} onClick={() => void onSteer(item)}>
+            {primaryActionText}
+          </Menu.Item>
+        ) : null}
+        {!sending && offerInterrupt ? (
+          <Menu.Item icon={Send} onClick={() => void onSteer(item, true)}>
+            {interruptText}
+          </Menu.Item>
+        ) : null}
+        {props.onMoveToTop ? (
+          <Menu.Item
+            icon={ArrowUpToLine}
+            disabled={isFirst}
+            onClick={() => {
+              void props.onMoveToTop?.();
+            }}
+          >
+            {t('sessions.messageQueue.moveToTop', 'Move to top')}
+          </Menu.Item>
+        ) : null}
+        <Menu.Item icon={Info} onClick={onOpenDetails}>
+          {detailsLabel}
+        </Menu.Item>
+        <Menu.Item icon={Pencil} disabled={editBlocked} onClick={() => onStartEdit(item)}>
+          {t('common.edit', 'Edit')}
+        </Menu.Item>
+        <Menu.Separator />
+        <Menu.Item
+          icon={Trash2}
+          tone="destructive"
+          onClick={() => {
+            void onRemove(item.$cid);
+          }}
+        >
+          {t('common.delete', 'Delete')}
+        </Menu.Item>
+      </Menu.Content>
+    </Menu.Root>
+  );
+
   if (useMenu) {
     return (
       <div
@@ -840,51 +901,7 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
           props.touch && queueSurface.touchActions
         )}
       >
-        <Menu.Root>
-          <Menu.Trigger render={<MoreTrigger fine={fine} />} />
-          <Menu.Content align="end" width="compact">
-            {sending ? (
-              <Menu.Item icon={Send} disabled>
-                {sendingLabel}
-              </Menu.Item>
-            ) : steer ? (
-              <Menu.Item icon={Send} onClick={() => void onSteer(item)}>
-                {primaryActionText}
-              </Menu.Item>
-            ) : null}
-            {!sending && offerInterrupt ? (
-              <Menu.Item icon={Send} onClick={() => void onSteer(item, true)}>
-                {interruptText}
-              </Menu.Item>
-            ) : null}
-            {props.onMoveToTop ? (
-              <Menu.Item
-                icon={ArrowUpToLine}
-                disabled={isFirst}
-                onClick={() => {
-                  void props.onMoveToTop?.();
-                }}
-              >
-                {t('sessions.messageQueue.moveToTop', 'Move to top')}
-              </Menu.Item>
-            ) : null}
-            <Menu.Item icon={Info} onClick={onOpenDetails}>
-              {detailsLabel}
-            </Menu.Item>
-            <Menu.Item icon={Pencil} disabled={editBlocked} onClick={() => onStartEdit(item)}>
-              {t('common.edit', 'Edit')}
-            </Menu.Item>
-            <Menu.Item
-              icon={Trash2}
-              tone="destructive"
-              onClick={() => {
-                void onRemove(item.$cid);
-              }}
-            >
-              {t('common.delete', 'Delete')}
-            </Menu.Item>
-          </Menu.Content>
-        </Menu.Root>
+        {menu}
       </div>
     );
   }
@@ -914,21 +931,12 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
       ) : steer ? (
         <div {...stylex.props(queueSurface.primaryActions, !isFirst && queueSurface.revealAction)}>
           <QueueActionButton
-            variant="secondary"
             label={primaryActionText}
             tooltip={primaryActionAriaLabel}
             onClick={() => {
               void onSteer(item);
             }}
           />
-          {offerInterrupt ? (
-            <QueueActionButton
-              variant="ghost"
-              label={interruptText}
-              tooltip={interruptLabel}
-              onClick={() => void onSteer(item, true)}
-            />
-          ) : null}
         </div>
       ) : null}
       <span
@@ -937,33 +945,23 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
           (sending || steer) && isFirst ? queueSurface.quietAction : queueSurface.revealAction
         )}
       >
-        <IconAction roomy={props.roomy} icon={Info} label={detailsLabel} onClick={onOpenDetails} />
-        <IconAction
-          roomy={props.roomy}
-          icon={Pencil}
-          label={t('sessions.messageQueue.editMessage', 'Edit queued message')}
-          disabled={editBlocked}
-          onClick={() => onStartEdit(item)}
-        />
-        {removeAction}
+        {menu}
       </span>
     </div>
   );
 }
 
 function QueueActionButton({
-  variant,
   label,
   tooltip,
   onClick,
 }: {
-  variant: 'secondary' | 'ghost';
   label: string;
   tooltip: string;
   onClick: () => void;
 }) {
   const button = (
-    <Button type="button" variant={variant} size="mini" aria-label={tooltip} onClick={onClick}>
+    <Button type="button" variant="secondary" size="mini" aria-label={tooltip} onClick={onClick}>
       {label}
     </Button>
   );

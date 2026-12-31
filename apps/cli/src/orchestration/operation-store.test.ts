@@ -1696,9 +1696,14 @@ describe('coordinator read cursors and <project_facts_delta>', () => {
   }
 
   function resolveDelta(
-    args: Omit<Parameters<typeof resolveBotProjectFactsDelta>[0], 'coordinatorUserId'>
+    args: Omit<Parameters<typeof resolveBotProjectFactsDelta>[0], 'childScope'> & {
+      childScope?: Parameters<typeof resolveBotProjectFactsDelta>[0]['childScope'];
+    }
   ) {
-    return resolveBotProjectFactsDelta({ coordinatorUserId: 'user-owner', ...args });
+    return resolveBotProjectFactsDelta({
+      childScope: { kind: 'owner_only', ownerUserId: 'user-owner' },
+      ...args,
+    });
   }
 
   it('ignores coordinator-authored child turns, emits bounded <project_facts_delta> on direct co-work and PR updates, caches per userTurnId across reopen, and cleans up on delete', async () => {
