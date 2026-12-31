@@ -190,6 +190,23 @@ pub enum MobileNextDetail {
         turn_id: Option<String>,
         truncated: bool,
     },
+    /// Secret-free structured JSON payload for Phase 3D/3E canonical views
+    /// (`navGroup`, `navSession`, `navLocate`, `runtimeState`, `interaction`,
+    /// `workspaceCatalog`, `machineFlock`, `schedule`, `bot`).
+    Structured {
+        kind: String,
+        json: String,
+    },
+}
+
+fn structured_detail<T: serde::Serialize>(kind: &'static str, value: &T) -> MobileNextDetail {
+    match serde_json::to_string(value) {
+        Ok(json) => MobileNextDetail::Structured {
+            kind: kind.to_owned(),
+            json,
+        },
+        Err(_) => MobileNextDetail::Unavailable,
+    }
 }
 
 impl From<RowDetail> for MobileNextDetail {
@@ -199,15 +216,6 @@ impl From<RowDetail> for MobileNextDetail {
             // The existing native row has no read-only flag. Keep such rows
             // unavailable rather than presenting an editable conversation.
             RowDetail::Badge { .. }
-            | RowDetail::NavGroup(_)
-            | RowDetail::NavSession(_)
-            | RowDetail::NavLocate(_)
-            | RowDetail::RuntimeState(_)
-            | RowDetail::Interaction(_)
-            | RowDetail::WorkspaceCatalog(_)
-            | RowDetail::MachineFlock(_)
-            | RowDetail::Schedule(_)
-            | RowDetail::Bot(_)
             | RowDetail::Session {
                 read_only: true, ..
             } => Self::Unavailable,
@@ -249,6 +257,17 @@ impl From<RowDetail> for MobileNextDetail {
                 turn_id: summary.user_turn_id,
                 truncated: summary.truncated,
             },
+            RowDetail::NavGroup(value) => structured_detail("navGroup", value.as_ref()),
+            RowDetail::NavSession(value) => structured_detail("navSession", value.as_ref()),
+            RowDetail::NavLocate(value) => structured_detail("navLocate", value.as_ref()),
+            RowDetail::RuntimeState(value) => structured_detail("runtimeState", value.as_ref()),
+            RowDetail::Interaction(value) => structured_detail("interaction", value.as_ref()),
+            RowDetail::WorkspaceCatalog(value) => {
+                structured_detail("workspaceCatalog", value.as_ref())
+            }
+            RowDetail::MachineFlock(value) => structured_detail("machineFlock", value.as_ref()),
+            RowDetail::Schedule(value) => structured_detail("schedule", value.as_ref()),
+            RowDetail::Bot(value) => structured_detail("bot", value.as_ref()),
         }
     }
 }
@@ -340,10 +359,19 @@ impl From<Delivery> for MobileNextUpdate {
 }
 
 fn allow_mobile_query(query: &Query) -> Result<(), Error> {
-    if matches!(query, Query::Badge { .. }) {
-        return Err(Error::Unsupported);
+    match query {
+        Query::Sessions { .. }
+        | Query::Session { .. }
+        | Query::History { .. }
+        | Query::Navigation { .. }
+        | Query::RuntimeState { .. }
+        | Query::Interactions { .. }
+        | Query::WorkspaceCatalog { .. }
+        | Query::MachineFlock { .. }
+        | Query::Schedules { .. }
+        | Query::Bots { .. } => Ok(()),
+        Query::Badge { .. } => Err(Error::Unsupported),
     }
-    Ok(())
 }
 
 /// Open one handle per authorized attachment. No callback, transport or
@@ -455,3 +483,7 @@ impl MobileNextClient {
             .release();
     }
 }
+
+#[cfg(test)]
+#[path = "next_tests.rs"]
+mod tests;
