@@ -1,5 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useAtomValue, useSetAtom } from 'jotai';
 import { useTranslation } from 'react-i18next';
+import { cn } from '@lody/views/lib/cn';
 import * as stylex from '@stylexjs/stylex';
 import { Settings } from 'lucide-react';
 import {
@@ -31,6 +33,17 @@ import {
   type TriageSortBy,
   type TriageSourceKind,
 } from '@lody/shared/plugins/feedback-triage';
+import { mainPageAtWindowEdgeAtom, showNavigationSidebarAtom } from '../../../atoms/layout-state';
+import { SidebarHistoryControls } from '../../../components/sidebar-history-controls';
+import { useMacWindowControlsOverPage } from '../../../hooks/use-mac-window-controls';
+import { useIsMobile } from '../../../hooks/use-mobile';
+import {
+  WINDOW_DRAG_EXEMPT_CLASS,
+  useMacTrafficLightRowPadStyle,
+  useWindowDragRegionStyle,
+  useWindowsCaptionPadStyle,
+  useWindowsCaptionRowPadStyle,
+} from '../../../ui/window-drag-region';
 import { getFeedbackTriageCopy, getTriageSortOptions, type FeedbackTriageCopy } from './copy';
 import {
   applyCardActionDescriptor,
@@ -59,16 +72,22 @@ const styles = stylex.create({
     overflow: 'hidden',
   },
   bar: {
+    boxSizing: 'border-box',
+    minHeight: '52px',
     display: 'flex',
     flexWrap: 'wrap',
     alignItems: 'center',
     justifyContent: 'space-between',
     columnGap: space[6],
     rowGap: space[2],
-    paddingInline: space[4],
-    paddingBlock: space[3],
+    paddingLeft: space[4],
+    paddingRight: space[4],
+    paddingTop: space[2],
+    paddingBottom: space[2],
     flexShrink: 0,
   },
+  barBesideTrafficLights: { paddingLeft: '100px' },
+  sidebarToggle: { marginInlineStart: '-4px' },
   barGroup: {
     display: 'flex',
     flexWrap: 'wrap',
@@ -128,6 +147,51 @@ function resolveSessionTarget(
     } as ProjectRef;
   }
   return machine;
+}
+
+/**
+ * The shell lays a window-drag strip over the top of every page. The bar joins
+ * it and its controls opt out, or the strip takes their clicks.
+ */
+function DeckBar({ children }: { children: ReactNode }) {
+  const isMobile = useIsMobile();
+  const atWindowEdge = useAtomValue(mainPageAtWindowEdgeAtom);
+  const showNavigationSidebar = useSetAtom(showNavigationSidebarAtom);
+  const windowDragStyle = useWindowDragRegionStyle();
+  const windowsCaptionPadStyle = useWindowsCaptionPadStyle();
+  const windowsCaptionRowPadStyle = useWindowsCaptionRowPadStyle();
+  const macTrafficLightRowPadStyle = useMacTrafficLightRowPadStyle({ insideWorkspaceFrame: true });
+  const macControlsOverPage = useMacWindowControlsOverPage();
+  const showSidebarToggle = !isMobile && atWindowEdge;
+
+  return (
+    <header
+      {...stylex.props(
+        styles.bar,
+        showSidebarToggle && macControlsOverPage && styles.barBesideTrafficLights,
+        windowDragStyle,
+        windowsCaptionPadStyle,
+        windowsCaptionRowPadStyle,
+        macTrafficLightRowPadStyle
+      )}
+    >
+      {showSidebarToggle ? (
+        <SidebarHistoryControls
+          onToggleSidebar={() => showNavigationSidebar()}
+          className={cn(stylex.props(styles.sidebarToggle).className, WINDOW_DRAG_EXEMPT_CLASS)}
+        />
+      ) : null}
+      {children}
+    </header>
+  );
+}
+
+function BarGroup({ children }: { children: ReactNode }) {
+  return (
+    <div className={cn(stylex.props(styles.barGroup).className, WINDOW_DRAG_EXEMPT_CLASS)}>
+      {children}
+    </div>
+  );
 }
 
 function ActiveDeckBody({
@@ -512,8 +576,8 @@ function ActiveDeckBody({
 
   return (
     <div {...stylex.props(styles.page)}>
-      <header {...stylex.props(styles.bar)}>
-        <div {...stylex.props(styles.barGroup)}>
+      <DeckBar>
+        <BarGroup>
           <h1 {...stylex.props(styles.title)}>{copy.title}</h1>
           <Tabs.Root
             value={tab}
@@ -533,9 +597,9 @@ function ActiveDeckBody({
               ))}
             </Tabs.List>
           </Tabs.Root>
-        </div>
+        </BarGroup>
 
-        <div {...stylex.props(styles.barGroup)}>
+        <BarGroup>
           <Select.Root
             items={sourceItems}
             value={sourceFilter}
@@ -630,8 +694,8 @@ function ActiveDeckBody({
           >
             <Settings {...stylex.props(styles.icon)} />
           </Button>
-        </div>
-      </header>
+        </BarGroup>
+      </DeckBar>
 
       {errorBanner ? (
         <div {...stylex.props(styles.error)}>
