@@ -205,9 +205,9 @@ It differs in six ways:
 
 - **Depth.** It draws up to four levels (`buildNestedSessionTree`), because a Worker's
   own Workers matter there; deeper tasks join the last level.
-- **A tinted band, no connector lines.** A trunk through several two-line rows read as
-  clutter, and indentation alone left parent and sub-task looking alike. All sub-tasks of a
-  top-level task share one full-width band under it, so both end on the same edge. A
+- **A tinted band with guide lines.** Indentation alone left parent and sub-task looking
+  alike. All sub-tasks of a top-level task share one full-width band under it, so both end
+  on the same edge, and faint elbows inside the indent tie each one to its parent. A
   sub-task takes one line: title, then status, time and details in fixed columns, 16px
   further right per level. It adds a second line only for a failure, a request for the user,
   a pull request, or a repository or machine that differs from its parent's.

@@ -4,7 +4,7 @@ import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, duration, ease, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { Popover } from '@lody/ui/popover';
 import { ChevronDown, ChevronRight, TextSearch, X } from 'lucide-react';
-import { useState, type ComponentPropsWithoutRef, type ReactNode } from 'react';
+import { Fragment, useState, type ComponentPropsWithoutRef, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { startSessionMentionDrag } from '@/lib/session-mention-drag';
 import { Tooltip } from '@/ui/armed-overlays';
@@ -48,6 +48,28 @@ const styles = stylex.create({
     paddingBlock: space[1],
     paddingInlineStart: titleInset,
   }),
+  // Guides live in the indent, just inside the parent's title edge.
+  guide: (inset: number) => ({
+    position: 'absolute',
+    insetInlineStart: inset,
+    insetBlock: 0,
+    borderInlineStartWidth: 1,
+    borderInlineStartStyle: 'solid',
+    borderInlineStartColor: `color-mix(in oklab, ${colors.label} 16%, transparent)`,
+    pointerEvents: 'none',
+  }),
+  // Reaches the middle of the title line, wherever the row ends.
+  guideElbow: {
+    insetBlockEnd: 'auto',
+    width: 8,
+    height: 16,
+    borderBlockEndWidth: 1,
+    borderBlockEndStyle: 'solid',
+    borderBlockEndColor: `color-mix(in oklab, ${colors.label} 16%, transparent)`,
+    borderEndStartRadius: 5,
+  },
+  // Below the elbow's curve, so the two never draw over each other.
+  guideRest: { insetBlockStart: 11 },
   nestedTitleLine: { gridColumn: 1, height: 24 },
   nestedTitle: { fontSize: text.footnoteSize, lineHeight: text.footnoteLeading, fontWeight: 500 },
   // Holds the mark's column while empty, so what sits before it stays put.
@@ -210,6 +232,8 @@ export type BotTaskTreePlace = {
   readonly depth: number;
   /** Whether the top-level row's title is pushed right by its source shortcut. */
   readonly rootHasLocate: boolean;
+  /** For each level from the first down to this row's own: does a sibling follow below? */
+  readonly continues: readonly boolean[];
   readonly childCount: number;
   readonly expanded: boolean;
   readonly onToggle: () => void;
@@ -220,6 +244,23 @@ const ROOT_TITLE_INSET = 12;
 const LOCATED_TITLE_INSET = 8 + LEAD_WIDTH + 6;
 const nestedTitleInset = ({ depth, rootHasLocate }: BotTaskTreePlace) =>
   (rootHasLocate ? LOCATED_TITLE_INSET : ROOT_TITLE_INSET) + depth * TREE_INDENT;
+
+function TreeGuides({ tree }: { tree: BotTaskTreePlace }) {
+  return tree.continues.map((continues, index) => {
+    const inset = nestedTitleInset({ ...tree, depth: index }) + 4;
+    const own = index === tree.depth - 1;
+    return (
+      <Fragment key={index}>
+        {own ? (
+          <span aria-hidden {...stylex.props(styles.guide(inset), styles.guideElbow)} />
+        ) : null}
+        {continues ? (
+          <span aria-hidden {...stylex.props(styles.guide(inset), own && styles.guideRest)} />
+        ) : null}
+      </Fragment>
+    );
+  });
+}
 
 function TreeDisclosure({ childCount, expanded, onToggle }: BotTaskTreePlace) {
   const { t } = useTranslation();
@@ -342,6 +383,7 @@ export function BotTaskBoardListRow({
           (onOpen || showDetails) && botSurface.subtleHover
         )}
       >
+        {nested ? <TreeGuides tree={tree} /> : null}
         {locate && !nested ? <span {...stylex.props(styles.lead)}>{locate}</span> : null}
 
         <div {...stylex.props(styles.titleLine, nested && styles.nestedTitleLine)}>

@@ -1149,13 +1149,22 @@ function BotTaskTreeRows({
     node: BotTaskTreeNode,
     depth: number,
     rootHasLocate: boolean,
+    continues: readonly boolean[],
     parent?: BotTaskBoardRow
   ): ReactNode[] => {
     const row = node.item;
     const foldId = row.session?.id ?? row.workItemId;
     const expanded = collapsedIds[foldId] !== true;
     const subtasks = expanded
-      ? node.children.flatMap((child) => renderNode(child, depth + 1, rootHasLocate, row))
+      ? node.children.flatMap((child, index) =>
+          renderNode(
+            child,
+            depth + 1,
+            rootHasLocate,
+            [...continues, index < node.children.length - 1],
+            row
+          )
+        )
       : [];
     return [
       <ProjectTaskRow
@@ -1165,6 +1174,7 @@ function BotTaskTreeRows({
         tree={{
           depth,
           rootHasLocate,
+          continues,
           childCount: node.children.length,
           expanded,
           onToggle: () => toggleCollapsed(foldId),
@@ -1185,7 +1195,8 @@ function BotTaskTreeRows({
       Boolean(
         actions.onJumpToMessage &&
         resolveBotTaskConversationContext(node.item, taskContextByKey)?.turnId
-      )
+      ),
+      []
     )
   );
 }
