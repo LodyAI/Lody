@@ -595,8 +595,6 @@ import {
   SessionRowWorktreeIndicator,
   SidebarRowActionButton,
   SidebarRowArchiveButton,
-  sessionRowArchiveProps,
-  type SidebarArchiveSession,
   SidebarRowEndSlot,
   SidebarSectionHeader,
   SidebarShowMoreButton,
@@ -824,7 +822,7 @@ type LocalProjectSessionItemProps = {
   isSelected: boolean;
   workspaceSlug: string | null;
   onNavigate: (sessionId: string, tabSessionId?: string) => void;
-  onArchive: SidebarArchiveSession;
+  onArchive: (sessionId: string) => void;
   onSnooze?: (sessionId: string, snoozedUntil: number) => void;
   onSettle?: (sessionId: string) => void;
   onMarkUnread?: (sessionId: string) => void;
@@ -1017,7 +1015,6 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
       data-id={`session:${session.id}`}
       data-scope-item="row"
       data-sidebar-session-id={session.id}
-      {...(showInlineArchive && sessionRowArchiveProps(session.id, onArchive))}
       data-menu-open={rowMenuOpen ? '' : undefined}
       // Drag a conversation onto a chat surface to mention it there.
       draggable
@@ -1445,7 +1442,7 @@ export type LocalProjectItemProps = {
   onArchiveProjectChats?: (sessionIds: string[]) => void;
   onMarkSectionRead?: MarkSectionRead;
   onNavigateSession: (sessionId: string, tabSessionId?: string) => void;
-  onArchive: SidebarArchiveSession;
+  onArchive: (sessionId: string) => void;
   onSnooze?: (sessionId: string, snoozedUntil: number) => void;
   onSettle?: (sessionId: string) => void;
   onMarkSessionUnread?: (sessionId: string) => void;
@@ -2645,10 +2642,10 @@ export function LoroAppSidebar({
     },
     [historyOnlySessionIds, workspaceHistoryReadable, t]
   );
-  const handleArchiveSession = useCallback<SidebarArchiveSession>(
-    (sessionId, options) => {
+  const handleArchiveSession = useCallback(
+    (sessionId: string) => {
       if (rejectHistoryWrite([sessionId])) return;
-      void archiveSessionWithConfirmation(sessionId as SessionId, options)
+      void archiveSessionWithConfirmation(sessionId as SessionId)
         .then(async (archived) => {
           if (!archived || !workspaceSlug || selectedSessionIdRef.current !== sessionId) return;
           await router.navigate({

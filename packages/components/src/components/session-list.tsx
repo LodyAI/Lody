@@ -118,8 +118,6 @@ import {
   SessionRowMenuButton,
   SidebarRowActionButton,
   SidebarRowArchiveButton,
-  sessionRowArchiveProps,
-  type SidebarArchiveSession,
   SidebarRowEndSlot,
   SessionMergeablePill,
   SessionOpenedByTreeRow,
@@ -732,7 +730,7 @@ export type SessionListProps = {
   onViewRepoPullRequests?: (repoFullName: string) => void;
   onArchiveRepoChats?: (sessionIds: string[]) => void;
   onMarkSectionRead?: MarkSectionRead;
-  onArchiveSession?: SidebarArchiveSession;
+  onArchiveSession?: (sessionId: string) => void;
   onSnoozeSession?: (sessionId: string, snoozedUntil: number) => void;
   onSettleSession?: (sessionId: string) => void;
   onMarkSessionUnread?: (sessionId: string) => void;
@@ -1139,7 +1137,7 @@ type SessionGroupSectionProps = {
   onViewRepoPullRequests?: (repoFullName: string) => void;
   onArchiveRepoChats?: (sessionIds: string[]) => void;
   onMarkSectionRead?: MarkSectionRead;
-  onArchiveSession?: SidebarArchiveSession;
+  onArchiveSession?: (sessionId: string) => void;
   onSnoozeSession?: (sessionId: string, snoozedUntil: number) => void;
   onSettleSession?: (sessionId: string) => void;
   onMarkSessionUnread?: (sessionId: string) => void;
@@ -1498,7 +1496,6 @@ const SessionGroupRow = memo(function SessionGroupRow({
       data-scope-item="row"
       data-sidebar-session-row
       data-sidebar-session-id={session.sessionId}
-      {...(showInlineArchive && sessionRowArchiveProps(session.sessionId, onArchiveSession))}
       // Drag a conversation onto a chat surface to mention it there.
       draggable
       onDragStart={(event) => {

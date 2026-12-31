@@ -146,7 +146,6 @@ import {
   SIDEBAR_CAPTION_TEXT_CLASS,
   SIDEBAR_HELPER_TEXT_CLASS,
   SIDEBAR_CONTROL_TEXT_CLASS,
-  type SidebarArchiveSession,
 } from './sidebar-row-shared';
 
 /**
@@ -902,7 +901,7 @@ export interface LoroSidebarProps {
    * Archive a session from the 'updated' organize mode. Mirrors `sessionListProps.onArchiveSession`
    * so both organize modes share the same destination handler.
    */
-  onArchiveUpdatedItem?: SidebarArchiveSession;
+  onArchiveUpdatedItem?: (id: string) => void;
   /** Mark a read session unread in the desktop Updated/Pinned lists. */
   onMarkUpdatedItemUnread?: (id: string) => void;
   /** Rename an Updated row through the shared Rename Chat dialog. */

@@ -69,7 +69,6 @@ import {
 } from '@/lib/git-host-presentation';
 import type { GitHostKind } from '@lody/shared';
 import { SidebarConfirmArchiveButton } from '@/components/sidebar-confirm-archive-button';
-import { isElectronRenderer } from '@/lib/electron';
 import { CachedAvatarImg } from '@/components/cached-avatar-img';
 import { UserAvatar } from '@/components/user-avatar';
 import { WorktreeIcon } from '@/components/icons/worktree-icon';
@@ -1307,29 +1306,6 @@ export function SessionRowMenuButton({
       <MoreHorizontal {...stylex.props(rowParts.fullPr)} />
     </button>
   );
-}
-
-export type SidebarArchiveSession = (sessionId: string, options?: { confirm?: boolean }) => void;
-
-export function sessionRowArchiveProps(sessionId: string, archive: SidebarArchiveSession) {
-  if (!isElectronRenderer()) return;
-  const isRowMiddleClick = (event: React.MouseEvent) =>
-    event.button === 1 &&
-    !event.defaultPrevented &&
-    event.target instanceof Element &&
-    event.target.closest(
-      '[data-sidebar-session-id], button, a, input, textarea, select, [role="button"], [role="link"], [contenteditable]'
-    ) === event.currentTarget;
-  return {
-    onMouseDown(event: React.MouseEvent) {
-      if (isRowMiddleClick(event)) event.preventDefault();
-    },
-    onAuxClick(event: React.MouseEvent) {
-      if (!isRowMiddleClick(event)) return;
-      event.preventDefault();
-      archive(sessionId, { confirm: true });
-    },
-  };
 }
 
 /**

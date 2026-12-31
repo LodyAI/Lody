@@ -98,8 +98,6 @@ import {
   SessionRowWorktreeIndicator,
   SidebarRowActionButton,
   SidebarRowArchiveButton,
-  sessionRowArchiveProps,
-  type SidebarArchiveSession,
   SidebarRowEndSlot,
   SidebarListSkeleton,
   SidebarSectionHeader,
@@ -621,7 +619,7 @@ export type SidebarUpdatedSessionListProps = {
    * (replacing the relative timestamp) with a two-step Archive → Confirm flow, and
    * mobile rows expose the same action via left-swipe + tap-to-confirm.
    */
-  onArchiveItem?: SidebarArchiveSession;
+  onArchiveItem?: (id: string) => void;
   /** Mark a read desktop item unread. */
   onMarkItemUnread?: (id: string) => void;
   /** Rename an item through the shared Rename Chat dialog. */
@@ -1444,7 +1442,7 @@ type UpdatedItemRowProps = {
   showBranchContext?: boolean;
   href?: string;
   onSelect?: (id: string, tabSessionId?: string) => void;
-  onArchive?: SidebarArchiveSession;
+  onArchive?: (id: string) => void;
   onMarkUnread?: (id: string) => void;
   onRename?: (id: string, nextTitle: string) => void | Promise<void>;
   onSetParentConversation?: (
@@ -1863,7 +1861,6 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
       data-id={`updated:${item.id}`}
       data-scope-item="row"
       data-sidebar-session-id={item.id}
-      {...(canArchive && !isMobile && sessionRowArchiveProps(item.id, onArchive))}
       data-sidebar-updated-id={item.id}
       data-sidebar-updated-kind={item.kind}
       data-menu-open={rowMenuOpen ? '' : undefined}
