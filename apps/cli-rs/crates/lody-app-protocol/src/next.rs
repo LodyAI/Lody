@@ -298,6 +298,22 @@ pub struct CallCancelResult {
     pub accepted: bool,
 }
 
+/// Parameters for `attachment/cancel`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AttachmentCancelParams {
+    pub workspace_id: WorkspaceId,
+    pub session_id: SessionId,
+    pub input_id: InputId,
+}
+
+/// Result of `attachment/cancel`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AttachmentCancelResult {
+    pub canceled: bool,
+}
+
 /// Scoped command result envelope carried inside canonical JSON-RPC `result`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1120,6 +1136,15 @@ impl CallCancelParams {
         if self.id == 0 {
             return Err(Error::InvalidRequest);
         }
+        Ok(())
+    }
+}
+
+impl AttachmentCancelParams {
+    pub fn validate(&self) -> Result<(), Error> {
+        valid_id(&self.workspace_id.0)?;
+        valid_id(&self.session_id.0)?;
+        valid_id(&self.input_id.0)?;
         Ok(())
     }
 }

@@ -1,23 +1,30 @@
 #![cfg(feature = "desktop-next")]
 #![forbid(unsafe_code)]
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use lody_app_protocol::next::{
-    AttachCapabilities, CallCancelResult, Error as NextError, SessionFactsResult,
-    TurnOrderResult, TurnOrdering, WatchCloseResult, WorkspaceAttachResult, WorkspaceDetachResult,
+    AttachCapabilities, AttachmentCancelResult, CallCancelResult, Error as NextError,
+    SessionFactsResult, TurnOrderResult, TurnOrdering, WatchCloseResult, WorkspaceAttachResult,
+    WorkspaceDetachResult,
 };
 use lody_app_protocol::{
     APP_PROTOCOL_VERSION, ClientRole, DaemonStartParams, InitializeParams, InitializeResult,
     InitializedNotification, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
-    METHOD_CALL_CANCEL, METHOD_INITIALIZE, METHOD_INITIALIZED, METHOD_INPUT_SUBMIT,
-    METHOD_SCOPE_INVALIDATED, METHOD_TURN_STOP, METHOD_VIEW_ACK, METHOD_VIEW_CHANGED,
-    METHOD_VIEW_READ, METHOD_VIEW_WATCH, METHOD_WATCH_CLOSE, METHOD_WORKSPACE_ATTACH,
-    METHOD_WORKSPACE_DETACH, RequestId, WireFrame, WireFrameKind, WireFrameReassembler,
-    error_codes, split_into_wire_chunks,
+    METHOD_ATTACHMENT_CANCEL, METHOD_ATTACHMENT_STAGE, METHOD_CALL_CANCEL, METHOD_INITIALIZE,
+    METHOD_INITIALIZED, METHOD_INPUT_SUBMIT, METHOD_SCOPE_INVALIDATED, METHOD_TURN_STOP,
+    METHOD_VIEW_ACK, METHOD_VIEW_CHANGED, METHOD_VIEW_READ, METHOD_VIEW_WATCH, METHOD_WATCH_CLOSE,
+    METHOD_WORKSPACE_ATTACH, METHOD_WORKSPACE_DETACH, RequestId, WireFrame, WireFrameKind,
+    WireFrameReassembler, error_codes, split_into_wire_chunks,
 };
 use lody_app_server::transport::start_uds_server;
 use lody_app_server::{AppServerAssemblyConfig, build_assembled_server_state};
+use lody_engine::LoroEngineHub;
 use lody_env::{HostEnv, keys};
-use lody_ports::{SequentialIdGenerator, VirtualClock};
+use lody_ports::{
+    ClockPort, DataPlaneRoom, DataPlaneSyncPort as _, MachineIdentityPort, SequentialIdGenerator,
+    VirtualClock, WorkspaceId,
+};
+use lody_sqlite::{LocalMachineIdentityStore, MachineIdentityConfig};
 use serde_json::{Value, json};
 use std::fs;
 use std::sync::Arc;
@@ -165,12 +172,55 @@ async fn canonical_ui_methods_flow_without_next_ready_and_return_real_jsonrpc_er
         _ => None,
     })
     .expect("env");
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let ids = Arc::new(SequentialIdGenerator::new(1));
+    fs::create_dir_all(&dir).expect("create data dir");
+    let machine_id = LocalMachineIdentityStore::new(MachineIdentityConfig {
+        data_dir: dir.clone(),
+        is_default_data_dir: false,
+        namespace: env.platform.namespace().to_string(),
+        user_identity: env.user_identity.clone(),
+        state_anchor_dir: env.state_anchor_dir.clone(),
+        platform: HostEnv::os_platform_tag(),
+    })
+    .with_clock(Arc::clone(&clock) as Arc<dyn ClockPort>)
+    .get_or_create_machine_id()
+    .expect("machine id");
+    {
+        let ws = WorkspaceId("lw_canon".to_owned());
+        let hub = LoroEngineHub::open_dir(&dir, machine_id.clone()).expect("open hub");
+        let machine_key = format!("machine-{}", machine_id.0);
+        hub.flock_put_batch(
+            &ws,
+            &DataPlaneRoom::Meta,
+            &[(&["m", &machine_key, "ownerUserId"], &json!("local:owner"))],
+        )
+        .expect("seed machine owner");
+        hub.create_loro_session_meta(
+            &ws,
+            "s-stage",
+            &std::collections::BTreeMap::from([
+                ("id".to_owned(), json!("s-stage")),
+                ("machineId".to_owned(), json!(machine_id.0)),
+                ("userId".to_owned(), json!("local:owner")),
+                ("historyBackend".to_owned(), json!("roost")),
+                ("cliType".to_owned(), json!("builtin")),
+                ("agentType".to_owned(), json!("claude")),
+                ("agentConfigId".to_owned(), json!("unconfigured-fixture")),
+                ("status".to_owned(), json!({"type":"idle"})),
+                ("title".to_owned(), json!("Stage attachment session")),
+                ("titleSource".to_owned(), json!("user")),
+            ]),
+        )
+        .expect("seed roost session");
+    }
+
     let mut cfg = AppServerAssemblyConfig::new(
         dir.clone(),
         "host-canonical".to_owned(),
         None,
-        Arc::new(VirtualClock::new(1_760_000_000_000)),
-        Arc::new(SequentialIdGenerator::new(1)),
+        clock,
+        ids,
     );
     cfg.desktop_host_managed = true;
     cfg.daemon_config.desktop_host_managed = true;
@@ -221,6 +271,29 @@ async fn canonical_ui_methods_flow_without_next_ready_and_return_real_jsonrpc_er
         "{bad_attach}"
     );
     assert_eq!(bad_attach["error"]["data"]["retryable"], false);
+
+    // Unattached canonical calls to attachment/stage and attachment/cancel fail with UNAUTHORIZED.
+    let unattached_stage = ui
+        .request(
+            RequestId::Number(101),
+            METHOD_ATTACHMENT_STAGE,
+            json!({ "workspaceId": "lw_canon", "sessionId": "s-stage", "op": "list" }),
+        )
+        .await;
+    assert_eq!(unattached_stage["error"]["code"], error_codes::UNAUTHORIZED);
+
+    let unattached_cancel = ui
+        .request(
+            RequestId::Number(102),
+            METHOD_ATTACHMENT_CANCEL,
+            json!({
+                "workspaceId": "lw_canon",
+                "sessionId": "s-stage",
+                "inputId": "00000000-0000-0000-0000-000000000042"
+            }),
+        )
+        .await;
+    assert_eq!(unattached_cancel["error"]["code"], error_codes::UNAUTHORIZED);
 
     // Attach succeeds and advertises canonical capabilities.
     let attach_msg = ui
@@ -428,6 +501,205 @@ async fn canonical_ui_methods_flow_without_next_ready_and_return_real_jsonrpc_er
     .expect("session facts deserialize");
     assert_eq!(facts.session_id.0, "s-1");
     assert_eq!(facts.turn_count, 0);
+
+    let stage_input_id = "00000000-0000-0000-0000-000000000042";
+    assert_eq!(attached.machine_id, machine_id);
+
+    // Foreign workspaceId on attachment/stage and attachment/cancel returns real UNAUTHORIZED.
+    let foreign_stage = ui
+        .request(
+            RequestId::Number(110),
+            METHOD_ATTACHMENT_STAGE,
+            json!({ "workspaceId": "lw_other", "sessionId": "s-stage", "op": "list" }),
+        )
+        .await;
+    assert!(foreign_stage.get("result").is_none(), "{foreign_stage}");
+    assert_eq!(foreign_stage["error"]["code"], error_codes::UNAUTHORIZED);
+    assert_eq!(foreign_stage["error"]["data"]["retryable"], false);
+
+    let foreign_cancel = ui
+        .request(
+            RequestId::Number(111),
+            METHOD_ATTACHMENT_CANCEL,
+            json!({
+                "workspaceId": "lw_other",
+                "sessionId": "s-stage",
+                "inputId": stage_input_id
+            }),
+        )
+        .await;
+    assert!(foreign_cancel.get("result").is_none(), "{foreign_cancel}");
+    assert_eq!(foreign_cancel["error"]["code"], error_codes::UNAUTHORIZED);
+    assert_eq!(foreign_cancel["error"]["data"]["retryable"], false);
+
+    // Invalid op ("cancel") or smuggled "action" on attachment/stage returns INVALID_PARAMS.
+    let bad_op = ui
+        .request(
+            RequestId::Number(112),
+            METHOD_ATTACHMENT_STAGE,
+            json!({
+                "workspaceId": "lw_canon",
+                "sessionId": "s-stage",
+                "op": "cancel",
+                "inputId": stage_input_id
+            }),
+        )
+        .await;
+    assert_eq!(bad_op["error"]["code"], error_codes::INVALID_PARAMS);
+
+    let smuggled_action = ui
+        .request(
+            RequestId::Number(113),
+            METHOD_ATTACHMENT_STAGE,
+            json!({
+                "workspaceId": "lw_canon",
+                "sessionId": "s-stage",
+                "op": "list",
+                "action": "cancel"
+            }),
+        )
+        .await;
+    assert_eq!(smuggled_action["error"]["code"], error_codes::INVALID_PARAMS);
+
+    // Unknown field or blank string on attachment/cancel returns INVALID_PARAMS.
+    let bad_cancel_field = ui
+        .request(
+            RequestId::Number(114),
+            METHOD_ATTACHMENT_CANCEL,
+            json!({
+                "workspaceId": "lw_canon",
+                "sessionId": "s-stage",
+                "inputId": stage_input_id,
+                "extra": true
+            }),
+        )
+        .await;
+    assert_eq!(bad_cancel_field["error"]["code"], error_codes::INVALID_PARAMS);
+
+    let blank_cancel = ui
+        .request(
+            RequestId::Number(115),
+            METHOD_ATTACHMENT_CANCEL,
+            json!({
+                "workspaceId": "lw_canon",
+                "sessionId": "   ",
+                "inputId": stage_input_id
+            }),
+        )
+        .await;
+    assert_eq!(blank_cancel["error"]["code"], error_codes::INVALID_PARAMS);
+
+    // attachment/stage begin + chunk with mode: "steer" succeeds directly in JSON-RPC result.
+    let stage_begin = ui
+        .request(
+            RequestId::Number(116),
+            METHOD_ATTACHMENT_STAGE,
+            json!({
+                "workspaceId": "lw_canon",
+                "sessionId": "s-stage",
+                "op": "begin",
+                "inputId": stage_input_id,
+                "text": "steer with file",
+                "mode": "steer",
+                "expectedTurnId": "turn-live-1",
+                "attachments": [{
+                    "kind": "file",
+                    "fileName": "note.txt",
+                    "mimeType": "text/plain",
+                    "sizeBytes": 5
+                }]
+            }),
+        )
+        .await;
+    assert!(stage_begin.get("error").is_none(), "{stage_begin}");
+    assert_eq!(stage_begin["result"]["received"], json!([0]));
+    assert_eq!(stage_begin["result"]["verified"], json!([0]));
+    assert_eq!(stage_begin["result"]["ready"], false);
+    assert_eq!(stage_begin["result"]["submitted"], false);
+
+    let stage_chunk = ui
+        .request(
+            RequestId::Number(117),
+            METHOD_ATTACHMENT_STAGE,
+            json!({
+                "workspaceId": "lw_canon",
+                "sessionId": "s-stage",
+                "op": "chunk",
+                "inputId": stage_input_id,
+                "index": 0,
+                "offset": 0,
+                "base64": STANDARD.encode(b"hello")
+            }),
+        )
+        .await;
+    assert!(stage_chunk.get("error").is_none(), "{stage_chunk}");
+    assert_eq!(stage_chunk["result"]["received"], json!([5]));
+    assert_eq!(stage_chunk["result"]["verified"], json!([5]));
+    assert_eq!(stage_chunk["result"]["ready"], true);
+    assert_eq!(stage_chunk["result"]["submitted"], false);
+
+    let stage_original = ui
+        .request(
+            RequestId::Number(118),
+            METHOD_ATTACHMENT_STAGE,
+            json!({
+                "workspaceId": "lw_canon",
+                "sessionId": "s-stage",
+                "op": "original",
+                "inputId": stage_input_id
+            }),
+        )
+        .await;
+    assert!(stage_original.get("error").is_none(), "{stage_original}");
+    assert_eq!(stage_original["result"]["mode"], "steer");
+    assert_eq!(stage_original["result"]["expectedTurnId"], "turn-live-1");
+
+    let stage_list = ui
+        .request(
+            RequestId::Number(119),
+            METHOD_ATTACHMENT_STAGE,
+            json!({
+                "workspaceId": "lw_canon",
+                "sessionId": "s-stage",
+                "op": "list"
+            }),
+        )
+        .await;
+    assert!(stage_list.get("error").is_none(), "{stage_list}");
+    assert_eq!(stage_list["result"]["items"][0]["inputId"], stage_input_id);
+
+    // First attachment/cancel returns { canceled: true }; second returns { canceled: false }.
+    let cancel1 = ui
+        .request(
+            RequestId::Number(120),
+            METHOD_ATTACHMENT_CANCEL,
+            json!({
+                "workspaceId": "lw_canon",
+                "sessionId": "s-stage",
+                "inputId": stage_input_id
+            }),
+        )
+        .await;
+    assert!(cancel1.get("error").is_none(), "{cancel1}");
+    let cancel1_res: AttachmentCancelResult =
+        serde_json::from_value(cancel1["result"].clone()).expect("cancel1 result");
+    assert!(cancel1_res.canceled);
+
+    let cancel2 = ui
+        .request(
+            RequestId::Number(121),
+            METHOD_ATTACHMENT_CANCEL,
+            json!({
+                "workspaceId": "lw_canon",
+                "sessionId": "s-stage",
+                "inputId": stage_input_id
+            }),
+        )
+        .await;
+    assert!(cancel2.get("error").is_none(), "{cancel2}");
+    let cancel2_res: AttachmentCancelResult =
+        serde_json::from_value(cancel2["result"].clone()).expect("cancel2 result");
+    assert!(!cancel2_res.canceled);
 
     // Owner switch triggers top-level P0 scope/invalidated notification on next watch/read.
     let _watch2 = ui

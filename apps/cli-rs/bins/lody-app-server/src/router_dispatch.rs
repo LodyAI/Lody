@@ -11,7 +11,9 @@ use crate::ports::{from_lody_client_reply, to_lody_client_command};
 use crate::queue::{OutboundMessageSpec, OutboundQueue};
 use crate::router::{AppServerState, ConnectionDirective, ServerPhase};
 #[cfg(feature = "desktop-next")]
-use crate::router_helpers::{canonical_next_sink, next_error_data, next_key_json};
+use crate::router_helpers::{
+    canonical_next_sink, next_error_data, next_key_json, normalize_attachment_stage_params,
+};
 use crate::router_helpers::{
     authorize_app_server_ui_command, elapsed_ms, extract_client_command_trace_meta,
     handle_forward_enqueue_err,
@@ -19,15 +21,16 @@ use crate::router_helpers::{
 use lody_app_protocol::next::{CONTROL_BYTES, DesktopNextAction, check_size};
 #[cfg(feature = "desktop-next")]
 use lody_app_protocol::next::{
-    AttachCapabilities, CallCancelParams, CallCancelResult, Error as NextError, Read as NextRead,
-    StopTurn, Submit, Watch as NextWatch, WatchCloseParams, WatchCloseResult, WatchId,
-    WorkspaceAttachParams, WorkspaceAttachResult, WorkspaceDetachParams, WorkspaceDetachResult,
+    AttachCapabilities, AttachmentCancelParams, AttachmentCancelResult, CallCancelParams,
+    CallCancelResult, Error as NextError, Read as NextRead, StopTurn, Submit, Watch as NextWatch,
+    WatchCloseParams, WatchCloseResult, WatchId, WorkspaceAttachParams, WorkspaceAttachResult,
+    WorkspaceDetachParams, WorkspaceDetachResult,
 };
 #[cfg(feature = "desktop-next")]
 use lody_app_protocol::{
-    METHOD_CALL_CANCEL, METHOD_INPUT_SUBMIT, METHOD_TURN_STOP, METHOD_VIEW_READ, METHOD_VIEW_WATCH,
-    METHOD_WATCH_CLOSE, METHOD_WORKSPACE_ATTACH, METHOD_WORKSPACE_DETACH,
-    is_canonical_ui_control_method,
+    METHOD_ATTACHMENT_CANCEL, METHOD_ATTACHMENT_STAGE, METHOD_CALL_CANCEL, METHOD_INPUT_SUBMIT,
+    METHOD_TURN_STOP, METHOD_VIEW_READ, METHOD_VIEW_WATCH, METHOD_WATCH_CLOSE,
+    METHOD_WORKSPACE_ATTACH, METHOD_WORKSPACE_DETACH, is_canonical_ui_control_method,
 };
 use lody_app_protocol::{
     APP_PROTOCOL_VERSION, ClientExecuteParams, ClientExecuteResult, ClientRole,
@@ -1304,6 +1307,51 @@ impl ReadySessionContext {
                 match self.subscriptions.next.stop_canonical(parsed).await {
                     Ok(res) => self.send_ok_with_priority(WirePriority::P0, call.id, &res),
                     Err(err) => self.send_next_err(&call, err, key, WirePriority::P0),
+                }
+                return;
+            }
+            METHOD_ATTACHMENT_STAGE => {
+                let (ws, data) = match normalize_attachment_stage_params(params) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        self.send_next_err(&call, err, None, WirePriority::P1);
+                        return;
+                    }
+                };
+                match self.subscriptions.next.attachments_canonical(&ws, data).await {
+                    Ok(res) => self.send_ok_with_priority(WirePriority::P1, call.id, &res),
+                    Err(err) => self.send_next_err(&call, err, None, WirePriority::P1),
+                }
+                return;
+            }
+            METHOD_ATTACHMENT_CANCEL => {
+                let Ok(parsed) =
+                    self.parse_rpc_params::<AttachmentCancelParams>(&call, params)
+                else {
+                    return;
+                };
+                if let Err(err) = parsed.validate() {
+                    self.send_next_err(&call, err, None, WirePriority::P0);
+                    return;
+                }
+                let data = json!({
+                    "sessionId": parsed.session_id,
+                    "inputId": parsed.input_id,
+                    "action": "cancel",
+                });
+                let result = self
+                    .subscriptions
+                    .next
+                    .attachments_canonical(&parsed.workspace_id, data)
+                    .await
+                    .and_then(|v| v.as_bool().ok_or(NextError::Unconfirmed));
+                match result {
+                    Ok(canceled) => self.send_ok_with_priority(
+                        WirePriority::P0,
+                        call.id,
+                        &AttachmentCancelResult { canceled },
+                    ),
+                    Err(err) => self.send_next_err(&call, err, None, WirePriority::P0),
                 }
                 return;
             }

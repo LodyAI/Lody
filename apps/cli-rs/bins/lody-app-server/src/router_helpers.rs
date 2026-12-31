@@ -121,6 +121,36 @@ pub(crate) fn validate_workspace_id(ws: &WorkspaceId) -> Result<(), NextError> {
 }
 
 #[cfg(feature = "desktop-next")]
+pub(crate) fn normalize_attachment_stage_params(
+    mut params: Value,
+) -> Result<(WorkspaceId, Value), NextError> {
+    lody_app_protocol::next::check_size(&params, lody_app_protocol::next::MESSAGE_BYTES + 1024)?;
+    let object = params.as_object_mut().ok_or(NextError::InvalidRequest)?;
+    if object.contains_key("action") {
+        return Err(NextError::InvalidRequest);
+    }
+    let ws: WorkspaceId = serde_json::from_value(
+        object
+            .remove("workspaceId")
+            .ok_or(NextError::InvalidRequest)?,
+    )
+    .map_err(|_| NextError::InvalidRequest)?;
+    validate_workspace_id(&ws)?;
+    let op = object
+        .remove("op")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .ok_or(NextError::InvalidRequest)?;
+    if !matches!(
+        op.as_str(),
+        "begin" | "chunk" | "status" | "list" | "original"
+    ) {
+        return Err(NextError::InvalidRequest);
+    }
+    object.insert("action".to_owned(), Value::String(op));
+    Ok((ws, params))
+}
+
+#[cfg(feature = "desktop-next")]
 pub(crate) fn merge_around_roost_pages(
     older: lody_client::desktop_workspace::NextRoostPage,
     newer: Option<lody_client::desktop_workspace::NextRoostPage>,

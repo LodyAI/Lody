@@ -242,7 +242,7 @@ The following selectors are inputs to read or watch. [Views §6 Query catalog an
 | Devices and keys | Claim, confirm pairing, rotate keys, update devices, revoke, share, audit and recover | [§6.3](#63-control-operations-and-recovery) |
 | Session access | Machine, audience, session and registered-root grants | [§6.4](#64-single-session-sharing) |
 | Documents | Open on demand, edit ranges and selections, save, sync, index and release | [§7](#7-documents-and-sync) |
-| Send preparation | Stage attachment chunks, inspect progress, cancel and resume for the original target | [§8.2](#82-submission-and-attachments) |
+| Send preparation | `attachment/stage` (`begin`, `chunk`, `status`, `list`, `original`; business lane) and `attachment/cancel` (control lane, returns `{ canceled }`) for an attached workspace scope | [§8.2](#82-submission-and-attachments) |
 | Execution and delegation | Interrupt and send, steer, delegate batches, deliver via inbox and continue | [§8.6](#86-stop-steer-respond-and-delegate) |
 | Session administration | Assignment, naming, grouping, archive, restore, delete and bulk selection | [§9.4](#94-sidebar-archive-and-delete) |
 | Drafts | Edit, restore, clear and consume by identity and entry | [§10.3](#103-draft-lifetime) |

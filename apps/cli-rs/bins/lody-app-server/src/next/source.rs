@@ -837,6 +837,14 @@ impl Host {
                                         )
                                         .await
                                         .map_err(|e| history_page_error(boundary.is_some(), e))?;
+                                    lody_telemetry::tracing::debug!(
+                                        tail = seek.is_none(),
+                                        scanned = raw.scanned,
+                                        read = raw.entries.len(),
+                                        partial = raw.partial,
+                                        limit,
+                                        "Next history seek"
+                                    );
                                     history_with_projection(raw, reverse, seek.as_ref(), projection)
                                 }
                             },

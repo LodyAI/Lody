@@ -64,11 +64,13 @@ pub const METHOD_WATCH_CLOSE: &str = "watch/close";
 pub const METHOD_CALL_CANCEL: &str = "call/cancel";
 pub const METHOD_INPUT_SUBMIT: &str = "input/submit";
 pub const METHOD_TURN_STOP: &str = "turn/stop";
+pub const METHOD_ATTACHMENT_STAGE: &str = "attachment/stage";
+pub const METHOD_ATTACHMENT_CANCEL: &str = "attachment/cancel";
 pub const METHOD_VIEW_CHANGED: &str = "view/changed";
 pub const METHOD_VIEW_ACK: &str = "view/ack";
 pub const METHOD_SCOPE_INVALIDATED: &str = "scope/invalidated";
 
-/// Returns `true` when `method` is one of the 11 canonical `UiClient` wire methods.
+/// Returns `true` when `method` is one of the 13 canonical `UiClient` wire methods.
 pub fn is_canonical_ui_method(method: &str) -> bool {
     matches!(
         method,
@@ -80,6 +82,8 @@ pub fn is_canonical_ui_method(method: &str) -> bool {
             | METHOD_CALL_CANCEL
             | METHOD_INPUT_SUBMIT
             | METHOD_TURN_STOP
+            | METHOD_ATTACHMENT_STAGE
+            | METHOD_ATTACHMENT_CANCEL
             | METHOD_VIEW_CHANGED
             | METHOD_VIEW_ACK
             | METHOD_SCOPE_INVALIDATED
@@ -94,6 +98,7 @@ pub fn is_canonical_ui_control_method(method: &str) -> bool {
             | METHOD_WATCH_CLOSE
             | METHOD_CALL_CANCEL
             | METHOD_TURN_STOP
+            | METHOD_ATTACHMENT_CANCEL
             | METHOD_VIEW_ACK
     )
 }
@@ -525,6 +530,22 @@ pub const METHOD_CATALOG: &[MethodDescriptor] = &[
         params_type: "StopTurn",
         result_type: Some("ScopedResult<StopTurn, StopOutcome>"),
         summary: "Request cancellation of the observed active turn.",
+    },
+    MethodDescriptor {
+        method: METHOD_ATTACHMENT_STAGE,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "AttachmentStageParams",
+        result_type: Some("AttachmentUploadState | AttachmentList | AttachmentOriginal"),
+        summary: "Stage, upload, inspect, or list pending attachments for an input.",
+    },
+    MethodDescriptor {
+        method: METHOD_ATTACHMENT_CANCEL,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "AttachmentCancelParams",
+        result_type: Some("AttachmentCancelResult"),
+        summary: "Cancel an unsubmitted staged attachment upload for an input.",
     },
     MethodDescriptor {
         method: METHOD_VIEW_CHANGED,

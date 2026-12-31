@@ -355,6 +355,14 @@ impl Connection {
         let result = host.stop_turn(&stop).await?;
         Ok(ScopedResult { scope_id: host.scope, key: stop, result })
     }
+    pub(crate) async fn attachments_canonical(&self, ws: &WorkspaceId, data: Value) -> Result<Value, Error> {
+        let host = self.current_host().ok_or(Error::Unauthorized)?;
+        if host.owner.ws != *ws || !host.canonical.load(Ordering::Acquire) {
+            return Err(Error::Unauthorized);
+        }
+        host.verify().await?;
+        host.attachments(data).await
+    }
     pub(crate) async fn dispatch(
         &self,
         server: &Arc<AppServerState>,

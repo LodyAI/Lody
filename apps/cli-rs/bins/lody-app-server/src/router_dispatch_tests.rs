@@ -698,6 +698,7 @@ fn canonical_ui_control_lane_and_arrival_registry_prevent_overtake() {
         METHOD_WATCH_CLOSE,
         METHOD_CALL_CANCEL,
         METHOD_TURN_STOP,
+        METHOD_ATTACHMENT_CANCEL,
         lody_app_protocol::METHOD_VIEW_ACK,
     ] {
         assert!(
@@ -714,6 +715,7 @@ fn canonical_ui_control_lane_and_arrival_registry_prevent_overtake() {
         METHOD_VIEW_WATCH,
         METHOD_VIEW_READ,
         METHOD_INPUT_SUBMIT,
+        METHOD_ATTACHMENT_STAGE,
     ] {
         assert!(
             !is_control_lane_request(method, &json!({})),
