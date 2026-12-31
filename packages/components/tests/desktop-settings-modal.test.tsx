@@ -17,7 +17,7 @@ import {
   SettingsModalNav,
   SettingsPaneTitle,
 } from '../src/components/settings/desktop-settings-modal';
-import { preloadSettingsPanel } from '../src/components/settings/settings-code';
+import { peekSettingsPanel, preloadSettingsPanel } from '../src/components/settings/settings-code';
 import { SettingsPaneHeaderProvider } from '../src/components/settings/settings-page-header';
 import { SettingsSubpageRow } from '../src/components/settings/settings-subpage-row';
 import {
@@ -485,8 +485,9 @@ describe('desktop settings navigation', () => {
 
     await act(async () => {
       store.set(settingsActiveTabAtom, 'about');
-      await preloadSettingsPanel('about');
     });
+    // `about` was preloaded in beforeAll, so peekSettingsPanel resolves synchronously without suspending.
+    expect(peekSettingsPanel('about')).toBeTypeOf('function');
     expect(viewport!.querySelector('[aria-label="Share app usage data"]')).not.toBeNull();
     expect(viewport!.scrollTop).toBe(0);
 

@@ -31,7 +31,7 @@ type MachineFlockSyncState = {
   dirtyVersion: number;
   retryAttempt: number;
   retryTimer: NodeJS.Timeout | null;
-  activeSync: Promise<boolean> | null;
+  activeSync: { promise: Promise<boolean>; full: boolean } | null;
   joinPromise: Promise<void> | null;
   roomSub: TransportSubscription | null;
   flock?: RepoFlockDocHandle['flock'];
@@ -108,6 +108,7 @@ export class MachineFlockSyncCoordinator {
     state.dirtyVersion += 1;
     if (options.resetBackoff) {
       state.retryAttempt = 0;
+      this.clearRetryTimer(state);
     }
 
     const reason = options.reason ?? 'dirty';
@@ -118,7 +119,11 @@ export class MachineFlockSyncCoordinator {
         )}`
       );
     });
-    void this.syncNow(machineId, {
+    // Do not bypass an active backoff retry timer on new dirty writes unless explicitly reset.
+    if (state.retryTimer && !options.resetBackoff) {
+      return;
+    }
+    void this.pushNow(machineId, {
       ...options,
       reason,
       scheduleRetry: options.scheduleRetry ?? true,
@@ -135,15 +140,32 @@ export class MachineFlockSyncCoordinator {
   ): Promise<boolean> {
     this.markDirty(machineId, { reason: options.reason, timeoutMs: options.timeoutMs });
     return await withTimeout(
-      this.syncNow(machineId, { reason: options.reason, timeoutMs: options.timeoutMs }),
+      this.pushNow(machineId, { reason: options.reason, timeoutMs: options.timeoutMs }),
       options.timeoutMs,
       `Timeout waiting for machine Flock doc sync (machine=${machineId} reason=${options.reason})`
     ).catch(() => false);
   }
 
+  /** Explicit full sync (pull + push): never passes `skipHealthyLive`. */
   async syncNow(
     machineId: MachineId,
     options: MachineFlockSyncRequestOptions = {}
+  ): Promise<boolean> {
+    return await this.runSync(machineId, options, true);
+  }
+
+  /** Background push: skips redundant one-shot HTTP sync when the live room is healthy. */
+  private async pushNow(
+    machineId: MachineId,
+    options: MachineFlockSyncRequestOptions = {}
+  ): Promise<boolean> {
+    return await this.runSync(machineId, options, false);
+  }
+
+  private async runSync(
+    machineId: MachineId,
+    options: MachineFlockSyncRequestOptions,
+    full: boolean
   ): Promise<boolean> {
     if (this.cleanedUp) {
       return false;
@@ -151,13 +173,25 @@ export class MachineFlockSyncCoordinator {
 
     const state = this.getState(machineId);
     if (state.activeSync) {
-      return await state.activeSync;
+      // An explicit full sync must never coalesce onto an in-flight lightweight push:
+      // wait for the push to finish, then execute a full sync.
+      if (full && !state.activeSync.full) {
+        await state.activeSync.promise.catch(() => false);
+        if (this.cleanedUp) {
+          return false;
+        }
+        return await this.runSync(machineId, options, true);
+      }
+      return await state.activeSync.promise;
     }
 
-    state.activeSync = this.syncStateNow(state, options).finally(() => {
-      state.activeSync = null;
+    const promise = this.syncStateNow(state, options, full).finally(() => {
+      if (state.activeSync?.promise === promise) {
+        state.activeSync = null;
+      }
     });
-    return await state.activeSync;
+    state.activeSync = { promise, full };
+    return await promise;
   }
 
   retryDirtyNow(reason: string): void {
@@ -171,7 +205,7 @@ export class MachineFlockSyncCoordinator {
       }
       this.clearRetryTimer(state);
       state.retryAttempt = 0;
-      void this.syncNow(state.machineId, {
+      void this.pushNow(state.machineId, {
         reason,
         scheduleRetry: true,
         resetBackoff: true,
@@ -185,7 +219,7 @@ export class MachineFlockSyncCoordinator {
     for (const state of this.states.values()) {
       this.clearRetryTimer(state);
       if (state.activeSync) {
-        pendingOperations.push(state.activeSync);
+        pendingOperations.push(state.activeSync.promise);
       }
       if (state.joinPromise) {
         pendingOperations.push(state.joinPromise);
@@ -198,7 +232,8 @@ export class MachineFlockSyncCoordinator {
 
   private async syncStateNow(
     state: MachineFlockSyncState,
-    options: MachineFlockSyncRequestOptions
+    options: MachineFlockSyncRequestOptions,
+    full: boolean
   ): Promise<boolean> {
     const reason = options.reason ?? 'sync-now';
     if (options.resetBackoff) {
@@ -224,7 +259,11 @@ export class MachineFlockSyncCoordinator {
 
     try {
       const handle = await this.repo.openFlockDoc(state.docId);
-      const report = await withTimeout(handle.syncOnce(), timeoutMs, timeoutMessage);
+      const report = await withTimeout(
+        full ? handle.syncOnce() : handle.syncOnce({ skipHealthyLive: true }),
+        timeoutMs,
+        timeoutMessage
+      );
       // A resolved syncOnce is only a durable cloud confirmation when at least
       // one transport actually attempted and succeeded. With ZERO transports
       // (offline, nothing attached) it resolves vacuously — the doc must stay
@@ -397,7 +436,7 @@ export class MachineFlockSyncCoordinator {
       if (this.cleanedUp || !state.dirty) {
         return;
       }
-      void this.syncNow(state.machineId, {
+      void this.pushNow(state.machineId, {
         reason: `retry:${reason}`,
         scheduleRetry: true,
       });

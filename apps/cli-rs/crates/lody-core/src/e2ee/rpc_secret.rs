@@ -719,8 +719,8 @@ const SESSION_WRITE: E2eeRpcPolicy = E2eeRpcPolicy::new(E2eeRpcLane::Write, E2ee
 const SESSION_CONTROL: E2eeRpcPolicy =
     E2eeRpcPolicy::new(E2eeRpcLane::Write, E2eeRpcScope::Session).with_remote_control();
 
-/// Complete `E2EE_RPC_POLICIES` table matching `packages/shared/src/e2ee-rpc.ts` (81 methods).
-pub const E2EE_RPC_POLICIES: [(&str, E2eeRpcPolicy); 81] = [
+/// Complete `E2EE_RPC_POLICIES` table matching `packages/shared/src/e2ee-rpc.ts` (82 methods).
+pub const E2EE_RPC_POLICIES: [(&str, E2eeRpcPolicy); 82] = [
     ("plugin/control", MACHINE_WRITE),
     ("plugin/catalog", MACHINE_WRITE),
     ("plugin/session-create", MACHINE_WRITE),
@@ -837,6 +837,10 @@ pub const E2EE_RPC_POLICIES: [(&str, E2eeRpcPolicy); 81] = [
     (
         "machine/git-host-control",
         MACHINE_WRITE.with_remote_control(),
+    ),
+    (
+        "machine/bot-triggers",
+        MACHINE_WRITE.with_remote_control().with_owner_only(),
     ),
     ("machine/pi-extensions", MACHINE_WRITE.with_remote_control()),
     (
@@ -1167,7 +1171,7 @@ mod tests {
     #[test]
     fn e2ee_rpc_policies_cover_all_scopes_lanes_and_reject_all_local_only_methods() {
         assert_eq!(E2EE_LOCAL_ONLY_METHODS.len(), 12);
-        assert_eq!(E2EE_RPC_POLICIES.len(), 81);
+        assert_eq!(E2EE_RPC_POLICIES.len(), 82);
         assert_eq!(
             e2ee_rpc_policy("session/list-interactions"),
             Some(SESSION_READ)
@@ -1178,6 +1182,10 @@ mod tests {
         );
         assert_eq!(
             e2ee_rpc_policy("machine/memory-repo"),
+            Some(MACHINE_WRITE.with_remote_control().with_owner_only())
+        );
+        assert_eq!(
+            e2ee_rpc_policy("machine/bot-triggers"),
             Some(MACHINE_WRITE.with_remote_control().with_owner_only())
         );
         assert_eq!(e2ee_rpc_policy("machine/agent-config"), Some(MACHINE_WRITE));

@@ -40,6 +40,7 @@ import { ProjectLocalMemberProbeSchema } from './workspace-project';
 import { MemoryProviderRequestSchema, MemoryProviderResponseSchema } from './memory-provider';
 import { MachineMemoryRepoRequestSchema, MachineMemoryRepoResponseSchema } from './memory-repo';
 import { AgentConfigRpcParamsSchema, AgentConfigRpcResultSchema } from './agent-config-control';
+import { BotTriggerActionSchema } from './bot-triggers';
 import {
   MachineGitHostControlOperationSchema,
   MachineGitHostControlResultSchema,
@@ -112,6 +113,7 @@ import {
   SessionGenerateTitleResponseSchema,
   SessionGenerateTitleSpecSchema,
   SessionIdSchema,
+  NonEmptySessionIdSchema,
   AgentConfigIdSchema,
   SessionPreviewEndpointAcquireResponseSchema,
   SessionPreviewCreateRequestSchema,
@@ -125,6 +127,7 @@ import {
   SessionSteerResponseSchema,
   SessionGoalResponseSchema,
   SessionTerminateResponseSchema,
+  SessionBotTriggersResponseSchema,
 } from './message-schemas';
 
 export const LOCAL_MACHINE_RPC_PATH = '/machine-rpc';
@@ -840,6 +843,47 @@ export type MachineGitHostRemoteControlResponse = z.infer<
   typeof MachineGitHostRemoteControlResponseSchema
 >;
 
+export const MachineBotTriggersOperationSchema = z
+  .object({
+    sessionId: NonEmptySessionIdSchema,
+    action: BotTriggerActionSchema,
+  })
+  .strict();
+export type MachineBotTriggersOperation = z.infer<typeof MachineBotTriggersOperationSchema>;
+
+/**
+ * Operation-bound owner proof required on ordinary (non-E2EE) Streams `machine/bot-triggers`.
+ * Travels exclusively inside the X-Wing `rpc-secret` v2 operation envelope.
+ */
+export const BotTriggersOwnerProofSchema = z
+  .object({
+    callerDeviceId: z.string().trim().min(1).max(128),
+    authGeneration: z.string().uuid(),
+    grantToken: z.string().min(1).max(8192),
+    expiresAt: z.number().int().positive().safe(),
+    popSignature: z
+      .string()
+      .length(86)
+      .regex(/^[A-Za-z0-9_-]+$/u),
+  })
+  .strict();
+export type BotTriggersOwnerProof = z.infer<typeof BotTriggersOwnerProofSchema>;
+
+export const MachineBotTriggersSealedOperationSchema = MachineBotTriggersOperationSchema.extend({
+  ownerProof: BotTriggersOwnerProofSchema,
+}).strict();
+export type MachineBotTriggersSealedOperation = z.infer<
+  typeof MachineBotTriggersSealedOperationSchema
+>;
+
+export const MachineBotTriggersRemoteControlResponseSchema = createSealedControlResponseSchema(
+  'machine/bot-triggers_response',
+  RpcSecretEnvelopeV2Schema
+);
+export type MachineBotTriggersRemoteControlResponse = z.infer<
+  typeof MachineBotTriggersRemoteControlResponseSchema
+>;
+
 /**
  * Encrypted-workspace ACP interaction (`e2eeAcpInteraction` v2). Its secret keys and
  * envelopes are `rpc-secret` v2 only: an encrypted workspace refuses v1 on both sides.
@@ -1445,6 +1489,10 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
     params: MachineGitHostControlOperationSchema,
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('machine/bot-triggers'),
+    params: MachineBotTriggersOperationSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('machine/pi-extensions'),
     params: z
       .object({
@@ -1641,6 +1689,7 @@ export const LocalMachineRpcResultSchema = z.union([
   MemoryProviderResponseSchema,
   MachineMemoryRepoResponseSchema,
   MachineGitHostControlResultSchema,
+  SessionBotTriggersResponseSchema,
   IosSimulatorResponseSchema,
   AndroidEmulatorResponseSchema,
   McpToolListResultSchema,

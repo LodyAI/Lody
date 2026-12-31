@@ -1,4 +1,5 @@
 import * as stylex from '@stylexjs/stylex';
+import { useRailPageHeader } from '../workspace-frame';
 import { Check, CheckCircle2, ChevronRight, Circle, MoreHorizontal, Plus } from 'lucide-react';
 import {
   Fragment,
@@ -423,6 +424,7 @@ export function TodayDaySection(props: {
   onOpenDay?: (date: TodayDate) => void;
 }) {
   const { t, i18n } = useTranslation();
+  const railHeader = useRailPageHeader();
   const ref = useRef<HTMLElement | null>(null);
   const page = useNearViewportPage(
     ref,
@@ -448,7 +450,11 @@ export function TodayDaySection(props: {
   return (
     <section
       ref={ref}
-      {...stylex.props(styles.section, mobile && styles.sectionMobile)}
+      {...stylex.props(
+        styles.section,
+        mobile && styles.sectionMobile,
+        props.isTop && !mobile && railHeader?.firstRow
+      )}
       data-today-date={props.date}
     >
       {props.zoomRoot ? null : (

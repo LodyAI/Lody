@@ -123,7 +123,6 @@ function TwoLevelMentionMenu({
   enableSkillMentions,
   skillItems,
   skillState,
-  onSkillsActivate,
   allowedSkillDirs,
   enableCommandMentions,
   availableCommands,
@@ -159,8 +158,6 @@ function TwoLevelMentionMenu({
   enableSkillMentions: boolean;
   skillItems: SkillMentionItem[];
   skillState: { status: string; error?: string };
-  /** Starts the skills scan; the composer keeps it off until something asks. */
-  onSkillsActivate: () => void;
   allowedSkillDirs: ReadonlySet<string> | null;
   enableCommandMentions: boolean;
   availableCommands?: AcpCommandSummary[];
@@ -296,11 +293,10 @@ function TwoLevelMentionMenu({
           ? (skillState.error ??
             t('workspace.projects.skills.mention.error', 'Failed to load skills.'))
           : undefined,
-      onActivate: onSkillsActivate,
       items: skillItems,
       allowedDirs: allowedSkillDirs,
     }),
-    [allowedSkillDirs, enableSkillMentions, onSkillsActivate, skillItems, skillState, t]
+    [allowedSkillDirs, enableSkillMentions, skillItems, skillState, t]
   );
 
   const visibleSessionItems = React.useMemo(
@@ -1129,17 +1125,11 @@ export const CombinedMentionTextarea = React.forwardRef<
     const enableSkillMentions =
       (hasProjectSkillSource(mentionSource) || Boolean(skillGlobalMachineId)) &&
       (!templateScope || (!!templateScope.providerKey && !!skillAgent));
-    // Only scan/fetch skills once they are actually asked for, so the composer
-    // doesn't kick a skills RPC on every mount. Two things ask: the menu, when a
-    // query reaches the Skills category (`onActivate` below), and a draft that
-    // already contains a `$` token, which the hydrator must highlight without
-    // anyone opening a menu. Both the direct `$` trigger and the `@skill:`
-    // category route activate the same lazy scan.
-    const [skillsRequested, setSkillsRequested] = React.useState(false);
-    const activateSkills = React.useCallback(() => setSkillsRequested(true), []);
-    const skillsActive =
-      enableSkillMentions &&
-      (skillsRequested || (!templateScope && value.includes(SKILL_MENTION_TRIGGER)));
+    // Preload as soon as this composer knows its project/machine, so opening the
+    // Skills menu reads an already-warm catalog instead of starting a scan. The
+    // shared hook coalesces concurrent composers and expansion hooks into one
+    // RPC per cache key and shows cached groups while it revalidates.
+    const skillsActive = enableSkillMentions;
 
     const [filesRequested, setFilesRequested] = React.useState(false);
     const activateFiles = React.useCallback(() => setFilesRequested(true), []);
@@ -1655,7 +1645,6 @@ export const CombinedMentionTextarea = React.forwardRef<
           enableSkillMentions={enableSkillMentions}
           skillItems={skillItems}
           skillState={skillState}
-          onSkillsActivate={activateSkills}
           allowedSkillDirs={allowedSkillDirs}
           enableCommandMentions={enableCommandMentions}
           availableCommands={availableCommands}

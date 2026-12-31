@@ -107,6 +107,7 @@ minimumReleaseAgeExclude:
   - '@babel/helper-validator-identifier@7.29.20'
   - 'effect@4.1.0'
   - 'acorn@8.19.0'
+  - 'huihua@0.7.0'
   - 'openai@7.59.0'
   - '@earendil-works/pi-ai@1.6.0'
   - '@earendil-works/pi-schema@1.6.0'

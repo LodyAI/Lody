@@ -140,6 +140,8 @@ Root rules apply. For `src/**`, read module, IPC and window contracts in
 - Artifact names must stay space-free. GitHub Releases rewrites spaces to periods,
   which desynchronizes `latest*.yml` and Sparkle enclosures. Do not use
   `${productName}` in `artifactName`.
+- macOS packages and daemons are Apple silicon only. Never write the frozen
+  `x64/appcast.xml` feed or offer arm64 through it ([decision](../../.agents/notes/implemented/process/2026-12-30-macos-intel-retirement.md)).
 - macOS releases must be signed and notarized. `generate_appcast` refuses archives
   that fail `codesign --verify --deep --strict`, and Gatekeeper needs a notarized
   first-install DMG. Windows and Linux do not have this constraint.

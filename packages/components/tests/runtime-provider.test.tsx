@@ -161,6 +161,7 @@ vi.mock('@/atoms/doc-meta', () => ({
 }));
 vi.mock('@/atoms/presence', () => ({
   clearLodyPresenceStatesAtom: atom(null, () => {}),
+  setDuplicateMachineIdsAtom: atom(null, () => {}),
   setLodyPresenceNowMsAtom: atom(null, () => {}),
   setLodyPresenceStatesAtom: atom(null, () => {}),
   setLodyPresenceSyncStateAtom: atom(null, () => {}),

@@ -71,7 +71,11 @@ import {
 } from './ai';
 import { SESSION_GOAL_ACTIONS } from './goal';
 import type { AgentConfigId, AgentRoleId, BotId, SessionId } from './ids';
-import type { ProjectRef } from './project';
+import {
+  LOCAL_PROJECT_NAME_MAX_LENGTH,
+  normalizeLocalProjectName,
+  type ProjectRef,
+} from './project';
 import { MAX_MESSAGE_TEXT_SPAN_MARK_LENGTH, MESSAGE_TEXT_SPAN_KINDS } from './message-text-spans';
 import { RpcSecretPublicKeyV2Schema } from './rpc-secret';
 import { LodyOperationIdSchema, LodyOperationCompletionSchema } from './session-orchestration';
@@ -95,6 +99,11 @@ const TrimmedAgentConfigIdSchema = SharedTrimmedNonEmptyStringSchema.transform(
 );
 
 export const SessionIdSchema = z.string().transform((value) => value as SessionId);
+export const NonEmptySessionIdSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .transform((value) => value as SessionId);
 const BotIdSchema = SharedTrimmedNonEmptyStringSchema.transform((value) => value as BotId);
 export const MachineIdSchema = z.string();
 export const WorkspaceIdSchema = z.string();
@@ -2743,6 +2752,29 @@ export const LocalSessionControlRequestSchema = z.discriminatedUnion('type', [
     .strict(),
 ]);
 
+export const SessionBotTriggersResponseSchema = z
+  .object({
+    type: z.literal('session/bot-triggers_response'),
+    sessionId: SessionIdSchema,
+    ok: z.boolean(),
+    error: z.string().optional(),
+    triggerId: z.string().optional(),
+    connectionId: z.string().optional(),
+    matchedCount: z.number().optional(),
+    remoteBotName: z.string().optional(),
+    remoteBotId: z.string().optional(),
+    connectors: BotConnectorStatusSummarySchema.optional(),
+    pluginManifests: z.array(ConnectorPluginManifestSchema).optional(),
+    lastCheckAtByTriggerId: z.record(z.string(), z.number()).optional(),
+    triggers: z.array(BotTriggerDocSchema).optional(),
+    connections: z.array(BotConnectionDocSchema).optional(),
+    connectionRuntimeById: z.record(z.string(), BotConnectionRuntimeStatusSchema).optional(),
+    pendingPairings: z.array(BotConnectionPendingPairingSchema).optional(),
+    channelContexts: z.array(BotChannelContextSummarySchema).optional(),
+    knownGroups: z.array(BotConnectionGroupSummarySchema).optional(),
+  })
+  .strict();
+
 export const LocalSessionControlResponseSchema = z.discriminatedUnion('type', [
   z
     .object({
@@ -2852,28 +2884,7 @@ export const LocalSessionControlResponseSchema = z.discriminatedUnion('type', [
       ),
     })
     .strict(),
-  z
-    .object({
-      type: z.literal('session/bot-triggers_response'),
-      sessionId: SessionIdSchema,
-      ok: z.boolean(),
-      error: z.string().optional(),
-      triggerId: z.string().optional(),
-      connectionId: z.string().optional(),
-      matchedCount: z.number().optional(),
-      remoteBotName: z.string().optional(),
-      remoteBotId: z.string().optional(),
-      connectors: BotConnectorStatusSummarySchema.optional(),
-      pluginManifests: z.array(ConnectorPluginManifestSchema).optional(),
-      lastCheckAtByTriggerId: z.record(z.string(), z.number()).optional(),
-      triggers: z.array(BotTriggerDocSchema).optional(),
-      connections: z.array(BotConnectionDocSchema).optional(),
-      connectionRuntimeById: z.record(z.string(), BotConnectionRuntimeStatusSchema).optional(),
-      pendingPairings: z.array(BotConnectionPendingPairingSchema).optional(),
-      channelContexts: z.array(BotChannelContextSummarySchema).optional(),
-      knownGroups: z.array(BotConnectionGroupSummarySchema).optional(),
-    })
-    .strict(),
+  SessionBotTriggersResponseSchema,
   z
     .object({
       type: z.literal('session/bot-requests_response'),
@@ -2887,11 +2898,17 @@ export const LocalSessionControlResponseSchema = z.discriminatedUnion('type', [
     .strict(),
 ]);
 
+const LocalProjectNameSchema = z
+  .string()
+  .transform((name) => normalizeLocalProjectName(name) ?? '')
+  .pipe(z.string().min(1).max(LOCAL_PROJECT_NAME_MAX_LENGTH));
+
 export const LocalProjectAddRequestSchema = z
   .object({
     type: z.literal('local-project/add'),
     machineId: MachineIdSchema,
     rootPath: SharedTrimmedNonEmptyStringSchema,
+    name: LocalProjectNameSchema.optional(),
     workspace: z.string().trim().min(1).optional(),
     allWorkspaces: z.boolean().optional(),
   })
@@ -2943,6 +2960,16 @@ export const LocalProjectDeleteRequestSchema = z
     workspaceId: WorkspaceIdSchema,
     localProjectId: LocalProjectIdSchema,
     requestedByUserId: z.string().trim().min(1).optional(),
+  })
+  .strict();
+
+export const LocalProjectRenameRequestSchema = z
+  .object({
+    type: z.literal('local-project/rename'),
+    machineId: MachineIdSchema,
+    workspaceId: WorkspaceIdSchema,
+    localProjectId: LocalProjectIdSchema,
+    name: LocalProjectNameSchema,
   })
   .strict();
 
@@ -3181,6 +3208,7 @@ export const LocalProjectControlRequestSchema = z.discriminatedUnion('type', [
   LocalProjectBrowseDirRequestSchema,
   LocalProjectCreateDirectoryRequestSchema,
   LocalProjectDeleteRequestSchema,
+  LocalProjectRenameRequestSchema,
   LocalProjectRemovalPreflightRequestSchema,
   LocalProjectListRequestSchema,
   LocalProjectGitStateRequestSchema,
@@ -3484,6 +3512,7 @@ const LocalProjectControlErrorResponseSchema = z
       'local-project/browse-dir',
       'local-project/create-directory',
       'local-project/delete',
+      'local-project/rename',
       'local-project/removal-preflight',
       'local-project/list',
       'local-project/git-state',
@@ -3566,6 +3595,20 @@ export const LocalProjectControlResponseSchema = z.union([
     .object({
       ok: z.literal(true),
       type: z.literal('local-project/delete'),
+      result: z
+        .object({
+          localProjectId: LocalProjectIdSchema,
+          name: SharedStringSchema,
+          rootPath: SharedStringSchema,
+          workspaceIds: z.array(WorkspaceIdSchema),
+        })
+        .strict(),
+    })
+    .strict(),
+  z
+    .object({
+      ok: z.literal(true),
+      type: z.literal('local-project/rename'),
       result: z
         .object({
           localProjectId: LocalProjectIdSchema,

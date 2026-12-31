@@ -1,8 +1,8 @@
 use super::admission::Admission;
 use super::{
-    append_json_streaming_text, append_streaming_text_item, commit_session_doc_delta,
-    json_to_loro_value, load_session_doc, loro_to_json, read_session_meta_fields,
-    roost_append_raw_entry_locked, roost_find_queued_turn_status, update_loro_session_meta_fields,
+    append_json_streaming_text, commit_session_doc_delta, load_session_doc, loro_to_json,
+    read_session_meta_fields, roost_append_raw_entry_locked, roost_find_queued_turn_status,
+    update_loro_session_meta_fields, write::append_loro_history_entry,
 };
 use crate::hub::LoroEngineHub;
 use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId};
@@ -230,41 +230,39 @@ fn find_queued_turn_history_state(
     }
 }
 
-fn build_queued_user_entry(item: &Value, turn_id: &str, timestamp: &str) -> Value {
+fn build_queued_user_entry<'a>(
+    item: &'a Value,
+    turn_id: &str,
+    timestamp: &str,
+) -> (Value, Option<&'a str>) {
     let task = item.get("task").and_then(Value::as_str).unwrap_or("");
     let user_id = item.get("userId").and_then(Value::as_str).unwrap_or("");
-    let mut map = serde_json::Map::new();
-    map.insert("id".to_string(), json!(turn_id));
-    map.insert("role".to_string(), json!("user"));
-    map.insert("status".to_string(), json!("pending"));
-    map.insert("finished".to_string(), json!(true));
-    map.insert("read".to_string(), json!(false));
-    map.insert("timestamp".to_string(), json!(timestamp));
+    let mut entry = json!({
+        "id":turn_id, "role":"user", "status":"pending", "finished":true,
+        "read":false, "timestamp":timestamp, "fileDiff":[],
+    });
     if !user_id.is_empty() {
-        map.insert("userId".to_string(), json!(user_id));
+        entry["userId"] = json!(user_id);
     }
     if let Some(author) = item.get("author").filter(|v| v.is_object()) {
-        map.insert("author".to_string(), author.clone());
+        entry["author"] = author.clone();
     }
     if let Some(cfg) = item.get("acpSessionConfig").filter(|v| !v.is_null()) {
-        map.insert("inputConfig".to_string(), cfg.clone());
+        entry["inputConfig"] = cfg.clone();
     }
     if let Some(intent) = item.get("e2eeIntent").and_then(Value::as_str) {
-        map.insert("e2eeIntent".to_string(), json!(intent));
+        entry["e2eeIntent"] = json!(intent);
         if let Some(derived) = item.get("derivedFrom").filter(|v| v.is_object()) {
-            map.insert("derivedFrom".to_string(), derived.clone());
+            entry["derivedFrom"] = derived.clone();
         }
     }
-    map.insert("fileDiff".to_string(), json!([]));
-    let mut entry = Value::Object(map);
     if let Some(items) = queued_turn_items_with_attachments(task, item.get("acpSessionConfig")) {
-        if let Some(obj) = entry.as_object_mut() {
-            obj.insert("items".to_string(), Value::Array(items));
-        }
+        entry["items"] = Value::Array(items);
+        (entry, None)
     } else {
         append_json_streaming_text(&mut entry, "text", task);
+        (entry, Some(task))
     }
-    entry
 }
 
 pub(super) fn queued_turn_items_with_attachments(
@@ -291,52 +289,6 @@ pub(super) fn queued_turn_items_with_attachments(
     }
     items.extend(attachments);
     Some(items)
-}
-
-fn append_loro_history_entry(
-    history: &LoroList,
-    item: &Value,
-    turn_id: &str,
-    timestamp: &str,
-) -> PortResult<()> {
-    let task = item.get("task").and_then(Value::as_str).unwrap_or("");
-    let user_id = item.get("userId").and_then(Value::as_str).unwrap_or("");
-    let map = history
-        .push_container(LoroMap::new())
-        .map_err(map_loro_err)?;
-    map.insert("id", turn_id).map_err(map_loro_err)?;
-    map.insert("role", "user").map_err(map_loro_err)?;
-    map.insert("status", "pending").map_err(map_loro_err)?;
-    map.insert("finished", true).map_err(map_loro_err)?;
-    map.insert("read", false).map_err(map_loro_err)?;
-    map.insert("timestamp", timestamp).map_err(map_loro_err)?;
-    if !user_id.is_empty() {
-        map.insert("userId", user_id).map_err(map_loro_err)?;
-    }
-    if let Some(author) = item.get("author").filter(|v| v.is_object()) {
-        map.insert("author", json_to_loro_value(author))
-            .map_err(map_loro_err)?;
-    }
-    if let Some(cfg) = item.get("acpSessionConfig").filter(|v| !v.is_null()) {
-        map.insert("inputConfig", json_to_loro_value(cfg))
-            .map_err(map_loro_err)?;
-    }
-    if let Some(intent) = item.get("e2eeIntent").and_then(Value::as_str) {
-        map.insert("e2eeIntent", intent).map_err(map_loro_err)?;
-        if let Some(derived) = item.get("derivedFrom").filter(|v| v.is_object()) {
-            map.insert("derivedFrom", json_to_loro_value(derived))
-                .map_err(map_loro_err)?;
-        }
-    }
-    map.insert_container("fileDiff", LoroList::new())
-        .map_err(map_loro_err)?;
-    if let Some(items) = queued_turn_items_with_attachments(task, item.get("acpSessionConfig")) {
-        map.insert("items", json_to_loro_value(&Value::Array(items)))
-            .map_err(map_loro_err)?;
-        Ok(())
-    } else {
-        append_streaming_text_item(&map, "text", task)
-    }
 }
 
 /// Match queueSourceFingerprint in session-backend.ts across daemon upgrades.
@@ -678,8 +630,9 @@ pub(super) fn promote_first_queued_message(
                 }
 
                 checkpoint(meta, "prepared", false)?;
+                let (entry, stream) =
+                    build_queued_user_entry(&head.value, &queued_turn_id, timestamp);
                 if is_roost {
-                    let entry = build_queued_user_entry(&head.value, &queued_turn_id, timestamp);
                     roost_append_raw_entry_locked(
                         hub,
                         workspace_id,
@@ -688,7 +641,7 @@ pub(super) fn promote_first_queued_message(
                         &_doc_guard,
                     )?;
                 } else {
-                    append_loro_history_entry(&history, &head.value, &queued_turn_id, timestamp)?;
+                    append_loro_history_entry(&history, &entry, stream)?;
                     commit_session_doc_delta(hub, workspace_id, &room, &doc, &before_vv)?;
                 }
                 // Both backends keep the source until publication succeeds.
@@ -718,8 +671,8 @@ pub(super) fn promote_first_queued_message(
 #[cfg(test)]
 mod tests {
     use super::super::{
-        mutate_loro_session_doc, read_loro_session_history_entries, roost_append_raw_entry,
-        roost_read_raw_entries, write_session_meta_entry,
+        json_to_loro_value, mutate_loro_session_doc, read_loro_session_history_entries,
+        roost_append_raw_entry, roost_read_raw_entries, write_session_meta_entry,
     };
     use super::*;
     use lody_ports::{LoroSessionDocMutation, MachineId};
@@ -1146,19 +1099,15 @@ mod tests {
                             &hub,
                             &ws,
                             sid,
-                            &build_queued_user_entry(&source, "turn-1", "T0"),
+                            &build_queued_user_entry(&source, "turn-1", "T0").0,
                         )
                         .unwrap();
                     } else {
                         let (room, doc) = load_session_doc(&hub, &ws, sid).unwrap();
                         let before = doc.oplog_vv();
-                        append_loro_history_entry(
-                            &doc.get_list("history"),
-                            &source,
-                            "turn-1",
-                            "T0",
-                        )
-                        .unwrap();
+                        let (entry, stream) = build_queued_user_entry(&source, "turn-1", "T0");
+                        append_loro_history_entry(&doc.get_list("history"), &entry, stream)
+                            .unwrap();
                         commit_session_doc_delta(&hub, &ws, &room, &doc, &before).unwrap();
                     }
                     update_loro_session_meta_fields(

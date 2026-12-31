@@ -224,8 +224,14 @@ pub enum AppCommand {
     },
     RegisterWorkspaceProject {
         workspace_id: WorkspaceId,
-        name: String,
+        /// Absent: a registered project keeps its name, a new one takes its folder's.
+        name: Option<String>,
         root_path: PathBuf,
+    },
+    RenameProject {
+        workspace_id: WorkspaceId,
+        local_project_id: LocalProjectId,
+        name: String,
     },
     DeleteProject {
         workspace_id: WorkspaceId,
@@ -493,6 +499,7 @@ impl AppCommand {
             | Self::CheckoutProjectBranch { workspace_id, .. }
             | Self::RegisterWorkspaceProject { workspace_id, .. }
             | Self::DeleteProject { workspace_id, .. }
+            | Self::RenameProject { workspace_id, .. }
             | Self::WithdrawQueuedInput { workspace_id, .. }
             | Self::ReportPreviewCandidate { workspace_id, .. } => Some(workspace_id),
             Self::ConfigureBackendProfile { .. }
@@ -896,6 +903,7 @@ pub enum AppResponse {
     },
     ProjectRegistered(LocalProjectRecord),
     ProjectDeleted(LocalProjectRecord),
+    ProjectRenamed(LocalProjectRecord),
     ProjectAddPrepared(PreparedProjectAdd),
     ProjectRemovalPreflight(LocalProjectRemovalPreflight),
     BrowseRootsListed(BrowseRootsInfo),

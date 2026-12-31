@@ -2817,4 +2817,6 @@ fn apply_clear_thread_goal_entries(
 #[cfg(test)]
 mod goal_tests;
 #[cfg(test)]
+mod peer_id_tests;
+#[cfg(test)]
 mod tests;

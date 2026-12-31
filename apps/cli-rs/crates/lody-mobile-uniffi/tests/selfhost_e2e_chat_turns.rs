@@ -693,14 +693,16 @@ fn chat_turns_journey() {
         wait_entered(&events, &hold_rq),
         "hold barrier never entered",
     );
-    let follow = call(
+    let follow_id = "0f1e2d3c-4b5a-4968-8776-655443322100";
+    let follow = send_turn(
         &client,
-        "sendTurn",
-        json!({ "sessionId": sid_rq, "machineId": machine, "text": "Roost follow-up" }),
+        json!({ "sessionId": sid_rq, "machineId": machine, "id": follow_id, "text": "Roost follow-up" }),
     );
     checks.check(
         "roost follow-up during an active turn is queued",
-        follow.as_ref().is_ok_and(|r| r["state"] == "queued"),
+        follow
+            .as_ref()
+            .is_ok_and(|r| r["state"] == "queued" && r["id"] == follow_id),
         format!("{follow:?}"),
     );
     std::fs::write(hold_rq.join("release"), b"go").expect("release roost hold");
@@ -755,12 +757,13 @@ fn chat_turns_journey() {
         format!("{cfg:?}"),
     );
     let role_id = "0f1e2d3c-4b5a-4968-8776-655443322102";
-    must(
+    let queued = send_turn(
         &client,
-        "sendTurn",
         json!({ "sessionId": sid_a, "machineId": machine, "id": role_id,
                 "text": "Use a Role", "agentRoleId": "role-reviewer" }),
-    );
+    )
+    .expect("queue the input to edit");
+    assert_eq!(queued["state"], "queued", "{queued}");
     let role = queue_item(role_id);
     let locked = must(
         &client,
@@ -790,12 +793,13 @@ fn chat_turns_journey() {
     );
 
     let steer_id = "0f1e2d3c-4b5a-4968-8776-655443322103";
-    must(
+    let queued = send_turn(
         &client,
-        "sendTurn",
         json!({ "sessionId": sid_a, "machineId": machine, "id": steer_id,
                 "text": "Steer into the running turn" }),
-    );
+    )
+    .expect("queue the input to Steer");
+    assert_eq!(queued["state"], "queued", "{queued}");
     let item = queue_item(steer_id);
     let before = session_raw(&client, &ws, sid_a);
     let active = active_turn_id(&before).expect("held assistant");

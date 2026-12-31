@@ -141,6 +141,13 @@ describe('AccountSettingsPure workspace General and Members', () => {
     );
   }
 
+  it('opens the invite form from the creation menu only for eligible members', async () => {
+    await renderWorkspace('members', { initialInviteOpen: true, hasAdminPermission: false });
+    expect(document.querySelector('#invite-email')).toBeNull();
+    await renderWorkspace('members', { initialInviteOpen: true, hasAdminPermission: true });
+    expect(document.querySelector('#invite-email')).not.toBeNull();
+  });
+
   it('keeps people off the General page', async () => {
     await renderWorkspace('workspace');
 

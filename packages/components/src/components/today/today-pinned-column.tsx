@@ -2,12 +2,13 @@ import { duration as sharedMotion, radius, space } from '@lody/ui/tokens/scales.
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import * as stylex from '@stylexjs/stylex';
 import { useAtom, useAtomValue, useSetAtom } from 'jotai';
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { navigationSidebarVisibleAtom } from '@/atoms/layout-state';
 import { withClassName } from '@/lib/stylex';
 import { WORKSPACE_FRAME_CSS } from '@/lib/workspace-frame';
 import { WINDOW_DRAG_EXEMPT_CLASS, WindowDragStrip } from '@/ui/window-drag-region';
+import { RailHeaderContext } from '../workspace-frame';
 import { DocumentStyle } from '../document-style';
 import {
   TODAY_COLUMN_MAX_WIDTH,
@@ -26,18 +27,19 @@ const styles = stylex.create({
     display: 'flex',
     minWidth: 0,
   },
+  // Keep the collapsing list behind Today, including its resize handle.
+  leadingColumn: { zIndex: 11 },
   // The page card's material and geometry (WorkspaceCard): a darker inset sheet
-  // with the same rim, radius and 4px window ground around it, so Today and the
+  // with the same rim, radius and 5px window ground around it, so Today and the
   // main page read as two pages rather than one fused panel.
   card: {
-    '--lody-frame-gutter': space[1],
     '--lody-frame-radius': radius.large,
     display: 'flex',
     flexDirection: 'column',
     flex: 1,
     minWidth: 0,
   },
-  // An 8px hit area centred on the 4px of window ground between this card and
+  // An 8px hit area centred on the 5px of window ground between this card and
   // the main one. It paints nothing at rest; resting on it (after a short
   // delay, so a passing pointer does not flash it), dragging it or focusing it
   // from the keyboard draws a 2px accent line down the middle of the gap, clear
@@ -46,7 +48,7 @@ const styles = stylex.create({
     position: 'absolute',
     top: 0,
     bottom: 0,
-    right: -2,
+    right: 'var(--lody-today-sash-right, -1.5px)',
     width: 8,
     cursor: 'col-resize',
     // Above the toolbar's drag header (20): the sash resizes along its whole
@@ -73,9 +75,8 @@ const styles = stylex.create({
 });
 
 /**
- * Today pinned next to the left sidebar, in its own page card beside the main
- * one (anchored to the sidebar like the main card, 4px of window ground
- * between the two cards). It keeps its own member/date state and stays mounted while the main
+ * Pinned Today leads the list inside the shared rail frame. Without a rail it
+ * follows the sidebar in a separate card. It keeps its member/date state while the main
  * area navigates. Behavior: specs/today-outline.md (Switch and entry).
  */
 export function TodayPinnedColumn() {
@@ -127,9 +128,10 @@ export function TodayPinnedCard(props: {
   sash?: ReactNode;
   children: ReactNode;
 }) {
+  const rail = useContext(RailHeaderContext);
   return (
     <section
-      {...stylex.props(styles.column)}
+      {...stylex.props(styles.column, rail?.todayFirst && styles.leadingColumn)}
       style={{ width: props.width }}
       aria-label={props.label}
       data-testid="today-column"
@@ -141,7 +143,6 @@ export function TodayPinnedCard(props: {
       <div
         className={`lody-workspace-card ${stylex.props(styles.card).className ?? ''}`}
         data-anchored={props.anchored}
-        data-today-card=""
       >
         {props.children}
       </div>

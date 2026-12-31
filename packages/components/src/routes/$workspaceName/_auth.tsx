@@ -50,6 +50,7 @@ import {
   useWorkspaceCloudMachinesSync,
 } from '../../hooks/use-workspace-cloud-machines';
 import { useOpenSettings } from '@/hooks/use-open-settings';
+import { PullRequestLinkStatusHost } from '@/hooks/use-pull-request-link-status';
 
 const AUTH_ROUTE_PUSH_LOGIN_IDLE_TIMEOUT_MS = 10_000;
 
@@ -86,6 +87,7 @@ function LocalPlatformLayoutContent({ workspaceName }: { workspaceName: string }
     <>
       {/* Same dock-badge / live-activity wiring as the cloud layout. */}
       <LodyLiveActivityHost workspaceName={workspaceName} />
+      <PullRequestLinkStatusLeaf />
       <WorkspaceSyncStuckReporter />
       <PreloadedMainLayout>
         <AuthenticatedWorkspaceContent />
@@ -328,6 +330,11 @@ function LodyLiveActivityHost({ workspaceName }: { workspaceName: string }) {
   return null;
 }
 
+function PullRequestLinkStatusLeaf() {
+  const { workspaceId } = useResolvedWorkspaceScope();
+  return <PullRequestLinkStatusHost workspaceId={workspaceId ?? null} />;
+}
+
 /** Billing preload is latency-only; its leaf contains a rejected query. */
 function BillingOverviewPreloadHost() {
   const user = useAtomValue(userAtom);
@@ -363,6 +370,7 @@ function AuthedLayoutContent({
   return (
     <>
       <LodyLiveActivityHost workspaceName={workspaceName} />
+      <PullRequestLinkStatusLeaf />
       <WorkspaceSyncStuckReporter />
       <BillingOverviewPreloadHost />
       <WorkspaceCloudMachinesSyncHost />

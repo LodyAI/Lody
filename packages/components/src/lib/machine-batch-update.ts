@@ -19,12 +19,15 @@ export type BatchMachineInput = {
   name: string;
   isOwn: boolean;
   isOnline: boolean;
+  os?: string;
   cliVersion?: string;
   supportsManagedUpdates: boolean;
   /** `machine/status` capability; null while unknown or unreadable. */
   lifecycle: MachineLifecycleCapability | null;
   /** The `machine/status` read itself failed (transport or timeout), not the capability. */
   probeFailed?: boolean;
+  /** The machine runs an Intel Mac build, which no newer release includes. */
+  intelMac?: boolean;
   runningSessionCount: number;
 };
 
@@ -53,6 +56,7 @@ export type BatchUnsupportedReason =
   | 'desktop'
   | 'foreground'
   | 'install'
+  | 'intel-mac'
   | 'unknown'
   /** The status read never reached the machine; nothing is known about its install. */
   | 'unreachable';
@@ -98,6 +102,7 @@ export function planMachineBatchUpdate(
       if (!latestVersion) return { ...row, kind: 'unsupported', reason: 'unknown' };
       if (!isCliVersionOutdated(machine.cliVersion, latestVersion))
         return { ...row, kind: 'up-to-date' };
+      if (machine.intelMac) return { ...row, kind: 'unsupported', reason: 'intel-mac' };
       if (machine.supportsManagedUpdates && machine.lifecycle?.canRemoteUpgrade === true)
         return { ...row, kind: 'update' };
       return {

@@ -381,6 +381,19 @@ export function ProviderSetupRow({
         ) : (
           <p {...stylex.props(styles.status, setup.status === 'failed' && styles.statusFailed)}>
             {statusText}
+            {setup.status === 'failed' && setup.failureDetail ? (
+              <span
+                style={{
+                  display: 'block',
+                  marginTop: 4,
+                  opacity: 0.85,
+                  fontFamily: 'var(--font-mono, ui-monospace, "SF Mono", Menlo, monospace)',
+                  overflowWrap: 'anywhere',
+                }}
+              >
+                {setup.failureDetail}
+              </span>
+            ) : null}
           </p>
         )}
         {machineSettingsActionVisible ? (

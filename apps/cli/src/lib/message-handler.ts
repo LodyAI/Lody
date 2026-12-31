@@ -27,6 +27,7 @@ import {
   resolveProjectFromSessionMeta,
   withAgentSessionDefaults,
 } from '@lody/shared';
+import { dispatchBotTriggersAction } from '@/automations/connectors/service';
 import type { BotChannelMediaStore } from '@/automations/connectors/types';
 import { createBotChannelMediaStore } from '@/lib/bot-channel-media-store';
 import { getDefaultGitHostService, handleMachineGitHostControl } from '@/lib/git-hosts';
@@ -163,6 +164,7 @@ import {
   LoroStreamsRpcResponseDispatcher,
   LORO_STREAMS_RPC_RETENTION_SECONDS,
   LORO_STREAMS_RPC_VERSION,
+  verifyBotTriggersOwnerProof,
   type LoroStreamsJsonStreamClient,
   type LocalProjectGitStateRpcResponse,
   type LocalProjectListBranchesRpcResponse,
@@ -5063,6 +5065,11 @@ export class MessageHandler {
                   listLocalProjects: () => this.listRegisteredLocalProjectsForGitHostDiscovery(),
                   allowMachineOwnerGitHubCredentials: false,
                 }),
+          controlBotTriggers:
+            this.encryptedAttachments || !authorize
+              ? undefined
+              : (operation, meta) =>
+                  this.verifyAndControlRemoteBotTriggers(operation, meta, authorize),
           controlAgentConfig: this.encryptedAttachments
             ? undefined
             : async (operation) => this.controlMachineAgents(operation),
@@ -9597,6 +9604,70 @@ export class MessageHandler {
   }
 
   /** The one place that changes this machine's Agents, whichever route a request took. */
+  private async controlBotTriggers(
+    operation: import('@lody/shared').MachineBotTriggersOperation,
+    actorUserId: string
+  ): Promise<import('@lody/shared').SessionBotTriggersResponse> {
+    return await dispatchBotTriggersAction(this.botRuntime.getTriggers(), operation, {
+      actorUserId,
+    });
+  }
+
+  /** Ordinary Streams carries no caller auth: verify operation-bound owner proof before dispatch. */
+  private async verifyAndControlRemoteBotTriggers(
+    operation: import('@lody/shared').MachineBotTriggersSealedOperation,
+    meta: {
+      readonly requestId: string;
+      readonly runtimeNonce: string;
+      readonly signal: AbortSignal;
+    },
+    authorize: import('@lody/loro-streams-rpc').BotTriggersOwnerAuthorizer
+  ): Promise<import('@lody/shared').SessionBotTriggersResponse> {
+    const sessionMeta = await this.resolveCodeCollabOwnerSessionMeta(operation.sessionId);
+    const parentId =
+      typeof sessionMeta?.parentSessionId === 'string'
+        ? (sessionMeta.parentSessionId as SessionId)
+        : undefined;
+    const parentMeta = parentId
+      ? await this.resolveCodeCollabOwnerSessionMeta(parentId)
+      : undefined;
+    const isChild =
+      parentId &&
+      parentMeta &&
+      sessionMeta &&
+      isContainedSession(
+        { ...sessionMeta, id: operation.sessionId },
+        { ...parentMeta, id: parentId }
+      );
+    const ownerMeta = isChild ? parentMeta : sessionMeta;
+    const verified = await verifyBotTriggersOwnerProof({
+      workspaceId: this.workspaceId,
+      machineId: this.machineId,
+      expectedOwnerUserId: this.userId,
+      requestId: meta.requestId,
+      runtimeNonce: meta.runtimeNonce,
+      ownerSessionId: isChild ? parentId : operation.sessionId,
+      localProjectId:
+        ownerMeta?.project?.kind === 'local' ? ownerMeta.project.localProjectId : undefined,
+      operation,
+      authorize,
+      signal: meta.signal,
+      now: getServerNow,
+    });
+    if (!verified.ok) {
+      return {
+        type: 'session/bot-triggers_response',
+        sessionId: operation.sessionId,
+        ok: false,
+        error: verified.error,
+      };
+    }
+    return await this.controlBotTriggers(
+      { sessionId: operation.sessionId, action: operation.action },
+      verified.subjectUserId
+    );
+  }
+
   private controlMachineAgents(operation: AgentConfigControlOperation): AgentConfigControlResult {
     const store = getBoundMachineAgentStore(this.workspaceDocument.repo, this.machineId);
     if (!store) throw new Error('This machine does not own its Agents in this workspace');
@@ -10059,7 +10130,7 @@ export class MessageHandler {
   async handleLocalMachineRpc(
     request: LocalMachineRpcRequestValidated,
     signal?: AbortSignal,
-    options?: { allowMachineOwnerGitHubCredentials?: boolean }
+    options?: { allowMachineOwnerGitHubCredentials?: boolean; verifiedActorUserId?: string }
   ): Promise<LocalMachineRpcResponse> {
     if (!isPluginMachineRequest(request) && isCodeCollabV3Method(request.method)) {
       const reader = this.collabReads;
@@ -10317,7 +10388,7 @@ export class MessageHandler {
   private async dispatchLocalMachineRpc(
     request: Exclude<LocalMachineRpcRequestValidated, PluginMachineRequest>,
     signal?: AbortSignal,
-    options?: { allowMachineOwnerGitHubCredentials?: boolean }
+    options?: { allowMachineOwnerGitHubCredentials?: boolean; verifiedActorUserId?: string }
   ): Promise<LocalMachineRpcResult> {
     const assertOwner = async (sessionId: SessionId): Promise<void> => {
       if (!request.ownerSessionId) {
@@ -10956,6 +11027,19 @@ export class MessageHandler {
           allowMachineOwnerGitHubCredentials: options?.allowMachineOwnerGitHubCredentials ?? true,
           signal,
         });
+      case 'machine/bot-triggers': {
+        if (
+          request.ownerSessionId ||
+          request.workspaceId !== this.workspaceId ||
+          request.machineId !== this.machineId
+        ) {
+          throw new Error('Bot trigger scope mismatch');
+        }
+        return await this.controlBotTriggers(
+          request.params,
+          options?.verifiedActorUserId ?? this.userId
+        );
+      }
       case 'machine/pi-extensions':
         return await this.executionService.listMachinePiExtensions(
           request.params.configId as AgentConfigId | undefined
@@ -15197,18 +15281,21 @@ export class MessageHandler {
       }
 
       const addedProject = this.localProjectControlService.prepareProject(request.rootPath);
-      await this.upsertLocalProjectMetaInCurrentWorkspace({
-        localProjectId: addedProject.localProjectId,
-        name: addedProject.name,
-        rootPath: addedProject.rootPath,
-      });
+      const stored = await this.upsertLocalProjectMetaInCurrentWorkspace(
+        {
+          localProjectId: addedProject.localProjectId,
+          name: addedProject.name,
+          rootPath: addedProject.rootPath,
+        },
+        request.name
+      );
 
       return {
         ok: true,
         type: 'local-project/add',
         result: {
           localProjectId: addedProject.localProjectId,
-          name: addedProject.name,
+          name: stored.name,
           rootPath: addedProject.rootPath,
           workspaceIds: [this.workspaceId],
         },
@@ -15268,11 +15355,10 @@ export class MessageHandler {
     return rootPaths as Record<LocalProjectId, string>;
   }
 
-  private async upsertLocalProjectMetaInCurrentWorkspace(entry: {
-    localProjectId: LocalProjectId;
-    name: string;
-    rootPath: string;
-  }): Promise<void> {
+  private async upsertLocalProjectMetaInCurrentWorkspace(
+    entry: { localProjectId: LocalProjectId; name: string; rootPath: string },
+    requestedName?: string
+  ): Promise<{ name: string }> {
     const existing = await readMachineLocalProjects(
       this.workspaceDocument.repo,
       this.workspaceId,
@@ -15281,14 +15367,14 @@ export class MessageHandler {
     const previous = existing[entry.localProjectId];
     const nowMs = getServerNow();
 
-    await upsertMachineLocalProject(
+    return await upsertMachineLocalProject(
       this.workspaceDocument.repo,
       this.workspaceId,
       this.machineId,
       {
         ...(previous ?? {}),
         id: entry.localProjectId,
-        name: entry.name,
+        name: previous?.name ?? entry.name,
         rootPath: entry.rootPath,
         createdAtMs: previous?.createdAtMs ?? nowMs,
         lastOpenedAtMs: nowMs,
@@ -15299,6 +15385,7 @@ export class MessageHandler {
         reason: 'local-project-add',
         refreshGitHubRemote: true,
         standaloneVisible: true,
+        name: requestedName,
       }
     );
   }

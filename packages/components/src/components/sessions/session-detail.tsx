@@ -160,11 +160,7 @@ import {
 } from '@/components/terminal/terminal-controller';
 import { useMacWindowControlsOverPage } from '@/hooks/use-mac-window-controls';
 import { isElectronRenderer } from '@/lib/electron';
-import {
-  useMacTrafficLightRowPadStyle,
-  useWindowsCaptionPadStyle,
-  useWindowsCaptionRowPadStyle,
-} from '@/ui/window-drag-region';
+import { useWindowsCaptionPadStyle } from '@/ui/window-drag-region';
 import {
   getZenAwarePanelToggleState,
   mainPageAtWindowEdgeAtom,
@@ -465,7 +461,10 @@ import {
 import { useCodeCollabRequestedRole } from '@/hooks/use-code-collab-requested-role';
 import { resolveEffectiveCodeCollabWorkspaceId } from '@/lib/code-collab-workspace-id';
 import { LoadingPlaceholder } from '@/components/loading-placeholder';
-import { DesktopSessionDetailLayout } from './desktop-session-detail-layout';
+import {
+  DesktopSessionDetailLayout,
+  useDesktopConversationHeaderStyle,
+} from './desktop-session-detail-layout';
 import { TerminalDockHost } from '@/components/terminal-dock-host';
 import {
   resolveSessionDetailPresenceState,
@@ -960,7 +959,7 @@ const detailStyles = stylex.create({
       insetBlock: 0,
       left: 0,
       zIndex: 21,
-      width: '1px',
+      width: 'var(--lody-pane-divider-width, 1px)',
       pointerEvents: 'none',
       backgroundColor: 'hsl(var(--border) / 0.7)',
       transformOrigin: 'left',
@@ -1012,13 +1011,6 @@ const detailStyles = stylex.create({
     overflow: 'hidden',
   },
   sideTabBar: {
-    height: '44px',
-    borderBottomWidth: '1px',
-    borderBottomStyle: 'solid',
-    borderBottomColor: {
-      default: 'hsl(var(--border) / 0.5)',
-      [stylex.when.ancestor('[data-lody-action-active="true"]')]: 'hsl(var(--primary))',
-    },
     backgroundColor: 'hsl(var(--background))',
   },
   parentActiveScope: {
@@ -1026,9 +1018,6 @@ const detailStyles = stylex.create({
       default: null,
       [stylex.when.ancestor('[data-lody-action-active="true"]')]: 'inset 0 -1px 0 var(--primary)',
     },
-  },
-  topBarHeight: {
-    height: '44px',
   },
   topBarMacInset: {
     paddingInlineStart: '4.5rem',
@@ -1358,6 +1347,42 @@ function SessionChatSurface({
   );
 }
 
+/**
+ * Isolates left-sidebar visibility and macOS titlebar inset subscriptions so
+ * toggling the navigation sidebar only re-renders the tab bar instead of the
+ * enclosing `SessionDetail` tree.
+ */
+function SessionDetailTopBar({
+  hostBotId,
+  xstyle,
+  ...tabBarProps
+}: Omit<Parameters<typeof SessionTabBar>[0], 'leftSlot'> & {
+  hostBotId?: string | null;
+}) {
+  const isLeftSidebarHidden = useAtomValue(mainPageAtWindowEdgeAtom);
+  const hasMacOSTitlebarInset = useMacWindowControlsOverPage();
+  const showNavigationSidebar = useSetAtom(showNavigationSidebarAtom);
+  const leftSidebarExpandButton = isLeftSidebarHidden ? (
+    <SidebarHistoryControls onToggleSidebar={() => showNavigationSidebar()} />
+  ) : null;
+  return (
+    <SessionTabBar
+      {...tabBarProps}
+      leftSlot={
+        hostBotId ? (
+          <>
+            {leftSidebarExpandButton}
+            <BotHostCrumb botId={hostBotId} />
+          </>
+        ) : (
+          leftSidebarExpandButton
+        )
+      }
+      xstyle={[xstyle, isLeftSidebarHidden && hasMacOSTitlebarInset && detailStyles.topBarMacInset]}
+    />
+  );
+}
+
 const SessionDetail = ({
   sessionId,
   urlTab,
@@ -1389,22 +1414,9 @@ const SessionDetail = ({
   const isZenLayoutMode = useAtomValue(zenLayoutModeAtom);
   const setZenLayoutMode = useSetAtom(zenLayoutModeAtom);
   const hidesBillingUi = isMobile || isNativeAppShell();
-  const hasMacOSTitlebarInset = useMacWindowControlsOverPage();
   const { openSettings } = useOpenSettings();
   const windowsCaptionPadStyle = useWindowsCaptionPadStyle();
-  const windowsCaptionRowPadStyle = useWindowsCaptionRowPadStyle();
-  const windowsCaptionBorderedRowPadStyle = useWindowsCaptionRowPadStyle({
-    bottomBorder: true,
-  });
-  const macTrafficLightRowPadStyle = useMacTrafficLightRowPadStyle({
-    insideWorkspaceFrame: true,
-    includeDesktopWeb: true,
-  });
-  const macTrafficLightBorderedRowPadStyle = useMacTrafficLightRowPadStyle({
-    bottomBorder: true,
-    insideWorkspaceFrame: true,
-    includeDesktopWeb: true,
-  });
+  const headerStyle = useDesktopConversationHeaderStyle();
   const [desktopToolbarContainer, setDesktopToolbarContainer] = useState<HTMLElement | null>(null);
   const chatRefsMap = useRef<
     Map<string, SessionChatInterfaceHandle | DraftSessionChatInterfaceHandle | null>
@@ -1670,9 +1682,6 @@ const SessionDetail = ({
   const workspaceSlug = routeTargetWorkspaceSlug ?? atomWorkspaceSlug;
   const pendingSessionLink = useAtomValue(pendingSessionLinkAtom);
   const clearPendingSessionLink = useSetAtom(pendingSessionLinkAtom);
-  // Hidden sidebar and no pinned Today in front: this page owns the window's left edge.
-  const isLeftSidebarHidden = useAtomValue(mainPageAtWindowEdgeAtom);
-  const showNavigationSidebar = useSetAtom(showNavigationSidebarAtom);
   const exportAllowed = useWorkspaceFeature('export');
   const previewAllowed = useWorkspaceFeature('remote-preview');
   const runtimeInitializing = useAtomValue(runtimeInitializingAtom);
@@ -9182,11 +9191,6 @@ const SessionDetail = ({
     ? { main: 64, sidebar: 36 }
     : { main: 56, sidebar: 44 };
 
-  // The hidden sidebar's own header controls: Toggle, Back and Forward.
-  const leftSidebarExpandButton = isLeftSidebarHidden ? (
-    <SidebarHistoryControls onToggleSidebar={() => showNavigationSidebar()} />
-  ) : null;
-
   const desktopHeaderToolbar = (
     <>
       <BotFollowingButton session={activeSession} />
@@ -9206,7 +9210,7 @@ const SessionDetail = ({
       ? { ...activeSession, isTabClosed: false }
       : activeSession;
   const tabBar = (
-    <SessionTabBar
+    <SessionDetailTopBar
       variant="session"
       parentSession={tabBarParentSession}
       childSessions={visibleChildSessions}
@@ -9221,28 +9225,11 @@ const SessionDetail = ({
       onTabRestore={handleTabRestore}
       onTabReorder={handleSessionTabReorder}
       onMentionSession={handleInsertDroppedSessionMention}
-      leftSlot={
-        hostBotId ? (
-          <>
-            {leftSidebarExpandButton}
-            <BotHostCrumb botId={hostBotId} />
-          </>
-        ) : (
-          leftSidebarExpandButton
-        )
-      }
+      hostBotId={hostBotId}
       rightSlot={desktopHeaderToolbar}
       xstyle={[
-        detailStyles.topBarHeight,
+        headerStyle,
         detailStyles.parentActiveScope,
-        isLeftSidebarHidden && hasMacOSTitlebarInset && detailStyles.topBarMacInset,
-        // The macOS traffic lights sit over the LEFT sidebar (or, when it is
-        // collapsed, over the horizontally-cleared `pl-[4.5rem]` gap below),
-        // never over this top bar. The row begins below WorkspaceCard's thin
-        // top rim, so its frame-aware pad lifts controls onto the same y=23
-        // centreline without removing their visual clearance from the card.
-        macTrafficLightRowPadStyle,
-        windowsCaptionRowPadStyle,
         !isSidebarVisible && windowsCaptionPadStyle,
       ]}
     />
@@ -9623,8 +9610,7 @@ const SessionDetail = ({
   });
 
   // White reading surface (not bg-sidebar): the file editor/monaco canvas is
-  // pure white, so a gray panel shell left a two-tone mismatch. Full-bleed
-  // panel with a left hairline against the conversation.
+  // pure white, so a gray panel shell left a two-tone mismatch.
   const desktopSecondaryPanel = (
     <div
       data-lody-session-tab-region="side-panel"
@@ -9667,11 +9653,8 @@ const SessionDetail = ({
         endSlot={sidebarToggleButton}
         xstyle={[
           detailStyles.sideTabBar,
-          // Right panel is never under the macOS traffic lights (top-left) —
-          // it must not reserve the titlebar inset the left sidebar needs. It
-          // still shares the traffic-light centerline with the main tab bar.
-          macTrafficLightBorderedRowPadStyle,
-          windowsCaptionBorderedRowPadStyle,
+          headerStyle,
+          detailStyles.parentActiveScope,
           windowsCaptionPadStyle,
         ]}
       />

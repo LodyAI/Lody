@@ -53,19 +53,8 @@ pub(super) fn build_turn_input_config(
     );
     cfg.insert("chainDepth".to_string(), json!(0));
 
-    let mut blocks = Vec::new();
-    if !composed_text.is_empty() {
-        let mut text_blk = Map::new();
-        text_blk.insert("type".to_string(), json!("text"));
-        text_blk.insert("text".to_string(), json!(composed_text));
-        if !spans.is_empty()
-            && let Ok(spans_val) = serde_json::to_value(spans)
-        {
-            text_blk.insert("spans".to_string(), spans_val);
-        }
-        blocks.push(Value::Object(text_blk));
-    }
-    blocks.extend(attachments.iter().cloned());
+    let blocks =
+        lody_mobile_projection::input_blocks(composed_text, spans, attachments.iter().cloned());
     cfg.insert("inputBlocks".to_string(), Value::Array(blocks));
 
     if let Some(v) = parsed
@@ -534,70 +523,26 @@ pub(super) type MqMutationPlan = (
     Option<String>,
 );
 
-/// `manageMessageQueue.save` fields the shared params type does not model yet.
-#[derive(Debug, Default, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct SaveExtras {
-    /// `original:{n}` or `kept:{n}` ids of the queued item's existing attachments to keep.
-    #[serde(default)]
-    pub(super) retained_ids: Option<Vec<String>>,
-    /// New attachment blocks sent by iOS Swift (`SessionController+Queue.swift` uses `"attachments"`).
-    #[serde(default)]
-    pub(super) attachments: Option<Vec<Value>>,
-    #[serde(default)]
-    pub(super) fast_mode: Option<bool>,
-    #[serde(default)]
-    pub(super) speed_tier: Option<String>,
-    #[serde(default)]
-    pub(super) plan_mode: Option<bool>,
-    /// True when the raw JSON explicitly set `"agentRoleId": null` (bare `null` from iOS Swift,
-    /// which `Option<ClearableString>` otherwise collapses into `None`).
-    #[serde(skip)]
-    pub(super) clear_agent_role_id: bool,
-    /// True when the raw JSON explicitly set `"modelId": null`.
-    #[serde(skip)]
-    pub(super) clear_model_id: bool,
-    /// True when the raw JSON explicitly set `"reasoningEffort": null`.
-    #[serde(skip)]
-    pub(super) clear_reasoning_effort: bool,
-}
-
-/// Keeps the retained subset of a queued item's attachments, rejecting unknown ids.
-fn retain_queued_attachments(original: Vec<Value>, retained: &[String]) -> PortResult<Vec<Value>> {
-    let invalid = || PortError::new(PortErrorKind::InvalidInput, "invalid_attachment");
-    let mut keep = vec![false; original.len()];
-    for rid in retained {
-        let idx = rid
-            .strip_prefix("original:")
-            .and_then(|n| n.parse::<usize>().ok())
-            .filter(|&n| n < original.len())
-            .ok_or_else(invalid)?;
-        if std::mem::replace(&mut keep[idx], true) {
-            return Err(invalid());
-        }
-    }
-    Ok(original
-        .into_iter()
-        .zip(keep)
-        .filter_map(|(block, k)| k.then_some(block))
-        .collect())
-}
-
-pub(super) fn edited_queue_body(
+pub(super) fn apply_queue_edit(
     parsed: &ManageMessageQueueParams,
-    save_extras: &SaveExtras,
-    existing: &Value,
-) -> PortResult<lody_ports::input_queue::QueueBody> {
+    cfg: &mut Map<String, Value>,
+    replace_blocks: bool,
+) -> PortResult<String> {
     let ManageMessageQueueParams::Save {
         text,
         quotes,
+        retained_ids,
         attachment_blocks,
+        attachments,
+        config_changed,
         model_id,
         mode_id,
         reasoning_effort,
         reasoning_effort_config_id,
+        fast_mode,
+        speed_tier,
+        plan_mode,
         config_option_values,
-        agent_role_id,
         ..
     } = parsed
     else {
@@ -606,68 +551,94 @@ pub(super) fn edited_queue_body(
             "expected queue edit",
         ));
     };
-    if let Some(opts) = config_option_values
-        && let Err(err) = validate_config_option_values(opts)
-    {
-        return Err(PortError::new(PortErrorKind::InvalidInput, err));
+    let invalid = |code: &'static str| PortError::new(PortErrorKind::InvalidInput, code);
+    if let Some(opts) = config_option_values {
+        validate_config_option_values(opts).map_err(invalid)?;
     }
-    let validated_att =
-        normalize_and_validate_attachments(attachment_blocks.as_deref(), None, None, None)
-            .map_err(|code| PortError::new(PortErrorKind::InvalidInput, code))?;
+    if text.trim().chars().count() > 32_000 {
+        return Err(invalid("invalid_message"));
+    }
+    let added = normalize_and_validate_attachments(
+        attachment_blocks.as_deref(),
+        attachments.as_deref(),
+        None,
+        None,
+    )
+    .map_err(invalid)?;
+    let mut original = match cfg.remove("inputBlocks") {
+        Some(Value::Array(blocks)) => blocks,
+        _ => Vec::new(),
+    };
+    original.retain(|block| block.is_object() && block["type"] != "text");
+    let mut files = if let Some(ids) = retained_ids {
+        // The editor orders its selection. Take each source once, even across ID aliases.
+        let mut selected = Vec::with_capacity(ids.len());
+        for id in ids {
+            let block = id
+                .strip_prefix("kept:")
+                .or_else(|| id.strip_prefix("original:"))
+                .and_then(|raw| raw.parse::<usize>().ok())
+                .and_then(|idx| original.get_mut(idx))
+                .filter(|block| !block.is_null())
+                .ok_or_else(|| invalid("invalid_attachment"))?;
+            selected.push(block.take());
+        }
+        selected
+    } else if replace_blocks && attachment_blocks.is_some() {
+        Vec::new()
+    } else {
+        original
+    };
+    files.extend(added);
+    for file in &mut files {
+        lody_mobile_projection::strip_null_optional_attachment_keys(file);
+    }
+    lody_mobile_projection::check_attachment_limits(&files).map_err(invalid)?;
+    let (prompt, spans) = append_message_quotes(
+        text.trim(),
+        Vec::new(),
+        quotes.as_deref().unwrap_or_default(),
+    );
+    if prompt.is_empty() && files.is_empty() {
+        return Err(invalid("empty_message"));
+    }
+    let task = build_queue_task_preview(&prompt, &files);
+    let blocks = lody_mobile_projection::input_blocks(&prompt, &spans, files);
+    cfg.insert("prompt".to_string(), Value::String(prompt));
+    cfg.insert("inputBlocks".to_string(), Value::Array(blocks));
+    if *config_changed != Some(false) {
+        apply_full_run_config(
+            cfg,
+            model_id.as_ref(),
+            mode_id.as_deref(),
+            reasoning_effort.as_ref(),
+            reasoning_effort_config_id.as_deref(),
+            *fast_mode,
+            speed_tier.as_deref(),
+            *plan_mode,
+            config_option_values.as_ref(),
+        );
+    }
+    Ok(task)
+}
 
+pub(super) fn edited_queue_body(
+    parsed: &ManageMessageQueueParams,
+    existing: &Value,
+) -> PortResult<lody_ports::input_queue::QueueBody> {
     let mut cfg = existing
         .get("acpSessionConfig")
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-
-    let quotes_slice = quotes.as_deref().unwrap_or(&[]);
-    let (composed, spans) = append_message_quotes(text.trim(), Vec::new(), quotes_slice);
-    let original_attachments = existing
-        .pointer("/acpSessionConfig/inputBlocks")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter(|b| b.get("type").and_then(Value::as_str) != Some("text"))
-                .cloned()
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let mut effective_attachments = match &save_extras.retained_ids {
-        Some(retained) => {
-            let mut kept = retain_queued_attachments(original_attachments, retained)?;
-            kept.extend(validated_att);
-            kept
-        }
-        None if validated_att.is_empty() && attachment_blocks.is_none() => original_attachments,
-        None => validated_att,
-    };
-    for blk in &mut effective_attachments {
-        lody_mobile_projection::strip_null_optional_attachment_keys(blk);
-    }
-    lody_mobile_projection::check_attachment_limits(&effective_attachments)
-        .map_err(|code| PortError::new(PortErrorKind::InvalidInput, code))?;
-    if composed.is_empty() && effective_attachments.is_empty() {
-        return Err(PortError::new(PortErrorKind::InvalidInput, "empty_message"));
-    }
-    let mut blocks = Vec::new();
-    if !composed.is_empty() {
-        let mut tb = Map::new();
-        tb.insert("type".to_string(), json!("text"));
-        tb.insert("text".to_string(), json!(composed));
-        if !spans.is_empty()
-            && let Ok(spans_val) = serde_json::to_value(&spans)
-        {
-            tb.insert("spans".to_string(), spans_val);
-        }
-        blocks.push(Value::Object(tb));
-    }
-    blocks.extend(effective_attachments.iter().cloned());
-    cfg.insert("prompt".to_string(), Value::String(composed.clone()));
-    cfg.insert("inputBlocks".to_string(), Value::Array(blocks));
-    let current_task = build_queue_task_preview(&composed, &effective_attachments);
-
-    if let Some(role) = agent_role_id {
+    let task = apply_queue_edit(parsed, &mut cfg, true)?;
+    if let ManageMessageQueueParams::Save {
+        agent_role_id: Some(role),
+        config_changed,
+        ..
+    } = parsed
+        && *config_changed != Some(false)
+    {
         let next_role = role
             .as_deref()
             .map(lody_core::js_trim)
@@ -684,28 +655,76 @@ pub(super) fn edited_queue_body(
         cfg.remove("agentRoleRevision");
         cfg.remove("agentRoleSnapshot");
     }
-    apply_full_run_config(
-        &mut cfg,
-        model_id.as_ref(),
-        mode_id.as_deref(),
-        reasoning_effort.as_ref(),
-        reasoning_effort_config_id.as_deref(),
-        save_extras.fast_mode,
-        save_extras.speed_tier.as_deref(),
-        save_extras.plan_mode,
-        config_option_values.as_ref(),
-    );
-
     Ok(lody_ports::input_queue::QueueBody {
-        task: current_task,
+        task,
         acp_session_config: Value::Object(cfg),
         user_name: existing["userName"].as_str().map(String::from),
     })
 }
 
+pub(super) fn queue_remove_ops(idx: usize, mq: &[Value], root: &Value) -> Vec<Value> {
+    let mut ops = vec![json!({
+        "op": "arr_splice", "path": ["mq"], "at": idx, "del": 1, "items": []
+    })];
+    if root["meta"]["queuePaused"] == true
+        && !mq
+            .iter()
+            .enumerate()
+            .any(|(i, item)| i != idx && item["paused"] == true)
+    {
+        ops.push(json!({"op":"set", "path":["meta","queuePaused"], "value":false}));
+    }
+    ops
+}
+
+pub(super) fn queue_order_ops(
+    mq: &[Value],
+    ordered_ids: &[String],
+    matches: impl Fn(&Value, usize, &str) -> bool,
+) -> Vec<Value> {
+    // IDs are resolved against the initial list. Moves refer to its evolving positions.
+    let mut order: Vec<_> = (0..mq.len()).collect();
+    let mut used = vec![false; mq.len()];
+    let mut ops = Vec::new();
+    let mut to = 0;
+    for id in ordered_ids {
+        let Some(from) = order.iter().position(|&idx| matches(&mq[idx], idx, id)) else {
+            continue;
+        };
+        if std::mem::replace(&mut used[order[from]], true) {
+            continue;
+        }
+        if from != to {
+            ops.push(json!({"op":"move", "from":["mq",from], "to":["mq",to]}));
+            let idx = order.remove(from);
+            order.insert(to, idx);
+        }
+        to += 1;
+    }
+    ops
+}
+
+pub(super) fn queue_edit_ops(idx: usize, started_at: Option<u64>) -> [Value; 2] {
+    [
+        json!({"op":"set", "path":["mq",idx,"isEditing"], "value":started_at.is_some()}),
+        match started_at {
+            Some(at) => json!({"op":"set", "path":["mq",idx,"editingStartedAt"], "value":at}),
+            None => json!({"op":"unset", "path":["mq",idx,"editingStartedAt"]}),
+        },
+    ]
+}
+
+pub(super) fn queue_save_ops(idx: usize, task: &str, config: &Value) -> Vec<Value> {
+    let mut ops = vec![
+        json!({"op":"set", "path":["mq",idx,"task"], "value":task}),
+        json!({"op":"set", "path":["mq",idx,"acpSessionConfig"], "value":config}),
+    ];
+    ops.extend(queue_edit_ops(idx, None));
+    ops
+}
+
 pub(super) fn plan_mq_mutation(
     parsed: &ManageMessageQueueParams,
-    save_extras: &SaveExtras,
     mq: &[Value],
     now_ms: u64,
     root_val: &Value,
@@ -721,56 +740,11 @@ pub(super) fn plan_mq_mutation(
             let Some(idx) = find_idx(item_id) else {
                 return Ok((vec![], ManageMessageQueueResultState::Gone, None, None));
             };
-            let mut ops = vec![json!({
-                "op": "arr_splice",
-                "path": ["mq"],
-                "at": idx,
-                "del": 1,
-                "items": [],
-            })];
-            let has_remaining_paused = mq.iter().enumerate().any(|(i, item)| {
-                i != idx && item.get("paused").and_then(Value::as_bool) == Some(true)
-            });
-            if !has_remaining_paused
-                && root_val
-                    .get("meta")
-                    .and_then(|m| m.get("queuePaused"))
-                    .and_then(Value::as_bool)
-                    == Some(true)
-            {
-                ops.push(json!({
-                    "op": "set",
-                    "path": ["meta", "queuePaused"],
-                    "value": false,
-                }));
-            }
+            let ops = queue_remove_ops(idx, mq, root_val);
             Ok((ops, ManageMessageQueueResultState::Ok, None, None))
         }
         ManageMessageQueueParams::Reorder { ordered_ids, .. } => {
-            if mq.is_empty() || ordered_ids.is_empty() {
-                return Ok((vec![], ManageMessageQueueResultState::Ok, None, None));
-            }
-            let mut cur_indices: Vec<usize> = (0..mq.len()).collect();
-            let mut ops = Vec::new();
-            let mut target_pos = 0usize;
-            for desired_id in ordered_ids {
-                let Some(found_pos) = cur_indices
-                    .iter()
-                    .position(|&orig| mq_item_matches_id(&mq[orig], orig, desired_id))
-                else {
-                    continue;
-                };
-                if found_pos != target_pos {
-                    ops.push(json!({
-                        "op": "move",
-                        "from": ["mq", found_pos],
-                        "to": ["mq", target_pos],
-                    }));
-                    let moved = cur_indices.remove(found_pos);
-                    cur_indices.insert(target_pos, moved);
-                }
-                target_pos += 1;
-            }
+            let ops = queue_order_ops(mq, ordered_ids, mq_item_matches_id);
             Ok((ops, ManageMessageQueueResultState::Ok, None, None))
         }
         ManageMessageQueueParams::Lock { item_id, .. } => {
@@ -778,18 +752,7 @@ pub(super) fn plan_mq_mutation(
                 return Ok((vec![], ManageMessageQueueResultState::Gone, None, None));
             };
             Ok((
-                vec![
-                    json!({
-                        "op": "set",
-                        "path": ["mq", idx, "isEditing"],
-                        "value": true,
-                    }),
-                    json!({
-                        "op": "set",
-                        "path": ["mq", idx, "editingStartedAt"],
-                        "value": now_ms,
-                    }),
-                ],
+                queue_edit_ops(idx, Some(now_ms)).to_vec(),
                 ManageMessageQueueResultState::Ok,
                 None,
                 None,
@@ -800,17 +763,7 @@ pub(super) fn plan_mq_mutation(
                 return Ok((vec![], ManageMessageQueueResultState::Gone, None, None));
             };
             Ok((
-                vec![
-                    json!({
-                        "op": "set",
-                        "path": ["mq", idx, "isEditing"],
-                        "value": false,
-                    }),
-                    json!({
-                        "op": "unset",
-                        "path": ["mq", idx, "editingStartedAt"],
-                    }),
-                ],
+                queue_edit_ops(idx, None).to_vec(),
                 ManageMessageQueueResultState::Ok,
                 None,
                 None,
@@ -821,29 +774,9 @@ pub(super) fn plan_mq_mutation(
                 return Ok((vec![], ManageMessageQueueResultState::Gone, None, None));
             };
             let existing = &mq[idx];
-            let body = edited_queue_body(parsed, save_extras, existing)?;
+            let body = edited_queue_body(parsed, existing)?;
             Ok((
-                vec![
-                    json!({
-                        "op": "set",
-                        "path": ["mq", idx, "task"],
-                        "value": body.task,
-                    }),
-                    json!({
-                        "op": "set",
-                        "path": ["mq", idx, "acpSessionConfig"],
-                        "value": body.acp_session_config,
-                    }),
-                    json!({
-                        "op": "set",
-                        "path": ["mq", idx, "isEditing"],
-                        "value": false,
-                    }),
-                    json!({
-                        "op": "unset",
-                        "path": ["mq", idx, "editingStartedAt"],
-                    }),
-                ],
+                queue_save_ops(idx, &body.task, &body.acp_session_config),
                 ManageMessageQueueResultState::Ok,
                 None,
                 None,
@@ -854,22 +787,8 @@ pub(super) fn plan_mq_mutation(
                 return Ok((vec![], ManageMessageQueueResultState::Gone, None, None));
             };
             let turn_id = mq_item_turn_id(&mq[idx]).map(ToOwned::to_owned);
-            let mut ops = vec![
-                json!({
-                    "op": "set",
-                    "path": ["mq", idx, "paused"],
-                    "value": false,
-                }),
-                json!({
-                    "op": "set",
-                    "path": ["mq", idx, "isEditing"],
-                    "value": false,
-                }),
-                json!({
-                    "op": "unset",
-                    "path": ["mq", idx, "editingStartedAt"],
-                }),
-            ];
+            let mut ops = vec![json!({"op":"set", "path":["mq",idx,"paused"], "value":false})];
+            ops.extend(queue_edit_ops(idx, None));
             if idx > 0 {
                 ops.push(json!({
                     "op": "move",

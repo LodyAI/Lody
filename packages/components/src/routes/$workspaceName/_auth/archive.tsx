@@ -1,7 +1,7 @@
 import { createFileRoute } from '@tanstack/react-router';
-import { lazy } from 'react';
+import { lazy, useRef } from 'react';
 import { RouteSuspense } from '@/components/route-suspense';
-import { loadArchiveView } from '@/lib/workspace-route-code';
+import { loadArchiveView, peekArchiveView } from '@/lib/workspace-route-code';
 
 const LazyArchiveView = lazy(loadArchiveView);
 
@@ -10,9 +10,10 @@ export const Route = createFileRoute('/$workspaceName/_auth/archive')({
 });
 
 function ArchiveRoute() {
+  const ArchiveView = useRef(peekArchiveView() ?? LazyArchiveView).current;
   return (
     <RouteSuspense>
-      <LazyArchiveView />
+      <ArchiveView />
     </RouteSuspense>
   );
 }

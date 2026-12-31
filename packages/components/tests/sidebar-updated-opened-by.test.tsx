@@ -265,9 +265,7 @@ describe('SidebarUpdatedSessionList opened-by rendering', () => {
     expect(onSelectItem).not.toHaveBeenCalled();
   });
 
-  it('keeps the connectors on a working or unread child and puts status at the row end', () => {
-    // `opened-1` is working and `opened-2` is unread: the rows most likely to be
-    // watched are exactly the ones that used to lose their ├/└ to a status mark.
+  it('keeps child connectors and working status but hides stale child unread marks', () => {
     render(makeOpenerItems());
 
     const rowOf = (id: string) => container?.querySelector(`[data-sidebar-updated-id="${id}"]`);
@@ -291,7 +289,7 @@ describe('SidebarUpdatedSessionList opened-by rendering', () => {
     ).not.toBeNull();
     expect(
       rowOf('opened-2')?.querySelector('[data-session-row-end-slot] [data-session-row-indicator]')
-    ).not.toBeNull();
+    ).toBeNull();
     expect(
       rowOf('opened-3')?.querySelector('[data-session-row-end-slot] [data-session-row-indicator]')
     ).toBeNull();

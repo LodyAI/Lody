@@ -12,7 +12,7 @@ use super::{
     queue::EDITING_LEASE_MS,
     read_session_meta_fields,
     roost::{QueueLookup, roost_append_raw_entry_locked, roost_find_queued_entry},
-    write::{append_user_turn_to_loro_history, user_turn_entry},
+    write::{append_loro_history_entry, user_turn_entry},
 };
 use crate::hub::LoroEngineHub;
 use lody_ports::{
@@ -969,26 +969,11 @@ impl Queue<'_> {
                             guard,
                         )?;
                     } else {
-                        let (inserted, _) = append_user_turn_to_loro_history(
+                        append_loro_history_entry(
                             &self.doc.get_list("history"),
-                            &id,
-                            &row.user_id,
-                            None,
-                            status,
-                            task,
-                            items,
-                            cfg,
-                            &row.timestamp,
-                            None,
-                            None,
+                            &entry,
+                            items.is_none().then_some(task.as_str()),
                         )?;
-                        if !inserted {
-                            return Err(conflict());
-                        }
-                        find_history_entry_map(&self.doc.get_list("history"), &id)
-                            .ok_or_else(conflict)?
-                            .insert("queueRevisionId", row.revision_id.as_str())
-                            .map_err(storage_error)?;
                     }
                 }
                 receipt.state = "history_accepted".into();

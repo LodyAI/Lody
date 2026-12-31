@@ -101,6 +101,15 @@ function openDb(): Promise<IDBDatabase> {
   });
 }
 
+/** Synchronous memory hit, so a mounted hook can paint cached skills before its effect runs. */
+export function peekProjectSkillsCacheEntry(key: string): ProjectSkillsCacheEntry | null {
+  const cached = memoryCache.get(key);
+  if (!cached) {
+    return null;
+  }
+  return isCurrentCacheEntry(cached) ? cached : null;
+}
+
 export async function readProjectSkillsCacheEntry(
   key: string
 ): Promise<ProjectSkillsCacheEntry | null> {

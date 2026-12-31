@@ -2,7 +2,7 @@
 import { act, useEffect } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
-import { createStore, Provider } from 'jotai';
+import { createStore, getDefaultStore, Provider } from 'jotai';
 import { PlatformContext, type CloudApi } from '@lody/platform/react';
 import {
   getLodyMachinePresenceKey,
@@ -24,7 +24,7 @@ import {
 import { setWorkspaceCloudMachinesAtom } from '../src/atoms/cloud-machines';
 import { localCliStartingAtom, localProbeResultAtom } from '../src/atoms/local-probe';
 import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
-import { setLodyPresenceStatesAtom } from '../src/atoms/presence';
+import { setDuplicateMachineIdsAtom, setLodyPresenceStatesAtom } from '../src/atoms/presence';
 import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
 import {
   useEnsureCloudMachineAwake,
@@ -189,6 +189,16 @@ describe('MachineDetailPane revoke machine access', () => {
     container = undefined;
     document.body.innerHTML = '';
     vi.restoreAllMocks();
+  });
+
+  it('warns only while two daemons share this machine ID', async () => {
+    const store = getDefaultStore();
+    await renderPane(async () => {});
+    expect(container!.textContent).not.toContain('Two computers are running Lody');
+    await act(async () => store.set(setDuplicateMachineIdsAtom, new Set([machine.id])));
+    expect(container!.textContent).toContain('Two computers are running Lody');
+    await act(async () => store.set(setDuplicateMachineIdsAtom, new Set<MachineId>()));
+    expect(container!.textContent).not.toContain('Two computers are running Lody');
   });
 
   it('closes the confirm dialog at once and allows another attempt after a failure', async () => {

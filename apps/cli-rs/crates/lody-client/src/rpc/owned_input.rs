@@ -1,5 +1,5 @@
 //! Session input protocol v1. The caller persists a prepared request before
-//! dispatch. A missing reply never selects a second transport or a new target.
+//! dispatch or enqueue. A missing reply never selects a second transport or a new target.
 use std::collections::BTreeMap;
 
 use lody_mobile_projection::{
@@ -10,8 +10,8 @@ use lody_ports::{
     PortError, PortErrorKind, PortResult, SessionId, WorkspaceId,
     input_queue::{QueueBody, QueueCommand, QueueRequest, destination_id, identifier},
 };
+use loro_repo_client::Namespace;
 use loro_repo_client::loro_repo_types::RoomKey;
-use loro_repo_client::{Namespace, ReadMode};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -21,11 +21,10 @@ use super::roost_access::{
 };
 use super::turns_helpers::is_encrypted_workspace;
 use super::{
-    S3_S4_CAS_RETRIES, apply_doc_patch_cas, best_effort_feature_rpc, load_session_meta_fields_cas,
-    read_machine_rows, read_session_doc_root, require_user_id, require_writable,
+    best_effort_feature_rpc, load_session_meta_fields_cas, read_machine_rows, require_user_id,
+    require_writable,
 };
 use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
-use crate::rooms::session_doc;
 use crate::runtime::LodyClientRuntime;
 
 fn changed() -> PortError {
@@ -151,20 +150,35 @@ impl Owner {
             sorted(json!([self.workspace.0, self.roost, req]))?.as_bytes(),
         )))
     }
-    fn prepare(&self, input: &str, target: Option<&str>, body: QueueBody) -> PortResult<Value> {
-        let op = format!("dispatch:{input}");
+    fn prepare(
+        &self,
+        input: &str,
+        target: Option<&str>,
+        body: QueueBody,
+        enqueue: bool,
+    ) -> PortResult<Value> {
+        let input_id = input.to_owned();
+        let (action, command) = if enqueue {
+            if target.is_some() {
+                return Err(changed());
+            }
+            ("enqueue", QueueCommand::Enqueue { input_id, body })
+        } else {
+            (
+                "dispatch",
+                QueueCommand::Dispatch {
+                    input_id,
+                    body,
+                    history_backend: self.backend().to_owned(),
+                    expected_turn_id: target.map(String::from),
+                },
+            )
+        };
+        let op = format!("{action}:{input}");
         if !identifier(input) || !identifier(&op) || target.is_some_and(|v| !identifier(v)) {
             return Err(changed());
         }
-        let req = self.request(
-            op,
-            QueueCommand::Dispatch {
-                input_id: input.to_owned(),
-                body,
-                history_backend: self.backend().to_owned(),
-                expected_turn_id: target.map(String::from),
-            },
-        );
+        let req = self.request(op, command);
         let mut value = json!(req);
         value["workspaceId"] = json!(self.workspace.0);
         Ok(
@@ -172,56 +186,47 @@ impl Owner {
             "ownedRevision":format!("qr1:{}",self.fingerprint(&req)?)}),
         )
     }
-    fn read_dispatch(
-        &self,
-        raw: &Value,
-        input: &str,
-        target: Option<&str>,
-    ) -> PortResult<QueueRequest> {
-        let mut value: Value =
-            serde_json::from_str(raw.as_str().ok_or_else(changed)?).map_err(|_| changed())?;
-        if value.as_object_mut().and_then(|o| o.remove("workspaceId"))
-            != Some(json!(self.workspace.0))
-        {
-            return Err(changed());
-        }
-        let req: QueueRequest = serde_json::from_value(value.clone()).map_err(|_| changed())?;
-        let QueueCommand::Dispatch {
-            input_id,
-            history_backend,
-            expected_turn_id,
-            body,
-        } = &req.command
-        else {
-            return Err(changed());
-        };
-        if value != json!(req)
-            || req.session_id != self.session.0
-            || req.machine_id != self.machine
-            || req.user_id != self.user
-            || req.operation_id != format!("dispatch:{input}")
-            || !identifier(&req.operation_id)
-            || !identifier(input)
-            || target.is_some_and(|v| !identifier(v))
-            || history_backend != self.backend()
-            || input_id != input
-            || !body.acp_session_config.is_object()
-            || expected_turn_id.as_deref() != target
-        {
-            return Err(changed());
-        }
-        Ok(req)
-    }
-
-    fn read_bound_dispatch(
+    fn read_input(
         &self,
         raw: &Value,
         input: &str,
         target: Option<&str>,
         revision: Option<&str>,
     ) -> PortResult<QueueRequest> {
-        let req = self.read_dispatch(raw, input, target)?;
-        if revision.and_then(|v| v.strip_prefix("qr1:")) != Some(self.fingerprint(&req)?.as_str()) {
+        let mut value: Value =
+            serde_json::from_str(raw.as_str().ok_or_else(changed)?).map_err(|_| changed())?;
+        if !self.matches(&value) {
+            return Err(changed());
+        }
+        value
+            .as_object_mut()
+            .ok_or_else(changed)?
+            .remove("workspaceId");
+        let req: QueueRequest = serde_json::from_value(value.clone()).map_err(|_| changed())?;
+        let (action, input_id, body) = match &req.command {
+            QueueCommand::Dispatch {
+                input_id,
+                body,
+                history_backend,
+                expected_turn_id,
+            } if history_backend == self.backend() && expected_turn_id.as_deref() == target => {
+                ("dispatch", input_id, body)
+            }
+            QueueCommand::Enqueue { input_id, body } if target.is_none() => {
+                ("enqueue", input_id, body)
+            }
+            _ => return Err(changed()),
+        };
+        if value != json!(req)
+            || req.operation_id != format!("{action}:{input}")
+            || !identifier(&req.operation_id)
+            || !identifier(input)
+            || target.is_some_and(|v| !identifier(v))
+            || input_id != input
+            || !body.acp_session_config.is_object()
+            || revision.and_then(|v| v.strip_prefix("qr1:"))
+                != Some(self.fingerprint(&req)?.as_str())
+        {
             return Err(changed());
         }
         Ok(req)
@@ -247,12 +252,7 @@ impl Owner {
                     && r.expected_turn_id == *expected_turn_id
                     && r.revision_id.is_some()
             }
-            QueueCommand::Enqueue { input_id, .. } => {
-                r.input_id.as_ref() == Some(input_id)
-                    && r.state == "accepted"
-                    && r.revision_id.is_some()
-            }
-            QueueCommand::ResolveEnqueue { input_id } => {
+            QueueCommand::Enqueue { input_id, .. } | QueueCommand::ResolveEnqueue { input_id } => {
                 r.input_id.as_ref() == Some(input_id) && r.state == "accepted"
             }
             QueueCommand::Save { revision_id, .. } => {
@@ -314,30 +314,6 @@ impl Owner {
         self.check(req, &receipt)?;
         Ok(receipt)
     }
-    async fn pin(&self, ns: &Namespace, input: &str) -> PortResult<()> {
-        let doc = session_doc(ns, &self.session);
-        for _attempt in 0..S3_S4_CAS_RETRIES {
-            let (tx, root) = read_session_doc_root(&doc, ReadMode::LocalOnly).await?;
-            if offered(&root, input)
-                || legacy(&root, input)
-                || root["mq"].as_array().is_some_and(|q| !q.is_empty())
-            {
-                return Err(unconfirmed());
-            }
-            let mut ops = Vec::new();
-            super::steer::push_map_entry_set_op(
-                &mut ops,
-                &root,
-                "inputQueueOffers",
-                input,
-                self.marker(),
-            );
-            if apply_doc_patch_cas(&doc, ops, tx).await?.is_ok() {
-                return Ok(());
-            }
-        }
-        Err(unconfirmed())
-    }
 }
 
 fn unknown(id: &str) -> Value {
@@ -364,7 +340,7 @@ pub(super) async fn dispatch(
         return Err(changed());
     }
     let target = params.steer_target.as_deref();
-    let req = owner.read_bound_dispatch(raw, input, target, params.owned_revision.as_deref())?;
+    let req = owner.read_input(raw, input, target, params.owned_revision.as_deref())?;
     // The owner fences a duplicate by operation ID and body before execution.
     let Ok(receipt) = owner.store(runtime, &req).await else {
         return Ok(unknown(input));
@@ -372,7 +348,9 @@ pub(super) async fn dispatch(
     if receipt.state == "rejected" {
         return Ok(unknown(input));
     }
-    Ok(if target.is_some() {
+    Ok(if receipt.action == "enqueue" {
+        json!({"id":input,"state":"queued","revisionId":receipt.revision_id})
+    } else if target.is_some() {
         json!({"id":input,"state":"uploaded","awaitingGuide":true})
     } else {
         json!({"id":input,"state":"accepted","rpcAccepted":true})
@@ -383,7 +361,6 @@ pub(super) async fn dispatch(
 pub(super) async fn offer(
     runtime: &LodyClientRuntime,
     ws: &WorkspaceId,
-    ns: &Namespace,
     sid: &SessionId,
     meta: &BTreeMap<String, Value>,
     root: &Value,
@@ -394,7 +371,7 @@ pub(super) async fn offer(
     active_target: Option<&str>,
     roost: &[lody_mobile_projection::RawRoostTurn],
     options: &lody_mobile_projection::RoostProjectionOptions,
-    mut body: QueueBody,
+    body: QueueBody,
 ) -> PortResult<Option<Value>> {
     if offered(root, input)
         || root["history"].as_array().is_some_and(|entries| {
@@ -445,34 +422,11 @@ pub(super) async fn offer(
             || root["meta"]["queuePaused"] == true
             || super::turns_helpers::entries_have_in_flight(history, Some(input))
             || super::turns_helpers::entries_have_in_flight(&remote, Some(input)));
-    if owner.owns_input
+    let direct = owner.owns_input
         && (!queued || target.is_some())
-        && (params.guide != Some(true) || target.is_some())
-    {
-        return owner.prepare(input, target, body).map(Some);
-    }
-    if queued && !legacy_pending {
-        body.acp_session_config["chainDepth"] = json!(0);
-        let req = owner.request(
-            format!("enqueue:{input}"),
-            QueueCommand::Enqueue {
-                input_id: input.to_owned(),
-                body,
-            },
-        );
-        if !identifier(input) || !identifier(&req.operation_id) {
-            return Err(changed());
-        }
-        owner.pin(ns, input).await?;
-        let Ok(receipt) = owner.store(runtime, &req).await else {
-            return Ok(Some(unknown(input)));
-        };
-        if receipt.state != "accepted" {
-            return Ok(Some(unknown(input)));
-        }
-        return Ok(Some(
-            json!({"id":input,"state":"queued","revisionId":receipt.revision_id}),
-        ));
+        && (params.guide != Some(true) || target.is_some());
+    if direct || (queued && !legacy_pending && target.is_none()) {
+        return owner.prepare(input, target, body, !direct).map(Some);
     }
     if owned_pending && active_target.is_none() {
         return Err(changed());
@@ -503,7 +457,7 @@ fn pending() -> Value {
 impl Owner {
     // Missing *both* records means an identical operation may be stored.
     // Any disagreement, including a malformed receipt, means inspect only.
-    fn inspect_dispatch(&self, root: &Value, req: &QueueRequest, input: &str) -> Option<State> {
+    fn inspect_input(&self, root: &Value, req: &QueueRequest, input: &str) -> Option<State> {
         let op = req.operation_id.as_str();
         if root["inputQueueReceipts"].get(op).is_none() {
             return offered(root, input).then_some(State::Pending);
@@ -511,16 +465,45 @@ impl Owner {
         let Some(receipt) = Receipt::lookup(root, op) else {
             return Some(State::Pending);
         };
-        if self.check(req, &receipt).is_err()
-            || receipt.state == "rejected"
-            || root["inputQueueHeads"][input] != op
-            || !receipt.revision_id.as_ref().is_some_and(|rev| {
-                root["inputQueueClaims"][rev] != Value::Null && root["inputQueueClaims"][rev] == op
-            })
+        if self.check(req, &receipt).is_err() || receipt.state == "rejected" {
+            return Some(State::Pending);
+        }
+        if receipt.action == "enqueue" {
+            return Some(self.enqueue_state(root, input, &receipt));
+        }
+        if root["inputQueueHeads"][input] != op
+            || !receipt
+                .revision_id
+                .as_ref()
+                .is_some_and(|rev| root["inputQueueClaims"][rev] == op)
         {
             return Some(State::Pending);
         }
         Some(receipt.decision())
+    }
+
+    fn unclaimed(&self, root: &Value, input: &str, rev: &str) -> bool {
+        host_queue(root).any(|row| {
+            row["userTurnId"] == input
+                && row["$cid"] == rev
+                && row["claim"].is_null()
+                && self.matches(&row)
+        })
+    }
+
+    fn enqueue_state(&self, root: &Value, input: &str, r: &Receipt) -> State {
+        let Some(rev) = r.revision_id.as_deref() else {
+            return State::Pending;
+        };
+        if root["inputQueueHeads"][input] == r.operation_id && self.unclaimed(root, input, rev) {
+            return State::Queued;
+        }
+        if Receipt::evidence(root, input, rev)
+            .is_some_and(|r| r.input_id.as_deref() == Some(input) && r.decision() == State::Settled)
+        {
+            return State::Settled;
+        }
+        State::Pending
     }
 
     fn inspect_transfer(
@@ -561,12 +544,7 @@ impl Owner {
                 && head.input_id.as_deref() == Some(input)
                 && matches!(head.action.as_str(), "enqueue" | "save" | "pause")
                 && head.revision_id.as_deref() == Some(rev)
-                && host_queue(root).any(|row| {
-                    row["$cid"] == rev
-                        && row["userTurnId"] == input
-                        && row["claim"].is_null()
-                        && self.matches(&row)
-                })
+                && self.unclaimed(root, input, rev)
             {
                 return Some(State::Queued);
             }
@@ -592,7 +570,7 @@ impl Owner {
         }
     }
 
-    async fn inspect_enqueue(
+    async fn inspect_legacy_offer(
         &self,
         runtime: &LodyClientRuntime,
         root: &Value,
@@ -603,36 +581,29 @@ impl Owner {
         if root["inputQueueOffers"][input] != self.marker() {
             return pending();
         }
-        let op = format!("enqueue:{input}");
-        let revision = Receipt::lookup(root, &op)
-            .filter(|r| {
-                r.action == "enqueue"
-                    && r.state == "accepted"
-                    && r.input_id.as_deref() == Some(input)
-            })
-            .and_then(|r| r.revision_id.clone());
-        if let Some(entry) = entry {
-            if let Some(rev) = revision
-                && entry["id"] == input
-                && entry["userId"] == self.user
-                && entry["role"] == "user"
-                && entry["queueRevisionId"] == rev
-                && Receipt::evidence(root, input, &rev)
-                    .is_some_and(|r| r.decision() == State::Settled)
+        // Compatibility only: an old marker is not a recoverable command.
+        if let Some(r) = Receipt::lookup(root, &format!("enqueue:{input}")) {
+            if r.action != "enqueue"
+                || r.state != "accepted"
+                || r.input_id.as_deref() != Some(input)
             {
-                return json!({"state":"settled","revisionId":rev});
+                return pending();
             }
-            return pending();
+            let state = self.enqueue_state(root, input, &r);
+            if state == State::Pending
+                || entry.is_some_and(|e| {
+                    state != State::Settled
+                        || e["id"] != input
+                        || e["userId"] != self.user
+                        || e["role"] != "user"
+                        || e["queueRevisionId"].as_str() != r.revision_id.as_deref()
+                })
+            {
+                return pending();
+            }
+            return json!({"state":state,"revisionId":r.revision_id});
         }
-        if let Some(row) = host_queue(root).find(|r| r["userTurnId"] == input) {
-            if let Some(rev) = revision
-                && row["$cid"] == rev
-                && row["claim"].is_null()
-                && root["inputQueueHeads"][input] == op
-                && self.matches(&row)
-            {
-                return json!({"state":"queued","revisionId":rev});
-            }
+        if entry.is_some() || host_queue(root).any(|row| row["userTurnId"] == input) {
             return pending();
         }
         if !read_only {
@@ -696,24 +667,33 @@ pub(super) async fn inspect(
         if !options["queueSourceCid"].is_null() {
             return Ok(Some(pending()));
         }
-        let req = owner.read_bound_dispatch(
+        let req = owner.read_input(
             &options["ownedRequest"],
             input,
             target,
             options["ownedRevision"].as_str(),
         )?;
-        if let Some(state) = owner.inspect_dispatch(root, &req, input) {
-            return Ok(Some(json!({"state":state})));
+        let enqueue = matches!(req.command, QueueCommand::Enqueue { .. });
+        if let Some(state) = owner.inspect_input(root, &req, input) {
+            return Ok(Some(
+                if enqueue && matches!(state, State::Queued | State::Settled) {
+                    json!({"state":state,"revisionId":options["ownedRevision"]})
+                } else {
+                    json!({"state":state})
+                },
+            ));
         }
         if !read_only
-            && owner.owns_input
+            && (enqueue || owner.owns_input)
             && !legacy(root, input)
             && let Ok(receipt) = owner.store(runtime, &req).await
             && receipt.state != "rejected"
         {
-            return Ok(Some(
-                json!({"state":if target.is_some(){"steer_confirming"}else{"accepted"}}),
-            ));
+            return Ok(Some(if enqueue {
+                json!({"state":"queued","revisionId":receipt.revision_id})
+            } else {
+                json!({"state":if target.is_some(){"steer_confirming"}else{"accepted"}})
+            }));
         }
         return Ok(Some(pending()));
     }
@@ -748,7 +728,7 @@ pub(super) async fn inspect(
     if offered(root, input) {
         return Ok(Some(
             owner
-                .inspect_enqueue(runtime, root, input, entry.as_ref(), read_only)
+                .inspect_legacy_offer(runtime, root, input, entry.as_ref(), read_only)
                 .await,
         ));
     }
@@ -766,7 +746,7 @@ pub(super) async fn inspect(
     Ok(Some(pending()))
 }
 
-use super::turns_helpers::{SaveExtras, edited_queue_body};
+use super::turns_helpers::edited_queue_body;
 use crate::session_sync::WorkspaceSessionCoordinator;
 use crate::util::random_uuid_v4;
 use lody_mobile_projection::{ControlTurnParams, ManageMessageQueueParams as Manage};
@@ -824,7 +804,6 @@ pub(super) async fn manage(
     coordinator: &WorkspaceSessionCoordinator,
     parsed: &Manage,
     params: &Value,
-    extras: &SaveExtras,
 ) -> PortResult<Value> {
     let Some(owner) = Owner::resolve(runtime, ws, sid, meta).await? else {
         return Ok(rejection("session_owner_changed"));
@@ -910,7 +889,7 @@ pub(super) async fn manage(
                     lease_id,
                 },
                 Manage::Save { user_id, .. } if *user_id == owner.user => {
-                    let body = edited_queue_body(parsed, extras, &row)?;
+                    let body = edited_queue_body(parsed, &row)?;
                     QueueCommand::Save {
                         revision_id: revision_id.clone(),
                         lease_id,
@@ -1021,9 +1000,9 @@ pub(super) async fn steer(
     if r.state != "queue_consumed" {
         return Ok(Some(queue_unknown()));
     }
-    Ok(Some(match r.outcome.as_deref() {
-        Some("applied") => json!({"state":"applied"}),
-        Some("not-applied" | "no-active-turn" | "unsupported") => json!({"state":"waiting"}),
+    Ok(Some(match (r.decision(), r.outcome.as_deref()) {
+        (State::SteerApplied | State::Settled, Some("applied")) => json!({"state":"applied"}),
+        (State::SteerWaiting | State::Settled, Some("not-applied")) => json!({"state":"waiting"}),
         _ => queue_unknown(),
     }))
 }
@@ -1048,6 +1027,39 @@ mod tests {
                 roost,
                 owns_input: true,
             };
+            let prepared = owner
+                .prepare(
+                    "turn",
+                    None,
+                    serde_json::from_value(v["request"]["command"]["body"].clone()).unwrap(),
+                    true,
+                )
+                .unwrap();
+            let rev = prepared["ownedRevision"].as_str().unwrap();
+            let raw = &prepared["ownedRequest"];
+            let req = owner.read_input(raw, "turn", None, Some(rev)).unwrap();
+            assert!(owner.read_input(raw, "turn", target, Some(rev)).is_err());
+            assert!(
+                owner
+                    .read_input(raw, "turn", None, v["receipt"]["revisionId"].as_str())
+                    .is_err()
+            );
+            let cmd = json!(req.command);
+            assert_eq!(cmd["body"], v["request"]["command"]["body"]);
+            let op = "enqueue:turn";
+            let mut root = json!({"inputQueueReceipts":{op:{
+                "action":"enqueue","inputId":"turn","operationId":op,"state":"accepted",
+                "revisionId":rev,"fingerprint":&rev[4..],"sourceFingerprint":"f".repeat(64)
+            }}});
+            let probe = |root: &Value| owner.inspect_input(root, &req, "turn");
+            assert_eq!(probe(&root), Some(State::Pending));
+            root["inputQueue"] = json!([{"sessionId":"s1","machineId":"m1","workspaceId":"w1","userId":"u1",
+                "inputId":"turn","revisionId":rev,"body":cmd["body"],"paused":false,"timestamp":"2026-10-01"}]);
+            assert_eq!(probe(&root), Some(State::Pending));
+            root["inputQueueHeads"] = json!({"turn":op});
+            assert_eq!(probe(&root), Some(State::Queued));
+            root["inputQueue"][0]["claim"] = json!("other");
+            assert_eq!(probe(&root), Some(State::Pending));
             let mut fixture = v["request"].clone();
             fixture["command"]["historyBackend"] = json!(owner.backend());
             let prepared = owner
@@ -1055,6 +1067,7 @@ mod tests {
                     "turn",
                     target,
                     serde_json::from_value(fixture["command"]["body"].clone()).unwrap(),
+                    false,
                 )
                 .unwrap();
             let revision = if roost {
@@ -1065,11 +1078,16 @@ mod tests {
             assert_eq!(&prepared["ownedRevision"], revision);
             assert_eq!(prepared["ownedRequest"], sorted(fixture.clone()).unwrap());
             let req = owner
-                .read_dispatch(&prepared["ownedRequest"], "turn", target)
+                .read_input(&prepared["ownedRequest"], "turn", target, revision.as_str())
                 .unwrap();
             assert!(
                 owner
-                    .read_dispatch(&prepared["ownedRequest"], "turn", Some("other"))
+                    .read_input(
+                        &prepared["ownedRequest"],
+                        "turn",
+                        Some("other"),
+                        revision.as_str()
+                    )
                     .is_err()
             );
             for key in [
@@ -1083,16 +1101,21 @@ mod tests {
                 changed[key] = json!("different");
                 assert!(
                     owner
-                        .read_dispatch(&json!(changed.to_string()), "turn", target)
+                        .read_input(
+                            &json!(changed.to_string()),
+                            "turn",
+                            target,
+                            revision.as_str()
+                        )
                         .is_err()
                 );
             }
             let mut root = json!({});
-            assert_eq!(owner.inspect_dispatch(&root, &req, "turn"), None);
+            assert_eq!(owner.inspect_input(&root, &req, "turn"), None);
             let op = "dispatch:turn";
             root["inputQueueHeads"] = json!({"turn":op});
             assert_eq!(
-                owner.inspect_dispatch(&root, &req, "turn"),
+                owner.inspect_input(&root, &req, "turn"),
                 Some(State::Pending)
             );
             let mut receipt = v["receipt"].clone();
@@ -1101,20 +1124,31 @@ mod tests {
             receipt["fingerprint"] = json!(&revision.as_str().unwrap()[4..]);
             root["inputQueueReceipts"] = json!({op:receipt});
             assert_eq!(
-                owner.inspect_dispatch(&root, &req, "turn"),
+                owner.inspect_input(&root, &req, "turn"),
                 Some(State::Pending)
             );
             root["inputQueueClaims"] = json!({(revision.as_str().unwrap()):op});
             assert_eq!(
-                owner.inspect_dispatch(&root, &req, "turn"),
+                owner.inspect_input(&root, &req, "turn"),
                 Some(State::SteerConfirming)
             );
             fixture["command"]["body"]["task"] = json!("different");
-            let other = owner
-                .read_dispatch(&json!(fixture.to_string()), "turn", target)
-                .unwrap();
+            assert!(
+                owner
+                    .read_input(
+                        &json!(fixture.to_string()),
+                        "turn",
+                        target,
+                        revision.as_str()
+                    )
+                    .is_err()
+            );
+            let mut other = req;
+            if let QueueCommand::Dispatch { body, .. } = &mut other.command {
+                body.task = "different".into();
+            }
             assert_eq!(
-                owner.inspect_dispatch(&root, &other, "turn"),
+                owner.inspect_input(&root, &other, "turn"),
                 Some(State::Pending)
             );
         }

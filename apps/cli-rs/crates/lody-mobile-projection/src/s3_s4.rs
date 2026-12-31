@@ -481,6 +481,11 @@ pub struct RespondPermissionResult {
     pub state: RespondPermissionResultState,
 }
 
+// An omitted queue setting keeps its value. Native clients use bare null to clear it.
+fn queue_setting<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ClearableString>, D::Error> {
+    ClearableString::deserialize(d).map(Some)
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -529,19 +534,39 @@ pub enum ManageMessageQueueParams {
         retained_ids: Option<Vec<String>>,
         #[serde(default)]
         attachment_blocks: Option<Vec<Value>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attachments: Option<Vec<Value>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fast_mode: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        speed_tier: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan_mode: Option<bool>,
         #[serde(default)]
         config_changed: Option<bool>,
-        #[serde(default)]
+        #[serde(
+            default,
+            deserialize_with = "queue_setting",
+            skip_serializing_if = "Option::is_none"
+        )]
         model_id: Option<ClearableString>,
         #[serde(default)]
         mode_id: Option<String>,
-        #[serde(default)]
+        #[serde(
+            default,
+            deserialize_with = "queue_setting",
+            skip_serializing_if = "Option::is_none"
+        )]
         reasoning_effort: Option<ClearableString>,
         #[serde(default)]
         reasoning_effort_config_id: Option<String>,
         #[serde(default)]
         config_option_values: Option<Map<String, Value>>,
-        #[serde(default)]
+        #[serde(
+            default,
+            deserialize_with = "queue_setting",
+            skip_serializing_if = "Option::is_none"
+        )]
         agent_role_id: Option<ClearableString>,
     },
     #[serde(rename_all = "camelCase")]
@@ -1514,6 +1539,24 @@ pub fn extract_edit_text_and_quotes(turn: &Value) -> (String, Vec<MessageQuoteIn
     (main_text, mapped_quotes)
 }
 
+/// Builds the prompt blocks used by new turns, queue edits and history replacements.
+pub fn input_blocks(
+    text: &str,
+    spans: &[MessageReference],
+    attachments: impl IntoIterator<Item = Value>,
+) -> Vec<Value> {
+    let mut blocks = Vec::new();
+    if !text.is_empty() {
+        let mut block = json!({"type":"text", "text":text});
+        if !spans.is_empty() {
+            block["spans"] = json!(spans);
+        }
+        blocks.push(block);
+    }
+    blocks.extend(attachments);
+    blocks
+}
+
 pub fn build_replacement_input(
     turn: &Value,
     text: &str,
@@ -1580,19 +1623,7 @@ pub fn build_replacement_input(
         .cloned()
         .unwrap_or_default();
     cfg.insert("prompt".to_string(), Value::String(composed_text.clone()));
-    let mut blocks = Vec::new();
-    if !composed_text.is_empty() {
-        let mut text_block = Map::new();
-        text_block.insert("type".to_string(), json!("text"));
-        text_block.insert("text".to_string(), json!(composed_text));
-        if !composed_spans.is_empty()
-            && let Ok(spans_val) = serde_json::to_value(&composed_spans)
-        {
-            text_block.insert("spans".to_string(), spans_val);
-        }
-        blocks.push(Value::Object(text_block));
-    }
-    blocks.extend(attachments);
+    let mut blocks = input_blocks(&composed_text, &composed_spans, attachments);
     if let Some(items) = turn.get("items").and_then(Value::as_array) {
         for item in items {
             if matches!(

@@ -90,26 +90,10 @@ export function projectSessionControls(state: SessionDocState): SessionDocState 
     : state;
 }
 
-type Scope = {
-  sessionId: SessionId;
-  machineId: string;
-  userId: string;
-  backend: 'roost' | 'loro';
-  workspaceId: string;
-};
-function inScope(scope: Scope, row: ReturnType<typeof sessionHostQueue>[number]) {
-  return (
-    scope.sessionId === row.sessionId &&
-    scope.machineId === row.machineId &&
-    scope.userId === row.userId &&
-    scope.workspaceId === row.workspaceId
-  );
-}
-
 function storedReceipt(
   doc: SessionInputDocument,
   workspace: string,
-  backend: Scope['backend'],
+  backend: 'roost' | 'loro',
   operation: SessionQueueOperation
 ) {
   const receipt = doc.getMap('inputQueueReceipts').get(operation.operationId);
@@ -158,16 +142,10 @@ export function ownerInputVisible(send: PendingSessionSend, store: SessionDocSto
       (row) =>
         row.$cid === revision &&
         row.userTurnId === proof.inputId &&
-        inScope(
-          {
-            workspaceId: send.workspaceId,
-            backend,
-            sessionId: send.sessionId,
-            userId: op.userId,
-            machineId: op.machineId,
-          },
-          row
-        )
+        row.workspaceId === send.workspaceId &&
+        row.sessionId === op.sessionId &&
+        row.machineId === op.machineId &&
+        row.userId === op.userId
     )
   )
     return true;
@@ -285,6 +263,31 @@ function editLeases(runtime: SessionSendRuntime) {
   return ids;
 }
 
+// Capabilities can change during upload or while an input is offline. Resolve
+// the current machine again at each admission, lookup and queue mutation.
+export async function resolveInputOwner(
+  runtime: SessionSendRuntime,
+  meta: SessionMeta | undefined,
+  accountId: WorkspaceRuntime['accountId'],
+  direct: boolean
+) {
+  if (
+    runtime.contentMode !== 'plaintext' ||
+    !runtime.requestSessionQueueOperation ||
+    !meta?.machineId ||
+    meta.isArchived ||
+    !meta.userId ||
+    meta.userId !== accountId
+  )
+    return;
+  const machine = await runtime.repo.getDocMeta(getMachineRoomId(meta.machineId));
+  const supported = direct
+    ? machineSupportsSessionInputOwnership
+    : machineSupportsSessionQueueOperations;
+  if (isLoroRepoDocDeleted(machine) || !supported(machine?.meta as MachineMeta | undefined)) return;
+  return { machineId: meta.machineId, userId: meta.userId, backend: meta.historyBackend ?? 'loro' };
+}
+
 export async function chooseInputOwner(
   runtime: WorkspaceRuntime,
   meta: SessionMeta | undefined,
@@ -292,29 +295,15 @@ export async function chooseInputOwner(
 ) {
   const revision = send.queueReplace?.cid;
   const boundEdit = isSessionQueueRevision(revision);
-  if (
-    !runtime.pendingSends ||
-    !runtime.requestSessionQueueOperation ||
-    runtime.contentMode !== 'plaintext' ||
-    !meta?.machineId ||
-    runtime.accountId !== send.entry.userId ||
-    !meta.userId ||
-    meta.userId !== send.entry.userId ||
-    send.creation ||
-    meta.isArchived ||
-    send.delivery.kind === 'history' ||
-    (revision && !boundEdit)
-  ) {
-    if (boundEdit) throw unavailable();
-    return;
-  }
-  const machine = await runtime.repo.getDocMeta(getMachineRoomId(meta.machineId));
-  if (
-    isLoroRepoDocDeleted(machine) ||
-    !(send.queue ? machineSupportsSessionQueueOperations : machineSupportsSessionInputOwnership)(
-      machine?.meta as MachineMeta | undefined
-    )
-  ) {
+  const target =
+    runtime.pendingSends &&
+    runtime.accountId === send.entry.userId &&
+    !send.creation &&
+    send.delivery.kind !== 'history' &&
+    (!revision || boundEdit)
+      ? await resolveInputOwner(runtime, meta, runtime.accountId, !send.queue)
+      : undefined;
+  if (!target) {
     if (boundEdit) throw unavailable();
     return;
   }
@@ -332,7 +321,7 @@ export async function chooseInputOwner(
     send.attachments.some(
       (a) =>
         a.ready?.type === 'local_attachment' ||
-        (!a.ready && runtime.pendingSends?.canPrepareAttachmentsLocally?.(meta.machineId!))
+        (!a.ready && runtime.pendingSends?.canPrepareAttachmentsLocally?.(target.machineId))
     ) ||
     send.entry.inputConfig?.inputBlocks?.some(
       (b) =>
@@ -370,37 +359,28 @@ async function commandForOwner(
   return runtime.sendResources.run(async (signal) => {
     await runtime.waitForContentAdmission?.();
     throwIfSendAborted(signal);
-    if (runtime.contentMode !== 'plaintext' || !runtime.requestSessionQueueOperation)
-      throw unavailable();
     const found = await runtime.repo.getDocMeta(getSessionRoomId(sessionId));
-    const meta = found?.meta as SessionMeta | undefined;
-    if (
-      isLoroRepoDocDeleted(found) ||
-      !meta?.machineId ||
-      !meta.userId ||
-      meta.userId !== runtime.accountId ||
-      meta.isArchived
-    )
-      throw unavailable();
-    const machine = await runtime.repo.getDocMeta(getMachineRoomId(meta.machineId));
-    if (
-      isLoroRepoDocDeleted(machine) ||
-      !machineSupportsSessionQueueOperations(machine?.meta as MachineMeta | undefined)
-    )
-      throw unavailable();
-    const backend = meta.historyBackend === 'roost' ? 'roost' : 'loro';
+    if (isLoroRepoDocDeleted(found)) throw unavailable();
+    const target = await resolveInputOwner(
+      runtime,
+      found?.meta as SessionMeta | undefined,
+      runtime.accountId,
+      false
+    );
+    if (!target || !runtime.requestSessionQueueOperation) throw unavailable();
+    const { machineId, userId, backend } = target;
     if (
       binding &&
       (binding.workspaceId !== runtime.workspaceId ||
         binding.entry.userId !== runtime.accountId ||
-        binding.targetMachineId !== meta.machineId ||
+        binding.targetMachineId !== machineId ||
         binding.historyBackend !== backend)
     )
       throw unavailable();
     throwIfSendAborted(signal);
     const op = SessionQueueOperationSchema.parse({
-      machineId: meta.machineId,
-      userId: meta.userId,
+      machineId,
+      userId,
       sessionId,
       operationId: uuid(),
       command,

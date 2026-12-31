@@ -63,6 +63,7 @@ const entryPoints = {
     sourceDirectory,
     'lib/code-collab/workspace-watch-worker.ts'
   ),
+  'wrapped-worker': path.join(sourceDirectory, 'commands/wrapped/worker.ts'),
   'native-repo-host': path.join(sourceDirectory, 'native-repo-host-entry.ts'),
   'sorbet-control': path.join(sourceDirectory, 'sorbet-control-entry.ts'),
 };

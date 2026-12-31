@@ -219,10 +219,12 @@ The SDK and WebViews also verify the full frozen request on a repair.
 The host stores complete revisions in `inputQueue`, separate from legacy `mq`.
 `inputQueueHeads` selects the latest decision for each input. Editing with a lease
 compares the revision supplied by the client. Changing the input or pausing it
-issues a fresh revision, even if the user restores an earlier value. The client
-can pin the route in `inputQueueOffers` before enqueue. If its reply is lost,
-`resolveEnqueue` either finds the recorded input or reserves the unused ID
-against late delivery. The marker carries no message content.
+issues a fresh revision, even if the user restores an earlier value. Before
+sending a dispatch or enqueue operation, clients persist the complete request
+and revision locally. After a lost reply they inspect that operation and can
+resubmit the identical request if the host has no record of it. Older clients
+left only a route marker in `inputQueueOffers`. For these markers, `resolveEnqueue`
+can find the recorded input or reserve the unused ID against a late delivery.
 
 `inputQueueReceipts` binds each operation ID to a request fingerprint. A consumer
 claims one revision through `inputQueueClaims` in the same durable commit as its

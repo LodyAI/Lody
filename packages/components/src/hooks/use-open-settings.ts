@@ -14,6 +14,7 @@ import {
   nextSettingsActionIntent,
   settingsContextAtom,
   type EncryptionSettingsSection,
+  type SettingsActionIntent,
 } from '@/atoms';
 import { SETTINGS_DEFAULT_TAB, type SettingsTabId } from '@/components/settings/settings-tabs';
 import { useIsMobile } from './use-mobile';
@@ -25,7 +26,7 @@ type OpenSettingsOptions<T extends SettingsTabId = SettingsTabId> = {
   projectKey?: T extends 'projects' | 'github' ? string : never;
   machineOwnerUserId?: T extends 'machines' ? string : never;
   encryptionSection?: T extends 'encryption' ? EncryptionSettingsSection : never;
-  action?: Extract<SettingsLinkAction, { tab: T }>;
+  action?: Extract<SettingsActionIntent['action'], { tab: T }>;
 };
 
 /**
@@ -71,8 +72,10 @@ export function useOpenSettings() {
         machineOwnerUserId: options?.machineOwnerUserId ?? null,
         encryptionSection: options?.encryptionSection ?? null,
       });
-      if (options?.action) {
-        setActionIntent(nextSettingsActionIntent(options.action));
+      if (action) {
+        setActionIntent(nextSettingsActionIntent(action));
+      } else {
+        setActionIntent((current) => (current?.action.kind === 'settings' ? current : null));
       }
 
       if (!isMobile) {

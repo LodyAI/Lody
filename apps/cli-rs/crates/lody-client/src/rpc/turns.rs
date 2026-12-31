@@ -53,16 +53,16 @@ use super::steer::{
     SteerUserRowInput, append_steer_turn_doc_cas, build_steer_user_row, steer_queued_input,
     upsert_steer_turn_status_meta_cas,
 };
-pub(super) use super::turns_helpers::{
-    SaveExtras, build_permission_outcome, plan_mq_mutation, publish_send_meta_cas,
-    same_permission_outcome, sign_member_turn,
-};
 use super::turns_helpers::{
     append_mq_turn_doc_cas, build_turn_input_config, create_rejected,
     find_active_assistant_turn_id, init_new_session_doc_cas, is_encrypted_workspace,
     map_pre_meta_create_err, map_quota_reject, resolve_active_turn_id_for_cancel,
     resolve_agent_identity, resolve_project_object, resolve_turn_quota_reason,
     sign_saved_queue_input,
+};
+pub(super) use super::turns_helpers::{
+    build_permission_outcome, plan_mq_mutation, publish_send_meta_cas, same_permission_outcome,
+    sign_member_turn,
 };
 use super::{
     S3_S4_CAS_RETRIES, apply_doc_patch_cas, batch_session_meta_cas, best_effort_feature_rpc,
@@ -634,7 +634,6 @@ pub(super) async fn handle_send_turn(
         && let Some(result) = Box::pin(super::owned_input::offer(
             runtime,
             &ws,
-            &ns,
             &sid,
             &meta_fields,
             &session_root,
@@ -653,9 +652,6 @@ pub(super) async fn handle_send_turn(
         ))
         .await?
     {
-        if result["state"] == "queued" {
-            session_coord.flush_session_now(&sid);
-        }
         return Ok(result);
     }
 
@@ -1007,16 +1003,6 @@ pub(super) async fn handle_manage_message_queue(
     effective_workspace: Option<WorkspaceId>,
     params: Value,
 ) -> PortResult<Value> {
-    let save_extras = if params.get("action").and_then(Value::as_str) == Some("save") {
-        let mut extras = serde_json::from_value::<SaveExtras>(params.clone())
-            .map_err(|err| PortError::new(PortErrorKind::InvalidInput, err.to_string()))?;
-        extras.clear_agent_role_id = params.get("agentRoleId").is_some_and(Value::is_null);
-        extras.clear_model_id = params.get("modelId").is_some_and(Value::is_null);
-        extras.clear_reasoning_effort = params.get("reasoningEffort").is_some_and(Value::is_null);
-        extras
-    } else {
-        SaveExtras::default()
-    };
     let parsed: ManageMessageQueueParams = decode_params("manageMessageQueue", params.clone())?;
     let sid = validate_non_empty_session_id(parsed.session_id())?;
     let Some(ref ws_for_gate) = effective_workspace else {
@@ -1051,7 +1037,6 @@ pub(super) async fn handle_manage_message_queue(
             &session_coord,
             &parsed,
             &params,
-            &save_extras,
         ))
         .await;
     }
@@ -1066,7 +1051,6 @@ pub(super) async fn handle_manage_message_queue(
             &catalog_coord,
             &session_coord,
             &parsed,
-            &save_extras,
             now_ms,
         )
         .await;
@@ -1102,7 +1086,7 @@ pub(super) async fn handle_manage_message_queue(
             .unwrap_or_default();
 
         let (mut ops, result_state, reason, next_promote) =
-            plan_mq_mutation(&parsed, &save_extras, &mq, now_ms, &root_val)?;
+            plan_mq_mutation(&parsed, &mq, now_ms, &root_val)?;
         sign_saved_queue_input(runtime, &ws, &sid, &mq, &mut ops).await?;
 
         if ops.is_empty() {

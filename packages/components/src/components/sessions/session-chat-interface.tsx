@@ -2078,7 +2078,7 @@ export function SessionHeaderMenu({
             />
           ) : null}
 
-          {onMarkUnread ? (
+          {onMarkUnread && !currentParentId ? (
             <Menu.Item
               xstyle={styles.headerMenuItem}
               icon={Mail}
@@ -2252,7 +2252,11 @@ export function SessionHeaderMenu({
             </Menu.Item>
           ) : null}
 
-          {!readOnly || onTogglePin || canMoveToSection || onMarkUnread || openedByRelationRows ? (
+          {!readOnly ||
+          onTogglePin ||
+          canMoveToSection ||
+          (onMarkUnread && !currentParentId) ||
+          openedByRelationRows ? (
             <Menu.Separator />
           ) : null}
 
@@ -9002,9 +9006,10 @@ export const SessionChatInterface = memo(
                   ),
               }
             : undefined,
-        onMarkUnread: !readOnlySession
-          ? () => markSessionUnread(session.id).catch(reportStatusActionError)
-          : undefined,
+        onMarkUnread:
+          !readOnlySession && !currentParentId
+            ? () => markSessionUnread(session.id).catch(reportStatusActionError)
+            : undefined,
         onOpenSearch: headerOpenSearchAction,
         fork,
         automation,

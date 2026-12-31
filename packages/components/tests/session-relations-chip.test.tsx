@@ -515,8 +515,7 @@ it('groups visible descendants, rolls up tabs and reacts to live work, read rece
   });
   await render([parent, tab, child, nested, working, side, done, detached, hidden, archived]);
   expect(groups()).toEqual([
-    ['Unread', 'child'],
-    ['Idle', 'nested'],
+    ['Idle', 'child', 'nested'],
     ['Working', 'working'],
     ['Settled', 'done'],
   ]);
@@ -530,15 +529,16 @@ it('groups visible descendants, rolls up tabs and reacts to live work, read rece
   expect(workingRow.querySelector('[role="img"][aria-label="Working"]')).not.toBeNull();
   expect(workingRow.querySelector('[data-session-working-indicator]')).toBeNull();
   await act(async () =>
-    container.querySelector<HTMLButtonElement>('section[aria-label="Idle"] button')!.click()
+    container
+      .querySelector<HTMLButtonElement>('section[aria-label="Idle"] button:last-of-type')!
+      .click()
   );
   expect(destination).toEqual({ sessionId: nested.id });
   await act(async () => {
     store.set(lodyPresenceStatesAtom, {});
   });
   expect(groups()).toEqual([
-    ['Unread', 'child', 'working'],
-    ['Idle', 'nested'],
+    ['Idle', 'child', 'nested', 'working'],
     ['Settled', 'done'],
   ]);
   await render([parent, tab, { ...child, lastReadAt: now }, detached, archived]);

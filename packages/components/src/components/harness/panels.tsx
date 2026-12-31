@@ -41,6 +41,7 @@ import { Popover } from '@lody/ui/popover';
 import {
   describeMcpServer,
   machineSupportsProviderSetupProtocol,
+  sanitizeProviderSetupFailureDetail,
   type MachineId,
   type WorkspaceMcpServerMeta,
 } from '@lody/shared';
@@ -289,6 +290,7 @@ function ProviderSetupNotice({
         <NoticeBanner
           tone="danger"
           role="alert"
+          sticky
           title={title}
           action={
             <Button
@@ -397,6 +399,9 @@ function ProviderSetupNotice({
               })}
             </span>
           ) : null}
+          {setup.failureDetail ? (
+            <span {...stylex.props(parts.noticeDetail)}>{setup.failureDetail}</span>
+          ) : null}
         </>
       );
       break;
@@ -408,6 +413,7 @@ function ProviderSetupNotice({
     <NoticeBanner
       tone={failed ? 'danger' : setup.status === 'awaiting-auth' ? 'info' : 'neutral'}
       role={failed ? 'alert' : 'status'}
+      sticky={failed}
       title={title}
       action={
         <>
@@ -1453,10 +1459,16 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
               disabled={deleting || locked}
               onClick={() => {
                 setDeleting(true);
-                void sorbetActions.deleteEndpoint(custom.id).finally(() => {
-                  setDeleting(false);
-                  setConfirmDelete(false);
-                });
+                setError('');
+                void sorbetActions
+                  .deleteEndpoint(custom.id)
+                  .catch(() => {
+                    setError(t('harness.endpoint.removeFailed', 'Could not remove this endpoint.'));
+                  })
+                  .finally(() => {
+                    setDeleting(false);
+                    setConfirmDelete(false);
+                  });
               }}
             >
               {deleting ? <Spinner size={12} /> : null} {t('harness.endpoint.remove', 'Remove')}
@@ -1700,6 +1712,7 @@ function AddEndpointForm({
   const [phase, setPhase] = useState<
     'edit' | 'checking' | 'unknown' | 'checkFailed' | 'absent' | 'loading' | 'saved'
   >('edit');
+  const [failureDetail, setFailureDetail] = useState<string | null>(null);
   const operation = useRef<{
     actions: SorbetActions;
     providerId?: string;
@@ -1733,6 +1746,7 @@ function AddEndpointForm({
   async function check() {
     if (!operation.current) return;
     setPhase('checking');
+    setFailureDetail(null);
     try {
       const found = await operation.current.actions.checkEndpoint(operation.current.endpoint);
       if (!mounted.current) return;
@@ -1740,10 +1754,46 @@ function AddEndpointForm({
         operation.current.providerId = found;
         await reload();
       } else setPhase('absent');
-    } catch {
-      if (mounted.current) setPhase('checkFailed');
+    } catch (caught) {
+      if (mounted.current) {
+        setFailureDetail(
+          caught instanceof Error
+            ? (sanitizeProviderSetupFailureDetail(caught.message) ?? null)
+            : null
+        );
+        setPhase('checkFailed');
+      }
     }
   }
+  const setupFailed = Boolean(bootstrap?.failed || bootstrap?.setup?.status === 'failed');
+  const setupFailureDetail = bootstrap?.error
+    ? bootstrap.error.replace(/[.。]\s*$/, '')
+    : (bootstrap?.setup?.failureDetail ?? null);
+  const setupNotice = setupFailed ? (
+    <div role="alert" {...stylex.props(ps.endpointStatusRow)}>
+      <div style={{ minWidth: 0, flex: 1 }}>
+        <span>
+          {t(
+            'harness.bootstrap.endpointSetupFailed',
+            'Lody Agent setup on this machine needs attention — see the notice at the top of this page, fix it there, then retry.'
+          )}
+        </span>
+        {setupFailureDetail ? (
+          <span {...stylex.props(parts.noticeDetail)}>{setupFailureDetail}</span>
+        ) : null}
+      </div>
+      <div {...stylex.props(ps.endpointStatusActions)}>
+        <Button
+          size="sm"
+          variant="secondary"
+          type="button"
+          onClick={() => void bootstrap?.prepare(null, null)}
+        >
+          {t('common.retry', 'Retry')}
+        </Button>
+      </div>
+    </div>
+  ) : null;
   if (phase === 'saved' || phase === 'loading')
     return (
       <div role="status" {...stylex.props(ps.endpointStatusRow)}>
@@ -1787,45 +1837,38 @@ function AddEndpointForm({
       }
       disabled={!target || (phase !== 'edit' && phase !== 'absent')}
       preparation={
-        phase !== 'edit' ? (
-          <div role="status" {...stylex.props(ps.endpointStatusRow)}>
-            <span>{t(`harness.endpoint.${phase}`)}</span>
-            {(phase === 'unknown' || phase === 'checkFailed') && (
-              <div {...stylex.props(ps.endpointStatusActions)}>
-                <Button size="sm" variant="secondary" type="button" onClick={() => void check()}>
-                  {t('harness.endpoint.check')}
-                </Button>
-              </div>
-            )}
-          </div>
-        ) : !target ? (
-          <div role="status" {...stylex.props(ps.endpointStatusRow)}>
-            {bootstrap?.failed || bootstrap?.setup?.status === 'failed' ? (
-              <>
-                <span>
-                  {bootstrap?.error ? `${bootstrap.error.replace(/[.。]\s*$/, '')}. ` : null}
-                  {t(
-                    'harness.bootstrap.endpointSetupFailed',
-                    'Lody Agent setup on this machine needs attention — see the notice at the top of this page, fix it there, then retry.'
-                  )}
-                </span>
-                <div {...stylex.props(ps.endpointStatusActions)}>
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    type="button"
-                    onClick={() => void bootstrap?.prepare(null, null)}
-                  >
-                    {t('common.retry', 'Retry')}
-                  </Button>
+        phase !== 'edit' || setupNotice || !target ? (
+          <>
+            {setupNotice}
+            {phase !== 'edit' ? (
+              <div role="status" {...stylex.props(ps.endpointStatusRow)}>
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <span>{t(`harness.endpoint.${phase}`)}</span>
+                  {failureDetail ? (
+                    <span {...stylex.props(parts.noticeDetail)}>{failureDetail}</span>
+                  ) : null}
                 </div>
-              </>
-            ) : (
-              <span>
-                <Spinner size={12} /> {t('settings.agent.setup.verifying', 'Verifying provider…')}
-              </span>
-            )}
-          </div>
+                {(phase === 'unknown' || phase === 'checkFailed') && (
+                  <div {...stylex.props(ps.endpointStatusActions)}>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      type="button"
+                      onClick={() => void check()}
+                    >
+                      {t('harness.endpoint.check')}
+                    </Button>
+                  </div>
+                )}
+              </div>
+            ) : !target && !setupFailed ? (
+              <div role="status" {...stylex.props(ps.endpointStatusRow)}>
+                <span>
+                  <Spinner size={12} /> {t('settings.agent.setup.verifying', 'Verifying provider…')}
+                </span>
+              </div>
+            ) : null}
+          </>
         ) : null
       }
       busyLabel={t('harness.endpoint.adding')}
@@ -1837,10 +1880,18 @@ function AddEndpointForm({
         // is the sign-in the row then offers on its own.
         const actions = actionsRef.current;
         operation.current = { actions, endpoint };
+        setFailureDetail(null);
         try {
           operation.current.providerId = await actions.createEndpoint(endpoint);
-        } catch {
-          if (mounted.current) setPhase('unknown');
+        } catch (caught) {
+          if (mounted.current) {
+            setFailureDetail(
+              caught instanceof Error
+                ? (sanitizeProviderSetupFailureDetail(caught.message) ?? null)
+                : null
+            );
+            setPhase('unknown');
+          }
           return;
         }
         await reload();

@@ -132,7 +132,7 @@ const buildBoard = (items: Record<string, BotWorkItemDoc>) =>
     sessions,
     childSessionsByParent: buildChildSessionsByParent(sessions),
     coordinatorSessionId: coordinatorId,
-    currentUserId: 'user-1',
+    sessionScope: { kind: 'owner_only', ownerUserId: 'user-1' },
     liveSessionStatuses: liveStatuses,
     sendStates: {},
     workItems: items,
@@ -245,7 +245,7 @@ export const Narrow: Story = {
 export const DetailsExpanded: Story = {
   play: async ({ canvasElement }) => {
     const card = canvasElement.querySelector<HTMLElement>('[data-project-task-card="wi-review"]')!;
-    await userEvent.click(card.querySelector('[data-bot-task-board-details-toggle]')!);
+    await userEvent.click(card.querySelector('[data-bot-task-board-details]')!);
   },
 };
 

@@ -113,6 +113,7 @@ const runtimeEntries = {
     __dirname,
     'src/lib/code-collab/workspace-watch-worker.ts'
   ),
+  'wrapped-worker': path.resolve(__dirname, 'src/commands/wrapped/worker.ts'),
 };
 const adapterEntries = {
   'codex-acp': path.resolve(__dirname, 'src/codex-acp-entry.ts'),

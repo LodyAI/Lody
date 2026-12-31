@@ -29,6 +29,8 @@ const SYNC_ONCE_ALLOWLIST = new Set([
   'packages/components/src/lib/workspace-catalog-write.ts',
   // At most two row writes per device; the notes document is not a live room.
   'packages/shared/src/e2ee-device-notes.ts',
+  // Post-mutation `{ skipHealthyLive: true }` upload for lazy Bot Flock rooms (`:br`, `:bot:*`).
+  'apps/cli/src/bot/bot-catalog.ts',
   'apps/cli/src/lib/agent-config-machine-flock.ts',
   'apps/cli/src/lib/local-project-meta.ts',
   'apps/cli/src/lib/loro/doc.ts',

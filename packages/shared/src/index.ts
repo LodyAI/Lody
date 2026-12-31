@@ -125,6 +125,7 @@ export * from './worktree-paths';
 export * from './loro-streams-auth';
 export * from './rpc-secret';
 export * from './presence';
+export * from './duplicate-machine-detector';
 export * from './loro-streams-websocket';
 export * from './streams-crdt-factory';
 export * from './streams-transport-diagnostics';

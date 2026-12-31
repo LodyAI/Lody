@@ -2423,30 +2423,66 @@ async fn versioned_input_reopens_from_the_same_owner_for_loro_and_roost() {
             .unwrap();
         assert_eq!(recovered["state"], "steer_confirming", "{backend}");
         assert!(rpc.take_calls().is_empty());
-        let queued = rt
-            .runtime_call(
-                Some(&ws),
-                "sendTurn",
-                json!({"sessionId":sid.0,"machineId":"m-1",
-            "userId":"parent-owner","id":"queued-a","text":"a pending queue item","queue":true}),
-            )
+        let mut args = json!({"sessionId":sid.0,"machineId":"m-1","userId":"parent-owner",
+            "id":"queued-a","text":"a pending queue item","queue":true});
+        let frozen = rt
+            .runtime_call(Some(&ws), "sendTurn", args.clone())
             .await
             .unwrap();
-        assert_eq!(queued["state"], "unknown");
+        assert_eq!(frozen["state"], "prepared");
+        assert!(rpc.take_calls().is_empty());
+        let mut probe = json!({"sessionId":sid.0,"inputId":"queued-a","readOnly":true});
+        for key in ["ownedRequest", "ownedRevision"] {
+            assert!(frozen[key].is_string());
+            args[key] = frozen[key].clone();
+            probe[key] = frozen[key].clone();
+        }
+        let command =
+            serde_json::from_str::<Value>(frozen["ownedRequest"].as_str().unwrap()).unwrap();
+        assert_eq!(command["command"]["action"], "enqueue");
+        let lost = rt.runtime_call(Some(&ws), "sendTurn", args).await.unwrap();
+        assert_eq!(lost["state"], "unknown");
+        let calls = rpc.take_calls();
+        assert_eq!(calls[0].params["command"], command["command"]);
         let root = read_doc_root(&doc).await;
-        assert_eq!(root["inputQueueOffers"]["queued-a"]["backend"], backend);
+        assert!(root["inputQueueOffers"]["queued-a"].is_null());
         assert!(root["mq"].as_array().is_none_or(|items| items.is_empty()));
-        assert_eq!(rpc.take_calls()[0].params["command"]["action"], "enqueue");
         let check = rt
-            .runtime_call(
-                Some(&ws),
-                "retryPendingInput",
-                json!({"sessionId":sid.0,"inputId":"queued-a","readOnly":true}),
-            )
+            .runtime_call(Some(&ws), "retryPendingInput", probe.clone())
             .await
             .unwrap();
         assert_eq!(check["state"], "pending");
         assert!(rpc.take_calls().is_empty());
+        probe["readOnly"] = json!(false);
+        let retry = rt
+            .runtime_call(Some(&ws), "retryPendingInput", probe)
+            .await
+            .unwrap();
+        assert_eq!(retry["state"], "pending");
+        assert_eq!(rpc.take_calls()[0].params, calls[0].params);
+
+        // Only an older client could have left a marker without a frozen request.
+        patch_doc(
+            &doc,
+            vec![json!({"op":"set","path":["inputQueueOffers","old"],
+            "value":{"machineId":"m-1","userId":"parent-owner","sessionId":sid.0,
+                     "workspaceId":ws.0,"backend":backend}})],
+        )
+        .await;
+        sync_rooms_ok(&ns, vec![RoomKey::doc(session_doc_id(&sid))]).await;
+        let legacy = rt
+            .runtime_call(
+                Some(&ws),
+                "retryPendingInput",
+                json!({"sessionId":sid.0,"inputId":"old"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(legacy["state"], "pending");
+        assert_eq!(
+            rpc.take_calls()[0].params["command"],
+            json!({"action":"resolveEnqueue","inputId":"old"})
+        );
     }
     rt.stop().await.expect("stop");
 }

@@ -3,8 +3,6 @@ import {
   getSessionRoomId,
   isLoroRepoDocDeleted,
   isSessionHistoryStatusAwaitingStart,
-  machineSupportsSessionInputOwnership,
-  machineSupportsSessionQueueOperations,
   machineSupportsSessionInputAcceptance,
   machineSupportsSessionInputDispatch,
   normalizeSessionInputBlocks,
@@ -14,7 +12,7 @@ import {
 } from '@lody/shared';
 import i18next from 'i18next';
 import { createAcceptedSessionInputs, SessionInputNotSentError } from './session-accepted-inputs';
-import { acceptOwnerInput } from './session-queue-owner';
+import { acceptOwnerInput, resolveInputOwner } from './session-queue-owner';
 import { createSessionInputStorage } from './session-input-storage';
 import { assertProtectedAttachmentReferences } from './encrypted-session-attachment';
 import { requireEncryptedRoostStreamsOwner } from './encrypted-roost-streams';
@@ -78,23 +76,24 @@ export function createWorkspaceAcceptedInputs(args: {
     ) {
       throw new SessionInputNotSentError(text('sessions.inputTargetChanged'));
     }
-    const machine = await runtime.repo.getDocMeta(getMachineRoomId(send.targetMachineId));
     if (send.operation) {
-      const supported =
+      const owner = await resolveInputOwner(
+        runtime,
+        meta,
+        args.accountId,
         send.operation.command.action === 'dispatch'
-          ? machineSupportsSessionInputOwnership
-          : machineSupportsSessionQueueOperations;
+      );
       if (
-        runtime.contentMode !== 'plaintext' ||
-        isLoroRepoDocDeleted(machine) ||
-        !supported(machine?.meta as MachineMeta | undefined) ||
+        !owner ||
         send.workspaceId !== args.workspaceId ||
-        meta?.userId !== args.accountId ||
-        send.operation.userId !== args.accountId
+        send.operation.userId !== owner.userId ||
+        send.operation.machineId !== owner.machineId ||
+        send.operation.sessionId !== send.sessionId
       )
         throw new SessionInputNotSentError(text('sessions.inputTargetChanged'));
       return;
     }
+    const machine = await runtime.repo.getDocMeta(getMachineRoomId(send.targetMachineId));
     if (runtime.contentMode === 'e2ee') {
       requireEncryptedRoostStreamsOwner(machine?.meta as MachineMeta | undefined);
       if (send.entry.userId !== args.accountId)
@@ -111,6 +110,36 @@ export function createWorkspaceAcceptedInputs(args: {
     ) {
       throw new SessionInputNotSentError(text('sessions.inputOwnerNeedsUpdate'));
     }
+  };
+  const access = async (send: PendingSessionSend, signal: AbortSignal, inspect: boolean) => {
+    await validateTarget(send);
+    if (send.operation) return acceptOwnerInput(runtime, send, signal, inspect);
+    if (!inspect) {
+      await prepareUserTurnWrite(runtime, send, signal);
+      await persistHumanInputReceipt(runtime, send.sessionId, send.entry, signal);
+      throwIfSendAborted(signal);
+    }
+    return runtime.sendResources.withSessionStore(
+      send.sessionId,
+      async (store) => {
+        if (!store.sessionData.inputAcceptance)
+          throw new SessionInputNotSentError(text('sessions.inputOwnerNeedsUpdate'));
+        await validateTarget(send);
+        const port = store.sessionData.inputAcceptance;
+        if (port.targetMachineId !== send.targetMachineId)
+          throw new SessionInputNotSentError(text('sessions.inputTargetChanged'));
+        throwIfSendAborted(signal);
+        if (inspect) return port.lookup(send.entry);
+        if (send.delivery.kind !== 'dispatch') return port.accept(send.entry);
+        if (!port.acceptAndDispatch)
+          throw new SessionInputNotSentError(text('sessions.inputOwnerNeedsUpdate'));
+        const accepted = await port.acceptAndDispatch(send.entry);
+        return accepted.status === 'accepted' && accepted.localReplica
+          ? accepted
+          : { ...accepted, dispatchHandled: true };
+      },
+      signal
+    );
   };
   const inputOwner = createAcceptedSessionInputs({
     resources: runtime.sendResources,
@@ -142,54 +171,8 @@ export function createWorkspaceAcceptedInputs(args: {
         });
       },
     }),
-    write: async (send, signal) => {
-      await validateTarget(send);
-      if (send.operation) return acceptOwnerInput(runtime, send, signal, false);
-      await prepareUserTurnWrite(runtime, send, signal);
-      await persistHumanInputReceipt(runtime, send.sessionId, send.entry, signal);
-      throwIfSendAborted(signal);
-      return runtime.sendResources.withSessionStore(
-        send.sessionId,
-        async (store) => {
-          if (!store.sessionData.inputAcceptance)
-            throw new SessionInputNotSentError(text('sessions.inputOwnerNeedsUpdate'));
-          await validateTarget(send);
-          if (store.sessionData.inputAcceptance.targetMachineId !== send.targetMachineId)
-            throw new SessionInputNotSentError(text('sessions.inputTargetChanged'));
-          throwIfSendAborted(signal);
-          if (send.delivery.kind === 'dispatch') {
-            const accept = store.sessionData.inputAcceptance.acceptAndDispatch;
-            if (!accept) throw new SessionInputNotSentError(text('sessions.inputOwnerNeedsUpdate'));
-            const accepted = await accept.call(store.sessionData.inputAcceptance, send.entry);
-            return accepted.status === 'accepted' && accepted.localReplica
-              ? accepted
-              : {
-                  ...accepted,
-                  dispatchHandled: true,
-                };
-          }
-          return store.sessionData.inputAcceptance.accept(send.entry);
-        },
-        signal
-      );
-    },
-    lookup: async (send, signal) => {
-      await validateTarget(send);
-      if (send.operation) return acceptOwnerInput(runtime, send, signal, true);
-      return runtime.sendResources.withSessionStore(
-        send.sessionId,
-        async (store) => {
-          if (!store.sessionData.inputAcceptance)
-            throw new SessionInputNotSentError(text('sessions.inputOwnerNeedsUpdate'));
-          await validateTarget(send);
-          if (store.sessionData.inputAcceptance.targetMachineId !== send.targetMachineId)
-            throw new SessionInputNotSentError(text('sessions.inputTargetChanged'));
-          throwIfSendAborted(signal);
-          return store.sessionData.inputAcceptance.lookup(send.entry);
-        },
-        signal
-      );
-    },
+    write: (send, signal) => access(send, signal, false),
+    lookup: (send, signal) => access(send, signal, true),
     confirmed: (send) => {
       if (!send.operation && send.delivery.kind !== 'guide')
         args.onDelivered?.(send.sessionId, send.id);

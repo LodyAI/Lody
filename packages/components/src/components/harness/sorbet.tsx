@@ -1288,7 +1288,9 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
         // an endpoint that no longer exists.
         if (deleted) {
           await clearOrphanedProviderModels(providerId);
-          await reprobe().catch(() => {});
+          // Re-probing can wait on a cold agent start; the Provider is already gone
+          // and must not keep the row's deletion spinner alive meanwhile.
+          void reprobe().catch(() => {});
         }
       },
       refresh: async (providerId) => {

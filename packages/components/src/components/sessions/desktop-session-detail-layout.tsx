@@ -7,6 +7,24 @@ import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from '@/ui/resiz
 import { FocusScope } from '@/ui/focus-scope';
 import { useIsCompactDesktop } from '@/hooks/use-mobile';
 import { WORKSPACE_FOCUS_SCOPES } from '@/atoms';
+import { useAtomValue } from 'jotai';
+import { navigationRailBesidePageAtom } from '@/atoms/layout-state';
+import {
+  RAIL_HEADER_STYLE,
+  useMacTrafficLightRowPadStyle,
+  useWindowsCaptionRowPadStyle,
+} from '@/ui/window-drag-region';
+
+/** Bot and Session conversations share one row with their docked panel. */
+export function useDesktopConversationHeaderStyle(): stylex.StyleXStyles {
+  const rail = useAtomValue(navigationRailBesidePageAtom);
+  const windows = useWindowsCaptionRowPadStyle();
+  const mac = useMacTrafficLightRowPadStyle({
+    insideWorkspaceFrame: true,
+    includeDesktopWeb: true,
+  });
+  return rail ? RAIL_HEADER_STYLE : [styles.header, mac, windows];
+}
 
 export type DesktopSessionDetailLayoutProps = {
   defaultSizes: {
@@ -19,6 +37,8 @@ export type DesktopSessionDetailLayoutProps = {
   terminalDock: ReactNode;
   secondaryPanel: ReactNode;
   sidebarOpen: boolean;
+  /** A host with its own navigation columns can run out of room before the window does. */
+  overlaySidebar?: boolean;
   onSidebarCollapse: () => void;
   deleteConfirmDialog: ReactNode;
   /**
@@ -50,6 +70,7 @@ export type DesktopSessionDetailLayoutProps = {
 const MAIN_COLUMN_MIN_WIDTH_PX = 500;
 
 const styles = stylex.create({
+  header: { height: 44, flexShrink: 0 },
   resizeIndicator: {
     pointerEvents: 'none',
     height: 'calc(var(--spacing) * 7)',
@@ -90,7 +111,7 @@ const styles = stylex.create({
     height: '100%',
   },
   chatPanel: {
-    minWidth: '280px',
+    minWidth: 'min(280px, 100%)',
   },
   conversation: {
     display: 'flex',
@@ -155,6 +176,7 @@ export function DesktopSessionDetailLayout({
   terminalDock,
   secondaryPanel,
   sidebarOpen,
+  overlaySidebar = false,
   onSidebarCollapse,
   deleteConfirmDialog,
   sidebarMinWidthRequest,
@@ -174,7 +196,7 @@ export function DesktopSessionDetailLayout({
      column, so the resizable split is parked: the panel stays collapsed and
      `sidebarOpen` remains true underneath, letting the split come back at its
      remembered size when the window widens again. */
-  const compact = useIsCompactDesktop();
+  const compact = useIsCompactDesktop() || overlaySidebar;
   const splitSidebarOpen = sidebarOpen && !compact;
 
   /** px → panel-group percent, or null when the window is too narrow to spare
@@ -298,7 +320,9 @@ export function DesktopSessionDetailLayout({
           >
             {topBar}
             <div {...stylex.props(styles.conversationBody)}>
-              <div {...stylex.props(styles.chatSurface)}>{chatSurfaces}</div>
+              <div inert={compactOverlayActive} {...stylex.props(styles.chatSurface)}>
+                {chatSurfaces}
+              </div>
               {terminalDock}
               {/* Compact desktop: the side panel takes over the region below
                   the top bar instead of splitting it — a 280px+280px split no
@@ -336,8 +360,8 @@ export function DesktopSessionDetailLayout({
 
         <ResizableHandle
           disabled={!splitSidebarOpen}
-          // The seam is the side panel's own left hairline; the handle paints
-          // nothing at rest. Hover or keyboard focus reveals one small ink
+          // The handle paints nothing at rest, including in the borderless
+          // rail layout. Hover or keyboard focus reveals one small ink
           // block centred on the seam — focus is taller and darker than hover,
           // drag darkest — so the divider stays quiet until someone reaches
           // for it. The 12px hit-area margins (not a wide element) own the

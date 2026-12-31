@@ -1,4 +1,4 @@
-import { useRef, useState, type ComponentProps } from 'react';
+import { useRef, type ComponentProps } from 'react';
 import { CombinedMentionTextarea } from '@/components/mentions/combined-mention-textarea';
 import { getComposerMentionChip } from '@/components/mentions/mention-chips';
 import { useMentionPromptExpansion } from '@/components/mentions/mention-expansion';
@@ -17,12 +17,10 @@ export function ScheduleMentionForm({
   mentionSource?: MentionProjectSource;
   skillAgent?: SkillMentionAgent;
 }) {
-  const [prompt, setPrompt] = useState(props.initial.prompt);
   const ranges = useRef<Mention[]>([]);
   const { expand } = useMentionPromptExpansion({
     source: mentionSource,
     skillAgent,
-    promptValue: prompt,
   });
   return (
     <ScheduleForm
@@ -42,10 +40,7 @@ export function ScheduleMentionForm({
           onMentionRangesChange={(next) => {
             ranges.current = next;
           }}
-          onValueChange={(value) => {
-            setPrompt(value);
-            onValueChange(value);
-          }}
+          onValueChange={onValueChange}
         />
       )}
       onSave={(value) =>

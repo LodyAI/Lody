@@ -40,6 +40,45 @@ enum RoostHistorySteerState {
     AlreadySettled,
 }
 
+impl SessionSlot {
+    /// Read the target under the same slot lock used to reserve a Steer.
+    pub(super) fn steer_target(
+        &self,
+        expected: Option<&str>,
+    ) -> Option<&lody_kernel::RunningTurnState> {
+        let SessionPhase::Running(turn) = &self.state.phase else {
+            return None;
+        };
+        (!self.stopping
+            && !self.ownership_lost
+            && !turn.cancelling
+            && !self.turn_cancel.is_cancelled()
+            && expected_turn_matches_active(
+                expected,
+                &turn.invocation.turn_id,
+                self.active_assistant_id.as_deref(),
+            ))
+        .then_some(turn)
+    }
+}
+
+pub(super) fn steer_invocation(
+    turn: &LoroPendingUserTurn,
+    requester: &str,
+    signed_intent_verified: bool,
+) -> FrozenTurnInvocation {
+    FrozenTurnInvocation {
+        turn_id: turn.turn_id.clone(),
+        requester_user_id: requester.to_owned(),
+        prompt_text: turn.prompt.clone(),
+        source: TurnSourceKind::Human,
+        adapter_id: "default".into(),
+        mcp_selection_digest: "default".into(),
+        signed_intent_verified,
+        from_inbox: false,
+    }
+}
+
 impl LoroSessionRunner {
     pub(crate) async fn steer_session(
         &self,
@@ -47,7 +86,7 @@ impl LoroSessionRunner {
         session_id: &str,
         invocation: FrozenTurnInvocation,
     ) -> PortResult<SteerVerdict> {
-        self.steer_session_targeted(workspace_id, session_id, invocation, None, None)
+        self.steer_session_targeted(workspace_id, session_id, invocation, None, None, None)
             .await
     }
     pub(super) async fn steer_session_targeted(
@@ -56,6 +95,7 @@ impl LoroSessionRunner {
         session_id: &str,
         invocation: FrozenTurnInvocation,
         expected: Option<&str>,
+        config: Option<&LoroPendingUserTurn>,
         owned_attempt: Option<(&str, u64)>,
     ) -> PortResult<SteerVerdict> {
         let targets = self.existing_targets(workspace_id, session_id);
@@ -69,24 +109,19 @@ impl LoroSessionRunner {
             let mut guard = slot.lock();
             // Session state may change while the peer obtains and verifies its proof.
             // Test the active turn and reserve the steer in the same critical section.
-            if let Some(expected) = expected {
-                let SessionPhase::Running(running) = &guard.state.phase else {
+            if expected.is_some() || owned_attempt.is_some() {
+                let Some(turn) = guard.steer_target(expected) else {
                     return Ok(SteerVerdict::NotApplied);
                 };
-                if guard.ownership_lost
-                    || guard.stopping
-                    || guard.turn_cancel.is_cancelled()
-                    || owned_attempt.is_some_and(|(execution, generation)| {
-                        guard.active_assistant_id.as_deref() != Some(execution)
-                            || running.generation.0 != generation
-                    })
-                    || !expected_turn_matches_active(
-                        Some(expected),
-                        &running.invocation.turn_id,
-                        guard.active_assistant_id.as_deref(),
-                    )
-                {
-                    return Ok(SteerVerdict::NotApplied);
+                if let Some((execution, generation)) = owned_attempt {
+                    if guard.active_assistant_id.as_deref() != Some(execution)
+                        || turn.generation.0 != generation
+                    {
+                        return Ok(SteerVerdict::NotApplied);
+                    }
+                    // A legacy prompt can absorb its first owned input mid-run.
+                    guard.input_owner =
+                        Some((execution.to_owned(), invocation.requester_user_id.clone()));
                 }
             }
             let port = guard.warm.as_ref().map(|w| Arc::clone(&w.port));
@@ -191,6 +226,12 @@ impl LoroSessionRunner {
                             continue;
                         }
                         if outcome == SteerOutcome::Applied {
+                            if let Some(turn) = config {
+                                guard
+                                    .active_turn_config
+                                    .get_or_insert_default()
+                                    .merge_steer(turn);
+                            }
                             guard.absorbed_turn_ids.push(steer_turn_id.clone());
                             drop(self.step_locked(
                                 &mut guard,
@@ -264,6 +305,13 @@ impl LoroSessionRunner {
             ));
         }
         let is_roost = meta.as_ref().and_then(|m| m.history_backend.as_deref()) == Some("roost");
+        let invocation = || {
+            steer_invocation(
+                &turn,
+                turn.user_id.as_deref().unwrap_or("local-host"),
+                *authority != OfferAuthority::Unverified,
+            )
+        };
         if !is_roost {
             if let Some(ref meta_info) = meta
                 && (meta_info.is_archived
@@ -284,29 +332,16 @@ impl LoroSessionRunner {
             {
                 return Ok(steer_rpc_outcome(false, false, "unsupported", Some(reason)));
             }
-            let turn_for_config = turn.clone();
-            let invocation = FrozenTurnInvocation {
-                turn_id: turn.turn_id,
-                requester_user_id: turn.user_id.unwrap_or_else(|| "local-host".to_string()),
-                prompt_text: turn.prompt,
-                source: TurnSourceKind::Human,
-                adapter_id: "default".to_string(),
-                mcp_selection_digest: "default".to_string(),
-                signed_intent_verified: *authority != OfferAuthority::Unverified,
-                from_inbox: false,
-            };
             let res = self
                 .steer_session_targeted(
                     &resolved_ws,
                     session_id,
-                    invocation,
+                    invocation(),
                     expected_turn_id,
+                    Some(&turn),
                     None,
                 )
                 .await;
-            if matches!(res, Ok(SteerVerdict::Applied)) {
-                self.record_applied_steer_config(&resolved_ws, session_id, &turn_for_config);
-            }
             return SessionSteerRpcOutcome::from_unowned_verdict_result(res);
         }
 
@@ -461,31 +496,18 @@ impl LoroSessionRunner {
                     return Ok(outcome);
                 }
 
-                let invocation = FrozenTurnInvocation {
-                    turn_id: turn.turn_id.clone(),
-                    requester_user_id: turn
-                        .user_id
-                        .clone()
-                        .unwrap_or_else(|| "local-host".to_string()),
-                    prompt_text: turn.prompt.clone(),
-                    source: TurnSourceKind::Human,
-                    adapter_id: "default".to_string(),
-                    mcp_selection_digest: "default".to_string(),
-                    signed_intent_verified: *authority != OfferAuthority::Unverified,
-                    from_inbox: false,
-                };
                 match self
                     .steer_session_targeted(
                         &resolved_ws,
                         session_id,
-                        invocation,
+                        invocation(),
                         expected_turn_id,
+                        Some(&turn),
                         None,
                     )
                     .await
                 {
                     Ok(SteerVerdict::Applied) => {
-                        self.record_applied_steer_config(&resolved_ws, session_id, &turn);
                         self.record_roost_steer_applied(
                             &resolved_ws,
                             session_id,

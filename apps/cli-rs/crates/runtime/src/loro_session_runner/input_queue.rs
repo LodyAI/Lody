@@ -483,7 +483,7 @@ impl LoroSessionRunner {
         turn: &LoroPendingUserTurn,
         meta: &lody_ports::LoroMetaSessionInfo,
     ) -> PortResult<()> {
-        use lody_kernel::{FrozenTurnInvocation, SessionPhase, TurnSourceKind};
+        use lody_kernel::SessionPhase;
         use lody_ports::SteerVerdict;
         let target = receipt
             .expected_turn_id
@@ -509,37 +509,20 @@ impl LoroSessionRunner {
         let snapshot = {
             let s = slot.lock();
             if s.stopping || s.ownership_lost || s.state.is_archived() {
-                None
-            } else if let SessionPhase::Running(r) = &s.state.phase
-                && !r.cancelling
-                && !s.turn_cancel.is_cancelled()
-                && super::roost_steer::expected_turn_matches_active(
-                    Some(target),
-                    &r.invocation.turn_id,
-                    s.active_assistant_id.as_deref(),
-                )
-            {
-                s.active_assistant_id
-                    .clone()
-                    .map(|id| (id, r.generation.0, s.steer_config_mutex.clone()))
+                Err(DeliveryVerdict::Preserve)
             } else {
-                None
+                s.steer_target(Some(target))
+                    .zip(s.active_assistant_id.as_ref())
+                    .map(|(r, id)| (id.clone(), r.generation.0, s.steer_config_mutex.clone()))
+                    .ok_or(DeliveryVerdict::NotApplied)
             }
         };
-        let Some((execution_id, generation, provider_gate)) = snapshot else {
-            let preserve = {
-                let s = slot.lock();
-                s.stopping || s.ownership_lost || s.state.is_archived()
-            };
-            settle(
-                None,
-                if preserve {
-                    DeliveryVerdict::Preserve
-                } else {
-                    DeliveryVerdict::NotApplied
-                },
-            )?;
-            return Ok(());
+        let (execution_id, generation, provider_gate) = match snapshot {
+            Ok(active) => active,
+            Err(verdict) => {
+                settle(None, verdict)?;
+                return Ok(());
+            }
         };
         // The acknowledged ACP Steer surface accepts text only. Never
         // strip an attachment to fit it. Ordinary execution can carry it.
@@ -573,28 +556,10 @@ impl LoroSessionRunner {
         {
             return Ok(());
         }
-        {
-            let mut s = slot.lock();
-            if s.active_assistant_id.as_deref() == Some(&execution_id)
-                && matches!(&s.state.phase,SessionPhase::Running(r) if r.generation.0 == generation)
-            {
-                // A legacy prompt can absorb its first owned input mid-run.
-                s.input_owner = Some((execution_id.clone(), user.to_owned()));
-            }
-        }
         let attempt = (execution_id.as_str(), generation);
-        let invocation = FrozenTurnInvocation {
-            turn_id: turn.turn_id.clone(),
-            requester_user_id: user.to_owned(),
-            prompt_text: turn.prompt.clone(),
-            source: TurnSourceKind::Human,
-            adapter_id: "default".into(),
-            mcp_selection_digest: "default".into(),
-            signed_intent_verified: false,
-            from_inbox: false,
-        };
+        let invocation = super::roost_steer::steer_invocation(turn, user, false);
         let result = self
-            .steer_session_targeted(ws, sid, invocation, Some(target), Some(attempt))
+            .steer_session_targeted(ws, sid, invocation, Some(target), None, Some(attempt))
             .await;
         let verdict = match result {
             Ok(SteerVerdict::Applied) => DeliveryVerdict::Applied,
@@ -615,10 +580,9 @@ impl LoroSessionRunner {
                     && s.active_assistant_id.as_ref() == Some(&execution_id)
                     && matches!(&s.state.phase,SessionPhase::Running(r) if r.generation.0 == generation)
                 {
-                    s.active_turn_config = Some(match &s.active_turn_config {
-                        Some(prev) => prev.merge_steer(turn),
-                        None => super::steer_config::ActiveTurnConfig::from_turn(turn),
-                    });
+                    s.active_turn_config
+                        .get_or_insert_default()
+                        .merge_steer(turn);
                 }
                 // The execution receipt projects application. A legacy
                 // daemon would dispatch a processing row as a fresh prompt.
