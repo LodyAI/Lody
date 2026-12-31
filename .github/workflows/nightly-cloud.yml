@@ -526,9 +526,6 @@ jobs:
           - os: macos-15
             target: mac-arm64
             daemon_platform: darwin-arm64
-          - os: macos-15
-            target: mac-x64
-            daemon_platform: darwin-x64
     runs-on: ${{ matrix.os }}
     environment: cloud-nightly
     env: *desktop-build-env
@@ -719,7 +716,6 @@ jobs:
           CSC_LINK: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
           CSC_KEY_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
           LODY_PASSKEY_EXPECTED_APP_ID: YTRMX32C99.ai.lody.desktop.nightly
-          LODY_PASSKEY_ARCHES: ${{ matrix.target == 'mac-arm64' && 'arm64' || 'x64' }}
         run: |
           set -euo pipefail
           if [[ -z "${MACOS_PASSKEY_PROVISIONING_PROFILE_BASE64:-}" ]]; then
@@ -738,7 +734,7 @@ jobs:
           APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-          PACKAGE_SCRIPT: ${{ matrix.target == 'mac-arm64' && 'package:nightly:mac:arm64' || 'package:nightly:mac:x64' }}
+          PACKAGE_SCRIPT: package:nightly:mac:arm64
         run: >
           set -euo pipefail
 
@@ -763,7 +759,6 @@ jobs:
         shell: bash
         env:
           NIGHTLY_VERSION: ${{ steps.identity.outputs.version }}
-          LODY_PASSKEY_ARCHES: ${{ matrix.target == 'mac-arm64' && 'arm64' || 'x64' }}
         run: |
           set -euo pipefail
           if [[ "${LODY_ENABLE_PASSKEY:-}" == "1" ]]; then
@@ -776,16 +771,14 @@ jobs:
           fi
           verify_dir="$(mktemp -d "${RUNNER_TEMP}/nightly-signature.XXXXXX")"
           trap 'rm -rf "${verify_dir}"' EXIT
-          for arch in ${LODY_PASSKEY_ARCHES}; do
-            archive="apps/electron/dist/Lody-${NIGHTLY_VERSION}-${arch}-nightly.zip"
-            app="${verify_dir}/${arch}/Lody Nightly.app"
-            ditto -x -k "${archive}" "${verify_dir}/${arch}"
-            # Reject unsigned/ad-hoc builds and verify all nested code in the shipped ZIP.
-            codesign --verify --deep --strict -R='anchor apple generic' "${app}"
-            xcrun stapler validate "${app}"
-          done
+          archive="apps/electron/dist/Lody-${NIGHTLY_VERSION}-arm64-nightly.zip"
+          app="${verify_dir}/Lody Nightly.app"
+          ditto -x -k "${archive}" "${verify_dir}"
+          # Reject unsigned/ad-hoc builds and verify all nested code in the shipped ZIP.
+          codesign --verify --deep --strict -R='anchor apple generic' "${app}"
+          xcrun stapler validate "${app}"
       - name: Sign arm64 Sparkle feed and deltas
-        if: steps.cached.outputs.id == '0' && matrix.target == 'mac-arm64'
+        if: steps.cached.outputs.id == '0'
         uses: ./.github/actions/generate-sparkle-appcast
         with:
           delta-compression: lzfse
@@ -795,22 +788,6 @@ jobs:
           archive-pattern: Lody-${{ steps.identity.outputs.version }}-arm64-nightly.zip
           output-dir: apps/electron/dist/arm64
           download-url-prefix: ${{ steps.identity.outputs.update-url }}/arm64/
-          public-key: ${{ secrets.SPARKLE_ED_PUBLIC_KEY }}
-          private-key: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
-          allow-missing-appcast: ${{ needs.prepare.outputs.bootstrap }}
-          current-version: ${{ steps.identity.outputs.version }}
-          current-build-version: ${{ steps.identity.outputs.native-version }}
-      - name: Sign x64 Sparkle feed and deltas
-        if: steps.cached.outputs.id == '0' && matrix.target == 'mac-x64'
-        uses: ./.github/actions/generate-sparkle-appcast
-        with:
-          delta-compression: lzfse
-          appcast-url: ${{ steps.identity.outputs.update-url }}/x64/appcast.xml
-          archive-dir: ${{ runner.temp }}/nightly-sparkle-x64
-          dist-dir: apps/electron/dist
-          archive-pattern: Lody-${{ steps.identity.outputs.version }}-x64-nightly.zip
-          output-dir: apps/electron/dist/x64
-          download-url-prefix: ${{ steps.identity.outputs.update-url }}/x64/
           public-key: ${{ secrets.SPARKLE_ED_PUBLIC_KEY }}
           private-key: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
           allow-missing-appcast: ${{ needs.prepare.outputs.bootstrap }}
@@ -1066,10 +1043,6 @@ jobs:
         with:
           name: nightly-build-${{ github.run_id }}-mac-arm64
           path: release-assets/mac-arm64
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: nightly-build-${{ github.run_id }}-mac-x64
-          path: release-assets/mac-x64
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: nightly-build-${{ github.run_id }}-win

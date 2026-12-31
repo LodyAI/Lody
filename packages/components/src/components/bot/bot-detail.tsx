@@ -8,7 +8,6 @@ import {
   getSessionRoomId,
   isLodyMemoryBinding,
   parseBrowserAddress,
-  resolveBotMemberChatSessions,
   type BotId,
   type BotReplyRef,
   type SessionId,
@@ -18,15 +17,14 @@ import {
 import { Button } from '@lody/ui/button';
 import { Drawer } from '@lody/ui/drawer';
 import { Spinner } from '@lody/ui/spinner';
-import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
-import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
+import { colors } from '@lody/ui/tokens/colors.stylex';
+import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { useRouter } from '@tanstack/react-router';
 import { useAtomValue, useSetAtom } from 'jotai';
 import {
   Brain,
   Lock,
   Menu,
-  MessageSquarePlus,
   PanelRight,
   ShieldCheck,
   SquareArrowOutUpRight,
@@ -36,7 +34,6 @@ import { useTranslation } from 'react-i18next';
 import {
   currentWorkspaceIdAtom,
   currentWorkspaceSlugAtom,
-  getAllAgentConfigAtom,
   mainPageAtWindowEdgeAtom,
   prLinkOpenDestinationAtom,
   showNavigationSidebarAtom,
@@ -73,7 +70,6 @@ import { useIsMobile } from '@/hooks/use-mobile';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import { useResolvedMachineMeta } from '@/hooks/use-resolved-machine-meta';
 import { useSessionActions } from '@/hooks/use-session-actions';
-import { useVisibleSessionMetas } from '@/hooks/use-visible-session-metas';
 import {
   resolveBotAvatarUrl,
   useWorkspaceBotActions,
@@ -98,8 +94,7 @@ import {
   type BotThreadHostState,
 } from './bot-chat-surface';
 import { resolveWorkspaceMemberDisplayName } from './bot-collab-request-send';
-import { resolveBotAgentConfig } from './bot-run-config';
-import { createBotSession, useResetBotConversation } from './bot-session-lifecycle';
+import { useResetBotConversation } from './bot-session-lifecycle';
 import { readBotReplyDraft, writeBotReplyDraft } from './bot-composer-draft';
 import { BotConversationProvider } from './bot-conversation';
 import { formatExternalUrlTabLabel, OwnedUrlViewer, usePanelSessionMetas } from './bot-side-panel';
@@ -124,7 +119,7 @@ import {
 import { getBotThreadPanelTabId, parseBotThreadPanelTabId } from './bot-thread-model';
 import { ConnectedBotThreadPanel } from './bot-thread-panel';
 import { BotConnectorsPanel } from './bot-triggers-panel';
-import { BotSessionTopBar, LodyBotMascot } from './lody-bot-icon';
+import { BotSessionTopBar } from './lody-bot-icon';
 import { BotTaskBoard } from './bot-task-board';
 import { SpecialistBotDialog } from './specialist-bot-dialog';
 
@@ -192,97 +187,6 @@ const styles = stylex.create({
     color: colors.label,
     fontSize: text.headlineSize,
     fontWeight: 600,
-  },
-  sharedIntroShell: {
-    display: 'flex',
-    flexDirection: 'column',
-    height: '100%',
-    width: '100%',
-    minHeight: 0,
-    minWidth: 0,
-    backgroundColor: colors.background,
-  },
-  sharedIntroBody: {
-    display: 'flex',
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    padding: space[6],
-    overflowY: 'auto',
-  },
-  sharedIntroCard: {
-    boxSizing: 'border-box',
-    display: 'flex',
-    flexDirection: 'column',
-    alignItems: 'center',
-    gap: space[3],
-    width: '100%',
-    maxWidth: 440,
-    padding: 28,
-    borderRadius: 20,
-    cornerShape: corner.shape,
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: colors.separator,
-    backgroundColor: colors.elevatedBackground,
-    boxShadow: shadow.card,
-    textAlign: 'center',
-  },
-  sharedIntroAvatarWrap: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    width: 72,
-    height: 72,
-    borderRadius: radius.full,
-    overflow: 'hidden',
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: colors.separator,
-    backgroundColor: colors.wellBackground,
-  },
-  sharedIntroAvatarImg: {
-    display: 'block',
-    width: '100%',
-    height: '100%',
-    objectFit: 'cover',
-  },
-  sharedIntroName: {
-    margin: 0,
-    fontSize: text.titleSize,
-    lineHeight: text.titleLeading,
-    fontWeight: 600,
-    color: colors.label,
-  },
-  sharedIntroMetaPill: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: 6,
-    paddingBlock: 4,
-    paddingInline: 10,
-    borderRadius: radius.full,
-    backgroundColor: colors.wellBackground,
-    fontSize: text.footnoteSize,
-    lineHeight: text.footnoteLeading,
-    color: colors.secondaryLabel,
-  },
-  sharedIntroDesc: {
-    margin: 0,
-    fontSize: text.subheadlineSize,
-    lineHeight: text.subheadlineLeading,
-    color: colors.secondaryLabel,
-  },
-  sharedIntroPrivacyNote: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: 6,
-    paddingBlock: 8,
-    paddingInline: 12,
-    borderRadius: radius.medium,
-    backgroundColor: colors.wellBackground,
-    fontSize: text.footnoteSize,
-    lineHeight: text.footnoteLeading,
-    color: colors.secondaryLabel,
   },
   revokedIconTile: {
     display: 'inline-flex',
@@ -377,12 +281,10 @@ export function BotDetail({ botId }: BotDetailProps) {
   const isMobile = useIsMobile();
   const toggleMobileSidebar = useSetAtom(toggleMobileDrawerAtom);
   const { openSettings } = useOpenSettings();
-  const { createSession, archiveSession, restoreSession } = useSessionActions();
+  const { restoreSession } = useSessionActions();
   const { resetBotConversation, creating: creatingFreshBotSession } = useResetBotConversation();
-  const { allActiveSessions } = useVisibleSessionMetas();
   const { members } = useWorkspaceMembers();
   const currentUserId = useWorkspaceLocalAccountId();
-  const allExecutorConfigs = useAtomValue(getAllAgentConfigAtom);
 
   const currentWorkspaceId = useAtomValue(currentWorkspaceIdAtom);
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
@@ -430,15 +332,6 @@ export function BotDetail({ botId }: BotDetailProps) {
     memoryTargetMachineMeta?.name?.trim() || memoryTargetMachineId || undefined;
   const canDiscoverBot = bot ? canReadWorkspaceBot(bot, currentUserId) : false;
   const canDirectChatBot = bot ? canDirectChatWorkspaceBot(bot, currentUserId) : false;
-  const { active: sharedMemberSession, stale: staleSharedMemberSessions } = useMemo(
-    () =>
-      bot && !isOwner
-        ? resolveBotMemberChatSessions(allActiveSessions, bot, currentUserId)
-        : { active: null, stale: [] },
-    [allActiveSessions, bot, currentUserId, isOwner]
-  );
-  const staleSharedMemberSessionsRef = useRef(staleSharedMemberSessions);
-  staleSharedMemberSessionsRef.current = staleSharedMemberSessions;
   const ownerDisplayName = useMemo(
     () =>
       bot && !isOwner
@@ -446,19 +339,11 @@ export function BotDetail({ botId }: BotDetailProps) {
         : null,
     [bot, isOwner, members]
   );
-  const [creatingMemberSession, setCreatingMemberSession] = useState(false);
 
-  const botSessionId = (
-    bot ? (isOwner ? bot.activeSessionId : (sharedMemberSession?.id ?? '')) : ''
-  ) as SessionId;
-  const ownerSession = useAtomValue(
+  const botSessionId = (bot && canDirectChatBot ? bot.activeSessionId : '') as SessionId;
+  const activeSession = useAtomValue(
     sessionMetaAtomFamily(botSessionId ? getSessionRoomId(botSessionId) : '')
   );
-  const activeSession = !bot
-    ? undefined
-    : isOwner
-      ? ownerSession
-      : (sharedMemberSession ?? ownerSession);
   const { machine: sessionMachine } = useResolvedMachineMeta(
     bot?.machineId ?? activeSession?.machineId
   );
@@ -774,99 +659,6 @@ export function BotDetail({ botId }: BotDetailProps) {
     [updatePanel]
   );
 
-  const autoHealedMemberBotKeyRef = useRef<string | null>(null);
-
-  const startOrResetMemberChatSession = useCallback(async (): Promise<boolean> => {
-    if (!bot || isOwner || !currentUserId || creatingMemberSession) return false;
-    setCreatingMemberSession(true);
-    try {
-      const previousSessionIds = new Set<SessionId>();
-      if (sharedMemberSession?.id) previousSessionIds.add(sharedMemberSession.id);
-      for (const stale of staleSharedMemberSessionsRef.current) previousSessionIds.add(stale.id);
-      const { agentConfig: matchedConfig, fallbackAgentConfigId } = resolveBotAgentConfig(
-        allExecutorConfigs,
-        { machineId: bot.machineId, agentConfigId: bot.agentConfigId }
-      );
-      await createBotSession(createSession, {
-        userId: currentUserId,
-        machineId: bot.machineId,
-        botId: bot.id,
-        title: bot.name,
-        contextKey: `member:${currentUserId}`,
-        agentConfig: matchedConfig,
-        fallbackAgentConfigId,
-      });
-      for (const previousSessionId of previousSessionIds) {
-        void archiveSession(previousSessionId, { includeOpenedSessions: false }).catch(() => {});
-      }
-      return true;
-    } catch (error) {
-      toast.error(
-        error instanceof Error
-          ? error.message
-          : t('bot.shared.startChatFailed', 'Could not start a private chat with this Bot.')
-      );
-      return false;
-    } finally {
-      setCreatingMemberSession(false);
-    }
-  }, [
-    allExecutorConfigs,
-    archiveSession,
-    bot,
-    createSession,
-    creatingMemberSession,
-    currentUserId,
-    isOwner,
-    sharedMemberSession?.id,
-    t,
-  ]);
-
-  // Auto-heal a teammate's existing shared-Bot chat when the Bot switches host machines.
-  // Wait until both Bot catalog and session metadata finish hydrating so cold boot never
-  // creates duplicate sessions before the already-created new-machine session arrives.
-  useEffect(() => {
-    if (
-      !botsCatalogLoaded ||
-      !metaCacheReady ||
-      !bot ||
-      bot.isArchived ||
-      isOwner ||
-      !canDirectChatBot ||
-      !currentUserId ||
-      sharedMemberSession ||
-      staleSharedMemberSessions.length === 0 ||
-      creatingMemberSession
-    ) {
-      return;
-    }
-    const healKey = `${bot.id}:${bot.machineId}`;
-    if (autoHealedMemberBotKeyRef.current === healKey) return;
-    autoHealedMemberBotKeyRef.current = healKey;
-    void startOrResetMemberChatSession().then((created) => {
-      if (!created) return;
-      toast.info(
-        t(
-          'bot.shared.machineSwitchedToast',
-          '{{name}} moved to a new machine. Started a fresh chat here.',
-          { name: bot.name }
-        )
-      );
-    });
-  }, [
-    bot,
-    botsCatalogLoaded,
-    canDirectChatBot,
-    creatingMemberSession,
-    currentUserId,
-    isOwner,
-    metaCacheReady,
-    sharedMemberSession,
-    staleSharedMemberSessions.length,
-    startOrResetMemberChatSession,
-    t,
-  ]);
-
   const handleCreateBotMemory = useCallback(async () => {
     if (!bot || !isOwner || creatingBotMemory) return;
     if (!runtime || !currentWorkspaceId || runtime.workspaceId !== currentWorkspaceId) {
@@ -1091,70 +883,6 @@ export function BotDetail({ botId }: BotDetailProps) {
     );
   }
 
-  // First visit to a colleague's workspace-shared Specialist Bot before starting a private chat session.
-  if (bot && !isOwner && !activeSession) {
-    return (
-      <div {...stylex.props(styles.sharedIntroShell)} data-testid="shared-bot-intro">
-        <BotSessionTopBar
-          botName={bot.name}
-          avatarUrl={botAvatarUrl}
-          ownerLabel={sharedOwnerLabel}
-          machineName={sessionMachine?.name ?? null}
-          leftSlot={leftSlot}
-          xstyle={[
-            styles.topBarHeight,
-            !isMobile && isLeftSidebarHidden && hasMacOSTitlebarInset && styles.topBarMacInset,
-            !isMobile && macTrafficLightRowPadStyle,
-            !isMobile && windowsCaptionRowPadStyle,
-            !isMobile && windowsCaptionPadStyle,
-          ]}
-        />
-        <div {...stylex.props(styles.sharedIntroBody)}>
-          <div {...stylex.props(styles.sharedIntroCard)}>
-            {botAvatarUrl ? (
-              <div {...stylex.props(styles.sharedIntroAvatarWrap)}>
-                <img
-                  src={botAvatarUrl}
-                  alt={bot.name}
-                  draggable={false}
-                  {...stylex.props(styles.sharedIntroAvatarImg)}
-                />
-              </div>
-            ) : (
-              <LodyBotMascot size={72} />
-            )}
-            <h2 {...stylex.props(styles.sharedIntroName)}>{bot.name}</h2>
-            {sharedOwnerLabel ? (
-              <span {...stylex.props(styles.sharedIntroMetaPill)}>{sharedOwnerLabel}</span>
-            ) : null}
-            {bot.description ? (
-              <p {...stylex.props(styles.sharedIntroDesc)}>{bot.description}</p>
-            ) : null}
-            <div {...stylex.props(styles.sharedIntroPrivacyNote)}>
-              <ShieldCheck size={14} aria-hidden="true" />
-              <span>
-                {t('bot.shared.privateChatHint', 'Your chat history here is visible only to you.')}
-              </span>
-            </div>
-            <Button
-              variant="primary"
-              disabled={creatingMemberSession}
-              data-shared-bot-start-chat=""
-              onClick={() => void startOrResetMemberChatSession()}
-            >
-              {creatingMemberSession ? (
-                <Spinner size="small" />
-              ) : (
-                <MessageSquarePlus size={14} aria-hidden="true" />
-              )}
-              {t('bot.shared.startChatBtn', 'Start private chat')}
-            </Button>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
   if (!bot || !activeSession || bot.isArchived) {
     return (
       <BotAccessGate
@@ -1178,7 +906,7 @@ export function BotDetail({ botId }: BotDetailProps) {
     );
   }
 
-  const botName = bot?.name ?? activeSession.title?.trim() ?? DEFAULT_BOT_NAME;
+  const botName = bot.name ?? activeSession.title?.trim() ?? DEFAULT_BOT_NAME;
 
   const panelToggleLabel = isPanelOpen
     ? t('sessions.sidebar.hide', 'Hide sidebar')
@@ -1205,7 +933,7 @@ export function BotDetail({ botId }: BotDetailProps) {
       onIdentityClick={
         isOwner
           ? () => {
-              if (bot?.kind === 'specialist') {
+              if (bot.kind === 'specialist') {
                 setSpecialistSettingsOpen(true);
                 return;
               }
@@ -1215,19 +943,15 @@ export function BotDetail({ botId }: BotDetailProps) {
       }
       identityTitle={
         isOwner
-          ? bot?.kind === 'specialist'
+          ? bot.kind === 'specialist'
             ? t('bot.specialist.editTitle', 'Specialist Bot Settings')
             : t('settings.tabs.bot', 'Assistant')
           : undefined
       }
       onNewConversation={
-        bot
+        isOwner
           ? () => {
-              if (isOwner) {
-                void resetBotConversation(bot, { workspaceSlug });
-              } else {
-                void startOrResetMemberChatSession();
-              }
+              void resetBotConversation(bot, { workspaceSlug });
             }
           : undefined
       }
@@ -1236,7 +960,7 @@ export function BotDetail({ botId }: BotDetailProps) {
         'bot.newConversationTooltip',
         'Start a fresh underlying conversation for this assistant'
       )}
-      creatingNewConversation={isOwner ? creatingFreshBotSession : creatingMemberSession}
+      creatingNewConversation={creatingFreshBotSession}
       leftSlot={leftSlot}
       rightSlot={<div ref={setToolbarContainer} {...stylex.props(styles.panelToolbarHost)} />}
       xstyle={[
@@ -1300,7 +1024,7 @@ export function BotDetail({ botId }: BotDetailProps) {
         >
           <BotConnectorsPanel
             coordinatorSessionId={activeSession.id}
-            botId={bot?.id}
+            botId={bot.id}
             machineId={activeSession.machineId}
             active={visible && activePanelTabId === BOT_CONNECTORS_PANEL_TAB_ID}
             onOpenSession={handleOpenPanelSession}
@@ -1326,7 +1050,7 @@ export function BotDetail({ botId }: BotDetailProps) {
               compact
               active={visible && activePanelTabId === BOT_MEMORY_PANEL_TAB_ID}
             />
-          ) : isOwner ? (
+          ) : (
             <div {...stylex.props(styles.centerState)}>
               <span {...stylex.props(styles.revokedIconTile)}>
                 <Brain size={20} aria-hidden="true" />
@@ -1350,12 +1074,6 @@ export function BotDetail({ botId }: BotDetailProps) {
                 {creatingBotMemory ? <Spinner size="small" /> : null}
                 {t('bot.memory.createButton', 'Create memory')}
               </Button>
-            </div>
-          ) : (
-            <div {...stylex.props(styles.centerState)}>
-              <div>
-                {t('bot.memory.notFound', 'This Bot’s memory repository is not available.')}
-              </div>
             </div>
           )}
         </div>

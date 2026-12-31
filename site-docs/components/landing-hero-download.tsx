@@ -9,7 +9,6 @@ import { LANDING_COPY } from './landing-copy';
 import {
   detectPlatform,
   resolvePrimaryDownloadAction,
-  resolveSecondaryMacIntelHref,
   type PlatformKey,
 } from './landing-platform-download';
 import { stableAndroidRelease, stableDesktopRelease } from '../lib/stable-downloads';
@@ -28,12 +27,7 @@ export function LandingDownloads({ locale, hero = false }: { locale: SiteLocale;
       void stableAndroidRelease.refresh().then((next) => {
         if (active) setAndroidDownloadUrl(next);
       });
-    } else if (
-      detected === 'mac-arm' ||
-      detected === 'mac-intel' ||
-      detected === 'win' ||
-      detected === 'linux'
-    ) {
+    } else if (detected === 'mac-arm' || detected === 'win' || detected === 'linux') {
       void stableDesktopRelease.refresh().then((next) => {
         if (active) setDesktop(next);
       });
@@ -86,14 +80,6 @@ export function LandingDownloads({ locale, hero = false }: { locale: SiteLocale;
       <div className="landing-downloads__more">
         {primary.key !== 'browser' && (
           <SiteAnchor href={allPlatforms.href}>{t.otherPlatforms}</SiteAnchor>
-        )}
-        {primary.key === 'mac-arm' && (
-          <>
-            <span aria-hidden="true">·</span>
-            <SiteAnchor href={resolveSecondaryMacIntelHref(desktop.downloads)} download>
-              {t.labels.macIntel}
-            </SiteAnchor>
-          </>
         )}
         {!hero && (
           <>

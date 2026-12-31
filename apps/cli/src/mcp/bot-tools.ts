@@ -35,6 +35,7 @@ import {
   WORK_ITEM_ROLE_MAX_CHARS,
   WORK_ITEM_SUMMARY_MAX_CHARS,
   WORK_ITEM_TITLE_MAX_CHARS,
+  canDirectChatWorkspaceBot,
   canReadWorkspaceBot,
   extractActionLinkedSessionIds,
   extractLinkedSessionIdsFromText,
@@ -43,6 +44,9 @@ import {
   getSessionRoomId,
   isBotBackgroundContextSession,
   isBotSession,
+  isOwnedActivePrimaryBot,
+  isSessionOwnedByBotWorkItems,
+  isSharedTeamBotThread,
   normalizeBotExternalRefs,
   normalizeBotProactiveCard,
   normalizeWorkItemId,
@@ -52,6 +56,7 @@ import {
   readSessionBotContextKind,
   readSessionBotId,
   resolveBotCollabRequestKind,
+  resolveBotWorkItemsFlockBotId,
   resolveGitHubTriggerRepos,
   toRequesterVisibleCollabStatus,
   validateScheduleTrigger,
@@ -928,13 +933,7 @@ export function registerBotTools(deps: BotToolsDeps): void {
         `${toolLabel ?? BOT_TRIGGER_TOOL_NAME} is only available to the owner of this Bot`
       );
     }
-    const isOwnPrimaryBot = Boolean(
-      callerBot &&
-      !callerBot.isArchived &&
-      callerBot.kind === 'primary' &&
-      requesterUserId &&
-      callerBot.ownerUserId === requesterUserId
-    );
+    const isOwnPrimaryBot = isOwnedActivePrimaryBot(callerBot, requesterUserId);
     if (options.requireOwnPrimaryBot && !isOwnPrimaryBot) {
       throw new Error(
         `${toolLabel ?? BOT_REQUEST_TOOL_NAME} is only available in your Primary Bot conversation`
@@ -1240,6 +1239,8 @@ export function registerBotTools(deps: BotToolsDeps): void {
               resolveCallerBot: true,
             });
 
+          const sharedTeamThread = isSharedTeamBotThread(callerBot, meta);
+
           const resolvedMembers: Array<{
             sessionId: SessionId;
             role?: string;
@@ -1264,7 +1265,14 @@ export function registerBotTools(deps: BotToolsDeps): void {
             if (!memberMeta) {
               throw new Error(`Target conversation not found: ${extracted}`);
             }
-            if (meta.userId && memberMeta.userId && memberMeta.userId !== meta.userId) {
+            const ownedByCallerOrCoordinator =
+              !memberMeta.userId ||
+              (callerUserId ? memberMeta.userId === callerUserId : false) ||
+              (meta.userId ? memberMeta.userId === meta.userId : false);
+            const openedByThisSharedBot =
+              sharedTeamThread &&
+              isSessionOwnedByBotWorkItems(memberMeta, sessionId, null, callerBot?.id);
+            if (!ownedByCallerOrCoordinator && !openedByThisSharedBot) {
               throw new Error(`Cannot group a conversation owned by another user: ${extracted}`);
             }
             seenMemberIds.add(extracted);
@@ -1280,10 +1288,7 @@ export function registerBotTools(deps: BotToolsDeps): void {
             resolvedMembers[0]?.sessionId ??
             `wi-${randomUUID().slice(0, 12)}`;
 
-          const isSharedMemberSession = Boolean(
-            callerBot && (!callerUserId || callerBot.ownerUserId !== callerUserId)
-          );
-          const botId = isSharedMemberSession ? null : (callerBot?.id ?? null);
+          const botId = resolveBotWorkItemsFlockBotId(callerBot, meta);
           const workItemStore = await (async () => {
             if (botId) {
               return {
@@ -1967,11 +1972,12 @@ export async function handleCatalogBots(
             if (!includeArchived && bot.isArchived) return false;
             if (kindFilter !== 'all' && bot.kind !== kindFilter) return false;
             if (queryLower) {
+              const canDirectChat = canDirectChatWorkspaceBot(bot, requesterUserId);
               const haystack = [
                 bot.name,
                 bot.description ?? '',
                 bot.id,
-                isOwn ? (bot.activeSessionId ?? '') : '',
+                canDirectChat ? (bot.activeSessionId ?? '') : '',
               ]
                 .join('\n')
                 .toLowerCase();

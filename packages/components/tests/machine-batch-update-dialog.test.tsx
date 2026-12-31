@@ -67,9 +67,12 @@ describe('machine-batch-update-dialog', () => {
     const render = async (props: {
       open: boolean;
       machines: BatchUpdateMachine[];
-      probe: (id: string) => Promise<{ lifecycle: MachineLifecycleCapability }>;
+      probe: (id: string) => Promise<{
+        lifecycle: MachineLifecycleCapability;
+        intelMac?: boolean;
+      }>;
       latestByChannel?: Partial<Record<'stable' | 'nightly', string>> | null;
-      requestUpgrade?: () => Promise<void>;
+      requestUpgrade?: (id: string) => Promise<void>;
     }) => {
       await act(async () => {
         root.render(
@@ -154,6 +157,24 @@ describe('machine-batch-update-dialog', () => {
         store.set(developerModeEnabledAtom, false);
         store.set(rustDaemonBetaEnabledAtom, false);
       }
+    });
+
+    it('never sends an update to an Intel Mac and says why, while other machines still update', async () => {
+      const requested: string[] = [];
+      await render({
+        open: true,
+        machines: [studio(true), { ...studio(true, 0), id: 'intel', name: 'Old Mac' }],
+        probe: async (id) => ({ lifecycle: daemon, intelMac: id === 'intel' }),
+        requestUpgrade: async (id) => {
+          requested.push(id);
+        },
+      });
+      const row = document.body.querySelector('[data-machine-id="intel"]');
+      expect(row?.textContent).toContain('new versions require Apple silicon');
+      expect(row?.textContent).not.toContain('v1.1.0');
+      await act(async () => button('Update 1 machines')?.click());
+      await flush();
+      expect(requested).toEqual(['studio']);
     });
 
     it('closing the dialog stops polling machines', async () => {

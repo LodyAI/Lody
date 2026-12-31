@@ -20,6 +20,9 @@ cross-platform contract: [phone note](../../../../.agents/notes/implemented/arch
   [Spec](../../../../specs/sidebar-status-view.md#sub-conversations). Rows report it as
   `followsParent`, and the planner refuses to place such a row separately. The Rust
   projection mirrors both in `apps/cli-rs/crates/lody-mobile-projection`. Every grouping ends with Settled, where Archive replaces the Settle shortcut.
+- Attached sub-conversations never display unread, including folded groups and
+  Tab rollups. Keep their activity and stored watermarks intact. Detaching
+  (`parentConversationId: null`) restores independent unread even with an opener.
 - The layout, command and write shapes are a JSON contract shared with the native
   runtime (including additive optional `unreadMessageAt: number | null | undefined`
   preserving tri-state `null` vs `undefined` and non-empty `collapsedChildren` on

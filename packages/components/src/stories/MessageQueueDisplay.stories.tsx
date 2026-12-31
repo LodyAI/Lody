@@ -394,12 +394,14 @@ export const DetailsOpenMobile: Story = {
   play: openDetails,
 };
 
+/** A full conversation column: Steer stays on the row and More holds the rest. */
 export const NativeSteerAllRows: Story = {
   args: {
     ...commonArgs,
     items: makeItems(3),
     nativeSteerAvailable: true,
   },
+  parameters: { containerWidth: 720 },
 };
 
 export const SingleItem: Story = {

@@ -513,7 +513,7 @@ it('refreshes cached queries when the machine reports an invalidation without re
   await Promise.resolve();
   expect(handle.getSnapshot()).toMatchObject({ status: 'ready', data: 1 });
   await host.reconcile(key, install(1));
-  expect(handle.getSnapshot().status).toBe('loading');
+  expect(handle.getSnapshot()).toMatchObject({ status: 'ready', data: 1 });
   await Promise.resolve();
   await Promise.resolve();
   const second = pending[1];
@@ -524,6 +524,68 @@ it('refreshes cached queries when the machine reports an invalidation without re
   expect(handle.getSnapshot()).toMatchObject({ status: 'ready', data: 2 });
   expect(mounts).toBe(1);
   await host.reconcile(key, null);
+});
+
+it('preserves ready data during remount revalidation and invalidateAll, and shows loading when retrying without ready data', async () => {
+  const owner = new AbortController();
+  const registry = new PluginQueryRegistry(owner.signal);
+  const pending: Array<PromiseWithResolvers<string>> = [];
+  let fetchStarted = Promise.withResolvers<void>();
+  const handle = registry.query('status', 'machine', 'm', {}, () => {
+    const d = Promise.withResolvers<string>();
+    pending.push(d);
+    fetchStarted.resolve();
+    return d.promise;
+  });
+
+  let nextChange = Promise.withResolvers<void>();
+  const onChange = () => {
+    nextChange.resolve();
+    nextChange = Promise.withResolvers<void>();
+  };
+
+  // Initial mount starts loading until the first value resolves.
+  const unsubscribe1 = handle.subscribe(onChange);
+  expect(handle.getSnapshot().status).toBe('loading');
+  await fetchStarted.promise;
+  fetchStarted = Promise.withResolvers<void>();
+  const settled1 = nextChange.promise;
+  pending[0]!.resolve('v1');
+  await settled1;
+  expect(handle.getSnapshot()).toMatchObject({ status: 'ready', data: 'v1' });
+
+  // Unmount and remount preserves ready data while revalidating in the background.
+  unsubscribe1();
+  const unsubscribe2 = handle.subscribe(onChange);
+  expect(handle.getSnapshot()).toMatchObject({ status: 'ready', data: 'v1' });
+  await fetchStarted.promise;
+  fetchStarted = Promise.withResolvers<void>();
+  const settled2 = nextChange.promise;
+  pending[1]!.resolve('v2');
+  await settled2;
+  expect(handle.getSnapshot()).toMatchObject({ status: 'ready', data: 'v2' });
+
+  // invalidateAll keeps ready data until the replacement response lands.
+  registry.invalidateAll();
+  expect(handle.getSnapshot()).toMatchObject({ status: 'ready', data: 'v2' });
+  await fetchStarted.promise;
+  fetchStarted = Promise.withResolvers<void>();
+  const settled3 = nextChange.promise;
+  pending[2]!.reject(new Error('network blip'));
+  await settled3;
+  expect(handle.getSnapshot().status).toBe('error');
+
+  // Once no ready value is present, revalidation transitions back to loading.
+  registry.invalidateAll();
+  expect(handle.getSnapshot().status).toBe('loading');
+  await fetchStarted.promise;
+  const settled4 = nextChange.promise;
+  pending[3]!.resolve('v3');
+  await settled4;
+  expect(handle.getSnapshot()).toMatchObject({ status: 'ready', data: 'v3' });
+
+  unsubscribe2();
+  owner.abort();
 });
 
 it('serializes competing preference CAS across plugin instances and fences a retired installation', async () => {

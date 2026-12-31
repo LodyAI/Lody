@@ -1,3 +1,5 @@
+import { resolveLogicalParentRowId } from './opened-by-tree';
+
 /**
  * The Status view's tiers in display order:
  * - `focus`   (进行中): expanded by default, manually ordered via `orderKey`
@@ -36,6 +38,17 @@ export type StatusViewTierInput = {
 
 const finite = (value: unknown): number | null =>
   typeof value === 'number' && Number.isFinite(value) ? value : null;
+
+export type UnreadRelation = {
+  parentSessionId?: string | null;
+  parentConversationId?: string | null;
+  openedBySessionId?: string | null;
+};
+
+/** Logical children report through their parent. Internal Tabs keep their own receipts. */
+export function isAttachedConversation(session: UnreadRelation): boolean {
+  return !session.parentSessionId && resolveLogicalParentRowId(session) !== undefined;
+}
 
 export type SessionUnreadRecord = {
   lastMessageAt?: number | null;
@@ -135,7 +148,7 @@ export function statusViewAttentionAt(input: StatusViewTierInput, nowMs: number)
  * `undefined` falls back to `lastMessageAt`. Expired snoozes never mark unread.
  */
 export function statusViewUnread(
-  input: {
+  input: UnreadRelation & {
     lastMessageAt?: number | null;
     unreadMessageAt?: number | null;
     lastReadAt?: number | null;
@@ -143,6 +156,7 @@ export function statusViewUnread(
   },
   _nowMs?: number
 ): boolean {
+  if (isAttachedConversation(input)) return false;
   const effective = resolveSessionEffectiveUnreadAt(input);
   if (effective === null) return false;
   const read = finite(input.lastReadAt);

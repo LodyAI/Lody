@@ -1,4 +1,9 @@
-import { getServerNow, hasUnseenFailedLatestTurn, statusViewUnread } from '@lody/shared';
+import {
+  getServerNow,
+  hasUnseenFailedLatestTurn,
+  statusViewUnread,
+  type UnreadRelation,
+} from '@lody/shared';
 
 /**
  * Decides whether a mounted conversation surface may clear a session's unread
@@ -123,7 +128,7 @@ export function resolveManualUnreadLatch(
   return latchedMessageAt;
 }
 
-type SessionUnreadInput = {
+type SessionUnreadInput = UnreadRelation & {
   lastMessageAt?: number;
   unreadMessageAt?: number | null;
   lastReadAt?: number;

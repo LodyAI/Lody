@@ -10,12 +10,11 @@ certificate and App ID and builds the addons.
 The owner can opt in on a Mac with `LODY_ENABLE_PASSKEY=1`. Supply both:
 
 - `LODY_PASSKEY_ADDON_DIR`: absolute directory containing
-  `arm64/passkey_bridge.node` and/or `x64/passkey_bridge.node` for **every** selected
-  `--arm64` / `--x64` target, or for the host architecture when neither is selected. Build
-  them against the selected Electron headers with
-  `apps/electron/scripts/build-passkey-addons.mjs --out <dir> --arches arm64,x64`, or by hand
+  `arm64/passkey_bridge.node`; macOS packages are Apple silicon only. Build
+  it against the selected Electron headers with
+  `apps/electron/scripts/build-passkey-addons.mjs --out <dir> --arches arm64`, or by hand
   as described in `apps/electron/native/passkey/README.md`. Packaging checks
-  each Mach-O architecture with `lipo`. Universal packaging is not supported.
+  the Mach-O architecture with `lipo`. Intel and universal packaging are not supported.
 - `LODY_PASSKEY_PROVISIONING_PROFILE`: absolute path to an owner-provided Developer
   ID provisioning profile granting Associated Domains for Team `YTRMX32C99` and
   App ID `ai.lody.desktop` (or `ai.lody.desktop.nightly` for Nightly). Keep it outside

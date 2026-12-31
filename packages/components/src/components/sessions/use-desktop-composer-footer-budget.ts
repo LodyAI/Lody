@@ -1,5 +1,9 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import { DESKTOP_STRIP_ROW_GAP_PX, type DesktopComposerFooterBudget } from '@/lib/session-usage';
+import {
+  isSidebarLayoutTransitioning,
+  subscribeSidebarLayoutTransition,
+} from '@/lib/sidebar-layout-transition';
 
 const INITIAL_BUDGET: DesktopComposerFooterBudget = {
   containerWidth: 0,
@@ -120,9 +124,12 @@ export function useDesktopComposerFooterBudget(enabled = true) {
 
     let rafId: number | null = null;
     let active = true;
+    let hasMeasured = false;
+    let pendingAfterTransition = false;
 
     const commitMeasurement = (measuredContainerWidth?: number) => {
       if (!active) return;
+      hasMeasured = true;
       const containerWidth = measuredContainerWidth ?? rowEl.getBoundingClientRect().width;
       const controls = measureDesktopComposerFooterControls(controlsEl);
       const next: DesktopComposerFooterBudget = {
@@ -135,6 +142,10 @@ export function useDesktopComposerFooterBudget(enabled = true) {
     };
 
     const scheduleMeasurement = () => {
+      if (isSidebarLayoutTransitioning()) {
+        pendingAfterTransition = true;
+        return;
+      }
       if (typeof requestAnimationFrame === 'undefined') {
         commitMeasurement();
         return;
@@ -142,6 +153,10 @@ export function useDesktopComposerFooterBudget(enabled = true) {
       if (rafId !== null) return;
       rafId = requestAnimationFrame(() => {
         rafId = null;
+        if (isSidebarLayoutTransitioning()) {
+          pendingAfterTransition = true;
+          return;
+        }
         commitMeasurement();
       });
     };
@@ -151,13 +166,28 @@ export function useDesktopComposerFooterBudget(enabled = true) {
       // Avoid synchronous layout reads here when ResizeObserver is available;
       // ResizeObserver delivers the initial size before the first paint.
       resizeObserver = new ResizeObserver((entries) => {
+        if (isSidebarLayoutTransitioning()) {
+          pendingAfterTransition = true;
+          return;
+        }
         const entryWidth = entries[0]?.contentRect.width;
-        commitMeasurement(entryWidth);
+        if (!hasMeasured) {
+          commitMeasurement(entryWidth);
+        } else {
+          scheduleMeasurement();
+        }
       });
       resizeObserver.observe(rowEl);
     } else {
       commitMeasurement();
     }
+
+    const unsubscribeTransition = subscribeSidebarLayoutTransition((transitioning) => {
+      if (!transitioning && pendingAfterTransition) {
+        pendingAfterTransition = false;
+        commitMeasurement();
+      }
+    });
 
     let mutationObserver: MutationObserver | null = null;
     if (typeof MutationObserver !== 'undefined') {
@@ -173,6 +203,7 @@ export function useDesktopComposerFooterBudget(enabled = true) {
 
     return () => {
       active = false;
+      unsubscribeTransition();
       resizeObserver?.disconnect();
       mutationObserver?.disconnect();
       if (rafId !== null && typeof cancelAnimationFrame !== 'undefined') {

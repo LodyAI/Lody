@@ -2266,6 +2266,9 @@ fn sv_row_activity(session: &StatusViewSessionInput, _now_ms: f64) -> f64 {
 }
 
 fn sv_unread(session: &StatusViewSessionInput, _now_ms: f64) -> bool {
+    if session.opened_by_id.is_some() {
+        return false;
+    }
     let effective = match session.unread_message_at {
         Some(None) => None,
         Some(Some(ts)) if ts.is_finite() => Some(ts),
@@ -2826,7 +2829,11 @@ pub fn build_catalog_status_view(
             id: s.id.clone(),
             title: s.title.clone(),
             last_message_at: last_msg,
-            unread_message_at,
+            unread_message_at: if resolve_logical_parent_id(s).is_some() {
+                Some(None)
+            } else {
+                unread_message_at
+            },
             activity_at,
             last_read_at: s.last_read_at.as_ref().and_then(|n| n.as_f64()),
             is_pinned: s.pinned,

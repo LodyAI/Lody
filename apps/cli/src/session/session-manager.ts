@@ -282,6 +282,7 @@ export interface ISession {
     agentType: AgentType;
   };
   getMemoryBinding?(): SessionConfig['memory'];
+  getExposeBotTools?(): import('@/mcp/lody-mcp-http-protocol').BotToolsExposure;
   getMcpServerIds?(): Readonly<SessionConfig['mcpServerIds']>;
   getMcpMount?(): SessionMcpMount | undefined;
   getWorkdir(): string;

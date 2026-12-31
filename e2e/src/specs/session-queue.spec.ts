@@ -59,9 +59,7 @@ test(
     const rows = desktop.page.locator('[data-message-queue-row]');
     const cancelledRow = rows.filter({ hasText: CANCELLED_PROMPT });
     const retainedRow = rows.filter({ hasText: RETAINED_PROMPT });
-    const removeButton = desktop.page.getByRole('button', {
-      name: /^(Remove from queue|从队列移除)$/u,
-    });
+    const moreButton = desktop.page.getByRole('button', { name: /^(More|更多)$/u });
 
     await desktop.sendPrompt(CANCELLED_PROMPT);
     await expect(cancelledRow).toBeVisible({ timeout: 20_000 });
@@ -70,15 +68,16 @@ test(
     await expect(retainedRow).toBeVisible({ timeout: 20_000 });
     await expect(cancelledRow).toBeVisible();
     await expect(cancelledRow.or(retainedRow)).toHaveCount(2);
-    await expect(retainedRow.locator(removeButton)).toBeVisible();
+    await expect(retainedRow.locator(moreButton)).toBeVisible();
 
-    await cancelledRow.locator(removeButton).click();
+    await cancelledRow.locator(moreButton).click();
+    await desktop.page.getByRole('menuitem', { name: /^(Delete|删除)$/u }).click();
     await expect(desktop.page.getByText(CANCELLED_PROMPT, { exact: true })).toBeHidden({
       timeout: 20_000,
     });
     await expect(cancelledRow).toHaveCount(0);
     await expect(retainedRow).toBeVisible();
-    await expect(retainedRow.locator(removeButton)).toBeVisible();
+    await expect(retainedRow.locator(moreButton)).toBeVisible();
 
     acp.releaseHold('queue-hold');
     const heldEnd = await acp.waitForEvent(
