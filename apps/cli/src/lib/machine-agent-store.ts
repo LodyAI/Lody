@@ -187,16 +187,14 @@ export class MachineAgentPublishBreaker {
     store: MachineAgentStore,
     shared: MachineFlockWritableFlock,
     plan: MachineAgentPublishPlan,
-    options: { readonly fromTimer?: boolean } = {}
+    options: { readonly fromTimer?: boolean; readonly localMutation?: boolean } = {}
   ): boolean {
     if (this.cleanedUp || !plan.migrated) return false;
 
     const nowMs = this.now();
 
     if (!plan.hasDiff) {
-      if (this.lastPublishedProjectionDigest === null) {
-        this.lastPublishedProjectionDigest = plan.projectionDigest;
-      }
+      this.lastPublishedProjectionDigest = plan.projectionDigest;
       // Only close immediately on no-diff during the initial HALF_OPEN probe; once a
       // HALF_OPEN recovery has been written, wait out the full 10m settle timer so our
       // own local commit echo does not prematurely close the breaker.
@@ -206,11 +204,12 @@ export class MachineAgentPublishBreaker {
       return false;
     }
 
-    // Local display projection changed since the last publish: write once immediately even when
-    // OPEN, without resetting backoff or counting as a recovery.
+    // One-time migration or local display projection change: write once immediately even when
+    // OPEN, without 1s coalesce, without resetting backoff, and without consuming recovery budget.
     const localProjectionChanged =
-      this.lastPublishedProjectionDigest !== null &&
-      plan.projectionDigest !== this.lastPublishedProjectionDigest;
+      options.localMutation === true ||
+      (this.lastPublishedProjectionDigest !== null &&
+        plan.projectionDigest !== this.lastPublishedProjectionDigest);
     if (localProjectionChanged) {
       this.clearCoalesceTimer();
       const written = store.applyPublishPlan(shared, plan);
@@ -267,6 +266,21 @@ export class MachineAgentPublishBreaker {
       this.recoveryTimestamps.push(nowMs);
     }
     return written;
+  }
+
+  /**
+   * Re-arms the probe timer when an async scheduled check fails before reaching `runPlan`
+   * (e.g., `openFlockDoc` threw while in `HALF_OPEN`), preventing the breaker from getting stuck.
+   */
+  rearmHalfOpenProbeOnError(): void {
+    if (this.cleanedUp || this.state !== 'HALF_OPEN' || this.halfOpenRecovered) return;
+    if (this.probeTimer) return;
+    this.probeTimer = setTimeout(() => {
+      this.probeTimer = null;
+      if (this.cleanedUp || this.state !== 'HALF_OPEN' || this.halfOpenRecovered) return;
+      this.options.onScheduledCheck();
+    }, this.openBackoffMs);
+    this.probeTimer.unref?.();
   }
 
   cleanUp(): void {

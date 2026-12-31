@@ -1142,7 +1142,7 @@ impl LoroEngineHub {
             if changed {
                 store.persist(file)?;
             }
-            return self.publish_agent_store_to_flock(ws, room, mid, store);
+            return self.publish_agent_store_to_flock_immediate(ws, room, mid, store);
         }
         Ok(false)
     }
@@ -1332,7 +1332,7 @@ impl LoroEngineHub {
                 }
             }
         };
-        self.publish_agent_store_to_flock(ws, &room, mid, store)?;
+        let _ = self.publish_agent_store_through_breaker(ws, &room, mid, store)?;
         if !published_capabilities.is_empty() {
             self.publish_machine_protocol_capabilities(ws, mid, published_capabilities)?;
         }
@@ -1372,6 +1372,30 @@ impl Default for AgentPublishBreaker {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BreakerWriteKind {
+    LocalProjectionChanged,
+    ClosedRecovery,
+    HalfOpenRecovery,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BreakerDecision {
+    NoOp {
+        close_reason: Option<&'static str>,
+        next_timer_ms: Option<u64>,
+    },
+    Write {
+        kind: BreakerWriteKind,
+    },
+    SuppressAndOpen {
+        double_backoff: bool,
+    },
+    SuppressAlreadyOpen {
+        next_timer_ms: u64,
+    },
+}
+
 impl AgentPublishBreaker {
     #[cfg(test)]
     pub(crate) fn state(&self) -> AgentPublishBreakerState {
@@ -1386,6 +1410,23 @@ impl AgentPublishBreaker {
             .is_some_and(|&ts| ts <= cutoff)
         {
             self.recovery_timestamps.pop_front();
+        }
+    }
+
+    fn effective_state(&self, now_ms: u64) -> (AgentPublishBreakerState, Option<&'static str>) {
+        match self.state {
+            AgentPublishBreakerState::Open { next_probe_at_ms } if now_ms >= next_probe_at_ms => (
+                AgentPublishBreakerState::HalfOpen {
+                    recovered_at_ms: None,
+                },
+                None,
+            ),
+            AgentPublishBreakerState::HalfOpen {
+                recovered_at_ms: Some(recovered_at),
+            } if now_ms >= recovered_at.saturating_add(AGENT_HALF_OPEN_SETTLE_MS) => {
+                (AgentPublishBreakerState::Closed, Some("settled"))
+            }
+            other => (other, None),
         }
     }
 
@@ -1422,57 +1463,41 @@ impl AgentPublishBreaker {
         );
     }
 
-    /// Evaluates whether a precomputed publish plan should be applied now, updating
-    /// breaker state. Returns `(should_write, next_timer_ms)`.
-    fn evaluate(
-        &mut self,
-        ws: &WorkspaceId,
-        mid: &str,
-        now_ms: u64,
-        plan: &AgentStorePublishPlan,
-    ) -> (bool, Option<u64>) {
-        // Advance time-driven transitions first so VirtualClock tests and timer wakeups
-        // observe identical state.
-        match self.state {
-            AgentPublishBreakerState::Open { next_probe_at_ms } if now_ms >= next_probe_at_ms => {
-                self.state = AgentPublishBreakerState::HalfOpen {
-                    recovered_at_ms: None,
-                };
-            }
-            AgentPublishBreakerState::HalfOpen {
-                recovered_at_ms: Some(recovered_at),
-            } if now_ms >= recovered_at.saturating_add(AGENT_HALF_OPEN_SETTLE_MS) => {
-                self.transition_half_open_to_closed(ws, mid, "settled");
-            }
-            _ => {}
-        }
-
+    /// Purely inspects current state + plan without mutating recovery counters or
+    /// `HalfOpen` recovery timestamps until the underlying Flock write succeeds.
+    fn decide(&self, now_ms: u64, plan: &AgentStorePublishPlan) -> BreakerDecision {
+        let (effective, settled_reason) = self.effective_state(now_ms);
         if !plan.has_diff() {
-            if self.last_published_projection_digest.is_none() {
-                self.last_published_projection_digest = Some(plan.projection_digest);
-            }
-            if matches!(
-                self.state,
-                AgentPublishBreakerState::HalfOpen {
-                    recovered_at_ms: None
+            let close_reason = settled_reason.or_else(|| {
+                matches!(
+                    effective,
+                    AgentPublishBreakerState::HalfOpen {
+                        recovered_at_ms: None
+                    }
+                )
+                .then_some("no-diff")
+            });
+            let next_timer_ms = if close_reason.is_some() {
+                None
+            } else {
+                match effective {
+                    AgentPublishBreakerState::Open { next_probe_at_ms } => {
+                        Some(next_probe_at_ms.saturating_sub(now_ms))
+                    }
+                    AgentPublishBreakerState::HalfOpen {
+                        recovered_at_ms: Some(recovered_at),
+                    } => Some(
+                        recovered_at
+                            .saturating_add(AGENT_HALF_OPEN_SETTLE_MS)
+                            .saturating_sub(now_ms),
+                    ),
+                    _ => None,
                 }
-            ) {
-                self.transition_half_open_to_closed(ws, mid, "no-diff");
-            }
-            let next_timer = match self.state {
-                AgentPublishBreakerState::Open { next_probe_at_ms } => {
-                    Some(next_probe_at_ms.saturating_sub(now_ms))
-                }
-                AgentPublishBreakerState::HalfOpen {
-                    recovered_at_ms: Some(recovered_at),
-                } => Some(
-                    recovered_at
-                        .saturating_add(AGENT_HALF_OPEN_SETTLE_MS)
-                        .saturating_sub(now_ms),
-                ),
-                _ => None,
             };
-            return (false, next_timer);
+            return BreakerDecision::NoOp {
+                close_reason,
+                next_timer_ms,
+            };
         }
 
         // Local projection changed since last publish: write immediately even when OPEN,
@@ -1481,8 +1506,80 @@ impl AgentPublishBreaker {
             .last_published_projection_digest
             .is_some_and(|prev| prev != plan.projection_digest);
         if local_projection_changed {
-            self.last_published_projection_digest = Some(plan.projection_digest);
-            let next_timer = match self.state {
+            return BreakerDecision::Write {
+                kind: BreakerWriteKind::LocalProjectionChanged,
+            };
+        }
+
+        // Projection unchanged (including first publish after startup): governed recovery.
+        match effective {
+            AgentPublishBreakerState::Open { next_probe_at_ms } => {
+                BreakerDecision::SuppressAlreadyOpen {
+                    next_timer_ms: next_probe_at_ms.saturating_sub(now_ms),
+                }
+            }
+            AgentPublishBreakerState::HalfOpen {
+                recovered_at_ms: Some(_),
+            } => BreakerDecision::SuppressAndOpen {
+                double_backoff: true,
+            },
+            AgentPublishBreakerState::HalfOpen {
+                recovered_at_ms: None,
+            } => BreakerDecision::Write {
+                kind: BreakerWriteKind::HalfOpenRecovery,
+            },
+            AgentPublishBreakerState::Closed => {
+                let cutoff = now_ms.saturating_sub(AGENT_RECOVERY_WINDOW_MS);
+                let active_count = self
+                    .recovery_timestamps
+                    .iter()
+                    .filter(|&&ts| ts > cutoff)
+                    .count();
+                if active_count >= AGENT_MAX_RECOVERIES_IN_WINDOW {
+                    BreakerDecision::SuppressAndOpen {
+                        double_backoff: false,
+                    }
+                } else {
+                    BreakerDecision::Write {
+                        kind: BreakerWriteKind::ClosedRecovery,
+                    }
+                }
+            }
+        }
+    }
+
+    fn commit_no_op(
+        &mut self,
+        ws: &WorkspaceId,
+        mid: &str,
+        projection_digest: [u8; 32],
+        close_reason: Option<&'static str>,
+        next_timer_ms: Option<u64>,
+    ) -> Option<u64> {
+        self.last_published_projection_digest = Some(projection_digest);
+        if let Some(reason) = close_reason {
+            self.transition_half_open_to_closed(ws, mid, reason);
+        }
+        next_timer_ms
+    }
+
+    fn commit_write(
+        &mut self,
+        ws: &WorkspaceId,
+        mid: &str,
+        now_ms: u64,
+        projection_digest: [u8; 32],
+        kind: BreakerWriteKind,
+    ) -> Option<u64> {
+        let (effective, settled_reason) = self.effective_state(now_ms);
+        if let Some(reason) = settled_reason {
+            self.transition_half_open_to_closed(ws, mid, reason);
+        } else {
+            self.state = effective;
+        }
+        self.last_published_projection_digest = Some(projection_digest);
+        match kind {
+            BreakerWriteKind::LocalProjectionChanged => match self.state {
                 AgentPublishBreakerState::Open { next_probe_at_ms } => {
                     Some(next_probe_at_ms.saturating_sub(now_ms))
                 }
@@ -1494,45 +1591,37 @@ impl AgentPublishBreaker {
                         .saturating_sub(now_ms),
                 ),
                 _ => None,
-            };
-            return (true, next_timer);
-        }
-
-        // Projection unchanged (including first publish after startup): governed recovery.
-        match self.state {
-            AgentPublishBreakerState::Open { next_probe_at_ms } => {
-                (false, Some(next_probe_at_ms.saturating_sub(now_ms)))
+            },
+            BreakerWriteKind::ClosedRecovery => {
+                self.prune_window(now_ms);
+                self.recovery_timestamps.push_back(now_ms);
+                None
             }
-            AgentPublishBreakerState::HalfOpen {
-                recovered_at_ms: Some(_),
-            } => {
-                self.open_backoff_ms = self
-                    .open_backoff_ms
-                    .saturating_mul(2)
-                    .min(AGENT_OPEN_BACKOFF_MAX_MS);
-                let delay = self.enter_open(ws, mid, now_ms, &plan.families);
-                (false, Some(delay))
-            }
-            AgentPublishBreakerState::HalfOpen {
-                recovered_at_ms: None,
-            } => {
-                self.last_published_projection_digest = Some(plan.projection_digest);
+            BreakerWriteKind::HalfOpenRecovery => {
                 self.state = AgentPublishBreakerState::HalfOpen {
                     recovered_at_ms: Some(now_ms),
                 };
-                (true, Some(AGENT_HALF_OPEN_SETTLE_MS))
-            }
-            AgentPublishBreakerState::Closed => {
-                self.prune_window(now_ms);
-                if self.recovery_timestamps.len() >= AGENT_MAX_RECOVERIES_IN_WINDOW {
-                    let delay = self.enter_open(ws, mid, now_ms, &plan.families);
-                    return (false, Some(delay));
-                }
-                self.last_published_projection_digest = Some(plan.projection_digest);
-                self.recovery_timestamps.push_back(now_ms);
-                (true, None)
+                Some(AGENT_HALF_OPEN_SETTLE_MS)
             }
         }
+    }
+
+    fn commit_suppress_and_open(
+        &mut self,
+        ws: &WorkspaceId,
+        mid: &str,
+        now_ms: u64,
+        families: &[&'static str],
+        double_backoff: bool,
+    ) -> u64 {
+        self.prune_window(now_ms);
+        if double_backoff {
+            self.open_backoff_ms = self
+                .open_backoff_ms
+                .saturating_mul(2)
+                .min(AGENT_OPEN_BACKOFF_MAX_MS);
+        }
+        self.enter_open(ws, mid, now_ms, families)
     }
 
     fn record_local_publish(&mut self, projection_digest: [u8; 32]) {
@@ -1723,7 +1812,8 @@ impl LoroEngineHub {
         }))
     }
 
-    fn publish_agent_store_to_flock(
+    /// One-time migration write: publishes immediately without consuming recovery budget.
+    fn publish_agent_store_to_flock_immediate(
         &self,
         ws: &WorkspaceId,
         room: &RoomKey,
@@ -1746,6 +1836,72 @@ impl LoroEngineHub {
         Ok(has_diff)
     }
 
+    /// Evaluates a publish plan against the per-workspace circuit breaker, executes the
+    /// batched Flock write first, and commits breaker state only after the write succeeds.
+    fn publish_agent_store_through_breaker(
+        &self,
+        ws: &WorkspaceId,
+        room: &RoomKey,
+        mid: &str,
+        store: &AgentStore,
+    ) -> PortResult<AgentRepublishStep> {
+        let Some(plan) = self.plan_agent_store_publish(ws, room, mid, store)? else {
+            return Ok(AgentRepublishStep::default());
+        };
+        let now_ms = self.now_epoch_ms();
+        let decision = {
+            let mut breakers = self.agent_publish_breakers.lock();
+            let breaker = breakers.entry(ws.clone()).or_default();
+            breaker.decide(now_ms, &plan)
+        };
+        match decision {
+            BreakerDecision::NoOp {
+                close_reason,
+                next_timer_ms,
+            } => {
+                let next_timer_ms = self
+                    .agent_publish_breakers
+                    .lock()
+                    .entry(ws.clone())
+                    .or_default()
+                    .commit_no_op(ws, mid, plan.projection_digest, close_reason, next_timer_ms);
+                Ok(AgentRepublishStep {
+                    published: false,
+                    next_timer_ms,
+                })
+            }
+            BreakerDecision::Write { kind } => {
+                self.flock_apply_ops(ws, room, plan.ops)?;
+                let next_timer_ms = self
+                    .agent_publish_breakers
+                    .lock()
+                    .entry(ws.clone())
+                    .or_default()
+                    .commit_write(ws, mid, now_ms, plan.projection_digest, kind);
+                Ok(AgentRepublishStep {
+                    published: true,
+                    next_timer_ms,
+                })
+            }
+            BreakerDecision::SuppressAndOpen { double_backoff } => {
+                let delay = self
+                    .agent_publish_breakers
+                    .lock()
+                    .entry(ws.clone())
+                    .or_default()
+                    .commit_suppress_and_open(ws, mid, now_ms, &plan.families, double_backoff);
+                Ok(AgentRepublishStep {
+                    published: false,
+                    next_timer_ms: Some(delay),
+                })
+            }
+            BreakerDecision::SuppressAlreadyOpen { next_timer_ms } => Ok(AgentRepublishStep {
+                published: false,
+                next_timer_ms: Some(next_timer_ms),
+            }),
+        }
+    }
+
     /// Re-publishes this machine's authoritative private Agent store rows into
     /// `<ws>:mf:<mid>` whenever another client altered or removed them, gated
     /// by the per-workspace circuit breaker.
@@ -1764,23 +1920,8 @@ impl LoroEngineHub {
         }
         let mid = &self.machine_id().0;
         let room = RoomKey::flock(format!("{}:mf:{mid}", ws.0));
-        let now_ms = self.now_epoch_ms();
         match self.with_migrated_owner_store(ws, |store| {
-            let Some(plan) = self.plan_agent_store_publish(ws, &room, mid, store)? else {
-                return Ok(AgentRepublishStep::default());
-            };
-            let (should_write, next_timer_ms) = {
-                let mut breakers = self.agent_publish_breakers.lock();
-                let breaker = breakers.entry(ws.clone()).or_default();
-                breaker.evaluate(ws, mid, now_ms, &plan)
-            };
-            if should_write {
-                self.flock_apply_ops(ws, &room, plan.ops)?;
-            }
-            Ok(AgentRepublishStep {
-                published: should_write,
-                next_timer_ms,
-            })
+            self.publish_agent_store_through_breaker(ws, &room, mid, store)
         })? {
             Some(res) => res,
             None => Ok(AgentRepublishStep::default()),
@@ -1973,18 +2114,70 @@ mod republish_tests {
                 Some(AgentPublishBreakerState::Open { .. })
             ));
 
-            // Before 5m probe elapses: 0 writes even on repeated remote events.
+            // Before 5m probe elapses: 0 writes even on repeated remote events or read-only `list`.
             clock.advance_ms(AGENT_OPEN_BACKOFF_INITIAL_MS - 30_000);
             sync_mf_rows(&ws, &mf_room, &hub_a, &hub_b);
             assert!(!hub_b.republish_machine_agents(&ws).expect("suppressed"));
+            for _ in 0..3 {
+                let listed = hub_b
+                    .control_agents(&ws, json!({ "action": "list" }))
+                    .expect("list while open");
+                assert_eq!(listed["ok"], true);
+            }
+            // Shared `:mf:` row on hub_b must still hold Host A's value (read-only `list` did NOT bypass OPEN).
+            assert_eq!(
+                hub_b
+                    .flock_get_optional(&ws, &mf_room, &["agentConfig", "agent-shared"])
+                    .expect("read mf")
+                    .expect("row")["name"],
+                "Host A Claude"
+            );
 
-            // Hub A stops; after 5m probe -> 1 recovery (HalfOpen), then 10m settle -> Closed.
+            // A real local rename while OPEN publishes once immediately without resetting OPEN backoff.
+            let renamed = hub_b
+                .control_agents(
+                    &ws,
+                    save_op(
+                        "b2222222-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                        "agent-shared",
+                        "Host B Renamed",
+                        shared_mid,
+                        json!(1),
+                    ),
+                )
+                .expect("rename while open");
+            assert_eq!(renamed["ok"], true);
+            assert_eq!(
+                hub_b
+                    .flock_get_optional(&ws, &mf_room, &["agentConfig", "agent-shared"])
+                    .expect("read mf after rename")
+                    .expect("row")["name"],
+                "Host B Renamed"
+            );
+            assert!(matches!(
+                hub_b
+                    .agent_publish_breakers
+                    .lock()
+                    .get(&ws)
+                    .map(|b| b.state()),
+                Some(AgentPublishBreakerState::Open { .. })
+            ));
+
+            // Re-tamper with Host A's row before Hub A stops so the 5m probe exercises HalfOpen recovery -> 10m settle.
+            sync_mf_rows(&ws, &mf_room, &hub_a, &hub_b);
             clock.advance_ms(60_000);
             let probe = hub_b
                 .republish_machine_agents_scheduled(&ws)
                 .expect("half-open probe");
             assert!(probe.published);
             assert_eq!(probe.next_timer_ms, Some(AGENT_HALF_OPEN_SETTLE_MS));
+            assert_eq!(
+                hub_b
+                    .flock_get_optional(&ws, &mf_room, &["agentConfig", "agent-shared"])
+                    .expect("read mf after probe")
+                    .expect("row")["name"],
+                "Host B Renamed"
+            );
             clock.advance_ms(AGENT_HALF_OPEN_SETTLE_MS);
             let settled = hub_b
                 .republish_machine_agents_scheduled(&ws)

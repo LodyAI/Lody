@@ -20,7 +20,15 @@ use lody_telemetry::ResultObserveExt as _;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use tokio::sync::Notify;
+
+#[derive(Default)]
+pub(crate) struct AgentRepublishWorkerSignal {
+    pub(crate) dirty: AtomicBool,
+    pub(crate) notify: Notify,
+}
 
 impl LoroSessionRunner {
     pub(crate) async fn archive_session(&self, workspace_id: &WorkspaceId, session_id: &str) {
@@ -223,7 +231,7 @@ impl LoroSessionRunner {
             .retain(|(ws, sid, _)| !(ws == workspace_id && sid == session_id));
     }
 
-    fn schedule_coalesced_machine_agent_republish(
+    pub(crate) fn schedule_coalesced_machine_agent_republish(
         &self,
         workspace_id: WorkspaceId,
         expected_mf: String,
@@ -231,117 +239,104 @@ impl LoroSessionRunner {
         if self.shutdown_token.is_cancelled() {
             return;
         }
-        let ws_key = workspace_id.0.clone();
-        // Fixed 1s coalesce window from the first event; subsequent events do not reset the timer.
-        if !self
-            .agent_republish_coalescing
-            .lock()
-            .insert(ws_key.clone())
-        {
-            return;
-        }
-        let runner = self.clone();
-        let cancel = self.shutdown_token.clone();
-        drop(tokio::spawn(async move {
-            tokio::select! {
-                () = cancel.cancelled() => {
-                    runner.agent_republish_coalescing.lock().remove(&ws_key);
-                    return;
-                }
-                () = tokio::time::sleep(Duration::from_secs(1)) => {}
-            }
-            runner.agent_republish_coalescing.lock().remove(&ws_key);
-            if cancel.is_cancelled() {
-                return;
-            }
-            runner
-                .run_machine_agent_republish_step(workspace_id, expected_mf)
-                .await;
-        }));
-    }
-
-    async fn run_machine_agent_republish_step(
-        &self,
-        workspace_id: WorkspaceId,
-        expected_mf: String,
-    ) {
-        if self.shutdown_token.is_cancelled() {
-            return;
-        }
-        let Some(next_delay_ms) = self
-            .execute_single_machine_agent_republish(&workspace_id, &expected_mf)
-            .await
-        else {
-            if let Some(prev) = self
-                .agent_republish_probe_timers
-                .lock()
-                .remove(&workspace_id.0)
-            {
-                prev.abort();
-            }
+        let Ok(rt_handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
         let ws_key = workspace_id.0.clone();
+        let (signal, is_new) = {
+            let mut workers = self.agent_republish_workers.lock();
+            if let Some(existing) = workers.get(&ws_key) {
+                (Arc::clone(existing), false)
+            } else {
+                let created = Arc::new(AgentRepublishWorkerSignal::default());
+                workers.insert(ws_key.clone(), Arc::clone(&created));
+                (created, true)
+            }
+        };
+        signal.dirty.store(true, Ordering::Release);
+        signal.notify.notify_one();
+        if !is_new {
+            return;
+        }
         let runner = self.clone();
         let cancel = self.shutdown_token.clone();
-        let ws_key_task = ws_key.clone();
-        let handle = tokio::spawn(async move {
-            let mut delay_ms = next_delay_ms;
+        self.spawn_tracked_task(&rt_handle, async move {
+            const COALESCE_DELAY: Duration = Duration::from_secs(1);
+            const ERROR_RETRY_DELAY: Duration = Duration::from_secs(30);
+            let mut coalesce_deadline: Option<tokio::time::Instant> = None;
+            let mut probe_deadline: Option<tokio::time::Instant> = None;
+
             loop {
-                tokio::select! {
-                    () = cancel.cancelled() => break,
-                    () = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                if cancel.is_cancelled() {
+                    break;
+                }
+                if signal.dirty.swap(false, Ordering::AcqRel) && coalesce_deadline.is_none() {
+                    // Fixed 1s coalesce window from the first event; later events do not reset it.
+                    coalesce_deadline = Some(tokio::time::Instant::now() + COALESCE_DELAY);
+                }
+                let next_deadline = match (coalesce_deadline, probe_deadline) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                match next_deadline {
+                    Some(deadline) => {
+                        tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => break,
+                            () = signal.notify.notified() => continue,
+                            () = tokio::time::sleep_until(deadline) => {}
+                        }
+                    }
+                    None => {
+                        tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => break,
+                            () = signal.notify.notified() => continue,
+                        }
+                    }
                 }
                 if cancel.is_cancelled() {
                     break;
                 }
-                match runner
-                    .execute_single_machine_agent_republish(&workspace_id, &expected_mf)
-                    .await
-                {
-                    Some(next_ms) => delay_ms = next_ms,
-                    None => break,
+                let now = tokio::time::Instant::now();
+                if coalesce_deadline.is_some_and(|d| now >= d) {
+                    coalesce_deadline = None;
+                }
+                if probe_deadline.is_some_and(|d| now >= d) {
+                    probe_deadline = None;
+                }
+                let dp_a = Arc::clone(&runner.data_plane);
+                let ws_a = workspace_id.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    dp_a.republish_machine_agents_scheduled(&ws_a)
+                })
+                .await;
+                match res {
+                    Ok(Ok(step)) => {
+                        if step.published && !cancel.is_cancelled() {
+                            runner.notify_room(
+                                &workspace_id.0,
+                                DataPlaneRoom::FlockDoc {
+                                    flock_doc_id: expected_mf.clone(),
+                                },
+                            );
+                        }
+                        probe_deadline = step
+                            .next_timer_ms
+                            .map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        // Preserve/re-arm probe retry on transient errors so OPEN/HALF_OPEN never stalls.
+                        if probe_deadline.is_none() {
+                            probe_deadline = Some(tokio::time::Instant::now() + ERROR_RETRY_DELAY);
+                        }
+                    }
                 }
             }
-            runner
-                .agent_republish_probe_timers
-                .lock()
-                .remove(&ws_key_task);
+            runner.agent_republish_workers.lock().remove(&ws_key);
         });
-        if let Some(prev) = self
-            .agent_republish_probe_timers
-            .lock()
-            .insert(ws_key, handle.abort_handle())
-        {
-            prev.abort();
-        }
-    }
-
-    async fn execute_single_machine_agent_republish(
-        &self,
-        workspace_id: &WorkspaceId,
-        expected_mf: &str,
-    ) -> Option<u64> {
-        if self.shutdown_token.is_cancelled() {
-            return None;
-        }
-        let dp_a = Arc::clone(&self.data_plane);
-        let ws_a = workspace_id.clone();
-        let Ok(Ok(step)) =
-            tokio::task::spawn_blocking(move || dp_a.republish_machine_agents_scheduled(&ws_a))
-                .await
-        else {
-            return None;
-        };
-        if step.published {
-            self.notify_room(
-                &workspace_id.0,
-                DataPlaneRoom::FlockDoc {
-                    flock_doc_id: expected_mf.to_string(),
-                },
-            );
-        }
-        step.next_timer_ms
     }
 
     pub(crate) async fn handle_room_changed(&self, workspace_id: WorkspaceId, room: DataPlaneRoom) {
@@ -1197,5 +1192,156 @@ mod deleted_row_cleanup_tests {
             .await;
         assert_eq!(inbox.calls.load(Ordering::SeqCst), 3);
         assert_eq!(dp.calls.load(Ordering::SeqCst), 3);
+    }
+
+    struct ScriptedRepublishDataPlane {
+        calls: AtomicUsize,
+        script: parking_lot::Mutex<
+            std::collections::VecDeque<PortResult<lody_ports::AgentRepublishStep>>,
+        >,
+    }
+    impl DataPlaneSyncPort for ScriptedRepublishDataPlane {
+        fn export_room_delta(
+            &self,
+            _: &WorkspaceId,
+            _: &DataPlaneRoom,
+            _: Option<&str>,
+        ) -> PortResult<DataPlaneSyncResult> {
+            Ok(DataPlaneSyncResult {
+                server_version: None,
+                payload: None,
+            })
+        }
+        fn import_room_delta(
+            &self,
+            _: &WorkspaceId,
+            _: &DataPlaneRoom,
+            _: DataPlaneDelta,
+        ) -> PortResult<Option<String>> {
+            Ok(None)
+        }
+        fn republish_machine_agents_scheduled(
+            &self,
+            _: &WorkspaceId,
+        ) -> PortResult<lody_ports::AgentRepublishStep> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.script
+                .lock()
+                .pop_front()
+                .unwrap_or_else(|| Ok(lody_ports::AgentRepublishStep::default()))
+        }
+    }
+
+    fn make_republish_test_runner(
+        dp: Arc<ScriptedRepublishDataPlane>,
+    ) -> (tempfile::TempDir, LoroSessionRunner) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
+        let ids: Arc<dyn IdGeneratorPort> = Arc::new(SystemIdGenerator::new());
+        let mid = MachineId("m-repub".to_string());
+        let attachments: Arc<dyn SessionAttachmentPort> =
+            Arc::new(LocalSessionAttachmentStore::new(
+                mid.0.clone(),
+                dir.path().to_path_buf(),
+                Arc::clone(&clock),
+                Arc::clone(&ids),
+            ));
+        let deps = Arc::new(DaemonDependencies {
+            default_cwd: dir.path().to_path_buf(),
+            clock,
+            ids,
+            ..crate::test_support::noop_deps(mid)
+        });
+        let runner = LoroSessionRunner::new(
+            deps,
+            dp as Arc<dyn DataPlaneSyncPort>,
+            attachments,
+            Arc::new(RwLock::new(None)),
+            None,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        (dir, runner)
+    }
+
+    async fn wait_for_calls(dp: &ScriptedRepublishDataPlane, expected: usize) {
+        for _ in 0..100 {
+            if dp.calls.load(Ordering::SeqCst) >= expected {
+                // Allow the worker task to resume from `spawn_blocking` and arm its next `sleep_until`.
+                for _ in 0..10 {
+                    tokio::task::yield_now().await;
+                }
+                return;
+            }
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn machine_agent_republish_worker_coalesces_probes_retries_errors_and_stops_on_shutdown()
+    {
+        use lody_ports::AgentRepublishStep;
+        use std::collections::VecDeque;
+
+        let dp = Arc::new(ScriptedRepublishDataPlane {
+            calls: AtomicUsize::new(0),
+            script: parking_lot::Mutex::new(VecDeque::from([
+                // 1) Coalesced burst executes once and returns OPEN probe delay (5m).
+                Ok(AgentRepublishStep {
+                    published: false,
+                    next_timer_ms: Some(5 * 60 * 1_000),
+                }),
+                // 2) Probe hits a transient error -> worker re-arms retry timer (30s) instead of stalling.
+                Err(PortError::new(PortErrorKind::Unavailable, "transient")),
+                // 3) Retry probe succeeds in HALF_OPEN -> returns 10m settle delay.
+                Ok(AgentRepublishStep {
+                    published: true,
+                    next_timer_ms: Some(10 * 60 * 1_000),
+                }),
+                // 4) Settle timer fires -> transitions to CLOSED (next_timer_ms = None).
+                Ok(AgentRepublishStep {
+                    published: false,
+                    next_timer_ms: None,
+                }),
+            ])),
+        });
+        let (_dir, runner) = make_republish_test_runner(Arc::clone(&dp));
+        let ws = WorkspaceId("ws-timer".to_string());
+        let mf = "ws-timer:mf:m-repub".to_string();
+
+        // 1) Burst of 5 events within 1s coalesces into ONE execution.
+        for _ in 0..5 {
+            runner.schedule_coalesced_machine_agent_republish(ws.clone(), mf.clone());
+            tokio::time::advance(Duration::from_millis(100)).await;
+        }
+        assert_eq!(dp.calls.load(Ordering::SeqCst), 0);
+        tokio::time::advance(Duration::from_millis(600)).await;
+        wait_for_calls(&dp, 1).await;
+        assert_eq!(dp.calls.load(Ordering::SeqCst), 1);
+
+        // 2) Timer-only OPEN -> 5m probe fires and encounters transient error.
+        tokio::time::advance(Duration::from_secs(5 * 60)).await;
+        wait_for_calls(&dp, 2).await;
+        assert_eq!(dp.calls.load(Ordering::SeqCst), 2);
+
+        // 3) Error retry timer (30s) fires -> HALF_OPEN recovery executes.
+        tokio::time::advance(Duration::from_secs(30)).await;
+        wait_for_calls(&dp, 3).await;
+        assert_eq!(dp.calls.load(Ordering::SeqCst), 3);
+
+        // 4) 10m settle timer fires -> CLOSED, no further timer calls.
+        tokio::time::advance(Duration::from_secs(10 * 60)).await;
+        wait_for_calls(&dp, 4).await;
+        assert_eq!(dp.calls.load(Ordering::SeqCst), 4);
+
+        // 5) After shutdown, scheduling new events performs zero writes.
+        runner.shutdown_token.cancel();
+        tokio::task::yield_now().await;
+        runner.schedule_coalesced_machine_agent_republish(ws, mf);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(dp.calls.load(Ordering::SeqCst), 4);
     }
 }

@@ -4750,7 +4750,9 @@ export class LoroDocumentManager {
   }
 
   /** Runs after every store change and whenever someone else changed the published rows. */
-  async publishMachineAgents(options: { readonly fromTimer?: boolean } = {}): Promise<void> {
+  async publishMachineAgents(
+    options: { readonly fromTimer?: boolean; readonly localMutation?: boolean } = {}
+  ): Promise<void> {
     const store = this.getMachineAgentStore();
     if (!store || this.cleaningUp) return;
     try {
@@ -4767,6 +4769,9 @@ export class LoroDocumentManager {
       await this.repo.flush();
       this.markMachineFlockDocDirty(store.machineId, { reason: 'machine-agents-publish' });
     } catch (error) {
+      if (options.fromTimer) {
+        this.machineAgentPublishBreaker?.rearmHalfOpenProbeOnError();
+      }
       this.logger.warn(
         `[${this.workspaceId}] Could not publish this machine's Agents: ${formatErrorMessage(error)}`
       );
@@ -4789,7 +4794,7 @@ export class LoroDocumentManager {
     );
     const legacyConfigs = await this.listImportedAgentRecords(store.machineId);
     store.completeMigration(handle.flock, { localAgentTypes, legacyConfigs });
-    await this.publishMachineAgents();
+    await this.publishMachineAgents({ localMutation: true });
     await this.removeImportedAgentRecords();
     if (store.importsSharedAgents) return [];
     return Object.values(
