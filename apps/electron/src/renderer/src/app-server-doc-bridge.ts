@@ -1499,19 +1499,6 @@ export async function initRendererAppServerBridge(
   if (cutover?.enabled !== true) return null
 
   const client = new AppServerBridgeClient()
-  // Rust mode never falls back to the page's own stores: they are a different copy of the data.
-  // Until the app server answers, calls wait for the connection.
-  const connect = async (): Promise<void> => {
-    while (!client.isClosed) {
-      try {
-        return await client.connect((nonce) => ipc.acquireBridgePort!(nonce))
-      } catch (error) {
-        console.warn('[Lody] Rust engine is not reachable yet, trying again', error)
-      }
-    }
-  }
-  void connect()
-  const stopReissue = client.enablePortReissue(ipc.subscribeBridgePortReissue)
 
   const requireCanonicalWasm =
     options?.requireCanonicalWasm === true && options?.enableCanonicalHistory !== false
@@ -1524,7 +1511,6 @@ export async function initRendererAppServerBridge(
         try {
           canonicalWasm = await options.loadCanonicalWasm({ required: true })
         } catch (error) {
-          stopReissue()
           client.close('canonical_wasm_load_failed')
           throw error
         }
@@ -1536,11 +1522,35 @@ export async function initRendererAppServerBridge(
       }
     }
     if (requireCanonicalWasm && !canonicalWasm) {
-      stopReissue()
       client.close('canonical_wasm_bundle_missing')
       throw new Error('canonical_wasm_bundle_missing')
     }
   }
+
+  // Rust mode never falls back to the page's own stores: they are a different copy of the data.
+  // Until the app server answers, calls wait for the connection.
+  let retryTimer: ReturnType<typeof setTimeout> | null = null
+  const connect = async (): Promise<void> => {
+    let backoffMs = 25
+    while (!client.isClosed) {
+      try {
+        return await client.connect((nonce) => ipc.acquireBridgePort!(nonce))
+      } catch (error) {
+        if (client.isClosed) return
+        console.warn('[Lody] Rust engine is not reachable yet, trying again', error)
+        await new Promise<void>((resolve) => {
+          retryTimer = setTimeout(() => {
+            retryTimer = null
+            resolve()
+          }, backoffMs)
+          ;(retryTimer as { unref?: () => void } | null)?.unref?.()
+        })
+        backoffMs = Math.min(backoffMs * 2, 1000)
+      }
+    }
+  }
+  void connect()
+  const stopReissue = client.enablePortReissue(ipc.subscribeBridgePortReissue)
 
   const canonicalRegistry =
     canonicalWasm && options?.enableCanonicalHistory !== false
@@ -1569,6 +1579,10 @@ export async function initRendererAppServerBridge(
     canonicalCloudTransport,
     dispose: () => {
       disposed = true
+      if (retryTimer !== null) {
+        clearTimeout(retryTimer)
+        retryTimer = null
+      }
       canonicalRegistry?.dispose()
       stopReissue()
       if (activeRendererBridge === session) {

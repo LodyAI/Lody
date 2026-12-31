@@ -241,9 +241,15 @@ export class AppServerBridgeClient {
   private readonly errorEmitter = new BufferedEmitter<{ code: string; message: string }>()
 
   constructor(options: AppServerBridgeClientOptions = {}) {
-    this.targetWindow =
+    const rawTarget =
       options.targetWindow ??
       (typeof window !== 'undefined' ? (window as unknown as RendererWindowTargetLike) : undefined)
+    this.targetWindow =
+      rawTarget &&
+      typeof rawTarget.addEventListener === 'function' &&
+      typeof rawTarget.removeEventListener === 'function'
+        ? rawTarget
+        : undefined
     this.windowBytes = options.windowBytes ?? APP_SERVER_PORT_WINDOW_BYTES
     this.replenishThreshold = options.replenishThreshold ?? APP_SERVER_PORT_REPLENISH_THRESHOLD
     this.defaultRequestTimeoutMs = options.defaultRequestTimeoutMs ?? 30_000
@@ -311,9 +317,11 @@ export class AppServerBridgeClient {
     return new Promise<void>((resolve, reject) => {
       let settled = false
       const cleanup = (): void => {
-        target.removeEventListener('message', onWindowMessage)
         clearTimeout(timer)
         this.pendingConnectCleanup = null
+        try {
+          target.removeEventListener('message', onWindowMessage)
+        } catch {}
       }
 
       const timer = setTimeout(() => {
