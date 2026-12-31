@@ -786,13 +786,20 @@ pub(crate) fn route_session_update(
 pub(crate) fn flush_quirks_turn_end(quirks: &mut ProviderQuirks) -> Vec<AcpInboundEvent> {
     let mut events = Vec::new();
     for update in quirks.flush_turn_end() {
-        if let ParsedSessionUpdate::ToolCallUpdate(tc) | ParsedSessionUpdate::ToolCall(tc) =
-            parse_session_update(&update)
-        {
-            events.push(tc.into_event());
+        if let Some(event) = parse_tool_call_event(&update) {
+            events.push(event);
         }
     }
     events
+}
+
+pub(crate) fn parse_tool_call_event(update: &Value) -> Option<AcpInboundEvent> {
+    match parse_session_update(update) {
+        ParsedSessionUpdate::ToolCallUpdate(tc) | ParsedSessionUpdate::ToolCall(tc) => {
+            Some(tc.into_event())
+        }
+        _ => None,
+    }
 }
 
 /// Expands a leading `/<skill>` text prompt block into an ACP v2 `{ type: "skill", name }`

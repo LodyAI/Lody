@@ -478,6 +478,10 @@ fn handle_rpc_response(rpc: &RpcChannel, msg: &Value) {
         return;
     };
 
+    let mut pending_compaction_check: Option<(
+        String,
+        crate::quirks::antigravity::CompactionBaseline,
+    )> = None;
     let effects: Option<Vec<ConnEffect>> = {
         let mut st = rpc.state.lock();
         let is_active_prompt = matches!(
@@ -530,37 +534,69 @@ fn handle_rpc_response(rpc: &RpcChannel, msg: &Value) {
                     ..
                 }
             );
-            if let Some(sr) = explicit_stop_reason {
-                let outcome = match st.antigravity_verification_error.take() {
-                    Some(detail) => Err(AcpFailure::AuthRequired {
-                        method_hint: None,
-                        detail: detail.to_string(),
-                    }),
-                    None => Ok(sr.to_string()),
-                };
-                st.apply(ConnEvent::FinishTurn {
-                    rpc_id: Some(id_num),
-                    outcome,
-                })
-                .ok()
-            } else if is_v2 {
+            let effective_stop_reason = match explicit_stop_reason {
+                Some(sr) => Some(sr.to_string()),
+                None if !is_v2 => Some("end_turn".to_string()),
+                None => None,
+            };
+            if let Some(sr) = effective_stop_reason {
+                if st.antigravity_verification_error.is_none()
+                    && sr == "end_turn"
+                    && !st.turn_saw_assistant_output
+                    && let Some(baseline) = st.antigravity_compaction_baseline.take()
+                {
+                    pending_compaction_check = Some((sr, baseline));
+                    None
+                } else {
+                    let outcome = match st.antigravity_verification_error.take() {
+                        Some(detail) => Err(AcpFailure::AuthRequired {
+                            method_hint: None,
+                            detail: detail.to_string(),
+                        }),
+                        None => Ok(sr),
+                    };
+                    st.apply(ConnEvent::FinishTurn {
+                        rpc_id: Some(id_num),
+                        outcome,
+                    })
+                    .ok()
+                }
+            } else {
                 st.apply(ConnEvent::V2PromptAccepted { rpc_id: id_num })
                     .ok()
-            } else {
-                let outcome = match st.antigravity_verification_error.take() {
-                    Some(detail) => Err(AcpFailure::AuthRequired {
-                        method_hint: None,
-                        detail: detail.to_string(),
-                    }),
-                    None => Ok("end_turn".to_string()),
-                };
-                st.apply(ConnEvent::FinishTurn {
-                    rpc_id: Some(id_num),
-                    outcome,
-                })
-                .ok()
             }
         }
+    };
+
+    let effects = if let Some((sr, baseline)) = pending_compaction_check {
+        let saw_checkpoint = crate::quirks::antigravity::has_new_checkpoint(&baseline);
+        let mut st = rpc.state.lock();
+        let mut effs = st
+            .apply(ConnEvent::FinishTurn {
+                rpc_id: Some(id_num),
+                outcome: Ok(sr),
+            })
+            .ok();
+        if saw_checkpoint
+            && let (Some(list), Some(compaction_ev)) = (
+                effs.as_mut(),
+                crate::quirks::antigravity::build_compaction_event(id_num),
+            )
+        {
+            let insert_at = list
+                .iter()
+                .position(|eff| {
+                    matches!(
+                        eff,
+                        ConnEffect::EmitEvent(AcpInboundEvent::PromptFinished { .. })
+                    )
+                })
+                .unwrap_or(list.len());
+            list.insert(insert_at, ConnEffect::EmitEvent(compaction_ev));
+        }
+        effs
+    } else {
+        effects
     };
 
     if let Some(effs) = effects {

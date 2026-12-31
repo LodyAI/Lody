@@ -236,6 +236,8 @@ pub(crate) struct ConnState {
     pub pending_elicitations: HashMap<String, (Value, elicitation::AskUserQuestionElicitation)>,
     pub turn_saw_assistant_output: bool,
     pub antigravity_verification_error: Option<&'static str>,
+    pub antigravity_brain_dir: Option<std::path::PathBuf>,
+    pub antigravity_compaction_baseline: Option<crate::quirks::antigravity::CompactionBaseline>,
     pub close_session_on_shutdown: bool,
     pub quirks: ProviderQuirks,
     pub router_obs: RouterObservationState,
@@ -262,6 +264,8 @@ impl ConnState {
             pending_elicitations: HashMap::new(),
             turn_saw_assistant_output: false,
             antigravity_verification_error: None,
+            antigravity_brain_dir: None,
+            antigravity_compaction_baseline: None,
             close_session_on_shutdown: false,
             quirks: ProviderQuirks::from_adapter_id(adapter_id),
             router_obs: RouterObservationState::default(),
@@ -479,6 +483,7 @@ impl ConnState {
                             session_id,
                         };
                         self.last_op_phase = AcpPhase::Running;
+                        self.antigravity_compaction_baseline = None;
                         Ok(effects)
                     }
                     other => {
@@ -507,6 +512,7 @@ impl ConnState {
                         self.last_op_phase = AcpPhase::Prompt;
                         self.turn_saw_assistant_output = false;
                         self.antigravity_verification_error = None;
+                        self.antigravity_compaction_baseline = None;
                         effects.push(ConnEffect::WriteJson(payload));
                         Ok(effects)
                     }
@@ -540,6 +546,7 @@ impl ConnState {
                             session_id,
                         };
                         self.last_op_phase = AcpPhase::Running;
+                        self.antigravity_compaction_baseline = None;
                         Ok(effects)
                     }
                     other => {
@@ -753,6 +760,7 @@ impl ConnState {
                         self.last_op_phase = AcpPhase::Running;
                         self.turn_saw_assistant_output = false;
                         self.antigravity_verification_error = None;
+                        self.antigravity_compaction_baseline = None;
                         for ev in router::flush_quirks_turn_end(&mut self.quirks) {
                             effects.push(ConnEffect::EmitEvent(ev));
                         }
@@ -1194,6 +1202,8 @@ impl StdioAcpSession {
         )?;
         let mut conn_state = ConnState::new(&spec.adapter_id);
         conn_state.session_workdir = Some(spec.cwd.clone());
+        conn_state.antigravity_brain_dir =
+            crate::quirks::antigravity::resolve_brain_dir(&spec.args, &spec.env);
         let state = Arc::new(Mutex::new(conn_state));
         let terminal_manager = terminal_enabled
             .then(|| Arc::new(AcpTerminalManager::new(spec.cwd.clone(), spec.env.clone())));
@@ -1877,6 +1887,25 @@ impl AcpSessionPort for StdioAcpSession {
         });
         let serialized = serialize_json_line(&payload).map_err(PortError::from)?;
 
+        let compaction_transcript_path = {
+            let st = self.rpc.state.lock();
+            if st.quirks.provider_id() == crate::quirks::ProviderId::Antigravity
+                && crate::quirks::antigravity::is_native_compact_prompt(
+                    blocks,
+                    &st.router_obs.available_commands,
+                )
+            {
+                crate::quirks::antigravity::resolve_transcript_path(
+                    &self.acp_session_id,
+                    st.antigravity_brain_dir.as_deref(),
+                )
+            } else {
+                None
+            }
+        };
+        let compaction_baseline = compaction_transcript_path
+            .and_then(crate::quirks::antigravity::capture_compaction_baseline);
+
         let deferred = {
             let mut st = self.rpc.state.lock();
             let effects = st
@@ -1885,6 +1914,7 @@ impl AcpSessionPort for StdioAcpSession {
                     payload,
                 })
                 .map_err(|ill| PortError::new(PortErrorKind::Conflict, ill.to_string()))?;
+            st.antigravity_compaction_baseline = compaction_baseline;
 
             let mut deferred = Vec::with_capacity(effects.len());
             for eff in effects {
