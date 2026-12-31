@@ -410,6 +410,18 @@ export function buildBotVirtualRows({
   readCoordinatorBubbleKeys?: ReadonlySet<string>;
   expandedReadCoordinatorBubbleKeys?: ReadonlySet<string>;
 }): BotVirtualRow[] {
+  const replacedMessageIds = new Set<string>();
+  for (const item of items) {
+    if (item.type !== 'message' || item.message.role !== 'assistant') continue;
+    for (const entry of item.message.items) {
+      if (entry.type !== 'bot_message' || !Array.isArray(entry.replaces)) continue;
+      for (const targetId of entry.replaces) {
+        const trimmed = targetId.trim();
+        if (trimmed) replacedMessageIds.add(trimmed);
+      }
+    }
+  }
+
   const rows: BotVirtualRow[] = [];
 
   for (let position = 0; position < items.length; position += 1) {
@@ -506,6 +518,9 @@ export function buildBotVirtualRows({
       let hasRunStart = false;
       msg.items.forEach((entry, itemIndex) => {
         if (entry.type === 'bot_message') {
+          if (entry.id && replacedMessageIds.has(entry.id)) {
+            return;
+          }
           if (hasBotBubbleBody(entry)) {
             coordinatorEntries.push({
               key: `assistant:${msg.id}:bubble:${entry.id ?? itemIndex}`,
@@ -582,17 +597,38 @@ export function resolveActiveBotStatus({
   agentActivityLabel,
   agentActivityTone = 'primary',
   defaultWorkingLabel,
+  botTurnState,
+  defaultBlockedLabel,
+  sleepingLabel,
 }: {
   items: readonly ChatStreamItem[];
   localUserMessagesCount?: number;
   agentActivityLabel?: string | null;
   agentActivityTone?: AgentActivityTone;
   defaultWorkingLabel: string;
+  botTurnState?: {
+    readonly turnState?: 'working' | 'blocked' | 'sleeping';
+    readonly userActionRequired?: string;
+  } | null;
+  defaultBlockedLabel?: string;
+  sleepingLabel?: string;
 }): ActiveBotStatus | null {
   if (agentActivityTone === 'warning' && agentActivityLabel) {
     return { label: agentActivityLabel, tone: 'warning' };
   }
   if (!agentActivityLabel) {
+    if (botTurnState?.turnState === 'blocked') {
+      return {
+        label: botTurnState.userActionRequired || defaultBlockedLabel || 'Waiting for response',
+        tone: 'warning',
+      };
+    }
+    if (botTurnState?.turnState === 'sleeping') {
+      return {
+        label: sleepingLabel || 'Sleeping',
+        tone: 'primary',
+      };
+    }
     return null;
   }
   if (localUserMessagesCount > 0) {

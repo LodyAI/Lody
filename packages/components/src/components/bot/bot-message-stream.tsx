@@ -3,9 +3,11 @@ import {
   createBotReplyRef,
   DEFAULT_BOT_NAME,
   formatBotAnchorId,
+  getSessionRoomId,
   hasBotBubbleBody,
   isHumanOrLegacyMessageAuthor,
   parseBotTriggerWakePrompt,
+  readSessionBotTurnState,
   type AgentRoleProposalMeta,
   type BotCollabRequestNoticeMeta,
   type BotTriggerReceiptMeta,
@@ -15,6 +17,7 @@ import {
   type ScheduleProposalMeta,
   type SessionHistoryParsed,
   type SessionId,
+  type SessionMeta,
 } from '@lody/shared';
 import { Button } from '@lody/ui/button';
 import { ScrollToLatestButton } from '../shared/scroll-to-latest-button';
@@ -48,6 +51,7 @@ import {
   type ReactNode,
 } from 'react';
 import { useTranslation } from 'react-i18next';
+import { sessionMetaAtomFamily } from '@/atoms/doc-meta';
 import { getRpcDeliveredTurnKey, rpcDeliveredTurnsAtom } from '@/atoms/session-dispatch-delivery';
 import { DEFAULT_CONVERSATION_FONT_SIZE, type ConversationFontSize } from '@/atoms/settings';
 import { AgentRoleProposalNotice } from '@/components/ai-gui/agent-role-proposal-notice';
@@ -1800,7 +1804,13 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
       localUserMessages,
     ]);
 
+    const sessionMeta = useAtomValue(sessionMetaAtomFamily(getSessionRoomId(sessionId))) as
+      | SessionMeta
+      | undefined;
+    const botTurnState = useMemo(() => readSessionBotTurnState(sessionMeta), [sessionMeta]);
     const defaultWorkingLabel = t('bot.coordinator.defaultStatus', 'Looking into it…');
+    const defaultBlockedLabel = t('bot.coordinator.blockedStatus', 'Waiting for response');
+    const sleepingLabel = t('bot.coordinator.sleepingStatus', 'Sleeping');
     const activeCoordinatorStatus = useMemo(
       () =>
         resolveActiveBotStatus({
@@ -1809,8 +1819,20 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
           agentActivityLabel,
           agentActivityTone,
           defaultWorkingLabel,
+          botTurnState,
+          defaultBlockedLabel,
+          sleepingLabel,
         }),
-      [agentActivityLabel, agentActivityTone, defaultWorkingLabel, items, localUserMessages?.length]
+      [
+        agentActivityLabel,
+        agentActivityTone,
+        botTurnState,
+        defaultBlockedLabel,
+        defaultWorkingLabel,
+        items,
+        localUserMessages?.length,
+        sleepingLabel,
+      ]
     );
 
     // Returning to an unread Bot IM conversation (e.g. from a notification or Needs-You toast)

@@ -375,6 +375,42 @@ describe('bot-stream-model', () => {
         agentActivityTone: 'warning',
       })
     ).toEqual({ label: 'Awaiting approval', tone: 'warning' });
+    expect(
+      resolve([userTurn, directReplyTurn], {
+        agentActivityLabel: null,
+        botTurnState: { turnState: 'blocked', userActionRequired: 'Review PR' },
+      })
+    ).toEqual({ label: 'Review PR', tone: 'warning' });
+    expect(
+      resolve([userTurn, directReplyTurn], {
+        agentActivityLabel: null,
+        botTurnState: { turnState: 'sleeping' },
+        sleepingLabel: 'Sleeping',
+      })
+    ).toEqual({ label: 'Sleeping', tone: 'primary' });
+  });
+
+  it('hides bot_message bubbles and cards superseded by replaces', () => {
+    const items = [
+      wrap(
+        makeMessage('bot-turn-1', 'assistant', [
+          makeBubble('msg-1', 'Checking files…', {
+            card: { kind: 'next_step', title: 'Old card', summary: 'Outdated' },
+          }),
+          makeBubble('msg-2', 'Still visible'),
+        ])
+      ),
+      wrap(
+        makeMessage('bot-turn-2', 'assistant', [
+          makeBubble('msg-3', 'All checks passed', { replaces: ['msg-1'] }),
+        ])
+      ),
+    ];
+
+    expect(summarizeRows(buildBotVirtualRows({ items }))).toEqual([
+      'bubble:msg-2:start=true:read=false',
+      'bubble:msg-3:start=true:read=false',
+    ]);
   });
 
   it('folds consecutive read bubbles across turns, splits on user/unread boundaries, and expands on toggle or active search', () => {
