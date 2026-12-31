@@ -8,16 +8,36 @@ import type {
 
 type RawWasmModule = typeof import('./generated/lody-next-wasm/lody_next_wasm.js')
 
-const wasmJsModules = import.meta.glob<RawWasmModule>(
-  './generated/lody-next-wasm/lody_next_wasm.js'
-)
-const wasmBinaryUrls = import.meta.glob<{ default: string }>(
-  './generated/lody-next-wasm/lody_next_wasm_bg.wasm',
-  { query: '?url&inline' }
-)
-
 const JS_KEY = './generated/lody-next-wasm/lody_next_wasm.js'
 const WASM_KEY = './generated/lody-next-wasm/lody_next_wasm_bg.wasm'
+
+export interface CanonicalWasmLoadOptions {
+  readonly required?: boolean
+}
+
+export interface CanonicalWasmLoaderDeps {
+  readonly loadJs?: (() => Promise<RawWasmModule>) | undefined
+  readonly loadWasm?: (() => Promise<{ default: string }>) | undefined
+  readonly decodeBytes?: (dataUrl: string) => Uint8Array
+}
+
+function getDefaultWasmLoaders(): CanonicalWasmLoaderDeps {
+  let wasmJsModules: Record<string, () => Promise<RawWasmModule>>
+  let wasmBinaryUrls: Record<string, () => Promise<{ default: string }>>
+  try {
+    wasmJsModules = import.meta.glob<RawWasmModule>('./generated/lody-next-wasm/lody_next_wasm.js')
+    wasmBinaryUrls = import.meta.glob<{ default: string }>(
+      './generated/lody-next-wasm/lody_next_wasm_bg.wasm',
+      { query: '?url&inline' }
+    )
+  } catch {
+    return {}
+  }
+  return {
+    loadJs: wasmJsModules[JS_KEY],
+    loadWasm: wasmBinaryUrls[WASM_KEY]
+  }
+}
 
 function decodeDataUrlBytes(dataUrl: string): Uint8Array {
   const comma = dataUrl.indexOf(',')
@@ -83,43 +103,65 @@ function wrapTransport(
   }
 }
 
-let cachedPromise: Promise<CanonicalWasmModuleLike | null> | null = null
+/**
+ * Creates a lazily initialized loader for the generated `lody-next-wasm` bundle.
+ * Missing bundles resolve to `null` by default and reject with
+ * `canonical_wasm_bundle_missing` when `options.required` is `true`.
+ * Neither missing-bundle outcomes nor initialization failures are cached.
+ */
+export function createCanonicalWasmLoader(
+  deps: CanonicalWasmLoaderDeps | (() => CanonicalWasmLoaderDeps)
+): (options?: CanonicalWasmLoadOptions) => Promise<CanonicalWasmModuleLike | null> {
+  let cachedPromise: Promise<CanonicalWasmModuleLike> | null = null
+
+  return (options?: CanonicalWasmLoadOptions): Promise<CanonicalWasmModuleLike | null> => {
+    if (cachedPromise) return cachedPromise
+    const resolved = typeof deps === 'function' ? deps() : deps
+    const { loadJs, loadWasm } = resolved
+    if (!loadJs || !loadWasm) {
+      if (options?.required) {
+        return Promise.reject(new Error('canonical_wasm_bundle_missing'))
+      }
+      return Promise.resolve(null)
+    }
+    const decodeBytes = resolved.decodeBytes ?? decodeDataUrlBytes
+    cachedPromise = (async () => {
+      const [mod, wasmAsset] = await Promise.all([loadJs(), loadWasm()])
+      const bytes = decodeBytes(wasmAsset.default)
+      await mod.default({ module_or_path: bytes })
+      const adapted: CanonicalWasmModuleLike = {
+        createClient(scopeId: number, capabilities: CanonicalAttachCapabilities) {
+          return wrapClient(
+            new mod.NextClient(
+              scopeId,
+              capabilities.inputSubmit,
+              capabilities.inputReceipt,
+              capabilities.turnStop
+            )
+          )
+        },
+        createTransport() {
+          return wrapTransport(new mod.NextTransport())
+        }
+      }
+      return adapted
+    })().catch((error: unknown) => {
+      cachedPromise = null
+      throw error
+    })
+    return cachedPromise
+  }
+}
+
+const defaultCanonicalWasmLoader = createCanonicalWasmLoader(getDefaultWasmLoaders)
 
 /**
  * Lazily loads and initializes the optional generated `lody-next-wasm` bundle
- * once per renderer window. Returns `null` when the Wasm bundle was not built.
+ * once per renderer window. Returns `null` when the Wasm bundle was not built,
+ * or rejects with `canonical_wasm_bundle_missing` when `options.required` is `true`.
  */
-export function loadCanonicalWasmModule(): Promise<CanonicalWasmModuleLike | null> {
-  if (cachedPromise) return cachedPromise
-  const loadJs = wasmJsModules[JS_KEY]
-  const loadWasm = wasmBinaryUrls[WASM_KEY]
-  if (!loadJs || !loadWasm) {
-    cachedPromise = Promise.resolve(null)
-    return cachedPromise
-  }
-  cachedPromise = (async () => {
-    const [mod, wasmAsset] = await Promise.all([loadJs(), loadWasm()])
-    const bytes = decodeDataUrlBytes(wasmAsset.default)
-    await mod.default({ module_or_path: bytes })
-    const adapted: CanonicalWasmModuleLike = {
-      createClient(scopeId: number, capabilities: CanonicalAttachCapabilities) {
-        return wrapClient(
-          new mod.NextClient(
-            scopeId,
-            capabilities.inputSubmit,
-            capabilities.inputReceipt,
-            capabilities.turnStop
-          )
-        )
-      },
-      createTransport() {
-        return wrapTransport(new mod.NextTransport())
-      }
-    }
-    return adapted
-  })().catch((error: unknown) => {
-    cachedPromise = null
-    throw error
-  })
-  return cachedPromise
+export function loadCanonicalWasmModule(
+  options?: CanonicalWasmLoadOptions
+): Promise<CanonicalWasmModuleLike | null> {
+  return defaultCanonicalWasmLoader(options)
 }

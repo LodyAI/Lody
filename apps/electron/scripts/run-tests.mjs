@@ -86,6 +86,7 @@ export const ELECTRON_TEST_GROUPS = [
       'src/renderer/src/app-server-canonical-client.test.mjs',
       'src/renderer/src/app-server-doc-bridge.test.mjs',
       'src/renderer/src/app-server-recovery-banner.test.mjs',
+      'src/renderer/src/app-server-wasm-loader.test.mjs',
       'src/renderer/src/app-server-workspace.test.mjs',
       'src/renderer/src/next/session-target.test.mjs',
       'src/renderer/src/next/session-actions.test.mjs',

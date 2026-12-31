@@ -1344,8 +1344,11 @@ export interface RendererAppServerSession {
 
 export interface InitRendererAppServerBridgeOptions {
   readonly canonicalWasm?: CanonicalWasmModuleLike
-  readonly loadCanonicalWasm?: () => Promise<CanonicalWasmModuleLike | null>
+  readonly loadCanonicalWasm?: (options?: {
+    readonly required?: boolean
+  }) => Promise<CanonicalWasmModuleLike | null>
   readonly enableCanonicalHistory?: boolean
+  readonly requireCanonicalWasm?: boolean
 }
 
 let activeRendererBridge: RendererAppServerSession | null = null
@@ -1389,11 +1392,34 @@ export async function initRendererAppServerBridge(
   void connect()
   const stopReissue = client.enablePortReissue(ipc.subscribeBridgePortReissue)
 
-  const canonicalWasm =
-    options?.enableCanonicalHistory !== false
-      ? (options?.canonicalWasm ??
-        (options?.loadCanonicalWasm ? await options.loadCanonicalWasm().catch(() => null) : null))
-      : null
+  const requireCanonicalWasm =
+    options?.requireCanonicalWasm === true && options?.enableCanonicalHistory !== false
+  let canonicalWasm: CanonicalWasmModuleLike | null = null
+  if (options?.enableCanonicalHistory !== false) {
+    if (options?.canonicalWasm) {
+      canonicalWasm = options.canonicalWasm
+    } else if (options?.loadCanonicalWasm) {
+      if (requireCanonicalWasm) {
+        try {
+          canonicalWasm = await options.loadCanonicalWasm({ required: true })
+        } catch (error) {
+          stopReissue()
+          client.close('canonical_wasm_load_failed')
+          throw error
+        }
+      } else {
+        canonicalWasm = await options.loadCanonicalWasm({ required: false }).catch((error) => {
+          console.error('[Lody] Canonical Wasm loader failed; canonical transport disabled', error)
+          return null
+        })
+      }
+    }
+    if (requireCanonicalWasm && !canonicalWasm) {
+      stopReissue()
+      client.close('canonical_wasm_bundle_missing')
+      throw new Error('canonical_wasm_bundle_missing')
+    }
+  }
 
   const canonicalRegistry =
     canonicalWasm && options?.enableCanonicalHistory !== false

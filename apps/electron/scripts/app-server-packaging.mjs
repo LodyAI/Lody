@@ -229,7 +229,7 @@ function stageStreamsPilotWorkspace({
 }
 
 /**
- * Builds `lody-app-server` (`--features connected,embedded-js`) for the Electron matrix entry,
+ * Builds `lody-app-server` (`--features connected,embedded-js,desktop-next`) for the Electron matrix entry,
  * strips it, and stages it under `<stageDir>/<platform>-<arch>/lody-app-server`.
  * When `scripts/streams-pilot/rust/stage.py` is present (and not disabled via
  * `LODY_STREAMS_PILOT=0`), builds from the isolated grant-driven streams-pilot overlay so
@@ -262,7 +262,7 @@ export function buildAndStageAppServerForMatrix(options) {
       ...options,
       baseName: 'lody-app-server',
       cargoPackage: 'lody-app-server',
-      features: 'connected,embedded-js',
+      features: 'connected,embedded-js,desktop-next',
       logPrefix: 'app-server',
       platforms: APP_SERVER_PACKAGING_PLATFORMS,
       ...(pilot ? { manifestPath: pilot.manifestPath, locked: false } : {}),

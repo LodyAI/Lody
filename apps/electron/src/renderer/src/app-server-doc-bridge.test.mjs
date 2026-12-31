@@ -1846,3 +1846,27 @@ void test('initRendererAppServerBridge skips loadCanonicalWasm when cutover disa
   enabledSession.dispose()
   await flushMicrotasks(8)
 })
+
+void test('initRendererAppServerBridge fails closed when requireCanonicalWasm is true and bundle is missing', async () => {
+  await assert.rejects(
+    () =>
+      initRendererAppServerBridge(
+        {
+          async invoke(channel) {
+            return channel === 'app.getAppServerCutoverSwitch' ? { enabled: true } : null
+          },
+          on: () => () => {},
+          send: () => {},
+          acquireBridgePort() {}
+        },
+        {
+          requireCanonicalWasm: true,
+          loadCanonicalWasm: async (opts) => {
+            assert.equal(opts?.required, true)
+            throw new Error('canonical_wasm_bundle_missing')
+          }
+        }
+      ),
+    /canonical_wasm_bundle_missing/
+  )
+})

@@ -330,7 +330,7 @@ function fakeToolchain(repo, { glibc = '2.17' } = {}) {
   return { spawn, invoked }
 }
 
-void test('the build stages a stripped connected+embedded-js lody-app-server with version, enforces glibc floor, and skips Windows', () => {
+void test('the build stages a stripped connected+embedded-js+desktop-next lody-app-server with version, enforces glibc floor, and skips Windows', () => {
   const repo = makeTempDir('lody-app-server-build-')
   try {
     const stageDir = path.join(repo, 'stage')
@@ -383,7 +383,7 @@ void test('the build stages a stripped connected+embedded-js lody-app-server wit
         '-p',
         'lody-app-server'
       ])
-      assert.equal(args[args.indexOf('--features') + 1], 'connected,embedded-js')
+      assert.equal(args[args.indexOf('--features') + 1], 'connected,embedded-js,desktop-next')
       assert.ok(args.includes('--release') && args.includes('--locked'))
     }
     // macOS and Linux each use their native symbol stripper.
