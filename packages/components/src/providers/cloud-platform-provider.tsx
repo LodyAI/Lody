@@ -63,6 +63,123 @@ import { resolveCloudPlatformRuntimePolicy } from './cloud-platform-runtime-poli
 import { createCloudSessionAccess } from './cloud-session-access';
 import { currentPairingDeviceName } from './e2ee-pairing-device';
 import { mintAutomationControlProof } from '@/lib/automation-control-api';
+import {
+  getCanonicalCloudTransport,
+  isCanonicalCloudUnsupportedError,
+  type CanonicalAuthRetryParams,
+  type CanonicalAuthRetryResult,
+  type CanonicalCloudTransport,
+  type CanonicalLedgerAuditParams,
+  type CanonicalLedgerAuditResult,
+  type CanonicalLedgerCompareParams,
+  type CanonicalLedgerCompareResult,
+  type CanonicalWorkspaceReconnectParams,
+  type CanonicalWorkspaceReconnectResult,
+  type CanonicalWorkspaceSelectParams,
+  type CanonicalWorkspaceSelectResult,
+} from './canonical-cloud-registry';
+
+/**
+ * Runs a canonical Spec §3.2 cloud/E2EE operation when a canonical transport
+ * is registered. Falls back to `fallback` ONLY when the transport explicitly
+ * reports `unsupported` (`'unsupported'`, JSON-RPC `-32601`, or `-32005` without
+ * a conflicting wire code). Every other error propagates fail-closed.
+ */
+export async function tryCanonicalCloudOperation<TCanonical, TFallback = TCanonical>(
+  canonical: (transport: CanonicalCloudTransport) => Promise<TCanonical>,
+  fallback: () => Promise<TFallback>
+): Promise<TCanonical | TFallback> {
+  const transport = getCanonicalCloudTransport();
+  if (!transport) {
+    return await fallback();
+  }
+  try {
+    return await canonical(transport);
+  } catch (error) {
+    if (isCanonicalCloudUnsupportedError(error)) {
+      return await fallback();
+    }
+    throw error;
+  }
+}
+
+export async function rejectMemberJoinViaCanonical(
+  input: {
+    readonly workspaceId: string;
+    readonly requestId: string;
+    readonly deviceId?: string;
+    readonly observedKeyPackageVersion?: string;
+  },
+  fallback: () => Promise<{ state: 'rejected' }>
+): Promise<{ state: 'rejected' }> {
+  const deviceId = typeof input.deviceId === 'string' ? input.deviceId.trim() : '';
+  const observedKeyPackageVersion =
+    typeof input.observedKeyPackageVersion === 'string'
+      ? input.observedKeyPackageVersion.trim()
+      : '';
+  if (!deviceId || !observedKeyPackageVersion) {
+    return await fallback();
+  }
+  return await tryCanonicalCloudOperation(async (transport) => {
+    const result = await transport.admissionDecide({
+      workspaceId: input.workspaceId,
+      requestId: input.requestId,
+      deviceId,
+      observedKeyPackageVersion,
+      decision: 'reject',
+    });
+    if (
+      result.workspaceId !== input.workspaceId ||
+      result.requestId !== input.requestId ||
+      result.decision !== 'reject' ||
+      result.admitted !== false
+    ) {
+      throw new Error('e2ee_admission_reject_unconfirmed');
+    }
+    return { state: 'rejected' as const };
+  }, fallback);
+}
+
+export async function selectWorkspaceViaCanonical<TFallback = CanonicalWorkspaceSelectResult>(
+  params: CanonicalWorkspaceSelectParams,
+  fallback: () => Promise<TFallback>
+): Promise<CanonicalWorkspaceSelectResult | TFallback> {
+  return await tryCanonicalCloudOperation(
+    (transport) => transport.workspaceSelect(params),
+    fallback
+  );
+}
+
+export async function reconnectWorkspaceViaCanonical<TFallback = CanonicalWorkspaceReconnectResult>(
+  params: CanonicalWorkspaceReconnectParams,
+  fallback: () => Promise<TFallback>
+): Promise<CanonicalWorkspaceReconnectResult | TFallback> {
+  return await tryCanonicalCloudOperation(
+    (transport) => transport.workspaceReconnect(params),
+    fallback
+  );
+}
+
+export async function retryAuthViaCanonical<TFallback = CanonicalAuthRetryResult>(
+  params: CanonicalAuthRetryParams | undefined,
+  fallback: () => Promise<TFallback>
+): Promise<CanonicalAuthRetryResult | TFallback> {
+  return await tryCanonicalCloudOperation((transport) => transport.authRetry(params), fallback);
+}
+
+export async function auditLedgerViaCanonical<TFallback = CanonicalLedgerAuditResult>(
+  params: CanonicalLedgerAuditParams,
+  fallback: () => Promise<TFallback>
+): Promise<CanonicalLedgerAuditResult | TFallback> {
+  return await tryCanonicalCloudOperation((transport) => transport.ledgerAudit(params), fallback);
+}
+
+export async function compareLedgerViaCanonical<TFallback = CanonicalLedgerCompareResult>(
+  params: CanonicalLedgerCompareParams,
+  fallback: () => Promise<TFallback>
+): Promise<CanonicalLedgerCompareResult | TFallback> {
+  return await tryCanonicalCloudOperation((transport) => transport.ledgerCompare(params), fallback);
+}
 
 const CLOUD_HTTP_PORT = {
   authBaseUrl: import.meta.env.VITE_CONVEX_SITE_URL || null,
@@ -352,7 +469,9 @@ export function CloudPlatformProvider({
               retryMemberKeyDelivery: (workspaceId, requestId) =>
                 native.retryMemberKeyDelivery(workspaceId, requestId),
               rejectMemberJoin: (workspaceId, requestId) =>
-                native.rejectMemberJoin(workspaceId, requestId),
+                rejectMemberJoinViaCanonical({ workspaceId, requestId }, () =>
+                  native.rejectMemberJoin(workspaceId, requestId)
+                ),
               revokeMemberInvitation: (workspaceId, token) =>
                 native.revokeMemberInvitation(workspaceId, token),
               claimMemberJoin: (workspaceId, requestId, recoveryAnchor) =>
@@ -756,6 +875,7 @@ export function CloudPlatformProvider({
       workspaces: {
         state: workspacesStore,
         retry: async () => {
+          await retryAuthViaCanonical(undefined, async () => undefined);
           await Promise.all([
             readOrganization().refetchOrganizations(),
             readOrganization().refetchActiveOrganization(),

@@ -45,6 +45,7 @@ import { installAppIconBridge } from './app-icon'
 import { LocalE2eeRepairWizardHost } from './local-e2ee-repair-wizard'
 import { AppServerRecoveryBannerHost } from './app-server-recovery-banner'
 import { setCanonicalWorkspaceTransportProvider } from '@lody/components/providers/canonical-app-server-registry'
+import { setCanonicalCloudTransport } from '@lody/components/providers/canonical-cloud-registry'
 import { initRendererAppServerBridge } from './app-server-doc-bridge'
 import { loadCanonicalWasmModule } from './app-server-wasm-loader'
 import { markTodayWindowBoot } from '@lody/components/lib/today/today-window-boot-timeline'
@@ -297,11 +298,13 @@ try {
     })
   ])
   if (appServerSession) {
+    setCanonicalCloudTransport(appServerSession.canonicalCloudTransport)
     if (appServerSession.canonicalProvider) {
       setCanonicalWorkspaceTransportProvider(appServerSession.canonicalProvider)
     }
     setElectronIpcBridgeOverride(appServerSession.router)
     const disposeSession = (): void => {
+      setCanonicalCloudTransport(null)
       setCanonicalWorkspaceTransportProvider(null)
       setElectronIpcBridgeOverride(null)
       appServerSession.dispose()

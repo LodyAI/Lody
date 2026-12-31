@@ -10,7 +10,8 @@ import {
   METHOD_TURN_STOP,
   METHOD_VIEW_READ,
   METHOD_WORKSPACE_ATTACH,
-  METHOD_WORKSPACE_DETACH
+  METHOD_WORKSPACE_DETACH,
+  METHOD_WORKSPACE_SELECT
 } from '@lody/shared/app-server-wire'
 import { AppServerBridgeClient } from './app-server-bridge-client.ts'
 import {
@@ -1869,4 +1870,90 @@ void test('initRendererAppServerBridge fails closed when requireCanonicalWasm is
       ),
     /canonical_wasm_bundle_missing/
   )
+})
+
+void test('initRendererAppServerBridge exposes canonicalCloudTransport, routes workspace/select, and fails closed on dispose', async () => {
+  const { port1, port2 } = createMockRendererPortPair()
+  const selectCalls = []
+  let deferSelect = false
+  const deferredSelect = createDeferred()
+
+  port2.on('message', ({ data }) => {
+    if (!data || data.type !== 'rpc-request') return
+    if (data.method === METHOD_WORKSPACE_SELECT) {
+      selectCalls.push(data.params)
+      if (deferSelect) {
+        void deferredSelect.promise.then(() => {
+          port2.postMessage({
+            type: 'rpc-response',
+            id: data.id,
+            result: {
+              workspaceId: data.params.workspaceId,
+              selected: true,
+              accessState: 'authorized',
+              encrypted: true
+            }
+          })
+        })
+        return
+      }
+      port2.postMessage({
+        type: 'rpc-response',
+        id: data.id,
+        result: {
+          workspaceId: data.params.workspaceId,
+          selected: true,
+          accessState: 'authorized',
+          encrypted: true
+        }
+      })
+    }
+  })
+
+  const session = await initRendererAppServerBridge({
+    async invoke(channel) {
+      return channel === 'app.getAppServerCutoverSwitch' ? { enabled: true } : null
+    },
+    on: () => () => {},
+    send: () => {},
+    acquireBridgePort() {}
+  })
+  assert.ok(session)
+  assert.equal(session.canonicalProvider, null)
+  assert.ok(session.canonicalCloudTransport)
+
+  session.client.attachPort(port1)
+  announceReady(port2)
+
+  const selected = await session.canonicalCloudTransport.workspaceSelect({
+    workspaceId: 'ws-cloud-1'
+  })
+  assert.deepEqual(selected, {
+    workspaceId: 'ws-cloud-1',
+    selected: true,
+    accessState: 'authorized',
+    encrypted: true
+  })
+  assert.deepEqual(selectCalls, [{ workspaceId: 'ws-cloud-1' }])
+
+  // In-flight request fails closed if session.dispose() is called before reply resolves.
+  deferSelect = true
+  const inFlight = session.canonicalCloudTransport.workspaceSelect({
+    workspaceId: 'ws-cloud-inflight'
+  })
+  await flushMicrotasks(4)
+  session.dispose()
+  deferredSelect.resolve()
+  await assert.rejects(
+    () => inFlight,
+    (err) => err && err.code === 'closed'
+  )
+
+  // Subsequent calls after dispose fail closed without touching the bridge.
+  const callsBeforePostDispose = selectCalls.length
+  await assert.rejects(
+    () => session.canonicalCloudTransport.workspaceSelect({ workspaceId: 'ws-cloud-after' }),
+    (err) => err && err.code === 'closed'
+  )
+  assert.equal(selectCalls.length, callsBeforePostDispose)
 })

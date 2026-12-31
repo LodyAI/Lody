@@ -8,8 +8,10 @@ import type {
   CanonicalWorkspaceInputTransport,
   CanonicalWorkspaceTransportProvider
 } from '@lody/components/providers/canonical-app-server-registry'
+import type { CanonicalCloudTransport } from '@lody/components/providers/canonical-cloud-registry'
 import type { CanonicalHistoryTransport } from '@lody/components/providers/canonical-next-history-reader'
 import { AppServerBridgeClient, type BridgeNotificationEvent } from './app-server-bridge-client'
+import { createCanonicalCloudTransport } from './app-server-canonical-cloud'
 import {
   CanonicalClientError,
   createCanonicalWorkspaceClient,
@@ -1457,6 +1459,7 @@ export interface RendererAppServerSession {
   readonly client: AppServerBridgeClient
   readonly router: RendererIpcFallback
   readonly canonicalProvider: CanonicalWorkspaceTransportProvider | null
+  readonly canonicalCloudTransport: CanonicalCloudTransport
   dispose(): void
 }
 
@@ -1553,11 +1556,19 @@ export async function initRendererAppServerBridge(
     canonicalRegistry
   })
 
+  let disposed = false
+  const canonicalCloudTransport = createCanonicalCloudTransport({
+    bridge: client,
+    isDisposed: () => disposed
+  })
+
   const session: RendererAppServerSession = {
     client,
     router,
     canonicalProvider: canonicalRegistry?.provider ?? null,
+    canonicalCloudTransport,
     dispose: () => {
+      disposed = true
       canonicalRegistry?.dispose()
       stopReissue()
       if (activeRendererBridge === session) {
