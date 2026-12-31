@@ -83,6 +83,7 @@ import {
   isNativeWindowThemeSource,
   resolveNativeWindowTheme
 } from '../../window-theme'
+import { setNavigationRailVisible } from '../../window-buttons'
 import { writeStartupThemeSource } from '../../theme-settings'
 import {
   collectDesktopNativeDiagnostics,
@@ -458,6 +459,12 @@ export class AppIpc extends ProductWindowIpcService {
     const snapshot = getDevbarMetrics()
     if (!snapshot) return null
     return { ...snapshot, warmPool: getWindowWarmupMetrics(app.getAppMetrics()) }
+  }
+
+  @IpcMethod()
+  async setNavigationRailVisible(visible: boolean): Promise<void> {
+    if (process.platform !== 'darwin' || typeof visible !== 'boolean') return
+    setNavigationRailVisible(this.getSenderWindow(), visible)
   }
 
   @IpcMethod()

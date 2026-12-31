@@ -1,31 +1,34 @@
-import { Suspense, memo, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { Suspense, memo, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useAtomValue, useSetAtom } from 'jotai';
 import { useReducedMotion } from 'framer-motion';
 import { useLocation } from '@tanstack/react-router';
 import * as stylex from '@stylexjs/stylex';
 import { LoroAppSidebar } from './loro-app-sidebar';
-import { DEFAULT_DESKTOP_SIDEBAR_WIDTH, MAX_DESKTOP_SIDEBAR_WIDTH } from './loro-sidebar';
+import { getDefaultSidebarWidth, MAX_DESKTOP_SIDEBAR_WIDTH } from './loro-sidebar';
 import { ErrorBoundary } from './error-boundary';
 import { useKeyboardNavigation } from '../hooks/use-keyboard-navigation';
 import { useIsCompactDesktop } from '../hooks/use-mobile';
 import {
   compactDesktopLayoutAtom,
+  navigationSidebarHiddenAtom,
   navigationSidebarVisibleAtom,
+  railFullPageActiveAtom,
   sidebarCollapsedAtom,
   sidebarLastWidthAtom,
   WORKSPACE_FOCUS_SCOPES,
 } from '../atoms';
-import { getWebWorkspaceLayoutRootClassName, isSettingsRoute } from './workspace-layout-utils';
+import {
+  getWebWorkspaceLayoutRootClassName,
+  isRailFullPageRoute,
+  isSettingsRoute,
+} from './workspace-layout-utils';
 import { FocusScope } from '@/ui/focus-scope';
 import { WindowDragStrip } from '@/ui/window-drag-region';
 import { cn } from '@lody/views/lib/cn';
-import {
-  getNavigationSidebarDefaultWidth,
-  getNavigationSidebarMinWidth,
-} from '@/lib/boot-shell-script';
+import { getNavigationSidebarMinWidth } from '@/lib/boot-shell-script';
 import { CompactNavigationDialog } from './compact-navigation-dialog';
 import { GlobalInboxIsland, WorkspaceInboxProvider } from '../inbox';
-import { WorkspaceCard } from './workspace-frame';
+import { WorkspaceCard, WorkspaceColumns } from './workspace-frame';
 import {
   TODAY_COLUMN_MAX_WIDTH,
   TODAY_COLUMN_MIN_WIDTH,
@@ -36,8 +39,10 @@ import { getTodayPinnedColumnComponent } from './today/today-pinned-column-code'
 import { botModeFeatureEnabledAtom } from '@/atoms/settings';
 import { navigationRailShownAtom } from '@/atoms/layout-state';
 import { useMacWindowControls } from '@/hooks/use-mac-window-controls';
-import { getNavigationRailWidth } from './navigation-rail';
+import { getIpcServices } from '@/lib/electron-ipc-client';
+import { NAVIGATION_RAIL_WIDTH, navigationRailChromeStyles } from './navigation-rail';
 import { useVerticalDivision } from './mobile/use-vertical-division';
+
 import { beginSidebarLayoutTransition } from '@/lib/sidebar-layout-transition';
 
 const SIDEBAR_TRANSITION_MS = 220;
@@ -83,8 +88,27 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
   const compact = useIsCompactDesktop();
   const todayPinned = useAtomValue(todayPinnedAtom);
   const todayColumnWidth = useAtomValue(todayColumnWidthAtom);
+  const botModeEnabled = useAtomValue(botModeFeatureEnabledAtom);
+  const [railContainer, setRailContainer] = useState<HTMLDivElement | null>(null);
+  const railShown = useAtomValue(navigationRailShownAtom);
+  const railShellActive = !compact && railShown;
+  const fullPageRailRoute = railShellActive && isRailFullPageRoute(pathname);
+  const setRailFullPageActive = useSetAtom(railFullPageActiveAtom);
+
+  useLayoutEffect(() => {
+    setRailFullPageActive(fullPageRailRoute);
+    return () => setRailFullPageActive(false);
+  }, [fullPageRailRoute, setRailFullPageActive]);
+
+  // A pinned Today column owns Today links and the history controls while
+  // the list is hidden. Keep it present until the user unpins it.
   const todayColumnShown = !compact && todayPinned;
-  const TodayPinnedColumn = todayColumnShown ? getTodayPinnedColumnComponent() : null;
+  // Keep the lazy type for this pin even after the module resolves. Switching to
+  // the eager type on the next list toggle would remount the outline.
+  const TodayPinnedColumn = useMemo(
+    () => (todayColumnShown ? getTodayPinnedColumnComponent() : null),
+    [todayColumnShown]
+  );
   const clampedTodayColumnWidth = Math.min(
     Math.max(Math.round(todayColumnWidth), TODAY_COLUMN_MIN_WIDTH),
     TODAY_COLUMN_MAX_WIDTH
@@ -93,18 +117,35 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
   // Effective on-screen visibility: compact may auto-suppress the sidebar even
   // while the persisted preference says open — see atoms/layout-state.ts.
   const sidebarVisible = useAtomValue(navigationSidebarVisibleAtom);
+  const sidebarUserHidden = useAtomValue(navigationSidebarHiddenAtom);
+  const effectiveSidebarVisible = railShellActive
+    ? !sidebarUserHidden && !fullPageRailRoute
+    : sidebarVisible;
   // The viewport hook knows the window is compact one commit before the layout bridge
   // syncs that into atom state, and only the synced state applies the compact
   // auto-hide. Until then the navigation would mount open and close again before its
   // opening frame, an exit Base UI never finishes. Open it only once they agree.
   const compactSynced = useAtomValue(compactDesktopLayoutAtom);
   const compactNavigationOpen = compact && compactSynced && sidebarVisible;
-  const botModeEnabled = useAtomValue(botModeFeatureEnabledAtom);
-  const [railContainer, setRailContainer] = useState<HTMLDivElement | null>(null);
-  const railShown = useAtomValue(navigationRailShownAtom);
   const macWindowControls = useMacWindowControls();
-  // The list's own first row holds the window buttons; only without it must the rail.
-  const railWidth = railShown ? getNavigationRailWidth(macWindowControls && !sidebarVisible) : 0;
+  const settingsRoute = isSettingsRoute(pathname);
+  // The native buttons belong to the rail even when its secondary list is hidden.
+  const buttonsOnRail =
+    macWindowControls &&
+    !settingsRoute &&
+    (railShellActive || (botModeEnabled && compactNavigationOpen));
+  useLayoutEffect(() => {
+    if (!buttonsOnRail) return;
+    const app = getIpcServices()?.app;
+    if (!app) return;
+    const positionButtons = (visible: boolean) => {
+      void app.setNavigationRailVisible(visible).catch((error: unknown) => {
+        console.warn('Failed to position window buttons', error);
+      });
+    };
+    positionButtons(true);
+    return () => positionButtons(false);
+  }, [buttonsOnRail]);
   const setSidebarCollapsed = useSetAtom(sidebarCollapsedAtom);
   const sidebarLastWidth = useAtomValue(sidebarLastWidthAtom);
   const shouldReduceMotion = useReducedMotion();
@@ -114,43 +155,42 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
   const contentRef = useRef<HTMLDivElement>(null);
   const returnFocusRef = useRef<HTMLElement | null>(null);
   const [layoutRoot, setLayoutRoot] = useState<HTMLDivElement | null>(null);
-  const wasSidebarVisibleRef = useRef(sidebarVisible);
+  const wasSidebarVisibleRef = useRef(effectiveSidebarVisible);
 
-  const settingsRoute = isSettingsRoute(pathname);
-  // Keep the sidebar mounted while sliding via GPU-composited transforms.
   // LoroSidebar clamps its persisted default. The hidden wrapper must release
   // that same actual width, or an old out-of-range preference leaves a gap.
   const sidebarSlideWidth = Math.min(
     Math.max(
-      sidebarLastWidth > 0
-        ? sidebarLastWidth
-        : getNavigationSidebarDefaultWidth(DEFAULT_DESKTOP_SIDEBAR_WIDTH),
+      sidebarLastWidth > 0 ? sidebarLastWidth : getDefaultSidebarWidth(botModeEnabled),
       getNavigationSidebarMinWidth()
     ),
     MAX_DESKTOP_SIDEBAR_WIDTH
   );
-  const rootProps = stylex.props(styles.root);
+  const rootProps = stylex.props(
+    styles.root,
+    railShellActive && navigationRailChromeStyles.surface
+  );
   // Only use a division when each side can hold its own usable surface.
+  const visibleRailWidth = railShellActive ? NAVIGATION_RAIL_WIDTH : 0;
   const fold =
     !compact &&
+    !fullPageRailRoute &&
     division &&
-    division.left - railWidth >= 240 &&
+    division.left - visibleRailWidth >= 240 &&
     division.viewportWidth - division.left - division.width >= 240
       ? division
       : null;
-  const visibleSidebarWidth = fold ? fold.left - railWidth : sidebarSlideWidth;
-  const railWidthDelta =
-    railShown && macWindowControls
-      ? getNavigationRailWidth(true) - getNavigationRailWidth(false)
-      : 0;
-  const mainSlideDistance = Math.max(0, visibleSidebarWidth - railWidthDelta);
+  const visibleSidebarWidth = fold ? fold.left - visibleRailWidth : sidebarSlideWidth;
 
+  const wasFullPageRef = useRef(fullPageRailRoute);
   useLayoutEffect(() => {
+    const wasFullPage = wasFullPageRef.current;
+    wasFullPageRef.current = fullPageRailRoute;
     const wasVisible = wasSidebarVisibleRef.current;
-    wasSidebarVisibleRef.current = sidebarVisible;
-    if (wasVisible === sidebarVisible) return undefined;
+    wasSidebarVisibleRef.current = effectiveSidebarVisible;
+    if (wasVisible === effectiveSidebarVisible) return undefined;
 
-    if (wasVisible && !sidebarVisible && !compact && !settingsRoute) {
+    if (wasVisible && !effectiveSidebarVisible && !compact && !settingsRoute) {
       const active = document.activeElement;
       // Setting inert can move focus to <body> before layout effects run. A
       // sidebar popover can also have focus in a portal outside this subtree.
@@ -165,13 +205,13 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
       }
     }
 
-    if (compact || shouldReduceMotion || settingsRoute) return undefined;
+    if (compact || shouldReduceMotion || settingsRoute || fullPageRailRoute || wasFullPage) return undefined;
     const sidebarEl = sidebarRef.current;
     const mainPaneEl = mainPaneRef.current;
     const finishTransition = beginSidebarLayoutTransition(SIDEBAR_TRANSITION_FALLBACK_MS);
     if (!sidebarEl) return finishTransition;
 
-    const restMarginRight = `${sidebarVisible ? (fold?.width ?? 0) : -visibleSidebarWidth}px`;
+    const restMarginRight = `${effectiveSidebarVisible ? (fold?.width ?? 0) : -visibleSidebarWidth}px`;
     const activeMainAnim = mainPaneAnimRef.current;
     const currentOffset = activeMainAnim && mainPaneEl ? readElementTranslateX(mainPaneEl) : null;
     if (activeMainAnim) {
@@ -187,24 +227,24 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
       fold === null &&
       mainPaneEl &&
       typeof mainPaneEl.animate === 'function' &&
-      mainSlideDistance > 0
+      visibleSidebarWidth > 0
     ) {
-      if (sidebarVisible) {
+      if (effectiveSidebarVisible) {
         // Opening: hold the negative margin during the slide so the right edge
         // stays full-width, then settle the resting margin once on completion.
-        sidebarEl.style.marginRight = `${-mainSlideDistance}px`;
+        sidebarEl.style.marginRight = `${-visibleSidebarWidth}px`;
         const fromX = currentOffset ?? 0;
         anim = mainPaneEl.animate(
           [
             { transform: `translateX(${fromX}px)` },
-            { transform: `translateX(${mainSlideDistance}px)` },
+            { transform: `translateX(${visibleSidebarWidth}px)` },
           ],
           { duration: SIDEBAR_TRANSITION_MS, easing: SIDEBAR_TRANSITION_EASING }
         );
       } else {
         // Closing: the negative margin is already committed (one layout); slide
         // the full-width content pane smoothly left alongside the sidebar.
-        const fromX = currentOffset ?? mainSlideDistance;
+        const fromX = currentOffset ?? visibleSidebarWidth;
         anim = mainPaneEl.animate(
           [{ transform: `translateX(${fromX}px)` }, { transform: 'translateX(0px)' }],
           { duration: SIDEBAR_TRANSITION_MS, easing: SIDEBAR_TRANSITION_EASING }
@@ -220,7 +260,7 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
       if (anim && mainPaneAnimRef.current === anim) {
         mainPaneAnimRef.current = null;
       }
-      if (sidebarVisible && fold === null) {
+      if (effectiveSidebarVisible && fold === null) {
         sidebarEl.style.marginRight = restMarginRight;
       }
       anim?.cancel();
@@ -251,7 +291,7 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
         anim.cancel();
         if (mainPaneAnimRef.current === anim) mainPaneAnimRef.current = null;
       }
-      if (sidebarVisible && fold === null) {
+      if (effectiveSidebarVisible && fold === null) {
         sidebarEl.style.marginRight = restMarginRight;
       }
       finishTransition();
@@ -259,13 +299,23 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
   }, [
     compact,
     fold,
-    mainSlideDistance,
+    fullPageRailRoute,
     settingsRoute,
     shouldReduceMotion,
-    sidebarVisible,
+    effectiveSidebarVisible,
     visibleSidebarWidth,
   ]);
   useKeyboardNavigation();
+
+  const pinnedToday =
+    todayColumnShown && TodayPinnedColumn ? (
+      // Outside the pathname-keyed boundary: navigating the main area keeps Today mounted.
+      <ErrorBoundary key="today" name="TodayColumn" variant="section">
+        <Suspense fallback={<div style={{ width: clampedTodayColumnWidth, flexShrink: 0 }} />}>
+          <TodayPinnedColumn />
+        </Suspense>
+      </ErrorBoundary>
+    ) : null;
 
   return (
     <WorkspaceInboxProvider>
@@ -284,7 +334,7 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
           ref={setLayoutRoot}
           {...rootProps}
           className={cn(
-            getWebWorkspaceLayoutRootClassName({ surface: 'sidebar' }),
+            getWebWorkspaceLayoutRootClassName({ surface: railShellActive ? 'rail' : 'sidebar' }),
             rootProps.className
           )}
         >
@@ -298,7 +348,11 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
               <ErrorBoundary name="AppSidebar" variant="section" resetKeys={[pathname]}>
                 {botModeEnabled ? (
                   <div {...stylex.props(styles.compactNavigation)}>
-                    <div ref={setRailContainer} {...stylex.props(styles.rail)} />
+                    <div
+                      ref={setRailContainer}
+                      style={{ width: NAVIGATION_RAIL_WIDTH }}
+                      {...stylex.props(styles.rail)}
+                    />
                     <LoroAppSidebar
                       overlay
                       railContainer={railContainer}
@@ -310,29 +364,43 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
                 )}
               </ErrorBoundary>
             </CompactNavigationDialog>
-          ) : (
-            <>
-              {botModeEnabled ? (
-                <div
-                  ref={setRailContainer}
-                  hidden={!railShown}
-                  {...stylex.props(styles.rail, !railShown && styles.railHidden)}
-                  style={{ width: railWidth }}
-                />
-              ) : null}
+          ) : botModeEnabled ? (
+            <div
+              ref={setRailContainer}
+              style={{ width: NAVIGATION_RAIL_WIDTH }}
+              hidden={!railShown}
+              {...stylex.props(styles.rail, !railShown && styles.railHidden)}
+            />
+          ) : null}
+          <WorkspaceColumns
+            shared={railShellActive}
+            todayFirst={railShellActive && todayColumnShown}
+            mode={fullPageRailRoute ? 'page' : effectiveSidebarVisible ? 'list' : 'collapsed'}
+          >
+            {railShellActive && pinnedToday}
+            {!compact ? (
               <div
                 ref={sidebarRef}
-                {...stylex.props(styles.sidebarColumn)}
-                style={{
-                  width: fold ? visibleSidebarWidth : undefined,
-                  transform: `translateX(${sidebarVisible ? 0 : -visibleSidebarWidth}px)`,
-                  marginRight: sidebarVisible ? (fold?.width ?? 0) : -visibleSidebarWidth,
-                  transitionProperty: 'transform',
-                  transitionDuration: shouldReduceMotion ? '0ms' : `${SIDEBAR_TRANSITION_MS}ms`,
-                  transitionTimingFunction: SIDEBAR_TRANSITION_EASING,
-                }}
-                aria-hidden={!sidebarVisible}
-                inert={!sidebarVisible}
+                {...stylex.props(
+                  styles.sidebarColumn,
+                  fullPageRailRoute && styles.sidebarColumnHidden
+                )}
+                style={
+                  fullPageRailRoute
+                    ? undefined
+                    : {
+                        width: fold ? visibleSidebarWidth : undefined,
+                        transform: `translateX(${effectiveSidebarVisible ? 0 : -visibleSidebarWidth}px)`,
+                        marginRight: effectiveSidebarVisible
+                          ? (fold?.width ?? 0)
+                          : -visibleSidebarWidth,
+                        transitionProperty: 'transform',
+                        transitionDuration: shouldReduceMotion ? '0ms' : `${SIDEBAR_TRANSITION_MS}ms`,
+                        transitionTimingFunction: SIDEBAR_TRANSITION_EASING,
+                      }
+                }
+                aria-hidden={!effectiveSidebarVisible}
+                inert={!effectiveSidebarVisible}
               >
                 <DesktopSidebarContent
                   pathname={pathname}
@@ -340,19 +408,9 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
                   railContainer={railContainer}
                 />
               </div>
-            </>
-          )}
-          <div ref={mainPaneRef} {...stylex.props(styles.mainPane)}>
-            {todayColumnShown && TodayPinnedColumn ? (
-              // Outside the pathname-keyed boundary: navigating the main area keeps Today mounted.
-              <ErrorBoundary name="TodayColumn" variant="section">
-                <Suspense
-                  fallback={<div style={{ width: clampedTodayColumnWidth, flexShrink: 0 }} />}
-                >
-                  <TodayPinnedColumn />
-                </Suspense>
-              </ErrorBoundary>
             ) : null}
+            <div ref={mainPaneRef} {...stylex.props(styles.mainPane)}>
+            {!railShellActive && pinnedToday}
             <FocusScope
               ref={contentRef}
               id={WORKSPACE_FOCUS_SCOPES.content}
@@ -362,7 +420,7 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
                 returnFocusRef.current = event.target;
               }}
               style={
-                fold && !sidebarVisible
+                fold && !effectiveSidebarVisible
                   ? { marginLeft: visibleSidebarWidth + fold.width }
                   : undefined
               }
@@ -371,14 +429,13 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
               <WindowDragStrip />
               <GlobalInboxIsland />
               <ErrorBoundary name="AppContent" variant="section" resetKeys={[pathname]}>
-                {/* Beside a pinned Today card the main card anchors to it, as it does to the
-                    sidebar: the Today card's own rim keeps 4px of ground between them. */}
-                <WorkspaceCard anchored={(sidebarVisible || todayColumnShown) && !compact}>
+                <WorkspaceCard anchored={(effectiveSidebarVisible || todayColumnShown) && !compact}>
                   {children}
                 </WorkspaceCard>
               </ErrorBoundary>
             </FocusScope>
-          </div>
+            </div>
+          </WorkspaceColumns>
         </div>
       )}
     </WorkspaceInboxProvider>
@@ -419,7 +476,7 @@ const styles = stylex.create({
     flexBasis: '0%',
     overflow: 'hidden',
   },
-  /** Encloses the pinned Today column and content pane so both translate together on GPU. */
+  /** Encloses any trailing Today column and content pane so both translate together on GPU. */
   mainPane: {
     display: 'flex',
     minWidth: 'calc(var(--spacing) * 0)',
@@ -448,5 +505,8 @@ const styles = stylex.create({
     height: '100%',
     flexShrink: 0,
     contain: 'layout style',
+  },
+  sidebarColumnHidden: {
+    display: 'none',
   },
 });

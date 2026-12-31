@@ -7,7 +7,8 @@ import { useOpenSettings } from '@/hooks/use-open-settings';
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useAtomValue } from 'jotai';
+import { useAtom, useAtomValue } from 'jotai';
+import { settingsActionIntentAtom } from '@/atoms/settings';
 import { getMachineMetaMapAtom } from '@/atoms/machines';
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { Button } from '@lody/ui/button';
@@ -147,6 +148,8 @@ function CloudAccountSettings({
   workspaceSecuritySlot: ReactNode;
 }) {
   const { t, i18n } = useTranslation();
+  const [intent, setIntent] = useAtom(settingsActionIntentAtom);
+  const inviteRequested = surface === 'members' && intent?.action.kind === 'invite-member';
   const billingLocale = i18n ? toIntlLocaleOrEn(i18n.resolvedLanguage ?? i18n.language) : undefined;
   const authClient = useAuthClient();
   const transferOwnership = useLegacyWorkspaceMutation(
@@ -167,6 +170,9 @@ function CloudAccountSettings({
     updateOrganization,
     refetchActiveOrganization,
   } = useOrganization();
+  useEffect(() => {
+    if (inviteRequested && !orgLoading) setIntent(null);
+  }, [inviteRequested, orgLoading, setIntent]);
   const { data: session, rawData: rawSession, refetch: refetchSession } = useStableSession();
   const currentUser = session?.user ?? null;
   const currentUserId = currentUser?.id ?? null;
@@ -872,6 +878,7 @@ function CloudAccountSettings({
       organization={activeOrganization}
       role={role as 'owner' | 'admin' | 'member'}
       hasAdminPermission={hasAdminPermission && !encrypted}
+      initialInviteOpen={inviteRequested && hasAdminPermission && !encrypted}
       members={sortedMembers}
       pendingInvitations={pendingInvitations}
       accountMachinesSlot={surface === 'account' ? <AccountMachinesOverview /> : undefined}
