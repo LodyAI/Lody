@@ -11121,5 +11121,9 @@
   "inbox.bot.effortDeep": "Deep",
   "inbox.bot.snoozeLabel": "Snooze",
   "inbox.bot.snoozeOneHour": "1h",
-  "inbox.bot.openPr": "Open PR"
+  "inbox.bot.openPr": "Open PR",
+  "bot.actions.error.prHeadChanged": "The pull request has new commits since this card was created. Review the latest head before merging.",
+  "inbox.bot.secretDomain": "Credentials are managed in the native connector dialog.",
+  "inbox.bot.prGateHead": "Head commit: {{sha}}",
+  "inbox.bot.prGateDomain": "Review this pull request before merging."
 }

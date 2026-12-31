@@ -11124,5 +11124,9 @@
   "inbox.bot.effortDeep": "Profundo",
   "inbox.bot.snoozeLabel": "Posponer",
   "inbox.bot.snoozeOneHour": "1 h",
-  "inbox.bot.openPr": "Abrir PR"
+  "inbox.bot.openPr": "Abrir PR",
+  "bot.actions.error.prHeadChanged": "La solicitud de extracción tiene nuevos commits desde que se creó esta tarjeta. Revisa el último commit antes de fusionar.",
+  "inbox.bot.secretDomain": "Las credenciales se gestionan en el diálogo nativo del conector.",
+  "inbox.bot.prGateHead": "Commit principal: {{sha}}",
+  "inbox.bot.prGateDomain": "Revisa esta solicitud de extracción antes de fusionar."
 }

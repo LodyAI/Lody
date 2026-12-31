@@ -11121,5 +11121,9 @@
   "inbox.bot.effortDeep": "較耗時",
   "inbox.bot.snoozeLabel": "延後",
   "inbox.bot.snoozeOneHour": "1 小時",
-  "inbox.bot.openPr": "開啟 PR"
+  "inbox.bot.openPr": "開啟 PR",
+  "bot.actions.error.prHeadChanged": "此卡片建立後拉取請求已有新提交。請在合併前檢視最新提交。",
+  "inbox.bot.secretDomain": "憑據在原生連接器對話框中管理。",
+  "inbox.bot.prGateHead": "最新提交：{{sha}}",
+  "inbox.bot.prGateDomain": "請在合併前審閱此拉取請求。"
 }

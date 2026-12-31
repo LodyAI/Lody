@@ -11292,5 +11292,9 @@
   "inbox.bot.effortDeep": "Требует времени",
   "inbox.bot.snoozeLabel": "Отложить",
   "inbox.bot.snoozeOneHour": "1 ч",
-  "inbox.bot.openPr": "Открыть PR"
+  "inbox.bot.openPr": "Открыть PR",
+  "bot.actions.error.prHeadChanged": "После создания этой карточки в pull request появились новые коммиты. Проверьте последний коммит перед слиянием.",
+  "inbox.bot.secretDomain": "Учётные данные управляются в системном диалоге коннектора.",
+  "inbox.bot.prGateHead": "Последний коммит: {{sha}}",
+  "inbox.bot.prGateDomain": "Проверьте этот pull request перед слиянием."
 }

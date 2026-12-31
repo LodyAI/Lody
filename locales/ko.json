@@ -11122,5 +11122,9 @@
   "inbox.bot.effortDeep": "긴 작업",
   "inbox.bot.snoozeLabel": "다시 알림",
   "inbox.bot.snoozeOneHour": "1시간",
-  "inbox.bot.openPr": "PR 열기"
+  "inbox.bot.openPr": "PR 열기",
+  "bot.actions.error.prHeadChanged": "이 카드 생성 이후 풀 리퀘스트에 새 커밋이 추가되었습니다. 병합 전에 최신 커밋을 확인하세요.",
+  "inbox.bot.secretDomain": "자격 증명은 기본 커넥터 대화상자에서 관리됩니다.",
+  "inbox.bot.prGateHead": "최신 커밋: {{sha}}",
+  "inbox.bot.prGateDomain": "병합하기 전에 이 풀 리퀘스트를 검토하세요."
 }
