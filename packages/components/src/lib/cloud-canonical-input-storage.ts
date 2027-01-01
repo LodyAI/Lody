@@ -25,6 +25,7 @@ const EXPLICIT_REFUSAL_CODES = new Set<string>([
   'invalidRequest',
   'unsupported',
   'notFound',
+  'rejected',
 ]);
 
 const readCanonicalErrorCode = (error: unknown): string | undefined => {

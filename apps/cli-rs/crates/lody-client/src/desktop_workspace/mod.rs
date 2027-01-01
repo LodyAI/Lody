@@ -28,7 +28,9 @@ mod search;
 mod test_support;
 pub(crate) mod visibility;
 
-pub use cloud_attachment_blocks::{cloud_file_block, cloud_image_block, upload_file_name};
+pub use cloud_attachment_blocks::{
+    cloud_file_block, cloud_image_block, cloud_turn_input, upload_file_name,
+};
 pub use cloud_canonical::{PlaintextCloudReceipt, PlaintextCloudSubmitMode};
 pub use cloud_next::{NextCloudHistory, NextCloudPage, NextCloudReader};
 pub use docs::{MAX_NEXT_LORO_WINDOW_ROWS, NextLoroHistoryRequest, NextLoroHistoryWindow};

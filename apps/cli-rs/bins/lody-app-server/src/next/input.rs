@@ -7,7 +7,9 @@ use crate::router_helpers::next_commands::{
 };
 use lody_app::{AppResponse, VerifiedPrincipal};
 use lody_app_protocol::next::*;
-use lody_client::desktop_workspace::{PlaintextCloudReceipt, PlaintextCloudSubmitMode};
+use lody_client::desktop_workspace::{
+    PlaintextCloudReceipt, PlaintextCloudSubmitMode, cloud_turn_input,
+};
 use lody_mobile_projection::SendTurnResult;
 use lody_ports::data_plane::LocalQueueState;
 use serde_json::{Value, json};
@@ -293,6 +295,7 @@ impl Host {
             .transpose()?;
         let target = &input.target;
         if self.is_cloud() {
+            let (sid, machine, id) = (&target.session_id, &target.machine_id, &input.input_id);
             if input.create_session.is_some() {
                 return Err(Error::Unsupported);
             }
@@ -308,58 +311,40 @@ impl Host {
                     }
                 }
             };
-            let mut cfg = serde_json::Map::new();
-            cfg.insert("prompt".to_owned(), Value::String(composed.prompt.clone()));
+            let mut attachment_blocks = Vec::new();
             if !input.attachments.is_empty() {
-                if self
-                    .lookup_for_target(
-                        &target.session_id,
-                        Some(&target.machine_id),
-                        &input.input_id.0,
-                        None,
-                    )
-                    .await?
-                    == Receipt::Accepted
-                {
-                    self.record_receipt_for_machine(
-                        &target.session_id,
-                        &target.machine_id,
-                        &input.input_id,
-                        Receipt::Accepted,
-                    )
-                    .await;
-                    return Ok(Receipt::Accepted);
+                let prior = self
+                    .lookup_for_target(sid, Some(machine), &id.0, None)
+                    .await?;
+                if prior == Receipt::Accepted {
+                    self.record_receipt_for_machine(sid, machine, id, prior)
+                        .await;
+                    return Ok(prior);
                 }
-                let offer = self.materialize_cloud_offer(&input).await?;
-                let mut blocks = match offer {
+                attachment_blocks = match self.materialize_cloud_offer(&input).await? {
                     Offer::Known(receipt) => return Ok(receipt),
                     Offer::New { blocks, .. } => blocks,
                 };
-                if let Some(text_block) = composed.text_block.clone() {
-                    blocks.insert(0, text_block);
-                }
-                cfg.insert("inputBlocks".to_owned(), Value::Array(blocks));
-            } else if !input.quotes.is_empty()
-                && let Some(text_block) = composed.text_block.clone()
-            {
-                cfg.insert("inputBlocks".to_owned(), Value::Array(vec![text_block]));
             }
-            if let Some(Value::Object(ov)) = run_config_override {
-                for (k, v) in ov {
-                    cfg.insert(k, v);
-                }
-            }
+            let has_blocks = !input.attachments.is_empty() || !input.quotes.is_empty();
+            let text_block = composed.text_block.clone().filter(|_| has_blocks);
+            let cfg = cloud_turn_input(
+                &composed.prompt,
+                text_block,
+                attachment_blocks,
+                run_config_override,
+            );
             let outcome = self
                 .window
                 .next_plaintext_cloud_submit(
                     &self.owner.ws,
-                    &target.session_id,
+                    sid,
                     &self.owner.user,
-                    Some(&target.machine_id.0),
-                    &input.input_id.0,
+                    Some(&machine.0),
+                    &id.0,
                     cloud_mode,
                     &composed.prompt,
-                    Value::Object(cfg),
+                    cfg,
                 )
                 .await
                 .map_err(port)?;
@@ -372,13 +357,8 @@ impl Host {
                 SendTurnResult::NotSent { .. } => Receipt::Rejected,
             };
             if !input.attachments.is_empty() {
-                self.record_receipt_for_machine(
-                    &target.session_id,
-                    &target.machine_id,
-                    &input.input_id,
-                    receipt,
-                )
-                .await;
+                self.record_receipt_for_machine(sid, machine, id, receipt)
+                    .await;
             }
             return Ok(receipt);
         }
@@ -388,6 +368,11 @@ impl Host {
             .active_runtime()
             .ok_or(Error::Busy)?;
         self.ensure_created_session(&runtime, &input).await?;
+        let agents = &self.server.agent_subsystem;
+        let is_current = || {
+            let current = agents.active_runtime();
+            current.is_some_and(|current| std::sync::Arc::ptr_eq(&runtime, &current))
+        };
         let submission = runtime
             .local_roost_submission(&target.workspace_id, &target.session_id)
             .await;
@@ -399,12 +384,7 @@ impl Host {
                 run_config_override.clone(),
             )
             .await?;
-        if self
-            .server
-            .agent_subsystem
-            .active_runtime()
-            .is_none_or(|current| !std::sync::Arc::ptr_eq(&runtime, &current))
-        {
+        if !is_current() {
             return Err(Error::Busy);
         }
         let caller = self.caller();
@@ -416,12 +396,7 @@ impl Host {
         let offer = self.frozen_offer(&runtime, &input, prior).await?;
         self.verify().await?;
         self.session(sid)?;
-        if self
-            .server
-            .agent_subsystem
-            .active_runtime()
-            .is_none_or(|current| !std::sync::Arc::ptr_eq(&runtime, &current))
-        {
+        if !is_current() {
             return Err(Error::Unconfirmed);
         }
         let submission = match offer {
@@ -440,50 +415,44 @@ impl Host {
             }
         };
         let tid = TurnId(input.input_id.0.clone());
-        match input.mode {
+        let landed = match input.mode {
             SendMode::Send {} => match submission
                 .send(&caller, machine, &tid, &composed.prompt)
                 .await
                 .map_err(port)?
             {
-                AppResponse::SessionAccepted { .. } => {}
+                AppResponse::SessionAccepted { .. } => true,
                 _ => return Err(Error::Unconfirmed),
             },
-            SendMode::Steer { expected_turn_id } => {
-                if !submission
-                    .steer(&caller, machine, tid, composed.prompt, expected_turn_id)
-                    .await
-                    .map_err(port)?
-                {
-                    self.verify().await?;
-                    self.session(sid)?;
-                    self.record_receipt(sid, id, Receipt::Rejected).await;
-                    return Ok(Receipt::Rejected);
-                }
-            }
-            SendMode::Queue {} | SendMode::InterruptAndSend { .. } => {
-                let expected = if let SendMode::InterruptAndSend { expected_turn_id } = input.mode {
-                    Some(expected_turn_id)
-                } else {
-                    None
-                };
-                if !submission
-                    .enqueue(&caller, machine, tid, composed.prompt, expected)
-                    .await
-                    .map_err(port)?
-                {
-                    self.verify().await?;
-                    self.session(sid)?;
-                    self.record_receipt(sid, id, Receipt::Rejected).await;
-                    return Ok(Receipt::Rejected);
-                }
-            }
-        }
+            SendMode::Steer { expected_turn_id } => submission
+                .steer(&caller, machine, tid, composed.prompt, expected_turn_id)
+                .await
+                .map_err(port)?,
+            SendMode::Queue {} => submission
+                .enqueue(&caller, machine, tid, composed.prompt, None)
+                .await
+                .map_err(port)?,
+            SendMode::InterruptAndSend { expected_turn_id } => submission
+                .enqueue(
+                    &caller,
+                    machine,
+                    tid,
+                    composed.prompt,
+                    Some(expected_turn_id),
+                )
+                .await
+                .map_err(port)?,
+        };
+        let receipt = if landed {
+            Receipt::Accepted
+        } else {
+            Receipt::Rejected
+        };
         self.verify().await?;
         self.session(&target.session_id)?;
-        self.record_receipt(sid, id, Receipt::Accepted).await;
+        self.record_receipt(sid, id, receipt).await;
         self.verify().await?;
-        Ok(Receipt::Accepted)
+        Ok(receipt)
     }
 
     pub(super) async fn stop_for_target(

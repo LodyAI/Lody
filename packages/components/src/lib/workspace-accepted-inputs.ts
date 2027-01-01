@@ -275,7 +275,7 @@ export function createWorkspaceAcceptedInputs(args: {
   onGuideOutcome?: Parameters<typeof deliverUserTurn>[2];
 }) {
   const { runtime } = args;
-  const text = (key: string) => i18next.t(key) ?? key;
+  const text = (key: string) => i18next.t(key) || key;
   if (runtime.contentMode === 'e2ee' && !args.localIdentity)
     throw new Error('e2ee_local_identity_required');
   const canonicalInput =
@@ -559,6 +559,27 @@ export function createWorkspaceAcceptedInputs(args: {
       }
     };
 
+    const lookupCanonicalReceipt = async (
+      sessionId: SessionId,
+      inputId: string,
+      signal: AbortSignal
+    ) => {
+      try {
+        const receipt = await transport.lookupReceipt(sessionId, inputId, signal);
+        if (durableCloud && receipt !== 'unknown') {
+          clearRetryTimer(inputId);
+          retryAttempts.delete(inputId);
+          pendingAttachmentSources.delete(inputId);
+        }
+        return receipt;
+      } catch (error) {
+        if (durableCloud && isTransientCanonicalSendError(error)) {
+          scheduleTransientRetry(inputId);
+        }
+        throw error;
+      }
+    };
+
     const basePorts = createAppServerInputPorts({
       resources: runtime.sendResources,
       accountId: args.accountId,
@@ -566,22 +587,7 @@ export function createWorkspaceAcceptedInputs(args: {
       paused: args.paused,
       listPending: async () => [],
       submit: submitCanonicalSend,
-      lookupReceipt: async (sessionId, inputId, signal) => {
-        try {
-          const receipt = await transport.lookupReceipt(sessionId, inputId, signal);
-          if (durableCloud && receipt !== 'unknown') {
-            clearRetryTimer(inputId);
-            retryAttempts.delete(inputId);
-            pendingAttachmentSources.delete(inputId);
-          }
-          return receipt;
-        } catch (error) {
-          if (durableCloud && isTransientCanonicalSendError(error)) {
-            scheduleTransientRetry(inputId);
-          }
-          throw error;
-        }
-      },
+      lookupReceipt: lookupCanonicalReceipt,
       abandonInput: async (sessionId, inputId) => {
         clearRetryTimer(inputId);
         retryAttempts.delete(inputId);
@@ -668,6 +674,8 @@ export function createWorkspaceAcceptedInputs(args: {
         case 'taken':
           return { status: 'accepted' as const, turnId: inputId, active: true };
         case 'rejected':
+          // Never ran: keep the row failed and editable instead of settling it away.
+          throw Object.assign(new Error(text('sessions.sendError')), { code: 'rejected' });
         case 'abandoned':
           return { status: 'accepted' as const, turnId: inputId, active: false };
       }
@@ -708,6 +716,8 @@ export function createWorkspaceAcceptedInputs(args: {
             },
           },
           lock: cloudLock,
+          lookup: async (send, signal) =>
+            mapCloudReceipt(send.id, await lookupCanonicalReceipt(send.sessionId, send.id, signal)),
           write: async (send, signal) => {
             const receipt = await basePorts.resources.run(() => submitCanonicalSend(send, signal));
             return {
@@ -1034,7 +1044,7 @@ export function createWorkspaceAcceptedInputs(args: {
   };
   const stopSubs = [legacyOwner.subscribe(recompute), canonicalOwner.subscribe(recompute)];
   recompute();
-  const useCanonicalForSend = (
+  const routesToCanonical = (
     send: Pick<
       PendingSessionSend,
       'historyBackend' | 'creation' | 'queue' | 'queueReplace' | 'attachments' | 'delivery'
@@ -1059,7 +1069,7 @@ export function createWorkspaceAcceptedInputs(args: {
       };
     },
     enqueue(send: Omit<PendingSessionSend, 'sequence' | 'error'>) {
-      if (useCanonicalForSend(send)) canonicalOwner.enqueue(send);
+      if (routesToCanonical(send)) canonicalOwner.enqueue(send);
       else legacyOwner.enqueue(send);
     },
     retry(id: string) {

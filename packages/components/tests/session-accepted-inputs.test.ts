@@ -3681,6 +3681,7 @@ describe('Phase 3C legacy IndexedDB outbox drain & reconciliation', () => {
             code: 'unauthorized',
           });
         }
+        if (params.inputId === 'server-rejected') return 'rejected';
         return 'accepted';
       },
       lookupReceipt: async (_sid, inputId) => {
@@ -3738,6 +3739,23 @@ describe('Phase 3C legacy IndexedDB outbox drain & reconciliation', () => {
       expect(calls).toEqual(['submit:auto-retry-refused']);
       const refusedRow = owner.getSnapshot().find((item) => item.id === 'auto-retry-refused');
       expect(refusedRow?.error).toContain('entitlement does not allow send');
+
+      // A rejected receipt means the message never ran: it must stay editable, not vanish.
+      calls.length = 0;
+      owner.enqueue(
+        send('server-rejected', {
+          workspaceId: 'ws-retry',
+          sessionId: 'rejected-session' as SessionId,
+        })
+      );
+      const rejected = () => owner.getSnapshot().find((item) => item.id === 'server-rejected');
+      for (let i = 0; i < 40 && rejected() && !rejected()?.error; i++) {
+        await vi.advanceTimersByTimeAsync(10);
+      }
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(calls).toEqual(['submit:server-rejected']);
+      expect(rejected()?.error).toBeTruthy();
+      expect(rejected()?.entry).toEqual(send('server-rejected').entry);
     } finally {
       vi.useRealTimers();
       await owner.dispose();

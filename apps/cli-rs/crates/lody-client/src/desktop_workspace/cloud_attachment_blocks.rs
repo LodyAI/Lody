@@ -76,3 +76,23 @@ pub fn upload_file_name<'a>(file_name: &'a str, fallback: &'a str) -> &'a str {
         .filter(|s| !s.is_empty() && *s != "." && *s != ".." && !s.chars().any(char::is_control))
         .unwrap_or(fallback)
 }
+
+/// Turn input for a plaintext cloud send: prompt, optional leading text block with any uploaded
+/// attachment blocks, then the caller's run-config overrides.
+pub fn cloud_turn_input(
+    prompt: &str,
+    text_block: Option<Value>,
+    attachment_blocks: Vec<Value>,
+    run_config_override: Option<Value>,
+) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("prompt".to_owned(), json!(prompt));
+    let blocks: Vec<Value> = text_block.into_iter().chain(attachment_blocks).collect();
+    if !blocks.is_empty() {
+        map.insert("inputBlocks".to_owned(), Value::Array(blocks));
+    }
+    if let Some(Value::Object(overrides)) = run_config_override {
+        map.extend(overrides);
+    }
+    Value::Object(map)
+}

@@ -539,7 +539,10 @@ impl super::Connection {
             host.session(&target.session_id)?;
         }
         let scope = host.pending_scope_for(&target.session_id, &target.machine_id)?;
-        let key = InputKey { target: target.clone(), input_id: id.clone() };
+        let key = InputKey {
+            target: target.clone(),
+            input_id: id.clone(),
+        };
         Ok((host, scope, key))
     }
 
@@ -549,10 +552,16 @@ impl super::Connection {
     ) -> Result<InputRetryResult, Error> {
         p.validate()?;
         let (host, scope, key) = self.resolve_input_op(&p.target, &p.input_id).await?;
-        let (sid, machine, id) = (&key.target.session_id, &key.target.machine_id, &key.input_id);
+        let (sid, machine, id) = (
+            &key.target.session_id,
+            &key.target.machine_id,
+            &key.input_id,
+        );
         let raw = id.0.as_str();
         let receipt = if host.is_cloud() {
-            let r = host.lookup_for_target(sid, Some(machine), raw, None).await?;
+            let r = host
+                .lookup_for_target(sid, Some(machine), raw, None)
+                .await?;
             if r != Receipt::Unknown {
                 host.record_receipt_for_machine(sid, machine, id, r).await;
             }
@@ -561,7 +570,13 @@ impl super::Connection {
             let prior = host.prior(sid, raw, None).await?;
             let (store, raw_id) = (Arc::clone(&host.server.next_pending), raw.to_owned());
             let tracked = tokio::task::spawn_blocking(move || {
-                Ok::<_, Error>(store.snapshot(&scope)?.entries.get(&raw_id).map(|e| e.state))
+                Ok::<_, Error>(
+                    store
+                        .snapshot(&scope)?
+                        .entries
+                        .get(&raw_id)
+                        .map(|e| e.state),
+                )
             })
             .await
             .map_err(|_| Error::Unconfirmed)??;
@@ -575,7 +590,11 @@ impl super::Connection {
                 _ => return Err(Error::NotFound),
             }
         };
-        Ok(InputRetryResult { key, receipt, retried: false })
+        Ok(InputRetryResult {
+            key,
+            receipt,
+            retried: false,
+        })
     }
 
     pub(crate) async fn input_abandon_canonical(
@@ -587,9 +606,16 @@ impl super::Connection {
         let (sid, machine) = (&key.target.session_id, &key.target.machine_id);
         let (cloud, raw_id) = (host.is_cloud(), key.input_id.0.clone());
         if cloud {
-            match host.lookup_for_target(sid, Some(machine), &raw_id, None).await {
+            match host
+                .lookup_for_target(sid, Some(machine), &raw_id, None)
+                .await
+            {
                 Ok(receipt) if !matches!(receipt, Receipt::Unknown | Receipt::Abandoned) => {
-                    return Ok(InputAbandonResult { key, abandoned: false, receipt });
+                    return Ok(InputAbandonResult {
+                        key,
+                        abandoned: false,
+                        receipt,
+                    });
                 }
                 Ok(_) | Err(Error::Busy | Error::Unconfirmed) => {}
                 Err(err) => return Err(err),
@@ -617,7 +643,11 @@ impl super::Connection {
             DismissOutcome::NotFound if cloud => (true, Receipt::Abandoned),
             DismissOutcome::NotFound => (false, Receipt::Unknown),
         };
-        Ok(InputAbandonResult { key, abandoned, receipt })
+        Ok(InputAbandonResult {
+            key,
+            abandoned,
+            receipt,
+        })
     }
 }
 

@@ -40,6 +40,7 @@ import { getIpcServices } from './electron-ipc-client';
 import { isWarmWindow } from './desktop-window';
 import { ROOST_HISTORY_CACHE_DB } from './roost-history-cache';
 import { ROOST_HISTORY_REPLICA_DB_PREFIX } from './roost-replica/db-names';
+import { CLOUD_CANONICAL_INPUT_DATABASE } from './cloud-canonical-input-storage';
 import { SESSION_INPUT_DATABASE } from './session-input-storage';
 import {
   CLIENT_LOG_DATABASE,
@@ -66,6 +67,7 @@ export type PendingLocalClearMode = 'cache' | 'hard';
 const KNOWN_INDEXEDDB_NAMES = [
   DIFF_BLOB_CACHE_DB,
   SESSION_INPUT_DATABASE,
+  CLOUD_CANONICAL_INPUT_DATABASE,
   CLIENT_LOG_DATABASE,
   ROOST_HISTORY_CACHE_DB,
   // Prior position-keyed Roost history cache replaced by v4 message-ID keyed cache.
@@ -99,6 +101,7 @@ const REBUILDABLE_DATABASE_PREFIXES = [
 function isRecoverableDatabase(name: string): boolean {
   return (
     name !== SESSION_INPUT_DATABASE &&
+    name !== CLOUD_CANONICAL_INPUT_DATABASE &&
     name !== CLIENT_LOG_DATABASE &&
     (KNOWN_INDEXEDDB_NAMES.includes(name) ||
       REBUILDABLE_DATABASE_PREFIXES.some((prefix) => name.startsWith(prefix)))
