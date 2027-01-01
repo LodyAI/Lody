@@ -94,11 +94,14 @@ theme already in place.
   requires exact `event.source` and per-instance random `nonce` verification.
 - **Catalog delivery**: the model learns the DSL through progressive
   disclosure — a compact index (every tag, one line each: purpose and key
-  props) is always in context, while type-level prop and runtime contracts live
+  props), a minimal syntax witness, and behavioral/referential integrity rules
+  live in the entry guide, while pure type-level prop and runtime contracts live
   in per-family reference documents the model reads only for the component
   families it uses. The skill and references live in
   `apps/cli/src/mcp/skills/genui/` and reach agents through the Lody MCP
-  server's skills extension (`skill://genui/SKILL.md`). Delivery is static, not runtime-negotiated: the
+  server's skills extension (`skill://genui/SKILL.md`), advertised in MCP server
+  instructions and a single first-turn ACP resource pointer
+  ([discovery and exemplar-free contract](../.agents/notes/implemented/feature/2027-01-01-genui-first-turn-discovery.md)). Delivery is static, not runtime-negotiated: the
   catalog ships inside Lody's own prompt/skill documents, so the DSL the
   model sees is versioned with the release that renders it — no per-request
   injection, no prompt-cache breakage, no version skew between what the
