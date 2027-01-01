@@ -1075,6 +1075,31 @@ export function createCanonicalNextHistoryReader(
   let resolveInitialPage: ((page: SessionHistoryDirectoryPage) => void) | null = null;
   let rejectInitialPage: ((error: unknown) => void) | null = null;
 
+  const isUnauthorizedReason = (reason?: string): boolean =>
+    typeof reason === 'string' &&
+    /\bunauthorized\b|\bforbidden\b|\bpermission[_ ]denied\b|\bscope[_ ]invalidated\b|\brevoked\b/i.test(
+      reason
+    );
+
+  const isUnauthorizedError = (error: unknown): { unauthorized: boolean; reason?: string } => {
+    if (!error || typeof error !== 'object') {
+      return typeof error === 'string' && isUnauthorizedReason(error)
+        ? { unauthorized: true, reason: error }
+        : { unauthorized: false };
+    }
+    const rec = error as { code?: unknown; message?: unknown };
+    const message = typeof rec.message === 'string' ? rec.message : undefined;
+    if (
+      rec.code === 'unauthorized' ||
+      rec.code === 'forbidden' ||
+      rec.code === -32006 ||
+      isUnauthorizedReason(message)
+    ) {
+      return { unauthorized: true, reason: message ?? String(rec.code) };
+    }
+    return { unauthorized: false };
+  };
+
   const clearWatchReconnectTimer = () => {
     if (watchReconnectTimer !== undefined) {
       clearTimeout(watchReconnectTimer);
@@ -1379,6 +1404,10 @@ export function createCanonicalNextHistoryReader(
         return;
       }
       case 'closed': {
+        if (isUnauthorizedReason(event.reason)) {
+          poisonScope(event.reason);
+          return;
+        }
         const hadSnapshot = hasReceivedSnapshot;
         const pendingReject = rejectInitialPage;
         closeActiveWatch();
@@ -1395,6 +1424,7 @@ export function createCanonicalNextHistoryReader(
     const cachedSnapshot = currentSnapshotPage();
     if (cachedSnapshot) return Promise.resolve(cachedSnapshot);
     if (initialPagePromise) return initialPagePromise;
+    clearWatchReconnectTimer();
 
     const gen = (watchGeneration += 1);
     watchStarting = true;
@@ -1436,6 +1466,11 @@ export function createCanonicalNextHistoryReader(
           if (gen !== watchGeneration) return;
           watchStarting = false;
           initialPagePromise = null;
+          const authFailure = isUnauthorizedError(error);
+          if (authFailure.unauthorized) {
+            poisonScope(authFailure.reason);
+            return;
+          }
           if (resolveInitialPage || rejectInitialPage) {
             settleInitialReject(error);
           }

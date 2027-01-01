@@ -468,7 +468,27 @@ export function createCanonicalWorkspaceClient(
             entry.onEvent({ kind: 'replacePage', page })
           } catch (err) {
             const normalized = toCanonicalError(err)
+            const isUnauthorized =
+              normalized instanceof CanonicalClientError && normalized.code === 'unauthorized'
+            const isSuperseded =
+              entry.pendingRefreshId !== null && entry.pendingRefreshId !== refresh.id
+            if (isSuperseded && !isUnauthorized) {
+              return
+            }
+            try {
+              handle.fail(refresh.id)
+            } catch {
+              // Ignore cleanup failure on stale/malformed refresh.
+            }
             closeWatchLocally(entry)
+            if (isUnauthorized) {
+              entry.onEvent({
+                kind: 'invalidated',
+                scopeId: attachInfo?.scopeId ?? 0,
+                reason: normalized.message
+              })
+              return
+            }
             try {
               handle.close(entry.watchId)
             } catch {
@@ -478,18 +498,34 @@ export function createCanonicalWorkspaceClient(
           }
         },
         (rawError) => {
+          const isSuperseded =
+            entry.pendingRefreshId !== null && entry.pendingRefreshId !== refresh.id
           if (entry.pendingRefreshId === refresh.id) {
             entry.pendingRefreshId = null
           }
           if (entry.closed || getAliveError()) return
+          const normalized = toCanonicalError(rawError)
+          const isUnauthorized =
+            normalized instanceof CanonicalClientError && normalized.code === 'unauthorized'
+          if (isSuperseded && !isUnauthorized) {
+            return
+          }
           const handle = wasmClient
-          closeWatchLocally(entry)
           try {
             handle?.fail(refresh.id)
           } catch {
             // Ignore cleanup failure after transport error.
           }
-          entry.onEvent({ kind: 'closed', reason: toCanonicalError(rawError).message })
+          closeWatchLocally(entry)
+          if (isUnauthorized) {
+            entry.onEvent({
+              kind: 'invalidated',
+              scopeId: attachInfo?.scopeId ?? 0,
+              reason: normalized.message
+            })
+            return
+          }
+          entry.onEvent({ kind: 'closed', reason: normalized.message })
         }
       )
   }

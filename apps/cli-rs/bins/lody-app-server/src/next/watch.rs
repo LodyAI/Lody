@@ -87,14 +87,16 @@ fn check_watch_access(
 }
 
 fn refresh_outcome(send_failed: bool, err: Option<Error>) -> Result<bool, Error> {
+    if let Some(err) = err {
+        // Always terminate and notify the client on refresh error so the server
+        // and client never diverge after a failed `view/read` refresh.
+        return Err(err);
+    }
     if send_failed {
         // The refresh caller timed out or disconnected before receiving the
         // reply. Surface an error so the spawned task notifies the view sink
         // instead of ending silently with a desynchronized observation.
-        return Err(err.unwrap_or(Error::Stale));
-    }
-    if err.is_some() {
-        return Ok(false);
+        return Err(Error::Stale);
     }
     Ok(true)
 }
@@ -649,13 +651,21 @@ mod tests {
     }
 
     #[test]
-    fn refresh_outcome_surfaces_dropped_waiters_and_avoids_duplicate_errors() {
+    fn refresh_outcome_always_terminates_watch_on_error_so_client_is_notified() {
         assert_eq!(refresh_outcome(true, None), Err(Error::Stale));
         assert_eq!(
             refresh_outcome(true, Some(Error::Unauthorized)),
             Err(Error::Unauthorized)
         );
-        assert_eq!(refresh_outcome(false, Some(Error::Busy)), Ok(false));
+        assert_eq!(
+            refresh_outcome(false, Some(Error::Stale)),
+            Err(Error::Stale)
+        );
+        assert_eq!(refresh_outcome(false, Some(Error::Busy)), Err(Error::Busy));
+        assert_eq!(
+            refresh_outcome(false, Some(Error::Unauthorized)),
+            Err(Error::Unauthorized)
+        );
         assert_eq!(refresh_outcome(false, None), Ok(true));
     }
 
