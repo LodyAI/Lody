@@ -701,12 +701,33 @@ describe('createGenuiCapabilities and event-only guard', () => {
       'C:\\repo\\main.ts:5'
     );
 
+    toasts.length = 0;
     caps.openSession('sess-42');
     caps.openSession('lody://session/sess-99?workspace=ws-2');
+    caps.openSession('lody://session/sess-88');
     caps.openSession('bad session/with spaces');
+    caps.openSession('');
+    caps.openSession(null);
     expect(sessions).toEqual([
       { sessionId: 'sess-42', workspaceId: 'ws-1' },
       { sessionId: 'sess-99', workspaceId: 'ws-2' },
+      { sessionId: 'sess-88', workspaceId: 'ws-1' },
+    ]);
+    expect(toasts).toEqual([
+      { message: 'Unable to open this conversation.', tone: 'danger' },
+      { message: 'Unable to open this conversation.', tone: 'danger' },
+      { message: 'Unable to open this conversation.', tone: 'danger' },
+    ]);
+
+    const unsupportedToasts: Array<{ message: string; tone: string }> = [];
+    const unsupportedCaps = createGenuiCapabilities({
+      workspaceId: 'ws-1',
+      sendPrompt: () => {},
+      showToast: (message, tone) => void unsupportedToasts.push({ message, tone }),
+    });
+    unsupportedCaps.openSession('sess-42');
+    expect(unsupportedToasts).toEqual([
+      { message: 'Unable to open this conversation.', tone: 'danger' },
     ]);
 
     caps.openToday();
