@@ -109,7 +109,8 @@ export async function startFakeCloudServer(opts: {
     url: string;
     authorization: string | undefined;
     tokenGeneration: number;
-  }) => 'allow' | 'unauthorized' | 'unavailable';
+  }) => 'allow' | 'unauthorized' | 'unavailable' | 'read_only';
+  onIssueStreamsToken?: (info: { req: http.IncomingMessage; token: string; body: Buffer }) => void;
 }): Promise<FakeCloudServer> {
   const streams = new Map<string, StreamEntry>();
   const uploadedImages = new Map<
@@ -281,13 +282,14 @@ export async function startFakeCloudServer(opts: {
 
       if (url.pathname === '/api/loro-streams/token') {
         requests.push({ method, url: req.url ?? '/' });
-        await readBody(req);
+        const rawBody = await readBody(req);
         tokenGeneration += 1;
         const issuedToken =
           tokenGeneration === 1
             ? 'parity-cloud-streams-token'
             : `parity-cloud-streams-token-g${tokenGeneration}`;
         issuedStreamsTokens.add(issuedToken);
+        opts.onIssueStreamsToken?.({ req, token: issuedToken, body: rawBody });
         const gatewayBaseUrl = opts.hooks?.resolveGatewayBaseUrl?.(req) ?? baseUrl;
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(
@@ -510,6 +512,16 @@ export async function startFakeCloudServer(opts: {
             await readBody(req).catch(() => {});
             res.writeHead(401, { 'content-type': 'application/json' });
             res.end(JSON.stringify({ error: 'unauthorized' }));
+            return;
+          }
+          if (authDecision === 'read_only') {
+            requests.push({ method, url: reqPathWithQuery, status: 403 });
+            await readBody(req).catch(() => {});
+            res.writeHead(403, {
+              'content-type': 'application/json',
+              'Stream-Error-Code': 'space_read_only',
+            });
+            res.end(JSON.stringify({ code: 'space_read_only', error: 'space_read_only' }));
             return;
           }
         }
