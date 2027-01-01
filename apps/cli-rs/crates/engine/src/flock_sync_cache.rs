@@ -206,42 +206,12 @@ struct WatcherHandle {
     task: tokio::task::JoinHandle<()>,
 }
 
-struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
-
-impl AbortOnDrop {
-    fn new(handle: tokio::task::JoinHandle<()>) -> Self {
-        Self(Some(handle))
-    }
-
-    async fn join(mut self) -> Result<(), tokio::task::JoinError> {
-        match self.0.take() {
-            Some(handle) => handle.await,
-            None => Ok(()),
-        }
-    }
-}
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
-            handle.abort();
-        }
-    }
-}
-
 pub(crate) struct FlockSyncCache {
     inner: Arc<CacheInner>,
     // The watcher must not retain its own sender or keep the engine alive after hub shutdown/drop.
+    // Dropping the sender ends it. Never abort it: `serve_stream` owns detached reader, worker and
+    // writer tasks that hold the engine and only stop once it has handled the closed stream.
     watcher: Mutex<Option<WatcherHandle>>,
-}
-
-impl Drop for FlockSyncCache {
-    fn drop(&mut self) {
-        if let Some(handle) = self.watcher.get_mut().take() {
-            drop(handle.cmd_tx);
-            handle.task.abort();
-        }
-    }
 }
 
 impl FlockSyncCache {
@@ -255,6 +225,11 @@ impl FlockSyncCache {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_active_subscription(&self) -> bool {
+        self.inner.rooms.lock().values().any(|r| r.sub_id.is_some())
+    }
+
     /// Closes the in-process watcher channel and waits for its `serve_stream` task to
     /// release its `Arc<RepoEngine>` before storage suspension.
     pub(crate) async fn shutdown(&self, timeout: Duration) {
@@ -266,7 +241,6 @@ impl FlockSyncCache {
             .await
             .is_err()
         {
-            handle.task.abort();
             let mut rooms = self.inner.rooms.lock();
             for entry in rooms.values_mut() {
                 entry.sub_id = None;
@@ -547,9 +521,6 @@ impl FlockSyncCache {
             if let Some(existing) = slot.as_ref().filter(|w| !w.cmd_tx.is_closed()) {
                 existing.cmd_tx.clone()
             } else {
-                if let Some(prev) = slot.take() {
-                    prev.task.abort();
-                }
                 let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
                 let inner = Arc::clone(&self.inner);
                 let engine = Arc::clone(engine);
@@ -661,14 +632,14 @@ async fn run_watcher_connection(
     mut cmd_rx: mpsc::UnboundedReceiver<WatcherCmd>,
 ) {
     let (client_stream, server_stream) = tokio::io::duplex(IN_PROCESS_DUPLEX_BUF_BYTES);
-    let server_task = AbortOnDrop::new(tokio::spawn(async move {
+    let server_task = tokio::spawn(async move {
         lody_telemetry::ResultObserveExt::log_debug_if_err(
             engine
                 .serve_stream_with_limit(server_stream, IN_PROCESS_MAX_FRAME_BYTES)
                 .await,
             "engine.flock_sync_watcher_stream",
         );
-    }));
+    });
 
     let (mut read, mut write) = tokio::io::split(client_stream);
     let mut next_req_id = 1_u64;
@@ -834,7 +805,7 @@ async fn run_watcher_connection(
     drop(write);
     // Let serve_stream handle EOF and release its reader, writer and subscriptions.
     lody_telemetry::ResultObserveExt::log_debug_if_err(
-        server_task.join().await,
+        server_task.await,
         "engine.flock_sync_watcher_join",
     );
 }

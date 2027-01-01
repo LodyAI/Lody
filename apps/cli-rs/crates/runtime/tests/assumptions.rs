@@ -46,7 +46,7 @@ async fn reopen_hub(
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             match lody_engine::LoroEngineHub::open_dir(data_dir.as_ref(), machine_id.clone()) {
-                Err(err) if err.message().contains("in use by another engine") => {
+                Err(err) if err.message().contains("in use by another") => {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
                 opened => return opened.expect("open engine"),

@@ -372,8 +372,12 @@ mod tests {
             let hub = LoroEngineHub::open_dir(&data, mid.clone())
                 .unwrap_or_else(|err| panic!("cycle {cycle} open_dir failed: {err}"));
             let value = serde_json::json!(cycle);
-            hub.flock_put_batch(&ws, &DataPlaneRoom::Meta, &[(&["m", "probe", "cycle"], &value)])
-                .expect("write meta");
+            hub.flock_put_batch(
+                &ws,
+                &DataPlaneRoom::Meta,
+                &[(&["m", "probe", "cycle"], &value)],
+            )
+            .expect("write meta");
             // Exporting a delta spawns the in-process FlockSyncCache watcher holding Arc<RepoEngine>.
             let delta = hub
                 .export_room_delta(&ws, &DataPlaneRoom::Meta, None)
@@ -383,5 +387,45 @@ mod tests {
                 .await
                 .unwrap_or_else(|err| panic!("cycle {cycle} suspend_storage failed: {err}"));
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_a_hub_with_a_live_flock_watcher_releases_the_data_directory() {
+        use lody_ports::{DataPlaneRoom, DataPlaneSyncPort as _};
+
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let mid = MachineId("m_watcher_drop".into());
+        let ws = WorkspaceId("lw_watcher_drop".into());
+
+        let hub = LoroEngineHub::open_dir(&data, mid.clone()).expect("open engine");
+        let value = serde_json::json!(1);
+        hub.flock_put_batch(&ws, &DataPlaneRoom::Meta, &[(&["m", "probe", "v"], &value)])
+            .expect("write meta");
+        hub.export_room_delta(&ws, &DataPlaneRoom::Meta, None)
+            .expect("export room delta");
+        // A subscribed room proves the watcher connection is serving before the drop.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !hub.flock_sync_cache.has_active_subscription() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("watcher subscribed");
+        drop(hub);
+
+        // The watcher's tasks finish on their own threads, so wait for the lock itself.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match LoroEngineHub::open_dir(&data, mid.clone()) {
+                    Err(err) if err.message().contains("in use by another") => {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    opened => return opened.expect("reopen data directory"),
+                }
+            }
+        })
+        .await
+        .expect("the dropped hub released its data directory");
     }
 }
