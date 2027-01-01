@@ -289,6 +289,8 @@ export type SessionAgentBatchInput = {
    */
   readonly operationIds?: readonly string[];
   readonly targetAssistantEntryId?: string;
+  /** Captured with the assistant ID at enqueue time, including when ACP creates the reply. */
+  readonly targetUserTurnId?: string;
   readonly entryBound?: boolean;
   readonly model?: ModelInfo;
   readonly createId?: () => string;

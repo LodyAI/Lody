@@ -1,5 +1,6 @@
 import { Cause, Context, Effect, Fiber, Layer, Queue, Semaphore } from 'effect';
 import { OrchestrationStorageFailure } from '../storage-error';
+import { resumesInbox } from './rules';
 import {
   InboxAdmissionRejected,
   inboxScopeKey,
@@ -479,7 +480,7 @@ export class OperationInbox extends Context.Service<
               }).pipe(
                 Effect.tap((accepted) =>
                   Effect.sync(() => {
-                    if (accepted && i.kind !== 'automation') vetoed.delete(inboxScopeKey(i));
+                    if (accepted && resumesInbox(i)) vetoed.delete(inboxScopeKey(i));
                   })
                 ),
                 Effect.uninterruptible

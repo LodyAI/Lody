@@ -41,11 +41,10 @@ or falls back to whole-turn Stop. The machine advertises subagentCancellation v1
 
 ACP updates must be bound to assistant-entry ownership when they are enqueued, never
 by asking for "the current turn" during flush. `../session-transient-store.ts` stores
-`assistantEntryId` / `userTurnId` / `turnEpoch` on each buffered update, and
-`history.ts` exposes explicit assistant-entry versus autonomous append APIs. It must
-not silently create uuid entries for unowned output; that is what prevents
-bad-network retry tails and duplicate dispatch from rendering the same agent turn
-twice.
+`assistantEntryId` / `userTurnId` / `turnEpoch` on each buffered update.
+Use the bound or autonomous append API in `history.ts`. Fresh UUIDs duplicate
+unowned output on retry. Preserve the [Roost input link](../../orchestration/README.md#roost-turn-settlement)
+on first write.
 
 ## Root scheduling tools are the one `rawInput`/`rawOutput` exception
 

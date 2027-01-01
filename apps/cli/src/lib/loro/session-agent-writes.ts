@@ -19,7 +19,7 @@ import type {
   SessionTurnWritableValues,
   OpenAssistantTurnInput,
 } from '@lody/shared/session-data';
-import type { MessageContent, ModelInfo, AcpSessionNotification } from '@lody/shared';
+import type { SessionAgentBatchInput } from '@/session/session-backend';
 
 /**
  * Agent output for the assistant bound to the accepted input.
@@ -27,18 +27,7 @@ import type { MessageContent, ModelInfo, AcpSessionNotification } from '@lody/sh
  * Tool, plan and subagent batches use stored ownership with `updateTail`;
  * other updates select owners before running the reducer.
  */
-export type ApplyAgentBatchInput = {
-  readonly notifications?: readonly AcpSessionNotification[];
-  readonly contents?: readonly MessageContent[];
-  /** Stable per-item retry identities; the Loro writer applies a batch atomically. */
-  readonly operationIds?: readonly string[];
-  readonly targetAssistantEntryId?: string;
-  readonly entryBound?: boolean;
-  readonly model?: ModelInfo;
-  /** Deterministic identity for tests; production derives the target id. */
-  readonly createId?: () => string;
-  readonly now?: () => string;
-};
+export type ApplyAgentBatchInput = SessionAgentBatchInput;
 
 /** CLI execution policy over the one writer; not part of the UI reader port. */
 export interface SessionAgentWrites {

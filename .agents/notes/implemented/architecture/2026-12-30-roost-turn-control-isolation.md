@@ -96,6 +96,13 @@ recording success. A rejected update or unfinished drain prevents success.
 Retries keep the original operation IDs. After the drain, the decision can
 repair a missing finish marker. It cannot reconstruct an unwritten suffix.
 
+The gate can release a buffered update before the assistant entry exists.
+Persisting only the assistant ID in that case leaves a complete answer that
+the coordinator cannot retrieve by input. The first ACP write carries both
+IDs from the same epoch. For earlier local replies a retained binding in
+the same generation can supply an absent input ID. A conflicting link or
+foreign primary gives the writer no such authority.
+
 The first decision fixes the terminal status
 and end time. Ambiguous transport failure records `delivery_unknown` and prevents
 automatic replay. A later Stop can still pause pending work. Diagnostic release
@@ -137,9 +144,22 @@ of the same released execution and generation. A pre-transfer ACK can retire
 the input when its local source ended without adopting it, even if repair
 of a previous handoff has already closed that reply. Neither path
 replays the accepted instruction or invents a user Stop. Only a matching
-published claim can trigger the existing one-time system continuation.
-A predecessor's activation belongs to the same execution. Newer input,
-a queued message, or a user Stop takes priority.
+published claim can authorize the one-time system continuation.
+
+Both Stop and process loss can leave a canceled successor. Reconstructing
+intent from that status would restart stopped work. Keeping it only in
+memory loses the continuation on a failed read or a late successor body.
+The interrupting transaction saves the matching producer activation in
+`inbox_turn_history.resume_after`. An older receipt without this field
+grants no restart. After claim retirement only the same last handled input
+can use the saved evidence.
+
+The continuation may reach history after a Stop or before a newer RPC has
+published its activation. A check during planning alone misses both orders.
+The host also checks the original Stop marker on rediscovery. The Inbox
+orders admission and submission against the original receipt. A matching
+Stop still reaches the direct continuation until it starts. It cannot
+unpause the queue or outrun a new request.
 
 The [Operation coordinator](../../../../apps/cli/src/orchestration/coordinator-workflow.ts)
 can read between the two terminal writes. A finished reply alone cannot
@@ -165,6 +185,8 @@ A superseded binding cannot write into a replacement. With no decision,
 applies. An explicit Stop can settle the last interrupted binding and also checks
 for [orphan replies](../bug-fix/2026-10-26-dead-turns-and-orphaned-queue.md).
 
+## Verification
+
 [Native execution tests](../../../../apps/cli/tests/roost-session-backend-contract-queries-part-2.test.ts)
 hold checkpoint or rebuild operations open through completion, failure and Stop.
 They reopen partial results, exercise a reply with 2,230 tool calls, and keep
@@ -174,7 +196,10 @@ exercise repeated Stop requests and stale queue observations. Tests also
 inject a writer lock, a failed transfer and a disconnect through the v2
 adapter with a synthetic Agent connection. Restart tests reopen committed
 SQLite and Roost state with a metadata snapshot. They check startup without
-a second Stop, interrupted output and the actual coordinator result. The
+a second Stop, a second interruption during recovery, late input and
+coordinator retrieval after ACP creates the reply. The
 sender test drives the browser delivery function against the CLI watcher.
 These tests do not establish recovery from an unavailable database,
 a blocked Native request lane or a provider that ignores cancellation.
+
+[Implementation in #5552](https://github.com/LodyAI/Lody/pull/5552)

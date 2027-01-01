@@ -274,7 +274,10 @@ function useRoostTurns(
   f.deps.hasPromptEventsForTurn = () => true;
 }
 
-async function steeredExecution() {
+async function steeredExecution(acp?: {
+  history: Awaited<ReturnType<typeof coldHistoryHandlerFixture>>;
+  rejectFirstOpen: boolean;
+}) {
   const native = await nativeFixture();
   const { backend, doc } = native;
   const { sessionId } = doc;
@@ -344,6 +347,19 @@ async function steeredExecution() {
     cancel: async () => canceled.resolve(),
   });
   useRoostTurns(f, backend);
+  if (acp) {
+    const { handler, docs } = acp.history;
+    docs.set(sessionId, doc);
+    const { deps } = f;
+    deps.observePromptContentForTurn = handler.observePromptContentForTurn.bind(handler);
+    deps.beginConversationTurn = (...args) => handler['beginConversationTurn'](...args);
+    deps.activateConversationTurnForACPUpdates = (...args) =>
+      handler['activateConversationTurnForACPUpdates'](...args);
+    deps.createAssistantEntryForTurn = (...args) => handler['createAssistantEntryForTurn'](...args);
+    deps.turnFinalization.finalizeACPState = (...args) => handler['finalizeACPState'](...args);
+    if (acp.rejectFirstOpen)
+      vi.spyOn(backend, 'openAssistantTurn').mockRejectedValueOnce(Error('Open failed'));
+  }
   const append = (id: string, status: SessionHistoryInput['status']) =>
     backend.appendHistoryTurn({
       ...nativeUser(id),
@@ -445,7 +461,12 @@ function reconcileTarget(f: ReturnType<typeof nativeExecution>) {
 }
 
 // Copy only committed state. The replacement has no live prompt or in-memory output.
-async function restartAt(f: Awaited<ReturnType<typeof steeredExecution>>) {
+async function restartAt(
+  f: Pick<
+    Awaited<ReturnType<typeof steeredExecution>>,
+    'sessionId' | 'backend' | 'doc' | 'storePath'
+  >
+) {
   const { sessionId } = f;
   await f.backend.flushLocalWrites();
   const meta = await f.doc.getMetaState();
@@ -470,6 +491,7 @@ async function restartAt(f: Awaited<ReturnType<typeof steeredExecution>>) {
   const w = second.watcher(true);
   return {
     ...second,
+    sessionId,
     backend: reopened.backend,
     w,
     prompt,
@@ -483,6 +505,301 @@ async function restartAt(f: Awaited<ReturnType<typeof steeredExecution>>) {
 
 registerRoostNativeBackendSuite();
 describe('Native turn recovery', () => {
+  it('continues an ordinary interrupted input once without replaying its text', async () => {
+    const f = await steeredExecution();
+    try {
+      const g = await restartAt(f);
+      try {
+        await g.w.start();
+        await g.w.enqueueSessionCheck(f.sessionId);
+        await g.service.drainInboxExecutions();
+        await g.w.enqueueSessionCheck(f.sessionId);
+        expect(g.prompt).toHaveBeenCalledExactlyOnceWith([{ type: 'text', text: 'continue' }]);
+        expect(await g.backend.readTurn('lody-continue-human-input')).toMatchObject({
+          turn: { status: 'handled', author: { kind: 'system' } },
+        });
+      } finally {
+        await g.close();
+      }
+    } finally {
+      await f.close();
+    }
+  });
+
+  it.each(['initial input', 'open failed', 'gate deadline', 'reopen before finish'] as const)(
+    'retains the input link when ACP creates the reply (%s)',
+    async (mode) => {
+      const history = await coldHistoryHandlerFixture(0);
+      const { handler, docs, close } = history;
+      const initial = mode === 'initial input';
+      const f = await steeredExecution({ history, rejectFirstOpen: initial });
+      const { backend, sessionId } = f;
+      const inputId = initial ? f.input.inputId : 'B';
+      const blocked = createDeferred(),
+        release = createDeferred();
+      try {
+        await handler['store'].get(sessionId).turnHistoryGate?.waitUntilOpen();
+        if (mode === 'gate deadline') {
+          const read = backend.history.readTurn.bind(backend.history);
+          let delayed = false;
+          vi.spyOn(backend.history, 'readTurn').mockImplementation(async (key) => {
+            if (key === 'assistant:B' && !delayed) {
+              delayed = true;
+              blocked.resolve();
+              await release.promise;
+            }
+            return read(key);
+          });
+        } else if (!initial) {
+          vi.spyOn(backend, 'openAssistantTurn').mockRejectedValueOnce(Error('Open failed'));
+        }
+        if (!initial)
+          expect(await f.steer('B', 'assistant:human-input')).toMatchObject({ applied: true });
+        if (mode === 'gate deadline') {
+          await blocked.promise;
+          await handler['store'].get(sessionId).turnHistoryGate!['openGate']('timeout');
+        }
+        handler['enqueueACPUpdate'](sessionId, {
+          sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'answer B' },
+          },
+        });
+        if (mode === 'reopen before finish') {
+          const apply = backend.applyHistoryAction.bind(backend);
+          vi.spyOn(backend, 'applyHistoryAction').mockImplementation(async (action) => {
+            if (action.kind === 'finish-assistant' && action.turnId === 'assistant:B') {
+              blocked.resolve();
+              await release.promise;
+            }
+            return apply(action);
+          });
+        }
+        f.answer.resolve({ stopReason: 'end_turn' });
+        const finished = f.finish();
+        if (mode === 'reopen before finish') {
+          await Promise.race([
+            blocked.promise,
+            finished.then(() => {
+              throw Error('Missed finish');
+            }),
+          ]);
+          const g = await restartAt(f);
+          try {
+            await g.service.repairTurnHistory(sessionId, g.doc);
+            expect(await reconcileTarget(g)).toMatchObject({
+              status: 'succeeded',
+              output: { text: 'answer B' },
+            });
+            expect((await g.doc.getMetaState())?.processingUserMsgId).toBeUndefined();
+          } finally {
+            await g.close();
+            release.resolve();
+          }
+        }
+        await finished;
+        expect(await backend.readTurn('assistant:' + inputId)).toMatchObject({
+          turn: { userTurnId: inputId, workEnd: 'final', items: [{ text: 'answer B' }] },
+        });
+        expect(await reconcileTarget(f)).toMatchObject({
+          status: 'succeeded',
+          output: { text: 'answer B' },
+        });
+      } finally {
+        release.resolve();
+        await handler['quiesceACPFlushForDeletion'](sessionId);
+        await f.close();
+        docs.delete(sessionId);
+        await close();
+      }
+    }
+  );
+
+  it.each(['Stop', 'new RPC', 'new RPC before submit', 'Stop before submit'] as const)(
+    'rejects a continuation overtaken before execution (%s)',
+    async (intent) => {
+      const f = await steeredExecution();
+      const { sessionId, input } = f;
+      const writing = createDeferred(),
+        release = createDeferred();
+      try {
+        expect(await f.steer('B', 'assistant:human-input')).toMatchObject({ applied: true });
+        const g = await restartAt(f);
+        const { w, bridge, backend, service } = g;
+        try {
+          if (intent.endsWith('before submit')) {
+            const open = bridge.openExecution;
+            vi.spyOn(bridge, 'openExecution').mockImplementationOnce(async (...args) => {
+              const owner = await open(...args);
+              writing.resolve();
+              await release.promise;
+              return owner;
+            });
+          } else {
+            const accept = NodeLodyHistory.prototype.accept;
+            vi.spyOn(NodeLodyHistory.prototype, 'accept').mockImplementation(async function (
+              this: NodeLodyHistory,
+              ...args
+            ) {
+              if (args[0].businessId === 'lody-continue-B') {
+                writing.resolve();
+                await release.promise;
+              }
+              return accept.apply(this, args);
+            });
+          }
+          await w.start();
+          await writing.promise;
+          let stop;
+          if (intent.startsWith('Stop')) {
+            stop = g.stop('assistant:B', 'stop-before-primary');
+            await vi.waitFor(() => expect(readInboxPause(g.storePath, input)).toBe(1), {
+              timeout: 5000,
+            });
+          } else {
+            expect(
+              await w.offerRpcTurn({
+                sessionId,
+                userTurnId: 'newer',
+                userId: input.userId,
+                inputOrigin: 'human',
+                inputConfig: { ...input.config, prompt: 'newer' },
+                timestamp: '2026-10-12T00:01:00Z',
+              })
+            ).toBe('accepted');
+          }
+          release.resolve();
+          if (stop) expect(await stop).toEqual({ success: true });
+          else
+            await backend.appendHistoryTurn({
+              ...nativeUser('newer'),
+              userId: input.userId,
+              inputConfig: { ...input.config, prompt: 'newer' },
+            });
+          await w.enqueueSessionCheck(sessionId);
+          await service.drainInboxExecutions();
+          await w.enqueueSessionCheck(sessionId);
+          expect(bridge.pendingTurns(sessionId)).toEqual([]);
+          if (stop) expect(g.prompt).not.toHaveBeenCalled();
+          else expect(g.prompt).toHaveBeenCalledExactlyOnceWith([{ type: 'text', text: 'newer' }]);
+          expect(readInboxPause(g.storePath, input)).toBe(stop ? 1 : 0);
+          expect(await backend.readTurn('lody-continue-B')).toMatchObject({
+            turn: { status: 'canceled' },
+          });
+        } finally {
+          release.resolve();
+          await g.close();
+        }
+      } finally {
+        await f.close();
+      }
+    }
+  );
+
+  it.each([
+    'pair',
+    'queue',
+    'before write',
+    'after write',
+    'after write with Stop marker',
+    'late B',
+    'late B after Stop',
+  ] as const)('preserves interrupted handoff intent across a second reopen (%s)', async (cut) => {
+    const f = await steeredExecution();
+    const { sessionId, input } = f;
+    try {
+      const late = cut.startsWith('late');
+      const delivery = late
+        ? f.service.steerSession({
+            sessionId,
+            userTurnId: 'B',
+            expectedTurnId: 'assistant:human-input',
+            userId: input.userId,
+            inputConfig: { prompt: 'next' },
+            timestamp: '2026-10-12T00:00:02Z',
+          })
+        : f.steer('B', 'assistant:human-input');
+      expect(await delivery).toMatchObject({ applied: true });
+      const g = await restartAt(f);
+      try {
+        const failed = Error('Unavailable once');
+        const { backend } = g;
+        if (cut === 'pair')
+          vi.spyOn(backend.turnSettlement!, 'repair').mockRejectedValueOnce(failed);
+        if (cut === 'queue') vi.spyOn(backend, 'getMessageQueue').mockRejectedValueOnce(failed);
+        if (cut === 'before write' || cut.startsWith('after write')) {
+          const save = backend.appendUserTurn.bind(backend);
+          vi.spyOn(backend, 'appendUserTurn').mockImplementationOnce(async (entry) => {
+            if (cut.startsWith('after write')) await save(entry);
+            throw failed;
+          });
+        }
+        const repair = g.service.repairTurnHistory(sessionId, g.doc);
+        if (late) await repair;
+        else await expect(repair).rejects.toThrow(failed);
+        const next = await restartAt(g);
+        try {
+          const stopped = cut.includes('Stop');
+          if (cut === 'after write with Stop marker')
+            await next.requestStop('assistant:B', 'late-stop');
+          else if (stopped)
+            expect(await next.stop('assistant:B', 'late-stop')).toEqual({ success: true });
+          if (late)
+            await next.backend.appendHistoryTurn({
+              ...nativeUser('B'),
+              userId: input.userId,
+              status: 'pending_apply',
+              finished: true,
+              inputConfig: input.config,
+            });
+          if (cut === 'after write with Stop marker') {
+            // Hold cancellation before its SQLite transaction. Startup dispatch
+            // runs independently and can already see the saved continuation.
+            const entered = createDeferred(),
+              release = createDeferred();
+            const cancel = next.service.cancelSession.bind(next.service);
+            vi.spyOn(next.service, 'cancelSession').mockImplementation(async (...args) => {
+              entered.resolve();
+              await release.promise;
+              return cancel(...args);
+            });
+            const starting = next.w.start();
+            try {
+              await entered.promise;
+              await next.w.enqueueSessionCheck(sessionId);
+              await next.service.drainInboxExecutions();
+              expect(next.prompt).not.toHaveBeenCalled();
+            } finally {
+              release.resolve();
+              await starting;
+            }
+          } else await next.w.start();
+          await next.w.enqueueSessionCheck(sessionId);
+          await next.service.drainInboxExecutions();
+          await next.w.enqueueSessionCheck(sessionId);
+          expect(await next.backend.readTurn('B')).toMatchObject({
+            turn: { status: 'canceled' },
+          });
+          if (stopped) {
+            expect(next.prompt).not.toHaveBeenCalled();
+            expect(readInboxPause(next.storePath, input)).toBe(1);
+          } else
+            expect(next.prompt).toHaveBeenCalledExactlyOnceWith([
+              { type: 'text', text: 'continue' },
+            ]);
+          expect(next.bridge.pendingTurns(sessionId)).toEqual([]);
+        } finally {
+          await next.close();
+        }
+      } finally {
+        await g.close();
+      }
+    } finally {
+      await f.close();
+    }
+  });
+
   it.each(['empty', 'commit', 'lost-ack', 'rejected', 'unwritten', 'filtered'] as const)(
     'requires the last ACP batch before confirming a Roost answer (%s)',
     async (mode) => {
@@ -2266,6 +2583,33 @@ describe('Production Roost dispatch projection', () => {
       }
     }
   );
+
+  it('repairs a local ACP reply whose original writer omitted its input link', async () => {
+    const n = await nativeFixture();
+    const f = nativeExecution(n);
+    const { input, bridge, store } = f;
+    const reply = 'assistant:' + input.inputId;
+    try {
+      await f.appendUser();
+      await n.backend.appendHistoryTurn({
+        ...nativeAssistant(reply),
+        items: [{ type: 'text', text: 'persisted' }],
+      });
+      await f.running(input.inputId);
+      await f.accept();
+      expect(store.inbox.begin(input, reply)).toBe(true);
+      bridge.decideTurn({ ...f.bind(reply), status: 'handled', endedAt: 57 });
+      store.inbox.release({ ...input, executionId: reply, outcome: 'normal' });
+      await f.service.repairTurnHistory(input.sessionId, n.doc);
+      await f.expectSettled(reply, 'handled', 57);
+      expect(await n.backend.readTurn(reply)).toMatchObject({
+        turn: { userTurnId: input.inputId, workEnd: 'final', items: [{ text: 'persisted' }] },
+      });
+    } finally {
+      await f.close();
+      await n.close();
+    }
+  });
 
   it.each(['interrupted', 'replaced', 'relinked', 'replaced-terminal'] as const)(
     'does not infer applied steer success after its binding was %s',

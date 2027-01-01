@@ -76,7 +76,9 @@ retry first recovers retained resources, then starts a replacement.
 `inbox/sqlite.ts` indexes results in the existing completion transaction, fixes release
 watermarks and persists input/batch/release receipts. `inbox/service.ts` owns coalesced
 signals, scoped workers and the shared admission gate. `inbox/legacy.ts` registers the
-single host runtime and the unfinished Session adapter. Interrupted executions retire without replay; the Session layer may follow one with a separate Lody-authored `continue` input, detected from Session metadata, not from this store ([continuation spec](../../../../specs/interrupted-turn-continuation.md)). Startup retires old active inputs and clears legacy
+single host runtime and the unfinished Session adapter. Interrupted executions retire without replay.
+The Session layer checks the published claim and the Inbox retains the evidence
+for an interrupted Steer until [settlement](#roost-turn-settlement). Startup retires old active inputs and clears legacy
 blocks; `blocked` and `inbox_resources` are otherwise neither read nor written. Restart retirement
 currently emits a warning rather than a history notice because activation owns SQLite only.
 
@@ -125,13 +127,27 @@ in one transaction under Session admission. After admission the old output
 can flush before the handle exposes the new reply. An accepted Stop follows
 the captured execution across that switch. A later stale Stop cannot.
 
+If a failed or delayed open lets ACP create the reply, the first output
+commits its captured `userTurnId`. For older local replies with a missing link,
+repair requires a retained binding in the same generation. An explicit
+conflicting link or a reply owned by another writer cannot be relinked.
+
 Stop pauses the queue and preserves any earlier decision. The final input can
 succeed only after its ACP output drains. Uncertain delivery stays
 `delivery_unknown`. A restart can retire a submitted Steer linked to the
-last released pair, without another Stop. Repair acknowledges the binding
-after both records, the matching claim, Steer state and any failure notice
+last released pair, without another Stop. For a published handoff, the same
+transaction stores the earlier activation in `resume_after`. This distinguishes
+a process interruption from a user cancellation after the claim is gone.
+Repair acknowledges the binding after both records, the matching claim,
+Steer state and any failure notice
 agree. Once the pair and claim settle, cleanup retries allow fresh work.
 A superseded binding cannot change the new history.
+
+The [restart input](../../../../specs/interrupted-turn-continuation.md) cannot
+unpause the Inbox. Its source receipt orders it against fresh human and task
+inputs across requesters, including requests that already finished. Admission
+and submission both check that order. The original Stop target remains valid
+for this direct continuation until the new prompt starts.
 
 Operation results and progress follow the same Steer handoffs. A reply's
 `workEnd` starts as `pending`. A targeted finish or repair writes

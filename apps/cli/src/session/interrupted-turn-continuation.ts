@@ -8,6 +8,7 @@ import {
   type SessionHistoryInput,
   type SessionMeta,
 } from '@lody/shared';
+import { INTERRUPTED_TURN_CONTINUATION_ID_PREFIX } from '../orchestration/inbox/rules';
 
 /**
  * A Turn interrupted by a process end is not replayed. After the next start its
@@ -15,8 +16,6 @@ import {
  * otherwise send by hand. Spec: `specs/interrupted-turn-continuation.md`.
  */
 export const INTERRUPTED_TURN_CONTINUATION_TEXT = 'continue';
-/** Stable id prefix: an interrupted continuation is recognized and never continued again. */
-export const INTERRUPTED_TURN_CONTINUATION_ID_PREFIX = 'lody-continue-';
 
 export type InterruptedTurnContinuationPlan =
   | { kind: 'continue'; entry: SessionHistoryInput & { id: string } }
@@ -39,11 +38,16 @@ export type InterruptedTurnContinuationPlan =
  * ending clears it. Only the owning Machine continues its own interrupted Turns.
  */
 export function isTurnInterruptedByProcessEnd(
-  meta: Pick<SessionMeta, 'machineId' | 'processingUserMsgId'> | undefined,
+  meta: Pick<SessionMeta, 'machineId' | 'processingUserMsgId' | 'lastHandledUserMsgId'> | undefined,
   machineId: string,
-  userTurnId: string
+  userTurnId: string,
+  publishedHandoff = false
 ): boolean {
-  return meta?.machineId === machineId && meta.processingUserMsgId === userTurnId;
+  return (
+    meta?.machineId === machineId &&
+    (meta.processingUserMsgId === userTurnId ||
+      (publishedHandoff && !meta.processingUserMsgId && meta.lastHandledUserMsgId === userTurnId))
+  );
 }
 
 export function interruptedTurnContinuationId(interruptedTurnId: string): string {

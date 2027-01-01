@@ -7268,6 +7268,7 @@ export class MessageHandler {
           target.assistantEntryId,
           {
             logger: this.logger,
+            targetUserTurnId: target.userTurnId,
             operationIds: updates.map(({ operationId }) => operationId),
             rejectInvalid: Boolean(backend.turnSettlement),
             editCallback: async (edits, assistantEntryId) => {
@@ -7351,6 +7352,7 @@ export class MessageHandler {
         contents,
         operationIds,
         targetAssistantEntryId: target.assistantEntryId,
+        targetUserTurnId: target.userTurnId,
         createId: () => target.assistantEntryId,
         now: () => new Date(getServerNow()).toISOString(),
         ...(modelInfo ? { model: modelInfo } : {}),

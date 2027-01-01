@@ -86,8 +86,8 @@ export const operationInboxLegacy = (options: {
       options.sql.decideTurn(options.workspaceId, options.owner, decision),
     pendingTurns: (sessionId: string) =>
       options.sql.pendingTurns(options.workspaceId, sessionId, options.owner),
-    interruptHandoff: (source: InboxTurnDecision) =>
-      options.sql.interruptHandoff(options.workspaceId, options.owner, source),
+    interruptHandoff: (source: InboxTurnDecision, resumeAfter: string | null = source.inputId) =>
+      options.sql.interruptHandoff(options.workspaceId, options.owner, source, resumeAfter),
     retainReleasedStop: (binding: InboxTurnBinding, cancelId?: string) =>
       options.sql.retainReleasedStop(options.workspaceId, options.owner, binding, cancelId),
     acknowledgeTurn: (decision: InboxTurnDecision) =>

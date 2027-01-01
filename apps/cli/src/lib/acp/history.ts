@@ -225,6 +225,7 @@ export const handleACPUpdateMessage = async (
      */
     getCurrentSessionTurnId?: (sessionId: SessionId) => string | undefined;
     targetAssistantEntryId?: string;
+    targetUserTurnId?: string;
     allowAutonomousAssistantEntry?: boolean;
     rejectInvalid?: boolean;
     editCallback?: (
@@ -354,6 +355,7 @@ export const handleACPUpdateMessage = async (
           notifications: persistableBatch,
           ...(persistable.operationIds ? { operationIds: persistable.operationIds } : {}),
           ...(targetTurnId ? { targetAssistantEntryId: targetTurnId } : {}),
+          ...(callbacks?.targetUserTurnId ? { targetUserTurnId: callbacks.targetUserTurnId } : {}),
           ...(targetOnly ? { entryBound: true } : {}),
           createId,
           ...(model ? { model } : {}),

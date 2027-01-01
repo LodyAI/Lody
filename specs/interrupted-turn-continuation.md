@@ -1,7 +1,9 @@
 # Continuing Turns interrupted by a restart
 
 Status: draft
-Translation: pending
+Translation: current
+
+[中文](interrupted-turn-continuation.zh.md)
 
 ## Scenario
 
@@ -62,21 +64,19 @@ delay); `LODY-TURN-005` guards it.
 - Executed: a killed profile's `repo.sqlite3` holds the Session's history rows but no
   metadata row; with a seven-second delay before the kill a metadata row appears 5.2 s
   after the last history write and the Session is listed after restart.
-- Implementation: detection reads Session metadata only. Dispatch claims an input with
-  `processingUserMsgId`; every ending clears it except a process end. A crash leaves it, and
-  shutdown quiesce now leaves it too (skipping only the cancel bookkeeping: user turn
-  `canceled`, `lastHandledUserMsgId`, claim cleared) when the agent prompt was still running
-  and the user had not stopped it; a finished prompt doing bookkeeping is canceled as before.
-  The Inbox still retires the input. On restart the dispatch watcher re-dispatches the
-  claimed input; when its Inbox input has ended and `machineId` is this Machine,
-  `SessionExecutionService.continueInterruptedTurn` settles it like Stop instead of the
-  send-again failure, then `session/interrupted-turn-continuation.ts` appends one user turn
-  with text `continue`, author `{ kind: 'system' }`, id `lody-continue-<interrupted id>` and
-  the interrupted input's agent, model, mode, options, MCP and Role selection; ordinary
-  dispatch runs it. It is skipped for continuation ids (at most once), an existing
-  continuation, archived or deleted Sessions, a newer activated input or queued input. No
-  local table or schema is added. Other devices see the same metadata a crash leaves: the
-  Session idle with the input still claimed until this Machine starts again.
+- Ordinary dispatch identifies an interrupted prompt by the local Machine's
+  `processingUserMsgId` claim and the retired Inbox input. Shutdown retains the
+  claim only while an unstopped prompt is running. The Session can look idle
+  on other devices until the Machine restarts. On restart the CLI settles the
+  original input as canceled. The system input uses `lody-continue-<interrupted id>`
+  and keeps the Agent, model, mode, options, MCP and Role selection. Ordinary
+  dispatch runs it. A prior continuation, archive, deletion, newer activation
+  or queued message suppresses creation.
+- For a published Roost Steer, [Inbox settlement](../apps/cli/src/orchestration/README.md#roost-turn-settlement)
+  retains the original activation in the local interruption receipt. A late input or
+  a second restart can use that evidence after retirement. Stop and fresh requests
+  still take priority before submission. The [native recovery suite](../apps/cli/tests/roost-session-backend-contract-queries-part-2.test.ts)
+  reopens committed state and checks the actual prompts.
 - Limits: the conversation shows the `system`-authored `continue` like a human message (no
   distinct label yet). Automatic Inbox batches are not continued. Encrypted workspaces keep
   the send-again failure (Lody cannot sign the requester's intent). An orderly exit before

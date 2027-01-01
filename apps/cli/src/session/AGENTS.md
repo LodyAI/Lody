@@ -47,7 +47,7 @@ and the isolation of Roost reads alongside authorization, execution, and handove
   `missingHistoryUserMsgIds`, read legacy acknowledgements, and surface `chat_failed`.
 - Retire a terminal stale activation into `settledActivationUserMsgId`; never claim the
   marker or rewrite `latestUserMsgId`, and report settled only if none survives.
-- Preserve Inbox decisions and terminal history. Retry [settlement](../orchestration/README.md#roost-turn-settlement) without replay. Resend to rerun. Use each ID's last row and stop stalled repairs.
+- Preserve Inbox decisions, interruption evidence and terminal history. Retry [settlement](../orchestration/README.md#roost-turn-settlement) without replay. Resend to rerun. Use each ID's last row and stop stalled repairs.
   Honor [Rust completion receipts](README.md#rust-completion-receipts).
 - Use only `hasPendingUserTurnActivation`, never pointer comparisons.
 - Store cancel data in control, pointers in meta (`sessionCancelPolicy` gates durable interrupt).

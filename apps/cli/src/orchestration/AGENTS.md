@@ -76,11 +76,10 @@ Root/CLI rules apply; `specs/session-orchestration.md` owns behavior.
   Shared SQLite BUSY ends that pass and arms one scope-owned asynchronous retry; it never fences explicit admission.
   A launch that returns while its intent is still pending arms a scope-owned relaunch backoff
   (1 s doubling to 30 s); other wakes skip that intent, and a release in the same Session retries it at once.
-- Stop pauses queues. After release, only the latest target across engines qualifies.
-  Legacy Stop cancels execution. Fresh human/
-  Agent-chat clears pause; Host `automation` cannot and yields to humans. Never
-  revive canceled execution or discard prepared input. Automation release proof
-  requires an execution receipt, not input-ended.
+- Stop pauses queues. Only the latest release across engines qualifies.
+  Legacy Stop cancels execution. Only fresh human/Agent-chat clears pause.
+  Recheck restart inputs at admission and submission. Host `automation` yields to humans.
+  Preserve cancellations and prepared input. Automation release requires an execution receipt.
 - Fixed batch claims and submission fence precede synchronous transport start under the
   same gate, with no await between. Post-fence uncertainty never replays, including
   human-plus-batch stale-ACP recovery. Retry failed settlement only, never the request.

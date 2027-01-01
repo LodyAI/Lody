@@ -105,6 +105,67 @@ async function runInboxChild(root: string, source: string): Promise<string> {
 }
 
 describe('durable Operation inbox', () => {
+  it.each(['earlier', 'finished', 'paused', 'before submit', 'after submit'] as const)(
+    'orders a process continuation against other requesters (%s)',
+    (when) => {
+      const { sql, input, start, release } = fixture();
+      const other = { ...input, userId: 'other', inputId: 'other-request' };
+      const next: InboxInput = { ...input, inputId: 'lody-continue-user-1', kind: 'task' };
+      const completeOther = () => {
+        expect(sql.accept(other)).toBe(true);
+        expect(sql.begin(other, 'other-execution')).toBe(true);
+        sql.release({ ...other, executionId: 'other-execution', outcome: 'normal' });
+      };
+      if (when === 'earlier') completeOther();
+      start();
+      const reply = 'assistant:' + input.inputId;
+      sql.bindTurn(
+        input.workspaceId,
+        'owner',
+        {
+          sessionId: input.sessionId,
+          executionId: 'execution-1',
+          inputId: input.inputId,
+          assistantId: reply,
+          generation: 'g',
+        },
+        true
+      );
+      release();
+      if (when === 'finished') completeOther();
+      if (when === 'paused') expect(sql.pause(input, 'execution-1')).toBe(true);
+      const admitted = when !== 'finished' && when !== 'paused';
+      expect(sql.accept(next)).toBe(admitted);
+      if (!admitted) {
+        expect(sql.inputCanceled(input.workspaceId, input.sessionId, next.inputId)).toBe(true);
+        expect(sql.accept(next)).toBe(false);
+        return;
+      }
+      expect(sql.begin(next, 'continue')).toBe(true);
+      expect(sql.canSubmit(next, 'continue', 'owner')).toBe(true);
+      const target = (id: string) => sql.pauseTarget(input.workspaceId, input.sessionId, id);
+      expect(target(reply)?.executionId).toBe('execution-1');
+      expect(target('assistant:other')).toBeUndefined();
+      if (when === 'after submit')
+        sql.bindTurn(
+          input.workspaceId,
+          'owner',
+          {
+            sessionId: input.sessionId,
+            executionId: 'continue',
+            inputId: next.inputId,
+            assistantId: 'reply',
+            generation: 'g',
+          },
+          true
+        );
+      if (when === 'after submit') expect(target(reply)).toBeUndefined();
+      if (when !== 'earlier') {
+        expect(sql.accept(other)).toBe(true);
+        expect(sql.canSubmit(next, 'continue', 'owner')).toBe(when === 'after submit');
+      }
+    }
+  );
   it('automation cannot clear Stop or outrun a newly accepted human input', () => {
     const f = fixture();
     f.start();
@@ -935,6 +996,7 @@ describe('Inbox recovery and retained settlement', () => {
     const db = new Database(f.filename);
     try {
       db.exec('ALTER TABLE inbox_turn_history DROP COLUMN continued_by');
+      db.exec('ALTER TABLE inbox_turn_history DROP COLUMN resume_after');
       InboxSqlite.migrate(db);
       db.exec('BEGIN IMMEDIATE');
       f.sql['db'].pragma('busy_timeout = 0');

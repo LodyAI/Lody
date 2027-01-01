@@ -1,5 +1,18 @@
 import type { LodyOperationCompletion, LodyOperationItemTarget } from '@lody/shared';
-import type { InboxBatch } from './model';
+import type { InboxBatch, InboxInput } from './model';
+
+// The writer and the Inbox must recognize the same one-shot restart input.
+export const INTERRUPTED_TURN_CONTINUATION_ID_PREFIX = 'lody-continue-';
+export const restartSource = (id: string) =>
+  id.startsWith(INTERRUPTED_TURN_CONTINUATION_ID_PREFIX)
+    ? id.slice(INTERRUPTED_TURN_CONTINUATION_ID_PREFIX.length)
+    : undefined;
+export const restartsReply = (id: string | undefined, reply: string) => {
+  const source = id && restartSource(id);
+  return !!source && reply === `assistant:${source}`;
+};
+export const resumesInbox = (input: InboxInput) =>
+  (input.kind === 'human' || input.kind === 'task') && restartSource(input.inputId) === undefined;
 
 export type SessionFenceState = {
   revision: number;
@@ -8,8 +21,8 @@ export type SessionFenceState = {
   active_input: string | null;
 };
 /**
- * Stop pauses only automatic result wakes. Fresh human and Agent-chat inputs are
- * explicit instructions of the same rank: both are admitted and both clear pause.
+ * Only fresh instructions clear a pause. Repeated receipts keep their
+ * original disposition even if the session has since moved on.
  */
 export const inputAcceptance = (previousCanceled?: boolean): 'accept' | 'duplicate' | 'reject' =>
   previousCanceled !== undefined ? (previousCanceled ? 'reject' : 'duplicate') : 'accept';

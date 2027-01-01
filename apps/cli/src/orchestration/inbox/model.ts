@@ -27,6 +27,8 @@ export type InboxTurnBinding = {
 export type InboxTurnDecision = InboxTurnBinding & {
   /** Set only by the transaction that actually transfers an execution. */
   continuedBy?: string;
+  /** Producer activation covered by an interrupted, published handoff. */
+  resumeAfter?: string;
   status: 'handled' | 'failed' | 'canceled' | 'delivery_unknown';
   endedAt: number;
 };

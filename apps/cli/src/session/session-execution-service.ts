@@ -109,10 +109,12 @@ import { SYNC_CONFIRMATION_TIMEOUT_MS, withTimeout } from '@/lib/loro/timeout-ut
 import type { MemoryPressureEvictionResult } from '@/lib/session-gc-manager';
 import type { OperationInboxLegacy } from '@/orchestration/inbox/legacy';
 import { InboxExecutionRejected } from '@/orchestration/inbox/admission-failure';
+import { restartSource, restartsReply } from '@/orchestration/inbox/rules';
 import {
   batchHistoryMembers,
   batchPreview,
   type InboxBatch,
+  InboxAdmissionRejected,
   type InboxInput,
   type InboxScope,
   type InboxTurnBinding,
@@ -1586,11 +1588,31 @@ export class SessionExecutionService {
     this.onInboxReleased = onReleased;
     this.notificationWork = notificationWork;
   }
+  private async restartCanceled(
+    doc: SessionDocument,
+    meta: SessionMeta | undefined,
+    source: string
+  ) {
+    if (!meta?.lastCanceledTurn) return false;
+    const action = resolveSessionCancelAction(
+      meta,
+      undefined,
+      this.deps.machineId,
+      (await doc.getDocState())?.cancelRequest
+    );
+    return action.type === 'cancel'
+      ? action.turnId === this.getAssistantEntryIdForUserTurn(source)
+      : action.reason === 'awaiting-cancel-request';
+  }
   private async acceptPublishedInput(
     inbox: OperationInboxLegacy,
     doc: SessionDocument,
     input: InboxInput
   ) {
+    // A saved continuation may be rediscovered while startup Stop is still
+    // applying. Leave it pending until the matching request reaches the Inbox.
+    const source = restartSource(input.inputId);
+    if (source && (await this.restartCanceled(doc, await doc.getMetaState(), source))) return false;
     const backend = await createSessionBackend(doc);
     if (
       !backend.turnSettlement ||
@@ -4983,19 +5005,11 @@ export class SessionExecutionService {
     // History can lag the Stop request or a newer activation. Check intent last.
     const raw = await this.deps.workspaceDocument.repo.getDocMeta(getSessionRoomId(sessionId));
     const meta = raw?.meta as SessionMeta | undefined;
-    if (!isTurnInterruptedByProcessEnd(meta, this.deps.machineId, userTurnId)) return false;
-    const cancel = resolveSessionCancelAction(
-      meta,
-      undefined,
-      this.deps.machineId,
-      meta?.lastCanceledTurn ? (await sessionDoc.getDocState())?.cancelRequest : undefined
-    );
+    if (!isTurnInterruptedByProcessEnd(meta, this.deps.machineId, userTurnId, !!handoff))
+      return false;
     const plan = planInterruptedTurnContinuation({
       interruptedTurnId: userTurnId,
-      cancelRequested:
-        cancel.type === 'cancel'
-          ? cancel.turnId === this.getAssistantEntryIdForUserTurn(userTurnId)
-          : cancel.reason === 'awaiting-cancel-request',
+      cancelRequested: await this.restartCanceled(sessionDoc, meta, userTurnId),
       interruptedTurn: interrupted.state === 'ready' ? interrupted.turn : undefined,
       predecessorId: handoff?.predecessorId,
       meta: raw && !isLoroRepoDocDeleted(raw) ? meta : undefined,
@@ -7368,6 +7382,18 @@ export class SessionExecutionService {
       });
       return `halted-${error.reason}`;
     }
+    // A new input can overtake an admitted continuation before submit.
+    // No provider request failed. Retire the unstarted pair as canceled.
+    if (
+      error instanceof InboxAdmissionRejected &&
+      !runtime.promptStarted &&
+      runtime.userTurnId &&
+      restartSource(runtime.userTurnId)
+    ) {
+      this.decideTurnHistory(runtime, 'canceled');
+      runtime.notificationOutcome = { kind: 'cancelled' };
+      return 'cancelled';
+    }
     if (
       isSessionTurnCancelled(error) ||
       runtime.cancelFinalized ||
@@ -8186,8 +8212,22 @@ export class SessionExecutionService {
     if (!turnSettlement || this.operationInbox !== inbox) return 'unchanged';
     const before = await doc.getMetaState();
     const source = pending.at(-1);
-    const interrupted = source?.continuedBy ? inbox.interruptHandoff(source) : undefined;
-    if (interrupted) pending = [...pending, interrupted];
+    if (source?.continuedBy) {
+      // Persist publication evidence with the interruption. The input can
+      // arrive after its claim and every predecessor have already retired.
+      const predecessor = pending.find(
+        (d) =>
+          d.executionId === source.executionId &&
+          d.continuedBy &&
+          d.inputId === before?.latestUserMsgId
+      );
+      const resumeAfter =
+        before?.processingUserMsgId === source.continuedBy
+          ? (predecessor?.inputId ?? source.continuedBy)
+          : null;
+      const tail = inbox.interruptHandoff(source, resumeAfter);
+      if (tail) pending = [...pending, tail];
+    }
     let firstFailure: { cause: unknown } | undefined;
     let projectionPending = false;
     const observed = new Map<string, ObservedTurn>();
@@ -8215,21 +8255,19 @@ export class SessionExecutionService {
       }
     }
 
+    const owner = before?.processingUserMsgId ?? before?.lastHandledUserMsgId;
+    const tail = owner && observed.get(owner);
     if (
-      interrupted &&
-      before?.processingUserMsgId === interrupted.inputId &&
-      !unresolved.has(interrupted.executionId) &&
-      observed.get(interrupted.inputId)?.status === 'canceled' &&
-      !this.isInboxInputCanceled(sessionId, interrupted.inputId)
+      tail &&
+      tail.decision.resumeAfter &&
+      tail.status === 'canceled' &&
+      typeof tail.result === 'object' &&
+      tail.result.input === 'settled' &&
+      !unresolved.has(tail.decision.executionId) &&
+      !this.isInboxInputCanceled(sessionId, tail.decision.inputId)
     ) {
-      const predecessor = pending.find(
-        (d) =>
-          d.executionId === interrupted.executionId &&
-          d.continuedBy &&
-          d.inputId === before?.latestUserMsgId
-      );
-      await this.continueInterruptedTurn(sessionId, doc, interrupted.inputId, {
-        predecessorId: predecessor?.inputId,
+      await this.continueInterruptedTurn(sessionId, doc, tail.decision.inputId, {
+        predecessorId: tail.decision.resumeAfter,
       });
     }
 
@@ -11364,7 +11402,10 @@ export class SessionExecutionService {
                   );
                   const successor = this.turnControl.get(targetSessionId);
                   if (
-                    successor?.data.inboxOwner?.input?.inputId === `inbox:${target.executionId}`
+                    successor &&
+                    (successor.data.inboxOwner?.input?.inputId === `inbox:${target.executionId}` ||
+                      (!successor.data.promptStarted &&
+                        restartsReply(successor.data.userTurnId, targetTurnId)))
                   ) {
                     return {
                       _tag: 'RedirectToSuccessor',

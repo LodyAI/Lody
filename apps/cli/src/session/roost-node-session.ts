@@ -4839,17 +4839,25 @@ const createNodeServicesForLease = async (
             const { user } = plan;
             const reply = await readPrivateTurn(decision.assistantId);
             const assistant = reply.state === 'ready' ? reply.turn : undefined;
+            const unlinked = assistant?.role === 'assistant' && assistant.userTurnId === undefined;
             if (
               assistant &&
+              !unlinked &&
               (assistant.role !== 'assistant' || assistant.userTurnId !== decision.inputId)
             ) {
               result = 'superseded';
               return false;
             }
-            if (isEncryptedExecutionSession) {
+            if (isEncryptedExecutionSession || unlinked) {
               if (!assistant) return false;
               const visible = await lookupVisibleEntry(assistant.id);
               if (!visible || !isAuthoritativeExecutionPrimary(visible.primary)) return false;
+              // Older ACP fallback writes omitted the link. Only the retained
+              // binding in this generation can repair our own missing field.
+              if (unlinked && !isOwnedByLocal(visible.primary)) {
+                result = 'superseded';
+                return false;
+              }
             }
             // Either half can arrive first. A live writer leaves the reply to
             // ACP. Recovery can safely finish the verified pair in one commit.
@@ -4858,9 +4866,14 @@ const createNodeServicesForLease = async (
             // Timing alone can be written by teardown. Resolve pending work
             // from the same durable decision even when the reply already closed.
             if (assistant) {
+              if (unlinked)
+                after = after.map((entry) =>
+                  entry.id === assistant.id ? { ...entry, userTurnId: decision.inputId } : entry
+                );
               const seal =
                 assistant.workEnd === 'pending' ||
-                (assistant.workEnd === undefined && decision.continuedBy !== undefined);
+                (assistant.workEnd === undefined &&
+                  (unlinked || decision.continuedBy !== undefined));
               if (seal || !isAssistantTurnFinished(assistant)) {
                 after = planDomainHistoryAction(after, {
                   kind: 'finish-assistant',
@@ -4961,6 +4974,57 @@ const createNodeServicesForLease = async (
     return persisted;
   };
 
+  // Actions and ACP must select from the same ordered, writable rows.
+  // Keep foreign rows in place when a local reducer adds or removes entries.
+  const selectForWrite = async (
+    snapshot: QuerySnapshot,
+    localOnly: boolean,
+    select: (rows: readonly HistoryQueryRow[]) => number[]
+  ) => {
+    const rows = localOnly
+      ? await filterLocalOwnedDispatchRows(roostHistory, snapshot.rows)
+      : snapshot.rows;
+    const owned = localOnly ? new Set(rows.map((row) => row.entry.id)) : undefined;
+    const query = owned
+      ? snapshot.query.filter((_, i) => owned.has(snapshot.rows[i]!.entry.id))
+      : snapshot.query;
+    const entries = await readIndexedEntries(
+      roostHistory,
+      select(query).map((i) => rows[i]!)
+    );
+    const bodies = new Map(entries.map((entry) => [entry.id, entry as SessionHistoryInput]));
+    const before = query.map((row) => bodies.get(row.id as string) ?? (row as SessionHistoryInput));
+    const commit = (
+      next: readonly SessionHistoryInput[],
+      operationId: string,
+      changes?: readonly AgentHistoryMutationPath[],
+      receipts?: readonly AgentReceiptSpec[],
+      textAppends?: readonly AgentHistoryTextAppend[]
+    ) => {
+      if (next.length === before.length && next.every((entry, i) => entry.id === before[i]?.id)) {
+        const changed = next.filter((entry, i) => !equal(entry, before[i]));
+        const originals = changed.map(({ id }) => {
+          const body = bodies.get(id);
+          if (!body)
+            throw new HistoryWriteError([{ path: ['history'], code: 'unselected_change' }]);
+          return body;
+        });
+        return commitTurnChanges(originals, changed, operationId, receipts, textAppends, changes);
+      }
+      if (!owned) return commitSparseHistory(snapshot, next, bodies, operationId, receipts);
+      const replacements = new Map(next.map((entry) => [entry.id, entry]));
+      const combined: SessionHistoryInput[] = [];
+      for (const row of snapshot.query) {
+        const id = row.id as string;
+        const entry = owned.has(id) ? replacements.get(id) : (row as SessionHistoryInput);
+        if (entry) combined.push(entry);
+      }
+      for (const entry of next) if (!owned.has(entry.id)) combined.push(entry);
+      return commitSparseHistory(snapshot, combined, bodies, operationId, receipts);
+    };
+    return { before, commit };
+  };
+
   const commands: SessionHistoryCommands = {
     async applyHistoryAction(action) {
       let matched = false;
@@ -4973,7 +5037,13 @@ const createNodeServicesForLease = async (
           ? prepareMemberSnapshot()
           : prepareQuerySnapshot();
       const selectPermission = prepareInspection<SessionEntry[]>();
-      await withWrites(`action:${operationDigest(action)}`, async () => {
+      const operationId = `action:${operationDigest(action)}`;
+      const applyToTurns = (before: SessionHistoryInput[]) => {
+        const result = planDomainHistoryAction(before as SessionEntry[], action);
+        matched = result.matched;
+        return commitTurnChanges(before, result.turns, operationId, [], undefined, result.changes);
+      };
+      await withWrites(operationId, async () => {
         if (action.kind === 'permission-request') {
           const before = selectPermission(async (index, checkpoint, source) => {
             const candidateFor = (row: RoostDispatchRow) => {
@@ -5035,17 +5105,7 @@ const createNodeServicesForLease = async (
             }
             return readIndexedEntries(source, selected);
           });
-          if (!before.length) return false;
-          const result = planDomainHistoryAction(before as never, action);
-          matched = result.matched;
-          return commitTurnChanges(
-            before,
-            result.turns as SessionHistoryInput[],
-            `action:${operationDigest(action)}`,
-            [],
-            undefined,
-            result.changes
-          );
+          return before.length ? applyToTurns(before) : false;
         }
         const target = historyActionTarget(action);
         if (target !== undefined) {
@@ -5054,111 +5114,18 @@ const createNodeServicesForLease = async (
             if (!visible || !isAuthoritativeExecutionPrimary(visible.primary)) return false;
           }
           const selected = await readPrivateTurn(target);
-          const before = selected.state === 'ready' ? [selected.turn as SessionHistoryInput] : [];
-          const result = planDomainHistoryAction(before as never, action);
-          matched = result.matched;
-          return commitTurnChanges(
-            before,
-            result.turns as SessionHistoryInput[],
-            `action:${operationDigest(action)}`,
-            [],
-            undefined,
-            result.changes
+          return applyToTurns(
+            selected.state === 'ready' ? [selected.turn as SessionHistoryInput] : []
           );
         }
-        const snapshot = await querySnapshot();
-        if (isEncryptedExecutionSession && LOCAL_OWNED_SWEEP_ACTIONS.has(action.kind)) {
-          const localRows = await filterLocalOwnedDispatchRows(roostHistory, snapshot.rows);
-          const localIdSet = new Set(localRows.map((row) => row.entry.id));
-          const indexMap: number[] = [];
-          const filteredQuery: HistoryQueryRow[] = [];
-          for (let i = 0; i < snapshot.rows.length; i += 1) {
-            if (localIdSet.has(snapshot.rows[i]!.entry.id)) {
-              indexMap.push(i);
-              filteredQuery.push(snapshot.query[i]!);
-            }
-          }
-          const selectedFiltered = selectHistoryActionRows(filteredQuery, action);
-          const bodyRows = selectedFiltered.map(
-            (filteredIndex) => snapshot.rows[indexMap[filteredIndex]!]!
-          );
-          const bodies = new Map(
-            (await readIndexedEntries(roostHistory, bodyRows)).map((entry) => [
-              entry.id,
-              entry as SessionHistoryInput,
-            ])
-          );
-          const filteredBefore = filteredQuery.map(
-            (row) => bodies.get(row.id as string) ?? (row as SessionHistoryInput)
-          );
-          const result = planDomainHistoryAction(filteredBefore as never, action);
-          matched = result.matched;
-          const filteredNext = result.turns as SessionHistoryInput[];
-          if (
-            filteredNext.length === filteredBefore.length &&
-            filteredNext.every((entry, i) => entry.id === filteredBefore[i]?.id)
-          ) {
-            const changed = filteredNext.flatMap((entry, i) =>
-              equal(entry, filteredBefore[i]) ? [] : [entry]
-            );
-            for (const entry of changed)
-              if (!bodies.has(entry.id))
-                throw new HistoryWriteError([{ path: ['history'], code: 'unselected_change' }]);
-            return commitTurnChanges(
-              changed.map((entry) => bodies.get(entry.id)!),
-              changed,
-              `action:${operationDigest(action)}`,
-              [],
-              undefined,
-              result.changes
-            );
-          }
-          const filteredNextById = new Map(filteredNext.map((entry) => [entry.id, entry]));
-          const next: SessionHistoryInput[] = [];
-          for (let i = 0; i < snapshot.rows.length; i += 1) {
-            const row = snapshot.query[i]!;
-            const id = row.id as string;
-            if (!localIdSet.has(id)) {
-              next.push(bodies.get(id) ?? (row as SessionHistoryInput));
-            } else {
-              const updated = filteredNextById.get(id);
-              if (updated) next.push(updated);
-            }
-          }
-          for (const entry of filteredNext) {
-            if (!localIdSet.has(entry.id)) next.push(entry);
-          }
-          return commitSparseHistory(snapshot, next, bodies, `action:${operationDigest(action)}`);
-        }
-        const selected = selectHistoryActionRows(snapshot.query, action);
-        const bodyRows = selected.map((index) => snapshot.rows[index]!);
-        const bodies = new Map(
-          (await readIndexedEntries(roostHistory, bodyRows)).map((entry) => [
-            entry.id,
-            entry as SessionHistoryInput,
-          ])
+        const { before, commit } = await selectForWrite(
+          await querySnapshot(),
+          isEncryptedExecutionSession && LOCAL_OWNED_SWEEP_ACTIONS.has(action.kind),
+          (query) => selectHistoryActionRows(query, action)
         );
-        const before = snapshot.query.map(
-          (row) => bodies.get(row.id as string) ?? (row as SessionHistoryInput)
-        );
-        const result = planDomainHistoryAction(before as never, action);
+        const result = planDomainHistoryAction(before as SessionEntry[], action);
         matched = result.matched;
-        const next = result.turns as SessionHistoryInput[];
-        if (next.length === before.length && next.every((entry, i) => entry.id === before[i]?.id)) {
-          const changed = next.flatMap((entry, i) => (equal(entry, before[i]) ? [] : [entry]));
-          for (const entry of changed)
-            if (!bodies.has(entry.id))
-              throw new HistoryWriteError([{ path: ['history'], code: 'unselected_change' }]);
-          return commitTurnChanges(
-            changed.map((entry) => bodies.get(entry.id)!),
-            changed,
-            `action:${operationDigest(action)}`,
-            [],
-            undefined,
-            result.changes
-          );
-        }
-        return commitSparseHistory(snapshot, next, bodies, `action:${operationDigest(action)}`);
+        return commit(result.turns, operationId, result.changes);
       });
       return { matched };
     },
@@ -5648,32 +5615,16 @@ const createNodeServicesForLease = async (
               anyChanged = true;
             }
             if (!pending.length) continue;
-            const position = input.targetAssistantEntryId
-              ? positionById.get(input.targetAssistantEntryId)
-              : undefined;
-            const cached =
-              position !== undefined
-                ? entries[position]
-                : input.targetAssistantEntryId
-                  ? pageEntries.get(input.targetAssistantEntryId)?.turn
-                  : undefined;
-            const selected = cached
-              ? { state: 'ready' as const, turn: cached }
-              : input.targetAssistantEntryId
-                ? await readPrivateTurn(input.targetAssistantEntryId)
-                : undefined;
-            let snapshot: QuerySnapshot | undefined;
-            let localBatchIdSet: Set<string> | undefined;
-            const bodies = new Map<string, SessionHistoryInput>();
+            let selection: Awaited<ReturnType<typeof selectForWrite>> | undefined;
             let before: SessionHistoryInput[];
             if (input.targetAssistantEntryId) {
+              const selected = await readPrivateTurn(input.targetAssistantEntryId);
               before =
-                selected?.state === 'ready' && selected.turn.role === 'assistant'
-                  ? [selected.turn as SessionHistoryInput]
+                selected.state === 'ready' && selected.turn.role === 'assistant'
+                  ? [selected.turn]
                   : [];
-              for (const entry of before) bodies.set(entry.id, entry);
             } else {
-              snapshot = await querySnapshot(anyChanged);
+              const snapshot = await querySnapshot(anyChanged);
               const pendingNotifications = pending.flatMap((event) =>
                 event.kind === 'notification' ? [event.value] : []
               );
@@ -5695,47 +5646,14 @@ const createNodeServicesForLease = async (
                   if (event.value.type === 'subagent_task') tasks.add(event.value.taskId);
                 }
               }
-              if (isEncryptedExecutionSession) {
-                const localRows = await filterLocalOwnedDispatchRows(roostHistory, snapshot.rows);
-                localBatchIdSet = new Set(localRows.map((row) => row.entry.id));
-                const indexMap: number[] = [];
-                const filteredQuery: HistoryQueryRow[] = [];
-                for (let i = 0; i < snapshot.rows.length; i += 1) {
-                  if (localBatchIdSet.has(snapshot.rows[i]!.entry.id)) {
-                    indexMap.push(i);
-                    filteredQuery.push(snapshot.query[i]!);
-                  }
-                }
-                const positions = selectAgentHistoryRows(filteredQuery, {
+              selection = await selectForWrite(snapshot, isEncryptedExecutionSession, (query) =>
+                selectAgentHistoryRows(query, {
                   toolCallIds: tools,
                   taskIds: tasks,
                   runs: dependencies.flatMap((target) => target.runs),
-                });
-                const selectedBodies = await readIndexedEntries(
-                  roostHistory,
-                  positions.map((index) => snapshot!.rows[indexMap[index]!]!)
-                );
-                for (const entry of selectedBodies)
-                  bodies.set(entry.id, entry as SessionHistoryInput);
-                before = filteredQuery.map(
-                  (row) => bodies.get(row.id as string) ?? (row as SessionHistoryInput)
-                );
-              } else {
-                const positions = selectAgentHistoryRows(snapshot.query, {
-                  toolCallIds: tools,
-                  taskIds: tasks,
-                  runs: dependencies.flatMap((target) => target.runs),
-                });
-                const selectedBodies = await readIndexedEntries(
-                  roostHistory,
-                  positions.map((index) => snapshot!.rows[index]!)
-                );
-                for (const entry of selectedBodies)
-                  bodies.set(entry.id, entry as SessionHistoryInput);
-                before = snapshot.query.map(
-                  (row) => bodies.get(row.id as string) ?? (row as SessionHistoryInput)
-                );
-              }
+                })
+              );
+              before = selection.before;
             }
             const planned = planAgentHistoryMutation(before, pending, input.model, {
               ...(input.createId ? { createId: input.createId } : {}),
@@ -5747,49 +5665,45 @@ const createNodeServicesForLease = async (
               summarizeSuccessfulCommands: true,
             });
             const next = planned.history;
-            if (
+            if (selection) {
+              await selection.commit(
+                next,
+                operationId,
+                planned.changes,
+                receipts,
+                planned.textAppends
+              );
+            } else if (
               next.length === before.length &&
-              next.every((entry, index) => entry.id === before[index]?.id)
+              next.every((entry, i) => entry.id === before[i]?.id)
             ) {
-              const changed = next.filter((entry, index) => !equal(entry, before[index]));
-              for (const entry of changed)
-                if (!bodies.has(entry.id))
-                  throw new HistoryWriteError([{ path: ['history'], code: 'unselected_change' }]);
               await commitTurnChanges(
-                changed.map((entry) => bodies.get(entry.id)!),
-                changed,
+                before,
+                next,
                 operationId,
                 receipts,
                 planned.textAppends,
                 planned.changes
               );
             } else {
-              const current = snapshot ?? (await querySnapshot(anyChanged));
+              const bodies = new Map(before.map((entry) => [entry.id, entry]));
+              const current = await querySnapshot(anyChanged);
               const replacements = new Map(next.map((entry) => [entry.id, entry]));
-              let combined: SessionHistoryInput[];
-              if (input.targetAssistantEntryId) {
-                combined = current.query.map(
-                  (row) => replacements.get(row.id as string) ?? (row as SessionHistoryInput)
+              const combined = current.query.map(
+                (row) => replacements.get(row.id as string) ?? (row as SessionHistoryInput)
+              );
+              for (const entry of next) {
+                if (current.rows.some((row) => row.entry.id === entry.id)) continue;
+                // The gate can release ACP before openAssistantTurn succeeds.
+                // Commit the captured pair with its first output, never by ID inference.
+                combined.push(
+                  turnSettlement &&
+                    input.targetUserTurnId &&
+                    entry.id === input.targetAssistantEntryId &&
+                    entry.role === 'assistant'
+                    ? { ...entry, userTurnId: input.targetUserTurnId, workEnd: 'pending' }
+                    : entry
                 );
-                for (const entry of next)
-                  if (!current.rows.some((row) => row.entry.id === entry.id)) combined.push(entry);
-              } else if (localBatchIdSet) {
-                combined = [];
-                for (let i = 0; i < current.rows.length; i += 1) {
-                  const row = current.query[i]!;
-                  const id = row.id as string;
-                  if (!localBatchIdSet.has(id)) {
-                    combined.push(bodies.get(id) ?? (row as SessionHistoryInput));
-                  } else {
-                    const updated = replacements.get(id);
-                    if (updated) combined.push(updated);
-                  }
-                }
-                for (const entry of next) {
-                  if (!localBatchIdSet.has(entry.id)) combined.push(entry);
-                }
-              } else {
-                combined = [...next];
               }
               await commitSparseHistory(current, combined, bodies, operationId, receipts);
             }
