@@ -107,6 +107,8 @@ pub const WORKSPACE_CMD_MAX_GROUP_PROJECTS: usize = 64;
 pub const WORKSPACE_CMD_MAX_BOT_WORK_ITEMS: usize = 16;
 /// Maximum options carried by one `InteractionRow`.
 pub const WORKSPACE_CMD_MAX_INTERACTION_OPTIONS: usize = 16;
+/// Maximum UTF-8 bytes for a sanitized `InteractionRow.tool_call` payload.
+pub const WORKSPACE_CMD_MAX_INTERACTION_TOOL_CALL_BYTES: usize = 32 * 1024;
 /// Maximum entries in a `settings/change` map or `catalog/{create,update}` fields object.
 pub const WORKSPACE_CMD_MAX_FIELD_ENTRIES: usize = 64;
 /// Maximum UTF-8 bytes for a serialized `settings/change` or `catalog/*` field value.
@@ -284,13 +286,17 @@ pub struct InteractionOptionRow {
 
 /// Secret-free pending interaction row carrying an opaque keyed-MAC `binding_token`.
 ///
-/// Deliberately excludes raw runtime CAS tuples (`toolCallId`, `userTurnId`,
-/// `assistantId`, `generation`), tool inputs, outputs, and secrets.
+/// Deliberately excludes raw runtime CAS tuples (`userTurnId`, `assistantId`,
+/// `generation`), tool outputs, and secrets. Optional `turn_id` and sanitized
+/// display-only `tool_call` (including AskUserQuestion `_meta` and plan context)
+/// are attached when provided by the interaction source.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InteractionRow {
     pub request_id: String,
     pub binding_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -301,6 +307,8 @@ pub struct InteractionRow {
     pub deadline_ms: Option<u64>,
     #[serde(default)]
     pub context_complete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call: Option<Value>,
 }
 
 impl InteractionRow {
@@ -324,6 +332,14 @@ impl InteractionRow {
                 .ok_or(Error::Unconfirmed)?;
             validate_id(request_id, WORKSPACE_CMD_MAX_ID_BYTES)?;
             validate_id(binding_token, WORKSPACE_CMD_MAX_TOKEN_BYTES)?;
+            let turn_id = match obj.get("turnId") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let s = v.as_str().ok_or(Error::Unconfirmed)?;
+                    validate_id(s, WORKSPACE_CMD_MAX_ID_BYTES)?;
+                    Some(String::from(s))
+                }
+            };
             let requested_at_ms = obj
                 .get("requestedAtMs")
                 .and_then(Value::as_u64)
@@ -373,15 +389,30 @@ impl InteractionRow {
                 .get("contextComplete")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let tool_call = match obj.get("toolCall") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    if !v.is_object() {
+                        return Err(Error::Unconfirmed);
+                    }
+                    let encoded = serde_json::to_vec(v).map_err(|_| Error::Unconfirmed)?;
+                    if encoded.len() > WORKSPACE_CMD_MAX_INTERACTION_TOOL_CALL_BYTES {
+                        return Err(Error::Unconfirmed);
+                    }
+                    Some(v.clone())
+                }
+            };
             rows.push(Self {
                 request_id: String::from(request_id),
                 binding_token: String::from(binding_token),
+                turn_id,
                 title,
                 kind,
                 options,
                 requested_at_ms,
                 deadline_ms,
                 context_complete,
+                tool_call,
             });
         }
         rows.sort_by(|a, b| {

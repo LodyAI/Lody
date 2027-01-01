@@ -49,6 +49,7 @@ export interface CanonicalProjectGroupMemberBranch {
 
 export type CanonicalCreateSessionSource =
   | { readonly kind: 'project'; readonly projectId: string }
+  | { readonly kind: 'githubRepo'; readonly repoFullName: string }
   | {
       readonly kind: 'projectGroup';
       readonly projectGroupId: string;
@@ -60,6 +61,7 @@ export interface CanonicalCreateSessionParams {
   readonly source: CanonicalCreateSessionSource;
   readonly title?: string;
   readonly baseBranch?: string;
+  readonly useWorktree?: boolean;
 }
 
 export interface CanonicalWorkspaceTarget {
@@ -181,6 +183,7 @@ export interface CanonicalInteractionRespondParams {
   readonly bindingToken: string;
   readonly answer: CanonicalInteractionAnswer;
   readonly notes?: string;
+  readonly meta?: Readonly<Record<string, unknown>>;
 }
 
 export interface CanonicalInteractionRespondResult {
@@ -230,10 +233,12 @@ export interface CanonicalWorkspaceSubmitParams {
 
 export interface CanonicalWorkspaceInputTransport {
   /**
-   * When true (plaintext cloud Round 1), only direct `send` and `steer` on
-   * existing Roost sessions without attachments route through canonical
-   * `input/submit`; session creation, attachments, queue, and interrupt-and-send
-   * stay on the existing Roost path.
+   * When true (plaintext cloud), `send`, `steer`, `queue`, and `interruptAndSend`
+   * (including raw-source attachments) on existing plaintext Roost sessions, plus
+   * supported atomic `createSession` first-turn submits without attachments, route
+   * through canonical `input/submit`; unsupported creation sources, creation with
+   * attachments, ready-only attachments, and legacy/E2EE sessions stay on the
+   * existing Roost path.
    */
   readonly cloudDirectOnly?: boolean;
   submit(
@@ -334,12 +339,14 @@ export interface CanonicalInteractionOptionRow {
 export interface CanonicalInteractionRow {
   readonly requestId: string;
   readonly bindingToken: string;
+  readonly turnId?: string;
   readonly title?: string;
   readonly kind?: string;
   readonly options: readonly CanonicalInteractionOptionRow[];
   readonly requestedAtMs: number;
   readonly deadlineMs: number | null;
   readonly contextComplete: boolean;
+  readonly toolCall?: Readonly<Record<string, unknown>>;
 }
 
 export type CanonicalBotKind = 'primary' | 'specialist';

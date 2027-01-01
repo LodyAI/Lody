@@ -7,7 +7,12 @@ import { getSessionRoomId, type SessionId, type SessionMeta, type WorkspaceId } 
 import { sessionMetaCacheAtom } from '../src/atoms/doc-meta';
 import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
 import { usePermissionResponse } from '../src/hooks/use-permission-response';
+import {
+  usePendingInteractions,
+  type InteractionQueue,
+} from '../src/components/sessions/use-pending-interactions';
 import { setCanonicalWorkspaceTransportProvider } from '../src/providers/canonical-app-server-registry';
+import { createAskUserQuestionPermissionOutcome, type MachineId } from '@lody/shared';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -244,5 +249,315 @@ describe('usePermissionResponse canonical transport', () => {
     expect(watchInteractions).not.toHaveBeenCalled();
     expect(respondInteraction).not.toHaveBeenCalled();
     expect(respondSessionPermission).toHaveBeenCalledTimes(1);
+  });
+
+  it('forwards AskUserQuestion _meta on canonical reply and bypasses canonical for E2EE workspaces', async () => {
+    const respondSessionPermission = vi.fn(async () => {});
+    const respondInteraction = vi.fn(async () => ({
+      requestId: 'req-ask',
+      outcome: 'accepted' as const,
+    }));
+    setCanonicalWorkspaceTransportProvider({
+      createHistoryTransport: () => null,
+      createInputTransport: () => ({
+        submit: async () => 'accepted',
+        lookupReceipt: async () => 'unknown',
+        stopTurn: async () => 'applied',
+        stageAttachments: async () => {},
+        cancelAttachmentStaging: async () => false,
+        respondInteraction,
+      }),
+      createWorkspaceDataTransport: () => ({
+        readRuntimeState: async () => null,
+        watchWorkspaceCatalog: async () => ({ close: vi.fn() }),
+        watchMachineFlock: async () => ({ close: vi.fn() }),
+        watchSchedules: async () => ({ close: vi.fn() }),
+        watchBots: async () => ({ close: vi.fn() }),
+        watchInteractions: async () => ({ close: vi.fn() }),
+        readSessionMeta: async () => null,
+      }),
+    });
+
+    const plainApi = mountHook({
+      workspaceId: 'ws-plain-ask' as WorkspaceId,
+      contentMode: 'plaintext',
+      writer: { respondSessionPermission },
+    } as unknown as WorkspaceRuntime);
+
+    const askOutcome = createAskUserQuestionPermissionOutcome(
+      'answer',
+      { env: 'Staging' },
+      'claude'
+    );
+    await plainApi.respondToPermission('s-1' as SessionId, 'req-ask', askOutcome, {
+      bindingToken: 'bt_ask_token',
+    });
+    expect(respondInteraction).toHaveBeenCalledWith({
+      sessionId: 's-1',
+      requestId: 'req-ask',
+      bindingToken: 'bt_ask_token',
+      answer: { kind: 'select', optionIds: ['answer'] },
+      meta: { claudeCode: { askUserQuestion: { answers: { env: 'Staging' } } } },
+    });
+    expect(respondSessionPermission).not.toHaveBeenCalled();
+
+    // E2EE workspaces must stay on writer (signed intent), never canonical plaintext transport.
+    const e2eeApi = mountHook({
+      workspaceId: 'ws-e2ee-ask' as WorkspaceId,
+      contentMode: 'e2ee',
+      writer: { respondSessionPermission },
+    } as unknown as WorkspaceRuntime);
+    await e2eeApi.respondToPermission('s-1' as SessionId, 'req-e2ee', askOutcome, {
+      bindingToken: 'bt_ignored',
+    });
+    expect(respondSessionPermission).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('usePendingInteractions canonical plaintext cloud flow', () => {
+  it('streams approvals and AskUserQuestion prompts via watchInteractions and replies via interaction/respond with _meta', async () => {
+    const legacyRequest = vi.fn();
+    const respondInteraction = vi.fn(async () => ({
+      requestId: 'req-cloud-ask',
+      outcome: 'accepted' as const,
+    }));
+    const closeWatch = vi.fn();
+    let emitEvent!: (event: {
+      kind: 'snapshot' | 'replace' | 'upsert';
+      revision: number;
+      consistency: 'live';
+      items: Array<{
+        requestId: string;
+        bindingToken: string;
+        turnId?: string;
+        title?: string;
+        kind?: string;
+        options: Array<{ optionId: string; name: string; kind: string }>;
+        requestedAtMs: number;
+        deadlineMs: number | null;
+        contextComplete: boolean;
+        toolCall?: Record<string, unknown>;
+      }>;
+    }) => void;
+
+    setCanonicalWorkspaceTransportProvider({
+      createHistoryTransport: () => null,
+      createInputTransport: () => ({
+        cloudDirectOnly: true,
+        submit: async () => 'accepted',
+        lookupReceipt: async () => 'unknown',
+        stopTurn: async () => 'applied',
+        stageAttachments: async () => {},
+        cancelAttachmentStaging: async () => false,
+        respondInteraction,
+      }),
+      createWorkspaceDataTransport: () => ({
+        readRuntimeState: async () => null,
+        watchWorkspaceCatalog: async () => ({ close: vi.fn() }),
+        watchMachineFlock: async () => ({ close: vi.fn() }),
+        watchSchedules: async () => ({ close: vi.fn() }),
+        watchBots: async () => ({ close: vi.fn() }),
+        watchInteractions: async (_sessionId, onEvent) => {
+          emitEvent = onEvent as typeof emitEvent;
+          onEvent({
+            kind: 'snapshot',
+            revision: 1,
+            consistency: 'live',
+            items: [
+              {
+                requestId: 'req-cloud-ask',
+                bindingToken: 'bt_cloud_ask_1',
+                turnId: 'asst-cloud-1',
+                title: 'Choose deploy target',
+                kind: 'other',
+                options: [
+                  { optionId: 'answer', name: 'Submit', kind: 'allow_once' },
+                  { optionId: 'cancel', name: 'Cancel', kind: 'reject_once' },
+                ],
+                requestedAtMs: 1_760_000_000_000,
+                deadlineMs: null,
+                contextComplete: true,
+                toolCall: {
+                  type: 'tool_call',
+                  toolCallId: 'tc-ask-1',
+                  title: 'Choose deploy target',
+                  kind: 'other',
+                  status: 'pending',
+                  permissionRequest: {
+                    requestId: 'req-cloud-ask',
+                    options: [
+                      { optionId: 'answer', name: 'Submit', kind: 'allow_once' },
+                      { optionId: 'cancel', name: 'Cancel', kind: 'reject_once' },
+                    ],
+                    _meta: {
+                      claudeCode: {
+                        askUserQuestion: {
+                          questions: [
+                            {
+                              id: 'target',
+                              header: 'Target',
+                              question: 'Deploy where?',
+                              options: [{ label: 'Staging' }, { label: 'Production' }],
+                            },
+                          ],
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            ],
+          });
+          return { close: closeWatch };
+        },
+        readSessionMeta: async () => null,
+      }),
+    });
+
+    const runtime = {
+      workspaceId: 'jx7plaincloud' as WorkspaceId,
+      contentMode: 'plaintext',
+      requestSessionInteractions: legacyRequest,
+    } as unknown as WorkspaceRuntime;
+
+    let queue: InteractionQueue | undefined;
+    const Probe = () => {
+      queue = usePendingInteractions({
+        runtime,
+        machineId: 'm_remote_a' as MachineId,
+        sessionId: 's-cloud-1' as SessionId,
+        userId: 'cloud-user-1',
+        historyBackend: 'roost',
+        supported: true,
+        visible: true,
+        connection: 'online',
+        status: 'requestPermission',
+      });
+      return null;
+    };
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(createElement(Probe));
+    });
+
+    expect(legacyRequest).not.toHaveBeenCalled();
+    expect(queue?.pending).toHaveLength(1);
+    const entry = queue!.pending[0]!;
+    expect(entry.turnId).toBe('asst-cloud-1');
+    expect(entry.bindingToken).toBe('bt_cloud_ask_1');
+    expect(entry.askQuestionMeta?.source).toBe('claude');
+    expect(entry.askQuestionMeta?.questions[0]?.header).toBe('Target');
+
+    // Upsert merges a second approval alongside the AskUserQuestion without dropping it.
+    await act(async () => {
+      emitEvent({
+        kind: 'upsert',
+        revision: 2,
+        consistency: 'live',
+        items: [
+          {
+            requestId: 'req-cloud-exec',
+            bindingToken: 'bt_cloud_exec_2',
+            turnId: 'asst-cloud-1',
+            title: 'Run cargo test',
+            kind: 'execute',
+            options: [{ optionId: 'allow_once', name: 'Allow', kind: 'allow_once' }],
+            requestedAtMs: 1_760_000_001_000,
+            deadlineMs: null,
+            contextComplete: true,
+          },
+        ],
+      });
+    });
+    expect(queue?.pending.map((p) => p.permission.requestId)).toEqual([
+      'req-cloud-ask',
+      'req-cloud-exec',
+    ]);
+
+    const outcome = createAskUserQuestionPermissionOutcome(
+      'answer',
+      { target: 'Staging' },
+      entry.askQuestionMeta!
+    );
+    await act(async () => {
+      await queue!.respond(entry, outcome);
+    });
+
+    expect(respondInteraction).toHaveBeenCalledWith({
+      sessionId: 's-cloud-1',
+      requestId: 'req-cloud-ask',
+      bindingToken: 'bt_cloud_ask_1',
+      answer: { kind: 'select', optionIds: ['answer'] },
+      meta: { claudeCode: { askUserQuestion: { answers: { target: 'Staging' } } } },
+    });
+    expect(queue?.pending.map((p) => p.permission.requestId)).toEqual(['req-cloud-exec']);
+    expect(legacyRequest).not.toHaveBeenCalled();
+  });
+
+  it('falls back to legacy requestSessionInteractions when canonical watchInteractions returns unsupported', async () => {
+    const legacyRequest = vi.fn(async () => ({
+      type: 'session/list-interactions_response' as const,
+      sessionId: 's-cloud-fallback',
+      pending: [],
+    }));
+    setCanonicalWorkspaceTransportProvider({
+      createHistoryTransport: () => null,
+      createInputTransport: () => ({
+        cloudDirectOnly: true,
+        submit: async () => 'accepted',
+        lookupReceipt: async () => 'unknown',
+        stopTurn: async () => 'applied',
+        stageAttachments: async () => {},
+        cancelAttachmentStaging: async () => false,
+        respondInteraction: async () => ({ requestId: 'r', outcome: 'accepted' }),
+      }),
+      createWorkspaceDataTransport: () => ({
+        readRuntimeState: async () => null,
+        watchWorkspaceCatalog: async () => ({ close: vi.fn() }),
+        watchMachineFlock: async () => ({ close: vi.fn() }),
+        watchSchedules: async () => ({ close: vi.fn() }),
+        watchBots: async () => ({ close: vi.fn() }),
+        watchInteractions: async () => {
+          throw Object.assign(new Error('unsupported'), { code: 'unsupported' });
+        },
+        readSessionMeta: async () => null,
+      }),
+    });
+
+    const runtime = {
+      workspaceId: 'jx7plaincloud' as WorkspaceId,
+      contentMode: 'plaintext',
+      requestSessionInteractions: legacyRequest,
+    } as unknown as WorkspaceRuntime;
+
+    const Probe = () => {
+      usePendingInteractions({
+        runtime,
+        machineId: 'm_remote_a' as MachineId,
+        sessionId: 's-cloud-fallback' as SessionId,
+        userId: 'cloud-user-1',
+        historyBackend: 'roost',
+        supported: true,
+        visible: true,
+        connection: 'online',
+        status: 'requestPermission',
+      });
+      return null;
+    };
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(createElement(Probe));
+    });
+    await vi.waitFor(() => {
+      expect(legacyRequest).toHaveBeenCalledWith('m_remote_a', 's-cloud-fallback', 'cloud-user-1', {
+        action: 'list',
+      });
+    });
   });
 });

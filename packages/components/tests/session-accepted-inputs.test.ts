@@ -3551,4 +3551,238 @@ describe('Phase 3C legacy IndexedDB outbox drain & reconciliation', () => {
       { inputId: 'cloud-raw-att-queue', mode: 'queue', attachmentCount: 1 },
     ]);
   });
+
+  it('plaintext cloud new-session first message routes LocalProject, GithubRepo, and ParentSession through canonical input/submit(createSession) without legacy upsertDocMeta', async () => {
+    const factory = new IDBFactory();
+    vi.stubGlobal('indexedDB', factory);
+    vi.stubGlobal('IDBKeyRange', IDBKeyRange);
+    vi.stubGlobal('navigator', {
+      locks: {
+        request: async (
+          _name: string,
+          _opts: unknown,
+          fn: () => Promise<unknown>
+        ): Promise<unknown> => fn(),
+      },
+    });
+
+    const canonicalSubmitted: Array<Record<string, unknown>> = [];
+    const legacyUpsertDocMeta = vi.fn(async () => {});
+    const legacyAccepted: string[] = [];
+
+    setCanonicalWorkspaceTransportProvider({
+      createHistoryTransport: () => null,
+      createInputTransport: () => ({
+        cloudDirectOnly: true,
+        submit: vi.fn(async (params) => {
+          canonicalSubmitted.push(params as unknown as Record<string, unknown>);
+          return 'accepted';
+        }),
+        lookupReceipt: vi.fn(async () => 'accepted'),
+        stopTurn: vi.fn(async () => 'applied'),
+        stageAttachments: vi.fn(async () => {}),
+        cancelAttachmentStaging: vi.fn(async () => true),
+      }),
+    });
+    cleanup.push(() => setCanonicalWorkspaceTransportProvider(null));
+
+    const fakeStore = {
+      getState: () => ({ mq: [] }),
+      commitState: async () => {},
+      history: { indexOf: () => -1, turn: () => undefined },
+      sessionData: {
+        history: { readTurn: async () => ({ state: 'missing' as const }) },
+        inputAcceptance: {
+          targetMachineId: 'm_cloud_1',
+          accept: async (entry: { id: string }) => {
+            legacyAccepted.push(entry.id);
+            return { status: 'accepted' as const, turnId: entry.id, active: true };
+          },
+          acceptAndDispatch: async (entry: { id: string }) => {
+            legacyAccepted.push(entry.id);
+            return { status: 'accepted' as const, turnId: entry.id, active: true };
+          },
+          lookup: async () => ({ status: 'unobserved' as const }),
+        },
+      },
+      dispose: () => {},
+    };
+    const resources = createSessionSendResources({
+      acquire: async () => fakeStore as never,
+      releaseRef: () => {},
+    });
+
+    const runtime = {
+      workspaceId: 'jx7plaincloud',
+      contentMode: 'plaintext',
+      writer: {
+        upsertDocMeta: legacyUpsertDocMeta,
+      },
+      repo: {
+        getDocMeta: async (roomId: string) =>
+          roomId ===
+          getMachineRoomId('m_cloud_1' as NonNullable<PendingSessionSend['targetMachineId']>)
+            ? {
+                meta: {
+                  id: 'm_cloud_1',
+                  protocolCapabilities: { ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES },
+                },
+              }
+            : undefined,
+      },
+      sendResources: resources,
+    } as unknown as WorkspaceRuntime;
+
+    const owner = createWorkspaceAcceptedInputs({
+      runtime,
+      accountId: 'source-user',
+      workspaceId: 'jx7plaincloud',
+      idbFactory: factory,
+      visible: async () => false,
+    });
+    (runtime as { pendingSends?: unknown }).pendingSends = {
+      hasSession: () => false,
+      enqueue: owner.enqueue,
+    };
+    cleanup.push(async () => {
+      await owner.dispose();
+      await resources.dispose();
+    });
+
+    // 1. LocalProject creation (agentConfigId lives on creation meta, as in chat-landing.tsx).
+    const localCreation = {
+      id: 'new-sess-local' as SessionId,
+      machineId: 'm_cloud_1',
+      userId: 'source-user',
+      agentConfigId: 'agent-codex-1',
+      agentRoleId: 'role-1',
+      agentRoleRevision: 3,
+      historyBackend: 'roost',
+      title: 'Fix cloud tests',
+      project: {
+        kind: 'local',
+        localProjectId: 'lp-1',
+        branch: 'feat/cloud',
+        useWorktree: true,
+      },
+    } as unknown as SessionMeta;
+    await acceptSessionUserTurn(
+      runtime,
+      'new-sess-local' as SessionId,
+      send('turn-local-1', { sessionId: 'new-sess-local' as SessionId }).entry,
+      { kind: 'dispatch' },
+      localCreation
+    );
+
+    // 2. GithubRepo creation.
+    const githubCreation = {
+      id: 'new-sess-gh' as SessionId,
+      machineId: 'm_cloud_1',
+      userId: 'source-user',
+      agentConfigId: 'agent-claude-1',
+      historyBackend: 'roost',
+      title: 'Review PR',
+      project: {
+        kind: 'github',
+        repoFullName: 'LodyAI/lody',
+        branch: 'main',
+      },
+    } as unknown as SessionMeta;
+    await acceptSessionUserTurn(
+      runtime,
+      'new-sess-gh' as SessionId,
+      send('turn-gh-1', { sessionId: 'new-sess-gh' as SessionId }).entry,
+      { kind: 'dispatch' },
+      githubCreation
+    );
+
+    // 3. ParentSession (child tab) creation.
+    const childCreation = {
+      id: 'new-sess-child' as SessionId,
+      machineId: 'm_cloud_1',
+      userId: 'source-user',
+      agentConfigId: 'agent-claude-1',
+      historyBackend: 'roost',
+      parentSessionId: 'parent-sess-1',
+      title: 'Sub task',
+    } as unknown as SessionMeta;
+    await acceptSessionUserTurn(
+      runtime,
+      'new-sess-child' as SessionId,
+      send('turn-child-1', { sessionId: 'new-sess-child' as SessionId }).entry,
+      { kind: 'dispatch' },
+      childCreation
+    );
+
+    await vi.waitFor(() => {
+      expect(canonicalSubmitted).toHaveLength(3);
+    });
+    // Zero legacy Meta upsert happened before or during canonical cloud creation.
+    expect(legacyUpsertDocMeta).not.toHaveBeenCalled();
+    expect(legacyAccepted).toEqual([]);
+
+    expect(canonicalSubmitted[0]).toMatchObject({
+      sessionId: 'new-sess-local',
+      machineId: 'm_cloud_1',
+      inputId: 'turn-local-1',
+      mode: 'send',
+      runConfig: {
+        agentConfigId: 'agent-codex-1',
+        agentRoleId: 'role-1',
+        agentRoleRevision: 3,
+      },
+      createSession: {
+        source: { kind: 'project', projectId: 'lp-1' },
+        title: 'Fix cloud tests',
+        baseBranch: 'feat/cloud',
+        useWorktree: true,
+      },
+    });
+    expect(canonicalSubmitted[1]).toMatchObject({
+      sessionId: 'new-sess-gh',
+      machineId: 'm_cloud_1',
+      inputId: 'turn-gh-1',
+      mode: 'send',
+      runConfig: { agentConfigId: 'agent-claude-1' },
+      createSession: {
+        source: { kind: 'githubRepo', repoFullName: 'LodyAI/lody' },
+        title: 'Review PR',
+        baseBranch: 'main',
+      },
+    });
+    expect(canonicalSubmitted[2]).toMatchObject({
+      sessionId: 'new-sess-child',
+      machineId: 'm_cloud_1',
+      inputId: 'turn-child-1',
+      mode: 'send',
+      runConfig: { agentConfigId: 'agent-claude-1' },
+      createSession: {
+        source: { kind: 'parentSession', parentSessionId: 'parent-sess-1' },
+        title: 'Sub task',
+      },
+    });
+
+    // 4. Unsupported ProjectGroup creation stays safely on legacy Roost path (zero dropped features).
+    const groupCreation = {
+      id: 'new-sess-group' as SessionId,
+      machineId: 'm_cloud_1',
+      userId: 'source-user',
+      agentConfigId: 'agent-claude-1',
+      historyBackend: 'roost',
+      projectRun: { id: 'pg-1', members: {} },
+      project: { kind: 'local', localProjectId: 'lp-1' },
+    } as unknown as SessionMeta;
+    await acceptSessionUserTurn(
+      runtime,
+      'new-sess-group' as SessionId,
+      send('turn-group-1', { sessionId: 'new-sess-group' as SessionId }).entry,
+      { kind: 'dispatch' },
+      groupCreation
+    );
+    await vi.waitFor(() => {
+      expect(legacyAccepted).toEqual(['turn-group-1']);
+    });
+    expect(legacyUpsertDocMeta).toHaveBeenCalled();
+    expect(canonicalSubmitted).toHaveLength(3);
+  });
 });

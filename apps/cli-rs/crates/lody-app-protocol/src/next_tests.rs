@@ -1501,6 +1501,7 @@ fn submit_keeps_legacy_json_compat_and_validates_run_config_and_create_session()
         },
         title: Some("First turn".into()),
         base_branch: Some("main".into()),
+        use_worktree: None,
     });
     assert_eq!(with_opts.validate(submit_caps()), Ok(()));
     let wire = serde_json::to_value(&with_opts).unwrap();
@@ -1660,6 +1661,7 @@ fn phase3e_queries_and_row_details_round_trip_and_validate() {
         RowDetail::Interaction(Box::new(InteractionRow {
             request_id: "req-1".into(),
             binding_token: "bt_0123456789abcdef".into(),
+            turn_id: Some("asst-1".into()),
             title: Some("Approve command".into()),
             kind: Some("execute".into()),
             options: vec![InteractionOptionRow {
@@ -1670,6 +1672,7 @@ fn phase3e_queries_and_row_details_round_trip_and_validate() {
             requested_at_ms: 1_767_225_600_000,
             deadline_ms: Some(1_767_225_660_000),
             context_complete: true,
+            tool_call: None,
         })),
         RowDetail::WorkspaceCatalog(Box::new(WorkspaceCatalogRow::McpServer {
             id: "mcp-1".into(),

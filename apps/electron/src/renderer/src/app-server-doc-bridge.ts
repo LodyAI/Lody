@@ -1021,7 +1021,8 @@ export function createCanonicalWorkspaceClientRegistry(options: {
             requestId: params.requestId,
             bindingToken: params.bindingToken,
             answer: params.answer,
-            ...(params.notes !== undefined ? { notes: params.notes } : {})
+            ...(params.notes !== undefined ? { notes: params.notes } : {}),
+            ...(params.meta !== undefined ? { meta: params.meta } : {})
           },
           signal ? { signal } : undefined
         )

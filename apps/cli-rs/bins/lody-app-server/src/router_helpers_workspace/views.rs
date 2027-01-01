@@ -377,6 +377,14 @@ pub(crate) async fn capture_interactions_frame(
     if reverse {
         list.reverse();
     }
+    let mut rev_hash = 0xcbf2_9ce4_8422_2325u64 ^ host.meta.revision();
+    for m in &list {
+        for b in m.id.0.as_bytes() {
+            rev_hash = (rev_hash ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
+        }
+        rev_hash = (rev_hash ^ u64::from(m.version.0)).wrapping_mul(0x0100_0000_01b3);
+    }
+    let frame_rev = u64::from(((rev_hash ^ (rev_hash >> 32)) as u32).max(1));
     let total = list.len();
     let rows = list
         .into_iter()
@@ -391,7 +399,7 @@ pub(crate) async fn capture_interactions_frame(
         })
         .collect();
     Ok(Frame {
-        revision: host.meta.revision(),
+        revision: frame_rev,
         rows,
         partial,
         continuation: None,

@@ -755,7 +755,8 @@ export function createCanonicalInputOperations(
         requestId: request.requestId,
         bindingToken: request.bindingToken,
         answer: request.answer,
-        ...(request.notes !== undefined ? { notes: request.notes } : {})
+        ...(request.notes !== undefined ? { notes: request.notes } : {}),
+        ...(request.meta !== undefined ? { meta: request.meta } : {})
       },
       callOptions,
       parseInteractionRespondResult
@@ -960,7 +961,8 @@ export function createCanonicalInputOperations(
             requestId: params.requestId,
             bindingToken: params.bindingToken,
             answer: params.answer,
-            ...(params.notes !== undefined ? { notes: params.notes } : {})
+            ...(params.notes !== undefined ? { notes: params.notes } : {}),
+            ...(params.meta !== undefined ? { meta: params.meta } : {})
           },
           signal ? { signal } : undefined
         )

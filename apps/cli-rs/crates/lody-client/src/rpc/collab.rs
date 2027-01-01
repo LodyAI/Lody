@@ -2809,7 +2809,7 @@ pub(super) async fn sync_workspace_flock_rows(
 /// `sessionMcpSelection` in `runtime/mcp.ts`: an explicit list wins; otherwise the
 /// session's previous selection, the project's default, then servers enabled by
 /// default. A session that already ran a user turn without a selection keeps none (`REQ-CONS-01`).
-pub(super) async fn session_mcp_selection(
+pub(crate) async fn session_mcp_selection(
     runtime: &LodyClientRuntime,
     ws: &WorkspaceId,
     session_meta: &std::collections::BTreeMap<String, Value>,

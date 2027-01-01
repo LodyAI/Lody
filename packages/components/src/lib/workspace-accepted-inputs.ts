@@ -36,6 +36,7 @@ import { throwIfSendAborted } from './session-send-resources';
 import {
   getCanonicalWorkspaceTransportProvider,
   type CanonicalConfigOptionValue,
+  type CanonicalCreateSessionParams,
   type CanonicalTurnRunConfig,
   type CanonicalWorkspaceAttachmentDescriptor,
   type CanonicalWorkspaceAttachmentUpload,
@@ -43,11 +44,102 @@ import {
   type CanonicalWorkspaceSendMode,
 } from '../providers/canonical-app-server-registry';
 
+function nonEmptyTrimmed(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/**
+ * Projects a new-session `SessionMeta` (`send.creation`) onto the canonical
+ * `CreateSessionParams` contract when every creation option is lossless on
+ * canonical cloud `input/submit`; returns `null` to keep specialized origins
+ * (project groups, bots, GitLab, forks, pinned-at-create, private grants) on
+ * the existing Roost path without dropping features.
+ */
+export function buildCanonicalCreateSessionParams(
+  creation: unknown,
+  inputConfig?: unknown
+): CanonicalCreateSessionParams | null {
+  if (!creation || typeof creation !== 'object' || Array.isArray(creation)) {
+    return null;
+  }
+  const meta = creation as Partial<SessionMeta> & Record<string, unknown>;
+  const sessionId = nonEmptyTrimmed(meta.id);
+  const machineId = nonEmptyTrimmed(meta.machineId);
+  const agentConfigId = nonEmptyTrimmed(meta.agentConfigId);
+  if (!machineId || !agentConfigId) return null;
+  if (sessionId?.startsWith('ps1_')) return null;
+  if (
+    meta.projectRun !== undefined ||
+    meta.bot !== undefined ||
+    meta.fromFeedbackPostId !== undefined ||
+    meta.openedBySessionId !== undefined ||
+    meta.openedByRootSessionId !== undefined ||
+    meta.parentConversationId !== undefined ||
+    meta.isPinned === true ||
+    meta.pinSectionId !== undefined
+  ) {
+    return null;
+  }
+  if (
+    inputConfig &&
+    typeof inputConfig === 'object' &&
+    !Array.isArray(inputConfig) &&
+    (inputConfig as Record<string, unknown>).forkContext !== undefined
+  ) {
+    return null;
+  }
+
+  const title = nonEmptyTrimmed(meta.title);
+  const parentSessionId = nonEmptyTrimmed(meta.parentSessionId);
+  const project = meta.project;
+
+  if (parentSessionId) {
+    const baseBranch = nonEmptyTrimmed(meta.baseBranch);
+    const useWorktree = meta.isWorktree === true ? true : undefined;
+    return {
+      source: { kind: 'parentSession', parentSessionId },
+      ...(title !== undefined ? { title } : {}),
+      ...(baseBranch !== undefined ? { baseBranch } : {}),
+      ...(useWorktree ? { useWorktree: true } : {}),
+    };
+  }
+  if (!project || typeof project !== 'object') return null;
+
+  if (project.kind === 'local') {
+    const projectId = nonEmptyTrimmed(project.localProjectId);
+    if (!projectId) return null;
+    const baseBranch = nonEmptyTrimmed(project.branch) ?? nonEmptyTrimmed(meta.baseBranch);
+    const useWorktree = project.useWorktree === true || meta.isWorktree === true ? true : undefined;
+    return {
+      source: { kind: 'project', projectId },
+      ...(title !== undefined ? { title } : {}),
+      ...(baseBranch !== undefined ? { baseBranch } : {}),
+      ...(useWorktree ? { useWorktree: true } : {}),
+    };
+  }
+  if (project.kind === 'github') {
+    const repoFullName = nonEmptyTrimmed(project.repoFullName);
+    if (!repoFullName) return null;
+    const baseBranch = nonEmptyTrimmed(project.branch) ?? nonEmptyTrimmed(meta.baseBranch);
+    const useWorktree = meta.isWorktree === true ? true : undefined;
+    return {
+      source: { kind: 'githubRepo', repoFullName },
+      ...(title !== undefined ? { title } : {}),
+      ...(baseBranch !== undefined ? { baseBranch } : {}),
+      ...(useWorktree ? { useWorktree: true } : {}),
+    };
+  }
+  return null;
+}
+
 export function canUseCanonicalInputForSend(args: {
   readonly transport?: Pick<CanonicalWorkspaceInputTransport, 'cloudDirectOnly'> | null;
   readonly contentMode?: SessionSendRuntime['contentMode'];
   readonly historyBackend?: string;
   readonly creation?: unknown;
+  readonly inputConfig?: unknown;
   readonly queue?: unknown;
   readonly queueReplace?: unknown;
   readonly attachments?: readonly unknown[];
@@ -58,7 +150,11 @@ export function canUseCanonicalInputForSend(args: {
   if (args.historyBackend !== 'roost') return false;
   if (args.queueReplace) return false;
   if (!args.transport.cloudDirectOnly) return true;
-  if (args.creation) return false;
+  if (args.creation) {
+    if (args.attachments && args.attachments.length > 0) return false;
+    if (args.delivery.kind !== 'dispatch' || args.delivery.interruptTurnId) return false;
+    return buildCanonicalCreateSessionParams(args.creation, args.inputConfig) !== null;
+  }
   if (
     args.attachments &&
     args.attachments.some((attachment) => {
@@ -368,10 +464,38 @@ export function createWorkspaceAcceptedInputs(args: {
         const targetMachineId = await validateCanonicalTarget(send);
         const messageText = extractCanonicalText(send);
         const { mode, expectedTurnId } = mapCanonicalDelivery(send.delivery);
-        const runConfig = extractCanonicalTurnRunConfig(
+        const extractedRunConfig = extractCanonicalTurnRunConfig(
           send.entry.inputConfig ?? send.queue?.acpSessionConfig
         );
-        if (send.creation) {
+        const cloudCreateSession =
+          send.creation && transport.cloudDirectOnly
+            ? buildCanonicalCreateSessionParams(send.creation, send.entry.inputConfig)
+            : null;
+        let runConfig = extractedRunConfig;
+        if (cloudCreateSession && send.creation) {
+          const creationAgentConfigId = nonEmptyTrimmed(send.creation.agentConfigId);
+          const creationRoleId = nonEmptyTrimmed(send.creation.agentRoleId);
+          const creationRoleRev =
+            typeof send.creation.agentRoleRevision === 'number' &&
+            Number.isInteger(send.creation.agentRoleRevision) &&
+            send.creation.agentRoleRevision > 0
+              ? send.creation.agentRoleRevision
+              : undefined;
+          runConfig = {
+            ...extractedRunConfig,
+            ...(extractedRunConfig?.agentConfigId === undefined &&
+            creationAgentConfigId !== undefined
+              ? { agentConfigId: creationAgentConfigId }
+              : {}),
+            ...(extractedRunConfig?.agentRoleId === undefined && creationRoleId !== undefined
+              ? {
+                  agentRoleId: creationRoleId,
+                  ...(creationRoleRev !== undefined ? { agentRoleRevision: creationRoleRev } : {}),
+                }
+              : {}),
+          };
+        }
+        if (send.creation && !cloudCreateSession) {
           await prepareUserTurnWrite(runtime, send, signal);
         }
         throwIfSendAborted(signal);
@@ -427,6 +551,7 @@ export function createWorkspaceAcceptedInputs(args: {
               ...(expectedTurnId !== undefined ? { expectedTurnId } : {}),
               ...(descriptors.length > 0 ? { attachments: descriptors } : {}),
               ...(runConfig !== undefined ? { runConfig } : {}),
+              ...(cloudCreateSession !== null ? { createSession: cloudCreateSession } : {}),
             },
             signal
           );
@@ -772,8 +897,10 @@ export function createWorkspaceAcceptedInputs(args: {
   }
 
   // Plaintext cloud hybrid: Send/Steer/Queue/InterruptAndSend (including raw-source
-  // attachments) on existing Roost sessions go through canonical `input/submit`, while
-  // creation, ready-only attachments, and legacy/e2ee sessions stay on `legacyOwner`.
+  // attachments) on existing Roost sessions and supported atomic createSession
+  // first-turn submits without attachments go through canonical `input/submit`, while
+  // unsupported creation sources, creation with attachments, ready-only attachments,
+  // and legacy/e2ee sessions stay on `legacyOwner`.
   const canonicalOwner = buildCanonicalOwner(canonicalInput, { drainLegacyIdb: false });
   const listeners = new Set<() => void>();
   let mergedSnapshot: readonly PendingSessionSend[] = [];
@@ -793,7 +920,13 @@ export function createWorkspaceAcceptedInputs(args: {
   const useCanonicalForSend = (
     send: Pick<
       PendingSessionSend,
-      'historyBackend' | 'creation' | 'queue' | 'queueReplace' | 'attachments' | 'delivery'
+      | 'historyBackend'
+      | 'creation'
+      | 'entry'
+      | 'queue'
+      | 'queueReplace'
+      | 'attachments'
+      | 'delivery'
     >
   ) =>
     canUseCanonicalInputForSend({
@@ -801,6 +934,7 @@ export function createWorkspaceAcceptedInputs(args: {
       contentMode: runtime.contentMode,
       historyBackend: send.historyBackend,
       creation: send.creation,
+      inputConfig: send.entry.inputConfig,
       queue: send.queue,
       queueReplace: send.queueReplace,
       attachments: send.attachments,

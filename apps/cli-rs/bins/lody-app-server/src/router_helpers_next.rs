@@ -8,12 +8,14 @@ use lody_app_protocol::next::{
     Error, MESSAGE_BYTES, Quote, ScopeId, SessionId, Submit, check_size,
 };
 use lody_client::{MessageQuoteInput, append_message_quotes};
+use lody_mobile_projection::next_interactions::{
+    MAX_INTERACTION_LIST_ITEMS, project_cloud_pending_interactions, sanitize_interaction_options,
+    sanitize_interaction_tool_call, sanitize_perm_kind, sanitize_perm_title,
+    valid_interaction_id as proj_valid_interaction_id,
+    validate_interaction_meta as proj_validate_meta,
+};
 use lody_ports::data_plane::{LocalDraftEdit, LocalDraftSaveContent};
 use lody_ports::{PermissionDecision, PortError, PortErrorKind};
-use lody_runtime::{
-    MAX_PERM_TITLE_BYTES, sanitize_perm_kind, sanitize_perm_option_kind, sanitize_perm_text,
-    sanitize_perm_title,
-};
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -172,11 +174,29 @@ pub(crate) fn build_canonical_queue_edit(
 
 // ---- Interaction binding-token & sanitization helpers ----
 
-pub(crate) const MAX_INTERACTION_ID_BYTES: usize = 256;
+#[cfg(test)]
+pub(crate) const MAX_INTERACTION_ID_BYTES: usize =
+    lody_mobile_projection::next_interactions::MAX_INTERACTION_ID_BYTES;
 pub(crate) const MAX_INTERACTION_NOTES_BYTES: usize = 4096;
-pub(crate) const MAX_INTERACTION_LIST_ITEMS: usize = 32;
-const MAX_INTERACTION_OPTIONS: usize = 16;
+#[cfg(test)]
+pub(crate) const MAX_INTERACTION_LIST_ITEMS_TEST: usize = MAX_INTERACTION_LIST_ITEMS;
 const MAX_BINDING_CACHE: usize = 1024;
+
+#[derive(Clone, Debug)]
+pub(crate) enum BindingTarget {
+    Local {
+        tool_call_id: String,
+        user_turn_id: String,
+        assistant_id: String,
+        generation: u64,
+    },
+    Cloud {
+        interaction_id: String,
+        turn_id: String,
+        tool_call_id: String,
+        machine_id: String,
+    },
+}
 
 #[derive(Clone)]
 pub(crate) struct BindingEntry {
@@ -184,10 +204,7 @@ pub(crate) struct BindingEntry {
     pub(crate) scope_id: ScopeId,
     pub(crate) session_id: String,
     pub(crate) request_id: String,
-    pub(crate) tool_call_id: String,
-    pub(crate) user_turn_id: String,
-    pub(crate) assistant_id: String,
-    pub(crate) generation: u64,
+    pub(crate) target: BindingTarget,
 }
 
 #[derive(Default)]
@@ -218,28 +235,46 @@ fn hash_field(h: &mut Sha256, value: &[u8]) {
     h.update(value);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compute_binding_token(
     connection_id: &str,
     scope_id: ScopeId,
     session_id: &str,
     request_id: &str,
-    tool_call_id: &str,
-    user_turn_id: &str,
-    assistant_id: &str,
-    generation: u64,
+    target: &BindingTarget,
 ) -> String {
     let mut h = Sha256::new();
-    h.update(b"lody-binding-token-v1\0");
+    h.update(b"lody-binding-token-v2\0");
     h.update(binding_secret());
     hash_field(&mut h, connection_id.as_bytes());
     h.update(scope_id.0.to_be_bytes());
     hash_field(&mut h, session_id.as_bytes());
     hash_field(&mut h, request_id.as_bytes());
-    hash_field(&mut h, tool_call_id.as_bytes());
-    hash_field(&mut h, user_turn_id.as_bytes());
-    hash_field(&mut h, assistant_id.as_bytes());
-    h.update(generation.to_be_bytes());
+    match target {
+        BindingTarget::Local {
+            tool_call_id,
+            user_turn_id,
+            assistant_id,
+            generation,
+        } => {
+            hash_field(&mut h, b"local");
+            hash_field(&mut h, tool_call_id.as_bytes());
+            hash_field(&mut h, user_turn_id.as_bytes());
+            hash_field(&mut h, assistant_id.as_bytes());
+            h.update(generation.to_be_bytes());
+        }
+        BindingTarget::Cloud {
+            interaction_id,
+            turn_id,
+            tool_call_id,
+            machine_id,
+        } => {
+            hash_field(&mut h, b"cloud");
+            hash_field(&mut h, interaction_id.as_bytes());
+            hash_field(&mut h, turn_id.as_bytes());
+            hash_field(&mut h, tool_call_id.as_bytes());
+            hash_field(&mut h, machine_id.as_bytes());
+        }
+    }
     format!("bt_{}", hex::encode(h.finalize()))
 }
 
@@ -285,10 +320,7 @@ pub(crate) fn lookup_binding(
         entry.scope_id,
         &entry.session_id,
         &entry.request_id,
-        &entry.tool_call_id,
-        &entry.user_turn_id,
-        &entry.assistant_id,
-        entry.generation,
+        &entry.target,
     );
     if !ct_eq(expected.as_bytes(), supplied_token.as_bytes())
         || entry.connection_id != connection_id
@@ -302,10 +334,7 @@ pub(crate) fn lookup_binding(
 }
 
 pub(crate) fn valid_interaction_id(raw: &str) -> bool {
-    !raw.is_empty()
-        && raw.len() <= MAX_INTERACTION_ID_BYTES
-        && !raw.contains('\0')
-        && raw.trim() == raw
+    proj_valid_interaction_id(raw)
 }
 
 pub(crate) fn sanitize_interaction_list(
@@ -360,57 +389,22 @@ pub(crate) fn sanitize_interaction_list(
                 None => continue,
             },
         };
-        let (options, options_valid) = match item.get("options").and_then(Value::as_array) {
-            Some(raw_opts) if !raw_opts.is_empty() && raw_opts.len() <= MAX_INTERACTION_OPTIONS => {
-                let mut options = Vec::with_capacity(raw_opts.len());
-                let mut seen_opts = std::collections::BTreeSet::new();
-                let mut all_valid = true;
-                for opt in raw_opts {
-                    let Some(opt_obj) = opt.as_object() else {
-                        all_valid = false;
-                        break;
-                    };
-                    let Some(option_id) = opt_obj
-                        .get("optionId")
-                        .and_then(Value::as_str)
-                        .filter(|s| valid_interaction_id(s))
-                    else {
-                        all_valid = false;
-                        break;
-                    };
-                    if !seen_opts.insert(option_id) {
-                        all_valid = false;
-                        break;
-                    }
-                    let Some(name) = sanitize_perm_text(
-                        opt_obj.get("name").and_then(Value::as_str),
-                        MAX_PERM_TITLE_BYTES,
-                    ) else {
-                        all_valid = false;
-                        break;
-                    };
-                    let Some(kind) =
-                        sanitize_perm_option_kind(opt_obj.get("kind").and_then(Value::as_str))
-                    else {
-                        all_valid = false;
-                        break;
-                    };
-                    options.push(json!({
-                        "optionId": option_id,
-                        "name": name,
-                        "kind": kind,
-                    }));
-                }
-                if all_valid {
-                    (options, true)
-                } else {
-                    (Vec::new(), false)
-                }
-            }
-            _ => (Vec::new(), false),
-        };
+        let (options, options_valid) = sanitize_interaction_options(item.get("options"));
         let title = sanitize_perm_title(item.get("title").and_then(Value::as_str));
         let kind = sanitize_perm_kind(item.get("kind").and_then(Value::as_str));
+        let turn_id = item
+            .get("turnId")
+            .and_then(Value::as_str)
+            .filter(|s| valid_interaction_id(s));
+        let sanitized_tool_call = item.get("toolCall").and_then(|tc| {
+            sanitize_interaction_tool_call(
+                tc,
+                request_id,
+                &options,
+                title.as_deref(),
+                kind.as_deref(),
+            )
+        });
         let context_complete = title.is_some() && options_valid;
         let mut safe_item = json!({
             "requestId": request_id,
@@ -425,16 +419,14 @@ pub(crate) fn sanitize_interaction_list(
         });
         if let Some(safe_obj) = safe_item.as_object_mut() {
             if let Some((connection_id, scope_id)) = bind {
-                let token = compute_binding_token(
-                    connection_id,
-                    scope_id,
-                    session_id,
-                    request_id,
-                    tool_call_id,
-                    user_turn_id,
-                    assistant_id,
+                let target = BindingTarget::Local {
+                    tool_call_id: tool_call_id.to_owned(),
+                    user_turn_id: user_turn_id.to_owned(),
+                    assistant_id: assistant_id.to_owned(),
                     generation,
-                );
+                };
+                let token =
+                    compute_binding_token(connection_id, scope_id, session_id, request_id, &target);
                 record_binding(
                     &token,
                     BindingEntry {
@@ -442,19 +434,22 @@ pub(crate) fn sanitize_interaction_list(
                         scope_id,
                         session_id: session_id.to_owned(),
                         request_id: request_id.to_owned(),
-                        tool_call_id: tool_call_id.to_owned(),
-                        user_turn_id: user_turn_id.to_owned(),
-                        assistant_id: assistant_id.to_owned(),
-                        generation,
+                        target,
                     },
                 );
                 safe_obj.insert("bindingToken".to_owned(), Value::String(token));
+            }
+            if let Some(tid) = turn_id {
+                safe_obj.insert("turnId".to_owned(), Value::String(tid.to_owned()));
             }
             if let Some(t) = title {
                 safe_obj.insert("title".to_owned(), Value::String(t));
             }
             if let Some(k) = kind {
                 safe_obj.insert("kind".to_owned(), Value::String(k));
+            }
+            if let Some(tc) = sanitized_tool_call {
+                safe_obj.insert("toolCall".to_owned(), tc);
             }
         }
         items.push(safe_item);
@@ -463,6 +458,50 @@ pub(crate) fn sanitize_interaction_list(
         "sessionId": session_id,
         "items": items,
     }))
+}
+
+pub(crate) fn sanitize_cloud_interaction_list(
+    session_id: &str,
+    machine_id: &str,
+    pending: Vec<Value>,
+    bind: (&str, ScopeId),
+) -> Result<Value, Error> {
+    if !valid_interaction_id(session_id) || !valid_interaction_id(machine_id) {
+        return Err(Error::InvalidRequest);
+    }
+    let projected = project_cloud_pending_interactions(pending);
+    let mut items = Vec::with_capacity(projected.len());
+    for mut row in projected {
+        let target = BindingTarget::Cloud {
+            interaction_id: row.interaction_id,
+            turn_id: row.turn_id,
+            tool_call_id: row.tool_call_id,
+            machine_id: machine_id.to_owned(),
+        };
+        let token = compute_binding_token(bind.0, bind.1, session_id, &row.request_id, &target);
+        record_binding(
+            &token,
+            BindingEntry {
+                connection_id: bind.0.to_owned(),
+                scope_id: bind.1,
+                session_id: session_id.to_owned(),
+                request_id: row.request_id,
+                target,
+            },
+        );
+        if let Some(obj) = row.safe_item.as_object_mut() {
+            obj.insert("bindingToken".to_owned(), Value::String(token));
+        }
+        items.push(row.safe_item);
+    }
+    Ok(json!({
+        "sessionId": session_id,
+        "items": items,
+    }))
+}
+
+pub(crate) fn validate_interaction_meta(meta: Option<Value>) -> Result<Option<Value>, Error> {
+    proj_validate_meta(meta).map_err(|_| Error::InvalidRequest)
 }
 
 #[derive(Debug)]
@@ -475,6 +514,7 @@ pub(crate) struct ReplyInput {
     pub(crate) cancelled: bool,
     pub(crate) selected_option_id: Option<String>,
     pub(crate) notes: Option<String>,
+    pub(crate) meta: Option<Value>,
 }
 
 #[derive(Debug)]
@@ -495,7 +535,7 @@ pub(crate) fn validate_interaction_reply(input: ReplyInput) -> Result<ValidatedR
         return Err(Error::InvalidRequest);
     }
     if input.cancelled {
-        if input.selected_option_id.is_some() {
+        if input.selected_option_id.is_some() || input.meta.is_some() {
             return Err(Error::InvalidRequest);
         }
     } else if !input
@@ -510,6 +550,7 @@ pub(crate) fn validate_interaction_reply(input: ReplyInput) -> Result<ValidatedR
     {
         return Err(Error::InvalidRequest);
     }
+    let meta = validate_interaction_meta(input.meta)?;
     Ok(ValidatedReply {
         user_turn_id: input.user_turn_id,
         assistant_id: input.assistant_id,
@@ -520,7 +561,7 @@ pub(crate) fn validate_interaction_reply(input: ReplyInput) -> Result<ValidatedR
             selected_option_id: input.selected_option_id,
             cancelled: input.cancelled,
             notes: input.notes,
-            meta: None,
+            meta,
         },
     })
 }
@@ -925,7 +966,7 @@ pub(crate) fn compose_input(text: &str, quotes: &[Quote]) -> Result<ComposedInpu
     })
 }
 
-pub(crate) fn validate_submit_extensions(input: &Submit) -> Result<(), Error> {
+pub(crate) fn validate_submit_extensions(input: &Submit, is_cloud: bool) -> Result<(), Error> {
     if let Some(cfg) = &input.run_config {
         cfg.validate()?;
         if cfg.agent_role_revision.is_some()
@@ -936,8 +977,13 @@ pub(crate) fn validate_submit_extensions(input: &Submit) -> Result<(), Error> {
     }
     if let Some(create) = &input.create_session {
         create.validate()?;
-        if !matches!(create.source, CreateSessionSource::Project { .. })
+        if is_cloud {
+            if matches!(create.source, CreateSessionSource::ProjectGroup { .. }) {
+                return Err(Error::Unsupported);
+            }
+        } else if !matches!(create.source, CreateSessionSource::Project { .. })
             || create.base_branch.is_some()
+            || create.use_worktree.is_some()
         {
             return Err(Error::Unsupported);
         }

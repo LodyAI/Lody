@@ -2102,6 +2102,7 @@ pub struct AppServerAssemblyConfig {
     pub e2ee_blind_backend: Option<Arc<dyn E2eeBackend>>,
     pub e2ee_cloud_rpc: Option<Arc<dyn E2eeCloudRpcPort>>,
     pub e2ee_verifier: Option<Arc<dyn LedgerVerifier>>,
+    pub remote_machine_rpc: Option<Arc<dyn lody_client::RemoteMachineRpcPort>>,
     pub initial_agent_subsystem_enabled: bool,
     pub desktop_host_managed: bool,
     /// A spawning host delivered the secret on its private stdin pipe.
@@ -2136,6 +2137,7 @@ impl AppServerAssemblyConfig {
             e2ee_blind_backend: None,
             e2ee_cloud_rpc: None,
             e2ee_verifier: None,
+            remote_machine_rpc: None,
             initial_agent_subsystem_enabled: true,
             desktop_host_managed: false,
             #[cfg(feature = "desktop-next")]
@@ -2518,6 +2520,9 @@ pub async fn build_assembled_server_state(
         RemoteDesktopHostBridge::new(Arc::clone(&coordinator))
             .with_default_target_origin(default_target_origin),
     );
+    if let Some(rpc) = config.remote_machine_rpc {
+        desktop_host_bridge.set_remote_machine_rpc(Some(rpc));
+    }
     let host_bridge: Arc<dyn ClientHostBridge> = desktop_host_bridge.clone();
     // Unlock supplies legacy decryption keys before the owned hub opens a namespace.
     let at_rest_keys = AtRestKeyRing::new();

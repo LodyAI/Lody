@@ -247,6 +247,7 @@ export interface CanonicalInteractionRespondRequest {
   readonly bindingToken: string
   readonly answer: CanonicalInteractionAnswer
   readonly notes?: string
+  readonly meta?: Readonly<Record<string, unknown>>
 }
 
 export interface CanonicalDraftSaveRequest {
@@ -455,6 +456,7 @@ export interface CanonicalInputTransport {
       readonly bindingToken: string
       readonly answer: CanonicalInteractionAnswer
       readonly notes?: string
+      readonly meta?: Readonly<Record<string, unknown>>
     },
     signal?: AbortSignal
   ): Promise<CanonicalInteractionRespondResult>

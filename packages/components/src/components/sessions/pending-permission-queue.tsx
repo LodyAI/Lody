@@ -33,6 +33,8 @@ export type PendingPermissionHistorySource =
 
 export interface PendingPermission {
   interactionId?: string;
+  /** Opaque server-issued MAC token for canonical `interaction/respond`. */
+  bindingToken?: string;
   /** The turn the request lives on, so responding addresses it directly. */
   turnId: string;
   toolCall: ToolCallContent;
