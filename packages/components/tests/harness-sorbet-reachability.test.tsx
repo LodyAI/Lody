@@ -4005,12 +4005,44 @@ describe('Sorbet multi-account catalog helpers and bridge integration', () => {
         });
       }
 
-      // 1. Derived OAuth sub-row sign-in pauses auto-open browser when OAuth URL arrives
+      // 1. Add-account draft card renders after existing derived rows, starts with an empty input,
+      //    states that existing accounts above are untouched, and uses explicit creation verbs.
       const buttonsBefore = [...container.querySelectorAll('button')];
-      const derivedRowEl = [...container.querySelectorAll('div')].find((el) =>
-        el.textContent?.includes('OpenAI Codex · Work')
+      const renameCodexBefore = buttonsBefore.find(
+        (btn) => btn.getAttribute('aria-label') === 'Rename OpenAI Codex · Work'
       );
+      expect(renameCodexBefore).toBeDefined();
+      const derivedRowEl = renameCodexBefore?.closest('div')?.parentElement;
       expect(derivedRowEl).toBeDefined();
+
+      const addCodexBtn = buttonsBefore.find(
+        (btn) => btn.getAttribute('aria-label') === 'Add OpenAI Codex account'
+      );
+      expect(addCodexBtn).toBeDefined();
+      await act(async () => {
+        addCodexBtn?.click();
+      });
+      const codexFormEl = container.querySelector('form');
+      expect(codexFormEl).not.toBeNull();
+      expect(
+        Boolean(
+          derivedRowEl &&
+            codexFormEl &&
+            (derivedRowEl.compareDocumentPosition(codexFormEl) &
+              Node.DOCUMENT_POSITION_FOLLOWING) !==
+              0 &&
+            (derivedRowEl.compareDocumentPosition(codexFormEl) &
+              Node.DOCUMENT_POSITION_CONTAINED_BY) ===
+              0
+        )
+      ).toBe(true);
+      const codexNameInput = codexFormEl?.querySelector('input');
+      expect(codexNameInput?.value).toBe('');
+      expect(codexFormEl?.textContent).toContain('Add another OpenAI Codex account');
+      expect(codexFormEl?.textContent).toContain('without changing existing');
+      await act(async () => {
+        addCodexBtn?.click();
+      });
 
       const addKimiBtn = buttonsBefore.find(
         (btn) => btn.getAttribute('aria-label') === 'Add Kimi For Coding account'
@@ -4021,12 +4053,17 @@ describe('Sorbet multi-account catalog helpers and bridge integration', () => {
         addKimiBtn?.click();
       });
 
-      // Kimi inline form explains single-OAuth ToS limit and only offers API key creation
+      // Kimi draft card explains single-OAuth ToS limit and only offers API key creation
       expect(container.textContent).toContain('allows one subscription sign-in per device');
       const formEl = container.querySelector('form');
       expect(formEl).not.toBeNull();
+      const kimiNameInput = formEl?.querySelector('input');
+      expect(kimiNameInput?.value).toBe('');
       const formButtons = [...(formEl?.querySelectorAll('button') ?? [])];
-      expect(formButtons.map((b) => b.textContent?.trim())).toEqual(['Cancel', 'Add API key']);
+      expect(formButtons.map((b) => b.textContent?.trim())).toEqual([
+        'Cancel',
+        'Add & enter API key',
+      ]);
 
       await act(async () => {
         formButtons[1]?.click();
@@ -4034,7 +4071,9 @@ describe('Sorbet multi-account catalog helpers and bridge integration', () => {
           await Promise.resolve();
         }
       });
-      expect(storedAccounts.some((acc) => acc.id === derivedKimiId)).toBe(true);
+      expect(storedAccounts.find((acc) => acc.id === derivedKimiId)?.name).toBe(
+        'Kimi For Coding · 2'
+      );
       // One-step inline creation immediately auto-starts authentication for the chosen method:
       expect(mounted.authTargets.at(-1)?.methodId).toBe(`sorbet:${derivedKimiId}:api_key`);
 

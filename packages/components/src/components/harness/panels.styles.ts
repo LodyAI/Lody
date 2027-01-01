@@ -601,6 +601,11 @@ export const panelStyles = stylex.create({
 
   /* ── derived official provider account sub-rows ──────────────────────── */
 
+  iconBtnActive: {
+    color: hx.ink,
+    backgroundColor: hx.hover,
+    boxShadow: `inset 0 0 0 1px ${hx.lineSoft}`,
+  },
   derivedAccountWrap: {
     borderTopWidth: '1px',
     borderTopStyle: 'dashed',
@@ -622,5 +627,58 @@ export const panelStyles = stylex.create({
     borderTopWidth: '1px',
     borderTopStyle: 'dashed',
     borderTopColor: hx.lineSoft,
+  },
+  addAccountWrap: {
+    paddingBlockStart: '10px',
+    paddingBlockEnd: '12px',
+    paddingInlineEnd: '14px',
+    paddingInlineStart: {
+      default: '34px',
+      '@media (max-width: 600px)': '16px',
+    },
+    borderTopWidth: '1px',
+    borderTopStyle: 'dashed',
+    borderTopColor: hx.lineSoft,
+    backgroundColor: hx.panel,
+  },
+  addAccountCard: {
+    display: 'grid',
+    gap: '12px',
+    padding: '12px 14px',
+    borderRadius: '12px',
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: 'transparent',
+    backgroundColor: hx.sunken,
+    boxShadow: `inset 0 0 0 1px ${hx.lineSoft}`,
+  },
+  addAccountHead: {
+    display: 'flex',
+    alignItems: 'flex-start',
+    gap: '10px',
+    minWidth: 0,
+  },
+  addAccountHeadText: {
+    display: 'grid',
+    gap: '2px',
+    minWidth: 0,
+    flex: 1,
+  },
+  addAccountTitleRow: {
+    display: 'flex',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: '6px',
+    fontSize: text.subheadlineSize,
+    fontWeight: 560,
+    color: hx.ink,
+  },
+  addAccountBadge: {
+    backgroundColor: hx.panel,
+  },
+  addAccountDesc: {
+    fontSize: text.footnoteSize,
+    lineHeight: 1.45,
+    color: hx.muted,
   },
 });

@@ -1139,7 +1139,8 @@ function ProviderRow({
                 {showAddAccountAction ? (
                   <button
                     type="button"
-                    {...stylex.props(parts.iconBtn)}
+                    {...stylex.props(parts.iconBtn, addingAccount && ps.iconBtnActive)}
+                    aria-expanded={addingAccount}
                     aria-label={t('harness.accounts.addAria', 'Add {{name}} account', {
                       name: displayName,
                     })}
@@ -1203,7 +1204,8 @@ function ProviderRow({
               {showAddAccountAction ? (
                 <button
                   type="button"
-                  {...stylex.props(parts.iconBtn)}
+                  {...stylex.props(parts.iconBtn, addingAccount && ps.iconBtnActive)}
+                  aria-expanded={addingAccount}
                   aria-label={t('harness.accounts.addAria', 'Add {{name}} account', {
                     name: displayName,
                   })}
@@ -1248,6 +1250,20 @@ function ProviderRow({
           onDone={() => setEditingEndpoint(false)}
         />
       ) : null}
+      {derivedAccounts.map((account) => (
+        <DerivedAccountRow
+          key={account.id}
+          account={account}
+          canManageAccounts={canManageAccounts}
+          configurableEndpoint={configurableByProviderId?.get(account.id)}
+          autoStartMethodType={
+            pendingAutoStart?.providerId === account.id ? pendingAutoStart.methodType : undefined
+          }
+          onConsumeAutoStart={() =>
+            setPendingAutoStart((current) => (current?.providerId === account.id ? null : current))
+          }
+        />
+      ))}
       {addingAccount && !locked ? (
         <AddAccountForm
           provider={provider}
@@ -1263,20 +1279,6 @@ function ProviderRow({
           }}
         />
       ) : null}
-      {derivedAccounts.map((account) => (
-        <DerivedAccountRow
-          key={account.id}
-          account={account}
-          canManageAccounts={canManageAccounts}
-          configurableEndpoint={configurableByProviderId?.get(account.id)}
-          autoStartMethodType={
-            pendingAutoStart?.providerId === account.id ? pendingAutoStart.methodType : undefined
-          }
-          onConsumeAutoStart={() =>
-            setPendingAutoStart((current) => (current?.providerId === account.id ? null : current))
-          }
-        />
-      ))}
     </div>
   );
 }
@@ -1298,11 +1300,15 @@ function AddAccountForm({
 }) {
   const { t } = useTranslation();
   const sorbetActions = useSorbetActions();
-  const [name, setName] = useState(() => defaultDerivedAccountName(provider, existingDerived));
+  const defaultName = useMemo(
+    () => defaultDerivedAccountName(provider, existingDerived),
+    [existingDerived, provider]
+  );
+  const [name, setName] = useState('');
   const [busyMethod, setBusyMethod] = useState<string | null>(null);
   const [error, setError] = useState('');
-  const trimmedName = name.trim();
-  const valid = trimmedName.length > 0 && allowedMethods.length > 0;
+  const resolvedName = name.trim() || defaultName;
+  const valid = resolvedName.length > 0 && allowedMethods.length > 0;
   const busy = busyMethod !== null;
 
   const createWithMethod = async (method: AuthenticationMethod | undefined) => {
@@ -1312,7 +1318,7 @@ function AddAccountForm({
     try {
       const created = await sorbetActions.createAccount({
         baseProviderId: provider.id,
-        name: trimmedName,
+        name: resolvedName,
       });
       await sorbetActions.reloadMethods(created.id).catch(() => undefined);
       onCreated(created.id, method.type);
@@ -1330,69 +1336,97 @@ function AddAccountForm({
   const defaultMethod = allowedMethods[allowedMethods.length - 1];
 
   return (
-    <form
-      {...stylex.props(ps.endpointForm, ps.derivedAccountForm)}
-      onSubmit={(event) => {
-        event.preventDefault();
-        void createWithMethod(defaultMethod);
-      }}
-    >
-      <div {...stylex.props(ps.endpointFields)}>
-        <label {...stylex.props(ps.field)}>
-          <span {...stylex.props(ps.fieldLabel)}>
-            {t('harness.accounts.nameLabel', 'Account label')}
-          </span>
-          <Input
-            size="small"
-            disabled={busy}
-            value={name}
-            placeholder={t('harness.accounts.namePlaceholder', 'e.g. {{name}} · Work', {
-              name: provider.name,
-            })}
-            autoFocus
-            onValueChange={(value) => setName(value)}
-          />
-        </label>
-      </div>
-      <div {...stylex.props(ps.endpointFoot)}>
-        <span {...stylex.props(parts.provMeta)}>
-          {kimiOauthBlocked
-            ? t(
-                'harness.accounts.kimiSingleOauthHint',
-                'Kimi For Coding allows one subscription sign-in per device under its Terms of Service. You can still add an API key account.'
-              )
-            : t(
-                'harness.accounts.tosComplianceHint',
-                'Only add accounts permitted by the provider’s Terms of Service.'
+    <div {...stylex.props(ps.addAccountWrap)}>
+      <form
+        {...stylex.props(ps.addAccountCard)}
+        onSubmit={(event) => {
+          event.preventDefault();
+          void createWithMethod(defaultMethod);
+        }}
+      >
+        <div {...stylex.props(ps.addAccountHead)}>
+          <ProviderMark provider={provider} size={22} />
+          <div {...stylex.props(ps.addAccountHeadText)}>
+            <div {...stylex.props(ps.addAccountTitleRow)}>
+              <span>
+                {t('harness.accounts.newTitle', 'Add another {{name}} account', {
+                  name: provider.name,
+                })}
+              </span>
+              <span {...stylex.props(parts.tag, ps.addAccountBadge)}>
+                {t('harness.accounts.newBadge', 'New slot')}
+              </span>
+            </div>
+            <div {...stylex.props(ps.addAccountDesc)}>
+              {t(
+                'harness.accounts.newDesc',
+                'Creates a separate parallel account without changing existing connections above.'
               )}
-        </span>
-        {error ? (
-          <span {...stylex.props(parts.error)} role="alert">
-            {error}
-          </span>
-        ) : null}
-        <div {...stylex.props(ps.endpointActions)}>
-          <Button size="sm" variant="ghost" type="button" disabled={busy} onClick={onCancel}>
-            {t('common.cancel', 'Cancel')}
-          </Button>
-          {allowedMethods.map((method, index) => (
-            <Button
-              key={method.id}
-              size="sm"
-              variant={index === allowedMethods.length - 1 ? 'primary' : 'secondary'}
-              type="button"
-              disabled={!trimmedName || busy}
-              onClick={() => void createWithMethod(method)}
-            >
-              {busyMethod === method.id ? <Spinner size={12} /> : null}{' '}
-              {method.type === 'api_key'
-                ? t('lodyAgentConnections.addKey', 'Add API key')
-                : t('agents.authentication.signInShort', 'Sign in')}
-            </Button>
-          ))}
+            </div>
+          </div>
         </div>
-      </div>
-    </form>
+        <div {...stylex.props(ps.endpointFields)}>
+          <label {...stylex.props(ps.field)}>
+            <span {...stylex.props(ps.fieldLabel)}>
+              {t('harness.accounts.newNameLabel', 'New account name (optional)')}
+            </span>
+            <Input
+              size="small"
+              disabled={busy}
+              value={name}
+              placeholder={t(
+                'harness.accounts.newNamePlaceholder',
+                'e.g. {{name}} · Work (defaults to {{fallback}})',
+                {
+                  name: provider.name,
+                  fallback: defaultName,
+                }
+              )}
+              autoFocus
+              onValueChange={(value) => setName(value)}
+            />
+          </label>
+        </div>
+        <div {...stylex.props(ps.endpointFoot)}>
+          <span {...stylex.props(parts.provMeta)}>
+            {kimiOauthBlocked
+              ? t(
+                  'harness.accounts.kimiSingleOauthHint',
+                  'Kimi For Coding allows one subscription sign-in per device under its Terms of Service. You can still add an API key account.'
+                )
+              : t(
+                  'harness.accounts.tosComplianceHint',
+                  'Only add accounts permitted by the provider’s Terms of Service.'
+                )}
+          </span>
+          {error ? (
+            <span {...stylex.props(parts.error)} role="alert">
+              {error}
+            </span>
+          ) : null}
+          <div {...stylex.props(ps.endpointActions)}>
+            <Button size="sm" variant="ghost" type="button" disabled={busy} onClick={onCancel}>
+              {t('common.cancel', 'Cancel')}
+            </Button>
+            {allowedMethods.map((method, index) => (
+              <Button
+                key={method.id}
+                size="sm"
+                variant={index === allowedMethods.length - 1 ? 'primary' : 'secondary'}
+                type="button"
+                disabled={!valid || busy}
+                onClick={() => void createWithMethod(method)}
+              >
+                {busyMethod === method.id ? <Spinner size={12} /> : <Plus size={12} />}{' '}
+                {method.type === 'api_key'
+                  ? t('harness.accounts.createAndAddKey', 'Add & enter API key')
+                  : t('harness.accounts.createAndSignIn', 'Add & sign in')}
+              </Button>
+            ))}
+          </div>
+        </div>
+      </form>
+    </div>
   );
 }
 
