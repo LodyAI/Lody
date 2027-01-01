@@ -45,6 +45,8 @@ import {
   WorkspaceDataWait,
 } from '@/components/workspace-data-wait';
 import { useOptionalAuthenticatedConvex } from '../../hooks/use-authenticated-convex';
+import { AccountSettingsPreload } from '../../components/settings/account-settings-preload';
+import { isAuxiliaryWindow } from '../../lib/desktop-window';
 import { BillingOverviewPreload } from '../../hooks/use-billing-overview-preload';
 import { useFlushPendingCloudMachineSendWakes } from '../../hooks/use-ensure-cloud-machine-awake';
 import {
@@ -344,6 +346,12 @@ function BillingOverviewPreloadHost() {
   return <BillingOverviewPreload workspaceId={user ? workspaceId : null} />;
 }
 
+/** Latency-only as well: waits for the workspace so it never competes with boot requests. */
+function AccountSettingsPreloadHost() {
+  const { workspaceId } = useResolvedWorkspaceScope();
+  return workspaceId ? <AccountSettingsPreload /> : null;
+}
+
 function WorkspaceCloudMachinesWakeFlushHost() {
   useFlushPendingCloudMachineSendWakes();
   return null;
@@ -369,12 +377,14 @@ function AuthedLayoutContent({
   hasLocalToken: boolean;
   workspaceName: string;
 }) {
+  const cloudAccountAvailable = usePlatformCapability('cloudAccount');
   return (
     <>
       <LodyLiveActivityHost workspaceName={workspaceName} />
       <PullRequestLinkStatusLeaf />
       <WorkspaceSyncStuckReporter />
       <BillingOverviewPreloadHost />
+      {cloudAccountAvailable && !isAuxiliaryWindow() ? <AccountSettingsPreloadHost /> : null}
       <WorkspaceCloudMachinesSyncHost />
       <AuthedLayoutRoutes hasLocalToken={hasLocalToken} workspaceName={workspaceName} />
     </>
