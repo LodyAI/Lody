@@ -39,7 +39,7 @@ pub(super) fn resolve_turn_quota_reason(
     check_turn_quota_reason(entitlement, None)
 }
 
-pub(super) fn build_turn_input_config(
+pub(crate) fn build_turn_input_config(
     meta_fields: &BTreeMap<String, Value>,
     parsed: &SendTurnParams,
     composed_text: &str,
@@ -861,7 +861,7 @@ pub(super) fn map_quota_reject(reason: QuotaReason) -> CreateSessionRejectReason
     }
 }
 
-pub(super) fn resolve_agent_identity(
+pub(crate) fn resolve_agent_identity(
     rows: &[FlockRow],
     machine_id: &str,
     agent_config_id: &str,
@@ -959,7 +959,7 @@ pub(crate) fn resolve_project_object(
     Some(Value::Object(obj))
 }
 
-pub(super) async fn init_new_session_doc_cas(
+pub(crate) async fn init_new_session_doc_cas(
     doc: &loro_repo_client::DocHandle,
     mode: loro_repo_client::ReadMode,
     sid: &SessionId,

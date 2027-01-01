@@ -2,7 +2,7 @@
 
 mod catalog;
 pub(crate) mod cloud_create;
-mod collab;
+pub(crate) mod collab;
 pub(crate) mod guide_steer;
 pub(crate) mod roost_access;
 pub(crate) mod roost_mq;
@@ -579,7 +579,7 @@ pub(super) async fn upsert_meta_fields_cas(
     ))
 }
 
-pub(super) async fn read_machine_rows(
+pub(crate) async fn read_machine_rows(
     runtime: &LodyClientRuntime,
     ws: &WorkspaceId,
     machine_id: &str,

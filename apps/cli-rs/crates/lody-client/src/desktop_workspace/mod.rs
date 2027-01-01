@@ -11,6 +11,8 @@
 mod access;
 mod cloud_attachment_blocks;
 mod cloud_canonical;
+mod cloud_canonical_create;
+mod cloud_canonical_interactions;
 mod cloud_next;
 mod docs;
 mod ephemeral;
@@ -32,6 +34,11 @@ pub use cloud_attachment_blocks::{
     cloud_file_block, cloud_image_block, cloud_turn_input, upload_file_name,
 };
 pub use cloud_canonical::{PlaintextCloudReceipt, PlaintextCloudSubmitMode};
+pub use cloud_canonical_create::{PlaintextCloudCreateSource, PlaintextCloudCreateSubmitInput};
+pub use cloud_canonical_interactions::{
+    PlaintextCloudInteractionDisposition, PlaintextCloudInteractionReply,
+    PlaintextCloudInteractionsPage,
+};
 pub use cloud_next::{NextCloudHistory, NextCloudPage, NextCloudReader};
 pub use docs::{MAX_NEXT_LORO_WINDOW_ROWS, NextLoroHistoryRequest, NextLoroHistoryWindow};
 pub use meta::NextMeta;

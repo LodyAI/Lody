@@ -53,6 +53,10 @@ pub const COMMANDS_MAX_MEMORY_ID_BYTES: usize = 200;
 pub const COMMANDS_MAX_OPTION_IDS: usize = 32;
 /// Maximum UTF-8 bytes for `interaction/respond` notes.
 pub const COMMANDS_MAX_NOTES_BYTES: usize = 4_096;
+/// Maximum UTF-8 bytes for structured `interaction/respond` AskUserQuestion `meta`.
+pub const COMMANDS_MAX_INTERACTION_META_BYTES: usize = 16 * 1024;
+/// Maximum UTF-8 bytes for a `owner/repo` slug in `CreateSessionSource::GithubRepo`.
+pub const COMMANDS_MAX_REPO_SLUG_BYTES: usize = 200;
 /// Maximum UTF-8 bytes for an opaque server-issued interaction binding token.
 pub const COMMANDS_MAX_TOKEN_BYTES: usize = 512;
 /// Maximum UTF-8 bytes for a session title in `CreateSessionParams`.
@@ -125,6 +129,9 @@ pub enum CreateSessionSource {
     Project {
         project_id: LocalProjectId,
     },
+    GithubRepo {
+        repo_full_name: String,
+    },
     ProjectGroup {
         project_group_id: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -144,6 +151,8 @@ pub struct CreateSessionParams {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_worktree: Option<bool>,
 }
 
 /// Parameters for `input/retry` (`specs/rust-app-server-protocol.md` §8.3).
@@ -356,6 +365,8 @@ pub struct InteractionRespondParams {
     pub answer: InteractionAnswer,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
 }
 
 /// Outcome reported by `interaction/respond`.
@@ -517,6 +528,21 @@ impl CreateSessionParams {
         match &self.source {
             CreateSessionSource::Project { project_id } => {
                 validate_id(&project_id.0, COMMANDS_MAX_ID_BYTES)?;
+            }
+            CreateSessionSource::GithubRepo { repo_full_name } => {
+                validate_id(repo_full_name, COMMANDS_MAX_REPO_SLUG_BYTES)?;
+                let Some((owner, repo)) = repo_full_name.split_once('/') else {
+                    return Err(Error::InvalidRequest);
+                };
+                if owner.is_empty()
+                    || repo.is_empty()
+                    || repo.contains('/')
+                    || owner.contains("..")
+                    || repo.contains("..")
+                    || repo_full_name.chars().any(char::is_whitespace)
+                {
+                    return Err(Error::InvalidRequest);
+                }
             }
             CreateSessionSource::ProjectGroup {
                 project_group_id,
@@ -706,6 +732,22 @@ impl InteractionRespondParams {
         {
             return Err(Error::InvalidRequest);
         }
+        if let Some(meta) = &self.meta {
+            let Some(obj) = meta.as_object() else {
+                return Err(Error::InvalidRequest);
+            };
+            if obj.is_empty()
+                || !obj
+                    .keys()
+                    .all(|k| matches!(k.as_str(), "lody" | "claudeCode" | "codex"))
+            {
+                return Err(Error::InvalidRequest);
+            }
+            let encoded = serde_json::to_vec(meta).map_err(|_| Error::InvalidRequest)?;
+            if encoded.len() > COMMANDS_MAX_INTERACTION_META_BYTES || encoded.contains(&0) {
+                return Err(Error::InvalidRequest);
+            }
+        }
         Ok(())
     }
 }
@@ -888,8 +930,20 @@ mod tests {
                 option_ids: alloc::vec!["allow_once".into()],
             },
             notes: Some("ok".into()),
+            meta: Some(json!({
+                "claudeCode": {
+                    "askUserQuestion": {
+                        "answers": { "q1": "Option A" }
+                    }
+                }
+            })),
         };
         assert_eq!(interact.validate(), Ok(()));
+        let forged_meta = InteractionRespondParams {
+            meta: Some(json!({ "forged": true })),
+            ..interact.clone()
+        };
+        assert_eq!(forged_meta.validate(), Err(Error::InvalidRequest));
         let mut missing_token = serde_json::to_value(&interact).unwrap();
         missing_token
             .as_object_mut()
@@ -907,8 +961,27 @@ mod tests {
             },
             title: Some("New chat".into()),
             base_branch: None,
+            use_worktree: None,
         };
         assert_eq!(create.validate(), Ok(()));
+        let gh_create = CreateSessionParams {
+            source: CreateSessionSource::GithubRepo {
+                repo_full_name: "LodyAI/lody".into(),
+            },
+            title: Some("Fix issue".into()),
+            base_branch: Some("main".into()),
+            use_worktree: Some(true),
+        };
+        assert_eq!(gh_create.validate(), Ok(()));
+        let bad_gh = CreateSessionParams {
+            source: CreateSessionSource::GithubRepo {
+                repo_full_name: "not-a-repo".into(),
+            },
+            title: None,
+            base_branch: None,
+            use_worktree: None,
+        };
+        assert_eq!(bad_gh.validate(), Err(Error::InvalidRequest));
         let mut mixed_source = serde_json::to_value(&create).unwrap();
         mixed_source["source"]["projectId"] = json!("p-extra");
         assert!(serde_json::from_value::<CreateSessionParams>(mixed_source).is_err());

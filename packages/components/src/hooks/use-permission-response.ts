@@ -116,7 +116,9 @@ export function usePermissionResponse() {
       const meta =
         cachedMeta ?? ((await runtime.repo?.getDocMeta?.(roomId))?.meta as SessionMeta | undefined);
       const provider =
-        meta?.historyBackend === 'roost' ? getCanonicalWorkspaceTransportProvider() : null;
+        runtime.contentMode !== 'e2ee' && meta?.historyBackend === 'roost'
+          ? getCanonicalWorkspaceTransportProvider()
+          : null;
       const inputTransport = provider?.createInputTransport?.(runtime.workspaceId);
       const dataTransport = provider?.createWorkspaceDataTransport?.(runtime.workspaceId);
 
@@ -128,11 +130,17 @@ export function usePermissionResponse() {
               ? await resolveCanonicalBindingToken(dataTransport, sessionId, requestId)
               : null);
           if (bindingToken) {
+            const rawMeta = outcome.outcome === 'selected' ? outcome._meta : undefined;
+            const metaPayload =
+              rawMeta && typeof rawMeta === 'object' && !Array.isArray(rawMeta)
+                ? (rawMeta as Record<string, unknown>)
+                : undefined;
             await inputTransport.respondInteraction({
               sessionId,
               requestId,
               bindingToken,
               answer: mapPermissionOutcomeToCanonicalAnswer(outcome),
+              ...(metaPayload !== undefined ? { meta: metaPayload } : {}),
             });
             return;
           }

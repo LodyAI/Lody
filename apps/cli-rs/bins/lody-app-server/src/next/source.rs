@@ -4,12 +4,24 @@
 #[path = "cloud_projection.rs"]
 pub(super) mod cloud_projection;
 
-use super::{Host, Owner, list, message, port};
+#[cfg(test)]
+use super::message;
+use super::{Host, Owner, list, port};
 use lody_app_protocol::next::*;
 use lody_app_service::{Access, Authority, IndexedMessage, LocalHistory, LocalRead, LocalWindow};
 use lody_client::desktop_workspace::{
     MAX_NEXT_LORO_WINDOW_ROWS, NextLoroHistoryRequest, NextLoroHistoryWindow, NextMeta,
     NextRoostPage,
+};
+#[cfg(test)]
+pub(super) use lody_mobile_projection::next_history_frames::BADGE_ROW_ID;
+use lody_mobile_projection::next_history_frames::{
+    self as nhf, LoroWindowView, RoostPageView, badge_frame, history_boundary,
+    is_loro_hint_candidate, loro_seek, loro_unavailable_frame, next_badge_revision,
+};
+pub(crate) use lody_mobile_projection::next_history_frames::{Frame, Row, nav_row};
+pub(super) use lody_mobile_projection::next_history_frames::{
+    empty_around_frame, inclusive, set_frame_after,
 };
 use lody_mobile_projection::next_message::{around_anchor_status, project_turns};
 use lody_ports::{PortError, PortErrorKind};
@@ -20,6 +32,31 @@ use tokio_util::sync::CancellationToken;
 #[cfg(test)]
 use lody_mobile_projection::next_cursors::MAX_LORO_BODY_HINTS;
 pub(super) use lody_mobile_projection::next_cursors::{Anchor, Cursors, PageCursor};
+
+fn loro_view(window: &NextLoroHistoryWindow) -> LoroWindowView<'_> {
+    LoroWindowView {
+        start: window.start,
+        end: window.end,
+        len: window.len,
+        room_tx_id: window.room_tx_id,
+        truncated: window.truncated,
+        rows: &window.rows,
+    }
+}
+
+fn roost_view(raw: &NextRoostPage) -> RoostPageView<'_> {
+    RoostPageView {
+        revision: raw.revision,
+        partial: raw.partial,
+        more: raw.more,
+        continuation: raw.continuation.as_deref(),
+        entries: raw
+            .entries
+            .iter()
+            .map(|e| (e.key.as_str(), e.entry.as_ref()))
+            .collect(),
+    }
+}
 
 /// The local Desktop server has one verified owner. Do not pin a window,
 /// repository or projection after its last connected reader has gone away.
@@ -97,40 +134,10 @@ impl<T> ReaderGroup<T> {
     }
 }
 
-pub(super) const BADGE_ROW_ID: &str = "badge";
-
 #[derive(Default)]
 struct IndexState {
     catalog: list::Catalog,
     badge: Option<(u32, (u32, u32))>,
-}
-
-fn next_badge_revision(prev: Option<(u32, (u32, u32))>, counts: (u32, u32)) -> (u32, (u32, u32)) {
-    match prev {
-        Some((rev, prev_counts)) if prev_counts == counts => (rev, prev_counts),
-        Some((rev, _)) => (rev.wrapping_add(1).max(1), counts),
-        None => (1, counts),
-    }
-}
-
-fn badge_frame(revision: u32, unread: u32, waiting: u32) -> Frame {
-    Frame {
-        revision: u64::from(revision),
-        rows: vec![Row {
-            message: Message {
-                id: TurnId(BADGE_ROW_ID.to_owned()),
-                version: Revision(revision),
-                body: String::new(),
-                detail: Some(RowDetail::Badge { unread, waiting }),
-            },
-            before: None,
-            after: None,
-            loro_idx: None,
-            roost_key: None,
-        }],
-        partial: false,
-        continuation: None,
-    }
 }
 
 pub(crate) struct ListIndex {
@@ -396,32 +403,6 @@ impl ListIndex {
     }
 }
 
-pub(crate) fn nav_row(message: Message, before: Option<Anchor>, after: Option<Anchor>) -> Row {
-    Row {
-        message,
-        before,
-        after,
-        loro_idx: None,
-        roost_key: None,
-    }
-}
-
-pub(crate) struct Row {
-    message: Message,
-    before: Option<Anchor>,
-    pub(super) after: Option<Anchor>,
-    loro_idx: Option<u64>,
-    pub(super) roost_key: Option<String>,
-}
-
-pub(crate) struct Frame {
-    pub(crate) revision: u64,
-    pub(crate) rows: Vec<Row>,
-    pub(crate) partial: bool,
-    // Raw candidates can all be invisible. Still expose a progressing seek.
-    pub(crate) continuation: Option<Anchor>,
-}
-
 /// One frame slot per watch. An asynchronous read fills it before each
 /// synchronous service step. Slow windows never queue another page here.
 #[derive(Clone)]
@@ -620,9 +601,6 @@ impl Host {
                 }
             }
             Query::Interactions { session_id, .. } => {
-                if self.is_cloud() {
-                    return Err(Error::Unsupported);
-                }
                 crate::router_helpers::workspace_commands::capture_interactions_frame(
                     self, session_id, limit, reverse,
                 )
@@ -786,57 +764,12 @@ impl Host {
     }
 }
 
-/// The Roost cursor is exclusive. To split a legacy user + assistant pair,
-/// re-read the same physical row and drop the half already shown.
-pub(super) fn inclusive(key: &str, reverse: bool) -> Result<String, Error> {
-    let n = u128::from_str_radix(key, 16).map_err(|_| Error::Stale)?;
-    let adjacent = if reverse {
-        n.checked_add(1)
-    } else {
-        n.checked_sub(1)
-    }
-    .ok_or(Error::Stale)?;
-    Ok(format!("{adjacent:032x}"))
-}
-
-/// Builds a reverse [`Frame`] anchored so `target_id` is always the newest (last displayed)
-/// row, taking up to `limit - 1` earlier rows without cloning `raw`. Drops a leading sibling
-/// on a legacy compact pair when `target_id` is the user half, preserving `include_sibling`
-/// cursors in both directions. Missing items or mismatched keys fail closed with `Stale`.
 pub(super) fn anchored_history_frame(
     raw: NextRoostPage,
     anchor_key: &str,
     target_id: &str,
 ) -> Result<Frame, Error> {
-    if raw.entries.first().map(|row| row.key.as_str()) != Some(anchor_key) {
-        return Err(Error::Stale);
-    }
-    let seek = (
-        raw.revision,
-        Anchor::History {
-            key: anchor_key.to_owned(),
-            include_sibling: false,
-        },
-    );
-    let mut frame = history_with_projection(raw, true, Some(&seek), Projection::Messages)?;
-    let Some(idx) = frame
-        .rows
-        .iter()
-        .position(|row| row.message.id.0 == target_id)
-    else {
-        if frame
-            .rows
-            .first()
-            .is_some_and(|row| matches!(row.message.detail, Some(RowDetail::Unavailable {})))
-        {
-            return Err(Error::Busy);
-        }
-        return Err(Error::Stale);
-    };
-    if idx > 0 {
-        frame.rows.drain(..idx);
-    }
-    Ok(frame)
+    nhf::anchored_history_frame(roost_view(&raw), anchor_key, target_id)
 }
 
 impl Host {
@@ -1027,64 +960,9 @@ fn loro_page_error(has_known_revision: bool, e: PortError) -> Error {
     }
 }
 
-fn loro_seek(seek: Option<&(u64, Anchor)>) -> Result<Option<(u64, u64)>, Error> {
-    match seek {
-        None => Ok(None),
-        Some((rev, Anchor::Loro(idx))) => Ok(Some((*rev, *idx))),
-        Some(_) => Err(Error::Stale),
-    }
-}
-
-fn project_loro_row_with(entry: &serde_json::Value, projection: Projection) -> Option<Message> {
-    let role = entry.get("role").and_then(serde_json::Value::as_str)?;
-    if !matches!(role, "user" | "assistant" | "system") {
-        return None;
-    }
-    let mut projected = match projection {
-        Projection::Messages => message::project(entry),
-        Projection::Turns => project_turns(entry),
-    };
-    (projected.len() == 1).then(|| projected.pop()).flatten()
-}
-
 #[cfg(test)]
 fn project_loro_row(entry: &serde_json::Value) -> Option<Message> {
-    project_loro_row_with(entry, Projection::Messages)
-}
-
-fn loro_unavailable_frame(
-    idx: u64,
-    len: u64,
-    room_tx_id: u64,
-    reverse: bool,
-    has_near: bool,
-) -> Frame {
-    let mut before = (idx > 0).then_some(Anchor::Loro(idx));
-    let mut after = (idx + 1 < len).then_some(Anchor::Loro(idx + 1));
-    if !has_near {
-        if reverse {
-            after = None;
-        } else {
-            before = None;
-        }
-    }
-    Frame {
-        revision: room_tx_id,
-        rows: vec![Row {
-            message: Message {
-                id: TurnId(format!("unavailable:loro:{idx}")),
-                body: String::new(),
-                version: Revision(room_tx_id as u32),
-                detail: Some(RowDetail::Unavailable {}),
-            },
-            before,
-            after,
-            loro_idx: None,
-            roost_key: None,
-        }],
-        partial: false,
-        continuation: None,
-    }
+    nhf::project_loro_row_with(entry, Projection::Messages)
 }
 
 #[cfg(test)]
@@ -1093,7 +971,7 @@ fn loro_frame(
     reverse: bool,
     seek: Option<&(u64, Anchor)>,
 ) -> Result<Frame, Error> {
-    loro_frame_with_projection(window, reverse, seek, Projection::Messages)
+    nhf::loro_frame_with_projection(loro_view(window), reverse, seek, Projection::Messages)
 }
 
 fn loro_frame_with_projection(
@@ -1102,56 +980,7 @@ fn loro_frame_with_projection(
     seek: Option<&(u64, Anchor)>,
     projection: Projection,
 ) -> Result<Frame, Error> {
-    let bounded = loro_seek(seek)?;
-    if bounded.is_some_and(|(rev, _)| rev != window.room_tx_id) {
-        return Err(Error::Stale);
-    }
-    let has_near = bounded.is_some();
-    let mut rows = Vec::new();
-    let pairs: Vec<(u64, &serde_json::Value)> =
-        (window.start..window.end).zip(&window.rows).collect();
-    let iter: Box<dyn Iterator<Item = (u64, &serde_json::Value)>> = if reverse {
-        Box::new(pairs.into_iter().rev())
-    } else {
-        Box::new(pairs.into_iter())
-    };
-    for (idx, entry) in iter {
-        let Some(message) = project_loro_row_with(entry, projection) else {
-            continue;
-        };
-        rows.push(Row {
-            message,
-            before: (idx > 0).then_some(Anchor::Loro(idx)),
-            after: (idx + 1 < window.len).then_some(Anchor::Loro(idx + 1)),
-            loro_idx: Some(idx),
-            roost_key: None,
-        });
-    }
-    if !has_near && let Some(first) = rows.first_mut() {
-        if reverse {
-            first.after = None;
-        } else {
-            first.before = None;
-        }
-    }
-    let mut continuation = if reverse {
-        (window.start > 0).then_some(Anchor::Loro(window.start))
-    } else {
-        (window.end < window.len).then_some(Anchor::Loro(window.end))
-    };
-    if let Some(last) = rows.last_mut() {
-        if reverse {
-            last.before = continuation.take();
-        } else {
-            last.after = continuation.take();
-        }
-    }
-    Ok(Frame {
-        revision: window.room_tx_id,
-        partial: window.truncated || (rows.is_empty() && continuation.is_some()),
-        rows,
-        continuation,
-    })
+    nhf::loro_frame_with_projection(loro_view(window), reverse, seek, projection)
 }
 
 fn seek_loro_body_request(
@@ -1174,15 +1003,6 @@ fn seek_loro_body_request(
     ))
 }
 
-fn is_loro_hint_candidate(detail: Option<&RowDetail>) -> bool {
-    match detail {
-        Some(RowDetail::Message {
-            role, truncated, ..
-        }) => *truncated || role == "assistant",
-        _ => false,
-    }
-}
-
 #[cfg(test)]
 fn extract_loro_body_chunk(
     window: &NextLoroHistoryWindow,
@@ -1192,7 +1012,7 @@ fn extract_loro_body_chunk(
     offset: u32,
     version: Revision,
 ) -> Result<(String, bool), Error> {
-    let entry = extract_loro_entry(window, room_tx_id, idx, id, version)?;
+    let entry = nhf::extract_loro_entry(loro_view(window), room_tx_id, idx, id, version)?;
     message::body_chunk(&entry, id, offset, version)
 }
 
@@ -1203,22 +1023,7 @@ fn extract_loro_entry(
     id: &str,
     version: Revision,
 ) -> Result<serde_json::Value, Error> {
-    let end = idx.checked_add(1).ok_or(Error::Stale)?;
-    if window.room_tx_id != room_tx_id
-        || window.start != idx
-        || window.end != end
-        || idx >= window.len
-    {
-        return Err(Error::Stale);
-    }
-    let [entry] = window.rows.as_slice() else {
-        return Err(Error::Stale);
-    };
-    let projected = project_loro_row_with(entry, Projection::Messages).ok_or(Error::Stale)?;
-    if projected.id.0 != id || projected.version != version {
-        return Err(Error::Stale);
-    }
-    Ok(entry.clone())
+    nhf::extract_loro_entry(loro_view(window), room_tx_id, idx, id, version)
 }
 
 impl Host {
@@ -1313,24 +1118,6 @@ impl Host {
     ) -> Result<(), Error> {
         let (_, meta) = self.view_session_header(session_id)?;
         validate_history_backend_for(self.is_cloud(), &meta, expected)
-    }
-}
-
-pub(super) fn empty_around_frame(partial: bool) -> Frame {
-    Frame {
-        revision: 0,
-        rows: Vec::new(),
-        partial,
-        continuation: None,
-    }
-}
-
-pub(super) fn set_frame_after(frame: &mut Frame, key: String) {
-    if let Some(first) = frame.rows.first_mut() {
-        first.after = Some(Anchor::History {
-            key,
-            include_sibling: false,
-        });
     }
 }
 
@@ -1467,31 +1254,13 @@ fn history_page_error(has_boundary: bool, e: PortError) -> Error {
     }
 }
 
-fn history_boundary(seek: Option<&(u64, Anchor)>, reverse: bool) -> Result<Option<String>, Error> {
-    match seek {
-        Some((
-            _,
-            Anchor::History {
-                key,
-                include_sibling,
-            },
-        )) => Ok(Some(if *include_sibling {
-            inclusive(key, reverse)?
-        } else {
-            key.clone()
-        })),
-        None => Ok(None),
-        _ => Err(Error::Stale),
-    }
-}
-
 #[cfg(feature = "connected")]
 pub(super) fn history(
     raw: NextRoostPage,
     reverse: bool,
     seek: Option<&(u64, Anchor)>,
 ) -> Result<Frame, Error> {
-    history_with_projection(raw, reverse, seek, Projection::Messages)
+    nhf::history_frame_with_projection(roost_view(&raw), reverse, seek, Projection::Messages)
 }
 
 pub(super) fn history_with_projection(
@@ -1500,105 +1269,7 @@ pub(super) fn history_with_projection(
     seek: Option<&(u64, Anchor)>,
     projection: Projection,
 ) -> Result<Frame, Error> {
-    if seek.is_some_and(|(v, _)| *v != raw.revision) {
-        return Err(Error::Stale);
-    }
-    let sibling = matches!(
-        seek,
-        Some((
-            _,
-            Anchor::History {
-                include_sibling: true,
-                ..
-            }
-        ))
-    );
-    if sibling
-        && raw.entries.first().map(|row| &row.key)
-            != seek.and_then(|(_, a)| match a {
-                Anchor::History { key, .. } => Some(key),
-                _ => None,
-            })
-    {
-        return Err(Error::Stale);
-    }
-    let has_near = seek.is_some();
-    let mut rows = Vec::new();
-    // The shared projection may already have split one compact physical
-    // turn into a user and assistant. Group those before applying the
-    // boundary, including when the byte budget cuts between the two.
-    for (position, group) in raw.entries.chunk_by(|a, b| a.key == b.key).enumerate() {
-        let Some(primary) = group.first() else {
-            continue;
-        };
-        let messages: Vec<_> = group
-            .iter()
-            .flat_map(|entry| {
-                let Some(value) = entry.entry.as_ref() else {
-                    return vec![Message {
-                        id: TurnId(format!("unavailable:{}", entry.key)),
-                        body: String::new(),
-                        version: Revision(raw.revision as u32),
-                        detail: Some(RowDetail::Unavailable {}),
-                    }];
-                };
-                let mut logical = match projection {
-                    Projection::Messages => message::project(value),
-                    Projection::Turns => project_turns(value),
-                };
-                if reverse {
-                    logical.reverse();
-                }
-                logical
-            })
-            .collect();
-        let pair = messages.len() == 2;
-        let skip = sibling && position == 0;
-        if skip && !pair {
-            return Err(Error::Stale);
-        }
-        for (i, message) in messages.into_iter().enumerate().skip(usize::from(skip)) {
-            let edge = |older: bool| Anchor::History {
-                key: primary.key.clone(),
-                include_sibling: pair && (older == reverse) == (i == 0),
-            };
-            rows.push(Row {
-                message,
-                before: Some(edge(true)),
-                after: Some(edge(false)),
-                loro_idx: None,
-                roost_key: Some(primary.key.clone()),
-            });
-        }
-    }
-    if !has_near && let Some(first) = rows.first_mut() {
-        if reverse {
-            first.after = None;
-        } else {
-            first.before = None;
-        }
-    }
-    let mut continuation = if raw.more {
-        Some(Anchor::History {
-            key: raw.continuation.ok_or(Error::Gap)?,
-            include_sibling: false,
-        })
-    } else {
-        None
-    };
-    if let Some(last) = rows.last_mut() {
-        if reverse {
-            last.before = continuation.take();
-        } else {
-            last.after = continuation.take();
-        }
-    }
-    Ok(Frame {
-        revision: raw.revision,
-        rows,
-        partial: raw.partial,
-        continuation,
-    })
+    nhf::history_frame_with_projection(roost_view(&raw), reverse, seek, projection)
 }
 
 #[cfg(test)]

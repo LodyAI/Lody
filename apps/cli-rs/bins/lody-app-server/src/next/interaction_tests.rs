@@ -52,6 +52,7 @@ fn validates_ids_selection_cancellation_and_notes_bounds() {
         cancelled: false,
         selected_option_id: Some("allow_once".into()),
         notes: Some("ok".into()),
+        meta: None,
     })
     .expect("valid selected reply");
     assert_eq!(ok.generation, 3);
@@ -60,6 +61,39 @@ fn validates_ids_selection_cancellation_and_notes_bounds() {
         Some("allow_once")
     );
     assert!(ok.decision.meta.is_none());
+
+    let ask_ok = validate_reply(ReplyInput {
+        request_id: "req-ask".into(),
+        tool_call_id: "tc-ask".into(),
+        user_turn_id: "u-1".into(),
+        assistant_id: "a-1".into(),
+        generation: 3,
+        cancelled: false,
+        selected_option_id: Some("answer".into()),
+        notes: None,
+        meta: Some(json!({
+            "codex": { "requestUserInput": { "answers": { "q1": { "answers": ["Yes"] } } } }
+        })),
+    })
+    .expect("valid AskUserQuestion meta reply");
+    assert!(ask_ok.decision.meta.is_some());
+
+    // Arbitrary/forged meta keys are rejected.
+    assert_eq!(
+        validate_reply(ReplyInput {
+            request_id: "req-forged".into(),
+            tool_call_id: "tc-1".into(),
+            user_turn_id: "u-1".into(),
+            assistant_id: "a-1".into(),
+            generation: 3,
+            cancelled: false,
+            selected_option_id: Some("allow_once".into()),
+            notes: None,
+            meta: Some(json!({ "forged": true })),
+        })
+        .unwrap_err(),
+        Error::InvalidRequest
+    );
 
     let cancelled = validate_reply(ReplyInput {
         request_id: "req-2".into(),
@@ -70,6 +104,7 @@ fn validates_ids_selection_cancellation_and_notes_bounds() {
         cancelled: true,
         selected_option_id: None,
         notes: None,
+        meta: None,
     })
     .expect("valid cancel reply");
     assert!(cancelled.decision.cancelled);
@@ -86,6 +121,7 @@ fn validates_ids_selection_cancellation_and_notes_bounds() {
             cancelled: true,
             selected_option_id: Some("allow_once".into()),
             notes: None,
+            meta: None,
         })
         .unwrap_err(),
         Error::InvalidRequest
@@ -101,6 +137,7 @@ fn validates_ids_selection_cancellation_and_notes_bounds() {
             cancelled: false,
             selected_option_id: None,
             notes: None,
+            meta: None,
         })
         .unwrap_err(),
         Error::InvalidRequest
@@ -117,6 +154,7 @@ fn validates_ids_selection_cancellation_and_notes_bounds() {
                 cancelled: true,
                 selected_option_id: None,
                 notes: None,
+                meta: None,
             })
             .unwrap_err(),
             Error::InvalidRequest
@@ -132,6 +170,7 @@ fn validates_ids_selection_cancellation_and_notes_bounds() {
             cancelled: true,
             selected_option_id: None,
             notes: Some("n".repeat(MAX_NOTES_BYTES + 1)),
+            meta: None,
         })
         .unwrap_err(),
         Error::InvalidRequest
@@ -146,6 +185,7 @@ fn validates_ids_selection_cancellation_and_notes_bounds() {
             cancelled: true,
             selected_option_id: None,
             notes: Some("bad\0note".into()),
+            meta: None,
         })
         .unwrap_err(),
         Error::InvalidRequest
@@ -313,4 +353,85 @@ fn sanitize_list_response_bounds_items_options_and_text_bytes() {
     assert!(items[0].get("kind").is_none()); // non-allowlisted kind rejected
     assert_eq!(items[0]["contextComplete"], json!(false));
     assert_eq!(items[0]["options"], json!([]));
+}
+
+#[test]
+fn sanitize_cloud_interactions_preserves_ask_meta_and_strips_secrets_and_binds_tokens() {
+    let pending = vec![json!({
+        "interactionId": "int-cloud-1",
+        "turnId": "asst-cloud-1",
+        "createdAt": 1_760_000_000_000u64,
+        "toolCall": {
+            "type": "tool_call",
+            "toolCallId": "tc-ask-1",
+            "title": "Ask deployment question",
+            "kind": "other",
+            "status": "pending",
+            "rawInput": { "cmd": "deploy", "apiKey": "sk-secret", "token": "tok-leak" },
+            "rawOutput": "SECRET_OUT",
+            "permissionRequest": {
+                "requestId": "req-ask-1",
+                "options": [
+                    { "optionId": "answer", "name": "Submit", "kind": "allow_once" },
+                    { "optionId": "cancel", "name": "Cancel", "kind": "reject_once" }
+                ],
+                "_meta": {
+                    "claudeCode": {
+                        "askUserQuestion": {
+                            "questions": [{
+                                "header": "Environment",
+                                "question": "Which target?",
+                                "options": [{ "label": "Staging" }, { "label": "Prod" }]
+                            }]
+                        }
+                    },
+                    "internalSecret": "must-drop"
+                }
+            }
+        }
+    })];
+
+    let scope = lody_app_protocol::next::ScopeId(7);
+    let sanitized =
+        sanitize_cloud_interaction_list("sess-cloud", "m-remote", pending, ("conn-1", scope))
+            .expect("sanitized cloud list");
+    let rows = InteractionRow::list_from_sanitized(&sanitized).expect("interaction rows");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].request_id, "req-ask-1");
+    assert_eq!(rows[0].turn_id.as_deref(), Some("asst-cloud-1"));
+    assert!(rows[0].context_complete);
+    let tc = rows[0].tool_call.as_ref().expect("toolCall preserved");
+    assert_eq!(
+        tc.pointer("/permissionRequest/_meta/claudeCode/askUserQuestion/questions/0/header"),
+        Some(&json!("Environment"))
+    );
+    let wire = serde_json::to_string(&rows).expect("wire json");
+    for secret in [
+        "sk-secret",
+        "tok-leak",
+        "SECRET_OUT",
+        "must-drop",
+        "int-cloud-1",
+    ] {
+        assert!(!wire.contains(secret), "leaked {secret}");
+    }
+    let bound = lookup_binding(
+        "conn-1",
+        scope,
+        "sess-cloud",
+        "req-ask-1",
+        &rows[0].binding_token,
+    )
+    .expect("binding token resolves");
+    assert!(matches!(
+        bound.target,
+        BindingTarget::Cloud {
+            ref interaction_id,
+            ref turn_id,
+            ref machine_id,
+            ..
+        } if interaction_id == "int-cloud-1"
+            && turn_id == "asst-cloud-1"
+            && machine_id == "m-remote"
+    ));
 }

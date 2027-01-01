@@ -88,6 +88,15 @@ export function isExplicitCanonicalRefusal(error: unknown): boolean {
   return code !== undefined && EXPLICIT_REFUSAL_CODES.has(code);
 }
 
+/**
+ * A conversation whose first message never landed does not exist yet, and the
+ * server answers point reads about it exactly as it answers a denied one.
+ */
+export function isMissingOrDeniedSession(error: unknown): boolean {
+  const code = readCanonicalErrorCode(error);
+  return code === 'forbidden' || code === 'notFound';
+}
+
 type StoredAttachmentBlob = {
   readonly id: string;
   readonly kind: 'image' | 'file';

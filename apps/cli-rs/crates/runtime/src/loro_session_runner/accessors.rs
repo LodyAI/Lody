@@ -351,6 +351,7 @@ impl LoroSessionRunner {
                     "toolCallId": pending.tool_call_id,
                     "userTurnId": meta.owner.user_turn_id,
                     "assistantId": meta.owner.assistant_id,
+                    "turnId": meta.interaction.turn_id,
                     "generation": meta.owner.generation.0,
                     "requestedAtMs": pending.requested_at_ms,
                     "deadlineMs": pending.deadline_ms,
@@ -363,6 +364,9 @@ impl LoroSessionRunner {
                     }
                     if let Some(k) = tool_kind {
                         obj.insert("kind".to_string(), Value::String(k));
+                    }
+                    if meta.interaction.tool_call.is_object() {
+                        obj.insert("toolCall".to_string(), meta.interaction.tool_call.clone());
                     }
                 }
                 items.push((pending.requested_at_ms, request_id.clone(), entry));

@@ -222,6 +222,24 @@ impl Host {
             {
                 events = Some(notices);
             }
+        } else if let Query::Interactions {
+            workspace_id,
+            session_id,
+        } = &request.query
+            && self.is_cloud()
+        {
+            let (header_rev, meta) = self.view_session_header(session_id)?;
+            let backend = history_backend_for(true, &meta)?;
+            if backend != HistoryBackend::Roost {
+                return Err(Error::Unsupported);
+            }
+            revision = header_rev;
+            let (tx, notices) = watch::channel(());
+            self.window
+                .next_roost_watch(workspace_id, session_id, tx, cancel.clone())
+                .await
+                .map_err(port)?;
+            events = Some(notices);
         }
         let source = self
             .capture_with_backend(&request.query, &request.window, history_backend_kind)
@@ -405,6 +423,14 @@ impl Task<'_> {
             | Query::Bots { .. } => None,
         };
         let target_ref = target.as_deref();
+        let is_cloud_interactions =
+            self.host.is_cloud() && matches!(self.request.query, Query::Interactions { .. });
+        let events_suppress_meta = events.is_some()
+            && target_ref.is_some()
+            && !matches!(self.request.query, Query::Interactions { .. });
+        let mut interaction_poll = tokio::time::interval(Duration::from_secs(3));
+        interaction_poll.reset();
+        interaction_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let refresh_view = tokio::select! {
                 biased;
@@ -433,11 +459,23 @@ impl Task<'_> {
                     self.ensure_access()?;
                     false
                 },
+                _ = async {
+                    if is_cloud_interactions {
+                        interaction_poll.tick().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    self.ensure_access()?;
+                    self.host.verify().await?;
+                    self.ensure_access()?;
+                    true
+                },
                 meta_change = self.host.meta.changed(meta.revision) => {
                     meta_change.map_err(port)?;
                     meta.on_change(
                         true,
-                        events.is_some() && target_ref.is_some(),
+                        events_suppress_meta,
                         || self.ensure_access(),
                         || self.host.verify(),
                         |since| {

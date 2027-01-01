@@ -37,6 +37,7 @@ struct Pipe {
     reassembler: WireFrameReassembler,
     seq: u32,
     ack: u32,
+    pending_notices: std::collections::VecDeque<Value>,
 }
 
 impl Pipe {
@@ -47,6 +48,7 @@ impl Pipe {
             reassembler: WireFrameReassembler::new(),
             seq: 0,
             ack: 0,
+            pending_notices: std::collections::VecDeque::new(),
         }
     }
 
@@ -104,6 +106,13 @@ impl Pipe {
         }
     }
 
+    async fn recv_notice(&mut self) -> Value {
+        if let Some(msg) = self.pending_notices.pop_front() {
+            return msg;
+        }
+        self.recv_json().await
+    }
+
     async fn request(&mut self, id: u32, method: &str, params: Value) -> Value {
         let req_id = RequestId::Number(i64::from(id));
         self.send(&JsonRpcRequest::new(req_id, method, Some(params)))
@@ -111,6 +120,7 @@ impl Pipe {
         loop {
             let msg = self.recv_json().await;
             if msg.get("method").is_some() {
+                self.pending_notices.push_back(msg);
                 continue;
             }
             assert_eq!(msg["id"], i64::from(id));
@@ -2033,6 +2043,1356 @@ async fn cloud_canonical_plaintext_full_lifecycle_live_watch_fence_and_cold_rest
     assert_eq!(items2[3]["detail"]["hasPendingPermission"], json!(true));
     assert_eq!(items2[3]["detail"]["cacheReadInputTokens"], json!(300));
     assert_eq!(items2[3]["detail"]["authorKind"], json!("agent"));
+
+    ui2.close().await;
+    server2.shutdown().await;
+    state2.shutdown_storage().await;
+}
+
+struct MockCloudRemoteMachineRpc {
+    pending: parking_lot::Mutex<std::collections::HashMap<String, Vec<Value>>>,
+    recorded_replies: parking_lot::Mutex<Vec<(String, String, Value)>>,
+    recorded_dispatches: parking_lot::Mutex<Vec<(String, Value)>>,
+    force_reject_request_id: parking_lot::Mutex<Option<String>>,
+}
+
+impl MockCloudRemoteMachineRpc {
+    fn new() -> Self {
+        Self {
+            pending: parking_lot::Mutex::default(),
+            recorded_replies: parking_lot::Mutex::default(),
+            recorded_dispatches: parking_lot::Mutex::default(),
+            force_reject_request_id: parking_lot::Mutex::default(),
+        }
+    }
+
+    fn set_pending(&self, session_id: &str, items: Vec<Value>) {
+        self.pending.lock().insert(session_id.to_owned(), items);
+    }
+}
+
+#[async_trait::async_trait]
+impl lody_client::RemoteMachineRpcPort for MockCloudRemoteMachineRpc {
+    async fn send_feature_rpc(
+        &self,
+        _workspace_id: &lody_ports::WorkspaceId,
+        machine_id: &lody_ports::MachineId,
+        _request_id: &str,
+        method: &str,
+        params: Value,
+        _expected_responder_device_id: Option<String>,
+    ) -> lody_ports::PortResult<lody_client::RemoteFeatureRpcReply> {
+        match method {
+            "session/list-interactions" => {
+                let sid = params["sessionId"].as_str().unwrap_or_default().to_owned();
+                let list = self.pending.lock().get(&sid).cloned().unwrap_or_default();
+                Ok(lody_client::RemoteFeatureRpcReply {
+                    result: json!({
+                        "type": "session/list-interactions_response",
+                        "sessionId": sid,
+                        "pending": list,
+                    }),
+                    responder_device_id: machine_id.0.clone(),
+                })
+            }
+            "session/respond-interaction" => {
+                let sid = params["sessionId"].as_str().unwrap_or_default().to_owned();
+                let response_id = params["responseId"].as_str().unwrap_or_default().to_owned();
+                let interaction_id = params["interactionId"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                let request_id = params["requestId"].as_str().unwrap_or_default().to_owned();
+                self.recorded_replies.lock().push((
+                    machine_id.0.clone(),
+                    method.to_owned(),
+                    params.clone(),
+                ));
+                if self.force_reject_request_id.lock().as_deref() == Some(request_id.as_str()) {
+                    return Ok(lody_client::RemoteFeatureRpcReply {
+                        result: json!({
+                            "type": "session/respond-interaction_response",
+                            "sessionId": sid,
+                            "responseId": response_id,
+                            "disposition": "rejected",
+                        }),
+                        responder_device_id: machine_id.0.clone(),
+                    });
+                }
+                let mut map = self.pending.lock();
+                let list = map.entry(sid.clone()).or_default();
+                let before = list.len();
+                list.retain(|item| {
+                    item["interactionId"].as_str() != Some(interaction_id.as_str())
+                        || item["toolCall"]["permissionRequest"]["requestId"].as_str()
+                            != Some(request_id.as_str())
+                });
+                let disposition = if list.len() < before {
+                    "accepted"
+                } else {
+                    "stale"
+                };
+                Ok(lody_client::RemoteFeatureRpcReply {
+                    result: json!({
+                        "type": "session/respond-interaction_response",
+                        "sessionId": sid,
+                        "responseId": response_id,
+                        "disposition": disposition,
+                    }),
+                    responder_device_id: machine_id.0.clone(),
+                })
+            }
+            "session/dispatch-turn" => {
+                self.recorded_dispatches
+                    .lock()
+                    .push((machine_id.0.clone(), params));
+                Ok(lody_client::RemoteFeatureRpcReply {
+                    result: json!({ "ok": true, "accepted": true }),
+                    responder_device_id: machine_id.0.clone(),
+                })
+            }
+            _ => Err(lody_ports::PortError::new(
+                lody_ports::PortErrorKind::CapabilityUnavailable,
+                format!("unsupported mock rpc {method}"),
+            )),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cloud_canonical_interactions_and_create_session_first_message_over_uds() {
+    use lody_app_protocol::commands::{
+        CreateSessionParams, CreateSessionSource, InteractionAnswer, InteractionRespondOutcome,
+        InteractionRespondParams, InteractionRespondResult, TurnRunConfig,
+    };
+    use lody_app_protocol::next::{
+        InputId, InputKey, NavigationGroupBy, NavigationList, NavigationPart, NavigationScope,
+        PageRequest, PointQuery, PointRead, Projection, Push, Read, SendMode, SessionId, Submit,
+        Target, Watch,
+    };
+    use lody_app_protocol::{METHOD_INPUT_SUBMIT, METHOD_INTERACTION_RESPOND, METHOD_VIEW_CHANGED};
+    use lody_client::ClientCommand;
+    use lody_core::{VisibleMachineRecord, WorkspaceVisibilityFacts};
+    use lody_engine::LoroEngineHub;
+    use lody_ports::{LocalProjectId, MachineId, WorkspaceId, WorkspaceSecurityMode};
+    use loro_repo_client::loro_repo_types::repo_meta::upsert_doc;
+    use loro_repo_client::loro_repo_types::{FlockKey, FlockOp, WireValue};
+    use loro_repo_client::{ClientOptions, NamespaceConfig};
+
+    let tmp = tempfile::tempdir().expect("tmp");
+    let home = tmp.path().join("home");
+    let data_dir = tmp.path().join("isolated-cloud-2ab");
+    fs::create_dir_all(&home).expect("mkdir home");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+
+    let ws_plain = WorkspaceId("ws_cloud_2ab".to_owned());
+    let sid_existing = SessionId("10000000-0000-4000-8000-000000000001".to_owned());
+    let sid_loro = SessionId("10000000-0000-4000-8000-000000000002".to_owned());
+
+    let visibility = WorkspaceVisibilityFacts {
+        machines: vec![
+            VisibleMachineRecord {
+                machine_id: "m_remote_a".to_owned(),
+                owner_user_id: "cloud-user-1".to_owned(),
+                shared_with_team: false,
+                updated_at: 100,
+            },
+            VisibleMachineRecord {
+                machine_id: "m_remote_loro".to_owned(),
+                owner_user_id: "cloud-user-1".to_owned(),
+                shared_with_team: false,
+                updated_at: 100,
+            },
+            VisibleMachineRecord {
+                machine_id: "m_teammate".to_owned(),
+                owner_user_id: "teammate-2".to_owned(),
+                shared_with_team: true,
+                updated_at: 200,
+            },
+        ],
+        local_projects: Vec::new(),
+        session_access: Vec::new(),
+    };
+
+    // Seed Meta + Machine Flocks into real SQLite.
+    {
+        let hub =
+            LoroEngineHub::open_dir(&data_dir, MachineId("m_desktop".to_owned())).expect("hub");
+        let seeder = hub.engine().connect_in_process(ClientOptions::default());
+        let ns = seeder.namespace(&ws_plain.0, NamespaceConfig::default());
+        let wf = |v: Value| -> WireValue { serde_json::from_value(v).expect("wire value") };
+        let fk = |parts: &[&str]| -> FlockKey {
+            serde_json::from_value(json!(parts)).expect("flock key")
+        };
+        let mut ops = Vec::new();
+        let mut add_doc = |doc_id: String, fields: Vec<(&str, Value)>| {
+            let map: std::collections::BTreeMap<String, WireValue> = fields
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), wf(v)))
+                .collect();
+            ops.extend(upsert_doc(&doc_id, map, std::iter::empty::<String>()));
+        };
+        add_doc(
+            "machine-m_remote_a".to_owned(),
+            vec![
+                ("id", json!("m_remote_a")),
+                ("ownerUserId", json!("cloud-user-1")),
+                ("name", json!("Cloud MacBook")),
+                ("protocolCapabilities", json!({ "sessionHistory": 5 })),
+            ],
+        );
+        add_doc(
+            "machine-m_remote_loro".to_owned(),
+            vec![
+                ("id", json!("m_remote_loro")),
+                ("ownerUserId", json!("cloud-user-1")),
+                ("name", json!("Legacy Loro Box")),
+                ("protocolCapabilities", json!({ "sessionHistory": 4 })),
+            ],
+        );
+        add_doc(
+            "machine-m_teammate".to_owned(),
+            vec![
+                ("id", json!("m_teammate")),
+                ("ownerUserId", json!("teammate-2")),
+                ("name", json!("Teammate Box")),
+                ("sharedWithTeam", json!(true)),
+                ("protocolCapabilities", json!({ "sessionHistory": 5 })),
+            ],
+        );
+        add_doc(
+            format!("session-{}", sid_existing.0),
+            vec![
+                ("id", json!(sid_existing.0)),
+                ("title", json!("Parent Roost Session")),
+                ("historyBackend", json!("roost")),
+                ("machineId", json!("m_remote_a")),
+                ("userId", json!("cloud-user-1")),
+                ("projectId", json!("m_remote_a:local:lp_main")),
+                (
+                    "project",
+                    json!({ "kind": "local", "localProjectId": "lp_main" }),
+                ),
+                ("updatedAt", json!(1_760_000_003_000i64)),
+            ],
+        );
+        add_doc(
+            format!("session-{}", sid_loro.0),
+            vec![
+                ("id", json!(sid_loro.0)),
+                ("title", json!("Legacy Cloud Loro")),
+                ("machineId", json!("m_remote_a")),
+                ("userId", json!("cloud-user-1")),
+                ("updatedAt", json!(1_760_000_001_000i64)),
+            ],
+        );
+        ns.meta().batch(ops, None).await.expect("seed meta");
+
+        // Machine flock for m_remote_a (Roost capable + agentConfig + localProject).
+        let mf_a = ns.flock(format!("{}:mf:m_remote_a", ws_plain.0));
+        mf_a.batch(
+            vec![
+                FlockOp::Put {
+                    key: fk(&["agentConfig", "cfg_claude"]),
+                    value: wf(json!({
+                        "id": "cfg_claude",
+                        "name": "Claude",
+                        "machineId": "m_remote_a",
+                        "cliType": "builtin",
+                        "agentType": "claude-code",
+                        "enabled": true,
+                    })),
+                },
+                FlockOp::Put {
+                    key: fk(&["localProject", "lp_main"]),
+                    value: wf(json!({
+                        "id": "lp_main",
+                        "name": "Lody",
+                        "machineId": "m_remote_a",
+                        "rootPath": "/work/lody",
+                        "githubRepoFullName": "LodyAI/lody",
+                        "enabled": true,
+                    })),
+                },
+            ],
+            None,
+        )
+        .await
+        .expect("seed mf_a");
+
+        // Legacy Loro-only machine flock.
+        let mf_loro = ns.flock(format!("{}:mf:m_remote_loro", ws_plain.0));
+        mf_loro
+            .batch(
+                vec![
+                    FlockOp::Put {
+                        key: fk(&["agentConfig", "cfg_legacy"]),
+                        value: wf(json!({
+                            "id": "cfg_legacy",
+                            "name": "Legacy",
+                            "machineId": "m_remote_loro",
+                            "cliType": "builtin",
+                            "agentType": "claude-code",
+                            "enabled": true,
+                        })),
+                    },
+                    FlockOp::Put {
+                        key: fk(&["localProject", "lp_legacy"]),
+                        value: wf(json!({
+                            "id": "lp_legacy",
+                            "name": "LegacyProj",
+                            "machineId": "m_remote_loro",
+                            "rootPath": "/work/legacy",
+                            "enabled": true,
+                        })),
+                    },
+                ],
+                None,
+            )
+            .await
+            .expect("seed mf_loro");
+
+        // Teammate machine flock with unshared private localProject.
+        let mf_team = ns.flock(format!("{}:mf:m_teammate", ws_plain.0));
+        mf_team
+            .batch(
+                vec![
+                    FlockOp::Put {
+                        key: fk(&["agentConfig", "cfg_team"]),
+                        value: wf(json!({
+                            "id": "cfg_team",
+                            "name": "TeamClaude",
+                            "machineId": "m_teammate",
+                            "cliType": "builtin",
+                            "agentType": "claude-code",
+                            "enabled": true,
+                        })),
+                    },
+                    FlockOp::Put {
+                        key: fk(&["localProject", "lp_private"]),
+                        value: wf(json!({
+                            "id": "lp_private",
+                            "name": "PrivateProj",
+                            "machineId": "m_teammate",
+                            "rootPath": "/work/private",
+                            "enabled": true,
+                        })),
+                    },
+                ],
+                None,
+            )
+            .await
+            .expect("seed mf_team");
+
+        hub.suspend_storage().await.expect("suspend seed hub");
+    }
+
+    let mock_rpc = Arc::new(MockCloudRemoteMachineRpc::new());
+    mock_rpc.set_pending(
+        &sid_existing.0,
+        vec![
+            json!({
+                "interactionId": "int-approve-1",
+                "turnId": "asst-turn-1",
+                "createdAt": 1_760_000_100_000u64,
+                "toolCall": {
+                    "type": "tool_call",
+                    "toolCallId": "tc-exec-1",
+                    "title": "Run cargo test",
+                    "kind": "execute",
+                    "status": "pending",
+                    "rawInput": { "command": "cargo test", "apiKey": "sk-must-strip" },
+                    "rawOutput": "SECRET_OUT",
+                    "permissionRequest": {
+                        "requestId": "req-approve-1",
+                        "options": [
+                            { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" },
+                            { "optionId": "deny", "name": "Deny", "kind": "reject_once" }
+                        ]
+                    }
+                }
+            }),
+            json!({
+                "interactionId": "int-ask-2",
+                "turnId": "asst-turn-1",
+                "createdAt": 1_760_000_101_000u64,
+                "toolCall": {
+                    "type": "tool_call",
+                    "toolCallId": "tc-ask-2",
+                    "title": "Choose deployment target",
+                    "kind": "other",
+                    "status": "pending",
+                    "permissionRequest": {
+                        "requestId": "req-ask-2",
+                        "options": [
+                            { "optionId": "answer", "name": "Submit", "kind": "allow_once" },
+                            { "optionId": "cancel", "name": "Cancel", "kind": "reject_once" }
+                        ],
+                        "_meta": {
+                            "claudeCode": {
+                                "askUserQuestion": {
+                                    "questions": [{
+                                        "id": "env",
+                                        "header": "Target",
+                                        "question": "Deploy where?",
+                                        "options": [{ "label": "Staging" }, { "label": "Prod" }]
+                                    }]
+                                }
+                            },
+                            "leakedInternal": "drop-me"
+                        }
+                    }
+                }
+            }),
+        ],
+    );
+
+    let make_state = |label: &str, rpc: Arc<MockCloudRemoteMachineRpc>| {
+        let home_s = home.to_string_lossy().into_owned();
+        let data_s = data_dir.to_string_lossy().into_owned();
+        let visibility = visibility.clone();
+        let data_dir = data_dir.clone();
+        let label = label.to_owned();
+        async move {
+            let env = HostEnv::from_lookup(|key| match key {
+                keys::HOME => Some(home_s.clone()),
+                keys::LODY_DATA_DIR => Some(data_s.clone()),
+                keys::LODY_PLATFORM => Some("cloud".to_owned()),
+                keys::LODY_MCP_HTTP_DISABLED => Some("1".to_owned()),
+                keys::USER => Some("tester".to_owned()),
+                _ => None,
+            })
+            .expect("env");
+            let backend = Arc::new(FakePlaintextCloudBackend::new("cloud-user-1", visibility));
+            let clock = Arc::new(VirtualClock::new(1_760_000_200_000));
+            let ids = Arc::new(SequentialIdGenerator::new(1));
+            let mut cfg = AppServerAssemblyConfig::new(data_dir, label, None, clock, ids);
+            cfg.initial_agent_subsystem_enabled = false;
+            cfg.desktop_host_managed = true;
+            cfg.daemon_config.desktop_host_managed = true;
+            cfg.daemon_config.use_storage_lease = false;
+            cfg.daemon_config.enable_local_ipc = false;
+            cfg.daemon_config.host_env = Some(env);
+            cfg.server_profile = Some(backend.profile.clone());
+            cfg.control_backend = Some(backend);
+            cfg.remote_machine_rpc = Some(rpc);
+            Box::pin(build_assembled_server_state(cfg))
+                .await
+                .expect("assemble cloud 2ab server")
+        }
+    };
+
+    // --- Boot 1: Task 2A (Approvals + AskUserQuestion) & Task 2B (Create-Session + First Message) ---
+    let state1 = make_state("host-cloud-2ab-1", Arc::clone(&mock_rpc)).await;
+    state1
+        .ports
+        .host_control
+        .start_daemon(
+            DaemonStartParams {
+                workspace_id: Some(ws_plain.clone()),
+                read_only_offline: false,
+                account_id: Some("cloud-user-1".to_owned()),
+            },
+            1,
+        )
+        .await
+        .expect("start daemon");
+    state1
+        .ports
+        .client_port
+        .execute(ClientCommand::Workspace {
+            action: "pin_security_mode".to_owned(),
+            workspace_id: Some(ws_plain.clone()),
+            payload: serde_json::to_value(&WorkspaceSecurityMode::Plaintext).expect("plain"),
+        })
+        .await
+        .expect("pin plain");
+
+    let socket1 = tmp.path().join("cloud-2ab-1.sock");
+    let server1 = start_uds_server(&socket1, Arc::clone(&state1)).expect("uds1");
+    let (token1, _) = state1.tokens.mint_ui_token(
+        state1.ports.ids.as_ref(),
+        state1.ports.clock.as_ref(),
+        None,
+        None,
+    );
+    let mut ui = Pipe::connect(&socket1).await;
+    handshake(&mut ui, &token1).await;
+
+    let att = ui
+        .request(
+            10,
+            METHOD_WORKSPACE_ATTACH,
+            json!({ "workspaceId": ws_plain.0 }),
+        )
+        .await;
+    assert!(att.get("error").is_none(), "{att}");
+    let _attached: WorkspaceAttachResult =
+        serde_json::from_value(att["result"].clone()).expect("attach");
+
+    // 2A.1: Live view/watch(Query::Interactions) returns both approval and AskUserQuestion with sanitized toolCall.
+    let watch_int = ui
+        .request(
+            11,
+            METHOD_VIEW_WATCH,
+            serde_json::to_value(Watch {
+                query: Query::Interactions {
+                    workspace_id: ws_plain.clone(),
+                    session_id: sid_existing.clone(),
+                },
+                window: Window::tail(16, MESSAGE_BYTES),
+                push: Some(Push {
+                    frames: 8,
+                    bytes: MESSAGE_BYTES,
+                    replace: true,
+                }),
+                replace: None,
+            })
+            .expect("watch interactions"),
+        )
+        .await;
+    assert!(watch_int.get("error").is_none(), "{watch_int}");
+    let watch_str = watch_int.to_string();
+    for secret in [
+        "sk-must-strip",
+        "SECRET_OUT",
+        "drop-me",
+        "int-approve-1",
+        "int-ask-2",
+    ] {
+        assert!(
+            !watch_str.contains(secret),
+            "interaction watch leaked {secret}"
+        );
+    }
+    let items = watch_int["result"]["page"]["items"]
+        .as_array()
+        .expect("interaction items");
+    assert_eq!(items.len(), 2, "{watch_int}");
+    let approve_row = items
+        .iter()
+        .find(|r| r["id"] == "req-approve-1")
+        .expect("approve row");
+    let ask_row = items
+        .iter()
+        .find(|r| r["id"] == "req-ask-2")
+        .expect("ask row");
+    let approve_token = approve_row["detail"]["interaction"]["bindingToken"]
+        .as_str()
+        .expect("approve bindingToken")
+        .to_owned();
+    let ask_token = ask_row["detail"]["interaction"]["bindingToken"]
+        .as_str()
+        .expect("ask bindingToken")
+        .to_owned();
+    assert_eq!(
+        approve_row["detail"]["interaction"]["turnId"],
+        json!("asst-turn-1")
+    );
+    assert_eq!(
+        ask_row["detail"]["interaction"]["toolCall"]["permissionRequest"]["_meta"]["claudeCode"]["askUserQuestion"]
+            ["questions"][0]["header"],
+        json!("Target")
+    );
+
+    // 2A.2: Legacy cloud Loro session returns honest Unsupported for Query::Interactions.
+    let loro_int = ui
+        .request(
+            12,
+            METHOD_VIEW_READ,
+            serde_json::to_value(Read::Page(PageRequest {
+                query: Query::Interactions {
+                    workspace_id: ws_plain.clone(),
+                    session_id: sid_loro.clone(),
+                },
+                window: Window::tail(16, MESSAGE_BYTES),
+            }))
+            .expect("loro interactions"),
+        )
+        .await;
+    assert_rpc_err(
+        &loro_int,
+        error_codes::UNAVAILABLE,
+        "unsupported",
+        "legacy cloud loro interactions must return unsupported",
+    );
+
+    // 2A.3: Forged meta key in interaction/respond rejected with INVALID_PARAMS (-32602),
+    // and cross-machine mismatch rejected with UNAUTHORIZED.
+    let forged_reply = ui
+        .request(
+            13,
+            METHOD_INTERACTION_RESPOND,
+            serde_json::to_value(InteractionRespondParams {
+                target: Target {
+                    workspace_id: ws_plain.clone(),
+                    session_id: sid_existing.clone(),
+                    machine_id: MachineId("m_remote_a".to_owned()),
+                },
+                request_id: "req-ask-2".to_owned(),
+                binding_token: ask_token.clone(),
+                answer: InteractionAnswer::Select {
+                    option_ids: vec!["answer".to_owned()],
+                },
+                notes: None,
+                meta: Some(json!({ "forged": true })),
+            })
+            .expect("forged reply"),
+        )
+        .await;
+    assert_eq!(
+        forged_reply["error"]["code"],
+        error_codes::INVALID_PARAMS,
+        "{forged_reply}"
+    );
+
+    let wrong_machine_reply = ui
+        .request(
+            135,
+            METHOD_INTERACTION_RESPOND,
+            serde_json::to_value(InteractionRespondParams {
+                target: Target {
+                    workspace_id: ws_plain.clone(),
+                    session_id: sid_existing.clone(),
+                    machine_id: MachineId("m_remote_b".to_owned()),
+                },
+                request_id: "req-approve-1".to_owned(),
+                binding_token: approve_token.clone(),
+                answer: InteractionAnswer::Select {
+                    option_ids: vec!["allow_once".to_owned()],
+                },
+                notes: None,
+                meta: None,
+            })
+            .expect("wrong machine reply"),
+        )
+        .await;
+    assert_rpc_err(
+        &wrong_machine_reply,
+        error_codes::UNAUTHORIZED,
+        "unauthorized",
+        "mismatched machine_id must be rejected on plaintext cloud interaction/respond",
+    );
+
+    // 2A.4: Reply to regular approval -> Accepted + forwarded to m_remote_a.
+    let approve_resp = ui
+        .request(
+            14,
+            METHOD_INTERACTION_RESPOND,
+            serde_json::to_value(InteractionRespondParams {
+                target: Target {
+                    workspace_id: ws_plain.clone(),
+                    session_id: sid_existing.clone(),
+                    machine_id: MachineId("m_remote_a".to_owned()),
+                },
+                request_id: "req-approve-1".to_owned(),
+                binding_token: approve_token.clone(),
+                answer: InteractionAnswer::Select {
+                    option_ids: vec!["allow_once".to_owned()],
+                },
+                notes: None,
+                meta: None,
+            })
+            .expect("approve reply"),
+        )
+        .await;
+    assert!(approve_resp.get("error").is_none(), "{approve_resp}");
+    let approve_res: InteractionRespondResult =
+        serde_json::from_value(approve_resp["result"].clone()).expect("approve res");
+    assert_eq!(approve_res.outcome, InteractionRespondOutcome::Accepted);
+
+    // 2A.5: Re-answering the cleared approval returns Stale.
+    let stale_resp = ui
+        .request(
+            15,
+            METHOD_INTERACTION_RESPOND,
+            serde_json::to_value(InteractionRespondParams {
+                target: Target {
+                    workspace_id: ws_plain.clone(),
+                    session_id: sid_existing.clone(),
+                    machine_id: MachineId("m_remote_a".to_owned()),
+                },
+                request_id: "req-approve-1".to_owned(),
+                binding_token: approve_token,
+                answer: InteractionAnswer::Select {
+                    option_ids: vec!["allow_once".to_owned()],
+                },
+                notes: None,
+                meta: None,
+            })
+            .expect("stale reply"),
+        )
+        .await;
+    assert!(stale_resp.get("error").is_none(), "{stale_resp}");
+    let stale_res: InteractionRespondResult =
+        serde_json::from_value(stale_resp["result"].clone()).expect("stale res");
+    assert_eq!(stale_res.outcome, InteractionRespondOutcome::Stale);
+
+    // 2A.6: Reply to AskUserQuestion carrying structured _meta answers:
+    // first simulate remote "rejected" disposition -> fails cleanly with InvalidRequest,
+    // then clear rejection -> Accepted + _meta reaches remote machine.
+    let ask_meta = json!({
+        "claudeCode": {
+            "askUserQuestion": {
+                "answers": { "env": "Staging" }
+            }
+        }
+    });
+    *mock_rpc.force_reject_request_id.lock() = Some("req-ask-2".to_owned());
+    let rejected_resp = ui
+        .request(
+            159,
+            METHOD_INTERACTION_RESPOND,
+            serde_json::to_value(InteractionRespondParams {
+                target: Target {
+                    workspace_id: ws_plain.clone(),
+                    session_id: sid_existing.clone(),
+                    machine_id: MachineId("m_remote_a".to_owned()),
+                },
+                request_id: "req-ask-2".to_owned(),
+                binding_token: ask_token.clone(),
+                answer: InteractionAnswer::Select {
+                    option_ids: vec!["answer".to_owned()],
+                },
+                notes: None,
+                meta: Some(ask_meta.clone()),
+            })
+            .expect("rejected ask reply"),
+        )
+        .await;
+    assert_eq!(
+        rejected_resp["error"]["code"],
+        error_codes::INVALID_PARAMS,
+        "{rejected_resp}"
+    );
+    *mock_rpc.force_reject_request_id.lock() = None;
+
+    let ask_resp = ui
+        .request(
+            16,
+            METHOD_INTERACTION_RESPOND,
+            serde_json::to_value(InteractionRespondParams {
+                target: Target {
+                    workspace_id: ws_plain.clone(),
+                    session_id: sid_existing.clone(),
+                    machine_id: MachineId("m_remote_a".to_owned()),
+                },
+                request_id: "req-ask-2".to_owned(),
+                binding_token: ask_token,
+                answer: InteractionAnswer::Select {
+                    option_ids: vec!["answer".to_owned()],
+                },
+                notes: None,
+                meta: Some(ask_meta.clone()),
+            })
+            .expect("ask reply"),
+        )
+        .await;
+    assert!(ask_resp.get("error").is_none(), "{ask_resp}");
+    let ask_res: InteractionRespondResult =
+        serde_json::from_value(ask_resp["result"].clone()).expect("ask res");
+    assert_eq!(ask_res.outcome, InteractionRespondOutcome::Accepted);
+
+    // Verify the remote machine received both replies with exact interactionId, turnId, and _meta.
+    {
+        let replies = mock_rpc.recorded_replies.lock();
+        let approve_wire = replies
+            .iter()
+            .find(|(_, _, p)| p["requestId"] == "req-approve-1")
+            .expect("approve rpc recorded");
+        assert_eq!(approve_wire.0, "m_remote_a");
+        assert_eq!(approve_wire.2["interactionId"], json!("int-approve-1"));
+        assert_eq!(approve_wire.2["turnId"], json!("asst-turn-1"));
+        assert_eq!(approve_wire.2["outcome"]["optionId"], json!("allow_once"));
+
+        let ask_wire = replies
+            .iter()
+            .find(|(_, _, p)| p["requestId"] == "req-ask-2")
+            .expect("ask rpc recorded");
+        assert_eq!(ask_wire.0, "m_remote_a");
+        assert_eq!(ask_wire.2["interactionId"], json!("int-ask-2"));
+        assert_eq!(ask_wire.2["outcome"]["optionId"], json!("answer"));
+        assert_eq!(ask_wire.2["outcome"]["_meta"], ask_meta);
+    }
+
+    // 2A.7: Live view/watch(Query::Interactions) emits updated empty list on its bounded refresh.
+    let mut saw_empty_push = false;
+    for _ in 0..8 {
+        let notice = tokio::time::timeout(Duration::from_secs(6), ui.recv_notice())
+            .await
+            .expect("interactions cleared push timeout");
+        if notice.get("method").and_then(Value::as_str) == Some(METHOD_VIEW_CHANGED) {
+            if let (Some(watch_id), Some(seq)) = (
+                notice.pointer("/params/watchId").and_then(Value::as_u64),
+                notice.pointer("/params/seq").and_then(Value::as_u64),
+            ) {
+                ui.send(&JsonRpcNotification::new(
+                    lody_app_protocol::METHOD_VIEW_ACK,
+                    Some(json!({ "watchId": watch_id, "seq": seq })),
+                ))
+                .await;
+            }
+            if notice
+                .pointer("/params/page/items")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty)
+            {
+                saw_empty_push = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_empty_push,
+        "live Query::Interactions watch must push cleared list after replies"
+    );
+
+    // 2B.1: Create-Session + First Message (LocalProject with worktree + role + runConfig).
+    let sid_new_local = SessionId("20000000-0000-4000-8000-000000000001".to_owned());
+    let turn_local_1 = InputId("30000000-0000-4000-8000-000000000001".to_owned());
+    let create_local_submit = Submit {
+        target: Target {
+            workspace_id: ws_plain.clone(),
+            session_id: sid_new_local.clone(),
+            machine_id: MachineId("m_remote_a".to_owned()),
+        },
+        input_id: turn_local_1.clone(),
+        text: "Build cloud canonical first turn".to_owned(),
+        mode: SendMode::Send {},
+        attachments: Vec::new(),
+        quotes: Vec::new(),
+        run_config: Some(TurnRunConfig {
+            agent_config_id: Some("cfg_claude".to_owned()),
+            agent_role_id: Some("role_dev".to_owned()),
+            agent_role_revision: Some(2),
+            mode_id: Some("plan".to_owned()),
+            model_id: Some("claude-opus-4-6".to_owned()),
+            ..TurnRunConfig::default()
+        }),
+        create_session: Some(CreateSessionParams {
+            source: CreateSessionSource::Project {
+                project_id: LocalProjectId("lp_main".to_owned()),
+            },
+            title: Some("Cloud Local Session".to_owned()),
+            base_branch: Some("feat/cloud".to_owned()),
+            use_worktree: Some(true),
+        }),
+    };
+    let create_local_resp = ui
+        .request(
+            20,
+            METHOD_INPUT_SUBMIT,
+            serde_json::to_value(&create_local_submit).expect("create local"),
+        )
+        .await;
+    assert!(
+        create_local_resp.get("error").is_none(),
+        "{create_local_resp}"
+    );
+    assert_eq!(create_local_resp["result"]["result"], json!("accepted"));
+
+    // Idempotent retry of the exact same (sessionId, inputId) returns Accepted without error.
+    let retry_local_resp = ui
+        .request(
+            21,
+            METHOD_INPUT_SUBMIT,
+            serde_json::to_value(&create_local_submit).expect("retry local"),
+        )
+        .await;
+    assert!(
+        retry_local_resp.get("error").is_none(),
+        "{retry_local_resp}"
+    );
+    assert_eq!(retry_local_resp["result"]["result"], json!("accepted"));
+
+    // New session's first turn is immediately readable via Query::History and PointQuery::InputReceipt.
+    let new_hist = ui
+        .request(
+            22,
+            METHOD_VIEW_READ,
+            serde_json::to_value(Read::Page(PageRequest {
+                query: Query::History {
+                    workspace_id: ws_plain.clone(),
+                    session_id: sid_new_local.clone(),
+                    projection: Projection::Turns,
+                },
+                window: Window::tail(10, MESSAGE_BYTES),
+            }))
+            .expect("new hist"),
+        )
+        .await;
+    assert!(new_hist.get("error").is_none(), "{new_hist}");
+    let new_items = new_hist["result"]["page"]["items"]
+        .as_array()
+        .expect("new items");
+    assert_eq!(new_items.len(), 1, "{new_hist}");
+    assert_eq!(new_items[0]["id"], json!(turn_local_1.0));
+    assert!(
+        new_items[0]["body"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Build cloud canonical first turn")
+    );
+
+    let new_receipt = ui
+        .request(
+            23,
+            METHOD_VIEW_READ,
+            serde_json::to_value(Read::Point(PointRead {
+                query: PointQuery::InputReceipt(InputKey {
+                    target: Target {
+                        workspace_id: ws_plain.clone(),
+                        session_id: sid_new_local.clone(),
+                        machine_id: MachineId("m_remote_a".to_owned()),
+                    },
+                    input_id: turn_local_1.clone(),
+                }),
+            }))
+            .expect("new receipt"),
+        )
+        .await;
+    assert!(new_receipt.get("error").is_none(), "{new_receipt}");
+    assert_eq!(new_receipt["result"]["result"], json!("accepted"));
+
+    // 2B.2: Create-Session + First Message (GithubRepo).
+    let sid_new_gh = SessionId("20000000-0000-4000-8000-000000000002".to_owned());
+    let turn_gh_1 = InputId("30000000-0000-4000-8000-000000000002".to_owned());
+    let create_gh_resp = ui
+        .request(
+            24,
+            METHOD_INPUT_SUBMIT,
+            serde_json::to_value(Submit {
+                target: Target {
+                    workspace_id: ws_plain.clone(),
+                    session_id: sid_new_gh.clone(),
+                    machine_id: MachineId("m_remote_a".to_owned()),
+                },
+                input_id: turn_gh_1.clone(),
+                text: "Review GitHub repo PR".to_owned(),
+                mode: SendMode::Send {},
+                attachments: Vec::new(),
+                quotes: Vec::new(),
+                run_config: Some(TurnRunConfig {
+                    agent_config_id: Some("cfg_claude".to_owned()),
+                    ..TurnRunConfig::default()
+                }),
+                create_session: Some(CreateSessionParams {
+                    source: CreateSessionSource::GithubRepo {
+                        repo_full_name: "LodyAI/lody".to_owned(),
+                    },
+                    title: Some("GitHub PR Review".to_owned()),
+                    base_branch: Some("main".to_owned()),
+                    use_worktree: None,
+                }),
+            })
+            .expect("create gh"),
+        )
+        .await;
+    assert!(create_gh_resp.get("error").is_none(), "{create_gh_resp}");
+    assert_eq!(create_gh_resp["result"]["result"], json!("accepted"));
+
+    // 2B.3: Create-Session + First Message (ParentSession child tab).
+    let sid_new_child = SessionId("20000000-0000-4000-8000-000000000003".to_owned());
+    let turn_child_1 = InputId("30000000-0000-4000-8000-000000000003".to_owned());
+    let create_child_resp = ui
+        .request(
+            25,
+            METHOD_INPUT_SUBMIT,
+            serde_json::to_value(Submit {
+                target: Target {
+                    workspace_id: ws_plain.clone(),
+                    session_id: sid_new_child.clone(),
+                    machine_id: MachineId("m_remote_a".to_owned()),
+                },
+                input_id: turn_child_1.clone(),
+                text: "Investigate child tab".to_owned(),
+                mode: SendMode::Send {},
+                attachments: Vec::new(),
+                quotes: Vec::new(),
+                run_config: Some(TurnRunConfig {
+                    agent_config_id: Some("cfg_claude".to_owned()),
+                    ..TurnRunConfig::default()
+                }),
+                create_session: Some(CreateSessionParams {
+                    source: CreateSessionSource::ParentSession {
+                        parent_session_id: sid_existing.clone(),
+                    },
+                    title: Some("Child Tab".to_owned()),
+                    base_branch: None,
+                    use_worktree: None,
+                }),
+            })
+            .expect("create child"),
+        )
+        .await;
+    assert!(
+        create_child_resp.get("error").is_none(),
+        "{create_child_resp}"
+    );
+    assert_eq!(create_child_resp["result"]["result"], json!("accepted"));
+
+    // Verify fast-path session/dispatch-turn RPCs reached m_remote_a for all 3 creations.
+    {
+        let dispatches = mock_rpc.recorded_dispatches.lock();
+        let dispatched_sids: Vec<&str> = dispatches
+            .iter()
+            .filter_map(|(mid, p)| (mid == "m_remote_a").then(|| p["sessionId"].as_str())?)
+            .collect();
+        assert!(
+            dispatched_sids.contains(&sid_new_local.0.as_str()),
+            "{dispatched_sids:?}"
+        );
+        assert!(
+            dispatched_sids.contains(&sid_new_gh.0.as_str()),
+            "{dispatched_sids:?}"
+        );
+        assert!(
+            dispatched_sids.contains(&sid_new_child.0.as_str()),
+            "{dispatched_sids:?}"
+        );
+    }
+
+    // 2B.4: Security & capability fencing for cloud creation.
+    // Unshared local project on teammate machine -> Unauthorized.
+    let unshared_resp = ui
+        .request(
+            26,
+            METHOD_INPUT_SUBMIT,
+            serde_json::to_value(Submit {
+                target: Target {
+                    workspace_id: ws_plain.clone(),
+                    session_id: SessionId("20000000-0000-4000-8000-000000000099".to_owned()),
+                    machine_id: MachineId("m_teammate".to_owned()),
+                },
+                input_id: InputId("30000000-0000-4000-8000-000000000099".to_owned()),
+                text: "Attempt unshared project".to_owned(),
+                mode: SendMode::Send {},
+                attachments: Vec::new(),
+                quotes: Vec::new(),
+                run_config: Some(TurnRunConfig {
+                    agent_config_id: Some("cfg_team".to_owned()),
+                    ..TurnRunConfig::default()
+                }),
+                create_session: Some(CreateSessionParams {
+                    source: CreateSessionSource::Project {
+                        project_id: LocalProjectId("lp_private".to_owned()),
+                    },
+                    title: None,
+                    base_branch: None,
+                    use_worktree: None,
+                }),
+            })
+            .expect("unshared create"),
+        )
+        .await;
+    assert_rpc_err(
+        &unshared_resp,
+        error_codes::UNAUTHORIZED,
+        "unauthorized",
+        "unshared teammate local project must be denied",
+    );
+
+    // Legacy loro-only machine -> Unsupported.
+    let legacy_machine_resp = ui
+        .request(
+            27,
+            METHOD_INPUT_SUBMIT,
+            serde_json::to_value(Submit {
+                target: Target {
+                    workspace_id: ws_plain.clone(),
+                    session_id: SessionId("20000000-0000-4000-8000-000000000098".to_owned()),
+                    machine_id: MachineId("m_remote_loro".to_owned()),
+                },
+                input_id: InputId("30000000-0000-4000-8000-000000000098".to_owned()),
+                text: "Attempt legacy loro machine".to_owned(),
+                mode: SendMode::Send {},
+                attachments: Vec::new(),
+                quotes: Vec::new(),
+                run_config: Some(TurnRunConfig {
+                    agent_config_id: Some("cfg_legacy".to_owned()),
+                    ..TurnRunConfig::default()
+                }),
+                create_session: Some(CreateSessionParams {
+                    source: CreateSessionSource::Project {
+                        project_id: LocalProjectId("lp_legacy".to_owned()),
+                    },
+                    title: None,
+                    base_branch: None,
+                    use_worktree: None,
+                }),
+            })
+            .expect("legacy machine create"),
+        )
+        .await;
+    assert_rpc_err(
+        &legacy_machine_resp,
+        error_codes::UNAVAILABLE,
+        "unsupported",
+        "legacy loro-only machine must return unsupported",
+    );
+
+    // ProjectGroup creation -> Unsupported (stays on legacy path).
+    let group_resp = ui
+        .request(
+            28,
+            METHOD_INPUT_SUBMIT,
+            serde_json::to_value(Submit {
+                target: Target {
+                    workspace_id: ws_plain.clone(),
+                    session_id: SessionId("20000000-0000-4000-8000-000000000097".to_owned()),
+                    machine_id: MachineId("m_remote_a".to_owned()),
+                },
+                input_id: InputId("30000000-0000-4000-8000-000000000097".to_owned()),
+                text: "Attempt project group".to_owned(),
+                mode: SendMode::Send {},
+                attachments: Vec::new(),
+                quotes: Vec::new(),
+                run_config: Some(TurnRunConfig {
+                    agent_config_id: Some("cfg_claude".to_owned()),
+                    ..TurnRunConfig::default()
+                }),
+                create_session: Some(CreateSessionParams {
+                    source: CreateSessionSource::ProjectGroup {
+                        project_group_id: "pg-1".to_owned(),
+                        members: Vec::new(),
+                    },
+                    title: None,
+                    base_branch: None,
+                    use_worktree: None,
+                }),
+            })
+            .expect("group create"),
+        )
+        .await;
+    assert_rpc_err(
+        &group_resp,
+        error_codes::UNAVAILABLE,
+        "unsupported",
+        "projectGroup creation must stay on legacy path",
+    );
+
+    // Verify newly created root sessions appear in Query::Navigation.
+    let nav_list = NavigationList::Active {
+        scope: NavigationScope::Team,
+        owners: None,
+        machines: None,
+        projects: None,
+        group_by: NavigationGroupBy::Recent,
+        zone: "UTC".to_owned(),
+        search: None,
+    };
+    let groups = ui
+        .request(
+            29,
+            METHOD_VIEW_READ,
+            serde_json::to_value(Read::Page(PageRequest {
+                query: Query::Navigation {
+                    workspace_id: ws_plain.clone(),
+                    list: Box::new(nav_list.clone()),
+                    part: Box::new(NavigationPart::Groups {}),
+                },
+                window: Window {
+                    at: Position::Head,
+                    rows: 20,
+                    bytes: MESSAGE_BYTES,
+                },
+            }))
+            .expect("nav groups"),
+        )
+        .await;
+    let layout_rev = groups["result"]["page"]["revision"]
+        .as_u64()
+        .expect("layout rev");
+    let mut nav_ids = Vec::new();
+    for (req_id, grp) in (200u32..).zip(
+        groups["result"]["page"]["items"]
+            .as_array()
+            .expect("groups")
+            .iter()
+            .filter_map(|r| r["id"].as_str().map(str::to_owned)),
+    ) {
+        let roots = ui
+            .request(
+                req_id,
+                METHOD_VIEW_READ,
+                serde_json::to_value(Read::Page(PageRequest {
+                    query: Query::Navigation {
+                        workspace_id: ws_plain.clone(),
+                        list: Box::new(nav_list.clone()),
+                        part: Box::new(NavigationPart::Roots {
+                            group: grp,
+                            layout: layout_rev,
+                        }),
+                    },
+                    window: Window {
+                        at: Position::Head,
+                        rows: 20,
+                        bytes: MESSAGE_BYTES,
+                    },
+                }))
+                .expect("nav roots"),
+            )
+            .await;
+        for row in roots["result"]["page"]["items"].as_array().expect("roots") {
+            if let Some(id) = row["id"].as_str() {
+                nav_ids.push(id.to_owned());
+            }
+        }
+    }
+    assert!(nav_ids.contains(&sid_new_local.0), "{nav_ids:?}");
+    assert!(nav_ids.contains(&sid_new_gh.0), "{nav_ids:?}");
+
+    ui.close().await;
+    server1.shutdown().await;
+    state1.shutdown_storage().await;
+
+    // A creation cut off after its first turn was sealed but before `:meta` was published leaves
+    // exactly these rows missing. Sending the same input again must finish it, not stay busy.
+    {
+        let hub =
+            LoroEngineHub::open_dir(&data_dir, MachineId("m_desktop".to_owned())).expect("hub");
+        let writer = hub.engine().connect_in_process(ClientOptions::default());
+        let ns = writer.namespace(&ws_plain.0, NamespaceConfig::default());
+        let doc_id = format!("session-{}", sid_new_local.0);
+        let fk = |parts: Value| -> FlockKey { serde_json::from_value(parts).expect("flock key") };
+        let mut ops = vec![FlockOp::Delete {
+            key: fk(json!(["e", doc_id])),
+        }];
+        ops.extend(
+            [
+                "agentConfigId",
+                "agentRoleId",
+                "agentRoleRevision",
+                "agentType",
+                "cliType",
+                "createdAt",
+                "historyBackend",
+                "id",
+                "isArchived",
+                "isPinned",
+                "isWorktree",
+                "lastMessageAt",
+                "lastUserActivityAt",
+                "latestUserMsgId",
+                "machineId",
+                "messageQueueUpdatedAt",
+                "ownerUserId",
+                "project",
+                "projectId",
+                "repoFullName",
+                "status",
+                "title",
+                "titleSource",
+                "userId",
+            ]
+            .map(|field| FlockOp::Delete {
+                key: fk(json!(["m", doc_id, field])),
+            }),
+        );
+        ns.meta().batch(ops, None).await.expect("unpublish meta");
+        hub.suspend_storage().await.expect("suspend unpublish hub");
+    }
+
+    // --- Boot 2: cold restart from disk confirms all 3 newly created sessions + turns persist ---
+    let state2 = make_state("host-cloud-2ab-2", Arc::clone(&mock_rpc)).await;
+    state2
+        .ports
+        .host_control
+        .start_daemon(
+            DaemonStartParams {
+                workspace_id: Some(ws_plain.clone()),
+                read_only_offline: false,
+                account_id: Some("cloud-user-1".to_owned()),
+            },
+            1,
+        )
+        .await
+        .expect("start daemon 2");
+    state2
+        .ports
+        .client_port
+        .execute(ClientCommand::Workspace {
+            action: "pin_security_mode".to_owned(),
+            workspace_id: Some(ws_plain.clone()),
+            payload: serde_json::to_value(&WorkspaceSecurityMode::Plaintext).expect("plain 2"),
+        })
+        .await
+        .expect("pin plain 2");
+
+    let socket2 = tmp.path().join("cloud-2ab-2.sock");
+    let server2 = start_uds_server(&socket2, Arc::clone(&state2)).expect("uds2");
+    let (token2, _) = state2.tokens.mint_ui_token(
+        state2.ports.ids.as_ref(),
+        state2.ports.clock.as_ref(),
+        None,
+        None,
+    );
+    let mut ui2 = Pipe::connect(&socket2).await;
+    handshake(&mut ui2, &token2).await;
+    let att2 = ui2
+        .request(
+            30,
+            METHOD_WORKSPACE_ATTACH,
+            json!({ "workspaceId": ws_plain.0 }),
+        )
+        .await;
+    assert!(att2.get("error").is_none(), "{att2}");
+
+    let receipt_params = serde_json::to_value(Read::Point(PointRead {
+        query: PointQuery::InputReceipt(InputKey {
+            target: create_local_submit.target.clone(),
+            input_id: turn_local_1.clone(),
+        }),
+    }))
+    .expect("unpublished receipt");
+    let unpublished = ui2.request(40, METHOD_VIEW_READ, receipt_params).await;
+    assert!(unpublished.get("error").is_some(), "{unpublished}");
+    let resumed = ui2
+        .request(
+            41,
+            METHOD_INPUT_SUBMIT,
+            serde_json::to_value(&create_local_submit).expect("resume local"),
+        )
+        .await;
+    assert!(resumed.get("error").is_none(), "{resumed}");
+    assert_eq!(resumed["result"]["result"], json!("accepted"));
+
+    for (req_id, sid, expected_turn, expected_text) in [
+        (
+            31,
+            &sid_new_local,
+            &turn_local_1,
+            "Build cloud canonical first turn",
+        ),
+        (32, &sid_new_gh, &turn_gh_1, "Review GitHub repo PR"),
+        (33, &sid_new_child, &turn_child_1, "Investigate child tab"),
+    ] {
+        let hist = ui2
+            .request(
+                req_id,
+                METHOD_VIEW_READ,
+                serde_json::to_value(Read::Page(PageRequest {
+                    query: Query::History {
+                        workspace_id: ws_plain.clone(),
+                        session_id: sid.clone(),
+                        projection: Projection::Turns,
+                    },
+                    window: Window::tail(10, MESSAGE_BYTES),
+                }))
+                .expect("cold hist"),
+            )
+            .await;
+        assert!(hist.get("error").is_none(), "{hist}");
+        let items = hist["result"]["page"]["items"].as_array().expect("items");
+        assert_eq!(items.len(), 1, "{hist}");
+        assert_eq!(items[0]["id"], json!(expected_turn.0));
+        assert!(
+            items[0]["body"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(expected_text)
+        );
+    }
 
     ui2.close().await;
     server2.shutdown().await;

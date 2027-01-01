@@ -176,6 +176,7 @@ fn sample_interaction() -> wire::InteractionRow {
     wire::InteractionRow {
         request_id: "req-1".to_owned(),
         binding_token: "tok-opaque-mac-99".to_owned(),
+        turn_id: Some("asst-1".to_owned()),
         title: Some("Allow command".to_owned()),
         kind: Some("permission".to_owned()),
         options: vec![wire::InteractionOptionRow {
@@ -186,6 +187,7 @@ fn sample_interaction() -> wire::InteractionRow {
         requested_at_ms: 1_700_000_001_000,
         deadline_ms: Some(1_700_000_061_000),
         context_complete: true,
+        tool_call: None,
     }
 }
 

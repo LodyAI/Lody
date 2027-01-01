@@ -8,7 +8,8 @@ use crate::router_helpers::next_commands::{
 use lody_app::{AppResponse, VerifiedPrincipal};
 use lody_app_protocol::next::*;
 use lody_client::desktop_workspace::{
-    PlaintextCloudReceipt, PlaintextCloudSubmitMode, cloud_turn_input,
+    PlaintextCloudCreateSource, PlaintextCloudCreateSubmitInput, PlaintextCloudReceipt,
+    PlaintextCloudSubmitMode, cloud_turn_input,
 };
 use lody_mobile_projection::SendTurnResult;
 use lody_ports::data_plane::LocalQueueState;
@@ -209,7 +210,7 @@ impl Host {
         {
             return Err(Error::InvalidRequest);
         }
-        validate_submit_extensions(input)?;
+        validate_submit_extensions(input, self.is_cloud())?;
         validate_quotes(&input.quotes)?;
         let target = &input.target;
         if input.create_session.is_none() {
@@ -285,7 +286,103 @@ impl Host {
         Ok(())
     }
 
-    pub(super) async fn send(&self, input: Submit) -> Result<Receipt, Error> {
+    async fn send_cloud_create(
+        &self,
+        input: &Submit,
+        create: CreateSessionParams,
+        composed: &crate::router_helpers::next_commands::ComposedInput,
+        run_config_override: Option<Value>,
+    ) -> Result<Receipt, Error> {
+        let source = match &create.source {
+            CreateSessionSource::Project { project_id } => {
+                PlaintextCloudCreateSource::LocalProject {
+                    project_id: project_id.0.clone(),
+                }
+            }
+            CreateSessionSource::GithubRepo { repo_full_name } => {
+                PlaintextCloudCreateSource::GithubRepo {
+                    repo_full_name: repo_full_name.clone(),
+                }
+            }
+            CreateSessionSource::ParentSession { parent_session_id } => {
+                PlaintextCloudCreateSource::ParentSession {
+                    parent_session_id: parent_session_id.clone(),
+                }
+            }
+            CreateSessionSource::ProjectGroup { .. } => return Err(Error::Unsupported),
+        };
+        let run_config = input.run_config.as_ref();
+        let agent_config_id = run_config
+            .and_then(|c| c.agent_config_id.as_deref())
+            .ok_or(Error::InvalidRequest)?
+            .to_owned();
+        let title = derive_session_title(&create, &composed.prompt);
+        let mut cfg = serde_json::Map::new();
+        cfg.insert("prompt".to_owned(), Value::String(composed.prompt.clone()));
+        if !input.quotes.is_empty()
+            && let Some(text_block) = composed.text_block.clone()
+        {
+            cfg.insert("inputBlocks".to_owned(), Value::Array(vec![text_block]));
+        }
+        if let Some(Value::Object(ov)) = run_config_override {
+            for (k, v) in ov {
+                cfg.insert(k, v);
+            }
+        }
+        let target = &input.target;
+        let outcome = self
+            .window
+            .next_plaintext_cloud_create_and_submit(
+                &self.owner.ws,
+                &target.session_id,
+                &self.owner.user,
+                PlaintextCloudCreateSubmitInput {
+                    target_machine_id: target.machine_id.clone(),
+                    input_id: input.input_id.0.clone(),
+                    source,
+                    title,
+                    base_branch: create.base_branch,
+                    use_worktree: create.use_worktree.unwrap_or(false),
+                    agent_config_id,
+                    agent_role_id: run_config.and_then(|c| c.agent_role_id.clone()),
+                    agent_role_revision: run_config.and_then(|c| c.agent_role_revision),
+                    composed_text: composed.prompt.clone(),
+                    input_config: Value::Object(cfg),
+                },
+            )
+            .await
+            .map_err(port)?;
+        let receipt = match outcome {
+            SendTurnResult::Accepted { .. }
+            | SendTurnResult::Uploaded { .. }
+            | SendTurnResult::Queued { .. } => Receipt::Accepted,
+            SendTurnResult::Unknown { .. } => Receipt::Unknown,
+            SendTurnResult::NotSent { .. } => Receipt::Rejected,
+        };
+        if receipt == Receipt::Accepted {
+            let sid = &target.session_id.0;
+            drop(
+                tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                    loop {
+                        let Ok((rev, session)) = self.meta.session(sid) else {
+                            break;
+                        };
+                        if session.is_some() {
+                            break;
+                        }
+                        if self.meta.changed(rev).await.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .await,
+            );
+        }
+        self.verify().await?;
+        Ok(receipt)
+    }
+
+    pub(super) async fn send(&self, mut input: Submit) -> Result<Receipt, Error> {
         self.validate_input(&input)?;
         let composed = compose_input(&input.text, &input.quotes)?;
         let run_config_override = input
@@ -293,12 +390,20 @@ impl Host {
             .as_ref()
             .map(run_config_override_json)
             .transpose()?;
-        let target = &input.target;
         if self.is_cloud() {
-            let (sid, machine, id) = (&target.session_id, &target.machine_id, &input.input_id);
-            if input.create_session.is_some() {
-                return Err(Error::Unsupported);
+            if let Some(create) = input.create_session.take() {
+                if !input.attachments.is_empty() {
+                    return Err(Error::Unsupported);
+                }
+                if !matches!(input.mode, SendMode::Send {}) {
+                    return Err(Error::InvalidRequest);
+                }
+                return self
+                    .send_cloud_create(&input, create, &composed, run_config_override)
+                    .await;
             }
+            let target = &input.target;
+            let (sid, machine, id) = (&target.session_id, &target.machine_id, &input.input_id);
             let cloud_mode = match &input.mode {
                 SendMode::Send {} => PlaintextCloudSubmitMode::Send,
                 SendMode::Queue {} => PlaintextCloudSubmitMode::Queue,
@@ -362,6 +467,7 @@ impl Host {
             }
             return Ok(receipt);
         }
+        let target = &input.target;
         let runtime = self
             .server
             .agent_subsystem

@@ -5318,6 +5318,7 @@ export const SessionChatInterface = memo(
       machineId: session.machineId,
       sessionId: session.id,
       userId: currentUser?.id,
+      historyBackend: session.historyBackend,
       supported:
         !isArchivedSession && (sessionMachine?.protocolCapabilities?.pendingInteractions ?? 0) >= 1,
       visible: isVisible && !preparingWindow,

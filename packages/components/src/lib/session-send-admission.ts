@@ -61,6 +61,7 @@ export async function acceptSessionUserTurn(
     contentMode: runtime.contentMode,
     historyBackend: meta?.historyBackend,
     creation,
+    inputConfig: entry.inputConfig,
     queue,
     queueReplace,
     attachments,
@@ -139,7 +140,9 @@ export async function acceptSessionUserTurn(
     }
     // Publish routing before a row can acquire its backend, after capability
     // refusal so an older owner cannot consume the draft or create an empty session.
-    if (roostBackend && creation)
+    // On canonical plaintext cloud creation, Rust `input/submit(createSession)`
+    // seals the first turn before publishing Meta atomically.
+    if (roostBackend && creation && !(canonicalDirect && canonicalInput?.cloudDirectOnly))
       await prepareUserTurnWrite(runtime, { sessionId, entry, delivery, creation });
     pending.enqueue({
       id: entry.id,
