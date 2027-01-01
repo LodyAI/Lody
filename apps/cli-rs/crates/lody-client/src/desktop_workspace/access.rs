@@ -743,6 +743,15 @@ pub(super) fn denied_error(access: SessionAccess) -> PortError {
     )
 }
 
+fn visibility_unavailable_error() -> PortError {
+    PortError::new(PortErrorKind::Unavailable, "cloud_visibility_unavailable")
+}
+
+enum VisibilityLoadError {
+    TransientUnavailable,
+    PermanentDenied,
+}
+
 pub(super) enum WorkspaceAccessMode {
     LocalOnly,
     PlaintextCloud {
@@ -1075,7 +1084,7 @@ impl DesktopWindow {
         &self,
         workspace_id: &WorkspaceId,
         account_id: &str,
-    ) -> Option<ResolvedVisibility> {
+    ) -> Result<ResolvedVisibility, VisibilityLoadError> {
         let inflight_key = (account_id.to_owned(), workspace_id.0.clone());
         let shared = Arc::clone(&self.access.shared);
 
@@ -1134,25 +1143,31 @@ impl DesktopWindow {
             };
 
             let (cached, id, captured_global, captured_ws, tx) = match role {
-                VisibilityFetchRole::Cached(vis) => return Some(vis),
+                VisibilityFetchRole::Cached(vis) => return Ok(vis),
                 VisibilityFetchRole::Follow { cached, mut rx } => {
                     match rx
                         .wait_for(|state| !matches!(state, PendingVisibilityState::InFlight))
                         .await
                     {
                         Ok(guard) => match &*guard {
-                            PendingVisibilityState::Done(vis) => return Some((**vis).clone()),
+                            PendingVisibilityState::Done(vis) => return Ok((**vis).clone()),
                             PendingVisibilityState::TransientErr => {
                                 if let Some(entry) = cached
                                     && entry.account_id == account_id
                                 {
-                                    return Some(entry.visibility);
+                                    return Ok(entry.visibility);
                                 }
-                                return self.runtime.scoped_data_dir().and_then(|dir| {
-                                    read_persisted_visibility(&dir, account_id, &workspace_id.0)
-                                });
+                                return self
+                                    .runtime
+                                    .scoped_data_dir()
+                                    .and_then(|dir| {
+                                        read_persisted_visibility(&dir, account_id, &workspace_id.0)
+                                    })
+                                    .ok_or(VisibilityLoadError::TransientUnavailable);
                             }
-                            PendingVisibilityState::PermanentErr => return None,
+                            PendingVisibilityState::PermanentErr => {
+                                return Err(VisibilityLoadError::PermanentDenied);
+                            }
                             PendingVisibilityState::StaleInvalidated
                             | PendingVisibilityState::InFlight => continue,
                         },
@@ -1176,7 +1191,7 @@ impl DesktopWindow {
             let backend = self.runtime.control_backend();
             let Some(port) = backend.workspace_visibility() else {
                 guard.finish(PendingVisibilityState::PermanentErr);
-                return None;
+                return Err(VisibilityLoadError::PermanentDenied);
             };
             let fetch_start_ms = self.runtime.clock().now_epoch_ms().as_i64();
             match port.fetch_workspace_visibility(workspace_id).await {
@@ -1224,7 +1239,7 @@ impl DesktopWindow {
                     );
                     if !account_ok {
                         guard.finish(PendingVisibilityState::PermanentErr);
-                        return None;
+                        return Err(VisibilityLoadError::PermanentDenied);
                     }
                     if !fence_ok {
                         guard.finish(PendingVisibilityState::StaleInvalidated);
@@ -1243,7 +1258,7 @@ impl DesktopWindow {
                             &visibility,
                         );
                     }
-                    return Some(visibility);
+                    return Ok(visibility);
                 }
                 Err(err) if is_transient_offline_error(&err) => {
                     let fence_ok = {
@@ -1261,11 +1276,15 @@ impl DesktopWindow {
                     if let Some(entry) = cached
                         && entry.account_id == account_id
                     {
-                        return Some(entry.visibility);
+                        return Ok(entry.visibility);
                     }
-                    return self.runtime.scoped_data_dir().and_then(|dir| {
-                        read_persisted_visibility(&dir, account_id, &workspace_id.0)
-                    });
+                    return self
+                        .runtime
+                        .scoped_data_dir()
+                        .and_then(|dir| {
+                            read_persisted_visibility(&dir, account_id, &workspace_id.0)
+                        })
+                        .ok_or(VisibilityLoadError::TransientUnavailable);
                 }
                 Err(_) => {
                     let fence_ok = {
@@ -1281,11 +1300,11 @@ impl DesktopWindow {
                     }
                     guard.finish(PendingVisibilityState::PermanentErr);
                     shared.invalidate_workspace(workspace_id);
-                    return None;
+                    return Err(VisibilityLoadError::PermanentDenied);
                 }
             }
         }
-        None
+        Err(VisibilityLoadError::TransientUnavailable)
     }
 
     async fn load_encrypted_machine_sharing(
@@ -1520,8 +1539,14 @@ impl DesktopWindow {
                 if access == SessionAccess::Write {
                     assert_native_write_allowed(true, *may_write, false, false)?;
                 }
-                let Some(vis) = self.load_cloud_visibility(workspace_id, account_id).await else {
-                    return Err(denied_error(access));
+                let vis = match self.load_cloud_visibility(workspace_id, account_id).await {
+                    Ok(vis) => vis,
+                    Err(VisibilityLoadError::TransientUnavailable) => {
+                        return Err(visibility_unavailable_error());
+                    }
+                    Err(VisibilityLoadError::PermanentDenied) => {
+                        return Err(denied_error(access));
+                    }
                 };
                 Some(vis)
             }
@@ -1660,11 +1685,15 @@ impl DesktopWindow {
             None => match mode {
                 WorkspaceAccessMode::LocalOnly => return Ok(()),
                 WorkspaceAccessMode::PlaintextCloud { .. } => {
-                    let Some(vis) = self.load_cloud_visibility(workspace_id, account_id).await
-                    else {
-                        return Err(denied_error(access));
-                    };
-                    vis
+                    match self.load_cloud_visibility(workspace_id, account_id).await {
+                        Ok(vis) => vis,
+                        Err(VisibilityLoadError::TransientUnavailable) => {
+                            return Err(visibility_unavailable_error());
+                        }
+                        Err(VisibilityLoadError::PermanentDenied) => {
+                            return Err(denied_error(access));
+                        }
+                    }
                 }
                 WorkspaceAccessMode::Encrypted {
                     membership_id,
@@ -1919,12 +1948,9 @@ impl DesktopWindow {
                     .collect());
             }
             WorkspaceAccessMode::PlaintextCloud { account_id, .. } => {
-                let Some(vis) = self.load_cloud_visibility(workspace_id, &account_id).await else {
+                let Ok(vis) = self.load_cloud_visibility(workspace_id, &account_id).await else {
                     if fail_on_unavailable {
-                        return Err(PortError::new(
-                            PortErrorKind::Unavailable,
-                            "cloud_visibility_unavailable",
-                        ));
+                        return Err(visibility_unavailable_error());
                     }
                     return Ok(HashSet::new());
                 };

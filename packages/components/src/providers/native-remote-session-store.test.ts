@@ -1708,6 +1708,48 @@ describe('createNativeRemoteSessionStore (roost)', () => {
       store.dispose();
     }
 
+    // Transient cloud_visibility_unavailable must keep retrying and recover once visibility returns.
+    {
+      const visFake = createFakeRoostPort([]);
+      let observeCalls = 0;
+      let visUnavailable = true;
+      const visPort: RendererNativeRoostPort = {
+        ...visFake.port,
+        observe: (onChange, onInvalidated) => {
+          observeCalls += 1;
+          if (visUnavailable) {
+            return {
+              ready: Promise.reject(new Error('cloud_visibility_unavailable')),
+              close: () => {},
+            };
+          }
+          return visFake.port.observe(onChange, onInvalidated);
+        },
+      };
+      const visStore = await createNativeRemoteSessionStore({
+        sessionId: 'sess-vis-unavailable-retries' as SessionId,
+        roomId: 'session-sess-vis-unavailable-retries',
+        workspaceId: 'ws-1',
+        historyBackend: 'roost',
+        targetMachineId: 'machine-remote' as MachineId,
+        controlPort: createFakeControlPort(),
+        roostPort: visPort,
+      });
+      const unsubVis = visStore.history.subscribe(() => {});
+      await vi.advanceTimersByTimeAsync(50);
+      expect(observeCalls).toBe(1);
+      expect(visStore.getHistorySync?.()?.phase).not.toBe('refused');
+
+      visUnavailable = false;
+      await vi.advanceTimersByTimeAsync(500);
+      expect(observeCalls).toBeGreaterThanOrEqual(2);
+      expect(visFake.getOpenObservations()).toBe(1);
+      expect(visStore.getHistorySync?.()?.phase).toBe('ready');
+
+      unsubVis();
+      visStore.dispose();
+    }
+
     const fake = createFakeRoostPort([]);
     let observeMismatchSyncCalls = 0;
     const mismatchAfterRetryingPort: RendererNativeRoostPort = {

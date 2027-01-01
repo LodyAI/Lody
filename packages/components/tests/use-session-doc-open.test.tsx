@@ -623,4 +623,99 @@ describe('useSessionDoc opening', () => {
       setCanonicalWorkspaceTransportProvider(null);
     }
   });
+
+  it('retries cloud_visibility_unavailable until recovery without latching loadError, while native_doc_read_denied stays terminal', async () => {
+    vi.useFakeTimers();
+    try {
+      const store = await openStore();
+      let attempts = 0;
+      let shouldFail = true;
+      const jotaiStore = createStore();
+      jotaiStore.set(runtimeAtom, {
+        workspaceId: 'workspace-id',
+        workspaceSlug: 'workspace-slug',
+        acquireSessionStore: async () => {
+          attempts += 1;
+          if (shouldFail) throw new Error('cloud_visibility_unavailable');
+          return store;
+        },
+        releaseSessionStoreRef: () => {},
+      } as unknown as WorkspaceRuntime);
+
+      let latest!: ReturnType<typeof useSessionDoc>;
+      let latestSync!: ReturnType<typeof useSessionDocSyncState>;
+      function Probe() {
+        latest = useSessionDoc(FIXTURE_SESSION_ID);
+        latestSync = useSessionDocSyncState(FIXTURE_SESSION_ID);
+        return null;
+      }
+
+      await act(async () => {
+        root.render(
+          <Provider store={jotaiStore}>
+            <Probe />
+          </Provider>
+        );
+        await Promise.resolve();
+      });
+
+      expect(latest.ready).toBe(false);
+      expect(latest.loadError).toBe(false);
+      expect(latestSync.ready).toBe(false);
+      const attemptsAfterInitialFailure = attempts;
+      expect(attemptsAfterInitialFailure).toBeGreaterThanOrEqual(1);
+
+      shouldFail = false;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_000);
+        await Promise.resolve();
+      });
+
+      expect(attempts).toBeGreaterThan(attemptsAfterInitialFailure);
+      expect(latest.ready).toBe(true);
+      expect(latest.loadError).toBe(false);
+      expect(latest.history?.turnCount).toBe(6);
+      expect(latestSync.ready).toBe(true);
+
+      // True permission denied stays terminal and never retries.
+      let deniedAttempts = 0;
+      const deniedStore = createStore();
+      deniedStore.set(runtimeAtom, {
+        workspaceId: 'workspace-id',
+        workspaceSlug: 'workspace-slug',
+        acquireSessionStore: async () => {
+          deniedAttempts += 1;
+          throw new Error('native_doc_read_denied');
+        },
+        releaseSessionStoreRef: () => {},
+      } as unknown as WorkspaceRuntime);
+
+      let deniedLatest!: ReturnType<typeof useSessionDoc>;
+      function DeniedProbe() {
+        deniedLatest = useSessionDoc(FIXTURE_SESSION_ID);
+        return null;
+      }
+
+      await act(async () => {
+        root.render(
+          <Provider store={deniedStore}>
+            <DeniedProbe />
+          </Provider>
+        );
+        await Promise.resolve();
+      });
+
+      expect(deniedLatest.ready).toBe(false);
+      expect(deniedLatest.loadError).toBe(true);
+      expect(deniedAttempts).toBe(1);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_000);
+        await Promise.resolve();
+      });
+      expect(deniedAttempts).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

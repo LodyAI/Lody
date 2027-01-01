@@ -1307,17 +1307,15 @@ async fn plaintext_cloud_workspace_caching_offline_fallback_and_account_change()
         .await
         .expect("fresh window falls back to persisted offline facts");
 
-    // Wrong account while offline has NO saved facts -> denies & bumps change signal.
+    // Wrong account while offline has NO saved facts -> fails closed as retryable unavailable & bumps change signal.
     *backend.current_user.write() = Ok(Some(UserId("other-account".to_owned())));
     *backend.cached_user.write() = Some(UserId("other-account".to_owned()));
-    assert_eq!(
-        window
-            .authorize_session(&ws, "session-mine", SessionAccess::Read)
-            .await
-            .expect_err("wrong account with no saved facts must deny")
-            .message,
-        "native_doc_read_denied"
-    );
+    let offline_err = window
+        .authorize_session(&ws, "session-mine", SessionAccess::Read)
+        .await
+        .expect_err("wrong account with no saved facts must fail closed");
+    assert_eq!(offline_err.kind, PortErrorKind::Unavailable);
+    assert_eq!(offline_err.message, "cloud_visibility_unavailable");
     assert!(
         *changes.borrow_and_update() > initial_seq,
         "account switch must bump access change signal"
@@ -1347,6 +1345,96 @@ async fn plaintext_cloud_workspace_caching_offline_fallback_and_account_change()
             .message,
         "native_doc_write_denied"
     );
+}
+
+#[tokio::test]
+async fn cold_start_transient_visibility_error_is_retryable_while_permanent_error_stays_denied() {
+    let ws = WorkspaceId("ws-cloud-cold".to_owned());
+    let tmp = TestTempDir::new("cloud-cold-vis");
+    let clock = Arc::new(VirtualClock::new(10_000));
+    let facts = WorkspaceVisibilityFacts {
+        machines: vec![VisibleMachineRecord {
+            machine_id: "a".to_owned(),
+            owner_user_id: "me".to_owned(),
+            shared_with_team: false,
+            updated_at: 1,
+        }],
+        local_projects: Vec::new(),
+        session_access: Vec::new(),
+    };
+    let backend = Arc::new(MockControlBackend::cloud(Some("me"), facts.clone()));
+    let e2ee = Arc::new(MockE2eeEngine::new(
+        &ws,
+        WorkspaceSecurityMode::Plaintext,
+        DesktopEncryptedWorkspaceState {
+            membership_id: None,
+            may_write: true,
+            upgrade_required: false,
+            ledger_head_hex: None,
+        },
+    ));
+    let (_rt, window) = make_window(
+        &ws,
+        Arc::clone(&backend),
+        e2ee,
+        clock,
+        tmp.path().to_path_buf(),
+        synthetic_meta_rows(),
+    )
+    .await;
+
+    // Fresh data dir (no memory or disk cache) hitting a transient outage fails closed as Unavailable.
+    *backend.visibility.write() = Err(PortError::new(
+        PortErrorKind::Unavailable,
+        "network unreachable",
+    ));
+    let err = window
+        .authorize_session(&ws, "session-mine", SessionAccess::Read)
+        .await
+        .expect_err("must fail closed while visibility cannot be verified");
+    assert_eq!(err.kind, PortErrorKind::Unavailable);
+    assert_eq!(err.message, "cloud_visibility_unavailable");
+
+    // Once visibility recovers, the next call succeeds without reopening the window.
+    *backend.visibility.write() = Ok(facts.clone());
+    window
+        .authorize_session(&ws, "session-mine", SessionAccess::Read)
+        .await
+        .expect("read succeeds after visibility recovers");
+
+    // A permanent Forbidden error from visibility still fails with terminal native_doc_read_denied.
+    let perm_tmp = TestTempDir::new("cloud-perm-vis");
+    let perm_clock = Arc::new(VirtualClock::new(20_000));
+    let perm_backend = Arc::new(MockControlBackend::cloud(Some("me"), facts));
+    *perm_backend.visibility.write() = Err(PortError::new(
+        PortErrorKind::Forbidden,
+        "not a workspace member",
+    ));
+    let perm_e2ee = Arc::new(MockE2eeEngine::new(
+        &ws,
+        WorkspaceSecurityMode::Plaintext,
+        DesktopEncryptedWorkspaceState {
+            membership_id: None,
+            may_write: true,
+            upgrade_required: false,
+            ledger_head_hex: None,
+        },
+    ));
+    let (_perm_rt, perm_window) = make_window(
+        &ws,
+        perm_backend,
+        perm_e2ee,
+        perm_clock,
+        perm_tmp.path().to_path_buf(),
+        synthetic_meta_rows(),
+    )
+    .await;
+    let perm_err = perm_window
+        .authorize_session(&ws, "session-mine", SessionAccess::Read)
+        .await
+        .expect_err("permanent denial must stay forbidden");
+    assert_eq!(perm_err.kind, PortErrorKind::Forbidden);
+    assert_eq!(perm_err.message, "native_doc_read_denied");
 }
 
 #[tokio::test]
