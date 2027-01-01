@@ -33,18 +33,21 @@ a mode used in about 5% of creates.
 ## Decision
 
 - **Rule (owner-approved 2026-12-01, one sentence per surface).**
-  `LODY_HELP_INSTRUCTIONS`: "Before first using lody_session_create,
-  lody_session_chat or lody_automation in this conversation, read its
-  lody_help({command}); for other Lody commands, read help when their rules are unclear
-  or a call fails, and add detail:"full" for the complete signature." The list comes
-  from `LODY_HELP_FIRST_COMMANDS`, and a test requires each name to be published. These
-  three commands carry the semantics that schemas cannot express: directory placement,
-  steering a busy turn, and automation conditions.
+  `LODY_HELP_INSTRUCTIONS`: "Before first using lody_session_create or
+  lody_automation in this conversation, read its lody_help({command}); for other Lody
+  commands, read help when their rules are unclear or a call fails, and add
+  detail:"full" for the complete signature." (`lody_session_chat` was originally in the
+  list and later dropped once queue mode became the default.) The list comes from
+  `LODY_HELP_FIRST_COMMANDS`, and a test requires each name to be published. These
+  commands carry the semantics that schemas cannot express: directory placement and
+  automation conditions.
 - **Placement (owner-approved 2026-12-01).** The sentence stays in the server
-  instructions. The prompt reminder that carries it and the approved PR link sentence
-  ([action tools](2026-11-21-mcp-action-tools.md)) now goes only on the first prompt of
-  an ACP session (`firstAcpTurn`, from the absence of a stored ACP session id). Repeating
-  "after compaction, fetch it again" in every prompt caused the re-reads.
+  instructions. The prompt reminder that carries it, the GenUI resource pointer
+  ([GenUI first-turn discovery](2027-01-01-genui-first-turn-discovery.md)), and the
+  approved PR link sentence ([action tools](2026-11-21-mcp-action-tools.md)) go only on
+  the first prompt of an ACP session (`firstAcpTurn`, from the absence of a stored ACP
+  session id). Repeating "after compaction, fetch it again" in every prompt caused the
+  re-reads.
 - **`lody_help` description (owner-approved 2026-12-01).** "Command semantics on
   demand; detail:"full" adds the complete signature; section:"batch"/"legacy" read
   those parts."
