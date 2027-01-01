@@ -2,18 +2,18 @@
 EXTENDS Naturals
 CONSTANTS Limit, Counts, Fault
 VARIABLES keys, phase, left, width, snapshot, token, late, foreign,
-          outcome, slot, paused, signaled, notice, input, reply
+          outcome, slot, paused, signaled, notice, pending, input, reply
 index == <<keys, phase, left, width, snapshot, token, late, foreign>>
-turn == <<outcome, slot, paused, signaled, notice, input, reply>>
+turn == <<outcome, slot, paused, signaled, notice, pending, input, reply>>
 vars == <<index, turn>>
 Stopping == outcome \in {"stop", "beforePrompt"}
 Status == CASE outcome = "success" -> "handled" [] outcome = "error" -> "failed" [] OTHER -> "canceled"
 \* Any change to primary history invalidates a previously observed cursor.
-cursor == <<notice, input, reply>>
+cursor == <<notice, input, reply, pending>>
 Init == /\ phase \in {"patch", "post", "rebuild", "broken"}
         /\ keys \in Counts /\ left = keys /\ width = 0 /\ token = 1 /\ late = 0 /\ foreign = FALSE
-        /\ outcome \in {"stop", "beforePrompt", "interrupt", "success", "error"}
-        /\ slot = "owned" /\ paused = FALSE /\ signaled = FALSE /\ notice = FALSE
+        /\ outcome \in {"stop", "beforePrompt", "interrupt", "success", "error", "agentCancel"}
+        /\ slot = "owned" /\ paused = FALSE /\ signaled = FALSE /\ notice = FALSE /\ pending \in BOOLEAN
         /\ input = "processing" /\ reply = FALSE /\ snapshot = cursor
 
 \* left counts expanded row keys, excluding the trailing checkpoint. The
@@ -63,21 +63,29 @@ LateWrite == /\ late # 0 /\ late' = 0 /\ foreign' = (late = token \/ Fault = "un
 \* A broken index or permanently blocked repair may coincide with any step.
 \* Stop snapshots pending IDs and saves pause before signaling the Agent.
 Prepare == /\ slot = "owned" /\ slot' = "settling" /\ paused' = Stopping
-           /\ UNCHANGED <<outcome, signaled, notice, input, reply>>
+           /\ UNCHANGED <<outcome, signaled, notice, pending, input, reply>>
 Cancel == /\ outcome \in {"stop", "interrupt"} /\ ~signaled /\ signaled' = TRUE
-          /\ UNCHANGED <<slot, outcome, paused, notice, input, reply>>
-Fail == /\ outcome = "error" /\ ~notice /\ notice' = TRUE
-        /\ UNCHANGED <<slot, outcome, paused, signaled, input, reply>>
+          /\ UNCHANGED <<slot, outcome, paused, notice, pending, input, reply>>
+\* A finite queue of warning and goal callbacks, including the read before
+\* clearing a goal. The finalizer waits for their writes before closing the reply.
+Drain == /\ pending /\ pending' = FALSE
+         /\ (Fault = "waitNotice" => phase # "rebuild")
+         /\ UNCHANGED <<slot, outcome, paused, signaled, notice, input, reply>>
+Diagnostic == /\ (outcome = "error" \/ (outcome = "agentCancel" /\ reply))
+              /\ ~notice /\ notice' = TRUE
+              /\ UNCHANGED <<slot, outcome, paused, signaled, pending, input, reply>>
 Persist == /\ (outcome \in {"stop", "interrupt"} => signaled)
            /\ (outcome = "error" => notice)
-           /\ (\/ /\ input = "processing" /\ input' = Status /\ UNCHANGED reply
-               \/ /\ ~reply /\ reply' = TRUE /\ UNCHANGED input)
-           /\ UNCHANGED <<slot, outcome, paused, signaled, notice>>
+           /\ (\/ /\ input = "processing" /\ (outcome = "agentCancel" => notice)
+                  /\ input' = Status /\ UNCHANGED reply
+               \/ /\ ~reply /\ (~pending \/ Fault = "skipDrain")
+                  /\ reply' = TRUE /\ UNCHANGED input)
+           /\ UNCHANGED <<slot, outcome, paused, signaled, notice, pending>>
 Release == /\ input # "processing" /\ reply /\ slot' = "free"
-           /\ UNCHANGED <<outcome, paused, signaled, notice, input, reply>>
+           /\ UNCHANGED <<outcome, paused, signaled, notice, pending, input, reply>>
 Turn == /\ phase \notin {"patch", "post", "delta"}
         /\ (Fault = "wait" => phase # "rebuild")
-        /\ (Prepare \/ (slot = "settling" /\ (Cancel \/ Fail \/ Persist \/ Release)))
+        /\ (Prepare \/ (slot = "settling" /\ (Cancel \/ Drain \/ Diagnostic \/ Persist \/ Release)))
         /\ UNCHANGED index
 Done == /\ slot = "free" /\ UNCHANGED vars
 Next == Patch \/ Post \/ Write \/ Verify \/ Publish \/ Interrupted \/ Retry
@@ -91,6 +99,7 @@ Complete == (phase = "ready" => left = 0) /\ ~foreign
 Current == Visible => snapshot = cursor
 PausePolicy == /\ (slot # "owned" => paused = Stopping)
                /\ (signaled => outcome \in {"stop", "interrupt"})
-Settled == slot = "free" => input = Status /\ reply /\ (outcome = "error" => notice)
+Drained == reply => ~pending
+Settled == slot = "free" => input = Status /\ reply /\ (outcome \in {"error", "agentCancel"} => notice)
 EventuallyFree == <> (slot = "free")
 ====

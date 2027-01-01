@@ -35,7 +35,7 @@ The current corrected baseline checks:
 
 Run `python3 -B .agents/verification/state-machines/roost_index.py` from the root
 with the workspace installed. This independent profile checks the source hashes
-in `roost-index.json`, runs TLC and six negative controls, then runs the native
+in `roost-index.json`, runs TLC and eight negative controls, then runs the native
 Roost contract file with SQLite and a synthetic Agent. Use a fresh external
 `--out` directory for the model, config and TLC transcripts.
 
@@ -43,9 +43,12 @@ Roost contract file with SQLite and a synthetic Agent. Use a fresh external
 `commitTurnChanges` with a head and optional goal. `Post` and `Write` cover
 `publishCursor`, incremental CAS and repair. A second builder can take over
 after a partial batch. Readers require a current, complete checkpoint.
-`Turn` covers Stop before and during prompt, Interrupt, success and failure.
-The native replay checks pending identities, terminal writes and slot release
-before unblocking repair. Ordinary storage and Agent calls must return,
+`Turn` covers Stop before and during prompt, Interrupt, Agent cancellation,
+success and failure. `Drain` represents a finite queue of warnings and goal
+events. Waiting on repair strands the slot, and finishing before the drain
+violates `Drained`. Native replay uses the real MessageHandler to check warning
+deduplication, goal updates and clearing, terminal writes and both execution
+slots before unblocking repair. Ordinary storage and Agent calls must return,
 and primary writes must succeed. Repair has no progress assumption.
 The model bounds retry and takeover to one each and abstracts row contents.
 

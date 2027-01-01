@@ -29,7 +29,7 @@ def main():
     for fault, expected in [
         ("none", None), ("omitHead", "BatchFits"), ("wholeRow", "BatchFits"),
         ("early", "Complete"), ("unguarded", "Complete"), ("stale", "Current"),
-        ("wait", "EventuallyFree"),
+        ("wait", "EventuallyFree"), ("waitNotice", "EventuallyFree"), ("skipDrain", "Drained"),
     ]:
         profile = config.replace('Fault = "none"', f'Fault = "{fault}"')
         result = run_tlc(java, jar, source, profile, out / fault)
