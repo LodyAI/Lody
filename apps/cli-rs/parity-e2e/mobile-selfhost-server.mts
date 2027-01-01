@@ -1869,6 +1869,38 @@ export async function startMobileSelfhostServer(
           return { created: true, dayStartMs: Date.now() };
         }
 
+        if (path === 'cloudMachines:listReadyForWorkspace') {
+          return [];
+        }
+
+        if (path === 'inbox:listMine') {
+          return [];
+        }
+
+        if (path === 'inbox:getSharingReviewState') {
+          return null;
+        }
+
+        if (path === 'inbox:reconcileSharingReview') {
+          return {
+            conflict: false,
+            active: Boolean(input.active),
+            sourceRevision: typeof input.sourceRevision === 'string' ? input.sourceRevision : null,
+            reconcileWriterId:
+              typeof input.reconcileWriterId === 'string' ? input.reconcileWriterId : null,
+            reconcileAttempt:
+              typeof input.reconcileAttempt === 'number' ? input.reconcileAttempt : null,
+          };
+        }
+
+        if (
+          path === 'inbox:markRead' ||
+          path === 'inbox:dismiss' ||
+          path === 'inbox:suppressSharingReview'
+        ) {
+          return { updated: false };
+        }
+
         if (path === 'e2eeMembers:workspaces') {
           const caller = req ? resolveAuthorizedUser(req) : null;
           if (!caller) throw new Error('e2ee_unauthorized');
