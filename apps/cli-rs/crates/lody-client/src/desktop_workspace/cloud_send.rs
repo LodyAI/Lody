@@ -360,7 +360,6 @@ impl NextCloudHistory {
         let request = json!({
             "sessionId": self.session.0,
             "turnId": expected,
-            "userId": self.reader.user.0,
             "cancelId": crate::util::random_uuid_v4()?,
             "pauseInbox": false,
         });

@@ -131,6 +131,50 @@ fn active_processing_turn(fields: &BTreeMap<String, Value>) -> Option<&str> {
         })
 }
 
+fn session_cancel_params(
+    session_id: &str,
+    turn_id: &str,
+    cancel_id: &str,
+    pause_inbox: bool,
+) -> Value {
+    // Plaintext `session/cancel` is strict on Node CLI (`local-machine-rpc.ts`):
+    // it carries no `userId` field (the owner derives identity from auth).
+    json!({
+        "sessionId": session_id,
+        "turnId": turn_id,
+        "cancelId": cancel_id,
+        "pauseInbox": pause_inbox,
+    })
+}
+
+fn parse_queue_enqueue_reply(sid: &str, input_id: &str, reply: &Value) -> SendTurnResult {
+    let envelope_ok = reply["type"] == "session/queue-operation_response"
+        && reply["sessionId"] == sid
+        && reply["receipt"].is_object();
+    if envelope_ok {
+        let receipt = &reply["receipt"];
+        if receipt["state"] == "accepted" {
+            return SendTurnResult::Queued {
+                id: input_id.to_owned(),
+                revision_id: receipt["revisionId"].as_str().map(ToOwned::to_owned),
+            };
+        }
+        if receipt["state"] == "rejected" {
+            return SendTurnResult::NotSent {
+                id: Some(input_id.to_owned()),
+                reason: receipt["outcome"]
+                    .as_str()
+                    .unwrap_or("queue_rejected")
+                    .to_owned(),
+            };
+        }
+    }
+    SendTurnResult::Unknown {
+        id: input_id.to_owned(),
+        reason: Some("queue_operation_unconfirmed".to_owned()),
+    }
+}
+
 /// Matches the recorded user turn id against a requested id, which the desktop
 /// sends as the assistant entry id (`assistant-<id>` or `assistant:<id>`).
 fn is_active_turn(active_user_turn_id: &str, requested_turn_id: &str) -> bool {
@@ -526,9 +570,8 @@ impl DesktopWindow {
                             },
                         },
                     };
-                    let mut rpc_params = serde_json::to_value(&req)
+                    let rpc_params = serde_json::to_value(&req)
                         .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))?;
-                    rpc_params["workspaceId"] = json!(ws.0);
                     return match best_effort_feature_rpc(
                         runtime,
                         ws,
@@ -538,21 +581,14 @@ impl DesktopWindow {
                     )
                     .await
                     {
-                        Ok(reply) if reply["state"] == "accepted" => {
-                            drop(sessions.refresh_session(sid, false, true).await);
-                            Ok(SendTurnResult::Queued {
-                                id: input_id.to_owned(),
-                                revision_id: reply["revisionId"].as_str().map(ToOwned::to_owned),
-                            })
+                        Ok(reply) => {
+                            let res = parse_queue_enqueue_reply(&sid.0, input_id, &reply);
+                            if matches!(res, SendTurnResult::Queued { .. }) {
+                                drop(sessions.refresh_session(sid, false, true).await);
+                            }
+                            Ok(res)
                         }
-                        Ok(reply) if reply["state"] == "rejected" => Ok(SendTurnResult::NotSent {
-                            id: Some(input_id.to_owned()),
-                            reason: reply["outcome"]
-                                .as_str()
-                                .unwrap_or("queue_rejected")
-                                .to_owned(),
-                        }),
-                        Ok(_) | Err(_) => Ok(SendTurnResult::Unknown {
+                        Err(_) => Ok(SendTurnResult::Unknown {
                             id: input_id.to_owned(),
                             reason: Some("queue_operation_unconfirmed".to_owned()),
                         }),
@@ -673,13 +709,12 @@ impl DesktopWindow {
         {
             return Ok(false);
         }
-        let request = json!({
-            "sessionId": sid.0,
-            "turnId": expected_turn_id,
-            "userId": user.0,
-            "cancelId": crate::util::random_uuid_v4()?,
-            "pauseInbox": true,
-        });
+        let request = session_cancel_params(
+            &sid.0,
+            expected_turn_id,
+            &crate::util::random_uuid_v4()?,
+            true,
+        );
         let result =
             best_effort_feature_rpc(runtime, ws, &target_machine_id, "session/cancel", request)
                 .await;
@@ -978,13 +1013,12 @@ impl DesktopWindow {
                         return Ok(false);
                     }
                     let paused = row.get("paused").and_then(Value::as_bool) == Some(true);
-                    let cancel_req = json!({
-                        "sessionId": sid.0,
-                        "turnId": expected.0,
-                        "userId": user.0,
-                        "cancelId": crate::util::random_uuid_v4()?,
-                        "pauseInbox": false,
-                    });
+                    let cancel_req = session_cancel_params(
+                        &sid.0,
+                        &expected.0,
+                        &crate::util::random_uuid_v4()?,
+                        false,
+                    );
                     let cancel_reply = best_effort_feature_rpc(
                         runtime,
                         ws,
@@ -1357,8 +1391,9 @@ impl DesktopWindow {
 #[cfg(test)]
 mod tests {
     use super::{
-        DesktopWindow, PortError, PortErrorKind, PortResult, SessionId, UserId, WorkspaceId,
-        WorkspaceSecurityMode, is_active_turn, user_facing_cloud_input_error,
+        DesktopWindow, PortError, PortErrorKind, PortResult, SendTurnResult, SessionId, UserId,
+        WorkspaceId, WorkspaceSecurityMode, is_active_turn, parse_queue_enqueue_reply,
+        session_cancel_params, user_facing_cloud_input_error,
     };
     use crate::desktop_workspace::test_support::{
         StubControlBackend, TestAccess, spawn_duplex_repo_server, test_server_profile,
@@ -1668,6 +1703,52 @@ mod tests {
 
         drop(std::fs::remove_dir_all(&base_dir));
         duplex.server_task.abort();
+    }
+
+    #[test]
+    fn session_cancel_params_omits_user_id_for_strict_node_cli_schema() {
+        let params = session_cancel_params("sess-1", "assistant:t1", "cancel-1", true);
+        let obj = params.as_object().expect("object");
+        assert!(!obj.contains_key("userId"));
+        assert!(!obj.contains_key("workspaceId"));
+        assert_eq!(obj["sessionId"], "sess-1");
+        assert_eq!(obj["turnId"], "assistant:t1");
+        assert_eq!(obj["cancelId"], "cancel-1");
+        assert_eq!(obj["pauseInbox"], true);
+    }
+
+    #[test]
+    fn parse_queue_enqueue_reply_reads_nested_receipt_envelope() {
+        let accepted = json!({
+            "type": "session/queue-operation_response",
+            "sessionId": "sess-1",
+            "receipt": { "state": "accepted", "revisionId": "qr1:abc" }
+        });
+        assert!(matches!(
+            parse_queue_enqueue_reply("sess-1", "in-1", &accepted),
+            SendTurnResult::Queued { ref id, ref revision_id }
+                if id == "in-1" && revision_id.as_deref() == Some("qr1:abc")
+        ));
+        let rejected = json!({
+            "type": "session/queue-operation_response",
+            "sessionId": "sess-1",
+            "receipt": { "state": "rejected", "outcome": "archived" }
+        });
+        assert!(matches!(
+            parse_queue_enqueue_reply("sess-1", "in-1", &rejected),
+            SendTurnResult::NotSent { ref id, ref reason }
+                if id.as_deref() == Some("in-1") && reason == "archived"
+        ));
+        // Wrong session or missing envelope stays Unknown.
+        assert!(matches!(
+            parse_queue_enqueue_reply("sess-2", "in-1", &accepted),
+            SendTurnResult::Unknown { .. }
+        ));
+        let bare = json!({ "state": "accepted", "revisionId": "qr1:abc" });
+        assert!(matches!(
+            parse_queue_enqueue_reply("sess-1", "in-1", &bare),
+            SendTurnResult::Unknown { .. }
+        ));
     }
 
     #[test]
