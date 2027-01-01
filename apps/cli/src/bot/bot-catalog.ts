@@ -36,6 +36,7 @@ import {
   readBotRequestFromFlock,
   readBotRequestsForBotFromFlock,
   readBotTicketsFromBotFlock,
+  readBotTurnDigestFromBotFlock,
   readBotWatchedPrsFromBotFlock,
   readBotWorkItemsFromBotFlock,
   patchSessionBotMarker,
@@ -44,6 +45,8 @@ import {
   readSessionBotKind,
   readWorkspaceBotFromFlock,
   readWorkspaceBotsFromFlock,
+  writeBotTurnDigestToBotFlock,
+  type BotTurnDigestPointer,
   resolveBotChildSessionScope,
   resolveBotWorkItemsFlockBotId,
   saveBotCollabHistoryToBotFlock,
@@ -134,6 +137,7 @@ type BotWritableFlockDoc = BotFlockWritable<BotStateWorkItemKey> &
   BotFlockWritable<BotStateBoardKey> &
   BotFlockWritable<BotStateTicketKey> &
   BotFlockWritable<BotStateWatchedPrKey> &
+  BotFlockWritable<import('@lody/shared').BotStateTurnDigestKey> &
   BotFlockWritable<BotRequestsFlockKey> &
   BotFlockWritable<BotInboxCardKey>;
 
@@ -993,9 +997,12 @@ export const withBotInboxFlockWrite = <T>(
   fn: (flock: BotWritableFlockDoc) => T
 ): Promise<T> => withFlockDocWrite(repo, getBotInboxFlockDocId(workspaceId, userId), fn);
 
+const botMarkerPatchLocks = new Map<string, Promise<void>>();
+
 /**
- * Re-reads live `SessionMeta.bot` right before writing so stale snapshots cannot
- * overwrite concurrent `blocked` / `userActionRequired` transitions.
+ * Re-reads live `SessionMeta.bot` right before writing, serialized per session
+ * inside the daemon process so concurrent `blocked` / `userActionRequired`
+ * transitions cannot be clobbered by a read-modify-write race.
  */
 export async function patchSessionBotMarkerFresh(
   manager: Pick<LoroDocumentManager, 'repo'>,
@@ -1004,18 +1011,60 @@ export async function patchSessionBotMarkerFresh(
     current: NonNullable<SessionMeta['bot']>
   ) => Parameters<typeof patchSessionBotMarker>[1] | null
 ): Promise<void> {
-  const roomId = getSessionRoomId(sessionId);
-  const record = await manager.repo.getDocMeta(roomId).catch(() => undefined);
-  const meta = record?.meta as SessionMeta | undefined;
-  if (!meta?.bot) return;
-  const patch = updater(meta.bot);
-  if (!patch) return;
-  await manager.repo
-    .upsertDocMeta(roomId, {
-      bot: patchSessionBotMarker(meta.bot, patch),
-    })
-    .catch(() => {});
+  const prev = botMarkerPatchLocks.get(sessionId) ?? Promise.resolve();
+  const run = prev
+    .catch(() => {})
+    .then(async () => {
+      const roomId = getSessionRoomId(sessionId);
+      const record = await manager.repo.getDocMeta(roomId).catch(() => undefined);
+      const meta = record?.meta as SessionMeta | undefined;
+      if (!meta?.bot) return;
+      const patch = updater(meta.bot);
+      if (!patch) return;
+      await manager.repo
+        .upsertDocMeta(roomId, {
+          bot: patchSessionBotMarker(meta.bot, patch),
+        })
+        .catch(() => {});
+    });
+  botMarkerPatchLocks.set(sessionId, run);
+  try {
+    await run;
+  } finally {
+    if (botMarkerPatchLocks.get(sessionId) === run) {
+      botMarkerPatchLocks.delete(sessionId);
+    }
+  }
 }
+
+export const readBotTurnDigestFromRepo = (
+  repo: WorkspaceFlockRepoLike | null | undefined,
+  workspaceId: WorkspaceId,
+  botId: BotId,
+  sessionId: SessionId
+): Promise<BotTurnDigestPointer | undefined> =>
+  withFlockDocRead(
+    repo,
+    getBotStateFlockDocId(workspaceId, botId),
+    (flock) => readBotTurnDigestFromBotFlock(flock, sessionId),
+    undefined
+  );
+
+export const writeBotTurnDigestInRepo = (
+  repo: WorkspaceFlockWritableRepoLike | null | undefined,
+  workspaceId: WorkspaceId,
+  botId: BotId,
+  sessionId: SessionId,
+  pointer: BotTurnDigestPointer
+): Promise<void> =>
+  withFlockDocWrite(
+    repo,
+    getBotStateFlockDocId(workspaceId, botId),
+    (flock) => {
+      writeBotTurnDigestToBotFlock(flock, sessionId, pointer);
+    },
+    { fallback: undefined, catchErrors: true }
+  );
 
 export const upsertBotChildWatchInRepo = (
   repo: WorkspaceFlockWritableRepoLike | null | undefined,

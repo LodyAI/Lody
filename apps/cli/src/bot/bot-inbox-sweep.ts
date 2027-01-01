@@ -10,6 +10,8 @@ import {
   isBotSession,
   reconcilePacing,
   resetStalePriorities,
+  readBotInboxCardsFromFlock,
+  writeBotInboxCardToFlock,
   type BotId,
   type SessionId,
   type SessionMeta,
@@ -28,8 +30,8 @@ import {
   readBotPromisesFromRepo,
   readWorkspaceBotsFromRepo,
   upsertBotChildWatchInRepo,
-  upsertBotInboxCardInRepo,
   upsertBotPromiseInRepo,
+  withBotInboxFlockWrite,
 } from './bot-catalog';
 import { enqueueBotSessionTurn } from './bot-turn-enqueue';
 
@@ -197,31 +199,28 @@ export class BotInboxSweep {
     let woken = 0;
     for (const card of pacingResult.cards) {
       if (!changedIds.has(card.id)) continue;
-      let applied = false;
       const expectedUpdatedAt = snapshotUpdatedAt.get(card.id);
-      const saved = await upsertBotInboxCardInRepo(
-        this.deps.manager.repo,
-        this.deps.workspaceId,
-        this.deps.userId,
-        card.id,
-        (latest) => {
-          if (!latest) return card;
-          if (
-            latest.status === 'resolved' ||
-            latest.status === 'closed' ||
-            (expectedUpdatedAt !== undefined && latest.updatedAt !== expectedUpdatedAt)
-          ) {
-            return latest;
-          }
-          applied = true;
-          return card;
-        }
-      );
-      if (!applied) continue;
-      const snoozeAt = dueSnoozeAt.get(saved.id);
+      const snoozeAt = dueSnoozeAt.get(card.id);
+
+      // Enqueue due snooze wakes BEFORE flipping status to 'active' so transient
+      // enqueue failures retry on the next sweep instead of silently losing the wake.
       if (snoozeAt !== undefined) {
+        const liveCards = await readBotInboxCardsFromRepo(
+          this.deps.manager.repo,
+          this.deps.workspaceId,
+          this.deps.userId
+        ).catch(() => undefined);
+        const live = liveCards?.[card.id];
+        if (
+          !live ||
+          live.status !== 'snoozed' ||
+          live.snoozeUntil !== snoozeAt ||
+          (expectedUpdatedAt !== undefined && live.updatedAt !== expectedUpdatedAt)
+        ) {
+          continue;
+        }
         try {
-          const targetSessionId = card.sourceSessionId as SessionId;
+          const targetSessionId = live.sourceSessionId as SessionId;
           const meta = await getAliveDocMeta<SessionMeta>(
             this.deps.manager,
             getSessionRoomId(targetSessionId)
@@ -234,8 +233,8 @@ export class BotInboxSweep {
               sessionId: targetSessionId,
               meta,
               userId: this.deps.userId,
-              prompt: `[Inbox card due: ${card.title} (id: ${card.id})]`,
-              operationId: `botInboxSnooze:${card.id}:${snoozeAt}`,
+              prompt: `[Inbox card due: ${live.title} (id: ${live.id})]`,
+              operationId: `botInboxSnooze:${live.id}:${snoozeAt}`,
               enqueueSessionCheck: this.deps.enqueueSessionCheck,
             });
             await patchSessionBotMarkerFresh(this.deps.manager, targetSessionId, (current) =>
@@ -247,8 +246,31 @@ export class BotInboxSweep {
           this.deps.logger.debug(
             `[bot-inbox-sweep] snooze wake failed for ${card.id}: ${formatErrorMessage(error)}`
           );
+          continue;
         }
       }
+
+      // Never resurrect deleted/pruned cards and refuse overwriting concurrent updates.
+      await withBotInboxFlockWrite(
+        this.deps.manager.repo,
+        this.deps.workspaceId,
+        this.deps.userId,
+        (flock) => {
+          const latest = readBotInboxCardsFromFlock(flock)[card.id];
+          if (
+            !latest ||
+            latest.status === 'resolved' ||
+            latest.status === 'closed' ||
+            (expectedUpdatedAt !== undefined && latest.updatedAt !== expectedUpdatedAt) ||
+            (snoozeAt !== undefined &&
+              (latest.status !== 'snoozed' || latest.snoozeUntil !== snoozeAt))
+          ) {
+            return false;
+          }
+          writeBotInboxCardToFlock(flock, card);
+          return true;
+        }
+      );
     }
 
     const outcome = {
@@ -304,6 +326,7 @@ export class BotInboxSweep {
                 if (
                   !latest ||
                   latest.status !== 'pending' ||
+                  latest.createdAt !== snapshot.createdAt ||
                   latest.dueAt !== snapshot.dueAt ||
                   latest.rescheduleCount !== snapshot.rescheduleCount
                 ) {
@@ -335,7 +358,7 @@ export class BotInboxSweep {
               promise: action.promise,
               overdueDays: action.overdueDays,
             }),
-            operationId: `botPromise:${action.promise.id}:r${snapshot.rescheduleCount}:${action.bucket}`,
+            operationId: `botPromise:${action.promise.id}:c${snapshot.createdAt}:r${snapshot.rescheduleCount}:${action.bucket}`,
             enqueueSessionCheck: this.deps.enqueueSessionCheck,
           });
           await patchSessionBotMarkerFresh(
@@ -352,6 +375,7 @@ export class BotInboxSweep {
               if (
                 !latest ||
                 latest.status !== 'pending' ||
+                latest.createdAt !== snapshot.createdAt ||
                 latest.dueAt !== snapshot.dueAt ||
                 latest.rescheduleCount !== snapshot.rescheduleCount ||
                 latest.lastReminderAt !== snapshot.lastReminderAt
@@ -419,7 +443,7 @@ export class BotInboxSweep {
               note: watch.note,
               summary: childMeta.status?.type ? `status: ${childMeta.status.type}` : undefined,
             }),
-            operationId: `botChildWatch:${watch.childSessionId}:${watch.armedAt}:${opSuffix}`,
+            operationId: `botChildWatch:${watch.childSessionId}:${watch.watchId ?? watch.armedAt}:${opSuffix}`,
             enqueueSessionCheck: this.deps.enqueueSessionCheck,
           });
           await patchSessionBotMarkerFresh(this.deps.manager, watch.parentSessionId, (current) =>
@@ -435,6 +459,7 @@ export class BotInboxSweep {
                 !latest ||
                 latest.status !== 'armed' ||
                 latest.armedAt !== watch.armedAt ||
+                latest.watchId !== watch.watchId ||
                 latest.parentSessionId !== watch.parentSessionId ||
                 !latest.notifyOnResponse
               ) {

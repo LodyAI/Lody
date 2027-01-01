@@ -282,4 +282,46 @@ describe('BotInboxSweep', () => {
     expect(promises['p-old']?.status).toBe('unconfirmed');
     await sweep.stop();
   });
+
+  it('keeps snoozed cards snoozed when wake enqueue fails and skips deleted cards', async () => {
+    const h = await harness();
+    const botId = 'bot:primary:ws-sweep:alice' as BotId;
+    const dueCard = createAgentInboxCardDoc({
+      id: 'due-fail',
+      forUserId: 'alice',
+      botId,
+      sourceSessionId: sessionId,
+      kind: 'fyi',
+      title: 'Due but enqueue fails',
+      status: 'snoozed',
+      snoozeUntil: 2_000,
+      createdAt: 1_000,
+    });
+    await upsertBotInboxCardInRepo(h.repo, workspaceId, 'alice', dueCard.id, () => dueCard);
+    const origGetOrCreate = h.manager.getOrCreateSessionDoc;
+    h.manager.getOrCreateSessionDoc = async () => {
+      throw new Error('transient enqueue failure');
+    };
+    const sweep = new BotInboxSweep({
+      workspaceId,
+      machineId,
+      userId: 'alice',
+      manager: h.manager,
+      logger: silentLogger,
+      intervalMs: 60_000,
+    });
+    const failed = await sweep.scanOnce(2_000);
+    expect(failed.woken).toBe(0);
+    const { readBotInboxCardsFromRepo } = await import('./bot-catalog');
+    const afterFail = await readBotInboxCardsFromRepo(h.repo, workspaceId, 'alice');
+    expect(afterFail[dueCard.id]?.status).toBe('snoozed');
+
+    // Retry succeeds once enqueue recovers.
+    h.manager.getOrCreateSessionDoc = origGetOrCreate;
+    const recovered = await sweep.scanOnce(2_001);
+    expect(recovered.woken).toBe(1);
+    const afterRecover = await readBotInboxCardsFromRepo(h.repo, workspaceId, 'alice');
+    expect(afterRecover[dueCard.id]?.status).toBe('active');
+    await sweep.stop();
+  });
 });

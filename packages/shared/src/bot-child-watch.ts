@@ -29,6 +29,7 @@ export type BotChildWatchDoc = {
   readonly notifyOnResponse: boolean;
   readonly status: BotChildWatchStatus;
   readonly armedAt: number;
+  readonly watchId?: string;
   readonly updatedAt: number;
   readonly notifiedAt?: number;
   readonly blockedNotifiedAt?: number;
@@ -57,6 +58,7 @@ export const normalizeBotChildWatchDoc = (
     return undefined;
   }
   const armedAt = normalizeNonNegativeTimestamp(raw.armedAt, 0);
+  const watchId = normalizeBoundedText(raw.watchId, 128, { collapseWhitespace: true });
   const updatedAt = normalizeNonNegativeTimestamp(raw.updatedAt, armedAt);
   const notifiedAt =
     typeof raw.notifiedAt === 'number' && Number.isFinite(raw.notifiedAt) && raw.notifiedAt >= 0
@@ -86,6 +88,7 @@ export const normalizeBotChildWatchDoc = (
     notifyOnResponse: raw.notifyOnResponse !== false,
     status: statusRaw,
     armedAt,
+    ...(watchId ? { watchId } : {}),
     updatedAt,
     ...(notifiedAt !== undefined ? { notifiedAt } : {}),
     ...(blockedNotifiedAt !== undefined ? { blockedNotifiedAt } : {}),
@@ -101,12 +104,14 @@ export function createBotChildWatchDoc(input: {
   readonly ownerUserId: string;
   readonly notifyOnResponse?: boolean;
   readonly note?: string;
+  readonly watchId?: string;
   readonly now: number;
 }): BotChildWatchDoc {
   if (input.childSessionId === input.parentSessionId) {
     throw new Error('A Bot session cannot watch itself');
   }
   const note = normalizeBoundedText(input.note, BOT_CHILD_WATCH_NOTE_MAX_CHARS);
+  const watchId = normalizeBoundedText(input.watchId, 128, { collapseWhitespace: true });
   const doc: BotChildWatchDoc = {
     v: BOT_CHILD_WATCH_VERSION,
     childSessionId: input.childSessionId,
@@ -116,6 +121,7 @@ export function createBotChildWatchDoc(input: {
     notifyOnResponse: input.notifyOnResponse !== false,
     status: 'armed',
     armedAt: input.now,
+    ...(watchId ? { watchId } : {}),
     updatedAt: input.now,
     ...(note ? { note } : {}),
   };

@@ -213,6 +213,7 @@ export type BotStatePromiseKey = ['promise', string];
 export type BotStateBoardKey = ['board', string];
 export type BotStateTicketKey = ['ticket', string];
 export type BotStateWatchedPrKey = ['watchedPr', string];
+export type BotStateTurnDigestKey = ['turnDigest', string];
 export type BotStateFlockKey =
   | BotStateWorkItemKey
   | BotStateCollabKey
@@ -220,7 +221,8 @@ export type BotStateFlockKey =
   | BotStatePromiseKey
   | BotStateBoardKey
   | BotStateTicketKey
-  | BotStateWatchedPrKey;
+  | BotStateWatchedPrKey
+  | BotStateTurnDigestKey;
 
 export const botStateFlockKeys = {
   workItem: (workItemId: string): BotStateWorkItemKey => ['workItem', workItemId],
@@ -230,7 +232,36 @@ export const botStateFlockKeys = {
   board: (boardId: string): BotStateBoardKey => ['board', boardId],
   ticket: (ticketId: string): BotStateTicketKey => ['ticket', ticketId],
   watchedPr: (prKey: string): BotStateWatchedPrKey => ['watchedPr', prKey],
+  turnDigest: (sessionId: string): BotStateTurnDigestKey => ['turnDigest', sessionId],
 } as const;
+
+export type BotTurnDigestPointer = {
+  readonly id: string;
+  readonly body: string;
+};
+
+export const readBotTurnDigestFromBotFlock = (
+  flock: BotFlockReadable,
+  sessionId: string
+): BotTurnDigestPointer | undefined => {
+  const row = readExactRow(flock, botStateFlockKeys.turnDigest(sessionId));
+  if (!row || !row.value || typeof row.value !== 'object') return undefined;
+  const rec = row.value as { id?: unknown; body?: unknown };
+  if (typeof rec.id !== 'string' || !rec.id || typeof rec.body !== 'string') return undefined;
+  return { id: rec.id, body: rec.body };
+};
+
+export const writeBotTurnDigestToBotFlock = (
+  flock: BotFlockWritable<BotStateTurnDigestKey>,
+  sessionId: string,
+  pointer: BotTurnDigestPointer
+): void => {
+  if (!sessionId || !pointer.id) return;
+  const key = botStateFlockKeys.turnDigest(sessionId);
+  const existing = readExactRow(flock, key);
+  if (existing && jsonEqual(existing.value, pointer)) return;
+  flock.set(key, { id: pointer.id, body: pointer.body });
+};
 
 const parseBotWorkItemRow = (
   key: readonly unknown[],

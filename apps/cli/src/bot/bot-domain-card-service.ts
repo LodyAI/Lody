@@ -255,6 +255,10 @@ export class BotDomainCardService {
       id,
       (existing) => {
         if (!existing) throw new Error('PR inbox card not found');
+        // Settled PR cards (resolved/closed) are immutable; never overwrite their resolution.
+        if (existing.status === 'resolved' || existing.status === 'closed') {
+          return existing;
+        }
         if (
           args.outcome === 'merged' &&
           args.expectedHeadSha &&
@@ -435,14 +439,16 @@ export class BotDomainCardService {
 
         if (obs.status === 'merged') {
           try {
-            await this.settlePrCard({
+            const settledCard = await this.settlePrCard({
               sessionId: cardSessionId,
               prUrl: existing.subject?.url ?? obs.url,
               outcome: 'merged',
               settledBy: 'github',
               ...(obs.headSha ? { finalHeadSha: obs.headSha } : {}),
             });
-            settled += 1;
+            if (settledCard?.resolution?.settledBy === 'github' && settledCard.resolvedAt === now) {
+              settled += 1;
+            }
           } catch (error) {
             this.deps.logger.debug(
               `[bot-domain-cards] skipped PR merge settlement for ${existing.id}: ${
@@ -454,13 +460,15 @@ export class BotDomainCardService {
         }
         if (obs.status === 'closed') {
           try {
-            await this.settlePrCard({
+            const settledCard = await this.settlePrCard({
               sessionId: cardSessionId,
               prUrl: existing.subject?.url ?? obs.url,
               outcome: 'closed',
               settledBy: 'github',
             });
-            settled += 1;
+            if (settledCard?.resolution?.settledBy === 'github' && settledCard.resolvedAt === now) {
+              settled += 1;
+            }
           } catch (error) {
             this.deps.logger.debug(
               `[bot-domain-cards] skipped PR close settlement for ${existing.id}: ${

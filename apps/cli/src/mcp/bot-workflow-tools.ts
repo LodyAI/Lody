@@ -9,6 +9,7 @@ import {
   createBotPromiseDoc,
   createDefaultBoardStatuses,
   deleteBotBoardFromBotFlock,
+  deleteBotChildWatchFromBotFlock,
   deleteBotTicketFromBotFlock,
   findUnresolvedTicketBlockers,
   getServerNow,
@@ -19,6 +20,7 @@ import {
   normalizeBotPromiseId,
   parseGitHubPrCoordinate,
   readBotBoardsFromBotFlock,
+  readBotChildWatchesFromBotFlock,
   readBotTicketsFromBotFlock,
   readSessionBotId,
   rescheduleBotPromise,
@@ -37,7 +39,6 @@ import {
 } from '@lody/shared';
 import { resolveSessionLinkId } from '@lody/shared/session-link';
 import {
-  deleteBotChildWatchInRepo,
   deleteBotWatchedPrInRepo,
   readBotBoardsFromRepo,
   readBotChildWatchesFromRepo,
@@ -291,21 +292,18 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
             context.workspaceId
           ) as SessionId;
           if (args.action === 'cancel') {
-            const existing = (
-              await readBotChildWatchesFromRepo(
-                context.daemon.manager.repo,
-                context.workspaceId,
-                botId
-              )
-            )[childSessionId];
-            if (existing && existing.parentSessionId !== context.sessionId) {
-              throw new Error('Cannot cancel a watch owned by another parent session');
-            }
-            const removed = await deleteBotChildWatchInRepo(
+            const removed = await withBotStateFlockWrite(
               context.daemon.manager.repo,
               context.workspaceId,
               botId,
-              childSessionId
+              (flock) => {
+                const existing = readBotChildWatchesFromBotFlock(flock)[childSessionId];
+                if (!existing) return false;
+                if (existing.parentSessionId !== context.sessionId) {
+                  throw new Error('Cannot cancel a watch owned by another parent session');
+                }
+                return deleteBotChildWatchFromBotFlock(flock, childSessionId);
+              }
             );
             return jsonTextResult({ ok: true, childSessionId, cancelled: removed });
           }
@@ -355,6 +353,7 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
                 ownerUserId,
                 notifyOnResponse: args.notifyOnResponse,
                 note: args.note,
+                watchId: randomUUID(),
                 now: getServerNow(),
               });
             }

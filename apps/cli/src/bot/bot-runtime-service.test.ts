@@ -314,6 +314,49 @@ describe('replaceable turn-end digest', () => {
       expect(emitted).toHaveLength(3);
       expect(emitted[2]?.replaces).toEqual([emitted[1]!.id]);
       expect(emitted[2]?.body).toContain('All caught up');
+
+      // A fresh BotRuntimeService instance whose 200-turn scan misses older digests
+      // still replaces the persisted Flock digest pointer instead of duplicating it.
+      const restartedRuntime = new BotRuntimeService({
+        machineId,
+        workspaceId,
+        userId: 'alice',
+        workspaceDocument: { repo } as unknown as LoroDocumentManager,
+        operationCoordinator: {} as never,
+        logger: createNoopLogger(),
+        hasLocalActiveTurn: () => false,
+        enqueueSessionCheck: () => {},
+      });
+      const postRestartCard = createAgentInboxCardDoc({
+        id: 'c-active-3',
+        forUserId: 'alice',
+        botId,
+        sourceSessionId: sessionId,
+        kind: 'fyi',
+        title: 'After restart',
+        createdAt: 3000,
+      });
+      await upsertBotInboxCardInRepo(
+        repo,
+        workspaceId,
+        'alice',
+        postRestartCard.id,
+        () => postRestartCard
+      );
+      const emptyWindowBackend = {
+        ...fakeBackend,
+        readHistoryCount: async () => 250,
+        readHistoryDirectory: async () => [],
+      };
+      expect(
+        await restartedRuntime.maybeAppendTurnEndDigest({
+          sessionId,
+          turnId: 'a-250',
+          backend: emptyWindowBackend as never,
+        })
+      ).toBe(true);
+      expect(emitted[3]?.replaces).toEqual([emitted[2]!.id]);
+      expect(emitted[3]?.body).toContain('**Needs you (1)**');
     } finally {
       await repo.destroy();
     }

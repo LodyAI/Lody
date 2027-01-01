@@ -295,5 +295,33 @@ describe('BotDomainCardService', () => {
     expect(mergedCard.status).toBe('resolved');
     expect(mergedCard.resolution?.settledBy).toBe('github');
     expect(mergedCard.subject?.headSha).toBe('bbb99999');
+
+    // Settled PR cards are immutable: a later settlePrCard call must not overwrite resolution.
+    const conflictUrl = 'https://github.com/LodyAI/Lody/pull/103';
+    await domain.syncPrCard({
+      sessionId,
+      botId,
+      prUrl: conflictUrl,
+      title: 'Merge PR #103',
+      headSha: 'ccc11111',
+    });
+    const closedConflict = await domain.settlePrCard({
+      sessionId,
+      prUrl: conflictUrl,
+      outcome: 'conflict',
+    });
+    expect(closedConflict?.status).toBe('closed');
+    expect(closedConflict?.resolution?.status).toBe('conflict');
+    now.value = 3_000;
+    const afterMergedObs = await domain.settlePrCard({
+      sessionId,
+      prUrl: conflictUrl,
+      outcome: 'merged',
+      settledBy: 'github',
+      finalHeadSha: 'ccc99999',
+    });
+    expect(afterMergedObs?.status).toBe('closed');
+    expect(afterMergedObs?.resolution?.status).toBe('conflict');
+    expect(afterMergedObs?.resolvedAt).toBe(closedConflict?.resolvedAt);
   });
 });

@@ -42,6 +42,8 @@ import {
   isBotRuntimeAgentAllowed,
   readBotCoordinatorWorkContext,
   readBotInboxCardsFromRepo,
+  readBotTurnDigestFromRepo,
+  writeBotTurnDigestInRepo,
 } from './bot-catalog';
 
 interface BotTurnPromptHeaders {
@@ -272,7 +274,15 @@ export class BotRuntimeService {
           }
         }
       }
-      const cached = this.lastDigestBySession.get(args.sessionId);
+      const cached =
+        this.lastDigestBySession.get(args.sessionId) ??
+        (await readBotTurnDigestFromRepo(
+          this.deps.workspaceDocument.repo,
+          this.deps.workspaceId,
+          botId,
+          args.sessionId
+        ));
+      if (cached) this.lastDigestBySession.set(args.sessionId, cached);
       const latestDigest =
         [...digests].reverse().find((d) => !replacedIds.has(d.id)) ??
         (cached && !replacedIds.has(cached.id) ? cached : undefined);
@@ -295,8 +305,17 @@ export class BotRuntimeService {
             createdAt: getServerNow(),
           },
         });
-        if (result.matched)
-          this.lastDigestBySession.set(args.sessionId, { id: messageId, body: clearedBody });
+        if (result.matched) {
+          const pointer = { id: messageId, body: clearedBody };
+          this.lastDigestBySession.set(args.sessionId, pointer);
+          await writeBotTurnDigestInRepo(
+            this.deps.workspaceDocument.repo,
+            this.deps.workspaceId,
+            botId,
+            args.sessionId,
+            pointer
+          );
+        }
         return Boolean(result.matched);
       }
 
@@ -314,8 +333,17 @@ export class BotRuntimeService {
           createdAt: getServerNow(),
         },
       });
-      if (result.matched)
-        this.lastDigestBySession.set(args.sessionId, { id: messageId, body: digest.markdown });
+      if (result.matched) {
+        const pointer = { id: messageId, body: digest.markdown };
+        this.lastDigestBySession.set(args.sessionId, pointer);
+        await writeBotTurnDigestInRepo(
+          this.deps.workspaceDocument.repo,
+          this.deps.workspaceId,
+          botId,
+          args.sessionId,
+          pointer
+        );
+      }
       return Boolean(result.matched);
     } catch (error) {
       this.deps.logger.debug(
