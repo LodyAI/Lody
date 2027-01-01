@@ -747,8 +747,9 @@ impl HostEnv {
     }
 
     /// Sorbet resolves its own store location: `SORBET_DATA_DIR`, then `~/.sorbet`.
-    /// Lody never chooses a custom Sorbet data directory, so the user's Sorbet
-    /// state is shared across Lody workspaces and standalone Sorbet.
+    /// Lody never chooses a custom Sorbet data directory or migrates legacy
+    /// `<LodyDataDir>/sorbet` stores, so the user's Sorbet state is shared across
+    /// Lody workspaces and standalone Sorbet.
     #[must_use]
     pub fn sorbet_data_dir(&self) -> PathBuf {
         if let Some(value) = self.inherited_env.get(keys::SORBET_DATA_DIR) {

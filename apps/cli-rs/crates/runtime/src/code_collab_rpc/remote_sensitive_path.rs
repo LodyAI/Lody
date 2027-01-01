@@ -125,7 +125,7 @@ const HOME_ONLY_SENSITIVE_SUBPATHS: &[&[&str]] = &[&[".env"], &[".env.local"]];
 const LODY_DATA_SENSITIVE_SUBPATHS: &[&[&str]] = &[
     &["credentials.json"],
     &["run"],
-    &["sorbet"],
+    &["sorbet"], // legacy <LodyDataDir>/sorbet store
     &["codex-profiles"],
     &["magpie"],
     &["deepseek-harness"],
