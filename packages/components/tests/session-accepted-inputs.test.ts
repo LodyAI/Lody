@@ -3331,7 +3331,7 @@ describe('Phase 3C legacy IndexedDB outbox drain & reconciliation', () => {
     });
   });
 
-  it('plaintext cloud hybrid routes direct Send/Steer to canonical input/submit and keeps attachments, creation, queue, and e2ee on existing Roost path', async () => {
+  it('plaintext cloud hybrid routes Send/Steer/Queue/InterruptAndSend and raw-source attachments to canonical input/submit while keeping ready-only attachments on legacy Roost', async () => {
     const factory = new IDBFactory();
     vi.stubGlobal('indexedDB', factory);
     vi.stubGlobal('IDBKeyRange', IDBKeyRange);
@@ -3345,8 +3345,13 @@ describe('Phase 3C legacy IndexedDB outbox drain & reconciliation', () => {
       },
     });
 
-    const canonicalSubmitted: Array<{ inputId: string; mode: string; expectedTurnId?: string }> =
-      [];
+    const canonicalSubmitted: Array<{
+      inputId: string;
+      mode: string;
+      expectedTurnId?: string;
+      attachmentCount?: number;
+    }> = [];
+    const canonicalStaged: string[] = [];
     const legacyAccepted: string[] = [];
 
     setCanonicalWorkspaceTransportProvider({
@@ -3358,13 +3363,20 @@ describe('Phase 3C legacy IndexedDB outbox drain & reconciliation', () => {
             inputId: params.inputId,
             mode: params.mode,
             ...(params.expectedTurnId ? { expectedTurnId: params.expectedTurnId } : {}),
+            ...(params.attachments?.length ? { attachmentCount: params.attachments.length } : {}),
           });
           return 'accepted';
         }),
         lookupReceipt: vi.fn(async () => 'accepted'),
         stopTurn: vi.fn(async () => 'applied'),
-        stageAttachments: vi.fn(async () => {
-          throw new Error('must not stage cloud attachments via canonical in round 1');
+        stageAttachments: vi.fn(async (params) => {
+          canonicalStaged.push(params.inputId);
+          return {
+            received: params.attachments.map((a) => a.sizeBytes),
+            verified: params.attachments.map((a) => a.sizeBytes),
+            ready: true,
+            submitted: false,
+          };
         }),
         cancelAttachmentStaging: vi.fn(async () => true),
       }),
@@ -3445,7 +3457,22 @@ describe('Phase 3C legacy IndexedDB outbox drain & reconciliation', () => {
         delivery: { kind: 'guide', expectedTurnId: 'turn-running' },
       })
     );
-    // 3. Send with an attachment falls back to legacy Roost inputAcceptance (never canonical stageAttachments).
+    // 2b. Interrupt-and-send goes through canonical input/submit.
+    owner.enqueue(
+      send('cloud-interrupt-send', {
+        workspaceId: 'jx7plaincloud',
+        delivery: { kind: 'dispatch', interruptTurnId: 'turn-running' },
+      })
+    );
+    // 2c. Queue submit goes through canonical input/submit.
+    owner.enqueue(
+      send('cloud-queue-send', {
+        workspaceId: 'jx7plaincloud',
+        delivery: { kind: 'queue' },
+        queue: { userTurnId: 'cloud-queue-send', task: 'queued' },
+      })
+    );
+    // 3. Ready-only attachment (no source Blob) stays on legacy Roost inputAcceptance.
     owner.enqueue(
       send('cloud-attachment-send', {
         workspaceId: 'jx7plaincloud',
@@ -3466,14 +3493,62 @@ describe('Phase 3C legacy IndexedDB outbox drain & reconciliation', () => {
         ],
       })
     );
+    // 4. Raw-source attachments on Send, Steer, and Queue stage + submit via canonical transport.
+    const rawBlob = new Blob([new Uint8Array([1, 2, 3])], { type: 'text/plain' });
+    const rawAttachment = (id: string) => [
+      {
+        id,
+        kind: 'file' as const,
+        name: 'note.txt',
+        mimeType: 'text/plain',
+        lastModified: 1,
+        source: rawBlob,
+      },
+    ];
+    owner.enqueue(
+      send('cloud-raw-att-send', {
+        workspaceId: 'jx7plaincloud',
+        attachments: rawAttachment('att-send') as never,
+      })
+    );
+    owner.enqueue(
+      send('cloud-raw-att-steer', {
+        workspaceId: 'jx7plaincloud',
+        delivery: { kind: 'guide', expectedTurnId: 'turn-running' },
+        attachments: rawAttachment('att-steer') as never,
+      })
+    );
+    owner.enqueue(
+      send('cloud-raw-att-queue', {
+        workspaceId: 'jx7plaincloud',
+        delivery: { kind: 'queue' },
+        queue: { userTurnId: 'cloud-raw-att-queue', task: 'queued file' },
+        attachments: rawAttachment('att-queue') as never,
+      })
+    );
 
     await vi.waitFor(() => {
-      expect(canonicalSubmitted).toHaveLength(2);
+      expect(canonicalSubmitted).toHaveLength(7);
       expect(legacyAccepted).toEqual(['cloud-attachment-send']);
     });
+    expect(canonicalStaged).toEqual([
+      'cloud-raw-att-send',
+      'cloud-raw-att-steer',
+      'cloud-raw-att-queue',
+    ]);
     expect(canonicalSubmitted).toEqual([
       { inputId: 'cloud-direct-send', mode: 'send' },
       { inputId: 'cloud-direct-steer', mode: 'steer', expectedTurnId: 'turn-running' },
+      { inputId: 'cloud-interrupt-send', mode: 'interruptAndSend', expectedTurnId: 'turn-running' },
+      { inputId: 'cloud-queue-send', mode: 'queue' },
+      { inputId: 'cloud-raw-att-send', mode: 'send', attachmentCount: 1 },
+      {
+        inputId: 'cloud-raw-att-steer',
+        mode: 'steer',
+        expectedTurnId: 'turn-running',
+        attachmentCount: 1,
+      },
+      { inputId: 'cloud-raw-att-queue', mode: 'queue', attachmentCount: 1 },
     ]);
   });
 });

@@ -1766,7 +1766,41 @@ void test('initRendererAppServerBridge skips loadCanonicalWasm when cutover disa
     } else if (data.method === METHOD_INPUT_SUBMIT) {
       port2.postMessage({ type: 'rpc-response', id: data.id, result: 'accepted' })
     } else if (data.method === METHOD_VIEW_READ) {
-      port2.postMessage({ type: 'rpc-response', id: data.id, result: 'savedInOrder' })
+      if (data.params?.query?.kind === 'session') {
+        const sid = data.params.query.sessionId
+        port2.postMessage({
+          type: 'rpc-response',
+          id: data.id,
+          result: {
+            scopeId: 91,
+            page: {
+              revision: 1,
+              before: null,
+              after: null,
+              items: [
+                {
+                  id: sid,
+                  version: 1,
+                  body: 'S',
+                  detail: {
+                    kind: 'session',
+                    machineId: 'm-91',
+                    updatedAt: 1,
+                    createdAt: 1,
+                    status: 'idle',
+                    archived: false,
+                    isPinned: false,
+                    unread: false,
+                    readOnly: false
+                  }
+                }
+              ]
+            }
+          }
+        })
+      } else {
+        port2.postMessage({ type: 'rpc-response', id: data.id, result: 'savedInOrder' })
+      }
     } else if (data.method === METHOD_TURN_STOP) {
       port2.postMessage({ type: 'rpc-response', id: data.id, result: 'applied' })
     } else if (data.method === METHOD_ATTACHMENT_STAGE) {
@@ -2094,4 +2128,134 @@ void test('initRendererAppServerBridge derives default supportsWorkspace from lo
       cloudInputDirectOnly: true
     }
   )
+})
+
+void test('cloud createInputTransport routes commands to session remote machineId instead of local attach machineId', async () => {
+  const { port1, port2 } = createMockRendererPortPair()
+  const seenTargets = []
+  let sessionMetaMachineId = 'm-remote-b'
+  port2.on('message', ({ data }) => {
+    if (!data || data.type !== 'rpc-request') return
+    if (data.method === METHOD_WORKSPACE_ATTACH) {
+      port2.postMessage({
+        type: 'rpc-response',
+        id: data.id,
+        result: {
+          scopeId: 77,
+          workspaceId: data.params.workspaceId,
+          machineId: 'm-local-desktop',
+          userId: 'u-cloud',
+          capabilities: {
+            history: true,
+            inputSubmit: true,
+            inputReceipt: true,
+            turnStop: true
+          }
+        }
+      })
+    } else if (data.method === METHOD_VIEW_READ && data.params?.query?.kind === 'session') {
+      const sid = data.params.query.sessionId
+      port2.postMessage({
+        type: 'rpc-response',
+        id: data.id,
+        result: {
+          scopeId: 77,
+          page: {
+            revision: 1,
+            before: null,
+            after: null,
+            items: sessionMetaMachineId
+              ? [
+                  {
+                    id: sid,
+                    version: 1,
+                    body: 'Remote Session',
+                    detail: {
+                      kind: 'session',
+                      machineId: sessionMetaMachineId,
+                      updatedAt: 1,
+                      createdAt: 1,
+                      status: 'idle',
+                      archived: false,
+                      isPinned: false,
+                      unread: false,
+                      readOnly: false
+                    }
+                  }
+                ]
+              : []
+          }
+        }
+      })
+    } else if (data.method === METHOD_INPUT_SUBMIT) {
+      seenTargets.push({ op: 'submit', target: data.params.target })
+      port2.postMessage({ type: 'rpc-response', id: data.id, result: 'accepted' })
+    } else if (data.method === METHOD_VIEW_READ) {
+      seenTargets.push({ op: 'receipt', target: data.params.target ?? data.params.query?.target })
+      port2.postMessage({ type: 'rpc-response', id: data.id, result: 'accepted' })
+    } else if (data.method === METHOD_TURN_STOP) {
+      seenTargets.push({ op: 'stop', target: data.params.target })
+      port2.postMessage({ type: 'rpc-response', id: data.id, result: 'applied' })
+    } else if (data.method === METHOD_WORKSPACE_DETACH) {
+      port2.postMessage({ type: 'rpc-response', id: data.id, result: {} })
+    }
+  })
+
+  const client = new AppServerBridgeClient()
+  client.attachPort(port1)
+  announceReady(port2)
+  const registry = createCanonicalWorkspaceClientRegistry({
+    client,
+    wasm: createMockCanonicalWasmModule()
+  })
+  const input = registry.provider.createInputTransport('jx7cloudorg')
+  assert.ok(input)
+
+  await input.submit({
+    sessionId: 'sess-remote',
+    inputId: '11111111-1111-4111-8111-111111111111',
+    text: 'hello remote',
+    mode: 'send'
+  })
+  await input.submit({
+    sessionId: 'sess-remote',
+    machineId: 'm-remote-explicit',
+    inputId: '22222222-2222-4222-8222-222222222222',
+    text: 'hello explicit',
+    mode: 'send'
+  })
+  await input.lookupReceipt('sess-remote', '11111111-1111-4111-8111-111111111111')
+  await input.stopTurn('sess-remote', 'turn-active')
+
+  assert.deepEqual(seenTargets, [
+    {
+      op: 'submit',
+      target: { workspaceId: 'jx7cloudorg', sessionId: 'sess-remote', machineId: 'm-remote-b' }
+    },
+    {
+      op: 'submit',
+      target: {
+        workspaceId: 'jx7cloudorg',
+        sessionId: 'sess-remote',
+        machineId: 'm-remote-explicit'
+      }
+    },
+    {
+      op: 'receipt',
+      target: { workspaceId: 'jx7cloudorg', sessionId: 'sess-remote', machineId: 'm-remote-b' }
+    },
+    {
+      op: 'stop',
+      target: { workspaceId: 'jx7cloudorg', sessionId: 'sess-remote', machineId: 'm-remote-b' }
+    }
+  ])
+
+  sessionMetaMachineId = ''
+  await assert.rejects(
+    () => input.stopTurn('sess-missing', 'turn-active'),
+    /Target session metadata is unavailable/
+  )
+
+  registry.dispose()
+  client.close('test_done')
 })

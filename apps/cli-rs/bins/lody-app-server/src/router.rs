@@ -308,6 +308,8 @@ pub struct AppServerState {
     pub(crate) next_lists: crate::next::ListRegistry,
     #[cfg(feature = "desktop-next")]
     pub(crate) next_pending: Arc<crate::next::NextPendingStore>,
+    #[cfg(feature = "desktop-next")]
+    pub(crate) cloud_attachments: Option<Arc<dyn lody_ports::CloudAttachmentUploadPort>>,
     pub tokens: Arc<TokenRegistry>,
     pub coordinator: Arc<DesktopHostCoordinator>,
     pub ports: Arc<AppServerPorts>,

@@ -51,16 +51,23 @@ impl Host {
         }
     }
 
-    pub(super) async fn lookup(
+    pub(super) async fn lookup_for_target(
         &self,
         sid: &SessionId,
+        expected_machine: Option<&MachineId>,
         id: &str,
         text: Option<&str>,
     ) -> Result<Receipt, Error> {
         if self.is_cloud() {
             let verdict = self
                 .window
-                .next_plaintext_cloud_receipt(&self.owner.ws, sid, &self.owner.user, id)
+                .next_plaintext_cloud_receipt(
+                    &self.owner.ws,
+                    sid,
+                    &self.owner.user,
+                    expected_machine.map(|m| m.0.as_str()),
+                    id,
+                )
                 .await
                 .map_err(port)?;
             return Ok(match verdict {
@@ -286,21 +293,53 @@ impl Host {
             .transpose()?;
         let target = &input.target;
         if self.is_cloud() {
-            if !input.attachments.is_empty() || input.create_session.is_some() {
+            if input.create_session.is_some() {
                 return Err(Error::Unsupported);
             }
-            let cloud_mode = match input.mode {
+            let cloud_mode = match &input.mode {
                 SendMode::Send {} => PlaintextCloudSubmitMode::Send,
+                SendMode::Queue {} => PlaintextCloudSubmitMode::Queue,
                 SendMode::Steer { expected_turn_id } => PlaintextCloudSubmitMode::Steer {
-                    expected_turn_id: expected_turn_id.0,
+                    expected_turn_id: expected_turn_id.0.clone(),
                 },
-                SendMode::Queue {} | SendMode::InterruptAndSend { .. } => {
-                    return Err(Error::Unsupported);
+                SendMode::InterruptAndSend { expected_turn_id } => {
+                    PlaintextCloudSubmitMode::InterruptAndSend {
+                        expected_turn_id: expected_turn_id.0.clone(),
+                    }
                 }
             };
             let mut cfg = serde_json::Map::new();
             cfg.insert("prompt".to_owned(), Value::String(composed.prompt.clone()));
-            if !input.quotes.is_empty()
+            if !input.attachments.is_empty() {
+                if self
+                    .lookup_for_target(
+                        &target.session_id,
+                        Some(&target.machine_id),
+                        &input.input_id.0,
+                        None,
+                    )
+                    .await?
+                    == Receipt::Accepted
+                {
+                    self.record_receipt_for_machine(
+                        &target.session_id,
+                        &target.machine_id,
+                        &input.input_id,
+                        Receipt::Accepted,
+                    )
+                    .await;
+                    return Ok(Receipt::Accepted);
+                }
+                let offer = self.materialize_cloud_offer(&input).await?;
+                let mut blocks = match offer {
+                    Offer::Known(receipt) => return Ok(receipt),
+                    Offer::New { blocks, .. } => blocks,
+                };
+                if let Some(text_block) = composed.text_block.clone() {
+                    blocks.insert(0, text_block);
+                }
+                cfg.insert("inputBlocks".to_owned(), Value::Array(blocks));
+            } else if !input.quotes.is_empty()
                 && let Some(text_block) = composed.text_block.clone()
             {
                 cfg.insert("inputBlocks".to_owned(), Value::Array(vec![text_block]));
@@ -316,6 +355,7 @@ impl Host {
                     &self.owner.ws,
                     &target.session_id,
                     &self.owner.user,
+                    Some(&target.machine_id.0),
                     &input.input_id.0,
                     cloud_mode,
                     &composed.prompt,
@@ -324,13 +364,23 @@ impl Host {
                 .await
                 .map_err(port)?;
             self.verify().await?;
-            return Ok(match outcome {
+            let receipt = match outcome {
                 SendTurnResult::Accepted { .. }
                 | SendTurnResult::Uploaded { .. }
                 | SendTurnResult::Queued { .. } => Receipt::Accepted,
                 SendTurnResult::Unknown { .. } => Receipt::Unknown,
                 SendTurnResult::NotSent { .. } => Receipt::Rejected,
-            });
+            };
+            if !input.attachments.is_empty() {
+                self.record_receipt_for_machine(
+                    &target.session_id,
+                    &target.machine_id,
+                    &input.input_id,
+                    receipt,
+                )
+                .await;
+            }
+            return Ok(receipt);
         }
         let runtime = self
             .server
@@ -436,7 +486,12 @@ impl Host {
         Ok(Receipt::Accepted)
     }
 
-    pub(super) async fn stop(&self, sid: SessionId, turn: TurnId) -> Result<bool, Error> {
+    pub(super) async fn stop_for_target(
+        &self,
+        sid: SessionId,
+        expected_machine: Option<MachineId>,
+        turn: TurnId,
+    ) -> Result<bool, Error> {
         if turn.0.trim().is_empty() || turn.0.len() > 256 {
             return Err(Error::InvalidRequest);
         }
@@ -446,7 +501,13 @@ impl Host {
         if self.is_cloud() {
             return self
                 .window
-                .next_plaintext_cloud_stop(&self.owner.ws, &sid, &self.owner.user, &turn.0)
+                .next_plaintext_cloud_stop(
+                    &self.owner.ws,
+                    &sid,
+                    &self.owner.user,
+                    expected_machine.as_ref().map(|m| m.0.as_str()),
+                    &turn.0,
+                )
                 .await
                 .map_err(port);
         }

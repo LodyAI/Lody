@@ -1497,7 +1497,14 @@ pub(crate) async fn should_queue_roost_send_turn(
 pub(crate) async fn send_roost_direct_turn(
     ctx: RoostSendTurnContext<'_>,
 ) -> PortResult<SendTurnResult> {
-    send_bound_roost_turn(ctx, None).await
+    send_bound_roost_turn_inner(ctx, None, None).await
+}
+
+pub(crate) async fn send_roost_direct_turn_interrupting(
+    ctx: RoostSendTurnContext<'_>,
+    interrupt_turn_id: &str,
+) -> PortResult<SendTurnResult> {
+    send_bound_roost_turn_inner(ctx, None, Some(interrupt_turn_id)).await
 }
 
 /// The history observation is required until the batch starts. The batch
@@ -1515,6 +1522,14 @@ pub(crate) struct EncryptedSubmission<'a> {
 pub(crate) async fn send_bound_roost_turn(
     ctx: RoostSendTurnContext<'_>,
     encrypted_input: Option<EncryptedSubmission<'_>>,
+) -> PortResult<SendTurnResult> {
+    send_bound_roost_turn_inner(ctx, encrypted_input, None).await
+}
+
+async fn send_bound_roost_turn_inner(
+    ctx: RoostSendTurnContext<'_>,
+    encrypted_input: Option<EncryptedSubmission<'_>>,
+    interrupt_turn_id: Option<&str>,
 ) -> PortResult<SendTurnResult> {
     let (owner_b64, owner_hex) = load_roost_writer_identity(ctx.runtime).await?;
     let normalized_cfg =
@@ -1714,6 +1729,27 @@ pub(crate) async fn send_bound_roost_turn(
     }
     ctx.session_coord
         .clear_uncertain_input(ctx.sid, &ctx.turn_id);
+    if let Some(expected_turn_id) = interrupt_turn_id
+        && !ctx.target_machine_id.is_empty()
+        && let Ok(cancel_id) = crate::util::random_uuid_v4()
+    {
+        drop(
+            best_effort_feature_rpc(
+                ctx.runtime,
+                ctx.ws,
+                ctx.target_machine_id,
+                "session/cancel",
+                json!({
+                    "sessionId": ctx.sid.0,
+                    "turnId": expected_turn_id,
+                    "userId": ctx.user_id,
+                    "cancelId": cancel_id,
+                    "pauseInbox": false,
+                }),
+            )
+            .await,
+        );
+    }
     let mut rpc_accepted = Some(false);
     let activation = if let Some(target) = target {
         target.require_current(&ctx)?;

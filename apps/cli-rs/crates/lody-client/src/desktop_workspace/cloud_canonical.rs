@@ -12,25 +12,44 @@ use crate::rooms::session_doc;
 use crate::rpc::{
     best_effort_feature_rpc,
     guide_steer::send_roost_guide_turn,
-    load_session_meta_fields_cas, now_epoch_ms, now_iso,
-    roost_access::{assert_roost_write_allowed, is_roost_session},
+    load_session_meta_fields_cas, now_epoch_ms, now_iso, read_session_doc_root,
+    roost_access::{assert_roost_write_allowed, is_roost_session, read_session_doc_root_strict},
+    roost_mq::handle_roost_manage_message_queue,
     roost_ops::{RoostUserTurnLookup, lookup_roost_user_turn},
-    roost_write::{RoostSendTurnContext, meta_fields_mark_turn_retired, send_roost_direct_turn},
+    roost_steer::mq_item_matches_explicit_id,
+    roost_upload_confirm::confirm_room_upload_bounded,
+    roost_write::{
+        ROOST_UPLOAD_ACK_TIMEOUT_MS, RoostSendTurnContext, meta_fields_mark_turn_retired,
+        send_roost_direct_turn, send_roost_direct_turn_interrupting,
+    },
+    turns_helpers::{SaveExtras, append_mq_turn_doc_cas, publish_send_meta_cas},
 };
-use lody_mobile_projection::{SendTurnResult, validate_uuid_like};
+use lody_mobile_projection::{
+    ClearableString, ManageMessageQueueParams, ManageMessageQueueResult,
+    ManageMessageQueueResultState, MessageQuoteInput, SendTurnResult, build_queue_task_preview,
+    validate_uuid_like,
+};
+use lody_ports::data_plane::{LocalDraftChange, LocalDraftEdit};
 use lody_ports::{
     EntitlementStatus, PlatformCapability, PortError, PortErrorKind, PortResult, SessionId, UserId,
     WorkspaceId, WorkspaceSecurityMode, names_local_workspace,
 };
+use loro_repo_client::ReadMode;
+use loro_repo_client::loro_repo_types::RoomKey;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+
+const CLOUD_QUEUE_EDIT_LEASE_MS: u64 = 5 * 60 * 1000;
 
 /// Canonical submit mode supported on plaintext cloud Roost conversations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlaintextCloudSubmitMode {
     Send,
+    Queue,
     Steer { expected_turn_id: String },
+    InterruptAndSend { expected_turn_id: String },
 }
 
 /// Receipt verdict for a plaintext cloud Roost user turn lookup.
@@ -87,6 +106,111 @@ fn target_machine_from_meta(fields: &BTreeMap<String, Value>) -> PortResult<&str
         .map(str::trim)
         .filter(|m| !m.is_empty() && !m.chars().any(char::is_control))
         .ok_or_else(|| forbidden("cloud session missing machineId"))
+}
+
+fn ensure_target_machine(
+    fields: &BTreeMap<String, Value>,
+    expected_machine_id: Option<&str>,
+) -> PortResult<String> {
+    let actual = target_machine_from_meta(fields)?.to_owned();
+    if let Some(expected) = expected_machine_id
+        && actual != expected.trim()
+    {
+        return Err(forbidden("cloud session target machine mismatch"));
+    }
+    Ok(actual)
+}
+
+fn map_mq_result_bool(raw: Value) -> PortResult<bool> {
+    let parsed: ManageMessageQueueResult = serde_json::from_value(raw).map_err(|err| {
+        PortError::new(
+            PortErrorKind::Unavailable,
+            format!("invalid queue result: {err}"),
+        )
+    })?;
+    match parsed.state {
+        ManageMessageQueueResultState::Ok => Ok(true),
+        ManageMessageQueueResultState::Gone => Ok(false),
+        ManageMessageQueueResultState::Rejected => {
+            let reason = parsed.reason.unwrap_or_else(|| "queue_rejected".to_owned());
+            let kind = match reason.as_str() {
+                "workspace_read_only" | "forbidden" | "unauthorized" => PortErrorKind::Forbidden,
+                "invalid_order" | "invalid_queue" | "invalid_message" | "empty_message"
+                | "invalid_attachment" | "session_archived" => PortErrorKind::InvalidInput,
+                "role_unavailable" | "message_not_queued" => PortErrorKind::Conflict,
+                _ => PortErrorKind::Conflict,
+            };
+            Err(PortError::new(kind, reason))
+        }
+        ManageMessageQueueResultState::Unknown => Err(PortError::new(
+            PortErrorKind::Unavailable,
+            parsed
+                .reason
+                .unwrap_or_else(|| "queue_outcome_unknown".to_owned()),
+        )),
+    }
+}
+
+fn cloud_queue_item_version(row: &Value) -> String {
+    let payload = json!({
+        "task": row.get("task").cloned().unwrap_or(Value::Null),
+        "acpSessionConfig": row.get("acpSessionConfig").cloned().unwrap_or(Value::Null),
+        "paused": row.get("paused").and_then(Value::as_bool) == Some(true),
+    });
+    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+    hex::encode(Sha256::digest(&bytes))
+}
+
+fn cloud_queue_row_text(row: &Value) -> String {
+    row.pointer("/acpSessionConfig/prompt")
+        .and_then(Value::as_str)
+        .or_else(|| row.get("task").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn cloud_queue_row_has_media(row: &Value) -> bool {
+    row.pointer("/acpSessionConfig/inputBlocks")
+        .and_then(Value::as_array)
+        .is_some_and(|blocks| {
+            blocks.iter().any(|b| {
+                matches!(
+                    b.get("type").and_then(Value::as_str),
+                    Some("image" | "file" | "local_attachment")
+                )
+            })
+        })
+}
+
+fn cloud_queue_row_has_quotes(row: &Value) -> bool {
+    row.pointer("/acpSessionConfig/inputBlocks")
+        .and_then(Value::as_array)
+        .is_some_and(|blocks| {
+            blocks.iter().any(|b| {
+                b.get("spans")
+                    .and_then(Value::as_array)
+                    .is_some_and(|spans| {
+                        spans
+                            .iter()
+                            .any(|s| s.get("kind").and_then(Value::as_str) == Some("message_quote"))
+                    })
+            })
+        })
+}
+
+fn cloud_queue_row_matches(row: &Value, queue_item_id: &str, input_id: &str) -> bool {
+    let matches_cid = mq_item_matches_explicit_id(row, queue_item_id);
+    let matches_input = mq_item_matches_explicit_id(row, input_id);
+    matches_cid && matches_input
+}
+
+fn cloud_queue_row_owner_matches(row: &Value, user_id: &str) -> bool {
+    let owner = row.get("userId").and_then(Value::as_str).unwrap_or("");
+    let author_ok = row
+        .get("author")
+        .is_none_or(|a| a.is_null() || a.get("kind").and_then(Value::as_str) == Some("human"));
+    let derived_ok = row.get("derivedFrom").is_none_or(Value::is_null);
+    owner == user_id && author_ok && derived_ok
 }
 
 fn ensure_writable_roost_meta(fields: &BTreeMap<String, Value>) -> PortResult<()> {
@@ -224,15 +348,40 @@ impl DesktopWindow {
         ws: &WorkspaceId,
         sid: &SessionId,
         user: &UserId,
+        expected_machine_id: Option<&str>,
         input_id: &str,
         mode: PlaintextCloudSubmitMode,
         composed_text: &str,
         input_config: Value,
     ) -> PortResult<SendTurnResult> {
-        if !validate_uuid_like(input_id) || composed_text.trim().is_empty() {
+        let has_non_text_block = input_config
+            .get("inputBlocks")
+            .and_then(Value::as_array)
+            .is_some_and(|blocks| {
+                blocks
+                    .iter()
+                    .any(|b| b.get("type").and_then(Value::as_str) != Some("text"))
+            });
+        if !validate_uuid_like(input_id) || (composed_text.trim().is_empty() && !has_non_text_block)
+        {
             return Err(PortError::new(
                 PortErrorKind::InvalidInput,
                 "invalid cloud canonical input",
+            ));
+        }
+        if let PlaintextCloudSubmitMode::InterruptAndSend {
+            ref expected_turn_id,
+        }
+        | PlaintextCloudSubmitMode::Steer {
+            ref expected_turn_id,
+        } = mode
+            && (expected_turn_id.trim().is_empty()
+                || expected_turn_id.len() > 256
+                || expected_turn_id == input_id)
+        {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "invalid expected_turn_id",
             ));
         }
         self.next_plaintext_cloud_verify(ws, user).await?;
@@ -247,7 +396,7 @@ impl DesktopWindow {
 
         let (_, fields) = load_session_meta_fields_cas(runtime, ws, sid).await?;
         ensure_writable_roost_meta(&fields)?;
-        let target_machine_id = target_machine_from_meta(&fields)?.to_owned();
+        let target_machine_id = ensure_target_machine(&fields, expected_machine_id)?;
         assert_roost_write_allowed(runtime, ws, &fields, None).await?;
 
         let (ns, catalog, sessions) = runtime.connected_write_context(ws, &user.0).await?;
@@ -281,19 +430,111 @@ impl DesktopWindow {
         };
         match mode {
             PlaintextCloudSubmitMode::Send => Box::pin(send_roost_direct_turn(ctx)).await,
+            PlaintextCloudSubmitMode::Queue => {
+                let attachments: Vec<Value> = input_config
+                    .get("inputBlocks")
+                    .and_then(Value::as_array)
+                    .map(|blocks| {
+                        blocks
+                            .iter()
+                            .filter(|b| b.get("type").and_then(Value::as_str) != Some("text"))
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let task_preview = build_queue_task_preview(composed_text, &attachments);
+                let mq_item = json!({
+                    "userTurnId": input_id,
+                    "operationId": format!("queue:{input_id}"),
+                    "task": task_preview,
+                    "timestamp": iso,
+                    "userId": user.0,
+                    "acpSessionConfig": input_config,
+                });
+                let (updated_doc, _, _, already_recorded) =
+                    append_mq_turn_doc_cas(&doc, ReadMode::LocalOnly, input_id, &user.0, &mq_item)
+                        .await?;
+                if already_recorded {
+                    sessions.set_doc_value_and_flush(sid, updated_doc);
+                    drop(sessions.refresh_session(sid, false, true).await);
+                    return Ok(SendTurnResult::Unknown {
+                        id: input_id.to_owned(),
+                        reason: Some("queue_item_removed".to_owned()),
+                    });
+                }
+                let remote_configured = sessions.is_remote_configured();
+                let doc_room = RoomKey::doc(crate::rooms::session_doc_id(sid));
+                sessions.mark_uncertain_input(sid, input_id.to_owned());
+                sessions.set_doc_value_and_flush(sid, updated_doc);
+                let doc_upload = confirm_room_upload_bounded(
+                    runtime,
+                    &ns,
+                    ws,
+                    sid,
+                    std::slice::from_ref(&doc_room),
+                    remote_configured,
+                    ROOST_UPLOAD_ACK_TIMEOUT_MS,
+                )
+                .await;
+                if let Some(reason) = doc_upload.failure_reason(None) {
+                    drop(sessions.refresh_session(sid, false, true).await);
+                    return Ok(SendTurnResult::Unknown {
+                        id: input_id.to_owned(),
+                        reason,
+                    });
+                }
+                publish_send_meta_cas(runtime, ws, &ns, sid, input_id, now_ms, false).await?;
+                let meta_upload = confirm_room_upload_bounded(
+                    runtime,
+                    &ns,
+                    ws,
+                    sid,
+                    &[RoomKey::meta()],
+                    remote_configured,
+                    ROOST_UPLOAD_ACK_TIMEOUT_MS,
+                )
+                .await;
+                if let Some(reason) = meta_upload.failure_reason(None) {
+                    drop(catalog.flush_after_mutation().await);
+                    drop(sessions.refresh_session(sid, false, true).await);
+                    return Ok(SendTurnResult::Unknown {
+                        id: input_id.to_owned(),
+                        reason,
+                    });
+                }
+                sessions.clear_uncertain_input(sid, input_id);
+                catalog.flush_after_mutation().await?;
+                drop(sessions.refresh_session(sid, false, true).await);
+                Ok(SendTurnResult::Queued {
+                    id: input_id.to_owned(),
+                })
+            }
             PlaintextCloudSubmitMode::Steer { expected_turn_id } => {
                 Box::pin(send_roost_guide_turn(ctx, &expected_turn_id)).await
+            }
+            PlaintextCloudSubmitMode::InterruptAndSend { expected_turn_id } => {
+                if !active_processing_turn(&fields)
+                    .is_some_and(|active| is_active_turn(active, expected_turn_id.as_str()))
+                {
+                    return Ok(SendTurnResult::NotSent {
+                        id: Some(input_id.to_owned()),
+                        reason: "stale_turn".to_owned(),
+                    });
+                }
+                Box::pin(send_roost_direct_turn_interrupting(ctx, &expected_turn_id)).await
             }
         }
     }
 
     /// Stops an active turn on a plaintext cloud Roost session via `session/cancel`.
     /// Returns `Ok(true)` if the cancel RPC confirmed cancellation, `Ok(false)` if stale/no-op.
+    #[allow(clippy::too_many_arguments)]
     pub async fn next_plaintext_cloud_stop(
         self: &Arc<Self>,
         ws: &WorkspaceId,
         sid: &SessionId,
         user: &UserId,
+        expected_machine_id: Option<&str>,
         expected_turn_id: &str,
     ) -> PortResult<bool> {
         if expected_turn_id.trim().is_empty() || expected_turn_id.len() > 256 {
@@ -310,7 +551,7 @@ impl DesktopWindow {
         let runtime = self.runtime();
         let (_, fields) = load_session_meta_fields_cas(runtime, ws, sid).await?;
         ensure_writable_roost_meta(&fields)?;
-        let target_machine_id = target_machine_from_meta(&fields)?.to_owned();
+        let target_machine_id = ensure_target_machine(&fields, expected_machine_id)?;
         if !active_processing_turn(&fields)
             .is_some_and(|active| is_active_turn(active, expected_turn_id))
         {
@@ -344,6 +585,7 @@ impl DesktopWindow {
         ws: &WorkspaceId,
         sid: &SessionId,
         user: &UserId,
+        expected_machine_id: Option<&str>,
         input_id: &str,
     ) -> PortResult<PlaintextCloudReceipt> {
         if input_id.trim().is_empty() || input_id.len() > 256 {
@@ -356,7 +598,21 @@ impl DesktopWindow {
         self.authorize_roost_session(ws.clone(), sid.clone(), SessionAccess::Read)
             .await?;
         let runtime = self.runtime();
+        let (_, fields) = load_session_meta_fields_cas(runtime, ws, sid).await?;
+        let _ = ensure_target_machine(&fields, expected_machine_id)?;
         let ns = runtime.open_namespace(ws).await?;
+        let doc = session_doc(&ns, sid);
+        if let Ok((_, root_val)) = read_session_doc_root(&doc, ReadMode::LocalOnly).await
+            && root_val
+                .get("mq")
+                .and_then(Value::as_array)
+                .is_some_and(|mq| {
+                    mq.iter()
+                        .any(|item| mq_item_matches_explicit_id(item, input_id))
+                })
+        {
+            return Ok(PlaintextCloudReceipt::Accepted);
+        }
         let remote_configured = runtime.workspace_remote_attached(ws);
         match lookup_roost_user_turn(
             runtime,
@@ -384,6 +640,509 @@ impl DesktopWindow {
             | RoostUserTurnLookup::UnverifiedPullFailed
             | RoostUserTurnLookup::Superseded
             | RoostUserTurnLookup::NotFound => Ok(PlaintextCloudReceipt::Unknown),
+        }
+    }
+
+    /// Runs canonical `queue/{move,withdraw,promote}` against a plaintext cloud Roost session
+    /// using the authoritative `roost_mq::handle_roost_manage_message_queue` path.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn next_plaintext_cloud_queue_change(
+        self: &Arc<Self>,
+        ws: &WorkspaceId,
+        sid: &SessionId,
+        user: &UserId,
+        expected_machine_id: Option<&str>,
+        queue_item_id: &str,
+        input_id: &str,
+        change: LocalDraftChange,
+    ) -> PortResult<bool> {
+        self.next_plaintext_cloud_verify(ws, user).await?;
+        let runtime = self.runtime();
+        if runtime.workspace_read_only_for(ws) {
+            return Err(forbidden("cloud workspace read only"));
+        }
+        self.authorize_workspace_write(ws).await?;
+        self.authorize_roost_session(ws.clone(), sid.clone(), SessionAccess::Write)
+            .await?;
+
+        let (_, fields) = load_session_meta_fields_cas(runtime, ws, sid).await?;
+        ensure_writable_roost_meta(&fields)?;
+        let target_machine_id = ensure_target_machine(&fields, expected_machine_id)?;
+        assert_roost_write_allowed(runtime, ws, &fields, None).await?;
+
+        let (ns, catalog, sessions) = runtime.connected_write_context(ws, &user.0).await?;
+        if !sessions.is_remote_configured() || sessions.is_workspace_receive_halted() {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "cloud write remote unavailable",
+            ));
+        }
+        let doc = session_doc(&ns, sid);
+        let now_ms = now_epoch_ms(runtime);
+
+        let (_, root_val) = match read_session_doc_root_strict(runtime, &ns, ws, sid).await {
+            Ok(pair) => pair,
+            Err(err) if err.kind == PortErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        let mq = root_val
+            .get("mq")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let Some(row) = mq
+            .iter()
+            .find(|item| cloud_queue_row_matches(item, queue_item_id, input_id))
+        else {
+            return Ok(false);
+        };
+        if !cloud_queue_row_owner_matches(row, &user.0) {
+            return Err(forbidden("queue item owner mismatch"));
+        }
+
+        let params = match change {
+            LocalDraftChange::Withdraw => ManageMessageQueueParams::Remove {
+                workspace_id: Some(ws.0.clone()),
+                session_id: sid.0.clone(),
+                item_id: queue_item_id.to_owned(),
+            },
+            LocalDraftChange::Move { before } => {
+                if before.as_deref() == Some(queue_item_id) {
+                    return Err(PortError::new(PortErrorKind::InvalidInput, "invalid_order"));
+                }
+                let row_key = |item: &Value| -> Option<String> {
+                    item.get("$cid")
+                        .or_else(|| item.get("userTurnId"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                };
+                let mut ordered: Vec<String> = mq.iter().filter_map(row_key).collect();
+                let Some(active_pos) = mq
+                    .iter()
+                    .position(|item| cloud_queue_row_matches(item, queue_item_id, input_id))
+                else {
+                    return Ok(false);
+                };
+                let Some(active_id) = row_key(&mq[active_pos]) else {
+                    return Ok(false);
+                };
+                ordered.retain(|id| id != &active_id);
+                let insert_at = match before.as_deref() {
+                    Some(before_id) => {
+                        let Some(target_pos) = ordered.iter().position(|id| id == before_id) else {
+                            return Err(PortError::new(
+                                PortErrorKind::Conflict,
+                                "queue_move_target_missing",
+                            ));
+                        };
+                        target_pos
+                    }
+                    None => ordered.len(),
+                };
+                ordered.insert(insert_at, active_id);
+                ManageMessageQueueParams::Reorder {
+                    workspace_id: Some(ws.0.clone()),
+                    session_id: sid.0.clone(),
+                    ordered_ids: ordered,
+                }
+            }
+            LocalDraftChange::Send => ManageMessageQueueParams::Send {
+                workspace_id: Some(ws.0.clone()),
+                session_id: sid.0.clone(),
+                machine_id: target_machine_id.clone(),
+                item_id: queue_item_id.to_owned(),
+                user_id: user.0.clone(),
+                user_name: None,
+            },
+            LocalDraftChange::Promote {
+                interrupt_expected_turn_id,
+            } => {
+                if let Some(expected) = interrupt_expected_turn_id {
+                    if !active_processing_turn(&fields)
+                        .is_some_and(|active| is_active_turn(active, expected.0.as_str()))
+                    {
+                        return Ok(false);
+                    }
+                    let paused = row.get("paused").and_then(Value::as_bool) == Some(true);
+                    let cancel_req = json!({
+                        "sessionId": sid.0,
+                        "turnId": expected.0,
+                        "userId": user.0,
+                        "cancelId": crate::util::random_uuid_v4()?,
+                        "pauseInbox": false,
+                    });
+                    let cancel_reply = best_effort_feature_rpc(
+                        runtime,
+                        ws,
+                        &target_machine_id,
+                        "session/cancel",
+                        cancel_req,
+                    )
+                    .await
+                    .map_err(|err| {
+                        if err.kind == PortErrorKind::Timeout {
+                            PortError::new(
+                                PortErrorKind::Unavailable,
+                                "cloud promote interrupt unconfirmed",
+                            )
+                        } else {
+                            err
+                        }
+                    })?;
+                    let cancelled = cancel_reply["type"] == "session/cancel_response"
+                        && cancel_reply["sessionId"] == sid.0
+                        && cancel_reply["success"] == true;
+                    if !cancelled {
+                        return Ok(false);
+                    }
+                    if !paused {
+                        // Stable contract: leave the unpaused head durable so the owner promotes
+                        // it under its original id after the cancelled turn exits.
+                        return Ok(true);
+                    }
+                }
+                ManageMessageQueueParams::Send {
+                    workspace_id: Some(ws.0.clone()),
+                    session_id: sid.0.clone(),
+                    machine_id: target_machine_id,
+                    item_id: queue_item_id.to_owned(),
+                    user_id: user.0.clone(),
+                    user_name: None,
+                }
+            }
+        };
+
+        let raw = handle_roost_manage_message_queue(
+            runtime,
+            ws,
+            &ns,
+            sid,
+            &doc,
+            fields,
+            &catalog,
+            &sessions,
+            &params,
+            &SaveExtras::default(),
+            now_ms,
+        )
+        .await?;
+        map_mq_result_bool(raw)
+    }
+
+    /// Runs canonical `queue/edit` (`start`/`renew`/`save`/`cancel`) against a plaintext cloud
+    /// Roost session using `roost_mq::handle_roost_manage_message_queue` and CAS lease checks.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn next_plaintext_cloud_queue_edit(
+        self: &Arc<Self>,
+        ws: &WorkspaceId,
+        sid: &SessionId,
+        user: &UserId,
+        expected_machine_id: Option<&str>,
+        queue_item_id: &str,
+        input_id: &str,
+        edit: LocalDraftEdit,
+    ) -> PortResult<Value> {
+        self.next_plaintext_cloud_verify(ws, user).await?;
+        let runtime = self.runtime();
+        if runtime.workspace_read_only_for(ws) {
+            return Err(forbidden("cloud workspace read only"));
+        }
+        self.authorize_workspace_write(ws).await?;
+        self.authorize_roost_session(ws.clone(), sid.clone(), SessionAccess::Write)
+            .await?;
+
+        let (_, fields) = load_session_meta_fields_cas(runtime, ws, sid).await?;
+        ensure_writable_roost_meta(&fields)?;
+        let _ = ensure_target_machine(&fields, expected_machine_id)?;
+        assert_roost_write_allowed(runtime, ws, &fields, None).await?;
+
+        let (ns, catalog, sessions) = runtime.connected_write_context(ws, &user.0).await?;
+        if !sessions.is_remote_configured() || sessions.is_workspace_receive_halted() {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "cloud write remote unavailable",
+            ));
+        }
+        let doc = session_doc(&ns, sid);
+        let now_ms = now_epoch_ms(runtime);
+
+        let (_, root_val) = read_session_doc_root_strict(runtime, &ns, ws, sid).await?;
+        let mq = root_val
+            .get("mq")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let row = mq
+            .iter()
+            .find(|item| cloud_queue_row_matches(item, queue_item_id, input_id))
+            .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "draft missing"))?;
+        if !cloud_queue_row_owner_matches(row, &user.0) {
+            return Err(forbidden("queue item owner mismatch"));
+        }
+
+        let paused = row.get("paused").and_then(Value::as_bool) == Some(true);
+        let is_editing = row.get("isEditing").and_then(Value::as_bool) == Some(true);
+        let current_started_at = row.get("editingStartedAt").and_then(Value::as_u64);
+        let has_attachments = cloud_queue_row_has_media(row);
+        let has_quotes = cloud_queue_row_has_quotes(row);
+        let current_version = cloud_queue_item_version(row);
+        let current_text = cloud_queue_row_text(row);
+
+        match edit {
+            LocalDraftEdit::Start { .. } => {
+                if is_editing
+                    && current_started_at
+                        .is_some_and(|ts| now_ms.saturating_sub(ts) < CLOUD_QUEUE_EDIT_LEASE_MS)
+                {
+                    return Err(PortError::new(
+                        PortErrorKind::Conflict,
+                        "draft already being edited",
+                    ));
+                }
+                let raw = handle_roost_manage_message_queue(
+                    runtime,
+                    ws,
+                    &ns,
+                    sid,
+                    &doc,
+                    fields,
+                    &catalog,
+                    &sessions,
+                    &ManageMessageQueueParams::Lock {
+                        workspace_id: Some(ws.0.clone()),
+                        session_id: sid.0.clone(),
+                        item_id: queue_item_id.to_owned(),
+                    },
+                    &SaveExtras::default(),
+                    now_ms,
+                )
+                .await?;
+                if !map_mq_result_bool(raw)? {
+                    return Err(PortError::new(PortErrorKind::NotFound, "draft missing"));
+                }
+                Ok(json!({
+                    "queueItemId": queue_item_id,
+                    "inputId": input_id,
+                    "editing": true,
+                    "paused": paused,
+                    "text": current_text,
+                    "editingStartedAt": now_ms,
+                    "version": current_version,
+                    "hasAttachments": has_attachments,
+                    "hasQuotes": has_quotes,
+                }))
+            }
+            LocalDraftEdit::Renew {
+                expected_started_at,
+                ..
+            } => {
+                if !is_editing || current_started_at != Some(expected_started_at) {
+                    return Err(PortError::new(
+                        PortErrorKind::Conflict,
+                        "draft edit lease stale",
+                    ));
+                }
+                let raw = handle_roost_manage_message_queue(
+                    runtime,
+                    ws,
+                    &ns,
+                    sid,
+                    &doc,
+                    fields,
+                    &catalog,
+                    &sessions,
+                    &ManageMessageQueueParams::Lock {
+                        workspace_id: Some(ws.0.clone()),
+                        session_id: sid.0.clone(),
+                        item_id: queue_item_id.to_owned(),
+                    },
+                    &SaveExtras::default(),
+                    now_ms,
+                )
+                .await?;
+                if !map_mq_result_bool(raw)? {
+                    return Err(PortError::new(PortErrorKind::NotFound, "draft missing"));
+                }
+                Ok(json!({
+                    "queueItemId": queue_item_id,
+                    "inputId": input_id,
+                    "editing": true,
+                    "paused": paused,
+                    "editingStartedAt": now_ms,
+                    "version": current_version,
+                    "hasAttachments": has_attachments,
+                    "hasQuotes": has_quotes,
+                }))
+            }
+            LocalDraftEdit::Cancel {
+                expected_started_at,
+                ..
+            } => {
+                if !is_editing || current_started_at != Some(expected_started_at) {
+                    return Err(PortError::new(
+                        PortErrorKind::Conflict,
+                        "draft edit lease stale",
+                    ));
+                }
+                let raw = handle_roost_manage_message_queue(
+                    runtime,
+                    ws,
+                    &ns,
+                    sid,
+                    &doc,
+                    fields,
+                    &catalog,
+                    &sessions,
+                    &ManageMessageQueueParams::Unlock {
+                        workspace_id: Some(ws.0.clone()),
+                        session_id: sid.0.clone(),
+                        item_id: queue_item_id.to_owned(),
+                    },
+                    &SaveExtras::default(),
+                    now_ms,
+                )
+                .await?;
+                if !map_mq_result_bool(raw)? {
+                    return Err(PortError::new(PortErrorKind::NotFound, "draft missing"));
+                }
+                Ok(json!({
+                    "queueItemId": queue_item_id,
+                    "inputId": input_id,
+                    "editing": false,
+                    "paused": paused,
+                    "hasAttachments": has_attachments,
+                    "hasQuotes": has_quotes,
+                }))
+            }
+            LocalDraftEdit::Save {
+                expected_started_at,
+                expected_version,
+                content,
+                ..
+            } => {
+                if !is_editing || current_started_at != Some(expected_started_at) {
+                    return Err(PortError::new(
+                        PortErrorKind::Conflict,
+                        "draft edit lease stale",
+                    ));
+                }
+                if current_version != expected_version {
+                    return Err(PortError::new(
+                        PortErrorKind::Conflict,
+                        "draft version stale",
+                    ));
+                }
+                let quotes = content
+                    .quotes
+                    .map(|qs| {
+                        qs.into_iter()
+                            .map(|q| {
+                                serde_json::from_value::<MessageQuoteInput>(q).map_err(|_| {
+                                    PortError::new(PortErrorKind::InvalidInput, "invalid_quote")
+                                })
+                            })
+                            .collect::<PortResult<Vec<_>>>()
+                    })
+                    .transpose()?;
+                let (retained_ids, attachment_blocks) = match content.input_blocks {
+                    Some(blocks) => {
+                        let non_text: Vec<Value> = blocks
+                            .into_iter()
+                            .filter(|b| b.get("type").and_then(Value::as_str) != Some("text"))
+                            .collect();
+                        (Some(Vec::new()), Some(non_text))
+                    }
+                    None => (None, None),
+                };
+                let (config_changed, model_id, mode_id, config_option_values, agent_role_id) =
+                    match content.run_config.as_ref().and_then(Value::as_object) {
+                        Some(cfg) => (
+                            Some(true),
+                            cfg.get("modelId")
+                                .and_then(Value::as_str)
+                                .map(|s| ClearableString {
+                                    value: Some(s.to_owned()),
+                                }),
+                            cfg.get("modeId")
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned),
+                            cfg.get("configOptionValues")
+                                .and_then(Value::as_object)
+                                .cloned(),
+                            cfg.get("agentRoleId").and_then(Value::as_str).map(|s| {
+                                ClearableString {
+                                    value: Some(s.to_owned()),
+                                }
+                            }),
+                        ),
+                        None => (Some(false), None, None, None, None),
+                    };
+                let raw = handle_roost_manage_message_queue(
+                    runtime,
+                    ws,
+                    &ns,
+                    sid,
+                    &doc,
+                    fields,
+                    &catalog,
+                    &sessions,
+                    &ManageMessageQueueParams::Save {
+                        workspace_id: Some(ws.0.clone()),
+                        session_id: sid.0.clone(),
+                        item_id: queue_item_id.to_owned(),
+                        user_id: user.0.clone(),
+                        user_name: None,
+                        text: content.text.clone(),
+                        quotes,
+                        retained_ids,
+                        attachment_blocks,
+                        config_changed,
+                        model_id,
+                        mode_id,
+                        reasoning_effort: None,
+                        reasoning_effort_config_id: None,
+                        config_option_values,
+                        agent_role_id,
+                    },
+                    &SaveExtras::default(),
+                    now_ms,
+                )
+                .await?;
+                if !map_mq_result_bool(raw)? {
+                    return Err(PortError::new(PortErrorKind::NotFound, "draft missing"));
+                }
+                let (_, fresh_root) = read_session_doc_root(&doc, ReadMode::LocalOnly).await?;
+                let fresh_row = fresh_root
+                    .get("mq")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| {
+                        arr.iter()
+                            .find(|item| cloud_queue_row_matches(item, queue_item_id, input_id))
+                    });
+                let next_version = fresh_row
+                    .map(cloud_queue_item_version)
+                    .unwrap_or(current_version);
+                let next_text = fresh_row.map(cloud_queue_row_text).unwrap_or(content.text);
+                let next_has_attachments = fresh_row
+                    .map(cloud_queue_row_has_media)
+                    .unwrap_or(has_attachments);
+                let next_has_quotes = fresh_row
+                    .map(cloud_queue_row_has_quotes)
+                    .unwrap_or(has_quotes);
+                Ok(json!({
+                    "queueItemId": queue_item_id,
+                    "inputId": input_id,
+                    "editing": false,
+                    "paused": paused,
+                    "text": next_text,
+                    "version": next_version,
+                    "operationId": content.operation_id,
+                    "hasAttachments": next_has_attachments,
+                    "hasQuotes": next_has_quotes,
+                }))
+            }
         }
     }
 }

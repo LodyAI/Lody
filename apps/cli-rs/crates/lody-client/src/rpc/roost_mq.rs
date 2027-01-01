@@ -529,7 +529,7 @@ fn meta_turn_settled_exact(fields: &BTreeMap<String, Value>, turn_id: &str) -> b
 
 /// Entrypoint for all 6 Roost `manageMessageQueue` actions (`REQ-WRITE-07`, `REQ-WRITE-10`).
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn handle_roost_manage_message_queue(
+pub(crate) async fn handle_roost_manage_message_queue(
     runtime: &LodyClientRuntime,
     ws: &WorkspaceId,
     ns: &Namespace,

@@ -887,6 +887,7 @@ async fn cloud_canonical_plaintext_full_lifecycle_live_watch_fence_and_cold_rest
                 ("id", json!("m_remote_a")),
                 ("ownerUserId", json!("cloud-user-1")),
                 ("name", json!("MacBook Pro")),
+                ("protocolCapabilities", json!({ "sessionHistory": 5 })),
             ],
         );
         add_doc(
@@ -1557,7 +1558,7 @@ async fn cloud_canonical_plaintext_full_lifecycle_live_watch_fence_and_cold_rest
                     target: Target {
                         workspace_id: ws_plain.clone(),
                         session_id: sid_roost.clone(),
-                        machine_id: attached.machine_id.clone(),
+                        machine_id: MachineId("m_remote_a".to_owned()),
                     },
                     input_id: InputId(user_turn_1.to_owned()),
                 }),
@@ -1577,7 +1578,7 @@ async fn cloud_canonical_plaintext_full_lifecycle_live_watch_fence_and_cold_rest
                     target: Target {
                         workspace_id: ws_plain.clone(),
                         session_id: sid_roost.clone(),
-                        machine_id: attached.machine_id.clone(),
+                        machine_id: MachineId("m_remote_a".to_owned()),
                     },
                     input_id: InputId("99999999-9999-4999-8999-999999999999".to_owned()),
                 }),
@@ -1587,6 +1588,32 @@ async fn cloud_canonical_plaintext_full_lifecycle_live_watch_fence_and_cold_rest
         .await;
     assert!(receipt_missing.get("error").is_none(), "{receipt_missing}");
     assert_eq!(receipt_missing["result"]["result"], json!("unknown"));
+
+    // Cross-machine fence: a mismatched target machine_id must be rejected instead of
+    // silently routing to the session's authoritative remote machine.
+    let receipt_wrong_machine = ui
+        .request(
+            185,
+            METHOD_VIEW_READ,
+            serde_json::to_value(Read::Point(PointRead {
+                query: PointQuery::InputReceipt(InputKey {
+                    target: Target {
+                        workspace_id: ws_plain.clone(),
+                        session_id: sid_roost.clone(),
+                        machine_id: MachineId("m_remote_b".to_owned()),
+                    },
+                    input_id: InputId(user_turn_1.to_owned()),
+                }),
+            }))
+            .expect("receipt wrong machine"),
+        )
+        .await;
+    assert_rpc_err(
+        &receipt_wrong_machine,
+        error_codes::UNAUTHORIZED,
+        "unauthorized",
+        "mismatched machine_id must be rejected on plaintext cloud inputReceipt",
+    );
 
     // 6. Legacy cloud Loro session history returns honest Unsupported (keeps LoroDoc reader).
     let loro_hist_resp = ui
@@ -1620,7 +1647,7 @@ async fn cloud_canonical_plaintext_full_lifecycle_live_watch_fence_and_cold_rest
                 target: Target {
                     workspace_id: ws_plain.clone(),
                     session_id: sid_roost.clone(),
-                    machine_id: attached.machine_id.clone(),
+                    machine_id: MachineId("m_remote_a".to_owned()),
                 },
                 expected_turn_id: TurnId(user_turn_1.to_owned()),
             })
@@ -1631,6 +1658,256 @@ async fn cloud_canonical_plaintext_full_lifecycle_live_watch_fence_and_cold_rest
     assert_eq!(
         stop_resp["result"]["result"],
         serde_json::to_value(StopOutcome::Stale).expect("stale")
+    );
+
+    let stop_wrong_machine = ui
+        .request(
+            205,
+            METHOD_TURN_STOP,
+            serde_json::to_value(StopTurn {
+                target: Target {
+                    workspace_id: ws_plain.clone(),
+                    session_id: sid_roost.clone(),
+                    machine_id: MachineId("m_desktop".to_owned()),
+                },
+                expected_turn_id: TurnId(user_turn_1.to_owned()),
+            })
+            .expect("stop wrong machine"),
+        )
+        .await;
+    assert_rpc_err(
+        &stop_wrong_machine,
+        error_codes::UNAUTHORIZED,
+        "unauthorized",
+        "mismatched machine_id must be rejected on plaintext cloud turn/stop",
+    );
+
+    // 7b. input/submit interruptAndSend validates expected_turn_id and target machine,
+    //     and passes the unsupported + capability gates (offline fake has no remote Streams,
+    //     so `connected_write_context` fails closed with Unauthorized rather than Unsupported).
+    let interrupt_stale = ui
+        .request(
+            206,
+            METHOD_INPUT_SUBMIT,
+            serde_json::to_value(Submit {
+                target: Target {
+                    workspace_id: ws_plain.clone(),
+                    session_id: sid_roost.clone(),
+                    machine_id: MachineId("m_remote_a".to_owned()),
+                },
+                input_id: InputId("45454545-4545-4545-8545-454545454545".to_owned()),
+                text: "interrupt stale".to_owned(),
+                mode: SendMode::InterruptAndSend {
+                    expected_turn_id: TurnId(user_turn_1.to_owned()),
+                },
+                attachments: Vec::new(),
+                quotes: Vec::new(),
+                run_config: None,
+                create_session: None,
+            })
+            .expect("interrupt stale"),
+        )
+        .await;
+    assert_rpc_err(
+        &interrupt_stale,
+        error_codes::UNAUTHORIZED,
+        "unauthorized",
+        "offline fake backend must pass unsupported/capability gates and fail closed at connected_write_context",
+    );
+
+    let interrupt_wrong_machine = ui
+        .request(
+            207,
+            METHOD_INPUT_SUBMIT,
+            serde_json::to_value(Submit {
+                target: Target {
+                    workspace_id: ws_plain.clone(),
+                    session_id: sid_roost.clone(),
+                    machine_id: MachineId("m_remote_b".to_owned()),
+                },
+                input_id: InputId("46464646-4646-4646-8646-464646464646".to_owned()),
+                text: "interrupt wrong machine".to_owned(),
+                mode: SendMode::InterruptAndSend {
+                    expected_turn_id: TurnId(user_turn_1.to_owned()),
+                },
+                attachments: Vec::new(),
+                quotes: Vec::new(),
+                run_config: None,
+                create_session: None,
+            })
+            .expect("interrupt wrong machine"),
+        )
+        .await;
+    assert_rpc_err(
+        &interrupt_wrong_machine,
+        error_codes::UNAUTHORIZED,
+        "unauthorized",
+        "mismatched machine_id must be rejected on plaintext cloud interruptAndSend",
+    );
+
+    // 7c. Queue submit and queue/{move,withdraw,promote,edit} pass the unsupported gate
+    //     on plaintext cloud Roost sessions and reject wrong machine_id with Unauthorized.
+    for (q_id, q_method, q_params) in [
+        (
+            210,
+            METHOD_INPUT_SUBMIT,
+            serde_json::to_value(Submit {
+                target: Target {
+                    workspace_id: ws_plain.clone(),
+                    session_id: sid_roost.clone(),
+                    machine_id: MachineId("m_remote_a".to_owned()),
+                },
+                input_id: InputId("44444444-4444-4444-8444-444444444444".to_owned()),
+                text: "queued item".to_owned(),
+                mode: SendMode::Queue {},
+                attachments: Vec::new(),
+                quotes: Vec::new(),
+                run_config: None,
+                create_session: None,
+            })
+            .expect("queue submit"),
+        ),
+        (
+            211,
+            lody_app_protocol::METHOD_QUEUE_MOVE,
+            json!({
+                "target": { "workspaceId": ws_plain.0, "sessionId": sid_roost.0, "machineId": "m_remote_a" },
+                "queueItemId": "q-1",
+                "inputId": "44444444-4444-4444-8444-444444444444",
+            }),
+        ),
+        (
+            212,
+            lody_app_protocol::METHOD_QUEUE_WITHDRAW,
+            json!({
+                "target": { "workspaceId": ws_plain.0, "sessionId": sid_roost.0, "machineId": "m_remote_a" },
+                "queueItemId": "q-1",
+                "inputId": "44444444-4444-4444-8444-444444444444",
+            }),
+        ),
+        (
+            213,
+            lody_app_protocol::METHOD_QUEUE_PROMOTE,
+            json!({
+                "target": { "workspaceId": ws_plain.0, "sessionId": sid_roost.0, "machineId": "m_remote_a" },
+                "queueItemId": "q-1",
+                "inputId": "44444444-4444-4444-8444-444444444444",
+            }),
+        ),
+        (
+            214,
+            lody_app_protocol::METHOD_QUEUE_EDIT,
+            json!({
+                "target": { "workspaceId": ws_plain.0, "sessionId": sid_roost.0, "machineId": "m_remote_a" },
+                "queueItemId": "q-1",
+                "inputId": "44444444-4444-4444-8444-444444444444",
+                "action": "start",
+            }),
+        ),
+    ] {
+        let resp = ui.request(q_id, q_method, q_params).await;
+        assert_rpc_err(&resp, error_codes::UNAUTHORIZED, "unauthorized", q_method);
+    }
+
+    // 7d. Attachment staging works on plaintext cloud Roost sessions without local
+    //     agent runtime, scoped to the session's remote machineId; submit returns
+    //     Unsupported honestly when no cloud attachment uploader is configured.
+    let att_input_id = "55555555-5555-4555-8555-555555555555";
+    let att_bytes = b"hello";
+    let begin_resp = ui
+        .request(
+            220,
+            lody_app_protocol::METHOD_ATTACHMENT_STAGE,
+            json!({
+                "op": "begin",
+                "workspaceId": ws_plain.0,
+                "sessionId": sid_roost.0,
+                "inputId": att_input_id,
+                "text": "",
+                "mode": "send",
+                "attachments": [{
+                    "kind": "file",
+                    "fileName": "hello.txt",
+                    "mimeType": "text/plain",
+                    "sizeBytes": att_bytes.len(),
+                }],
+            }),
+        )
+        .await;
+    assert_eq!(
+        begin_resp.get("result").and_then(|r| r.get("ready")),
+        Some(&json!(false)),
+        "begin response: {begin_resp}"
+    );
+    let chunk_resp = ui
+        .request(
+            221,
+            lody_app_protocol::METHOD_ATTACHMENT_STAGE,
+            json!({
+                "op": "chunk",
+                "workspaceId": ws_plain.0,
+                "sessionId": sid_roost.0,
+                "inputId": att_input_id,
+                "index": 0,
+                "offset": 0,
+                "base64": base64::engine::general_purpose::STANDARD.encode(att_bytes),
+            }),
+        )
+        .await;
+    assert_eq!(
+        chunk_resp.get("result").and_then(|r| r.get("ready")),
+        Some(&json!(true)),
+        "chunk response: {chunk_resp}"
+    );
+    let submit_att_resp = ui
+        .request(
+            222,
+            METHOD_INPUT_SUBMIT,
+            serde_json::to_value(Submit {
+                target: Target {
+                    workspace_id: ws_plain.clone(),
+                    session_id: sid_roost.clone(),
+                    machine_id: MachineId("m_remote_a".to_owned()),
+                },
+                input_id: InputId(att_input_id.to_owned()),
+                text: String::new(),
+                mode: SendMode::Send {},
+                attachments: vec![lody_app_protocol::next::Attachment {
+                    kind: lody_app_protocol::next::AttachmentKind::File,
+                    file_name: "hello.txt".to_owned(),
+                    mime_type: "text/plain".to_owned(),
+                    size_bytes: att_bytes.len() as u64,
+                }],
+                quotes: Vec::new(),
+                run_config: None,
+                create_session: None,
+            })
+            .expect("attachment submit"),
+        )
+        .await;
+    assert_rpc_err(
+        &submit_att_resp,
+        error_codes::UNAVAILABLE,
+        "unsupported",
+        "attachment submit without cloud uploader",
+    );
+    let cancel_att_resp = ui
+        .request(
+            223,
+            lody_app_protocol::METHOD_ATTACHMENT_CANCEL,
+            json!({
+                "workspaceId": ws_plain.0,
+                "sessionId": sid_roost.0,
+                "inputId": att_input_id,
+            }),
+        )
+        .await;
+    assert_eq!(
+        cancel_att_resp
+            .get("result")
+            .and_then(|r| r.get("canceled")),
+        Some(&json!(true)),
+        "cancel response: {cancel_att_resp}"
     );
 
     // 8. Unsupported Round-1 cloud queries & mutations fail honestly with Unsupported (-32005).
@@ -1649,25 +1926,6 @@ async fn cloud_canonical_plaintext_full_lifecycle_live_watch_fence_and_cold_rest
                 },
             }))
             .expect("schedules"),
-        ),
-        (
-            22,
-            METHOD_INPUT_SUBMIT,
-            serde_json::to_value(Submit {
-                target: Target {
-                    workspace_id: ws_plain.clone(),
-                    session_id: sid_roost.clone(),
-                    machine_id: attached.machine_id.clone(),
-                },
-                input_id: InputId("44444444-4444-4444-8444-444444444444".to_owned()),
-                text: "queued item".to_owned(),
-                mode: SendMode::Queue {},
-                attachments: Vec::new(),
-                quotes: Vec::new(),
-                run_config: None,
-                create_session: None,
-            })
-            .expect("queue submit"),
         ),
         (
             23,

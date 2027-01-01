@@ -7817,13 +7817,8 @@ export const SessionChatInterface = memo(
             if (!current) return;
             item = current as MessageQueueItem;
           }
-          const isLocalWs =
-            runtime?.workspaceId === 'local' || Boolean(runtime?.workspaceId.startsWith('lw_'));
           const canonicalInput =
-            runtime &&
-            isLocalWs &&
-            runtime.contentMode !== 'e2ee' &&
-            session.historyBackend === 'roost'
+            runtime && runtime.contentMode !== 'e2ee' && session.historyBackend === 'roost'
               ? getCanonicalWorkspaceTransportProvider()?.createInputTransport?.(
                   runtime.workspaceId
                 )
@@ -7999,13 +7994,8 @@ export const SessionChatInterface = memo(
     const tryRemoveQueueItem = useCallback(
       async (itemId: string) => {
         try {
-          const isLocalWs =
-            runtime?.workspaceId === 'local' || Boolean(runtime?.workspaceId.startsWith('lw_'));
           const canonicalInput =
-            runtime &&
-            isLocalWs &&
-            runtime.contentMode !== 'e2ee' &&
-            session.historyBackend === 'roost'
+            runtime && runtime.contentMode !== 'e2ee' && session.historyBackend === 'roost'
               ? getCanonicalWorkspaceTransportProvider()?.createInputTransport?.(
                   runtime.workspaceId
                 )

@@ -58,10 +58,25 @@ export function canUseCanonicalInputForSend(args: {
   if (args.historyBackend !== 'roost') return false;
   if (args.queueReplace) return false;
   if (!args.transport.cloudDirectOnly) return true;
-  if (args.creation || args.queue) return false;
-  if (args.attachments && args.attachments.length > 0) return false;
+  if (args.creation) return false;
+  if (
+    args.attachments &&
+    args.attachments.some((attachment) => {
+      if (!attachment || typeof attachment !== 'object') return true;
+      const source = (attachment as { source?: unknown }).source;
+      return !(
+        source instanceof Blob ||
+        (source !== null &&
+          typeof source === 'object' &&
+          typeof (source as Blob).arrayBuffer === 'function')
+      );
+    })
+  ) {
+    return false;
+  }
   if (args.delivery.kind === 'guide') return true;
-  if (args.delivery.kind === 'dispatch' && !args.delivery.interruptTurnId) return true;
+  if (args.delivery.kind === 'dispatch') return true;
+  if (args.delivery.kind === 'queue') return true;
   return false;
 }
 
@@ -290,6 +305,7 @@ export function createWorkspaceAcceptedInputs(args: {
         if (send.entry.userId !== args.accountId)
           throw new SessionInputNotSentError(text('sessions.sendError'));
       }
+      return send.targetMachineId ?? target;
     };
 
     const isCanonicalVisible = (
@@ -349,7 +365,7 @@ export function createWorkspaceAcceptedInputs(args: {
       paused: args.paused,
       listPending: async () => [],
       submit: async (send, signal) => {
-        await validateCanonicalTarget(send);
+        const targetMachineId = await validateCanonicalTarget(send);
         const messageText = extractCanonicalText(send);
         const { mode, expectedTurnId } = mapCanonicalDelivery(send.delivery);
         const runConfig = extractCanonicalTurnRunConfig(
@@ -404,6 +420,7 @@ export function createWorkspaceAcceptedInputs(args: {
           return await transport.submit(
             {
               sessionId: send.sessionId,
+              ...(targetMachineId ? { machineId: targetMachineId } : {}),
               inputId: send.id,
               text: messageText,
               mode,
@@ -754,9 +771,9 @@ export function createWorkspaceAcceptedInputs(args: {
     return legacyOwner;
   }
 
-  // Plaintext cloud hybrid: direct Send/Steer on existing Roost sessions without
-  // attachments go through canonical `input/submit` + `inputReceipt`, while
-  // creation, attachments, queueing, and interrupt-and-send stay on `legacyOwner`.
+  // Plaintext cloud hybrid: Send/Steer/Queue/InterruptAndSend (including raw-source
+  // attachments) on existing Roost sessions go through canonical `input/submit`, while
+  // creation, ready-only attachments, and legacy/e2ee sessions stay on `legacyOwner`.
   const canonicalOwner = buildCanonicalOwner(canonicalInput, { drainLegacyIdb: false });
   const listeners = new Set<() => void>();
   let mergedSnapshot: readonly PendingSessionSend[] = [];
