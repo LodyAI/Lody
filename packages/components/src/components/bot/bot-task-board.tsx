@@ -98,6 +98,7 @@ import {
 } from './bot-task-board-model';
 import { BotTaskBoardList, BotTaskBoardListRow, BotTaskSubtasks } from './bot-task-board-row';
 import { ProjectTaskRow } from './bot-task-board-task-row';
+import { BotKanbanSection } from './bot-kanban-section';
 
 const styles = stylex.create({
   column: {
@@ -1074,6 +1075,7 @@ export function BotTaskBoard({
   return (
     <BotTaskBoardView
       board={board}
+      botId={primaryBot?.id}
       botName={botDisplayName}
       taskContextByKey={taskContextByKey}
       outgoingCollabRequests={outgoingCollabRequests}
@@ -1162,6 +1164,7 @@ function BotTaskTreeRows({
 /** Pure presentation of the Task Card board — also mounted by Storybook. */
 export function BotTaskBoardView({
   board,
+  botId,
   botName = DEFAULT_BOT_NAME,
   taskContextByKey,
   outgoingCollabRequests = [],
@@ -1181,6 +1184,7 @@ export function BotTaskBoardView({
   hideTitle = false,
 }: {
   board: BotTaskBoardData;
+  botId?: BotId | null;
   botName?: string;
   taskContextByKey?: ReadonlyMap<string, BotTaskConversationContext> | null;
   outgoingCollabRequests?: readonly BotTaskBoardCollabItem[];
@@ -1239,6 +1243,13 @@ export function BotTaskBoardView({
           </p>
         </div>
       ) : null}
+
+      <BotKanbanSection
+        botId={botId}
+        onOpenSession={onOpenSession}
+        onOpenPr={onOpenPr}
+        onSendCoordinatorPrompt={onSendCoordinatorPrompt}
+      />
 
       <BotTaskBoardCollabSection
         items={outgoingCollabRequests}

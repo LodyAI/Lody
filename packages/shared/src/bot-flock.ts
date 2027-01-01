@@ -587,6 +587,67 @@ export const deleteBotTicketFromBotFlock = (
   return true;
 };
 
+export const applyBotBoardFlockEvents = (
+  previous: Readonly<Record<string, BotBoardDoc>>,
+  events: readonly BotFlockScanRow[]
+): Readonly<Record<string, BotBoardDoc>> => {
+  let next: Record<string, BotBoardDoc> | null = null;
+  const mutable = (): Record<string, BotBoardDoc> => {
+    next ??= { ...previous };
+    return next;
+  };
+  for (const event of events) {
+    if (event.key.length !== 2 || event.key[0] !== 'board' || typeof event.key[1] !== 'string') {
+      continue;
+    }
+    const boardId = normalizeBotBoardEntityId(event.key[1]);
+    if (!boardId) continue;
+    const current = next ?? previous;
+    const doc = event.value === undefined ? undefined : normalizeBotBoardDoc(event.value, boardId);
+    if (!doc) {
+      if (Object.prototype.hasOwnProperty.call(current, boardId)) {
+        delete mutable()[boardId];
+      }
+      continue;
+    }
+    if (!jsonEqual(current[boardId], doc)) {
+      mutable()[boardId] = doc;
+    }
+  }
+  return next ?? previous;
+};
+
+export const applyBotTicketFlockEvents = (
+  previous: Readonly<Record<string, BotTicketDoc>>,
+  events: readonly BotFlockScanRow[]
+): Readonly<Record<string, BotTicketDoc>> => {
+  let next: Record<string, BotTicketDoc> | null = null;
+  const mutable = (): Record<string, BotTicketDoc> => {
+    next ??= { ...previous };
+    return next;
+  };
+  for (const event of events) {
+    if (event.key.length !== 2 || event.key[0] !== 'ticket' || typeof event.key[1] !== 'string') {
+      continue;
+    }
+    const ticketId = normalizeBotBoardEntityId(event.key[1]);
+    if (!ticketId) continue;
+    const current = next ?? previous;
+    const doc =
+      event.value === undefined ? undefined : normalizeBotTicketDoc(event.value, ticketId);
+    if (!doc) {
+      if (Object.prototype.hasOwnProperty.call(current, ticketId)) {
+        delete mutable()[ticketId];
+      }
+      continue;
+    }
+    if (!jsonEqual(current[ticketId], doc)) {
+      mutable()[ticketId] = doc;
+    }
+  }
+  return next ?? previous;
+};
+
 export const readBotWatchedPrsFromBotFlock = (
   flock: BotFlockReadable
 ): Record<string, BotWatchedPrDoc> => {

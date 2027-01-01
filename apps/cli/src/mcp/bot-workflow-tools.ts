@@ -185,11 +185,16 @@ const TicketInputSchema = z
       'update',
       'delete',
       'claim',
+      'release',
       'dispatch',
+      'move',
       'add_dependency',
       'remove_dependency',
     ]),
     boardId: z.string().trim().min(1).max(128),
+    targetBoardId: z.string().trim().min(1).max(128).optional(),
+    targetStatusId: z.string().trim().min(1).max(128).optional(),
+    targetFolderId: z.string().trim().min(1).max(128).optional(),
     ticketId: z.string().trim().min(1).max(128).optional(),
     prerequisiteId: z.string().trim().min(1).max(128).optional(),
     title: z.string().trim().min(1).max(160).optional(),
@@ -902,6 +907,77 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
                 }
                 const deleted = deleteBotTicketFromBotFlock(flock, ticketId);
                 return { ok: true as const, ticketId, deleted };
+              }
+
+              if (args.action === 'release') {
+                if (current.dispatchState === 'idle' && !current.sessionId) {
+                  throw new Error(`Ticket ${ticketId} is not currently claimed or dispatched`);
+                }
+                const nextTicket: BotTicketDoc = {
+                  ...current,
+                  dispatchState: 'idle',
+                  updatedAt: now,
+                };
+                delete (nextTicket as { sessionId?: SessionId }).sessionId;
+                writeBotTicketToBotFlock(flock, nextTicket);
+                return { ok: true as const, ticket: nextTicket };
+              }
+
+              if (args.action === 'move') {
+                const targetBoardId = normalizeBotBoardEntityId(args.targetBoardId);
+                if (!targetBoardId) throw new Error('targetBoardId is required for move');
+                if (targetBoardId === board.id) {
+                  throw new Error('targetBoardId must be different from boardId');
+                }
+                const targetBoard = readBotBoardsFromBotFlock(flock)[targetBoardId];
+                if (!targetBoard) throw new Error(`Target board not found: ${targetBoardId}`);
+                const defaultTargetStatus =
+                  targetBoard.statuses.find((s) => s.category === 'unstarted') ??
+                  targetBoard.statuses[0]!;
+                const nextStatusId = args.targetStatusId ?? defaultTargetStatus.id;
+                if (!targetBoard.statuses.some((s) => s.id === nextStatusId)) {
+                  throw new Error(`Unknown targetStatusId: ${nextStatusId}`);
+                }
+                if (
+                  args.targetFolderId &&
+                  !targetBoard.folders.some((f) => f.id === args.targetFolderId)
+                ) {
+                  throw new Error(`Unknown targetFolderId: ${args.targetFolderId}`);
+                }
+                // Strip moved ticket from old board sibling prerequisites and keep only target-board prerequisites.
+                const targetBoardTicketIds = new Set(
+                  Object.values(allTickets)
+                    .filter((t) => t.boardId === targetBoardId)
+                    .map((t) => t.id)
+                );
+                for (const sibling of Object.values(allTickets)) {
+                  if (
+                    sibling.id !== ticketId &&
+                    sibling.boardId === board.id &&
+                    sibling.prerequisiteIds.includes(ticketId)
+                  ) {
+                    writeBotTicketToBotFlock(flock, {
+                      ...sibling,
+                      prerequisiteIds: sibling.prerequisiteIds.filter((id) => id !== ticketId),
+                      updatedAt: now,
+                    });
+                  }
+                }
+                const nextTicket: BotTicketDoc = {
+                  ...current,
+                  boardId: targetBoardId,
+                  statusId: nextStatusId,
+                  prerequisiteIds: current.prerequisiteIds.filter((id) =>
+                    targetBoardTicketIds.has(id)
+                  ),
+                  ...(args.targetFolderId ? { folderId: args.targetFolderId } : {}),
+                  updatedAt: now,
+                };
+                if (!args.targetFolderId) {
+                  delete (nextTicket as { folderId?: string }).folderId;
+                }
+                writeBotTicketToBotFlock(flock, nextTicket);
+                return { ok: true as const, ticket: nextTicket };
               }
 
               if (args.action === 'claim' || args.action === 'dispatch') {
