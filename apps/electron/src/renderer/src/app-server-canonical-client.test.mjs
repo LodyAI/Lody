@@ -3500,3 +3500,96 @@ test('createWorkspaceDataTransport probes unsupported view kinds once per client
 
   srv.close()
 })
+
+void test('runWatchRefresh preserves active watch on superseded stale error and emits invalidated on unauthorized', async () => {
+  const srv = setupBridge()
+  const wasm = createHarnessWasm()
+  let watchId = 0
+  const refreshMsgs = []
+  srv.setHandler((msg) => {
+    if (msg.method === METHOD_WORKSPACE_ATTACH) {
+      srv.reply(msg.id, {
+        scopeId: 77,
+        workspaceId: 'ws_refresh_race',
+        machineId: 'm-1',
+        userId: 'u-1',
+        capabilities: {
+          history: true,
+          inputSubmit: true,
+          inputReceipt: true,
+          turnStop: true,
+          pageReplace: true
+        }
+      })
+      return
+    }
+    if (msg.method === METHOD_VIEW_WATCH) {
+      watchId = msg.id
+      srv.reply(msg.id, {
+        scopeId: 77,
+        push: { frames: 2, bytes: 4096, replace: true },
+        page: makeWirePage(1, [{ id: 'm1', text: 'first' }])
+      })
+      return
+    }
+    if (msg.method === METHOD_VIEW_READ && msg.params?.watchId === watchId) {
+      refreshMsgs.push(msg)
+      return
+    }
+    srv.reply(msg.id, {})
+  })
+
+  const events = []
+  const client = createCanonicalWorkspaceClient({
+    bridge: srv.bridge,
+    wasm,
+    workspaceId: 'ws_refresh_race'
+  })
+  await client.attach()
+  await client.watch(
+    { kind: 'history', workspaceId: 'ws_refresh_race', sessionId: 's1', projection: 'turns' },
+    { at: 'tail', rows: 24, bytes: 4096 },
+    (ev) => events.push(ev)
+  )
+
+  // Fire refresh #1, then supersede it with refresh #2 before #1 rejects stale.
+  srv.notify(METHOD_VIEW_CHANGED, { watchId, seq: 1, state: 'dirty' })
+  await new Promise((r) => setImmediate(r))
+  srv.notify(METHOD_VIEW_CHANGED, { watchId, seq: 2, state: 'dirty' })
+  await new Promise((r) => setImmediate(r))
+  assert.equal(refreshMsgs.length, 2)
+
+  srv.replyError(refreshMsgs[0].id, -32004, 'stale', { code: 'stale' })
+  await new Promise((r) => setImmediate(r))
+  assert.equal(
+    events.some((e) => e.kind === 'closed' || e.kind === 'invalidated'),
+    false,
+    'superseded refresh stale error must not close active watch'
+  )
+
+  // Refresh #2 still completes cleanly and replaces page.
+  srv.reply(refreshMsgs[1].id, {
+    scopeId: 77,
+    page: makeWirePage(2, [
+      { id: 'm1', text: 'first' },
+      { id: 'm2', text: 'second' }
+    ])
+  })
+  await new Promise((r) => setImmediate(r))
+  assert.equal(
+    events.some((e) => e.kind === 'replacePage'),
+    true
+  )
+
+  // Unauthorized on active refresh must emit `invalidated`, not retryable `closed`.
+  srv.notify(METHOD_VIEW_CHANGED, { watchId, seq: 3, state: 'dirty' })
+  await new Promise((r) => setImmediate(r))
+  assert.equal(refreshMsgs.length, 3)
+  srv.replyError(refreshMsgs[2].id, -32006, 'unauthorized', { code: 'unauthorized' })
+  await new Promise((r) => setImmediate(r))
+  const terminal = events.at(-1)
+  assert.equal(terminal?.kind, 'invalidated')
+  assert.equal(terminal?.scopeId, 77)
+
+  srv.close()
+})

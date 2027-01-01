@@ -1726,4 +1726,331 @@ describe('createCanonicalNextHistoryReader', () => {
     obs.unsubscribe();
     reader.dispose();
   });
+
+  it('recovers from stale watch close during loadOlder pagination without losing pages or duplicating rows', async () => {
+    vi.useFakeTimers();
+    try {
+      const turns = Array.from({ length: 10 }, (_, idx) => ({
+        row: makeTurnRow(`t-${idx + 1}`, idx + 1, `msg ${idx + 1}`, {
+          role: (idx % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+        }),
+        blocks: [{ index: 0, kind: 'markdown', text: `msg ${idx + 1}` }],
+      }));
+      const fake = createFakeTransport(turns);
+      const emitters: ((event: NextHistoryWatchEvent) => void)[] = [];
+      let watchCalls = 0;
+      const transport: CanonicalHistoryTransport = {
+        ...fake.transport,
+        async watchHistory(params, onEvent) {
+          watchCalls += 1;
+          emitters.push(onEvent);
+          const page = await fake.transport.readHistoryPage({
+            workspaceId: params.workspaceId,
+            sessionId: params.sessionId,
+            projection: params.projection,
+            at: 'tail',
+            rows: params.rows,
+            bytes: params.bytes,
+          });
+          queueMicrotask(() => onEvent({ kind: 'snapshot', page }));
+          return { close: () => {} };
+        },
+      };
+
+      const reader = createCanonicalNextHistoryReader({
+        workspaceId: WORKSPACE_ID,
+        sessionId: SESSION_ID,
+        transport,
+        initialWatchRows: 4,
+        maxRows: 4,
+      });
+      const view = createConversationViewFromReader(reader, { sessionId: SESSION_ID });
+      const viewIds = () =>
+        Array.from({ length: view.turnCount }, (_, i) => view.index(i)?.id ?? '');
+      await vi.waitFor(() => {
+        expect(viewIds()).toEqual(['t-7', 't-8', 't-9', 't-10']);
+      });
+
+      // Start paginating older messages while watch emits closed(stale) and t-11 arrives.
+      let releaseOlder!: () => void;
+      const olderGate = new Promise<void>((resolve) => {
+        releaseOlder = resolve;
+      });
+      const origRead = transport.readHistoryPage.bind(transport);
+      transport.readHistoryPage = async (params) => {
+        if (typeof params.at === 'object' && 'before' in params.at) {
+          await olderGate;
+        }
+        return await origRead(params);
+      };
+
+      const olderPromise = view.loadOlder!();
+      fake.turns.push({
+        row: makeTurnRow('t-11', 11, 'msg 11 missed', { role: 'user' }),
+        blocks: [{ index: 0, kind: 'markdown', text: 'msg 11 missed' }],
+      });
+      emitters[0]!({ kind: 'closed', reason: 'stale' });
+      releaseOlder();
+      await olderPromise;
+
+      await vi.advanceTimersByTimeAsync(250);
+      await vi.waitFor(() => {
+        expect(watchCalls).toBe(2);
+        const ids = viewIds();
+        expect(ids).toContain('t-11');
+        expect(new Set(ids).size).toBe(ids.length);
+        // Preserves loaded older turns once refreshed.
+        expect(ids).toContain('t-3');
+      });
+
+      view.dispose();
+      reader.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('recovers from stale watch close right as a new message arrives without losing or duplicating it', async () => {
+    vi.useFakeTimers();
+    try {
+      const fake = createFakeTransport([
+        {
+          row: makeTurnRow('t-1', 1, 'msg 1', { role: 'user' }),
+          blocks: [{ index: 0, kind: 'markdown', text: 'msg 1' }],
+        },
+        {
+          row: makeTurnRow('t-2', 2, 'msg 2', { role: 'assistant' }),
+          blocks: [{ index: 0, kind: 'markdown', text: 'msg 2' }],
+        },
+      ]);
+      const emitters: ((event: NextHistoryWatchEvent) => void)[] = [];
+      let watchCalls = 0;
+      const transport: CanonicalHistoryTransport = {
+        ...fake.transport,
+        async watchHistory(params, onEvent) {
+          watchCalls += 1;
+          emitters.push(onEvent);
+          const page = await fake.transport.readHistoryPage({
+            workspaceId: params.workspaceId,
+            sessionId: params.sessionId,
+            projection: params.projection,
+            at: 'tail',
+            rows: params.rows,
+            bytes: params.bytes,
+          });
+          queueMicrotask(() => onEvent({ kind: 'snapshot', page }));
+          return { close: () => {} };
+        },
+      };
+
+      const reader = createCanonicalNextHistoryReader({
+        workspaceId: WORKSPACE_ID,
+        sessionId: SESSION_ID,
+        transport,
+      });
+      const view = createConversationViewFromReader(reader, { sessionId: SESSION_ID });
+      const viewIds = () =>
+        Array.from({ length: view.turnCount }, (_, i) => view.index(i)?.id ?? '');
+      await vi.waitFor(() => {
+        expect(viewIds()).toEqual(['t-1', 't-2']);
+      });
+
+      fake.turns.push({
+        row: makeTurnRow('t-3', 3, 'arrived during stale', { role: 'assistant' }),
+        blocks: [{ index: 0, kind: 'markdown', text: 'arrived during stale' }],
+      });
+      emitters[0]!({ kind: 'closed', reason: 'stale' });
+
+      await vi.advanceTimersByTimeAsync(250);
+      await vi.waitFor(() => {
+        expect(watchCalls).toBe(2);
+        expect(viewIds()).toEqual(['t-1', 't-2', 't-3']);
+      });
+
+      view.dispose();
+      reader.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('recovers from consecutive stale errors and simultaneous disconnect/stale close, catching up missed turns', async () => {
+    vi.useFakeTimers();
+    try {
+      const fake = createFakeTransport([
+        {
+          row: makeTurnRow('t-1', 1, 'hello', { role: 'user' }),
+          blocks: [{ index: 0, kind: 'markdown', text: 'hello' }],
+        },
+      ]);
+      const emitters: ((event: NextHistoryWatchEvent) => void)[] = [];
+      let watchCalls = 0;
+      const transport: CanonicalHistoryTransport = {
+        ...fake.transport,
+        async watchHistory(params, onEvent) {
+          watchCalls += 1;
+          const callNo = watchCalls;
+          emitters.push(onEvent);
+          if (callNo === 2) {
+            throw Object.assign(new Error('stale'), { code: 'stale' });
+          }
+          const page = await fake.transport.readHistoryPage({
+            workspaceId: params.workspaceId,
+            sessionId: params.sessionId,
+            projection: params.projection,
+            at: 'tail',
+            rows: params.rows,
+            bytes: params.bytes,
+          });
+          queueMicrotask(() => onEvent({ kind: 'snapshot', page }));
+          return { close: () => {} };
+        },
+      };
+
+      const reader = createCanonicalNextHistoryReader({
+        workspaceId: WORKSPACE_ID,
+        sessionId: SESSION_ID,
+        transport,
+      });
+      const changes: SessionDataChange[] = [];
+      const obs = reader.observe((c) => changes.push(c));
+      await obs.initialPage;
+      expect(watchCalls).toBe(1);
+
+      // Simultaneous stale + disconnect closes on watch #1 while t-2 arrives.
+      fake.turns.push({
+        row: makeTurnRow('t-2', 2, 'missed during stale', { role: 'assistant' }),
+        blocks: [{ index: 0, kind: 'markdown', text: 'missed during stale' }],
+      });
+      emitters[0]!({ kind: 'closed', reason: 'stale' });
+      emitters[0]!({ kind: 'closed', reason: 'disconnected' });
+
+      // Watch #2 rejects with stale; reader backs off and opens watch #3.
+      await vi.advanceTimersByTimeAsync(250);
+      expect(watchCalls).toBe(2);
+
+      // Watch #3 succeeds and catches up t-2 without duplicates.
+      fake.turns.push({
+        row: makeTurnRow('t-3', 3, 'missed during retry', { role: 'user' }),
+        blocks: [{ index: 0, kind: 'markdown', text: 'missed during retry' }],
+      });
+      await vi.advanceTimersByTimeAsync(450);
+      expect(watchCalls).toBe(3);
+      expect(changes).toContainEqual({ kind: 'structure' });
+      const latest = await reader.readLatestDirectoryPage!(10);
+      expect(latest.rows.map((r) => r.turnId)).toEqual(['t-1', 't-2', 't-3']);
+
+      obs.unsubscribe();
+      reader.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('permanently stops and does not reconnect on unauthorized close or rejected watch open', async () => {
+    vi.useFakeTimers();
+    try {
+      const fake = createFakeTransport([
+        {
+          row: makeTurnRow('t-1', 1, 'initial', { role: 'user' }),
+          blocks: [{ index: 0, kind: 'markdown', text: 'initial' }],
+        },
+      ]);
+      const emitters: ((event: NextHistoryWatchEvent) => void)[] = [];
+      let watchCalls = 0;
+      const transport: CanonicalHistoryTransport = {
+        ...fake.transport,
+        async watchHistory(params, onEvent) {
+          watchCalls += 1;
+          emitters.push(onEvent);
+          const page = await fake.transport.readHistoryPage({
+            workspaceId: params.workspaceId,
+            sessionId: params.sessionId,
+            projection: params.projection,
+            at: 'tail',
+            rows: params.rows,
+            bytes: params.bytes,
+          });
+          queueMicrotask(() => onEvent({ kind: 'snapshot', page }));
+          return { close: () => {} };
+        },
+      };
+
+      const reader = createCanonicalNextHistoryReader({
+        workspaceId: WORKSPACE_ID,
+        sessionId: SESSION_ID,
+        transport,
+      });
+      const obs = reader.observe(() => {});
+      await obs.initialPage;
+      expect(watchCalls).toBe(1);
+
+      emitters[0]!({ kind: 'closed', reason: 'unauthorized' });
+      expect(reader.isInvalidated()).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(watchCalls).toBe(1);
+
+      obs.unsubscribe();
+      reader.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('permanently stops when reconnect watchHistory rejects with unauthorized', async () => {
+    vi.useFakeTimers();
+    try {
+      const fake = createFakeTransport([
+        {
+          row: makeTurnRow('t-1', 1, 'initial', { role: 'user' }),
+          blocks: [{ index: 0, kind: 'markdown', text: 'initial' }],
+        },
+      ]);
+      const emitters: ((event: NextHistoryWatchEvent) => void)[] = [];
+      let watchCalls = 0;
+      const transport: CanonicalHistoryTransport = {
+        ...fake.transport,
+        async watchHistory(params, onEvent) {
+          watchCalls += 1;
+          emitters.push(onEvent);
+          if (watchCalls === 2) {
+            throw Object.assign(new Error('unauthorized'), { code: 'unauthorized' });
+          }
+          const page = await fake.transport.readHistoryPage({
+            workspaceId: params.workspaceId,
+            sessionId: params.sessionId,
+            projection: params.projection,
+            at: 'tail',
+            rows: params.rows,
+            bytes: params.bytes,
+          });
+          queueMicrotask(() => onEvent({ kind: 'snapshot', page }));
+          return { close: () => {} };
+        },
+      };
+
+      const reader = createCanonicalNextHistoryReader({
+        workspaceId: WORKSPACE_ID,
+        sessionId: SESSION_ID,
+        transport,
+      });
+      const obs = reader.observe(() => {});
+      await obs.initialPage;
+      expect(watchCalls).toBe(1);
+
+      emitters[0]!({ kind: 'closed', reason: 'stale' });
+      await vi.advanceTimersByTimeAsync(250);
+      expect(watchCalls).toBe(2);
+      expect(reader.isInvalidated()).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(watchCalls).toBe(2);
+
+      obs.unsubscribe();
+      reader.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

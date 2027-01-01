@@ -41,6 +41,7 @@ const LARGE_ROOST_MESSAGES = Number(process.env.LODY_SOAK_LARGE_MESSAGES ?? 1004
 const MEDIUM_MESSAGES = Number(process.env.LODY_SOAK_MEDIUM_MESSAGES ?? 1000)
 const SMALL_MESSAGES = Number(process.env.LODY_SOAK_SMALL_MESSAGES ?? 20)
 const SAMPLE_INTERVAL_MS = Number(process.env.LODY_SOAK_SAMPLE_INTERVAL_MS ?? 60_000)
+const ONLY_10K_SENDS = Number(process.env.LODY_SOAK_ONLY_10K_SENDS ?? 0)
 const ROOST_BATCH_SIZE = 500
 const META_BATCH_SIZE = 250
 
@@ -1374,9 +1375,6 @@ test('main desktop cloud soak test (configurable duration)', async () => {
     }
     await captureHeapSnapshot('pre')
 
-    // --- 4. Main soak loop ---
-    currentPhase = 'soak'
-    const soakDeadlineMs = Date.now() + SOAK_MINUTES * 60_000
     let lastSampleMs = Date.now()
     const maybeSample = async () => {
       if (Date.now() - lastSampleMs >= SAMPLE_INTERVAL_MS) {
@@ -1384,6 +1382,59 @@ test('main desktop cloud soak test (configurable duration)', async () => {
         await takeSample(currentPhase)
       }
     }
+
+    if (ONLY_10K_SENDS > 0) {
+      currentPhase = 'high_freq_10k'
+      const viewport = page.locator('[data-conversation-scroll-engine]')
+      const composer = page.locator(COMPOSER_SELECTOR).first()
+      const sendBtn = page.getByTestId('composer-send')
+      const stopBtn = page.getByTestId('composer-stop')
+      await navigateSession(LARGE_ROOST_ID)
+      for (let i = 1; i <= ONLY_10K_SENDS; i += 1) {
+        const token = `hf10k-${i}-${randomUUID().slice(0, 6)}`
+        const rel = `hfrel-${i}-${randomUUID().slice(0, 6)}`
+        const hold = join(tmpRoot, `soak-hf-${randomUUID()}`)
+        const t0 = performance.now()
+        try {
+          await composer.fill(`[MARK:${token}] [SCRIPTED:HOLD:${hold}]`)
+          await expect(sendBtn).toBeEnabled({ timeout: 20000 })
+          await sendBtn.click()
+          expectedReplyTokens.set(token, { sid: LARGE_ROOST_ID, kind: 'send' })
+          await expect(viewport.getByText(`[MARK:${token}]`, { exact: false }).first()).toBeVisible(
+            { timeout: 20000 }
+          )
+          await expect.poll(() => existsSync(join(hold, 'entered')), { timeout: 60000 }).toBe(true)
+          await writeAtomic(join(hold, 'release'), rel)
+          await expect(
+            viewport.getByText(`Hold released: ${rel}`, { exact: false }).first()
+          ).toBeVisible({ timeout: 60000 })
+          await expect(stopBtn).toBeHidden({ timeout: 30000 })
+          await recordOp(i, 'hf_10k_send', LARGE_ROOST_ID, t0, true)
+        } catch (err) {
+          await writeAtomic(join(hold, 'release'), rel).catch(() => undefined)
+          const diag = await dumpStreamFailure(
+            `hf_10k_send-${i}`,
+            LARGE_ROOST_ID,
+            `Hold released: ${rel}`,
+            token
+          )
+          await recordOp(
+            i,
+            'hf_10k_send',
+            LARGE_ROOST_ID,
+            t0,
+            false,
+            `${err instanceof Error ? err.message : String(err)} | ${diag}`
+          )
+        }
+        if (i % 10 === 0) await maybeSample()
+      }
+      await takeSample('high_freq_10k_done')
+    }
+
+    // --- 4. Main soak loop ---
+    currentPhase = 'soak'
+    const soakDeadlineMs = ONLY_10K_SENDS > 0 ? 0 : Date.now() + SOAK_MINUTES * 60_000
 
     const allPool = [LARGE_ROOST_ID, MED_ROOST_ID, MED_LORO_ID, ...activeRoostIds, ...activeLoroIds]
     // Use pinned sessions (activeRoostIds[0]/[1]) so they are always visible in the initial sidebar page.
