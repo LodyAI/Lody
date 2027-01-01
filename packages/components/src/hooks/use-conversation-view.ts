@@ -44,6 +44,13 @@ export function useConversationVersion(view: ConversationView | null | undefined
  * pulls in the nearest user turn before `from` (bounded), which assistant
  * headers need for inherited run configuration.
  */
+const LOAD_OLDER_BUSY_RETRY_DELAYS_MS = [100, 200, 400, 800] as const;
+
+export function isTransientHistoryLoadError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  return (error as { code?: unknown }).code === 'busy';
+}
+
 export function useTurnRange(
   view: ConversationView | null | undefined,
   from: number,
@@ -71,6 +78,25 @@ export function useTurnRange(
     let loadingOlder = false;
     let structureWhileLoadingOlder = false;
     let triggeredCursorPrepend = false;
+    let busyRetryTimer: ReturnType<typeof setTimeout> | undefined;
+    let cancelBusyWait: (() => void) | undefined;
+    const waitForBusyRetry = (delayMs: number): Promise<boolean> =>
+      new Promise<boolean>((resolve) => {
+        if (disposed) {
+          resolve(false);
+          return;
+        }
+        const finish = (proceed: boolean) => {
+          if (busyRetryTimer !== undefined) {
+            clearTimeout(busyRetryTimer);
+            busyRetryTimer = undefined;
+          }
+          cancelBusyWait = undefined;
+          resolve(proceed);
+        };
+        cancelBusyWait = () => finish(false);
+        busyRetryTimer = setTimeout(() => finish(!disposed), delayMs);
+      });
     const loadOlder = async () => {
       if (loadingOlder) {
         structureWhileLoadingOlder = true;
@@ -78,6 +104,7 @@ export function useTurnRange(
       }
       loadingOlder = true;
       let cursorRetries = 0;
+      let busyRetries = 0;
       try {
         for (;;) {
           structureWhileLoadingOlder = false;
@@ -89,7 +116,24 @@ export function useTurnRange(
           if (!hasSentinelHole && triggeredCursorPrepend) break;
           const before = view.structureVersion;
           const beforeFirstId = view.index(0)?.id;
-          const loaded = await view.loadOlder?.();
+          let loaded: boolean | undefined;
+          try {
+            loaded = await view.loadOlder?.();
+          } catch (error) {
+            if (disposed) break;
+            if (
+              isTransientHistoryLoadError(error) &&
+              busyRetries < LOAD_OLDER_BUSY_RETRY_DELAYS_MS.length
+            ) {
+              const delayMs = LOAD_OLDER_BUSY_RETRY_DELAYS_MS[busyRetries]!;
+              busyRetries += 1;
+              const proceed = await waitForBusyRetry(delayMs);
+              if (!proceed || disposed) break;
+              continue;
+            }
+            throw error;
+          }
+          busyRetries = 0;
           if (!hasSentinelHole) {
             if (loaded && view.index(0)?.id !== beforeFirstId) {
               triggeredCursorPrepend = true;
@@ -108,7 +152,7 @@ export function useTurnRange(
           if (!loaded && view.structureVersion === before && !structureWhileLoadingOlder) break;
         }
       } catch (error) {
-        console.error('Failed to load older conversation history', error);
+        if (!disposed) console.error('Failed to load older conversation history', error);
       } finally {
         loadingOlder = false;
       }
@@ -150,6 +194,7 @@ export function useTurnRange(
     void loadOlder();
     return () => {
       disposed = true;
+      cancelBusyWait?.();
       unsubscribe();
       range?.release();
     };

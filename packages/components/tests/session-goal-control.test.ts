@@ -9,6 +9,7 @@ import {
 } from '../src/components/sessions/session-continuation';
 import type { SessionHistory, SessionId } from '@lody/shared';
 import {
+  getActiveProcessingTurnId,
   isSessionContextCompacting,
   resolveSessionStopAction,
 } from '../src/lib/session-context-compaction';
@@ -166,6 +167,72 @@ describe('session-context-compaction', () => {
         fallbackSessionId: 'session-1',
       })
     ).toEqual({ kind: 'pause_goal', pauseGoal: turnlessGoal });
+  });
+
+  it('targets processingUserTurnId when history lags behind running status, while keeping active visible turn pinned against auto-started next turn', () => {
+    const completedHistory = [
+      { id: 'assistant:turn-1', role: 'assistant' as const },
+      { id: 'assistant:turn-2', role: 'assistant' as const },
+    ];
+
+    // Window 2 lagging history: status is running with processingUserMsgId='turn-3',
+    // but the history index still ends at completed assistant:turn-2.
+    expect(
+      resolveSessionStopAction({
+        activeAssistantTurnId: null,
+        isSessionActive: true,
+        processingUserTurnId: 'turn-3',
+        history: completedHistory,
+        fallbackSessionId: 'session-1',
+      })
+    ).toEqual({ kind: 'cancel', cancelTurnId: 'assistant:turn-3', pauseGoal: null });
+
+    // Stale turn guard: user clicked Stop while turn-2 was still visibly active,
+    // even though meta already rolled to auto-started turn-3. Stop must stay pinned to turn-2.
+    expect(
+      resolveSessionStopAction({
+        activeAssistantTurnId: 'assistant:turn-2',
+        isSessionActive: true,
+        processingUserTurnId: 'turn-3',
+        history: completedHistory,
+        fallbackSessionId: 'session-1',
+      })
+    ).toEqual({ kind: 'cancel', cancelTurnId: 'assistant:turn-2', pauseGoal: null });
+
+    // Retired or sentinel processing ids must never be targeted.
+    expect(
+      getActiveProcessingTurnId({
+        processingUserMsgId: 'turn-3',
+        settledActivationUserMsgId: 'turn-3',
+      })
+    ).toBeNull();
+    expect(
+      getActiveProcessingTurnId({
+        processingUserMsgId: 'turn-3',
+        lastHandledUserMsgId: 'turn-3',
+      })
+    ).toBeNull();
+    expect(
+      getActiveProcessingTurnId({
+        processingUserMsgId: 'turn-3',
+        lastCanceledTurn: 'assistant:turn-3',
+      })
+    ).toBeNull();
+    expect(
+      getActiveProcessingTurnId({
+        processingUserMsgId: 'cancel-active',
+      })
+    ).toBeNull();
+    expect(
+      getActiveProcessingTurnId({
+        processingUserMsgId: 'turn-3',
+      })
+    ).toBe('turn-3');
+    expect(
+      getActiveProcessingTurnId({
+        processingOwnedInputId: 'owned-4',
+      })
+    ).toBe('owned-4');
   });
 });
 

@@ -3252,6 +3252,30 @@ describe('canonical workspace input transport wiring', () => {
     ]);
   });
 
+  it('throws when cloud stop is stale and the fallback cancel RPC does not confirm cancellation', async () => {
+    setCanonicalWorkspaceTransportProvider({
+      createHistoryTransport: () => null,
+      createInputTransport: () => ({
+        cloudDirectOnly: true,
+        submit: vi.fn(async () => 'accepted' as const),
+        lookupReceipt: vi.fn(async () => 'unknown' as const),
+        stopTurn: vi.fn(async () => 'stale' as const),
+        stageAttachments: vi.fn(async () => {}),
+        cancelAttachmentStaging: vi.fn(async () => false),
+      }),
+    });
+
+    const rt = makeCanonicalRuntime();
+    rt.requestSessionCancel.mockResolvedValueOnce({ success: false });
+    await expect(
+      cancelSessionTurn(rt.runtime as never, 'input-session' as SessionId, 'turn-stale', {
+        mode: 'stop',
+        machineId: 'machine-1' as never,
+      })
+    ).rejects.toThrow(/stop|cancel/i);
+    expect(rt.requestSessionCancel).toHaveBeenCalledTimes(1);
+  });
+
   it('never auto-resubmits on unknown submit outcome, allows retry after stage failure, and cancels staging on abandon', async () => {
     let stageShouldFail = true;
     const cancelAttachmentStaging = vi.fn(async () => true);
