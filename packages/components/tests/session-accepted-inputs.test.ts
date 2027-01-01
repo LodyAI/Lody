@@ -5496,4 +5496,132 @@ describe('Phase 3C legacy IndexedDB outbox drain & reconciliation', () => {
     });
     expect(submit).toHaveBeenCalledTimes(1);
   });
+
+  it('auto-retries pre-send -32001 busy enqueue errors with inputWaitingToSend and delivers once', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    cleanup.push(() => vi.useRealTimers());
+
+    const factory = new IDBFactory();
+    vi.stubGlobal('indexedDB', factory);
+    vi.stubGlobal('IDBKeyRange', IDBKeyRange);
+    vi.stubGlobal('navigator', {
+      locks: {
+        request: async (
+          _name: string,
+          _opts: unknown,
+          fn: () => Promise<unknown>
+        ): Promise<unknown> => fn(),
+      },
+    });
+
+    const deliveredIds: string[] = [];
+    let attempt = 0;
+    const submit = vi.fn(async (req: { inputId: string }) => {
+      attempt += 1;
+      if (attempt === 1) {
+        throw Object.assign(new Error('rpc_pre_send_timeout'), { code: -32001 });
+      }
+      deliveredIds.push(req.inputId);
+      return 'accepted' as const;
+    });
+    const lookupReceipt = vi.fn(async () => 'unknown' as const);
+    setCanonicalWorkspaceTransportProvider({
+      createHistoryTransport: () => null,
+      createInputTransport: () => ({
+        cloudDirectOnly: true,
+        submit,
+        lookupReceipt,
+        stopTurn: vi.fn(async () => 'applied' as const),
+        stageAttachments: vi.fn(async () => undefined),
+        cancelAttachmentStaging: vi.fn(async () => true),
+      }),
+    });
+    cleanup.push(() => setCanonicalWorkspaceTransportProvider(null));
+
+    const fakeStore = {
+      getState: () => ({ mq: [] }),
+      commitState: async () => {},
+      history: { indexOf: () => -1, turn: () => undefined },
+      sessionData: {
+        history: { readTurn: async () => ({ state: 'missing' as const }) },
+        inputAcceptance: {
+          targetMachineId: 'target-machine',
+          accept: async () => ({ status: 'accepted' as const, turnId: 'unused', active: true }),
+          acceptAndDispatch: async () => ({
+            status: 'accepted' as const,
+            turnId: 'unused',
+            active: true,
+          }),
+          lookup: async () => ({ status: 'unobserved' as const }),
+        },
+      },
+      dispose: () => {},
+    };
+    const resources = createSessionSendResources({
+      acquire: async () => fakeStore as never,
+      releaseRef: () => {},
+    });
+    const owner = createWorkspaceAcceptedInputs({
+      runtime: {
+        contentMode: 'plaintext',
+        repo: {
+          getDocMeta: async (roomId: string) =>
+            roomId === getSessionRoomId('input-session' as SessionId)
+              ? {
+                  meta: {
+                    id: 'input-session',
+                    machineId: 'target-machine',
+                    historyBackend: 'roost',
+                  },
+                }
+              : roomId ===
+                  getMachineRoomId(
+                    'target-machine' as NonNullable<PendingSessionSend['targetMachineId']>
+                  )
+                ? {
+                    meta: {
+                      id: 'target-machine',
+                      protocolCapabilities: {
+                        ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+                      },
+                    },
+                  }
+                : undefined,
+        },
+        sendResources: resources,
+      } as unknown as WorkspaceRuntime,
+      accountId: 'source-user',
+      workspaceId: 'ws-enqueue-busy-retry',
+      idbFactory: factory,
+      visible: async () => false,
+    });
+    cleanup.push(async () => {
+      await owner.dispose();
+      await resources.dispose();
+    });
+
+    const id = '44444444-4444-4444-8444-444444444444';
+    owner.enqueue({
+      ...send(id, { workspaceId: 'ws-enqueue-busy-retry' }),
+      historyBackend: 'roost',
+      delivery: { kind: 'queue' },
+    });
+
+    await vi.waitFor(() => {
+      const row = owner.getSnapshot().find((item) => item.id === id);
+      expect(row?.error).toBe(
+        'Not sent yet. It will be sent automatically once the connection is back.'
+      );
+      expect(row?.inputState).toBe('unknown');
+    });
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(deliveredIds).toEqual([]);
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.waitFor(() => {
+      expect(deliveredIds).toEqual([id]);
+    });
+    expect(submit).toHaveBeenCalledTimes(2);
+    expect(owner.getSnapshot().find((item) => item.id === id)?.inputState).toBe('confirmed');
+  });
 });
