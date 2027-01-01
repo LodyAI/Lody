@@ -187,6 +187,15 @@ the reasoning behind those rules.
   [session-files-rendering.md](session-files-rendering.md) own attachment and
   image-preview rendering.
 
+## Queued inputs
+
+Queue badges and unread anchors share the loaded history index. A pending or seen
+input behind a running turn waits until an assistant claims its ID. Even an empty
+assistant row counts before the first token. Renderers can hide that row without
+losing its `userTurnId`. Keep Steer separate. For versioned inputs, preserve
+`queueRevisionId` and use the queue owner's delivery evidence for the badge.
+This lookup must never fetch older pages or hydrate message bodies.
+
 ## Spacing and themes
 
 Conversation spacing and colours use the semantic `conversation` StyleX variable
