@@ -505,6 +505,32 @@ export async function createLocalSessionViaRustIpc(
   };
 }
 
+// The alias "local" does not identify the workspace that owns an existing
+// session. Older daemons only search attached workspaces when workspaceId is
+// absent. Check their answer before allowing any mutation.
+async function resolveLocalSessionStatus(target: RustLocalControlTarget, sessionId: SessionId) {
+  const resp = await postRustSessionControl(target, {
+    type: 'session/status',
+    ...(target.workspaceId === 'local' ? { localOnly: true } : { workspaceId: target.workspaceId }),
+    sessionId,
+  });
+  const workspaceId = typeof resp.workspaceId === 'string' ? resp.workspaceId.trim() : '';
+  if (
+    resp.sessionId !== sessionId ||
+    !isLocalOnlyWorkspaceId(workspaceId) ||
+    (target.workspaceId !== 'local' && workspaceId !== target.workspaceId)
+  ) {
+    throw new Error('Rust daemon could not confirm the local workspace for this session.');
+  }
+  return { workspaceId, value: (resp.value ?? {}) as Record<string, unknown> };
+}
+
+async function existingLocalWorkspaceId(target: RustLocalControlTarget, sessionId: SessionId) {
+  return target.workspaceId === 'local'
+    ? (await resolveLocalSessionStatus(target, sessionId)).workspaceId
+    : target.workspaceId;
+}
+
 export async function chatLocalSessionViaRustIpc(
   target: RustLocalControlTarget,
   sessionId: SessionId,
@@ -535,33 +561,17 @@ export async function chatLocalSessionViaRustIpc(
   if (options.model) acpSessionConfig.modelId = options.model;
   if (options.mcpServerIds) acpSessionConfig.mcpServerIds = options.mcpServerIds;
 
+  // Resolve the workspace and cancellation target against the same pre-admission snapshot.
+  const { workspaceId, value } = await resolveLocalSessionStatus(target, sessionId);
   const req: Record<string, unknown> = {
     type: 'session/chat',
-    workspaceId: target.workspaceId,
+    workspaceId,
     sessionId,
     userTurnId,
     acpSessionConfig,
   };
   if (target.machineId) req.machineId = target.machineId;
 
-  if (options.deliveryMode !== 'interrupt') {
-    await postRustSessionControl(target, req);
-    return {
-      ok: true,
-      sessionId,
-      workspaceId: target.workspaceId,
-      machineId: (target.machineId ?? '') as MachineId,
-      userTurnId,
-    };
-  }
-
-  // Bind cancellation target before admission, matching Rust `session_cli::submit_chat`.
-  const statusResp = await postRustSessionControl(target, {
-    type: 'session/status',
-    workspaceId: target.workspaceId,
-    sessionId,
-  });
-  const value = (statusResp.value ?? {}) as Record<string, unknown>;
   const execution = (value.execution ?? {}) as Record<string, unknown>;
   const rawActiveTurnId =
     typeof execution.activeTurnId === 'string'
@@ -572,18 +582,23 @@ export async function chatLocalSessionViaRustIpc(
   const activeTurnId = rawActiveTurnId?.trim() || undefined;
 
   const ack = await postRustSessionControl(target, req);
-  if (ack.sessionId !== sessionId || ack.userTurnId !== userTurnId || ack.success === false) {
+  if (
+    ack.sessionId !== sessionId ||
+    ack.userTurnId !== userTurnId ||
+    (ack.workspaceId !== undefined && ack.workspaceId !== workspaceId) ||
+    ack.success === false
+  ) {
     throw new Error('Session chat admission unconfirmed');
   }
 
-  if (!activeTurnId) {
+  if (options.deliveryMode !== 'interrupt' || !activeTurnId) {
     return {
       ok: true,
       sessionId,
-      workspaceId: target.workspaceId,
+      workspaceId,
       machineId: (target.machineId ?? '') as MachineId,
       userTurnId,
-      delivery: 'dispatched',
+      delivery: activeTurnId || execution.executionState === 'busy' ? 'queued' : 'dispatched',
     };
   }
 
@@ -591,7 +606,7 @@ export async function chatLocalSessionViaRustIpc(
   try {
     const cancelResp = await postRustSessionControl(target, {
       type: 'session/cancel',
-      workspaceId: target.workspaceId,
+      workspaceId,
       sessionId,
       turnId: activeTurnId,
       pauseInbox: false,
@@ -611,7 +626,7 @@ export async function chatLocalSessionViaRustIpc(
   return {
     ok: true,
     sessionId,
-    workspaceId: target.workspaceId,
+    workspaceId,
     machineId: (target.machineId ?? '') as MachineId,
     userTurnId,
     delivery,
@@ -644,25 +659,18 @@ export async function statusLocalSessionViaRustIpc(
     latestUserMsgId?: string;
   };
 }> {
-  const resp = await postRustSessionControl(target, {
-    type: 'session/status',
-    workspaceId: target.workspaceId,
-    sessionId,
-  });
-  const wsId =
-    typeof resp.workspaceId === 'string' && resp.workspaceId
-      ? resp.workspaceId
-      : target.workspaceId;
-  const val = (resp.value ?? {}) as Record<string, unknown>;
+  const { workspaceId: wsId, value: val } = await resolveLocalSessionStatus(target, sessionId);
   const summary = (val.summary ?? val) as Record<string, unknown>;
   const execution = (val.execution ?? {}) as Record<string, unknown>;
   const live = (summary.live ?? {}) as Record<string, unknown>;
   const rawLive =
     typeof live.status === 'string'
       ? live.status
-      : typeof execution.state === 'string'
-        ? execution.state
-        : 'unknown';
+      : typeof execution.liveStatus === 'string'
+        ? execution.liveStatus
+        : typeof execution.state === 'string'
+          ? execution.state
+          : execution.executionState;
   const liveState =
     rawLive === 'idle' ||
     rawLive === 'initializing' ||
@@ -679,7 +687,9 @@ export async function statusLocalSessionViaRustIpc(
   const activeTurnId =
     typeof execution.activeAssistantTurnId === 'string'
       ? execution.activeAssistantTurnId
-      : undefined;
+      : typeof execution.activeTurnId === 'string'
+        ? execution.activeTurnId
+        : undefined;
 
   return {
     workspace: {
@@ -727,17 +737,34 @@ export async function historyLocalSessionViaRustIpc(
     text: string;
   }>;
 }> {
-  const req: Record<string, unknown> = {
+  const workspaceId = await existingLocalWorkspaceId(target, sessionId);
+  const limit = options.limit ?? 50;
+  const resp = await postRustSessionControl(target, {
     type: 'session/cli-history',
-    workspaceId: target.workspaceId,
+    workspaceId,
     sessionId,
-  };
-  if (!options.all && typeof options.limit === 'number') {
-    req.limit = options.limit;
-  }
-  const resp = await postRustSessionControl(target, req);
+    ...(options.all ? { all: true } : { limit }),
+  });
   const result = (resp.result ?? {}) as Record<string, unknown>;
-  const rawItems = Array.isArray(result.items) ? result.items : [];
+  if (
+    resp.workspaceId !== workspaceId ||
+    (result.sessionId !== undefined && result.sessionId !== sessionId) ||
+    !Array.isArray(result.items)
+  ) {
+    throw new Error('Rust daemon returned an invalid session history response.');
+  }
+  const rawItems = result.items;
+  const hasMore = result.hasMore === true || Boolean(result.nextCursor);
+  if (
+    (hasMore && (options.all || rawItems.length < limit)) ||
+    rawItems.some((item) => item?.truncated === true)
+  ) {
+    // Old daemons ignore cursors on session/cli-history. Never present a
+    // budget-trimmed MCP page as the requested transcript.
+    throw new Error(
+      'Incomplete session history. Update and restart the Rust daemon to read the full transcript.'
+    );
+  }
   let entries = rawItems
     .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
     .map((item, idx) => {
@@ -761,7 +788,7 @@ export async function historyLocalSessionViaRustIpc(
                 .join('')
             : '';
       return {
-        index: idx,
+        index: typeof item.index === 'number' ? item.index : idx,
         id: String(item.id ?? `entry-${idx}`),
         role,
         timestamp:
@@ -777,12 +804,8 @@ export async function historyLocalSessionViaRustIpc(
     entries = [...entries].reverse();
   }
   const total = typeof result.total === 'number' ? result.total : undefined;
-  const hasMore = result.hasMore === true;
   return {
-    workspaceId:
-      typeof resp.workspaceId === 'string' && resp.workspaceId
-        ? resp.workspaceId
-        : target.workspaceId,
+    workspaceId,
     ...(total === undefined ? {} : { total }),
     hasMore,
     entries,
@@ -801,7 +824,7 @@ export async function cancelLocalSessionViaRustIpc(
 }> {
   const resp = await postRustSessionControl(target, {
     type: 'session/cancel',
-    workspaceId: target.workspaceId,
+    workspaceId: await existingLocalWorkspaceId(target, sessionId),
     sessionId,
     ...(options.turnId ? { turnId: options.turnId } : {}),
     ...(target.machineId ? { machineId: target.machineId } : {}),
@@ -822,7 +845,7 @@ export async function archiveLocalSessionViaRustIpc(
 ): Promise<{ ok: true; sessionId: SessionId; archivedChildSessionIds: SessionId[] }> {
   const resp = await postRustSessionControl(target, {
     type: 'session/archive',
-    workspaceId: target.workspaceId,
+    workspaceId: await existingLocalWorkspaceId(target, sessionId),
     sessionId,
     ...(target.machineId ? { machineId: target.machineId } : {}),
   });

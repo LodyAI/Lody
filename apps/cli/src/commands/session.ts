@@ -174,6 +174,7 @@ import {
   type ProjectRef,
   type SessionHistory,
   type SessionHistoryInput,
+  SessionDispatchTurnResponseSchema,
   type SessionHistoryBackendKind,
   type SessionQuotaKind,
   type SessionTurnInputConfig,
@@ -190,6 +191,7 @@ import { setCliAnalyticsUserId } from '@/lib/analytics/posthog';
 import { createCliDailyActiveTracker } from './analytics-events';
 import {
   dispatchLocalControl,
+  localMachineRpc,
   withWorkspaceManager as withCommandWorkspaceManager,
   withMachineRpcClient,
   ensureWorkspaceMetaSynced,
@@ -3419,6 +3421,7 @@ async function assertMachineAccess(args: {
 }
 
 async function dispatchTurnFastPath(args: {
+  historyConfirmed: boolean;
   auth: AuthContext;
   manager: LoroDocumentManager;
   workspaceId: WorkspaceId;
@@ -3454,19 +3457,44 @@ async function dispatchTurnFastPath(args: {
     return false;
   }
   try {
-    const receipt = await withMachineRpcClient(
-      args,
-      async (client) =>
-        await client.requestSessionDispatchTurn({
-          sessionId: args.sessionId,
-          userTurnId: args.userTurnId,
-          userId: args.userId,
-          timestamp: args.timestamp,
-          inputOrigin: args.inputOrigin,
-          inputConfig: args.inputConfig!,
-          timeoutMs: 15_000,
-        })
-    );
+    const params = {
+      sessionId: args.sessionId,
+      userTurnId: args.userTurnId,
+      userId: args.userId,
+      timestamp: args.timestamp,
+      inputOrigin: args.inputOrigin,
+      inputConfig: args.inputConfig,
+    };
+    // A remote RPC can outlive this process and run without its history row.
+    // On a sync miss, only a local daemon that can see the original row may
+    // take the fast path. Otherwise the durable activation drives dispatch.
+    if (
+      !args.historyConfirmed &&
+      (args.inputOrigin !== 'human' ||
+        args.manager.isEncryptedWorkspace() ||
+        args.auth.machineId !== args.machineId ||
+        args.auth.userId !== args.userId)
+    )
+      return false;
+    const receipt = args.historyConfirmed
+      ? await withMachineRpcClient(args, (client) =>
+          client.requestSessionDispatchTurn({ ...params, timeoutMs: 15_000 })
+        )
+      : SessionDispatchTurnResponseSchema.parse(
+          await localMachineRpc(
+            {
+              method: 'session/dispatch-turn',
+              workspaceId: args.workspaceId,
+              machineId: args.machineId,
+              params: {
+                sessionId: args.sessionId,
+                userTurnId: args.userTurnId,
+                requireHistory: true,
+              },
+            },
+            { timeoutMs: 15_000 }
+          )
+        );
     return (
       receipt?.accepted === true &&
       receipt.sessionId === args.sessionId &&
@@ -3501,16 +3529,46 @@ async function persistDispatchedSessionWrite(args: {
   manager: LoroDocumentManager;
   sessionDoc: SessionDocument;
   reason: string;
-}): Promise<void> {
+}): Promise<boolean> {
   if (args.sameReplica) {
     if (typeof args.manager.repo.flush === 'function') await args.manager.repo.flush();
-    return;
+    return true;
   }
+  const writer = args.sessionDoc.getSessionBackend?.() ?? args.sessionDoc;
+  let historyConfirmed = false;
   await confirmDispatchSyncedBestEffort({
     manager: args.manager,
-    sessionDoc: args.sessionDoc,
+    sessionDoc: writer,
     reason: args.reason,
+    onHistoryConfirmed: () => {
+      historyConfirmed = true;
+    },
   });
+  if (historyConfirmed) return true;
+
+  // Make the original ops and receipt visible to a resident replica before
+  // exiting. Retry the transport once without submitting another turn.
+  const logger = getLogger('session');
+  try {
+    await writer.flushLocalWrites();
+  } catch (error) {
+    logger.warn('Local session handoff flush failed: ' + formatErrorMessage(error));
+  }
+  try {
+    if (!args.manager.isTransportConnected()) return false;
+    if (args.sessionDoc.historyBackend === 'loro') {
+      await args.manager.syncRemoteDocOrThrow(args.sessionDoc.roomId, {
+        reason: args.reason + ':retry',
+        timeoutMs: 2_000,
+        retainLoadedDocs: true,
+      });
+      return true;
+    }
+    return await writer.waitUntilSynced({ timeoutMs: 2_000 });
+  } catch (error) {
+    logger.debug('Session history sync retry deferred: ' + formatErrorMessage(error));
+    return false;
+  }
 }
 
 /**
@@ -3530,6 +3588,7 @@ export async function confirmDispatchSyncedBestEffort(args: {
   manager: Pick<LoroDocumentManager, 'waitUntilMetaSynced'>;
   sessionDoc: Pick<SessionDocument, 'waitUntilSynced'>;
   reason: string;
+  onHistoryConfirmed?: () => void;
   logger?: Pick<ReturnType<typeof getLogger>, 'warn'>;
 }): Promise<void> {
   const logger = args.logger ?? getLogger('session');
@@ -3542,6 +3601,7 @@ export async function confirmDispatchSyncedBestEffort(args: {
       );
       return;
     }
+    args.onHistoryConfirmed?.();
     // Best effort, on the synchronous tail of create: keep the short default
     // wait instead of the failing confirmation budget.
     if (!(await args.manager.waitUntilMetaSynced({ reason: `${args.reason}:meta` }))) {
@@ -5537,13 +5597,14 @@ export async function createSessionResult(
       workspaceId: workspace.id as WorkspaceId,
       machineId: targetMachine.id,
     });
-    await persistDispatchedSessionWrite({
+    const historyConfirmed = await persistDispatchedSessionWrite({
       sameReplica: daemonTarget.sameReplica,
       manager,
       sessionDoc,
       reason: `session.create:${sessionId}`,
     });
     await dispatchTurnFastPath({
+      historyConfirmed,
       auth,
       manager,
       workspaceId: workspace.id as WorkspaceId,
@@ -6110,8 +6171,9 @@ export async function sendSessionChatResult(
     if (!delegatedRequester) sessionDoc.recordHumanInputReceipt(userTurnId, requesterUserId);
     await writeDispatchPointer({ manager, sessionId, userTurnId });
     dispatched = true;
-    await persistWrite();
+    const historyConfirmed = await persistWrite();
     const machineAccepted = await dispatchTurnFastPath({
+      historyConfirmed,
       auth,
       manager,
       workspaceId: workspace.id as WorkspaceId,
@@ -6123,6 +6185,9 @@ export async function sendSessionChatResult(
       inputOrigin: delegatedRequester ? 'agent' : 'human',
       inputConfig: userTurn.inputConfig,
     });
+    if (!historyConfirmed && !machineAccepted && ordinaryDelivery === 'dispatched') {
+      ordinaryDelivery = 'queued';
+    }
     if (
       orchestration?.deliveryMode === 'interrupt' &&
       ordinaryDelivery === 'queued' &&

@@ -2937,6 +2937,7 @@ impl DaemonRuntime {
             | AppQuery::AutomationActivities { .. }
             | AppQuery::McpListSessions { .. }
             | AppQuery::McpGetSessionStatuses { .. }
+            | AppQuery::GetCliSessionHistory { .. }
             | AppQuery::McpGetSessionHistory { .. }
             | AppQuery::McpListSessionQueue { .. }
             | AppQuery::McpCatalog { .. }

@@ -216,6 +216,7 @@ import type { RateLimit } from 'acp-extension-core';
 import type { RemoteCursorStore } from '@loro-dev/streams-crdt';
 import {
   createCliSqliteRepoStore,
+  captureDurableDoc,
   cliMetaPeers,
   getLoroRepoStorageBaseDir,
   hasPersistedCatalogRemoteState,
@@ -3906,6 +3907,66 @@ export class LoroDocumentManager {
       () => this.activeTransientSessionOps.delete(promise)
     );
     return promise;
+  }
+
+  /**
+   * A one-shot CLI can commit to the same SQLite store while the daemon has
+   * the room open. Merge the original operations, never reconstruct a second
+   * input from an RPC payload. A later Streams replay is then idempotent.
+   */
+  async recoverPersistedUserTurn(
+    sessionDoc: SessionDocument,
+    userTurnId: string,
+    signal?: AbortSignal
+  ): Promise<SessionTurn | undefined> {
+    const current = () =>
+      !signal?.aborted &&
+      !this.cleaningUp &&
+      !sessionDoc.isDestroyed &&
+      this.sessions.get(sessionDoc.sessionId) === sessionDoc &&
+      !this.sessionDocCleanup.has(sessionDoc.sessionId);
+    const backend = sessionDoc.getSessionBackend();
+    if (!current() || !backend || this.isEncryptedWorkspace()) return undefined;
+    const existing = await backend.readTurn(userTurnId);
+    if (!current()) return undefined;
+    if (existing.state === 'ready')
+      return existing.turn.role === 'user' ? existing.turn : undefined;
+    const live = sessionDoc.handle?.doc;
+    if (
+      existing.state !== 'missing' ||
+      !live ||
+      backend.kind !== 'loro' ||
+      this.externalMetadata ||
+      !this.sqliteRepoStore
+    )
+      return undefined;
+
+    const durable = captureDurableDoc(this.sqliteRepoStore, sessionDoc.roomId);
+    try {
+      const reader = createLoroSessionData({ sessionId: sessionDoc.sessionId, doc: durable });
+      try {
+        const input = reader.history.readTurn(userTurnId);
+        if (input.state !== 'ready' || input.turn.role !== 'user') return undefined;
+      } finally {
+        reader.dispose();
+      }
+      live.import(durable.export({ mode: 'update', from: live.version() }));
+    } finally {
+      durable.free();
+    }
+    const merged = await backend.readTurn(userTurnId);
+    if (!current() || merged.state !== 'ready' || merged.turn.role !== 'user') return undefined;
+    // An import wakes the renderer, but is not a local edit for the Streams
+    // subscription. Reconcile the live room against its remote frontier.
+    if (this.remoteStreamsAttached) {
+      void this.syncRemoteDocOrThrow(sessionDoc.roomId, {
+        reason: 'cli-history-handoff',
+        retainLoadedDocs: true,
+      }).catch((error) =>
+        this.logger.warn('Session history handoff sync deferred: ' + formatErrorMessage(error))
+      );
+    }
+    return merged.turn;
   }
 
   async getOrCreateSessionDoc(

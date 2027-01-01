@@ -608,6 +608,13 @@ function readDurableDoc(db: Database.Database, docId: string): LoroDoc {
   }
 }
 
+/** Snapshot a sibling CLI's committed ops without changing the live writer's
+ * compaction state, digest cache, or replica-bound remote cursor. Caller frees the doc. */
+export function captureDurableDoc(store: CliSqliteRepoStore, docId: string): LoroDoc {
+  const db = getSqliteRepoDatabase(store);
+  return db.transaction(() => readDurableDoc(db, docId)).deferred();
+}
+
 function canRepairProcessCursor(
   db: Database.Database,
   docId: string,

@@ -8342,6 +8342,7 @@ export class MessageHandler {
       return;
     }
     const { sessionDoc } = gateContext;
+    let checkedLocalHistory = false;
     state.turnHistoryGate = TurnHistoryGate.waitForUserTurn({
       logger: this.logger,
       sessionId,
@@ -8349,6 +8350,16 @@ export class MessageHandler {
       hasUserTurn: async (id) => {
         const backend = await this.getSessionBackend(sessionDoc);
         const read = await backend.readTurn(id);
+        if (
+          read.state === 'missing' &&
+          !checkedLocalHistory &&
+          sessionDoc.historyBackend === 'loro'
+        ) {
+          // Older one-shot clients can offer the RPC before their document
+          // sync. A single durable lookup preserves the original gate timeout.
+          checkedLocalHistory = true;
+          return Boolean(await this.workspaceDocument.recoverPersistedUserTurn(sessionDoc, id));
+        }
         return read.state === 'ready' && read.turn.role === 'user';
       },
       subscribeHistory: (listener) => subscribeSessionChanges(sessionDoc, listener),
@@ -10385,6 +10396,31 @@ export class MessageHandler {
     ).catch(() => false);
   }
 
+  /** A local CLI sync miss carries IDs only. Recover the accepted row and its
+   * frozen human receipt before offering anything to the normal dispatch chain. */
+  private async readLocalDispatchInput(
+    sessionId: SessionId,
+    userTurnId: string,
+    signal?: AbortSignal
+  ) {
+    const record = await this.workspaceDocument.repo.getDocMeta(getSessionRoomId(sessionId));
+    const meta = !record || isLoroRepoDocDeleted(record) ? undefined : (record.meta as SessionMeta);
+    if (!meta || meta.isArchived || meta.machineId !== this.machineId || signal?.aborted) return;
+    const doc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
+    const turn = await this.workspaceDocument.recoverPersistedUserTurn(doc, userTurnId, signal);
+    if (!turn || (turn.status !== 'pending' && turn.status !== 'seen')) return;
+    // A legacy handoff cannot claim a revision reserved by the queue owner.
+    if (turn.queueRevisionId || doc.hasOwnedInput(userTurnId, meta)) return;
+    const receipt = (await doc.getDocState())?.humanInputReceipts?.[userTurnId];
+    if (signal?.aborted || doc.isDestroyed || !receipt || receipt.userId !== this.userId) return;
+    return {
+      userId: receipt.userId,
+      timestamp: turn.timestamp,
+      inputOrigin: 'human' as const,
+      inputConfig: turn.inputConfig,
+    };
+  }
+
   private async dispatchLocalMachineRpc(
     request: Exclude<LocalMachineRpcRequestValidated, PluginMachineRequest>,
     signal?: AbortSignal,
@@ -10885,32 +10921,36 @@ export class MessageHandler {
         // as dispatch, including after a downgrade.
         throw new Error('method_unavailable');
       case 'session/dispatch-turn': {
-        // Mirrors the Loro Streams Machine RPC path: normalize the opaque
-        // transport-level input config, then offer the turn to the dispatch
-        // watcher (ack-then-execute; idempotent by userTurnId).
-        const inputConfig = normalizeSessionTurnInputConfig(request.params.inputConfig);
-        if (!inputConfig) {
+        const { sessionId, userTurnId } = request.params;
+        const input =
+          'requireHistory' in request.params
+            ? await this.readLocalDispatchInput(sessionId, userTurnId, signal)
+            : request.params;
+        const inputConfig = normalizeSessionTurnInputConfig(input?.inputConfig);
+        if (!input || !inputConfig) {
           return {
             type: 'session/dispatch-turn_response' as const,
-            sessionId: request.params.sessionId,
-            userTurnId: request.params.userTurnId,
+            sessionId,
+            userTurnId,
             accepted: false,
             disposition: 'error' as const,
-            error: 'Dispatch turn input config could not be parsed.',
+            error: input
+              ? 'Dispatch turn input config could not be parsed.'
+              : 'The original user turn is not available in local history yet.',
           };
         }
         const disposition = await this.sessionDispatchWatcher.offerRpcTurn({
-          sessionId: request.params.sessionId,
-          userTurnId: request.params.userTurnId,
-          userId: request.params.userId,
-          timestamp: request.params.timestamp,
-          inputOrigin: request.params.inputOrigin,
+          sessionId,
+          userTurnId,
+          userId: input.userId,
+          timestamp: input.timestamp,
+          inputOrigin: input.inputOrigin,
           inputConfig,
         });
         return {
           type: 'session/dispatch-turn_response' as const,
-          sessionId: request.params.sessionId,
-          userTurnId: request.params.userTurnId,
+          sessionId,
+          userTurnId,
           accepted:
             disposition === 'accepted' ||
             disposition === 'duplicate' ||

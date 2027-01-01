@@ -3073,7 +3073,7 @@ export class SessionDispatchWatcher {
       let progressTimer: ReturnType<typeof setInterval> | null = null;
       let timer: ReturnType<typeof setTimeout> | null = null;
       let roostCatchUpTimer: ReturnType<typeof setTimeout> | null = null;
-      const roostCatchUpAbort = new AbortController();
+      const historyCatchUpAbort = new AbortController();
       const waitStartedAt = Date.now();
 
       const finish = (turn: SessionHistoryInput | null) => {
@@ -3081,7 +3081,7 @@ export class SessionDispatchWatcher {
           return;
         }
         settled = true;
-        roostCatchUpAbort.abort();
+        historyCatchUpAbort.abort();
         if (roostCatchUpTimer) {
           clearTimeout(roostCatchUpTimer);
           roostCatchUpTimer = null;
@@ -3282,7 +3282,7 @@ export class SessionDispatchWatcher {
         if (
           settled ||
           !isActive() ||
-          roostCatchUpAbort.signal.aborted ||
+          historyCatchUpAbort.signal.aborted ||
           sessionDoc.historyBackend !== 'roost' ||
           !sessionDoc.syncRoostHistory
         ) {
@@ -3291,12 +3291,12 @@ export class SessionDispatchWatcher {
         if (roostCatchUpTimer) clearTimeout(roostCatchUpTimer);
         roostCatchUpTimer = SessionDispatchWatcher.setUnrefTimeout(() => {
           roostCatchUpTimer = null;
-          if (settled || !isActive() || roostCatchUpAbort.signal.aborted) return;
+          if (settled || !isActive() || historyCatchUpAbort.signal.aborted) return;
           void sessionDoc
-            .syncRoostHistory?.({ timeoutMs: 2_000, signal: roostCatchUpAbort.signal })
+            .syncRoostHistory?.({ timeoutMs: 2_000, signal: historyCatchUpAbort.signal })
             .catch(() => false)
             .finally(() => {
-              if (settled || !isActive() || roostCatchUpAbort.signal.aborted) return;
+              if (settled || !isActive() || historyCatchUpAbort.signal.aborted) return;
               requestTurnCheck();
               const rawDelay = Math.min(2_000, 100 * 2 ** Math.min(roostCatchUpAttempt, 8));
               roostCatchUpAttempt += 1;
@@ -3332,6 +3332,25 @@ export class SessionDispatchWatcher {
             finish(null);
           }
           return;
+        }
+
+        // The producer may have exited after committing to local SQLite but
+        // before its RPC or Streams upload. Probe only this activated room,
+        // once, after subscribing so the import wakes the serialized check.
+        if (pendingUserTurnId && sessionDoc.historyBackend === 'loro') {
+          try {
+            await this.deps.workspaceDocument.recoverPersistedUserTurn(
+              sessionDoc,
+              pendingUserTurnId,
+              historyCatchUpAbort.signal
+            );
+          } catch (error) {
+            this.deps.logger.debug('Local history recovery deferred: ' + formatErrorMessage(error));
+          }
+          if (settled || !isActive()) {
+            finish(null);
+            return;
+          }
         }
 
         // The input meta can come from a workspace projection that lags the

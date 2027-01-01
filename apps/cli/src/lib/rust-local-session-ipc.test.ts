@@ -148,7 +148,17 @@ describe('rust-local-session-ipc', () => {
           return;
         }
         res.end(
-          JSON.stringify({ ok: true, responses: [{ type: `${reqType}_ack`, success: true }] })
+          JSON.stringify({
+            ok: true,
+            responses: [
+              {
+                type: `${reqType}_ack`,
+                success: true,
+                sessionId: body.sessionId,
+                userTurnId: body.userTurnId,
+              },
+            ],
+          })
         );
       });
     });
@@ -214,10 +224,14 @@ describe('rust-local-session-ipc', () => {
       expect(receivedTypes).toEqual([
         'session/list',
         'session/create',
+        'session/status',
         'session/chat',
         'session/status',
+        'session/status',
         'session/cli-history',
+        'session/status',
         'session/cancel',
+        'session/status',
         'session/archive',
       ]);
     } finally {

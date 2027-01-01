@@ -2187,33 +2187,50 @@ const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
 const QueuedUserTurnIdsContext = createContext<ReadonlySet<string>>(EMPTY_STRING_SET);
 
 export function collectQueuedBehindActiveAssistantIds(
-  items: readonly ChatStreamItem[]
+  items: readonly ChatStreamItem[],
+  view?: ConversationView | null
 ): ReadonlySet<string> {
   const queued = new Set<string>();
-  let hasUnfinishedAssistant = false;
+  let hasOpenTurn = false;
+  let lastIndex = (view?.loadedFrom ?? 0) - 1;
+  const observeAssistant = (entry: Pick<TurnIndexRow, 'finished' | 'endedAt' | 'userTurnId'>) => {
+    hasOpenTurn = entry.finished !== true && typeof entry.endedAt !== 'number';
+    if (entry.userTurnId) queued.delete(entry.userTurnId);
+  };
   for (const item of items) {
-    if (item.type === 'placeholder') {
-      if (item.row.role === 'assistant') {
-        hasUnfinishedAssistant = item.row.finished !== true && typeof item.row.endedAt !== 'number';
+    if (item.type === 'empty') continue;
+    // Empty assistant rows are intentionally omitted by buildChatStreamItems.
+    // Their index still separates a queued CLI input from the preceding turn,
+    // including before the first token and while restoring a session.
+    if (view) {
+      for (let i = lastIndex + 1; i < item.turnIndex; i++) {
+        const skipped = view.index(i);
+        if (skipped?.role === 'assistant') observeAssistant(skipped);
       }
+      lastIndex = Math.max(lastIndex, item.turnIndex);
+    }
+    const entry = item.type === 'message' ? item.message : item.row;
+    if (entry.role === 'assistant') {
+      observeAssistant(entry);
       continue;
     }
-    if (item.type !== 'message') continue;
-    const { message } = item;
-    if (message.role === 'assistant') {
-      hasUnfinishedAssistant = message.finished !== true && typeof message.endedAt !== 'number';
+    if (entry.role !== 'user') continue;
+    if (item.type === 'message' && item.message.inputConfig?._lodyDeliveryKind === 'steer')
       continue;
-    }
-    if (message.role !== 'user' || !hasUnfinishedAssistant) continue;
-    if (message.inputConfig?._lodyDeliveryKind === 'steer') continue;
-    if (isSessionHistoryStatusAwaitingStart(resolveSessionHistoryStatus(message))) {
-      queued.add(message.id);
+    const status = resolveSessionHistoryStatus(entry);
+    if (status === 'processing') hasOpenTurn = true;
+    if (hasOpenTurn && isSessionHistoryStatusAwaitingStart(status)) {
+      queued.add(entry.id);
     }
   }
   return queued;
 }
 
 const isTrailingAwaitingUserRow = (row: ChatVirtualRow | undefined): boolean => {
+  if (row?.type === 'placeholder') {
+    const entry = row.item.row;
+    return entry.role === 'user' && isSessionHistoryStatusAwaitingStart(entry.status);
+  }
   if (row?.type !== 'standard' || row.item.type !== 'message') return false;
   const { message } = row.item;
   if (message.role !== 'user') return false;
@@ -3865,9 +3882,9 @@ export const SessionChatStreamView = forwardRef<
       return -1;
     }, [items]);
     const queuedBehindActiveTurnKey = useMemo(() => {
-      const ids = collectQueuedBehindActiveAssistantIds(items);
+      const ids = collectQueuedBehindActiveAssistantIds(items, conversationView);
       return ids.size === 0 ? '' : [...ids].join('\n');
-    }, [items]);
+    }, [conversationView, items]);
     const queuedBehindActiveTurnIds = useMemo<ReadonlySet<string>>(
       () =>
         queuedBehindActiveTurnKey
