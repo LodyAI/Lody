@@ -405,9 +405,9 @@ class LoroSessionBackend implements SessionBackend {
 
   async initialize(options: { skipAutoRead: boolean }): Promise<void> {
     if (options.skipAutoRead) return;
+    // Attaching also checks the existing tail synchronously, using directory fields only.
     this.sessionDoc.attachAutoRead();
     this.sessionDoc.attachModelSummary();
-    await this.sessionDoc.markLatestUserHistoryAsSeenIfNeeded();
   }
 
   /** Compatibility surface for older data-only SessionDocument fixtures. */

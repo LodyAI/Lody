@@ -44,6 +44,7 @@ import {
   type VisibleMessageEntry,
   type VisiblePrimaryPage,
 } from '@loro-dev/roost/lody-history';
+import type { SessionListRead } from './session-execution';
 import type { LoroDocumentManager, SessionDocument } from '@/lib/loro/doc';
 import { acquireRoostStreamsSyncOwner, createRoostNodeSessionServices } from './roost-node-session';
 import {
@@ -374,11 +375,12 @@ export function createRoostRemoteReadSessionServices(
     getSync()?.noteRemoteWrite(sessionId, note);
   };
 
-  const resolveSync = async (): Promise<RoostRemoteReadSyncLegacy> => {
+  const resolveSync = async (listRead?: SessionListRead): Promise<RoostRemoteReadSyncLegacy> => {
     if (disposed) throw new Error('Remote Roost history reader is disposed');
     const sync = getSync();
     if (sync) return sync;
-    if (ensureSync) {
+    // A list may use an existing replica, never wait on transport attachment or drain.
+    if (ensureSync && !listRead) {
       const ensured = await ensureSync();
       if (disposed) throw new Error('Remote Roost history reader is disposed');
       if (ensured) return ensured;
@@ -409,14 +411,10 @@ export function createRoostRemoteReadSessionServices(
 
   const withRoom = async <A>(
     fn: (handle: RoostRemoteReadRoomHandle) => Promise<A>,
-    options?: { readonly timeoutMs?: number; readonly sync?: boolean }
+    listRead?: SessionListRead
   ): Promise<A> => {
-    const sync = await resolveSync();
-    const timeoutMs = options?.timeoutMs ?? readTimeoutMs;
-    return await sync.withRoom(sessionId, fn, {
-      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-      ...(options?.sync !== undefined ? { sync: options.sync } : {}),
-    });
+    const sync = await resolveSync(listRead);
+    return sync.withRoom(sessionId, fn, listRead ?? { timeoutMs: readTimeoutMs });
   };
 
   const getWriteBackend = async (): Promise<SessionBackend> => {
@@ -460,7 +458,10 @@ export function createRoostRemoteReadSessionServices(
     return { lo, slice: all.slice(lo, hi) };
   };
 
-  const readLatestDirectoryPage = async (limit: number): Promise<SessionHistoryDirectoryPage> => {
+  const readLatestDirectoryPage = async (
+    limit: number,
+    listRead?: SessionListRead
+  ): Promise<SessionHistoryDirectoryPage> => {
     const bounded = Math.max(1, Math.min(limit, SESSION_HISTORY_READ_MAX_PAGE));
     return await withRoom(async (handle) => {
       if (handle.ready) {
@@ -468,15 +469,17 @@ export function createRoostRemoteReadSessionServices(
           async () => (await handle.history.countVisiblePrimaries(bounded)) >= bounded
         );
       }
-      await handle.history.catchUpIndex();
+      // A list already has a caught-up local index and cannot fetch older data.
+      if (!listRead) await handle.history.catchUpIndex();
       const page = await handle.history.readVisiblePrimaryPage({ latest: true, limit: bounded });
       return await toDirectoryPage(handle, page, undefined, encrypted);
-    });
+    }, listRead);
   };
 
   const readOlderDirectoryPage = async (
     cursor: string,
-    limit: number
+    limit: number,
+    listRead?: SessionListRead
   ): Promise<SessionHistoryDirectoryPage> => {
     const bounded = Math.max(1, Math.min(limit, SESSION_HISTORY_READ_MAX_PAGE));
     return await withRoom(async (handle) => {
@@ -488,10 +491,10 @@ export function createRoostRemoteReadSessionServices(
               .length >= bounded
         );
       }
-      await handle.history.catchUpIndex();
+      if (!listRead) await handle.history.catchUpIndex();
       const page = await handle.history.readVisiblePrimaryPage({ before, limit: bounded });
       return await toDirectoryPage(handle, page, undefined, encrypted);
-    });
+    }, listRead);
   };
 
   const readOldestDirectoryPage = async (limit: number): Promise<SessionHistoryDirectoryPage> => {

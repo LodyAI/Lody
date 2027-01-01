@@ -9388,6 +9388,8 @@ export class MessageHandler {
    */
   private withDaemonCommandScope<T>(run: () => T): T {
     const localSessionHost = {
+      readLiveStatus: (sessionId, includeActivity) =>
+        this.readSessionLiveStatus(sessionId, includeActivity),
       cancelSession: async (sessionId, turnId, mode) => {
         const targetTurnId =
           turnId ?? this.executionService.getExecutionSnapshot(sessionId).activeTurnId;
@@ -9458,22 +9460,6 @@ export class MessageHandler {
         userId: this.userId,
         host: {
           readInvocation: (sessionId) => this.readActiveInvocation(sessionId),
-          readLiveStatus: async (sessionId) => {
-            const live = resolveSessionLiveStatus({
-              presence: this.sessionActivePresence.getStatus(sessionId),
-              execution: this.executionService.getExecutionSnapshot(sessionId),
-              hasPendingDispatch: this.sessionDispatchWatcher.hasPendingDispatch(sessionId),
-            });
-            const activity = await this.readSessionLiveActivity(sessionId);
-            return {
-              sessionId,
-              machinePresence: 'online',
-              fresh: true,
-              state: live.state,
-              observedAt: getServerNow(),
-              ...(activity ? { activity } : {}),
-            };
-          },
           readActiveAssistantTurnId: (sessionId) => this.store.getTurnId(sessionId),
           resolveUserDisplayName: (userId) => this.sessionUserResolver.resolveDisplayName(userId),
           ...(this.botRuntime.getTriggers() ? { botTriggers: this.botRuntime.getTriggers() } : {}),

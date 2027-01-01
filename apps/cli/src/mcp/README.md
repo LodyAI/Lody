@@ -365,7 +365,8 @@ See [session relations](../../../../specs/session-relations.md).
   failures and explicit validation errors retain their existing non-retryable classification.
 - Daemon-hosted Session and catalog reads, including `lody_session_create_options`,
   `lody_session_list`, and `lody_session_status_many`, use the daemon replica. They do not
-  call Streams for the request. Background catalog sync stays with the daemon. Create
+  force a metadata or catalog sync. [List refresh](#session-list-observations) is bounded.
+  Background catalog sync stays with the daemon. Create
   options return local machines, agent configs, projects, and the current work context
   when those rows are present. The `current` field includes `agentRoleId` when the
   Session has one. This field does not include the Role name or prompt prefix. While
@@ -389,6 +390,31 @@ See [session relations](../../../../specs/session-relations.md).
   materialization retains its existing 1–30 second backoff until the Operation deadline
   (24 hours by default, configurable up to 7 days), always rechecking the fixed target
   Turn before writing.
+
+## Session list observations
+
+A page is ordered by activity and id. An unfiltered page needs live data only for
+the returned rows. With a busy or idle filter, read candidates in order until one
+extra match establishes the cursor. Each scan takes a fresh presence view. The
+bound daemon reads its own execution state directly. Remote live RPC batches
+divide the remaining 10 s RPC budget among the remaining batches. Connection
+setup and local reads have their own costs. Unanswered calls leave other evidence
+intact.
+
+`session-execution.ts` inspects the queue and the latest assistant's shallow
+fields when live signals are insufficient. Two tail rows normally decide the
+answer. A trailing run of other roles requires looking farther back. A finished
+assistant ends the search even if an earlier reply looks incomplete. Status
+requests still read activity and report the latest failure independently.
+
+The manager reads idle native Sessions through the engine and unowned plaintext
+Loro Sessions from a consistent SQLite snapshot. Concurrent reads of the same
+verified snapshot share one projection. A list borrows an active wrapper without
+resetting its idle clock. Lists rotate up to eight remote refresh candidates per scan and yield between small
+groups. Direct history and status requests can still join a room when those slots
+are full. Remote Roost list reads never wait for a backfill or extend a room's idle
+deadline. A cold remote replica may remain stale until a later refresh or a direct
+read. See the [ownership decision](../../../../.agents/notes/implemented/bug-fix/2026-11-02-cross-machine-read-room-lifetime.md).
 
 ## Role dispatch
 
