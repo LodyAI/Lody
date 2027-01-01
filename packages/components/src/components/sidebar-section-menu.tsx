@@ -9,7 +9,6 @@ import { themeSpace } from '../style/theme-scale.stylex';
 import { ContextMenu } from '@/ui/armed-overlays';
 import { Menu } from '@/ui/menu';
 import { sidebarSectionHeaderMarker } from './sidebar-section-markers.stylex';
-import type { SidebarUpdatedItem } from './sidebar-updated-session-list';
 
 export type MarkSectionRead = (sessionIds: readonly string[]) => void;
 export type ArchiveSettled = (targets: { id: string; settledAt: number }[]) => void;
