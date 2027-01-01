@@ -483,6 +483,7 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
     child = spawn(command, args, {
       cwd: REPO_ROOT,
       env,
+      detached: process.platform !== 'win32',
       stdio: ['ignore', 'pipe', 'pipe'],
     });
   } catch (spawnSyncErr) {
