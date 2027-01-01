@@ -125,6 +125,7 @@ import { getBotThreadPanelTabId, parseBotThreadPanelTabId } from './bot-thread-m
 import { ConnectedBotThreadPanel } from './bot-thread-panel';
 import { BotConnectorsPanel } from './bot-triggers-panel';
 import { BotNewChatButton, BotSessionTopBar } from './lody-bot-icon';
+import { SessionFileContentView } from '@/components/sessions/session-file-content-view';
 import { BotTaskBoard } from './bot-task-board';
 import { SpecialistBotDialog } from './specialist-bot-dialog';
 
@@ -609,6 +610,36 @@ export function BotDetail({ botId }: BotDetailProps) {
     [revealOverlay, updatePanel]
   );
 
+  const handleOpenFilePath = useCallback(
+    (rawTarget: string) => {
+      if (isMobile || !activeSession) return;
+      const trimmed = rawTarget.trim();
+      if (!trimmed) return;
+      const lineMatch = trimmed.match(/^(.*?):(\d+)(?:-(\d+))?$/);
+      const filePath = (lineMatch ? lineMatch[1] : trimmed).trim();
+      if (!filePath) return;
+      const startLine = lineMatch ? Number(lineMatch[2]) : undefined;
+      const endLine = lineMatch?.[3] ? Number(lineMatch[3]) : startLine;
+      const baseName = filePath.split(/[\\/]/).pop() || filePath;
+      const label =
+        startLine !== undefined
+          ? endLine && endLine !== startLine
+            ? `${baseName}:${startLine}-${endLine}`
+            : `${baseName}:${startLine}`
+          : baseName;
+      upsertViewerTab({
+        id: `file:${activeSession.id}:${filePath}:${startLine ?? ''}:${endLine ?? ''}`,
+        type: 'file',
+        filePath,
+        ...(startLine !== undefined ? { startLine } : {}),
+        ...(endLine !== undefined ? { endLine } : {}),
+        sessionId: activeSession.id,
+        label,
+      });
+    },
+    [activeSession, isMobile, upsertViewerTab]
+  );
+
   const handleOpenOwnedPrTab = useCallback(
     (
       ownerSessionId: SessionId | null,
@@ -781,7 +812,8 @@ export function BotDetail({ botId }: BotDetailProps) {
       ...viewerTabs.map((tab): SessionSidePanelTabItem => ({
         id: tab.id,
         label: tab.label,
-        kind: tab.type === 'url' ? 'browser' : 'pr',
+        kind: tab.type === 'url' ? 'browser' : tab.type === 'file' ? 'file' : 'pr',
+        ...(tab.type === 'file' ? { filePath: tab.filePath } : {}),
         closeable: true,
       })),
     ];
@@ -1065,6 +1097,7 @@ export function BotDetail({ botId }: BotDetailProps) {
       onClearReplyDraft={handleClearReplyDraft}
       onOpenThread={handleOpenThread}
       onNavigateSession={handleNavigatePanelSession}
+      onFilePathClick={isMobile ? undefined : handleOpenFilePath}
       onRestoreSession={handleRestoreBotSession}
       onThreadHostStateChange={setThreadHostState}
       toolbarContainer={isMobile ? toolbarContainer : null}
@@ -1286,6 +1319,16 @@ export function BotDetail({ botId }: BotDetailProps) {
                   visible={isViewerActive && visible}
                   className={stylex.props(styles.rootFill).className}
                 />
+              ) : tab.type === 'file' ? (
+                activeSession ? (
+                  <SessionFileContentView
+                    sessionId={tab.sessionId}
+                    session={activeSession}
+                    filePath={tab.filePath}
+                    startLine={tab.startLine}
+                    endLine={tab.endLine}
+                  />
+                ) : null
               ) : (
                 <OwnedUrlViewer
                   tabId={tab.id}

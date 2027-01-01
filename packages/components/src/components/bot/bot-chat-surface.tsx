@@ -193,6 +193,7 @@ interface BotChatSurfaceProps {
   onClearReplyDraft?: () => void;
   onOpenThread?: (threadRootId: string, previewHint?: string) => void;
   onNavigateSession?: (target: SessionNavigationTarget) => void;
+  onFilePathClick?: (filePath: string) => void;
   onRestoreSession?: () => void | Promise<void>;
   onThreadHostStateChange?: (state: BotThreadHostState) => void;
   /** Optional portal container in the top bar for `toolbarEndSlot`. */
@@ -357,6 +358,7 @@ export const BotChatSurface = memo(
       onClearReplyDraft,
       onOpenThread,
       onNavigateSession,
+      onFilePathClick,
       onRestoreSession,
       onThreadHostStateChange,
       toolbarContainer,
@@ -1490,6 +1492,7 @@ export const BotChatSurface = memo(
                         trailingContent={pendingMessages.trailingContent}
                         localUserMessages={pendingMessages.localUserMessages}
                         onNavigateSession={onNavigateSession}
+                        onFilePathClick={onFilePathClick}
                         onVisibleTurnRangeChange={onVisibleTurnRangeChange}
                         conversationFontSize={conversationFontSize}
                         agentActivityLabel={agentActivityLabel}

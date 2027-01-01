@@ -31,6 +31,15 @@ export type BotViewerTab =
       type: 'url';
       url: string;
       label: string;
+    }
+  | {
+      id: string;
+      type: 'file';
+      filePath: string;
+      startLine?: number;
+      endLine?: number;
+      sessionId: SessionId;
+      label: string;
     };
 
 export type BotThreadTab = { readonly threadRootId: string; readonly previewHint?: string };

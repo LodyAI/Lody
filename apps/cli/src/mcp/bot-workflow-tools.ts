@@ -53,13 +53,18 @@ import {
 import {
   botAddPrLabels,
   botCommentOnPr,
+  botDeletePrComment,
   botFetchPrDetails,
   botListRepoPrs,
+  botMergePr,
   botRemovePrLabel,
   botRequestPrReviewers,
+  botRerunWorkflow,
   botSetPrDraft,
   botSetPrState,
+  botSubmitPrReview,
   botUpdatePr,
+  botUpdatePrComment,
   deriveWatchedPrStatus,
   resolveBotGitHubToken,
 } from '@/bot/bot-pr-actions';
@@ -209,6 +214,11 @@ const PrToolInputSchema = z
       'list',
       'update',
       'comment',
+      'update_comment',
+      'delete_comment',
+      'review',
+      'merge',
+      'rerun_workflow',
       'add_labels',
       'remove_labels',
       'request_reviewers',
@@ -227,6 +237,14 @@ const PrToolInputSchema = z
     labels: z.array(z.string().trim().min(1).max(100)).max(20).optional(),
     reviewers: z.array(z.string().trim().min(1).max(100)).max(20).optional(),
     draft: z.boolean().optional(),
+    commentId: z.number().int().positive().optional(),
+    reviewEvent: z.enum(['APPROVE', 'REQUEST_CHANGES', 'COMMENT']).optional(),
+    mergeMethod: z.enum(['merge', 'squash', 'rebase']).optional(),
+    expectedHeadSha: z.string().trim().min(7).max(64).optional(),
+    commitTitle: z.string().trim().min(1).max(200).optional(),
+    commitMessage: z.string().max(16000).optional(),
+    runId: z.number().int().positive().optional(),
+    failedOnly: z.boolean().optional(),
   })
   .strict();
 
@@ -1010,10 +1028,10 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
     registerSessionTool(
       BOT_PR_TOOL_NAME,
       {
-        summary: 'Take over, watch, group stacks, and maintain GitHub pull requests',
+        summary: 'Take over, watch, group stacks, review, merge, and maintain GitHub pull requests',
         title: 'Manage GitHub PRs',
         description:
-          'Take over or stop watching external GitHub PRs (with stack grouping by stackId or base->head chain), view/list PRs, update title/body/base, comment, add/remove labels, request reviewers, toggle draft, or close/reopen.',
+          'Take over or stop watching external GitHub PRs (with stack grouping by stackId or base->head chain), view/list PRs, update title/body/base, comment (create/update/delete), submit reviews/approvals, merge, rerun workflow runs, add/remove labels, request reviewers, toggle draft, or close/reopen.',
         inputSchema: PrToolInputSchema,
         exemptFromHelp: true,
       },
@@ -1087,6 +1105,63 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
             return jsonTextResult({ ok: true, prs });
           }
 
+          if (args.action === 'rerun_workflow') {
+            const cleanRepo =
+              coord?.repoFullName ??
+              (args.repo
+                ? args.repo
+                    .trim()
+                    .replace(/^https?:\/\/github\.com\//i, '')
+                    .replace(/^github\.com\//i, '')
+                    .replace(/\.git$/i, '')
+                    .replace(/\/+$/, '')
+                : undefined);
+            if (!cleanRepo) throw new Error('repo or prUrl is required for rerun_workflow');
+            if (!args.runId) throw new Error('runId is required for rerun_workflow');
+            const rerunToken = await resolveBotGitHubToken({
+              repoFullName: cleanRepo,
+              resolveWorkspaceCredential,
+            });
+            await botRerunWorkflow(rerunToken, cleanRepo, args.runId, Boolean(args.failedOnly));
+            return jsonTextResult({
+              ok: true,
+              repo: cleanRepo,
+              runId: args.runId,
+              failedOnly: Boolean(args.failedOnly),
+            });
+          }
+
+          if (args.action === 'update_comment' || args.action === 'delete_comment') {
+            const cleanRepo =
+              coord?.repoFullName ??
+              (args.repo
+                ? args.repo
+                    .trim()
+                    .replace(/^https?:\/\/github\.com\//i, '')
+                    .replace(/^github\.com\//i, '')
+                    .replace(/\.git$/i, '')
+                    .replace(/\/+$/, '')
+                : undefined);
+            if (!cleanRepo) throw new Error(`repo or prUrl is required for ${args.action}`);
+            if (!args.commentId) throw new Error(`commentId is required for ${args.action}`);
+            const commentToken = await resolveBotGitHubToken({
+              repoFullName: cleanRepo,
+              resolveWorkspaceCredential,
+            });
+            if (args.action === 'update_comment') {
+              if (!args.body?.trim()) throw new Error('body is required for update_comment');
+              const result = await botUpdatePrComment(
+                commentToken,
+                cleanRepo,
+                args.commentId,
+                args.body
+              );
+              return jsonTextResult({ ok: true, result });
+            }
+            await botDeletePrComment(commentToken, cleanRepo, args.commentId);
+            return jsonTextResult({ ok: true, commentId: args.commentId, deleted: true });
+          }
+
           if (!coord) throw new Error('prUrl or (repo + prNumber) is required');
           const token = await resolveBotGitHubToken({
             repoFullName: coord.repoFullName,
@@ -1146,6 +1221,46 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
               coord.prNumber,
               args.body
             );
+            return jsonTextResult({ ok: true, result });
+          }
+          if (args.action === 'review') {
+            const event = args.reviewEvent ?? 'COMMENT';
+            if ((event === 'REQUEST_CHANGES' || event === 'COMMENT') && !args.body?.trim()) {
+              throw new Error(`body is required when reviewEvent is ${event}`);
+            }
+            const result = await botSubmitPrReview(token, coord.repoFullName, coord.prNumber, {
+              event,
+              ...(args.body !== undefined ? { body: args.body } : {}),
+              ...(args.expectedHeadSha ? { commitId: args.expectedHeadSha } : {}),
+            });
+            return jsonTextResult({ ok: true, result });
+          }
+          if (args.action === 'merge') {
+            const result = await botMergePr(token, coord.repoFullName, coord.prNumber, {
+              method: args.mergeMethod ?? 'squash',
+              ...(args.expectedHeadSha ? { sha: args.expectedHeadSha } : {}),
+              ...(args.commitTitle ? { commitTitle: args.commitTitle } : {}),
+              ...(args.commitMessage ? { commitMessage: args.commitMessage } : {}),
+            });
+            const watched = await readBotWatchedPrsFromRepo(
+              context.daemon.manager.repo,
+              context.workspaceId,
+              botId
+            );
+            if (watched[key] && result.merged) {
+              await upsertBotWatchedPrInRepo(
+                context.daemon.manager.repo,
+                context.workspaceId,
+                botId,
+                key,
+                (latest) => ({
+                  ...(latest ?? watched[key]!),
+                  status: 'merged',
+                  ...(result.sha ? { headSha: result.sha } : {}),
+                  updatedAt: now,
+                })
+              );
+            }
             return jsonTextResult({ ok: true, result });
           }
           if (args.action === 'add_labels') {

@@ -3,7 +3,10 @@ import {
   githubFetchPullRequestDetails,
   githubFetchRepoPullRequests,
   githubMarkPullRequestReadyForReview,
+  githubMergePullRequest,
   githubSetPullRequestState,
+  type GitHubMergeMethod,
+  type GitHubMergeResult,
   type GitHubPullRequestDetails,
   type PrStatus,
   type RemotePullRequestSummary,
@@ -109,6 +112,87 @@ export async function botCommentOnPr(
   body: string
 ): Promise<unknown> {
   return await githubCreatePRIssueComment(token, repoFullName, prNumber, body);
+}
+
+export async function botUpdatePrComment(
+  token: string,
+  repoFullName: string,
+  commentId: number,
+  body: string
+): Promise<unknown> {
+  return await githubJsonRequest(
+    token,
+    `https://api.github.com/repos/${repoFullName}/issues/comments/${commentId}`,
+    {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ body }),
+    }
+  );
+}
+
+export async function botDeletePrComment(
+  token: string,
+  repoFullName: string,
+  commentId: number
+): Promise<void> {
+  await githubJsonRequest(
+    token,
+    `https://api.github.com/repos/${repoFullName}/issues/comments/${commentId}`,
+    { method: 'DELETE' }
+  );
+}
+
+export async function botSubmitPrReview(
+  token: string,
+  repoFullName: string,
+  prNumber: number,
+  input: {
+    readonly event: 'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT';
+    readonly body?: string;
+    readonly commitId?: string;
+  }
+): Promise<unknown> {
+  const payload: Record<string, unknown> = { event: input.event };
+  if (input.body?.trim()) payload.body = input.body;
+  if (input.commitId?.trim()) payload.commit_id = input.commitId.trim();
+  return await githubJsonRequest(
+    token,
+    `https://api.github.com/repos/${repoFullName}/pulls/${prNumber}/reviews`,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function botMergePr(
+  token: string,
+  repoFullName: string,
+  prNumber: number,
+  input: {
+    readonly method: GitHubMergeMethod;
+    readonly sha?: string;
+    readonly commitTitle?: string;
+    readonly commitMessage?: string;
+  }
+): Promise<GitHubMergeResult> {
+  return await githubMergePullRequest(token, repoFullName, prNumber, input);
+}
+
+export async function botRerunWorkflow(
+  token: string,
+  repoFullName: string,
+  runId: number,
+  failedOnly = false
+): Promise<void> {
+  const suffix = failedOnly ? 'rerun-failed-jobs' : 'rerun';
+  await githubJsonRequest(
+    token,
+    `https://api.github.com/repos/${repoFullName}/actions/runs/${runId}/${suffix}`,
+    { method: 'POST' }
+  );
 }
 
 export async function botAddPrLabels(
