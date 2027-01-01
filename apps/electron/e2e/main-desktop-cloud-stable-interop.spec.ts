@@ -769,6 +769,102 @@ async function collectOrderedMarkers(page: Page, pattern: string): Promise<strin
   return seen
 }
 
+async function verifyApprovalsAndAskUser(
+  page: Page,
+  ctx: SelfhostContext,
+  format: SessionFormat,
+  prefix: string
+): Promise<void> {
+  const composer = page.locator(COMPOSER_SELECTOR).first()
+  const sendButton = page.getByTestId('composer-send')
+  const stopButton = page.getByTestId('composer-stop')
+  const viewport = page.locator('[data-conversation-scroll-engine]')
+
+  // Allow
+  const allowMarker = `${prefix}-allow-${format}-${randomUUID().slice(0, 8)}`
+  await composer.fill(`[SCRIPTED:PERMISSION:Approve edit] [MARK:${allowMarker}]`)
+  await expect(sendButton).toBeEnabled({ timeout: 15000 })
+  await sendButton.click()
+  const allowBtn = page.getByRole('button', { name: /^Allow/iu }).first()
+  await expect(allowBtn).toBeVisible({ timeout: 30000 })
+  await allowBtn.click()
+  await expect(allowBtn).toBeHidden({ timeout: 15000 })
+  await expect
+    .poll(
+      async () =>
+        (await readAcpEvents(ctx.acpEventLogPath)).filter(
+          (e) => e.event === 'permission-outcome' && e.marker === allowMarker
+        ),
+      { timeout: 20000 }
+    )
+    .toHaveLength(1)
+  expect(
+    (await readAcpEvents(ctx.acpEventLogPath)).find(
+      (e) => e.event === 'permission-outcome' && e.marker === allowMarker
+    )?.outcome
+  ).toBe('allow-once')
+  await expect(stopButton).toHaveCount(0, { timeout: 25000 })
+
+  // Reject
+  const rejectMarker = `${prefix}-reject-${format}-${randomUUID().slice(0, 8)}`
+  await composer.fill(`[SCRIPTED:PERMISSION:Reject edit] [MARK:${rejectMarker}]`)
+  await expect(sendButton).toBeEnabled({ timeout: 15000 })
+  await sendButton.click()
+  const rejectBtn = page.getByRole('button', { name: /^(Reject|Deny|拒绝)/iu }).first()
+  await expect(rejectBtn).toBeVisible({ timeout: 30000 })
+  await rejectBtn.click()
+  await expect(rejectBtn).toBeHidden({ timeout: 15000 })
+  await expect
+    .poll(
+      async () =>
+        (await readAcpEvents(ctx.acpEventLogPath)).filter(
+          (e) => e.event === 'permission-outcome' && e.marker === rejectMarker
+        ),
+      { timeout: 20000 }
+    )
+    .toHaveLength(1)
+  expect(
+    (await readAcpEvents(ctx.acpEventLogPath)).find(
+      (e) => e.event === 'permission-outcome' && e.marker === rejectMarker
+    )?.outcome
+  ).toBe('reject-once')
+  await expect(stopButton).toHaveCount(0, { timeout: 25000 })
+
+  // AskUserQuestion
+  const askMarker = `${prefix}-ask-${format}-${randomUUID().slice(0, 8)}`
+  await composer.fill(`[SCRIPTED:ASK_USER:Deploy where?] [MARK:${askMarker}]`)
+  await expect(sendButton).toBeEnabled({ timeout: 15000 })
+  await sendButton.click()
+  const stagingOption = page.getByRole('button', { name: /Staging/iu }).first()
+  await expect(stagingOption).toBeVisible({ timeout: 30000 })
+  await stagingOption.click()
+  const submitAnswerBtn = page.getByRole('button', { name: /^(Submit|Confirm|提交|确定)/iu }).first()
+  if (await submitAnswerBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
+    await submitAnswerBtn.click()
+  }
+  await expect
+    .poll(
+      async () =>
+        (await readAcpEvents(ctx.acpEventLogPath)).filter(
+          (e) => e.event === 'permission-outcome' && e.marker === askMarker
+        ),
+      { timeout: 20000 }
+    )
+    .toHaveLength(1)
+  expect(
+    (await readAcpEvents(ctx.acpEventLogPath)).find(
+      (e) => e.event === 'permission-outcome' && e.marker === askMarker
+    )?.outcome
+  ).toBe('answer')
+  await expect(
+    viewport.getByText('ASK_USER_OUTCOME:answer', { exact: false }).first()
+  ).toBeVisible({ timeout: 20000 })
+  await expect(viewport.getByText('Staging', { exact: false }).first()).toBeVisible({
+    timeout: 20000
+  })
+  await expect(stopButton).toHaveCount(0, { timeout: 25000 })
+}
+
 // =========================================================================
 // 1. Next Desktop -> Stable Node CLI Machine (roost & loro)
 // =========================================================================
@@ -909,25 +1005,8 @@ for (const format of ['roost', 'loro'] as const) {
         sha256: txtSha
       })
 
-      // 1e. Permission approval.
-      const permMarker = `sn-perm-${format}-${randomUUID().slice(0, 8)}`
-      await composer.fill(`[SCRIPTED:PERMISSION:Approve edit] [MARK:${permMarker}]`)
-      await expect(sendButton).toBeEnabled({ timeout: 15000 })
-      await sendButton.click()
-      const allowBtn = page.getByRole('button', { name: /^Allow/iu }).first()
-      await expect(allowBtn).toBeVisible({ timeout: 30000 })
-      await allowBtn.click()
-      await expect(allowBtn).toBeHidden({ timeout: 15000 })
-      await expect
-        .poll(
-          async () =>
-            (await readAcpEvents(ctx.acpEventLogPath)).find(
-              (e) => e.event === 'permission-outcome' && e.marker === permMarker
-            )?.outcome,
-          { timeout: 20000 }
-        )
-        .toBe('allow-once')
-      await expect(stopButton).toHaveCount(0, { timeout: 25000 })
+      // 1e. Permission approvals (Allow, Reject) and AskUserQuestion (single-effect).
+      await verifyApprovalsAndAskUser(page, ctx, format, 'sn')
 
       // 1f. Remote Stable Node CLI offline -> send -> restart -> delivered exactly once.
       await ctx.server.stopDaemon!()
@@ -943,7 +1022,6 @@ for (const format of ['roost', 'loro'] as const) {
         await viewport.getByText(`Echo: [MARK:${offlineToken}]`, { exact: false }).count()
       ).toBe(0)
 
-      const echoCountBeforeOffline = await viewport.getByText('Echo:', { exact: false }).count()
       const restartAt = Date.now()
       await ctx.server.restartDaemon!()
       let deliveredAfterMs: number | null = null
@@ -970,11 +1048,9 @@ for (const format of ['roost', 'loro'] as const) {
           { timeout: 35000 }
         )
         .toBe(true)
-      await expect
-        .poll(async () => viewport.getByText('Echo:', { exact: false }).count(), {
-          timeout: 35000
-        })
-        .toBeGreaterThan(echoCountBeforeOffline)
+      await expect(
+        viewport.getByText(`Echo: [MARK:${offlineToken}]`, { exact: false }).first()
+      ).toBeVisible({ timeout: 35000 })
       await expect(stopButton).toBeHidden({ timeout: 20000 })
       console.log(
         `[interop:next->node:${format}] sessionId=${sessionId} offlineDeliveredAfterMs=${deliveredAfterMs}`
@@ -1401,6 +1477,38 @@ for (const format of ['roost', 'loro'] as const) {
     } finally {
       await stableDesk.dispose(failed)
       await nextDesk.dispose(failed)
+      await ctx.close()
+    }
+  })
+}
+
+// =========================================================================
+// 4. Next Desktop -> Remote Rust lody approvals (Allow, Reject, AskUserQuestion)
+// =========================================================================
+for (const format of ['roost', 'loro'] as const) {
+  test(`Next desktop -> Remote Rust lody (${format}): allow, reject, and AskUserQuestion single-effect`, async () => {
+    const ctx = await startSharedSelfhost({ startDaemon: true, daemonTarget: 'rust' })
+    const d = await createDesktopClient(ctx, 'next', `next-to-rust-${format}`)
+    let failed = false
+    try {
+      const page = await d.signInAndOpenWorkspace({ roost: format === 'roost' })
+      await expect.poll(() => d.bridge('isAgentStoreReady'), { timeout: 30000 }).toBe(true)
+      const remoteProjectName = ctx.projectDir.split('/').at(-1)!
+      await selectProject(page, remoteProjectName)
+      await verifyApprovalsAndAskUser(page, ctx, format, 'rr')
+      expect(d.pageErrors).toEqual([])
+      expect(d.reactErrors).toEqual([])
+      const nextAnomalies = summarizeLogAnomalies(
+        `next-to-rust-${format}`,
+        await readAllLogs(d.dataDir, d.consoleLogPath)
+      )
+      expect(nextAnomalies).toEqual([])
+    } catch (error) {
+      failed = true
+      await d.saveFailureArtifacts(`failure-next-to-rust-${format}`)
+      throw error
+    } finally {
+      await d.dispose(failed)
       await ctx.close()
     }
   })

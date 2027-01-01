@@ -1019,6 +1019,10 @@ export async function startMobileSelfhostServer(
       { planTier?: 'free' | 'plus' | 'enterprise'; checkoutPending?: boolean; valid?: boolean }
     >();
     const cliTokens = new Map<string, { userId: string }>([[cliToken, { userId }]]);
+    const automationControlTokens = new Map<
+      string,
+      { intent: Record<string, unknown>; requesterUserId: string; expiresAt: number }
+    >();
     const cliApiKeysById = new Map<string, { apiKey: string; userId: string }>();
     const orgInvitations = new Map<string, StoredOrgInvitation>();
     const deviceCodes = new Map<string, StoredDeviceCode>();
@@ -3157,6 +3161,7 @@ export async function startMobileSelfhostServer(
 
       cliTokens.clear();
       cliTokens.set(cliToken, { userId });
+      automationControlTokens.clear();
 
       for (const [uid] of [...authUsers.entries()]) {
         if (uid !== userId) authUsers.delete(uid);
@@ -3873,6 +3878,169 @@ export async function startMobileSelfhostServer(
             });
             return;
           }
+        }
+        if (pathname === '/api/session-automation/request-token' && method === 'POST') {
+          const caller = resolveAuthorizedUser(req);
+          if (!caller) {
+            sendJson(res, 401, { code: 'UNAUTHORIZED', message: 'No active session' });
+            return;
+          }
+          let body: Record<string, unknown>;
+          try {
+            const parsed = JSON.parse((await readScannedBody()).toString('utf8'));
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+              sendJson(res, 400, { error: 'Invalid JSON body' });
+              return;
+            }
+            body = parsed as Record<string, unknown>;
+          } catch {
+            sendJson(res, 400, { error: 'Invalid JSON body' });
+            return;
+          }
+          const allowedKeys = new Set([
+            'workspaceId',
+            'machineId',
+            'sessionId',
+            'runtimeNonce',
+            'requestId',
+            'responseKey',
+            'operation',
+          ]);
+          const isNonEmptyStr = (v: unknown): v is string =>
+            typeof v === 'string' && v.length > 0 && v.length <= 512;
+          const isUuid = (v: unknown): v is string =>
+            typeof v === 'string' &&
+            /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v);
+          const isValidOp = (op: unknown): boolean => {
+            if (!op || typeof op !== 'object' || Array.isArray(op)) return false;
+            const o = op as Record<string, unknown>;
+            if (o.type === 'interactions') {
+              return (
+                Object.keys(o).length === 2 &&
+                typeof o.digest === 'string' &&
+                /^[0-9a-f]{64}$/.test(o.digest)
+              );
+            }
+            if (o.type === 'settings') return Object.keys(o).length === 1;
+            if (o.type === 'cancel') return Object.keys(o).length === 2 && isNonEmptyStr(o.id);
+            if (o.type === 'list') {
+              return (
+                (Object.keys(o).length === 1 ||
+                  (Object.keys(o).length === 2 && isNonEmptyStr(o.after)))
+              );
+            }
+            if (o.type === 'configure') {
+              return Object.keys(o).length === 2 && !!o.settings && typeof o.settings === 'object';
+            }
+            return false;
+          };
+          const isResponseKey = (v: unknown): boolean => {
+            if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+            const o = v as Record<string, unknown>;
+            return (
+              Object.keys(o).length === 4 &&
+              o.type === 'rpc-secret-public-key-v2' &&
+              o.algorithm === 'XWING-HPKE-CHACHA20POLY1305' &&
+              typeof o.keyId === 'string' &&
+              o.keyId.length >= 1 &&
+              o.keyId.length <= 128 &&
+              /^[A-Za-z0-9_-]+$/.test(o.keyId) &&
+              typeof o.publicKey === 'string' &&
+              o.publicKey.length === 1622 &&
+              /^[A-Za-z0-9_-]+$/.test(o.publicKey)
+            );
+          };
+          if (
+            Object.keys(body).some((k) => !allowedKeys.has(k)) ||
+            !isNonEmptyStr(body.workspaceId) ||
+            !isNonEmptyStr(body.machineId) ||
+            !isNonEmptyStr(body.sessionId) ||
+            !isUuid(body.runtimeNonce) ||
+            !isUuid(body.requestId) ||
+            !isResponseKey(body.responseKey) ||
+            !isValidOp(body.operation)
+          ) {
+            sendJson(res, 400, { error: 'Invalid automation intent' });
+            return;
+          }
+          const wsOrg = organizations.get(body.workspaceId);
+          if (!wsOrg || !wsOrg.members.some((m) => m.userId === caller.id)) {
+            sendJson(res, 403, { error: 'Forbidden' });
+            return;
+          }
+          const now = Date.now();
+          for (const [tok, entry] of automationControlTokens.entries()) {
+            if (entry.expiresAt <= now) automationControlTokens.delete(tok);
+          }
+          const requestToken = `sat_${randomBytes(24).toString('base64url')}`;
+          automationControlTokens.set(requestToken, {
+            intent: { ...body, requesterUserId: caller.id },
+            requesterUserId: caller.id,
+            expiresAt: now + 60_000,
+          });
+          sendJson(res, 200, { requestToken, requesterUserId: caller.id });
+          return;
+        }
+        if (pathname === '/api/session-automation/verify' && method === 'POST') {
+          const authHeader = req.headers.authorization;
+          const bearer =
+            typeof authHeader === 'string' && /^Bearer\s+/i.test(authHeader)
+              ? authHeader.replace(/^Bearer\s+/i, '').trim()
+              : '';
+          const cliHit = bearer ? cliTokens.get(bearer) : undefined;
+          if (!cliHit) {
+            sendJson(res, 401, { error: 'Unauthorized' });
+            return;
+          }
+          let body: { intent?: unknown; requestToken?: unknown };
+          try {
+            const parsed = JSON.parse((await readScannedBody()).toString('utf8'));
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+              sendJson(res, 400, { error: 'Invalid JSON body' });
+              return;
+            }
+            body = parsed as { intent?: unknown; requestToken?: unknown };
+          } catch {
+            sendJson(res, 400, { error: 'Invalid JSON body' });
+            return;
+          }
+          if (typeof body.requestToken !== 'string' || !body.requestToken) {
+            sendJson(res, 403, { error: 'Invalid token' });
+            return;
+          }
+          const entry = automationControlTokens.get(body.requestToken);
+          // Single-use proof: consume before comparison so invalid probes cannot replay.
+          automationControlTokens.delete(body.requestToken);
+          if (!entry || entry.expiresAt <= Date.now()) {
+            sendJson(res, 403, { error: 'Token expired or unknown' });
+            return;
+          }
+          const canonicalize = (v: unknown): unknown => {
+            if (Array.isArray(v)) return v.map(canonicalize);
+            if (v && typeof v === 'object') {
+              const sorted: Record<string, unknown> = {};
+              for (const k of Object.keys(v as Record<string, unknown>).sort()) {
+                sorted[k] = canonicalize((v as Record<string, unknown>)[k]);
+              }
+              return sorted;
+            }
+            return v;
+          };
+          if (JSON.stringify(canonicalize(body.intent)) !== JSON.stringify(canonicalize(entry.intent))) {
+            sendJson(res, 403, { error: 'Intent mismatch' });
+            return;
+          }
+          const wsId = String(entry.intent.workspaceId);
+          const wsOrg = organizations.get(wsId);
+          if (!wsOrg || !wsOrg.members.some((m) => m.userId === cliHit.userId)) {
+            sendJson(res, 403, { error: 'Forbidden' });
+            return;
+          }
+          sendJson(res, 200, {
+            requesterUserId: entry.requesterUserId,
+            expiresAt: entry.expiresAt,
+          });
+          return;
         }
         if (pathname === '/api/auth/convex/token' && method === 'GET') {
           fakeE2eeCloud.scanHttp(req, url);

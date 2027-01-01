@@ -2390,6 +2390,11 @@ async fn classify_roost_recovery_lookup(
 
     let machine_id = trimmed_str(meta_fields.get("machineId")).unwrap_or_default();
     if !machine_id.is_empty()
+        && let (Some(user_id), Some(timestamp), Some(input_config)) = (
+            trimmed_str(entry.get("userId")),
+            trimmed_str(entry.get("timestamp")),
+            entry.get("inputConfig").filter(|v| v.is_object()),
+        )
         && let Ok(reply) = best_effort_feature_rpc(
             runtime,
             ws,
@@ -2398,9 +2403,9 @@ async fn classify_roost_recovery_lookup(
             json!({
                 "sessionId": sid.0,
                 "userTurnId": input_id,
-                "userId": trimmed_str(entry.get("userId")),
-                "timestamp": trimmed_str(entry.get("timestamp")),
-                "inputConfig": entry.get("inputConfig").cloned().unwrap_or(Value::Null),
+                "userId": user_id,
+                "timestamp": timestamp,
+                "inputConfig": input_config,
             }),
         )
         .await

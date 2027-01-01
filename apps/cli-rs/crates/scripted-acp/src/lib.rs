@@ -136,6 +136,9 @@ pub enum PromptDirective {
         title: String,
         rich: bool,
     },
+    AskUser {
+        question: String,
+    },
     Hold {
         barrier_dir: PathBuf,
     },
@@ -209,6 +212,11 @@ pub fn parse_prompt_directive(prompt_text: &str) -> PromptDirective {
         return PromptDirective::Permission {
             title: "Run synthetic tool".to_string(),
             rich: false,
+        };
+    }
+    if let Some(rest) = directive.strip_prefix("ASK_USER:") {
+        return PromptDirective::AskUser {
+            question: rest.to_string(),
         };
     }
     if let Some(rest) = directive.strip_prefix("HOLD:") {
@@ -1216,6 +1224,7 @@ fn process_requests<W: Write + Send + 'static>(
                     PromptDirective::Reply { .. } => "reply",
                     PromptDirective::EditFile { .. } => "edit",
                     PromptDirective::Permission { .. } => "permission",
+                    PromptDirective::AskUser { .. } => "ask-user",
                     PromptDirective::Hold { .. } => "hold",
                     PromptDirective::Activity { .. } => "activity",
                     PromptDirective::McpInfo => "mcp-info",
@@ -1774,7 +1783,7 @@ fn process_requests<W: Write + Send + 'static>(
                                 "params": params
                             }),
                         )?;
-                        let outcome =
+                        let (outcome, _meta) =
                             wait_for_permission_or_cancel(&reply_rx, cancel_flags, &session_id);
                         pending_client_replies.lock().unwrap().remove(&req_key);
                         recorder.record(RecordedAcpEvent {
@@ -1842,6 +1851,117 @@ fn process_requests<W: Write + Send + 'static>(
                             &id,
                             &session_id,
                             "permission",
+                            marker,
+                            stop_reason,
+                        )?;
+                    }
+                    PromptDirective::AskUser { question } => {
+                        *outbound_req_seq += 1;
+                        let req_id = format!("ask-req-{}", *outbound_req_seq);
+                        let tool_call_id = format!("ask-call-{}", *outbound_req_seq);
+                        let params = json!({
+                            "sessionId": session_id,
+                            "toolCall": {
+                                "toolCallId": tool_call_id,
+                                "title": question,
+                                "kind": "other",
+                                "status": "pending"
+                            },
+                            "options": [
+                                { "optionId": "answer", "name": "Submit", "kind": "allow_once" },
+                                { "optionId": "cancel", "name": "Cancel", "kind": "reject_once" }
+                            ],
+                            "_meta": {
+                                "claudeCode": {
+                                    "askUserQuestion": {
+                                        "questions": [
+                                            {
+                                                "id": "target",
+                                                "header": "Target",
+                                                "question": question,
+                                                "options": [
+                                                    { "label": "Staging" },
+                                                    { "label": "Production" }
+                                                ]
+                                            }
+                                        ]
+                                    }
+                                }
+                            }
+                        });
+                        let mut update = params["toolCall"].clone();
+                        update["sessionUpdate"] = json!("tool_call");
+                        send_json(
+                            writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": { "sessionId": session_id, "update": update }
+                            }),
+                        )?;
+                        let (reply_tx, reply_rx) = mpsc::channel();
+                        let req_key = json!(req_id).to_string();
+                        pending_client_replies
+                            .lock()
+                            .unwrap()
+                            .insert(req_key.clone(), reply_tx);
+                        send_json(
+                            writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "method": "session/request_permission",
+                                "params": params
+                            }),
+                        )?;
+                        let (outcome, meta) =
+                            wait_for_permission_or_cancel(&reply_rx, cancel_flags, &session_id);
+                        pending_client_replies.lock().unwrap().remove(&req_key);
+                        recorder.record(RecordedAcpEvent {
+                            pid,
+                            event: "permission-outcome".to_string(),
+                            session_id: Some(session_id.clone()),
+                            mode: Some("ask-user".to_string()),
+                            marker: marker.clone(),
+                            outcome: Some(outcome.clone()),
+                            stop_reason: None,
+                        });
+                        let (tool_status, stop_reason) = match outcome.as_str() {
+                            "answer" => ("completed", "end_turn"),
+                            "cancelled" => ("failed", "cancelled"),
+                            _ => ("failed", "end_turn"),
+                        };
+                        send_json(
+                            writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": session_id,
+                                    "update": {
+                                        "sessionUpdate": "tool_call_update",
+                                        "toolCallId": tool_call_id,
+                                        "status": tool_status
+                                    }
+                                }
+                            }),
+                        )?;
+                        let meta_json = meta
+                            .as_ref()
+                            .and_then(|v| serde_json::to_string(v).ok())
+                            .unwrap_or_else(|| "null".to_string());
+                        emit_text_chunk(
+                            writer,
+                            &session_id,
+                            &format!("ASK_USER_OUTCOME:{outcome} ASK_USER_META:{meta_json}"),
+                        )?;
+                        finish_prompt(
+                            writer,
+                            recorder,
+                            pid,
+                            &id,
+                            &session_id,
+                            "ask-user",
                             marker,
                             stop_reason,
                         )?;
@@ -2039,7 +2159,7 @@ fn wait_for_permission_or_cancel(
     reply_rx: &Receiver<Value>,
     cancel_flags: &Arc<Mutex<HashMap<String, bool>>>,
     session_id: &str,
-) -> String {
+) -> (String, Option<Value>) {
     loop {
         if cancel_flags
             .lock()
@@ -2048,12 +2168,11 @@ fn wait_for_permission_or_cancel(
             .copied()
             .unwrap_or(false)
         {
-            return "cancelled".to_string();
+            return ("cancelled".to_string(), None);
         }
         if let Ok(reply) = reply_rx.recv_timeout(Duration::from_millis(20)) {
-            let selected = reply
-                .get("result")
-                .and_then(|r| r.get("outcome"))
+            let outcome_obj = reply.get("result").and_then(|r| r.get("outcome"));
+            let selected = outcome_obj
                 .and_then(|o| {
                     if o.get("outcome").and_then(Value::as_str) == Some("selected") {
                         o.get("optionId").and_then(Value::as_str)
@@ -2062,7 +2181,8 @@ fn wait_for_permission_or_cancel(
                     }
                 })
                 .unwrap_or("cancelled");
-            return selected.to_string();
+            let meta = outcome_obj.and_then(|o| o.get("_meta")).cloned();
+            return (selected.to_string(), meta);
         }
     }
 }

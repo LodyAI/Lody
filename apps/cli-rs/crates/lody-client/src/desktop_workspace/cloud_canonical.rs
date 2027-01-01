@@ -8,12 +8,16 @@ use super::{
     DesktopWindow,
     access::{SessionAccess, WorkspaceAccessMode},
 };
+use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
 use crate::rooms::session_doc;
 use crate::rpc::{
     best_effort_feature_rpc,
     guide_steer::send_roost_guide_turn,
-    load_session_meta_fields_cas, now_epoch_ms, now_iso, read_session_doc_root,
-    roost_access::{assert_roost_write_allowed, is_roost_session, read_session_doc_root_strict},
+    load_session_meta_fields_cas, now_epoch_ms, now_iso, read_machine_rows, read_session_doc_root,
+    roost_access::{
+        assert_roost_write_allowed, is_roost_session, machine_fields_from_rows,
+        read_session_doc_root_strict,
+    },
     roost_mq::handle_roost_manage_message_queue,
     roost_ops::{RoostUserTurnLookup, lookup_roost_user_turn},
     roost_steer::mq_item_matches_explicit_id,
@@ -145,6 +149,70 @@ fn session_cancel_params(
         "cancelId": cancel_id,
         "pauseInbox": pause_inbox,
     })
+}
+
+fn has_local_only_input_blocks(input_config: &Value) -> bool {
+    input_config
+        .get("inputBlocks")
+        .and_then(Value::as_array)
+        .is_some_and(|blocks| {
+            blocks.iter().any(|b| {
+                let kind = b.get("type").and_then(Value::as_str);
+                kind == Some("local_attachment")
+                    || (matches!(kind, Some("image" | "file"))
+                        && b.get("transport").and_then(Value::as_str) == Some("local"))
+            })
+        })
+}
+
+fn should_use_owned_queue_enqueue(
+    existing_root: Option<&Value>,
+    input_config: &Value,
+    owner_matches: bool,
+    machine_supports_queue_ops: bool,
+) -> bool {
+    if let Some(root) = existing_root
+        && host_queue(root).next().is_some()
+    {
+        return true;
+    }
+    if !owner_matches || !machine_supports_queue_ops || has_local_only_input_blocks(input_config) {
+        return false;
+    }
+    if let Some(root) = existing_root
+        && root
+            .get("mq")
+            .and_then(Value::as_array)
+            .is_some_and(|mq| !mq.is_empty())
+    {
+        return false;
+    }
+    true
+}
+
+async fn machine_supports_session_queue_operations(
+    runtime: &crate::runtime::LodyClientRuntime,
+    ws: &WorkspaceId,
+    machine_id: &str,
+) -> bool {
+    let local = read_machine_rows(runtime, ws, machine_id)
+        .await
+        .and_then(|r| machine_fields_from_rows(&r, machine_id));
+    let caps = if let Some(caps) = local.as_ref().and_then(|f| f.get("protocolCapabilities")) {
+        Some(caps.clone())
+    } else {
+        scan_flock_room_all(runtime.repo_client(), ws, RoomKey::meta())
+            .await
+            .ok()
+            .and_then(|scan| {
+                let rows = map_to_flock_rows(&scan.rows);
+                machine_fields_from_rows(&rows, machine_id)
+                    .and_then(|f| f.get("protocolCapabilities").cloned())
+            })
+    };
+    caps.and_then(|c| c.get("sessionQueueOperations").cloned())
+        .and_then(|v| v.as_u64())
+        .is_some_and(|v| (1..=9_007_199_254_740_991).contains(&v))
 }
 
 fn parse_queue_enqueue_reply(sid: &str, input_id: &str, reply: &Value) -> SendTurnResult {
@@ -550,10 +618,26 @@ impl DesktopWindow {
                     })
                     .unwrap_or_default();
                 let task_preview = build_queue_task_preview(composed_text, &attachments);
-                if let Ok((_, existing_root)) =
-                    read_session_doc_root(&doc, ReadMode::LocalOnly).await
-                    && host_queue(&existing_root).next().is_some()
+                let existing_root = read_session_doc_root(&doc, ReadMode::LocalOnly)
+                    .await
+                    .ok()
+                    .map(|(_, root)| root);
+                let owner_matches =
+                    fields.get("userId").and_then(Value::as_str) == Some(user.0.as_str());
+                let machine_supports_queue_ops = if existing_root
+                    .as_ref()
+                    .is_some_and(|r| host_queue(r).next().is_some())
                 {
+                    true
+                } else {
+                    machine_supports_session_queue_operations(runtime, ws, &target_machine_id).await
+                };
+                if should_use_owned_queue_enqueue(
+                    existing_root.as_ref(),
+                    &input_config,
+                    owner_matches,
+                    machine_supports_queue_ops,
+                ) {
                     let req = QueueRequest {
                         session_id: sid.0.clone(),
                         machine_id: target_machine_id.clone(),
@@ -1335,10 +1419,12 @@ impl DesktopWindow {
 #[cfg(test)]
 mod tests {
     use super::{
-        PortError, PortErrorKind, SendTurnResult, is_active_turn, parse_queue_enqueue_reply,
-        session_cancel_params, user_facing_cloud_input_error,
+        PortError, PortErrorKind, QueueBody, QueueCommand, QueueRequest, SendTurnResult,
+        is_active_turn, parse_queue_enqueue_reply, session_cancel_params,
+        should_use_owned_queue_enqueue, user_facing_cloud_input_error,
     };
-    use serde_json::json;
+    use crate::desktop_workspace::cloud_canonical_interactions::respond_interaction_payload;
+    use serde_json::{Value, json};
 
     #[test]
     fn session_cancel_params_omits_user_id_for_strict_node_cli_schema() {
@@ -1383,6 +1469,181 @@ mod tests {
         assert!(matches!(
             parse_queue_enqueue_reply("sess-1", "in-1", &bare),
             SendTurnResult::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn rust_plaintext_rpc_samples_match_shared_contract_fixture() {
+        let rev = format!("qr1:{}", "0".repeat(64));
+        let mut actual = json!({
+            "streams": [
+                {
+                    "method": "session/cancel",
+                    "params": session_cancel_params(
+                        "sess-1",
+                        "turn-1",
+                        "11111111-1111-4111-8111-111111111111",
+                        true,
+                    ),
+                },
+                {
+                    "method": "session/queue-operation",
+                    "params": serde_json::to_value(&QueueRequest {
+                        session_id: "sess-1".to_owned(),
+                        machine_id: "m-1".to_owned(),
+                        user_id: "u-1".to_owned(),
+                        operation_id: "enqueue:in-1".to_owned(),
+                        command: QueueCommand::Enqueue {
+                            input_id: "in-1".to_owned(),
+                            body: QueueBody {
+                                task: "hello".to_owned(),
+                                acp_session_config: json!({ "prompt": "hello" }),
+                                user_name: None,
+                            },
+                        },
+                    })
+                    .expect("serialize enqueue"),
+                },
+                {
+                    "method": "session/queue-operation",
+                    "params": serde_json::to_value(&QueueRequest {
+                        session_id: "sess-1".to_owned(),
+                        machine_id: "m-1".to_owned(),
+                        user_id: "u-1".to_owned(),
+                        operation_id: "rm-1".to_owned(),
+                        command: QueueCommand::Remove {
+                            revision_id: rev.clone(),
+                            lease_id: None,
+                        },
+                    })
+                    .expect("serialize remove without lease"),
+                },
+                {
+                    "method": "session/queue-operation",
+                    "params": serde_json::to_value(&QueueRequest {
+                        session_id: "sess-1".to_owned(),
+                        machine_id: "m-1".to_owned(),
+                        user_id: "u-1".to_owned(),
+                        operation_id: "rm-2".to_owned(),
+                        command: QueueCommand::Remove {
+                            revision_id: rev,
+                            lease_id: Some("lease-1".to_owned()),
+                        },
+                    })
+                    .expect("serialize remove with lease"),
+                },
+                {
+                    "method": "session/steer",
+                    "params": {
+                        "sessionId": "sess-1",
+                        "expectedTurnId": "assistant-1",
+                        "userTurnId": "turn-2",
+                        "userId": "u-1",
+                        "timestamp": "2027-01-01T00:00:00.000Z",
+                        "inputConfig": { "prompt": "guide" },
+                    },
+                },
+                {
+                    "method": "session/dispatch-turn",
+                    "params": {
+                        "sessionId": "sess-1",
+                        "userTurnId": "turn-1",
+                        "userId": "u-1",
+                        "timestamp": "2027-01-01T00:00:00.000Z",
+                        "inputConfig": { "prompt": "hello" },
+                    },
+                },
+            ],
+            "local": [
+                {
+                    "method": "session/list-interactions",
+                    "params": { "sessionId": "sess-1" },
+                },
+                {
+                    "method": "session/respond-interaction",
+                    "params": respond_interaction_payload(
+                        "sess-1",
+                        "22222222-2222-4222-8222-222222222222",
+                        "44444444-4444-4444-8444-444444444444",
+                        "turn-1",
+                        "req-1",
+                        json!({ "outcome": "selected", "optionId": "allow-once" }),
+                    ),
+                },
+            ],
+        });
+        let raw_fixture = include_str!(
+            "../../../../../../packages/loro-streams-rpc/tests/fixtures/rust-plaintext-rpc-samples.json"
+        );
+        let mut expected: Value = serde_json::from_str(raw_fixture).expect("parse fixture");
+        actual.sort_all_objects();
+        expected.sort_all_objects();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn owned_queue_enqueue_matches_stable_queue_owner_rules() {
+        let empty_doc = json!({ "mq": [], "inputQueue": [] });
+        let mq_doc = json!({ "mq": [{ "userTurnId": "m1" }], "inputQueue": [] });
+        let rev = format!("qr1:{}", "0".repeat(64));
+        let owned_doc = json!({
+            "mq": [],
+            "inputQueue": [{
+                "inputId": "q1",
+                "revisionId": rev,
+                "sessionId": "s1",
+                "machineId": "m1",
+                "userId": "u1",
+                "workspaceId": "ws1",
+                "timestamp": "2027-01-01T00:00:00.000Z",
+                "paused": false,
+                "body": { "task": "hi", "acpSessionConfig": { "prompt": "hi" } }
+            }]
+        });
+        let plain_cfg = json!({ "prompt": "hi" });
+        let local_att_cfg = json!({
+            "prompt": "hi",
+            "inputBlocks": [{ "type": "local_attachment", "id": "a1" }]
+        });
+        // Bug #4: empty mq + sessionQueueOperations + owner -> use Enqueue (avoid legacy_queue race).
+        assert!(should_use_owned_queue_enqueue(
+            Some(&empty_doc),
+            &plain_cfg,
+            true,
+            true
+        ));
+        // Non-empty mq stays on legacy mq unless inputQueue is already populated.
+        assert!(!should_use_owned_queue_enqueue(
+            Some(&mq_doc),
+            &plain_cfg,
+            true,
+            true
+        ));
+        // Existing inputQueue always uses Enqueue.
+        assert!(should_use_owned_queue_enqueue(
+            Some(&owned_doc),
+            &plain_cfg,
+            false,
+            false
+        ));
+        // Missing capability (e.g. Stable Node CLI) or non-owner or local attachment stays on mq.
+        assert!(!should_use_owned_queue_enqueue(
+            Some(&empty_doc),
+            &plain_cfg,
+            true,
+            false
+        ));
+        assert!(!should_use_owned_queue_enqueue(
+            Some(&empty_doc),
+            &plain_cfg,
+            false,
+            true
+        ));
+        assert!(!should_use_owned_queue_enqueue(
+            Some(&empty_doc),
+            &local_att_cfg,
+            true,
+            true
         ));
     }
 

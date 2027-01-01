@@ -866,15 +866,15 @@ pub(super) async fn handle_send_turn(
                 "session/steer",
                 json!({
                     "sessionId": sid.0,
-                    "turnId": turn_id,
+                    "expectedTurnId": target_assistant_id,
                     "userTurnId": turn_id,
-                    "targetTurnId": target_assistant_id,
                     "userId": user_id,
+                    "timestamp": iso,
                     "inputConfig": input_config,
                 }),
             )
             .await
-            && reply.get("accepted").and_then(Value::as_bool) == Some(true)
+            && reply.get("applied").and_then(Value::as_bool) == Some(true)
         {
             session_coord.mark_rpc_delivered(&sid, turn_id.clone());
         }
@@ -1476,6 +1476,11 @@ pub(super) async fn handle_retry_pending_input(
     publish_send_meta_cas(runtime, &ws, &ns, &sid, &input_id, now_ms, true).await?;
     let machine_id = trimmed_str(meta_fields.get("machineId")).unwrap_or_default();
     if !machine_id.is_empty()
+        && let (Some(user_id), Some(timestamp), Some(input_config)) = (
+            trimmed_str(entry.get("userId")),
+            trimmed_str(entry.get("timestamp")),
+            entry.get("inputConfig").filter(|v| v.is_object()),
+        )
         && let Ok(reply) = best_effort_feature_rpc(
             runtime,
             &ws,
@@ -1484,9 +1489,9 @@ pub(super) async fn handle_retry_pending_input(
             json!({
                 "sessionId": sid.0,
                 "userTurnId": input_id,
-                "userId": trimmed_str(entry.get("userId")),
-                "timestamp": trimmed_str(entry.get("timestamp")),
-                "inputConfig": entry.get("inputConfig").cloned().unwrap_or(Value::Null),
+                "userId": user_id,
+                "timestamp": timestamp,
+                "inputConfig": input_config,
             }),
         )
         .await
