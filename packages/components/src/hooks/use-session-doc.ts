@@ -150,6 +150,17 @@ type SessionHistoryHint = Pick<
 >;
 const emptyHistorySync = () => undefined;
 const ignoreHistorySync = () => () => {};
+const SESSION_LOAD_RETRY_FIRST_MS = 250;
+const SESSION_LOAD_RETRY_MAX_MS = 5_000;
+
+function isTransientSessionLoadError(error: unknown): boolean {
+  const message = String((error as Error | undefined)?.message ?? error);
+  return message.includes('cloud_visibility_unavailable');
+}
+
+function nextSessionLoadRetryDelayMs(attempt: number): number {
+  return Math.min(SESSION_LOAD_RETRY_FIRST_MS * 2 ** attempt, SESSION_LOAD_RETRY_MAX_MS);
+}
 
 export function sessionMetaSuggestsHistory(session: SessionHistoryHint | null | undefined) {
   return Boolean(
@@ -234,10 +245,44 @@ export function useSessionDoc(
       return () => {};
     }
 
-    void (async () => {
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let retryAttempts = 0;
+
+    const clearRetryTimer = () => {
+      if (retryTimer !== null) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+    };
+
+    const scheduleRetry = () => {
+      if (cancelled || retryTimer !== null) return;
+      const delay = nextSessionLoadRetryDelayMs(retryAttempts);
+      retryAttempts += 1;
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        if (!cancelled) void loadStore();
+      }, delay);
+    };
+
+    const onOnline = () => {
+      if (cancelled || acquiredStore || retryTimer === null) return;
+      clearRetryTimer();
+      retryAttempts = 0;
+      void loadStore();
+    };
+
+    const onlineTarget =
+      typeof window !== 'undefined' && typeof window.addEventListener === 'function'
+        ? window
+        : null;
+    onlineTarget?.addEventListener('online', onOnline);
+
+    const loadStore = async () => {
       try {
         const store = await runtime.acquireSessionStore(sessionId);
         acquiredStore = true;
+        clearRetryTimer();
         if (cancelled) {
           runtime.releaseSessionStoreRef(sessionId);
           acquiredStore = false;
@@ -248,6 +293,7 @@ export function useSessionDoc(
           window.currentSessionDoc = store.doc;
           window.currentMirror = () => store.getState();
         }
+        setLoadError(false);
         setLoadedStore(store);
         const initialState = store.getState();
         const initialSyncState = store.getSyncState();
@@ -274,13 +320,22 @@ export function useSessionDoc(
           },
         });
       } catch (error) {
-        if (!cancelled) setLoadError(true);
+        if (cancelled) return;
+        if (isTransientSessionLoadError(error)) {
+          scheduleRetry();
+          return;
+        }
+        setLoadError(true);
         console.error('Failed to load session doc', { sessionId, error });
       }
-    })();
+    };
+
+    void loadStore();
 
     return () => {
       cancelled = true;
+      clearRetryTimer();
+      onlineTarget?.removeEventListener('online', onOnline);
       if (unsubscribe) {
         unsubscribe();
       }
@@ -849,10 +904,44 @@ export function useSessionDocSyncState(
       return () => {};
     }
 
-    void (async () => {
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let retryAttempts = 0;
+
+    const clearRetryTimer = () => {
+      if (retryTimer !== null) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+    };
+
+    const scheduleRetry = () => {
+      if (cancelled || retryTimer !== null) return;
+      const delay = nextSessionLoadRetryDelayMs(retryAttempts);
+      retryAttempts += 1;
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        if (!cancelled) void loadSyncState();
+      }, delay);
+    };
+
+    const onOnline = () => {
+      if (cancelled || acquiredStore || retryTimer === null) return;
+      clearRetryTimer();
+      retryAttempts = 0;
+      void loadSyncState();
+    };
+
+    const onlineTarget =
+      typeof window !== 'undefined' && typeof window.addEventListener === 'function'
+        ? window
+        : null;
+    onlineTarget?.addEventListener('online', onOnline);
+
+    const loadSyncState = async () => {
       try {
         const store = await runtime.acquireSessionStore(sessionId);
         acquiredStore = true;
+        clearRetryTimer();
         if (cancelled) {
           runtime.releaseSessionStoreRef(sessionId);
           acquiredStore = false;
@@ -891,12 +980,21 @@ export function useSessionDocSyncState(
           }
         });
       } catch (error) {
+        if (cancelled) return;
+        if (isTransientSessionLoadError(error)) {
+          scheduleRetry();
+          return;
+        }
         console.error('Failed to load session doc sync state', { sessionId, error });
       }
-    })();
+    };
+
+    void loadSyncState();
 
     return () => {
       cancelled = true;
+      clearRetryTimer();
+      onlineTarget?.removeEventListener('online', onOnline);
       if (unsubscribeSyncState) {
         unsubscribeSyncState();
       }

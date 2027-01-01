@@ -2,7 +2,12 @@ import { randomUUID } from 'node:crypto'
 import { channel } from 'node:diagnostics_channel'
 import { existsSync } from 'node:fs'
 import { appendFile, cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
-import type { IncomingMessage, ServerResponse } from 'node:http'
+import {
+  createServer as createHttpServer,
+  request as httpRequest,
+  type IncomingMessage,
+  type ServerResponse
+} from 'node:http'
 import { createConnection, createServer, type Socket } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 import {
@@ -48,6 +53,8 @@ interface FaultProxy {
   readonly port: number
   readonly url: string
   setOffline(offline: boolean): void
+  setBlockVisibility(block: boolean): void
+  getBlockedVisibilityHits(): number
   getDroppedOrRejected(): number
   close(): Promise<void>
 }
@@ -69,36 +76,107 @@ function getFreePort(): Promise<number> {
 
 async function createFaultProxy(listenPort: number, targetPort: () => number): Promise<FaultProxy> {
   let offline = false
+  let blockVisibility = false
+  let blockedVisibilityHits = 0
   let droppedOrRejected = 0
   const sockets = new Set<Socket>()
 
-  const server = createServer((client) => {
+  const isVisibilityQuery = (path: string | undefined, body: Buffer): boolean => {
+    if (!path?.startsWith('/api/query')) return false
+    const text = body.toString('utf8')
+    return (
+      text.includes('machines:listVisibleMachines') ||
+      text.includes('localProjects:listVisibleLocalProjects') ||
+      text.includes('machines:listSessionAccess')
+    )
+  }
+
+  const server = createHttpServer((req, res) => {
     if (offline) {
       droppedOrRejected += 1
-      client.destroy()
+      req.socket.destroy()
       return
     }
-    const upstream = createConnection({ host: '127.0.0.1', port: targetPort() })
-    sockets.add(client)
+    const forward = (body?: Buffer) => {
+      const upstream = httpRequest(
+        {
+          host: '127.0.0.1',
+          port: targetPort(),
+          method: req.method,
+          path: req.url,
+          headers: req.headers
+        },
+        (upstreamRes) => {
+          res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers)
+          upstreamRes.pipe(res)
+        }
+      )
+      upstream.on('error', () => {
+        if (!res.headersSent) res.writeHead(502).end()
+        else res.destroy()
+      })
+      if (body && body.length > 0) upstream.end(body)
+      else req.pipe(upstream)
+    }
+
+    if (blockVisibility && req.method === 'POST' && req.url?.startsWith('/api/query')) {
+      const chunks: Buffer[] = []
+      req.on('data', (chunk: Buffer) => chunks.push(chunk))
+      req.on('end', () => {
+        const body = Buffer.concat(chunks)
+        if (isVisibilityQuery(req.url, body)) {
+          blockedVisibilityHits += 1
+          res
+            .writeHead(503, { 'content-type': 'application/json' })
+            .end(JSON.stringify({ status: 'error', errorMessage: 'Service Unavailable' }))
+          return
+        }
+        forward(body)
+      })
+      return
+    }
+    forward()
+  })
+
+  server.on('upgrade', (req, clientSocket, head) => {
+    if (offline) {
+      droppedOrRejected += 1
+      clientSocket.destroy()
+      return
+    }
+    const upstream = createConnection({ host: '127.0.0.1', port: targetPort() }, () => {
+      const headers = [`${req.method} ${req.url} HTTP/${req.httpVersion}`]
+      for (let i = 0; i < req.rawHeaders.length; i += 2) {
+        headers.push(`${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}`)
+      }
+      upstream.write(`${headers.join('\r\n')}\r\n\r\n`)
+      if (head.length > 0) upstream.write(head)
+      clientSocket.pipe(upstream)
+      upstream.pipe(clientSocket)
+    })
+    sockets.add(clientSocket as Socket)
     sockets.add(upstream)
     const dropBoth = () => {
-      sockets.delete(client)
+      sockets.delete(clientSocket as Socket)
       sockets.delete(upstream)
-      client.destroy()
+      clientSocket.destroy()
       upstream.destroy()
     }
-    client.on('error', dropBoth)
+    clientSocket.on('error', dropBoth)
     upstream.on('error', dropBoth)
-    client.on('close', () => {
-      sockets.delete(client)
+    clientSocket.on('close', () => {
+      sockets.delete(clientSocket as Socket)
       upstream.destroy()
     })
     upstream.on('close', () => {
       sockets.delete(upstream)
-      client.destroy()
+      clientSocket.destroy()
     })
-    client.pipe(upstream)
-    upstream.pipe(client)
+  })
+
+  server.on('connection', (sock) => {
+    sockets.add(sock)
+    sock.on('close', () => sockets.delete(sock))
   })
 
   await new Promise<void>((resolveListen, reject) => {
@@ -118,6 +196,12 @@ async function createFaultProxy(listenPort: number, targetPort: () => number): P
         }
         sockets.clear()
       }
+    },
+    setBlockVisibility(next: boolean) {
+      blockVisibility = next
+    },
+    getBlockedVisibilityHits() {
+      return blockedVisibilityHits
     },
     getDroppedOrRejected() {
       return droppedOrRejected
@@ -960,3 +1044,46 @@ for (const cut of ['before', 'during'] as const) {
       expect(await countPrompts(d, 'new-offline')).toBe(1)
     }))
 }
+
+test('transient visibility outage on cold start recovers automatically without latching native_doc_read_denied', async () => {
+  const d = await createRecoveryFixture()
+  let failed = false
+  try {
+    d.proxy.setBlockVisibility(true)
+    const page = await d.signInAndOpenWorkspace({ roost: true })
+    await d.configure()
+    const marker = `vis-outage-${randomUUID().slice(0, 8)}`
+    await page.locator(COMPOSER_SELECTOR).first().fill(`[MARK:${marker}]`)
+    await expect(page.getByTestId('composer-send')).toBeEnabled({ timeout: 15000 })
+    await page.getByTestId('composer-send').click()
+
+    await expect
+      .poll(() => d.proxy.getBlockedVisibilityHits(), { timeout: 25000 })
+      .toBeGreaterThan(0)
+    // While visibility cannot be verified, execution and reads stay fail-closed
+    // without latching terminal native_doc_read_denied.
+    expect(await countPrompts(d, marker)).toBe(0)
+
+    const bodyWhileBlocked = await page
+      .locator('body')
+      .innerText()
+      .catch(() => '')
+    expect(bodyWhileBlocked).not.toContain('native_doc_read_denied')
+    const consoleDenied = d.consoleLines.filter((line) => line.includes('native_doc_read_denied'))
+    expect(consoleDenied).toEqual([])
+
+    d.proxy.setBlockVisibility(false)
+    await expect.poll(() => countPrompts(d, marker), { timeout: 35000 }).toBe(1)
+    await expect(
+      page.locator('[data-conversation-scroll-engine]').getByText(`Echo: [MARK:${marker}]`).first()
+    ).toBeVisible({ timeout: 35000 })
+    expect(await countPrompts(d, marker)).toBe(1)
+    expect(d.consoleLines.filter((line) => line.includes('native_doc_read_denied'))).toEqual([])
+  } catch (error) {
+    failed = true
+    await d.saveFailureArtifacts('failure-visibility-outage')
+    throw error
+  } finally {
+    await d.dispose(failed)
+  }
+})
