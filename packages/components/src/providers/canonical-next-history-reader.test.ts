@@ -1762,8 +1762,9 @@ describe('createCanonicalNextHistoryReader', () => {
         sessionId: SESSION_ID,
         transport,
         initialWatchRows: 4,
+        maxRows: 4,
       });
-      const view = createConversationViewFromReader(reader, { initialDirectoryPageSize: 4 });
+      const view = createConversationViewFromReader(reader, { sessionId: SESSION_ID });
       const viewIds = () =>
         Array.from({ length: view.turnCount }, (_, i) => view.index(i)?.id ?? '');
       await vi.waitFor(() => {
@@ -1783,7 +1784,7 @@ describe('createCanonicalNextHistoryReader', () => {
         return await origRead(params);
       };
 
-      const olderPromise = view.loadOlder!(4);
+      const olderPromise = view.loadOlder!();
       fake.turns.push({
         row: makeTurnRow('t-11', 11, 'msg 11 missed', { role: 'user' }),
         blocks: [{ index: 0, kind: 'markdown', text: 'msg 11 missed' }],
@@ -1847,7 +1848,7 @@ describe('createCanonicalNextHistoryReader', () => {
         sessionId: SESSION_ID,
         transport,
       });
-      const view = createConversationViewFromReader(reader, { initialDirectoryPageSize: 4 });
+      const view = createConversationViewFromReader(reader, { sessionId: SESSION_ID });
       const viewIds = () =>
         Array.from({ length: view.turnCount }, (_, i) => view.index(i)?.id ?? '');
       await vi.waitFor(() => {
