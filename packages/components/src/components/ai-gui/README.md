@@ -194,7 +194,8 @@ input behind a running turn waits until an assistant claims its ID. Even an empt
 assistant row counts before the first token. Renderers can hide that row without
 losing its `userTurnId`. Keep Steer separate. For versioned inputs, preserve
 `queueRevisionId` and use the queue owner's delivery evidence for the badge.
-This lookup must never fetch older pages or hydrate message bodies.
+Static readers use the same rules on their supplied messages and placeholders.
+The lookup must never fetch older pages or hydrate message bodies.
 
 ## Spacing and themes
 

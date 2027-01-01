@@ -122,6 +122,7 @@ import {
   isSessionHistoryDelivered,
   sessionInputEvidence,
   isSessionHistoryStatusAwaitingStart,
+  resolveActiveAssistantTurnId,
   resolveSessionHistoryStatus,
   type AcpConfigOptionValue,
   type MessageContent,
@@ -2054,6 +2055,7 @@ export interface UnreadEntryAnchor {
 export interface SessionChatStreamViewProps {
   /** Optional for static readers; the connected stream supplies its windowed history. */
   conversationView?: ConversationView | null;
+  /** The connected stream includes empty assistant rows. Static readers supply only items. */
   queuedUserTurnIds?: ReadonlySet<string>;
   initialWindowReady?: boolean;
   /**
@@ -2187,13 +2189,39 @@ const LiveTurnContext = createContext<LiveTurnContextValue | null>(null);
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
 const QueuedUserTurnIdsContext = createContext<ReadonlySet<string>>(EMPTY_STRING_SET);
 
+function streamEntry(item: ChatStreamItem) {
+  if (item.type === 'message') return item.message;
+  if (item.type === 'placeholder') return item.row;
+  return undefined;
+}
+
+// The live index includes empty replies that already claim their input before
+// the first token. Static streams use the same rules on the rows they have.
+export function collectQueuedBehindActiveAssistantIds(
+  rows: readonly TurnIndexRow[] | readonly ChatStreamItem[]
+): ReadonlySet<string> {
+  const queued = new Set<string>();
+  let active = false;
+  for (const item of rows) {
+    const row = 'role' in item ? item : streamEntry(item);
+    if (row?.role === 'assistant') {
+      active = resolveActiveAssistantTurnId([row]) !== undefined;
+      if (row.userTurnId) queued.delete(row.userTurnId);
+    } else if (row?.role === 'user') {
+      const status = resolveSessionHistoryStatus(row);
+      const waiting = active && isSessionHistoryStatusAwaitingStart(status);
+      if (!waiting && status !== 'processing') continue;
+      if (row.inputConfig?._lodyDeliveryKind === 'steer') continue;
+      if (waiting) queued.add(row.id);
+      else active = true;
+    }
+  }
+  return queued.size ? queued : EMPTY_STRING_SET;
+}
+
 function userEntry(row: ChatVirtualRow | undefined) {
   const entry =
-    row?.type === 'placeholder'
-      ? row.item.row
-      : row?.type === 'standard' && row.item.type === 'message'
-        ? row.item.message
-        : undefined;
+    row?.type === 'placeholder' || row?.type === 'standard' ? streamEntry(row.item) : undefined;
   return entry?.role === 'user' ? entry : undefined;
 }
 
@@ -3602,7 +3630,7 @@ export const SessionChatStreamView = forwardRef<
       items,
       sessionId,
       conversationView,
-      queuedUserTurnIds = EMPTY_STRING_SET,
+      queuedUserTurnIds: indexedQueue,
       initialWindowReady = true,
       isVisible = true,
       unreadEntry = null,
@@ -3838,13 +3866,14 @@ export const SessionChatStreamView = forwardRef<
       lastAssistantMessageId,
       messageFileDiffEntriesByTurn,
     ]);
+    const queuedUserTurnIds = useMemo(
+      () => indexedQueue ?? collectQueuedBehindActiveAssistantIds(items),
+      [indexedQueue, items]
+    );
     const lastAgentSwitchedTurnIndex = useMemo(() => {
       for (let i = items.length - 1; i >= 0; i -= 1) {
         const item = items[i];
-        if (item?.type === 'message' && isAgentSwitchedEntry(item.message)) {
-          return item.turnIndex;
-        }
-        if (item?.type === 'placeholder' && isAgentSwitchedEntry(item.row)) {
+        if (item && item.type !== 'empty' && isAgentSwitchedEntry(streamEntry(item))) {
           return item.turnIndex;
         }
       }

@@ -2,9 +2,6 @@ import { forwardRef, memo, useCallback, useMemo, useState, type ReactNode } from
 import { useAtomValue } from 'jotai';
 import {
   isHumanOrLegacyMessageAuthor,
-  isSessionHistoryStatusAwaitingStart,
-  resolveActiveAssistantTurnId,
-  resolveSessionHistoryStatus,
   type SessionFilePayload,
   type SessionHistoryParsed,
   type SessionId,
@@ -20,6 +17,7 @@ import type { HistoryLiveWindow, LiveTurnActivity } from './assistant-turn-timin
 import {
   MessageRowView,
   SessionChatStreamView,
+  collectQueuedBehindActiveAssistantIds,
   type AssistantMessageAction,
   type CapacityRetryControl,
   type MessageFileDiffEntriesByTurn,
@@ -32,7 +30,7 @@ import {
 import { useStableCallback } from '@/hooks/use-stable-callback';
 import { useConversationStreamItems } from '@/hooks/use-conversation-stream-items';
 import { useConversationIndexRows } from '@/hooks/use-conversation-view';
-import type { ConversationView, TurnIndexRow } from '@/lib/conversation-view';
+import type { ConversationView } from '@/lib/conversation-view';
 import type { SessionNavigationTarget } from '@/lib/session-navigation';
 import type {
   SessionForkDestination,
@@ -59,40 +57,6 @@ export type {
 
 export { MessageRowView, SessionChatStreamView } from './view';
 export { MarkdownRenderer, type MarkdownRendererSize } from './markdown-renderer';
-
-// Empty assistant rows still claim their inputs before any prose is visible.
-// Compute both unread positioning and queue badges from the same index snapshot.
-function userTurnPositions(rows: readonly TurnIndexRow[]) {
-  const queued = new Set<string>();
-  let lastUserMessageId: string | null = null;
-  let active = false;
-  for (const row of rows) {
-    if (row.role === 'assistant') {
-      active = resolveActiveAssistantTurnId([row]) !== undefined;
-      if (row.userTurnId) queued.delete(row.userTurnId);
-    } else if (row.role === 'user') {
-      lastUserMessageId = row.id;
-      const status = resolveSessionHistoryStatus(row);
-      if (status === 'processing') active = true;
-      if (
-        active &&
-        isSessionHistoryStatusAwaitingStart(status) &&
-        row.inputConfig?._lodyDeliveryKind !== 'steer'
-      ) {
-        queued.add(row.id);
-      }
-    }
-  }
-  const lastUnreadAnchorTurnId =
-    lastUserMessageId && queued.has(lastUserMessageId)
-      ? rows.findLast((row) => row.role === 'user' && !queued.has(row.id))?.id
-      : lastUserMessageId;
-  return {
-    lastUserMessageId,
-    lastUnreadAnchorTurnId,
-    queuedUserTurnIds: queued.size ? queued : undefined,
-  };
-}
 
 export interface SessionChatStreamProps {
   sessionId: SessionId;
@@ -270,10 +234,16 @@ const SessionChatStreamImpl = forwardRef<SessionChatStreamHandle, SessionChatStr
     // Read once per mount: the scroll engine restores this session's reading
     // position into this turn, so load it before the first viewport report.
     const [savedFocusTurnId] = useState(() => getSavedAnchorTurnId(sessionId));
-    const { queuedUserTurnIds, lastUnreadAnchorTurnId, lastUserMessageId } = useMemo(
-      () => userTurnPositions(rows),
-      [rows]
-    );
+    // Use the same loaded snapshot for unread positioning and queue badges.
+    const { queuedUserTurnIds, lastUnreadAnchorTurnId, lastUserMessageId } = useMemo(() => {
+      const queuedUserTurnIds = collectQueuedBehindActiveAssistantIds(rows);
+      const lastUserMessageId = rows.findLast((row) => row.role === 'user')?.id;
+      const lastUnreadAnchorTurnId =
+        lastUserMessageId && queuedUserTurnIds.has(lastUserMessageId)
+          ? rows.findLast((row) => row.role === 'user' && !queuedUserTurnIds.has(row.id))?.id
+          : lastUserMessageId;
+      return { queuedUserTurnIds, lastUnreadAnchorTurnId, lastUserMessageId };
+    }, [rows]);
     const searchJumpTarget = useAtomValue(conversationSearchJumpTargetAtom);
     const searchJumpTurnId =
       searchJumpTarget?.sessionId === sessionId ? searchJumpTarget.messageId : null;
