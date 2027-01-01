@@ -51,6 +51,19 @@ import {
   type CanonicalWorkspaceSendMode,
 } from '../providers/canonical-app-server-registry';
 
+const CLOUD_INPUT_REFUSAL_I18N_KEYS: Readonly<Record<string, string>> = {
+  'Your workspace plan or billing status does not allow sending messages right now.':
+    'sessions.inputRefusedBilling',
+  'You have read-only access in this workspace and cannot send messages.':
+    'sessions.inputRefusedReadOnly',
+  'This conversation is archived and cannot receive new messages.': 'sessions.inputRefusedArchived',
+  'This conversation was deleted or is no longer available.': 'sessions.inputRefusedDeleted',
+};
+
+export function cloudInputRefusalI18nKey(message: string): string | undefined {
+  return CLOUD_INPUT_REFUSAL_I18N_KEYS[message.trim()];
+}
+
 function nonEmptyTrimmed(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
   const trimmed = value.trim();
@@ -817,9 +830,10 @@ export function createWorkspaceAcceptedInputs(args: {
       if (error instanceof SessionInputNotSentError || !(error instanceof Error)) return error;
       const key = isTransientCanonicalSendError(error)
         ? 'sessions.inputWaitingToSend'
-        : isExplicitCanonicalRefusal(error) && !/\s/.test(error.message)
-          ? 'sessions.sendError'
-          : undefined;
+        : (cloudInputRefusalI18nKey(error.message) ??
+          (isExplicitCanonicalRefusal(error) && !/\s/.test(error.message)
+            ? 'sessions.sendError'
+            : undefined));
       if (!key) return error;
       const code = (error as { code?: unknown }).code ?? 'busy';
       return Object.assign(new Error(text(key), { cause: error }), { code });
