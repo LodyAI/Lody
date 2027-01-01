@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useMemo, useState } from 'react';
 import { ConvexProviderWithAuth, ConvexReactClient } from 'convex/react';
 import { LodyAuthClient, signOutWithAuthClient } from '../lib/auth';
+import { isElectronRenderer } from '../lib/electron';
 import { clearSessionImageCache } from '../lib/session-image-cache';
 import { RecoverableConvexBetterAuthProvider } from './recoverable-convex-better-auth-provider';
 
@@ -49,7 +50,11 @@ function createMissingConvexClient(): ConvexReactClient {
 }
 
 export const convexClient = import.meta.env.VITE_CONVEX_DEPLOY_URL
-  ? new ConvexReactClient(import.meta.env.VITE_CONVEX_DEPLOY_URL)
+  ? new ConvexReactClient(import.meta.env.VITE_CONVEX_DEPLOY_URL, {
+      // Desktop quit already enforces explicit guards (pending sends, unsaved
+      // editors, uploads); Convex's generic warning fires on background RPCs.
+      unsavedChangesWarning: !isElectronRenderer(),
+    })
   : createMissingConvexClient();
 
 type AuthContextValue = {

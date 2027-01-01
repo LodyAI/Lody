@@ -10,10 +10,15 @@ const mocks = vi.hoisted(() => ({
     fetchAccessToken: (args: { forceRefreshToken: boolean }) => Promise<string | null>;
   },
   currentUseAuth: null as null | (() => unknown),
+  clientOptions: [] as Array<{ url: string; options: unknown }>,
 }));
 
 vi.mock('convex/react', () => ({
-  ConvexReactClient: class ConvexReactClient {},
+  ConvexReactClient: class ConvexReactClient {
+    constructor(url: string, options?: unknown) {
+      mocks.clientOptions.push({ url, options });
+    }
+  },
   ConvexProviderWithAuth: ({
     children,
     useAuth,
@@ -175,5 +180,39 @@ describe('ConvexProvider auth recovery', () => {
       'jwt-recovered'
     );
     expect(token).toHaveBeenCalledTimes(2);
+  });
+
+  it('disables Convex unsavedChangesWarning inside Electron renderer only', async () => {
+    const previousUrl = import.meta.env.VITE_CONVEX_DEPLOY_URL;
+    const previousElectron = window.__LODY_ELECTRON__;
+    try {
+      vi.stubEnv('VITE_CONVEX_DEPLOY_URL', 'https://example.convex.cloud');
+      mocks.clientOptions = [];
+      window.__LODY_ELECTRON__ = true;
+      vi.resetModules();
+      await import('../src/providers/convex-provider');
+      expect(mocks.clientOptions).toEqual([
+        {
+          url: 'https://example.convex.cloud',
+          options: { unsavedChangesWarning: false },
+        },
+      ]);
+
+      mocks.clientOptions = [];
+      delete window.__LODY_ELECTRON__;
+      vi.resetModules();
+      await import('../src/providers/convex-provider');
+      expect(mocks.clientOptions).toEqual([
+        {
+          url: 'https://example.convex.cloud',
+          options: { unsavedChangesWarning: true },
+        },
+      ]);
+    } finally {
+      if (previousElectron === undefined) delete window.__LODY_ELECTRON__;
+      else window.__LODY_ELECTRON__ = previousElectron;
+      vi.stubEnv('VITE_CONVEX_DEPLOY_URL', previousUrl ?? '');
+      vi.resetModules();
+    }
   });
 });

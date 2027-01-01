@@ -212,12 +212,25 @@ async function readAcpEvents(eventLogPath: string): Promise<AcpEvent[]> {
 
 async function closeDesktopApp(app: ElectronApplication, quitTimeoutMs = 20000): Promise<void> {
   const child = app.process()
-  const timer = setTimeout(() => child.kill('SIGKILL'), quitTimeoutMs)
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    if (process.platform !== 'win32' && child.pid) {
+      try {
+        process.kill(-child.pid, 'SIGKILL')
+        return
+      } catch {
+        // Fall through to killing the direct child pid.
+      }
+    }
+    child.kill('SIGKILL')
+  }, quitTimeoutMs)
   try {
     await app.close()
   } finally {
     clearTimeout(timer)
   }
+  expect(timedOut, `Desktop did not quit within ${quitTimeoutMs}ms`).toBe(false)
   expect(child.signalCode).toBeNull()
   expect(child.exitCode).toBe(0)
 }

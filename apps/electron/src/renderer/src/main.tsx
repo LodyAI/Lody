@@ -312,7 +312,7 @@ try {
       setElectronIpcBridgeOverride(null)
       appServerSession.dispose()
     }
-    window.addEventListener('beforeunload', disposeSession, { once: true })
+    window.addEventListener('pagehide', disposeSession, { once: true })
     import.meta.hot?.dispose(disposeSession)
   }
   markTodayWindowBoot('i18n-ready')
