@@ -202,6 +202,13 @@ export type NextHistoryWatchEvent =
   | { readonly kind: 'closed'; readonly reason?: string }
   | { readonly kind: 'invalidated'; readonly scopeId?: number; readonly reason?: string };
 
+export interface NextUpsertTurnResult {
+  readonly sessionId: string;
+  readonly turnId: string;
+  readonly matched: boolean;
+  readonly created: boolean;
+}
+
 export interface CanonicalWatchHandle {
   close(): void | Promise<void>;
 }
@@ -249,6 +256,11 @@ export interface CanonicalHistoryTransport {
     readonly workspaceId: string;
     readonly sessionId: string;
   }): Promise<NextSessionFactsResult | null>;
+  upsertTurn?(params: {
+    readonly workspaceId: string;
+    readonly sessionId: string;
+    readonly turn: Record<string, unknown>;
+  }): Promise<NextUpsertTurnResult>;
 }
 
 export interface CreateCanonicalNextHistoryReaderOptions {

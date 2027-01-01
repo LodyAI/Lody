@@ -5,7 +5,7 @@ Translation: current
 
 [English](acp-session-titles.md)
 
-除下述 builtin Codex 外，Provider 自行生成 Session 标题时，Lody 不应为同一工作再启动 ACP 进程。
+除下述 builtin Codex 和 Sorbet 外，Provider 自行生成 Session 标题时，Lody 不应为同一工作再启动 ACP 进程。
 Provider 通过 Core 初始化能力
 `agentCapabilities._meta.lody.sessionTitle: { version: 1 }` 声明接管。
 
@@ -35,6 +35,14 @@ Provider 配置页展示现有标题模型、推理和权限选项。非空的�
 随 Lody 打包的 Codex 适配器不再生成标题，也不声明 `sessionTitle`。
 它保留原生显式命名事件与带标签的提示词预览。标题模型请求只由 Lody 独立会话
 执行，使用 Provider 原有认证。其他 Provider 继续遵循协商的标题归属。
+
+## Builtin Sorbet（Lody Agent）
+
+Lody 负责 builtin Sorbet 标题，即使旧缓存或运行时仍声明 `sessionTitle`。
+启动 builtin Sorbet 时默认传入 `--no-session-title`，避免 Sorbet 对包含
+Config/Role 前缀的首轮 prompt 自行生成标题或声明 `sessionTitle` 能力。
+标题由 Lody 独立标题会话基于用户原始输入生成，并在设置页展示标题配置。
+原生 `explicit` 显式命名事件保留兼容接收，忽略 builtin Sorbet 推送的 `generated` 标题。
 
 ## 证据
 

@@ -256,6 +256,33 @@ impl Default for MetaBaseline {
 struct MetaRoomCache {
     baseline: MetaBaseline,
     rows: FlockRowMap,
+    /// Per-doc transaction floor for single-doc snapshots patched ahead of `baseline`.
+    /// Prevents intermediate room deltas or older baseline scans from reverting those docs.
+    patched_doc_tx: BTreeMap<String, TxId>,
+}
+
+fn meta_doc_id_from_wire_key(key: &[WireValue]) -> Option<&str> {
+    match (
+        key.first().and_then(|v| v.0.as_str()),
+        key.get(1).and_then(|v| v.0.as_str()),
+    ) {
+        (Some("e" | "m"), Some(doc_id)) => Some(doc_id),
+        _ => None,
+    }
+}
+
+fn meta_doc_id_from_json_key(key: &[Value]) -> Option<&str> {
+    match (
+        key.first().and_then(Value::as_str),
+        key.get(1).and_then(Value::as_str),
+    ) {
+        (Some("e" | "m"), Some(doc_id)) => Some(doc_id),
+        _ => None,
+    }
+}
+
+fn remove_meta_doc_rows(rows: &mut FlockRowMap, doc_id: &str) {
+    rows.retain(|_, (k, _)| meta_doc_id_from_json_key(k) != Some(doc_id));
 }
 
 impl MetaRoomCache {
@@ -279,6 +306,7 @@ impl MetaRoomCache {
 
     fn reset_baseline(&mut self) {
         self.baseline = MetaBaseline::Unready { tx_id: None };
+        self.patched_doc_tx.clear();
     }
 
     fn apply_baseline_scan(&mut self, scan: FlockScanSnapshot) -> bool {
@@ -288,7 +316,29 @@ impl MetaRoomCache {
             MetaBaseline::Ready { tx_id: cur } => scan.room_tx_id > cur,
         };
         if should_apply {
+            let preserved_docs: Vec<(String, TxId, Vec<(String, (Vec<Value>, Value))>)> = self
+                .patched_doc_tx
+                .iter()
+                .filter(|&(_, &ptx)| ptx > scan.room_tx_id)
+                .map(|(doc_id, &ptx)| {
+                    let entries = self
+                        .rows
+                        .iter()
+                        .filter(|(_, (k, _))| meta_doc_id_from_json_key(k) == Some(doc_id.as_str()))
+                        .map(|(ck, pair)| (ck.clone(), pair.clone()))
+                        .collect();
+                    (doc_id.clone(), ptx, entries)
+                })
+                .collect();
             self.rows = scan.rows;
+            self.patched_doc_tx.clear();
+            for (doc_id, ptx, entries) in preserved_docs {
+                remove_meta_doc_rows(&mut self.rows, &doc_id);
+                for (ck, pair) in entries {
+                    self.rows.insert(ck, pair);
+                }
+                self.patched_doc_tx.insert(doc_id, ptx);
+            }
             self.baseline = MetaBaseline::Ready {
                 tx_id: scan.room_tx_id,
             };
@@ -298,17 +348,60 @@ impl MetaRoomCache {
         }
     }
 
+    fn apply_session_doc_snapshot(
+        &mut self,
+        doc_id: &str,
+        read_tx: TxId,
+        rows: Vec<FlockRow>,
+    ) -> PortResult<bool> {
+        let Some(cur_tx) = self.tx_id() else {
+            return Ok(false);
+        };
+        if !self.is_ready() || read_tx <= cur_tx {
+            return Ok(false);
+        }
+        if self
+            .patched_doc_tx
+            .get(doc_id)
+            .is_some_and(|&prev| read_tx <= prev)
+        {
+            return Ok(false);
+        }
+        remove_meta_doc_rows(&mut self.rows, doc_id);
+        for row in rows {
+            if let Some(value) = row.value {
+                let canon = canonical_flock_key(&row.key)?;
+                self.rows.insert(canon, (row.key, value));
+            }
+        }
+        // Do NOT advance `self.baseline`: sibling docs have not been scanned at `read_tx`.
+        // `patched_doc_tx` protects `doc_id` from intermediate deltas <= `read_tx`.
+        self.patched_doc_tx.insert(doc_id.to_owned(), read_tx);
+        Ok(true)
+    }
+
+    fn doc_protected_at(&self, key: &[WireValue], tx_id: TxId) -> bool {
+        meta_doc_id_from_wire_key(key)
+            .and_then(|doc_id| self.patched_doc_tx.get(doc_id))
+            .is_some_and(|&ptx| tx_id <= ptx)
+    }
+
     fn apply_delta(&mut self, delta: FlockStateDelta) -> PortResult<bool> {
         if self.tx_id().is_some_and(|cur| delta.room_tx_id <= cur) {
             return Ok(false);
         }
         for entry in &delta.entries {
+            if self.doc_protected_at(&entry.key, delta.room_tx_id) {
+                continue;
+            }
             apply_wire_row(
                 &mut self.rows,
                 &entry.key,
                 (!entry.deleted).then_some(&entry.value),
             )?;
         }
+        self.patched_doc_tx
+            .retain(|_, &mut ptx| ptx > delta.room_tx_id);
         self.baseline = match self.baseline {
             MetaBaseline::Unready { .. } => MetaBaseline::Unready {
                 tx_id: Some(delta.room_tx_id),
@@ -326,10 +419,19 @@ impl MetaRoomCache {
         }
         for op in ops {
             match op {
-                FlockOp::Put { key, value } => apply_wire_row(&mut self.rows, key, Some(value))?,
-                FlockOp::Delete { key } => apply_wire_row(&mut self.rows, key, None)?,
+                FlockOp::Put { key, value } => {
+                    if !self.doc_protected_at(key, new_tx_id) {
+                        apply_wire_row(&mut self.rows, key, Some(value))?;
+                    }
+                }
+                FlockOp::Delete { key } => {
+                    if !self.doc_protected_at(key, new_tx_id) {
+                        apply_wire_row(&mut self.rows, key, None)?;
+                    }
+                }
             }
         }
+        self.patched_doc_tx.retain(|_, &mut ptx| ptx > new_tx_id);
         self.baseline = match self.baseline {
             MetaBaseline::Unready { .. } => MetaBaseline::Unready {
                 tx_id: Some(new_tx_id),
@@ -1356,6 +1458,88 @@ impl WorkspaceCatalogCoordinator {
                 }
                 self.reconcile_machine_observers();
                 self.publish_now(false, emit_presence)
+            }
+        }
+    }
+
+    /// Refreshes a single session's `:meta` rows after a session-scoped write
+    /// without rescanning all sessions or `{ws}:wf:workspace`.
+    /// When the baseline cache is not ready yet and `start()`'s observer loop is active,
+    /// returns immediately so the observer installs the baseline without stalling sends;
+    /// otherwise falls back to `flush_after_mutation`.
+    pub(crate) async fn flush_session_after_mutation(
+        self: &Arc<Self>,
+        session_id: &SessionId,
+    ) -> PortResult<()> {
+        self.flush_session_after_mutation_inner(
+            session_id,
+            #[cfg(test)]
+            None,
+        )
+        .await
+    }
+
+    fn has_active_observers(&self) -> bool {
+        !self.tasks.lock().is_empty()
+    }
+
+    async fn flush_session_after_mutation_inner(
+        self: &Arc<Self>,
+        session_id: &SessionId,
+        #[cfg(test)] after_read: Option<Box<dyn FnOnce() + Send>>,
+    ) -> PortResult<()> {
+        let gate = self.publish_gate.lock().await;
+        if !self.data.lock().meta.is_ready() {
+            drop(gate);
+            if self.has_active_observers() {
+                return Ok(());
+            }
+            return self.flush_after_mutation().await;
+        }
+        let doc_id = session_doc_id(session_id);
+        let (read_tx, rows) = crate::rpc::load_meta_docs_cas_with_client(
+            &self.repo_client,
+            &self.workspace_id,
+            &[&doc_id],
+        )
+        .await?;
+        #[cfg(test)]
+        if let Some(hook) = after_read {
+            hook();
+        }
+        let now_ms = self.clock.now_epoch_ms().as_u64();
+        enum SessionFlushStep {
+            Published(LockedPublishPlan),
+            Skipped,
+            NeedBaseline,
+        }
+        let step = {
+            let mut data = self.data.lock();
+            if !data.meta.is_ready() {
+                SessionFlushStep::NeedBaseline
+            } else if data
+                .meta
+                .apply_session_doc_snapshot(&doc_id, read_tx, rows)?
+            {
+                SessionFlushStep::Published(
+                    self.apply_publish_locked(&mut data, now_ms, true, true, false)?,
+                )
+            } else {
+                SessionFlushStep::Skipped
+            }
+        };
+        match step {
+            SessionFlushStep::Published(plan) => {
+                self.finish_publish_unlocked(plan);
+                Ok(())
+            }
+            SessionFlushStep::Skipped => Ok(()),
+            SessionFlushStep::NeedBaseline => {
+                drop(gate);
+                if self.has_active_observers() {
+                    return Ok(());
+                }
+                self.flush_after_mutation().await
             }
         }
     }

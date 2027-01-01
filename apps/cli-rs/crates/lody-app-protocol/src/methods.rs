@@ -141,6 +141,7 @@ pub const METHOD_SESSION_SET_PARENT: &str = "session/setParent";
 pub const METHOD_SESSION_SET_STATUS: &str = "session/setStatus";
 pub const METHOD_SESSION_UNDO_STATUS: &str = "session/undoStatus";
 pub const METHOD_SESSION_TERMINATE: &str = "session/terminate";
+pub const METHOD_SESSION_UPSERT_TURN: &str = "session/upsertTurn";
 
 /// Canonical Phase 5.2a document, plugin, machine, surface, push, and share methods
 /// (`specs/rust-app-server-protocol.md` §§3.4–3.6, `specs/workspace-plugins.md` §3.2).
@@ -241,6 +242,7 @@ pub fn is_canonical_ui_method(method: &str) -> bool {
             | METHOD_SESSION_SET_STATUS
             | METHOD_SESSION_UNDO_STATUS
             | METHOD_SESSION_TERMINATE
+            | METHOD_SESSION_UPSERT_TURN
             | METHOD_DOC_OPEN
             | METHOD_DOC_READ
             | METHOD_DOC_EDIT
@@ -1263,6 +1265,14 @@ pub const METHOD_CATALOG: &[MethodDescriptor] = &[
         params_type: "SessionTerminateParams",
         result_type: Some("SessionTerminateResult"),
         summary: "Terminate an observed machine session instance on the P0 control lane.",
+    },
+    MethodDescriptor {
+        method: METHOD_SESSION_UPSERT_TURN,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "SessionUpsertTurnParams",
+        result_type: Some("SessionUpsertTurnResult"),
+        summary: "Idempotently insert or update one bounded Roost session turn (such as outgoing colleague request cards).",
     },
     MethodDescriptor {
         method: METHOD_DOC_OPEN,

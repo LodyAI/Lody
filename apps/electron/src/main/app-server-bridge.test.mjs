@@ -104,6 +104,7 @@ import {
   METHOD_SESSION_SUGGEST_TITLE,
   METHOD_SESSION_TERMINATE,
   METHOD_SESSION_UNDO_STATUS,
+  METHOD_SESSION_UPSERT_TURN,
   METHOD_SETTINGS_CHANGE,
   METHOD_SHARE_INTAKE,
   METHOD_SHARE_PUBLISH,
@@ -3664,6 +3665,7 @@ void test('Phase 1C: canonical wire constants and strict fail-closed auth matrix
     'session/suggestTitle',
     'session/terminate',
     'session/undoStatus',
+    'session/upsertTurn',
     'settings/change',
     'share/publish',
     'surface/update',
@@ -4810,7 +4812,8 @@ void test('Phase 3G: all 15 Spec §3.3 session & proposal canonical methods enfo
     METHOD_SESSION_SET_PARENT,
     METHOD_SESSION_SET_STATUS,
     METHOD_SESSION_UNDO_STATUS,
-    METHOD_SESSION_TERMINATE
+    METHOD_SESSION_TERMINATE,
+    METHOD_SESSION_UPSERT_TURN
   ]
 
   for (const method of all15) {

@@ -251,7 +251,22 @@ export async function createNativeRemoteSessionStore(options: {
       sessionId,
       history: canonicalReader,
       commands: {
-        applyHistoryAction: unsupported('applyHistoryAction'),
+        applyHistoryAction: async (action) => {
+          if (
+            action.kind === 'upsert-turn' &&
+            action.beforeTurnId === undefined &&
+            !action.beforeLastUser &&
+            canonicalHistoryTransport.upsertTurn
+          ) {
+            const result = await canonicalHistoryTransport.upsertTurn({
+              workspaceId,
+              sessionId,
+              turn: action.turn as unknown as Record<string, unknown>,
+            });
+            return { matched: result.matched };
+          }
+          return unsupported('applyHistoryAction')();
+        },
         appendTurn: unsupported('appendTurn'),
         replaceTurn: isCloudWorkspace
           ? (turnId, turn) => getFallbackRoostPort().replaceTurn(turnId, turn)

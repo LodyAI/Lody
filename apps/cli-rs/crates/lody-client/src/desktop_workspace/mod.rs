@@ -45,7 +45,7 @@ pub use cloud_canonical_interactions::{
 pub use cloud_next::{NextCloudHistory, NextCloudPage, NextCloudReader};
 pub use docs::{MAX_NEXT_LORO_WINDOW_ROWS, NextLoroHistoryRequest, NextLoroHistoryWindow};
 pub use meta::NextMeta;
-pub use roost::{NextPrimary, NextRoostPage};
+pub use roost::{NextPrimary, NextRoostPage, NextRoostUpsertTurnResult};
 pub(crate) use roost_search_index::{
     persist_pending_roost_drop, stop_and_drop_roost_search_workspace,
     stop_workspace_worker as stop_roost_search_worker,

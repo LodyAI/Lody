@@ -1953,3 +1953,151 @@ async fn next_local_tail_revision_retry_cannot_commit_a_second_event_page() {
     assert_eq!(store.lock().event_queries, [(1, 64), (65, 2)]);
     server.abort();
 }
+
+#[tokio::test]
+async fn next_roost_upsert_turn_persists_bot_collab_card_idempotently_and_enforces_guards() {
+    let ws = WorkspaceId("lw_bot_card".to_owned());
+    let sid = SessionId("s-bot-card".to_owned());
+    let (runtime, store, _owner, server) =
+        setup_runtime(&ws, WorkspaceSecurityMode::Plaintext).await;
+    let (window, _, _) = make_window(&runtime, &sid.0);
+
+    let req_id = "req_collab_1";
+    let user_id_turn = format!("bot_collab_request_user:{req_id}");
+    let card_id_turn = format!("bot_collab_request:{req_id}");
+    let user_payload = json!({
+        "id": user_id_turn,
+        "role": "user",
+        "userId": "user-1",
+        "author": { "v": 1, "kind": "human", "userId": "user-1", "name": "Alice" },
+        "status": "handled",
+        "timestamp": "2027-01-01T00:00:00.000Z",
+        "fileDiff": [],
+        "items": [{
+            "type": "text",
+            "text": "@Bob check the deploy",
+            "spans": [{ "kind": "bot", "start": 0, "end": 4, "botId": "bot-bob", "label": "Bob" }]
+        }]
+    });
+    let card_payload = json!({
+        "id": card_id_turn,
+        "role": "assistant",
+        "timestamp": "2027-01-01T00:00:00.001Z",
+        "fileDiff": [],
+        "items": [{
+            "type": "system_notice",
+            "name": "bot_collab_request",
+            "meta": {
+                "requestId": req_id,
+                "direction": "outgoing",
+                "toBotId": "bot-bob",
+                "toBotName": "Bob",
+                "toOwnerUserId": "u-bob",
+                "prompt": "check the deploy",
+                "createdAt": 1_767_225_600_000_u64
+            }
+        }]
+    });
+
+    // Foreign userId must be rejected.
+    let mut forged = user_payload.clone();
+    forged["userId"] = json!("u-other");
+    let err = window
+        .next_roost_upsert_turn(&ws, &sid, None, forged)
+        .await
+        .expect_err("foreign userId must fail");
+    assert_eq!(err.kind, PortErrorKind::Forbidden);
+
+    // First insert creates both turns.
+    let res_user = window
+        .next_roost_upsert_turn(&ws, &sid, None, user_payload.clone())
+        .await
+        .expect("insert user turn");
+    assert_eq!(
+        res_user,
+        NextRoostUpsertTurnResult {
+            turn_id: user_id_turn.clone(),
+            matched: true,
+            created: true,
+        }
+    );
+    let res_card = window
+        .next_roost_upsert_turn(&ws, &sid, None, card_payload.clone())
+        .await
+        .expect("insert card turn");
+    assert_eq!(
+        res_card,
+        NextRoostUpsertTurnResult {
+            turn_id: card_id_turn.clone(),
+            matched: true,
+            created: true,
+        }
+    );
+    let turns_after_first = store.lock().turns_oldest_first.len();
+    assert_eq!(turns_after_first, 2);
+
+    // Re-upserting identical turns is a strict zero-write no-op (no duplicates).
+    let dup_user = window
+        .next_roost_upsert_turn(&ws, &sid, None, user_payload.clone())
+        .await
+        .expect("idempotent user turn");
+    assert!(!dup_user.created && dup_user.matched);
+    let dup_card = window
+        .next_roost_upsert_turn(&ws, &sid, None, card_payload.clone())
+        .await
+        .expect("idempotent card turn");
+    assert!(!dup_card.created && dup_card.matched);
+    assert_eq!(store.lock().turns_oldest_first.len(), turns_after_first);
+
+    // Canonical Roost tail read sees both turns in chronological order without duplicates.
+    let page = window
+        .next_roost_page(&ws, &sid, true, None, 10)
+        .await
+        .expect("read tail page");
+    assert_eq!(page.entries.len(), 2);
+    assert_eq!(
+        page.entries[0].entry.as_ref().expect("card")["id"],
+        card_id_turn
+    );
+    assert_eq!(
+        page.entries[1].entry.as_ref().expect("user")["id"],
+        user_id_turn
+    );
+
+    // Updating the card turn updates in place rather than duplicating.
+    let mut updated_card = card_payload.clone();
+    updated_card["items"][0]["meta"]["toBotName"] = json!("Bob Updated");
+    let upd = window
+        .next_roost_upsert_turn(&ws, &sid, None, updated_card)
+        .await
+        .expect("update card in place");
+    assert!(!upd.created && upd.matched);
+    let page_after_update = window
+        .next_roost_page(&ws, &sid, true, None, 10)
+        .await
+        .expect("read updated tail page");
+    assert_eq!(page_after_update.entries.len(), 2);
+    assert_eq!(
+        page_after_update.entries[0].entry.as_ref().expect("card")["items"][0]["meta"]["toBotName"],
+        "Bob Updated"
+    );
+
+    server.abort();
+
+    // Encrypted workspaces fail closed as unsupported.
+    let enc_ws = WorkspaceId("ws-enc-card".to_owned());
+    let (enc_runtime, _enc_store, _enc_owner, enc_server) = setup_runtime(
+        &enc_ws,
+        WorkspaceSecurityMode::Encrypted {
+            genesis_hash: "00".repeat(32),
+        },
+    )
+    .await;
+    let (enc_window, _, _) = make_window(&enc_runtime, &sid.0);
+    let enc_err = enc_window
+        .next_roost_upsert_turn(&enc_ws, &sid, None, card_payload)
+        .await
+        .expect_err("encrypted upsertTurn must fail closed");
+    assert_eq!(enc_err.kind, PortErrorKind::CapabilityUnavailable);
+    enc_server.abort();
+}

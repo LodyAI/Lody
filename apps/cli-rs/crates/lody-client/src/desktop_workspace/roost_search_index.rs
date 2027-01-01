@@ -20,8 +20,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use lody_ports::{PortError, PortErrorKind, PortResult, SessionId, WorkspaceId};
-use loro_repo_client::loro_repo_types::{RepoError, RoostQuery, WireValue};
-use loro_repo_client::{ClientError, Namespace, ReadMode, RoostHandle};
+use loro_repo_client::loro_repo_types::{
+    ClientRequest, RepoError, RoomKey, RoomKind, RoostQuery, RpcResult, WireValue,
+};
+use loro_repo_client::{ClientError, Namespace, ReadMode, RepoClient, RoostHandle};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -34,7 +36,7 @@ use rusqlite::{Connection, OpenFlags, params};
 use super::search::{atomic_write_json, remove_file_if_present};
 use crate::error::map_client_err;
 use crate::rooms::{json_from_wire_value, session_roost_id};
-use crate::roost_index_client::{next_suppressed, read_roost_event_cursor};
+use crate::roost_index_client::next_suppressed;
 use lody_mobile_projection::roost_history::{
     RawRoostTurn, RoostProjectionOptions, reconstruct_roost_entries_detailed_with_options,
 };
@@ -506,6 +508,7 @@ struct LiveProgress {
 }
 
 struct SyncSnapshot {
+    repo_client: Arc<RepoClient>,
     ns: Namespace,
     allowed: HashSet<String>,
     session_times: HashMap<String, u64>,
@@ -515,6 +518,7 @@ struct SyncSnapshot {
 }
 
 struct WorkerHandle {
+    id: u64,
     cancel: CancellationToken,
     join: tokio::task::JoinHandle<()>,
 }
@@ -617,6 +621,7 @@ fn retry_backoff_duration(attempts: u32) -> std::time::Duration {
 struct WorkspaceIndexState {
     epoch: AtomicU64,
     session_gen: AtomicU64,
+    next_worker_id: AtomicU64,
     disabled: AtomicBool,
     /// Serializes DB writes, session deletes, and workspace drops so no late write can recreate
     /// a dropped index file or resurrect a deleted session.
@@ -636,6 +641,7 @@ impl WorkspaceIndexState {
         Self {
             epoch: AtomicU64::new(0),
             session_gen: AtomicU64::new(0),
+            next_worker_id: AtomicU64::new(1),
             disabled: AtomicBool::new(false),
             write_gate: Mutex::new(()),
             deleted_sessions: Mutex::new(HashMap::new()),
@@ -1836,10 +1842,47 @@ enum SessionSyncOutcome {
     FailedRetry,
 }
 
+async fn read_roost_event_cursor_if_exists(
+    repo_client: &RepoClient,
+    workspace_id: &WorkspaceId,
+    room_id: &str,
+) -> Result<Option<u64>, ClientError> {
+    let room = RoomKey::new(RoomKind::RoostStream, room_id.to_owned());
+    match repo_client
+        .raw_call(ClientRequest::RoostRead {
+            namespace: workspace_id.0.clone(),
+            room,
+            query: RoostQuery::Changes,
+        })
+        .await
+    {
+        Ok(RpcResult::DocSnapshot { value, .. }) => {
+            let parsed = json_from_wire_value(WireValue(value.0))
+                .map_err(|err| ClientError::Rpc(RepoError::Protocol(err.message)))?;
+            let data = parsed.get("data").unwrap_or(&parsed);
+            let cursor = data
+                .get("cursor")
+                .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+                .ok_or_else(|| {
+                    ClientError::Rpc(RepoError::Protocol(
+                        "roost changes response missing valid cursor".into(),
+                    ))
+                })?;
+            Ok(Some(cursor))
+        }
+        Ok(_) => Err(ClientError::Rpc(RepoError::Protocol(
+            "expected doc_snapshot for roost_read".into(),
+        ))),
+        Err(ClientError::Rpc(RepoError::RoomNotFound(_))) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 #[cfg(feature = "sqlite-store")]
 #[allow(clippy::too_many_arguments)]
 async fn sync_one_session_strict(
     state: &Arc<WorkspaceIndexState>,
+    repo_client: &RepoClient,
     ns: &Namespace,
     data_dir: &Path,
     workspace_id: &WorkspaceId,
@@ -1856,9 +1899,23 @@ async fn sync_one_session_strict(
     }
     let start_gen = state.capture_session_gen();
     let parsed_sid = SessionId(sid.to_owned());
-    let roost = ns.roost(&session_roost_id(workspace_id, &parsed_sid));
-    let stream_cursor = match read_roost_event_cursor(&roost).await {
-        Ok(c) => c,
+    let room_id = session_roost_id(workspace_id, &parsed_sid);
+    // Avoid `RoostHandle::read` before confirming the room exists locally: it calls `CreateRoom`
+    // unconditionally, which registers empty phantom rooms that `loro-repo-engine` then scans on
+    // every workspace push.
+    let stream_cursor = match read_roost_event_cursor_if_exists(repo_client, workspace_id, &room_id)
+        .await
+    {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            if known_cursor.is_some()
+                && sqlite_impl::delete_session_guarded_sync(state, data_dir, &workspace_id.0, sid)
+                    .is_err()
+            {
+                return SessionSyncOutcome::FailedRetry;
+            }
+            return SessionSyncOutcome::Unsynced;
+        }
         Err(_) => return SessionSyncOutcome::Unsynced,
     };
     if stream_cursor == 0 {
@@ -1873,6 +1930,7 @@ async fn sync_one_session_strict(
     if known_cursor == Some(stream_cursor) {
         return SessionSyncOutcome::UpToDate;
     }
+    let roost = ns.roost(&room_id);
 
     // Incremental path when we already have an indexed cursor <= stream_cursor.
     if let Some(prev_cursor) = known_cursor.filter(|&c| c > 0 && c < stream_cursor) {
@@ -2159,17 +2217,20 @@ async fn try_exit_worker(
     state: &WorkspaceIndexState,
     data_dir: &Path,
     workspace_id: &str,
+    worker_id: u64,
     cancel: &CancellationToken,
 ) -> bool {
     let mut worker = state.worker.lock().await;
-    if !cancel.is_cancelled()
-        && state.can_write(data_dir, workspace_id, state.current_epoch())
-        && state.snapshot.lock().is_some()
-    {
-        return false;
+    let owns_slot = worker.as_ref().is_some_and(|w| w.id == worker_id);
+    if owns_slot && !cancel.is_cancelled() {
+        if state.can_write(data_dir, workspace_id, state.current_epoch())
+            && state.snapshot.lock().is_some()
+        {
+            return false;
+        }
+        *worker = None;
+        state.progress.lock().building = false;
     }
-    *worker = None;
-    state.progress.lock().building = false;
     #[cfg(test)]
     state.pass_done.notify_waiters();
     true
@@ -2180,6 +2241,7 @@ async fn run_background_worker(
     state: Arc<WorkspaceIndexState>,
     data_dir: PathBuf,
     workspace_id: String,
+    worker_id: u64,
     cancel: CancellationToken,
 ) {
     let ws = WorkspaceId(workspace_id.clone());
@@ -2189,7 +2251,7 @@ async fn run_background_worker(
         if cancel.is_cancelled()
             || !state.can_write(&data_dir, &workspace_id, state.current_epoch())
         {
-            if try_exit_worker(&state, &data_dir, &workspace_id, &cancel).await {
+            if try_exit_worker(&state, &data_dir, &workspace_id, worker_id, &cancel).await {
                 return;
             }
             continue;
@@ -2225,7 +2287,7 @@ async fn run_background_worker(
                 state.pass_done.notify_waiters();
                 tokio::select! {
                     () = cancel.cancelled() => {
-                        if try_exit_worker(&state, &data_dir, &workspace_id, &cancel).await {
+                        if try_exit_worker(&state, &data_dir, &workspace_id, worker_id, &cancel).await {
                             return;
                         }
                         continue;
@@ -2255,7 +2317,7 @@ async fn run_background_worker(
                     (saved, pending_sids, false)
                 }
             } else {
-                if try_exit_worker(&state, &data_dir, &workspace_id, &cancel).await {
+                if try_exit_worker(&state, &data_dir, &workspace_id, worker_id, &cancel).await {
                     return;
                 }
                 continue;
@@ -2299,7 +2361,9 @@ async fn run_background_worker(
                         p.pending_sessions = pending;
                         p.unsynced_sessions = unsynced;
                     }
-                    if exhausted && try_exit_worker(&state, &data_dir, &workspace_id, &cancel).await
+                    if exhausted
+                        && try_exit_worker(&state, &data_dir, &workspace_id, worker_id, &cancel)
+                            .await
                     {
                         return;
                     }
@@ -2338,6 +2402,7 @@ async fn run_background_worker(
             }
             let outcome = sync_one_session_strict(
                 &state,
+                &snap.repo_client,
                 &snap.ns,
                 &data_dir,
                 &ws,
@@ -2392,7 +2457,7 @@ async fn run_background_worker(
         }
 
         if !has_retry && state.snapshot.lock().is_none() {
-            if try_exit_worker(&state, &data_dir, &workspace_id, &cancel).await {
+            if try_exit_worker(&state, &data_dir, &workspace_id, worker_id, &cancel).await {
                 return;
             }
         }
@@ -2406,6 +2471,7 @@ async fn run_background_worker(
 #[cfg(feature = "sqlite-store")]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn kick_background_sync_and_read_status(
+    repo_client: &Arc<RepoClient>,
     ns: &Namespace,
     data_dir: &Path,
     workspace_id: &str,
@@ -2431,6 +2497,7 @@ pub(super) async fn kick_background_sync_and_read_status(
     state.disabled.store(false, Ordering::Release);
     state.retry.lock().reset_exhausted_for_new_kick();
     *state.snapshot.lock() = Some(SyncSnapshot {
+        repo_client: Arc::clone(repo_client),
         ns: ns.clone(),
         allowed: allowed.clone(),
         session_times: session_times.clone(),
@@ -2443,13 +2510,14 @@ pub(super) async fn kick_background_sync_and_read_status(
         let mut worker = state.worker.lock().await;
         let alive = worker.as_ref().is_some_and(|w| !w.join.is_finished());
         if !alive {
+            let id = state.next_worker_id.fetch_add(1, Ordering::AcqRel);
             let cancel = CancellationToken::new();
             let st = Arc::clone(&state);
             let dir = data_dir.to_owned();
             let ws = workspace_id.to_owned();
             let c = cancel.clone();
-            let join = tokio::spawn(run_background_worker(st, dir, ws, c));
-            *worker = Some(WorkerHandle { cancel, join });
+            let join = tokio::spawn(run_background_worker(st, dir, ws, id, c));
+            *worker = Some(WorkerHandle { id, cancel, join });
         }
     }
     state.wake.notify_one();
@@ -2604,6 +2672,7 @@ pub(super) fn sweep_pending_roost_drops(data_dir: &Path) {
 #[cfg(not(feature = "sqlite-store"))]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn kick_background_sync_and_read_status(
+    _repo_client: &Arc<RepoClient>,
     _ns: &Namespace,
     _data_dir: &Path,
     _workspace_id: &str,

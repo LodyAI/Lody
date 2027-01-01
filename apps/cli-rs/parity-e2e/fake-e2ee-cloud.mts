@@ -216,6 +216,17 @@ export async function startFakeE2eeCloud(options: {
   verifyConvexToken?: (token: string) => boolean;
   isAuthorizedAccount?: (accountId: string, req?: IncomingMessage) => boolean;
   isValidCliToken?: (token: string, workspaceId?: string) => { userId: string } | null;
+  onAuthorizePlaintextDsRequest?: (info: {
+    method: string;
+    url: string;
+    authorization: string | undefined;
+    tokenGeneration: number;
+  }) => 'allow' | 'unauthorized' | 'unavailable' | 'read_only';
+  onIssuePlaintextStreamsToken?: (info: {
+    req: IncomingMessage;
+    token: string;
+    body: Buffer;
+  }) => void;
   allocateWorkspaceId?: (input: E2eeWorkspaceCreateRequest) => string;
   onWorkspaceCreated?: (workspace: {
     workspaceId: string;
@@ -733,10 +744,13 @@ export async function startFakeE2eeCloud(options: {
 
   const cloud = await startFakeCloudServer({
     ...options,
-    onAuthorizeDsRequest: ({ url, authorization }) =>
-      !url.startsWith(`/ds/${bucketId}/`) || authorizeToken(tokens, authorization)
-        ? 'allow'
-        : 'unauthorized',
+    onIssueStreamsToken: options.onIssuePlaintextStreamsToken,
+    onAuthorizeDsRequest: (info) => {
+      if (info.url.startsWith(`/ds/${bucketId}/`)) {
+        return authorizeToken(tokens, info.authorization) ? 'allow' : 'unauthorized';
+      }
+      return options.onAuthorizePlaintextDsRequest?.(info) ?? 'allow';
+    },
     hooks: {
       now,
       resolveGatewayBaseUrl: options.resolveGatewayBaseUrl,

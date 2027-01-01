@@ -839,6 +839,7 @@ export async function cancelSessionTurn(
   if (isLoroRepoDocDeleted(existing)) return;
   const meta = existing?.meta as SessionMeta | undefined;
   const isInterrupt = options.mode === 'interrupt';
+  let canonicalCloudStale = false;
   if (
     !isInterrupt &&
     meta?.historyBackend === 'roost' &&
@@ -854,6 +855,7 @@ export async function cancelSessionTurn(
         // A cloud `stale` means nothing was cancelled. The machine may still be running
         // the turn, so the regular cancel request below has to reach it.
         if (outcome === 'applied' || !canonicalInput.cloudDirectOnly) return;
+        canonicalCloudStale = true;
       } catch (error) {
         if (!isCanonicalUnsupportedError(error)) {
           throw error;
@@ -902,7 +904,7 @@ export async function cancelSessionTurn(
   };
 
   const nativeStop = runtime.nativeEngine && !isInterrupt;
-  const acknowledgement = nativeStop ? undefined : requestCancel();
+  let fallbackCancelResult: Promise<boolean> | undefined = nativeStop ? undefined : requestCancel();
   if (!isInterrupt || persistControlRequest) {
     const updateControl = (draft: SessionDocDraft) => {
       if (!isInterrupt) {
@@ -925,7 +927,7 @@ export async function cancelSessionTurn(
           commitSessionState(store, updateControl)
         );
       } finally {
-        void requestCancel();
+        fallbackCancelResult = requestCancel();
       }
     } else {
       await runtime.sendResources.withSessionStore(sessionId, (store) =>
@@ -937,7 +939,11 @@ export async function cancelSessionTurn(
         persistControlRequest && cancelId ? getSessionCancelRequestMarker(cancelId) : turnId,
     } as Partial<SessionMeta>);
   }
-  if (isInterrupt && options.confirm && !(await acknowledgement)) {
+  if (canonicalCloudStale && !(await fallbackCancelResult)) {
+    const fallback = 'Stop was not confirmed. Check the machine and try stopping again.';
+    throw new Error(i18next.t('sessions.stopError', fallback) || fallback);
+  }
+  if (isInterrupt && options.confirm && !(await fallbackCancelResult)) {
     const fallback =
       'Interrupt unconfirmed. Check the machine and retry if the message is still queued.';
     throw new Error(i18next.t('sessions.messageQueue.interruptUnconfirmed', fallback) || fallback);

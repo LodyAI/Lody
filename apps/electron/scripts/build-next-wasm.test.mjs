@@ -1,9 +1,17 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 
+import {
+  REQUIRED_SELFTEST_FEATURES,
+  resolveSelftestArtifactPaths,
+  verifySelftestProfileStamp,
+  writeSelftestProfileStamp
+} from '../../cli-rs/scripts/selftest-profile-stamp.mjs'
 import {
   defaultCanonicalWasmOutDir,
   ensureCanonicalNextWasm,
@@ -172,4 +180,138 @@ void test('ensureCanonicalNextWasm rebuilds automatically without force when Rus
   } finally {
     rmSync(repo, { recursive: true, force: true })
   }
+})
+
+function populateFakeSelftestArtifacts(targetDir, electronDir, profile, tag = profile) {
+  const paths = resolveSelftestArtifactPaths({ targetDir, profile, electronDir })
+  for (const [key, artifactPath] of Object.entries(paths)) {
+    mkdirSync(path.dirname(artifactPath), { recursive: true })
+    writeFileSync(artifactPath, `${tag}:${key}\n`, 'utf8')
+    if (key === 'appServerBin' || key === 'rustCliBin') {
+      chmodSync(artifactPath, 0o755)
+    }
+  }
+  return paths
+}
+
+void test('selftest profile stamp blocks profile mixing, target mismatch, artifact tampering, and dev-custody', () => {
+  const root = makeTempDir('lody-selftest-stamp-')
+  try {
+    const debugTarget = path.join(root, 'target-debug')
+    const releaseTarget = path.join(root, 'target-release')
+    const electronDir = path.join(root, 'electron')
+    const stampPath = path.join(electronDir, '.cache', 'cloud-next-selftest-profile.json')
+
+    // Missing stamp fails LODY_SKIP_BUILD=1 verification.
+    assert.throws(
+      () =>
+        verifySelftestProfileStamp({
+          stampPath,
+          expectedProfile: 'debug',
+          expectedTargetDir: debugTarget,
+          electronDir
+        }),
+      /selftest build stamp is missing/u
+    )
+
+    // Populate both debug and release binaries on disk while Electron/Wasm is stamped as release.
+    populateFakeSelftestArtifacts(debugTarget, electronDir, 'debug', 'debug-v1')
+    const releasePaths = populateFakeSelftestArtifacts(
+      releaseTarget,
+      electronDir,
+      'release',
+      'release-v1'
+    )
+
+    // dev-custody must always be rejected.
+    assert.throws(
+      () =>
+        writeSelftestProfileStamp({
+          stampPath,
+          profile: 'release',
+          targetDir: releaseTarget,
+          electronDir,
+          features: `${REQUIRED_SELFTEST_FEATURES},lody-app-server/dev-custody`
+        }),
+      /dev-custody/u
+    )
+
+    writeSelftestProfileStamp({
+      stampPath,
+      profile: 'release',
+      targetDir: releaseTarget,
+      electronDir
+    })
+
+    // Matching release verification succeeds.
+    const verified = verifySelftestProfileStamp({
+      stampPath,
+      expectedProfile: 'release',
+      expectedTargetDir: releaseTarget,
+      electronDir
+    })
+    assert.equal(verified.profile, 'release')
+    assert.equal(verified.devCustody, false)
+
+    // Requesting debug with LODY_SKIP_BUILD=1 fails even though debug binaries exist on disk.
+    assert.throws(
+      () =>
+        verifySelftestProfileStamp({
+          stampPath,
+          expectedProfile: 'debug',
+          expectedTargetDir: debugTarget,
+          electronDir
+        }),
+      /profile mismatch.*requested LODY_SELFTEST_PROFILE='debug'.*profile 'release'/u
+    )
+
+    // Requesting a different CARGO_TARGET_DIR with the same profile fails.
+    assert.throws(
+      () =>
+        verifySelftestProfileStamp({
+          stampPath,
+          expectedProfile: 'release',
+          expectedTargetDir: path.join(root, 'other-target'),
+          electronDir
+        }),
+      /CARGO_TARGET_DIR mismatch/u
+    )
+
+    // Overwriting shared wasm bundle (e.g., from another script/profile) invalidates the stamp.
+    writeFileSync(releasePaths.wasmBundleBg, 'overwritten-debug-wasm\n', 'utf8')
+    assert.throws(
+      () =>
+        verifySelftestProfileStamp({
+          stampPath,
+          expectedProfile: 'release',
+          expectedTargetDir: releaseTarget,
+          electronDir
+        }),
+      /artifact 'wasmBundleBg'.*modified/u
+    )
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+void test('start-cloud-next-selftest.sh rejects invalid LODY_SELFTEST_PROFILE values before building', () => {
+  if (process.platform === 'win32') return
+  const scriptPath = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    '../../cli-rs/scripts/start-cloud-next-selftest.sh'
+  )
+  const result = spawnSync('bash', [scriptPath], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      VITE_CONVEX_DEPLOY_URL: 'http://127.0.0.1:19443',
+      VITE_CONVEX_SITE_URL: 'http://127.0.0.1:19443',
+      VITE_SERVER_URL: 'http://127.0.0.1:19443',
+      VITE_SITE_URL: 'http://127.0.0.1:19443',
+      LODY_SELFTEST_PROFILE: 'invalid-profile',
+      LODY_SKIP_BUILD: '1'
+    }
+  })
+  assert.notEqual(result.status, 0)
+  assert.match(result.stderr, /Invalid LODY_SELFTEST_PROFILE='invalid-profile'/u)
 })

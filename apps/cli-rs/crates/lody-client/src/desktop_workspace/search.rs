@@ -804,6 +804,7 @@ async fn search_conversations(
     {
         Some(
             roost_search_index::kick_background_sync_and_read_status(
+                window.runtime().repo_client(),
                 &ns,
                 dir,
                 &ws.0,
@@ -1045,6 +1046,7 @@ async fn conversation_search_status(
     {
         Some(
             roost_search_index::kick_background_sync_and_read_status(
+                window.runtime().repo_client(),
                 &ns,
                 dir,
                 &ws.0,

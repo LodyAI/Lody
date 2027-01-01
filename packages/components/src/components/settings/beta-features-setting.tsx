@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { usePlatform } from '@lody/platform/react';
 import { Switch } from '@lody/ui/switch';
 import {
+  betaMcpIntegrationsBetaEnabledAtom,
   botModeBetaEnabledAtom,
   cloudMachinesBetaEnabledAtom,
   developerModeEnabledAtom,
@@ -56,6 +57,9 @@ export function BetaFeaturesSection() {
     cloudMachinesBetaEnabledAtom
   );
   const [rustDaemonEnabled, setRustDaemonEnabled] = useAtom(rustDaemonBetaEnabledAtom);
+  const [betaMcpIntegrationsEnabled, setBetaMcpIntegrationsEnabled] = useAtom(
+    betaMcpIntegrationsBetaEnabledAtom
+  );
 
   if (!developerModeEnabled) return null;
 
@@ -182,6 +186,20 @@ export function BetaFeaturesSection() {
             'settings.beta.rustDaemon',
             'Install the Rust version of Lody on new machines (experimental)'
           )}
+        />
+      </CompactRow>
+
+      <CompactRow
+        label={t('settings.beta.mcpIntegrations', 'Beta MCP integrations')}
+        info={t(
+          'settings.beta.mcpIntegrationsHelper',
+          'Show official MCP integrations that are still in preview or pending provider review.'
+        )}
+      >
+        <Switch
+          checked={betaMcpIntegrationsEnabled}
+          onCheckedChange={setBetaMcpIntegrationsEnabled}
+          aria-label={t('settings.beta.mcpIntegrations', 'Beta MCP integrations')}
         />
       </CompactRow>
 

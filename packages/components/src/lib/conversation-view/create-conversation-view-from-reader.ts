@@ -2028,10 +2028,14 @@ export function createConversationViewFromReader(
           return disposed || structureEpoch !== expectedEpoch ? undefined : next;
         } catch (error) {
           if (disposed || structureEpoch !== expectedEpoch) return undefined;
-          rebasePending = true;
-          rebaseEpoch += 1;
-          mergeDirty(0, Math.max(ids.length, DIRECTORY_PAGE_SIZE));
-          scheduleFlushRetry();
+          const code =
+            error && typeof error === 'object' ? (error as { code?: unknown }).code : undefined;
+          if (code !== 'busy') {
+            rebasePending = true;
+            rebaseEpoch += 1;
+            mergeDirty(0, Math.max(ids.length, DIRECTORY_PAGE_SIZE));
+            scheduleFlushRetry();
+          }
           throw error;
         }
       };
