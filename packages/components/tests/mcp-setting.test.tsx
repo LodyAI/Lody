@@ -7,7 +7,7 @@ import { createLodyQueryClient } from '../src/lib/query-client';
 import { toastManager } from '../src/lib/toast';
 import { createStore, Provider } from 'jotai';
 import {
-  OFFICIAL_MCP_TEMPLATES,
+  getOfficialMcpTemplates,
   getMachineRoomId,
   type MachineId,
   type MachineMeta,
@@ -28,7 +28,13 @@ import {
   summarizeMcpSelection,
   MCP_AVAILABILITY_FRESH_MS,
 } from '../src/components/settings/mcp-row-state';
-import { currentWorkspaceSlugAtom, settingsSelectedMachineIdAtom, userAtom } from '../src/atoms';
+import {
+  betaMcpIntegrationsBetaEnabledAtom,
+  currentWorkspaceSlugAtom,
+  developerModeEnabledAtom,
+  settingsSelectedMachineIdAtom,
+  userAtom,
+} from '../src/atoms';
 import { useOpenSettings } from '../src/hooks/use-open-settings';
 import { initI18n } from '../src/i18n';
 
@@ -568,8 +574,9 @@ it('adds an official sign-in service from its card and finishes a remote browser
     expect(container.querySelector('[data-testid="mcp-official-catalog"]')).toBeNull();
     await act(async () => button('Add server', container).click());
     expect(document.querySelectorAll('[data-testid^="mcp-official-"][data-added]')).toHaveLength(
-      OFFICIAL_MCP_TEMPLATES.length
+      getOfficialMcpTemplates().length
     );
+    expect(document.querySelector('[data-testid="mcp-official-google-analytics"]')).toBeNull();
     await act(async () => button('Add', card()).click());
     const dialog = document.querySelector('[role="dialog"]');
     if (!dialog) throw new Error('Missing editor');
@@ -803,6 +810,30 @@ it('puts what an official service needs first: the token, or sign-in', async () 
     expect(text).toContain('Manual credentials (advanced)');
     await close(linear);
 
+    // Beta integrations stay hidden unless both Developer mode and the Beta switch are enabled.
+    const openIntegrations = async () => {
+      const btn = [...container.querySelectorAll('button')].find(
+        (button) => button.textContent === 'Add server'
+      );
+      await act(async () => btn?.click());
+      const dialog = document.querySelector('[role="dialog"]');
+      if (!dialog) throw new Error('Missing integrations dialog');
+      return dialog;
+    };
+    const defaultPicker = await openIntegrations();
+    expect(
+      defaultPicker.querySelector('[data-testid="mcp-official-google-analytics"]')
+    ).toBeNull();
+    await close(defaultPicker);
+
+    await act(async () => store.set(developerModeEnabledAtom, true));
+    const devOnlyPicker = await openIntegrations();
+    expect(
+      devOnlyPicker.querySelector('[data-testid="mcp-official-google-analytics"]')
+    ).toBeNull();
+    await close(devOnlyPicker);
+
+    await act(async () => store.set(betaMcpIntegrationsBetaEnabledAtom, true));
     const ga = await open('google-analytics');
     const gaText = ga.textContent ?? '';
     const gaSignIn = gaText.indexOf('Each machine that runs it then signs in once');
@@ -824,6 +855,7 @@ it('puts what an official service needs first: the token, or sign-in', async () 
   } finally {
     await act(async () => root.unmount());
     container.remove();
+    localStorage.clear();
     vi.unstubAllGlobals();
   }
 });

@@ -57,6 +57,8 @@ type OfficialMcpTemplateBase = {
   connection: McpConnectionSpec;
   /** The provider's public documentation page. Never fetched by Lody. */
   documentationUrl: string;
+  /** Preview or review-pending templates are hidden until the Beta MCP integrations gate is on. */
+  beta?: true;
   /** stdio templates are recognised by package, so a pinned version still matches. */
   packageName?: string;
   /**
@@ -578,6 +580,7 @@ export const OFFICIAL_MCP_TEMPLATES: readonly OfficialMcpTemplate[] = [
       url: 'https://ga-mcp.lody.ai/mcp',
     },
     documentationUrl: 'https://ga-mcp.lody.ai',
+    beta: true,
     logo: {
       source: 'simple-icons',
       viewBox: '0 0 24 24',
@@ -622,6 +625,13 @@ export const OFFICIAL_MCP_TEMPLATES: readonly OfficialMcpTemplate[] = [
     },
   },
 ];
+
+export const getOfficialMcpTemplates = (options?: {
+  includeBeta?: boolean;
+}): readonly OfficialMcpTemplate[] =>
+  options?.includeBeta
+    ? OFFICIAL_MCP_TEMPLATES
+    : OFFICIAL_MCP_TEMPLATES.filter((template) => !template.beta);
 
 export const getOfficialMcpTemplate = (
   id: OfficialMcpTemplateId

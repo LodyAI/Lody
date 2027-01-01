@@ -1,17 +1,17 @@
 ---
 title: Serveurs MCP
-description: "Connectez 16 intégrations MCP en un clic ou serveurs stdio et Streamable HTTP, autorisez OAuth local ou distant et activez les outils par tour."
+description: "Connectez 15 intégrations MCP en un clic ou serveurs stdio et Streamable HTTP, autorisez OAuth local ou distant et activez les outils par tour."
 ---
 
 # Serveurs MCP
 
 Gérez les serveurs Model Context Protocol (MCP) de votre espace de travail dans **Paramètres → MCP**. Ajouter un serveur une seule fois rend sa définition disponible dans tout votre espace de travail tout en gardant les jetons d'authentification et sessions OAuth strictement locaux sur chaque machine.
 
-## Intégrations officielles en un clic (16)
+## Intégrations officielles en un clic (15)
 
 <SettingsSpotlightPreview locale="fr" target="mcp" />
 
-Ouvrez **Paramètres → MCP → Ajouter un serveur → Intégrations** (ou exécutez `lody mcp catalog` et `lody mcp add --official <id>`) pour ajouter l'un des 16 serveurs MCP sélectionnés par Lody avec leurs points de terminaison et descriptions pré-remplis :
+Ouvrez **Paramètres → MCP → Ajouter un serveur → Intégrations** (ou exécutez `lody mcp catalog` et `lody mcp add --official <id>`) pour ajouter l'un des 15 serveurs MCP sélectionnés par Lody avec leurs points de terminaison et descriptions pré-remplis :
 
 | Intégration | ID CLI | Catégorie | Transport | Authentification |
 | --- | --- | --- | --- | --- |
@@ -27,7 +27,6 @@ Ouvrez **Paramètres → MCP → Ajouter un serveur → Intégrations** (ou exé
 | **GitHub** | `github` | Développement | Streamable HTTP | Jeton (`GITHUB_PERSONAL_ACCESS_TOKEN`) |
 | **Stripe** | `stripe` | Développement | Streamable HTTP | OAuth local |
 | **PostHog** | `posthog` | Développement | Streamable HTTP | OAuth local |
-| **Google Analytics** | `google-analytics` | Développement | Streamable HTTP | OAuth local |
 | **Playwright** | `playwright` | Navigateur | `stdio` (`npx -y @playwright/mcp@latest`) | Aucune |
 | **Chrome DevTools** | `chrome-devtools` | Navigateur | `stdio` (`npx -y chrome-devtools-mcp@latest`) | Aucune |
 | **Figma** | `figma-desktop` | Design | Streamable HTTP (`http://127.0.0.1:3845/mcp`, application de bureau locale) | Aucune |

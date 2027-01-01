@@ -1,17 +1,17 @@
 ---
 title: "MCP-серверы"
-description: "Подключайте 16 официальных MCP-интеграций в один клик или серверы stdio и Streamable HTTP, авторизуйте OAuth и переключайте инструменты на ход."
+description: "Подключайте 15 официальных MCP-интеграций в один клик или серверы stdio и Streamable HTTP, авторизуйте OAuth и переключайте инструменты на ход."
 ---
 
 # MCP-серверы
 
 Управляйте серверами Model Context Protocol (MCP) вашего рабочего пространства в **Settings → MCP**. Достаточно один раз добавить сервер, чтобы его описание стало доступно всему рабочему пространству, при этом токены авторизации и OAuth-сессии остаются строго локальными на каждой машине.
 
-## Официальные интеграции в один клик (16)
+## Официальные интеграции в один клик (15)
 
 <SettingsSpotlightPreview locale="ru" target="mcp" />
 
-Откройте **Settings → MCP → Add server → Integrations** (или выполните `lody mcp catalog` и `lody mcp add --official <id>`), чтобы добавить любой из 16 отобранных Lody MCP-серверов с предзаполненными эндпоинтами и описаниями:
+Откройте **Settings → MCP → Add server → Integrations** (или выполните `lody mcp catalog` и `lody mcp add --official <id>`), чтобы добавить любой из 15 отобранных Lody MCP-серверов с предзаполненными эндпоинтами и описаниями:
 
 | Интеграция | CLI ID | Категория | Транспорт | Авторизация |
 | --- | --- | --- | --- | --- |
@@ -27,7 +27,6 @@ description: "Подключайте 16 официальных MCP-интегр�
 | **GitHub** | `github` | Разработка | Streamable HTTP | Токен (`GITHUB_PERSONAL_ACCESS_TOKEN`) |
 | **Stripe** | `stripe` | Разработка | Streamable HTTP | Локальный OAuth |
 | **PostHog** | `posthog` | Разработка | Streamable HTTP | Локальный OAuth |
-| **Google Analytics** | `google-analytics` | Разработка | Streamable HTTP | Локальный OAuth |
 | **Playwright** | `playwright` | Браузер | `stdio` (`npx -y @playwright/mcp@latest`) | Нет |
 | **Chrome DevTools** | `chrome-devtools` | Браузер | `stdio` (`npx -y chrome-devtools-mcp@latest`) | Нет |
 | **Figma** | `figma-desktop` | Дизайн | Streamable HTTP (`http://127.0.0.1:3845/mcp`, локальное десктопное приложение) | Нет |

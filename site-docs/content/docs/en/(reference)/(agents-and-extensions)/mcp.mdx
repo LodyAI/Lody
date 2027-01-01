@@ -1,17 +1,17 @@
 ---
 title: MCP Servers
-description: "Connect 16 one-click MCP integrations or custom stdio and Streamable HTTP servers, authorize OAuth locally or remotely, and toggle MCP tools per turn."
+description: "Connect 15 one-click MCP integrations or custom stdio and Streamable HTTP servers, authorize OAuth locally or remotely, and toggle MCP tools per turn."
 ---
 
 # MCP Servers
 
 Manage Model Context Protocol (MCP) servers for your workspace under **Settings → MCP**. Adding a server once makes its definition available across your workspace while keeping authentication tokens and OAuth sessions strictly local to each machine.
 
-## Official One-Click Integrations (16)
+## Official One-Click Integrations (15)
 
 <SettingsSpotlightPreview locale="en" target="mcp" />
 
-Open **Settings → MCP → Add server → Integrations** (or run `lody mcp catalog` and `lody mcp add --official <id>`) to add any of Lody's 16 curated MCP servers with prefilled endpoints and descriptions:
+Open **Settings → MCP → Add server → Integrations** (or run `lody mcp catalog` and `lody mcp add --official <id>`) to add any of Lody's 15 curated MCP servers with prefilled endpoints and descriptions:
 
 | Integration | CLI ID | Category | Transport | Auth |
 | --- | --- | --- | --- | --- |
@@ -27,7 +27,6 @@ Open **Settings → MCP → Add server → Integrations** (or run `lody mcp cata
 | **GitHub** | `github` | Development | Streamable HTTP | Token (`GITHUB_PERSONAL_ACCESS_TOKEN`) |
 | **Stripe** | `stripe` | Development | Streamable HTTP | Local OAuth |
 | **PostHog** | `posthog` | Development | Streamable HTTP | Local OAuth |
-| **Google Analytics** | `google-analytics` | Development | Streamable HTTP | Local OAuth |
 | **Playwright** | `playwright` | Browser | `stdio` (`npx -y @playwright/mcp@latest`) | None |
 | **Chrome DevTools** | `chrome-devtools` | Browser | `stdio` (`npx -y chrome-devtools-mcp@latest`) | None |
 | **Figma** | `figma-desktop` | Design | Streamable HTTP (`http://127.0.0.1:3845/mcp`, local desktop app) | None |

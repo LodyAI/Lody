@@ -1,17 +1,17 @@
 ---
 title: MCP サーバー
-description: 16 種類の公式ワンクリック MCP 連携またはカスタム stdio / Streamable HTTP サーバーを接続し、ローカルまたはリモートで OAuth 認証を行い、ターンごとに MCP ツールを切り替えます。
+description: 15 種類の公式ワンクリック MCP 連携またはカスタム stdio / Streamable HTTP サーバーを接続し、ローカルまたはリモートで OAuth 認証を行い、ターンごとに MCP ツールを切り替えます。
 ---
 
 # MCP サーバー
 
 **Settings → MCP** でワークスペースの Model Context Protocol (MCP) サーバーを管理できます。一度サーバーを追加すれば定義はワークスペース全体で共有され、認証トークンや OAuth セッションは各マシンのローカルに厳密に保持されます。
 
-## 公式ワンクリック連携（16 種類）
+## 公式ワンクリック連携（15 種類）
 
 <SettingsSpotlightPreview locale="ja" target="mcp" />
 
-**Settings → MCP → Add server → Integrations** を開く（または `lody mcp catalog` と `lody mcp add --official <id>` を実行する）と、エンドポイントと説明が事前入力された 16 種類の厳選 MCP サーバーをすぐに追加できます。
+**Settings → MCP → Add server → Integrations** を開く（または `lody mcp catalog` と `lody mcp add --official <id>` を実行する）と、エンドポイントと説明が事前入力された 15 種類の厳選 MCP サーバーをすぐに追加できます。
 
 | 連携先 | CLI ID | カテゴリ | トランスポート | 認証 |
 | --- | --- | --- | --- | --- |
@@ -27,7 +27,6 @@ description: 16 種類の公式ワンクリック MCP 連携またはカスタ�
 | **GitHub** | `github` | Development | Streamable HTTP | トークン（`GITHUB_PERSONAL_ACCESS_TOKEN`） |
 | **Stripe** | `stripe` | Development | Streamable HTTP | ローカル OAuth |
 | **PostHog** | `posthog` | Development | Streamable HTTP | ローカル OAuth |
-| **Google Analytics** | `google-analytics` | Development | Streamable HTTP | ローカル OAuth |
 | **Playwright** | `playwright` | Browser | `stdio`（`npx -y @playwright/mcp@latest`） | なし |
 | **Chrome DevTools** | `chrome-devtools` | Browser | `stdio`（`npx -y chrome-devtools-mcp@latest`） | なし |
 | **Figma** | `figma-desktop` | Design | Streamable HTTP（`http://127.0.0.1:3845/mcp`、ローカルデスクトップアプリ） | なし |

@@ -7,6 +7,8 @@ import {
   createMcpServerFromOfficialTemplate,
   describeMcpServer,
   findOfficialMcpTemplate,
+  getOfficialMcpTemplate,
+  getOfficialMcpTemplates,
 } from '../src/official-mcp-catalog';
 import { assertPublicMcpServer } from '../src/mcp-authentication';
 import {
@@ -282,6 +284,18 @@ describe('official MCP catalog', () => {
       for (const shape of template.logo.shapes)
         expect(shape.fill).toMatch(/^(#[0-9A-Fa-f]{3,8}|currentColor|white)$/);
     }
+  });
+
+  it('hides beta templates by default while still resolving them when enabled or already added', () => {
+    const defaultIds = getOfficialMcpTemplates().map((template) => template.id);
+    const allIds = getOfficialMcpTemplates({ includeBeta: true }).map((template) => template.id);
+    expect(defaultIds).not.toContain('google-analytics');
+    expect(allIds).toContain('google-analytics');
+    expect(allIds).toEqual(OFFICIAL_MCP_TEMPLATES.map((template) => template.id));
+    expect(getOfficialMcpTemplate('google-analytics')?.beta).toBe(true);
+    expect(
+      findOfficialMcpTemplate({ transport: 'http', url: 'https://ga-mcp.lody.ai/mcp' })?.id
+    ).toBe('google-analytics');
   });
 
   it('recognises edited endpoints by host, path and package, not by exact text', () => {

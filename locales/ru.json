@@ -10473,6 +10473,8 @@
   "sessions.messageAuthor.role": "Роль: {{role}}",
   "settings.beta.bot": "Bot",
   "settings.beta.botHelper": "Автономный личный ассистент, память Bot и плавающий центр входящих для всех ваших машин и проектов.",
+  "settings.beta.mcpIntegrations": "Бета-интеграции MCP",
+  "settings.beta.mcpIntegrationsHelper": "Показывать официальные MCP-интеграции в предварительном доступе или на проверке у провайдера.",
   "settings.bot.avatarHelper": "Отображается в круглой рамке в боковой панели, шапке и сообщениях.",
   "settings.bot.avatarLabel": "Аватар",
   "settings.bot.changeAvatar": "Сменить аватар",

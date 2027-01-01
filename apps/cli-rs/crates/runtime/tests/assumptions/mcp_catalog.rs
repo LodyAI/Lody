@@ -943,22 +943,18 @@ fn lody_catalog_agent_configs_roles_mcp_allowlist_selectors_and_pagination() {
     assert!(!mcp_off_str.contains("ga-mcp.lody.ai"));
     assert!(!mcp_off_str.contains("npx"));
     let mcp_off_items = mcp_off["items"].as_array().unwrap();
-    assert_eq!(mcp_off_items.len(), 16);
+    assert_eq!(mcp_off_items.len(), 15);
     let linear_off = mcp_off_items
         .iter()
         .find(|i| i["id"] == "official:linear")
         .unwrap();
     assert_eq!(linear_off["workspaceMcpServerIds"], json!(["mcp-linear-1"]));
-    let ga_off = mcp_off_items
-        .iter()
-        .find(|i| i["id"] == "official:google-analytics")
-        .unwrap();
-    assert_eq!(ga_off["name"], "Google Analytics");
-    assert_eq!(ga_off["publisher"], "Google");
-    assert_eq!(ga_off["category"], "development");
-    assert_eq!(ga_off["transport"], "http");
-    assert_eq!(ga_off["authentication"], "oauth");
-    assert_eq!(ga_off["workspaceMcpServerIds"], json!(["mcp-ga-1"]));
+    assert!(
+        mcp_off_items
+            .iter()
+            .all(|i| i["id"] != "official:google-analytics"),
+        "beta official MCP templates must stay hidden from default discovery"
+    );
 
     // E. Members
     let members = unwrap_json(
