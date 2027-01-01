@@ -8,12 +8,12 @@ use super::{
     DesktopWindow,
     access::{SessionAccess, WorkspaceAccessMode},
 };
-use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
 use crate::rooms::session_doc;
 use crate::rpc::{
     best_effort_feature_rpc,
     guide_steer::send_roost_guide_turn,
-    load_session_meta_fields_cas, now_epoch_ms, now_iso, read_machine_rows, read_session_doc_root,
+    load_meta_docs_cas_with_client, load_session_meta_fields_cas, now_epoch_ms, now_iso,
+    read_machine_rows, read_session_doc_root,
     roost_access::{
         assert_roost_write_allowed, is_roost_session, machine_fields_from_rows,
         read_session_doc_root_strict,
@@ -201,11 +201,11 @@ async fn machine_supports_session_queue_operations(
     let caps = if let Some(caps) = local.as_ref().and_then(|f| f.get("protocolCapabilities")) {
         Some(caps.clone())
     } else {
-        scan_flock_room_all(runtime.repo_client(), ws, RoomKey::meta())
+        let machine_doc_id = format!("machine-{machine_id}");
+        load_meta_docs_cas_with_client(runtime.repo_client(), ws, &[&machine_doc_id])
             .await
             .ok()
-            .and_then(|scan| {
-                let rows = map_to_flock_rows(&scan.rows);
+            .and_then(|(_, rows)| {
                 machine_fields_from_rows(&rows, machine_id)
                     .and_then(|f| f.get("protocolCapabilities").cloned())
             })
@@ -2063,6 +2063,151 @@ mod tests {
                 "/secret/path/sql error",
             )),
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn machine_supports_session_queue_operations_avoids_full_meta_scan_at_2000_sessions() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Instant;
+
+        let ws = WorkspaceId("ws-scan-bench".to_owned());
+        let mut meta_entries: Vec<FlockStateEntry> = Vec::with_capacity(20_010);
+        for i in 0..2_000 {
+            let sid = format!("session-{i:04}");
+            let e_key = crate::rooms::flock_key(&["e", &sid]);
+            meta_entries.push(FlockStateEntry {
+                key: e_key,
+                value: wire_value_from_json(&json!(true)).unwrap(),
+                deleted: false,
+            });
+            for (field, val) in [
+                ("title", json!(format!("Session title {i}"))),
+                ("machineId", json!("m1")),
+                ("userId", json!("user-1")),
+                ("historyBackend", json!("roost")),
+                ("createdAt", json!(1_760_000_000_000u64 + i as u64)),
+                ("updatedAt", json!(1_760_000_000_000u64 + i as u64)),
+                ("lastActivityAt", json!(1_760_000_000_000u64 + i as u64)),
+                ("isArchived", json!(false)),
+                ("isPinned", json!(false)),
+            ] {
+                meta_entries.push(FlockStateEntry {
+                    key: crate::rooms::flock_key(&["m", &sid, field]),
+                    value: wire_value_from_json(&val).unwrap(),
+                    deleted: false,
+                });
+            }
+        }
+        meta_entries.push(FlockStateEntry {
+            key: crate::rooms::flock_key(&["e", "machine-m1"]),
+            value: wire_value_from_json(&json!(true)).unwrap(),
+            deleted: false,
+        });
+        meta_entries.push(FlockStateEntry {
+            key: crate::rooms::flock_key(&["m", "machine-m1", "protocolCapabilities"]),
+            value: wire_value_from_json(&json!({ "sessionQueueOperations": 1 })).unwrap(),
+            deleted: false,
+        });
+        let meta_entries = Arc::new(meta_entries);
+        let full_meta_scans = Arc::new(AtomicUsize::new(0));
+        let prefix_meta_scans = Arc::new(AtomicUsize::new(0));
+        let rows_scanned = Arc::new(AtomicUsize::new(0));
+
+        let entries_srv = Arc::clone(&meta_entries);
+        let full_srv = Arc::clone(&full_meta_scans);
+        let pref_srv = Arc::clone(&prefix_meta_scans);
+        let rows_srv = Arc::clone(&rows_scanned);
+        let duplex = spawn_duplex_repo_server(4 * 1024 * 1024, move |env, out_tx| {
+            let req_id = env.req_id;
+            let reply = match env.request {
+                ClientRequest::FlockScanPage { room, query, .. } if room == RoomKey::meta() => {
+                    let matched: Vec<FlockStateEntry> = if let Some(prefix) = query.prefix.as_ref()
+                    {
+                        pref_srv.fetch_add(1, Ordering::SeqCst);
+                        entries_srv
+                            .iter()
+                            .filter(|e| {
+                                e.key.len() >= prefix.len() && e.key[..prefix.len()] == prefix[..]
+                            })
+                            .cloned()
+                            .collect()
+                    } else {
+                        full_srv.fetch_add(1, Ordering::SeqCst);
+                        entries_srv.iter().cloned().collect()
+                    };
+                    rows_srv.fetch_add(matched.len(), Ordering::SeqCst);
+                    ServerMessage::Ok {
+                        req_id,
+                        data: RpcResult::FlockPage {
+                            tx_id: TxId(10),
+                            room_tx_id: TxId(10),
+                            page: FlockReadPage {
+                                examined_rows: matched.len(),
+                                examined_bytes: 0,
+                                entries: matched,
+                                cursor: None,
+                                eof: true,
+                            },
+                        },
+                    }
+                }
+                ClientRequest::FlockScanPage { .. } => ServerMessage::Ok {
+                    req_id,
+                    data: RpcResult::FlockPage {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(1),
+                        page: FlockReadPage {
+                            examined_rows: 0,
+                            examined_bytes: 0,
+                            entries: Vec::new(),
+                            cursor: None,
+                            eof: true,
+                        },
+                    },
+                },
+                _ => ServerMessage::Ok {
+                    req_id,
+                    data: RpcResult::Ack {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(1),
+                        receiving_held: false,
+                    },
+                },
+            };
+            drop(out_tx.send(reply));
+        });
+
+        let e2ee = Arc::new(PlaintextStubE2eeEngine::new());
+        let profile = test_server_profile("inst-scan-bench", Some("http://127.0.0.1:19999"));
+        let runtime = Arc::new(LodyClientRuntime::new(
+            duplex.repo_client,
+            Arc::new(StubControlBackend::new(profile, "user-1")),
+            Arc::new(CancelTestBridge {
+                rpc: Arc::new(CancelTestRpc {
+                    reply_success: Mutex::new(true),
+                    calls: Mutex::new(Vec::new()),
+                }),
+            }),
+            e2ee,
+            Arc::new(VirtualClock::new(1_760_000_000_000)),
+        ));
+
+        let started = Instant::now();
+        let supports = super::machine_supports_session_queue_operations(&runtime, &ws, "m1").await;
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let full = full_meta_scans.load(Ordering::SeqCst);
+        let pref = prefix_meta_scans.load(Ordering::SeqCst);
+        let rows = rows_scanned.load(Ordering::SeqCst);
+        eprintln!(
+            "[bench:2000-sessions-meta-fallback] supports={supports} full_meta_scans={full} prefix_meta_scans={pref} rows_scanned={rows} elapsed_ms={elapsed_ms:.2}"
+        );
+
+        assert!(supports);
+        assert_eq!(full, 0, "must not fall back to full :meta scan");
+        assert!(
+            rows < 50,
+            "expected O(1) machine doc read, scanned {rows} rows"
         );
     }
 }
