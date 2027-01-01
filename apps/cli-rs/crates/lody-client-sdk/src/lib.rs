@@ -904,6 +904,7 @@ mod tests {
             input_id: InputId("original".into()),
             mode: SendMode::Send {},
             text: "once".into(),
+            prompt: None,
             attachments: alloc::vec![],
             quotes: alloc::vec![],
             run_config: None,

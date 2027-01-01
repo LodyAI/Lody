@@ -533,6 +533,9 @@ export function createCanonicalInputOperations(
         sizeBytes
       }))
     }
+    if (request.prompt !== undefined) {
+      beginParams.prompt = request.prompt
+    }
     if (request.expectedTurnId !== undefined) {
       beginParams.expectedTurnId = request.expectedTurnId
     }

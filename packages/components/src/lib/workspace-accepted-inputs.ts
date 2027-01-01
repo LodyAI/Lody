@@ -313,13 +313,25 @@ function extractTextFromBlocks(blocks: unknown): string {
     .join('\n');
 }
 
-function extractCanonicalText(send: PendingSessionSend): string {
-  const prompt = send.entry.inputConfig?.prompt;
-  if (typeof prompt === 'string' && prompt.length > 0) return prompt;
+function extractCanonicalSubmissionText(send: PendingSessionSend): {
+  text: string;
+  prompt?: string;
+} {
   const fromBlocks = extractTextFromBlocks(send.entry.inputConfig?.inputBlocks);
-  if (fromBlocks.length > 0) return fromBlocks;
   const fromItems = extractTextFromBlocks(send.entry.items);
-  if (fromItems.length > 0) return fromItems;
+  const rawPrompt = send.entry.inputConfig?.prompt;
+  const promptStr = typeof rawPrompt === 'string' && rawPrompt.length > 0 ? rawPrompt : undefined;
+  if (fromBlocks.length > 0) {
+    return promptStr && promptStr !== fromBlocks
+      ? { text: fromBlocks, prompt: promptStr }
+      : { text: fromBlocks };
+  }
+  if (fromItems.length > 0) {
+    return promptStr && promptStr !== fromItems
+      ? { text: fromItems, prompt: promptStr }
+      : { text: fromItems };
+  }
+  if (promptStr) return { text: promptStr };
   if (send.queue) {
     const acpConfig = send.queue.acpSessionConfig;
     if (
@@ -328,13 +340,13 @@ function extractCanonicalText(send: PendingSessionSend): string {
       typeof (acpConfig as { prompt?: unknown }).prompt === 'string'
     ) {
       const queuedPrompt = (acpConfig as { prompt: string }).prompt;
-      if (queuedPrompt.length > 0) return queuedPrompt;
+      if (queuedPrompt.length > 0) return { text: queuedPrompt };
     }
     if (typeof send.queue.task === 'string' && send.queue.task.length > 0) {
-      return send.queue.task;
+      return { text: send.queue.task };
     }
   }
-  return '';
+  return { text: '' };
 }
 
 function mapCanonicalDelivery(delivery: PendingSessionSend['delivery']): {
@@ -579,7 +591,7 @@ export function createWorkspaceAcceptedInputs(args: {
 
     const submitCanonicalSend = async (send: PendingSessionSend, signal: AbortSignal) => {
       const targetMachineId = await validateCanonicalTarget(send);
-      const messageText = extractCanonicalText(send);
+      const { text: messageText, prompt: executionPrompt } = extractCanonicalSubmissionText(send);
       const { mode, expectedTurnId } = mapCanonicalDelivery(send.delivery);
       const extractedRunConfig = extractCanonicalTurnRunConfig(
         send.entry.inputConfig ?? send.queue?.acpSessionConfig
@@ -641,6 +653,7 @@ export function createWorkspaceAcceptedInputs(args: {
               sessionId: send.sessionId,
               inputId: send.id,
               text: messageText,
+              ...(executionPrompt !== undefined ? { prompt: executionPrompt } : {}),
               mode,
               ...(expectedTurnId !== undefined ? { expectedTurnId } : {}),
               ...(runConfig !== undefined ? { runConfig } : {}),
@@ -672,6 +685,7 @@ export function createWorkspaceAcceptedInputs(args: {
             ...(targetMachineId ? { machineId: targetMachineId } : {}),
             inputId: send.id,
             text: messageText,
+            ...(executionPrompt !== undefined ? { prompt: executionPrompt } : {}),
             mode,
             ...(expectedTurnId !== undefined ? { expectedTurnId } : {}),
             ...(descriptors.length > 0 ? { attachments: descriptors } : {}),

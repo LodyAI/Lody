@@ -197,6 +197,7 @@ export type CanonicalSubmitRequest = {
   readonly target: CanonicalTarget
   readonly inputId: string
   readonly text: string
+  readonly prompt?: string
   readonly attachments?: readonly CanonicalAttachment[]
   readonly quotes?: readonly CanonicalQuote[]
   readonly runConfig?: CanonicalTurnRunConfig
@@ -374,6 +375,7 @@ export interface CanonicalStageAttachmentsRequest {
   readonly sessionId: string
   readonly inputId: string
   readonly text: string
+  readonly prompt?: string
   readonly mode: CanonicalWorkspaceSendMode
   readonly expectedTurnId?: string
   readonly quotes?: readonly CanonicalQuote[]
