@@ -115,7 +115,11 @@ import {
   type SidebarPinnedSection,
 } from './sidebar-pinned-sections';
 import { SidebarFilterMenu, type SidebarFilterLabels } from './sidebar-filter-menu';
-import type { ArchiveSettled, MarkSectionRead } from './sidebar-section-menu';
+import type {
+  ArchiveSettled,
+  MarkSectionRead,
+  SettledArchiveTargetItem,
+} from './sidebar-section-menu';
 import { WorkspaceAvatar } from './workspace-avatar';
 import { AuthRecoveryEntrySlot } from './auth-recovery-entry';
 import type { SidebarOrganizeMode } from '@/atoms/sidebar-state';
@@ -845,6 +849,7 @@ export interface LoroSidebarProps {
   onMarkAllRead?: () => void;
   onMarkSectionRead?: MarkSectionRead;
   onArchiveSettled?: ArchiveSettled;
+  getSettledItems?: () => readonly SettledArchiveTargetItem[];
   hasUnreadItems?: boolean;
   onOrganizeModeChange?: (mode: LoroSidebarOrganizeMode) => void;
   onChatScopeChange?: (scope: LoroSidebarChatScope) => void;
@@ -1504,6 +1509,7 @@ export const LoroSidebar = memo(function LoroSidebar({
   onMarkAllRead,
   onMarkSectionRead,
   onArchiveSettled,
+  getSettledItems,
   hasUnreadItems = false,
   onOrganizeModeChange,
   onChatScopeChange,
@@ -2656,6 +2662,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                           onShowLess={onShowLessUpdatedRows}
                           onMarkSectionRead={onMarkSectionRead}
                           onArchiveSettled={onArchiveSettled}
+                          getSettledItems={getSettledItems}
                           onArchiveItem={onArchiveUpdatedItem}
                           onMarkItemUnread={onMarkUpdatedItemUnread}
                           onRenameItem={onRenameUpdatedItem}
@@ -2751,6 +2758,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                                 onShowLess={onShowLessUpdatedRows}
                                 onMarkSectionRead={onMarkSectionRead}
                                 onArchiveSettled={onArchiveSettled}
+                                getSettledItems={getSettledItems}
                                 onArchiveItem={onArchiveUpdatedItem}
                                 onMarkItemUnread={onMarkUpdatedItemUnread}
                                 onRenameItem={onRenameUpdatedItem}

@@ -176,6 +176,7 @@ import {
   SidebarSectionMenu,
   type ArchiveSettled,
   type MarkSectionRead,
+  type SettledArchiveTargetItem,
 } from './sidebar-section-menu';
 
 export type SidebarUpdatedItemKind = SidebarRowKind;
@@ -699,6 +700,7 @@ export type SidebarUpdatedSessionListProps = {
   headerMenuItems?: ReactNode;
   onMarkSectionRead?: MarkSectionRead;
   onArchiveSettled?: ArchiveSettled;
+  getSettledItems?: () => readonly SettledArchiveTargetItem[];
   /**
    * Updated organize mode mixes sessions from every project into one recency
    * list, so top-level rows show a second line: folder / GitHub owner mark +
@@ -815,6 +817,7 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
   headerMenuItems,
   onMarkSectionRead,
   onArchiveSettled,
+  getSettledItems,
   showProjectContext = false,
   grouping = 'recency',
   statusTiers,
@@ -1170,6 +1173,7 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
                               ? withoutPlaceholderRows(bucket.items)
                               : undefined
                           }
+                          getSettledItems={bucket.key === 'settled' ? getSettledItems : undefined}
                           onArchiveSettled={onArchiveSettled}
                         >
                           {extraMenuItems}

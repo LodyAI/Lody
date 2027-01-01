@@ -8,7 +8,7 @@ import {
   type SessionId,
   type StatusViewLayoutInput,
 } from '@lody/shared';
-import { sessionMetaCacheAtom } from '@/atoms/doc-meta';
+import { docMetaCacheReadyAtom, sessionMetaCacheAtom } from '@/atoms/doc-meta';
 import { activeWorkspaceRuntimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
 import { pinSectionsHiddenAtom } from '@/atoms/sidebar-state';
 import { pinSectionKey } from '@/components/pinned-rows-dnd';
@@ -18,6 +18,7 @@ import { useStatusViewWritable } from '@/hooks/use-status-view-writable';
 import { pinnedDropBeforeId, statusViewSessionsFromMetas } from '@/lib/status-view-state';
 import { acquireWorkspaceCatalog, peekWorkspaceCatalog } from '@/lib/workspace-catalog-room';
 import { getCanonicalWorkspaceDataTransport } from '../providers/canonical-app-server-registry';
+import { isLoroRepoDocDeleted, type SessionMeta } from '@lody/shared';
 
 const EMPTY_PIN_SECTIONS: readonly PinSection[] = Object.freeze([]);
 
@@ -86,9 +87,30 @@ export function useWorkspacePinSectionActions(options?: {
   const statusViewWritable = useStatusViewWritable(options?.workspaceRole);
   const { runStatusViewCommand } = useSessionActions();
 
-  const buildState = useCallback((): StatusViewLayoutInput => {
+  const buildState = useCallback(async (): Promise<StatusViewLayoutInput> => {
     const nowMs = getServerNow();
-    const metas = Object.values(store.get(sessionMetaCacheAtom)).filter(
+    const cachedByRoom = store.get(sessionMetaCacheAtom);
+    const mergedById = new Map<string, SessionMeta>();
+    for (const meta of Object.values(cachedByRoom)) {
+      if (meta?.id) mergedById.set(meta.id, meta);
+    }
+    const runtime = store.get(activeWorkspaceRuntimeAtom);
+    if (
+      !store.get(docMetaCacheReadyAtom) &&
+      runtime?.repo &&
+      typeof runtime.repo.listDoc === 'function'
+    ) {
+      const docs = await runtime.repo.listDoc();
+      for (const entry of docs) {
+        if (isLoroRepoDocDeleted(entry) || !entry.docId.startsWith('session-')) continue;
+        const meta = entry.meta as SessionMeta | undefined;
+        const id = meta?.id ?? entry.docId.slice('session-'.length);
+        if (id && meta && !mergedById.has(id)) {
+          mergedById.set(id, { ...meta, id: id as SessionId });
+        }
+      }
+    }
+    const metas = [...mergedById.values()].filter(
       (meta) => meta.isArchived !== true && !meta.parentSessionId
     );
     return {
@@ -114,7 +136,7 @@ export function useWorkspacePinSectionActions(options?: {
   const moveToSection = useCallback(
     async (sessionId: SessionId, sectionId: string | null) => {
       unhideSection(sectionId);
-      const state = buildState();
+      const state = await buildState();
       const layout = buildStatusViewLayout(state);
       const beforeId = pinnedDropBeforeId(layout, sectionId, sessionId, 0);
       const writes = await runStatusViewCommand(
@@ -130,7 +152,7 @@ export function useWorkspacePinSectionActions(options?: {
 
   const createSectionAndMove = useCallback(
     async (sessionId: SessionId, name: string) => {
-      const state = buildState();
+      const state = await buildState();
       const writes = await runStatusViewCommand(
         { type: 'createSection', sectionId: crypto.randomUUID(), name },
         state
