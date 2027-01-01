@@ -695,6 +695,52 @@ test('plain-cloud desktop schedules and scheduled messages (roost & loro): once 
     const loroSid = await createSessionOfFormat(d, ctx, 'loro', projectName)
 
     const id = randomUUID().slice(0, 6)
+    // Reload directly onto /schedules with an empty renderer cache and verify the
+    // Machine picker loads agent configs, enables, and allows creating a schedule.
+    await d.bridge('navigate', `/${ctx.workspaceSlug}/schedules`)
+    await d.page!.waitForURL((u) => u.href.includes(`/${ctx.workspaceSlug}/schedules`), {
+      timeout: 15_000
+    })
+    await d.page!.reload()
+    await d.page!.waitForFunction(() => !!Reflect.get(window, 'ipc'), undefined, {
+      timeout: 30_000
+    })
+    await waitForRuntimeReady(d.page!)
+    const reloadNewBtn = d
+      .page!.getByRole('button', { name: /new schedule|create schedule/i })
+      .first()
+    await expect(reloadNewBtn).toBeVisible({ timeout: 20_000 })
+    await reloadNewBtn.click()
+    const reloadDialog = d.page!.getByRole('dialog').last()
+    await expect(reloadDialog).toBeVisible({ timeout: 10_000 })
+    const reloadMachineTrigger = reloadDialog.getByTestId('chat-machine-trigger').first()
+    await expect(reloadMachineTrigger).toBeEnabled({ timeout: 20_000 })
+    const reloadTitle = `ReloadSched-${id}`
+    await reloadDialog.getByLabel('Name').first().fill(reloadTitle)
+    await reloadDialog.getByLabel('What should the Agent do?').first().fill(`Reload check ${id}`)
+    await reloadDialog
+      .getByRole('combobox', { name: 'Repeat' })
+      .or(reloadDialog.getByLabel('Repeat'))
+      .first()
+      .click()
+    await d
+      .page!.getByRole('option', { name: /^Once$/i })
+      .first()
+      .click()
+    const farFutureMs = nextWholeMinute(60 * 60_000)
+    const reloadRunAt = reloadDialog
+      .locator('input[type="datetime-local"][aria-label="Run at"]')
+      .first()
+    await reloadRunAt.fill(await formatLocalDatetimeInput(d.page!, farFutureMs))
+    await reloadDialog
+      .getByRole('button', { name: /^Save schedule$/i })
+      .last()
+      .click()
+    await expect(reloadDialog).toBeHidden({ timeout: 15_000 })
+    await expect(
+      d.page!.locator('[data-schedule-row]').filter({ hasText: reloadTitle }).first()
+    ).toBeVisible({ timeout: 15_000 })
+
     const roostSessionTitle = `RoostSched-${id}`
     const loroSessionTitle = `LoroSched-${id}`
     await renameSession(d, roostSid, roostSessionTitle)
