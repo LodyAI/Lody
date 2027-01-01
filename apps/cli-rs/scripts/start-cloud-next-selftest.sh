@@ -116,6 +116,14 @@ fi
 # Never allow loopback selfhost overrides to shadow real cloud endpoints.
 unset LODY_E2E_SELFHOST_URL LODY_E2E_SELFHOST_SITE_URL LODY_E2E_SELFHOST_WORKER_URL LODY_E2E_SELFHOST_STREAMS_URL LODY_E2EE_DEV_CUSTODY LODY_NEXT
 
+required_bindgen="$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/"/, "", $3); print $3; exit }' "$cli_rs_dir/Cargo.lock")"
+installed_bindgen="$(wasm-bindgen --version 2>/dev/null | awk '{ print $2 }' || true)"
+if [[ "${LODY_SKIP_BUILD:-0}" != "1" && "$installed_bindgen" != "$required_bindgen" ]]; then
+  echo "ERROR: wasm-bindgen $required_bindgen is required (found: ${installed_bindgen:-none})." >&2
+  echo "  cargo install wasm-bindgen-cli --version $required_bindgen --locked" >&2
+  exit 1
+fi
+
 # 2. Pick strictly isolated data / profile / state directories outside ~/.lody*.
 if [[ -n "${LODY_SELFTEST_ROOT:-}" ]]; then
   selftest_root="$LODY_SELFTEST_ROOT"
@@ -147,8 +155,8 @@ for forbidden in \
 done
 
 if [[ "${LODY_RESET_SELFTEST_STATE:-0}" == "1" ]]; then
-  echo "[selftest] Resetting isolated state: $selftest_root"
-  rm -rf "$selftest_root"
+  echo "[selftest] Resetting isolated state: $data_dir, $profile_dir, $xdg_state_dir"
+  rm -rf "$data_dir" "$profile_dir" "$xdg_state_dir"
 fi
 
 mkdir -p "$data_dir" "$profile_dir" "$xdg_state_dir"
@@ -214,7 +222,7 @@ fi
 
 for bin in "$target/debug/lody-app-server" "$target/debug/lody"; do
   if [[ ! -x "$bin" ]]; then
-    echo "ERROR: Expected built executable not found: $bin (unset LODY_SKIP_BUILD=1 to build)" >&2
+    echo "ERROR: Expected built executable not found: $bin (unset LODY_SKIP_BUILD to build)" >&2
     exit 1
   fi
 done

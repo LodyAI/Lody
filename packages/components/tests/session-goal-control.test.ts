@@ -142,6 +142,20 @@ describe('session-context-compaction', () => {
       })
     ).toEqual({ kind: 'cancel', cancelTurnId: 'session-1', pauseGoal: null });
 
+    // A just-sent turn has no assistant entry yet: target it, not the finished reply before it.
+    expect(
+      resolveSessionStopAction({
+        activeAssistantTurnId: null,
+        isSessionActive: true,
+        history: [
+          ...history,
+          { id: 'turn-3', role: 'user' as const },
+          { id: 'system-notice-2', role: 'system' as const },
+        ],
+        fallbackSessionId: 'session-1',
+      })
+    ).toEqual({ kind: 'cancel', cancelTurnId: 'assistant:turn-3', pauseGoal: null });
+
     // Quiescent turnless goal pauses directly without cancel RPC.
     expect(
       resolveSessionStopAction({

@@ -23,7 +23,7 @@ export type SessionStopAction<
 /**
  * Single source of truth for Stop availability (`action !== null`) and target turnId.
  * Keeps dead unfinished turns stoppable without presence, and targets the latest
- * finalized assistant turn first while live presence reports out-of-turn activity.
+ * turn first while live presence reports activity without an unfinished assistant entry.
  */
 export const resolveSessionStopAction = <TGoal extends { turnId?: string | null }>({
   activeAssistantTurnId,
@@ -43,14 +43,16 @@ export const resolveSessionStopAction = <TGoal extends { turnId?: string | null 
 
   const goalTurnId = pausableGoal?.turnId?.trim() || null;
   if (isSessionActive) {
-    let latestAssistantId: string | null = null;
-    for (let i = history.length - 1; i >= 0; i -= 1) {
-      if (history[i]?.role === 'assistant') {
-        latestAssistantId = history[i]?.id?.trim() || null;
-        if (latestAssistantId) break;
-      }
+    let latestTurnId: string | null = null;
+    for (let i = history.length - 1; i >= 0 && !latestTurnId; i -= 1) {
+      const entry = history[i];
+      const id = entry?.id?.trim();
+      if (!id) continue;
+      if (entry?.role === 'assistant') latestTurnId = id;
+      // A just-sent turn has no assistant entry until its first chunk arrives.
+      else if (entry?.role === 'user') latestTurnId = `assistant:${id}`;
     }
-    const cancelTurnId = latestAssistantId ?? goalTurnId ?? (fallbackSessionId.trim() || null);
+    const cancelTurnId = latestTurnId ?? goalTurnId ?? (fallbackSessionId.trim() || null);
     if (cancelTurnId) return { kind: 'cancel', cancelTurnId, pauseGoal: pausableGoal };
   }
 
