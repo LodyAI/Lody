@@ -18,6 +18,11 @@ import {
   drainLegacySessionInputs,
 } from './app-server-input-owner';
 import { createAcceptedSessionInputs, SessionInputNotSentError } from './session-accepted-inputs';
+import {
+  createCloudCanonicalInputStorage,
+  isExplicitCanonicalRefusal,
+  isTransientCanonicalSendError,
+} from './cloud-canonical-input-storage';
 import { createSessionInputStorage } from './session-input-storage';
 import { assertProtectedAttachmentReferences } from './encrypted-session-attachment';
 import { requireEncryptedRoostStreamsOwner } from './encrypted-roost-streams';
@@ -240,6 +245,8 @@ function sanitizeAttachmentFileName(raw: string): string {
   return base.length > 0 ? base : 'attachment';
 }
 
+const CLOUD_RETRY_BACKOFF_MS = [1_000, 2_000, 4_000, 8_000, 15_000] as const;
+
 /** Own ready Roost input for one workspace. The host supplies its existing document and RPC ports. */
 export function createWorkspaceAcceptedInputs(args: {
   runtime: SessionSendRuntime;
@@ -249,6 +256,16 @@ export function createWorkspaceAcceptedInputs(args: {
   localIdentity?: E2eeLocalDataIdentity;
   /** Optional injected IndexedDB factory (defaults to global `indexedDB`). */
   idbFactory?: IDBFactory;
+  /** Optional cross-window lock override (defaults to `navigator.locks`). */
+  lockOverride?: <T>(
+    sessionId: SessionId,
+    signal: AbortSignal,
+    work: () => Promise<T>
+  ) => Promise<T>;
+  /** Optional BroadcastChannel factory override for deterministic multi-window tests. */
+  broadcastChannelFactory?: (
+    name: string
+  ) => Pick<BroadcastChannel, 'postMessage' | 'addEventListener' | 'close'>;
   paused?: boolean;
   /** Additional host admission for device-local references, beyond shared preparation. */
   validateLocalAttachments?(send: PendingSessionSend): Promise<void>;
@@ -269,8 +286,93 @@ export function createWorkspaceAcceptedInputs(args: {
 
   const buildCanonicalOwner = (
     transport: CanonicalWorkspaceInputTransport,
-    options: { readonly drainLegacyIdb: boolean }
+    options: { readonly drainLegacyIdb: boolean; readonly durableCloud?: boolean }
   ) => {
+    const durableCloud = options.durableCloud === true;
+    const cloudScope = args.localIdentity
+      ? encryptedLocalInstance(args.localIdentity)
+      : JSON.stringify([args.accountId, args.workspaceId]);
+    const cloudChannel = durableCloud
+      ? args.broadcastChannelFactory
+        ? args.broadcastChannelFactory(`lody-cloud-inputs:${cloudScope}`)
+        : typeof BroadcastChannel === 'undefined'
+          ? null
+          : new BroadcastChannel(`lody-cloud-inputs:${cloudScope}`)
+      : null;
+    const inProcessMutexes = new Map<SessionId, Promise<void>>();
+    const cloudLock = async <T>(
+      sessionId: SessionId,
+      signal: AbortSignal,
+      work: () => Promise<T>
+    ): Promise<T> => {
+      if (args.lockOverride) return args.lockOverride(sessionId, signal, work);
+      if (typeof navigator !== 'undefined' && navigator.locks) {
+        return navigator.locks.request(
+          `lody-cloud-input:${cloudScope}:${sessionId}`,
+          { signal },
+          work
+        );
+      }
+      const prev = inProcessMutexes.get(sessionId) ?? Promise.resolve();
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const tail = prev.then(() => gate);
+      inProcessMutexes.set(sessionId, tail);
+      await prev;
+      try {
+        if (signal.aborted) throw new DOMException('Input wait canceled', 'AbortError');
+        return await work();
+      } finally {
+        release();
+        if (inProcessMutexes.get(sessionId) === tail) inProcessMutexes.delete(sessionId);
+      }
+    };
+
+    const retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+    const retryAttempts = new Map<string, number>();
+    const clearRetryTimer = (id: string) => {
+      const timer = retryTimers.get(id);
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        retryTimers.delete(id);
+      }
+    };
+    const clearAllRetryTimers = () => {
+      for (const timer of retryTimers.values()) clearTimeout(timer);
+      retryTimers.clear();
+      retryAttempts.clear();
+    };
+    const scheduleTransientRetry = (id: string) => {
+      if (!durableCloud || legacyDrainController.signal.aborted || retryTimers.has(id)) return;
+      const attempt = retryAttempts.get(id) ?? 0;
+      const delayMs = CLOUD_RETRY_BACKOFF_MS[Math.min(attempt, CLOUD_RETRY_BACKOFF_MS.length - 1)]!;
+      retryAttempts.set(id, attempt + 1);
+      const timer = setTimeout(() => {
+        retryTimers.delete(id);
+        if (legacyDrainController.signal.aborted) return;
+        inputOwnerRef?.retry(id);
+      }, delayMs);
+      retryTimers.set(id, timer);
+    };
+    const wakeTransientRetries = () => {
+      if (!durableCloud || legacyDrainController.signal.aborted) return;
+      const due = [...retryTimers.keys()];
+      for (const id of due) {
+        clearRetryTimer(id);
+        retryAttempts.set(id, 0);
+        inputOwnerRef?.retry(id);
+      }
+    };
+    if (
+      durableCloud &&
+      typeof window !== 'undefined' &&
+      typeof window.addEventListener === 'function'
+    ) {
+      window.addEventListener('online', wakeTransientRetries);
+    }
+
     // `createMemoryInputEchoStore` intentionally strips `attachment.source` from
     // echo rows; retain live Blob handles here only until submit/cancel settles
     // so retries after a staging failure can still upload the original bytes.
@@ -358,85 +460,131 @@ export function createWorkspaceAcceptedInputs(args: {
     let legacyDrainDone: Promise<void> | undefined;
     let inputOwnerRef: ReturnType<typeof createAcceptedSessionInputs> | undefined;
 
-    const ports = createAppServerInputPorts({
+    const submitCanonicalSend = async (send: PendingSessionSend, signal: AbortSignal) => {
+      const targetMachineId = await validateCanonicalTarget(send);
+      const messageText = extractCanonicalText(send);
+      const { mode, expectedTurnId } = mapCanonicalDelivery(send.delivery);
+      const runConfig = extractCanonicalTurnRunConfig(
+        send.entry.inputConfig ?? send.queue?.acpSessionConfig
+      );
+      if (send.creation) {
+        await prepareUserTurnWrite(runtime, send, signal);
+      }
+      throwIfSendAborted(signal);
+      const descriptors: CanonicalWorkspaceAttachmentDescriptor[] = [];
+      if (send.attachments.length > 0) {
+        const stashed = pendingAttachmentSources.get(send.id);
+        const uploads: CanonicalWorkspaceAttachmentUpload[] = [];
+        for (const attachment of send.attachments) {
+          const source = attachment.source ?? stashed?.get(attachment.id);
+          if (!source) {
+            throw new SessionInputNotSentError(text('sessions.sendError'));
+          }
+          const bytes = new Uint8Array(await source.arrayBuffer());
+          const descriptor: CanonicalWorkspaceAttachmentDescriptor = {
+            kind: attachment.kind,
+            fileName: sanitizeAttachmentFileName(attachment.name),
+            mimeType: attachment.mimeType?.trim() || 'application/octet-stream',
+            sizeBytes: bytes.byteLength,
+          };
+          descriptors.push(descriptor);
+          uploads.push({ ...descriptor, bytes });
+        }
+        throwIfSendAborted(signal);
+        try {
+          await transport.stageAttachments(
+            {
+              sessionId: send.sessionId,
+              inputId: send.id,
+              text: messageText,
+              mode,
+              ...(expectedTurnId !== undefined ? { expectedTurnId } : {}),
+              ...(runConfig !== undefined ? { runConfig } : {}),
+              attachments: uploads,
+            },
+            signal
+          );
+        } catch (error) {
+          if (error instanceof SessionInputNotSentError) throw error;
+          if (durableCloud && isTransientCanonicalSendError(error)) {
+            scheduleTransientRetry(send.id);
+            throw error;
+          }
+          if (durableCloud && isExplicitCanonicalRefusal(error)) {
+            clearRetryTimer(send.id);
+            retryAttempts.delete(send.id);
+            throw error;
+          }
+          throw new SessionInputNotSentError(
+            error instanceof Error ? error.message : text('sessions.sendError')
+          );
+        }
+      }
+      throwIfSendAborted(signal);
+      try {
+        const receipt = await transport.submit(
+          {
+            sessionId: send.sessionId,
+            ...(targetMachineId ? { machineId: targetMachineId } : {}),
+            inputId: send.id,
+            text: messageText,
+            mode,
+            ...(expectedTurnId !== undefined ? { expectedTurnId } : {}),
+            ...(descriptors.length > 0 ? { attachments: descriptors } : {}),
+            ...(runConfig !== undefined ? { runConfig } : {}),
+          },
+          signal
+        );
+        if (durableCloud && receipt === 'unknown') {
+          scheduleTransientRetry(send.id);
+        } else {
+          clearRetryTimer(send.id);
+          retryAttempts.delete(send.id);
+          pendingAttachmentSources.delete(send.id);
+        }
+        return receipt;
+      } catch (error) {
+        if (durableCloud && isTransientCanonicalSendError(error)) {
+          scheduleTransientRetry(send.id);
+        } else {
+          clearRetryTimer(send.id);
+          retryAttempts.delete(send.id);
+          pendingAttachmentSources.delete(send.id);
+        }
+        throw error;
+      } finally {
+        if (!durableCloud) {
+          pendingAttachmentSources.delete(send.id);
+        }
+      }
+    };
+
+    const basePorts = createAppServerInputPorts({
       resources: runtime.sendResources,
       accountId: args.accountId,
       workspaceId: args.workspaceId,
       paused: args.paused,
       listPending: async () => [],
-      submit: async (send, signal) => {
-        const targetMachineId = await validateCanonicalTarget(send);
-        const messageText = extractCanonicalText(send);
-        const { mode, expectedTurnId } = mapCanonicalDelivery(send.delivery);
-        const runConfig = extractCanonicalTurnRunConfig(
-          send.entry.inputConfig ?? send.queue?.acpSessionConfig
-        );
-        if (send.creation) {
-          await prepareUserTurnWrite(runtime, send, signal);
-        }
-        throwIfSendAborted(signal);
-        let descriptors: CanonicalWorkspaceAttachmentDescriptor[] = [];
-        if (send.attachments.length > 0) {
-          const stashed = pendingAttachmentSources.get(send.id);
-          const uploads: CanonicalWorkspaceAttachmentUpload[] = [];
-          for (const attachment of send.attachments) {
-            const source = attachment.source ?? stashed?.get(attachment.id);
-            if (!source) {
-              throw new SessionInputNotSentError(text('sessions.sendError'));
-            }
-            const bytes = new Uint8Array(await source.arrayBuffer());
-            const descriptor: CanonicalWorkspaceAttachmentDescriptor = {
-              kind: attachment.kind,
-              fileName: sanitizeAttachmentFileName(attachment.name),
-              mimeType: attachment.mimeType?.trim() || 'application/octet-stream',
-              sizeBytes: bytes.byteLength,
-            };
-            descriptors.push(descriptor);
-            uploads.push({ ...descriptor, bytes });
-          }
-          throwIfSendAborted(signal);
-          try {
-            await transport.stageAttachments(
-              {
-                sessionId: send.sessionId,
-                inputId: send.id,
-                text: messageText,
-                mode,
-                ...(expectedTurnId !== undefined ? { expectedTurnId } : {}),
-                ...(runConfig !== undefined ? { runConfig } : {}),
-                attachments: uploads,
-              },
-              signal
-            );
-          } catch (error) {
-            if (error instanceof SessionInputNotSentError) throw error;
-            throw new SessionInputNotSentError(
-              error instanceof Error ? error.message : text('sessions.sendError')
-            );
-          }
-        }
-        throwIfSendAborted(signal);
+      submit: submitCanonicalSend,
+      lookupReceipt: async (sessionId, inputId, signal) => {
         try {
-          return await transport.submit(
-            {
-              sessionId: send.sessionId,
-              ...(targetMachineId ? { machineId: targetMachineId } : {}),
-              inputId: send.id,
-              text: messageText,
-              mode,
-              ...(expectedTurnId !== undefined ? { expectedTurnId } : {}),
-              ...(descriptors.length > 0 ? { attachments: descriptors } : {}),
-              ...(runConfig !== undefined ? { runConfig } : {}),
-            },
-            signal
-          );
-        } finally {
-          pendingAttachmentSources.delete(send.id);
+          const receipt = await transport.lookupReceipt(sessionId, inputId, signal);
+          if (durableCloud && receipt !== 'unknown') {
+            clearRetryTimer(inputId);
+            retryAttempts.delete(inputId);
+            pendingAttachmentSources.delete(inputId);
+          }
+          return receipt;
+        } catch (error) {
+          if (durableCloud && isTransientCanonicalSendError(error)) {
+            scheduleTransientRetry(inputId);
+          }
+          throw error;
         }
       },
-      lookupReceipt: (sessionId, inputId, signal) =>
-        transport.lookupReceipt(sessionId, inputId, signal),
       abandonInput: async (sessionId, inputId) => {
+        clearRetryTimer(inputId);
+        retryAttempts.delete(inputId);
         pendingAttachmentSources.delete(inputId);
         if (transport.abandonInput) {
           await transport.abandonInput({
@@ -457,6 +605,9 @@ export function createWorkspaceAcceptedInputs(args: {
         : {}),
       isVisible: isCanonicalVisible,
       confirmed: (send) => {
+        clearRetryTimer(send.id);
+        retryAttempts.delete(send.id);
+        pendingAttachmentSources.delete(send.id);
         if (send.delivery.kind !== 'guide') args.onDelivered?.(send.sessionId, send.id);
       },
       unknownMessage: () => text('sessions.inputOutcomeUnknown'),
@@ -505,8 +656,75 @@ export function createWorkspaceAcceptedInputs(args: {
           }
         : {}),
     });
+    const mapCloudReceipt = (
+      inputId: string,
+      receipt: Awaited<ReturnType<typeof transport.submit>>
+    ) => {
+      switch (receipt) {
+        case 'unknown':
+          return { status: 'unobserved' as const };
+        case 'accepted':
+        case 'savedInOrder':
+        case 'taken':
+          return { status: 'accepted' as const, turnId: inputId, active: true };
+        case 'rejected':
+        case 'abandoned':
+          return { status: 'accepted' as const, turnId: inputId, active: false };
+      }
+    };
+    const durableStorage = durableCloud
+      ? createCloudCanonicalInputStorage(
+          args.accountId,
+          args.workspaceId,
+          args.idbFactory,
+          args.localIdentity
+        )
+      : null;
+    const ports: InputPorts = durableStorage
+      ? {
+          ...basePorts,
+          storage: {
+            ...durableStorage,
+            patch: async (id, patch) => {
+              if (patch.canceled) {
+                const current = await durableStorage.get(id);
+                if (current && !current.canceled) {
+                  clearRetryTimer(id);
+                  retryAttempts.delete(id);
+                  if (transport.abandonInput) {
+                    await transport.abandonInput({
+                      sessionId: current.send.sessionId,
+                      inputId: id,
+                      acknowledgeRemoteMayRun: true,
+                    });
+                  }
+                  pendingAttachmentSources.delete(id);
+                  await transport
+                    .cancelAttachmentStaging(current.send.sessionId, id)
+                    .catch(() => false);
+                }
+              }
+              return durableStorage.patch(id, patch);
+            },
+          },
+          lock: cloudLock,
+          write: async (send, signal) => {
+            const receipt = await basePorts.resources.run(() => submitCanonicalSend(send, signal));
+            return {
+              ...mapCloudReceipt(send.id, receipt),
+              dispatchHandled: true,
+            };
+          },
+          isExplicitRefusal: isExplicitCanonicalRefusal,
+          rollbackCancelOnError: true,
+          changed: () => cloudChannel?.postMessage('changed'),
+        }
+      : basePorts;
     const inputOwner = createAcceptedSessionInputs(ports);
     inputOwnerRef = inputOwner;
+    cloudChannel?.addEventListener('message', () => {
+      void inputOwner.refresh().catch(() => {});
+    });
     return {
       ...inputOwner,
       enqueue(send: Omit<PendingSessionSend, 'sequence' | 'error'>) {
@@ -519,6 +737,14 @@ export function createWorkspaceAcceptedInputs(args: {
         }
       },
       retry(id: string) {
+        clearRetryTimer(id);
+        retryAttempts.delete(id);
+        if (durableCloud) {
+          // Receipt-first recovery: `inputOwner.retry` runs `lookupReceipt` before resubmitting
+          // with the exact same `inputId`. Never swallow errors silently.
+          inputOwner.retry(id);
+          return;
+        }
         const snapshot = inputOwner.getSnapshot().find((item) => item.id === id);
         if (snapshot?.inputState === 'unknown' && transport.retryInput) {
           void transport
@@ -534,11 +760,26 @@ export function createWorkspaceAcceptedInputs(args: {
         inputOwner.retry(id);
       },
       cancel: async (id: string) => {
-        pendingAttachmentSources.delete(id);
-        await inputOwner.cancel(id);
+        clearRetryTimer(id);
+        retryAttempts.delete(id);
+        try {
+          await inputOwner.cancel(id);
+          pendingAttachmentSources.delete(id);
+        } catch (error) {
+          throw error;
+        }
       },
       async dispose() {
         legacyDrainController.abort();
+        clearAllRetryTimers();
+        if (
+          durableCloud &&
+          typeof window !== 'undefined' &&
+          typeof window.removeEventListener === 'function'
+        ) {
+          window.removeEventListener('online', wakeTransientRetries);
+        }
+        cloudChannel?.close();
         pendingAttachmentSources.clear();
         await inputOwner.dispose();
       },
@@ -774,7 +1015,10 @@ export function createWorkspaceAcceptedInputs(args: {
   // Plaintext cloud hybrid: Send/Steer/Queue/InterruptAndSend (including raw-source
   // attachments) on existing Roost sessions go through canonical `input/submit`, while
   // creation, ready-only attachments, and legacy/e2ee sessions stay on `legacyOwner`.
-  const canonicalOwner = buildCanonicalOwner(canonicalInput, { drainLegacyIdb: false });
+  const canonicalOwner = buildCanonicalOwner(canonicalInput, {
+    drainLegacyIdb: false,
+    durableCloud: true,
+  });
   const listeners = new Set<() => void>();
   let mergedSnapshot: readonly PendingSessionSend[] = [];
   const recompute = () => {

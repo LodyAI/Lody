@@ -38,6 +38,11 @@ import {
   type SessionInputDiagnostic,
 } from '../src/lib/session-accepted-inputs';
 import {
+  createCloudCanonicalInputStorage,
+  isExplicitCanonicalRefusal,
+  isTransientCanonicalSendError,
+} from '../src/lib/cloud-canonical-input-storage';
+import {
   createAppServerInputPorts,
   createMemoryInputEchoStore,
   deleteLegacySessionInputRow,
@@ -3550,5 +3555,302 @@ describe('Phase 3C legacy IndexedDB outbox drain & reconciliation', () => {
       },
       { inputId: 'cloud-raw-att-queue', mode: 'queue', attachmentCount: 1 },
     ]);
+  });
+
+  it('persists cloud canonical inputs and raw attachment bytes across reopen and drops blobs on confirm/cancel', async () => {
+    const factory = new IDBFactory();
+    const first = createCloudCanonicalInputStorage('acct-cloud', 'ws-cloud', factory);
+    const bytes = new Uint8Array([1, 2, 3, 4, 5]);
+    const input = send('cloud-durable-att', {
+      workspaceId: 'ws-cloud',
+      attachments: [
+        {
+          id: 'att-1',
+          kind: 'file',
+          name: 'report.bin',
+          mimeType: 'application/octet-stream',
+          lastModified: 1234,
+          source: new Blob([bytes], { type: 'application/octet-stream' }),
+        },
+      ] as never,
+    });
+    await first.save(input);
+    await first.close();
+
+    const reopened = createCloudCanonicalInputStorage('acct-cloud', 'ws-cloud', factory);
+    const loaded = await reopened.get('cloud-durable-att');
+    expect(loaded).toBeDefined();
+    expect(loaded!.send.attachments[0]?.name).toBe('report.bin');
+    const restoredBytes = new Uint8Array(await loaded!.send.attachments[0]!.source!.arrayBuffer());
+    expect([...restoredBytes]).toEqual([1, 2, 3, 4, 5]);
+
+    await expect(
+      reopened.save({
+        ...input,
+        entry: { ...input.entry, items: [{ type: 'text', text: 'changed' }] },
+      })
+    ).rejects.toThrow('different content');
+
+    await reopened.patch('cloud-durable-att', { state: 'confirmed' });
+    const confirmed = await reopened.get('cloud-durable-att');
+    expect(confirmed?.state).toBe('confirmed');
+    expect(confirmed?.send.attachments[0]?.source).toBeUndefined();
+    await reopened.close();
+  });
+
+  it('classifies transient canonical errors separately from explicit refusals', () => {
+    expect(isTransientCanonicalSendError(Object.assign(new Error('busy'), { code: 'busy' }))).toBe(
+      true
+    );
+    expect(
+      isTransientCanonicalSendError(Object.assign(new Error('closed'), { code: 'closed' }))
+    ).toBe(true);
+    expect(isTransientCanonicalSendError(new TypeError('Failed to fetch'))).toBe(true);
+    expect(isExplicitCanonicalRefusal(Object.assign(new Error('busy'), { code: 'busy' }))).toBe(
+      false
+    );
+
+    const denied = Object.assign(new Error('workspace entitlement does not allow send'), {
+      code: 'unauthorized',
+    });
+    expect(isExplicitCanonicalRefusal(denied)).toBe(true);
+    expect(isTransientCanonicalSendError(denied)).toBe(false);
+    expect(
+      isExplicitCanonicalRefusal(Object.assign(new Error('bad'), { code: 'invalidRequest' }))
+    ).toBe(true);
+    // Numeric JSON-RPC codes (e.g. raw BridgeRpcClientError) must classify identically.
+    expect(isTransientCanonicalSendError(Object.assign(new Error('busy'), { code: -32001 }))).toBe(
+      true
+    );
+    expect(
+      isTransientCanonicalSendError(Object.assign(new Error('timeout'), { code: -32003 }))
+    ).toBe(true);
+    expect(
+      isTransientCanonicalSendError(Object.assign(new Error('unavailable'), { code: -32005 }))
+    ).toBe(true);
+    expect(
+      isTransientCanonicalSendError(
+        Object.assign(new Error('unsupported'), { code: -32005, data: { code: 'unsupported' } })
+      )
+    ).toBe(false);
+    expect(
+      isExplicitCanonicalRefusal(
+        Object.assign(new Error('unsupported'), { code: -32005, data: { code: 'unsupported' } })
+      )
+    ).toBe(true);
+    expect(
+      isExplicitCanonicalRefusal(Object.assign(new Error('forbidden'), { code: -32002 }))
+    ).toBe(true);
+    expect(
+      isExplicitCanonicalRefusal(Object.assign(new Error('unauthorized'), { code: -32006 }))
+    ).toBe(true);
+  });
+
+  it('auto-retries transient -32001 cloud sends receipt-first with the same inputId and stops on explicit refusal', async () => {
+    const factory = new IDBFactory();
+    const resources = createSessionSendResources({
+      acquire: async () =>
+        ({
+          getState: () => ({ mq: [] }),
+          history: { indexOf: () => -1, turn: () => undefined },
+          dispose: () => {},
+        }) as never,
+      releaseRef: () => {},
+    });
+    const runtime = {
+      contentMode: 'plaintext' as const,
+      sendResources: resources,
+      repo: {
+        getDocMeta: async () => ({
+          meta: { historyBackend: 'roost', machineId: 'target-machine', isArchived: false },
+        }),
+      },
+    } as never;
+    const calls: string[] = [];
+    let failFirst = true;
+    const transport: CanonicalWorkspaceInputTransport = {
+      cloudDirectOnly: true,
+      submit: async (params) => {
+        calls.push(`submit:${params.inputId}`);
+        if (params.inputId === 'auto-retry-transient' && failFirst) {
+          failFirst = false;
+          throw Object.assign(new Error('entitlement unreachable'), { code: -32001 });
+        }
+        if (params.inputId === 'auto-retry-refused') {
+          throw Object.assign(new Error('workspace entitlement does not allow send'), {
+            code: 'unauthorized',
+          });
+        }
+        return 'accepted';
+      },
+      lookupReceipt: async (_sid, inputId) => {
+        calls.push(`lookup:${inputId}`);
+        return 'unknown';
+      },
+      stopTurn: async () => 'applied',
+      stageAttachments: async () => undefined,
+      cancelAttachmentStaging: async () => false,
+    };
+    setCanonicalWorkspaceTransportProvider({
+      createHistoryTransport: () => null,
+      createInputTransport: () => transport,
+    } as never);
+    const owner = createWorkspaceAcceptedInputs({
+      runtime,
+      accountId: 'source-user',
+      workspaceId: 'ws-retry',
+      idbFactory: factory,
+      visible: async () => true,
+    });
+    try {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      owner.enqueue(send('auto-retry-transient', { workspaceId: 'ws-retry' }));
+      for (let i = 0; i < 40 && !calls.includes('submit:auto-retry-transient'); i++) {
+        await vi.advanceTimersByTimeAsync(10);
+      }
+      expect(calls).toEqual(['submit:auto-retry-transient']);
+
+      await vi.advanceTimersByTimeAsync(1_100);
+      for (
+        let i = 0;
+        i < 40 && calls.filter((c) => c === 'submit:auto-retry-transient').length < 2;
+        i++
+      ) {
+        await vi.advanceTimersByTimeAsync(10);
+      }
+      expect(calls).toEqual([
+        'submit:auto-retry-transient',
+        'lookup:auto-retry-transient',
+        'submit:auto-retry-transient',
+      ]);
+
+      calls.length = 0;
+      owner.enqueue(send('auto-retry-refused', { workspaceId: 'ws-retry' }));
+      for (
+        let i = 0;
+        i < 40 && !owner.getSnapshot().find((item) => item.id === 'auto-retry-refused')?.error;
+        i++
+      ) {
+        await vi.advanceTimersByTimeAsync(10);
+      }
+      expect(calls).toEqual(['submit:auto-retry-refused']);
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(calls).toEqual(['submit:auto-retry-refused']);
+      const refusedRow = owner.getSnapshot().find((item) => item.id === 'auto-retry-refused');
+      expect(refusedRow?.error).toContain('entitlement does not allow send');
+    } finally {
+      vi.useRealTimers();
+      await owner.dispose();
+      await resources.dispose();
+      setCanonicalWorkspaceTransportProvider(null);
+    }
+  });
+
+  it('rolls back optimistic cancel on cloud abandon failure so the original text is never lost', async () => {
+    const factory = new IDBFactory();
+    const storage = createCloudCanonicalInputStorage('acct-cloud', 'ws-cloud', factory);
+    let abandonThrows = true;
+    const owner = createAcceptedSessionInputs({
+      resources: { run: (work) => work(new AbortController().signal) },
+      storage: {
+        ...storage,
+        patch: async (id, patch) => {
+          if (patch.canceled && abandonThrows) {
+            throw Object.assign(new Error('abandon failed'), { code: 'busy' });
+          }
+          return storage.patch(id, patch);
+        },
+      },
+      lock: (_sid, _sig, work) => work(),
+      write: async () => {
+        throw Object.assign(new Error('offline'), { code: 'busy' });
+      },
+      lookup: async () => ({ status: 'unobserved' }),
+      deliver: async () => undefined,
+      visible: async () => false,
+      unknownMessage: () => 'unknown',
+      rollbackCancelOnError: true,
+    });
+    owner.enqueue(send('keep-text', { workspaceId: 'ws-cloud' }));
+    await vi.waitFor(() => {
+      expect(owner.getSnapshot().find((r) => r.id === 'keep-text')?.inputState).toBe('unknown');
+    });
+
+    await expect(owner.cancel('keep-text')).rejects.toThrow('abandon failed');
+    const retained = owner.getSnapshot().find((r) => r.id === 'keep-text');
+    expect(retained).toBeDefined();
+    expect(retained?.entry.items).toEqual([{ type: 'text', text: 'keep-text' }]);
+
+    abandonThrows = false;
+    await owner.cancel('keep-text');
+    expect(owner.getSnapshot().find((r) => r.id === 'keep-text')).toBeUndefined();
+    await owner.dispose();
+  });
+
+  it('prevents duplicate cloud sends across two windows sharing storage, lock, and BroadcastChannel', async () => {
+    const factory = new IDBFactory();
+    const channels = new Set<(ev: Event) => void>();
+    const makeChannel = () => ({
+      postMessage: () => {
+        for (const listener of [...channels]) listener(new Event('message'));
+      },
+      addEventListener: (_type: string, listener: EventListenerOrEventListenerObject) => {
+        if (typeof listener === 'function') channels.add(listener);
+      },
+      close: () => {},
+    });
+    let lockTail = Promise.resolve();
+    const sharedLock = async <T>(_sid: SessionId, _sig: AbortSignal, work: () => Promise<T>) => {
+      const prev = lockTail;
+      let release!: () => void;
+      lockTail = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      await prev;
+      try {
+        return await work();
+      } finally {
+        release();
+      }
+    };
+
+    let submitCount = 0;
+    const acceptedIds = new Set<string>();
+    const makeWindowOwner = () =>
+      createAcceptedSessionInputs({
+        resources: { run: (work) => work(new AbortController().signal) },
+        storage: createCloudCanonicalInputStorage('acct-cloud', 'ws-cloud', factory),
+        lock: sharedLock,
+        write: async (item) => {
+          submitCount += 1;
+          acceptedIds.add(item.id);
+          return { status: 'accepted', turnId: item.id, active: true };
+        },
+        lookup: async (item) =>
+          acceptedIds.has(item.id)
+            ? { status: 'accepted', turnId: item.id, active: true }
+            : { status: 'unobserved' },
+        deliver: async () => undefined,
+        visible: async () => false,
+        unknownMessage: () => 'unknown',
+        changed: () => makeChannel().postMessage(),
+      });
+
+    const winA = makeWindowOwner();
+    const winB = makeWindowOwner();
+    const chB = makeChannel();
+    chB.addEventListener('message', () => {
+      void winB.refresh().catch(() => {});
+    });
+
+    winA.enqueue(send('two-win-once', { workspaceId: 'ws-cloud' }));
+    await vi.waitFor(() => {
+      expect(acceptedIds.has('two-win-once')).toBe(true);
+    });
+    await winB.resume();
+    expect(submitCount).toBe(1);
+
+    await winA.dispose();
+    await winB.dispose();
   });
 });

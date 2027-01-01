@@ -40,6 +40,10 @@ type InputPorts = {
   ): Promise<void | SessionInputAcceptanceResult>;
   confirmed?(send: PendingSessionSend): void;
   visible(send: PendingSessionSend, signal: AbortSignal): Promise<boolean>;
+  /** True when a submit/lookup error is a definite server refusal that must stop retrying. */
+  isExplicitRefusal?(error: unknown): boolean;
+  /** Roll back optimistic cancel removal when persisting the cancel mark fails (e.g. cloud abandon error). */
+  rollbackCancelOnError?: boolean;
   unknownMessage(): string;
   changed?: () => void;
   /** Content-free diagnostics: ids, states, stages and error messages, never input text. */
@@ -366,7 +370,9 @@ export function createAcceptedSessionInputs(ports: InputPorts) {
         state:
           current.state === 'confirmed'
             ? 'confirmed'
-            : current.state === 'queued' || (row.state === 'queued' && didNotStart(error))
+            : current.state === 'queued' ||
+                (row.state === 'queued' && didNotStart(error)) ||
+                ports.isExplicitRefusal?.(error)
               ? 'failed'
               : 'unknown',
         error: error instanceof Error ? error.message : ports.unknownMessage(),
@@ -466,21 +472,43 @@ export function createAcceptedSessionInputs(ports: InputPorts) {
     if (local.length > 0) {
       await Promise.all(local.map((send) => saving.get(send.id)));
     }
-    const selected = await ports.resources.run(async () => {
-      // A window's projection can lag BroadcastChannel delivery. Cancellation
-      // must discover shared durable work independently of its visible rows.
-      const stored = (await ports.storage.list()).filter((row) => match(row.send));
-      const all = [
-        ...new Map(
-          [...local, ...stored.map((row) => row.send)].map((send) => [send.id, send])
-        ).values(),
-      ];
-      for (const send of all) {
-        canceled.add(send.id);
-        await ports.storage.patch(send.id, { canceled: true });
-      }
-      return all;
-    });
+    const selected = await ports.resources
+      .run(async () => {
+        // A window's projection can lag BroadcastChannel delivery. Cancellation
+        // must discover shared durable work independently of its visible rows.
+        const stored = (await ports.storage.list()).filter((row) => match(row.send));
+        const all = [
+          ...new Map(
+            [...local, ...stored.map((row) => row.send)].map((send) => [send.id, send])
+          ).values(),
+        ];
+        const patched: string[] = [];
+        try {
+          for (const send of all) {
+            canceled.add(send.id);
+            await ports.storage.patch(send.id, { canceled: true });
+            patched.push(send.id);
+          }
+        } catch (error) {
+          if (ports.rollbackCancelOnError) {
+            // Never leave an un-canceled cloud row hidden from the UI when abandon fails.
+            const patchedSet = new Set(patched);
+            for (const send of all) {
+              if (!patchedSet.has(send.id)) canceled.delete(send.id);
+            }
+            await load().catch(() => {});
+          }
+          throw error;
+        }
+        return all;
+      })
+      .catch(async (error: unknown) => {
+        if (ports.rollbackCancelOnError) {
+          for (const send of local) canceled.delete(send.id);
+          await load().catch(() => {});
+        }
+        throw error;
+      });
     if (selected.length === 0) return;
     publish(sends.filter((send) => !canceled.has(send.id)));
     for (const sessionId of new Set(selected.map((send) => send.sessionId)))
