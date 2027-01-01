@@ -1402,13 +1402,29 @@ test('main desktop cloud soak test (configurable duration)', async () => {
         await maybeSample()
       }
 
-      // Op 10: Rename & archive/restore on disposable sessions (every 4 rounds).
+      // Op 10: Rename & archive/restore on pinned sessions (every 4 rounds).
+      // The project group preview caps at MAX_VISIBLE_SESSIONS (5), and this soak seeds 7 pinned
+      // sessions, so expand "Show more" until the target row is rendered before interacting.
       if (round % 4 === 2) {
+        const ensureSidebarRowVisible = async (sid: string) => {
+          const row = page!.locator(`[data-sidebar-session-id="${sid}"]`).first()
+          if (await row.isVisible().catch(() => false)) return row
+          for (let i = 0; i < 6; i += 1) {
+            const moreBtn = page!.getByRole('button', { name: /^(Show more|显示更多)$/i }).first()
+            if (await moreBtn.isVisible().catch(() => false)) {
+              await moreBtn.click().catch(() => undefined)
+              await page!.waitForTimeout(150)
+            }
+            if (await row.isVisible().catch(() => false)) return row
+          }
+          return row
+        }
+
         const newTitle = `Soak Renamed r${round}`
         const t0 = performance.now()
         try {
           await bridge('navigate', `/${workspaceSlug}/chat`)
-          const row = page.locator(`[data-sidebar-session-id="${renameTargetId}"]`).first()
+          const row = await ensureSidebarRowVisible(renameTargetId)
           await expect(row).toBeVisible({ timeout: 20000 })
           await row.click({ button: 'right' })
           await page.getByRole('menuitem', { name: /^(Rename|重命名)$/u }).first().click()
@@ -1423,7 +1439,7 @@ test('main desktop cloud soak test (configurable duration)', async () => {
 
         const t1 = performance.now()
         try {
-          const row = page.locator(`[data-sidebar-session-id="${archiveTargetId}"]`).first()
+          const row = await ensureSidebarRowVisible(archiveTargetId)
           await expect(row).toBeVisible({ timeout: 20000 })
           await row.click({ button: 'right' })
           await page.getByRole('menuitem', { name: /Archive/i }).first().click()
@@ -1433,7 +1449,8 @@ test('main desktop cloud soak test (configurable duration)', async () => {
           await expect(unarchiveBtn).toBeVisible({ timeout: 15000 })
           await unarchiveBtn.click()
           await bridge('navigate', `/${workspaceSlug}/chat`)
-          await expect(row).toBeVisible({ timeout: 20000 })
+          const restoredRow = await ensureSidebarRowVisible(archiveTargetId)
+          await expect(restoredRow).toBeVisible({ timeout: 20000 })
           await recordOp(round, 'archive_restore', archiveTargetId, t1, true)
         } catch (err) {
           await page.keyboard.press('Escape').catch(() => undefined)
