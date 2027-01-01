@@ -16,7 +16,6 @@ pub mod runtime_port;
 pub mod session;
 pub mod sorbet;
 pub mod sorbet_control;
-pub mod sorbet_data_dir;
 mod subagent_events;
 mod v2_subagents;
 

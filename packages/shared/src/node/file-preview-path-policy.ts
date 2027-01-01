@@ -338,7 +338,7 @@ const LODY_UNCONDITIONAL_SECRET_ENTRIES = new Set([
   'desktop-local-reset.json',
   'broker.json',
   'run',
-  'sorbet',
+  'sorbet', // legacy <LodyDataDir>/sorbet store
   'codex-profiles',
   'agent-profiles',
   'mcp-auth',
