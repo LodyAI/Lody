@@ -109,8 +109,7 @@ export class SessionAgentSwitchPage {
 
     await this.expectAssistantTurnForkState(this.requireTurn1AssistantId(), false);
     await this.expectToolbarForkAvailable(false);
-    await this.expectUserTurnEditUnavailable(this.fixture.initialPrompt);
-    await this.expectUserTurnEditUnavailable(this.fixture.handoverPrompt);
+    await this.expectUserTurnsReadOnly();
   }
 
   async completeHandoverAndCleanup(): Promise<void> {
@@ -133,8 +132,7 @@ export class SessionAgentSwitchPage {
     await this.expectAssistantTurnForkState(turn2AssistantId!, true);
     await this.expectToolbarForkAvailable(true);
 
-    await this.expectUserTurnEditUnavailable(this.fixture.initialPrompt);
-    await this.expectUserTurnEditUnavailable(this.fixture.handoverPrompt);
+    await this.expectUserTurnsReadOnly();
 
     const sessionId = this.requireSessionId();
     await this.archiveAndDeleteCurrentSession(sessionId);
@@ -248,15 +246,17 @@ export class SessionAgentSwitchPage {
     await expect(archivedRow).toHaveCount(0);
   }
 
-  private async expectUserTurnEditUnavailable(promptText: string): Promise<void> {
-    const turnRow = this.page
-      .locator('[data-conversation-turn-id]')
-      .filter({ hasText: promptText })
-      .first();
-    await turnRow.hover();
-    await expect(turnRow.getByRole('button', { name: /^(Edit message|编辑消息)$/u })).toHaveCount(
-      0
-    );
+  private async expectUserTurnsReadOnly(): Promise<void> {
+    // A wheel gesture releases follow mode. Hover alone can leave the first row under the tabs.
+    await this.page.locator('[data-conversation-scroll-engine]').hover();
+    await this.page.mouse.wheel(0, -1000);
+    const rows = this.page.locator('[data-conversation-turn-id]');
+    const first = rows.filter({ hasText: this.fixture.initialPrompt }).first();
+    await expect(first).toBeInViewport({ ratio: 1 });
+    for (const row of [first, rows.filter({ hasText: this.fixture.handoverPrompt }).first()]) {
+      await row.hover();
+      await expect(row.getByRole('button', { name: /^(Edit message|编辑消息)$/u })).toHaveCount(0);
+    }
   }
 
   private async expectForkMenuItems(expectForkable: boolean): Promise<Locator> {
