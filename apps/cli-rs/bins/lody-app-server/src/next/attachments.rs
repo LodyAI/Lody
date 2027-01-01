@@ -95,12 +95,12 @@ impl Original {
         if !self.config.is_object() || self.prepared.len() != self.parts.len() {
             return Err(Error::Unconfirmed);
         }
-        let composed = super::input::compose_input(&self.input.text, &self.input.quotes)?;
+        let (prompt, _, text_block) = super::input::compose_submit(&self.input)?;
         let mut expected = self.config.clone();
-        expected["prompt"] = json!(composed.prompt);
-        if !self.prepared.is_empty() || !self.input.quotes.is_empty() {
+        expected["prompt"] = json!(prompt);
+        if !self.prepared.is_empty() || text_block.is_some() {
             let mut blocks = self.prepared.clone();
-            if let Some(text_block) = composed.text_block {
+            if let Some(text_block) = text_block {
                 blocks.insert(0, text_block);
             }
             expected["inputBlocks"] = Value::Array(blocks);
@@ -125,6 +125,9 @@ impl Original {
                 out["expectedTurnId"] = turn.clone();
             }
             out["text"] = json!(self.input.text);
+            if let Some(prompt) = &self.input.prompt {
+                out["prompt"] = json!(prompt);
+            }
             out["attachments"] = json!(self.input.attachments);
             if !self.input.quotes.is_empty() {
                 out["quotes"] = json!(self.input.quotes);
@@ -1044,6 +1047,7 @@ mod tests {
             target,
             input_id: InputId(uuid::Uuid::from_u128(7).to_string()),
             text: String::new(),
+            prompt: None,
             quotes: Vec::new(),
             run_config: None,
             create_session: None,
@@ -1750,6 +1754,7 @@ mod tests {
             target,
             input_id: InputId(uuid::Uuid::from_u128(99).to_string()),
             text: String::new(),
+            prompt: None,
             quotes: Vec::new(),
             run_config: None,
             create_session: None,

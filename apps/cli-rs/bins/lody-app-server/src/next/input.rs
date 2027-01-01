@@ -1,7 +1,9 @@
 //! The window provides text and the observed turn. The daemon resolves the stored
 //! Agent configuration. It never receives an executable from a window.
 use super::{Host, attachments::Offer, port};
-pub(super) use crate::router_helpers::next_commands::{compose_input, validate_quotes};
+pub(super) use crate::router_helpers::next_commands::{
+    compose_input, compose_submit, validate_quotes,
+};
 use crate::router_helpers::next_commands::{
     derive_session_title, run_config_override_json, validate_submit_extensions,
 };
@@ -292,9 +294,10 @@ impl Host {
         &self,
         input: &Submit,
         create: CreateSessionParams,
-        composed: &crate::router_helpers::next_commands::ComposedInput,
+        composed: (String, String, Option<Value>),
         run_config_override: Option<Value>,
     ) -> Result<Receipt, Error> {
+        let (prompt, display_text, text_block) = composed;
         let source = match &create.source {
             CreateSessionSource::Project { project_id } => {
                 PlaintextCloudCreateSource::LocalProject {
@@ -318,12 +321,10 @@ impl Host {
             .and_then(|c| c.agent_config_id.as_deref())
             .ok_or(Error::InvalidRequest)?
             .to_owned();
-        let title = derive_session_title(&create, &composed.prompt);
+        let title = derive_session_title(&create, &display_text);
         let mut cfg = serde_json::Map::new();
-        cfg.insert("prompt".to_owned(), Value::String(composed.prompt.clone()));
-        if !input.quotes.is_empty()
-            && let Some(text_block) = composed.text_block.clone()
-        {
+        cfg.insert("prompt".to_owned(), Value::String(prompt.clone()));
+        if let Some(text_block) = text_block {
             cfg.insert("inputBlocks".to_owned(), Value::Array(vec![text_block]));
         }
         if let Some(Value::Object(ov)) = run_config_override {
@@ -348,7 +349,7 @@ impl Host {
                     agent_config_id,
                     agent_role_id: run_config.and_then(|c| c.agent_role_id.clone()),
                     agent_role_revision: run_config.and_then(|c| c.agent_role_revision),
-                    composed_text: composed.prompt.clone(),
+                    composed_text: prompt,
                     input_config: Value::Object(cfg),
                 },
             )
@@ -391,7 +392,7 @@ impl Host {
     ) -> Result<Receipt, (Error, Option<&'static str>)> {
         let plain = |e: Error| (e, None);
         self.validate_input(&input).map_err(plain)?;
-        let composed = compose_input(&input.text, &input.quotes).map_err(plain)?;
+        let composed = compose_submit(&input).map_err(plain)?;
         let run_config_override = input
             .run_config
             .as_ref()
@@ -407,7 +408,7 @@ impl Host {
                     return Err((Error::InvalidRequest, None));
                 }
                 return self
-                    .send_cloud_create(&input, create, &composed, run_config_override)
+                    .send_cloud_create(&input, create, composed, run_config_override)
                     .await
                     .map_err(plain);
             }
@@ -442,14 +443,8 @@ impl Host {
                         Offer::New { blocks, .. } => blocks,
                     };
             }
-            let has_blocks = !input.attachments.is_empty() || !input.quotes.is_empty();
-            let text_block = composed.text_block.clone().filter(|_| has_blocks);
-            let cfg = cloud_turn_input(
-                &composed.prompt,
-                text_block,
-                attachment_blocks,
-                run_config_override,
-            );
+            let (prompt, _, text_block) = composed;
+            let cfg = cloud_turn_input(&prompt, text_block, attachment_blocks, run_config_override);
             let outcome = self
                 .window
                 .next_plaintext_cloud_submit(
@@ -459,7 +454,7 @@ impl Host {
                     Some(&machine.0),
                     &id.0,
                     cloud_mode,
-                    &composed.prompt,
+                    &prompt,
                     cfg,
                 )
                 .await
@@ -490,9 +485,10 @@ impl Host {
     async fn send_local(
         &self,
         input: Submit,
-        composed: crate::router_helpers::next_commands::ComposedInput,
+        composed: (String, String, Option<Value>),
         run_config_override: Option<Value>,
     ) -> Result<Receipt, Error> {
+        let (prompt, _, text_block) = composed;
         let target = &input.target;
         let runtime = self
             .server
@@ -512,7 +508,7 @@ impl Host {
             .prior_with_run_config(
                 &target.session_id,
                 &input.input_id.0,
-                Some(&composed.prompt),
+                Some(&prompt),
                 run_config_override.clone(),
             )
             .await?;
@@ -534,9 +530,7 @@ impl Host {
         let submission = match offer {
             Offer::Known(receipt) => return Ok(receipt),
             Offer::New { config, mut blocks } => {
-                if !input.quotes.is_empty()
-                    && let Some(text_block) = composed.text_block.clone()
-                {
+                if let Some(text_block) = text_block {
                     blocks.insert(0, text_block);
                 }
                 let bound = submission.bind_local_input(config, blocks);
@@ -549,7 +543,7 @@ impl Host {
         let tid = TurnId(input.input_id.0.clone());
         let landed = match input.mode {
             SendMode::Send {} => match submission
-                .send(&caller, machine, &tid, &composed.prompt)
+                .send(&caller, machine, &tid, &prompt)
                 .await
                 .map_err(port)?
             {
@@ -557,21 +551,15 @@ impl Host {
                 _ => return Err(Error::Unconfirmed),
             },
             SendMode::Steer { expected_turn_id } => submission
-                .steer(&caller, machine, tid, composed.prompt, expected_turn_id)
+                .steer(&caller, machine, tid, prompt, expected_turn_id)
                 .await
                 .map_err(port)?,
             SendMode::Queue {} => submission
-                .enqueue(&caller, machine, tid, composed.prompt, None)
+                .enqueue(&caller, machine, tid, prompt, None)
                 .await
                 .map_err(port)?,
             SendMode::InterruptAndSend { expected_turn_id } => submission
-                .enqueue(
-                    &caller,
-                    machine,
-                    tid,
-                    composed.prompt,
-                    Some(expected_turn_id),
-                )
+                .enqueue(&caller, machine, tid, prompt, Some(expected_turn_id))
                 .await
                 .map_err(port)?,
         };
@@ -706,6 +694,42 @@ mod tests {
         let quote_only = compose_input("   ", &[quote("m-7", "only quote")])?;
         assert!(!quote_only.prompt.trim().is_empty());
         assert!(quote_only.text_block.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn compose_submit_keeps_display_text_clean_for_genui_notes() -> Result<(), Error> {
+        let augmented = "Book Tuesday 10:00\n\n---\nLody interactive UI state (user-adjusted, host-generated):\n- `m1/genui@0`: {\"slot\":\"Tue 10:00\"}";
+        let mut submit = Submit {
+            target: Target {
+                workspace_id: WorkspaceId("ws-1".into()),
+                session_id: SessionId("s-1".into()),
+                machine_id: MachineId("m-1".into()),
+            },
+            input_id: InputId("11111111-1111-4111-8111-111111111111".into()),
+            text: "Book Tuesday 10:00".into(),
+            prompt: Some(augmented.into()),
+            attachments: Vec::new(),
+            quotes: Vec::new(),
+            run_config: None,
+            create_session: None,
+            mode: SendMode::Send {},
+        };
+        let (prompt, display_text, text_block) = compose_submit(&submit)?;
+        assert_eq!(prompt, augmented);
+        assert_eq!(display_text, "Book Tuesday 10:00");
+        assert!(text_block.is_some());
+        let cfg = cloud_turn_input(&prompt, text_block, Vec::new(), None);
+        assert_eq!(cfg["prompt"], json!(augmented));
+        assert_eq!(
+            cfg["inputBlocks"],
+            json!([{ "type": "text", "text": "Book Tuesday 10:00" }])
+        );
+
+        submit.prompt = Some("Book Tuesday 10:00".into());
+        let (plain_prompt, _, plain_block) = compose_submit(&submit)?;
+        assert_eq!(plain_prompt, "Book Tuesday 10:00");
+        assert!(plain_block.is_none());
         Ok(())
     }
 }

@@ -40,12 +40,29 @@ fn sample_submit(mode: SendMode) -> Submit {
         },
         input_id: InputId("in-1".to_string()),
         text: "hello".to_string(),
+        prompt: None,
         attachments: Vec::new(),
         quotes: Vec::new(),
         run_config: None,
         create_session: None,
         mode,
     }
+}
+
+#[test]
+fn submit_optional_execution_prompt_roundtrips_and_rejects_blank() {
+    let mut input = sample_submit(SendMode::Send {});
+    let plain_json = serde_json::to_string(&input).unwrap();
+    assert!(!plain_json.contains("\"prompt\""));
+
+    input.prompt = Some("hello\n\n---\nLody GenUI state: {}".to_string());
+    input.validate(submit_caps()).unwrap();
+    let encoded = serde_json::to_string(&input).unwrap();
+    let decoded: Submit = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded, input);
+
+    input.prompt = Some("   \n\t ".to_string());
+    assert_eq!(input.validate(submit_caps()), Err(Error::InvalidRequest));
 }
 
 fn submit_caps() -> Capabilities {

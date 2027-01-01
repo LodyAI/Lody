@@ -478,14 +478,25 @@ pub(super) fn bind_with_override(
     if !blocks.is_empty() {
         if blocks[0].get("type").and_then(Value::as_str) == Some("text") {
             let leading = &blocks[0];
-            if leading.get("text").and_then(Value::as_str) != Some(text) {
+            let Some(leading_text) = leading.get("text").and_then(Value::as_str) else {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "leading text block missing text",
+                ));
+            };
+            let matches_prompt = leading_text == text
+                || (!leading_text.is_empty()
+                    && text
+                        .strip_prefix(leading_text.trim())
+                        .is_some_and(|rest| rest.starts_with("\n\n")));
+            if !matches_prompt {
                 return Err(PortError::new(
                     PortErrorKind::InvalidInput,
                     "leading text block does not match prompt",
                 ));
             }
             if let Some(spans) = leading.get("spans") {
-                validate_text_spans(text, spans)?;
+                validate_text_spans(leading_text, spans)?;
             }
         } else if !text.trim().is_empty() {
             blocks.insert(0, json!({"type":"text","text":text}));
@@ -2064,6 +2075,15 @@ mod tests {
             bound["inputBlocks"],
             json!([text_block.clone(), img.clone()])
         );
+
+        // Host-generated GenUI state note appended to execution prompt keeps leading display block clean.
+        let augmented = format!(
+            "{composed}\n\n---\nLody interactive UI state (user-adjusted, host-generated):\n- `m1/genui@0`: {{\"slot\":\"Tue 10:00\"}}"
+        );
+        let bound_augmented = bind(base.clone(), None, &augmented, vec![text_block.clone()])
+            .expect("augmented prompt bind");
+        assert_eq!(bound_augmented["prompt"], json!(augmented));
+        assert_eq!(bound_augmented["inputBlocks"], json!([text_block.clone()]));
 
         // Mismatched leading text or out-of-range span fails closed.
         let wrong_text = json!({ "type": "text", "text": "other", "spans": [] });

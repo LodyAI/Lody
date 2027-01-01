@@ -935,6 +935,7 @@ export function createCanonicalWorkspaceClientRegistry(options: {
             target,
             inputId: params.inputId,
             text: params.text,
+            ...(params.prompt !== undefined ? { prompt: params.prompt } : {}),
             ...(params.attachments?.length ? { attachments: params.attachments } : {}),
             ...(params.quotes?.length ? { quotes: params.quotes } : {}),
             ...(params.runConfig !== undefined ? { runConfig: params.runConfig } : {}),

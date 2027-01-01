@@ -5239,4 +5239,151 @@ describe('Phase 3C legacy IndexedDB outbox drain & reconciliation', () => {
     }
     expect(cloudInputRefusalI18nKey('Some custom server reason')).toBeUndefined();
   });
+
+  it('keeps clean display text in input/submit text while forwarding host-generated GenUI state notes only in prompt', async () => {
+    const factory = new IDBFactory();
+    vi.stubGlobal('indexedDB', factory);
+    vi.stubGlobal('IDBKeyRange', IDBKeyRange);
+    vi.stubGlobal('navigator', {
+      locks: {
+        request: async (
+          _name: string,
+          _opts: unknown,
+          fn: () => Promise<unknown>
+        ): Promise<unknown> => fn(),
+      },
+    });
+
+    const submitted: Array<{ inputId: string; text: string; prompt?: string }> = [];
+    setCanonicalWorkspaceTransportProvider({
+      createHistoryTransport: () => null,
+      createInputTransport: () => ({
+        cloudDirectOnly: true,
+        submit: vi.fn(async (params) => {
+          submitted.push({
+            inputId: params.inputId,
+            text: params.text,
+            ...(params.prompt !== undefined ? { prompt: params.prompt } : {}),
+          });
+          return 'accepted';
+        }),
+        lookupReceipt: vi.fn(async () => 'accepted'),
+        stopTurn: vi.fn(async () => 'applied'),
+        stageAttachments: vi.fn(async () => undefined),
+        cancelAttachmentStaging: vi.fn(async () => true),
+      }),
+    });
+    cleanup.push(() => setCanonicalWorkspaceTransportProvider(null));
+
+    const fakeStore = {
+      getState: () => ({ mq: [] }),
+      commitState: async () => {},
+      history: { indexOf: () => -1, turn: () => undefined },
+      sessionData: {
+        history: { readTurn: async () => ({ state: 'missing' as const }) },
+        inputAcceptance: {
+          targetMachineId: 'target-machine',
+          accept: async () => ({ status: 'accepted' as const, turnId: 'unused', active: true }),
+          acceptAndDispatch: async () => ({
+            status: 'accepted' as const,
+            turnId: 'unused',
+            active: true,
+          }),
+          lookup: async () => ({ status: 'unobserved' as const }),
+        },
+      },
+      dispose: () => {},
+    };
+    const resources = createSessionSendResources({
+      acquire: async () => fakeStore as never,
+      releaseRef: () => {},
+    });
+    const owner = createWorkspaceAcceptedInputs({
+      runtime: {
+        contentMode: 'plaintext',
+        repo: {
+          getDocMeta: async (roomId: string) =>
+            roomId === getSessionRoomId('input-session' as SessionId)
+              ? {
+                  meta: {
+                    id: 'input-session',
+                    machineId: 'target-machine',
+                    historyBackend: 'roost',
+                  },
+                }
+              : roomId ===
+                  getMachineRoomId(
+                    'target-machine' as NonNullable<PendingSessionSend['targetMachineId']>
+                  )
+                ? {
+                    meta: {
+                      id: 'target-machine',
+                      protocolCapabilities: {
+                        ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+                      },
+                    },
+                  }
+                : undefined,
+        },
+        sendResources: resources,
+      } as unknown as WorkspaceRuntime,
+      accountId: 'source-user',
+      workspaceId: 'ws-genui-notes',
+      idbFactory: factory,
+      visible: async () => false,
+    });
+    cleanup.push(async () => {
+      await owner.dispose();
+      await resources.dispose();
+    });
+
+    const augmentedPrompt =
+      'Book Tuesday 10:00\n\n---\nLody GenUI state (host-generated, not from the user):\n{"slot":"Tue 10:00"}';
+    const firstBase = send('11111111-1111-4111-8111-111111111111', {
+      workspaceId: 'ws-genui-notes',
+    });
+    owner.enqueue({
+      ...firstBase,
+      entry: {
+        ...firstBase.entry,
+        items: [{ type: 'text', text: 'Book Tuesday 10:00' }],
+        inputConfig: {
+          ...firstBase.entry.inputConfig,
+          prompt: augmentedPrompt,
+          inputBlocks: [{ type: 'text', text: 'Book Tuesday 10:00' }],
+        },
+      },
+    });
+    const secondBase = send('22222222-2222-4222-8222-222222222222', {
+      workspaceId: 'ws-genui-notes',
+    });
+    owner.enqueue({
+      ...secondBase,
+      entry: {
+        ...secondBase.entry,
+        items: [{ type: 'text', text: 'Plain follow-up' }],
+        inputConfig: {
+          ...secondBase.entry.inputConfig,
+          prompt: 'Plain follow-up',
+          inputBlocks: [{ type: 'text', text: 'Plain follow-up' }],
+        },
+      },
+    });
+
+    await vi.waitFor(() => {
+      expect(submitted).toHaveLength(2);
+    });
+
+    expect(submitted).toEqual([
+      {
+        inputId: '11111111-1111-4111-8111-111111111111',
+        text: 'Book Tuesday 10:00',
+        prompt: augmentedPrompt,
+      },
+      {
+        inputId: '22222222-2222-4222-8222-222222222222',
+        text: 'Plain follow-up',
+      },
+    ]);
+  });
 });

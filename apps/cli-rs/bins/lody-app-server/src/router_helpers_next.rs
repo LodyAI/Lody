@@ -966,6 +966,17 @@ pub(crate) fn compose_input(text: &str, quotes: &[Quote]) -> Result<ComposedInpu
     })
 }
 
+pub(crate) fn compose_submit(input: &Submit) -> Result<(String, String, Option<Value>), Error> {
+    let composed = compose_input(&input.text, &input.quotes)?;
+    let (prompt, separate) = input.effective_prompt(&composed.prompt);
+    let needs_block = !input.attachments.is_empty() || !input.quotes.is_empty() || separate;
+    Ok((
+        prompt.to_owned(),
+        composed.prompt,
+        composed.text_block.filter(|_| needs_block),
+    ))
+}
+
 pub(crate) fn validate_submit_extensions(input: &Submit, is_cloud: bool) -> Result<(), Error> {
     if let Some(cfg) = &input.run_config {
         cfg.validate()?;

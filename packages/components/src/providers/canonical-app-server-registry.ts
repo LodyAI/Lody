@@ -223,6 +223,7 @@ export interface CanonicalWorkspaceSubmitParams {
   readonly machineId?: string;
   readonly inputId: string;
   readonly text: string;
+  readonly prompt?: string;
   readonly mode: CanonicalWorkspaceSendMode;
   readonly expectedTurnId?: string;
   readonly attachments?: readonly CanonicalWorkspaceAttachmentDescriptor[];
@@ -260,6 +261,7 @@ export interface CanonicalWorkspaceInputTransport {
       readonly sessionId: string;
       readonly inputId: string;
       readonly text: string;
+      readonly prompt?: string;
       readonly mode: CanonicalWorkspaceSendMode;
       readonly expectedTurnId?: string;
       readonly quotes?: readonly CanonicalWorkspaceQuote[];

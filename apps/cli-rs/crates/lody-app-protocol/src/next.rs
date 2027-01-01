@@ -125,6 +125,18 @@ pub enum StopOutcome {
 /// let target = SessionId("conversation".into());
 /// let _mode = SendMode::Steer { expected_turn_id: target };
 /// ```
+impl Submit {
+    /// Returns the effective execution prompt and whether it differs from the
+    /// composed display text (for example when host-generated GenUI state notes
+    /// are appended to `prompt` while keeping authored display text clean).
+    pub fn effective_prompt<'a>(&'a self, display: &'a str) -> (&'a str, bool) {
+        match self.prompt.as_deref().filter(|p| !p.trim().is_empty()) {
+            Some(prompt) if prompt != display => (prompt, true),
+            _ => (display, false),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "mode",
@@ -182,6 +194,8 @@ pub struct Submit {
     pub target: Target,
     pub input_id: InputId,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1614,6 +1628,7 @@ impl Submit {
             valid_id(&expected_turn_id.0)?;
         }
         if (self.text.trim().is_empty() && self.attachments.is_empty() && self.quotes.is_empty())
+            || self.prompt.as_deref().is_some_and(|p| p.trim().is_empty())
             || self.attachments.len() > lody_ports::SESSION_FILE_MAX_COUNT
             || self.quotes.len() > QUOTE_MAX_COUNT
         {

@@ -11,6 +11,7 @@ fn send(session: &str, id: &str) -> Submit {
         },
         input_id: InputId(id.into()),
         text: format!("消息 {id}"),
+        prompt: None,
         attachments: Vec::new(),
         quotes: Vec::new(),
         run_config: None,

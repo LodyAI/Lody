@@ -87,10 +87,7 @@ impl NoticeOutcome<'_> {
 )]
 enum RetentionInput {
     LocalFolder,
-    LocalCloud {
-        confirmed_ms: u64,
-        expires_ms: u64,
-    },
+    LocalCloud { confirmed_ms: u64, expires_ms: u64 },
     RemoteOrUnverified,
 }
 
@@ -788,6 +785,7 @@ mod tests {
             },
             input_id: InputId("i1".into()),
             text: "hi".into(),
+            prompt: None,
             attachments: Vec::new(),
             quotes: Vec::new(),
             run_config: None,
@@ -1299,7 +1297,11 @@ mod tests {
         let w_call: Call = serde_json::from_str(&client.watch(&watch_groups).unwrap()).unwrap();
         let groups_val: serde_json::Value = serde_json::from_str(
             &client
-                .receive(&nav_reply(w_call.id, push, nav_page(1, "focus", group_detail(1))))
+                .receive(&nav_reply(
+                    w_call.id,
+                    push,
+                    nav_page(1, "focus", group_detail(1)),
+                ))
                 .unwrap(),
         )
         .unwrap();
@@ -1342,7 +1344,11 @@ mod tests {
         let r_call: Call = serde_json::from_str(&client.read(&read_roots).unwrap()).unwrap();
         let roots_val: serde_json::Value = serde_json::from_str(
             &client
-                .receive(&nav_reply(r_call.id, None, nav_page(2, "s-root", session_detail("s-root"))))
+                .receive(&nav_reply(
+                    r_call.id,
+                    None,
+                    nav_page(2, "s-root", session_detail("s-root")),
+                ))
                 .unwrap(),
         )
         .unwrap();
@@ -1366,13 +1372,26 @@ mod tests {
         let l_call: Call = serde_json::from_str(&client.read(&read_locate).unwrap()).unwrap();
         let locate_val: serde_json::Value = serde_json::from_str(
             &client
-                .receive(&nav_reply(l_call.id, None, nav_page(2, "s-child", locate_detail)))
+                .receive(&nav_reply(
+                    l_call.id,
+                    None,
+                    nav_page(2, "s-child", locate_detail),
+                ))
                 .unwrap(),
         )
         .unwrap();
         assert_eq!(locate_val["items"][0]["detail"]["kind"], "navLocate");
-        assert_eq!(locate_val["items"][0]["detail"]["locate"]["groupKey"], "focus");
-        assert_eq!(locate_val["items"][0]["detail"]["locate"]["parentId"], "s-root");
-        assert_eq!(locate_val["items"][0]["detail"]["locate"]["layoutRevision"], 2);
+        assert_eq!(
+            locate_val["items"][0]["detail"]["locate"]["groupKey"],
+            "focus"
+        );
+        assert_eq!(
+            locate_val["items"][0]["detail"]["locate"]["parentId"],
+            "s-root"
+        );
+        assert_eq!(
+            locate_val["items"][0]["detail"]["locate"]["layoutRevision"],
+            2
+        );
     }
 }
