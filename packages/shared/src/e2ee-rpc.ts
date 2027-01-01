@@ -157,6 +157,7 @@ export const E2EE_RPC_POLICIES = {
   'machine/memory-repo': { ...machineWrite, remoteControl: true, ownerOnly: true },
   'machine/git-host-control': { ...machineWrite, remoteControl: true },
   'machine/bot-triggers': { ...machineWrite, remoteControl: true, ownerOnly: true },
+  'machine/bot-requests': { ...machineWrite, remoteControl: true, ownerOnly: true },
   'machine/pi-extensions': { ...machineWrite, remoteControl: true },
   'machine/acp-binary-install': { ...machineWrite, remoteControl: true },
   'machine/provider-rate-limits-refresh': { ...machineWrite, remoteControl: true },

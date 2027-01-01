@@ -1113,61 +1113,32 @@ describe('session command helpers', () => {
     ).toThrow(/Nested child sessions are not supported.*root-session/);
   });
 
-  it('does not throw when the dispatch doc sync is not confirmed, and skips meta sync', async () => {
-    const waitUntilSynced = vi.fn(async () => false);
-    const waitUntilMetaSynced = vi.fn(async () => true);
-    const warn = vi.fn();
-
-    await expect(
-      confirmDispatchSyncedBestEffort({
+  it.each(['unconfirmed', 'interrupted'])(
+    'keeps a dispatch pending when history sync is %s',
+    async (outcome) => {
+      const waitUntilMetaSynced = vi.fn(async () => true);
+      const synced = await confirmDispatchSyncedBestEffort({
+        backend: {
+          waitUntilSynced: async () => {
+            if (outcome === 'interrupted') throw new Error('transport down');
+            return false;
+          },
+        },
         manager: { waitUntilMetaSynced },
-        sessionDoc: { waitUntilSynced },
-        reason: 'session.create:session-1',
-        logger: { warn },
-      })
-    ).resolves.toBeUndefined();
+        reason: 'session.chat',
+      });
+      expect(synced).toBe(false);
+      expect(waitUntilMetaSynced).not.toHaveBeenCalled();
+    }
+  );
 
-    expect(waitUntilSynced).toHaveBeenCalledTimes(1);
-    // A stranded doc sync must not proceed to meta confirmation or throw; the
-    // durable dispatch pointer owns delivery. It only warns.
-    expect(waitUntilMetaSynced).not.toHaveBeenCalled();
-    expect(warn).toHaveBeenCalledTimes(1);
-  });
-
-  it('does not throw when the dispatch doc sync wait rejects', async () => {
-    const waitUntilSynced = vi.fn(async () => {
-      throw new Error('transport down');
+  it('keeps confirmed history eligible for dispatch when metadata lags', async () => {
+    const synced = await confirmDispatchSyncedBestEffort({
+      backend: { waitUntilSynced: async () => true },
+      manager: { waitUntilMetaSynced: async () => false },
+      reason: 'session.create',
     });
-    const waitUntilMetaSynced = vi.fn(async () => true);
-    const warn = vi.fn();
-
-    await expect(
-      confirmDispatchSyncedBestEffort({
-        manager: { waitUntilMetaSynced },
-        sessionDoc: { waitUntilSynced },
-        reason: 'session.chat:session-1:turn-1',
-        logger: { warn },
-      })
-    ).resolves.toBeUndefined();
-
-    expect(warn).toHaveBeenCalledTimes(1);
-  });
-
-  it('does not throw when workspace meta sync is not confirmed', async () => {
-    const waitUntilSynced = vi.fn(async () => true);
-    const waitUntilMetaSynced = vi.fn(async () => false);
-    const warn = vi.fn();
-
-    await expect(
-      confirmDispatchSyncedBestEffort({
-        manager: { waitUntilMetaSynced },
-        sessionDoc: { waitUntilSynced },
-        reason: 'session.create:session-1',
-        logger: { warn },
-      })
-    ).resolves.toBeUndefined();
-
-    expect(warn).toHaveBeenCalledTimes(1);
+    expect(synced).toBe(true);
   });
 
   it.each(['archive', 'restore', 'delete'] as const)(
@@ -4576,6 +4547,22 @@ describe('session history CLI cursor paging', () => {
         const body = JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown>;
         receivedRequests.push(body);
         res.writeHead(200, { 'content-type': 'application/json' });
+        if (body.type === 'session/status') {
+          res.end(
+            JSON.stringify({
+              ok: true,
+              responses: [
+                {
+                  type: 'session/status_response',
+                  workspaceId: 'local',
+                  sessionId: body.sessionId,
+                  value: { summary: { id: body.sessionId } },
+                },
+              ],
+            })
+          );
+          return;
+        }
         const result =
           body.cursor === opaqueCursor
             ? {
@@ -4673,7 +4660,8 @@ describe('session history CLI cursor paging', () => {
         '--json',
       ]);
       expect(second.exitCode).toBe(0);
-      expect(receivedRequests[1]).toMatchObject({ limit: 2, cursor: opaqueCursor });
+      const historyRequests = receivedRequests.filter((req) => req.type === 'session/cli-history');
+      expect(historyRequests[1]).toMatchObject({ limit: 2, cursor: opaqueCursor });
       expect(second.json).toMatchObject({
         ok: true,
         total: 3,
@@ -4716,7 +4704,7 @@ describe('session history CLI cursor paging', () => {
       ]);
       expect(nonRust.exitCode).toBe(1);
       expect(String(nonRust.json.error)).toContain('running Rust daemon');
-      expect(receivedRequests).toHaveLength(2);
+      expect(receivedRequests.filter((req) => req.type === 'session/cli-history')).toHaveLength(2);
     } finally {
       process.exitCode = exitCode;
       setup.mockRestore();

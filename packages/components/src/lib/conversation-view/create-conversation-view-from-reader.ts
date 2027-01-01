@@ -635,6 +635,7 @@ export function createConversationViewFromReader(
       old.role !== next.role ||
       old.timestamp !== next.timestamp ||
       old.status !== next.status ||
+      old.read !== next.read ||
       old.finished !== next.finished ||
       old.endedAt !== next.endedAt ||
       old.sendStatus !== next.sendStatus ||

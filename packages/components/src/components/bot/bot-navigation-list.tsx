@@ -32,6 +32,8 @@ export type BotNavigationItem = {
   readonly name: string;
   readonly description?: string;
   readonly previewSessionId?: SessionId;
+  /** Latest message when the conversation has no Session of its own to read. */
+  readonly preview?: { readonly text: string; readonly at: number };
   readonly avatarUrl?: string | null;
   readonly ownerLabel?: string;
   readonly canManage?: boolean;
@@ -53,6 +55,7 @@ export function BotNavigationList({
   primary,
   personal,
   team,
+  colleagues = [],
   onCreatePrimary,
   onCreateBot,
   ...actions
@@ -60,6 +63,7 @@ export function BotNavigationList({
   primary: BotNavigationItem | null;
   personal: readonly BotNavigationItem[];
   team: readonly BotNavigationItem[];
+  colleagues?: readonly BotNavigationItem[];
   onCreatePrimary: () => void;
   onCreateBot: (visibility: 'private' | 'workspace') => void;
 } & BotRowActions) {
@@ -114,6 +118,14 @@ export function BotNavigationList({
         </BotGroup>
       ) : null}
 
+      {colleagues.length > 0 ? (
+        <BotGroup kind="colleague" label={t('bot.navigation.colleagues', 'Colleagues')}>
+          {colleagues.map((item) => (
+            <BotRow key={item.id} item={item} {...actions} />
+          ))}
+        </BotGroup>
+      ) : null}
+
       {primary && !hasGroups ? (
         <button
           type="button"
@@ -141,26 +153,28 @@ function BotGroup({
   onAdd,
   children,
 }: {
-  kind: 'specialist' | 'shared';
+  kind: 'specialist' | 'shared' | 'colleague';
   label: string;
-  addLabel: string;
-  onAdd: () => void;
+  addLabel?: string;
+  onAdd?: () => void;
   children: ReactNode;
 }) {
   return (
     <section aria-label={label} {...{ [`data-sidebar-${kind}-bots`]: '' }}>
       <div {...stylex.props(styles.groupHeader)}>
         <h3 className={SIDEBAR_GROUP_LABEL_CLASS}>{label}</h3>
-        <button
-          type="button"
-          title={addLabel}
-          aria-label={addLabel}
-          onClick={onAdd}
-          {...{ [`data-sidebar-create-${kind}-bot`]: '' }}
-          {...stylex.props(sidebarSurface.iconButton, styles.smallButton)}
-        >
-          <Plus size={14} aria-hidden="true" />
-        </button>
+        {onAdd ? (
+          <button
+            type="button"
+            title={addLabel}
+            aria-label={addLabel}
+            onClick={onAdd}
+            {...{ [`data-sidebar-create-${kind}-bot`]: '' }}
+            {...stylex.props(sidebarSurface.iconButton, styles.smallButton)}
+          >
+            <Plus size={14} aria-hidden="true" />
+          </button>
+        ) : null}
       </div>
       {children}
     </section>
@@ -206,17 +220,22 @@ function BotRowLines({ item }: { item: BotNavigationItem }) {
   });
   const { availableTurns } = useConversationTail(visible && sessionId ? history : null);
   const message = useMemo(() => latestBotMessagePreview(availableTurns), [availableTurns]);
+  const timestamp = message?.timestamp ?? item.preview?.at;
   const preview = message
     ? message.body || t('scheduledMessage.attachment', 'Attachment')
-    : ready && history?.turnCount === 0
-      ? t('sharing.empty', 'No messages yet')
-      : '';
+    : item.preview
+      ? item.preview.text || t('scheduledMessage.attachment', 'Attachment')
+      : ready && history?.turnCount === 0
+        ? t('sharing.empty', 'No messages yet')
+        : '';
   return (
     <span ref={ref} {...stylex.props(styles.lines)}>
       <span {...stylex.props(styles.nameLine)}>
         <span {...stylex.props(styles.name)}>{item.name}</span>
         {item.ownerLabel ? <span {...stylex.props(styles.owner)}>{item.ownerLabel}</span> : null}
-        {message && <BotMessageTime timestamp={message.timestamp} editable={item.canManage} />}
+        {timestamp !== undefined ? (
+          <BotMessageTime timestamp={timestamp} editable={item.canManage} />
+        ) : null}
       </span>
       <span data-bot-message-preview="" {...stylex.props(styles.summary)}>
         {preview}

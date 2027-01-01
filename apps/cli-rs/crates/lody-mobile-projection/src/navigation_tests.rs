@@ -677,12 +677,62 @@ fn bot_sessions_leave_active_navigation_but_stay_in_the_archive() {
         .unwrap(),
     )
     .unwrap();
+    let bot_collab_archived = NavSessionMeta::from_meta_map(
+        "s-bot-collab-archived",
+        json!({
+            "machineId": "m-local",
+            "title": "Request from Alice",
+            "userId": "u-me",
+            "status": "idle",
+            "isArchived": true,
+            "bot": {
+                "version": 1,
+                "botId": "bot:primary:ws_1:u-me",
+                "contextKind": "collab_request",
+                "contextKey": "collab_request:req_1"
+            },
+            "createdAt": NOW_MS - DAY_MS,
+            "lastMessageAt": NOW_MS - HOUR_MS,
+        })
+        .as_object()
+        .unwrap(),
+    )
+    .unwrap();
+    let colleague_bot_archived = NavSessionMeta::from_meta_map(
+        "s-colleague-bot-archived",
+        json!({
+            "machineId": "m-remote",
+            "title": "Request from Bob",
+            "userId": "u-colleague",
+            "status": "idle",
+            "isArchived": true,
+            "bot": {
+                "version": 1,
+                "botId": "bot:primary:ws_1:u-colleague",
+                "contextKind": "collab_request",
+                "contextKey": "collab_request:req_2"
+            },
+            "createdAt": NOW_MS - DAY_MS,
+            "lastMessageAt": NOW_MS - HOUR_MS,
+        })
+        .as_object()
+        .unwrap(),
+    )
+    .unwrap();
 
     assert!(!human.is_bot_session);
     assert!(bot_active.is_bot_session);
     assert!(bot_archived.is_bot_session);
+    assert!(bot_collab_archived.is_bot_session);
+    assert!(colleague_bot_archived.is_bot_session);
 
-    let sessions = vec![human, bot_active, bot_archived];
+    let sessions = vec![
+        human,
+        bot_active,
+        bot_archived,
+        bot_collab_archived,
+        colleague_bot_archived,
+    ];
     let active = NavigationProjection::build(
         &input(&sessions, &[], &m),
         &active_list(NavigationGroupBy::Status, "UTC"),
@@ -702,5 +752,17 @@ fn bot_sessions_leave_active_navigation_but_stay_in_the_archive() {
     )
     .unwrap();
     assert!(archive.locate("s-bot-archived", None).unwrap().is_some());
+    assert!(
+        archive
+            .locate("s-bot-collab-archived", None)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        archive
+            .locate("s-colleague-bot-archived", None)
+            .unwrap()
+            .is_none()
+    );
     assert!(archive.locate("s-bot-chat", None).unwrap().is_none());
 }

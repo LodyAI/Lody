@@ -22,6 +22,9 @@
   ordinary fallback.
 - [Queued RPCs](../README.md#queued-turns-and-stop) wake stored drafts. Never replay RPC
   copies. After Stop, match IDs during promotion.
+- Resolve an existing Session before admission. Bind the caller to each candidate
+  workspace and continue only on a missing Session. CLI history shares MCP read
+  authorization and applies its own transcript limit.
 - Recheck missing Sessions before releasing ownership. A stale Meta scan must preserve newly
   accepted work on the current owner.
 - Cross-machine MCP writes the follow-up to the shared queue first. Only the initial

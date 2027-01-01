@@ -122,6 +122,7 @@ import {
   isSessionHistoryDelivered,
   sessionInputEvidence,
   isSessionHistoryStatusAwaitingStart,
+  resolveActiveAssistantTurnId,
   resolveSessionHistoryStatus,
   type AcpConfigOptionValue,
   type MessageContent,
@@ -2054,6 +2055,8 @@ export interface UnreadEntryAnchor {
 export interface SessionChatStreamViewProps {
   /** Optional for static readers; the connected stream supplies its windowed history. */
   conversationView?: ConversationView | null;
+  /** The connected stream includes empty assistant rows. Static readers supply only items. */
+  queuedUserTurnIds?: ReadonlySet<string>;
   initialWindowReady?: boolean;
   /**
    * The stream is on screen. A hidden surface kept mounted under
@@ -2186,40 +2189,50 @@ const LiveTurnContext = createContext<LiveTurnContextValue | null>(null);
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
 const QueuedUserTurnIdsContext = createContext<ReadonlySet<string>>(EMPTY_STRING_SET);
 
+function streamEntry(item: ChatStreamItem) {
+  if (item.type === 'message') return item.message;
+  if (item.type === 'placeholder') return item.row;
+  return undefined;
+}
+
+// The live index includes empty replies that already claim their input before
+// the first token. Static streams use the same rules on the rows they have.
 export function collectQueuedBehindActiveAssistantIds(
-  items: readonly ChatStreamItem[]
+  rows: readonly TurnIndexRow[] | readonly ChatStreamItem[]
 ): ReadonlySet<string> {
   const queued = new Set<string>();
-  let hasUnfinishedAssistant = false;
-  for (const item of items) {
-    if (item.type === 'placeholder') {
-      if (item.row.role === 'assistant') {
-        hasUnfinishedAssistant = item.row.finished !== true && typeof item.row.endedAt !== 'number';
-      }
-      continue;
-    }
-    if (item.type !== 'message') continue;
-    const { message } = item;
-    if (message.role === 'assistant') {
-      hasUnfinishedAssistant = message.finished !== true && typeof message.endedAt !== 'number';
-      continue;
-    }
-    if (message.role !== 'user' || !hasUnfinishedAssistant) continue;
-    if (message.inputConfig?._lodyDeliveryKind === 'steer') continue;
-    if (isSessionHistoryStatusAwaitingStart(resolveSessionHistoryStatus(message))) {
-      queued.add(message.id);
+  let active = false;
+  for (const item of rows) {
+    const row = 'role' in item ? item : streamEntry(item);
+    if (row?.role === 'assistant') {
+      active = resolveActiveAssistantTurnId([row]) !== undefined;
+      if (row.userTurnId) queued.delete(row.userTurnId);
+    } else if (row?.role === 'user') {
+      const status = resolveSessionHistoryStatus(row);
+      const waiting = active && isSessionHistoryStatusAwaitingStart(status);
+      if (!waiting && status !== 'processing') continue;
+      if (row.inputConfig?._lodyDeliveryKind === 'steer') continue;
+      if (waiting) queued.add(row.id);
+      else active = true;
     }
   }
-  return queued;
+  return queued.size ? queued : EMPTY_STRING_SET;
+}
+
+function userEntry(row: ChatVirtualRow | undefined) {
+  const entry =
+    row?.type === 'placeholder' || row?.type === 'standard' ? streamEntry(row.item) : undefined;
+  return entry?.role === 'user' ? entry : undefined;
 }
 
 const isTrailingAwaitingUserRow = (row: ChatVirtualRow | undefined): boolean => {
-  if (row?.type !== 'standard' || row.item.type !== 'message') return false;
-  const { message } = row.item;
-  if (message.role !== 'user') return false;
-  if (message.inputConfig?._lodyDeliveryKind === 'steer') return false;
-  const status = resolveSessionHistoryStatus(message);
-  return status === 'pending_apply' || isSessionHistoryStatusAwaitingStart(status);
+  const entry = userEntry(row);
+  if (!entry) return false;
+  const status = resolveSessionHistoryStatus(entry);
+  return (
+    (status === 'pending_apply' || isSessionHistoryStatusAwaitingStart(status)) &&
+    entry.inputConfig?._lodyDeliveryKind !== 'steer'
+  );
 };
 
 /** Callers that do not track live sync report no live window. */
@@ -3617,6 +3630,7 @@ export const SessionChatStreamView = forwardRef<
       items,
       sessionId,
       conversationView,
+      queuedUserTurnIds: indexedQueue,
       initialWindowReady = true,
       isVisible = true,
       unreadEntry = null,
@@ -3852,29 +3866,19 @@ export const SessionChatStreamView = forwardRef<
       lastAssistantMessageId,
       messageFileDiffEntriesByTurn,
     ]);
+    const queuedUserTurnIds = useMemo(
+      () => indexedQueue ?? collectQueuedBehindActiveAssistantIds(items),
+      [indexedQueue, items]
+    );
     const lastAgentSwitchedTurnIndex = useMemo(() => {
       for (let i = items.length - 1; i >= 0; i -= 1) {
         const item = items[i];
-        if (item?.type === 'message' && isAgentSwitchedEntry(item.message)) {
-          return item.turnIndex;
-        }
-        if (item?.type === 'placeholder' && isAgentSwitchedEntry(item.row)) {
+        if (item && item.type !== 'empty' && isAgentSwitchedEntry(streamEntry(item))) {
           return item.turnIndex;
         }
       }
       return -1;
     }, [items]);
-    const queuedBehindActiveTurnKey = useMemo(() => {
-      const ids = collectQueuedBehindActiveAssistantIds(items);
-      return ids.size === 0 ? '' : [...ids].join('\n');
-    }, [items]);
-    const queuedBehindActiveTurnIds = useMemo<ReadonlySet<string>>(
-      () =>
-        queuedBehindActiveTurnKey
-          ? new Set(queuedBehindActiveTurnKey.split('\n'))
-          : EMPTY_STRING_SET,
-      [queuedBehindActiveTurnKey]
-    );
     const isScrollToLatestWorking = Boolean(agentActivityLabel && agentActivityShimmer);
     const preferFollowOnUnread =
       liveTurnActivity === 'working' ||
@@ -3893,21 +3897,8 @@ export const SessionChatStreamView = forwardRef<
       let rowKey: string | null = null;
       for (let i = virtualRows.length - 1; i >= 0; i -= 1) {
         const row = virtualRows[i]!;
-        if (
-          row.type === 'standard' &&
-          row.item.type === 'message' &&
-          row.item.message.role === 'user'
-        ) {
-          if (queuedBehindActiveTurnIds.has(row.item.message.id)) {
-            continue;
-          }
-          rowKey = row.key;
-          break;
-        }
-        if (row.type === 'placeholder' && row.item.row.role === 'user') {
-          if (queuedBehindActiveTurnIds.has(row.item.row.id)) {
-            continue;
-          }
+        const entry = userEntry(row);
+        if (entry && !queuedUserTurnIds.has(entry.id)) {
           rowKey = row.key;
           break;
         }
@@ -3917,7 +3908,7 @@ export const SessionChatStreamView = forwardRef<
         rowKey,
         synced: unreadEntry.synced,
       };
-    }, [preferFollowOnUnread, queuedBehindActiveTurnIds, unreadEntry, virtualRows]);
+    }, [preferFollowOnUnread, queuedUserTurnIds, unreadEntry, virtualRows]);
     const lastLiveAnchorRowIndex = useMemo(() => {
       let index = virtualRows.length - 1;
       while (index >= 0 && isTrailingAwaitingUserRow(virtualRows[index])) {
@@ -5160,7 +5151,7 @@ export const SessionChatStreamView = forwardRef<
         <SessionChatActionContext.Provider value={chatActionContextValue}>
           <StreamImageContexts preview={imagePreviewContextValue} sessionId={sessionId}>
             <LiveTurnContext.Provider value={liveTurnContextValue}>
-              <QueuedUserTurnIdsContext.Provider value={queuedBehindActiveTurnIds}>
+              <QueuedUserTurnIdsContext.Provider value={queuedUserTurnIds}>
                 <QuoteSourceNavigatorProvider
                   navigator={navigateToQuoteSource}
                   expandedTarget={quoteExpandedTarget}
@@ -7185,7 +7176,7 @@ const UserMessageRowView = ({
       : undefined;
   const rpcDelivered =
     !versioned && rpcDeliveredTurns.has(getRpcDeliveredTurnKey(sessionId, message.id));
-  const queuedBehindActiveTurnIds = useContext(QueuedUserTurnIdsContext);
+  const queuedUserTurnIds = useContext(QueuedUserTurnIdsContext);
   const isPendingApply = versioned
     ? evidence?.delivery === 'confirming'
     : message.status === 'pending_apply' && !rpcDelivered;
@@ -7221,7 +7212,7 @@ const UserMessageRowView = ({
     !isDeliveryUnknown &&
     !isUndelivered &&
     !isUpdateInterrupted &&
-    (versioned ? evidence?.delivery === 'waiting' : queuedBehindActiveTurnIds.has(message.id));
+    (versioned ? evidence?.delivery === 'waiting' : queuedUserTurnIds.has(message.id));
   const isSteered =
     !isPendingApply &&
     !isQueuedBehindActiveTurn &&
