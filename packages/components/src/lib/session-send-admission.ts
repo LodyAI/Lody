@@ -13,6 +13,7 @@ import {
   type MachineMeta,
 } from '@lody/shared';
 import i18next from 'i18next';
+import { v4 as uuid } from 'uuid';
 import { SessionInputNotSentError } from './session-accepted-inputs';
 import type { MachineId, SessionHistory, SessionId, SessionMeta } from '@lody/shared';
 import type { WorkspaceRuntime } from '../atoms/runtime';
@@ -21,6 +22,7 @@ import {
   prepareUserTurnWrite,
   writeUserTurn,
   type SessionSendDelivery,
+  type UserTurnSend,
 } from './session-send-delivery';
 
 /**
@@ -40,7 +42,7 @@ export async function acceptSessionUserTurn(
   attachments?: SessionAttachmentDraft[],
   onAccepted?: () => void,
   /** A composer edit replacing row `cid` instead of appending; requires `queue`. */
-  queueReplace?: { cid: string }
+  queueReplace?: UserTurnSend['queueReplace']
 ): Promise<'written' | 'pending'> {
   if (queueReplace && !queue) throw new Error('A queue edit needs its queue row');
   // Do not consume a draft into a provisional plaintext namespace that may be
@@ -119,7 +121,10 @@ export async function acceptSessionUserTurn(
     historyBackend: roostBackend ? ('roost' as const) : ('loro' as const),
   };
   const owner = await chooseInputOwner(runtime, meta, draft);
-  if (pending && (owner || unprepared || pending.hasSession(sessionId) || roostBackend)) {
+  if (
+    pending &&
+    (owner || queueReplace || unprepared || pending.hasSession(sessionId) || roostBackend)
+  ) {
     const targetMachineId = meta?.machineId;
     if (
       roostBackend &&
@@ -138,9 +143,11 @@ export async function acceptSessionUserTurn(
     // refusal so an older owner cannot consume the draft or create an empty session.
     if (roostBackend && creation)
       await prepareUserTurnWrite(runtime, { sessionId, entry, delivery, creation });
-    const routed = owner
-      ? { ...draft, owner, id: queueReplace ? owner.operationId : entry.id }
-      : draft;
+    const routed = {
+      ...draft,
+      owner,
+      id: queueReplace ? (owner?.operationId ?? uuid()) : entry.id,
+    };
     pending.enqueue(unprepared ? routed : prepareOwnerInput(routed));
     onAccepted?.();
     return 'pending';

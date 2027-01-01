@@ -62,7 +62,7 @@ export type UserTurnSend = {
    * A composer edit of an existing row: `queue` replaces the fields of row
    * `cid` under the same message id instead of appending a new row.
    */
-  queueReplace?: { cid: string };
+  queueReplace?: { cid: string; paused?: boolean; replaces?: string };
 };
 
 export type SessionSendRuntime = Pick<

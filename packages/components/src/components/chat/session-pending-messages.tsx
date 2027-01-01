@@ -42,7 +42,7 @@ import { toIntlLocale } from '@/lib/intl-locale';
 import type { SessionAttachmentDraft } from '@/lib/session-attachment-draft';
 import type { SessionNavigationTarget } from '@/lib/session-navigation';
 import type { PendingSessionSend } from '@/lib/session-pending-sends';
-import { isQueueBoundSend, localInputRevision } from '@/lib/session-send-status';
+import { isQueueBoundSend, isSavedQueueEdit, localInputRevision } from '@/lib/session-send-status';
 import { Button } from '@lody/ui/button';
 import { Progress } from '@lody/ui/progress';
 import { Spinner as LoadingSpinner } from '@lody/ui/spinner';
@@ -809,7 +809,9 @@ export function useSessionPendingMessages({
     pendingSends?.getSnapshot ?? emptySnapshot,
     emptySnapshot
   );
-  const ownerStore = sends.some((send) => send.sessionId === sessionId && send.operation)
+  const ownerStore = sends.some(
+    (send) => send.sessionId === sessionId && (send.operation || isSavedQueueEdit(send))
+  )
     ? runtime?.peekSessionStore?.(sessionId)
     : undefined;
   // A string snapshot: the view changes at token rate, the landed set rarely.
@@ -818,7 +820,8 @@ export function useSessionPendingMessages({
       ? sends
           .filter((send) => {
             if (send.sessionId !== sessionId) return false;
-            if (send.owner) return !!ownerStore && ownerInputVisible(send, ownerStore);
+            if (send.owner || isSavedQueueEdit(send))
+              return !!ownerStore && ownerInputVisible(send, ownerStore);
             const index = history.indexOf(send.id);
             return index >= 0 && history.turn(index) !== undefined;
           })

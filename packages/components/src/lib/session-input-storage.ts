@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import i18next from 'i18next';
 import {
+  isSessionQueueRevision,
   SessionQueueOperationSchema,
   sessionQueueFingerprint,
   HistoryEntryWriteSchema,
@@ -37,7 +38,7 @@ const readableSend = z.object({
   historyBackend: z.enum(['loro', 'roost']),
   owner: z.object({ operationId: z.string().min(1), leaseId: z.string().optional() }).optional(),
   operation: SessionQueueOperationSchema.optional(),
-  queueReplace: z.object({ cid: z.string().min(1) }).optional(),
+  queueReplace: z.object({ cid: z.string().min(1), paused: z.boolean().optional() }).optional(),
   entry: HistoryEntryWriteSchema,
   creation: z.record(z.string(), z.json()).optional(),
   queue: z.record(z.string(), z.json()).optional(),
@@ -62,7 +63,16 @@ const readableSend = z.object({
 const sendSchema = readableSend.superRefine((send, ctx) => {
   const op = send.operation;
   const command = op?.command;
-  if (op || send.owner || send.historyBackend !== 'roost') {
+  const edit = send.queueReplace && !send.owner && !op;
+  if (edit) {
+    if (
+      send.delivery.kind !== 'queue' ||
+      send.queue?.userTurnId !== send.entry.id ||
+      send.id === send.entry.id ||
+      isSessionQueueRevision(send.queueReplace?.cid)
+    )
+      ctx.addIssue({ code: 'custom', message: 'Invalid local queue edit' });
+  } else if (op || send.owner || send.historyBackend !== 'roost') {
     if (
       !op ||
       op.operationId !== send.owner?.operationId ||
@@ -87,7 +97,7 @@ const sendSchema = readableSend.superRefine((send, ctx) => {
     }
   }
   if (
-    (send.id !== send.entry.id && command?.action !== 'save') ||
+    (send.id !== send.entry.id && !edit && command?.action !== 'save') ||
     send.entry.role !== 'user' ||
     !send.entry.userId?.trim()
   ) {
@@ -143,18 +153,31 @@ export function createSessionInputStorage(
   const scope = [accountId, workspaceId];
   // The v1 reader rejects its entire workspace if any row has an unknown
   // version. A compound key cannot alias a v1 string, even for a custom
-  // workspace ID. Keep one database, transaction and admission counter.
+  // workspace ID. Drafts share admission order and erasure while remaining
+  // invisible to both older readers' delivery scans.
   const ownedWorkspace = [workspaceId, 2];
-  const ownedScope = [accountId, ownedWorkspace];
-  const scopes = [scope, ownedScope];
+  const editWorkspace = [workspaceId, 'edit'];
+  const deliveryScopes = [scope, [accountId, ownedWorkspace]];
+  const scopes = [...deliveryScopes, [accountId, editWorkspace]];
   const pack = (row: StoredSessionInput) =>
-    row.version === 2 ? { ...row, workspaceId: ownedWorkspace } : row;
+    row.version === 2
+      ? { ...row, workspaceId: ownedWorkspace }
+      : row.send.queueReplace
+        ? { ...row, workspaceId: editWorkspace }
+        : row;
   const unpack = (value: unknown): unknown => {
-    const row = value as { version?: unknown; workspaceId?: unknown } | null;
+    const row = value as Partial<StoredSessionInput> | null;
     const key = row?.workspaceId;
     if (!Array.isArray(key)) return row;
-    // Keep the Session identity on a damaged envelope so its FIFO stays fenced.
-    if (row?.version !== 2 || key.length !== 2 || key[0] !== workspaceId || key[1] !== 2)
+    // Keep damaged envelopes out of the delivery path.
+    if (
+      key.length !== 2 ||
+      key[0] !== workspaceId ||
+      !(
+        (key[1] === 2 && row?.version === 2) ||
+        (key[1] === 'edit' && row?.version === 1 && row.send?.queueReplace)
+      )
+    )
       return row;
     return { ...row, workspaceId };
   };
@@ -266,6 +289,11 @@ export function createSessionInputStorage(
       parsed.data.workspaceId !== workspaceId ||
       parsed.data.send.workspaceId !== workspaceId ||
       (parsed.data.version === 2) !== !!parsed.data.send.operation ||
+      (parsed.data.send.queueReplace &&
+        !parsed.data.send.owner &&
+        (parsed.data.send.entry.userId !== accountId ||
+          parsed.data.state !== 'unknown' ||
+          parsed.data.deliveryStarted)) ||
       (parsed.data.send.operation
         ? parsed.data.send.operation.userId !== accountId ||
           parsed.data.operationFingerprint !==
@@ -306,19 +334,21 @@ export function createSessionInputStorage(
   };
   const conflict = () => new Error('Stored input identity was reused across protocol versions');
   const find = async (store: IDBObjectStore, id: string) => {
-    const [legacy, owned] = await Promise.all(
+    const rows = await Promise.all(
       scopes.map((prefix) => request<unknown>(store.get([...prefix, id])))
     );
-    if (legacy !== undefined && owned !== undefined) throw conflict();
-    if (owned !== undefined) return { row: decode(unpack(owned)), key: [...ownedScope, id] };
-    if (legacy !== undefined) return { row: decode(legacy), key: [...scope, id] };
+    const index = rows.findIndex((row) => row !== undefined);
+    if (index < 0) return;
+    if (rows.some((row, i) => i !== index && row !== undefined)) throw conflict();
+    return { row: decode(unpack(rows[index])), key: [...scopes[index]!, id] };
   };
   return {
-    list: (sessionId?: string) =>
+    list: (sessionId?: string, purpose: 'all' | 'delivery' = 'all') =>
       transact('readonly', async (tx) => {
         const index = tx.objectStore(INPUTS).index('scope');
+        const selected = purpose === 'delivery' ? deliveryScopes : scopes;
         const values = await Promise.all(
-          scopes.map((prefix) => request<unknown[]>(index.getAll(prefix)))
+          selected.map((prefix) => request<unknown[]>(index.getAll(prefix)))
         );
         // A downgraded writer cannot see the other range. A reused key
         // puts both copies in doubt, even if their Sessions differ.
@@ -359,7 +389,7 @@ export function createSessionInputStorage(
       transact('readwrite', async (tx) => {
         const store = tx.objectStore(INPUTS);
         const order = tx.objectStore(ORDER);
-        // Read both versions and the order together. In a busy renderer each
+        // Read all scopes and the order together. In a busy renderer each
         // additional request after an await can cost a full render.
         const [existing, previous] = await Promise.all([
           find(store, send.id),
@@ -402,7 +432,7 @@ export function createSessionInputStorage(
                 send.operation
               ),
             }),
-          state: 'queued',
+          state: send.queueReplace && !send.owner ? 'unknown' : 'queued',
           canceled: false,
           deliveryStarted: false,
         });

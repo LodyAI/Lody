@@ -17,11 +17,13 @@ import {
 } from '@lody/shared';
 import { prepareDraftAttachments } from '../lib/session-attachment-preparation';
 import { createPendingSessionSends, type PendingSessionSend } from '../lib/session-pending-sends';
+import { isSavedQueueEdit } from '../lib/session-send-status';
 import { createWorkspaceAcceptedInputs } from '../lib/workspace-accepted-inputs';
 import type { E2eeLocalDataIdentity } from '../lib/e2ee-local-data';
 import { recordClientLog } from '../lib/client-log';
 import {
   deliverUserTurn,
+  QueueEditTargetGoneError,
   writeUserTurn,
   type SessionSendRuntime,
 } from '../lib/session-send-delivery';
@@ -74,7 +76,7 @@ export function createWorkspacePendingSends(args: {
       runtime.sendResources.withSessionStore(
         send.sessionId,
         (store) => {
-          if (send.operation) return ownerInputVisible(send, store);
+          if (send.operation || send.queueReplace) return ownerInputVisible(send, store);
           const index = store.history.indexOf(send.id);
           return index >= 0 && store.history.turn(index) !== undefined;
         },
@@ -126,8 +128,17 @@ export function createWorkspacePendingSends(args: {
             requireEncryptedRoostStreamsOwner(machine?.meta as MachineMeta | undefined);
           }
         }
-        if (!send.owner && send.historyBackend !== 'roost')
-          return writeUserTurn(runtime, send, owned);
+        const write = async () => {
+          if (!send.queueReplace) return writeUserTurn(runtime, send, owned);
+          await inputOwner.retainQueueEdit(send, owned);
+          try {
+            await writeUserTurn(runtime, send, owned);
+          } catch (error) {
+            // The draft is durable. A missing row cannot be retried in place.
+            if (!(error instanceof QueueEditTargetGoneError)) throw error;
+          }
+        };
+        if (!send.owner && send.historyBackend !== 'roost') return write();
         const predecessors = (await barriers.get(send.id)) ?? [];
         if (send.owner || !send.queue) {
           throwIfSendAborted(owned);
@@ -140,21 +151,25 @@ export function createWorkspacePendingSends(args: {
             async () => {}
           );
         }
-        return inputOwner.afterInputs(send.sessionId, predecessors, owned, async () => {
-          await writeUserTurn(runtime, send, owned);
-        });
+        return inputOwner.afterInputs(send.sessionId, predecessors, owned, write);
       }, signal),
-    deliver: (send) =>
-      send.owner || (send.historyBackend === 'roost' && !send.queue)
-        ? Promise.resolve()
-        : deliverUserTurn(runtime, send),
+    deliver: async (send) => {
+      if (send.owner || (send.historyBackend === 'roost' && !send.queue)) return;
+      if (send.queueReplace?.replaces) return inputOwner.cancel(send.queueReplace.replaces);
+      await deliverUserTurn(runtime, send);
+    },
   });
   let snapshot: readonly PendingSessionSend[] = [];
   const listeners = new Set<() => void>();
   const changed = () => {
     const merged = [
       ...new Map(
-        [...held.getSnapshot(), ...inputOwner.getSnapshot()].map((send) => [send.id, send])
+        [
+          ...held.getSnapshot(),
+          ...inputOwner
+            .getSnapshot()
+            .filter((send) => !isSavedQueueEdit(send) || !held.has(send.id)),
+        ].map((send) => [send.id, send])
       ).values(),
     ];
     const live = new Set(merged.map((send) => send.id));
@@ -192,7 +207,8 @@ export function createWorkspacePendingSends(args: {
     },
     has: (id: string) => snapshot.some((send) => send.id === id),
     ownsDelivery: inputOwner.ownsDelivery,
-    hasSession: (sessionId: string) => snapshot.some((send) => send.sessionId === sessionId),
+    hasSession: (sessionId: string) =>
+      snapshot.some((send) => send.sessionId === sessionId && !isSavedQueueEdit(send)),
     hasPendingCreation: (sessionId: string) =>
       snapshot.some((send) => send.sessionId === sessionId && send.creation),
     enqueue(send: Parameters<typeof held.enqueue>[0]) {
@@ -225,7 +241,8 @@ export function createWorkspacePendingSends(args: {
     },
     retry(id: string) {
       // Prepared sends remain held until the durable input finishes delivery.
-      if (inputOwner.getSnapshot().some((input) => input.id === id)) inputOwner.retry(id);
+      if (inputOwner.getSnapshot().some((input) => input.id === id && !isSavedQueueEdit(input)))
+        inputOwner.retry(id);
       else held.retry(id);
     },
     cancel: (id: string) =>
