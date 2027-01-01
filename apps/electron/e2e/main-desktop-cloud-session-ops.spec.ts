@@ -468,28 +468,42 @@ test('main desktop cloud session ops: startup health, model switch, draft restar
     const runConfigTrigger = page.getByTestId('run-config-trigger')
     await expect(runConfigTrigger).toBeVisible({ timeout: 10000 })
     await runConfigTrigger.click()
-    const menuContent = await page
+    const runConfigMenu = page
       .locator('[role="menu"], [role="dialog"], [data-radix-popper-content-wrapper]')
       .first()
+    await expect(runConfigMenu).toBeVisible({ timeout: 8000 })
+    const menuContent = await runConfigMenu
       .textContent({ timeout: 5000 })
       .catch(() => '(no menu text)')
     console.log('[session-ops] run-config menu text:', JSON.stringify(menuContent))
 
-    const standardItem = page.getByText('Scripted Standard', { exact: false }).first()
-    if (await standardItem.isVisible().catch(() => false)) {
-      await standardItem.click()
-      const quickOption = page.getByText('Scripted Quick', { exact: true }).first()
-      await expect(quickOption).toBeVisible({ timeout: 5000 })
-      await quickOption.click()
-      console.log('[session-ops] model switched: Scripted Standard -> Scripted Quick')
-    } else {
-      console.log('[session-ops] Scripted Standard NOT visible in run-config menu')
-    }
-    const normalItem = page.getByText('Normal', { exact: true }).first()
-    await expect(normalItem).toBeVisible({ timeout: 5000 })
+    const standardItem = runConfigMenu.getByText('Scripted Standard', { exact: false }).first()
+    await expect(standardItem).toBeVisible({ timeout: 8000 })
+    await standardItem.click()
+    const quickOption = page
+      .locator('[role="menu"], [role="dialog"], [data-radix-popper-content-wrapper]')
+      .getByText('Scripted Quick', { exact: true })
+      .first()
+    await expect(quickOption).toBeVisible({ timeout: 8000 })
+    await quickOption.click()
+    await page.keyboard.press('Escape')
+    await page.keyboard.press('Escape')
+    console.log('[session-ops] model switched: Scripted Standard -> Scripted Quick')
+    await runConfigTrigger.click()
+    await expect(runConfigMenu).toBeVisible({ timeout: 8000 })
+    const normalItem = runConfigMenu.getByText('Normal', { exact: true }).first()
+    await expect(normalItem).toBeVisible({ timeout: 8000 })
+    await normalItem.hover()
     await normalItem.click()
-    const briefOption = page.getByText('Brief', { exact: true }).first()
-    await expect(briefOption).toBeVisible({ timeout: 5000 })
+    const briefOption = page
+      .getByRole('menuitemradio', { name: 'Brief' })
+      .or(
+        page
+          .locator('[role="menu"], [role="dialog"], [data-radix-popper-content-wrapper]')
+          .getByText('Brief', { exact: true })
+      )
+      .first()
+    await expect(briefOption).toBeVisible({ timeout: 8000 })
     await briefOption.click()
     await page.keyboard.press('Escape')
     await page.keyboard.press('Escape')
