@@ -119,8 +119,8 @@ const builtinAcpTitleOwnership = (
     : 'none';
 
 /**
- * Except for builtin Codex, advertised ownership or legacy builtin identity means Lody never
- * starts its isolated title agent for them and hides the title-generation config
+ * Except for builtin Codex and Sorbet, advertised ownership or legacy builtin identity means
+ * Lody never starts its isolated title agent for them and hides the title-generation config
  * from their agent settings.
  *
  * A runtime override revokes only the identity fallback; an advertised capability
@@ -139,7 +139,7 @@ export const acpOwnsSessionTitleGeneration = (
   runtimeOverrides?: BuiltinRuntimeOverrides,
   sessionTitle?: boolean
 ): boolean =>
-  !(cliType === 'builtin' && agentType === 'codex') &&
+  !(cliType === 'builtin' && (agentType === 'codex' || agentType === 'sorbet')) &&
   (sessionTitle === true ||
     (!hasBuiltinRuntimeOverrideValues(runtimeOverrides) &&
       builtinAcpTitleOwnership(cliType, agentType) !== 'none'));

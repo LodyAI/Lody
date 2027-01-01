@@ -550,7 +550,7 @@ commands; understood models and other capability fields remain readable.
 
 ### Session titles
 
-Except for builtin Codex, Providers advertising Core `agentCapabilities._meta.lody.sessionTitle: { version: 1 }`
+Except for builtin Codex and Sorbet, Providers advertising Core `agentCapabilities._meta.lody.sessionTitle: { version: 1 }`
 own automatic title generation. After the main ACP session initializes, dispatch
 uses its live capability to skip `title-generator.ts`; capability cache freshness
 cannot cause a duplicate process on the first launch. Probes and normal session
@@ -579,6 +579,12 @@ naming turn. Main conversation settings and Provider authentication are preserve
 After startup, Codex title configuration and prompting have a five-minute deadline;
 expiry aborts the request, attempts to terminate its isolated process tree and uses the existing
 prompt-derived fallback. [Ownership and limits](../../../../.agents/notes/implemented/architecture/2026-10-10-codex-client-titles.md).
+
+Builtin Sorbet (`Lody Agent`) also always uses `title-generator.ts`, including with an old
+title capability cache. Lody passes `--no-session-title` in its shared builtin launch spec so
+Sorbet does not advertise `sessionTitle` or summarize Role/Config prefixes into titles, and
+Lody ignores any `generated` title pushes from builtin Sorbet while still accepting `explicit`
+renames.
 
 On-demand title regeneration (`session/generate-title`) reuses the same isolated scratch ACP
 session path for every provider, even when the provider owns built-in first-turn titles. It
