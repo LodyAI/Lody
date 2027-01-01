@@ -151,7 +151,11 @@ async function createSoakProxy(listenPort: number, targetPort: () => number): Pr
   const summarizeBody = (urlPath: string, body: Buffer): string => {
     if (!body.length) return ''
     const text = body.toString('utf8')
-    if (urlPath.includes('/api/query') || urlPath.includes('/api/mutation') || urlPath.includes('/api/action')) {
+    if (
+      urlPath.includes('/api/query') ||
+      urlPath.includes('/api/mutation') ||
+      urlPath.includes('/api/action')
+    ) {
       try {
         const parsed = JSON.parse(text) as { path?: string; args?: unknown }
         if (typeof parsed.path === 'string') return parsed.path
@@ -178,11 +182,24 @@ async function createSoakProxy(listenPort: number, targetPort: () => number): Pr
     }
     const forward = (body?: Buffer) => {
       if (shouldCapture) {
+        let detail = body ? summarizeBody(urlPath, body) : ''
+        if (urlPath.includes('/api/auth/get-session')) {
+          const hdrs = {
+            origin: req.headers.origin ?? null,
+            referer: req.headers.referer ?? null,
+            ua: req.headers['user-agent'] ?? null,
+            sfs: req.headers['sec-fetch-site'] ?? null,
+            auth: Boolean(req.headers.authorization),
+            cookie: Boolean(req.headers.cookie),
+            acrm: req.headers['access-control-request-method'] ?? null
+          }
+          detail = JSON.stringify(hdrs)
+        }
         idleRequests.push({
           ts: new Date().toISOString(),
           method: req.method ?? 'GET',
           path: urlPath,
-          detail: body ? summarizeBody(urlPath, body) : ''
+          detail
         })
       }
       const upstream = httpRequest(
@@ -400,7 +417,9 @@ async function readDaemonTraceLines(dataDir: string): Promise<string[]> {
   const root = join(dataDir, 'logs')
   if (!existsSync(root)) return []
   const files = (await readdir(root)).filter((name) => /^daemon-.*\.jsonl$/.test(name)).sort()
-  const parts = await Promise.all(files.map((name) => readFile(join(root, name), 'utf8').catch(() => '')))
+  const parts = await Promise.all(
+    files.map((name) => readFile(join(root, name), 'utf8').catch(() => ''))
+  )
   return parts.join('').split('\n').filter(Boolean)
 }
 
@@ -424,7 +443,8 @@ function countActiveWatches(lines: string[]): WatchStats {
         fields?: Record<string, unknown>
       }
       if (rec.message !== 'rpc completed') continue
-      const method = (typeof rec.method === 'string' && rec.method) || String(rec.fields?.method ?? '')
+      const method =
+        (typeof rec.method === 'string' && rec.method) || String(rec.fields?.method ?? '')
       if (method === 'view/watch') opened += 1
       else if (method === 'watch/close') closed += 1
       else if (method === 'workspace/detach') detached += 1
@@ -589,7 +609,8 @@ test('main desktop cloud soak test (configurable duration)', async () => {
   const { Flock, LoroDoc } = await import('../../../cli-rs/parity-e2e/harness.mts')
   const { streamsSnapshotCodec } =
     await import('../../../../packages/shared/src/streams-snapshot-codec.ts')
-  const streamsFlock = await import('../../../cli/node_modules/@loro-dev/streams-crdt/dist/flock.js')
+  const streamsFlock =
+    await import('../../../cli/node_modules/@loro-dev/streams-crdt/dist/flock.js')
   const streamsLoro = await import('../../../cli/node_modules/@loro-dev/streams-crdt/dist/loro.js')
 
   const outDir = process.env.LODY_SOAK_OUTPUT_DIR?.trim() || test.info().outputPath('soak')
@@ -599,14 +620,36 @@ test('main desktop cloud soak test (configurable duration)', async () => {
   const reportJsonPath = join(outDir, 'soak-report.json')
 
   const sampleHeaders = [
-    'idx', 'tsIso', 'elapsedSec', 'phase',
-    'jsHeapUsedMb', 'jsHeapTotalMb',
-    'electronRssMb', 'electronThreads', 'electronFds', 'electronCpuPct',
-    'appServerPid', 'appServerRssMb', 'appServerThreads', 'appServerFds', 'appServerCpuPct',
-    'daemonPid', 'daemonRssMb', 'daemonThreads', 'daemonFds', 'daemonCpuPct',
-    'activeWatches', 'watchOpenedTotal', 'watchClosedTotal', 'watchDetachTotal',
-    'desktopDataDirMb', 'desktopLogsDirMb', 'remoteDataDirMb', 'remoteLogsDirMb',
-    'httpReqDelta', 'wsUpgradeDelta'
+    'idx',
+    'tsIso',
+    'elapsedSec',
+    'phase',
+    'jsHeapUsedMb',
+    'jsHeapTotalMb',
+    'electronRssMb',
+    'electronThreads',
+    'electronFds',
+    'electronCpuPct',
+    'appServerPid',
+    'appServerRssMb',
+    'appServerThreads',
+    'appServerFds',
+    'appServerCpuPct',
+    'daemonPid',
+    'daemonRssMb',
+    'daemonThreads',
+    'daemonFds',
+    'daemonCpuPct',
+    'activeWatches',
+    'watchOpenedTotal',
+    'watchClosedTotal',
+    'watchDetachTotal',
+    'desktopDataDirMb',
+    'desktopLogsDirMb',
+    'remoteDataDirMb',
+    'remoteLogsDirMb',
+    'httpReqDelta',
+    'wsUpgradeDelta'
   ]
   const opHeaders = ['tsIso', 'elapsedSec', 'round', 'op', 'target', 'durationMs', 'ok', 'note']
   await writeFile(samplesCsvPath, `${sampleHeaders.join(',')}\n`, 'utf8')
@@ -678,7 +721,7 @@ test('main desktop cloud soak test (configurable duration)', async () => {
 
   const cpuPct = (prev: number | null, cur: number | null, elapsedSec: number): number | null => {
     if (prev === null || cur === null || elapsedSec <= 0) return null
-    return Math.round((((cur - prev) / CLK_TCK) / elapsedSec) * 10000) / 100
+    return Math.round(((cur - prev) / CLK_TCK / elapsedSec) * 10000) / 100
   }
 
   const takeSample = async (phase = currentPhase): Promise<SampleRow> => {
@@ -693,24 +736,35 @@ test('main desktop cloud soak test (configurable duration)', async () => {
     if (cdp) {
       try {
         await cdp.send('HeapProfiler.collectGarbage')
-        const usage = (await cdp.send('Runtime.getHeapUsage')) as { usedSize: number; totalSize: number }
+        const usage = (await cdp.send('Runtime.getHeapUsage')) as {
+          usedSize: number
+          totalSize: number
+        }
         jsHeapUsedMb = Math.round((usage.usedSize / (1024 * 1024)) * 100) / 100
         jsHeapTotalMb = Math.round((usage.totalSize / (1024 * 1024)) * 100) / 100
       } catch {
         // window closing or transient CDP error
       }
     }
-    const [eStat, aStat, dStat, traceLines, desktopDataDirMb, desktopLogsDirMb, remoteDataDirMb, remoteLogsDirMb] =
-      await Promise.all([
-        readProcStat(electronPid),
-        readProcStat(appServerPid),
-        readProcStat(daemonPid),
-        readDaemonTraceLines(dataDir),
-        dirSizeMb(dataDir),
-        dirSizeMb(join(dataDir, 'logs')),
-        dirSizeMb(server.dataDir),
-        dirSizeMb(join(server.dataDir, 'logs'))
-      ])
+    const [
+      eStat,
+      aStat,
+      dStat,
+      traceLines,
+      desktopDataDirMb,
+      desktopLogsDirMb,
+      remoteDataDirMb,
+      remoteLogsDirMb
+    ] = await Promise.all([
+      readProcStat(electronPid),
+      readProcStat(appServerPid),
+      readProcStat(daemonPid),
+      readDaemonTraceLines(dataDir),
+      dirSizeMb(dataDir),
+      dirSizeMb(join(dataDir, 'logs')),
+      dirSizeMb(server.dataDir),
+      dirSizeMb(join(server.dataDir, 'logs'))
+    ])
     const counts = proxy.drainCounts()
     const row: SampleRow = {
       idx: sampleIdx++,
@@ -749,7 +803,12 @@ test('main desktop cloud soak test (configurable duration)', async () => {
       httpReqDelta: counts.http,
       wsUpgradeDelta: counts.ws
     }
-    prevCpu = { ts: now, electron: eStat.cpuTicks, appServer: aStat.cpuTicks, daemon: dStat.cpuTicks }
+    prevCpu = {
+      ts: now,
+      electron: eStat.cpuTicks,
+      appServer: aStat.cpuTicks,
+      daemon: dStat.cpuTicks
+    }
     samples.push(row)
     await appendFile(
       samplesCsvPath,
@@ -787,14 +846,23 @@ test('main desktop cloud soak test (configurable duration)', async () => {
       'utf8'
     )
     if (!ok) {
-      anomalies.push({ ts: rec.tsIso, phase: currentPhase, op, message: `${target ?? ''}: ${note ?? 'failed'}` })
-      console.warn(`[SOAK ANOMALY] ${currentPhase} r=${round} ${op} ${target ?? ''} (${rec.durationMs}ms): ${note ?? ''}`)
+      anomalies.push({
+        ts: rec.tsIso,
+        phase: currentPhase,
+        op,
+        message: `${target ?? ''}: ${note ?? 'failed'}`
+      })
+      console.warn(
+        `[SOAK ANOMALY] ${currentPhase} r=${round} ${op} ${target ?? ''} (${rec.durationMs}ms): ${note ?? ''}`
+      )
     }
   }
 
   try {
     // --- 1. Seed 2,000 sessions + 10k Roost + 1k Roost + 1k Loro + 36 active sessions ---
-    console.log(`[SOAK] Seeding workspace: sessions=${TOTAL_SESSIONS}, large=${LARGE_ROOST_MESSAGES}, med=${MEDIUM_MESSAGES}, soak=${SOAK_MINUTES}m, idle=${IDLE_MINUTES}m, outDir=${outDir}`)
+    console.log(
+      `[SOAK] Seeding workspace: sessions=${TOTAL_SESSIONS}, large=${LARGE_ROOST_MESSAGES}, med=${MEDIUM_MESSAGES}, soak=${SOAK_MINUTES}m, idle=${IDLE_MINUTES}m, outDir=${outDir}`
+    )
     const streamAuth = async () => 'parity-cloud-streams-token'
     const metaStreamUrl = `${server.riverrunOrigin}/ds/lody/${encodeURIComponent(`${workspaceId}:meta`)}`
     const primaryProject = {
@@ -832,7 +900,10 @@ test('main desktop cloud soak test (configurable duration)', async () => {
             const chunks: Buffer[] = []
             res.on('data', (c: Buffer) => chunks.push(c))
             res.on('end', () =>
-              resolveReq({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') })
+              resolveReq({
+                status: res.statusCode ?? 0,
+                body: Buffer.concat(chunks).toString('utf8')
+              })
             )
           }
         )
@@ -842,11 +913,16 @@ test('main desktop cloud soak test (configurable duration)', async () => {
       })
       const lines = raw.body.trim().split('\n').filter(Boolean)
       const last = lines.length
-        ? (JSON.parse(lines.at(-1)!) as { success?: boolean; responses?: Array<{ success?: boolean }> })
+        ? (JSON.parse(lines.at(-1)!) as {
+            success?: boolean
+            responses?: Array<{ success?: boolean }>
+          })
         : null
       const ok = last?.success === true || last?.responses?.at(-1)?.success === true
       if (raw.status !== 200 || !ok) {
-        throw new Error(`copy_history failed for ${sessionId}: ${raw.status} ${raw.body.slice(0, 400)}`)
+        throw new Error(
+          `copy_history failed for ${sessionId}: ${raw.status} ${raw.body.slice(0, 400)}`
+        )
       }
     }
 
@@ -864,7 +940,9 @@ test('main desktop cloud soak test (configurable duration)', async () => {
           authorization: `Bearer ${await streamAuth()}`
         }
       })
-      expect(ensureResp.status === 200 || ensureResp.status === 201 || ensureResp.status === 409).toBe(true)
+      expect(
+        ensureResp.status === 200 || ensureResp.status === 201 || ensureResp.status === 409
+      ).toBe(true)
       await ensureResp.arrayBuffer()
       const crdt = new streamsLoro.StreamsCrdt({
         streamUrl: loroUrl,
@@ -904,12 +982,25 @@ test('main desktop cloud soak test (configurable duration)', async () => {
       for (const [k, v] of Object.entries(fields)) flock.set(['m', room, k], v)
     }
 
-    const activeRoostIds = Array.from({ length: ACTIVE_ROOST_COUNT }, (_, i) => `soak-roost-${String(i).padStart(2, '0')}`)
-    const activeLoroIds = Array.from({ length: ACTIVE_LORO_COUNT }, (_, i) => `soak-loro-${String(i).padStart(2, '0')}`)
+    const activeRoostIds = Array.from(
+      { length: ACTIVE_ROOST_COUNT },
+      (_, i) => `soak-roost-${String(i).padStart(2, '0')}`
+    )
+    const activeLoroIds = Array.from(
+      { length: ACTIVE_LORO_COUNT },
+      (_, i) => `soak-loro-${String(i).padStart(2, '0')}`
+    )
     const largeStartMs = nowBaseMs + (TOTAL_SESSIONS + 50) * 60_000
 
     await writeMetaBatch((flock) => {
-      const addHeadline = (id: string, title: string, backend: 'roost' | 'loro', msgCount: number, pinned: boolean, offsetSec: number) => {
+      const addHeadline = (
+        id: string,
+        title: string,
+        backend: 'roost' | 'loro',
+        msgCount: number,
+        pinned: boolean,
+        offsetSec: number
+      ) => {
         const lastMs = largeStartMs + (msgCount - 1 + offsetSec) * 1000
         writeSession(flock, id, {
           id,
@@ -937,8 +1028,12 @@ test('main desktop cloud soak test (configurable duration)', async () => {
       addHeadline(LARGE_ROOST_ID, 'Soak Large Roost 10k', 'roost', LARGE_ROOST_MESSAGES, true, 100)
       addHeadline(MED_ROOST_ID, 'Soak Medium Roost 1k', 'roost', MEDIUM_MESSAGES, true, 90)
       addHeadline(MED_LORO_ID, 'Soak Medium Loro 1k', 'loro', MEDIUM_MESSAGES, true, 80)
-      activeRoostIds.forEach((id, i) => addHeadline(id, `Soak Active Roost ${i}`, 'roost', SMALL_MESSAGES, i < 2, 70 - i))
-      activeLoroIds.forEach((id, i) => addHeadline(id, `Soak Active Loro ${i}`, 'loro', SMALL_MESSAGES, i < 2, 40 - i))
+      activeRoostIds.forEach((id, i) =>
+        addHeadline(id, `Soak Active Roost ${i}`, 'roost', SMALL_MESSAGES, i < 2, 70 - i)
+      )
+      activeLoroIds.forEach((id, i) =>
+        addHeadline(id, `Soak Active Loro ${i}`, 'loro', SMALL_MESSAGES, i < 2, 40 - i)
+      )
     })
 
     // Wait for remote daemon to pick up the headline metas, then seed Roost histories.
@@ -948,7 +1043,13 @@ test('main desktop cloud soak test (configurable duration)', async () => {
           try {
             await copyHistory(
               LARGE_ROOST_ID,
-              buildBatch({ start: 0, count: Math.min(ROOST_BATCH_SIZE, LARGE_ROOST_MESSAGES), userId, baseMs: largeStartMs, prefix: LARGE_ROOST_ID })
+              buildBatch({
+                start: 0,
+                count: Math.min(ROOST_BATCH_SIZE, LARGE_ROOST_MESSAGES),
+                userId,
+                baseMs: largeStartMs,
+                prefix: LARGE_ROOST_ID
+              })
             )
             return 'ok'
           } catch (err) {
@@ -961,13 +1062,25 @@ test('main desktop cloud soak test (configurable duration)', async () => {
     for (let start = ROOST_BATCH_SIZE; start < LARGE_ROOST_MESSAGES; start += ROOST_BATCH_SIZE) {
       await copyHistory(
         LARGE_ROOST_ID,
-        buildBatch({ start, count: Math.min(ROOST_BATCH_SIZE, LARGE_ROOST_MESSAGES - start), userId, baseMs: largeStartMs, prefix: LARGE_ROOST_ID })
+        buildBatch({
+          start,
+          count: Math.min(ROOST_BATCH_SIZE, LARGE_ROOST_MESSAGES - start),
+          userId,
+          baseMs: largeStartMs,
+          prefix: LARGE_ROOST_ID
+        })
       )
     }
     for (let start = 0; start < MEDIUM_MESSAGES; start += ROOST_BATCH_SIZE) {
       await copyHistory(
         MED_ROOST_ID,
-        buildBatch({ start, count: Math.min(ROOST_BATCH_SIZE, MEDIUM_MESSAGES - start), userId, baseMs: largeStartMs, prefix: MED_ROOST_ID })
+        buildBatch({
+          start,
+          count: Math.min(ROOST_BATCH_SIZE, MEDIUM_MESSAGES - start),
+          userId,
+          baseMs: largeStartMs,
+          prefix: MED_ROOST_ID
+        })
       )
     }
     for (const id of activeRoostIds) {
@@ -978,7 +1091,13 @@ test('main desktop cloud soak test (configurable duration)', async () => {
     }
     await writeLoroHistory(
       MED_LORO_ID,
-      buildBatch({ start: 0, count: MEDIUM_MESSAGES, userId, baseMs: largeStartMs, prefix: MED_LORO_ID })
+      buildBatch({
+        start: 0,
+        count: MEDIUM_MESSAGES,
+        userId,
+        baseMs: largeStartMs,
+        prefix: MED_LORO_ID
+      })
     )
     for (const id of activeLoroIds) {
       await writeLoroHistory(
@@ -1091,10 +1210,11 @@ test('main desktop cloud soak test (configurable duration)', async () => {
     const invoke = <T = unknown>(channel: string, ...args: unknown[]): Promise<T> =>
       page!.evaluate(
         ({ ch, a }) =>
-          (window as unknown as { ipc: { invoke: (c: string, ...x: unknown[]) => Promise<unknown> } }).ipc.invoke(
-            ch,
-            ...a
-          ),
+          (
+            window as unknown as {
+              ipc: { invoke: (c: string, ...x: unknown[]) => Promise<unknown> }
+            }
+          ).ipc.invoke(ch, ...a),
         { ch: channel, a: args }
       ) as Promise<T>
 
@@ -1166,6 +1286,71 @@ test('main desktop cloud soak test (configurable duration)', async () => {
       activeRoostIds[1]!
     ]
 
+    const captureHeapSnapshot = async (label: string) => {
+      if (process.env.LODY_SOAK_HEAP_SNAPSHOTS !== '1' || !cdp) return
+      const snapPath = join(outDir, `heap-${label}.heapsnapshot`)
+      const chunks: string[] = []
+      const onChunk = (ev: { chunk?: string }) => {
+        if (typeof ev.chunk === 'string') chunks.push(ev.chunk)
+      }
+      try {
+        await cdp.send('HeapProfiler.enable')
+        await cdp.send('HeapProfiler.collectGarbage')
+        await cdp.send('HeapProfiler.collectGarbage')
+        cdp.on('HeapProfiler.addHeapSnapshotChunk', onChunk)
+        await cdp.send('HeapProfiler.takeHeapSnapshot', { reportProgress: false })
+        await writeFile(snapPath, chunks.join(''), 'utf8')
+        console.log(
+          `[SOAK] Heap snapshot written: ${snapPath} (${Math.round((chunks.reduce((n, s) => n + s.length, 0) / 1024 / 1024) * 10) / 10} MB)`
+        )
+      } catch (err) {
+        console.warn(`[SOAK] Heap snapshot ${label} failed:`, err)
+      } finally {
+        cdp.off('HeapProfiler.addHeapSnapshotChunk', onChunk)
+        await cdp.send('HeapProfiler.disable').catch(() => undefined)
+      }
+    }
+
+    const dumpStreamFailure = async (label: string, sid: string, needle: string, token: string) => {
+      try {
+        const dom = await page!.evaluate(
+          ({ needleText, sessionId }) => {
+            const vp = document.querySelector(
+              '[data-conversation-scroll-engine]'
+            ) as HTMLElement | null
+            const text = vp?.textContent ?? ''
+            const turns = vp ? vp.querySelectorAll('[data-conversation-turn-id]').length : 0
+            const ready = document.querySelector(
+              `[data-window-session-stream-ready="${sessionId}"]`
+            )
+            return {
+              hasViewport: Boolean(vp),
+              hasReadyAttr: Boolean(ready),
+              turns,
+              inTextContent: text.includes(needleText),
+              tailText: text.slice(-240).replace(/\s+/g, ' '),
+              scrollTop: vp?.scrollTop ?? null,
+              scrollHeight: vp?.scrollHeight ?? null,
+              clientHeight: vp?.clientHeight ?? null,
+              url: location.hash
+            }
+          },
+          { needleText: needle, sessionId: sid }
+        )
+        const acpRaw = await readFile(server.acpEventLogPath, 'utf8').catch(() => '')
+        const acpHits = acpRaw
+          .split('\n')
+          .filter((l) => l.includes(token))
+          .slice(-5)
+        const dTrace = (await readDaemonTraceLines(dataDir)).slice(-12)
+        const diag = { label, sid, needle, token, dom, acpHits, recentDesktopTrace: dTrace }
+        console.log(`[SOAK DIAG] ${JSON.stringify(diag)}`)
+        return JSON.stringify(diag).slice(0, 1200)
+      } catch (err) {
+        return `diag-failed:${err instanceof Error ? err.message : String(err)}`
+      }
+    }
+
     // --- 3. Fixed-set cycle PRE-check ---
     currentPhase = 'cycle_pre'
     for (let r = 0; r < CYCLE_ROUNDS; r += 1) {
@@ -1175,11 +1360,19 @@ test('main desktop cloud soak test (configurable duration)', async () => {
           await navigateSession(sid)
           await recordOp(r, 'cycle_pre_switch', sid, t0, true)
         } catch (err) {
-          await recordOp(r, 'cycle_pre_switch', sid, t0, false, err instanceof Error ? err.message : String(err))
+          await recordOp(
+            r,
+            'cycle_pre_switch',
+            sid,
+            t0,
+            false,
+            err instanceof Error ? err.message : String(err)
+          )
         }
       }
       await takeSample('cycle_pre')
     }
+    await captureHeapSnapshot('pre')
 
     // --- 4. Main soak loop ---
     currentPhase = 'soak'
@@ -1213,7 +1406,14 @@ test('main desktop cloud soak test (configurable duration)', async () => {
           await navigateSession(sid)
           await recordOp(round, 'switch_session', sid, t0, true)
         } catch (err) {
-          await recordOp(round, 'switch_session', sid, t0, false, err instanceof Error ? err.message : String(err))
+          await recordOp(
+            round,
+            'switch_session',
+            sid,
+            t0,
+            false,
+            err instanceof Error ? err.message : String(err)
+          )
         }
         await maybeSample()
       }
@@ -1221,7 +1421,11 @@ test('main desktop cloud soak test (configurable duration)', async () => {
       // Op 2: Send + streaming reply (alternating Roost active, Roost 10k, Loro active).
       {
         const sendSid =
-          round % 3 === 0 ? LARGE_ROOST_ID : round % 3 === 1 ? activeRoostIds[round % 10]! : activeLoroIds[round % 10]!
+          round % 3 === 0
+            ? LARGE_ROOST_ID
+            : round % 3 === 1
+              ? activeRoostIds[round % 10]!
+              : activeLoroIds[round % 10]!
         const token = `soak-send-r${round}-${randomUUID().slice(0, 6)}`
         const rel = `rel-${randomUUID().slice(0, 6)}`
         const hold = join(tmpRoot, `soak-hold-${randomUUID()}`)
@@ -1232,15 +1436,32 @@ test('main desktop cloud soak test (configurable duration)', async () => {
           await expect(sendBtn).toBeEnabled({ timeout: 20000 })
           await sendBtn.click()
           expectedReplyTokens.set(token, { sid: sendSid, kind: 'send' })
-          await expect(viewport.getByText(`[MARK:${token}]`, { exact: false }).first()).toBeVisible({ timeout: 20000 })
+          await expect(viewport.getByText(`[MARK:${token}]`, { exact: false }).first()).toBeVisible(
+            { timeout: 20000 }
+          )
           await expect.poll(() => existsSync(join(hold, 'entered')), { timeout: 60000 }).toBe(true)
           await writeAtomic(join(hold, 'release'), rel)
-          await expect(viewport.getByText(`Hold released: ${rel}`, { exact: false }).first()).toBeVisible({ timeout: 60000 })
+          await expect(
+            viewport.getByText(`Hold released: ${rel}`, { exact: false }).first()
+          ).toBeVisible({ timeout: 60000 })
           await expect(stopBtn).toBeHidden({ timeout: 30000 })
           await recordOp(round, 'send_stream', sendSid, t0, true)
         } catch (err) {
           await writeAtomic(join(hold, 'release'), rel).catch(() => undefined)
-          await recordOp(round, 'send_stream', sendSid, t0, false, err instanceof Error ? err.message : String(err))
+          const diag = await dumpStreamFailure(
+            `send_stream-r${round}`,
+            sendSid,
+            `Hold released: ${rel}`,
+            token
+          )
+          await recordOp(
+            round,
+            'send_stream',
+            sendSid,
+            t0,
+            false,
+            `${err instanceof Error ? err.message : String(err)} | ${diag}`
+          )
         }
         await maybeSample()
       }
@@ -1265,7 +1486,14 @@ test('main desktop cloud soak test (configurable duration)', async () => {
           await recordOp(round, 'stop_stream', sid, t0, true)
         } catch (err) {
           await writeAtomic(join(hold, 'release'), 'err-release').catch(() => undefined)
-          await recordOp(round, 'stop_stream', sid, t0, false, err instanceof Error ? err.message : String(err))
+          await recordOp(
+            round,
+            'stop_stream',
+            sid,
+            t0,
+            false,
+            err instanceof Error ? err.message : String(err)
+          )
         }
         await maybeSample()
       }
@@ -1291,13 +1519,25 @@ test('main desktop cloud soak test (configurable duration)', async () => {
           expectedReplyTokens.set(t2, { sid, kind: 'queue' })
           await page.waitForTimeout(400)
           await writeAtomic(join(hold, 'release'), rel)
-          await expect(viewport.getByText(`Hold released: ${rel}`, { exact: false }).first()).toBeVisible({ timeout: 60000 })
-          await expect(viewport.getByText(`[MARK:${t2}]`, { exact: false }).first()).toBeVisible({ timeout: 45000 })
+          await expect(
+            viewport.getByText(`Hold released: ${rel}`, { exact: false }).first()
+          ).toBeVisible({ timeout: 60000 })
+          await expect(viewport.getByText(`[MARK:${t2}]`, { exact: false }).first()).toBeVisible({
+            timeout: 45000
+          })
           await expect(stopBtn).toBeHidden({ timeout: 30000 })
           await recordOp(round, 'queue_drain', sid, t0, true)
         } catch (err) {
           await writeAtomic(join(hold, 'release'), rel).catch(() => undefined)
-          await recordOp(round, 'queue_drain', sid, t0, false, err instanceof Error ? err.message : String(err))
+          const diag = await dumpStreamFailure(`queue_drain-r${round}`, sid, `[MARK:${t2}]`, t2)
+          await recordOp(
+            round,
+            'queue_drain',
+            sid,
+            t0,
+            false,
+            `${err instanceof Error ? err.message : String(err)} | ${diag}`
+          )
         }
         await maybeSample()
       }
@@ -1318,7 +1558,14 @@ test('main desktop cloud soak test (configurable duration)', async () => {
           }
           await recordOp(round, 'paginate_older', sid, t0, true)
         } catch (err) {
-          await recordOp(round, 'paginate_older', sid, t0, false, err instanceof Error ? err.message : String(err))
+          await recordOp(
+            round,
+            'paginate_older',
+            sid,
+            t0,
+            false,
+            err instanceof Error ? err.message : String(err)
+          )
         }
         await maybeSample()
       }
@@ -1329,7 +1576,9 @@ test('main desktop cloud soak test (configurable duration)', async () => {
         const t0 = performance.now()
         try {
           await page.keyboard.press('Control+k')
-          const input = page.locator('[role="dialog"] input, input[placeholder*="Search" i]').first()
+          const input = page
+            .locator('[role="dialog"] input, input[placeholder*="Search" i]')
+            .first()
           await expect(input).toBeVisible({ timeout: 8000 })
           await input.fill(needle)
           await expect(
@@ -1339,7 +1588,14 @@ test('main desktop cloud soak test (configurable duration)', async () => {
           await recordOp(round, 'search_title', needle, t0, true)
         } catch (err) {
           await page.keyboard.press('Escape').catch(() => undefined)
-          await recordOp(round, 'search_title', needle, t0, false, err instanceof Error ? err.message : String(err))
+          await recordOp(
+            round,
+            'search_title',
+            needle,
+            t0,
+            false,
+            err instanceof Error ? err.message : String(err)
+          )
         }
         await maybeSample()
       }
@@ -1351,7 +1607,9 @@ test('main desktop cloud soak test (configurable duration)', async () => {
         try {
           const beforeCount = app.windows().length
           await invoke('app.openWindow', { workspace: workspaceSlug, sessionId: sid })
-          await expect.poll(() => app!.windows().length, { timeout: 20000 }).toBeGreaterThan(beforeCount)
+          await expect
+            .poll(() => app!.windows().length, { timeout: 20000 })
+            .toBeGreaterThan(beforeCount)
           const win2 = app.windows().at(-1)!
           await win2.waitForLoadState('domcontentloaded', { timeout: 30000 }).catch(() => undefined)
           await win2.waitForTimeout(800)
@@ -1359,7 +1617,14 @@ test('main desktop cloud soak test (configurable duration)', async () => {
           await expect.poll(() => app!.windows().length, { timeout: 15000 }).toBe(beforeCount)
           await recordOp(round, 'second_window', sid, t0, true)
         } catch (err) {
-          await recordOp(round, 'second_window', sid, t0, false, err instanceof Error ? err.message : String(err))
+          await recordOp(
+            round,
+            'second_window',
+            sid,
+            t0,
+            false,
+            err instanceof Error ? err.message : String(err)
+          )
         }
         await maybeSample()
       }
@@ -1370,15 +1635,26 @@ test('main desktop cloud soak test (configurable duration)', async () => {
         try {
           await invoke('auth.setActive', { organizationId: ws2Id })
           await bridge('navigate', `/${ws2Slug}/chat`)
-          await expect.poll(() => bridge('getState'), { timeout: 45000 }).toMatchObject({ workspaceId: ws2Id, runtimeReady: true })
+          await expect
+            .poll(() => bridge('getState'), { timeout: 45000 })
+            .toMatchObject({ workspaceId: ws2Id, runtimeReady: true })
           await invoke('auth.setActive', { organizationId: workspaceId })
           await bridge('navigate', `/${workspaceSlug}/chat`)
-          await expect.poll(() => bridge('getState'), { timeout: 45000 }).toMatchObject({ workspaceId, runtimeReady: true })
+          await expect
+            .poll(() => bridge('getState'), { timeout: 45000 })
+            .toMatchObject({ workspaceId, runtimeReady: true })
           await recordOp(round, 'switch_workspace', ws2Slug, t0, true)
         } catch (err) {
           await invoke('auth.setActive', { organizationId: workspaceId }).catch(() => undefined)
           await bridge('navigate', `/${workspaceSlug}/chat`).catch(() => undefined)
-          await recordOp(round, 'switch_workspace', ws2Slug, t0, false, err instanceof Error ? err.message : String(err))
+          await recordOp(
+            round,
+            'switch_workspace',
+            ws2Slug,
+            t0,
+            false,
+            err instanceof Error ? err.message : String(err)
+          )
         }
         await maybeSample()
       }
@@ -1397,7 +1673,14 @@ test('main desktop cloud soak test (configurable duration)', async () => {
           await recordOp(round, 'offline_recover', undefined, t0, true)
         } catch (err) {
           proxy.setOffline(false)
-          await recordOp(round, 'offline_recover', undefined, t0, false, err instanceof Error ? err.message : String(err))
+          await recordOp(
+            round,
+            'offline_recover',
+            undefined,
+            t0,
+            false,
+            err instanceof Error ? err.message : String(err)
+          )
         }
         await maybeSample()
       }
@@ -1427,14 +1710,29 @@ test('main desktop cloud soak test (configurable duration)', async () => {
           const row = await ensureSidebarRowVisible(renameTargetId)
           await expect(row).toBeVisible({ timeout: 20000 })
           await row.click({ button: 'right' })
-          await page.getByRole('menuitem', { name: /^(Rename|重命名)$/u }).first().click()
+          await page
+            .getByRole('menuitem', { name: /^(Rename|重命名)$/u })
+            .first()
+            .click()
           await page.getByRole('dialog').last().locator('textarea, input').first().fill(newTitle)
-          await page.getByRole('dialog').last().getByRole('button', { name: /^(Save|保存)$/u }).first().click()
+          await page
+            .getByRole('dialog')
+            .last()
+            .getByRole('button', { name: /^(Save|保存)$/u })
+            .first()
+            .click()
           await expect(row.getByText(newTitle, { exact: false })).toBeVisible({ timeout: 15000 })
           await recordOp(round, 'rename_session', renameTargetId, t0, true)
         } catch (err) {
           await page.keyboard.press('Escape').catch(() => undefined)
-          await recordOp(round, 'rename_session', renameTargetId, t0, false, err instanceof Error ? err.message : String(err))
+          await recordOp(
+            round,
+            'rename_session',
+            renameTargetId,
+            t0,
+            false,
+            err instanceof Error ? err.message : String(err)
+          )
         }
 
         const t1 = performance.now()
@@ -1442,10 +1740,15 @@ test('main desktop cloud soak test (configurable duration)', async () => {
           const row = await ensureSidebarRowVisible(archiveTargetId)
           await expect(row).toBeVisible({ timeout: 20000 })
           await row.click({ button: 'right' })
-          await page.getByRole('menuitem', { name: /Archive/i }).first().click()
+          await page
+            .getByRole('menuitem', { name: /Archive/i })
+            .first()
+            .click()
           await expect(row).toHaveCount(0, { timeout: 15000 })
           await bridge('navigate', `/${workspaceSlug}/archive`)
-          const unarchiveBtn = page.locator('button[aria-label*="Unarchive" i], button[aria-label*="Restore" i]').first()
+          const unarchiveBtn = page
+            .locator('button[aria-label*="Unarchive" i], button[aria-label*="Restore" i]')
+            .first()
           await expect(unarchiveBtn).toBeVisible({ timeout: 15000 })
           await unarchiveBtn.click()
           await bridge('navigate', `/${workspaceSlug}/chat`)
@@ -1455,7 +1758,14 @@ test('main desktop cloud soak test (configurable duration)', async () => {
         } catch (err) {
           await page.keyboard.press('Escape').catch(() => undefined)
           await bridge('navigate', `/${workspaceSlug}/chat`).catch(() => undefined)
-          await recordOp(round, 'archive_restore', archiveTargetId, t1, false, err instanceof Error ? err.message : String(err))
+          await recordOp(
+            round,
+            'archive_restore',
+            archiveTargetId,
+            t1,
+            false,
+            err instanceof Error ? err.message : String(err)
+          )
         }
         await maybeSample()
       }
@@ -1472,11 +1782,19 @@ test('main desktop cloud soak test (configurable duration)', async () => {
           await navigateSession(sid)
           await recordOp(r, 'cycle_post_switch', sid, t0, true)
         } catch (err) {
-          await recordOp(r, 'cycle_post_switch', sid, t0, false, err instanceof Error ? err.message : String(err))
+          await recordOp(
+            r,
+            'cycle_post_switch',
+            sid,
+            t0,
+            false,
+            err instanceof Error ? err.message : String(err)
+          )
         }
       }
       await takeSample('cycle_post')
     }
+    await captureHeapSnapshot('post')
 
     // --- 6. Idle check (10 minutes default, zero user ops) ---
     currentPhase = 'idle'
@@ -1492,7 +1810,9 @@ test('main desktop cloud soak test (configurable duration)', async () => {
     const idleRequests = proxy.getIdleRequests()
     proxy.setCaptureIdle(false)
     const desktopIdleTrace = (await readDaemonTraceLines(dataDir)).slice(desktopTraceBeforeIdle)
-    const remoteIdleTrace = (await readDaemonTraceLines(server.dataDir)).slice(remoteTraceBeforeIdle)
+    const remoteIdleTrace = (await readDaemonTraceLines(server.dataDir)).slice(
+      remoteTraceBeforeIdle
+    )
 
     // Group idle requests by method + path + detail.
     const idleReqSummary: Record<string, number> = {}
@@ -1535,7 +1855,16 @@ test('main desktop cloud soak test (configurable duration)', async () => {
     const cyclePreSamples = samples.filter((s) => s.phase === 'cycle_pre')
     const cyclePostSamples = samples.filter((s) => s.phase === 'cycle_post')
 
-    const opSummary: Record<string, { count: number; failures: number; earlyP50: number | null; lateP50: number | null; p95: number | null }> = {}
+    const opSummary: Record<
+      string,
+      {
+        count: number
+        failures: number
+        earlyP50: number | null
+        lateP50: number | null
+        p95: number | null
+      }
+    > = {}
     const byOp = new Map<string, OpRecord[]>()
     for (const r of opRecords) {
       const list = byOp.get(r.op) ?? []
@@ -1634,6 +1963,25 @@ test('main desktop cloud soak test (configurable duration)', async () => {
     expect(missingTokens, 'lost messages during soak').toEqual([])
     expect(duplicateTokens, 'duplicate executions during soak').toEqual([])
   } finally {
+    if (process.env.LODY_SOAK_SAVE_TRACES === '1') {
+      const savedDir = join(outDir, 'traces')
+      await mkdir(savedDir, { recursive: true }).catch(() => undefined)
+      await writeFile(
+        join(savedDir, 'desktop-trace.jsonl'),
+        (await readDaemonTraceLines(dataDir)).join('\n') + '\n',
+        'utf8'
+      ).catch(() => undefined)
+      await writeFile(
+        join(savedDir, 'remote-trace.jsonl'),
+        (await readDaemonTraceLines(server.dataDir)).join('\n') + '\n',
+        'utf8'
+      ).catch(() => undefined)
+      await writeFile(
+        join(savedDir, 'acp-events.jsonl'),
+        await readFile(server.acpEventLogPath, 'utf8').catch(() => ''),
+        'utf8'
+      ).catch(() => undefined)
+    }
     if (app) await closeDesktopApp(app).catch(() => undefined)
     await box.close().catch(() => undefined)
     await rm(tmpRoot, { recursive: true, force: true }).catch(() => undefined)
