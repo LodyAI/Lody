@@ -1,4 +1,3 @@
-import { execFileSync } from 'node:child_process'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { readFileSync, readlinkSync, realpathSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
@@ -9,6 +8,7 @@ import type { LocalE2eeResetRequest } from '@lody/shared/e2ee-local-pairing'
 import {
   nodeProcessLive,
   runCommandTextLegacy,
+  runCommandTextSyncLegacy,
   startProcessLegacy
 } from '@lody/shared/node/process'
 import {
@@ -687,30 +687,24 @@ function defaultInspectProcess(pid: number): InspectedProcessInfo | null {
     }
   }
   if (process.platform === 'darwin') {
+    const readPsField = (args: readonly string[]): string =>
+      runCommandTextSyncLegacy({
+        command: 'ps',
+        args,
+        timeout: 2_000,
+        check: 'exit-0'
+      }).stdout.trim()
     try {
-      const ppidOut = execFileSync('ps', ['-o', 'ppid=', '-p', String(pid)], {
-        encoding: 'utf8',
-        timeout: 2_000
-      }).trim()
+      const ppidOut = readPsField(['-o', 'ppid=', '-p', String(pid)])
       const ppid = Number(ppidOut)
       if (!Number.isInteger(ppid) || ppid < 0) return null
-      const comm = execFileSync('ps', ['-o', 'comm=', '-p', String(pid)], {
-        encoding: 'utf8',
-        timeout: 2_000
-      }).trim()
-      const commandLine = execFileSync('ps', ['-o', 'args=', '-p', String(pid)], {
-        encoding: 'utf8',
-        timeout: 2_000
-      }).trim()
+      const comm = readPsField(['-o', 'comm=', '-p', String(pid)])
+      const commandLine = readPsField(['-o', 'args=', '-p', String(pid)])
       if (!comm || !commandLine) return null
       let parentName: string | undefined
       if (ppid > 1) {
         try {
-          parentName =
-            execFileSync('ps', ['-o', 'comm=', '-p', String(ppid)], {
-              encoding: 'utf8',
-              timeout: 2_000
-            }).trim() || undefined
+          parentName = readPsField(['-o', 'comm=', '-p', String(ppid)]) || undefined
         } catch {
           parentName = undefined
         }
@@ -730,7 +724,7 @@ function defaultInspectProcess(pid: number): InspectedProcessInfo | null {
 }
 
 function defaultSignalProcess(pid: number, signal: NodeJS.Signals): void {
-  process.kill(pid, signal)
+  nodeProcessLive.kill(pid, signal)
 }
 
 export class AppServerRuntime {

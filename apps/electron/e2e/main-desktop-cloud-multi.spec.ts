@@ -988,51 +988,142 @@ for (const format of ['roost', 'loro'] as const) {
       await expect(rowB().getByText(renamed)).toBeVisible({ timeout: 25000 })
 
       // Near-simultaneous sends from A and B -> both delivered exactly once, no lost/dup.
+      // For legacy loro, run 10 back-to-back simultaneous rounds to stress PeerID allocation.
       await navigateToSession(pageA, a, ctx.workspaceSlug, sessionId)
       await navigateToSession(pageB, b, ctx.workspaceSlug, sessionId)
-      const tokA = `dual-race-a-${format}-${randomUUID().slice(0, 8)}`
-      const tokB = `dual-race-b-${format}-${randomUUID().slice(0, 8)}`
-      await pageA.locator(COMPOSER_SELECTOR).first().fill(`[MARK:${tokA}]`)
-      await pageB.locator(COMPOSER_SELECTOR).first().fill(`[MARK:${tokB}]`)
-      await Promise.all([
-        pageA.getByTestId('composer-send').click(),
-        pageB.getByTestId('composer-send').click()
-      ])
+      const raceRounds = format === 'loro' ? 10 : 1
+      const raceTokens: Array<{ tokA: string; tokB: string }> = []
+      for (let round = 0; round < raceRounds; round += 1) {
+        const tokA = `dual-race-a-${format}-r${round}-${randomUUID().slice(0, 8)}`
+        const tokB = `dual-race-b-${format}-r${round}-${randomUUID().slice(0, 8)}`
+        raceTokens.push({ tokA, tokB })
+        await pageA.locator(COMPOSER_SELECTOR).first().fill(`[MARK:${tokA}]`)
+        await pageB.locator(COMPOSER_SELECTOR).first().fill(`[MARK:${tokB}]`)
+        await Promise.all([
+          pageA.getByTestId('composer-send').click(),
+          pageB.getByTestId('composer-send').click()
+        ])
+      }
       await expect
         .poll(
           async () => {
             const evs = await readAcpEvents(ctx.acpEventLogPath)
-            const aCount = evs.filter((e) => e.event === 'prompt-start' && e.marker === tokA).length
-            const bCount = evs.filter((e) => e.event === 'prompt-start' && e.marker === tokB).length
-            return { aCount, bCount }
+            const bad = raceTokens.flatMap(({ tokA, tokB }) => {
+              const aCount = evs.filter(
+                (e) => e.event === 'prompt-start' && e.marker === tokA
+              ).length
+              const bCount = evs.filter(
+                (e) => e.event === 'prompt-start' && e.marker === tokB
+              ).length
+              return aCount === 1 && bCount === 1 ? [] : [{ tokA, aCount, tokB, bCount }]
+            })
+            return bad
           },
-          { timeout: 35000 }
+          { timeout: format === 'loro' ? 90000 : 35000 }
         )
-        .toEqual({ aCount: 1, bCount: 1 })
-      await expect(
-        pageA
-          .locator('[data-conversation-scroll-engine]')
-          .getByText(`Echo: [MARK:${tokA}]`, { exact: false })
-          .first()
-      ).toBeVisible({ timeout: 30000 })
-      await expect(
-        pageA
-          .locator('[data-conversation-scroll-engine]')
-          .getByText(`Echo: [MARK:${tokB}]`, { exact: false })
-          .first()
-      ).toBeVisible({ timeout: 30000 })
-      await expect(
-        pageB
-          .locator('[data-conversation-scroll-engine]')
-          .getByText(`Echo: [MARK:${tokA}]`, { exact: false })
-          .first()
-      ).toBeVisible({ timeout: 30000 })
-      await expect(
-        pageB
-          .locator('[data-conversation-scroll-engine]')
-          .getByText(`Echo: [MARK:${tokB}]`, { exact: false })
-          .first()
-      ).toBeVisible({ timeout: 30000 })
+        .toEqual([])
+      // Sweep the virtualized conversation viewport from top to bottom with real wheel
+      // input so the scroll engine unpins from bottom and mounts every reply row in order.
+      const collectOrderedRaceMarkers = async (page: Page): Promise<string[]> => {
+        const pattern = `Echo: \\[MARK:(dual-race-[ab]-${format}-r\\d+-[a-f0-9]+)\\]`
+        const viewport = page.locator('[data-conversation-scroll-engine]').first()
+        const box = await viewport.boundingBox()
+        if (!box) return []
+        const cx = box.x + box.width / 2
+        const cy = box.y + box.height / 2
+        await page.mouse.move(cx, cy)
+
+        const scrollInfo = () =>
+          viewport.evaluate((el) => ({
+            scrollTop: el.scrollTop,
+            scrollHeight: el.scrollHeight,
+            clientHeight: el.clientHeight
+          }))
+
+        // Scroll to the very top first to release follow-bottom pinning.
+        let prevTop = -1
+        for (let i = 0; i < 40; i += 1) {
+          const info = await scrollInfo()
+          if (info.scrollTop <= 2 || info.scrollTop === prevTop) break
+          prevTop = info.scrollTop
+          await page.mouse.wheel(0, -Math.max(800, info.clientHeight * 2))
+          await page.waitForTimeout(80)
+        }
+
+        const seen: string[] = []
+        const seenSet = new Set<string>()
+        const collectMounted = async () => {
+          const found = await viewport.evaluate((el, source) => {
+            const re = new RegExp(source, 'gu')
+            return [...(el.textContent ?? '').matchAll(re)].map((m) => m[1]!)
+          }, pattern)
+          for (const marker of found) {
+            if (!seenSet.has(marker)) {
+              seenSet.add(marker)
+              seen.push(marker)
+            }
+          }
+        }
+
+        prevTop = -1
+        for (let i = 0; i < 60; i += 1) {
+          await collectMounted()
+          const info = await scrollInfo()
+          if (
+            info.scrollTop + info.clientHeight >= info.scrollHeight - 2 ||
+            info.scrollTop === prevTop
+          ) {
+            break
+          }
+          prevTop = info.scrollTop
+          await page.mouse.wheel(0, Math.max(250, Math.floor(info.clientHeight * 0.6)))
+          await page.waitForTimeout(80)
+        }
+        await collectMounted()
+        return seen
+      }
+      const expectedRaceMarkers = raceTokens.flatMap(({ tokA, tokB }) => [tokA, tokB]).sort()
+      await expect
+        .poll(
+          async () => {
+            const ordA = await collectOrderedRaceMarkers(pageA)
+            const sortedA = [...ordA].sort()
+            return {
+              missing: expectedRaceMarkers.filter((m) => !sortedA.includes(m)),
+              extra: sortedA.filter((m) => !expectedRaceMarkers.includes(m))
+            }
+          },
+          { timeout: 60000 }
+        )
+        .toEqual({ missing: [], extra: [] })
+      await expect
+        .poll(
+          async () => {
+            const ordB = await collectOrderedRaceMarkers(pageB)
+            const sortedB = [...ordB].sort()
+            return {
+              missing: expectedRaceMarkers.filter((m) => !sortedB.includes(m)),
+              extra: sortedB.filter((m) => !expectedRaceMarkers.includes(m))
+            }
+          },
+          { timeout: 60000 }
+        )
+        .toEqual({ missing: [], extra: [] })
+      // Confirm both desktops converged to the exact same ordered sequence of replies.
+      await expect
+        .poll(
+          async () => {
+            const ordA = await collectOrderedRaceMarkers(pageA)
+            const ordB = await collectOrderedRaceMarkers(pageB)
+            return ordA.length === expectedRaceMarkers.length &&
+              ordB.length === expectedRaceMarkers.length &&
+              JSON.stringify(ordA) === JSON.stringify(ordB)
+              ? 'match'
+              : { a: ordA.length, b: ordB.length, expected: expectedRaceMarkers.length }
+          },
+          { timeout: 30000 }
+        )
+        .toBe('match')
 
       // Simultaneous stop from A and B on a held turn.
       const holdBarrier = join(a.tmpRoot, `dual-stop-${format}-${randomUUID()}`)
