@@ -860,6 +860,15 @@ export function createCanonicalWorkspaceClientRegistry(options: {
       assertCanonicalWorkspaceMatch(params.workspaceId, workspaceId)
       const wsClient = await getClient(workspaceId)
       return await wsClient.createHistoryTransport(sessionId).readSessionFacts(params)
+    },
+    async upsertTurn(params) {
+      assertCanonicalWorkspaceMatch(params.workspaceId, workspaceId)
+      const wsClient = await getClient(workspaceId)
+      const transport = wsClient.createHistoryTransport(sessionId)
+      if (!transport.upsertTurn) {
+        throw new Error('Canonical history transport does not support upsertTurn')
+      }
+      return await transport.upsertTurn(params)
     }
   })
 

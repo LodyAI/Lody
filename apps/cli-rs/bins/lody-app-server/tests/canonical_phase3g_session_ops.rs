@@ -4,18 +4,20 @@
 use lody_app_protocol::session_commands::{
     SessionAcknowledgeFailureResult, SessionGoalAction, SessionGoalResult, SessionMarkReadResult,
     SessionMarkUnreadResult, SessionSetStatusResult, SessionSetTabClosedResult,
+    SessionUpsertTurnResult,
 };
 use lody_app_protocol::{
     APP_PROTOCOL_VERSION, ClientRole, DaemonStartParams, InitializeParams, InitializeResult,
     InitializedNotification, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
-    METHOD_INITIALIZE, METHOD_INITIALIZED, METHOD_PROPOSAL_DECIDE,
+    METHOD_HOST_AUTH_TOKEN, METHOD_INITIALIZE, METHOD_INITIALIZED, METHOD_PROPOSAL_DECIDE,
     METHOD_SESSION_ACKNOWLEDGE_FAILURE, METHOD_SESSION_EDIT_AND_RESEND, METHOD_SESSION_FORK,
     METHOD_SESSION_GOAL, METHOD_SESSION_MARK_READ, METHOD_SESSION_MARK_UNREAD,
     METHOD_SESSION_RETRY_SYNC, METHOD_SESSION_SET_COLLABORATION_STOPPED, METHOD_SESSION_SET_PARENT,
     METHOD_SESSION_SET_STATUS, METHOD_SESSION_SET_TAB_CLOSED, METHOD_SESSION_SUGGEST_TITLE,
-    METHOD_SESSION_TERMINATE, METHOD_SESSION_UNDO_STATUS, METHOD_WORKSPACE_ATTACH, RequestId,
-    WireFrame, WireFrameKind, WireFrameReassembler, authorize_role_method, error_codes,
-    is_canonical_ui_control_method, is_canonical_ui_method, split_into_wire_chunks,
+    METHOD_SESSION_TERMINATE, METHOD_SESSION_UNDO_STATUS, METHOD_SESSION_UPSERT_TURN,
+    METHOD_VIEW_READ, METHOD_WORKSPACE_ATTACH, RequestId, WireFrame, WireFrameKind,
+    WireFrameReassembler, authorize_role_method, error_codes, is_canonical_ui_control_method,
+    is_canonical_ui_method, split_into_wire_chunks,
 };
 use lody_app_server::transport::start_uds_server;
 use lody_app_server::{AppServerAssemblyConfig, build_assembled_server_state};
@@ -172,6 +174,16 @@ async fn handshake(pipe: &mut Pipe, token: &str) {
     .await;
 }
 
+fn assert_rpc_ok(resp: &Value, label: &str) -> Value {
+    assert!(
+        resp.get("error").is_none(),
+        "{label}: unexpected error {resp}"
+    );
+    resp.get("result")
+        .cloned()
+        .unwrap_or_else(|| panic!("{label}: missing result in {resp}"))
+}
+
 fn assert_rpc_err(resp: &Value, expected_code: i64, expected_wire: &str, label: &str) {
     let err = resp
         .get("error")
@@ -198,6 +210,7 @@ async fn phase3g_all_15_session_and_proposal_methods_over_uds() {
         METHOD_SESSION_SET_STATUS,
         METHOD_SESSION_UNDO_STATUS,
         METHOD_SESSION_TERMINATE,
+        METHOD_SESSION_UPSERT_TURN,
     ];
     for method in all_15 {
         assert!(is_canonical_ui_method(method), "{method}");
@@ -810,6 +823,208 @@ async fn phase3g_all_15_session_and_proposal_methods_over_uds() {
         "foreign workspace",
     );
 
+    // 16. session/upsertTurn: writes colleague direct request user + card turns idempotently.
+    // Connect a local DesktopHost responder (answering host/auth-token with null, matching
+    // real Electron Main in local-only mode) so anonymous local Roost writer seed initializes.
+    let mut host_pipe = Pipe::connect(&socket).await;
+    {
+        let reply = host_pipe
+            .request(
+                1,
+                METHOD_INITIALIZE,
+                serde_json::to_value(InitializeParams {
+                    protocol_version: APP_PROTOCOL_VERSION,
+                    role: ClientRole::DesktopHost,
+                    token: "host-p3g".to_owned(),
+                    client_instance_id: "canon-p3g-host".to_owned(),
+                    invocation_token: None,
+                    capabilities: vec!["raw-pipe-v1".to_owned()],
+                    client_name: Some("test-host".to_owned()),
+                    client_version: Some("0.1.0".to_owned()),
+                    resume_connection_id: None,
+                    last_ack_id: None,
+                })
+                .expect("host init params"),
+            )
+            .await;
+        assert!(reply.get("error").is_none(), "host init: {reply}");
+        host_pipe
+            .send(&JsonRpcNotification::new(
+                METHOD_INITIALIZED,
+                Some(
+                    serde_json::to_value(InitializedNotification::new(
+                        APP_PROTOCOL_VERSION,
+                        ClientRole::DesktopHost,
+                    ))
+                    .expect("host initialized"),
+                ),
+            ))
+            .await;
+    }
+    let host_task = tokio::spawn(async move {
+        let mut scratch = [0u8; 4096];
+        loop {
+            while let Some((frame, used)) =
+                WireFrame::try_decode_prefix(&host_pipe.buf).expect("host decode")
+            {
+                host_pipe.buf.drain(..used);
+                if frame.seq_id > host_pipe.ack {
+                    host_pipe.ack = frame.seq_id;
+                }
+                if let Some(msg) = host_pipe.reassembler.push(frame).expect("host push")
+                    && msg.kind == WireFrameKind::RpcJson
+                {
+                    let req: JsonRpcRequest =
+                        serde_json::from_slice(&msg.payload).expect("host req");
+                    let resp = match req.method.as_str() {
+                        METHOD_HOST_AUTH_TOKEN => {
+                            JsonRpcResponse::ok(req.id, json!({ "token": null }))
+                        }
+                        other => panic!("unexpected DesktopHost RPC: {other}"),
+                    };
+                    host_pipe.send(&resp).await;
+                }
+            }
+            match host_pipe.stream.read(&mut scratch).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => host_pipe.buf.extend_from_slice(&scratch[..n]),
+            }
+        }
+    });
+
+    let user_turn_id = "bot_collab_request_user:req_p3g_1";
+    let card_turn_id = "bot_collab_request:req_p3g_1";
+    let user_turn = json!({
+        "id": user_turn_id,
+        "role": "user",
+        "userId": "local:owner",
+        "author": { "v": 1, "kind": "human", "userId": "local:owner", "name": "Owner" },
+        "status": "handled",
+        "timestamp": "2027-01-01T00:00:00.000Z",
+        "fileDiff": [],
+        "items": [{
+            "type": "text",
+            "text": "@Bob check status",
+            "spans": [{ "kind": "bot", "start": 0, "end": 4, "botId": "bot-bob", "label": "Bob" }]
+        }]
+    });
+    let card_turn = json!({
+        "id": card_turn_id,
+        "role": "assistant",
+        "timestamp": "2027-01-01T00:00:00.001Z",
+        "fileDiff": [],
+        "items": [{
+            "type": "system_notice",
+            "name": "bot_collab_request",
+            "meta": {
+                "requestId": "req_p3g_1",
+                "direction": "outgoing",
+                "toBotId": "bot-bob",
+                "toBotName": "Bob",
+                "toOwnerUserId": "u-bob",
+                "prompt": "check status",
+                "createdAt": 1_767_225_600_000_u64
+            }
+        }]
+    });
+
+    let u1: SessionUpsertTurnResult = serde_json::from_value(assert_rpc_ok(
+        &ui.request(
+            req_id(),
+            METHOD_SESSION_UPSERT_TURN,
+            json!({ "workspaceId": ws.0, "sessionId": root_a, "turn": user_turn }),
+        )
+        .await,
+        "upsert user turn",
+    ))
+    .expect("parse upsert user result");
+    assert_eq!(
+        u1,
+        SessionUpsertTurnResult {
+            session_id: lody_ports::SessionId(root_a.to_owned()),
+            turn_id: user_turn_id.to_owned(),
+            matched: true,
+            created: true,
+        }
+    );
+
+    let c1: SessionUpsertTurnResult = serde_json::from_value(assert_rpc_ok(
+        &ui.request(
+            req_id(),
+            METHOD_SESSION_UPSERT_TURN,
+            json!({ "workspaceId": ws.0, "sessionId": root_a, "turn": card_turn }),
+        )
+        .await,
+        "upsert card turn",
+    ))
+    .expect("parse upsert card result");
+    assert_eq!(
+        c1,
+        SessionUpsertTurnResult {
+            session_id: lody_ports::SessionId(root_a.to_owned()),
+            turn_id: card_turn_id.to_owned(),
+            matched: true,
+            created: true,
+        }
+    );
+
+    // Repeating both upserts must be idempotent and never duplicate turns.
+    let c2: SessionUpsertTurnResult = serde_json::from_value(assert_rpc_ok(
+        &ui.request(
+            req_id(),
+            METHOD_SESSION_UPSERT_TURN,
+            json!({ "workspaceId": ws.0, "sessionId": root_a, "turn": card_turn }),
+        )
+        .await,
+        "upsert card turn repeat",
+    ))
+    .expect("parse repeat card result");
+    assert!(c2.matched && !c2.created);
+
+    // Canonical view/read sees both turns without duplicates.
+    let page = assert_rpc_ok(
+        &ui.request(
+            req_id(),
+            METHOD_VIEW_READ,
+            json!({
+                "query": {
+                    "kind": "history",
+                    "workspaceId": ws.0,
+                    "sessionId": root_a,
+                    "projection": "turns"
+                },
+                "window": { "at": "tail", "rows": 10, "bytes": 32768 }
+            }),
+        )
+        .await,
+        "view/read after upsertTurn",
+    );
+    let ids: Vec<&str> = page["page"]["items"]
+        .as_array()
+        .expect("history items")
+        .iter()
+        .filter_map(|row| row["id"].as_str())
+        .collect();
+    assert_eq!(ids, vec![user_turn_id, card_turn_id]);
+
+    // Foreign userId must fail with unauthorized.
+    let mut forged = user_turn.clone();
+    forged["userId"] = json!("other:user");
+    let forged_resp = ui
+        .request(
+            req_id(),
+            METHOD_SESSION_UPSERT_TURN,
+            json!({ "workspaceId": ws.0, "sessionId": root_a, "turn": forged }),
+        )
+        .await;
+    assert_rpc_err(
+        &forged_resp,
+        error_codes::UNAUTHORIZED,
+        "unauthorized",
+        "forged userId upsertTurn",
+    );
+
+    host_task.abort();
     ui.close().await;
     server.shutdown().await;
     state.shutdown_storage().await;

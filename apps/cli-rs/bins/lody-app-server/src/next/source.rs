@@ -881,7 +881,7 @@ pub(super) fn replay_history_cursor(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum HistoryBackend {
+pub(crate) enum HistoryBackend {
     Roost,
     Loro,
 }
@@ -893,7 +893,7 @@ pub(super) fn history_backend(
     history_backend_for(false, meta)
 }
 
-pub(super) fn history_backend_for(
+pub(crate) fn history_backend_for(
     allow_omitted_loro: bool,
     meta: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<HistoryBackend, Error> {

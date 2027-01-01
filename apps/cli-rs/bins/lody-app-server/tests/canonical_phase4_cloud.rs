@@ -1964,6 +1964,128 @@ async fn cloud_canonical_plaintext_full_lifecycle_live_watch_fence_and_cold_rest
         assert_rpc_err(&resp, error_codes::UNAVAILABLE, "unsupported", method);
     }
 
+    // 8b. Plaintext cloud `session/upsertTurn` writes outgoing colleague direct-request
+    // user + card turns idempotently (zero duplicates on retry) and persists across cold restart.
+    let collab_user_id = "bot_collab_request_user:req_cloud_1";
+    let collab_card_id = "bot_collab_request:req_cloud_1";
+    let collab_user_turn = json!({
+        "id": collab_user_id,
+        "role": "user",
+        "userId": "cloud-user-1",
+        "author": { "v": 1, "kind": "human", "userId": "cloud-user-1", "name": "Cloud User" },
+        "status": "handled",
+        "timestamp": "2027-01-01T00:01:00.000Z",
+        "fileDiff": [],
+        "items": [{
+            "type": "text",
+            "text": "@Bob check cloud deploy",
+            "spans": [{ "kind": "bot", "start": 0, "end": 4, "botId": "bot-bob", "label": "Bob" }]
+        }]
+    });
+    let collab_card_turn = json!({
+        "id": collab_card_id,
+        "role": "assistant",
+        "timestamp": "2027-01-01T00:01:00.001Z",
+        "fileDiff": [],
+        "items": [{
+            "type": "system_notice",
+            "name": "bot_collab_request",
+            "meta": {
+                "requestId": "req_cloud_1",
+                "direction": "outgoing",
+                "toBotId": "bot-bob",
+                "toBotName": "Bob",
+                "toOwnerUserId": "cloud-user-2",
+                "prompt": "check cloud deploy",
+                "createdAt": 1_767_225_660_000_u64
+            }
+        }]
+    });
+    let upsert_u1 = ui
+        .request(
+            25,
+            lody_app_protocol::METHOD_SESSION_UPSERT_TURN,
+            json!({
+                "workspaceId": ws_plain.0,
+                "sessionId": sid_roost.0,
+                "turn": collab_user_turn,
+            }),
+        )
+        .await;
+    assert_eq!(
+        upsert_u1["result"],
+        json!({
+            "sessionId": sid_roost.0,
+            "turnId": collab_user_id,
+            "matched": true,
+            "created": true,
+        }),
+        "cloud upsert user turn: {upsert_u1}"
+    );
+    let upsert_c1 = ui
+        .request(
+            26,
+            lody_app_protocol::METHOD_SESSION_UPSERT_TURN,
+            json!({
+                "workspaceId": ws_plain.0,
+                "sessionId": sid_roost.0,
+                "turn": collab_card_turn,
+            }),
+        )
+        .await;
+    assert_eq!(
+        upsert_c1["result"],
+        json!({
+            "sessionId": sid_roost.0,
+            "turnId": collab_card_id,
+            "matched": true,
+            "created": true,
+        }),
+        "cloud upsert card turn: {upsert_c1}"
+    );
+    // Repeat both turns: idempotent no-op, zero duplicates.
+    let upsert_c1_dup = ui
+        .request(
+            27,
+            lody_app_protocol::METHOD_SESSION_UPSERT_TURN,
+            json!({
+                "workspaceId": ws_plain.0,
+                "sessionId": sid_roost.0,
+                "turn": collab_card_turn,
+            }),
+        )
+        .await;
+    assert_eq!(
+        upsert_c1_dup["result"],
+        json!({
+            "sessionId": sid_roost.0,
+            "turnId": collab_card_id,
+            "matched": true,
+            "created": false,
+        }),
+        "cloud upsert card repeat: {upsert_c1_dup}"
+    );
+    // Forged userId must fail with unauthorized.
+    let mut forged_collab_user = collab_user_turn.clone();
+    forged_collab_user["userId"] = json!("cloud-user-other");
+    let forged_resp = ui
+        .request(
+            28,
+            lody_app_protocol::METHOD_SESSION_UPSERT_TURN,
+            json!({
+                "workspaceId": ws_plain.0,
+                "sessionId": sid_roost.0,
+                "turn": forged_collab_user,
+            }),
+        )
+        .await;
+    assert_rpc_err(
+        &forged_resp,
+        error_codes::UNAUTHORIZED,
+        "unauthorized",
+        "cloud forged userId upsertTurn",
+    );
+
     ui.close().await;
     server1.shutdown().await;
     state1.shutdown_storage().await;
@@ -2035,7 +2157,7 @@ async fn cloud_canonical_plaintext_full_lifecycle_live_watch_fence_and_cold_rest
     let items2 = hist2["result"]["page"]["items"]
         .as_array()
         .expect("cold history items");
-    assert_eq!(items2.len(), 4, "{hist2}");
+    assert_eq!(items2.len(), 6, "{hist2}");
     assert_eq!(items2[0]["id"], user_turn_1);
     assert_eq!(items2[1]["id"], asst_turn_1);
     assert_eq!(items2[2]["id"], asst_turn_live);
@@ -2043,6 +2165,56 @@ async fn cloud_canonical_plaintext_full_lifecycle_live_watch_fence_and_cold_rest
     assert_eq!(items2[3]["detail"]["hasPendingPermission"], json!(true));
     assert_eq!(items2[3]["detail"]["cacheReadInputTokens"], json!(300));
     assert_eq!(items2[3]["detail"]["authorKind"], json!("agent"));
+    assert_eq!(items2[4]["id"], collab_user_id);
+    assert_eq!(items2[5]["id"], collab_card_id);
+    assert_eq!(items2[5]["detail"]["role"], json!("assistant"));
+    assert_eq!(items2[5]["detail"]["itemCount"], json!(1));
+
+    // Re-upserting after cold restart must still be an idempotent no-op with 0 duplicates.
+    let upsert_after_restart = ui2
+        .request(
+            32,
+            lody_app_protocol::METHOD_SESSION_UPSERT_TURN,
+            json!({
+                "workspaceId": ws_plain.0,
+                "sessionId": sid_roost.0,
+                "turn": collab_card_turn,
+            }),
+        )
+        .await;
+    assert_eq!(
+        upsert_after_restart["result"],
+        json!({
+            "sessionId": sid_roost.0,
+            "turnId": collab_card_id,
+            "matched": true,
+            "created": false,
+        }),
+        "post-restart idempotent upsertTurn: {upsert_after_restart}"
+    );
+    let hist3 = ui2
+        .request(
+            33,
+            METHOD_VIEW_READ,
+            serde_json::to_value(Read::Page(PageRequest {
+                query: Query::History {
+                    workspace_id: ws_plain.clone(),
+                    session_id: sid_roost.clone(),
+                    projection: Projection::Turns,
+                },
+                window: Window::tail(20, MESSAGE_BYTES),
+            }))
+            .expect("cold hist read 2"),
+        )
+        .await;
+    assert_eq!(
+        hist3["result"]["page"]["items"]
+            .as_array()
+            .expect("cold history items 2")
+            .len(),
+        6,
+        "{hist3}"
+    );
 
     ui2.close().await;
     server2.shutdown().await;
