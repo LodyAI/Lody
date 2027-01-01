@@ -152,6 +152,19 @@ struct WorkspaceEvictionHandles {
 impl WorkspaceEvictionHandles {
     /// Executes the 7-step fail-closed eviction sequence without nested locks or reentering
     /// `e2ee_engine` from synchronous E2EE event sinks (`REQ-SYNC-07`).
+    fn stop_search_worker(&self, workspace_id: &WorkspaceId) {
+        let base_dir = match &*self.state.lock() {
+            RuntimePhase::Running { start_config, .. } => Some(start_config.base_data_dir.clone()),
+            _ => None,
+        };
+        if let Some(dir) = base_dir {
+            crate::desktop_workspace::stop_roost_search_worker(
+                &dir.join("native-repo").join("v1"),
+                &workspace_id.0,
+            );
+        }
+    }
+
     fn evict_workspace(
         &self,
         workspace_id: &WorkspaceId,
@@ -381,6 +394,7 @@ impl LodyClientRuntime {
                             },
                             true,
                         );
+                        eviction_v1.stop_search_worker(workspace_id);
                     }
                 }
                 _ => {}
