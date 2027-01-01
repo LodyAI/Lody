@@ -59,3 +59,8 @@ export const resolveSessionStopAction = <TGoal extends { turnId?: string | null 
   if (goalTurnId) return { kind: 'cancel', cancelTurnId: goalTurnId, pauseGoal: pausableGoal };
   return pausableGoal ? { kind: 'pause_goal', pauseGoal: pausableGoal } : null;
 };
+
+export const getSessionStopTargetKey = (
+  action: SessionStopAction<{ threadId: string; turnId?: string | null }>
+): string =>
+  action.kind === 'cancel' ? `cancel:${action.cancelTurnId}` : `pause:${action.pauseGoal.threadId}`;

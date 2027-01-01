@@ -171,6 +171,7 @@ import { matchesKeyboardEvent } from '@/lib/commands/key-matcher';
 import { isPreviewFocusCaptured } from '@/lib/commands/preview-focus-capture';
 import {
   isSessionContextCompacting,
+  getSessionStopTargetKey,
   resolveSessionStopAction,
 } from '@/lib/session-context-compaction';
 import { hasFileTransfer, readDroppedTransfer } from '@/lib/file-drop';
@@ -604,6 +605,7 @@ import {
 import {
   isLatestAssistantForkBlockedByAgentSwitch,
   resolveLastAssistantTurnIds,
+  latestConversationTurnRow,
   resolveActiveAssistantTurnIdFromIndex,
 } from '@/lib/conversation-view';
 import {
@@ -3688,6 +3690,8 @@ export const SessionChatInterface = memo(
     type InputActionState = 'ready' | 'dispatching';
     const [inputActionState, setInputActionState] = useState<InputActionState>('ready');
     const directDispatchInFlightRef = useRef(false);
+    /** The last direct send until the conversation index contains it; Stop must target it. */
+    const sentTurnRef = useRef<{ sessionId: SessionId; turnId: string } | null>(null);
     const previousStatusTypeRef = useRef<SessionStatus['type'] | undefined>(session.status?.type);
     const pendingUserInterruptRef = useRef(false);
     const steeringQueueItemIdsRef = useRef(new Set<string>());
@@ -5322,32 +5326,45 @@ export const SessionChatInterface = memo(
       awaitingUserSince: session.awaitingUserSince,
     });
     const interactionTurnId = interactions?.pending[0]?.turnId;
-    const stopAction = useMemo(
-      () =>
-        resolveSessionStopAction({
-          activeAssistantTurnId: interactionTurnId ?? activeAssistantTurnId,
-          isSessionActive,
-          pausableGoal: isGoalActive && canPauseGoal ? latestGoal : null,
-          history: sessionHistory,
-          fallbackSessionId: session.id,
-        }),
-      [
-        activeAssistantTurnId,
-        canPauseGoal,
-        interactionTurnId,
-        isGoalActive,
+    useEffect(() => {
+      const sent = sentTurnRef.current;
+      if (sent && conversationView && conversationView.indexOf(sent.turnId) >= 0) {
+        sentTurnRef.current = null;
+      }
+    }, [conversationVersion, conversationView]);
+    // Reads the live index, which can be ahead of the last render and of hydrated bodies.
+    const resolveStopAction = useCallback(() => {
+      const sent = sentTurnRef.current;
+      const sentTurnId = sent?.sessionId === session.id ? sent.turnId : null;
+      const latestTurn =
+        sentTurnId && conversationView && conversationView.indexOf(sentTurnId) < 0
+          ? { id: sentTurnId, role: 'user' as const }
+          : conversationView && latestConversationTurnRow(conversationView);
+      return resolveSessionStopAction({
+        activeAssistantTurnId:
+          interactionTurnId ??
+          (conversationView ? resolveActiveAssistantTurnIdFromIndex(conversationView) : undefined),
         isSessionActive,
-        latestGoal,
-        session.id,
-        sessionHistory,
-      ]
+        pausableGoal: isGoalActive && canPauseGoal ? latestGoal : null,
+        history: latestTurn ? [latestTurn] : [],
+        fallbackSessionId: session.id,
+      });
+    }, [
+      canPauseGoal,
+      conversationView,
+      interactionTurnId,
+      isGoalActive,
+      isSessionActive,
+      latestGoal,
+      session.id,
+    ]);
+    const stopAction = useMemo(
+      () => resolveStopAction(),
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+      [resolveStopAction, conversationVersion]
     );
     const canStopAgent = stopAction !== null;
-    const stopActionTargetKey = stopAction
-      ? stopAction.kind === 'cancel'
-        ? `cancel:${stopAction.cancelTurnId}`
-        : `pause:${stopAction.pauseGoal.threadId}`
-      : null;
+    const stopActionTargetKey = stopAction ? getSessionStopTargetKey(stopAction) : null;
     if (stoppingTargetKey !== null && stoppingTargetKey !== stopActionTargetKey) {
       setStoppingTargetKey(null);
     }
@@ -5818,6 +5835,7 @@ export const SessionChatInterface = memo(
         }
 
         directDispatchInFlightRef.current = true;
+        sentTurnRef.current = userTurnId ? { sessionId: session.id, turnId: userTurnId } : null;
         setInputActionState('dispatching');
 
         const accepted = await enqueueInputBlocks(normalized, {
@@ -5837,6 +5855,7 @@ export const SessionChatInterface = memo(
             duration_ms: getDurationSinceMs(startedAtMs),
           });
           directDispatchInFlightRef.current = false;
+          sentTurnRef.current = null;
           setInputActionState('ready');
         }
         return accepted;
@@ -7669,7 +7688,9 @@ export const SessionChatInterface = memo(
         return;
       }
 
-      if (!stopAction || !stopActionTargetKey) {
+      // Re-resolve on click: a turn that just started may not have rendered yet.
+      const currentStopAction = resolveStopAction() ?? stopAction;
+      if (!currentStopAction) {
         captureSessionEvent('session/stop_blocked', {
           reason: 'missing_active_turn',
         });
@@ -7677,32 +7698,34 @@ export const SessionChatInterface = memo(
         return;
       }
 
-      if (stoppingTargetKey === stopActionTargetKey) {
+      const currentTargetKey = getSessionStopTargetKey(currentStopAction);
+      if (stoppingTargetKey === currentTargetKey) {
         return;
       }
 
-      const goalToPause = stopAction.pauseGoal;
+      const goalToPause = currentStopAction.pauseGoal;
       if (goalToPause) {
         setInputActionState('ready');
         captureSessionEvent('session/goal_pause_requested', {
           goal_thread_id: goalToPause.threadId,
-          cancel_turn_id: stopAction.kind === 'cancel' ? stopAction.cancelTurnId : null,
+          cancel_turn_id:
+            currentStopAction.kind === 'cancel' ? currentStopAction.cancelTurnId : null,
         });
       }
 
-      setStoppingTargetKey(stopActionTargetKey);
+      setStoppingTargetKey(currentTargetKey);
 
-      if (stopAction.kind === 'pause_goal') {
-        const paused = await handleGoalCommand('pause', stopAction.pauseGoal, {
+      if (currentStopAction.kind === 'pause_goal') {
+        const paused = await handleGoalCommand('pause', currentStopAction.pauseGoal, {
           showPending: false,
         });
         if (!paused) {
-          setStoppingTargetKey((current) => (current === stopActionTargetKey ? null : current));
+          setStoppingTargetKey((current) => (current === currentTargetKey ? null : current));
         }
         return;
       }
 
-      const turnIdToCancel = stopAction.cancelTurnId;
+      const turnIdToCancel = currentStopAction.cancelTurnId;
       setInputActionState('ready');
       pendingUserInterruptRef.current = true;
       const stopAnalyticsProperties = {
@@ -7721,7 +7744,7 @@ export const SessionChatInterface = memo(
       } catch (error) {
         console.error('Failed to request session cancel', error);
         pendingUserInterruptRef.current = false;
-        setStoppingTargetKey((current) => (current === stopActionTargetKey ? null : current));
+        setStoppingTargetKey((current) => (current === currentTargetKey ? null : current));
         captureSessionEvent('session/stop_request_failed', {
           ...stopAnalyticsProperties,
           duration_ms: getDurationSinceMs(stopStartedAtMs),
@@ -7744,7 +7767,7 @@ export const SessionChatInterface = memo(
       requestSessionCancel,
       session.id,
       stopAction,
-      stopActionTargetKey,
+      resolveStopAction,
       stoppingTargetKey,
       t,
       workspaceId,

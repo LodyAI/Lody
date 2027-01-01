@@ -23,6 +23,7 @@ export {
   collectHydratedRange,
   countUserTurns,
   findLastIndex,
+  latestConversationTurnRow,
   isLatestAssistantForkBlockedByAgentSwitch,
   loadedStart,
   resolveActiveAssistantTurnIdFromIndex,

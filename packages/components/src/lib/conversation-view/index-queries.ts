@@ -55,6 +55,19 @@ export function resolveActiveAssistantTurnIdFromIndex(
   return index < 0 ? undefined : resolveActiveAssistantTurnId([view.index(index)!]);
 }
 
+/** The newest user or assistant row, including one whose body is not hydrated yet. */
+export function latestConversationTurnRow(
+  view: Pick<ConversationView, 'turnCount' | 'index' | 'loadedFrom'>
+): TurnIndexRow | undefined {
+  for (let i = view.turnCount - 1; i >= loadedStart(view); i -= 1) {
+    const row = view.index(i);
+    if (row && !isUnloadedTurnId(row.id) && (row.role === 'user' || row.role === 'assistant')) {
+      return row;
+    }
+  }
+  return undefined;
+}
+
 /**
  * The ids `buildChatStreamItems` reported: the last rendered assistant turn and
  * the last rendered assistant turn that finished, skipping empty entries.
