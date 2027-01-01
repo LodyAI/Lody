@@ -440,7 +440,9 @@ export function unwrapWorkspaceCatalogRow(row: CanonicalRow): CanonicalWorkspace
     entry.kind !== 'mcpServer' &&
     entry.kind !== 'agentRole' &&
     entry.kind !== 'bot' &&
+    entry.kind !== 'memoryRepo' &&
     entry.kind !== 'projectGroup' &&
+    entry.kind !== 'projectMcpDefault' &&
     entry.kind !== 'gitCommitIdentity'
   ) {
     return null

@@ -39,8 +39,8 @@ export type TurnHistoryGateArgs = {
   logger: Logger;
   sessionId: SessionId;
   userTurnId: string;
-  /** Check whether the expected user turn is present. */
-  hasUserTurn?: (turnId: string) => Promise<boolean>;
+  /** Stop any probe that could import history as soon as this gate closes. */
+  hasUserTurn?: (turnId: string, signal: AbortSignal) => Promise<boolean>;
   /** History source used when hasUserTurn is absent. */
   readHistory?: () => Promise<SessionHistoryInput[]>;
   /** Subscribe to local doc changes (remote imports included); returns unsubscribe. */
@@ -162,7 +162,7 @@ export class TurnHistoryGate {
             return;
           }
           const present = args.hasUserTurn
-            ? await args.hasUserTurn(args.userTurnId)
+            ? await args.hasUserTurn(args.userTurnId, this.catchUpAbort.signal)
             : (await args.readHistory!()).some(
                 (entry) => entry.role === 'user' && entry.id === args.userTurnId
               );

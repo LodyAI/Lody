@@ -505,7 +505,7 @@ impl DaemonRuntime {
                     "input id reserved by owned queue",
                 ));
             }
-            dp_write.mutate_loro_session_doc(
+            let persisted_status = dp_write.mutate_loro_session_doc(
                 &ws,
                 &sid.0,
                 is_roost,
@@ -522,6 +522,15 @@ impl DaemonRuntime {
                     derived_from: None,
                 },
             )?;
+            // Both Loro and Roost return the stored status on append or replay.
+            // A port with no history writer must never publish a phantom activation.
+            if persisted_status.is_none() {
+                drop(permit);
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "Session history did not confirm the user turn",
+                ));
+            }
             let patch = BTreeMap::from([
                 ("latestUserMsgId".to_string(), json!(tid.0)),
                 ("lastMessageAt".to_string(), json!(now_ms)),

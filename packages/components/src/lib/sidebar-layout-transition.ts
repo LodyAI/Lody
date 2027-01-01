@@ -1,9 +1,9 @@
 /**
- * Coordinates the desktop sidebar's 220 ms width transition without triggering
- * React re-renders across the workspace. Expensive resize/compositor consumers
- * (the conversation scroll engine, composer footer measurement, and sidebar
- * WorkingGrid animations) pause per-frame work while the flex column is
- * interpolating and settle once on `transitionend`.
+ * Coordinates the desktop sidebar's 220 ms CSS transform slide without
+ * triggering React re-renders across the workspace. Expensive resize/compositor
+ * consumers (the conversation scroll engine, composer footer measurement, and
+ * sidebar WorkingGrid animations) pause per-frame work while the sidebar slides
+ * and settle once on `transitionend` / `transitioncancel`.
  */
 
 type Listener = (transitioning: boolean) => void;

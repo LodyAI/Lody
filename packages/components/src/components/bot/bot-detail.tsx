@@ -22,14 +22,7 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { useRouter } from '@tanstack/react-router';
 import { useAtomValue, useSetAtom } from 'jotai';
-import {
-  Brain,
-  Lock,
-  Menu,
-  PanelRight,
-  ShieldCheck,
-  SquareArrowOutUpRight,
-} from 'lucide-react';
+import { Brain, Lock, Menu, PanelRight, ShieldCheck, SquareArrowOutUpRight } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
@@ -88,6 +81,7 @@ import { getPublicBrowserBridge } from '@/lib/electron-ipc-client';
 import type { SessionNavigationTarget } from '@/lib/session-navigation';
 import { RAIL_HEADER_STYLE, useWindowsCaptionPadStyle } from '@/ui/window-drag-region';
 import { BotConversationLinks } from './bot-conversation-links';
+import { ColleagueBotChat } from './colleague-bot-chat';
 import {
   BotChatSurface,
   type BotChatSurfaceHandle,
@@ -850,42 +844,49 @@ export function BotDetail({ botId }: BotDetailProps) {
     );
   }
 
-  // Colleague Primary Bot guard: discoverable and @-mentionable, but direct chat is strictly forbidden.
+  // A colleague's Primary Bot opens the request conversation, never its private Session.
   if (bot && canDiscoverBot && !canDirectChatBot) {
     const colleagueName = ownerDisplayName ?? bot.name;
+    if (ownPrimaryBot) {
+      return (
+        <ColleagueBotChat
+          // The composer's text and files belong to this account only.
+          key={`${ownPrimaryBot.id}:${bot.id}`}
+          bot={bot}
+          ownBot={ownPrimaryBot}
+          colleagueName={colleagueName}
+          header={
+            <BotSessionTopBar
+              botName={t('bot.collab.primaryGuardTitle', "{{name}}'s personal assistant", {
+                name: colleagueName,
+              })}
+              avatarUrl={botAvatarUrl}
+              leftSlot={leftSlot}
+            />
+          }
+        />
+      );
+    }
     return (
       <BotAccessGate
-        testId="bot-primary-direct-chat-blocked"
+        testId="colleague-bot-needs-own-assistant"
         icon={<ShieldCheck size={20} aria-hidden="true" />}
         title={t('bot.collab.primaryGuardTitle', "{{name}}'s personal assistant", {
           name: colleagueName,
         })}
         description={t(
-          'bot.collab.primaryGuardDescription',
-          'You can’t open a colleague’s personal chat directly. Mention @{{name}} from your own assistant to send a message or request help.',
+          'bot.collab.needOwnAssistant',
+          'Set up your own assistant to exchange messages with {{name}}.',
           { name: colleagueName }
         )}
-        actionLabel={
-          workspaceSlug
-            ? ownPrimaryBot
-              ? t('bot.collab.primaryGuardGoToOwnBot', 'Go to my assistant to @mention')
-              : t('bot.shared.backToWorkspace', 'Back to workspace')
-            : undefined
-        }
+        actionLabel={workspaceSlug ? t('settings.bot.startSetup', 'Set up assistant') : undefined}
         onAction={
           workspaceSlug
             ? () => {
-                if (ownPrimaryBot) {
-                  void router.navigate({
-                    to: '/$workspaceName/bots/$botId',
-                    params: { workspaceName: workspaceSlug, botId: ownPrimaryBot.id },
-                  });
-                } else {
-                  void router.navigate({
-                    to: '/$workspaceName/chat',
-                    params: { workspaceName: workspaceSlug },
-                  });
-                }
+                void router.navigate({
+                  to: '/$workspaceName/bots/new',
+                  params: { workspaceName: workspaceSlug },
+                });
               }
             : undefined
         }

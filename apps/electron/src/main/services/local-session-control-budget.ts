@@ -72,7 +72,6 @@ export function resolveLocalSessionControlTimeoutMs(message: LocalSessionControl
     case 'session/preview-revoke':
     case 'session/preview-status':
     case 'session/bot-diagnostics':
-    case 'session/bot-requests':
       return REQUEST_TIMEOUT_MS
     default: {
       const exhaustive: never = message

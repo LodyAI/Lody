@@ -286,10 +286,12 @@ into the neighbor the planner takes, for the sidebar and the Storybook playgroun
   [`workspace inset browser suite`](../../tests/e2e/workspace-layout-insets.spec.ts)
   checks the real composer fixtures, local inset readers, natural keyboard-padding
   transition, focus and draft retention against a running Storybook build.
-- Sidebar toggle: `WebWorkspaceLayout` retains the full-width sidebar and slides
-  both the sidebar and main pane together on the GPU compositor (transform-only
-  push-slide, settling flex width once on completion; reduced motion applies
-  immediately). `sidebar-layout-transition.ts` coordinates the 220 ms slide so
+- Sidebar toggle: `WebWorkspaceLayout` retains the full-width sidebar, commits
+  its flex `marginRight` declaratively in one layout pass, and slides only the
+  sidebar `transform` over 220 ms on the GPU compositor (reduced motion applies
+  immediately). Native `transitionstart` / `transitionend` / `transitioncancel`
+  listeners attached through the sidebar ref callback drive
+  `sidebar-layout-transition.ts` without effect-owned DOM mutations so
   `WorkingGrid` pauses WAAPI compositor layers and `EngineConversationScroller` /
   `DesktopComposerFooterStrip` defer per-frame resize reactions until the slide
   settles; `SidebarVisibilityGate` pauses sidebar-only sources while hidden, and

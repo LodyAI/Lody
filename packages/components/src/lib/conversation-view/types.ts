@@ -53,6 +53,7 @@ export type TurnIndexInputConfig = Pick<
   | 'memory'
   | 'mcpServerIds'
   | 'configOptionValues'
+  | '_lodyDeliveryKind'
 >;
 
 /**
@@ -69,6 +70,7 @@ export const INDEX_SCALAR_KEYS = [
   'role',
   'timestamp',
   'status',
+  'read',
   'finished',
   'endedAt',
   'sendStatus',

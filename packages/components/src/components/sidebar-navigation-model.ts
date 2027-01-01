@@ -20,6 +20,7 @@ import type {
   StatusViewSession,
 } from '@lody/shared';
 import type { SidebarPinnedSection } from '@/components/sidebar-pinned-sections';
+import type { SessionSharingState } from '@/lib/session-sharing';
 import {
   buildGroups,
   getVisibleSessionGroupRows,
@@ -884,6 +885,70 @@ export function buildCanonicalSidebarProjection(
     unreadItems,
     navRowById,
     pinSectionIdBySessionId,
+  };
+}
+
+export function navSessionRowToSharingMeta(row: NavSessionRow): SessionMeta {
+  return {
+    id: row.id as SessionId,
+    machineId: (row.machineId ?? '') as MachineId,
+    userId: row.owner?.id ?? '',
+    ...(row.localProjectId
+      ? {
+          project: { kind: 'local' as const, localProjectId: row.localProjectId as LocalProjectId },
+        }
+      : {}),
+    ...(row.openedBySessionId ? { openedBySessionId: row.openedBySessionId as SessionId } : {}),
+    ...(row.openerRootSessionId
+      ? { openerRootSessionId: row.openerRootSessionId as SessionId }
+      : {}),
+  } as unknown as SessionMeta;
+}
+
+export function applyCanonicalSidebarSharing(
+  projection: CanonicalSidebarProjection,
+  sharingById: ReadonlyMap<string, SessionSharingState>
+): CanonicalSidebarProjection {
+  if (sharingById.size === 0) return projection;
+  let changed = false;
+  const mapUpdated = (items: SidebarUpdatedItem[]): SidebarUpdatedItem[] => {
+    let localChanged = false;
+    const next = items.map((item) => {
+      const sharing = sharingById.get(item.id);
+      if (!sharing || sharing === item.sharing) return item;
+      localChanged = true;
+      return { ...item, sharing };
+    });
+    if (localChanged) changed = true;
+    return localChanged ? next : items;
+  };
+  const mapList = (rows: SessionListRow[]): SessionListRow[] => {
+    let localChanged = false;
+    const next = rows.map((row) => {
+      const sharing = sharingById.get(row.sessionId);
+      if (!sharing || sharing === row.sharing) return row;
+      localChanged = true;
+      return { ...row, sharing };
+    });
+    if (localChanged) changed = true;
+    return localChanged ? next : rows;
+  };
+  const pinnedSections = projection.pinnedSections.map((section) => {
+    const items = mapUpdated(section.items);
+    return items === section.items ? section : { ...section, items };
+  });
+  const pinnedItems = mapUpdated(projection.pinnedItems);
+  const updatedItems = mapUpdated(projection.updatedItems);
+  const workspaceRepoSessions = mapList(projection.workspaceRepoSessions);
+  const workspaceChatSessions = mapList(projection.workspaceChatSessions);
+  if (!changed) return projection;
+  return {
+    ...projection,
+    pinnedSections,
+    pinnedItems,
+    updatedItems,
+    workspaceRepoSessions,
+    workspaceChatSessions,
   };
 }
 

@@ -202,8 +202,10 @@ function projectCanonicalCatalogRows(
   const servers: WorkspaceMcpServerMeta[] = [];
   const roles: AgentRole[] = [];
   const bots: WorkspaceBot[] = [];
+  const memoryRepos: MemoryRepoDoc[] = [];
   const projects: WorkspaceProject[] = [];
   const pinSections: PinSection[] = [];
+  const projectMcpDefaults: Record<string, ProjectMcpDefault> = {};
   const memberGitIdentities: Record<string, MemberGitIdentityPreference> = {};
 
   for (const entry of entries) {
@@ -252,6 +254,7 @@ function projectCanonicalCatalogRows(
           ...(entry.activeSessionId !== undefined
             ? { activeSessionId: entry.activeSessionId }
             : {}),
+          ...(entry.memory !== undefined ? { memory: entry.memory } : {}),
           machineId: entry.machineId,
           isArchived: entry.isArchived,
           createdAt: entry.createdAtMs ?? entry.updatedAtMs,
@@ -259,6 +262,26 @@ function projectCanonicalCatalogRows(
           updatedAtMs: entry.updatedAtMs,
           revision: entry.revision,
         } as unknown as WorkspaceBot);
+        break;
+      case 'memoryRepo':
+        memoryRepos.push({
+          v: 1,
+          id: entry.id,
+          name: entry.name,
+          ...(entry.description !== undefined ? { description: entry.description } : {}),
+          ownerUserId: entry.ownerUserId,
+          visibility: entry.visibility,
+          storage: entry.storage,
+          ...(entry.isArchived !== undefined ? { isArchived: entry.isArchived } : {}),
+          createdAt: entry.createdAtMs ?? entry.updatedAtMs,
+          updatedAt: entry.updatedAtMs,
+          revision: entry.revision,
+        } as unknown as MemoryRepoDoc);
+        break;
+      case 'projectMcpDefault':
+        projectMcpDefaults[entry.id] = {
+          ids: [...entry.ids] as unknown as ProjectMcpDefault['ids'],
+        };
         break;
       case 'projectGroup':
         projects.push({
@@ -286,14 +309,18 @@ function projectCanonicalCatalogRows(
     }
   }
 
+  memoryRepos.sort(
+    (left, right) => left.createdAt - right.createdAt || left.name.localeCompare(right.name)
+  );
+
   return {
     servers,
     roles,
     bots,
-    memoryRepos: [],
+    memoryRepos,
     projects,
     pinSections,
-    projectMcpDefaults: {},
+    projectMcpDefaults,
     memberGitIdentities,
   };
 }

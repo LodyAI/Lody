@@ -344,20 +344,32 @@ const buildModelInfo = (detail: NextTurnSummaryDetail): ModelInfo | undefined =>
   return { modelId, name };
 };
 
+const nonNegativeIntOrUndefined = (value: unknown): number | undefined => {
+  const n = finiteNumber(value);
+  return n !== undefined && Number.isInteger(n) && n >= 0 ? n : undefined;
+};
+
 const buildTokenUsage = (detail: NextTurnSummaryDetail): SessionTurnTokenUsage | undefined => {
-  const hasAny =
-    finiteNumber(detail.inputTokens) !== undefined ||
-    finiteNumber(detail.outputTokens) !== undefined ||
-    finiteNumber(detail.cacheReadInputTokens) !== undefined ||
-    finiteNumber(detail.cacheCreationInputTokens) !== undefined ||
-    finiteNumber(detail.reasoningOutputTokens) !== undefined;
-  if (!hasAny) return undefined;
+  const inputTokens = nonNegativeIntOrUndefined(detail.inputTokens);
+  const outputTokens = nonNegativeIntOrUndefined(detail.outputTokens);
+  const cacheReadInputTokens = nonNegativeIntOrUndefined(detail.cacheReadInputTokens);
+  const cacheCreationInputTokens = nonNegativeIntOrUndefined(detail.cacheCreationInputTokens);
+  const reasoningOutputTokens = nonNegativeIntOrUndefined(detail.reasoningOutputTokens);
+  if (
+    inputTokens === undefined ||
+    outputTokens === undefined ||
+    cacheReadInputTokens === undefined ||
+    cacheCreationInputTokens === undefined ||
+    reasoningOutputTokens === undefined
+  ) {
+    return undefined;
+  }
   return {
-    inputTokens: nonNegativeInt(detail.inputTokens),
-    outputTokens: nonNegativeInt(detail.outputTokens),
-    cacheReadInputTokens: nonNegativeInt(detail.cacheReadInputTokens),
-    cacheCreationInputTokens: nonNegativeInt(detail.cacheCreationInputTokens),
-    reasoningOutputTokens: nonNegativeInt(detail.reasoningOutputTokens),
+    inputTokens,
+    outputTokens,
+    cacheReadInputTokens,
+    cacheCreationInputTokens,
+    reasoningOutputTokens,
   };
 };
 
