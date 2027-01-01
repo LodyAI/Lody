@@ -40,12 +40,12 @@ use super::roost_access::{
 };
 use super::roost_ops::map_roost_read_error;
 use super::{
-    S3_S4_CAS_RETRIES, batch_session_meta_cas, load_session_meta_fields_cas,
+    S3_S4_CAS_RETRIES, batch_session_meta_cas, load_meta_docs_cas, load_session_meta_fields_cas,
     load_session_meta_fields_strict, read_machine_acp_capability, read_mode, read_session_doc_root,
     resolve_s1_ctx, resolve_s2_ctx, validate_non_empty_session_id,
 };
 use super::{decode_params, encode_result};
-use crate::catalog_sync::{WorkspaceCatalogCoordinator, map_to_flock_rows, scan_flock_room_all};
+use crate::catalog_sync::{WorkspaceCatalogCoordinator, map_to_flock_rows, scan_flock_room_prefix};
 use crate::error::map_client_err;
 use crate::rooms::{
     flock_entry_key_strings, flock_key, flock_put, json_from_wire_value, machine_flock_id,
@@ -55,6 +55,43 @@ use crate::runtime::LodyClientRuntime;
 use loro_repo_client::loro_repo_types::{
     DocNodeKind, DocRootContainerKind, DocSchema, FlockScanQuery, RoomKey,
 };
+
+async fn load_session_and_machine_meta_cas(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+) -> PortResult<(String, Vec<lody_mobile_projection::FlockRow>)> {
+    let room = session_doc_id(sid);
+    for _attempt in 0..S3_S4_CAS_RETRIES {
+        let (s_tx, mut rows) = load_meta_docs_cas(runtime, ws, &[&room]).await?;
+        if !lody_mobile_projection::session_present(&rows, &room) {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                format!("session_not_found: {}", sid.0),
+            ));
+        }
+        let meta = lody_mobile_projection::doc_fields_from_meta(&rows, &room);
+        let Some(mid) = meta
+            .get("machineId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok((room, rows));
+        };
+        let machine_room = format!("machine-{mid}");
+        let (m_tx, m_rows) = load_meta_docs_cas(runtime, ws, &[&machine_room]).await?;
+        if s_tx != m_tx {
+            continue;
+        }
+        rows.extend(m_rows);
+        return Ok((room, rows));
+    }
+    Err(PortError::new(
+        PortErrorKind::Conflict,
+        "session_machine_meta_load_cas_retry_exhausted",
+    ))
+}
 
 fn shortcut_index_flock_id(ws: &WorkspaceId) -> String {
     format!("{}:shortcut-index", ws.0)
@@ -134,7 +171,9 @@ async fn resolve_available_commands(
         ws,
         &MachineId(mid.to_string()),
     ));
-    let Ok(scan) = scan_flock_room_all(runtime.repo_client(), ws, mf_room).await else {
+    let prefix = flock_key(&["acpCapability"]);
+    let Ok(scan) = scan_flock_room_prefix(runtime.repo_client(), ws, mf_room, Some(prefix)).await
+    else {
         return Vec::new();
     };
     let rows = map_to_flock_rows(&scan.rows);
@@ -1273,20 +1312,18 @@ pub(super) async fn handle_session_workspace_path(
     let p: SessionWorkspacePathParams = decode_params("sessionWorkspacePath", params)?;
     let ws = effective_workspace.unwrap_or_else(|| WorkspaceId(p.workspace_id.clone()));
     let sid = validate_non_empty_session_id(&p.session_id)?;
-    let scan = scan_flock_room_all(
-        runtime.repo_client(),
-        &ws,
-        loro_repo_client::loro_repo_types::RoomKey::meta(),
-    )
-    .await?;
-    let rows = map_to_flock_rows(&scan.rows);
-    let room = session_doc_id(&sid);
-    if !lody_mobile_projection::session_present(&rows, &room) {
-        return Err(PortError::new(
-            PortErrorKind::NotFound,
-            format!("session_not_found: {}", p.session_id),
-        ));
-    }
+    let (room, rows) = load_session_and_machine_meta_cas(runtime, &ws, &sid)
+        .await
+        .map_err(|err| {
+            if err.kind == PortErrorKind::NotFound {
+                PortError::new(
+                    PortErrorKind::NotFound,
+                    format!("session_not_found: {}", p.session_id),
+                )
+            } else {
+                err
+            }
+        })?;
     let meta = lody_mobile_projection::doc_fields_from_meta(&rows, &room);
     let machine_id = meta
         .get("machineId")
@@ -1521,17 +1558,15 @@ async fn resolve_file_target(
     }
     let sid = SessionId(trimmed_sid.to_string());
     // Resolve the Session and machine advertisement against the same Meta snapshot.
-    let scan = scan_flock_room_all(
-        runtime.repo_client(),
-        &ws,
-        loro_repo_client::loro_repo_types::RoomKey::meta(),
-    )
-    .await?;
-    let rows = map_to_flock_rows(&scan.rows);
-    let room = session_doc_id(&sid);
-    if !lody_mobile_projection::session_present(&rows, &room) {
-        return Err(PortError::new(PortErrorKind::NotFound, "session_not_found"));
-    }
+    let (room, rows) = load_session_and_machine_meta_cas(runtime, &ws, &sid)
+        .await
+        .map_err(|err| {
+            if err.kind == PortErrorKind::NotFound {
+                PortError::new(PortErrorKind::NotFound, "session_not_found")
+            } else {
+                err
+            }
+        })?;
     let fields = lody_mobile_projection::doc_fields_from_meta(&rows, &room);
     let machine_id = fields
         .get("machineId")
@@ -1728,13 +1763,15 @@ async fn read_machine_protocol_capability(
     machine_id: &str,
     cap_name: &str,
 ) -> u64 {
-    let scan = match scan_flock_room_all(
+    let prefix = flock_key(&["protocolCapabilities"]);
+    let scan = match scan_flock_room_prefix(
         runtime.repo_client(),
         ws,
         loro_repo_client::loro_repo_types::RoomKey::flock(machine_flock_id(
             ws,
             &MachineId(machine_id.to_string()),
         )),
+        Some(prefix),
     )
     .await
     {
@@ -1764,15 +1801,8 @@ async fn meta_protocol_capability(
     machine_id: &str,
     cap_name: &str,
 ) -> u64 {
-    if let Ok(scan) = scan_flock_room_all(
-        runtime.repo_client(),
-        ws,
-        loro_repo_client::loro_repo_types::RoomKey::meta(),
-    )
-    .await
-    {
-        let rows = map_to_flock_rows(&scan.rows);
-        let room = format!("machine-{machine_id}");
+    let room = format!("machine-{machine_id}");
+    if let Ok((_, rows)) = load_meta_docs_cas(runtime, ws, &[&room]).await {
         if is_doc_soft_deleted(&rows, &room) {
             return 0;
         }

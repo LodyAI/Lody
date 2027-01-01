@@ -18,7 +18,7 @@ use loro_repo_client::{Namespace, ReadMode};
 use serde_json::{Value, json};
 
 use super::roost_access::{is_doc_soft_deleted, pregate_workspace_write};
-use super::{best_effort_feature_rpc, now_epoch_ms, read_mode, resolve_s1_ctx};
+use super::{best_effort_feature_rpc, load_meta_docs_cas, now_epoch_ms, read_mode, resolve_s1_ctx};
 use super::{decode_params, encode_result};
 use crate::catalog_sync::{CatalogMutationOps, map_to_flock_rows, scan_flock_room_all};
 use crate::error::map_client_err;
@@ -446,11 +446,8 @@ async fn read_machine_os(
     ws: &WorkspaceId,
     machine_id: &str,
 ) -> Option<String> {
-    let scan = scan_flock_room_all(runtime.repo_client(), ws, RoomKey::meta())
-        .await
-        .ok()?;
-    let rows = map_to_flock_rows(&scan.rows);
     let doc_id = format!("machine-{machine_id}");
+    let (_, rows) = load_meta_docs_cas(runtime, ws, &[&doc_id]).await.ok()?;
     if is_doc_soft_deleted(&rows, &doc_id) {
         return None;
     }
@@ -2020,8 +2017,8 @@ async fn save_schedule_from_draft(
         .as_ref()
         .ok_or_else(|| schedule_error("schedule_invalid"))?;
     let machine_id = text_of(&draft["machineId"]);
-    let scan = scan_flock_room_all(runtime.repo_client(), ws, RoomKey::meta()).await?;
-    let meta_rows = map_to_flock_rows(&scan.rows);
+    let machine_doc_id = format!("machine-{machine_id}");
+    let (_, meta_rows) = load_meta_docs_cas(runtime, ws, &[&machine_doc_id]).await?;
     let (owner, zone) = schedule_machine(&meta_rows, machine_id);
     if owner != actor && owner != format!("svc_ws_{}", ws.0) {
         return Err(schedule_error("schedule_not_owner"));

@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
-use crate::catalog_sync::{WorkspaceCatalogCoordinator, map_to_flock_rows, scan_flock_room_all};
+use crate::catalog_sync::WorkspaceCatalogCoordinator;
 use crate::commands::is_precondition_failed;
 use crate::e2ee::{ClientE2eeEngine, E2eeStateV2};
 use crate::error::{is_streams_http_403_client_err, map_client_err, push_rooms};
@@ -554,11 +554,12 @@ async fn publish_pending_dispatch_meta_cas(
 
     let mut pull_state = MonotonicLatestPullState::default();
     for _attempt in 0..S3_S4_CAS_RETRIES {
-        let Ok(scan) = scan_flock_room_all(cat.repo_client(), workspace_id, RoomKey::meta()).await
+        let Ok((room_tx_id, meta_rows)) =
+            crate::rpc::load_meta_docs_cas_with_client(cat.repo_client(), workspace_id, &[&doc_id])
+                .await
         else {
             return PendingDispatchMetaAction::RetryLater;
         };
-        let meta_rows = map_to_flock_rows(&scan.rows);
         if !session_present(&meta_rows, &doc_id) {
             return if is_doc_soft_deleted(&meta_rows, &doc_id) {
                 PendingDispatchMetaAction::Done
@@ -684,7 +685,7 @@ async fn publish_pending_dispatch_meta_cas(
             set_doc_meta_field(&doc_id, "latestUserMsgId", v_latest),
         ];
         let pre = WritePrecondition::Cas {
-            expected_room_tx_id: scan.room_tx_id,
+            expected_room_tx_id: room_tx_id,
         };
         match ns.meta().batch(ops, Some(pre)).await {
             Ok(_) => return PendingDispatchMetaAction::NeedsMetaUpload,

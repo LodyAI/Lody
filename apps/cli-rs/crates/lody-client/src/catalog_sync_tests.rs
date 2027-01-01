@@ -1242,3 +1242,167 @@ async fn scan_flock_room_prefix_restarts_on_mid_scan_precondition_failed() {
 
     srv_task.abort();
 }
+
+#[tokio::test]
+async fn load_meta_docs_cas_retries_on_tx_mismatch_and_non_empty_uses_limit_one() {
+    use crate::rooms::wire_value_from_json;
+    use serde_json::json;
+
+    let (client_io, mut server_io) = duplex(64 * 1024);
+    let seen_calls = Arc::new(AtomicUsize::new(0));
+    let seen_calls_srv = Arc::clone(&seen_calls);
+
+    let srv_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            let n = match server_io.read(&mut tmp).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            buf.extend_from_slice(&tmp[..n]);
+            while buf.len() >= 4 {
+                let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+                if buf.len() < 4 + len {
+                    break;
+                }
+                let frame = buf.drain(..4 + len).collect::<Vec<_>>();
+                let env: ClientEnvelope = decode_json_body(&frame[4..]).expect("decode env");
+                let msg = match env.request {
+                    ClientRequest::FlockScanPage { query, budget, .. } => {
+                        let call = seen_calls_srv.fetch_add(1, Ordering::SeqCst);
+                        match call {
+                            0 => {
+                                // `["e", "machine-m1"]` at tx 10
+                                assert_eq!(
+                                    query.prefix,
+                                    Some(crate::rooms::flock_key(&["e", "machine-m1"]))
+                                );
+                                ServerMessage::Ok {
+                                    req_id: env.req_id,
+                                    data: RpcResult::FlockPage {
+                                        tx_id: TxId(10),
+                                        room_tx_id: TxId(10),
+                                        page: FlockReadPage {
+                                            examined_rows: 1,
+                                            examined_bytes: 0,
+                                            entries: vec![FlockStateEntry {
+                                                key: crate::rooms::flock_key(&["e", "machine-m1"]),
+                                                value: wire_value_from_json(&json!(true)).unwrap(),
+                                                deleted: false,
+                                            }],
+                                            cursor: None,
+                                            eof: true,
+                                        },
+                                    },
+                                }
+                            }
+                            1 => {
+                                // `["m", "machine-m1"]` advanced to tx 11 -> forces CAS retry!
+                                ServerMessage::Ok {
+                                    req_id: env.req_id,
+                                    data: RpcResult::FlockPage {
+                                        tx_id: TxId(11),
+                                        room_tx_id: TxId(11),
+                                        page: FlockReadPage {
+                                            examined_rows: 0,
+                                            examined_bytes: 0,
+                                            entries: vec![],
+                                            cursor: None,
+                                            eof: true,
+                                        },
+                                    },
+                                }
+                            }
+                            2 => ServerMessage::Ok {
+                                req_id: env.req_id,
+                                data: RpcResult::FlockPage {
+                                    tx_id: TxId(11),
+                                    room_tx_id: TxId(11),
+                                    page: FlockReadPage {
+                                        examined_rows: 1,
+                                        examined_bytes: 0,
+                                        entries: vec![FlockStateEntry {
+                                            key: crate::rooms::flock_key(&["e", "machine-m1"]),
+                                            value: wire_value_from_json(&json!(true)).unwrap(),
+                                            deleted: false,
+                                        }],
+                                        cursor: None,
+                                        eof: true,
+                                    },
+                                },
+                            },
+                            3 => ServerMessage::Ok {
+                                req_id: env.req_id,
+                                data: RpcResult::FlockPage {
+                                    tx_id: TxId(11),
+                                    room_tx_id: TxId(11),
+                                    page: FlockReadPage {
+                                        examined_rows: 1,
+                                        examined_bytes: 0,
+                                        entries: vec![FlockStateEntry {
+                                            key: crate::rooms::flock_key(&[
+                                                "m",
+                                                "machine-m1",
+                                                "os",
+                                            ]),
+                                            value: wire_value_from_json(&json!("linux")).unwrap(),
+                                            deleted: false,
+                                        }],
+                                        cursor: None,
+                                        eof: true,
+                                    },
+                                },
+                            },
+                            _ => {
+                                // `flock_room_non_empty` must use limit=1 and max_rows=1 without prefix.
+                                assert_eq!(query.prefix, None);
+                                assert_eq!(query.limit, Some(1));
+                                assert_eq!(budget.max_rows, 1);
+                                ServerMessage::Ok {
+                                    req_id: env.req_id,
+                                    data: RpcResult::FlockPage {
+                                        tx_id: TxId(11),
+                                        room_tx_id: TxId(11),
+                                        page: FlockReadPage {
+                                            examined_rows: 1,
+                                            examined_bytes: 0,
+                                            entries: vec![FlockStateEntry {
+                                                key: crate::rooms::flock_key(&["e", "session-s1"]),
+                                                value: wire_value_from_json(&json!(true)).unwrap(),
+                                                deleted: false,
+                                            }],
+                                            cursor: None,
+                                            eof: false,
+                                        },
+                                    },
+                                }
+                            }
+                        }
+                    }
+                    _ => unreachable!("unexpected request"),
+                };
+                let encoded = encode_length_prefixed(&msg).expect("encode");
+                server_io.write_all(&encoded).await.expect("write");
+            }
+        }
+    });
+
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let ws = WorkspaceId("ws-scale".into());
+    let (tx, rows) = crate::rpc::load_meta_docs_cas_with_client(&repo_client, &ws, &["machine-m1"])
+        .await
+        .expect("retries on mismatched tx and succeeds");
+    assert_eq!(tx, TxId(11));
+    assert_eq!(rows.len(), 2);
+    assert!(
+        flock_room_non_empty(&repo_client, &ws, RoomKey::meta())
+            .await
+            .expect("non-empty check")
+    );
+    assert_eq!(seen_calls.load(Ordering::SeqCst), 5);
+    srv_task.abort();
+}

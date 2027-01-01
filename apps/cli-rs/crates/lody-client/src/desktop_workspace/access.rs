@@ -11,7 +11,7 @@ use super::visibility::{
     target_session_doc_id,
 };
 use super::{DesktopChannel, DesktopEvent, DesktopEventSink, DesktopWindow, elapsed_ms};
-use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
+use crate::catalog_sync::scan_flock_room_all;
 use crate::e2ee::{DesktopEncryptedMachineSharing, E2eeStateV2};
 use crate::e2ee_runtime::desktop_sharing_policy_epoch;
 use crate::error::map_client_err;
@@ -856,47 +856,122 @@ async fn read_live_meta_doc_or_missing(
     }
 }
 
+struct MetaScanAccum {
+    e_val: Option<Value>,
+    has_m: bool,
+    fields: Map<String, Value>,
+}
+
+impl Default for MetaScanAccum {
+    fn default() -> Self {
+        Self {
+            e_val: None,
+            has_m: false,
+            fields: Map::new(),
+        }
+    }
+}
+
+impl MetaScanAccum {
+    fn is_present(&self) -> bool {
+        if self.e_val.as_ref() == Some(&Value::Bool(false)) {
+            return false;
+        }
+        if self.e_val.as_ref() == Some(&Value::Bool(true)) {
+            return true;
+        }
+        self.has_m
+    }
+}
+
+struct MetaWorkspaceScan {
+    sessions_by_id: HashMap<String, SessionMachineRecord>,
+    machines_in_meta: HashSet<String>,
+    roost_session_ids: HashSet<String>,
+}
+
 async fn scan_all_meta_sessions_and_machines(
     repo_client: &RepoClient,
     workspace_id: &WorkspaceId,
-) -> PortResult<(HashMap<String, SessionMachineRecord>, HashSet<String>)> {
+) -> PortResult<MetaWorkspaceScan> {
     let snap = scan_flock_room_all(repo_client, workspace_id, RoomKey::meta()).await?;
-    let rows = map_to_flock_rows(&snap.rows);
 
-    let mut candidate_sessions = HashSet::new();
-    let mut candidate_machines = HashSet::new();
-    for row in &rows {
-        let Some(room) = row.key.get(1).and_then(Value::as_str) else {
+    let mut sessions_acc: HashMap<String, MetaScanAccum> = HashMap::new();
+    let mut machines_acc: HashMap<String, (Option<bool>, bool)> = HashMap::new();
+
+    for (key, value) in snap.rows.values() {
+        let Some(tag) = key.first().and_then(Value::as_str) else {
             continue;
         };
-        if is_native_session_doc_id(room) {
-            candidate_sessions.insert(room.to_owned());
-        } else if room.starts_with(MACHINE_DOC_PREFIX) && room.len() > MACHINE_DOC_PREFIX.len() {
-            candidate_machines.insert(room.to_owned());
+        let Some(doc_id) = key.get(1).and_then(Value::as_str) else {
+            continue;
+        };
+        if is_native_session_doc_id(doc_id) {
+            let acc = sessions_acc.entry(doc_id.to_owned()).or_default();
+            match (tag, key.len()) {
+                ("e", 2) => acc.e_val = Some(value.clone()),
+                ("m", 2) => {
+                    acc.has_m = true;
+                    if let Some(obj) = value.as_object() {
+                        for (k, v) in obj {
+                            acc.fields.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                ("m", 3) => {
+                    acc.has_m = true;
+                    if let Some(field) = key[2].as_str() {
+                        acc.fields.insert(field.to_owned(), value.clone());
+                    }
+                }
+                _ => {}
+            }
+        } else if doc_id.starts_with(MACHINE_DOC_PREFIX) && doc_id.len() > MACHINE_DOC_PREFIX.len()
+        {
+            let acc = machines_acc
+                .entry(doc_id.to_owned())
+                .or_insert((None, false));
+            match (tag, key.len()) {
+                ("e", 2) => acc.0 = value.as_bool(),
+                ("m", 2 | 3) => acc.1 = true,
+                _ => {}
+            }
         }
     }
 
-    let mut sessions_by_id = HashMap::new();
-    for doc_id in candidate_sessions {
-        if !session_present(&rows, &doc_id) {
+    let mut sessions_by_id = HashMap::with_capacity(sessions_acc.len());
+    let mut roost_session_ids = HashSet::new();
+    for (doc_id, acc) in sessions_acc {
+        if !acc.is_present() {
             continue;
         }
         let session_id = doc_id[SESSION_DOC_PREFIX.len()..].to_owned();
-        let fields = doc_fields_from_meta(&rows, &doc_id);
+        if acc.fields.get("historyBackend").and_then(Value::as_str) == Some("roost") {
+            roost_session_ids.insert(session_id.clone());
+        }
         sessions_by_id.insert(
             session_id.clone(),
-            SessionMachineRecord::from_meta_fields(session_id, &fields),
+            SessionMachineRecord::from_meta_fields(session_id, &acc.fields),
         );
     }
 
-    let mut machines_in_meta = HashSet::new();
-    for doc_id in candidate_machines {
-        if session_present(&rows, &doc_id) {
+    let mut machines_in_meta = HashSet::with_capacity(machines_acc.len());
+    for (doc_id, (e_bool, has_m)) in machines_acc {
+        let present = match e_bool {
+            Some(false) => false,
+            Some(true) => true,
+            None => has_m,
+        };
+        if present {
             machines_in_meta.insert(doc_id[MACHINE_DOC_PREFIX.len()..].to_owned());
         }
     }
 
-    Ok((sessions_by_id, machines_in_meta))
+    Ok(MetaWorkspaceScan {
+        sessions_by_id,
+        machines_in_meta,
+        roost_session_ids,
+    })
 }
 
 impl DesktopWindow {
@@ -1714,6 +1789,42 @@ impl DesktopWindow {
             .await
     }
 
+    /// Ids of the readable legacy-format (non-Roost, non-deleted) Sessions for `workspace_id`,
+    /// computed from a single `:meta` scan without re-reading the room.
+    pub(super) async fn readable_legacy_session_ids_for_search(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<Option<HashSet<String>>> {
+        #[cfg(test)]
+        if self.test_access.is_some() {
+            return Ok(None);
+        }
+        let opts = DESKTOP_WINDOW_ACCESS;
+        if opts.require_attached {
+            self.require_attached(workspace_id)?;
+        }
+        let scan =
+            match scan_all_meta_sessions_and_machines(self.runtime.repo_client(), workspace_id)
+                .await
+            {
+                Ok(res) => res,
+                Err(err) if err.kind == PortErrorKind::NotFound => return Ok(Some(HashSet::new())),
+                Err(err) => return Err(err),
+            };
+        let sessions: Vec<SessionMachineRecord> = scan.sessions_by_id.values().cloned().collect();
+        let mut allowed = self
+            .filter_readable_sessions_with_options(
+                workspace_id,
+                &sessions,
+                &scan.sessions_by_id,
+                &scan.machines_in_meta,
+                opts,
+            )
+            .await?;
+        allowed.retain(|sid| !scan.roost_session_ids.contains(sid));
+        Ok(Some(allowed))
+    }
+
     pub(super) async fn readable_session_ids_with_options(
         &self,
         workspace_id: &WorkspaceId,
@@ -1736,7 +1847,7 @@ impl DesktopWindow {
                     .map_err(|_| denied_error(SessionAccess::Read))?,
             );
         }
-        let (sessions_by_id, machines_in_meta) =
+        let scan =
             match scan_all_meta_sessions_and_machines(self.runtime.repo_client(), workspace_id)
                 .await
             {
@@ -1744,12 +1855,12 @@ impl DesktopWindow {
                 Err(err) if err.kind == PortErrorKind::NotFound => return Ok(HashSet::new()),
                 Err(err) => return Err(err),
             };
-        let sessions: Vec<SessionMachineRecord> = sessions_by_id.values().cloned().collect();
+        let sessions: Vec<SessionMachineRecord> = scan.sessions_by_id.values().cloned().collect();
         self.filter_readable_sessions_with_options(
             workspace_id,
             &sessions,
-            &sessions_by_id,
-            &machines_in_meta,
+            &scan.sessions_by_id,
+            &scan.machines_in_meta,
             opts,
         )
         .await

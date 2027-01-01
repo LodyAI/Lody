@@ -66,10 +66,10 @@ use super::turns_helpers::{
 };
 use super::{
     S3_S4_CAS_RETRIES, apply_doc_patch_cas, batch_session_meta_cas, best_effort_feature_rpc,
-    decode_params, encode_result, load_session_meta_fields_cas, load_session_meta_fields_strict,
-    now_epoch_ms, now_iso, read_machine_rows, read_mode, read_session_doc_root, require_user_id,
-    require_writable, resolve_s1_ctx, resolve_s2_ctx, trimmed_str, upsert_meta_fields_cas,
-    validate_non_empty_session_id,
+    decode_params, encode_result, load_meta_docs_cas, load_session_meta_fields_cas,
+    load_session_meta_fields_strict, now_epoch_ms, now_iso, read_machine_rows, read_mode,
+    read_session_doc_root, require_user_id, require_writable, resolve_s1_ctx, resolve_s2_ctx,
+    trimmed_str, upsert_meta_fields_cas, validate_non_empty_session_id,
 };
 use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
 use crate::commands::is_precondition_failed;
@@ -1197,9 +1197,8 @@ async fn retry_session_meta(
         Err(err) if err.kind == PortErrorKind::NotFound => err,
         Err(err) => return Err(err),
     };
-    let scan = scan_flock_room_all(runtime.repo_client(), ws, RoomKey::meta()).await?;
-    let rows = map_to_flock_rows(&scan.rows);
     let doc = session_doc_id(sid);
+    let (_, rows) = load_meta_docs_cas(runtime, ws, &[&doc]).await?;
     if is_doc_soft_deleted(&rows, &doc) {
         let fields = lody_mobile_projection::doc_fields_from_meta(&rows, &doc)
             .into_iter()
@@ -2139,13 +2138,11 @@ async fn handle_create_session_inner(
     }
     let mut meta_written = false;
     for _attempt in 0..S3_S4_CAS_RETRIES {
-        let latest_scan =
-            match scan_flock_room_all(runtime.repo_client(), &ws, RoomKey::meta()).await {
-                Ok(s) => s,
-                Err(_) if initial_turn_id.is_some() => return create_unknown(Some(created)),
-                Err(err) => return reject_meta(&err),
-            };
-        let latest_rows = map_to_flock_rows(&latest_scan.rows);
+        let (room_tx_id, latest_rows) = match load_meta_docs_cas(runtime, &ws, &[&doc_id]).await {
+            Ok(s) => s,
+            Err(_) if initial_turn_id.is_some() => return create_unknown(Some(created)),
+            Err(err) => return reject_meta(&err),
+        };
         if is_doc_soft_deleted(&latest_rows, &doc_id) {
             return create_rejected("createSession", None);
         }
@@ -2154,7 +2151,7 @@ async fn handle_create_session_inner(
         }
         let ops = upsert_doc(&doc_id, wire_fields.clone(), std::iter::empty::<String>());
         let pre = WritePrecondition::Cas {
-            expected_room_tx_id: latest_scan.room_tx_id,
+            expected_room_tx_id: room_tx_id,
         };
         match ns.meta().batch(ops, Some(pre)).await {
             Ok(_) => {

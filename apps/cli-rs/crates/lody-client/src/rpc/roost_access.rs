@@ -19,7 +19,7 @@ use loro_repo_client::{Namespace, ReadMode};
 use parking_lot::Mutex;
 use serde_json::Value;
 
-use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
+use crate::catalog_sync::flock_room_non_empty;
 use crate::e2ee::{
     ClientE2eeEngine, E2EE_REASON_AWAITING_APPROVAL, E2EE_REASON_AWAITING_KEYS,
     E2EE_REASON_PAIRING, E2EE_REASON_PENDING_WIPE, E2EE_REASON_REVOKED, E2EE_REASON_SEALING_HELD,
@@ -37,7 +37,7 @@ use crate::roost_turns::{
 use crate::rpc::roost_ops::{
     ROOST_RECOVERY_PULL_TIMEOUT_MS, pull_room_strict_bounded, pull_room_strict_bounded_raw,
 };
-use crate::rpc::{read_machine_rows, read_session_doc_root};
+use crate::rpc::{load_meta_docs_cas, read_machine_rows, read_session_doc_root};
 use crate::runtime::LodyClientRuntime;
 use crate::session_sync_roost::{RoostReadError, RoostVisiblePage, read_visible_roost_page};
 
@@ -1052,15 +1052,21 @@ async fn assert_roost_write_allowed_inner(
             None
         };
         let mut live_meta_present = false;
-        if let Ok(scan) = scan_flock_room_all(runtime.repo_client(), ws, RoomKey::meta()).await
-            && !scan.rows.is_empty()
-        {
-            live_meta_present = true;
-            let live_meta = map_to_flock_rows(&scan.rows);
-            // Authoritative non-empty live `:meta` replaces older `:meta` and stale catalog
-            // `machine_rows` caches wholesale, including `None` when `machine-{mid}` was removed
-            // from `:meta` (`REQ-WRITE-12`).
-            resolved_machine_fields = machine_fields_from_rows(&live_meta, mid);
+        let machine_doc_id = format!("machine-{mid}");
+        if let Ok((_, live_meta)) = load_meta_docs_cas(runtime, ws, &[&machine_doc_id]).await {
+            if !live_meta.is_empty() {
+                live_meta_present = true;
+                // Authoritative non-empty live `:meta` replaces older `:meta` and stale catalog
+                // `machine_rows` caches wholesale, including `None` when `machine-{mid}` was
+                // soft-deleted or omitted from `:meta` (`REQ-WRITE-12`).
+                resolved_machine_fields = machine_fields_from_rows(&live_meta, mid);
+            } else if flock_room_non_empty(runtime.repo_client(), ws, RoomKey::meta())
+                .await
+                .unwrap_or(false)
+            {
+                live_meta_present = true;
+                resolved_machine_fields = None;
+            }
         }
 
         // 5. Highest authority: live `{ws}:mf:{mid}` (overrides `"protocolCapabilities"` ONLY when
