@@ -1899,6 +1899,34 @@ pub(crate) fn roost_read_raw_entry(
     }
 }
 
+pub(crate) enum RoostRpcTurnLookup {
+    Completed,
+    Found(Value),
+    Missing,
+    Fallback,
+}
+
+/// Indexed point lookup for `admission::rpc_turn_state` on Roost sessions.
+pub(crate) fn roost_read_rpc_turn_lookup(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    entry_id: &str,
+) -> PortResult<RoostRpcTurnLookup> {
+    if entry_id.is_empty() || entry_id.trim() != entry_id {
+        return Ok(RoostRpcTurnLookup::Fallback);
+    }
+    let room = canonical_roost_room(workspace_id, session_id)?;
+    Ok(
+        match roost_index::read_rpc_turn_lookup_indexed(hub, workspace_id, &room, entry_id)? {
+            roost_index::IndexedRpcTurnLookup::Completed => RoostRpcTurnLookup::Completed,
+            roost_index::IndexedRpcTurnLookup::Found(entry) => RoostRpcTurnLookup::Found(entry),
+            roost_index::IndexedRpcTurnLookup::Missing => RoostRpcTurnLookup::Missing,
+            roost_index::IndexedRpcTurnLookup::Fallback => RoostRpcTurnLookup::Fallback,
+        },
+    )
+}
+
 pub(crate) fn roost_read_raw_entry_records(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,

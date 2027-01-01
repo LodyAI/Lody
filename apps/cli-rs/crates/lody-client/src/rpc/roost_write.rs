@@ -1803,7 +1803,9 @@ async fn send_bound_roost_turn_inner(
         }
         rpc_accepted = Some(accepted);
     }
-    ctx.catalog_coord.flush_after_mutation().await?;
+    ctx.catalog_coord
+        .flush_session_after_mutation(ctx.sid)
+        .await?;
     drop(
         ctx.session_coord
             .refresh_session(ctx.sid, false, true)

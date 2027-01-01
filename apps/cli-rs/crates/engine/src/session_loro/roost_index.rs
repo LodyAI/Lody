@@ -8,9 +8,12 @@ const IDX_BIZ_TABLE: &str = "lody_rs_biz_v1";
 const IDX_TURN_TABLE: &str = "lody_rs_turn_v1";
 const IDX_STATE_TABLE: &str = "lody_rs_st_v1";
 const IDX_PERM_TABLE: &str = "lody_rs_perm_v1";
+const IDX_REPLY_TABLE: &str = "lody_rs_reply_v1";
 const IDX_META_KEY: &[u8] = b"state";
+const IDX_REPLY_META_KEY: &[u8] = b"__meta__";
 const IDX_VERSION: u32 = 1;
-const EVENTS_PAGE_LIMIT: usize = 128;
+const IDX_REPLY_VERSION: u32 = 1;
+const EVENTS_PAGE_LIMIT: usize = 256;
 const MAX_CAS_RETRIES: usize = 8;
 const MAX_ATOMIC_INDEX_CHANGES: usize = 1001;
 
@@ -394,6 +397,42 @@ fn load_vec_entries(
     Ok(())
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct RsReplyMeta {
+    version: u32,
+    event_cursor: u64,
+}
+
+fn assistant_user_turn_id(entry: &Value) -> Option<&str> {
+    (entry.get("role").and_then(Value::as_str) == Some("assistant"))
+        .then(|| entry.get("userTurnId").and_then(Value::as_str))
+        .flatten()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn read_reply_meta(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+) -> PortResult<Option<RsReplyMeta>> {
+    let raw = index_read_batch(
+        hub,
+        workspace_id,
+        room,
+        &[index_key(IDX_REPLY_TABLE, IDX_REPLY_META_KEY)],
+    )?
+    .into_iter()
+    .next()
+    .flatten();
+    match raw {
+        Some(bytes) => Ok(serde_json::from_slice::<RsReplyMeta>(&bytes)
+            .ok()
+            .filter(|m| m.version == IDX_REPLY_VERSION)),
+        None => Ok(None),
+    }
+}
+
 fn decode_index_meta(raw: Option<Vec<u8>>) -> Option<(RsIndexMeta, Option<Vec<u8>>)> {
     match raw {
         Some(bytes) => {
@@ -452,6 +491,11 @@ pub(super) fn ensure_roost_index_caught_up(
         .flatten();
         let Some((mut meta, mut expected_meta_bytes)) = decode_index_meta(raw_meta_opt) else {
             return Ok(IndexCatchupOutcome::UseFullProjection);
+        };
+        let reply_meta = read_reply_meta(hub, workspace_id, room)?;
+        let mut reply_in_sync = match reply_meta.as_ref() {
+            Some(rm) => rm.event_cursor == meta.event_cursor,
+            None => meta.event_cursor == 0,
         };
 
         let mut page_limit = EVENTS_PAGE_LIMIT;
@@ -542,6 +586,7 @@ pub(super) fn ensure_roost_index_caught_up(
             let mut needed_biz: HashSet<String> = HashSet::new();
             let mut needed_state_primaries: HashSet<String> = HashSet::new();
             let mut needed_perm_assts: HashSet<String> = HashSet::new();
+            let mut needed_reply_users: HashSet<String> = HashSet::new();
             let mut sup_targets_to_load: Vec<String> = Vec::new();
 
             for turn in raw_turns {
@@ -569,9 +614,15 @@ pub(super) fn ensure_roost_index_caught_up(
                         Some(ParsedEnvelope::Message {
                             business_id,
                             segment_id,
-                            ..
+                            content,
                         }) => {
                             needed_biz.insert(business_id.clone());
+                            if reply_in_sync
+                                && is_primary_segment_id(segment_id)
+                                && let Some(uid) = assistant_user_turn_id(content)
+                            {
+                                needed_reply_users.insert(uid.to_string());
+                            }
                             if let Some((primary_hex, _, _)) = parse_state_segment_id(segment_id) {
                                 needed_state_primaries.insert(primary_hex.to_string());
                             }
@@ -579,9 +630,15 @@ pub(super) fn ensure_roost_index_caught_up(
                         None => {
                             if let Ok(Some(cand)) =
                                 classify_non_envelope_primary(turn.clone(), false)
-                                && let Some(biz) = &cand.business_id
                             {
-                                needed_biz.insert(biz.clone());
+                                if let Some(biz) = &cand.business_id {
+                                    needed_biz.insert(biz.clone());
+                                }
+                                if reply_in_sync
+                                    && let Some(uid) = assistant_user_turn_id(&cand.primary_entry)
+                                {
+                                    needed_reply_users.insert(uid.to_string());
+                                }
                             }
                         }
                     }
@@ -625,6 +682,20 @@ pub(super) fn ensure_roost_index_caught_up(
                 true,
                 &mut perm_map,
             )?;
+
+            let mut reply_map: HashMap<String, Vec<String>> = HashMap::new();
+            let mut dirty_replies: HashSet<String> = HashSet::new();
+            if reply_in_sync && !needed_reply_users.is_empty() {
+                load_vec_entries(
+                    hub,
+                    workspace_id,
+                    room,
+                    IDX_REPLY_TABLE,
+                    &needed_reply_users,
+                    true,
+                    &mut reply_map,
+                )?;
+            }
 
             let mut candidate_meta = meta.clone();
             let mut dirty_turns: HashSet<String> = HashSet::new();
@@ -741,6 +812,16 @@ pub(super) fn ensure_roost_index_caught_up(
                                     dirty_biz.insert(business_id.clone());
                                 }
                             }
+                            if reply_in_sync
+                                && let Some(uid) = assistant_user_turn_id(&content)
+                                && let Some(replies) = reply_map.get_mut(uid)
+                            {
+                                let before_len = replies.len();
+                                push_sorted_unique(replies, tid_key.clone());
+                                if replies.len() != before_len {
+                                    dirty_replies.insert(uid.to_string());
+                                }
+                            }
                             if !prev_superseded
                                 && let Some(hash) = valid_seal
                                 && candidate_meta
@@ -808,6 +889,16 @@ pub(super) fn ensure_roost_index_caught_up(
                                 push_sorted_unique(&mut biz.primary_turn_ids, tid_key.clone());
                                 if biz.primary_turn_ids.len() != before_len {
                                     dirty_biz.insert(biz_id);
+                                }
+                            }
+                            if reply_in_sync
+                                && let Some(uid) = assistant_user_turn_id(&cand.primary_entry)
+                                && let Some(replies) = reply_map.get_mut(uid)
+                            {
+                                let before_len = replies.len();
+                                push_sorted_unique(replies, tid_key.clone());
+                                if replies.len() != before_len {
+                                    dirty_replies.insert(uid.to_string());
                                 }
                             }
                             if !prev_superseded
@@ -900,6 +991,28 @@ pub(super) fn ensure_roost_index_caught_up(
                     ));
                 }
             }
+            let next_reply_meta = reply_in_sync.then_some(RsReplyMeta {
+                version: IDX_REPLY_VERSION,
+                event_cursor: next_cursor,
+            });
+            if let Some(rm) = &next_reply_meta {
+                for uid in dirty_replies {
+                    if let Some(replies) = reply_map.get(&uid) {
+                        let bytes = encode_json_bytes(replies)?;
+                        changes.push(index_entry(
+                            IDX_REPLY_TABLE,
+                            &sha256_bytes(uid.as_bytes()),
+                            Some(&bytes),
+                        ));
+                    }
+                }
+                let rm_bytes = encode_json_bytes(rm)?;
+                changes.push(index_entry(
+                    IDX_REPLY_TABLE,
+                    IDX_REPLY_META_KEY,
+                    Some(&rm_bytes),
+                ));
+            }
 
             if changes.len() + 1 > MAX_ATOMIC_INDEX_CHANGES {
                 if events.len() > 1 {
@@ -922,6 +1035,9 @@ pub(super) fn ensure_roost_index_caught_up(
             }
             meta = candidate_meta;
             expected_meta_bytes = Some(new_meta_bytes);
+            if next_reply_meta.is_some() {
+                reply_in_sync = true;
+            }
             page_limit = EVENTS_PAGE_LIMIT;
             if !has_more {
                 return Ok(IndexCatchupOutcome::Ready {
@@ -942,6 +1058,115 @@ pub(super) struct IndexedBusinessLookup {
     pub(super) existing: Option<ProjectedRoostEntry>,
     pub(super) used_segments: HashSet<String>,
     pub(super) biz_index: Option<RsBizIndex>,
+}
+
+pub(super) enum IndexedRpcTurnLookup {
+    Completed,
+    Found(Value),
+    Missing,
+    Fallback,
+}
+
+/// Semantically equivalent to `admission::rpc_turn_state`'s Roost history scan:
+/// returns `Completed` when any non-superseded indexed assistant entry linked to
+/// `entry_id` has `finished == true` or numeric `endedAt`, else `Found`/`Missing`
+/// for `entry_id`, falling back to full scan when `lody_rs_reply_v1` is absent or
+/// behind `meta.event_cursor` or any edge case leaves exactness uncertain.
+pub(super) fn read_rpc_turn_lookup_indexed(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+    entry_id: &str,
+) -> PortResult<IndexedRpcTurnLookup> {
+    let uid_key = sha256_bytes(entry_id.as_bytes());
+    for _attempt in 0..MAX_POINT_READ_RETRIES {
+        let IndexCatchupOutcome::Ready {
+            meta,
+            expected_meta_bytes,
+        } = ensure_roost_index_caught_up(hub, workspace_id, room)?
+        else {
+            return Ok(IndexedRpcTurnLookup::Fallback);
+        };
+        let reply_meta = read_reply_meta(hub, workspace_id, room)?;
+        let reply_in_sync = match reply_meta.as_ref() {
+            Some(rm) => rm.event_cursor == meta.event_cursor,
+            None => meta.event_cursor == 0,
+        };
+        if !reply_in_sync {
+            return Ok(IndexedRpcTurnLookup::Fallback);
+        }
+        let reply_bytes = index_read_batch(
+            hub,
+            workspace_id,
+            room,
+            &[index_key(IDX_REPLY_TABLE, &uid_key)],
+        )?
+        .into_iter()
+        .next()
+        .flatten();
+        if let Some(bytes) = reply_bytes {
+            let Ok(reply_tids) = decode_index_json::<Vec<String>>(&bytes, IDX_REPLY_TABLE) else {
+                return Ok(IndexedRpcTurnLookup::Fallback);
+            };
+            let mut turn_map = HashMap::new();
+            let tid_set: HashSet<String> = reply_tids.iter().cloned().collect();
+            load_turn_entries(hub, workspace_id, room, &reply_tids, &mut turn_map)?;
+            let mut state_map = HashMap::new();
+            load_vec_entries(
+                hub,
+                workspace_id,
+                room,
+                IDX_STATE_TABLE,
+                &tid_set,
+                false,
+                &mut state_map,
+            )?;
+            for asst_tid in reply_tids {
+                if turn_map.get(&asst_tid).is_some_and(|t| t.superseded) {
+                    continue;
+                }
+                let states = state_map.remove(&asst_tid).unwrap_or_default();
+                let Ok(Some(projected)) =
+                    project_indexed_turns(hub, workspace_id, room, asst_tid, states, Vec::new())
+                else {
+                    return Ok(IndexedRpcTurnLookup::Fallback);
+                };
+                if projected.entry["role"] == "assistant"
+                    && projected.entry["userTurnId"].as_str() == Some(entry_id)
+                    && (projected.entry["finished"].as_bool() == Some(true)
+                        || projected.entry["endedAt"].is_number())
+                {
+                    if index_cursor_unchanged(
+                        hub,
+                        workspace_id,
+                        room,
+                        &meta,
+                        expected_meta_bytes.as_deref(),
+                    )? {
+                        return Ok(IndexedRpcTurnLookup::Completed);
+                    }
+                    break;
+                }
+            }
+        }
+        if !index_cursor_unchanged(
+            hub,
+            workspace_id,
+            room,
+            &meta,
+            expected_meta_bytes.as_deref(),
+        )? {
+            continue;
+        }
+        return Ok(
+            match read_raw_entry_indexed(hub, workspace_id, room, entry_id)? {
+                IndexedRawEntry::Found(entry) => IndexedRpcTurnLookup::Found(entry),
+                IndexedRawEntry::Missing => IndexedRpcTurnLookup::Missing,
+                IndexedRawEntry::Fallback => IndexedRpcTurnLookup::Fallback,
+            },
+        );
+    }
+    Ok(IndexedRpcTurnLookup::Fallback)
 }
 
 pub(super) enum IndexedRawEntry {
@@ -1388,6 +1613,7 @@ struct CreatedTurnFastPath<'a> {
     preloaded_biz: Option<Option<&'a RsBizIndex>>,
     kind: RsTurnKind,
     sealed: bool,
+    assistant_reply_to: Option<&'a str>,
 }
 
 fn try_record_created_turn_fast_path(
@@ -1407,6 +1633,7 @@ fn try_record_created_turn_fast_path(
         preloaded_biz,
         kind,
         sealed,
+        assistant_reply_to,
     } = fast_path;
     if before_cursor != meta_before.event_cursor || through_cursor <= before_cursor {
         return Ok(());
@@ -1466,6 +1693,42 @@ fn try_record_created_turn_fast_path(
         }
         let biz_bytes = encode_json_bytes(&biz)?;
         changes.push(index_entry(IDX_BIZ_TABLE, &biz_key, Some(&biz_bytes)));
+    }
+
+    let reply_meta = read_reply_meta(hub, workspace_id, room)?;
+    let reply_in_sync = match reply_meta.as_ref() {
+        Some(rm) => rm.event_cursor == meta_before.event_cursor,
+        None => meta_before.event_cursor == 0,
+    };
+    if reply_in_sync {
+        if let Some(uid) = assistant_reply_to {
+            let uid_key = sha256_bytes(uid.as_bytes());
+            let mut replies: Vec<String> = match index_read_batch(
+                hub,
+                workspace_id,
+                room,
+                &[index_key(IDX_REPLY_TABLE, &uid_key)],
+            )?
+            .into_iter()
+            .next()
+            .flatten()
+            {
+                Some(bytes) => decode_index_json::<Vec<String>>(&bytes, IDX_REPLY_TABLE)?,
+                None => Vec::new(),
+            };
+            push_sorted_unique(&mut replies, turn_id_hex.to_string());
+            let reply_bytes = encode_json_bytes(&replies)?;
+            changes.push(index_entry(IDX_REPLY_TABLE, &uid_key, Some(&reply_bytes)));
+        }
+        let next_rm_bytes = encode_json_bytes(&RsReplyMeta {
+            version: IDX_REPLY_VERSION,
+            event_cursor: through_cursor,
+        })?;
+        changes.push(index_entry(
+            IDX_REPLY_TABLE,
+            IDX_REPLY_META_KEY,
+            Some(&next_rm_bytes),
+        ));
     }
 
     let new_meta_bytes = encode_json_bytes(&next_meta)?;
@@ -1645,6 +1908,7 @@ fn append_indexed_entry_inner(
                     preloaded_biz: None,
                     kind: RsTurnKind::NonEnvelopePrimary,
                     sealed: seal,
+                    assistant_reply_to: assistant_user_turn_id(entry),
                 },
             )?;
         }
@@ -1673,6 +1937,7 @@ fn append_indexed_entry_inner(
             preloaded_biz,
             kind: RsTurnKind::Primary,
             sealed: seal,
+            assistant_reply_to: assistant_user_turn_id(entry),
         },
     )?;
     Ok(RoostStoredEntry {
@@ -2090,5 +2355,74 @@ mod point_read_tests {
                 "{case}: u-new must persist across reopen"
             );
         }
+    }
+
+    #[test]
+    fn rpc_turn_lookup_indexed_tracks_user_and_completed_assistant_replies() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mid = lody_ports::MachineId("m-rpc-idx".to_owned());
+        let ws = WorkspaceId("ws-rpc-idx".to_owned());
+        let sid = "s-rpc-idx";
+        let hub = LoroEngineHub::open_dir(dir.path(), mid.clone()).expect("open hub");
+        let room = canonical_roost_room(&ws, sid).expect("room");
+
+        let u1 = json!({"id":"u-1","role":"user","status":"pending","text":"first"});
+        roost_append_raw_entry_with_seal(&hub, &ws, sid, &u1, true).expect("u1");
+        assert!(matches!(
+            read_rpc_turn_lookup_indexed(&hub, &ws, &room, "u-1").expect("lookup u1"),
+            IndexedRpcTurnLookup::Found(ref e) if e["id"] == "u-1"
+        ));
+        assert!(matches!(
+            read_rpc_turn_lookup_indexed(&hub, &ws, &room, "u-missing").expect("lookup missing"),
+            IndexedRpcTurnLookup::Missing
+        ));
+
+        // Assistant reply without finished/endedAt must not mark u-1 Completed.
+        let a1_pending = json!({"id":"a-1","role":"assistant","userTurnId":"u-1","text":"working"});
+        roost_append_raw_entry_with_seal(&hub, &ws, sid, &a1_pending, true).expect("a1 pending");
+        assert!(matches!(
+            read_rpc_turn_lookup_indexed(&hub, &ws, &room, "u-1").expect("lookup u1 still open"),
+            IndexedRpcTurnLookup::Found(_)
+        ));
+
+        // Updating a-1 with finished=true marks u-1 Completed via reply index.
+        let a1_done =
+            json!({"id":"a-1","role":"assistant","userTurnId":"u-1","finished":true,"text":"done"});
+        roost_upsert_raw_entry_with_seal(&hub, &ws, sid, &a1_done, true).expect("a1 done");
+        assert!(matches!(
+            read_rpc_turn_lookup_indexed(&hub, &ws, &room, "u-1").expect("lookup u1 completed"),
+            IndexedRpcTurnLookup::Completed
+        ));
+
+        // Second user turn after reply stays Found, proving reply index stays in lockstep.
+        let u2 = json!({"id":"u-2","role":"user","status":"pending","text":"second"});
+        roost_append_raw_entry_with_seal(&hub, &ws, sid, &u2, true).expect("u2");
+        assert!(matches!(
+            read_rpc_turn_lookup_indexed(&hub, &ws, &room, "u-2").expect("lookup u2"),
+            IndexedRpcTurnLookup::Found(ref e) if e["id"] == "u-2"
+        ));
+
+        // Stale reply metadata falls back cleanly instead of returning a wrong Missing.
+        let stale_rm = encode_json_bytes(&RsReplyMeta {
+            version: IDX_REPLY_VERSION,
+            event_cursor: 0,
+        })
+        .expect("rm bytes");
+        cas_index(
+            &hub,
+            &ws,
+            &room,
+            Vec::new(),
+            vec![index_entry(
+                IDX_REPLY_TABLE,
+                IDX_REPLY_META_KEY,
+                Some(&stale_rm),
+            )],
+        )
+        .expect("write stale reply meta");
+        assert!(matches!(
+            read_rpc_turn_lookup_indexed(&hub, &ws, &room, "u-2").expect("stale fallback"),
+            IndexedRpcTurnLookup::Fallback
+        ));
     }
 }

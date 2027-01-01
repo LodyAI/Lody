@@ -1360,6 +1360,55 @@ impl WorkspaceCatalogCoordinator {
         }
     }
 
+    /// Refreshes a single session's `:meta` rows after a session-scoped write
+    /// without rescanning all sessions or `{ws}:wf:workspace`. Falls back to
+    /// `flush_after_mutation` when the baseline cache is not ready yet.
+    pub(crate) async fn flush_session_after_mutation(
+        self: &Arc<Self>,
+        session_id: &SessionId,
+    ) -> PortResult<()> {
+        if !self.data.lock().meta.is_ready() {
+            return self.flush_after_mutation().await;
+        }
+        let doc_id = session_doc_id(session_id);
+        let (_tx, rows) = crate::rpc::load_meta_docs_cas_with_client(
+            &self.repo_client,
+            &self.workspace_id,
+            &[&doc_id],
+        )
+        .await?;
+        let now_ms = self.clock.now_epoch_ms().as_u64();
+        let plan = {
+            let mut data = self.data.lock();
+            if !data.meta.is_ready() {
+                None
+            } else {
+                let e_canon = canonical_flock_key(&[
+                    Value::String("e".to_owned()),
+                    Value::String(doc_id.clone()),
+                ])?;
+                data.meta.rows.remove(&e_canon);
+                data.meta.rows.retain(|_, (k, _)| {
+                    !(k.len() >= 2
+                        && k[0].as_str() == Some("m")
+                        && k[1].as_str() == Some(doc_id.as_str()))
+                });
+                for row in rows {
+                    if let Some(value) = row.value {
+                        let canon = canonical_flock_key(&row.key)?;
+                        data.meta.rows.insert(canon, (row.key, value));
+                    }
+                }
+                Some(self.apply_publish_locked(&mut data, now_ms, true, true, false)?)
+            }
+        };
+        let Some(plan) = plan else {
+            return self.flush_after_mutation().await;
+        };
+        self.finish_publish_unlocked(plan);
+        Ok(())
+    }
+
     pub(crate) async fn flush_after_mutation(self: &Arc<Self>) -> PortResult<()> {
         let _gate = self.publish_gate.lock().await;
         let meta_scan =

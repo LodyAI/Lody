@@ -552,10 +552,10 @@ pub(crate) fn read_loro_session_history_entry(
 
 mod roost;
 pub(crate) use roost::{
-    RoostExportRead, RoostStoredEntry, roost_append_raw_entry, roost_copy_history,
-    roost_export_visible_entries, roost_read_raw_entries, roost_read_raw_entry,
-    roost_read_raw_entry_records, roost_read_stored_entries, roost_replace_raw_entries,
-    roost_upsert_raw_entry, roost_upsert_raw_entry_with_seal,
+    RoostExportRead, RoostRpcTurnLookup, RoostStoredEntry, roost_append_raw_entry,
+    roost_copy_history, roost_export_visible_entries, roost_read_raw_entries, roost_read_raw_entry,
+    roost_read_raw_entry_records, roost_read_rpc_turn_lookup, roost_read_stored_entries,
+    roost_replace_raw_entries, roost_upsert_raw_entry, roost_upsert_raw_entry_with_seal,
 };
 #[cfg(test)]
 pub(in crate::session_loro) use roost::{
