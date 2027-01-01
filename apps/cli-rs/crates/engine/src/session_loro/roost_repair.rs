@@ -22,6 +22,30 @@ pub(super) fn build_primary_inplace_edit_ops(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static ROOST_PROJECTION_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn count_projection_call() {
+    ROOST_PROJECTION_CALLS.with(|c| c.set(c.get().saturating_add(1)));
+}
+
+#[cfg(test)]
+pub(in crate::session_loro) fn roost_test_take_projection_count() -> usize {
+    ROOST_PROJECTION_CALLS.with(|c| c.replace(0))
+}
+
+pub(in crate::session_loro) fn roost_read_event_cursor(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+) -> PortResult<Option<u64>> {
+    let room = canonical_roost_room(workspace_id, session_id)?;
+    read_room_event_cursor(hub, workspace_id, &room)
+}
+
 pub(super) fn read_room_event_cursor(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,

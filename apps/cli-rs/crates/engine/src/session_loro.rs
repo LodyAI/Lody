@@ -562,13 +562,13 @@ pub(in crate::session_loro) use roost::{
     canonical_roost_room, roost_append_raw_entry_with_seal,
     roost_test_append_cancel_state_with_owner, roost_test_create_turn_with_owner,
     roost_test_edit_turn_at_seq, roost_test_repair_with_after_read_hook,
-    roost_test_repair_with_conditional_write_override, roost_test_turn_next_seq,
-    roost_test_turn_sealed, roost_test_update_entry_with_after_read_hook,
+    roost_test_repair_with_conditional_write_override, roost_test_take_projection_count,
+    roost_test_turn_next_seq, roost_test_turn_sealed, roost_test_update_entry_with_after_read_hook,
 };
 use roost::{
     retry_roost_locked_write, roost_append_raw_entry_locked, roost_find_queued_turn_status,
-    roost_promote_pending_apply_user_turn_locked, roost_replace_tail_locked,
-    roost_update_entry_by_id_locked, roost_upsert_raw_entry_locked,
+    roost_promote_pending_apply_user_turn_locked, roost_read_event_cursor,
+    roost_replace_tail_locked, roost_update_entry_by_id_locked, roost_upsert_raw_entry_locked,
 };
 
 mod admission;
@@ -578,8 +578,8 @@ pub(crate) mod input_queue;
 mod late_repair;
 mod meta_scan;
 pub(crate) use meta_scan::LifecycleScans;
-pub(crate) use roost::ReplyBackfillRegistry;
 pub(crate) use meta_scan::visit_active_sessions_once;
+pub(crate) use roost::ReplyBackfillRegistry;
 pub(crate) mod command_history;
 pub(crate) mod local_queue;
 mod prepared_history;
@@ -589,7 +589,9 @@ mod system_notice;
 mod worktree_script;
 mod write;
 
-pub(crate) use admission::{read_pending_loro_session_turns, rpc_turn_state};
+pub(crate) use admission::{
+    RoostEmptyPendingCache, read_pending_loro_session_turns, rpc_turn_state,
+};
 pub(crate) use late_repair::repair_user_turn_status_if_matches;
 use prepared_history::prepared_entry_conflicts;
 use system_notice::{

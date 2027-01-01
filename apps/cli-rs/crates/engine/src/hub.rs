@@ -327,6 +327,7 @@ pub struct LoroEngineHub {
     push_sink_slot: RwLock<Option<Arc<dyn DataPlanePushSink>>>,
     pub(crate) lifecycle_scans: crate::session_loro::LifecycleScans,
     pub(crate) reply_backfill: crate::session_loro::ReplyBackfillRegistry,
+    pub(crate) roost_empty_pending: crate::session_loro::RoostEmptyPendingCache,
     pub(crate) flock_sync_cache: crate::flock_sync_cache::FlockSyncCache,
     /// Serializes cold full-room Flock exports across workspaces/rooms so two
     /// `FlockExportRaw` + `Flock::from_file` buffers never stack in RAM concurrently.
@@ -544,6 +545,7 @@ impl LoroEngineHub {
             push_sink_slot: RwLock::new(None),
             lifecycle_scans: Default::default(),
             reply_backfill: Default::default(),
+            roost_empty_pending: Default::default(),
             flock_sync_cache: crate::flock_sync_cache::FlockSyncCache::new(),
             cold_export_lock: Mutex::new(()),
             managed_daemon_updates: std::sync::atomic::AtomicBool::new(false),
@@ -600,6 +602,7 @@ impl LoroEngineHub {
             push_sink_slot: RwLock::new(None),
             lifecycle_scans: Default::default(),
             reply_backfill: Default::default(),
+            roost_empty_pending: Default::default(),
             flock_sync_cache: crate::flock_sync_cache::FlockSyncCache::new(),
             cold_export_lock: Mutex::new(()),
             managed_daemon_updates: std::sync::atomic::AtomicBool::new(false),
