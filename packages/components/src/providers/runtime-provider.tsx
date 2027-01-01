@@ -1,5 +1,6 @@
 import * as stylex from '@stylexjs/stylex';
 import { clearSessionImageCache } from '../lib/session-image-cache';
+import { releaseMachineFlockRuntimeCaches } from '../hooks/use-machine-flock-rows';
 import { roostHistoryDatabase } from '../lib/roost-history-cache';
 import { encryptedRoostReplicaDbName } from '../lib/roost-replica/db-names';
 import { ClientPluginHostProvider } from '../plugins/client-host-provider';
@@ -197,6 +198,69 @@ type RuntimeKeyReceptionWait = KeyReceptionWait & {
   phase: 'open' | 'save';
 };
 const noSavedMode: SavedMode = { evidence: new Map(), pendingCreation: false, error: null };
+
+type RuntimeDeps = Parameters<typeof createWorkspaceRuntime>[0];
+type DetachedRuntimeCallbacks = Pick<
+  RuntimeDeps,
+  | 'waitForContentAdmission'
+  | 'getWorkspaceRole'
+  | 'getAuthorizedMachineIds'
+  | 'readDocMetaCache'
+  | 'onAnalyticsEvent'
+  | 'onControlConnectionStateChange'
+  | 'onPresenceSnapshot'
+  | 'onDuplicateMachineIds'
+  | 'onPresenceSyncStateChange'
+>;
+
+// Wraps callbacks passed into `createWorkspaceRuntime` at module scope so a
+// disposed runtime can never retain an older `RuntimeProvider` render closure
+// (and its previous `runtime`/`LoroRepo`) via shared V8 Context scopes.
+function createDetachedRuntimeCallbacks(initial: DetachedRuntimeCallbacks) {
+  let active: DetachedRuntimeCallbacks | null = initial;
+  const callbacks: DetachedRuntimeCallbacks = {
+    ...(initial.waitForContentAdmission
+      ? {
+          waitForContentAdmission: (signal) =>
+            active?.waitForContentAdmission
+              ? active.waitForContentAdmission(signal)
+              : Promise.reject(new Error('Runtime disposed')),
+        }
+      : {}),
+    getWorkspaceRole: () => active?.getWorkspaceRole?.() ?? null,
+    getAuthorizedMachineIds: () => active?.getAuthorizedMachineIds?.() ?? null,
+    readDocMetaCache: (repo, signal) =>
+      active?.readDocMetaCache ? active.readDocMetaCache(repo, signal) : Promise.resolve(null),
+    ...(initial.onAnalyticsEvent
+      ? {
+          onAnalyticsEvent: (event) => {
+            active?.onAnalyticsEvent?.(event);
+          },
+        }
+      : {}),
+    onControlConnectionStateChange: (state) => {
+      active?.onControlConnectionStateChange?.(state);
+    },
+    onPresenceSnapshot: (states) => {
+      active?.onPresenceSnapshot?.(states);
+    },
+    onDuplicateMachineIds: (machineIds) => {
+      active?.onDuplicateMachineIds?.(machineIds);
+    },
+    onPresenceSyncStateChange: (state) => {
+      active?.onPresenceSyncStateChange?.(state);
+    },
+  };
+  return {
+    callbacks,
+    release: () => {
+      active = null;
+    },
+  };
+}
+
+const RUNTIME_ABORT_REASON = new DOMException('Workspace runtime aborted', 'AbortError');
+const RUNTIME_DISPOSED_ERROR = new Error('Runtime disposed');
 
 const isEncryptedDescriptor = (
   descriptor: WorkspaceAdmissionDescriptor
@@ -1134,6 +1198,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       if (wasHeld) refreshNative();
     });
     let encryptedAccess: ReturnType<typeof createE2eeContent> | null = null;
+    let releaseRuntimeCallbacks: (() => void) | undefined;
     const disposeRuntime = (): Promise<void> => {
       if (disposal) return disposal;
       try {
@@ -1150,6 +1215,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         // bridge first would hide that incomplete result behind the same call.
         if (!contentDisposal) {
           const contentAttempt = initialization.then(async () => {
+            releaseMachineFlockRuntimeCaches(workspaceRuntime);
             const results = await Promise.allSettled([
               workspaceClosed ? undefined : workspaceRuntime?.dispose(),
               contentClosed ? undefined : encryptedAccess?.close(),
@@ -1343,9 +1409,10 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     const retire = () => {
       if (retired) return;
       retired = true;
+      releaseMachineFlockRuntimeCaches(workspaceRuntime);
       stopFirstKeyReception();
       setPluginAdmission(null);
-      initializationAbort.abort(new Error('Runtime disposed'));
+      initializationAbort.abort(RUNTIME_DISPOSED_ERROR);
       setRuntime(null);
       setRuntimeInitializing(false);
       clearDocMetaCache();
@@ -1586,25 +1653,10 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         }
         const { createWorkspaceRuntime } = runtimeModule;
         markTodayWindowBoot('runtime-module');
-        workspaceRuntime = await createWorkspaceRuntime({
-          content: encryptedAccess?.content ?? { mode: 'plaintext' },
+        const detachedCallbacks = createDetachedRuntimeCallbacks({
           ...(!isLocalPlatform && !encryptedAccess && !storedDescriptor
             ? { waitForContentAdmission }
             : {}),
-          ...(encryptedAccess
-            ? {
-                e2ee: encryptedAccess.e2ee,
-                e2eeLocalIdentity: localIdentity,
-                ...(nativeLedgerStatus?.deviceId
-                  ? { e2eeDeviceId: nativeLedgerStatus.deviceId }
-                  : {}),
-              }
-            : {}),
-          signal: initializationAbort.signal,
-          accountId,
-          workspaceSlug,
-          workspaceId: effectiveWorkspaceId,
-          apiBaseUrl: API_BASE_URL,
           getWorkspaceRole: () => {
             const workspacesState = platform.workspaces?.state.get();
             if (workspacesState?.status !== 'ready') return null;
@@ -1612,22 +1664,6 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
               workspacesState.workspaces.find((ws) => ws.id === effectiveWorkspaceId)?.role ?? null
             );
           },
-          ...(!isLocalPlatform &&
-          !encryptedAccess &&
-          platform.capabilities.has('teamSharing') &&
-          platform.sessionAccess
-            ? {
-                streamsReadAccess: {
-                  session: platform.identity.session,
-                  port: platform.sessionAccess,
-                },
-              }
-            : {}),
-          eagerSyncSurface,
-          backgroundWork: !isTodayWindow(),
-          // Platform assembly is the only authority for room topology. Do not
-          // re-probe Electron or cloud configuration inside the runtime.
-          syncMode: encryptedAccess ? 'cloud' : runtimeSyncMode,
           getAuthorizedMachineIds: () => {
             const snapshot = authorizedMachineIdsRef.current;
             return snapshot?.workspaceId === effectiveWorkspaceId ? snapshot.machineIds : null;
@@ -1677,6 +1713,41 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
             }
             setPresenceSyncState(state);
           },
+        });
+        releaseRuntimeCallbacks = detachedCallbacks.release;
+        workspaceRuntime = await createWorkspaceRuntime({
+          content: encryptedAccess?.content ?? { mode: 'plaintext' },
+          ...(encryptedAccess
+            ? {
+                e2ee: encryptedAccess.e2ee,
+                e2eeLocalIdentity: localIdentity,
+                ...(nativeLedgerStatus?.deviceId
+                  ? { e2eeDeviceId: nativeLedgerStatus.deviceId }
+                  : {}),
+              }
+            : {}),
+          signal: initializationAbort.signal,
+          accountId,
+          workspaceSlug,
+          workspaceId: effectiveWorkspaceId,
+          apiBaseUrl: API_BASE_URL,
+          ...(!isLocalPlatform &&
+          !encryptedAccess &&
+          platform.capabilities.has('teamSharing') &&
+          platform.sessionAccess
+            ? {
+                streamsReadAccess: {
+                  session: platform.identity.session,
+                  port: platform.sessionAccess,
+                },
+              }
+            : {}),
+          eagerSyncSurface,
+          backgroundWork: !isTodayWindow(),
+          // Platform assembly is the only authority for room topology. Do not
+          // re-probe Electron or cloud configuration inside the runtime.
+          syncMode: encryptedAccess ? 'cloud' : runtimeSyncMode,
+          ...detachedCallbacks.callbacks,
         });
         if (disposed || retired) {
           // The owner's cleanup or the retirement chain disposes it once.
@@ -1746,6 +1817,9 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         workspaceSlug,
       });
       disposed = true;
+      releaseRuntimeCallbacks?.();
+      releaseRuntimeCallbacks = undefined;
+      releaseMachineFlockRuntimeCaches(workspaceRuntime);
       stopFirstKeyReception();
       window.removeEventListener('online', retryContentAdmission);
       window.removeEventListener('online', refreshNative);
@@ -1753,7 +1827,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       unsubscribeLedgerChange();
       unsubscribeAccessLost();
       unsubscribeSealingHeld();
-      initializationAbort.abort();
+      initializationAbort.abort(RUNTIME_ABORT_REASON);
       setPluginAdmission(null);
       setRuntime(null);
       setControlConnectionState('idle');

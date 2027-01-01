@@ -2765,4 +2765,34 @@ describe('RuntimeProvider warm workspace preparation', () => {
       reports.mockRestore();
     }
   });
+
+  it('detaches createWorkspaceRuntime callbacks on cleanup so retired runtimes cannot retain old provider closures', async () => {
+    ordinaryCloud();
+    let capturedDeps: Parameters<typeof createWorkspaceRuntime>[0] | undefined;
+    vi.mocked(createWorkspaceRuntime).mockImplementation(async (deps) => {
+      capturedDeps = deps;
+      return prepared;
+    });
+
+    await render();
+    expect(capturedDeps).toBeDefined();
+
+    await act(async () => store.set(currentWorkspaceSlugAtom, null));
+
+    expect(capturedDeps!.getWorkspaceRole?.()).toBeNull();
+    expect(capturedDeps!.getAuthorizedMachineIds?.()).toBeNull();
+    expect(
+      await capturedDeps!.readDocMetaCache?.(prepared.repo, new AbortController().signal)
+    ).toBeNull();
+    if (capturedDeps!.waitForContentAdmission) {
+      await expect(
+        capturedDeps!.waitForContentAdmission(new AbortController().signal)
+      ).rejects.toThrow('Runtime disposed');
+    }
+    capturedDeps!.onControlConnectionStateChange?.('online');
+    capturedDeps!.onPresenceSnapshot?.({} as never);
+    capturedDeps!.onDuplicateMachineIds?.(new Set());
+    capturedDeps!.onPresenceSyncStateChange?.('connected' as never);
+    expect(store.get(runtimeAtom)).toBeNull();
+  });
 });

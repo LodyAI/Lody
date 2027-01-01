@@ -260,7 +260,28 @@ const APPLIED_ACP_CAPABILITY_OVERRIDES = new WeakMap<
   object,
   Map<MachineId, Map<MachineFlockRowId, MachineFlockRow>>
 >();
+const RELEASED_MACHINE_FLOCK_REPOS = new WeakSet<object>();
 const EMPTY_MACHINE_IDS = new Set<MachineId>();
+
+// Releases per-runtime WeakMap caches so cached flock doc handles whose closures
+// reference `runtime.repo` cannot form an uncollectable V8 WeakMap ephemeron cycle.
+export function releaseMachineFlockRuntimeCaches(
+  runtime: (Pick<WorkspaceRuntime, 'repo'> & Partial<WorkspaceRuntime>) | null | undefined
+): void {
+  if (!runtime) return;
+  SHARED_MACHINE_FLOCK_ROOMS.delete(runtime as WorkspaceRuntime);
+  SHARED_MACHINE_FLOCK_EVENTS.delete(runtime as WorkspaceRuntime);
+  const repo = runtime.repo;
+  if (!repo) return;
+  RELEASED_MACHINE_FLOCK_REPOS.add(repo);
+  const handlesByMachineId = SHARED_MACHINE_FLOCK_HANDLES.get(repo);
+  if (handlesByMachineId) {
+    handlesByMachineId.clear();
+    SHARED_MACHINE_FLOCK_HANDLES.delete(repo);
+  }
+  SHARED_MACHINE_FLOCK_ROOMS_BY_REPO.delete(repo);
+  APPLIED_ACP_CAPABILITY_OVERRIDES.delete(repo);
+}
 let machineFlockRowsPerfMeasureSeq = 0;
 
 export const MACHINE_FLOCK_REMOTE_SYNC_RETRY_BASE_DELAY_MS = 1_000;
@@ -679,6 +700,14 @@ async function openMachineFlockDoc(
   runtime: Pick<WorkspaceRuntime, 'repo' | 'workspaceId'>,
   machineId: MachineId
 ): Promise<MachineFlockDocHandle> {
+  if (RELEASED_MACHINE_FLOCK_REPOS.has(runtime.repo)) {
+    return measureMachineFlockRowsAsync('machine-flock:open-doc', () =>
+      runtime.repo.openFlockDoc(getMachineFlockDocId(runtime.workspaceId, machineId))
+    ).then((handle) => {
+      trackMachineFlockChanges(handle.flock);
+      return handle;
+    });
+  }
   let handlesByMachineId = SHARED_MACHINE_FLOCK_HANDLES.get(runtime.repo);
   if (!handlesByMachineId) {
     handlesByMachineId = new Map();
