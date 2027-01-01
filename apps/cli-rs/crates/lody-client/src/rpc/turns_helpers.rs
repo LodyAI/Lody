@@ -363,6 +363,49 @@ pub(super) async fn sign_saved_queue_input(
     Ok(())
 }
 
+/// Marks all unpaused legacy `mq` items in `session-<sid>` doc with `paused = true` via CAS.
+/// Returns `Ok(Some(updated_root))` when any row changed, or `Ok(None)` when no unpaused rows
+/// exist (zero writes on empty or already-paused queues).
+pub(crate) async fn pause_unpaused_mq_items_doc_cas(
+    doc: &loro_repo_client::DocHandle,
+    mode: loro_repo_client::ReadMode,
+) -> PortResult<Option<Value>> {
+    for _attempt in 0..S3_S4_CAS_RETRIES {
+        let (room_tx_id, root_val) = read_session_doc_root(doc, mode).await?;
+        let mq = root_val
+            .get("mq")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let ops: Vec<Value> = mq
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                item.is_object() && item.get("paused").and_then(Value::as_bool) != Some(true)
+            })
+            .map(|(idx, _)| {
+                json!({
+                    "op": "set",
+                    "path": ["mq", idx, "paused"],
+                    "value": true,
+                })
+            })
+            .collect();
+        if ops.is_empty() {
+            return Ok(None);
+        }
+        if (apply_doc_patch_cas(doc, ops, room_tx_id).await?).is_ok() {
+            let (_, fresh) =
+                read_session_doc_root(doc, loro_repo_client::ReadMode::LocalOnly).await?;
+            return Ok(Some(fresh));
+        }
+    }
+    Err(PortError::new(
+        PortErrorKind::Conflict,
+        "pause_unpaused_mq_items_doc_cas conflicted after CAS retries",
+    ))
+}
+
 pub(crate) async fn append_mq_turn_doc_cas(
     doc: &loro_repo_client::DocHandle,
     mode: loro_repo_client::ReadMode,

@@ -36,10 +36,12 @@ import { productWindows } from '../window-state'
 import {
   AppServerBridgeManager,
   BridgeCrashTracker,
+  isSameBridgeDocumentUrl,
   registerBridgePortBroker,
   type AppServerBridgeConfig,
   type AppServerBridgeManagerOptions,
   type BridgeAcquireEventLike,
+  type BridgeAcquireRejectionReason,
   type BridgeRecoveryEvent,
   type BridgeSenderFrameLike,
   type BridgeSenderLike
@@ -135,6 +137,12 @@ export interface BridgeManagerLike {
     scope: AppServerWindowScope,
     resolveLatestScope?: () => Promise<AppServerWindowScope> | AppServerWindowScope
   ): Promise<{ ok: true; windowId: number } | { ok: false; reason: string }>
+  notifyAcquireRejected?(
+    event: BridgeAcquireEventLike,
+    nonce: unknown,
+    reason: BridgeAcquireRejectionReason,
+    expectedDocumentUrl?: string
+  ): void
   updateAccessFence(
     accountEpoch: number,
     workspaceEpoch: number,
@@ -1837,21 +1845,32 @@ export class AppServerRuntime {
     for (const pending of queued) {
       pending.detach()
       if (pending.sender.isDestroyed()) continue
-      if (pending.senderFrame?.url !== pending.initialUrl) continue
+      if (!isSameBridgeDocumentUrl(pending.initialUrl, pending.senderFrame?.url)) continue
       if (typeof manager.acquireWindowPort !== 'function') continue
-      void Promise.resolve(this.resolveWindowScope())
+      const acquireEvent: BridgeAcquireEventLike = {
+        sender: pending.sender,
+        senderFrame: pending.senderFrame
+      }
+      let scopePromise: Promise<AppServerWindowScope>
+      try {
+        scopePromise = Promise.resolve(this.resolveWindowScope())
+      } catch (error) {
+        scopePromise = Promise.reject(error)
+      }
+      void scopePromise
         .then((scope) =>
-          manager.acquireWindowPort!(
-            {
-              sender: pending.sender,
-              senderFrame: pending.senderFrame
-            },
-            pending.nonce,
-            scope,
-            () => this.resolveWindowScope()
+          manager.acquireWindowPort!(acquireEvent, pending.nonce, scope, () =>
+            this.resolveWindowScope()
           )
         )
-        .catch(() => {})
+        .catch(() => {
+          manager.notifyAcquireRejected?.(
+            acquireEvent,
+            pending.nonce,
+            'scope_recheck_failed',
+            pending.initialUrl
+          )
+        })
     }
   }
 

@@ -1004,6 +1004,8 @@ async fn phase3g_all_15_session_and_proposal_methods_over_uds() {
         .expect("history items")
         .iter()
         .filter_map(|row| row["id"].as_str())
+        // The earlier goal commands report their outcome asynchronously.
+        .filter(|id| *id == user_turn_id || *id == card_turn_id)
         .collect();
     assert_eq!(ids, vec![user_turn_id, card_turn_id]);
 

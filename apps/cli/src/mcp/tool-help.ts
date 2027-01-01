@@ -33,6 +33,14 @@ const commandList = (names: readonly string[]): string =>
 export const LODY_HELP_INSTRUCTIONS = `Before first using ${commandList(LODY_HELP_FIRST_COMMANDS)} in this conversation, read its lody_help({command}); for other Lody commands, read help when their rules are unclear or a call fails, and add detail:"full" for the complete signature.`;
 
 /**
+ * Approved owner guidance (2027-01-01), one sentence in each ACP session's first-turn
+ * reminder so runtimes that neither call `skills/list` at startup nor surface MCP server
+ * instructions still discover the `skill://genui/SKILL.md` resource URI.
+ */
+export const LODY_GENUI_INSTRUCTIONS =
+  'For in-chat answers where interactive controls or visuals materially improve understanding or comparison, read the lody MCP resource skill://genui/SKILL.md (edit workspace files for requested project UI changes).';
+
+/**
  * Approved owner guidance (2026-11-21; first-turn placement 2026-12-01), one sentence per ACP
  * session and only when its working directory has git. With the managed `gh` shim, `gh pr create` links its PR, so only other
  * paths need the action; without the shim (native credentials) every PR needs it.

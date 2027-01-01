@@ -162,6 +162,32 @@ export function createSanitizedBridgeEnv(
   return sanitized
 }
 
+export type BridgeAcquireRejectionReason =
+  | 'scope_changed_while_waiting'
+  | 'scope_recheck_failed'
+  | 'bridge_unavailable'
+  | 'bridge_not_ready'
+
+/**
+ * Returns true only when two URLs refer to the exact same document (identical
+ * scheme, origin, pathname, and query), ignoring in-app `#hash` changes.
+ */
+export function isSameBridgeDocumentUrl(
+  beforeUrl: string | undefined,
+  afterUrl: string | undefined
+): boolean {
+  if (!beforeUrl || !afterUrl) return false
+  try {
+    const before = new URL(beforeUrl)
+    const after = new URL(afterUrl)
+    before.hash = ''
+    after.hash = ''
+    return before.href === after.href
+  } catch {
+    return false
+  }
+}
+
 export function validateBridgeSenderFrame(
   event: BridgeAcquireEventLike,
   options: BridgeSenderValidationOptions = {}
@@ -629,6 +655,34 @@ export class AppServerBridgeManager {
     })
   }
 
+  /**
+   * Notifies a validated, un-navigated renderer that a pending port acquire
+   * was rejected without transferring any MessagePort, so the renderer can
+   * immediately re-acquire with the latest scope instead of waiting 15s.
+   */
+  notifyAcquireRejected(
+    event: BridgeAcquireEventLike,
+    nonce: unknown,
+    reason: BridgeAcquireRejectionReason,
+    expectedDocumentUrl?: string
+  ): void {
+    if (typeof nonce !== 'string' || nonce.length === 0 || nonce.length > 128) {
+      return
+    }
+    if (!validateBridgeSenderFrame(event, this.senderValidation).ok) {
+      return
+    }
+    if (
+      expectedDocumentUrl !== undefined &&
+      !isSameBridgeDocumentUrl(expectedDocumentUrl, event.senderFrame?.url)
+    ) {
+      return
+    }
+    try {
+      event.sender.postMessage(APP_SERVER_BRIDGE_PORT_CHANNEL, { nonce, ok: false, reason }, [])
+    } catch {}
+  }
+
   async acquireWindowPort(
     event: BridgeAcquireEventLike,
     nonce: unknown,
@@ -654,11 +708,15 @@ export class AppServerBridgeManager {
     try {
       await this.waitUntilReady()
     } catch (err) {
+      const rejectionReason: BridgeAcquireRejectionReason =
+        this.shuttingDown || this.disposed ? 'bridge_unavailable' : 'bridge_not_ready'
+      this.notifyAcquireRejected(event, nonce, rejectionReason, initialUrl)
       return { ok: false, reason: err instanceof Error ? err.message : String(err) }
     }
 
     const instance = this.activeInstance
     if (!instance || this.shuttingDown || this.disposed) {
+      this.notifyAcquireRejected(event, nonce, 'bridge_unavailable', initialUrl)
       return { ok: false, reason: 'bridge_unavailable' }
     }
 
@@ -666,7 +724,7 @@ export class AppServerBridgeManager {
     if (!postWaitValidation.ok) {
       return { ok: false, reason: postWaitValidation.reason }
     }
-    if (event.senderFrame?.url !== initialUrl) {
+    if (!isSameBridgeDocumentUrl(initialUrl, event.senderFrame?.url)) {
       return { ok: false, reason: 'sender_navigated_while_waiting' }
     }
 
@@ -680,11 +738,25 @@ export class AppServerBridgeManager {
           latest.workspaceEpoch !== initialScope.workspaceEpoch ||
           !sameWorkspaceIds(latest.workspaceIds, initialScope.workspaceIds)
         ) {
+          this.notifyAcquireRejected(event, nonce, 'scope_changed_while_waiting', initialUrl)
           return { ok: false, reason: 'scope_changed_while_waiting' }
         }
         currentScope = latest
       } catch {
+        this.notifyAcquireRejected(event, nonce, 'scope_recheck_failed', initialUrl)
         return { ok: false, reason: 'scope_recheck_failed' }
+      }
+
+      if (this.activeInstance !== instance || this.shuttingDown || this.disposed) {
+        this.notifyAcquireRejected(event, nonce, 'bridge_unavailable', initialUrl)
+        return { ok: false, reason: 'bridge_unavailable' }
+      }
+      const postScopeValidation = validateBridgeSenderFrame(event, this.senderValidation)
+      if (!postScopeValidation.ok) {
+        return { ok: false, reason: postScopeValidation.reason }
+      }
+      if (!isSameBridgeDocumentUrl(initialUrl, event.senderFrame?.url)) {
+        return { ok: false, reason: 'sender_navigated_while_waiting' }
       }
     }
 
@@ -1486,19 +1558,24 @@ export function registerBridgePortBroker(
   resolveScope: (event: IpcMainEvent) => AppServerWindowScope | Promise<AppServerWindowScope>
 ): () => void {
   const handler = (event: IpcMainEvent, nonce: unknown): void => {
-    void Promise.resolve(resolveScope(event))
+    const acquireEvent: BridgeAcquireEventLike = {
+      sender: event.sender as unknown as BridgeSenderLike,
+      senderFrame: event.senderFrame as unknown as BridgeSenderFrameLike | null
+    }
+    const initialUrl = acquireEvent.senderFrame?.url
+    let scopePromise: Promise<AppServerWindowScope>
+    try {
+      scopePromise = Promise.resolve(resolveScope(event))
+    } catch (error) {
+      scopePromise = Promise.reject(error)
+    }
+    void scopePromise
       .then((scope) =>
-        manager.acquireWindowPort(
-          {
-            sender: event.sender as unknown as BridgeSenderLike,
-            senderFrame: event.senderFrame as unknown as BridgeSenderFrameLike | null
-          },
-          nonce,
-          scope,
-          () => resolveScope(event)
-        )
+        manager.acquireWindowPort(acquireEvent, nonce, scope, () => resolveScope(event))
       )
-      .catch(() => {})
+      .catch(() => {
+        manager.notifyAcquireRejected(acquireEvent, nonce, 'scope_recheck_failed', initialUrl)
+      })
   }
   ipcMain.on(APP_SERVER_BRIDGE_ACQUIRE_CHANNEL, handler)
   return () => {

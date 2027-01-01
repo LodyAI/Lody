@@ -2259,3 +2259,94 @@ void test('cloud createInputTransport routes commands to session remote machineI
   registry.dispose()
   client.close('test_done')
 })
+
+void test('initRendererAppServerBridge immediately re-acquires with a fresh nonce on scope_changed_while_waiting without waiting 15s', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const winListeners = new Set()
+  const targetWindow = {
+    addEventListener: (_type, fn) => winListeners.add(fn),
+    removeEventListener: (_type, fn) => winListeners.delete(fn),
+    dispatch: (data, ports = []) => {
+      for (const fn of [...winListeners]) {
+        fn({ source: targetWindow, data, ports })
+      }
+    }
+  }
+  const previousWindow = globalThis.window
+  globalThis.window = targetWindow
+  const seenNonces = []
+  const { port1, port2 } = createMockRendererPortPair()
+
+  const ipc = {
+    async invoke(channel) {
+      if (channel === 'app.getAppServerCutoverSwitch') {
+        return {
+          enabled: true,
+          localCanonicalEnabled: true,
+          cloudCanonicalEnabled: false
+        }
+      }
+      return null
+    },
+    on() {
+      return () => {}
+    },
+    send() {},
+    acquireBridgePort(nonce) {
+      seenNonces.push(nonce)
+      if (seenNonces.length <= 2) {
+        // Main rejects first two attempts because account/workspace scope changed mid-wait.
+        queueMicrotask(() => {
+          targetWindow.dispatch(
+            {
+              type: 'lody:bridge-port',
+              nonce,
+              ok: false,
+              reason: 'scope_changed_while_waiting'
+            },
+            []
+          )
+        })
+      } else {
+        queueMicrotask(() => {
+          targetWindow.dispatch(nonce, [port1])
+          announceReady(port2)
+        })
+      }
+    }
+  }
+
+  let session = null
+  try {
+    session = await initRendererAppServerBridge(ipc, {
+      enableCanonicalHistory: false
+    })
+    assert.ok(session)
+
+    // Drain microtasks with ZERO timer advance: first rejection retries immediately (0ms),
+    // while a repeated rejection falls back to bounded backoff (25ms) instead of spinning.
+    for (let i = 0; i < 8; i += 1) {
+      await Promise.resolve()
+    }
+    assert.equal(seenNonces.length, 2, 'first scope_changed_while_waiting must retry immediately')
+    assert.notEqual(seenNonces[0], seenNonces[1])
+
+    // Ticking 25ms (<< 15_000ms) completes the backed-off third attempt.
+    t.mock.timers.tick(25)
+    for (let i = 0; i < 8; i += 1) {
+      await Promise.resolve()
+    }
+
+    assert.equal(seenNonces.length, 3, 'second rejection must retry after 25ms bounded backoff')
+    assert.notEqual(seenNonces[1], seenNonces[2])
+    assert.equal(session.client.isConnected, true)
+  } finally {
+    session?.dispose()
+    t.mock.timers.reset()
+    if (previousWindow === undefined) {
+      delete globalThis.window
+    } else {
+      globalThis.window = previousWindow
+    }
+  }
+})

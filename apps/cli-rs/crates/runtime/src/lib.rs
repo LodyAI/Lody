@@ -574,49 +574,11 @@ impl DaemonRuntime {
     }
 
     pub async fn start_sorbet_store_mirror(&self) -> PortResult<()> {
-        self.migrate_legacy_sorbet_data_directory().await;
         let sorbet = self.e2ee_gateway.sorbet_control();
         let sink: Arc<dyn lody_agent::StoreMirrorSink> = Arc::clone(&self.store_mirror_sink) as _;
         let sub = sorbet.subscribe_store_mirror(Arc::clone(&sink)).await?;
         *self.store_mirror_sub.lock() = Some(sub);
         Ok(())
-    }
-
-    /// MIGRATION (remove in the next release): earlier Lody builds kept Sorbet state at
-    /// `<LodyDataDir>/sorbet`. Move an existing legacy store into Sorbet's own directory
-    /// once when the Sorbet directory has no content yet, after retiring its legacy service.
-    async fn migrate_legacy_sorbet_data_directory(&self) {
-        let (Some(data_dir), Some(target)) = (
-            self.project_catalog_data_dir.as_deref(),
-            self.sorbet_data_dir.as_deref(),
-        ) else {
-            return;
-        };
-        let legacy = data_dir.join("sorbet");
-        if legacy == target || !legacy.is_dir() {
-            return;
-        }
-        let retire_budget =
-            Duration::from_millis(1_500).min(crate::sorbet_retire::SORBET_SERVICE_RETIRE_BUDGET);
-        let retired = crate::sorbet_retire::retire_sorbet_acp_service(&legacy, retire_budget).await;
-        lody_telemetry::tracing::debug!(
-            retired,
-            "legacy sorbet ACP service retire completed before migration"
-        );
-        match lody_agent::sorbet_data_dir::migrate_legacy_sorbet_data_directory(&legacy, target) {
-            Ok(true) => {
-                lody_telemetry::tracing::debug!(
-                    "moved legacy Sorbet store into Sorbet data directory"
-                );
-            }
-            Ok(false) => {}
-            Err(error) => {
-                lody_telemetry::tracing::warn!(
-                    %error,
-                    "legacy Sorbet store migration failed"
-                );
-            }
-        }
     }
 
     pub fn with_mcp_stdio_mount_builder(mut self, builder: Arc<McpStdioMountBuilder>) -> Self {

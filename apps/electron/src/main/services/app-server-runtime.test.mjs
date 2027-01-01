@@ -5711,6 +5711,93 @@ void test('preparePortBroker buffers early window port requests until bridge man
   }
 })
 
+void test('preparePortBroker flush preserves in-app hash navigation while dropping cross-document and cross-origin navigation', async () => {
+  const { runtime } = await loadRuntimeModules()
+  let earlyListener = null
+  const acquired = []
+
+  const makeSender = (id, url) => {
+    const listeners = new Map()
+    const frame = { url, parent: null }
+    const sender = {
+      id,
+      isDestroyed: () => false,
+      on: (event, fn) => {
+        const set = listeners.get(event) ?? new Set()
+        set.add(fn)
+        listeners.set(event, set)
+      },
+      removeListener: (event, fn) => {
+        listeners.get(event)?.delete(fn)
+      }
+    }
+    return { sender, senderFrame: frame }
+  }
+
+  const rt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({ enabled: true, source: 'setting' }),
+    resolveAppServerBinary: () => null,
+    discoverEndpoint: () => ({
+      status: 'ready',
+      source: 'env',
+      dataDir: '/tmp/lody-early-hash',
+      endpoint: 'unix:///tmp/lody-early-hash/app-server.sock',
+      ipcPath: '/tmp/lody-early-hash/app-server.sock',
+      uiToken: 'tok-early-hash'
+    }),
+    subscribePortAcquire: (listener) => {
+      earlyListener = listener
+      return () => {
+        earlyListener = null
+      }
+    },
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      acquireWindowPort: async (event, nonce) => {
+        acquired.push({ windowId: event.sender.id, nonce, url: event.senderFrame?.url })
+        return { ok: true, windowId: event.sender.id }
+      },
+      updateAccessFence: () => {},
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  try {
+    rt.preparePortBroker()
+    assert.ok(earlyListener)
+
+    const hashWin = makeSender(301, 'file:///app/out/renderer/index.html#/')
+    const pathWin = makeSender(302, 'file:///app/out/renderer/index.html#/')
+    const crossOriginWin = makeSender(303, 'http://127.0.0.1:5173/#/')
+
+    earlyListener({ sender: hashWin.sender, senderFrame: hashWin.senderFrame }, 'nonce-hash-early')
+    earlyListener({ sender: pathWin.sender, senderFrame: pathWin.senderFrame }, 'nonce-path-early')
+    earlyListener(
+      { sender: crossOriginWin.sender, senderFrame: crossOriginWin.senderFrame },
+      'nonce-cross-early'
+    )
+
+    // In-app HashRouter redirect vs full document / cross-origin change before runtime activates.
+    hashWin.senderFrame.url = 'file:///app/out/renderer/index.html#/local-selfhost/chat'
+    pathWin.senderFrame.url = 'file:///app/out/renderer/other.html#/'
+    crossOriginWin.senderFrame.url = 'https://evil.example/#/'
+
+    assert.equal(await rt.start(), true)
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.deepEqual(acquired, [
+      {
+        windowId: 301,
+        nonce: 'nonce-hash-early',
+        url: 'file:///app/out/renderer/index.html#/local-selfhost/chat'
+      }
+    ])
+  } finally {
+    await rt.shutdown('test_done')
+  }
+})
+
 void test('preparePortBroker is a no-op when Rust engine cutover is disabled', async () => {
   const { runtime } = await loadRuntimeModules()
   let subscribed = false

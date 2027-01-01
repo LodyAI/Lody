@@ -55,9 +55,7 @@ its first output or exit.
   not the connector package version, identifies a reused running service; capabilities
   are always probed. Execution and Control share Sorbet's own user-level data directory
   (`SORBET_DATA_DIR`, then `~/.sorbet`) across Lody workspaces; Sorbet owns its format and
-  migration, so Lody never parses or rewrites its stores. A temporary one-release migration
-  moves a legacy `<LodyDataDir>/sorbet` store when the destination has no content; remove it
-  in the next release.
+  migration, so Lody never parses or rewrites its stores.
   The `dimcode acp` builtin is user-installed. Users manage Dimcode installation and versions; Lody disables
   upstream auto-update in its child process and never downloads a fallback. Credentials
   remain in Dimcode's own configuration or provider environment. Refresh capabilities
