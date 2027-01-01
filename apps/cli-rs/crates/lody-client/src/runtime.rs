@@ -150,8 +150,6 @@ struct WorkspaceEvictionHandles {
 }
 
 impl WorkspaceEvictionHandles {
-    /// Executes the 7-step fail-closed eviction sequence without nested locks or reentering
-    /// `e2ee_engine` from synchronous E2EE event sinks (`REQ-SYNC-07`).
     fn stop_search_worker(&self, workspace_id: &WorkspaceId) {
         let base_dir = match &*self.state.lock() {
             RuntimePhase::Running { start_config, .. } => Some(start_config.base_data_dir.clone()),
@@ -165,6 +163,8 @@ impl WorkspaceEvictionHandles {
         }
     }
 
+    /// Executes the 7-step fail-closed eviction sequence without nested locks or reentering
+    /// `e2ee_engine` from synchronous E2EE event sinks (`REQ-SYNC-07`).
     fn evict_workspace(
         &self,
         workspace_id: &WorkspaceId,
