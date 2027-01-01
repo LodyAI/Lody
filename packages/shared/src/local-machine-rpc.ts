@@ -34,6 +34,7 @@ import {
   AndroidEmulatorResponseSchema,
 } from './android-emulator';
 import { SessionFileRootIdSchema } from './project-path';
+import { SessionQueueOperationSchema, SessionQueueOperationResponseSchema } from './session-queue';
 import { FileDownloadRequestSchema, FileDownloadResponseSchema } from './file-download';
 import { ProjectLocalMemberProbeSchema } from './workspace-project';
 import { MemoryProviderRequestSchema, MemoryProviderResponseSchema } from './memory-provider';
@@ -1408,6 +1409,10 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
     params: SessionEditAndResendSpecSchema,
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('session/queue-operation'),
+    params: SessionQueueOperationSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('session/dispatch-turn'),
     params: z
       .object({
@@ -1754,6 +1759,7 @@ export const LocalMachineRpcResultSchema = z.union([
   SessionGenerateTitleResponseSchema,
   SessionPreviewEndpointAcquireResponseSchema,
   SessionPreviewEndpointReleaseResponseSchema,
+  SessionQueueOperationResponseSchema,
   SessionSteerResponseSchema,
   SessionPreviewCreateResponseSchema,
   SessionPreviewRevokeResponseSchema,

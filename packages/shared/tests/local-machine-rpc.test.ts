@@ -1,4 +1,12 @@
 import { describe, expect, it } from 'vitest';
+import { LoroDoc } from 'loro-crdt';
+import { hostQueue, inputEvidence } from '../src/session-input-delivery';
+import vectors from '../src/session-input-vectors.json';
+import {
+  SessionQueueOperationSchema,
+  matchedSessionQueueResponse,
+  sessionQueueFingerprint,
+} from '../src/session-queue';
 import {
   LocalMachineRpcResponseSchema,
   LocalMachineRpcRequestSchema,
@@ -10,8 +18,255 @@ import {
   safeParseLocalMachineRpcRequest,
 } from '../src/local-machine-rpc';
 import { isE2eeFeatureMethod, E2eeFeatureInputSchema, e2eeRpcPolicy } from '../src/e2ee-rpc';
+import {
+  CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+  machineSupportsSessionQueueOperations,
+  machineSupportsSessionInputOwnership,
+} from '../src/machine-protocol-capabilities';
 
 describe('local Machine RPC', () => {
+  it('binds provider option keys in owner order and never accepts an added Steer target', () => {
+    const { workspaceId, ...input } = vectors.request;
+    const steer = SessionQueueOperationSchema.parse(input);
+    const claim = {
+      type: 'session/queue-operation_response',
+      sessionId: input.sessionId,
+      receipt: { ...vectors.receipt, state: 'claimed' },
+    };
+    expect(matchedSessionQueueResponse(claim, workspaceId, 'loro', steer)).toEqual(claim);
+    const direct = SessionQueueOperationSchema.parse({
+      ...input,
+      command: { ...input.command, expectedTurnId: undefined },
+    });
+    // On a wire round trip a missing optional key is absent.
+    const wire = SessionQueueOperationSchema.parse(JSON.parse(JSON.stringify(direct)));
+    const digest = sessionQueueFingerprint(workspaceId, 'loro', wire);
+    const unrelated = {
+      ...claim,
+      receipt: { ...claim.receipt, fingerprint: digest, revisionId: 'qr1:' + digest },
+    };
+    expect(matchedSessionQueueResponse(unrelated, workspaceId, 'loro', wire)).toBeNull();
+  });
+
+  it('projects only the claimed revision, destination, execution and owner head in the mobile delivery vectors', () => {
+    const { receipt: base, history, queued, historyFingerprint } = vectors;
+    const { operationId, inputId, revisionId } = base;
+    const doc = new LoroDoc();
+    doc.getList('inputQueue').push(queued);
+    const heads = doc.getMap('inputQueueHeads');
+    const claims = doc.getMap('inputQueueClaims');
+    const receipts = doc.getMap('inputQueueReceipts');
+    for (const e of vectors.events) {
+      heads.set(inputId, e.missingHead ? 'next' : operationId);
+      claims.set(revisionId, e.missingClaim ? 'other' : operationId);
+      if (e.missingReceipt) receipts.delete(operationId);
+      else
+        receipts.set(operationId, {
+          ...base,
+          ...(e.destinationId && { destinationId: e.destinationId }),
+          ...(e.state && { state: e.state }),
+          ...(e.outcome && { outcome: e.outcome }),
+          ...(e.delivery && { delivery: { historyFingerprint, ...e.delivery } }),
+        });
+      doc.commit();
+      const proof = inputEvidence(
+        doc,
+        history.id,
+        e.changedRevision ? queued.revisionId : revisionId
+      );
+      expect(
+        {
+          inputResult: proof?.inputResult ?? null,
+          delivery: proof?.delivery ?? null,
+          delivered: proof?.delivered ?? false,
+          status: proof?.status ?? null,
+        },
+        e.name
+      ).toEqual(e.want);
+      expect(
+        hostQueue(doc).map((row) => row.$cid),
+        e.name
+      ).toEqual([queued.revisionId]);
+    }
+  });
+  it('binds direct sends to the input, backend and original target, and distinguishes storage from application', () => {
+    expect(
+      machineSupportsSessionInputOwnership({ protocolCapabilities: { sessionQueueOperations: 1 } })
+    ).toBe(false);
+    expect(
+      machineSupportsSessionInputOwnership({ protocolCapabilities: { sessionInputOwnership: 1 } })
+    ).toBe(false);
+    expect(
+      machineSupportsSessionInputOwnership({
+        protocolCapabilities: { sessionQueueOperations: 1, sessionInputOwnership: 1 },
+      })
+    ).toBe(true);
+    const operationId = 'dispatch:q';
+    const command = {
+      action: 'dispatch',
+      inputId: 'q',
+      historyBackend: 'roost',
+      expectedTurnId: 'assistant-a',
+      body: { task: 'hello', acpSessionConfig: { prompt: 'hello' } },
+    };
+    const request = (command: unknown, op = operationId) =>
+      LocalMachineRpcRequestSchema.safeParse({
+        method: 'session/queue-operation',
+        workspaceId: 'w',
+        machineId: 'm',
+        params: { sessionId: 's', userId: 'u', machineId: 'm', operationId: op, command },
+      }).success;
+    expect(request(command)).toBe(true);
+    expect(request({ ...command, expectedTurnId: undefined, historyBackend: 'loro' })).toBe(true);
+    expect(request(command, 'dispatch:b')).toBe(false);
+    expect(request({ ...command, expectedTurnId: 'q' })).toBe(false);
+    expect(request({ ...command, historyBackend: undefined })).toBe(false);
+    expect(request({ ...command, delivery: { phase: 'applied' } })).toBe(false);
+    const accepted = (receipt: unknown) =>
+      LocalMachineRpcResponseSchema.safeParse({
+        ok: true,
+        result: { type: 'session/queue-operation_response', sessionId: 's', receipt },
+      }).success;
+    const fingerprint = 'a'.repeat(64);
+    const owner = {
+      state: 'claimed',
+      action: 'dispatch',
+      inputId: 'q',
+      destinationId: 'q',
+      expectedTurnId: 'assistant-a',
+      operationId,
+      fingerprint,
+      revisionId: 'qr1:' + fingerprint,
+      sourceFingerprint: 'b'.repeat(64),
+    };
+    expect(accepted(owner)).toBe(true);
+    expect(accepted({ ...owner, outcome: 'applied' })).toBe(false);
+    const run = { historyFingerprint: 'f'.repeat(64), executionId: 'assistant-a', generation: 4 };
+    const applied = {
+      ...owner,
+      state: 'queue_consumed',
+      outcome: 'applied',
+      delivery: { ...run, phase: 'applied' },
+    };
+    expect(accepted(applied)).toBe(true);
+    expect(
+      accepted({ ...applied, delivery: { ...applied.delivery, executionId: 'assistant-b' } })
+    ).toBe(false);
+    const refused = { ...applied, outcome: 'not-applied' };
+    const ready = { historyFingerprint: run.historyFingerprint, phase: 'ready' };
+    expect(accepted({ ...refused, delivery: { ...ready, terminal: 'canceled' } })).toBe(true);
+    expect(accepted({ ...refused, delivery: { ...ready, terminal: 'handled' } })).toBe(false);
+    const followUp = { ...ready, phase: 'submitting', executionId: 'assistant-q' };
+    expect(accepted({ ...refused, delivery: followUp })).toBe(true);
+    expect(accepted({ ...refused, delivery: { ...followUp, executionId: 'assistant-a' } })).toBe(
+      false
+    );
+    expect(accepted({ ...applied, delivery: undefined })).toBe(false);
+    expect(accepted({ ...applied, delivery: { ...applied.delivery, generation: undefined } })).toBe(
+      false
+    );
+    expect(accepted({ ...applied, delivery: { ...applied.delivery, terminal: 'canceled' } })).toBe(
+      true
+    );
+    const lost = {
+      ...applied,
+      outcome: 'delivery-unknown',
+      delivery: { ...run, phase: 'unknown' },
+    };
+    expect(accepted(lost)).toBe(true);
+    expect(accepted({ ...lost, delivery: { ...lost.delivery, terminal: 'handled' } })).toBe(false);
+  });
+
+  it('keeps versioned queue consumption on capable plaintext hosts and requires an exact target', () => {
+    const method = 'session/queue-operation';
+    const revisionId = 'qr1:' + 'a'.repeat(64);
+    const command = { action: 'steer', revisionId, expectedTurnId: 'running' };
+    const params = { sessionId: 's', userId: 'u', machineId: 'm', operationId: 'move', command };
+    const request = { workspaceId: 'w', machineId: 'm', method, params };
+    expect(LocalMachineRpcRequestSchema.parse(request)).toEqual(request);
+    expect(isE2eeFeatureMethod(method)).toBe(false);
+    expect(
+      machineSupportsSessionQueueOperations({
+        protocolCapabilities: CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      })
+    ).toBe(false);
+    expect(
+      machineSupportsSessionQueueOperations({ protocolCapabilities: { sessionQueueOperations: 1 } })
+    ).toBe(true);
+    for (const invalid of [
+      { ...command, expectedTurnId: undefined },
+      { ...command, revisionId: 'old-container' },
+      { ...command, inputId: 'other' },
+      { ...command, action: 'automatic' },
+      {
+        action: 'save',
+        revisionId,
+        leaseId: 'edit',
+        body: {
+          task: 'new',
+          acpSessionConfig: { prompt: 'new', _lodyDeliveryKind: 'steer' },
+        },
+      },
+    ]) {
+      expect(
+        LocalMachineRpcRequestSchema.safeParse({
+          ...request,
+          params: { ...params, command: invalid },
+        }).success
+      ).toBe(false);
+    }
+    const save = {
+      action: 'save',
+      operationId: 'edit',
+      inputId: 'q',
+      state: 'accepted',
+      fingerprint: 'b'.repeat(64),
+      sourceFingerprint: 'c'.repeat(64),
+      sourceRevisionId: revisionId,
+      revisionId: 'qr1:' + 'b'.repeat(64),
+    };
+    const accepted = (receipt: unknown) =>
+      LocalMachineRpcResponseSchema.safeParse({
+        ok: true,
+        result: { type: 'session/queue-operation_response', sessionId: 's', receipt },
+      }).success;
+    expect(accepted(save)).toBe(true);
+    expect(accepted({ ...save, sourceRevisionId: undefined })).toBe(false);
+    expect(accepted({ ...save, revisionId: 'qr1:' + 'c'.repeat(64) })).toBe(false);
+    const receipt = {
+      ...command,
+      inputId: 'q',
+      operationId: 'move',
+      destinationId: 'q',
+      state: 'queue_consumed',
+      fingerprint: 'b'.repeat(64),
+      sourceFingerprint: 'c'.repeat(64),
+      outcome: 'applied',
+      delivery: {
+        phase: 'applied',
+        executionId: command.expectedTurnId,
+        generation: 1,
+        historyFingerprint: 'd'.repeat(64),
+      },
+    };
+    const result = { type: 'session/queue-operation_response', sessionId: 's', receipt };
+    expect(LocalMachineRpcResponseSchema.parse({ ok: true, result })).toEqual({ ok: true, result });
+    for (const field of [
+      'inputId',
+      'destinationId',
+      'sourceFingerprint',
+      'revisionId',
+      'expectedTurnId',
+      'delivery',
+    ]) {
+      expect(
+        LocalMachineRpcResponseSchema.safeParse({
+          ok: true,
+          result: { ...result, receipt: { ...receipt, [field]: undefined } },
+        }).success
+      ).toBe(false);
+    }
+  });
   it('bounds Sorbet credential identifiers and excludes unexpected fields', () => {
     const request = {
       machineId: 'm',

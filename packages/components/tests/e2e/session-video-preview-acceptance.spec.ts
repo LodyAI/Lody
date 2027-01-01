@@ -114,6 +114,64 @@ test('plays, pauses, and seeks a video attachment in the right sidebar via custo
   await page.screenshot({ path: testInfo.outputPath('desktop-sidebar-video-player.png') });
 });
 
+test('pins video controls to the bottom of SessionFileContentView without vertical scrolling', async ({
+  page,
+}, testInfo) => {
+  await page.setViewportSize({ width: 960, height: 640 });
+  await page.goto('/iframe.html?id=sessions-sessionfilebinarypreview--video-file-panel&viewMode=story');
+
+  const player = page.getByTestId('video-player');
+  const video = page.getByLabel('Video preview');
+  const playButton = page.getByRole('button', { name: 'Play', exact: true });
+  const scrubber = page.getByRole('slider', { name: 'Seek', exact: true });
+
+  await expect(player).toBeVisible();
+  await expect(video).toBeVisible();
+  await expect(playButton).toBeVisible();
+  await expect
+    .poll(async () => video.evaluate((el: HTMLVideoElement) => el.readyState))
+    .toBeGreaterThanOrEqual(1);
+
+  const metrics = await page.evaluate(() => {
+    const playerEl = document.querySelector<HTMLElement>('[data-testid="video-player"]');
+    const videoEl = document.querySelector<HTMLVideoElement>('video');
+    const playEl = document.querySelector<HTMLElement>('button[aria-label="Play"]');
+    const scrubberEl = document.querySelector<HTMLElement>('input[aria-label="Seek"]');
+    const panelEl = playerEl?.parentElement?.parentElement;
+    if (!playerEl || !videoEl || !playEl || !scrubberEl || !panelEl) return null;
+    const panelRect = panelEl.getBoundingClientRect();
+    const playerRect = playerEl.getBoundingClientRect();
+    const videoRect = videoEl.getBoundingClientRect();
+    const playRect = playEl.getBoundingClientRect();
+    const scrubberRect = scrubberEl.getBoundingClientRect();
+    return {
+      hasScrollAreaViewport: document.querySelector('[data-scroll-area-viewport]') !== null,
+      panelScrollOverflow: panelEl.scrollHeight - panelEl.clientHeight,
+      playerScrollOverflow: playerEl.scrollHeight - playerEl.clientHeight,
+      panelHeight: panelRect.height,
+      panelBottom: panelRect.bottom,
+      playerBottom: playerRect.bottom,
+      videoBottom: videoRect.bottom,
+      scrubberTop: scrubberRect.top,
+      playBottom: playRect.bottom,
+    };
+  });
+
+  expect(metrics).not.toBeNull();
+  expect(metrics!.hasScrollAreaViewport).toBe(false);
+  expect(metrics!.panelScrollOverflow).toBeLessThanOrEqual(1);
+  expect(metrics!.playerScrollOverflow).toBeLessThanOrEqual(1);
+  // 16:9 video in a 720x300 panel would expand to 405px tall if unconstrained.
+  expect(metrics!.panelHeight).toBeLessThanOrEqual(301);
+  expect(metrics!.videoBottom).toBeLessThanOrEqual(metrics!.scrubberTop + 1);
+  expect(metrics!.playBottom).toBeLessThanOrEqual(metrics!.panelBottom + 1);
+  expect(metrics!.playerBottom).toBeLessThanOrEqual(metrics!.panelBottom + 1);
+
+  await expect(scrubber).toBeInViewport();
+  await expect(playButton).toBeInViewport();
+  await page.screenshot({ path: testInfo.outputPath('file-viewer-pinned-video-controls.png') });
+});
+
 test('plays large audio only on demand and seeks past the first 5 MiB', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto('/iframe.html?id=sessions-sessionfilebinarypreview--wav-audio&viewMode=story');

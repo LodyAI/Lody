@@ -504,6 +504,7 @@ describe('SessionDispatchWatcher', () => {
     history?: SessionHistoryInput[];
     queue?: MessageQueueItem[];
     canceledTurnIds?: readonly string[];
+    endedTurnIds?: readonly string[];
   }) => {
     let meta: SessionMeta = {
       id: options.sessionId,
@@ -541,8 +542,11 @@ describe('SessionDispatchWatcher', () => {
       workspaceId: 'workspace-1' as WorkspaceId,
       workspaceDocument: { repo } as unknown as LoroDocumentManager,
       executionService: {
+        reconcileSteerHistory: async () => {},
         isInboxInputCanceled: (_sid: SessionId, turnId: string) =>
           options.canceledTurnIds?.includes(turnId) ?? false,
+        isInboxInputEnded: (_sid: SessionId, turnId: string) =>
+          options.endedTurnIds?.includes(turnId) ?? false,
         tryAcquireSessionRewriteConflictLease: vi.fn(() => () => {}),
       } as unknown as SessionExecutionService,
       canUseMachine: createAllowMachineAccess(),
@@ -571,6 +575,15 @@ describe('SessionDispatchWatcher', () => {
           }
         ).promoteNextQueuedMessage(doc, meta, []),
       recover,
+      check: () =>
+        (
+          watcher as unknown as {
+            checkHistoryAndQueue: (
+              doc: SessionDocument,
+              meta: SessionMeta
+            ) => Promise<{ turn: SessionHistoryInput | null }>;
+          }
+        ).checkHistoryAndQueue(doc, meta),
       dispose: () => doc.mirror.dispose(),
     };
   };
@@ -601,6 +614,79 @@ describe('SessionDispatchWatcher', () => {
     state,
     updatedAt: 1,
   });
+
+  it('preserves early host markers across rollback and still selects independent legacy work', async () => {
+    const fixture = await createQueueRecoveryFixture({
+      sessionId: 'mixed-version' as SessionId,
+      meta: {
+        queueActivation: { inputId: 'queue-resend:a', operationId: 'op', revisionId: 'qr1:a' },
+        processingOwnedInputId: 'b',
+        latestUserMsgId: 'a',
+        processingUserMsgId: 'b',
+        steerTurnStatuses: { 'queue-resend:a': 'pending' },
+      },
+      history: ['a', 'b', 'other'].map((id) => createPendingUserTurn(id, id)),
+      queue: [createQueueItem('a'), createQueueItem('b')],
+    });
+    try {
+      expect(hasPendingUserTurnActivation(fixture.meta())).toBe(false);
+      expect((await fixture.check()).turn?.id).toBe('other');
+      expect(await fixture.promote()).toBeNull();
+      expect((await fixture.doc.getMessageQueue()).map((row) => row.userTurnId)).toEqual([
+        'a',
+        'b',
+      ]);
+      expect(fixture.meta().queuePromotionLedger).toBeUndefined();
+    } finally {
+      fixture.dispose();
+    }
+  });
+
+  it.each(['prepared', 'pending_apply', 'pending', 'seen', 'processing'] as const)(
+    'leaves host-owned %s inputs and conflicting legacy drafts intact on rollback',
+    async (status) => {
+      const stored = {
+        ...createPendingUserTurn('q', 'winner'),
+        status,
+        queueRevisionId: 'qr1:' + 'a'.repeat(64),
+      };
+      for (const stale of ['activation', 'canceled', 'ended'] as const) {
+        const alone = stale === 'activation';
+        const fixture = await createQueueRecoveryFixture({
+          sessionId: ('restore-versioned-' + status + '-' + stale) as SessionId,
+          meta: { latestUserMsgId: 'q' },
+          history: alone ? [stored] : [stored, createPendingUserTurn('unrelated', 'legacy')],
+          canceledTurnIds: stale === 'canceled' ? ['q'] : [],
+          endedTurnIds: stale === 'ended' ? ['q'] : [],
+          queue: [createQueueItem('q')],
+        });
+        try {
+          // Opening a document can mark the last pending input as seen.
+          // From this observation on, a legacy decision must leave it intact.
+          const history = fixture.doc.sessionData.history;
+          const original = await history.readTurn('q');
+          expect(original).toMatchObject({
+            state: 'ready',
+            turn: {
+              queueRevisionId: stored.queueRevisionId,
+              status: alone && status === 'pending' ? 'seen' : status,
+            },
+          });
+          const { turn } = await fixture.check();
+          if (alone) expect(turn).toBeNull();
+          else expect(turn?.id).toBe('unrelated');
+          expect(await fixture.promote()).toBeNull();
+          expect((await fixture.doc.getMessageQueue()).map((row) => row.task)).toEqual([
+            'queued q',
+          ]);
+          expect(await history.readTurn('q')).toEqual(original);
+          expect(fixture.meta().queuePromotionLedger).toBeUndefined();
+        } finally {
+          fixture.dispose();
+        }
+      }
+    }
+  );
 
   it('repairs missing Stop pause markers and keeps stopped drafts when later queue work runs', async () => {
     const f = await createQueueRecoveryFixture({
@@ -3416,11 +3502,14 @@ describe('SessionDispatchWatcher', () => {
       latestUserMsgId: 'previous',
       lastHandledUserMsgId: 'previous',
     } as SessionMeta;
+    let rejectPreparation = true;
     let rejectPointer = true;
     const repo = {
       getDocMeta: async () => ({ meta }),
       upsertDocMeta: async (_room: string, patch: Partial<SessionMeta>) => {
-        if (rejectPointer) throw new Error('pointer-unavailable');
+        if (rejectPreparation && patch.queuePromotionLedger)
+          throw new Error('preparation-unavailable');
+        if (rejectPointer && patch.latestUserMsgId) throw new Error('pointer-unavailable');
         meta = { ...meta, ...patch };
       },
     };
@@ -3459,6 +3548,17 @@ describe('SessionDispatchWatcher', () => {
     try {
       await enqueue();
       const attempt = async () => promote(doc, meta, await doc.sessionData.history.readAll());
+      meta.lastHandledUserMsgId = undefined;
+      expect(await attempt()).toBeNull();
+      expect(loro.getList('history').length).toBe(0);
+      expect(meta.queuePromotionLedger).toBeUndefined();
+      expect(await doc.getMessageQueue()).toHaveLength(1);
+      meta.lastHandledUserMsgId = 'previous';
+      await expect(attempt()).rejects.toThrow('preparation-unavailable');
+      expect(loro.getList('history').length).toBe(0);
+      expect(await doc.getMessageQueue()).toHaveLength(1);
+      expect(meta.latestUserMsgId).toBe('previous');
+      rejectPreparation = false;
       await expect(attempt()).rejects.toThrow('pointer-unavailable');
       expect(loro.getList('history').length).toBe(1);
       expect(await doc.getMessageQueue()).toHaveLength(1);
@@ -3598,7 +3698,7 @@ describe('SessionDispatchWatcher', () => {
       task: 'queued hello',
       userId: 'user-1',
       userTurnId: turnId,
-      timestamp: new Date().toISOString(),
+      timestamp: '2026-09-30T00:00:00.000Z',
       project: undefined,
       acpSessionConfig: {
         prompt: 'queued hello',
@@ -3745,7 +3845,7 @@ describe('SessionDispatchWatcher', () => {
         task: 'queued hello',
         userId: 'user-1',
         userTurnId: queuedTurnId,
-        timestamp: new Date().toISOString(),
+        timestamp: '2026-09-30T00:00:00.000Z',
         project: undefined,
         acpSessionConfig: {
           prompt: 'queued hello',
@@ -3887,7 +3987,7 @@ describe('SessionDispatchWatcher', () => {
         id: 'session-mq-pointer' as SessionId,
         machineId: 'machine-1',
         userId: 'user-1',
-        createdAt: new Date().toISOString(),
+        createdAt: '2026-09-30T00:00:00.000Z',
         cliType: 'builtin',
         agentType: 'codex',
         status: { type: 'idle' },

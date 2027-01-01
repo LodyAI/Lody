@@ -24,7 +24,11 @@ ordinary draft.
   own draft and Role choice are stashed per Session and restored when the edit
   ends; the edit's run-config draft and Role choice use their own scope keyed by
   the row. Only one row is edited at a time.
-- **One write on Save.** Start writes `isEditing` and `editingStartedAt`, which
+- **Versioned rows.** The [owner protocol](../../../../apps/cli-rs/README.md#versioned-queue-operations)
+  checks both the source revision and a lease held by the editing runtime.
+  A lock visible in another window grants no authority. A conflicting save
+  remains local so that a concurrent claim cannot erase the replacement.
+- **One write on Save.** For legacy rows, Start writes `isEditing` and `editingStartedAt`, which
   the CLI already treats as a head-of-queue lock (`EDITING_LEASE_MS`). Content and
   configuration are written once on Save through the shared send admission
   (`acceptSessionUserTurn` with `queueReplace`), which records the human-input
@@ -38,7 +42,8 @@ ordinary draft.
   is visible. Leaving stops it and the existing lease expires. A save that is
   still preparing attachments is runtime-owned and renews the lease until the
   replacement lands. A row that disappears while edited ends the edit and keeps
-  its content as a draft. Reload loses the edit, like any composer draft.
+  its content as a draft. Reload loses an unsaved composer edit. A prepared
+  legacy save has a [local recovery copy](../architecture/2026-10-13-backend-independent-send-acceptance.md#legacy-queue-edits).
 - **Visibility of frozen config.** Each row has a details popover with the full
   message and frozen run configuration. A short difference tag appears only on
   wide sheets, and avatars only when someone else has queued in a multi-member

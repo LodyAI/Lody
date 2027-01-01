@@ -6,7 +6,7 @@ import { useTranslation } from 'react-i18next';
 import { SessionSendProgressRing } from '@/components/sidebar-row-shared';
 import type { SessionAttachmentDraft } from '@/lib/session-attachment-draft';
 import type { PendingSessionSend } from '@/lib/session-pending-sends';
-import { deriveSessionSendProgress } from '@/lib/session-send-status';
+import { deriveSessionSendProgress, isSavedQueueEdit } from '@/lib/session-send-status';
 import { QUEUE_LINE, queuePreviewStyle, queueSurface } from './surface';
 import { IconAction, TextAction, queueRowStyles } from './message-queue-row';
 import { themeColors } from '../../../style/theme-colors.stylex';
@@ -99,11 +99,8 @@ function queuedText(record: PendingSessionSend): string {
 }
 
 /**
- * A message routed to the queue while its attachments are still uploading (or
- * behind one that is). It exists only in renderer memory: it is not a queue
- * item yet, so it cannot be dragged, edited or used to steer. It takes the position the real
- * item will be appended to, and gives way to it in the same render when that
- * item syncs in.
+ * Local rows cannot be reordered or used to steer. An unconfirmed legacy
+ * edit can return to the composer, but has no safe automatic or retry action.
  */
 export function PendingQueueRow({
   record,
@@ -130,7 +127,8 @@ export function PendingQueueRow({
     const timer = setTimeout(() => setRetrying(false), RETRY_FEEDBACK_MS);
     return () => clearTimeout(timer);
   }, [retrying]);
-  const failed = status.state === 'failed' && !retrying;
+  const retained = isSavedQueueEdit(record);
+  const failed = retained || (status.state === 'failed' && !retrying);
   // Nothing to upload: it reads as queued, not as sending.
   const attachments = record.attachments;
   const instant = !failed && !retrying && attachments.length === 0;
@@ -144,7 +142,11 @@ export function PendingQueueRow({
   const rowProps = stylex.props(queueSurface.row);
 
   return (
-    <div {...rowProps} data-pending-queue-row={record.id} data-pending-queue-state={status.state}>
+    <div
+      {...rowProps}
+      data-pending-queue-row={record.id}
+      data-pending-queue-state={retained ? 'unknown' : status.state}
+    >
       {touch ? null : (
         <div
           aria-hidden="true"
@@ -180,7 +182,7 @@ export function PendingQueueRow({
           {/* The sender must see what failed and what to do before continuing. */}
           {failed ? (
             <div role="alert" {...stylex.props(queueSurface.failureReason)}>
-              {record.error}
+              {retained ? t('sessions.inputOutcomeUnknown') : record.error}
             </div>
           ) : null}
         </div>
@@ -188,20 +190,24 @@ export function PendingQueueRow({
       <div {...stylex.props(queueSurface.actions, styles.actions)}>
         {failed ? (
           <>
-            <CircleAlert
-              {...stylex.props(styles.alertIcon)}
-              strokeWidth={2.25}
-              aria-label={t('sessions.pendingMessageUploadFailed')}
-            />
-            <TextAction
-              text={t('sessions.retryPendingSend')}
-              ariaLabel={t('sessions.retryPendingSend')}
-              onClick={() => {
-                if (busy) return;
-                setRetrying(true);
-                onRetry();
-              }}
-            />
+            {!retained && (
+              <>
+                <CircleAlert
+                  {...stylex.props(styles.alertIcon)}
+                  strokeWidth={2.25}
+                  aria-label={t('sessions.pendingMessageUploadFailed')}
+                />
+                <TextAction
+                  text={t('sessions.retryPendingSend')}
+                  ariaLabel={t('sessions.retryPendingSend')}
+                  onClick={() => {
+                    if (busy) return;
+                    setRetrying(true);
+                    onRetry();
+                  }}
+                />
+              </>
+            )}
             {onEdit ? (
               <IconAction
                 roomy={touch}
@@ -221,7 +227,7 @@ export function PendingQueueRow({
         <IconAction
           roomy={touch}
           icon={X}
-          label={t('sessions.cancelPendingSend')}
+          label={t(retained ? 'sessions.messageQueue.discardEdit' : 'sessions.cancelPendingSend')}
           destructive
           disabled={busy}
           onClick={onCancel}

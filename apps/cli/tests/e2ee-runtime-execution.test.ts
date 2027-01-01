@@ -498,6 +498,11 @@ describe('encrypted queued input evidence', () => {
             userTurnId: 'origin-member',
           })
         ).toBe('member');
+        // This harness calls the promotion step directly. Complete the first
+        // activation before asking it to promote the unsigned input.
+        yield* Effect.promise(() =>
+          h.session.setStatus({ type: 'idle' }, { lastHandledUserMsgId: 'origin-member' })
+        );
         yield* h.send('origin-bare');
         yield* h.promote();
         expect(

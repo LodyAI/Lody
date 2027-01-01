@@ -1,3 +1,4 @@
+import { sameQueueInput } from '@/lib/session-send-status';
 import { commitSessionState } from '@/lib/session-store-commit';
 import type { SignPermissionResponseInput } from '@lody/platform';
 import { RemoteWriteRejectedError } from '@lody/shared/session-data';
@@ -359,23 +360,32 @@ export function createDirectWorkspaceWriter(deps: DirectWorkspaceWriterDeps): Wo
       await signalQueuedRow(sessionId, frontiers);
     },
 
-    async removeSessionMessage(sessionId, itemId, reason) {
+    async removeSessionMessage(sessionId, target) {
+      const itemId = typeof target === 'string' ? target : target.$cid;
       const { frontiers } = await withSessionStore(sessionId, (store) => {
         const remove = (draft: SessionDocDraft) => {
           const mq = (draft.mq ?? []) as MessageQueueItem[];
-          const remaining = mq.filter(
+          const index = mq.findIndex(
             (item) =>
-              item.$cid !== itemId &&
-              !(store.commitState && item.userTurnId && pendingQueueId(item.userTurnId) === itemId)
+              item.$cid === itemId ||
+              (store.commitState && item.userTurnId && pendingQueueId(item.userTurnId) === itemId)
           );
-          if (remaining.length === mq.length) {
-            // After an explicit send the history write already owns the turn.
-            // A withdrawal, however, must prove it beat promotion.
-            if (store.commitState && reason !== 'after-send')
+          const current = mq[index];
+          if (!current) {
+            if (store.commitState && typeof target === 'string')
               throw new Error('Queued message is no longer available.');
             return;
           }
-          draft.mq = remaining;
+          // A legacy edit keeps both IDs. Recheck inside the mutation on every
+          // native retry. A different input must neither disappear nor auto-run.
+          if (typeof target !== 'string' && !sameQueueInput(current, target)) {
+            if (!current.paused)
+              draft.mq = mq.map((item, i) =>
+                i === index ? { ...item, $cid: item.$cid, paused: true } : item
+              );
+            return;
+          }
+          draft.mq = mq.filter((_, i) => i !== index);
         };
         // Natural completion can promote the head without a Stop RPC. Keep it
         // visible until the engine has actually applied the removal.

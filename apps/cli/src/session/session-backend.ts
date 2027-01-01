@@ -1,4 +1,7 @@
+import { createHash } from 'node:crypto';
 import {
+  getPendingUserTurnActivationId,
+  hasOwnedInputMarker,
   resolveSessionHistoryBackendKind,
   type MessageQueueItem,
   type SessionHistoryBackendKind,
@@ -46,7 +49,7 @@ export interface SessionControlPort {
   promoteQueuedTurn(input: QueuePromotionInput): Promise<QueuePromotionResult>;
   getMessageQueue(): Promise<readonly MessageQueueItem[]>;
   peekReadyMessageQueue(): Promise<MessageQueueItem | null>;
-  removeMessageQueueItem(cid: string): Promise<void>;
+  removeMessageQueueItem(cid: string, expected?: MessageQueueItem): Promise<void>;
   getMetaState(): Promise<SessionMeta | undefined>;
   getQueuePromotionRecord(operationId: string): Promise<SessionQueuePromotionRecord | undefined>;
   setQueuePromotionRecord(
@@ -110,7 +113,11 @@ export interface SessionHistoryReadPort {
   /** Read the latest goal from local history. */
   readonly readLatestGoal: () => Promise<SessionGoalMessage | null>;
   readonly readLatestUserId?: () => Promise<string | undefined>;
-  readDispatchHistory(includeTurnIds: readonly string[]): Promise<SessionDispatchEntry[]>;
+  /** Stop needs pending identities even if rebuilding the dispatch index is blocked. */
+  readDispatchHistory(
+    includeTurnIds: readonly string[],
+    options?: { repair?: boolean }
+  ): Promise<SessionDispatchEntry[]>;
   readDispatchSelection(
     includeTurnIds: readonly string[],
     select: SessionDispatchSelector
@@ -241,6 +248,123 @@ export type QueuePromotionResult = {
   entry: SessionHistoryInput;
 };
 
+/** Legacy mq writers can edit a container without changing its ID. Bind the
+ * existing receipt to the complete observed input across storage retries.
+ * The edit lease is checked separately. Only queue v1 excludes remote races. */
+export function queueSourceFingerprint(item: MessageQueueItem): string {
+  const {
+    task,
+    userId,
+    timestamp,
+    acpSessionConfig,
+    userTurnId,
+    operationId,
+    author,
+    project,
+    derivedFrom,
+    e2eeIntent,
+    paused,
+  } = item;
+  const value = {
+    task,
+    userId,
+    timestamp,
+    acpSessionConfig,
+    userTurnId,
+    operationId,
+    author,
+    project,
+    derivedFrom,
+    e2eeIntent,
+    paused: paused === true,
+  };
+  const canonical = JSON.stringify(value, (_, field) =>
+    field && typeof field === 'object' && !Array.isArray(field)
+      ? Object.fromEntries(
+          Object.keys(field)
+            .sort()
+            .map((key) => [key, field[key]])
+        )
+      : field
+  );
+  return createHash('sha256').update(canonical).digest('hex');
+}
+
+export async function promoteStoredQueueItem(
+  backend: SessionBackend,
+  input: QueuePromotionInput,
+  append: () => Promise<void>
+): Promise<QueuePromotionResult> {
+  const { item, entry, operationId } = input;
+  if (operationId !== backend.getQueueOperationId(item)) {
+    throw new Error('Queue promotion operation does not match queue row ' + item.$cid);
+  }
+  if (entry.role !== 'user' || !entry.id.trim() || entry.id !== entry.id.trim()) {
+    throw new Error('Queue promotion requires a user entry with a stable id');
+  }
+  const fingerprint = queueSourceFingerprint(item);
+  const prior = await backend.getQueuePromotionRecord(operationId);
+  if (
+    prior &&
+    (prior.queueCid !== item.$cid ||
+      prior.userTurnId !== entry.id ||
+      (prior.sourceFingerprint && prior.sourceFingerprint !== fingerprint))
+  ) {
+    throw new Error('Queue promotion revision changed');
+  }
+  let existing =
+    input.existingEntry?.role === 'user' && input.existingEntry.id === entry.id
+      ? input.existingEntry
+      : undefined;
+  if (!existing) {
+    const read = await backend.readTurn(entry.id);
+    if (read.state === 'ready' && read.turn.role === 'user')
+      existing = read.turn as SessionHistoryInput;
+  }
+  if (existing?.queueRevisionId || entry.queueRevisionId)
+    throw new Error('Versioned queue history requires its owner');
+  const record = (state: SessionQueuePromotionRecord['state']) =>
+    backend.setQueuePromotionRecord(operationId, {
+      queueCid: item.$cid,
+      userTurnId: entry.id,
+      sourceFingerprint: fingerprint,
+      state,
+      updatedAt: Date.now(),
+    });
+  const result: QueuePromotionResult = {
+    status: existing ? 'already-applied' : 'applied',
+    operationId,
+    entry: existing ?? entry,
+  };
+  if (prior?.state === 'queue_consumed') return { ...result, status: 'already-applied' };
+  if (!existing) {
+    if (prior && prior.state !== 'prepared') throw new Error('Queue history not available');
+    const requireHead = async () => {
+      const head = await backend.peekReadyMessageQueue();
+      if (!head || head.$cid !== item.$cid || queueSourceFingerprint(head) !== fingerprint)
+        throw new Error('Queue promotion revision changed');
+    };
+    await requireHead();
+    await record('prepared');
+    // Stop, a lease, or an edit can arrive while preparation is pending.
+    await requireHead();
+    await append();
+    await record('history_accepted');
+  }
+  if (prior?.state !== 'activation_published') {
+    const meta = await backend.getMetaState();
+    if (hasOwnedInputMarker(meta, entry.id)) throw new Error('Queue promotion revision changed');
+    const pending = meta && getPendingUserTurnActivationId(meta);
+    if (pending && pending !== entry.id) throw new Error('Another input owns the activation');
+    if (meta?.latestUserMsgId !== entry.id && meta?.processingUserMsgId !== entry.id)
+      await backend.publishUserTurnActivation(entry.id);
+    await record('activation_published');
+  }
+  await backend.removeMessageQueueItem(item.$cid, item);
+  await record('queue_consumed');
+  return result;
+}
+
 /** Read the first stored occurrence, retaining duplicate-ID semantics on Loro. */
 export async function readHistoryEntry(
   backend: Pick<SessionHistoryReadPort, 'readHistoryEntry' | 'readHistorySelection'>,
@@ -293,7 +417,7 @@ class LoroSessionBackend implements SessionBackend {
       publishUserTurnActivation?: (userTurnId: string) => Promise<void>;
       getMessageQueue?: () => Promise<MessageQueueItem[]>;
       peekReadyMessageQueue?: () => Promise<MessageQueueItem | null>;
-      removeMessageQueueItem?: (cid: string) => Promise<void>;
+      removeMessageQueueItem?: (cid: string, expected?: MessageQueueItem) => Promise<void>;
       getMetaState?: () => Promise<SessionMeta | undefined>;
       getQueuePromotionRecord?: (
         operationId: string
@@ -484,91 +608,14 @@ class LoroSessionBackend implements SessionBackend {
   }
 
   async promoteQueuedTurn(input: QueuePromotionInput): Promise<QueuePromotionResult> {
-    const { item, entry, operationId } = input;
-    if (operationId !== this.getQueueOperationId(item)) {
-      throw new Error(`Queue promotion operation does not match queue row ${item.$cid}`);
-    }
-    if (entry.role !== 'user' || entry.id.trim().length === 0 || entry.id !== entry.id.trim()) {
-      throw new Error(`Queue promotion requires a user entry with a stable id`);
-    }
-
-    const prior = await this.getQueuePromotionRecord(operationId);
-    let existing =
-      input.existingEntry?.role === 'user' && input.existingEntry.id === entry.id
-        ? input.existingEntry
-        : undefined;
-    if (!existing) {
-      const read = await this.readTurn(entry.id);
-      existing =
-        read.state === 'ready' && read.turn.role === 'user'
-          ? (read.turn as SessionHistoryInput)
-          : undefined;
-    }
-    const alreadyAccepted =
-      existing !== undefined ||
-      prior?.state === 'history_accepted' ||
-      prior?.state === 'activation_published' ||
-      prior?.state === 'queue_consumed';
-
-    if (!alreadyAccepted) {
-      let preparedReceiptError: unknown;
-      try {
-        await this.setQueuePromotionRecord(operationId, {
-          queueCid: item.$cid,
-          userTurnId: entry.id,
-          state: 'prepared',
-          updatedAt: Date.now(),
-        });
-      } catch (error) {
-        // History is itself an exact idempotency witness. If the control-plane
-        // receipt is temporarily unavailable, still accept the turn once so a
-        // retry can discover that precise row instead of losing the queue item.
-        preparedReceiptError = error;
-      }
-      // Production uses the receipt-aware split writes. Legacy data-only
-      // fixtures expose appendUserTurn, which preserves their old atomic
-      // history-plus-activation behavior for tests and migration callers.
+    return promoteStoredQueueItem(this, input, () => {
       if (
-        typeof this.queuePort.getQueuePromotionRecord === 'function' &&
-        typeof this.queuePort.setQueuePromotionRecord === 'function'
-      ) {
-        await this.sessionDoc.sessionData.commands.appendTurn(entry as unknown as SessionTurn);
-      } else if (this.queuePort.appendUserTurn) {
-        await this.queuePort.appendUserTurn(entry);
-      } else {
-        await this.sessionDoc.sessionData.commands.appendTurn(entry as unknown as SessionTurn);
-      }
-      if (preparedReceiptError) throw preparedReceiptError;
-      await this.setQueuePromotionRecord(operationId, {
-        queueCid: item.$cid,
-        userTurnId: entry.id,
-        state: 'history_accepted',
-        updatedAt: Date.now(),
-      });
-    }
-
-    // Activation is deliberately replayable. If the process died after the
-    // history commit, this write repairs the pointer before consuming the row.
-    await this.publishUserTurnActivation(entry.id);
-    await this.setQueuePromotionRecord(operationId, {
-      queueCid: item.$cid,
-      userTurnId: entry.id,
-      state: 'activation_published',
-      updatedAt: Date.now(),
+        (!this.queuePort.getQueuePromotionRecord || !this.queuePort.setQueuePromotionRecord) &&
+        this.queuePort.appendUserTurn
+      )
+        return this.queuePort.appendUserTurn(input.entry);
+      return this.appendHistoryTurn(input.entry);
     });
-    await this.removeMessageQueueItem(item.$cid);
-    await this.setQueuePromotionRecord(operationId, {
-      queueCid: item.$cid,
-      userTurnId: entry.id,
-      state: 'queue_consumed',
-      updatedAt: Date.now(),
-    });
-
-    return {
-      status: alreadyAccepted ? 'already-applied' : 'applied',
-      operationId,
-      entry: existing ?? entry,
-    };
   }
 
   getMessageQueue(): Promise<readonly MessageQueueItem[]> {
@@ -584,8 +631,8 @@ class LoroSessionBackend implements SessionBackend {
     );
   }
 
-  removeMessageQueueItem(cid: string): Promise<void> {
-    return this.queuePort.removeMessageQueueItem?.(cid) ?? Promise.resolve();
+  removeMessageQueueItem(cid: string, expected?: MessageQueueItem): Promise<void> {
+    return this.queuePort.removeMessageQueueItem?.(cid, expected) ?? Promise.resolve();
   }
 
   getMetaState(): Promise<SessionMeta | undefined> {

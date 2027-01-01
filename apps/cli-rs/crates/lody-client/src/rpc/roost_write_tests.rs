@@ -1204,8 +1204,37 @@ async fn assert_roost_write_allowed_fails_closed_when_machine_metadata_missing()
 }
 
 #[test]
+fn queue_edit_preserves_the_native_selection_and_new_uploads() {
+    use crate::rpc::turns::plan_mq_mutation;
+
+    let image =
+        |id: &str| json!({"type":"image","imageId":id,"mimeType":"image/png","sizeBytes":128});
+    let mq = vec![json!({"id":"row","acpSessionConfig":{"inputBlocks":[
+        {"type":"text","text":"old"},image("one"),image("two")
+    ]}})];
+    let edit = |ids: &[&str], field: &str| {
+        let raw = json!({"action":"save","sessionId":"s","itemId":"row","userId":"u","text":"new",
+            "configChanged":false, "retainedIds":ids, (field):[image("added")]});
+        let args = serde_json::from_value(raw).unwrap();
+        plan_mq_mutation(&args, &mq, 1_000, &json!({"mq":mq}))
+            .map(|(ops, ..)| ops[1]["value"]["inputBlocks"].clone())
+    };
+    let text = json!({"type":"text","text":"new"});
+    assert_eq!(
+        edit(&["kept:1", "kept:0"], "attachmentBlocks").unwrap(),
+        json!([text, image("two"), image("one"), image("added")])
+    );
+    assert_eq!(
+        edit(&["original:1"], "attachments").unwrap(),
+        json!([text, image("two"), image("added")])
+    );
+    assert!(edit(&["original:1", "kept:1"], "attachmentBlocks").is_err());
+    assert!(edit(&["kept:2"], "attachmentBlocks").is_err());
+}
+
+#[test]
 fn plan_mq_save_strips_stale_agent_role_revision_and_snapshot_when_role_changes_or_clears() {
-    use crate::rpc::turns::{SaveExtras, plan_mq_mutation};
+    use crate::rpc::turns::plan_mq_mutation;
     use lody_mobile_projection::ManageMessageQueueParams;
 
     let base_mq = vec![json!({
@@ -1227,7 +1256,6 @@ fn plan_mq_save_strips_stale_agent_role_revision_and_snapshot_when_role_changes_
         }
     })];
     let root = json!({ "mq": base_mq });
-    let extras = SaveExtras::default();
 
     let params_clear: ManageMessageQueueParams = serde_json::from_value(json!({
         "action": "save",
@@ -1240,7 +1268,7 @@ fn plan_mq_save_strips_stale_agent_role_revision_and_snapshot_when_role_changes_
     }))
     .expect("parse clear save params");
     let (ops_clear, _, _, _) =
-        plan_mq_mutation(&params_clear, &extras, &base_mq, 1_000, &root).expect("clear role save");
+        plan_mq_mutation(&params_clear, &base_mq, 1_000, &root).expect("clear role save");
     let cleared_cfg = &ops_clear[1]["value"];
     assert_eq!(cleared_cfg["agentRoleId"], Value::Null);
     assert!(cleared_cfg.get("agentRoleRevision").is_none());
@@ -1256,8 +1284,8 @@ fn plan_mq_save_strips_stale_agent_role_revision_and_snapshot_when_role_changes_
         "agentRoleId": "role-new"
     }))
     .expect("parse change save params");
-    let (ops_change, _, _, _) = plan_mq_mutation(&params_change, &extras, &base_mq, 1_000, &root)
-        .expect("change role save");
+    let (ops_change, _, _, _) =
+        plan_mq_mutation(&params_change, &base_mq, 1_000, &root).expect("change role save");
     let changed_cfg = &ops_change[1]["value"];
     assert_eq!(changed_cfg["agentRoleId"], json!("role-new"));
     assert!(changed_cfg.get("agentRoleRevision").is_none());
@@ -1274,7 +1302,7 @@ fn plan_mq_save_strips_stale_agent_role_revision_and_snapshot_when_role_changes_
     }))
     .expect("parse same save params");
     let (ops_same, _, _, _) =
-        plan_mq_mutation(&params_same, &extras, &base_mq, 1_000, &root).expect("same role save");
+        plan_mq_mutation(&params_same, &base_mq, 1_000, &root).expect("same role save");
     let same_cfg = &ops_same[1]["value"];
     assert_eq!(same_cfg["agentRoleId"], json!("role-old"));
     assert_eq!(same_cfg["agentRoleRevision"], json!(4));
@@ -1333,7 +1361,7 @@ fn plan_mq_save_strips_stale_agent_role_revision_and_snapshot_when_role_changes_
     }))
     .expect("parse dirty save");
     let (ops_dirty, _, _, _) =
-        plan_mq_mutation(&params_keep, &extras, &dirty_mq, 1_000, &dirty_root).expect("dirty save");
+        plan_mq_mutation(&params_keep, &dirty_mq, 1_000, &dirty_root).expect("dirty save");
     let clean_cfg = &ops_dirty[1]["value"];
     assert!(
         clean_cfg.get("configOptionValues").is_none(),
@@ -1368,7 +1396,7 @@ fn plan_mq_save_strips_stale_agent_role_revision_and_snapshot_when_role_changes_
     }))
     .expect("parse nel role");
     let (ops_nel, _, _, _) =
-        plan_mq_mutation(&params_nel, &extras, &dirty_mq, 1_000, &dirty_root).expect("nel save");
+        plan_mq_mutation(&params_nel, &dirty_mq, 1_000, &dirty_root).expect("nel save");
     assert_eq!(ops_nel[1]["value"]["agentRoleId"], json!("\u{0085}"));
 
     let params_bom: ManageMessageQueueParams = serde_json::from_value(json!({
@@ -1382,7 +1410,7 @@ fn plan_mq_save_strips_stale_agent_role_revision_and_snapshot_when_role_changes_
     }))
     .expect("parse bom role");
     let (ops_bom, _, _, _) =
-        plan_mq_mutation(&params_bom, &extras, &dirty_mq, 1_000, &dirty_root).expect("bom save");
+        plan_mq_mutation(&params_bom, &dirty_mq, 1_000, &dirty_root).expect("bom save");
     assert_eq!(ops_bom[1]["value"]["agentRoleId"], Value::Null);
 
     // P1-4: plan_mq_mutation(Save) MUST enforce combined 8-image / 8-file / 16-total caps across
@@ -1421,8 +1449,6 @@ fn plan_mq_save_strips_stale_agent_role_revision_and_snapshot_when_role_changes_
     })];
     let cap_root = json!({ "mq": cap_mq });
     let retained_ids_5: Vec<String> = (0..5).map(|i| format!("original:{i}")).collect();
-    let save_extras_5: SaveExtras =
-        serde_json::from_value(json!({ "retainedIds": retained_ids_5 })).expect("parse SaveExtras");
 
     // 5 retained + 4 added = 9 images -> MUST fail with attachment_limit!
     let add_4_imgs: Vec<Value> = (0..4).map(|i| make_img(&format!("add-img-{i}"))).collect();
@@ -1433,10 +1459,11 @@ fn plan_mq_save_strips_stale_agent_role_revision_and_snapshot_when_role_changes_
         "itemId": "q-cap",
         "userId": "u-1",
         "text": "too many images",
+        "retainedIds": retained_ids_5,
         "attachmentBlocks": add_4_imgs
     }))
     .expect("parse 9 imgs");
-    let err_9_imgs = plan_mq_mutation(&params_9_imgs, &save_extras_5, &cap_mq, 1_000, &cap_root)
+    let err_9_imgs = plan_mq_mutation(&params_9_imgs, &cap_mq, 1_000, &cap_root)
         .expect_err("5 retained + 4 added = 9 images must be rejected");
     assert_eq!(err_9_imgs.kind, PortErrorKind::InvalidInput);
     assert_eq!(err_9_imgs.message, "attachment_limit");
@@ -1450,12 +1477,12 @@ fn plan_mq_save_strips_stale_agent_role_revision_and_snapshot_when_role_changes_
         "itemId": "q-cap",
         "userId": "u-1",
         "text": "exact cap images",
+        "retainedIds": retained_ids_5,
         "attachmentBlocks": add_3_imgs
     }))
     .expect("parse 8 imgs");
-    let (ops_8_imgs, _, _, _) =
-        plan_mq_mutation(&params_8_imgs, &save_extras_5, &cap_mq, 1_000, &cap_root)
-            .expect("5 retained + 3 added = 8 images must succeed");
+    let (ops_8_imgs, _, _, _) = plan_mq_mutation(&params_8_imgs, &cap_mq, 1_000, &cap_root)
+        .expect("5 retained + 3 added = 8 images must succeed");
     assert_eq!(
         ops_8_imgs[1]["value"]["inputBlocks"]
             .as_array()
@@ -1491,17 +1518,12 @@ fn plan_mq_save_strips_stale_agent_role_revision_and_snapshot_when_role_changes_
         "itemId": "q-fcap",
         "userId": "u-1",
         "text": "too many files",
+        "retainedIds": retained_ids_5,
         "attachmentBlocks": add_4_files
     }))
     .expect("parse 9 files");
-    let err_9_files = plan_mq_mutation(
-        &params_9_files,
-        &save_extras_5,
-        &file_cap_mq,
-        1_000,
-        &file_cap_root,
-    )
-    .expect_err("5 retained + 4 added = 9 files must be rejected");
+    let err_9_files = plan_mq_mutation(&params_9_files, &file_cap_mq, 1_000, &file_cap_root)
+        .expect_err("5 retained + 4 added = 9 files must be rejected");
     assert_eq!(err_9_files.kind, PortErrorKind::InvalidInput);
     assert_eq!(err_9_files.message, "attachment_limit");
 
@@ -1523,7 +1545,7 @@ fn plan_mq_save_strips_stale_agent_role_revision_and_snapshot_when_role_changes_
         }]
     }))
     .expect("parse bad width");
-    let err_bad_width = plan_mq_mutation(&params_bad_width, &extras, &cap_mq, 1_000, &cap_root)
+    let err_bad_width = plan_mq_mutation(&params_bad_width, &cap_mq, 1_000, &cap_root)
         .expect_err("width: 0 image must be rejected on Save");
     assert_eq!(err_bad_width.kind, PortErrorKind::InvalidInput);
     assert_eq!(err_bad_width.message, "invalid_attachment");
@@ -1561,17 +1583,12 @@ fn plan_mq_save_strips_stale_agent_role_revision_and_snapshot_when_role_changes_
         "itemId": "q-local-img",
         "userId": "u-1",
         "text": "5 local imgs + 4 added imgs",
+        "retainedIds": retained_ids_5,
         "attachmentBlocks": add_4_imgs
     }))
     .expect("parse local 9 imgs");
-    let err_local_9 = plan_mq_mutation(
-        &params_local_9_imgs,
-        &save_extras_5,
-        &local_img_mq,
-        1_000,
-        &local_img_root,
-    )
-    .expect_err("5 retained local_attachment(image) + 4 added image = 9 must fail");
+    let err_local_9 = plan_mq_mutation(&params_local_9_imgs, &local_img_mq, 1_000, &local_img_root)
+        .expect_err("5 retained local_attachment(image) + 4 added image = 9 must fail");
     assert_eq!(err_local_9.kind, PortErrorKind::InvalidInput);
     assert_eq!(err_local_9.message, "attachment_limit");
 
@@ -1582,17 +1599,12 @@ fn plan_mq_save_strips_stale_agent_role_revision_and_snapshot_when_role_changes_
         "itemId": "q-local-img",
         "userId": "u-1",
         "text": "5 local imgs + 3 added imgs",
+        "retainedIds": retained_ids_5,
         "attachmentBlocks": add_3_imgs
     }))
     .expect("parse local 8 imgs");
-    plan_mq_mutation(
-        &params_local_8_imgs,
-        &save_extras_5,
-        &local_img_mq,
-        1_000,
-        &local_img_root,
-    )
-    .expect("5 retained local_attachment(image) + 3 added image = 8 must succeed");
+    plan_mq_mutation(&params_local_8_imgs, &local_img_mq, 1_000, &local_img_root)
+        .expect("5 retained local_attachment(image) + 3 added image = 8 must succeed");
 
     let retained_5_local_files: Vec<Value> = (0..5)
         .map(|i| {
@@ -1625,12 +1637,12 @@ fn plan_mq_save_strips_stale_agent_role_revision_and_snapshot_when_role_changes_
         "itemId": "q-local-file",
         "userId": "u-1",
         "text": "5 local files + 4 added files",
+        "retainedIds": retained_ids_5,
         "attachmentBlocks": add_4_files
     }))
     .expect("parse local 9 files");
     let err_local_9_files = plan_mq_mutation(
         &params_local_9_files,
-        &save_extras_5,
         &local_file_mq,
         1_000,
         &local_file_root,

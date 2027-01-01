@@ -202,8 +202,8 @@ export const nativeContractFixture: SessionBackendContractFixtureFactory = async
     fail('activation_publication');
   };
   const remove = fixture.doc.removeMessageQueueItem.bind(fixture.doc);
-  fixture.doc.removeMessageQueueItem = async (cid) => {
-    await remove(cid);
+  fixture.doc.removeMessageQueueItem = async (cid, expected) => {
+    await remove(cid, expected);
     fail('queue_consumption');
   };
   return {

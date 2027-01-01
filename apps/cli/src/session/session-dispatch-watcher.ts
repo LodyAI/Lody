@@ -71,7 +71,11 @@ import { resolveSessionLaunchConfig } from './session-launch-config-resolver';
 import type { SessionAccessPolicyService } from './session-access-policy';
 import { mapWithConcurrency } from '@/lib/bounded-concurrency';
 import { listAliveRoomIds } from '@/lib/loro/repo-existence';
-import { createSessionBackend, type SessionBackend } from './session-backend';
+import {
+  createSessionBackend,
+  queueSourceFingerprint,
+  type SessionBackend,
+} from './session-backend';
 import { sameDispatchEntry, type SessionDispatchEntry } from './session-dispatch-history';
 
 const SESSION_RECONCILE_CONCURRENCY = 4;
@@ -909,7 +913,8 @@ export class SessionDispatchWatcher {
   private peekStashedRpcTurn(
     sessionId: SessionId,
     meta: SessionMeta,
-    history: SessionDispatchEntry[] = []
+    history: SessionDispatchEntry[],
+    sessionDoc: SessionDocumentHandle
   ): SessionHistoryInput | null {
     const stash = this.rpcTurnStash.get(sessionId);
     if (!stash) {
@@ -918,6 +923,7 @@ export class SessionDispatchWatcher {
     const now = Date.now();
     for (const [userTurnId, stashed] of stash) {
       const isTerminal =
+        sessionDoc.hasOwnedInput?.(userTurnId, meta) ||
         meta.lastHandledUserMsgId === userTurnId ||
         this.deps.executionService.getTerminalUserTurnStatusWithoutEntry?.(
           sessionId,
@@ -2577,6 +2583,12 @@ export class SessionDispatchWatcher {
             ? (read.turn as SessionHistoryInput)
             : undefined;
 
+        // Only the versioned owner can repair or retire its own revision.
+        if (
+          existingEntry?.queueRevisionId ||
+          sessionDoc.hasOwnedInput?.(record.userTurnId, currentMeta)
+        )
+          continue;
         if (queuedItem?.paused) {
           // Stop can arrive between history acceptance and queue removal.
           // Close the old input, retaining the draft for an explicit new send.
@@ -2595,6 +2607,12 @@ export class SessionDispatchWatcher {
           continue;
         }
 
+        if (
+          queuedItem &&
+          record.sourceFingerprint &&
+          record.sourceFingerprint !== queueSourceFingerprint(queuedItem)
+        )
+          continue;
         const latestMeta = await backend.getMetaState();
         if (!latestMeta) continue;
 
@@ -2604,7 +2622,7 @@ export class SessionDispatchWatcher {
         ) {
           // Terminal history is stronger evidence than an incomplete receipt.
           // Retire the row without publishing a stale activation over newer work.
-          if (queuedItem) await backend.removeMessageQueueItem(queuedItem.$cid);
+          if (queuedItem) await backend.removeMessageQueueItem(queuedItem.$cid, queuedItem);
           await backend.setQueuePromotionRecord(operationId, {
             ...record,
             state: 'queue_consumed',
@@ -2618,9 +2636,16 @@ export class SessionDispatchWatcher {
           // durable user row exists, repair activation only while no newer
           // pending activation owns the metadata pointer.
           if (!existingEntry) continue;
-
           const pendingActivation = getPendingUserTurnActivationId(latestMeta);
           if (pendingActivation && pendingActivation !== record.userTurnId) continue;
+          if (record.state === 'activation_published') {
+            await backend.setQueuePromotionRecord(operationId, {
+              ...record,
+              state: 'queue_consumed',
+              updatedAt: Date.now(),
+            });
+            continue;
+          }
 
           const alreadyPublished =
             latestMeta.latestUserMsgId === record.userTurnId ||
@@ -2659,7 +2684,7 @@ export class SessionDispatchWatcher {
           // without replaying it over the newer pointer. Otherwise leave the
           // receipt open until normal history dispatch settles the turn.
           if (record.state === 'activation_published') {
-            await backend.removeMessageQueueItem(queuedItem.$cid);
+            await backend.removeMessageQueueItem(queuedItem.$cid, queuedItem);
             await backend.setQueuePromotionRecord(operationId, {
               ...record,
               state: 'queue_consumed',
@@ -2728,7 +2753,14 @@ export class SessionDispatchWatcher {
       if (isImportFencedQueueItem(meta, this.deps.workspaceId, queuedItem)) return null;
 
       const queuedTurnId = queuedItem.userTurnId?.trim() || `queued-${queuedItem.$cid}`;
+      if (sessionDoc.hasOwnedInput?.(queuedTurnId, meta)) return null;
       const operationId = backend.getQueueOperationId(queuedItem);
+      const prior = await backend.getQueuePromotionRecord(operationId);
+      if (
+        prior?.sourceFingerprint &&
+        prior.sourceFingerprint !== queueSourceFingerprint(queuedItem)
+      )
+        return null;
       // The queue can acquire a different head after the dispatch observation.
       // Refresh its exact identity and completion evidence before promotion.
       const selection = await backend.readDispatchSelection(
@@ -2741,6 +2773,7 @@ export class SessionDispatchWatcher {
       if (existingSummary) {
         const read = selection.turn;
         if (read?.state !== 'ready' || !sameDispatchEntry(existingSummary, read.turn)) return null;
+        if (read.turn.queueRevisionId) return null;
         existing = {
           ...read.turn,
           inputConfig: normalizeSessionTurnInputConfig(read.turn.inputConfig),
@@ -2764,10 +2797,11 @@ export class SessionDispatchWatcher {
             return promoted.entry;
           }
         }
-        await backend.removeMessageQueueItem(queuedItem.$cid);
+        await backend.removeMessageQueueItem(queuedItem.$cid, queuedItem);
         await backend.setQueuePromotionRecord(operationId, {
           queueCid: queuedItem.$cid,
           userTurnId: queuedTurnId,
+          sourceFingerprint: queueSourceFingerprint(queuedItem),
           state: 'queue_consumed',
           updatedAt: Date.now(),
         });
@@ -2789,7 +2823,7 @@ export class SessionDispatchWatcher {
         this.deps.executionService.getActiveUserTurnId?.(meta.id) === queuedTurnId ||
         this.hasQueuedTurnSettled(currentMeta, queuedTurnId, history)
       ) {
-        await backend.removeMessageQueueItem(queuedItem.$cid);
+        await backend.removeMessageQueueItem(queuedItem.$cid, queuedItem);
         this.deps.logger.debug(
           `[${meta.id}] Dropping queued message ${queuedItem.$cid} already owned by execution`
         );
@@ -2803,6 +2837,10 @@ export class SessionDispatchWatcher {
         return null;
       }
 
+      // A different input still owns activation. Leave this draft in the
+      // queue until that turn settles, before preparing or appending history.
+      const pending = getPendingUserTurnActivationId(currentMeta);
+      if (pending && pending !== queuedTurnId) return null;
       const entry = this.buildQueuedMessageEntry(queuedItem, meta, queuedTurnId);
       if (!entry) {
         this.deps.logger.debug(`[${meta.id}] Retaining invalid queued message ${queuedItem.$cid}`);
@@ -3419,6 +3457,10 @@ export class SessionDispatchWatcher {
     isActive: () => boolean = () => true
   ): Promise<{ turn: SessionHistoryInput | null; history: SessionDispatchEntry[] }> {
     const repairedTurnIds = new Set<string>();
+    // A history body can precede both the Session head and Meta. Directory
+    // rows omit revisions, so retain that exclusion for this scan only.
+    const ownedBodies = new Set<string>();
+    const reserved = (id: string) => ownedBodies.has(id) || sessionDoc.hasOwnedInput?.(id, meta);
     let changedReads = 0;
     while (true) {
       await this.deps.executionService.reconcileSteerHistory(meta.id, sessionDoc);
@@ -3443,9 +3485,21 @@ export class SessionDispatchWatcher {
           ...(this.rpcTurnStash.get(meta.id)?.keys() ?? []),
           ...pausedQueueIds,
         ].filter((id): id is string => typeof id === 'string' && id.length > 0);
+      const mayHaveOwnedInputs = () =>
+        ownedBodies.size > 0 ||
+        meta.messageQueueUpdatedAt != null ||
+        !!meta.queueActivation ||
+        !!meta.processingOwnedInputId;
       const select = (entries: readonly SessionDispatchEntry[]): string | undefined => {
-        if (!preferred)
-          return findNextDispatchableUserTurn(entries, meta, this.deps.workspaceId)?.id;
+        if (!preferred) {
+          // A host claim can arrive before its user row. A legacy copy
+          // cannot take that identity, or hold up unrelated legacy work.
+          const available = mayHaveOwnedInputs()
+            ? entries.filter((entry) => entry.role !== 'user' || !reserved(entry.id))
+            : entries;
+          return findNextDispatchableUserTurn(available, meta, this.deps.workspaceId)?.id;
+        }
+        if (reserved(preferred)) return;
         const last = findLastHistoryEntry(entries, preferred);
         return last?.role === 'user' && ['pending', 'seen', 'prepared'].includes(last.status ?? '')
           ? last.id
@@ -3498,6 +3552,7 @@ export class SessionDispatchWatcher {
       }
       let settledInput = false;
       for (const entry of history) {
+        if (entry.role === 'user' && mayHaveOwnedInputs() && reserved(entry.id)) continue;
         if (
           this.deps.retireEncryptedInput &&
           entry.role === 'user' &&
@@ -3518,11 +3573,27 @@ export class SessionDispatchWatcher {
         const awaitingStart =
           entry.role === 'user' &&
           ['pending', 'seen', 'prepared', 'pending_apply'].includes(entry.status ?? '');
-        if (
+        const canceled =
           awaitingStart &&
           (pausedQueueIds.has(entry.id) ||
-            this.deps.executionService.isInboxInputCanceled?.(meta.id, entry.id))
-        ) {
+            this.deps.executionService.isInboxInputCanceled?.(meta.id, entry.id));
+        const ended =
+          !canceled &&
+          (awaitingStart || (entry.role === 'user' && entry.status === 'processing')) &&
+          this.deps.executionService.isInboxInputEnded?.(meta.id, entry.id);
+        if (!canceled && !ended) continue;
+
+        // A legacy Stop, pause or completed assistant cannot settle a host
+        // revision. Read a body only for a proposed repair or dispatch.
+        const current =
+          selection.turnId === entry.id ? selection.turn : await backend.readTurn(entry.id);
+        if (!isActive()) return { turn: null, history };
+        if (current?.state !== 'ready' || !sameDispatchEntry(entry, current.turn)) continue;
+        if (current.turn.queueRevisionId || reserved(entry.id)) {
+          ownedBodies.add(entry.id);
+          continue;
+        }
+        if (canceled) {
           await backend.applyHistoryAction({
             kind: 'user-status',
             turnId: entry.id,
@@ -3534,10 +3605,7 @@ export class SessionDispatchWatcher {
           });
           entry.status = 'canceled';
           settledInput = true;
-        } else if (
-          (awaitingStart || (entry.role === 'user' && entry.status === 'processing')) &&
-          this.deps.executionService.isInboxInputEnded?.(meta.id, entry.id)
-        ) {
+        } else {
           if (
             await this.deps.executionService.repairCompletedRustInput?.(
               meta.id,
@@ -3613,12 +3681,17 @@ export class SessionDispatchWatcher {
           if (++changedReads < 3) continue;
           throw new Error('Session history changed while reading the dispatch candidate');
         }
+        if (read.turn.queueRevisionId || reserved(read.turn.id)) {
+          if (preferred) return { turn: null, history };
+          ownedBodies.add(read.turn.id);
+          continue;
+        }
         turn = {
           ...read.turn,
           inputConfig: normalizeSessionTurnInputConfig(read.turn.inputConfig),
         } as SessionHistoryInput;
       } else if (preferred) {
-        turn = this.peekStashedRpcTurn(meta.id, meta, history);
+        turn = this.peekStashedRpcTurn(meta.id, meta, history, sessionDoc);
       }
       if (preferred && !turn) return { turn: null, history };
       if (turn) {
@@ -3650,7 +3723,7 @@ export class SessionDispatchWatcher {
         this.turnSourceHints.set(`${meta.id}:${promoted.id}`, 'queue');
         return { turn: promoted, history };
       }
-      return { turn: this.peekStashedRpcTurn(meta.id, meta, history), history };
+      return { turn: this.peekStashedRpcTurn(meta.id, meta, history, sessionDoc), history };
     }
   }
 
