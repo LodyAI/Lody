@@ -109,7 +109,7 @@ import { createStreamsCrdt } from '@lody/shared/streams-crdt-factory';
 import { recordStreamsHttpFallback } from '@lody/shared/streams-transport-diagnostics';
 import type { PlatformSyncMode } from '@lody/platform';
 import {
-  createBotTriggersOwnerProofSigner,
+  createBotOwnerProofSigner,
   createLoroStreamsJsonStreamClient,
   LoroStreamsLiveModePolicy,
   LoroStreamsMachineRpcClient,
@@ -2955,13 +2955,13 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     });
   }
 
-  const signBotTriggersOwnerProof =
+  const signBotOwnerProof =
     cloudPlaneEnabled &&
     deps.content.mode === 'plaintext' &&
     import.meta.env.VITE_CONVEX_SITE_URL?.startsWith('https://') &&
     globalThis.crypto?.subtle &&
     typeof globalThis.crypto.randomUUID === 'function'
-      ? createBotTriggersOwnerProofSigner({
+      ? createBotOwnerProofSigner({
           workspaceId,
           signal: egressAbort.signal,
           getLoginToken: () => authToken,
@@ -3041,13 +3041,14 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     requestMemoryRepo,
     requestMachineGitHostControl,
     requestMachineBotTriggers,
+    requestMachineBotRequests,
     requestMachineAgentConfig,
     requestMachinePiExtensions,
     requestPlugin,
   } = createWorkspaceMachineRpcFacade({
     waitForContentAdmission,
     getSessionToken: () => authToken,
-    ...(signBotTriggersOwnerProof ? { signBotTriggersOwnerProof } : {}),
+    ...(signBotOwnerProof ? { signBotOwnerProof } : {}),
     desktopSessionControl:
       !protectedContent && syncMode !== 'local' && isElectronRenderer()
         ? getIpcServices()?.sessionControl.remote
@@ -8381,6 +8382,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     requestMemoryProvider,
     requestMemoryRepo,
     requestMachineGitHostControl,
+    requestMachineBotRequests,
     requestMachineBotTriggers,
     requestMachineAgentConfig,
     requestMachinePiExtensions,

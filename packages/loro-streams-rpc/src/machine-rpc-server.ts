@@ -48,15 +48,19 @@ import type {
   AgentConfigControlOperation,
   AgentConfigControlResult,
   AgentConfigRpcResult,
+  MachineBotRequestsRemoteControlResponse,
+  MachineBotRequestsSealedOperation,
   MachineBotTriggersRemoteControlResponse,
   MachineBotTriggersSealedOperation,
   MachineGitHostControlOperation,
   MachineGitHostControlResult,
   MachineGitHostRemoteControlResponse,
+  SessionBotRequestsResponse,
   SessionBotTriggersResponse,
   SorbetRemoteControlResponse,
 } from '@lody/shared';
 import {
+  MachineBotRequestsSealedOperationSchema,
   MachineBotTriggersSealedOperationSchema,
   MachineGitHostControlOperationSchema,
 } from '@lody/shared';
@@ -318,6 +322,7 @@ const REDACTED_SEALED_CONTROL_LABELS: Record<SealedControlRpcMethod, string> = {
   'machine/sorbet-control': '[REDACTED SORBET CONTROL]',
   'machine/git-host-control': '[REDACTED GIT HOST CONTROL]',
   'machine/bot-triggers': '[REDACTED BOT TRIGGERS]',
+  'machine/bot-requests': '[REDACTED BOT REQUESTS]',
 };
 
 const redactRpcRequestForLog = (raw: unknown): unknown => {
@@ -520,6 +525,14 @@ type RpcServerDeps = {
       readonly signal: AbortSignal;
     }
   ) => Promise<SessionBotTriggersResponse>;
+  controlBotRequests?: (
+    operation: MachineBotRequestsSealedOperation,
+    meta: {
+      readonly requestId: string;
+      readonly runtimeNonce: string;
+      readonly signal: AbortSignal;
+    }
+  ) => Promise<SessionBotRequestsResponse>;
   /** Absent in an encrypted workspace, whose signed channel is the only remote route. */
   controlAgentConfig?: (
     operation: AgentConfigControlOperation
@@ -1626,6 +1639,21 @@ export class LoroStreamsMachineRpcServer {
             params: request.params,
             parseOperation: (raw) => MachineBotTriggersSealedOperationSchema.parse(raw),
             execute: this.deps.controlBotTriggers,
+            signal,
+          });
+          await appendResultResponse(request.replyTo, request.id, request.method, response);
+          return;
+        }
+        case 'machine/bot-requests': {
+          if (!this.deps.controlBotRequests) {
+            throw new Error('Bot request remote control unavailable.');
+          }
+          const response = await this.handleSealedControlRequest({
+            method: 'machine/bot-requests',
+            label: 'Bot requests',
+            params: request.params,
+            parseOperation: (raw) => MachineBotRequestsSealedOperationSchema.parse(raw),
+            execute: this.deps.controlBotRequests,
             signal,
           });
           await appendResultResponse(request.replyTo, request.id, request.method, response);
@@ -3173,6 +3201,7 @@ export class LoroStreamsMachineRpcServer {
       | SorbetRemoteControlResponse
       | MachineGitHostRemoteControlResponse
       | MachineBotTriggersRemoteControlResponse
+      | MachineBotRequestsRemoteControlResponse
       | AgentConfigRpcResult
       | MachineRestartResponse
       | MachineUpgradeResponse

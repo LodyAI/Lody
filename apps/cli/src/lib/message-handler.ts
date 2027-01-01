@@ -164,7 +164,7 @@ import {
   LoroStreamsRpcResponseDispatcher,
   LORO_STREAMS_RPC_RETENTION_SECONDS,
   LORO_STREAMS_RPC_VERSION,
-  verifyBotTriggersOwnerProof,
+  verifyBotOwnerProof,
   type LoroStreamsJsonStreamClient,
   type LocalProjectGitStateRpcResponse,
   type LocalProjectListBranchesRpcResponse,
@@ -497,6 +497,10 @@ import {
 } from '@/session/session-edit-and-resend-service';
 import { TARGET_CATCH_UP_TIMEOUT_MS } from '@/orchestration/coordinator-ports';
 import { LodyOperationCoordinator } from '@/orchestration/operation-coordinator';
+import {
+  createBotCollabAttachmentPort,
+  type BotCollabAttachmentPort,
+} from '@/bot/bot-collab-attachments';
 import { BotRuntimeService } from '@/bot/bot-runtime-service';
 import { MemoryRepoService } from '@/memory';
 import { readBotWorkItemsForSession, readWorkspaceBotForSession } from '@/bot/bot-catalog';
@@ -613,6 +617,12 @@ import {
   isLocalProjectWorktreeConfigRequest,
 } from '@/session/worktree/worktree-setup-config-store';
 import { resolveSessionWorktreeCleanupConfig } from '@/session/worktree/worktree-config-resolver';
+
+type BotOwnerProofRequestMeta = {
+  readonly requestId: string;
+  readonly runtimeNonce: string;
+  readonly signal: AbortSignal;
+};
 
 type SessionHistoryReadRequest = Extract<
   LocalSessionControlRequestValidated,
@@ -2524,6 +2534,17 @@ export class MessageHandler {
         ? { token: () => this.workspaceDocument.getEncryptedAttachmentToken() }
         : undefined
     );
+  }
+
+  /** Encrypted manifests carry keys that may not leave protected history, so those get no port. */
+  createBotCollabAttachmentPort(): BotCollabAttachmentPort | undefined {
+    if (this.encryptedAttachments || !this.cloudPort.attachmentUpload) return undefined;
+    return createBotCollabAttachmentPort({
+      workspaceId: this.workspaceId,
+      serverBaseUrl: this.resolveServerBaseUrl(),
+      token: () => this.token,
+      transfer: () => this.attachmentTransfer(),
+    });
   }
 
   /** This workspace's settings for this machine, as a memory provider's job sees them. */
@@ -5090,6 +5111,11 @@ export class MessageHandler {
               ? undefined
               : (operation, meta) =>
                   this.verifyAndControlRemoteBotTriggers(operation, meta, authorize),
+          controlBotRequests:
+            this.encryptedAttachments || !authorize
+              ? undefined
+              : (operation, meta) =>
+                  this.verifyAndControlRemoteBotRequests(operation, meta, authorize),
           controlAgentConfig: this.encryptedAttachments
             ? undefined
             : async (operation) => this.controlMachineAgents(operation),
@@ -9621,47 +9647,56 @@ export class MessageHandler {
     });
   }
 
-  /** Ordinary Streams carries no caller auth: verify operation-bound owner proof before dispatch. */
+  private async controlBotRequests(
+    operation: import('@lody/shared').MachineBotRequestsOperation
+  ): Promise<import('@lody/shared').SessionBotRequestsResponse> {
+    return (
+      (await this.botRuntime
+        .getCollabRequests()
+        ?.handleAction(operation.sessionId, operation.action)) ?? {
+        type: 'session/bot-requests_response',
+        sessionId: operation.sessionId,
+        ok: false,
+        error: 'Bot collaboration request service unavailable',
+      }
+    );
+  }
+
+  private async verifyAndControlRemoteBotRequests(
+    operation: import('@lody/shared').MachineBotRequestsSealedOperation,
+    meta: BotOwnerProofRequestMeta,
+    authorize: import('@lody/loro-streams-rpc').BotOwnerAuthorizer
+  ): Promise<import('@lody/shared').SessionBotRequestsResponse> {
+    const verified = await this.verifyRemoteBotOwner(
+      { method: 'machine/bot-requests', operation },
+      meta,
+      authorize
+    );
+    if (!verified.ok) {
+      return {
+        type: 'session/bot-requests_response',
+        sessionId: operation.sessionId,
+        ok: false,
+        code: 'not_owner',
+        error: verified.error,
+      };
+    }
+    return await this.controlBotRequests({
+      sessionId: operation.sessionId,
+      action: operation.action,
+    });
+  }
+
   private async verifyAndControlRemoteBotTriggers(
     operation: import('@lody/shared').MachineBotTriggersSealedOperation,
-    meta: {
-      readonly requestId: string;
-      readonly runtimeNonce: string;
-      readonly signal: AbortSignal;
-    },
-    authorize: import('@lody/loro-streams-rpc').BotTriggersOwnerAuthorizer
+    meta: BotOwnerProofRequestMeta,
+    authorize: import('@lody/loro-streams-rpc').BotOwnerAuthorizer
   ): Promise<import('@lody/shared').SessionBotTriggersResponse> {
-    const sessionMeta = await this.resolveCodeCollabOwnerSessionMeta(operation.sessionId);
-    const parentId =
-      typeof sessionMeta?.parentSessionId === 'string'
-        ? (sessionMeta.parentSessionId as SessionId)
-        : undefined;
-    const parentMeta = parentId
-      ? await this.resolveCodeCollabOwnerSessionMeta(parentId)
-      : undefined;
-    const isChild =
-      parentId &&
-      parentMeta &&
-      sessionMeta &&
-      isContainedSession(
-        { ...sessionMeta, id: operation.sessionId },
-        { ...parentMeta, id: parentId }
-      );
-    const ownerMeta = isChild ? parentMeta : sessionMeta;
-    const verified = await verifyBotTriggersOwnerProof({
-      workspaceId: this.workspaceId,
-      machineId: this.machineId,
-      expectedOwnerUserId: this.userId,
-      requestId: meta.requestId,
-      runtimeNonce: meta.runtimeNonce,
-      ownerSessionId: isChild ? parentId : operation.sessionId,
-      localProjectId:
-        ownerMeta?.project?.kind === 'local' ? ownerMeta.project.localProjectId : undefined,
-      operation,
-      authorize,
-      signal: meta.signal,
-      now: getServerNow,
-    });
+    const verified = await this.verifyRemoteBotOwner(
+      { method: 'machine/bot-triggers', operation },
+      meta,
+      authorize
+    );
     if (!verified.ok) {
       return {
         type: 'session/bot-triggers_response',
@@ -9674,6 +9709,43 @@ export class MessageHandler {
       { sessionId: operation.sessionId, action: operation.action },
       verified.subjectUserId
     );
+  }
+
+  /** Ordinary Streams carries no caller auth: verify operation-bound owner proof before dispatch. */
+  private async verifyRemoteBotOwner(
+    call: import('@lody/loro-streams-rpc').BotOwnerSealedCall,
+    meta: BotOwnerProofRequestMeta,
+    authorize: import('@lody/loro-streams-rpc').BotOwnerAuthorizer
+  ) {
+    const { sessionId } = call.operation;
+    const sessionMeta = await this.resolveCodeCollabOwnerSessionMeta(sessionId);
+    const parentId =
+      typeof sessionMeta?.parentSessionId === 'string'
+        ? (sessionMeta.parentSessionId as SessionId)
+        : undefined;
+    const parentMeta = parentId
+      ? await this.resolveCodeCollabOwnerSessionMeta(parentId)
+      : undefined;
+    const isChild =
+      parentId &&
+      parentMeta &&
+      sessionMeta &&
+      isContainedSession({ ...sessionMeta, id: sessionId }, { ...parentMeta, id: parentId });
+    const ownerMeta = isChild ? parentMeta : sessionMeta;
+    return await verifyBotOwnerProof({
+      ...call,
+      workspaceId: this.workspaceId,
+      machineId: this.machineId,
+      expectedOwnerUserId: this.userId,
+      requestId: meta.requestId,
+      runtimeNonce: meta.runtimeNonce,
+      ownerSessionId: isChild ? parentId : sessionId,
+      localProjectId:
+        ownerMeta?.project?.kind === 'local' ? ownerMeta.project.localProjectId : undefined,
+      authorize,
+      signal: meta.signal,
+      now: getServerNow,
+    });
   }
 
   private controlMachineAgents(operation: AgentConfigControlOperation): AgentConfigControlResult {
@@ -11056,6 +11128,16 @@ export class MessageHandler {
           request.params,
           options?.verifiedActorUserId ?? this.userId
         );
+      }
+      case 'machine/bot-requests': {
+        if (
+          request.ownerSessionId ||
+          request.workspaceId !== this.workspaceId ||
+          request.machineId !== this.machineId
+        ) {
+          throw new Error('Bot request scope mismatch');
+        }
+        return await this.controlBotRequests(request.params);
       }
       case 'machine/pi-extensions':
         return await this.executionService.listMachinePiExtensions(
