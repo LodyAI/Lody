@@ -2466,6 +2466,32 @@ describe('canonical workspace input transport wiring', () => {
     expect(rt.mq[0]?.paused).toBe(false);
   });
 
+  it('sends the regular cancel request when a cloud stop cancelled nothing', async () => {
+    setCanonicalWorkspaceTransportProvider({
+      createHistoryTransport: () => null,
+      createInputTransport: () => ({
+        cloudDirectOnly: true,
+        submit: vi.fn(async () => 'accepted' as const),
+        lookupReceipt: vi.fn(async () => 'unknown' as const),
+        stopTurn: vi.fn(async () => 'stale' as const),
+        stageAttachments: vi.fn(async () => {}),
+        cancelAttachmentStaging: vi.fn(async () => false),
+      }),
+    });
+
+    const rt = makeCanonicalRuntime();
+    await cancelSessionTurn(rt.runtime as never, 'input-session' as SessionId, 'turn-running', {
+      mode: 'stop',
+      machineId: 'machine-1' as never,
+    });
+
+    expect(rt.requestSessionCancel.mock.calls[0]?.slice(0, 3)).toEqual([
+      'machine-1',
+      'input-session',
+      'turn-running',
+    ]);
+  });
+
   it('never auto-resubmits on unknown submit outcome, allows retry after stage failure, and cancels staging on abandon', async () => {
     let stageShouldFail = true;
     const cancelAttachmentStaging = vi.fn(async () => true);

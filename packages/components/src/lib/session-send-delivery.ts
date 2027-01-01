@@ -848,8 +848,10 @@ export async function cancelSessionTurn(
     );
     if (canonicalInput) {
       try {
-        await canonicalInput.stopTurn(sessionId, turnId);
-        return;
+        const outcome = await canonicalInput.stopTurn(sessionId, turnId);
+        // A cloud `stale` means nothing was cancelled. The machine may still be running
+        // the turn, so the regular cancel request below has to reach it.
+        if (outcome === 'applied' || !canonicalInput.cloudDirectOnly) return;
       } catch (error) {
         if (!isCanonicalUnsupportedError(error)) {
           throw error;

@@ -70,6 +70,16 @@ fn active_processing_turn(fields: &BTreeMap<String, Value>) -> Option<&str> {
     })
 }
 
+/// Matches the recorded user turn id against a requested id, which the desktop
+/// sends as the assistant entry id (`assistant-<id>` or `assistant:<id>`).
+fn is_active_turn(active_user_turn_id: &str, requested_turn_id: &str) -> bool {
+    requested_turn_id == active_user_turn_id
+        || requested_turn_id
+            .strip_prefix("assistant-")
+            .or_else(|| requested_turn_id.strip_prefix("assistant:"))
+            == Some(active_user_turn_id)
+}
+
 fn target_machine_from_meta(fields: &BTreeMap<String, Value>) -> PortResult<&str> {
     fields
         .get("machineId")
@@ -301,7 +311,9 @@ impl DesktopWindow {
         let (_, fields) = load_session_meta_fields_cas(runtime, ws, sid).await?;
         ensure_writable_roost_meta(&fields)?;
         let target_machine_id = target_machine_from_meta(&fields)?.to_owned();
-        if active_processing_turn(&fields) != Some(expected_turn_id) {
+        if !active_processing_turn(&fields)
+            .is_some_and(|active| is_active_turn(active, expected_turn_id))
+        {
             return Ok(false);
         }
         let request = json!({
@@ -372,6 +384,26 @@ impl DesktopWindow {
             | RoostUserTurnLookup::UnverifiedPullFailed
             | RoostUserTurnLookup::Superseded
             | RoostUserTurnLookup::NotFound => Ok(PlaintextCloudReceipt::Unknown),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_active_turn;
+
+    #[test]
+    fn stop_matches_user_and_assistant_turn_ids_only_for_the_active_turn() {
+        for requested in ["turn-1", "assistant-turn-1", "assistant:turn-1"] {
+            assert!(is_active_turn("turn-1", requested), "{requested}");
+        }
+        for requested in [
+            "turn-2",
+            "assistant-turn-2",
+            "assistant-",
+            "xassistant-turn-1",
+        ] {
+            assert!(!is_active_turn("turn-1", requested), "{requested}");
         }
     }
 }
