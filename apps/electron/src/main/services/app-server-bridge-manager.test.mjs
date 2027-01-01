@@ -718,7 +718,22 @@ void test('acquireWindowPort aborts and invalidates when account or renderer sta
     await Promise.resolve()
     await Promise.resolve()
 
-    assert.equal(sender.sentMessages.length, 0)
+    assert.equal(pairHolder.length, 0, 'must not allocate MessageChannel for stale account')
+    assert.equal(
+      child.posted.filter((p) => p.message.type === 'attach-window').length,
+      0,
+      'must not attach stale account scope to utilityProcess'
+    )
+    assert.equal(sender.sentMessages.length, 1)
+    assert.deepEqual(plain(sender.sentMessages[0]), {
+      channel: APP_SERVER_BRIDGE_PORT_CHANNEL,
+      message: {
+        nonce: 'nonce-88',
+        ok: false,
+        reason: 'scope_changed_while_waiting'
+      },
+      transfer: []
+    })
   } finally {
     unregister()
     await manager.shutdown()
@@ -1119,6 +1134,342 @@ void test('workspace-scoped updateAccessFence reissues only fenced windows from 
     assert.equal(senderA.sentMessages.length, 2)
     assert.equal(senderA.sentMessages[1].channel, APP_SERVER_BRIDGE_REISSUE_CHANNEL)
     assert.equal(senderB.sentMessages.length, 1, 'unaffected window must not get replacement port')
+  } finally {
+    await manager.shutdown()
+  }
+})
+
+void test('acquireWindowPort allows in-app hash navigation during waitUntilReady while rejecting cross-origin, path, and query navigation', async () => {
+  const loaded = await loadBridgeManagerModule()
+  const child = new FakeUtilityChild(9401)
+  const manager = new loaded.AppServerBridgeManager({
+    shutdownGraceMs: 20,
+    senderValidation: { allowedOrigins: new Set(['http://127.0.0.1:5173']) },
+    resolveConfig: () => ({
+      endpoint: '/tmp/lody-hash-nav.sock',
+      uiToken: 'tok-hash-nav',
+      accountEpoch: 1,
+      workspaceEpoch: 1
+    }),
+    forkUtilityProcess: () => child,
+    createMessageChannel: () => makeFakePortPair(),
+    subscribeChildProcessGone: () => () => {}
+  })
+
+  try {
+    const startPromise = manager.start()
+    child.emit('message', { type: 'bridge:ipc-ready' })
+
+    const scope = { accountId: 'acc-1', workspaceIds: ['ws-1'], accountEpoch: 1, workspaceEpoch: 1 }
+    const hashSender = makeSender(201, { url: 'http://127.0.0.1:5173/#/' })
+    const crossOriginSender = makeSender(202, { url: 'http://127.0.0.1:5173/#/' })
+    const pathSender = makeSender(203, { url: 'http://127.0.0.1:5173/index.html#/' })
+    const querySender = makeSender(204, { url: 'http://127.0.0.1:5173/index.html?a=1#/' })
+
+    const hashAcquire = manager.acquireWindowPort(
+      { sender: hashSender, senderFrame: hashSender.mainFrame },
+      'nonce-hash',
+      scope,
+      () => scope
+    )
+    const crossOriginAcquire = manager.acquireWindowPort(
+      { sender: crossOriginSender, senderFrame: crossOriginSender.mainFrame },
+      'nonce-cross-origin',
+      scope,
+      () => scope
+    )
+    const pathAcquire = manager.acquireWindowPort(
+      { sender: pathSender, senderFrame: pathSender.mainFrame },
+      'nonce-path',
+      scope,
+      () => scope
+    )
+    const queryAcquire = manager.acquireWindowPort(
+      { sender: querySender, senderFrame: querySender.mainFrame },
+      'nonce-query',
+      scope,
+      () => scope
+    )
+
+    // Mutate URLs while waiting for bridge:ready.
+    hashSender.mainFrame.url = 'http://127.0.0.1:5173/#/local-selfhost/chat?tab=sessions'
+    crossOriginSender.mainFrame.url = 'https://evil.example/#/local-selfhost/chat'
+    pathSender.mainFrame.url = 'http://127.0.0.1:5173/other.html#/'
+    querySender.mainFrame.url = 'http://127.0.0.1:5173/index.html?a=2#/'
+
+    child.emit('message', {
+      type: 'bridge:ready',
+      connectionEpoch: 1,
+      assignedConnectionId: 'c-hash-nav'
+    })
+    await startPromise
+
+    const [hashRes, crossOriginRes, pathRes, queryRes] = await Promise.all([
+      hashAcquire,
+      crossOriginAcquire,
+      pathAcquire,
+      queryAcquire
+    ])
+
+    assert.deepEqual(plain(hashRes), { ok: true, windowId: 201 })
+    assert.equal(hashSender.sentMessages.length, 1)
+    assert.equal(hashSender.sentMessages[0].channel, APP_SERVER_BRIDGE_PORT_CHANNEL)
+    assert.equal(hashSender.sentMessages[0].message, 'nonce-hash')
+    assert.equal(hashSender.sentMessages[0].transfer.length, 1)
+
+    assert.deepEqual(plain(crossOriginRes), { ok: false, reason: 'origin_not_allowlisted' })
+    assert.equal(crossOriginSender.sentMessages.length, 0)
+
+    assert.deepEqual(plain(pathRes), { ok: false, reason: 'sender_navigated_while_waiting' })
+    assert.equal(pathSender.sentMessages.length, 0)
+
+    assert.deepEqual(plain(queryRes), { ok: false, reason: 'sender_navigated_while_waiting' })
+    assert.equal(querySender.sentMessages.length, 0)
+
+    const attachedIds = child.posted
+      .filter((p) => p.message.type === 'attach-window')
+      .map((p) => p.message.windowId)
+    assert.deepEqual(attachedIds, [201])
+  } finally {
+    await manager.shutdown()
+  }
+})
+
+void test('scope change mid-waitUntilReady rejects renderer connect immediately without 15s timeout and never transfers old-scope port', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const loaded = await loadBridgeManagerModule()
+  const { acquireBridgePortWithIpc } = await import('../../preload/app-server-bridge.ts')
+  const { AppServerBridgeClient } = await import('../../renderer/src/app-server-bridge-client.ts')
+
+  const child = new FakeUtilityChild(9402)
+  const portPairs = []
+  const manager = new loaded.AppServerBridgeManager({
+    shutdownGraceMs: 20,
+    senderValidation: { allowedOrigins: new Set(['http://127.0.0.1:5173']) },
+    resolveConfig: () => ({
+      endpoint: '/tmp/lody-scope-reacquire.sock',
+      uiToken: 'tok-scope-reacquire',
+      accountEpoch: 1,
+      workspaceEpoch: 1
+    }),
+    forkUtilityProcess: () => child,
+    createMessageChannel: () => {
+      const pair = makeFakePortPair()
+      pair.port1.start = () => {}
+      pair.port1.postMessage = () => {}
+      portPairs.push(pair)
+      return pair
+    },
+    subscribeChildProcessGone: () => () => {}
+  })
+
+  let currentScope = {
+    accountId: 'acc-1',
+    workspaceIds: ['ws-1', 'ws-2'],
+    accountEpoch: 1,
+    workspaceEpoch: 1
+  }
+  const unregister = loaded.registerBridgePortBroker(manager, async () => ({
+    ...currentScope,
+    workspaceIds: [...currentScope.workspaceIds]
+  }))
+
+  // Wire Main -> Preload -> Renderer Main World in-process using real preload + client code.
+  const ipcRendererListeners = new Map()
+  const winListeners = new Set()
+  const targetWindow = {
+    addEventListener: (_type, fn) => winListeners.add(fn),
+    removeEventListener: (_type, fn) => winListeners.delete(fn),
+    postMessage: (data, _origin, transfer = []) => {
+      for (const fn of [...winListeners]) {
+        fn({ source: targetWindow, data, ports: transfer })
+      }
+    }
+  }
+  const sender = makeSender(210, { url: 'http://127.0.0.1:5173/#/' })
+  const origPost = sender.postMessage
+  sender.postMessage = (channel, message, transfer = []) => {
+    origPost(channel, message, transfer)
+    const handlers = [...(ipcRendererListeners.get(channel) ?? [])]
+    for (const fn of handlers) {
+      fn({ ports: transfer }, message)
+    }
+  }
+  const ipcRendererMock = {
+    on: (ch, fn) => {
+      const set = ipcRendererListeners.get(ch) ?? new Set()
+      set.add(fn)
+      ipcRendererListeners.set(ch, set)
+    },
+    removeListener: (ch, fn) => {
+      ipcRendererListeners.get(ch)?.delete(fn)
+    },
+    send: (ch, nonce) => {
+      const listeners = loaded.electronMock.ipcMain.listeners(ch)
+      for (const fn of listeners) {
+        fn({ sender, senderFrame: sender.mainFrame }, nonce)
+      }
+    }
+  }
+
+  const client = new AppServerBridgeClient({ targetWindow })
+  try {
+    const startPromise = manager.start()
+    child.emit('message', { type: 'bridge:ipc-ready' })
+
+    // Attempt 1 starts while bridge is still starting under acc-1.
+    const firstAttempt = client.connect((nonce) =>
+      acquireBridgePortWithIpc(ipcRendererMock, targetWindow, nonce)
+    )
+    let firstError = null
+    const settledFirst = firstAttempt.catch((err) => {
+      firstError = err
+    })
+
+    // Account switches (acc-1 -> acc-2) AND workspace scope narrows while waiting!
+    currentScope = {
+      accountId: 'acc-2',
+      workspaceIds: ['ws-2'],
+      accountEpoch: 2,
+      workspaceEpoch: 2
+    }
+    child.emit('message', {
+      type: 'bridge:ready',
+      connectionEpoch: 1,
+      assignedConnectionId: 'c-scope-reacquire'
+    })
+    await startPromise
+    for (let i = 0; i < 6; i += 1) {
+      await Promise.resolve()
+    }
+
+    // Without advancing the 15s timer AT ALL, Attempt 1 must already have rejected!
+    assert.ok(firstError, 'Attempt 1 must reject immediately without waiting 15s')
+    assert.doesNotMatch(firstError.message, /Timed out/i)
+    assert.equal(firstError.reason, 'scope_changed_while_waiting')
+    await settledFirst
+
+    // Security invariant: ZERO ports created or attached for old acc-1 scope, and preload listener cleaned up.
+    assert.equal(portPairs.length, 0, 'must not create a MessageChannel for stale scope')
+    assert.equal(
+      child.posted.filter((p) => p.message.type === 'attach-window').length,
+      0,
+      'must not attach old acc-1 scope to utilityProcess'
+    )
+    assert.equal(
+      sender.sentMessages.every((m) => (m.transfer ?? []).length === 0),
+      true,
+      'rejection must never transfer a MessagePort'
+    )
+    assert.equal(
+      ipcRendererListeners.get(APP_SERVER_BRIDGE_PORT_CHANNEL)?.size ?? 0,
+      0,
+      'preload listener must unregister on rejection'
+    )
+
+    // Attempt 2 re-acquires immediately with fresh nonce -> gets ONLY acc-2 / ws-2 scope.
+    await client.connect((nonce) => acquireBridgePortWithIpc(ipcRendererMock, targetWindow, nonce))
+    assert.equal(client.isConnected, true)
+    const attaches = child.posted.filter((p) => p.message.type === 'attach-window')
+    assert.equal(attaches.length, 1)
+    assert.deepEqual(plain(attaches[0].message.scope), {
+      accountId: 'acc-2',
+      workspaceIds: ['ws-2'],
+      accountEpoch: 2,
+      workspaceEpoch: 2
+    })
+  } finally {
+    client.close('test_done')
+    unregister()
+    t.mock.timers.reset()
+    await manager.shutdown()
+  }
+})
+
+void test('workspace scope revocation and post-resolveLatestScope navigation never attach stale port', async () => {
+  const loaded = await loadBridgeManagerModule()
+  const child = new FakeUtilityChild(9403)
+  const manager = new loaded.AppServerBridgeManager({
+    shutdownGraceMs: 20,
+    senderValidation: { allowedOrigins: new Set(['http://127.0.0.1:5173']) },
+    resolveConfig: () => ({
+      endpoint: '/tmp/lody-ws-revoke.sock',
+      uiToken: 'tok-ws-revoke',
+      accountEpoch: 1,
+      workspaceEpoch: 1
+    }),
+    forkUtilityProcess: () => child,
+    createMessageChannel: () => makeFakePortPair(),
+    subscribeChildProcessGone: () => () => {}
+  })
+
+  try {
+    const startPromise = manager.start()
+    child.emit('message', { type: 'bridge:ipc-ready' })
+
+    // 1) Same account, workspace revoked mid-wait -> rejected with port-less notice, zero attach.
+    const wsSender = makeSender(220, { url: 'http://127.0.0.1:5173/#/ws-1/chat' })
+    let wsList = ['ws-1', 'ws-2']
+    let wsEpoch = 1
+    const wsAcquire = manager.acquireWindowPort(
+      { sender: wsSender, senderFrame: wsSender.mainFrame },
+      'nonce-ws-revoke',
+      { accountId: 'acc-1', workspaceIds: ['ws-1', 'ws-2'], accountEpoch: 1, workspaceEpoch: 1 },
+      () => ({
+        accountId: 'acc-1',
+        workspaceIds: [...wsList],
+        accountEpoch: 1,
+        workspaceEpoch: wsEpoch
+      })
+    )
+    wsList = ['ws-2']
+    wsEpoch = 2
+
+    // 2) Cross-origin navigation happening WHILE async resolveLatestScope is awaiting.
+    const navSender = makeSender(221, { url: 'http://127.0.0.1:5173/#/' })
+    let resolveAsyncScope
+    const navAcquire = manager.acquireWindowPort(
+      { sender: navSender, senderFrame: navSender.mainFrame },
+      'nonce-post-scope-nav',
+      { accountId: 'acc-1', workspaceIds: ['ws-2'], accountEpoch: 1, workspaceEpoch: 2 },
+      () =>
+        new Promise((resolve) => {
+          resolveAsyncScope = resolve
+        })
+    )
+
+    child.emit('message', {
+      type: 'bridge:ready',
+      connectionEpoch: 1,
+      assignedConnectionId: 'c-ws-revoke'
+    })
+    await startPromise
+    await Promise.resolve()
+
+    navSender.mainFrame.url = 'https://evil.example/#/'
+    resolveAsyncScope({
+      accountId: 'acc-1',
+      workspaceIds: ['ws-2'],
+      accountEpoch: 1,
+      workspaceEpoch: 2
+    })
+
+    const [wsRes, navRes] = await Promise.all([wsAcquire, navAcquire])
+    assert.deepEqual(plain(wsRes), { ok: false, reason: 'scope_changed_while_waiting' })
+    assert.equal(wsSender.sentMessages.length, 1)
+    assert.deepEqual(plain(wsSender.sentMessages[0]), {
+      channel: APP_SERVER_BRIDGE_PORT_CHANNEL,
+      message: {
+        nonce: 'nonce-ws-revoke',
+        ok: false,
+        reason: 'scope_changed_while_waiting'
+      },
+      transfer: []
+    })
+
+    assert.deepEqual(plain(navRes), { ok: false, reason: 'origin_not_allowlisted' })
+    assert.equal(navSender.sentMessages.length, 0)
+    assert.equal(child.posted.filter((p) => p.message.type === 'attach-window').length, 0)
   } finally {
     await manager.shutdown()
   }

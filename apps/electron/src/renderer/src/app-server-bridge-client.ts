@@ -1,4 +1,5 @@
 import {
+  APP_SERVER_BRIDGE_PORT_CHANNEL,
   APP_SERVER_BRIDGE_REISSUE_CHANNEL,
   APP_SERVER_PORT_REPLENISH_THRESHOLD,
   APP_SERVER_PORT_WINDOW_BYTES,
@@ -59,6 +60,16 @@ export class BridgePortClosedError extends Error {
   constructor(message = 'AppServerBridgeClient port closed') {
     super(message)
     this.name = 'BridgePortClosedError'
+  }
+}
+
+export class BridgePortAcquireRejectedError extends Error {
+  readonly reason: string
+
+  constructor(reason: string) {
+    super(`Bridge MessagePort acquire rejected: ${reason}`)
+    this.name = 'BridgePortAcquireRejectedError'
+    this.reason = reason
   }
 }
 
@@ -357,7 +368,31 @@ export class AppServerBridgeClient {
         data: unknown
         ports?: readonly unknown[]
       }): void => {
-        if (event.source !== target || event.data !== nonce) {
+        if (event.source !== target) {
+          return
+        }
+        if (event.data !== nonce) {
+          if (event.data && typeof event.data === 'object') {
+            const msg = event.data as {
+              type?: unknown
+              nonce?: unknown
+              ok?: unknown
+              reason?: unknown
+            }
+            if (
+              msg.type === APP_SERVER_BRIDGE_PORT_CHANNEL &&
+              msg.nonce === nonce &&
+              msg.ok === false
+            ) {
+              settled = true
+              cleanup()
+              const reason =
+                typeof msg.reason === 'string' && msg.reason.length > 0
+                  ? msg.reason
+                  : 'bridge_acquire_rejected'
+              reject(new BridgePortAcquireRejectedError(reason))
+            }
+          }
           return
         }
         const transferred = event.ports?.[0] as RendererMessagePortLike | undefined
