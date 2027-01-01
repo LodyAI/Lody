@@ -842,12 +842,14 @@ export function createWorkspaceAcceptedInputs(args: {
     /** Most wire errors carry only a code word. Keep the code and any real reason. */
     const readable = (error: unknown): unknown => {
       if (error instanceof SessionInputNotSentError || !(error instanceof Error)) return error;
-      const key = isTransientCanonicalSendError(error)
-        ? 'sessions.inputWaitingToSend'
-        : (cloudInputRefusalI18nKey(error.message) ??
-          (isExplicitCanonicalRefusal(error) && !/\s/.test(error.message)
-            ? 'sessions.sendError'
-            : undefined));
+      const key = /^Bridge RPC '[^']+' timed out after \d+ms$/u.test(error.message)
+        ? 'sessions.inputOutcomeUnknown'
+        : isTransientCanonicalSendError(error)
+          ? 'sessions.inputWaitingToSend'
+          : (cloudInputRefusalI18nKey(error.message) ??
+            (isExplicitCanonicalRefusal(error) && !/\s/.test(error.message)
+              ? 'sessions.sendError'
+              : undefined));
       if (!key) return error;
       const code = (error as { code?: unknown }).code ?? 'busy';
       return Object.assign(new Error(text(key), { cause: error }), { code });

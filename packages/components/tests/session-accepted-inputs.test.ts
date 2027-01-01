@@ -5386,4 +5386,114 @@ describe('Phase 3C legacy IndexedDB outbox drain & reconciliation', () => {
       },
     ]);
   });
+
+  it('maps Bridge RPC input/submit timeouts to sessions.inputOutcomeUnknown without losing pending state', async () => {
+    const factory = new IDBFactory();
+    vi.stubGlobal('indexedDB', factory);
+    vi.stubGlobal('IDBKeyRange', IDBKeyRange);
+    vi.stubGlobal('navigator', {
+      locks: {
+        request: async (
+          _name: string,
+          _opts: unknown,
+          fn: () => Promise<unknown>
+        ): Promise<unknown> => fn(),
+      },
+    });
+
+    const submit = vi.fn(async () => {
+      throw new Error("Bridge RPC 'input/submit' timed out after 15000ms");
+    });
+    const lookupReceipt = vi.fn(async () => 'unknown' as const);
+    setCanonicalWorkspaceTransportProvider({
+      createHistoryTransport: () => null,
+      createInputTransport: () => ({
+        cloudDirectOnly: true,
+        submit,
+        lookupReceipt,
+        stopTurn: vi.fn(async () => 'applied' as const),
+        stageAttachments: vi.fn(async () => undefined),
+        cancelAttachmentStaging: vi.fn(async () => true),
+      }),
+    });
+    cleanup.push(() => setCanonicalWorkspaceTransportProvider(null));
+
+    const fakeStore = {
+      getState: () => ({ mq: [] }),
+      commitState: async () => {},
+      history: { indexOf: () => -1, turn: () => undefined },
+      sessionData: {
+        history: { readTurn: async () => ({ state: 'missing' as const }) },
+        inputAcceptance: {
+          targetMachineId: 'target-machine',
+          accept: async () => ({ status: 'accepted' as const, turnId: 'unused', active: true }),
+          acceptAndDispatch: async () => ({
+            status: 'accepted' as const,
+            turnId: 'unused',
+            active: true,
+          }),
+          lookup: async () => ({ status: 'unobserved' as const }),
+        },
+      },
+      dispose: () => {},
+    };
+    const resources = createSessionSendResources({
+      acquire: async () => fakeStore as never,
+      releaseRef: () => {},
+    });
+    const owner = createWorkspaceAcceptedInputs({
+      runtime: {
+        contentMode: 'plaintext',
+        repo: {
+          getDocMeta: async (roomId: string) =>
+            roomId === getSessionRoomId('input-session' as SessionId)
+              ? {
+                  meta: {
+                    id: 'input-session',
+                    machineId: 'target-machine',
+                    historyBackend: 'roost',
+                  },
+                }
+              : roomId ===
+                  getMachineRoomId(
+                    'target-machine' as NonNullable<PendingSessionSend['targetMachineId']>
+                  )
+                ? {
+                    meta: {
+                      id: 'target-machine',
+                      protocolCapabilities: {
+                        ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+                      },
+                    },
+                  }
+                : undefined,
+        },
+        sendResources: resources,
+      } as unknown as WorkspaceRuntime,
+      accountId: 'source-user',
+      workspaceId: 'ws-bridge-timeout',
+      idbFactory: factory,
+      visible: async () => false,
+    });
+    cleanup.push(async () => {
+      await owner.dispose();
+      await resources.dispose();
+    });
+
+    const id = '33333333-3333-4333-8333-333333333333';
+    owner.enqueue({
+      ...send(id, { workspaceId: 'ws-bridge-timeout' }),
+      historyBackend: 'roost',
+      delivery: { kind: 'queue' },
+    });
+
+    await vi.waitFor(() => {
+      const row = owner.getSnapshot().find((item) => item.id === id);
+      expect(row?.inputState).toBe('unknown');
+      expect(row?.error).toBe(
+        'The conversation machine has not confirmed this message. Check the original send result.'
+      );
+    });
+    expect(submit).toHaveBeenCalledTimes(1);
+  });
 });
