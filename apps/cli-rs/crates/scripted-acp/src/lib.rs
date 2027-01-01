@@ -67,6 +67,57 @@ struct SessionState {
     cwd: PathBuf,
     mcp_servers: Value,
     revision: usize,
+    model_id: String,
+    reply_style: String,
+}
+
+impl SessionState {
+    fn new(cwd: PathBuf, mcp_servers: Value) -> Self {
+        Self {
+            cwd,
+            mcp_servers,
+            revision: 0,
+            model_id: "scripted-standard".to_string(),
+            reply_style: "normal".to_string(),
+        }
+    }
+
+    fn models_json(&self) -> Value {
+        json!({
+            "currentModelId": self.model_id,
+            "availableModels": [
+                {"modelId": "scripted-standard", "name": "Scripted Standard"},
+                {"modelId": "scripted-quick", "name": "Scripted Quick"}
+            ]
+        })
+    }
+
+    fn config_options_json(&self) -> Value {
+        json!([
+            {
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": self.model_id,
+                "options": [
+                    {"value": "scripted-standard", "name": "Scripted Standard"},
+                    {"value": "scripted-quick", "name": "Scripted Quick"}
+                ]
+            },
+            {
+                "id": "reply_style",
+                "name": "Reply style",
+                "type": "select",
+                "currentValue": self.reply_style,
+                "options": [
+                    {"value": "normal", "name": "Normal"},
+                    {"value": "brief", "name": "Brief"},
+                    {"value": "detailed", "name": "Detailed"}
+                ]
+            }
+        ])
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -739,6 +790,9 @@ fn process_requests<W: Write + Send + 'static>(
                     agent_caps["_meta"]["lody"]["rateLimits"] =
                         json!({ "version": 1, "query": true });
                 }
+                if behave == BehaveMode::NextOptions {
+                    agent_caps["sessionCapabilities"] = json!({ "resume": {}, "fork": {} });
+                }
                 let mut result = json!({
                     "protocolVersion": protocol_version,
                     "agentCapabilities": agent_caps,
@@ -846,14 +900,10 @@ fn process_requests<W: Write + Send + 'static>(
                     .get("mcpServers")
                     .cloned()
                     .unwrap_or_else(|| json!([]));
-                sessions.lock().unwrap().insert(
-                    session_id.clone(),
-                    SessionState {
-                        cwd,
-                        mcp_servers,
-                        revision: 0,
-                    },
-                );
+                let state = SessionState::new(cwd, mcp_servers);
+                let models_val = state.models_json();
+                let config_val = state.config_options_json();
+                sessions.lock().unwrap().insert(session_id.clone(), state);
                 recorder.record(RecordedAcpEvent {
                     pid,
                     event: "session-new".to_string(),
@@ -865,22 +915,8 @@ fn process_requests<W: Write + Send + 'static>(
                 });
                 let mut result = json!({ "sessionId": session_id });
                 if behave == BehaveMode::NextOptions {
-                    result["models"] = json!({
-                        "currentModelId": "scripted-standard",
-                        "availableModels": [
-                            {"modelId":"scripted-standard", "name":"Scripted Standard"},
-                            {"modelId":"scripted-quick", "name":"Scripted Quick"}
-                        ]
-                    });
-                    result["configOptions"] = json!([{
-                        "id":"reply_style", "name":"Reply style", "type":"select",
-                        "currentValue":"normal",
-                        "options":[
-                            {"value":"normal", "name":"Normal"},
-                            {"value":"brief", "name":"Brief"},
-                            {"value":"detailed", "name":"Detailed"}
-                        ]
-                    }]);
+                    result["models"] = models_val;
+                    result["configOptions"] = config_val;
                 }
                 send_json(
                     writer,
@@ -948,12 +984,19 @@ fn process_requests<W: Write + Send + 'static>(
                     outcome: None,
                     stop_reason: None,
                 });
+                let mut result = json!({ "sessionId": session_id });
+                if behave == BehaveMode::NextOptions
+                    && let Some(state) = sessions.lock().unwrap().get(&session_id)
+                {
+                    result["models"] = state.models_json();
+                    result["configOptions"] = state.config_options_json();
+                }
                 send_json(
                     writer,
                     &json!({
                         "jsonrpc": "2.0",
                         "id": wire_reply_id(&id, behave),
-                        "result": { "sessionId": session_id }
+                        "result": result
                     }),
                 )?;
             }
@@ -996,15 +1039,17 @@ fn process_requests<W: Write + Send + 'static>(
                     .get("mcpServers")
                     .cloned()
                     .unwrap_or_else(|| json!([]));
-                sessions
-                    .lock()
-                    .unwrap()
-                    .entry(session_id.clone())
-                    .or_insert(SessionState {
-                        cwd,
-                        mcp_servers,
-                        revision: 0,
-                    });
+                let mut result = json!({});
+                {
+                    let mut guard = sessions.lock().unwrap();
+                    let state = guard
+                        .entry(session_id.clone())
+                        .or_insert_with(|| SessionState::new(cwd, mcp_servers));
+                    if behave == BehaveMode::NextOptions {
+                        result["models"] = state.models_json();
+                        result["configOptions"] = state.config_options_json();
+                    }
+                }
                 recorder.record(RecordedAcpEvent {
                     pid,
                     event: "session-load".to_string(),
@@ -1016,13 +1061,114 @@ fn process_requests<W: Write + Send + 'static>(
                 });
                 send_json(
                     writer,
-                    &json!({ "jsonrpc": "2.0", "id": wire_reply_id(&id, behave), "result": {} }),
+                    &json!({ "jsonrpc": "2.0", "id": wire_reply_id(&id, behave), "result": result }),
+                )?;
+            }
+            "session/fork" if behave == BehaveMode::NextOptions => {
+                let source_sid = params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let cwd = params.get("cwd").and_then(Value::as_str).map(PathBuf::from);
+                let mcp_servers = params.get("mcpServers").cloned();
+                *session_seq += 1;
+                let new_sid = format!("scripted-session-{pid}-{}", *session_seq);
+                let (models_val, config_val) = {
+                    let mut guard = sessions.lock().unwrap();
+                    let parent = guard.get(&source_sid);
+                    let next = SessionState {
+                        cwd: cwd
+                            .or_else(|| parent.map(|s| s.cwd.clone()))
+                            .unwrap_or_else(|| PathBuf::from(".")),
+                        mcp_servers: mcp_servers
+                            .or_else(|| parent.map(|s| s.mcp_servers.clone()))
+                            .unwrap_or_else(|| json!([])),
+                        revision: 0,
+                        model_id: parent
+                            .map(|s| s.model_id.clone())
+                            .unwrap_or_else(|| "scripted-standard".to_string()),
+                        reply_style: parent
+                            .map(|s| s.reply_style.clone())
+                            .unwrap_or_else(|| "normal".to_string()),
+                    };
+                    let pair = (next.models_json(), next.config_options_json());
+                    guard.insert(new_sid.clone(), next);
+                    pair
+                };
+                recorder.record(RecordedAcpEvent {
+                    pid,
+                    event: "session-fork".to_string(),
+                    session_id: Some(new_sid.clone()),
+                    mode: None,
+                    marker: None,
+                    outcome: Some(source_sid),
+                    stop_reason: None,
+                });
+                send_json(
+                    writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": wire_reply_id(&id, behave),
+                        "result": {
+                            "sessionId": new_sid,
+                            "models": models_val,
+                            "configOptions": config_val
+                        }
+                    }),
                 )?;
             }
             "session/set_mode" | "session/set_model" | "session/set_config_option" => {
+                let target_sid = params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let mut result = json!({});
+                if behave == BehaveMode::NextOptions {
+                    let mut recorded_outcome = None;
+                    let mut updated_config = None;
+                    {
+                        let mut guard = sessions.lock().unwrap();
+                        let state = guard
+                            .entry(target_sid.clone())
+                            .or_insert_with(|| SessionState::new(PathBuf::from("."), json!([])));
+                        if method == "session/set_model"
+                            && let Some(model_id) = params.get("modelId").and_then(Value::as_str)
+                        {
+                            state.model_id = model_id.to_string();
+                            recorded_outcome = Some(model_id.to_string());
+                        } else if method == "session/set_config_option" {
+                            let config_id =
+                                params.get("configId").and_then(Value::as_str).unwrap_or("");
+                            let value = params.get("value").and_then(Value::as_str).unwrap_or("");
+                            if config_id == "model" && !value.is_empty() {
+                                state.model_id = value.to_string();
+                            } else if config_id == "reply_style" && !value.is_empty() {
+                                state.reply_style = value.to_string();
+                            }
+                            recorded_outcome = Some(format!("{config_id}={value}"));
+                        }
+                        updated_config = Some(state.config_options_json());
+                    }
+                    if let Some(cfg) = updated_config {
+                        result["configOptions"] = cfg;
+                    }
+                    if method != "session/set_mode" {
+                        recorder.record(RecordedAcpEvent {
+                            pid,
+                            event: method.replace('/', "-"),
+                            session_id: Some(target_sid),
+                            mode: None,
+                            marker: None,
+                            outcome: recorded_outcome,
+                            stop_reason: None,
+                        });
+                    }
+                }
                 send_json(
                     writer,
-                    &json!({ "jsonrpc": "2.0", "id": wire_reply_id(&id, behave), "result": {} }),
+                    &json!({ "jsonrpc": "2.0", "id": wire_reply_id(&id, behave), "result": result }),
                 )?;
             }
             "session/prompt" => {
@@ -1066,13 +1212,21 @@ fn process_requests<W: Write + Send + 'static>(
                     PromptDirective::OutOfTurn => "out-of-turn",
                     PromptDirective::ToolMeta { .. } => "tool-meta",
                 };
+                let active_model = (behave == BehaveMode::NextOptions).then(|| {
+                    sessions
+                        .lock()
+                        .unwrap()
+                        .get(&session_id)
+                        .map(|s| s.model_id.clone())
+                        .unwrap_or_else(|| "scripted-standard".to_string())
+                });
                 recorder.record(RecordedAcpEvent {
                     pid,
                     event: "prompt-start".to_string(),
                     session_id: Some(session_id.clone()),
                     mode: Some(mode_name.to_string()),
                     marker: marker.clone(),
-                    outcome: None,
+                    outcome: active_model,
                     stop_reason: None,
                 });
 

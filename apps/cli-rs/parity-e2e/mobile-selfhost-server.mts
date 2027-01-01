@@ -979,6 +979,10 @@ export async function startMobileSelfhostServer(
       return { token, session, safeUser };
     };
     const organizations = new Map<string, StoredOrg>();
+    const billingOverrides = new Map<
+      string,
+      { planTier?: 'free' | 'plus' | 'enterprise'; checkoutPending?: boolean; valid?: boolean }
+    >();
     const cliTokens = new Map<string, { userId: string }>([[cliToken, { userId }]]);
     const cliApiKeysById = new Map<string, { apiKey: string; userId: string }>();
     const orgInvitations = new Map<string, StoredOrgInvitation>();
@@ -1585,7 +1589,13 @@ export async function startMobileSelfhostServer(
 
         if (path === 'deviceAuth:getWorkspaceBillingEntitlementForCliToken') {
           if (!cliTokens.has(String(input.token ?? ''))) return { valid: false };
-          return { valid: true, effectivePlanTier: 'plus', checkoutPending: false };
+          const ws = String(input.workspaceId ?? workspaceId);
+          const ov = billingOverrides.get(ws) ?? {};
+          return {
+            valid: ov.valid ?? true,
+            effectivePlanTier: ov.planTier ?? 'plus',
+            checkoutPending: ov.checkoutPending ?? false,
+          };
         }
 
         if (path === 'e2eeWorkspaces:describe') {
@@ -1784,13 +1794,15 @@ export async function startMobileSelfhostServer(
           const ws = String(input.workspaceId ?? '');
           const org = organizations.get(ws);
           if (!org?.members.some((m) => m.userId === caller.id)) return null;
+          const ov = billingOverrides.get(ws) ?? {};
+          const tier = ov.planTier ?? 'plus';
           return {
             workspaceId: ws,
-            planTier: 'plus',
-            effectivePlanTier: 'plus',
+            planTier: tier,
+            effectivePlanTier: tier,
             entitlementSource: 'stripe',
             promotionalEntitlementEndsAt: null,
-            checkoutPending: false,
+            checkoutPending: ov.checkoutPending ?? false,
           };
         }
 
@@ -5103,6 +5115,26 @@ export async function startMobileSelfhostServer(
       reset: resetServerState,
       getState: getDiagnosticState,
       uploadedFiles: () => [...files.values()],
+      setBillingEntitlement: (
+        wsId: string,
+        override: {
+          planTier?: 'free' | 'plus' | 'enterprise';
+          checkoutPending?: boolean;
+          valid?: boolean;
+        } | null
+      ) => {
+        if (!override) billingOverrides.delete(wsId);
+        else billingOverrides.set(wsId, override);
+      },
+      setMemberRole: (
+        wsId: string,
+        targetUserId: string,
+        role: 'owner' | 'admin' | 'member' | 'guest'
+      ) => {
+        const org = organizations.get(wsId);
+        const member = org?.members.find((m) => m.userId === targetUserId);
+        if (member) member.role = role;
+      },
       close,
     };
   } catch (err) {
