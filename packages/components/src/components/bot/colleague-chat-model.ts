@@ -1,8 +1,9 @@
-import { toRequesterVisibleCollabStatus, type BotCollabRequestDoc } from '@lody/shared';
+import { toRequesterView, type BotCollabRequestDoc } from '@lody/shared';
 
 type ColleagueTimelineEntry = {
   readonly key: string;
   readonly at: number;
+  /** Already reduced to what the sender may see when the reader sent it. */
   readonly request: BotCollabRequestDoc;
   /** Who the entry belongs to: the reader, or the colleague. */
   readonly own: boolean;
@@ -27,8 +28,9 @@ export function buildColleagueTimeline(
   currentUserId: string
 ): ColleagueTimelineEntry[] {
   const entries: ColleagueTimelineEntry[] = [];
-  for (const request of requests) {
-    const own = request.fromUserId === currentUserId;
+  for (const row of requests) {
+    const own = row.fromUserId === currentUserId;
+    const request = own ? toRequesterView(row) : row;
     entries.push({
       key: `${request.id}:message`,
       kind: 'message',
@@ -36,11 +38,14 @@ export function buildColleagueTimeline(
       request,
       own,
     });
-    const status = toRequesterVisibleCollabStatus(request.status);
-    if (status === 'running' && own) {
-      const at =
-        'decidedAt' in request ? (request.decidedAt ?? request.updatedAt) : request.updatedAt;
-      entries.push({ key: `${request.id}:working`, kind: 'working', at, request, own: false });
+    if (request.status === 'running' && own) {
+      entries.push({
+        key: `${request.id}:working`,
+        kind: 'working',
+        at: request.decidedAt,
+        request,
+        own: false,
+      });
     } else if (request.status === 'completed' && request.replyText) {
       entries.push({
         key: `${request.id}:reply`,
@@ -50,12 +55,11 @@ export function buildColleagueTimeline(
         own: !own,
         text: request.replyText,
       });
-    } else if (status === 'rejected' || status === 'failed') {
-      const at = 'completedAt' in request ? request.completedAt : undefined;
+    } else if (request.status === 'rejected' || request.status === 'failed') {
       entries.push({
         key: `${request.id}:outcome`,
         kind: 'outcome',
-        at: at ?? request.updatedAt,
+        at: request.completedAt ?? request.updatedAt,
         request,
         own: !own,
       });

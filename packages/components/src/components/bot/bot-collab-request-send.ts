@@ -132,19 +132,24 @@ export function resolveColleagueMentionTarget<
   return mentioned.length === 1 ? { kind: 'single', item: first } : { kind: 'multiple' };
 }
 
-export type BotCollabSendErrorCode =
-  | 'encrypted_attachments'
-  | 'encrypted_long_text'
-  | 'unshareable';
+type BotCollabSendErrorCode = 'encrypted_attachments' | 'encrypted_long_text' | 'unshareable';
 
-export class BotCollabSendError extends Error {
+class BotCollabSendError extends Error {
   constructor(readonly code: BotCollabSendErrorCode) {
     super(code);
     this.name = 'BotCollabSendError';
   }
 }
 
-export function formatBotCollabSendError(code: BotCollabSendErrorCode, t: TFunction): string {
+/** Why a message was not sent, from what a send threw. */
+export const formatBotCollabSendError = (error: unknown, t: TFunction): string =>
+  error instanceof BotCollabSendError
+    ? formatColleagueSendBlock(error.code, t)
+    : error instanceof Error
+      ? error.message
+      : String(error);
+
+export function formatColleagueSendBlock(code: BotCollabSendErrorCode, t: TFunction): string {
   switch (code) {
     case 'encrypted_attachments':
       return t(
@@ -167,8 +172,8 @@ export const isLongColleagueMessage = (text: string): boolean =>
   text.trim().length > BOT_COLLAB_REQUEST_PROMPT_MAX_CHARS;
 
 /**
- * Why this workspace cannot carry the message, or `null`. An encrypted file key may
- * only live in protected conversation content, never in a request row.
+ * Why this workspace cannot carry the message, or `null`. Encrypted attachments are not
+ * supported yet: a request row has no place for the key that opens the file.
  */
 export function resolveColleagueSendBlock(args: {
   encrypted: boolean;

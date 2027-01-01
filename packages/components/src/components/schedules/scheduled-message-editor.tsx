@@ -1,5 +1,4 @@
 import { runConfirmedAction } from '@/lib/run-confirmed-action';
-import { getDroppedFileLocalPath } from '@/lib/dropped-local-path';
 import { space, text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { useRef, useState } from 'react';
 import { useAtomValue } from 'jotai';
@@ -9,8 +8,6 @@ import { Textarea } from '@lody/ui/textarea';
 import { Button } from '@lody/ui/button';
 import { Clock } from 'lucide-react';
 import {
-  SESSION_FILE_MAX_COUNT,
-  SESSION_IMAGE_MAX_COUNT,
   getDeviceTimeZone,
   getServerNow,
   type ScheduleDocument,
@@ -30,10 +27,10 @@ import {
 } from '@/hooks/use-cloud-machine-schedule-alarms';
 import { ChatComposer } from '@/components/chat/chat-composer';
 import { formatFileSize } from '@/lib/session-file-presentation';
-import { splitImageAndFileAttachments } from '@/lib/file-drop';
-import { validateSessionFile } from '@/lib/session-file-upload';
-import { validateSessionImageFile } from '@/lib/session-image-upload';
-import type { SessionAttachmentDraft } from '@/lib/session-attachment-draft';
+import {
+  createAttachmentDrafts,
+  type SessionAttachmentDraft,
+} from '@/lib/session-attachment-draft';
 import { ScheduledMessageTimeFields } from './scheduled-message-time';
 import { prepareScheduledMessage, saveScheduledMessage } from './scheduled-message-write';
 
@@ -96,40 +93,15 @@ export function ScheduledMessageEditor({
   }));
   const disabled = !!disabledReason || sent || !document.definition.enabled;
   const add = (files: File[]) => {
-    const { images, attachments: filesOnly } = splitImageAndFileAttachments(files);
-    const next: SessionAttachmentDraft[] = [];
-    let imageCount =
-      blocks.filter((block) => block.type === 'image').length +
-      attachments.filter((item) => item.kind === 'image').length;
-    let fileCount =
-      blocks.filter((block) => block.type === 'file').length +
-      attachments.filter((item) => item.kind === 'file').length;
-    for (const file of [...images, ...filesOnly]) {
-      const kind = images.includes(file) ? 'image' : 'file';
-      if (kind === 'image' ? validateSessionImageFile(file) : validateSessionFile(file)) {
-        setError(t('scheduledMessage.invalidAttachment'));
-        continue;
-      }
-      if (
-        (kind === 'image' && imageCount >= SESSION_IMAGE_MAX_COUNT) ||
-        (kind === 'file' && fileCount >= SESSION_FILE_MAX_COUNT)
-      ) {
-        setError(t('scheduledMessage.attachmentLimit'));
-        continue;
-      }
-      if (kind === 'image') imageCount++;
-      else fileCount++;
-      next.push({
-        id: crypto.randomUUID(),
-        kind,
-        source: file,
-        localSourcePath: getDroppedFileLocalPath(file) ?? undefined,
-        name: file.name,
-        mimeType: file.type,
-        lastModified: file.lastModified,
-      });
-    }
-    setAttachments((old) => [...old, ...next]);
+    const { drafts, invalid, overLimit } = createAttachmentDrafts(files, [
+      ...blocks.flatMap((block) =>
+        block.type === 'image' || block.type === 'file' ? [{ kind: block.type }] : []
+      ),
+      ...attachments,
+    ]);
+    if (overLimit) setError(t('scheduledMessage.attachmentLimit'));
+    else if (invalid.length > 0) setError(t('scheduledMessage.invalidAttachment'));
+    setAttachments((old) => [...old, ...drafts]);
   };
   const save = () => {
     const target = document.definition.destination;

@@ -10055,7 +10055,6 @@
   "bot.collab.chat.resend": "다시 보내기",
   "bot.collab.chat.showEarlier": "이전 메시지 보기",
   "bot.collab.chat.sending": "보내는 중…",
-  "bot.collab.chat.notSent": "보내지 못함",
   "bot.collab.chat.notSentReason": "보내지 못함: {{reason}}",
   "bot.collab.chat.editAgain": "수정",
   "bot.collab.personalReplyAction": "직접 답장",

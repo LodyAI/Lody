@@ -6,7 +6,7 @@ import { useState } from 'react';
 import {
   BotCollabMultipleTargetsHint,
   BotCollabSendModeBanner,
-} from '@/components/bot/bot-collab-shared';
+} from '@/components/bot/bot-collab-send-bar';
 import type { ColleagueSendMode } from '@/components/bot/bot-collab-request-send';
 import { BotCollabIncomingRequestCard } from '@/components/bot/bot-collab-approval-banner';
 import { ColleagueConversationView } from '@/components/bot/colleague-bot-chat';
@@ -90,7 +90,7 @@ const meta = {
       />
     ),
     actions: {
-      cancellingId: null,
+      isCancelling: () => false,
       onCancel: fn(),
       onResend: fn(),
       onRetryOutbox: fn(),

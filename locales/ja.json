@@ -10055,7 +10055,6 @@
   "bot.collab.chat.resend": "再送信",
   "bot.collab.chat.showEarlier": "以前のメッセージを表示",
   "bot.collab.chat.sending": "送信中…",
-  "bot.collab.chat.notSent": "未送信",
   "bot.collab.chat.notSentReason": "未送信: {{reason}}",
   "bot.collab.chat.editAgain": "編集",
   "bot.collab.personalReplyAction": "自分で返信",

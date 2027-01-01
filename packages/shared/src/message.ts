@@ -1071,16 +1071,7 @@ export type LocalSessionControlRequest =
   | SessionPreviewRevokeRequest
   | SessionPreviewStatusRequest
   | SessionBotDiagnosticsRequest
-  | SessionBotTriggersRequest
-  | SessionBotRequestsRequest;
-
-type SessionBotRequestsRequest = {
-  type: 'session/bot-requests';
-  machineId: MachineId;
-  workspaceId: WorkspaceId;
-  sessionId: SessionId;
-  action: import('./bot-requests').BotCollabRequestAction;
-};
+  | SessionBotTriggersRequest;
 
 export type SessionBotRequestsResponse = {
   type: 'session/bot-requests_response';
@@ -1229,8 +1220,7 @@ export type LocalSessionControlResponse =
   | SessionPreviewRevokeResponse
   | SessionPreviewStatusResponse
   | SessionBotDiagnosticsResponse
-  | SessionBotTriggersResponse
-  | SessionBotRequestsResponse;
+  | SessionBotTriggersResponse;
 
 export type LocalProjectFileListResult = {
   paths: string[];

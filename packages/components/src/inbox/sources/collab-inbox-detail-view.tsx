@@ -13,7 +13,10 @@ import { useTranslation } from 'react-i18next';
 import { MarkdownRenderer } from '@/components/ai-gui/markdown-renderer';
 import { BotCollabIncomingRequestCard } from '@/components/bot/bot-collab-approval-banner';
 import { BotCollabAttachments } from '@/components/bot/bot-collab-attachments';
-import { BotCollabStatusBadge, formatCollabOutcomeCopy } from '@/components/bot/bot-collab-shared';
+import {
+  BotCollabStatusBadge,
+  formatCollabOutcomeCopy,
+} from '@/components/bot/bot-collab-presentation';
 
 const NARROW = '@media (max-width: 599px), (max-height: 479px)';
 
@@ -94,15 +97,9 @@ export function CollabOutcomeDetailView({
   const requestKind = resolveBotCollabRequestKind(request);
   const visibleStatus = toRequesterVisibleCollabStatus(request.status);
   const replyText = request.status === 'completed' ? request.replyText : undefined;
-  const outcomeCopy = formatCollabOutcomeCopy({
-    status: visibleStatus,
-    kind: requestKind,
+  const outcomeCopy = formatCollabOutcomeCopy(request, {
     isIncoming: false,
     targetName: targetOwnerName,
-    replyText,
-    rejectionReason: request.status === 'rejected' ? request.rejectionReason : undefined,
-    errorText: request.status === 'failed' ? request.error : undefined,
-    errorCode: request.status === 'failed' ? request.errorCode : undefined,
     t,
   });
 

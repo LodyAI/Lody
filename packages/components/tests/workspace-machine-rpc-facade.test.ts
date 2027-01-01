@@ -1913,7 +1913,7 @@ describe('Bot request decisions sent to the host machine', () => {
       protectedContent: args.protectedContent ?? false,
       targetRouter: cloudTargetRouter,
       getMachineProtocolCapabilities: async () => args.capabilities,
-      signBotTriggersOwnerProof: (async () =>
+      signBotOwnerProof: (async () =>
         args.owner === false ? null : { signature: 'proof' }) as never,
       getMachineRpcClient: async () =>
         ({

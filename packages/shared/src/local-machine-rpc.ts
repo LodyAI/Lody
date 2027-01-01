@@ -858,7 +858,7 @@ export type MachineBotTriggersOperation = z.infer<typeof MachineBotTriggersOpera
  * and `machine/bot-requests`; each method signs under its own domain.
  * Travels exclusively inside the X-Wing `rpc-secret` v2 operation envelope.
  */
-export const BotTriggersOwnerProofSchema = z
+export const BotOwnerProofSchema = z
   .object({
     callerDeviceId: z.string().trim().min(1).max(128),
     authGeneration: z.string().uuid(),
@@ -870,10 +870,10 @@ export const BotTriggersOwnerProofSchema = z
       .regex(/^[A-Za-z0-9_-]+$/u),
   })
   .strict();
-export type BotTriggersOwnerProof = z.infer<typeof BotTriggersOwnerProofSchema>;
+export type BotOwnerProof = z.infer<typeof BotOwnerProofSchema>;
 
 export const MachineBotTriggersSealedOperationSchema = MachineBotTriggersOperationSchema.extend({
-  ownerProof: BotTriggersOwnerProofSchema,
+  ownerProof: BotOwnerProofSchema,
 }).strict();
 export type MachineBotTriggersSealedOperation = z.infer<
   typeof MachineBotTriggersSealedOperationSchema
@@ -897,7 +897,7 @@ export const MachineBotRequestsOperationSchema = z
 export type MachineBotRequestsOperation = z.infer<typeof MachineBotRequestsOperationSchema>;
 
 export const MachineBotRequestsSealedOperationSchema = MachineBotRequestsOperationSchema.extend({
-  ownerProof: BotTriggersOwnerProofSchema,
+  ownerProof: BotOwnerProofSchema,
 }).strict();
 export type MachineBotRequestsSealedOperation = z.infer<
   typeof MachineBotRequestsSealedOperationSchema

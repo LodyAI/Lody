@@ -1,6 +1,7 @@
 import * as stylex from '@stylexjs/stylex';
 import {
   BOT_COLLAB_REQUEST_SETTLED_TTL_MS,
+  buildBotCollabNoticeMeta,
   findPrimaryWorkspaceBot,
   resolveBotCollabRequestKind,
   toRequesterVisibleCollabStatus,
@@ -21,13 +22,14 @@ import {
 } from '@/hooks/use-workspace-bots-catalog';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
-import { resolveWorkspaceMemberDisplayName } from './bot-collab-request-send';
+import { useCancelBotCollabRequest, useSubmittingBotCollabRequests } from './bot-collab-actions';
 import { BotCollabAttachments } from './bot-collab-attachments';
 import {
   BotCollabStatusBadge,
+  collabRecipientName,
+  collabSenderName,
   formatCollabOutcomeCopy,
-  useCancelBotCollabRequest,
-} from './bot-collab-shared';
+} from './bot-collab-presentation';
 
 const styles = stylex.create({
   card: {
@@ -140,7 +142,8 @@ export function BotCollabRequestCard({ meta }: BotCollabRequestCardProps) {
   const { allBots, avatarsByBotId } = useWorkspaceBotsCatalog();
   const liveRequest = useWorkspaceBotCollabRequest(meta.toBotId, meta.requestId);
   const targetBot = useWorkspaceBotById(meta.toBotId);
-  const { cancelRequest, cancellingId, canCancel: runtimeCanCancel } = useCancelBotCollabRequest();
+  const { cancelRequest, canCancel: runtimeCanCancel } = useCancelBotCollabRequest();
+  const submitting = useSubmittingBotCollabRequests();
 
   const isIncoming =
     meta.direction === 'incoming' ||
@@ -151,24 +154,21 @@ export function BotCollabRequestCard({ meta }: BotCollabRequestCardProps) {
         (liveRequest?.fromUserId ?? meta.fromUserId) !== currentUserId
       ));
 
-  const targetName =
-    resolveWorkspaceMemberDisplayName(members, meta.toOwnerUserId) ||
-    meta.toOwnerName?.trim() ||
-    meta.toBotName;
-
-  const senderUserId = liveRequest?.fromUserId ?? meta.fromUserId;
-  const senderName =
-    (senderUserId ? resolveWorkspaceMemberDisplayName(members, senderUserId) : undefined) ||
-    liveRequest?.fromUserName?.trim() ||
-    meta.fromUserName?.trim() ||
-    senderUserId ||
-    targetName;
+  // The live row speaks for the request; the card's own copy takes over once it is gone.
+  const shown = liveRequest
+    ? buildBotCollabNoticeMeta(liveRequest, isIncoming ? 'incoming' : 'outgoing')
+    : meta;
+  const targetName = collabRecipientName(members, meta);
+  const senderUserId = shown.fromUserId;
+  const senderName = senderUserId
+    ? collabSenderName(members, { fromUserId: senderUserId, fromUserName: shown.fromUserName })
+    : targetName;
 
   const requesterBot =
     isIncoming && senderUserId ? findPrimaryWorkspaceBot(allBots, senderUserId) : null;
   const avatarUrl = resolveBotAvatarUrl(isIncoming ? requesterBot : targetBot, avatarsByBotId);
 
-  const requestKind = resolveBotCollabRequestKind(liveRequest ?? meta);
+  const requestKind = resolveBotCollabRequestKind(shown);
   const isNotify = requestKind === 'notify';
   const requests = useWorkspaceBotCollabRequests(meta.toBotId);
   // Another request to the same Bot proves the table is loaded, so a missing row expired.
@@ -180,30 +180,10 @@ export function BotCollabRequestCard({ meta }: BotCollabRequestCardProps) {
   const visibleStatus = toRequesterVisibleCollabStatus(
     liveRequest?.status ?? meta.status ?? 'pending'
   );
-  const replyText =
-    (liveRequest?.status === 'completed' ? liveRequest.replyText : undefined) ?? meta.replyText;
-  const rejectionReason =
-    (liveRequest?.status === 'rejected' || liveRequest?.status === 'cancelled'
-      ? liveRequest.rejectionReason
-      : undefined) ?? meta.rejectionReason;
-  const errorText =
-    (liveRequest?.status === 'failed' ? liveRequest.error : undefined) ?? meta.error;
-  const replyFile =
-    (liveRequest?.status === 'completed' ? liveRequest.replyFile : undefined) ?? meta.replyFile;
-  const errorCode =
-    (liveRequest?.status === 'failed' ? liveRequest.errorCode : undefined) ?? meta.errorCode;
+  const { replyText, replyFile } = shown;
   const outcomeCopy =
     visibleStatus === 'rejected' || visibleStatus === 'failed' || visibleStatus === 'cancelled'
-      ? formatCollabOutcomeCopy({
-          status: visibleStatus,
-          kind: requestKind,
-          isIncoming,
-          targetName,
-          rejectionReason,
-          errorText,
-          errorCode,
-          t,
-        })
+      ? formatCollabOutcomeCopy(shown, { isIncoming, targetName, t })
       : null;
 
   const canCancel =
@@ -212,7 +192,6 @@ export function BotCollabRequestCard({ meta }: BotCollabRequestCardProps) {
     Boolean(
       liveRequest && runtimeCanCancel && currentUserId && liveRequest.fromUserId === currentUserId
     );
-  const cancelling = cancellingId === liveRequest?.id;
 
   return (
     <div
@@ -262,8 +241,8 @@ export function BotCollabRequestCard({ meta }: BotCollabRequestCardProps) {
       ) : null}
       <BotCollabAttachments
         requestId={meta.requestId}
-        attachments={liveRequest?.attachments ?? meta.attachments}
-        fullTextFileId={liveRequest?.promptFileId ?? meta.promptFileId}
+        attachments={shown.attachments}
+        fullTextFileId={shown.promptFileId}
       />
 
       {expired ? (
@@ -293,31 +272,29 @@ export function BotCollabRequestCard({ meta }: BotCollabRequestCardProps) {
       ) : outcomeCopy !== null ? (
         <div {...stylex.props(styles.statusNote)}>{outcomeCopy}</div>
       ) : !isIncoming ? (
-        <>
-          <div {...stylex.props(styles.footerRow)}>
-            <span {...stylex.props(styles.statusNote)}>
-              {visibleStatus === 'pending'
-                ? isNotify
-                  ? t('bot.collab.notifyPendingHint', 'Sent to {{name}}', { name: targetName })
-                  : t('bot.collab.pendingHint', 'Waiting for {{name}} to respond', {
-                      name: targetName,
-                    })
-                : t('bot.collab.runningHint', '{{name}} allowed this. Working on a reply…', {
+        <div {...stylex.props(styles.footerRow)}>
+          <span {...stylex.props(styles.statusNote)}>
+            {visibleStatus === 'pending'
+              ? isNotify
+                ? t('bot.collab.notifyPendingHint', 'Sent to {{name}}', { name: targetName })
+                : t('bot.collab.pendingHint', 'Waiting for {{name}} to respond', {
                     name: targetName,
-                  })}
-            </span>
-            {canCancel && liveRequest ? (
-              <Button
-                size="small"
-                variant="ghost"
-                disabled={cancelling}
-                onClick={() => void cancelRequest(liveRequest)}
-              >
-                {t('bot.collab.cancelAction', 'Cancel')}
-              </Button>
-            ) : null}
-          </div>
-        </>
+                  })
+              : t('bot.collab.runningHint', '{{name}} allowed this. Working on a reply…', {
+                  name: targetName,
+                })}
+          </span>
+          {canCancel && liveRequest ? (
+            <Button
+              size="small"
+              variant="ghost"
+              disabled={submitting.has(liveRequest.id)}
+              onClick={() => void cancelRequest(liveRequest)}
+            >
+              {t('bot.collab.cancelAction', 'Cancel')}
+            </Button>
+          ) : null}
+        </div>
       ) : null}
     </div>
   );

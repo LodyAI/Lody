@@ -14,14 +14,14 @@ import {
   resendColleagueRequest,
   sendColleagueRequest,
 } from '@/components/bot/bot-collab-request-send';
-import { waitForBotCollabRequestChange } from '@/components/bot/bot-collab-shared';
+import { waitForBotCollabRequestChange } from '@/components/bot/bot-collab-actions';
 import type { SessionAttachmentDraft } from '@/lib/session-attachment-draft';
 
-const upload = vi.hoisted(() => ({ texts: [] as string[], fail: false }));
+const upload = vi.hoisted(() => ({ texts: [] as string[], fail: false, failName: '' }));
 vi.mock('../src/lib/session-file-upload', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/lib/session-file-upload')>()),
   uploadSessionFile: async ({ file }: { file: File }) => {
-    if (upload.fail) throw new Error('upload stopped');
+    if (upload.fail || file.name === upload.failName) throw new Error('upload stopped');
     upload.texts.push(await file.text());
     return {
       type: 'file',
@@ -67,13 +67,18 @@ function fixture(contentMode: 'plaintext' | 'e2ee' = 'plaintext') {
     },
   } as unknown as WorkspaceRuntime;
   const rows = () => flock.scan().map((row) => row.value as BotCollabRequestDoc);
-  const send = (text: string, attachments: SessionAttachmentDraft[] = []) =>
+  const send = (
+    text: string,
+    attachments: SessionAttachmentDraft[] = [],
+    onAttachments?: (next: SessionAttachmentDraft[]) => void
+  ) =>
     sendColleagueRequest({
       runtime,
       targetBot,
       kind: 'request',
       text,
       attachments,
+      onAttachments,
       token: 'token',
       fromUserId: 'me',
       fromSessionId: 'mine' as SessionId,
@@ -90,7 +95,7 @@ const file = (): SessionAttachmentDraft => ({
   lastModified: 1,
 });
 
-beforeEach(() => Object.assign(upload, { texts: [], fail: false }));
+beforeEach(() => Object.assign(upload, { texts: [], fail: false, failName: '' }));
 afterEach(() => vi.useRealTimers());
 
 describe('sending to a colleague', () => {
@@ -119,6 +124,19 @@ describe('sending to a colleague', () => {
     upload.fail = true;
     await expect(send('see file', [file()])).rejects.toThrow();
     expect(rows()).toEqual([]);
+  });
+
+  it('continues from finished uploads when the sender tries again', async () => {
+    const { rows, send } = fixture();
+    let kept = [file(), { ...file(), id: 'second', name: 'second.txt' }];
+    upload.failName = 'second.txt';
+    await expect(send('two files', kept, (next) => (kept = next))).rejects.toThrow();
+    upload.failName = '';
+    await send('two files', kept);
+    expect(upload.texts).toHaveLength(2);
+    expect(rows()).toMatchObject([
+      { attachments: [{ fileName: 'trace.txt' }, { fileName: 'second.txt' }] },
+    ]);
   });
 
   it('sends short text in an encrypted workspace and refuses what it cannot protect', async () => {

@@ -44,7 +44,6 @@ import {
   BOT_COLLAB_FAILURE_CODES,
   BOT_COLLAB_REQUEST_STATUSES,
   BotCollabAttachmentSchema,
-  BotCollabRequestActionSchema,
 } from './bot-requests';
 import { BotExternalRefSchema } from './bot-work-items';
 import { AgentRoleSnapshotSchema } from './message-author';
@@ -2742,15 +2741,6 @@ export const LocalSessionControlRequestSchema = z.discriminatedUnion('type', [
       action: BotTriggerActionSchema,
     })
     .strict(),
-  z
-    .object({
-      type: z.literal('session/bot-requests'),
-      machineId: MachineIdSchema,
-      workspaceId: WorkspaceIdSchema,
-      sessionId: SessionIdSchema,
-      action: BotCollabRequestActionSchema,
-    })
-    .strict(),
 ]);
 
 export const SessionBotRequestsResponseSchema = z
@@ -2900,7 +2890,6 @@ export const LocalSessionControlResponseSchema = z.discriminatedUnion('type', [
     })
     .strict(),
   SessionBotTriggersResponseSchema,
-  SessionBotRequestsResponseSchema,
 ]);
 
 const LocalProjectNameSchema = z

@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
   BOT_COLLAB_REQUEST_DRAFT_MAX_CHARS,
-  BOT_COLLAB_REQUEST_REASON_MAX_CHARS,
   BOT_COLLAB_REQUEST_REPLY_MAX_CHARS,
   BOT_COLLAB_REQUEST_RETENTION_LIMIT,
   SessionStatusFactory,
@@ -27,6 +26,8 @@ import {
   verifyWorkspaceBot,
   type BotCollabActionErrorCode,
   type BotCollabContextMessage,
+  type BotCollabFailureCode,
+  type BotCollabFileAttachment,
   type BotCollabRequestAction,
   type BotCollabRequestDoc,
   type BotCollabResultWakeStatus,
@@ -37,7 +38,6 @@ import {
   type SessionId,
   type SessionMeta,
   type VerifiedWorkspaceBot,
-  type WorkspaceBot,
   type WorkspaceId,
 } from '@lody/shared';
 import type { BotTriggerTurnOutcomeInput } from '@/automations/connectors/service';
@@ -75,12 +75,34 @@ const COLLAB_RESULT_WAKE_MAX_AGE_MS = 24 * 60 * 60_000;
 const MAX_REMEMBERED_WAKE_IDS = 1_000;
 const MAX_PRIVATE_DRAFTS = 200;
 const MAX_WORK_ITEMS_CONTEXT = 24;
-const APPROVE_SYNC_TIMEOUT_MS = 3_000;
+/** Offline, a decision waits this long for a withdrawal before the local state decides. */
+const DECISION_SYNC_TIMEOUT_MS = 3_000;
 const START_RETRY_MAX_ATTEMPTS = 5;
 const START_RETRY_BASE_DELAY_MS = 1_000;
 const START_RETRY_MAX_DELAY_MS = 30_000;
 
 type SettledWakeCollabRequest = Extract<BotCollabRequestDoc, { status: BotCollabResultWakeStatus }>;
+
+type PendingRequest = Extract<BotCollabRequestDoc, { status: 'pending' }>;
+type RunningRequest = Extract<BotCollabRequestDoc, { status: 'running' }>;
+type DraftRequest = Extract<BotCollabRequestDoc, { status: 'draft_ready' }>;
+
+/** How a request ends on the owner's side; everything else about a settled row follows from it. */
+type RequestOutcome =
+  | {
+      readonly status: 'completed';
+      readonly replyText?: string;
+      readonly replyFile?: BotCollabFileAttachment;
+      readonly repliedByOwner?: true;
+    }
+  | { readonly status: 'rejected'; readonly rejectionReason?: string }
+  | {
+      readonly status: 'failed';
+      readonly error: string;
+      readonly errorCode: BotCollabFailureCode;
+    };
+
+type ActionResult = Omit<SessionBotRequestsResponse, 'type' | 'sessionId'>;
 
 const isSettledWakeRequest = (req: BotCollabRequestDoc): req is SettledWakeCollabRequest =>
   req.status === 'completed' || req.status === 'rejected' || req.status === 'failed';
@@ -94,7 +116,7 @@ interface BotCollabRequestServiceDeps {
   readonly now?: () => number;
   readonly enqueueSessionCheck?: (sessionId: SessionId) => void;
   readonly resolveUserDisplayName?: (userId: string) => Promise<string | undefined>;
-  /** Absent in encrypted workspaces, which exchange plain text only. */
+  /** Absent in encrypted workspaces, where a request cannot carry a file key yet. */
   readonly attachments?: BotCollabAttachmentPort;
 }
 
@@ -103,9 +125,9 @@ const COLLAB_PROMPT_TAG_RE =
 /** An earlier message is context, so a long one is handed over as its marked opening. */
 const CONTEXT_MESSAGE_MAX_CHARS = 2_000;
 
-const boundText = (raw: string, maxChars: number): string => {
-  const trimmed = raw.trim();
-  return trimmed.length > maxChars ? trimmed.slice(0, maxChars).trimEnd() : trimmed;
+const rejected = (reason: string | undefined): RequestOutcome => {
+  const rejectionReason = reason?.trim();
+  return { status: 'rejected', ...(rejectionReason ? { rejectionReason } : {}) };
 };
 
 const formatCollabRequestPrompt = (args: {
@@ -181,6 +203,10 @@ const formatCollabRequestPrompt = (args: {
  *   servers, and restricts Lody MCP to read-only lookups.
  * - When `reviewBeforeSend` is enabled, the generated draft text stays private to the
  *   owner's daemon & isolated execution session until `send_draft` explicitly publishes it.
+ * - `runAction` alone admits a decision: it matches the action to the request's kind and
+ *   status, so each handler receives a request already narrowed to the state it needs.
+ * - `settle` alone ends a request. It writes the shared row, drops the private draft,
+ *   keeps both the receipt and the saved copy, and archives the isolated run.
  */
 export class BotCollabRequestService {
   private readonly deps: BotCollabRequestServiceDeps;
@@ -208,38 +234,44 @@ export class BotCollabRequestService {
     this.now = deps.now ?? getServerNow;
   }
 
-  private reply(
-    sessionId: SessionId,
-    payload: Omit<SessionBotRequestsResponse, 'type' | 'sessionId'>
-  ): SessionBotRequestsResponse {
-    return { type: 'session/bot-requests_response', sessionId, ...payload };
-  }
-
   private refuse(
-    sessionId: SessionId,
     request: BotCollabRequestDoc,
     error: string,
     code?: BotCollabActionErrorCode
-  ): SessionBotRequestsResponse {
-    return this.reply(sessionId, {
+  ): ActionResult {
+    return {
       ok: false,
       requestId: request.id,
       status: request.status,
       ...(code ? { code } : {}),
       error,
-    });
+    };
   }
 
   /** A decision someone already made on another device, or a message the sender took back. */
-  private refuseSettled(
-    sessionId: SessionId,
-    request: BotCollabRequestDoc
-  ): SessionBotRequestsResponse {
+  private refuseSettled(request: BotCollabRequestDoc): ActionResult {
     return this.refuse(
-      sessionId,
       request,
       `Request is already ${request.status}`,
       request.status === 'cancelled' ? 'withdrawn' : 'already_handled'
+    );
+  }
+
+  private readRequest(toBotId: BotId, requestId: string): Promise<BotCollabRequestDoc | null> {
+    return readBotCollabRequestByIdFromRepo(
+      this.deps.manager.repo,
+      this.deps.workspaceId,
+      toBotId,
+      requestId
+    );
+  }
+
+  private async writeRequest(request: BotCollabRequestDoc): Promise<void> {
+    await writeBotCollabRequestInRepo(
+      this.deps.manager.repo,
+      this.deps.workspaceId,
+      request.toBotId,
+      request
     );
   }
 
@@ -250,11 +282,10 @@ export class BotCollabRequestService {
   private async prepareReply(
     text: string,
     storageSessionId: SessionId
-  ): Promise<Pick<
-    Extract<BotCollabRequestDoc, { status: 'completed' }>,
-    'replyText' | 'replyFile'
-  > | null> {
-    if (text.length <= BOT_COLLAB_REQUEST_REPLY_MAX_CHARS) return { replyText: text };
+  ): Promise<Extract<RequestOutcome, { status: 'completed' }> | null> {
+    if (text.length <= BOT_COLLAB_REQUEST_REPLY_MAX_CHARS) {
+      return { status: 'completed', replyText: text };
+    }
     if (!this.deps.attachments) return null;
     try {
       const replyFile = await this.deps.attachments.uploadText({
@@ -262,7 +293,7 @@ export class BotCollabRequestService {
         fileName: 'reply.md',
         text,
       });
-      return { replyText: excerptBotCollabText(text), replyFile };
+      return { status: 'completed', replyText: excerptBotCollabText(text), replyFile };
     } catch (error) {
       this.deps.logger.debug(
         `[bot-collab-request] Failed uploading a long reply: ${formatErrorMessage(error)}`
@@ -322,34 +353,26 @@ export class BotCollabRequestService {
     return resolved?.trim() || undefined;
   }
 
-  private async settleRequest(
-    targetBot: WorkspaceBot | null,
-    settled: SettledWakeCollabRequest,
-    options?: { archiveSessionId?: SessionId; deleteDraft?: boolean }
-  ): Promise<void> {
-    await writeBotCollabRequestInRepo(
-      this.deps.manager.repo,
-      this.deps.workspaceId,
-      settled.toBotId,
-      settled
-    );
-    if (options?.deleteDraft) {
-      this.privateDrafts.delete(settled.id);
-    }
-    const auditBot =
-      targetBot ??
-      (await readWorkspaceBotByIdFromRepo(
-        this.deps.manager.repo,
-        this.deps.workspaceId,
-        settled.toBotId
-      ));
-    if (auditBot) {
-      await this.appendOwnerAuditReceipt(auditBot, settled);
-    }
+  private async settle(
+    request: PendingRequest | RunningRequest | DraftRequest,
+    outcome: RequestOutcome
+  ): Promise<ActionResult> {
+    const now = this.now();
+    const executionSessionId =
+      request.status === 'pending' ? undefined : request.executionSessionId;
+    const settled: SettledWakeCollabRequest = {
+      ...pickBotCollabRequestBase(request),
+      ...outcome,
+      ...(executionSessionId ? { executionSessionId } : {}),
+      decidedAt: request.status === 'pending' ? now : request.decidedAt,
+      completedAt: now,
+      updatedAt: now,
+    };
+    await this.writeRequest(settled);
+    this.privateDrafts.delete(settled.id);
+    await this.appendOwnerAuditReceipt(settled);
     await this.saveHistory([settled]);
-    if (options?.archiveSessionId) {
-      await this.archiveExecutionSession(options.archiveSessionId);
-    }
+    if (executionSessionId) await this.archiveExecutionSession(executionSessionId);
     await pruneSettledCollabRequestsInRepo(
       this.deps.manager.repo,
       this.deps.workspaceId,
@@ -357,6 +380,7 @@ export class BotCollabRequestService {
       BOT_COLLAB_REQUEST_RETENTION_LIMIT,
       this.now()
     );
+    return { ok: true, requestId: settled.id, status: settled.status };
   }
 
   private trackInFlight<T>(promise: Promise<T>): Promise<T> {
@@ -493,295 +517,156 @@ export class BotCollabRequestService {
     sessionId: SessionId,
     action: BotCollabRequestAction
   ): Promise<SessionBotRequestsResponse> {
-    if (this.disposed) {
-      return this.reply(sessionId, {
-        ok: false,
-        error: 'Bot collaboration request service is stopped',
-      });
-    }
-
     // The owner can decide from several devices at once; each request takes one decision at a time.
     const previous = this.actionTails.get(action.requestId) ?? Promise.resolve();
-    const run = previous.then(() => this.runAction(sessionId, action));
+    const run = this.trackInFlight(
+      previous
+        .then(() => this.runAction(action))
+        // A failure becomes a refusal, so the next decision in line still runs.
+        .catch((error: unknown): ActionResult => {
+          reportIfWasmFault(error);
+          return { ok: false, requestId: action.requestId, error: formatErrorMessage(error) };
+        })
+    );
     this.actionTails.set(action.requestId, run);
-    try {
-      return await run;
-    } finally {
-      if (this.actionTails.get(action.requestId) === run) {
-        this.actionTails.delete(action.requestId);
-      }
+    const result = await run;
+    if (this.actionTails.get(action.requestId) === run) {
+      this.actionTails.delete(action.requestId);
     }
+    return { type: 'session/bot-requests_response', sessionId, ...result };
   }
 
-  /** Never rejects: a failure becomes a refusal, so the next decision in line still runs. */
-  private async runAction(
-    sessionId: SessionId,
-    action: BotCollabRequestAction
-  ): Promise<SessionBotRequestsResponse> {
-    const toBotId = action.toBotId;
-    const requestId = action.requestId;
+  private async runAction(action: BotCollabRequestAction): Promise<ActionResult> {
+    if (this.disposed) {
+      return { ok: false, error: 'Bot collaboration request service is stopped' };
+    }
+    const { toBotId, requestId } = action;
+    const rawTargetBot = await readWorkspaceBotByIdFromRepo(
+      this.deps.manager.repo,
+      this.deps.workspaceId,
+      toBotId
+    );
+    if (!rawTargetBot || rawTargetBot.isArchived) {
+      return {
+        ok: false,
+        requestId,
+        code: 'not_found',
+        error: 'Target Bot not found or archived',
+      };
+    }
+    const targetBot = verifyWorkspaceBot(rawTargetBot, this.deps.workspaceId);
+    if (!targetBot) {
+      return { ok: false, requestId, error: 'Target Bot ownership verification failed' };
+    }
+    if (targetBot.ownerUserId !== this.deps.userId) {
+      return {
+        ok: false,
+        requestId,
+        code: 'not_owner',
+        error: 'Only the Bot owner can act on incoming collaboration requests',
+      };
+    }
 
-    try {
-      const rawTargetBot = await readWorkspaceBotByIdFromRepo(
-        this.deps.manager.repo,
-        this.deps.workspaceId,
-        toBotId
-      );
-      if (!rawTargetBot || rawTargetBot.isArchived) {
-        return this.reply(sessionId, {
-          ok: false,
-          requestId,
-          code: 'not_found',
-          error: 'Target Bot not found or archived',
-        });
-      }
-      const targetBot = verifyWorkspaceBot(rawTargetBot, this.deps.workspaceId);
-      if (!targetBot) {
-        return this.reply(sessionId, {
-          ok: false,
-          requestId,
-          error: 'Target Bot ownership verification failed',
-        });
-      }
-      if (targetBot.ownerUserId !== this.deps.userId) {
-        return this.reply(sessionId, {
-          ok: false,
-          requestId,
-          code: 'not_owner',
-          error: 'Only the Bot owner can act on incoming collaboration requests',
-        });
-      }
+    if (this.started && !this.requestsWatcher) void this.reconcileRequestsWatcher();
 
-      if (this.started && !this.requestsWatcher && !this.disposed) {
-        void this.reconcileRequestsWatcher();
-      }
-
-      let existing = await readBotCollabRequestByIdFromRepo(
-        this.deps.manager.repo,
-        this.deps.workspaceId,
-        toBotId,
-        requestId
-      );
-      if (!existing) {
-        try {
-          await syncBotRequestsFlock(
-            this.deps.manager,
-            this.deps.workspaceId,
-            'bot-collab-request-action'
-          );
-        } catch (syncError) {
-          reportIfWasmFault(syncError);
-          this.deps.logger.debug(
-            `[bot-collab-request] On-demand sync of {workspaceId}:br failed for ${requestId}: ${formatErrorMessage(syncError)}`
-          );
-          return this.reply(sessionId, {
-            ok: false,
-            requestId,
-            code: 'sync_failed',
-            error: 'Unable to sync collaboration request right now. Please try again.',
-          });
-        }
-        existing = await readBotCollabRequestByIdFromRepo(
-          this.deps.manager.repo,
-          this.deps.workspaceId,
-          toBotId,
-          requestId
-        );
-      } else if (
-        (action.kind === 'approve' || action.kind === 'reply') &&
-        existing.status === 'pending'
-      ) {
-        // Pick up a withdrawal this machine has not received yet. Offline, the local state decides.
+    let request = await this.readRequest(toBotId, requestId);
+    const answersPending =
+      request?.status === 'pending' && (action.kind === 'approve' || action.kind === 'reply');
+    if (!request || answersPending) {
+      // Fetch a request this machine has not seen, or a withdrawal of one it has.
+      try {
         await syncBotRequestsFlock(
           this.deps.manager,
           this.deps.workspaceId,
           `bot-collab-request-${action.kind}`,
-          APPROVE_SYNC_TIMEOUT_MS
-        ).catch((error: unknown) => reportIfWasmFault(error));
-        existing =
-          (await readBotCollabRequestByIdFromRepo(
-            this.deps.manager.repo,
-            this.deps.workspaceId,
-            toBotId,
-            requestId
-          )) ?? existing;
+          request ? DECISION_SYNC_TIMEOUT_MS : undefined
+        );
+      } catch (error) {
+        reportIfWasmFault(error);
+        if (!request) {
+          this.deps.logger.debug(
+            `[bot-collab-request] On-demand sync of {workspaceId}:br failed for ${requestId}: ${formatErrorMessage(error)}`
+          );
+          return {
+            ok: false,
+            requestId,
+            code: 'sync_failed',
+            error: 'Unable to sync collaboration request right now. Please try again.',
+          };
+        }
       }
-      if (!existing || existing.toOwnerUserId !== this.deps.userId) {
-        return this.reply(sessionId, {
-          ok: false,
-          requestId,
-          code: 'not_found',
-          error: 'Collaboration request not found',
+      request = (await this.readRequest(toBotId, requestId)) ?? request;
+    }
+    if (!request || request.toOwnerUserId !== this.deps.userId) {
+      return {
+        ok: false,
+        requestId,
+        code: 'not_found',
+        error: 'Collaboration request not found',
+      };
+    }
+
+    if (
+      action.kind === 'read_draft' ||
+      action.kind === 'send_draft' ||
+      action.kind === 'cancel_draft'
+    ) {
+      if (request.status !== 'draft_ready') return this.refuseSettled(request);
+      switch (action.kind) {
+        case 'read_draft':
+          return await this.readDraft(request);
+        case 'send_draft':
+          return await this.sendDraft(request, action.replyText);
+        case 'cancel_draft':
+          return await this.settle(request, rejected(action.reason));
+      }
+    }
+
+    const isNotify = resolveBotCollabRequestKind(request) === 'notify';
+    if (isNotify !== (action.kind === 'acknowledge')) {
+      return this.refuse(
+        request,
+        isNotify
+          ? 'Notifications can only be acknowledged'
+          : 'Only notifications can be acknowledged'
+      );
+    }
+    if (request.status !== 'pending') return this.refuseSettled(request);
+    switch (action.kind) {
+      case 'acknowledge': {
+        const replyText = action.replyText?.trim();
+        return await this.settle(request, {
+          status: 'completed',
+          ...(replyText ? { replyText } : {}),
         });
       }
-
-      switch (action.kind) {
-        case 'acknowledge':
-          return await this.handleAcknowledge(sessionId, targetBot, existing, action.replyText);
-        case 'reject':
-          return await this.handleReject(sessionId, targetBot, existing, action.reason);
-        case 'approve':
-          return await this.handleApprove(
-            sessionId,
-            targetBot,
-            existing,
-            Boolean(action.reviewBeforeSend),
-            action.ownerNote?.trim() || undefined
-          );
-        case 'reply':
-          return await this.handleOwnerReply(sessionId, targetBot, existing, action.replyText);
-        case 'read_draft':
-          return await this.handleReadDraft(sessionId, existing);
-        case 'send_draft':
-          return await this.handleSendDraft(sessionId, targetBot, existing, action.replyText);
-        case 'cancel_draft':
-          return await this.handleCancelDraft(sessionId, targetBot, existing, action.reason);
-      }
-    } catch (error) {
-      return this.reply(sessionId, { ok: false, requestId, error: formatErrorMessage(error) });
+      case 'reply':
+        return await this.settle(request, {
+          status: 'completed',
+          replyText: action.replyText,
+          repliedByOwner: true,
+        });
+      case 'reject':
+        return await this.settle(request, rejected(action.reason));
+      case 'approve':
+        return await this.approve(targetBot, request, action);
     }
   }
 
-  private async handleAcknowledge(
-    sessionId: SessionId,
-    targetBot: WorkspaceBot,
-    existing: BotCollabRequestDoc,
-    replyText?: string
-  ): Promise<SessionBotRequestsResponse> {
-    if (resolveBotCollabRequestKind(existing) !== 'notify') {
-      return this.reply(sessionId, {
-        ok: false,
-        requestId: existing.id,
-        status: existing.status,
-        error: 'Only notifications can be acknowledged',
-      });
-    }
-    if (existing.status !== 'pending') {
-      return this.refuseSettled(sessionId, existing);
-    }
-    const now = this.now();
-    const cleanedReply = replyText?.trim()
-      ? boundText(replyText, BOT_COLLAB_REQUEST_REPLY_MAX_CHARS)
-      : undefined;
-    await this.settleRequest(targetBot, {
-      ...pickBotCollabRequestBase(existing),
-      status: 'completed',
-      ...(cleanedReply ? { replyText: cleanedReply } : {}),
-      decidedAt: now,
-      completedAt: now,
-      updatedAt: now,
-    });
-    return this.reply(sessionId, { ok: true, requestId: existing.id, status: 'completed' });
-  }
-
-  /** The owner answers a request themselves; nothing runs and the model never sees it. */
-  private async handleOwnerReply(
-    sessionId: SessionId,
-    targetBot: WorkspaceBot,
-    existing: BotCollabRequestDoc,
-    replyText: string
-  ): Promise<SessionBotRequestsResponse> {
-    if (resolveBotCollabRequestKind(existing) === 'notify') {
-      return this.reply(sessionId, {
-        ok: false,
-        requestId: existing.id,
-        status: existing.status,
-        error: 'Notifications are answered by acknowledging them',
-      });
-    }
-    if (existing.status !== 'pending') {
-      return this.refuseSettled(sessionId, existing);
-    }
-    const now = this.now();
-    await this.settleRequest(targetBot, {
-      ...pickBotCollabRequestBase(existing),
-      status: 'completed',
-      replyText,
-      repliedByOwner: true,
-      decidedAt: now,
-      completedAt: now,
-      updatedAt: now,
-    });
-    return this.reply(sessionId, { ok: true, requestId: existing.id, status: 'completed' });
-  }
-
-  private async handleReject(
-    sessionId: SessionId,
-    targetBot: WorkspaceBot,
-    existing: BotCollabRequestDoc,
-    reason?: string
-  ): Promise<SessionBotRequestsResponse> {
-    if (resolveBotCollabRequestKind(existing) === 'notify') {
-      return this.reply(sessionId, {
-        ok: false,
-        requestId: existing.id,
-        status: existing.status,
-        error: 'Notifications cannot be declined; acknowledge instead',
-      });
-    }
-    if (existing.status !== 'pending') {
-      return this.refuseSettled(sessionId, existing);
-    }
-    const now = this.now();
-    const cleanedReason = reason?.trim()
-      ? boundText(reason, BOT_COLLAB_REQUEST_REASON_MAX_CHARS)
-      : undefined;
-    await this.settleRequest(targetBot, {
-      ...pickBotCollabRequestBase(existing),
-      status: 'rejected',
-      ...(cleanedReason ? { rejectionReason: cleanedReason } : {}),
-      decidedAt: now,
-      completedAt: now,
-      updatedAt: now,
-    });
-    return this.reply(sessionId, { ok: true, requestId: existing.id, status: 'rejected' });
-  }
-
-  private handleApprove(
-    sessionId: SessionId,
+  private async approve(
     targetBot: VerifiedWorkspaceBot,
-    existing: BotCollabRequestDoc,
-    reviewBeforeSend: boolean,
-    ownerNote?: string
-  ): Promise<SessionBotRequestsResponse> {
-    return this.trackInFlight(
-      this.handleApproveInner(sessionId, targetBot, existing, reviewBeforeSend, ownerNote)
-    );
-  }
-
-  private async handleApproveInner(
-    sessionId: SessionId,
-    targetBot: VerifiedWorkspaceBot,
-    existing: BotCollabRequestDoc,
-    reviewBeforeSend: boolean,
-    ownerNote?: string
-  ): Promise<SessionBotRequestsResponse> {
-    if (resolveBotCollabRequestKind(existing) === 'notify') {
-      return this.reply(sessionId, {
-        ok: false,
-        requestId: existing.id,
-        status: existing.status,
-        error: 'Notifications do not require approval; acknowledge instead',
-      });
-    }
-    if (existing.status !== 'pending') {
-      return this.refuseSettled(sessionId, existing);
-    }
+    request: PendingRequest,
+    action: Extract<BotCollabRequestAction, { kind: 'approve' }>
+  ): Promise<ActionResult> {
     if (targetBot.machineId !== this.deps.machineId) {
-      return this.refuse(
-        sessionId,
-        existing,
-        'Target Bot runs on a different host machine',
-        'wrong_host'
-      );
+      return this.refuse(request, 'Target Bot runs on a different host machine', 'wrong_host');
     }
     const primaryMeta = await this.readSessionMeta(targetBot.activeSessionId);
     const cliType = primaryMeta?.cliType;
     const agentType = primaryMeta?.agentType;
     if (!primaryMeta || !cliType || !agentType || !isBotRuntimeAgentAllowed(primaryMeta)) {
       return this.refuse(
-        sessionId,
-        existing,
+        request,
         primaryMeta && cliType && agentType
           ? '[BOT_AGENT_UNSUPPORTED] Bots only run on Lody Agent. Start a new chat or update this Bot to Lody Agent.'
           : 'Bot runtime configuration unavailable on this machine',
@@ -789,7 +674,7 @@ export class BotCollabRequestService {
       );
     }
 
-    const attachments = existing.attachments ?? [];
+    const attachments = request.attachments ?? [];
     if (attachments.length > 0) {
       const port = this.deps.attachments;
       const readable = port
@@ -797,26 +682,19 @@ export class BotCollabRequestService {
         : [false];
       if (readable.includes(false)) {
         return this.refuse(
-          sessionId,
-          existing,
+          request,
           'An attachment of this request cannot be opened on this machine',
           'attachment_unavailable'
         );
       }
     }
 
-    const resolvedFromUserName = await this.resolveDisplayName(
-      existing.fromUserName,
-      existing.fromUserId
-    );
-    const effectiveRequest =
-      resolvedFromUserName && resolvedFromUserName !== existing.fromUserName
-        ? { ...existing, fromUserName: resolvedFromUserName }
-        : existing;
+    const fromUserName = await this.resolveDisplayName(request.fromUserName, request.fromUserId);
+    const named = fromUserName ? { ...request, fromUserName } : request;
 
     const now = this.now();
     const executionSessionId = randomUUID() as SessionId;
-    const contextKey = `${COLLAB_REQUEST_CONTEXT_KEY_PREFIX}${existing.id}`;
+    const contextKey = `${COLLAB_REQUEST_CONTEXT_KEY_PREFIX}${request.id}`;
     const contextMeta: SessionMeta = {
       id: executionSessionId,
       machineId: this.deps.machineId,
@@ -824,7 +702,7 @@ export class BotCollabRequestService {
       userId: this.deps.userId,
       status: SessionStatusFactory.idle(),
       isArchived: false,
-      title: `Request from ${effectiveRequest.fromUserName?.trim() || effectiveRequest.fromUserId}`,
+      title: `Request from ${named.fromUserName?.trim() || named.fromUserId}`,
       titleSource: 'user',
       cliType,
       agentType,
@@ -853,28 +731,22 @@ export class BotCollabRequestService {
         this.deps.workspaceId,
         targetBot.id
       );
-      const earlier = await this.readEarlierMessages(effectiveRequest);
+      const earlier = await this.readEarlierMessages(named);
       const prompt = formatCollabRequestPrompt({
-        request: effectiveRequest,
+        request: named,
         workItems,
         earlier,
-        ...(ownerNote ? { ownerNote } : {}),
+        ...(action.ownerNote ? { ownerNote: action.ownerNote } : {}),
       });
 
-      const runningRow: BotCollabRequestDoc = {
-        ...pickBotCollabRequestBase(effectiveRequest),
+      await this.writeRequest({
+        ...pickBotCollabRequestBase(named),
         status: 'running',
-        ...(reviewBeforeSend ? { reviewBeforeSend: true } : {}),
+        ...(action.reviewBeforeSend ? { reviewBeforeSend: true } : {}),
         executionSessionId,
         decidedAt: now,
         updatedAt: now,
-      };
-      await writeBotCollabRequestInRepo(
-        this.deps.manager.repo,
-        this.deps.workspaceId,
-        targetBot.id,
-        runningRow
-      );
+      });
       runningWritten = true;
 
       await enqueueBotSessionTurn({
@@ -888,7 +760,7 @@ export class BotCollabRequestService {
         userId: this.deps.userId,
         prompt,
         attachments,
-        operationId: `bot_collab_request:${existing.id}`,
+        operationId: `bot_collab_request:${request.id}`,
         now,
         overrides: {
           mcpServerIds: [],
@@ -900,20 +772,14 @@ export class BotCollabRequestService {
     } catch (error) {
       reportIfWasmFault(error);
       if (runningWritten) {
-        const reverted: BotCollabRequestDoc = {
-          ...pickBotCollabRequestBase(effectiveRequest),
+        await this.writeRequest({
+          ...pickBotCollabRequestBase(named),
           status: 'pending',
           updatedAt: this.now(),
-        };
-        await writeBotCollabRequestInRepo(
-          this.deps.manager.repo,
-          this.deps.workspaceId,
-          targetBot.id,
-          reverted
-        ).catch((revertError) => {
+        }).catch((revertError) => {
           reportIfWasmFault(revertError);
           this.deps.logger.debug(
-            `[bot-collab-request] Failed reverting request ${existing.id} after enqueue failure: ${formatErrorMessage(revertError)}`
+            `[bot-collab-request] Failed reverting request ${request.id} after enqueue failure: ${formatErrorMessage(revertError)}`
           );
         });
       }
@@ -923,114 +789,58 @@ export class BotCollabRequestService {
       throw error;
     }
 
-    return this.reply(sessionId, { ok: true, requestId: existing.id, status: 'running' });
+    return { ok: true, requestId: request.id, status: 'running' };
   }
 
-  private async loadDraft(existing: BotCollabRequestDoc): Promise<string | undefined> {
-    const cached = this.privateDrafts.get(existing.id);
+  private async loadDraft(request: DraftRequest): Promise<string | undefined> {
+    const cached = this.privateDrafts.get(request.id);
     if (cached !== undefined) return cached;
-    if (existing.status !== 'draft_ready') return undefined;
-    const recovered = await this.readLatestAssistantText(existing.executionSessionId);
+    const recovered = await this.readLatestAssistantText(request.executionSessionId);
     if (!recovered) return undefined;
-    this.rememberPrivateDraft(existing.id, recovered);
+    this.rememberPrivateDraft(request.id, recovered);
     return recovered;
   }
 
-  private async handleReadDraft(
-    sessionId: SessionId,
-    existing: BotCollabRequestDoc
-  ): Promise<SessionBotRequestsResponse> {
-    if (existing.status !== 'draft_ready') return this.refuseSettled(sessionId, existing);
-    const draft = await this.loadDraft(existing);
+  private async readDraft(request: DraftRequest): Promise<ActionResult> {
+    const draft = await this.loadDraft(request);
     if (draft === undefined) {
       return this.refuse(
-        sessionId,
-        existing,
+        request,
         'Draft reply text unavailable on this machine',
         'draft_unavailable'
       );
     }
     const truncated = draft.length > BOT_COLLAB_REQUEST_DRAFT_MAX_CHARS;
-    return this.reply(sessionId, {
+    return {
       ok: true,
-      requestId: existing.id,
+      requestId: request.id,
       status: 'draft_ready',
       draftReplyText: truncated ? draft.slice(0, BOT_COLLAB_REQUEST_DRAFT_MAX_CHARS) : draft,
       ...(truncated ? { draftTruncated: true } : {}),
-    });
+    };
   }
 
-  private async handleSendDraft(
-    sessionId: SessionId,
-    targetBot: WorkspaceBot,
-    existing: BotCollabRequestDoc,
+  private async sendDraft(
+    request: DraftRequest,
     editedText: string | undefined
-  ): Promise<SessionBotRequestsResponse> {
-    if (existing.status !== 'draft_ready') {
-      return this.refuseSettled(sessionId, existing);
-    }
-    const text = (editedText ?? (await this.loadDraft(existing)))?.trim();
+  ): Promise<ActionResult> {
+    const text = (editedText ?? (await this.loadDraft(request)))?.trim();
     if (!text) {
       return this.refuse(
-        sessionId,
-        existing,
+        request,
         'Draft reply text unavailable on this machine',
         'draft_unavailable'
       );
     }
-    const reply = await this.prepareReply(text, existing.executionSessionId);
+    const reply = await this.prepareReply(text, request.executionSessionId);
     if (!reply) {
       return this.refuse(
-        sessionId,
-        existing,
+        request,
         `Reply is longer than ${BOT_COLLAB_REQUEST_REPLY_MAX_CHARS} characters and could not be shared as a file`,
         'reply_too_long'
       );
     }
-    const now = this.now();
-    await this.settleRequest(
-      targetBot,
-      {
-        ...pickBotCollabRequestBase(existing),
-        status: 'completed',
-        ...reply,
-        executionSessionId: existing.executionSessionId,
-        decidedAt: existing.decidedAt,
-        completedAt: now,
-        updatedAt: now,
-      },
-      { archiveSessionId: existing.executionSessionId, deleteDraft: true }
-    );
-    return this.reply(sessionId, { ok: true, requestId: existing.id, status: 'completed' });
-  }
-
-  private async handleCancelDraft(
-    sessionId: SessionId,
-    targetBot: WorkspaceBot,
-    existing: BotCollabRequestDoc,
-    reason?: string
-  ): Promise<SessionBotRequestsResponse> {
-    if (existing.status !== 'draft_ready') {
-      return this.refuseSettled(sessionId, existing);
-    }
-    const now = this.now();
-    const cleanedReason = reason?.trim()
-      ? boundText(reason, BOT_COLLAB_REQUEST_REASON_MAX_CHARS)
-      : undefined;
-    await this.settleRequest(
-      targetBot,
-      {
-        ...pickBotCollabRequestBase(existing),
-        status: 'rejected',
-        ...(cleanedReason ? { rejectionReason: cleanedReason } : {}),
-        executionSessionId: existing.executionSessionId,
-        decidedAt: existing.decidedAt,
-        completedAt: now,
-        updatedAt: now,
-      },
-      { archiveSessionId: existing.executionSessionId, deleteDraft: true }
-    );
-    return this.reply(sessionId, { ok: true, requestId: existing.id, status: 'rejected' });
+    return await this.settle(request, reply);
   }
 
   /**
@@ -1056,78 +866,62 @@ export class BotCollabRequestService {
     const requestId = contextKey.slice(COLLAB_REQUEST_CONTEXT_KEY_PREFIX.length).trim();
     if (!requestId) return false;
 
-    const existing = await readBotCollabRequestByIdFromRepo(
-      this.deps.manager.repo,
-      this.deps.workspaceId,
-      toBotId,
-      requestId
-    );
-    if (!existing || existing.status !== 'running' || existing.toOwnerUserId !== this.deps.userId) {
+    const request = await this.readRequest(toBotId, requestId);
+    if (
+      request?.status !== 'running' ||
+      request.executionSessionId !== input.sessionId ||
+      request.toOwnerUserId !== this.deps.userId
+    ) {
       return false;
     }
 
-    const now = this.now();
-    const isFailure = input.outcomeKind === 'failed' || input.outcomeKind === 'unknown';
-    const isCancelled = input.outcomeKind === 'cancelled';
+    if (input.outcomeKind === 'cancelled') {
+      await this.settle(request, {
+        status: 'failed',
+        error: 'Execution was cancelled',
+        errorCode: 'cancelled',
+      });
+      return true;
+    }
+    if (input.outcomeKind !== 'succeeded') {
+      await this.settle(request, {
+        status: 'failed',
+        error: 'Bot failed to generate a reply',
+        errorCode: 'generation_failed',
+      });
+      return true;
+    }
     const assistantText = await this.readAssistantTurnText(
       input.sessionId,
       meta,
       input.assistantTurnId ?? `assistant:${input.turnId}`
     );
-
-    if (isFailure || isCancelled || !assistantText) {
-      const errorMsg = isCancelled
-        ? 'Execution was cancelled'
-        : isFailure
-          ? 'Bot failed to generate a reply'
-          : 'Bot produced an empty reply';
-      await this.settleRequest(
-        null,
-        {
-          ...pickBotCollabRequestBase(existing),
-          status: 'failed',
-          error: errorMsg,
-          errorCode: isCancelled ? 'cancelled' : isFailure ? 'generation_failed' : 'empty_reply',
-          executionSessionId: existing.executionSessionId,
-          decidedAt: existing.decidedAt,
-          completedAt: now,
-          updatedAt: now,
-        },
-        { archiveSessionId: input.sessionId }
-      );
-      return true;
-    }
-
-    // A reply that cannot be delivered whole waits for the owner instead of being cut.
-    const reply = existing.reviewBeforeSend
-      ? null
-      : await this.prepareReply(assistantText, input.sessionId);
-    if (!reply) {
-      this.rememberPrivateDraft(existing.id, assistantText);
-      await writeBotCollabRequestInRepo(this.deps.manager.repo, this.deps.workspaceId, toBotId, {
-        ...pickBotCollabRequestBase(existing),
-        reviewBeforeSend: true,
-        status: 'draft_ready',
-        executionSessionId: input.sessionId,
-        decidedAt: existing.decidedAt,
-        updatedAt: now,
+    if (!assistantText) {
+      await this.settle(request, {
+        status: 'failed',
+        error: 'Bot produced an empty reply',
+        errorCode: 'empty_reply',
       });
       return true;
     }
 
-    await this.settleRequest(
-      null,
-      {
-        ...pickBotCollabRequestBase(existing),
-        status: 'completed',
-        ...reply,
-        executionSessionId: existing.executionSessionId,
-        decidedAt: existing.decidedAt,
-        completedAt: now,
-        updatedAt: now,
-      },
-      { archiveSessionId: input.sessionId }
-    );
+    // A reply that cannot be delivered whole waits for the owner instead of being cut.
+    const reply = request.reviewBeforeSend
+      ? null
+      : await this.prepareReply(assistantText, input.sessionId);
+    if (reply) {
+      await this.settle(request, reply);
+      return true;
+    }
+    this.rememberPrivateDraft(request.id, assistantText);
+    await this.writeRequest({
+      ...pickBotCollabRequestBase(request),
+      reviewBeforeSend: true,
+      status: 'draft_ready',
+      executionSessionId: request.executionSessionId,
+      decidedAt: request.decidedAt,
+      updatedAt: this.now(),
+    });
     return true;
   }
 
@@ -1496,18 +1290,19 @@ export class BotCollabRequestService {
    * the owner can always inspect the exact prompt and outcome (without waking
    * the owner's model or pushing to `mq`).
    */
-  private async appendOwnerAuditReceipt(
-    targetBot: WorkspaceBot,
-    settled: SettledWakeCollabRequest
-  ): Promise<void> {
-    if (
-      targetBot.id !== settled.toBotId ||
-      targetBot.ownerUserId !== settled.toOwnerUserId ||
-      targetBot.ownerUserId !== this.deps.userId
-    ) {
-      return;
-    }
+  private async appendOwnerAuditReceipt(settled: SettledWakeCollabRequest): Promise<void> {
     try {
+      const targetBot = await readWorkspaceBotByIdFromRepo(
+        this.deps.manager.repo,
+        this.deps.workspaceId,
+        settled.toBotId
+      );
+      if (
+        targetBot?.ownerUserId !== settled.toOwnerUserId ||
+        targetBot.ownerUserId !== this.deps.userId
+      ) {
+        return;
+      }
       const primaryMeta = await this.readSessionMeta(targetBot.activeSessionId);
       if (!primaryMeta) return;
 

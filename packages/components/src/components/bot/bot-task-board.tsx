@@ -26,6 +26,7 @@ import coordinatorIdleAvatarUrl from '../../assets/bot-avatar/idle.png';
 import {
   resolveBotAvatarUrl,
   useAllWorkspaceBotCollabRequests,
+  isOwnPrimaryBotSession,
   useBotProfileForSession,
   useWorkspaceBotById,
   useWorkspaceBotsCatalog,
@@ -33,16 +34,19 @@ import {
   useWorkspaceBotWorkItems,
 } from '@/hooks/use-workspace-bots-catalog';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
-import { resolveWorkspaceMemberDisplayName } from './bot-collab-request-send';
 import {
-  BotCollabStatusBadge,
-  formatCollabOutcomeCopy,
-  isOwnPrimaryBotSession,
-  useBotCollabDismissed,
   useCancelBotCollabRequest,
   useSendBotCollabAction,
+  useSubmittingBotCollabRequests,
+} from './bot-collab-actions';
+import { useBotCollabDismissed } from './bot-collab-dismissed';
+import {
+  BotCollabStatusBadge,
+  collabRecipientName,
+  collabSenderName,
+  formatCollabOutcomeCopy,
   type RequesterVisibleCollabStatus,
-} from './bot-collab-shared';
+} from './bot-collab-presentation';
 import { useRouter } from '@tanstack/react-router';
 import { useAtomValue, useSetAtom } from 'jotai';
 import {
@@ -656,7 +660,7 @@ function BotTaskBoardCollabSection({
 }) {
   const { t } = useTranslation();
   const nowMs = useStableNow();
-  const [cancellingCollabId, setCancellingCollabId] = useState<string | null>(null);
+  const submitting = useSubmittingBotCollabRequests();
   const [confirmingIds, setConfirmingIds] = useState<ReadonlySet<string>>(() => new Set());
   const [historyExpanded, setHistoryExpanded] = useState(false);
 
@@ -722,17 +726,12 @@ function BotTaskBoardCollabSection({
     const canCancel = !isIncoming && visibleStatus === 'pending' && Boolean(onCancelCollabRequest);
     const canJump = Boolean(onJumpToCollabRequest && (!isIncoming || isSettledReceipt));
     const relTime = formatCompactRelativeTime(request.updatedAt || request.createdAt, nowMs);
-    const isCancelling = cancellingCollabId === request.id;
+    const isSubmitting = submitting.has(request.id);
     const isConfirming = confirmingIds.has(request.id);
     const replyText = request.status === 'completed' ? request.replyText : undefined;
-    const outcomePreview = formatCollabOutcomeCopy({
-      status: visibleStatus,
-      kind: requestKind,
+    const outcomePreview = formatCollabOutcomeCopy(request, {
       isIncoming,
       targetName: targetOwnerName,
-      replyText,
-      rejectionReason: request.status === 'rejected' ? request.rejectionReason : undefined,
-      errorText: request.status === 'failed' ? request.error : undefined,
       includeDefaults: false,
       t,
     });
@@ -789,13 +788,8 @@ function BotTaskBoardCollabSection({
               <Button
                 size="mini"
                 variant="ghost"
-                disabled={isCancelling || isConfirming}
-                onClick={() => {
-                  setCancellingCollabId(request.id);
-                  Promise.resolve(onCancelCollabRequest(request)).finally(() => {
-                    setCancellingCollabId((prev) => (prev === request.id ? null : prev));
-                  });
-                }}
+                disabled={isSubmitting || isConfirming}
+                onClick={() => void onCancelCollabRequest(request)}
               >
                 {t('bot.collab.cancelAction', 'Cancel')}
               </Button>
@@ -815,7 +809,7 @@ function BotTaskBoardCollabSection({
                 <Button
                   size="mini"
                   variant="ghost"
-                  disabled={isConfirming || isCancelling}
+                  disabled={isConfirming || isSubmitting}
                   data-bot-task-board-collab-confirm={request.id}
                   onClick={() => runConfirm([item])}
                 >
@@ -988,28 +982,19 @@ export function BotTaskBoard({
         const visibleStatus = toRequesterVisibleCollabStatus(req.status);
         if (req.fromUserId === currentUserId) {
           const targetBot = botsById.get(req.toBotId);
-          const targetOwnerName =
-            resolveWorkspaceMemberDisplayName(members, req.toOwnerUserId) ||
-            req.toOwnerName?.trim() ||
-            targetBot?.name ||
-            req.toBotName;
           collected.push({
             request: req,
             direction: 'outgoing',
-            targetOwnerName,
+            targetOwnerName: collabRecipientName(members, req, targetBot?.name),
             targetAvatarUrl: resolveBotAvatarUrl(targetBot, avatarsByBotId),
             visibleStatus,
           });
         } else if (req.toOwnerUserId === currentUserId) {
           const requesterBot = findPrimaryWorkspaceBot(allBots, req.fromUserId);
-          const requesterName =
-            resolveWorkspaceMemberDisplayName(members, req.fromUserId) ||
-            req.fromUserName?.trim() ||
-            req.fromUserId;
           collected.push({
             request: req,
             direction: 'incoming',
-            targetOwnerName: requesterName,
+            targetOwnerName: collabSenderName(members, req),
             targetAvatarUrl: resolveBotAvatarUrl(requesterBot, avatarsByBotId),
             visibleStatus,
           });
@@ -1047,10 +1032,8 @@ export function BotTaskBoard({
         if (isIncomingPendingNotify) {
           const targetBot = botsById.get(request.toBotId);
           if (targetBot) {
-            const response = await sendBotAction(targetBot, {
+            const response = await sendBotAction(targetBot, request.id, {
               kind: 'acknowledge',
-              toBotId: targetBot.id,
-              requestId: request.id,
             });
             if (!response) continue;
           }

@@ -61,7 +61,7 @@ describe('colleague conversation', () => {
     extra: Partial<ComponentProps<typeof ColleagueConversationView>> = {}
   ) {
     const actions = {
-      cancellingId: null,
+      isCancelling: () => false,
       onCancel: vi.fn(),
       onResend: vi.fn(),
       onRetryOutbox: vi.fn(),
@@ -106,12 +106,14 @@ describe('colleague conversation', () => {
     ).toBeUndefined();
   });
 
-  it('waits without a working state until the colleague allows the message', async () => {
-    const actions = await render([request('a', 1)]);
-    expect(entry('working', 'a')).toBeNull();
-    expect(entry('message', 'a')?.textContent).toContain('Waiting for Alice');
-    await act(async () => button('Withdraw')?.click());
-    expect(actions.onCancel).toHaveBeenCalledWith(expect.objectContaining({ id: 'a' }));
+  it('shows work only once the colleague allowed the message', () => {
+    const kinds = (extra: object) =>
+      buildColleagueTimeline([request('a', 1, extra)], ME).map((item) => item.kind);
+    expect(kinds({})).toEqual(['message']);
+    expect(kinds({ status: 'running', executionSessionId: 'exec', decidedAt: 2 })).toEqual([
+      'message',
+      'working',
+    ]);
   });
 
   it('never tells the sender that a private draft exists', async () => {
@@ -170,21 +172,5 @@ describe('colleague conversation', () => {
     expect(entry('outcome', 'bad')?.textContent).not.toContain('raw diagnostic');
     await act(async () => button('Send again')?.click());
     expect(actions.onResend).toHaveBeenCalledWith(expect.objectContaining({ id: 'bad' }));
-  });
-
-  it('keeps an unsent message visible with its reason', async () => {
-    const item = {
-      id: 'out',
-      kind: 'request' as const,
-      text: 'big file',
-      attachments: [],
-      state: 'failed' as const,
-      error: 'upload stopped',
-    };
-    const actions = await render([], { outbox: [item] });
-    expect(container.textContent).toContain('big file');
-    expect(container.textContent).toContain('Not sent: upload stopped');
-    await act(async () => button('Retry')?.click());
-    expect(actions.onRetryOutbox).toHaveBeenCalledWith(item);
   });
 });

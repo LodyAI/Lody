@@ -164,7 +164,7 @@ import {
   LoroStreamsRpcResponseDispatcher,
   LORO_STREAMS_RPC_RETENTION_SECONDS,
   LORO_STREAMS_RPC_VERSION,
-  verifyBotTriggersOwnerProof,
+  verifyBotOwnerProof,
   type LoroStreamsJsonStreamClient,
   type LocalProjectGitStateRpcResponse,
   type LocalProjectListBranchesRpcResponse,
@@ -9640,34 +9640,27 @@ export class MessageHandler {
   }
 
   private async controlBotRequests(
-    operation: import('@lody/shared').MachineBotRequestsOperation,
-    actorUserId: string
+    operation: import('@lody/shared').MachineBotRequestsOperation
   ): Promise<import('@lody/shared').SessionBotRequestsResponse> {
-    const service = this.botRuntime.getCollabRequests();
-    if (!service || actorUserId !== this.userId) {
-      return {
+    return (
+      (await this.botRuntime
+        .getCollabRequests()
+        ?.handleAction(operation.sessionId, operation.action)) ?? {
         type: 'session/bot-requests_response',
         sessionId: operation.sessionId,
         ok: false,
-        ...(service
-          ? {
-              code: 'not_owner' as const,
-              error: 'Only the Bot owner can act on incoming collaboration requests',
-            }
-          : { error: 'Bot collaboration request service unavailable' }),
-      };
-    }
-    return await service.handleAction(operation.sessionId, operation.action);
+        error: 'Bot collaboration request service unavailable',
+      }
+    );
   }
 
   private async verifyAndControlRemoteBotRequests(
     operation: import('@lody/shared').MachineBotRequestsSealedOperation,
     meta: BotOwnerProofRequestMeta,
-    authorize: import('@lody/loro-streams-rpc').BotTriggersOwnerAuthorizer
+    authorize: import('@lody/loro-streams-rpc').BotOwnerAuthorizer
   ): Promise<import('@lody/shared').SessionBotRequestsResponse> {
     const verified = await this.verifyRemoteBotOwner(
-      'machine/bot-requests',
-      operation,
+      { method: 'machine/bot-requests', operation },
       meta,
       authorize
     );
@@ -9680,20 +9673,19 @@ export class MessageHandler {
         error: verified.error,
       };
     }
-    return await this.controlBotRequests(
-      { sessionId: operation.sessionId, action: operation.action },
-      verified.subjectUserId
-    );
+    return await this.controlBotRequests({
+      sessionId: operation.sessionId,
+      action: operation.action,
+    });
   }
 
   private async verifyAndControlRemoteBotTriggers(
     operation: import('@lody/shared').MachineBotTriggersSealedOperation,
     meta: BotOwnerProofRequestMeta,
-    authorize: import('@lody/loro-streams-rpc').BotTriggersOwnerAuthorizer
+    authorize: import('@lody/loro-streams-rpc').BotOwnerAuthorizer
   ): Promise<import('@lody/shared').SessionBotTriggersResponse> {
     const verified = await this.verifyRemoteBotOwner(
-      'machine/bot-triggers',
-      operation,
+      { method: 'machine/bot-triggers', operation },
       meta,
       authorize
     );
@@ -9713,14 +9705,12 @@ export class MessageHandler {
 
   /** Ordinary Streams carries no caller auth: verify operation-bound owner proof before dispatch. */
   private async verifyRemoteBotOwner(
-    method: import('@lody/loro-streams-rpc').BotOwnerProofMethod,
-    operation:
-      | import('@lody/shared').MachineBotTriggersSealedOperation
-      | import('@lody/shared').MachineBotRequestsSealedOperation,
+    call: import('@lody/loro-streams-rpc').BotOwnerSealedCall,
     meta: BotOwnerProofRequestMeta,
-    authorize: import('@lody/loro-streams-rpc').BotTriggersOwnerAuthorizer
+    authorize: import('@lody/loro-streams-rpc').BotOwnerAuthorizer
   ) {
-    const sessionMeta = await this.resolveCodeCollabOwnerSessionMeta(operation.sessionId);
+    const { sessionId } = call.operation;
+    const sessionMeta = await this.resolveCodeCollabOwnerSessionMeta(sessionId);
     const parentId =
       typeof sessionMeta?.parentSessionId === 'string'
         ? (sessionMeta.parentSessionId as SessionId)
@@ -9732,22 +9722,18 @@ export class MessageHandler {
       parentId &&
       parentMeta &&
       sessionMeta &&
-      isContainedSession(
-        { ...sessionMeta, id: operation.sessionId },
-        { ...parentMeta, id: parentId }
-      );
+      isContainedSession({ ...sessionMeta, id: sessionId }, { ...parentMeta, id: parentId });
     const ownerMeta = isChild ? parentMeta : sessionMeta;
-    return await verifyBotTriggersOwnerProof({
-      method,
+    return await verifyBotOwnerProof({
+      ...call,
       workspaceId: this.workspaceId,
       machineId: this.machineId,
       expectedOwnerUserId: this.userId,
       requestId: meta.requestId,
       runtimeNonce: meta.runtimeNonce,
-      ownerSessionId: isChild ? parentId : operation.sessionId,
+      ownerSessionId: isChild ? parentId : sessionId,
       localProjectId:
         ownerMeta?.project?.kind === 'local' ? ownerMeta.project.localProjectId : undefined,
-      operation,
       authorize,
       signal: meta.signal,
       now: getServerNow,
@@ -11134,10 +11120,7 @@ export class MessageHandler {
         ) {
           throw new Error('Bot request scope mismatch');
         }
-        return await this.controlBotRequests(
-          request.params,
-          options?.verifiedActorUserId ?? this.userId
-        );
+        return await this.controlBotRequests(request.params);
       }
       case 'machine/pi-extensions':
         return await this.executionService.listMachinePiExtensions(

@@ -13,7 +13,6 @@ import {
 import {
   readDirectColleagueMessage,
   resolveColleagueMentionTarget,
-  resolveColleagueSendBlock,
 } from '../src/components/bot/bot-collab-request-send';
 import {
   buildBotMentionItems,
@@ -147,15 +146,6 @@ describe('Bot mention source and direct colleague request routing', () => {
   it('needs text or an attachment beside the mention', () => {
     expect(read('@Alice ')).toEqual({ kind: 'empty' });
     expect(read('@Alice ', true)).toMatchObject({ kind: 'message' });
-  });
-
-  it('refuses in an encrypted workspace only what a request row cannot carry', () => {
-    const check = (text: string, hasAttachments: boolean, encrypted = true) =>
-      resolveColleagueSendBlock({ encrypted, text, hasAttachments });
-    expect(check('short', false)).toBeNull();
-    expect(check('short', true)).toBe('encrypted_attachments');
-    expect(check('x'.repeat(20_000), false)).toBe('encrypted_long_text');
-    expect(check('x'.repeat(20_000), true, false)).toBeNull();
   });
 
   it('offers own Primary Bot, own Specialist Bots, and shared Team Bots under direct scope without colleague Primary Bots', () => {

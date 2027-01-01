@@ -255,36 +255,45 @@ export const deleteBotWorkItemFromBotFlock = (
   return true;
 };
 
-export const applyBotWorkItemFlockEvents = (
-  previous: Readonly<Record<string, BotWorkItemDoc>>,
-  events: readonly BotFlockScanRow[]
-): Readonly<Record<string, BotWorkItemDoc>> => {
-  let next: Record<string, BotWorkItemDoc> | null = null;
-  const mutable = (): Record<string, BotWorkItemDoc> => {
-    next ??= { ...previous };
-    return next;
-  };
+/**
+ * Folds change events for `[family, id]` rows into `previous`, which is returned as is
+ * when nothing changed so subscribers can compare by identity. A removed or unreadable
+ * row drops its entry.
+ */
+const applyKeyedRowEvents = <T>(
+  previous: Readonly<Record<string, T>>,
+  events: readonly BotFlockScanRow[],
+  family: string,
+  readId: (raw: string) => string | undefined,
+  readRow: (row: BotFlockScanRow) => T | undefined
+): Readonly<Record<string, T>> => {
+  let next: Record<string, T> | null = null;
   for (const event of events) {
-    if (event.key.length !== 2 || event.key[0] !== 'workItem' || typeof event.key[1] !== 'string') {
-      continue;
-    }
-    const workItemId = normalizeWorkItemId(event.key[1]);
-    if (!workItemId) continue;
-    const current = next ?? previous;
-    const parsed =
-      event.value === undefined ? undefined : parseBotWorkItemRow(event.key, event.value);
-    if (!parsed) {
-      if (Object.prototype.hasOwnProperty.call(current, workItemId)) {
-        delete mutable()[workItemId];
-      }
-      continue;
-    }
-    if (!jsonEqual(current[workItemId], parsed.value)) {
-      mutable()[workItemId] = parsed.value;
-    }
+    const [eventFamily, rawId] = event.key;
+    if (event.key.length !== 2 || eventFamily !== family || typeof rawId !== 'string') continue;
+    const id = readId(rawId);
+    if (!id) continue;
+    const current: Readonly<Record<string, T>> = next ?? previous;
+    const row = event.value === undefined ? undefined : readRow(event);
+    if (row === undefined ? !Object.hasOwn(current, id) : jsonEqual(current[id], row)) continue;
+    next ??= { ...previous };
+    if (row === undefined) delete next[id];
+    else next[id] = row;
   }
   return next ?? previous;
 };
+
+export const applyBotWorkItemFlockEvents = (
+  previous: Readonly<Record<string, BotWorkItemDoc>>,
+  events: readonly BotFlockScanRow[]
+): Readonly<Record<string, BotWorkItemDoc>> =>
+  applyKeyedRowEvents(
+    previous,
+    events,
+    'workItem',
+    normalizeWorkItemId,
+    (row) => parseBotWorkItemRow(row.key, row.value)?.value
+  );
 
 const parseBotCollabHistoryRow = (row: BotFlockScanRow): BotCollabRequestDoc | undefined => {
   if (row.key.length !== 2 || row.key[0] !== 'collab') return undefined;
@@ -344,21 +353,14 @@ export const saveBotCollabHistoryToBotFlock = (
 export const applyBotCollabHistoryFlockEvents = (
   previous: Readonly<Record<string, BotCollabRequestDoc>>,
   events: readonly BotFlockScanRow[]
-): Readonly<Record<string, BotCollabRequestDoc>> => {
-  let next: Record<string, BotCollabRequestDoc> | null = null;
-  for (const event of events) {
-    if (event.key.length !== 2 || event.key[0] !== 'collab') continue;
-    const id = normalizeBotCollabRequestId(event.key[1]);
-    if (!id) continue;
-    const doc = event.value === undefined ? undefined : parseBotCollabHistoryRow(event);
-    const current: Readonly<Record<string, BotCollabRequestDoc>> = next ?? previous;
-    if (doc ? jsonEqual(current[id], doc) : !current[id]) continue;
-    next ??= { ...previous };
-    if (doc) next[id] = doc;
-    else delete next[id];
-  }
-  return next ?? previous;
-};
+): Readonly<Record<string, BotCollabRequestDoc>> =>
+  applyKeyedRowEvents(
+    previous,
+    events,
+    'collab',
+    normalizeBotCollabRequestId,
+    parseBotCollabHistoryRow
+  );
 
 // ---------------------------------------------------------------------------
 // 2. Workspace Bot Collaboration Requests Flock (`{workspaceId}:br`)
@@ -602,30 +604,11 @@ export const deleteBotAvatarFromFlock = (
 export const applyBotAvatarsFlockEvents = (
   previous: Readonly<Record<string, BotAvatarRow>>,
   events: readonly BotFlockScanRow[]
-): Readonly<Record<string, BotAvatarRow>> => {
-  let next: Record<string, BotAvatarRow> | null = null;
-  const mutable = (): Record<string, BotAvatarRow> => {
-    next ??= { ...previous };
-    return next;
-  };
-  for (const event of events) {
-    if (event.key.length !== 2 || event.key[0] !== 'avatar' || typeof event.key[1] !== 'string') {
-      continue;
-    }
-    const botId = event.key[1].trim() as BotId;
-    if (!botId) continue;
-    const current = next ?? previous;
-    const parsed =
-      event.value === undefined ? undefined : parseBotAvatarEntry(event.key, event.value);
-    if (!parsed) {
-      if (Object.prototype.hasOwnProperty.call(current, botId)) {
-        delete mutable()[botId];
-      }
-      continue;
-    }
-    if (!jsonEqual(current[botId], parsed.value)) {
-      mutable()[botId] = parsed.value;
-    }
-  }
-  return next ?? previous;
-};
+): Readonly<Record<string, BotAvatarRow>> =>
+  applyKeyedRowEvents(
+    previous,
+    events,
+    'avatar',
+    (raw) => raw.trim() || undefined,
+    (row) => parseBotAvatarEntry(row.key, row.value)?.value
+  );

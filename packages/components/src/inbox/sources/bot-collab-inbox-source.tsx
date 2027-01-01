@@ -1,8 +1,8 @@
 import {
   canManageWorkspaceBot,
   resolveBotCollabRequestKind,
-  toRequesterVisibleCollabStatus,
-  type BotCollabRequestAction,
+  toRequesterView,
+  type BotCollabDecision,
   type BotCollabRequestDoc,
   type SessionMeta,
   type WorkspaceBot,
@@ -10,18 +10,21 @@ import {
 } from '@lody/shared';
 import { useLocation, useRouter } from '@tanstack/react-router';
 import { useAtomValue } from 'jotai';
-import { lazy, Suspense, useCallback, useMemo } from 'react';
+import { lazy, Suspense, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import coordinatorIdleAvatarUrl from '../../assets/bot-avatar/idle.png';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms';
 import { docMetaCacheReadyAtom } from '@/atoms/doc-meta';
-import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
-import { resolveWorkspaceMemberDisplayName } from '@/components/bot/bot-collab-request-send';
 import {
-  cancelBotCollabRequest,
-  useBotCollabDismissed,
+  useCancelBotCollabRequest,
   useSendBotCollabAction,
-} from '@/components/bot/bot-collab-shared';
+} from '@/components/bot/bot-collab-actions';
+import { useBotCollabDismissed } from '@/components/bot/bot-collab-dismissed';
+import {
+  collabRecipientName,
+  collabSenderName,
+  formatCollabOutcomeCopy,
+} from '@/components/bot/bot-collab-presentation';
 import { useSessionActions } from '@/hooks/use-session-actions';
 import { useMySessionScope, useVisibleSessionMetas } from '@/hooks/use-visible-session-metas';
 import {
@@ -113,7 +116,6 @@ export function BotCollabInboxSource() {
   const { t } = useTranslation();
   const router = useRouter();
   const pathname = useLocation({ select: (l) => l.pathname });
-  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const workspaceId = useAtomValue(currentWorkspaceIdAtom) as WorkspaceId | null;
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const metaReady = useAtomValue(docMetaCacheReadyAtom);
@@ -132,20 +134,7 @@ export function BotCollabInboxSource() {
   );
 
   const sendBotAction = useSendBotCollabAction();
-  const sendCollabAction = useCallback(
-    async (bot: WorkspaceBot, action: BotCollabRequestAction) => {
-      await sendBotAction(bot, action);
-    },
-    [sendBotAction]
-  );
-
-  const cancelOutgoingRequest = useCallback(
-    async (req: BotCollabRequestDoc) => {
-      if (!runtime) return;
-      await cancelBotCollabRequest(runtime, req, t);
-    },
-    [runtime, t]
-  );
+  const { cancelRequest, canCancel } = useCancelBotCollabRequest();
 
   const items = useMemo<InboxItem[]>(() => {
     if (!currentUserId || !workspaceSlug || !botRequestsByBotId) return [];
@@ -185,14 +174,15 @@ export function BotCollabInboxSource() {
       const ownedBot = ownedBotsById.get(toBotId);
       const targetBot = allBotsById.get(toBotId);
 
-      for (const req of Object.values(reqMap)) {
+      for (const row of Object.values(reqMap)) {
         // 1. Incoming requests waiting on this owner's decision or draft confirmation.
-        if (ownedBot && req.toOwnerUserId === currentUserId) {
+        if (ownedBot && row.toOwnerUserId === currentUserId) {
+          const req = row;
           if (req.status === 'pending' || req.status === 'draft_ready') {
-            const senderLabel =
-              resolveWorkspaceMemberDisplayName(members, req.fromUserId) ||
-              req.fromUserName?.trim() ||
-              req.fromUserId;
+            const senderLabel = collabSenderName(members, req);
+            const decide = async (decision: BotCollabDecision) => {
+              await sendBotAction(ownedBot, req.id, decision);
+            };
             const isViewingBot =
               currentRouteTarget === ownedBot.id || currentRouteTarget === ownedBot.activeSessionId;
 
@@ -212,12 +202,7 @@ export function BotCollabInboxSource() {
                       id: 'acknowledge',
                       label: t('bot.collab.acknowledgeAction', 'Got it'),
                       tone: 'primary',
-                      onExecute: () =>
-                        sendCollabAction(ownedBot, {
-                          kind: 'acknowledge',
-                          toBotId: ownedBot.id,
-                          requestId: req.id,
-                        }),
+                      onExecute: () => decide({ kind: 'acknowledge' }),
                     },
                     {
                       id: 'reply',
@@ -232,36 +217,19 @@ export function BotCollabInboxSource() {
                         id: 'approve',
                         label: t('bot.collab.approveAndReplyAction', 'Allow'),
                         tone: 'primary',
-                        onExecute: () =>
-                          sendCollabAction(ownedBot, {
-                            kind: 'approve',
-                            toBotId: ownedBot.id,
-                            requestId: req.id,
-                            reviewBeforeSend: false,
-                          }),
+                        onExecute: () => decide({ kind: 'approve', reviewBeforeSend: false }),
                       },
                       {
                         id: 'draft',
                         label: t('bot.collab.draftFirstAction', 'Draft first'),
                         tone: 'secondary',
-                        onExecute: () =>
-                          sendCollabAction(ownedBot, {
-                            kind: 'approve',
-                            toBotId: ownedBot.id,
-                            requestId: req.id,
-                            reviewBeforeSend: true,
-                          }),
+                        onExecute: () => decide({ kind: 'approve', reviewBeforeSend: true }),
                       },
                       {
                         id: 'decline',
                         label: t('bot.collab.declineAction', 'Decline'),
                         tone: 'ghost',
-                        onExecute: () =>
-                          sendCollabAction(ownedBot, {
-                            kind: 'reject',
-                            toBotId: ownedBot.id,
-                            requestId: req.id,
-                          }),
+                        onExecute: () => decide({ kind: 'reject' }),
                       },
                     ]
                   : [
@@ -275,12 +243,7 @@ export function BotCollabInboxSource() {
                         id: 'discard-draft',
                         label: t('bot.collab.discardDraftAction', 'Discard & decline'),
                         tone: 'ghost',
-                        onExecute: () =>
-                          sendCollabAction(ownedBot, {
-                            kind: 'cancel_draft',
-                            toBotId: ownedBot.id,
-                            requestId: req.id,
-                          }),
+                        onExecute: () => decide({ kind: 'cancel_draft' }),
                       },
                     ];
 
@@ -328,16 +291,11 @@ export function BotCollabInboxSource() {
         }
 
         // 2. Outgoing requests initiated by the current user from their Primary Bot.
-        if (req.fromUserId !== currentUserId) continue;
+        if (row.fromUserId !== currentUserId) continue;
+        const req = toRequesterView(row);
         if (req.status === 'cancelled') continue;
-        // Never leak owner-private `draft_ready` to the requester.
-        const visibleStatus = toRequesterVisibleCollabStatus(req.status);
 
-        const targetOwnerName =
-          resolveWorkspaceMemberDisplayName(members, req.toOwnerUserId) ||
-          req.toOwnerName?.trim() ||
-          targetBot?.name ||
-          req.toBotName;
+        const targetOwnerName = collabRecipientName(members, req, targetBot?.name);
         const customTargetAvatar = resolveBotAvatarUrl(targetBot, avatarsByBotId);
         const avatarUrl = customTargetAvatar || coordinatorIdleAvatarUrl;
         const visual = {
@@ -346,7 +304,7 @@ export function BotCollabInboxSource() {
           cover: Boolean(customTargetAvatar),
         };
 
-        if (req.status === 'pending' || req.status === 'running' || req.status === 'draft_ready') {
+        if (req.status === 'pending' || req.status === 'running') {
           if (dismissedCollabIds.has(req.id)) continue;
           const isNotify = resolveBotCollabRequestKind(req) === 'notify';
           const statusLabel =
@@ -356,19 +314,19 @@ export function BotCollabInboxSource() {
                 : t('bot.collab.statusPending', 'Pending')
               : t('bot.collab.statusRunning', 'In progress');
           const actions: InboxAction[] =
-            req.status === 'pending' && runtime
+            req.status === 'pending' && canCancel
               ? [
                   {
                     id: 'cancel',
                     label: t('bot.collab.cancelAction', 'Cancel'),
                     tone: 'ghost',
-                    onExecute: () => cancelOutgoingRequest(req),
+                    onExecute: () => cancelRequest(req),
                   },
                 ]
               : [];
 
           out.push({
-            id: `bot-collab-out:${req.id}:${visibleStatus}`,
+            id: `bot-collab-out:${req.id}:${req.status}`,
             sourceId: 'bot:collab',
             category: 'collab',
             urgency: 'notice',
@@ -409,23 +367,18 @@ export function BotCollabInboxSource() {
         const outcomeTitle =
           req.status === 'completed'
             ? firstMarkdownLine(req.replyText ?? '', 120) || (req.replyText ?? '').trim()
-            : req.status === 'rejected'
-              ? req.rejectionReason
-                ? t('bot.collab.rejectedWithReason', '{{name}} declined: {{reason}}', {
-                    name: targetOwnerName,
-                    reason: req.rejectionReason,
-                  })
-                : t('bot.collab.rejectedDefault', '{{name}} declined this request.', {
-                    name: targetOwnerName,
-                  })
-              : req.error || t('bot.collab.failedDefault', 'The request could not be completed.');
+            : (formatCollabOutcomeCopy(req, {
+                isIncoming: false,
+                targetName: targetOwnerName,
+                t,
+              }) ?? '');
 
         const markOutcomeRead = primaryBotSession
           ? () => markSessionRead(primaryBotSession.id, settledAt)
           : undefined;
 
         out.push({
-          id: `bot-collab-out:${req.id}:${visibleStatus}`,
+          id: `bot-collab-out:${req.id}:${req.status}`,
           sourceId: 'bot:collab',
           category: 'collab',
           urgency: 'action',
@@ -474,7 +427,8 @@ export function BotCollabInboxSource() {
     avatarsByBotId,
     botRequestsByBotId,
     bots,
-    cancelOutgoingRequest,
+    canCancel,
+    cancelRequest,
     currentRouteTarget,
     currentUserId,
     dismissedCollabIds,
@@ -483,8 +437,7 @@ export function BotCollabInboxSource() {
     members,
     primaryBot,
     router,
-    runtime,
-    sendCollabAction,
+    sendBotAction,
     t,
     workspaceId,
     workspaceSlug,

@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import type { BotId, SessionId } from '@lody/shared';
 import {
-  createBotTriggersOwnerProofSigner,
-  verifyBotTriggersOwnerProof,
-  type BotOwnerProofMethod,
-} from '../src/bot-triggers-owner-proof';
+  createBotOwnerProofSigner,
+  verifyBotOwnerProof,
+  type BotOwnerSealedCall,
+} from '../src/bot-owner-proof';
 
 const NOW = 1_000_000;
 const base64Url = (text: string): string =>
@@ -21,7 +21,7 @@ const operation = {
 
 async function setup(subjectUserId = 'alice') {
   let identity: Record<string, unknown> = {};
-  const sign = createBotTriggersOwnerProofSigner({
+  const sign = createBotOwnerProofSigner({
     workspaceId: 'ws',
     signal: new AbortController().signal,
     getLoginToken: () => 'login',
@@ -53,21 +53,23 @@ async function setup(subjectUserId = 'alice') {
   });
   if (!ownerProof) throw new Error('expected an owner proof');
   const verify = (
-    overrides: { method?: BotOwnerProofMethod; requestId?: string; reqId?: string } = {}
+    overrides: { method?: BotOwnerSealedCall['method']; requestId?: string; reqId?: string } = {}
   ) =>
-    verifyBotTriggersOwnerProof({
+    verifyBotOwnerProof({
       workspaceId: 'ws',
       machineId: 'host',
       expectedOwnerUserId: 'alice',
       requestId: overrides.requestId ?? 'rpc-1',
       runtimeNonce: 'nonce',
       ownerSessionId: 'home',
-      method: overrides.method ?? 'machine/bot-requests',
-      operation: {
-        ...operation,
-        action: { ...operation.action, requestId: overrides.reqId ?? 'req-1' },
-        ownerProof,
-      },
+      ...({
+        method: overrides.method ?? 'machine/bot-requests',
+        operation: {
+          ...operation,
+          action: { ...operation.action, requestId: overrides.reqId ?? 'req-1' },
+          ownerProof,
+        },
+      } as BotOwnerSealedCall),
       authorize: async () => ({ ...identity, allowed: true, replyKey: identity.popPublicKey }),
       signal: new AbortController().signal,
       now: () => NOW,

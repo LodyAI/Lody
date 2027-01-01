@@ -2721,19 +2721,6 @@ export class LodyFleet {
       return [response];
     }
 
-    if (message.type === 'session/bot-requests') {
-      const response: LocalSessionControlResponse = runtime.botCollabRequests
-        ? await runtime.botCollabRequests.handleAction(message.sessionId, message.action)
-        : {
-            type: 'session/bot-requests_response',
-            sessionId: message.sessionId,
-            ok: false,
-            error: 'Bot collaboration request service unavailable',
-          };
-      options.onResponse?.(response);
-      return [response];
-    }
-
     return await runtime.lody.dispatchLocalControl(message, options);
   }
 

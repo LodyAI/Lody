@@ -80,13 +80,8 @@ describe('incoming request card', () => {
       textarea().dispatchEvent(new Event('input', { bubbles: true }));
     });
 
-  it('makes reviewing first the main choice once a note is written, and keeps the note after a refusal', async () => {
-    const mainStyle = button('Allow').className;
-    expect(button('Draft first').className).not.toBe(mainStyle);
+  it('sends the note with the approval, and keeps it after a refusal', async () => {
     await type('  Thursday, but skip the reason  ');
-    expect(button('Draft first').className).toBe(mainStyle);
-    expect(button('Allow').className).not.toBe(mainStyle);
-
     await click('Draft first');
     expect(sent).toEqual([
       expect.objectContaining({

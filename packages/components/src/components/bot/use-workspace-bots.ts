@@ -276,12 +276,12 @@ export function useWorkspaceBots({
         if (!outgoing && request.toOwnerUserId !== currentUserId) continue;
         const botId = botIdByOwner.get(outgoing ? request.toOwnerUserId : request.fromUserId);
         if (!botId) continue;
-        const replied = request.status === 'completed' && Boolean(request.replyText);
-        const at =
-          request.status === 'completed' && replied ? request.completedAt : request.createdAt;
-        const text = request.status === 'completed' && replied ? request.replyText : request.prompt;
+        const { at, text } =
+          request.status === 'completed' && request.replyText
+            ? { at: request.completedAt, text: request.replyText }
+            : { at: request.createdAt, text: request.prompt };
         const latest = byBot.get(botId);
-        if (!latest || at > latest.at) byBot.set(botId, { at, text: text ?? '' });
+        if (!latest || at > latest.at) byBot.set(botId, { at, text });
       }
     }
     return byBot;

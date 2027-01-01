@@ -3,8 +3,6 @@ import {
   isAssistantAuthoredCollabReply,
   resolveBotCollabRequestKind,
   selectBotCollabConversation,
-  SESSION_FILE_MAX_COUNT,
-  SESSION_IMAGE_MAX_COUNT,
   toRequesterVisibleCollabStatus,
   type BotCollabRequestDoc,
   type BotCollabRequestKind,
@@ -35,32 +33,29 @@ import { ChatComposer } from '@/components/chat/chat-composer';
 import { ConversationColumn } from '@/components/shared/conversation-column';
 import { useBotCollabRequestsWithHistory } from '@/hooks/use-workspace-bots-catalog';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
-import { getDroppedFileLocalPath } from '@/lib/dropped-local-path';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
-import { splitImageAndFileAttachments } from '@/lib/file-drop';
 import { isImeComposingKeyboardEvent } from '@/lib/ime';
-import type { SessionAttachmentDraft } from '@/lib/session-attachment-draft';
+import {
+  createAttachmentDrafts,
+  type SessionAttachmentDraft,
+} from '@/lib/session-attachment-draft';
 import { formatFileSize } from '@/lib/session-file-presentation';
-import { validateSessionFile } from '@/lib/session-file-upload';
-import { validateSessionImageFile } from '@/lib/session-image-upload';
 import { toast } from '@/lib/toast';
 import type { ComposerInputElement } from '@/ui/mention/composer-input';
 import { BotCollabIncomingRequestCard } from './bot-collab-approval-banner';
 import { BotCollabAttachments } from './bot-collab-attachments';
 import {
-  BotCollabSendError,
   formatBotCollabSendError,
+  formatColleagueSendBlock,
   isLongColleagueMessage,
   resendColleagueRequest,
   resolveColleagueSendBlock,
   resolveWorkspaceMemberDisplayName,
   sendColleagueRequest,
 } from './bot-collab-request-send';
-import {
-  BotCollabSendModeBanner,
-  formatCollabOutcomeCopy,
-  useCancelBotCollabRequest,
-} from './bot-collab-shared';
+import { useCancelBotCollabRequest, useSubmittingBotCollabRequests } from './bot-collab-actions';
+import { formatCollabOutcomeCopy } from './bot-collab-presentation';
+import { BotCollabSendModeBanner } from './bot-collab-send-bar';
 import { readBotThreadDraft, writeBotThreadDraft } from './bot-composer-draft';
 import {
   buildColleagueTimeline,
@@ -71,20 +66,21 @@ import {
 /** Entries mounted at first and added by each "show earlier". */
 const TIMELINE_PAGE = 60;
 
-export type ColleagueOutboxItem = {
+type ColleagueOutboxMessage = {
   readonly id: string;
   readonly kind: BotCollabRequestKind;
   readonly text: string;
   readonly attachments: readonly SessionAttachmentDraft[];
-  readonly state: 'sending' | 'failed';
-  readonly error?: string;
 };
+
+export type ColleagueOutboxItem = ColleagueOutboxMessage &
+  ({ readonly state: 'sending' } | { readonly state: 'failed'; readonly error: string });
 
 /** Messages still uploading or failed, by conversation; kept while the page is closed. */
 const colleagueOutboxAtom = atom<Readonly<Record<string, readonly ColleagueOutboxItem[]>>>({});
 
 type ConversationActions = {
-  readonly cancellingId: string | null;
+  readonly isCancelling: (requestId: string) => boolean;
   readonly onCancel: (request: BotCollabRequestDoc) => void;
   readonly onResend: (request: BotCollabRequestDoc) => void;
   readonly onRetryOutbox: (item: ColleagueOutboxItem) => void;
@@ -197,7 +193,7 @@ export function ColleagueConversationView({
         <Button
           size="small"
           variant="ghost"
-          disabled={actions.cancellingId === request.id}
+          disabled={actions.isCancelling(request.id)}
           onClick={() => actions.onCancel(request)}
         >
           {t('bot.collab.chat.withdraw', 'Withdraw')}
@@ -265,13 +261,9 @@ export function ColleagueConversationView({
         );
       case 'outcome': {
         const failed = request.status === 'failed';
-        const copy = formatCollabOutcomeCopy({
-          status: failed ? 'failed' : 'rejected',
+        const copy = formatCollabOutcomeCopy(request, {
           isIncoming: own,
           targetName: colleagueName,
-          rejectionReason: request.status === 'rejected' ? request.rejectionReason : undefined,
-          errorText: request.status === 'failed' ? request.error : undefined,
-          errorCode: request.status === 'failed' ? request.errorCode : undefined,
           t,
         });
         return (
@@ -326,11 +318,9 @@ export function ColleagueConversationView({
                   </span>
                 ) : (
                   <span {...stylex.props(styles.meta, styles.metaRow)} role="alert">
-                    {item.error
-                      ? t('bot.collab.chat.notSentReason', 'Not sent: {{reason}}', {
-                          reason: item.error,
-                        })
-                      : t('bot.collab.chat.notSent', 'Not sent')}
+                    {t('bot.collab.chat.notSentReason', 'Not sent: {{reason}}', {
+                      reason: item.error,
+                    })}
                     <Button
                       size="small"
                       variant="ghost"
@@ -390,7 +380,8 @@ export function ColleagueBotChat({
   const currentUserId = useWorkspaceLocalAccountId();
   const { members } = useWorkspaceMembers();
   const requests = useBotCollabRequestsWithHistory();
-  const { cancelRequest, cancellingId } = useCancelBotCollabRequest();
+  const { cancelRequest } = useCancelBotCollabRequest();
+  const submitting = useSubmittingBotCollabRequests();
 
   const conversationKey = `${workspaceId ?? ''}:${bot.id}`;
   const outbox = useAtomValue(colleagueOutboxAtom)[conversationKey] ?? NO_OUTBOX;
@@ -438,93 +429,64 @@ export function ColleagueBotChat({
     (files: File[]) => {
       if (files.length === 0) return;
       if (encrypted) {
-        toast.error(formatBotCollabSendError('encrypted_attachments', t));
+        toast.error(formatColleagueSendBlock('encrypted_attachments', t));
         return;
       }
-      const { images, attachments: others } = splitImageAndFileAttachments(files);
-      const next = [...attachments];
-      for (const file of [...images, ...others]) {
-        const type = images.includes(file) ? 'image' : 'file';
-        if (type === 'image' ? validateSessionImageFile(file) : validateSessionFile(file)) {
-          toast.error(t('scheduledMessage.invalidAttachment'), { description: file.name });
-          continue;
-        }
-        const max = type === 'image' ? SESSION_IMAGE_MAX_COUNT : SESSION_FILE_MAX_COUNT;
-        if (next.filter((item) => item.kind === type).length >= max) {
-          toast.error(t('scheduledMessage.attachmentLimit'));
-          break;
-        }
-        next.push({
-          id: crypto.randomUUID(),
-          kind: type,
-          source: file,
-          localSourcePath: getDroppedFileLocalPath(file) ?? undefined,
-          name: file.name,
-          mimeType: file.type,
-          lastModified: file.lastModified,
-        });
+      const { drafts, invalid, overLimit } = createAttachmentDrafts(files, attachments);
+      for (const file of invalid) {
+        toast.error(t('scheduledMessage.invalidAttachment'), { description: file.name });
       }
-      setAttachments(next);
+      if (overLimit) toast.error(t('scheduledMessage.attachmentLimit'));
+      setAttachments([...attachments, ...drafts]);
     },
     [attachments, encrypted, t]
   );
 
+  const updateOutbox = useCallback(
+    (change: (rows: readonly ColleagueOutboxItem[]) => ColleagueOutboxItem[]) =>
+      setOutboxes((all) => {
+        const { [conversationKey]: current = NO_OUTBOX, ...rest } = all;
+        const rows = change(current);
+        return rows.length > 0 ? { ...rest, [conversationKey]: rows } : rest;
+      }),
+    [conversationKey, setOutboxes]
+  );
+
   const deliver = useCallback(
-    async (item: ColleagueOutboxItem) => {
+    async (message: ColleagueOutboxMessage) => {
       if (!runtime || !currentUserId) return;
-      const update = (change: (rows: readonly ColleagueOutboxItem[]) => ColleagueOutboxItem[]) =>
-        setOutboxes((all) => {
-          const { [conversationKey]: current = NO_OUTBOX, ...rest } = all;
-          const rows = change(current);
-          return rows.length > 0 ? { ...rest, [conversationKey]: rows } : rest;
-        });
-      const patch = (change: Partial<ColleagueOutboxItem>) =>
-        update((rows) => rows.map((row) => (row.id === item.id ? { ...row, ...change } : row)));
-      update((rows) => [
-        ...rows.filter((row) => row.id !== item.id),
-        { ...item, state: 'sending', error: undefined },
+      // Uploads that finished are kept here, so a retry continues from them.
+      let current = message;
+      const show = (item: ColleagueOutboxItem) =>
+        updateOutbox((rows) => rows.map((row) => (row.id === item.id ? item : row)));
+      updateOutbox((rows) => [
+        ...rows.filter((row) => row.id !== message.id),
+        { ...message, state: 'sending' },
       ]);
       try {
         await sendColleagueRequest({
           runtime,
           targetBot: bot,
           toOwnerName: colleagueName,
-          kind: item.kind,
-          text: item.text,
-          attachments: item.attachments,
+          kind: message.kind,
+          text: message.text,
+          attachments: message.attachments,
           token,
           fromUserId: currentUserId,
           fromUserName: resolveWorkspaceMemberDisplayName(members, currentUserId),
           fromSessionId: ownBot.activeSessionId,
           fromBotId: ownBot.id,
-          // Uploads that finished are kept, so a retry continues from them.
-          onAttachments: (next) => patch({ attachments: next }),
+          onAttachments: (attachments) => {
+            current = { ...message, attachments };
+            show({ ...current, state: 'sending' });
+          },
         });
-        update((rows) => rows.filter((row) => row.id !== item.id));
+        updateOutbox((rows) => rows.filter((row) => row.id !== message.id));
       } catch (error) {
-        patch({
-          state: 'failed',
-          error:
-            error instanceof BotCollabSendError
-              ? formatBotCollabSendError(error.code, t)
-              : error instanceof Error
-                ? error.message
-                : String(error),
-        });
+        show({ ...current, state: 'failed', error: formatBotCollabSendError(error, t) });
       }
     },
-    [
-      bot,
-      colleagueName,
-      conversationKey,
-      currentUserId,
-      members,
-      ownBot,
-      runtime,
-      setOutboxes,
-      t,
-      token,
-    ]
+    [bot, colleagueName, currentUserId, members, ownBot, runtime, t, token, updateOutbox]
   );
 
   const handleSend = () => {
@@ -534,14 +496,13 @@ export function ColleagueBotChat({
       kind,
       text: text.trim(),
       attachments,
-      state: 'sending',
     });
     setText('');
     setAttachments([]);
   };
 
   const actions: ConversationActions = {
-    cancellingId,
+    isCancelling: (requestId) => submitting.has(requestId),
     onCancel: (request) => void cancelRequest(request),
     onResend: (request) => {
       const current: WorkspaceRuntime | null = store.get(activeWorkspaceRuntimeAtom);
@@ -552,12 +513,10 @@ export function ColleagueBotChat({
         })
       );
     },
-    onRetryOutbox: (item) => void deliver(item),
+    onRetryOutbox: ({ id, kind, text, attachments }) =>
+      void deliver({ id, kind, text, attachments }),
     onRemoveOutbox: (item) => {
-      setOutboxes((all) => ({
-        ...all,
-        [conversationKey]: (all[conversationKey] ?? []).filter((row) => row.id !== item.id),
-      }));
+      updateOutbox((rows) => rows.filter((row) => row.id !== item.id));
       // Back into the composer beside anything typed since, never discarded.
       setText((current) => [item.text, current].filter((part) => part.trim()).join('\n\n'));
       setAttachments((current) => [...item.attachments, ...current]);
@@ -646,7 +605,7 @@ export function ColleagueBotChat({
                 }}
               />
             }
-            statusMessage={blocked ? formatBotCollabSendError(blocked, t) : undefined}
+            statusMessage={blocked ? formatColleagueSendBlock(blocked, t) : undefined}
             primaryAction={
               <Button
                 type="button"

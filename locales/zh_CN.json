@@ -10051,7 +10051,6 @@
   "bot.collab.chat.resend": "重新发送",
   "bot.collab.chat.showEarlier": "显示更早的消息",
   "bot.collab.chat.sending": "正在发送…",
-  "bot.collab.chat.notSent": "未发送",
   "bot.collab.chat.notSentReason": "未发送：{{reason}}",
   "bot.collab.chat.editAgain": "修改",
   "bot.collab.personalReplyAction": "亲自回复",

@@ -62,6 +62,12 @@ export const toRequesterVisibleCollabStatus = (
 ): Exclude<BotCollabRequestStatus, 'draft_ready'> =>
   status === 'draft_ready' ? 'running' : status;
 
+/** A request as its sender may see it; the type leaves no private draft state to leak. */
+export type RequesterVisibleCollabRequest = Exclude<BotCollabRequestDoc, { status: 'draft_ready' }>;
+
+export const toRequesterView = (request: BotCollabRequestDoc): RequesterVisibleCollabRequest =>
+  request.status === 'draft_ready' ? { ...request, status: 'running' } : request;
+
 /** Why a run failed; `error` keeps the diagnostic text. */
 export const BOT_COLLAB_FAILURE_CODES = [
   'cancelled',
@@ -93,9 +99,9 @@ const AttachmentTextSchema = z.string().trim().min(1).max(1_024);
 
 /**
  * An attachment both people can read: bytes live in the relay store under the
- * sender's Session. Machine-local and encrypted references are refused, because
- * the other person's machine cannot open the first and an encrypted manifest
- * carries a file key that may only live in protected conversation content.
+ * sender's Session. Machine-local references are refused because the other person's
+ * machine cannot open them. Encrypted ones are not supported yet: a request row has no
+ * place for the key that opens the file.
  */
 export const BotCollabAttachmentSchema = z.discriminatedUnion('type', [
   z
@@ -358,6 +364,10 @@ export const BotCollabRequestActionSchema = z.discriminatedUnion('kind', [
 ]);
 
 export type BotCollabRequestAction = Readonly<z.infer<typeof BotCollabRequestActionSchema>>;
+
+type WithoutTarget<T> = T extends unknown ? Omit<T, 'toBotId' | 'requestId'> : never;
+/** What the owner decided, before it is addressed to one request. */
+export type BotCollabDecision = WithoutTarget<BotCollabRequestAction>;
 
 const VALID_STATUSES = new Set<string>(BOT_COLLAB_REQUEST_STATUSES);
 

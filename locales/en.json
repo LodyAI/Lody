@@ -10052,7 +10052,6 @@
   "bot.collab.chat.resend": "Send again",
   "bot.collab.chat.showEarlier": "Show earlier messages",
   "bot.collab.chat.sending": "Sending…",
-  "bot.collab.chat.notSent": "Not sent",
   "bot.collab.chat.notSentReason": "Not sent: {{reason}}",
   "bot.collab.chat.editAgain": "Edit",
   "bot.collab.personalReplyAction": "Reply myself",

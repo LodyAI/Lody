@@ -10055,7 +10055,6 @@
   "bot.collab.chat.resend": "重新傳送",
   "bot.collab.chat.showEarlier": "顯示更早的訊息",
   "bot.collab.chat.sending": "正在傳送…",
-  "bot.collab.chat.notSent": "未傳送",
   "bot.collab.chat.notSentReason": "未傳送：{{reason}}",
   "bot.collab.chat.editAgain": "修改",
   "bot.collab.personalReplyAction": "親自回覆",

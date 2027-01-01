@@ -27,7 +27,7 @@ type SharedFlockRoomEntry<TSnapshot> = {
   cancelled: boolean;
   loaded: boolean;
   snapshot: TSnapshot;
-  listeners: Set<(snapshot: TSnapshot) => void>;
+  listeners: Set<() => void>;
   teardown: Set<() => void>;
 };
 
@@ -62,7 +62,7 @@ function createKeyedSharedFlockRoomRegistry<TSnapshot>(spec: SharedFlockRoomSpec
     entry.loaded = true;
     entry.snapshot = next;
     for (const listener of entry.listeners) {
-      listener(next);
+      listener();
     }
   };
 
@@ -113,16 +113,11 @@ function createKeyedSharedFlockRoomRegistry<TSnapshot>(spec: SharedFlockRoomSpec
   };
 
   return {
-    empty: spec.empty,
-    peek(runtime: WorkspaceRuntime | null, docId: string | null): TSnapshot | null {
-      if (!runtime || !docId) return null;
-      return byRuntime.get(runtime)?.get(docId)?.snapshot ?? null;
-    },
-    acquire(
-      runtime: WorkspaceRuntime,
-      docId: string,
-      listener: (snapshot: TSnapshot) => void
-    ): { snapshot: TSnapshot; release: () => void } {
+    /** The room's latest value, or the empty one while nothing subscribes to it. */
+    peek: (runtime: WorkspaceRuntime, docId: string): TSnapshot =>
+      byRuntime.get(runtime)?.get(docId)?.snapshot ?? spec.empty,
+    /** Keeps the room open until the returned release runs. */
+    subscribe(runtime: WorkspaceRuntime, docId: string, listener: () => void): () => void {
       const runtimeMap = getRuntimeMap(runtime);
       let entry = runtimeMap.get(docId);
       if (!entry) {
@@ -141,28 +136,27 @@ function createKeyedSharedFlockRoomRegistry<TSnapshot>(spec: SharedFlockRoomSpec
       }
 
       const joined = entry;
+      // Its own identity, so one callback subscribed twice still counts twice.
+      const notify = () => listener();
       joined.refCount += 1;
-      joined.listeners.add(listener);
+      joined.listeners.add(notify);
 
       let released = false;
-      return {
-        snapshot: joined.snapshot,
-        release: () => {
-          if (released) return;
-          released = true;
-          joined.listeners.delete(listener);
-          joined.refCount -= 1;
-          if (joined.refCount > 0) return;
-          joined.cancelled = true;
-          clearTimeout(joined.retryTimer);
-          if (runtimeMap.get(docId) === joined) {
-            runtimeMap.delete(docId);
-          }
-          for (const stop of joined.teardown) {
-            stop();
-          }
-          joined.teardown.clear();
-        },
+      return () => {
+        if (released) return;
+        released = true;
+        joined.listeners.delete(notify);
+        joined.refCount -= 1;
+        if (joined.refCount > 0) return;
+        joined.cancelled = true;
+        clearTimeout(joined.retryTimer);
+        if (runtimeMap.get(docId) === joined) {
+          runtimeMap.delete(docId);
+        }
+        for (const stop of joined.teardown) {
+          stop();
+        }
+        joined.teardown.clear();
       };
     },
   };
@@ -215,91 +209,51 @@ const avatarsRooms = createKeyedSharedFlockRoomRegistry<Readonly<Record<string, 
   applyEvents: applyBotAvatarsFlockEvents,
 });
 
-export function peekBotWorkItemsRoom(
-  runtime: WorkspaceRuntime | null,
-  botId: BotId | null | undefined
-): Readonly<Record<string, BotWorkItemDoc>> | null {
-  if (!runtime || !botId) return null;
-  return (
-    botStateRooms.peek(runtime, getBotStateFlockDocId(runtime.workspaceId, botId))?.workItems ??
-    null
-  );
-}
+/**
+ * One lazily opened Bot room, readable at any time. Subscribing is what opens it, and the
+ * snapshot keeps its identity while its content is unchanged, so it can back
+ * `useSyncExternalStore` directly.
+ */
+export type BotRoom<TSnapshot> = {
+  readonly subscribe: (listener: () => void) => () => void;
+  readonly getSnapshot: () => TSnapshot;
+};
 
-export function acquireBotWorkItemsRoom(
+const botStateRoom = <TPart>(
   runtime: WorkspaceRuntime,
   botId: BotId,
-  listener: (items: Readonly<Record<string, BotWorkItemDoc>>) => void
-) {
-  let current: Readonly<Record<string, BotWorkItemDoc>> | null = null;
-  const lease = botStateRooms.acquire(
-    runtime,
-    getBotStateFlockDocId(runtime.workspaceId, botId),
-    ({ workItems }) => {
-      if (current === workItems) return;
-      current = workItems;
-      listener(workItems);
-    }
-  );
-  current = lease.snapshot.workItems;
-  return { snapshot: lease.snapshot.workItems, release: lease.release };
-}
+  select: (state: BotStateSnapshot) => TPart
+): BotRoom<TPart> => {
+  const docId = getBotStateFlockDocId(runtime.workspaceId, botId);
+  return {
+    subscribe: (listener) => botStateRooms.subscribe(runtime, docId, listener),
+    getSnapshot: () => select(botStateRooms.peek(runtime, docId)),
+  };
+};
 
-export function peekBotCollabHistoryRoom(
-  runtime: WorkspaceRuntime | null,
-  primaryBotId: BotId | null | undefined
-): Readonly<Record<string, BotCollabRequestDoc>> | null {
-  if (!runtime || !primaryBotId) return null;
-  return (
-    botStateRooms.peek(runtime, getBotStateFlockDocId(runtime.workspaceId, primaryBotId))
-      ?.collabHistory ?? null
-  );
-}
+export const botWorkItemsRoom = (runtime: WorkspaceRuntime, botId: BotId) =>
+  botStateRoom(runtime, botId, (state) => state.workItems);
 
 /** One person's saved requests, read from their own Primary Bot's state. */
-export function acquireBotCollabHistoryRoom(
-  runtime: WorkspaceRuntime,
-  primaryBotId: BotId,
-  listener: (history: Readonly<Record<string, BotCollabRequestDoc>>) => void
-) {
-  const lease = botStateRooms.acquire(
-    runtime,
-    getBotStateFlockDocId(runtime.workspaceId, primaryBotId),
-    ({ collabHistory }) => listener(collabHistory)
-  );
-  return { snapshot: lease.snapshot.collabHistory, release: lease.release };
-}
+export const botCollabHistoryRoom = (runtime: WorkspaceRuntime, primaryBotId: BotId) =>
+  botStateRoom(runtime, primaryBotId, (state) => state.collabHistory);
 
-export function peekBotRequestsRoom(
-  runtime: WorkspaceRuntime | null
-): Readonly<Record<string, Readonly<Record<string, BotCollabRequestDoc>>>> | null {
-  if (!runtime) return null;
-  return collabRequestsRooms.peek(runtime, getBotRequestsFlockDocId(runtime.workspaceId));
-}
+export const botRequestsRoom = (
+  runtime: WorkspaceRuntime
+): BotRoom<Readonly<Record<string, Readonly<Record<string, BotCollabRequestDoc>>>>> => {
+  const docId = getBotRequestsFlockDocId(runtime.workspaceId);
+  return {
+    subscribe: (listener) => collabRequestsRooms.subscribe(runtime, docId, listener),
+    getSnapshot: () => collabRequestsRooms.peek(runtime, docId),
+  };
+};
 
-export function acquireBotRequestsRoom(
-  runtime: WorkspaceRuntime,
-  listener: (
-    requestsByBot: Readonly<Record<string, Readonly<Record<string, BotCollabRequestDoc>>>>
-  ) => void
-) {
-  return collabRequestsRooms.acquire(
-    runtime,
-    getBotRequestsFlockDocId(runtime.workspaceId),
-    listener
-  );
-}
-
-export function peekBotAvatarsRoom(
-  runtime: WorkspaceRuntime | null
-): Readonly<Record<string, BotAvatarRow>> | null {
-  if (!runtime) return null;
-  return avatarsRooms.peek(runtime, getBotAvatarsFlockDocId(runtime.workspaceId));
-}
-
-export function acquireBotAvatarsRoom(
-  runtime: WorkspaceRuntime,
-  listener: (avatars: Readonly<Record<string, BotAvatarRow>>) => void
-) {
-  return avatarsRooms.acquire(runtime, getBotAvatarsFlockDocId(runtime.workspaceId), listener);
-}
+export const botAvatarsRoom = (
+  runtime: WorkspaceRuntime
+): BotRoom<Readonly<Record<string, BotAvatarRow>>> => {
+  const docId = getBotAvatarsFlockDocId(runtime.workspaceId);
+  return {
+    subscribe: (listener) => avatarsRooms.subscribe(runtime, docId, listener),
+    getSnapshot: () => avatarsRooms.peek(runtime, docId),
+  };
+};

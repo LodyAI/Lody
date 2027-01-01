@@ -10201,7 +10201,6 @@
   "bot.collab.chat.resend": "Отправить снова",
   "bot.collab.chat.showEarlier": "Показать более ранние сообщения",
   "bot.collab.chat.sending": "Отправка…",
-  "bot.collab.chat.notSent": "Не отправлено",
   "bot.collab.chat.notSentReason": "Не отправлено: {{reason}}",
   "bot.collab.chat.editAgain": "Изменить",
   "bot.collab.personalReplyAction": "Ответить самостоятельно",

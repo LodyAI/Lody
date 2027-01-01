@@ -10055,7 +10055,6 @@
   "bot.collab.chat.resend": "Renvoyer",
   "bot.collab.chat.showEarlier": "Afficher les messages précédents",
   "bot.collab.chat.sending": "Envoi…",
-  "bot.collab.chat.notSent": "Non envoyé",
   "bot.collab.chat.notSentReason": "Non envoyé : {{reason}}",
   "bot.collab.chat.editAgain": "Modifier",
   "bot.collab.personalReplyAction": "Répondre moi-même",

@@ -6,7 +6,7 @@ import {
   canManageWorkspaceBot,
   listBotCollabContextMessages,
   resolveBotCollabRequestKind,
-  type BotCollabRequestAction,
+  type BotCollabDecision,
   type BotCollabRequestDoc,
   type WorkspaceBot,
 } from '@lody/shared';
@@ -18,7 +18,7 @@ import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, radius, space, text as textScale } from '@lody/ui/tokens/scales.stylex';
 import { useAtomValue } from 'jotai';
 import { Bell, Check, Eye, Reply, Send, ShieldAlert, X } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { currentWorkspaceIdAtom } from '@/atoms';
 import {
@@ -27,9 +27,9 @@ import {
 } from '@/hooks/use-workspace-bots-catalog';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
-import { resolveWorkspaceMemberDisplayName } from './bot-collab-request-send';
+import { useSendBotCollabAction, useSubmittingBotCollabRequests } from './bot-collab-actions';
 import { BotCollabAttachments } from './bot-collab-attachments';
-import { useIsBotCollabRequestSubmitting, useSendBotCollabAction } from './bot-collab-shared';
+import { collabSenderName } from './bot-collab-presentation';
 import { botSurface } from './bot-surface';
 
 const styles = stylex.create({
@@ -150,6 +150,12 @@ function TextTooLong({ excess }: { excess: number }) {
   );
 }
 
+type DraftState =
+  | { readonly kind: 'loading' }
+  | { readonly kind: 'unavailable' }
+  /** `truncated`: only the opening is shown, and sending delivers the whole draft. */
+  | { readonly kind: 'ready'; readonly text: string; readonly truncated: boolean };
+
 export function BotCollabIncomingRequestCard({
   bot,
   request,
@@ -163,101 +169,58 @@ export function BotCollabIncomingRequestCard({
   embedded?: boolean;
 }) {
   const { t } = useTranslation();
-  const submitting = useIsBotCollabRequestSubmitting(request.id);
+  const submitting = useSubmittingBotCollabRequests().has(request.id);
   const contextCount = useBotCollabContextCount(request);
   const sendBotAction = useSendBotCollabAction();
   const [pendingView, setPendingView] = useState<'decide' | 'reply' | 'decline'>('decide');
   const [ownerNote, setOwnerNote] = useState('');
   const [rejectReason, setRejectReason] = useState('');
-  const [showReplyInput, setShowReplyInput] = useState(false);
   const [replyText, setReplyText] = useState('');
-  const [draftText, setDraftText] = useState('');
-  const [draftLoaded, setDraftLoaded] = useState(false);
-  const [draftTruncated, setDraftTruncated] = useState(false);
-  const [draftError, setDraftError] = useState<string | null>(null);
+  const [draft, setDraft] = useState<DraftState>({ kind: 'loading' });
 
-  const sendAction = useCallback(
-    (action: BotCollabRequestAction) => sendBotAction(bot, action),
-    [bot, sendBotAction]
+  const decide = useCallback(
+    (decision: BotCollabDecision) => sendBotAction(bot, request.id, decision),
+    [bot, request.id, sendBotAction]
   );
 
-  const fetchDraft = useCallback(async () => {
-    setDraftError(null);
-    const reply = await sendAction({
-      kind: 'read_draft',
-      toBotId: bot.id,
-      requestId: request.id,
-    });
-    if (reply?.draftReplyText !== undefined) {
-      setDraftText(reply.draftReplyText);
-      setDraftTruncated(reply.draftTruncated === true);
-      setDraftLoaded(true);
-    } else {
-      setDraftError(t('bot.collab.draftLoadFailed', 'Could not load the draft. Please try again.'));
-    }
-  }, [bot.id, request.id, sendAction, t]);
+  const loadDraft = useCallback(async () => {
+    setDraft({ kind: 'loading' });
+    const reply = await decide({ kind: 'read_draft' });
+    setDraft(
+      reply?.draftReplyText === undefined
+        ? { kind: 'unavailable' }
+        : {
+            kind: 'ready',
+            text: reply.draftReplyText,
+            truncated: reply.draftTruncated === true,
+          }
+    );
+  }, [decide]);
 
+  // Once per draft: an edited text must survive a re-render, and a failure waits for Retry.
+  const loadedDraftRef = useRef<string | null>(null);
   useEffect(() => {
-    if (request.status === 'draft_ready' && !draftLoaded && !draftError) {
-      void fetchDraft();
-    }
-  }, [draftError, draftLoaded, fetchDraft, request.status]);
+    if (request.status !== 'draft_ready') return;
+    const draftId = `${request.id}:${request.executionSessionId}`;
+    if (loadedDraftRef.current === draftId) return;
+    loadedDraftRef.current = draftId;
+    void loadDraft();
+  }, [loadDraft, request]);
 
-  const hasNote = ownerNote.trim().length > 0;
-  const noteExcess = ownerNote.trim().length - BOT_COLLAB_REQUEST_OWNER_NOTE_MAX_CHARS;
-  const replyExcess = replyText.trim().length - BOT_COLLAB_REQUEST_REPLY_MAX_CHARS;
+  const note = ownerNote.trim();
+  const hasNote = note.length > 0;
+  const noteExcess = note.length - BOT_COLLAB_REQUEST_OWNER_NOTE_MAX_CHARS;
+  const reply = replyText.trim();
+  const replyExcess = reply.length - BOT_COLLAB_REQUEST_REPLY_MAX_CHARS;
 
-  const handleApprove = (reviewBeforeSend: boolean) =>
-    sendAction({
-      kind: 'approve',
-      toBotId: bot.id,
-      requestId: request.id,
-      reviewBeforeSend,
-      ...(hasNote ? { ownerNote: ownerNote.trim() } : {}),
-    });
-
-  const handlePersonalReply = () =>
-    sendAction({
-      kind: 'reply',
-      toBotId: bot.id,
-      requestId: request.id,
-      replyText: replyText.trim(),
-    });
-
-  const handleAcknowledge = (directReply?: string) =>
-    sendAction({
-      kind: 'acknowledge',
-      toBotId: bot.id,
-      requestId: request.id,
-      ...(directReply?.trim() ? { replyText: directReply.trim() } : {}),
-    });
-
-  const handleReject = () =>
-    sendAction({
-      kind: 'reject',
-      toBotId: bot.id,
-      requestId: request.id,
-      ...(rejectReason.trim() ? { reason: rejectReason.trim() } : {}),
-    });
-
-  const handleSendDraft = () => {
-    const replyText = draftText.trim();
-    if (!replyText) return;
-    return sendAction({
-      kind: 'send_draft',
-      toBotId: bot.id,
-      requestId: request.id,
-      // Only its opening is shown, so the host sends the draft it holds, unchanged.
-      ...(draftTruncated ? {} : { replyText }),
-    });
+  const approve = (reviewBeforeSend: boolean) =>
+    void decide({ kind: 'approve', reviewBeforeSend, ...(hasNote ? { ownerNote: note } : {}) });
+  const acknowledge = (withReply: boolean) =>
+    void decide({ kind: 'acknowledge', ...(withReply && reply ? { replyText: reply } : {}) });
+  const reject = () => {
+    const reason = rejectReason.trim();
+    void decide({ kind: 'reject', ...(reason ? { reason } : {}) });
   };
-
-  const handleCancelDraft = () =>
-    sendAction({
-      kind: 'cancel_draft',
-      toBotId: bot.id,
-      requestId: request.id,
-    });
 
   const requestKind = resolveBotCollabRequestKind(request);
   const isNotify = requestKind === 'notify';
@@ -330,16 +293,16 @@ export function BotCollabIncomingRequestCard({
         </div>
       ) : request.status === 'pending' && isNotify ? (
         <>
-          {showReplyInput ? (
+          {pendingView === 'reply' ? (
             <Input
               type="text"
               size="small"
               value={replyText}
               onChange={(e) => setReplyText(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && replyText.trim()) {
+                if (e.key === 'Enter' && reply) {
                   e.preventDefault();
-                  void handleAcknowledge(replyText);
+                  acknowledge(true);
                 }
               }}
               placeholder={t('bot.collab.replyPlaceholder', 'Write a reply…')}
@@ -347,13 +310,13 @@ export function BotCollabIncomingRequestCard({
             />
           ) : null}
           <div {...stylex.props(styles.actions)}>
-            {showReplyInput ? (
+            {pendingView === 'reply' ? (
               <>
                 <Button
                   size="small"
                   variant="ghost"
                   onClick={() => {
-                    setShowReplyInput(false);
+                    setPendingView('decide');
                     setReplyText('');
                   }}
                 >
@@ -362,8 +325,8 @@ export function BotCollabIncomingRequestCard({
                 <Button
                   size="small"
                   variant="primary"
-                  disabled={!replyText.trim()}
-                  onClick={() => void handleAcknowledge(replyText)}
+                  disabled={!reply}
+                  onClick={() => acknowledge(true)}
                 >
                   <Send size={13} aria-hidden="true" />
                   {t('bot.collab.sendReplyAction', 'Send')}
@@ -371,11 +334,11 @@ export function BotCollabIncomingRequestCard({
               </>
             ) : (
               <>
-                <Button size="small" variant="ghost" onClick={() => setShowReplyInput(true)}>
+                <Button size="small" variant="ghost" onClick={() => setPendingView('reply')}>
                   <Reply size={13} aria-hidden="true" />
                   {t('bot.collab.replyAction', 'Reply')}
                 </Button>
-                <Button size="small" variant="primary" onClick={() => void handleAcknowledge()}>
+                <Button size="small" variant="primary" onClick={() => acknowledge(false)}>
                   <Check size={13} aria-hidden="true" />
                   {t('bot.collab.acknowledgeAction', 'Got it')}
                 </Button>
@@ -402,8 +365,8 @@ export function BotCollabIncomingRequestCard({
             <Button
               size="small"
               variant="primary"
-              disabled={!replyText.trim() || replyExcess > 0}
-              onClick={() => void handlePersonalReply()}
+              disabled={!reply || replyExcess > 0}
+              onClick={() => void decide({ kind: 'reply', replyText: reply })}
             >
               <Send size={13} aria-hidden="true" />
               {t('bot.collab.sendReplyAction', 'Send')}
@@ -425,7 +388,7 @@ export function BotCollabIncomingRequestCard({
             <Button size="small" variant="ghost" onClick={() => setPendingView('decide')}>
               {t('common.cancel', 'Cancel')}
             </Button>
-            <Button size="small" variant="primary" onClick={() => void handleReject()}>
+            <Button size="small" variant="primary" onClick={reject}>
               <X size={13} aria-hidden="true" />
               {t('bot.collab.declineAction', 'Decline')}
             </Button>
@@ -471,7 +434,7 @@ export function BotCollabIncomingRequestCard({
                 size="small"
                 variant={hasNote ? 'primary' : 'secondary'}
                 disabled={noteExcess > 0}
-                onClick={() => void handleApprove(true)}
+                onClick={() => approve(true)}
               >
                 <Eye size={13} aria-hidden="true" />
                 {t('bot.collab.draftFirstAction', 'Draft first')}
@@ -480,7 +443,7 @@ export function BotCollabIncomingRequestCard({
                 size="small"
                 variant={hasNote ? 'secondary' : 'primary'}
                 disabled={noteExcess > 0}
-                onClick={() => void handleApprove(false)}
+                onClick={() => approve(false)}
               >
                 <Check size={13} aria-hidden="true" />
                 {t('bot.collab.approveAndReplyAction', 'Allow')}
@@ -495,14 +458,16 @@ export function BotCollabIncomingRequestCard({
         </div>
       ) : (
         <>
-          {draftError ? (
+          {draft.kind === 'unavailable' ? (
             <div {...stylex.props(styles.runningRow)}>
-              <span>{draftError}</span>
-              <Button size="small" variant="secondary" onClick={() => void fetchDraft()}>
+              <span>
+                {t('bot.collab.draftLoadFailed', 'Could not load the draft. Please try again.')}
+              </span>
+              <Button size="small" variant="secondary" onClick={() => void loadDraft()}>
                 {t('common.retry', 'Retry')}
               </Button>
             </div>
-          ) : !draftLoaded ? (
+          ) : draft.kind === 'loading' ? (
             <div {...stylex.props(styles.runningRow)}>
               <Spinner size="small" />
               <span>{t('bot.collab.loadingDraft', 'Loading draft…')}</span>
@@ -510,15 +475,15 @@ export function BotCollabIncomingRequestCard({
           ) : (
             <>
               <Textarea
-                value={draftText}
-                readOnly={draftTruncated}
-                onChange={(e) => setDraftText(e.target.value)}
+                value={draft.text}
+                readOnly={draft.truncated}
+                onChange={(e) => setDraft({ ...draft, text: e.target.value })}
                 aria-label={t('bot.collab.draftEditorLabel', 'Reply draft to send')}
                 resize="vertical"
                 xstyle={styles.draftTextarea}
               />
               <div {...stylex.props(styles.privacyHint)}>
-                {draftTruncated
+                {draft.truncated
                   ? t(
                       'bot.collab.draftTruncatedHint',
                       'This draft is too long to edit here. Sending delivers all of it.'
@@ -526,15 +491,25 @@ export function BotCollabIncomingRequestCard({
                   : t('bot.collab.draftPrivacyHint', 'Only you can see this until you send it.')}
               </div>
               <div {...stylex.props(styles.actions)}>
-                <Button size="small" variant="ghost" onClick={() => void handleCancelDraft()}>
+                <Button
+                  size="small"
+                  variant="ghost"
+                  onClick={() => void decide({ kind: 'cancel_draft' })}
+                >
                   <X size={13} aria-hidden="true" />
                   {t('bot.collab.discardDraftAction', 'Discard & decline')}
                 </Button>
                 <Button
                   size="small"
                   variant="primary"
-                  disabled={!draftText.trim()}
-                  onClick={() => void handleSendDraft()}
+                  disabled={!draft.text.trim()}
+                  onClick={() =>
+                    void decide({
+                      kind: 'send_draft',
+                      // Only its opening is shown, so the host sends the draft it holds.
+                      ...(draft.truncated ? {} : { replyText: draft.text.trim() }),
+                    })
+                  }
                 >
                   <Send size={13} aria-hidden="true" />
                   {t('bot.collab.sendDraftAction', 'Send reply to {{name}}', {
@@ -581,16 +556,12 @@ export function BotCollabApprovalBanner({ bot }: BotCollabApprovalBannerProps) {
   return (
     <div {...stylex.props(styles.stack)} data-testid="bot-collab-approval-banner">
       {activeIncoming.map((req) => {
-        const requesterName =
-          resolveWorkspaceMemberDisplayName(members, req.fromUserId) ||
-          req.fromUserName?.trim() ||
-          req.fromUserId;
         return (
           <BotCollabIncomingRequestCard
             key={req.id}
             bot={bot}
             request={req}
-            requesterName={requesterName}
+            requesterName={collabSenderName(members, req)}
           />
         );
       })}

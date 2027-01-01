@@ -18,6 +18,7 @@ import {
   type WorkspaceId,
 } from '@lody/shared';
 import {
+  isOwnPrimaryBotSession,
   useBotProfileForSession,
   useWorkspaceBotsCatalog,
 } from '@/hooks/use-workspace-bots-catalog';
@@ -137,14 +138,9 @@ import {
 } from '@/components/mentions/mention-bot-source';
 import { BotComposerReplyBanner } from './bot-reply-ui';
 import { BotCollabApprovalBanner } from './bot-collab-approval-banner';
-import {
-  BotCollabMultipleTargetsHint,
-  BotCollabSendModeBanner,
-  isOwnPrimaryBotSession,
-} from './bot-collab-shared';
+import { BotCollabMultipleTargetsHint, BotCollabSendModeBanner } from './bot-collab-send-bar';
 import {
   appendDirectRequestCard,
-  BotCollabSendError,
   formatBotCollabSendError,
   isLongColleagueMessage,
   readDirectColleagueMessage,
@@ -884,10 +880,7 @@ export const BotChatSurface = memo(
             return true;
           } catch (error) {
             toast.error(t('bot.collab.sendFailed', 'Failed to send request'), {
-              description:
-                error instanceof BotCollabSendError
-                  ? formatBotCollabSendError(error.code, t)
-                  : getErrorMessage(error),
+              description: formatBotCollabSendError(error, t),
             });
             return false;
           }
