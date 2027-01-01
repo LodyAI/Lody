@@ -687,6 +687,12 @@ test('main desktop cloud: plaintext workspace Roost login, sidebar, history, sen
     await expect.poll(() => existsSync(join(stopBarrier, 'entered')), { timeout: 30000 }).toBe(true)
     const stopAcpSessionId = (await readFile(join(stopBarrier, 'entered'), 'utf8')).trim()
     expect(stopAcpSessionId.length).toBeGreaterThan(0)
+    // Wait until the new turn's streaming assistant chunk renders so activeAssistantTurnId
+    // is populated (avoiding the early-Stop race where resolveSessionStopAction falls back
+    // to the previous finished turn's assistant ID and stopTurn's 'stale' outcome is ignored).
+    await expect(openedViewport.getByText('Hold started.', { exact: false })).toHaveCount(2, {
+      timeout: 20000
+    })
     await expect(stopButton).toBeVisible({ timeout: 15000 })
     await stopButton.click()
     await expect(stopButton).toBeHidden({ timeout: 25000 })
@@ -792,6 +798,209 @@ test('main desktop cloud: plaintext workspace Roost login, sidebar, history, sen
   } catch (error) {
     failed = true
     await d.saveFailureArtifacts('failure-cloud-roost')
+    throw error
+  } finally {
+    await d.dispose(failed)
+  }
+})
+
+test('main desktop cloud: legacy historyBackend=loro session coexists with Roost, opens, sends, replies, and persists across cold restart', async () => {
+  const d = await createPlaintextCloudDesktop()
+  let failed = false
+  try {
+    // 1. Sign in with Roost enabled and create a companion Roost session in the workspace.
+    const page = await d.signInAndOpenWorkspace({ roost: true })
+    const { projectName } = await d.configure()
+
+    const composer = page.locator(COMPOSER_SELECTOR).first()
+    const sendButton = page.getByTestId('composer-send')
+
+    const roostToken = `cloud-companion-roost-${randomUUID()}`
+    await composer.fill(`[MARK:${roostToken}]`)
+    await expect(sendButton).toBeEnabled({ timeout: 15000 })
+    await sendButton.click()
+
+    await expect
+      .poll(() => routePath(page), { timeout: 30000 })
+      .toMatch(new RegExp(`^/${d.workspaceSlug}/sessions/[^/]+$`, 'u'))
+    const roostSessionId = routePath(page).split('/').at(-1)!
+    const viewport = page.locator('[data-conversation-scroll-engine]')
+    await expect(
+      viewport.getByText(`Echo: [MARK:${roostToken}]`, { exact: false }).first()
+    ).toBeVisible({ timeout: 30000 })
+
+    // 2. Disable Roost creation temporarily to create a real legacy historyBackend=loro session
+    //    in the exact same plaintext cloud workspace.
+    await d.presetPage({ roost: false })
+    await page.waitForFunction(
+      () =>
+        (
+          window as unknown as {
+            __LODY_E2E_BRIDGE__?: { getState: () => { runtimeReady?: boolean } }
+          }
+        ).__LODY_E2E_BRIDGE__?.getState().runtimeReady,
+      undefined,
+      { timeout: 45000 }
+    )
+    await d.bridge('navigate', `/${d.workspaceSlug}/chat`)
+    await expect
+      .poll(() => d.bridge('getState'), { timeout: 45000 })
+      .toMatchObject({ workspaceId: d.workspaceId, runtimeReady: true })
+
+    const pick = page.getByRole('button', { name: 'Select a project' })
+    if (await pick.isVisible().catch(() => false)) {
+      await pick.click()
+      await page.getByPlaceholder('Search projects').fill(projectName)
+      await page.getByText(projectName, { exact: true }).first().click({ timeout: 5000 })
+    }
+    await expect(page.getByRole('button', { name: projectName, exact: true })).toBeVisible({
+      timeout: 15000
+    })
+
+    const legacyFirstToken = `cloud-legacy-loro-first-${randomUUID()}`
+    await expect(composer).toBeEditable({ timeout: 20000 })
+    await composer.fill(`[MARK:${legacyFirstToken}]`)
+    await expect(sendButton).toBeEnabled({ timeout: 15000 })
+    await sendButton.click()
+
+    await expect
+      .poll(() => routePath(page), { timeout: 30000 })
+      .toMatch(new RegExp(`^/${d.workspaceSlug}/sessions/[^/]+$`, 'u'))
+    const loroSessionId = routePath(page).split('/').at(-1)!
+    expect(loroSessionId).not.toBe(roostSessionId)
+    await expect(
+      page
+        .locator('[data-conversation-scroll-engine]')
+        .getByText(`Echo: [MARK:${legacyFirstToken}]`, { exact: false })
+        .first()
+    ).toBeVisible({ timeout: 30000 })
+
+    // 3. Re-enable Roost (normal Lody Next mode), reload, open the existing legacy Loro session,
+    //    and confirm history renders and a follow-up send receives a live ACP reply.
+    await d.presetPage({ roost: true })
+    await page.waitForFunction(
+      () =>
+        (
+          window as unknown as {
+            __LODY_E2E_BRIDGE__?: { getState: () => { runtimeReady?: boolean } }
+          }
+        ).__LODY_E2E_BRIDGE__?.getState().runtimeReady,
+      undefined,
+      { timeout: 45000 }
+    )
+    await d.bridge('navigate', `/${d.workspaceSlug}/chat`)
+    await expect
+      .poll(() => d.bridge('getState'), { timeout: 45000 })
+      .toMatchObject({ workspaceId: d.workspaceId, runtimeReady: true })
+
+    const projectGroup = page
+      .locator('[data-local-project-sortable-id]')
+      .filter({ hasText: projectName })
+      .first()
+    await expect(projectGroup).toBeVisible({ timeout: 25000 })
+    await expect(projectGroup.getByText('Synthetic Session Title', { exact: false })).toHaveCount(
+      2,
+      { timeout: 25000 }
+    )
+
+    await navigateToSession(page, d, loroSessionId)
+    const loroViewport = page.locator('[data-conversation-scroll-engine]')
+    await expect(
+      loroViewport.getByText(`Echo: [MARK:${legacyFirstToken}]`, { exact: false }).first()
+    ).toBeVisible({ timeout: 30000 })
+
+    const eventsBeforeFollowup = (await readAcpEvents(d.acpEventLogPath)).length
+    const legacyFollowupToken = `cloud-legacy-loro-followup-${randomUUID()}`
+    await composer.fill(`[MARK:${legacyFollowupToken}]`)
+    await expect(sendButton).toBeEnabled({ timeout: 15000 })
+    await sendButton.click()
+
+    await expect(
+      loroViewport.getByText(`Echo: [MARK:${legacyFollowupToken}]`, { exact: false }).first()
+    ).toBeVisible({ timeout: 30000 })
+    await expect
+      .poll(
+        async () => {
+          const events = (await readAcpEvents(d.acpEventLogPath)).slice(eventsBeforeFollowup)
+          return (
+            events.some(
+              (row) => row.event === 'prompt-start' && row.marker === legacyFollowupToken
+            ) &&
+            events.some((row) => row.event === 'prompt-end' && row.marker === legacyFollowupToken)
+          )
+        },
+        { timeout: 25000 }
+      )
+      .toBe(true)
+
+    // Verify companion Roost session still opens on canonical path without roost* fallback.
+    const traceBeforeRoostOpen = (await readDaemonTrace(d.dataDir)).length
+    await navigateToSession(page, d, roostSessionId)
+    await expect(
+      page
+        .locator('[data-conversation-scroll-engine]')
+        .getByText(`Echo: [MARK:${roostToken}]`, { exact: false })
+        .first()
+    ).toBeVisible({ timeout: 30000 })
+    const roostOpenTrace = (await readDaemonTrace(d.dataDir)).slice(traceBeforeRoostOpen)
+    expect(findForbiddenRoostFallbackRpcs(roostOpenTrace, roostSessionId)).toEqual([])
+
+    // 4. Cold restart against the exact same dataDir/profileDir and verify both sessions persist.
+    await closeDesktopApp(d.app!)
+    d.app = undefined
+
+    const restartedPage = await d.launch()
+    await restartedPage.waitForFunction(
+      () =>
+        (
+          window as unknown as {
+            __LODY_E2E_BRIDGE__?: { getState: () => { runtimeReady?: boolean } }
+          }
+        ).__LODY_E2E_BRIDGE__?.getState().runtimeReady,
+      undefined,
+      { timeout: 45000 }
+    )
+    await d.bridge('navigate', `/${d.workspaceSlug}/chat`)
+    await expect
+      .poll(() => d.bridge('getState'), { timeout: 45000 })
+      .toMatchObject({ workspaceId: d.workspaceId, runtimeReady: true })
+
+    await navigateToSession(restartedPage, d, loroSessionId)
+    const restartedLoroViewport = restartedPage.locator('[data-conversation-scroll-engine]')
+    await expect(
+      restartedLoroViewport.getByText(`Echo: [MARK:${legacyFirstToken}]`, { exact: false }).first()
+    ).toBeVisible({ timeout: 30000 })
+    await expect(
+      restartedLoroViewport
+        .getByText(`Echo: [MARK:${legacyFollowupToken}]`, { exact: false })
+        .first()
+    ).toBeVisible({ timeout: 30000 })
+
+    const traceBeforeRoostRestart = (await readDaemonTrace(d.dataDir)).length
+    await navigateToSession(restartedPage, d, roostSessionId)
+    await expect(
+      restartedPage
+        .locator('[data-conversation-scroll-engine]')
+        .getByText(`Echo: [MARK:${roostToken}]`, { exact: false })
+        .first()
+    ).toBeVisible({ timeout: 30000 })
+    const roostRestartTrace = (await readDaemonTrace(d.dataDir)).slice(traceBeforeRoostRestart)
+    expect(findForbiddenRoostFallbackRpcs(roostRestartTrace, roostSessionId)).toEqual([])
+
+    const allMethods = Array.from(
+      new Set(parseRpcCompleted(await readDaemonTrace(d.dataDir)).map((e) => e.method))
+    ).sort()
+    console.log(
+      `[main-desktop-cloud] legacy-loro+roost rpcs=${allMethods.join(',')} roost=${roostSessionId} loro=${loroSessionId}`
+    )
+    expect(allMethods).toEqual(expect.arrayContaining(['workspace/attach', 'view/watch']))
+
+    expect(d.pageErrors).toEqual([])
+    expect(d.reactErrors).toEqual([])
+    expect(d.canonicalBusyErrors).toEqual([])
+  } catch (error) {
+    failed = true
+    await d.saveFailureArtifacts('failure-cloud-legacy-loro')
     throw error
   } finally {
     await d.dispose(failed)
