@@ -3356,3 +3356,92 @@ test('Phase 3F createWorkspaceCommandTransport speaks all 27 domain commands wit
   srv.assertNoLegacyWireTraffic()
   srv.close()
 })
+
+test('createWorkspaceDataTransport probes unsupported view kinds once per client and never caches non-unsupported errors', async () => {
+  const srv = setupBridge()
+  const wasm = createHarnessWasm()
+  let flockCalls = 0
+  let catalogCalls = 0
+  let catalogShouldFailUnauthorized = true
+  srv.setHandler((msg) => {
+    if (msg.method === METHOD_WORKSPACE_ATTACH) {
+      srv.reply(msg.id, {
+        scopeId: 55,
+        workspaceId: 'ws_cloud_cache',
+        machineId: 'm-1',
+        userId: 'u-1',
+        capabilities: {
+          history: true,
+          inputSubmit: true,
+          inputReceipt: true,
+          turnStop: true,
+          pageReplace: true
+        }
+      })
+      return
+    }
+    if (msg.method === METHOD_WATCH_CLOSE) {
+      srv.reply(msg.id, { closed: true })
+      return
+    }
+    if (msg.method === METHOD_VIEW_WATCH) {
+      const kind = msg.params?.query?.kind
+      if (kind === 'machineFlock') {
+        flockCalls += 1
+        srv.replyError(msg.id, -32005, 'unsupported', { code: 'unsupported' })
+        return
+      }
+      if (kind === 'workspaceCatalog') {
+        catalogCalls += 1
+        if (catalogShouldFailUnauthorized) {
+          catalogShouldFailUnauthorized = false
+          srv.replyError(msg.id, -32006, 'unauthorized', { code: 'unauthorized' })
+          return
+        }
+        srv.reply(msg.id, {
+          scopeId: 55,
+          page: makeWirePage(1, [], { consistency: 'live' })
+        })
+        return
+      }
+    }
+    srv.reply(msg.id, {})
+  })
+
+  const client = createCanonicalWorkspaceClient({
+    bridge: srv.bridge,
+    wasm,
+    workspaceId: 'ws_cloud_cache'
+  })
+  await client.attach()
+  const data = client.createWorkspaceDataTransport()
+
+  const results = await Promise.allSettled([
+    data.watchMachineFlock('m-1', ['agentConfig'], () => {}),
+    data.watchMachineFlock('m-1', undefined, () => {}),
+    data.watchMachineFlock('m-2', ['agentConfig'], () => {})
+  ])
+  for (const res of results) {
+    assert.equal(res.status, 'rejected')
+    assert.ok(res.reason instanceof CanonicalClientError)
+    assert.equal(res.reason.code, 'unsupported')
+  }
+  assert.equal(flockCalls, 1)
+
+  await assert.rejects(
+    () => client.createWorkspaceDataTransport().watchMachineFlock('m-1', undefined, () => {}),
+    (err) => err instanceof CanonicalClientError && err.code === 'unsupported'
+  )
+  assert.equal(flockCalls, 1)
+
+  await assert.rejects(
+    () => data.watchWorkspaceCatalog(() => {}),
+    (err) => err instanceof CanonicalClientError && err.code === 'unauthorized'
+  )
+  assert.equal(catalogCalls, 1)
+  const wCat = await data.watchWorkspaceCatalog(() => {})
+  assert.equal(catalogCalls, 2)
+  await wCat.close()
+
+  srv.close()
+})

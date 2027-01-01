@@ -74,6 +74,10 @@ export interface ViewTransportDeps {
     callOptions?: CanonicalCallOptions
   ) => Promise<NextSessionFactsResult | null>
   readonly executeCanonicalCommand: ExecuteCanonicalCommandFn
+  readonly dataViewCapabilityCache?: {
+    readonly unsupportedKinds: Set<string>
+    readonly pendingProbes: Map<string, Promise<void>>
+  }
 }
 
 export function createCanonicalHistoryTransport(
@@ -279,25 +283,73 @@ export function createCanonicalNavigationTransport(
 export function createCanonicalWorkspaceDataTransport(
   deps: ViewTransportDeps
 ): CanonicalWorkspaceDataTransport {
-  const { workspaceId, watch, readPage } = deps
+  const { workspaceId, watch, readPage, dataViewCapabilityCache } = deps
+  const isUnsupportedErr = (err: unknown): boolean => {
+    if (!err || typeof err !== 'object') return false
+    const rec = err as { code?: unknown; data?: { code?: unknown } }
+    return (
+      rec.code === 'unsupported' ||
+      rec.code === -32601 ||
+      (rec.code === -32005 && (!rec.data?.code || rec.data.code === 'unsupported')) ||
+      rec.data?.code === 'unsupported'
+    )
+  }
+  const makeUnsupportedError = (kind: string): CanonicalClientError =>
+    new CanonicalClientError('unsupported', `Canonical view ${kind} is unsupported`)
+  const guardDataView = async <T>(kind: string, run: () => Promise<T>): Promise<T> => {
+    if (!dataViewCapabilityCache) return await run()
+    const { unsupportedKinds, pendingProbes } = dataViewCapabilityCache
+    if (unsupportedKinds.has(kind)) {
+      throw makeUnsupportedError(kind)
+    }
+    const existingProbe = pendingProbes.get(kind)
+    if (existingProbe) {
+      await existingProbe
+      if (unsupportedKinds.has(kind)) {
+        throw makeUnsupportedError(kind)
+      }
+      return await run()
+    }
+    let settleProbe!: () => void
+    const probe = new Promise<void>((resolve) => {
+      settleProbe = resolve
+    })
+    pendingProbes.set(kind, probe)
+    try {
+      const result = await run()
+      return result
+    } catch (err) {
+      if (isUnsupportedErr(err)) {
+        unsupportedKinds.add(kind)
+      }
+      throw err
+    } finally {
+      pendingProbes.delete(kind)
+      settleProbe()
+    }
+  }
   return {
     async readRuntimeState(signal) {
-      const page = await readPage(
-        { kind: 'runtimeState', workspaceId },
-        { at: 'tail', rows: 1, bytes: DEFAULT_DATA_VIEW_WINDOW_BYTES },
-        signal ? { signal } : undefined
+      const page = await guardDataView('runtimeState', () =>
+        readPage(
+          { kind: 'runtimeState', workspaceId },
+          { at: 'tail', rows: 1, bytes: DEFAULT_DATA_VIEW_WINDOW_BYTES },
+          signal ? { signal } : undefined
+        )
       )
       const first = page.items[0]
       return first ? unwrapRuntimeStateRow(first) : null
     },
     watchWorkspaceCatalog(onEvent) {
-      return watch(
-        { kind: 'workspaceCatalog', workspaceId },
-        { at: 'head', rows: DEFAULT_DATA_VIEW_MAX_ROWS, bytes: DEFAULT_DATA_VIEW_WINDOW_BYTES },
-        (event) => {
-          const mapped = mapWatchEventToCanonicalData(event, unwrapWorkspaceCatalogRow)
-          if (mapped) onEvent(mapped)
-        }
+      return guardDataView('workspaceCatalog', () =>
+        watch(
+          { kind: 'workspaceCatalog', workspaceId },
+          { at: 'head', rows: DEFAULT_DATA_VIEW_MAX_ROWS, bytes: DEFAULT_DATA_VIEW_WINDOW_BYTES },
+          (event) => {
+            const mapped = mapWatchEventToCanonicalData(event, unwrapWorkspaceCatalogRow)
+            if (mapped) onEvent(mapped)
+          }
+        )
       )
     },
     watchMachineFlock(machineId, families, onEvent) {
@@ -309,50 +361,60 @@ export function createCanonicalWorkspaceDataTransport(
       if (families && families.length > 0) {
         query.families = [...families]
       }
-      return watch(
-        query,
-        { at: 'head', rows: DEFAULT_DATA_VIEW_MAX_ROWS, bytes: DEFAULT_DATA_VIEW_WINDOW_BYTES },
-        (event) => {
-          const mapped = mapWatchEventToCanonicalData(event, unwrapMachineFlockRow)
-          if (mapped) onEvent(mapped)
-        }
+      return guardDataView('machineFlock', () =>
+        watch(
+          query,
+          { at: 'head', rows: DEFAULT_DATA_VIEW_MAX_ROWS, bytes: DEFAULT_DATA_VIEW_WINDOW_BYTES },
+          (event) => {
+            const mapped = mapWatchEventToCanonicalData(event, unwrapMachineFlockRow)
+            if (mapped) onEvent(mapped)
+          }
+        )
       )
     },
     watchSchedules(onEvent) {
-      return watch(
-        { kind: 'schedules', workspaceId },
-        { at: 'head', rows: DEFAULT_DATA_VIEW_MAX_ROWS, bytes: DEFAULT_DATA_VIEW_WINDOW_BYTES },
-        (event) => {
-          const mapped = mapWatchEventToCanonicalData(event, unwrapScheduleRow)
-          if (mapped) onEvent(mapped)
-        }
+      return guardDataView('schedules', () =>
+        watch(
+          { kind: 'schedules', workspaceId },
+          { at: 'head', rows: DEFAULT_DATA_VIEW_MAX_ROWS, bytes: DEFAULT_DATA_VIEW_WINDOW_BYTES },
+          (event) => {
+            const mapped = mapWatchEventToCanonicalData(event, unwrapScheduleRow)
+            if (mapped) onEvent(mapped)
+          }
+        )
       )
     },
     watchBots(onEvent) {
-      return watch(
-        { kind: 'bots', workspaceId },
-        { at: 'head', rows: DEFAULT_DATA_VIEW_MAX_ROWS, bytes: DEFAULT_DATA_VIEW_WINDOW_BYTES },
-        (event) => {
-          const mapped = mapWatchEventToCanonicalData(event, unwrapBotRow)
-          if (mapped) onEvent(mapped)
-        }
+      return guardDataView('bots', () =>
+        watch(
+          { kind: 'bots', workspaceId },
+          { at: 'head', rows: DEFAULT_DATA_VIEW_MAX_ROWS, bytes: DEFAULT_DATA_VIEW_WINDOW_BYTES },
+          (event) => {
+            const mapped = mapWatchEventToCanonicalData(event, unwrapBotRow)
+            if (mapped) onEvent(mapped)
+          }
+        )
       )
     },
     watchInteractions(sessionId, onEvent) {
-      return watch(
-        { kind: 'interactions', workspaceId, sessionId },
-        { at: 'tail', rows: DEFAULT_DATA_VIEW_MAX_ROWS, bytes: DEFAULT_DATA_VIEW_WINDOW_BYTES },
-        (event) => {
-          const mapped = mapWatchEventToCanonicalData(event, unwrapInteractionRow)
-          if (mapped) onEvent(mapped)
-        }
+      return guardDataView('interactions', () =>
+        watch(
+          { kind: 'interactions', workspaceId, sessionId },
+          { at: 'tail', rows: DEFAULT_DATA_VIEW_MAX_ROWS, bytes: DEFAULT_DATA_VIEW_WINDOW_BYTES },
+          (event) => {
+            const mapped = mapWatchEventToCanonicalData(event, unwrapInteractionRow)
+            if (mapped) onEvent(mapped)
+          }
+        )
       )
     },
     async readSessionMeta(sessionId, signal) {
-      const page = await readPage(
-        { kind: 'session', workspaceId, sessionId },
-        { at: 'tail', rows: 1, bytes: DEFAULT_DATA_VIEW_WINDOW_BYTES },
-        signal ? { signal } : undefined
+      const page = await guardDataView('session', () =>
+        readPage(
+          { kind: 'session', workspaceId, sessionId },
+          { at: 'tail', rows: 1, bytes: DEFAULT_DATA_VIEW_WINDOW_BYTES },
+          signal ? { signal } : undefined
+        )
       )
       const first = page.items[0]
       return first ? unwrapSessionMetaRow(first) : null
