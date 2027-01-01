@@ -334,12 +334,20 @@ async function replay(status, order, newer, prior) {
           assert.equal(edge.continuedBy, 'C', 'DurableTransfer: missing tail edge');
           assert.equal(previous.interruptHandoff(edge), undefined, 'Old owner retired the tail');
           assert.equal(inbox.interruptHandoff({ ...edge, generation: 'other' }), undefined);
-          const tail = inbox.interruptHandoff(edge);
+          // Only the schedule that published C can inherit A's activation.
+          const tail = inbox.interruptHandoff(edge, newer ? 'A' : null);
           assert.equal(tail?.status, 'canceled', 'InterruptedHandoff: unresolved submitted tail');
           assert.equal(tail.inputId, 'C');
           assert.equal(inbox.inputCanceled('w', 's', 'C'), false, 'Invented a user Stop');
           assert.equal(inbox.interruptHandoff(edge), undefined);
           assert.equal(sql.begin({ ...input, inputId: 'C' }, 'again', 'replacement'), false);
+          await inbox.close();
+          db.close();
+          open('second-restart');
+          const restored = inbox.pendingTurns('s').at(-1);
+          assert.deepEqual(restored, tail, 'Second restart lost the interruption receipt');
+          assert.equal(restored.resumeAfter, newer ? 'A' : undefined);
+          inbox.acknowledgeTurn({ ...restored, resumeAfter: 'unrelated' });
           assert.deepEqual(inbox.pendingTurns('s').map(d => d.status), ['handled', 'handled', 'canceled']);
         } finally {
           await previous.close();

@@ -26,7 +26,12 @@ def check_turn_mutations(java,jar,skill,out,results,module='TurnSettlement'):
            'TurnRecovery':[('TrustStash','AckOwnsDelivery',12),('TrustOldCut','CurrentBoundary',12),
             ('SkipFlush','CompleteOutput',12),('IgnoreRejection','CompleteOutput',12),
             ('LoseTail','RestartSettles',13),('ReplaySteer','NoReplay',12),
-            ('IgnoreIntent','UserWins',12),('SkipSealed','SteerOutcome',12)]}[module]
+            ('IgnoreIntent','UserWins',12),('SkipSealed','SteerOutcome',12),
+            ('TrustPlan','AdmissionCurrent',12),('SkipSavedStop','UserWins',12),
+            ('SkipStartCheck','UserWins',12),('LoseInheritedStop','UserWins',12),
+            ('ForgetCause','UserWins',12),('DropLateInput','UserWins',12),
+            ('RewriteSaved','NoReplay',12),('DropLink','FirstWriteLinked',12),
+            ('KeepOrphan','AnswerLinked',12)]}[module]
  for switch,prop,code in variants:
   broken=config.replace(switch+' = FALSE',switch+' = TRUE')
   if switch=='SplitBinding':
@@ -47,18 +52,24 @@ def native_recovery(root,out,required):
  cli=root/'apps/cli';runner=cli/'node_modules/vitest/vitest.mjs';report=out/'native-recovery.json'
  if not runner.is_file():
   return {'result':'BLOCKED' if required else 'NOT RUN','reason':'Install workspace dependencies for native Roost witnesses'}
+ extra={'orders a process continuation':5,'repairs a local ACP reply':1,
+        'does not infer applied steer success':4}
  with tempfile.TemporaryDirectory() as home:
   run=subprocess.run(['node',str(runner),'run','--no-cache','--maxWorkers=1','--reporter=json',
      '--outputFile='+str(report),'tests/roost-session-backend-contract-queries-part-2.test.ts',
-     '-t','Native turn recovery'],cwd=cli,env={**os.environ,'HOME':home},capture_output=True,text=True,timeout=180)
+     'src/orchestration/inbox/inbox.test.ts','-t','|'.join(['Native turn recovery',*extra])],
+     cwd=cli,env={**os.environ,'HOME':home},capture_output=True,text=True,timeout=180)
  (out/'native-recovery.log').write_text(run.stdout+run.stderr)
  if not report.exists():return {'result':'BLOCKED','reason':'Missing Vitest report'}
  tests=[t for suite in json.loads(report.read_text())['testResults'] for t in suite['assertionResults']
-        if 'Native turn recovery' in t['ancestorTitles']]
+        if 'Native turn recovery' in t['ancestorTitles'] or t['title'].startswith(tuple(extra))]
  # Reject skipped cases and a filter that silently stopped selecting one of the paths.
  expected={'requires the last ACP batch':6,'recovers a published Steer':6,
-           'retires a Steer interrupted':3,'preserves the exact chain':1,'keeps a post-Stop RPC':2}
- missing=[title for title,n in expected.items() if sum(t['title'].startswith(title) for t in tests)<n]
+           'retires a Steer interrupted':3,'preserves the exact chain':1,'keeps a post-Stop RPC':2,
+           'continues an ordinary interrupted input':1,'retains the input link':4,
+           'rejects a continuation':4,'preserves interrupted handoff intent':7,**extra}
+ titles={t['title'] for t in tests}
+ missing=[title for title,n in expected.items() if sum(t.startswith(title) for t in titles)<n]
  ok=run.returncode==0 and not missing and all(t['status']=='passed' for t in tests)
  return {'result':'PASS' if ok else 'FAIL','cases':len(tests),'missing':missing,'report':report.name}
 

@@ -1,6 +1,6 @@
 {
   "system": "Session Inbox delivery, admission, submission, continuation scheduling and turn settlement",
-  "syncCommit": "9be9e122204e3685aa0506893e389d37a303f93f",
+  "syncCommit": "4f12397647e6eb9510bec1411185b0af8a7ba3b3",
   "sources": [
     {
       "path": "apps/cli/src/session/session-dispatch-logic.ts",
@@ -12,7 +12,7 @@
     },
     {
       "path": "apps/cli/src/session/session-execution-service.ts",
-      "sha256": "62273f40f885c1e87fcf399fdb8efd6180a455907c5e9d3c0e4fdf2ea847193b"
+      "sha256": "22341c40f578f205dca38afc8c6350dfa270cdb1a2dbd9eb5592541afa7120bd"
     },
     {
       "path": "apps/cli/src/session/turn-history-gate.ts",
@@ -20,15 +20,15 @@
     },
     {
       "path": "apps/cli/src/lib/message-handler.ts",
-      "sha256": "af93ef24b950be335d170d30c18c886b32b7621585e8cb7c0e801632d30c94cb"
+      "sha256": "cea9269a468d4a8ccad883be6738421e4026e56dfa30ddb6fb91e87378597e6c"
     },
     {
       "path": "apps/cli/src/orchestration/inbox/sqlite.ts",
-      "sha256": "d796f7deaa7d8414c5d0809f7ca8bbde4060b931978d35fc232427cd7a902bdc"
+      "sha256": "87a0fe2e65d536ada4de52a9cc1486ff1fb8e0c3de870ddab9413a822aa0d897"
     },
     {
       "path": "apps/cli/src/orchestration/inbox/rules.ts",
-      "sha256": "ca61ad5779d6a650b0902e8ed6e1a0e483ba36ee2c4cf8fec2ee00e3d92dd0ed"
+      "sha256": "63562c85bccabbae86c75fb3aacdbfb4029d3e1729ca05ab902e6e10afd77266"
     },
     {
       "path": "packages/shared/src/schema.ts",
@@ -100,7 +100,7 @@
     },
     {
       "path": "apps/cli/src/orchestration/inbox/service.ts",
-      "sha256": "911be06fda27b8c37f2ceac49c5e7144da79a092d4be394a9408e5aa25e67ffd"
+      "sha256": "a79ee373e6bfedb18ec226a2a4c6f2bcba92fcc572560a87b9325398596f825a"
     },
     {
       "path": "apps/cli/src/orchestration/storage-error.ts",
@@ -116,7 +116,7 @@
     },
     {
       "path": "apps/cli/src/orchestration/inbox/model.ts",
-      "sha256": "418f2ac1d5a43036d9985d91828511457c8caacdf3050bf65d21b14e60a13e35"
+      "sha256": "64fd993f347bf6d17106a74be7a7fc5fa4f981de9afebad62a21fd2873435f92"
     },
     {
       "path": "apps/cli/src/orchestration/inbox/admission-failure.ts",
@@ -152,7 +152,7 @@
     },
     {
       "path": "apps/cli/src/orchestration/inbox/legacy.ts",
-      "sha256": "d609df782ec3bc522698f99be99f4c484f5cda7157897fb2d3537658af8f6187"
+      "sha256": "5f1d326e7ff8d79d0dfc7839164857e66150bf0a43336cf25110276757607a5f"
     },
     {
       "path": "apps/cli/src/orchestration/inbox/close-owner.ts",
@@ -176,11 +176,11 @@
     },
     {
       "path": "apps/cli/src/session/session-backend.ts",
-      "sha256": "9437964857386ce77b30c0d63d09e47017098551dcca63e628bb0382003cd5b4"
+      "sha256": "5a28e9aa5f2a914055e5c0ba80b7a121ebf87860fdac5ab5bfd07219dfc14c1b"
     },
     {
       "path": "apps/cli/src/session/roost-node-session.ts",
-      "sha256": "212630d02050f6de6d55fbff0c212367d9154390d8893e9615b277caefe2440b"
+      "sha256": "f7ba28ae9230f8bdc034d987b47a869d0989dcbf2151aed8c011e54fe6221012"
     },
     {
       "path": "apps/cli/src/session/roost-dispatch-index.ts",
@@ -260,7 +260,7 @@
     },
     {
       "path": "apps/cli/src/lib/acp/history.ts",
-      "sha256": "a69c10c83ea5826a9db5c04849e9080cc830c2023e2a2b8cbc00a542480c24d2"
+      "sha256": "495486636a702b8360b71cbd160468d5ea5d17eb119b77a64f1c4ebce0413382"
     },
     {
       "path": "apps/cli/src/lib/session-transient-store.ts",
@@ -276,11 +276,11 @@
     },
     {
       "path": "apps/cli/src/session/interrupted-turn-continuation.ts",
-      "sha256": "0940fe553bbea5507b38a2ba44d3b3d5b0be784f1f4c6dcdafc9ef56aac4f499"
+      "sha256": "ef51714b8a929c8331490d1fa796d0cf2b0cb6dfef212787af49f5fc2b6aeed4"
     },
     {
       "path": "apps/cli/tests/roost-session-backend-contract-queries-part-2.test.ts",
-      "sha256": "c6780bdafa0b40a2d77f58f6cfadca55ea328ed4c30fe19c71a27d10da87f509"
+      "sha256": "9a6fc07277906d6a44139b08b1ad71dd92f0765bbb7adeffa3fed1e9f3e5b06d"
     },
     {
       "path": "apps/cli/tests/roost-session-backend-test-helpers.ts",
@@ -292,7 +292,15 @@
     },
     {
       "path": "specs/interrupted-turn-continuation.md",
-      "sha256": "d9e7bb5b278ee22c9cb465f1c909d2e23a3a5e72113d95ffe4ede45e69dc098e"
+      "sha256": "ef2df68c1bff4e5d88921dd275c1f8a7eb81bb8e9895af5f2838743125a7503f"
+    },
+    {
+      "path": "apps/cli/src/lib/loro/session-agent-writes.ts",
+      "sha256": "722d11d36142a5cc3bb3737a32c2d7ad839db3005c8fd7c72477a0894255eb6d"
+    },
+    {
+      "path": "apps/cli/src/orchestration/inbox/inbox.test.ts",
+      "sha256": "f3c7c6f5bc14bd610148ce25bbb914b64bcc98bc078f670adf32c5396038d362"
     }
   ],
   "bounds": {
@@ -302,7 +310,7 @@
     "busyScan": "Two pending records, one shared writer lock, native attempts per scan, deferred retry, eventual unlock, explicit admission and scope closure; no numeric duration in TLA. TestClock/native SQLite checks real delay/cancellation. The original single-call busy_timeout remains 5000 ms.",
     "turnSettlement": "One input and reply with independent arrival, one optional Stop, one optional callback, an existing primary verdict or none, a possible successor and one failed write. The projection stays healthy, unavailable or blocked. A Steer projection, failure notice and retirement can complete separately.",
     "turnHandoff": "One stable execution with up to two accepted Steers and one unrelated successor. Delivery, transfer, visible publication, Stop admission and signaling, user verdicts and reply dispositions can interleave. A delayed request can outlive the execution. The separate Lean proof abstracts fresh pairs as consecutive ordinals.",
-    "turnRecovery": "One post-Stop offer with a saved or failed activation, one optional Steer and one process loss. The primary can be missing or on either side of the boundary, which may change during admission. Output has two chunks and the final write may commit, lose its acknowledgment, exhaust retries or be rejected. A current, stale or unprocessed Stop or a newer activation can intervene before repair."
+    "turnRecovery": "One post-Stop offer, a saved or failed activation, one handoff and a possible second Steer acceptance. The primary may be absent or on either side of a changing Stop boundary. Two output chunks cover first creation, an existing prefix and a completed drain. Recovery permits a missing or late successor, a second loss before admission, and an intervening Stop or newer receipt through submission."
   },
   "assumptions": [
     "Execution host handoff occurs only after the prior physical host lease/process-exit barrier. This barrier is assumed, not produced by tests.",
@@ -310,9 +318,9 @@
     "Receipt presence is not cryptographic authorization; execution still requires existing verified signer, principal, access and durable admission. These are outside this model and never bypassed.",
     "Delivery and output are separate slices of the same system, not a proved full composition/refinement of the watcher, SQL, provider and frontend.",
     "Control storage and primary writes remain usable. Enabled local steps make progress, and a signaled owner can be torn down. Full history acknowledgment requires both primary records in the same generation. Neither provider completion nor projection recovery is required for Stop.",
-    "Recovery starts on the owning Machine with the last committed metadata, matching bindings and writable history. The final ACP drain covers this reply's accepted updates before the visible result. Idempotent retries use stable IDs. Later independent output and repeated failure during recovery are outside this profile."
+    "Recovery starts on the owning Machine with committed metadata, a matching generation and writable history. Local repair, Stop and dispatch steps are weakly fair. The successor body need never arrive. A drain covers updates accepted for this reply before the visible result. Retries use stable IDs. A new reply captures its input with the first write. An older local reply can lack that link."
   ],
-  "limits": "These models cover separate parts of the system. Source replay includes synthetic document, notification, logging and provider ports. Settlement replay uses an exact-ID history port and rewrite lease. The native suite runs the browser sender, CLI, v2 adapter with a synthetic connection, MessageHandler, Roost, SQLite and coordinator. Restart reopens local history with a SQLite backup and metadata snapshot. No full-app refinement, replication, E2EE authorization, physical host lease, disk exhaustion, provider execution or device acceptance is proved.",
+  "limits": "These models check separate parts of the system. Source replay uses synthetic document, notification, logging and provider ports. Settlement replay uses an exact-ID history port and rewrite lease. Native witnesses run the browser sender, CLI, v2 adapter with a synthetic connection, MessageHandler, Roost, SQLite and coordinator. Restart reopens committed local history with a SQLite backup and metadata snapshot. The recovery model excludes further process losses, later independent output, conflicting links and failures inside a database commit. No full-app refinement, replication, E2EE authorization, physical host lease, disk exhaustion, provider execution or device acceptance is proved.",
   "properties": {
     "ReceiptBeforeStart": "Receipt and usable payload precede modeled admission/start; does not validate signatures.",
     "PayloadBeforeStart": "Either synchronized history or full RPC payload is present.",
@@ -349,11 +357,14 @@
     "AckOwnsDelivery": "An unverified post-Stop RPC cannot hide a failed activation or authorize delivery from its payload alone.",
     "CurrentBoundary": "A start respects the current Stop boundary, including a change during classification.",
     "CompleteOutput": "A successful decision and delegated answer require all accepted output in durable history.",
-    "NoReplay": "Restart never resubmits an applied Steer.",
+    "FirstWriteLinked": "An ACP write that creates a reply must also record its input.",
+    "AnswerLinked": "A confirmed answer exposed after repair has the correct input link, including for an older unlinked local prefix.",
+    "NoReplay": "An applied Steer is never resubmitted. Recovery writes at most one continuation, even if the first write loses its receipt.",
     "SteerOutcome": "Retirement preserves delivery and records the effective Steer result.",
-    "UserWins": "A published interrupted owner can continue once unless a matching Stop or newer input intervenes. A stale Stop cannot block it.",
-    "RestartSettles": "Fair local recovery retires a delivered Steer without a further Stop.",
-    "ConfirmedSurvives": "A confirmed result remains observable after loss of the finish marker."
+    "AdmissionCurrent": "Admission checks the current Stop and latest input even if the system already planned or wrote a continuation.",
+    "UserWins": "Only the interrupted published owner can continue. A pending matching marker before planning or on rediscovery, a committed Stop, or a newer receipt before submission takes precedence. An unrelated old Stop leaves the owner eligible.",
+    "RestartSettles": "Local recovery after Steer reaches settlement or retains a wait for the missing primary. Once the primary is available, recovery settles even after a second loss.",
+    "ConfirmedSurvives": "A confirmed result remains observable with its input link after loss of the finish marker."
   },
   "actions": {
     "Body/Rpc/Receipt/Activation": "session-send-delivery.ts separate history/control/meta writes and dispatch-turn RPC; delivery order is abstracted, not real transport.",
@@ -372,8 +383,9 @@
     "Seal/Handle/Observe": "Roost repair and ACP finish project the committed successor or final disposition. CoordinatorWorkflow.followSteerHandoff checks each terminal reply and handled input. Native and coordinator tests exercise these ports outside the SQLite replay.",
     "FailWrite/Repair/Retire/ProjectSteer/Notify/Ack": "SessionExecutionService.applyTurnDecisions uses generation-checked primary results and pendingDispatchPatch under the rewrite lease. Live completion and repair share planInputSettlement and terminalDispatchPatch. InboxSqlite.acknowledgeTurn removes the exact decision after pair, metadata, Steer and notice reconciliation.",
     "Offer/Recheck": "dispatchUserTurn relies on offerRpcTurn, acceptInboxHumanInput and canStageRpcInput. Roost classifies the primary at the Stop boundary. InboxSqlite.accept validates the observation. A saved activation can wake an idle watcher after a rejected offer.",
-    "Returned/Drain/Retry/Decide": "SessionExecutionService.finishPrompt uses MessageHandler.finalizeACPState. Rejected updates stay associated with the turn epoch. A confirmed drain permits the success decision before finish-assistant. Native witnesses inspect both sides of that decision through the coordinator.",
-    "Crash/Recover/Intent/ApplyStop/Repair": "InboxSqlite.activate releases the old owner. interruptHandoff retires an undecided submitted successor. reconcileSteerHistory handles provider acceptance before adoption. applyTurnDecisions repairs matching records. continueInterruptedTurn checks the claim, latest intent and queue before a new system input."
+    "Returned/Drain/Retry/Decide": "SessionExecutionService.finishPrompt drains MessageHandler.finalizeACPState before deciding success. Both ACP history paths pass the captured userTurnId to the first Roost write even when the reply open failed or timed out. A retained decision can repair a missing local link in the same generation.",
+    "Crash/Recover/Arrive/Reopen/Repair": "InboxSqlite.activate releases the old owner. interruptHandoff commits resume_after with the canceled successor. reconcileSteerHistory handles acceptance before adoption. applyTurnDecisions checks the persisted cause, matching owner and settled input on every reopen and after late delivery.",
+    "Intent/ApplyStop/Write/Admit/Submit": "continueInterruptedTurn checks the claim and original Stop before writing a stable ID. acceptPublishedInput rechecks the original marker on rediscovery. InboxSqlite checks the original receipt and newer requests across users at admission and submission. A Stop on the released reply reaches its direct continuation until submission."
   },
   "syncWorkingTree": false
 }
