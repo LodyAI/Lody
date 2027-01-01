@@ -5280,31 +5280,39 @@ export async function startMobileSelfhostServer(
       });
 
       if (daemonTarget === 'node') {
-        await waitUntil(async () => {
-          const flock = await readMetaFlock();
-          if (!flock) return false;
-          try {
-            return Boolean(flock.get(['m', machineRoomId, 'cliVersion']));
-          } finally {
-            flock.free?.();
-          }
-        }, 'node daemon machine registration synced to Riverrun meta', 20_000);
+        await waitUntil(
+          async () => {
+            const flock = await readMetaFlock();
+            if (!flock) return false;
+            try {
+              return Boolean(flock.get(['m', machineRoomId, 'cliVersion']));
+            } finally {
+              flock.free?.();
+            }
+          },
+          'node daemon machine registration synced to Riverrun meta',
+          20_000
+        );
       }
 
-      const addProj = await waitUntil(async () => {
-        const res = await daemon!.projectControl({
-          type: 'local-project/add',
-          machineId,
-          rootPath: projectDir,
-          workspace: workspaceId,
-        });
-        if (res.json?.ok === true) return res;
-        if (daemonTarget === 'node' && res.json?.error === 'workspace_not_found') {
-          return null;
-        }
-        assert.equal(res.json?.ok, true, `local-project/add failed: ${JSON.stringify(res)}`);
-        return res;
-      }, 'local-project/add succeeded', 20_000);
+      const addProj = await waitUntil(
+        async () => {
+          const res = await daemon!.projectControl({
+            type: 'local-project/add',
+            machineId,
+            rootPath: projectDir,
+            workspace: workspaceId,
+          });
+          if (res.json?.ok === true) return res;
+          if (daemonTarget === 'node' && res.json?.error === 'workspace_not_found') {
+            return null;
+          }
+          assert.equal(res.json?.ok, true, `local-project/add failed: ${JSON.stringify(res)}`);
+          return res;
+        },
+        'local-project/add succeeded',
+        20_000
+      );
       assert.equal(addProj.json?.ok, true, `local-project/add failed: ${JSON.stringify(addProj)}`);
       localProjectId = String(addProj.json.result.localProjectId);
       ensureProjectRegistered(workspaceId, machineId, localProjectId, userId);
