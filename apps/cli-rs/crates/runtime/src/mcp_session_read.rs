@@ -2381,27 +2381,20 @@ impl DaemonRuntime {
             let mut has_older = false;
             let mut forward_next_pos = 0usize;
 
-            let mut visible_total = 0usize;
-            if cli {
-                for (idx, entry) in raw_entries.iter().enumerate().rev() {
-                    if let Some(text) = is_matching_visible(entry) {
-                        visible_total += 1;
-                        if selected_indices.len() < limit {
-                            selected_indices.push((idx, text));
-                        }
-                    }
-                }
-                selected_indices.reverse();
-            } else if direction == "backward" {
+            let mut visible_total = 0;
+            if direction == "backward" {
                 let end = cursor_pos
                     .unwrap_or(raw_entries.len())
                     .min(raw_entries.len());
-                let mut idx = end;
-                while idx > 0 && selected_indices.len() < limit {
-                    idx -= 1;
-                    if let Some(text) = is_matching_visible(&raw_entries[idx]) {
-                        selected_indices.push((idx, text));
-                    }
+                let mut matches = raw_entries[..end]
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .filter_map(|(idx, entry)| is_matching_visible(entry).map(|text| (idx, text)));
+                selected_indices.extend(matches.by_ref().take(limit));
+                // Only CLI asks for the visible total. MCP must stop at the page boundary.
+                if cli {
+                    visible_total = selected_indices.len() + matches.count();
                 }
                 selected_indices.reverse();
                 has_older = selected_indices

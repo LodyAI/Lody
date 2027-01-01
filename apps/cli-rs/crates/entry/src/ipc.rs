@@ -349,16 +349,9 @@ async fn handle_session_control(
             req_type.as_str(),
             "session/chat" | "session/cancel" | "session/archive"
         ) {
-        let state = Arc::clone(&st);
-        let sid = session_id_str.clone();
-        match tokio::task::spawn_blocking(move || {
-            crate::session_cli::existing_session_status(&state, Some("local"), &sid)
-        })
-        .await
-        {
-            Ok(Ok((ws, _))) => ws,
-            Ok(Err(err)) => return session_control_port_err(&headers, &err),
-            Err(err) => return session_control_err(&headers, &err.to_string()),
+        match crate::session_cli::local_session_workspace(&st, &session_id_str).await {
+            Ok(ws) => ws,
+            Err(err) => return session_control_port_err(&headers, &err),
         }
     } else {
         workspace_id

@@ -174,13 +174,14 @@ standalone binary retains the legacy local candidate interface.
 
 `lody session chat <sessionId> --delivery-mode queue --prompt-file - --json`
 reads a UTF-8 prompt from standard input. Both CLIs resolve an existing session
-before admission. The `local` selector searches local workspaces only. A queued
-CLI input already has a user entry in history and retains its `userTurnId` while
-it waits for the running turn. The editable draft queue can therefore be empty.
+before admission. The `local` selector searches local workspaces only. Each lookup
+uses the account bound to that workspace. Only a missing Session permits trying
+the next workspace. A queued input keeps its `userTurnId` in history while the
+current turn runs. The editable draft queue can therefore be empty.
 
 `lody session history <sessionId> --all --json` reads the complete visible
-transcript in one snapshot. The default is the latest 50 entries. Use `--limit`
-for a different count. MCP callers retain their separate token and page limits.
+transcript in one authorized snapshot. The default is the latest 50 entries.
+Use `--limit` for a different count. MCP callers retain their token and page limits.
 
 The first `session/dispatch-turn` request can arrive before or after its Loro
 queue row. Once the daemon sees that row, the request only wakes the queue.
