@@ -1613,12 +1613,14 @@ mod tests {
     };
     use std::path::Path;
 
+    type TestFlockKey = (String, String, Vec<String>);
+
     #[derive(Default)]
     struct TestDataPlane {
         meta: Mutex<BTreeMap<(String, String), BTreeMap<String, Value>>>,
         history: Mutex<BTreeMap<(String, String), Vec<Value>>>,
         agent_configs: Mutex<BTreeMap<String, Value>>,
-        flock: Mutex<BTreeMap<(String, String, Vec<String>), Value>>,
+        flock: Mutex<BTreeMap<TestFlockKey, Value>>,
     }
 
     impl DataPlaneSyncPort for TestDataPlane {
