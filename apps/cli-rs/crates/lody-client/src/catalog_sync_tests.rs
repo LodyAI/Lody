@@ -1102,3 +1102,143 @@ async fn refresh_workspace_rows_local_updates_snapshot_after_remote_pulled() {
     hub.stop_all();
     srv_task.abort();
 }
+
+#[tokio::test]
+async fn scan_flock_room_prefix_restarts_on_mid_scan_precondition_failed() {
+    use crate::rooms::wire_value_from_json;
+    use loro_repo_client::loro_repo_types::RepoError;
+    use serde_json::json;
+
+    let (client_io, mut server_io) = duplex(64 * 1024);
+    let prefix: FlockKey = crate::rooms::flock_key(&["m", "session-s1"]);
+    let expected_prefix = prefix.clone();
+    let seen_calls = Arc::new(AtomicUsize::new(0));
+    let seen_calls_srv = Arc::clone(&seen_calls);
+
+    let srv_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            let n = match server_io.read(&mut tmp).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            buf.extend_from_slice(&tmp[..n]);
+            while buf.len() >= 4 {
+                let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+                if buf.len() < 4 + len {
+                    break;
+                }
+                let frame = buf.drain(..4 + len).collect::<Vec<_>>();
+                let env: ClientEnvelope = decode_json_body(&frame[4..]).expect("decode env");
+                let msg = match env.request {
+                    ClientRequest::FlockScanPage { query, cursor, .. } => {
+                        assert_eq!(query.prefix, Some(expected_prefix.clone()));
+                        let call = seen_calls_srv.fetch_add(1, Ordering::SeqCst);
+                        match call {
+                            0 => {
+                                assert!(cursor.is_none());
+                                ServerMessage::Ok {
+                                    req_id: env.req_id,
+                                    data: RpcResult::FlockPage {
+                                        tx_id: TxId(23),
+                                        room_tx_id: TxId(23),
+                                        page: FlockReadPage {
+                                            examined_rows: 1,
+                                            examined_bytes: 0,
+                                            entries: vec![FlockStateEntry {
+                                                key: crate::rooms::flock_key(&[
+                                                    "m",
+                                                    "session-s1",
+                                                    "stale",
+                                                ]),
+                                                value: wire_value_from_json(&json!(true))
+                                                    .expect("wire"),
+                                                deleted: false,
+                                            }],
+                                            cursor: Some(FlockPageCursor {
+                                                after_b64: "YQ".into(),
+                                                room_tx_id: TxId(23),
+                                            }),
+                                            eof: false,
+                                        },
+                                    },
+                                }
+                            }
+                            1 => {
+                                assert!(cursor.is_some());
+                                ServerMessage::Err {
+                                    req_id: env.req_id,
+                                    error: RepoError::PreconditionFailed {
+                                        expected: TxId(23),
+                                        actual: TxId(97),
+                                    },
+                                }
+                            }
+                            _ => {
+                                assert!(cursor.is_none(), "retry must restart from cursor=None");
+                                ServerMessage::Ok {
+                                    req_id: env.req_id,
+                                    data: RpcResult::FlockPage {
+                                        tx_id: TxId(97),
+                                        room_tx_id: TxId(97),
+                                        page: FlockReadPage {
+                                            examined_rows: 1,
+                                            examined_bytes: 0,
+                                            entries: vec![FlockStateEntry {
+                                                key: crate::rooms::flock_key(&[
+                                                    "m",
+                                                    "session-s1",
+                                                    "title",
+                                                ]),
+                                                value: wire_value_from_json(&json!("fresh"))
+                                                    .expect("wire"),
+                                                deleted: false,
+                                            }],
+                                            cursor: None,
+                                            eof: true,
+                                        },
+                                    },
+                                }
+                            }
+                        }
+                    }
+                    _ => ServerMessage::Ok {
+                        req_id: env.req_id,
+                        data: RpcResult::Ack {
+                            tx_id: TxId(97),
+                            room_tx_id: TxId(97),
+                            receiving_held: false,
+                        },
+                    },
+                };
+                let encoded = encode_length_prefixed(&msg).expect("encode");
+                server_io.write_all(&encoded).await.expect("write");
+            }
+        }
+    });
+
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let snap = scan_flock_room_prefix(
+        &repo_client,
+        &WorkspaceId("ws-scale".into()),
+        RoomKey::meta(),
+        Some(prefix),
+    )
+    .await
+    .expect("scan restarts cleanly after mid-scan PreconditionFailed");
+    assert_eq!(snap.room_tx_id, TxId(97));
+    assert_eq!(seen_calls.load(Ordering::SeqCst), 3);
+    let rows = map_to_flock_rows(&snap.rows);
+    assert_eq!(
+        rows.len(),
+        1,
+        "stale rows from aborted scan must be cleared"
+    );
+    assert_eq!(rows[0].value, Some(json!("fresh")));
+
+    srv_task.abort();
+}
