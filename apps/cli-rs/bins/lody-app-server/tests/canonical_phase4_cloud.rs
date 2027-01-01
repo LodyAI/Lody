@@ -1331,7 +1331,7 @@ async fn cloud_canonical_plaintext_full_lifecycle_live_watch_fence_and_cold_rest
                     target: Target {
                         workspace_id: ws_plain.clone(),
                         session_id: sid_roost.clone(),
-                        machine_id: attached.machine_id.clone(),
+                        machine_id: MachineId("m_remote_a".to_owned()),
                     },
                     input_id: InputId(user_turn_1.to_owned()),
                 }),
@@ -1351,7 +1351,7 @@ async fn cloud_canonical_plaintext_full_lifecycle_live_watch_fence_and_cold_rest
                     target: Target {
                         workspace_id: ws_plain.clone(),
                         session_id: sid_roost.clone(),
-                        machine_id: attached.machine_id.clone(),
+                        machine_id: MachineId("m_remote_a".to_owned()),
                     },
                     input_id: InputId("99999999-9999-4999-8999-999999999999".to_owned()),
                 }),
@@ -1361,6 +1361,32 @@ async fn cloud_canonical_plaintext_full_lifecycle_live_watch_fence_and_cold_rest
         .await;
     assert!(receipt_missing.get("error").is_none(), "{receipt_missing}");
     assert_eq!(receipt_missing["result"]["result"], json!("unknown"));
+
+    // Cross-machine fence: a mismatched target machine_id must be rejected instead of
+    // silently routing to the session's authoritative remote machine.
+    let receipt_wrong_machine = ui
+        .request(
+            185,
+            METHOD_VIEW_READ,
+            serde_json::to_value(Read::Point(PointRead {
+                query: PointQuery::InputReceipt(InputKey {
+                    target: Target {
+                        workspace_id: ws_plain.clone(),
+                        session_id: sid_roost.clone(),
+                        machine_id: MachineId("m_remote_b".to_owned()),
+                    },
+                    input_id: InputId(user_turn_1.to_owned()),
+                }),
+            }))
+            .expect("receipt wrong machine"),
+        )
+        .await;
+    assert_rpc_err(
+        &receipt_wrong_machine,
+        error_codes::UNAUTHORIZED,
+        "unauthorized",
+        "mismatched machine_id must be rejected on plaintext cloud inputReceipt",
+    );
 
     // 6. Legacy cloud Loro session history returns honest Unsupported (keeps LoroDoc reader).
     let loro_hist_resp = ui
@@ -1394,7 +1420,7 @@ async fn cloud_canonical_plaintext_full_lifecycle_live_watch_fence_and_cold_rest
                 target: Target {
                     workspace_id: ws_plain.clone(),
                     session_id: sid_roost.clone(),
-                    machine_id: attached.machine_id.clone(),
+                    machine_id: MachineId("m_remote_a".to_owned()),
                 },
                 expected_turn_id: TurnId(user_turn_1.to_owned()),
             })
@@ -1405,6 +1431,28 @@ async fn cloud_canonical_plaintext_full_lifecycle_live_watch_fence_and_cold_rest
     assert_eq!(
         stop_resp["result"]["result"],
         serde_json::to_value(StopOutcome::Stale).expect("stale")
+    );
+
+    let stop_wrong_machine = ui
+        .request(
+            205,
+            METHOD_TURN_STOP,
+            serde_json::to_value(StopTurn {
+                target: Target {
+                    workspace_id: ws_plain.clone(),
+                    session_id: sid_roost.clone(),
+                    machine_id: MachineId("m_desktop".to_owned()),
+                },
+                expected_turn_id: TurnId(user_turn_1.to_owned()),
+            })
+            .expect("stop wrong machine"),
+        )
+        .await;
+    assert_rpc_err(
+        &stop_wrong_machine,
+        error_codes::UNAUTHORIZED,
+        "unauthorized",
+        "mismatched machine_id must be rejected on plaintext cloud turn/stop",
     );
 
     // 8. Unsupported Round-1 cloud queries & mutations fail honestly with Unsupported (-32005).
@@ -1431,7 +1479,7 @@ async fn cloud_canonical_plaintext_full_lifecycle_live_watch_fence_and_cold_rest
                 target: Target {
                     workspace_id: ws_plain.clone(),
                     session_id: sid_roost.clone(),
-                    machine_id: attached.machine_id.clone(),
+                    machine_id: MachineId("m_remote_a".to_owned()),
                 },
                 input_id: InputId("44444444-4444-4444-8444-444444444444".to_owned()),
                 text: "queued item".to_owned(),

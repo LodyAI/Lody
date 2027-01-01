@@ -217,6 +217,7 @@ export interface CanonicalDraftClearResult {
 
 export interface CanonicalWorkspaceSubmitParams {
   readonly sessionId: string;
+  readonly machineId?: string;
   readonly inputId: string;
   readonly text: string;
   readonly mode: CanonicalWorkspaceSendMode;

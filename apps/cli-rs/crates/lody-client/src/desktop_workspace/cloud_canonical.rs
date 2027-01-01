@@ -79,6 +79,19 @@ fn target_machine_from_meta(fields: &BTreeMap<String, Value>) -> PortResult<&str
         .ok_or_else(|| forbidden("cloud session missing machineId"))
 }
 
+fn ensure_target_machine(
+    fields: &BTreeMap<String, Value>,
+    expected_machine_id: Option<&str>,
+) -> PortResult<String> {
+    let actual = target_machine_from_meta(fields)?.to_owned();
+    if let Some(expected) = expected_machine_id
+        && actual != expected.trim()
+    {
+        return Err(forbidden("cloud session target machine mismatch"));
+    }
+    Ok(actual)
+}
+
 fn ensure_writable_roost_meta(fields: &BTreeMap<String, Value>) -> PortResult<()> {
     if !is_roost_session(fields) {
         return Err(forbidden("cloud canonical submit requires roost session"));
@@ -214,6 +227,7 @@ impl DesktopWindow {
         ws: &WorkspaceId,
         sid: &SessionId,
         user: &UserId,
+        expected_machine_id: Option<&str>,
         input_id: &str,
         mode: PlaintextCloudSubmitMode,
         composed_text: &str,
@@ -237,7 +251,7 @@ impl DesktopWindow {
 
         let (_, fields) = load_session_meta_fields_cas(runtime, ws, sid).await?;
         ensure_writable_roost_meta(&fields)?;
-        let target_machine_id = target_machine_from_meta(&fields)?.to_owned();
+        let target_machine_id = ensure_target_machine(&fields, expected_machine_id)?;
         assert_roost_write_allowed(runtime, ws, &fields, None).await?;
 
         let (ns, catalog, sessions) = runtime.connected_write_context(ws, &user.0).await?;
@@ -279,11 +293,13 @@ impl DesktopWindow {
 
     /// Stops an active turn on a plaintext cloud Roost session via `session/cancel`.
     /// Returns `Ok(true)` if the cancel RPC confirmed cancellation, `Ok(false)` if stale/no-op.
+    #[allow(clippy::too_many_arguments)]
     pub async fn next_plaintext_cloud_stop(
         self: &Arc<Self>,
         ws: &WorkspaceId,
         sid: &SessionId,
         user: &UserId,
+        expected_machine_id: Option<&str>,
         expected_turn_id: &str,
     ) -> PortResult<bool> {
         if expected_turn_id.trim().is_empty() || expected_turn_id.len() > 256 {
@@ -300,7 +316,7 @@ impl DesktopWindow {
         let runtime = self.runtime();
         let (_, fields) = load_session_meta_fields_cas(runtime, ws, sid).await?;
         ensure_writable_roost_meta(&fields)?;
-        let target_machine_id = target_machine_from_meta(&fields)?.to_owned();
+        let target_machine_id = ensure_target_machine(&fields, expected_machine_id)?;
         if active_processing_turn(&fields) != Some(expected_turn_id) {
             return Ok(false);
         }
@@ -332,6 +348,7 @@ impl DesktopWindow {
         ws: &WorkspaceId,
         sid: &SessionId,
         user: &UserId,
+        expected_machine_id: Option<&str>,
         input_id: &str,
     ) -> PortResult<PlaintextCloudReceipt> {
         if input_id.trim().is_empty() || input_id.len() > 256 {
@@ -344,6 +361,8 @@ impl DesktopWindow {
         self.authorize_roost_session(ws.clone(), sid.clone(), SessionAccess::Read)
             .await?;
         let runtime = self.runtime();
+        let (_, fields) = load_session_meta_fields_cas(runtime, ws, sid).await?;
+        let _ = ensure_target_machine(&fields, expected_machine_id)?;
         let ns = runtime.open_namespace(ws).await?;
         let remote_configured = runtime.workspace_remote_attached(ws);
         match lookup_roost_user_turn(

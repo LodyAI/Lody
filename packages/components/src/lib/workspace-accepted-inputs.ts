@@ -290,6 +290,7 @@ export function createWorkspaceAcceptedInputs(args: {
         if (send.entry.userId !== args.accountId)
           throw new SessionInputNotSentError(text('sessions.sendError'));
       }
+      return send.targetMachineId ?? target;
     };
 
     const isCanonicalVisible = (
@@ -349,7 +350,7 @@ export function createWorkspaceAcceptedInputs(args: {
       paused: args.paused,
       listPending: async () => [],
       submit: async (send, signal) => {
-        await validateCanonicalTarget(send);
+        const targetMachineId = await validateCanonicalTarget(send);
         const messageText = extractCanonicalText(send);
         const { mode, expectedTurnId } = mapCanonicalDelivery(send.delivery);
         const runConfig = extractCanonicalTurnRunConfig(
@@ -404,6 +405,7 @@ export function createWorkspaceAcceptedInputs(args: {
           return await transport.submit(
             {
               sessionId: send.sessionId,
+              ...(targetMachineId ? { machineId: targetMachineId } : {}),
               inputId: send.id,
               text: messageText,
               mode,

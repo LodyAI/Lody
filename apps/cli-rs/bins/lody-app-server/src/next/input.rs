@@ -51,16 +51,23 @@ impl Host {
         }
     }
 
-    pub(super) async fn lookup(
+    pub(super) async fn lookup_for_target(
         &self,
         sid: &SessionId,
+        expected_machine: Option<&MachineId>,
         id: &str,
         text: Option<&str>,
     ) -> Result<Receipt, Error> {
         if self.is_cloud() {
             let verdict = self
                 .window
-                .next_plaintext_cloud_receipt(&self.owner.ws, sid, &self.owner.user, id)
+                .next_plaintext_cloud_receipt(
+                    &self.owner.ws,
+                    sid,
+                    &self.owner.user,
+                    expected_machine.map(|m| m.0.as_str()),
+                    id,
+                )
                 .await
                 .map_err(port)?;
             return Ok(match verdict {
@@ -316,6 +323,7 @@ impl Host {
                     &self.owner.ws,
                     &target.session_id,
                     &self.owner.user,
+                    Some(&target.machine_id.0),
                     &input.input_id.0,
                     cloud_mode,
                     &composed.prompt,
@@ -436,7 +444,12 @@ impl Host {
         Ok(Receipt::Accepted)
     }
 
-    pub(super) async fn stop(&self, sid: SessionId, turn: TurnId) -> Result<bool, Error> {
+    pub(super) async fn stop_for_target(
+        &self,
+        sid: SessionId,
+        expected_machine: Option<MachineId>,
+        turn: TurnId,
+    ) -> Result<bool, Error> {
         if turn.0.trim().is_empty() || turn.0.len() > 256 {
             return Err(Error::InvalidRequest);
         }
@@ -446,7 +459,13 @@ impl Host {
         if self.is_cloud() {
             return self
                 .window
-                .next_plaintext_cloud_stop(&self.owner.ws, &sid, &self.owner.user, &turn.0)
+                .next_plaintext_cloud_stop(
+                    &self.owner.ws,
+                    &sid,
+                    &self.owner.user,
+                    expected_machine.as_ref().map(|m| m.0.as_str()),
+                    &turn.0,
+                )
                 .await
                 .map_err(port);
         }

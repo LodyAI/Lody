@@ -864,11 +864,35 @@ export function createCanonicalWorkspaceClientRegistry(options: {
   })
 
   const createInputTransport = (workspaceId: string): CanonicalWorkspaceInputTransport => {
-    const requireTarget = async (sessionId: string) => {
+    const isLocalWorkspace = isLocalCanonicalWorkspaceId(workspaceId)
+    const requireTarget = async (
+      sessionId: string,
+      signal?: AbortSignal,
+      explicitMachineId?: string
+    ) => {
       const wsClient = await getClient(workspaceId)
-      const machineId = wsClient.getAttachInfo()?.machineId
-      if (!machineId) {
+      const attachMachineId = wsClient.getAttachInfo()?.machineId
+      if (!attachMachineId) {
         throw new CanonicalClientError('closed', 'Canonical workspace client is not attached')
+      }
+      let machineId = attachMachineId
+      if (!isLocalWorkspace) {
+        const explicit = explicitMachineId?.trim()
+        if (explicit) {
+          machineId = explicit
+        } else {
+          const meta = await wsClient
+            .createWorkspaceDataTransport()
+            .readSessionMeta(sessionId, signal)
+          const remoteMachineId = meta?.machineId?.trim()
+          if (!remoteMachineId) {
+            throw new CanonicalClientError(
+              'unauthorized',
+              'Target session metadata is unavailable'
+            )
+          }
+          machineId = remoteMachineId
+        }
       }
       return {
         wsClient,
@@ -881,9 +905,13 @@ export function createCanonicalWorkspaceClientRegistry(options: {
     }
 
     return {
-      cloudDirectOnly: !isLocalCanonicalWorkspaceId(workspaceId),
+      cloudDirectOnly: !isLocalWorkspace,
       async submit(params, signal) {
-        const { wsClient, target } = await requireTarget(params.sessionId)
+        const { wsClient, target } = await requireTarget(
+          params.sessionId,
+          signal,
+          params.machineId
+        )
         let modePart: CanonicalSendMode
         if (params.mode === 'steer' || params.mode === 'interruptAndSend') {
           if (!params.expectedTurnId) {
@@ -911,11 +939,11 @@ export function createCanonicalWorkspaceClientRegistry(options: {
         )
       },
       async lookupReceipt(sessionId, inputId, signal) {
-        const { wsClient, target } = await requireTarget(sessionId)
+        const { wsClient, target } = await requireTarget(sessionId, signal)
         return await wsClient.lookupReceipt({ target, inputId }, signal ? { signal } : undefined)
       },
       async stopTurn(sessionId, expectedTurnId, signal) {
-        const { wsClient, target } = await requireTarget(sessionId)
+        const { wsClient, target } = await requireTarget(sessionId, signal)
         return await wsClient.stopTurn({ target, expectedTurnId }, signal ? { signal } : undefined)
       },
       async stageAttachments(params, signal) {
@@ -927,7 +955,7 @@ export function createCanonicalWorkspaceClientRegistry(options: {
         return await wsClient.cancelAttachmentStaging(sessionId, inputId)
       },
       async retryInput(params, signal) {
-        const { wsClient, target } = await requireTarget(params.sessionId)
+        const { wsClient, target } = await requireTarget(params.sessionId, signal)
         return await wsClient.retryInput(
           {
             target,
@@ -938,7 +966,7 @@ export function createCanonicalWorkspaceClientRegistry(options: {
         )
       },
       async abandonInput(params, signal) {
-        const { wsClient, target } = await requireTarget(params.sessionId)
+        const { wsClient, target } = await requireTarget(params.sessionId, signal)
         return await wsClient.abandonInput(
           {
             target,
@@ -949,7 +977,7 @@ export function createCanonicalWorkspaceClientRegistry(options: {
         )
       },
       async moveQueuedItem(params, signal) {
-        const { wsClient, target } = await requireTarget(params.sessionId)
+        const { wsClient, target } = await requireTarget(params.sessionId, signal)
         return await wsClient.moveQueuedItem(
           {
             target,
@@ -963,12 +991,12 @@ export function createCanonicalWorkspaceClientRegistry(options: {
         )
       },
       async editQueuedItem(params, signal) {
-        const { wsClient, target } = await requireTarget(params.sessionId)
+        const { wsClient, target } = await requireTarget(params.sessionId, signal)
         const { sessionId: _sessionId, ...rest } = params
         return await wsClient.editQueuedItem({ target, ...rest }, signal ? { signal } : undefined)
       },
       async promoteQueuedItem(params, signal) {
-        const { wsClient, target } = await requireTarget(params.sessionId)
+        const { wsClient, target } = await requireTarget(params.sessionId, signal)
         return await wsClient.promoteQueuedItem(
           {
             target,
@@ -982,7 +1010,7 @@ export function createCanonicalWorkspaceClientRegistry(options: {
         )
       },
       async withdrawQueuedItem(params, signal) {
-        const { wsClient, target } = await requireTarget(params.sessionId)
+        const { wsClient, target } = await requireTarget(params.sessionId, signal)
         return await wsClient.withdrawQueuedItem(
           {
             target,
@@ -993,7 +1021,7 @@ export function createCanonicalWorkspaceClientRegistry(options: {
         )
       },
       async respondInteraction(params, signal) {
-        const { wsClient, target } = await requireTarget(params.sessionId)
+        const { wsClient, target } = await requireTarget(params.sessionId, signal)
         return await wsClient.respondInteraction(
           {
             target,
@@ -1006,7 +1034,7 @@ export function createCanonicalWorkspaceClientRegistry(options: {
         )
       },
       async saveDraft(params, signal) {
-        const { wsClient, target } = await requireTarget(params.sessionId)
+        const { wsClient, target } = await requireTarget(params.sessionId, signal)
         return await wsClient.saveDraft(
           {
             target,
@@ -1023,7 +1051,7 @@ export function createCanonicalWorkspaceClientRegistry(options: {
         )
       },
       async clearDraft(params, signal) {
-        const { wsClient, target } = await requireTarget(params.sessionId)
+        const { wsClient, target } = await requireTarget(params.sessionId, signal)
         return await wsClient.clearDraft(
           {
             target,

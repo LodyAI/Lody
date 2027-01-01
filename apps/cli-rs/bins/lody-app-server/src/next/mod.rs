@@ -681,8 +681,9 @@ impl Host {
         request.validate(CAPS)?;
         self.check_target(&request.target)?;
         let applied = self
-            .stop(
+            .stop_for_target(
                 request.target.session_id.clone(),
+                Some(request.target.machine_id.clone()),
                 request.expected_turn_id.clone(),
             )
             .await?;
@@ -698,7 +699,9 @@ impl Host {
         key.validate(CAPS)?;
         self.check_target(&key.target)?;
         let sid = &key.target.session_id;
-        let receipt = self.lookup(sid, &key.input_id.0, None).await?;
+        let receipt = self
+            .lookup_for_target(sid, Some(&key.target.machine_id), &key.input_id.0, None)
+            .await?;
         self.verify().await?;
         self.session(sid)?;
         if !self.is_cloud() {
