@@ -571,6 +571,7 @@ fn compute_queue_and_message_state(
             } else {
                 match run_state_and_code {
                     Some((ScheduleRunState::Finished | ScheduleRunState::Dispatched, _)) => "sent",
+                    Some((ScheduleRunState::Skipped, _)) if !enabled => "cancelled",
                     Some((ScheduleRunState::Failed | ScheduleRunState::Skipped, _)) => "failed",
                     Some((
                         ScheduleRunState::Pending
@@ -1311,6 +1312,20 @@ mod runtime_status_tests {
             now_ms: 2_000,
         });
         assert_eq!(msg_state.as_deref(), Some("failed"));
+
+        // Cancelling a message with a run already waiting also skips that run.
+        let (_, _, cancelled_state) = compute_queue_and_message_state(RuntimeQueueStateInput {
+            enabled: false,
+            scheduled_message: true,
+            consumed_complete_message: false,
+            disabled_globally: false,
+            doc_blocked_code: None,
+            latest_run: Some((&skipped_run, json!({}))),
+            existing_runtime: None,
+            next_scheduled_at: None,
+            now_ms: 2_000,
+        });
+        assert_eq!(cancelled_state.as_deref(), Some("cancelled"));
 
         let (_, _, sent_state) = compute_queue_and_message_state(RuntimeQueueStateInput {
             enabled: true,
