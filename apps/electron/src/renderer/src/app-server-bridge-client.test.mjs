@@ -330,3 +330,56 @@ void test('AppServerBridgeClient prioritizes scope/invalidated ahead of buffered
 
   client.close('test_done')
 })
+
+test('onDisconnected fires on port replacement, connectionEpoch change, and close without replaying to new subscribers', async () => {
+  const client = new AppServerBridgeClient()
+  const pair1 = new MockPortPair()
+  pair1.port2.start()
+  const pair2 = new MockPortPair()
+  pair2.port2.start()
+
+  const eventsBefore = []
+  client.onDisconnected((ev) => eventsBefore.push(ev.reason))
+
+  client.attachPort(pair1.port1)
+  pair1.port2.postMessage({
+    type: 'ready',
+    connectionEpoch: 1,
+    accountEpoch: 1,
+    workspaceEpoch: 1
+  })
+  await new Promise((resolve) => queueMicrotask(resolve))
+  assert.deepEqual(eventsBefore, [])
+
+  // Port replacement notifies existing subscribers and resets activeConnectionEpoch.
+  client.attachPort(pair2.port1)
+  assert.deepEqual(eventsBefore, ['bridge_port_replaced'])
+
+  // A subscriber registered after reconnect must NOT receive the stale disconnect event.
+  const eventsAfter = []
+  client.onDisconnected((ev) => eventsAfter.push(ev.reason))
+  assert.deepEqual(eventsAfter, [])
+
+  // First positive ready on the new port establishes epoch 2 without double-firing.
+  pair2.port2.postMessage({
+    type: 'ready',
+    connectionEpoch: 2,
+    accountEpoch: 1,
+    workspaceEpoch: 1
+  })
+  await new Promise((resolve) => queueMicrotask(resolve))
+  assert.deepEqual(eventsAfter, [])
+
+  // Same-port reconnect to a new server epoch notifies active subscribers.
+  pair2.port2.postMessage({
+    type: 'ready',
+    connectionEpoch: 3,
+    accountEpoch: 1,
+    workspaceEpoch: 1
+  })
+  await new Promise((resolve) => queueMicrotask(resolve))
+  assert.deepEqual(eventsAfter, ['bridge_connection_epoch_changed'])
+
+  client.close('shutdown')
+  assert.deepEqual(eventsAfter, ['bridge_connection_epoch_changed', 'shutdown'])
+})

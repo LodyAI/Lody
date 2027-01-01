@@ -239,6 +239,8 @@ export class AppServerBridgeClient {
   )
   private readonly fenceEmitter = new BufferedEmitter<BridgeFenceEvent>()
   private readonly errorEmitter = new BufferedEmitter<{ code: string; message: string }>()
+  private readonly disconnectedListeners = new Set<(event: { reason?: string }) => void>()
+  private activeConnectionEpoch: number | null = null
 
   constructor(options: AppServerBridgeClientOptions = {}) {
     const rawTarget =
@@ -299,6 +301,25 @@ export class AppServerBridgeClient {
 
   onError(listener: (event: { code: string; message: string }) => void): () => void {
     return this.errorEmitter.on(listener)
+  }
+
+  /** Fires only for active subscribers when the underlying port or server epoch is replaced/closed. */
+  onDisconnected(listener: (event: { reason?: string }) => void): () => void {
+    if (this.closed) return () => {}
+    this.disconnectedListeners.add(listener)
+    return () => {
+      this.disconnectedListeners.delete(listener)
+    }
+  }
+
+  private emitDisconnected(reason: string): void {
+    for (const listener of [...this.disconnectedListeners]) {
+      try {
+        listener({ reason })
+      } catch {
+        // Subscriber errors must not prevent notifying remaining listeners.
+      }
+    }
   }
 
   connect(acquirePort: (nonce: string) => void, timeoutMs = 15_000): Promise<void> {
@@ -382,6 +403,7 @@ export class AppServerBridgeClient {
       port.close()
       return
     }
+    const replaced = this.port !== null
     if (this.port) {
       this.port.onmessage = null
       this.port.onmessageerror = null
@@ -400,6 +422,7 @@ export class AppServerBridgeClient {
       this.outboundCredit.resetEpoch(0)
       this.inboundCredit.resetEpoch(0)
       this.inboundAckScheduled = false
+      this.activeConnectionEpoch = null
     }
     this.port = port
     port.onmessage = (event) => {
@@ -412,6 +435,9 @@ export class AppServerBridgeClient {
       })
     }
     port.start()
+    if (replaced) {
+      this.emitDisconnected('bridge_port_replaced')
+    }
   }
 
   /** Subscribes to Main-pushed replacement ports after a bridge restart or reconnect. */
@@ -645,6 +671,8 @@ export class AppServerBridgeClient {
     this.notificationEmitter.clear()
     this.fenceEmitter.clear()
     this.errorEmitter.clear()
+    this.emitDisconnected(reason)
+    this.disconnectedListeners.clear()
 
     if (this.port) {
       const activePort = this.port
@@ -749,7 +777,11 @@ export class AppServerBridgeClient {
       inboundCost <= MAX_CONTROL_MESSAGE_BYTES
     try {
       switch (msg.type) {
-        case 'ready':
+        case 'ready': {
+          const previousEpoch = this.activeConnectionEpoch
+          if (msg.connectionEpoch > 0) {
+            this.activeConnectionEpoch = msg.connectionEpoch
+          }
           this.outboundCredit.adoptEpoch(msg.connectionEpoch)
           this.inboundCredit.adoptEpoch(msg.connectionEpoch)
           this.readyEmitter.emit({
@@ -757,7 +789,15 @@ export class AppServerBridgeClient {
             accountEpoch: msg.accountEpoch,
             workspaceEpoch: msg.workspaceEpoch
           })
+          if (
+            previousEpoch !== null &&
+            msg.connectionEpoch > 0 &&
+            msg.connectionEpoch !== previousEpoch
+          ) {
+            this.emitDisconnected('bridge_connection_epoch_changed')
+          }
           break
+        }
         case 'rpc-response': {
           const pending = this.pendingRpcs.get(String(msg.id))
           if (!pending) return
