@@ -104,6 +104,16 @@ reply arrives first. An applied Steer belongs to its original assistant. A
 refused Steer can wait for ordinary execution. Unknown delivery stays distinct
 from either outcome. Presence continues to describe the live session.
 
+## Concurrent legacy edits
+
+Legacy `mq` saves keep both the container and turn IDs. The renderer checks the
+[selected input](../../packages/components/src/lib/session-send-status.ts) before
+Send or Steer and again inside the [removal](../../packages/components/src/providers/workspace-writer-impl.ts).
+An edit observed after admission stays paused. When a remote deletion wins before
+the replicas meet, the editor can recover the prepared input from its [local
+copy](../notes/implemented/architecture/2026-10-13-backend-independent-send-acceptance.md#legacy-queue-edits).
+Only versioned host decisions can exclude a concurrent claim.
+
 ## Stop and retained queue drafts
 
 Stop pauses existing queue rows without removing their content or adding them to model context.

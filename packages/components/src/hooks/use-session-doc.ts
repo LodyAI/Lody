@@ -1,5 +1,6 @@
 import { buildDraftUserHistoryEntry } from '@/lib/session-attachment-draft';
 import type { SessionAttachmentDraft } from '@/lib/session-attachment-draft';
+import { matchesSavedEdit } from '@/lib/session-send-status';
 import { acceptSessionUserTurn } from '../lib/session-send-admission';
 import {
   hasOwnerLease,
@@ -106,7 +107,7 @@ export type UseSessionDocResult = {
     patch: QueuedMessageEditPatch,
     options?: { attachments?: SessionAttachmentDraft[]; onAccepted?: () => void }
   ) => Promise<void>;
-  removeMessageQueueItem: (cid: string, reason?: 'after-send') => Promise<void>;
+  removeMessageQueueItem: (target: string | MessageQueueItem) => Promise<void>;
   updateMessageQueueItem: (
     cid: string,
     updater: (item: MessageQueueItem) => MessageQueueItem
@@ -484,19 +485,26 @@ export function useSessionDoc(
         { ...patch, userTurnId },
         attachments,
         saveOptions?.onAccepted,
-        { cid }
+        {
+          cid,
+          paused: current.paused,
+          replaces: runtime.pendingSends
+            ?.getSnapshot()
+            .find((send) => send.sessionId === sessionId && matchesSavedEdit(send, current))?.id,
+        }
       );
     },
     [runtime, sessionId, withStore]
   );
 
   const removeMessageQueueItem = useCallback(
-    async (cid: string, reason?: 'after-send') => {
+    async (target: string | MessageQueueItem) => {
+      const cid = typeof target === 'string' ? target : target.$cid;
       if (!runtime) {
         throw new Error('Runtime not ready');
       }
       if (isSessionQueueRevision(cid)) return removeOwnerRow(runtime, sessionId, cid);
-      await runtime.writer.removeSessionMessage(sessionId, cid, reason);
+      await runtime.writer.removeSessionMessage(sessionId, target);
     },
     [runtime, sessionId]
   );

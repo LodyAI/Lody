@@ -12,13 +12,14 @@ const emptySnapshot = () => EMPTY;
 const emptySubscribe = () => () => {};
 
 function useQueuedTurnIds(items: readonly MessageQueueItem[]) {
-  return useMemo(
-    () =>
-      new Set(
-        items.flatMap((item) => (item.userTurnId ? [item.userTurnId, item.$cid] : [item.$cid]))
-      ),
-    [items]
-  );
+  return useMemo(() => {
+    const rows = new Map<string, MessageQueueItem>();
+    for (const item of items) {
+      rows.set(item.$cid, item);
+      if (item.userTurnId) rows.set(item.userTurnId, item);
+    }
+    return rows;
+  }, [items]);
 }
 
 /**

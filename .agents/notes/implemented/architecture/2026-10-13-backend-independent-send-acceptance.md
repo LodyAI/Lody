@@ -70,6 +70,19 @@ exercise the old scan, mixed checkpoints, damaged commands and late evidence
 using a local IndexedDB implementation. Deployed clients can still have
 different upgrade schedules.
 
+## Legacy queue edits
+
+A [composer save](../feature/2026-11-27-queued-message-composer-edit.md) can race
+a remote Send or Steer. The other replica may already have deleted the container
+when it learns about the edit. Re-enqueuing the edit could run it a second time.
+The renderer keeps the prepared input and attachment references under a local
+operation ID in the same database. A separate compound key excludes these drafts
+from both delivery scans, including after downgrade. Discard does not interrupt
+another send. An unresolved copy costs local space until the user replaces it,
+discards it or matching history takes over. The destination, author and
+[authored input](../../../../packages/shared/src/session-input.ts) must agree.
+A match proves recoverability only. The shared row can still disappear.
+
 ## Responsibilities and lifecycle
 
 The following describes the existing Roost acceptance route when the versioned

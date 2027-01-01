@@ -4,13 +4,11 @@ import type { SessionAttachmentDraft } from './session-attachment-draft';
 import type { UserTurnSend } from './session-send-delivery';
 
 /**
- * A send held in renderer memory because its attachments are still being
- * prepared, or because an earlier held send of the same conversation is. Nothing
- * of it exists in the synchronized documents until it is written, and nothing
- * persists it: closing the window loses it (the page asks first).
+ * A local input as displayed by the renderer. Unprepared attachments are
+ * held in memory. The input store can persist prepared messages and edits.
  */
 export type PendingSessionSend = UserTurnSend & {
-  /** The user turn id (`entry.id`). */
+  /** The input ID, or the local operation ID for an edit of an existing input. */
   id: string;
   workspaceId: string;
   /** Machine that runs the conversation; selects local preparation or transfer. */

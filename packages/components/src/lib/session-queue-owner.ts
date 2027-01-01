@@ -7,6 +7,7 @@ import {
   machineSupportsSessionQueueOperations,
   matchedSessionQueueResponse,
   queueDestinationId,
+  queuedInputEvidence,
   sessionHostQueue,
   resolveSessionAuthoredText,
   hasSessionHostOffer,
@@ -120,6 +121,28 @@ function accepted(send: PendingSessionSend, r: SessionQueueReceipt) {
 
 /** After acknowledgement a local body stays until this exact version can take its place. */
 export function ownerInputVisible(send: PendingSessionSend, store: SessionDocStore): boolean {
+  if (!send.owner && send.queueReplace && store.historyBackend === send.historyBackend) {
+    // A legacy deletion can cover an older version with the same ID.
+    // Only a readable copy of the edited input can replace the local one.
+    const evidence = queuedInputEvidence(send.entry.inputConfig);
+    if (!evidence) return false;
+    const matches = (id: string) => {
+      const index = store.history.indexOf(id);
+      const turn = index < 0 ? undefined : store.history.turn(index);
+      return (
+        turn?.role === 'user' &&
+        turn.id === id &&
+        turn.userId === send.entry.userId &&
+        queuedInputEvidence(turn.inputConfig) === evidence
+      );
+    };
+    // A later pause can move delivery to the resend ID. A pre-pause
+    // history entry cannot confirm an edit made after Stop.
+    return (
+      (!send.queueReplace.paused && matches(send.entry.id)) ||
+      matches(queueDestinationId(send.entry.id, true))
+    );
+  }
   const op = send.operation;
   const backend = send.historyBackend;
   if (

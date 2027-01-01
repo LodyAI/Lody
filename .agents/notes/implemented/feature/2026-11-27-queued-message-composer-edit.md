@@ -42,7 +42,8 @@ ordinary draft.
   is visible. Leaving stops it and the existing lease expires. A save that is
   still preparing attachments is runtime-owned and renews the lease until the
   replacement lands. A row that disappears while edited ends the edit and keeps
-  its content as a draft. Reload loses the edit, like any composer draft.
+  its content as a draft. Reload loses an unsaved composer edit. A prepared
+  legacy save has a [local recovery copy](../architecture/2026-10-13-backend-independent-send-acceptance.md#legacy-queue-edits).
 - **Visibility of frozen config.** Each row has a details popover with the full
   message and frozen run configuration. A short difference tag appears only on
   wide sheets, and avatars only when someone else has queued in a multi-member

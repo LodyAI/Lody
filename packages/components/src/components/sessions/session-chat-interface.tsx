@@ -186,6 +186,7 @@ import {
   revokeRestoredDraftPreviews,
 } from '@/lib/pending-send-draft-restore';
 import type { PendingSessionSend } from '@/lib/session-pending-sends';
+import { matchesSavedEdit, sameQueueInput } from '@/lib/session-send-status';
 import { getComposerInlineAttachmentsPolicy } from '../../plugins/composer-contributions';
 import { useSessionMcpSelection } from '@/hooks/use-session-mcp-selection';
 import {
@@ -7798,7 +7799,11 @@ export const SessionChatInterface = memo(
               return row;
             });
             if (!current) return;
-            item = current as MessageQueueItem;
+            if (!isSessionQueueRevision(item.$cid) && !sameQueueInput(current, item)) {
+              toast.error(t('sessions.sendError'));
+              return;
+            }
+            item = current;
           }
           if (isSessionQueueRevision(item.$cid)) {
             if (!runtime) throw new Error(t('sessions.sendError'));
@@ -7862,7 +7867,7 @@ export const SessionChatInterface = memo(
             },
             { delivery: { ...delivery, source: 'mq' } }
           );
-          await removeMessageQueueItem(item.$cid, 'after-send');
+          await removeMessageQueueItem(item);
           if (accepted !== 'pending') trackMessageSend(entry.id);
           void touchSessionActivity(session.id).catch((error: unknown) => {
             console.warn('Failed to update session activity for queued send', error);
@@ -7961,11 +7966,18 @@ export const SessionChatInterface = memo(
     const tryRemoveQueueItem = useCallback(
       async (itemId: string) => {
         try {
+          const row = messageQueue.find((item) => item.$cid === itemId);
+          const saved =
+            row &&
+            runtime?.pendingSends
+              ?.getSnapshot()
+              .find((send) => send.sessionId === session.id && matchesSavedEdit(send, row));
           if (!isSessionQueueRevision(itemId) && runtime?.writer?.withdrawSessionMessage) {
             await runtime.writer.withdrawSessionMessage(session.machineId, session.id, itemId);
           } else {
             await removeMessageQueueItem(itemId);
           }
+          if (saved) await runtime?.pendingSends?.cancel(saved.id);
           captureSessionEvent('session/queue_item_removed', {
             queue_item_id: itemId,
           });
@@ -7983,7 +7995,15 @@ export const SessionChatInterface = memo(
           return false;
         }
       },
-      [captureSessionEvent, removeMessageQueueItem, runtime, session.machineId, session.id, t]
+      [
+        captureSessionEvent,
+        messageQueue,
+        removeMessageQueueItem,
+        runtime,
+        session.machineId,
+        session.id,
+        t,
+      ]
     );
 
     const handleRemoveQueueItem = useCallback(
@@ -9495,9 +9515,13 @@ export const SessionChatInterface = memo(
                                       }
                                       messageFileDiffEntriesByTurn={messageFileDiffEntriesByTurn}
                                       assistantActions={assistantQuickActions}
-                                      assistantActionsMessageId={latestCompletedProposedPlan?.entryId}
+                                      assistantActionsMessageId={
+                                        latestCompletedProposedPlan?.entryId
+                                      }
                                       onCopyContext={handleStreamCopyContext}
-                                      onForkAsText={privateChat ? undefined : handleStreamForkAsText}
+                                      onForkAsText={
+                                        privateChat ? undefined : handleStreamForkAsText
+                                      }
                                       onForkLastAssistant={
                                         privateChat ? undefined : onForkLastAssistant
                                       }

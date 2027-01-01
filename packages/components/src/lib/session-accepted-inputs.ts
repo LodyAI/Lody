@@ -2,6 +2,7 @@ import type { SessionId } from '@lody/shared';
 import type { SessionInputAcceptanceResult } from '@lody/shared/session-data';
 import type { SessionSendResources } from './session-send-resources';
 import type { PendingSessionSend } from './session-pending-sends';
+import { isSavedQueueEdit } from './session-send-status';
 import type { SessionInputStorage, StoredSessionInput } from './session-input-storage';
 import { SessionHistoryRequestError } from './roost-history-error';
 
@@ -203,10 +204,14 @@ export function createAcceptedSessionInputs(ports: InputPorts) {
       found < 0 ? [...sends, send] : sends.map((value, index) => (index === found ? send : value))
     );
   };
+  // Stored legacy edits are local copies only. Even after restart or an
+  // explicit retry they never reach a history port or gate the Session FIFO.
+  const deliverable = ({ send }: StoredSessionInput) => !send.queueReplace || !!send.owner;
   const load = async () => {
     const rows = await ports.storage.list();
     if (closed) return rows;
-    for (const row of rows) rememberDelivery(row.send);
+    const active = rows.filter(deliverable);
+    for (const row of active) rememberDelivery(row.send);
     const storedIds = new Set(rows.map((row) => row.id));
     const retained = sends.filter(
       (send) => !send.persisted && !storedIds.has(send.id) && !canceled.has(send.id)
@@ -223,7 +228,7 @@ export function createAcceptedSessionInputs(ports: InputPorts) {
         })),
       ...retained,
     ]);
-    return rows;
+    return active;
   };
   const initialized = ports.resources
     .run(
@@ -251,6 +256,7 @@ export function createAcceptedSessionInputs(ports: InputPorts) {
     waiting = 0
   ): Promise<boolean> => {
     if (row.canceled || canceled.has(row.id)) return true;
+    if (!deliverable(row)) throw new Error('Cannot deliver a local queue edit');
     const base = { sessionId: row.send.sessionId, inputId: row.id, waiting };
     if (row.state === 'failed') {
       project(row);
@@ -417,7 +423,7 @@ export function createAcceptedSessionInputs(ports: InputPorts) {
                 )
               )
                 return;
-              const rows = await ports.storage.list(sessionId);
+              const rows = await ports.storage.list(sessionId, 'delivery');
               let madeProgress = false;
               for (const [index, row] of rows.entries()) {
                 if (signal.aborted || closed) return;
@@ -468,7 +474,7 @@ export function createAcceptedSessionInputs(ports: InputPorts) {
     for (const id of new Set(rows.map((row) => row.send.sessionId))) drain(id);
   };
   const cancelWhere = async (match: (send: PendingSessionSend) => boolean) => {
-    const local = sends.filter(match);
+    const local = sends.filter((send) => match(send) && !isSavedQueueEdit(send));
     if (local.length > 0) {
       for (const send of local) canceled.add(send.id);
       publish(sends.filter((send) => !canceled.has(send.id)));
@@ -486,11 +492,21 @@ export function createAcceptedSessionInputs(ports: InputPorts) {
           [...local, ...stored.map((row) => row.send)].map((send) => [send.id, send])
         ).values(),
       ];
+      const active: PendingSessionSend[] = [];
       for (const send of all) {
+        if (send.queueReplace && !send.owner) {
+          // A draft owns no dispatch. Discarding it must not abort or wait
+          // behind a different input using the same Session lease.
+          await ports.storage.remove(send.id);
+          removeVisible(send.id);
+          ports.changed?.();
+          continue;
+        }
+        active.push(send);
         canceled.add(send.id);
         await ports.storage.patch(send.id, { canceled: true });
       }
-      return all;
+      return active;
     });
     if (selected.length === 0) return;
     publish(sends.filter((send) => !canceled.has(send.id)));
@@ -563,6 +579,13 @@ export function createAcceptedSessionInputs(ports: InputPorts) {
   return {
     getSnapshot: () => sends,
     rememberDelivery,
+    async retainQueueEdit(send: PendingSessionSend, signal: AbortSignal) {
+      await ensureInitialized();
+      signal.throwIfAborted();
+      if (closed || !send.queueReplace || send.owner) throw new Error('Invalid local queue edit');
+      project(await ports.storage.save(send));
+      ports.changed?.();
+    },
     ownsDelivery: (id: string, kind: PendingSessionSend['delivery']['kind']) =>
       deliveries.get(id)?.kind === kind,
     subscribe(listener: () => void) {
@@ -582,7 +605,7 @@ export function createAcceptedSessionInputs(ports: InputPorts) {
     },
     retry(id: string) {
       const send = sends.find((value) => value.id === id);
-      if (!send || closed) return;
+      if (!send || closed || isSavedQueueEdit(send)) return;
       if (!send.persisted) {
         const prior = saving.get(id) ?? Promise.resolve();
         void prior.then(() => persist(send));
@@ -622,13 +645,18 @@ export function createAcceptedSessionInputs(ports: InputPorts) {
     },
     capturePredecessors(sessionId: SessionId): Promise<readonly string[]> {
       const priorSaves = saveTail;
-      const local = sends.filter((send) => send.sessionId === sessionId).map((send) => send.id);
+      const local = sends
+        .filter((send) => send.sessionId === sessionId && !isSavedQueueEdit(send))
+        .map((send) => send.id);
       return ports.resources.run(
         async () => {
           await priorSaves;
           await ensureInitialized();
           return [
-            ...new Set([...local, ...(await ports.storage.list(sessionId)).map((row) => row.id)]),
+            ...new Set([
+              ...local,
+              ...(await ports.storage.list(sessionId, 'delivery')).map((row) => row.id),
+            ]),
           ];
         },
         undefined,
@@ -652,7 +680,7 @@ export function createAcceptedSessionInputs(ports: InputPorts) {
             )
           )
             return { ready: false as const, observed: revision };
-          const rows = (await ports.storage.list(sessionId)).filter((row) =>
+          const rows = (await ports.storage.list(sessionId, 'delivery')).filter((row) =>
             predecessors.has(row.id)
           );
           for (const [index, row] of rows.entries()) {
@@ -684,7 +712,10 @@ export function createAcceptedSessionInputs(ports: InputPorts) {
       const landed = new Set(ids);
       const selected = sends.filter(
         (send) =>
-          landed.has(send.id) && (hasCompleted(send.id) || (send.persisted && fullyHostOwned(send)))
+          landed.has(send.id) &&
+          (isSavedQueueEdit(send) ||
+            hasCompleted(send.id) ||
+            (send.persisted && fullyHostOwned(send)))
       );
       if (!selected.length) return;
       let changed = false;
@@ -705,16 +736,19 @@ export function createAcceptedSessionInputs(ports: InputPorts) {
               )
                 return false;
               const confirmed = row.state === 'confirmed' && hasCompleted(id);
-              if (!confirmed && !(fullyHostOwned(row.send) && row.state !== 'queued')) return false;
+              const edit = row.send.queueReplace && !row.send.owner;
+              if (!edit && !confirmed && !(fullyHostOwned(row.send) && row.state !== 'queued'))
+                return false;
               // A matching owner receipt and hydrated revision can arrive
               // after RPC loss. Inspect only. Never re-offer a landed Steer.
-              if (row.send.operation && !(await ports.visible(row.send, signal))) return false;
+              if ((edit || row.send.operation) && !(await ports.visible(row.send, signal)))
+                return false;
               if (signal.aborted || closed || canceled.has(id)) return false;
               await ports.storage.remove(id);
-              deliveries.set(id, { kind: row.send.delivery.kind, completed: true });
+              if (!edit) deliveries.set(id, { kind: row.send.delivery.kind, completed: true });
               removeVisible(id);
               changed = true;
-              return !confirmed;
+              return !edit && !confirmed;
             });
             if (released) drain(sessionId);
           }
