@@ -393,6 +393,202 @@ describe('useConversationSearch', () => {
     });
     expect(latest.available).toBe(false);
   });
+
+  it('auto-refreshes open results as indexing progresses, preserves active hit, throttles, and stops when idle', async () => {
+    vi.useFakeTimers();
+    const s1: ConversationSearchStatus = {
+      enabled: true,
+      indexedSessions: 1,
+      totalLocalSessions: 3,
+      totalReadableSessions: 3,
+      unsyncedSessions: 0,
+      pendingSessions: 2,
+      coveredSince: null,
+      building: true,
+    };
+    const s2: ConversationSearchStatus = {
+      ...s1,
+      indexedSessions: 2,
+      pendingSessions: 1,
+    };
+    const sDone: ConversationSearchStatus = {
+      ...s1,
+      indexedSessions: 3,
+      pendingSessions: 0,
+      building: false,
+    };
+
+    statusMock
+      .mockResolvedValueOnce(s1)
+      .mockResolvedValueOnce(s1) // no progress -> no refresh
+      .mockResolvedValueOnce(s2) // progressed -> refresh
+      .mockResolvedValueOnce(sDone); // finished -> final refresh, then polling stops
+
+    searchMock
+      .mockResolvedValueOnce({
+        groups: [
+          {
+            sessionId: 's1',
+            latestHitTime: 1000,
+            hitCount: 1,
+            hitCountCapped: false,
+            hits: [{ messageId: 'm1', source: 'user', time: 1000, score: 5 }],
+          },
+        ],
+        status: s1,
+      })
+      .mockResolvedValueOnce({
+        groups: [
+          {
+            sessionId: 's2',
+            latestHitTime: 2000,
+            hitCount: 1,
+            hitCountCapped: false,
+            hits: [{ messageId: 'm2', source: 'assistant', time: 2000, score: 6 }],
+          },
+          {
+            sessionId: 's1',
+            latestHitTime: 1000,
+            hitCount: 1,
+            hitCountCapped: false,
+            hits: [{ messageId: 'm1', source: 'user', time: 1000, score: 5 }],
+          },
+        ],
+        status: s2,
+      })
+      .mockResolvedValueOnce({
+        groups: [
+          {
+            sessionId: 's3',
+            latestHitTime: 3000,
+            hitCount: 1,
+            hitCountCapped: false,
+            hits: [{ messageId: 'm3', source: 'user', time: 3000, score: 7 }],
+          },
+          {
+            sessionId: 's2',
+            latestHitTime: 2000,
+            hitCount: 1,
+            hitCountCapped: false,
+            hits: [{ messageId: 'm2', source: 'assistant', time: 2000, score: 6 }],
+          },
+          {
+            sessionId: 's1',
+            latestHitTime: 1000,
+            hitCount: 1,
+            hitCountCapped: false,
+            hits: [{ messageId: 'm1', source: 'user', time: 1000, score: 5 }],
+          },
+        ],
+        status: sDone,
+      });
+
+    let latest!: ReturnType<typeof useConversationSearch>;
+    function Harness({ open, query }: { open: boolean; query: string }) {
+      latest = useConversationSearch({
+        open,
+        workspaceId: 'ws-live',
+        query,
+        debounceMs: 50,
+      });
+      return null;
+    }
+
+    renderEl(<Harness open query="needle" />);
+    await act(async () => {
+      vi.advanceTimersByTime(60);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(searchMock).toHaveBeenCalledTimes(1);
+    expect(latest.groups.map((g) => g.sessionId)).toEqual(['s1']);
+
+    // Select s1/m1 before new rows appear above it.
+    act(() => latest.selectHit('s1', 'm1', 0));
+    expect(latest.activeHit).toMatchObject({ sessionId: 's1', messageId: 'm1' });
+
+    // Poll 1: status unchanged (still 1/3) -> must NOT re-query.
+    await act(async () => {
+      vi.advanceTimersByTime(2000);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(searchMock).toHaveBeenCalledTimes(1);
+
+    // Poll 2: indexing advanced to 2/3 -> refreshes quietly (loading stays false) & preserves s1/m1.
+    await act(async () => {
+      vi.advanceTimersByTime(2000);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(searchMock).toHaveBeenCalledTimes(2);
+    expect(searchMock).toHaveBeenLastCalledWith(expect.objectContaining({ typing: false }));
+    expect(latest.loading).toBe(false);
+    expect(latest.groups.map((g) => g.sessionId)).toEqual(['s2', 's1']);
+    expect(latest.activeHit).toMatchObject({ sessionId: 's1', messageId: 'm1' });
+    expect(latest.activeHitIndex).toBe(1);
+
+    // Poll 3: indexing finishes (3/3, building: false) -> final refresh & keeps s1/m1 at index 2.
+    await act(async () => {
+      vi.advanceTimersByTime(2000);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(searchMock).toHaveBeenCalledTimes(3);
+    expect(latest.groups.map((g) => g.sessionId)).toEqual(['s3', 's2', 's1']);
+    expect(latest.activeHit).toMatchObject({ sessionId: 's1', messageId: 'm1' });
+    expect(latest.activeHitIndex).toBe(2);
+
+    // Idle after completion: zero further status or search requests.
+    const statusCallsWhenDone = statusMock.mock.calls.length;
+    await act(async () => {
+      vi.advanceTimersByTime(10_000);
+      await Promise.resolve();
+    });
+    expect(searchMock).toHaveBeenCalledTimes(3);
+    expect(statusMock).toHaveBeenCalledTimes(statusCallsWhenDone);
+  });
+
+  it('sends no search requests when closed or query is empty while indexing', async () => {
+    vi.useFakeTimers();
+    const sBuilding: ConversationSearchStatus = {
+      enabled: true,
+      indexedSessions: 1,
+      totalLocalSessions: 5,
+      totalReadableSessions: 5,
+      unsyncedSessions: 0,
+      pendingSessions: 4,
+      coveredSince: null,
+      building: true,
+    };
+    const sNext: ConversationSearchStatus = {
+      ...sBuilding,
+      indexedSessions: 2,
+      pendingSessions: 3,
+    };
+    statusMock.mockResolvedValueOnce(sBuilding).mockResolvedValueOnce(sNext);
+
+    function Harness({ open, query }: { open: boolean; query: string }) {
+      useConversationSearch({ open, workspaceId: 'ws-empty', query, debounceMs: 50 });
+      return null;
+    }
+
+    renderEl(<Harness open query="   " />);
+    await act(async () => {
+      vi.advanceTimersByTime(5000);
+      await Promise.resolve();
+    });
+    expect(searchMock).not.toHaveBeenCalled();
+
+    renderEl(<Harness open={false} query="needle" />);
+    await act(async () => {
+      vi.advanceTimersByTime(5000);
+      await Promise.resolve();
+    });
+    expect(searchMock).not.toHaveBeenCalled();
+  });
 });
 
 describe('useConversationSearchJump', () => {
