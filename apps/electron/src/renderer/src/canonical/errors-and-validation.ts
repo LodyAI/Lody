@@ -724,6 +724,12 @@ export function toCanonicalError(reason: unknown): Error {
           : 'unconfirmed'
       return new CanonicalClientError(normalized, reason.message, { cause: reason })
     }
+    if (reason.code === JSONRPC_ERROR_CODES.BUSY) {
+      return new CanonicalClientError('busy', reason.message, { cause: reason })
+    }
+    if (reason.code === JSONRPC_ERROR_CODES.TIMEOUT) {
+      return new CanonicalClientError('unconfirmed', reason.message, { cause: reason })
+    }
     if (
       reason.code === JSONRPC_ERROR_CODES.INVALID_PARAMS ||
       reason.code === JSONRPC_ERROR_CODES.INVALID_REQUEST
