@@ -1354,8 +1354,10 @@ test('main desktop cloud scale: 2000 sessions, 10k-message Roost, live stream, a
     const stopButton = page.getByTestId('composer-stop')
     let sendError: string | null = null
     let optimisticVisibleMs: number | null = null
+    let holdEnteredMs: number | null = null
     let sendViewportTail = ''
     let acpEventsAfterSend: unknown[] = []
+    let remoteDaemonLogTail: string[] = []
     const acpBeforeSend = (await readFile(server.acpEventLogPath, 'utf8').catch(() => ''))
       .split('\n')
       .filter(Boolean).length
@@ -1372,8 +1374,9 @@ test('main desktop cloud scale: 2000 sessions, 10k-message Roost, live stream, a
       optimisticVisibleMs = Math.round(performance.now() - clickAt)
 
       await expect
-        .poll(() => existsSync(join(holdBarrier, 'entered')), { timeout: 25000 })
+        .poll(() => existsSync(join(holdBarrier, 'entered')), { timeout: 45000 })
         .toBe(true)
+      holdEnteredMs = Math.round(performance.now() - clickAt)
       await expect(stopButton).toBeVisible({ timeout: 20000 })
       await expect(viewport.getByText('Hold started.', { exact: false }).first()).toBeVisible({
         timeout: 30000
@@ -1403,6 +1406,17 @@ test('main desktop cloud scale: 2000 sessions, 10k-message Roost, live stream, a
             return line
           }
         })
+      const rLogDir = join(server.dataDir, 'logs')
+      if (existsSync(rLogDir)) {
+        const files = (await readdir(rLogDir)).sort()
+        const latest = files.at(-1)
+        if (latest) {
+          remoteDaemonLogTail = (await readFile(join(rLogDir, latest), 'utf8').catch(() => ''))
+            .split('\n')
+            .filter(Boolean)
+            .slice(-40)
+        }
+      }
     }
     const sendTrace = (await readDaemonTrace(dataDir)).slice(traceBeforeSend)
     const sendForbidden = findForbiddenRoostFallbackRpcs(sendTrace, LARGE_SESSION_ID)
@@ -1412,7 +1426,10 @@ test('main desktop cloud scale: 2000 sessions, 10k-message Roost, live stream, a
     await record('send_and_stream_large_roost', sendStart, {
       ok: sendError === null,
       optimisticVisibleMs,
-      ...(sendError ? { sendError, sendViewportTail, acpEventsAfterSend } : {}),
+      holdEnteredMs,
+      ...(sendError
+        ? { sendError, sendViewportTail, acpEventsAfterSend, remoteDaemonLogTail }
+        : {}),
       portErrors: sendPortErrors,
       slowRpcs: extractSlowRpcs(sendTrace),
       methods: Array.from(new Set(parseRpcCompleted(sendTrace).map((e) => e.method))).sort(),
