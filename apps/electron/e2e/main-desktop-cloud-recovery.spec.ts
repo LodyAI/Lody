@@ -882,3 +882,81 @@ test('cloud disconnect and fault recovery: roost session', async () => {
 test('cloud disconnect and fault recovery: legacy loro session', async () => {
   await runRecoverySuite('loro')
 })
+
+async function withRoostDesktop(
+  body: (d: RecoveryFixture, page: Page, send: (text: string) => Promise<void>) => Promise<void>
+) {
+  const d = await createRecoveryFixture()
+  let failed = false
+  try {
+    const page = await d.signInAndOpenWorkspace({ roost: true })
+    await d.configure()
+    await body(d, page, async (text) => {
+      await page.locator(COMPOSER_SELECTOR).first().fill(text)
+      await expect(page.getByTestId('composer-send')).toBeEnabled({ timeout: 15000 })
+      await page.getByTestId('composer-send').click()
+    })
+  } catch (error) {
+    failed = true
+    await d.saveFailureArtifacts('failed')
+    throw error
+  } finally {
+    await d.dispose(failed)
+  }
+}
+
+const countPrompts = async (d: RecoveryFixture, marker: string) =>
+  (await readAcpEvents(d.acpEventLogPath)).filter(
+    (e) => e.event === 'prompt-start' && e.mode !== 'title' && e.marker === marker
+  ).length
+
+test('approvals in a conversation created this run survive a disconnect and reach the agent', () =>
+  withRoostDesktop(async (d, page, send) => {
+    const view = page.locator('[data-conversation-scroll-engine]')
+    await send('[MARK:seed]')
+    await expect(view.getByText('Echo: [MARK:seed]').first()).toBeVisible({ timeout: 30000 })
+    for (const [marker, name, outcome] of [
+      ['allow', /^Allow/iu, 'allow-once'],
+      ['reject', /^(Reject|Deny)/iu, 'reject-once']
+    ] as const) {
+      await send(`[SCRIPTED:PERMISSION:Approve edit] [MARK:${marker}]`)
+      const button = page.getByRole('button', { name }).first()
+      await expect(button).toBeVisible({ timeout: 25000 })
+      d.proxy.setOffline(true)
+      await page.waitForTimeout(7000)
+      d.proxy.setOffline(false)
+      await expect(button).toBeVisible({ timeout: 15000 })
+      await button.click()
+      await expect(button).toBeHidden({ timeout: 10000 })
+      await expect
+        .poll(
+          async () =>
+            (await readAcpEvents(d.acpEventLogPath)).find(
+              (e) => e.event === 'permission-outcome' && e.marker === marker
+            )?.outcome,
+          { timeout: 15000 }
+        )
+        .toBe(outcome)
+      await expect(page.getByTestId('composer-stop')).toHaveCount(0, { timeout: 20000 })
+    }
+  }))
+
+for (const cut of ['before', 'during'] as const) {
+  test(`a new conversation started ${cut} a disconnect is delivered exactly once`, () =>
+    withRoostDesktop(async (d, page, send) => {
+      if (cut === 'before') d.proxy.setOffline(true)
+      await send('[MARK:new-offline]')
+      d.proxy.setOffline(true)
+      await page.waitForTimeout(6000)
+      d.proxy.setOffline(false)
+      await expect.poll(() => countPrompts(d, 'new-offline'), { timeout: 60000 }).toBe(1)
+      await expect(
+        page
+          .locator('[data-conversation-scroll-engine]')
+          .getByText('Echo: [MARK:new-offline]')
+          .first()
+      ).toBeVisible({ timeout: 20000 })
+      await page.waitForTimeout(5000)
+      expect(await countPrompts(d, 'new-offline')).toBe(1)
+    }))
+}
