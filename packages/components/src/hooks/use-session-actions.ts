@@ -1058,7 +1058,13 @@ export function useSessionActions(): SessionActions {
       const now = getServerNow();
       const baseReadAt = getFiniteTimestamp(lastMessageAt) ?? now;
       const roomId = getSessionRoomId(sessionId);
-      const cachedMeta = store.get(sessionMetaCacheAtom)[roomId] as SessionMeta | undefined;
+      let cachedMeta = store.get(sessionMetaCacheAtom)[roomId] as SessionMeta | undefined;
+      if (!cachedMeta) {
+        const existing = await runtime.repo.getDocMeta(roomId);
+        if (!isLoroRepoDocDeleted(existing) && existing?.meta) {
+          cachedMeta = existing.meta as SessionMeta;
+        }
+      }
       const unreadMessageAt = getFiniteTimestamp(cachedMeta?.unreadMessageAt) ?? 0;
       const snoozedUntil = getFiniteTimestamp(cachedMeta?.snoozedUntil);
       const expiredSnoozeAt = snoozedUntil !== null && snoozedUntil <= now ? snoozedUntil : 0;
@@ -1078,9 +1084,15 @@ export function useSessionActions(): SessionActions {
         assertReadablePreferences
       );
       const rootId = cachedMeta?.parentSessionId;
-      const rootMeta = rootId
+      let rootMeta = rootId
         ? (store.get(sessionMetaCacheAtom)[getSessionRoomId(rootId)] as SessionMeta | undefined)
         : undefined;
+      if (rootId && !rootMeta) {
+        const existingRoot = await runtime.repo.getDocMeta(getSessionRoomId(rootId));
+        if (!isLoroRepoDocDeleted(existingRoot) && existingRoot?.meta) {
+          rootMeta = existingRoot.meta as SessionMeta;
+        }
+      }
       const rootSnoozedUntil = getFiniteTimestamp(rootMeta?.snoozedUntil);
       const rootLastReadAt = getFiniteTimestamp(rootMeta?.lastReadAt);
       // Reading a Tab acknowledges its conversation's wake-up, never the main
