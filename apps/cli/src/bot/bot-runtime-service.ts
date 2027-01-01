@@ -75,6 +75,8 @@ export class BotRuntimeService {
   private inboxSweep?: BotInboxSweep;
   private triggerService?: BotTriggerService;
   private collabRequestService?: BotCollabRequestService;
+  private readonly digestLocks = new Map<SessionId, Promise<boolean>>();
+  private readonly lastDigestBySession = new Map<SessionId, { id: string; body: string }>();
 
   constructor(deps: BotRuntimeServiceDeps) {
     this.deps = deps;
@@ -216,6 +218,23 @@ export class BotRuntimeService {
     backend: Awaited<ReturnType<typeof createSessionBackend>>;
   }): Promise<boolean> {
     if (!this.deps.userId) return false;
+    const prevLock = this.digestLocks.get(args.sessionId) ?? Promise.resolve(false);
+    const run = prevLock.catch(() => false).then(() => this.runTurnEndDigest(args));
+    this.digestLocks.set(args.sessionId, run);
+    try {
+      return await run;
+    } finally {
+      if (this.digestLocks.get(args.sessionId) === run) {
+        this.digestLocks.delete(args.sessionId);
+      }
+    }
+  }
+
+  private async runTurnEndDigest(args: {
+    sessionId: SessionId;
+    turnId?: string;
+    backend: Awaited<ReturnType<typeof createSessionBackend>>;
+  }): Promise<boolean> {
     try {
       const ownMeta = await this.readAliveSessionMeta(args.sessionId);
       if (!isBotSession(ownMeta) || isBotBackgroundContextSession(ownMeta)) return false;
@@ -231,10 +250,9 @@ export class BotRuntimeService {
       );
       const botCards = Object.values(allCards).filter((card) => card.botId === botId);
       const digest = buildBotTurnEndDigest(botCards);
-      if (!digest) return false;
 
       const historyCount = await args.backend.readHistoryCount();
-      const windowStart = Math.max(0, historyCount - 30);
+      const windowStart = Math.max(0, historyCount - 200);
       const recentTurns =
         historyCount > 0 ? await args.backend.readHistoryDirectory(windowStart, historyCount) : [];
       const replacedIds = new Set<string>();
@@ -254,7 +272,34 @@ export class BotRuntimeService {
           }
         }
       }
-      const latestDigest = [...digests].reverse().find((d) => !replacedIds.has(d.id));
+      const cached = this.lastDigestBySession.get(args.sessionId);
+      const latestDigest =
+        [...digests].reverse().find((d) => !replacedIds.has(d.id)) ??
+        (cached && !replacedIds.has(cached.id) ? cached : undefined);
+
+      // When all cards settle to 0, clear an existing unreplaced digest bubble
+      // rather than leaving a stale "**Needs you (N)**" line in the transcript.
+      const clearedBody = 'All caught up — no open Needs-you items.';
+      if (!digest) {
+        if (!latestDigest || latestDigest.body === clearedBody) return false;
+        const messageId = `${BOT_TURN_DIGEST_MESSAGE_PREFIX}${randomUUID()}`;
+        const result = await args.backend.applyHistoryAction({
+          kind: 'bot-output',
+          ...(args.turnId ? { turnId: args.turnId } : {}),
+          output: {
+            kind: 'message',
+            id: messageId,
+            body: clearedBody,
+            replaces: [latestDigest.id],
+            edited: true,
+            createdAt: getServerNow(),
+          },
+        });
+        if (result.matched)
+          this.lastDigestBySession.set(args.sessionId, { id: messageId, body: clearedBody });
+        return Boolean(result.matched);
+      }
+
       if (latestDigest && latestDigest.body === digest.markdown) return false;
 
       const messageId = `${BOT_TURN_DIGEST_MESSAGE_PREFIX}${randomUUID()}`;
@@ -269,6 +314,8 @@ export class BotRuntimeService {
           createdAt: getServerNow(),
         },
       });
+      if (result.matched)
+        this.lastDigestBySession.set(args.sessionId, { id: messageId, body: digest.markdown });
       return Boolean(result.matched);
     } catch (error) {
       this.deps.logger.debug(

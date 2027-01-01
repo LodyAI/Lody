@@ -854,9 +854,9 @@ describe('bot-stream-model', () => {
     );
   });
 
-  it('parses inline ref_file and ref_snippet tags with basename disambiguation', () => {
+  it('parses inline ref_file and ref_snippet tags with basename disambiguation and skips code blocks', () => {
     const segments = parseBotMessageRefSegments(
-      'See <ref_file path="src/a/index.ts" lines="12-18" /> and <ref_snippet path="src/b/index.ts" lines="3">const x = 1;</ref_snippet>'
+      'See <ref_file path="src/a/index.ts" lines="12-18" /> and `<ref_file path="ignored.ts" />` and\n```md\n<ref_file path="fenced.ts" />\n```\nand <ref_snippet path="src/b/index.ts" lines="3">const x = 1;</ref_snippet>'
     );
     expect(segments.map((s) => s.kind)).toEqual([
       'markdown',
@@ -867,5 +867,7 @@ describe('bot-stream-model', () => {
     const labels = buildRefDisplayLabels(segments);
     expect(labels.get('src/a/index.ts')).toBe('a/index.ts');
     expect(labels.get('src/b/index.ts')).toBe('b/index.ts');
+    expect(labels.has('ignored.ts')).toBe(false);
+    expect(labels.has('fenced.ts')).toBe(false);
   });
 });

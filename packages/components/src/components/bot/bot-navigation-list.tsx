@@ -265,7 +265,9 @@ function BotRow({
   const needsYou = item.conversations.filter((row) => row.bucket === 'needsYou').length;
   const working = item.conversations.filter((row) => row.bucket === 'working').length;
   const orbitState =
-    item.turnState ?? (needsYou > 0 ? 'blocked' : working > 0 ? 'working' : 'sleeping');
+    needsYou > 0 || item.turnState === 'blocked'
+      ? 'blocked'
+      : (item.turnState ?? (working > 0 ? 'working' : 'sleeping'));
   const blockedHint =
     item.turnState === 'blocked' && item.userActionRequired?.trim()
       ? item.userActionRequired.trim()
@@ -288,7 +290,14 @@ function BotRow({
           onClick={() => onSelectBot(item.id)}
           {...stylex.props(styles.main)}
         >
-          <span data-bot-orbit-state={orbitState} {...stylex.props(styles.orbitWrap)}>
+          <span
+            data-bot-orbit-state={orbitState}
+            {...stylex.props(
+              styles.orbitWrap,
+              orbitState === 'blocked' && styles.orbitBlocked,
+              orbitState === 'working' && styles.orbitWorking
+            )}
+          >
             <svg
               width={36}
               height={36}
@@ -307,24 +316,14 @@ function BotRow({
                       ? 0.9
                       : 0.28;
                 return (
-                  <circle
-                    key={i}
-                    cx={cx}
-                    cy={cy}
-                    r={1.15}
-                    opacity={opacity}
-                    fill={
-                      orbitState === 'blocked'
-                        ? 'var(--lody-color-warning, #d97706)'
-                        : orbitState === 'working'
-                          ? 'var(--lody-color-accent, #2563eb)'
-                          : 'currentColor'
-                    }
-                  />
+                  <circle key={i} cx={cx} cy={cy} r={1.15} opacity={opacity} fill="currentColor" />
                 );
               })}
             </svg>
             <BotSidebarAvatar avatarUrl={item.avatarUrl} active={active} size={36} />
+            {orbitState === 'blocked' ? (
+              <span aria-hidden="true" {...stylex.props(styles.orbitAttentionDot)} />
+            ) : null}
             {item.badgeCount && item.badgeCount > 0 ? (
               <span data-bot-navigation-badge={item.id} {...stylex.props(styles.badge)}>
                 {item.badgeCount > 99 ? '99+' : item.badgeCount}
@@ -419,11 +418,30 @@ const styles = stylex.create({
   },
   orbitSpin: {
     animationName: orbitSpinKeyframes,
-    animationDuration: '3.2s',
+    animationDuration: '1s',
     animationTimingFunction: 'linear',
     animationIterationCount: 'infinite',
   },
   needsYou: { color: colors.warning, fontWeight: 500 },
+  orbitBlocked: {
+    color: colors.warning,
+  },
+  orbitWorking: {
+    color: colors.accent,
+  },
+  orbitAttentionDot: {
+    position: 'absolute',
+    right: 2,
+    bottom: 2,
+    width: 6,
+    height: 6,
+    borderRadius: radius.full,
+    backgroundColor: colors.warning,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.elevatedBackground,
+    pointerEvents: 'none',
+  },
   groupHeader: {
     display: 'flex',
     alignItems: 'center',

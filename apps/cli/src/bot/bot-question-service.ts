@@ -18,6 +18,7 @@ import {
 } from '@lody/shared';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 import { getAliveDocMeta } from '@/lib/loro/repo-existence';
+import { patchSessionBotMarkerFresh } from './bot-catalog';
 import { formatErrorMessage } from '@/utils/format-error';
 import type { Logger } from '@/utils/logger';
 import { createSessionBackend } from '@/session/session-backend';
@@ -57,16 +58,13 @@ export class BotQuestionService {
     );
   }
 
-  private async setTurnState(sessionId: SessionId, meta: SessionMeta, blocked: boolean) {
-    if (!meta.bot) return;
-    await this.deps.manager.repo
-      .upsertDocMeta(getSessionRoomId(sessionId), {
-        bot: patchSessionBotMarker(meta.bot, {
-          turnState: blocked ? 'blocked' : 'working',
-          userActionRequired: blocked ? 'Answer question' : null,
-        }),
-      })
-      .catch(() => {});
+  private async setTurnState(sessionId: SessionId, _meta: SessionMeta, blocked: boolean) {
+    await patchSessionBotMarkerFresh(this.deps.manager, sessionId, (current) => {
+      if (blocked) return { turnState: 'blocked', userActionRequired: 'Answer question' };
+      return current.turnState === 'blocked'
+        ? { turnState: 'working', userActionRequired: null }
+        : null;
+    });
   }
 
   async ask(args: {

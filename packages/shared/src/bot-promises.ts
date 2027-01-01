@@ -8,6 +8,7 @@ import type { BotId, SessionId } from './ids';
 export const BOT_PROMISE_VERSION = 1 as const;
 export const BOT_PROMISE_STATUSES = ['pending', 'delivered', 'withdrawn', 'unconfirmed'] as const;
 export const BOT_PROMISE_MAX_RESCHEDULES = 3;
+export const BOT_PROMISE_MAX_DUE_MS = 366 * 24 * 60 * 60_000;
 export const BOT_PROMISE_OVERDUE_REMINDER_INTERVAL_MS = 24 * 60 * 60_000;
 export const BOT_PROMISE_UNCONFIRMED_EXPIRY_MS = 7 * 24 * 60 * 60_000;
 export const BOT_PROMISE_OUTCOME_MAX_CHARS = 500;
@@ -135,6 +136,9 @@ export function createBotPromiseDoc(input: {
   if (!Number.isFinite(input.dueAt) || input.dueAt <= input.now) {
     throw new Error('dueAt must be a future timestamp');
   }
+  if (input.dueAt > input.now + BOT_PROMISE_MAX_DUE_MS) {
+    throw new Error('dueAt must be within 366 days');
+  }
   const doc = normalizeBotPromiseDoc({
     v: BOT_PROMISE_VERSION,
     id: input.id,
@@ -158,7 +162,8 @@ export function rescheduleBotPromise(
   existing: BotPromiseDoc,
   dueAt: number,
   now: number,
-  note?: string
+  note?: string,
+  outcome?: string
 ): BotPromiseDoc {
   if (existing.status !== 'pending') {
     throw new Error(`cannot reschedule promise in status ${existing.status}`);
@@ -169,10 +174,21 @@ export function rescheduleBotPromise(
   if (!Number.isFinite(dueAt) || dueAt <= now) {
     throw new Error('dueAt must be a future timestamp');
   }
-  const nextNote =
-    note !== undefined ? normalizeBoundedText(note, BOT_PROMISE_NOTE_MAX_CHARS) : existing.note;
+  if (dueAt > now + BOT_PROMISE_MAX_DUE_MS) {
+    throw new Error('dueAt must be within 366 days');
+  }
+  const trimmedNote =
+    note !== undefined ? normalizeBoundedText(note, BOT_PROMISE_NOTE_MAX_CHARS) : undefined;
+  const nextNote = trimmedNote || existing.note;
+  const nextOutcome =
+    outcome !== undefined
+      ? normalizeBoundedText(outcome, BOT_PROMISE_OUTCOME_MAX_CHARS, {
+          collapseWhitespace: true,
+        }) || existing.outcome
+      : existing.outcome;
   return {
     ...existing,
+    outcome: nextOutcome,
     dueAt,
     rescheduleCount: existing.rescheduleCount + 1,
     lastReminderAt: undefined,
@@ -283,4 +299,17 @@ export function formatBotPromiseWakePrompt(args: {
     'Deliver the promised outcome now and close the promise via lody_bot_promise, or send a one-line status update to the human and reschedule dueAt (max 3 reschedules).',
   ];
   return lines.join('\n');
+}
+
+export function selectPrunableBotPromiseIds(
+  promises: Readonly<Record<string, BotPromiseDoc>>,
+  limit: number = BOT_PROMISE_RETENTION_LIMIT
+): string[] {
+  const maxRetained = Math.max(0, Math.floor(limit));
+  const closed = Object.values(promises).filter((p) => p.status !== 'pending');
+  if (closed.length <= maxRetained) return [];
+  closed.sort(
+    (a, b) => (a.closedAt ?? a.updatedAt) - (b.closedAt ?? b.updatedAt) || a.id.localeCompare(b.id)
+  );
+  return closed.slice(0, closed.length - maxRetained).map((p) => p.id);
 }

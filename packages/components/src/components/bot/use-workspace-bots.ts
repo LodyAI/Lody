@@ -385,6 +385,7 @@ export function useWorkspaceBots({
       })),
     };
   }, [
+    allActiveSessions,
     avatarsByBotId,
     botsById,
     colleagueBotItems,

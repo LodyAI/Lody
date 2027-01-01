@@ -244,4 +244,56 @@ describe('BotDomainCardService', () => {
     });
     expect(noopRes).toEqual({ updated: 0, settled: 0 });
   });
+
+  it('keeps approve_pr-only cards merge-free, clears blocking on behind, and settles merged PRs with newer SHA as github', async () => {
+    const now = { value: 1_000 };
+    const { domain, inbox } = await createHarness(now);
+    const approveOnlyUrl = 'https://github.com/LodyAI/Lody/pull/101';
+    const mergeAfterPushUrl = 'https://github.com/LodyAI/Lody/pull/102';
+
+    await domain.syncPrCard({
+      sessionId,
+      botId,
+      prUrl: approveOnlyUrl,
+      title: 'Approve PR #101',
+      headSha: 'aaa11111',
+      actions: ['approve_pr'],
+    });
+    await domain.syncPrObservations({
+      sessionId,
+      botId,
+      observations: [{ url: approveOnlyUrl, status: 'open', headSha: 'aaa11111', mergeState: 'd' }],
+    });
+    await domain.syncPrObservations({
+      sessionId,
+      botId,
+      observations: [{ url: approveOnlyUrl, status: 'open', headSha: 'aaa11111', mergeState: 'h' }],
+    });
+    let cards = await inbox.readCards();
+    const approveCard = cards.find((c) => c.subject?.url === approveOnlyUrl)!;
+    expect(approveCard.urgency).toBe('important');
+    expect(approveCard.subject?.actions).toEqual(['approve_pr']);
+
+    await domain.syncPrCard({
+      sessionId,
+      botId,
+      prUrl: mergeAfterPushUrl,
+      title: 'Merge PR #102',
+      headSha: 'bbb11111',
+      actions: ['approve_pr', 'merge'],
+    });
+    const settledRes = await domain.syncPrObservations({
+      sessionId,
+      botId,
+      observations: [
+        { url: mergeAfterPushUrl, status: 'merged', headSha: 'bbb99999', mergeState: 'c' },
+      ],
+    });
+    expect(settledRes).toEqual({ updated: 0, settled: 1 });
+    cards = await inbox.readCards();
+    const mergedCard = cards.find((c) => c.subject?.url === mergeAfterPushUrl)!;
+    expect(mergedCard.status).toBe('resolved');
+    expect(mergedCard.resolution?.settledBy).toBe('github');
+    expect(mergedCard.subject?.headSha).toBe('bbb99999');
+  });
 });

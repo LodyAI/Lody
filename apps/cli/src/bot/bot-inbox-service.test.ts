@@ -381,6 +381,33 @@ describe('BotInboxService', () => {
     });
     expect(resolved.ok).toBe(true);
     expect(resolved.card?.status).toBe('resolved');
+    expect(resolved.card?.resolution?.notifyAgent).toBe(false);
     expect(await h.readQueue()).toHaveLength(0);
+
+    // Retry from another client with default notifyAgent=true MUST still stay silent.
+    const retry = await h.service.handleAction(sessionId, {
+      kind: 'resolve',
+      cardId: created.item!.id,
+      note: 'Already replied in chat',
+    });
+    expect(retry.ok).toBe(true);
+    expect(await h.readQueue()).toHaveLength(0);
+
+    // Agent cannot override or close a human-snoozed card.
+    const second = await h.service.manage(
+      { action: 'create', kind: 'fyi', title: 'Human snooze guard' },
+      { sessionId, meta: h.meta, bot: null }
+    );
+    await h.service.handleAction(sessionId, {
+      kind: 'snooze',
+      cardId: second.item!.id,
+      until: 20_000,
+    });
+    await expect(
+      h.service.manage(
+        { action: 'close', itemId: second.item!.id, reason: 'agent override' },
+        { sessionId, meta: h.meta, bot: null }
+      )
+    ).rejects.toThrow(/human-snoozed/i);
   });
 });

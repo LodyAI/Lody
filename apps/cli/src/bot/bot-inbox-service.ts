@@ -2,19 +2,24 @@ import { randomUUID } from 'node:crypto';
 import {
   BOT_INBOX_PRIORITY_MAX,
   BOT_INBOX_PRIORITY_MIN,
+  BOT_INBOX_RETENTION_LIMIT,
   applyAgentInboxMutation,
   applyHumanInboxAction,
   canonicalInboxPrKey,
   createAgentInboxCardDoc,
+  deleteBotInboxCardFromFlock,
   escalateInboxEffort,
   findOpenPrCardConflict,
   getServerNow,
   getSessionRoomId,
   isBotSession,
   isGenericInboxSettleAllowed,
+  readBotInboxCardsFromFlock,
   readSessionBotContextKind,
   readSessionBotId,
+  selectPrunableBotInboxCardIds,
   sortBotInboxCards,
+  writeBotInboxCardToFlock,
   type BotInboxAttachment,
   type BotInboxCardDoc,
   type BotInboxCardKind,
@@ -35,7 +40,12 @@ import type { LoroDocumentManager } from '@/lib/loro/doc';
 import { getAliveDocMeta } from '@/lib/loro/repo-existence';
 import { formatErrorMessage } from '@/utils/format-error';
 import type { Logger } from '@/utils/logger';
-import { readBotInboxCardsFromRepo, upsertBotInboxCardInRepo } from './bot-catalog';
+import {
+  patchSessionBotMarkerFresh,
+  readBotInboxCardsFromRepo,
+  upsertBotInboxCardInRepo,
+  withBotInboxFlockWrite,
+} from './bot-catalog';
 import { enqueueBotSessionTurn } from './bot-turn-enqueue';
 
 const MAX_LIST_ITEMS = 100;
@@ -105,6 +115,7 @@ const toHumanAction = (action: BotInboxHumanActionRequest): BotInboxHumanAction 
         ...(action.optionId ? { optionId: action.optionId } : {}),
         ...(action.note ? { note: action.note } : {}),
         ...(action.outcome ? { outcome: action.outcome } : {}),
+        ...(action.notifyAgent !== undefined ? { notifyAgent: action.notifyAgent } : {}),
       };
     case 'dismiss':
       return { kind: 'dismiss', ...(action.reason ? { reason: action.reason } : {}) };
@@ -191,73 +202,40 @@ export class BotInboxService {
         const { sourceSessionId, sourceTurnId, botId } = this.resolveContext(context);
         const cardId = randomUUID();
         const prKey = input.subject ? canonicalInboxPrKey({ subject: input.subject }) : null;
-        if (prKey) {
-          const existingCards = await readBotInboxCardsFromRepo(
-            this.deps.manager.repo,
-            this.deps.workspaceId,
-            this.deps.userId
-          );
-          const allCards = Object.values(existingCards);
-          const conflict = findOpenPrCardConflict(allCards, {
-            id: cardId,
-            forUserId: this.deps.userId,
-            botId,
-            subject: input.subject,
-          });
-          if (conflict) {
-            throw new Error(
-              `a conflicting open Inbox card already exists for this pull request: ${conflict.id}`
-            );
-          }
-          const sameIdentity = allCards.find(
-            (card) =>
-              card.forUserId === this.deps.userId &&
-              (card.status === 'active' || card.status === 'snoozed') &&
-              canonicalInboxPrKey(card) === prKey
-          );
-          if (sameIdentity) {
-            const effort = escalateInboxEffort({
-              kind: sameIdentity.kind,
-              effort: input.effort ?? sameIdentity.effort,
-              subject: input.subject ?? sameIdentity.subject,
-              options: input.options ?? sameIdentity.options,
-            });
-            const updated = applyAgentInboxMutation(
-              sameIdentity,
-              {
-                title: input.title,
-                ...(input.summary !== undefined ? { summary: input.summary } : {}),
-                ...(input.details !== undefined ? { details: input.details } : {}),
-                ...(input.options !== undefined ? { options: input.options } : {}),
-                ...(input.subject !== undefined ? { subject: input.subject } : {}),
-                ...(input.attachments !== undefined ? { attachments: input.attachments } : {}),
-                ...(input.tickets !== undefined ? { tickets: input.tickets } : {}),
-                ...(input.connections !== undefined ? { connections: input.connections } : {}),
-                ...(input.priority !== undefined ? { priority: input.priority } : {}),
-                ...(input.isBlocking !== undefined ? { isBlocking: input.isBlocking } : {}),
-                ...(input.urgency !== undefined ? { urgency: input.urgency } : {}),
-                ...(effort !== undefined ? { effort } : {}),
-              },
-              now
-            );
-            const saved = await upsertBotInboxCardInRepo(
-              this.deps.manager.repo,
-              this.deps.workspaceId,
-              this.deps.userId,
-              sameIdentity.id,
-              (latest) => {
-                if (!latest) return updated;
-                if (latest.status === 'resolved' || latest.status === 'closed') {
-                  throw new Error('settled inbox cards are immutable');
-                }
+        const saved = await withBotInboxFlockWrite(
+          this.deps.manager.repo,
+          this.deps.workspaceId,
+          this.deps.userId,
+          (flock) => {
+            const current = readBotInboxCardsFromFlock(flock);
+            if (prKey) {
+              const allCards = Object.values(current);
+              const conflict = findOpenPrCardConflict(allCards, {
+                id: cardId,
+                forUserId: this.deps.userId,
+                botId,
+                subject: input.subject,
+              });
+              if (conflict) {
+                throw new Error(
+                  `a conflicting open Inbox card already exists for this pull request: ${conflict.id}`
+                );
+              }
+              const sameIdentity = allCards.find(
+                (card) =>
+                  card.forUserId === this.deps.userId &&
+                  (card.status === 'active' || card.status === 'snoozed') &&
+                  canonicalInboxPrKey(card) === prKey
+              );
+              if (sameIdentity) {
                 const nextEffort = escalateInboxEffort({
-                  kind: latest.kind,
-                  effort: input.effort ?? latest.effort,
-                  subject: input.subject ?? latest.subject,
-                  options: input.options ?? latest.options,
+                  kind: sameIdentity.kind,
+                  effort: input.effort ?? sameIdentity.effort,
+                  subject: input.subject ?? sameIdentity.subject,
+                  options: input.options ?? sameIdentity.options,
                 });
-                return applyAgentInboxMutation(
-                  latest,
+                const updated = applyAgentInboxMutation(
+                  sameIdentity,
                   {
                     title: input.title,
                     ...(input.summary !== undefined ? { summary: input.summary } : {}),
@@ -274,47 +252,50 @@ export class BotInboxService {
                   },
                   now
                 );
+                writeBotInboxCardToFlock(flock, updated);
+                return updated;
               }
+            }
+            const effort = escalateInboxEffort({
+              kind: input.kind!,
+              effort: input.effort,
+              subject: input.subject,
+              options: input.options,
+            });
+            const card = createAgentInboxCardDoc({
+              id: cardId,
+              forUserId: this.deps.userId,
+              botId,
+              sourceSessionId,
+              ...(sourceTurnId ? { sourceTurnId } : {}),
+              kind: input.kind!,
+              title: input.title!,
+              ...(input.summary !== undefined ? { summary: input.summary } : {}),
+              ...(input.details !== undefined ? { details: input.details } : {}),
+              ...(input.status !== undefined ? { status: input.status } : {}),
+              ...(input.priority !== undefined ? { priority: input.priority } : {}),
+              ...(input.isBlocking !== undefined ? { isBlocking: input.isBlocking } : {}),
+              ...(input.urgency !== undefined ? { urgency: input.urgency } : {}),
+              ...(effort !== undefined ? { effort } : {}),
+              ...(input.engagedAt !== undefined ? { engagedAt: input.engagedAt } : {}),
+              ...(input.options !== undefined ? { options: input.options } : {}),
+              ...(input.subject !== undefined ? { subject: input.subject } : {}),
+              ...(input.attachments !== undefined ? { attachments: input.attachments } : {}),
+              ...(input.tickets !== undefined ? { tickets: input.tickets } : {}),
+              ...(input.connections !== undefined ? { connections: input.connections } : {}),
+              ...(input.until !== undefined ? { snoozeUntil: input.until } : {}),
+              createdAt: now,
+            });
+            writeBotInboxCardToFlock(flock, card);
+            const prunable = selectPrunableBotInboxCardIds(
+              { ...current, [card.id]: card },
+              BOT_INBOX_RETENTION_LIMIT
             );
-            return { item: saved };
+            for (const staleId of prunable) {
+              if (staleId !== card.id) deleteBotInboxCardFromFlock(flock, staleId);
+            }
+            return card;
           }
-        }
-        const effort = escalateInboxEffort({
-          kind: input.kind,
-          effort: input.effort,
-          subject: input.subject,
-          options: input.options,
-        });
-        const card = createAgentInboxCardDoc({
-          id: cardId,
-          forUserId: this.deps.userId,
-          botId,
-          sourceSessionId,
-          ...(sourceTurnId ? { sourceTurnId } : {}),
-          kind: input.kind,
-          title: input.title,
-          ...(input.summary !== undefined ? { summary: input.summary } : {}),
-          ...(input.details !== undefined ? { details: input.details } : {}),
-          ...(input.status !== undefined ? { status: input.status } : {}),
-          ...(input.priority !== undefined ? { priority: input.priority } : {}),
-          ...(input.isBlocking !== undefined ? { isBlocking: input.isBlocking } : {}),
-          ...(input.urgency !== undefined ? { urgency: input.urgency } : {}),
-          ...(effort !== undefined ? { effort } : {}),
-          ...(input.engagedAt !== undefined ? { engagedAt: input.engagedAt } : {}),
-          ...(input.options !== undefined ? { options: input.options } : {}),
-          ...(input.subject !== undefined ? { subject: input.subject } : {}),
-          ...(input.attachments !== undefined ? { attachments: input.attachments } : {}),
-          ...(input.tickets !== undefined ? { tickets: input.tickets } : {}),
-          ...(input.connections !== undefined ? { connections: input.connections } : {}),
-          ...(input.until !== undefined ? { snoozeUntil: input.until } : {}),
-          createdAt: now,
-        });
-        const saved = await upsertBotInboxCardInRepo(
-          this.deps.manager.repo,
-          this.deps.workspaceId,
-          this.deps.userId,
-          card.id,
-          () => card
         );
         return { item: saved };
       }
@@ -475,6 +456,9 @@ export class BotInboxService {
       operationId: `botInboxResolve:${card.id}`,
       enqueueSessionCheck: this.deps.enqueueSessionCheck,
     });
+    await patchSessionBotMarkerFresh(this.deps.manager, targetSessionId, (current) =>
+      current.turnState === 'sleeping' ? { turnState: 'working' } : null
+    );
   }
 
   async handleAction(
@@ -512,10 +496,12 @@ export class BotInboxService {
         const sameOption =
           (existing.resolution?.optionId ?? undefined) === (action.optionId ?? undefined);
         const sameNote = normalizeNote(existing.resolution?.note) === normalizeNote(action.note);
-        if (!sameOption || !sameNote) {
+        const sameOutcome =
+          (existing.resolution?.outcome ?? undefined) === (action.outcome ?? undefined);
+        if (!sameOption || !sameNote || !sameOutcome) {
           return response(sessionId, { ok: false, error: 'Inbox card is already settled' });
         }
-        if (action.notifyAgent !== false) {
+        if (action.notifyAgent !== false && existing.resolution?.notifyAgent !== false) {
           try {
             await this.maybeWakeForResolution(existing);
           } catch (error) {
@@ -566,7 +552,9 @@ export class BotInboxService {
                 (latest.resolution?.optionId ?? undefined) === (action.optionId ?? undefined);
               const sameNote =
                 normalizeNote(latest.resolution?.note) === normalizeNote(action.note);
-              if (sameOption && sameNote) return latest;
+              const sameOutcome =
+                (latest.resolution?.outcome ?? undefined) === (action.outcome ?? undefined);
+              if (sameOption && sameNote && sameOutcome) return latest;
             }
             if (latest.status === 'closed' && action.kind === 'dismiss') return latest;
             throw new Error('Inbox card is already settled');

@@ -1,7 +1,9 @@
 import {
+  BOT_CHILD_WATCH_RETENTION_LIMIT,
   BOT_COLLAB_REQUEST_RETENTION_LIMIT,
   BOT_GENERAL_WORK_ITEMS_RETENTION_LIMIT,
   BOT_INBOX_RETENTION_LIMIT,
+  BOT_PROMISE_RETENTION_LIMIT,
   BOT_TRIGGER_WORK_ITEMS_RETENTION_LIMIT,
   canAccessBotSessionForUser,
   canManageWorkspaceBot,
@@ -36,6 +38,7 @@ import {
   readBotTicketsFromBotFlock,
   readBotWatchedPrsFromBotFlock,
   readBotWorkItemsFromBotFlock,
+  patchSessionBotMarker,
   readSessionBotContextKind,
   readSessionBotId,
   readSessionBotKind,
@@ -44,7 +47,9 @@ import {
   resolveBotChildSessionScope,
   resolveBotWorkItemsFlockBotId,
   saveBotCollabHistoryToBotFlock,
+  selectPrunableBotChildWatchIds,
   selectPrunableBotInboxCardIds,
+  selectPrunableBotPromiseIds,
   selectPrunableCollabRequestIds,
   selectPrunableGeneralWorkItemIds,
   selectPrunableTriggerWorkItemIds,
@@ -964,16 +969,73 @@ export const readBotChildWatchesFromRepo = (
     {}
   );
 
+/**
+ * Runs an atomic synchronous read-modify-write closure over one Bot's entire
+ * lazy state Flock (`{workspaceId}:bot:{botKey}`), preventing cross-entity
+ * check-then-act races (boards/tickets/dependencies/watches/promises/PRs).
+ */
+export const withBotStateFlockWrite = <T>(
+  repo: WorkspaceFlockWritableRepoLike | null | undefined,
+  workspaceId: WorkspaceId,
+  botId: BotId,
+  fn: (flock: BotWritableFlockDoc) => T
+): Promise<T> => withFlockDocWrite(repo, getBotStateFlockDocId(workspaceId, botId), fn);
+
+/**
+ * Runs an atomic synchronous read-modify-write closure over one user's private
+ * Bot Inbox Flock (`{workspaceId}:bi:{userKey}`), preventing concurrent PR
+ * conflict/dedup check-then-act races.
+ */
+export const withBotInboxFlockWrite = <T>(
+  repo: WorkspaceFlockWritableRepoLike | null | undefined,
+  workspaceId: WorkspaceId,
+  userId: string,
+  fn: (flock: BotWritableFlockDoc) => T
+): Promise<T> => withFlockDocWrite(repo, getBotInboxFlockDocId(workspaceId, userId), fn);
+
+/**
+ * Re-reads live `SessionMeta.bot` right before writing so stale snapshots cannot
+ * overwrite concurrent `blocked` / `userActionRequired` transitions.
+ */
+export async function patchSessionBotMarkerFresh(
+  manager: Pick<LoroDocumentManager, 'repo'>,
+  sessionId: SessionId,
+  updater: (
+    current: NonNullable<SessionMeta['bot']>
+  ) => Parameters<typeof patchSessionBotMarker>[1] | null
+): Promise<void> {
+  const roomId = getSessionRoomId(sessionId);
+  const record = await manager.repo.getDocMeta(roomId).catch(() => undefined);
+  const meta = record?.meta as SessionMeta | undefined;
+  if (!meta?.bot) return;
+  const patch = updater(meta.bot);
+  if (!patch) return;
+  await manager.repo
+    .upsertDocMeta(roomId, {
+      bot: patchSessionBotMarker(meta.bot, patch),
+    })
+    .catch(() => {});
+}
+
 export const upsertBotChildWatchInRepo = (
   repo: WorkspaceFlockWritableRepoLike | null | undefined,
   workspaceId: WorkspaceId,
   botId: BotId,
   childSessionId: SessionId,
-  updater: (existing: BotChildWatchDoc | undefined) => BotChildWatchDoc
-): Promise<BotChildWatchDoc> =>
+  updater: (existing: BotChildWatchDoc | undefined) => BotChildWatchDoc | null
+): Promise<BotChildWatchDoc | null> =>
   withFlockDocWrite(repo, getBotStateFlockDocId(workspaceId, botId), (flock) => {
-    const next = updater(readBotChildWatchesFromBotFlock(flock)[childSessionId]);
+    const current = readBotChildWatchesFromBotFlock(flock);
+    const next = updater(current[childSessionId]);
+    if (!next) return null;
     writeBotChildWatchToBotFlock(flock, next);
+    const prunable = selectPrunableBotChildWatchIds(
+      { ...current, [next.childSessionId]: next },
+      BOT_CHILD_WATCH_RETENTION_LIMIT
+    );
+    for (const staleId of prunable) {
+      if (staleId !== next.childSessionId) deleteBotChildWatchFromBotFlock(flock, staleId);
+    }
     return next;
   });
 
@@ -1007,11 +1069,20 @@ export const upsertBotPromiseInRepo = (
   workspaceId: WorkspaceId,
   botId: BotId,
   promiseId: string,
-  updater: (existing: BotPromiseDoc | undefined) => BotPromiseDoc
-): Promise<BotPromiseDoc> =>
+  updater: (existing: BotPromiseDoc | undefined) => BotPromiseDoc | null
+): Promise<BotPromiseDoc | null> =>
   withFlockDocWrite(repo, getBotStateFlockDocId(workspaceId, botId), (flock) => {
-    const next = updater(readBotPromisesFromBotFlock(flock)[promiseId]);
+    const current = readBotPromisesFromBotFlock(flock);
+    const next = updater(current[promiseId]);
+    if (!next) return null;
     writeBotPromiseToBotFlock(flock, next);
+    const prunable = selectPrunableBotPromiseIds(
+      { ...current, [next.id]: next },
+      BOT_PROMISE_RETENTION_LIMIT
+    );
+    for (const staleId of prunable) {
+      if (staleId !== next.id) deleteBotPromiseFromBotFlock(flock, staleId);
+    }
     return next;
   });
 

@@ -85,6 +85,7 @@ import { resolveSessionLinkId } from '@lody/shared/session-link';
 import type { ChannelAttachment } from '@/automations/connectors/types';
 import {
   deleteBotInboxCardInRepo,
+  patchSessionBotMarkerFresh,
   readAllBotCollabRequestsFromRepo,
   readBotCollabRequestsFromRepo,
   readBotInboxCardsFromRepo,
@@ -1235,8 +1236,18 @@ export function registerBotTools(deps: BotToolsDeps): void {
         throw new Error('userActionRequired must be at most 60 characters');
       }
       if (isBotBackgroundContextSession(meta)) {
-        const currentTurn = turnId ? await backend.history.readTurn(turnId) : null;
-        const turnItems = currentTurn?.state === 'ready' ? (currentTurn.turn.items ?? []) : [];
+        if (!turnId) {
+          throw new Error(
+            'cannot verify unprompted outbound message cap without an active background turn id'
+          );
+        }
+        const currentTurn = await backend.history.readTurn(turnId);
+        if (currentTurn?.state !== 'ready') {
+          throw new Error(
+            'cannot verify unprompted outbound message cap while background turn history is unavailable'
+          );
+        }
+        const turnItems = currentTurn.turn.items ?? [];
         const replacedInTurn = new Set<string>();
         for (const item of turnItems) {
           const rec = item as { type?: string; replaces?: string[] };
@@ -1438,18 +1449,20 @@ export function registerBotTools(deps: BotToolsDeps): void {
         throw error;
       }
       if (meta.bot) {
-        const turnState = output.sleep ? 'sleeping' : output.blockOnUser ? 'blocked' : 'working';
-        const userActionRequired = output.blockOnUser
-          ? (userActionLabel ?? 'Waiting for response')
-          : null;
-        await daemon.manager.repo
-          .upsertDocMeta(getSessionRoomId(sessionId), {
-            bot: patchSessionBotMarker(meta.bot, {
-              turnState,
-              userActionRequired,
-            }),
-          })
-          .catch(() => {});
+        await patchSessionBotMarkerFresh(daemon.manager, sessionId, (current) => {
+          if (output.sleep) {
+            return { turnState: 'sleeping', userActionRequired: null };
+          }
+          if (output.blockOnUser) {
+            return {
+              turnState: 'blocked',
+              userActionRequired: userActionLabel ?? 'Waiting for response',
+            };
+          }
+          // Non-blocking progress update must never clobber a concurrent 'blocked' state.
+          if (current.turnState === 'blocked') return null;
+          return { turnState: 'working', userActionRequired: null };
+        });
       }
 
       await sessionDoc.setLastMessageAt(now);

@@ -1,6 +1,8 @@
 /**
  * Pure parser for inline Bot file citations (`<ref_file ... />`) and snippet
  * citations (`<ref_snippet ...>...</ref_snippet>`) with basename disambiguation.
+ * Skips fenced code blocks and inline backtick code spans so literal XML examples
+ * are never rewritten.
  */
 export type BotMessageRefSegment =
   | { readonly kind: 'markdown'; readonly text: string }
@@ -17,8 +19,8 @@ export type BotMessageRefSegment =
       readonly code: string;
     };
 
-const REF_TAG_RE =
-  /<ref_snippet\s+([^>]*?)>([\s\S]*?)<\/ref_snippet>|<ref_file\s+([^>]*?)\/?>(?:<\/ref_file>)?/gi;
+const TOKEN_RE =
+  /(^|\n)(`{3,}|~{3,})[^\n]*\n[\s\S]*?\n\2[ \t]*(?=\n|$)|`[^`\n]+`|<ref_snippet\s+([^>]*?)>([\s\S]*?)<\/ref_snippet>|<ref_file\s+([^>]*?)\/?>(?:<\/ref_file>)?/gi;
 
 const ATTR_RE = /([a-zA-Z_][a-zA-Z0-9_-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
 
@@ -43,33 +45,43 @@ const shortDisambiguatedPath = (filePath: string, depth: number): string => {
   return parts.slice(Math.max(0, parts.length - depth)).join('/');
 };
 
+function pushMarkdown(segments: BotMessageRefSegment[], text: string): void {
+  if (!text) return;
+  const last = segments[segments.length - 1];
+  if (last && last.kind === 'markdown') {
+    segments[segments.length - 1] = { kind: 'markdown', text: last.text + text };
+  } else {
+    segments.push({ kind: 'markdown', text });
+  }
+}
+
 export function parseBotMessageRefSegments(text: string): BotMessageRefSegment[] {
   if (!text.includes('<ref_file') && !text.includes('<ref_snippet')) {
     return [{ kind: 'markdown', text }];
   }
   const segments: BotMessageRefSegment[] = [];
   let cursor = 0;
-  REF_TAG_RE.lastIndex = 0;
+  TOKEN_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
-  while ((match = REF_TAG_RE.exec(text)) !== null) {
+  while ((match = TOKEN_RE.exec(text)) !== null) {
     if (match.index > cursor) {
-      segments.push({ kind: 'markdown', text: text.slice(cursor, match.index) });
+      pushMarkdown(segments, text.slice(cursor, match.index));
     }
-    if (match[1] !== undefined) {
-      const attrs = parseAttrs(match[1]);
+    if (match[3] !== undefined) {
+      const attrs = parseAttrs(match[3]);
       const path = attrs.path || attrs.file || '';
       if (path) {
         segments.push({
           kind: 'ref_snippet',
           path,
           ...(attrs.lines || attrs.line ? { lines: attrs.lines || attrs.line } : {}),
-          code: (match[2] ?? '').replace(/^\n+|\n+$/g, ''),
+          code: (match[4] ?? '').replace(/^\n+|\n+$/g, ''),
         });
       } else {
-        segments.push({ kind: 'markdown', text: match[0] });
+        pushMarkdown(segments, match[0]);
       }
-    } else if (match[3] !== undefined) {
-      const attrs = parseAttrs(match[3]);
+    } else if (match[5] !== undefined) {
+      const attrs = parseAttrs(match[5]);
       const path = attrs.path || attrs.file || '';
       if (path) {
         segments.push({
@@ -79,13 +91,16 @@ export function parseBotMessageRefSegments(text: string): BotMessageRefSegment[]
           ...(attrs.label ? { label: attrs.label } : {}),
         });
       } else {
-        segments.push({ kind: 'markdown', text: match[0] });
+        pushMarkdown(segments, match[0]);
       }
+    } else {
+      // Matched fenced code block or inline backtick code span: preserve verbatim.
+      pushMarkdown(segments, match[0]);
     }
     cursor = match.index + match[0].length;
   }
   if (cursor < text.length) {
-    segments.push({ kind: 'markdown', text: text.slice(cursor) });
+    pushMarkdown(segments, text.slice(cursor));
   }
   return segments;
 }
@@ -112,10 +127,13 @@ export function buildRefDisplayLabels(
       labels.set(p, base);
       continue;
     }
+    const maxDepth = Math.max(
+      ...siblings.map((s) => s.replace(/\\/g, '/').split('/').filter(Boolean).length)
+    );
     let depth = 2;
     let candidate = shortDisambiguatedPath(p, depth);
     while (
-      depth < 6 &&
+      depth < maxDepth &&
       siblings.some((other) => other !== p && shortDisambiguatedPath(other, depth) === candidate)
     ) {
       depth += 1;

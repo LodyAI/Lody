@@ -8,7 +8,6 @@ import {
   hasActionableInboxSweepOutcome,
   hasFailedLatestTurn,
   isBotSession,
-  patchSessionBotMarker,
   reconcilePacing,
   resetStalePriorities,
   type BotId,
@@ -23,6 +22,7 @@ import { getAliveDocMeta } from '@/lib/loro/repo-existence';
 import { formatErrorMessage } from '@/utils/format-error';
 import type { Logger } from '@/utils/logger';
 import {
+  patchSessionBotMarkerFresh,
   readBotChildWatchesFromRepo,
   readBotInboxCardsFromRepo,
   readBotPromisesFromRepo,
@@ -238,6 +238,9 @@ export class BotInboxSweep {
               operationId: `botInboxSnooze:${card.id}:${snoozeAt}`,
               enqueueSessionCheck: this.deps.enqueueSessionCheck,
             });
+            await patchSessionBotMarkerFresh(this.deps.manager, targetSessionId, (current) =>
+              current.turnState === 'sleeping' ? { turnState: 'working' } : null
+            );
             woken += 1;
           }
         } catch (error) {
@@ -281,91 +284,110 @@ export class BotInboxSweep {
 
     for (const botId of ownedBotIds) {
       // 1. Evaluate due / overdue / 7d-expired promises (#9)
-      try {
-        const promiseMap = await readBotPromisesFromRepo(
-          this.deps.manager.repo,
-          this.deps.workspaceId,
-          botId
-        );
-        const actions = evaluateBotPromisesTick(Object.values(promiseMap), now);
-        for (const action of actions) {
+      const promiseMap = await readBotPromisesFromRepo(
+        this.deps.manager.repo,
+        this.deps.workspaceId,
+        botId
+      ).catch(() => ({}) as Awaited<ReturnType<typeof readBotPromisesFromRepo>>);
+      const promiseActions = evaluateBotPromisesTick(Object.values(promiseMap), now);
+      for (const action of promiseActions) {
+        try {
+          const snapshot = promiseMap[action.promise.id];
+          if (!snapshot) continue;
           if (action.kind === 'expire_unconfirmed') {
-            await upsertBotPromiseInRepo(
+            const expiredDoc = await upsertBotPromiseInRepo(
               this.deps.manager.repo,
               this.deps.workspaceId,
               botId,
               action.promise.id,
-              (latest) =>
-                latest && latest.status === 'pending' ? action.promise : (latest ?? action.promise)
+              (latest) => {
+                if (
+                  !latest ||
+                  latest.status !== 'pending' ||
+                  latest.dueAt !== snapshot.dueAt ||
+                  latest.rescheduleCount !== snapshot.rescheduleCount
+                ) {
+                  return null;
+                }
+                return action.promise;
+              }
             );
-            promisesExpired += 1;
+            if (expiredDoc) promisesExpired += 1;
             continue;
           }
-          let applied = false;
-          await upsertBotPromiseInRepo(
+          const meta = await getAliveDocMeta<SessionMeta>(
+            this.deps.manager,
+            getSessionRoomId(action.promise.sourceSessionId)
+          ).catch(() => undefined);
+          if (!meta || !isBotSession(meta)) continue;
+
+          // Enqueue BEFORE persisting lastReminderAt using a reschedule-scoped
+          // deterministic operationId so enqueue failures retry cleanly and
+          // reschedules never collide on operationId.
+          await enqueueBotSessionTurn({
+            manager: this.deps.manager,
+            workspaceId: this.deps.workspaceId,
+            machineId: this.deps.machineId,
+            sessionId: action.promise.sourceSessionId,
+            meta,
+            userId: this.deps.userId,
+            prompt: formatBotPromiseWakePrompt({
+              promise: action.promise,
+              overdueDays: action.overdueDays,
+            }),
+            operationId: `botPromise:${action.promise.id}:r${snapshot.rescheduleCount}:${action.bucket}`,
+            enqueueSessionCheck: this.deps.enqueueSessionCheck,
+          });
+          await patchSessionBotMarkerFresh(
+            this.deps.manager,
+            action.promise.sourceSessionId,
+            (current) => (current.turnState === 'sleeping' ? { turnState: 'working' } : null)
+          );
+          const persisted = await upsertBotPromiseInRepo(
             this.deps.manager.repo,
             this.deps.workspaceId,
             botId,
             action.promise.id,
             (latest) => {
-              if (!latest || latest.status !== 'pending') return latest ?? action.promise;
-              if (latest.lastReminderAt === action.promise.lastReminderAt) return latest;
-              applied = true;
+              if (
+                !latest ||
+                latest.status !== 'pending' ||
+                latest.dueAt !== snapshot.dueAt ||
+                latest.rescheduleCount !== snapshot.rescheduleCount ||
+                latest.lastReminderAt !== snapshot.lastReminderAt
+              ) {
+                return null;
+              }
               return action.promise;
             }
           );
-          if (!applied) continue;
-          const meta = await getAliveDocMeta<SessionMeta>(
-            this.deps.manager,
-            getSessionRoomId(action.promise.sourceSessionId)
-          ).catch(() => undefined);
-          if (meta && isBotSession(meta)) {
-            if (meta.bot?.turnState === 'sleeping') {
-              await this.deps.manager.repo
-                .upsertDocMeta(getSessionRoomId(meta.id), {
-                  bot: patchSessionBotMarker(meta.bot, { turnState: 'working' }),
-                })
-                .catch(() => undefined);
-            }
-            await enqueueBotSessionTurn({
-              manager: this.deps.manager,
-              workspaceId: this.deps.workspaceId,
-              machineId: this.deps.machineId,
-              sessionId: action.promise.sourceSessionId,
-              meta,
-              userId: this.deps.userId,
-              prompt: formatBotPromiseWakePrompt({
-                promise: action.promise,
-                overdueDays: action.overdueDays,
-              }),
-              operationId: `botPromise:${action.promise.id}:${action.bucket}`,
-              enqueueSessionCheck: this.deps.enqueueSessionCheck,
-            });
-            promisesWoken += 1;
-          }
+          if (persisted) promisesWoken += 1;
+        } catch (error) {
+          this.deps.logger.debug(
+            `[bot-inbox-sweep] promise ${action.promise.id} failed for ${botId}: ${formatErrorMessage(error)}`
+          );
         }
-      } catch (error) {
-        this.deps.logger.debug(
-          `[bot-inbox-sweep] promise sweep failed for ${botId}: ${formatErrorMessage(error)}`
-        );
       }
 
       // 2. Evaluate armed one-shot child watches (#8)
-      try {
-        const watchMap = await readBotChildWatchesFromRepo(
-          this.deps.manager.repo,
-          this.deps.workspaceId,
-          botId
-        );
-        for (const watch of Object.values(watchMap)) {
+      const watchMap = await readBotChildWatchesFromRepo(
+        this.deps.manager.repo,
+        this.deps.workspaceId,
+        botId
+      ).catch(() => ({}));
+      for (const watch of Object.values(watchMap)) {
+        try {
           if (watch.status !== 'armed' || !watch.notifyOnResponse) continue;
           const childMeta = await getAliveDocMeta<SessionMeta>(
             this.deps.manager,
             getSessionRoomId(watch.childSessionId)
           ).catch(() => undefined);
           if (!childMeta) continue;
+          const isBlocked =
+            childMeta.status?.type === 'requestPermission' ||
+            childMeta.bot?.turnState === 'blocked';
           const reason: 'completed' | 'failed' | 'blocked' | null =
-            childMeta.status?.type === 'requestPermission' || childMeta.bot?.turnState === 'blocked'
+            isBlocked && watch.blockedNotifiedAt === undefined
               ? 'blocked'
               : hasFailedLatestTurn(childMeta)
                 ? 'failed'
@@ -375,15 +397,57 @@ export class BotInboxSweep {
                   ? 'completed'
                   : null;
           if (!reason) continue;
-          let claimed = false;
-          await upsertBotChildWatchInRepo(
+
+          const parentMeta = await getAliveDocMeta<SessionMeta>(
+            this.deps.manager,
+            getSessionRoomId(watch.parentSessionId)
+          ).catch(() => undefined);
+          if (!parentMeta || !isBotSession(parentMeta)) continue;
+
+          const opSuffix = reason === 'blocked' ? 'blocked' : 'settled';
+          await enqueueBotSessionTurn({
+            manager: this.deps.manager,
+            workspaceId: this.deps.workspaceId,
+            machineId: this.deps.machineId,
+            sessionId: watch.parentSessionId,
+            meta: parentMeta,
+            userId: this.deps.userId,
+            prompt: formatBotChildWatchWakePrompt({
+              childSessionId: watch.childSessionId,
+              childTitle: childMeta.title,
+              reason,
+              note: watch.note,
+              summary: childMeta.status?.type ? `status: ${childMeta.status.type}` : undefined,
+            }),
+            operationId: `botChildWatch:${watch.childSessionId}:${watch.armedAt}:${opSuffix}`,
+            enqueueSessionCheck: this.deps.enqueueSessionCheck,
+          });
+          await patchSessionBotMarkerFresh(this.deps.manager, watch.parentSessionId, (current) =>
+            current.turnState === 'sleeping' ? { turnState: 'working' } : null
+          );
+          const persisted = await upsertBotChildWatchInRepo(
             this.deps.manager.repo,
             this.deps.workspaceId,
             botId,
             watch.childSessionId,
             (latest) => {
-              if (!latest || latest.status !== 'armed') return latest ?? watch;
-              claimed = true;
+              if (
+                !latest ||
+                latest.status !== 'armed' ||
+                latest.armedAt !== watch.armedAt ||
+                latest.parentSessionId !== watch.parentSessionId ||
+                !latest.notifyOnResponse
+              ) {
+                return null;
+              }
+              if (reason === 'blocked') {
+                if (latest.blockedNotifiedAt !== undefined) return null;
+                return {
+                  ...latest,
+                  blockedNotifiedAt: now,
+                  updatedAt: now,
+                };
+              }
               return {
                 ...latest,
                 status: 'notified',
@@ -393,42 +457,12 @@ export class BotInboxSweep {
               };
             }
           );
-          if (!claimed) continue;
-          const parentMeta = await getAliveDocMeta<SessionMeta>(
-            this.deps.manager,
-            getSessionRoomId(watch.parentSessionId)
-          ).catch(() => undefined);
-          if (parentMeta && isBotSession(parentMeta)) {
-            if (parentMeta.bot?.turnState === 'sleeping') {
-              await this.deps.manager.repo
-                .upsertDocMeta(getSessionRoomId(parentMeta.id), {
-                  bot: patchSessionBotMarker(parentMeta.bot, { turnState: 'working' }),
-                })
-                .catch(() => undefined);
-            }
-            await enqueueBotSessionTurn({
-              manager: this.deps.manager,
-              workspaceId: this.deps.workspaceId,
-              machineId: this.deps.machineId,
-              sessionId: watch.parentSessionId,
-              meta: parentMeta,
-              userId: this.deps.userId,
-              prompt: formatBotChildWatchWakePrompt({
-                childSessionId: watch.childSessionId,
-                childTitle: childMeta.title,
-                reason,
-                note: watch.note,
-              }),
-              operationId: `botChildWatch:${watch.childSessionId}:${watch.armedAt}`,
-              enqueueSessionCheck: this.deps.enqueueSessionCheck,
-            });
-            childWatchesWoken += 1;
-          }
+          if (persisted) childWatchesWoken += 1;
+        } catch (error) {
+          this.deps.logger.debug(
+            `[bot-inbox-sweep] child watch ${watch.childSessionId} failed for ${botId}: ${formatErrorMessage(error)}`
+          );
         }
-      } catch (error) {
-        this.deps.logger.debug(
-          `[bot-inbox-sweep] child watch sweep failed for ${botId}: ${formatErrorMessage(error)}`
-        );
       }
     }
 

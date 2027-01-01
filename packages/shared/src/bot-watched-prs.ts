@@ -169,11 +169,18 @@ export function groupWatchedPrStacks(prs: readonly BotWatchedPrDoc[]): BotPrStac
       }
       const rootOf = (pr: BotWatchedPrDoc): string => {
         let current = pr;
+        const visited: string[] = [pr.key];
         const seen = new Set<string>([pr.key]);
         while (current.baseRef && byHead.has(current.baseRef)) {
           const parent = byHead.get(current.baseRef)!;
-          if (seen.has(parent.key)) break;
+          if (seen.has(parent.key)) {
+            // Canonicalize cycles by lexicographically smallest member key so
+            // every member of a cycle maps into the same stack group.
+            const cycleStart = visited.indexOf(parent.key);
+            return visited.slice(cycleStart).sort()[0]!;
+          }
           seen.add(parent.key);
+          visited.push(parent.key);
           current = parent;
         }
         return current.baseRef || current.key;

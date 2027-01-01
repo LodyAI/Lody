@@ -149,6 +149,7 @@ export const BotInboxSubjectSchema = z
     headSha: z.string().trim().min(1).max(128).optional(),
     base: z.string().trim().min(1).max(128).optional(),
     mergeMethod: z.enum(['squash', 'merge', 'rebase']).optional(),
+    conflictWithheldMerge: z.boolean().optional(),
   })
   .strict();
 
@@ -174,6 +175,7 @@ export const BotInboxResolutionSchema = z
     botId: z.string().trim().min(1).max(200).optional(),
     prState: z.string().trim().min(1).max(64).optional(),
     status: z.string().trim().min(1).max(64).optional(),
+    notifyAgent: z.boolean().optional(),
     resolvedAt: z.number().finite().nonnegative(),
   })
   .strict();
@@ -279,8 +281,9 @@ export type BotInboxHumanAction =
       readonly optionId?: string;
       readonly note?: string;
       readonly outcome?: 'succeeded' | 'failed' | 'unknown';
+      readonly notifyAgent?: boolean;
     }
-  | { readonly kind: 'dismiss'; readonly reason?: string }
+  | { readonly kind: 'dismiss'; readonly reason?: string; readonly notifyAgent?: boolean }
   | { readonly kind: 'snooze'; readonly until: number }
   | { readonly kind: 'unsnooze' };
 
@@ -832,6 +835,10 @@ export function applyAgentInboxMutation(
       !isBotInboxDomainKind(existing.kind),
       'domain inbox cards cannot be closed by agent'
     );
+    assertValid(
+      !(existing.engagementSource === 'human' && existing.status === 'snoozed'),
+      'agent cannot close a human-snoozed inbox card'
+    );
     const reason = normalizeBoundedText(patch.close.reason, BOT_INBOX_RESOLUTION_NOTE_MAX_CHARS);
     assertValid(reason !== undefined, 'close reason is required');
     next.status = 'closed';
@@ -852,6 +859,10 @@ export function applyAgentInboxMutation(
     assertValid(
       isGenericInboxSettleAllowed(existing),
       'domain inbox cards cannot be snoozed or rescheduled by agent'
+    );
+    assertValid(
+      !(existing.engagementSource === 'human' && existing.status === 'snoozed'),
+      'agent cannot modify a human-snoozed inbox card'
     );
     const status = patch.status ?? next.status;
     assertValid(
@@ -940,6 +951,7 @@ export function applyHumanInboxAction(
       ...(action.optionId ? { optionId: action.optionId } : {}),
       ...(note ? { note } : {}),
       ...(action.outcome ? { outcome: action.outcome } : {}),
+      ...(action.notifyAgent !== undefined ? { notifyAgent: action.notifyAgent } : {}),
       settledBy: 'human',
       resolvedAt: now,
     };

@@ -298,6 +298,22 @@ describe('replaceable turn-end digest', () => {
       expect(emitted).toHaveLength(2);
       expect(emitted[1]?.replaces).toEqual([emitted[0]!.id]);
       expect(emitted[1]?.body).toContain('**Needs you (2)**');
+
+      // Settling all cards replaces the previous digest with a cleared summary.
+      const { deleteBotInboxCardInRepo } = await import('./bot-catalog');
+      await deleteBotInboxCardInRepo(repo, workspaceId, 'alice', activeCard.id);
+      await deleteBotInboxCardInRepo(repo, workspaceId, 'alice', heldCard.id);
+      await deleteBotInboxCardInRepo(repo, workspaceId, 'alice', secondCard.id);
+      expect(
+        await runtime.maybeAppendTurnEndDigest({
+          sessionId,
+          turnId: 'a-1',
+          backend: fakeBackend as never,
+        })
+      ).toBe(true);
+      expect(emitted).toHaveLength(3);
+      expect(emitted[2]?.replaces).toEqual([emitted[1]!.id]);
+      expect(emitted[2]?.body).toContain('All caught up');
     } finally {
       await repo.destroy();
     }

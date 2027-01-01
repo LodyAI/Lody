@@ -15,13 +15,22 @@ const styles = stylex.create({
     flexDirection: 'column',
     gap: 10,
   },
+  inlineFlow: {
+    display: 'flex',
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'baseline',
+    gap: space[1.5],
+  },
+  inlineMarkdown: {
+    display: 'inline',
+  },
   refChip: {
     display: 'inline-flex',
     alignItems: 'center',
     gap: space[1],
-    alignSelf: 'flex-start',
     maxWidth: '100%',
-    paddingBlock: 3,
+    paddingBlock: 2,
     paddingInline: space[2],
     borderRadius: radius.small,
     borderWidth: 1,
@@ -116,8 +125,58 @@ export function BotMessageBody({
   return (
     <div {...stylex.props(styles.body, xstyle)}>
       {leading}
-      {content.body.trim().length > 0
-        ? segments.map((segment, index) => {
+      {content.body.trim().length > 0 ? (
+        segments.some((s) => s.kind === 'ref_file') &&
+        !segments.some((s) => s.kind === 'ref_snippet') ? (
+          <div {...stylex.props(styles.inlineFlow)}>
+            {segments.map((segment, index) => {
+              if (segment.kind === 'markdown') {
+                if (!segment.text.trim()) return null;
+                return (
+                  <span key={`md-${index}`} {...stylex.props(styles.inlineMarkdown)}>
+                    <MarkdownBlock
+                      text={segment.text}
+                      size={size}
+                      isStreaming={false}
+                      onFilePathClick={onFilePathClick}
+                      searchBlockId={index === 0 ? searchBlockId : undefined}
+                    />
+                  </span>
+                );
+              }
+              if (segment.kind !== 'ref_file') return null;
+              const displayPath = refLabels.get(segment.path) ?? segment.path;
+              const label = segment.label
+                ? segment.label
+                : segment.lines
+                  ? `${displayPath}:${segment.lines}`
+                  : displayPath;
+              const target = segment.lines ? `${segment.path}:${segment.lines}` : segment.path;
+              return onFilePathClick ? (
+                <button
+                  key={`ref-${index}`}
+                  type="button"
+                  data-bot-ref-file={target}
+                  onClick={() => onFilePathClick(target)}
+                  {...stylex.props(styles.refChip)}
+                >
+                  <FileCode2 size={12} aria-hidden="true" />
+                  <span {...stylex.props(styles.refChipText)}>{label}</span>
+                </button>
+              ) : (
+                <span
+                  key={`ref-${index}`}
+                  data-bot-ref-file={target}
+                  {...stylex.props(styles.refChip, styles.refChipStatic)}
+                >
+                  <FileCode2 size={12} aria-hidden="true" />
+                  <span {...stylex.props(styles.refChipText)}>{label}</span>
+                </span>
+              );
+            })}
+          </div>
+        ) : (
+          segments.map((segment, index) => {
             if (segment.kind === 'markdown') {
               if (!segment.text.trim()) return null;
               return (
@@ -189,7 +248,8 @@ export function BotMessageBody({
               </div>
             );
           })
-        : null}
+        )
+      ) : null}
       {content.images?.length ? (
         <ImageGroupBubble
           content={{ type: 'image_group', images: content.images }}

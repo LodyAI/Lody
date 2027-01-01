@@ -8,16 +8,23 @@ import {
   createBotChildWatchDoc,
   createBotPromiseDoc,
   createDefaultBoardStatuses,
+  deleteBotBoardFromBotFlock,
+  deleteBotTicketFromBotFlock,
   findUnresolvedTicketBlockers,
   getServerNow,
   getSessionRoomId,
   groupWatchedPrStacks,
+  hasFailedLatestTurn,
   normalizeBotBoardEntityId,
   normalizeBotPromiseId,
   parseGitHubPrCoordinate,
+  readBotBoardsFromBotFlock,
+  readBotTicketsFromBotFlock,
   readSessionBotId,
   rescheduleBotPromise,
   wouldCreateTicketDependencyCycle,
+  writeBotBoardToBotFlock,
+  writeBotTicketToBotFlock,
   type BotBoardDoc,
   type BotBoardStatusCategory,
   type BotId,
@@ -30,20 +37,17 @@ import {
 } from '@lody/shared';
 import { resolveSessionLinkId } from '@lody/shared/session-link';
 import {
-  deleteBotBoardInRepo,
   deleteBotChildWatchInRepo,
-  deleteBotTicketInRepo,
   deleteBotWatchedPrInRepo,
   readBotBoardsFromRepo,
   readBotChildWatchesFromRepo,
   readBotPromisesFromRepo,
   readBotTicketsFromRepo,
   readBotWatchedPrsFromRepo,
-  upsertBotBoardInRepo,
   upsertBotChildWatchInRepo,
   upsertBotPromiseInRepo,
-  upsertBotTicketInRepo,
   upsertBotWatchedPrInRepo,
+  withBotStateFlockWrite,
 } from '@/bot/bot-catalog';
 import {
   botAddPrLabels,
@@ -131,7 +135,7 @@ const PromiseInputSchema = z
     dueAt: z
       .union([z.string(), z.number()])
       .optional()
-      .describe('Future ISO-8601 timestamp or epoch ms.'),
+      .describe('Future ISO-8601 timestamp or epoch ms (within 366 days).'),
     note: z.string().trim().max(1000).optional(),
   })
   .strict();
@@ -261,7 +265,7 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
         summary: 'Subscribe to a one-shot wake when a child conversation settles or blocks',
         title: 'Watch child session',
         description:
-          'Arm a durable one-shot wake (`notifyOnResponse`) for a child session so this Bot wakes once when the child completes, fails, or blocks awaiting the user (even if sleeping). Actions: watch, cancel, list.',
+          'Arm a durable one-shot wake (`notifyOnResponse`) for a child session so this Bot wakes once when the child completes or fails (and once when it blocks), even if sleeping. Actions: watch, cancel, list.',
         inputSchema: WatchChildInputSchema,
         exemptFromHelp: true,
       },
@@ -287,6 +291,16 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
             context.workspaceId
           ) as SessionId;
           if (args.action === 'cancel') {
+            const existing = (
+              await readBotChildWatchesFromRepo(
+                context.daemon.manager.repo,
+                context.workspaceId,
+                botId
+              )
+            )[childSessionId];
+            if (existing && existing.parentSessionId !== context.sessionId) {
+              throw new Error('Cannot cancel a watch owned by another parent session');
+            }
             const removed = await deleteBotChildWatchInRepo(
               context.daemon.manager.repo,
               context.workspaceId,
@@ -300,17 +314,41 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
             getSessionRoomId(childSessionId)
           ).catch(() => undefined);
           if (!childMeta) throw new Error(`Child session not found: ${childSessionId}`);
-          const alreadySettled =
-            childMeta.status?.type === 'idle' &&
-            Boolean(childMeta.lastHandledUserMsgId) &&
-            childMeta.lastHandledUserMsgId === childMeta.latestUserMsgId;
+          if (childMeta.userId && childMeta.userId !== ownerUserId) {
+            throw new Error('Cannot watch a session owned by another user');
+          }
+          const settledReason = hasFailedLatestTurn(childMeta)
+            ? 'failed'
+            : childMeta.status?.type === 'idle' &&
+                Boolean(childMeta.lastHandledUserMsgId) &&
+                childMeta.lastHandledUserMsgId === childMeta.latestUserMsgId
+              ? 'completed'
+              : null;
+          if (settledReason) {
+            // Do not arm a watch for an already-settled turn (avoids spurious wakes).
+            return jsonTextResult({
+              ok: true,
+              alreadySettled: true,
+              settledReason,
+              childSessionId,
+            });
+          }
           const watch = await upsertBotChildWatchInRepo(
             context.daemon.manager.repo,
             context.workspaceId,
             botId,
             childSessionId,
-            () =>
-              createBotChildWatchDoc({
+            (existing) => {
+              if (
+                existing &&
+                existing.status === 'armed' &&
+                existing.parentSessionId !== context.sessionId
+              ) {
+                throw new Error(
+                  `Child session ${childSessionId} is already watched by another parent session`
+                );
+              }
+              return createBotChildWatchDoc({
                 childSessionId,
                 parentSessionId: context.sessionId,
                 botId,
@@ -318,13 +356,10 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
                 notifyOnResponse: args.notifyOnResponse,
                 note: args.note,
                 now: getServerNow(),
-              })
+              });
+            }
           );
-          return jsonTextResult({
-            ok: true,
-            watch,
-            alreadySettled,
-          });
+          return jsonTextResult({ ok: true, watch, alreadySettled: false });
         } catch (error) {
           return mcpErrorResult(error);
         }
@@ -338,7 +373,7 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
       {
         summary: 'Track due-time commitments with overdue reminders and 7-day auto-expiry',
         title: 'Manage Bot promises',
-        description: `Create, list, reschedule (max ${BOT_PROMISE_MAX_RESCHEDULES}), fulfill, or cancel conversational promises. Wakes the Bot at dueAt, reminds daily while overdue, and auto-closes as unconfirmed after 7 days overdue.`,
+        description: `Create, list, reschedule (max ${BOT_PROMISE_MAX_RESCHEDULES}), fulfill, or cancel conversational promises. Wakes the Bot at dueAt (<= 366d), reminds daily while overdue, and auto-closes as unconfirmed after 7 days overdue.`,
         inputSchema: PromiseInputSchema,
         exemptFromHelp: true,
       },
@@ -370,8 +405,11 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
               context.workspaceId,
               botId,
               promiseId,
-              () =>
-                createBotPromiseDoc({
+              (existing) => {
+                if (existing) {
+                  throw new Error(`Promise already exists: ${promiseId}`);
+                }
+                return createBotPromiseDoc({
                   id: promiseId,
                   botId,
                   ownerUserId,
@@ -381,7 +419,8 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
                   dueAt,
                   note: args.note,
                   now,
-                })
+                });
+              }
             );
             return jsonTextResult({ ok: true, promise });
           }
@@ -397,7 +436,7 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
               promiseId,
               (existing) => {
                 if (!existing) throw new Error(`Promise not found: ${promiseId}`);
-                return rescheduleBotPromise(existing, dueAt, now, args.note);
+                return rescheduleBotPromise(existing, dueAt, now, args.note, args.outcome);
               }
             );
             return jsonTextResult({ ok: true, promise });
@@ -451,21 +490,27 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
             if (!args.name?.trim()) throw new Error('name is required for create');
             const boardId =
               normalizeBotBoardEntityId(args.boardId) ?? `brd_${randomUUID().slice(0, 12)}`;
-            const board: BotBoardDoc = await upsertBotBoardInRepo(
+            const board = await withBotStateFlockWrite(
               context.daemon.manager.repo,
               context.workspaceId,
               botId,
-              boardId,
-              () => ({
-                v: 1,
-                id: boardId,
-                botId,
-                name: args.name!.trim(),
-                statuses: createDefaultBoardStatuses(),
-                folders: [],
-                createdAt: now,
-                updatedAt: now,
-              })
+              (flock) => {
+                if (readBotBoardsFromBotFlock(flock)[boardId]) {
+                  throw new Error(`Board already exists: ${boardId}`);
+                }
+                const next: BotBoardDoc = {
+                  v: 1,
+                  id: boardId,
+                  botId,
+                  name: args.name!.trim(),
+                  statuses: createDefaultBoardStatuses(),
+                  folders: [],
+                  createdAt: now,
+                  updatedAt: now,
+                };
+                writeBotBoardToBotFlock(flock, next);
+                return next;
+              }
             );
             return jsonTextResult({ ok: true, board });
           }
@@ -486,84 +531,113 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
               },
             });
           }
-          if (args.action === 'delete') {
-            const tickets = await readBotTicketsFromRepo(
-              context.daemon.manager.repo,
-              context.workspaceId,
-              botId
-            );
-            for (const t of Object.values(tickets)) {
-              if (t.boardId === boardId) {
-                await deleteBotTicketInRepo(
-                  context.daemon.manager.repo,
-                  context.workspaceId,
-                  botId,
-                  t.id
-                );
-              }
-            }
-            const deleted = await deleteBotBoardInRepo(
-              context.daemon.manager.repo,
-              context.workspaceId,
-              botId,
-              boardId
-            );
-            return jsonTextResult({ ok: true, boardId, deleted });
-          }
-          const board = await upsertBotBoardInRepo(
+
+          // All board/ticket structural mutations execute atomically inside ONE
+          // Flock write closure so no dangling status/folder/board references exist.
+          const outcome = await withBotStateFlockWrite(
             context.daemon.manager.repo,
             context.workspaceId,
             botId,
-            boardId,
-            (existing) => {
+            (flock) => {
+              const boards = readBotBoardsFromBotFlock(flock);
+              const existing = boards[boardId];
+              const tickets = readBotTicketsFromBotFlock(flock);
+
+              if (args.action === 'delete') {
+                if (!existing) return { deleted: false as const };
+                for (const t of Object.values(tickets)) {
+                  if (t.boardId === boardId) deleteBotTicketFromBotFlock(flock, t.id);
+                }
+                const deleted = deleteBotBoardFromBotFlock(flock, boardId);
+                return { deleted };
+              }
               if (!existing) throw new Error(`Board not found: ${boardId}`);
+
+              let next: BotBoardDoc;
               switch (args.action) {
                 case 'update':
-                  return {
+                  next = {
                     ...existing,
                     name: args.name?.trim() || existing.name,
                     updatedAt: now,
                   };
+                  break;
                 case 'add_status': {
                   if (!args.label?.trim()) throw new Error('label is required');
                   const id =
                     normalizeBotBoardEntityId(args.statusId) ?? `st_${randomUUID().slice(0, 8)}`;
+                  if (existing.statuses.some((s) => s.id === id)) {
+                    throw new Error(`Status already exists: ${id}`);
+                  }
                   const category: BotBoardStatusCategory = args.category ?? 'unstarted';
-                  return {
+                  next = {
                     ...existing,
                     statuses: [...existing.statuses, { id, label: args.label.trim(), category }],
                     updatedAt: now,
                   };
+                  break;
                 }
                 case 'update_status': {
                   if (!args.statusId) throw new Error('statusId is required');
-                  return {
-                    ...existing,
-                    statuses: existing.statuses.map((s) =>
-                      s.id === args.statusId
-                        ? {
-                            ...s,
-                            label: args.label?.trim() || s.label,
-                            category: args.category ?? s.category,
-                          }
-                        : s
-                    ),
-                    updatedAt: now,
-                  };
+                  if (!existing.statuses.some((s) => s.id === args.statusId)) {
+                    throw new Error(`Unknown statusId: ${args.statusId}`);
+                  }
+                  const nextStatuses = existing.statuses.map((s) =>
+                    s.id === args.statusId
+                      ? {
+                          ...s,
+                          label: args.label?.trim() || s.label,
+                          category: args.category ?? s.category,
+                        }
+                      : s
+                  );
+                  if (!nextStatuses.some((s) => s.category === 'unstarted')) {
+                    throw new Error('Board must keep at least one unstarted status');
+                  }
+                  next = { ...existing, statuses: nextStatuses, updatedAt: now };
+                  break;
                 }
                 case 'delete_status': {
                   if (!args.statusId) throw new Error('statusId is required');
+                  if (!existing.statuses.some((s) => s.id === args.statusId)) {
+                    throw new Error(`Unknown statusId: ${args.statusId}`);
+                  }
                   const nextStatuses = existing.statuses.filter((s) => s.id !== args.statusId);
                   if (nextStatuses.length === 0) throw new Error('Cannot delete the last status');
-                  return { ...existing, statuses: nextStatuses, updatedAt: now };
+                  if (!nextStatuses.some((s) => s.category === 'unstarted')) {
+                    throw new Error('Board must keep at least one unstarted status');
+                  }
+                  const affected = Object.values(tickets).filter(
+                    (t) => t.boardId === boardId && t.statusId === args.statusId
+                  );
+                  if (affected.length > 0) {
+                    const target = args.moveTicketsToStatus?.trim();
+                    if (
+                      !target ||
+                      target === args.statusId ||
+                      !nextStatuses.some((s) => s.id === target)
+                    ) {
+                      throw new Error(
+                        'moveTicketsToStatus must identify a remaining status on this board'
+                      );
+                    }
+                    for (const t of affected) {
+                      writeBotTicketToBotFlock(flock, { ...t, statusId: target, updatedAt: now });
+                    }
+                  }
+                  next = { ...existing, statuses: nextStatuses, updatedAt: now };
+                  break;
                 }
                 case 'reorder_statuses': {
                   if (!args.order?.length) throw new Error('order is required');
-                  const byId = new Map(existing.statuses.map((s) => [s.id, s]));
-                  if (args.order.length !== existing.statuses.length) {
-                    throw new Error('order must contain every status id');
+                  if (
+                    args.order.length !== existing.statuses.length ||
+                    new Set(args.order).size !== existing.statuses.length
+                  ) {
+                    throw new Error('order must contain every status id exactly once');
                   }
-                  return {
+                  const byId = new Map(existing.statuses.map((s) => [s.id, s]));
+                  next = {
                     ...existing,
                     statuses: args.order.map((id) => {
                       const found = byId.get(id);
@@ -572,12 +646,16 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
                     }),
                     updatedAt: now,
                   };
+                  break;
                 }
                 case 'add_folder': {
                   if (!args.label?.trim()) throw new Error('label is required');
                   const id =
                     normalizeBotBoardEntityId(args.folderId) ?? `fld_${randomUUID().slice(0, 8)}`;
-                  return {
+                  if (existing.folders.some((f) => f.id === id)) {
+                    throw new Error(`Folder already exists: ${id}`);
+                  }
+                  next = {
                     ...existing,
                     folders: [
                       ...existing.folders,
@@ -585,10 +663,14 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
                     ],
                     updatedAt: now,
                   };
+                  break;
                 }
                 case 'update_folder': {
                   if (!args.folderId) throw new Error('folderId is required');
-                  return {
+                  if (!existing.folders.some((f) => f.id === args.folderId)) {
+                    throw new Error(`Unknown folderId: ${args.folderId}`);
+                  }
+                  next = {
                     ...existing,
                     folders: existing.folders.map((f) => {
                       if (f.id !== args.folderId) return f;
@@ -601,22 +683,34 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
                     }),
                     updatedAt: now,
                   };
+                  break;
                 }
                 case 'delete_folder': {
                   if (!args.folderId) throw new Error('folderId is required');
-                  return {
+                  for (const t of Object.values(tickets)) {
+                    if (t.boardId === boardId && t.folderId === args.folderId) {
+                      const cleared = { ...t, updatedAt: now };
+                      delete (cleared as { folderId?: string }).folderId;
+                      writeBotTicketToBotFlock(flock, cleared);
+                    }
+                  }
+                  next = {
                     ...existing,
                     folders: existing.folders.filter((f) => f.id !== args.folderId),
                     updatedAt: now,
                   };
+                  break;
                 }
                 case 'reorder_folders': {
                   if (!args.order?.length) throw new Error('order is required');
-                  const byId = new Map(existing.folders.map((f) => [f.id, f]));
-                  if (args.order.length !== existing.folders.length) {
-                    throw new Error('order must contain every folder id');
+                  if (
+                    args.order.length !== existing.folders.length ||
+                    new Set(args.order).size !== existing.folders.length
+                  ) {
+                    throw new Error('order must contain every folder id exactly once');
                   }
-                  return {
+                  const byId = new Map(existing.folders.map((f) => [f.id, f]));
+                  next = {
                     ...existing,
                     folders: args.order.map((id) => {
                       const found = byId.get(id);
@@ -625,35 +719,21 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
                     }),
                     updatedAt: now,
                   };
+                  break;
                 }
                 default:
                   throw new Error(`Unsupported board action: ${String(args.action)}`);
               }
+              writeBotBoardToBotFlock(flock, next);
+              return { board: next };
             }
           );
-          if (args.action === 'delete_status' && args.statusId && args.moveTicketsToStatus) {
-            const tickets = await readBotTicketsFromRepo(
-              context.daemon.manager.repo,
-              context.workspaceId,
-              botId
-            );
-            for (const ticket of Object.values(tickets)) {
-              if (ticket.boardId === boardId && ticket.statusId === args.statusId) {
-                await upsertBotTicketInRepo(
-                  context.daemon.manager.repo,
-                  context.workspaceId,
-                  botId,
-                  ticket.id,
-                  (latest) => ({
-                    ...(latest ?? ticket),
-                    statusId: args.moveTicketsToStatus!,
-                    updatedAt: now,
-                  })
-                );
-              }
-            }
-          }
-          return jsonTextResult({ ok: true, board });
+
+          return jsonTextResult(
+            'deleted' in outcome
+              ? { ok: true, boardId, deleted: outcome.deleted }
+              : { ok: true, board: outcome.board }
+          );
         } catch (error) {
           return mcpErrorResult(error);
         }
@@ -668,7 +748,7 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
         summary: 'Manage board tickets, prerequisite dependencies, claims, and child dispatch',
         title: 'Manage board tickets',
         description:
-          'Create, update, list, claim, dispatch, or manage prerequisite dependencies on tickets within a Bot task board. Claim and dispatch refuse tickets with unresolved prerequisite blockers.',
+          'Create, update, list, claim, dispatch, or manage prerequisite dependencies on tickets within a Bot task board. Claim and dispatch refuse tickets with unresolved prerequisite blockers or active dispatch/claim state.',
         inputSchema: TicketInputSchema,
         exemptFromHelp: true,
       },
@@ -681,200 +761,245 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
           });
           const { botId } = requireOwnerBot(context, BOT_TICKET_TOOL_NAME);
           const now = getServerNow();
-          const boards = await readBotBoardsFromRepo(
-            context.daemon.manager.repo,
-            context.workspaceId,
-            botId
-          );
-          const board = boards[args.boardId];
-          if (!board) throw new Error(`Board not found: ${args.boardId}`);
-          const allTickets = await readBotTicketsFromRepo(
-            context.daemon.manager.repo,
-            context.workspaceId,
-            botId
-          );
 
           if (args.action === 'list') {
+            const [boards, allTickets] = await Promise.all([
+              readBotBoardsFromRepo(context.daemon.manager.repo, context.workspaceId, botId),
+              readBotTicketsFromRepo(context.daemon.manager.repo, context.workspaceId, botId),
+            ]);
+            const board = boards[args.boardId];
+            if (!board) throw new Error(`Board not found: ${args.boardId}`);
             return jsonTextResult({
               ok: true,
               tickets: Object.values(allTickets).filter((t) => t.boardId === board.id),
             });
           }
-          if (args.action === 'create') {
-            if (!args.title?.trim()) throw new Error('title is required for create');
-            const defaultStatus =
-              board.statuses.find((s) => s.category === 'unstarted') ?? board.statuses[0]!;
-            const statusId = args.statusId ?? defaultStatus.id;
-            if (!board.statuses.some((s) => s.id === statusId)) {
-              throw new Error(`Unknown statusId: ${statusId}`);
-            }
-            const ticketId =
-              normalizeBotBoardEntityId(args.ticketId) ?? `tkt_${randomUUID().slice(0, 12)}`;
-            const ticket: BotTicketDoc = await upsertBotTicketInRepo(
-              context.daemon.manager.repo,
-              context.workspaceId,
-              botId,
-              ticketId,
-              () => ({
-                v: 1,
-                id: ticketId,
-                boardId: board.id,
-                botId,
-                statusId,
-                ...(args.folderId ? { folderId: args.folderId } : {}),
-                title: args.title!.trim(),
-                description: args.description?.trim() ?? '',
-                statusUpdates: args.statusUpdate ? [args.statusUpdate] : [],
-                prerequisiteIds: [],
-                ...(args.assignee ? { assignee: args.assignee } : {}),
-                dispatchState: 'idle',
-                createdAt: now,
-                updatedAt: now,
-              })
-            );
-            return jsonTextResult({ ok: true, ticket });
-          }
-          const ticketId = normalizeBotBoardEntityId(args.ticketId);
-          if (!ticketId) throw new Error('ticketId is required');
-          const current = allTickets[ticketId];
-          if (!current || current.boardId !== board.id) {
-            throw new Error(`Ticket not found: ${ticketId}`);
-          }
+
           if (args.action === 'get') {
+            const [boards, allTickets] = await Promise.all([
+              readBotBoardsFromRepo(context.daemon.manager.repo, context.workspaceId, botId),
+              readBotTicketsFromRepo(context.daemon.manager.repo, context.workspaceId, botId),
+            ]);
+            const board = boards[args.boardId];
+            if (!board) throw new Error(`Board not found: ${args.boardId}`);
+            const ticketId = normalizeBotBoardEntityId(args.ticketId);
+            if (!ticketId) throw new Error('ticketId is required');
+            const current = allTickets[ticketId];
+            if (!current || current.boardId !== board.id) {
+              throw new Error(`Ticket not found: ${ticketId}`);
+            }
             const blockedBy = findUnresolvedTicketBlockers(board, current, allTickets);
             return jsonTextResult({ ok: true, ticket: current, blockedBy });
           }
-          if (args.action === 'delete') {
-            const deleted = await deleteBotTicketInRepo(
-              context.daemon.manager.repo,
-              context.workspaceId,
-              botId,
-              ticketId
-            );
-            return jsonTextResult({ ok: true, ticketId, deleted });
+
+          if (args.clearFolder && args.folderId) {
+            throw new Error('Cannot pass both clearFolder and folderId');
           }
-          if (args.action === 'claim' || args.action === 'dispatch') {
-            const blockedBy = findUnresolvedTicketBlockers(board, current, allTickets);
-            if (blockedBy.length > 0) {
-              return jsonTextResult({
-                ok: false,
-                error: `Ticket is blocked by unresolved prerequisites: ${blockedBy.join(', ')}`,
-                blockedBy,
-                ticket: current,
-              });
+
+          // Validate target session before entering synchronous Flock closure on claim.
+          let validatedClaimSessionId: SessionId | undefined;
+          if (args.action === 'claim') {
+            validatedClaimSessionId = (
+              args.sessionId
+                ? resolveSessionLinkId(args.sessionId, context.workspaceId)
+                : context.sessionId
+            ) as SessionId;
+            const targetMeta = await getAliveDocMeta<SessionMeta>(
+              context.daemon.manager,
+              getSessionRoomId(validatedClaimSessionId)
+            ).catch(() => undefined);
+            if (!targetMeta || targetMeta.isArchived) {
+              throw new Error(
+                `Target claim session unavailable or archived: ${validatedClaimSessionId}`
+              );
             }
-            const resolvedSessionId =
-              args.action === 'claim'
-                ? ((args.sessionId
-                    ? resolveSessionLinkId(args.sessionId, context.workspaceId)
-                    : context.sessionId) as SessionId)
-                : undefined;
-            const startedStatus = board.statuses.find((s) => s.category === 'started');
-            const ticket = await upsertBotTicketInRepo(
-              context.daemon.manager.repo,
-              context.workspaceId,
-              botId,
-              ticketId,
-              (latest) => {
-                const base = latest ?? current;
-                return {
-                  ...base,
+          }
+
+          // ALL mutating ticket operations run atomically inside ONE Flock write
+          // closure (cycle check, blocker check, idle check, prerequisite cleanup).
+          const result = await withBotStateFlockWrite(
+            context.daemon.manager.repo,
+            context.workspaceId,
+            botId,
+            (flock) => {
+              const board = readBotBoardsFromBotFlock(flock)[args.boardId];
+              if (!board) throw new Error(`Board not found: ${args.boardId}`);
+              const allTickets = readBotTicketsFromBotFlock(flock);
+
+              if (args.action === 'create') {
+                if (!args.title?.trim()) throw new Error('title is required for create');
+                const defaultStatus =
+                  board.statuses.find((s) => s.category === 'unstarted') ?? board.statuses[0]!;
+                const statusId = args.statusId ?? defaultStatus.id;
+                if (!board.statuses.some((s) => s.id === statusId)) {
+                  throw new Error(`Unknown statusId: ${statusId}`);
+                }
+                if (args.folderId && !board.folders.some((f) => f.id === args.folderId)) {
+                  throw new Error(`Unknown folderId: ${args.folderId}`);
+                }
+                const ticketId =
+                  normalizeBotBoardEntityId(args.ticketId) ?? `tkt_${randomUUID().slice(0, 12)}`;
+                if (allTickets[ticketId]) {
+                  throw new Error(`Ticket already exists: ${ticketId}`);
+                }
+                const ticket: BotTicketDoc = {
+                  v: 1,
+                  id: ticketId,
+                  boardId: board.id,
+                  botId,
+                  statusId,
+                  ...(args.folderId ? { folderId: args.folderId } : {}),
+                  title: args.title!.trim(),
+                  description: args.description?.trim() ?? '',
+                  statusUpdates: args.statusUpdate ? [args.statusUpdate] : [],
+                  prerequisiteIds: [],
+                  ...(args.assignee ? { assignee: args.assignee } : {}),
+                  dispatchState: 'idle',
+                  createdAt: now,
+                  updatedAt: now,
+                };
+                writeBotTicketToBotFlock(flock, ticket);
+                return { ok: true as const, ticket };
+              }
+
+              const ticketId = normalizeBotBoardEntityId(args.ticketId);
+              if (!ticketId) throw new Error('ticketId is required');
+              const current = allTickets[ticketId];
+              if (!current || current.boardId !== board.id) {
+                throw new Error(`Ticket not found: ${ticketId}`);
+              }
+
+              if (args.action === 'delete') {
+                if (current.dispatchState === 'pending_child' && !current.sessionId) {
+                  throw new Error('Cannot delete a ticket with a pending child dispatch');
+                }
+                // Strip deleted prerequisite from sibling tickets so none stay permanently blocked.
+                for (const sibling of Object.values(allTickets)) {
+                  if (sibling.id !== ticketId && sibling.prerequisiteIds.includes(ticketId)) {
+                    writeBotTicketToBotFlock(flock, {
+                      ...sibling,
+                      prerequisiteIds: sibling.prerequisiteIds.filter((id) => id !== ticketId),
+                      updatedAt: now,
+                    });
+                  }
+                }
+                const deleted = deleteBotTicketFromBotFlock(flock, ticketId);
+                return { ok: true as const, ticketId, deleted };
+              }
+
+              if (args.action === 'claim' || args.action === 'dispatch') {
+                if (current.dispatchState !== 'idle' || current.sessionId) {
+                  throw new Error(
+                    `Ticket ${ticketId} is already ${current.dispatchState}${current.sessionId ? ` (${current.sessionId})` : ''}`
+                  );
+                }
+                const blockedBy = findUnresolvedTicketBlockers(board, current, allTickets);
+                if (blockedBy.length > 0) {
+                  return {
+                    ok: false as const,
+                    error: `Ticket is blocked by unresolved prerequisites: ${blockedBy.join(', ')}`,
+                    blockedBy,
+                    ticket: current,
+                  };
+                }
+                if (args.statusId && !board.statuses.some((s) => s.id === args.statusId)) {
+                  throw new Error(`Unknown statusId: ${args.statusId}`);
+                }
+                if (args.folderId && !board.folders.some((f) => f.id === args.folderId)) {
+                  throw new Error(`Unknown folderId: ${args.folderId}`);
+                }
+                const startedStatus = board.statuses.find((s) => s.category === 'started');
+                const nextTicket: BotTicketDoc = {
+                  ...current,
                   ...(args.statusId
                     ? { statusId: args.statusId }
                     : startedStatus
                       ? { statusId: startedStatus.id }
                       : {}),
-                  ...(args.clearFolder
-                    ? { folderId: undefined }
-                    : args.folderId
-                      ? { folderId: args.folderId }
-                      : {}),
-                  ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
+                  ...(args.folderId ? { folderId: args.folderId } : {}),
+                  ...(validatedClaimSessionId ? { sessionId: validatedClaimSessionId } : {}),
                   dispatchState: args.action === 'dispatch' ? 'pending_child' : 'claimed',
                   assignee: 'bot',
                   updatedAt: now,
                 };
-              }
-            );
-            return jsonTextResult({
-              ok: true,
-              ticket,
-              ...(args.action === 'dispatch'
-                ? {
-                    nextStep: `Call lody_session_create with title "${ticket.title}" and pass the created sessionId to lody_bot_ticket(action="claim").`,
-                  }
-                : {}),
-            });
-          }
-          if (args.action === 'add_dependency') {
-            const prerequisiteId = normalizeBotBoardEntityId(args.prerequisiteId);
-            if (!prerequisiteId) throw new Error('prerequisiteId is required');
-            const prereq = allTickets[prerequisiteId];
-            if (!prereq || prereq.boardId !== board.id) {
-              throw new Error(`Prerequisite ticket not found in board: ${prerequisiteId}`);
-            }
-            if (wouldCreateTicketDependencyCycle(ticketId, prerequisiteId, allTickets)) {
-              throw new Error('Adding this dependency would create a cycle');
-            }
-            const ticket = await upsertBotTicketInRepo(
-              context.daemon.manager.repo,
-              context.workspaceId,
-              botId,
-              ticketId,
-              (latest) => {
-                const base = latest ?? current;
+                if (args.clearFolder) {
+                  delete (nextTicket as { folderId?: string }).folderId;
+                }
+                writeBotTicketToBotFlock(flock, nextTicket);
                 return {
-                  ...base,
-                  prerequisiteIds: [...new Set([...base.prerequisiteIds, prerequisiteId])],
-                  updatedAt: now,
+                  ok: true as const,
+                  ticket: nextTicket,
+                  ...(args.action === 'dispatch'
+                    ? {
+                        agentSpawn: {
+                          title: nextTicket.title,
+                          prompt: nextTicket.description || nextTicket.title,
+                        },
+                        nextStep: `Call lody_session_create with title "${nextTicket.title}" and pass the created sessionId to lody_bot_ticket(action="claim").`,
+                      }
+                    : {}),
                 };
               }
-            );
-            return jsonTextResult({ ok: true, ticket });
-          }
-          if (args.action === 'remove_dependency') {
-            const prerequisiteId = normalizeBotBoardEntityId(args.prerequisiteId);
-            if (!prerequisiteId) throw new Error('prerequisiteId is required');
-            const ticket = await upsertBotTicketInRepo(
-              context.daemon.manager.repo,
-              context.workspaceId,
-              botId,
-              ticketId,
-              (latest) => {
-                const base = latest ?? current;
-                return {
-                  ...base,
-                  prerequisiteIds: base.prerequisiteIds.filter((id) => id !== prerequisiteId),
+
+              if (args.action === 'add_dependency') {
+                const prerequisiteId = normalizeBotBoardEntityId(args.prerequisiteId);
+                if (!prerequisiteId) throw new Error('prerequisiteId is required');
+                const prereq = allTickets[prerequisiteId];
+                if (!prereq || prereq.boardId !== board.id) {
+                  throw new Error(`Prerequisite ticket not found in board: ${prerequisiteId}`);
+                }
+                if (wouldCreateTicketDependencyCycle(ticketId, prerequisiteId, allTickets)) {
+                  throw new Error('Adding this dependency would create a cycle');
+                }
+                const nextTicket: BotTicketDoc = {
+                  ...current,
+                  prerequisiteIds: [...new Set([...current.prerequisiteIds, prerequisiteId])],
                   updatedAt: now,
                 };
+                writeBotTicketToBotFlock(flock, nextTicket);
+                return { ok: true as const, ticket: nextTicket };
               }
-            );
-            return jsonTextResult({ ok: true, ticket });
-          }
-          const ticket = await upsertBotTicketInRepo(
-            context.daemon.manager.repo,
-            context.workspaceId,
-            botId,
-            ticketId,
-            (latest) => {
-              const base = latest ?? current;
+
+              if (args.action === 'remove_dependency') {
+                const prerequisiteId = normalizeBotBoardEntityId(args.prerequisiteId);
+                if (!prerequisiteId) throw new Error('prerequisiteId is required');
+                const nextTicket: BotTicketDoc = {
+                  ...current,
+                  prerequisiteIds: current.prerequisiteIds.filter((id) => id !== prerequisiteId),
+                  updatedAt: now,
+                };
+                writeBotTicketToBotFlock(flock, nextTicket);
+                return { ok: true as const, ticket: nextTicket };
+              }
+
+              if (args.statusId && !board.statuses.some((s) => s.id === args.statusId)) {
+                throw new Error(`Unknown statusId: ${args.statusId}`);
+              }
+              if (args.folderId && !board.folders.some((f) => f.id === args.folderId)) {
+                throw new Error(`Unknown folderId: ${args.folderId}`);
+              }
               const nextUpdates = args.statusUpdate
-                ? [args.statusUpdate, ...base.statusUpdates].slice(0, 20)
-                : base.statusUpdates;
-              const nextFolderId = args.clearFolder ? undefined : (args.folderId ?? base.folderId);
-              return {
-                ...base,
+                ? [args.statusUpdate, ...current.statusUpdates].slice(0, 20)
+                : current.statusUpdates;
+              const nextTicket: BotTicketDoc = {
+                ...current,
                 ...(args.title?.trim() ? { title: args.title.trim() } : {}),
                 ...(args.description !== undefined ? { description: args.description.trim() } : {}),
                 ...(args.statusId ? { statusId: args.statusId } : {}),
-                ...(nextFolderId ? { folderId: nextFolderId } : { folderId: undefined }),
+                ...(args.folderId ? { folderId: args.folderId } : {}),
                 ...(args.assignee ? { assignee: args.assignee } : {}),
                 statusUpdates: nextUpdates,
                 updatedAt: now,
               };
+              if (args.clearFolder) {
+                delete (nextTicket as { folderId?: string }).folderId;
+              }
+              writeBotTicketToBotFlock(flock, nextTicket);
+              return { ok: true as const, ticket: nextTicket };
             }
           );
-          return jsonTextResult({ ok: true, ticket });
+
+          return jsonTextResult(result);
         } catch (error) {
           return mcpErrorResult(error);
         }
@@ -953,7 +1078,8 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
               .trim()
               .replace(/^https?:\/\/github\.com\//i, '')
               .replace(/^github\.com\//i, '')
-              .replace(/\.git$/i, '');
+              .replace(/\.git$/i, '')
+              .replace(/\/+$/, '');
             const token = await resolveBotGitHubToken({
               repoFullName: cleanRepo,
               resolveWorkspaceCredential,
@@ -1053,10 +1179,46 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
           if (args.action === 'set_draft') {
             if (args.draft === undefined) throw new Error('draft boolean is required');
             await botSetPrDraft(token, coord.repoFullName, coord.prNumber, args.draft);
+            const watched = await readBotWatchedPrsFromRepo(
+              context.daemon.manager.repo,
+              context.workspaceId,
+              botId
+            );
+            if (watched[key]) {
+              await upsertBotWatchedPrInRepo(
+                context.daemon.manager.repo,
+                context.workspaceId,
+                botId,
+                key,
+                (latest) => ({
+                  ...(latest ?? watched[key]!),
+                  status: args.draft ? 'draft' : 'open',
+                  updatedAt: now,
+                })
+              );
+            }
             return jsonTextResult({ ok: true, draft: args.draft });
           }
           const state = args.action === 'close' ? 'closed' : 'open';
           const result = await botSetPrState(token, coord.repoFullName, coord.prNumber, state);
+          const watched = await readBotWatchedPrsFromRepo(
+            context.daemon.manager.repo,
+            context.workspaceId,
+            botId
+          );
+          if (watched[key]) {
+            await upsertBotWatchedPrInRepo(
+              context.daemon.manager.repo,
+              context.workspaceId,
+              botId,
+              key,
+              (latest) => ({
+                ...(latest ?? watched[key]!),
+                status: deriveWatchedPrStatus(result),
+                updatedAt: now,
+              })
+            );
+          }
           return jsonTextResult({ ok: true, result });
         } catch (error) {
           return mcpErrorResult(error);

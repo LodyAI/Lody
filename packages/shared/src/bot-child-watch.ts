@@ -31,6 +31,7 @@ export type BotChildWatchDoc = {
   readonly armedAt: number;
   readonly updatedAt: number;
   readonly notifiedAt?: number;
+  readonly blockedNotifiedAt?: number;
   readonly settledReason?: 'completed' | 'failed' | 'blocked' | 'cancelled';
   readonly note?: string;
 };
@@ -61,6 +62,12 @@ export const normalizeBotChildWatchDoc = (
     typeof raw.notifiedAt === 'number' && Number.isFinite(raw.notifiedAt) && raw.notifiedAt >= 0
       ? raw.notifiedAt
       : undefined;
+  const blockedNotifiedAt =
+    typeof raw.blockedNotifiedAt === 'number' &&
+    Number.isFinite(raw.blockedNotifiedAt) &&
+    raw.blockedNotifiedAt >= 0
+      ? raw.blockedNotifiedAt
+      : undefined;
   const settledReason =
     raw.settledReason === 'completed' ||
     raw.settledReason === 'failed' ||
@@ -81,6 +88,7 @@ export const normalizeBotChildWatchDoc = (
     armedAt,
     updatedAt,
     ...(notifiedAt !== undefined ? { notifiedAt } : {}),
+    ...(blockedNotifiedAt !== undefined ? { blockedNotifiedAt } : {}),
     ...(settledReason ? { settledReason } : {}),
     ...(note ? { note } : {}),
   };
@@ -129,4 +137,19 @@ export function formatBotChildWatchWakePrompt(args: {
   if (args.note?.trim()) lines.push(`Watch note: ${args.note.trim()}`);
   if (args.summary?.trim()) lines.push(`Latest update: ${args.summary.trim()}`);
   return lines.join('\n');
+}
+
+export function selectPrunableBotChildWatchIds(
+  watches: Readonly<Record<string, BotChildWatchDoc>>,
+  limit: number = BOT_CHILD_WATCH_RETENTION_LIMIT
+): string[] {
+  const maxRetained = Math.max(0, Math.floor(limit));
+  const settled = Object.values(watches).filter((w) => w.status !== 'armed');
+  if (settled.length <= maxRetained) return [];
+  settled.sort(
+    (a, b) =>
+      (a.notifiedAt ?? a.updatedAt) - (b.notifiedAt ?? b.updatedAt) ||
+      a.childSessionId.localeCompare(b.childSessionId)
+  );
+  return settled.slice(0, settled.length - maxRetained).map((w) => w.childSessionId);
 }

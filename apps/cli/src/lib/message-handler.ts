@@ -505,6 +505,7 @@ import {
   type BotCollabAttachmentPort,
 } from '@/bot/bot-collab-attachments';
 import { BotRuntimeService } from '@/bot/bot-runtime-service';
+import { patchSessionBotMarkerFresh } from '@/bot/bot-catalog';
 import { BotDomainCardService } from '@/bot/bot-domain-card-service';
 import { MemoryRepoService } from '@/memory';
 import { readBotWorkItemsForSession, readWorkspaceBotForSession } from '@/bot/bot-catalog';
@@ -13628,17 +13629,11 @@ export class MessageHandler {
   ): Promise<void> {
     const { sessionId, userTurnId } = message;
     try {
-      const roomId = getSessionRoomId(sessionId);
-      const record = await this.workspaceDocument.repo.getDocMeta(roomId);
-      const meta = record?.meta as SessionMeta | undefined;
-      if (meta?.bot && (meta.bot.turnState || meta.bot.userActionRequired)) {
-        await this.workspaceDocument.repo.upsertDocMeta(roomId, {
-          bot: patchSessionBotMarker(meta.bot, {
-            turnState: 'working',
-            userActionRequired: null,
-          }),
-        });
-      }
+      await patchSessionBotMarkerFresh(this.workspaceDocument, sessionId, (current) =>
+        current.turnState || current.userActionRequired
+          ? { turnState: 'working', userActionRequired: null }
+          : null
+      );
     } catch (error) {
       this.logger.debug(
         `[${sessionId}] Failed to reset Bot turn state: ${formatErrorMessage(error)}`
