@@ -3338,6 +3338,16 @@ test('Phase 3F createWorkspaceCommandTransport speaks all 27 domain commands wit
     () => cmd.setSessionArchived({ sessionId: 's-1', archived: true }),
     (err) => err instanceof CanonicalClientError && err.code === 'stale'
   )
+  failNext = { method: METHOD_SESSION_RENAME, code: -32001, message: 'Busy' }
+  await assert.rejects(
+    () => cmd.renameSession({ sessionId: 's-1', title: 'X' }),
+    (err) => err instanceof CanonicalClientError && err.code === 'busy'
+  )
+  failNext = { method: METHOD_SESSION_RENAME, code: -32003, message: 'Timed out' }
+  await assert.rejects(
+    () => cmd.renameSession({ sessionId: 's-1', title: 'X' }),
+    (err) => err instanceof CanonicalClientError && err.code === 'unconfirmed'
+  )
 
   // scope/invalidated fails closed for both in-flight and subsequent commands.
   holdNextMethod = METHOD_SESSION_DELETE
