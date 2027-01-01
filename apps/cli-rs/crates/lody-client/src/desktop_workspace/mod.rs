@@ -23,6 +23,7 @@ mod meta;
 mod meta_flock_tests;
 pub mod next_doc;
 mod roost;
+mod roost_search_index;
 mod rpc;
 mod search;
 #[cfg(test)]

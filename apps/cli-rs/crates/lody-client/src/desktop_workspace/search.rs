@@ -1,7 +1,10 @@
 //! Conversation search over the Sessions this account may read.
 
-use super::access::SessionAccess;
+use super::access::{SessionAccess, SplitSearchSessions, WorkspaceAccessMode};
 use super::docs::is_native_session_doc_id;
+use super::roost_search_index::{
+    self, RoostSearchCancelRegistry, RoostSearchGroup, RoostSearchOrder, RoostSearchStatus,
+};
 use super::{DesktopWindow, params, unsupported};
 use crate::error::map_client_err;
 use crate::rooms::SESSION_DOC_PREFIX;
@@ -16,9 +19,9 @@ use loro_repo_client::loro_repo_types::{
 use loro_repo_client::{ClientError, Namespace, ReadMode, TextIndexQueryOpts};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub(super) const CONVERSATION_SEARCH_INDEX_NAME: &str = "conversation-search";
 
@@ -282,7 +285,12 @@ fn read_enabled_from_dir(data_dir: &Path) -> bool {
         .unwrap_or(true)
 }
 
-fn atomic_write_json(file: &Path, payload: &Value) -> PortResult<()> {
+fn roost_cancel_registry() -> &'static RoostSearchCancelRegistry {
+    static REGISTRY: OnceLock<RoostSearchCancelRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(RoostSearchCancelRegistry::default)
+}
+
+pub(super) fn atomic_write_json(file: &Path, payload: &Value) -> PortResult<()> {
     let parent = file
         .parent()
         .ok_or_else(|| PortError::new(PortErrorKind::Internal, "setting path has no parent dir"))?;
@@ -341,7 +349,7 @@ fn atomic_write_json(file: &Path, payload: &Value) -> PortResult<()> {
     Ok(())
 }
 
-fn remove_file_if_present(file: &Path) {
+pub(super) fn remove_file_if_present(file: &Path) {
     drop(std::fs::remove_file(file));
 }
 
@@ -491,38 +499,135 @@ fn project_status(
     }
 }
 
-/// Returns the readable legacy-format (non-Roost, non-deleted) Session IDs for `ws`.
-async fn readable_legacy_session_ids(
+/// Returns readable legacy and Roost Session IDs for `ws` from a single `:meta` scan.
+async fn readable_sessions_split(
     window: &DesktopWindow,
     ns: &Namespace,
     ws: &WorkspaceId,
-) -> PortResult<HashSet<String>> {
-    if let Some(allowed) = window.readable_legacy_session_ids_for_search(ws).await? {
-        return Ok(allowed);
+) -> PortResult<SplitSearchSessions> {
+    if let Some(split) = window.readable_sessions_for_search(ws).await? {
+        return Ok(split);
     }
-    let mut allowed = window.readable_session_ids(ws).await?;
-    if allowed.is_empty() {
-        return Ok(allowed);
-    }
-    if let Ok(meta) = ns.meta().read(ReadMode::LocalOnly).await {
-        allowed.retain(|sid| {
+    let mut legacy = window.readable_session_ids(ws).await?;
+    let mut roost = HashSet::new();
+    if !legacy.is_empty()
+        && let Ok(meta) = ns.meta().read(ReadMode::LocalOnly).await
+    {
+        let mut to_roost = Vec::new();
+        legacy.retain(|sid| {
             let doc_id = format!("{SESSION_DOC_PREFIX}{sid}");
             match meta.docs.get(&doc_id) {
                 Some(row) if row.deleted => false,
                 Some(row) => {
-                    row.meta.get("historyBackend").and_then(|v| {
+                    let is_roost = row.meta.get("historyBackend").and_then(|v| {
                         serde_json::to_value(loro_repo_client::loro_repo_types::WireValue(
                             v.clone(),
                         ))
                         .ok()
                         .and_then(|j| j.as_str().map(str::to_owned))
-                    }) != Some("roost".to_owned())
+                    }) == Some("roost".to_owned());
+                    if is_roost {
+                        to_roost.push(sid.clone());
+                        false
+                    } else {
+                        true
+                    }
                 }
                 None => true,
             }
         });
+        roost.extend(to_roost);
     }
-    Ok(allowed)
+    Ok(SplitSearchSessions {
+        legacy,
+        roost,
+        roost_times: HashMap::new(),
+    })
+}
+
+fn project_roost_group(group: RoostSearchGroup) -> WireGroup {
+    WireGroup {
+        session_id: group.session_id,
+        latest_hit_time: group.latest_hit_time,
+        hit_count: group.hit_count,
+        hit_count_capped: group.hit_count_capped,
+        hits: group
+            .hits
+            .into_iter()
+            .map(|h| WireHit {
+                message_id: h.message_id,
+                source: h.source,
+                time: h.time,
+                score: h.score,
+                snippet: h.snippet.map(|s| WireSnippet {
+                    text: s.text,
+                    highlights: s.highlights,
+                }),
+            })
+            .collect(),
+    }
+}
+
+fn merge_status(legacy: WireStatus, roost: Option<RoostSearchStatus>) -> WireStatus {
+    let Some(roost) = roost else {
+        return legacy;
+    };
+    let covered_since = match (legacy.covered_since, roost.covered_since) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    WireStatus {
+        enabled: legacy.enabled,
+        indexed_sessions: legacy.indexed_sessions + roost.indexed_sessions,
+        total_local_sessions: legacy.total_local_sessions + roost.total_local_sessions,
+        total_readable_sessions: legacy.total_readable_sessions + roost.total_readable_sessions,
+        unsynced_sessions: legacy.unsynced_sessions + roost.unsynced_sessions,
+        pending_sessions: legacy.pending_sessions + roost.pending_sessions,
+        covered_since,
+        building: legacy.building || roost.building,
+    }
+}
+
+fn sort_merged_groups(groups: &mut [WireGroup], order: TextIndexOrder) {
+    match order {
+        TextIndexOrder::Recent => {
+            groups.sort_by(|a, b| {
+                b.latest_hit_time
+                    .cmp(&a.latest_hit_time)
+                    .then_with(|| a.session_id.cmp(&b.session_id))
+            });
+        }
+        TextIndexOrder::Relevant => {
+            groups.sort_by(|a, b| {
+                let sa = a.hits.iter().map(|h| h.score).fold(0.0f64, f64::max);
+                let sb = b.hits.iter().map(|h| h.score).fold(0.0f64, f64::max);
+                sb.total_cmp(&sa)
+                    .then_with(|| b.latest_hit_time.cmp(&a.latest_hit_time))
+                    .then_with(|| a.session_id.cmp(&b.session_id))
+            });
+        }
+    }
+}
+
+fn parse_merged_cursor(cursor: Option<&str>) -> (usize, Option<String>) {
+    let Some(raw) = cursor else {
+        return (0, None);
+    };
+    if let Some(offset_str) = raw.strip_prefix("m:")
+        && let Ok(offset) = offset_str.parse::<usize>()
+    {
+        return (offset, None);
+    }
+    (0, Some(raw.to_owned()))
+}
+
+async fn is_encrypted_workspace(window: &DesktopWindow, ws: &WorkspaceId) -> bool {
+    matches!(
+        window.resolve_workspace_access_mode(ws).await,
+        Ok(WorkspaceAccessMode::Encrypted { .. })
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -575,15 +680,23 @@ async fn search_conversations(
 
     window.require_attached(&ws)?;
     let ns = window.runtime().open_namespace(&ws).await?;
-    let allowed = readable_legacy_session_ids(window, &ns, &ws).await?;
-    let total_readable = allowed.len();
+    let split = readable_sessions_split(window, &ns, &ws).await?;
+    let encrypted = is_encrypted_workspace(window, &ws).await;
+    let use_roost = !encrypted && !split.roost.is_empty();
+    let total_legacy = split.legacy.len();
     let data_dir = native_repo_data_dir(window);
     let enabled = data_dir.as_deref().is_none_or(read_enabled_from_dir);
+    let now_ms = window.runtime().clock().now_epoch_ms().as_u64();
     if !enabled {
+        let roost_disabled = use_roost.then(|| RoostSearchStatus {
+            total_readable_sessions: split.roost.len() as u64,
+            unsynced_sessions: split.roost.len() as u64,
+            ..Default::default()
+        });
         let res = WireSearchResult {
             groups: Vec::new(),
             next_cursor: None,
-            status: project_status(None, false, total_readable),
+            status: merge_status(project_status(None, false, total_legacy), roost_disabled),
             cancelled: None,
         };
         return serde_json::to_value(res)
@@ -592,7 +705,47 @@ async fn search_conversations(
 
     ensure_index(&ns, data_dir.as_deref(), &ws.0).await?;
     let trimmed = input.query.trim();
-    if trimmed.is_empty() || allowed.is_empty() {
+    let order = input
+        .order
+        .map(Into::into)
+        .unwrap_or(TextIndexOrder::Recent);
+    let roost_order = match order {
+        TextIndexOrder::Recent => RoostSearchOrder::Recent,
+        TextIndexOrder::Relevant => RoostSearchOrder::Relevant,
+    };
+    let limit = input.limit.unwrap_or(DEFAULT_LIMIT);
+    let snippets_per_session = input
+        .snippets_per_session
+        .unwrap_or(DEFAULT_SNIPPETS_PER_SESSION);
+    let cancel_entry = input
+        .query_id
+        .as_deref()
+        .map(|qid| roost_cancel_registry().register(&ws.0, qid));
+    let cancel_token = cancel_entry.as_ref().map(|(_, token)| token);
+
+    let roost_status = if use_roost && let Some(dir) = data_dir.as_deref() {
+        Some(
+            roost_search_index::sync_roost_search_local(
+                &ns,
+                dir,
+                &ws.0,
+                &split.roost,
+                &split.roost_times,
+                now_ms,
+                cancel_token,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+
+    if trimmed.is_empty() || (split.legacy.is_empty() && !use_roost) {
+        if let (Some(qid), Some((generation, _))) =
+            (input.query_id.as_deref(), cancel_entry.as_ref())
+        {
+            roost_cancel_registry().finish(&ws.0, qid, *generation);
+        }
         let raw = ns
             .text_index(CONVERSATION_SEARCH_INDEX_NAME)
             .status()
@@ -601,68 +754,122 @@ async fn search_conversations(
         let res = WireSearchResult {
             groups: Vec::new(),
             next_cursor: None,
-            status: project_status(Some(raw), true, total_readable),
+            status: merge_status(project_status(Some(raw), true, total_legacy), roost_status),
             cancelled: None,
         };
         return serde_json::to_value(res)
             .map_err(|err| PortError::from_source(PortErrorKind::Internal, err.to_string(), err));
     }
 
-    let mut rooms: Vec<String> = allowed
-        .iter()
-        .map(|sid| format!("{SESSION_DOC_PREFIX}{sid}"))
-        .collect();
-    rooms.sort();
-
-    let opts = TextIndexQueryOpts {
-        query_id: input.query_id,
-        typing: input.typing.unwrap_or(false),
-        rooms: Some(rooms),
-        tags: None,
-        order: input
-            .order
-            .map(Into::into)
-            .unwrap_or(TextIndexOrder::Recent),
-        group_by: TextIndexGroupBy::Room,
-        limit: Some(input.limit.unwrap_or(DEFAULT_LIMIT)),
-        cursor: input.cursor,
-        snippet: Some(TextIndexSnippetSpec {
-            max_chars: Some(SNIPPET_MAX_CHARS),
-            per_group: Some(
-                input
-                    .snippets_per_session
-                    .unwrap_or(DEFAULT_SNIPPETS_PER_SESSION),
-            ),
-        }),
-        count_budget: None,
+    let (merged_offset, legacy_only_cursor) = parse_merged_cursor(input.cursor.as_deref());
+    let fetch_window = if use_roost {
+        (merged_offset + limit as usize + 1).min(MAX_LIMIT as usize * 10) as u32
+    } else {
+        limit
     };
 
-    let query_res = match ns
-        .text_index(CONVERSATION_SEARCH_INDEX_NAME)
-        .query(trimmed, opts)
-        .await
-    {
-        Ok(res) => res,
-        Err(ClientError::Rpc(RepoError::Cancelled(_))) => {
+    let (legacy_groups, legacy_next_cursor, legacy_raw_status, legacy_cancelled) =
+        if split.legacy.is_empty() {
             let raw = ns
                 .text_index(CONVERSATION_SEARCH_INDEX_NAME)
                 .status()
                 .await
                 .map_err(map_client_err)?;
-            let res = WireSearchResult {
-                groups: Vec::new(),
-                next_cursor: None,
-                status: project_status(Some(raw), true, total_readable),
-                cancelled: Some(true),
+            (Vec::new(), None, raw, false)
+        } else {
+            let mut rooms: Vec<String> = split
+                .legacy
+                .iter()
+                .map(|sid| format!("{SESSION_DOC_PREFIX}{sid}"))
+                .collect();
+            rooms.sort();
+            let opts = TextIndexQueryOpts {
+                query_id: input.query_id.clone(),
+                typing: input.typing.unwrap_or(false),
+                rooms: Some(rooms),
+                tags: None,
+                order,
+                group_by: TextIndexGroupBy::Room,
+                limit: Some(fetch_window.min(MAX_LIMIT)),
+                cursor: if use_roost { None } else { legacy_only_cursor },
+                snippet: Some(TextIndexSnippetSpec {
+                    max_chars: Some(SNIPPET_MAX_CHARS),
+                    per_group: Some(snippets_per_session),
+                }),
+                count_budget: None,
             };
-            return serde_json::to_value(res).map_err(|err| {
-                PortError::from_source(PortErrorKind::Internal, err.to_string(), err)
-            });
-        }
-        Err(err) => return Err(map_client_err(err)),
+            match ns
+                .text_index(CONVERSATION_SEARCH_INDEX_NAME)
+                .query(trimmed, opts)
+                .await
+            {
+                Ok(res) => (
+                    project_groups(res.groups, &split.legacy),
+                    res.next_cursor,
+                    res.status,
+                    false,
+                ),
+                Err(ClientError::Rpc(RepoError::Cancelled(_))) => {
+                    let raw = ns
+                        .text_index(CONVERSATION_SEARCH_INDEX_NAME)
+                        .status()
+                        .await
+                        .map_err(map_client_err)?;
+                    (Vec::new(), None, raw, true)
+                }
+                Err(err) => return Err(map_client_err(err)),
+            }
+        };
+
+    let (roost_groups, roost_cancelled) = if legacy_cancelled {
+        (Vec::new(), true)
+    } else if use_roost && let Some(dir) = data_dir.as_deref() {
+        let (raw_groups, cancelled) = roost_search_index::query_roost_search(
+            dir,
+            &ws.0,
+            &split.roost,
+            trimmed,
+            roost_order,
+            snippets_per_session as usize,
+            SNIPPET_MAX_CHARS as usize,
+            now_ms,
+            cancel_token.cloned(),
+        )
+        .await?;
+        (
+            raw_groups.into_iter().map(project_roost_group).collect(),
+            cancelled,
+        )
+    } else {
+        (Vec::new(), false)
     };
 
-    let candidates = project_groups(query_res.groups, &allowed);
+    if let (Some(qid), Some((generation, _))) = (input.query_id.as_deref(), cancel_entry.as_ref()) {
+        roost_cancel_registry().finish(&ws.0, qid, *generation);
+    }
+
+    if legacy_cancelled || roost_cancelled {
+        let res = WireSearchResult {
+            groups: Vec::new(),
+            next_cursor: None,
+            status: merge_status(
+                project_status(Some(legacy_raw_status), true, total_legacy),
+                roost_status,
+            ),
+            cancelled: Some(true),
+        };
+        return serde_json::to_value(res)
+            .map_err(|err| PortError::from_source(PortErrorKind::Internal, err.to_string(), err));
+    }
+
+    let mut candidates = Vec::with_capacity(legacy_groups.len() + roost_groups.len());
+    candidates.extend(legacy_groups);
+    candidates.extend(roost_groups);
+    if use_roost {
+        sort_merged_groups(&mut candidates, order);
+    }
+
+    // Re-verify read access for every hit before replying (Spec guarantee).
     let mut verified_groups = Vec::with_capacity(candidates.len());
     for group in candidates {
         let doc_id = format!("{SESSION_DOC_PREFIX}{}", group.session_id);
@@ -675,10 +882,31 @@ async fn search_conversations(
         }
     }
 
+    let (page_groups, next_cursor) = if use_roost {
+        let total = verified_groups.len();
+        let start = merged_offset.min(total);
+        let end = (start + limit as usize).min(total);
+        let has_more = end < total || legacy_next_cursor.is_some();
+        let cursor = has_more.then(|| format!("m:{end}"));
+        (
+            verified_groups
+                .into_iter()
+                .skip(start)
+                .take(limit as usize)
+                .collect(),
+            cursor,
+        )
+    } else {
+        (verified_groups, legacy_next_cursor)
+    };
+
     let res = WireSearchResult {
-        groups: verified_groups,
-        next_cursor: query_res.next_cursor,
-        status: project_status(Some(query_res.status), true, total_readable),
+        groups: page_groups,
+        next_cursor,
+        status: merge_status(
+            project_status(Some(legacy_raw_status), true, total_legacy),
+            roost_status,
+        ),
         cancelled: None,
     };
     serde_json::to_value(res)
@@ -694,6 +922,7 @@ async fn cancel_conversation_search(
         return Err(invalid_input("invalid queryId"));
     }
     window.require_attached(&ws)?;
+    roost_cancel_registry().cancel(&ws.0, &input.query_id);
     let ns = window.runtime().open_namespace(&ws).await?;
     drop(
         ns.text_index(CONVERSATION_SEARCH_INDEX_NAME)
@@ -710,21 +939,51 @@ async fn conversation_search_status(
     let ws = validate_workspace_id(&input.workspace_id)?;
     window.require_attached(&ws)?;
     let ns = window.runtime().open_namespace(&ws).await?;
-    let allowed = readable_legacy_session_ids(window, &ns, &ws).await?;
+    let split = readable_sessions_split(window, &ns, &ws).await?;
+    let encrypted = is_encrypted_workspace(window, &ws).await;
+    let use_roost = !encrypted && !split.roost.is_empty();
     let data_dir = native_repo_data_dir(window);
     let enabled = data_dir.as_deref().is_none_or(read_enabled_from_dir);
     if !enabled {
-        return serde_json::to_value(project_status(None, false, allowed.len()))
-            .map_err(|err| PortError::from_source(PortErrorKind::Internal, err.to_string(), err));
+        let roost_disabled = use_roost.then(|| RoostSearchStatus {
+            total_readable_sessions: split.roost.len() as u64,
+            unsynced_sessions: split.roost.len() as u64,
+            ..Default::default()
+        });
+        return serde_json::to_value(merge_status(
+            project_status(None, false, split.legacy.len()),
+            roost_disabled,
+        ))
+        .map_err(|err| PortError::from_source(PortErrorKind::Internal, err.to_string(), err));
     }
     ensure_index(&ns, data_dir.as_deref(), &ws.0).await?;
+    let now_ms = window.runtime().clock().now_epoch_ms().as_u64();
+    let roost_status = if use_roost && let Some(dir) = data_dir.as_deref() {
+        Some(
+            roost_search_index::sync_roost_search_local(
+                &ns,
+                dir,
+                &ws.0,
+                &split.roost,
+                &split.roost_times,
+                now_ms,
+                None,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
     let raw = ns
         .text_index(CONVERSATION_SEARCH_INDEX_NAME)
         .status()
         .await
         .map_err(map_client_err)?;
-    serde_json::to_value(project_status(Some(raw), true, allowed.len()))
-        .map_err(|err| PortError::from_source(PortErrorKind::Internal, err.to_string(), err))
+    serde_json::to_value(merge_status(
+        project_status(Some(raw), true, split.legacy.len()),
+        roost_status,
+    ))
+    .map_err(|err| PortError::from_source(PortErrorKind::Internal, err.to_string(), err))
 }
 
 fn get_conversation_search_enabled(window: &DesktopWindow) -> PortResult<Value> {
@@ -748,6 +1007,9 @@ async fn set_conversation_search_enabled(
 
     if !input.enabled {
         let mut ws_ids: BTreeSet<String> = list_tracked_workspaces(&data_dir).into_iter().collect();
+        for tracked in roost_search_index::list_tracked_roost_search_workspaces(&data_dir) {
+            ws_ids.insert(tracked);
+        }
         for attached in window.runtime().attached_workspaces() {
             ws_ids.insert(attached.0);
         }
@@ -759,8 +1021,10 @@ async fn set_conversation_search_enabled(
                     "index": CONVERSATION_SEARCH_INDEX_NAME,
                 }),
             ));
+            roost_search_index::persist_pending_roost_drop(&data_dir, ws_id);
         }
         for ws_id in ws_ids {
+            roost_search_index::drop_roost_search_workspace(&data_dir, &ws_id);
             let ws = WorkspaceId(ws_id.clone());
             if !window.runtime().is_workspace_connected(&ws) {
                 continue;
