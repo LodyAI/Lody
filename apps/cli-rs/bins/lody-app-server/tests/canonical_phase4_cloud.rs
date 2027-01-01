@@ -2268,13 +2268,20 @@ impl lody_client::RemoteMachineRpcPort for MockCloudRemoteMachineRpc {
                 })
             }
             "session/respond-interaction" => {
+                // Real machines accept exactly `{ sessionId, reply }`.
+                assert_eq!(
+                    params.as_object().map(serde_json::Map::len),
+                    Some(2),
+                    "unexpected approval params: {params}"
+                );
+                let reply = &params["reply"];
                 let sid = params["sessionId"].as_str().unwrap_or_default().to_owned();
-                let response_id = params["responseId"].as_str().unwrap_or_default().to_owned();
-                let interaction_id = params["interactionId"]
+                let response_id = reply["responseId"].as_str().unwrap_or_default().to_owned();
+                let interaction_id = reply["interactionId"]
                     .as_str()
                     .unwrap_or_default()
                     .to_owned();
-                let request_id = params["requestId"].as_str().unwrap_or_default().to_owned();
+                let request_id = reply["requestId"].as_str().unwrap_or_default().to_owned();
                 self.recorded_replies.lock().push((
                     machine_id.0.clone(),
                     method.to_owned(),
@@ -2970,21 +2977,27 @@ async fn cloud_canonical_interactions_and_create_session_first_message_over_uds(
         let replies = mock_rpc.recorded_replies.lock();
         let approve_wire = replies
             .iter()
-            .find(|(_, _, p)| p["requestId"] == "req-approve-1")
+            .find(|(_, _, p)| p["reply"]["requestId"] == "req-approve-1")
             .expect("approve rpc recorded");
         assert_eq!(approve_wire.0, "m_remote_a");
-        assert_eq!(approve_wire.2["interactionId"], json!("int-approve-1"));
-        assert_eq!(approve_wire.2["turnId"], json!("asst-turn-1"));
-        assert_eq!(approve_wire.2["outcome"]["optionId"], json!("allow_once"));
+        assert_eq!(
+            approve_wire.2["reply"]["interactionId"],
+            json!("int-approve-1")
+        );
+        assert_eq!(approve_wire.2["reply"]["turnId"], json!("asst-turn-1"));
+        assert_eq!(
+            approve_wire.2["reply"]["outcome"]["optionId"],
+            json!("allow_once")
+        );
 
         let ask_wire = replies
             .iter()
-            .find(|(_, _, p)| p["requestId"] == "req-ask-2")
+            .find(|(_, _, p)| p["reply"]["requestId"] == "req-ask-2")
             .expect("ask rpc recorded");
         assert_eq!(ask_wire.0, "m_remote_a");
-        assert_eq!(ask_wire.2["interactionId"], json!("int-ask-2"));
-        assert_eq!(ask_wire.2["outcome"]["optionId"], json!("answer"));
-        assert_eq!(ask_wire.2["outcome"]["_meta"], ask_meta);
+        assert_eq!(ask_wire.2["reply"]["interactionId"], json!("int-ask-2"));
+        assert_eq!(ask_wire.2["reply"]["outcome"]["optionId"], json!("answer"));
+        assert_eq!(ask_wire.2["reply"]["outcome"]["_meta"], ask_meta);
     }
 
     // 2A.7: Live view/watch(Query::Interactions) emits updated empty list on its bounded refresh.
