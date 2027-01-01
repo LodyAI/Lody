@@ -113,7 +113,11 @@ export interface SessionHistoryReadPort {
   /** Read the latest goal from local history. */
   readonly readLatestGoal: () => Promise<SessionGoalMessage | null>;
   readonly readLatestUserId?: () => Promise<string | undefined>;
-  readDispatchHistory(includeTurnIds: readonly string[]): Promise<SessionDispatchEntry[]>;
+  /** Stop needs pending identities even if rebuilding the dispatch index is blocked. */
+  readDispatchHistory(
+    includeTurnIds: readonly string[],
+    options?: { repair?: boolean }
+  ): Promise<SessionDispatchEntry[]>;
   readDispatchSelection(
     includeTurnIds: readonly string[],
     select: SessionDispatchSelector

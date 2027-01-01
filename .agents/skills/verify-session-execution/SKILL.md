@@ -31,6 +31,27 @@ The current corrected baseline checks:
 
 `expanded.py --source-only` runs the additional source witnesses. `--safety-only` uses exhaustive DFID safety checks and explicitly omits temporal properties. It requires TLC's completion message, not merely reaching its depth budget. Neither option is a replacement for the default full check.
 
+## Roost dispatch index
+
+Run `python3 -B .agents/verification/state-machines/roost_index.py` from the root
+with the workspace installed. This independent profile checks the source hashes
+in `roost-index.json`, runs TLC and eight negative controls, then runs the native
+Roost contract file with SQLite and a synthetic Agent. Use a fresh external
+`--out` directory for the model, config and TLC transcripts.
+
+`RoostIndex.tla` counts expanded keys on one page. `Patch` covers
+`commitTurnChanges` with a head and optional goal. `Post` and `Write` cover
+`publishCursor`, incremental CAS and repair. A second builder can take over
+after a partial batch. Readers require a current, complete checkpoint.
+`Turn` covers Stop before and during prompt, Interrupt, Agent cancellation,
+success and failure. `Drain` represents a finite queue of warnings and goal
+events. Waiting on repair strands the slot, and finishing before the drain
+violates `Drained`. Native replay uses the real MessageHandler to check warning
+deduplication, goal updates and clearing, terminal writes and both execution
+slots before unblocking repair. Ordinary storage and Agent calls must return,
+and primary writes must succeed. Repair has no progress assumption.
+The model bounds retry and takeover to one each and abstracts row contents.
+
 ## Preserve the boundary
 
 A local failure affects its dependent action. Retry every independent receipt, retain failed entries and return the full combined Cause to an explicit recovery caller. Background scanning reports that failure and continues. Prepare each candidate independently. A shared `OrchestrationStorageFailure.kind=busy` stops that connection's current pass and arms one scope-owned retry (250 ms doubling to 2 s); coalesce scan wakes until it fires. Publishing its flag and fiber is uninterruptible, but its delay is interruptible. Explicit admission remains available, and scope closure cancels the retry. Do not treat row-local errors or `SQLITE_FULL` as a shared lock. Diagnostics and synchronous adapter exceptions cannot kill the scanner or strand `running`. Stop vetoes the affected old input; it is not a workspace readiness gate. A completely unwritable database cannot authorize unrecorded input, and an unknown submitted request must never replay.

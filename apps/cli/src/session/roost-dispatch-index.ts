@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import { MAX_PAGE_HEADERS } from '@loro-dev/roost';
 import type { IndexEntry, IndexPut, RoostNodeStream } from '@loro-dev/roost-node';
 import {
   pickDirectoryScalars,
@@ -246,7 +247,10 @@ export class RoostDispatchIndex {
   private cached: RoostDispatchCheckpoint | undefined;
   private visibility: Coverage | undefined;
   private readonly rows = new Map<string, RoostDispatchRow>();
-  constructor(readonly host: RoostNodeStream) {}
+  constructor(
+    readonly host: RoostNodeStream,
+    readonly signal?: AbortSignal
+  ) {}
 
   forget(): void {
     this.visibility = undefined;
@@ -422,7 +426,7 @@ export class RoostDispatchIndex {
         )
       )
         continue;
-      puts.push(...this.puts(row, before));
+      for (const put of this.puts(row, before)) puts.push(put);
       changed.push(row);
     }
     const header = { ...base.header, cursor: through.toString(), count };
@@ -443,8 +447,14 @@ export class RoostDispatchIndex {
   expected(plan: Plan): IndexEntry {
     return { ...marker, value: plan.base.bytes };
   }
-  derivedPuts(plan: Plan): IndexPut[] | undefined {
-    if (plan.puts.some((put) => put.value === null)) return undefined;
+  derivedPuts(plan: Plan, reserved: number): IndexPut[] | undefined {
+    // The atomic history batch also carries the head and the optional goal.
+    // An oversized projection is published separately by publishCursor.
+    if (
+      plan.puts.length + reserved > MAX_PAGE_HEADERS ||
+      plan.puts.some((put) => put.value === null)
+    )
+      return undefined;
     return plan.puts.flatMap((put) => (put.value === null ? [] : [{ ...put, value: put.value }]));
   }
   async validate(checkpoint: RoostDispatchCheckpoint): Promise<void> {
@@ -457,32 +467,40 @@ export class RoostDispatchIndex {
     for (const row of plan.changed) this.remember(row);
   }
   async commit(plan: Plan): Promise<void> {
-    if (!(await this.host.compareAndWriteIndex([this.expected(plan)], plan.puts))) throw stale();
+    if (plan.puts.length <= MAX_PAGE_HEADERS) {
+      if (!(await this.host.compareAndWriteIndex([this.expected(plan)], plan.puts))) throw stale();
+    } else {
+      const guarded = await this.beginBuild(this.expected(plan));
+      // plan() places the checkpoint last, after all row and owner keys.
+      await guarded(plan.puts);
+    }
     this.accept(plan);
   }
 
-  /** Called under the owner's write queue. Publish the marker only after every
-   * bounded page and the final authoritative cursor have been verified. */
+  // One message can expand to thousands of tool and permission owners. Keep
+  // the marker unreadable until the last batch and fence every write with it.
+  private async beginBuild(expected: IndexEntry) {
+    this.forget();
+    const building = { ...marker, value: encode({ building: randomUUID() }) };
+    if (!(await this.host.compareAndWriteIndex([expected], [building], { signal: this.signal })))
+      throw stale();
+    return async (puts: IndexEntry[]) => {
+      for (let start = 0; start < puts.length; start += MAX_PAGE_HEADERS) {
+        const batch = puts.slice(start, start + MAX_PAGE_HEADERS);
+        if (!(await this.host.compareAndWriteIndex([building], batch, { signal: this.signal })))
+          throw stale();
+      }
+    };
+  }
+
   async rebuild(
     cursor: bigint,
     count: number,
     pages: AsyncIterable<readonly RoostDispatchRow[]>,
     verify: () => Promise<void>
   ): Promise<void> {
-    this.forget();
-    const [previous] = await this.host.readIndex([marker]);
-    const building = encode({ building: randomUUID() });
-    if (
-      !(await this.host.compareAndWriteIndex(
-        [{ ...marker, value: previous ?? null }],
-        [{ ...marker, value: building }]
-      ))
-    )
-      throw stale();
-    const guarded = async (puts: IndexEntry[]) => {
-      if (!(await this.host.compareAndWriteIndex([{ ...marker, value: building }], puts)))
-        throw stale();
-    };
+    const [previous] = await this.host.readIndex([marker], { signal: this.signal });
+    const guarded = await this.beginBuild({ ...marker, value: previous ?? null });
     for (const table of [
       visibilityTable,
       rowsTable,
@@ -495,7 +513,9 @@ export class RoostDispatchIndex {
       systemTurnsTable,
     ]) {
       for (;;) {
-        const old = await this.host.scanIndex(table, new Uint8Array(), 128n);
+        const old = await this.host.scanIndex(table, new Uint8Array(), 128n, {
+          signal: this.signal,
+        });
         if (!old.length) break;
         await guarded(old.map((row) => ({ table, key: row.key, value: null })));
       }
