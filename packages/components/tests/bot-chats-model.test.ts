@@ -1,0 +1,148 @@
+import { describe, expect, it } from 'vitest';
+import {
+  createBotChatDoc,
+  type BotId,
+  type SessionId,
+  type WorkspaceBot,
+  type WorkspaceId,
+} from '@lody/shared';
+import {
+  aggregateBotChatDotState,
+  buildBotChatAvatarMaskStyle,
+  computeBotChatMenuItems,
+  groupChannelViewChatsByBot,
+  groupNormalViewBotChats,
+  pickRepresentativeBotChat,
+  resolveBotChatLeaveCopy,
+} from '../src/components/bot/bot-chats-model';
+
+const wsId = 'ws-ui' as WorkspaceId;
+const aliceBotId = 'bot:primary:ws-ui:alice' as BotId;
+const bobBotId = 'bot:primary:ws-ui:bob' as BotId;
+
+const makeBot = (id: BotId, ownerUserId: string, name: string): WorkspaceBot => ({
+  v: 1,
+  id,
+  kind: 'primary',
+  ownerUserId,
+  visibility: 'private',
+  name,
+  activeSessionId: `sess-${ownerUserId}` as SessionId,
+  machineId: 'm-1' as never,
+  createdAt: 100,
+  updatedAt: 100,
+  revision: 1,
+});
+
+describe('bot-chats-model', () => {
+  const aliceBot = makeBot(aliceBotId, 'alice', 'Alice Bot');
+  const bobBot = makeBot(bobBotId, 'bob', 'Bob Bot');
+  const botsById = new Map<BotId, WorkspaceBot>([
+    [aliceBotId, aliceBot],
+    [bobBotId, bobBot],
+  ]);
+
+  it('groups normal view chats, hides solo non-main chats, and prioritizes main chat in channel view', () => {
+    const main = createBotChatDoc({
+      chatId: 'main',
+      botId: aliceBotId,
+      sessionId: 's-main' as SessionId,
+      mainChatOf: aliceBotId,
+      memberUserIds: [],
+      createdBy: 'alice',
+      now: 100,
+    });
+    const soloCustom = createBotChatDoc({
+      chatId: 'solo',
+      botId: aliceBotId,
+      sessionId: 's-solo' as SessionId,
+      memberUserIds: [],
+      createdBy: 'alice',
+      now: 300,
+    });
+    const group = createBotChatDoc({
+      chatId: 'group',
+      botId: aliceBotId,
+      sessionId: 's-group' as SessionId,
+      memberUserIds: ['bob'],
+      createdBy: 'alice',
+      now: 200,
+    });
+    const bobGroup = createBotChatDoc({
+      chatId: 'bob-group',
+      botId: bobBotId,
+      sessionId: 's-bob' as SessionId,
+      memberUserIds: ['alice'],
+      createdBy: 'bob',
+      now: 250,
+    });
+
+    const normal = groupNormalViewBotChats(
+      [main, soloCustom, group, bobGroup],
+      botsById,
+      new Set(['group']),
+      'alice'
+    );
+    expect(normal.pinned.map((c) => c.chatId)).toEqual(['group']);
+    expect(normal.personal.map((c) => c.chatId)).toEqual(['main']);
+    expect(normal.team.map((c) => c.chatId)).toEqual(['bob-group']);
+
+    const byBot = groupChannelViewChatsByBot([soloCustom, main, group]);
+    expect(byBot.get(aliceBotId)?.map((c) => c.chatId)).toEqual(['main', 'solo', 'group']);
+    expect(pickRepresentativeBotChat(byBot.get(aliceBotId)!, new Set(['group']))?.chatId).toBe(
+      'main'
+    );
+  });
+
+  it('aggregates attention over unread dots and preserves Devin menu ordering and leave/delete copy', () => {
+    const c1 = createBotChatDoc({
+      chatId: 'c1',
+      botId: aliceBotId,
+      sessionId: 's1' as SessionId,
+      memberUserIds: ['bob'],
+      createdBy: 'alice',
+      now: 100,
+    });
+    const c2 = createBotChatDoc({
+      chatId: 'c2',
+      botId: aliceBotId,
+      sessionId: 's2' as SessionId,
+      memberUserIds: [],
+      createdBy: 'alice',
+      now: 100,
+    });
+
+    expect(aggregateBotChatDotState([c1, c2], new Set(['c1']), new Set(['c2']))).toBe('attention');
+    expect(aggregateBotChatDotState([c1, c2], new Set(['c1']), new Set())).toBe('unread');
+
+    const menu = computeBotChatMenuItems({
+      chat: c1,
+      bot: aliceBot,
+      currentUserId: 'alice',
+      pinned: false,
+      isUnread: true,
+      canPin: true,
+      allowLeave: true,
+      isChannelView: true,
+    });
+    expect(menu).toEqual([
+      'pin',
+      'rename',
+      'mark_read',
+      'copy_link',
+      'chat_settings',
+      'bot_settings',
+      'leave_or_delete',
+    ]);
+
+    expect(resolveBotChatLeaveCopy(c1, 'alice', 'Release', true).deleteChat).toBe(false);
+    expect(resolveBotChatLeaveCopy(c2, 'alice', 'Scratch', true)).toMatchObject({
+      mode: 'delete',
+      deleteChat: true,
+      title: 'Delete Scratch?',
+    });
+    expect(buildBotChatAvatarMaskStyle([3, 3, 20], [[17, 17, 16]], 1).maskComposite).toBe(
+      'intersect'
+    );
+  });
+});

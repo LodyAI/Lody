@@ -31,6 +31,7 @@ Loro Streams splits each stream path segment on the **first `:`** into
 | Bot per-Bot operational state         | `{workspaceId}:bot:{botKey}`                                         | `getBotStateFlockDocId` in [`bot-flock.ts`](../../packages/shared/src/bot-flock.ts)                               |
 | Bot per-user Inbox                    | `{workspaceId}:bi:{userKey}`                                         | `getBotInboxFlockDocId` in [`bot-inbox-flock.ts`](../../packages/shared/src/bot-inbox-flock.ts)                   |
 | Bot cross-member collaboration inbox  | `{workspaceId}:br`                                                   | `getBotRequestsFlockDocId` in [`bot-flock.ts`](../../packages/shared/src/bot-flock.ts)                            |
+| Bot group chats and channels          | `{workspaceId}:bc`                                                   | `getBotChatsFlockDocId` in [`bot-chats.ts`](../../packages/shared/src/bot-chats.ts)                               |
 | Bot custom avatar blobs               | `{workspaceId}:ba`                                                   | `getBotAvatarsFlockDocId` in [`bot-flock.ts`](../../packages/shared/src/bot-flock.ts)                             |
 | Encrypted content and control ledgers | `{workspaceId}:...`, `{workspaceId}:ledger:{genesisHash}`            | Workspace E2EE stream builders                                                                                    |
 
