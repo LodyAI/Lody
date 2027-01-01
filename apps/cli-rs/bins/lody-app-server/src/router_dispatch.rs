@@ -1165,6 +1165,18 @@ impl ReadySessionContext {
         key: Option<Value>,
         priority: WirePriority,
     ) {
+        self.send_next_err_msg(call, err, None, key, priority);
+    }
+
+    #[cfg(feature = "desktop-next")]
+    fn send_next_err_msg(
+        &self,
+        call: &RpcCall<'_>,
+        err: NextError,
+        detail: Option<&str>,
+        key: Option<Value>,
+        priority: WirePriority,
+    ) {
         let code = err.to_jsonrpc_code();
         self.record_rpc_error(
             Some(self.role),
@@ -1180,7 +1192,7 @@ impl ReadySessionContext {
             JsonRpcResponse::err(
                 call.id.clone(),
                 code,
-                err.wire_code(),
+                detail.unwrap_or_else(|| err.wire_code()),
                 Some(next_error_data(err, key)),
             ),
         );
@@ -1405,7 +1417,9 @@ impl ReadySessionContext {
                 let key = next_key_json(&parsed.key());
                 match self.subscriptions.next.submit_canonical(parsed).await {
                     Ok(res) => self.send_next_ok(&call, WirePriority::P1, &res),
-                    Err(err) => self.send_next_err(&call, err, key, WirePriority::P1),
+                    Err((err, msg)) => {
+                        self.send_next_err_msg(&call, err, msg, key, WirePriority::P1)
+                    }
                 }
                 return;
             }

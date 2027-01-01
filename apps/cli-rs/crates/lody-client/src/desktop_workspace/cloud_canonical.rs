@@ -67,6 +67,39 @@ fn unsupported(msg: &str) -> PortError {
     PortError::new(PortErrorKind::CapabilityUnavailable, msg)
 }
 
+/// Maps internal cloud submit/write `PortError` reasons to safe, user-facing messages
+/// without leaking internal paths or backend details.
+pub fn user_facing_cloud_input_error(err: &PortError) -> Option<&'static str> {
+    let lower = err.message.to_ascii_lowercase();
+    if lower.contains("entitlement does not allow send")
+        || lower.contains("entitlement token is not valid")
+        || lower.contains("quota")
+    {
+        return Some(
+            "Your workspace plan or billing status does not allow sending messages right now.",
+        );
+    }
+    if lower.contains("read only")
+        || lower.contains("read_only")
+        || lower.contains("read-only")
+        || lower.contains("write permission")
+        || lower.contains("native_doc_write_denied")
+    {
+        return Some("You have read-only access in this workspace and cannot send messages.");
+    }
+    if lower.contains("archived") {
+        return Some("This conversation is archived and cannot receive new messages.");
+    }
+    if err.kind == PortErrorKind::NotFound
+        || lower.contains("not_found")
+        || lower.contains("not found")
+        || lower.contains("deleted")
+    {
+        return Some("This conversation was deleted or is no longer available.");
+    }
+    None
+}
+
 fn entitlement_allows_send(status: EntitlementStatus) -> bool {
     matches!(
         status,
@@ -324,6 +357,26 @@ impl DesktopWindow {
         Ok(())
     }
 
+    async fn check_cloud_write_role(&self, ws: &WorkspaceId, user: &UserId) -> PortResult<()> {
+        let runtime = self.runtime();
+        let role = runtime
+            .control_backend()
+            .auth_and_access()
+            .fetch_ordinary_workspace_role(ws, user)
+            .await?;
+        if let Some(role) = role.as_deref() {
+            let normalized = role.trim().to_ascii_lowercase();
+            if matches!(normalized.as_str(), "guest" | "viewer") {
+                runtime.set_workspace_read_only_for(ws, true);
+                return Err(forbidden("cloud workspace read only"));
+            }
+            if matches!(normalized.as_str(), "owner" | "admin" | "member") {
+                runtime.set_workspace_read_only_for(ws, false);
+            }
+        }
+        Ok(())
+    }
+
     async fn check_cloud_entitlement(&self, ws: &WorkspaceId, user: &UserId) -> PortResult<()> {
         let runtime = self.runtime();
         let backend = runtime.control_backend();
@@ -385,6 +438,7 @@ impl DesktopWindow {
             ));
         }
         self.next_plaintext_cloud_verify(ws, user).await?;
+        self.check_cloud_write_role(ws, user).await?;
         let runtime = self.runtime();
         if runtime.workspace_read_only_for(ws) {
             return Err(forbidden("cloud workspace read only"));
@@ -657,6 +711,7 @@ impl DesktopWindow {
         change: LocalDraftChange,
     ) -> PortResult<bool> {
         self.next_plaintext_cloud_verify(ws, user).await?;
+        self.check_cloud_write_role(ws, user).await?;
         let runtime = self.runtime();
         if runtime.workspace_read_only_for(ws) {
             return Err(forbidden("cloud workspace read only"));
@@ -845,6 +900,7 @@ impl DesktopWindow {
         edit: LocalDraftEdit,
     ) -> PortResult<Value> {
         self.next_plaintext_cloud_verify(ws, user).await?;
+        self.check_cloud_write_role(ws, user).await?;
         let runtime = self.runtime();
         if runtime.workspace_read_only_for(ws) {
             return Err(forbidden("cloud workspace read only"));
@@ -1149,7 +1205,7 @@ impl DesktopWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::is_active_turn;
+    use super::{PortError, PortErrorKind, is_active_turn, user_facing_cloud_input_error};
 
     #[test]
     fn stop_matches_user_and_assistant_turn_ids_only_for_the_active_turn() {
@@ -1164,5 +1220,44 @@ mod tests {
         ] {
             assert!(!is_active_turn("turn-1", requested), "{requested}");
         }
+    }
+
+    #[test]
+    fn maps_cloud_input_refusal_reasons_to_user_facing_messages() {
+        assert!(
+            user_facing_cloud_input_error(&PortError::new(
+                PortErrorKind::Forbidden,
+                "workspace entitlement does not allow send",
+            ))
+            .is_some_and(|m| m.contains("plan or billing"))
+        );
+        assert!(
+            user_facing_cloud_input_error(&PortError::new(
+                PortErrorKind::Forbidden,
+                "cloud workspace read only",
+            ))
+            .is_some_and(|m| m.contains("read-only"))
+        );
+        assert!(
+            user_facing_cloud_input_error(&PortError::new(
+                PortErrorKind::InvalidInput,
+                "session archived",
+            ))
+            .is_some_and(|m| m.contains("archived"))
+        );
+        assert!(
+            user_facing_cloud_input_error(&PortError::new(
+                PortErrorKind::NotFound,
+                "session deleted",
+            ))
+            .is_some_and(|m| m.contains("deleted"))
+        );
+        assert_eq!(
+            user_facing_cloud_input_error(&PortError::new(
+                PortErrorKind::Internal,
+                "/secret/path/sql error",
+            )),
+            None
+        );
     }
 }
