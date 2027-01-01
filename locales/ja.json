@@ -10967,5 +10967,18 @@
   "sessions.messageQueue.pausedTitle": "一時停止中の下書き",
   "sessions.messageQueue.pausedCount": "{{count}} 件一時停止中",
   "sessions.messageQueue.pausedTag": "一時停止",
-  "sessions.editPendingSendSavedToDraft": "入力欄の下書きに復元しました。現在のプロンプトを閉じると編集できます。"
+  "sessions.editPendingSendSavedToDraft": "入力欄の下書きに復元しました。現在のプロンプトを閉じると編集できます。",
+  "harness.accounts.add": "アカウントを追加",
+  "harness.accounts.addAria": "{{name}} アカウントを追加",
+  "harness.accounts.nameLabel": "アカウント名",
+  "harness.accounts.namePlaceholder": "例: {{name}} · 仕事用",
+  "harness.accounts.tosComplianceHint": "プロバイダーの利用規約で許可されているアカウントのみを追加してください。",
+  "harness.accounts.kimiSingleOauthHint": "Kimi For Coding の利用規約により、1 台のデバイスにつきサブスクリプションログインは 1 件までです。API キーアカウントは追加できます。",
+  "harness.accounts.createFailed": "{{name}} のアカウントを作成できませんでした。",
+  "harness.accounts.rename": "アカウント名を変更",
+  "harness.accounts.renameAria": "{{name}} の名前を変更",
+  "harness.accounts.renameFailed": "{{name}} の名前を変更できませんでした。",
+  "harness.accounts.delete": "アカウントを削除",
+  "harness.accounts.deleteAria": "{{name}} を削除",
+  "harness.accounts.deleteFailed": "{{name}} を削除できませんでした。"
 }

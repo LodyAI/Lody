@@ -60,13 +60,17 @@ import { useProviderSetupRuntimeProgress } from '@/hooks/use-provider-setup-runt
 
 import {
   AUTONOMY,
+  defaultDerivedAccountName,
+  derivedAccountRows,
   firstGrapheme,
   // GUARDED_ACTIONS,
   providerAppearance,
   providerRows,
   providerSubtitleKey,
+  resolveAllowedAccountMethods,
   type AuthenticationMethod,
   type Autonomy,
+  type DerivedProviderAccount,
   type Provider,
   type ProviderKind,
 } from './catalog';
@@ -97,6 +101,7 @@ import { settingsStyles as page } from './settings.styles';
 import {
   supportsSorbetEndpointEdit,
   supportsSorbetLocalProviders,
+  supportsSorbetProviderAccounts,
   supportsSorbetProviderAuthMode,
   supportsSorbetProviderEndpoints,
   useHarnessMachine,
@@ -472,12 +477,25 @@ function ProvidersContent() {
   const canOverrideEndpoint = Boolean(
     machine && supportsSorbetProviderEndpoints(machine, localMachineId)
   );
+  const canManageAccounts = Boolean(
+    machine && supportsSorbetProviderAccounts(machine, localMachineId)
+  );
+
+  const connectedIds = useMemo(() => Object.keys(state.credentials), [state.credentials]);
+  const overriddenIds = useMemo(
+    () =>
+      state.configurableEndpoints
+        .filter((entry) => entry.overridden)
+        .map((entry) => entry.providerId),
+    [state.configurableEndpoints]
+  );
 
   const allProviders = providerRows(
     state.authenticationMethods,
-    Object.keys(state.credentials),
+    connectedIds,
     state.customs.map((custom) => custom.id),
-    state.configurableEndpoints.filter((entry) => entry.overridden).map((entry) => entry.providerId)
+    overriddenIds,
+    state.accounts
   );
   const localCustoms = state.customs.filter((custom) => custom.kind === 'local');
   const remoteCustoms = state.customs.filter((custom) => custom.kind !== 'local');
@@ -669,8 +687,11 @@ function ProvidersContent() {
                   key={provider.id}
                   provider={provider}
                   ruled={index > 0}
-                  configurableEndpoint={
-                    canOverrideEndpoint ? configurableByProviderId.get(provider.id) : undefined
+                  canManageAccounts={canManageAccounts}
+                  connectedIds={connectedIds}
+                  overriddenIds={overriddenIds}
+                  configurableByProviderId={
+                    canOverrideEndpoint ? configurableByProviderId : undefined
                   }
                 />
               ))}
@@ -785,10 +806,16 @@ function SignInAction({
   provider,
   method,
   reauthentication = false,
+  disableAutoOpenBrowser = false,
+  autoStartOverride = false,
+  onAutoStartOverride,
 }: {
   provider: Pick<Provider, 'id' | 'name'>;
   method: AuthenticationMethod;
   reauthentication?: boolean;
+  disableAutoOpenBrowser?: boolean;
+  autoStartOverride?: boolean;
+  onAutoStartOverride?: () => void;
 }) {
   const { t } = useTranslation();
   const target = useSorbetTarget();
@@ -857,7 +884,7 @@ function SignInAction({
   }
   return (
     <AcpAuthenticationPanel
-      key={`${authTarget.machineId}:${authTarget.configId}:${reauthentication ? 'reauth' : 'auth'}`}
+      key={`${authTarget.machineId}:${authTarget.configId}:${method.id}:${reauthentication ? 'reauth' : 'auth'}`}
       machineId={authTarget.machineId}
       configId={authTarget.configId}
       cliType={authTarget.config.cliType}
@@ -869,12 +896,14 @@ function SignInAction({
       layout="action"
       actionVariant={reauthentication ? 'ghost' : 'secondary'}
       reauthentication={reauthentication}
+      disableAutoOpenBrowser={disableAutoOpenBrowser}
       onlyMethodId={method.id}
       onlyMethodType={method.type}
       autoStart={
-        bootstrap?.selectedProvider === provider.id && bootstrap.selectedMethod === method.id
+        autoStartOverride ||
+        (bootstrap?.selectedProvider === provider.id && bootstrap.selectedMethod === method.id)
       }
-      onAutoStart={bootstrap?.consumeAuthentication}
+      onAutoStart={autoStartOverride ? onAutoStartOverride : bootstrap?.consumeAuthentication}
       onAuthenticated={sorbetActions.syncStore}
       onAuthenticatedWithoutCapabilities={() => sorbetActions.refresh(provider.id)}
     />
@@ -899,25 +928,70 @@ function providerSubtitle(provider: Provider, t: TFunction): string {
 function ProviderRow({
   provider,
   ruled,
-  configurableEndpoint,
+  canManageAccounts = false,
+  connectedIds = [],
+  overriddenIds = [],
+  configurableByProviderId,
 }: {
   provider: Provider;
   ruled: boolean;
-  configurableEndpoint?: ConfigurableEndpoint;
+  canManageAccounts?: boolean;
+  connectedIds?: readonly string[];
+  overriddenIds?: readonly string[];
+  configurableByProviderId?: ReadonlyMap<string, ConfigurableEndpoint>;
 }) {
   const state = useSorbetState();
   const sorbetActions = useSorbetActions();
   const { t } = useTranslation();
   const reducedMotion = useReducedMotion();
   const credential = state.credentials[provider.id];
+  const configurableEndpoint = configurableByProviderId?.get(provider.id);
   const [pending, setPending] = useState(false);
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
   const [editingEndpoint, setEditingEndpoint] = useState(false);
+  const [addingAccount, setAddingAccount] = useState(false);
+  const [pendingAutoStart, setPendingAutoStart] = useState<{
+    providerId: string;
+    methodType: 'oauth' | 'api_key';
+  } | null>(null);
   const bootstrap = useProviderBootstrap();
   const target = useSorbetTarget();
   const locked = storeLocked(state) && (!!target || !bootstrap?.supported);
   const isOverridden = Boolean(configurableEndpoint?.overridden && configurableEndpoint.current);
   const canEditOverride = Boolean(configurableEndpoint && !locked);
+
+  const derivedAccounts = useMemo(
+    () =>
+      derivedAccountRows(
+        provider,
+        state.accounts,
+        state.authenticationMethods,
+        connectedIds,
+        overriddenIds
+      ),
+    [connectedIds, overriddenIds, provider, state.accounts, state.authenticationMethods]
+  );
+  const { allowedMethods: baseAllowedMethods, kimiOauthBlocked: baseKimiBlocked } = useMemo(
+    () =>
+      resolveAllowedAccountMethods({
+        baseProviderId: provider.id,
+        methods: provider.methods,
+        credentials: state.credentials,
+        accounts: state.accounts,
+        targetProviderId: provider.id,
+      }),
+    [provider.id, provider.methods, state.accounts, state.credentials]
+  );
+  const { allowedMethods: newAccountMethods, kimiOauthBlocked: newAccountKimiBlocked } = useMemo(
+    () =>
+      resolveAllowedAccountMethods({
+        baseProviderId: provider.id,
+        methods: provider.methods,
+        credentials: state.credentials,
+        accounts: state.accounts,
+      }),
+    [provider.id, provider.methods, state.accounts, state.credentials]
+  );
 
   const providerModels = state.models.filter((model) => model.providerId === provider.id).length;
   const modelsCountText = providerModels
@@ -927,11 +1001,32 @@ function ProviderRow({
     : null;
   const subtitle = credential
     ? [localizeMethodSummary(credential.account, t), modelsCountText].filter(Boolean).join(' · ')
-    : providerSubtitle(provider, t);
+    : baseKimiBlocked
+      ? [
+          baseAllowedMethods.map((method) => localizeMethodSummary(method.name, t)).join(' · '),
+          t(
+            'harness.accounts.kimiSingleOauthHint',
+            'Kimi For Coding allows one subscription sign-in per device under its Terms of Service. You can still add an API key account.'
+          ),
+        ]
+          .filter(Boolean)
+          .join(' · ')
+      : providerSubtitle(provider, t);
   const displayName =
     provider.name.trim() || t('lodyAgentConnections.unnamedProvider', 'Unnamed provider');
   const rowSyncing = state.credentialsFetching || (Boolean(credential) && state.modelsFetching);
   const showRowSpinner = rowSyncing && !(pending && confirmDisconnect);
+  const showAddAccountAction =
+    canManageAccounts && !locked && (Boolean(credential) || derivedAccounts.length > 0);
+  const addAccountDisabled = newAccountMethods.length === 0;
+  const addAccountTitle = addAccountDisabled
+    ? newAccountKimiBlocked
+      ? t(
+          'harness.accounts.kimiSingleOauthHint',
+          'Kimi For Coding allows one subscription sign-in per device under its Terms of Service. You can still add an API key account.'
+        )
+      : undefined
+    : t('harness.accounts.add', 'Add account');
 
   return (
     <div {...stylex.props(ruled && parts.listRuled)}>
@@ -1040,6 +1135,23 @@ function ProviderRow({
                       ));
                     })()
                   : null}
+                {showAddAccountAction ? (
+                  <button
+                    type="button"
+                    {...stylex.props(parts.iconBtn)}
+                    aria-label={t('harness.accounts.addAria', 'Add {{name}} account', {
+                      name: displayName,
+                    })}
+                    title={addAccountTitle}
+                    disabled={addAccountDisabled}
+                    onClick={() => {
+                      setEditingEndpoint(false);
+                      setAddingAccount((value) => !value);
+                    }}
+                  >
+                    <Plus size={13} />
+                  </button>
+                ) : null}
                 {canEditOverride ? (
                   <button
                     type="button"
@@ -1052,7 +1164,10 @@ function ProviderRow({
                       }
                     )}
                     title={t('harness.providers.overrideEndpoint', 'Custom gateway URL')}
-                    onClick={() => setEditingEndpoint((value) => !value)}
+                    onClick={() => {
+                      setAddingAccount(false);
+                      setEditingEndpoint((value) => !value);
+                    }}
                   >
                     <Globe size={13} />
                   </button>
@@ -1081,9 +1196,26 @@ function ProviderRow({
             </Button>
           ) : (
             <>
-              {provider.methods.map((method) => (
+              {baseAllowedMethods.map((method) => (
                 <SignInAction key={method.id} provider={provider} method={method} />
               ))}
+              {showAddAccountAction ? (
+                <button
+                  type="button"
+                  {...stylex.props(parts.iconBtn)}
+                  aria-label={t('harness.accounts.addAria', 'Add {{name}} account', {
+                    name: displayName,
+                  })}
+                  title={addAccountTitle}
+                  disabled={addAccountDisabled}
+                  onClick={() => {
+                    setEditingEndpoint(false);
+                    setAddingAccount((value) => !value);
+                  }}
+                >
+                  <Plus size={13} />
+                </button>
+              ) : null}
               {canEditOverride ? (
                 <button
                   type="button"
@@ -1096,7 +1228,10 @@ function ProviderRow({
                     }
                   )}
                   title={t('harness.providers.overrideEndpoint', 'Custom gateway URL')}
-                  onClick={() => setEditingEndpoint((value) => !value)}
+                  onClick={() => {
+                    setAddingAccount(false);
+                    setEditingEndpoint((value) => !value);
+                  }}
                 >
                   <Globe size={13} />
                 </button>
@@ -1111,6 +1246,502 @@ function ProviderRow({
           configurable={configurableEndpoint}
           onDone={() => setEditingEndpoint(false)}
         />
+      ) : null}
+      {addingAccount && !locked ? (
+        <AddAccountForm
+          provider={provider}
+          existingDerived={derivedAccounts}
+          allowedMethods={newAccountMethods}
+          kimiOauthBlocked={newAccountKimiBlocked}
+          onCancel={() => setAddingAccount(false)}
+          onCreated={(createdId, methodType) => {
+            setAddingAccount(false);
+            if (methodType) {
+              setPendingAutoStart({ providerId: createdId, methodType });
+            }
+          }}
+        />
+      ) : null}
+      {derivedAccounts.map((account) => (
+        <DerivedAccountRow
+          key={account.id}
+          account={account}
+          canManageAccounts={canManageAccounts}
+          configurableEndpoint={configurableByProviderId?.get(account.id)}
+          autoStartMethodType={
+            pendingAutoStart?.providerId === account.id ? pendingAutoStart.methodType : undefined
+          }
+          onConsumeAutoStart={() =>
+            setPendingAutoStart((current) =>
+              current?.providerId === account.id ? null : current
+            )
+          }
+        />
+      ))}
+    </div>
+  );
+}
+
+function AddAccountForm({
+  provider,
+  existingDerived,
+  allowedMethods,
+  kimiOauthBlocked,
+  onCancel,
+  onCreated,
+}: {
+  provider: Provider;
+  existingDerived: readonly DerivedProviderAccount[];
+  allowedMethods: readonly AuthenticationMethod[];
+  kimiOauthBlocked: boolean;
+  onCancel: () => void;
+  onCreated: (createdProviderId: string, methodType?: 'oauth' | 'api_key') => void;
+}) {
+  const { t } = useTranslation();
+  const sorbetActions = useSorbetActions();
+  const [name, setName] = useState(() => defaultDerivedAccountName(provider, existingDerived));
+  const [busyMethod, setBusyMethod] = useState<string | null>(null);
+  const [error, setError] = useState('');
+  const trimmedName = name.trim();
+  const valid = trimmedName.length > 0 && allowedMethods.length > 0;
+  const busy = busyMethod !== null;
+
+  const createWithMethod = async (method: AuthenticationMethod | undefined) => {
+    if (!valid || busy || !method) return;
+    setBusyMethod(method.id);
+    setError('');
+    try {
+      const created = await sorbetActions.createAccount({
+        baseProviderId: provider.id,
+        name: trimmedName,
+      });
+      await sorbetActions.reloadMethods(created.id).catch(() => undefined);
+      onCreated(created.id, method.type);
+    } catch {
+      setError(
+        t('harness.accounts.createFailed', 'Could not create account for {{name}}.', {
+          name: provider.name,
+        })
+      );
+    } finally {
+      setBusyMethod(null);
+    }
+  };
+
+  const defaultMethod = allowedMethods[allowedMethods.length - 1];
+
+  return (
+    <form
+      {...stylex.props(ps.endpointForm, ps.derivedAccountForm)}
+      onSubmit={(event) => {
+        event.preventDefault();
+        void createWithMethod(defaultMethod);
+      }}
+    >
+      <div {...stylex.props(ps.endpointFields)}>
+        <label {...stylex.props(ps.field)}>
+          <span {...stylex.props(ps.fieldLabel)}>
+            {t('harness.accounts.nameLabel', 'Account label')}
+          </span>
+          <Input
+            size="small"
+            disabled={busy}
+            value={name}
+            placeholder={t('harness.accounts.namePlaceholder', 'e.g. {{name}} · Work', {
+              name: provider.name,
+            })}
+            autoFocus
+            onValueChange={(value) => setName(value)}
+          />
+        </label>
+      </div>
+      <div {...stylex.props(ps.endpointFoot)}>
+        <span {...stylex.props(parts.provMeta)}>
+          {kimiOauthBlocked
+            ? t(
+                'harness.accounts.kimiSingleOauthHint',
+                'Kimi For Coding allows one subscription sign-in per device under its Terms of Service. You can still add an API key account.'
+              )
+            : t(
+                'harness.accounts.tosComplianceHint',
+                'Only add accounts permitted by the provider’s Terms of Service.'
+              )}
+        </span>
+        {error ? (
+          <span {...stylex.props(parts.error)} role="alert">
+            {error}
+          </span>
+        ) : null}
+        <div {...stylex.props(ps.endpointActions)}>
+          <Button size="sm" variant="ghost" type="button" disabled={busy} onClick={onCancel}>
+            {t('common.cancel', 'Cancel')}
+          </Button>
+          {allowedMethods.map((method, index) => (
+            <Button
+              key={method.id}
+              size="sm"
+              variant={index === allowedMethods.length - 1 ? 'primary' : 'secondary'}
+              type="button"
+              disabled={!trimmedName || busy}
+              onClick={() => void createWithMethod(method)}
+            >
+              {busyMethod === method.id ? <Spinner size={12} /> : null}{' '}
+              {method.type === 'api_key'
+                ? t('lodyAgentConnections.addKey', 'Add API key')
+                : t('agents.authentication.signInShort', 'Sign in')}
+            </Button>
+          ))}
+        </div>
+      </div>
+    </form>
+  );
+}
+
+function DerivedAccountRow({
+  account,
+  canManageAccounts,
+  configurableEndpoint,
+  autoStartMethodType,
+  onConsumeAutoStart,
+}: {
+  account: DerivedProviderAccount;
+  canManageAccounts: boolean;
+  configurableEndpoint?: ConfigurableEndpoint;
+  autoStartMethodType?: 'oauth' | 'api_key';
+  onConsumeAutoStart?: () => void;
+}) {
+  const state = useSorbetState();
+  const sorbetActions = useSorbetActions();
+  const { t } = useTranslation();
+  const reducedMotion = useReducedMotion();
+  const credential = state.credentials[account.id];
+  const locked = storeLocked(state);
+  const [renaming, setRenaming] = useState(false);
+  const [draftName, setDraftName] = useState(account.name);
+  const [renameBusy, setRenameBusy] = useState(false);
+  const [renameError, setRenameError] = useState('');
+  const [editingEndpoint, setEditingEndpoint] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState('');
+
+  const isOverridden = Boolean(configurableEndpoint?.overridden && configurableEndpoint.current);
+  const canEditOverride = Boolean(configurableEndpoint && !locked);
+  const displayName =
+    account.name.trim() || t('lodyAgentConnections.unnamedProvider', 'Unnamed provider');
+
+  const { allowedMethods, kimiOauthBlocked } = useMemo(
+    () =>
+      resolveAllowedAccountMethods({
+        baseProviderId: account.baseProviderId,
+        methods: account.methods,
+        credentials: state.credentials,
+        accounts: state.accounts,
+        targetProviderId: account.id,
+      }),
+    [account.baseProviderId, account.id, account.methods, state.accounts, state.credentials]
+  );
+
+  const accountModels = state.models.filter((model) => model.providerId === account.id).length;
+  const modelsCountText = accountModels
+    ? accountModels === 1
+      ? t('harness.providers.modelsCountOne', '{{count}} model', { count: accountModels })
+      : t('harness.providers.modelsCountMany', '{{count}} models', { count: accountModels })
+    : null;
+  const subtitle = credential
+    ? [localizeMethodSummary(credential.account, t), modelsCountText].filter(Boolean).join(' · ')
+    : [
+        allowedMethods.map((method) => localizeMethodSummary(method.name, t)).join(' · '),
+        kimiOauthBlocked
+          ? t(
+              'harness.accounts.kimiSingleOauthHint',
+              'Kimi For Coding allows one subscription sign-in per device under its Terms of Service. You can still add an API key account.'
+            )
+          : null,
+      ]
+        .filter(Boolean)
+        .join(' · ');
+  const rowSyncing = state.credentialsFetching || (Boolean(credential) && state.modelsFetching);
+  const showRowSpinner = rowSyncing && !(deleteBusy && confirmDelete);
+
+  const saveRename = async () => {
+    const trimmed = draftName.trim();
+    if (!trimmed || renameBusy) return;
+    if (trimmed === account.name.trim()) {
+      setRenaming(false);
+      return;
+    }
+    setRenameBusy(true);
+    setRenameError('');
+    try {
+      await sorbetActions.updateAccount(account.id, { name: trimmed });
+      setRenaming(false);
+    } catch {
+      setRenameError(
+        t('harness.accounts.renameFailed', 'Could not rename {{name}}.', {
+          name: displayName,
+        })
+      );
+    } finally {
+      setRenameBusy(false);
+    }
+  };
+
+  return (
+    <div {...stylex.props(ps.derivedAccountWrap)}>
+      <div
+        aria-busy={rowSyncing || deleteBusy || renameBusy || undefined}
+        {...stylex.props(
+          parts.prov,
+          ps.derivedAccountRow,
+          (credential || isOverridden) && parts.provConnected
+        )}
+      >
+        <div {...stylex.props(parts.provLead)}>
+          <ProviderMark provider={account} size={24} />
+          <div {...stylex.props(parts.provText)}>
+            <div {...stylex.props(parts.provName)}>
+              <span {...stylex.props(parts.provTitleText)}>
+                <bdi dir="auto">{displayName}</bdi>
+              </span>
+              <AnimatePresence initial={false}>
+                {credential ? (
+                  <motion.span
+                    {...stylex.props(parts.tag, parts.tagOk)}
+                    initial={reducedMotion ? false : { opacity: 0, x: -4 }}
+                    animate={{ opacity: 1, x: 0 }}
+                    exit={reducedMotion ? undefined : { opacity: 0 }}
+                    transition={reducedMotion ? { duration: 0 } : spring}
+                  >
+                    <DrawnCheck size={10} />
+                    {credential.method === 'oauth'
+                      ? t('harness.providers.methodSignedIn', 'Signed in')
+                      : credential.method === 'key'
+                        ? t('harness.providers.methodApiKey', 'API key')
+                        : t('harness.providers.methodLocal', 'Local')}
+                  </motion.span>
+                ) : null}
+              </AnimatePresence>
+              {isOverridden ? (
+                <span {...stylex.props(parts.tag)}>
+                  {t('harness.providers.customGatewayBadge', 'Custom gateway')}
+                </span>
+              ) : null}
+              {showRowSpinner ? (
+                <span {...stylex.props(parts.provSpinner)}>
+                  <Spinner size={12} />
+                </span>
+              ) : null}
+            </div>
+            {subtitle ? (
+              <div {...stylex.props(parts.provSub)} title={subtitle}>
+                <bdi dir="auto">{subtitle}</bdi>
+              </div>
+            ) : null}
+            {isOverridden && configurableEndpoint?.current?.baseUrl ? (
+              <div
+                {...stylex.props(parts.provSub)}
+                style={{ fontFamily: 'var(--font-mono)' }}
+                title={configurableEndpoint.current.baseUrl}
+              >
+                <bdi dir="auto">{configurableEndpoint.current.baseUrl}</bdi>
+              </div>
+            ) : null}
+            {deleteError ? (
+              <span {...stylex.props(parts.error)} role="alert">
+                {deleteError}
+              </span>
+            ) : null}
+          </div>
+        </div>
+
+        <div {...stylex.props(parts.provActions)}>
+          {confirmDelete ? (
+            <>
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={deleteBusy}
+                onClick={() => {
+                  setConfirmDelete(false);
+                  setDeleteError('');
+                }}
+              >
+                {t('common.cancel', 'Cancel')}
+              </Button>
+              <Button
+                size="sm"
+                variant="danger"
+                disabled={deleteBusy || locked}
+                onClick={() => {
+                  setDeleteBusy(true);
+                  setDeleteError('');
+                  sorbetActions
+                    .deleteAccount(account.id)
+                    .then(() => {
+                      setConfirmDelete(false);
+                    })
+                    .catch(() => {
+                      setDeleteError(
+                        t('harness.accounts.deleteFailed', 'Could not delete {{name}}.', {
+                          name: displayName,
+                        })
+                      );
+                    })
+                    .finally(() => {
+                      setDeleteBusy(false);
+                    });
+                }}
+              >
+                {deleteBusy ? <Spinner size={12} /> : null}{' '}
+                {t('harness.accounts.delete', 'Delete account')}
+              </Button>
+            </>
+          ) : locked && state.status !== 'error' ? null : (
+            <>
+              {credential
+                ? (() => {
+                    const matching = account.methods.filter((method) =>
+                      credential.method === 'key'
+                        ? method.type === 'api_key'
+                        : credential.method === 'oauth'
+                          ? method.type === 'oauth'
+                          : true
+                    );
+                    const reauthMethods = matching.length ? matching : account.methods;
+                    return reauthMethods.map((method) => (
+                      <SignInAction
+                        key={method.id}
+                        provider={{ id: account.id, name: displayName }}
+                        method={method}
+                        reauthentication
+                        disableAutoOpenBrowser={method.type === 'oauth'}
+                      />
+                    ));
+                  })()
+                : allowedMethods.map((method) => (
+                    <SignInAction
+                      key={method.id}
+                      provider={{ id: account.id, name: displayName }}
+                      method={method}
+                      disableAutoOpenBrowser={method.type === 'oauth'}
+                      autoStartOverride={autoStartMethodType === method.type}
+                      onAutoStartOverride={onConsumeAutoStart}
+                    />
+                  ))}
+              {canManageAccounts && !locked ? (
+                <button
+                  type="button"
+                  {...stylex.props(parts.iconBtn)}
+                  aria-label={t('harness.accounts.renameAria', 'Rename {{name}}', {
+                    name: displayName,
+                  })}
+                  title={t('harness.accounts.rename', 'Rename account')}
+                  onClick={() => {
+                    setEditingEndpoint(false);
+                    setDraftName(account.name);
+                    setRenameError('');
+                    setRenaming((value) => !value);
+                  }}
+                >
+                  <Pencil size={13} />
+                </button>
+              ) : null}
+              {canEditOverride ? (
+                <button
+                  type="button"
+                  {...stylex.props(parts.iconBtn)}
+                  aria-label={t(
+                    'harness.providers.overrideEndpointAria',
+                    'Custom gateway URL for {{name}}',
+                    {
+                      name: displayName,
+                    }
+                  )}
+                  title={t('harness.providers.overrideEndpoint', 'Custom gateway URL')}
+                  onClick={() => {
+                    setRenaming(false);
+                    setEditingEndpoint((value) => !value);
+                  }}
+                >
+                  <Globe size={13} />
+                </button>
+              ) : null}
+              {canManageAccounts && !locked ? (
+                <button
+                  type="button"
+                  {...stylex.props(parts.iconBtn)}
+                  aria-label={t('harness.accounts.deleteAria', 'Delete {{name}}', {
+                    name: displayName,
+                  })}
+                  title={t('harness.accounts.delete', 'Delete account')}
+                  onClick={() => setConfirmDelete(true)}
+                >
+                  <Trash2 size={13} />
+                </button>
+              ) : null}
+            </>
+          )}
+        </div>
+      </div>
+      {renaming && !locked ? (
+        <form
+          {...stylex.props(ps.endpointForm, ps.derivedAccountForm)}
+          onSubmit={(event) => {
+            event.preventDefault();
+            void saveRename();
+          }}
+        >
+          <div {...stylex.props(ps.endpointFields)}>
+            <label {...stylex.props(ps.field)}>
+              <span {...stylex.props(ps.fieldLabel)}>
+                {t('harness.accounts.nameLabel', 'Account label')}
+              </span>
+              <Input
+                size="small"
+                disabled={renameBusy}
+                value={draftName}
+                autoFocus
+                onValueChange={(value) => setDraftName(value)}
+              />
+            </label>
+          </div>
+          <div {...stylex.props(ps.endpointFoot)}>
+            {renameError ? (
+              <span {...stylex.props(parts.error)} role="alert">
+                {renameError}
+              </span>
+            ) : null}
+            <div {...stylex.props(ps.endpointActions)}>
+              <Button
+                size="sm"
+                variant="ghost"
+                type="button"
+                disabled={renameBusy}
+                onClick={() => setRenaming(false)}
+              >
+                {t('common.cancel', 'Cancel')}
+              </Button>
+              <Button
+                size="sm"
+                variant="primary"
+                type="submit"
+                disabled={!draftName.trim() || renameBusy}
+              >
+                {renameBusy ? <Spinner size={12} /> : null} {t('common.save', 'Save')}
+              </Button>
+            </div>
+          </div>
+        </form>
+      ) : null}
+      {editingEndpoint && configurableEndpoint ? (
+        <div {...stylex.props(ps.derivedAccountForm)}>
+          <OfficialEndpointOverrideForm
+            providerName={displayName}
+            configurable={configurableEndpoint}
+            onDone={() => setEditingEndpoint(false)}
+          />
+        </div>
       ) : null}
     </div>
   );

@@ -1,5 +1,8 @@
 /* Presentation types and pairing choices. Provider availability comes from Sorbet. */
 
+import { isDerivedSorbetProviderId, sorbetBaseProviderId } from '../settings/sorbet-provider-icon';
+import type { Credential, ProviderAccount } from './store';
+
 export type DeviceKind = 'laptop' | 'desktop' | 'server' | 'cloud';
 export type DeviceStatus = 'online' | 'idle' | 'offline';
 
@@ -34,6 +37,13 @@ export interface Provider {
   methods: AuthenticationMethod[];
 }
 
+export interface DerivedProviderAccount extends ProviderAccount {
+  mark: string;
+  tint: string;
+  kind: ProviderKind;
+  methods: AuthenticationMethod[];
+}
+
 const graphemeSegmenter =
   typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
     ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
@@ -59,11 +69,31 @@ export function providerRows(
   methods: AuthenticationMethod[],
   connectedIds: string[] = [],
   customIds: string[] = [],
-  overriddenIds: string[] = []
+  overriddenIds: string[] = [],
+  accounts: readonly ProviderAccount[] = []
 ): Provider[] {
+  const explicitAccountIds = new Set(accounts.map((account) => account.id));
+  const knownBaseIds = new Set<string>();
+  for (const method of methods) {
+    if (
+      !method.isCustom &&
+      !explicitAccountIds.has(method.providerId) &&
+      !isDerivedSorbetProviderId(method.providerId)
+    ) {
+      knownBaseIds.add(method.providerId);
+    }
+  }
+  for (const account of accounts) {
+    knownBaseIds.add(account.baseProviderId);
+  }
+  const isDerivedAccountId = (id: string): boolean =>
+    explicitAccountIds.has(id) ||
+    (isDerivedSorbetProviderId(id) &&
+      (knownBaseIds.size === 0 || knownBaseIds.has(sorbetBaseProviderId(id))));
+
   const rows = new Map<string, Provider>();
   for (const method of methods) {
-    if (method.isCustom) continue;
+    if (method.isCustom || isDerivedAccountId(method.providerId)) continue;
     let row = rows.get(method.providerId);
     if (!row) {
       row = {
@@ -81,11 +111,159 @@ export function providerRows(
     ...methods.filter((method) => method.isCustom).map((method) => method.providerId),
   ]);
   for (const id of [...connectedIds, ...overriddenIds]) {
+    if (isDerivedAccountId(id)) {
+      const baseId = sorbetBaseProviderId(id);
+      if (!rows.has(baseId) && !custom.has(baseId)) {
+        rows.set(baseId, { ...providerAppearance(baseId, baseId), kind: 'token', methods: [] });
+      }
+      continue;
+    }
     if (!rows.has(id) && !custom.has(id)) {
       rows.set(id, { ...providerAppearance(id, id), kind: 'token', methods: [] });
     }
   }
+  for (const account of accounts) {
+    if (!rows.has(account.baseProviderId) && !custom.has(account.baseProviderId)) {
+      rows.set(account.baseProviderId, {
+        ...providerAppearance(account.baseProviderId, account.baseProviderId),
+        kind: 'token',
+        methods: [],
+      });
+    }
+  }
   return [...rows.values()];
+}
+
+/**
+ * Resolves derived official provider account sub-rows grouped directly beneath `parent`,
+ * merging stored `accounts` with any derived `<baseProviderId>--<uuid>` entries seen in
+ * `methods`, `connectedIds`, or `overriddenIds` so parallel query settlement never flashes.
+ */
+export function derivedAccountRows(
+  parent: Provider,
+  accounts: readonly ProviderAccount[],
+  methods: readonly AuthenticationMethod[],
+  connectedIds: readonly string[] = [],
+  overriddenIds: readonly string[] = []
+): DerivedProviderAccount[] {
+  const byId = new Map<string, ProviderAccount>();
+  for (const account of accounts) {
+    if (account.baseProviderId === parent.id) {
+      byId.set(account.id, account);
+    }
+  }
+  for (const method of methods) {
+    if (
+      !method.isCustom &&
+      !byId.has(method.providerId) &&
+      isDerivedSorbetProviderId(method.providerId) &&
+      sorbetBaseProviderId(method.providerId) === parent.id
+    ) {
+      byId.set(method.providerId, {
+        id: method.providerId,
+        baseProviderId: parent.id,
+        name: method.providerName || method.providerId,
+      });
+    }
+  }
+  for (const id of [...connectedIds, ...overriddenIds]) {
+    if (
+      !byId.has(id) &&
+      isDerivedSorbetProviderId(id) &&
+      sorbetBaseProviderId(id) === parent.id
+    ) {
+      byId.set(id, {
+        id,
+        baseProviderId: parent.id,
+        name: id,
+      });
+    }
+  }
+
+  return [...byId.values()].map((account) => {
+    const advertised = methods.filter(
+      (method) => !method.isCustom && method.providerId === account.id
+    );
+    const resolvedMethods: AuthenticationMethod[] =
+      advertised.length > 0
+        ? advertised
+        : parent.methods.map((method) => ({
+            ...method,
+            id: `sorbet:${account.id}:${method.type}`,
+            providerId: account.id,
+            providerName: account.name,
+          }));
+    return {
+      ...account,
+      mark: parent.mark,
+      tint: parent.tint,
+      kind: parent.kind,
+      methods: resolvedMethods,
+    };
+  });
+}
+
+/** Suggests a collision-free default display label (e.g. `OpenAI Codex · 2`) for a new derived account. */
+export function defaultDerivedAccountName(
+  parent: Pick<Provider, 'name' | 'id'>,
+  existingDerived: readonly Pick<ProviderAccount, 'name'>[]
+): string {
+  const baseName = parent.name.trim() || parent.id;
+  const taken = new Set(existingDerived.map((account) => account.name.trim().toLowerCase()));
+  let index = existingDerived.length + 2;
+  let candidate = `${baseName} · ${index}`;
+  while (taken.has(candidate.toLowerCase())) {
+    index += 1;
+    candidate = `${baseName} · ${index}`;
+  }
+  return candidate;
+}
+
+/**
+ * Applies Lody's provider Terms-of-Service policy to an account slot's available auth methods.
+ * `kimi-coding` permits at most 1 connected `oauth` subscription across base + derived instances;
+ * API key accounts remain available alongside that subscription.
+ */
+export function resolveAllowedAccountMethods(args: {
+  baseProviderId: string;
+  methods: readonly AuthenticationMethod[];
+  credentials: Readonly<Record<string, Credential>>;
+  accounts: readonly ProviderAccount[];
+  targetProviderId?: string;
+}): {
+  allowedMethods: AuthenticationMethod[];
+  kimiOauthBlocked: boolean;
+} {
+  const { baseProviderId, methods, credentials, accounts, targetProviderId } = args;
+  if (baseProviderId !== 'kimi-coding') {
+    return { allowedMethods: [...methods], kimiOauthBlocked: false };
+  }
+  const familyIds = new Set<string>([
+    baseProviderId,
+    ...accounts
+      .filter((account) => account.baseProviderId === baseProviderId)
+      .map((account) => account.id),
+    ...Object.keys(credentials).filter(
+      (id) =>
+        id === baseProviderId ||
+        (isDerivedSorbetProviderId(id) && sorbetBaseProviderId(id) === baseProviderId)
+    ),
+  ]);
+  let otherSlotHasOauth = false;
+  for (const id of familyIds) {
+    if (id === targetProviderId) continue;
+    if (credentials[id]?.method === 'oauth') {
+      otherSlotHasOauth = true;
+      break;
+    }
+  }
+  if (!otherSlotHasOauth) {
+    return { allowedMethods: [...methods], kimiOauthBlocked: false };
+  }
+  return {
+    allowedMethods: methods.filter((method) => method.type !== 'oauth'),
+    kimiOauthBlocked: methods.some((method) => method.type === 'oauth'),
+  };
 }
 
 /**

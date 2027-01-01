@@ -74,9 +74,24 @@ const tints: Record<string, string> = {
   xai: '#0f172a',
 };
 
+const DERIVED_SORBET_PROVIDER_RE =
+  /^([a-z0-9-]+)--[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Extracts the official base provider ID from a derived `<baseProviderId>--<uuid>` account ID. */
+export function sorbetBaseProviderId(providerId: string): string {
+  const trimmed = providerId.trim();
+  const match = DERIVED_SORBET_PROVIDER_RE.exec(trimmed);
+  return match?.[1] ? match[1].toLowerCase() : trimmed;
+}
+
+/** Whether `providerId` is a derived official provider account instance (`<baseProviderId>--<uuid>`). */
+export function isDerivedSorbetProviderId(providerId: string): boolean {
+  return DERIVED_SORBET_PROVIDER_RE.test(providerId.trim());
+}
+
 /** Brand colour only; this lookup never selects or rewrites a provider identity. */
 export function sorbetProviderTint(providerId: string): string | undefined {
-  const key = providerId.toLowerCase();
+  const key = sorbetBaseProviderId(providerId).toLowerCase();
   return Object.hasOwn(tints, key) ? tints[key] : undefined;
 }
 
@@ -90,7 +105,7 @@ export function SorbetProviderIcon({
   className?: string;
   fallback: ReactNode;
 }) {
-  const key = providerId.toLowerCase();
+  const key = sorbetBaseProviderId(providerId).toLowerCase();
   const Icon = Object.hasOwn(icons, key) ? icons[key] : undefined;
   return Icon ? <Icon className={className} /> : fallback;
 }

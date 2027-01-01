@@ -49,6 +49,7 @@ import {
   supportsSorbetHostSettings,
   supportsSorbetHostSettingsLocale,
   supportsSorbetPlugins,
+  supportsSorbetProviderAccounts,
   useSorbetActions,
   useSorbetHostSettings,
   useSorbetState,
@@ -56,6 +57,12 @@ import {
   type SorbetHostSettingsState,
   type SorbetState,
 } from '../src/components/harness/sorbet';
+import {
+  defaultDerivedAccountName,
+  derivedAccountRows,
+  providerRows,
+  resolveAllowedAccountMethods,
+} from '../src/components/harness/catalog';
 import { createTestQueryClient } from '../src/lib/query-client';
 import { machineMetaCacheAtom } from '../src/atoms/doc-meta';
 import { getMachineRoomId } from '@lody/shared';
@@ -3498,6 +3505,594 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
       expect(container.textContent).not.toMatch(/\d+ to fix on/);
     } finally {
       vi.useRealTimers();
+    }
+  });
+});
+
+describe('Sorbet multi-account catalog helpers and bridge integration', () => {
+  const derivedCodexId = 'openai-codex--00000000-0000-4000-8000-000000000001';
+  const derivedKimiId = 'kimi-coding--00000000-0000-4000-8000-000000000002';
+
+  it('groups derived accounts under their parent official provider without duplicating top-level rows', () => {
+    const methods = [
+      {
+        id: 'sorbet:openai-codex:oauth',
+        providerId: 'openai-codex',
+        providerName: 'OpenAI Codex',
+        type: 'oauth' as const,
+        name: 'ChatGPT',
+        isCustom: false,
+      },
+      {
+        id: `sorbet:${derivedCodexId}:oauth`,
+        providerId: derivedCodexId,
+        providerName: 'OpenAI Codex · Work',
+        type: 'oauth' as const,
+        name: 'ChatGPT',
+        isCustom: false,
+      },
+    ];
+    const accounts = [
+      {
+        id: derivedCodexId,
+        baseProviderId: 'openai-codex',
+        name: 'OpenAI Codex · Work',
+      },
+    ];
+
+    const topRows = providerRows(methods, ['openai-codex', derivedCodexId], [], [], accounts);
+    expect(topRows.map((row) => row.id)).toEqual(['openai-codex']);
+
+    const codexParent = topRows[0]!;
+    const subRows = derivedAccountRows(
+      codexParent,
+      accounts,
+      methods,
+      ['openai-codex', derivedCodexId],
+      []
+    );
+    expect(subRows).toHaveLength(1);
+    expect(subRows[0]?.id).toBe(derivedCodexId);
+    expect(subRows[0]?.name).toBe('OpenAI Codex · Work');
+    expect(subRows[0]?.methods.map((method) => method.id)).toEqual([
+      `sorbet:${derivedCodexId}:oauth`,
+    ]);
+    expect(defaultDerivedAccountName(codexParent, subRows)).toBe('OpenAI Codex · 3');
+  });
+
+  it('enforces kimi-coding single-OAuth ToS limit while keeping API key derivation open', () => {
+    const kimiMethods = [
+      {
+        id: 'sorbet:kimi-coding:api_key',
+        providerId: 'kimi-coding',
+        providerName: 'Kimi For Coding',
+        type: 'api_key' as const,
+        name: 'Kimi API key',
+        isCustom: false,
+      },
+      {
+        id: 'sorbet:kimi-coding:oauth',
+        providerId: 'kimi-coding',
+        providerName: 'Kimi For Coding',
+        type: 'oauth' as const,
+        name: 'Kimi Code (subscription)',
+        isCustom: false,
+      },
+    ];
+    const credentials = {
+      'kimi-coding': {
+        provider: 'kimi-coding',
+        method: 'oauth' as const,
+        account: 'Signed in',
+        addedAt: 1,
+      },
+    };
+    const accounts = [
+      {
+        id: derivedKimiId,
+        baseProviderId: 'kimi-coding',
+        name: 'Kimi · API',
+      },
+    ];
+
+    // Adding a new Kimi account when base slot already holds an OAuth subscription:
+    const forNewAccount = resolveAllowedAccountMethods({
+      baseProviderId: 'kimi-coding',
+      methods: kimiMethods,
+      credentials,
+      accounts,
+    });
+    expect(forNewAccount.kimiOauthBlocked).toBe(true);
+    expect(forNewAccount.allowedMethods.map((method) => method.type)).toEqual(['api_key']);
+
+    // Re-authenticating the base slot itself still keeps its OAuth method allowed:
+    const forExistingOauthHolder = resolveAllowedAccountMethods({
+      baseProviderId: 'kimi-coding',
+      methods: kimiMethods,
+      credentials,
+      accounts,
+      targetProviderId: 'kimi-coding',
+    });
+    expect(forExistingOauthHolder.kimiOauthBlocked).toBe(false);
+    expect(forExistingOauthHolder.allowedMethods.map((method) => method.type)).toEqual([
+      'api_key',
+      'oauth',
+    ]);
+
+    // Non-Kimi providers allow multiple OAuth subscriptions without blocking:
+    const anthropicCheck = resolveAllowedAccountMethods({
+      baseProviderId: 'anthropic',
+      methods: [
+        {
+          id: 'sorbet:anthropic:oauth',
+          providerId: 'anthropic',
+          providerName: 'Anthropic',
+          type: 'oauth',
+          name: 'Claude Pro/Max',
+          isCustom: false,
+        },
+      ],
+      credentials: {
+        anthropic: {
+          provider: 'anthropic',
+          method: 'oauth',
+          account: 'Signed in',
+          addedAt: 1,
+        },
+      },
+      accounts: [],
+    });
+    expect(anthropicCheck.kimiOauthBlocked).toBe(false);
+    expect(anthropicCheck.allowedMethods.map((method) => method.type)).toEqual(['oauth']);
+  });
+
+  it('gates sorbetProviderAccounts capability across local, remote E2EE, and sealed RemoteRpc planes', () => {
+    expect(supportsSorbetProviderAccounts(machine(), machineId)).toBe(false);
+    expect(
+      supportsSorbetProviderAccounts(
+        machine({ protocolCapabilities: { ...PLAINTEXT_DAEMON, sorbetProviderAccounts: 1 } }),
+        machineId
+      )
+    ).toBe(true);
+    expect(
+      supportsSorbetProviderAccounts(
+        machine({ protocolCapabilities: { ...PLAINTEXT_DAEMON, sorbetProviderAccounts: 1 } }),
+        otherMachineId
+      )
+    ).toBe(false);
+    expect(
+      supportsSorbetProviderAccounts(
+        machine({
+          protocolCapabilities: {
+            ...ENCRYPTED_DAEMON,
+            sorbetProviderAccountsRemote: 1,
+          },
+        }),
+        otherMachineId
+      )
+    ).toBe(true);
+    expect(
+      supportsSorbetProviderAccounts(
+        machine({
+          protocolCapabilities: {
+            ...PLAINTEXT_DAEMON,
+            sorbetRemoteRpc: 1,
+            sorbetProviderAccounts: 1,
+          },
+        }),
+        otherMachineId
+      )
+    ).toBe(true);
+  });
+
+  it('queries, mutates, and mirrors derived provider accounts when supported while degrading cleanly on older daemons', async () => {
+    const queryClient = createTestQueryClient();
+    const observed: ObservedSorbet = { state: null, host: null, actions: null };
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const accountMutations: Array<{ method: string; params: unknown }> = [];
+
+    try {
+      mounted.calls.length = 0;
+      mounted.configs = [lodyAgent];
+      // 1. Older daemon without sorbetProviderAccounts does NOT call sorbet/provider-accounts-list
+      mounted.machine = machine({ protocolCapabilities: PLAINTEXT_DAEMON });
+      getDefaultStore().set(localMachineIdAtom, machineId);
+      getDefaultStore().set(activeWorkspaceRuntimeAtom, runtime);
+
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <SorbetBridge>
+              <SorbetProbe out={observed} />
+            </SorbetBridge>
+          </QueryClientProvider>
+        );
+      });
+      for (let turn = 0; turn < 15 && observed.state?.status === 'loading'; turn += 1) {
+        await act(async () => {
+          await Promise.resolve();
+        });
+      }
+      expect(observed.state?.status).toBe('ready');
+      expect(observed.state?.accounts).toEqual([]);
+      expect(mounted.calls).not.toContain('sorbet/provider-accounts-list');
+
+      // 2. Capable daemon queries sorbet/provider-accounts-list and executes create/update/delete
+      mounted.calls.length = 0;
+      mounted.machine = machine({
+        protocolCapabilities: { ...PLAINTEXT_DAEMON, sorbetProviderAccounts: 1 },
+      });
+      getDefaultStore().set(activeWorkspaceRuntimeAtom, {
+        ...runtime,
+        requestLocalSorbetProviders: async (
+          id: string,
+          req: { method: string; params?: unknown }
+        ) => {
+          if (req.method === 'sorbet/provider-accounts-list') {
+            mounted.calls.push(req.method);
+            return {
+              type: 'sorbet/provider-accounts-list',
+              accounts: [
+                {
+                  id: derivedCodexId,
+                  baseProviderId: 'openai-codex',
+                  name: 'OpenAI Codex · Work',
+                },
+              ],
+            };
+          }
+          if (
+            req.method === 'sorbet/provider-accounts-create' ||
+            req.method === 'sorbet/provider-accounts-update' ||
+            req.method === 'sorbet/provider-accounts-delete'
+          ) {
+            accountMutations.push({ method: req.method, params: req.params });
+            if (req.method === 'sorbet/provider-accounts-delete') {
+              return { type: 'sorbet/provider-accounts-delete' };
+            }
+            return {
+              type: req.method,
+              account: {
+                id: derivedCodexId,
+                baseProviderId: 'openai-codex',
+                name: 'OpenAI Codex · Renamed',
+              },
+            };
+          }
+          return runtime.requestLocalSorbetProviders(id, req);
+        },
+      } as never);
+
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <SorbetBridge>
+              <SorbetProbe out={observed} />
+            </SorbetBridge>
+          </QueryClientProvider>
+        );
+      });
+      for (let turn = 0; turn < 15 && observed.state?.accounts.length === 0; turn += 1) {
+        await act(async () => {
+          await Promise.resolve();
+        });
+      }
+      expect(mounted.calls).toContain('sorbet/provider-accounts-list');
+      expect(observed.state?.accounts).toEqual([
+        {
+          id: derivedCodexId,
+          baseProviderId: 'openai-codex',
+          name: 'OpenAI Codex · Work',
+        },
+      ]);
+
+      await act(async () => {
+        await observed.actions?.createAccount({
+          baseProviderId: 'openai-codex',
+          name: 'OpenAI Codex · Work',
+        });
+        await observed.actions?.updateAccount(derivedCodexId, {
+          name: 'OpenAI Codex · Renamed',
+        });
+        await observed.actions?.deleteAccount(derivedCodexId);
+      });
+      expect(accountMutations.map((item) => item.method)).toEqual([
+        'sorbet/provider-accounts-create',
+        'sorbet/provider-accounts-update',
+        'sorbet/provider-accounts-delete',
+      ]);
+
+      // 3. Unreachable remote machine reads sorbetStore.accounts from Machine Flock mirror
+      getDefaultStore().set(localMachineIdAtom, otherMachineId);
+      const row = (key: unknown[], value: unknown) => ({ key, value });
+      mounted.rowsByMachineId[machineId] = {
+        [JSON.stringify(['sorbetStore', 'credentials'])]: row(['sorbetStore', 'credentials'], {
+          v: 1,
+          mirroredAt: 1_760_000_000_000,
+          credentials: [{ providerId: derivedCodexId, type: 'oauth' }],
+        }),
+        [JSON.stringify(['sorbetStore', 'accounts'])]: row(['sorbetStore', 'accounts'], {
+          v: 1,
+          mirroredAt: 1_760_000_000_000,
+          accounts: [
+            {
+              id: derivedCodexId,
+              baseProviderId: 'openai-codex',
+              name: 'OpenAI Codex · Mirrored',
+            },
+          ],
+        }),
+      };
+      mounted.rowsVersion += 1;
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <SorbetBridge>
+              <SorbetProbe out={observed} />
+            </SorbetBridge>
+          </QueryClientProvider>
+        );
+      });
+      expect(observed.state?.status).toBe('mirrored');
+      expect(observed.state?.accounts).toEqual([
+        {
+          id: derivedCodexId,
+          baseProviderId: 'openai-codex',
+          name: 'OpenAI Codex · Mirrored',
+        },
+      ]);
+    } finally {
+      await act(async () => root.unmount());
+      queryClient.clear();
+      container.remove();
+      mounted.rowsByMachineId = {};
+    }
+  });
+
+  it('drives inline account creation with Kimi single-OAuth ToS filtering, rename, delete, and paused OAuth auto-open', async () => {
+    await initI18n();
+    const queryClient = createTestQueryClient();
+    const observed: ObservedSorbet = { state: null, host: null, actions: null };
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const openSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
+    const storedAccounts: Array<{ id: string; baseProviderId: string; name: string }> = [
+      {
+        id: derivedCodexId,
+        baseProviderId: 'openai-codex',
+        name: 'OpenAI Codex · Work',
+      },
+    ];
+    const methodsWithKimiAndCodex = [
+      ...authenticationMethods,
+      {
+        id: 'sorbet:openai-codex:oauth',
+        providerId: 'openai-codex',
+        providerName: 'OpenAI Codex',
+        type: 'oauth' as const,
+        name: 'ChatGPT',
+        isCustom: false,
+      },
+      {
+        id: `sorbet:${derivedCodexId}:oauth`,
+        providerId: derivedCodexId,
+        providerName: 'OpenAI Codex · Work',
+        type: 'oauth' as const,
+        name: 'ChatGPT',
+        isCustom: false,
+      },
+      {
+        id: 'sorbet:kimi-coding:api_key',
+        providerId: 'kimi-coding',
+        providerName: 'Kimi For Coding',
+        type: 'api_key' as const,
+        name: 'Kimi API key',
+        isCustom: false,
+      },
+      {
+        id: 'sorbet:kimi-coding:oauth',
+        providerId: 'kimi-coding',
+        providerName: 'Kimi For Coding',
+        type: 'oauth' as const,
+        name: 'Kimi Code (subscription)',
+        isCustom: false,
+      },
+    ];
+
+    try {
+      mounted.authTargets.length = 0;
+      mounted.configs = [lodyAgent];
+      mounted.machine = machine({
+        protocolCapabilities: {
+          ...PLAINTEXT_DAEMON,
+          sorbetProviderAccounts: 1,
+          acpAuthenticationInteractions: 2,
+          acpAuthenticationMethodSelection: 1,
+        },
+      });
+      getDefaultStore().set(localMachineIdAtom, machineId);
+      getDefaultStore().set(
+        machineMetaCacheAtom,
+        { [getMachineRoomId(machineId)]: mounted.machine } as never
+      );
+      getDefaultStore().set(activeWorkspaceRuntimeAtom, {
+        ...runtime,
+        requestLocalSorbetCredentials: async () => ({
+          type: 'sorbet/credentials-list',
+          credentials: [
+            { providerId: 'openai-codex', type: 'oauth' },
+            { providerId: 'kimi-coding', type: 'oauth' },
+          ],
+          authenticationMethods: [
+            ...methodsWithKimiAndCodex,
+            ...storedAccounts
+              .filter((acc) => acc.id !== derivedCodexId)
+              .map((acc) => ({
+                id: `sorbet:${acc.id}:api_key`,
+                providerId: acc.id,
+                providerName: acc.name,
+                type: 'api_key' as const,
+                name: 'Kimi API key',
+                isCustom: false,
+              })),
+          ],
+        }),
+        requestLocalSorbetProviders: async (
+          id: string,
+          req: {
+            method: string;
+            params?: {
+              providerId?: string;
+              account?: { baseProviderId?: string; name: string };
+            };
+          }
+        ) => {
+          if (req.method === 'sorbet/provider-accounts-list') {
+            return {
+              type: 'sorbet/provider-accounts-list',
+              accounts: [...storedAccounts],
+            };
+          }
+          if (req.method === 'sorbet/provider-accounts-create') {
+            const created = {
+              id: derivedKimiId,
+              baseProviderId: req.params?.account?.baseProviderId ?? 'kimi-coding',
+              name: req.params?.account?.name ?? 'Kimi · 2',
+            };
+            storedAccounts.push(created);
+            return { type: 'sorbet/provider-accounts-create', account: created };
+          }
+          if (req.method === 'sorbet/provider-accounts-update') {
+            const target = storedAccounts.find((item) => item.id === req.params?.providerId);
+            if (target && req.params?.account?.name) {
+              target.name = req.params.account.name;
+            }
+            return {
+              type: 'sorbet/provider-accounts-update',
+              account: target ?? {
+                id: req.params?.providerId ?? derivedCodexId,
+                baseProviderId: 'openai-codex',
+                name: req.params?.account?.name ?? '',
+              },
+            };
+          }
+          if (req.method === 'sorbet/provider-accounts-delete') {
+            const idx = storedAccounts.findIndex((item) => item.id === req.params?.providerId);
+            if (idx >= 0) storedAccounts.splice(idx, 1);
+            return { type: 'sorbet/provider-accounts-delete' };
+          }
+          return runtime.requestLocalSorbetProviders(id, req);
+        },
+      } as never);
+
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <SorbetBridge>
+              <SorbetProbe out={observed} />
+              <ProvidersPanel />
+            </SorbetBridge>
+          </QueryClientProvider>
+        );
+      });
+      for (let turn = 0; turn < 20 && observed.state?.status === 'loading'; turn += 1) {
+        await act(async () => {
+          await Promise.resolve();
+        });
+      }
+
+      // 1. Derived OAuth sub-row sign-in pauses auto-open browser when OAuth URL arrives
+      const buttonsBefore = [...container.querySelectorAll('button')];
+      const derivedRowEl = [...container.querySelectorAll('div')].find((el) =>
+        el.textContent?.includes('OpenAI Codex · Work')
+      );
+      expect(derivedRowEl).toBeDefined();
+
+      const addKimiBtn = buttonsBefore.find(
+        (btn) => btn.getAttribute('aria-label') === 'Add Kimi For Coding account'
+      );
+      expect(addKimiBtn).toBeDefined();
+
+      await act(async () => {
+        addKimiBtn?.click();
+      });
+
+      // Kimi inline form explains single-OAuth ToS limit and only offers API key creation
+      expect(container.textContent).toContain('allows one subscription sign-in per device');
+      const formEl = container.querySelector('form');
+      expect(formEl).not.toBeNull();
+      const formButtons = [...(formEl?.querySelectorAll('button') ?? [])];
+      expect(formButtons.map((b) => b.textContent?.trim())).toEqual(['Cancel', 'Add API key']);
+
+      await act(async () => {
+        formButtons[1]?.click();
+        for (let turn = 0; turn < 15; turn += 1) {
+          await Promise.resolve();
+        }
+      });
+      expect(storedAccounts.some((acc) => acc.id === derivedKimiId)).toBe(true);
+      // One-step inline creation immediately auto-starts authentication for the chosen method:
+      expect(mounted.authTargets.at(-1)?.methodId).toBe(`sorbet:${derivedKimiId}:api_key`);
+
+      // 2. Trigger OAuth sign-in on derived Codex account and verify auto-open browser is suppressed
+      mounted.authTargets.length = 0;
+      const renameCodexBtn = [...container.querySelectorAll('button')].find(
+        (btn) => btn.getAttribute('aria-label') === 'Rename OpenAI Codex · Work'
+      );
+      expect(renameCodexBtn).toBeDefined();
+      const codexSubRow = renameCodexBtn?.closest('div')?.parentElement;
+      const codexSignInBtn = [...(codexSubRow?.querySelectorAll('button') ?? [])].find(
+        (btn) => btn.textContent?.trim() === 'Sign in'
+      );
+      expect(codexSignInBtn).toBeDefined();
+
+      await act(async () => {
+        codexSignInBtn?.click();
+        await Promise.resolve();
+      });
+      expect(mounted.authTargets).toHaveLength(1);
+      expect(mounted.authTargets[0]?.methodId).toBe(`sorbet:${derivedCodexId}:oauth`);
+      await act(async () => {
+        mounted.authTargets[0]?.onProgress?.({
+          type: 'machine/acp-authenticate-progress',
+          machineId,
+          authenticationRequestId: 'pending-auth',
+          status: 'authorization',
+          authorizationUrl: 'https://auth.openai.com/authorize?client_id=derived',
+        } as never);
+        await Promise.resolve();
+      });
+      expect(openSpy).not.toHaveBeenCalled();
+
+      // 3. Delete derived Codex account via two-step confirmation
+      const deleteCodexBtn = [...container.querySelectorAll('button')].find(
+        (btn) => btn.getAttribute('aria-label') === 'Delete OpenAI Codex · Work'
+      );
+      expect(deleteCodexBtn).toBeDefined();
+      await act(async () => {
+        deleteCodexBtn?.click();
+      });
+      const confirmDeleteBtn = [...container.querySelectorAll('button')].find(
+        (btn) => btn.textContent?.trim() === 'Delete account'
+      );
+      expect(confirmDeleteBtn).toBeDefined();
+      await act(async () => {
+        confirmDeleteBtn?.click();
+        for (let turn = 0; turn < 15; turn += 1) {
+          await Promise.resolve();
+        }
+      });
+      expect(storedAccounts.some((acc) => acc.id === derivedCodexId)).toBe(false);
+    } finally {
+      openSpy.mockRestore();
+      await act(async () => root.unmount());
+      queryClient.clear();
+      container.remove();
+      mounted.authTargets.length = 0;
+      getDefaultStore().set(machineMetaCacheAtom, {} as never);
     }
   });
 });

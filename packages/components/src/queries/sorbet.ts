@@ -27,6 +27,7 @@ import type {
   EndpointProtocol,
   HostSettingsStatus,
   LocalGatewayProbeResult,
+  ProviderAccount,
   SorbetModel,
 } from '@/components/harness/store';
 import { machineRpcKeys } from '@/lib/query-client';
@@ -162,6 +163,14 @@ export const sorbetQueryKeys = {
       configId,
       'providers',
     ] as const,
+  providerAccounts: (workspaceId: string, machineId: string, configId: AgentConfigId) =>
+    [
+      ...machineRpcKeys.machine(workspaceId, machineId),
+      'sorbet',
+      'store',
+      configId,
+      'provider-accounts',
+    ] as const,
   models: (workspaceId: string, machineId: string, configId: AgentConfigId) =>
     [
       ...machineRpcKeys.machine(workspaceId, machineId),
@@ -270,6 +279,41 @@ export function sorbetProvidersQueryOptions(args: {
         ...(provider.kind !== undefined ? { kind: provider.kind as EndpointKind } : {}),
         ...(provider.presetId !== undefined ? { presetId: provider.presetId } : {}),
         models: provider.models.map((model) => ({ id: model.id, name: model.name })),
+      }));
+    },
+  });
+}
+
+export function sorbetProviderAccountsQueryOptions(args: {
+  runtime: WorkspaceRuntime | null;
+  workspaceId: string;
+  machineId: MachineId | null;
+  configId: AgentConfigId | null;
+  enabled: boolean;
+}) {
+  const { runtime, workspaceId, machineId, configId, enabled } = args;
+  return queryOptions<ProviderAccount[]>({
+    queryKey: sorbetQueryKeys.providerAccounts(
+      workspaceId,
+      machineId ?? '',
+      (configId ?? '') as AgentConfigId
+    ),
+    enabled: Boolean(enabled && runtime && machineId && configId),
+    queryFn: async () => {
+      if (!runtime || !machineId || !configId) {
+        throw new Error('Sorbet provider accounts unavailable');
+      }
+      const result = await runtime.requestLocalSorbetProviders(machineId, {
+        method: 'sorbet/provider-accounts-list',
+        params: { configId },
+      });
+      if (result.type !== 'sorbet/provider-accounts-list') {
+        throw new Error('Unexpected provider accounts response');
+      }
+      return result.accounts.map((account) => ({
+        id: account.id,
+        baseProviderId: account.baseProviderId,
+        name: account.name,
       }));
     },
   });

@@ -910,6 +910,34 @@ export type WorkspaceRuntime = {
           >,
           'method' | 'params'
         >
+      | Pick<
+          Extract<
+            import('@lody/shared').LocalMachineRpcRequest,
+            { method: 'sorbet/provider-accounts-list' }
+          >,
+          'method' | 'params'
+        >
+      | Pick<
+          Extract<
+            import('@lody/shared').LocalMachineRpcRequest,
+            { method: 'sorbet/provider-accounts-create' }
+          >,
+          'method' | 'params'
+        >
+      | Pick<
+          Extract<
+            import('@lody/shared').LocalMachineRpcRequest,
+            { method: 'sorbet/provider-accounts-update' }
+          >,
+          'method' | 'params'
+        >
+      | Pick<
+          Extract<
+            import('@lody/shared').LocalMachineRpcRequest,
+            { method: 'sorbet/provider-accounts-delete' }
+          >,
+          'method' | 'params'
+        >
   ) => Promise<import('@lody/shared/local-machine-rpc').SorbetProvidersResult>;
   /** Machine-wide Sorbet Host settings; machine-scoped, no configId. */
   requestLocalSorbetHostSettings: (

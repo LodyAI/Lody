@@ -10962,5 +10962,18 @@
   "sessions.messageQueue.pausedTitle": "已暂停草稿",
   "sessions.messageQueue.pausedCount": "{{count}} 条已暂停",
   "sessions.messageQueue.pausedTag": "已暂停",
-  "sessions.editPendingSendSavedToDraft": "已恢复到输入框草稿，关闭当前提示后即可编辑。"
+  "sessions.editPendingSendSavedToDraft": "已恢复到输入框草稿，关闭当前提示后即可编辑。",
+  "harness.accounts.add": "新增账号",
+  "harness.accounts.addAria": "新增 {{name}} 账号",
+  "harness.accounts.nameLabel": "账号备注名",
+  "harness.accounts.namePlaceholder": "例如 {{name}} · 工作",
+  "harness.accounts.tosComplianceHint": "请仅添加符合该服务商条款允许使用的账号。",
+  "harness.accounts.kimiSingleOauthHint": "根据 Kimi 服务条款，单台设备仅支持登录 1 个订阅账号；你仍可新增 API 密钥账号。",
+  "harness.accounts.createFailed": "无法为 {{name}} 创建账号。",
+  "harness.accounts.rename": "重命名账号",
+  "harness.accounts.renameAria": "重命名 {{name}}",
+  "harness.accounts.renameFailed": "无法重命名 {{name}}。",
+  "harness.accounts.delete": "删除账号",
+  "harness.accounts.deleteAria": "删除 {{name}}",
+  "harness.accounts.deleteFailed": "无法删除 {{name}}。"
 }

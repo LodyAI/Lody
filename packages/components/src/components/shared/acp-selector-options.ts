@@ -33,6 +33,7 @@ import {
   resolveDeclaredEffortSupport,
   type AcpModelConfigOptionsSource,
 } from '@lody/shared';
+import { sorbetBaseProviderId } from '@/components/settings/sorbet-provider-icon';
 import type { AcpSessionSelectOption } from './acp-session-select';
 
 export type AcpConfigOptionValue = SharedAcpConfigOptionValue;
@@ -428,11 +429,12 @@ const SORBET_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 const formatSorbetProviderBrand = (raw: string | undefined): string | undefined => {
   const trimmed = raw?.trim();
   if (!trimmed) return undefined;
-  const known = SORBET_PROVIDER_BRAND_LABELS[trimmed.toLowerCase()];
+  const base = sorbetBaseProviderId(trimmed);
+  const known = SORBET_PROVIDER_BRAND_LABELS[base.toLowerCase()];
   if (known) return known;
-  if (SORBET_UUID_RE.test(trimmed)) return 'Custom';
-  return /^[a-z0-9_-]+$/.test(trimmed)
-    ? trimmed
+  if (SORBET_UUID_RE.test(base)) return 'Custom';
+  return /^[a-z0-9_-]+$/.test(base)
+    ? base
         .split(/[-_]+/)
         .filter(Boolean)
         .map((part) => part.charAt(0).toUpperCase() + part.slice(1))

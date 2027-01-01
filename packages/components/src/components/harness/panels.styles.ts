@@ -598,4 +598,29 @@ export const panelStyles = stylex.create({
   },
   field: { display: 'grid', gap: '5px' },
   fieldLabel: { fontSize: text.footnoteSize, fontWeight: 500, color: hx.muted },
+
+  /* ── derived official provider account sub-rows ──────────────────────── */
+
+  derivedAccountWrap: {
+    borderTopWidth: '1px',
+    borderTopStyle: 'dashed',
+    borderTopColor: hx.lineSoft,
+  },
+  derivedAccountRow: {
+    paddingInlineStart: {
+      default: '34px',
+      '@media (max-width: 600px)': '22px',
+    },
+    minHeight: '52px',
+    paddingBlock: '10px',
+  },
+  derivedAccountForm: {
+    paddingInlineStart: {
+      default: '34px',
+      '@media (max-width: 600px)': '22px',
+    },
+    borderTopWidth: '1px',
+    borderTopStyle: 'dashed',
+    borderTopColor: hx.lineSoft,
+  },
 });

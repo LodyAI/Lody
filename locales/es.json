@@ -10969,5 +10969,18 @@
   "sessions.messageQueue.pausedTitle": "Borradores en pausa",
   "sessions.messageQueue.pausedCount": "{{count}} en pausa",
   "sessions.messageQueue.pausedTag": "En pausa",
-  "sessions.editPendingSendSavedToDraft": "Restaurado al borrador del editor. Aparecerá al cerrar el aviso."
+  "sessions.editPendingSendSavedToDraft": "Restaurado al borrador del editor. Aparecerá al cerrar el aviso.",
+  "harness.accounts.add": "Añadir cuenta",
+  "harness.accounts.addAria": "Añadir cuenta de {{name}}",
+  "harness.accounts.nameLabel": "Etiqueta de la cuenta",
+  "harness.accounts.namePlaceholder": "p. ej., {{name}} · Trabajo",
+  "harness.accounts.tosComplianceHint": "Añade únicamente cuentas permitidas por las Condiciones del servicio del proveedor.",
+  "harness.accounts.kimiSingleOauthHint": "Kimi For Coding permite un único inicio de sesión por suscripción en cada dispositivo según sus Condiciones del servicio. Aún puedes añadir una cuenta con clave de API.",
+  "harness.accounts.createFailed": "No se pudo crear la cuenta para {{name}}.",
+  "harness.accounts.rename": "Renombrar cuenta",
+  "harness.accounts.renameAria": "Renombrar {{name}}",
+  "harness.accounts.renameFailed": "No se pudo renombrar {{name}}.",
+  "harness.accounts.delete": "Eliminar cuenta",
+  "harness.accounts.deleteAria": "Eliminar {{name}}",
+  "harness.accounts.deleteFailed": "No se pudo eliminar {{name}}."
 }

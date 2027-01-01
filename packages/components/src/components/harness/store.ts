@@ -47,6 +47,13 @@ export interface CustomProvider {
   models: EndpointModel[];
 }
 
+/** A derived official provider account instance stored in Sorbet (`provider-accounts.json`). */
+export interface ProviderAccount {
+  id: string;
+  baseProviderId: string;
+  name: string;
+}
+
 export interface ConfigurableEndpoint {
   providerId: string;
   supported: string[];

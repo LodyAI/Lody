@@ -10966,5 +10966,18 @@
   "sessions.messageQueue.pausedTitle": "Paused drafts",
   "sessions.messageQueue.pausedCount": "{{count}} paused",
   "sessions.messageQueue.pausedTag": "Paused",
-  "sessions.editPendingSendSavedToDraft": "Restored to your composer draft. It will appear once the prompt closes."
+  "sessions.editPendingSendSavedToDraft": "Restored to your composer draft. It will appear once the prompt closes.",
+  "harness.accounts.add": "Add account",
+  "harness.accounts.addAria": "Add {{name}} account",
+  "harness.accounts.nameLabel": "Account label",
+  "harness.accounts.namePlaceholder": "e.g. {{name}} · Work",
+  "harness.accounts.tosComplianceHint": "Only add accounts permitted by the provider’s Terms of Service.",
+  "harness.accounts.kimiSingleOauthHint": "Kimi For Coding allows one subscription sign-in per device under its Terms of Service. You can still add an API key account.",
+  "harness.accounts.createFailed": "Could not create account for {{name}}.",
+  "harness.accounts.rename": "Rename account",
+  "harness.accounts.renameAria": "Rename {{name}}",
+  "harness.accounts.renameFailed": "Could not rename {{name}}.",
+  "harness.accounts.delete": "Delete account",
+  "harness.accounts.deleteAria": "Delete {{name}}",
+  "harness.accounts.deleteFailed": "Could not delete {{name}}."
 }

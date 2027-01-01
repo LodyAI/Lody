@@ -23,6 +23,7 @@ import {
   SORBET_LOCAL_PROVIDERS_PROTOCOL_VERSION,
   SORBET_PLUGINS_COMPATIBILITY_PROTOCOL_VERSION,
   SORBET_PLUGINS_PROTOCOL_VERSION,
+  SORBET_PROVIDER_ACCOUNTS_PROTOCOL_VERSION,
   SORBET_PROVIDER_ENDPOINTS_PROTOCOL_VERSION,
   SORBET_PROVIDERS_AUTH_MODE_PROTOCOL_VERSION,
   SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION,
@@ -54,6 +55,7 @@ import {
   sorbetCredentialsQueryOptions,
   sorbetLocalProbeQueryOptions,
   sorbetModelsQueryOptions,
+  sorbetProviderAccountsQueryOptions,
   sorbetProviderEndpointsQueryOptions,
   sorbetProvidersQueryOptions,
   sorbetQueryKeys,
@@ -76,6 +78,7 @@ import {
   type EndpointProtocol,
   type HostSettingsStatus,
   type LocalGatewayProbeResult,
+  type ProviderAccount,
   type SorbetModel,
 } from './store';
 
@@ -105,6 +108,7 @@ export interface SorbetState {
   mirroredAt: number | null;
   credentials: Record<string, Credential>;
   customs: CustomProvider[];
+  accounts: ProviderAccount[];
   models: SorbetModel[];
   authenticationMethods: AuthenticationMethod[];
   authenticationStatus: SorbetAuthCatalogStatus;
@@ -158,6 +162,12 @@ export interface SorbetActions {
   }) => Promise<string | undefined>;
   reloadMethods: (providerId: string) => Promise<void>;
   deleteEndpoint: (providerId: string) => Promise<void>;
+  /** Creates a derived official provider account instance on the selected machine. */
+  createAccount: (account: { baseProviderId: string; name: string }) => Promise<ProviderAccount>;
+  /** Renames an existing derived official provider account instance. */
+  updateAccount: (providerId: string, account: { name: string }) => Promise<ProviderAccount>;
+  /** Deletes a derived official provider account instance and clears orphaned model refs. */
+  deleteAccount: (providerId: string) => Promise<void>;
   /** Overrides an official provider's endpoint URL on the selected machine. */
   setProviderEndpoint: (providerId: string, apiType: string, baseUrl: string) => Promise<void>;
   /** Resets an official provider's endpoint back to its native default URL. */
@@ -184,6 +194,7 @@ const defaultSorbetState: SorbetState = {
   mirroredAt: null,
   credentials: {},
   customs: [],
+  accounts: [],
   models: [],
   authenticationMethods: [],
   authenticationStatus: 'loading',
@@ -213,6 +224,9 @@ const noopActions: SorbetActions = {
   checkEndpoint: unavailable,
   reloadMethods: unavailable,
   deleteEndpoint: unavailable,
+  createAccount: unavailable,
+  updateAccount: unavailable,
+  deleteAccount: unavailable,
   setProviderEndpoint: unavailable,
   resetProviderEndpoint: unavailable,
   scanLocalProviders: async () => {},
@@ -344,6 +358,33 @@ export function supportsSorbetProviderAuthMode(
         machine,
         'sorbetProviders',
         SORBET_PROVIDERS_AUTH_MODE_PROTOCOL_VERSION
+      ))
+  );
+}
+
+/** Whether the machine exposes `sorbet/provider-accounts-{list,create,update,delete}`. */
+export function supportsSorbetProviderAccounts(
+  machine: MachineViewMeta,
+  localMachineId: MachineId | null
+) {
+  return (
+    machineSupportsProtocolCapability(
+      machine,
+      machine.id === localMachineId
+        ? MACHINE_PROTOCOL_CAPABILITIES.sorbetProviderAccounts
+        : MACHINE_PROTOCOL_CAPABILITIES.sorbetProviderAccountsRemote,
+      SORBET_PROVIDER_ACCOUNTS_PROTOCOL_VERSION
+    ) ||
+    (machine.id !== localMachineId &&
+      machineSupportsProtocolCapability(
+        machine,
+        MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
+        SORBET_REMOTE_RPC_PROTOCOL_VERSION
+      ) &&
+      machineSupportsProtocolCapability(
+        machine,
+        MACHINE_PROTOCOL_CAPABILITIES.sorbetProviderAccounts,
+        SORBET_PROVIDER_ACCOUNTS_PROTOCOL_VERSION
       ))
   );
 }
@@ -566,11 +607,13 @@ export function useSorbetPlugins() {
 function mirroredStore(
   mirror: MachineFlockSorbetStore
 ):
-  | (Pick<SorbetState, 'credentials' | 'customs' | 'models'> & { mirroredAt: number | null })
+  | (Pick<SorbetState, 'credentials' | 'customs' | 'accounts' | 'models'> & {
+      mirroredAt: number | null;
+    })
   | null {
   if (!mirror.credentials) return null;
   const credentials = mirror.credentials;
-  const stamps = [credentials, mirror.providers, mirror.models]
+  const stamps = [credentials, mirror.providers, mirror.models, mirror.accounts]
     .filter((row) => row !== undefined)
     .map((row) => row.mirroredAt)
     .filter((stamp): stamp is number => typeof stamp === 'number' && Number.isFinite(stamp));
@@ -585,6 +628,11 @@ function mirroredStore(
       ...(provider.kind !== undefined ? { kind: provider.kind } : {}),
       ...(provider.presetId !== undefined ? { presetId: provider.presetId } : {}),
       models: provider.models.map((model) => ({ id: model.id, name: model.name })),
+    })),
+    accounts: (mirror.accounts?.accounts ?? []).map((account) => ({
+      id: account.id,
+      baseProviderId: account.baseProviderId,
+      name: account.name,
     })),
     models: (mirror.models?.models ?? []).map((model) => ({
       selector: model.selector,
@@ -610,6 +658,7 @@ export function formatMirrorAge(mirroredAt: number, nowMs = Date.now()): string 
 
 const EMPTY_CREDENTIALS: Record<string, Credential> = {};
 const EMPTY_CUSTOMS: CustomProvider[] = [];
+const EMPTY_ACCOUNTS: ProviderAccount[] = [];
 const EMPTY_MODELS: SorbetModel[] = [];
 const EMPTY_AUTH_METHODS: AuthenticationMethod[] = [];
 const EMPTY_ENDPOINTS: ConfigurableEndpoint[] = [];
@@ -721,11 +770,24 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
   const endpointsCapable = Boolean(
     machine && supportsSorbetProviderEndpoints(machine, localMachineId)
   );
+  const providerAccountsCapable = Boolean(
+    machine && supportsSorbetProviderAccounts(machine, localMachineId)
+  );
   const localProvidersCapable = Boolean(
     machine && supportsSorbetLocalProviders(machine, localMachineId)
   );
   const authModeCapable = Boolean(
     machine && supportsSorbetProviderAuthMode(machine, localMachineId)
+  );
+
+  const providerAccountsQuery = useQuery(
+    sorbetProviderAccountsQueryOptions({
+      runtime,
+      workspaceId: workspaceScope,
+      machineId: target?.machineId ?? null,
+      configId: target?.configId ?? null,
+      enabled: Boolean(storeRpcEnabled && providerAccountsCapable),
+    })
   );
 
   const providerEndpointsQuery = useQuery(
@@ -800,6 +862,7 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
         mirroredAt: null,
         credentials: EMPTY_CREDENTIALS,
         customs: EMPTY_CUSTOMS,
+        accounts: EMPTY_ACCOUNTS,
         models: EMPTY_MODELS,
         authenticationMethods,
         authenticationStatus,
@@ -816,6 +879,7 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
         mirroredAt: null,
         credentials: EMPTY_CREDENTIALS,
         customs: EMPTY_CUSTOMS,
+        accounts: EMPTY_ACCOUNTS,
         models: EMPTY_MODELS,
         authenticationMethods,
         authenticationStatus,
@@ -834,6 +898,7 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
           mirroredAt: mirrored.mirroredAt,
           credentials: mirrored.credentials,
           customs: mirrored.customs,
+          accounts: mirrored.accounts,
           models: mirrored.models,
           authenticationMethods,
           authenticationStatus,
@@ -849,6 +914,7 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
         mirroredAt: null,
         credentials: EMPTY_CREDENTIALS,
         customs: EMPTY_CUSTOMS,
+        accounts: EMPTY_ACCOUNTS,
         models: EMPTY_MODELS,
         authenticationMethods,
         authenticationStatus,
@@ -865,6 +931,7 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
         mirroredAt: null,
         credentials: EMPTY_CREDENTIALS,
         customs: EMPTY_CUSTOMS,
+        accounts: EMPTY_ACCOUNTS,
         models: EMPTY_MODELS,
         authenticationMethods,
         authenticationStatus,
@@ -881,6 +948,7 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
         mirroredAt: null,
         credentials: EMPTY_CREDENTIALS,
         customs: EMPTY_CUSTOMS,
+        accounts: EMPTY_ACCOUNTS,
         models: EMPTY_MODELS,
         authenticationMethods,
         authenticationStatus,
@@ -908,6 +976,7 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
       mirroredAt: null,
       credentials: credentialsQuery.data ?? EMPTY_CREDENTIALS,
       customs: providersQuery.data ?? EMPTY_CUSTOMS,
+      accounts: providerAccountsCapable ? (providerAccountsQuery.data ?? EMPTY_ACCOUNTS) : EMPTY_ACCOUNTS,
       models: modelsQuery.data ?? EMPTY_MODELS,
       authenticationMethods,
       authenticationStatus,
@@ -934,6 +1003,8 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
     mirrored,
     modelsQuery.data,
     modelsQuery.isFetching,
+    providerAccountsCapable,
+    providerAccountsQuery.data,
     providerEndpointsQuery.data,
     providersQuery.data,
     providersQuery.isError,
@@ -1293,6 +1364,84 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
           void reprobe().catch(() => {});
         }
       },
+      createAccount: async (account) => {
+        if (!providerAccountsCapable) {
+          throw new Error('Sorbet provider accounts unavailable');
+        }
+        const result = await runtime.requestLocalSorbetProviders(activeMachineId, {
+          method: 'sorbet/provider-accounts-create',
+          params: { configId: activeConfigId, account },
+        });
+        if (result.type !== 'sorbet/provider-accounts-create') {
+          throw new Error('Unexpected response');
+        }
+        void Promise.all([
+          invalidateStoreAndCatalog(),
+          endpointsCapable
+            ? queryClient.invalidateQueries({
+                queryKey: sorbetQueryKeys.providerEndpoints(workspaceScope, activeMachineId),
+              })
+            : Promise.resolve(),
+        ]);
+        return {
+          id: result.account.id,
+          baseProviderId: result.account.baseProviderId,
+          name: result.account.name,
+        };
+      },
+      updateAccount: async (providerId, account) => {
+        if (!providerAccountsCapable) {
+          throw new Error('Sorbet provider accounts unavailable');
+        }
+        let updated: ProviderAccount | null = null;
+        try {
+          const result = await runtime.requestLocalSorbetProviders(activeMachineId, {
+            method: 'sorbet/provider-accounts-update',
+            params: { configId: activeConfigId, providerId, account },
+          });
+          if (result.type !== 'sorbet/provider-accounts-update') {
+            throw new Error('Unexpected response');
+          }
+          updated = {
+            id: result.account.id,
+            baseProviderId: result.account.baseProviderId,
+            name: result.account.name,
+          };
+        } finally {
+          void invalidateStoreAndCatalog();
+        }
+        if (updated) {
+          await reprobe().catch(() => {});
+          return updated;
+        }
+        throw new Error('Account update failed');
+      },
+      deleteAccount: async (providerId) => {
+        if (!providerAccountsCapable) {
+          throw new Error('Sorbet provider accounts unavailable');
+        }
+        let deleted = false;
+        try {
+          await runtime.requestLocalSorbetProviders(activeMachineId, {
+            method: 'sorbet/provider-accounts-delete',
+            params: { configId: activeConfigId, providerId },
+          });
+          deleted = true;
+        } finally {
+          void Promise.all([
+            invalidateStoreAndCatalog(),
+            endpointsCapable
+              ? queryClient.invalidateQueries({
+                  queryKey: sorbetQueryKeys.providerEndpoints(workspaceScope, activeMachineId),
+                })
+              : Promise.resolve(),
+          ]);
+        }
+        if (deleted) {
+          await clearOrphanedProviderModels(providerId);
+          void reprobe().catch(() => {});
+        }
+      },
       refresh: async (providerId) => {
         let refreshed = false;
         try {
@@ -1322,6 +1471,7 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
     endpointsCapable,
     localProvidersCapable,
     machineId,
+    providerAccountsCapable,
     queryClient,
     reprobe,
     runtime,

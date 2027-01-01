@@ -1501,7 +1501,7 @@ export function AcpAuthenticationAuthorizationView({
               <Button
                 type="button"
                 size="small"
-                variant="secondary"
+                variant={disableAutoOpenBrowser ? 'primary' : 'secondary'}
                 disabled={authorizationConsentPending || submittingAuthorizationCode}
                 onClick={onCopyAuthorizationUrl}
               >

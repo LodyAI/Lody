@@ -20,6 +20,11 @@ import {
   withPreservedUnlistedModelOptions,
   type AcpConfigOptionSelector,
 } from '../src/components/shared/acp-selector-options';
+import {
+  isDerivedSorbetProviderId,
+  sorbetBaseProviderId,
+  sorbetProviderTint,
+} from '../src/components/settings/sorbet-provider-icon';
 
 const agentConfigId = 'config-1' as AgentConfigId;
 
@@ -1454,6 +1459,90 @@ describe('withPreservedUnlistedModelOptions', () => {
     expect(genericPreserved.configOptionSelectors[0]?.options.map((opt) => opt.value)).toEqual([
       'listed',
       'unlisted',
+    ]);
+  });
+});
+
+describe('Sorbet derived multi-account provider resolution', () => {
+  it('extracts base official provider IDs and brand tints from <baseProviderId>--<uuid> IDs', () => {
+    const derivedCodex = 'openai-codex--00000000-0000-4000-8000-000000000001';
+    const derivedAnthropic = 'anthropic--a1b2c3d4-e5f6-4789-8012-3456789abcde';
+    const customUuid = '00000000-0000-4000-8000-000000000099';
+
+    expect(sorbetBaseProviderId(derivedCodex)).toBe('openai-codex');
+    expect(isDerivedSorbetProviderId(derivedCodex)).toBe(true);
+    expect(sorbetProviderTint(derivedCodex)).toBe(sorbetProviderTint('openai-codex'));
+
+    expect(sorbetBaseProviderId(derivedAnthropic)).toBe('anthropic');
+    expect(isDerivedSorbetProviderId(derivedAnthropic)).toBe(true);
+    expect(sorbetProviderTint(derivedAnthropic)).toBe(sorbetProviderTint('anthropic'));
+
+    expect(sorbetBaseProviderId('openai-codex')).toBe('openai-codex');
+    expect(isDerivedSorbetProviderId('openai-codex')).toBe(false);
+    expect(sorbetBaseProviderId(customUuid)).toBe(customUuid);
+    expect(isDerivedSorbetProviderId(customUuid)).toBe(false);
+  });
+
+  it('disambiguates duplicate Sorbet models across base and derived accounts and resolves fallback brand labels', () => {
+    const derivedCodex = 'openai-codex--00000000-0000-4000-8000-000000000001';
+    const derivedAnthropic = 'anthropic--a1b2c3d4-e5f6-4789-8012-3456789abcde';
+    const machine = machineWithCapabilities({
+      [agentConfigId]: {
+        cliType: 'builtin',
+        agentType: 'sorbet',
+        cacheVersion: ACP_CAPABILITY_CACHE_VERSION,
+        provenance: 'runtime',
+        modes: [],
+        models: [],
+        configOptions: [
+          {
+            id: 'model',
+            name: 'Model',
+            category: 'model',
+            type: 'select',
+            currentValue: 'openai-codex/gpt-5-codex',
+            options: [
+              {
+                value: 'openai-codex/gpt-5-codex',
+                name: 'openai-codex/gpt-5-codex',
+                description: 'GPT-5 Codex',
+                group: 'OpenAI Codex',
+              },
+              {
+                value: `${derivedCodex}/gpt-5-codex`,
+                name: `${derivedCodex}/gpt-5-codex`,
+                description: 'GPT-5 Codex',
+                group: 'OpenAI Codex · Work',
+              },
+              {
+                value: 'anthropic/claude-sonnet-4-6',
+                name: 'anthropic/claude-sonnet-4-6',
+                description: 'Claude Sonnet 4.6',
+              },
+              {
+                value: `${derivedAnthropic}/claude-sonnet-4-6`,
+                name: `${derivedAnthropic}/claude-sonnet-4-6`,
+                description: 'Claude Sonnet 4.6',
+              },
+            ],
+          },
+        ],
+        fetchedAt: 1,
+      },
+    });
+
+    const resolved = buildAcpSelectorOptions({
+      configId: agentConfigId,
+      cliType: 'builtin',
+      agentType: 'sorbet',
+      machine,
+    });
+
+    expect(resolved.modelOptions.map((option) => option.label)).toEqual([
+      'GPT-5 Codex (OpenAI Codex)',
+      'GPT-5 Codex (OpenAI Codex · Work)',
+      'Claude Sonnet 4.6 (Anthropic)',
+      'Claude Sonnet 4.6 (Anthropic)',
     ]);
   });
 });

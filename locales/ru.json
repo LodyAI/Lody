@@ -11137,5 +11137,18 @@
   "sessions.messageQueue.pausedTitle": "Приостановленные черновики",
   "sessions.messageQueue.pausedCount": "Приостановлено: {{count}}",
   "sessions.messageQueue.pausedTag": "Пауза",
-  "sessions.editPendingSendSavedToDraft": "Восстановлено в черновик поля ввода. Появится после закрытия запроса."
+  "sessions.editPendingSendSavedToDraft": "Восстановлено в черновик поля ввода. Появится после закрытия запроса.",
+  "harness.accounts.add": "Добавить аккаунт",
+  "harness.accounts.addAria": "Добавить аккаунт {{name}}",
+  "harness.accounts.nameLabel": "Название аккаунта",
+  "harness.accounts.namePlaceholder": "напр., {{name}} · Работа",
+  "harness.accounts.tosComplianceHint": "Добавляйте только аккаунты, разрешённые Условиями использования провайдера.",
+  "harness.accounts.kimiSingleOauthHint": "Согласно Условиям использования, Kimi For Coding допускает только один вход по подписке на устройство. Вы по-прежнему можете добавить аккаунт с API-ключом.",
+  "harness.accounts.createFailed": "Не удалось создать аккаунт для {{name}}.",
+  "harness.accounts.rename": "Переименовать аккаунт",
+  "harness.accounts.renameAria": "Переименовать {{name}}",
+  "harness.accounts.renameFailed": "Не удалось переименовать {{name}}.",
+  "harness.accounts.delete": "Удалить аккаунт",
+  "harness.accounts.deleteAria": "Удалить {{name}}",
+  "harness.accounts.deleteFailed": "Не удалось удалить {{name}}."
 }

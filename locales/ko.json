@@ -10967,5 +10967,18 @@
   "sessions.messageQueue.pausedTitle": "일시 중지된 초안",
   "sessions.messageQueue.pausedCount": "{{count}}개 일시 중지됨",
   "sessions.messageQueue.pausedTag": "일시 중지됨",
-  "sessions.editPendingSendSavedToDraft": "입력창 초안으로 복원했습니다. 현재 프롬프트를 닫으면 표시됩니다."
+  "sessions.editPendingSendSavedToDraft": "입력창 초안으로 복원했습니다. 현재 프롬프트를 닫으면 표시됩니다.",
+  "harness.accounts.add": "계정 추가",
+  "harness.accounts.addAria": "{{name}} 계정 추가",
+  "harness.accounts.nameLabel": "계정 별칭",
+  "harness.accounts.namePlaceholder": "예: {{name}} · 업무용",
+  "harness.accounts.tosComplianceHint": "제공자의 이용 약관에서 허용된 계정만 추가하세요.",
+  "harness.accounts.kimiSingleOauthHint": "Kimi For Coding 이용 약관에 따라 기기당 구독 로그인은 1개만 허용됩니다. API 키 계정은 추가로 등록할 수 있습니다.",
+  "harness.accounts.createFailed": "{{name}} 계정을 생성할 수 없습니다.",
+  "harness.accounts.rename": "계정 이름 변경",
+  "harness.accounts.renameAria": "{{name}} 이름 변경",
+  "harness.accounts.renameFailed": "{{name}} 이름을 변경할 수 없습니다.",
+  "harness.accounts.delete": "계정 삭제",
+  "harness.accounts.deleteAria": "{{name}} 삭제",
+  "harness.accounts.deleteFailed": "{{name}} 계정을 삭제할 수 없습니다."
 }
