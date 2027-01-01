@@ -180,4 +180,11 @@ describe('share management settings inventory', () => {
     await render();
     expect(mocks.query).not.toHaveBeenCalled();
   });
+  it('renders the empty state instead of crashing when the cloud query returns null', async () => {
+    mocks.query.mockReturnValue(null);
+    await render();
+    expect(container.textContent).toContain('No published shares.');
+    expect(container.textContent).not.toContain('Next');
+    expect(container.textContent).not.toContain('Previous');
+  });
 });

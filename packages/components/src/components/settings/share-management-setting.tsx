@@ -423,7 +423,7 @@ function ShareManagementList({
           )}
           {/* Two permanently disabled buttons under a short list are pure chrome;
               paging only exists once there is somewhere to page to. */}
-          {(cursors.length > 1 || !result.isDone) && (
+          {(cursors.length > 1 || (result !== null && !result.isDone)) && (
             <div {...stylex.props(styles.toolbar)}>
               <Button
                 variant="secondary"
@@ -436,8 +436,10 @@ function ShareManagementList({
               <Button
                 variant="secondary"
                 size="small"
-                disabled={result.isDone}
-                onClick={() => setCursors((value) => [...value, result.continueCursor])}
+                disabled={result === null || result.isDone}
+                onClick={() => {
+                  if (result) setCursors((value) => [...value, result.continueCursor]);
+                }}
               >
                 {t('settings.shares.next', 'Next')}
               </Button>
