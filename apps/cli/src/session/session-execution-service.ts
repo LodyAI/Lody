@@ -8213,9 +8213,9 @@ export class SessionExecutionService {
       return false;
     }
     const backend = await this.getSessionBackend(sessionDoc, sessionDoc.sessionId);
-    const history = await backend.readDispatchHistory([userTurnId]);
-    return history.some(
-      (entry) => entry.id === userTurnId && entry.role === 'user' && entry.status === 'canceled'
+    const input = await backend.readTurn(userTurnId);
+    return (
+      input.state === 'ready' && input.turn.role === 'user' && input.turn.status === 'canceled'
     );
   }
 
@@ -10649,7 +10649,7 @@ export class SessionExecutionService {
     const doc = await this.deps.workspaceDocument.getOrCreateSessionDoc(sessionId);
     const backend = await createSessionBackend(doc);
     const [history, queued] = await Promise.all([
-      backend.readDispatchHistory([]),
+      backend.readDispatchHistory([], { repair: false }),
       backend.getMessageQueue(),
     ]);
     return [

@@ -79,9 +79,7 @@ export type RoostSessionBackendServices = {
   readonly adoptPermissionOutcome?: SessionBackend['adoptPermissionOutcome'];
   readonly readPermissionResponses?: SessionBackend['readPermissionResponses'];
   readonly setPlan: (entries: readonly SessionPlanEntry[]) => Promise<void>;
-  readonly readDispatchHistory?: (
-    includeTurnIds: readonly string[]
-  ) => Promise<SessionDispatchEntry[]>;
+  readonly readDispatchHistory?: SessionBackend['readDispatchHistory'];
   readonly readDispatchSelection?: (
     includeTurnIds: readonly string[],
     select: SessionDispatchSelector
@@ -261,9 +259,12 @@ export class RoostSessionBackend implements SessionBackend {
     })) as SessionHistoryInput[];
   }
 
-  readDispatchHistory(includeTurnIds: readonly string[]): Promise<SessionDispatchEntry[]> {
+  readDispatchHistory(
+    includeTurnIds: readonly string[],
+    options?: { repair?: boolean }
+  ): Promise<SessionDispatchEntry[]> {
     return (
-      this.services.readDispatchHistory?.(includeTurnIds) ??
+      this.services.readDispatchHistory?.(includeTurnIds, options) ??
       readDispatchHistory(this.history, includeTurnIds)
     );
   }

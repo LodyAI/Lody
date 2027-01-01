@@ -737,11 +737,15 @@ control schema/readers are retained. See the
 
 Dispatch reads pending identities, requested turns and completion evidence from
 body-free indexes, then hydrates only the selected input. The complete marker
-must match the authoritative Native event cursor and history count; selection
+must match the authoritative Native event cursor and history count. Selection
 and body hydration share that observation. Loro captures its shallow directory
-and selected body synchronously. Missing or invalid Native indexes are repaired
-once from bounded coherent pages; valid persisted indexes do not scan old bodies
-on reopen. Explicit replay/export retain full history reads. See the
+and selected body synchronously. Native batches count expanded keys, including
+the head and goal when attached. Larger projections use a private build marker
+until the last batch. Readers share a bounded-page rebuild outside the history
+write queue. Stop can recover pending IDs from the loaded window or primary
+pages, and terminal writes target their turns directly. Valid persisted indexes
+avoid scanning old bodies on reopen. Explicit replay/export retain full history
+reads. See the
 [dispatch projection note](../../../../.agents/notes/implemented/architecture/2026-10-22-roost-dispatch-scalar-projection.md).
 
 Positional range reads use the same certified projection's position-to-business-ID

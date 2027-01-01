@@ -3,15 +3,16 @@ import { Identity } from '@loro-dev/roost';
 import { RoostNativeClient } from '@loro-dev/roost-node';
 import { NodeLodyHistory } from '@loro-dev/roost/lody-history';
 import { join } from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { SessionDocument } from '../src/lib/loro/doc';
-import { RoostDispatchIndex } from '../src/session/roost-dispatch-index';
+import { RoostDispatchIndex, inspectHistoryEntry } from '../src/session/roost-dispatch-index';
 import { RoostHistoryGeneration } from '../src/session/roost-history-generation';
 import { loadRoostOwnerLegacy } from '../src/session/roost-writer-identity';
 import { dispatchEntry, selectDispatchHistory } from '../src/session/session-dispatch-history';
 import { SessionDispatchWatcher } from '../src/session/session-dispatch-watcher';
 import type { SessionExecutionService } from '../src/session/session-execution-service';
 import { getDefaultLogger } from '../src/utils/logger';
+import { createDeferred, inboxExecutionFixture } from './session-execution-service-helpers';
 import {
   nativeAssistant,
   nativeDirectory,
@@ -23,6 +24,359 @@ import {
 
 registerRoostNativeBackendSuite();
 describe('Production Roost dispatch projection', () => {
+  const toolAnswer = (count: number): SessionHistoryInput => ({
+    ...nativeAssistant('answer'),
+    userTurnId: 'question',
+    items: Array.from({ length: count }, (_, i) => ({
+      type: 'tool_call' as const,
+      toolCallId: `tool-${i}`,
+      title: 'Synthetic tool',
+      status: 'completed' as const,
+    })),
+  });
+
+  it.each([994, 2230])(
+    'persists completion and rebuilds fork dispatch with %i tool calls in one assistant turn',
+    async (count) => {
+      const fixture = await nativeFixture();
+      const { backend } = fixture;
+      await backend.appendHistoryTurn({ ...nativeUser('question'), status: 'handled', read: true });
+      // The smaller case overflows the derived batch only with the head and goal.
+      // The larger one spans several index writes even on a one-row page.
+      await backend.appendHistoryTurn(toolAnswer(count));
+      await backend.applyHistoryAction({ kind: 'finish-assistant', turnId: 'answer', endedAt: 42 });
+      await backend.appendHistoryTurn({ ...nativeUser('next'), status: 'seen', read: true });
+      await backend.flushLocalWrites();
+      const id = fixture.doc.sessionId;
+      await fixture.close();
+
+      const reopened = await nativeFixture(id);
+      const expected = [
+        expect.objectContaining({ id: 'question', status: 'handled' }),
+        expect.objectContaining({ id: 'answer', userTurnId: 'question', endedAt: 42 }),
+        expect.objectContaining({ id: 'next', status: 'seen' }),
+      ];
+      const noRepair = vi
+        .spyOn(RoostDispatchIndex.prototype, 'rebuild')
+        .mockRejectedValue(new Error('The incremental projection should survive reopen'));
+      expect(await reopened.backend.readDispatchHistory(['question'])).toEqual(expected);
+      noRepair.mockRestore();
+
+      // A fork copies the history and has to build its own local projection.
+      const snapshot = await reopened.backend.captureForkSnapshot();
+      const fork = await nativeFixture();
+      await fork.backend.importForkHistory(snapshot, snapshot.history);
+      const selected = await fork.backend.readDispatchSelection(
+        ['question'],
+        (rows) => rows.find((row) => row.status === 'seen')?.id
+      );
+      expect(selected.history).toEqual(expected);
+      expect(selected.turn).toMatchObject({ state: 'ready', turn: { id: 'next' } });
+      const output = await fork.backend.readTurnOutput('question');
+      expect(output.map((entry) => entry.id)).toEqual(['question', 'answer']);
+      expect(output.at(-1)?.items).toHaveLength(count);
+      await fork.backend.applyHistoryAction({
+        kind: 'user-status',
+        turnId: 'next',
+        status: 'canceled',
+      });
+      expect(await fork.backend.readDispatchHistory([])).toEqual([]);
+      expect(await reopened.backend.readDispatchHistory([])).toMatchObject([{ id: 'next' }]);
+    }
+  );
+
+  it('fences remaining tool-owner writes when a second builder replaces the checkpoint', async () => {
+    const owner = new Uint8Array(32).fill(7);
+    const client = new RoostNativeClient({
+      dbPath: join(nativeDirectory, 'dispatch-race.db'),
+      owner,
+      allowedOwners: [owner],
+      maxQueuedRequests: 32,
+      maxQueuedBytes: 8 * 1024 * 1024,
+    });
+    try {
+      await client.ready;
+      const stream = client.stream('dispatch-race');
+      const index = new RoostDispatchIndex(stream);
+      const successor = new RoostDispatchIndex(stream);
+      const rebuildEmpty = (target: RoostDispatchIndex) =>
+        target.rebuild(
+          0n,
+          0,
+          (async function* () {
+            yield [];
+          })(),
+          async () => {}
+        );
+      await rebuildEmpty(index);
+      const answer = toolAnswer(2230);
+      const plan = await index.plan(index.current()!, 1n, 1, [
+        {
+          position: 0,
+          after: dispatchEntry(answer),
+          inspection: inspectHistoryEntry(answer),
+          segments: [{ turnId: 'a'.repeat(32), segmentId: 'primary' }],
+        },
+      ]);
+
+      const table = 'lody_history_tool_owners_v1';
+      const write = stream.compareAndWriteIndex.bind(stream);
+      vi.spyOn(stream, 'compareAndWriteIndex').mockImplementation(
+        async (expected, changes, options) => {
+          const stored = await write(expected, changes, options);
+          if (stored && changes.some((put) => put.table === table && put.value !== null)) {
+            expect(await successor.checkpoint(0n, 0)).toBeUndefined();
+            expect(await successor.checkpoint(1n, 1)).toBeUndefined();
+            await rebuildEmpty(successor);
+          }
+          return stored;
+        }
+      );
+      await expect(index.commit(plan)).rejects.toMatchObject({ code: 'stale' });
+      const observer = new RoostDispatchIndex(stream);
+      expect(successor.current()).toBeDefined();
+      expect(await observer.checkpoint(0n, 0)).toEqual(successor.current());
+      expect(await stream.scanIndex(table, new Uint8Array(), 1n)).toEqual([]);
+    } finally {
+      await client.close();
+    }
+  });
+
+  function blockRepair(afterVerify = false) {
+    const held = createDeferred();
+    const release = createDeferred();
+    onTestFinished(() => release.resolve());
+    const wait = () => {
+      held.resolve();
+      return release.promise;
+    };
+    const rebuild = RoostDispatchIndex.prototype.rebuild;
+    const checkpoint = RoostDispatchIndex.prototype.checkpoint;
+    vi.spyOn(RoostDispatchIndex.prototype, 'checkpoint').mockImplementationOnce(async function (
+      this: RoostDispatchIndex,
+      ...args
+    ) {
+      await this.host.writeBatch([], {
+        indexPuts: [
+          {
+            table: 'lody_dispatch_checkpoint_v1',
+            key: new Uint8Array(),
+            value: Buffer.from('{bad'),
+          },
+        ],
+      });
+      this.forget();
+      return checkpoint.apply(this, args);
+    });
+    vi.spyOn(RoostDispatchIndex.prototype, 'rebuild').mockImplementationOnce(
+      function (this: RoostDispatchIndex, cursor, count, pages, verify) {
+        // A write can also arrive after verification, before the final marker CAS.
+        if (afterVerify)
+          return rebuild.call(this, cursor, count, pages, async () => {
+            await verify();
+            await wait();
+          });
+        async function* blocked() {
+          for await (const page of pages) {
+            yield page;
+            await wait();
+          }
+        }
+        return rebuild.call(this, cursor, count, blocked(), verify);
+      }
+    );
+    return { entered: held.promise, release: release.resolve };
+  }
+
+  it('releases readers when the owner closes during a shared rebuild', async () => {
+    const fixture = await nativeFixture();
+    await fixture.backend.appendHistoryTurn(nativeUser('question'));
+    const block = blockRepair();
+    const dispatch = fixture.backend.readDispatchHistory([]);
+    await block.entered;
+    const inspection = fixture.backend.readHistoryQuery();
+    const results = Promise.allSettled([dispatch, inspection]);
+    await fixture.backend.flushLocalWrites();
+    await fixture.close();
+    for (const result of await results) {
+      expect(result).toMatchObject({
+        status: 'rejected',
+        reason: expect.objectContaining({ message: expect.stringContaining('disposed') }),
+      });
+    }
+  });
+
+  it.each(['stop', 'interrupt', 'finish', 'error', 'stop before prompt'] as const)(
+    'releases the owned turn on %s while dispatch repair is unavailable',
+    async (outcome) => {
+      const { doc, backend, repo } = await nativeFixture(undefined, true);
+      const { sessionId } = doc;
+      const entered = createDeferred();
+      const answer = createDeferred<{ stopReason: string }>();
+      const resume = createDeferred();
+      const before = outcome === 'stop before prompt';
+      const stop = before || outcome === 'stop';
+      const cancel = stop || outcome === 'interrupt';
+      const events: string[] = [];
+      const f = inboxExecutionFixture(
+        async () => {
+          events.push('prompt');
+          entered.resolve();
+          return answer.promise;
+        },
+        undefined,
+        undefined,
+        sessionId
+      );
+      doc.waitUntilSynced = async () => true;
+      Object.assign(f.deps.workspaceDocument, {
+        repo,
+        getOrCreateSessionDoc: async () => doc,
+        sessions: new Map([[sessionId, doc]]),
+      });
+      f.client.cancel = async () => {
+        events.push('cancel');
+      };
+      f.deps.createAssistantEntryForTurn = async (_sid, _doc, turnId, _model, userTurnId) => {
+        await backend.openAssistantTurn({ turnId, userTurnId, timestamp: '2026-10-12T00:00:00Z' });
+      };
+      f.deps.recordChatFailure = async (_doc, reason, message) => {
+        await backend.appendHistoryTurn({
+          id: 'failure',
+          role: 'system',
+          timestamp: '2026-10-12T00:01:00Z',
+          fileDiff: [],
+          items: [{ type: 'system_notice', name: 'chat_failed', meta: { reason, message } }],
+        });
+      };
+      f.deps.turnFinalization.finalizeACPState = async (_sid, turnId) => {
+        if (turnId)
+          await backend.applyHistoryAction({ kind: 'finish-assistant', turnId, endedAt: 42 });
+      };
+      f.deps.observePromptContentForTurn = async () => true;
+      f.deps.hasPromptEventsForTurn = () => true;
+      if (before) {
+        const set = doc.setStatus.bind(doc);
+        vi.spyOn(doc, 'setStatus').mockImplementation(async (status) => {
+          await set(status);
+          if (status.type === 'running') {
+            entered.resolve();
+            await resume.promise;
+          }
+        });
+      }
+      let run: Promise<unknown> | undefined;
+      let repair: Promise<unknown> | undefined;
+      let release: (() => void) | undefined;
+      try {
+        const input = {
+          ...nativeUser('human-input'),
+          userId: 'user-1',
+          finished: true,
+          inputConfig: f.message.acpSessionConfig,
+        };
+        const pending = { ...nativeUser('pending'), status: 'seen' as const, read: true };
+        if (outcome === 'stop') {
+          // Exercise both the pending-ID scan and a terminal write outside the warm window.
+          await backend.importForkHistory(await backend.captureForkSnapshot(), [
+            input,
+            pending,
+            ...Array.from({ length: 41 }, (_, i) => ({
+              ...nativeUser('settled-' + i),
+              status: 'handled' as const,
+              read: true,
+            })),
+          ]);
+        } else await backend.appendHistoryTurn(input);
+        await f.accept();
+        run = f.service.continueSession(f.message);
+        await Promise.race([
+          entered.promise,
+          run.then(() => {
+            throw Error('Turn exited before fault');
+          }),
+        ]);
+        const turnId = f.service.getExecutionSnapshot(sessionId).activeTurnId!;
+        if (outcome !== 'stop') await backend.appendHistoryTurn(pending);
+        vi.spyOn(NodeLodyHistory.prototype, 'readVisiblePrimaries').mockRejectedValue(
+          Error('Stop and completion must not materialize the full history')
+        );
+        if (outcome === 'error') {
+          vi.spyOn(RoostDispatchIndex.prototype, 'checkpoint').mockRejectedValue(
+            Error('unreadable index')
+          );
+          await expect(backend.readDispatchHistory([])).rejects.toThrow('unreadable index');
+        } else {
+          const block = blockRepair(outcome === 'finish');
+          release = block.release;
+          repair =
+            outcome === 'finish'
+              ? backend.readHistoryQuery()
+              : backend.readDispatchHistory(['human-input']);
+          await Promise.race([
+            block.entered,
+            repair.then(() => {
+              throw Error('Rebuild did not start');
+            }),
+          ]);
+        }
+        if (cancel) {
+          const { machineId, workspaceId } = f.message;
+          expect(
+            await f.service.cancelSession({
+              type: 'session/cancel',
+              sessionId,
+              machineId,
+              workspaceId,
+              turnId,
+              cancelId: 'stop-1',
+              pauseInbox: stop,
+            })
+          ).toEqual({ success: true });
+        }
+        resume.resolve();
+        if (outcome === 'error') answer.reject(Error('Synthetic prompt failure'));
+        else answer.resolve({ stopReason: cancel ? 'cancelled' : 'end_turn' });
+        await run;
+        await f.service.drainInboxExecutions();
+        expect(events).toEqual(before ? [] : cancel ? ['prompt', 'cancel'] : ['prompt']);
+        expect(f.service.getExecutionSnapshot(sessionId).hasActiveTurn).toBe(false);
+        expect(f.store.inbox.activeExecution(f.message.workspaceId, sessionId)).toBeUndefined();
+        const status = cancel ? 'canceled' : outcome === 'error' ? 'failed' : 'handled';
+        expect(await backend.readTurn('human-input')).toMatchObject({
+          state: 'ready',
+          turn: { status },
+        });
+        expect(await backend.readTurn(turnId)).toMatchObject({
+          state: 'ready',
+          turn: { finished: true, endedAt: 42 },
+        });
+        expect((await doc.getMetaState())?.status?.type).toBe('idle');
+        expect(f.service.isInboxInputCanceled(sessionId, 'pending')).toBe(stop);
+        expect(f.service.isInboxInputCanceled(sessionId, 'queue-turn')).toBe(stop);
+        if (outcome === 'error')
+          expect(await backend.readTurn('failure')).toMatchObject({
+            state: 'ready',
+            turn: { items: [{ name: 'chat_failed' }] },
+          });
+        const queue = await doc.getMessageQueue();
+        expect(queue).toMatchObject([{ userTurnId: 'queue-turn' }]);
+        expect(Boolean(queue[0]?.paused)).toBe(stop);
+        release?.();
+        const terminal = expect.objectContaining({ id: 'human-input', status });
+        if (repair) expect(await repair).toContainEqual(terminal);
+        vi.restoreAllMocks();
+        expect(await backend.readDispatchHistory(['human-input'])).toContainEqual(terminal);
+      } finally {
+        resume.resolve();
+        release?.();
+        answer.resolve({ stopReason: 'end_turn' });
+        await Promise.allSettled([run, repair]);
+        await f.close();
+      }
+    }
+  );
+
   it('fences an index-only generation switch during positional hydration without caching the old page', async () => {
     const id = `native-position-pointer-${nextOrdinal()}`;
     const root = `lody-session:${id}`;
