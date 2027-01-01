@@ -4,7 +4,8 @@ EXTENDS Naturals
 \* acceptance and a second loss during repair. No network fairness.
 CONSTANTS TrustStash, TrustOldCut, SkipFlush, IgnoreRejection, LoseTail, ReplaySteer, IgnoreIntent, SkipSealed,
           TrustPlan, SkipSavedStop, SkipStartCheck, LoseInheritedStop,
-          ForgetCause, DropLateInput, RewriteSaved, DropLink, KeepOrphan
+          ForgetCause, DropLateInput, RewriteSaved, DropLink, KeepOrphan,
+          RetireFirst, SplitRetirement
 VARIABLES wake, primary, activationWrite, rpcResult, pc, transfer, written, verdict, ledger, result
 VARIABLES link, resume, retried, copies
 recovery == <<resume, retried, copies>>
@@ -62,10 +63,11 @@ Decide == /\ pc \in {"committed","exhausted","rejected"}
                         THEN "handled" ELSE "failed"
           /\ UNCHANGED <<link, recovery, wake, primary, activationWrite, rpcResult, transfer, written, ledger, result>>
 \* No live cleanup, provider callback, in-memory output or mandatory Stop.
-\* A published owner may still see a newer request or a Stop on startup.
+\* Local ordinary claims and published handoffs can both authorize recovery.
+Interrupted == transfer \in {"A","published","next-accepted"} /\ verdict = "none"
 Crash == /\ pc \in {"running","flushing","committed","lost-ack","exhausted","rejected","decided"}
          /\ pc' = "reopened"
-         /\ wake' \in (IF transfer \in {"published","next-accepted"} /\ verdict = "none"
+         /\ wake' \in (IF Interrupted
                        THEN {"owner","newer","pending-stop","stop"} ELSE {"none"})
          /\ UNCHANGED <<link, recovery, primary, activationWrite, rpcResult, transfer, written, verdict, ledger, result>>
 \* A user request can win at any suspension point. A marker seen before
@@ -85,20 +87,21 @@ ApplyStop == /\ pc \in {"reopened","written"} \cup Planning /\ wake = "pending-s
 \* may remain missing forever, even after its claim has been retired.
 Recover == /\ pc = "reopened"
            /\ ~(LoseTail /\ transfer = "published" /\ verdict = "none")
-           /\ resume' = (transfer \in {"published","next-accepted"} /\ verdict = "none")
+           /\ resume' = Interrupted
            /\ pc' \in CASE ReplaySteer /\ ledger = "applied" -> {"replayed"}
-                          [] transfer = "A" /\ verdict = "none" -> {"ordinary"}
-                          [] resume' -> {"waiting","recovered"}
+                          [] resume' /\ transfer # "A" -> {"waiting","recovered"}
                           [] OTHER -> {"recovered"}
            /\ verdict' = IF verdict = "none" /\ transfer # "A" THEN "canceled" ELSE verdict
            /\ UNCHANGED <<wake, fixed, ledger, result, link, retried, copies>>
 Arrive == /\ pc = "waiting" /\ pc' = "recovered"
           /\ resume' = (resume /\ ~DropLateInput)
           /\ UNCHANGED <<wake, retried, copies, snapshot>>
-\* One more failure after the SQLite decision, during planning or after
-\* the continuation committed. A committed ID survives a lost receipt.
+\* A handoff has a durable interruption receipt. An ordinary turn has
+\* only its claim until the continuation commits. Its stable ID survives
+\* a lost receipt or a crash between saving the primary and activation.
 Reopen == /\ pc \in {"recovered","planned","written"} /\ resume /\ ~retried
-          /\ pc' = "recovered" /\ retried' = TRUE /\ resume' = ~ForgetCause
+          /\ pc' = "recovered" /\ retried' = TRUE
+          /\ resume' = IF transfer = "A" THEN verdict = "none" ELSE ~ForgetCause
           /\ UNCHANGED <<wake, copies, snapshot>>
 Eligible == wake \in {"owner","stale"}
 Repair == /\ pc \in {"decided","recovered"}
@@ -108,16 +111,24 @@ Repair == /\ pc \in {"decided","recovered"}
           /\ ledger' = IF ledger = "applied" /\ ~(SkipSealed /\ transfer = "next-accepted")
                        THEN verdict ELSE ledger
           /\ link' = IF link = "legacy" /\ ~KeepOrphan THEN "bound" ELSE link
-          /\ result' = IF transfer = "accepted" THEN "active" ELSE verdict
-          /\ UNCHANGED <<wake, fixed, verdict, recovery>>
+          /\ verdict' = IF Interrupted /\ transfer = "A" /\ (pc' = "done" \/ RetireFirst)
+                        THEN "canceled" ELSE verdict
+          /\ result' = IF transfer = "accepted" \/ verdict' = "none" THEN "active" ELSE verdict'
+          /\ UNCHANGED <<wake, fixed, recovery>>
 Write == /\ pc = "planned" /\ pc' = "written" /\ copies' = copies + 1
          /\ UNCHANGED <<wake, resume, retried, snapshot>>
+\* A bound ordinary input and its original reply retire as one pair.
+\* TurnSettlement refines the retained decision and primary repair here.
+Retire == /\ pc = "written" /\ transfer = "A" /\ verdict = "none"
+          /\ verdict' = "canceled"
+          /\ result' = IF SplitRetirement THEN "active" ELSE "canceled"
+          /\ UNCHANGED <<pc, wake, recovery, link, fixed, ledger>>
 \* An input written after Stop cannot lift it. The eligibility sampled
 \* here records the admission decision, not permission to start later.
 InboxAllows == wake \notin {"newer","stop"}
 \* A saved primary can be found before the startup Stop reaches SQLite.
 \* Check its source marker too, without holding admission while waiting.
-Admit == /\ pc = "written"
+Admit == /\ pc = "written" /\ verdict # "none"
          /\ (wake # "pending-stop" \/ IgnoreIntent \/ (SkipSavedStop /\ retried))
          /\ resume' = InboxAllows
          /\ pc' = IF resume' \/ TrustPlan THEN "admitted" ELSE "done"
@@ -126,7 +137,7 @@ Submit == /\ pc = "admitted"
           /\ pc' = IF InboxAllows \/ SkipStartCheck \/ (LoseInheritedStop /\ wake = "stop")
                    THEN "continued" ELSE "done"
           /\ UNCHANGED <<wake, recovery, snapshot>>
-Dispatch == Write \/ Admit \/ Submit
+Dispatch == Write \/ Retire \/ Admit \/ Submit
 Next == Offer \/ Recheck \/ Steer \/ Returned \/ Drain \/ Retry \/ Decide \/ Crash
         \/ Intent \/ ApplyStop \/ Recover \/ Arrive \/ Reopen \/ Repair \/ Dispatch \/ UNCHANGED vars
 Spec == Init /\ [][Next]_vars
@@ -142,7 +153,8 @@ Settled == pc \in {"done", "continued"}
 SteerOutcome == Settled /\ transfer # "A" => ledger = verdict /\ verdict # "none"
 AdmissionCurrent == pc = "admitted" => resume
 UserWins == Settled => ((pc = "continued") <=> Eligible)
-RestartSettles == /\ (pc = "reopened" /\ transfer # "A") ~> (pc = "waiting" \/ Settled)
+OrdinaryClosed == Settled /\ transfer = "A" /\ verdict = "canceled" => result = "canceled"
+RestartSettles == /\ (pc = "reopened") ~> (pc = "waiting" \/ Settled)
                   /\ (pc = "recovered") ~> Settled
 ConfirmedSurvives == (verdict = "handled") ~> (result = "handled" /\ link = "bound")
 ====

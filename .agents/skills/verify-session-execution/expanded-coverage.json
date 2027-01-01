@@ -1,6 +1,6 @@
 {
   "system": "Session Inbox delivery, admission, submission, continuation scheduling and turn settlement",
-  "syncCommit": "4f12397647e6eb9510bec1411185b0af8a7ba3b3",
+  "syncCommit": "e996b1e2865eef43d66a2b0d62c60517064dd838",
   "sources": [
     {
       "path": "apps/cli/src/session/session-dispatch-logic.ts",
@@ -12,7 +12,7 @@
     },
     {
       "path": "apps/cli/src/session/session-execution-service.ts",
-      "sha256": "22341c40f578f205dca38afc8c6350dfa270cdb1a2dbd9eb5592541afa7120bd"
+      "sha256": "d4e91855a64fbe14f621aa3b35d7abcc898eb503d8979524571d9c87ce4729f0"
     },
     {
       "path": "apps/cli/src/session/turn-history-gate.ts",
@@ -24,7 +24,7 @@
     },
     {
       "path": "apps/cli/src/orchestration/inbox/sqlite.ts",
-      "sha256": "87a0fe2e65d536ada4de52a9cc1486ff1fb8e0c3de870ddab9413a822aa0d897"
+      "sha256": "9c3d7e37f77a98f564ddc47d4f580e55d4d09a602740d839fa537b7d7789c946"
     },
     {
       "path": "apps/cli/src/orchestration/inbox/rules.ts",
@@ -152,7 +152,7 @@
     },
     {
       "path": "apps/cli/src/orchestration/inbox/legacy.ts",
-      "sha256": "5f1d326e7ff8d79d0dfc7839164857e66150bf0a43336cf25110276757607a5f"
+      "sha256": "7d52c1073f91678368b5fc9cb067f27a5829709e74913b19dcde27d65463d91c"
     },
     {
       "path": "apps/cli/src/orchestration/inbox/close-owner.ts",
@@ -280,7 +280,7 @@
     },
     {
       "path": "apps/cli/tests/roost-session-backend-contract-queries-part-2.test.ts",
-      "sha256": "9a6fc07277906d6a44139b08b1ad71dd92f0765bbb7adeffa3fed1e9f3e5b06d"
+      "sha256": "a5a7be6a060f0bd5416db29e70a5c67c1f4628f2a7a78060e525e7121b62b97f"
     },
     {
       "path": "apps/cli/tests/roost-session-backend-test-helpers.ts",
@@ -292,7 +292,7 @@
     },
     {
       "path": "specs/interrupted-turn-continuation.md",
-      "sha256": "ef2df68c1bff4e5d88921dd275c1f8a7eb81bb8e9895af5f2838743125a7503f"
+      "sha256": "3584df87edc9dccd5276e9518c673cdc940af22c8dda8aba5c39e4514f552df0"
     },
     {
       "path": "apps/cli/src/lib/loro/session-agent-writes.ts",
@@ -310,7 +310,7 @@
     "busyScan": "Two pending records, one shared writer lock, native attempts per scan, deferred retry, eventual unlock, explicit admission and scope closure; no numeric duration in TLA. TestClock/native SQLite checks real delay/cancellation. The original single-call busy_timeout remains 5000 ms.",
     "turnSettlement": "One input and reply with independent arrival, one optional Stop, one optional callback, an existing primary verdict or none, a possible successor and one failed write. The projection stays healthy, unavailable or blocked. A Steer projection, failure notice and retirement can complete separately.",
     "turnHandoff": "One stable execution with up to two accepted Steers and one unrelated successor. Delivery, transfer, visible publication, Stop admission and signaling, user verdicts and reply dispositions can interleave. A delayed request can outlive the execution. The separate Lean proof abstracts fresh pairs as consecutive ordinals.",
-    "turnRecovery": "One post-Stop offer, a saved or failed activation, one handoff and a possible second Steer acceptance. The primary may be absent or on either side of a changing Stop boundary. Two output chunks cover first creation, an existing prefix and a completed drain. Recovery permits a missing or late successor, a second loss before admission, and an intervening Stop or newer receipt through submission."
+    "turnRecovery": "One post-Stop offer, a saved or failed activation, an ordinary interrupted prompt or a handoff with a possible second Steer acceptance. The primary may be absent or on either side of a changing Stop boundary. Two output chunks cover first creation, an existing prefix and a completed drain. Recovery permits a missing or late successor, a second loss before admission, and an intervening Stop or newer receipt through submission."
   },
   "assumptions": [
     "Execution host handoff occurs only after the prior physical host lease/process-exit barrier. This barrier is assumed, not produced by tests.",
@@ -362,8 +362,9 @@
     "NoReplay": "An applied Steer is never resubmitted. Recovery writes at most one continuation, even if the first write loses its receipt.",
     "SteerOutcome": "Retirement preserves delivery and records the effective Steer result.",
     "AdmissionCurrent": "Admission checks the current Stop and latest input even if the system already planned or wrote a continuation.",
-    "UserWins": "Only the interrupted published owner can continue. A pending matching marker before planning or on rediscovery, a committed Stop, or a newer receipt before submission takes precedence. An unrelated old Stop leaves the owner eligible.",
-    "RestartSettles": "Local recovery after Steer reaches settlement or retains a wait for the missing primary. Once the primary is available, recovery settles even after a second loss.",
+    "UserWins": "Only the interrupted ordinary owner or a published successor can continue. A pending matching marker before planning or on rediscovery, a committed Stop, or a newer receipt before submission takes precedence. An unrelated old Stop leaves the owner eligible.",
+    "OrdinaryClosed": "After ordinary recovery settles, the interrupted input and original reply are both closed. A failed continuation write leaves the original claim in place.",
+    "RestartSettles": "Ordinary or Steer recovery reaches settlement or retains a wait for the missing primary. Once the primary is available, recovery settles even after a second loss.",
     "ConfirmedSurvives": "A confirmed result remains observable with its input link after loss of the finish marker."
   },
   "actions": {
@@ -384,7 +385,8 @@
     "FailWrite/Repair/Retire/ProjectSteer/Notify/Ack": "SessionExecutionService.applyTurnDecisions uses generation-checked primary results and pendingDispatchPatch under the rewrite lease. Live completion and repair share planInputSettlement and terminalDispatchPatch. InboxSqlite.acknowledgeTurn removes the exact decision after pair, metadata, Steer and notice reconciliation.",
     "Offer/Recheck": "dispatchUserTurn relies on offerRpcTurn, acceptInboxHumanInput and canStageRpcInput. Roost classifies the primary at the Stop boundary. InboxSqlite.accept validates the observation. A saved activation can wake an idle watcher after a rejected offer.",
     "Returned/Drain/Retry/Decide": "SessionExecutionService.finishPrompt drains MessageHandler.finalizeACPState before deciding success. Both ACP history paths pass the captured userTurnId to the first Roost write even when the reply open failed or timed out. A retained decision can repair a missing local link in the same generation.",
-    "Crash/Recover/Arrive/Reopen/Repair": "InboxSqlite.activate releases the old owner. interruptHandoff commits resume_after with the canceled successor. reconcileSteerHistory handles acceptance before adoption. applyTurnDecisions checks the persisted cause, matching owner and settled input on every reopen and after late delivery.",
+    "Crash/Recover/Arrive/Reopen/Repair": "InboxSqlite.activate releases the old owner. interruptTurn records a matching submitted pair. Only the published handoff carries resume_after. An ordinary prompt retains its claim until the stable continuation is durable or ruled out. reconcileSteerHistory handles acceptance before adoption. applyTurnDecisions checks the persisted cause, matching owner and settled input on every reopen and after late delivery.",
+    "Retire": "After saving or rediscovering the ordinary continuation, continueInterruptedTurn records the released pair in the Inbox. repairTurnHistory closes it without authorizing another prompt. A failed RPC recovery attempt defers execution.",
     "Intent/ApplyStop/Write/Admit/Submit": "continueInterruptedTurn checks the claim and original Stop before writing a stable ID. acceptPublishedInput rechecks the original marker on rediscovery. InboxSqlite checks the original receipt and newer requests across users at admission and submission. A Stop on the released reply reaches its direct continuation until submission."
   },
   "syncWorkingTree": false

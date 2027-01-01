@@ -332,14 +332,15 @@ async function replay(status, order, newer, prior) {
         try {
           const edge = inbox.pendingTurns('s').at(-1);
           assert.equal(edge.continuedBy, 'C', 'DurableTransfer: missing tail edge');
-          assert.equal(previous.interruptHandoff(edge), undefined, 'Old owner retired the tail');
-          assert.equal(inbox.interruptHandoff({ ...edge, generation: 'other' }), undefined);
+          const target = { ...edge, inputId: edge.continuedBy };
+          assert.equal(previous.interruptTurn(target), undefined, 'Old owner retired the tail');
+          assert.equal(inbox.interruptTurn({ ...target, generation: 'other' }), undefined);
           // Only the schedule that published C can inherit A's activation.
-          const tail = inbox.interruptHandoff(edge, newer ? 'A' : null);
+          const tail = inbox.interruptTurn(target, newer ? 'A' : null);
           assert.equal(tail?.status, 'canceled', 'InterruptedHandoff: unresolved submitted tail');
           assert.equal(tail.inputId, 'C');
           assert.equal(inbox.inputCanceled('w', 's', 'C'), false, 'Invented a user Stop');
-          assert.equal(inbox.interruptHandoff(edge), undefined);
+          assert.equal(inbox.interruptTurn(target), undefined);
           assert.equal(sql.begin({ ...input, inputId: 'C' }, 'again', 'replacement'), false);
           await inbox.close();
           db.close();

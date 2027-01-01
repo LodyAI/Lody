@@ -31,7 +31,8 @@ def check_turn_mutations(java,jar,skill,out,results,module='TurnSettlement'):
             ('SkipStartCheck','UserWins',12),('LoseInheritedStop','UserWins',12),
             ('ForgetCause','UserWins',12),('DropLateInput','UserWins',12),
             ('RewriteSaved','NoReplay',12),('DropLink','FirstWriteLinked',12),
-            ('KeepOrphan','AnswerLinked',12)]}[module]
+            ('KeepOrphan','AnswerLinked',12),('RetireFirst','UserWins',12),
+            ('SplitRetirement','OrdinaryClosed',12)]}[module]
  for switch,prop,code in variants:
   broken=config.replace(switch+' = FALSE',switch+' = TRUE')
   if switch=='SplitBinding':
@@ -66,8 +67,8 @@ def native_recovery(root,out,required):
  # Reject skipped cases and a filter that silently stopped selecting one of the paths.
  expected={'requires the last ACP batch':6,'recovers a published Steer':6,
            'retires a Steer interrupted':3,'preserves the exact chain':1,'keeps a post-Stop RPC':2,
-           'continues an ordinary interrupted input':1,'retains the input link':4,
-           'rejects a continuation':4,'preserves interrupted handoff intent':7,**extra}
+           'continues an ordinary interrupted input':6,'retains the input link':4,
+           'rejects a continuation':8,'preserves interrupted handoff intent':7,**extra}
  titles={t['title'] for t in tests}
  missing=[title for title,n in expected.items() if sum(t.startswith(title) for t in titles)<n]
  ok=run.returncode==0 and not missing and all(t['status']=='passed' for t in tests)
