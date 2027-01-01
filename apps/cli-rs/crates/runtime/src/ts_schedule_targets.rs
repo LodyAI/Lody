@@ -403,7 +403,20 @@ pub(crate) fn apply_scheduled_message_to_prepared_turn(
         return Err("SESSION_UNAVAILABLE");
     }
 
-    let authored_prompt = msg_obj.get("prompt").and_then(Value::as_str).unwrap_or("");
+    let mut authored_parts: Vec<&str> = Vec::new();
+    for block in blocks {
+        if block.get("type").and_then(Value::as_str) == Some("text")
+            && let Some(raw_text) = block.get("text").and_then(Value::as_str)
+        {
+            authored_parts.push(raw_text);
+        }
+    }
+    let authored_from_blocks = authored_parts.join("\n");
+    let authored_prompt = if !authored_from_blocks.is_empty() {
+        authored_from_blocks.as_str()
+    } else {
+        msg_obj.get("prompt").and_then(Value::as_str).unwrap_or("")
+    };
     let role_prefix = msg_obj.get("rolePromptPrefix").and_then(Value::as_str);
     let composed_prompt = compose_schedule_prompt(agent_prompt, role_prefix, authored_prompt);
 
@@ -763,6 +776,43 @@ mod row56_tests {
         assert_eq!(
             apply_scheduled_message_to_prepared_turn(&mut prepared, &msg_ok, None, "m1", false),
             Ok(())
+        );
+    }
+
+    #[test]
+    fn scheduled_message_preserves_input_blocks_text_with_agent_prompt_and_role_prefix() {
+        let msg = json!({
+            "inputBlocks": [
+                { "type": "text", "text": "First scheduled line" },
+                { "type": "text", "text": "Second scheduled line" }
+            ],
+            "rolePromptPrefix": "ROLE_PREFIX"
+        });
+        let mut prepared = json!({ "userTurn": { "inputConfig": {} } });
+        assert_eq!(
+            apply_scheduled_message_to_prepared_turn(
+                &mut prepared,
+                &msg,
+                Some("SYS_AGENT_PREFIX"),
+                "m1",
+                false
+            ),
+            Ok(())
+        );
+        let composed = prepared["userTurn"]["inputConfig"]["prompt"]
+            .as_str()
+            .expect("composed prompt");
+        assert!(
+            composed.contains("SYS_AGENT_PREFIX"),
+            "missing agent prompt: {composed}"
+        );
+        assert!(
+            composed.contains("ROLE_PREFIX"),
+            "missing role prefix: {composed}"
+        );
+        assert!(
+            composed.contains("First scheduled line\nSecond scheduled line"),
+            "user scheduled message text must not be dropped when agent/role prompt is set: {composed}"
         );
     }
 
