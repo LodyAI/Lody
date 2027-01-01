@@ -382,10 +382,10 @@ async fn handle_session_control(
             req_type.as_str(),
             "session/steer" | "session/status" | "session/cli-history" | "session/history"
         );
-    if payload.get("workspaceId").and_then(Value::as_str) == Some("local")
-        && !session_id_str.trim().is_empty()
-        && local_alias_op
-    {
+    let is_local_alias_req = payload.get("workspaceId").and_then(Value::as_str) == Some("local")
+        || (payload.get("workspaceId").is_none()
+            && payload.get("localOnly").and_then(Value::as_bool) == Some(true));
+    if is_local_alias_req && !session_id_str.trim().is_empty() && local_alias_op {
         if payload
             .get("machineId")
             .is_some_and(|mid| mid != st.machine_id.as_str())
@@ -419,13 +419,17 @@ async fn handle_session_control(
             Ok(None) => {}
         }
     }
-    let workspace_id = WorkspaceId(
-        payload
-            .get("workspaceId")
-            .and_then(Value::as_str)
-            .unwrap_or("local")
-            .to_string(),
-    );
+    let workspace_id = if req_type == "session/archive" {
+        optional_workspace_id(&payload)
+    } else {
+        WorkspaceId(
+            payload
+                .get("workspaceId")
+                .and_then(Value::as_str)
+                .unwrap_or("local")
+                .to_string(),
+        )
+    };
     let user_id = payload
         .get("userId")
         .and_then(Value::as_str)
@@ -574,7 +578,7 @@ async fn handle_session_control(
                 .map(ToOwned::to_owned);
             let custom_acp = parse_custom_acp(acp_cfg);
             let cmd = AppCommand::SendChat {
-                workspace_id,
+                workspace_id: workspace_id.clone(),
                 session_id,
                 turn_id,
                 custom_acp,
@@ -585,13 +589,19 @@ async fn handle_session_control(
             };
             let res = tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await;
             match res {
-                Ok(Ok(_)) => session_control_ok(
-                    &headers,
-                    &[
-                        json!({ "type": "session/chat_ack", "sessionId": session_id_str, "userTurnId": turn_id_str }),
-                        json!({ "type": "session/chat_response", "sessionId": session_id_str, "userTurnId": turn_id_str, "success": true }),
-                    ],
-                ),
+                Ok(Ok(AppResponse::SessionAccepted {
+                    session_id,
+                    turn_id,
+                })) if session_id.0 == session_id_str && turn_id.0 == turn_id_str => {
+                    session_control_ok(
+                        &headers,
+                        &[
+                            json!({ "type": "session/chat_ack", "workspaceId": workspace_id.0, "sessionId": session_id_str, "userTurnId": turn_id_str }),
+                            json!({ "type": "session/chat_response", "workspaceId": workspace_id.0, "sessionId": session_id_str, "userTurnId": turn_id_str, "success": true }),
+                        ],
+                    )
+                }
+                Ok(Ok(_)) => session_control_err(&headers, "Session chat admission unconfirmed"),
                 Ok(Err(e)) => session_control_port_err(&headers, &e),
                 Err(e) => session_control_err(&headers, &e.to_string()),
             }
@@ -713,9 +723,8 @@ async fn handle_session_control(
             }
         }
         "session/archive" => {
-            let archive_ws = optional_workspace_id(&payload);
             let cmd = AppCommand::ArchiveSession {
-                workspace_id: archive_ws,
+                workspace_id,
                 session_id,
             };
             let res = tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await;

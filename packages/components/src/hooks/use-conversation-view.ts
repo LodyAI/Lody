@@ -311,14 +311,15 @@ function indexRowsStore(view: ConversationView, includeSummary: boolean): IndexR
 }
 
 /**
- * Loaded index rows, refreshed by reported identities. Business consumers can
- * omit prose summaries so text deltas do not rebuild their history snapshot.
+ * Index rows refreshed by reported identities. Omit summaries to ignore prose
+ * deltas. A loaded-only consumer shares the same rows without requesting older pages.
  */
 export function useConversationIndexRows(
   view: ConversationView | null | undefined,
-  options: { includeSummary?: boolean; enabled?: boolean } = {}
+  options: { includeSummary?: boolean; enabled?: boolean; directory?: 'complete' | 'loaded' } = {}
 ): readonly TurnIndexRow[] {
   const includeSummary = options.includeSummary !== false;
+  const complete = options.directory !== 'loaded';
   const enabled = options.enabled !== false;
   const store = useMemo(
     () => (view ? indexRowsStore(view, includeSummary) : undefined),
@@ -339,10 +340,10 @@ export function useConversationIndexRows(
     return rows;
   }, [store, enabled]);
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled || !complete) return;
     const directory = view?.acquireDirectory?.();
     return () => directory?.release();
-  }, [view, enabled]);
+  }, [view, enabled, complete]);
   return useSyncExternalStore(subscribe, read, read);
 }
 

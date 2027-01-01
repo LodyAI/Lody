@@ -2777,3 +2777,92 @@ it('clamps directory page requests to reader.maxDirectoryPageLimit and seeks wit
     view.dispose();
   }
 });
+
+it('propagates read scalar transitions on cursor directory refreshes without re-hydrating', async () => {
+  let readFlag = false;
+  let notifyChange: (() => void) | null = null;
+  let readTurnCalls = 0;
+  const makeRow = (): SessionDirectoryRow => ({
+    turnId: 'u-1',
+    state: 'ready',
+    scalars: {
+      id: 'u-1',
+      role: 'user',
+      timestamp: '2027-01-01T00:00:00.000Z',
+      read: readFlag,
+    },
+    itemCount: 1,
+    planCount: 0,
+  });
+  const makePage = () => ({
+    rows: [makeRow()],
+    hasMoreOlder: false,
+    cursor: null,
+  });
+
+  const reader: SessionHistoryReader = {
+    count: async () => 1,
+    readAt: async () => {
+      throw new Error('unexpected readAt');
+    },
+    readTurn: async (id) => {
+      readTurnCalls += 1;
+      return {
+        state: 'ready',
+        turn: {
+          id,
+          role: 'user',
+          timestamp: '2027-01-01T00:00:00.000Z',
+          read: readFlag,
+          items: [{ type: 'text', text: 'queued prompt' }],
+        } as SessionTurn,
+      };
+    },
+    readRange: async () => {
+      throw new Error('unexpected readRange');
+    },
+    readDirectory: async () => makePage().rows,
+    readAll: async () => [],
+    readTurnOutput: async () => [],
+    readLatestDirectoryPage: async () => makePage(),
+    readOlderDirectoryPage: async () => ({ rows: [], hasMoreOlder: false, cursor: null }),
+    observe: (listener) => {
+      notifyChange = () => listener({ kind: 'structure' });
+      const page = makePage();
+      return {
+        initial: Promise.resolve(page.rows),
+        initialPage: Promise.resolve(page),
+        unsubscribe: () => {
+          notifyChange = null;
+        },
+      };
+    },
+  };
+
+  const idle = createManualIdle();
+  const view = createConversationViewFromReader(reader, {
+    sessionId: FIXTURE_SESSION_ID,
+    tailKeep: 0,
+    maxHydrated: 4,
+    scheduleIdle: idle.scheduleIdle,
+    yieldToEventLoop: () => Promise.resolve(),
+  });
+  try {
+    await flushReaderChanges();
+    idle.runAll();
+    await view.ready;
+    expect(view.index(0)?.read).toBe(false);
+    const versionBefore = view.version;
+
+    readFlag = true;
+    notifyChange?.();
+    await flushReaderChanges();
+    idle.runAll();
+
+    expect(view.index(0)?.read).toBe(true);
+    expect(view.version).toBeGreaterThan(versionBefore);
+    expect(readTurnCalls).toBe(0);
+  } finally {
+    view.dispose();
+  }
+});

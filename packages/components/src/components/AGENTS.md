@@ -34,7 +34,7 @@ Parent/child scopes apply. `CLAUDE.md` symlinks here; edit `AGENTS.md` only.
   on reselection. Browser `/chat` links retain native modified-click, middle-click and
   context-menu actions without switching the source page. Electron Cmd-click
   (Ctrl-click on Windows/Linux) and context menus open native workspace windows.
-- Full-width sidebar stays mounted/inert with scroll. Cmd+B animates content width
+- Full-width sidebar stays mounted/inert with scroll. Cmd+B slides the sidebar
   (zero under reduced motion); hidden eager-sync/keyboard-nav pauses. Compact/settings
   remounts restore scroll. Compact nav is modal: inert content, restore focus,
   nested Escape first. [Spec](../../../../specs/desktop-windows.md). It opens only once

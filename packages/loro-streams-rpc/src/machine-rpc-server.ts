@@ -48,15 +48,19 @@ import type {
   AgentConfigControlOperation,
   AgentConfigControlResult,
   AgentConfigRpcResult,
+  MachineBotRequestsRemoteControlResponse,
+  MachineBotRequestsSealedOperation,
   MachineBotTriggersRemoteControlResponse,
   MachineBotTriggersSealedOperation,
   MachineGitHostControlOperation,
   MachineGitHostControlResult,
   MachineGitHostRemoteControlResponse,
+  SessionBotRequestsResponse,
   SessionBotTriggersResponse,
   SorbetRemoteControlResponse,
 } from '@lody/shared';
 import {
+  MachineBotRequestsSealedOperationSchema,
   MachineBotTriggersSealedOperationSchema,
   MachineGitHostControlOperationSchema,
 } from '@lody/shared';
@@ -140,6 +144,7 @@ import type {
   PreviewTargetApproval,
   SessionCancelResponse,
   SessionTerminateResponse,
+  SessionDispatchTurnInput,
   SessionDispatchTurnResponse,
   SessionHistoryReadResponse,
   SessionHistoryReadQuery,
@@ -317,6 +322,7 @@ const REDACTED_SEALED_CONTROL_LABELS: Record<SealedControlRpcMethod, string> = {
   'machine/sorbet-control': '[REDACTED SORBET CONTROL]',
   'machine/git-host-control': '[REDACTED GIT HOST CONTROL]',
   'machine/bot-triggers': '[REDACTED BOT TRIGGERS]',
+  'machine/bot-requests': '[REDACTED BOT REQUESTS]',
 };
 
 const redactRpcRequestForLog = (raw: unknown): unknown => {
@@ -519,6 +525,14 @@ type RpcServerDeps = {
       readonly signal: AbortSignal;
     }
   ) => Promise<SessionBotTriggersResponse>;
+  controlBotRequests?: (
+    operation: MachineBotRequestsSealedOperation,
+    meta: {
+      readonly requestId: string;
+      readonly runtimeNonce: string;
+      readonly signal: AbortSignal;
+    }
+  ) => Promise<SessionBotRequestsResponse>;
   /** Absent in an encrypted workspace, whose signed channel is the only remote route. */
   controlAgentConfig?: (
     operation: AgentConfigControlOperation
@@ -654,14 +668,7 @@ type RpcServerDeps = {
    * agent turn inside this handler (it would pin a control-lane slot for the
    * turn duration).
    */
-  dispatchSessionTurn?: (args: {
-    sessionId: SessionId;
-    userTurnId: string;
-    userId: string;
-    timestamp: string;
-    inputOrigin?: 'human' | 'agent';
-    inputConfig: SessionTurnInputConfig;
-  }) => Promise<SessionDispatchTurnResponse>;
+  dispatchSessionTurn?: (args: SessionDispatchTurnInput) => Promise<SessionDispatchTurnResponse>;
   /** Encrypted Roost-backed logical history access for remote renderers. */
   /** Ordinary cloud reads need an online, operation-bound control-plane verdict. */
   authorizeSessionHistoryRead?: (args: {
@@ -1632,6 +1639,21 @@ export class LoroStreamsMachineRpcServer {
             params: request.params,
             parseOperation: (raw) => MachineBotTriggersSealedOperationSchema.parse(raw),
             execute: this.deps.controlBotTriggers,
+            signal,
+          });
+          await appendResultResponse(request.replyTo, request.id, request.method, response);
+          return;
+        }
+        case 'machine/bot-requests': {
+          if (!this.deps.controlBotRequests) {
+            throw new Error('Bot request remote control unavailable.');
+          }
+          const response = await this.handleSealedControlRequest({
+            method: 'machine/bot-requests',
+            label: 'Bot requests',
+            params: request.params,
+            parseOperation: (raw) => MachineBotRequestsSealedOperationSchema.parse(raw),
+            execute: this.deps.controlBotRequests,
             signal,
           });
           await appendResultResponse(request.replyTo, request.id, request.method, response);
@@ -3179,6 +3201,7 @@ export class LoroStreamsMachineRpcServer {
       | SorbetRemoteControlResponse
       | MachineGitHostRemoteControlResponse
       | MachineBotTriggersRemoteControlResponse
+      | MachineBotRequestsRemoteControlResponse
       | AgentConfigRpcResult
       | MachineRestartResponse
       | MachineUpgradeResponse

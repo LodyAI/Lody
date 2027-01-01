@@ -4950,6 +4950,7 @@ export function LoroAppSidebar({
     specialistBots,
     specialistBotItems,
     sharedBotItems,
+    colleagueBotItems,
     navigation: botNavigation,
   } = useWorkspaceBots({
     enabled: botModeEnabled,
@@ -6576,6 +6577,7 @@ export function LoroAppSidebar({
             <SidebarSpecialistBotsSection
               items={specialistBotItems}
               sharedItems={sharedBotItems}
+              colleagueItems={colleagueBotItems}
               selectedSessionId={selectedBotId}
               onSelectBot={(botId) => {
                 if (!workspaceSlug) return;
