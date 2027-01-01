@@ -2,12 +2,13 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lody_ports::attachments::is_safe_session_file_segment;
 use lody_ports::{
-    ClockPort, IdGeneratorPort, LocalImageSource, LocalWorkspacesPort, PortError, PortErrorKind,
-    PortResult, PrepareAttachmentRequest, PrepareLocalImageRequest, PreparedAttachmentResult,
-    PreparedSessionImage, ResolveLocalAttachmentRequest, ResolveLocalImageRequest,
-    ResolvedLocalAttachment, SESSION_FILE_MAX_COUNT, SESSION_FILE_MAX_SIZE_BYTES,
-    SESSION_IMAGE_MAX_SIZE_BYTES, SESSION_LOCAL_IMAGE_MAX_SIZE_BYTES, SendLocalFilesRequest,
-    SentLocalFileRecord, SessionAttachmentPort, SessionImageMime, WorkspaceId,
+    ClockPort, IdGeneratorPort, ImageSniffOutcome, LocalImageSource, LocalWorkspacesPort,
+    PortError, PortErrorKind, PortResult, PrepareAttachmentRequest, PrepareLocalImageRequest,
+    PreparedAttachmentResult, PreparedSessionImage, ResolveLocalAttachmentRequest,
+    ResolveLocalImageRequest, ResolvedLocalAttachment, SESSION_FILE_MAX_COUNT,
+    SESSION_FILE_MAX_SIZE_BYTES, SESSION_IMAGE_MAX_SIZE_BYTES, SESSION_LOCAL_IMAGE_MAX_SIZE_BYTES,
+    SendLocalFilesRequest, SentLocalFileRecord, SessionAttachmentPort, SessionImageMime,
+    WorkspaceId,
 };
 use parking_lot::RwLock;
 use sha2::{Digest, Sha256};
@@ -75,6 +76,97 @@ impl LocalSessionAttachmentStore {
 
     pub(crate) fn root_dir(&self) -> PathBuf {
         self.data_dir.read().clone()
+    }
+
+    /// Reads local images stored by the Stable Node CLI under
+    /// `<data_dir>/session-files/<workspaceId>/<sessionId>/image-<localImageId>.imagemeta`.
+    fn resolve_stable_legacy_local_image(
+        &self,
+        workspace_id: &WorkspaceId,
+        candidate_sids: &[String],
+        safe_image_id: &str,
+    ) -> Option<PathBuf> {
+        use std::io::Read as _;
+
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct StableLocalImageRecord {
+            version: u32,
+            path: String,
+            image: StableLocalImageMeta,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct StableLocalImageMeta {
+            machine_id: Option<String>,
+            local_image_id: Option<String>,
+            encryption: Option<serde_json::Value>,
+        }
+
+        if self.workspace_folder(workspace_id).is_some() {
+            return None;
+        }
+        let safe_ws = validate_safe_id("workspaceId", &workspace_id.0).ok()?;
+        let base = self.root_dir().join("session-files").join(safe_ws);
+        for sid in candidate_sids {
+            let session_dir = base.join(sid);
+            let Ok(canonical_dir) = fs::canonicalize(&session_dir) else {
+                continue;
+            };
+            let meta_path = session_dir.join(format!("image-{safe_image_id}.imagemeta"));
+            if !meta_path.is_file() {
+                continue;
+            }
+            let Ok(canonical_meta) = fs::canonicalize(&meta_path) else {
+                continue;
+            };
+            if !canonical_meta.starts_with(&canonical_dir) {
+                continue;
+            }
+            let Ok(raw) = fs::read_to_string(&canonical_meta) else {
+                continue;
+            };
+            let Ok(record) = serde_json::from_str::<StableLocalImageRecord>(&raw) else {
+                continue;
+            };
+            if record.version != 1
+                || record.image.encryption.is_some()
+                || record.image.machine_id.as_deref() != Some(self.machine_id.as_str())
+                || record.image.local_image_id.as_deref() != Some(safe_image_id)
+            {
+                continue;
+            }
+            let target = Path::new(&record.path);
+            if !target.is_absolute() {
+                continue;
+            }
+            let Ok(canonical_target) = fs::canonicalize(target) else {
+                continue;
+            };
+            let Ok(file_meta) = fs::metadata(&canonical_target) else {
+                continue;
+            };
+            if !file_meta.is_file()
+                || file_meta.len() == 0
+                || file_meta.len() > SESSION_LOCAL_IMAGE_MAX_SIZE_BYTES
+            {
+                continue;
+            }
+            let Ok(file) = fs::File::open(&canonical_target) else {
+                continue;
+            };
+            let mut prefix = Vec::new();
+            if file.take(4096).read_to_end(&mut prefix).is_err() {
+                continue;
+            }
+            if matches!(
+                SessionImageMime::sniff_bytes(&prefix),
+                ImageSniffOutcome::Allowed(_)
+            ) {
+                return Some(canonical_target);
+            }
+        }
+        None
     }
 }
 
@@ -381,8 +473,8 @@ impl SessionAttachmentPort for LocalSessionAttachmentStore {
 
         let base_root = self.session_files_dir(&request.workspace_id);
 
-        for sid in candidate_sids {
-            let images_dir = base_root.join(&sid).join("images");
+        for sid in &candidate_sids {
+            let images_dir = base_root.join(sid).join("images");
             let Ok(canonical_images_dir) = fs::canonicalize(&images_dir) else {
                 continue;
             };
@@ -402,6 +494,14 @@ impl SessionAttachmentPort for LocalSessionAttachmentStore {
                     }
                 }
             }
+        }
+
+        if let Some(legacy) = self.resolve_stable_legacy_local_image(
+            &request.workspace_id,
+            &candidate_sids,
+            &safe_image_id,
+        ) {
+            return Ok(legacy);
         }
 
         Err(PortError::new(
@@ -579,8 +679,8 @@ impl SessionAttachmentPort for LocalSessionAttachmentStore {
             candidates.push(fallback);
         }
         let base_root = self.session_files_dir(workspace_id);
-        for sid in candidates {
-            let files_dir = base_root.join(&sid).join("files");
+        for sid in &candidates {
+            let files_dir = base_root.join(sid).join("files");
             let candidate = files_dir.join(&safe_file_id);
             if candidate.is_file()
                 && let Ok(canonical_dir) = fs::canonicalize(&files_dir)
@@ -588,6 +688,28 @@ impl SessionAttachmentPort for LocalSessionAttachmentStore {
                 && canonical_file.starts_with(&canonical_dir)
             {
                 return Ok(Some(canonical_file));
+            }
+        }
+
+        // Fallback to Stable Node CLI's `<data_dir>/session-files/[_backfilled/]<workspaceId>/<sessionId>/<fileId>`.
+        if self.workspace_folder(workspace_id).is_none()
+            && let Ok(safe_ws) = validate_safe_id("workspaceId", &workspace_id.0)
+        {
+            for root_prefix in [
+                base_root.join(&safe_ws),
+                base_root.join("_backfilled").join(&safe_ws),
+            ] {
+                for sid in &candidates {
+                    let legacy_dir = root_prefix.join(sid);
+                    let candidate = legacy_dir.join(&safe_file_id);
+                    if candidate.is_file()
+                        && let Ok(canonical_dir) = fs::canonicalize(&legacy_dir)
+                        && let Ok(canonical_file) = fs::canonicalize(&candidate)
+                        && canonical_file.starts_with(&canonical_dir)
+                    {
+                        return Ok(Some(canonical_file));
+                    }
+                }
             }
         }
         Ok(None)
@@ -1718,5 +1840,147 @@ mod upload_attachment_tests {
             })
             .expect("mislabeled JPEG should heal");
         assert_eq!(prepared_img.mime_type, "image/jpeg");
+    }
+
+    #[test]
+    fn resolve_local_image_and_sent_file_fall_back_to_stable_workspace_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let store = LocalSessionAttachmentStore::new(
+            "m-stable".to_string(),
+            data_dir.clone(),
+            Arc::new(SystemClock::new()),
+            Arc::new(SystemIdGenerator::new()),
+        );
+        let ws = WorkspaceId("ws-stable-1".to_string());
+        let sid = SessionId("sess-stable-1".to_string());
+        let legacy_dir = data_dir.join("session-files").join(&ws.0).join(&sid.0);
+        fs::create_dir_all(&legacy_dir).unwrap();
+
+        // 1. Valid Stable local image (.imagemeta pointing to a real PNG blob).
+        let img_id = "50cf2063-1fb3-4b4d-8c18-56436a919bad";
+        let png_bytes: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H',
+            b'D', b'R',
+        ];
+        let blob_path = legacy_dir.join(format!("image-{img_id}"));
+        fs::write(&blob_path, png_bytes).unwrap();
+        let meta_path = legacy_dir.join(format!("image-{img_id}.imagemeta"));
+        fs::write(
+            &meta_path,
+            serde_json::json!({
+                "version": 1,
+                "accountId": "user-1",
+                "path": blob_path.to_string_lossy(),
+                "image": {
+                    "imageId": img_id,
+                    "localImageId": img_id,
+                    "transport": "local",
+                    "machineId": "m-stable",
+                    "storageSessionId": sid.0,
+                    "mimeType": "image/png",
+                    "sizeBytes": png_bytes.len(),
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let resolved = store
+            .resolve_local_image(&ResolveLocalImageRequest {
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                image_id: img_id.to_string(),
+                local_image_id: Some(img_id.to_string()),
+                storage_session_id: Some(sid.0.clone()),
+                machine_id: Some("m-stable".to_string()),
+            })
+            .expect("must resolve Stable .imagemeta local image");
+        assert_eq!(resolved, fs::canonicalize(&blob_path).unwrap());
+
+        // 2. Reject .imagemeta with mismatched machineId, encrypted payload, or non-image target.
+        let secret_file = dir.path().join("not-an-image.txt");
+        fs::write(&secret_file, b"TOP_SECRET_TEXT").unwrap();
+        for (bad_id, bad_record) in [
+            (
+                "11111111-1111-4111-8111-111111111111",
+                serde_json::json!({
+                    "version": 1,
+                    "accountId": "user-1",
+                    "path": blob_path.to_string_lossy(),
+                    "image": { "machineId": "m-other", "localImageId": "11111111-1111-4111-8111-111111111111" }
+                }),
+            ),
+            (
+                "22222222-2222-4222-8222-222222222222",
+                serde_json::json!({
+                    "version": 1,
+                    "accountId": "user-1",
+                    "path": blob_path.to_string_lossy(),
+                    "image": {
+                        "machineId": "m-stable",
+                        "localImageId": "22222222-2222-4222-8222-222222222222",
+                        "encryption": { "alg": "xchacha20poly1305" }
+                    }
+                }),
+            ),
+            (
+                "33333333-3333-4333-8333-333333333333",
+                serde_json::json!({
+                    "version": 1,
+                    "accountId": "user-1",
+                    "path": secret_file.to_string_lossy(),
+                    "image": {
+                        "machineId": "m-stable",
+                        "localImageId": "33333333-3333-4333-8333-333333333333",
+                        "mimeType": "image/png"
+                    }
+                }),
+            ),
+        ] {
+            fs::write(
+                legacy_dir.join(format!("image-{bad_id}.imagemeta")),
+                bad_record.to_string(),
+            )
+            .unwrap();
+            assert!(
+                store
+                    .resolve_local_image(&ResolveLocalImageRequest {
+                        workspace_id: ws.clone(),
+                        session_id: sid.clone(),
+                        image_id: bad_id.to_string(),
+                        local_image_id: Some(bad_id.to_string()),
+                        storage_session_id: Some(sid.0.clone()),
+                        machine_id: Some("m-stable".to_string()),
+                    })
+                    .is_err(),
+                "must reject unsafe Stable .imagemeta record {bad_id}"
+            );
+        }
+
+        // 3. Stable local sent file (pending and _backfilled layouts).
+        let pending_file = legacy_dir.join("file-stable-pending");
+        fs::write(&pending_file, b"pending payload").unwrap();
+        assert_eq!(
+            store
+                .resolve_local_sent_file(&ws, &sid, Some(&sid.0), "file-stable-pending")
+                .unwrap(),
+            Some(fs::canonicalize(&pending_file).unwrap())
+        );
+
+        let backfilled_dir = data_dir
+            .join("session-files")
+            .join("_backfilled")
+            .join(&ws.0)
+            .join(&sid.0);
+        fs::create_dir_all(&backfilled_dir).unwrap();
+        let backfilled_file = backfilled_dir.join("file-stable-backfilled");
+        fs::write(&backfilled_file, b"backfilled payload").unwrap();
+        assert_eq!(
+            store
+                .resolve_local_sent_file(&ws, &sid, Some(&sid.0), "file-stable-backfilled")
+                .unwrap(),
+            Some(fs::canonicalize(&backfilled_file).unwrap())
+        );
     }
 }
