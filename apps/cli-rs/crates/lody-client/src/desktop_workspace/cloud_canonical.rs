@@ -599,7 +599,7 @@ impl DesktopWindow {
             .await?;
         let runtime = self.runtime();
         let (_, fields) = load_session_meta_fields_cas(runtime, ws, sid).await?;
-        let _ = ensure_target_machine(&fields, expected_machine_id)?;
+        ensure_target_machine(&fields, expected_machine_id)?;
         let ns = runtime.open_namespace(ws).await?;
         let doc = session_doc(&ns, sid);
         if let Ok((_, root_val)) = read_session_doc_root(&doc, ReadMode::LocalOnly).await
@@ -855,7 +855,7 @@ impl DesktopWindow {
 
         let (_, fields) = load_session_meta_fields_cas(runtime, ws, sid).await?;
         ensure_writable_roost_meta(&fields)?;
-        let _ = ensure_target_machine(&fields, expected_machine_id)?;
+        ensure_target_machine(&fields, expected_machine_id)?;
         assert_roost_write_allowed(runtime, ws, &fields, None).await?;
 
         let (ns, catalog, sessions) = runtime.connected_write_context(ws, &user.0).await?;
