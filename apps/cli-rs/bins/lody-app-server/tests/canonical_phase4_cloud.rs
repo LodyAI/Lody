@@ -1519,25 +1519,11 @@ async fn cloud_canonical_plaintext_full_lifecycle_live_watch_fence_and_cold_rest
         "mismatched machine_id must be rejected on plaintext cloud interruptAndSend",
     );
 
-    // 8. Unsupported Round-1 cloud queries & mutations fail honestly with Unsupported (-32005).
-    for (id, method, params) in [
+    // 7c. Queue submit and queue/{move,withdraw,promote,edit} pass the unsupported gate
+    //     on plaintext cloud Roost sessions and reject wrong machine_id with Unauthorized.
+    for (q_id, q_method, q_params) in [
         (
-            21,
-            METHOD_VIEW_READ,
-            serde_json::to_value(Read::Page(PageRequest {
-                query: Query::Schedules {
-                    workspace_id: ws_plain.clone(),
-                },
-                window: Window {
-                    at: Position::Head,
-                    rows: 10,
-                    bytes: MESSAGE_BYTES,
-                },
-            }))
-            .expect("schedules"),
-        ),
-        (
-            22,
+            210,
             METHOD_INPUT_SUBMIT,
             serde_json::to_value(Submit {
                 target: Target {
@@ -1554,6 +1540,70 @@ async fn cloud_canonical_plaintext_full_lifecycle_live_watch_fence_and_cold_rest
                 create_session: None,
             })
             .expect("queue submit"),
+        ),
+        (
+            211,
+            lody_app_protocol::METHOD_QUEUE_MOVE,
+            json!({
+                "target": { "workspaceId": ws_plain.0, "sessionId": sid_roost.0, "machineId": "m_remote_a" },
+                "queueItemId": "q-1",
+                "inputId": "44444444-4444-4444-8444-444444444444",
+            }),
+        ),
+        (
+            212,
+            lody_app_protocol::METHOD_QUEUE_WITHDRAW,
+            json!({
+                "target": { "workspaceId": ws_plain.0, "sessionId": sid_roost.0, "machineId": "m_remote_a" },
+                "queueItemId": "q-1",
+                "inputId": "44444444-4444-4444-8444-444444444444",
+            }),
+        ),
+        (
+            213,
+            lody_app_protocol::METHOD_QUEUE_PROMOTE,
+            json!({
+                "target": { "workspaceId": ws_plain.0, "sessionId": sid_roost.0, "machineId": "m_remote_a" },
+                "queueItemId": "q-1",
+                "inputId": "44444444-4444-4444-8444-444444444444",
+            }),
+        ),
+        (
+            214,
+            lody_app_protocol::METHOD_QUEUE_EDIT,
+            json!({
+                "target": { "workspaceId": ws_plain.0, "sessionId": sid_roost.0, "machineId": "m_remote_a" },
+                "queueItemId": "q-1",
+                "inputId": "44444444-4444-4444-8444-444444444444",
+                "action": "start",
+            }),
+        ),
+    ] {
+        let resp = ui.request(q_id, q_method, q_params).await;
+        assert_rpc_err(
+            &resp,
+            error_codes::UNAUTHORIZED,
+            "unauthorized",
+            q_method,
+        );
+    }
+
+    // 8. Unsupported Round-1 cloud queries & mutations fail honestly with Unsupported (-32005).
+    for (id, method, params) in [
+        (
+            21,
+            METHOD_VIEW_READ,
+            serde_json::to_value(Read::Page(PageRequest {
+                query: Query::Schedules {
+                    workspace_id: ws_plain.clone(),
+                },
+                window: Window {
+                    at: Position::Head,
+                    rows: 10,
+                    bytes: MESSAGE_BYTES,
+                },
+            }))
+            .expect("schedules"),
         ),
         (
             23,

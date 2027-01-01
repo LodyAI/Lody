@@ -3426,6 +3426,14 @@ describe('Phase 3C legacy IndexedDB outbox drain & reconciliation', () => {
         delivery: { kind: 'dispatch', interruptTurnId: 'turn-running' },
       })
     );
+    // 2c. Queue submit goes through canonical input/submit.
+    owner.enqueue(
+      send('cloud-queue-send', {
+        workspaceId: 'jx7plaincloud',
+        delivery: { kind: 'queue' },
+        queue: { userTurnId: 'cloud-queue-send', task: 'queued' },
+      })
+    );
     // 3. Send with an attachment falls back to legacy Roost inputAcceptance (never canonical stageAttachments).
     owner.enqueue(
       send('cloud-attachment-send', {
@@ -3449,13 +3457,14 @@ describe('Phase 3C legacy IndexedDB outbox drain & reconciliation', () => {
     );
 
     await vi.waitFor(() => {
-      expect(canonicalSubmitted).toHaveLength(3);
+      expect(canonicalSubmitted).toHaveLength(4);
       expect(legacyAccepted).toEqual(['cloud-attachment-send']);
     });
     expect(canonicalSubmitted).toEqual([
       { inputId: 'cloud-direct-send', mode: 'send' },
       { inputId: 'cloud-direct-steer', mode: 'steer', expectedTurnId: 'turn-running' },
       { inputId: 'cloud-interrupt-send', mode: 'interruptAndSend', expectedTurnId: 'turn-running' },
+      { inputId: 'cloud-queue-send', mode: 'queue' },
     ]);
   });
 });

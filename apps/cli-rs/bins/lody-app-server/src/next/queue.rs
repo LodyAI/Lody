@@ -86,12 +86,13 @@ impl super::Connection {
         &self,
         params: QueueMoveParams,
     ) -> Result<QueueMoveResult, Error> {
-        let host = self.require_local_host()?;
+        let host = self.require_host()?;
         params.validate()?;
         host.check_target(&params.target)?;
         let moved = host
-            .queue_change_checked(
+            .queue_change_checked_for_target(
                 &params.target.session_id,
+                Some(&params.target.machine_id),
                 params.queue_item_id.clone(),
                 params.input_id.clone(),
                 LocalDraftChange::Move {
@@ -110,12 +111,13 @@ impl super::Connection {
         &self,
         params: QueuePromoteParams,
     ) -> Result<QueuePromoteResult, Error> {
-        let host = self.require_local_host()?;
+        let host = self.require_host()?;
         params.validate()?;
         host.check_target(&params.target)?;
         let promoted = host
-            .queue_change_checked(
+            .queue_change_checked_for_target(
                 &params.target.session_id,
+                Some(&params.target.machine_id),
                 params.queue_item_id.clone(),
                 params.input_id.clone(),
                 LocalDraftChange::Promote {
@@ -138,12 +140,13 @@ impl super::Connection {
         &self,
         params: QueueWithdrawParams,
     ) -> Result<QueueWithdrawResult, Error> {
-        let host = self.require_local_host()?;
+        let host = self.require_host()?;
         params.validate()?;
         host.check_target(&params.target)?;
         let changed = host
-            .queue_change_checked(
+            .queue_change_checked_for_target(
                 &params.target.session_id,
+                Some(&params.target.machine_id),
                 params.queue_item_id.clone(),
                 params.input_id.clone(),
                 LocalDraftChange::Withdraw,
@@ -151,6 +154,21 @@ impl super::Connection {
             .await?;
         let outcome = if changed {
             QueueWithdrawOutcome::Withdrawn
+        } else if host.is_cloud() {
+            match host
+                .lookup_for_target(
+                    &params.target.session_id,
+                    Some(&params.target.machine_id),
+                    &params.input_id.0,
+                    None,
+                )
+                .await
+            {
+                Ok(lody_app_protocol::next::Receipt::Accepted) => QueueWithdrawOutcome::Started,
+                Ok(lody_app_protocol::next::Receipt::Unknown) => QueueWithdrawOutcome::Unconfirmed,
+                Ok(_) => QueueWithdrawOutcome::Missing,
+                Err(_) => QueueWithdrawOutcome::Unconfirmed,
+            }
         } else {
             match host
                 .turn(&params.target.session_id, &params.input_id.0)
@@ -172,13 +190,21 @@ impl super::Connection {
         &self,
         params: QueueEditParams,
     ) -> Result<QueueEditResult, Error> {
-        let host = self.require_local_host()?;
+        let host = self.require_host()?;
         params.validate()?;
         host.check_target(&params.target)?;
+        let target_machine = params.target.machine_id.clone();
         let (sid, cid, input_id, nonce_out, edit) =
             build_canonical_queue_edit(&host.connection_id, host.scope, params)?;
         let value = host
-            .queue_edit_checked(&sid, cid, input_id, edit, nonce_out)
+            .queue_edit_checked_for_target(
+                &sid,
+                Some(&target_machine),
+                cid,
+                input_id,
+                edit,
+                nonce_out,
+            )
             .await?;
         serde_json::from_value(value).map_err(|_| Error::Unconfirmed)
     }
@@ -216,6 +242,38 @@ impl Host {
         Ok(())
     }
 
+    async fn queue_change_checked_for_target(
+        &self,
+        sid: &SessionId,
+        expected_machine: Option<&lody_app_protocol::next::MachineId>,
+        cid: String,
+        input_id: InputId,
+        change: LocalDraftChange,
+    ) -> Result<bool, Error> {
+        if self.is_cloud() {
+            if !valid(&sid.0) || lody_app::local_roost::archived(&self.session(sid)?) {
+                return Err(Error::InvalidRequest);
+            }
+            let changed = self
+                .window
+                .next_plaintext_cloud_queue_change(
+                    &self.owner.ws,
+                    sid,
+                    &self.owner.user,
+                    expected_machine.map(|m| m.0.as_str()),
+                    &cid,
+                    &input_id.0,
+                    change,
+                )
+                .await
+                .map_err(port)?;
+            self.verify().await?;
+            self.session(sid)?;
+            return Ok(changed);
+        }
+        self.queue_change_checked(sid, cid, input_id, change).await
+    }
+
     async fn queue_change_checked(
         &self,
         sid: &SessionId,
@@ -239,6 +297,48 @@ impl Host {
         self.verify().await?;
         self.session(sid)?;
         Ok(changed)
+    }
+
+    async fn queue_edit_checked_for_target(
+        &self,
+        sid: &SessionId,
+        expected_machine: Option<&lody_app_protocol::next::MachineId>,
+        cid: String,
+        input_id: InputId,
+        edit: LocalDraftEdit,
+        nonce_out: Option<String>,
+    ) -> Result<Value, Error> {
+        if self.is_cloud() {
+            if !valid(&sid.0) || lody_app::local_roost::archived(&self.session(sid)?) {
+                return Err(Error::InvalidRequest);
+            }
+            let is_start = matches!(edit, LocalDraftEdit::Start { .. });
+            let mut value = self
+                .window
+                .next_plaintext_cloud_queue_edit(
+                    &self.owner.ws,
+                    sid,
+                    &self.owner.user,
+                    expected_machine.map(|m| m.0.as_str()),
+                    &cid,
+                    &input_id.0,
+                    edit,
+                )
+                .await
+                .map_err(|err| map_edit_err(err, is_start))?;
+            if let Some(nonce) = nonce_out {
+                let started_at = value
+                    .get("editingStartedAt")
+                    .and_then(Value::as_u64)
+                    .ok_or(Error::Unconfirmed)?;
+                value["editToken"] = Value::String(bind_wire_edit_token(&nonce, started_at));
+            }
+            self.verify().await?;
+            self.session(sid)?;
+            return Ok(value);
+        }
+        self.queue_edit_checked(sid, cid, input_id, edit, nonce_out)
+            .await
     }
 
     async fn queue_edit_checked(

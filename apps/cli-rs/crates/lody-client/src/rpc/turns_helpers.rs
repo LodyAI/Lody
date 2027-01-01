@@ -355,7 +355,7 @@ pub(super) async fn sign_saved_queue_input(
     Ok(())
 }
 
-pub(super) async fn append_mq_turn_doc_cas(
+pub(crate) async fn append_mq_turn_doc_cas(
     doc: &loro_repo_client::DocHandle,
     mode: loro_repo_client::ReadMode,
     turn_id: &str,
@@ -450,7 +450,7 @@ pub(super) async fn append_mq_turn_doc_cas(
     ))
 }
 
-pub(super) async fn publish_send_meta_cas(
+pub(crate) async fn publish_send_meta_cas(
     runtime: &LodyClientRuntime,
     ws: &WorkspaceId,
     ns: &loro_repo_client::Namespace,
@@ -512,7 +512,7 @@ pub(super) type MqMutationPlan = (
 /// `manageMessageQueue.save` fields the shared params type does not model yet.
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct SaveExtras {
+pub(crate) struct SaveExtras {
     /// `original:{n}` or `kept:{n}` ids of the queued item's existing attachments to keep.
     #[serde(default)]
     pub(super) retained_ids: Option<Vec<String>>,

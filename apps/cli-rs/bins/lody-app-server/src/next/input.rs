@@ -298,6 +298,7 @@ impl Host {
             }
             let cloud_mode = match input.mode {
                 SendMode::Send {} => PlaintextCloudSubmitMode::Send,
+                SendMode::Queue {} => PlaintextCloudSubmitMode::Queue,
                 SendMode::Steer { expected_turn_id } => PlaintextCloudSubmitMode::Steer {
                     expected_turn_id: expected_turn_id.0,
                 },
@@ -305,9 +306,6 @@ impl Host {
                     PlaintextCloudSubmitMode::InterruptAndSend {
                         expected_turn_id: expected_turn_id.0,
                     }
-                }
-                SendMode::Queue {} => {
-                    return Err(Error::Unsupported);
                 }
             };
             let mut cfg = serde_json::Map::new();

@@ -58,10 +58,11 @@ export function canUseCanonicalInputForSend(args: {
   if (args.historyBackend !== 'roost') return false;
   if (args.queueReplace) return false;
   if (!args.transport.cloudDirectOnly) return true;
-  if (args.creation || args.queue) return false;
+  if (args.creation) return false;
   if (args.attachments && args.attachments.length > 0) return false;
   if (args.delivery.kind === 'guide') return true;
   if (args.delivery.kind === 'dispatch') return true;
+  if (args.delivery.kind === 'queue') return true;
   return false;
 }
 
