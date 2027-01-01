@@ -71,6 +71,7 @@ import {
 } from '../src/lib/session-input-storage';
 import {
   canUseCanonicalInputForSend,
+  cloudInputRefusalI18nKey,
   createWorkspaceAcceptedInputs,
 } from '../src/lib/workspace-accepted-inputs';
 import { createSessionSendResources } from '../src/lib/session-send-resources';
@@ -5183,5 +5184,35 @@ describe('Phase 3C legacy IndexedDB outbox drain & reconciliation', () => {
         delivery: { kind: 'guide', expectedTurnId: 'turn-1' },
       })
     ).toBe(true);
+  });
+
+  it('maps cloud refusal wire messages to i18n keys with zh_CN, zh_Hant, and en translations', async () => {
+    const enMod = await import('../../../locales/en.json');
+    const zhMod = await import('../../../locales/zh_CN.json');
+    const zhHantMod = await import('../../../locales/zh_Hant.json');
+    const cases: Array<[string, string]> = [
+      [
+        'Your workspace plan or billing status does not allow sending messages right now.',
+        'sessions.inputRefusedBilling',
+      ],
+      [
+        'You have read-only access in this workspace and cannot send messages.',
+        'sessions.inputRefusedReadOnly',
+      ],
+      [
+        'This conversation is archived and cannot receive new messages.',
+        'sessions.inputRefusedArchived',
+      ],
+      ['This conversation was deleted or is no longer available.', 'sessions.inputRefusedDeleted'],
+    ];
+    for (const [wireMessage, expectedKey] of cases) {
+      expect(cloudInputRefusalI18nKey(wireMessage)).toBe(expectedKey);
+      expect(enMod.default[expectedKey as keyof typeof enMod.default]).toBe(wireMessage);
+      expect(zhMod.default[expectedKey as keyof typeof zhMod.default]).toMatch(/[\u4e00-\u9fff]/);
+      expect(zhHantMod.default[expectedKey as keyof typeof zhHantMod.default]).toMatch(
+        /[\u4e00-\u9fff]/
+      );
+    }
+    expect(cloudInputRefusalI18nKey('Some custom server reason')).toBeUndefined();
   });
 });
