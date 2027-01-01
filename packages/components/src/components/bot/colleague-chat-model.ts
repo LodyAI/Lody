@@ -1,8 +1,4 @@
-import {
-  resolveBotCollabRequestKind,
-  toRequesterVisibleCollabStatus,
-  type BotCollabRequestDoc,
-} from '@lody/shared';
+import { toRequesterVisibleCollabStatus, type BotCollabRequestDoc } from '@lody/shared';
 
 type ColleagueTimelineEntry = {
   readonly key: string;
@@ -81,7 +77,3 @@ export function buildColleagueTimeline(
 /** An assistant wrote the message when its Bot asked to be told the outcome. */
 export const isAssistantAuthoredRequest = (request: BotCollabRequestDoc): boolean =>
   request.wakeOnSettle === true;
-
-/** A person answers a notification by hand; an assistant answers a request. */
-export const isAssistantAuthoredReply = (request: BotCollabRequestDoc): boolean =>
-  resolveBotCollabRequestKind(request) === 'request';

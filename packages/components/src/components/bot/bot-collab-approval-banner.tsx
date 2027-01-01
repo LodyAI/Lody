@@ -1,6 +1,8 @@
 import * as stylex from '@stylexjs/stylex';
 import {
+  BOT_COLLAB_REQUEST_OWNER_NOTE_MAX_CHARS,
   BOT_COLLAB_REQUEST_REASON_MAX_CHARS,
+  BOT_COLLAB_REQUEST_REPLY_MAX_CHARS,
   canManageWorkspaceBot,
   listBotCollabContextMessages,
   resolveBotCollabRequestKind,
@@ -109,6 +111,9 @@ const styles = stylex.create({
     minHeight: 88,
     maxHeight: 220,
   },
+  /** Wraps as a pair on narrow screens, so no single button is left on its own row. */
+  actionPair: { display: 'flex', alignItems: 'center', gap: space[2] },
+  noteTextarea: { minHeight: 34, maxHeight: 160 },
   actions: {
     display: 'flex',
     alignItems: 'center',
@@ -136,6 +141,15 @@ function useBotCollabContextCount(request: BotCollabRequestDoc): number {
   return useMemo(() => listBotCollabContextMessages(requests, request).length, [request, requests]);
 }
 
+function TextTooLong({ excess }: { excess: number }) {
+  const { t } = useTranslation();
+  return (
+    <div role="alert" {...stylex.props(styles.privacyHint)}>
+      {t('bot.collab.textTooLong', 'Shorten this by {{count}} characters.', { count: excess })}
+    </div>
+  );
+}
+
 export function BotCollabIncomingRequestCard({
   bot,
   request,
@@ -152,7 +166,8 @@ export function BotCollabIncomingRequestCard({
   const submitting = useIsBotCollabRequestSubmitting(request.id);
   const contextCount = useBotCollabContextCount(request);
   const sendBotAction = useSendBotCollabAction();
-  const [showRejectNote, setShowRejectNote] = useState(false);
+  const [pendingView, setPendingView] = useState<'decide' | 'reply' | 'decline'>('decide');
+  const [ownerNote, setOwnerNote] = useState('');
   const [rejectReason, setRejectReason] = useState('');
   const [showReplyInput, setShowReplyInput] = useState(false);
   const [replyText, setReplyText] = useState('');
@@ -188,12 +203,25 @@ export function BotCollabIncomingRequestCard({
     }
   }, [draftError, draftLoaded, fetchDraft, request.status]);
 
+  const hasNote = ownerNote.trim().length > 0;
+  const noteExcess = ownerNote.trim().length - BOT_COLLAB_REQUEST_OWNER_NOTE_MAX_CHARS;
+  const replyExcess = replyText.trim().length - BOT_COLLAB_REQUEST_REPLY_MAX_CHARS;
+
   const handleApprove = (reviewBeforeSend: boolean) =>
     sendAction({
       kind: 'approve',
       toBotId: bot.id,
       requestId: request.id,
       reviewBeforeSend,
+      ...(hasNote ? { ownerNote: ownerNote.trim() } : {}),
+    });
+
+  const handlePersonalReply = () =>
+    sendAction({
+      kind: 'reply',
+      toBotId: bot.id,
+      requestId: request.id,
+      replyText: replyText.trim(),
     });
 
   const handleAcknowledge = (directReply?: string) =>
@@ -355,8 +383,69 @@ export function BotCollabIncomingRequestCard({
             )}
           </div>
         </>
+      ) : request.status === 'pending' && pendingView === 'reply' ? (
+        <>
+          <Textarea
+            autoFocus
+            value={replyText}
+            onChange={(e) => setReplyText(e.target.value)}
+            placeholder={t('bot.collab.replyPlaceholder', 'Write a reply…')}
+            aria-label={t('bot.collab.personalReplyAction', 'Reply myself')}
+            resize="vertical"
+            xstyle={styles.draftTextarea}
+          />
+          {replyExcess > 0 ? <TextTooLong excess={replyExcess} /> : null}
+          <div {...stylex.props(styles.actions)}>
+            <Button size="small" variant="ghost" onClick={() => setPendingView('decide')}>
+              {t('common.cancel', 'Cancel')}
+            </Button>
+            <Button
+              size="small"
+              variant="primary"
+              disabled={!replyText.trim() || replyExcess > 0}
+              onClick={() => void handlePersonalReply()}
+            >
+              <Send size={13} aria-hidden="true" />
+              {t('bot.collab.sendReplyAction', 'Send')}
+            </Button>
+          </div>
+        </>
+      ) : request.status === 'pending' && pendingView === 'decline' ? (
+        <>
+          <Input
+            autoFocus
+            type="text"
+            size="small"
+            value={rejectReason}
+            onChange={(e) => setRejectReason(e.target.value)}
+            placeholder={t('bot.collab.rejectReasonPlaceholder', 'Optional reason for declining…')}
+            maxLength={BOT_COLLAB_REQUEST_REASON_MAX_CHARS}
+          />
+          <div {...stylex.props(styles.actions)}>
+            <Button size="small" variant="ghost" onClick={() => setPendingView('decide')}>
+              {t('common.cancel', 'Cancel')}
+            </Button>
+            <Button size="small" variant="primary" onClick={() => void handleReject()}>
+              <X size={13} aria-hidden="true" />
+              {t('bot.collab.declineAction', 'Decline')}
+            </Button>
+          </div>
+        </>
       ) : request.status === 'pending' ? (
         <>
+          <Textarea
+            rows={1}
+            value={ownerNote}
+            onChange={(e) => setOwnerNote(e.target.value)}
+            placeholder={t(
+              'bot.collab.ownerNotePlaceholder',
+              'Add a note only your assistant sees…'
+            )}
+            aria-label={t('bot.collab.ownerNoteLabel', 'Note for your assistant')}
+            resize="vertical"
+            xstyle={styles.noteTextarea}
+          />
+          {noteExcess > 0 ? <TextTooLong excess={noteExcess} /> : null}
           <div {...stylex.props(styles.privacyHint)}>
             {contextCount > 0
               ? t(
@@ -366,37 +455,37 @@ export function BotCollabIncomingRequestCard({
                 )
               : t('bot.collab.approveHint', 'Allow sends the reply directly.')}
           </div>
-          {showRejectNote ? (
-            <Input
-              type="text"
-              size="small"
-              value={rejectReason}
-              onChange={(e) => setRejectReason(e.target.value)}
-              placeholder={t(
-                'bot.collab.rejectReasonPlaceholder',
-                'Optional reason for declining…'
-              )}
-              maxLength={BOT_COLLAB_REQUEST_REASON_MAX_CHARS}
-            />
-          ) : null}
           <div {...stylex.props(styles.actions)}>
-            {!showRejectNote ? (
-              <Button size="small" variant="ghost" onClick={() => setShowRejectNote(true)}>
-                {t('bot.collab.declineWithNote', 'Decline with note')}
+            <div {...stylex.props(styles.actionPair)}>
+              <Button size="small" variant="ghost" onClick={() => setPendingView('decline')}>
+                <X size={13} aria-hidden="true" />
+                {t('bot.collab.declineAction', 'Decline')}
               </Button>
-            ) : null}
-            <Button size="small" variant="ghost" onClick={() => void handleReject()}>
-              <X size={13} aria-hidden="true" />
-              {t('bot.collab.declineAction', 'Decline')}
-            </Button>
-            <Button size="small" variant="secondary" onClick={() => void handleApprove(true)}>
-              <Eye size={13} aria-hidden="true" />
-              {t('bot.collab.draftFirstAction', 'Draft first')}
-            </Button>
-            <Button size="small" variant="primary" onClick={() => void handleApprove(false)}>
-              <Check size={13} aria-hidden="true" />
-              {t('bot.collab.approveAndReplyAction', 'Allow')}
-            </Button>
+              <Button size="small" variant="ghost" onClick={() => setPendingView('reply')}>
+                <Reply size={13} aria-hidden="true" />
+                {t('bot.collab.personalReplyAction', 'Reply myself')}
+              </Button>
+            </div>
+            <div {...stylex.props(styles.actionPair)}>
+              <Button
+                size="small"
+                variant={hasNote ? 'primary' : 'secondary'}
+                disabled={noteExcess > 0}
+                onClick={() => void handleApprove(true)}
+              >
+                <Eye size={13} aria-hidden="true" />
+                {t('bot.collab.draftFirstAction', 'Draft first')}
+              </Button>
+              <Button
+                size="small"
+                variant={hasNote ? 'secondary' : 'primary'}
+                disabled={noteExcess > 0}
+                onClick={() => void handleApprove(false)}
+              >
+                <Check size={13} aria-hidden="true" />
+                {t('bot.collab.approveAndReplyAction', 'Allow')}
+              </Button>
+            </div>
           </div>
         </>
       ) : request.status === 'running' ? (

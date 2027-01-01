@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   BotCollabRequestActionSchema,
+  buildBotCollabNoticeMeta,
   buildBotCollabResultWakePrompt,
   listBotCollabContextMessages,
   mergeBotCollabRequests,
@@ -209,6 +210,17 @@ describe('collaboration message content and conversation', () => {
       ['alice', 'fyi from alice'],
     ]);
     expect(listBotCollabContextMessages(rows, current, 1)).toHaveLength(1);
+  });
+
+  it('keeps an owner-written answer credited to the person through storage and receipts', () => {
+    const stored = normalizeBotCollabRequestDoc({
+      ...doc('mine', { status: 'completed', replyText: 'Thursday', completedAt: 12 }),
+      repliedByOwner: true,
+    })!;
+    expect(stored).toMatchObject({ repliedByOwner: true });
+    expect(buildBotCollabNoticeMeta(stored, 'incoming')).toMatchObject({ repliedByOwner: true });
+    const reply = listBotCollabContextMessages([stored], doc('now', { createdAt: 20 })).at(-1);
+    expect(reply).toMatchObject({ text: 'Thursday', byAssistant: false });
   });
 
   it('keeps a private copy after the shared row is pruned and never stores open requests', () => {

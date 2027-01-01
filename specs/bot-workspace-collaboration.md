@@ -32,6 +32,7 @@ The page reads like a chat, but every message is one request waiting for a perso
 - The sender chooses between notifying, asking for help and leaving the message to their own assistant, and sees who receives the text before sending.
 - Text arrives in full. Files and images can be opened before the owner decides, and a run never starts without one of them unnoticed.
 - The owner can decide from any computer or the Web. The run stays on the machine that hosts the Bot. While that machine is offline the request keeps waiting, and nothing is approved later on the owner's behalf.
+- Before their assistant starts, the owner can add a note that only the assistant sees, or answer the request personally. The note shapes that one reply and grants nothing more. With a note, reviewing the draft first is the suggested choice, because a generated reply could repeat it.
 - A reply written by hand is signed by the person; a generated one by their assistant. The requester never learns that a private draft exists.
 - Both people keep the finished exchange after the shared copy expires.
 

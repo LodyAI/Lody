@@ -99,7 +99,7 @@ interface BotCollabRequestServiceDeps {
 }
 
 const COLLAB_PROMPT_TAG_RE =
-  /<(\/?)(bot_work_items|earlier_conversation|colleague_request|message)\b/gi;
+  /<(\/?)(bot_work_items|earlier_conversation|colleague_request|owner_note|message)\b/gi;
 /** An earlier message is context, so a long one is handed over as its marked opening. */
 const CONTEXT_MESSAGE_MAX_CHARS = 2_000;
 
@@ -112,8 +112,9 @@ const formatCollabRequestPrompt = (args: {
   request: BotCollabRequestDoc;
   workItems: Readonly<Record<string, BotWorkItemDoc>>;
   earlier: readonly BotCollabContextMessage[];
+  ownerNote?: string;
 }): string => {
-  const { request, workItems, earlier } = args;
+  const { request, workItems, earlier, ownerNote } = args;
   const senderLabel = request.fromUserName?.trim() || request.fromUserId;
   const lines: string[] = [];
 
@@ -156,6 +157,14 @@ const formatCollabRequestPrompt = (args: {
       : []),
     '</colleague_request>'
   );
+  if (ownerNote) {
+    lines.push(
+      '',
+      '<owner_note>',
+      escapeXmlTagNames(ownerNote, COLLAB_PROMPT_TAG_RE),
+      '</owner_note>'
+    );
+  }
   return lines.join('\n');
 };
 
@@ -164,7 +173,7 @@ const formatCollabRequestPrompt = (args: {
  *
  * Security invariants:
  * - Incoming `pending` requests NEVER wake the owner's model or read owner data.
- * - Every decision (`approve`, `reject`, `read_draft`, `send_draft`, `cancel_draft`)
+ * - Every decision (`approve`, `reply`, `reject`, `read_draft`, `send_draft`, `cancel_draft`)
  *   verifies the authenticated daemon `userId` against both the deterministic `BotId`
  *   ownership encoding and the stored request target.
  * - Approved requests run in a fresh one-shot hidden `collab_request` session that
@@ -578,12 +587,15 @@ export class BotCollabRequestService {
           toBotId,
           requestId
         );
-      } else if (action.kind === 'approve' && existing.status === 'pending') {
+      } else if (
+        (action.kind === 'approve' || action.kind === 'reply') &&
+        existing.status === 'pending'
+      ) {
         // Pick up a withdrawal this machine has not received yet. Offline, the local state decides.
         await syncBotRequestsFlock(
           this.deps.manager,
           this.deps.workspaceId,
-          'bot-collab-request-approve',
+          `bot-collab-request-${action.kind}`,
           APPROVE_SYNC_TIMEOUT_MS
         ).catch((error: unknown) => reportIfWasmFault(error));
         existing =
@@ -613,8 +625,11 @@ export class BotCollabRequestService {
             sessionId,
             targetBot,
             existing,
-            Boolean(action.reviewBeforeSend)
+            Boolean(action.reviewBeforeSend),
+            action.ownerNote?.trim() || undefined
           );
+        case 'reply':
+          return await this.handleOwnerReply(sessionId, targetBot, existing, action.replyText);
         case 'read_draft':
           return await this.handleReadDraft(sessionId, existing);
         case 'send_draft':
@@ -659,6 +674,37 @@ export class BotCollabRequestService {
     return this.reply(sessionId, { ok: true, requestId: existing.id, status: 'completed' });
   }
 
+  /** The owner answers a request themselves; nothing runs and the model never sees it. */
+  private async handleOwnerReply(
+    sessionId: SessionId,
+    targetBot: WorkspaceBot,
+    existing: BotCollabRequestDoc,
+    replyText: string
+  ): Promise<SessionBotRequestsResponse> {
+    if (resolveBotCollabRequestKind(existing) === 'notify') {
+      return this.reply(sessionId, {
+        ok: false,
+        requestId: existing.id,
+        status: existing.status,
+        error: 'Notifications are answered by acknowledging them',
+      });
+    }
+    if (existing.status !== 'pending') {
+      return this.refuseSettled(sessionId, existing);
+    }
+    const now = this.now();
+    await this.settleRequest(targetBot, {
+      ...pickBotCollabRequestBase(existing),
+      status: 'completed',
+      replyText,
+      repliedByOwner: true,
+      decidedAt: now,
+      completedAt: now,
+      updatedAt: now,
+    });
+    return this.reply(sessionId, { ok: true, requestId: existing.id, status: 'completed' });
+  }
+
   private async handleReject(
     sessionId: SessionId,
     targetBot: WorkspaceBot,
@@ -695,10 +741,11 @@ export class BotCollabRequestService {
     sessionId: SessionId,
     targetBot: VerifiedWorkspaceBot,
     existing: BotCollabRequestDoc,
-    reviewBeforeSend: boolean
+    reviewBeforeSend: boolean,
+    ownerNote?: string
   ): Promise<SessionBotRequestsResponse> {
     return this.trackInFlight(
-      this.handleApproveInner(sessionId, targetBot, existing, reviewBeforeSend)
+      this.handleApproveInner(sessionId, targetBot, existing, reviewBeforeSend, ownerNote)
     );
   }
 
@@ -706,7 +753,8 @@ export class BotCollabRequestService {
     sessionId: SessionId,
     targetBot: VerifiedWorkspaceBot,
     existing: BotCollabRequestDoc,
-    reviewBeforeSend: boolean
+    reviewBeforeSend: boolean,
+    ownerNote?: string
   ): Promise<SessionBotRequestsResponse> {
     if (resolveBotCollabRequestKind(existing) === 'notify') {
       return this.reply(sessionId, {
@@ -810,6 +858,7 @@ export class BotCollabRequestService {
         request: effectiveRequest,
         workItems,
         earlier,
+        ...(ownerNote ? { ownerNote } : {}),
       });
 
       const runningRow: BotCollabRequestDoc = {

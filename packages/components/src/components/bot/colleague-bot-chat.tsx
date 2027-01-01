@@ -1,5 +1,6 @@
 import * as stylex from '@stylexjs/stylex';
 import {
+  isAssistantAuthoredCollabReply,
   resolveBotCollabRequestKind,
   selectBotCollabConversation,
   SESSION_FILE_MAX_COUNT,
@@ -63,7 +64,6 @@ import {
 import { readBotThreadDraft, writeBotThreadDraft } from './bot-composer-draft';
 import {
   buildColleagueTimeline,
-  isAssistantAuthoredReply,
   isAssistantAuthoredRequest,
   type ColleagueTimelineEntry,
 } from './colleague-chat-model';
@@ -239,9 +239,9 @@ export function ColleagueConversationView({
           <Bubble
             own={own}
             answers={answers}
-            author={authorOf(own, isAssistantAuthoredReply(request))}
+            author={authorOf(own, isAssistantAuthoredCollabReply(request))}
             note={
-              request.reviewBeforeSend && isAssistantAuthoredReply(request)
+              request.reviewBeforeSend && isAssistantAuthoredCollabReply(request)
                 ? own
                   ? t('bot.collab.chat.reviewedByYou', 'Drafted by your assistant, sent by you')
                   : t(

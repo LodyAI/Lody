@@ -2126,6 +2126,7 @@ export type BotCollabRequestNoticeMeta = {
   readonly status?: import('./bot-requests').BotCollabRequestStatus;
   readonly replyText?: string;
   readonly replyFile?: import('./bot-requests').BotCollabAttachment;
+  readonly repliedByOwner?: true;
   readonly rejectionReason?: string;
   readonly error?: string;
   readonly errorCode?: import('./bot-requests').BotCollabFailureCode;

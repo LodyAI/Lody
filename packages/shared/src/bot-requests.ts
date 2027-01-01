@@ -22,6 +22,8 @@ export const BOT_COLLAB_REQUEST_DRAFT_MAX_CHARS = 60_000;
 /** Existing chat limits (8 images + 8 files) plus one full-text file. */
 export const BOT_COLLAB_REQUEST_ATTACHMENTS_MAX = 17;
 export const BOT_COLLAB_REQUEST_REASON_MAX_CHARS = 500;
+/** Longest private note an owner may hand their Bot together with an approval. */
+export const BOT_COLLAB_REQUEST_OWNER_NOTE_MAX_CHARS = 2_000;
 const BOT_COLLAB_REQUEST_ERROR_MAX_CHARS = 500;
 
 /**
@@ -236,6 +238,8 @@ export type BotCollabRequestDoc = BotCollabRequestBase &
         readonly replyText?: string;
         /** Full reply when `replyText` is only its opening. */
         readonly replyFile?: BotCollabFileAttachment;
+        /** The owner answered a request by hand, so no assistant wrote the reply. */
+        readonly repliedByOwner?: true;
         readonly completedAt: number;
         readonly decidedAt?: number;
         readonly executionSessionId?: SessionId;
@@ -299,6 +303,16 @@ export const BotCollabRequestActionSchema = z.discriminatedUnion('kind', [
       toBotId: BotIdFieldSchema,
       requestId: z.string().trim().min(1).max(BOT_COLLAB_REQUEST_ID_MAX_CHARS),
       reviewBeforeSend: z.boolean().optional(),
+      /** Private to the owner and their Bot; never written to the shared request. */
+      ownerNote: z.string().trim().max(BOT_COLLAB_REQUEST_OWNER_NOTE_MAX_CHARS).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('reply'),
+      toBotId: BotIdFieldSchema,
+      requestId: z.string().trim().min(1).max(BOT_COLLAB_REQUEST_ID_MAX_CHARS),
+      replyText: z.string().trim().min(1).max(BOT_COLLAB_REQUEST_REPLY_MAX_CHARS),
     })
     .strict(),
   z
@@ -467,6 +481,7 @@ export const normalizeBotCollabRequestDoc = (
         status,
         ...(replyText ? { replyText } : {}),
         ...(replyText && replyFile ? { replyFile } : {}),
+        ...(replyText && raw.repliedByOwner === true ? { repliedByOwner: true as const } : {}),
         completedAt,
         ...(decidedAt !== undefined ? { decidedAt } : {}),
         ...(executionSessionId ? { executionSessionId: executionSessionId as SessionId } : {}),
@@ -560,6 +575,7 @@ export const buildBotCollabNoticeMeta = (
   ...(isTerminalBotCollabRequestStatus(req.status) ? { status: req.status } : {}),
   ...(req.status === 'completed' && req.replyText ? { replyText: req.replyText } : {}),
   ...(req.status === 'completed' && req.replyFile ? { replyFile: req.replyFile } : {}),
+  ...(req.status === 'completed' && req.repliedByOwner ? { repliedByOwner: true as const } : {}),
   ...(req.status === 'rejected' && req.rejectionReason
     ? { rejectionReason: req.rejectionReason }
     : {}),
@@ -607,6 +623,11 @@ export type BotCollabContextMessage = {
   readonly at: number;
 };
 
+/** A person answers a notification, or a request they took over; an assistant answers the rest. */
+export const isAssistantAuthoredCollabReply = (request: BotCollabRequestDoc): boolean =>
+  resolveBotCollabRequestKind(request) === 'request' &&
+  !(request.status === 'completed' && request.repliedByOwner === true);
+
 /**
  * Earlier messages both people already see in this conversation, handed to the
  * approved run so a follow-up makes sense. Drafts, declined, failed, withdrawn
@@ -640,7 +661,7 @@ export const listBotCollabContextMessages = (
       messages.push({
         userId: row.toOwnerUserId,
         ...(row.toOwnerName ? { name: row.toOwnerName } : {}),
-        byAssistant: !isNotify,
+        byAssistant: isAssistantAuthoredCollabReply(row),
         text: row.replyText,
         at: row.completedAt,
       });

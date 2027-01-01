@@ -131,7 +131,10 @@ describe('colleague conversation', () => {
     await render([
       request('n', 1, { kind: 'notify', ...completed(2, 'thanks') }),
       request('r', 3, { reviewBeforeSend: true, ...completed(4, 'the plan') }),
+      request('own', 5, { ...completed(6, 'my own words'), repliedByOwner: true }),
     ]);
+    expect(entry('reply', 'own')?.textContent).toContain('Alice');
+    expect(entry('reply', 'own')?.textContent).not.toContain('assistant');
     const person = entry('reply', 'n')?.textContent ?? '';
     const assistant = entry('reply', 'r')?.textContent ?? '';
     expect(person).toContain('Alice');

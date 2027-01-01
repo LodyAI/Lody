@@ -176,6 +176,8 @@ test(
     await expect(notifyCard).toHaveCount(0, { timeout: 15_000 });
 
     await approvalCard.getByRole('button', { name: 'Decline', exact: true }).click();
+    await expect(approvalCard.getByPlaceholder('Optional reason for declining…')).toBeVisible();
+    await approvalCard.getByRole('button', { name: 'Decline', exact: true }).click();
     await expect(approvalCard).toHaveCount(0, { timeout: 15_000 });
 
     // Neither acknowledging a notification nor declining a request spawns an ACP turn.

@@ -4671,6 +4671,7 @@ export const SystemNoticeSchema = z.discriminatedUnion('name', [
         status: z.enum(BOT_COLLAB_REQUEST_STATUSES).optional(),
         replyText: SharedOptionalStringSchema,
         replyFile: BotCollabAttachmentSchema.optional(),
+        repliedByOwner: z.literal(true).optional(),
         rejectionReason: SharedOptionalStringSchema,
         error: SharedOptionalStringSchema,
         errorCode: z.enum(BOT_COLLAB_FAILURE_CODES).optional(),
