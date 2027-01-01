@@ -1127,7 +1127,7 @@ fn process_requests<W: Write + Send + 'static>(
                 let mut result = json!({});
                 if behave == BehaveMode::NextOptions {
                     let mut recorded_outcome = None;
-                    let mut updated_config = None;
+                    let updated_config;
                     {
                         let mut guard = sessions.lock().unwrap();
                         let state = guard
@@ -1149,11 +1149,9 @@ fn process_requests<W: Write + Send + 'static>(
                             }
                             recorded_outcome = Some(format!("{config_id}={value}"));
                         }
-                        updated_config = Some(state.config_options_json());
+                        updated_config = state.config_options_json();
                     }
-                    if let Some(cfg) = updated_config {
-                        result["configOptions"] = cfg;
-                    }
+                    result["configOptions"] = updated_config;
                     if method != "session/set_mode" {
                         recorder.record(RecordedAcpEvent {
                             pid,
