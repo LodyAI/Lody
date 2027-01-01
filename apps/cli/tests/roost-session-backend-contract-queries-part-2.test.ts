@@ -2,9 +2,11 @@ import { type SessionHistoryInput } from '@lody/shared';
 import { Identity } from '@loro-dev/roost';
 import { RoostNativeClient } from '@loro-dev/roost-node';
 import { NodeLodyHistory } from '@loro-dev/roost/lody-history';
+import { EventEmitter } from 'node:events';
 import { join } from 'node:path';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { SessionDocument } from '../src/lib/loro/doc';
+import { MessageHandler } from '../src/lib/message-handler';
 import { RoostDispatchIndex, inspectHistoryEntry } from '../src/session/roost-dispatch-index';
 import { RoostHistoryGeneration } from '../src/session/roost-history-generation';
 import { loadRoostOwnerLegacy } from '../src/session/roost-writer-identity';
@@ -13,7 +15,9 @@ import { SessionDispatchWatcher } from '../src/session/session-dispatch-watcher'
 import type { SessionExecutionService } from '../src/session/session-execution-service';
 import { getDefaultLogger } from '../src/utils/logger';
 import { createDeferred, inboxExecutionFixture } from './session-execution-service-helpers';
+import { createTestCloudPort } from './test-cloud-port';
 import {
+  invalidateGoalIndex,
   nativeAssistant,
   nativeDirectory,
   nativeFixture,
@@ -206,7 +210,34 @@ describe('Production Roost dispatch projection', () => {
     }
   });
 
-  it.each(['stop', 'interrupt', 'finish', 'error', 'stop before prompt'] as const)(
+  it('clears a goal outside the loaded window without waiting for either index', async () => {
+    const f = await nativeFixture();
+    const id = f.doc.sessionId;
+    const goal = {
+      type: 'goal',
+      threadId: 'origin',
+      objective: 'Old goal',
+      status: 'active',
+    } as const;
+    await f.backend.appendHistoryTurn({ ...nativeAssistant('first'), items: [goal] });
+    for (let i = 0; i < 42; i++) await f.backend.appendHistoryTurn(nativeUser('later-' + i));
+    await f.close();
+    await invalidateGoalIndex(id);
+    const { backend } = await nativeFixture(id);
+    const block = blockRepair();
+    const repair = backend.readDispatchHistory([]);
+    await block.entered;
+    try {
+      expect(await backend.readLatestGoal()).toEqual(goal);
+      await backend.applyHistoryAction({ kind: 'clear-goal', threadId: 'origin', updatedAt: 42 });
+      expect(await backend.readLatestGoal()).toMatchObject({ ...goal, status: 'cleared' });
+    } finally {
+      block.release();
+      await repair;
+    }
+  });
+
+  it.each(['stop', 'interrupt', 'finish', 'error', 'stop before prompt', 'agent cancel'] as const)(
     'releases the owned turn on %s while dispatch repair is unavailable',
     async (outcome) => {
       const { doc, backend, repo } = await nativeFixture(undefined, true);
@@ -217,6 +248,7 @@ describe('Production Roost dispatch projection', () => {
       const before = outcome === 'stop before prompt';
       const stop = before || outcome === 'stop';
       const cancel = stop || outcome === 'interrupt';
+      const canceled = cancel || outcome === 'agent cancel';
       const events: string[] = [];
       const f = inboxExecutionFixture(
         async () => {
@@ -237,22 +269,27 @@ describe('Production Roost dispatch projection', () => {
       f.client.cancel = async () => {
         events.push('cancel');
       };
-      f.deps.createAssistantEntryForTurn = async (_sid, _doc, turnId, _model, userTurnId) => {
-        await backend.openAssistantTurn({ turnId, userTurnId, timestamp: '2026-10-12T00:00:00Z' });
-      };
-      f.deps.recordChatFailure = async (_doc, reason, message) => {
-        await backend.appendHistoryTurn({
-          id: 'failure',
-          role: 'system',
-          timestamp: '2026-10-12T00:01:00Z',
-          fileDiff: [],
-          items: [{ type: 'system_notice', name: 'chat_failed', meta: { reason, message } }],
-        });
-      };
-      f.deps.turnFinalization.finalizeACPState = async (_sid, turnId) => {
-        if (turnId)
-          await backend.applyHistoryAction({ kind: 'finish-assistant', turnId, endedAt: 42 });
-      };
+      // Exercise the real notice queue and its drain before finish-assistant.
+      const agent = Object.assign(new EventEmitter(), {
+        setRequestPermissionHandler: () => {},
+        getSession: () => undefined,
+        isArchiveInFlight: () => false,
+      });
+      const handler = new MessageHandler(agent as never, f.deps.workspaceDocument, f.deps.logger, {
+        machineId: f.message.machineId,
+        workspaceId: f.message.workspaceId,
+        userId: 'user-1',
+        token: 'synthetic-token',
+        machineName: 'synthetic',
+        cliVersion: '0.0.0',
+        cloudPort: createTestCloudPort(),
+      });
+      const live = handler['executionService']['deps'];
+      f.deps.beginConversationTurn = live.beginConversationTurn;
+      f.deps.createAssistantEntryForTurn = live.createAssistantEntryForTurn;
+      f.deps.recordChatFailure = live.recordChatFailure;
+      f.deps.recordTurnCancelledByAgent = live.recordTurnCancelledByAgent;
+      f.deps.turnFinalization.finalizeACPState = live.turnFinalization.finalizeACPState;
       f.deps.observePromptContentForTurn = async () => true;
       f.deps.hasPromptEventsForTurn = () => true;
       if (before) {
@@ -298,9 +335,9 @@ describe('Production Roost dispatch projection', () => {
         ]);
         const turnId = f.service.getExecutionSnapshot(sessionId).activeTurnId!;
         if (outcome !== 'stop') await backend.appendHistoryTurn(pending);
-        vi.spyOn(NodeLodyHistory.prototype, 'readVisiblePrimaries').mockRejectedValue(
-          Error('Stop and completion must not materialize the full history')
-        );
+        const full = vi
+          .spyOn(NodeLodyHistory.prototype, 'readVisiblePrimaries')
+          .mockRejectedValue(Error('Stop and completion must not materialize the full history'));
         if (outcome === 'error') {
           vi.spyOn(RoostDispatchIndex.prototype, 'checkpoint').mockRejectedValue(
             Error('unreadable index')
@@ -320,6 +357,16 @@ describe('Production Roost dispatch projection', () => {
             }),
           ]);
         }
+        const warning = { source: 'codex', message: 'Synthetic warning' };
+        agent.emit('onAgentWarning', sessionId, warning);
+        agent.emit('onThreadGoalUpdated', sessionId, {
+          type: 'goal',
+          threadId: 'origin',
+          objective: 'Test goal',
+          status: 'active',
+        });
+        agent.emit('onThreadGoalCleared', sessionId, 'origin');
+        agent.emit('onAgentWarning', sessionId, warning);
         if (cancel) {
           const { machineId, workspaceId } = f.message;
           expect(
@@ -336,29 +383,39 @@ describe('Production Roost dispatch projection', () => {
         }
         resume.resolve();
         if (outcome === 'error') answer.reject(Error('Synthetic prompt failure'));
-        else answer.resolve({ stopReason: cancel ? 'cancelled' : 'end_turn' });
+        else answer.resolve({ stopReason: canceled ? 'cancelled' : 'end_turn' });
         await run;
         await f.service.drainInboxExecutions();
         expect(events).toEqual(before ? [] : cancel ? ['prompt', 'cancel'] : ['prompt']);
         expect(f.service.getExecutionSnapshot(sessionId).hasActiveTurn).toBe(false);
         expect(f.store.inbox.activeExecution(f.message.workspaceId, sessionId)).toBeUndefined();
-        const status = cancel ? 'canceled' : outcome === 'error' ? 'failed' : 'handled';
+        const status = canceled ? 'canceled' : outcome === 'error' ? 'failed' : 'handled';
         expect(await backend.readTurn('human-input')).toMatchObject({
           state: 'ready',
           turn: { status },
         });
         expect(await backend.readTurn(turnId)).toMatchObject({
           state: 'ready',
-          turn: { finished: true, endedAt: 42 },
+          turn: {
+            finished: true,
+            endedAt: expect.any(Number),
+            items: [{ type: 'goal', threadId: 'origin', status: 'cleared' }],
+          },
         });
         expect((await doc.getMetaState())?.status?.type).toBe('idle');
         expect(f.service.isInboxInputCanceled(sessionId, 'pending')).toBe(stop);
         expect(f.service.isInboxInputCanceled(sessionId, 'queue-turn')).toBe(stop);
-        if (outcome === 'error')
-          expect(await backend.readTurn('failure')).toMatchObject({
-            state: 'ready',
-            turn: { items: [{ name: 'chat_failed' }] },
-          });
+        full.mockRestore();
+        const history = await backend.readHistory();
+        const notices = history
+          .flatMap((row) => row.items ?? [])
+          .filter((item) => item.type === 'system_notice');
+        expect(
+          notices.filter((item) => item.name === 'agent_warning').map((item) => item.meta?.source)
+        ).toEqual(outcome === 'agent cancel' ? ['codex', 'turnCancelledByAgent'] : ['codex']);
+        expect(notices.filter((item) => item.name === 'chat_failed')).toHaveLength(
+          outcome === 'error' ? 1 : 0
+        );
         const queue = await doc.getMessageQueue();
         expect(queue).toMatchObject([{ userTurnId: 'queue-turn' }]);
         expect(Boolean(queue[0]?.paused)).toBe(stop);

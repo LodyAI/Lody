@@ -743,7 +743,9 @@ and selected body synchronously. Native batches count expanded keys, including
 the head and goal when attached. Larger projections use a private build marker
 until the last batch. Readers share a bounded-page rebuild outside the history
 write queue. Stop can recover pending IDs from the loaded window or primary
-pages, and terminal writes target their turns directly. Valid persisted indexes
+pages. Finalization waits for warnings and goal updates before closing the reply.
+If the projection is unavailable, those actions and the goal lookup before a
+clear use primary pages at the same verified cursor. Valid persisted indexes
 avoid scanning old bodies on reopen. Explicit replay/export retain full history
 reads. See the
 [dispatch projection note](../../../../.agents/notes/implemented/architecture/2026-10-22-roost-dispatch-scalar-projection.md).
