@@ -22,20 +22,15 @@ export CARGO_PROFILE_DEV_DEBUG=0
 export CARGO_PROFILE_TEST_DEBUG=0
 export CARGO_INCREMENTAL=1
 
-cargo_quick() {
-  cargo \
-    --config 'profile.dev.opt-level=0' \
-    --config 'profile.dev.package."*".opt-level=0' \
-    "$@"
-}
-
-cargo_quick build --locked \
+# Preserve Cargo.toml's `[profile.dev.package."*"] opt-level = 2` so CRDT
+# seeding (`next-seed.mts --many-sessions`) stays within its batch budget.
+cargo build --locked \
   -p lody-scripted-acp \
   -p lody \
   -p lody-app-server \
   --features lody-app-server/desktop-next
 
-cargo_quick build --locked \
+cargo build --locked \
   -p lody-next-wasm \
   --target wasm32-unknown-unknown
 
