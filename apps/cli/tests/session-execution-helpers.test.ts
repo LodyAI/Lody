@@ -5,11 +5,11 @@ import { buildPrompt } from '../src/session/session-execution-helpers';
 import { TURN_BUDGETS } from '../src/session/turn-budgets';
 
 describe('session execution prompt helpers', () => {
-  it('states the help rule once, in the first turn of an ACP session', () => {
+  it('states the help and GenUI discovery rules once, in the first turn of an ACP session', () => {
     expect(
       buildPrompt('inspect the UI', undefined, undefined, undefined, { firstAcpTurn: true })
     ).toBe(
-      'inspect the UI\n\nUse the available Lody MCP tools when relevant. Before first using lody_session_create or lody_automation in this conversation, read its lody_help({command}); for other Lody commands, read help when their rules are unclear or a call fails, and add detail:"full" for the complete signature.'
+      'inspect the UI\n\nUse the available Lody MCP tools when relevant. Before first using lody_session_create or lody_automation in this conversation, read its lody_help({command}); for other Lody commands, read help when their rules are unclear or a call fails, and add detail:"full" for the complete signature. For in-chat answers where interactive controls or visuals materially improve understanding or comparison, read the lody MCP resource skill://genui/SKILL.md (edit workspace files for requested project UI changes).'
     );
     for (const gitRepository of [true, false])
       expect(
@@ -18,7 +18,7 @@ describe('session execution prompt helpers', () => {
   });
 
   describe('approved PR-link sentence', () => {
-    const tail = 'add detail:"full" for the complete signature.';
+    const tail = '(edit workspace files for requested project UI changes).';
     const build = (options: { gitRepository?: boolean; managedGhShim?: boolean }) =>
       buildPrompt('fix it', undefined, undefined, undefined, { ...options, firstAcpTurn: true });
 
