@@ -928,11 +928,19 @@ impl LoroSessionRunner {
                     break;
                 }
                 if from_history
-                    && let Ok(Some(entry)) = self.data_plane.read_loro_session_history_entry(
-                        &workspace_id,
-                        &session_id,
-                        &turn.turn_id,
-                    )
+                    && let Ok(Some(entry)) = if is_roost {
+                        self.data_plane.roost_read_raw_entry(
+                            &workspace_id,
+                            &session_id,
+                            &turn.turn_id,
+                        )
+                    } else {
+                        self.data_plane.read_loro_session_history_entry(
+                            &workspace_id,
+                            &session_id,
+                            &turn.turn_id,
+                        )
+                    }
                     && crate::loro_cancel::is_human_history_entry(&entry)
                 {
                     self.unpause_session_inbox(&workspace_id, &session_id);

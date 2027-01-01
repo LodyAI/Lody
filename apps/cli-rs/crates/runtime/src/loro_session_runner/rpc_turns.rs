@@ -1148,6 +1148,9 @@ impl LoroSessionRunner {
             guard.in_flight_turn_id.as_deref() == Some(&turn.turn_id)
                 || active_turn_id(&guard.state) == Some(&turn.turn_id)
         }) {
+            if input_origin == Some("human") {
+                self.unpause_session_inbox(workspace_id, session_id);
+            }
             return Ok("duplicate".to_owned());
         }
         let disposition =

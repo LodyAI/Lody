@@ -320,8 +320,12 @@ pub(crate) async fn promote_first_queued_loro(
             let mut guard = slot.lock();
             guard.queued_inputs = guard.queued_inputs.saturating_sub(1);
         }
-        if let Ok(Some(entry)) =
+        let entry = if is_roost {
+            data_plane.roost_read_raw_entry(workspace_id, session_id, &promoted_id)
+        } else {
             data_plane.read_loro_session_history_entry(workspace_id, session_id, &promoted_id)
+        };
+        if let Ok(Some(entry)) = entry
             && crate::loro_cancel::is_human_history_entry(&entry)
         {
             slot.lock().state.inbox.paused = false;

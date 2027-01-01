@@ -838,7 +838,9 @@ async function verifyApprovalsAndAskUser(
   const stagingOption = page.getByRole('button', { name: /Staging/iu }).first()
   await expect(stagingOption).toBeVisible({ timeout: 30000 })
   await stagingOption.click()
-  const submitAnswerBtn = page.getByRole('button', { name: /^(Submit|Confirm|提交|确定)/iu }).first()
+  const submitAnswerBtn = page
+    .getByRole('button', { name: /^(Submit|Confirm|提交|确定)/iu })
+    .first()
   if (await submitAnswerBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
     await submitAnswerBtn.click()
   }
@@ -856,9 +858,9 @@ async function verifyApprovalsAndAskUser(
       (e) => e.event === 'permission-outcome' && e.marker === askMarker
     )?.outcome
   ).toBe('answer')
-  await expect(
-    viewport.getByText('ASK_USER_OUTCOME:answer', { exact: false }).first()
-  ).toBeVisible({ timeout: 20000 })
+  await expect(viewport.getByText('ASK_USER_OUTCOME:answer', { exact: false }).first()).toBeVisible(
+    { timeout: 20000 }
+  )
   await expect(viewport.getByText('Staging', { exact: false }).first()).toBeVisible({
     timeout: 20000
   })
@@ -1512,4 +1514,286 @@ for (const format of ['roost', 'loro'] as const) {
       await ctx.close()
     }
   })
+}
+
+// =========================================================================
+// 5. Combined queue + stop-pause + send-after-stop + offline queue
+//    across both formats (roost/loro) and both executors (rust/node)
+// =========================================================================
+for (const daemonTarget of ['rust', 'node'] as const) {
+  for (const format of ['roost', 'loro'] as const) {
+    test(`Queue + Stop pause + send-after-stop + offline queue (${daemonTarget}, ${format})`, async () => {
+      test.skip(
+        daemonTarget === 'node' && !existsSync(stableCliEntry),
+        `Stable Node CLI missing at ${stableCliEntry}`
+      )
+      const ctx = await startSharedSelfhost({ startDaemon: true, daemonTarget })
+      const d = await createDesktopClient(ctx, 'next', `qstop-${daemonTarget}-${format}`)
+      let failed = false
+      let page: Page | undefined
+      let sessionId = ''
+      const tag = `[qstop:${daemonTarget}:${format}]`
+      try {
+        page = await d.signInAndOpenWorkspace({ roost: format === 'roost' })
+        await expect.poll(() => d.bridge('isAgentStoreReady'), { timeout: 30000 }).toBe(true)
+        const remoteProjectName = ctx.projectDir.split('/').at(-1)!
+        await selectProject(page, remoteProjectName)
+
+        const composer = () => page!.locator(COMPOSER_SELECTOR).first()
+        const sendButton = () => page!.getByTestId('composer-send')
+        const stopButton = () => page!.getByTestId('composer-stop')
+        const viewport = () => page!.locator('[data-conversation-scroll-engine]')
+        const queueRows = () => page!.locator('[data-message-queue-row]')
+
+        const countAcpStarts = async (marker: string) =>
+          (await readAcpEvents(ctx.acpEventLogPath)).filter(
+            (e) => e.event === 'prompt-start' && e.mode !== 'title' && e.marker === marker
+          ).length
+
+        // Create session with an initial completed turn so the format is established.
+        const initTok = `qs-init-${daemonTarget}-${format}-${randomUUID().slice(0, 8)}`
+        await composer().fill(`[MARK:${initTok}]`)
+        await expect(sendButton()).toBeEnabled({ timeout: 15000 })
+        await sendButton().click()
+        await expect
+          .poll(() => routePath(page!), { timeout: 35000 })
+          .toMatch(new RegExp(`^/${ctx.workspaceSlug}/sessions/[^/]+$`, 'u'))
+        sessionId = routePath(page).split('/').at(-1)!
+        await expect.poll(() => countAcpStarts(initTok), { timeout: 40000 }).toBe(1)
+        await expect(stopButton()).toBeHidden({ timeout: 25000 })
+
+        // (A) Queue 2 messages while running -> Stop -> switch session -> cold restart desktop -> restart executor.
+        const hold1Barrier = join(d.tmpRoot, `qs-h1-${randomUUID()}`)
+        const hold1Tok = `qs-h1-${daemonTarget}-${format}-${randomUUID().slice(0, 8)}`
+        const q1Tok = `qs-q1-${daemonTarget}-${format}-${randomUUID().slice(0, 8)}`
+        const q2Tok = `qs-q2-${daemonTarget}-${format}-${randomUUID().slice(0, 8)}`
+        await composer().fill(`[MARK:${hold1Tok}] [SCRIPTED:HOLD:${hold1Barrier}]`)
+        await sendButton().click()
+        await expect
+          .poll(() => existsSync(join(hold1Barrier, 'entered')), { timeout: 35000 })
+          .toBe(true)
+
+        await composer().fill(`[MARK:${q1Tok}]`)
+        await sendButton().click()
+        await expect(queueRows().filter({ hasText: q1Tok })).toBeVisible({ timeout: 25000 })
+        await composer().fill(`[MARK:${q2Tok}]`)
+        await sendButton().click()
+        await expect(queueRows().filter({ hasText: q2Tok })).toBeVisible({ timeout: 25000 })
+
+        await expect(stopButton()).toBeVisible({ timeout: 15000 })
+        await stopButton().click()
+        await expect
+          .poll(
+            async () =>
+              (await readAcpEvents(ctx.acpEventLogPath)).some(
+                (e) =>
+                  e.event === 'prompt-end' && e.marker === hold1Tok && e.stop_reason === 'cancelled'
+              ),
+            { timeout: 30000 }
+          )
+          .toBe(true)
+        await expect(stopButton()).toBeHidden({ timeout: 25000 })
+
+        // Switch away, cold restart desktop, restart executor, then return.
+        await d.bridgeOn(page, 'navigate', `/${ctx.workspaceSlug}/chat`)
+        await expect(composer()).toBeEditable({ timeout: 20000 })
+        page = await d.restartIntoWorkspace({ roost: format === 'roost' })
+        await ctx.server.restartDaemon!()
+        await navigateToSession(page, d, ctx.workspaceSlug, sessionId)
+
+        // Confirm neither queued draft auto-executed and both display Paused.
+        const q1Row = () => queueRows().filter({ hasText: q1Tok })
+        const q2Row = () => queueRows().filter({ hasText: q2Tok })
+        await expect(q1Row()).toBeVisible({ timeout: 30000 })
+        await expect(q2Row()).toBeVisible({ timeout: 30000 })
+        await expect(q1Row().locator('[data-queue-paused-tag]')).toBeVisible({ timeout: 15000 })
+        await expect(q2Row().locator('[data-queue-paused-tag]')).toBeVisible({ timeout: 15000 })
+        await page.waitForTimeout(2500)
+        expect(await countAcpStarts(q1Tok)).toBe(0)
+        expect(await countAcpStarts(q2Tok)).toBe(0)
+        console.log(tag, 'A: paused across switch + cold restart + executor restart OK')
+
+        // Manual Send on q1 executes q1 once and leaves q2 paused.
+        const clickRowSend = async (row: ReturnType<Page['locator']>) => {
+          const direct = row
+            .getByRole('button', { name: /^(Send|Send now|发送|立即发送)$/u })
+            .first()
+          if (await direct.isVisible({ timeout: 2000 }).catch(() => false)) {
+            await direct.click()
+            return
+          }
+          await row.getByRole('button', { name: /^(More|更多)$/u }).click()
+          await page
+            .getByRole('menuitem', { name: /^(Send|Send now|发送|立即发送)$/u })
+            .first()
+            .click()
+        }
+        await clickRowSend(q1Row())
+        await expect.poll(() => countAcpStarts(q1Tok), { timeout: 35000 }).toBe(1)
+        await expect(
+          viewport().getByText(`Echo: [MARK:${q1Tok}]`, { exact: false }).first()
+        ).toBeVisible({ timeout: 35000 })
+        await expect(stopButton()).toBeHidden({ timeout: 20000 })
+        await expect(q2Row()).toBeVisible({ timeout: 10000 })
+        await expect(q2Row().locator('[data-queue-paused-tag]')).toBeVisible({ timeout: 10000 })
+        expect(await countAcpStarts(q2Tok)).toBe(0)
+
+        // Manual Send on q2 executes q2 exactly once.
+        await clickRowSend(q2Row())
+        await expect.poll(() => countAcpStarts(q2Tok), { timeout: 35000 }).toBe(1)
+        await expect(
+          viewport().getByText(`Echo: [MARK:${q2Tok}]`, { exact: false }).first()
+        ).toBeVisible({ timeout: 35000 })
+        await expect(stopButton()).toBeHidden({ timeout: 20000 })
+        expect(await countAcpStarts(q1Tok)).toBe(1)
+        expect(await countAcpStarts(q2Tok)).toBe(1)
+        console.log(tag, 'A: manual send executed q1 then q2 exactly once')
+
+        // (B) Stop -> send a new holding message -> queue while running -> release -> queued auto-executes!
+        const hold2Barrier = join(d.tmpRoot, `qs-h2-${randomUUID()}`)
+        const hold2Tok = `qs-h2-${daemonTarget}-${format}-${randomUUID().slice(0, 8)}`
+        await composer().fill(`[MARK:${hold2Tok}] [SCRIPTED:HOLD:${hold2Barrier}]`)
+        await sendButton().click()
+        await expect
+          .poll(() => existsSync(join(hold2Barrier, 'entered')), { timeout: 35000 })
+          .toBe(true)
+        await expect(stopButton()).toBeVisible({ timeout: 15000 })
+        await stopButton().click()
+        await expect
+          .poll(
+            async () =>
+              (await readAcpEvents(ctx.acpEventLogPath)).some(
+                (e) =>
+                  e.event === 'prompt-end' && e.marker === hold2Tok && e.stop_reason === 'cancelled'
+              ),
+            { timeout: 30000 }
+          )
+          .toBe(true)
+        await expect(stopButton()).toBeHidden({ timeout: 25000 })
+
+        const hold3Barrier = join(d.tmpRoot, `qs-h3-${randomUUID()}`)
+        const hold3Tok = `qs-h3-${daemonTarget}-${format}-${randomUUID().slice(0, 8)}`
+        const afterStopTok = `qs-after-${daemonTarget}-${format}-${randomUUID().slice(0, 8)}`
+        await composer().fill(`[MARK:${hold3Tok}] [SCRIPTED:HOLD:${hold3Barrier}]`)
+        await sendButton().click()
+        await expect
+          .poll(() => existsSync(join(hold3Barrier, 'entered')), { timeout: 35000 })
+          .toBe(true)
+        await composer().fill(`[MARK:${afterStopTok}]`)
+        await sendButton().click()
+        await expect(queueRows().filter({ hasText: afterStopTok })).toBeVisible({ timeout: 25000 })
+        await writeAtomic(join(hold3Barrier, 'release'), 'go\n')
+        await expect.poll(() => countAcpStarts(afterStopTok), { timeout: 40000 }).toBe(1)
+        await expect(
+          viewport().getByText(`Echo: [MARK:${afterStopTok}]`, { exact: false }).first()
+        ).toBeVisible({ timeout: 40000 })
+        await expect(stopButton()).toBeHidden({ timeout: 25000 })
+        console.log(tag, 'B: send after Stop unpaused queue and auto-executed follow-up OK')
+
+        // (C) Queue while machine is offline on a running session -> quit+restart desktop -> restart daemon -> executes once!
+        const hold4Barrier = join(d.tmpRoot, `qs-h4-${randomUUID()}`)
+        const hold4Tok = `qs-h4-${daemonTarget}-${format}-${randomUUID().slice(0, 8)}`
+        const offQTok = `qs-offq-${daemonTarget}-${format}-${randomUUID().slice(0, 8)}`
+        await composer().fill(`[MARK:${hold4Tok}] [SCRIPTED:HOLD:${hold4Barrier}]`)
+        await sendButton().click()
+        await expect
+          .poll(() => existsSync(join(hold4Barrier, 'entered')), { timeout: 35000 })
+          .toBe(true)
+        await ctx.server.stopDaemon!()
+        await page.waitForTimeout(1000)
+
+        await composer().fill(`[MARK:${offQTok}]`)
+        await expect(sendButton()).toBeEnabled({ timeout: 15000 })
+        await sendButton().click()
+        // Wait until accepted either in queue row, viewport, or local pending-queue row.
+        const describeOffQ = async () => ({
+          queueRow: await queueRows().filter({ hasText: offQTok }).count(),
+          viewport: await viewport().getByText(offQTok, { exact: false }).count(),
+          pageText: await page!.getByText(offQTok, { exact: false }).count(),
+          composerHas: (
+            (await composer()
+              .inputValue()
+              .catch(() => '')) || ''
+          ).includes(offQTok)
+        })
+        await expect
+          .poll(
+            async () => {
+              const s = await describeOffQ()
+              return s.queueRow + s.viewport + s.pageText
+            },
+            { timeout: 25000 }
+          )
+          .toBeGreaterThan(0)
+        // Wait for the offline RPC attempt to settle before restarting desktop.
+        if (daemonTarget === 'rust') {
+          await expect
+            .poll(
+              async () =>
+                page!
+                  .getByRole('button', { name: /^(Continue sending|继续发送)$/u })
+                  .isVisible()
+                  .catch(() => false),
+              { timeout: 25000 }
+            )
+            .toBe(true)
+            .catch(() => {})
+        }
+        const beforeRestart = await describeOffQ()
+        expect(
+          beforeRestart.queueRow + beforeRestart.viewport + beforeRestart.pageText
+        ).toBeGreaterThan(0)
+        expect(await countAcpStarts(offQTok)).toBe(0)
+
+        // Quit & cold restart desktop while daemon is still offline.
+        page = await d.restartIntoWorkspace({ roost: format === 'roost' })
+        await navigateToSession(page, d, ctx.workspaceSlug, sessionId)
+        await expect
+          .poll(
+            async () => {
+              const s = await describeOffQ()
+              return s.queueRow + s.viewport + s.pageText
+            },
+            { timeout: 30000 }
+          )
+          .toBeGreaterThan(0)
+        expect(await countAcpStarts(offQTok)).toBe(0)
+
+        // Bring daemon back online -> must auto-deliver exactly once without manual retry.
+        const restartAt = Date.now()
+        await ctx.server.restartDaemon!()
+        let deliveredAfterMs: number | null = null
+        await expect
+          .poll(
+            async () => {
+              const count = await countAcpStarts(offQTok)
+              if (count > 0 && deliveredAfterMs === null) {
+                deliveredAfterMs = Date.now() - restartAt
+              }
+              return count
+            },
+            { timeout: 120000, intervals: [500, 1000, 2000] }
+          )
+          .toBe(1)
+        await expect(
+          viewport().getByText(`Echo: [MARK:${offQTok}]`, { exact: false }).first()
+        ).toBeVisible({ timeout: 45000 })
+        expect(await countAcpStarts(offQTok)).toBe(1)
+        console.log(
+          tag,
+          `C: offline queue survived cold restart and auto-delivered deliveredAfterMs=${deliveredAfterMs}`
+        )
+
+        expect(d.pageErrors).toEqual([])
+        expect(d.reactErrors).toEqual([])
+      } catch (error) {
+        failed = true
+        await d.saveFailureArtifacts(`failure-qstop-${daemonTarget}-${format}`)
+        throw error
+      } finally {
+        await d.dispose(failed)
+        await ctx.close()
+      }
+    })
+  }
 }

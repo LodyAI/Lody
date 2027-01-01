@@ -4193,3 +4193,200 @@ async fn restart_with_only_pending_operation_receipt_bootstraps_supervisor_and_d
     );
     runtime.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_then_roost_human_turn_from_history_clears_queue_paused() {
+    let (runtime, hub, inbox, clock) = setup_reconcile_runtime();
+    let ws = WorkspaceId("ws-roost-human-unpause".into());
+    seed_session_meta(&hub, &ws, "sess-caller", "roost");
+
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: Some(UserId("user-1".into())),
+    };
+    runtime
+        .execute(
+            &caller,
+            lody_app::AppCommand::CancelSession {
+                workspace_id: ws.clone(),
+                session_id: SessionId("sess-caller".into()),
+                turn_id: None,
+                subagent_task_id: None,
+                cancel_id: Some("00000000-0000-4000-8000-000000000103".into()),
+                pause_inbox: true,
+            },
+        )
+        .unwrap();
+    let paused_meta = hub
+        .list_workspace_session_meta_fields(&ws)
+        .unwrap()
+        .into_iter()
+        .find(|(id, _)| id == "sess-caller")
+        .unwrap()
+        .1;
+    assert_eq!(
+        paused_meta.get("queuePaused").and_then(Value::as_bool),
+        Some(true)
+    );
+
+    seed_op(
+        &inbox,
+        &ws,
+        "roost-resume-op",
+        "child-rh",
+        "child-turn-rh",
+        false,
+        true,
+    );
+    inbox
+        .settle_operation_direct(
+            "sess-caller",
+            "roost-resume-op",
+            OperationItemStatus::Succeeded,
+            Some("child-rh"),
+            Some("child-turn-rh"),
+            Some("ans-rh"),
+            Some("delegated reply after roost stop"),
+            None,
+            false,
+            false,
+            clock.now_epoch_ms().as_i64(),
+        )
+        .unwrap();
+
+    // Roost human turn lands in `:sh:<sid>` and activates via Meta before any RPC offer arrives.
+    hub.mutate_loro_session_doc(
+        &ws,
+        "sess-caller",
+        true,
+        &LoroSessionDocMutation::AppendUserTurn {
+            turn_id: "roost-human-after-stop".to_string(),
+            user_id: "user-1".to_string(),
+            author: None,
+            status: "pending".to_string(),
+            text: "continue roost".to_string(),
+            items: None,
+            input_config: json!({ "prompt": "continue roost" }),
+            timestamp: "2026-12-23T10:00:00.000Z".to_string(),
+        },
+    )
+    .unwrap();
+    hub.update_loro_session_meta_fields(
+        &ws,
+        "sess-caller",
+        &BTreeMap::from([(
+            "latestUserMsgId".to_string(),
+            json!("roost-human-after-stop"),
+        )]),
+    )
+    .unwrap();
+    runtime.attach_workspace(&ws, None).unwrap();
+    runtime.notify_data_plane_room_changed(
+        &ws,
+        &DataPlaneRoom::RoostStream {
+            session_id: "sess-caller".to_string(),
+        },
+    );
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+
+    tokio::time::timeout(Duration::from_secs(5), inbox.receipt_delivered.notified())
+        .await
+        .expect("roost human turn from history must unpause inbox and deliver pending receipt");
+    let meta_fields = hub
+        .list_workspace_session_meta_fields(&ws)
+        .unwrap()
+        .into_iter()
+        .find(|(id, _)| id == "sess-caller")
+        .unwrap()
+        .1;
+    assert_eq!(
+        meta_fields.get("queuePaused").and_then(Value::as_bool),
+        Some(false),
+        "SessionMeta.queuePaused must be cleared for Roost human turn from history"
+    );
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_then_duplicate_human_rpc_clears_queue_paused() {
+    let (runtime, hub, inbox, _clock) = setup_reconcile_runtime();
+    let ws = WorkspaceId("ws-roost-dup-human-rpc".into());
+    seed_session_meta(&hub, &ws, "sess-caller", "roost");
+
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: Some(UserId("user-1".into())),
+    };
+    runtime
+        .execute(
+            &caller,
+            lody_app::AppCommand::CancelSession {
+                workspace_id: ws.clone(),
+                session_id: SessionId("sess-caller".into()),
+                turn_id: None,
+                subagent_task_id: None,
+                cancel_id: Some("00000000-0000-4000-8000-000000000104".into()),
+                pause_inbox: true,
+            },
+        )
+        .unwrap();
+    // Simulate a late-arriving RPC offer after the turn is already in history / active.
+    hub.mutate_loro_session_doc(
+        &ws,
+        "sess-caller",
+        true,
+        &LoroSessionDocMutation::AppendUserTurn {
+            turn_id: "roost-dup-human-1".to_string(),
+            user_id: "user-1".to_string(),
+            author: None,
+            status: "processing".to_string(),
+            text: "continue".to_string(),
+            items: None,
+            input_config: json!({ "prompt": "continue" }),
+            timestamp: "2026-12-23T10:00:00.000Z".to_string(),
+        },
+    )
+    .unwrap();
+    let turn = lody_ports::LoroPendingUserTurn {
+        turn_id: "roost-dup-human-1".to_string(),
+        user_id: Some("user-1".to_string()),
+        prompt: "continue".to_string(),
+        input_blocks: vec![json!({"type": "text", "text": "continue"})],
+        mcp_server_ids: Vec::new(),
+        agent_config_id: None,
+        cli_type: None,
+        agent_type: None,
+        mode_id: None,
+        model_id: None,
+        config_option_values: BTreeMap::new(),
+        status: "pending".to_string(),
+    };
+    let disp = runtime
+        .dispatch_session_turn_with_origin(
+            &caller,
+            &ws,
+            &SessionId("sess-caller".into()),
+            turn,
+            Some("human"),
+        )
+        .unwrap();
+    assert_eq!(disp, "duplicate");
+    assert!(
+        !inbox
+            .is_inbox_paused(&ws, &SessionId("sess-caller".into()))
+            .unwrap()
+    );
+    let meta_fields = hub
+        .list_workspace_session_meta_fields(&ws)
+        .unwrap()
+        .into_iter()
+        .find(|(id, _)| id == "sess-caller")
+        .unwrap()
+        .1;
+    assert_eq!(
+        meta_fields.get("queuePaused").and_then(Value::as_bool),
+        Some(false),
+        "SessionMeta.queuePaused must be cleared on duplicate human RPC"
+    );
+    runtime.shutdown().await;
+}

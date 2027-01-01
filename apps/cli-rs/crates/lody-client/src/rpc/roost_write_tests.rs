@@ -2197,3 +2197,36 @@ async fn pr3b1_p1_1_confirm_room_upload_bounded_fails_closed_on_offline_stopped_
     runtime.stop().await.expect("stop");
     drop(std::fs::remove_dir_all(&dir));
 }
+
+#[test]
+fn roost_dispatch_turn_params_marks_human_origin_only_for_non_automation_turns() {
+    let human = build_roost_dispatch_turn_params(
+        "sess-1",
+        "turn-1",
+        "user-1",
+        "2027-01-01T00:00:00.000Z",
+        &json!({ "prompt": "hi" }),
+        None,
+    );
+    assert_eq!(human["inputOrigin"], json!("human"));
+
+    let automated = build_roost_dispatch_turn_params(
+        "sess-1",
+        "turn-2",
+        "user-1",
+        "2027-01-01T00:00:00.000Z",
+        &json!({ "prompt": "auto", "_lodyAutomation": { "id": "a1" } }),
+        None,
+    );
+    assert!(automated.get("inputOrigin").is_none());
+
+    let background = build_roost_dispatch_turn_params(
+        "sess-1",
+        "turn-3",
+        "user-1",
+        "2027-01-01T00:00:00.000Z",
+        &json!({ "prompt": "bg" }),
+        Some("bg-task-1"),
+    );
+    assert!(background.get("inputOrigin").is_none());
+}

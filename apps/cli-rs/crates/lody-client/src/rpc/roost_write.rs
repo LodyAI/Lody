@@ -1493,6 +1493,31 @@ pub(crate) async fn should_queue_roost_send_turn(
     Ok(queue_had_items_ahead || doc_had_pending || paused_queue || roost_busy)
 }
 
+pub(crate) fn build_roost_dispatch_turn_params(
+    session_id: &str,
+    user_turn_id: &str,
+    user_id: &str,
+    timestamp: &str,
+    input_config: &Value,
+    background_task_id: Option<&str>,
+) -> Value {
+    let mut params = json!({
+        "sessionId": session_id,
+        "userTurnId": user_turn_id,
+        "userId": user_id,
+        "timestamp": timestamp,
+        "inputConfig": input_config,
+    });
+    let is_human = background_task_id.is_none()
+        && input_config
+            .get("_lodyAutomation")
+            .is_none_or(Value::is_null);
+    if is_human && let Some(obj) = params.as_object_mut() {
+        obj.insert("inputOrigin".to_string(), json!("human"));
+    }
+    params
+}
+
 /// Executes a direct (non-queued) Roost `sendTurn` write into `{ws}:sh:{sid}` (`REQ-WRITE-08`).
 ///
 /// Ordering invariant:
@@ -1783,13 +1808,14 @@ async fn send_bound_roost_turn_inner(
             ctx.ws,
             ctx.target_machine_id,
             "session/dispatch-turn",
-            json!({
-                "sessionId": ctx.sid.0,
-                "userTurnId": ctx.turn_id,
-                "userId": ctx.user_id,
-                "timestamp": ctx.iso,
-                "inputConfig": normalized_cfg,
-            }),
+            build_roost_dispatch_turn_params(
+                &ctx.sid.0,
+                &ctx.turn_id,
+                ctx.user_id,
+                ctx.iso,
+                &normalized_cfg,
+                ctx.background_task_id.as_deref(),
+            ),
         )
         .await
         .ok()
@@ -1960,13 +1986,14 @@ pub(crate) async fn replay_existing_roost_direct_turn(
             ctx.ws,
             ctx.target_machine_id,
             "session/dispatch-turn",
-            json!({
-                "sessionId": ctx.sid.0,
-                "userTurnId": ctx.turn_id,
-                "userId": ctx.user_id,
-                "timestamp": ctx.iso,
-                "inputConfig": normalized_cfg,
-            }),
+            build_roost_dispatch_turn_params(
+                &ctx.sid.0,
+                &ctx.turn_id,
+                ctx.user_id,
+                ctx.iso,
+                &normalized_cfg,
+                ctx.background_task_id.as_deref(),
+            ),
         )
         .await
     {
@@ -2145,13 +2172,7 @@ pub(crate) async fn dispatch_roost_initial_turn_rpc(
             ws,
             machine_id,
             "session/dispatch-turn",
-            json!({
-                "sessionId": sid.0,
-                "userTurnId": turn_id,
-                "userId": user_id,
-                "timestamp": iso,
-                "inputConfig": input_config,
-            }),
+            build_roost_dispatch_turn_params(&sid.0, turn_id, user_id, iso, input_config, None),
         )
         .await
         && reply.get("accepted").and_then(Value::as_bool) == Some(true)
