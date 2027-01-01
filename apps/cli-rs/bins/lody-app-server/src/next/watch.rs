@@ -1,8 +1,10 @@
 //! The local observer registers before its first read. One control mailbox
 //! and one coalesced storage wake-up per view bound work even if a tab stops.
+#[cfg(test)]
+use super::source::{history_backend, validate_history_backend};
 use super::{
     CAPS, DEADLINE, Host, port,
-    source::{HistoryBackend, Source, history_backend, validate_history_backend},
+    source::{HistoryBackend, Source, history_backend_for, validate_history_backend_for},
 };
 use lody_app_protocol::next::*;
 use lody_app_service::{Access, Authority, Observation, RefreshError};
@@ -76,7 +78,7 @@ fn check_watch_access(
             return Err(Error::Unauthorized);
         }
         let (_, meta) = host.view_session_header(session_id)?;
-        return validate_history_backend(&meta, expected);
+        return validate_history_backend_for(host.is_cloud(), &meta, expected);
     }
     if host.check(query) != Access::Allowed(host.scope) {
         return Err(Error::Unauthorized);
@@ -186,11 +188,14 @@ impl Host {
         } = &request.query
         {
             let (header_rev, meta) = self.view_session_header(session_id)?;
-            let backend = history_backend(&meta)?;
+            let backend = history_backend_for(self.is_cloud(), &meta)?;
             revision = header_rev;
             let (tx, notices) = watch::channel(());
             match backend {
                 HistoryBackend::Loro => {
+                    if self.is_cloud() {
+                        return Err(Error::Unsupported);
+                    }
                     self.window
                         .next_loro_history_watch(workspace_id, session_id, tx, cancel.clone())
                         .await
@@ -204,7 +209,7 @@ impl Host {
                 }
             }
             let (_, current) = self.view_session_header(session_id)?;
-            validate_history_backend(&current, backend)?;
+            validate_history_backend_for(self.is_cloud(), &current, backend)?;
             history_backend_kind = Some(backend);
             events = Some(notices);
         }

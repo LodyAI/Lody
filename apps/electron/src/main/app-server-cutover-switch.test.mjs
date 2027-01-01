@@ -366,3 +366,78 @@ void test('writeBackNativeWorkspaceMeta regression safety blocks stale legacy sn
     rmSync(mod.dataDir, { recursive: true, force: true })
   }
 })
+
+void test('cloudCanonicalEnabled stays closed in default dirs and opens only for cloud + isolated LODY_DATA_DIR', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'lody-cutover-cloud-gate-'))
+  const fakeHome = join(root, 'home')
+  const defaultCloud = join(fakeHome, '.lody')
+  const defaultLocal = join(fakeHome, '.lody-oss')
+  const defaultNightly = join(fakeHome, '.lody-nightly')
+  const isolated = join(root, 'isolated-cloud-data')
+  mkdirSync(defaultCloud, { recursive: true })
+  mkdirSync(defaultLocal, { recursive: true })
+  mkdirSync(defaultNightly, { recursive: true })
+  mkdirSync(isolated, { recursive: true })
+
+  try {
+    const base = await loadCutoverModule({
+      dataDir: isolated,
+      platform: 'cloud',
+      releaseChannel: 'nightly',
+      env: { HOME: fakeHome, LODY_DESKTOP_APP_SERVER: '1' }
+    })
+    // Omitted LODY_DATA_DIR stays closed even when cutover is enabled.
+    assert.equal(base.appServerCutoverSwitchView().cloudCanonicalEnabled, false)
+    assert.equal(base.appServerCutoverSwitchView().localCanonicalEnabled, false)
+    assert.equal(base.isCloudCanonicalDataDirIsolated({ HOME: fakeHome }), false)
+    assert.equal(
+      base.isCloudCanonicalDataDirIsolated({ HOME: fakeHome, LODY_DATA_DIR: defaultCloud }),
+      false
+    )
+    assert.equal(
+      base.isCloudCanonicalDataDirIsolated({
+        HOME: fakeHome,
+        LODY_DATA_DIR: join(defaultCloud, 'nested')
+      }),
+      false
+    )
+    assert.equal(
+      base.isCloudCanonicalDataDirIsolated({ HOME: fakeHome, LODY_DATA_DIR: defaultLocal }),
+      false
+    )
+    assert.equal(
+      base.isCloudCanonicalDataDirIsolated({ HOME: fakeHome, LODY_DATA_DIR: defaultNightly }),
+      false
+    )
+    assert.equal(
+      base.isCloudCanonicalDataDirIsolated({ HOME: fakeHome, LODY_DATA_DIR: fakeHome }),
+      false
+    )
+    assert.equal(
+      base.isCloudCanonicalDataDirIsolated({ HOME: fakeHome, LODY_DATA_DIR: isolated }),
+      true
+    )
+
+    // Cloud + isolated LODY_DATA_DIR + cutover enabled unlocks cloudCanonicalEnabled (not local).
+    const cloudIsolated = await loadCutoverModule({
+      dataDir: isolated,
+      platform: 'cloud',
+      releaseChannel: 'nightly',
+      env: { HOME: fakeHome, LODY_DATA_DIR: isolated, LODY_DESKTOP_APP_SERVER: '1' }
+    })
+    assert.equal(cloudIsolated.appServerCutoverSwitchView().cloudCanonicalEnabled, true)
+    assert.equal(cloudIsolated.appServerCutoverSwitchView().localCanonicalEnabled, false)
+
+    // Local platform with isolated LODY_DATA_DIR keeps cloudCanonicalEnabled false and local true.
+    const localIsolated = await loadCutoverModule({
+      dataDir: isolated,
+      platform: 'local',
+      releaseChannel: 'local',
+      env: { HOME: fakeHome, LODY_DATA_DIR: isolated, LODY_DESKTOP_APP_SERVER: '1' }
+    })
+    assert.equal(localIsolated.appServerCutoverSwitchView().cloudCanonicalEnabled, false)
+    assert.equal(localIsolated.appServerCutoverSwitchView().localCanonicalEnabled, true)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})

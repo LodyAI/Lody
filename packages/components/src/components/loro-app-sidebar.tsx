@@ -2326,14 +2326,15 @@ export function LoroAppSidebar({
   );
   const workspaceDataReady = workspaceDataScope?.status === 'ready';
   const scopedWorkspaceId = workspaceDataReady ? workspaceDataScope.workspaceId : null;
+  const workspaceSecurity = useWorkspaceSecurityContext(scopedWorkspaceId ?? workspaceId);
   const navTransport = useMemo(
     () =>
-      scopedWorkspaceId
+      scopedWorkspaceId && workspaceSecurity.mode !== 'e2ee' && runtime?.contentMode !== 'e2ee'
         ? (getCanonicalWorkspaceTransportProvider()?.createNavigationTransport?.(
             scopedWorkspaceId
           ) ?? null)
         : null,
-    [scopedWorkspaceId]
+    [runtime?.contentMode, scopedWorkspaceId, workspaceSecurity.mode]
   );
   const {
     sessions: visibleSessions,
@@ -2379,7 +2380,6 @@ export function LoroAppSidebar({
     workspaceId: scopedWorkspaceId,
     enabled: workspaceDataReady,
   });
-  const workspaceSecurity = useWorkspaceSecurityContext(scopedWorkspaceId ?? workspaceId);
   const localMachineId = useAtomValue(localMachineIdAtom);
   const lastKnownLocalMachineId = useAtomValue(lastKnownLocalMachineIdAtom);
   const onlineMachineIds = useOnlineMachineIds();

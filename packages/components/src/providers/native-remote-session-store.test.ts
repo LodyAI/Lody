@@ -2348,4 +2348,102 @@ describe('createNativeRemoteSessionStore (canonical history transport)', () => {
       legacyStore.dispose();
     }
   });
+
+  it('skips canonical history when disableCanonicalHistory is true (encrypted cloud) and exposes lazy fallback inputAcceptance only on cloud canonical stores', async () => {
+    const row = {
+      id: 'u-cloud-1',
+      version: 1,
+      body: 'hello from cloud canonical',
+      detail: {
+        kind: 'turn' as const,
+        role: 'user' as const,
+        turnId: 'u-cloud-1',
+        status: 'completed',
+        timestamp: '2026-12-09T00:00:01.000Z',
+        truncated: false,
+        itemCount: 1,
+        planCount: 0,
+        toolCallCount: 0,
+        thoughtCount: 0,
+        fileDiffCount: 0,
+        fileDiffAdd: 0,
+        fileDiffDel: 0,
+      },
+    };
+    const canonical = createFakeCanonicalHistoryTransport({ rows: [row] });
+    const createCalls: Array<{ workspaceId: string; sessionId: string }> = [];
+    setCanonicalWorkspaceTransportProvider({
+      createHistoryTransport(workspaceId, sessionId) {
+        createCalls.push({ workspaceId, sessionId });
+        return canonical.transport;
+      },
+    });
+    const roost = createFakeRoostPort([
+      {
+        id: 'enc-u-1',
+        role: 'user',
+        timestamp: '2026-12-09T00:00:00.000Z',
+        items: [{ type: 'text', text: 'encrypted' }],
+      } as SessionEntry,
+    ]);
+    const roostReadPageSpy = vi.spyOn(roost.port, 'readPage');
+    const roostAcceptSpy = vi.spyOn(roost.port, 'acceptUserTurn');
+
+    // Encrypted cloud workspace disables canonical history even when provider is active.
+    const encryptedStore = await createNativeRemoteSessionStore({
+      sessionId: 'sess-enc-1' as SessionId,
+      roomId: 'session-sess-enc-1',
+      workspaceId: 'jx7encrypted',
+      historyBackend: 'roost',
+      disableCanonicalHistory: true,
+      controlPort: createFakeControlPort(),
+      roostPort: roost.port,
+    });
+    try {
+      await encryptedStore.history.ready;
+      expect(createCalls).toEqual([]);
+      expect(encryptedStore.history.index(0)?.id).toBe('enc-u-1');
+      expect(roostReadPageSpy).toHaveBeenCalledOnce();
+    } finally {
+      encryptedStore.dispose();
+    }
+
+    // Plaintext cloud canonical store uses canonical history (zero roost reads) and exposes lazy fallback inputAcceptance.
+    const cloudCanonicalStore = await createNativeRemoteSessionStore({
+      sessionId: 'sess-cloud-1' as SessionId,
+      roomId: 'session-sess-cloud-1',
+      workspaceId: 'jx7plaincloud',
+      historyBackend: 'roost',
+      targetMachineId: 'machine-1' as MachineId,
+      controlPort: createFakeControlPort(),
+      roostPort: roost.port,
+    });
+    try {
+      await cloudCanonicalStore.history.ready;
+      expect(createCalls).toEqual([{ workspaceId: 'jx7plaincloud', sessionId: 'sess-cloud-1' }]);
+      expect(cloudCanonicalStore.history.index(0)?.id).toBe('u-cloud-1');
+      expect(roostReadPageSpy).toHaveBeenCalledOnce();
+      expect(roostAcceptSpy).not.toHaveBeenCalled();
+      expect(cloudCanonicalStore.sessionData.inputAcceptance).toBeDefined();
+    } finally {
+      cloudCanonicalStore.dispose();
+    }
+
+    // Local canonical store keeps inputAcceptance undefined (zero fallback bypass).
+    const localCanonicalStore = await createNativeRemoteSessionStore({
+      sessionId: 'sess-local-1' as SessionId,
+      roomId: 'session-sess-local-1',
+      workspaceId: 'lw_local_1',
+      historyBackend: 'roost',
+      targetMachineId: 'machine-1' as MachineId,
+      controlPort: createFakeControlPort(),
+      roostPort: roost.port,
+    });
+    try {
+      await localCanonicalStore.history.ready;
+      expect(localCanonicalStore.sessionData.inputAcceptance).toBeUndefined();
+    } finally {
+      localCanonicalStore.dispose();
+    }
+  });
 });

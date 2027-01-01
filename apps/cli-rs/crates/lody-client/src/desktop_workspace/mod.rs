@@ -9,6 +9,7 @@
 //! events keep the TypeScript shapes; bytes travel as `{ "$bytes": "<base64>" }`.
 
 mod access;
+mod cloud_canonical;
 mod cloud_next;
 mod docs;
 mod ephemeral;
@@ -26,6 +27,7 @@ mod search;
 mod test_support;
 pub(crate) mod visibility;
 
+pub use cloud_canonical::{PlaintextCloudReceipt, PlaintextCloudSubmitMode};
 pub use cloud_next::{NextCloudHistory, NextCloudPage, NextCloudReader};
 pub use docs::{MAX_NEXT_LORO_WINDOW_ROWS, NextLoroHistoryRequest, NextLoroHistoryWindow};
 pub use meta::NextMeta;

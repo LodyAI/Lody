@@ -15,7 +15,9 @@ const MAX_PROJECT_BYTES: usize = 256;
 const MAX_STATUS_BYTES: usize = 64;
 
 use crate::local_roost::{archived, status_str};
-pub use crate::local_roost::{visible, visible_history};
+pub use crate::local_roost::{
+    visible, visible_cloud_history, visible_cloud_roost, visible_history,
+};
 
 fn non_empty_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
     obj.get(key)

@@ -6453,12 +6453,14 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
             protocolCapabilities: await getMachineProtocolCapabilities(machineId),
           });
         }
-        const hasCanonicalHistory = Boolean(
-          getCanonicalWorkspaceTransportProvider()?.createHistoryTransport(
-            deps.workspaceId,
-            sessionId
-          )
-        );
+        const hasCanonicalHistory =
+          !protectedContent &&
+          Boolean(
+            getCanonicalWorkspaceTransportProvider()?.createHistoryTransport(
+              deps.workspaceId,
+              sessionId
+            )
+          );
         if (!hasCanonicalHistory && !(await isRendererNativeRoostSupported(deps.workspaceId))) {
           throw new Error(
             `Native engine host does not support Roost session ${sessionId}; update the CLI/engine`
@@ -6470,6 +6472,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           workspaceId: deps.workspaceId,
           historyBackend: 'roost',
           targetMachineId: machineId,
+          disableCanonicalHistory: protectedContent,
           isLocalTarget: () =>
             isNativeRoostLocalTarget(machineId, sendLocalMachineId, targetRouter),
         });

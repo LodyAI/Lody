@@ -1,5 +1,6 @@
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join, relative, resolve } from 'node:path'
 import { getLodyDataDir } from '@lody/shared/node/installation-profile'
 import { readNativeMetaWriteBackMarker } from '@lody/shared/node/native-repo'
 import type { PlatformKind } from '@lody/shared/platform-kind'
@@ -35,6 +36,71 @@ export interface AppServerCutoverView {
   readonly nextSource: AppServerCutoverSource
   readonly nextEnabled: boolean
   readonly restartRequired: boolean
+  readonly localCanonicalEnabled?: boolean
+  readonly cloudCanonicalEnabled?: boolean
+}
+
+const DEFAULT_LODY_DATA_DIR_NAMES = [
+  '.lody',
+  '.lody-oss',
+  '.lody-staging',
+  '.lody-nightly',
+  '.lody-canary'
+] as const
+
+function canonicalizePathForIsolation(targetPath: string): string {
+  const absolute = resolve(targetPath)
+  try {
+    return realpathSync(absolute)
+  } catch {
+    const suffix: string[] = []
+    let cursor = absolute
+    while (true) {
+      const parent = dirname(cursor)
+      if (parent === cursor) return absolute
+      suffix.unshift(cursor.slice(parent.length).replace(/^[/\\]+/, ''))
+      cursor = parent
+      try {
+        return join(realpathSync(cursor), ...suffix)
+      } catch {
+        // Keep walking up to the nearest existing ancestor.
+      }
+    }
+  }
+}
+
+function pathsOverlap(left: string, right: string): boolean {
+  const leftRel = relative(left, right)
+  if (leftRel === '' || (!leftRel.startsWith('..') && leftRel !== '..')) {
+    return true
+  }
+  const rightRel = relative(right, left)
+  return rightRel === '' || (!rightRel.startsWith('..') && rightRel !== '..')
+}
+
+/**
+ * Plaintext cloud canonical mode stays closed in default user data directories
+ * (`~/.lody`, `~/.lody-oss`, etc.) until explicitly promoted. Only an explicit
+ * isolated `LODY_DATA_DIR` outside every default directory unlocks it.
+ */
+export function isCloudCanonicalDataDirIsolated(
+  env: NodeJS.ProcessEnv = process.env,
+  homeDir?: string
+): boolean {
+  const explicitDir = env.LODY_DATA_DIR?.trim()
+  if (!explicitDir) return false
+  const resolvedHome = (homeDir ?? env.HOME ?? '').trim() || homedir()
+  if (!resolvedHome) return false
+  const candidate = canonicalizePathForIsolation(explicitDir)
+  const canonicalHome = canonicalizePathForIsolation(resolvedHome)
+  if (candidate === canonicalHome) return false
+  for (const name of DEFAULT_LODY_DATA_DIR_NAMES) {
+    const defaultDir = canonicalizePathForIsolation(join(canonicalHome, name))
+    if (pathsOverlap(candidate, defaultDir)) {
+      return false
+    }
+  }
+  return true
 }
 
 export const APP_SERVER_CUTOVER_SWITCH_FILE = 'app-server-cutover.json'
@@ -206,7 +272,12 @@ export function appServerCutoverSwitchView(
     settingAvailable: options.settingEnables,
     nextSource: next.source,
     nextEnabled: next.enabled,
-    restartRequired: next.enabled !== current.enabled
+    restartRequired: next.enabled !== current.enabled,
+    localCanonicalEnabled: current.enabled && mainPlatformKind === 'local',
+    cloudCanonicalEnabled:
+      current.enabled &&
+      mainPlatformKind !== 'local' &&
+      isCloudCanonicalDataDirIsolated(process.env)
   }
 }
 

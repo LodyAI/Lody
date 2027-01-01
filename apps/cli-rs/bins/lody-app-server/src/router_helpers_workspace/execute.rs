@@ -653,7 +653,7 @@ pub(crate) async fn run_workspace_command(
     method: &str,
     params: Value,
 ) -> Result<Value, NextError> {
-    let host = next.current_host().ok_or(NextError::Closed)?;
+    let host = next.require_local_host()?;
     host.verify().await?;
     if method == METHOD_NAVIGATION_MOVE_SECTION {
         return execute_move_section(&host, params).await;

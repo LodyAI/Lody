@@ -30,8 +30,7 @@
 use crate::router_dispatch::ReadySessionContext;
 #[cfg(feature = "connected")]
 use lody_app_protocol::next::{
-    AttachCapabilities, Capabilities, ClientRole, Projection, SessionGroup, SessionSort, Snapshot,
-    check_size,
+    Capabilities, ClientRole, Projection, SessionGroup, SessionSort, Snapshot, check_size,
 };
 #[cfg(any(feature = "connected", test))]
 use lody_app_protocol::next::{
@@ -44,8 +43,6 @@ use lody_app_protocol::next::{
 };
 #[cfg(feature = "connected")]
 use lody_client::desktop_workspace::DesktopWindow;
-#[cfg(feature = "connected")]
-use lody_ports::MachineId;
 use lody_ports::{WorkspaceId, names_local_workspace};
 use parking_lot::Mutex;
 use serde_json::Value;
@@ -58,10 +55,10 @@ use tokio_util::sync::CancellationToken;
 
 /// First connection-local `ScopeId` reserved for cloud-attached workspaces.
 /// Disjoint from `next::cloud::open` (`1..`).
-#[cfg(any(feature = "connected", test))]
+#[cfg(test)]
 pub(crate) const CLOUD_SCOPE_ID_BASE: u32 = 0x4000_0001;
 /// Maximum concurrent cloud-attached scopes allowed per connection.
-#[cfg(any(feature = "connected", test))]
+#[cfg(test)]
 pub(crate) const MAX_CLOUD_SCOPES: usize = 8;
 #[cfg(any(feature = "connected", test))]
 const MAX_HISTORY_HANDLES_PER_SCOPE: usize = 64;
@@ -82,17 +79,6 @@ const CLOUD_READ_ONLY_CAPS: Capabilities = Capabilities {
     view_delta: None,
 };
 
-#[cfg(feature = "connected")]
-const CLOUD_ATTACH_CAPS: AttachCapabilities = AttachCapabilities {
-    page_replace: false,
-    view_delta: None,
-    turn_stop: false,
-    input_submit: false,
-    input_receipt: false,
-    range_read: false,
-    replace_watch: false,
-};
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CloudAttachedScope {
     pub(crate) workspace_id: WorkspaceId,
@@ -103,17 +89,17 @@ pub(crate) struct CloudAttachedScope {
 }
 
 struct CloudScopeState {
-    #[cfg(any(feature = "connected", test))]
+    #[cfg(test)]
     next_id: Option<u32>,
     scopes: HashMap<u32, CloudAttachedScope>,
     by_workspace: HashMap<WorkspaceId, ScopeId>,
 }
 
-#[cfg_attr(not(any(feature = "connected", test)), allow(clippy::derivable_impls))]
+#[cfg_attr(not(test), allow(clippy::derivable_impls))]
 impl Default for CloudScopeState {
     fn default() -> Self {
         Self {
-            #[cfg(any(feature = "connected", test))]
+            #[cfg(test)]
             next_id: Some(CLOUD_SCOPE_ID_BASE),
             scopes: HashMap::new(),
             by_workspace: HashMap::new(),
@@ -134,7 +120,7 @@ impl CloudScopeRegistry {
         Self::default()
     }
 
-    #[cfg(any(feature = "connected", test))]
+    #[cfg(test)]
     pub(crate) fn register(
         &self,
         workspace_id: WorkspaceId,
@@ -312,22 +298,6 @@ async fn close_cloud_scope_best_effort(
     }
 }
 
-#[cfg(feature = "connected")]
-fn extract_cloud_user_id(reply: &Value) -> Result<lody_ports::UserId, NextError> {
-    let raw = reply
-        .get("userId")
-        .and_then(Value::as_str)
-        .ok_or(NextError::Unconfirmed)?;
-    if raw.trim().is_empty()
-        || raw.len() > 256
-        || raw.starts_with("local:")
-        || raw.chars().any(char::is_control)
-    {
-        return Err(NextError::Unconfirmed);
-    }
-    Ok(lody_ports::UserId(raw.to_owned()))
-}
-
 #[cfg(any(feature = "connected", test))]
 fn parse_optional_cursor(
     obj: &serde_json::Map<String, Value>,
@@ -451,7 +421,8 @@ fn to_snapshot_value(scope_id: ScopeId, page: Page) -> Result<Value, NextError> 
 }
 
 /// Handles canonical `workspace/attach` for non-local workspace IDs.
-/// Returns `None` when the request should continue to the local `Host` path.
+/// Returns `None` when the request should continue to the unified `Host` path
+/// (local workspaces, or plaintext cloud workspaces in an isolated data directory).
 #[cfg_attr(not(feature = "connected"), allow(unused_variables))]
 pub(crate) async fn try_attach_cloud(
     ctx: &ReadySessionContext,
@@ -464,75 +435,12 @@ pub(crate) async fn try_attach_cloud(
     if let Err(err) = params.validate() {
         return Some(Err(err));
     }
-    #[cfg(not(feature = "connected"))]
-    {
-        Some(Err(NextError::Unsupported))
+    if ctx.server.desktop_next_cloud_allowed {
+        // Plaintext cloud canonical workspaces run through the unified `Host`
+        // (live `Query::Navigation`, `Query::History(turns)` push, `input/submit`, `turn/stop`).
+        return None;
     }
-    #[cfg(feature = "connected")]
-    {
-        if ctx.server.next_cloud.is_none() {
-            return Some(Err(NextError::Unsupported));
-        }
-        let Some(window) = ctx.desktop_window() else {
-            return Some(Err(NextError::Unsupported));
-        };
-        let status =
-            match call_next_cloud(ctx, &window, json!({ "op": "status", "workspaceId": ws.0 }))
-                .await
-            {
-                Ok(val) => val,
-                Err(err) => return Some(Err(err)),
-            };
-        let encrypted = status.get("reason").and_then(Value::as_str) == Some("encrypted");
-        let open_op = if encrypted { "encryptedOpen" } else { "open" };
-        let open_reply = match call_next_cloud(
-            ctx,
-            &window,
-            json!({ "op": open_op, "workspaceId": ws.0, "limit": 1 }),
-        )
-        .await
-        {
-            Ok(val) => val,
-            Err(err) => return Some(Err(err)),
-        };
-        let Some(cloud_scope_id) = open_reply
-            .get("scopeId")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map(ToOwned::to_owned)
-        else {
-            return Some(Err(NextError::Unconfirmed));
-        };
-        let user_id = match extract_cloud_user_id(&open_reply) {
-            Ok(id) => id,
-            Err(err) => {
-                close_cloud_scope_best_effort(ctx, &window, &cloud_scope_id).await;
-                return Some(Err(err));
-            }
-        };
-        let Some(raw_machine_id) = ctx.server.agent_subsystem.active_machine_id() else {
-            close_cloud_scope_best_effort(ctx, &window, &cloud_scope_id).await;
-            return Some(Err(NextError::Busy));
-        };
-        let scope_id = match ctx.subscriptions.cloud_scopes.register(
-            ws.clone(),
-            cloud_scope_id.clone(),
-            encrypted,
-        ) {
-            Ok(id) => id,
-            Err(err) => {
-                close_cloud_scope_best_effort(ctx, &window, &cloud_scope_id).await;
-                return Some(Err(err));
-            }
-        };
-        Some(Ok(WorkspaceAttachResult {
-            scope_id,
-            workspace_id: ws.clone(),
-            machine_id: MachineId(raw_machine_id),
-            user_id,
-            capabilities: CLOUD_ATTACH_CAPS,
-        }))
-    }
+    Some(Err(NextError::Unsupported))
 }
 
 /// Handles canonical `workspace/detach` when `scope_id` is owned by `CloudScopeRegistry`.
@@ -561,6 +469,14 @@ pub(crate) fn try_watch_cloud(
     let ws = query_workspace_id(&watch.query);
     if ctx
         .subscriptions
+        .next
+        .current_host()
+        .is_some_and(|h| h.is_cloud() && &h.owner.ws == ws)
+    {
+        return None;
+    }
+    if ctx
+        .subscriptions
         .cloud_scopes
         .lookup_by_workspace(ws)
         .is_some()
@@ -572,7 +488,8 @@ pub(crate) fn try_watch_cloud(
 }
 
 /// Handles canonical `view/read` for cloud-attached non-local workspaces.
-/// Returns `None` for local workspaces and non-workspace-keyed `Read::Refresh`.
+/// Returns `None` for local workspaces, unified plaintext-cloud `Host` workspaces,
+/// and non-workspace-keyed `Read::Refresh`.
 pub(crate) async fn try_read_cloud(
     ctx: &ReadySessionContext,
     read: &Read,
@@ -580,6 +497,14 @@ pub(crate) async fn try_read_cloud(
 ) -> Option<Result<Value, NextError>> {
     let ws = read_workspace_id(read)?;
     if names_local_workspace(&ws.0) {
+        return None;
+    }
+    if ctx
+        .subscriptions
+        .next
+        .current_host()
+        .is_some_and(|h| h.is_cloud() && &h.owner.ws == ws)
+    {
         return None;
     }
     if cancel.is_cancelled() {

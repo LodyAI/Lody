@@ -28,7 +28,10 @@ import {
 import type { PendingSessionSend } from '@/lib/session-pending-sends';
 import { toast } from '@/lib/toast';
 import type { UseSessionDocResult } from '@/hooks/use-session-doc';
-import { getCanonicalWorkspaceTransportProvider } from '../../../providers/canonical-app-server-registry';
+import {
+  getCanonicalWorkspaceTransportProvider,
+  isCanonicalUnsupportedError,
+} from '../../../providers/canonical-app-server-registry';
 import { getComposerInlineAttachmentsPolicy } from '../../../plugins/composer-contributions';
 import {
   QUEUED_EDIT_RENEW_INTERVAL_MS,
@@ -144,14 +147,20 @@ export function useQueuedMessageComposerEdit({
       const canonicalInput = getCanonicalEditTransport();
       if (lease && lease.cid === cid && canonicalInput?.editQueuedItem) {
         canonicalLeaseRef.current = null;
-        await canonicalInput.editQueuedItem({
-          sessionId,
-          queueItemId: lease.cid,
-          inputId: lease.inputId,
-          action: 'cancel',
-          editToken: lease.editToken,
-        });
-        return;
+        try {
+          await canonicalInput.editQueuedItem({
+            sessionId,
+            queueItemId: lease.cid,
+            inputId: lease.inputId,
+            action: 'cancel',
+            editToken: lease.editToken,
+          });
+          return;
+        } catch (error) {
+          if (!isCanonicalUnsupportedError(error)) {
+            throw error;
+          }
+        }
       }
       await updateMessageQueueItem(cid, (current) =>
         current.isEditing ? { ...current, isEditing: false, editingStartedAt: undefined } : current
@@ -164,23 +173,29 @@ export function useQueuedMessageComposerEdit({
     async (item: MessageQueueItem) => {
       const canonicalInput = getCanonicalEditTransport();
       if (canonicalInput?.editQueuedItem && item.userTurnId) {
-        const res = await canonicalInput.editQueuedItem({
-          sessionId,
-          queueItemId: item.$cid,
-          inputId: item.userTurnId,
-          action: 'start',
-        });
-        if (!res.editToken || !res.version) {
-          throw new Error('Queued edit lease response missing editToken or version');
+        try {
+          const res = await canonicalInput.editQueuedItem({
+            sessionId,
+            queueItemId: item.$cid,
+            inputId: item.userTurnId,
+            action: 'start',
+          });
+          if (!res.editToken || !res.version) {
+            throw new Error('Queued edit lease response missing editToken or version');
+          }
+          canonicalLeaseRef.current = {
+            cid: item.$cid,
+            inputId: item.userTurnId,
+            editToken: res.editToken,
+            version: res.version,
+          };
+          lockedAtRef.current = res.editingStartedAt ?? getServerNow();
+          return;
+        } catch (error) {
+          if (!isCanonicalUnsupportedError(error)) {
+            throw error;
+          }
         }
-        canonicalLeaseRef.current = {
-          cid: item.$cid,
-          inputId: item.userTurnId,
-          editToken: res.editToken,
-          version: res.version,
-        };
-        lockedAtRef.current = res.editingStartedAt ?? getServerNow();
-        return;
       }
       const startedAt = getServerNow();
       await updateMessageQueueItem(item.$cid, (current) => ({

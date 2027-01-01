@@ -530,7 +530,7 @@ impl super::Connection {
         &self,
         params: InputRetryParams,
     ) -> Result<InputRetryResult, Error> {
-        let host = self.current_host().ok_or(Error::Closed)?;
+        let host = self.require_local_host()?;
         params.validate()?;
         host.check_target(&params.target)?;
         host.verify().await?;
@@ -579,7 +579,7 @@ impl super::Connection {
         &self,
         params: InputAbandonParams,
     ) -> Result<InputAbandonResult, Error> {
-        let host = self.current_host().ok_or(Error::Closed)?;
+        let host = self.require_local_host()?;
         params.validate()?;
         host.check_target(&params.target)?;
         host.verify().await?;

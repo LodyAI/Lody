@@ -881,6 +881,7 @@ export function createCanonicalWorkspaceClientRegistry(options: {
     }
 
     return {
+      cloudDirectOnly: !isLocalCanonicalWorkspaceId(workspaceId),
       async submit(params, signal) {
         const { wsClient, target } = await requireTarget(params.sessionId)
         let modePart: CanonicalSendMode
@@ -1510,8 +1511,12 @@ export async function initRendererAppServerBridge(
   // Main decides once per launch, so the answer holds for the life of this page.
   const cutover = (await ipc.invoke('app.getAppServerCutoverSwitch').catch(() => null)) as {
     enabled?: unknown
+    localCanonicalEnabled?: unknown
+    cloudCanonicalEnabled?: unknown
   } | null
   if (cutover?.enabled !== true) return null
+  const localCanonicalEnabled = cutover.localCanonicalEnabled !== false
+  const cloudCanonicalEnabled = cutover.cloudCanonicalEnabled === true
 
   const client = new AppServerBridgeClient()
 
@@ -1567,12 +1572,14 @@ export async function initRendererAppServerBridge(
   void connect()
   const stopReissue = client.enablePortReissue(ipc.subscribeBridgePortReissue)
 
+  const defaultSupportsWorkspace = (workspaceId: string): boolean =>
+    isLocalCanonicalWorkspaceId(workspaceId) ? localCanonicalEnabled : cloudCanonicalEnabled
   const canonicalRegistry =
     canonicalWasm && options?.enableCanonicalHistory !== false
       ? createCanonicalWorkspaceClientRegistry({
           client,
           wasm: canonicalWasm,
-          supportsWorkspace: options?.supportsWorkspace
+          supportsWorkspace: options?.supportsWorkspace ?? defaultSupportsWorkspace
         })
       : null
 

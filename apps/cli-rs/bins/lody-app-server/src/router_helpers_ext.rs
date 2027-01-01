@@ -147,6 +147,9 @@ fn require_attached_host(
     workspace_id: &WorkspaceId,
 ) -> Result<std::sync::Arc<crate::next::Host>, NextError> {
     let host = next.current_host().ok_or(NextError::Unauthorized)?;
+    if host.is_cloud() {
+        return Err(NextError::Unsupported);
+    }
     if host.owner.ws != *workspace_id {
         return Err(NextError::Unauthorized);
     }

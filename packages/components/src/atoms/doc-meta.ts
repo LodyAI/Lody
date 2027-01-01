@@ -22,6 +22,7 @@ import {
 } from '@lody/shared';
 import {
   getCanonicalWorkspaceTransportProvider,
+  isCanonicalUnsupportedError,
   type CanonicalSessionMetaRow,
 } from '../providers/canonical-app-server-registry';
 import { activeWorkspaceRuntimeAtom, type WorkspaceRuntime } from './runtime';
@@ -779,12 +780,18 @@ export async function ensureSessionMetaLoaded(
           runtime.workspaceId
         );
       if (dataTransport) {
-        const row = await dataTransport.readSessionMeta(sessionId);
-        if (row) {
-          const projected = canonicalSessionRowToMeta(row);
-          store.set(setDocMetaByRoomIdAtom, roomId, projected);
-          store.set(docMetaLeanHydratedAtomFamily(roomId), true);
-          return projected;
+        try {
+          const row = await dataTransport.readSessionMeta(sessionId);
+          if (row) {
+            const projected = canonicalSessionRowToMeta(row);
+            store.set(setDocMetaByRoomIdAtom, roomId, projected);
+            store.set(docMetaLeanHydratedAtomFamily(roomId), true);
+            return projected;
+          }
+        } catch (error) {
+          if (!isCanonicalUnsupportedError(error)) {
+            throw error;
+          }
         }
       }
 

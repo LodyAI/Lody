@@ -154,16 +154,21 @@ export async function createNativeRemoteSessionStore(options: {
   readonly controlPort?: RemoteSessionDocPort;
   readonly roostPort?: RendererNativeRoostPort;
   readonly canonicalHistoryTransport?: CanonicalHistoryTransport;
+  readonly disableCanonicalHistory?: boolean;
   readonly view?: Omit<CreateConversationViewFromReaderOptions, 'sessionId'>;
 }): Promise<SessionDocStore> {
   const { sessionId, roomId, workspaceId } = options;
   const historyBackend: SessionHistoryBackendKind = options.historyBackend ?? 'loro';
   const canonicalHistoryTransport =
-    options.canonicalHistoryTransport ??
-    (historyBackend === 'roost'
-      ? (getCanonicalWorkspaceTransportProvider()?.createHistoryTransport(workspaceId, sessionId) ??
-        undefined)
-      : undefined);
+    options.disableCanonicalHistory === true
+      ? undefined
+      : (options.canonicalHistoryTransport ??
+        (historyBackend === 'roost'
+          ? (getCanonicalWorkspaceTransportProvider()?.createHistoryTransport(
+              workspaceId,
+              sessionId
+            ) ?? undefined)
+          : undefined));
   const port = shareObservation(
     options.controlPort ?? createRendererRemoteSessionPort(workspaceId, roomId)
   );
@@ -206,14 +211,55 @@ export async function createNativeRemoteSessionStore(options: {
     disposeHistoryTransport = () => {
       canonicalReader.dispose();
     };
+    const isCloudWorkspace = workspaceId !== 'local' && !workspaceId.startsWith('lw_');
+    let fallbackRoostPort: RendererNativeRoostPort | undefined;
+    const getFallbackRoostPort = (): RendererNativeRoostPort => {
+      fallbackRoostPort ??=
+        options.roostPort ?? createRendererNativeRoostPort(workspaceId, sessionId);
+      return fallbackRoostPort;
+    };
+    const cloudFallbackWaitForUploadAck = async (
+      timeoutMs?: number,
+      signal?: AbortSignal
+    ): Promise<boolean> => {
+      if (signal?.aborted) return false;
+      if (options.isLocalTarget?.()) return true;
+      const boundedMs =
+        timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0
+          ? Math.min(Math.trunc(timeoutMs), 60_000)
+          : undefined;
+      const acked =
+        (await awaitOrAbort(
+          getFallbackRoostPort()
+            .sync({ pullOnly: false, ...(boundedMs ? { timeoutMs: boundedMs } : {}) })
+            .catch(() => false),
+          signal
+        )) === true;
+      return !signal?.aborted && acked;
+    };
+    const cloudFallbackAcceptTurn = async (entry: SessionTurn) => {
+      const accepted = await getFallbackRoostPort().acceptUserTurn(entry);
+      return {
+        status: 'accepted' as const,
+        turnId: accepted.turnId,
+        active: accepted.active,
+        localReplica: true,
+        waitForUploadAck: cloudFallbackWaitForUploadAck,
+      };
+    };
     sessionData = {
       sessionId,
       history: canonicalReader,
       commands: {
         applyHistoryAction: unsupported('applyHistoryAction'),
         appendTurn: unsupported('appendTurn'),
-        replaceTurn: unsupported('replaceTurn'),
-        respondPermission: unsupported('respondPermission'),
+        replaceTurn: isCloudWorkspace
+          ? (turnId, turn) => getFallbackRoostPort().replaceTurn(turnId, turn)
+          : unsupported('replaceTurn'),
+        respondPermission: isCloudWorkspace
+          ? (requestId, outcome, commandOptions) =>
+              getFallbackRoostPort().respondPermission(requestId, outcome, commandOptions)
+          : unsupported('respondPermission'),
         replaceEditableTail: async () => ({
           status: 'rejected',
           reason: { code: 'unsupported' },
@@ -224,6 +270,26 @@ export async function createNativeRemoteSessionStore(options: {
         capture: unsupported('capture'),
         copyFrom: unsupported('copyFrom'),
       },
+      ...(isCloudWorkspace
+        ? {
+            inputAcceptance: {
+              ...(options.targetMachineId ? { targetMachineId: options.targetMachineId } : {}),
+              accept: cloudFallbackAcceptTurn,
+              acceptAndDispatch: cloudFallbackAcceptTurn,
+              lookup: async (entry) => {
+                const found = await getFallbackRoostPort().lookupUserTurn(entry);
+                if (found.status === 'unobserved') return found;
+                return {
+                  status: 'accepted',
+                  turnId: found.turnId,
+                  active: found.active,
+                  localReplica: true,
+                  waitForUploadAck: cloudFallbackWaitForUploadAck,
+                };
+              },
+            },
+          }
+        : {}),
     };
   } else if (historyBackend === 'roost') {
     const roost = options.roostPort ?? createRendererNativeRoostPort(workspaceId, sessionId);

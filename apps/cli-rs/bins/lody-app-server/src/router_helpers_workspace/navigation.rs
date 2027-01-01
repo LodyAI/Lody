@@ -522,6 +522,7 @@ pub(crate) async fn capture_navigation_frame(
     let cache = host.list_index().ok_or(NextError::Closed)?;
     let now_ms = host.server.ports.clock.now_epoch_ms().as_u64();
     let cancel = host.cancel.clone();
+    let is_cloud = host.is_cloud();
     let hub = host.server.owned_engine_hub.clone();
     tokio::task::spawn_blocking(move || {
         if cancel.is_cancelled() {
@@ -532,15 +533,36 @@ pub(crate) async fn capture_navigation_frame(
             None => (Vec::new(), false),
         };
         let mut machines = BTreeMap::new();
-        machines.insert(
-            cache.owner.machine.0.clone(),
-            NavigationMachineInfo {
-                name: None,
-                is_local: true,
-                is_owned_by_current_user: true,
-                is_offline: false,
-            },
-        );
+        if is_cloud {
+            meta.visit_machines(|id, map| {
+                let name = non_empty_meta_str(map, "name").map(str::to_owned);
+                let owner = non_empty_meta_str(map, "ownerUserId")
+                    .or_else(|| non_empty_meta_str(map, "userId"));
+                let is_owned = owner.is_none_or(|o| o == cache.owner.user.0);
+                let status = map.get("status").and_then(Value::as_str);
+                let is_offline = status.is_some_and(|s| s.eq_ignore_ascii_case("offline"));
+                machines.insert(
+                    id.to_owned(),
+                    NavigationMachineInfo {
+                        name,
+                        is_local: !cache.owner.machine.0.is_empty() && id == cache.owner.machine.0,
+                        is_owned_by_current_user: is_owned,
+                        is_offline,
+                    },
+                );
+            })
+            .map_err(crate::router_helpers::next_wire::port)?;
+        }
+        if !cache.owner.machine.0.is_empty() {
+            machines
+                .entry(cache.owner.machine.0.clone())
+                .or_insert(NavigationMachineInfo {
+                    name: None,
+                    is_local: true,
+                    is_owned_by_current_user: true,
+                    is_offline: false,
+                });
+        }
         let current_rev = meta.revision();
         let mut nav = cache.nav.lock();
         if cancel.is_cancelled() {
@@ -565,13 +587,17 @@ pub(crate) async fn capture_navigation_frame(
                         if cancel.is_cancelled() {
                             return Err(NextError::Closed);
                         }
-                        if next_list::visible_history(
-                            id,
-                            map,
-                            &cache.owner.user.0,
-                            &cache.owner.machine.0,
-                        ) && let Some(row) = NavSessionMeta::from_meta_map(id, map)
-                        {
+                        let visible = if is_cloud {
+                            next_list::visible_cloud_history(id, map, &cache.owner.user.0)
+                        } else {
+                            next_list::visible_history(
+                                id,
+                                map,
+                                &cache.owner.user.0,
+                                &cache.owner.machine.0,
+                            )
+                        };
+                        if visible && let Some(row) = NavSessionMeta::from_meta_map(id, map) {
                             sessions.push(row);
                         }
                         Ok::<(), NextError>(())

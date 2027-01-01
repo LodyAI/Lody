@@ -540,3 +540,1013 @@ async fn phase41_all_12_cloud_e2ee_methods_validate_and_fail_honestly_over_uds()
     server.shutdown().await;
     state.shutdown_storage().await;
 }
+
+struct FakePlaintextCloudBackend {
+    profile: lody_core::ServerProfile,
+    user_id: lody_ports::UserId,
+    visibility: lody_core::WorkspaceVisibilityFacts,
+}
+
+impl FakePlaintextCloudBackend {
+    fn new(user_id: &str, visibility: lody_core::WorkspaceVisibilityFacts) -> Self {
+        use lody_core::{
+            BackendCapabilities, BackendNetworkPolicy, ServerId, ServerProfile,
+            WellKnownDiscoveryDoc,
+        };
+        use lody_ports::{CapabilitySet, PlatformCapability};
+        let profile = ServerProfile {
+            server_id: ServerId("cloud-test".to_owned()),
+            server_origin: "https://api.lody.invalid".to_owned(),
+            discovery: WellKnownDiscoveryDoc {
+                schema_version: 1,
+                instance_id: "inst-cloud-canon-test".to_owned(),
+                control_api_url: "https://api.lody.invalid/api".to_owned(),
+                auth_issuer_url: "https://api.lody.invalid".to_owned(),
+                site_origin: None,
+                auth_methods: Vec::new(),
+                streams_sync_url: None,
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: BackendCapabilities {
+                    features: CapabilitySet::new([PlatformCapability::CloudSync]),
+                    rpc_secret_v2: false,
+                },
+            },
+            network: BackendNetworkPolicy::default(),
+        };
+        Self {
+            profile,
+            user_id: lody_ports::UserId(user_id.to_owned()),
+            visibility,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl lody_core::AuthAndAccessPort for FakePlaintextCloudBackend {
+    async fn verify_machine_access(
+        &self,
+        _check: &lody_ports::MachineAccessCheck,
+    ) -> lody_ports::PortResult<lody_ports::MachineAccessDecision> {
+        Ok(lody_ports::MachineAccessDecision::Allowed)
+    }
+
+    async fn register_machine(
+        &self,
+        _workspace_id: &lody_ports::WorkspaceId,
+        _machine_id: &lody_ports::MachineId,
+    ) -> lody_ports::PortResult<()> {
+        Ok(())
+    }
+
+    async fn current_user_id(&self) -> lody_ports::PortResult<Option<lody_ports::UserId>> {
+        Ok(Some(self.user_id.clone()))
+    }
+
+    fn cached_user_id(&self) -> Option<lody_ports::UserId> {
+        Some(self.user_id.clone())
+    }
+}
+
+#[async_trait::async_trait]
+impl lody_core::StreamsTokenPort for FakePlaintextCloudBackend {
+    async fn mint_streams_sync_token(
+        &self,
+        _workspace_id: &lody_ports::WorkspaceId,
+    ) -> lody_ports::PortResult<lody_ports::StreamsSyncToken> {
+        Err(lody_ports::PortError::capability_unavailable("offline"))
+    }
+}
+
+#[async_trait::async_trait]
+impl lody_core::WorkspaceVisibilityPort for FakePlaintextCloudBackend {
+    async fn fetch_workspace_visibility(
+        &self,
+        _workspace_id: &lody_ports::WorkspaceId,
+    ) -> lody_ports::PortResult<lody_core::WorkspaceVisibilityFacts> {
+        Ok(self.visibility.clone())
+    }
+}
+
+impl lody_core::LodyControlBackend for FakePlaintextCloudBackend {
+    fn profile(&self) -> &lody_core::ServerProfile {
+        &self.profile
+    }
+    fn auth_and_access(&self) -> &dyn lody_core::AuthAndAccessPort {
+        self
+    }
+    fn streams_tokens(&self) -> &dyn lody_core::StreamsTokenPort {
+        self
+    }
+    fn workspace_visibility(&self) -> Option<&dyn lody_core::WorkspaceVisibilityPort> {
+        Some(self)
+    }
+}
+
+async fn write_roost_turn(
+    roost: &loro_repo_client::RoostHandle,
+    owner_b64: &str,
+    biz: &str,
+    role: &str,
+    text: &str,
+    user_turn_id: Option<&str>,
+    timestamp: &str,
+) {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use loro_repo_client::{RoostWriteBatchOpts, loro_repo_types::RoostBatchWrite};
+
+    let mut content = json!({
+        "id": biz,
+        "role": role,
+        "status": "handled",
+        "timestamp": timestamp,
+        "userId": "cloud-user-1",
+        "items": [{ "type": "text", "text": text }],
+    });
+    if let Some(utid) = user_turn_id {
+        content["userTurnId"] = json!(utid);
+    }
+    let key_b64 =
+        STANDARD.encode(serde_json::to_vec(&json!(["message", biz, "primary"])).expect("key json"));
+    let envelope = json!({
+        "lodyHistory": {
+            "version": "1",
+            "kind": "message",
+            "businessId": biz,
+            "segmentId": "primary",
+        },
+        "content": content,
+    });
+    roost
+        .write_batch(
+            vec![
+                RoostBatchWrite::CreateOnce {
+                    key_b64: key_b64.clone(),
+                    parents: Vec::new(),
+                    content_json: serde_json::to_string(&envelope).expect("envelope json"),
+                },
+                RoostBatchWrite::SealOnce {
+                    key_b64,
+                    expected_next_seq: 1,
+                },
+            ],
+            RoostWriteBatchOpts {
+                owner_b64: owner_b64.to_owned(),
+                ..RoostWriteBatchOpts::default()
+            },
+        )
+        .await
+        .expect("write roost turn");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cloud_canonical_default_data_dir_gate_keeps_dot_lody_closed() {
+    use lody_client::ClientCommand;
+    use lody_ports::{WorkspaceId, WorkspaceSecurityMode};
+
+    for explicit_default in [false, true] {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let home = tmp.path().to_path_buf();
+        let default_cloud = home.join(lody_env::InstallationPlatform::Cloud.data_directory_name());
+        fs::create_dir_all(&default_cloud).expect("mkdir .lody");
+        let home_s = home.to_string_lossy().into_owned();
+        let default_s = default_cloud.to_string_lossy().into_owned();
+        let env = HostEnv::from_lookup(|key| match key {
+            keys::HOME => Some(home_s.clone()),
+            keys::LODY_DATA_DIR if explicit_default => Some(default_s.clone()),
+            keys::LODY_PLATFORM => Some("cloud".to_owned()),
+            keys::LODY_MCP_HTTP_DISABLED => Some("1".to_owned()),
+            keys::USER => Some("tester".to_owned()),
+            _ => None,
+        })
+        .expect("env");
+
+        let backend = Arc::new(FakePlaintextCloudBackend::new(
+            "cloud-user-1",
+            lody_core::WorkspaceVisibilityFacts::default(),
+        ));
+        let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+        let ids = Arc::new(SequentialIdGenerator::new(1));
+        let mut cfg = AppServerAssemblyConfig::new(
+            default_cloud.clone(),
+            "host-cloud-default-gate".to_owned(),
+            None,
+            clock,
+            ids,
+        );
+        cfg.initial_agent_subsystem_enabled = false;
+        cfg.desktop_host_managed = true;
+        cfg.daemon_config.desktop_host_managed = true;
+        cfg.daemon_config.host_env = Some(env);
+        cfg.daemon_config.enable_local_ipc = false;
+        cfg.server_profile = Some(backend.profile.clone());
+        cfg.control_backend = Some(backend);
+
+        let state = Box::pin(build_assembled_server_state(cfg))
+            .await
+            .expect("assemble");
+        state
+            .ports
+            .host_control
+            .start_daemon(
+                DaemonStartParams {
+                    workspace_id: Some(WorkspaceId("ws_cloud_plain".to_owned())),
+                    read_only_offline: false,
+                    account_id: Some("cloud-user-1".to_owned()),
+                },
+                1,
+            )
+            .await
+            .expect("start daemon");
+        state
+            .ports
+            .client_port
+            .execute(ClientCommand::Workspace {
+                action: "pin_security_mode".to_owned(),
+                workspace_id: Some(WorkspaceId("ws_cloud_plain".to_owned())),
+                payload: serde_json::to_value(&WorkspaceSecurityMode::Plaintext)
+                    .expect("plaintext mode"),
+            })
+            .await
+            .expect("pin plaintext");
+
+        let socket = tmp.path().join(format!("gate-{explicit_default}.sock"));
+        let server = start_uds_server(&socket, Arc::clone(&state)).expect("uds server");
+        let (token, _) = state.tokens.mint_ui_token(
+            state.ports.ids.as_ref(),
+            state.ports.clock.as_ref(),
+            None,
+            None,
+        );
+        let mut ui = Pipe::connect(&socket).await;
+        handshake(&mut ui, &token).await;
+
+        let resp = ui
+            .request(
+                10,
+                METHOD_WORKSPACE_ATTACH,
+                json!({ "workspaceId": "ws_cloud_plain" }),
+            )
+            .await;
+        assert_rpc_err(
+            &resp,
+            error_codes::UNAVAILABLE,
+            "unsupported",
+            if explicit_default {
+                "explicit ~/.lody must reject cloud canonical attach"
+            } else {
+                "omitted LODY_DATA_DIR (~/.lody) must reject cloud canonical attach"
+            },
+        );
+
+        ui.close().await;
+        server.shutdown().await;
+        state.shutdown_storage().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cloud_canonical_plaintext_full_lifecycle_live_watch_fence_and_cold_restart() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use lody_app_protocol::next::{
+        FieldTarget, InputId, InputKey, NavigationGroupBy, NavigationList, NavigationPart,
+        NavigationScope, PageRequest, PointQuery, PointRead, Projection, Push, RangeQuery,
+        RangeRead, RangeStart, RangeWindow, Read, Revision, SendMode, SessionId, StopOutcome,
+        StopTurn, Submit, Target, TurnId, Watch,
+    };
+    use lody_app_protocol::{
+        METHOD_DRAFT_SAVE, METHOD_INPUT_SUBMIT, METHOD_SESSION_RENAME, METHOD_TURN_STOP,
+        METHOD_VIEW_CHANGED,
+    };
+    use lody_client::ClientCommand;
+    use lody_core::{VisibleMachineRecord, WorkspaceVisibilityFacts};
+    use lody_engine::LoroEngineHub;
+    use lody_ports::{MachineId, WorkspaceId, WorkspaceSecurityMode};
+    use loro_repo_client::loro_repo_types::WireValue;
+    use loro_repo_client::loro_repo_types::repo_meta::upsert_doc;
+    use loro_repo_client::{ClientOptions, NamespaceConfig};
+
+    let tmp = tempfile::tempdir().expect("tmp");
+    let home = tmp.path().join("home");
+    let data_dir = tmp.path().join("isolated-cloud-data");
+    fs::create_dir_all(&home).expect("mkdir home");
+    fs::create_dir_all(&data_dir).expect("mkdir isolated data");
+
+    let ws_plain = WorkspaceId("ws_cloud_plain".to_owned());
+    let ws_e2ee = WorkspaceId("ws_cloud_e2ee".to_owned());
+    let sid_roost = SessionId("s_cloud_roost".to_owned());
+    let sid_team = SessionId("s_cloud_team".to_owned());
+    let sid_loro = SessionId("s_cloud_loro".to_owned());
+    let sid_private_other = SessionId("ps1_secret_other".to_owned());
+    let user_turn_1 = "11111111-1111-4111-8111-111111111111";
+    let asst_turn_1 = "22222222-2222-4222-8222-222222222222";
+    let asst_turn_live = "33333333-3333-4333-8333-333333333333";
+    let owner_b64 = STANDARD.encode([0x22u8; 32]);
+
+    let visibility = WorkspaceVisibilityFacts {
+        machines: vec![
+            VisibleMachineRecord {
+                machine_id: "m_remote_a".to_owned(),
+                owner_user_id: "cloud-user-1".to_owned(),
+                shared_with_team: false,
+                updated_at: 100,
+            },
+            VisibleMachineRecord {
+                machine_id: "m_remote_b".to_owned(),
+                owner_user_id: "teammate-2".to_owned(),
+                shared_with_team: true,
+                updated_at: 200,
+            },
+        ],
+        local_projects: Vec::new(),
+        session_access: Vec::new(),
+    };
+
+    // Seed real SQLite storage before booting the first AppServer instance.
+    {
+        let hub =
+            LoroEngineHub::open_dir(&data_dir, MachineId("m_desktop".to_owned())).expect("hub");
+        let seeder = hub.engine().connect_in_process(ClientOptions::default());
+        let ns = seeder.namespace(&ws_plain.0, NamespaceConfig::default());
+        let wf = |v: Value| -> WireValue { serde_json::from_value(v).expect("wire value") };
+        let mut ops = Vec::new();
+        let mut add_doc = |doc_id: String, fields: Vec<(&str, Value)>| {
+            let map: std::collections::BTreeMap<String, WireValue> = fields
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), wf(v)))
+                .collect();
+            ops.extend(upsert_doc(&doc_id, map, std::iter::empty::<String>()));
+        };
+        add_doc(
+            "machine-m_remote_a".to_owned(),
+            vec![
+                ("id", json!("m_remote_a")),
+                ("ownerUserId", json!("cloud-user-1")),
+                ("name", json!("MacBook Pro")),
+            ],
+        );
+        add_doc(
+            "machine-m_remote_b".to_owned(),
+            vec![
+                ("id", json!("m_remote_b")),
+                ("ownerUserId", json!("teammate-2")),
+                ("sharedWithTeam", json!(true)),
+            ],
+        );
+        add_doc(
+            format!("session-{}", sid_roost.0),
+            vec![
+                ("title", json!("Cloud Roost Chat")),
+                ("historyBackend", json!("roost")),
+                ("machineId", json!("m_remote_a")),
+                ("userId", json!("cloud-user-1")),
+                ("updatedAt", json!(1_760_000_003_000i64)),
+            ],
+        );
+        add_doc(
+            format!("session-{}", sid_team.0),
+            vec![
+                ("title", json!("Team Machine Chat")),
+                ("historyBackend", json!("roost")),
+                ("machineId", json!("m_remote_b")),
+                ("userId", json!("teammate-2")),
+                ("updatedAt", json!(1_760_000_002_000i64)),
+            ],
+        );
+        // Legacy cloud Loro session (omitted historyBackend).
+        add_doc(
+            format!("session-{}", sid_loro.0),
+            vec![
+                ("title", json!("Legacy Cloud Loro")),
+                ("machineId", json!("m_remote_a")),
+                ("userId", json!("cloud-user-1")),
+                ("updatedAt", json!(1_760_000_001_000i64)),
+            ],
+        );
+        // Private session belonging to another user: MUST be fenced out.
+        add_doc(
+            format!("session-{}", sid_private_other.0),
+            vec![
+                ("title", json!("Secret Other User")),
+                ("historyBackend", json!("roost")),
+                ("machineId", json!("m_remote_b")),
+                ("userId", json!("other-user")),
+                ("isPrivate", json!(true)),
+                ("updatedAt", json!(1_760_000_004_000i64)),
+            ],
+        );
+        ns.meta().batch(ops, None).await.expect("seed meta");
+        let roost = ns.roost(format!("{}:sh:{}", ws_plain.0, sid_roost.0));
+        write_roost_turn(
+            &roost,
+            &owner_b64,
+            user_turn_1,
+            "user",
+            "hello cloud canonical",
+            None,
+            "2026-12-31T00:00:01.000Z",
+        )
+        .await;
+        write_roost_turn(
+            &roost,
+            &owner_b64,
+            asst_turn_1,
+            "assistant",
+            "initial cloud reply",
+            Some(user_turn_1),
+            "2026-12-31T00:00:02.000Z",
+        )
+        .await;
+        hub.suspend_storage().await.expect("suspend seed hub");
+    }
+
+    let make_state = |hub_slot: Option<Arc<LoroEngineHub>>, label: &str| {
+        let home_s = home.to_string_lossy().into_owned();
+        let data_s = data_dir.to_string_lossy().into_owned();
+        let visibility = visibility.clone();
+        let data_dir = data_dir.clone();
+        let label = label.to_owned();
+        async move {
+            let env = HostEnv::from_lookup(|key| match key {
+                keys::HOME => Some(home_s.clone()),
+                keys::LODY_DATA_DIR => Some(data_s.clone()),
+                keys::LODY_PLATFORM => Some("cloud".to_owned()),
+                keys::LODY_MCP_HTTP_DISABLED => Some("1".to_owned()),
+                keys::USER => Some("tester".to_owned()),
+                _ => None,
+            })
+            .expect("env");
+            let backend = Arc::new(FakePlaintextCloudBackend::new("cloud-user-1", visibility));
+            let clock = Arc::new(VirtualClock::new(1_760_000_010_000));
+            let ids = Arc::new(SequentialIdGenerator::new(1));
+            let mut cfg = AppServerAssemblyConfig::new(data_dir, label, None, clock, ids);
+            cfg.initial_agent_subsystem_enabled = false;
+            cfg.desktop_host_managed = true;
+            cfg.daemon_config.desktop_host_managed = true;
+            cfg.daemon_config.use_storage_lease = false;
+            cfg.daemon_config.enable_local_ipc = false;
+            cfg.daemon_config.host_env = Some(env);
+            cfg.daemon_config.in_memory_hub = hub_slot;
+            cfg.server_profile = Some(backend.profile.clone());
+            cfg.control_backend = Some(backend);
+            Box::pin(build_assembled_server_state(cfg))
+                .await
+                .expect("assemble cloud server")
+        }
+    };
+
+    // --- Boot 1: live watch, multi-machine navigation, streaming push, receipts, fencing ---
+    let hub1 = LoroEngineHub::open_dir(&data_dir, MachineId("m_desktop".to_owned())).expect("hub1");
+    let state1 = make_state(Some(Arc::clone(&hub1)), "host-cloud-canon-1").await;
+    state1
+        .ports
+        .host_control
+        .start_daemon(
+            DaemonStartParams {
+                workspace_id: Some(ws_plain.clone()),
+                read_only_offline: false,
+                account_id: Some("cloud-user-1".to_owned()),
+            },
+            1,
+        )
+        .await
+        .expect("start daemon");
+    state1
+        .ports
+        .client_port
+        .execute(ClientCommand::Workspace {
+            action: "pin_security_mode".to_owned(),
+            workspace_id: Some(ws_plain.clone()),
+            payload: serde_json::to_value(&WorkspaceSecurityMode::Plaintext).expect("plain"),
+        })
+        .await
+        .expect("pin plain");
+    state1
+        .ports
+        .client_port
+        .execute(ClientCommand::Workspace {
+            action: "pin_security_mode".to_owned(),
+            workspace_id: Some(ws_e2ee.clone()),
+            payload: serde_json::to_value(&WorkspaceSecurityMode::Encrypted {
+                genesis_hash: "a".repeat(64),
+            })
+            .expect("e2ee"),
+        })
+        .await
+        .expect("pin e2ee");
+
+    let socket1 = tmp.path().join("cloud-canon-1.sock");
+    let server1 = start_uds_server(&socket1, Arc::clone(&state1)).expect("uds1");
+    let (token1, _) = state1.tokens.mint_ui_token(
+        state1.ports.ids.as_ref(),
+        state1.ports.clock.as_ref(),
+        None,
+        None,
+    );
+    let mut ui = Pipe::connect(&socket1).await;
+    handshake(&mut ui, &token1).await;
+
+    // 1. Encrypted cloud workspace is rejected honestly with Unsupported.
+    let enc_resp = ui
+        .request(
+            10,
+            METHOD_WORKSPACE_ATTACH,
+            json!({ "workspaceId": ws_e2ee.0 }),
+        )
+        .await;
+    assert_rpc_err(
+        &enc_resp,
+        error_codes::UNAVAILABLE,
+        "unsupported",
+        "encrypted cloud workspace must stay on existing E2EE path",
+    );
+
+    // 2. Plaintext cloud workspace attaches with full live capabilities.
+    let att_resp = ui
+        .request(
+            11,
+            METHOD_WORKSPACE_ATTACH,
+            json!({ "workspaceId": ws_plain.0 }),
+        )
+        .await;
+    assert!(att_resp.get("error").is_none(), "{att_resp}");
+    let attached: WorkspaceAttachResult =
+        serde_json::from_value(att_resp["result"].clone()).expect("attach result");
+    assert_eq!(attached.workspace_id, ws_plain);
+    assert_eq!(attached.user_id.0, "cloud-user-1");
+    assert!(!attached.machine_id.0.trim().is_empty());
+    assert!(attached.capabilities.page_replace);
+    assert_eq!(attached.capabilities.view_delta, Some(1));
+    assert!(attached.capabilities.range_read);
+    assert!(attached.capabilities.turn_stop);
+    assert!(attached.capabilities.input_submit);
+    assert!(attached.capabilities.input_receipt);
+
+    // 3. Query::Navigation lists own Roost, shared team-machine Roost, and legacy Loro,
+    //    while excluding another user's private session.
+    let nav_list = NavigationList::Active {
+        scope: NavigationScope::Team,
+        owners: None,
+        machines: None,
+        projects: None,
+        group_by: NavigationGroupBy::Recent,
+        zone: "UTC".to_owned(),
+        search: None,
+    };
+    let groups_resp = ui
+        .request(
+            12,
+            METHOD_VIEW_READ,
+            serde_json::to_value(Read::Page(PageRequest {
+                query: Query::Navigation {
+                    workspace_id: ws_plain.clone(),
+                    list: Box::new(nav_list.clone()),
+                    part: Box::new(NavigationPart::Groups {}),
+                },
+                window: Window {
+                    at: Position::Head,
+                    rows: 20,
+                    bytes: MESSAGE_BYTES,
+                },
+            }))
+            .expect("nav groups read"),
+        )
+        .await;
+    assert!(groups_resp.get("error").is_none(), "{groups_resp}");
+    let layout_rev = groups_resp["result"]["page"]["revision"]
+        .as_u64()
+        .expect("nav layout revision");
+    let group_keys: Vec<String> = groups_resp["result"]["page"]["items"]
+        .as_array()
+        .expect("nav group items")
+        .iter()
+        .filter_map(|row| row["id"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        !group_keys.is_empty(),
+        "expected non-empty navigation groups: {groups_resp}"
+    );
+    let mut nav_ids: Vec<String> = Vec::new();
+    for (nav_req_id, group) in (120u32..).zip(group_keys) {
+        let roots_resp = ui
+            .request(
+                nav_req_id,
+                METHOD_VIEW_READ,
+                serde_json::to_value(Read::Page(PageRequest {
+                    query: Query::Navigation {
+                        workspace_id: ws_plain.clone(),
+                        list: Box::new(nav_list.clone()),
+                        part: Box::new(NavigationPart::Roots {
+                            group,
+                            layout: layout_rev,
+                        }),
+                    },
+                    window: Window {
+                        at: Position::Head,
+                        rows: 20,
+                        bytes: MESSAGE_BYTES,
+                    },
+                }))
+                .expect("nav roots read"),
+            )
+            .await;
+        assert!(roots_resp.get("error").is_none(), "{roots_resp}");
+        for row in roots_resp["result"]["page"]["items"]
+            .as_array()
+            .expect("nav root items")
+        {
+            if let Some(id) = row["id"].as_str() {
+                nav_ids.push(id.to_owned());
+            }
+        }
+    }
+    assert!(nav_ids.iter().any(|id| id == &sid_roost.0), "{nav_ids:?}");
+    assert!(nav_ids.iter().any(|id| id == &sid_team.0), "{nav_ids:?}");
+    assert!(nav_ids.iter().any(|id| id == &sid_loro.0), "{nav_ids:?}");
+    assert!(
+        !nav_ids.iter().any(|id| id == &sid_private_other.0),
+        "private session of another user must be fenced out: {nav_ids:?}"
+    );
+
+    // 4. Live view/watch on Query::History(Turns) delivers seeded turns AND pushes live replies.
+    let watch_resp = ui
+        .request(
+            13,
+            METHOD_VIEW_WATCH,
+            serde_json::to_value(Watch {
+                query: Query::History {
+                    workspace_id: ws_plain.clone(),
+                    session_id: sid_roost.clone(),
+                    projection: Projection::Turns,
+                },
+                window: Window::tail(20, MESSAGE_BYTES),
+                push: Some(Push {
+                    frames: 8,
+                    bytes: MESSAGE_BYTES,
+                    replace: true,
+                }),
+                replace: None,
+            })
+            .expect("history watch"),
+        )
+        .await;
+    assert!(watch_resp.get("error").is_none(), "{watch_resp}");
+    let initial_items = watch_resp["result"]["page"]["items"]
+        .as_array()
+        .expect("initial history items");
+    assert_eq!(initial_items.len(), 2, "{watch_resp}");
+    assert_eq!(initial_items[0]["id"], user_turn_1);
+    assert_eq!(initial_items[1]["id"], asst_turn_1);
+
+    // Write a new live streaming reply into real SQLite Roost and verify view/changed push arrives!
+    let live_writer = hub1.engine().connect_in_process(ClientOptions::default());
+    let live_ns = live_writer.namespace(&ws_plain.0, NamespaceConfig::default());
+    let live_roost = live_ns.roost(format!("{}:sh:{}", ws_plain.0, sid_roost.0));
+    write_roost_turn(
+        &live_roost,
+        &owner_b64,
+        asst_turn_live,
+        "assistant",
+        "live streamed cloud reply",
+        Some(user_turn_1),
+        "2026-12-31T00:00:03.000Z",
+    )
+    .await;
+
+    let mut saw_live_push = false;
+    for _ in 0..8 {
+        let notice = tokio::time::timeout(Duration::from_secs(5), ui.recv_json())
+            .await
+            .expect("live view/changed push timeout");
+        if notice.get("method").and_then(Value::as_str) == Some(METHOD_VIEW_CHANGED)
+            && notice.to_string().contains("live streamed cloud reply")
+        {
+            saw_live_push = true;
+            break;
+        }
+    }
+    assert!(
+        saw_live_push,
+        "plaintext cloud view/watch must push real-time view/changed when a reply lands"
+    );
+
+    // Read tail to get the authoritative version of `asst_turn_live` for RangeRead.
+    let tail_resp = ui
+        .request(
+            135,
+            METHOD_VIEW_READ,
+            serde_json::to_value(Read::Page(PageRequest {
+                query: Query::History {
+                    workspace_id: ws_plain.clone(),
+                    session_id: sid_roost.clone(),
+                    projection: Projection::Turns,
+                },
+                window: Window::tail(20, MESSAGE_BYTES),
+            }))
+            .expect("tail read"),
+        )
+        .await;
+    assert!(tail_resp.get("error").is_none(), "{tail_resp}");
+    let live_version = tail_resp["result"]["page"]["items"]
+        .as_array()
+        .expect("tail items")
+        .iter()
+        .find(|row| row["id"] == asst_turn_live)
+        .and_then(|row| row["version"].as_u64())
+        .expect("live turn version") as u32;
+
+    // 5. Range read (Blocks), SessionFacts, TurnOrder, and InputReceipt work on plaintext cloud.
+    let range_resp = ui
+        .request(
+            14,
+            METHOD_VIEW_READ,
+            serde_json::to_value(Read::Range(RangeRead {
+                query: RangeQuery {
+                    workspace_id: ws_plain.clone(),
+                    session_id: sid_roost.clone(),
+                    id: TurnId(asst_turn_live.to_owned()),
+                    version: Revision(live_version),
+                    field: FieldTarget::Blocks,
+                },
+                range: RangeWindow {
+                    start: RangeStart::Offset(0),
+                    bytes: MESSAGE_BYTES,
+                    rows: Some(16),
+                },
+            }))
+            .expect("range read"),
+        )
+        .await;
+    assert!(range_resp.get("error").is_none(), "{range_resp}");
+
+    let facts_resp = ui
+        .request(
+            15,
+            METHOD_VIEW_READ,
+            serde_json::to_value(Read::Point(PointRead {
+                query: PointQuery::SessionFacts {
+                    workspace_id: ws_plain.clone(),
+                    session_id: sid_roost.clone(),
+                },
+            }))
+            .expect("facts read"),
+        )
+        .await;
+    assert!(facts_resp.get("error").is_none(), "{facts_resp}");
+
+    let order_resp = ui
+        .request(
+            16,
+            METHOD_VIEW_READ,
+            serde_json::to_value(Read::Point(PointRead {
+                query: PointQuery::TurnOrder {
+                    workspace_id: ws_plain.clone(),
+                    session_id: sid_roost.clone(),
+                    left: TurnId(user_turn_1.to_owned()),
+                    right: TurnId(asst_turn_live.to_owned()),
+                },
+            }))
+            .expect("order read"),
+        )
+        .await;
+    // Cold-opening the cloud session must NOT eagerly build the MC index;
+    // TurnOrder returns Busy (retryable) until the index is caught up.
+    assert_rpc_err(
+        &order_resp,
+        error_codes::BUSY,
+        "busy",
+        "cold cloud session must not eagerly trigger MC index catch-up",
+    );
+
+    let receipt_found = ui
+        .request(
+            17,
+            METHOD_VIEW_READ,
+            serde_json::to_value(Read::Point(PointRead {
+                query: PointQuery::InputReceipt(InputKey {
+                    target: Target {
+                        workspace_id: ws_plain.clone(),
+                        session_id: sid_roost.clone(),
+                        machine_id: attached.machine_id.clone(),
+                    },
+                    input_id: InputId(user_turn_1.to_owned()),
+                }),
+            }))
+            .expect("receipt found"),
+        )
+        .await;
+    assert!(receipt_found.get("error").is_none(), "{receipt_found}");
+    assert_eq!(receipt_found["result"]["result"], json!("accepted"));
+
+    let receipt_missing = ui
+        .request(
+            18,
+            METHOD_VIEW_READ,
+            serde_json::to_value(Read::Point(PointRead {
+                query: PointQuery::InputReceipt(InputKey {
+                    target: Target {
+                        workspace_id: ws_plain.clone(),
+                        session_id: sid_roost.clone(),
+                        machine_id: attached.machine_id.clone(),
+                    },
+                    input_id: InputId("99999999-9999-4999-8999-999999999999".to_owned()),
+                }),
+            }))
+            .expect("receipt missing"),
+        )
+        .await;
+    assert!(receipt_missing.get("error").is_none(), "{receipt_missing}");
+    assert_eq!(receipt_missing["result"]["result"], json!("unknown"));
+
+    // 6. Legacy cloud Loro session history returns honest Unsupported (keeps LoroDoc reader).
+    let loro_hist_resp = ui
+        .request(
+            19,
+            METHOD_VIEW_READ,
+            serde_json::to_value(Read::Page(PageRequest {
+                query: Query::History {
+                    workspace_id: ws_plain.clone(),
+                    session_id: sid_loro.clone(),
+                    projection: Projection::Turns,
+                },
+                window: Window::tail(20, MESSAGE_BYTES),
+            }))
+            .expect("loro hist read"),
+        )
+        .await;
+    assert_rpc_err(
+        &loro_hist_resp,
+        error_codes::UNAVAILABLE,
+        "unsupported",
+        "legacy cloud Loro session history should stay on LoroDoc reader",
+    );
+
+    // 7. turn/stop on non-active turn returns Stale (full auth + write check + meta CAS).
+    let stop_resp = ui
+        .request(
+            20,
+            METHOD_TURN_STOP,
+            serde_json::to_value(StopTurn {
+                target: Target {
+                    workspace_id: ws_plain.clone(),
+                    session_id: sid_roost.clone(),
+                    machine_id: attached.machine_id.clone(),
+                },
+                expected_turn_id: TurnId(user_turn_1.to_owned()),
+            })
+            .expect("stop"),
+        )
+        .await;
+    assert!(stop_resp.get("error").is_none(), "{stop_resp}");
+    assert_eq!(
+        stop_resp["result"]["result"],
+        serde_json::to_value(StopOutcome::Stale).expect("stale")
+    );
+
+    // 8. Unsupported Round-1 cloud queries & mutations fail honestly with Unsupported (-32005).
+    for (id, method, params) in [
+        (
+            21,
+            METHOD_VIEW_READ,
+            serde_json::to_value(Read::Page(PageRequest {
+                query: Query::Schedules {
+                    workspace_id: ws_plain.clone(),
+                },
+                window: Window {
+                    at: Position::Head,
+                    rows: 10,
+                    bytes: MESSAGE_BYTES,
+                },
+            }))
+            .expect("schedules"),
+        ),
+        (
+            22,
+            METHOD_INPUT_SUBMIT,
+            serde_json::to_value(Submit {
+                target: Target {
+                    workspace_id: ws_plain.clone(),
+                    session_id: sid_roost.clone(),
+                    machine_id: attached.machine_id.clone(),
+                },
+                input_id: InputId("44444444-4444-4444-8444-444444444444".to_owned()),
+                text: "queued item".to_owned(),
+                mode: SendMode::Queue {},
+                attachments: Vec::new(),
+                quotes: Vec::new(),
+                run_config: None,
+                create_session: None,
+            })
+            .expect("queue submit"),
+        ),
+        (
+            23,
+            METHOD_SESSION_RENAME,
+            json!({
+                "workspaceId": ws_plain.0,
+                "sessionId": sid_roost.0,
+                "title": "New Title",
+            }),
+        ),
+        (
+            24,
+            METHOD_DRAFT_SAVE,
+            json!({
+                "target": {
+                    "workspaceId": ws_plain.0,
+                    "sessionId": sid_roost.0,
+                    "machineId": attached.machine_id.0,
+                },
+                "draftId": "d-1",
+                "text": "hello draft",
+            }),
+        ),
+    ] {
+        let resp = ui.request(id, method, params).await;
+        assert_rpc_err(&resp, error_codes::UNAVAILABLE, "unsupported", method);
+    }
+
+    ui.close().await;
+    server1.shutdown().await;
+    state1.shutdown_storage().await;
+    drop(live_writer);
+    hub1.suspend_storage().await.expect("suspend hub1");
+
+    // --- Boot 2: cold restart from disk confirms all 3 turns persist ---
+    let state2 = make_state(None, "host-cloud-canon-2").await;
+    state2
+        .ports
+        .host_control
+        .start_daemon(
+            DaemonStartParams {
+                workspace_id: Some(ws_plain.clone()),
+                read_only_offline: false,
+                account_id: Some("cloud-user-1".to_owned()),
+            },
+            1,
+        )
+        .await
+        .expect("start daemon 2");
+    state2
+        .ports
+        .client_port
+        .execute(ClientCommand::Workspace {
+            action: "pin_security_mode".to_owned(),
+            workspace_id: Some(ws_plain.clone()),
+            payload: serde_json::to_value(&WorkspaceSecurityMode::Plaintext).expect("plain 2"),
+        })
+        .await
+        .expect("pin plain 2");
+
+    let socket2 = tmp.path().join("cloud-canon-2.sock");
+    let server2 = start_uds_server(&socket2, Arc::clone(&state2)).expect("uds2");
+    let (token2, _) = state2.tokens.mint_ui_token(
+        state2.ports.ids.as_ref(),
+        state2.ports.clock.as_ref(),
+        None,
+        None,
+    );
+    let mut ui2 = Pipe::connect(&socket2).await;
+    handshake(&mut ui2, &token2).await;
+
+    let att2 = ui2
+        .request(
+            30,
+            METHOD_WORKSPACE_ATTACH,
+            json!({ "workspaceId": ws_plain.0 }),
+        )
+        .await;
+    assert!(att2.get("error").is_none(), "{att2}");
+
+    let hist2 = ui2
+        .request(
+            31,
+            METHOD_VIEW_READ,
+            serde_json::to_value(Read::Page(PageRequest {
+                query: Query::History {
+                    workspace_id: ws_plain.clone(),
+                    session_id: sid_roost.clone(),
+                    projection: Projection::Turns,
+                },
+                window: Window::tail(20, MESSAGE_BYTES),
+            }))
+            .expect("cold hist read"),
+        )
+        .await;
+    assert!(hist2.get("error").is_none(), "{hist2}");
+    let items2 = hist2["result"]["page"]["items"]
+        .as_array()
+        .expect("cold history items");
+    assert_eq!(items2.len(), 3, "{hist2}");
+    assert_eq!(items2[0]["id"], user_turn_1);
+    assert_eq!(items2[1]["id"], asst_turn_1);
+    assert_eq!(items2[2]["id"], asst_turn_live);
+
+    ui2.close().await;
+    server2.shutdown().await;
+    state2.shutdown_storage().await;
+}

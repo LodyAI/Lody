@@ -196,7 +196,7 @@ pub(crate) async fn run_session_command(
     method: &str,
     params: Value,
 ) -> Result<Value, NextError> {
-    let host = next.current_host().ok_or(NextError::Closed)?;
+    let host = next.require_local_host()?;
     host.verify().await?;
     match method {
         METHOD_SESSION_RETRY_SYNC => {

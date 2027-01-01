@@ -178,6 +178,8 @@ pub fn build_server_state_with_data_dir_and_ports(
         #[cfg(feature = "desktop-next")]
         desktop_next_allowed: false,
         #[cfg(feature = "desktop-next")]
+        desktop_next_cloud_allowed: false,
+        #[cfg(feature = "desktop-next")]
         host_lifecycle: None,
         #[cfg(all(feature = "desktop-next", feature = "connected"))]
         next_cloud: None,

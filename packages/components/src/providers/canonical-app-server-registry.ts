@@ -228,6 +228,13 @@ export interface CanonicalWorkspaceSubmitParams {
 }
 
 export interface CanonicalWorkspaceInputTransport {
+  /**
+   * When true (plaintext cloud Round 1), only direct `send` and `steer` on
+   * existing Roost sessions without attachments route through canonical
+   * `input/submit`; session creation, attachments, queue, and interrupt-and-send
+   * stay on the existing Roost path.
+   */
+  readonly cloudDirectOnly?: boolean;
   submit(
     params: CanonicalWorkspaceSubmitParams,
     signal?: AbortSignal

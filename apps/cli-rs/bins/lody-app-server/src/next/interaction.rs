@@ -69,7 +69,7 @@ impl super::Connection {
         &self,
         params: InteractionRespondParams,
     ) -> Result<InteractionRespondResult, Error> {
-        let host = self.current_host().ok_or(Error::Closed)?;
+        let host = self.require_local_host()?;
         params.validate()?;
         host.check_target(&params.target)?;
         let sid = params.target.session_id;

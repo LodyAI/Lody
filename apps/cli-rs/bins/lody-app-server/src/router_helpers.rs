@@ -268,6 +268,7 @@ pub(crate) mod next_wire {
         match e.kind {
             PortErrorKind::Forbidden => Error::Unauthorized,
             PortErrorKind::InvalidInput => Error::InvalidRequest,
+            PortErrorKind::CapabilityUnavailable => Error::Unsupported,
             PortErrorKind::Unavailable | PortErrorKind::Conflict => Error::Busy,
             _ => Error::Unconfirmed,
         }

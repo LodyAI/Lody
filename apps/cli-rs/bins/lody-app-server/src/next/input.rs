@@ -7,6 +7,8 @@ use crate::router_helpers::next_commands::{
 };
 use lody_app::{AppResponse, VerifiedPrincipal};
 use lody_app_protocol::next::*;
+use lody_client::desktop_workspace::{PlaintextCloudReceipt, PlaintextCloudSubmitMode};
+use lody_mobile_projection::SendTurnResult;
 use lody_ports::data_plane::LocalQueueState;
 use serde_json::{Value, json};
 
@@ -55,6 +57,17 @@ impl Host {
         id: &str,
         text: Option<&str>,
     ) -> Result<Receipt, Error> {
+        if self.is_cloud() {
+            let verdict = self
+                .window
+                .next_plaintext_cloud_receipt(&self.owner.ws, sid, &self.owner.user, id)
+                .await
+                .map_err(port)?;
+            return Ok(match verdict {
+                PlaintextCloudReceipt::Accepted => Receipt::Accepted,
+                PlaintextCloudReceipt::Unknown => Receipt::Unknown,
+            });
+        }
         Ok(self.prior(sid, id, text).await?.unwrap_or(Receipt::Unknown))
     }
 
@@ -272,6 +285,53 @@ impl Host {
             .map(run_config_override_json)
             .transpose()?;
         let target = &input.target;
+        if self.is_cloud() {
+            if !input.attachments.is_empty() || input.create_session.is_some() {
+                return Err(Error::Unsupported);
+            }
+            let cloud_mode = match input.mode {
+                SendMode::Send {} => PlaintextCloudSubmitMode::Send,
+                SendMode::Steer { expected_turn_id } => PlaintextCloudSubmitMode::Steer {
+                    expected_turn_id: expected_turn_id.0,
+                },
+                SendMode::Queue {} | SendMode::InterruptAndSend { .. } => {
+                    return Err(Error::Unsupported);
+                }
+            };
+            let mut cfg = serde_json::Map::new();
+            cfg.insert("prompt".to_owned(), Value::String(composed.prompt.clone()));
+            if !input.quotes.is_empty()
+                && let Some(text_block) = composed.text_block.clone()
+            {
+                cfg.insert("inputBlocks".to_owned(), Value::Array(vec![text_block]));
+            }
+            if let Some(Value::Object(ov)) = run_config_override {
+                for (k, v) in ov {
+                    cfg.insert(k, v);
+                }
+            }
+            let outcome = self
+                .window
+                .next_plaintext_cloud_submit(
+                    &self.owner.ws,
+                    &target.session_id,
+                    &self.owner.user,
+                    &input.input_id.0,
+                    cloud_mode,
+                    &composed.prompt,
+                    Value::Object(cfg),
+                )
+                .await
+                .map_err(port)?;
+            self.verify().await?;
+            return Ok(match outcome {
+                SendTurnResult::Accepted { .. }
+                | SendTurnResult::Uploaded { .. }
+                | SendTurnResult::Queued { .. } => Receipt::Accepted,
+                SendTurnResult::Unknown { .. } => Receipt::Unknown,
+                SendTurnResult::NotSent { .. } => Receipt::Rejected,
+            });
+        }
         let runtime = self
             .server
             .agent_subsystem
@@ -382,6 +442,13 @@ impl Host {
         }
         if lody_app::local_roost::archived(&self.session(&sid)?) {
             return Err(Error::InvalidRequest);
+        }
+        if self.is_cloud() {
+            return self
+                .window
+                .next_plaintext_cloud_stop(&self.owner.ws, &sid, &self.owner.user, &turn.0)
+                .await
+                .map_err(port);
         }
         let runtime = self
             .server

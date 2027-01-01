@@ -3,7 +3,7 @@
 mod catalog;
 pub(crate) mod cloud_create;
 mod collab;
-mod guide_steer;
+pub(crate) mod guide_steer;
 pub(crate) mod roost_access;
 mod roost_mq;
 pub(crate) mod roost_ops;

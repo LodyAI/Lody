@@ -1598,7 +1598,9 @@ void test('initRendererAppServerBridge exposes canonicalProvider only when canon
 
   const ipc = {
     async invoke(channel) {
-      return channel === 'app.getAppServerCutoverSwitch' ? { enabled: true } : null
+      return channel === 'app.getAppServerCutoverSwitch'
+        ? { enabled: true, cloudCanonicalEnabled: true }
+        : null
     },
     on: () => () => {},
     send: () => {},
@@ -1779,7 +1781,9 @@ void test('initRendererAppServerBridge skips loadCanonicalWasm when cutover disa
   const enabledSession = await initRendererAppServerBridge(
     {
       async invoke(channel) {
-        return channel === 'app.getAppServerCutoverSwitch' ? { enabled: true } : null
+        return channel === 'app.getAppServerCutoverSwitch'
+          ? { enabled: true, cloudCanonicalEnabled: true }
+          : null
       },
       on: () => () => {},
       send: () => {},
@@ -2028,4 +2032,66 @@ void test('createCanonicalWorkspaceClientRegistry honors supportsWorkspace gate 
 
   registry.dispose()
   client.close('test_done')
+})
+
+void test('initRendererAppServerBridge derives default supportsWorkspace from localCanonicalEnabled and cloudCanonicalEnabled', async () => {
+  const wasm = createMockCanonicalWasmModule()
+  const runCase = async (cutover) => {
+    const session = await initRendererAppServerBridge(
+      {
+        async invoke(channel) {
+          return channel === 'app.getAppServerCutoverSwitch' ? cutover : null
+        },
+        on: () => () => {},
+        send: () => {},
+        acquireBridgePort() {}
+      },
+      { canonicalWasm: wasm }
+    )
+    assert.ok(session?.canonicalProvider)
+    const result = {
+      localHist: Boolean(session.canonicalProvider.createHistoryTransport('lw_local_1', 's1')),
+      cloudHist: Boolean(session.canonicalProvider.createHistoryTransport('jx7cloudorg', 's1')),
+      localInputDirectOnly:
+        session.canonicalProvider.createInputTransport('lw_local_1')?.cloudDirectOnly ?? null,
+      cloudInputDirectOnly:
+        session.canonicalProvider.createInputTransport('jx7cloudorg')?.cloudDirectOnly ?? null
+    }
+    session.dispose()
+    await flushMicrotasks(4)
+    return result
+  }
+
+  // Local Desktop: local workspaces enabled (full canonical), cloud blocked.
+  assert.deepEqual(
+    await runCase({ enabled: true, localCanonicalEnabled: true, cloudCanonicalEnabled: false }),
+    {
+      localHist: true,
+      cloudHist: false,
+      localInputDirectOnly: false,
+      cloudInputDirectOnly: null
+    }
+  )
+
+  // Cloud Desktop in default ~/.lody: both local and cloud stay closed.
+  assert.deepEqual(
+    await runCase({ enabled: true, localCanonicalEnabled: false, cloudCanonicalEnabled: false }),
+    {
+      localHist: false,
+      cloudHist: false,
+      localInputDirectOnly: null,
+      cloudInputDirectOnly: null
+    }
+  )
+
+  // Cloud Desktop in isolated LODY_DATA_DIR: plaintext cloud enabled (cloudDirectOnly: true), lw_* stays off.
+  assert.deepEqual(
+    await runCase({ enabled: true, localCanonicalEnabled: false, cloudCanonicalEnabled: true }),
+    {
+      localHist: false,
+      cloudHist: true,
+      localInputDirectOnly: null,
+      cloudInputDirectOnly: true
+    }
+  )
 })

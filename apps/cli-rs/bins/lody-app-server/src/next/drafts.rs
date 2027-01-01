@@ -19,7 +19,7 @@ impl super::Connection {
         &self,
         params: DraftSaveParams,
     ) -> Result<DraftSaveResult, Error> {
-        let host = self.current_host().ok_or(Error::Closed)?;
+        let host = self.require_local_host()?;
         params.validate()?;
         host.check_target(&params.target)?;
         host.verify().await?;
@@ -53,7 +53,7 @@ impl super::Connection {
         &self,
         params: DraftClearParams,
     ) -> Result<DraftClearResult, Error> {
-        let host = self.current_host().ok_or(Error::Closed)?;
+        let host = self.require_local_host()?;
         params.validate()?;
         host.check_target(&params.target)?;
         host.verify().await?;

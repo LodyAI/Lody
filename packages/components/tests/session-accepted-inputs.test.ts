@@ -3304,4 +3304,150 @@ describe('Phase 3C legacy IndexedDB outbox drain & reconciliation', () => {
       memory: { providerId: 'mem-p', memoryId: 'mem-1' },
     });
   });
+
+  it('plaintext cloud hybrid routes direct Send/Steer to canonical input/submit and keeps attachments, creation, queue, and e2ee on existing Roost path', async () => {
+    const factory = new IDBFactory();
+    vi.stubGlobal('indexedDB', factory);
+    vi.stubGlobal('IDBKeyRange', IDBKeyRange);
+    vi.stubGlobal('navigator', {
+      locks: {
+        request: async (
+          _name: string,
+          _opts: unknown,
+          fn: () => Promise<unknown>
+        ): Promise<unknown> => fn(),
+      },
+    });
+
+    const canonicalSubmitted: Array<{ inputId: string; mode: string; expectedTurnId?: string }> =
+      [];
+    const legacyAccepted: string[] = [];
+
+    setCanonicalWorkspaceTransportProvider({
+      createHistoryTransport: () => null,
+      createInputTransport: () => ({
+        cloudDirectOnly: true,
+        submit: vi.fn(async (params) => {
+          canonicalSubmitted.push({
+            inputId: params.inputId,
+            mode: params.mode,
+            ...(params.expectedTurnId ? { expectedTurnId: params.expectedTurnId } : {}),
+          });
+          return 'accepted';
+        }),
+        lookupReceipt: vi.fn(async () => 'accepted'),
+        stopTurn: vi.fn(async () => 'applied'),
+        stageAttachments: vi.fn(async () => {
+          throw new Error('must not stage cloud attachments via canonical in round 1');
+        }),
+        cancelAttachmentStaging: vi.fn(async () => true),
+      }),
+    });
+    cleanup.push(() => setCanonicalWorkspaceTransportProvider(null));
+
+    const fakeStore = {
+      getState: () => ({ mq: [] }),
+      commitState: async () => {},
+      history: { indexOf: () => -1, turn: () => undefined },
+      sessionData: {
+        history: { readTurn: async () => ({ state: 'missing' as const }) },
+        inputAcceptance: {
+          targetMachineId: 'target-machine',
+          accept: async (entry: { id: string }) => {
+            legacyAccepted.push(entry.id);
+            return { status: 'accepted' as const, turnId: entry.id, active: true };
+          },
+          acceptAndDispatch: async (entry: { id: string }) => {
+            legacyAccepted.push(entry.id);
+            return { status: 'accepted' as const, turnId: entry.id, active: true };
+          },
+          lookup: async () => ({ status: 'unobserved' as const }),
+        },
+      },
+      dispose: () => {},
+    };
+    const resources = createSessionSendResources({
+      acquire: async () => fakeStore as never,
+      releaseRef: () => {},
+    });
+
+    const owner = createWorkspaceAcceptedInputs({
+      runtime: {
+        contentMode: 'plaintext',
+        repo: {
+          getDocMeta: async (roomId: string) =>
+            roomId === getSessionRoomId('input-session' as SessionId)
+              ? {
+                  meta: {
+                    id: 'input-session',
+                    machineId: 'target-machine',
+                    historyBackend: 'roost',
+                  },
+                }
+              : roomId ===
+                  getMachineRoomId(
+                    'target-machine' as NonNullable<PendingSessionSend['targetMachineId']>
+                  )
+                ? {
+                    meta: {
+                      id: 'target-machine',
+                      protocolCapabilities: {
+                        ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+                      },
+                    },
+                  }
+                : undefined,
+        },
+        sendResources: resources,
+      } as unknown as WorkspaceRuntime,
+      accountId: 'source-user',
+      workspaceId: 'jx7plaincloud',
+      idbFactory: factory,
+      visible: async () => false,
+    });
+    cleanup.push(async () => {
+      await owner.dispose();
+      await resources.dispose();
+    });
+
+    // 1. Direct text send goes through canonical input/submit.
+    owner.enqueue(send('cloud-direct-send', { workspaceId: 'jx7plaincloud' }));
+    // 2. Direct steer goes through canonical input/submit.
+    owner.enqueue(
+      send('cloud-direct-steer', {
+        workspaceId: 'jx7plaincloud',
+        delivery: { kind: 'guide', expectedTurnId: 'turn-running' },
+      })
+    );
+    // 3. Send with an attachment falls back to legacy Roost inputAcceptance (never canonical stageAttachments).
+    owner.enqueue(
+      send('cloud-attachment-send', {
+        workspaceId: 'jx7plaincloud',
+        attachments: [
+          {
+            id: 'att-1',
+            kind: 'image',
+            name: 'shot.png',
+            mimeType: 'image/png',
+            lastModified: 1,
+            ready: {
+              type: 'image',
+              imageId: 'prepared-image',
+              mimeType: 'image/png',
+              sizeBytes: 12,
+            },
+          } as never,
+        ],
+      })
+    );
+
+    await vi.waitFor(() => {
+      expect(canonicalSubmitted).toHaveLength(2);
+      expect(legacyAccepted).toEqual(['cloud-attachment-send']);
+    });
+    expect(canonicalSubmitted).toEqual([
+      { inputId: 'cloud-direct-send', mode: 'send' },
+      { inputId: 'cloud-direct-steer', mode: 'steer', expectedTurnId: 'turn-running' },
+    ]);
+  });
 });

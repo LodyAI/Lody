@@ -130,6 +130,105 @@ pub fn visible_history(id: &str, obj: &Map<String, Value>, owner: &str, machine:
     visible_for_backend(id, obj, owner, machine, true)
 }
 
+/// Checks whether a flat session Meta row belongs to a plaintext cloud workspace for
+/// read-only sidebar/history projection.
+///
+/// Unlike local-only [`visible_history`], a cloud workspace contains sessions across
+/// multiple machines and workspace members; private sessions (`ps1_*`, `isPrivate`,
+/// `private`, or `visibility: "private"`) remain visible only to their own `viewer_user`.
+/// Missing/null `historyBackend` is allowed for legacy cloud Loro sessions (`visible_cloud_history`),
+/// whereas [`visible_cloud_roost`] requires explicit `historyBackend: "roost"`.
+fn visible_cloud_for_backend(
+    id: &str,
+    obj: &Map<String, Value>,
+    viewer_user: &str,
+    roost_only: bool,
+) -> bool {
+    let id_trimmed = id.trim();
+    if id_trimmed.is_empty() || viewer_user.trim().is_empty() {
+        return false;
+    }
+    if let Some(meta_id) = obj.get("id")
+        && !meta_id.is_null()
+        && meta_id.as_str() != Some(id)
+    {
+        return false;
+    }
+    let backend_ok = match obj.get("historyBackend") {
+        Some(Value::String(b)) if b == "roost" => true,
+        Some(Value::String(b)) if b == "loro" => !roost_only,
+        None | Some(Value::Null) => !roost_only,
+        _ => false,
+    };
+    if !backend_ok {
+        return false;
+    }
+    if !is_optional_bool_false(obj.get("deleted"))
+        || !is_optional_bool_false(obj.get("isDeleted"))
+        || obj.get("importFence").is_some_and(|v| !v.is_null())
+        || !is_optional_bool_false(obj.get("encrypted"))
+    {
+        return false;
+    }
+    let is_private = id_trimmed.starts_with("ps1_")
+        || !is_optional_bool_false(obj.get("isPrivate"))
+        || !is_optional_bool_false(obj.get("private"))
+        || obj.get("visibility").and_then(Value::as_str) == Some("private");
+    if is_private {
+        let owner_matches = match (obj.get("userId"), obj.get("ownerUserId")) {
+            (Some(Value::String(u)), None | Some(Value::Null)) => u == viewer_user,
+            (Some(Value::String(u)), Some(Value::String(ou))) => {
+                u == viewer_user && ou == viewer_user
+            }
+            _ => false,
+        };
+        if !owner_matches {
+            return false;
+        }
+    }
+    match obj.get("contentMode") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(mode)) if mode == "plaintext" => {}
+        Some(_) => return false,
+    }
+    if !is_optional_bool(obj.get("isArchived"))
+        || !is_optional_str(obj.get("title"))
+        || !is_optional_str(obj.get("parentSessionId"))
+        || !is_optional_str(obj.get("parentConversationId"))
+        || !is_optional_str(obj.get("processingUserMsgId"))
+        || !matches!(
+            obj.get("project"),
+            None | Some(Value::Null) | Some(Value::Object(_))
+        )
+        || !matches!(
+            obj.get("status"),
+            None | Some(Value::Null) | Some(Value::String(_)) | Some(Value::Object(_))
+        )
+        || !is_optional_ts(obj.get("createdAt"))
+        || !is_optional_ts(obj.get("updatedAt"))
+        || !is_optional_ts(obj.get("lastMessageAt"))
+        || !is_optional_ts(obj.get("lastActivityAt"))
+        || !is_optional_ts(obj.get("lastRunningSeen"))
+    {
+        return false;
+    }
+    if status_str(obj.get("status")).is_some_and(|s| s.eq_ignore_ascii_case("deleted")) {
+        return false;
+    }
+    true
+}
+
+/// Plaintext cloud visibility for sidebar/history projection across all machines and members,
+/// keeping private sessions fenced to `viewer_user` and allowing legacy Loro / omitted backends.
+pub fn visible_cloud_history(id: &str, obj: &Map<String, Value>, viewer_user: &str) -> bool {
+    visible_cloud_for_backend(id, obj, viewer_user, false)
+}
+
+/// Plaintext cloud visibility for canonical Roost write/input paths (strictly `historyBackend: "roost"`).
+pub fn visible_cloud_roost(id: &str, obj: &Map<String, Value>, viewer_user: &str) -> bool {
+    visible_cloud_for_backend(id, obj, viewer_user, true)
+}
+
 /// Archived conversations remain readable, including the legacy status representation.
 pub fn archived(obj: &Map<String, Value>) -> bool {
     obj.get("isArchived").and_then(Value::as_bool) == Some(true)
@@ -213,5 +312,39 @@ mod tests {
                 "expected visible_history to reject {key}"
             );
         }
+    }
+
+    #[test]
+    fn visible_cloud_allows_multi_machine_and_legacy_loro_while_fencing_private_and_encrypted() {
+        let mut roost_remote = base();
+        roost_remote.insert("userId".into(), json!("user_teammate"));
+        roost_remote.insert("machineId".into(), json!("m-remote-linux"));
+        assert!(visible_cloud_history("s-1", &roost_remote, "user_me"));
+        assert!(visible_cloud_roost("s-1", &roost_remote, "user_me"));
+
+        let mut legacy_loro = roost_remote.clone();
+        legacy_loro.insert("historyBackend".into(), json!("loro"));
+        assert!(visible_cloud_history("s-2", &legacy_loro, "user_me"));
+        assert!(!visible_cloud_roost("s-2", &legacy_loro, "user_me"));
+
+        let mut omitted_backend = roost_remote.clone();
+        omitted_backend.remove("historyBackend");
+        assert!(visible_cloud_history("s-3", &omitted_backend, "user_me"));
+        assert!(!visible_cloud_roost("s-3", &omitted_backend, "user_me"));
+
+        // Private sessions are visible only to their owner.
+        let mut own_private = base();
+        own_private.insert("userId".into(), json!("user_me"));
+        assert!(visible_cloud_history("ps1_mine", &own_private, "user_me"));
+        assert!(!visible_cloud_history(
+            "ps1_mine",
+            &own_private,
+            "user_other"
+        ));
+
+        let mut encrypted = roost_remote.clone();
+        encrypted.insert("encrypted".into(), json!(true));
+        assert!(!visible_cloud_history("s-enc", &encrypted, "user_me"));
+        assert!(!visible_cloud_roost("s-enc", &encrypted, "user_me"));
     }
 }

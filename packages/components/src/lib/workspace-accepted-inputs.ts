@@ -28,6 +28,7 @@ import {
   prepareSignedIntent,
   prepareUserTurnWrite,
   persistHumanInputReceipt,
+  type SessionSendDelivery,
   type SessionSendRuntime,
 } from './session-send-delivery';
 import type { PendingSessionSend } from './session-pending-sends';
@@ -38,8 +39,31 @@ import {
   type CanonicalTurnRunConfig,
   type CanonicalWorkspaceAttachmentDescriptor,
   type CanonicalWorkspaceAttachmentUpload,
+  type CanonicalWorkspaceInputTransport,
   type CanonicalWorkspaceSendMode,
 } from '../providers/canonical-app-server-registry';
+
+export function canUseCanonicalInputForSend(args: {
+  readonly transport?: Pick<CanonicalWorkspaceInputTransport, 'cloudDirectOnly'> | null;
+  readonly contentMode?: SessionSendRuntime['contentMode'];
+  readonly historyBackend?: string;
+  readonly creation?: unknown;
+  readonly queue?: unknown;
+  readonly queueReplace?: unknown;
+  readonly attachments?: readonly unknown[];
+  readonly delivery: SessionSendDelivery;
+}): boolean {
+  if (!args.transport) return false;
+  if (args.contentMode === 'e2ee') return false;
+  if (args.historyBackend !== 'roost') return false;
+  if (args.queueReplace) return false;
+  if (!args.transport.cloudDirectOnly) return true;
+  if (args.creation || args.queue) return false;
+  if (args.attachments && args.attachments.length > 0) return false;
+  if (args.delivery.kind === 'guide') return true;
+  if (args.delivery.kind === 'dispatch' && !args.delivery.interruptTurnId) return true;
+  return false;
+}
 
 /**
  * Projects a session/queue `inputConfig` onto the strictly allowlisted
@@ -223,9 +247,15 @@ export function createWorkspaceAcceptedInputs(args: {
   if (runtime.contentMode === 'e2ee' && !args.localIdentity)
     throw new Error('e2ee_local_identity_required');
   const canonicalInput =
-    getCanonicalWorkspaceTransportProvider()?.createInputTransport?.(args.workspaceId) ?? null;
+    runtime.contentMode === 'e2ee'
+      ? null
+      : (getCanonicalWorkspaceTransportProvider()?.createInputTransport?.(args.workspaceId) ??
+        null);
 
-  if (canonicalInput) {
+  const buildCanonicalOwner = (
+    transport: CanonicalWorkspaceInputTransport,
+    options: { readonly drainLegacyIdb: boolean }
+  ) => {
     // `createMemoryInputEchoStore` intentionally strips `attachment.source` from
     // echo rows; retain live Blob handles here only until submit/cancel settles
     // so retries after a staging failure can still upload the original bytes.
@@ -305,8 +335,9 @@ export function createWorkspaceAcceptedInputs(args: {
       );
     };
 
-    const legacyIdbFactory =
-      args.idbFactory ?? (typeof indexedDB !== 'undefined' ? indexedDB : undefined);
+    const legacyIdbFactory = options.drainLegacyIdb
+      ? (args.idbFactory ?? (typeof indexedDB !== 'undefined' ? indexedDB : undefined))
+      : undefined;
     const legacyDrainController = new AbortController();
     let legacyDrainDone: Promise<void> | undefined;
     let inputOwnerRef: ReturnType<typeof createAcceptedSessionInputs> | undefined;
@@ -349,7 +380,7 @@ export function createWorkspaceAcceptedInputs(args: {
           }
           throwIfSendAborted(signal);
           try {
-            await canonicalInput.stageAttachments(
+            await transport.stageAttachments(
               {
                 sessionId: send.sessionId,
                 inputId: send.id,
@@ -370,7 +401,7 @@ export function createWorkspaceAcceptedInputs(args: {
         }
         throwIfSendAborted(signal);
         try {
-          return await canonicalInput.submit(
+          return await transport.submit(
             {
               sessionId: send.sessionId,
               inputId: send.id,
@@ -387,22 +418,22 @@ export function createWorkspaceAcceptedInputs(args: {
         }
       },
       lookupReceipt: (sessionId, inputId, signal) =>
-        canonicalInput.lookupReceipt(sessionId, inputId, signal),
+        transport.lookupReceipt(sessionId, inputId, signal),
       abandonInput: async (sessionId, inputId) => {
         pendingAttachmentSources.delete(inputId);
-        if (canonicalInput.abandonInput) {
-          await canonicalInput.abandonInput({
+        if (transport.abandonInput) {
+          await transport.abandonInput({
             sessionId,
             inputId,
             acknowledgeRemoteMayRun: true,
           });
         }
-        await canonicalInput.cancelAttachmentStaging(sessionId, inputId).catch(() => false);
+        await transport.cancelAttachmentStaging(sessionId, inputId).catch(() => false);
       },
-      ...(canonicalInput.retryInput
+      ...(transport.retryInput
         ? {
             retryInput: async (sessionId: SessionId, inputId: string, signal: AbortSignal) => {
-              const res = await canonicalInput.retryInput!({ sessionId, inputId }, signal);
+              const res = await transport.retryInput!({ sessionId, inputId }, signal);
               return res.receipt;
             },
           }
@@ -424,7 +455,7 @@ export function createWorkspaceAcceptedInputs(args: {
                   idbFactory: legacyIdbFactory,
                   storage,
                   lookupReceipt: (sessionId, inputId, signal) =>
-                    canonicalInput.lookupReceipt(sessionId, inputId, signal),
+                    transport.lookupReceipt(sessionId, inputId, signal),
                   isVisible: isCanonicalVisible,
                   unknownMessage: () => text('sessions.inputOutcomeUnknown'),
                   diagnose: args.diagnose,
@@ -472,8 +503,8 @@ export function createWorkspaceAcceptedInputs(args: {
       },
       retry(id: string) {
         const snapshot = inputOwner.getSnapshot().find((item) => item.id === id);
-        if (snapshot?.inputState === 'unknown' && canonicalInput.retryInput) {
-          void canonicalInput
+        if (snapshot?.inputState === 'unknown' && transport.retryInput) {
+          void transport
             .retryInput({ sessionId: snapshot.sessionId, inputId: id })
             .catch(() => undefined)
             .finally(() => {
@@ -495,6 +526,10 @@ export function createWorkspaceAcceptedInputs(args: {
         await inputOwner.dispose();
       },
     };
+  };
+
+  if (canonicalInput && !canonicalInput.cloudDirectOnly) {
+    return buildCanonicalOwner(canonicalInput, { drainLegacyIdb: true });
   }
 
   const scope = args.localIdentity
@@ -543,7 +578,7 @@ export function createWorkspaceAcceptedInputs(args: {
     storage: createSessionInputStorage(
       args.accountId,
       args.workspaceId,
-      undefined,
+      args.idbFactory,
       args.localIdentity
     ),
     paused: args.paused,
@@ -708,11 +743,120 @@ export function createWorkspaceAcceptedInputs(args: {
   channel?.addEventListener('message', () => {
     void inputOwner.refresh().catch(() => {});
   });
-  return {
+  const legacyOwner = {
     ...inputOwner,
     async dispose() {
       channel?.close();
       await inputOwner.dispose();
+    },
+  };
+  if (!canonicalInput) {
+    return legacyOwner;
+  }
+
+  // Plaintext cloud hybrid: direct Send/Steer on existing Roost sessions without
+  // attachments go through canonical `input/submit` + `inputReceipt`, while
+  // creation, attachments, queueing, and interrupt-and-send stay on `legacyOwner`.
+  const canonicalOwner = buildCanonicalOwner(canonicalInput, { drainLegacyIdb: false });
+  const listeners = new Set<() => void>();
+  let mergedSnapshot: readonly PendingSessionSend[] = [];
+  const recompute = () => {
+    mergedSnapshot = [
+      ...new Map(
+        [...legacyOwner.getSnapshot(), ...canonicalOwner.getSnapshot()].map((send) => [
+          send.id,
+          send,
+        ])
+      ).values(),
+    ].sort((left, right) => left.sequence - right.sequence);
+    for (const listener of listeners) listener();
+  };
+  const stopSubs = [legacyOwner.subscribe(recompute), canonicalOwner.subscribe(recompute)];
+  recompute();
+  const useCanonicalForSend = (
+    send: Pick<
+      PendingSessionSend,
+      'historyBackend' | 'creation' | 'queue' | 'queueReplace' | 'attachments' | 'delivery'
+    >
+  ) =>
+    canUseCanonicalInputForSend({
+      transport: canonicalInput,
+      contentMode: runtime.contentMode,
+      historyBackend: send.historyBackend,
+      creation: send.creation,
+      queue: send.queue,
+      queueReplace: send.queueReplace,
+      attachments: send.attachments,
+      delivery: send.delivery,
+    });
+  return {
+    getSnapshot: () => mergedSnapshot,
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    enqueue(send: Omit<PendingSessionSend, 'sequence' | 'error'>) {
+      if (useCanonicalForSend(send)) canonicalOwner.enqueue(send);
+      else legacyOwner.enqueue(send);
+    },
+    retry(id: string) {
+      if (canonicalOwner.getSnapshot().some((item) => item.id === id)) canonicalOwner.retry(id);
+      else legacyOwner.retry(id);
+    },
+    cancel: (id: string) =>
+      Promise.all([canonicalOwner.cancel(id), legacyOwner.cancel(id)]).then(() => undefined),
+    cancelSessions: (ids: Iterable<SessionId>) => {
+      const targets = [...ids];
+      return Promise.all([
+        canonicalOwner.cancelSessions(targets),
+        legacyOwner.cancelSessions(targets),
+      ]).then(() => undefined);
+    },
+    rememberDelivery(send: Parameters<typeof legacyOwner.rememberDelivery>[0]) {
+      if (canonicalOwner.getSnapshot().some((item) => item.id === send.id)) {
+        canonicalOwner.rememberDelivery(send);
+      } else {
+        legacyOwner.rememberDelivery(send);
+      }
+    },
+    ownsDelivery: (
+      id: Parameters<typeof legacyOwner.ownsDelivery>[0],
+      kind: Parameters<typeof legacyOwner.ownsDelivery>[1]
+    ) => canonicalOwner.ownsDelivery(id, kind) || legacyOwner.ownsDelivery(id, kind),
+    async capturePredecessors(sessionId: SessionId): Promise<readonly string[]> {
+      const [canon, legacy] = await Promise.all([
+        canonicalOwner.capturePredecessors(sessionId),
+        legacyOwner.capturePredecessors(sessionId),
+      ]);
+      return [...new Set([...canon, ...legacy])];
+    },
+    afterInputs<T>(
+      sessionId: SessionId,
+      ids: readonly string[],
+      signal: AbortSignal,
+      work: () => Promise<T>
+    ): Promise<T> {
+      return canonicalOwner.afterInputs(sessionId, ids, signal, () =>
+        legacyOwner.afterInputs(sessionId, ids, signal, work)
+      );
+    },
+    resume: () =>
+      Promise.all([canonicalOwner.resume(), legacyOwner.resume()]).then(() => undefined),
+    refresh: () =>
+      Promise.all([canonicalOwner.refresh(), legacyOwner.refresh()]).then(() => undefined),
+    acknowledgeLanded(ids: Iterable<string>) {
+      const list = [...ids];
+      return Promise.all([
+        canonicalOwner.acknowledgeLanded(list),
+        legacyOwner.acknowledgeLanded(list),
+      ]).then(() => undefined);
+    },
+    async dispose() {
+      for (const stop of stopSubs) stop();
+      listeners.clear();
+      await Promise.all([canonicalOwner.dispose(), legacyOwner.dispose()]);
     },
   };
 }

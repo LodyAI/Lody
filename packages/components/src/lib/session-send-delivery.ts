@@ -32,7 +32,10 @@ import {
 } from './encrypted-dispatch-outcome';
 import { throwIfSendAborted } from './session-send-resources';
 import type { SessionHistoryReader } from '@lody/shared/session-data';
-import { getCanonicalWorkspaceTransportProvider } from '../providers/canonical-app-server-registry';
+import {
+  getCanonicalWorkspaceTransportProvider,
+  isCanonicalUnsupportedError,
+} from '../providers/canonical-app-server-registry';
 
 const log = debug('lody:session-send');
 
@@ -834,13 +837,24 @@ export async function cancelSessionTurn(
   if (isLoroRepoDocDeleted(existing)) return;
   const meta = existing?.meta as SessionMeta | undefined;
   const isInterrupt = options.mode === 'interrupt';
-  if (!isInterrupt && meta?.historyBackend === 'roost' && runtime.workspaceId) {
+  if (
+    !isInterrupt &&
+    meta?.historyBackend === 'roost' &&
+    runtime.workspaceId &&
+    runtime.contentMode !== 'e2ee'
+  ) {
     const canonicalInput = getCanonicalWorkspaceTransportProvider()?.createInputTransport?.(
       runtime.workspaceId
     );
     if (canonicalInput) {
-      await canonicalInput.stopTurn(sessionId, turnId);
-      return;
+      try {
+        await canonicalInput.stopTurn(sessionId, turnId);
+        return;
+      } catch (error) {
+        if (!isCanonicalUnsupportedError(error)) {
+          throw error;
+        }
+      }
     }
   }
   const resolvedMachineId = options.machineId ?? (meta?.machineId as MachineId | undefined);

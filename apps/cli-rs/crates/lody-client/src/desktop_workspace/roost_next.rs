@@ -308,15 +308,27 @@ pub(super) async fn authorize_local_plaintext_check(
             "next_roost_plaintext_only",
         ));
     }
-    if !is_local_workspace_id(&ws.0)
-        || runtime
-            .control_backend()
-            .profile()
-            .supports(PlatformCapability::CloudSync)
+    let cloud_sync = runtime
+        .control_backend()
+        .profile()
+        .supports(PlatformCapability::CloudSync);
+    if is_local_workspace_id(&ws.0) {
+        if cloud_sync {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "next_roost_local_only",
+            ));
+        }
+        return Ok(());
+    }
+    if !cloud_sync
+        || runtime.read_only_offline()
+        || !runtime.verified_plain_workspace(ws)
+        || !runtime.is_workspace_connected(ws)
     {
         return Err(PortError::new(
             PortErrorKind::Forbidden,
-            "next_roost_local_only",
+            "next_roost_cloud_plaintext_unavailable",
         ));
     }
     Ok(())

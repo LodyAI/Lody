@@ -12,7 +12,10 @@ import {
 } from '@lody/shared';
 import { prepareDraftAttachments } from '../lib/session-attachment-preparation';
 import { createPendingSessionSends, type PendingSessionSend } from '../lib/session-pending-sends';
-import { createWorkspaceAcceptedInputs } from '../lib/workspace-accepted-inputs';
+import {
+  canUseCanonicalInputForSend,
+  createWorkspaceAcceptedInputs,
+} from '../lib/workspace-accepted-inputs';
 import type { E2eeLocalDataIdentity } from '../lib/e2ee-local-data';
 import { recordClientLog } from '../lib/client-log';
 import {
@@ -54,9 +57,10 @@ export function createWorkspacePendingSends(args: {
   const content = {
     mode: runtime.contentMode === 'e2ee' ? 'protected' : 'plaintext',
   } as const;
-  const hasCanonicalInput = Boolean(
-    getCanonicalWorkspaceTransportProvider()?.createInputTransport?.(args.workspaceId)
-  );
+  const canonicalInput =
+    runtime.contentMode !== 'e2ee'
+      ? (getCanonicalWorkspaceTransportProvider()?.createInputTransport?.(args.workspaceId) ?? null)
+      : null;
   const inputOwner = createWorkspaceAcceptedInputs({
     ...args,
     visible: (send, signal) =>
@@ -188,9 +192,16 @@ export function createWorkspacePendingSends(args: {
       }
       admissionOrder.set(send.id, ++nextAdmission);
       if (
-        hasCanonicalInput &&
-        send.historyBackend === 'roost' &&
-        !send.queueReplace &&
+        canUseCanonicalInputForSend({
+          transport: canonicalInput,
+          contentMode: runtime.contentMode,
+          historyBackend: send.historyBackend,
+          creation: send.creation,
+          queue: send.queue,
+          queueReplace: send.queueReplace,
+          attachments: send.attachments,
+          delivery: send.delivery,
+        }) &&
         !held.hasSession(send.sessionId)
       ) {
         inputOwner.enqueue(send);

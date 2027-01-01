@@ -51,6 +51,7 @@ import {
   type NavigationList,
 } from '@/hooks/use-navigation-view';
 import { getCanonicalWorkspaceTransportProvider } from '../../providers/canonical-app-server-registry';
+import { useWorkspaceSecurityContext } from '@/hooks/use-machine-access';
 import { getAgentMetaByIdAtomFamily } from '@/atoms/agents';
 import { archiveScopeAtom } from '@/atoms/sidebar-state';
 import { getMachineMetaMapAtom } from '@/atoms/machines';
@@ -1799,13 +1800,14 @@ export function ArchiveView() {
   const user = useAtomValue(userAtom);
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
+  const workspaceSecurity = useWorkspaceSecurityContext(workspaceId);
   const navTransport = useMemo(
     () =>
-      workspaceId
+      workspaceId && workspaceSecurity.mode !== 'e2ee'
         ? (getCanonicalWorkspaceTransportProvider()?.createNavigationTransport?.(workspaceId) ??
           null)
         : null,
-    [workspaceId]
+    [workspaceId, workspaceSecurity.mode]
   );
   const handleBack = () => {
     if (router.history.canGoBack()) {

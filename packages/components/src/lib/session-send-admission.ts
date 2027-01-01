@@ -22,6 +22,7 @@ import {
   type SessionSendDelivery,
 } from './session-send-delivery';
 import { getCanonicalWorkspaceTransportProvider } from '../providers/canonical-app-server-registry';
+import { canUseCanonicalInputForSend } from './workspace-accepted-inputs';
 
 /**
  * Every user-message entry point shares this admission. A ready send is written
@@ -50,10 +51,21 @@ export async function acceptSessionUserTurn(
   if (isLoroRepoDocDeleted(found)) throw new Error('Target conversation was deleted');
   const meta = creation ?? (found?.meta as SessionMeta | undefined);
   const roostBackend = meta?.historyBackend === 'roost';
-  const hasCanonicalInput = Boolean(
-    getCanonicalWorkspaceTransportProvider()?.createInputTransport?.(runtime.workspaceId)
-  );
-  const canonicalDirect = hasCanonicalInput && roostBackend && !queueReplace;
+  const canonicalInput =
+    runtime.contentMode !== 'e2ee'
+      ? (getCanonicalWorkspaceTransportProvider()?.createInputTransport?.(runtime.workspaceId) ??
+        null)
+      : null;
+  const canonicalDirect = canUseCanonicalInputForSend({
+    transport: canonicalInput,
+    contentMode: runtime.contentMode,
+    historyBackend: meta?.historyBackend,
+    creation,
+    queue,
+    queueReplace,
+    attachments,
+    delivery,
+  });
 
   if (
     !canonicalDirect &&

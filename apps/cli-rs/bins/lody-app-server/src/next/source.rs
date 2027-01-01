@@ -27,10 +27,11 @@ pub(super) use lody_mobile_projection::next_cursors::{Anchor, Cursors, PageCurso
 pub(crate) struct ListRegistry(Mutex<Weak<ListIndex>>);
 
 impl ListRegistry {
-    pub(super) fn acquire(&self, owner: &Owner, meta: &NextMeta) -> Arc<ListIndex> {
+    pub(super) fn acquire(&self, owner: &Owner, meta: &NextMeta, is_cloud: bool) -> Arc<ListIndex> {
         let mut entry = self.0.lock();
         if let Some(live) = entry.upgrade()
             && live.owner == *owner
+            && live.is_cloud == is_cloud
             && live.source.same_source(meta)
             && live.readers.is_active()
         {
@@ -38,6 +39,7 @@ impl ListRegistry {
         }
         let index = Arc::new(ListIndex {
             owner: owner.clone(),
+            is_cloud,
             source: meta.clone(),
             state: Mutex::default(),
             nav: Mutex::default(),
@@ -133,6 +135,7 @@ fn badge_frame(revision: u32, unread: u32, waiting: u32) -> Frame {
 
 pub(crate) struct ListIndex {
     pub(crate) owner: Owner,
+    is_cloud: bool,
     // Identity only. Use the caller's live handle for every read so closing
     // the first window never cancels the other readers.
     source: NextMeta,
@@ -249,7 +252,12 @@ impl ListIndex {
     ) -> Result<(bool, usize, usize), Error> {
         check_cancelled(cancel)?;
         let project = |id: &str, m: &serde_json::Map<String, serde_json::Value>| {
-            if !list::visible_history(id, m, &self.owner.user.0, &self.owner.machine.0) {
+            let visible = if self.is_cloud {
+                list::visible_cloud_history(id, m, &self.owner.user.0)
+            } else {
+                list::visible_history(id, m, &self.owner.user.0, &self.owner.machine.0)
+            };
+            if !visible {
                 return None;
             }
             list::ProjectedRow::from_meta(id, m)
@@ -586,6 +594,9 @@ impl Host {
                 super::navigation_source::capture(self, list, part, seek, &window.at, limit).await?
             }
             Query::RuntimeState { .. } => {
+                if self.is_cloud() {
+                    return Err(Error::Unsupported);
+                }
                 if window.at != Position::Tail || window.rows != 1 {
                     return Err(Error::InvalidRequest);
                 }
@@ -609,6 +620,9 @@ impl Host {
                 }
             }
             Query::Interactions { session_id, .. } => {
+                if self.is_cloud() {
+                    return Err(Error::Unsupported);
+                }
                 crate::router_helpers::workspace_commands::capture_interactions_frame(
                     self, session_id, limit, reverse,
                 )
@@ -618,6 +632,9 @@ impl Host {
             | Query::MachineFlock { .. }
             | Query::Schedules { .. }
             | Query::Bots { .. } => {
+                if self.is_cloud() {
+                    return Err(Error::Unsupported);
+                }
                 crate::router_helpers::workspace_commands::capture_workspace_view_frame(
                     self, query, &window.at, limit,
                 )
@@ -677,15 +694,19 @@ impl Host {
                 projection,
             } => {
                 let projection = *projection;
+                let cloud = self.is_cloud();
                 read_history_with_backend_guard(
                     expected_backend,
                     || {
                         let (_, meta) = self.view_session_header(session_id)?;
-                        history_backend(&meta)
+                        history_backend_for(cloud, &meta)
                     },
                     |backend| async move {
                         match backend {
                             HistoryBackend::Loro => {
+                                if cloud {
+                                    return Err(Error::Unsupported);
+                                }
                                 if matches!(window.at, Position::Anchor(_)) {
                                     return Err(Error::InvalidRequest);
                                 }
@@ -932,24 +953,39 @@ pub(super) enum HistoryBackend {
     Loro,
 }
 
+#[cfg(test)]
 pub(super) fn history_backend(
     meta: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<HistoryBackend, Error> {
-    match meta
-        .get("historyBackend")
-        .and_then(serde_json::Value::as_str)
-    {
-        Some("roost") => Ok(HistoryBackend::Roost),
-        Some("loro") => Ok(HistoryBackend::Loro),
+    history_backend_for(false, meta)
+}
+
+pub(super) fn history_backend_for(
+    allow_omitted_loro: bool,
+    meta: &serde_json::Map<String, serde_json::Value>,
+) -> Result<HistoryBackend, Error> {
+    match meta.get("historyBackend") {
+        Some(serde_json::Value::String(b)) if b == "roost" => Ok(HistoryBackend::Roost),
+        Some(serde_json::Value::String(b)) if b == "loro" => Ok(HistoryBackend::Loro),
+        None | Some(serde_json::Value::Null) if allow_omitted_loro => Ok(HistoryBackend::Loro),
         _ => Err(Error::Unauthorized),
     }
 }
 
+#[cfg(test)]
 pub(super) fn validate_history_backend(
     meta: &serde_json::Map<String, serde_json::Value>,
     expected: HistoryBackend,
 ) -> Result<(), Error> {
-    if history_backend(meta)? != expected {
+    validate_history_backend_for(false, meta, expected)
+}
+
+pub(super) fn validate_history_backend_for(
+    allow_omitted_loro: bool,
+    meta: &serde_json::Map<String, serde_json::Value>,
+    expected: HistoryBackend,
+) -> Result<(), Error> {
+    if history_backend_for(allow_omitted_loro, meta)? != expected {
         return Err(Error::Stale);
     }
     Ok(())
@@ -1201,7 +1237,7 @@ impl Host {
         }
         let backend = {
             let (_, meta) = self.view_session_header(session_id)?;
-            history_backend(&meta)?
+            history_backend_for(self.is_cloud(), &meta)?
         };
         match backend {
             HistoryBackend::Loro => {
@@ -1213,7 +1249,7 @@ impl Host {
                     .await;
                 self.verify().await?;
                 let (_, after_meta) = self.view_session_header(session_id)?;
-                validate_history_backend(&after_meta, HistoryBackend::Loro)?;
+                validate_history_backend_for(self.is_cloud(), &after_meta, HistoryBackend::Loro)?;
                 let window = result.map_err(|e| {
                     if is_loro_budget_exceeded(&e) {
                         Error::BudgetTooSmall
@@ -1264,7 +1300,7 @@ impl Host {
                     };
                 self.verify().await?;
                 let (_, after_meta) = self.view_session_header(session_id)?;
-                validate_history_backend(&after_meta, HistoryBackend::Roost)?;
+                validate_history_backend_for(self.is_cloud(), &after_meta, HistoryBackend::Roost)?;
                 Ok((backend, result?))
             }
         }
@@ -1276,7 +1312,7 @@ impl Host {
         expected: HistoryBackend,
     ) -> Result<(), Error> {
         let (_, meta) = self.view_session_header(session_id)?;
-        validate_history_backend(&meta, expected)
+        validate_history_backend_for(self.is_cloud(), &meta, expected)
     }
 }
 

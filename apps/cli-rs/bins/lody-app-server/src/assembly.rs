@@ -2418,6 +2418,12 @@ pub async fn build_assembled_server_state(
             .host_env
             .as_ref()
             .is_some_and(|env| crate::next::isolated_local_dir(env, &config.data_dir));
+    #[cfg(feature = "desktop-next")]
+    let desktop_next_cloud_allowed = config.desktop_host_managed
+        && daemon_config
+            .host_env
+            .as_ref()
+            .is_some_and(|env| crate::next::isolated_cloud_dir(env, &config.data_dir));
     // In DesktopHost-managed mode, completely ignore any persisted `server-profile.json` on disk
     // and derive every endpoint (site, auth issuer/JWT exchange, control API, streams) strictly
     // from Electron's trusted HostEnv overrides.
@@ -2863,6 +2869,8 @@ pub async fn build_assembled_server_state(
         data_dir: config.data_dir,
         #[cfg(feature = "desktop-next")]
         desktop_next_allowed,
+        #[cfg(feature = "desktop-next")]
+        desktop_next_cloud_allowed,
         #[cfg(feature = "desktop-next")]
         host_lifecycle,
         #[cfg(all(feature = "desktop-next", feature = "connected"))]

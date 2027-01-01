@@ -86,7 +86,7 @@ impl super::Connection {
         &self,
         params: QueueMoveParams,
     ) -> Result<QueueMoveResult, Error> {
-        let host = self.current_host().ok_or(Error::Closed)?;
+        let host = self.require_local_host()?;
         params.validate()?;
         host.check_target(&params.target)?;
         let moved = host
@@ -110,7 +110,7 @@ impl super::Connection {
         &self,
         params: QueuePromoteParams,
     ) -> Result<QueuePromoteResult, Error> {
-        let host = self.current_host().ok_or(Error::Closed)?;
+        let host = self.require_local_host()?;
         params.validate()?;
         host.check_target(&params.target)?;
         let promoted = host
@@ -138,7 +138,7 @@ impl super::Connection {
         &self,
         params: QueueWithdrawParams,
     ) -> Result<QueueWithdrawResult, Error> {
-        let host = self.current_host().ok_or(Error::Closed)?;
+        let host = self.require_local_host()?;
         params.validate()?;
         host.check_target(&params.target)?;
         let changed = host
@@ -172,7 +172,7 @@ impl super::Connection {
         &self,
         params: QueueEditParams,
     ) -> Result<QueueEditResult, Error> {
-        let host = self.current_host().ok_or(Error::Closed)?;
+        let host = self.require_local_host()?;
         params.validate()?;
         host.check_target(&params.target)?;
         let (sid, cid, input_id, nonce_out, edit) =

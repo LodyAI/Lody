@@ -299,6 +299,8 @@ pub struct AppServerState {
     #[cfg(feature = "desktop-next")]
     pub(crate) desktop_next_allowed: bool,
     #[cfg(feature = "desktop-next")]
+    pub(crate) desktop_next_cloud_allowed: bool,
+    #[cfg(feature = "desktop-next")]
     pub(crate) host_lifecycle: Option<crate::host_lifecycle::HostLifecycle>,
     #[cfg(all(feature = "desktop-next", feature = "connected"))]
     pub(crate) next_cloud: Option<Arc<crate::next::cloud::Directory>>,

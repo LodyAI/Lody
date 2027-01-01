@@ -5,6 +5,7 @@ import { replaceQueueItem } from '../lib/session-send-delivery';
 import { extractCanonicalTurnRunConfig } from '../lib/workspace-accepted-inputs';
 import {
   getCanonicalWorkspaceTransportProvider,
+  isCanonicalUnsupportedError,
   type CanonicalWorkspaceAttachmentUpload,
   type CanonicalWorkspaceQuote,
 } from '../providers/canonical-app-server-registry';
@@ -603,7 +604,7 @@ export function useSessionDoc(
       if (!runtime) {
         throw new Error('Runtime not ready');
       }
-      if (reason !== 'after-send' && (await isRoostSession())) {
+      if (reason !== 'after-send' && runtime.contentMode !== 'e2ee' && (await isRoostSession())) {
         const canonicalInput =
           getCanonicalWorkspaceTransportProvider()?.createInputTransport?.(runtime.workspaceId) ??
           null;
@@ -611,26 +612,32 @@ export function useSessionDoc(
           const mq = await withStore((store) => (store.getState().mq ?? []) as MessageQueueItem[]);
           const current = mq.find((item) => item.$cid === cid);
           if (current?.userTurnId) {
-            const result = await canonicalInput.withdrawQueuedItem({
-              sessionId,
-              queueItemId: cid,
-              inputId: current.userTurnId,
-            });
-            if (result.outcome === 'withdrawn' || result.outcome === 'missing') {
-              return;
-            }
-            if (result.outcome === 'started') {
+            try {
+              const result = await canonicalInput.withdrawQueuedItem({
+                sessionId,
+                queueItemId: cid,
+                inputId: current.userTurnId,
+              });
+              if (result.outcome === 'withdrawn' || result.outcome === 'missing') {
+                return;
+              }
+              if (result.outcome === 'started') {
+                throw new Error(
+                  i18next.t('sessions.queueWithdrawStarted', {
+                    defaultValue: 'Queued message has already started',
+                  }) || 'Queued message has already started'
+                );
+              }
               throw new Error(
-                i18next.t('sessions.queueWithdrawStarted', {
-                  defaultValue: 'Queued message has already started',
-                }) || 'Queued message has already started'
+                i18next.t('sessions.queueWithdrawUnconfirmed', {
+                  defaultValue: 'Could not confirm queued message removal',
+                }) || 'Could not confirm queued message removal'
               );
+            } catch (error) {
+              if (!isCanonicalUnsupportedError(error)) {
+                throw error;
+              }
             }
-            throw new Error(
-              i18next.t('sessions.queueWithdrawUnconfirmed', {
-                defaultValue: 'Could not confirm queued message removal',
-              }) || 'Could not confirm queued message removal'
-            );
           }
         }
       }
@@ -681,10 +688,12 @@ export function useSessionDoc(
       // Full-order is idempotent and robust across the intent wire; compute the
       // resulting `$cid` order renderer-side.
       const nextOrder = arrayMove(mq, fromIndex, toIndex);
-      const canonicalInput = (await isRoostSession())
-        ? (getCanonicalWorkspaceTransportProvider()?.createInputTransport?.(runtime.workspaceId) ??
-          null)
-        : null;
+      const canonicalInput =
+        runtime.contentMode !== 'e2ee' && (await isRoostSession())
+          ? (getCanonicalWorkspaceTransportProvider()?.createInputTransport?.(
+              runtime.workspaceId
+            ) ?? null)
+          : null;
       const activeItem = mq[fromIndex] as MessageQueueItem;
       if (canonicalInput?.moveQueuedItem && activeItem.userTurnId) {
         const nextIndex = nextOrder.findIndex((item) => item.$cid === activeCid);
@@ -692,13 +701,19 @@ export function useSessionDoc(
           nextIndex >= 0 && nextIndex + 1 < nextOrder.length
             ? nextOrder[nextIndex + 1]!.$cid
             : null;
-        await canonicalInput.moveQueuedItem({
-          sessionId,
-          queueItemId: activeCid,
-          inputId: activeItem.userTurnId,
-          ...(beforeQueueItemId !== null ? { beforeQueueItemId } : {}),
-        });
-        return;
+        try {
+          await canonicalInput.moveQueuedItem({
+            sessionId,
+            queueItemId: activeCid,
+            inputId: activeItem.userTurnId,
+            ...(beforeQueueItemId !== null ? { beforeQueueItemId } : {}),
+          });
+          return;
+        } catch (error) {
+          if (!isCanonicalUnsupportedError(error)) {
+            throw error;
+          }
+        }
       }
       const orderedItemIds = nextOrder.map((item) => item.$cid);
       await runtime.writer.reorderSessionMessages(sessionId, orderedItemIds);

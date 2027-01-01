@@ -2,8 +2,6 @@
 //! never a repository handle or host privileges.
 mod agents;
 mod attachments;
-#[cfg(test)]
-mod blocks;
 #[cfg(feature = "connected")]
 pub(crate) mod cloud;
 #[cfg(test)]
@@ -107,9 +105,11 @@ const CAPS: Capabilities = Capabilities {
 };
 const DEADLINE: Duration = Duration::from_secs(12);
 
-/// Keep the opt-in experiment out of the regular installation even when
-/// the caller supplies the default path explicitly through an environment variable.
-pub(crate) fn isolated_local_dir(env: &lody_env::HostEnv, dir: &std::path::Path) -> bool {
+fn isolated_dir_for_platform(
+    env: &lody_env::HostEnv,
+    dir: &std::path::Path,
+    expected: lody_env::InstallationPlatform,
+) -> bool {
     use lody_env::InstallationPlatform::{Cloud, Local};
     let Some(home) = env
         .home_dir
@@ -118,18 +118,42 @@ pub(crate) fn isolated_local_dir(env: &lody_env::HostEnv, dir: &std::path::Path)
     else {
         return false;
     };
-    if env.platform != Local || env.is_default_data_dir || !dir.is_absolute() || dir != env.data_dir
+    if env.platform != expected
+        || env.is_default_data_dir
+        || !dir.is_absolute()
+        || dir != env.data_dir
     {
         return false;
     }
     let Ok(path) = dir.canonicalize() else {
         return false;
     };
-    [Local, Cloud].into_iter().all(|platform| {
-        let default = home.join(platform.data_directory_name());
+    if path == home {
+        return false;
+    }
+    let reserved_names = [
+        Local.data_directory_name(),
+        Cloud.data_directory_name(),
+        ".lody-staging",
+        ".lody-nightly",
+        ".lody-canary",
+    ];
+    reserved_names.into_iter().all(|name| {
+        let default = home.join(name);
         let reserved = default.canonicalize().unwrap_or(default);
         !path.starts_with(&reserved) && !reserved.starts_with(&path)
     })
+}
+
+/// Keep the opt-in experiment out of the regular installation even when
+/// the caller supplies the default path explicitly through an environment variable.
+pub(crate) fn isolated_local_dir(env: &lody_env::HostEnv, dir: &std::path::Path) -> bool {
+    isolated_dir_for_platform(env, dir, lody_env::InstallationPlatform::Local)
+}
+
+/// Keep cloud canonical opt-in strictly on isolated data directories (never `~/.lody`).
+pub(crate) fn isolated_cloud_dir(env: &lody_env::HostEnv, dir: &std::path::Path) -> bool {
+    isolated_dir_for_platform(env, dir, lody_env::InstallationPlatform::Cloud)
 }
 
 #[derive(Default)]
@@ -208,9 +232,16 @@ pub(crate) struct AttachedScope {
     pub(crate) user_id: UserId,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScopeKind {
+    Local,
+    PlaintextCloud,
+}
+
 pub(crate) struct Host {
     connection_id: String,
     scope: ScopeId,
+    kind: ScopeKind,
     pub(crate) owner: Owner,
     explicit_workspace: bool,
     window: Arc<DesktopWindow>,
@@ -241,6 +272,13 @@ impl Connection {
     fn require_host(&self) -> Result<Arc<Host>, Error> {
         self.current_host().ok_or(Error::Closed)
     }
+    pub(crate) fn require_local_host(&self) -> Result<Arc<Host>, Error> {
+        let host = self.require_host()?;
+        if host.is_cloud() {
+            return Err(Error::Unsupported);
+        }
+        Ok(host)
+    }
     fn teardown_host(host: Arc<Host>) {
         if let Some(cache) = host.list_index.lock().clone() {
             cache.unregister(&host);
@@ -265,23 +303,59 @@ impl Connection {
         requested_ws: Option<&WorkspaceId>,
     ) -> Result<Arc<Host>, Error> {
         if let Some(existing) = self.current_host() {
-            if requested_ws.is_some_and(|ws| ws != &existing.owner.ws) {
-                return Err(Error::InvalidRequest);
+            let same_workspace = match requested_ws {
+                Some(ws) => ws == &existing.owner.ws,
+                None => !existing.is_cloud(),
+            };
+            if same_workspace {
+                existing.verify().await?;
+                return Ok(existing);
             }
-            existing.verify().await?;
-            return Ok(existing);
+            if let Some(old) = self.host.lock().take() {
+                Self::teardown_host(old);
+            }
         }
-        let (owner, explicit_workspace) =
-            Owner::resolve_for_workspace(server, requested_ws).await?;
-        window
-            .execute("available", json!({"workspaceId": owner.ws}))
-            .await
-            .map_err(port)?;
+        let is_cloud_ws = requested_ws.is_some_and(|ws| !lody_ports::names_local_workspace(&ws.0));
+        let (owner, explicit_workspace, kind) = if is_cloud_ws {
+            if !server.desktop_next_cloud_allowed {
+                return Err(Error::Unsupported);
+            }
+            let ws = requested_ws.ok_or(Error::InvalidRequest)?;
+            validate_workspace_id(ws)?;
+            let user = window.next_plaintext_cloud_open(ws).await.map_err(port)?;
+            let machine = MachineId(
+                server
+                    .agent_subsystem
+                    .active_machine_id()
+                    .filter(|id| !id.trim().is_empty())
+                    .unwrap_or_else(|| "cloud".to_owned()),
+            );
+            (
+                Owner {
+                    ws: ws.clone(),
+                    user,
+                    machine,
+                },
+                true,
+                ScopeKind::PlaintextCloud,
+            )
+        } else {
+            let (owner, explicit_workspace) =
+                Owner::resolve_for_workspace(server, requested_ws).await?;
+            window
+                .execute("available", json!({"workspaceId": owner.ws}))
+                .await
+                .map_err(port)?;
+            (owner, explicit_workspace, ScopeKind::Local)
+        };
         let meta = window.next_meta(&owner.ws).await.map_err(port)?;
-        let lists = server.next_lists.acquire(&owner, &meta);
+        let lists = server
+            .next_lists
+            .acquire(&owner, &meta, kind == ScopeKind::PlaintextCloud);
         let host = Arc::new(Host {
             connection_id: connection_id.to_owned(),
             scope: ScopeId(uuid::Uuid::new_v4().as_fields().0),
+            kind,
             owner,
             explicit_workspace,
             window,
@@ -344,7 +418,7 @@ impl Connection {
             let mut slot = self.host.lock();
             match slot.as_ref() {
                 None => return Ok(false),
-                Some(h) if h.scope != scope_id => return Err(Error::Unauthorized),
+                Some(h) if h.scope != scope_id => return Ok(false),
                 Some(_) => slot.take(),
             }
         };
@@ -420,6 +494,9 @@ impl Connection {
         data: Value,
     ) -> Result<Value, Error> {
         let host = self.current_host().ok_or(Error::Unauthorized)?;
+        if host.is_cloud() {
+            return Err(Error::Unsupported);
+        }
         if host.owner.ws != *ws {
             return Err(Error::Unauthorized);
         }
@@ -429,6 +506,9 @@ impl Connection {
 }
 
 impl Host {
+    pub(crate) fn is_cloud(&self) -> bool {
+        self.kind == ScopeKind::PlaintextCloud
+    }
     pub(crate) fn window(&self) -> &Arc<DesktopWindow> {
         &self.window
     }
@@ -474,6 +554,28 @@ impl Host {
     pub(crate) async fn verify(&self) -> Result<(), Error> {
         if self.cancel.is_cancelled() {
             return Err(Error::Closed);
+        }
+        if self.is_cloud() {
+            if !self.server.desktop_next_cloud_allowed {
+                self.revoke_owner_group();
+                return Err(Error::Unauthorized);
+            }
+            let res = self
+                .window
+                .next_plaintext_cloud_verify(&self.owner.ws, &self.owner.user)
+                .await
+                .map_err(port);
+            if self.cancel.is_cancelled() {
+                return Err(Error::Closed);
+            }
+            return match res {
+                Ok(()) => Ok(()),
+                Err(e @ (Error::Busy | Error::Unconfirmed)) => Err(e),
+                Err(_) => {
+                    self.revoke_owner_group();
+                    Err(Error::Unauthorized)
+                }
+            };
         }
         let resolved = Owner::resolve_for_workspace(
             &self.server,
@@ -525,6 +627,14 @@ impl Host {
         &self,
         id: &SessionId,
     ) -> Result<(u64, serde_json::Map<String, Value>), Error> {
+        if self.is_cloud() {
+            let (revision, meta) = self.meta.session(&id.0).map_err(port)?;
+            let meta = meta.ok_or(Error::Unauthorized)?;
+            if !list::visible_cloud_roost(&id.0, &meta, &self.owner.user.0) {
+                return Err(Error::Unauthorized);
+            }
+            return Ok((revision, meta));
+        }
         self.session_header_with(id, list::visible)
     }
 
@@ -532,6 +642,14 @@ impl Host {
         &self,
         id: &SessionId,
     ) -> Result<(u64, serde_json::Map<String, Value>), Error> {
+        if self.is_cloud() {
+            let (revision, meta) = self.meta.session(&id.0).map_err(port)?;
+            let meta = meta.ok_or(Error::Unauthorized)?;
+            if !list::visible_cloud_history(&id.0, &meta, &self.owner.user.0) {
+                return Err(Error::Unauthorized);
+            }
+            return Ok((revision, meta));
+        }
         self.session_header_with(id, list::visible_history)
     }
 
@@ -544,7 +662,16 @@ impl Host {
     }
 
     fn check_target(&self, target: &Target) -> Result<(), Error> {
-        if target.workspace_id != self.owner.ws || target.machine_id != self.owner.machine {
+        if target.workspace_id != self.owner.ws {
+            return Err(Error::Unauthorized);
+        }
+        if self.is_cloud() {
+            if target.machine_id.0.trim().is_empty() {
+                return Err(Error::Unauthorized);
+            }
+            return Ok(());
+        }
+        if target.machine_id != self.owner.machine {
             return Err(Error::Unauthorized);
         }
         Ok(())
@@ -574,7 +701,9 @@ impl Host {
         let receipt = self.lookup(sid, &key.input_id.0, None).await?;
         self.verify().await?;
         self.session(sid)?;
-        self.record_receipt(sid, &key.input_id, receipt).await;
+        if !self.is_cloud() {
+            self.record_receipt(sid, &key.input_id, receipt).await;
+        }
         self.verify().await?;
         Ok(receipt)
     }
@@ -687,6 +816,9 @@ impl Host {
             return Err(Error::InvalidRequest);
         };
         if let FieldTarget::AssetBytes { asset_id } = &req.query.field {
+            if self.is_cloud() {
+                return Err(Error::Unsupported);
+            }
             let list = self.assets(range_asset_list_payload(&req)).await?;
             let index = asset_index_from_list(&list, asset_id)?;
             let chunk = self
@@ -721,7 +853,8 @@ impl Host {
         if ws != &self.owner.ws {
             return Err(Error::Unauthorized);
         }
-        let backend = source::history_backend(&self.view_session_header(sid)?.1)?;
+        let backend =
+            source::history_backend_for(self.is_cloud(), &self.view_session_header(sid)?.1)?;
         let res = if backend == HistoryBackend::Roost {
             let lk =
                 optional_anchor_key(self.window.next_roost_anchor(ws, sid, &left.0).await, port)?;
@@ -734,7 +867,11 @@ impl Host {
             }
         };
         self.verify().await?;
-        source::validate_history_backend(&self.view_session_header(sid)?.1, backend)?;
+        source::validate_history_backend_for(
+            self.is_cloud(),
+            &self.view_session_header(sid)?.1,
+            backend,
+        )?;
         Ok(res)
     }
 
@@ -747,7 +884,8 @@ impl Host {
         if ws != &self.owner.ws {
             return Err(Error::Unauthorized);
         }
-        let backend = source::history_backend(&self.view_session_header(sid)?.1)?;
+        let backend =
+            source::history_backend_for(self.is_cloud(), &self.view_session_header(sid)?.1)?;
         let (entries, newest_first, limited) = match backend {
             HistoryBackend::Roost => {
                 let p = self
@@ -774,7 +912,11 @@ impl Host {
             }
         };
         self.verify().await?;
-        source::validate_history_backend(&self.view_session_header(sid)?.1, backend)?;
+        source::validate_history_backend_for(
+            self.is_cloud(),
+            &self.view_session_header(sid)?.1,
+            backend,
+        )?;
         Ok(summarize_session_facts(
             sid,
             &entries,
@@ -794,6 +936,9 @@ impl Host {
         domain: crate::router_helpers::session_commands::SessionDomain,
         payload: Value,
     ) -> Result<Value, Error> {
+        if self.is_cloud() {
+            return Err(Error::Unsupported);
+        }
         use crate::router_helpers::session_commands::SessionDomain;
         match domain {
             SessionDomain::CheckSession => {
@@ -814,6 +959,9 @@ impl Host {
         }
     }
     pub(crate) async fn dispatch_doc(self: &Arc<Self>, payload: Value) -> Result<Value, Error> {
+        if self.is_cloud() {
+            return Err(Error::Unsupported);
+        }
         self.doc(payload).await
     }
 }
@@ -860,7 +1008,7 @@ impl Authority for Host {
 
 #[cfg(test)]
 mod tests {
-    use super::isolated_local_dir;
+    use super::{isolated_cloud_dir, isolated_local_dir};
     use lody_env::{HostEnv, keys};
 
     #[test]
@@ -876,13 +1024,28 @@ mod tests {
             .expect("host env");
             isolated_local_dir(&env, &env.data_dir)
         };
+        let launch_cloud = |platform: &str, dir: Option<&std::path::Path>| {
+            let env = HostEnv::from_lookup(|key| match key {
+                keys::HOME => Some(home.path().to_string_lossy().into_owned()),
+                keys::LODY_PLATFORM => Some(platform.to_string()),
+                keys::LODY_DATA_DIR => dir.map(|p| p.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .expect("host env");
+            isolated_cloud_dir(&env, &env.data_dir)
+        };
         let path = home.path().join("next");
         assert!(!launch("local", Some(&path)));
+        assert!(!launch_cloud("cloud", Some(&path)));
         std::fs::create_dir(&path).expect("new workspace");
         assert!(launch("local", Some(&path)));
         assert!(!launch("cloud", Some(&path)));
+        assert!(launch_cloud("cloud", Some(&path)));
+        assert!(!launch_cloud("local", Some(&path)));
         assert!(!launch("local", None));
+        assert!(!launch_cloud("cloud", None));
         assert!(!launch("local", Some(home.path())));
+        assert!(!launch_cloud("cloud", Some(home.path())));
         for profile in [
             lody_env::InstallationPlatform::Local,
             lody_env::InstallationPlatform::Cloud,
@@ -890,14 +1053,17 @@ mod tests {
             let ordinary = home.path().join(profile.data_directory_name());
             std::fs::create_dir(&ordinary).expect("ordinary workspace");
             assert!(!launch("local", Some(&ordinary)));
+            assert!(!launch_cloud("cloud", Some(&ordinary)));
             let child = ordinary.join("next");
             std::fs::create_dir(&child).expect("nested data directory");
             assert!(!launch("local", Some(&child)));
+            assert!(!launch_cloud("cloud", Some(&child)));
             #[cfg(unix)]
             {
                 let alias = home.path().join(profile.namespace());
                 std::os::unix::fs::symlink(&ordinary, &alias).expect("ordinary alias");
                 assert!(!launch("local", Some(&alias)));
+                assert!(!launch_cloud("cloud", Some(&alias)));
             }
         }
     }

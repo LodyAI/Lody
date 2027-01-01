@@ -1,5 +1,8 @@
 import { usePendingInteractions } from '@/components/sessions/use-pending-interactions';
-import { getCanonicalWorkspaceTransportProvider } from '../../providers/canonical-app-server-registry';
+import {
+  getCanonicalWorkspaceTransportProvider,
+  isCanonicalUnsupportedError,
+} from '../../providers/canonical-app-server-registry';
 import { useGithubWorkspaceQuery, useGithubWorkspaceStatus } from '@/hooks/use-github-workspace';
 import { radius as sharedRadius, text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { colors, colors as uiColors } from '@lody/ui/tokens/colors.stylex';
@@ -7791,24 +7794,35 @@ export const SessionChatInterface = memo(
             if (!current) return;
             item = current as MessageQueueItem;
           }
+          const isLocalWs =
+            runtime?.workspaceId === 'local' || Boolean(runtime?.workspaceId.startsWith('lw_'));
           const canonicalInput =
-            runtime && session.historyBackend === 'roost'
+            runtime &&
+            isLocalWs &&
+            runtime.contentMode !== 'e2ee' &&
+            session.historyBackend === 'roost'
               ? getCanonicalWorkspaceTransportProvider()?.createInputTransport?.(
                   runtime.workspaceId
                 )
               : null;
           if (!guide && canonicalInput?.promoteQueuedItem && item.userTurnId) {
-            await canonicalInput.promoteQueuedItem({
-              sessionId: session.id,
-              queueItemId: item.$cid,
-              inputId: item.userTurnId,
-              ...(targetTurnId ? { interruptExpectedTurnId: targetTurnId } : {}),
-            });
-            void ensureCloudMachineAwake(session.machineId, { reason: 'send' });
-            if (!targetTurnId) {
-              anchorChatToMessage(item.userTurnId);
+            try {
+              await canonicalInput.promoteQueuedItem({
+                sessionId: session.id,
+                queueItemId: item.$cid,
+                inputId: item.userTurnId,
+                ...(targetTurnId ? { interruptExpectedTurnId: targetTurnId } : {}),
+              });
+              void ensureCloudMachineAwake(session.machineId, { reason: 'send' });
+              if (!targetTurnId) {
+                anchorChatToMessage(item.userTurnId);
+              }
+              return;
+            } catch (error) {
+              if (!isCanonicalUnsupportedError(error)) {
+                throw error;
+              }
             }
-            return;
           }
           if (targetTurnId && !guide && !item.paused) {
             // The head is already durable. Leave it available for retry if the
@@ -7962,8 +7976,13 @@ export const SessionChatInterface = memo(
     const tryRemoveQueueItem = useCallback(
       async (itemId: string) => {
         try {
+          const isLocalWs =
+            runtime?.workspaceId === 'local' || Boolean(runtime?.workspaceId.startsWith('lw_'));
           const canonicalInput =
-            runtime && session.historyBackend === 'roost'
+            runtime &&
+            isLocalWs &&
+            runtime.contentMode !== 'e2ee' &&
+            session.historyBackend === 'roost'
               ? getCanonicalWorkspaceTransportProvider()?.createInputTransport?.(
                   runtime.workspaceId
                 )

@@ -184,6 +184,29 @@ impl NextMeta {
         Ok(Ok(st.revision))
     }
 
+    /// Visits every live, non-tombstoned `machine-*` entry at one atomic revision.
+    pub fn visit_machines(&self, mut f: impl FnMut(&str, &Map<String, Value>)) -> PortResult<u64> {
+        const MACHINE_DOC_PREFIX: &str = "machine-";
+        let st = self.shared.state.lock();
+        check_open(&st, &self.cancel, &self.shared.cancel)?;
+        for (doc_id, doc) in st
+            .projection
+            .docs
+            .range::<str, _>((Bound::Included(MACHINE_DOC_PREFIX), Bound::Unbounded))
+        {
+            let Some(machine_id) = doc_id.strip_prefix(MACHINE_DOC_PREFIX) else {
+                break;
+            };
+            if machine_id.is_empty() {
+                continue;
+            }
+            if let Some(meta) = live_session_meta(doc) {
+                f(machine_id, &meta);
+            }
+        }
+        Ok(st.revision)
+    }
+
     /// Visits every live, non-tombstoned `session-*` entry at one atomic revision.
     ///
     /// Passes the session id (with `session-` stripped) and flat merged Meta object
