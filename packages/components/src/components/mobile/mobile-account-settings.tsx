@@ -19,6 +19,7 @@ import {
   Pencil,
   X,
 } from 'lucide-react';
+import { Skeleton } from '@lody/ui/skeleton';
 import { Spinner } from '@lody/ui/spinner';
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
@@ -32,6 +33,7 @@ import { AlertDialog } from '@/ui/dialog';
 import { MobileSettingsRow, MobileSettingsSection } from '@/components/mobile/mobile-settings-row';
 import { MobileDeleteWorkspaceSheet } from '@/components/mobile/mobile-delete-workspace-sheet';
 import { AvatarEditor } from '../settings/avatar-editor';
+import { MemberRowSkeleton } from '../settings/member-row-skeleton';
 import { ChangePasswordButton } from '../settings/change-password-button';
 import { LinkedAccountsList } from '../settings/linked-accounts-list';
 import {
@@ -212,6 +214,10 @@ const styles = stylex.create({
     fontSize: '0.95rem',
     color: themeColors.mutedForeground,
   },
+  /** Holds the height of the touch control that will answer the row. */
+  pendingControl: { display: 'flex', alignItems: 'center', height: TOUCH_BUTTON_HEIGHT },
+  /** Brings the shared placeholder to a touch row's height. */
+  pendingMember: { paddingBlock: themeSpace[1] },
   /** A list row inside a card: the member, the invitation, the API key. */
   listRow: {
     display: 'flex',
@@ -378,6 +384,7 @@ const EMPTY_MACHINE_NAMES: ReadonlyMap<string, string> = new Map();
 
 export function MobileAccountSettings({
   surface = 'account',
+  loading = false,
   encryptedWorkspace = false,
   currentUser,
   organization,
@@ -845,18 +852,28 @@ export function MobileAccountSettings({
                 <MobileSettingsRow
                   label={t('settings.profile.password.label')}
                   helper={
-                    hasPasswordCredential
-                      ? t('settings.profile.password.helper')
-                      : t('settings.profile.password.setupHelper')
+                    isLoadingLinkedAccounts ? (
+                      <Skeleton inline width={160} height="0.75em" />
+                    ) : hasPasswordCredential ? (
+                      t('settings.profile.password.helper')
+                    ) : (
+                      t('settings.profile.password.setupHelper')
+                    )
                   }
                   hasDivider
                 >
-                  <ChangePasswordButton
-                    hasPassword={hasPasswordCredential}
-                    onChangePassword={onChangePassword}
-                    onVerifyCurrentPassword={onVerifyCurrentPassword}
-                    onSetupPassword={onSetupPassword}
-                  />
+                  {isLoadingLinkedAccounts ? (
+                    <span {...stylex.props(styles.pendingControl)}>
+                      <Skeleton width={72} height={12} />
+                    </span>
+                  ) : (
+                    <ChangePasswordButton
+                      hasPassword={hasPasswordCredential}
+                      onChangePassword={onChangePassword}
+                      onVerifyCurrentPassword={onVerifyCurrentPassword}
+                      onSetupPassword={onSetupPassword}
+                    />
+                  )}
                 </MobileSettingsRow>
               ) : null}
               <MobileSettingsRow label={t('settings.account.signOut')} hasDivider>
@@ -881,7 +898,11 @@ export function MobileAccountSettings({
                 label={t('settings.account.workspaceName')}
                 stack={canRenameOrganization && isEditingWorkspaceName}
               >
-                {canRenameOrganization ? (
+                {loading ? (
+                  <span {...stylex.props(styles.pendingControl)}>
+                    <Skeleton width={96} height={12} />
+                  </span>
+                ) : canRenameOrganization ? (
                   isEditingWorkspaceName ? (
                     <Input
                       ref={workspaceNameInputRef}
@@ -922,13 +943,17 @@ export function MobileAccountSettings({
                 )}
               </MobileSettingsRow>
               <MobileSettingsRow label={t('settings.workspace.avatar.label')} hasDivider>
-                <AvatarEditor
-                  kind="workspace"
-                  name={workspaceNameBaseline}
-                  image={workspaceLogo}
-                  editable={canRenameOrganization && Boolean(onUploadAvatar)}
-                  onUpload={(file) => handleUploadAvatar('workspace', file)}
-                />
+                {loading ? (
+                  <Skeleton shape="block" width={32} height={32} />
+                ) : (
+                  <AvatarEditor
+                    kind="workspace"
+                    name={workspaceNameBaseline}
+                    image={workspaceLogo}
+                    editable={canRenameOrganization && Boolean(onUploadAvatar)}
+                    onUpload={(file) => handleUploadAvatar('workspace', file)}
+                  />
+                )}
               </MobileSettingsRow>
             </MobileSettingsSection>
           ) : null}
@@ -958,9 +983,18 @@ export function MobileAccountSettings({
                         <UserPlus {...stylex.props(styles.buttonIcon)} />
                         {t('workspace.members.invite')}
                       </Button>
+                    ) : loading ? (
+                      <span {...stylex.props(styles.pendingControl)} />
                     ) : undefined
                   }
                 >
+                  {loading
+                    ? [0, 1, 2].map((index) => (
+                        <div key={index} {...stylex.props(styles.pendingMember)}>
+                          <MemberRowSkeleton />
+                        </div>
+                      ))
+                    : null}
                   {members.map((member, index) => {
                     const isEditable =
                       hasAdminPermission &&
@@ -1239,7 +1273,8 @@ export function MobileAccountSettings({
             </MobileSettingsSection>
           ) : null}
 
-          {isWorkspaceSurface ? (
+          {/* Which rows this holds follows the person's role, so it waits for one. */}
+          {isWorkspaceSurface && !loading ? (
             <MobileSettingsSection title={t('workspace.danger.title')}>
               {role === 'owner' ? workspaceOwnershipSlot : null}
               {role !== 'owner' && (
@@ -1317,7 +1352,7 @@ export function MobileAccountSettings({
             </MobileSettingsSection>
           ) : null}
 
-          {surface === 'account' && showAccountDeletion ? (
+          {surface === 'account' && showAccountDeletion && onDeleteAccount ? (
             <MobileSettingsSection title={t('settings.account.accountDeletion.title')}>
               <MobileSettingsRow
                 label={t('settings.account.accountDeletion.title')}
@@ -1615,7 +1650,7 @@ export function MobileAccountSettings({
                 if (deleteAccountConfirmText !== currentUser?.email) return;
                 setDeleteAccountDialogOpen(false);
                 setDeleteAccountConfirmText('');
-                void onDeleteAccount();
+                void onDeleteAccount?.();
               }}
               disabled={!currentUser?.email || deleteAccountConfirmText !== currentUser?.email}
             >

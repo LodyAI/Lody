@@ -10,6 +10,16 @@ Translation: current
 
 Lody 现在通过自己的 session backend 边界同时承载 Loro 和 Roost 两种 history 实现。新会话默认使用 Loro，只有通过 Developer mode 的 [feature gate](../../implemented/feature/2026-10-08-roost-history-feature-gate.zh.md) 才选择 Roost，没有持久 discriminator 的旧会话继续固定在 Loro。queue promotion、steer reconcile、history 读取、assistant 写入、renderer composition 和 backend 生命周期都根据会话保存的选择解析；Roost 的存储与 projection 留在 adapter 内部，调用方只消费相同的逻辑 history 契约。完整 directory lease、按目标补页的阅读位置恢复及 renderer 持久读取副本现已覆盖发现的体验缺口。合成 benchmark 测得 10,000 条历史的最新窗口就绪约快 7.8 倍，但短历史启动和翻页成本更高；完整产品体验等价性仍未验收。
 
+## 待评审的输入版本交接
+
+[会话输入投递草案](../../../../specs/session-input-delivery.zh.md)要解决两台设备意见不一致时，谁有权清理来源副本、授权执行。这项决定横跨本地保管、共享队列和执行主机，需要对两种后端一起评审。下文的队列阶段表示处理进度，单独一条 `prepared` 记录不能授予独占消费权。
+
+旧版[队列回执](../../../../packages/shared/src/schema.ts)记录容器和轮次。新写入的旧协议回执还用内容指纹检测已经同步的改动。[编辑队列](../../../../specs/message-queue.zh.md)可以同时保留这两个标识。即使持有本地租约或在删除前再读一次，另一台设备仍能在读取和提交之间写入修改。如果旧版已经可以执行，只在删除时做条件判断也太晚了。提案把裁决放在生成可执行历史之前。会话主机按预期版本决定操作顺序，持久记录获准执行的版本及去向。代价是确认编辑生效需要等待主机回应。离线修改在裁决前由本地保管。若采用条件写入，它必须覆盖实际发生争用的数据，且所有写入方都要参与。单独更新元数据无法提供这种保证。
+
+沿用[控制接口](../../../../apps/cli/src/session/session-backend.ts)和恢复回执。设备保存未同步的输入，避免让[已移除的渲染端发送日志](../../implemented/simplification/2026-09-29-remove-session-send-journal.zh.md)再承担一份执行决策。主机可以找回已保存但未收到唤醒通知的请求。如果外部服务已经处理请求，主机却在保存回执前崩溃，单凭该请求无法还原结果。[明文工作区的 Rust 主机协议](../../../../apps/cli-rs/README.md#versioned-queue-operations)采用独立的队列记录，旧客户端删除 `mq` 条目不会删除已被认领的版本。原生 iOS 的 WebView 路径在本机保留未确认的编辑，旧协议路径也会保留。运行中的主机交接、所有部署环境下旧写入方的隔离仍待验证。
+
+同一台主机也可以认领直接发送和 Steer。设备丢失存储回执后，可以核查或重复提交完全相同的存储请求。主机一旦绑定执行，外部调用就可能已经发生。只有主机证实未应用后，才可决定转为普通消息。结果不明时保留原文和未知状态。即使当前输入发生变化，每条已应用的 Steer 仍随原执行一起结算。
+
 ## 决策与范围
 
 产品边界已经启用，但不迁移历史。没有 discriminator 的已有会话继续使用 Loro；新会话在接受首条 turn 前写入自己的 `historyBackend` 选择；只有在 Developer mode gate 后才会是 Roost。打开后的会话 backend 选择不可变，重启时从持久 metadata 重新解析。之后所有 history、queue、steer 和 assistant 输出操作都通过绑定的 backend 执行，调用方不分别判断 Roost 或 Loro。
@@ -68,6 +78,8 @@ Loro 实现委托给 `SessionDocument`、`HistoryWriter`、现有 activation met
 
 ## Queue promotion
 
+以下恢复步骤以队列项的版本未变为前提。重写租约只能约束同一持有方的操作，无法排除另一副本的编辑。某一轮已结束可以阻止重新调度，却不能证明另一版本可以删除。
+
 ### 必须保留的现有行为
 
 dispatch watcher 按以下顺序检查 turn 来源：本地 history、持久 message queue、RPC stash。queue promotion 由现有 rewrite-conflict lease 串行化，dispatch check 按 session 合并。watcher 已经保护重复 copy、已结算 turn、被拒绝的 steer 以及缺失 activation pointer；这些是产品规则，不是 Loro 专属细节。
@@ -81,7 +93,7 @@ Loro backend 暴露一个逻辑操作 `promoteQueuedTurn`。输入包含 queue r
 3. 删除精确 queue row，然后记录 `queue_consumed`。
 4. 返回 dispatch 应执行的逻辑 turn。settled/refused steer 的判断仍在 watcher 中，因为它依赖 execution-owned evidence。
 
-操作必须幂等。完成某个阶段后重复相同 `operationId` 只返回已记录的逻辑 turn，不再次追加 history。任何单次写入失败后的重试只读取账本和指定 turn，完成缺失阶段。启动恢复会扫描未完成 receipt，保留 queue 顺序与编辑 lease；如果 queue row 已经消失但 user turn 已接受，则只修复 activation 并关闭 receipt。旧 queue row 没有 `operationId` 时使用兼容标识 `queue:${$cid}`；新写入持久化稳定标识。
+同一版本重试时，沿用已记录的结果，或查验回执和对应轮次后补齐缺失步骤。启动恢复时扫描未完成的回执，保留队列顺序和编辑租约。如果来源已经消失，确认对应版本已被接收且已激活或结算后，才能关闭回执。两个 TypeScript 后端都优先使用 `operationId`。缺失时给非空的 `userTurnId` 加上 `queue:` 前缀，若该字段也不可用则改用容器 ID。两种兼容标识都无法区分编辑版本。
 
 Loro command 必须保留现有 last-copy-wins lookup，不为了简化 promotion 删除历史 duplicate copy。no-op status write、settled terminal status、active execution owner 或已有 activation pointer 都可以独立证明 queue row 不再需要 promotion。
 
@@ -101,7 +113,7 @@ Roost 不能假设一次事务同时覆盖 Roost history、Loro control-plane ac
 | history acceptance 之后 | 从 `history_accepted` 继续                       | 从 `history-accepted` 继续                   | 一个普通 turn         |
 | activation 发布之后     | 从 `activation_published` 继续并消费精确 row     | 从 `activation-published` 继续并消费精确 row | 一个普通 turn         |
 | commit 后重试           | 返回记录的幂等结果                               | ledger 返回 `already-applied`                | 不产生 duplicate turn |
-| 并发 promotion          | rewrite lease 与 identity 检查选出一个逻辑 owner | operation identity 与恢复选出一个 owner      | 不重复执行            |
+| 并发 promotion          | 必须先取得来源版本的独占消费权                  | 接收历史前必须取得相同的消费权              | 只有一方可消费        |
 
 ## Steer 生命周期
 

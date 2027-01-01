@@ -42,7 +42,7 @@ import { ScheduledQueueRow, type ScheduledQueueItem } from './scheduled-queue-ro
 import { PendingQueueRow } from './pending-queue-row';
 import type { QueuedRunConfigSummary } from './queued-message-details';
 import type { PendingSessionSend } from '@/lib/session-pending-sends';
-import { deriveSessionSendProgress } from '@/lib/session-send-status';
+import { deriveSessionSendProgress, isSavedQueueEdit } from '@/lib/session-send-status';
 import { isNativeAppShell } from '@/lib/native-platform';
 import { queueSurface, useQueueDockMode } from './surface';
 import {
@@ -288,12 +288,15 @@ export function MessageQueueDisplay({
   const pendingEdits = usePendingQueueEdits(sessionId);
   const pendingActions = usePendingQueueActions();
   const rowCount = items.length + pending.length + dedicatedScheduled.length;
-  const failedCount = pending.filter((record) => Boolean(record.error)).length;
+  const sending = pending.filter((record) => !isSavedQueueEdit(record));
+  const failedCount = sending.filter((record) => record.error).length;
   const onlyScheduled = items.length + pending.length === 0 && dedicatedScheduled.length > 0;
   const allPaused =
-    items.length > 0 && pending.length === 0 && items.every((item) => item.paused === true);
+    items.length + pending.length > 0 && sending.length === 0 && items.every((item) => item.paused);
+  const queuedCount = allPaused ? 0 : items.length + sending.length;
+  const pausedCount = items.length + pending.length - queuedCount;
   const scheduledFailedCount = dedicatedScheduled.filter((item) => item.state === 'failed').length;
-  const preparingCount = pending.length - failedCount;
+  const preparingCount = sending.length - failedCount;
 
   const itemIds = useMemo(() => ordinaryItems.map((item) => item.$cid), [ordinaryItems]);
   const canReorder = ordinaryItems.length > 1;
@@ -460,16 +463,17 @@ export function MessageQueueDisplay({
           {!title && !onlyScheduled && (
             <span {...stylex.props(styles.count)}>
               {[
-                items.length + pending.length > 0
-                  ? allPaused
-                    ? t('sessions.messageQueue.pausedCount', {
-                        count: items.length,
-                        defaultValue: '{{count}} paused',
-                      })
-                    : t('sessions.messageQueue.queuedCount', {
-                        count: items.length + pending.length,
-                        defaultValue: '{{count}} queued',
-                      })
+                queuedCount > 0
+                  ? t('sessions.messageQueue.queuedCount', {
+                      count: queuedCount,
+                      defaultValue: '{{count}} queued',
+                    })
+                  : null,
+                pausedCount > 0
+                  ? t('sessions.messageQueue.pausedCount', {
+                      count: pausedCount,
+                      defaultValue: '{{count}} paused',
+                    })
                   : null,
                 dedicatedScheduled.length > 0
                   ? t('sessions.messageQueue.scheduledCount', {
@@ -482,7 +486,7 @@ export function MessageQueueDisplay({
                 .join(' · ')}
             </span>
           )}
-          {!expanded && (pending.length > 0 || scheduledFailedCount > 0) ? (
+          {!expanded && (sending.length > 0 || scheduledFailedCount > 0) ? (
             <span role="status" {...stylex.props(styles.status)}>
               {failedCount > 0 ? (
                 <span {...stylex.props(styles.failed)}>

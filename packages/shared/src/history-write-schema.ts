@@ -2,6 +2,7 @@ import { scheduleRunNotificationSourceSchema } from './notifications/presentatio
 import { z } from 'zod';
 import { E2EE_INTENT_RECORD_PATTERN } from './e2ee-execution-intent';
 import { MessageAuthorSchema } from './message-author';
+import { QueueRevisionIdSchema } from './session-queue';
 import {
   SessionHistoryInputConfigSchema,
   MessageContentSchema,
@@ -46,6 +47,7 @@ export const HistoryEntryWriteSchema = z.object({
     .strict()
     .optional(),
   queuedInput: z.literal(true).optional(),
+  queueRevisionId: QueueRevisionIdSchema.optional(),
   e2eeIntent: z.string().regex(E2EE_INTENT_RECORD_PATTERN).optional(),
   cancellationReason: z.enum(['user_stop', 'machine_update']).optional(),
   inputConfig: z

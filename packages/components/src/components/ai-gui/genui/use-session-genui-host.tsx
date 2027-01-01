@@ -143,6 +143,7 @@ export function useSessionGenuiHost(
           'sessions.genui.downloadTooLarge',
           'Download content exceeds size limit'
         ),
+        sessionUnavailableLabel: t('deepLink.openFailed', 'Unable to open this conversation.'),
       }),
     [
       copyText,

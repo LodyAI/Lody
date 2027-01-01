@@ -2121,10 +2121,15 @@ export type BotCollabRequestNoticeMeta = {
   readonly fromUserId?: string;
   readonly fromUserName?: string;
   readonly prompt: string;
+  readonly attachments?: import('./bot-requests').BotCollabAttachment[];
+  readonly promptFileId?: string;
   readonly status?: import('./bot-requests').BotCollabRequestStatus;
   readonly replyText?: string;
+  readonly replyFile?: import('./bot-requests').BotCollabAttachment;
+  readonly repliedByOwner?: true;
   readonly rejectionReason?: string;
   readonly error?: string;
+  readonly errorCode?: import('./bot-requests').BotCollabFailureCode;
   readonly createdAt: number;
 };
 

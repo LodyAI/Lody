@@ -111,6 +111,7 @@ import { Logger } from '@/utils/logger';
 import { traceAsync } from '@/utils/trace-span';
 import type { CloudAccessSnapshot, CloudPort } from '@lody/platform';
 import {
+  DUPLICATE_MACHINE_ID_ISSUE_CODE,
   type AutoRegisteredBuiltinAgentType,
   MachineId,
   WorkspaceId,
@@ -1647,6 +1648,17 @@ export class LodyFleet {
             else this.runtimeStateReporter.clearIssue(code);
           },
           onStorageWriteFailure: () => this.runtimeStateReporter.reportStorageWriteFailure(),
+          onDuplicateMachineChange: (duplicate) => {
+            const code = `${DUPLICATE_MACHINE_ID_ISSUE_CODE}:${workspace.id}`;
+            if (duplicate)
+              this.runtimeStateReporter.upsertIssue({
+                code,
+                severity: 'warning',
+                recoverable: true,
+                message: `Another computer is running Lody with this machine's ID in ${workspaceLabel}. Both may run the same tasks; quit Lody on one of them.`,
+              });
+            else this.runtimeStateReporter.clearIssue(code);
+          },
           onInboxAvailabilityChange: (message) => {
             const code = `inbox_unavailable:${workspace.id}`;
             if (message)
@@ -1956,6 +1968,7 @@ export class LodyFleet {
             enqueueSessionCheck: (sessionId) => startedLody.enqueueSessionCheck?.(sessionId),
             resolveUserDisplayName: (targetUserId) =>
               collabUserResolver.resolveDisplayName(targetUserId),
+            attachments: startedLody.createBotCollabAttachmentPort?.(),
           });
           startedLody.setBotCollabRequests?.(botCollabRequests);
           stopBotCollabRequests = async () => {
@@ -2704,19 +2717,6 @@ export class LodyFleet {
               { sessionId: message.sessionId, action: message.action },
               { actorUserId: this.userId }
             );
-      options.onResponse?.(response);
-      return [response];
-    }
-
-    if (message.type === 'session/bot-requests') {
-      const response: LocalSessionControlResponse = runtime.botCollabRequests
-        ? await runtime.botCollabRequests.handleAction(message.sessionId, message.action)
-        : {
-            type: 'session/bot-requests_response',
-            sessionId: message.sessionId,
-            ok: false,
-            error: 'Bot collaboration request service unavailable',
-          };
       options.onResponse?.(response);
       return [response];
     }

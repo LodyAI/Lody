@@ -10,6 +10,7 @@ import { BotSidebarAvatar } from './lody-bot-icon';
 
 const STORAGE_KEY = 'lody-sidebar-specialist-bots-collapsed';
 const SHARED_STORAGE_KEY = 'lody-sidebar-shared-bots-collapsed';
+const COLLEAGUE_STORAGE_KEY = 'lody-sidebar-colleague-bots-collapsed';
 
 function readInitialCollapsed(key: string): boolean {
   try {
@@ -349,6 +350,8 @@ function BotSidebarGroup({
 interface SidebarSpecialistBotsSectionProps {
   readonly items: readonly SidebarSpecialistBotItem[];
   readonly sharedItems?: readonly SidebarSpecialistBotItem[];
+  /** Colleagues' assistants, reached by request instead of direct chat. */
+  readonly colleagueItems?: readonly SidebarSpecialistBotItem[];
   readonly selectedSessionId?: string | null;
   readonly onSelectBot: (botId: string) => void;
   readonly onCreateBot: () => void;
@@ -358,6 +361,7 @@ interface SidebarSpecialistBotsSectionProps {
 export function SidebarSpecialistBotsSection({
   items,
   sharedItems = [],
+  colleagueItems = [],
   selectedSessionId,
   onSelectBot,
   onCreateBot,
@@ -415,6 +419,18 @@ export function SidebarSpecialistBotsSection({
           items={sharedItems}
           selectedSessionId={selectedSessionId}
           showOwnerLabel
+          onSelectBot={onSelectBot}
+        />
+      ) : null}
+
+      {colleagueItems.length > 0 ? (
+        <BotSidebarGroup
+          title={t('bot.navigation.colleagues', 'Colleagues')}
+          storageKey={COLLEAGUE_STORAGE_KEY}
+          sectionAttr="colleague-bots"
+          rowAttr="colleague-bot"
+          items={colleagueItems}
+          selectedSessionId={selectedSessionId}
           onSelectBot={onSelectBot}
         />
       ) : null}

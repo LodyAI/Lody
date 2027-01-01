@@ -626,7 +626,7 @@ pub fn project_session_snapshot(
     }
 
     // Parse queued messages (`doc.mq`)
-    let raw_mq: Vec<Value> = doc
+    let mut raw_mq: Vec<Value> = doc
         .get("mq")
         .and_then(Value::as_array)
         .map(|arr| {
@@ -653,6 +653,9 @@ pub fn project_session_snapshot(
         })
         .unwrap_or_default();
 
+    if !input.roost_options.encrypted {
+        raw_mq.extend(crate::session_input::host_queue(doc));
+    }
     let acp_runtime_config = doc.get("acpRuntimeConfig");
     let (composer, composer_turn_key) = resolve_session_composer_state_with_fallback(
         &merged_raw,
@@ -673,10 +676,9 @@ pub fn project_session_snapshot(
         })
         .collect();
 
-    let queued_messages: Vec<Value> = active_queued
-        .iter()
-        .map(|item| summarize_queued_item(item))
-        .collect();
+    // A landed user ID suppresses the synthetic timeline placeholder only.
+    // A newer queued edit can have the same ID as an earlier history row.
+    let queued_messages: Vec<Value> = raw_mq.iter().map(summarize_queued_item).collect();
 
     let mut exec_input = Vec::with_capacity(active_queued.len());
     for item in &active_queued {
@@ -754,6 +756,9 @@ pub fn project_session_snapshot(
                 }
                 if delivered {
                     obj.insert("delivered".to_string(), Value::Bool(true));
+                }
+                if role == "user" && !input.roost_options.encrypted {
+                    crate::session_input::project(doc, &id, obj);
                 }
             }
             entry

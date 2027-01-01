@@ -608,6 +608,23 @@ function readDurableDoc(db: Database.Database, docId: string): LoroDoc {
   }
 }
 
+/** Read a sibling CLI's committed operations without moving the live replica's
+ * cursor. Keep the temporary WASM document scoped to the synchronous probe. */
+export function readDurableUpdate(
+  store: CliSqliteRepoStore,
+  docId: string,
+  live: LoroDoc,
+  accept: (snapshot: LoroDoc) => boolean
+): Uint8Array | undefined {
+  const db = getSqliteRepoDatabase(store);
+  const snapshot = db.transaction(() => readDurableDoc(db, docId)).deferred();
+  try {
+    return accept(snapshot) ? snapshot.export({ mode: 'update', from: live.version() }) : undefined;
+  } finally {
+    snapshot.free();
+  }
+}
+
 function canRepairProcessCursor(
   db: Database.Database,
   docId: string,

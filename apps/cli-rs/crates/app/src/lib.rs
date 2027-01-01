@@ -671,6 +671,13 @@ pub enum AppQuery {
         workspace_id: WorkspaceId,
         session_ids: Vec<String>,
     },
+    /// The human CLI reads a single, consistent transcript, outside MCP's response budget.
+    GetCliSessionHistory {
+        workspace_id: WorkspaceId,
+        session_id: SessionId,
+        /// None is an explicit request for the full transcript.
+        limit: Option<usize>,
+    },
     McpGetSessionHistory {
         workspace_id: WorkspaceId,
         params: McpSessionHistoryQuery,
@@ -767,6 +774,7 @@ impl AppQuery {
             | Self::GetSessionHistory { workspace_id, .. }
             | Self::McpListSessions { workspace_id, .. }
             | Self::McpGetSessionStatuses { workspace_id, .. }
+            | Self::GetCliSessionHistory { workspace_id, .. }
             | Self::McpGetSessionHistory { workspace_id, .. }
             | Self::McpCatalog { workspace_id, .. }
             | AppQuery::McpOperationGet {
@@ -1191,6 +1199,13 @@ pub fn enforce_command_policy(caller: &VerifiedPrincipal, cmd: &AppCommand) -> P
 }
 
 pub fn enforce_query_policy(caller: &VerifiedPrincipal, query: &AppQuery) -> PortResult<()> {
+    if matches!(query, AppQuery::GetCliSessionHistory { .. }) && !caller.has_local_host_authority()
+    {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "CLI transcript reads require local host authority",
+        ));
+    }
     if matches!(
         query,
         AppQuery::ResolveProjectWorkspace { .. } | AppQuery::ListProjectCatalog { .. }

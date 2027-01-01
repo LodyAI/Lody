@@ -1071,16 +1071,7 @@ export type LocalSessionControlRequest =
   | SessionPreviewRevokeRequest
   | SessionPreviewStatusRequest
   | SessionBotDiagnosticsRequest
-  | SessionBotTriggersRequest
-  | SessionBotRequestsRequest;
-
-type SessionBotRequestsRequest = {
-  type: 'session/bot-requests';
-  machineId: MachineId;
-  workspaceId: WorkspaceId;
-  sessionId: SessionId;
-  action: import('./bot-requests').BotCollabRequestAction;
-};
+  | SessionBotTriggersRequest;
 
 export type SessionBotRequestsResponse = {
   type: 'session/bot-requests_response';
@@ -1088,9 +1079,13 @@ export type SessionBotRequestsResponse = {
   ok: boolean;
   error?: string;
   requestId?: string;
+  /** Stable refusal reason for localized copy; `error` stays diagnostic. */
+  code?: import('./bot-requests').BotCollabActionErrorCode;
   status?: import('./bot-requests').BotCollabRequestStatus;
   /** Private owner-only draft text fetched on demand for `read_draft`; never published to shared Flock until owner sends. */
   draftReplyText?: string;
+  /** The draft is longer than one reply can carry, so it can only be sent unchanged. */
+  draftTruncated?: boolean;
 };
 
 type SessionBotTriggersRequest = {
@@ -1225,8 +1220,7 @@ export type LocalSessionControlResponse =
   | SessionPreviewRevokeResponse
   | SessionPreviewStatusResponse
   | SessionBotDiagnosticsResponse
-  | SessionBotTriggersResponse
-  | SessionBotRequestsResponse;
+  | SessionBotTriggersResponse;
 
 export type LocalProjectFileListResult = {
   paths: string[];

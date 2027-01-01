@@ -194,6 +194,7 @@ import type {
   SessionGoalAction,
   SessionGoalResponse,
   SessionTerminateResponse,
+  SessionDispatchTurnInput,
   SessionDispatchTurnResponse,
   SessionEditAndResendResponse,
   SessionEditAndResendSpec,
@@ -255,7 +256,13 @@ import {
   MachineUpgradeResponseSchema,
   SessionCancelResponseSchema,
   SessionTerminateResponseSchema,
+  SessionDispatchTurnPayloadSchema,
   SessionDispatchTurnResponseSchema,
+  matchedSessionQueueResponse,
+  SessionQueueOperationSchema,
+  SessionQueueOperationResponseSchema,
+  type SessionQueueOperation,
+  type SessionQueueOperationResponse,
   SessionEditAndResendResponseSchema,
   SessionEditAndResendSpecSchema,
   SessionForkResponseSchema,
@@ -283,6 +290,8 @@ import {
   type SorbetRemoteControlResponse,
   MachineGitHostRemoteControlResponseSchema,
   type MachineGitHostRemoteControlResponse,
+  MachineBotRequestsRemoteControlResponseSchema,
+  type MachineBotRequestsRemoteControlResponse,
   MachineBotTriggersRemoteControlResponseSchema,
   type MachineBotTriggersRemoteControlResponse,
   AgentConfigExchangeParamsSchema,
@@ -401,6 +410,7 @@ export const LoroStreamsRpcMethodSchema = z.enum([
   'machine/sorbet-control',
   'machine/git-host-control',
   'machine/bot-triggers',
+  'machine/bot-requests',
   'machine/agent-config',
   'machine/acp-binary-status',
   'machine/acp-binary-install',
@@ -442,6 +452,7 @@ export const LoroStreamsRpcMethodSchema = z.enum([
   'session/fork',
   'session/generate-title',
   'session/edit-and-resend',
+  'session/queue-operation',
   'session/dispatch-turn',
   'session/history-read',
   'session/history-subscribe',
@@ -643,6 +654,7 @@ export const SEALED_CONTROL_RESPONSE_SCHEMAS = {
   'machine/sorbet-control': SorbetRemoteControlResponseSchema,
   'machine/git-host-control': MachineGitHostRemoteControlResponseSchema,
   'machine/bot-triggers': MachineBotTriggersRemoteControlResponseSchema,
+  'machine/bot-requests': MachineBotRequestsRemoteControlResponseSchema,
 } as const;
 
 export type SealedControlRpcMethod = keyof typeof SEALED_CONTROL_RESPONSE_SCHEMAS;
@@ -689,6 +701,11 @@ export const LoroMachineGitHostControlRpcRequestSchema = BaseRpcRequestSchema.ex
 
 export const LoroMachineBotTriggersRpcRequestSchema = BaseRpcRequestSchema.extend({
   method: z.literal('machine/bot-triggers'),
+  params: SealedControlRpcParamsSchema,
+}).strict();
+
+export const LoroMachineBotRequestsRpcRequestSchema = BaseRpcRequestSchema.extend({
+  method: z.literal('machine/bot-requests'),
   params: SealedControlRpcParamsSchema,
 }).strict();
 
@@ -976,6 +993,11 @@ export const LoroSessionEditAndResendRpcRequestSchema = BaseRpcRequestSchema.ext
   params: SessionEditAndResendSpecSchema,
 }).strict();
 
+export const LoroSessionQueueRpcRequestSchema = BaseRpcRequestSchema.extend({
+  method: z.literal('session/queue-operation'),
+  params: SessionQueueOperationSchema,
+}).strict();
+
 /**
  * Fast-path dispatch of a user turn: carries the full turn input so the
  * machine can start executing before the session-doc history CRDT syncs.
@@ -986,19 +1008,7 @@ export const LoroSessionEditAndResendRpcRequestSchema = BaseRpcRequestSchema.ext
  */
 export const LoroSessionDispatchTurnRpcRequestSchema = BaseRpcRequestSchema.extend({
   method: z.literal('session/dispatch-turn'),
-  params: z
-    .object({
-      sessionId: SessionIdSchema,
-      userTurnId: z.string().trim().min(1),
-      userId: z.string().trim().min(1),
-      timestamp: z.string().trim().min(1),
-      inputOrigin: z.enum(['human', 'agent']).optional(),
-      // Opaque at the transport layer; the server normalizes it with
-      // `normalizeSessionTurnInputConfig` before handing it to the CLI, the
-      // same guard used for turn input configs read from CRDT history.
-      inputConfig: z.record(z.string(), z.unknown()),
-    })
-    .strict(),
+  params: SessionDispatchTurnPayloadSchema,
 }).strict();
 
 /** Roost history payloads are encrypted with the owner-session envelope. */
@@ -1162,6 +1172,7 @@ export const LoroStreamsRpcRequestSchema = z.discriminatedUnion('method', [
   LoroMachineSorbetControlRpcRequestSchema,
   LoroMachineGitHostControlRpcRequestSchema,
   LoroMachineBotTriggersRpcRequestSchema,
+  LoroMachineBotRequestsRpcRequestSchema,
   LoroMachineAgentConfigRpcRequestSchema,
   LoroMachineAcpBinaryStatusRpcRequestSchema,
   LoroMachineAcpBinaryInstallRpcRequestSchema,
@@ -1200,6 +1211,7 @@ export const LoroStreamsRpcRequestSchema = z.discriminatedUnion('method', [
   LoroSessionForkRpcRequestSchema,
   LoroSessionGenerateTitleRpcRequestSchema,
   LoroSessionEditAndResendRpcRequestSchema,
+  LoroSessionQueueRpcRequestSchema,
   LoroSessionDispatchTurnRpcRequestSchema,
   LoroSessionHistoryReadRpcRequestSchema,
   LoroSessionHistorySubscriptionRpcRequestSchema,
@@ -2381,6 +2393,7 @@ export type LoroMachineRpcResult =
   | SorbetRemoteControlResponse
   | MachineGitHostRemoteControlResponse
   | MachineBotTriggersRemoteControlResponse
+  | MachineBotRequestsRemoteControlResponse
   | SealedControlRpcFailure
   | AgentConfigRpcResult
   | SessionCancelResponse
@@ -2393,6 +2406,7 @@ export type LoroMachineRpcResult =
   | SessionGenerateTitleResponse
   | SessionEditAndResendResponse
   | SessionDispatchTurnResponse
+  | SessionQueueOperationResponse
   | SessionHistoryReadResponse
   | SessionHistorySubscriptionResponse
   | SessionHistoryWriteResponse
@@ -3049,6 +3063,10 @@ const parseRpcSuccessResult = async (
   if (response.method === 'session/edit-and-resend') {
     const parsed = SessionEditAndResendResponseSchema.safeParse(response.result);
     return parsed.success ? (parsed.data as SessionEditAndResendResponse) : null;
+  }
+  if (response.method === 'session/queue-operation') {
+    const parsed = SessionQueueOperationResponseSchema.safeParse(response.result);
+    return parsed.success ? parsed.data : null;
   }
   if (response.method === 'session/dispatch-turn') {
     const parsed = SessionDispatchTurnResponseSchema.safeParse(response.result);
@@ -4367,6 +4385,13 @@ export class LoroStreamsMachineRpcClient {
     return await this.requestSealedControl('machine/bot-triggers', params, timeoutMs);
   }
 
+  async requestMachineBotRequests(
+    params: SealedControlRpcParams,
+    timeoutMs = 45_000
+  ): Promise<MachineBotRequestsRemoteControlResponse | SealedControlRpcFailure | null> {
+    return await this.requestSealedControl('machine/bot-requests', params, timeoutMs);
+  }
+
   /** This route names no requesting device, so both sides bind an empty one. */
   async requestMachineAgentConfig(
     operation: AgentConfigControlOperation
@@ -4808,21 +4833,33 @@ export class LoroStreamsMachineRpcClient {
     })) as SessionEditAndResendResponse | null;
   }
 
+  /** Plaintext only. The request ID belongs to this RPC, operationId survives a lost reply. */
+  async requestSessionQueueOperation(
+    params: SessionQueueOperation,
+    backend: 'loro' | 'roost',
+    timeoutMs = 15_000
+  ): Promise<SessionQueueOperationResponse | null> {
+    if (this.options.encryptedQuery || params.machineId !== this.options.machineId) return null;
+    const operation = SessionQueueOperationSchema.parse(params);
+    if (operation.command.action === 'dispatch' && operation.command.historyBackend !== backend)
+      return null;
+    const result = await this.sendRequest({
+      method: 'session/queue-operation',
+      timeoutMs,
+      params: operation,
+    });
+    return matchedSessionQueueResponse(result, this.options.workspaceId, backend, operation);
+  }
+
   /**
    * Fast-path push of a user turn to the machine. The short default timeout
    * doubles as the request `expiresAt`, bounding how long a machine restart
    * can replay this dispatch from the request stream. `null` means no ACK
    * arrived in time — the caller falls back to the CRDT dispatch path.
    */
-  async requestSessionDispatchTurn(options: {
-    sessionId: SessionId;
-    userTurnId: string;
-    userId: string;
-    timestamp: string;
-    inputOrigin?: 'human' | 'agent';
-    inputConfig: SessionTurnInputConfig;
-    timeoutMs?: number;
-  }): Promise<SessionDispatchTurnResponse | null> {
+  async requestSessionDispatchTurn(
+    options: SessionDispatchTurnInput & { timeoutMs?: number }
+  ): Promise<SessionDispatchTurnResponse | null> {
     return (await this.sendRequest({
       method: 'session/dispatch-turn',
       timeoutMs: options.timeoutMs ?? 15_000,
@@ -5739,6 +5776,11 @@ export class LoroStreamsMachineRpcClient {
           params: SessionEditAndResendSpec;
         }
       | {
+          method: 'session/queue-operation';
+          timeoutMs: number;
+          params: SessionQueueOperation;
+        }
+      | {
           method: 'session/dispatch-turn';
           timeoutMs: number;
           params: {
@@ -6259,6 +6301,7 @@ export class LoroStreamsMachineRpcClient {
         case 'machine/sorbet-control':
         case 'machine/git-host-control':
         case 'machine/bot-triggers':
+        case 'machine/bot-requests':
           request = { ...envelope, method: args.method, params: args.params };
           break;
         case 'machine/agent-config':
@@ -6307,6 +6350,9 @@ export class LoroStreamsMachineRpcClient {
           request = { ...envelope, method: args.method, params: args.params };
           break;
         case 'session/edit-and-resend':
+          request = { ...envelope, method: args.method, params: args.params };
+          break;
+        case 'session/queue-operation':
           request = { ...envelope, method: args.method, params: args.params };
           break;
         case 'session/dispatch-turn':

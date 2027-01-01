@@ -164,7 +164,7 @@ import {
   LoroStreamsRpcResponseDispatcher,
   LORO_STREAMS_RPC_RETENTION_SECONDS,
   LORO_STREAMS_RPC_VERSION,
-  verifyBotTriggersOwnerProof,
+  verifyBotOwnerProof,
   type LoroStreamsJsonStreamClient,
   type LocalProjectGitStateRpcResponse,
   type LocalProjectListBranchesRpcResponse,
@@ -228,6 +228,8 @@ import {
   formatVisualAnnotationReferenceForPrompt,
   ACPSessionId,
   type SessionContextWindowUsage,
+  isSessionHistoryStatusAwaitingStart,
+  type SessionDispatchTurnResponse,
   type SessionHistoryInput,
   type SessionHistoryReadResponse,
   type SessionHistoryReadQuery,
@@ -495,6 +497,10 @@ import {
 } from '@/session/session-edit-and-resend-service';
 import { TARGET_CATCH_UP_TIMEOUT_MS } from '@/orchestration/coordinator-ports';
 import { LodyOperationCoordinator } from '@/orchestration/operation-coordinator';
+import {
+  createBotCollabAttachmentPort,
+  type BotCollabAttachmentPort,
+} from '@/bot/bot-collab-attachments';
 import { BotRuntimeService } from '@/bot/bot-runtime-service';
 import { MemoryRepoService } from '@/memory';
 import { readBotWorkItemsForSession, readWorkspaceBotForSession } from '@/bot/bot-catalog';
@@ -611,6 +617,12 @@ import {
   isLocalProjectWorktreeConfigRequest,
 } from '@/session/worktree/worktree-setup-config-store';
 import { resolveSessionWorktreeCleanupConfig } from '@/session/worktree/worktree-config-resolver';
+
+type BotOwnerProofRequestMeta = {
+  readonly requestId: string;
+  readonly runtimeNonce: string;
+  readonly signal: AbortSignal;
+};
 
 type SessionHistoryReadRequest = Extract<
   LocalSessionControlRequestValidated,
@@ -1069,6 +1081,24 @@ type WrappedMachineRpcHandlers = Omit<
   | 'onFatalAuthFailure'
   | 'subscribeSessionHistory'
 >;
+
+function dispatchReceipt(
+  { sessionId, userTurnId }: Pick<SessionDispatchTurnResponse, 'sessionId' | 'userTurnId'>,
+  disposition: SessionDispatchTurnResponse['disposition'],
+  error?: string
+): SessionDispatchTurnResponse {
+  return {
+    type: 'session/dispatch-turn_response',
+    sessionId,
+    userTurnId,
+    disposition,
+    accepted:
+      disposition === 'accepted' ||
+      disposition === 'duplicate' ||
+      disposition === 'already-terminal',
+    ...(error && { error }),
+  };
+}
 
 function wrapMachineRpcHandlers(
   tonboHold: TonboHoldHandle,
@@ -2504,6 +2534,17 @@ export class MessageHandler {
         ? { token: () => this.workspaceDocument.getEncryptedAttachmentToken() }
         : undefined
     );
+  }
+
+  /** Encrypted manifests carry keys that may not leave protected history, so those get no port. */
+  createBotCollabAttachmentPort(): BotCollabAttachmentPort | undefined {
+    if (this.encryptedAttachments || !this.cloudPort.attachmentUpload) return undefined;
+    return createBotCollabAttachmentPort({
+      workspaceId: this.workspaceId,
+      serverBaseUrl: this.resolveServerBaseUrl(),
+      token: () => this.token,
+      transfer: () => this.attachmentTransfer(),
+    });
   }
 
   /** This workspace's settings for this machine, as a memory provider's job sees them. */
@@ -5070,6 +5111,11 @@ export class MessageHandler {
               ? undefined
               : (operation, meta) =>
                   this.verifyAndControlRemoteBotTriggers(operation, meta, authorize),
+          controlBotRequests:
+            this.encryptedAttachments || !authorize
+              ? undefined
+              : (operation, meta) =>
+                  this.verifyAndControlRemoteBotRequests(operation, meta, authorize),
           controlAgentConfig: this.encryptedAttachments
             ? undefined
             : async (operation) => this.controlMachineAgents(operation),
@@ -5258,33 +5304,8 @@ export class MessageHandler {
             await this.generateSessionTitleWithAccessCheck(args, undefined, options),
           editAndResendSession: async (args) =>
             await this.editAndResendSessionWithAccessCheck(args),
-          dispatchSessionTurn: async ({
-            sessionId,
-            userTurnId,
-            userId,
-            timestamp,
-            inputConfig,
-            inputOrigin,
-          }) => {
-            const disposition = await this.sessionDispatchWatcher.offerRpcTurn({
-              sessionId,
-              userTurnId,
-              userId,
-              timestamp,
-              inputOrigin,
-              inputConfig,
-            });
-            return {
-              type: 'session/dispatch-turn_response' as const,
-              sessionId,
-              userTurnId,
-              accepted:
-                disposition === 'accepted' ||
-                disposition === 'duplicate' ||
-                disposition === 'already-terminal',
-              disposition,
-            };
-          },
+          dispatchSessionTurn: async (offer) =>
+            dispatchReceipt(offer, await this.sessionDispatchWatcher.offerRpcTurn(offer)),
           resolveSessionHistoryOwnerSessionId: this.resolveSessionHistoryOwnerSessionId,
           authorizeSessionHistoryRead: async ({ sessionId, readProof }) => {
             if (
@@ -8342,13 +8363,26 @@ export class MessageHandler {
       return;
     }
     const { sessionDoc } = gateContext;
+    let checkedLocalHistory = false;
     state.turnHistoryGate = TurnHistoryGate.waitForUserTurn({
       logger: this.logger,
       sessionId,
       userTurnId,
-      hasUserTurn: async (id) => {
+      hasUserTurn: async (id, signal) => {
         const backend = await this.getSessionBackend(sessionDoc);
         const read = await backend.readTurn(id);
+        if (
+          read.state === 'missing' &&
+          !checkedLocalHistory &&
+          sessionDoc.historyBackend === 'loro'
+        ) {
+          // Older one-shot clients can offer the RPC before their document
+          // sync. A single durable lookup preserves the original gate timeout.
+          checkedLocalHistory = true;
+          return Boolean(
+            await this.workspaceDocument.recoverPersistedUserTurn(sessionDoc, id, signal)
+          );
+        }
         return read.state === 'ready' && read.turn.role === 'user';
       },
       subscribeHistory: (listener) => subscribeSessionChanges(sessionDoc, listener),
@@ -9613,47 +9647,56 @@ export class MessageHandler {
     });
   }
 
-  /** Ordinary Streams carries no caller auth: verify operation-bound owner proof before dispatch. */
+  private async controlBotRequests(
+    operation: import('@lody/shared').MachineBotRequestsOperation
+  ): Promise<import('@lody/shared').SessionBotRequestsResponse> {
+    return (
+      (await this.botRuntime
+        .getCollabRequests()
+        ?.handleAction(operation.sessionId, operation.action)) ?? {
+        type: 'session/bot-requests_response',
+        sessionId: operation.sessionId,
+        ok: false,
+        error: 'Bot collaboration request service unavailable',
+      }
+    );
+  }
+
+  private async verifyAndControlRemoteBotRequests(
+    operation: import('@lody/shared').MachineBotRequestsSealedOperation,
+    meta: BotOwnerProofRequestMeta,
+    authorize: import('@lody/loro-streams-rpc').BotOwnerAuthorizer
+  ): Promise<import('@lody/shared').SessionBotRequestsResponse> {
+    const verified = await this.verifyRemoteBotOwner(
+      { method: 'machine/bot-requests', operation },
+      meta,
+      authorize
+    );
+    if (!verified.ok) {
+      return {
+        type: 'session/bot-requests_response',
+        sessionId: operation.sessionId,
+        ok: false,
+        code: 'not_owner',
+        error: verified.error,
+      };
+    }
+    return await this.controlBotRequests({
+      sessionId: operation.sessionId,
+      action: operation.action,
+    });
+  }
+
   private async verifyAndControlRemoteBotTriggers(
     operation: import('@lody/shared').MachineBotTriggersSealedOperation,
-    meta: {
-      readonly requestId: string;
-      readonly runtimeNonce: string;
-      readonly signal: AbortSignal;
-    },
-    authorize: import('@lody/loro-streams-rpc').BotTriggersOwnerAuthorizer
+    meta: BotOwnerProofRequestMeta,
+    authorize: import('@lody/loro-streams-rpc').BotOwnerAuthorizer
   ): Promise<import('@lody/shared').SessionBotTriggersResponse> {
-    const sessionMeta = await this.resolveCodeCollabOwnerSessionMeta(operation.sessionId);
-    const parentId =
-      typeof sessionMeta?.parentSessionId === 'string'
-        ? (sessionMeta.parentSessionId as SessionId)
-        : undefined;
-    const parentMeta = parentId
-      ? await this.resolveCodeCollabOwnerSessionMeta(parentId)
-      : undefined;
-    const isChild =
-      parentId &&
-      parentMeta &&
-      sessionMeta &&
-      isContainedSession(
-        { ...sessionMeta, id: operation.sessionId },
-        { ...parentMeta, id: parentId }
-      );
-    const ownerMeta = isChild ? parentMeta : sessionMeta;
-    const verified = await verifyBotTriggersOwnerProof({
-      workspaceId: this.workspaceId,
-      machineId: this.machineId,
-      expectedOwnerUserId: this.userId,
-      requestId: meta.requestId,
-      runtimeNonce: meta.runtimeNonce,
-      ownerSessionId: isChild ? parentId : operation.sessionId,
-      localProjectId:
-        ownerMeta?.project?.kind === 'local' ? ownerMeta.project.localProjectId : undefined,
-      operation,
-      authorize,
-      signal: meta.signal,
-      now: getServerNow,
-    });
+    const verified = await this.verifyRemoteBotOwner(
+      { method: 'machine/bot-triggers', operation },
+      meta,
+      authorize
+    );
     if (!verified.ok) {
       return {
         type: 'session/bot-triggers_response',
@@ -9666,6 +9709,43 @@ export class MessageHandler {
       { sessionId: operation.sessionId, action: operation.action },
       verified.subjectUserId
     );
+  }
+
+  /** Ordinary Streams carries no caller auth: verify operation-bound owner proof before dispatch. */
+  private async verifyRemoteBotOwner(
+    call: import('@lody/loro-streams-rpc').BotOwnerSealedCall,
+    meta: BotOwnerProofRequestMeta,
+    authorize: import('@lody/loro-streams-rpc').BotOwnerAuthorizer
+  ) {
+    const { sessionId } = call.operation;
+    const sessionMeta = await this.resolveCodeCollabOwnerSessionMeta(sessionId);
+    const parentId =
+      typeof sessionMeta?.parentSessionId === 'string'
+        ? (sessionMeta.parentSessionId as SessionId)
+        : undefined;
+    const parentMeta = parentId
+      ? await this.resolveCodeCollabOwnerSessionMeta(parentId)
+      : undefined;
+    const isChild =
+      parentId &&
+      parentMeta &&
+      sessionMeta &&
+      isContainedSession({ ...sessionMeta, id: sessionId }, { ...parentMeta, id: parentId });
+    const ownerMeta = isChild ? parentMeta : sessionMeta;
+    return await verifyBotOwnerProof({
+      ...call,
+      workspaceId: this.workspaceId,
+      machineId: this.machineId,
+      expectedOwnerUserId: this.userId,
+      requestId: meta.requestId,
+      runtimeNonce: meta.runtimeNonce,
+      ownerSessionId: isChild ? parentId : sessionId,
+      localProjectId:
+        ownerMeta?.project?.kind === 'local' ? ownerMeta.project.localProjectId : undefined,
+      authorize,
+      signal: meta.signal,
+      now: getServerNow,
+    });
   }
 
   private controlMachineAgents(operation: AgentConfigControlOperation): AgentConfigControlResult {
@@ -10339,16 +10419,7 @@ export class MessageHandler {
           timestamp: input.timestamp,
           inputConfig,
         });
-    return {
-      type: 'session/dispatch-turn_response',
-      sessionId,
-      userTurnId: input.userTurnId,
-      accepted:
-        disposition === 'accepted' ||
-        disposition === 'duplicate' ||
-        disposition === 'already-terminal',
-      disposition,
-    };
+    return dispatchReceipt({ sessionId, userTurnId: input.userTurnId }, disposition);
   }
 
   private async readSessionLiveStatus(
@@ -10383,6 +10454,32 @@ export class MessageHandler {
     return await Effect.runPromise(
       gate.authorizeAgentControl(control.requesterDevice, control.localProjectIds)
     ).catch(() => false);
+  }
+
+  /** A local CLI sync miss carries IDs only. Recover the accepted row and its
+   * frozen human receipt before offering anything to the normal dispatch chain. */
+  private async readLocalDispatchInput(
+    sessionId: SessionId,
+    userTurnId: string,
+    signal?: AbortSignal
+  ) {
+    const meta = await this.workspaceDocument.getAliveDocMeta<SessionMeta>(
+      getSessionRoomId(sessionId)
+    );
+    if (!meta || meta.isArchived || meta.machineId !== this.machineId || signal?.aborted) return;
+    const doc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
+    const turn = await this.workspaceDocument.recoverPersistedUserTurn(doc, userTurnId, signal);
+    if (!turn || !isSessionHistoryStatusAwaitingStart(turn.status)) return;
+    const receipt = (await doc.getDocState())?.humanInputReceipts?.[userTurnId];
+    if (signal?.aborted || doc.isDestroyed || !receipt || receipt.userId !== this.userId) return;
+    // Check the live queue head after the final await. Only its owner can dispatch a revision.
+    if (turn.queueRevisionId || doc.hasOwnedInput(userTurnId, meta)) return;
+    return {
+      userId: receipt.userId,
+      timestamp: turn.timestamp,
+      inputOrigin: 'human' as const,
+      inputConfig: turn.inputConfig,
+    };
   }
 
   private async dispatchLocalMachineRpc(
@@ -10880,39 +10977,35 @@ export class MessageHandler {
           error: result.error,
         };
       }
+      case 'session/queue-operation':
+        // This host only supports mq. Never reinterpret a versioned operation
+        // as dispatch, including after a downgrade.
+        throw new Error('method_unavailable');
       case 'session/dispatch-turn': {
-        // Mirrors the Loro Streams Machine RPC path: normalize the opaque
-        // transport-level input config, then offer the turn to the dispatch
-        // watcher (ack-then-execute; idempotent by userTurnId).
-        const inputConfig = normalizeSessionTurnInputConfig(request.params.inputConfig);
-        if (!inputConfig) {
-          return {
-            type: 'session/dispatch-turn_response' as const,
-            sessionId: request.params.sessionId,
-            userTurnId: request.params.userTurnId,
-            accepted: false,
-            disposition: 'error' as const,
-            error: 'Dispatch turn input config could not be parsed.',
-          };
+        const { sessionId, userTurnId } = request.params;
+        const input =
+          'requireHistory' in request.params
+            ? await this.readLocalDispatchInput(sessionId, userTurnId, signal)
+            : request.params;
+        const inputConfig = normalizeSessionTurnInputConfig(input?.inputConfig);
+        if (!input || !inputConfig) {
+          return dispatchReceipt(
+            request.params,
+            'error',
+            input
+              ? 'Dispatch turn input config could not be parsed.'
+              : 'The original user turn is not available in local history yet.'
+          );
         }
         const disposition = await this.sessionDispatchWatcher.offerRpcTurn({
-          sessionId: request.params.sessionId,
-          userTurnId: request.params.userTurnId,
-          userId: request.params.userId,
-          timestamp: request.params.timestamp,
-          inputOrigin: request.params.inputOrigin,
+          sessionId,
+          userTurnId,
+          userId: input.userId,
+          timestamp: input.timestamp,
+          inputOrigin: input.inputOrigin,
           inputConfig,
         });
-        return {
-          type: 'session/dispatch-turn_response' as const,
-          sessionId: request.params.sessionId,
-          userTurnId: request.params.userTurnId,
-          accepted:
-            disposition === 'accepted' ||
-            disposition === 'duplicate' ||
-            disposition === 'already-terminal',
-          disposition,
-        };
+        return dispatchReceipt(request.params, disposition);
       }
       case 'ios-simulator/agent-control': {
         const sessionId = request.params.sessionId as SessionId;
@@ -11035,6 +11128,16 @@ export class MessageHandler {
           request.params,
           options?.verifiedActorUserId ?? this.userId
         );
+      }
+      case 'machine/bot-requests': {
+        if (
+          request.ownerSessionId ||
+          request.workspaceId !== this.workspaceId ||
+          request.machineId !== this.machineId
+        ) {
+          throw new Error('Bot request scope mismatch');
+        }
+        return await this.controlBotRequests(request.params);
       }
       case 'machine/pi-extensions':
         return await this.executionService.listMachinePiExtensions(

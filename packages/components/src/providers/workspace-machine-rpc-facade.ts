@@ -39,13 +39,19 @@ import {
   MachineGitHostControlResultSchema,
   MachineGitHostRequestSecretEnvelopeSchema,
   MachineGitHostResultSecretEnvelopeSchema,
+  MachineBotRequestsOperationSchema,
   MachineBotTriggersOperationSchema,
+  SessionBotRequestsResponseSchema,
   SessionBotTriggersResponseSchema,
+  machineSupportsBotRequestsControl,
   machineSupportsBotTriggersControl,
   requiredGitHostControlVersion,
+  type BotCollabActionErrorCode,
+  type MachineBotRequestsOperation,
   type MachineBotTriggersOperation,
   type MachineGitHostControlOperation,
   type MachineGitHostControlResult,
+  type SessionBotRequestsResponse,
   type SessionBotTriggersResponse,
   type BugReportClientLog,
   type LocalProjectBranchListResult,
@@ -112,7 +118,7 @@ import {
 } from '@lody/shared/automations';
 import type { LocalFilePreviewResource } from '@lody/shared/local-file-preview';
 import type {
-  BotTriggersOwnerProofSigner,
+  BotOwnerProofSigner,
   LoroStreamsMachineRpcClient,
   LocalProjectGitStateRpcResponse,
   LocalProjectListBranchesRpcResponse,
@@ -195,6 +201,9 @@ import {
   type SendLocalMachineRpcResult,
   type SessionCancelResponse,
   type SessionDispatchTurnResponse,
+  type SessionQueueOperation,
+  matchedSessionQueueResponse,
+  SessionQueueOperationSchema,
   type SessionId,
   SessionLiveStatusResponseSchema,
   type SessionLiveStatusResponse,
@@ -307,8 +316,8 @@ export type WorkspaceMachineRpcFacadeDeps = {
     ReturnType<typeof getIpcServices>
   >['sessionControl']['remote'];
   getSessionToken?: () => string | null;
-  /** Signs operation-bound owner proofs for ordinary remote Streams `machine/bot-triggers`. */
-  signBotTriggersOwnerProof?: BotTriggersOwnerProofSigner;
+  /** Signs operation-bound owner proofs for ordinary remote Streams `machine/bot-triggers` and `machine/bot-requests`. */
+  signBotOwnerProof?: BotOwnerProofSigner;
   /** Encrypted content: remote file work uses only `requestEncryptedFeature`, when the host has it. */
   protectedContent?: boolean;
   /** Verified ledger role for display gates; the receiving machine still authorizes every request. */
@@ -1722,6 +1731,32 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
         error: error instanceof Error ? error.message : String(error),
       };
     }
+  };
+
+  const requestSessionQueueOperation = async (
+    raw: SessionQueueOperation,
+    backend: 'loro' | 'roost'
+  ) => {
+    await deps.waitForContentAdmission?.();
+    if (deps.protectedContent) return null;
+    const params = SessionQueueOperationSchema.parse(raw);
+    if (params.command.action === 'dispatch' && params.command.historyBackend !== backend)
+      return null;
+    const machineId = params.machineId as MachineId;
+    if (await canUseLocalMachineRpc(machineId)) {
+      const response = await getLocalMachineRpcSender()?.({
+        machineId,
+        workspaceId,
+        method: 'session/queue-operation',
+        params,
+        timeoutMs: 15_000,
+      });
+      return response?.ok
+        ? matchedSessionQueueResponse(response.result, workspaceId, backend, params)
+        : null;
+    }
+    if (deps.isLocalControlMachine?.(machineId)) return null;
+    return (await getMachineRpcClient(machineId)).requestSessionQueueOperation(params, backend);
   };
 
   const requestSessionSteer = async (
@@ -3447,11 +3482,14 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
 
   /**
    * Single plane-aware control dispatcher shared by sealed machine controls (`machine/git-host-control`,
-   * `machine/bot-triggers`). Invariant: `deps.protectedContent` never falls back to ordinary Streams
+   * `machine/bot-triggers`, `machine/bot-requests`). Invariant: `deps.protectedContent` never falls back to ordinary Streams
    * when `deps.requestEncryptedFeature` is unavailable.
    */
   const dispatchSealedMachineControl = async <
-    M extends Extract<SealedControlRpcMethod, 'machine/git-host-control' | 'machine/bot-triggers'>,
+    M extends Extract<
+      SealedControlRpcMethod,
+      'machine/git-host-control' | 'machine/bot-triggers' | 'machine/bot-requests'
+    >,
     TResult,
   >(args: {
     machineId: MachineId;
@@ -3469,6 +3507,8 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       readonly requestId: string;
       readonly runtimeNonce: string;
     }) => Promise<unknown>;
+    /** Called right before the operation itself leaves; refusals until then are certain. */
+    onSend?: () => void;
     sendSealed: (
       client: LoroStreamsMachineRpcClient,
       params: SealedControlRpcParams
@@ -3497,6 +3537,7 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
             : undefined
           : deps.requestEncryptedFeature;
       if (directSender) {
+        args.onSend?.();
         const response = await directSender({
           machineId: args.machineId,
           workspaceId,
@@ -3518,10 +3559,17 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
         const allowed = args.canSendSealed();
         if (!allowed.ok) return args.fail(allowed.error);
       }
+      const { prepareSealedOperation } = args;
       return await executeSealedMachineRpc({
         machineId: args.machineId,
         method: args.method,
-        operation: args.prepareSealedOperation ?? args.params,
+        operation: prepareSealedOperation
+          ? async (ctx: { readonly requestId: string; readonly runtimeNonce: string }) => {
+              const sealed = await prepareSealedOperation(ctx);
+              args.onSend?.();
+              return sealed;
+            }
+          : args.params,
         send: args.sendSealed,
         parseResult: args.parseResult,
         label: args.label,
@@ -3636,15 +3684,16 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
           : fail('Bot connector control returned no response.');
       },
       canSendSealed: () =>
-        deps.signBotTriggersOwnerProof
+        deps.signBotOwnerProof
           ? { ok: true }
           : { ok: false, error: 'Remote Bot connector authorization is unavailable.' },
       prepareSealedOperation: async ({ requestId, runtimeNonce }) => {
-        const ownerProof = await deps.signBotTriggersOwnerProof!({
+        const ownerProof = await deps.signBotOwnerProof!({
           workspaceId,
           machineId,
           requestId,
           runtimeNonce,
+          method: 'machine/bot-triggers',
           operation: parsedOperation,
         });
         if (!ownerProof) throw new Error('Only the Bot owner can manage connectors');
@@ -3652,6 +3701,74 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       },
       sendSealed: (client, params) => client.requestMachineBotTriggers(params),
       parseResult: (raw) => SessionBotTriggersResponseSchema.parse(raw),
+      fail,
+    });
+  };
+
+  /**
+   * Sends one owner decision to the Bot's host. A failure after the decision left this
+   * device answers `unconfirmed`: the host may already have applied it, so the caller
+   * reads the request's actual state and never sends the decision again on its own.
+   */
+  const requestMachineBotRequests = async (
+    machineId: MachineId,
+    operation: MachineBotRequestsOperation
+  ): Promise<SessionBotRequestsResponse> => {
+    let sent = false;
+    let refusal: BotCollabActionErrorCode | undefined;
+    const fail = (error: string): SessionBotRequestsResponse => {
+      const code = refusal ?? (sent ? 'unconfirmed' : undefined);
+      return {
+        type: 'session/bot-requests_response',
+        sessionId: operation.sessionId,
+        ok: false,
+        ...(code ? { code } : {}),
+        error,
+      };
+    };
+    const parsed = MachineBotRequestsOperationSchema.safeParse(operation);
+    if (!parsed.success) return fail(parsed.error.message);
+    const params = parsed.data;
+    return await dispatchSealedMachineControl({
+      machineId,
+      method: 'machine/bot-requests',
+      params,
+      timeoutMs: 45_000,
+      label: 'Bot requests',
+      checkCapability: (capabilities, plane) => {
+        if (
+          plane === 'local' ||
+          machineSupportsBotRequestsControl({ protocolCapabilities: capabilities })
+        ) {
+          return { ok: true, useLocalRpc: true };
+        }
+        refusal = 'machine_outdated';
+        return { ok: false, error: 'Update Lody on this machine to answer Bot requests remotely.' };
+      },
+      canSendSealed: () =>
+        deps.signBotOwnerProof
+          ? { ok: true }
+          : { ok: false, error: 'Remote Bot request authorization is unavailable.' },
+      prepareSealedOperation: async ({ requestId, runtimeNonce }) => {
+        const ownerProof = await deps.signBotOwnerProof!({
+          workspaceId,
+          machineId,
+          requestId,
+          runtimeNonce,
+          method: 'machine/bot-requests',
+          operation: params,
+        });
+        if (!ownerProof) {
+          refusal = 'not_owner';
+          throw new Error('Only the Bot owner can act on incoming collaboration requests');
+        }
+        return { ...params, ownerProof };
+      },
+      onSend: () => {
+        sent = true;
+      },
+      sendSealed: (client, sealed) => client.requestMachineBotRequests(sealed),
+      parseResult: (raw) => SessionBotRequestsResponseSchema.parse(raw),
       fail,
     });
   };
@@ -4098,6 +4215,7 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     requestSessionInteractions,
     requestSessionLiveStatus,
     requestSessionCancel,
+    requestSessionQueueOperation,
     requestSessionSteer,
     requestSessionGoal,
     requestSessionTerminate,
@@ -4152,6 +4270,7 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     requestMemoryRepo,
     requestMachineGitHostControl,
     requestMachineBotTriggers,
+    requestMachineBotRequests,
     requestMachinePiExtensions,
   };
 }

@@ -7,7 +7,7 @@ use crate::loro_local_project_delete::process_delete_local_project_commands;
 use crate::loro_session_lifecycle::{
     clear_archive_tombstone, dp_discard_legacy_flock_commands, dp_read_session_meta_entry,
     dp_scan_machine_session_lifecycle, evict_archived_idle_slot, evict_slot_and_take_rescan,
-    wait_for_slot_drain_finish, workspace_slot_session_ids,
+    wait_for_slot_drain_finish,
 };
 use crate::session_history_sink::active_turn_id;
 use crate::worktree_archive::is_safe_worktree_segment;
@@ -455,56 +455,14 @@ impl LoroSessionRunner {
                     return;
                 };
 
+                let mut sessions = sessions;
+                self.reconcile_moved_sessions(&workspace_id, &mut sessions, &tombstoned)
+                    .await;
                 let owned_ids: BTreeSet<&str> = sessions
                     .iter()
                     .filter(|s| s.machine_id == mid)
                     .map(|s| s.session_id.as_str())
                     .collect();
-                for sid in workspace_slot_session_ids(&self.slots, &workspace_id) {
-                    if owned_ids.contains(sid.as_str()) {
-                        continue;
-                    }
-                    let meta_res = dp_read_session_meta_entry(
-                        Arc::clone(&self.data_plane),
-                        workspace_id.clone(),
-                        sid.clone(),
-                    )
-                    .await;
-                    match meta_res {
-                        Ok(Some(info)) if info.machine_id == mid && info.is_archived => {
-                            self.archive_session(&workspace_id, &sid).await;
-                        }
-                        Ok(Some(_)) => {
-                            self.release_foreign_session(&workspace_id, &sid).await;
-                        }
-                        Ok(None) => {
-                            let established_slot = self
-                                .slots
-                                .lock()
-                                .get(&(workspace_id.0.clone(), sid.clone()))
-                                .is_some_and(|slot| {
-                                    let guard = slot.lock();
-                                    guard.warm.is_some()
-                                        || guard.state.is_busy()
-                                        || guard.idle_pump.is_some()
-                                        || guard.in_flight_turn_id.is_some()
-                                });
-                            if established_slot {
-                                self.release_foreign_session(&workspace_id, &sid).await;
-                            }
-                        }
-                        Err(err) => {
-                            lody_telemetry::tracing::warn!(
-                                workspace_id = %workspace_id.0,
-                                session_id = %sid,
-                                error = %err,
-                                "keep local slot while session meta lookup failed"
-                            );
-                        }
-                    }
-                }
-                self.reconcile_moved_sessions(&workspace_id, &owned_ids, &sessions)
-                    .await;
                 for sid in self.rpc_pending_session_ids_for_workspace(&workspace_id.0) {
                     if owned_ids.contains(sid.as_str()) {
                         continue;
@@ -632,6 +590,9 @@ impl LoroSessionRunner {
                         needs_check = self.has_pending_roost_steer(&workspace_id, info).await;
                     }
                     if needs_check {
+                        if info.message_queue_updated_at.is_some() {
+                            self.wake_active_handoff(&workspace_id, info);
+                        }
                         self.schedule_session_drain(workspace_id.clone(), info.session_id.clone());
                     }
                     self.wake_history_sync_slot(&workspace_id, &info.session_id);
@@ -706,6 +667,9 @@ impl LoroSessionRunner {
                     .await;
                     self.apply_resolved_doc_cancel(&workspace_id, &session_id, res)
                         .await;
+                    if ctrl.has_input_claim {
+                        self.wake_active_handoff(&workspace_id, &meta);
+                    }
                 }
                 self.check_permission_replies(&workspace_id, &session_id)
                     .await;

@@ -255,3 +255,78 @@ export const Empty: Story = {
     taskContextByKey: null,
   },
 };
+
+const openedBy = (opener: string) => ({ openedBySessionId: opener as SessionId });
+const treeSessions: SessionMeta[] = [
+  sessions[0]!,
+  session('tree-worker', 14, { title: '设计 PR #5549 两处展示回归修复' }),
+  session('tree-review', 6, { ...openedBy('tree-worker'), title: '审核 Lody PR #5549' }),
+  session('tree-probe', 2, { ...openedBy('tree-review'), title: '复现长路径提示词被截断' }),
+  session('tree-failed', 9, {
+    ...openedBy('tree-review'),
+    title: '在 Windows 上复现',
+    lastHandledUserMsgId: 'turn-1',
+    lastFailedUserMsgId: 'turn-1',
+    lastReadAt: minutesAgo(30),
+  } as Partial<SessionMeta>),
+  session('tree-elsewhere', 11, {
+    ...openedBy('tree-worker'),
+    project: { kind: 'github', repoFullName: 'acme/docs', branch: 'main' },
+    title: '对话 PR 链接显示状态并截图验证',
+  }),
+  session('tree-asked', 25, { title: '接入并验证 Google Analytics 4 官方 MCP' }),
+  session('tree-asking', 4, { ...openedBy('tree-asked'), title: '安装 MCP 并申请授权' }),
+  session('tree-calm', 50, { title: '核查 iOS #530 子对话独立后仍显示在父对话下' }),
+  session('tree-calm-child', 70, { ...openedBy('tree-calm'), title: '补充回归测试' }),
+  session('tree-detached', 90, {
+    ...openedBy('tree-calm'),
+    title: '已独立的子对话',
+    parentConversationId: null,
+    lastReadAt: minutesAgo(100),
+  }),
+  session('tree-done', 300, {
+    title: '补齐图片上传链路',
+    isArchived: true,
+    botTaskAcceptedAt: minutesAgo(200),
+  }),
+  session('tree-done-child', 320, {
+    ...openedBy('tree-done'),
+    title: '核对上传失败提示',
+    isArchived: true,
+    botTaskAcceptedAt: minutesAgo(200),
+  }),
+];
+const treeBoard = buildBotTaskBoard({
+  sessions: treeSessions,
+  childSessionsByParent: buildChildSessionsByParent(treeSessions),
+  coordinatorSessionId: coordinatorId,
+  hostedSessionIds: new Set(treeSessions.map((item) => item.id)),
+  sessionScope: { kind: 'owner_only', ownerUserId: 'user-1' },
+  liveSessionStatuses: new Map<string, SessionStatus>([
+    ['tree-probe', { type: 'running' } as SessionStatus],
+    ['tree-asking', { type: 'requestPermission' } as SessionStatus],
+  ]),
+  sendStates: {},
+});
+
+/** What a Worker opened stands under it, each with its own session status and acceptance. */
+export const WorkerTree: Story = {
+  args: {
+    board: treeBoard,
+    taskContextByKey: new Map([['tree-worker', { turnId: 'turn-tree-worker' }]]),
+  },
+};
+
+/** A folded Worker carries the most urgent status it hides. */
+export const WorkerTreeFolded: Story = {
+  args: { board: treeBoard },
+  play: async ({ canvasElement }) => {
+    for (const id of ['tree-worker', 'tree-asked']) {
+      const card = canvasElement.querySelector<HTMLElement>(`[data-project-task-card="${id}"]`)!;
+      const toggle = card.querySelector('[data-bot-task-tree-toggle][aria-expanded="true"]');
+      if (toggle) await userEvent.click(toggle);
+    }
+  },
+};
+
+export const WorkerTreeNarrow: Story = { args: { board: treeBoard }, render: Narrow.render };

@@ -31,6 +31,18 @@ afterEach(() => {
   }
 });
 
+function sessionControlServer(
+  reply: (request: Record<string, unknown>) => Record<string, unknown>
+) {
+  return http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const request = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, responses: [reply(request)] }));
+  });
+}
+
 describe('rust-local-session-ipc', () => {
   it('routes local workspace session list/create/chat/status/history/cancel/archive over /session-control', async () => {
     const dir = makeTempDir();
@@ -39,119 +51,56 @@ describe('rust-local-session-ipc', () => {
     const ctrlSock = path.join(runDir, 'c.sock');
     const probeSock = path.join(runDir, 'p.sock');
 
-    const receivedTypes: string[] = [];
-    const ctrlServer = http.createServer((req, res) => {
-      const chunks: Buffer[] = [];
-      req.on('data', (c: Buffer) => chunks.push(c));
-      req.on('end', () => {
-        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
-        const reqType = String(body.type ?? '');
-        receivedTypes.push(reqType);
-        res.writeHead(200, { 'content-type': 'application/json' });
-        if (reqType === 'session/list') {
-          res.end(
-            JSON.stringify({
-              ok: true,
-              responses: [
-                {
-                  type: 'session/list_response',
-                  workspaceId: 'local',
-                  result: {
-                    items: [
-                      {
-                        id: 'sess-1',
-                        title: 'Rust session',
-                        machineId: 'mach-1',
-                        archived: false,
-                        executionState: 'idle',
-                        createdAt: '2026-12-23T00:00:00.000Z',
-                      },
-                    ],
-                  },
-                },
-              ],
-            })
-          );
-          return;
+    const workspaceId = 'lw_example';
+    const ctrlServer = sessionControlServer(
+      ({ type, sessionId, userTurnId, workspaceId: requested }) => {
+        if (type === 'session/list') {
+          return {
+            workspaceId: 'local',
+            result: { items: [{ id: 'sess-1', title: 'Rust session', machineId: 'mach-1' }] },
+          };
         }
-        if (reqType === 'session/status') {
-          res.end(
-            JSON.stringify({
-              ok: true,
-              responses: [
-                {
-                  type: 'session/status_response',
-                  workspaceId: 'local',
-                  sessionId: body.sessionId,
-                  value: {
-                    summary: {
-                      machineId: 'mach-1',
-                      archived: false,
-                      executionState: 'busy',
-                      live: { status: 'running' },
-                    },
-                    execution: { activeAssistantTurnId: 'turn-active' },
-                  },
-                },
-              ],
-            })
-          );
-          return;
+        if (type === 'session/create') return { success: true, sessionId, userTurnId };
+        if (type === 'session/status') {
+          return {
+            workspaceId,
+            sessionId,
+            value: {
+              summary: {
+                id: sessionId,
+                machineId: 'mach-1',
+                executionState: 'busy',
+                live: { status: 'running' },
+              },
+              execution: { activeAssistantTurnId: 'turn-active' },
+            },
+          };
         }
-        if (reqType === 'session/cli-history') {
-          res.end(
-            JSON.stringify({
-              ok: true,
-              responses: [
-                {
-                  type: 'session/cli-history_response',
-                  workspaceId: 'local',
-                  result: {
-                    total: 2,
-                    hasMore: false,
-                    items: [
-                      { id: 'u1', role: 'user', text: 'hi', timestamp: '2026-12-23T00:00:00Z' },
-                      {
-                        id: 'a1',
-                        role: 'assistant',
-                        text: 'hello',
-                        timestamp: '2026-12-23T00:00:01Z',
-                      },
-                    ],
-                  },
-                },
-              ],
-            })
-          );
-          return;
+        // The alias can locate a session, but it is never its mutation target.
+        if (requested !== workspaceId) return { success: false, error: 'Wrong workspace' };
+        switch (type) {
+          case 'session/cli-history':
+            return {
+              workspaceId,
+              result: {
+                total: 2,
+                hasMore: false,
+                items: [
+                  { id: 'u1', role: 'user', text: 'hi' },
+                  { id: 'a1', role: 'assistant', text: 'hello' },
+                ],
+              },
+            };
+          case 'session/chat':
+            return { type: 'session/chat_ack', workspaceId, sessionId, userTurnId };
+          case 'session/cancel':
+          case 'session/archive':
+            return { sessionId, success: true, applied: true };
+          default:
+            return { success: false, error: 'Unexpected request' };
         }
-        if (reqType === 'session/cancel') {
-          res.end(
-            JSON.stringify({
-              ok: true,
-              responses: [
-                { type: 'session/cancel_response', sessionId: body.sessionId, applied: true },
-              ],
-            })
-          );
-          return;
-        }
-        if (reqType === 'session/archive') {
-          res.end(
-            JSON.stringify({
-              ok: true,
-              responses: [
-                { type: 'session/archive_response', sessionId: body.sessionId, success: true },
-              ],
-            })
-          );
-          return;
-        }
-        res.end(
-          JSON.stringify({ ok: true, responses: [{ type: `${reqType}_ack`, success: true }] })
-        );
-      });
-    });
+      }
+    );
     const probeServer = http.createServer((_req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ ok: true, machineId: 'mach-1' }));
@@ -193,13 +142,14 @@ describe('rust-local-session-ipc', () => {
         'follow-up',
         {}
       );
-      expect(chatted.ok).toBe(true);
+      expect(chatted).toMatchObject({ ok: true, workspaceId, delivery: 'queued' });
 
       const status = await statusLocalSessionViaRustIpc(target, 'sess-1' as SessionId);
       expect(status.liveStatus.state).toBe('running');
       expect(status.activeTurn?.assistantTurnId).toBe('turn-active');
 
       const history = await historyLocalSessionViaRustIpc(target, 'sess-1' as SessionId, {
+        all: true,
         reverse: true,
       });
       expect(history.entries.map((e) => e.id)).toEqual(['a1', 'u1']);
@@ -210,16 +160,6 @@ describe('rust-local-session-ipc', () => {
 
       const archived = await archiveLocalSessionViaRustIpc(target, 'sess-1' as SessionId);
       expect(archived).toEqual({ ok: true, sessionId: 'sess-1', archivedChildSessionIds: [] });
-
-      expect(receivedTypes).toEqual([
-        'session/list',
-        'session/create',
-        'session/chat',
-        'session/status',
-        'session/cli-history',
-        'session/cancel',
-        'session/archive',
-      ]);
     } finally {
       await new Promise<void>((resolve) => ctrlServer.close(() => resolve()));
       await new Promise<void>((resolve) => probeServer.close(() => resolve()));
@@ -246,6 +186,7 @@ describe('rust-local-session-ipc', () => {
           {
             token: 't',
             userId: 'u',
+            userName: 'User',
             userEmail: 'u@example.com',
             machineId: 'm' as never,
             machineName: 'm',
@@ -322,95 +263,41 @@ describe('rust-local-session-ipc', () => {
   it('interrupt reads activeTurnId before chat, skips cancel when idle, cancels prior turnId when busy, and rejects steer', async () => {
     const dir = makeTempDir();
     const ctrlSock = path.join(dir, 'c.sock');
-    let activeTurnId: string | null = null;
-    const requests: Array<Record<string, unknown>> = [];
-
-    const server = http.createServer((req, res) => {
-      const chunks: Buffer[] = [];
-      req.on('data', (c: Buffer) => chunks.push(c));
-      req.on('end', () => {
-        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
-        requests.push(body);
-        res.writeHead(200, { 'content-type': 'application/json' });
-        if (body.type === 'session/status') {
-          res.end(
-            JSON.stringify({
-              ok: true,
-              responses: [
-                {
-                  type: 'session/status_response',
-                  workspaceId: 'local',
-                  sessionId: body.sessionId,
-                  value: {
-                    execution: activeTurnId ? { activeTurnId } : {},
-                  },
-                },
-              ],
-            })
-          );
-          return;
-        }
-        if (body.type === 'session/chat') {
-          res.end(
-            JSON.stringify({
-              ok: true,
-              responses: [
-                {
-                  type: 'session/chat_ack',
-                  sessionId: body.sessionId,
-                  userTurnId: body.userTurnId,
-                },
-              ],
-            })
-          );
-          return;
-        }
-        if (body.type === 'session/cancel') {
-          res.end(
-            JSON.stringify({
-              ok: true,
-              responses: [
-                {
-                  type: 'session/cancel_response',
-                  sessionId: body.sessionId,
-                  success: true,
-                  applied: true,
-                },
-              ],
-            })
-          );
-          return;
-        }
-        res.end(JSON.stringify({ ok: true, responses: [] }));
-      });
+    let activeTurnId: string | undefined;
+    let cancelled: Record<string, unknown> | undefined;
+    const server = sessionControlServer((request) => {
+      const { type, sessionId, userTurnId } = request;
+      if (type === 'session/status') {
+        return { workspaceId: 'local', sessionId, value: { execution: { activeTurnId } } };
+      }
+      if (type === 'session/chat') {
+        activeTurnId = 'successor';
+        return { sessionId, userTurnId };
+      }
+      if (type === 'session/cancel') {
+        cancelled = request;
+        return { sessionId, success: true, applied: true };
+      }
+      return { success: false, error: 'Unexpected request' };
     });
     await new Promise<void>((resolve) => server.listen(ctrlSock, resolve));
 
     try {
       const target = { controlSocketPath: ctrlSock, workspaceId: 'local', machineId: 'mach-1' };
 
-      // 1. Idle session: no cancel sent, delivery === 'dispatched'
       const idleRes = await chatLocalSessionViaRustIpc(target, 'sess-1' as SessionId, 'hi', {
         deliveryMode: 'interrupt',
       });
       expect(idleRes.delivery).toBe('dispatched');
-      expect(requests.map((r) => r.type)).toEqual(['session/status', 'session/chat']);
+      expect(cancelled).toBeUndefined();
 
-      // 2. Busy session: cancels ONLY the prior activeTurnId
-      requests.length = 0;
       activeTurnId = 'turn-prior-99';
       const busyRes = await chatLocalSessionViaRustIpc(target, 'sess-1' as SessionId, 'urgent', {
         deliveryMode: 'interrupt',
       });
       expect(busyRes.delivery).toBe('interrupt_requested');
-      expect(requests.map((r) => r.type)).toEqual([
-        'session/status',
-        'session/chat',
-        'session/cancel',
-      ]);
-      expect(requests[2]?.turnId).toBe('turn-prior-99');
+      expect(cancelled).toMatchObject({ turnId: 'turn-prior-99', pauseInbox: false });
 
-      // 3. Steer must be rejected clearly instead of silently treated as queue
       await expect(
         chatLocalSessionViaRustIpc(target, 'sess-1' as SessionId, 'steer me', {
           deliveryMode: 'steer',

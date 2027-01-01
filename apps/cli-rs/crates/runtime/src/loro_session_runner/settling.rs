@@ -346,6 +346,8 @@ impl LoroSessionRunner {
             slot.lock().last_acp_failure = None;
             None
         };
+        self.settle_execution_inputs(sink, slot, turn_id, assistant_id, outcome)
+            .await;
         let report = run_finalization_pipeline(
             FinalizationRunnerInput {
                 workspace_id,

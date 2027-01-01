@@ -305,14 +305,13 @@ fn archive_machine_restore(root: &Path, ws: &WorkspaceId, bytes: &[u8]) -> std::
     Ok(())
 }
 
-fn derive_session_peer_id(machine_id: &MachineId) -> u64 {
-    let mut hasher = Sha256::new();
-    hasher.update(b"lody/loro-session-peer/v1\0");
-    hasher.update(machine_id.0.as_bytes());
-    let digest = hasher.finalize();
-    let mut bytes = [0u8; 8];
-    bytes.copy_from_slice(&digest[..8]);
-    u64::from_le_bytes(bytes).max(1)
+/// Loro peer ID for the session operations this hub writes.
+///
+/// A peer is one append-only operation sequence, so two writers must never share one. Copying a
+/// data directory also copies its machine ID, and a peer derived from that ID made both copies
+/// issue different operations under the same ID, which Loro can never merge.
+fn fresh_session_peer_id() -> u64 {
+    loro::LoroDoc::new().peer_id()
 }
 
 /// This machine's public Roost owner ID (base64, 32 bytes).
@@ -455,7 +454,7 @@ impl LoroEngineHub {
         let local_workspaces = crate::local_workspaces::attach_registered(&engine, data_dir)?;
         engine.set_max_idle_loaded_bytes(8 << 20);
         engine.set_max_loaded_bytes(16 << 20);
-        let session_peer_id = derive_session_peer_id(&machine_id);
+        let session_peer_id = fresh_session_peer_id();
         let roost_owner_b64 = derive_roost_owner_b64(&machine_id);
         let hub = Arc::new(Self {
             engine,
@@ -508,7 +507,7 @@ impl LoroEngineHub {
             Arc::clone(&protector) as Arc<dyn ContentProtector>
         ));
         protector.bind_engine(&engine);
-        let session_peer_id = derive_session_peer_id(&machine_id);
+        let session_peer_id = fresh_session_peer_id();
         let roost_owner_b64 = derive_roost_owner_b64(&machine_id);
         Arc::new(Self {
             engine,

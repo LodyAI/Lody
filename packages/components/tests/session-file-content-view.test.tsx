@@ -2524,4 +2524,37 @@ describe('failed file preview recovery', () => {
     });
     expect(onOpenDiff).toHaveBeenCalledWith('src/auth.ts');
   });
+
+  it('mounts binary video previews in the definite-height body instead of ScrollArea so bottom controls stay pinned', async () => {
+    const pauseSpy = vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {});
+    const loadSpy = vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => {});
+    try {
+      const provider = createFakeSessionFileProvider({
+        files: [{ path: 'demo.mp4', kind: 'binary', sourceState: 'live-readonly' }],
+        snapshots: {
+          'demo.mp4': { kind: 'binary', url: 'blob:authorized-demo-video' },
+        },
+      });
+      const view = await render(
+        <SessionFileContentView
+          sessionId={session.id}
+          session={session}
+          filePath="demo.mp4"
+          fileProvider={provider}
+          active
+        />
+      );
+      await flushMicrotasks();
+
+      const player = view.querySelector('[data-testid="video-player"]');
+      expect(player).not.toBeNull();
+      expect(view.querySelector('[data-scroll-area-viewport]')).toBeNull();
+      expect(player?.closest('[data-scroll-area-viewport]')).toBeNull();
+      expect(view.querySelector('button[aria-label="Play"]')).not.toBeNull();
+    } finally {
+      await rerender(null);
+      pauseSpy.mockRestore();
+      loadSpy.mockRestore();
+    }
+  });
 });

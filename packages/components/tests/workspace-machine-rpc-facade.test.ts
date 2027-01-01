@@ -21,6 +21,7 @@ import {
   agentConfigExchangeContext,
   AgentConfigExchangeParamsSchema,
   AgentConfigSecretEnvelopeSchema,
+  sessionQueueFingerprint,
   CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
   RpcSecretPublicKeyV2Schema,
   type MachineId,
@@ -63,6 +64,83 @@ afterEach(() => {
 });
 
 describe('createWorkspaceMachineRpcFacade', () => {
+  it.each(['loro', 'roost'] as const)(
+    'accepts only the matching local queue receipt on %s and keeps protected content off the wire',
+    async (backend) => {
+      const revisionId = 'qr1:' + '1'.repeat(64);
+      const operation = {
+        machineId: localMachineId,
+        sessionId,
+        userId: 'user-1',
+        operationId: 'remove-1',
+        command: { action: 'remove' as const, revisionId },
+      };
+      const result = {
+        type: 'session/queue-operation_response',
+        sessionId,
+        receipt: {
+          operationId: operation.operationId,
+          action: 'remove',
+          state: 'accepted',
+          inputId: 'draft',
+          revisionId,
+          sourceFingerprint: '2'.repeat(64),
+          fingerprint: sessionQueueFingerprint(workspaceId, backend, operation),
+        },
+      };
+      const wire: LocalMachineRpcRequest[] = [];
+      vi.stubGlobal('window', {
+        __LODY_ELECTRON__: true,
+        ipc: {
+          invoke: async (_channel: string, raw: unknown) => {
+            wire.push(LocalMachineRpcRequestSchema.parse(raw));
+            return { ok: true, result };
+          },
+        },
+      });
+      let admitted = false;
+      const route = (protectedContent: boolean) =>
+        createWorkspaceMachineRpcFacade({
+          workspaceId,
+          protectedContent,
+          targetRouter: cloudTargetRouter,
+          getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+          waitForContentAdmission: async () => {
+            if (!admitted) throw new Error('retired');
+          },
+          isLocalControlMachine: (machine) => machine === localMachineId,
+          getMachineRpcClient: async () => {
+            throw new Error('local input must stay local');
+          },
+        });
+      const plain = route(false);
+      await expect(plain.requestSessionQueueOperation(operation, backend)).rejects.toThrow(
+        'retired'
+      );
+      admitted = true;
+      expect(await route(true).requestSessionQueueOperation(operation, backend)).toBeNull();
+      expect(wire).toEqual([]);
+      expect(await plain.requestSessionQueueOperation(operation, backend)).toEqual(result);
+      expect(wire).toMatchObject([
+        {
+          workspaceId,
+          machineId: localMachineId,
+          method: 'session/queue-operation',
+          params: operation,
+        },
+      ]);
+      expect(
+        await plain.requestSessionQueueOperation(operation, backend === 'loro' ? 'roost' : 'loro')
+      ).toBeNull();
+      expect(
+        await plain.requestSessionQueueOperation(
+          { ...operation, command: { ...operation.command, revisionId: 'qr1:' + '3'.repeat(64) } },
+          backend
+        )
+      ).toBeNull();
+    }
+  );
+
   it('marks missing non-E2EE remote plugin transport as local_only', async () => {
     const plaintextFacade = createWorkspaceMachineRpcFacade({
       workspaceId,
@@ -1815,6 +1893,93 @@ describe('rpc-secret peer requirements in the facade', () => {
       type: 'sorbet/models-list',
       models: largeModels,
     });
+  });
+});
+
+describe('Bot request decisions sent to the host machine', () => {
+  const operation = {
+    sessionId,
+    action: { kind: 'approve', toBotId: 'bot-1' as never, requestId: 'req-1' },
+  } as const;
+  const createFacade = (args: {
+    capabilities: MachineProtocolCapabilities;
+    execute?: () => Promise<never>;
+    owner?: boolean;
+    protectedContent?: boolean;
+  }) => {
+    const sent: string[] = [];
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      protectedContent: args.protectedContent ?? false,
+      targetRouter: cloudTargetRouter,
+      getMachineProtocolCapabilities: async () => args.capabilities,
+      signBotOwnerProof: (async () =>
+        args.owner === false ? null : { signature: 'proof' }) as never,
+      getMachineRpcClient: async () =>
+        ({
+          requestMachineBotRequests: async (params: { action: string; requestId: string }) => {
+            sent.push(params.action);
+            if (params.action !== 'prepare') return await args.execute!();
+            const recipient = await createRpcSecretRecipient();
+            return {
+              type: 'machine/bot-requests_response',
+              machineId: remoteMachineId,
+              success: true,
+              action: 'prepare',
+              requestId: params.requestId,
+              runtimeNonce: 'a'.repeat(32),
+              operationPublicKey: recipient.publicKey,
+              expiresAt: Date.now() + 60_000,
+            };
+          },
+        }) as never,
+    });
+    return { facade, sent };
+  };
+
+  it('asks for an update without sending anything to a machine that cannot answer', async () => {
+    const { facade, sent } = createFacade({ capabilities: {} });
+    expect(await facade.requestMachineBotRequests(remoteMachineId, operation)).toMatchObject({
+      ok: false,
+      code: 'machine_outdated',
+    });
+    expect(sent).toEqual([]);
+  });
+
+  it('reports an unconfirmed decision once when the answer is lost, without resending', async () => {
+    const { facade, sent } = createFacade({
+      capabilities: CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      execute: async () => {
+        throw new Error('timed out');
+      },
+    });
+    expect(await facade.requestMachineBotRequests(remoteMachineId, operation)).toMatchObject({
+      ok: false,
+      code: 'unconfirmed',
+    });
+    expect(sent).toEqual(['prepare', 'execute']);
+  });
+
+  it('stops before the decision leaves when the owner proof is unavailable', async () => {
+    const { facade, sent } = createFacade({
+      capabilities: CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      owner: false,
+    });
+    expect(await facade.requestMachineBotRequests(remoteMachineId, operation)).toMatchObject({
+      ok: false,
+      code: 'not_owner',
+    });
+    expect(sent).toEqual(['prepare']);
+  });
+
+  it('never uses the ordinary channel in an encrypted workspace', async () => {
+    const { facade, sent } = createFacade({
+      capabilities: CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      protectedContent: true,
+    });
+    const reply = await facade.requestMachineBotRequests(remoteMachineId, operation);
+    expect(reply.ok).toBe(false);
+    expect(sent).toEqual([]);
   });
 });
 

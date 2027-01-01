@@ -4,7 +4,6 @@ import {
   toRequesterVisibleCollabStatus,
   type BotCollabRequestDoc,
   type WorkspaceBot,
-  type WorkspaceId,
 } from '@lody/shared';
 import { Button } from '@lody/ui/button';
 import { colors } from '@lody/ui/tokens/colors.stylex';
@@ -13,7 +12,11 @@ import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { MarkdownRenderer } from '@/components/ai-gui/markdown-renderer';
 import { BotCollabIncomingRequestCard } from '@/components/bot/bot-collab-approval-banner';
-import { BotCollabStatusBadge, formatCollabOutcomeCopy } from '@/components/bot/bot-collab-shared';
+import { BotCollabAttachments } from '@/components/bot/bot-collab-attachments';
+import {
+  BotCollabStatusBadge,
+  formatCollabOutcomeCopy,
+} from '@/components/bot/bot-collab-presentation';
 
 const NARROW = '@media (max-width: 599px), (max-height: 479px)';
 
@@ -62,23 +65,16 @@ const styles = stylex.create({
  */
 export function CollabIncomingDetailView({
   bot,
-  workspaceId,
   request,
   requesterName,
 }: {
   bot: WorkspaceBot;
-  workspaceId: WorkspaceId;
   request: BotCollabRequestDoc;
   requesterName: string;
 }) {
   return (
     <div {...stylex.props(styles.wrapper)}>
-      <BotCollabIncomingRequestCard
-        bot={bot}
-        workspaceId={workspaceId}
-        request={request}
-        requesterName={requesterName}
-      />
+      <BotCollabIncomingRequestCard bot={bot} request={request} requesterName={requesterName} />
     </div>
   );
 }
@@ -101,14 +97,9 @@ export function CollabOutcomeDetailView({
   const requestKind = resolveBotCollabRequestKind(request);
   const visibleStatus = toRequesterVisibleCollabStatus(request.status);
   const replyText = request.status === 'completed' ? request.replyText : undefined;
-  const outcomeCopy = formatCollabOutcomeCopy({
-    status: visibleStatus,
-    kind: requestKind,
+  const outcomeCopy = formatCollabOutcomeCopy(request, {
     isIncoming: false,
     targetName: targetOwnerName,
-    replyText,
-    rejectionReason: request.status === 'rejected' ? request.rejectionReason : undefined,
-    errorText: request.status === 'failed' ? request.error : undefined,
     t,
   });
 
@@ -127,12 +118,20 @@ export function CollabOutcomeDetailView({
   return (
     <div {...stylex.props(styles.wrapper)}>
       <div {...stylex.props(styles.promptQuote)}>{request.prompt}</div>
+      <BotCollabAttachments
+        requestId={request.id}
+        attachments={request.attachments}
+        fullTextFileId={request.promptFileId}
+      />
       {visibleStatus === 'completed' && outcomeCopy ? (
         <div {...stylex.props(styles.outcomeBody)}>
           <MarkdownRenderer text={outcomeCopy} size="sm" isStreaming={false} flush />
         </div>
       ) : outcomeCopy ? (
         <div {...stylex.props(styles.outcomeBody)}>{outcomeCopy}</div>
+      ) : null}
+      {request.status === 'completed' && request.replyFile ? (
+        <BotCollabAttachments requestId={request.id} attachments={[request.replyFile]} />
       ) : null}
       <div {...stylex.props(styles.footer)}>
         <BotCollabStatusBadge

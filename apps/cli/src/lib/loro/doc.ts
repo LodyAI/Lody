@@ -24,7 +24,11 @@ import type { LodyRateLimitsCapability } from 'acp-extension-core';
 import { terminalNotificationSchema, type TerminalNotification } from '@lody/shared/notifications';
 import { createSessionAgentWrites, type SessionAgentWrites } from './session-agent-writes';
 import { WorkspaceCatalogSyncLegacy } from './workspace-catalog-sync-legacy';
-import { createSessionBackend, disposeSessionBackend } from '@/session/session-backend';
+import {
+  createSessionBackend,
+  disposeSessionBackend,
+  queueSourceFingerprint,
+} from '@/session/session-backend';
 import { getLoroSessionHistoryStreamId } from '@lody/shared';
 import {
   nativeNamespaceRemote,
@@ -112,6 +116,7 @@ import {
   shouldRenewAcpCapabilityFetchTime,
   isAliveDocMetaRecord,
   isLoroRepoDocDeleted,
+  hasOwnedInputMarker,
   hasPendingUserTurnActivation,
   NEW_SESSION_HISTORY_BACKEND,
   LEGACY_SESSION_HISTORY_BACKEND,
@@ -204,6 +209,7 @@ import {
   setFieldTo,
   type LoroSessionData,
   type SessionTurn,
+  type SessionTurnRead,
 } from '@lody/shared/session-data';
 import { sanitizeUrlForLogging } from '@/utils/log-sanitize';
 import { resolveProxyAgent } from '@/utils/proxy';
@@ -211,6 +217,7 @@ import type { RateLimit } from 'acp-extension-core';
 import type { RemoteCursorStore } from '@loro-dev/streams-crdt';
 import {
   createCliSqliteRepoStore,
+  readDurableUpdate,
   cliMetaPeers,
   getLoroRepoStorageBaseDir,
   hasPersistedCatalogRemoteState,
@@ -2368,6 +2375,7 @@ export class LoroDocumentManager {
       sessionHistoryFactory?: SessionBackendFactory;
       ownerHistoryRouter?: SessionBackendFactory;
       onStorageWriteFailure?: (error: Error) => void;
+      onDuplicateMachineChange?: (duplicate: boolean) => void;
     } = {}
   ): Promise<LoroDocumentManager> {
     // Configure the CLI's global HTTP dispatcher once (proxy/H2/diagnostics). This
@@ -2531,6 +2539,7 @@ export class LoroDocumentManager {
       // Streams sink is attached later by the remote bridge.
       presenceRuntime = await createCliPresenceRuntimeLegacy(workspaceId, {
         minimal: !!options.encryptedWorkspace,
+        onDuplicateMachineChange: options.onDuplicateMachineChange,
       });
       const machineMonitorRuntime = new CliMachineMonitorRuntime({ workspaceId, logger });
       const promptSuggestions = new CliPromptSuggestions(workspaceId, logger);
@@ -3899,6 +3908,57 @@ export class LoroDocumentManager {
       () => this.activeTransientSessionOps.delete(promise)
     );
     return promise;
+  }
+
+  /**
+   * A one-shot CLI can commit to the same SQLite store while the daemon has
+   * the room open. Merge the original operations, never reconstruct a second
+   * input from an RPC payload. A later Streams replay is then idempotent.
+   */
+  async recoverPersistedUserTurn(
+    sessionDoc: SessionDocument,
+    userTurnId: string,
+    signal?: AbortSignal
+  ): Promise<SessionTurn | undefined> {
+    const { sessionId, roomId } = sessionDoc;
+    const current = () =>
+      !signal?.aborted &&
+      !this.cleaningUp &&
+      this.peekSessionDoc(sessionId) === sessionDoc &&
+      !this.isSessionDocCleaning(sessionId);
+    const userTurn = (read: SessionTurnRead) =>
+      read.state === 'ready' && read.turn.role === 'user' ? read.turn : undefined;
+    const backend = sessionDoc.getSessionBackend();
+    if (!current() || !backend || this.isEncryptedWorkspace()) return;
+    const existing = await backend.readTurn(userTurnId);
+    if (!current()) return;
+    if (existing.state !== 'missing') return userTurn(existing);
+
+    const live = sessionDoc.handle?.doc;
+    if (!live || backend.kind !== 'loro' || this.externalMetadata || !this.sqliteRepoStore) return;
+    const update = readDurableUpdate(this.sqliteRepoStore, roomId, live, (snapshot) => {
+      const reader = createLoroSessionData({ sessionId, doc: snapshot });
+      try {
+        return !!userTurn(reader.history.readTurn(userTurnId));
+      } finally {
+        reader.dispose();
+      }
+    });
+    if (!update) return;
+    live.import(update);
+    const merged = userTurn(await backend.readTurn(userTurnId));
+    if (!current() || !merged) return;
+    // An import wakes the renderer, but is not a local edit for the Streams
+    // subscription. Reconcile the live room against its remote frontier.
+    if (this.remoteStreamsAttached) {
+      void this.syncRemoteDocOrThrow(roomId, {
+        reason: 'cli-history-handoff',
+        retainLoadedDocs: true,
+      }).catch((error) =>
+        this.logger.warn('Session history handoff sync deferred: ' + formatErrorMessage(error))
+      );
+    }
+    return merged;
   }
 
   async getOrCreateSessionDoc(
@@ -6236,6 +6296,13 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     return {
       session: state.session,
       mq: state.mq as SessionDocMeta['mq'],
+      // These roots follow the owner independently of history. Observation
+      // never makes a versioned row executable by the legacy watcher.
+      inputQueue: state.inputQueue,
+      inputQueueHeads: state.inputQueueHeads,
+      inputQueueClaims: state.inputQueueClaims,
+      inputQueueReceipts: state.inputQueueReceipts,
+      inputQueueOffers: state.inputQueueOffers,
       humanInputReceipts: state.humanInputReceipts as SessionDocMeta['humanInputReceipts'],
       cancelRequest: state.cancelRequest as SessionDocMeta['cancelRequest'],
       forkOperation: state.forkOperation as SessionDocMeta['forkOperation'],
@@ -7130,17 +7197,29 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     return (this.mirror.getState().mq ?? []) as MessageQueueItem[];
   }
 
+  // A legacy copy can sync after a versioned claim, even before history.
+  // Keep the copy visible without dispatching or retiring it on host rollback.
+  private reservedQueueInput(item: MessageQueueItem, meta?: SessionMeta): boolean {
+    const id = item.userTurnId?.trim() || `queued-${item.$cid}`;
+    return this.hasOwnedInput(id, meta);
+  }
+
+  hasOwnedInput(id: string, meta?: SessionMeta): boolean {
+    if (hasOwnedInputMarker(meta, id)) return true;
+    const original = id.startsWith('queue-resend:') ? id.slice('queue-resend:'.length) : id;
+    return this.handle?.doc.getMap('inputQueueHeads').get(original) !== undefined;
+  }
+
   async peekReadyMessageQueue(): Promise<MessageQueueItem | null> {
     if (!this.mirror) {
       return null;
     }
 
+    if (!this.mirror.getState().mq?.length) return null;
+    const meta = await this.getMetaState();
+    if (!this.mirror || this.isDestroyed) return null;
     const queue = (this.mirror.getState().mq ?? []) as MessageQueueItem[];
-    if (queue.length === 0) {
-      return null;
-    }
-
-    const first = queue.find((item) => !item.paused);
+    const first = queue.find((item) => !item.paused && !this.reservedQueueInput(item, meta));
     if (first?.isEditing) {
       // The editing client may never get a chance to clear `isEditing` (hard close,
       // crash, killed tab). Treat `editingStartedAt` as a lease; once it expires we
@@ -7170,7 +7249,7 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
   async popMessageQueue(): Promise<MessageQueueItem | null> {
     const first = await this.peekReadyMessageQueue();
     if (!first) return null;
-    await this.removeMessageQueueItem(first.$cid);
+    await this.removeMessageQueueItem(first.$cid, first);
     return first;
   }
 
@@ -7279,13 +7358,24 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     return outcome;
   }
 
-  async removeMessageQueueItem(cid: string): Promise<void> {
-    if (!this.mirror) {
+  async removeMessageQueueItem(cid: string, expected?: MessageQueueItem): Promise<void> {
+    const meta = expected && (await this.getMetaState());
+    if (!this.mirror || this.isDestroyed) {
       throw new Error('SessionDocument not initialized');
     }
 
     this.mirror.setState((prev) => {
       const mq = (prev.mq ?? []) as MessageQueueItem[];
+      const current = expected && mq.find((item) => item.$cid === cid);
+      if (
+        current &&
+        (this.reservedQueueInput(current, meta) ||
+          current.isEditing !== expected.isEditing ||
+          current.editingStartedAt !== expected.editingStartedAt ||
+          queueSourceFingerprint(current) !== queueSourceFingerprint(expected))
+      ) {
+        throw new Error('Queue promotion revision changed');
+      }
       // @ts-ignore - mq is read-only in type but writable at runtime
       prev.mq = mq.filter((item: MessageQueueItem) => item.$cid !== cid);
       return prev;

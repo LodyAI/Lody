@@ -167,7 +167,7 @@ impl DaemonRuntime {
         let tid = turn_id.clone();
         let prompt_owned = prompt.to_string();
         let user_id = requester.0.clone();
-        tokio::task::spawn_blocking(move || {
+        let persisted_status = tokio::task::spawn_blocking(move || {
             dp_write.mutate_loro_session_doc(
                 &ws,
                 &sid.0,
@@ -188,6 +188,15 @@ impl DaemonRuntime {
         })
         .await
         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+
+        // Both Loro and Roost return the stored status on append or replay.
+        // A port with no history writer must never publish a phantom activation.
+        if persisted_status.is_none() {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "Session history did not confirm the user turn",
+            ));
+        }
 
         let mut meta_patch = BTreeMap::new();
         meta_patch.insert("latestUserMsgId".to_string(), json!(turn_id.0.as_str()));

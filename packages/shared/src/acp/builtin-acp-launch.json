@@ -134,7 +134,7 @@
       "overrideKey": null,
       "exeEnvKey": null,
       "packageName": "@sorbetai/acp",
-      "packageVersion": "0.1.0-alpha.55",
+      "packageVersion": "0.1.0-alpha.56",
       "defaultArgs": ["--no-session-title"],
       "staticEnv": {
         "SORBET_OBSERVABILITY_RECORDING": "false",

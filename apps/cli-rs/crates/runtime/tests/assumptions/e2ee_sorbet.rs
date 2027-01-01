@@ -783,8 +783,8 @@ async fn negative_security_rejects_bad_config_tampered_intent_v1_secret_and_all_
 {
     let h = build_harness();
 
-    // 1. All 11 E2eeLocalOnlyMethod invocations fail closed with Forbidden.
-    assert_eq!(E2EE_LOCAL_ONLY_METHODS.len(), 11);
+    // 1. All E2eeLocalOnlyMethod invocations fail closed with Forbidden.
+    assert_eq!(E2EE_LOCAL_ONLY_METHODS.len(), 12);
     for local_method in E2EE_LOCAL_ONLY_METHODS {
         let m = local_method.as_str();
         let params = json!({ "sessionId": "s-1" });

@@ -99,6 +99,7 @@ import { MarkdownFileResources } from '../ai-gui/markdown-file-image';
 import { SessionLinkProvider } from '../ai-gui/session-link-context';
 import { isSvgPath } from '@/lib/image-file-preview';
 import { isPdfFilePath } from '@/lib/pdf-file-preview';
+import { getMediaMimeTypeForPath } from '@/lib/video-file-preview';
 import { logCodeCollabDebug } from '@/lib/code-collab-debug';
 import {
   decideCodeCollabLiveTextUpdate,
@@ -2216,8 +2217,9 @@ function SessionFileContentViewImpl({
     }
   }
 
-  // PDF and Office own their scrollports and need a definite height; the outer
-  // ScrollArea content wrapper sizes itself from its children instead.
+  // PDF, Office, and media previews own their layout and need a definite height
+  // (so PDF/Office scrollports and bottom-pinned video controls stay inside the
+  // pane); the outer ScrollArea content wrapper sizes itself from its children.
   const popupWindow = usePopupWindow();
   const scrollViewportRef = useRef<HTMLDivElement | null>(null);
   const restoredScrollKeyRef = useRef<string | null>(null);
@@ -2226,7 +2228,10 @@ function SessionFileContentViewImpl({
     (isTextFileReady && !showSvgRendered && !showMarkdownRendered) ||
     (data.status === 'ready' &&
       data.snapshot.kind === 'binary' &&
-      (isPdfFilePath(normalizedPath) || getOfficePreviewKind(normalizedPath) !== null));
+      (isPdfFilePath(normalizedPath) ||
+        getOfficePreviewKind(normalizedPath) !== null ||
+        (getMediaMimeTypeForPath(normalizedPath) !== undefined &&
+          (data.snapshot.url !== undefined || data.snapshot.bytes !== undefined))));
 
   useEffect(() => {
     if (bodyUsesNativeScrolling || data.status !== 'ready' || !effectiveWorkspaceId) {
