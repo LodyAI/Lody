@@ -46,6 +46,11 @@ pub use cloud_next::{NextCloudHistory, NextCloudPage, NextCloudReader};
 pub use docs::{MAX_NEXT_LORO_WINDOW_ROWS, NextLoroHistoryRequest, NextLoroHistoryWindow};
 pub use meta::NextMeta;
 pub use roost::{NextPrimary, NextRoostPage};
+pub(crate) use roost_search_index::{
+    persist_pending_roost_drop, stop_and_drop_roost_search_workspace,
+    stop_workspace_worker as stop_roost_search_worker,
+};
+pub(crate) use search::{clear_pending_text_index_drop, persist_pending_text_index_drop};
 pub use visibility::is_session_scoped_doc_id;
 
 use crate::runtime::LodyClientRuntime;
@@ -290,7 +295,9 @@ impl DesktopWindow {
             | "cancelConversationSearch"
             | "conversationSearchStatus"
             | "getConversationSearchEnabled"
-            | "setConversationSearchEnabled" => search::execute(self, action, payload).await,
+            | "setConversationSearchEnabled"
+            | "dropConversationSearch"
+            | "dropAllConversationSearch" => search::execute(self, action, payload).await,
             _ if action.starts_with("roost") => roost::execute(self, action, payload).await,
             _ => Err(unsupported(action)),
         }

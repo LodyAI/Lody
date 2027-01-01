@@ -51,6 +51,8 @@ pub(super) async fn execute(
         "setConversationSearchEnabled" => {
             set_conversation_search_enabled(window, params(payload)?).await
         }
+        "dropConversationSearch" => drop_conversation_search(window, params(payload)?).await,
+        "dropAllConversationSearch" => drop_all_conversation_search(window).await,
         _ => Err(unsupported(action)),
     }
 }
@@ -189,6 +191,12 @@ struct SearchStatusParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DropWorkspaceParams {
+    workspace_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SetEnabledParams {
     enabled: bool,
 }
@@ -260,10 +268,28 @@ fn setting_path(data_dir: &Path) -> PathBuf {
     data_dir.join(SETTING_FILE)
 }
 
-fn pending_drop_path(data_dir: &Path, workspace_id: &str) -> PathBuf {
+pub(crate) fn pending_text_index_drop_path(data_dir: &Path, workspace_id: &str) -> PathBuf {
     data_dir
         .join(PENDING_DROPS_DIR)
         .join(format!("{}.json", hex::encode(workspace_id.as_bytes())))
+}
+
+fn pending_drop_path(data_dir: &Path, workspace_id: &str) -> PathBuf {
+    pending_text_index_drop_path(data_dir, workspace_id)
+}
+
+pub(crate) fn persist_pending_text_index_drop(data_dir: &Path, workspace_id: &str) {
+    drop(atomic_write_json(
+        &pending_text_index_drop_path(data_dir, workspace_id),
+        &json!({
+            "workspaceId": workspace_id,
+            "index": CONVERSATION_SEARCH_INDEX_NAME,
+        }),
+    ));
+}
+
+pub(crate) fn clear_pending_text_index_drop(data_dir: &Path, workspace_id: &str) {
+    remove_file_if_present(&pending_text_index_drop_path(data_dir, workspace_id));
 }
 
 fn indexed_workspace_path(data_dir: &Path, workspace_id: &str) -> PathBuf {
@@ -623,10 +649,19 @@ fn parse_merged_cursor(cursor: Option<&str>) -> (usize, Option<String>) {
     (0, Some(raw.to_owned()))
 }
 
-async fn is_encrypted_workspace(window: &DesktopWindow, ws: &WorkspaceId) -> bool {
+/// Fail-closed check: Roost plaintext content search is permitted ONLY when the workspace
+/// access mode is explicitly confirmed to be local-only or plaintext cloud. Encrypted
+/// workspaces and resolution errors MUST NOT create, write, or query the Roost SQLite index.
+async fn can_use_roost_search(window: &DesktopWindow, ws: &WorkspaceId) -> bool {
+    #[cfg(test)]
+    if let Some(hook) = &window.test_access
+        && hook.should_fail_mode_resolution()
+    {
+        return false;
+    }
     matches!(
         window.resolve_workspace_access_mode(ws).await,
-        Ok(WorkspaceAccessMode::Encrypted { .. })
+        Ok(WorkspaceAccessMode::LocalOnly | WorkspaceAccessMode::PlaintextCloud { .. })
     )
 }
 
@@ -679,12 +714,15 @@ async fn search_conversations(
     }
 
     window.require_attached(&ws)?;
+    let data_dir = native_repo_data_dir(window);
+    if let Some(dir) = data_dir.as_deref() {
+        roost_search_index::sweep_pending_roost_drops(dir);
+    }
     let ns = window.runtime().open_namespace(&ws).await?;
     let split = readable_sessions_split(window, &ns, &ws).await?;
-    let encrypted = is_encrypted_workspace(window, &ws).await;
-    let use_roost = !encrypted && !split.roost.is_empty();
+    let roost_allowed = can_use_roost_search(window, &ws).await;
+    let use_roost = roost_allowed && !split.roost.is_empty();
     let total_legacy = split.legacy.len();
-    let data_dir = native_repo_data_dir(window);
     let enabled = data_dir.as_deref().is_none_or(read_enabled_from_dir);
     let now_ms = window.runtime().clock().now_epoch_ms().as_u64();
     if !enabled {
@@ -723,16 +761,17 @@ async fn search_conversations(
         .map(|qid| roost_cancel_registry().register(&ws.0, qid));
     let cancel_token = cancel_entry.as_ref().map(|(_, token)| token);
 
+    // Non-blocking: kick the per-workspace background worker and return immediately using the
+    // currently indexed SQLite contents plus live `building` / `pending` status.
     let roost_status = if use_roost && let Some(dir) = data_dir.as_deref() {
         Some(
-            roost_search_index::sync_roost_search_local(
+            roost_search_index::kick_background_sync_and_read_status(
                 &ns,
                 dir,
                 &ws.0,
                 &split.roost,
                 &split.roost_times,
                 now_ms,
-                cancel_token,
             )
             .await?,
         )
@@ -938,11 +977,13 @@ async fn conversation_search_status(
 ) -> PortResult<Value> {
     let ws = validate_workspace_id(&input.workspace_id)?;
     window.require_attached(&ws)?;
+    let data_dir = native_repo_data_dir(window);
+    if let Some(dir) = data_dir.as_deref() {
+        roost_search_index::sweep_pending_roost_drops(dir);
+    }
     let ns = window.runtime().open_namespace(&ws).await?;
     let split = readable_sessions_split(window, &ns, &ws).await?;
-    let encrypted = is_encrypted_workspace(window, &ws).await;
-    let use_roost = !encrypted && !split.roost.is_empty();
-    let data_dir = native_repo_data_dir(window);
+    let use_roost = can_use_roost_search(window, &ws).await && !split.roost.is_empty();
     let enabled = data_dir.as_deref().is_none_or(read_enabled_from_dir);
     if !enabled {
         let roost_disabled = use_roost.then(|| RoostSearchStatus {
@@ -960,14 +1001,13 @@ async fn conversation_search_status(
     let now_ms = window.runtime().clock().now_epoch_ms().as_u64();
     let roost_status = if use_roost && let Some(dir) = data_dir.as_deref() {
         Some(
-            roost_search_index::sync_roost_search_local(
+            roost_search_index::kick_background_sync_and_read_status(
                 &ns,
                 dir,
                 &ws.0,
                 &split.roost,
                 &split.roost_times,
                 now_ms,
-                None,
             )
             .await?,
         )
@@ -1006,36 +1046,60 @@ async fn set_conversation_search_enabled(
     )?;
 
     if !input.enabled {
-        let mut ws_ids: BTreeSet<String> = list_tracked_workspaces(&data_dir).into_iter().collect();
-        for tracked in roost_search_index::list_tracked_roost_search_workspaces(&data_dir) {
-            ws_ids.insert(tracked);
-        }
-        for attached in window.runtime().attached_workspaces() {
-            ws_ids.insert(attached.0);
-        }
-        for ws_id in &ws_ids {
-            drop(atomic_write_json(
-                &pending_drop_path(&data_dir, ws_id),
-                &json!({
-                    "workspaceId": ws_id,
-                    "index": CONVERSATION_SEARCH_INDEX_NAME,
-                }),
-            ));
-            roost_search_index::persist_pending_roost_drop(&data_dir, ws_id);
-        }
-        for ws_id in ws_ids {
-            roost_search_index::drop_roost_search_workspace(&data_dir, &ws_id);
-            let ws = WorkspaceId(ws_id.clone());
-            if !window.runtime().is_workspace_connected(&ws) {
-                continue;
-            }
-            if let Ok(ns) = window.runtime().open_namespace(&ws).await {
-                drop(execute_drop(&ns, Some(&data_dir), &ws_id).await);
-            }
-        }
+        drop_all_indices_for_window(window, &data_dir).await;
     }
 
     Ok(json!({ "enabled": input.enabled }))
+}
+
+async fn drop_all_indices_for_window(window: &Arc<DesktopWindow>, data_dir: &Path) {
+    let mut ws_ids: BTreeSet<String> = list_tracked_workspaces(data_dir).into_iter().collect();
+    for tracked in roost_search_index::list_tracked_roost_search_workspaces(data_dir) {
+        ws_ids.insert(tracked);
+    }
+    for attached in window.runtime().attached_workspaces() {
+        ws_ids.insert(attached.0);
+    }
+    let extra: Vec<String> = ws_ids.iter().cloned().collect();
+    for ws_id in &ws_ids {
+        persist_pending_text_index_drop(data_dir, ws_id);
+        roost_search_index::persist_pending_roost_drop(data_dir, ws_id);
+    }
+    roost_search_index::stop_and_drop_all_roost_search(data_dir, &extra).await;
+    for ws_id in ws_ids {
+        let ws = WorkspaceId(ws_id.clone());
+        if !window.runtime().is_workspace_connected(&ws) {
+            continue;
+        }
+        if let Ok(ns) = window.runtime().open_namespace(&ws).await {
+            drop(execute_drop(&ns, Some(data_dir), &ws_id).await);
+        }
+    }
+}
+
+async fn drop_conversation_search(
+    window: &Arc<DesktopWindow>,
+    input: DropWorkspaceParams,
+) -> PortResult<Value> {
+    let ws = validate_workspace_id(&input.workspace_id)?;
+    let data_dir = native_repo_data_dir(window);
+    if let Some(dir) = data_dir.as_deref() {
+        persist_pending_text_index_drop(dir, &ws.0);
+        roost_search_index::stop_and_drop_roost_search_workspace(dir, &ws.0).await;
+    }
+    if window.runtime().is_workspace_connected(&ws)
+        && let Ok(ns) = window.runtime().open_namespace(&ws).await
+    {
+        drop(execute_drop(&ns, data_dir.as_deref(), &ws.0).await);
+    }
+    Ok(json!({ "dropped": true }))
+}
+
+async fn drop_all_conversation_search(window: &Arc<DesktopWindow>) -> PortResult<Value> {
+    if let Some(data_dir) = native_repo_data_dir(window) {
+        drop_all_indices_for_window(window, &data_dir).await;
+    }
+    Ok(json!({ "dropped": true }))
 }
 
 #[cfg(test)]
@@ -1135,5 +1199,44 @@ mod tests {
             .await
             .expect("reread disabled");
         assert_eq!(reread, json!({ "enabled": false }));
+    }
+
+    #[tokio::test]
+    async fn roost_search_fails_closed_on_mode_resolution_error_and_creates_no_db() {
+        let harness = TestHarness::new().await;
+        harness.seed_searchable_message("r1", "m1", "user", "secret roost needle", 1_000);
+        let access = Arc::new(TestAccess::allowing(
+            "user-1",
+            HashSet::from(["r1".to_owned()]),
+            true,
+        ));
+        access.set_fail_mode_resolution(true);
+        let window = harness.window_with_access(Arc::clone(&access));
+
+        assert!(
+            !can_use_roost_search(&window, &WorkspaceId(harness.ws_id().to_owned())).await,
+            "mode resolution error must fail closed"
+        );
+
+        let res = window
+            .execute(
+                "searchConversations",
+                json!({
+                    "workspaceId": harness.ws_id(),
+                    "query": "needle",
+                }),
+            )
+            .await
+            .expect("searchConversations should succeed without Roost indexing");
+        assert!(res.get("groups").is_some());
+
+        let db = roost_search_index::db_path(
+            &harness.base_data_dir().join("native-repo").join("v1"),
+            harness.ws_id(),
+        );
+        assert!(
+            !db.exists(),
+            "mode resolution error must not create plaintext Roost SQLite DB"
+        );
     }
 }

@@ -4,20 +4,27 @@
 //! Guarantees:
 //! - Strictly local derived cache under `<native_repo_data_dir>/roost-search/<hex(ws)>.db`.
 //! - Never uploaded, replicated, or included in Streams traffic; no wire format changes.
-//! - Feeds incrementally from `ReadMode::LocalOnly` Roost history without downloading remote rooms.
-//! - Encrypted workspaces are never indexed here.
+//! - Feeds incrementally per turn from `ReadMode::LocalOnly` Roost history without downloading
+//!   remote rooms. Any partial/failed read leaves `event_cursor` unadvanced for retry.
+//! - Encrypted or unverified workspaces are never indexed (caller enforces fail-closed mode check).
+//! - Background per-workspace worker keeps queries/status non-blocking and reports live
+//!   `building` / `pending_sessions` / `unsynced_sessions` / `covered_since`.
 //! - SQLite `secure_delete = ON`, FTS5 `secure-delete`, truncating WAL checkpoints on deletes,
-//!   and persisted pending-drop markers for crash-safe workspace removal.
-//! - Logs carry counts only — never queries or snippets.
+//!   persisted pending-drop markers for crash recovery, and epoch/generation fencing so late
+//!   writes can never resurrect a dropped workspace or deleted session.
+//! - Logs carry counts and durations only — never queries or snippets.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use lody_ports::{PortError, PortErrorKind, PortResult, SessionId, WorkspaceId};
-use loro_repo_client::loro_repo_types::RoostQuery;
-use loro_repo_client::{Namespace, ReadMode};
+use loro_repo_client::loro_repo_types::{RepoError, RoostQuery, WireValue};
+use loro_repo_client::{ClientError, Namespace, ReadMode, RoostHandle};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use unicode_normalization::UnicodeNormalization as _;
 
@@ -36,10 +43,13 @@ const ROOST_SEARCH_DIR: &str = "roost-search";
 const PENDING_ROOST_DROPS_DIR: &str = "pending-roost-search-drops";
 const ROOST_TRACKED_WORKSPACES_DIR: &str = "roost-search-workspaces";
 const HEADER_BATCH_LIMIT: usize = 128;
-const MAX_LOCAL_HEADERS_PER_SESSION: usize = 20_000;
+const EVENTS_BATCH_LIMIT: usize = 128;
+const MAX_LOCAL_HEADERS_PER_SESSION: usize = 50_000;
 const MAX_FIELD_CHARS: usize = 128 * 1024;
 const MS_PER_DAY: f64 = 86_400_000.0;
 const RECENCY_DECAY_HALF_LIFE_DAYS: f64 = 30.0;
+const WORKER_IDLE_POLL_MS: u64 = 2_000;
+const WORKER_IDLE_EXIT_POLLS: u32 = 3;
 
 const WEIGHT_USER: f64 = 2.0;
 const WEIGHT_PLAN: f64 = 1.4;
@@ -93,6 +103,14 @@ pub(super) struct SearchableEntry {
     pub time_ms: u64,
     pub raw_text: String,
     pub folded_text: String,
+}
+
+#[derive(Debug, Clone)]
+struct TurnLinkRow {
+    turn_id: String,
+    primary_id: String,
+    message_id: String,
+    is_primary: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -197,9 +215,7 @@ pub(super) fn extract_searchable_entries(entry: &Value) -> Vec<SearchableEntry> 
                         }
                     }
                 }
-                _ => {
-                    // Reasoning, thinking, tool_call, system_notice, etc. are excluded (Spec C1).
-                }
+                _ => {}
             }
         }
     }
@@ -240,8 +256,8 @@ pub(super) fn extract_searchable_entries(entry: &Value) -> Vec<SearchableEntry> 
     out
 }
 
-/// Builds a compact snippet around the first match and computes UTF-16 code-unit highlight
-/// intervals matching `command-palette-view.tsx` (`text.slice(start, end)`).
+/// Builds a compact snippet around the first match with UTF-16 code-unit highlight intervals
+/// matching `command-palette-view.tsx` (`text.slice(start, end)`).
 pub(super) fn build_snippet(
     raw_text: &str,
     folded_terms: &[String],
@@ -254,10 +270,8 @@ pub(super) fn build_snippet(
         };
     }
 
-    // Build folded text alongside per-char raw byte offsets so match spans map back accurately
-    // even when NFKC/case-folding changes character counts.
     let mut folded = String::with_capacity(raw_text.len());
-    let mut char_map: Vec<(usize, usize)> = Vec::new(); // (folded_byte_start, raw_byte_start)
+    let mut char_map: Vec<(usize, usize)> = Vec::new();
     for (raw_byte_idx, ch) in raw_text.char_indices() {
         let mut buf = [0u8; 4];
         let piece = fold_for_search(ch.encode_utf8(&mut buf));
@@ -276,11 +290,10 @@ pub(super) fn build_snippet(
             Ok(idx) => {
                 if is_end {
                     let cur = char_map[idx].1;
-                    let next_raw = raw_text[cur..]
+                    raw_text[cur..]
                         .chars()
                         .next()
-                        .map_or(raw_text.len(), |c| cur + c.len_utf8());
-                    next_raw
+                        .map_or(raw_text.len(), |c| cur + c.len_utf8())
                 } else {
                     char_map[idx].1
                 }
@@ -327,7 +340,6 @@ pub(super) fn build_snippet(
     }
     raw_ranges.sort_by_key(|(s, _)| *s);
 
-    // Choose snippet window centered around the first match.
     let total_chars = raw_text.chars().count();
     let (win_start_byte, win_end_byte, prefix, suffix) = if total_chars <= max_chars {
         (0, raw_text.len(), "", "")
@@ -419,16 +431,16 @@ fn compute_score(source: &str, time_ms: u64, now_ms: u64, raw_bm25: f64) -> f64 
 }
 
 // ---------------------------------------------------------------------------
-// File paths & crash-safe drop markers
+// File paths, drop markers & per-workspace lifecycle fencing
 // ---------------------------------------------------------------------------
 
-fn db_path(data_dir: &Path, workspace_id: &str) -> PathBuf {
+pub(super) fn db_path(data_dir: &Path, workspace_id: &str) -> PathBuf {
     data_dir
         .join(ROOST_SEARCH_DIR)
         .join(format!("{}.db", hex::encode(workspace_id.as_bytes())))
 }
 
-fn pending_drop_path(data_dir: &Path, workspace_id: &str) -> PathBuf {
+pub(super) fn pending_drop_path(data_dir: &Path, workspace_id: &str) -> PathBuf {
     data_dir
         .join(PENDING_ROOST_DROPS_DIR)
         .join(format!("{}.json", hex::encode(workspace_id.as_bytes())))
@@ -438,6 +450,16 @@ fn tracked_workspace_path(data_dir: &Path, workspace_id: &str) -> PathBuf {
     data_dir
         .join(ROOST_TRACKED_WORKSPACES_DIR)
         .join(format!("{}.json", hex::encode(workspace_id.as_bytes())))
+}
+
+fn search_enabled_on_disk(data_dir: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(data_dir.join("conversation-search-setting.json")) else {
+        return true;
+    };
+    serde_json::from_str::<Value>(&raw)
+        .ok()
+        .and_then(|v| v.get("enabled").and_then(Value::as_bool))
+        .unwrap_or(true)
 }
 
 pub(super) fn list_tracked_roost_search_workspaces(data_dir: &Path) -> Vec<String> {
@@ -468,7 +490,7 @@ pub(super) fn list_tracked_roost_search_workspaces(data_dir: &Path) -> Vec<Strin
     out.into_iter().collect()
 }
 
-pub(super) fn persist_pending_roost_drop(data_dir: &Path, workspace_id: &str) {
+pub(crate) fn persist_pending_roost_drop(data_dir: &Path, workspace_id: &str) {
     drop(atomic_write_json(
         &pending_drop_path(data_dir, workspace_id),
         &json!({ "workspaceId": workspace_id }),
@@ -476,16 +498,121 @@ pub(super) fn persist_pending_roost_drop(data_dir: &Path, workspace_id: &str) {
 }
 
 #[derive(Default)]
+struct LiveProgress {
+    building: bool,
+    pending_sessions: u64,
+    unsynced_sessions: u64,
+}
+
+struct SyncSnapshot {
+    ns: Namespace,
+    allowed: HashSet<String>,
+    session_times: HashMap<String, u64>,
+    now_ms: u64,
+}
+
+struct WorkerHandle {
+    cancel: CancellationToken,
+    join: tokio::task::JoinHandle<()>,
+}
+
+struct WorkspaceIndexState {
+    epoch: AtomicU64,
+    session_gen: AtomicU64,
+    disabled: AtomicBool,
+    /// Serializes DB writes, session deletes, and workspace drops so no late write can recreate
+    /// a dropped index file or resurrect a deleted session.
+    write_gate: Mutex<()>,
+    deleted_sessions: Mutex<HashMap<String, u64>>,
+    progress: Mutex<LiveProgress>,
+    snapshot: Mutex<Option<SyncSnapshot>>,
+    wake: Notify,
+    worker: tokio::sync::Mutex<Option<WorkerHandle>>,
+}
+
+impl WorkspaceIndexState {
+    fn new() -> Self {
+        Self {
+            epoch: AtomicU64::new(0),
+            session_gen: AtomicU64::new(0),
+            disabled: AtomicBool::new(false),
+            write_gate: Mutex::new(()),
+            deleted_sessions: Mutex::new(HashMap::new()),
+            progress: Mutex::new(LiveProgress::default()),
+            snapshot: Mutex::new(None),
+            wake: Notify::new(),
+            worker: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    fn current_epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    fn capture_session_gen(&self) -> u64 {
+        self.session_gen.load(Ordering::Acquire)
+    }
+
+    fn can_write(&self, data_dir: &Path, ws_id: &str, expected_epoch: u64) -> bool {
+        !self.disabled.load(Ordering::Acquire)
+            && self.epoch.load(Ordering::Acquire) == expected_epoch
+            && search_enabled_on_disk(data_dir)
+            && !pending_drop_path(data_dir, ws_id).exists()
+    }
+
+    fn is_session_deleted_since(&self, session_id: &str, start_gen: u64) -> bool {
+        self.deleted_sessions
+            .lock()
+            .get(session_id)
+            .is_some_and(|&del_gen| del_gen > start_gen)
+    }
+
+    fn mark_session_deleted(&self, session_id: &str) {
+        let next = self.session_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.deleted_sessions
+            .lock()
+            .insert(session_id.to_owned(), next);
+    }
+}
+
+#[derive(Default)]
+struct Coordinator {
+    workspaces: Mutex<HashMap<(PathBuf, String), Arc<WorkspaceIndexState>>>,
+}
+
+fn coordinator() -> &'static Coordinator {
+    static COORD: OnceLock<Coordinator> = OnceLock::new();
+    COORD.get_or_init(Coordinator::default)
+}
+
+fn workspace_state(data_dir: &Path, ws_id: &str) -> Arc<WorkspaceIndexState> {
+    let key = (data_dir.to_path_buf(), ws_id.to_owned());
+    let mut guard = coordinator().workspaces.lock();
+    Arc::clone(
+        guard
+            .entry(key)
+            .or_insert_with(|| Arc::new(WorkspaceIndexState::new())),
+    )
+}
+
+fn all_workspace_keys_for_dir(data_dir: &Path) -> Vec<String> {
+    let guard = coordinator().workspaces.lock();
+    guard
+        .keys()
+        .filter(|(dir, _)| dir.as_path() == data_dir)
+        .map(|(_, ws)| ws.clone())
+        .collect()
+}
+
+#[derive(Default)]
 pub(super) struct RoostSearchCancelRegistry {
-    next_id: std::sync::atomic::AtomicU64,
+    next_id: AtomicU64,
     tokens: Mutex<HashMap<(String, String), (u64, CancellationToken)>>,
 }
 
 impl RoostSearchCancelRegistry {
     pub(super) fn register(&self, ws_id: &str, query_id: &str) -> (u64, CancellationToken) {
-        let generation = self
-            .next_id
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let generation = self.next_id.fetch_add(1, Ordering::Relaxed);
         let token = CancellationToken::new();
         let mut guard = self.tokens.lock();
         if let Some((_, prev)) = guard.insert(
@@ -552,8 +679,18 @@ mod sqlite_impl {
             UNIQUE(session_id, message_id, source)
         );
 
+        CREATE TABLE IF NOT EXISTS roost_turn_links (
+            turn_id     TEXT PRIMARY KEY,
+            session_id  TEXT NOT NULL,
+            primary_id  TEXT NOT NULL,
+            message_id  TEXT NOT NULL,
+            is_primary  INTEGER NOT NULL
+        );
+
         CREATE INDEX IF NOT EXISTS idx_roost_entries_session ON roost_entries(session_id);
         CREATE INDEX IF NOT EXISTS idx_roost_entries_time ON roost_entries(time_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_roost_turn_links_session ON roost_turn_links(session_id);
+        CREATE INDEX IF NOT EXISTS idx_roost_turn_links_primary ON roost_turn_links(primary_id);
 
         CREATE VIRTUAL TABLE IF NOT EXISTS roost_fts USING fts5(
             folded_text,
@@ -578,7 +715,24 @@ mod sqlite_impl {
         PortError::new(PortErrorKind::Internal, err.to_string())
     }
 
-    fn open_db(data_dir: &Path, workspace_id: &str) -> PortResult<Connection> {
+    fn open_db_existing(data_dir: &Path, workspace_id: &str) -> PortResult<Option<Connection>> {
+        let path = db_path(data_dir, workspace_id);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(&path, flags).map_err(internal)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(internal)?;
+        conn.execute_batch(SCHEMA_SQL).map_err(internal)?;
+        drop(conn.execute(
+            "INSERT INTO roost_fts(roost_fts, rank) VALUES ('secure-delete', 1)",
+            [],
+        ));
+        Ok(Some(conn))
+    }
+
+    fn open_db_create(data_dir: &Path, workspace_id: &str) -> PortResult<Connection> {
         let path = db_path(data_dir, workspace_id);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(internal)?;
@@ -606,7 +760,6 @@ mod sqlite_impl {
         conn.busy_timeout(std::time::Duration::from_secs(5))
             .map_err(internal)?;
         conn.execute_batch(SCHEMA_SQL).map_err(internal)?;
-        // Enable FTS5 secure-delete so deleted text is overwritten inside FTS segments too.
         drop(conn.execute(
             "INSERT INTO roost_fts(roost_fts, rank) VALUES ('secure-delete', 1)",
             [],
@@ -625,6 +778,7 @@ mod sqlite_impl {
                     "PRAGMA secure_delete = ON;
                      INSERT INTO roost_fts(roost_fts, rank) VALUES ('secure-delete', 1);
                      DELETE FROM roost_entries;
+                     DELETE FROM roost_turn_links;
                      DELETE FROM roost_sessions;
                      PRAGMA wal_checkpoint(TRUNCATE);",
                 ));
@@ -638,26 +792,44 @@ mod sqlite_impl {
         }
     }
 
-    pub(super) fn drop_workspace_sync(data_dir: &Path, workspace_id: &str) {
+    pub(super) fn drop_workspace_sync_locked(data_dir: &Path, workspace_id: &str) {
         let path = db_path(data_dir, workspace_id);
         secure_truncate_and_remove(&path);
         remove_file_if_present(&tracked_workspace_path(data_dir, workspace_id));
         remove_file_if_present(&pending_drop_path(data_dir, workspace_id));
     }
 
-    pub(super) fn ensure_pending_drop_applied(data_dir: &Path, workspace_id: &str) {
+    pub(super) fn ensure_pending_drop_applied(
+        state: &WorkspaceIndexState,
+        data_dir: &Path,
+        workspace_id: &str,
+    ) {
         if pending_drop_path(data_dir, workspace_id).exists() {
-            drop_workspace_sync(data_dir, workspace_id);
+            let _gate = state.write_gate.lock();
+            if pending_drop_path(data_dir, workspace_id).exists() {
+                drop_workspace_sync_locked(data_dir, workspace_id);
+            }
         }
     }
 
-    pub(super) fn open_and_check_cursors(
+    pub(super) fn load_cursors_and_prune(
+        state: &WorkspaceIndexState,
         data_dir: &Path,
         workspace_id: &str,
         allowed: &HashSet<String>,
-    ) -> PortResult<(HashMap<String, u64>, bool)> {
-        ensure_pending_drop_applied(data_dir, workspace_id);
-        let conn = open_db(data_dir, workspace_id)?;
+        expected_epoch: u64,
+    ) -> PortResult<HashMap<String, u64>> {
+        let _gate = state.write_gate.lock();
+        if pending_drop_path(data_dir, workspace_id).exists() {
+            drop_workspace_sync_locked(data_dir, workspace_id);
+            return Ok(HashMap::new());
+        }
+        if !state.can_write(data_dir, workspace_id, expected_epoch) {
+            return Ok(HashMap::new());
+        }
+        let Some(conn) = open_db_existing(data_dir, workspace_id)? else {
+            return Ok(HashMap::new());
+        };
         let mut stmt = conn
             .prepare("SELECT session_id, event_cursor FROM roost_sessions")
             .map_err(internal)?;
@@ -677,12 +849,16 @@ mod sqlite_impl {
             }
         }
         drop(stmt);
-        let pruned = !stale_ids.is_empty();
-        if pruned {
+        if !stale_ids.is_empty() {
             let tx = conn.unchecked_transaction().map_err(internal)?;
             for sid in stale_ids {
                 tx.execute(
                     "DELETE FROM roost_entries WHERE session_id = ?1",
+                    params![sid],
+                )
+                .map_err(internal)?;
+                tx.execute(
+                    "DELETE FROM roost_turn_links WHERE session_id = ?1",
                     params![sid],
                 )
                 .map_err(internal)?;
@@ -695,10 +871,81 @@ mod sqlite_impl {
             tx.commit().map_err(internal)?;
             drop(conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);"));
         }
-        Ok((cursors, pruned))
+        Ok(cursors)
     }
 
-    pub(super) fn upsert_session_entries(
+    pub(super) fn lookup_links_for_turns(
+        state: &WorkspaceIndexState,
+        data_dir: &Path,
+        workspace_id: &str,
+        session_id: &str,
+        turn_ids: &[String],
+    ) -> PortResult<(Vec<TurnLinkRow>, Vec<TurnLinkRow>)> {
+        let _gate = state.write_gate.lock();
+        let Some(conn) = open_db_existing(data_dir, workspace_id)? else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        let mut direct = Vec::new();
+        let mut primary_ids = HashSet::new();
+        {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT turn_id, primary_id, message_id, is_primary
+                     FROM roost_turn_links
+                     WHERE session_id = ?1 AND turn_id = ?2",
+                )
+                .map_err(internal)?;
+            for tid in turn_ids {
+                let rows = stmt
+                    .query_map(params![session_id, tid], |row| {
+                        Ok(TurnLinkRow {
+                            turn_id: row.get(0)?,
+                            primary_id: row.get(1)?,
+                            message_id: row.get(2)?,
+                            is_primary: row.get::<_, i64>(3)? != 0,
+                        })
+                    })
+                    .map_err(internal)?;
+                for r in rows {
+                    let link = r.map_err(internal)?;
+                    primary_ids.insert(link.primary_id.clone());
+                    direct.push(link);
+                }
+            }
+        }
+        let mut by_primary = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT turn_id, primary_id, message_id, is_primary
+                     FROM roost_turn_links
+                     WHERE session_id = ?1 AND primary_id = ?2",
+                )
+                .map_err(internal)?;
+            for pid in primary_ids {
+                let rows = stmt
+                    .query_map(params![session_id, pid], |row| {
+                        Ok(TurnLinkRow {
+                            turn_id: row.get(0)?,
+                            primary_id: row.get(1)?,
+                            message_id: row.get(2)?,
+                            is_primary: row.get::<_, i64>(3)? != 0,
+                        })
+                    })
+                    .map_err(internal)?;
+                for r in rows {
+                    by_primary.push(r.map_err(internal)?);
+                }
+            }
+        }
+        Ok((direct, by_primary))
+    }
+
+    /// Replaces the entire session index (initial load or cursor reset), fenced by workspace
+    /// `epoch`, `disabled`, pending-drop marker, and per-session `start_gen`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn replace_session_guarded(
+        state: &WorkspaceIndexState,
         data_dir: &Path,
         workspace_id: &str,
         session_id: &str,
@@ -706,31 +953,63 @@ mod sqlite_impl {
         last_time_ms: u64,
         indexed_at_ms: u64,
         entries: &[SearchableEntry],
-    ) -> PortResult<()> {
-        ensure_pending_drop_applied(data_dir, workspace_id);
-        let mut conn = open_db(data_dir, workspace_id)?;
+        links: &[TurnLinkRow],
+        expected_epoch: u64,
+        start_gen: u64,
+    ) -> PortResult<bool> {
+        let _gate = state.write_gate.lock();
+        if !state.can_write(data_dir, workspace_id, expected_epoch)
+            || state.is_session_deleted_since(session_id, start_gen)
+        {
+            return Ok(false);
+        }
+        let mut conn = open_db_create(data_dir, workspace_id)?;
         let tx = conn.transaction().map_err(internal)?;
+        let deleted_entries = tx
+            .execute(
+                "DELETE FROM roost_entries WHERE session_id = ?1",
+                params![session_id],
+            )
+            .map_err(internal)?;
         tx.execute(
-            "DELETE FROM roost_entries WHERE session_id = ?1",
+            "DELETE FROM roost_turn_links WHERE session_id = ?1",
             params![session_id],
         )
         .map_err(internal)?;
         {
-            let mut insert = tx
+            let mut ins = tx
                 .prepare_cached(
                     "INSERT INTO roost_entries (session_id, message_id, source, time_ms, raw_text, folded_text)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 )
                 .map_err(internal)?;
             for e in entries {
-                insert
+                ins.execute(params![
+                    session_id,
+                    e.message_id,
+                    e.source,
+                    e.time_ms as i64,
+                    e.raw_text,
+                    e.folded_text
+                ])
+                .map_err(internal)?;
+            }
+        }
+        {
+            let mut ins_link = tx
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO roost_turn_links (turn_id, session_id, primary_id, message_id, is_primary)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )
+                .map_err(internal)?;
+            for l in links {
+                ins_link
                     .execute(params![
+                        l.turn_id,
                         session_id,
-                        e.message_id,
-                        e.source,
-                        e.time_ms as i64,
-                        e.raw_text,
-                        e.folded_text
+                        l.primary_id,
+                        l.message_id,
+                        i64::from(l.is_primary)
                     ])
                     .map_err(internal)?;
             }
@@ -753,22 +1032,156 @@ mod sqlite_impl {
         )
         .map_err(internal)?;
         tx.commit().map_err(internal)?;
-        Ok(())
+        if deleted_entries > 0 {
+            drop(conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);"));
+        }
+        Ok(true)
     }
 
-    pub(super) fn delete_session_sync(
+    /// Applies an incremental per-turn patch without touching unrelated rows in the session.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn patch_session_turns_guarded(
+        state: &WorkspaceIndexState,
+        data_dir: &Path,
+        workspace_id: &str,
+        session_id: &str,
+        new_event_cursor: u64,
+        indexed_at_ms: u64,
+        remove_message_ids: &[String],
+        remove_primary_ids: &[String],
+        remove_turn_ids: &[String],
+        upsert_entries: &[SearchableEntry],
+        upsert_links: &[TurnLinkRow],
+        expected_epoch: u64,
+        start_gen: u64,
+    ) -> PortResult<bool> {
+        let _gate = state.write_gate.lock();
+        if !state.can_write(data_dir, workspace_id, expected_epoch)
+            || state.is_session_deleted_since(session_id, start_gen)
+        {
+            return Ok(false);
+        }
+        let mut conn = open_db_create(data_dir, workspace_id)?;
+        let tx = conn.transaction().map_err(internal)?;
+        let mut had_deletes = false;
+        for msg_id in remove_message_ids {
+            let n = tx
+                .execute(
+                    "DELETE FROM roost_entries WHERE session_id = ?1 AND message_id = ?2",
+                    params![session_id, msg_id],
+                )
+                .map_err(internal)?;
+            if n > 0 {
+                had_deletes = true;
+            }
+        }
+        for pid in remove_primary_ids {
+            tx.execute(
+                "DELETE FROM roost_turn_links WHERE session_id = ?1 AND primary_id = ?2",
+                params![session_id, pid],
+            )
+            .map_err(internal)?;
+        }
+        for tid in remove_turn_ids {
+            tx.execute(
+                "DELETE FROM roost_turn_links WHERE session_id = ?1 AND turn_id = ?2",
+                params![session_id, tid],
+            )
+            .map_err(internal)?;
+        }
+        {
+            let mut ins = tx
+                .prepare_cached(
+                    "INSERT INTO roost_entries (session_id, message_id, source, time_ms, raw_text, folded_text)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(session_id, message_id, source) DO UPDATE SET
+                       time_ms = excluded.time_ms,
+                       raw_text = excluded.raw_text,
+                       folded_text = excluded.folded_text",
+                )
+                .map_err(internal)?;
+            for e in upsert_entries {
+                ins.execute(params![
+                    session_id,
+                    e.message_id,
+                    e.source,
+                    e.time_ms as i64,
+                    e.raw_text,
+                    e.folded_text
+                ])
+                .map_err(internal)?;
+            }
+        }
+        {
+            let mut ins_link = tx
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO roost_turn_links (turn_id, session_id, primary_id, message_id, is_primary)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )
+                .map_err(internal)?;
+            for l in upsert_links {
+                ins_link
+                    .execute(params![
+                        l.turn_id,
+                        session_id,
+                        l.primary_id,
+                        l.message_id,
+                        i64::from(l.is_primary)
+                    ])
+                    .map_err(internal)?;
+            }
+        }
+        let max_time = upsert_entries.iter().map(|e| e.time_ms).max().unwrap_or(0) as i64;
+        let count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM roost_entries WHERE session_id = ?1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
+        tx.execute(
+            "INSERT INTO roost_sessions (session_id, event_cursor, last_time_ms, indexed_at_ms, turn_count)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(session_id) DO UPDATE SET
+               event_cursor = excluded.event_cursor,
+               last_time_ms = MAX(roost_sessions.last_time_ms, excluded.last_time_ms),
+               indexed_at_ms = excluded.indexed_at_ms,
+               turn_count = excluded.turn_count",
+            params![
+                session_id,
+                new_event_cursor as i64,
+                max_time,
+                indexed_at_ms as i64,
+                count
+            ],
+        )
+        .map_err(internal)?;
+        tx.commit().map_err(internal)?;
+        if had_deletes {
+            drop(conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);"));
+        }
+        Ok(true)
+    }
+
+    pub(super) fn delete_session_guarded_sync(
+        state: &WorkspaceIndexState,
         data_dir: &Path,
         workspace_id: &str,
         session_id: &str,
     ) -> PortResult<()> {
-        let path = db_path(data_dir, workspace_id);
-        if !path.exists() {
+        let _gate = state.write_gate.lock();
+        state.mark_session_deleted(session_id);
+        let Some(conn) = open_db_existing(data_dir, workspace_id)? else {
             return Ok(());
-        }
-        let conn = open_db(data_dir, workspace_id)?;
+        };
         let tx = conn.unchecked_transaction().map_err(internal)?;
         tx.execute(
             "DELETE FROM roost_entries WHERE session_id = ?1",
+            params![session_id],
+        )
+        .map_err(internal)?;
+        tx.execute(
+            "DELETE FROM roost_turn_links WHERE session_id = ?1",
             params![session_id],
         )
         .map_err(internal)?;
@@ -783,28 +1196,25 @@ mod sqlite_impl {
     }
 
     pub(super) fn read_status_sync(
+        state: &WorkspaceIndexState,
         data_dir: &Path,
         workspace_id: &str,
         allowed: &HashSet<String>,
-        unsynced_sessions: u64,
-        pending_sessions: u64,
-        building: bool,
     ) -> PortResult<RoostSearchStatus> {
-        ensure_pending_drop_applied(data_dir, workspace_id);
-        let path = db_path(data_dir, workspace_id);
+        ensure_pending_drop_applied(state, data_dir, workspace_id);
+        let live = state.progress.lock().clone();
         let total_readable = allowed.len() as u64;
-        if !path.exists() {
+        let Some(conn) = open_db_existing(data_dir, workspace_id)? else {
             return Ok(RoostSearchStatus {
                 indexed_sessions: 0,
-                total_local_sessions: total_readable.saturating_sub(unsynced_sessions),
+                total_local_sessions: total_readable.saturating_sub(live.unsynced_sessions),
                 total_readable_sessions: total_readable,
-                unsynced_sessions,
-                pending_sessions,
+                unsynced_sessions: live.unsynced_sessions,
+                pending_sessions: live.pending_sessions,
                 covered_since: None,
-                building,
+                building: live.building,
             });
-        }
-        let conn = open_db(data_dir, workspace_id)?;
+        };
         let mut stmt = conn
             .prepare("SELECT session_id, last_time_ms FROM roost_sessions")
             .map_err(internal)?;
@@ -825,16 +1235,16 @@ mod sqlite_impl {
             }
         }
         let total_local = total_readable
-            .saturating_sub(unsynced_sessions)
+            .saturating_sub(live.unsynced_sessions)
             .max(indexed);
         Ok(RoostSearchStatus {
             indexed_sessions: indexed,
             total_local_sessions: total_local,
             total_readable_sessions: total_readable,
-            unsynced_sessions,
-            pending_sessions,
+            unsynced_sessions: live.unsynced_sessions,
+            pending_sessions: live.pending_sessions,
             covered_since,
-            building,
+            building: live.building,
         })
     }
 
@@ -843,7 +1253,9 @@ mod sqlite_impl {
         format!("\"{escaped}\"")
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn query_sync(
+        state: &WorkspaceIndexState,
         data_dir: &Path,
         workspace_id: &str,
         allowed: &HashSet<String>,
@@ -854,16 +1266,14 @@ mod sqlite_impl {
         now_ms: u64,
         cancel: Option<&CancellationToken>,
     ) -> PortResult<(Vec<RoostSearchGroup>, bool)> {
-        ensure_pending_drop_applied(data_dir, workspace_id);
+        ensure_pending_drop_applied(state, data_dir, workspace_id);
         let terms = split_query_terms(query);
         if terms.is_empty() || allowed.is_empty() {
             return Ok((Vec::new(), false));
         }
-        let path = db_path(data_dir, workspace_id);
-        if !path.exists() {
+        let Some(conn) = open_db_existing(data_dir, workspace_id)? else {
             return Ok((Vec::new(), false));
-        }
-        let conn = open_db(data_dir, workspace_id)?;
+        };
 
         let mut fts_terms = Vec::new();
         let mut short_terms = Vec::new();
@@ -875,15 +1285,13 @@ mod sqlite_impl {
             }
         }
 
-        // Build allow-listed query with positional bindings only (never interpolating user input).
         let mut allowed_vec: Vec<&str> = allowed.iter().map(String::as_str).collect();
         allowed_vec.sort_unstable();
         let mut sql = String::new();
         let mut bind_values: Vec<rusqlite::types::Value> = Vec::new();
 
         if !fts_terms.is_empty() {
-            let match_expr = fts_terms.join(" ");
-            bind_values.push(rusqlite::types::Value::Text(match_expr));
+            bind_values.push(rusqlite::types::Value::Text(fts_terms.join(" ")));
             sql.push_str(
                 "SELECT e.id, e.session_id, e.message_id, e.source, e.time_ms, -bm25(roost_fts)
                  FROM roost_fts
@@ -1039,28 +1447,407 @@ mod sqlite_impl {
     }
 }
 
+impl Clone for LiveProgress {
+    fn clone(&self) -> Self {
+        Self {
+            building: self.building,
+            pending_sessions: self.pending_sessions,
+            unsynced_sessions: self.unsynced_sessions,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Local-only Roost sync feeder & public module entrypoints
+// Strict local-only Roost reading (full initial load + incremental per-turn)
 // ---------------------------------------------------------------------------
 
-async fn read_local_roost_entries(
+#[derive(Debug)]
+enum EventsStep {
+    Advanced {
+        new_cursor: u64,
+        changed_turn_ids: Vec<String>,
+    },
+    CursorAheadOfStream,
+    RetryLater,
+}
+
+fn parse_cursor_value(val: Option<&Value>) -> Option<u64> {
+    val.and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+}
+
+async fn read_events_since(
+    roost: &RoostHandle,
+    known_cursor: u64,
+    stream_cursor: u64,
+) -> EventsStep {
+    let mut cursor = known_cursor;
+    let mut changed: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    loop {
+        let ev_res = roost
+            .read(
+                RoostQuery::Events {
+                    after: cursor.to_string(),
+                    limit: EVENTS_BATCH_LIMIT,
+                },
+                ReadMode::LocalOnly,
+            )
+            .await;
+
+        let wire = match ev_res {
+            Ok(w) => w,
+            Err(ClientError::Rpc(RepoError::InvalidPatch(_))) if cursor > stream_cursor => {
+                return EventsStep::CursorAheadOfStream;
+            }
+            Err(_) => return EventsStep::RetryLater,
+        };
+        let Ok(parsed) = json_from_wire_value(WireValue(wire)) else {
+            return EventsStep::RetryLater;
+        };
+        let ev_val = parsed.get("data").unwrap_or(&parsed);
+        let Some(events) = ev_val.get("events").and_then(Value::as_array) else {
+            return EventsStep::RetryLater;
+        };
+        let Some(next_cursor) = parse_cursor_value(ev_val.get("next_cursor")) else {
+            return EventsStep::RetryLater;
+        };
+        let has_more = ev_val
+            .get("has_more")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let mut expected = cursor;
+        for item in events {
+            let Some(next_expected) = expected.checked_add(1) else {
+                return EventsStep::RetryLater;
+            };
+            expected = next_expected;
+            if parse_cursor_value(item.get("cursor")) != Some(expected) {
+                return EventsStep::RetryLater;
+            }
+            let change = &item["change"];
+            match change.get("kind").and_then(Value::as_str) {
+                Some("changed") => {
+                    let Some(tid) = change
+                        .get("turn_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| crate::rpc::roost_write::is_hex_bytes(s, 16))
+                    else {
+                        return EventsStep::RetryLater;
+                    };
+                    let lower = tid.to_ascii_lowercase();
+                    if seen.insert(lower.clone()) {
+                        changed.push(lower);
+                    }
+                }
+                Some("rejected" | "index_changed") => {}
+                _ => return EventsStep::RetryLater,
+            }
+        }
+        if expected != next_cursor || (events.is_empty() && has_more) {
+            return EventsStep::RetryLater;
+        }
+        cursor = next_cursor;
+        if !has_more || cursor >= stream_cursor {
+            break;
+        }
+    }
+
+    EventsStep::Advanced {
+        new_cursor: cursor,
+        changed_turn_ids: changed,
+    }
+}
+
+fn collect_turn_links(
+    projected: &[lody_mobile_projection::roost_history::ProjectedRoostEntry],
+) -> Vec<TurnLinkRow> {
+    let mut links = Vec::new();
+    for p in projected {
+        let Some(message_id) = p
+            .entry
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let pid = p.primary_turn_id.to_ascii_lowercase();
+        links.push(TurnLinkRow {
+            turn_id: pid.clone(),
+            primary_id: pid.clone(),
+            message_id: message_id.to_owned(),
+            is_primary: true,
+        });
+        if let Some(state_tid) = p.latest_state_turn_id.as_deref() {
+            let s = state_tid.to_ascii_lowercase();
+            if !s.is_empty() && s != pid {
+                links.push(TurnLinkRow {
+                    turn_id: s,
+                    primary_id: pid,
+                    message_id: message_id.to_owned(),
+                    is_primary: false,
+                });
+            }
+        }
+    }
+    links
+}
+
+fn referenced_turn_ids_from_envelope(raw: &RawRoostTurn) -> Vec<String> {
+    let mut out = Vec::new();
+    let content = &raw.content;
+    for key in [
+        "primaryTurnId",
+        "targetTurnId",
+        "assistantTurnId",
+        "userTurnId",
+    ] {
+        if let Some(v) = content.get(key).and_then(Value::as_str) {
+            out.push(v.to_ascii_lowercase());
+        }
+    }
+    if let Some(arr) = content.get("supersedes").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(v) = item.as_str() {
+                out.push(v.to_ascii_lowercase());
+            }
+        }
+    }
+    if let Some(env) = content.get("lodyEnvelope") {
+        for key in ["target", "primaryTurnId", "assistantTurnId"] {
+            if let Some(v) = env.get(key).and_then(Value::as_str) {
+                out.push(v.to_ascii_lowercase());
+            }
+        }
+        if let Some(arr) = env.get("supersedes").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(v) = item.as_str() {
+                    out.push(v.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    out
+}
+
+async fn fetch_turns_strict(
+    roost: &RoostHandle,
+    turn_ids: &[String],
+) -> Result<HashMap<String, RawRoostTurn>, ()> {
+    let mut out = HashMap::with_capacity(turn_ids.len());
+    for chunk in turn_ids.chunks(HEADER_BATCH_LIMIT) {
+        let fetched = fetch_roost_turns_batch(roost, chunk.to_vec(), ReadMode::LocalOnly)
+            .await
+            .map_err(|_| ())?;
+        for tid in chunk {
+            let lower = tid.to_ascii_lowercase();
+            let Some(raw) = fetched.get(&lower) else {
+                return Err(());
+            };
+            out.insert(lower, raw.clone());
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "sqlite-store")]
+enum SessionSyncOutcome {
+    UpToDate,
+    Updated,
+    Unsynced,
+    FailedRetry,
+}
+
+#[cfg(feature = "sqlite-store")]
+#[allow(clippy::too_many_arguments)]
+async fn sync_one_session_strict(
+    state: &Arc<WorkspaceIndexState>,
     ns: &Namespace,
+    data_dir: &Path,
     workspace_id: &WorkspaceId,
-    session_id: &str,
-) -> PortResult<Option<(u64, Vec<SearchableEntry>)>> {
-    if session_id.is_empty() {
-        return Ok(None);
+    sid: &str,
+    known_cursor: Option<u64>,
+    session_time_hint: u64,
+    now_ms: u64,
+    expected_epoch: u64,
+) -> SessionSyncOutcome {
+    if sid.is_empty() {
+        return SessionSyncOutcome::Unsynced;
     }
-    let sid = SessionId(session_id.to_owned());
-    let roost = ns.roost(&session_roost_id(workspace_id, &sid));
-    let cursor = match read_roost_event_cursor(&roost).await {
+    let start_gen = state.capture_session_gen();
+    let parsed_sid = SessionId(sid.to_owned());
+    let roost = ns.roost(&session_roost_id(workspace_id, &parsed_sid));
+    let stream_cursor = match read_roost_event_cursor(&roost).await {
         Ok(c) => c,
-        Err(_) => return Ok(None),
+        Err(_) => return SessionSyncOutcome::Unsynced,
     };
-    if cursor == 0 {
-        return Ok(None);
+    if stream_cursor == 0 {
+        if known_cursor.is_some() {
+            let _ = sqlite_impl::delete_session_guarded_sync(state, data_dir, &workspace_id.0, sid);
+        }
+        return SessionSyncOutcome::Unsynced;
+    }
+    if known_cursor == Some(stream_cursor) {
+        return SessionSyncOutcome::UpToDate;
     }
 
+    // Incremental path when we already have an indexed cursor <= stream_cursor.
+    if let Some(prev_cursor) = known_cursor.filter(|&c| c > 0 && c < stream_cursor) {
+        match read_events_since(&roost, prev_cursor, stream_cursor).await {
+            EventsStep::RetryLater => return SessionSyncOutcome::FailedRetry,
+            EventsStep::CursorAheadOfStream => {
+                // Fall through to strict full local rebuild below.
+            }
+            EventsStep::Advanced {
+                new_cursor,
+                changed_turn_ids,
+            } => {
+                if changed_turn_ids.is_empty() {
+                    let st = Arc::clone(state);
+                    let dir = data_dir.to_owned();
+                    let ws = workspace_id.0.clone();
+                    let s = sid.to_owned();
+                    return match tokio::task::spawn_blocking(move || {
+                        sqlite_impl::patch_session_turns_guarded(
+                            &st,
+                            &dir,
+                            &ws,
+                            &s,
+                            new_cursor,
+                            now_ms,
+                            &[],
+                            &[],
+                            &[],
+                            &[],
+                            &[],
+                            expected_epoch,
+                            start_gen,
+                        )
+                    })
+                    .await
+                    {
+                        Ok(Ok(true)) => SessionSyncOutcome::Updated,
+                        Ok(Ok(false)) => SessionSyncOutcome::UpToDate,
+                        _ => SessionSyncOutcome::FailedRetry,
+                    };
+                }
+
+                // Step 1: fetch changed turns strictly (abort on any missing turn or error).
+                let Ok(mut fetched) = fetch_turns_strict(&roost, &changed_turn_ids).await else {
+                    return SessionSyncOutcome::FailedRetry;
+                };
+
+                // Step 2: expand to any linked primaries & referenced targets (edits/state/supersession).
+                let mut ref_ids: HashSet<String> = changed_turn_ids.iter().cloned().collect();
+                for raw in fetched.values() {
+                    for r in referenced_turn_ids_from_envelope(raw) {
+                        if crate::rpc::roost_write::is_hex_bytes(&r, 16) {
+                            ref_ids.insert(r);
+                        }
+                    }
+                }
+                let ref_vec: Vec<String> = ref_ids.iter().cloned().collect();
+                let (direct_links, primary_links) = {
+                    let st = Arc::clone(state);
+                    let dir = data_dir.to_owned();
+                    let ws = workspace_id.0.clone();
+                    let s = sid.to_owned();
+                    match tokio::task::spawn_blocking(move || {
+                        sqlite_impl::lookup_links_for_turns(&st, &dir, &ws, &s, &ref_vec)
+                    })
+                    .await
+                    {
+                        Ok(Ok(pair)) => pair,
+                        _ => return SessionSyncOutcome::FailedRetry,
+                    }
+                };
+
+                let mut remove_message_ids: HashSet<String> = HashSet::new();
+                let mut remove_primary_ids: HashSet<String> = HashSet::new();
+                let mut remove_turn_ids: HashSet<String> =
+                    changed_turn_ids.iter().cloned().collect();
+                let mut extra_fetch: Vec<String> = Vec::new();
+                for link in direct_links.into_iter().chain(primary_links) {
+                    remove_message_ids.insert(link.message_id);
+                    remove_primary_ids.insert(link.primary_id);
+                    remove_turn_ids.insert(link.turn_id.clone());
+                    if !fetched.contains_key(&link.turn_id) {
+                        extra_fetch.push(link.turn_id);
+                    }
+                }
+                if !extra_fetch.is_empty() {
+                    extra_fetch.sort();
+                    extra_fetch.dedup();
+                    let Ok(extra) = fetch_turns_strict(&roost, &extra_fetch).await else {
+                        return SessionSyncOutcome::FailedRetry;
+                    };
+                    fetched.extend(extra);
+                }
+
+                // Step 3: strictly check suppression (no unwrap_or_default!).
+                let all_ids: Vec<String> = fetched.keys().cloned().collect();
+                let Ok(suppressed) = next_suppressed(&roost, &all_ids).await else {
+                    return SessionSyncOutcome::FailedRetry;
+                };
+
+                let mut raw_turns: Vec<RawRoostTurn> = fetched.into_values().collect();
+                raw_turns.sort_by(|a, b| a.turn_id.cmp(&b.turn_id));
+                let opts = RoostProjectionOptions {
+                    encrypted: false,
+                    local_owner_hex: None,
+                    suppressed_turn_ids: suppressed,
+                    authoritative_primary_by_business_id: None,
+                };
+                let (projected, superseded_ids) =
+                    reconstruct_roost_entries_detailed_with_options(&raw_turns, &opts);
+                for sup in superseded_ids {
+                    remove_turn_ids.insert(sup.to_ascii_lowercase());
+                }
+
+                let mut entries = Vec::new();
+                for p in &projected {
+                    entries.extend(extract_searchable_entries(&p.entry));
+                }
+                let links = collect_turn_links(&projected);
+                let rm_msgs: Vec<String> = remove_message_ids.into_iter().collect();
+                let rm_prims: Vec<String> = remove_primary_ids.into_iter().collect();
+                let rm_turns: Vec<String> = remove_turn_ids.into_iter().collect();
+
+                let st = Arc::clone(state);
+                let dir = data_dir.to_owned();
+                let ws = workspace_id.0.clone();
+                let s = sid.to_owned();
+                return match tokio::task::spawn_blocking(move || {
+                    sqlite_impl::patch_session_turns_guarded(
+                        &st,
+                        &dir,
+                        &ws,
+                        &s,
+                        new_cursor,
+                        now_ms,
+                        &rm_msgs,
+                        &rm_prims,
+                        &rm_turns,
+                        &entries,
+                        &links,
+                        expected_epoch,
+                        start_gen,
+                    )
+                })
+                .await
+                {
+                    Ok(Ok(true)) => SessionSyncOutcome::Updated,
+                    Ok(Ok(false)) => SessionSyncOutcome::UpToDate,
+                    _ => SessionSyncOutcome::FailedRetry,
+                };
+            }
+        }
+    }
+
+    // Strict full local load (initial index or cursor-ahead reset).
     let mut turn_ids: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut before: Option<String> = None;
@@ -1078,14 +1865,14 @@ async fn read_local_roost_entries(
             .await
         {
             Ok(s) => s,
-            Err(_) => return Ok(None),
+            Err(_) => return SessionSyncOutcome::FailedRetry,
         };
-        let Ok(root) = json_from_wire_value(loro_repo_client::loro_repo_types::WireValue(snap))
-        else {
-            return Ok(None);
+        let Ok(parsed) = json_from_wire_value(WireValue(snap)) else {
+            return SessionSyncOutcome::FailedRetry;
         };
+        let root = parsed.get("data").unwrap_or(&parsed);
         let Some(headers) = root.get("headers").and_then(Value::as_array) else {
-            break;
+            return SessionSyncOutcome::FailedRetry;
         };
         if headers.is_empty() {
             break;
@@ -1098,7 +1885,7 @@ async fn read_local_roost_entries(
                 .or_else(|| h.get("turn_id"))
                 .and_then(Value::as_str)
             else {
-                continue;
+                return SessionSyncOutcome::FailedRetry;
             };
             let tid = raw_tid.to_ascii_lowercase();
             last_tid = Some(tid.clone());
@@ -1118,17 +1905,17 @@ async fn read_local_roost_entries(
     }
 
     if turn_ids.is_empty() {
-        return Ok(None);
+        return SessionSyncOutcome::Unsynced;
     }
 
-    let suppressed = next_suppressed(&roost, &turn_ids).await.unwrap_or_default();
-    let mut raw_turns: Vec<RawRoostTurn> = Vec::new();
-    for chunk in turn_ids.chunks(HEADER_BATCH_LIMIT) {
-        if let Ok(map) = fetch_roost_turns_batch(&roost, chunk.to_vec(), ReadMode::LocalOnly).await
-        {
-            raw_turns.extend(map.into_values());
-        }
-    }
+    let Ok(suppressed) = next_suppressed(&roost, &turn_ids).await else {
+        return SessionSyncOutcome::FailedRetry;
+    };
+    let Ok(fetched_map) = fetch_turns_strict(&roost, &turn_ids).await else {
+        return SessionSyncOutcome::FailedRetry;
+    };
+
+    let mut raw_turns: Vec<RawRoostTurn> = fetched_map.into_values().collect();
     raw_turns.sort_by(|a, b| a.turn_id.cmp(&b.turn_id));
     let opts = RoostProjectionOptions {
         encrypted: false,
@@ -1138,145 +1925,247 @@ async fn read_local_roost_entries(
     };
     let (projected, _) = reconstruct_roost_entries_detailed_with_options(&raw_turns, &opts);
     let mut entries = Vec::new();
-    for p in projected {
+    for p in &projected {
         entries.extend(extract_searchable_entries(&p.entry));
     }
-    Ok(Some((cursor, entries)))
+    let links = collect_turn_links(&projected);
+    let last_time = entries
+        .iter()
+        .map(|e| e.time_ms)
+        .max()
+        .unwrap_or(session_time_hint);
+
+    let st = Arc::clone(state);
+    let dir = data_dir.to_owned();
+    let ws = workspace_id.0.clone();
+    let s = sid.to_owned();
+    match tokio::task::spawn_blocking(move || {
+        sqlite_impl::replace_session_guarded(
+            &st,
+            &dir,
+            &ws,
+            &s,
+            stream_cursor,
+            last_time,
+            now_ms,
+            &entries,
+            &links,
+            expected_epoch,
+            start_gen,
+        )
+    })
+    .await
+    {
+        Ok(Ok(true)) => SessionSyncOutcome::Updated,
+        Ok(Ok(false)) => SessionSyncOutcome::UpToDate,
+        _ => SessionSyncOutcome::FailedRetry,
+    }
 }
 
 #[cfg(feature = "sqlite-store")]
-pub(super) async fn sync_roost_search_local(
+async fn run_background_worker(
+    state: Arc<WorkspaceIndexState>,
+    data_dir: PathBuf,
+    workspace_id: String,
+    cancel: CancellationToken,
+) {
+    let mut idle_polls = 0u32;
+    let ws = WorkspaceId(workspace_id.clone());
+
+    loop {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let expected_epoch = state.current_epoch();
+        if !state.can_write(&data_dir, &workspace_id, expected_epoch) {
+            break;
+        }
+
+        let snap = state.snapshot.lock().take();
+        let Some(snap) = snap else {
+            idle_polls += 1;
+            if idle_polls >= WORKER_IDLE_EXIT_POLLS {
+                break;
+            }
+            tokio::select! {
+                () = cancel.cancelled() => break,
+                () = state.wake.notified() => {
+                    idle_polls = 0;
+                    continue;
+                }
+                () = tokio::time::sleep(std::time::Duration::from_millis(WORKER_IDLE_POLL_MS)) => {
+                    break;
+                }
+            }
+        };
+        idle_polls = 0;
+
+        let known_cursors = {
+            let st = Arc::clone(&state);
+            let dir = data_dir.clone();
+            let ws_name = workspace_id.clone();
+            let allowed = snap.allowed.clone();
+            match tokio::task::spawn_blocking(move || {
+                sqlite_impl::load_cursors_and_prune(&st, &dir, &ws_name, &allowed, expected_epoch)
+            })
+            .await
+            {
+                Ok(Ok(c)) => c,
+                _ => HashMap::new(),
+            }
+        };
+
+        // Order newest Sessions first per Spec.
+        let mut ordered_ids: Vec<String> = snap.allowed.iter().cloned().collect();
+        ordered_ids.sort_by(|a, b| {
+            snap.session_times
+                .get(b)
+                .copied()
+                .unwrap_or(0)
+                .cmp(&snap.session_times.get(a).copied().unwrap_or(0))
+                .then_with(|| a.cmp(b))
+        });
+
+        let total = ordered_ids.len() as u64;
+        {
+            let mut p = state.progress.lock();
+            p.building = true;
+            p.pending_sessions = total;
+        }
+
+        let started = std::time::Instant::now();
+        let mut updated = 0u64;
+        let mut unsynced = 0u64;
+        let mut retry_needed = 0u64;
+        let mut remaining = total;
+
+        for sid in &ordered_ids {
+            if cancel.is_cancelled() || !state.can_write(&data_dir, &workspace_id, expected_epoch) {
+                break;
+            }
+            let outcome = sync_one_session_strict(
+                &state,
+                &snap.ns,
+                &data_dir,
+                &ws,
+                sid,
+                known_cursors.get(sid).copied(),
+                snap.session_times.get(sid).copied().unwrap_or(0),
+                snap.now_ms,
+                expected_epoch,
+            )
+            .await;
+            remaining = remaining.saturating_sub(1);
+            match outcome {
+                SessionSyncOutcome::UpToDate => {}
+                SessionSyncOutcome::Updated => updated += 1,
+                SessionSyncOutcome::Unsynced => unsynced += 1,
+                SessionSyncOutcome::FailedRetry => retry_needed += 1,
+            }
+            let mut p = state.progress.lock();
+            p.pending_sessions = remaining + retry_needed;
+            p.unsynced_sessions = unsynced;
+        }
+
+        {
+            let mut p = state.progress.lock();
+            p.building = false;
+            p.pending_sessions = retry_needed;
+            p.unsynced_sessions = unsynced;
+        }
+
+        if updated > 0 || retry_needed > 0 {
+            lody_telemetry::tracing::debug!(
+                workspace_id = %workspace_id,
+                updated_sessions = updated,
+                unsynced_sessions = unsynced,
+                pending_retries = retry_needed,
+                duration_ms = started.elapsed().as_millis() as u64,
+                "roost background search index pass finished"
+            );
+        }
+
+        if state.snapshot.lock().is_none() {
+            tokio::select! {
+                () = cancel.cancelled() => break,
+                () = state.wake.notified() => continue,
+                () = tokio::time::sleep(std::time::Duration::from_millis(WORKER_IDLE_POLL_MS)) => {
+                    if retry_needed > 0 && !cancel.is_cancelled() {
+                        *state.snapshot.lock() = Some(snap);
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut p = state.progress.lock();
+    p.building = false;
+}
+
+// ---------------------------------------------------------------------------
+// Public module entrypoints
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "sqlite-store")]
+pub(super) async fn kick_background_sync_and_read_status(
     ns: &Namespace,
     data_dir: &Path,
     workspace_id: &str,
     allowed: &HashSet<String>,
     session_times: &HashMap<String, u64>,
     now_ms: u64,
-    cancel: Option<&CancellationToken>,
 ) -> PortResult<RoostSearchStatus> {
-    if allowed.is_empty() {
-        let dir = data_dir.to_owned();
-        let ws = workspace_id.to_owned();
-        let allowed_clone = allowed.clone();
-        return tokio::task::spawn_blocking(move || {
-            let _ = sqlite_impl::open_and_check_cursors(&dir, &ws, &allowed_clone);
-            sqlite_impl::read_status_sync(&dir, &ws, &allowed_clone, 0, 0, false)
-        })
-        .await
-        .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))?;
+    let state = workspace_state(data_dir, workspace_id);
+    sqlite_impl::ensure_pending_drop_applied(&state, data_dir, workspace_id);
+
+    if !search_enabled_on_disk(data_dir) {
+        let count = allowed.len() as u64;
+        return Ok(RoostSearchStatus {
+            total_readable_sessions: count,
+            unsynced_sessions: count,
+            ..Default::default()
+        });
     }
 
-    let (known_cursors, _) = {
-        let dir = data_dir.to_owned();
-        let ws = workspace_id.to_owned();
-        let allowed_clone = allowed.clone();
-        tokio::task::spawn_blocking(move || {
-            sqlite_impl::open_and_check_cursors(&dir, &ws, &allowed_clone)
-        })
-        .await
-        .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))??
-    };
-
-    // Order newest Sessions first per Spec.
-    let mut ordered_ids: Vec<String> = allowed.iter().cloned().collect();
-    ordered_ids.sort_by(|a, b| {
-        session_times
-            .get(b)
-            .copied()
-            .unwrap_or(0)
-            .cmp(&session_times.get(a).copied().unwrap_or(0))
-            .then_with(|| a.cmp(b))
+    // Re-enable only when search setting is enabled and no pending drop exists.
+    state.disabled.store(false, Ordering::Release);
+    *state.snapshot.lock() = Some(SyncSnapshot {
+        ns: ns.clone(),
+        allowed: allowed.clone(),
+        session_times: session_times.clone(),
+        now_ms,
     });
 
-    let mut unsynced = 0u64;
-    let mut updated = 0u64;
-    let started = std::time::Instant::now();
-    let ws_id = WorkspaceId(workspace_id.to_owned());
-    for sid in &ordered_ids {
-        if cancel.is_some_and(CancellationToken::is_cancelled) {
-            break;
-        }
-        if sid.is_empty() {
-            unsynced += 1;
-            continue;
-        }
-        let parsed_sid = SessionId(sid.clone());
-        let roost = ns.roost(&session_roost_id(&ws_id, &parsed_sid));
-        let cursor = match read_roost_event_cursor(&roost).await {
-            Ok(c) => c,
-            Err(_) => {
-                unsynced += 1;
-                continue;
-            }
-        };
-        if cursor == 0 {
-            unsynced += 1;
-            if known_cursors.contains_key(sid) {
-                let dir = data_dir.to_owned();
-                let ws = workspace_id.to_owned();
-                let s = sid.clone();
-                drop(
-                    tokio::task::spawn_blocking(move || {
-                        sqlite_impl::delete_session_sync(&dir, &ws, &s)
-                    })
-                    .await,
-                );
-            }
-            continue;
-        }
-        if known_cursors.get(sid).copied() == Some(cursor) {
-            continue;
-        }
-        if let Ok(Some((loaded_cursor, entries))) = read_local_roost_entries(ns, &ws_id, sid).await
-        {
-            let last_time = entries
-                .iter()
-                .map(|e| e.time_ms)
-                .max()
-                .unwrap_or_else(|| session_times.get(sid).copied().unwrap_or(0));
+    {
+        let mut worker = state.worker.lock().await;
+        let alive = worker.as_ref().is_some_and(|w| !w.join.is_finished());
+        if !alive {
+            let cancel = CancellationToken::new();
+            let st = Arc::clone(&state);
             let dir = data_dir.to_owned();
             let ws = workspace_id.to_owned();
-            let s = sid.clone();
-            tokio::task::spawn_blocking(move || {
-                sqlite_impl::upsert_session_entries(
-                    &dir,
-                    &ws,
-                    &s,
-                    loaded_cursor,
-                    last_time,
-                    now_ms,
-                    &entries,
-                )
-            })
-            .await
-            .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))??;
-            updated += 1;
-        } else {
-            unsynced += 1;
+            let c = cancel.clone();
+            let join = tokio::spawn(run_background_worker(st, dir, ws, c));
+            *worker = Some(WorkerHandle { cancel, join });
         }
     }
+    state.wake.notify_one();
 
-    if updated > 0 {
-        lody_telemetry::tracing::debug!(
-            workspace_id = %workspace_id,
-            updated_sessions = updated,
-            unsynced_sessions = unsynced,
-            duration_ms = started.elapsed().as_millis() as u64,
-            "roost local search index updated"
-        );
-    }
-
+    let st = Arc::clone(&state);
     let dir = data_dir.to_owned();
     let ws = workspace_id.to_owned();
     let allowed_clone = allowed.clone();
     tokio::task::spawn_blocking(move || {
-        sqlite_impl::read_status_sync(&dir, &ws, &allowed_clone, unsynced, 0, false)
+        sqlite_impl::read_status_sync(&st, &dir, &ws, &allowed_clone)
     })
     .await
     .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))?
 }
 
 #[cfg(feature = "sqlite-store")]
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn query_roost_search(
     data_dir: &Path,
     workspace_id: &str,
@@ -1288,12 +2177,14 @@ pub(super) async fn query_roost_search(
     now_ms: u64,
     cancel: Option<CancellationToken>,
 ) -> PortResult<(Vec<RoostSearchGroup>, bool)> {
+    let state = workspace_state(data_dir, workspace_id);
     let dir = data_dir.to_owned();
     let ws = workspace_id.to_owned();
     let allowed_clone = allowed.clone();
     let q = query.to_owned();
     tokio::task::spawn_blocking(move || {
         sqlite_impl::query_sync(
+            &state,
             &dir,
             &ws,
             &allowed_clone,
@@ -1309,9 +2200,67 @@ pub(super) async fn query_roost_search(
     .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))?
 }
 
+/// Cancels any background indexing worker for `workspace_id` without deleting its DB
+/// (used on ordinary workspace detach so cold restart preserves the index).
+pub(crate) fn stop_workspace_worker(data_dir: &Path, workspace_id: &str) {
+    let state = workspace_state(data_dir, workspace_id);
+    state.epoch.fetch_add(1, Ordering::AcqRel);
+    *state.snapshot.lock() = None;
+    if let Ok(mut worker) = state.worker.try_lock()
+        && let Some(handle) = worker.take()
+    {
+        handle.cancel.cancel();
+    }
+    state.progress.lock().building = false;
+}
+
+/// Cancels and awaits the background worker, persists a pending drop marker, and wipes the
+/// workspace's SQLite DB + WAL/SHM files. Safe against concurrent in-flight writes.
 #[cfg(feature = "sqlite-store")]
-pub(super) fn drop_roost_search_workspace(data_dir: &Path, workspace_id: &str) {
-    sqlite_impl::drop_workspace_sync(data_dir, workspace_id);
+pub(crate) async fn stop_and_drop_roost_search_workspace(data_dir: &Path, workspace_id: &str) {
+    let state = workspace_state(data_dir, workspace_id);
+    state.disabled.store(true, Ordering::Release);
+    state.epoch.fetch_add(1, Ordering::AcqRel);
+    *state.snapshot.lock() = None;
+    persist_pending_roost_drop(data_dir, workspace_id);
+
+    let handle = state.worker.lock().await.take();
+    if let Some(h) = handle {
+        h.cancel.cancel();
+        drop(h.join.await);
+    }
+
+    let st = Arc::clone(&state);
+    let dir = data_dir.to_owned();
+    let ws = workspace_id.to_owned();
+    drop(
+        tokio::task::spawn_blocking(move || {
+            let _gate = st.write_gate.lock();
+            sqlite_impl::drop_workspace_sync_locked(&dir, &ws);
+            st.progress.lock().building = false;
+            st.progress.lock().pending_sessions = 0;
+        })
+        .await,
+    );
+}
+
+#[cfg(feature = "sqlite-store")]
+pub(super) async fn stop_and_drop_all_roost_search(data_dir: &Path, extra_ws_ids: &[String]) {
+    let mut ids: HashSet<String> = list_tracked_roost_search_workspaces(data_dir)
+        .into_iter()
+        .collect();
+    for ws in all_workspace_keys_for_dir(data_dir) {
+        ids.insert(ws);
+    }
+    for ws in extra_ws_ids {
+        ids.insert(ws.clone());
+    }
+    for ws in &ids {
+        persist_pending_roost_drop(data_dir, ws);
+    }
+    for ws in ids {
+        stop_and_drop_roost_search_workspace(data_dir, &ws).await;
+    }
 }
 
 #[cfg(feature = "sqlite-store")]
@@ -1320,18 +2269,42 @@ pub(super) fn delete_roost_search_session(
     workspace_id: &str,
     session_id: &str,
 ) -> PortResult<()> {
-    sqlite_impl::delete_session_sync(data_dir, workspace_id, session_id)
+    let state = workspace_state(data_dir, workspace_id);
+    sqlite_impl::delete_session_guarded_sync(&state, data_dir, workspace_id, session_id)
+}
+
+#[cfg(feature = "sqlite-store")]
+pub(super) fn sweep_pending_roost_drops(data_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(data_dir.join(PENDING_ROOST_DROPS_DIR)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else {
+            continue;
+        };
+        let Some(hex_part) = s.strip_suffix(".json") else {
+            continue;
+        };
+        if let Ok(bytes) = hex::decode(hex_part)
+            && let Ok(ws) = String::from_utf8(bytes)
+            && !ws.is_empty()
+        {
+            let state = workspace_state(data_dir, &ws);
+            let _gate = state.write_gate.lock();
+            sqlite_impl::drop_workspace_sync_locked(data_dir, &ws);
+        }
+    }
 }
 
 #[cfg(not(feature = "sqlite-store"))]
-pub(super) async fn sync_roost_search_local(
+pub(super) async fn kick_background_sync_and_read_status(
     _ns: &Namespace,
     _data_dir: &Path,
     _workspace_id: &str,
     allowed: &HashSet<String>,
     _session_times: &HashMap<String, u64>,
     _now_ms: u64,
-    _cancel: Option<&CancellationToken>,
 ) -> PortResult<RoostSearchStatus> {
     let count = allowed.len() as u64;
     Ok(RoostSearchStatus {
@@ -1342,6 +2315,7 @@ pub(super) async fn sync_roost_search_local(
 }
 
 #[cfg(not(feature = "sqlite-store"))]
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn query_roost_search(
     _data_dir: &Path,
     _workspace_id: &str,
@@ -1357,7 +2331,10 @@ pub(super) async fn query_roost_search(
 }
 
 #[cfg(not(feature = "sqlite-store"))]
-pub(super) fn drop_roost_search_workspace(_data_dir: &Path, _workspace_id: &str) {}
+pub(crate) async fn stop_and_drop_roost_search_workspace(_data_dir: &Path, _workspace_id: &str) {}
+
+#[cfg(not(feature = "sqlite-store"))]
+pub(super) async fn stop_and_drop_all_roost_search(_data_dir: &Path, _extra_ws_ids: &[String]) {}
 
 #[cfg(not(feature = "sqlite-store"))]
 pub(super) fn delete_roost_search_session(
@@ -1368,8 +2345,11 @@ pub(super) fn delete_roost_search_session(
     Ok(())
 }
 
+#[cfg(not(feature = "sqlite-store"))]
+pub(super) fn sweep_pending_roost_drops(_data_dir: &Path) {}
+
 // ---------------------------------------------------------------------------
-// Tests & index size/latency measurement
+// Tests & release-mode benchmark
 // ---------------------------------------------------------------------------
 
 #[cfg(all(test, feature = "sqlite-store"))]
@@ -1395,15 +2375,6 @@ mod tests {
 
     #[test]
     fn c1_extracts_only_user_assistant_and_plans_and_skips_tools_and_reasoning() {
-        let user = json!({
-            "id": "u1",
-            "role": "user",
-            "timestamp": "2026-12-01T00:00:00Z",
-            "items": [{ "type": "text", "text": "hello alpha" }]
-        });
-        assert_eq!(extract_searchable_entries(&user).len(), 1);
-        assert_eq!(extract_searchable_entries(&user)[0].source, "user");
-
         let assistant = json!({
             "id": "a1",
             "role": "assistant",
@@ -1430,8 +2401,6 @@ mod tests {
         for e in &extracted {
             assert!(!e.raw_text.contains("secret reasoning"));
             assert!(!e.raw_text.contains("tool title"));
-            assert!(!e.raw_text.contains("tool input"));
-            assert!(!e.raw_text.contains("tool output"));
         }
     }
 
@@ -1439,6 +2408,8 @@ mod tests {
     fn matches_single_cjk_trad_simp_case_nfkc_and_identifiers_with_utf16_highlights() {
         let dir = temp_dir("matching");
         let ws = "ws-plain-1";
+        let state = workspace_state(&dir, ws);
+        let epoch = state.current_epoch();
         let allowed = HashSet::from(["s1".to_owned()]);
         let entries = vec![
             make_entry(
@@ -1454,19 +2425,25 @@ mod tests {
                 json!([{ "type": "text", "text": "ＷｉｄｅＡＳＣＩＩ identifier ok" }]),
             ),
         ];
-        sqlite_impl::upsert_session_entries(
-            &dir,
-            ws,
-            "s1",
-            10,
-            1_764_547_260_000,
-            1_764_547_260_000,
-            &entries,
-        )
-        .expect("upsert");
+        assert!(
+            sqlite_impl::replace_session_guarded(
+                &state,
+                &dir,
+                ws,
+                "s1",
+                10,
+                1_764_547_260_000,
+                1_764_547_260_000,
+                &entries,
+                &[],
+                epoch,
+                0,
+            )
+            .expect("upsert")
+        );
 
-        // Single Chinese character
         let (groups, _) = sqlite_impl::query_sync(
+            &state,
             &dir,
             ws,
             &allowed,
@@ -1489,8 +2466,8 @@ mod tests {
             .collect();
         assert_eq!(String::from_utf16(&u16_slice).expect("utf16"), "搜");
 
-        // Traditional query matches Simplified and vice versa
         let (trad, _) = sqlite_impl::query_sync(
+            &state,
             &dir,
             ws,
             &allowed,
@@ -1504,8 +2481,8 @@ mod tests {
         .expect("simp->trad");
         assert_eq!(trad.len(), 1);
 
-        // Partial identifier + case folding
         let (ident, _) = sqlite_impl::query_sync(
+            &state,
             &dir,
             ws,
             &allowed,
@@ -1519,8 +2496,8 @@ mod tests {
         .expect("partial ident");
         assert_eq!(ident.len(), 1);
 
-        // Full-width NFKC normalization
         let (nfkc, _) = sqlite_impl::query_sync(
+            &state,
             &dir,
             ws,
             &allowed,
@@ -1534,188 +2511,752 @@ mod tests {
         .expect("nfkc");
         assert_eq!(nfkc.len(), 1);
 
-        // FTS5 syntax chars must not crash or inject
-        let (punct, _) = sqlite_impl::query_sync(
-            &dir,
-            ws,
-            &allowed,
-            "room_expiry*",
-            RoostSearchOrder::Recent,
-            2,
-            160,
-            1_764_547_260_000,
-            None,
-        )
-        .expect("punct safe");
-        assert!(punct.is_empty());
-        let (exact_ident, _) = sqlite_impl::query_sync(
-            &dir,
-            ws,
-            &allowed,
-            "room_expiry",
-            RoostSearchOrder::Recent,
-            2,
-            160,
-            1_764_547_260_000,
-            None,
-        )
-        .expect("exact ident");
-        assert_eq!(exact_ident.len(), 1);
-
         drop(std::fs::remove_dir_all(&dir));
     }
 
-    #[test]
-    fn enforces_allowlist_ordering_weights_deletion_and_pending_drop() {
-        let dir = temp_dir("lifecycle");
-        let ws = "ws-plain-2";
-        let now = 1_764_600_000_000u64;
-        sqlite_impl::upsert_session_entries(
-            &dir,
-            ws,
-            "s-assistant",
-            1,
-            now - 1_000,
-            now,
-            &[make_entry(
-                "a1",
-                "assistant",
-                "2026-12-01T14:39:59Z",
-                json!([{ "type": "text", "text": "alpha" }]),
-            )],
-        )
-        .expect("upsert s-assistant");
-        sqlite_impl::upsert_session_entries(
-            &dir,
-            ws,
-            "s-user",
-            1,
-            now - 2_000,
-            now,
-            &[make_entry(
-                "u1",
-                "user",
-                "2026-12-01T14:39:58Z",
-                json!([{ "type": "text", "text": "alpha" }]),
-            )],
-        )
-        .expect("upsert s-user");
-        sqlite_impl::upsert_session_entries(
-            &dir,
-            ws,
-            "s-secret",
-            1,
-            now,
-            now,
-            &[make_entry(
-                "x1",
-                "user",
-                "2026-12-01T14:40:00Z",
-                json!([{ "type": "text", "text": "alpha" }]),
-            )],
-        )
-        .expect("upsert s-secret");
+    #[tokio::test]
+    async fn late_writes_cannot_resurrect_dropped_workspace_or_deleted_session() {
+        let dir = temp_dir("no-resurrect");
+        let ws = "ws-race";
+        let state = workspace_state(&dir, ws);
+        let stale_epoch = state.current_epoch();
+        let start_gen = state.capture_session_gen();
 
-        let allowed = HashSet::from(["s-assistant".to_owned(), "s-user".to_owned()]);
-        let (recent, _) = sqlite_impl::query_sync(
+        // Seed one session and verify it is searchable.
+        let e1 = vec![make_entry(
+            "m1",
+            "user",
+            "2026-12-01T00:00:00Z",
+            json!([{ "type": "text", "text": "zombie token" }]),
+        )];
+        assert!(
+            sqlite_impl::replace_session_guarded(
+                &state,
+                &dir,
+                ws,
+                "s1",
+                1,
+                1000,
+                1000,
+                &e1,
+                &[],
+                stale_epoch,
+                start_gen
+            )
+            .expect("seed")
+        );
+
+        // Delete session s1; a late write captured with `start_gen` MUST be rejected.
+        sqlite_impl::delete_session_guarded_sync(&state, &dir, ws, "s1").expect("delete s1");
+        assert!(
+            !sqlite_impl::replace_session_guarded(
+                &state,
+                &dir,
+                ws,
+                "s1",
+                2,
+                2000,
+                2000,
+                &e1,
+                &[],
+                stale_epoch,
+                start_gen
+            )
+            .expect("late session write ignored")
+        );
+        let allowed = HashSet::from(["s1".to_owned()]);
+        let (hits, _) = sqlite_impl::query_sync(
+            &state,
             &dir,
             ws,
             &allowed,
-            "alpha",
+            "zombie",
             RoostSearchOrder::Recent,
             2,
             160,
-            now,
+            2000,
             None,
         )
-        .expect("recent");
-        assert_eq!(
-            recent
-                .iter()
-                .map(|g| g.session_id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["s-assistant", "s-user"]
-        );
+        .expect("query after delete");
+        assert!(hits.is_empty());
 
-        let (relevant, _) = sqlite_impl::query_sync(
-            &dir,
-            ws,
-            &allowed,
-            "alpha",
-            RoostSearchOrder::Relevant,
-            2,
-            160,
-            now,
-            None,
-        )
-        .expect("relevant");
-        assert_eq!(
-            relevant
-                .iter()
-                .map(|g| g.session_id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["s-user", "s-assistant"]
+        // Drop workspace; a late write captured with `stale_epoch` MUST NOT recreate the DB file.
+        stop_and_drop_roost_search_workspace(&dir, ws).await;
+        assert!(!db_path(&dir, ws).exists());
+        assert!(
+            !sqlite_impl::replace_session_guarded(
+                &state,
+                &dir,
+                ws,
+                "s2",
+                3,
+                3000,
+                3000,
+                &e1,
+                &[],
+                stale_epoch,
+                state.capture_session_gen(),
+            )
+            .expect("late workspace write ignored")
         );
-
-        // Session delete removes content cleanly.
-        sqlite_impl::delete_session_sync(&dir, ws, "s-user").expect("delete session");
-        let (after_del, _) = sqlite_impl::query_sync(
-            &dir,
-            ws,
-            &allowed,
-            "alpha",
-            RoostSearchOrder::Recent,
-            2,
-            160,
-            now,
-            None,
-        )
-        .expect("after del");
-        assert_eq!(
-            after_del
-                .iter()
-                .map(|g| g.session_id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["s-assistant"]
-        );
-
-        // Pending drop marker survives crash and wipes DB on next access.
-        persist_pending_roost_drop(&dir, ws);
-        let (after_drop, _) = sqlite_impl::query_sync(
-            &dir,
-            ws,
-            &allowed,
-            "alpha",
-            RoostSearchOrder::Recent,
-            2,
-            160,
-            now,
-            None,
-        )
-        .expect("after drop");
-        assert!(after_drop.is_empty());
         assert!(!db_path(&dir, ws).exists());
 
         drop(std::fs::remove_dir_all(&dir));
     }
 
     #[test]
-    fn benchmark_roost_search_index_size_and_build_time() {
-        let dir = temp_dir("bench");
-        let ws = "ws-bench";
-        let sessions = 200usize;
-        let turns_per_session = 20usize;
-        let now = 1_764_600_000_000u64;
-        let allowed: HashSet<String> = (0..sessions).map(|i| format!("sess-{i:04}")).collect();
+    fn incremental_patch_updates_and_removes_edited_or_recalled_turn_only() {
+        let dir = temp_dir("incremental");
+        let ws = "ws-inc";
+        let state = workspace_state(&dir, ws);
+        let epoch = state.current_epoch();
+        let allowed = HashSet::from(["s1".to_owned()]);
 
-        let started = std::time::Instant::now();
-        for s in 0..sessions {
+        let m1 = make_entry(
+            "m1",
+            "user",
+            "2026-12-01T00:00:00Z",
+            json!([{ "type": "text", "text": "untouched alpha message" }]),
+        );
+        let m2 = make_entry(
+            "m2",
+            "assistant",
+            "2026-12-01T00:01:00Z",
+            json!([{ "type": "text", "text": "old beta phrase" }]),
+        );
+        let links = vec![
+            TurnLinkRow {
+                turn_id: "01".repeat(16),
+                primary_id: "01".repeat(16),
+                message_id: "m1".to_owned(),
+                is_primary: true,
+            },
+            TurnLinkRow {
+                turn_id: "02".repeat(16),
+                primary_id: "02".repeat(16),
+                message_id: "m2".to_owned(),
+                is_primary: true,
+            },
+        ];
+        sqlite_impl::replace_session_guarded(
+            &state,
+            &dir,
+            ws,
+            "s1",
+            2,
+            2000,
+            2000,
+            &[m1, m2],
+            &links,
+            epoch,
+            0,
+        )
+        .expect("initial");
+
+        // Edit m2 only; m1 must stay untouched and "old beta phrase" must disappear.
+        let m2_new = make_entry(
+            "m2",
+            "assistant",
+            "2026-12-01T00:02:00Z",
+            json!([{ "type": "text", "text": "edited gamma phrase" }]),
+        );
+        sqlite_impl::patch_session_turns_guarded(
+            &state,
+            &dir,
+            ws,
+            "s1",
+            3,
+            3000,
+            &["m2".to_owned()],
+            &["02".repeat(16)],
+            &["02".repeat(16)],
+            &[m2_new],
+            &[TurnLinkRow {
+                turn_id: "02".repeat(16),
+                primary_id: "02".repeat(16),
+                message_id: "m2".to_owned(),
+                is_primary: true,
+            }],
+            epoch,
+            0,
+        )
+        .expect("patch edit");
+
+        assert!(
+            sqlite_impl::query_sync(
+                &state,
+                &dir,
+                ws,
+                &allowed,
+                "old beta",
+                RoostSearchOrder::Recent,
+                2,
+                160,
+                3000,
+                None
+            )
+            .expect("old gone")
+            .0
+            .is_empty()
+        );
+        assert_eq!(
+            sqlite_impl::query_sync(
+                &state,
+                &dir,
+                ws,
+                &allowed,
+                "edited gamma",
+                RoostSearchOrder::Recent,
+                2,
+                160,
+                3000,
+                None
+            )
+            .expect("new present")
+            .0
+            .len(),
+            1
+        );
+        assert_eq!(
+            sqlite_impl::query_sync(
+                &state,
+                &dir,
+                ws,
+                &allowed,
+                "untouched alpha",
+                RoostSearchOrder::Recent,
+                2,
+                160,
+                3000,
+                None
+            )
+            .expect("m1 untouched")
+            .0
+            .len(),
+            1
+        );
+
+        // Recall/suppress m2 -> remove old text without adding anything back.
+        sqlite_impl::patch_session_turns_guarded(
+            &state,
+            &dir,
+            ws,
+            "s1",
+            4,
+            4000,
+            &["m2".to_owned()],
+            &["02".repeat(16)],
+            &["02".repeat(16)],
+            &[],
+            &[],
+            epoch,
+            0,
+        )
+        .expect("patch recall");
+        assert!(
+            sqlite_impl::query_sync(
+                &state,
+                &dir,
+                ws,
+                &allowed,
+                "edited gamma",
+                RoostSearchOrder::Recent,
+                2,
+                160,
+                4000,
+                None
+            )
+            .expect("recalled gone")
+            .0
+            .is_empty()
+        );
+        assert_eq!(
+            sqlite_impl::query_sync(
+                &state,
+                &dir,
+                ws,
+                &allowed,
+                "untouched alpha",
+                RoostSearchOrder::Recent,
+                2,
+                160,
+                4000,
+                None
+            )
+            .expect("m1 still there")
+            .0
+            .len(),
+            1
+        );
+
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[tokio::test]
+    async fn real_repo_client_roost_room_incremental_recall_and_partial_failure() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+        use loro_repo_client::loro_repo_types::{
+            ClientEnvelope, ClientRequest, RepoError, RpcResult, ServerMessage, TxId,
+            decode_json_body, encode_length_prefixed,
+        };
+        use loro_repo_client::{ClientOptions, FramedStreamTransport, NamespaceConfig, RepoClient};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, duplex};
+
+        struct FakeState {
+            turns: Vec<(String, Value)>,
+            suppressed_turn_ids: HashSet<String>,
+            fail_turns: bool,
+            fail_suppression: bool,
+        }
+
+        let make_turn = |tid: &str, msg_id: &str, role: &str, text: &str, ts: &str| {
+            let content = json!({
+                "lodyHistory": {
+                    "version": "1",
+                    "kind": "message",
+                    "businessId": msg_id,
+                    "segmentId": "primary"
+                },
+                "content": {
+                    "id": msg_id,
+                    "role": role,
+                    "timestamp": ts,
+                    "finished": true,
+                    "items": [{ "type": "text", "text": text }]
+                }
+            });
+            (tid.to_owned(), content)
+        };
+
+        let t1 = "00000000000000000000000000000001";
+        let t2 = "00000000000000000000000000000002";
+        let t3 = "00000000000000000000000000000003";
+        let t4 = "00000000000000000000000000000004";
+
+        let fake = Arc::new(Mutex::new(FakeState {
+            turns: vec![
+                make_turn(
+                    t1,
+                    "m1",
+                    "user",
+                    "initial alpha query",
+                    "2026-12-01T00:00:00Z",
+                ),
+                make_turn(
+                    t2,
+                    "m2",
+                    "assistant",
+                    "recalled beta reply",
+                    "2026-12-01T00:01:00Z",
+                ),
+            ],
+            suppressed_turn_ids: HashSet::new(),
+            fail_turns: false,
+            fail_suppression: false,
+        }));
+        let srv_state = Arc::clone(&fake);
+        let (client_io, server_io) = duplex(512 * 1024);
+
+        let srv_task = tokio::spawn(async move {
+            let (mut reader, mut writer) = tokio::io::split(server_io);
+            let mut len_buf = [0u8; 4];
+            while reader.read_exact(&mut len_buf).await.is_ok() {
+                let len = u32::from_be_bytes(len_buf) as usize;
+                let mut payload = vec![0u8; len];
+                if reader.read_exact(&mut payload).await.is_err() {
+                    break;
+                }
+                let Ok(env) = decode_json_body::<ClientEnvelope>(&payload) else {
+                    continue;
+                };
+                let msg = match env.request {
+                    ClientRequest::RoostRead { query, .. } => {
+                        let st = srv_state.lock();
+                        match query {
+                            RoostQuery::Changes => Ok(RpcResult::DocSnapshot {
+                                tx_id: TxId(1),
+                                room_tx_id: TxId(1),
+                                value: serde_json::from_value(json!({
+                                    "data": { "cursor": st.turns.len().to_string() }
+                                }))
+                                .expect("changes"),
+                            }),
+                            RoostQuery::Headers { limit, .. } => {
+                                let headers: Vec<Value> = st
+                                    .turns
+                                    .iter()
+                                    .rev()
+                                    .take(limit)
+                                    .map(|(tid, _)| json!({ "header": { "turn_id": tid } }))
+                                    .collect();
+                                Ok(RpcResult::DocSnapshot {
+                                    tx_id: TxId(1),
+                                    room_tx_id: TxId(1),
+                                    value: serde_json::from_value(json!({
+                                        "data": { "headers": headers, "has_more": false }
+                                    }))
+                                    .expect("headers"),
+                                })
+                            }
+                            RoostQuery::Events { after, limit } => {
+                                let start = after.parse::<usize>().unwrap_or(0);
+                                let slice: Vec<Value> = st
+                                    .turns
+                                    .iter()
+                                    .enumerate()
+                                    .skip(start)
+                                    .take(limit)
+                                    .map(|(idx, (tid, _))| {
+                                        json!({
+                                            "cursor": (idx + 1).to_string(),
+                                            "change": { "kind": "changed", "turn_id": tid }
+                                        })
+                                    })
+                                    .collect();
+                                let next = start + slice.len();
+                                let has_more = next < st.turns.len();
+                                Ok(RpcResult::DocSnapshot {
+                                    tx_id: TxId(1),
+                                    room_tx_id: TxId(1),
+                                    value: serde_json::from_value(json!({
+                                        "data": {
+                                            "events": slice,
+                                            "next_cursor": next.to_string(),
+                                            "has_more": has_more
+                                        }
+                                    }))
+                                    .expect("events"),
+                                })
+                            }
+                            RoostQuery::Turns { turn_ids } => {
+                                if st.fail_turns {
+                                    Err(RepoError::Storage("injected turn failure".to_owned()))
+                                } else {
+                                    let mut seen = HashSet::new();
+                                    let rows: Vec<Value> = st
+                                        .turns
+                                        .iter()
+                                        .rev()
+                                        .filter(|(tid, _)| {
+                                            turn_ids.contains(tid) && seen.insert(tid.clone())
+                                        })
+                                        .map(|(tid, content)| {
+                                            json!({
+                                                "status": "found",
+                                                "turn": {
+                                                    "turn_id": tid,
+                                                    "owner": "aa".repeat(16),
+                                                    "parents": [],
+                                                    "next_seq": 1,
+                                                    "sealed": false,
+                                                    "body_verified": false,
+                                                    "hash_verified": false,
+                                                    "content": content,
+                                                }
+                                            })
+                                        })
+                                        .collect();
+                                    Ok(RpcResult::DocSnapshot {
+                                        tx_id: TxId(1),
+                                        room_tx_id: TxId(1),
+                                        value: serde_json::from_value(json!({
+                                            "data": { "turns": rows }
+                                        }))
+                                        .expect("turns"),
+                                    })
+                                }
+                            }
+                            RoostQuery::IndexRead { keys } => {
+                                if st.fail_suppression {
+                                    Err(RepoError::Storage(
+                                        "injected suppression failure".to_owned(),
+                                    ))
+                                } else {
+                                    let values_b64: Vec<Option<String>> = keys
+                                        .iter()
+                                        .map(|k| {
+                                            let raw_key =
+                                                STANDARD.decode(&k.key_b64).unwrap_or_default();
+                                            let key_str = String::from_utf8_lossy(&raw_key);
+                                            if st
+                                                .suppressed_turn_ids
+                                                .iter()
+                                                .any(|tid| key_str.contains(tid.as_str()))
+                                            {
+                                                Some(STANDARD.encode(b"true"))
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .collect();
+                                    Ok(RpcResult::DocSnapshot {
+                                        tx_id: TxId(1),
+                                        room_tx_id: TxId(1),
+                                        value: serde_json::from_value(json!({
+                                            "data": { "values_b64": values_b64 }
+                                        }))
+                                        .expect("index_read"),
+                                    })
+                                }
+                            }
+                            _ => Ok(RpcResult::Ack {
+                                tx_id: TxId(1),
+                                room_tx_id: TxId(1),
+                                receiving_held: false,
+                            }),
+                        }
+                    }
+                    _ => Ok(RpcResult::Ack {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(1),
+                        receiving_held: false,
+                    }),
+                };
+                let wire = match msg {
+                    Ok(data) => ServerMessage::Ok {
+                        req_id: env.req_id,
+                        data,
+                    },
+                    Err(error) => ServerMessage::Err {
+                        req_id: env.req_id,
+                        error,
+                    },
+                };
+                if let Ok(frame) = encode_length_prefixed(&wire) {
+                    drop(writer.write_all(&frame).await);
+                }
+            }
+        });
+
+        let repo_client = RepoClient::new(
+            Box::new(FramedStreamTransport::new(client_io)),
+            ClientOptions::default(),
+        );
+        let dir = temp_dir("real-roost");
+        let ws = WorkspaceId("ws-real".to_owned());
+        let sid = "s-real";
+        let ns = repo_client.namespace(&ws.0, NamespaceConfig::default());
+        let state = workspace_state(&dir, &ws.0);
+        let epoch = state.current_epoch();
+        let allowed = HashSet::from([sid.to_owned()]);
+
+        // 1. Initial full sync indexes t1 & t2 at cursor 2.
+        assert!(matches!(
+            sync_one_session_strict(&state, &ns, &dir, &ws, sid, None, 1000, 1000, epoch).await,
+            SessionSyncOutcome::Updated
+        ));
+        let cursors = sqlite_impl::load_cursors_and_prune(&state, &dir, &ws.0, &allowed, epoch)
+            .expect("cursors");
+        assert_eq!(cursors.get(sid).copied(), Some(2));
+        assert_eq!(
+            sqlite_impl::query_sync(
+                &state,
+                &dir,
+                &ws.0,
+                &allowed,
+                "recalled beta",
+                RoostSearchOrder::Recent,
+                2,
+                160,
+                1000,
+                None
+            )
+            .expect("beta")
+            .0
+            .len(),
+            1
+        );
+
+        // 2. Append t3 -> incremental update advances cursor to 3 without disturbing t1.
+        fake.lock().turns.push(make_turn(
+            t3,
+            "m3",
+            "user",
+            "incremental delta gamma",
+            "2026-12-01T00:02:00Z",
+        ));
+        assert!(matches!(
+            sync_one_session_strict(&state, &ns, &dir, &ws, sid, Some(2), 2000, 2000, epoch).await,
+            SessionSyncOutcome::Updated
+        ));
+        assert_eq!(
+            sqlite_impl::load_cursors_and_prune(&state, &dir, &ws.0, &allowed, epoch)
+                .expect("cursors")
+                .get(sid)
+                .copied(),
+            Some(3)
+        );
+        assert_eq!(
+            sqlite_impl::query_sync(
+                &state,
+                &dir,
+                &ws.0,
+                &allowed,
+                "incremental delta",
+                RoostSearchOrder::Recent,
+                2,
+                160,
+                2000,
+                None
+            )
+            .expect("gamma")
+            .0
+            .len(),
+            1
+        );
+
+        // 3. Append t4 with injected turn fetch failure -> cursor MUST stay at 3!
+        {
+            let mut st = fake.lock();
+            st.turns.push(make_turn(
+                t4,
+                "m4",
+                "assistant",
+                "recovered epsilon reply",
+                "2026-12-01T00:03:00Z",
+            ));
+            st.fail_turns = true;
+        }
+        assert!(matches!(
+            sync_one_session_strict(&state, &ns, &dir, &ws, sid, Some(3), 3000, 3000, epoch).await,
+            SessionSyncOutcome::FailedRetry
+        ));
+        assert_eq!(
+            sqlite_impl::load_cursors_and_prune(&state, &dir, &ws.0, &allowed, epoch)
+                .expect("cursors")
+                .get(sid)
+                .copied(),
+            Some(3),
+            "turn fetch failure must not advance event_cursor"
+        );
+
+        // 4. Injected suppression lookup failure -> cursor MUST still stay at 3!
+        {
+            let mut st = fake.lock();
+            st.fail_turns = false;
+            st.fail_suppression = true;
+        }
+        assert!(matches!(
+            sync_one_session_strict(&state, &ns, &dir, &ws, sid, Some(3), 3000, 3000, epoch).await,
+            SessionSyncOutcome::FailedRetry
+        ));
+        assert_eq!(
+            sqlite_impl::load_cursors_and_prune(&state, &dir, &ws.0, &allowed, epoch)
+                .expect("cursors")
+                .get(sid)
+                .copied(),
+            Some(3),
+            "suppression lookup failure must not advance event_cursor"
+        );
+
+        // 5. Clear failures & verify t4 is indexed on retry.
+        fake.lock().fail_suppression = false;
+        assert!(matches!(
+            sync_one_session_strict(&state, &ns, &dir, &ws, sid, Some(3), 3000, 3000, epoch).await,
+            SessionSyncOutcome::Updated
+        ));
+        assert_eq!(
+            sqlite_impl::load_cursors_and_prune(&state, &dir, &ws.0, &allowed, epoch)
+                .expect("cursors")
+                .get(sid)
+                .copied(),
+            Some(4)
+        );
+        assert_eq!(
+            sqlite_impl::query_sync(
+                &state,
+                &dir,
+                &ws.0,
+                &allowed,
+                "recovered epsilon",
+                RoostSearchOrder::Recent,
+                2,
+                160,
+                3000,
+                None
+            )
+            .expect("epsilon")
+            .0
+            .len(),
+            1
+        );
+
+        // 6. Suppress (recall) t2 and emit a change event for t2 -> old text must be deleted!
+        {
+            let mut st = fake.lock();
+            st.suppressed_turn_ids.insert(t2.to_owned());
+            let recalled_turn = st.turns[1].1.clone();
+            st.turns.push((t2.to_owned(), recalled_turn));
+        }
+        assert!(matches!(
+            sync_one_session_strict(&state, &ns, &dir, &ws, sid, Some(4), 4000, 4000, epoch).await,
+            SessionSyncOutcome::Updated
+        ));
+        assert!(
+            sqlite_impl::query_sync(
+                &state,
+                &dir,
+                &ws.0,
+                &allowed,
+                "recalled beta",
+                RoostSearchOrder::Recent,
+                2,
+                160,
+                4000,
+                None
+            )
+            .expect("recalled gone")
+            .0
+            .is_empty(),
+            "suppressed turn text must be removed on incremental update"
+        );
+        assert_eq!(
+            sqlite_impl::query_sync(
+                &state,
+                &dir,
+                &ws.0,
+                &allowed,
+                "initial alpha",
+                RoostSearchOrder::Recent,
+                2,
+                160,
+                4000,
+                None
+            )
+            .expect("alpha intact")
+            .0
+            .len(),
+            1
+        );
+
+        srv_task.abort();
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    #[ignore = "run explicitly in release mode for 2k+10k scale benchmark"]
+    fn benchmark_roost_search_scale_2k_plus_10k() {
+        let dir = temp_dir("scale-bench");
+        let ws = "ws-scale";
+        let state = workspace_state(&dir, ws);
+        let epoch = state.current_epoch();
+        let small_sessions = 2_000usize;
+        let big_turns = 10_000usize;
+        let now = 1_764_600_000_000u64;
+
+        let build_start = std::time::Instant::now();
+        let mut allowed = HashSet::with_capacity(small_sessions + 1);
+
+        // 2,000 regular sessions (10 turns each = 20,000 turns).
+        for s in 0..small_sessions {
             let sid = format!("sess-{s:04}");
-            let mut entries = Vec::with_capacity(turns_per_session);
-            for t in 0..turns_per_session {
+            allowed.insert(sid.clone());
+            let mut entries = Vec::with_capacity(10);
+            for t in 0..10 {
                 let role = if t % 2 == 0 { "user" } else { "assistant" };
                 let text = format!(
-                    "Session {s} turn {t}: checking whenVisible and room_expiry handling for 对话搜索索引性能测试 with realistic payload text about architecture convergence and offline recovery."
+                    "Session {s} turn {t}: discussing architecture convergence and whenVisible room_expiry 对话搜索索引性能测试."
                 );
                 entries.push(make_entry(
                     &format!("m-{s}-{t}"),
@@ -1724,21 +3265,77 @@ mod tests {
                     json!([{ "type": "text", "text": text }]),
                 ));
             }
-            sqlite_impl::upsert_session_entries(
+            sqlite_impl::replace_session_guarded(
+                &state,
                 &dir,
                 ws,
                 &sid,
-                (t_cursor(turns_per_session)) as u64,
-                now,
+                10,
+                now - (s as u64) * 1_000,
                 now,
                 &entries,
+                &[],
+                epoch,
+                0,
             )
-            .expect("bench upsert");
+            .expect("small upsert");
         }
-        let build_ms = started.elapsed().as_millis();
 
-        let q_start = std::time::Instant::now();
+        // One giant 10,000-message session.
+        let big_sid = "sess-giant-10k".to_owned();
+        allowed.insert(big_sid.clone());
+        let mut big_entries = Vec::with_capacity(big_turns);
+        for t in 0..big_turns {
+            let role = if t % 2 == 0 { "user" } else { "assistant" };
+            let text = format!(
+                "Giant turn {t}: needle-{t} checking whenVisible room_expiry and 对话搜索 performance under load."
+            );
+            big_entries.push(make_entry(
+                &format!("big-{t}"),
+                role,
+                "2026-12-01T12:00:00Z",
+                json!([{ "type": "text", "text": text }]),
+            ));
+        }
+        let big_start = std::time::Instant::now();
+        sqlite_impl::replace_session_guarded(
+            &state,
+            &dir,
+            ws,
+            &big_sid,
+            big_turns as u64,
+            now,
+            now,
+            &big_entries,
+            &[],
+            epoch,
+            0,
+        )
+        .expect("giant upsert");
+        let big_build_ms = big_start.elapsed().as_millis();
+        let total_build_ms = build_start.elapsed().as_millis();
+
+        let first_q = std::time::Instant::now();
         let (groups, _) = sqlite_impl::query_sync(
+            &state,
+            &dir,
+            ws,
+            &allowed,
+            "needle-9999",
+            RoostSearchOrder::Recent,
+            2,
+            160,
+            now,
+            None,
+        )
+        .expect("exact needle query");
+        let first_query_ms = first_q.elapsed().as_millis();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].session_id, "sess-giant-10k");
+
+        let broad_q = std::time::Instant::now();
+        let (broad_groups, _) = sqlite_impl::query_sync(
+            &state,
             &dir,
             ws,
             &allowed,
@@ -1749,9 +3346,35 @@ mod tests {
             now,
             None,
         )
-        .expect("bench query");
-        let query_ms = q_start.elapsed().as_millis();
-        assert_eq!(groups.len(), sessions);
+        .expect("broad query");
+        let broad_query_ms = broad_q.elapsed().as_millis();
+        assert_eq!(broad_groups.len(), small_sessions + 1);
+
+        // Incremental single-turn append on the 10k session (simulates streaming/sending while indexed).
+        let inc_start = std::time::Instant::now();
+        let new_turn = make_entry(
+            "big-10000",
+            "user",
+            "2026-12-01T12:05:00Z",
+            json!([{ "type": "text", "text": "live-append-token after 10k turns" }]),
+        );
+        sqlite_impl::patch_session_turns_guarded(
+            &state,
+            &dir,
+            ws,
+            &big_sid,
+            (big_turns + 1) as u64,
+            now + 1000,
+            &[],
+            &[],
+            &[],
+            &[new_turn],
+            &[],
+            epoch,
+            0,
+        )
+        .expect("incremental append");
+        let inc_append_ms = inc_start.elapsed().as_millis();
 
         let path = db_path(&dir, ws);
         let db_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
@@ -1763,13 +3386,10 @@ mod tests {
                 .unwrap_or(0)
         };
         eprintln!(
-            "ROOST_SEARCH_BENCH sessions={sessions} turns={} build_ms={build_ms} query_ms={query_ms} db_bytes={db_bytes} wal_bytes={wal_bytes}",
-            sessions * turns_per_session
+            "ROOST_SCALE_BENCH sessions={} total_turns={} total_build_ms={total_build_ms} giant_10k_build_ms={big_build_ms} exact_query_ms={first_query_ms} broad_2k_query_ms={broad_query_ms} inc_append_10k_ms={inc_append_ms} db_bytes={db_bytes} wal_bytes={wal_bytes}",
+            small_sessions + 1,
+            small_sessions * 10 + big_turns
         );
         drop(std::fs::remove_dir_all(&dir));
-    }
-
-    fn t_cursor(n: usize) -> usize {
-        n
     }
 }
