@@ -203,6 +203,14 @@ export function InviteMemberDialog({
     submit();
   };
 
+  const openBilling =
+    billingUiAvailable && onOpenBilling
+      ? () => {
+          onOpenChange(false);
+          onOpenBilling();
+        }
+      : undefined;
+
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Content>
@@ -299,7 +307,7 @@ export function InviteMemberDialog({
 
             <SeatCostNotice
               preview={seatPreview}
-              onOpenBilling={billingUiAvailable ? onOpenBilling : undefined}
+              onOpenBilling={openBilling}
               onRefresh={onRefreshSeatPreview}
               refreshing={refreshingSeatPreview}
             />
@@ -312,15 +320,8 @@ export function InviteMemberDialog({
           </Button>
           {memberLimitReached ? (
             hasAdminPermission &&
-            billingUiAvailable &&
-            onOpenBilling && (
-              <Button
-                size="small"
-                onClick={() => {
-                  onOpenChange(false);
-                  onOpenBilling();
-                }}
-              >
+            openBilling && (
+              <Button size="small" onClick={openBilling}>
                 <CreditCard {...stylex.props(styles.icon)} />
                 {t('workspace.invite.upgradeButton')}
               </Button>

@@ -26,6 +26,7 @@ import {
   lazy,
   Suspense,
   useCallback,
+  useDeferredValue,
   useEffect,
   useId,
   useLayoutEffect,
@@ -40,6 +41,7 @@ import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { Button } from '@lody/ui/button';
+import { Spinner } from '@lody/ui/spinner';
 import { Tabs } from '@lody/ui/tabs';
 import { Tooltip } from '@lody/ui/tooltip';
 import { useTranslation } from 'react-i18next';
@@ -115,6 +117,10 @@ const NARROW = '@container desktop-settings (max-width: 720px)';
 
 /** The close button's inset, equal from the top and the end of the right pane. */
 const CLOSE_INSET = space[2];
+
+/** A page that loads faster than this changes with no pending state in between. */
+const PENDING_DELAY = '300ms';
+const appear = stylex.keyframes({ from: { opacity: 0 }, to: { opacity: 1 } });
 
 const styles = stylex.create({
   srOnly: {
@@ -246,6 +252,22 @@ const styles = stylex.create({
     paddingBottom: space[6],
   },
   paneColumn: { marginInline: 'auto', maxWidth: '1024px' },
+  /** The previous page, kept in place while the selected one is still loading. */
+  paneStale: {
+    opacity: 0.5,
+    transitionProperty: 'opacity',
+    transitionDuration: '150ms',
+    transitionDelay: PENDING_DELAY,
+  },
+  panePending: {
+    display: 'flex',
+    justifyContent: 'center',
+    paddingBlock: space[6],
+    animationName: appear,
+    animationDuration: '150ms',
+    animationDelay: PENDING_DELAY,
+    animationFillMode: 'backwards',
+  },
 });
 /**
  * Desktop-only settings overlay. Mounted once at the app level (like the bug-report
@@ -312,6 +334,14 @@ function SettingsModalBody() {
 
   const activeTabConfig = visibleTabs.find((tab) => tab.id === activeTab) ?? visibleTabs[0];
   const resolvedActiveTab = activeTabConfig.id;
+  // A committed Suspense fallback blanks the pane for at least 300ms (React throttles the
+  // reveal), so a page whose code is not here yet renders in the deferred pass: until it is
+  // ready the pane keeps the previous page, or `null` when the dialog has just opened.
+  const deferredTab = useDeferredValue<SettingsTabId | null>(resolvedActiveTab, null);
+  const shownTab = peekSettingsPanel(resolvedActiveTab) ? resolvedActiveTab : deferredTab;
+  const shownTabConfig = visibleTabs.find((tab) => tab.id === shownTab) ?? activeTabConfig;
+  /** The previous page is standing in for one that is still loading. */
+  const stale = shownTab !== null && shownTab !== resolvedActiveTab;
   const selectTab = useCallback(
     (tabId: SettingsTabId) => {
       resetPlugin(null);
@@ -344,18 +374,18 @@ function SettingsModalBody() {
     if (paneViewportRef.current) {
       paneViewportRef.current.scrollTop = 0;
     }
-  }, [resolvedActiveTab, breadcrumbActive]);
-  const activeTabLabel = t(activeTabConfig.labelKey);
+  }, [shownTab, breadcrumbActive]);
+  const shownTabLabel = t(shownTabConfig.labelKey);
   const headerSlots = useMemo(
     () => ({
       actions: actionsSlot,
       lead: leadSlot,
       pane,
       breadcrumb: breadcrumbSlot,
-      parentLabel: activeTabLabel,
+      parentLabel: shownTabLabel,
       setBreadcrumbActive,
     }),
-    [actionsSlot, activeTabLabel, breadcrumbSlot, leadSlot, pane]
+    [actionsSlot, breadcrumbSlot, leadSlot, pane, shownTabLabel]
   );
 
   return (
@@ -421,7 +451,11 @@ function SettingsModalBody() {
                   <div {...stylex.props(styles.paneBody)}>
                     <ScrollArea viewportRef={paneViewportRef} {...stylex.props(styles.fill)}>
                       <div {...stylex.props(styles.paneInset)}>
-                        <div {...stylex.props(styles.paneColumn)}>
+                        <div
+                          {...stylex.props(styles.paneColumn, stale && styles.paneStale)}
+                          aria-busy={stale}
+                          inert={stale}
+                        >
                           <header {...stylex.props(styles.header)}>
                             <div {...stylex.props(styles.headerColumn)}>
                               <div {...stylex.props(styles.headerRow)}>
@@ -433,7 +467,7 @@ function SettingsModalBody() {
                                   />
                                   {!breadcrumbActive ? (
                                     <SettingsPaneTitle
-                                      tab={activeTabConfig}
+                                      tab={shownTabConfig}
                                       tabs={visibleTabs}
                                       onSelect={selectTab}
                                     />
@@ -445,7 +479,13 @@ function SettingsModalBody() {
                             </div>
                           </header>
                           <Suspense fallback={null}>
-                            <SettingsTabContent tabId={resolvedActiveTab} />
+                            {shownTab !== null ? (
+                              <SettingsTabContent tabId={shownTab} />
+                            ) : (
+                              <div {...stylex.props(styles.panePending)}>
+                                <Spinner size="small" />
+                              </div>
+                            )}
                           </Suspense>
                         </div>
                       </div>

@@ -20,6 +20,7 @@ import {
   type PromptShortcutIndexEntry,
 } from '@lody/shared/prompt-shortcuts';
 import { Plus, Trash2 } from 'lucide-react';
+import { Skeleton } from '@lody/ui/skeleton';
 import { Spinner } from '@lody/ui/spinner';
 import { getAllAgentConfigAtom } from '@/atoms/agents';
 import { cloudOperations } from '@/lib/cloud-api-operations';
@@ -562,7 +563,17 @@ export function PromptShortcutsList({
             title={t('settings.promptShortcuts.empty', 'No saved Prompts yet')}
             action={addButton}
           />
-        ) : null
+        ) : (
+          <div aria-hidden="true" {...stylex.props(settingsRecordsCard)}>
+            {[128, 184, 152].map((width, index) => (
+              <div key={width} {...stylex.props(surface.line, index > 0 && surface.lineRuled)}>
+                <div {...stylex.props(catalog.rowMain, styles.rowMain)}>
+                  <Skeleton width={width} height={12} />
+                </div>
+              </div>
+            ))}
+          </div>
+        )
       ) : (
         <div {...stylex.props(settingsRecordsCard)}>
           {sortedEntries.map((entry, index) => (
