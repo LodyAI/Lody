@@ -143,6 +143,9 @@ export class BotInboxSweep {
       );
     }
 
+    const snapshotUpdatedAt = new Map<string, number>(
+      list.map((card) => [card.id, card.updatedAt])
+    );
     const expiredResult = expireDueSnoozedCards(list, now);
     const resetResult = resetStalePriorities(expiredResult.cards, now, {
       archivedBotIds,
@@ -158,14 +161,28 @@ export class BotInboxSweep {
     let woken = 0;
     for (const card of pacingResult.cards) {
       if (!changedIds.has(card.id)) continue;
-      await upsertBotInboxCardInRepo(
+      let applied = false;
+      const expectedUpdatedAt = snapshotUpdatedAt.get(card.id);
+      const saved = await upsertBotInboxCardInRepo(
         this.deps.manager.repo,
         this.deps.workspaceId,
         this.deps.userId,
         card.id,
-        () => card
+        (latest) => {
+          if (!latest) return card;
+          if (
+            latest.status === 'resolved' ||
+            latest.status === 'closed' ||
+            (expectedUpdatedAt !== undefined && latest.updatedAt !== expectedUpdatedAt)
+          ) {
+            return latest;
+          }
+          applied = true;
+          return card;
+        }
       );
-      const snoozeAt = dueSnoozeAt.get(card.id);
+      if (!applied) continue;
+      const snoozeAt = dueSnoozeAt.get(saved.id);
       if (snoozeAt !== undefined) {
         try {
           const targetSessionId = card.sourceSessionId as SessionId;

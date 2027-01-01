@@ -8,6 +8,7 @@ import {
   BotActionToneSchema,
   type BotActionSpec,
 } from './bot-actions';
+import { isGenericInboxSettleAllowed } from './bot-inbox-domain';
 import {
   isPlainRecord,
   normalizeBoundedText,
@@ -809,6 +810,10 @@ export function applyAgentInboxMutation(
     patch.snoozeUntil !== undefined ||
     patch.automaticallyHeld !== undefined
   ) {
+    assertValid(
+      isGenericInboxSettleAllowed(existing),
+      'domain inbox cards cannot be snoozed or rescheduled by agent'
+    );
     const status = patch.status ?? next.status;
     assertValid(
       status === 'active' || status === 'snoozed',

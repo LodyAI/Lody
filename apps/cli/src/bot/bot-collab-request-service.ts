@@ -1122,17 +1122,8 @@ export class BotCollabRequestService {
               { id: 'draft', label: 'Draft first' },
               { id: 'decline', label: 'Decline' },
             ];
-        const next = existing
-          ? normalizeBotInboxCardDoc(
-              {
-                ...existing,
-                status: existing.status === 'snoozed' ? 'snoozed' : 'active',
-                title,
-                summary,
-                updatedAt: this.now(),
-              },
-              cardId
-            )
+        const createdCard = existing
+          ? undefined
           : createAgentInboxCardDoc({
               id: cardId,
               forUserId: this.deps.userId,
@@ -1148,15 +1139,47 @@ export class BotCollabRequestService {
               isBlocking: !isNotify,
               createdAt: req.createdAt,
             });
-        if (next) {
-          await upsertBotInboxCardInRepo(
-            this.deps.manager.repo,
-            this.deps.workspaceId,
-            this.deps.userId,
-            cardId,
-            () => next
-          );
-        }
+        await upsertBotInboxCardInRepo(
+          this.deps.manager.repo,
+          this.deps.workspaceId,
+          this.deps.userId,
+          cardId,
+          (latest) => {
+            if (latest) {
+              if (latest.status === 'resolved' || latest.status === 'closed') return latest;
+              return (
+                normalizeBotInboxCardDoc(
+                  {
+                    ...latest,
+                    status: latest.status === 'snoozed' ? 'snoozed' : 'active',
+                    title,
+                    summary,
+                    updatedAt: this.now(),
+                  },
+                  cardId
+                ) ?? latest
+              );
+            }
+            return (
+              createdCard ??
+              createAgentInboxCardDoc({
+                id: cardId,
+                forUserId: this.deps.userId,
+                botId: req.toBotId,
+                sourceSessionId,
+                kind: isNotify ? 'fyi' : 'approval',
+                title,
+                summary,
+                details: req.prompt.trim().slice(0, 250),
+                options,
+                subjectRef: `collab_request:${req.id}`,
+                priority: 20,
+                isBlocking: !isNotify,
+                createdAt: req.createdAt,
+              })
+            );
+          }
+        );
       }
       for (const card of Object.values(cards)) {
         if (!card.subjectRef?.startsWith('collab_request:')) continue;
@@ -1168,31 +1191,34 @@ export class BotCollabRequestService {
           (req && 'completedAt' in req ? req.completedAt : undefined) ??
           req?.updatedAt ??
           this.now();
-        const next = normalizeBotInboxCardDoc(
-          {
-            ...card,
-            status: req?.status === 'completed' ? 'resolved' : 'closed',
-            resolvedAt: settledAt,
-            updatedAt: this.now(),
-            resolution: {
-              settledBy: 'human',
-              status: req?.status ?? 'cancelled',
-              resolvedAt: settledAt,
-            },
-            snoozeUntil: undefined,
-            automaticallyHeld: undefined,
-          },
-          card.id
+        await upsertBotInboxCardInRepo(
+          this.deps.manager.repo,
+          this.deps.workspaceId,
+          this.deps.userId,
+          card.id,
+          (latest) => {
+            const target = latest ?? card;
+            if (target.status !== 'active' && target.status !== 'snoozed') return target;
+            return (
+              normalizeBotInboxCardDoc(
+                {
+                  ...target,
+                  status: req?.status === 'completed' ? 'resolved' : 'closed',
+                  resolvedAt: settledAt,
+                  updatedAt: this.now(),
+                  resolution: {
+                    settledBy: 'human',
+                    status: req?.status ?? 'cancelled',
+                    resolvedAt: settledAt,
+                  },
+                  snoozeUntil: undefined,
+                  automaticallyHeld: undefined,
+                },
+                target.id
+              ) ?? target
+            );
+          }
         );
-        if (next) {
-          await upsertBotInboxCardInRepo(
-            this.deps.manager.repo,
-            this.deps.workspaceId,
-            this.deps.userId,
-            card.id,
-            () => next
-          );
-        }
       }
     } catch (error) {
       this.deps.logger.debug(`[bot-collab] inbox card sync skipped: ${formatErrorMessage(error)}`);

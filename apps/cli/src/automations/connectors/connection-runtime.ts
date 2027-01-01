@@ -320,6 +320,7 @@ export interface BotConnectionRuntimeDeps {
  */
 export class BotConnectionRuntime {
   private readonly activeHandles = new Map<string, ConnectorConnectionHandle>();
+  private readonly connectionStartGen = new Map<string, number>();
   private readonly liveStatuses = new Map<string, BotConnectionRuntimeStatus>();
   private readonly upsertQueues = new Map<string, Promise<void>>();
   private readonly connectionLocks = new Map<string, Promise<void>>();
@@ -560,7 +561,14 @@ export class BotConnectionRuntime {
     );
   }
 
+  private nextConnectionGen(connectionId: string): number {
+    const next = (this.connectionStartGen.get(connectionId) ?? 0) + 1;
+    this.connectionStartGen.set(connectionId, next);
+    return next;
+  }
+
   private async stopConnectionHandle(connectionId: string): Promise<void> {
+    this.nextConnectionGen(connectionId);
     const handle = this.activeHandles.get(connectionId);
     if (handle) {
       this.activeHandles.delete(connectionId);
@@ -622,6 +630,7 @@ export class BotConnectionRuntime {
         return;
       }
 
+      const startGen = this.nextConnectionGen(row.id);
       const handle = await plugin.startConnection({
         connectionId: row.id,
         config,
@@ -637,13 +646,20 @@ export class BotConnectionRuntime {
           : {}),
         onInput: async (input) => await this.handleIncomingInput(row.id, input),
         onStatusChange: (status) => {
-          if (!this.lifecycle.isRunning) return;
+          if (!this.lifecycle.isRunning || this.connectionStartGen.get(row.id) !== startGen) {
+            return;
+          }
           this.liveStatuses.set(row.id, status);
           this.handleRuntimeStatusChange(row.id, status);
         },
       });
       const latestRow = this.lifecycle.isRunning ? this.getRow(row.id) : undefined;
-      if (!this.lifecycle.isRunning || !latestRow || !latestRow.enabled) {
+      if (
+        !this.lifecycle.isRunning ||
+        !latestRow ||
+        !latestRow.enabled ||
+        this.connectionStartGen.get(row.id) !== startGen
+      ) {
         await this.disposeHandleSafely(row.id, handle);
         return;
       }
@@ -721,7 +737,7 @@ export class BotConnectionRuntime {
   ): void {
     if (!this.lifecycle.isRunning) return;
     const existing = this.getRow(connectionId);
-    if (!existing) return;
+    if (!existing || !existing.enabled) return;
     const now = this.deps.now();
     if (status.state === 'connected') {
       const shouldBumpUpdatedAt =
@@ -996,6 +1012,16 @@ export class BotConnectionRuntime {
       };
 
       this.deps.connection.withImmediate(() => {
+        if (payload.enabled) {
+          this.assertNoAccountConflict({
+            botSessionId,
+            botId,
+            connectionId: resolvedConnectionId,
+            pluginId: payload.config.pluginId,
+            config: payload.config,
+            ...(remoteBotId ? { remoteBotId } : {}),
+          });
+        }
         this.deps.connection.raw
           .prepare(
             `INSERT INTO bot_connections (
@@ -1172,29 +1198,29 @@ export class BotConnectionRuntime {
     enabled: boolean
   ): Promise<SessionBotTriggersResponse> {
     this.assertNotDisposed();
-    return await this.lifecycle.track(
+    const run = () =>
       withKeyedLock(this.connectionLocks, connectionId, async () => {
         this.assertNotDisposed();
         const existing = this.requireOwnedConnection(connectionId, botSessionId, botId);
-        if (enabled) {
-          const config = parseConnectionConfig(
-            existing.config_json,
-            connectionId,
-            this.deps.logger
-          );
-          if (config) {
-            this.assertNoAccountConflict({
-              botSessionId,
-              botId,
-              connectionId,
-              pluginId: config.pluginId,
-              config,
-              ...(existing.remote_bot_id ? { remoteBotId: existing.remote_bot_id } : {}),
-            });
-          }
-        }
         const now = this.deps.now();
         this.deps.connection.withImmediate(() => {
+          if (enabled) {
+            const config = parseConnectionConfig(
+              existing.config_json,
+              connectionId,
+              this.deps.logger
+            );
+            if (config) {
+              this.assertNoAccountConflict({
+                botSessionId,
+                botId,
+                connectionId,
+                pluginId: config.pluginId,
+                config,
+                ...(existing.remote_bot_id ? { remoteBotId: existing.remote_bot_id } : {}),
+              });
+            }
+          }
           this.deps.connection.raw
             .prepare(
               `UPDATE bot_connections
@@ -1206,7 +1232,10 @@ export class BotConnectionRuntime {
         const updated = this.getRow(connectionId)!;
         await this.syncConnectionHandleUnlocked(updated);
         return this.snapshotResponse(botSessionId, botId, { connectionId });
-      })
+      });
+    const pluginId = enabled ? this.getRow(connectionId)?.plugin_id : undefined;
+    return await this.lifecycle.track(
+      pluginId ? withKeyedLock(this.upsertQueues, pluginId, run) : run()
     );
   }
 
@@ -1255,7 +1284,8 @@ export class BotConnectionRuntime {
   ): Promise<SessionBotTriggersResponse> {
     this.assertNotDisposed();
     return await this.lifecycle.track(
-      (async () => {
+      withKeyedLock(this.connectionLocks, connectionId, async () => {
+        this.assertNotDisposed();
         const existing = this.requireOwnedConnection(connectionId, botSessionId, botId);
         const outcome = confirmConnectionPairing(this.deps.connection, {
           connectionId,
@@ -1286,7 +1316,7 @@ export class BotConnectionRuntime {
             .catch(() => {});
         }
         return this.snapshotResponse(botSessionId, botId, { connectionId });
-      })()
+      })
     );
   }
 

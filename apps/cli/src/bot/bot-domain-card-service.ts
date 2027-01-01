@@ -75,6 +75,9 @@ export class BotDomainCardService {
       id,
       (existing) => {
         if (existing) {
+          if (existing.status === 'resolved' || existing.status === 'closed') {
+            return existing;
+          }
           return (
             normalizeBotInboxCardDoc(
               {
@@ -140,7 +143,10 @@ export class BotDomainCardService {
       this.deps.userId,
       id,
       (existing) => {
-        if (existing && (existing.status === 'active' || existing.status === 'snoozed')) {
+        if (existing) {
+          if (existing.status === 'resolved' || existing.status === 'closed') {
+            return existing;
+          }
           return (
             normalizeBotInboxCardDoc(
               {
@@ -189,6 +195,8 @@ export class BotDomainCardService {
           {
             ...existing,
             status: resolved ? 'resolved' : 'closed',
+            snoozeUntil: undefined,
+            automaticallyHeld: undefined,
             resolvedAt: now,
             updatedAt: now,
             resolution: {
@@ -229,6 +237,8 @@ export class BotDomainCardService {
           {
             ...existing,
             status: resolved ? 'resolved' : 'closed',
+            snoozeUntil: undefined,
+            automaticallyHeld: undefined,
             resolvedAt: now,
             updatedAt: now,
             resolution: {

@@ -271,6 +271,13 @@ describe('BotInboxService', () => {
     });
     expect(rejected.ok).toBe(false);
     expect(rejected.error).toMatch(/domain inbox cards/i);
+
+    await expect(
+      h.service.manage(
+        { action: 'snooze', itemId: permission.id, until: 5000 },
+        { sessionId, meta: h.meta, bot: null }
+      )
+    ).rejects.toThrow(/domain inbox cards/i);
   });
 
   it('rejects foreign owners and exposes the tool only to owner/background contexts', async () => {
