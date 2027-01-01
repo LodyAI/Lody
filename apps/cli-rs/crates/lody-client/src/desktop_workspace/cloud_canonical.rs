@@ -22,7 +22,9 @@ use crate::rpc::{
         ROOST_UPLOAD_ACK_TIMEOUT_MS, RoostSendTurnContext, meta_fields_mark_turn_retired,
         send_roost_direct_turn, send_roost_direct_turn_interrupting,
     },
-    turns_helpers::{append_mq_turn_doc_cas, publish_send_meta_cas},
+    turns_helpers::{
+        append_mq_turn_doc_cas, pause_unpaused_mq_items_doc_cas, publish_send_meta_cas,
+    },
 };
 use lody_mobile_projection::{
     ClearableString, ManageMessageQueueParams, ManageMessageQueueResult,
@@ -682,14 +684,68 @@ impl DesktopWindow {
             best_effort_feature_rpc(runtime, ws, &target_machine_id, "session/cancel", request)
                 .await;
         match result {
-            Ok(reply) => Ok(reply["type"] == "session/cancel_response"
-                && reply["sessionId"] == sid.0
-                && reply["success"] == true),
+            Ok(reply) => {
+                let confirmed = reply["type"] == "session/cancel_response"
+                    && reply["sessionId"] == sid.0
+                    && reply["success"] == true;
+                if confirmed {
+                    self.pause_plaintext_cloud_mq_after_stop(ws, sid, user)
+                        .await;
+                }
+                Ok(confirmed)
+            }
             Err(err) if err.kind == PortErrorKind::Timeout => Err(PortError::new(
                 PortErrorKind::Unavailable,
                 "cloud stop unconfirmed",
             )),
             Err(err) => Err(err),
+        }
+    }
+
+    /// Marks any unpaused legacy `mq` drafts as `paused = true` after a confirmed cloud Stop,
+    /// matching local `LocalQueueOp::PauseAfterStop` and legacy renderer Stop semantics.
+    async fn pause_plaintext_cloud_mq_after_stop(
+        &self,
+        ws: &WorkspaceId,
+        sid: &SessionId,
+        user: &UserId,
+    ) {
+        let runtime = self.runtime();
+        let Ok((ns, _catalog, sessions)) = runtime.connected_write_context(ws, &user.0).await
+        else {
+            return;
+        };
+        if !runtime.read_only_offline() && runtime.namespace_has_remote(ws) {
+            drop(read_session_doc_root_strict(runtime, &ns, ws, sid).await);
+        }
+        let doc = session_doc(&ns, sid);
+        match pause_unpaused_mq_items_doc_cas(&doc, ReadMode::LocalOnly).await {
+            Ok(Some(updated_doc)) => {
+                sessions.set_doc_value_and_flush(sid, updated_doc);
+                let doc_room = RoomKey::doc(crate::rooms::session_doc_id(sid));
+                drop(
+                    confirm_room_upload_bounded(
+                        runtime,
+                        &ns,
+                        ws,
+                        sid,
+                        &[doc_room],
+                        sessions.is_remote_configured(),
+                        ROOST_UPLOAD_ACK_TIMEOUT_MS,
+                    )
+                    .await,
+                );
+                drop(sessions.refresh_session(sid, false, true).await);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %ws.0,
+                    session_id = %sid.0,
+                    error = %err,
+                    "cloud canonical stop could not persist mq pause"
+                );
+            }
         }
     }
 
@@ -1300,7 +1356,319 @@ impl DesktopWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{PortError, PortErrorKind, is_active_turn, user_facing_cloud_input_error};
+    use super::{
+        DesktopWindow, PortError, PortErrorKind, PortResult, SessionId, UserId, WorkspaceId,
+        WorkspaceSecurityMode, is_active_turn, user_facing_cloud_input_error,
+    };
+    use crate::desktop_workspace::test_support::{
+        StubControlBackend, TestAccess, spawn_duplex_repo_server, test_server_profile,
+    };
+    use crate::e2ee::PlaintextStubE2eeEngine;
+    use crate::host_bridge::{ClientHostBridge, RemoteFeatureRpcReply, RemoteMachineRpcPort};
+    use crate::port::{ClientStartConfig, LodyClientPort};
+    use crate::rooms::wire_value_from_json;
+    use crate::runtime::LodyClientRuntime;
+    use async_trait::async_trait;
+    use lody_core::ServerId;
+    use lody_ports::{MachineId, VirtualClock};
+    use loro_repo_client::loro_repo_types::{
+        ClientRequest, FlockEntry, FlockKey, FlockReadPage, FlockStateEntry, RoomKey, RpcResult,
+        ServerMessage, TxId,
+    };
+    use parking_lot::Mutex;
+    use serde_json::{Value, json};
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    struct CancelTestRpc {
+        reply_success: Mutex<bool>,
+        calls: Mutex<Vec<(String, Value)>>,
+    }
+
+    #[async_trait]
+    impl RemoteMachineRpcPort for CancelTestRpc {
+        async fn send_feature_rpc(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _machine_id: &MachineId,
+            _request_id: &str,
+            method: &str,
+            params: Value,
+            _e2ee_intent: Option<String>,
+        ) -> PortResult<RemoteFeatureRpcReply> {
+            self.calls.lock().push((method.to_owned(), params.clone()));
+            let ok = *self.reply_success.lock();
+            Ok(RemoteFeatureRpcReply {
+                responder_device_id: "dev-1".to_owned(),
+                result: json!({
+                    "type": "session/cancel_response",
+                    "sessionId": params["sessionId"],
+                    "success": ok,
+                }),
+            })
+        }
+    }
+
+    struct CancelTestBridge {
+        rpc: Arc<CancelTestRpc>,
+    }
+
+    #[async_trait]
+    impl ClientHostBridge for CancelTestBridge {
+        async fn current_auth_token(&self, _server_id: &ServerId) -> PortResult<Option<String>> {
+            Ok(Some("tok-test".to_owned()))
+        }
+
+        fn remote_machine_rpc(&self) -> Option<&dyn RemoteMachineRpcPort> {
+            Some(self.rpc.as_ref())
+        }
+    }
+
+    fn apply_test_ops(doc: &mut Value, patch_val: &Value) {
+        let Some(ops) = patch_val.as_array() else {
+            return;
+        };
+        for op in ops {
+            if op.get("op").and_then(Value::as_str) == Some("set")
+                && let Some(path) = op.get("path").and_then(Value::as_array)
+                && path.len() == 3
+                && path[0].as_str() == Some("mq")
+                && let Some(idx) = path[1].as_u64().map(|n| n as usize)
+                && let Some(field) = path[2].as_str()
+                && let Some(val) = op.get("value")
+                && let Some(arr) = doc.get_mut("mq").and_then(Value::as_array_mut)
+                && let Some(obj) = arr.get_mut(idx).and_then(Value::as_object_mut)
+            {
+                obj.insert(field.to_owned(), val.clone());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn next_plaintext_cloud_stop_pauses_unpaused_mq_items_only_when_cancel_confirmed() {
+        let ws = WorkspaceId("ws-stop-pause".to_owned());
+        let sid = SessionId("sess-stop-pause".to_owned());
+        let user = UserId("user-1".to_owned());
+        let session_doc_id = format!("session-{}", sid.0);
+
+        let fk = |segs: &[&str]| -> FlockKey {
+            segs.iter()
+                .map(|s| wire_value_from_json(&json!(s)).unwrap())
+                .collect()
+        };
+        let meta_entries = vec![
+            FlockEntry {
+                key: fk(&["e", &session_doc_id]),
+                value: wire_value_from_json(&json!(true)).unwrap(),
+            },
+            FlockEntry {
+                key: fk(&["m", &session_doc_id, "id"]),
+                value: wire_value_from_json(&json!(sid.0)).unwrap(),
+            },
+            FlockEntry {
+                key: fk(&["m", &session_doc_id, "historyBackend"]),
+                value: wire_value_from_json(&json!("roost")).unwrap(),
+            },
+            FlockEntry {
+                key: fk(&["m", &session_doc_id, "machineId"]),
+                value: wire_value_from_json(&json!("machine-1")).unwrap(),
+            },
+            FlockEntry {
+                key: fk(&["m", &session_doc_id, "userId"]),
+                value: wire_value_from_json(&json!(user.0)).unwrap(),
+            },
+            FlockEntry {
+                key: fk(&["m", &session_doc_id, "processingUserMsgId"]),
+                value: wire_value_from_json(&json!("turn-active")).unwrap(),
+            },
+        ];
+        let session_root = Arc::new(Mutex::new((
+            1u64,
+            json!({
+                "meta": { "sessionId": sid.0, "queuePaused": false },
+                "history": [],
+                "mq": [
+                    { "userTurnId": "u-q1", "task": "first", "userId": user.0 },
+                    { "userTurnId": "u-q2", "task": "already paused", "userId": user.0, "paused": true },
+                    { "userTurnId": "u-q3", "task": "third", "userId": user.0, "paused": false }
+                ]
+            }),
+        )));
+
+        let sess_srv = Arc::clone(&session_root);
+        let sid_doc_key = RoomKey::doc(session_doc_id.clone());
+        let duplex = spawn_duplex_repo_server(128 * 1024, move |env, out_tx| {
+            let req_id = env.req_id;
+            let reply = match env.request {
+                ClientRequest::FlockScan { .. } => ServerMessage::Ok {
+                    req_id,
+                    data: RpcResult::FlockEntries {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(1),
+                        entries: meta_entries.clone(),
+                    },
+                },
+                ClientRequest::FlockScanPage { .. } => {
+                    let entries: Vec<FlockStateEntry> = meta_entries
+                        .iter()
+                        .map(|e| FlockStateEntry {
+                            key: e.key.clone(),
+                            value: e.value.clone(),
+                            deleted: false,
+                        })
+                        .collect();
+                    let examined_rows = entries.len();
+                    ServerMessage::Ok {
+                        req_id,
+                        data: RpcResult::FlockPage {
+                            tx_id: TxId(1),
+                            room_tx_id: TxId(1),
+                            page: FlockReadPage {
+                                entries,
+                                cursor: None,
+                                eof: true,
+                                examined_rows,
+                                examined_bytes: 0,
+                            },
+                        },
+                    }
+                }
+                ClientRequest::DocRead { room, .. } => {
+                    let (tx, val) = if room == sid_doc_key {
+                        let guard = sess_srv.lock();
+                        (guard.0, guard.1.clone())
+                    } else {
+                        (1u64, Value::Null)
+                    };
+                    ServerMessage::Ok {
+                        req_id,
+                        data: RpcResult::DocSnapshot {
+                            tx_id: TxId(tx),
+                            room_tx_id: TxId(tx),
+                            value: wire_value_from_json(&val).unwrap(),
+                        },
+                    }
+                }
+                ClientRequest::GetRemoteStatus { .. } => ServerMessage::Ok {
+                    req_id,
+                    data: RpcResult::RemoteStatusSnapshot {
+                        statuses: Vec::new(),
+                    },
+                },
+                ClientRequest::DocApplyPatch { room, patch, .. } if room == sid_doc_key => {
+                    let mut guard = sess_srv.lock();
+                    let patch_json = serde_json::to_value(&patch).unwrap();
+                    apply_test_ops(&mut guard.1, &patch_json);
+                    guard.0 += 1;
+                    let tx = guard.0;
+                    ServerMessage::Ok {
+                        req_id,
+                        data: RpcResult::Ack {
+                            tx_id: TxId(tx),
+                            room_tx_id: TxId(tx),
+                            receiving_held: false,
+                        },
+                    }
+                }
+                _ => ServerMessage::Ok {
+                    req_id,
+                    data: RpcResult::Ack {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(1),
+                        receiving_held: false,
+                    },
+                },
+            };
+            drop(out_tx.send(reply));
+        });
+
+        let e2ee = Arc::new(PlaintextStubE2eeEngine::new());
+        e2ee.seed_pin(ws.clone(), WorkspaceSecurityMode::Plaintext)
+            .expect("seed pin");
+        let rpc = Arc::new(CancelTestRpc {
+            reply_success: Mutex::new(false),
+            calls: Mutex::new(Vec::new()),
+        });
+        let mut profile = test_server_profile("inst-stop-pause", Some("http://127.0.0.1:19999"));
+        profile.discovery.capabilities.features =
+            lody_ports::CapabilitySet::new([super::PlatformCapability::CloudSync]);
+        let base_dir = std::env::temp_dir().join(format!(
+            "lody-cloud-stop-test-{}",
+            crate::util::random_uuid_v4().unwrap()
+        ));
+        std::fs::create_dir_all(&base_dir).unwrap();
+        let runtime = Arc::new(LodyClientRuntime::new(
+            duplex.repo_client,
+            Arc::new(StubControlBackend::new(profile.clone(), "user-1")),
+            Arc::new(CancelTestBridge {
+                rpc: Arc::clone(&rpc),
+            }),
+            e2ee,
+            Arc::new(VirtualClock::new(1_760_000_000_000)),
+        ));
+        runtime
+            .start(ClientStartConfig {
+                server_profile: profile,
+                base_data_dir: base_dir.clone(),
+                initial_workspace_id: Some(ws.clone()),
+                read_only_offline: false,
+            })
+            .await
+            .unwrap();
+        let access = Arc::new(TestAccess::allowing(
+            &user.0,
+            HashSet::from([sid.0.clone()]),
+            true,
+        ));
+        let window = Arc::new(DesktopWindow::with_test_access(
+            Arc::clone(&runtime),
+            Arc::new(|_| {}),
+            access,
+        ));
+        assert_eq!(window.next_plaintext_cloud_open(&ws).await.unwrap(), user);
+
+        // 1. Unconfirmed cancel (`success: false`) must NOT pause mq rows.
+        let unconfirmed = window
+            .next_plaintext_cloud_stop(&ws, &sid, &user, Some("machine-1"), "turn-active")
+            .await
+            .unwrap();
+        assert!(!unconfirmed);
+        {
+            let mq = session_root.lock().1["mq"].as_array().unwrap().clone();
+            assert_ne!(mq[0].get("paused"), Some(&json!(true)));
+            assert_eq!(mq[1].get("paused"), Some(&json!(true)));
+            assert_eq!(mq[2].get("paused"), Some(&json!(false)));
+        }
+
+        // 2. Confirmed cancel (`success: true`) must durably mark all unpaused mq rows paused=true.
+        *rpc.reply_success.lock() = true;
+        let confirmed = window
+            .next_plaintext_cloud_stop(&ws, &sid, &user, Some("machine-1"), "turn-active")
+            .await
+            .unwrap();
+        assert!(confirmed);
+        {
+            let mq = session_root.lock().1["mq"].as_array().unwrap().clone();
+            assert_eq!(
+                mq[0]["paused"],
+                json!(true),
+                "mq[0] must be paused after stop"
+            );
+            assert_eq!(mq[1]["paused"], json!(true), "mq[1] must stay paused");
+            assert_eq!(
+                mq[2]["paused"],
+                json!(true),
+                "mq[2] must be paused after stop"
+            );
+        }
+        let calls = rpc.calls.lock();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].0, "session/cancel");
+        assert_eq!(calls[1].1["pauseInbox"], json!(true));
+
+        drop(std::fs::remove_dir_all(&base_dir));
+        duplex.server_task.abort();
+    }
 
     #[test]
     fn stop_matches_user_and_assistant_turn_ids_only_for_the_active_turn() {
