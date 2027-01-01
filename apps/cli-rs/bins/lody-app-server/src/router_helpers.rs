@@ -264,7 +264,7 @@ pub(crate) mod next_wire {
     }
 
     pub(crate) fn port(e: PortError) -> Error {
-        lody_telemetry::tracing::debug!(kind=?e.kind,"Next local storage operation failed");
+        lody_telemetry::tracing::debug!(kind = ?e.kind, reason = %e.message, "Next local storage operation failed");
         match e.kind {
             PortErrorKind::Forbidden => Error::Unauthorized,
             PortErrorKind::InvalidInput => Error::InvalidRequest,

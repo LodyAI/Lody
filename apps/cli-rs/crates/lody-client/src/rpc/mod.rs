@@ -430,18 +430,44 @@ pub(crate) async fn load_session_meta_fields_cas(
     sid: &SessionId,
 ) -> PortResult<(TxId, BTreeMap<String, Value>)> {
     let doc_id = session_doc_id(sid);
-    let scan = scan_flock_room_all(runtime.repo_client(), ws, RoomKey::meta()).await?;
-    let meta_rows = map_to_flock_rows(&scan.rows);
-    if !session_present(&meta_rows, &doc_id) {
-        return Err(PortError::new(
-            PortErrorKind::NotFound,
-            format!("session_not_found: {}", sid.0),
-        ));
+    let e_prefix = crate::rooms::flock_key(&["e", &doc_id]);
+    let m_prefix = crate::rooms::flock_key(&["m", &doc_id]);
+    for _attempt in 0..8 {
+        let e_scan = crate::catalog_sync::scan_flock_room_prefix(
+            runtime.repo_client(),
+            ws,
+            RoomKey::meta(),
+            Some(e_prefix.clone()),
+        )
+        .await?;
+        let m_scan = crate::catalog_sync::scan_flock_room_prefix(
+            runtime.repo_client(),
+            ws,
+            RoomKey::meta(),
+            Some(m_prefix.clone()),
+        )
+        .await?;
+        if e_scan.room_tx_id != m_scan.room_tx_id {
+            continue;
+        }
+        let mut combined = e_scan.rows;
+        combined.extend(m_scan.rows);
+        let meta_rows = map_to_flock_rows(&combined);
+        if !session_present(&meta_rows, &doc_id) {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                format!("session_not_found: {}", sid.0),
+            ));
+        }
+        let fields: BTreeMap<String, Value> = doc_fields_from_meta(&meta_rows, &doc_id)
+            .into_iter()
+            .collect();
+        return Ok((m_scan.room_tx_id, fields));
     }
-    let fields: BTreeMap<String, Value> = doc_fields_from_meta(&meta_rows, &doc_id)
-        .into_iter()
-        .collect();
-    Ok((scan.room_tx_id, fields))
+    Err(PortError::new(
+        PortErrorKind::Conflict,
+        "session_meta_load_cas_retry_exhausted",
+    ))
 }
 
 /// Loads session `:meta` fields for `sid`, performing a strict bounded remote pull of
