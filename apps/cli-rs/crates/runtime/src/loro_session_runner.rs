@@ -2569,10 +2569,6 @@ impl LoroSessionRunner {
                     if slot.lock().ownership_lost {
                         break 'turn_exec;
                     }
-                    if settle_tid != turn_id && matches!(reason, TurnTerminalReason::Completed) {
-                        sink.persist_user_turn_outcome(turn_id, "handled", false)
-                            .await;
-                    }
                     let err_text = match &reason {
                         TurnTerminalReason::AgentFailed { code } => Some(code.clone()),
                         _ => None,

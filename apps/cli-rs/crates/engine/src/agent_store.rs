@@ -625,6 +625,7 @@ impl AgentStore {
                 v["updatedAt"] = json!(now);
                 if let Some(o) = v.as_object_mut() {
                     o.remove("failureCode");
+                    o.remove("failureDetail");
                 }
                 self.put("providerSetup", id, v);
                 return json!({"ok":true,"id":id});
@@ -1399,6 +1400,16 @@ impl LoroEngineHub {
                         } else {
                             json!("verification-failed")
                         };
+                        if let Some(detail) = op["failureDetail"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let capped: String = detail.chars().take(240).collect();
+                            v["failureDetail"] = json!(capped);
+                        } else if let Some(o) = v.as_object_mut() {
+                            o.remove("failureDetail");
+                        }
                     }
                     next.put("providerSetup", id, v);
                 }

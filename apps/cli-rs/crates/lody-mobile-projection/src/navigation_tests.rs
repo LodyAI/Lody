@@ -628,3 +628,78 @@ fn ten_thousand_session_projection_pages_and_locates_accurately() {
         .unwrap();
     assert_eq!(located.group_key, "settled");
 }
+
+#[test]
+fn bot_sessions_are_excluded_from_active_and_archive_navigation() {
+    let m = machines();
+    let human = NavSessionMeta::from_meta_map(
+        "s-human",
+        json!({
+            "machineId": "m-local",
+            "title": "Human task",
+            "userId": "u-me",
+            "status": "idle",
+            "createdAt": NOW_MS - HOUR_MS,
+            "lastMessageAt": NOW_MS - 1_000,
+        })
+        .as_object()
+        .unwrap(),
+    )
+    .unwrap();
+    let bot_active = NavSessionMeta::from_meta_map(
+        "s-bot-chat",
+        json!({
+            "machineId": "m-local",
+            "title": "Primary Bot",
+            "userId": "u-me",
+            "status": "idle",
+            "bot": { "version": 1, "botId": "bot:primary:ws_1:u-me" },
+            "createdAt": NOW_MS - HOUR_MS,
+            "lastMessageAt": NOW_MS - 500,
+        })
+        .as_object()
+        .unwrap(),
+    )
+    .unwrap();
+    let bot_archived = NavSessionMeta::from_meta_map(
+        "s-bot-archived",
+        json!({
+            "machineId": "m-local",
+            "title": "Old Bot",
+            "userId": "u-me",
+            "status": "idle",
+            "archived": true,
+            "bot": { "version": 1, "botId": "bot:primary:ws_1:u-me" },
+            "createdAt": NOW_MS - DAY_MS,
+            "lastMessageAt": NOW_MS - HOUR_MS,
+        })
+        .as_object()
+        .unwrap(),
+    )
+    .unwrap();
+
+    assert!(!human.is_bot_session);
+    assert!(bot_active.is_bot_session);
+    assert!(bot_archived.is_bot_session);
+
+    let sessions = vec![human, bot_active, bot_archived];
+    let active = NavigationProjection::build(
+        &input(&sessions, &[], &m),
+        &active_list(NavigationGroupBy::Status, "UTC"),
+    )
+    .unwrap();
+    assert!(active.locate("s-human", None).unwrap().is_some());
+    assert!(active.locate("s-bot-chat", None).unwrap().is_none());
+
+    let archive = NavigationProjection::build(
+        &input(&sessions, &[], &m),
+        &NavigationList::Archive {
+            scope: NavigationScope::Team,
+            project_group: String::new(),
+            search: None,
+            sort: ArchiveSort::UpdatedDesc,
+        },
+    )
+    .unwrap();
+    assert_eq!(archive.group("archive").unwrap().count, 0);
+}

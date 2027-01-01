@@ -15,6 +15,7 @@ mod e2ee_pairing_ipc;
 pub mod error_map;
 mod history_ipc;
 pub mod host;
+pub mod host_lease;
 pub mod ipc;
 mod local_workspaces_ipc;
 pub use local_workspaces_ipc::default_session_scope;

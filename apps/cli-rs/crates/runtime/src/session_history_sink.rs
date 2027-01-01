@@ -1,5 +1,6 @@
 mod interactions;
 pub(crate) mod permission_text;
+mod steer;
 mod worktree_script;
 
 use crate::parse_agent_config_record;

@@ -13,6 +13,7 @@ import { CodexResetForecastUsageRow } from '@/components/codex-reset/codex-reset
 import { Popover } from '@lody/ui/popover';
 import { Progress } from '@lody/ui/progress';
 import { Separator } from '@lody/ui/separator';
+import { Tooltip } from '@lody/ui/tooltip';
 import { formatCompactNumber } from '@/lib/format-compact-number';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import { colors } from '@lody/ui/tokens/colors.stylex';
@@ -207,6 +208,25 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
       : t('sessions.usage.openWithUsed', 'Open usage details, {{percent}}% used', {
           percent: roundedTriggerValue,
         });
+  const refreshingLabel = t('sessions.usage.refreshing', 'Refreshing usage…');
+  // The slot outlives each refresh so starting or finishing one never moves the content.
+  const refreshStatus = onRefreshQuota ? (
+    <span role="status" {...stylex.props(styles.refreshSlot)}>
+      {showRefreshFeedback ? (
+        <Tooltip.Root>
+          <Tooltip.Trigger
+            delay={250}
+            render={<span {...stylex.props(styles.refreshHoverTarget)} />}
+          >
+            <Spinner diameter="calc(var(--spacing) * 3)" label={null} />
+            <span {...stylex.props(styles.srOnly)}>{refreshingLabel}</span>
+          </Tooltip.Trigger>
+          <Tooltip.Content>{refreshingLabel}</Tooltip.Content>
+        </Tooltip.Root>
+      ) : null}
+    </span>
+  ) : null;
+  const contextRefreshStatus = hasRateLimitDetails ? null : refreshStatus;
 
   return (
     <>
@@ -306,8 +326,11 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
       >
         {isContextCompacting ? (
           <div {...stylex.props(styles.section)}>
-            <div {...stylex.props(styles.sectionLabel)}>
-              {t('sessions.usage.context', 'Context')}
+            <div {...stylex.props(styles.sectionHeader)}>
+              <span {...stylex.props(styles.sectionLabel)}>
+                {t('sessions.usage.context', 'Context')}
+              </span>
+              {contextRefreshStatus}
             </div>
             <div {...stylex.props(styles.compacting)}>
               <Spinner
@@ -320,6 +343,7 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
         ) : context ? (
           <UsageMeter
             label={t('sessions.usage.context', 'Context')}
+            status={contextRefreshStatus}
             value={context.usedPercentage}
             detail={`${formatCompactNumber(context.usedTokens, intlLocale)} / ${formatCompactNumber(
               context.contextWindow,
@@ -328,13 +352,16 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
           />
         ) : null}
 
-        {(context || isContextCompacting) && (hasRateLimitDetails || showRefreshFeedback) ? (
-          <Separator />
-        ) : null}
+        {(context || isContextCompacting) && hasRateLimitDetails ? <Separator /> : null}
 
         {hasRateLimitDetails ? (
           <div {...stylex.props(styles.section)}>
-            <div {...stylex.props(styles.sectionLabel, styles.truncate)}>{resolvedModelLabel}</div>
+            <div {...stylex.props(styles.sectionHeader)}>
+              <span {...stylex.props(styles.sectionLabel, styles.truncate)}>
+                {resolvedModelLabel}
+              </span>
+              {refreshStatus}
+            </div>
             {hasRateLimit ? (
               <div {...stylex.props(styles.meterList)}>
                 {rateLimitWindows.map((window, index) => (
@@ -389,12 +416,6 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
             ) : null}
           </div>
         ) : null}
-        {showRefreshFeedback ? (
-          <div role="status" {...stylex.props(styles.refreshInline)}>
-            <Spinner diameter="calc(var(--spacing) * 3)" aria-hidden="true" />
-            <span>{t('sessions.usage.refreshing', 'Refreshing usage…')}</span>
-          </div>
-        ) : null}
 
         {/* Codex only, and only while a forecast is in force: why the limits
           above may reset sooner than their own countdown suggests. */}
@@ -431,11 +452,13 @@ function UsageMeter({
   label,
   value,
   tone = 'normal',
+  status,
   detail,
 }: {
   label: string;
   value: number;
   tone?: QuotaTone;
+  status?: ReactNode;
   detail?: ReactNode;
 }) {
   const { t } = useTranslation();
@@ -449,6 +472,7 @@ function UsageMeter({
     <div {...stylex.props(styles.meter)} data-usage-tone={tone}>
       <div {...stylex.props(styles.meterRow)}>
         <span {...stylex.props(styles.meterLabel)}>{label}</span>
+        {status}
         <span
           {...stylex.props(
             styles.meterValue,
@@ -533,20 +557,39 @@ const styles = stylex.create({
     gap: themeSpace[2.5],
     minWidth: 0,
   },
+  sectionHeader: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
+    minWidth: 0,
+  },
   sectionLabel: {
     fontSize: text.captionSize,
     lineHeight: text.captionLeading,
     fontWeight: 560,
     color: colors.secondaryLabel,
   },
-  refreshInline: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: space[1.5],
-    fontSize: text.captionSize,
-    lineHeight: text.captionLeading,
+  refreshSlot: {
+    display: 'inline-flex',
+    flexShrink: 0,
+    width: 'calc(var(--spacing) * 3)',
+    height: 'calc(var(--spacing) * 3)',
     color: colors.secondaryLabel,
-    minWidth: 0,
+  },
+  refreshHoverTarget: {
+    display: 'inline-flex',
+    position: 'relative',
+    padding: '4px',
+    margin: '-4px',
+  },
+  srOnly: {
+    position: 'absolute',
+    width: 1,
+    height: 1,
+    overflow: 'hidden',
+    clipPath: 'inset(50%)',
+    whiteSpace: 'nowrap',
   },
   compacting: {
     display: 'flex',
@@ -590,6 +633,7 @@ const styles = stylex.create({
     fontVariantNumeric: 'tabular-nums',
   },
   meterLabel: {
+    flexGrow: 1,
     fontWeight: 500,
     color: colors.label,
     overflow: 'hidden',

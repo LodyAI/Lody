@@ -46,7 +46,17 @@ import {
 } from './bot-collab-shared';
 import { useRouter } from '@tanstack/react-router';
 import { useAtomValue } from 'jotai';
-import { Check, ChevronDown, ChevronRight, History } from 'lucide-react';
+import {
+  Check,
+  CheckCheck,
+  ChevronDown,
+  ChevronRight,
+  Eye,
+  Hand,
+  History,
+  MessagesSquare,
+} from 'lucide-react';
+import { StaticWorkingMark } from '@/ui/working-status-mark';
 import { useCallback, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { sessionLiveStatusesAtom } from '@/atoms/presence';
@@ -100,14 +110,14 @@ const styles = stylex.create({
     color: colors.label,
   },
   section: { display: 'flex', flexDirection: 'column', gap: space[1], minWidth: 0 },
-  // Same insets and lead column as a row, so headings and titles share one edge.
   headingRow: {
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: space[2],
     height: 28,
-    paddingInline: space[2],
+    paddingInlineStart: space[3],
+    paddingInlineEnd: space[2],
   },
   headingActions: {
     display: 'inline-flex',
@@ -127,7 +137,7 @@ const styles = stylex.create({
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
     fontWeight: 600,
-    color: colors.secondaryLabel,
+    color: colors.label,
     textAlign: 'start',
   },
   headingToggle: { cursor: 'pointer' },
@@ -135,19 +145,18 @@ const styles = stylex.create({
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
-    width: 24,
+    width: 16,
     flexShrink: 0,
-    color: colors.tertiaryLabel,
+    color: colors.secondaryLabel,
   },
   headingCount: {
     fontWeight: 500,
-    color: colors.tertiaryLabel,
+    color: colors.secondaryLabel,
     fontVariantNumeric: 'tabular-nums',
   },
-  dot: { width: 7, height: 7, borderRadius: radius.full },
-  dotWarning: { backgroundColor: colors.warning },
-  dotAccent: { backgroundColor: colors.accent },
-  dotSuccess: { backgroundColor: colors.success },
+  waiting: { color: colors.warning },
+  review: { color: colors.success },
+  messages: { color: colors.accent },
   collabTitle: { display: 'flex', alignItems: 'center', gap: space[1.5], minWidth: 0 },
   collabAvatar: {
     width: 16,
@@ -203,40 +212,16 @@ const BUCKET_LABELS: Record<BotTaskBoardBucket, [key: string, fallback: string]>
   accepted: ['bot.board.accepted', 'Accepted'],
 };
 
-type SectionTone = 'warning' | 'accent' | 'success';
-
-const BUCKET_TONES: Partial<Record<BotTaskBoardBucket, SectionTone>> = {
-  needsYou: 'warning',
-  working: 'accent',
-  review: 'success',
-};
-
-/** Fills a heading's lead column: a disclosure for folding sections, else a tone dot. */
-function SectionLead({
-  tone,
-  collapsed = null,
-}: {
-  tone?: SectionTone;
-  collapsed?: boolean | null;
-}) {
+function Disclosure({ collapsed }: { collapsed: boolean }) {
   const Chevron = collapsed ? ChevronRight : ChevronDown;
-  return (
-    <span {...stylex.props(styles.headingLead)} aria-hidden="true">
-      {collapsed !== null ? (
-        <Chevron size={14} />
-      ) : tone ? (
-        <span
-          {...stylex.props(
-            styles.dot,
-            tone === 'warning' && styles.dotWarning,
-            tone === 'accent' && styles.dotAccent,
-            tone === 'success' && styles.dotSuccess
-          )}
-        />
-      ) : null}
-    </span>
-  );
+  return <Chevron size={14} aria-hidden {...stylex.props(styles.headingLead)} />;
 }
+
+const BUCKET_ICONS = {
+  needsYou: <Hand size={14} strokeWidth={1.75} aria-hidden {...stylex.props(styles.waiting)} />,
+  working: <StaticWorkingMark />,
+  review: <Eye size={14} strokeWidth={1.75} aria-hidden {...stylex.props(styles.review)} />,
+};
 
 const DEFAULT_COLLAPSED_BUCKETS: Record<BotTaskBoardBucket, boolean> = {
   needsYou: false,
@@ -813,12 +798,12 @@ function BotTaskBoardCollabSection({
               ) : (
                 <Button
                   size="mini"
-                  variant={isActive ? 'secondary' : 'ghost'}
+                  variant="ghost"
                   disabled={isConfirming || isCancelling}
                   data-bot-task-board-collab-confirm={request.id}
                   onClick={() => runConfirm([item])}
                 >
-                  <Check size={11} aria-hidden="true" />
+                  <Check size={12} aria-hidden="true" />
                   {t('bot.collab.confirmAction', 'Confirm')}
                 </Button>
               )
@@ -845,7 +830,7 @@ function BotTaskBoardCollabSection({
     <section {...stylex.props(styles.section)} data-bot-task-board-collab="">
       <div {...stylex.props(styles.headingRow)}>
         <h3 {...stylex.props(styles.heading)}>
-          <SectionLead tone="accent" />
+          <MessagesSquare size={14} aria-hidden {...stylex.props(styles.messages)} />
           <span>{t('bot.collab.boardSectionTitle', 'Colleague messages')}</span>
           {activeItems.length > 0 ? (
             <span {...stylex.props(styles.headingCount)}>{activeItems.length}</span>
@@ -860,6 +845,7 @@ function BotTaskBoardCollabSection({
               data-bot-task-board-collab-confirm-all=""
               onClick={() => runConfirm(confirmableActiveItems)}
             >
+              <CheckCheck size={12} aria-hidden />
               {t('bot.collab.confirmAllAction', 'Confirm all')}
             </Button>
           ) : null}
@@ -901,7 +887,7 @@ function BotTaskBoardCollabSection({
           {activeItems.length > 0 ? (
             <div {...stylex.props(styles.headingRow)}>
               <span {...stylex.props(styles.heading)}>
-                <SectionLead />
+                <History size={14} aria-hidden />
                 {t('bot.collab.boardHistoryTitle', 'History')}
               </span>
               {onConfirmCollabItems ? (
@@ -1218,12 +1204,13 @@ export function BotTaskBoardView({
         const [key, fallback] = BUCKET_LABELS[bucket];
         const collapsible = bucket === 'accepted';
         const collapsed = collapsible && collapsedByBucket[bucket];
-        const acceptableSessionIds = rows.flatMap((row) =>
-          row.members.map((member) => member.session.id)
-        );
         const headingContent = (
           <>
-            <SectionLead tone={BUCKET_TONES[bucket]} collapsed={collapsible ? collapsed : null} />
+            {collapsible ? (
+              <Disclosure collapsed={collapsed} />
+            ) : (
+              <span {...stylex.props(styles.headingLead)}>{BUCKET_ICONS[bucket]}</span>
+            )}
             <span>{t(key, fallback)}</span>
             <span {...stylex.props(styles.headingCount)}>{rows.length}</span>
           </>
@@ -1250,18 +1237,9 @@ export function BotTaskBoardView({
                   headingContent
                 )}
               </h3>
-              {bucket === 'review' && onAcceptTasks && acceptableSessionIds.length > 1 ? (
-                <Button
-                  size="mini"
-                  variant="ghost"
-                  onClick={() => onAcceptTasks(acceptableSessionIds)}
-                >
-                  {t('bot.board.acceptAll', 'Accept all')}
-                </Button>
-              ) : null}
             </div>
             {collapsed ? null : (
-              <BotTaskBoardList needsYou={bucket === 'needsYou'}>
+              <BotTaskBoardList>
                 {rows.map((row) => (
                   <ProjectTaskRow
                     key={row.workItemId}
@@ -1295,7 +1273,7 @@ export function BotTaskBoardView({
                 onClick={() => setIgnoredCollapsed((prev) => !prev)}
                 {...stylex.props(styles.heading, styles.headingToggle)}
               >
-                <SectionLead collapsed={ignoredCollapsed} />
+                <Disclosure collapsed={ignoredCollapsed} />
                 <span>{t('bot.board.ignored', 'Ignored')}</span>
                 <span {...stylex.props(styles.headingCount)}>{ignoredRows.length}</span>
               </button>

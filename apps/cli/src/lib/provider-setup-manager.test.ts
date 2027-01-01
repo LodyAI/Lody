@@ -336,7 +336,11 @@ describe('ProviderSetupManager', () => {
     expect(readState(harness.flock).setup).toMatchObject({
       status: 'failed',
       failureCode,
+      failureDetail: expect.any(String),
     });
+    expect(
+      (readState(harness.flock).setup as { failureDetail?: string }).failureDetail
+    ).not.toContain('https://');
     harness.manager.stop();
   });
 
@@ -384,6 +388,7 @@ describe('ProviderSetupManager', () => {
     expect(readState(harness.flock).setup).toMatchObject({
       status: 'failed',
       failureCode: 'verification-failed',
+      failureDetail: 'The agent started but returned an empty model catalog.',
     });
     harness.manager.stop();
   });

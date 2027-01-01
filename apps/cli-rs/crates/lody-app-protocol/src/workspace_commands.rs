@@ -474,12 +474,18 @@ pub enum WorkspaceCatalogRow {
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        avatar_rev: Option<String>,
         bot_kind: BotKind,
         visibility: BotVisibility,
         owner_user_id: String,
         machine_id: String,
         #[serde(default)]
         is_archived: bool,
+        #[serde(default)]
+        created_at_ms: u64,
         updated_at_ms: u64,
         revision: u64,
     },
@@ -661,6 +667,10 @@ pub enum MachineFlockRow {
         machine_id: MachineId,
         provider: String,
         status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure_code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure_detail: Option<String>,
         updated_at_ms: u64,
         revision: u64,
     },
@@ -833,12 +843,16 @@ impl MachineFlockRow {
                 machine_id,
                 provider,
                 status,
+                failure_code,
+                failure_detail,
                 ..
             } => {
                 validate_id(id, WORKSPACE_CMD_MAX_ID_BYTES)?;
                 validate_id(&machine_id.0, WORKSPACE_CMD_MAX_ID_BYTES)?;
                 validate_id(provider, MAX_ACP_SHORT_BYTES)?;
-                validate_id(status, MAX_ACP_SHORT_BYTES)
+                validate_id(status, MAX_ACP_SHORT_BYTES)?;
+                validate_optional_id(failure_code.as_deref(), MAX_ACP_SHORT_BYTES)?;
+                validate_optional_label(failure_detail.as_deref(), MAX_ACP_DESC_BYTES)
             }
             Self::RateLimit {
                 id,
@@ -2135,6 +2149,8 @@ mod tests {
             machine_id: MachineId("m-1".into()),
             provider: "claude".into(),
             status: "verifying".into(),
+            failure_code: None,
+            failure_detail: None,
             updated_at_ms: 100,
             revision: 2,
         };

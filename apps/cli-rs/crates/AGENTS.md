@@ -1,0 +1,19 @@
+# Rust crates
+
+`CLAUDE.md` is a symlink to this file. Edit `AGENTS.md` only.
+
+## Session inputs
+
+- Interrupt & Send binds the observed assistant before admission, then cancels with
+  `pauseInbox: false`. Preserve ordinary queue IDs. Give paused drafts fresh IDs when
+  reissuing them.
+- Record legacy plaintext Steer attempts before calling the Agent. Honor the same receipt
+  during replay, history dispatch and queue promotion. Only confirmed non-delivery permits
+  ordinary fallback.
+- [Queued RPCs](../README.md#queued-turns-and-stop) wake stored drafts. Never replay RPC
+  copies. After Stop, match IDs during promotion.
+- Cross-machine MCP writes the follow-up to the shared queue first. Only the initial
+  submission may publish a matching `cancelRequest` and `lastCanceledTurn` after successful
+  sync, and only on machines supporting `sessionCancelPolicy`. Recovery never targets a
+  later turn. An `interrupt_requested` receipt confirms publication. Completion requires
+  separate evidence.

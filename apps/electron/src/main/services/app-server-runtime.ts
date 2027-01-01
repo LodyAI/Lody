@@ -862,7 +862,16 @@ export class AppServerRuntime {
           'LODY_SERVER_URL',
           'SITE_URL',
           'LODY_LORO_STREAMS_BASE_URL',
-          'LODY_DESKTOP_SELFHOST_ORIGIN'
+          'LODY_DESKTOP_SELFHOST_ORIGIN',
+          // Only this desktop may lend its Host lease, and only through the overrides below.
+          'LODY_HOST_LEASE_INSTANCE_ID',
+          'LODY_HOST_LEASE_PID',
+          'LODY_DAEMON_SUPERVISED',
+          'LODY_ELECTRON_BOOTSTRAP',
+          'LODY_SUPERVISOR_CONTRACT',
+          'LODY_SUPERVISOR_INSTANCE_ID',
+          'LODY_SUPERVISOR_PID',
+          'LODY_SUPERVISOR_TOKEN'
         ]) {
           delete spawnEnv[key]
         }

@@ -527,6 +527,8 @@ export interface MobileSelfhostServerOptions {
   httpOnly?: boolean;
   splitOrigins?: boolean;
   splitStreams?: boolean;
+  iosWebView?: boolean;
+  iosPeerPort?: number;
   certDir?: string;
   readyFile?: string;
   rustBin?: string;
@@ -550,6 +552,7 @@ export interface MobileSelfhostReadyInfo {
   siteUrl: string;
   workerUrl: string;
   streamsUrl?: string;
+  iosPeerPort?: number;
   httpsOrigin: string;
   wsOrigin: string;
   caCertPath: string | null;
@@ -609,17 +612,24 @@ function isTrustedAuthOrigin(origin: string | undefined): boolean {
   );
 }
 
-function applyCorsHeaders(req: IncomingMessage, res: ServerResponse): void {
+function applyCorsHeaders(req: IncomingMessage, res: ServerResponse, iosStreams: boolean): void {
   const origin = req.headers.origin?.trim();
   res.setHeader('Vary', 'Origin');
-  if (!origin || !isAllowedOrigin(origin)) return;
+  // The bundled WKWebView loads local HTML with https://lody.ai as its base.
+  // Only opt-in loopback Streams requests use that origin, without cookies.
+  const webView =
+    iosStreams &&
+    origin === 'https://lody.ai' &&
+    URL.parse(req.url ?? '/', 'https://127.0.0.1')?.pathname.startsWith('/ds/');
+  if (!origin || (!webView && !isAllowedOrigin(origin))) return;
   res.setHeader('Access-Control-Allow-Origin', origin);
-  res.setHeader('Access-Control-Allow-Credentials', 'true');
+  if (!webView) res.setHeader('Access-Control-Allow-Credentials', 'true');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS');
   res.setHeader(
     'Access-Control-Allow-Headers',
     [
       'Authorization',
+      ...(webView ? ['X-Loro-Client', 'X-Loro-Context'] : []),
       'Content-Type',
       'Accept',
       'Cookie',
@@ -873,6 +883,25 @@ export async function startMobileSelfhostServer(
   if (options.splitOrigins && (httpOnly || advertised || host !== DEFAULT_HOST)) {
     throw new Error('--split-origins requires direct HTTPS on 127.0.0.1');
   }
+  if (options.iosWebView && (httpOnly || advertised || host !== DEFAULT_HOST)) {
+    throw new Error('--ios-webview requires direct HTTPS on 127.0.0.1');
+  }
+  const { iosPeerPort } = options;
+  if (
+    iosPeerPort !== undefined &&
+    (!options.iosWebView ||
+      options.splitOrigins ||
+      !Number.isInteger(iosPeerPort) ||
+      iosPeerPort < 1024 ||
+      iosPeerPort > 65535 ||
+      iosPeerPort === options.port)
+  ) {
+    throw new Error(
+      '--ios-peer-port requires --ios-webview and a separate unprivileged port on a single origin'
+    );
+  }
+  const peerHost = iosPeerPort ? '127.0.0.1:' + iosPeerPort : undefined;
+  const peerOrigin = peerHost && 'https://' + peerHost;
   const portlessCa =
     httpOnly && advertised
       ? resolve(process.env.PORTLESS_CA_CERT || join(homedir(), '.portless', 'ca.pem'))
@@ -1301,6 +1330,8 @@ export async function startMobileSelfhostServer(
     let workerOrigin = '';
     let streamsOrigin = '';
     let internalHttpOrigin = '';
+    const iosStreamsOrigin = (origin: string) =>
+      options.iosWebView === true && (origin === workerOrigin || origin === peerOrigin);
 
     const resolvePublicOriginForReq = (req?: IncomingMessage): string => {
       const header = req?.headers['x-lody-public-origin'];
@@ -3207,7 +3238,7 @@ export async function startMobileSelfhostServer(
           delete outHeaders['access-control-allow-methods'];
           delete outHeaders['access-control-allow-headers'];
           delete outHeaders['access-control-expose-headers'];
-          applyCorsHeaders(req, res);
+          applyCorsHeaders(req, res, iosStreamsOrigin(callerOrigin));
           res.writeHead(upstream.statusCode ?? 502, outHeaders);
           upstream.on('error', () => res.destroy());
           upstream.pipe(res);
@@ -3217,7 +3248,7 @@ export async function startMobileSelfhostServer(
       forward.on('error', (err) => {
         recordError(req.url ?? '/', err);
         if (!res.headersSent) {
-          applyCorsHeaders(req, res);
+          applyCorsHeaders(req, res, iosStreamsOrigin(callerOrigin));
           sendJson(res, 502, { error: 'upstream_error' });
         } else {
           res.destroy();
@@ -3280,7 +3311,7 @@ export async function startMobileSelfhostServer(
       res: ServerResponse,
       callerOrigin: string
     ) => {
-      applyCorsHeaders(req, res);
+      applyCorsHeaders(req, res, iosStreamsOrigin(callerOrigin));
       const method = (req.method ?? 'GET').toUpperCase();
       if (method === 'OPTIONS') {
         res.writeHead(204);
@@ -4847,12 +4878,16 @@ export async function startMobileSelfhostServer(
         const streams = path === '/readyz' || !!path?.startsWith('/ds/');
         return streams !== (origin === streamsOrigin);
       };
+      // The second Simulator uses a byte relay. Pin the advertised Streams URL
+      // to that relay too, without trusting arbitrary Host or forwarded headers.
+      const clientOrigin = (req: IncomingMessage) =>
+        peerOrigin && req.headers.host === peerHost ? peerOrigin : origin;
       const serve = (req: IncomingMessage, res: ServerResponse) => {
         if (wrongListener(req)) {
           res.writeHead(404).end();
           return;
         }
-        void handleGatewayRequest(req, res, origin);
+        void handleGatewayRequest(req, res, clientOrigin(req));
       };
       const server = tlsBundle
         ? https.createServer(
@@ -4868,7 +4903,7 @@ export async function startMobileSelfhostServer(
           socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
           return;
         }
-        proxyUpgradeToBackend(req, socket as net.Socket, head, origin);
+        proxyUpgradeToBackend(req, socket as net.Socket, head, clientOrigin(req));
       });
       await new Promise<void>((done, fail) => {
         server.once('error', fail);
@@ -5059,6 +5094,7 @@ export async function startMobileSelfhostServer(
       siteUrl: siteOrigin,
       workerUrl: workerOrigin,
       ...(options.splitStreams ? { streamsUrl: streamsOrigin } : {}),
+      ...(iosPeerPort ? { iosPeerPort } : {}),
       httpsOrigin: publicOrigin,
       wsOrigin: publicOrigin.replace(/^http/i, 'ws'),
       caCertPath:
@@ -5226,6 +5262,8 @@ async function runCli() {
       host: { type: 'string', default: DEFAULT_HOST },
       'split-origins': { type: 'boolean', default: false },
       'split-streams': { type: 'boolean', default: false },
+      'ios-webview': { type: 'boolean', default: false },
+      'ios-peer-port': { type: 'string' },
       'http-only': { type: 'boolean', default: false },
       'cert-dir': { type: 'string' },
       'ready-file': { type: 'string' },
@@ -5257,6 +5295,9 @@ async function runCli() {
     httpOnly: values['http-only'],
     splitOrigins: values['split-origins'],
     splitStreams: values['split-streams'],
+    iosWebView: values['ios-webview'],
+    iosPeerPort:
+      values['ios-peer-port'] === undefined ? undefined : Number(values['ios-peer-port']),
     certDir: values['cert-dir'],
     readyFile: values['ready-file'],
     rustBin: values['rust-bin'],

@@ -1,3 +1,4 @@
+import { useRailPageHeader } from '../workspace-frame';
 import { useMySessionScope } from '@/hooks/use-visible-session-metas';
 import { isSessionInMyScope } from '@/lib/session-visibility';
 import { getLatestPullRequestInfo } from '@/components/sessions/session-list-rows';
@@ -1775,6 +1776,17 @@ function navArchiveRowToSessionMeta(row: NavSessionRow): SessionMeta {
             repoFullName: row.repoFullName,
           }
         : undefined;
+  const pullRequests = row.pr?.url
+    ? [
+        {
+          url: row.pr.url,
+          number: row.pr.number ?? undefined,
+          status: row.pr.status ?? undefined,
+          ciState: row.pr.ciState ?? undefined,
+          readiness: row.pr.readiness ?? undefined,
+        },
+      ]
+    : undefined;
   return {
     id: row.id as SessionId,
     title: row.title,
@@ -1790,11 +1802,13 @@ function navArchiveRowToSessionMeta(row: NavSessionRow): SessionMeta {
     ...(row.repoFullName ? { repoFullName: row.repoFullName } : {}),
     ...(row.branchName ? { branchName: row.branchName } : {}),
     ...(row.openedBySessionId ? { openedBySessionId: row.openedBySessionId as SessionId } : {}),
+    ...(pullRequests ? { pullRequests } : {}),
     ...(project ? { project } : {}),
   } as unknown as SessionMeta;
 }
 
 export function ArchiveView() {
+  const railHeader = useRailPageHeader();
   const { t } = useTranslation();
   const listScopeId = useId();
   const router = useRouter();
@@ -1862,11 +1876,11 @@ export function ArchiveView() {
     () => ({
       kind: 'archive',
       scope: archiveScope === 'my' ? 'mine' : 'team',
-      projectGroup: groupMode === 'project' ? 'project' : '',
+      projectGroup: '',
       ...(searchQuery.trim() ? { search: searchQuery.trim() } : {}),
       sort: archiveNavSort,
     }),
-    [archiveScope, groupMode, searchQuery, archiveNavSort]
+    [archiveScope, searchQuery, archiveNavSort]
   );
   const archiveNavigationView = useNavigationView({
     transport: navTransport,
@@ -2523,7 +2537,7 @@ export function ArchiveView() {
 
   const archiveContent = (
     <div {...stylex.props(styles.content)}>
-      <div {...stylex.props(styles.toolbarBand)}>{archiveToolbar}</div>
+      <div {...stylex.props(styles.toolbarBand, railHeader?.firstRow)}>{archiveToolbar}</div>
       {groupedSessions.length === 0 ||
       (canonicalArchiveProjection
         ? canonicalArchiveProjection.sessions.length === 0

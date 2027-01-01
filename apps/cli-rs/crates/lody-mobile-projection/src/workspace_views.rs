@@ -371,7 +371,7 @@ pub fn project_workspace_catalog_rows(
                 let Some(bot_machine) = non_empty_trimmed(obj.get("machineId")) else {
                     continue;
                 };
-                if bot_machine != machine_id {
+                if workspace_id.starts_with("lw_") && bot_machine != machine_id {
                     continue;
                 }
                 let bot_kind = match non_empty_trimmed(obj.get("kind")) {
@@ -404,16 +404,22 @@ pub fn project_workspace_catalog_rows(
                     .get("updatedAt")
                     .and_then(Value::as_u64)
                     .unwrap_or(created_at);
+                let active_session_id =
+                    non_empty_trimmed(obj.get("activeSessionId")).and_then(clean_id);
+                let avatar_rev = clean_text(obj.get("avatarRev"), MAX_SHORT_CHARS);
                 out.push(WorkspaceCatalogRow::Bot {
                     id,
                     name: clean_text(obj.get("name"), MAX_NAME_CHARS)
                         .unwrap_or_else(|| DEFAULT_BOT_NAME.to_owned()),
                     description: clean_text(obj.get("description"), MAX_DESC_CHARS),
+                    active_session_id,
+                    avatar_rev,
                     bot_kind,
                     visibility,
                     owner_user_id: bot_owner.to_owned(),
                     machine_id: bot_machine.to_owned(),
                     is_archived,
+                    created_at_ms: created_at,
                     updated_at_ms,
                     revision: parse_revision(obj, doc_revision),
                 });
@@ -1189,11 +1195,23 @@ pub fn project_machine_flock_rows(
                         .or_else(|| obj.get("updatedAtMs"))
                         .or_else(|| obj.get("createdAt")),
                 );
+                let failure_code = clean_bounded_text(
+                    obj.get("failureCode"),
+                    MAX_SHORT_CHARS,
+                    MAX_ACP_SHORT_BYTES,
+                );
+                let failure_detail = clean_bounded_text(
+                    obj.get("failureDetail"),
+                    MAX_DESC_CHARS,
+                    MAX_ACP_DESC_BYTES,
+                );
                 let row = MachineFlockRow::ProviderSetup {
                     id,
                     machine_id: machine_id.clone(),
                     provider,
                     status,
+                    failure_code,
+                    failure_detail,
                     updated_at_ms,
                     revision: parse_revision(obj, doc_revision),
                 };
@@ -1785,5 +1803,92 @@ mod tests {
                 ..
             } if cli == "claude" && limit_id == "daily" && status == "limited"
         )));
+    }
+
+    #[test]
+    fn cloud_catalog_preserves_remote_bots_avatar_session_and_setup_failure_detail() {
+        let catalog_rows = vec![
+            (
+                vec!["bot".to_owned(), "bot:primary:ws_cloud:u-me".to_owned()],
+                json!({
+                    "v": 1,
+                    "id": "bot:primary:ws_cloud:u-me",
+                    "kind": "primary",
+                    "ownerUserId": "u-me",
+                    "machineId": "m-remote",
+                    "name": "Remote Bot",
+                    "activeSessionId": "sess-bot-1",
+                    "avatarRev": "rev-7",
+                    "createdAt": 10,
+                    "updatedAt": 42
+                }),
+            ),
+            (
+                vec!["bot".to_owned(), "bot:specialist:u-other:team1".to_owned()],
+                json!({
+                    "v": 1,
+                    "id": "bot:specialist:u-other:team1",
+                    "kind": "specialist",
+                    "visibility": "workspace",
+                    "ownerUserId": "u-other",
+                    "machineId": "m-teammate",
+                    "name": "Team Bot",
+                    "activeSessionId": "sess-team-bot",
+                    "updatedAt": 50
+                }),
+            ),
+        ];
+
+        let projected =
+            project_workspace_catalog_rows(&catalog_rows, "ws_cloud", "u-me", "m-local", 9);
+        assert_eq!(projected.len(), 2);
+        assert!(projected.iter().any(|row| matches!(
+            row,
+            WorkspaceCatalogRow::Bot {
+                id,
+                machine_id,
+                active_session_id: Some(sid),
+                avatar_rev: Some(rev),
+                created_at_ms: 10,
+                ..
+            } if id == "bot:primary:ws_cloud:u-me" && machine_id == "m-remote" && sid == "sess-bot-1" && rev == "rev-7"
+        )));
+        assert!(projected.iter().any(|row| matches!(
+            row,
+            WorkspaceCatalogRow::Bot {
+                id,
+                machine_id,
+                active_session_id: Some(sid),
+                ..
+            } if id == "bot:specialist:u-other:team1" && machine_id == "m-teammate" && sid == "sess-team-bot"
+        )));
+
+        let setup_rows = vec![(
+            vec!["providerSetup".to_owned(), "setup-fail".to_owned()],
+            json!({
+                "provider": "codex",
+                "status": "failed",
+                "failureCode": "endpoint_unreachable",
+                "failureDetail": "HTTP 502 from upstream proxy",
+                "updatedAt": 123,
+                "revision": 4
+            }),
+        )];
+        let projected_setup = project_machine_flock_rows(
+            &setup_rows,
+            &MachineId("m-local".to_owned()),
+            Some(&["providerSetup".to_owned()]),
+            4,
+        );
+        assert!(matches!(
+            projected_setup.as_slice(),
+            [MachineFlockRow::ProviderSetup {
+                provider,
+                status,
+                failure_code: Some(code),
+                failure_detail: Some(detail),
+                ..
+            }] if provider == "codex" && status == "failed" && code == "endpoint_unreachable" && detail == "HTTP 502 from upstream proxy"
+        ));
     }
 }

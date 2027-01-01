@@ -149,6 +149,12 @@ const commands = [
     load: async () => (await import('./review')).reviewCommand,
   },
   {
+    name: 'wrapped',
+    description: 'Carve your year with coding agents into a seal and open it in the browser',
+    usage: '[options]',
+    load: async () => (await import('./wrapped')).wrappedCommand,
+  },
+  {
     name: 'github',
     description: 'Manage GitHub repositories linked to a workspace',
     usage: '[options] [command]',

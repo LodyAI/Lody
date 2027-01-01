@@ -30,7 +30,7 @@ const dark = BOOT_SHELL_COLORS.dark;
 export const BOOT_SHELL_CSS = `
 ${WORKSPACE_FRAME_CSS}
 .lody-boot-shell {
-  --lody-frame-left: var(--lody-frame-gutter, 4px);
+  --lody-frame-left: var(--lody-frame-gutter);
   --lody-frame-canvas: hsl(${light.canvas});
   position: fixed; inset: 0; z-index: 30; box-sizing: border-box;
   padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) 0 env(safe-area-inset-left, 0px);

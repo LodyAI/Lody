@@ -43,7 +43,7 @@ test(
       .toBe(true);
 
     const botNav = desktop.page.getByRole('button', { name: 'Bot', exact: true });
-    const newChatButton = desktop.page.getByRole('button', { name: 'New chat', exact: true });
+    const createButton = desktop.page.locator('[data-rail-create]');
     await expect(botNav).toBeHidden();
 
     const settings = await desktop.openSettings('about');
@@ -110,9 +110,11 @@ test(
     await botNav.click();
     await expect(desktop.page).toHaveURL(/#\/local\/bots\/new(?:\?.*)?$/u, { timeout: 15_000 });
     await expect(desktop.page.locator('[data-bot-navigation-empty]')).toBeVisible();
-    await expect(newChatButton).toBeHidden();
+    await expect(createButton).toBeVisible();
     await navigationSection(desktop.page, 'session').click();
-    await expect(newChatButton).toBeVisible({ timeout: 10_000 });
+    await createButton.click();
+    await expect(desktop.page.getByRole('menuitem', { name: 'New chat' })).toBeVisible();
+    await desktop.page.keyboard.press('Escape');
     await expect(desktop.page.locator('[data-bot-navigation-empty]')).toBeHidden();
 
     const cleanupSettings = await desktop.openSettings('about');
@@ -263,7 +265,10 @@ test(
     await expect(desktop.page).toHaveURL(botUrlPattern(primaryBot.id), { timeout: 15_000 });
     await expect(topBar).toContainText(updatedName, { timeout: 10_000 });
 
-    await desktop.page.locator('[data-bot-topbar-new-chat]').click();
+    await expect(topBar.getByText('New chat', { exact: true })).toHaveCount(0);
+    const resetSettings = await desktop.openSettings('bot');
+    await resetSettings.locator('[data-bot-settings-new-chat]').click();
+    await expect(resetSettings).toBeHidden();
     await expect
       .poll(
         async () => {

@@ -1,4 +1,6 @@
 import {
+  canAccessBotSessionForUser,
+  canDirectChatWorkspaceBot,
   isSharedTeamBot,
   resolveBotChildSessionScopeForUser,
   type BotCollabRequestDoc,
@@ -286,16 +288,28 @@ export function useWorkspaceBots({
 
   const navigation = useMemo<WorkspaceBotsState['navigation']>(() => {
     if (!hostedSessions) return null;
-    const toItem = (item: SidebarSpecialistBotItem): BotNavigationItem => ({
-      id: item.id,
-      name: item.name,
-      description: item.description,
-      avatarUrl: item.avatarUrl,
-      ownerLabel: item.ownerLabel,
-      canManage: item.canManage,
-      badgeCount: item.badgeCount,
-      conversations: conversationsByBotId.get(item.id) ?? NO_CONVERSATIONS,
-    });
+    const toItem = (item: SidebarSpecialistBotItem): BotNavigationItem => {
+      const bot = botsById.get(item.id);
+      const session = bot && sessionsById.get(bot.activeSessionId);
+      const previewSessionId =
+        bot &&
+        session &&
+        canDirectChatWorkspaceBot(bot, currentUserId) &&
+        canAccessBotSessionForUser(bot, session, currentUserId).allowed
+          ? session.id
+          : undefined;
+      return {
+        previewSessionId,
+        id: item.id,
+        name: item.name,
+        description: item.description,
+        avatarUrl: item.avatarUrl,
+        ownerLabel: item.ownerLabel,
+        canManage: item.canManage,
+        badgeCount: item.badgeCount,
+        conversations: conversationsByBotId.get(item.id) ?? NO_CONVERSATIONS,
+      };
+    };
     return {
       primary: primaryBot
         ? toItem({
@@ -313,7 +327,10 @@ export function useWorkspaceBots({
     };
   }, [
     avatarsByBotId,
+    botsById,
     conversationsByBotId,
+    currentUserId,
+    sessionsById,
     hostedSessions,
     primaryBot,
     primaryBotBadgeCount,

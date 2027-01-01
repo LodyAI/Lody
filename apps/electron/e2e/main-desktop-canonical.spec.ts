@@ -683,7 +683,14 @@ async function navigateToSession(
 
 async function setQueuedMessageBehavior(page: Page, mode: 'queue' | 'guide'): Promise<void> {
   const settingsButton = page.getByRole('button', { name: /^(Settings|设置)$/u }).first()
-  await settingsButton.click()
+  const workspace = page.locator('[data-navigation-rail-item="workspace"]')
+  await settingsButton.or(workspace).first().waitFor({ state: 'visible', timeout: 15000 })
+  if (await workspace.isVisible()) {
+    await workspace.click()
+    await page.locator('[data-rail-workspace-settings]').click()
+  } else {
+    await settingsButton.click()
+  }
   const dialog = page
     .getByRole('dialog')
     .filter({ has: page.getByRole('navigation', { name: /^(Settings|设置)$/u }) })

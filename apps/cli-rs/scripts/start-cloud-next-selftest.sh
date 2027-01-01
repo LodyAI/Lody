@@ -113,8 +113,9 @@ EOF
   exit 1
 fi
 
-# Never allow loopback selfhost overrides to shadow real cloud endpoints.
-unset LODY_E2E_SELFHOST_URL LODY_E2E_SELFHOST_SITE_URL LODY_E2E_SELFHOST_WORKER_URL LODY_E2E_SELFHOST_STREAMS_URL LODY_E2EE_DEV_CUSTODY LODY_NEXT
+# Never allow loopback selfhost or inherited desktop/daemon host-lease overrides
+# to shadow real cloud endpoints or hijack a running daily Lody installation.
+unset LODY_E2E_SELFHOST_URL LODY_E2E_SELFHOST_SITE_URL LODY_E2E_SELFHOST_WORKER_URL LODY_E2E_SELFHOST_STREAMS_URL LODY_E2EE_DEV_CUSTODY LODY_NEXT LODY_E2E_LOCAL_CLI_HOST_PORT LODY_E2E_LOCAL_CLI_HOST_PIPE LODY_HOST_LEASE_INSTANCE_ID LODY_HOST_LEASE_PID LODY_DAEMON_SUPERVISED LODY_ELECTRON_BOOTSTRAP LODY_SUPERVISOR_CONTRACT LODY_SUPERVISOR_INSTANCE_ID LODY_SUPERVISOR_PID LODY_SUPERVISOR_TOKEN
 
 if [[ "${LODY_SKIP_BUILD:-0}" != "1" ]]; then
   if command -v rustup >/dev/null 2>&1 && ! rustup target list --installed 2>/dev/null | grep -qx 'wasm32-unknown-unknown'; then
@@ -263,8 +264,9 @@ fi
 
 # 4. Launch Electron in isolated coexistence mode:
 #    - LODY_E2E=1 + LODY_E2E_SHOW_WINDOW=1 skips CLOUD_DESKTOP_LOCK (127.0.0.1:17790),
-#      localCliHostPort (17788), requestSingleInstanceLock, and lody:// protocol
-#      registration while keeping the window visible normally.
+#      Electron's own host-lease acquisition, requestSingleInstanceLock, and lody://
+#      protocol registration while keeping the window visible normally; lody-app-server
+#      binds its host lease inside the isolated $data_dir/run socket.
 #    - LODY_ELECTRON_PLAINTEXT_AUTH_STORAGE=1 adds --use-mock-keychain so auth tokens
 #      stay inside $profile_dir/config.json instead of the shared OS Keychain.
 #    - LODY_ENABLE_ROOST_DEFAULT=1 turns on Developer Mode + Roost history on first boot

@@ -40,6 +40,31 @@ is changed, because the invariants below bind those modules and their callers.
 - Linux container environments (`/.dockerenv`, `/run/.containerenv`) skip `/etc/machine-id`
   to avoid ephemeral or shared container IDs.
 
+## Two daemons with one machine ID
+
+A copied data directory carries `machine-id` and the credentials, so both computers run as one
+machine. Three separate mechanisms cover this; the
+[decision note](../notes/implemented/architecture/2026-12-31-duplicate-machine-daemons.md)
+records why nothing arbitrates between the computers yet.
+
+- **One host per installation.** Every daemon holds the Host endpoint
+  (`packages/shared/src/node/local-cli-host-lease.ts`, and
+  `apps/cli-rs/crates/entry/src/host_lease.rs` for Rust) for its lifetime; the OS frees it on any
+  exit. Rust records carry `runtime: "rust"`. A process that the holder launches verifies that
+  the live endpoint names its launcher and then runs under that lease without its own listener.
+  The desktop lends its lease to `lody-app-server` through `LODY_HOST_LEASE_INSTANCE_ID` and
+  `LODY_HOST_LEASE_PID`, and removes inherited values first.
+- **No shared Loro writer.** A Rust hub draws a random session PeerID each time it opens. A PeerID
+  derived from the machine ID would let two computers issue the same operation IDs. The Roost
+  owner stays bound to the machine, because it owns recorded turns.
+- **A warning, never a stop.** `DuplicateMachineDetector` in `packages/shared` and
+  `cloud_bridge/duplicate_machine.rs` report a duplicate only when both heartbeats advance after
+  each was already seen. A crashed daemon's entry stays fresh for 90 seconds but never advances.
+  Both sample existing presence and publish nothing. The result reaches the daemon log, the
+  runtime issue `duplicate_machine_id:<workspaceId>`, `lody doctor --daemon` and the machine's
+  settings page. Observe one transport only: a Rust daemon uses a different instance ID on the
+  desktop's local plane than in the cloud.
+
 ## Failure containment and startup ordering
 
 - Warm-path anchor sync skips OS hardware probes once `machine-id` exists and the anchor
