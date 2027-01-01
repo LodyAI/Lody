@@ -515,7 +515,10 @@ impl Owner {
     ) -> Option<State> {
         let rev = options["queueSourceCid"].as_str()?;
         let input = options["queueSourceId"].as_str()?;
-        let target = options["steerTarget"].as_str();
+        let target = match &options["steerTarget"] {
+            Value::Null => None,
+            value => Some(value.as_str()?),
+        };
         if !revision(rev)
             || options["queueSourceRevision"] != rev[4..]
             || (id != input && id != destination_id(input, true))
@@ -561,11 +564,12 @@ impl Owner {
         {
             return None;
         }
+        let decision = r.decision();
         match r.action.as_str() {
-            "steer" if target.is_some() && r.expected_turn_id.as_deref() == target => {
-                Some(r.decision())
-            }
-            "automatic" | "send" | "interrupt" => Some(r.decision()),
+            // A losing Send can retire the revision, but cannot claim a live Steer.
+            "steer" if target.is_none() => (decision == State::Settled).then_some(decision),
+            "steer" if r.expected_turn_id.as_deref() == target => Some(decision),
+            "automatic" | "send" | "interrupt" => Some(decision),
             _ => None,
         }
     }
@@ -1202,6 +1206,25 @@ mod tests {
                 .unwrap()
                 .remove("delivery");
             assert_eq!(probe(&missing, Some(&row)), None);
+
+            let mut send = params.clone();
+            send.as_object_mut().unwrap().remove("steerTarget");
+            send["queueOperationId"] = json!("losing-send");
+            let inspect_send = |doc: &Value| owner.inspect_transfer(doc, &send, id, Some(&row));
+            assert_eq!(inspect_send(&root), None);
+            let mut settled = root.clone();
+            settled["inputQueueReceipts"]["tap"]["delivery"]["terminal"] = json!("handled");
+            assert_eq!(inspect_send(&settled), Some(State::Settled));
+            let mut other_target = params.clone();
+            for target in [json!("successor"), json!(false)] {
+                other_target["steerTarget"] = target;
+                assert_eq!(
+                    owner.inspect_transfer(&settled, &other_target, id, Some(&row)),
+                    None
+                );
+            }
+            settled["inputQueueHeads"]["turn"] = json!("newer");
+            assert_eq!(inspect_send(&settled), None);
         }
     }
 }

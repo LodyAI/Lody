@@ -32,15 +32,33 @@ Component-only settings routes use TanStack `.lazy.tsx` files. Search validation
 stays in the eager route files. These source boundaries apply to every application
 that consumes the shared route tree without requiring an application router plugin.
 The desktop modal loads on its first open and remains mounted afterward so closing
-preserves its existing behavior. Each selected panel loads through its own React
-Suspense boundary. Once the workspace shell is ready, an idle task warms the
-modal shell and the default panel, Preferences. Mobile warms only that panel. The task is canceled when
-the shell unmounts. Hovering or focusing the shared sidebar settings entry warms
-the same code; hovering or focusing a modal tab or mobile category warms only its
-panel. These shared boundaries apply to Web and Electron. Warming imports code
-without mounting a settings component or starting its subscriptions. Concurrent
-warm-up and opening share the loader promise; failed speculative loads are cleared
-so a later open can retry. Other panels remain deferred.
+preserves its existing behavior. Once the workspace shell is ready, idle tasks warm
+the modal shell and then every desktop panel through its own loader in
+`settings-code.ts`; importing the same file elsewhere, as route warm-up does, leaves
+`peekSettingsPanel` empty and the first visit unprepared. Mobile warms the settings
+routes instead. The tasks run in main windows and stop when the shell unmounts. Opening
+settings through `useOpenSettings` requests its panel, as does hovering or focusing the sidebar settings entry, a
+modal tab or a mobile category. These shared boundaries apply to Web and Electron.
+Warming imports code without mounting a settings component or starting its
+subscriptions. Concurrent warm-up and opening share the loader promise; failed
+speculative loads are cleared so a later open can retry.
+
+A loaded panel renders in the same pass as the tab change. One that is still loading
+renders in a deferred pass, so the pane keeps the previous page, inert, instead of
+committing an empty Suspense fallback, which React holds for at least 300 ms. After
+300 ms the previous page dims, or a spinner appears when settings has just opened.
+
+Data that has not arrived never replaces a page. Account, Members, General and Prompts
+draw their titles, labels and known values at once and hold only the unknown values with
+placeholders of the final height. The workspace is unknown until its list has answered and
+the active one matches the route; the server can still hold the previous workspace while the
+route is already on the next. Until then actions that depend on it stay out: an empty name
+would satisfy the typed delete confirmation. Data applies the same check in cloud workspaces
+and remounts per workspace, so a reviewed import cannot be confirmed into another one.
+A failed switch is not retried on its own, so these pages then say so and offer Retry. Account deletion waits for the list of owned
+workspaces. `AccountSettingsPreload` mounts once a cloud workspace is resolved in main windows, so CLI tokens and
+linked accounts are usually cached before Account opens; workspace members already load
+with the route.
 
 Run `NODE_OPTIONS=--max-old-space-size=12288 node apps/electron/scripts/check-settings-route-chunks.mjs` from the repository
 root to build the actual OSS renderer and verify that the modal, usage statistics,

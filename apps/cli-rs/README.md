@@ -35,7 +35,7 @@ user turn ID while the latest input owns the active invocation. The runtime
 tracks the IDs accepted in that generation and writes their terminal status
 to Loro or Roost before publishing the last input's completion pointer. An
 unrelated queued or unconfirmed input stays outside that set. The mobile
-[self-host diagnostic](../mobile/ios/apps/ios/verification/e2e/README.md#webview-message-recovery)
+[self-host diagnostic](../mobile/ios/apps/ios/verification/e2e/README.md#message-recovery)
 checks both histories against a real daemon and scripted ACP.
 
 ## Notification previews
@@ -245,6 +245,10 @@ receipt. Automatic and manual delivery share the following checkpoints.
 | `history_accepted` | The destination matches the stored revision, user, timestamp, ordered blocks and resolved prompt. A Roost append can precede this checkpoint. |
 | `request_published` | Ordinary delivery conditionally publishes `queueActivation` with the operation, input and revision IDs. A Steer request names the original assistant. |
 | `queue_consumed` | The matching source has left the queue. Its receipt now tracks execution separately from storage. |
+
+If a Steer wins a queue revision, a concurrent Send can settle only when that
+Steer reaches a terminal outcome. The original target stays attached to the
+winning operation. A different target or a newer revision cannot settle it.
 
 The activation check reads the Session's base object and its per-field overrides
 in one conditional read set. Mobile can create the entire Session in the base
