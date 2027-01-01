@@ -1,6 +1,6 @@
 # 对话内容搜索
 
-Status: draft · 待 owner 审阅（在 2026-12-05 已批准的[修订 `53ce15be1`](https://github.com/LodyAI/Lody/blob/53ce15be1af4f22b315d268b61ed8b6cc1d4e426/specs/conversation-search.zh.md) 基础上，扩展至普通云端与本地工作区的 Roost 会话）
+Status: approved (2027-01-01 — owner 在 Lody Next 协调会话中批准；在 2026-12-05 已批准的[修订 `53ce15be1`](https://github.com/LodyAI/Lody/blob/53ce15be1af4f22b315d268b61ed8b6cc1d4e426/specs/conversation-search.zh.md) 基础上，扩展至普通云端、本地与加密工作区的 Roost 会话)
 Translation: current
 
 [English](conversation-search.md)
@@ -12,8 +12,9 @@ Translation: current
 下面的产品决定由 owner 于 2026-12-05 在原生引擎接入的协调会话里确定。旧格式 `loro_doc` 会话的
 引擎侧设计是 loro-repo 的
 [`rust/docs/text-index.md`](https://github.com/loro-dev/loro-repo/pull/378)，capability 为
-`text_index`。本草稿为普通云端与本地工作区的 Roost 会话新增 `lody-client` 本机可重建的 SQLite
-FTS5 索引，由已同步到本机的 Roost 历史增量喂入；加密工作区的 Roost 会话本版仍不索引。
+`text_index`。经 owner 于 2027-01-01 在 Lody Next 协调会话中批准，本 Spec 为普通云端、本地
+与加密工作区的 Roost 会话新增 `lody-client` 本机可重建的 SQLite FTS5 索引，由已同步到本机的
+Roost 历史增量喂入。
 
 ## 行为
 
@@ -23,7 +24,10 @@ owner 的理由是："带工具就太复杂了，经常不是想搜的东西。"
 
 **范围。** 只搜当前工作区（A1），而且只有文档或 Roost 历史已在本机的会话才能被搜到；建索引
 不会为了补齐覆盖率去下载全部远端 Roost 历史。搜索界面会显示还有多少个会话没有同步到本机。旧格式
-`loro_doc` 与 Roost 的结果合并显示在同一个列表里。加密工作区的 Roost 会话本版保持不索引。
+`loro_doc` 与 Roost 的结果合并显示在同一个列表里。对于加密工作区，只在工作区已解锁且当前成员
+有读权限时建索引和查询，并经由现有的验签与解密读取路径喂入，验证失败的内容不得进入索引。
+加密工作区仅处于锁定状态（未登出）时，搜索拒绝返回结果但保留本机索引文件，与现有旧格式
+`text_index` 的行为一致。
 
 **结果。** 按会话分组（B1）。每组显示标题、最近一次命中的时间、命中数和最新的两条片段。
 每条片段标明来自用户、AI 还是计划，命中处高亮。点击片段后打开该会话并定位到那条消息：
@@ -54,8 +58,8 @@ Web 和手机 webview 上没有。设置里可以关闭；关闭时删除本机�
 [原生引擎 Spec §6](native-engine-cloud-e2ee.zh.md#6-明文只在本地新增的泄露面) 之外新增一个本地泄露面：
 
 - 设备会按工作区在引擎数据库旁边保存被搜索文本的明文索引（旧格式 `loro_doc` 走 `text_index`
-  文件，普通云端/本地工作区的 Roost 会话走 `native-repo/v1/roost-search/` 下的可重建 SQLite
-  FTS5 文件）。两者均不单独加密，保护强度与引擎的本地快照相同。
+  文件，Roost 会话走 `native-repo/v1/roost-search/` 下的可重建 SQLite FTS5 文件）。两者均不单独
+  加密，本机保护强度与现有旧格式 `text_index` 及引擎本地 SQLite 快照（`schema_version = 1`）相同。
 - 不改任何线上或云端数据格式：索引仅存在于本机，不上传、不同步，也不进入 Streams 流量。
 - 查询词和片段不进日志、诊断和崩溃报告；诊断里只有计数。
 
@@ -75,12 +79,12 @@ Time Machine）中，不做排除。
 - 标题的拼音匹配暂缓；做的话应放在内存中的标题搜索里，而不是内容索引。
 - 时间衰减、字段权重以及跨格式相关度分值（旧格式 `text_index` 与 Roost SQLite FTS5）是否需要
   在实际使用后调整。
-- 加密工作区的 Roost 内容搜索何时以及如何接入。
 
 ## 依据
 
 - 预期行为：owner 2026-12-05 的决定（A1、B1、C1、O1，以及索引文件和引擎数据库都开启 SQLite
-  `secure_delete`），在原生引擎协调会话中转达。
+  `secure_delete`），在原生引擎协调会话中转达；以及 owner 2027-01-01 在 Lody Next 协调会话中的
+  批准（"批准，给新格式会话建本机搜索索引，加密工作区也可以建"）。
 - 引擎设计和实测：loro-repo [#378](https://github.com/loro-dev/loro-repo/pull/378)
   （`rust/docs/text-index.md`，路线图 M4.11）。实测由作者在本机完成，没有经过独立复跑。
 - 实现：`packages/shared/src/node/native-conversation-search.ts`、

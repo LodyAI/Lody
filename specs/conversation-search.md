@@ -1,6 +1,6 @@
 # Conversation content search
 
-Status: draft · pending owner review (extends previously approved [revision `53ce15be1`](https://github.com/LodyAI/Lody/blob/53ce15be1af4f22b315d268b61ed8b6cc1d4e426/specs/conversation-search.md) of 2026-12-05 to cover Roost Sessions in plaintext cloud and local workspaces)
+Status: approved (2027-01-01 — approved by owner in the Lody Next coordination session; extends previously approved [revision `53ce15be1`](https://github.com/LodyAI/Lody/blob/53ce15be1af4f22b315d268b61ed8b6cc1d4e426/specs/conversation-search.md) of 2026-12-05 to cover Roost Sessions across plaintext cloud, local, and encrypted workspaces)
 Translation: current
 
 [中文](conversation-search.zh.md)
@@ -15,10 +15,10 @@ The owner made the product decisions below on 2026-12-05 in the coordination
 session for the native engine integration. For legacy `loro_doc` Sessions, the
 engine-side design is
 [`rust/docs/text-index.md`](https://github.com/loro-dev/loro-repo/pull/378) in
-loro-repo, capability `text_index`. For Roost Sessions in plaintext cloud and
-local workspaces, this draft adds a local, rebuildable SQLite FTS5 index in
-`lody-client` fed incrementally from locally synced Roost history; encrypted
-workspaces' Roost Sessions remain unindexed in this revision.
+loro-repo, capability `text_index`. For Roost Sessions across plaintext cloud,
+local, and encrypted workspaces (approved by the owner on 2027-01-01 in the
+Lody Next coordination session), this adds a local, rebuildable SQLite FTS5
+index in `lody-client` fed incrementally from locally synced Roost history.
 
 ## Behavior
 
@@ -32,8 +32,12 @@ merges title matches with content matches.
 Roost history are on this device can match; indexing never downloads full
 remote Roost history just to build the index. The search screen states how many
 Sessions are not yet synced to this device. Legacy `loro_doc` and Roost matches
-merge into the same result list. Encrypted workspaces' Roost Sessions are
-excluded and remain unindexed in this revision.
+merge into the same result list. For encrypted workspaces, indexing and
+querying run only while the workspace is unlocked and the current member holds
+read access, reading through the existing encrypted verification and decryption
+path so unverified content is never indexed. When an encrypted workspace is
+merely locked (not signed out), search refuses to run while retaining the local
+index file on disk, matching legacy `text_index`.
 
 **Results.** Results are grouped by Session (B1). Each group shows the title,
 the time of its latest match, the number of matches and the two most recent
@@ -78,9 +82,10 @@ one local surface to
 
 - The device keeps a plaintext index of the searched text in separate files per
   workspace next to the engine database (one `text_index` file for legacy
-  `loro_doc` Sessions, and one rebuildable SQLite FTS5 file for plaintext
-  cloud/local Roost Sessions under `native-repo/v1/roost-search/`). Neither is
-  separately encrypted; protection equals the engine's local snapshots.
+  `loro_doc` Sessions, and one rebuildable SQLite FTS5 file for Roost Sessions
+  under `native-repo/v1/roost-search/`). Neither is separately encrypted; local
+  protection strength equals the existing legacy `text_index` and the engine's
+  local SQLite snapshots (`schema_version = 1`).
 - No wire or cloud data format changes: the index is strictly local and never
   uploaded, replicated or included in Streams traffic.
 - Queries and snippets never appear in logs, diagnostics or crash reports;
@@ -106,13 +111,13 @@ excluded, per the owner's 2026-12-06 decision in
 - Whether recency decay, field weights, and cross-format relevance score
   calibration (legacy `text_index` vs. Roost SQLite FTS5) need tuning after real
   use.
-- When and how to extend Roost content search to encrypted workspaces.
 
 ## Evidence
 
 - Intended behavior: owner decisions of 2026-12-05 (A1, B1, C1, O1 and SQLite
   `secure_delete` for the index and the engine database), relayed in the
-  native engine coordination session.
+  native engine coordination session, and owner approval of 2027-01-01 in the
+  Lody Next coordination session ("批准，给新格式会话建本机搜索索引，加密工作区也可以建").
 - Engine design and measurements: loro-repo
   [#378](https://github.com/loro-dev/loro-repo/pull/378)
   (`rust/docs/text-index.md`, roadmap M4.11). The measurements were run locally
