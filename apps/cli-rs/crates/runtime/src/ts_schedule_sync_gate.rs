@@ -142,26 +142,57 @@ fn resolve_connected_plaintext_user_id(
         return Some(uid);
     };
 
-    let credentials_doc = read_json_file(&data_dir.join("credentials.json"))?;
-    credentials_doc
-        .get("token")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    if let Some(cred_mid) = credentials_doc
-        .pointer("/machine/machineId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        && cred_mid != runtime.deps.machine_id.0
-    {
-        return None;
-    }
-    let cred_uid = credentials_doc
-        .pointer("/user/id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let credentials_path = data_dir.join("credentials.json");
+    let cred_uid: Option<String> = match credentials_path.try_exists() {
+        Ok(false) => {
+            // DesktopHost-managed `lody-app-server` authenticates via in-memory CLI
+            // credentials / `DesktopAuthProvider` synced into `ControlPlanePort` and never
+            // writes `credentials.json`. When `auth_provider` is present,
+            // `has_authenticated_session()` returns `None` (not `Some(true)`), while explicit
+            // unauthenticated states (`Some(false)`) were already rejected above.
+            let uid = backend
+                .control_plane()
+                .cached_authenticated_user_id()
+                .or_else(|| {
+                    backend
+                        .control_plane()
+                        .authenticated_user_id()
+                        .ok()
+                        .flatten()
+                })?
+                .0
+                .trim()
+                .to_string();
+            if uid.is_empty() || uid == "local-host" || uid.starts_with("local:") {
+                return None;
+            }
+            Some(uid)
+        }
+        Ok(true) => {
+            let credentials_doc = read_json_file(&credentials_path)?;
+            credentials_doc
+                .get("token")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            if let Some(cred_mid) = credentials_doc
+                .pointer("/machine/machineId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && cred_mid != runtime.deps.machine_id.0
+            {
+                return None;
+            }
+            credentials_doc
+                .pointer("/user/id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        }
+        Err(_) => return None,
+    };
 
     let catalog_doc = read_json_file(&data_dir.join("workspace-catalog.json"))?;
     let catalog_uid = catalog_doc
@@ -169,7 +200,7 @@ fn resolve_connected_plaintext_user_id(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty() && *s != "local-host" && !s.starts_with("local:"))?;
-    if let Some(cuid) = cred_uid
+    if let Some(cuid) = cred_uid.as_deref()
         && cuid != catalog_uid
     {
         return None;
@@ -692,5 +723,175 @@ pub(crate) fn handle_schedule_room_changed(
         };
         drop(runtime.attach_workspace(workspace_id, Some(attach_mode)));
         runtime.wake_workspace_supervisor(workspace_id);
+    }
+}
+
+#[cfg(test)]
+mod connected_auth_gate_tests {
+    use super::*;
+    use crate::DaemonRuntime;
+    use lody_app::{MachineId, PortResult, ProfileId, SessionId, WorkspaceId};
+    use lody_ports::{
+        AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet,
+        ControlPlanePort, MachineAccessCheck, MachineAccessDecision, StreamsSyncToken,
+        WellKnownDiscoveryDocument,
+    };
+    use serde_json::json;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    struct InMemoryAuthControlPlane {
+        has_session: Option<bool>,
+        user_id: Option<String>,
+    }
+
+    impl ControlPlanePort for InMemoryAuthControlPlane {
+        fn verify_machine_access(
+            &self,
+            _check: &MachineAccessCheck,
+        ) -> PortResult<MachineAccessDecision> {
+            Ok(MachineAccessDecision::Allowed)
+        }
+        fn register_machine(&self, _ws: &WorkspaceId, _mid: &MachineId) -> PortResult<()> {
+            Ok(())
+        }
+        fn mint_streams_sync_token(&self, _ws: &WorkspaceId) -> PortResult<StreamsSyncToken> {
+            unreachable!()
+        }
+        fn verify_session_history_read(
+            &self,
+            _ws: &WorkspaceId,
+            _mid: &MachineId,
+            _sid: &SessionId,
+            _turn_id: &str,
+        ) -> PortResult<bool> {
+            Ok(true)
+        }
+        fn has_authenticated_session(&self) -> Option<bool> {
+            self.has_session
+        }
+        fn cached_authenticated_user_id(&self) -> Option<UserId> {
+            self.user_id.clone().map(UserId)
+        }
+        fn authenticated_user_id(&self) -> PortResult<Option<UserId>> {
+            Ok(self.user_id.clone().map(UserId))
+        }
+    }
+
+    struct TestBackend {
+        profile: BackendProfile,
+        cp: InMemoryAuthControlPlane,
+    }
+
+    impl BackendPort for TestBackend {
+        fn profile(&self) -> &BackendProfile {
+            &self.profile
+        }
+        fn control_plane(&self) -> &dyn ControlPlanePort {
+            &self.cp
+        }
+    }
+
+    fn make_runtime_with_catalog(
+        data_dir: &Path,
+        mid: &MachineId,
+        has_session: Option<bool>,
+        user_id: Option<&str>,
+    ) -> DaemonRuntime {
+        let mut deps = crate::test_support::noop_deps(mid.clone());
+        deps.default_cwd = data_dir.to_path_buf();
+        deps.backend = Some(Arc::new(TestBackend {
+            profile: BackendProfile {
+                profile_id: ProfileId("cloud-test".to_string()),
+                server_origin: "https://cloud.invalid".to_string(),
+                discovery: WellKnownDiscoveryDocument {
+                    schema_version: 1,
+                    instance_id: "inst_cloud_test".to_string(),
+                    control_api_url: "https://cloud.invalid".to_string(),
+                    auth_issuer_url: "https://cloud.invalid/auth".to_string(),
+                    site_origin: None,
+                    auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
+                    streams_sync_url: Some("https://streams.invalid".to_string()),
+                    blob_service_url: None,
+                    artifact_mirror_url: None,
+                    preview_tunnel_url: None,
+                    iroh_relays: None,
+                    capabilities: CapabilitySet::default(),
+                },
+                network: BackendNetworkPolicy::default(),
+            },
+            cp: InMemoryAuthControlPlane {
+                has_session,
+                user_id: user_id.map(str::to_string),
+            },
+        }));
+        let mut rt = DaemonRuntime::with_settling_timeout(deps, Duration::from_millis(50));
+        rt.project_catalog_data_dir = Some(data_dir.to_path_buf());
+        rt
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connected_plaintext_user_id_uses_in_memory_auth_when_credentials_file_absent() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mid = MachineId("m-desktop-host".to_string());
+        let ws = WorkspaceId("ws-cloud-plain".to_string());
+        let uid = "u-desktop-host-1";
+
+        std::fs::write(
+            temp.path().join("workspace-catalog.json"),
+            serde_json::to_string(&json!({
+                "identity": { "userId": uid },
+                "machine": { "machineId": mid.0 },
+                "workspaces": [{
+                    "workspaceId": ws.0,
+                    "slug": "my-cloud",
+                    "state": "active",
+                    "contentMode": "plaintext"
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 1. DesktopHost-managed mode: no credentials.json on disk, in-memory ControlPlane authenticated
+        //    (both static CLI credential `Some(true)` and dynamic `DesktopAuthProvider` `None`).
+        let rt_ok = make_runtime_with_catalog(temp.path(), &mid, Some(true), Some(uid));
+        assert_eq!(
+            resolve_connected_plaintext_user_id(&rt_ok, &ws).as_deref(),
+            Some(uid),
+            "must authorize plaintext cloud schedules via in-memory ControlPlane when credentials.json is absent"
+        );
+        rt_ok.shutdown().await;
+
+        let rt_provider_ok = make_runtime_with_catalog(temp.path(), &mid, None, Some(uid));
+        assert_eq!(
+            resolve_connected_plaintext_user_id(&rt_provider_ok, &ws).as_deref(),
+            Some(uid),
+            "must authorize plaintext cloud schedules when DesktopAuthProvider reports has_authenticated_session=None with cached user id"
+        );
+        rt_provider_ok.shutdown().await;
+
+        // 2. Fail closed when ControlPlane reports unauthenticated, missing user id, or mismatched user.
+        let rt_unauth = make_runtime_with_catalog(temp.path(), &mid, Some(false), Some(uid));
+        assert_eq!(resolve_connected_plaintext_user_id(&rt_unauth, &ws), None);
+        rt_unauth.shutdown().await;
+
+        let rt_provider_signed_out = make_runtime_with_catalog(temp.path(), &mid, None, None);
+        assert_eq!(
+            resolve_connected_plaintext_user_id(&rt_provider_signed_out, &ws),
+            None
+        );
+        rt_provider_signed_out.shutdown().await;
+
+        let rt_mismatch =
+            make_runtime_with_catalog(temp.path(), &mid, Some(true), Some("u-other-user"));
+        assert_eq!(resolve_connected_plaintext_user_id(&rt_mismatch, &ws), None);
+        rt_mismatch.shutdown().await;
+
+        // 3. Fail closed if credentials.json exists on disk and is corrupt.
+        std::fs::write(temp.path().join("credentials.json"), "{corrupt").unwrap();
+        let rt_corrupt = make_runtime_with_catalog(temp.path(), &mid, Some(true), Some(uid));
+        assert_eq!(resolve_connected_plaintext_user_id(&rt_corrupt, &ws), None);
+        rt_corrupt.shutdown().await;
     }
 }

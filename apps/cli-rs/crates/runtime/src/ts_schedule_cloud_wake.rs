@@ -495,6 +495,7 @@ fn is_permanent_block_error(code: Option<&str>) -> bool {
 struct RuntimeQueueStateInput<'a> {
     enabled: bool,
     scheduled_message: bool,
+    consumed_complete_message: bool,
     disabled_globally: bool,
     doc_blocked_code: Option<&'static str>,
     latest_run: Option<(&'a ScheduleLedgerRunRecord, Value)>,
@@ -509,6 +510,7 @@ fn compute_queue_and_message_state(
     let RuntimeQueueStateInput {
         enabled,
         scheduled_message,
+        consumed_complete_message,
         disabled_globally,
         doc_blocked_code,
         latest_run,
@@ -564,28 +566,31 @@ fn compute_queue_and_message_state(
 
     let message_state = if scheduled_message {
         Some(
-            match run_state_and_code {
-                Some((ScheduleRunState::Finished | ScheduleRunState::Dispatched, _)) => "sent",
-                Some((ScheduleRunState::Failed, _)) => "failed",
-                Some((ScheduleRunState::Skipped, _)) => "cancelled",
-                Some((
-                    ScheduleRunState::Pending
-                    | ScheduleRunState::Claimed
-                    | ScheduleRunState::SessionPrepared
-                    | ScheduleRunState::RetryWait,
-                    _,
-                )) => "pending",
-                None => {
-                    if enabled {
-                        "pending"
-                    } else if let Some(prev_msg) = existing_runtime
-                        .and_then(|v| v.get("messageState"))
-                        .and_then(Value::as_str)
-                        && matches!(prev_msg, "sent" | "failed")
-                    {
-                        if prev_msg == "sent" { "sent" } else { "failed" }
-                    } else {
-                        "cancelled"
+            if consumed_complete_message {
+                "sent"
+            } else {
+                match run_state_and_code {
+                    Some((ScheduleRunState::Finished | ScheduleRunState::Dispatched, _)) => "sent",
+                    Some((ScheduleRunState::Failed | ScheduleRunState::Skipped, _)) => "failed",
+                    Some((
+                        ScheduleRunState::Pending
+                        | ScheduleRunState::Claimed
+                        | ScheduleRunState::SessionPrepared
+                        | ScheduleRunState::RetryWait,
+                        _,
+                    )) => "pending",
+                    None => {
+                        if enabled {
+                            "pending"
+                        } else if let Some(prev_msg) = existing_runtime
+                            .and_then(|v| v.get("messageState"))
+                            .and_then(Value::as_str)
+                            && matches!(prev_msg, "sent" | "failed")
+                        {
+                            if prev_msg == "sent" { "sent" } else { "failed" }
+                        } else {
+                            "cancelled"
+                        }
                     }
                 }
             }
@@ -886,10 +891,18 @@ pub(crate) fn publish_runtime_states_and_hold(
             None
         };
 
+        let consumed_complete_message = scheduled_message
+            && runtime
+                .deps
+                .schedule_ledger
+                .has_consumed_complete_message(workspace_id, &schedule_id)
+                .unwrap_or(false);
+
         let (queue_state, blocked_code, message_state) =
             compute_queue_and_message_state(RuntimeQueueStateInput {
                 enabled,
                 scheduled_message,
+                consumed_complete_message,
                 disabled_globally,
                 doc_blocked_code,
                 latest_run: latest_run.as_ref().map(|(r, v)| (*r, v.clone())),
@@ -924,10 +937,18 @@ pub(crate) fn publish_runtime_states_and_hold(
             });
         }
 
+        let observed_definition_fingerprint = row
+            .get("definitionFingerprint")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let mut rt_obj = Map::new();
         rt_obj.insert("scheduleId".to_string(), json!(schedule_id));
         rt_obj.insert("machineId".to_string(), json!(runtime.deps.machine_id.0));
         rt_obj.insert("activationId".to_string(), json!(activation_id));
+        rt_obj.insert(
+            "observedDefinitionFingerprint".to_string(),
+            json!(observed_definition_fingerprint),
+        );
         if let Some(next_at) = next_scheduled_at {
             rt_obj.insert("nextScheduledAt".to_string(), json!(next_at));
         }
@@ -1260,4 +1281,48 @@ pub(crate) fn is_cloud_schedule_doc_synced(
     schedule_id: &str,
 ) -> bool {
     is_ts_schedule_doc_synced_for_runtime(runtime, workspace_id, schedule_id)
+}
+
+#[cfg(test)]
+mod runtime_status_tests {
+    use super::*;
+    use lody_app::WorkspaceId;
+    use lody_ports::{ScheduleLedgerRunRecord, ScheduleRunState};
+
+    #[test]
+    fn skipped_scheduled_message_maps_to_failed_state() {
+        let skipped_run = ScheduleLedgerRunRecord {
+            run_key: "rk-1".to_string(),
+            workspace_id: WorkspaceId("ws-1".to_string()),
+            schedule_id: "sched-1".to_string(),
+            state: ScheduleRunState::Skipped,
+            planned_at: 1_000,
+            payload_json: json!({ "errorCode": "DISPATCH_EXPIRED" }).to_string(),
+        };
+        let (_, _, msg_state) = compute_queue_and_message_state(RuntimeQueueStateInput {
+            enabled: true,
+            scheduled_message: true,
+            consumed_complete_message: false,
+            disabled_globally: false,
+            doc_blocked_code: None,
+            latest_run: Some((&skipped_run, json!({ "errorCode": "DISPATCH_EXPIRED" }))),
+            existing_runtime: None,
+            next_scheduled_at: None,
+            now_ms: 2_000,
+        });
+        assert_eq!(msg_state.as_deref(), Some("failed"));
+
+        let (_, _, sent_state) = compute_queue_and_message_state(RuntimeQueueStateInput {
+            enabled: true,
+            scheduled_message: true,
+            consumed_complete_message: true,
+            disabled_globally: false,
+            doc_blocked_code: None,
+            latest_run: None,
+            existing_runtime: None,
+            next_scheduled_at: None,
+            now_ms: 2_000,
+        });
+        assert_eq!(sent_state.as_deref(), Some("sent"));
+    }
 }
