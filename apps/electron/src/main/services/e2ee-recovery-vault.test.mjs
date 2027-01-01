@@ -647,7 +647,7 @@ void test('continuing proves every workspace, revokes, then makes the new vault 
         })
       )
     )
-    assert.deepEqual(result, { outcome: 'Committed' })
+    assert.deepEqual(result, { outcome: 'Committed', proven: ['workspace'] })
     assert.deepEqual(log, ['setup', 'revoke'])
     assert.deepEqual(service.replacement, { current: vaultId, replacing: null })
   } finally {
@@ -2387,7 +2387,7 @@ void test('one-step password and passkey replacement, replacingMethods reporting
         })
       )
     )
-    assert.deepEqual(pwRes, { outcome: 'Committed' })
+    assert.deepEqual(pwRes, { outcome: 'Committed', proven: ['workspace'] })
     const pwVaultId = service.replacement.current
     assert.notEqual(pwVaultId, initial.vaultId)
     assert.equal(service.replacement.replacing, null)
@@ -2488,7 +2488,7 @@ void test('one-step password and passkey replacement, replacingMethods reporting
         })
       )
     )
-    assert.deepEqual(resumed, { outcome: 'Committed' })
+    assert.deepEqual(resumed, { outcome: 'Committed', proven: ['workspace'] })
     assert.equal(service.replacement.current, passkeyVaultId)
     assert.equal(service.replacement.replacing, null)
 
@@ -2514,7 +2514,7 @@ void test('one-step password and passkey replacement, replacingMethods reporting
         })
       )
     )
-    assert.deepEqual(zeroRes, { outcome: 'Committed' })
+    assert.deepEqual(zeroRes, { outcome: 'Committed', proven: [] })
     assert.notEqual(service.replacement.current, passkeyVaultId)
     assert.ok(service.index.get(service.replacement.current))
   } finally {

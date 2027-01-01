@@ -115,7 +115,12 @@ import {
   scheduleDeclarationSubject,
 } from '@lody/shared/e2ee-execution-intent';
 import type { ScheduleDocument } from '@lody/shared';
-import { decodeMemberKeyPackage, memberOfferCheckpoint, signMemberOffer } from './member';
+import {
+  decodeMemberKeyPackage,
+  memberAdmissionBlocked,
+  memberOfferCheckpoint,
+  signMemberOffer,
+} from './member';
 import { irohTargetDevice, makePersonalIrohRoute } from './iroh-route';
 import type { PersonalIrohEndpoint } from './platform';
 
@@ -1741,13 +1746,16 @@ export const openPersonalSession = Effect.fnUntraced(function* (
               mode === 'email' &&
               result.offer.mode === 'email' &&
               result.offer.genesisRecordHex === offer.genesisRecordHex;
+            const stored = result.offer.token === offer.token;
             if (
               result.offer.workspaceId !== offer.workspaceId ||
               result.offer.genesisHash !== offer.genesisHash ||
-              (result.offer.token !== offer.token && !resent)
+              (!stored && !resent)
             )
               return yield* fail('conflict');
-            return result.offer;
+            // A link's pins must not pass through the relay, which could have changed the
+            // checkpoint: hand out what this device signed.
+            return stored ? offer : result.offer;
           })
         ),
       /** Waiting applicants this device can admit. A malformed, stale or swapped package is
@@ -1823,6 +1831,10 @@ export const openPersonalSession = Effect.fnUntraced(function* (
                 return yield* fail('conflict');
               return { device, command: null, evidence: null };
             }
+            // Once signed, an admission the relay turns down holds the journal and can no
+            // longer be refused, so a full or unpaid workspace is found out before that.
+            if (memberAdmissionBlocked(yield* port.pending(memberAccess()), requestId))
+              return yield* fail('conflict');
             return { device, command: admitMember(proof.request), evidence: proof.evidence };
           })
         ),
@@ -1830,8 +1842,34 @@ export const openPersonalSession = Effect.fnUntraced(function* (
       previewed: (requestId: string) => memberPreviews.has(requestId),
       read: (requestId: string) =>
         run(Effect.flatMap(membersPort(), (port) => port.read(memberAccess(), requestId))),
+      /** Refuses a request, unless the verified ledger already admits it or the admission this
+       * device signed for it is still open: those bytes may yet be appended, by the relay or
+       * by the next `resume`. */
       reject: (requestId: string) =>
-        run(Effect.flatMap(membersPort(), (port) => port.reject(memberAccess(), requestId))),
+        run(
+          Effect.gen(function* () {
+            const port = yield* membersPort();
+            const { record } = yield* submission.pending();
+            const body =
+              record && (yield* Effect.fromResult(decodeRecord(new Uint8Array(record)))).body;
+            const pendingAdmission =
+              body?.type === 'ordinary' &&
+              body.operation.type === 'admitMember' &&
+              toHex(body.operation.request.requestId.toBytes()) === requestId
+                ? body
+                : null;
+            if (pendingAdmission || (yield* admitted()).inspectState().members.has(requestId)) {
+              yield* serialRound(control.refresh());
+              const view = yield* admitted();
+              if (
+                view.inspectState().members.has(requestId) ||
+                (pendingAdmission !== null && view.head.equals(pendingAdmission.previousHash))
+              )
+                return { state: 'allowed' as const };
+            }
+            return yield* port.reject(memberAccess(), requestId);
+          })
+        ),
       revoke: (token: string) =>
         run(Effect.flatMap(membersPort(), (port) => port.revoke(memberAccess(), token))),
     };

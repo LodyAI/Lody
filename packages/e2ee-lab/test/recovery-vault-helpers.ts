@@ -406,6 +406,7 @@ export const replacementFixture = Effect.fnUntraced(function* (dir: string) {
     replaceAccountVault({
       workspaces: [
         {
+          id: 'synthetic',
           name: 'synthetic workspace',
           setup: workflow.setup,
           revokeOtherRecoveryDevices: workflow.revokeOtherRecoveryDevices,

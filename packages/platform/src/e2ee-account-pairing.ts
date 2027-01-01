@@ -175,12 +175,19 @@ export type E2eeAutomaticPairingReview = Omit<E2eeAutomaticPairingState, 'pairin
   requestId?: string;
   /** When that request was made. Display only. */
   requestedAt?: number;
+  /** Estimated by the service from the request IP; display it as approximate. Null when it
+   * has none; present with `requestedAt`. */
+  approximateLocation?: string | null;
   /** Requested workspaces this device can approve, the request's own `workspaceId`
    * first. Present only after `verifyAutomaticPairingCode` accepted the entered code. */
   workspaces?: readonly E2eeAccountPairingApprovableWorkspace[];
   /** Requested workspaces this device cannot sign for; they stay pending for another device.
    * Present only after `verifyAutomaticPairingCode` accepted the entered code. */
   unavailable?: readonly E2eeAccountPairingWorkspace[];
+  /** The announcement this one renews, as last listed here: its device kept asking. Told
+   * from the workspace and the unverified name alone, so it decides only whether to ask
+   * again by itself. */
+  replaces?: string;
 };
 /** Optional real runtime capability. Discovery alone never grants access. */
 export interface E2eeAutomaticPairingRuntime {
@@ -208,7 +215,11 @@ export interface E2eeAutomaticPairingRuntime {
   /** Signs the verified request once, through the account pairing protocol. `workspaceIds`
    * narrows the verified review's `workspaces`; omitted, all of them are approved. The
    * request's own workspace is always included, ids outside the review are ignored, and
-   * the first approval fixes the set for every retry. */
-  approveAutomaticPairing?(id: string, workspaceIds?: readonly string[]): Promise<void>;
+   * the first approval fixes the set for every retry. Answers with each workspace's
+   * outcome, or `null` when the request ended elsewhere before anything was signed. */
+  approveAutomaticPairing?(
+    id: string,
+    workspaceIds?: readonly string[]
+  ): Promise<E2eeAccountPairingApproval | null>;
   declineAutomaticPairing?(id: string): Promise<void>;
 }

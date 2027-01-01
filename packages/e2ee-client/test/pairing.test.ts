@@ -24,6 +24,7 @@ import {
   memberCheckpointHolds,
   memberOfferWithGenesis,
   memberPairingOffer,
+  memberSafetyNumber,
   parseMemberLinkSecret,
   signMemberOffer,
   verifyMemberJoinRequestMac,
@@ -289,5 +290,11 @@ describe('member invitation v2 (formats-v1 §18.1)', () => {
         requestMac,
       })
     ).toBe(false);
+  });
+
+  it('shows the same safety number for a join request as the Rust client', () => {
+    expect(memberSafetyNumber('{"version":2,"evidenceHex":"00"}')).toBe(
+      '94841 64122 34751 73346 90101 44082'
+    );
   });
 });

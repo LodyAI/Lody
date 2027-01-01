@@ -1364,6 +1364,8 @@ async fn recovery_vault_replacement_begin_continue_after_interruption_and_abando
     .await
     .expect("continue replacement");
     assert_eq!(continued["outcome"], "Committed");
+    // The setup step counts a replacement as done only for a workspace named here.
+    assert_eq!(continued["proven"], json!([ws_id]));
 
     // Begin another replacement and abandon it
     let file3 = dir_a.join("vault-3.lodyrecovery");

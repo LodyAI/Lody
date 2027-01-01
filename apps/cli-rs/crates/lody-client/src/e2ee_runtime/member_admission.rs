@@ -576,6 +576,8 @@ impl LoroE2eeRuntimeEngine {
                         format!("sign AdmitMember record: {e}"),
                     )
                 })?;
+                self.record_member_admission(workspace_id, &request_id, &head_hash)
+                    .await?;
                 let reply = cloud
                     .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeWorkspacesAppendRecord {
                         workspace_id: workspace_id.0.clone(),

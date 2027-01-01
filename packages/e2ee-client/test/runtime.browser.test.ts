@@ -20,6 +20,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { KEY_DELIVERY_RETRY_DELAYS } from '../src/account-requester';
+import { memberSafetyNumber } from '../src/member';
 
 type Fixture = typeof import('./browser/host-fixture');
 type Surface = typeof globalThis & { HostFixture: Fixture };
@@ -150,12 +151,9 @@ function bundleControlRoute() {
               ({ path }) => ({ path: testRequire.resolve(path) })
             );
             builder.onResolve({ filter: /^@stylexjs\/stylex$/ }, () => ({ path: stylexStub }));
-            // Relatively imported lost-access display page and hosted workspace removal.
+            // Relatively imported hosted workspace removal.
             builder.onResolve(
-              {
-                filter:
-                  /^(?:\.\/|(?:\.\.\/)+components\/pages\/)e2ee-(?:lost-access|workspace-removal)$/,
-              },
+              { filter: /^(?:\.\.\/)+components\/pages\/e2ee-workspace-removal$/ },
               () => ({ path: ports })
             );
             builder.onResolve(
@@ -378,7 +376,7 @@ it.each(['chromium', 'webkit'] as const)(
       expect(await good(page, 'openBody')).toEqual([72, 105]);
       // Team management on the portable runtime: invite, list, admit exactly the shown
       // applicant, never twice, and never one the relay swapped after the preview.
-      expect(await good(page, 'memberInvite')).toBe('link');
+      expect(await good(page, 'memberInvite')).toEqual({ mode: 'link', signed: true });
       const applicant = await good(page, 'memberApplicant');
       expect((await call(page, 'memberApprove')).ok).toBe(false);
       const second = await good(page, 'memberSecondApplicant');
@@ -396,6 +394,17 @@ it.each(['chromium', 'webkit'] as const)(
       expect(await good(page, 'memberAdmitted')).toBe(false);
       await good(page, 'memberRestore');
       const beforeAdmission = (await good(page, 'memberRecordCount')) as number;
+      // A full workspace is found out before anything is signed, so the request can be refused.
+      await good(page, 'memberSetFull');
+      expect((await call(page, 'memberApprove')).reason).toBe('conflict');
+      expect(await good(page, 'memberReject')).toEqual({ state: 'rejected' });
+      await good(page, 'memberSetFull');
+      // An approval that never reached the ledger can still be appended, so it is not refused,
+      // and asking to refuse sends nothing.
+      await good(page, 'memberFailNextAppend');
+      expect((await call(page, 'memberApprove')).ok).toBe(false);
+      expect(await good(page, 'memberReject')).toEqual({ state: 'allowed' });
+      expect(await good(page, 'memberRecordCount')).toBe(beforeAdmission);
       // The admission lands but its reply and the read-back are both lost; once online, the
       // retry settles the same original instead of staying pending or signing again.
       await good(page, 'memberLoseReply');
@@ -408,13 +417,21 @@ it.each(['chromium', 'webkit'] as const)(
       expect(await good(page, 'memberRecordCount')).toBe(beforeAdmission + 1);
       expect(await good(page, 'memberApprove')).toMatchObject({ admitted: true });
       expect(await good(page, 'memberRecordCount')).toBe(beforeAdmission + 1);
+      // Already in the verified ledger's active members: refusing still answers `allowed`
+      // instead of falling through to a dishonest relay that would answer `rejected`.
+      expect(await good(page, 'memberReject')).toEqual({ state: 'allowed' });
       expect(await good(page, 'memberSecondAdmitted')).toBe(false);
       // A previewed device's request id was signed by another device that a different
       // administrator admitted; the relay then serves that package. Approving the preview
       // reports no success and delivers no key to the other device.
       const third = await good(page, 'memberPreviewThird');
       expect(await good(page, 'memberList')).toContain(third);
+      await good(page, 'memberFailNextAppend');
+      expect((await call(page, 'memberApprove')).ok).toBe(false);
       await good(page, 'memberAdmitSameRequestElsewhere');
+      // Another record took the place of that approval: it can be refused now.
+      expect(await good(page, 'memberReject')).toEqual({ state: 'rejected' });
+      expect(await good(page, 'memberApprove')).toMatchObject({ admitted: false });
       await good(page, 'refresh');
       expect((await call(page, 'memberApprove')).reason).toBe('conflict');
       expect(
@@ -448,6 +465,15 @@ it.each(['chromium', 'webkit'] as const)(
         expect((await call(page, 'memberAutomatic')).reason).toBe('invalid-input');
       }
       expect(await good(page, 'memberRecordCount')).toBe(beforeEmail);
+      // When the signed admission already landed on the relay after a dropped reply and
+      // read-back, refusing syncs the verified ledger forward past previousHash and still
+      // answers `allowed` instead of calling the dishonest relay's `reject`.
+      await good(page, 'memberFailNextAppend');
+      expect((await call(page, 'memberApprove')).ok).toBe(false);
+      await good(page, 'memberLoseReply');
+      expect((await call(page, 'memberApprove')).ok).toBe(false);
+      await good(page, 'memberOnline');
+      expect(await good(page, 'memberReject')).toEqual({ state: 'allowed' });
       expect(await good(page, 'memberApprove')).toMatchObject({ admitted: true });
       expect(await good(page, 'memberRecordCount')).toBe(beforeEmail + 1);
       // The invitation admits one membership: a second device presenting it is refused.
@@ -546,7 +572,7 @@ async function openedOwnerRuntime(directory: string) {
   expect(await good(page, 'claim')).toMatchObject({ ready: true });
   await good(page, 'open');
   expect(await good(page, 'receive')).toMatchObject({ hasCurrentKey: true });
-  expect(await good(page, 'memberInvite')).toBe('link');
+  expect(await good(page, 'memberInvite')).toEqual({ mode: 'link', signed: true });
   return { context, page };
 }
 /** An admitted, key-holding owner device whose runtime has just approved one applicant
@@ -1851,6 +1877,8 @@ it.each(['chromium', 'webkit'] as const)(
       expect(waiting).toMatchObject({
         requestId: request.requestId,
         offer: { mode: 'link', token: 'cd'.repeat(32) },
+        // The applicant reads out the number of its own package, not one the relay names.
+        safetyNumber: memberSafetyNumber(request.keyPackageHex),
       });
       // Not admitted yet: a reopened page resumes waiting, not as joined.
       expect(waiting).not.toHaveProperty('joined');

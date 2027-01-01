@@ -718,6 +718,7 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
           submitOriginal: submitOriginalFor(workspace.id),
         };
         return {
+          id: workspace.id,
           name: workspace.name,
           setup: () =>
             rawRequest(() => options.commands.setup(workspace.id, ports)).pipe(

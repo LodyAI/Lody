@@ -30,6 +30,7 @@ import {
   memberPairingOffer,
   memberCheckpointHolds,
   memberPairingOfferFor,
+  memberSafetyNumber,
   MemberOfferSchema,
 } from './member';
 import {
@@ -1689,6 +1690,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
           return {
             offer: found.saved.offer,
             requestId: found.p.offer.pairingSessionId,
+            safetyNumber: memberSafetyNumber(found.saved.keyPackageHex),
             ...(joined ? { joined: true as const } : {}),
             ...(unsubmitted ? { submitted: false as const } : {}),
             ...(upgradeRequired ? { upgradeRequired: true as const } : {}),

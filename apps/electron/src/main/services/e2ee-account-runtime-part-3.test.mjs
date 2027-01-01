@@ -69,6 +69,7 @@ import {
   twoDeviceMemberJoin,
   verifyLedger
 } from './e2ee-account-runtime-test-helpers.mjs'
+import { memberSafetyNumber } from '@lody/e2ee-client/member'
 import { deviceIdOf } from '@lody/e2ee-core/protocol'
 
 void test('a personal delivery retry cannot cross a same-account logout and login generation', async () => {
@@ -1337,6 +1338,153 @@ void test(
   }
 )
 
+void test(
+  'an approval that may still be appended is not refused until another record takes its place',
+  { timeout: 30_000 },
+  async (t) => {
+    let offline = false
+    const f = await twoDeviceMemberJoin(t, {
+      latency: (name) =>
+        name === 'appendRecord' && offline ? Effect.fail(new Error('offline')) : Effect.void
+    })
+    await f.approver.open('team')
+    const first = await f.submit()
+    const others = [await f.addMember('m2', 3), await f.addMember('m3', 4)]
+    const approve = ({ requestId, keyPackageHex }) =>
+      f.approver.approveMemberJoin('team', requestId, 'explicit', keyPackageHex)
+    await f.approver.memberJoinRequests('team')
+    // The first approval also appends the record that precedes every admission.
+    await approve(others[0].submitted)
+    offline = true
+    await assert.rejects(approve(first))
+    assert.equal((await f.approver.rejectMemberJoin('team', first.requestId)).state, 'allowed')
+    assert.equal(f.requests.get(first.requestId).state, 'pending')
+    offline = false
+    await approve(others[1].submitted)
+    assert.equal((await f.approver.rejectMemberJoin('team', first.requestId)).state, 'rejected')
+    await f.approver.keyDeliveryIdle('acc1', 'team')
+  }
+)
+
+void test(
+  'a full or unpaid workspace signs no approval, and one signed before stays allowed',
+  { timeout: 30_000 },
+  async (t) => {
+    let seats = {}
+    let offline = false
+    const f = await twoDeviceMemberJoin(t, {
+      latency: (name) =>
+        name === 'appendRecord' && offline ? Effect.fail(new Error('offline')) : Effect.void,
+      seats: () => seats
+    })
+    await f.approver.open('team')
+    const first = await f.submit()
+    const [second, third, fourth] = [
+      (await f.addMember('m2', 3)).submitted,
+      (await f.addMember('m3', 4)).submitted,
+      (await f.addMember('m4', 5)).submitted
+    ]
+    const approve = ({ requestId, keyPackageHex }) =>
+      f.approver.approveMemberJoin('team', requestId, 'explicit', keyPackageHex)
+    const refuse = async ({ requestId }) =>
+      (await f.approver.rejectMemberJoin('team', requestId)).state
+    await f.approver.memberJoinRequests('team')
+    // The first approval also appends the record that precedes every admission.
+    await approve(second)
+    const before = f.records.length
+    seats = { memberLimitReached: true }
+    await assert.rejects(approve(first), /e2ee_conflict/)
+    assert.equal(f.records.length, before)
+    assert.equal(await refuse(first), 'rejected')
+    seats = { paymentAction: 'payment_required' }
+    await assert.rejects(approve(third), /e2ee_conflict/)
+    assert.equal(f.records.length, before)
+    assert.equal(await refuse(third), 'rejected')
+    // The relay may keep a signed approval and only say that the workspace is full.
+    seats = {}
+    offline = true
+    await assert.rejects(approve(fourth))
+    seats = { memberLimitReached: true }
+    assert.equal(await refuse(fourth), 'allowed')
+    await f.approver.keyDeliveryIdle('acc1', 'team')
+  }
+)
+
+void test(
+  "a listed request that carries another request's package is left out",
+  { timeout: 30_000 },
+  async (t) => {
+    const f = await twoDeviceMemberJoin(t)
+    await f.approver.open('team')
+    const first = await f.submit()
+    const second = (await f.addMember('m2', 3)).submitted
+    f.requests.get(second.requestId).keyPackageHex = first.keyPackageHex
+    const { items } = await f.approver.memberJoinRequests('team')
+    assert.deepEqual([...items.map((item) => item.requestId)], [first.requestId])
+  }
+)
+
+void test(
+  'an approval already appended to the verified ledger is answered allowed even against a dishonest relay',
+  { timeout: 30_000 },
+  async (t) => {
+    let armDropAfterAppend = false
+    let dropRefreshOnce = false
+    let dropMemberReadOnce = false
+    let rejectCalls = 0
+    const f = await twoDeviceMemberJoin(t, {
+      latency: (name, meta) => {
+        if (meta?.device !== 'owner') return Effect.void
+        if (name === 'memberReject') {
+          rejectCalls++
+          return Effect.void
+        }
+        if (name === 'appendRecord' && armDropAfterAppend) {
+          armDropAfterAppend = false
+          dropRefreshOnce = true
+          dropMemberReadOnce = true
+          return Effect.void
+        }
+        if (name === 'history' && dropRefreshOnce) {
+          dropRefreshOnce = false
+          return Effect.fail(new Error('offline'))
+        }
+        if (name === 'memberRead' && dropMemberReadOnce) {
+          dropMemberReadOnce = false
+          return Effect.fail(new Error('offline'))
+        }
+        return Effect.void
+      }
+    })
+    await f.approver.open('team')
+    const first = await f.submit()
+    const prefix = await f.addMember('m2', 3)
+    const approve = ({ requestId, keyPackageHex }) =>
+      f.approver.approveMemberJoin('team', requestId, 'explicit', keyPackageHex)
+    await f.approver.memberJoinRequests('team')
+    // The first approval appends the writer-prefix record that precedes every admission.
+    await approve(prefix.submitted)
+    const beforeRecords = f.records.length
+    // The signed admission lands on the relay, but the follow-up refresh and read-back both fail,
+    // leaving the local ledger at previousHash until rejectMemberJoin refreshes it.
+    armDropAfterAppend = true
+    await assert.rejects(approve(first))
+    assert.equal(f.records.length, beforeRecords + 1)
+    assert.equal(dropRefreshOnce, false)
+    assert.equal(dropMemberReadOnce, false)
+    // Simulate a dishonest relay that still treats the already-admitted request as pending and
+    // would return 'rejected' if memberReject were called.
+    f.requests.get(first.requestId).state = 'pending'
+    // First call: head advances past previousHash during refresh, but requestId is now in members.
+    assert.equal((await f.approver.rejectMemberJoin('team', first.requestId)).state, 'allowed')
+    // Second call: local ledger is already synced forward past previousHash with requestId active.
+    assert.equal((await f.approver.rejectMemberJoin('team', first.requestId)).state, 'allowed')
+    assert.equal(rejectCalls, 0)
+    assert.equal(f.requests.get(first.requestId).state, 'pending')
+    await f.approver.keyDeliveryIdle('acc1', 'team')
+  }
+)
+
 void test('preload admits every renderer-facing E2EE IPC method', async () => {
   // Preload lists the E2EE methods it admits; every `@IpcMethod()` must be on it,
   // or the renderer cannot call a method the product already uses (#2204 shipped
@@ -2017,7 +2165,11 @@ void test(
     assert.notEqual(second.requestId, first.requestId)
     assert.equal(
       JSON.stringify(await f.joiner.pendingMemberJoin('team')),
-      JSON.stringify({ offer: again, requestId: second.requestId })
+      JSON.stringify({
+        offer: again,
+        requestId: second.requestId,
+        safetyNumber: memberSafetyNumber(second.keyPackageHex)
+      })
     )
   }
 )
@@ -2103,7 +2255,11 @@ void test(
     // The new request is the retained pending join; the removed one no longer refuses it.
     assert.equal(
       JSON.stringify(await f.joiner.pendingMemberJoin('team')),
-      JSON.stringify({ offer: again, requestId: second.requestId })
+      JSON.stringify({
+        offer: again,
+        requestId: second.requestId,
+        safetyNumber: memberSafetyNumber(second.keyPackageHex)
+      })
     )
   }
 )
@@ -2139,7 +2295,11 @@ void test(
     assert.notEqual(second.requestId, first.requestId)
     assert.equal(
       JSON.stringify(await f.joiner.pendingMemberJoin('team')),
-      JSON.stringify({ offer: again, requestId: second.requestId })
+      JSON.stringify({
+        offer: again,
+        requestId: second.requestId,
+        safetyNumber: memberSafetyNumber(second.keyPackageHex)
+      })
     )
   }
 )
@@ -2359,6 +2519,7 @@ void test('approveMemberJoin surfaces allowlisted errors and masks unallowlisted
           state: 'pending',
           keyPackageHex: 'abcd'
         }),
+      memberPending: () => Effect.succeed({ invitations: [], items: [], hasMore: false }),
       appendRecord: () => Effect.fail(appendFailure)
     },
     host: {
@@ -3107,12 +3268,15 @@ void test(
     const unsubmitted = await f.joiner.pendingMemberJoin('team')
     assert.ok(unsubmitted?.requestId)
     assert.equal(unsubmitted.submitted, false)
+    // What the applicant reads out exists before the relay ever answered.
+    assert.match(unsubmitted.safetyNumber, /^\d{5}( \d{5}){5}$/)
 
     // Network recovers and the link is reopened without #s= (linkSecret omitted):
     // retrying prepareMemberJoin must reuse the persisted requestMac and exact saved request.
     failSubmit = false
     const submitted = await f.submit()
     assert.equal(submitted.requestId, unsubmitted.requestId)
+    assert.equal(memberSafetyNumber(submitted.keyPackageHex), unsubmitted.safetyNumber)
     assert.match(submitted.requestMac ?? '', /^[0-9a-f]{64}$/)
     const afterSubmit = await f.joiner.pendingMemberJoin('team')
     assert.equal(afterSubmit?.requestId, unsubmitted.requestId)

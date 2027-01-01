@@ -388,13 +388,14 @@ request under that code, and accepts it only if it names the announced workspace
 the announced deadline (`pairing-code-mismatch` otherwise). The verified review lists the
 approvable workspaces, and `approveAutomaticPairing(id, workspaceIds?)` signs that set,
 always including the announced workspace,
-once through the existing request/approval HMAC workflow. Approval does not inspect the request again:
+once through the existing request/approval HMAC workflow. It answers with each workspace's
+outcome, or `null` when the request ended elsewhere before anything was signed. Approval does not inspect the request again:
 the native workflow rechecks its MAC and expiry before signing and answers a retry with
 the exact completion receipt, which a fresh inspection would wrongly refuse. A wrong code ends nothing:
 guessing a 128-bit code is infeasible, so there is no attempt counter.
 
 The application owns this coordinator independently of content readers. Leaving a
-page or choosing Later retains the request in that owner; account replacement or
+page or closing the question retains the request in that owner; account replacement or
 shutdown disposes it. A host restart loses the memory-only secret and requires a new
 request, while retaining the device identity. A retry after a lost reply finds the same
 retained request by its deadline; another window's open request is refused as
@@ -443,7 +444,9 @@ and a committed epoch commitment before R admits the new device. [Spec](../../sp
 `replaceAccountVault` proves a new R for every workspace before revoking any old R, and
 makes the new vault current last. With `compromised` it revokes the old Rs first, accepting
 a gap in recovery. A workspace that proves this device lost access is skipped. Every step resumes from its own journal, so rerunning is
-safe. `abandonVaultReplacement` gives up on the device that started, and
+safe. `proven` in the result lists the workspaces whose new R passed: one that was skipped, or
+that the service left out of its list, is missing there. `abandonVaultReplacement` gives up on
+the device that started, and
 `planVaultReplacement` names workspaces the device cannot act on.
 `recoverySubmitOriginal` and `recoveryFetchEnvelope` adapt the service to core.
 [Spec](../../specs/e2ee/recovery-vault.md).
@@ -496,6 +499,10 @@ later attempts refresh the ledger and run a full round, up to eight retries spac
 out, the ledger no longer lets this device send, or the runtime is retired. A task left by
 an earlier session is also listed as `failed` until that retry. Its task stays in the core
 distribution journal, so any later key round on this device also sends it.
+
+A member's device that opens the workspace also runs one key round of its own a little later.
+At most one such round is in flight, spaced by an interval. It borrows the reader only while
+it runs and only reports failure.
 
 ## Vault admission
 

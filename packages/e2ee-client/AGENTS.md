@@ -89,8 +89,9 @@ and [platform rules](../platform/AGENTS.md) before changing these boundaries.
   for a manual retry ([schedule](README.md#member-key-delivery)). An open on
   an active member's non-recovery device schedules one delayed background installing key
   round, even before the current key is installed: it receives and installs before it
-  distributes. At most one is in flight, spaced by an interval; it borrows the reader
-  only while it runs and only reports failure.
+  distributes.
+  A created link returns the offer signed here, never the relay's copy. Refusing
+  answers `allowed`, and refuses nothing, while the admission signed here may still be appended.
   Unattended automatic approval is disabled on both portable and desktop hosts:
   `approveMemberJoin` accepts only `'explicit'` and refuses `'automatic'` with
   `invalid-input`. Retained joins, links and lists still read offers without signatures,

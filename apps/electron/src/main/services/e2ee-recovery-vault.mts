@@ -444,7 +444,7 @@ export interface RecoveryWorkspaceTarget {
     readonly local: RecoveryVaultLocalStore['Service']
     readonly submitOriginal: WorkspaceRecoveryInput['submitOriginal']
     readonly fetchCurrentEnvelope: WorkspaceRecoveryInput['fetchCurrentEnvelope']
-  }) => Effect.Effect<Omit<VaultReplacementWorkspace, 'name'>, unknown, Scope.Scope>
+  }) => Effect.Effect<Omit<VaultReplacementWorkspace, 'id' | 'name'>, unknown, Scope.Scope>
   readonly abandonOwner: (ports: {
     readonly vaultId: string
     readonly local: RecoveryVaultLocalStore['Service']
@@ -496,14 +496,14 @@ const openWorkspaceTargets = <T extends object>(
   openTarget: (target: RecoveryWorkspaceTarget) => Effect.Effect<T, unknown, Scope.Scope>
 ) =>
   Effect.gen(function* () {
-    const workspaces: Array<{ readonly name: string } & T> = []
+    const workspaces: Array<{ readonly id: string; readonly name: string } & T> = []
     for (const target of targets) {
       const opened = yield* Effect.result(openTarget(target))
       if (Result.isFailure(opened)) {
         if (isVaultWorkspaceAccessLoss(opened.failure)) continue
         return yield* Effect.fail(opened.failure)
       }
-      workspaces.push({ name: target.name, ...opened.success })
+      workspaces.push({ id: target.id, name: target.name, ...opened.success })
     }
     return workspaces
   })
