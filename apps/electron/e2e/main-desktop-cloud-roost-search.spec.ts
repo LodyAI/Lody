@@ -340,6 +340,37 @@ async function createSearchFixture() {
       await expect(p.locator(COMPOSER_SELECTOR).first()).toBeEditable({ timeout: 30000 })
       return p
     },
+    async signOutAndSignBackIn(p: Page) {
+      await fixture.invoke('auth.signOut')
+      await expect
+        .poll(() => fixture.invoke<{ phase?: string }>('auth.getLoginState'), { timeout: 20000 })
+        .toMatchObject({ phase: expect.not.stringMatching(/^authenticated$/) })
+      await expect.poll(() => existsSync(fixture.roostDbPath), { timeout: 10000 }).toBe(false)
+      await expect
+        .poll(() => existsSync(`${fixture.roostDbPath}-wal`), { timeout: 5000 })
+        .toBe(false)
+      await expect
+        .poll(() => existsSync(`${fixture.roostDbPath}-shm`), { timeout: 5000 })
+        .toBe(false)
+
+      await fixture.invoke('auth.signInWithDevEmailPassword', {
+        email,
+        password,
+        rememberMe: true
+      })
+      await fixture.invoke('auth.setActive', { organizationId: workspaceId })
+      await p.evaluate(() => {
+        localStorage.setItem('lody-language', JSON.stringify('en'))
+        localStorage.setItem('lody-developer-mode-enabled', 'true')
+        localStorage.setItem('lody-roost-history-enabled', 'true')
+      })
+      await p.reload()
+      await waitForRuntimeReady(p)
+      await fixture.bridge('navigate', `/${workspaceSlug}/chat`)
+      await expect
+        .poll(() => fixture.bridge('getState'), { timeout: 45000 })
+        .toMatchObject({ workspaceId, runtimeReady: true })
+    },
     async saveFailureArtifacts(prefix: string) {
       for (const [index, win] of (app?.windows() ?? []).entries()) {
         await win
@@ -451,7 +482,13 @@ test('roost and legacy loro content search merges in command palette, updates li
     await searchPaletteForGroup(page2, roostToken, roostSessionId, 20000)
     await page2.keyboard.press('Escape')
 
-    // 7. Turning off Conversation Content Search deletes the local Roost index file.
+    // 7. Sign out removes local Roost index files; signing back in rebuilds and searches again.
+    await d.signOutAndSignBackIn(page2)
+    await searchPaletteForGroup(page2, roostToken, roostSessionId, 25000)
+    expect(existsSync(d.roostDbPath)).toBe(true)
+    await page2.keyboard.press('Escape')
+
+    // 8. Turning off Conversation Content Search deletes the local Roost index file.
     await d.bridge('navigate', `/${d.workspaceSlug}/settings/preferences`)
     const toggle = page2.locator('#conversation-search-toggle')
     await expect(toggle).toBeVisible({ timeout: 15000 })

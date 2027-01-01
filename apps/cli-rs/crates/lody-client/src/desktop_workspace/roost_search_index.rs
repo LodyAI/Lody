@@ -32,9 +32,9 @@ use unicode_normalization::UnicodeNormalization as _;
 use rusqlite::{Connection, OpenFlags, params};
 
 use super::search::{atomic_write_json, remove_file_if_present};
+use crate::error::map_client_err;
 use crate::rooms::{json_from_wire_value, session_roost_id};
 use crate::roost_index_client::{next_suppressed, read_roost_event_cursor};
-use crate::session_sync_roost::fetch_roost_turns_batch;
 use lody_mobile_projection::roost_history::{
     RawRoostTurn, RoostProjectionOptions, reconstruct_roost_entries_detailed_with_options,
 };
@@ -48,8 +48,9 @@ const MAX_LOCAL_HEADERS_PER_SESSION: usize = 50_000;
 const MAX_FIELD_CHARS: usize = 128 * 1024;
 const MS_PER_DAY: f64 = 86_400_000.0;
 const RECENCY_DECAY_HALF_LIFE_DAYS: f64 = 30.0;
-const WORKER_IDLE_POLL_MS: u64 = 2_000;
-const WORKER_IDLE_EXIT_POLLS: u32 = 3;
+const MAX_RETRY_ATTEMPTS: u32 = 4;
+const BASE_RETRY_BACKOFF_MS: u64 = 2_000;
+const MAX_RETRY_BACKOFF_MS: u64 = 16_000;
 
 const WEIGHT_USER: f64 = 2.0;
 const WEIGHT_PLAN: f64 = 1.4;
@@ -516,6 +517,101 @@ struct WorkerHandle {
     join: tokio::task::JoinHandle<()>,
 }
 
+struct SessionRetry {
+    attempts: u32,
+    exhausted: bool,
+}
+
+#[derive(Default)]
+struct RetryTracker {
+    /// Failed sessions awaiting bounded backoff retry or marked exhausted until next kick.
+    sessions: HashMap<String, SessionRetry>,
+    /// Sessions whose local Roost bodies are currently missing (`not_found` / `incomplete` /
+    /// omitted). Counted in `unsynced_sessions`, never retried in the background loop.
+    unsynced: HashSet<String>,
+    /// Consecutive `load_cursors_and_prune` failures (bounded by `MAX_RETRY_ATTEMPTS`).
+    cursor_load_failures: u32,
+    cursor_load_exhausted: bool,
+}
+
+#[cfg(feature = "sqlite-store")]
+impl RetryTracker {
+    fn reset_exhausted_for_new_kick(&mut self) {
+        self.unsynced.clear();
+        self.sessions.retain(|_, entry| !entry.exhausted);
+        if self.cursor_load_exhausted {
+            self.cursor_load_failures = 0;
+            self.cursor_load_exhausted = false;
+        }
+    }
+
+    fn record_session_outcome(&mut self, sid: &str, outcome: &SessionSyncOutcome) {
+        match outcome {
+            SessionSyncOutcome::UpToDate | SessionSyncOutcome::Updated => {
+                self.sessions.remove(sid);
+                self.unsynced.remove(sid);
+            }
+            SessionSyncOutcome::Unsynced => {
+                self.sessions.remove(sid);
+                self.unsynced.insert(sid.to_owned());
+            }
+            SessionSyncOutcome::FailedRetry => {
+                self.unsynced.remove(sid);
+                let entry = self
+                    .sessions
+                    .entry(sid.to_owned())
+                    .or_insert_with(|| SessionRetry {
+                        attempts: 0,
+                        exhausted: false,
+                    });
+                entry.attempts = entry.attempts.saturating_add(1);
+                entry.exhausted = entry.attempts >= MAX_RETRY_ATTEMPTS;
+            }
+        }
+    }
+
+    fn pending_count(&self) -> u64 {
+        self.sessions.values().filter(|e| !e.exhausted).count() as u64
+    }
+
+    fn unsynced_count(&self) -> u64 {
+        let exhausted = self.sessions.values().filter(|e| e.exhausted).count() as u64;
+        self.unsynced.len() as u64 + exhausted
+    }
+
+    fn next_retry_delay(&self) -> Option<std::time::Duration> {
+        let mut min_attempts: Option<u32> = None;
+        if self.cursor_load_failures > 0 && !self.cursor_load_exhausted {
+            min_attempts = Some(self.cursor_load_failures);
+        }
+        for entry in self.sessions.values() {
+            if !entry.exhausted {
+                min_attempts = Some(match min_attempts {
+                    Some(cur) => cur.min(entry.attempts),
+                    None => entry.attempts,
+                });
+            }
+        }
+        min_attempts.map(retry_backoff_duration)
+    }
+
+    fn pending_session_ids(&self) -> Vec<String> {
+        self.sessions
+            .iter()
+            .filter(|(_, e)| !e.exhausted)
+            .map(|(sid, _)| sid.clone())
+            .collect()
+    }
+}
+
+fn retry_backoff_duration(attempts: u32) -> std::time::Duration {
+    let shift = attempts.saturating_sub(1).min(8);
+    let ms = BASE_RETRY_BACKOFF_MS
+        .saturating_mul(1u64 << shift)
+        .min(MAX_RETRY_BACKOFF_MS);
+    std::time::Duration::from_millis(ms)
+}
+
 struct WorkspaceIndexState {
     epoch: AtomicU64,
     session_gen: AtomicU64,
@@ -525,8 +621,11 @@ struct WorkspaceIndexState {
     write_gate: Mutex<()>,
     deleted_sessions: Mutex<HashMap<String, u64>>,
     progress: Mutex<LiveProgress>,
+    retry: Mutex<RetryTracker>,
     snapshot: Mutex<Option<SyncSnapshot>>,
     wake: Notify,
+    #[cfg(test)]
+    pass_done: Notify,
     worker: tokio::sync::Mutex<Option<WorkerHandle>>,
 }
 
@@ -539,8 +638,11 @@ impl WorkspaceIndexState {
             write_gate: Mutex::new(()),
             deleted_sessions: Mutex::new(HashMap::new()),
             progress: Mutex::new(LiveProgress::default()),
+            retry: Mutex::new(RetryTracker::default()),
             snapshot: Mutex::new(None),
             wake: Notify::new(),
+            #[cfg(test)]
+            pass_done: Notify::new(),
             worker: tokio::sync::Mutex::new(None),
         }
     }
@@ -1633,24 +1735,95 @@ fn referenced_turn_ids_from_envelope(raw: &RawRoostTurn) -> Vec<String> {
     out
 }
 
-async fn fetch_turns_strict(
-    roost: &RoostHandle,
-    turn_ids: &[String],
-) -> Result<HashMap<String, RawRoostTurn>, ()> {
+enum FetchTurnsOutcome {
+    Complete(HashMap<String, RawRoostTurn>),
+    /// The `LocalOnly` read succeeded without RPC/storage error, but at least one requested turn
+    /// body is absent (`status: "not_found"` / `"incomplete"` / omitted).
+    MissingLocal,
+    /// Actual RPC, storage, frame-budget, or JSON decode failure.
+    ReadError,
+}
+
+async fn fetch_turns_strict(roost: &RoostHandle, turn_ids: &[String]) -> FetchTurnsOutcome {
     let mut out = HashMap::with_capacity(turn_ids.len());
-    for chunk in turn_ids.chunks(HEADER_BATCH_LIMIT) {
-        let fetched = fetch_roost_turns_batch(roost, chunk.to_vec(), ReadMode::LocalOnly)
+    let mut saw_missing_local = false;
+    let mut stack: Vec<Vec<String>> = turn_ids
+        .chunks(HEADER_BATCH_LIMIT)
+        .map(|chunk| chunk.to_vec())
+        .rev()
+        .collect();
+
+    while let Some(batch) = stack.pop() {
+        if batch.is_empty() {
+            continue;
+        }
+        match roost
+            .read(
+                RoostQuery::Turns {
+                    turn_ids: batch.clone(),
+                },
+                ReadMode::LocalOnly,
+            )
             .await
-            .map_err(|_| ())?;
-        for tid in chunk {
-            let lower = tid.to_ascii_lowercase();
-            let Some(raw) = fetched.get(&lower) else {
-                return Err(());
-            };
-            out.insert(lower, raw.clone());
+        {
+            Ok(turns_wire) => {
+                let Ok(turns_json) = json_from_wire_value(WireValue(turns_wire)) else {
+                    return FetchTurnsOutcome::ReadError;
+                };
+                let turns_root = turns_json.get("data").unwrap_or(&turns_json);
+                let Some(raw_items) = turns_root.get("turns").and_then(Value::as_array) else {
+                    return FetchTurnsOutcome::ReadError;
+                };
+                let mut found_in_batch: HashMap<String, RawRoostTurn> =
+                    HashMap::with_capacity(raw_items.len());
+                for item in raw_items {
+                    match item.get("status").and_then(Value::as_str) {
+                        Some("found") => {
+                            let Some(turn) = RawRoostTurn::from_roost_turns_item(item) else {
+                                return FetchTurnsOutcome::ReadError;
+                            };
+                            found_in_batch.insert(turn.turn_id.clone(), turn);
+                        }
+                        Some("not_found" | "incomplete") => {
+                            saw_missing_local = true;
+                        }
+                        _ => return FetchTurnsOutcome::ReadError,
+                    }
+                }
+                for tid in &batch {
+                    let lower = tid.to_ascii_lowercase();
+                    if let Some(raw) = found_in_batch.remove(&lower) {
+                        out.insert(lower, raw);
+                    } else {
+                        saw_missing_local = true;
+                    }
+                }
+            }
+            Err(err) => {
+                let mapped = map_client_err(err);
+                if batch.len() > 1
+                    && matches!(
+                        mapped.kind,
+                        PortErrorKind::InvalidInput | PortErrorKind::Conflict
+                    )
+                {
+                    let mid = batch.len() / 2;
+                    let right = batch[mid..].to_vec();
+                    let left = batch[..mid].to_vec();
+                    stack.push(right);
+                    stack.push(left);
+                    continue;
+                }
+                return FetchTurnsOutcome::ReadError;
+            }
         }
     }
-    Ok(out)
+
+    if saw_missing_local {
+        FetchTurnsOutcome::MissingLocal
+    } else {
+        FetchTurnsOutcome::Complete(out)
+    }
 }
 
 #[cfg(feature = "sqlite-store")]
@@ -1685,8 +1858,11 @@ async fn sync_one_session_strict(
         Err(_) => return SessionSyncOutcome::Unsynced,
     };
     if stream_cursor == 0 {
-        if known_cursor.is_some() {
-            let _ = sqlite_impl::delete_session_guarded_sync(state, data_dir, &workspace_id.0, sid);
+        if known_cursor.is_some()
+            && sqlite_impl::delete_session_guarded_sync(state, data_dir, &workspace_id.0, sid)
+                .is_err()
+        {
+            return SessionSyncOutcome::FailedRetry;
         }
         return SessionSyncOutcome::Unsynced;
     }
@@ -1735,9 +1911,11 @@ async fn sync_one_session_strict(
                     };
                 }
 
-                // Step 1: fetch changed turns strictly (abort on any missing turn or error).
-                let Ok(mut fetched) = fetch_turns_strict(&roost, &changed_turn_ids).await else {
-                    return SessionSyncOutcome::FailedRetry;
+                // Step 1: fetch changed turns strictly (distinguish missing local body from error).
+                let mut fetched = match fetch_turns_strict(&roost, &changed_turn_ids).await {
+                    FetchTurnsOutcome::Complete(map) => map,
+                    FetchTurnsOutcome::MissingLocal => return SessionSyncOutcome::Unsynced,
+                    FetchTurnsOutcome::ReadError => return SessionSyncOutcome::FailedRetry,
                 };
 
                 // Step 2: expand to any linked primaries & referenced targets (edits/state/supersession).
@@ -1781,8 +1959,10 @@ async fn sync_one_session_strict(
                 if !extra_fetch.is_empty() {
                     extra_fetch.sort();
                     extra_fetch.dedup();
-                    let Ok(extra) = fetch_turns_strict(&roost, &extra_fetch).await else {
-                        return SessionSyncOutcome::FailedRetry;
+                    let extra = match fetch_turns_strict(&roost, &extra_fetch).await {
+                        FetchTurnsOutcome::Complete(map) => map,
+                        FetchTurnsOutcome::MissingLocal => return SessionSyncOutcome::Unsynced,
+                        FetchTurnsOutcome::ReadError => return SessionSyncOutcome::FailedRetry,
                     };
                     fetched.extend(extra);
                 }
@@ -1911,8 +2091,10 @@ async fn sync_one_session_strict(
     let Ok(suppressed) = next_suppressed(&roost, &turn_ids).await else {
         return SessionSyncOutcome::FailedRetry;
     };
-    let Ok(fetched_map) = fetch_turns_strict(&roost, &turn_ids).await else {
-        return SessionSyncOutcome::FailedRetry;
+    let fetched_map = match fetch_turns_strict(&roost, &turn_ids).await {
+        FetchTurnsOutcome::Complete(map) => map,
+        FetchTurnsOutcome::MissingLocal => return SessionSyncOutcome::Unsynced,
+        FetchTurnsOutcome::ReadError => return SessionSyncOutcome::FailedRetry,
     };
 
     let mut raw_turns: Vec<RawRoostTurn> = fetched_map.into_values().collect();
@@ -1963,42 +2145,112 @@ async fn sync_one_session_strict(
 }
 
 #[cfg(feature = "sqlite-store")]
+async fn try_exit_worker(
+    state: &WorkspaceIndexState,
+    data_dir: &Path,
+    workspace_id: &str,
+    cancel: &CancellationToken,
+) -> bool {
+    let mut worker = state.worker.lock().await;
+    if !cancel.is_cancelled()
+        && state.can_write(data_dir, workspace_id, state.current_epoch())
+        && state.snapshot.lock().is_some()
+    {
+        return false;
+    }
+    *worker = None;
+    state.progress.lock().building = false;
+    #[cfg(test)]
+    state.pass_done.notify_waiters();
+    true
+}
+
+#[cfg(feature = "sqlite-store")]
 async fn run_background_worker(
     state: Arc<WorkspaceIndexState>,
     data_dir: PathBuf,
     workspace_id: String,
     cancel: CancellationToken,
 ) {
-    let mut idle_polls = 0u32;
     let ws = WorkspaceId(workspace_id.clone());
+    let mut last_snap: Option<SyncSnapshot> = None;
 
     loop {
-        if cancel.is_cancelled() {
-            break;
+        if cancel.is_cancelled()
+            || !state.can_write(&data_dir, &workspace_id, state.current_epoch())
+        {
+            if try_exit_worker(&state, &data_dir, &workspace_id, &cancel).await {
+                return;
+            }
+            continue;
         }
         let expected_epoch = state.current_epoch();
-        if !state.can_write(&data_dir, &workspace_id, expected_epoch) {
-            break;
-        }
 
-        let snap = state.snapshot.lock().take();
-        let Some(snap) = snap else {
-            idle_polls += 1;
-            if idle_polls >= WORKER_IDLE_EXIT_POLLS {
-                break;
-            }
-            tokio::select! {
-                () = cancel.cancelled() => break,
-                () = state.wake.notified() => {
-                    idle_polls = 0;
+        let incoming = state.snapshot.lock().take();
+        let (snap, target_ids, is_full_pass) = if let Some(new_snap) = incoming {
+            let mut ordered_ids: Vec<String> = new_snap.allowed.iter().cloned().collect();
+            ordered_ids.sort_by(|a, b| {
+                new_snap
+                    .session_times
+                    .get(b)
+                    .copied()
+                    .unwrap_or(0)
+                    .cmp(&new_snap.session_times.get(a).copied().unwrap_or(0))
+                    .then_with(|| a.cmp(b))
+            });
+            let saved: &SyncSnapshot = last_snap.insert(new_snap);
+            (saved, ordered_ids, true)
+        } else {
+            let (cursor_retry, pending_sids, retry_delay) = {
+                let retry = state.retry.lock();
+                let cursor_retry = retry.cursor_load_failures > 0 && !retry.cursor_load_exhausted;
+                let pending_sids = retry.pending_session_ids();
+                let retry_delay = retry.next_retry_delay();
+                (cursor_retry, pending_sids, retry_delay)
+            };
+            if let Some(delay) = retry_delay
+                && last_snap.is_some()
+            {
+                #[cfg(test)]
+                state.pass_done.notify_waiters();
+                tokio::select! {
+                    () = cancel.cancelled() => {
+                        if try_exit_worker(&state, &data_dir, &workspace_id, &cancel).await {
+                            return;
+                        }
+                        continue;
+                    }
+                    () = state.wake.notified() => continue,
+                    () = tokio::time::sleep(delay) => {}
+                }
+                if state.snapshot.lock().is_some() {
                     continue;
                 }
-                () = tokio::time::sleep(std::time::Duration::from_millis(WORKER_IDLE_POLL_MS)) => {
-                    break;
+                let Some(saved) = last_snap.as_ref() else {
+                    continue;
+                };
+                if cursor_retry {
+                    let mut ordered_ids: Vec<String> = saved.allowed.iter().cloned().collect();
+                    ordered_ids.sort_by(|a, b| {
+                        saved
+                            .session_times
+                            .get(b)
+                            .copied()
+                            .unwrap_or(0)
+                            .cmp(&saved.session_times.get(a).copied().unwrap_or(0))
+                            .then_with(|| a.cmp(b))
+                    });
+                    (saved, ordered_ids, true)
+                } else {
+                    (saved, pending_sids, false)
                 }
+            } else {
+                if try_exit_worker(&state, &data_dir, &workspace_id, &cancel).await {
+                    return;
+                }
+                continue;
             }
         };
-        idle_polls = 0;
 
         let known_cursors = {
             let st = Arc::clone(&state);
@@ -2010,36 +2262,67 @@ async fn run_background_worker(
             })
             .await
             {
-                Ok(Ok(c)) => c,
-                _ => HashMap::new(),
+                Ok(Ok(c)) => {
+                    let mut retry = state.retry.lock();
+                    retry.cursor_load_failures = 0;
+                    retry.cursor_load_exhausted = false;
+                    c
+                }
+                _ => {
+                    let (pending, unsynced, exhausted) = {
+                        let mut retry = state.retry.lock();
+                        retry.cursor_load_failures = retry.cursor_load_failures.saturating_add(1);
+                        if retry.cursor_load_failures >= MAX_RETRY_ATTEMPTS {
+                            retry.cursor_load_exhausted = true;
+                            (
+                                retry.pending_count(),
+                                retry.unsynced_count() + snap.allowed.len() as u64,
+                                true,
+                            )
+                        } else {
+                            (snap.allowed.len() as u64, retry.unsynced_count(), false)
+                        }
+                    };
+                    {
+                        let mut p = state.progress.lock();
+                        p.building = false;
+                        p.pending_sessions = pending;
+                        p.unsynced_sessions = unsynced;
+                    }
+                    if exhausted && try_exit_worker(&state, &data_dir, &workspace_id, &cancel).await
+                    {
+                        return;
+                    }
+                    continue;
+                }
             }
         };
 
-        // Order newest Sessions first per Spec.
-        let mut ordered_ids: Vec<String> = snap.allowed.iter().cloned().collect();
-        ordered_ids.sort_by(|a, b| {
-            snap.session_times
-                .get(b)
-                .copied()
-                .unwrap_or(0)
-                .cmp(&snap.session_times.get(a).copied().unwrap_or(0))
-                .then_with(|| a.cmp(b))
-        });
-
-        let total = ordered_ids.len() as u64;
-        {
-            let mut p = state.progress.lock();
-            p.building = true;
-            p.pending_sessions = total;
+        if is_full_pass {
+            state
+                .retry
+                .lock()
+                .sessions
+                .retain(|sid, _| snap.allowed.contains(sid));
+            state
+                .retry
+                .lock()
+                .unsynced
+                .retain(|sid| snap.allowed.contains(sid));
         }
 
-        let started = std::time::Instant::now();
+        let total = target_ids.len() as u64;
+        {
+            let retry = state.retry.lock();
+            let mut p = state.progress.lock();
+            p.building = true;
+            p.pending_sessions = total.max(retry.pending_count());
+        }
+
         let mut updated = 0u64;
-        let mut unsynced = 0u64;
-        let mut retry_needed = 0u64;
         let mut remaining = total;
 
-        for sid in &ordered_ids {
+        for sid in &target_ids {
             if cancel.is_cancelled() || !state.can_write(&data_dir, &workspace_id, expected_epoch) {
                 break;
             }
@@ -2056,52 +2339,52 @@ async fn run_background_worker(
             )
             .await;
             remaining = remaining.saturating_sub(1);
-            match outcome {
-                SessionSyncOutcome::UpToDate => {}
-                SessionSyncOutcome::Updated => updated += 1,
-                SessionSyncOutcome::Unsynced => unsynced += 1,
-                SessionSyncOutcome::FailedRetry => retry_needed += 1,
+            if matches!(outcome, SessionSyncOutcome::Updated) {
+                updated += 1;
             }
-            let mut p = state.progress.lock();
-            p.pending_sessions = remaining + retry_needed;
-            p.unsynced_sessions = unsynced;
+            let (pending, unsynced) = {
+                let mut retry = state.retry.lock();
+                retry.record_session_outcome(sid, &outcome);
+                (remaining + retry.pending_count(), retry.unsynced_count())
+            };
+            {
+                let mut p = state.progress.lock();
+                p.pending_sessions = pending;
+                p.unsynced_sessions = unsynced;
+            }
+            // Yield between sessions so foreground turns/opens stay responsive during initial indexing.
+            tokio::task::yield_now().await;
         }
 
+        let (pending, unsynced, has_retry) = {
+            let retry = state.retry.lock();
+            let pending = retry.pending_count();
+            let unsynced = retry.unsynced_count();
+            (pending, unsynced, retry.next_retry_delay().is_some())
+        };
         {
             let mut p = state.progress.lock();
             p.building = false;
-            p.pending_sessions = retry_needed;
+            p.pending_sessions = pending;
             p.unsynced_sessions = unsynced;
         }
 
-        if updated > 0 || retry_needed > 0 {
+        if updated > 0 || pending > 0 || unsynced > 0 {
             lody_telemetry::tracing::debug!(
                 workspace_id = %workspace_id,
                 updated_sessions = updated,
                 unsynced_sessions = unsynced,
-                pending_retries = retry_needed,
-                duration_ms = started.elapsed().as_millis() as u64,
+                pending_retries = pending,
                 "roost background search index pass finished"
             );
         }
 
-        if state.snapshot.lock().is_none() {
-            tokio::select! {
-                () = cancel.cancelled() => break,
-                () = state.wake.notified() => continue,
-                () = tokio::time::sleep(std::time::Duration::from_millis(WORKER_IDLE_POLL_MS)) => {
-                    if retry_needed > 0 && !cancel.is_cancelled() {
-                        *state.snapshot.lock() = Some(snap);
-                        continue;
-                    }
-                    break;
-                }
+        if !has_retry && state.snapshot.lock().is_none() {
+            if try_exit_worker(&state, &data_dir, &workspace_id, &cancel).await {
+                return;
             }
         }
     }
-
-    let mut p = state.progress.lock();
-    p.building = false;
 }
 
 // ---------------------------------------------------------------------------
@@ -2131,6 +2414,7 @@ pub(super) async fn kick_background_sync_and_read_status(
 
     // Re-enable only when search setting is enabled and no pending drop exists.
     state.disabled.store(false, Ordering::Release);
+    state.retry.lock().reset_exhausted_for_new_kick();
     *state.snapshot.lock() = Some(SyncSnapshot {
         ns: ns.clone(),
         allowed: allowed.clone(),
@@ -2237,8 +2521,11 @@ pub(crate) async fn stop_and_drop_roost_search_workspace(data_dir: &Path, worksp
         tokio::task::spawn_blocking(move || {
             let _gate = st.write_gate.lock();
             sqlite_impl::drop_workspace_sync_locked(&dir, &ws);
-            st.progress.lock().building = false;
-            st.progress.lock().pending_sessions = 0;
+            *st.retry.lock() = RetryTracker::default();
+            let mut p = st.progress.lock();
+            p.building = false;
+            p.pending_sessions = 0;
+            p.unsynced_sessions = 0;
         })
         .await,
     );
@@ -2348,1048 +2635,6 @@ pub(super) fn delete_roost_search_session(
 #[cfg(not(feature = "sqlite-store"))]
 pub(super) fn sweep_pending_roost_drops(_data_dir: &Path) {}
 
-// ---------------------------------------------------------------------------
-// Tests & release-mode benchmark
-// ---------------------------------------------------------------------------
-
 #[cfg(all(test, feature = "sqlite-store"))]
-mod tests {
-    use super::*;
-
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "lody-roost-search-test-{name}-{}",
-            crate::util::random_uuid_v4().expect("uuid")
-        ));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        dir
-    }
-
-    fn make_entry(id: &str, role: &str, ts: &str, items: Value) -> SearchableEntry {
-        let entry = json!({ "id": id, "role": role, "timestamp": ts, "items": items });
-        extract_searchable_entries(&entry)
-            .into_iter()
-            .next()
-            .expect("entry extracted")
-    }
-
-    #[test]
-    fn c1_extracts_only_user_assistant_and_plans_and_skips_tools_and_reasoning() {
-        let assistant = json!({
-            "id": "a1",
-            "role": "assistant",
-            "timestamp": "2026-12-01T00:01:00Z",
-            "items": [
-                { "type": "reasoning", "text": "secret reasoning token" },
-                { "type": "tool_call", "title": "tool title", "rawInput": { "x": "tool input" }, "rawOutput": "tool output" },
-                { "type": "text", "text": "visible reply beta" },
-                { "type": "proposed_plan", "markdown": "ship gamma" }
-            ]
-        });
-        let extracted = extract_searchable_entries(&assistant);
-        assert_eq!(extracted.len(), 2);
-        assert!(
-            extracted
-                .iter()
-                .any(|e| e.source == "plan" && e.raw_text.contains("gamma"))
-        );
-        assert!(
-            extracted
-                .iter()
-                .any(|e| e.source == "assistant" && e.raw_text.contains("beta"))
-        );
-        for e in &extracted {
-            assert!(!e.raw_text.contains("secret reasoning"));
-            assert!(!e.raw_text.contains("tool title"));
-        }
-    }
-
-    #[test]
-    fn matches_single_cjk_trad_simp_case_nfkc_and_identifiers_with_utf16_highlights() {
-        let dir = temp_dir("matching");
-        let ws = "ws-plain-1";
-        let state = workspace_state(&dir, ws);
-        let epoch = state.current_epoch();
-        let allowed = HashSet::from(["s1".to_owned()]);
-        let entries = vec![
-            make_entry(
-                "m1",
-                "user",
-                "2026-12-01T00:00:00Z",
-                json!([{ "type": "text", "text": "🚀 请检查 whenVisible 和 room_expiry 的對話搜尋邏輯" }]),
-            ),
-            make_entry(
-                "m2",
-                "assistant",
-                "2026-12-01T00:01:00Z",
-                json!([{ "type": "text", "text": "ＷｉｄｅＡＳＣＩＩ identifier ok" }]),
-            ),
-        ];
-        assert!(
-            sqlite_impl::replace_session_guarded(
-                &state,
-                &dir,
-                ws,
-                "s1",
-                10,
-                1_764_547_260_000,
-                1_764_547_260_000,
-                &entries,
-                &[],
-                epoch,
-                0,
-            )
-            .expect("upsert")
-        );
-
-        let (groups, _) = sqlite_impl::query_sync(
-            &state,
-            &dir,
-            ws,
-            &allowed,
-            "搜",
-            RoostSearchOrder::Recent,
-            2,
-            160,
-            1_764_547_260_000,
-            None,
-        )
-        .expect("single cjk");
-        assert_eq!(groups.len(), 1);
-        let snip = groups[0].hits[0].snippet.as_ref().expect("snippet");
-        let [start, end] = snip.highlights[0];
-        let u16_slice: Vec<u16> = snip
-            .text
-            .encode_utf16()
-            .skip(start as usize)
-            .take((end - start) as usize)
-            .collect();
-        assert_eq!(String::from_utf16(&u16_slice).expect("utf16"), "搜");
-
-        let (trad, _) = sqlite_impl::query_sync(
-            &state,
-            &dir,
-            ws,
-            &allowed,
-            "对话搜寻逻辑",
-            RoostSearchOrder::Recent,
-            2,
-            160,
-            1_764_547_260_000,
-            None,
-        )
-        .expect("simp->trad");
-        assert_eq!(trad.len(), 1);
-
-        let (ident, _) = sqlite_impl::query_sync(
-            &state,
-            &dir,
-            ws,
-            &allowed,
-            "visible",
-            RoostSearchOrder::Recent,
-            2,
-            160,
-            1_764_547_260_000,
-            None,
-        )
-        .expect("partial ident");
-        assert_eq!(ident.len(), 1);
-
-        let (nfkc, _) = sqlite_impl::query_sync(
-            &state,
-            &dir,
-            ws,
-            &allowed,
-            "wideascii",
-            RoostSearchOrder::Recent,
-            2,
-            160,
-            1_764_547_260_000,
-            None,
-        )
-        .expect("nfkc");
-        assert_eq!(nfkc.len(), 1);
-
-        drop(std::fs::remove_dir_all(&dir));
-    }
-
-    #[tokio::test]
-    async fn late_writes_cannot_resurrect_dropped_workspace_or_deleted_session() {
-        let dir = temp_dir("no-resurrect");
-        let ws = "ws-race";
-        let state = workspace_state(&dir, ws);
-        let stale_epoch = state.current_epoch();
-        let start_gen = state.capture_session_gen();
-
-        // Seed one session and verify it is searchable.
-        let e1 = vec![make_entry(
-            "m1",
-            "user",
-            "2026-12-01T00:00:00Z",
-            json!([{ "type": "text", "text": "zombie token" }]),
-        )];
-        assert!(
-            sqlite_impl::replace_session_guarded(
-                &state,
-                &dir,
-                ws,
-                "s1",
-                1,
-                1000,
-                1000,
-                &e1,
-                &[],
-                stale_epoch,
-                start_gen
-            )
-            .expect("seed")
-        );
-
-        // Delete session s1; a late write captured with `start_gen` MUST be rejected.
-        sqlite_impl::delete_session_guarded_sync(&state, &dir, ws, "s1").expect("delete s1");
-        assert!(
-            !sqlite_impl::replace_session_guarded(
-                &state,
-                &dir,
-                ws,
-                "s1",
-                2,
-                2000,
-                2000,
-                &e1,
-                &[],
-                stale_epoch,
-                start_gen
-            )
-            .expect("late session write ignored")
-        );
-        let allowed = HashSet::from(["s1".to_owned()]);
-        let (hits, _) = sqlite_impl::query_sync(
-            &state,
-            &dir,
-            ws,
-            &allowed,
-            "zombie",
-            RoostSearchOrder::Recent,
-            2,
-            160,
-            2000,
-            None,
-        )
-        .expect("query after delete");
-        assert!(hits.is_empty());
-
-        // Drop workspace; a late write captured with `stale_epoch` MUST NOT recreate the DB file.
-        stop_and_drop_roost_search_workspace(&dir, ws).await;
-        assert!(!db_path(&dir, ws).exists());
-        assert!(
-            !sqlite_impl::replace_session_guarded(
-                &state,
-                &dir,
-                ws,
-                "s2",
-                3,
-                3000,
-                3000,
-                &e1,
-                &[],
-                stale_epoch,
-                state.capture_session_gen(),
-            )
-            .expect("late workspace write ignored")
-        );
-        assert!(!db_path(&dir, ws).exists());
-
-        drop(std::fs::remove_dir_all(&dir));
-    }
-
-    #[test]
-    fn incremental_patch_updates_and_removes_edited_or_recalled_turn_only() {
-        let dir = temp_dir("incremental");
-        let ws = "ws-inc";
-        let state = workspace_state(&dir, ws);
-        let epoch = state.current_epoch();
-        let allowed = HashSet::from(["s1".to_owned()]);
-
-        let m1 = make_entry(
-            "m1",
-            "user",
-            "2026-12-01T00:00:00Z",
-            json!([{ "type": "text", "text": "untouched alpha message" }]),
-        );
-        let m2 = make_entry(
-            "m2",
-            "assistant",
-            "2026-12-01T00:01:00Z",
-            json!([{ "type": "text", "text": "old beta phrase" }]),
-        );
-        let links = vec![
-            TurnLinkRow {
-                turn_id: "01".repeat(16),
-                primary_id: "01".repeat(16),
-                message_id: "m1".to_owned(),
-                is_primary: true,
-            },
-            TurnLinkRow {
-                turn_id: "02".repeat(16),
-                primary_id: "02".repeat(16),
-                message_id: "m2".to_owned(),
-                is_primary: true,
-            },
-        ];
-        sqlite_impl::replace_session_guarded(
-            &state,
-            &dir,
-            ws,
-            "s1",
-            2,
-            2000,
-            2000,
-            &[m1, m2],
-            &links,
-            epoch,
-            0,
-        )
-        .expect("initial");
-
-        // Edit m2 only; m1 must stay untouched and "old beta phrase" must disappear.
-        let m2_new = make_entry(
-            "m2",
-            "assistant",
-            "2026-12-01T00:02:00Z",
-            json!([{ "type": "text", "text": "edited gamma phrase" }]),
-        );
-        sqlite_impl::patch_session_turns_guarded(
-            &state,
-            &dir,
-            ws,
-            "s1",
-            3,
-            3000,
-            &["m2".to_owned()],
-            &["02".repeat(16)],
-            &["02".repeat(16)],
-            &[m2_new],
-            &[TurnLinkRow {
-                turn_id: "02".repeat(16),
-                primary_id: "02".repeat(16),
-                message_id: "m2".to_owned(),
-                is_primary: true,
-            }],
-            epoch,
-            0,
-        )
-        .expect("patch edit");
-
-        assert!(
-            sqlite_impl::query_sync(
-                &state,
-                &dir,
-                ws,
-                &allowed,
-                "old beta",
-                RoostSearchOrder::Recent,
-                2,
-                160,
-                3000,
-                None
-            )
-            .expect("old gone")
-            .0
-            .is_empty()
-        );
-        assert_eq!(
-            sqlite_impl::query_sync(
-                &state,
-                &dir,
-                ws,
-                &allowed,
-                "edited gamma",
-                RoostSearchOrder::Recent,
-                2,
-                160,
-                3000,
-                None
-            )
-            .expect("new present")
-            .0
-            .len(),
-            1
-        );
-        assert_eq!(
-            sqlite_impl::query_sync(
-                &state,
-                &dir,
-                ws,
-                &allowed,
-                "untouched alpha",
-                RoostSearchOrder::Recent,
-                2,
-                160,
-                3000,
-                None
-            )
-            .expect("m1 untouched")
-            .0
-            .len(),
-            1
-        );
-
-        // Recall/suppress m2 -> remove old text without adding anything back.
-        sqlite_impl::patch_session_turns_guarded(
-            &state,
-            &dir,
-            ws,
-            "s1",
-            4,
-            4000,
-            &["m2".to_owned()],
-            &["02".repeat(16)],
-            &["02".repeat(16)],
-            &[],
-            &[],
-            epoch,
-            0,
-        )
-        .expect("patch recall");
-        assert!(
-            sqlite_impl::query_sync(
-                &state,
-                &dir,
-                ws,
-                &allowed,
-                "edited gamma",
-                RoostSearchOrder::Recent,
-                2,
-                160,
-                4000,
-                None
-            )
-            .expect("recalled gone")
-            .0
-            .is_empty()
-        );
-        assert_eq!(
-            sqlite_impl::query_sync(
-                &state,
-                &dir,
-                ws,
-                &allowed,
-                "untouched alpha",
-                RoostSearchOrder::Recent,
-                2,
-                160,
-                4000,
-                None
-            )
-            .expect("m1 still there")
-            .0
-            .len(),
-            1
-        );
-
-        drop(std::fs::remove_dir_all(&dir));
-    }
-
-    #[tokio::test]
-    async fn real_repo_client_roost_room_incremental_recall_and_partial_failure() {
-        use base64::Engine as _;
-        use base64::engine::general_purpose::STANDARD;
-        use loro_repo_client::loro_repo_types::{
-            ClientEnvelope, ClientRequest, RepoError, RpcResult, ServerMessage, TxId,
-            decode_json_body, encode_length_prefixed,
-        };
-        use loro_repo_client::{ClientOptions, FramedStreamTransport, NamespaceConfig, RepoClient};
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, duplex};
-
-        struct FakeState {
-            turns: Vec<(String, Value)>,
-            suppressed_turn_ids: HashSet<String>,
-            fail_turns: bool,
-            fail_suppression: bool,
-        }
-
-        let make_turn = |tid: &str, msg_id: &str, role: &str, text: &str, ts: &str| {
-            let content = json!({
-                "lodyHistory": {
-                    "version": "1",
-                    "kind": "message",
-                    "businessId": msg_id,
-                    "segmentId": "primary"
-                },
-                "content": {
-                    "id": msg_id,
-                    "role": role,
-                    "timestamp": ts,
-                    "finished": true,
-                    "items": [{ "type": "text", "text": text }]
-                }
-            });
-            (tid.to_owned(), content)
-        };
-
-        let t1 = "00000000000000000000000000000001";
-        let t2 = "00000000000000000000000000000002";
-        let t3 = "00000000000000000000000000000003";
-        let t4 = "00000000000000000000000000000004";
-
-        let fake = Arc::new(Mutex::new(FakeState {
-            turns: vec![
-                make_turn(
-                    t1,
-                    "m1",
-                    "user",
-                    "initial alpha query",
-                    "2026-12-01T00:00:00Z",
-                ),
-                make_turn(
-                    t2,
-                    "m2",
-                    "assistant",
-                    "recalled beta reply",
-                    "2026-12-01T00:01:00Z",
-                ),
-            ],
-            suppressed_turn_ids: HashSet::new(),
-            fail_turns: false,
-            fail_suppression: false,
-        }));
-        let srv_state = Arc::clone(&fake);
-        let (client_io, server_io) = duplex(512 * 1024);
-
-        let srv_task = tokio::spawn(async move {
-            let (mut reader, mut writer) = tokio::io::split(server_io);
-            let mut len_buf = [0u8; 4];
-            while reader.read_exact(&mut len_buf).await.is_ok() {
-                let len = u32::from_be_bytes(len_buf) as usize;
-                let mut payload = vec![0u8; len];
-                if reader.read_exact(&mut payload).await.is_err() {
-                    break;
-                }
-                let Ok(env) = decode_json_body::<ClientEnvelope>(&payload) else {
-                    continue;
-                };
-                let msg = match env.request {
-                    ClientRequest::RoostRead { query, .. } => {
-                        let st = srv_state.lock();
-                        match query {
-                            RoostQuery::Changes => Ok(RpcResult::DocSnapshot {
-                                tx_id: TxId(1),
-                                room_tx_id: TxId(1),
-                                value: serde_json::from_value(json!({
-                                    "data": { "cursor": st.turns.len().to_string() }
-                                }))
-                                .expect("changes"),
-                            }),
-                            RoostQuery::Headers { limit, .. } => {
-                                let headers: Vec<Value> = st
-                                    .turns
-                                    .iter()
-                                    .rev()
-                                    .take(limit)
-                                    .map(|(tid, _)| json!({ "header": { "turn_id": tid } }))
-                                    .collect();
-                                Ok(RpcResult::DocSnapshot {
-                                    tx_id: TxId(1),
-                                    room_tx_id: TxId(1),
-                                    value: serde_json::from_value(json!({
-                                        "data": { "headers": headers, "has_more": false }
-                                    }))
-                                    .expect("headers"),
-                                })
-                            }
-                            RoostQuery::Events { after, limit } => {
-                                let start = after.parse::<usize>().unwrap_or(0);
-                                let slice: Vec<Value> = st
-                                    .turns
-                                    .iter()
-                                    .enumerate()
-                                    .skip(start)
-                                    .take(limit)
-                                    .map(|(idx, (tid, _))| {
-                                        json!({
-                                            "cursor": (idx + 1).to_string(),
-                                            "change": { "kind": "changed", "turn_id": tid }
-                                        })
-                                    })
-                                    .collect();
-                                let next = start + slice.len();
-                                let has_more = next < st.turns.len();
-                                Ok(RpcResult::DocSnapshot {
-                                    tx_id: TxId(1),
-                                    room_tx_id: TxId(1),
-                                    value: serde_json::from_value(json!({
-                                        "data": {
-                                            "events": slice,
-                                            "next_cursor": next.to_string(),
-                                            "has_more": has_more
-                                        }
-                                    }))
-                                    .expect("events"),
-                                })
-                            }
-                            RoostQuery::Turns { turn_ids } => {
-                                if st.fail_turns {
-                                    Err(RepoError::Storage("injected turn failure".to_owned()))
-                                } else {
-                                    let mut seen = HashSet::new();
-                                    let rows: Vec<Value> = st
-                                        .turns
-                                        .iter()
-                                        .rev()
-                                        .filter(|(tid, _)| {
-                                            turn_ids.contains(tid) && seen.insert(tid.clone())
-                                        })
-                                        .map(|(tid, content)| {
-                                            json!({
-                                                "status": "found",
-                                                "turn": {
-                                                    "turn_id": tid,
-                                                    "owner": "aa".repeat(16),
-                                                    "parents": [],
-                                                    "next_seq": 1,
-                                                    "sealed": false,
-                                                    "body_verified": false,
-                                                    "hash_verified": false,
-                                                    "content": content,
-                                                }
-                                            })
-                                        })
-                                        .collect();
-                                    Ok(RpcResult::DocSnapshot {
-                                        tx_id: TxId(1),
-                                        room_tx_id: TxId(1),
-                                        value: serde_json::from_value(json!({
-                                            "data": { "turns": rows }
-                                        }))
-                                        .expect("turns"),
-                                    })
-                                }
-                            }
-                            RoostQuery::IndexRead { keys } => {
-                                if st.fail_suppression {
-                                    Err(RepoError::Storage(
-                                        "injected suppression failure".to_owned(),
-                                    ))
-                                } else {
-                                    let values_b64: Vec<Option<String>> = keys
-                                        .iter()
-                                        .map(|k| {
-                                            let raw_key =
-                                                STANDARD.decode(&k.key_b64).unwrap_or_default();
-                                            let key_str = String::from_utf8_lossy(&raw_key);
-                                            if st
-                                                .suppressed_turn_ids
-                                                .iter()
-                                                .any(|tid| key_str.contains(tid.as_str()))
-                                            {
-                                                Some(STANDARD.encode(b"true"))
-                                            } else {
-                                                None
-                                            }
-                                        })
-                                        .collect();
-                                    Ok(RpcResult::DocSnapshot {
-                                        tx_id: TxId(1),
-                                        room_tx_id: TxId(1),
-                                        value: serde_json::from_value(json!({
-                                            "data": { "values_b64": values_b64 }
-                                        }))
-                                        .expect("index_read"),
-                                    })
-                                }
-                            }
-                            _ => Ok(RpcResult::Ack {
-                                tx_id: TxId(1),
-                                room_tx_id: TxId(1),
-                                receiving_held: false,
-                            }),
-                        }
-                    }
-                    _ => Ok(RpcResult::Ack {
-                        tx_id: TxId(1),
-                        room_tx_id: TxId(1),
-                        receiving_held: false,
-                    }),
-                };
-                let wire = match msg {
-                    Ok(data) => ServerMessage::Ok {
-                        req_id: env.req_id,
-                        data,
-                    },
-                    Err(error) => ServerMessage::Err {
-                        req_id: env.req_id,
-                        error,
-                    },
-                };
-                if let Ok(frame) = encode_length_prefixed(&wire) {
-                    drop(writer.write_all(&frame).await);
-                }
-            }
-        });
-
-        let repo_client = RepoClient::new(
-            Box::new(FramedStreamTransport::new(client_io)),
-            ClientOptions::default(),
-        );
-        let dir = temp_dir("real-roost");
-        let ws = WorkspaceId("ws-real".to_owned());
-        let sid = "s-real";
-        let ns = repo_client.namespace(&ws.0, NamespaceConfig::default());
-        let state = workspace_state(&dir, &ws.0);
-        let epoch = state.current_epoch();
-        let allowed = HashSet::from([sid.to_owned()]);
-
-        // 1. Initial full sync indexes t1 & t2 at cursor 2.
-        assert!(matches!(
-            sync_one_session_strict(&state, &ns, &dir, &ws, sid, None, 1000, 1000, epoch).await,
-            SessionSyncOutcome::Updated
-        ));
-        let cursors = sqlite_impl::load_cursors_and_prune(&state, &dir, &ws.0, &allowed, epoch)
-            .expect("cursors");
-        assert_eq!(cursors.get(sid).copied(), Some(2));
-        assert_eq!(
-            sqlite_impl::query_sync(
-                &state,
-                &dir,
-                &ws.0,
-                &allowed,
-                "recalled beta",
-                RoostSearchOrder::Recent,
-                2,
-                160,
-                1000,
-                None
-            )
-            .expect("beta")
-            .0
-            .len(),
-            1
-        );
-
-        // 2. Append t3 -> incremental update advances cursor to 3 without disturbing t1.
-        fake.lock().turns.push(make_turn(
-            t3,
-            "m3",
-            "user",
-            "incremental delta gamma",
-            "2026-12-01T00:02:00Z",
-        ));
-        assert!(matches!(
-            sync_one_session_strict(&state, &ns, &dir, &ws, sid, Some(2), 2000, 2000, epoch).await,
-            SessionSyncOutcome::Updated
-        ));
-        assert_eq!(
-            sqlite_impl::load_cursors_and_prune(&state, &dir, &ws.0, &allowed, epoch)
-                .expect("cursors")
-                .get(sid)
-                .copied(),
-            Some(3)
-        );
-        assert_eq!(
-            sqlite_impl::query_sync(
-                &state,
-                &dir,
-                &ws.0,
-                &allowed,
-                "incremental delta",
-                RoostSearchOrder::Recent,
-                2,
-                160,
-                2000,
-                None
-            )
-            .expect("gamma")
-            .0
-            .len(),
-            1
-        );
-
-        // 3. Append t4 with injected turn fetch failure -> cursor MUST stay at 3!
-        {
-            let mut st = fake.lock();
-            st.turns.push(make_turn(
-                t4,
-                "m4",
-                "assistant",
-                "recovered epsilon reply",
-                "2026-12-01T00:03:00Z",
-            ));
-            st.fail_turns = true;
-        }
-        assert!(matches!(
-            sync_one_session_strict(&state, &ns, &dir, &ws, sid, Some(3), 3000, 3000, epoch).await,
-            SessionSyncOutcome::FailedRetry
-        ));
-        assert_eq!(
-            sqlite_impl::load_cursors_and_prune(&state, &dir, &ws.0, &allowed, epoch)
-                .expect("cursors")
-                .get(sid)
-                .copied(),
-            Some(3),
-            "turn fetch failure must not advance event_cursor"
-        );
-
-        // 4. Injected suppression lookup failure -> cursor MUST still stay at 3!
-        {
-            let mut st = fake.lock();
-            st.fail_turns = false;
-            st.fail_suppression = true;
-        }
-        assert!(matches!(
-            sync_one_session_strict(&state, &ns, &dir, &ws, sid, Some(3), 3000, 3000, epoch).await,
-            SessionSyncOutcome::FailedRetry
-        ));
-        assert_eq!(
-            sqlite_impl::load_cursors_and_prune(&state, &dir, &ws.0, &allowed, epoch)
-                .expect("cursors")
-                .get(sid)
-                .copied(),
-            Some(3),
-            "suppression lookup failure must not advance event_cursor"
-        );
-
-        // 5. Clear failures & verify t4 is indexed on retry.
-        fake.lock().fail_suppression = false;
-        assert!(matches!(
-            sync_one_session_strict(&state, &ns, &dir, &ws, sid, Some(3), 3000, 3000, epoch).await,
-            SessionSyncOutcome::Updated
-        ));
-        assert_eq!(
-            sqlite_impl::load_cursors_and_prune(&state, &dir, &ws.0, &allowed, epoch)
-                .expect("cursors")
-                .get(sid)
-                .copied(),
-            Some(4)
-        );
-        assert_eq!(
-            sqlite_impl::query_sync(
-                &state,
-                &dir,
-                &ws.0,
-                &allowed,
-                "recovered epsilon",
-                RoostSearchOrder::Recent,
-                2,
-                160,
-                3000,
-                None
-            )
-            .expect("epsilon")
-            .0
-            .len(),
-            1
-        );
-
-        // 6. Suppress (recall) t2 and emit a change event for t2 -> old text must be deleted!
-        {
-            let mut st = fake.lock();
-            st.suppressed_turn_ids.insert(t2.to_owned());
-            let recalled_turn = st.turns[1].1.clone();
-            st.turns.push((t2.to_owned(), recalled_turn));
-        }
-        assert!(matches!(
-            sync_one_session_strict(&state, &ns, &dir, &ws, sid, Some(4), 4000, 4000, epoch).await,
-            SessionSyncOutcome::Updated
-        ));
-        assert!(
-            sqlite_impl::query_sync(
-                &state,
-                &dir,
-                &ws.0,
-                &allowed,
-                "recalled beta",
-                RoostSearchOrder::Recent,
-                2,
-                160,
-                4000,
-                None
-            )
-            .expect("recalled gone")
-            .0
-            .is_empty(),
-            "suppressed turn text must be removed on incremental update"
-        );
-        assert_eq!(
-            sqlite_impl::query_sync(
-                &state,
-                &dir,
-                &ws.0,
-                &allowed,
-                "initial alpha",
-                RoostSearchOrder::Recent,
-                2,
-                160,
-                4000,
-                None
-            )
-            .expect("alpha intact")
-            .0
-            .len(),
-            1
-        );
-
-        srv_task.abort();
-        drop(std::fs::remove_dir_all(&dir));
-    }
-
-    #[test]
-    #[ignore = "run explicitly in release mode for 2k+10k scale benchmark"]
-    fn benchmark_roost_search_scale_2k_plus_10k() {
-        let dir = temp_dir("scale-bench");
-        let ws = "ws-scale";
-        let state = workspace_state(&dir, ws);
-        let epoch = state.current_epoch();
-        let small_sessions = 2_000usize;
-        let big_turns = 10_000usize;
-        let now = 1_764_600_000_000u64;
-
-        let build_start = std::time::Instant::now();
-        let mut allowed = HashSet::with_capacity(small_sessions + 1);
-
-        // 2,000 regular sessions (10 turns each = 20,000 turns).
-        for s in 0..small_sessions {
-            let sid = format!("sess-{s:04}");
-            allowed.insert(sid.clone());
-            let mut entries = Vec::with_capacity(10);
-            for t in 0..10 {
-                let role = if t % 2 == 0 { "user" } else { "assistant" };
-                let text = format!(
-                    "Session {s} turn {t}: discussing architecture convergence and whenVisible room_expiry 对话搜索索引性能测试."
-                );
-                entries.push(make_entry(
-                    &format!("m-{s}-{t}"),
-                    role,
-                    "2026-12-01T12:00:00Z",
-                    json!([{ "type": "text", "text": text }]),
-                ));
-            }
-            sqlite_impl::replace_session_guarded(
-                &state,
-                &dir,
-                ws,
-                &sid,
-                10,
-                now - (s as u64) * 1_000,
-                now,
-                &entries,
-                &[],
-                epoch,
-                0,
-            )
-            .expect("small upsert");
-        }
-
-        // One giant 10,000-message session.
-        let big_sid = "sess-giant-10k".to_owned();
-        allowed.insert(big_sid.clone());
-        let mut big_entries = Vec::with_capacity(big_turns);
-        for t in 0..big_turns {
-            let role = if t % 2 == 0 { "user" } else { "assistant" };
-            let text = format!(
-                "Giant turn {t}: needle-{t} checking whenVisible room_expiry and 对话搜索 performance under load."
-            );
-            big_entries.push(make_entry(
-                &format!("big-{t}"),
-                role,
-                "2026-12-01T12:00:00Z",
-                json!([{ "type": "text", "text": text }]),
-            ));
-        }
-        let big_start = std::time::Instant::now();
-        sqlite_impl::replace_session_guarded(
-            &state,
-            &dir,
-            ws,
-            &big_sid,
-            big_turns as u64,
-            now,
-            now,
-            &big_entries,
-            &[],
-            epoch,
-            0,
-        )
-        .expect("giant upsert");
-        let big_build_ms = big_start.elapsed().as_millis();
-        let total_build_ms = build_start.elapsed().as_millis();
-
-        let first_q = std::time::Instant::now();
-        let (groups, _) = sqlite_impl::query_sync(
-            &state,
-            &dir,
-            ws,
-            &allowed,
-            "needle-9999",
-            RoostSearchOrder::Recent,
-            2,
-            160,
-            now,
-            None,
-        )
-        .expect("exact needle query");
-        let first_query_ms = first_q.elapsed().as_millis();
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].session_id, "sess-giant-10k");
-
-        let broad_q = std::time::Instant::now();
-        let (broad_groups, _) = sqlite_impl::query_sync(
-            &state,
-            &dir,
-            ws,
-            &allowed,
-            "对话搜索",
-            RoostSearchOrder::Relevant,
-            2,
-            160,
-            now,
-            None,
-        )
-        .expect("broad query");
-        let broad_query_ms = broad_q.elapsed().as_millis();
-        assert_eq!(broad_groups.len(), small_sessions + 1);
-
-        // Incremental single-turn append on the 10k session (simulates streaming/sending while indexed).
-        let inc_start = std::time::Instant::now();
-        let new_turn = make_entry(
-            "big-10000",
-            "user",
-            "2026-12-01T12:05:00Z",
-            json!([{ "type": "text", "text": "live-append-token after 10k turns" }]),
-        );
-        sqlite_impl::patch_session_turns_guarded(
-            &state,
-            &dir,
-            ws,
-            &big_sid,
-            (big_turns + 1) as u64,
-            now + 1000,
-            &[],
-            &[],
-            &[],
-            &[new_turn],
-            &[],
-            epoch,
-            0,
-        )
-        .expect("incremental append");
-        let inc_append_ms = inc_start.elapsed().as_millis();
-
-        let path = db_path(&dir, ws);
-        let db_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        let wal_bytes = {
-            let mut p = path.as_os_str().to_os_string();
-            p.push("-wal");
-            std::fs::metadata(Path::new(&p))
-                .map(|m| m.len())
-                .unwrap_or(0)
-        };
-        eprintln!(
-            "ROOST_SCALE_BENCH sessions={} total_turns={} total_build_ms={total_build_ms} giant_10k_build_ms={big_build_ms} exact_query_ms={first_query_ms} broad_2k_query_ms={broad_query_ms} inc_append_10k_ms={inc_append_ms} db_bytes={db_bytes} wal_bytes={wal_bytes}",
-            small_sessions + 1,
-            small_sessions * 10 + big_turns
-        );
-        drop(std::fs::remove_dir_all(&dir));
-    }
-}
+#[path = "roost_search_index_tests.rs"]
+mod tests;
