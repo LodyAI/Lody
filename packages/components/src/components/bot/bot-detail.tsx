@@ -850,7 +850,8 @@ export function BotDetail({ botId }: BotDetailProps) {
     if (ownPrimaryBot) {
       return (
         <ColleagueBotChat
-          key={bot.id}
+          // The composer's text and files belong to this account only.
+          key={`${ownPrimaryBot.id}:${bot.id}`}
           bot={bot}
           ownBot={ownPrimaryBot}
           colleagueName={colleagueName}

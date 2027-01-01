@@ -76,7 +76,10 @@ type ColleagueOutboxMessage = {
 export type ColleagueOutboxItem = ColleagueOutboxMessage &
   ({ readonly state: 'sending' } | { readonly state: 'failed'; readonly error: string });
 
-/** Messages still uploading or failed, by conversation; kept while the page is closed. */
+/**
+ * Messages still uploading or failed, by conversation; kept while the page is closed. It
+ * also outlives an account switch in the same window, so its key must name the sender.
+ */
 const colleagueOutboxAtom = atom<Readonly<Record<string, readonly ColleagueOutboxItem[]>>>({});
 
 type ConversationActions = {
@@ -383,7 +386,8 @@ export function ColleagueBotChat({
   const { cancelRequest } = useCancelBotCollabRequest();
   const submitting = useSubmittingBotCollabRequests();
 
-  const conversationKey = `${workspaceId ?? ''}:${bot.id}`;
+  // A Primary Bot id names both its workspace and its owner.
+  const conversationKey = `${ownBot.id}:${bot.id}`;
   const outbox = useAtomValue(colleagueOutboxAtom)[conversationKey] ?? NO_OUTBOX;
   const setOutboxes = useSetAtom(colleagueOutboxAtom);
   const draftRoot = `colleague:${bot.id}`;
