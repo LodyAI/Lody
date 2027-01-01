@@ -365,7 +365,15 @@ export function SessionFilePreviewPanel({
 
       {/* Desktop caps the body to its content; the mobile sheet fills its
           remaining height and scrolls below the fixed header. */}
-      <div {...stylex.props(styles.body, mobileSheet && styles.sheetBody)}>{content}</div>
+      <div
+        {...stylex.props(
+          styles.body,
+          mobileSheet && styles.sheetBody,
+          (renderHtml || renderVideo) && styles.bodyFill
+        )}
+      >
+        {content}
+      </div>
     </div>
   );
 }
@@ -423,9 +431,17 @@ const styles = stylex.create({
     height: `calc(100dvh - max(6dvh, env(safe-area-inset-top, 0px)) - env(safe-area-inset-bottom, 0px) - ${space[4]} * 2)`,
   },
   body: { marginTop: space[3], maxHeight: '55vh', minWidth: 0, overflowY: 'auto' },
+  bodyFill: { display: 'flex', overflowX: 'hidden', overflowY: 'hidden' },
   sheetBody: { flex: 1, minHeight: 0, maxHeight: 'none', overscrollBehavior: 'contain' },
-  fillHtmlPreview: { flexGrow: 1, width: '100%', height: '100%' },
-  htmlPreview: { display: 'flex', height: '55vh', minWidth: 0, overflow: 'hidden' },
+  fillHtmlPreview: { flexGrow: 1, width: '100%', height: '100%', minHeight: 0 },
+  htmlPreview: {
+    display: 'flex',
+    width: '100%',
+    height: '55vh',
+    minWidth: 0,
+    minHeight: 0,
+    overflow: 'hidden',
+  },
   header: {
     display: 'flex',
     alignItems: 'center',
@@ -540,7 +556,14 @@ const styles = stylex.create({
     lineHeight: '1.625',
     color: themeColors.foreground,
   },
-  videoPreview: { display: 'flex', height: '55vh', minWidth: 0, overflow: 'hidden' },
+  videoPreview: {
+    display: 'flex',
+    width: '100%',
+    height: '55vh',
+    minWidth: 0,
+    minHeight: 0,
+    overflow: 'hidden',
+  },
 
   pane: {
     display: 'flex',
@@ -600,7 +623,7 @@ const styles = stylex.create({
     backgroundColor: `color-mix(in srgb, ${colors.warning} 12%, transparent)`,
   },
   paneBody: { flex: 1, minHeight: 0, minWidth: 0, overflowY: 'auto' },
-  paneBodyFill: { display: 'flex', overflow: 'hidden' },
+  paneBodyFill: { display: 'flex', overflowX: 'hidden', overflowY: 'hidden' },
   paneMarkdown: {
     width: '100%',
     maxWidth: '48rem',
