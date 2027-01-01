@@ -10,10 +10,8 @@
 //!   from the active turn are preserved.
 
 use super::LoroSessionRunner;
-use super::roost_steer::expected_turn_matches_active;
 use crate::acp_helpers::{fast_mode_tier_state, is_fast_mode_config_id};
 use crate::text::{non_empty_trimmed, non_empty_trimmed_owned};
-use lody_kernel::SessionPhase;
 use lody_ports::{
     AcpLiveConfigOption, LoroMetaSessionInfo, LoroPendingUserTurn, SteerConfigPolicy, WorkspaceId,
 };
@@ -79,19 +77,9 @@ impl LoroSessionRunner {
         };
         let (port, active_turn_config, expected_gen, expected_active_turn_id, steer_config_mutex) = {
             let guard = slot.lock();
-            let SessionPhase::Running(running) = &guard.state.phase else {
+            let Some(running) = guard.steer_target(expected_turn_id) else {
                 return Ok(());
             };
-            if running.cancelling
-                || guard.turn_cancel.is_cancelled()
-                || !expected_turn_matches_active(
-                    expected_turn_id,
-                    &running.invocation.turn_id,
-                    guard.active_assistant_id.as_deref(),
-                )
-            {
-                return Ok(());
-            }
             let Some(warm) = guard.warm.as_ref() else {
                 return Ok(());
             };
@@ -133,41 +121,24 @@ impl LoroSessionRunner {
                     || !turn.config_option_values.is_empty();
                 if has_run_config {
                     let _cfg_guard = steer_config_mutex.lock().await;
-                    let still_owned = {
+                    let still_owned = move || {
                         let guard = slot.lock();
-                        !guard.turn_cancel.is_cancelled()
-                            && matches!(
-                                &guard.state.phase,
-                                SessionPhase::Running(r)
-                                    if !r.cancelling
-                                        && r.generation == expected_gen
-                                        && r.invocation.turn_id == expected_active_turn_id
-                            )
-                            && guard
-                                .warm
-                                .as_ref()
-                                .is_some_and(|w| !w.exited.load(Ordering::SeqCst))
+                        guard.steer_target(None).is_some_and(|r| {
+                            r.generation == expected_gen
+                                && r.invocation.turn_id == expected_active_turn_id
+                        }) && guard
+                            .warm
+                            .as_ref()
+                            .is_some_and(|w| !w.exited.load(Ordering::SeqCst))
                     };
-                    if !still_owned {
+                    if !still_owned() {
                         return Ok(());
                     }
-                    let slot_for_fence = Arc::clone(&slot);
-                    let turn_id_for_fence = expected_active_turn_id.clone();
                     let (rejected, fenced_out) =
                         crate::turn_robustness::apply_turn_config_options_with_warnings_fenced(
                             &port,
                             turn,
-                            move || {
-                                let guard = slot_for_fence.lock();
-                                !guard.turn_cancel.is_cancelled()
-                                    && matches!(
-                                        &guard.state.phase,
-                                        SessionPhase::Running(r)
-                                            if !r.cancelling
-                                                && r.generation == expected_gen
-                                                && r.invocation.turn_id == turn_id_for_fence
-                                    )
-                            },
+                            still_owned,
                         )
                         .await;
                     if fenced_out {

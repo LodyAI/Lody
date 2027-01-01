@@ -637,11 +637,20 @@ async fn real_loro_session_turn_and_permission_wait_releases_and_reacquires_hold
         Some("PUT")
     );
 
-    // Turn completes -> post-turn idle window holds for 179s and releases at 180s.
+    // Presence can become idle while the in-flight guard still owns work.
+    // Observe the end of the real drain before advancing the injected clock.
+    let slot = runtime.loro_runner.as_ref().unwrap().slot_for(&ws, &sid.0);
+    let mut draining = slot.lock().drain_active_tx.subscribe();
+    assert!(*draining.borrow());
     sink.on_acp_event(AcpInboundEvent::PromptFinished {
         stop_reason: "end_turn".to_string(),
     });
     wait_for_live_state(&runtime, &caller, &ws, &sid, "idle").await;
+    tokio::time::timeout(Duration::from_secs(5), draining.wait_for(|active| !*active))
+        .await
+        .expect("turn drain completed")
+        .expect("drain signal");
+    assert!(slot.lock().in_flight_turn_id.is_none());
     wait_for_idle_window(&hold).await;
 
     timers.advance_by(&hold, 179_000).await;

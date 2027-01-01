@@ -1008,6 +1008,7 @@ mod tests {
         assert_eq!(caps["engine"], json!("rust"));
         assert_eq!(caps["e2ee"], json!(true));
         assert_eq!(caps["todayNative"], json!(true));
+        assert_eq!(caps["sessionInputProtocol"], json!(1));
         assert_eq!(caps["readOnlyOffline"], json!(true));
         assert_eq!(caps["workspaceId"], json!("ws-ev-1"));
 

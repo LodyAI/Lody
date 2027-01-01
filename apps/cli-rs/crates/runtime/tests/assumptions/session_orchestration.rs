@@ -5,7 +5,7 @@ use lody_ports::{
     AcpInboundEvent, AcpPromptBlock, DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort,
     DataPlaneSyncResult, DelegatedResultRecord, EnginePort, LoroMetaSessionInfo,
     LoroPendingUserTurn, LoroSessionControlSnapshot, LoroSessionDocMutation, McpServerMount,
-    McpServerTransport, PermissionDecision, SessionLiveStatus, SteerVerdict, WorkspaceSecurityMode,
+    McpServerTransport, PermissionDecision, SteerVerdict, WorkspaceSecurityMode,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -450,7 +450,6 @@ struct StubDataPlane {
     loro_controls: Mutex<BTreeMap<(String, String), LoroSessionControlSnapshot>>,
     roost_entries: Mutex<BTreeMap<(String, String), Vec<Value>>>,
     loro_entries: Mutex<BTreeMap<(String, String), Vec<Value>>>,
-    idle_notify: WatchSignal,
     meta_fields_notify: WatchSignal,
 }
 
@@ -745,14 +744,6 @@ impl DataPlaneSyncPort for StubDataPlane {
             }
         }
         self.meta_fields_notify.signal();
-        if fields
-            .get("status")
-            .and_then(|s| s.get("type"))
-            .and_then(Value::as_str)
-            == Some("idle")
-        {
-            self.idle_notify.signal();
-        }
         Ok(())
     }
 
@@ -1237,10 +1228,22 @@ async fn both_execution_paths_mount_only_the_current_turns_selected_mcp_servers(
     runtime.shutdown().await;
 }
 
-struct DocChanges(WatchSignal);
-impl lody_ports::DataPlanePushSink for DocChanges {
+struct SessionChanges(WatchSignal);
+impl SessionChanges {
+    async fn wait_until(&self, step: &str, ready: impl Fn() -> bool) {
+        let mut rx = self.0.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !ready() {
+                rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {step}"));
+    }
+}
+impl lody_ports::DataPlanePushSink for SessionChanges {
     fn notify_room_updated(&self, _: &str, room: DataPlaneRoom) {
-        if matches!(room, DataPlaneRoom::Doc { .. }) {
+        if matches!(room, DataPlaneRoom::Doc { .. } | DataPlaneRoom::Meta) {
             self.0.signal();
         }
     }
@@ -1255,7 +1258,7 @@ struct ActiveSession {
     room: DataPlaneRoom,
     acp: Arc<RecordingAcpState>,
     runtime: DaemonRuntime,
-    changes: Arc<DocChanges>,
+    changes: Arc<SessionChanges>,
     caller: VerifiedPrincipal,
     sink: Arc<dyn AcpEventSink>,
 }
@@ -1306,7 +1309,7 @@ async fn active_session(is_roost: bool) -> ActiveSession {
     );
     let runtime = runtime.with_data_plane(Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>);
     runtime.set_offered_message_wait(std::time::Duration::ZERO);
-    let changes = Arc::new(DocChanges(WatchSignal::default()));
+    let changes = Arc::new(SessionChanges(WatchSignal::default()));
     runtime.set_data_plane_push_sink(changes.clone());
     let prompt = acp.prompt_notify.subscribe_next();
     let caller = VerifiedPrincipal::LocalHost {
@@ -1976,329 +1979,168 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
         vec![ws_enc.clone()],
         Duration::from_secs(60),
     );
-    let dp = Arc::new(StubDataPlane::default());
-    dp.seed_agent_config(&ws_plain.0, "m_rec", "builtin", "ok");
-    dp.seed_agent_config(&ws_enc.0, "m_rec", "builtin", "ok");
-    let runtime = runtime_base.with_data_plane(Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>);
+    let temp = tempfile::tempdir().unwrap();
+    let dp = lody_engine::LoroEngineHub::open_dir(temp.path(), MachineId("m_rec".into())).unwrap();
+    let runtime = runtime_base.with_data_plane(dp.clone());
+    runtime.set_offered_message_wait(Duration::ZERO);
+    let changes = Arc::new(SessionChanges(WatchSignal::default()));
+    runtime.set_data_plane_push_sink(changes.clone());
     let caller = VerifiedPrincipal::LocalHost {
         caller_pid: Some(1),
         account_id: None,
     };
+    let deadline = Duration::from_secs(5);
+    // Recovery needs both the original Meta fields and the Session's actual
+    // claim lookup. A scheduling snapshot cannot identify a legacy turn.
+    for ws in [&ws_plain, &ws_enc] {
+        dp.flock_put_batch(
+            ws,
+            &DataPlaneRoom::FlockDoc {
+                flock_doc_id: format!("{}:mf:m_rec", ws.0),
+            },
+            &[(
+                &["agentConfig", "test"],
+                &json!({
+                    "id":"test", "machineId":"m_rec", "cliType":"builtin",
+                    "agentType":"ok", "name":"test", "env":{}
+                }),
+            )],
+        )
+        .unwrap();
+    }
+    let seed = |ws: &WorkspaceId, sid: &str, id: &str, interrupted: bool, text: &str| {
+        let room = format!("session-{sid}");
+        dp.flock_put_batch(ws, &DataPlaneRoom::Meta, &[
+            (&["e", &room], &json!(true)),
+            (&["m", &room], &json!({
+                "machineId":"m_rec", "userId":"u_host", "cliType":"builtin", "agentType":"ok",
+                "historyBackend":"roost", "latestUserMsgId":id,
+                "processingUserMsgId":interrupted.then_some(id)
+            })),
+        ]).unwrap();
+        dp.roost_append_raw_entry(
+            ws,
+            sid,
+            &json!({
+                "id":id, "role":"user", "userId":"u_host",
+                "status":if interrupted {"processing"} else {"pending"},
+                "timestamp":"2026-01-01T00:00:00.000Z", "items":[{"type":"text","text":text}]
+            }),
+        )
+        .unwrap();
+    };
+    let idle = |ws: &WorkspaceId, sid: &str, handled: Option<&str>| {
+        let fields = dp.read_session_meta_fields_map(ws, sid).unwrap().unwrap();
+        fields.get("status").is_some_and(|s| s["type"] == "idle")
+            && handled.is_none_or(|id| {
+                fields.get("lastHandledUserMsgId").and_then(Value::as_str) == Some(id)
+            })
+    };
 
-    // Seed crash-residual `processing` turns in both plaintext and encrypted workspaces.
-    dp.session_metas.lock().expect("metas").insert(
-        (ws_plain.0.clone(), "s_crash_plain".to_string()),
-        LoroMetaSessionInfo {
-            session_id: "s_crash_plain".to_string(),
-            machine_id: "m_rec".to_string(),
-            owner_user_id: Some("u_host".to_string()),
-            agent_config_id: None,
-            cli_type: "builtin".to_string(),
-            agent_type: "ok".to_string(),
-            project_kind: None,
-            local_project_id: None,
-            local_project_path: None,
-            use_worktree: false,
-            is_worktree: false,
-            project_branch: None,
-            project_new_branch: None,
-            base_branch: None,
-            branch_name: None,
-            parent_session_id: None,
-            repo_full_name: None,
-            gitlab_base_url: None,
-            gitlab_repo_path: None,
-            acp_session_id: None,
-            history_backend: Some("roost".to_string()),
-            message_queue_updated_at: None,
-            latest_user_msg_id: Some("u_crash_1".to_string()),
-            last_handled_user_msg_id: None,
-            processing_user_msg_id: Some("u_crash_1".to_string()),
-            last_canceled_turn: None,
-            is_archived: false,
-            is_deleted: false,
-        },
-    );
-    dp.insert_roost_user_turn(
-        &ws_plain.0,
-        "s_crash_plain",
-        "u_crash_1",
-        "processing",
-        "before crash",
-    );
-
-    dp.session_metas.lock().expect("metas").insert(
-        (ws_enc.0.clone(), "s_crash_enc".to_string()),
-        LoroMetaSessionInfo {
-            session_id: "s_crash_enc".to_string(),
-            machine_id: "m_rec".to_string(),
-            owner_user_id: Some("u_host".to_string()),
-            agent_config_id: None,
-            cli_type: "builtin".to_string(),
-            agent_type: "ok".to_string(),
-            project_kind: None,
-            local_project_id: None,
-            local_project_path: None,
-            use_worktree: false,
-            is_worktree: false,
-            project_branch: None,
-            project_new_branch: None,
-            base_branch: None,
-            branch_name: None,
-            parent_session_id: None,
-            repo_full_name: None,
-            gitlab_base_url: None,
-            gitlab_repo_path: None,
-            acp_session_id: None,
-            history_backend: Some("roost".to_string()),
-            message_queue_updated_at: None,
-            latest_user_msg_id: Some("u_crash_enc".to_string()),
-            last_handled_user_msg_id: None,
-            processing_user_msg_id: Some("u_crash_enc".to_string()),
-            last_canceled_turn: None,
-            is_archived: false,
-            is_deleted: false,
-        },
-    );
-    dp.insert_roost_user_turn(
-        &ws_enc.0,
+    seed(
+        &ws_enc,
         "s_crash_enc",
         "u_crash_enc",
-        "processing",
+        true,
         "secret before crash",
     );
-
-    let enc_idle_wait = dp.idle_notify.subscribe_next();
     runtime.notify_data_plane_room_changed(&ws_enc, &DataPlaneRoom::Meta);
-    tokio::time::timeout(Duration::from_secs(2), enc_idle_wait)
-        .await
-        .expect("encrypted crash recovery finished");
-    let enc_entries = dp
-        .roost_entries
-        .lock()
-        .expect("roost")
-        .get(&(ws_enc.0.clone(), "s_crash_enc".to_string()))
-        .cloned()
-        .unwrap_or_default();
+    changes
+        .wait_until("encrypted recovery", || idle(&ws_enc, "s_crash_enc", None))
+        .await;
+    let enc_entries = dp.roost_read_raw_entries(&ws_enc, "s_crash_enc").unwrap();
     assert!(
         enc_entries
             .iter()
-            .any(|e| e.pointer("/items/0/name").and_then(Value::as_str) == Some("chat_failed")),
-        "encrypted crash recovery must write chat_failed notice"
+            .any(|e| e.pointer("/items/0/name") == Some(&json!("chat_failed")))
     );
-    assert!(
-        !enc_entries.iter().any(|e| {
-            e.get("id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| id.starts_with("lody-continue-"))
-        }),
-        "encrypted crash recovery must NOT auto-enqueue continuation"
-    );
+    assert!(!enc_entries.iter().any(|e| {
+        e["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("lody-continue-"))
+    }));
 
-    let plain_idle_wait = dp.idle_notify.subscribe_next();
+    let prompt = acp_state.prompt_notify.subscribe_next();
+    seed(
+        &ws_plain,
+        "s_crash_plain",
+        "u_crash_1",
+        true,
+        "before crash",
+    );
     runtime.notify_data_plane_room_changed(&ws_plain, &DataPlaneRoom::Meta);
-    tokio::time::timeout(Duration::from_secs(2), plain_idle_wait)
-        .await
-        .expect("plaintext crash recovery settled");
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let entries = dp
-                .roost_entries
-                .lock()
-                .expect("roost")
-                .get(&(ws_plain.0.clone(), "s_crash_plain".to_string()))
-                .cloned()
-                .unwrap_or_default();
-            if entries
-                .iter()
-                .any(|e| e.get("id").and_then(Value::as_str) == Some("lody-continue-u_crash_1"))
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("plaintext continuation entry did not appear");
-    let plain_entries = dp
-        .roost_entries
-        .lock()
-        .expect("roost")
-        .get(&(ws_plain.0.clone(), "s_crash_plain".to_string()))
-        .cloned()
-        .unwrap_or_default();
-    assert!(
-        plain_entries
-            .iter()
-            .any(|e| e.get("id").and_then(Value::as_str) == Some("lody-continue-u_crash_1")),
-        "plaintext crash recovery must append continuation entry"
-    );
-
-    // Complete the auto-enqueued continuation turn on `s_crash_plain` so its ACP launch settles cleanly.
     let cont_sink = wait_for_acp_sink(&acp_state).await;
+    tokio::time::timeout(deadline, prompt)
+        .await
+        .expect("legacy continuation");
+    let continuation = "lody-continue-u_crash_1";
+    let entries = dp
+        .roost_read_raw_entries(&ws_plain, "s_crash_plain")
+        .unwrap();
+    assert_eq!(
+        entries.iter().filter(|e| e["id"] == continuation).count(),
+        1
+    );
     cont_sink.on_acp_event(AcpInboundEvent::MessageChunk {
-        text: "continued ok".to_string(),
+        text: "continued ok".into(),
     });
     cont_sink.on_acp_event(AcpInboundEvent::PromptFinished {
-        stop_reason: "end_turn".to_string(),
+        stop_reason: "end_turn".into(),
     });
-    dp.wait_for_session_idle_handled(&ws_plain.0, "s_crash_plain", "lody-continue-u_crash_1")
+    changes
+        .wait_until("plaintext recovery", || {
+            idle(&ws_plain, "s_crash_plain", Some(continuation))
+        })
         .await;
-    let cont_entries = dp
-        .roost_entries
-        .lock()
-        .expect("roost")
-        .get(&(ws_plain.0.clone(), "s_crash_plain".to_string()))
-        .cloned()
-        .unwrap_or_default();
-    assert!(
-        cont_entries.iter().any(|e| {
-            e.get("role").and_then(Value::as_str) == Some("assistant")
-                && e.get("items")
-                    .and_then(Value::as_array)
-                    .is_some_and(|items| {
-                        items.iter().any(|it| {
-                            it.get("text").and_then(Value::as_str) == Some("continued ok")
-                        })
-                    })
-        }),
-        "loro runner must emit UserTurnBecameDurable so streamed assistant text persists"
-    );
-
-    // Loro Silent No-Output turn via Roost session.
-    dp.session_metas.lock().expect("metas").insert(
-        (ws_plain.0.clone(), "s_loro_silent".to_string()),
-        LoroMetaSessionInfo {
-            session_id: "s_loro_silent".to_string(),
-            machine_id: "m_rec".to_string(),
-            owner_user_id: Some("u_host".to_string()),
-            agent_config_id: None,
-            cli_type: "builtin".to_string(),
-            agent_type: "ok".to_string(),
-            project_kind: None,
-            local_project_id: None,
-            local_project_path: None,
-            use_worktree: false,
-            is_worktree: false,
-            project_branch: None,
-            project_new_branch: None,
-            base_branch: None,
-            branch_name: None,
-            parent_session_id: None,
-            repo_full_name: None,
-            gitlab_base_url: None,
-            gitlab_repo_path: None,
-            acp_session_id: None,
-            history_backend: Some("roost".to_string()),
-            message_queue_updated_at: None,
-            latest_user_msg_id: Some("u_silent_1".to_string()),
-            last_handled_user_msg_id: None,
-            processing_user_msg_id: None,
-            last_canceled_turn: None,
-            is_archived: false,
-            is_deleted: false,
-        },
-    );
-    dp.insert_roost_user_turn(
-        &ws_plain.0,
-        "s_loro_silent",
-        "u_silent_1",
-        "pending",
-        "hello",
-    );
-    runtime.notify_data_plane_room_changed(
-        &ws_plain,
-        &DataPlaneRoom::Doc {
-            doc_id: "session-s_loro_silent".to_string(),
-        },
-    );
-    let acp_sink = wait_for_acp_sink(&acp_state).await;
-    acp_sink.on_acp_event(AcpInboundEvent::MessageChunk {
-        text: "   ".to_string(),
-    });
-    acp_sink.on_acp_event(AcpInboundEvent::PromptFinished {
-        stop_reason: "end_turn".to_string(),
-    });
-    dp.wait_for_session_idle_handled(&ws_plain.0, "s_loro_silent", "u_silent_1")
-        .await;
-
-    let silent_entries = dp
-        .roost_entries
-        .lock()
-        .expect("roost")
-        .get(&(ws_plain.0.clone(), "s_loro_silent".to_string()))
-        .cloned()
-        .unwrap_or_default();
-    assert!(silent_entries.iter().any(|e| {
-        e.get("id").and_then(Value::as_str) == Some("u_silent_1")
-            && e.get("status").and_then(Value::as_str) == Some("failed")
+    let entries = dp
+        .roost_read_raw_entries(&ws_plain, "s_crash_plain")
+        .unwrap();
+    assert!(entries.iter().any(|e| {
+        e["role"] == "assistant"
+            && e["items"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|it| it["text"] == "continued ok"))
     }));
+
+    let start = async |sid: &str, turn: &str, text: &str| {
+        let prompt = acp_state.prompt_notify.subscribe_next();
+        seed(&ws_plain, sid, turn, false, text);
+        runtime.notify_data_plane_room_changed(
+            &ws_plain,
+            &DataPlaneRoom::Doc {
+                doc_id: format!("session-{sid}"),
+            },
+        );
+        let sink = wait_for_acp_sink(&acp_state).await;
+        tokio::time::timeout(deadline, prompt)
+            .await
+            .expect("prompt");
+        sink
+    };
+    let acp_sink = start("s_loro_silent", "u_silent_1", "hello").await;
+    acp_sink.on_acp_event(AcpInboundEvent::MessageChunk { text: "   ".into() });
+    acp_sink.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".into(),
+    });
+    changes
+        .wait_until("silent turn", || {
+            idle(&ws_plain, "s_loro_silent", Some("u_silent_1"))
+        })
+        .await;
+    let silent_entries = dp
+        .roost_read_raw_entries(&ws_plain, "s_loro_silent")
+        .unwrap();
+    assert!(
+        silent_entries
+            .iter()
+            .any(|e| e["id"] == "u_silent_1" && e["status"] == "failed")
+    );
     assert!(silent_entries.iter().any(|e| {
         e.pointer("/items/0/name").and_then(Value::as_str) == Some("chat_failed")
             && e.pointer("/items/0/meta/reason").and_then(Value::as_str) == Some("agent_no_output")
     }));
 
-    // Loro Permission + CancelSession single-driver ordering test.
-    acp_state.actions.lock().expect("actions").clear();
-    dp.session_metas.lock().expect("metas").insert(
-        (ws_plain.0.clone(), "s_loro_cancel".to_string()),
-        LoroMetaSessionInfo {
-            session_id: "s_loro_cancel".to_string(),
-            machine_id: "m_rec".to_string(),
-            owner_user_id: Some("u_host".to_string()),
-            agent_config_id: None,
-            cli_type: "builtin".to_string(),
-            agent_type: "ok".to_string(),
-            project_kind: None,
-            local_project_id: None,
-            local_project_path: None,
-            use_worktree: false,
-            is_worktree: false,
-            project_branch: None,
-            project_new_branch: None,
-            base_branch: None,
-            branch_name: None,
-            parent_session_id: None,
-            repo_full_name: None,
-            gitlab_base_url: None,
-            gitlab_repo_path: None,
-            acp_session_id: None,
-            history_backend: Some("roost".to_string()),
-            message_queue_updated_at: None,
-            latest_user_msg_id: Some("u_loro_cancel".to_string()),
-            last_handled_user_msg_id: None,
-            processing_user_msg_id: None,
-            last_canceled_turn: None,
-            is_archived: false,
-            is_deleted: false,
-        },
-    );
-    dp.insert_roost_user_turn(
-        &ws_plain.0,
-        "s_loro_cancel",
-        "u_loro_cancel",
-        "pending",
-        "run & ask",
-    );
-    runtime.notify_data_plane_room_changed(
-        &ws_plain,
-        &DataPlaneRoom::Doc {
-            doc_id: "session-s_loro_cancel".to_string(),
-        },
-    );
-    let acp_sink = wait_for_acp_sink(&acp_state).await;
-    for _ in 0..200 {
-        if acp_state
-            .actions
-            .lock()
-            .expect("actions")
-            .iter()
-            .any(|a| a.starts_with("send_prompt:"))
-        {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
+    let acp_sink = start("s_loro_cancel", "u_loro_cancel", "run & ask").await;
     acp_sink.on_acp_event(AcpInboundEvent::PermissionRequest {
         request_id: "perm_loro".to_string(),
         tool_call_id: "tc_loro".to_string(),
@@ -2307,27 +2149,20 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
         options: Vec::new(),
         meta: None,
     });
-    tokio::time::timeout(Duration::from_secs(2), async {
-        let mut rx = dp.meta_fields_notify.subscribe();
-        loop {
-            let status: SessionLiveStatus = runtime
+    changes
+        .wait_until("permission request", || {
+            runtime
                 .session_live_status(
                     &caller,
                     &ws_plain,
-                    &SessionId("s_loro_cancel".to_string()),
+                    &SessionId("s_loro_cancel".into()),
                     false,
                 )
-                .expect("live status");
-            if status.state == "waiting" {
-                break;
-            }
-            if rx.changed().await.is_err() {
-                break;
-            }
-        }
-    })
-    .await
-    .expect("s_loro_cancel entered waiting permission state");
+                .expect("live status")
+                .state
+                == "waiting"
+        })
+        .await;
 
     runtime
         .execute_async(
@@ -2664,45 +2499,6 @@ mod session_turn_controls;
 
 #[path = "encrypted_synced_input.rs"]
 mod encrypted_synced_input;
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rpc_before_loro_initial_queue_promotes_the_stored_message_once() -> PortResult<()> {
-    let fx = super::session_fork::Fixture::new();
-    let (hub, ws, sid) = (&fx.hub, &fx.ws, "session-initial-queue");
-    fx.seed_session_meta(sid, "loro", vec![("latestUserMsgId", json!("u1"))]);
-    let caller = VerifiedPrincipal::LocalHost {
-        caller_pid: None,
-        account_id: None,
-    };
-    let turn = serde_json::from_value(json!({
-        "turnId": "u1", "prompt": "old offer", "configOptionValues": {}, "status": "pending",
-    }))
-    .unwrap();
-    let disposition =
-        fx.runtime
-            .dispatch_session_turn(&caller, ws, &SessionId(sid.into()), turn)?;
-    assert_eq!(disposition, "accepted");
-
-    // Mobile createSession syncs the initial user row in mq. Only this drain can promote it.
-    let enqueue = LoroSessionDocMutation::EnqueueMqMessage {
-        item: json!({
-            "userTurnId": "u1", "userId": "user-local", "operationId": "queue:u1",
-            "task": "stored message", "acpSessionConfig": { "prompt": "stored message" },
-        }),
-    };
-    hub.mutate_loro_session_doc(ws, sid, false, &enqueue)?;
-    fx.notify_doc(sid);
-    fx.wait_roost_turn_handled(sid, "u1").await;
-    let history = hub.read_loro_session_history_entries(ws, sid)?;
-    assert_eq!(history.len(), 2);
-    assert_eq!(history[0]["id"], "u1");
-    assert_eq!(history[1]["userTurnId"], "u1");
-    assert!(hub.read_loro_session_mq_entries(ws, sid)?.is_empty());
-    let prompts = fx.acp.prompts.lock().unwrap();
-    assert_eq!(prompts.len(), 1);
-    assert_eq!(prompts[0].1, "stored message");
-    Ok(())
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn saved_custom_acp_launch_config_survives_reopen_through_first_turn_start() {

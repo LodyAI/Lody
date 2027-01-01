@@ -47,6 +47,7 @@ import {
 } from './turn-prompt-lifecycle';
 import {
   isLoroRepoDocDeleted,
+  hasOwnedInputMarker,
   normalizeSessionTurnInputConfig,
   redactFailureDetail,
 } from '@lody/shared';
@@ -2335,6 +2336,13 @@ export class SessionExecutionService {
     // A steer canceled before any provider work has started must remain
     // `pending_apply`; opening the doc here would make the recovery path rewrite
     // it to `pending` and turn a canceled steer into an ordinary follow-up.
+    if (
+      this.deps.workspaceDocument
+        .peekSessionDoc?.(options.sessionId)
+        ?.hasOwnedInput?.(options.userTurnId)
+    ) {
+      return reject('delivery-unknown', 'Input belongs to the Session host.');
+    }
     const runtime = this.turnControl.get(options.sessionId)?.data;
     if (!runtime || !runtime.session) {
       return await rejectAndPromote('no-active-turn');
@@ -2416,7 +2424,11 @@ export class SessionExecutionService {
       preparedDoc = await wait(
         this.deps.workspaceDocument.getOrCreateSessionDoc(options.sessionId)
       );
-      const backend = await wait(createSessionBackend(preparedDoc));
+      const meta = await wait(this.getSessionMeta(options.sessionId));
+      if (preparedDoc.hasOwnedInput?.(options.userTurnId, meta)) {
+        return reject('delivery-unknown', 'Input belongs to the Session host.');
+      }
+      const backend = await wait(createSessionBackend(preparedDoc, meta));
       const previousOperation = await backend.getSteerOperationRecord(
         getSteerOperationId(options.userTurnId)
       );
@@ -2975,8 +2987,13 @@ export class SessionExecutionService {
         return;
       }
       const meta = await this.getSessionMeta(sessionId);
-      if (meta?.lastHandledUserMsgId === userTurnId) {
+      if (meta?.lastHandledUserMsgId === userTurnId || hasOwnedInputMarker(meta, userTurnId)) {
         return;
+      }
+      if (meta?.messageQueueUpdatedAt != null) {
+        const owner =
+          sessionDoc ?? (await this.deps.workspaceDocument.getOrCreateSessionDoc(sessionId));
+        if (owner.hasOwnedInput?.(userTurnId)) return;
       }
       if (sessionDoc && !(await this.markSteerTurnPending(sessionDoc, userTurnId))) {
         return;
@@ -3151,7 +3168,7 @@ export class SessionExecutionService {
       const hasActiveTurn = this.getExecutionSnapshot(sessionId).hasActiveTurn;
       const ledger = { ...((await backend.getSteerOperationLedger()) ?? {}) };
       for (const [operationId, existing] of Object.entries(ledger)) {
-        if (hasActiveTurn) continue;
+        if (hasActiveTurn || sessionDoc.hasOwnedInput?.(existing.userTurnId, meta)) continue;
         if (existing.phase === 'prepared' && existing.delivery === 'not_submitted') {
           const operation: SessionSteerOperationRecord = {
             ...existing,
@@ -3216,7 +3233,13 @@ export class SessionExecutionService {
       }
       for (const [turnId, status] of Object.entries(statuses)) {
         const turn = await backend.readTurn(turnId);
-        if (turn.state !== 'ready' || turn.turn.role !== 'user') continue;
+        if (
+          turn.state !== 'ready' ||
+          turn.turn.role !== 'user' ||
+          turn.turn.queueRevisionId ||
+          sessionDoc.hasOwnedInput?.(turnId, meta)
+        )
+          continue;
         const operationId = getSteerOperationId(turnId);
         const operation = ledger[operationId];
         const currentStatus = turn.turn.status;
@@ -4793,6 +4816,11 @@ export class SessionExecutionService {
       backend.readTurn(interruptedTurnContinuationId(userTurnId)),
       backend.getMessageQueue(),
     ]);
+    if (
+      sessionDoc.hasOwnedInput?.(userTurnId, meta) ||
+      (interrupted.state === 'ready' && interrupted.turn.queueRevisionId)
+    )
+      return false;
     const plan = planInterruptedTurnContinuation({
       interruptedTurnId: userTurnId,
       interruptedTurn: interrupted.state === 'ready' ? interrupted.turn : undefined,
@@ -8213,9 +8241,9 @@ export class SessionExecutionService {
       return false;
     }
     const backend = await this.getSessionBackend(sessionDoc, sessionDoc.sessionId);
-    const history = await backend.readDispatchHistory([userTurnId]);
-    return history.some(
-      (entry) => entry.id === userTurnId && entry.role === 'user' && entry.status === 'canceled'
+    const input = await backend.readTurn(userTurnId);
+    return (
+      input.state === 'ready' && input.turn.role === 'user' && input.turn.status === 'canceled'
     );
   }
 
@@ -10649,7 +10677,7 @@ export class SessionExecutionService {
     const doc = await this.deps.workspaceDocument.getOrCreateSessionDoc(sessionId);
     const backend = await createSessionBackend(doc);
     const [history, queued] = await Promise.all([
-      backend.readDispatchHistory([]),
+      backend.readDispatchHistory([], { repair: false }),
       backend.getMessageQueue(),
     ]);
     return [

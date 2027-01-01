@@ -58,14 +58,18 @@ fn digest(value: &impl Serialize) -> PortResult<[u8; 32]> {
 }
 
 fn active(fields: &Fields) -> Option<&str> {
-    fields.get("processingUserMsgId")?.as_str().filter(|id| {
-        !id.is_empty()
-            && id.len() <= 256
-            && id.trim() == *id
-            && *id != "cancel-active"
-            && !id.chars().any(char::is_control)
-            && !meta_fields_mark_turn_retired(fields, id)
-    })
+    ["processingUserMsgId", "processingOwnedInputId"]
+        .into_iter()
+        .find_map(|key| {
+            fields.get(key)?.as_str().filter(|id| {
+                !id.is_empty()
+                    && id.len() <= 256
+                    && id.trim() == *id
+                    && *id != "cancel-active"
+                    && !id.chars().any(char::is_control)
+                    && !meta_fields_mark_turn_retired(fields, id)
+            })
+        })
 }
 
 fn eligible(fields: &Fields, machine: &str, user: &str) -> bool {

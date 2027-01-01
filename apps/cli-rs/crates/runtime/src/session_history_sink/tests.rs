@@ -13,7 +13,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 #[tokio::test]
-async fn a_newer_activation_prevents_a_restart_from_overwriting_the_users_choice() {
+async fn a_partial_owned_input_or_newer_activation_cannot_trigger_legacy_continuation() {
     let hub = LoroEngineHub::in_memory(MachineId("machine".to_owned()));
     let ws = WorkspaceId("workspace".to_owned());
     let sid = "recover-superseded";
@@ -25,11 +25,10 @@ async fn a_newer_activation_prevents_a_restart_from_overwriting_the_users_choice
             (&["e", &room], &json!(true)),
             (&["m", &room, "machineId"], &json!("machine")),
             (&["m", &room, "historyBackend"], &json!("roost")),
-            (&["m", &room, "processingUserMsgId"], &json!("started")),
-            (&["m", &room, "latestUserMsgId"], &json!("newer")),
+            (&["m", &room, "processingOwnedInputId"], &json!("started")),
         ],
     )
-    .expect("new request is visible before its body");
+    .expect("owned processing marker is visible before its proof");
     hub.roost_append_raw_entry(
         &ws,
         sid,
@@ -53,7 +52,24 @@ async fn a_newer_activation_prevents_a_restart_from_overwriting_the_users_choice
         worktree: None,
         data_dir: None,
     };
-    assert!(reconcile_loro_session_startup_processing(&sink, false, &meta, "started").await);
+    // A legacy processing copy may arrive before the queue revision
+    // and receipt. Neither terminal status nor a new prompt is justified.
+    assert!(!reconcile_loro_session_startup_processing(&sink, false, &meta, "started", None).await);
+    let entries = hub.roost_read_raw_entries(&ws, sid).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["status"], "processing");
+    hub.update_loro_session_meta_fields(
+        &ws,
+        sid,
+        &BTreeMap::from([
+            ("processingOwnedInputId".into(), Value::Null),
+            ("processingUserMsgId".into(), json!("started")),
+            ("latestUserMsgId".into(), json!("newer")),
+        ]),
+    )
+    .unwrap();
+    let meta = hub.read_session_meta_entry(&ws, sid).unwrap().unwrap();
+    assert!(reconcile_loro_session_startup_processing(&sink, false, &meta, "started", None).await);
     let updated = hub.read_session_meta_entry(&ws, sid).unwrap().unwrap();
     assert_eq!(updated.latest_user_msg_id.as_deref(), Some("newer"));
     assert!(updated.processing_user_msg_id.is_none());

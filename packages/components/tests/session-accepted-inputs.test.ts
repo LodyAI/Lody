@@ -1,3 +1,11 @@
+import { selectPendingQueueEdits, selectPendingQueueSends } from '../src/lib/session-send-status';
+import vectors from '../../shared/src/session-input-vectors.json';
+import {
+  setOwnerEditing,
+  prepareOwnerInput,
+  sessionInputDocument,
+  projectedQueue,
+} from '../src/lib/session-queue-owner';
 import { promptShortcutDatabaseName } from '../src/lib/prompt-shortcut-storage';
 import { encryptedDispatchSigner } from './helpers/encrypted-dispatch-signer';
 import { createRoostHistoryCache, roostHistoryDatabase } from '../src/lib/roost-history-cache';
@@ -12,11 +20,16 @@ import { LoroRepo } from 'loro-repo';
 import { createLoroSessionData, createRoostDirectoryRow } from '@lody/shared/session-data';
 import {
   CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+  queueDestinationId,
+  sessionInputEvidence,
+  sessionQueueFingerprint,
+  type SessionQueueOperation,
   getMachineRoomId,
   getSessionRoomId,
 } from '@lody/shared';
 import { createConversationSession } from '../src/lib/conversation-view';
 import { createDirectWorkspaceWriter } from '../src/providers/workspace-writer-impl';
+import { deliverUserTurn } from '../src/lib/session-send-delivery';
 import { createWorkspacePendingSends } from '../src/providers/workspace-pending-sends';
 import { acceptSessionUserTurn } from '../src/lib/session-send-admission';
 import { createSessionSubmission } from '../src/lib/session-submission';
@@ -56,7 +69,10 @@ import {
   createSessionInputStorage,
   SESSION_INPUT_DATABASE,
 } from '../src/lib/session-input-storage';
-import { createWorkspaceAcceptedInputs } from '../src/lib/workspace-accepted-inputs';
+import {
+  canUseCanonicalInputForSend,
+  createWorkspaceAcceptedInputs,
+} from '../src/lib/workspace-accepted-inputs';
 import { createSessionSendResources } from '../src/lib/session-send-resources';
 import { initI18n } from '../src/i18n';
 import { cancelSessionTurn } from '../src/lib/session-send-delivery';
@@ -209,6 +225,10 @@ function harness(
 }
 
 async function workspaceHarness(options: {
+  versioned?: {
+    backend: 'loro' | 'roost';
+    request: NonNullable<WorkspaceRuntime['requestSessionQueueOperation']>;
+  };
   accept(
     entry: SessionTurn,
     owner: ReturnType<typeof createLoroSessionData>
@@ -264,19 +284,20 @@ async function workspaceHarness(options: {
     await repo.upsertDocMeta(getSessionRoomId(sessionId), {
       id: sessionId,
       machineId: input.targetMachineId,
-      historyBackend: 'roost',
+      historyBackend: options.versioned?.backend ?? 'roost',
       userId: 'source-user',
     });
   await repo.upsertDocMeta(getMachineRoomId(input.targetMachineId!), {
     protocolCapabilities: {
       ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
       e2eeRoostStreams: 1,
+      ...(options.versioned && { sessionQueueOperations: 1, sessionInputOwnership: 1 }),
     },
   });
   const handle = await repo.openPersistedDoc(getSessionRoomId(sessionId));
   const conversation = createConversationSession(handle.doc, {
     sessionId,
-    backendKind: 'roost',
+    backendKind: options.versioned?.backend ?? 'roost',
     createSessionData: () => ({
       ...owner,
       history: { ...owner.history },
@@ -299,6 +320,7 @@ async function workspaceHarness(options: {
     }),
   });
   const store = {
+    historyBackend: options.versioned?.backend ?? ('roost' as const),
     doc: handle.doc,
     sessionData: conversation.sessionData,
     history: conversation.history,
@@ -332,6 +354,12 @@ async function workspaceHarness(options: {
       repo,
       writer,
       sendResources: resources,
+      ...(options.versioned && {
+        requestSessionQueueOperation: options.versioned.request,
+        accountId: 'source-user',
+        contentMode: 'plaintext',
+        peekSessionStore: () => store,
+      }),
       ...(signer && {
         contentMode: 'e2ee',
         prepareEncryptedDispatch: signer.prepareEncryptedDispatch,
@@ -346,7 +374,7 @@ async function workspaceHarness(options: {
     const pending = createWorkspacePendingSends({
       runtime,
       paused: options.paused,
-      accountId: signer ? 'source-user' : 'input-account',
+      accountId: signer || options.versioned ? 'source-user' : 'input-account',
       ...(signer && {
         localIdentity: {
           accountId: 'source-user',
@@ -373,8 +401,523 @@ async function workspaceHarness(options: {
     await repo.unloadDoc(getSessionRoomId(sessionId));
     await repo.destroy();
   });
-  return { input, sessionId, repo, owner, conversation, delivered, makeRuntime };
+  return {
+    input,
+    sessionId,
+    repo,
+    owner,
+    conversation,
+    delivered,
+    makeRuntime,
+    doc: handle.doc,
+    store,
+  };
 }
+
+async function hydrateTurn(
+  history: ReturnType<typeof createConversationSession>['history'],
+  id: string
+) {
+  await new Promise<void>((resolve) => {
+    const check = () => {
+      if (history.indexOf(id) < 0) return;
+      off();
+      resolve();
+    };
+    const off = history.subscribe(check);
+    check();
+  });
+  const range = history.acquireRange(0, 1);
+  await range.ready;
+  return () => range.release();
+}
+
+describe.each(['loro', 'roost'] as const)('versioned Session input (%s)', (backend) => {
+  const neverLegacy = async () => {
+    throw new Error('Legacy acceptance must not own this version');
+  };
+  it.each([
+    { kind: 'guide', paused: false },
+    { kind: 'guide', paused: true },
+    { kind: 'dispatch', paused: false },
+    { kind: 'dispatch', paused: true },
+  ] as const)(
+    'delivers legacy mq via $kind with its original identity (paused=$paused)',
+    async ({ kind, paused }) => {
+      const { input, sessionId, owner, delivered, makeRuntime } = await workspaceHarness({
+        versioned: {
+          backend,
+          request: async () => {
+            throw new Error('Legacy queue transfer must not create a new dispatch');
+          },
+        },
+        accept: async (entry, history) => {
+          await history.commands.appendTurn(entry);
+          return { status: 'accepted', turnId: entry.id, active: true };
+        },
+      });
+      const { runtime, pending } = makeRuntime();
+      const id = queueDestinationId(input.id, paused);
+      const entry = {
+        ...input.entry,
+        id,
+        status: kind === 'guide' ? ('pending_apply' as const) : ('pending' as const),
+      };
+      const delivery = kind === 'guide' ? { kind, expectedTurnId: 'assistant-active' } : { kind };
+      runtime.requestSessionSteer = async (_, request) => {
+        delivered.push(request.userTurnId);
+        return {
+          type: 'session/steer_response',
+          sessionId,
+          userTurnId: request.userTurnId,
+          applied: true,
+          disposition: 'applied',
+        };
+      };
+      const admission = await acceptSessionUserTurn(runtime, sessionId, entry, {
+        ...delivery,
+        source: 'mq',
+      });
+      expect(admission).toBe(backend === 'roost' ? 'pending' : 'written');
+      if (admission === 'written') await deliverUserTurn(runtime, { sessionId, entry, delivery });
+      else await when(pending, () => !pending.has(id) || !!pending.getSnapshot()[0]?.error);
+      expect(delivered).toEqual([paused ? 'queue-resend:first' : 'first']);
+      expect(await owner.history.readTurn(id)).toMatchObject({ state: 'ready', turn: { id } });
+    }
+  );
+
+  it.each([
+    { paused: false, resend: false, matched: false },
+    { paused: true, resend: true, matched: false },
+    { paused: false, resend: false, matched: true },
+    { paused: true, resend: true, matched: true },
+    // A conflicting cleanup or Stop can pause the row after the edit.
+    { paused: false, resend: true, matched: true },
+    // The pre-Stop turn alone cannot confirm a paused edit.
+    { paused: true, resend: false, matched: true },
+  ])(
+    'keeps unconfirmed edits after legacy removal (paused=$paused, resend=$resend, matched=$matched)',
+    async ({ paused, resend, matched }) => {
+      const { input, sessionId, owner, doc, store, makeRuntime, delivered } =
+        await workspaceHarness({
+          versioned: { backend, request: neverLegacy },
+          accept: neverLegacy,
+        });
+      const { runtime, pending } = makeRuntime();
+      const old = send('old').entry;
+      await runtime.writer.enqueueSessionMessage(sessionId, {
+        task: 'old',
+        userTurnId: input.id,
+        userId: old.userId,
+        timestamp: old.timestamp,
+        paused,
+        acpSessionConfig: old.inputConfig,
+      });
+      const cid = store.getState().mq![0]!.$cid;
+      const sender = doc.fork();
+      const before = sender.version();
+      sender.getMovableList('mq').delete(0, 1);
+      sender.commit();
+      const admission = await acceptSessionUserTurn(
+        runtime,
+        sessionId,
+        input.entry,
+        { kind: 'queue' },
+        undefined,
+        {
+          task: 'first',
+          userTurnId: input.id,
+          userId: old.userId,
+          acpSessionConfig: input.entry.inputConfig,
+        },
+        undefined,
+        undefined,
+        { cid, paused }
+      );
+      expect(admission).toBe('pending');
+      await when(
+        pending,
+        () => !pending.hasSession(sessionId) || !!pending.getSnapshot()[0]?.error
+      );
+      expect(store.getState().mq).toMatchObject([{ task: 'first', $cid: cid, paused }]);
+      expect(selectPendingQueueEdits(pending.getSnapshot(), sessionId).size).toBe(0);
+      expect(
+        selectPendingQueueSends(
+          pending.getSnapshot(),
+          sessionId,
+          new Map([[cid, store.getState().mq![0]!]])
+        )
+      ).toEqual([]);
+      await pending.dispose();
+      doc.import(sender.export({ mode: 'update', from: before }));
+      sender.free();
+      const destination = queueDestinationId(input.id, resend);
+      await owner.commands.appendTurn({ ...(matched ? input.entry : old), id: destination });
+      const restored = makeRuntime().pending;
+      await restored.resume();
+      const drafts = selectPendingQueueSends(restored.getSnapshot(), sessionId, new Map());
+      expect(drafts).toMatchObject([
+        { entry: input.entry, persisted: true, inputState: 'unknown' },
+      ]);
+      const id = drafts[0]!.id;
+      expect(id).not.toBe(input.id);
+      restored.retry(id);
+      const release = await hydrateTurn(store.history, destination);
+      try {
+        expect(store.history.turn(0)?.id).toBe(destination);
+        await restored.acknowledgeLanded([id, destination]);
+        const retained = !matched || (paused && !resend);
+        expect(restored.has(id)).toBe(retained);
+        expect(restored.hasSession(sessionId)).toBe(false);
+        if (retained) await restored.cancel(id);
+      } finally {
+        release();
+      }
+      expect(restored.getSnapshot()).toEqual([]);
+      expect(store.getState().mq).toEqual([]);
+      expect(await owner.history.count()).toBe(1);
+      expect(delivered).toEqual([]);
+    }
+  );
+
+  it('projects the same owner, Steer and queue events from the renderer mirror', async () => {
+    const fixture = await workspaceHarness({
+      accept: neverLegacy,
+      versioned: { backend, request: neverLegacy },
+    });
+    const { doc, store } = fixture;
+    const { receipt: base, history, queued, historyFingerprint } = vectors;
+    const { operationId, inputId, revisionId } = base;
+    doc.getList('inputQueue').push(queued);
+    for (const e of vectors.events) {
+      doc.getMap('inputQueueHeads').set(inputId, e.missingHead ? 'next' : operationId);
+      doc.getMap('inputQueueClaims').set(revisionId, e.missingClaim ? 'other' : operationId);
+      const receipts = doc.getMap('inputQueueReceipts');
+      if (e.missingReceipt) receipts.delete(operationId);
+      else
+        receipts.set(operationId, {
+          ...base,
+          ...(e.destinationId && { destinationId: e.destinationId }),
+          ...(e.state && { state: e.state }),
+          ...(e.outcome && { outcome: e.outcome }),
+          ...(e.delivery && { delivery: { historyFingerprint, ...e.delivery } }),
+        });
+      doc.commit();
+      const state = store.getState();
+      const proof = sessionInputEvidence(
+        sessionInputDocument(state),
+        history.id,
+        e.changedRevision ? queued.revisionId : revisionId
+      );
+      expect(
+        {
+          inputResult: proof?.inputResult ?? null,
+          delivery: proof?.delivery ?? null,
+          delivered: proof?.delivered ?? false,
+          status: proof?.status ?? null,
+        },
+        e.name
+      ).toEqual(e.want);
+      expect(
+        projectedQueue(state).map((row) => [row.$cid, row.task]),
+        e.name
+      ).toEqual([[queued.revisionId, 'new']]);
+    }
+  });
+
+  it('keeps the exact Steer until both a matching decision and the matching user body replace it, including after reopen', async () => {
+    let first: SessionQueueOperation | undefined;
+    const fixture = await workspaceHarness({
+      accept: neverLegacy,
+      versioned: {
+        backend,
+        request: async (op) => {
+          first ??= op;
+          throw new Error('Lost storage reply');
+        },
+      },
+    });
+    const { input, sessionId, doc, store, owner } = fixture;
+    const original = fixture.makeRuntime();
+    expect(
+      await acceptSessionUserTurn(original.runtime, sessionId, input.entry, {
+        kind: 'guide',
+        expectedTurnId: 'assistant-active',
+      })
+    ).toBe('pending');
+    await when(original.pending, () => !!original.pending.getSnapshot()[0]?.error);
+    expect(first).toMatchObject({
+      operationId: 'dispatch:first',
+      command: {
+        action: 'dispatch',
+        inputId: input.id,
+        historyBackend: backend,
+        expectedTurnId: 'assistant-active',
+        body: {
+          task: 'first',
+          acpSessionConfig: { prompt: 'first', inputBlocks: [{ type: 'text', text: 'first' }] },
+        },
+      },
+    });
+    expect(original.pending.getSnapshot()[0]).toMatchObject({
+      operation: first,
+      inputState: 'unknown',
+      persisted: true,
+    });
+    await original.pending.dispose();
+    const op = first!;
+    const fingerprint = sessionQueueFingerprint(input.workspaceId, backend, op);
+    const revisionId = 'qr1:' + fingerprint;
+    const receipt = {
+      ...vectors.receipt,
+      fingerprint,
+      revisionId,
+      operationId: op.operationId,
+      inputId: input.id,
+      destinationId: input.id,
+      outcome: 'submitting',
+      delivery: {
+        phase: 'steering',
+        executionId: 'assistant-active',
+        generation: 3,
+        historyFingerprint: vectors.historyFingerprint,
+      },
+    };
+    doc.getMap('inputQueueReceipts').set(op.operationId, receipt);
+    doc.getMap('inputQueueClaims').set(revisionId, op.operationId);
+    doc.getMap('inputQueueHeads').set(input.id, 'not-this-operation');
+    doc.commit();
+    const restored = fixture.makeRuntime();
+    await restored.pending.resume();
+    await when(
+      restored.pending,
+      () => restored.pending.getSnapshot()[0]?.inputState === 'confirmed'
+    );
+    expect(restored.pending.getSnapshot()[0]).toMatchObject({
+      operation: op,
+      inputState: 'confirmed',
+    });
+    expect(fixture.delivered).toEqual([]);
+    await owner.commands.appendTurn({ ...input.entry, queueRevisionId: revisionId });
+    const release = await hydrateTurn(store.history, input.id);
+    try {
+      expect(store.history.turn(0)).toMatchObject({ id: input.id, queueRevisionId: revisionId });
+      await restored.pending.acknowledgeLanded([input.id]);
+      expect(restored.pending.has(input.id)).toBe(true);
+      doc.getMap('inputQueueHeads').set(input.id, op.operationId);
+      doc.commit();
+      expect(
+        sessionInputEvidence(sessionInputDocument(store.getState()), input.id, revisionId)
+      ).toMatchObject({ inputResult: 'steer_confirming' });
+      await restored.pending.acknowledgeLanded([input.id]);
+      expect(restored.pending.getSnapshot()).toEqual([]);
+      const storage = createSessionInputStorage('source-user', input.workspaceId);
+      try {
+        expect(await storage.list()).toEqual([]);
+      } finally {
+        await storage.close();
+      }
+    } finally {
+      release();
+    }
+  });
+
+  it.each(['owner downgrade', 'machine changed'])(
+    'never falls back or retargets a saved attempt when %s',
+    async (change) => {
+      const fixture = await workspaceHarness({
+        accept: neverLegacy,
+        paused: true,
+        versioned: { backend, request: neverLegacy },
+      });
+      const { repo, input, sessionId } = fixture;
+      const first = fixture.makeRuntime();
+      await acceptSessionUserTurn(first.runtime, sessionId, input.entry, { kind: 'dispatch' });
+      await when(first.pending, () => !!first.pending.getSnapshot()[0]?.persisted);
+      const op = first.pending.getSnapshot()[0]?.operation;
+      expect(op?.command).toMatchObject({
+        action: 'dispatch',
+        inputId: input.id,
+        historyBackend: backend,
+      });
+      await first.pending.dispose();
+      if (change === 'machine changed')
+        await repo.upsertDocMeta(getSessionRoomId(sessionId), { machineId: 'other-machine' });
+      else
+        await repo.upsertDocMeta(getMachineRoomId(input.targetMachineId!), {
+          protocolCapabilities: { sessionInputDispatch: 1 },
+        });
+      const next = fixture.makeRuntime();
+      await next.pending.resume();
+      await when(next.pending, () => !!next.pending.getSnapshot()[0]?.error);
+      expect(next.pending.getSnapshot()[0]).toMatchObject({
+        operation: op,
+        inputState: 'failed',
+        entry: { id: input.id, items: [{ text: 'first' }] },
+      });
+      expect(fixture.delivered).toEqual([]);
+      expect(await fixture.owner.history.count()).toBe(0);
+      expect(projectedQueue(fixture.store.getState())).toEqual([]);
+    }
+  );
+
+  it('keeps a rejected save as a local draft, never using a lease read from another window', async () => {
+    const revisionId = vectors.queued.revisionId;
+    const fixture = await workspaceHarness({
+      accept: neverLegacy,
+      versioned: {
+        backend,
+        request: async (op) => {
+          const fingerprint = sessionQueueFingerprint('input-workspace', backend, op);
+          const receipt = {
+            fingerprint,
+            operationId: op.operationId,
+            inputId: 'first',
+            revisionId,
+            action: op.command.action,
+          };
+          return {
+            type: 'session/queue-operation_response',
+            sessionId: op.sessionId,
+            receipt:
+              op.command.action === 'lock'
+                ? { ...receipt, state: 'accepted' }
+                : { ...receipt, state: 'rejected', outcome: 'version_conflict' },
+          };
+        },
+      },
+    });
+    const { input, sessionId, doc, store } = fixture;
+    doc.getList('inputQueue').push({
+      ...vectors.queued,
+      workspaceId: input.workspaceId,
+      userId: input.entry.userId!,
+      sessionId,
+      machineId: input.targetMachineId!,
+      inputId: input.id,
+      lease: { id: 'foreign-window', startedAt: 12 },
+    });
+    doc.commit();
+    const editor = fixture.makeRuntime();
+    const other = fixture.makeRuntime();
+    const save = (runtime: WorkspaceRuntime) =>
+      acceptSessionUserTurn(
+        runtime,
+        sessionId,
+        input.entry,
+        { kind: 'queue' },
+        undefined,
+        { task: 'first', userTurnId: 'first', acpSessionConfig: input.entry.inputConfig },
+        undefined,
+        undefined,
+        { cid: revisionId }
+      );
+    await expect(save(other.runtime)).rejects.toThrow();
+    expect(other.pending.getSnapshot()).toEqual([]);
+    await setOwnerEditing(editor.runtime, sessionId, revisionId, true);
+    await save(editor.runtime);
+    await when(editor.pending, () => !!editor.pending.getSnapshot()[0]?.error);
+    const saved = editor.pending.getSnapshot()[0];
+    expect(saved).toMatchObject({
+      inputState: 'failed',
+      persisted: true,
+      operation: { command: { action: 'save', revisionId, body: { task: 'first' } } },
+    });
+    expect(saved?.owner?.leaseId).not.toBe('foreign-window');
+    expect(saved?.id).not.toBe(input.id);
+    expect(projectedQueue(store.getState())).toMatchObject([{ $cid: revisionId, task: 'new' }]);
+    expect(await fixture.owner.history.count()).toBe(0);
+  });
+
+  it.each(['confirmed', 'lost reply'])(
+    'keeps an enqueue with a %s until the exact version arrives, then releases its durable copy',
+    async (outcome) => {
+      let op: SessionQueueOperation | undefined;
+      const fixture = await workspaceHarness({
+        accept: neverLegacy,
+        versioned: {
+          backend,
+          request: async (request) => {
+            if (op) throw new Error('the visible version must never reoffer a completed enqueue');
+            op = request;
+            if (outcome === 'lost reply') throw new Error('response lost after storage');
+            const fingerprint = sessionQueueFingerprint('input-workspace', backend, request);
+            return {
+              type: 'session/queue-operation_response',
+              sessionId: request.sessionId,
+              receipt: {
+                action: 'enqueue',
+                operationId: request.operationId,
+                inputId: 'first',
+                fingerprint,
+                sourceFingerprint: vectors.receipt.sourceFingerprint,
+                state: 'accepted',
+                revisionId: 'qr1:' + fingerprint,
+              },
+            };
+          },
+        },
+      });
+      const { input, sessionId, doc, store } = fixture;
+      const { runtime, pending } = fixture.makeRuntime();
+      await acceptSessionUserTurn(runtime, sessionId, input.entry, { kind: 'queue' }, undefined, {
+        task: 'first',
+        userTurnId: 'first',
+        acpSessionConfig: input.entry.inputConfig,
+      });
+      await when(
+        pending,
+        () =>
+          pending.getSnapshot()[0]?.inputState === 'confirmed' || !!pending.getSnapshot()[0]?.error
+      );
+      expect(pending.getSnapshot()[0]).toMatchObject({
+        inputState: outcome === 'confirmed' ? 'confirmed' : 'unknown',
+        operation: { command: { action: 'enqueue' } },
+      });
+      const fingerprint = sessionQueueFingerprint(input.workspaceId, backend, op!);
+      const revisionId = 'qr1:' + fingerprint;
+      doc.getMap('inputQueueReceipts').set(op!.operationId, {
+        action: 'enqueue',
+        operationId: op!.operationId,
+        inputId: input.id,
+        fingerprint,
+        sourceFingerprint: vectors.receipt.sourceFingerprint,
+        state: 'accepted',
+        revisionId,
+      });
+      const q = doc.getList('inputQueue');
+      const row = {
+        ...vectors.queued,
+        workspaceId: input.workspaceId,
+        userId: input.entry.userId!,
+        sessionId,
+        machineId: input.targetMachineId!,
+        inputId: input.id,
+      };
+      q.push(row);
+      doc.commit();
+      await pending.acknowledgeLanded([input.id]);
+      expect(pending.has(input.id)).toBe(true);
+      expect(projectedQueue(store.getState())[0]?.task).toBe('new');
+      q.delete(0, 1);
+      q.push({
+        ...row,
+        revisionId,
+        body: { task: 'first', acpSessionConfig: { prompt: 'first' } },
+      });
+      doc.commit();
+      await pending.acknowledgeLanded([input.id]);
+      expect(pending.getSnapshot()).toEqual([]);
+      expect(await fixture.owner.history.count()).toBe(0);
+      const storage = createSessionInputStorage('source-user', input.workspaceId);
+      try {
+        expect(await storage.list()).toEqual([]);
+      } finally {
+        await storage.close();
+      }
+    }
+  );
+});
 
 describe('locally accepted Roost input', () => {
   it('keeps private history shareable without enabling Roost for ordinary chats', async () => {
@@ -803,6 +1346,175 @@ describe('locally accepted Roost input', () => {
     expect(h.diagnostics.some((entry) => entry.inputId === 'second')).toBe(false);
   });
 
+  const openInputs = (factory: IDBFactory) =>
+    new Promise<IDBDatabase>((resolve, reject) => {
+      const req = factory.open(SESSION_INPUT_DATABASE, 1);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+
+  it('keeps a bound operation out of the old workspace scan without hiding independent sends', async () => {
+    const factory = new IDBFactory();
+    const account = 'source-user';
+    const workspace = 'input-workspace';
+    const seed = createSessionInputStorage(account, workspace, factory);
+    const owner = prepareOwnerInput(send('bound', { owner: { operationId: 'dispatch:bound' } }));
+    await seed.save(owner);
+    const unknown = await seed.patch(owner.id, { state: 'unknown' });
+    const legacy = await seed.save(send('safe', { sessionId: 'elsewhere' as SessionId }));
+    const edit = await seed.save(
+      send('original', {
+        id: 'unconfirmed',
+        queue: { userTurnId: 'original' },
+        queueReplace: { cid: 'cid' },
+        delivery: { kind: 'queue' },
+      })
+    );
+    await seed.close();
+    // A v1 reader decodes the whole result strictly. One unfamiliar version
+    // in this range stops recovery of every Session in the workspace.
+    const db = await openInputs(factory);
+    try {
+      const readScope = (key: IDBValidKey) =>
+        new Promise<unknown[]>((resolve, reject) => {
+          const query = db
+            .transaction('inputs')
+            .objectStore('inputs')
+            .index('scope')
+            .getAll([account, key]);
+          query.onsuccess = () => resolve(query.result);
+          query.onerror = () => reject(query.error);
+        });
+      expect(await readScope(workspace)).toEqual([legacy]);
+      expect(await readScope([workspace, 2])).toMatchObject([{ id: owner.id }]);
+    } finally {
+      db.close();
+    }
+    const restored = createSessionInputStorage(account, workspace, factory);
+    expect(await restored.list()).toEqual([unknown, legacy, edit]);
+    expect(await restored.list(edit.send.sessionId, 'delivery')).toEqual([unknown]);
+    expect(await restored.get(owner.id)).toEqual(unknown);
+    await expect(restored.save(send(owner.id))).rejects.toThrow('different content');
+    const other = createSessionInputStorage(account, 'other-workspace', factory);
+    expect(await other.list()).toEqual([]);
+    await other.removeWorkspace();
+    expect(await restored.get(owner.id)).toEqual(unknown);
+    await restored.removeWorkspace();
+    expect(await restored.list()).toEqual([]);
+    await Promise.all([restored.close(), other.close()]);
+  });
+
+  it('moves a prior v2 checkpoint once and quarantines a conflicting downgrade without losing either copy', async () => {
+    const factory = new IDBFactory();
+    const account = 'source-user';
+    const workspace = 'input-workspace';
+    const store = createSessionInputStorage(account, workspace, factory);
+    const sendBound = prepareOwnerInput(
+      send('bound', { owner: { operationId: 'dispatch:bound' } })
+    );
+    const bound = await store.save(sendBound);
+    const other = await store.save(send('unrelated', { sessionId: 'elsewhere' as SessionId }));
+    const db = await openInputs(factory);
+    // Earlier builds wrote v2 in the same string key range as v1.
+    const writePrior = (row: typeof bound) =>
+      new Promise<void>((resolve, reject) => {
+        const tx = db.transaction('inputs', 'readwrite');
+        tx.objectStore('inputs').add(row);
+        tx.oncomplete = () => resolve();
+        tx.onabort = () => reject(tx.error);
+      });
+    try {
+      await store.remove(bound.id);
+      await writePrior(bound);
+      expect(await store.get(bound.id)).toEqual(bound);
+      const unknown = { ...bound, state: 'unknown' };
+      expect(await store.patch(bound.id, { state: 'unknown' })).toEqual(unknown);
+      expect(await store.list()).toEqual([unknown, other]);
+      // A v1 client can now write the same ID, but cannot overwrite the frozen operation.
+      await writePrior({
+        ...other,
+        id: bound.id,
+        send: {
+          ...other.send,
+          id: bound.id,
+          entry: { ...other.send.entry, id: bound.id },
+          sessionId: bound.send.sessionId,
+        },
+      });
+      await expect(store.list(bound.send.sessionId)).rejects.toThrow(
+        'reused across protocol versions'
+      );
+      await expect(store.remove(bound.id)).rejects.toThrow('reused across protocol versions');
+      await expect(store.save(sendBound)).rejects.toThrow('reused across protocol versions');
+      expect(await store.list(other.send.sessionId)).toEqual([other]);
+      expect(await store.list()).toMatchObject([{ id: bound.id, state: 'failed' }, other]);
+      const retained = await new Promise<unknown[]>((resolve, reject) => {
+        const read = db.transaction('inputs').objectStore('inputs').getAll();
+        read.onsuccess = () => resolve(read.result);
+        read.onerror = () => reject(read.error);
+      });
+      expect(retained).toHaveLength(3);
+      expect(retained).toContainEqual(
+        expect.objectContaining({ send: bound.send, state: 'unknown' })
+      );
+    } finally {
+      db.close();
+      await store.close();
+    }
+  });
+
+  it.each(['changed body', 'missing command'])(
+    'isolates a damaged versioned record (%s) without overtaking it or replaying it as legacy',
+    async (damage) => {
+      const factory = new IDBFactory();
+      const accountId = 'source-user';
+      const seed = createSessionInputStorage(accountId, 'input-workspace', factory);
+      const original = prepareOwnerInput(
+        send('first', { owner: { operationId: 'dispatch:first' } })
+      );
+      const first = await seed.save(original);
+      // Old readers require v1 and would strip all unknown operation fields.
+      expect(first.version).toBe(2);
+      expect((await seed.save(send('later'))).version).toBe(1);
+      await seed.save(send('independent', { sessionId: 'other-session' as SessionId }));
+      await seed.close();
+      const db = await openInputs(factory);
+      const damaged = structuredClone(first);
+      if (damage === 'missing command') delete damaged.send.operation;
+      else {
+        const command = damaged.send.operation?.command;
+        if (command?.action !== 'dispatch') throw Error('missing dispatch');
+        command.body.task = 'different body';
+      }
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction('inputs', 'readwrite');
+        const store = tx.objectStore('inputs');
+        const read = store.getAll();
+        read.onsuccess = () => {
+          const stored = read.result.find((r: { id: string }) => r.id === first.id);
+          store.put({ ...damaged, workspaceId: stored.workspaceId });
+        };
+        tx.oncomplete = () => resolve();
+        tx.onabort = () => reject(tx.error);
+      });
+      db.close();
+      const restored = harness({ factory, accountId });
+      await restored.owner.resume();
+      await when(restored.owner, () => restored.delivered.includes('independent'));
+      const damagedBody = restored.owner.getSnapshot().find((row) => row.id === 'first');
+      expect(damagedBody).toMatchObject({
+        inputState: 'failed',
+        entry: { items: [{ type: 'text', text: 'first' }] },
+      });
+      expect(damagedBody?.operation).toBeUndefined();
+      expect(restored.delivered).toEqual(['independent']);
+      expect((await restored.storage.get('later'))?.state).toBe('queued');
+      await expect(restored.storage.get('first')).rejects.toThrow('Invalid stored input');
+      await expect(restored.storage.save(original)).rejects.toThrow('Invalid stored input');
+      expect((await restored.storage.get('independent'))?.state).toBe('confirmed');
+    }
+  );
+
   it('restores a saved unsent input, scopes accounts, and preserves admission order', async () => {
     const factory = new IDBFactory();
     const h = harness({ factory, paused: true });
@@ -918,6 +1630,48 @@ describe('locally accepted Roost input', () => {
     await cancel;
     expect(await h.storage.get('input-1')).toBeUndefined();
     expect(h.delivered).toEqual([]);
+  });
+
+  it('discards an unconfirmed edit without waiting for or interrupting a later delivery', async () => {
+    const started = gate(),
+      finish = gate();
+    const interrupted: string[] = [];
+    const { owner, storage, delivered } = harness({
+      accountId: 'source-user',
+      write: async (message, signal) => {
+        started.resolve();
+        await Promise.race([
+          finish.promise,
+          new Promise<void>((resolve) =>
+            signal.addEventListener(
+              'abort',
+              () => {
+                interrupted.push(message.id);
+                resolve();
+              },
+              { once: true }
+            )
+          ),
+        ]);
+        return { status: 'accepted', turnId: message.id, active: true };
+      },
+    });
+    const draft = send('original', {
+      id: 'edit',
+      queue: { userTurnId: 'original' },
+      queueReplace: { cid: 'row' },
+      delivery: { kind: 'queue' },
+    });
+    await owner.retainQueueEdit(draft, new AbortController().signal);
+    owner.enqueue(send('independent'));
+    await started.promise;
+    await owner.cancel('edit');
+    expect(interrupted).toEqual([]);
+    expect(await storage.get('edit')).toBeUndefined();
+    expect(owner.getSnapshot().map((row) => row.id)).toEqual(['independent']);
+    finish.resolve();
+    await when(owner, () => owner.getSnapshot()[0]?.inputState !== 'sending');
+    expect(delivered).toEqual(['independent']);
   });
 
   it('keeps fencing this window when a cancellation fails before persisting its mark', async () => {
@@ -2083,7 +2837,7 @@ describe('app-server volatile input owner', () => {
       h.owner,
       () =>
         h.owner.getSnapshot()[0]?.error === 'Target unavailable before send' &&
-        h.owner.getSnapshot()[0]?.inputState === 'sending'
+        h.owner.getSnapshot()[0]?.inputState === 'failed'
     );
     expect(h.submit).toHaveBeenCalledTimes(1);
 
@@ -4364,5 +5118,70 @@ describe('Phase 3C legacy IndexedDB outbox drain & reconciliation', () => {
       expect(fixture.delivered).toContain('fork-create-turn');
     });
     expect(canonicalSubmitted).toEqual([]);
+  });
+
+  it('isolates cloud-canonical and memory input storage list(sessionId, purpose) across sessions', async () => {
+    const idbFactory = new IDBFactory();
+    const cloudStorage = createCloudCanonicalInputStorage('acc-iso', 'ws-iso', idbFactory);
+    const memoryStorage = createMemoryInputEchoStore({
+      accountId: 'acc-iso',
+      workspaceId: 'ws-iso' as WorkspaceId,
+      listPending: async () => [],
+      abandonInput: async () => undefined,
+    });
+    const sA = 'sess-iso-a' as SessionId;
+    const sB = 'sess-iso-b' as SessionId;
+    const makeRow = (
+      id: string,
+      sessionId: SessionId,
+      queueReplace?: PendingSessionSend['queueReplace']
+    ) => ({
+      ...send(id),
+      sessionId,
+      workspaceId: 'ws-iso',
+      ...(queueReplace ? { queueReplace } : {}),
+    });
+
+    await cloudStorage.save(makeRow('cloud-a', sA));
+    await cloudStorage.save(makeRow('cloud-b', sB));
+    expect((await cloudStorage.list(sA, 'delivery')).map((r) => r.id)).toEqual(['cloud-a']);
+    expect((await cloudStorage.list(sB, 'delivery')).map((r) => r.id)).toEqual(['cloud-b']);
+    expect((await cloudStorage.list()).map((r) => r.id)).toEqual(['cloud-a', 'cloud-b']);
+    await cloudStorage.close();
+
+    await memoryStorage.save(makeRow('mem-a', sA));
+    await memoryStorage.save(makeRow('mem-a-edit', sA, { cid: 'cid-2' }));
+    await memoryStorage.save(makeRow('mem-b', sB));
+    expect((await memoryStorage.list(sA, 'delivery')).map((r) => r.id)).toEqual(['mem-a']);
+    expect((await memoryStorage.list(sB, 'delivery')).map((r) => r.id)).toEqual(['mem-b']);
+    expect((await memoryStorage.list(sA, 'all')).map((r) => r.id)).toEqual(['mem-a', 'mem-a-edit']);
+    await memoryStorage.close();
+  });
+
+  it('rejects mq-sourced deliveries from cloudDirectOnly canonical routing while preserving direct sends', () => {
+    expect(
+      canUseCanonicalInputForSend({
+        transport: { cloudDirectOnly: true },
+        contentMode: 'plaintext',
+        historyBackend: 'roost',
+        delivery: { kind: 'guide', expectedTurnId: 'turn-1', source: 'mq' },
+      })
+    ).toBe(false);
+    expect(
+      canUseCanonicalInputForSend({
+        transport: { cloudDirectOnly: true },
+        contentMode: 'plaintext',
+        historyBackend: 'roost',
+        delivery: { kind: 'dispatch', source: 'mq' },
+      })
+    ).toBe(false);
+    expect(
+      canUseCanonicalInputForSend({
+        transport: { cloudDirectOnly: true },
+        contentMode: 'plaintext',
+        historyBackend: 'roost',
+        delivery: { kind: 'guide', expectedTurnId: 'turn-1' },
+      })
+    ).toBe(true);
   });
 });

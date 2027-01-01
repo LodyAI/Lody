@@ -1250,11 +1250,11 @@ impl Host {
                                     )
                                 })
                         }) || meta.get("awaitingUserSince").is_some_and(Value::is_number)
-                            || non_empty_trimmed(meta.get("processingUserMsgId")).is_some_and(
-                                |id| {
+                            || non_empty_trimmed(meta.get("processingUserMsgId"))
+                                .or_else(|| non_empty_trimmed(meta.get("processingOwnedInputId")))
+                                .is_some_and(|id| {
                                     Some(id) != non_empty_trimmed(meta.get("lastHandledUserMsgId"))
-                                },
-                            )
+                                })
                         {
                             return Err(PortError::new(
                                 PortErrorKind::Unavailable,

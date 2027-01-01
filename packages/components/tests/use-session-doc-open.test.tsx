@@ -469,8 +469,8 @@ describe('useSessionDoc opening', () => {
       withdrawOutcome = 'unconfirmed';
       await expect(hook.removeMessageQueueItem('cid-a')).rejects.toThrow(/could not confirm/i);
 
-      await hook.removeMessageQueueItem('cid-a', 'after-send');
-      expect(legacyRemove).toHaveBeenCalledWith(FIXTURE_SESSION_ID, 'cid-a', 'after-send');
+      await hook.removeMessageQueueItem(state.mq[0]!);
+      expect(legacyRemove).toHaveBeenCalledWith(FIXTURE_SESSION_ID, state.mq[0]!);
 
       // queue/move: moving cid-c before cid-a passes beforeQueueItemId: 'cid-a';
       // moving cid-a to end omits beforeQueueItemId.
@@ -617,7 +617,7 @@ describe('useSessionDoc opening', () => {
       await hook.reorderMessageQueueItem('cid-c', 'cid-a');
       expect(withdrawQueuedItem).toHaveBeenCalledTimes(withdrawCountBeforeLoro);
       expect(moveQueuedItem).toHaveBeenCalledTimes(moveCountBeforeLoro);
-      expect(legacyRemove).toHaveBeenCalledWith(FIXTURE_SESSION_ID, 'cid-b', undefined);
+      expect(legacyRemove).toHaveBeenCalledWith(FIXTURE_SESSION_ID, 'cid-b');
       expect(legacyReorder).toHaveBeenCalledWith(FIXTURE_SESSION_ID, ['cid-c', 'cid-a', 'cid-b']);
     } finally {
       setCanonicalWorkspaceTransportProvider(null);

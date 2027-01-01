@@ -1,5 +1,6 @@
 /** @vitest-environment jsdom */
 import type { MachineId, SessionId, SessionMeta, SessionStatus } from '@lody/shared';
+import { Provider } from 'jotai';
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -341,5 +342,109 @@ describe('BotTaskBoardView', () => {
       'prefill:About 补充导出选项 [workItemId=wi-new]: ',
       'ignore:wi-new',
     ]);
+  });
+
+  it('folds a Worker over its sub-tasks, rolls their status up, and accepts only the row asked for', async () => {
+    const childId = 'tree-child' as SessionId;
+    const openedByWorker = { openedBySessionId: 'tree-worker' as SessionId };
+    const sessions = [
+      makeSession(coordinatorId, { openedBySessionId: undefined, bot: { version: 1 } }),
+      makeSession('tree-worker', { title: 'Worker', lastMessageAt: 10, lastReadAt: 10 }),
+      makeSession(childId, { ...openedByWorker, title: 'Child', lastMessageAt: 9, lastReadAt: 9 }),
+      makeSession('tree-grandchild', {
+        openedBySessionId: childId,
+        title: 'Grandchild',
+        lastMessageAt: 8,
+        lastReadAt: 8,
+      }),
+      makeSession('calm-worker', { title: 'Calm', lastMessageAt: 7, lastReadAt: 7 }),
+      makeSession('calm-child', {
+        openedBySessionId: 'calm-worker' as SessionId,
+        title: 'Calm child',
+        lastMessageAt: 6,
+        lastReadAt: 6,
+      }),
+    ];
+    const board = buildBotTaskBoard({
+      sessions,
+      childSessionsByParent: buildChildSessionsByParent(sessions),
+      coordinatorSessionId: coordinatorId,
+      hostedSessionIds: new Set(sessions.map((item) => item.id)),
+      sessionScope: { kind: 'owner_only', ownerUserId: 'user-1' },
+      liveSessionStatuses: new Map([['tree-grandchild', { type: 'running' } as SessionStatus]]),
+      sendStates: {},
+    });
+    const onOpenSession = vi.fn();
+    const onAcceptTasks = vi.fn();
+    await act(async () => {
+      root!.render(
+        withTestI18n(
+          <Provider>
+            <BotTaskBoardView
+              board={board}
+              getSessionHref={(id) => `/ws/sessions/${id}`}
+              onOpenSession={onOpenSession}
+              onAcceptTasks={onAcceptTasks}
+            />
+          </Provider>,
+          createTestI18n()
+        )
+      );
+    });
+    const section = (bucket: string) =>
+      container!.querySelector<HTMLElement>(`[data-bot-task-board-bucket="${bucket}"]`)!;
+    const card = (id: string) =>
+      container!.querySelector<HTMLElement>(`[data-project-task-card="${id}"]`);
+    const buttonNamed = (scope: HTMLElement, name: string) =>
+      [...scope.querySelectorAll('button')].find((item) => item.textContent?.trim() === name)!;
+    const mark = (id: string) => card(id)!.querySelector('[data-session-row-indicator]');
+    const shape = (bucket: string) =>
+      [...section(bucket).querySelectorAll('[data-project-task-card]')].map((item) => [
+        item.getAttribute('data-project-task-card'),
+        item.getAttribute('data-bot-task-tree-depth'),
+      ]);
+
+    expect(shape('working')).toEqual([
+      ['tree-worker', '0'],
+      ['tree-child', '1'],
+      ['tree-grandchild', '2'],
+    ]);
+    expect(shape('review')).toEqual([
+      ['calm-worker', '0'],
+      ['calm-child', '1'],
+    ]);
+    const heading = (bucket: string) => section(bucket).querySelector('h3')!.textContent;
+    expect(heading('working')).toBe('In progress1');
+    expect(heading('review')).toBe('To review2');
+    const panel = section('working').querySelector('[data-bot-task-subtasks]')!;
+    expect(panel.contains(card('tree-worker'))).toBe(false);
+    expect(panel.contains(card('tree-child')) && panel.contains(card('tree-grandchild'))).toBe(
+      true
+    );
+    expect(mark('tree-worker')).toBeNull();
+    expect(mark('tree-grandchild')).not.toBeNull();
+
+    await act(async () => buttonNamed(card('tree-child')!, 'Child').click());
+    expect(onOpenSession).toHaveBeenLastCalledWith('tree-child');
+
+    const toggle = card('tree-worker')!.querySelector<HTMLButtonElement>(
+      '[data-bot-task-tree-toggle]'
+    )!;
+    await act(async () => toggle.click());
+    expect(shape('working')).toEqual([['tree-worker', '0']]);
+    expect(mark('tree-worker')).not.toBeNull();
+
+    // The Worker is finished while its sub-task runs: accepting it takes nothing else along.
+    const acceptFrom = async (id: string) => {
+      const details = await openDetails(card(id)!);
+      const accept = [...details.querySelectorAll('button')].find((button) =>
+        button.textContent?.includes('Accept & archive chats')
+      )!;
+      await act(async () => accept.click());
+    };
+    await acceptFrom('tree-worker');
+    expect(onAcceptTasks).toHaveBeenLastCalledWith(['tree-worker']);
+    await acceptFrom('calm-worker');
+    expect(onAcceptTasks).toHaveBeenLastCalledWith(['calm-worker']);
   });
 });

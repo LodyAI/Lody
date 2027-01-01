@@ -22,7 +22,12 @@ import {
 } from 'lucide-react';
 import { memo, type MouseEvent, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { SessionRowStatusIndicator } from '@/components/sidebar-row-shared';
+import {
+  mergeSidebarGroupActivities,
+  SessionRowStatusIndicator,
+  SidebarRowEndSlot,
+  summarizeSidebarGroupActivity,
+} from '@/components/sidebar-row-shared';
 import { useStableNow } from '@/hooks/use-stable-now';
 import { formatCompactRelativeTime } from '@/lib/format-relative-time';
 import { Menu } from '@/ui/menu';
@@ -30,13 +35,14 @@ import { StaticWorkingMark } from '@/ui/working-status-mark';
 import { themeColors } from '../../style/theme-colors.stylex';
 import { botSurface } from './bot-surface';
 import {
+  buildBotTaskMemberTree,
   isSafeExternalUrl,
   type BotTaskBoardRow,
   type BotTaskBoardSessionMember,
   type BotTaskConversationContext,
 } from './bot-task-board-model';
 import { BotTaskBoardPrStack } from './bot-task-board-pr-stack';
-import { BotTaskBoardListRow } from './bot-task-board-row';
+import { BotTaskBoardListRow, type BotTaskTreePlace } from './bot-task-board-row';
 
 const NARROW_BOARD = '@container board (max-width: 440px)';
 
@@ -118,6 +124,9 @@ const styles = stylex.create({
     color: colors.label,
     textDecoration: 'none',
   },
+  conversationLevel: (depth: number) => ({ paddingInlineStart: 10 + depth * 16 }),
+  // Fixed, so status marks above and below line up.
+  nestedTime: { minWidth: 28, textAlign: 'end' },
   conversationTitle: { flex: 1, fontWeight: 500 },
   role: { flexShrink: 0, maxWidth: '30%', color: colors.secondaryLabel },
   conversationMeta: {
@@ -193,8 +202,67 @@ function useTaskUpdate(
   }
 }
 
+type SessionStatusFlags = Pick<
+  BotTaskBoardSessionMember,
+  'isWorking' | 'isWaitingPermission' | 'hasUnreadMessages' | 'sendState'
+> & { hasFailedTurn?: boolean };
+
+const memberStatusFlags = (member: BotTaskBoardSessionMember): SessionStatusFlags => ({
+  isWorking: member.isWorking,
+  isWaitingPermission: member.isWaitingPermission,
+  hasUnreadMessages: member.hasUnreadMessages,
+  hasFailedTurn: member.hasUnseenFailedTurn,
+  sendState: member.sendState,
+});
+
+/** A task without a conversation has only the stage its Bot reports. */
+const taskStatusFlags = (row: BotTaskBoardRow): SessionStatusFlags[] =>
+  row.members.length > 0 ? row.members.map(memberStatusFlags) : [row];
+
+/**
+ * The Sidebar's own trailing mark. The lead conversation speaks for the row; the
+ * others it groups and the tasks folded under it add to that mark exactly as a
+ * folded Sidebar row adds its hidden children.
+ */
+function TaskStatusMark({
+  row,
+  foldedRows,
+  sectionSaysWorking,
+}: {
+  row: BotTaskBoardRow;
+  foldedRows: readonly BotTaskBoardRow[];
+  /** A task on its own under In progress needs no mark repeating the heading. */
+  sectionSaysWorking: boolean;
+}) {
+  const [lead, ...others] = taskStatusFlags(row);
+  return (
+    <SidebarRowEndSlot
+      sessionId={row.session?.id}
+      isWorking={lead!.isWorking && !sectionSaysWorking}
+      isWaitingPermission={lead!.isWaitingPermission}
+      hasFailedTurn={lead!.hasFailedTurn}
+      hasUnreadMessages={lead!.hasUnreadMessages}
+      // The task's own request for the user, which no conversation status covers.
+      needsAttention={[row, ...foldedRows].some(
+        (task) => task.bucket === 'needsYou' && !task.isIgnored && !task.hasFailedTurn
+      )}
+      foldedChildrenActivity={mergeSidebarGroupActivities(
+        summarizeSidebarGroupActivity(
+          sectionSaysWorking ? others.map((flags) => ({ ...flags, isWorking: false })) : others
+        ),
+        summarizeSidebarGroupActivity(foldedRows.flatMap(taskStatusFlags))
+      )}
+    />
+  );
+}
+
+const NO_FOLDED_ROWS: readonly BotTaskBoardRow[] = [];
+
 export const ProjectTaskRow = memo(function ProjectTaskRow({
   row,
+  tree,
+  foldedRows = NO_FOLDED_ROWS,
+  parentOrigin,
   conversationContext,
   getSessionHref,
   onOpenSession,
@@ -208,6 +276,11 @@ export const ProjectTaskRow = memo(function ProjectTaskRow({
   onPrefillCoordinatorPrompt,
 }: {
   row: BotTaskBoardRow;
+  tree?: BotTaskTreePlace;
+  /** Every task hidden under this row while its tree is folded. */
+  foldedRows?: readonly BotTaskBoardRow[];
+  /** Where the parent task runs; a sub-task names its own place only when it differs. */
+  parentOrigin?: BotTaskBoardRow['origin'];
   conversationContext: BotTaskConversationContext | null;
   getSessionHref: (sessionId: string) => string;
   onOpenSession: (sessionId: string) => void;
@@ -236,6 +309,15 @@ export const ProjectTaskRow = memo(function ProjectTaskRow({
     row.session?.id ?? row.members[0]?.session.id ?? row.contextSessionId ?? null;
   const jumpTurnId = conversationContext?.turnId ?? null;
   const origin = row.origin ?? null;
+  const nested = (tree?.depth ?? 0) > 0;
+  const standsAlone = !nested && !tree?.childCount;
+  const showOrigin = nested
+    ? origin?.kind !== parentOrigin?.kind ||
+      origin?.label !== parentOrigin?.label ||
+      origin?.detail !== parentOrigin?.detail
+    : !update;
+  // A sub-task keeps to one line; ordinary progress waits in its details.
+  const rowUpdate = !nested || isError || needsYou ? update : null;
   const OriginIcon = origin ? ORIGIN_ICONS[origin.kind] : null;
   const originTooltip = origin?.detail ? `${origin.label} · ${origin.detail}` : origin?.label;
   const linkedLabel =
@@ -388,10 +470,11 @@ export const ProjectTaskRow = memo(function ProjectTaskRow({
             {...stylex.props(styles.conversations, botSurface.subtleFill)}
           >
             {row.members.length > 0 ? (
-              row.members.map((member) => (
+              buildBotTaskMemberTree(row.members).map(({ member, depth }) => (
                 <MemberConversationLink
                   key={member.session.id}
                   member={member}
+                  depth={depth}
                   taskTitle={title}
                   taskOriginLabel={origin?.label ?? null}
                   now={now}
@@ -417,6 +500,20 @@ export const ProjectTaskRow = memo(function ProjectTaskRow({
       </>
     ) : null;
 
+  const statusMark = isQuiet ? null : (
+    <TaskStatusMark
+      row={row}
+      foldedRows={foldedRows}
+      sectionSaysWorking={standsAlone && row.bucket === 'working'}
+    />
+  );
+  const time =
+    row.latestMessageAt > 0 ? (
+      <span {...stylex.props(nested && styles.nestedTime)}>
+        {formatCompactRelativeTime(row.latestMessageAt, now)}
+      </span>
+    ) : null;
+
   return (
     <BotTaskBoardListRow
       data-project-task-card={row.workItemId}
@@ -430,22 +527,21 @@ export const ProjectTaskRow = memo(function ProjectTaskRow({
       onLocate={jumpTurnId && onJumpToMessage ? () => onJumpToMessage(jumpTurnId) : undefined}
       locateTurnId={jumpTurnId ?? undefined}
       status={
-        <>
-          {isQuiet ? null : (
-            <SessionRowStatusIndicator
-              isWaitingPermission={row.isWaitingPermission}
-              hasUnreadMessages={!row.isWorking && row.hasUnreadMessages}
-              hasFailedTurn={row.hasFailedTurn}
-              sendState={row.sendState === 'failed' ? 'failed' : undefined}
-            />
-          )}
-          {row.latestMessageAt > 0 ? (
-            <span>{formatCompactRelativeTime(row.latestMessageAt, now)}</span>
-          ) : null}
-        </>
+        // The time starts a task's second line under its title; sub-tasks end on it instead.
+        nested ? (
+          <>
+            {statusMark}
+            {time}
+          </>
+        ) : (
+          <>
+            {time}
+            {statusMark}
+          </>
+        )
       }
       context={
-        !update && origin && OriginIcon ? (
+        showOrigin && origin && OriginIcon ? (
           <span
             {...stylex.props(styles.origin)}
             title={originTooltip}
@@ -463,7 +559,7 @@ export const ProjectTaskRow = memo(function ProjectTaskRow({
           </span>
         ) : null
       }
-      update={update}
+      update={rowUpdate}
       updateTone={isIgnored ? 'default' : isError ? 'error' : needsYou ? 'strong' : 'default'}
       subEnd={
         row.pullRequests.length > 0 || linkedLabel ? (
@@ -496,18 +592,21 @@ export const ProjectTaskRow = memo(function ProjectTaskRow({
       }
       details={details}
       detailsLabel={decision ? t('bot.board.reviewAction', 'Review') : undefined}
+      tree={tree}
     />
   );
 });
 
 function ConversationLink({
   sessionId,
+  depth = 0,
   href,
   title,
   onOpen,
   children,
   ...rest
 }: {
+  depth?: number;
   sessionId: string;
   href: string;
   title?: string;
@@ -535,7 +634,11 @@ function ConversationLink({
           onDragStart={(event) =>
             startSessionMentionDrag(event, { sessionId, title, placeable: false })
           }
-          {...stylex.props(styles.conversation, botSurface.subtleHover)}
+          {...stylex.props(
+            styles.conversation,
+            depth > 0 && styles.conversationLevel(depth),
+            botSurface.subtleHover
+          )}
         />
       }
     >
@@ -552,6 +655,7 @@ function ConversationLink({
 
 function MemberConversationLink({
   member,
+  depth,
   taskTitle,
   taskOriginLabel,
   now,
@@ -559,6 +663,7 @@ function MemberConversationLink({
   onOpen,
 }: {
   member: BotTaskBoardSessionMember;
+  depth: number;
   taskTitle: string;
   taskOriginLabel: string | null;
   now: Date;
@@ -576,6 +681,7 @@ function MemberConversationLink({
   return (
     <ConversationLink
       sessionId={member.session.id}
+      depth={depth}
       href={href}
       title={[sessionTitle, place].filter(Boolean).join('\n')}
       onOpen={onOpen}
@@ -587,7 +693,7 @@ function MemberConversationLink({
         <SessionRowStatusIndicator
           isWaitingPermission={member.isWaitingPermission}
           hasUnreadMessages={member.hasUnreadMessages}
-          hasFailedTurn={member.hasFailedTurn}
+          hasFailedTurn={member.hasUnseenFailedTurn}
           sendState={member.sendState}
         />
       )}

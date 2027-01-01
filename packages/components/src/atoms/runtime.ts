@@ -511,6 +511,10 @@ export type WorkspaceRuntime = {
     sessionId: SessionId,
     options?: { timeoutMs?: number }
   ) => Promise<SessionLiveStatusResponse | null>;
+  requestSessionQueueOperation?: (
+    request: import('@lody/shared').SessionQueueOperation,
+    backend: 'loro' | 'roost'
+  ) => Promise<import('@lody/shared').SessionQueueOperationResponse | null>;
   requestSessionSteer: (
     machineId: MachineId,
     args: {

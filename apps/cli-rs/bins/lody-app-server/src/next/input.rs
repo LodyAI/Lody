@@ -195,7 +195,9 @@ impl Host {
         if matches!(
             entry["status"].as_str(),
             Some("delivery_unknown" | "pending_apply")
-        ) {
+        ) || (entry["status"].as_str() == Some("prepared")
+            && entry.get("queueRevisionId").is_some_and(Value::is_string))
+        {
             return Ok(Some(Receipt::Unknown));
         }
         Ok(Some(Receipt::Accepted))
@@ -355,7 +357,8 @@ impl Host {
         let receipt = match outcome {
             SendTurnResult::Accepted { .. }
             | SendTurnResult::Uploaded { .. }
-            | SendTurnResult::Queued { .. } => Receipt::Accepted,
+            | SendTurnResult::Queued { .. }
+            | SendTurnResult::Prepared { .. } => Receipt::Accepted,
             SendTurnResult::Unknown { .. } => Receipt::Unknown,
             SendTurnResult::NotSent { .. } => Receipt::Rejected,
         };
@@ -468,7 +471,8 @@ impl Host {
             let receipt = match outcome {
                 SendTurnResult::Accepted { .. }
                 | SendTurnResult::Uploaded { .. }
-                | SendTurnResult::Queued { .. } => Receipt::Accepted,
+                | SendTurnResult::Queued { .. }
+                | SendTurnResult::Prepared { .. } => Receipt::Accepted,
                 SendTurnResult::Unknown { .. } => Receipt::Unknown,
                 SendTurnResult::NotSent { .. } => Receipt::Rejected,
             };

@@ -13,12 +13,49 @@ fn map_loro_err<E: std::fmt::Display>(err: E) -> PortError {
     PortError::new(PortErrorKind::Internal, err.to_string())
 }
 
-fn entry_text(entry: &Value) -> Option<&str> {
-    entry
-        .get("inputConfig")
-        .and_then(|cfg| cfg.get("prompt"))
-        .and_then(Value::as_str)
-        .or_else(|| entry.get("text").and_then(Value::as_str))
+fn existing_user_status(entry: &Value, turn_id: &str, text: &str) -> PortResult<String> {
+    let saved = entry["inputConfig"]["prompt"]
+        .as_str()
+        .or_else(|| entry["text"].as_str())
+        .unwrap_or_default();
+    if saved != text {
+        return Err(PortError::new(
+            PortErrorKind::Conflict,
+            format!("User turn '{turn_id}' already exists with different content"),
+        ));
+    }
+    Ok(entry["status"].as_str().unwrap_or("pending").to_owned())
+}
+
+// Keep the same user entry for both histories. Only Loro needs a mutable
+// fileDiff and a text container when there were no explicit input blocks.
+pub(super) fn append_loro_history_entry(
+    history: &LoroList,
+    entry: &Value,
+    streamed_text: Option<&str>,
+) -> PortResult<()> {
+    let fields = entry
+        .as_object()
+        .ok_or_else(|| PortError::new(PortErrorKind::Internal, "Invalid user entry"))?;
+    let map = history
+        .push_container(LoroMap::new())
+        .map_err(map_loro_err)?;
+    for (key, value) in fields {
+        match key.as_str() {
+            "fileDiff" => {
+                map.insert_container("fileDiff", LoroList::new())
+                    .map_err(map_loro_err)?;
+            }
+            "items" if streamed_text.is_some() => {}
+            _ => map
+                .insert(key, json_to_loro_value(value))
+                .map_err(map_loro_err)?,
+        }
+    }
+    if let Some(text) = streamed_text {
+        append_streaming_text_item(&map, "text", text)?;
+    }
+    Ok(())
 }
 
 fn find_roost_user_turn(
@@ -63,60 +100,27 @@ pub(crate) fn append_user_turn_to_loro_history(
 ) -> PortResult<(bool, String)> {
     if let Some(existing_map) = find_history_entry_map(history, turn_id) {
         let existing = loro_to_json(&existing_map.get_deep_value());
-        if existing.get("role").and_then(Value::as_str) == Some("user") {
-            let existing_text = entry_text(&existing).unwrap_or("");
-            if existing_text != text {
-                return Err(PortError::new(
-                    PortErrorKind::Conflict,
-                    format!("User turn '{turn_id}' already exists with different content"),
-                ));
-            }
-            let existing_status = existing
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("pending")
-                .to_string();
-            return Ok((false, existing_status));
+        if existing["role"] == "user" {
+            return Ok((false, existing_user_status(&existing, turn_id, text)?));
         }
     }
-
-    let map = history
-        .push_container(LoroMap::new())
-        .map_err(map_loro_err)?;
-    map.insert("id", turn_id).map_err(map_loro_err)?;
-    map.insert("role", "user").map_err(map_loro_err)?;
-    map.insert("status", status).map_err(map_loro_err)?;
-    map.insert("finished", true).map_err(map_loro_err)?;
-    map.insert("read", false).map_err(map_loro_err)?;
-    map.insert("timestamp", timestamp).map_err(map_loro_err)?;
-    if !user_id.trim().is_empty() {
-        map.insert("userId", user_id.trim()).map_err(map_loro_err)?;
-    }
-    if let Some(author) = author.filter(|v| v.is_object()) {
-        map.insert("author", json_to_loro_value(author))
-            .map_err(map_loro_err)?;
-    }
-    map.insert("inputConfig", json_to_loro_value(input_config))
-        .map_err(map_loro_err)?;
-    if let Some(intent) = e2ee_intent.filter(|s| !s.is_empty()) {
-        map.insert("e2eeIntent", intent).map_err(map_loro_err)?;
-    }
-    if let Some(derived) = derived_from.filter(|v| v.is_object()) {
-        map.insert("derivedFrom", json_to_loro_value(derived))
-            .map_err(map_loro_err)?;
-    }
-    map.insert_container("fileDiff", LoroList::new())
-        .map_err(map_loro_err)?;
-    if let Some(items) = items {
-        map.insert("items", json_to_loro_value(&Value::Array(items.to_vec())))
-            .map_err(map_loro_err)?;
-    } else {
-        append_streaming_text_item(&map, "text", text)?;
-    }
+    let entry = user_turn_entry(
+        turn_id,
+        user_id,
+        author,
+        status,
+        text,
+        items,
+        input_config,
+        timestamp,
+        e2ee_intent,
+        derived_from,
+    );
+    append_loro_history_entry(history, &entry, items.is_none().then_some(text))?;
     Ok((true, status.to_string()))
 }
 
-/// The Roost history entry of one user turn.
+/// The user entry compared on replay and stored by either history backend.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn user_turn_entry(
     turn_id: &str,
@@ -180,18 +184,7 @@ pub(crate) fn append_user_turn_to_roost_locked(
     retry_roost_locked_write(
         || {
             if let Some(existing) = find_roost_user_turn(hub, workspace_id, session_id, turn_id)? {
-                let existing_text = entry_text(&existing).unwrap_or("");
-                if existing_text != text {
-                    return Err(PortError::new(
-                        PortErrorKind::Conflict,
-                        format!("User turn '{turn_id}' already exists with different content"),
-                    ));
-                }
-                return Ok(existing
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("pending")
-                    .to_string());
+                return existing_user_status(&existing, turn_id, text);
             }
 
             let entry = user_turn_entry(

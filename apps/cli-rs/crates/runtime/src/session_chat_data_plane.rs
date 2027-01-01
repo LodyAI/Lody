@@ -495,7 +495,16 @@ impl DaemonRuntime {
         // Carry the permit and all post-commit work into the same worker so
         // the next lookup cannot run between the append and the Meta update.
         let runtime = self.clone();
+        let meta_for_reserve = meta.clone();
         tokio::task::spawn_blocking(move || {
+            if let Some(runner) = &runtime.loro_runner
+                && runner.reserved_input(&ws, &meta_for_reserve, &tid.0)?
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    "input id reserved by owned queue",
+                ));
+            }
             dp_write.mutate_loro_session_doc(
                 &ws,
                 &sid.0,

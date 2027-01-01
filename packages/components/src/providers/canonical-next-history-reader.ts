@@ -1662,6 +1662,7 @@ export function createCanonicalNextHistoryReader(
         ? { ...(summaryInputConfig ?? {}), ...(metaInputConfig ?? {}) }
         : undefined;
     const sendStatus = turnMeta?.sendStatus === 'timeout' ? 'timeout' : undefined;
+    const queueRevisionId = nonEmptyString(turnMeta?.queueRevisionId);
     const threadRoots = nonEmptyString(turnMeta?.threadRoots);
 
     const turn: SessionTurn = {
@@ -1680,6 +1681,7 @@ export function createCanonicalNextHistoryReader(
       ...(turnMeta?.scheduleRun !== undefined ? { scheduleRun: turnMeta.scheduleRun } : {}),
       ...(turnMeta?.derivedFrom !== undefined ? { derivedFrom: turnMeta.derivedFrom } : {}),
       ...(typeof turnMeta?.queuedInput === 'boolean' ? { queuedInput: turnMeta.queuedInput } : {}),
+      ...(queueRevisionId ? { queueRevisionId } : {}),
       fileDiff,
       ...(status ? { status } : {}),
       ...(cancellationReason ? { cancellationReason } : {}),

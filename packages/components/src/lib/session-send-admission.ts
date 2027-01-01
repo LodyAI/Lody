@@ -1,3 +1,4 @@
+import { chooseInputOwner, prepareOwnerInput } from './session-queue-owner';
 import { authorizePlaintextAttachmentPreparation } from './attachment-workspace-access';
 import { assertProtectedAttachmentReferences } from './encrypted-session-attachment';
 import { requireEncryptedRoostStreamsOwner } from './encrypted-roost-streams';
@@ -12,6 +13,7 @@ import {
   type MachineMeta,
 } from '@lody/shared';
 import i18next from 'i18next';
+import { v4 as uuid } from 'uuid';
 import { SessionInputNotSentError } from './session-accepted-inputs';
 import type { MachineId, SessionHistory, SessionId, SessionMeta } from '@lody/shared';
 import type { WorkspaceRuntime } from '../atoms/runtime';
@@ -20,6 +22,7 @@ import {
   prepareUserTurnWrite,
   writeUserTurn,
   type SessionSendDelivery,
+  type UserTurnSend,
 } from './session-send-delivery';
 import { getCanonicalWorkspaceTransportProvider } from '../providers/canonical-app-server-registry';
 import { canUseCanonicalInputForSend } from './workspace-accepted-inputs';
@@ -41,7 +44,7 @@ export async function acceptSessionUserTurn(
   attachments?: SessionAttachmentDraft[],
   onAccepted?: () => void,
   /** A composer edit replacing row `cid` instead of appending; requires `queue`. */
-  queueReplace?: { cid: string }
+  queueReplace?: UserTurnSend['queueReplace']
 ): Promise<'written' | 'pending'> {
   if (queueReplace && !queue) throw new Error('A queue edit needs its queue row');
   // Do not consume a draft into a provisional plaintext namespace that may be
@@ -123,18 +126,48 @@ export async function acceptSessionUserTurn(
           attachments,
         })
       : { entry, queue };
-  if (pending && (unprepared || pending.hasSession(sessionId) || roostBackend)) {
+  const draft = {
+    id: entry.id,
+    sessionId,
+    workspaceId: runtime.workspaceId,
+    entry: prepared.entry,
+    delivery,
+    creation,
+    queue: prepared.queue,
+    ...(queueReplace ? { queueReplace } : {}),
+    attachments: attachments ?? [],
+    targetMachineId: meta?.machineId as MachineId | undefined,
+    historyBackend: roostBackend ? ('roost' as const) : ('loro' as const),
+  };
+  // Canonical `input/submit` and `#5558` `session/queue-operation` are mutually
+  // exclusive per send: never stamp owner/operation onto a canonical send, and
+  // in local-canonical workspaces (`!cloudDirectOnly`) `createWorkspaceAcceptedInputs`
+  // uses only the Roost App Server owner (no legacy IndexedDB owner), so local
+  // legacy `loro` sessions must keep using `writeUserTurn` rather than `owner`.
+  const localCanonicalOnly = Boolean(canonicalInput && !canonicalInput.cloudDirectOnly);
+  const owner =
+    canonicalDirect || localCanonicalOnly
+      ? undefined
+      : await chooseInputOwner(runtime, meta, draft);
+  if (
+    pending &&
+    (owner || queueReplace || unprepared || pending.hasSession(sessionId) || roostBackend)
+  ) {
     const targetMachineId = meta?.machineId;
-    if (roostBackend && (delivery.kind === 'dispatch' || runtime.contentMode === 'e2ee')) {
+    if (
+      roostBackend &&
+      !owner &&
+      (delivery.kind === 'dispatch' || runtime.contentMode === 'e2ee')
+    ) {
       const machine = targetMachineId
         ? await runtime.repo.getDocMeta(getMachineRoomId(targetMachineId))
         : undefined;
-      const owner = machine?.meta as MachineMeta | undefined;
-      if (runtime.contentMode === 'e2ee') requireEncryptedRoostStreamsOwner(owner);
+      const machineMeta = machine?.meta as MachineMeta | undefined;
+      if (runtime.contentMode === 'e2ee') requireEncryptedRoostStreamsOwner(machineMeta);
       if (
         !canonicalDirect &&
         delivery.kind === 'dispatch' &&
-        !machineSupportsSessionInputDispatch(owner)
+        !machineSupportsSessionInputDispatch(machineMeta)
       )
         throw new SessionInputNotSentError(i18next.t('sessions.inputOwnerNeedsUpdate'));
     }
@@ -144,19 +177,12 @@ export async function acceptSessionUserTurn(
     // seals the first turn before publishing Meta atomically.
     if (roostBackend && creation && !(canonicalDirect && canonicalInput?.cloudDirectOnly))
       await prepareUserTurnWrite(runtime, { sessionId, entry, delivery, creation });
-    pending.enqueue({
-      id: entry.id,
-      sessionId,
-      workspaceId: runtime.workspaceId,
-      entry: prepared.entry,
-      delivery,
-      creation,
-      queue: prepared.queue,
-      ...(queueReplace ? { queueReplace } : {}),
-      attachments: attachments ?? [],
-      targetMachineId: targetMachineId as MachineId | undefined,
-      historyBackend: meta?.historyBackend === 'roost' ? 'roost' : 'loro',
-    });
+    const routed = {
+      ...draft,
+      owner,
+      id: queueReplace ? (owner?.operationId ?? uuid()) : entry.id,
+    };
+    pending.enqueue(unprepared || canonicalDirect ? routed : prepareOwnerInput(routed));
     onAccepted?.();
     return 'pending';
   }

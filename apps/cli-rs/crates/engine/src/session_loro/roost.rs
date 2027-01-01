@@ -1515,6 +1515,37 @@ pub(super) fn roost_find_queued_turn_status(
     session_id: &str,
     queued_turn_id: &str,
 ) -> PortResult<(bool, Option<String>, bool)> {
+    let Some(entry) = roost_find_queued_entry(
+        hub,
+        workspace_id,
+        session_id,
+        queued_turn_id,
+        QueueLookup::InputOrReply,
+    )?
+    else {
+        return Ok((false, None, false));
+    };
+    if entry["role"] == "assistant" {
+        return Ok((false, None, true));
+    }
+    Ok((true, entry["status"].as_str().map(ToOwned::to_owned), false))
+}
+
+pub(super) enum QueueLookup {
+    /// A linked finished reply vetoes fresh dispatch.
+    InputOrReply,
+    /// Verify an existing submission against the original body, even
+    /// when a newer reply arrived before the executor's terminal record.
+    SubmittedInput,
+}
+
+pub(super) fn roost_find_queued_entry(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    queued_turn_id: &str,
+    lookup: QueueLookup,
+) -> PortResult<Option<Value>> {
     let room = canonical_roost_room(workspace_id, session_id)?;
     let mut before: Option<String> = None;
     let mut superseded: HashSet<String> = HashSet::new();
@@ -1532,7 +1563,7 @@ pub(super) fn roost_find_queued_turn_status(
             },
         )?
         else {
-            return Ok((false, None, false));
+            return Ok(None);
         };
         let Some(headers) = snapshot.get("headers").and_then(Value::as_array) else {
             break;
@@ -1615,19 +1646,16 @@ pub(super) fn roost_find_queued_turn_status(
                     .unwrap_or(&[]);
                 let projected = project_roost_candidate(&primary, states.iter(), None);
                 let role = projected.get("role").and_then(Value::as_str);
-                if role == Some("assistant")
+                if matches!(lookup, QueueLookup::InputOrReply)
+                    && role == Some("assistant")
                     && projected.get("userTurnId").and_then(Value::as_str) == Some(queued_turn_id)
                     && (projected.get("endedAt").is_some_and(Value::is_number)
                         || projected.get("finished").and_then(Value::as_bool) == Some(true))
                 {
-                    return Ok((false, None, true));
+                    return Ok(Some(projected));
                 }
                 if role == Some("user") && entry_business_id(&projected) == Some(queued_turn_id) {
-                    let status = projected
-                        .get("status")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned);
-                    return Ok((true, status, false));
+                    return Ok(Some(projected));
                 }
             }
         }
@@ -1641,7 +1669,7 @@ pub(super) fn roost_find_queued_turn_status(
             _ => break,
         }
     }
-    Ok((false, None, false))
+    Ok(None)
 }
 
 fn read_room_projection(

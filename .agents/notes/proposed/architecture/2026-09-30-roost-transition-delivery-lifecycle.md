@@ -10,6 +10,43 @@ Translation: current
 
 Lody now uses the Lody-owned session backend boundary for both history implementations. New sessions default to Loro and select Roost only through the Developer-mode [feature gate](../../implemented/feature/2026-10-08-roost-history-feature-gate.md), while sessions without a persisted discriminator remain pinned to Loro for compatibility. Queue promotion, steer reconciliation, history reads, assistant writes, renderer composition, and backend lifecycle all resolve through the stored session choice. Roost-specific storage and projection stay behind the adapter; callers consume the same logical history contract. Whole-history directory leases, target-aware restoration and a durable renderer read projection now cover the identified user-visible gaps. A synthetic benchmark measured a 7.8x faster latest-window read at 10,000 turns, with higher short-history startup and paging costs; complete product UX equivalence remains unverified.
 
+## Versioned input handoff under review
+
+The [Session input delivery draft](../../../../specs/session-input-delivery.md) asks who
+may retire a source copy and authorize execution when two devices disagree. This spans
+local custody, the shared queue and the execution owner. It needs one human decision
+across both backends. The queue milestones below describe progress. A `prepared`
+record alone cannot grant exclusive consumption.
+
+The [legacy queue receipt](../../../../packages/shared/src/schema.ts) identifies a container
+and a turn. An [edit](../../../../specs/message-queue.md) can preserve both. New legacy
+promotions also compare a source fingerprint to detect changes already observed. A local
+lease or another read before removal still allows an edit to land between that read
+and the append. A conditional delete alone also comes too late if an older version
+has already become executable. The proposal puts the decision **before** executable
+history. The Session owner orders changes against the expected revision and durably
+binds the winner to its destination. This costs an owner round trip for a definitive
+edit result. Offline edits remain locally recoverable until resolved. A conditional
+write could implement that order only if it covers the actual contested state and
+all writers participate. A separate metadata update cannot provide it.
+
+Extend the existing [control port](../../../../apps/cli/src/session/session-backend.ts)
+and recovery receipts. Keep unsynchronized input on the device without restoring
+the [retired renderer journal](../../implemented/simplification/2026-09-29-remove-session-send-journal.md)
+as a second execution authority. A durable host request can survive a lost wake-up.
+It cannot tell whether an external provider acted before a crash erased its reply.
+The [plaintext Rust owner protocol](../../../../apps/cli-rs/README.md#versioned-queue-operations)
+uses separate roots so an older `mq` deletion cannot remove a claimed version.
+The native iOS WebView keeps an unconfirmed edit locally, including on legacy
+paths. Live ownership transfer and deployment-wide writer exclusion remain open.
+
+The same owner can claim direct sends and Steers. A client that loses the storage
+reply can inspect or repeat the identical storage request. Once the host has
+bound an execution, the external call may already have happened. Only the host
+can authorize a follow-up after proving non-application. Keep the caller's body
+and the unknown outcome otherwise. Each applied Steer shares the original
+execution's terminal result, even when the active invocation changes.
+
 ## Decision and scope
 
 The product boundary is active without a history migration. Existing sessions without a discriminator continue to use Loro, and a new session writes its `historyBackend` choice before accepting its first turn; that choice is Roost only behind the Developer-mode gate. The backend choice is immutable for an opened session and is resolved from persisted metadata after restart. Every later history, queue, steer, and assistant-output operation resolves the bound backend; call sites do not branch on Roost versus Loro.
@@ -68,6 +105,11 @@ There is no per-message fallback from Roost to Loro. Such a fallback would split
 
 ## Queue promotion
 
+The following recovery steps assume the same, unchanged queue revision. The
+rewrite lease orders work within its owner. It cannot exclude an edit from another
+replica. A terminal turn can rule out dispatch without making a different revision
+safe to remove.
+
 ### Existing behavior to preserve
 
 The dispatch watcher checks turn sources in this order: local history, the durable message queue, then the RPC stash. Queue promotion is serialized by the existing rewrite-conflict lease and dispatch checks are coalesced per session. The watcher already protects against duplicate copies, settled turns, refused steers, and a missing activation pointer. Those protections remain product rules, not Loro-specific implementation details.
@@ -82,7 +124,13 @@ The Loro backend exposes one logical operation, `promoteQueuedTurn`. Its input c
 4. Remove the exact queue row and record `queue_consumed`.
 5. Return the logical turn that dispatch should execute. Settled/refused-steer decisions remain in the watcher because they depend on execution-owned evidence.
 
-The operation is idempotent. Repeating the same `operationId` after a completed phase returns the recorded logical turn without appending history. A retry after any individual write failure re-reads the ledger and only the exact turn needed to complete the missing phase. Startup reconciliation scans incomplete receipts, preserves queue order and editing leases, and closes receipts whose queue row is already gone but whose user turn was accepted. The legacy fallback identifier `queue:${$cid}` is used only when an old queue row lacks `operationId`; new writes persist the stable identifier.
+For a retry of the same revision, use the recorded result or resume the missing
+phase after inspecting the receipt and exact turn. Startup recovery scans incomplete
+receipts, preserving queue order and edit leases. If the source is gone, confirm the
+accepted revision and its activation or settlement before closing its receipt.
+Both TypeScript backends use `operationId` when
+available. Otherwise they prefix the nonempty `userTurnId` or, failing that, the
+container ID with `queue:`. Neither fallback identifies an edit.
 
 The Loro command must retain the existing last-copy-wins lookup. It must not delete duplicate historical copies merely to make promotion easier. A no-op status write, a settled terminal status, an active execution owner, or an existing activation pointer can independently prove that the queue row no longer needs promotion.
 
@@ -102,7 +150,7 @@ The user sees the same behavior as the Loro path. The recovery record is not a s
 | After history acceptance     | Resume from `history_accepted`                              | Resume from `history-accepted`                           | One ordinary turn      |
 | After activation publication | Resume from `activation_published` and consume exact row    | Resume from `activation-published` and consume exact row | One ordinary turn      |
 | Retry after commit           | Recorded idempotent result                                  | Operation ledger returns `already-applied`               | No duplicate turn      |
-| Concurrent promotion         | Rewrite lease plus identity checks select one logical owner | Operation identity and recovery select one owner         | No duplicate execution |
+| Concurrent promotion         | Require an exclusive claim on the source revision           | Require the same claim before history acceptance         | One eligible consumer  |
 
 ## Steer lifecycle
 

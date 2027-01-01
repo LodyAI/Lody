@@ -120,6 +120,7 @@ impl Drop for InFlightTurnGuard {
         let mut guard = self.slot.lock();
         guard.in_flight_turn_id = None;
         guard.in_flight_human_requester = None;
+        guard.input_owner = None;
         guard.sync_work_hold(&self.session_id);
     }
 }
@@ -163,6 +164,9 @@ pub(crate) struct SessionSlot {
     pub active_assistant_id: Option<String>,
     pub in_flight_turn_id: Option<String>,
     pub in_flight_human_requester: Option<lody_ports::UserId>,
+    /// Original assistant and user for a run with at least one owned input.
+    /// The engine revalidates ownership on every durable transition.
+    pub input_owner: Option<(String, String)>,
     pub pre_submit_canceled_turn_id: Option<String>,
     pub ownership_lost: bool,
     /// `stop_session_runtime` is cancelling this slot's turn and will evict it.
@@ -223,6 +227,7 @@ impl SessionSlot {
             active_assistant_id: None,
             in_flight_turn_id: None,
             in_flight_human_requester: None,
+            input_owner: None,
             pre_submit_canceled_turn_id: None,
             ownership_lost: false,
             stopping: false,
@@ -750,8 +755,16 @@ pub(crate) fn collect_grok_always_approve_permissions(
     (items, port)
 }
 
+/// The last storage and slot check happens inside the provider worker.
+/// Only a verified cancellation can settle without invoking the provider.
+pub(crate) enum InputCallDenied {
+    Canceled,
+    Unverified,
+}
+
 pub(crate) enum DispatchPromptOutcome {
     Started,
+    Withheld,
     RetryPreEvent(&'static str, Vec<KernelEvent>),
     FailedDropWarm(&'static str, Vec<KernelEvent>),
     FailedKeepWarm(&'static str, Vec<KernelEvent>),
@@ -799,6 +812,7 @@ pub(crate) async fn dispatch_loro_prompt_to_port(
     replay_prompt_text: Option<&str>,
     goal_control: Option<&lody_ports::AcpGoalPromptControl>,
     decorations: &crate::prompt_provenance::TurnPromptDecorations,
+    input_guard: Option<impl FnOnce() -> Result<(), InputCallDenied> + Send + 'static>,
 ) -> DispatchPromptOutcome {
     let workspace_id = &sink.workspace_id;
     let session_id = sink.session_id.as_str();
@@ -845,16 +859,30 @@ pub(crate) async fn dispatch_loro_prompt_to_port(
             slot.lock().active_turn_config = Some(ActiveTurnConfig::from_turn(turn));
             let port_send = Arc::clone(&port);
             let goal_control_owned = goal_control.cloned();
-            tokio::task::spawn_blocking(move || match goal_control_owned.as_ref() {
-                Some(control) => crate::session_goal::send_goal_prompt_to_port(
-                    &port_send,
-                    control,
-                    &prompt_blocks,
-                ),
-                None => port_send.send_prompt_blocks(&prompt_blocks),
+            match tokio::task::spawn_blocking(move || {
+                if let Some(check) = input_guard {
+                    check()?;
+                }
+                Ok(match goal_control_owned.as_ref() {
+                    Some(control) => crate::session_goal::send_goal_prompt_to_port(
+                        &port_send,
+                        control,
+                        &prompt_blocks,
+                    ),
+                    None => port_send.send_prompt_blocks(&prompt_blocks),
+                })
             })
             .await
-            .unwrap_or_else(|e| Err(PortError::new(PortErrorKind::Internal, format!("{e}"))))
+            {
+                Ok(Ok(result)) => result,
+                Ok(Err(InputCallDenied::Unverified)) => return DispatchPromptOutcome::Withheld,
+                Ok(Err(InputCallDenied::Canceled)) => Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    "Turn canceled before dispatch",
+                )
+                .with_acp_failure(lody_ports::AcpFailure::TurnCancelled)),
+                Err(err) => Err(PortError::new(PortErrorKind::Internal, err.to_string())),
+            }
         }
         Err(err) => Err(err),
     };

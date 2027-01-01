@@ -62,6 +62,7 @@ pub const FEATURE_METHODS: &[&str] = &[
     "code-collab/open-all-changes-diff",
     "session/cancel",
     "session/steer",
+    "session/queue-operation",
     "session/dispatch-turn",
     "session/fork",
     "session/generate-title",
@@ -426,6 +427,11 @@ impl StreamsRemoteMachineRpc {
         if let Some(target) = personal
             && !matches!(&mode, WorkspaceSecurityMode::Encrypted { genesis_hash }
                 if genesis_hash == &target.permit.genesis)
+        {
+            return Err(rejected());
+        }
+        if call.method == "session/queue-operation"
+            && !matches!(mode, WorkspaceSecurityMode::Plaintext)
         {
             return Err(rejected());
         }

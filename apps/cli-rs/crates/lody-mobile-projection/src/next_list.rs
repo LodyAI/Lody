@@ -491,7 +491,8 @@ pub fn header(id: &str, obj: &Map<String, Value>) -> Option<Message> {
     let archived = archived(obj);
     let (raw_project_id, raw_project_name) = extract_project(obj);
     let raw_title = non_empty_str(obj, "title").unwrap_or(id);
-    let active_turn_raw = non_empty_str(obj, "processingUserMsgId");
+    let active_turn_raw = non_empty_str(obj, "processingUserMsgId")
+        .or_else(|| non_empty_str(obj, "processingOwnedInputId"));
     let status = if archived {
         "archived".to_string()
     } else {

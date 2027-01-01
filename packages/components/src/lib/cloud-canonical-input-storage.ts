@@ -396,10 +396,15 @@ export function createCloudCanonicalInputStorage(
   const key = (id: string) => [...scope, id];
 
   return {
-    list: () =>
+    list: (sessionId?: string, purpose: 'all' | 'delivery' = 'all') =>
       transact('readonly', async (tx) =>
         (await request<unknown[]>(tx.objectStore(INPUTS).index('scope').getAll(scope)))
           .map(decode)
+          .filter(
+            (row) =>
+              (sessionId === undefined || row.send.sessionId === sessionId) &&
+              (purpose !== 'delivery' || row.send.owner !== undefined || !row.send.queueReplace)
+          )
           .sort((a, b) => a.sequence - b.sequence)
       ),
     get: (id: string) =>

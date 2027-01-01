@@ -646,6 +646,8 @@ export type SessionQueuePromotionState =
   | 'queue_consumed';
 
 export type SessionQueuePromotionRecord = {
+  /** Legacy mq is mutable in place. Pin what this promotion actually observed. */
+  sourceFingerprint?: string;
   queueCid: string;
   userTurnId: string;
   state: SessionQueuePromotionState;
@@ -898,6 +900,9 @@ export type SessionMeta = SessionPullRequestRecordFields & {
   lastSeenFailedUserMsgId?: string;
   /** User history entry id currently being processed by the machine. */
   processingUserMsgId?: string;
+  /** Owner-only markers fence legacy offers even before the Session document arrives. */
+  processingOwnedInputId?: string;
+  queueActivation?: { operationId: string; inputId: string; revisionId: string };
   /**
    * Legacy latest missing-history acknowledgement. Read with the retained map;
    * producers must not clear this receipt when publishing a fresh activation.
@@ -1029,6 +1034,21 @@ export function hasUnseenFailedLatestTurn(
   );
 }
 
+/** Only an exclusion hint. Read the exact durable claim before executing an owned input. */
+export function hasOwnedInputMarker(
+  meta: Pick<SessionMeta, 'queueActivation' | 'processingOwnedInputId'> | undefined,
+  id: string
+): boolean {
+  const active = meta?.queueActivation?.inputId;
+  const processing = meta?.processingOwnedInputId;
+  if (!active && !processing) return false;
+  const original = id.startsWith('queue-resend:') ? id.slice('queue-resend:'.length) : id;
+  const resend = 'queue-resend:' + original;
+  return (
+    active === original || active === resend || processing === original || processing === resend
+  );
+}
+
 /**
  * Resolve the dispatch activation a machine still owes work for.
  *
@@ -1047,6 +1067,7 @@ export function getPendingUserTurnActivationId(meta: SessionMeta): string | unde
     typeof meta.processingUserMsgId === 'string' &&
     meta.processingUserMsgId.length > 0 &&
     !isMissingHistoryUserTurn(meta, meta.processingUserMsgId) &&
+    !hasOwnedInputMarker(meta, meta.processingUserMsgId) &&
     meta.processingUserMsgId !== settledUserTurnId
   ) {
     return meta.processingUserMsgId;
@@ -1056,6 +1077,7 @@ export function getPendingUserTurnActivationId(meta: SessionMeta): string | unde
     meta.latestUserMsgId.length > 0 &&
     meta.latestUserMsgId !== meta.lastHandledUserMsgId &&
     !isMissingHistoryUserTurn(meta, meta.latestUserMsgId) &&
+    !hasOwnedInputMarker(meta, meta.latestUserMsgId) &&
     meta.latestUserMsgId !== settledUserTurnId
   ) {
     return meta.latestUserMsgId;
@@ -1064,6 +1086,7 @@ export function getPendingUserTurnActivationId(meta: SessionMeta): string | unde
     (id) =>
       meta.steerTurnStatuses?.[id] === 'pending' &&
       !isMissingHistoryUserTurn(meta, id) &&
+      !hasOwnedInputMarker(meta, id) &&
       id !== settledUserTurnId
   );
 }

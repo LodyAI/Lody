@@ -185,7 +185,8 @@ fn session_state(meta: &Map<String, Value>) -> String {
         return "archived".to_owned();
     }
     let raw = local_roost::status_str(meta.get("status"));
-    let active_turn = non_empty_id(meta, "processingUserMsgId");
+    let active_turn = non_empty_id(meta, "processingUserMsgId")
+        .or_else(|| non_empty_id(meta, "processingOwnedInputId"));
     match raw.map(str::to_ascii_lowercase).as_deref() {
         Some("running" | "busy" | "processing") => "running".to_owned(),
         Some("waiting_permission" | "waiting") => "waiting_permission".to_owned(),
@@ -234,7 +235,20 @@ fn has_pending_work(meta: &Map<String, Value>) -> bool {
     let settled = non_empty_id(meta, "settledActivationUserMsgId");
     let handled = non_empty_id(meta, "lastHandledUserMsgId");
     let retired = |id: &str| settled.as_deref() == Some(id) || handled.as_deref() == Some(id);
-    if non_empty_id(meta, "processingUserMsgId").is_some_and(|id| !retired(&id)) {
+    if non_empty_id(meta, "processingUserMsgId")
+        .or_else(|| non_empty_id(meta, "processingOwnedInputId"))
+        .is_some_and(|id| !retired(&id))
+    {
+        return true;
+    }
+    if meta
+        .get("queueActivation")
+        .and_then(|v| v.get("inputId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .is_some_and(|id| !retired(id))
+    {
         return true;
     }
     non_empty_id(meta, "latestUserMsgId").is_some_and(|id| !retired(&id))
@@ -304,7 +318,8 @@ fn build_relations_view(
     let archived = local_roost::archived(meta);
     let tab_closed = is_tab_closed(meta);
     let direct_stopped = is_collaboration_stopped(meta);
-    let active_turn_id = non_empty_id(meta, "processingUserMsgId");
+    let active_turn_id = non_empty_id(meta, "processingUserMsgId")
+        .or_else(|| non_empty_id(meta, "processingOwnedInputId"));
     let physical_parent_id = non_empty_id(meta, "parentSessionId");
     let is_root = physical_parent_id.is_none();
     let (parent_source, parent_link_id) = resolve_parent_link(meta);

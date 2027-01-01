@@ -160,9 +160,15 @@ impl LoroSessionRunner {
                     Arc::clone(&guard.drain_wake),
                     guard.warm.as_ref().map(|w| Arc::clone(&w.port)),
                     waiter,
+                    guard.active_assistant_id.clone().or(turn_before),
                 )
             };
-            let (actions, is_roost, wake, port, waiter_opt) = step_res;
+            let (actions, is_roost, wake, port, waiter_opt, target) = step_res;
+            if let Some(target) = target {
+                use lody_telemetry::ResultObserveExt as _;
+                self.record_input_cancel(&ws, session_id, &target, false)
+                    .log_warn_if_err("input.cancel");
+            }
             if !actions.is_empty() {
                 let sink = self.history_sink_for(&ws, session_id, is_roost);
                 self.execute_cancel_action_sequence(
@@ -190,6 +196,7 @@ impl LoroSessionRunner {
         }
         for ws in &paused_workspaces {
             persist_pause_inbox_and_mq(&self.deps, ws, session_id);
+            self.pause_owned_queue(ws, session_id);
         }
         if wait_for_release {
             let max_wait =
@@ -387,8 +394,6 @@ impl LoroSessionRunner {
                         }
                     };
                     self.finalize_turn_step(
-                        ws,
-                        session_id,
                         &turn_id,
                         aid,
                         &reason,

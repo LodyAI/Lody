@@ -147,6 +147,20 @@ the existing identity, membership and metadata guards. Plain acceptance and guid
 application keep their separate contracts. See the
 [owner protocol](../../apps/cli/src/session/README.md#immutable-input-acceptance).
 
+## Versioned Session input
+
+`session/queue-operation` uses a new transport request ID for each RPC. The
+operation ID, original target and payload remain stable across recovery. The
+[plaintext Rust host](../../apps/cli-rs/README.md#versioned-queue-operations)
+checks the local host or connected member against the requested user, machine
+and workspace. This route is separate from the verified Session controls below.
+The TypeScript receiver refuses the method, including delayed calls after a host
+rollback. A protected workspace cannot use this route.
+
+The desktop checks the same response for local IPC and Streams. The caller
+matches Session, operation, command and request fingerprint before interpreting
+the decision. A missing or mismatched response leaves the local input unconfirmed.
+
 ## Ordinary session control
 
 For a Rust host with `verifiedSessionControl: 1`, the CLI sends an ordinary

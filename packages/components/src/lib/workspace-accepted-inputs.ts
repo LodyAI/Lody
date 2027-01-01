@@ -7,7 +7,6 @@ import {
   machineSupportsSessionInputDispatch,
   normalizeSessionInputBlocks,
   type MachineMeta,
-  type MessageQueueItem,
   type SessionMeta,
   type SessionId,
 } from '@lody/shared';
@@ -24,6 +23,8 @@ import {
   isMissingOrDeniedSession,
   isTransientCanonicalSendError,
 } from './cloud-canonical-input-storage';
+import { acceptOwnerInput, projectedQueue, resolveInputOwner } from './session-queue-owner';
+import { isSavedQueueEdit } from './session-send-status';
 import { createSessionInputStorage } from './session-input-storage';
 import { assertProtectedAttachmentReferences } from './encrypted-session-attachment';
 import { requireEncryptedRoostStreamsOwner } from './encrypted-roost-streams';
@@ -156,6 +157,12 @@ export function canUseCanonicalInputForSend(args: {
   if (args.historyBackend !== 'roost') return false;
   if (args.queueReplace) return false;
   if (!args.transport.cloudDirectOnly) return true;
+  if (
+    (args.delivery.kind === 'dispatch' || args.delivery.kind === 'guide') &&
+    args.delivery.source === 'mq'
+  ) {
+    return false;
+  }
   if (args.creation) {
     if (args.attachments && args.attachments.length > 0) return false;
     if (args.delivery.kind !== 'dispatch' || args.delivery.interruptTurnId) return false;
@@ -517,7 +524,7 @@ export function createWorkspaceAcceptedInputs(args: {
         return runtime.sendResources.withSessionStore(
           sessionId,
           (store) => {
-            const queued = ((store.getState().mq ?? []) as MessageQueueItem[]).some(
+            const queued = projectedQueue(store.getState()).some(
               (item) => item.userTurnId === inputId
             );
             if (queued) return true;
@@ -976,8 +983,29 @@ export function createWorkspaceAcceptedInputs(args: {
       throw new SessionInputNotSentError(text('sessions.inputTargetUnavailable'));
     const target = meta?.machineId ?? send.creation?.machineId;
     const backend = meta?.historyBackend ?? send.creation?.historyBackend;
-    if (!send.targetMachineId || target !== send.targetMachineId || backend !== 'roost') {
+    if (
+      !send.targetMachineId ||
+      target !== send.targetMachineId ||
+      (send.operation ? (backend ?? 'loro') !== send.historyBackend : backend !== 'roost')
+    ) {
       throw new SessionInputNotSentError(text('sessions.inputTargetChanged'));
+    }
+    if (send.operation) {
+      const owner = await resolveInputOwner(
+        runtime,
+        meta,
+        args.accountId,
+        send.operation.command.action === 'dispatch'
+      );
+      if (
+        !owner ||
+        send.workspaceId !== args.workspaceId ||
+        send.operation.userId !== owner.userId ||
+        send.operation.machineId !== owner.machineId ||
+        send.operation.sessionId !== send.sessionId
+      )
+        throw new SessionInputNotSentError(text('sessions.inputTargetChanged'));
+      return;
     }
     const machine = await runtime.repo.getDocMeta(getMachineRoomId(send.targetMachineId));
     if (runtime.contentMode === 'e2ee') {
@@ -996,6 +1024,36 @@ export function createWorkspaceAcceptedInputs(args: {
     ) {
       throw new SessionInputNotSentError(text('sessions.inputOwnerNeedsUpdate'));
     }
+  };
+  const access = async (send: PendingSessionSend, signal: AbortSignal, inspect: boolean) => {
+    await validateTarget(send);
+    if (send.operation) return acceptOwnerInput(runtime, send, signal, inspect);
+    if (!inspect) {
+      await prepareUserTurnWrite(runtime, send, signal);
+      await persistHumanInputReceipt(runtime, send.sessionId, send.entry, signal);
+      throwIfSendAborted(signal);
+    }
+    return runtime.sendResources.withSessionStore(
+      send.sessionId,
+      async (store) => {
+        if (!store.sessionData.inputAcceptance)
+          throw new SessionInputNotSentError(text('sessions.inputOwnerNeedsUpdate'));
+        await validateTarget(send);
+        const port = store.sessionData.inputAcceptance;
+        if (port.targetMachineId !== send.targetMachineId)
+          throw new SessionInputNotSentError(text('sessions.inputTargetChanged'));
+        throwIfSendAborted(signal);
+        if (inspect) return port.lookup(send.entry);
+        if (send.delivery.kind !== 'dispatch') return port.accept(send.entry);
+        if (!port.acceptAndDispatch)
+          throw new SessionInputNotSentError(text('sessions.inputOwnerNeedsUpdate'));
+        const accepted = await port.acceptAndDispatch(send.entry);
+        return accepted.status === 'accepted' && accepted.localReplica
+          ? accepted
+          : { ...accepted, dispatchHandled: true };
+      },
+      signal
+    );
   };
   const inputOwner = createAcceptedSessionInputs({
     resources: runtime.sendResources,
@@ -1027,56 +1085,17 @@ export function createWorkspaceAcceptedInputs(args: {
         });
       },
     }),
-    write: async (send, signal) => {
-      await validateTarget(send);
-      await prepareUserTurnWrite(runtime, send, signal);
-      await persistHumanInputReceipt(runtime, send.sessionId, send.entry, signal);
-      throwIfSendAborted(signal);
-      return runtime.sendResources.withSessionStore(
-        send.sessionId,
-        async (store) => {
-          if (!store.sessionData.inputAcceptance)
-            throw new SessionInputNotSentError(text('sessions.inputOwnerNeedsUpdate'));
-          await validateTarget(send);
-          if (store.sessionData.inputAcceptance.targetMachineId !== send.targetMachineId)
-            throw new SessionInputNotSentError(text('sessions.inputTargetChanged'));
-          throwIfSendAborted(signal);
-          if (send.delivery.kind === 'dispatch') {
-            const accept = store.sessionData.inputAcceptance.acceptAndDispatch;
-            if (!accept) throw new SessionInputNotSentError(text('sessions.inputOwnerNeedsUpdate'));
-            const accepted = await accept.call(store.sessionData.inputAcceptance, send.entry);
-            return accepted.status === 'accepted' && accepted.localReplica
-              ? accepted
-              : {
-                  ...accepted,
-                  dispatchHandled: true,
-                };
-          }
-          return store.sessionData.inputAcceptance.accept(send.entry);
-        },
-        signal
-      );
-    },
-    lookup: async (send, signal) => {
-      await validateTarget(send);
-      return runtime.sendResources.withSessionStore(
-        send.sessionId,
-        async (store) => {
-          if (!store.sessionData.inputAcceptance)
-            throw new SessionInputNotSentError(text('sessions.inputOwnerNeedsUpdate'));
-          await validateTarget(send);
-          if (store.sessionData.inputAcceptance.targetMachineId !== send.targetMachineId)
-            throw new SessionInputNotSentError(text('sessions.inputTargetChanged'));
-          throwIfSendAborted(signal);
-          return store.sessionData.inputAcceptance.lookup(send.entry);
-        },
-        signal
-      );
-    },
+    write: (send, signal) => access(send, signal, false),
+    lookup: (send, signal) => access(send, signal, true),
     confirmed: (send) => {
-      if (send.delivery.kind !== 'guide') args.onDelivered?.(send.sessionId, send.id);
+      if (!send.operation && send.delivery.kind !== 'guide')
+        args.onDelivered?.(send.sessionId, send.id);
     },
     deliver: async (send, signal, receipt) => {
+      // The host owns activation and Steer. Only a separately requested
+      // interrupt may still need the existing targeted cancel path.
+      if (send.operation && !(send.delivery.kind === 'dispatch' && send.delivery.interruptTurnId))
+        return;
       if (send.delivery.kind === 'dispatch' && receipt.dispatchHandled) {
         if (send.delivery.interruptTurnId && receipt.status === 'accepted' && receipt.active) {
           throwIfSendAborted(signal);
@@ -1236,6 +1255,13 @@ export function createWorkspaceAcceptedInputs(args: {
     enqueue(send: Omit<PendingSessionSend, 'sequence' | 'error'>) {
       if (routesToCanonical(send)) canonicalOwner.enqueue(send);
       else legacyOwner.enqueue(send);
+    },
+    retainQueueEdit: legacyOwner.retainQueueEdit,
+    hasOtherBackendPending(sessionId: SessionId, forCanonical: boolean): boolean {
+      const other = forCanonical ? legacyOwner : canonicalOwner;
+      return other
+        .getSnapshot()
+        .some((send) => send.sessionId === sessionId && !isSavedQueueEdit(send));
     },
     retry(id: string) {
       if (canonicalOwner.getSnapshot().some((item) => item.id === id)) canonicalOwner.retry(id);

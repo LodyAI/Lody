@@ -1392,7 +1392,8 @@ pub(crate) fn meta_indicates_session_busy(
     turn_id: &str,
     entry_slices: &[&[Value]],
 ) -> bool {
-    let processing_id = trimmed_str(meta_fields.get("processingUserMsgId"));
+    let processing_id = trimmed_str(meta_fields.get("processingUserMsgId"))
+        .or_else(|| trimmed_str(meta_fields.get("processingOwnedInputId")));
     let status_type = meta_fields
         .get("status")
         .and_then(|s| s.get("type"))
@@ -1423,6 +1424,14 @@ pub(crate) fn meta_indicates_session_busy(
     if let Some(latest) = trimmed_str(meta_fields.get("latestUserMsgId"))
         && latest != turn_id
         && !meta_turn_is_retired(meta_fields, entry_slices, &latest)
+    {
+        return true;
+    }
+    if let Some(queued_id) = meta_fields
+        .get("queueActivation")
+        .and_then(|v| trimmed_str(v.get("inputId")))
+        && queued_id != turn_id
+        && !meta_turn_is_retired(meta_fields, entry_slices, &queued_id)
     {
         return true;
     }

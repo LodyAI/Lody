@@ -307,11 +307,18 @@ export function createMemoryInputEchoStore(
     clearSubmitAttempted: (id) => {
       attemptedIds.delete(id);
     },
-    list: async () => {
+    list: async (sessionId?: string, purpose: 'all' | 'delivery' = 'all') => {
       assertOpen();
       await ensureBeforeFirstList();
       assertOpen();
-      return [...rows.values()].sort((a, b) => a.sequence - b.sequence).map(cloneRow);
+      return [...rows.values()]
+        .filter(
+          (row) =>
+            (sessionId === undefined || row.send.sessionId === sessionId) &&
+            (purpose !== 'delivery' || row.send.owner !== undefined || !row.send.queueReplace)
+        )
+        .sort((a, b) => a.sequence - b.sequence)
+        .map(cloneRow);
     },
     get: async (id) => {
       assertOpen();

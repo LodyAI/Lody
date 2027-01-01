@@ -181,6 +181,13 @@ pub(crate) fn apply(
             "input owner changed",
         ));
     }
+    let owned_reserved = super::input_queue::reserved(&doc, id);
+    if owned_reserved && !matches!(op, Lookup { .. }) {
+        return Err(PortError::new(
+            PortErrorKind::Conflict,
+            "input id reserved by owned queue",
+        ));
+    }
     let existing = (0..queue.len()).find_map(|idx| {
         let row = row_at(&queue, idx)?;
         (field(&row, "userTurnId") == id).then_some((idx, row))
@@ -196,6 +203,16 @@ pub(crate) fn apply(
                     check_frozen_config(&row, &original["prompt"], original, false)?;
                 }
                 return Ok(Queued);
+            }
+            if owned_reserved {
+                let owned_queue = doc.get_movable_list("inputQueue");
+                let queued_owned = (0..owned_queue.len()).any(|idx| {
+                    owned_queue.get(idx).is_some_and(|raw| {
+                        let row = super::loro_to_json(&raw.get_deep_value());
+                        row.get("inputId").and_then(Value::as_str) == Some(id)
+                    })
+                });
+                return Ok(if queued_owned { Queued } else { Receipt });
             }
             return Ok(if receipt.is_null() { Missing } else { Receipt });
         }

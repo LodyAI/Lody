@@ -22,14 +22,17 @@ use crate::rpc::{
         ROOST_UPLOAD_ACK_TIMEOUT_MS, RoostSendTurnContext, meta_fields_mark_turn_retired,
         send_roost_direct_turn, send_roost_direct_turn_interrupting,
     },
-    turns_helpers::{SaveExtras, append_mq_turn_doc_cas, publish_send_meta_cas},
+    turns_helpers::{append_mq_turn_doc_cas, publish_send_meta_cas},
 };
 use lody_mobile_projection::{
     ClearableString, ManageMessageQueueParams, ManageMessageQueueResult,
-    ManageMessageQueueResultState, MessageQuoteInput, SendTurnResult, build_queue_task_preview,
+    ManageMessageQueueResultState, MessageQuoteInput, RetryPendingInputState as OwnedInputState,
+    SendTurnResult, build_queue_task_preview,
+    session_input::{Receipt as OwnedReceipt, host_queue},
     validate_uuid_like,
 };
 use lody_ports::data_plane::{LocalDraftChange, LocalDraftEdit};
+use lody_ports::input_queue::{QueueBody, QueueCommand, QueueRequest};
 use lody_ports::{
     EntitlementStatus, PlatformCapability, PortError, PortErrorKind, PortResult, SessionId, UserId,
     WorkspaceId, WorkspaceSecurityMode, names_local_workspace,
@@ -112,14 +115,18 @@ fn entitlement_allows_send(status: EntitlementStatus) -> bool {
 }
 
 fn active_processing_turn(fields: &BTreeMap<String, Value>) -> Option<&str> {
-    fields.get("processingUserMsgId")?.as_str().filter(|id| {
-        !id.is_empty()
-            && id.len() <= 256
-            && id.trim() == *id
-            && *id != "cancel-active"
-            && !id.chars().any(char::is_control)
-            && !meta_fields_mark_turn_retired(fields, id)
-    })
+    ["processingUserMsgId", "processingOwnedInputId"]
+        .into_iter()
+        .find_map(|key| {
+            fields.get(key)?.as_str().filter(|id| {
+                !id.is_empty()
+                    && id.len() <= 256
+                    && id.trim() == *id
+                    && *id != "cancel-active"
+                    && !id.chars().any(char::is_control)
+                    && !meta_fields_mark_turn_retired(fields, id)
+            })
+        })
 }
 
 /// Matches the recorded user turn id against a requested id, which the desktop
@@ -499,6 +506,56 @@ impl DesktopWindow {
                     })
                     .unwrap_or_default();
                 let task_preview = build_queue_task_preview(composed_text, &attachments);
+                if let Ok((_, existing_root)) =
+                    read_session_doc_root(&doc, ReadMode::LocalOnly).await
+                    && host_queue(&existing_root).next().is_some()
+                {
+                    let req = QueueRequest {
+                        session_id: sid.0.clone(),
+                        machine_id: target_machine_id.clone(),
+                        user_id: user.0.clone(),
+                        operation_id: format!("enqueue:{input_id}"),
+                        command: QueueCommand::Enqueue {
+                            input_id: input_id.to_owned(),
+                            body: QueueBody {
+                                task: task_preview.clone(),
+                                acp_session_config: input_config.clone(),
+                                user_name: None,
+                            },
+                        },
+                    };
+                    let mut rpc_params = serde_json::to_value(&req)
+                        .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))?;
+                    rpc_params["workspaceId"] = json!(ws.0);
+                    return match best_effort_feature_rpc(
+                        runtime,
+                        ws,
+                        &target_machine_id,
+                        "session/queue-operation",
+                        rpc_params,
+                    )
+                    .await
+                    {
+                        Ok(reply) if reply["state"] == "accepted" => {
+                            drop(sessions.refresh_session(sid, false, true).await);
+                            Ok(SendTurnResult::Queued {
+                                id: input_id.to_owned(),
+                                revision_id: reply["revisionId"].as_str().map(ToOwned::to_owned),
+                            })
+                        }
+                        Ok(reply) if reply["state"] == "rejected" => Ok(SendTurnResult::NotSent {
+                            id: Some(input_id.to_owned()),
+                            reason: reply["outcome"]
+                                .as_str()
+                                .unwrap_or("queue_rejected")
+                                .to_owned(),
+                        }),
+                        Ok(_) | Err(_) => Ok(SendTurnResult::Unknown {
+                            id: input_id.to_owned(),
+                            reason: Some("queue_operation_unconfirmed".to_owned()),
+                        }),
+                    };
+                }
                 let mq_item = json!({
                     "userTurnId": input_id,
                     "operationId": format!("queue:{input_id}"),
@@ -563,6 +620,7 @@ impl DesktopWindow {
                 drop(sessions.refresh_session(sid, false, true).await);
                 Ok(SendTurnResult::Queued {
                     id: input_id.to_owned(),
+                    revision_id: None,
                 })
             }
             PlaintextCloudSubmitMode::Steer { expected_turn_id } => {
@@ -658,16 +716,28 @@ impl DesktopWindow {
         ensure_target_machine(&fields, expected_machine_id)?;
         let ns = runtime.open_namespace(ws).await?;
         let doc = session_doc(&ns, sid);
-        if let Ok((_, root_val)) = read_session_doc_root(&doc, ReadMode::LocalOnly).await
-            && root_val
+        let local_root = read_session_doc_root(&doc, ReadMode::LocalOnly)
+            .await
+            .ok()
+            .map(|(_, root)| root);
+        if let Some(root_val) = local_root.as_ref() {
+            if root_val
                 .get("mq")
                 .and_then(Value::as_array)
                 .is_some_and(|mq| {
                     mq.iter()
                         .any(|item| mq_item_matches_explicit_id(item, input_id))
                 })
-        {
-            return Ok(PlaintextCloudReceipt::Accepted);
+                || root_val
+                    .get("inputQueue")
+                    .and_then(Value::as_array)
+                    .is_some_and(|rows| {
+                        rows.iter()
+                            .any(|row| row.get("inputId").and_then(Value::as_str) == Some(input_id))
+                    })
+            {
+                return Ok(PlaintextCloudReceipt::Accepted);
+            }
         }
         let remote_configured = runtime.workspace_remote_attached(ws);
         match lookup_roost_user_turn(
@@ -683,6 +753,31 @@ impl DesktopWindow {
         .await?
         {
             RoostUserTurnLookup::Confirmed { entry, .. } => {
+                if let Some(rev) = entry.get("queueRevisionId").and_then(Value::as_str) {
+                    let root_val = match local_root {
+                        Some(root) => Some(root),
+                        None => read_session_doc_root_strict(runtime, &ns, ws, sid)
+                            .await
+                            .ok()
+                            .map(|(_, root)| root),
+                    };
+                    let confirmed = root_val
+                        .as_ref()
+                        .and_then(|root| OwnedReceipt::evidence(root, input_id, rev))
+                        .is_some_and(|receipt| {
+                            matches!(
+                                receipt.decision(),
+                                OwnedInputState::Accepted
+                                    | OwnedInputState::Settled
+                                    | OwnedInputState::SteerApplied
+                            )
+                        });
+                    return Ok(if confirmed {
+                        PlaintextCloudReceipt::Accepted
+                    } else {
+                        PlaintextCloudReceipt::Unknown
+                    });
+                }
                 if matches!(
                     entry.get("status").and_then(Value::as_str),
                     Some("delivery_unknown" | "pending_apply")
@@ -712,6 +807,11 @@ impl DesktopWindow {
         input_id: &str,
         change: LocalDraftChange,
     ) -> PortResult<bool> {
+        if queue_item_id.starts_with("qr1:") {
+            return Err(unsupported(
+                "owned inputQueue item requires session/queue-operation",
+            ));
+        }
         self.next_plaintext_cloud_verify(ws, user).await?;
         let runtime = self.runtime();
         if runtime.workspace_read_only_for(ws) {
@@ -871,17 +971,7 @@ impl DesktopWindow {
         };
 
         let raw = handle_roost_manage_message_queue(
-            runtime,
-            ws,
-            &ns,
-            sid,
-            &doc,
-            fields,
-            &catalog,
-            &sessions,
-            &params,
-            &SaveExtras::default(),
-            now_ms,
+            runtime, ws, &ns, sid, &doc, fields, &catalog, &sessions, &params, now_ms,
         )
         .await?;
         map_mq_result_bool(raw)
@@ -900,6 +990,11 @@ impl DesktopWindow {
         input_id: &str,
         edit: LocalDraftEdit,
     ) -> PortResult<Value> {
+        if queue_item_id.starts_with("qr1:") {
+            return Err(unsupported(
+                "owned inputQueue item requires session/queue-operation",
+            ));
+        }
         self.next_plaintext_cloud_verify(ws, user).await?;
         let runtime = self.runtime();
         if runtime.workspace_read_only_for(ws) {
@@ -971,7 +1066,6 @@ impl DesktopWindow {
                         session_id: sid.0.clone(),
                         item_id: queue_item_id.to_owned(),
                     },
-                    &SaveExtras::default(),
                     now_ms,
                 )
                 .await?;
@@ -1014,7 +1108,6 @@ impl DesktopWindow {
                         session_id: sid.0.clone(),
                         item_id: queue_item_id.to_owned(),
                     },
-                    &SaveExtras::default(),
                     now_ms,
                 )
                 .await?;
@@ -1056,7 +1149,6 @@ impl DesktopWindow {
                         session_id: sid.0.clone(),
                         item_id: queue_item_id.to_owned(),
                     },
-                    &SaveExtras::default(),
                     now_ms,
                 )
                 .await?;
@@ -1154,15 +1246,18 @@ impl DesktopWindow {
                         quotes,
                         retained_ids,
                         attachment_blocks,
+                        attachments: None,
                         config_changed,
                         model_id,
                         mode_id,
                         reasoning_effort: None,
                         reasoning_effort_config_id: None,
+                        fast_mode: None,
+                        speed_tier: None,
+                        plan_mode: None,
                         config_option_values,
                         agent_role_id,
                     },
-                    &SaveExtras::default(),
                     now_ms,
                 )
                 .await?;

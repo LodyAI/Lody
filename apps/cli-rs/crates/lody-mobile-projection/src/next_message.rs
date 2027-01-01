@@ -596,6 +596,7 @@ fn entry_has_turn_metadata(entry: &Value, role: &str) -> bool {
         "scheduleRun",
         "derivedFrom",
         "queuedInput",
+        "queueRevisionId",
         "sendStatus",
         "threadRoots",
     ]
@@ -1666,6 +1667,7 @@ fn extract_safe_user_input(entry: &Value) -> Value {
             "scheduleRun",
             "derivedFrom",
             "queuedInput",
+            "queueRevisionId",
             "sendStatus",
             "threadRoots",
         ],

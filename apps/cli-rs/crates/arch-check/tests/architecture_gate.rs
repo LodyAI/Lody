@@ -243,7 +243,7 @@ fn allowed_internal_map() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
     }
     allowed_internal.insert(
         "lody-mobile-projection",
-        BTreeSet::from(["lody-app-protocol"]),
+        BTreeSet::from(["lody-app-protocol", "lody-ports"]),
     );
     allowed_internal.insert("lody-win-pipe-acl", BTreeSet::new());
     allowed_internal.insert(

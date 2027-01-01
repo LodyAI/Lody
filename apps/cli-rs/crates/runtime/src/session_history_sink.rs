@@ -1,6 +1,8 @@
 mod interactions;
 pub(crate) mod permission_text;
+mod recovery;
 mod steer;
+pub(crate) use recovery::reconcile_loro_session_startup_processing;
 mod worktree_script;
 
 use crate::parse_agent_config_record;
@@ -10,10 +12,8 @@ use crate::text::non_empty_trimmed;
 use async_trait::async_trait;
 use lody_app::HistoryTurnRecord;
 use lody_kernel::{
-    Generation, INTERRUPTED_TURN_CONTINUATION_ID_PREFIX, INTERRUPTED_TURN_CONTINUATION_TEXT,
-    NativeSessionActivity, PresencePublishReason, SessionPhase, SessionState,
-    StartupProcessingRecoveryAction, StartupProcessingRecoveryInput, TurnOutcome,
-    TurnTerminalReason, plan_startup_processing_recovery,
+    Generation, INTERRUPTED_TURN_CONTINUATION_TEXT, NativeSessionActivity, PresencePublishReason,
+    SessionPhase, SessionState, TurnOutcome, TurnTerminalReason,
 };
 use lody_ports::{
     AcpNativeActivity, AcpSessionPort, AgentConfigRecord, ClockPort, DataPlaneDelta,
@@ -358,21 +358,30 @@ impl LoroHistorySink {
         started_ms: u64,
         started_iso: &str,
         model_info: Option<Value>,
+        owned: bool,
     ) -> bool {
-        let user_ok = self
-            .mutate_doc_checked(LoroSessionDocMutation::SetUserTurnStatus {
-                turn_id: turn_id.to_string(),
-                status: "processing".to_string(),
-                mark_read: true,
-            })
-            .await;
-        if user_ok {
+        // For owned input Submit already persisted the execution binding.
+        // A processing row is independently runnable to older Node daemons.
+        let user_ok = owned
+            || self
+                .mutate_doc_checked(LoroSessionDocMutation::SetUserTurnStatus {
+                    turn_id: turn_id.to_string(),
+                    status: "processing".to_string(),
+                    mark_read: true,
+                })
+                .await;
+        if user_ok && !owned {
             self.notify_doc_room();
         }
         let init_status = json!({ "type": "initializing", "stage": "acp" });
         let mut start_meta = BTreeMap::new();
         start_meta.insert("status".to_string(), init_status.clone());
-        start_meta.insert("processingUserMsgId".to_string(), json!(turn_id));
+        let processing = if owned {
+            "processingOwnedInputId"
+        } else {
+            "processingUserMsgId"
+        };
+        start_meta.insert(processing.to_string(), json!(turn_id));
         start_meta.insert("lastRunningSeen".to_string(), json!(started_ms));
         self.update_meta(start_meta).await;
         self.push_presence(Some(init_status));
@@ -595,6 +604,7 @@ impl SessionHistorySink for LoroHistorySink {
                 started_ms,
                 started_iso,
                 model_info,
+                false,
             )
             .await;
     }
@@ -808,6 +818,7 @@ impl SessionHistorySink for LoroHistorySink {
         }
         let mut meta = BTreeMap::new();
         meta.insert("processingUserMsgId".to_string(), Value::Null);
+        meta.insert("processingOwnedInputId".to_string(), Value::Null);
         meta.insert("lastHandledUserMsgId".to_string(), json!(turn_id));
         if failed {
             meta.insert("lastFailedUserMsgId".to_string(), json!(turn_id));
@@ -947,6 +958,7 @@ impl SessionHistorySink for LoroHistorySink {
         let mut meta = BTreeMap::new();
         meta.insert("status".to_string(), json!({ "type": "idle" }));
         meta.insert("processingUserMsgId".to_string(), Value::Null);
+        meta.insert("processingOwnedInputId".to_string(), Value::Null);
         meta.insert("awaitingUserSince".to_string(), Value::Null);
         if publish_last_message_at {
             meta.insert("lastMessageAt".to_string(), json!(ended_ms));
@@ -1005,6 +1017,7 @@ impl SessionHistorySink for LoroHistorySink {
         }
         let mut meta = BTreeMap::new();
         meta.insert("processingUserMsgId".to_string(), Value::Null);
+        meta.insert("processingOwnedInputId".to_string(), Value::Null);
         meta.insert(
             "lastHandledUserMsgId".to_string(),
             json!(interrupted_turn_id),
@@ -1642,134 +1655,6 @@ pub(crate) fn terminal_outcome_from_kernel(reason: &TurnTerminalReason) -> TurnT
         TurnOutcome::Canceled => TurnTerminalOutcome::Canceled,
         TurnOutcome::Silent | TurnOutcome::Failed | TurnOutcome::Interrupted => {
             TurnTerminalOutcome::Failed
-        }
-    }
-}
-
-pub(crate) async fn reconcile_loro_session_startup_processing(
-    sink: &LoroHistorySink,
-    workspace_encrypted: bool,
-    meta: &LoroMetaSessionInfo,
-    turn_id: &str,
-) -> bool {
-    let dp = Arc::clone(&sink.data_plane);
-    let ws = sink.workspace_id.clone();
-    let sid = sink.session_id.clone();
-    let is_roost = sink.is_roost;
-    let Some((entries, control)) = tokio::task::spawn_blocking(move || {
-        let entries = dp.read_history_entries(&ws, &sid, is_roost)?;
-        Ok::<_, PortError>((entries, dp.read_loro_session_control(&ws, &sid)?))
-    })
-    .await
-    .warn_on_err("loro_history_sink.recovery_read_join")
-    .and_then(|result| result.warn_on_err("loro_history_sink.recovery_read")) else {
-        return false;
-    };
-
-    // Only the last copy of the claimed input is authoritative. A stored
-    // processing row alone may be imported history or a superseded copy.
-    let Some(entry) = entries
-        .iter()
-        .rev()
-        .find(|e| e["id"].as_str() == Some(turn_id))
-    else {
-        return false;
-    };
-    if entry["role"] != "user"
-        || matches!(
-            entry["status"].as_str(),
-            Some("handled" | "canceled" | "failed" | "error")
-        )
-    {
-        return false;
-    }
-    let user_id = entry["userId"].as_str().or(meta.owner_user_id.as_deref());
-    let now_ms = sink.clock.now_epoch_ms().as_u64();
-    let now_iso = sink.clock.now_iso_utc();
-    // The Node daemon names replies differently.
-    let assistant_id = entries
-        .iter()
-        .rev()
-        .find(|entry| entry["role"] == "assistant" && entry["userTurnId"] == turn_id)
-        .and_then(|entry| entry["id"].as_str())
-        .map_or_else(|| format!("assistant-{turn_id}"), str::to_string);
-    let expected_cont = format!("{INTERRUPTED_TURN_CONTINUATION_ID_PREFIX}{turn_id}");
-    let superseded = meta
-        .latest_user_msg_id
-        .as_deref()
-        .is_some_and(|id| id != turn_id);
-    let stopped = meta.last_canceled_turn.as_deref() == Some(turn_id)
-        || (control.cancel_request_id.is_some()
-            && control.cancel_turn_id.as_deref() == Some(turn_id));
-    let action = plan_startup_processing_recovery(&StartupProcessingRecoveryInput {
-        turn_id: turn_id.to_owned(),
-        workspace_encrypted,
-        is_archived: meta.is_archived,
-        has_newer_turn: superseded || stopped,
-        has_queued_input: control.has_queued_drafts
-            || control.queued_count > 0
-            || entries.iter().any(|e| e["status"] == "queued"),
-        continuation_already_exists: entries.iter().any(|entry| entry["id"] == expected_cont),
-    });
-    lody_telemetry::tracing::info!(
-        workspace_id = %sink.workspace_id.0,
-        session_id = %sink.session_id,
-        turn_id = %turn_id,
-        workspace_encrypted = workspace_encrypted,
-        "recovering residual processing turn from crash"
-    );
-    match action {
-        StartupProcessingRecoveryAction::PlaintextSettleStoppedAndClearProcessing {
-            turn_id: tid,
-            continuation_turn_id,
-        } => {
-            let outcome_ok = sink
-                .persist_user_turn_outcome(&tid, "canceled", false)
-                .await;
-            let end_ok = sink
-                .end_assistant_turn(&tid, &assistant_id, now_ms, None)
-                .await;
-            let cont_ok = if let Some(cont_id) = continuation_turn_id {
-                sink.append_interrupted_continuation(&tid, &cont_id, user_id, &now_iso)
-                    .await;
-                !sink.has_unconfirmed_write_error()
-            } else {
-                true
-            };
-            if outcome_ok {
-                sink.set_idle_meta_and_presence(now_ms, false).await;
-            }
-            outcome_ok && end_ok && cont_ok
-        }
-        StartupProcessingRecoveryAction::EncryptedMarkFailedAndClearProcessing {
-            turn_id: tid,
-            notice_id,
-            reason_code,
-            message,
-        } => {
-            let outcome_ok = sink.persist_user_turn_outcome(&tid, "failed", true).await;
-            let end_ok = sink
-                .end_assistant_turn(
-                    &tid,
-                    &assistant_id,
-                    now_ms,
-                    Some("Session interrupted by daemon restart.".to_string()),
-                )
-                .await;
-            let notice_ok = sink
-                .record_chat_failed_notice(
-                    &tid,
-                    &assistant_id,
-                    &notice_id,
-                    reason_code,
-                    &message,
-                    None,
-                )
-                .await;
-            if outcome_ok {
-                sink.set_idle_meta_and_presence(now_ms, false).await;
-            }
-            outcome_ok && end_ok && notice_ok
         }
     }
 }

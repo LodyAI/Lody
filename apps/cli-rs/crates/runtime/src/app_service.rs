@@ -91,6 +91,7 @@ impl ApplicationService for DaemonRuntime {
         self.ensure_connected_member_plaintext_workspace(caller, ws)?;
         use crate::e2ee_gateway::e2ee_gateway_dispatch as rpc;
         match method {
+            "session/queue-operation" => self.session_queue_operation(caller, ws, params),
             "session/dispatch-turn" => rpc::session_dispatch_turn(self, caller, ws, &params),
             "session/cancel" => rpc::session_cancel(self, caller, ws, &params),
             "session/steer" => rpc::session_steer(self, caller, ws, &params),

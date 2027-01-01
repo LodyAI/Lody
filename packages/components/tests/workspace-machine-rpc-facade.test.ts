@@ -21,6 +21,7 @@ import {
   agentConfigExchangeContext,
   AgentConfigExchangeParamsSchema,
   AgentConfigSecretEnvelopeSchema,
+  sessionQueueFingerprint,
   CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
   RpcSecretPublicKeyV2Schema,
   type MachineId,
@@ -63,6 +64,83 @@ afterEach(() => {
 });
 
 describe('createWorkspaceMachineRpcFacade', () => {
+  it.each(['loro', 'roost'] as const)(
+    'accepts only the matching local queue receipt on %s and keeps protected content off the wire',
+    async (backend) => {
+      const revisionId = 'qr1:' + '1'.repeat(64);
+      const operation = {
+        machineId: localMachineId,
+        sessionId,
+        userId: 'user-1',
+        operationId: 'remove-1',
+        command: { action: 'remove' as const, revisionId },
+      };
+      const result = {
+        type: 'session/queue-operation_response',
+        sessionId,
+        receipt: {
+          operationId: operation.operationId,
+          action: 'remove',
+          state: 'accepted',
+          inputId: 'draft',
+          revisionId,
+          sourceFingerprint: '2'.repeat(64),
+          fingerprint: sessionQueueFingerprint(workspaceId, backend, operation),
+        },
+      };
+      const wire: LocalMachineRpcRequest[] = [];
+      vi.stubGlobal('window', {
+        __LODY_ELECTRON__: true,
+        ipc: {
+          invoke: async (_channel: string, raw: unknown) => {
+            wire.push(LocalMachineRpcRequestSchema.parse(raw));
+            return { ok: true, result };
+          },
+        },
+      });
+      let admitted = false;
+      const route = (protectedContent: boolean) =>
+        createWorkspaceMachineRpcFacade({
+          workspaceId,
+          protectedContent,
+          targetRouter: cloudTargetRouter,
+          getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+          waitForContentAdmission: async () => {
+            if (!admitted) throw new Error('retired');
+          },
+          isLocalControlMachine: (machine) => machine === localMachineId,
+          getMachineRpcClient: async () => {
+            throw new Error('local input must stay local');
+          },
+        });
+      const plain = route(false);
+      await expect(plain.requestSessionQueueOperation(operation, backend)).rejects.toThrow(
+        'retired'
+      );
+      admitted = true;
+      expect(await route(true).requestSessionQueueOperation(operation, backend)).toBeNull();
+      expect(wire).toEqual([]);
+      expect(await plain.requestSessionQueueOperation(operation, backend)).toEqual(result);
+      expect(wire).toMatchObject([
+        {
+          workspaceId,
+          machineId: localMachineId,
+          method: 'session/queue-operation',
+          params: operation,
+        },
+      ]);
+      expect(
+        await plain.requestSessionQueueOperation(operation, backend === 'loro' ? 'roost' : 'loro')
+      ).toBeNull();
+      expect(
+        await plain.requestSessionQueueOperation(
+          { ...operation, command: { ...operation.command, revisionId: 'qr1:' + '3'.repeat(64) } },
+          backend
+        )
+      ).toBeNull();
+    }
+  );
+
   it('marks missing non-E2EE remote plugin transport as local_only', async () => {
     const plaintextFacade = createWorkspaceMachineRpcFacade({
       workspaceId,

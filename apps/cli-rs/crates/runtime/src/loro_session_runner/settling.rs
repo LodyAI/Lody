@@ -351,19 +351,8 @@ impl LoroSessionRunner {
             slot.lock().last_acp_failure = None;
             None
         };
-        // The kernel's invocation now names only the last accepted Steer.
-        // Publish its predecessors before the final status and pointer, retaining
-        // the full list for settlement notifications and operation reconciliation.
-        let absorbed = slot.lock().absorbed_turn_ids.clone();
-        if absorbed.len() > 1 && !slot.lock().ownership_lost {
-            sink.settle_absorbed_inputs(
-                &absorbed,
-                turn_id,
-                settlement::terminal_status(outcome).0,
-                budgets.default_stage,
-            )
+        self.settle_execution_inputs(sink, slot, turn_id, assistant_id, outcome)
             .await;
-        }
         let report = run_finalization_pipeline(
             FinalizationRunnerInput {
                 workspace_id,

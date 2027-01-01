@@ -70,6 +70,7 @@ fn time_ceil_u64(obj: &Map<String, Value>, key: &str) -> Option<u64> {
 pub(super) fn is_idle_unarchived(meta: &Map<String, Value>) -> bool {
     !lody_app::local_roost::archived(meta)
         && non_empty_str(meta, "processingUserMsgId").is_none()
+        && non_empty_str(meta, "processingOwnedInputId").is_none()
         && matches!(
             lody_app::local_roost::status_str(meta.get("status"))
                 .map(str::to_ascii_lowercase)

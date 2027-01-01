@@ -1,5 +1,7 @@
 use super::{LoroSessionRunner, OfferAuthority};
-use crate::kernel_action_exec::{LoroActionStep, SessionSlot, execute_or_classify_loro_action};
+use crate::kernel_action_exec::{
+    InputCallDenied, LoroActionStep, SessionSlot, execute_or_classify_loro_action,
+};
 use lody_app::SessionSteerRpcOutcome;
 use lody_kernel::{
     FrozenTurnInvocation, KernelEvent, SessionPhase, SteerFlightState, SteerOutcome,
@@ -39,6 +41,28 @@ enum RoostHistorySteerState {
     AlreadySettled,
 }
 
+impl SessionSlot {
+    /// Read the target under the same slot lock used to reserve a Steer.
+    pub(super) fn steer_target(
+        &self,
+        expected: Option<&str>,
+    ) -> Option<&lody_kernel::RunningTurnState> {
+        let SessionPhase::Running(turn) = &self.state.phase else {
+            return None;
+        };
+        (!self.stopping
+            && !self.ownership_lost
+            && !turn.cancelling
+            && !self.turn_cancel.is_cancelled()
+            && expected_turn_matches_active(
+                expected,
+                &turn.invocation.turn_id,
+                self.active_assistant_id.as_deref(),
+            ))
+        .then_some(turn)
+    }
+}
+
 fn steer_fingerprint(turn: &LoroPendingUserTurn) -> String {
     // RPC parsing has removed the transport timestamp and resolved the sender.
     let mut input = json!(turn);
@@ -73,7 +97,7 @@ impl LoroSessionRunner {
         session_id: &str,
         invocation: FrozenTurnInvocation,
     ) -> PortResult<SteerVerdict> {
-        self.steer_session_targeted(workspace_id, session_id, invocation, None, None, None)
+        self.steer_session_targeted(workspace_id, session_id, invocation, None, None, None, None)
             .await
     }
 
@@ -178,7 +202,7 @@ impl LoroSessionRunner {
         }
     }
 
-    async fn steer_session_targeted(
+    pub(super) async fn steer_session_targeted(
         &self,
         workspace_id: &WorkspaceId,
         session_id: &str,
@@ -186,6 +210,7 @@ impl LoroSessionRunner {
         expected: Option<&str>,
         config: Option<&LoroPendingUserTurn>,
         prompt_blocks: Option<Vec<AcpPromptBlock>>,
+        owned_attempt: Option<(&str, u64)>,
     ) -> PortResult<SteerVerdict> {
         let targets = self.existing_targets(workspace_id, session_id);
         let Some((_, slot)) = targets.into_iter().next() else {
@@ -198,16 +223,19 @@ impl LoroSessionRunner {
             let mut guard = slot.lock();
             // Session state may change while the peer obtains and verifies its proof.
             // Test the active turn and reserve the steer in the same critical section.
-            if let Some(expected) = expected {
-                let SessionPhase::Running(running) = &guard.state.phase else {
+            if expected.is_some() || owned_attempt.is_some() {
+                let Some(turn) = guard.steer_target(expected) else {
                     return Ok(SteerVerdict::NotApplied);
                 };
-                if !expected_turn_matches_active(
-                    Some(expected),
-                    &running.invocation.turn_id,
-                    guard.active_assistant_id.as_deref(),
-                ) {
-                    return Ok(SteerVerdict::NotApplied);
+                if let Some((execution, generation)) = owned_attempt {
+                    if guard.active_assistant_id.as_deref() != Some(execution)
+                        || turn.generation.0 != generation
+                    {
+                        return Ok(SteerVerdict::NotApplied);
+                    }
+                    // A legacy prompt can absorb its first owned input mid-run.
+                    guard.input_owner =
+                        Some((execution.to_owned(), invocation.requester_user_id.clone()));
                 }
             }
             let port = guard.warm.as_ref().map(|w| Arc::clone(&w.port));
@@ -242,8 +270,9 @@ impl LoroSessionRunner {
                 } => {
                     // Reserve before calling the Agent. A failed write must release
                     // the kernel's pending replacement without offering any input.
-                    let record = is_roost
-                        || (config.is_some() && !self.is_workspace_encrypted(workspace_id));
+                    let record = owned_attempt.is_none()
+                        && (is_roost
+                            || (config.is_some() && !self.is_workspace_encrypted(workspace_id)));
                     if record && port.is_some() {
                         receipt = self
                             .record_steer_attempt_started(
@@ -260,9 +289,28 @@ impl LoroSessionRunner {
                             let p_clone = Arc::clone(p);
                             let prompt = prompt_text.clone();
                             let blocks = pending_prompt_blocks.take();
-                            let out = tokio::task::spawn_blocking(move || match blocks {
-                                Some(blocks) => p_clone.steer_blocks(&blocks),
-                                None => p_clone.steer(&prompt),
+                            let guard = owned_attempt.map(|(_, generation)| {
+                                self.input_call_guard(
+                                    workspace_id,
+                                    session_id,
+                                    &slot,
+                                    &steer_turn_id,
+                                    Some(generation),
+                                )
+                            });
+                            let out = tokio::task::spawn_blocking(move || {
+                                if let Some(check) = guard
+                                    && let Err(reason) = check()
+                                {
+                                    return Ok(match reason {
+                                        InputCallDenied::Canceled => SteerVerdict::NotApplied,
+                                        InputCallDenied::Unverified => SteerVerdict::Unknown,
+                                    });
+                                }
+                                match blocks {
+                                    Some(blocks) => p_clone.steer_blocks(&blocks),
+                                    None => p_clone.steer(&prompt),
+                                }
                             })
                             .await
                             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
@@ -333,7 +381,10 @@ impl LoroSessionRunner {
                     }
                     if outcome == SteerOutcome::NotApplied {
                         Self::release_rejected_steer_inbox_turn(&slot, &steer_turn_id);
-                    } else if outcome == SteerOutcome::Applied && !is_roost {
+                    } else if outcome == SteerOutcome::Applied
+                        && !is_roost
+                        && owned_attempt.is_none()
+                    {
                         sink.mark_applied_steer(&steer_turn_id).await;
                     }
                 }
@@ -373,6 +424,14 @@ impl LoroSessionRunner {
             .steer_lock_for(&resolved_ws, session_id)
             .lock_owned()
             .await;
+        if let Some(info) = meta.as_ref()
+            && self.reserved_input(&resolved_ws, info, &turn.turn_id)?
+        {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                "Input is already owned",
+            ));
+        }
         let is_roost = meta.as_ref().and_then(|m| m.history_backend.as_deref()) == Some("roost");
         let invocation = || {
             steer_invocation(
@@ -462,6 +521,7 @@ impl LoroSessionRunner {
                     expected_turn_id,
                     Some(&turn),
                     prompt_blocks,
+                    None,
                 )
                 .await;
             if tracked && matches!(res, Ok(SteerVerdict::Applied)) {
@@ -655,6 +715,7 @@ impl LoroSessionRunner {
                         expected_turn_id,
                         Some(&turn),
                         prompt_blocks,
+                        None,
                     )
                     .await
                 {
@@ -781,6 +842,9 @@ impl LoroSessionRunner {
         }
         let lock = self.steer_lock_for(&resolved_ws, session_id);
         let _steer_guard = lock.lock().await;
+        if self.reserved_input(&resolved_ws, &meta_info, &turn.turn_id)? {
+            return Ok(());
+        }
         match self.snapshot_slot_for_steer(&resolved_ws, session_id) {
             SlotSteerSnapshot::Preparing { turn_id, .. }
             | SlotSteerSnapshot::Running { turn_id, .. }
@@ -868,6 +932,7 @@ impl LoroSessionRunner {
         session_id: &str,
     ) -> Arc<AsyncMutex<()>> {
         let mut guard = self.steer_locks.lock();
+        // Queue drains use this lock even for sessions that never Steer.
         // Only the map owns an idle lock. Holders and waiters retain an Arc.
         if guard.len() >= 64 {
             guard.retain(|_, lock| Arc::strong_count(lock) > 1);

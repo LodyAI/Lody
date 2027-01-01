@@ -1,3 +1,8 @@
+import {
+  prepareOwnerInput,
+  ownerInputVisible,
+  renewHeldOwnerEdit,
+} from '../lib/session-queue-owner';
 import { isElectronRenderer } from '../lib/electron';
 import { resolveAttachmentRoute } from '../lib/session-attachment-routing';
 import { assertProtectedAttachmentReferences } from '../lib/encrypted-session-attachment';
@@ -9,6 +14,7 @@ import {
   type MachineId,
   type MachineMeta,
   type SessionId,
+  type WorkspaceId,
 } from '@lody/shared';
 import { prepareDraftAttachments } from '../lib/session-attachment-preparation';
 import { createPendingSessionSends, type PendingSessionSend } from '../lib/session-pending-sends';
@@ -16,10 +22,12 @@ import {
   canUseCanonicalInputForSend,
   createWorkspaceAcceptedInputs,
 } from '../lib/workspace-accepted-inputs';
+import { isSavedQueueEdit } from '../lib/session-send-status';
 import type { E2eeLocalDataIdentity } from '../lib/e2ee-local-data';
 import { recordClientLog } from '../lib/client-log';
 import {
   deliverUserTurn,
+  QueueEditTargetGoneError,
   writeUserTurn,
   type SessionSendRuntime,
 } from '../lib/session-send-delivery';
@@ -28,13 +36,23 @@ import { QUEUED_EDIT_RENEW_INTERVAL_MS } from '../lib/queued-edit-lease';
 import { getCanonicalWorkspaceTransportProvider } from './canonical-app-server-registry';
 
 /** Refresh a held edit's row lease every interval until stopped. */
-function holdQueuedEditLease(runtime: SessionSendRuntime, sessionId: SessionId, cid: string) {
+function holdQueuedEditLease(
+  runtime: SessionSendRuntime & { workspaceId: WorkspaceId; accountId: string },
+  send: PendingSessionSend,
+  cid: string
+) {
+  const { sessionId } = send;
   const renew = () => {
-    void runtime.writer
-      .updateSessionMessage(sessionId, cid, { isEditing: true, editingStartedAt: getServerNow() })
-      .catch((error: unknown) => {
-        console.warn('Failed to renew a queued edit lease', { sessionId, cid, error });
-      });
+    void (
+      send.owner
+        ? renewHeldOwnerEdit(runtime, send)
+        : runtime.writer.updateSessionMessage(sessionId, cid, {
+            isEditing: true,
+            editingStartedAt: getServerNow(),
+          })
+    ).catch((error: unknown) => {
+      console.warn('Failed to renew a queued edit lease', { sessionId, cid, error });
+    });
   };
   const timer = setInterval(renew, QUEUED_EDIT_RENEW_INTERVAL_MS);
   return () => clearInterval(timer);
@@ -67,6 +85,7 @@ export function createWorkspacePendingSends(args: {
       runtime.sendResources.withSessionStore(
         send.sessionId,
         (store) => {
+          if (send.operation || send.queueReplace) return ownerInputVisible(send, store);
           const index = store.history.indexOf(send.id);
           return index >= 0 && store.history.turn(index) !== undefined;
         },
@@ -78,12 +97,39 @@ export function createWorkspacePendingSends(args: {
   const admissionOrder = new Map<string, number>();
   const persistedInOwner = new Set<string>();
   let nextAdmission = 0;
+  const isCanonicalSend = (send: {
+    readonly historyBackend?: string;
+    readonly creation?: unknown;
+    readonly entry: { readonly inputConfig?: unknown };
+    readonly queue?: unknown;
+    readonly queueReplace?: unknown;
+    readonly attachments?: readonly unknown[];
+    readonly delivery: PendingSessionSend['delivery'];
+  }) =>
+    canUseCanonicalInputForSend({
+      transport: canonicalInput,
+      contentMode: runtime.contentMode,
+      historyBackend: send.historyBackend,
+      creation: send.creation,
+      inputConfig: send.entry.inputConfig,
+      queue: send.queue,
+      queueReplace: send.queueReplace,
+      attachments: send.attachments,
+      delivery: send.delivery,
+    });
   const held = createPendingSessionSends({
     prepare: async (send, signal, update) => {
+      if (isCanonicalSend(send)) {
+        return { entry: send.entry, queue: send.queue, attachments: send.attachments };
+      }
       // An edit holds its row while it prepares: keep the CLI's editing lease
       // fresh until the replacement lands (or the edit is canceled).
       const stopLease = send.queueReplace
-        ? holdQueuedEditLease(runtime, send.sessionId, send.queueReplace.cid)
+        ? holdQueuedEditLease(
+            { ...runtime, workspaceId: args.workspaceId as WorkspaceId, accountId: args.accountId },
+            send,
+            send.queueReplace.cid
+          )
         : undefined;
       try {
         return await prepareDraftAttachments({
@@ -115,15 +161,26 @@ export function createWorkspacePendingSends(args: {
             requireEncryptedRoostStreamsOwner(machine?.meta as MachineMeta | undefined);
           }
         }
-        if (send.historyBackend !== 'roost') return writeUserTurn(runtime, send, owned);
+        const write = async () => {
+          if (!send.queueReplace) return writeUserTurn(runtime, send, owned);
+          await inputOwner.retainQueueEdit(send, owned);
+          try {
+            await writeUserTurn(runtime, send, owned);
+          } catch (error) {
+            // The draft is durable. A missing row cannot be retried in place.
+            if (!(error instanceof QueueEditTargetGoneError)) throw error;
+          }
+        };
+        const canonicalSend = isCanonicalSend(send);
+        if (!send.owner && !canonicalSend && send.historyBackend !== 'roost') return write();
         const predecessors = (await barriers.get(send.id)) ?? [];
-        if (!send.queue) {
+        if (send.owner || canonicalSend || !send.queue) {
           throwIfSendAborted(owned);
           if (
             !persistedInOwner.has(send.id) &&
             !inputOwner.getSnapshot().some((input) => input.id === send.id)
           )
-            inputOwner.enqueue(send);
+            inputOwner.enqueue(canonicalSend ? send : prepareOwnerInput(send));
           return inputOwner.afterInputs(
             send.sessionId,
             [...predecessors, send.id],
@@ -131,14 +188,14 @@ export function createWorkspacePendingSends(args: {
             async () => {}
           );
         }
-        return inputOwner.afterInputs(send.sessionId, predecessors, owned, async () => {
-          await writeUserTurn(runtime, send, owned);
-        });
+        return inputOwner.afterInputs(send.sessionId, predecessors, owned, write);
       }, signal),
-    deliver: (send) =>
-      send.historyBackend === 'roost' && !send.queue
-        ? Promise.resolve()
-        : deliverUserTurn(runtime, send),
+    deliver: async (send) => {
+      if (send.owner || isCanonicalSend(send) || (send.historyBackend === 'roost' && !send.queue))
+        return;
+      if (send.queueReplace?.replaces) return inputOwner.cancel(send.queueReplace.replaces);
+      await deliverUserTurn(runtime, send);
+    },
   });
   let snapshot: readonly PendingSessionSend[] = [];
   const listeners = new Set<() => void>();
@@ -148,7 +205,7 @@ export function createWorkspacePendingSends(args: {
     const heldIds = new Set(heldSends.map((send) => send.id));
     const ownerIds = new Set(ownerSends.map((send) => send.id));
     for (const send of ownerSends) {
-      if (send.persisted) persistedInOwner.add(send.id);
+      if (send.persisted && !isSavedQueueEdit(send)) persistedInOwner.add(send.id);
     }
     for (const id of persistedInOwner) {
       if (!heldIds.has(id) && !ownerIds.has(id)) persistedInOwner.delete(id);
@@ -160,7 +217,7 @@ export function createWorkspacePendingSends(args: {
       ...new Map(
         [
           ...heldSends.filter((send) => !persistedInOwner.has(send.id) || ownerIds.has(send.id)),
-          ...ownerSends,
+          ...ownerSends.filter((send) => !isSavedQueueEdit(send) || !heldIds.has(send.id)),
         ].map((send) => [send.id, send])
       ).values(),
     ];
@@ -199,11 +256,14 @@ export function createWorkspacePendingSends(args: {
     },
     has: (id: string) => snapshot.some((send) => send.id === id),
     ownsDelivery: inputOwner.ownsDelivery,
-    hasSession: (sessionId: string) => snapshot.some((send) => send.sessionId === sessionId),
+    hasSession: (sessionId: string) =>
+      snapshot.some((send) => send.sessionId === sessionId && !isSavedQueueEdit(send)),
     hasPendingCreation: (sessionId: string) =>
       snapshot.some((send) => send.sessionId === sessionId && send.creation),
     enqueue(send: Parameters<typeof held.enqueue>[0]) {
       if (send.workspaceId !== args.workspaceId) throw new Error('attachment_workspace_mismatch');
+      if (send.owner && send.entry.userId !== args.accountId)
+        throw new Error('input_account_mismatch');
       if (runtime.contentMode === 'e2ee') {
         assertProtectedAttachmentReferences([
           ...normalizeSessionInputBlocks(send.entry.inputConfig?.inputBlocks, ''),
@@ -211,41 +271,34 @@ export function createWorkspacePendingSends(args: {
         ]);
       }
       admissionOrder.set(send.id, ++nextAdmission);
-      if (
-        canUseCanonicalInputForSend({
-          transport: canonicalInput,
-          contentMode: runtime.contentMode,
-          historyBackend: send.historyBackend,
-          creation: send.creation,
-          inputConfig: send.entry.inputConfig,
-          queue: send.queue,
-          queueReplace: send.queueReplace,
-          attachments: send.attachments,
-          delivery: send.delivery,
-        }) &&
-        !held.hasSession(send.sessionId)
-      ) {
+      const canonicalSend = isCanonicalSend(send);
+      const hasOtherPending = (forCanonical: boolean) =>
+        'hasOtherBackendPending' in inputOwner &&
+        inputOwner.hasOtherBackendPending(send.sessionId, forCanonical);
+      if (canonicalSend && !held.hasSession(send.sessionId) && !hasOtherPending(true)) {
         inputOwner.enqueue(send);
       } else if (
-        send.historyBackend === 'roost' &&
-        !send.queue &&
+        (send.owner || (send.historyBackend === 'roost' && !send.queue)) &&
         !send.attachments.some((attachment) => !attachment.ready) &&
-        !held.hasSession(send.sessionId)
+        !held.hasSession(send.sessionId) &&
+        !hasOtherPending(false)
       )
-        inputOwner.enqueue(send);
+        inputOwner.enqueue(prepareOwnerInput(send));
       else {
-        if (send.historyBackend === 'roost') {
+        if (send.owner || canonicalSend || send.historyBackend === 'roost') {
           const barrier = inputOwner.capturePredecessors(send.sessionId);
           void barrier.catch(() => {});
           barriers.set(send.id, barrier);
         }
         held.enqueue(send);
       }
-      if (send.historyBackend === 'roost' && !send.queue) inputOwner.rememberDelivery(send);
+      if (canonicalSend || send.owner || (send.historyBackend === 'roost' && !send.queue))
+        inputOwner.rememberDelivery(send);
     },
     retry(id: string) {
       // Prepared sends remain held until the durable input finishes delivery.
-      if (inputOwner.getSnapshot().some((input) => input.id === id)) inputOwner.retry(id);
+      if (inputOwner.getSnapshot().some((input) => input.id === id && !isSavedQueueEdit(input)))
+        inputOwner.retry(id);
       else held.retry(id);
     },
     cancel: (id: string) =>
@@ -259,7 +312,10 @@ export function createWorkspacePendingSends(args: {
     acknowledgeLanded: inputOwner.acknowledgeLanded,
     resume: inputOwner.resume,
     async dispose() {
-      const remainingHeld = held.getSnapshot().filter((send) => !persistedInOwner.has(send.id));
+      const ownerIds = new Set(inputOwner.getSnapshot().map((send) => send.id));
+      const remainingHeld = held
+        .getSnapshot()
+        .filter((send) => !persistedInOwner.has(send.id) && !ownerIds.has(send.id));
       if (remainingHeld.length > 0) {
         try {
           args.onDisposeHeld?.(remainingHeld);

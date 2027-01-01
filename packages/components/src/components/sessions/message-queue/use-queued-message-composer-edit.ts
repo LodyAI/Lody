@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import {
   getServerNow,
   getSessionRoomId,
+  isSessionQueueRevision,
   type AgentRoleId,
   type MessageQueueItem,
   type SessionId,
@@ -172,7 +173,7 @@ export function useQueuedMessageComposerEdit({
   const acquireLock = useCallback(
     async (item: MessageQueueItem) => {
       const canonicalInput = getCanonicalEditTransport();
-      if (canonicalInput?.editQueuedItem && item.userTurnId) {
+      if (!isSessionQueueRevision(item.$cid) && canonicalInput?.editQueuedItem && item.userTurnId) {
         try {
           const res = await canonicalInput.editQueuedItem({
             sessionId,
