@@ -394,7 +394,7 @@ impl StreamsRemoteMachineRpc {
     /// Whole-call budget, including grant acquisition, append and the machine's work.
     /// Long machine operations get the budgets their senders use; everything else
     /// keeps the configured default.
-    fn deadline(&self, method: &str) -> Duration {
+    fn method_deadline(default_timeout: Duration, method: &str, params: &Value) -> Duration {
         match method {
             "session/fork" | "session/edit-and-resend" | "local-project/control" => {
                 Duration::from_secs(120)
@@ -402,9 +402,26 @@ impl StreamsRemoteMachineRpc {
             "session/generate-title" => Duration::from_secs(70),
             // The sender's own budget for starting a preview tunnel (WebView `createPreview`).
             "session/preview-create" => Duration::from_secs(290),
-            "session/dispatch-turn" => Duration::from_secs(3).min(self.timeout),
-            _ => self.timeout,
+            "session/dispatch-turn" => Duration::from_secs(3).min(default_timeout),
+            "session/queue-operation"
+                if params
+                    .get("command")
+                    .and_then(|c| c.get("action"))
+                    .and_then(Value::as_str)
+                    == Some("enqueue") =>
+            {
+                Duration::from_secs(3).min(default_timeout)
+            }
+            _ => default_timeout,
         }
+    }
+
+    fn deadline(&self, method: &str) -> Duration {
+        Self::method_deadline(self.timeout, method, &Value::Null)
+    }
+
+    fn deadline_for_call(&self, method: &str, params: &Value) -> Duration {
+        Self::method_deadline(self.timeout, method, params)
     }
 
     async fn send(
@@ -715,7 +732,7 @@ impl RemoteMachineRpcPort for StreamsRemoteMachineRpc {
                 "timestamp":engine.clock.now_iso_utc()});
         }
         call.owner = request_owner(method, params)?;
-        let timeout = self.deadline(method);
+        let timeout = self.deadline_for_call(method, params);
         // An ordinary Streams v3 call needs a verified grant and proof signer. A
         // missing intent or a stale capability hint cannot authorize that lane.
         let encrypted_only = intent.is_some() || is_code_collab_v3_e2ee_method(method);
@@ -2858,5 +2875,46 @@ mod tests {
                 Some(kind) => assert_eq!(res.unwrap_err().kind, kind),
             }
         }
+    }
+
+    #[test]
+    fn deadline_for_call_uses_short_timeout_only_for_queue_enqueue() {
+        let base = Duration::from_secs(30);
+        assert_eq!(
+            StreamsRemoteMachineRpc::method_deadline(
+                base,
+                "session/queue-operation",
+                &json!({ "command": { "action": "enqueue" } })
+            ),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            StreamsRemoteMachineRpc::method_deadline(
+                base,
+                "session/queue-operation",
+                &json!({ "command": { "action": "move" } })
+            ),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            StreamsRemoteMachineRpc::method_deadline(
+                base,
+                "session/queue-operation",
+                &json!({ "command": { "action": "send" } })
+            ),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            StreamsRemoteMachineRpc::method_deadline(base, "session/dispatch-turn", &json!({})),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            StreamsRemoteMachineRpc::method_deadline(
+                Duration::from_secs(1),
+                "session/queue-operation",
+                &json!({ "command": { "action": "enqueue" } })
+            ),
+            Duration::from_secs(1)
+        );
     }
 }
