@@ -13,6 +13,7 @@ pub(super) struct OfficialMcpTemplate {
     pub(super) endpoint_url: Option<&'static str>,
     pub(super) command: Option<&'static str>,
     pub(super) package_name: Option<&'static str>,
+    pub(super) beta: bool,
 }
 
 pub(super) const OFFICIAL_MCP_TEMPLATES: &[OfficialMcpTemplate] = &[
@@ -27,6 +28,7 @@ pub(super) const OFFICIAL_MCP_TEMPLATES: &[OfficialMcpTemplate] = &[
         endpoint_url: Some("https://mcp.context7.com/mcp"),
         command: None,
         package_name: None,
+        beta: false,
     },
     OfficialMcpTemplate {
         id: "deepwiki",
@@ -39,6 +41,7 @@ pub(super) const OFFICIAL_MCP_TEMPLATES: &[OfficialMcpTemplate] = &[
         endpoint_url: Some("https://mcp.deepwiki.com/mcp"),
         command: None,
         package_name: None,
+        beta: false,
     },
     OfficialMcpTemplate {
         id: "microsoft-learn",
@@ -51,6 +54,7 @@ pub(super) const OFFICIAL_MCP_TEMPLATES: &[OfficialMcpTemplate] = &[
         endpoint_url: Some("https://learn.microsoft.com/api/mcp"),
         command: None,
         package_name: None,
+        beta: false,
     },
     OfficialMcpTemplate {
         id: "cloudflare-docs",
@@ -63,6 +67,7 @@ pub(super) const OFFICIAL_MCP_TEMPLATES: &[OfficialMcpTemplate] = &[
         endpoint_url: Some("https://docs.mcp.cloudflare.com/mcp"),
         command: None,
         package_name: None,
+        beta: false,
     },
     OfficialMcpTemplate {
         id: "linear",
@@ -75,6 +80,7 @@ pub(super) const OFFICIAL_MCP_TEMPLATES: &[OfficialMcpTemplate] = &[
         endpoint_url: Some("https://mcp.linear.app/mcp"),
         command: None,
         package_name: None,
+        beta: false,
     },
     OfficialMcpTemplate {
         id: "sentry",
@@ -87,6 +93,7 @@ pub(super) const OFFICIAL_MCP_TEMPLATES: &[OfficialMcpTemplate] = &[
         endpoint_url: Some("https://mcp.sentry.dev/mcp"),
         command: None,
         package_name: None,
+        beta: false,
     },
     OfficialMcpTemplate {
         id: "notion",
@@ -99,6 +106,7 @@ pub(super) const OFFICIAL_MCP_TEMPLATES: &[OfficialMcpTemplate] = &[
         endpoint_url: Some("https://mcp.notion.com/mcp"),
         command: None,
         package_name: None,
+        beta: false,
     },
     OfficialMcpTemplate {
         id: "supabase",
@@ -111,6 +119,7 @@ pub(super) const OFFICIAL_MCP_TEMPLATES: &[OfficialMcpTemplate] = &[
         endpoint_url: Some("https://mcp.supabase.com/mcp"),
         command: None,
         package_name: None,
+        beta: false,
     },
     OfficialMcpTemplate {
         id: "github",
@@ -123,6 +132,7 @@ pub(super) const OFFICIAL_MCP_TEMPLATES: &[OfficialMcpTemplate] = &[
         endpoint_url: Some("https://api.githubcopilot.com/mcp/"),
         command: None,
         package_name: None,
+        beta: false,
     },
     OfficialMcpTemplate {
         id: "playwright",
@@ -135,6 +145,7 @@ pub(super) const OFFICIAL_MCP_TEMPLATES: &[OfficialMcpTemplate] = &[
         endpoint_url: None,
         command: Some("npx"),
         package_name: Some("@playwright/mcp"),
+        beta: false,
     },
     OfficialMcpTemplate {
         id: "chrome-devtools",
@@ -147,6 +158,7 @@ pub(super) const OFFICIAL_MCP_TEMPLATES: &[OfficialMcpTemplate] = &[
         endpoint_url: None,
         command: Some("npx"),
         package_name: Some("chrome-devtools-mcp"),
+        beta: false,
     },
     OfficialMcpTemplate {
         id: "exa",
@@ -159,6 +171,7 @@ pub(super) const OFFICIAL_MCP_TEMPLATES: &[OfficialMcpTemplate] = &[
         endpoint_url: Some("https://mcp.exa.ai/mcp"),
         command: None,
         package_name: None,
+        beta: false,
     },
     OfficialMcpTemplate {
         id: "stripe",
@@ -171,6 +184,7 @@ pub(super) const OFFICIAL_MCP_TEMPLATES: &[OfficialMcpTemplate] = &[
         endpoint_url: Some("https://mcp.stripe.com"),
         command: None,
         package_name: None,
+        beta: false,
     },
     OfficialMcpTemplate {
         id: "posthog",
@@ -183,6 +197,20 @@ pub(super) const OFFICIAL_MCP_TEMPLATES: &[OfficialMcpTemplate] = &[
         endpoint_url: Some("https://mcp.posthog.com/mcp"),
         command: None,
         package_name: None,
+        beta: false,
+    },
+    OfficialMcpTemplate {
+        id: "google-analytics",
+        name: "Google Analytics",
+        publisher: "Google",
+        description: "Query Google Analytics 4 traffic, channels, UTM attribution and reports.",
+        category: "development",
+        transport: "http",
+        authentication: "oauth",
+        endpoint_url: Some("https://ga-mcp.lody.ai/mcp"),
+        command: None,
+        package_name: None,
+        beta: true,
     },
     OfficialMcpTemplate {
         id: "figma-desktop",
@@ -195,6 +223,7 @@ pub(super) const OFFICIAL_MCP_TEMPLATES: &[OfficialMcpTemplate] = &[
         endpoint_url: Some("http://127.0.0.1:3845/mcp"),
         command: None,
         package_name: None,
+        beta: false,
     },
 ];
 
@@ -329,6 +358,7 @@ pub(super) fn summarize_official_mcp_templates(servers: &[(String, Value)]) -> V
     }
     OFFICIAL_MCP_TEMPLATES
         .iter()
+        .filter(|template| !template.beta)
         .map(|template| {
             let ids = grouped.get(template.id).cloned().unwrap_or_default();
             json!({

@@ -670,6 +670,17 @@ fn lody_catalog_agent_configs_roles_mcp_allowlist_selectors_and_pagination() {
             "headers": { "Authorization": "Bearer top-secret" },
         },
     });
+    let mcp_ga = json!({
+        "id": "mcp-ga-1",
+        "name": "Team Analytics",
+        "transport": "http",
+        "enabledByDefault": false,
+        "connection": {
+            "transport": "http",
+            "url": "https://GA-MCP.LODY.AI/mcp/",
+            "authentication": "local",
+        },
+    });
     hub.flock_put_batch(
         &ws,
         &wf,
@@ -678,6 +689,7 @@ fn lody_catalog_agent_configs_roles_mcp_allowlist_selectors_and_pagination() {
             (&["agentRole", "role-private-other"], &role_priv_other),
             (&["agentRole", "role-multi-2222"], &role_multi),
             (&["mcpServer", "mcp-linear-1"], &mcp_ws),
+            (&["mcpServer", "mcp-ga-1"], &mcp_ga),
         ],
     )
     .expect("seed wf");
@@ -901,9 +913,21 @@ fn lody_catalog_agent_configs_roles_mcp_allowlist_selectors_and_pagination() {
     assert!(!mcp_ws_str.contains("secret-mcp-token"));
     assert!(!mcp_ws_str.contains("top-secret"));
     assert!(!mcp_ws_str.contains("mcp.linear.app"));
-    assert_eq!(mcp_ws_res["items"][0]["id"], "mcp-linear-1");
-    assert_eq!(mcp_ws_res["items"][0]["configured"], true);
-    assert_eq!(mcp_ws_res["items"][0]["enabledByDefault"], true);
+    assert!(!mcp_ws_str.contains("ga-mcp.lody.ai"));
+    let mcp_ws_items = mcp_ws_res["items"].as_array().unwrap();
+    let linear_ws = mcp_ws_items
+        .iter()
+        .find(|i| i["id"] == "mcp-linear-1")
+        .unwrap();
+    assert_eq!(linear_ws["configured"], true);
+    assert_eq!(linear_ws["enabledByDefault"], true);
+    let ga_ws = mcp_ws_items.iter().find(|i| i["id"] == "mcp-ga-1").unwrap();
+    assert_eq!(ga_ws["configured"], true);
+    assert_eq!(ga_ws["enabledByDefault"], false);
+    assert_eq!(
+        ga_ws["description"],
+        "Query Google Analytics 4 traffic, channels, UTM attribution and reports."
+    );
 
     let mcp_off = unwrap_json(
         call_catalog(
@@ -916,14 +940,21 @@ fn lody_catalog_agent_configs_roles_mcp_allowlist_selectors_and_pagination() {
     );
     let mcp_off_str = serde_json::to_string(&mcp_off).unwrap();
     assert!(!mcp_off_str.contains("https://"));
+    assert!(!mcp_off_str.contains("ga-mcp.lody.ai"));
     assert!(!mcp_off_str.contains("npx"));
-    let linear_off = mcp_off["items"]
-        .as_array()
-        .unwrap()
+    let mcp_off_items = mcp_off["items"].as_array().unwrap();
+    assert_eq!(mcp_off_items.len(), 15);
+    let linear_off = mcp_off_items
         .iter()
         .find(|i| i["id"] == "official:linear")
         .unwrap();
     assert_eq!(linear_off["workspaceMcpServerIds"], json!(["mcp-linear-1"]));
+    assert!(
+        mcp_off_items
+            .iter()
+            .all(|i| i["id"] != "official:google-analytics"),
+        "beta official MCP templates must stay hidden from default discovery"
+    );
 
     // E. Members
     let members = unwrap_json(
