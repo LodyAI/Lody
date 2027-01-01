@@ -1,148 +1,246 @@
-# Layout, Surfaces, Data Tables & Disclosure
+# Layout, Media, Object Chips, Tables & Disclosure Reference
 
-All UI and typography tags use `PascalCase` and map to `@lody/ui` design-token primitives. Raw HTML tags (`<div>`, `<span>`, `<table>`, `<strong>`) are not part of the catalog.
+Raw HTML tags (`<div>`, `<span>`, `<table>`, `<img>`) are not registered in the catalog.
 
-## `Card`, `Grid` & `Box`
+## Shared Container Layout & Surface Props
 
-- **`Card`**: framed container for a tool, visual, or structured summary (`title`, `subtitle`, `caption`, `padding`, `span`). Never wrap plain narrative prose in a `<Card>`.
-- **`Grid`**: responsive equal-width grid (`cols`: `1`–`6` default `2`, `gap` default `12`, `align`). Automatically collapses to a single column on narrow panes (including spanning children).
-- **`Box`**: low-level composable layout & surface primitive. Good defaults when bare (`variant="subtle"`, padding `12`, rounded); open full composition when needed:
-  - Surface: `variant` (`'subtle'` | `'outlined'` | `'tinted'` | `'plain'`), `tone`, `background` (`'surface'`, `'surface-secondary'`, `'surface-tertiary'`, `'accent'`, `'accent-solid'`, `'success'`, `'success-solid'`, `'warning'`, `'warning-solid'`, `'danger'`, `'danger-solid'`, `'transparent'`, or safe `#hex`/`rgb()`/`hsl()`), `radius` (`'none'` | `'sm'` | `'md'` | `'lg'` | `'xl'` | `'2xl'` | `'full'` | px), `border` (`true` | `'subtle'` | `'strong'` | `'dashed'` | tone), `opacity` (`0`–`1`).
-  - Geometry, layout & motion: `direction` (`'column'` | `'row'`), `width`, `height`, `minWidth`, `maxWidth`, `minHeight`, `maxHeight`, `gap`, `padding`, `paddingX`, `paddingY`, `align`, `justify`, `flex`, `shrink`, `span`, `clip` (`overflow: hidden`), `scroll` (`true` | `'x'` | `'y'`), `position` (`'relative'` | `'absolute'`), `top`/`right`/`bottom`/`left`/`inset`, `zIndex`, `transform` (allowlisted `translate`/`scale`/`rotate`/`skew`), `transformOrigin`, `transition` (`true` | `'fast'` | `'normal'` | `'slow'` | ms | `'none'`).
-  - Interaction: `selected`, `onClick`, `onMouseEnter`, `onMouseLeave`.
-  `Row`, `Column`, and `Card` share the same sizing, surface, clipping, positioning, motion, and interaction props.
+Accepted by `Box`, `Row`, `Column`, and `Card`:
 
-```genui
-const [picked, setPicked] = useState('beta')
-<Column gap={10}>
-  <Grid cols={2} gap={12}>
-    <Box variant="outlined" selected={picked === 'alpha'} onClick={() => setPicked('alpha')}>
-      <Text weight="semibold">Alpha</Text>
-      <Text muted>Fast channel, unit checks only</Text>
-    </Box>
-    <Box variant="outlined" selected={picked === 'beta'} onClick={() => setPicked('beta')}>
-      <Text weight="semibold">Beta & Latest</Text>
-      <Text muted>Full E2E journey suite required</Text>
-    </Box>
-  </Grid>
-  <Box background="surface-tertiary" height={6} padding={0} radius="full" clip>
-    <Box background="accent-solid" width={picked === 'beta' ? '92%' : '35%'} height="100%" padding={0} radius="full" transition />
-  </Box>
-</Column>
+```ts
+type SafeLength = number | `${number}${'px' | '%' | 'em' | 'rem' | 'ch' | 'vh' | 'vw'}` | 'auto' | 'fit-content' | 'min-content' | 'max-content';
+type SurfaceBackground =
+  | 'subtle' | 'surface-secondary'
+  | 'sunken' | 'surface-tertiary'
+  | 'surface' | 'elevated'
+  | 'accent' | 'accent-solid'
+  | 'success' | 'success-solid'
+  | 'warning' | 'warning-solid'
+  | 'danger' | 'danger-solid'
+  | 'transparent'
+  | string; // safe #hex, rgb(), rgba(), hsl(), hsla(), oklch(), oklab(), currentColor
+type SurfaceRadius = 'none' | 'sm' | 'md' | 'lg' | 'xl' | '2xl' | 'full' | number;
+type SurfaceBorder = boolean | 'subtle' | 'strong' | 'dashed' | 'accent' | 'success' | 'warning' | 'danger' | string;
+
+interface ContainerStyleProps {
+  width?: SafeLength;
+  height?: SafeLength;
+  minWidth?: SafeLength;
+  maxWidth?: SafeLength;
+  minHeight?: SafeLength;
+  maxHeight?: SafeLength;
+  gap?: number;
+  padding?: number;
+  paddingX?: number;
+  paddingY?: number;
+  align?: 'start' | 'center' | 'end' | 'stretch' | 'baseline';
+  justify?: 'start' | 'center' | 'end' | 'between';
+  flex?: number | string | boolean;
+  shrink?: number;
+  span?: number; // column span inside <Grid>
+  background?: SurfaceBackground; // alias: bg
+  radius?: SurfaceRadius;
+  border?: SurfaceBorder;
+  opacity?: number; // 0..1
+  clip?: boolean; // overflow: hidden
+  scroll?: boolean | 'x' | 'y';
+  position?: 'relative' | 'absolute';
+  top?: SafeLength;
+  right?: SafeLength;
+  bottom?: SafeLength;
+  left?: SafeLength;
+  inset?: SafeLength;
+  zIndex?: number; // clamped 0..20
+  transform?: string; // allowlisted translate/scale/rotate/skew functions only
+  transformOrigin?: string; // e.g. 'center', 'top left', '50% 50%'
+  transition?: boolean | 'fast' | 'normal' | 'slow' | 'none' | number; // ms clamped 50..1500
+  cursor?: 'pointer' | 'default';
+  onClick?: () => void;
+  onMouseEnter?: () => void;
+  onMouseLeave?: () => void;
+}
 ```
 
-## `Row`, `Column`, `Divider` & `Spacer`
+## Layout Containers
 
-- **`Row`**: horizontal flex (`gap`, `align`: `'start' | 'center' | 'end' | 'stretch' | 'baseline'`, `justify`: `'start' | 'center' | 'end' | 'between'`, `wrap` default `true`, `flex`, `span`). Pass `wrap={false}` for fixed-visual + text rows.
-- **`Column`**: vertical flex (`gap`, `align`, `justify`, `flex`, `span`).
-- **`Divider`**: horizontal hairline separator.
-- **`Spacer`**: expands (`flex: 1`, optional `size` minimum px) to push siblings apart.
+- **`Card`**: `ContainerStyleProps & { title?: string; subtitle?: string; caption?: string }`
+- **`Grid`**: `{ cols?: number /* 1..6, default 2; collapses <= 420px */; gap?: number; align?: ContainerStyleProps['align'] }`
+- **`Carousel`**: `{ itemWidth?: number | SafeLength /* clamped 80..640px, default 240; maxWidth 88% */; gap?: number /* 0..48, default 12 */; title?: string; subtitle?: string; span?: number }` — each direct or mapped child renders as one horizontal `scroll-snap` slide with prev/next chevron buttons.
+- **`Box`**: `ContainerStyleProps & { variant?: 'subtle' | 'outlined' | 'tinted' | 'plain'; tone?: 'neutral' | 'accent' | 'success' | 'warning' | 'danger'; direction?: 'column' | 'row'; wrap?: boolean }`
+- **`Row`**: `ContainerStyleProps & { wrap?: boolean /* default true */ }`
+- **`Column`**: `ContainerStyleProps`
+- **`Divider`**: `{}`
+- **`Spacer`**: `{ size?: number }`
 
-## `Table`, `Table:Row` & `Table:Cell`
+## `Image` & Workspace Object Chips (`FileRef`, `SessionRef`, `TodayRef`)
 
-Interactive or structured data table built with `@lody/ui` surface tokens. Rows support `onClick` and `selected` for master-detail inspection.
-
-- **`Table`**: `caption`, `compact` (tighter padding), `span`
-- **`Table:Row`**: `header` (places row in `<thead>`), `selected`, `onClick`
-- **`Table:Cell`**: `align` (`'start'` | `'center'` | `'end'`), `width` (px number or CSS string), `header`
-
-```genui
-const EVENTS = [
-  { id: 'EVT-1042', gateway: 'PayCo', status: 'warning', amount: '+120', note: 'Webhook awaiting idempotency confirmation.' },
-  { id: 'EVT-1041', gateway: 'App Store', status: 'success', amount: '+3,200', note: 'Subscription renewal posted to ledger.' },
-]
-const [selectedId, setSelectedId] = useState('EVT-1042')
-const current = EVENTS.find((e) => e.id === selectedId) ?? EVENTS[0]
-
-<Column gap={10}>
-  <Table compact caption="Click a row to inspect details.">
-    <Table:Row header>
-      <Table:Cell>Event</Table:Cell>
-      <Table:Cell>Gateway</Table:Cell>
-      <Table:Cell align="end">Credits</Table:Cell>
-    </Table:Row>
-    {EVENTS.map((ev) => (
-      <Table:Row key={ev.id} selected={ev.id === selectedId} onClick={() => setSelectedId(ev.id)}>
-        <Table:Cell><Text weight="medium">{ev.id}</Text></Table:Cell>
-        <Table:Cell><Badge tone={ev.status}>{ev.gateway}</Badge></Table:Cell>
-        <Table:Cell align="end"><Text tabular>{ev.amount}</Text></Table:Cell>
-      </Table:Row>
-    ))}
-  </Table>
-  <Box variant="subtle">
-    <Text weight="semibold">{current.id}</Text>
-    <Text muted>{current.note}</Text>
-  </Box>
-</Column>
+```ts
+interface ImageProps {
+  src: string; // https://, loopback http://localhost, /session-images/..., /api/..., or base64 data:image/(png|jpeg|gif|webp|avif)
+  alt?: string;
+  caption?: string;
+  aspectRatio?: number | `${number}/${number}` | `${number}:${number}`; // clamped 0.2..5
+  fit?: 'cover' | 'contain'; // defaults to 'cover' when aspectRatio/height is set, else 'contain'
+  width?: SafeLength;
+  height?: SafeLength;
+  maxHeight?: SafeLength; // default '32rem' when unconstrained
+  radius?: SurfaceRadius; // default 'md'
+  border?: SurfaceBorder;
+  onClick?: () => void; // custom click action; when omitted, clicking opens Lody's zoomable lightbox
+  span?: number;
+}
 ```
 
-## `Tabs` & `Tabs:Panel`
+`FileRef`, `SessionRef`, and `TodayRef` work inside ```` ```genui ```` fences and as literal-prop inline tags in ordinary Markdown prose and GFM table cells (degrading to inert `<span>` in readonly share views or when targets fail validation):
 
-Segmented tab strip switching parallel panels (uncontrolled via `defaultValue`, or controlled via `value` + `onChange`).
+```ts
+interface FileRefProps {
+  path: string; // workspace-relative or absolute file path (no non-file URI schemes)
+  line?: number; // 1-based start line
+  endLine?: number; // 1-based end line
+  label?: string; // overridden by plain-text children
+  children?: string;
+}
 
-- **`Tabs`**: `defaultValue`, `value`, `onChange(v)`, `size` (`'small'` | `'medium'` | `'large'`), `stretch`
-- **`Tabs:Panel`**: `value`, `label`, `children`
+interface SessionRefProps {
+  id?: string; // alias: target | sessionId (bare session ID or lody://session/... URI)
+  target?: string;
+  label?: string;
+  children?: string;
+}
 
-```genui
-<Card>
-  <Tabs defaultValue="alpha">
-    <Tabs:Panel value="alpha" label="Alpha">
-      <Text muted>Fast channel: unit tests and smoke check only.</Text>
-    </Tabs:Panel>
-    <Tabs:Panel value="beta" label="Beta">
-      <Text muted>Full E2E journey gate before promotion.</Text>
-    </Tabs:Panel>
-  </Tabs>
-</Card>
+interface TodayRefProps {
+  date?: string; // YYYY-MM-DD
+  focus?: string; // 'day' or '<counter>@<peer>'
+  target?: string; // lody://today/... URI, YYYY-MM-DD, or focus token
+  label?: string;
+  children?: string;
+}
 ```
 
-## `Accordion` & `Accordion:Item`
+## Grounded Citations & External Entity Cards (`Citation`, `SourceCard`)
 
-Collapsible disclosure stack wrapping `@lody/ui` `Accordion`.
+`Citation` works inside ```` ```genui ```` fences and as a literal-prop inline tag in ordinary Markdown prose and GFM table cells. `SourceCard` automatically derives the leading domain label from `href` so displayed hostnames cannot spoof another origin, and validates `image` under the same `Image` safety and readonly-share boundaries:
 
-- **`Accordion`**: `defaultValue` (string or `string[]`), `value`, `onChange`, `multiple` (boolean)
-- **`Accordion:Item`**: `value`, `title` (or `label`), `disabled`, `children`
+```ts
+interface CitationProps {
+  href?: string; // explicit https:// or http:// URL (degrades to inert <span> when omitted/invalid)
+  index?: number | string; // e.g. 1, 'A'
+  label?: string; // defaults to clean hostname of href; overridden by plain-text children
+  title?: string; // optional full source title shown in hover/focus tooltip
+  children?: string;
+}
 
-```genui
-<Card title="Migration Details">
-  <Accordion defaultValue="preflight">
-    <Accordion:Item value="preflight" title="1. Preflight snapshot">
-      <Text muted>Verifies WAL checkpoint and available disk headroom.</Text>
-    </Accordion:Item>
-    <Accordion:Item value="backfill" title="2. Online backfill">
-      <Text muted>Processes 10,000 rows per batch with zero table locks.</Text>
-    </Accordion:Item>
-  </Accordion>
-</Card>
+interface SourceCardProps {
+  title: string;
+  href?: string; // explicit https:// or http:// URL; renders native <a target="_blank"> unless onClick is set
+  source?: string; // publisher/repository qualifier (appended after parsed hostname when href is set)
+  snippet?: string; // alias: description (2-line clamped excerpt)
+  image?: string; // safe image URL or base64 data:image/* thumbnail
+  index?: number | string; // citation number badge matching <Citation index={...} />
+  meta?: string; // alias: publishedAt (e.g. '2026-11', '$249 · In stock')
+  badge?: string;
+  tone?: 'neutral' | 'accent' | 'success' | 'warning' | 'danger';
+  onClick?: () => void;
+  span?: number;
+}
 ```
 
-## `CodeBlock`, `Diff`, `Link`, `List` & Typography
+## Avatars, Keycaps & Floating Disclosures (`Avatar`, `AvatarGroup`, `Kbd`, `Tooltip`, `Popover`)
 
-- **`CodeBlock`**: framed monospace block with header and copy button (`code`, `language`, `title`).
-- **`Diff`**: inline word-level or multi-line diff viewer (`before`, `after`, `title`, `mode`: `'inline'` | `'lines'`, `mono`).
-- **`Link`**: safe external link (`href` must use `https:`, `http:`, or `mailto:`).
-- **`Text`** & **`Span`**: `Text` renders a paragraph (or inline `<span>` with `inline`); `Span` styles inline runs inside `Text` or `List:Item` without line breaks (`muted`, `size`: `'xs' | 'sm' | 'small' | 'md' | 'medium' | 'lg' | 'large' | 'xl'` or positive px number, `weight`, `tone`, `tabular`, `italic`, `underline`, `strikethrough`; `align` on block `Text`).
-- **`List`** & **`List:Item`**: native bulleted (`marker="bullet"`), numbered (`marker="number"`), or unstyled (`marker="none"`) lists with optional `gap` and `span`.
-- **`Code`** / **`Heading`** / **`Badge`** (`onClick` optional) / **`Progress`** / **`Alert`** / **`Icon`**.
+`Avatar` and `Kbd` also work as literal-prop inline tags in ordinary Markdown prose and GFM table cells.
 
-```genui
-<Card title="Key Takeaways">
-  <List marker="bullet" gap={6}>
-    <List:Item><Text><Span weight="semibold">Latency:</Span> p95 dropped by <Span tone="success" tabular>34%</Span>.</Text></List:Item>
-    <List:Item><Text><Span weight="semibold">Cost:</Span> saves <Span tone="accent" tabular>$420 / mo</Span> at current volume.</Text></List:Item>
-  </List>
-</Card>
+```ts
+type AvatarSize = 'mini' | 'small' | 'medium' | 'large' | 'xlarge';
+
+interface AvatarProps {
+  name?: string; // derives 1–2 grapheme initials when fallback is omitted
+  src?: string; // safe image URL; omitted automatically in readonly shares to show initials
+  fallback?: string; // explicit 1–3 char override
+  alt?: string;
+  size?: AvatarSize; // default 'small'
+  shape?: 'circle' | 'tile'; // default 'circle' ('tile' for repos/workspaces/products)
+}
+
+interface AvatarGroupProps {
+  items?: Array<string | { id?: string; name?: string; src?: string; fallback?: string; shape?: 'circle' | 'tile' }>;
+  max?: number; // default 5; renders '+N' overflow counter for remaining items
+  size?: AvatarSize; // default 'small'
+  shape?: 'circle' | 'tile';
+  children?: ReactNode; // <Avatar> elements when items is omitted
+}
+
+interface KbdProps {
+  keys?: string[] | string; // e.g. ['⌘', 'Shift', 'P'] or '⌘+K'
+  size?: 'small' | 'medium'; // default 'small'
+  children?: string; // e.g. <Kbd>Esc</Kbd> or <Kbd>⌘+K</Kbd>
+}
+
+interface TooltipProps {
+  content: ReactNode; // string or catalog JSX shown on hover/focus
+  side?: 'top' | 'bottom' | 'left' | 'right'; // default 'top'
+  align?: 'start' | 'center' | 'end'; // default 'center'
+  children: ReactNode; // trigger text or catalog element
+}
+
+interface PopoverProps {
+  label?: string; // default @lody/ui Button trigger label when trigger is omitted
+  trigger?: ReactNode; // optional custom catalog JSX trigger element
+  title?: string;
+  description?: string;
+  variant?: 'secondary' | 'ghost' | 'primary' | 'destructive' | 'link'; // default 'secondary'
+  size?: 'mini' | 'small' | 'medium' | 'large'; // default 'small'
+  side?: 'top' | 'bottom' | 'left' | 'right'; // default 'bottom'
+  align?: 'start' | 'center' | 'end'; // default 'start'
+  width?: SafeLength;
+  maxWidth?: SafeLength; // default 340
+  children: ReactNode; // floating panel body
+}
 ```
 
-```genui
-const [view, setView] = useState('diff')
-const BEFORE = 'The beta opens Tuesday. Get approval from Design before launch. Invite 50 teams.'
-const AFTER = 'The beta opens Thursday. Get approval from Design and Support before launch. Invite 50 teams.'
+## Compound Data & Disclosure Components
 
-<Card title="Draft Revision">
-  <Column gap={10}>
-    <SegmentedControl value={view} onChange={setView} options={[{ value: 'diff', label: 'Diff' }, { value: 'before', label: 'Original' }, { value: 'after', label: 'Revised' }]} />
-    {view === 'diff' ? <Diff title="Changes" before={BEFORE} after={AFTER} /> : <Box variant="subtle"><Text>{view === 'before' ? BEFORE : AFTER}</Text></Box>}
-  </Column>
-</Card>
+### `Table`, `Table:Row`, `Table:Cell`
+```jsx
+<Table compact caption="Optional footnote" span={2}>
+  <Table:Row header>
+    <Table:Cell>Name</Table:Cell>
+    <Table:Cell align="end" width={96}>Value</Table:Cell>
+  </Table:Row>
+  <Table:Row selected={isSelected} onClick={() => selectRow()}>
+    <Table:Cell>Row A</Table:Cell>
+    <Table:Cell align="end">42</Table:Cell>
+  </Table:Row>
+</Table>
 ```
+
+### `Tabs` & `Tabs:Panel`
+`Tabs` props: `{ value?: string; defaultValue?: string; onChange?: (value: string) => void; size?: 'small' | 'medium' | 'large'; stretch?: boolean }`.
+```jsx
+<Tabs defaultValue="a">
+  <Tabs:Panel value="a" label="Tab A">...</Tabs:Panel>
+  <Tabs:Panel value="b" label="Tab B">...</Tabs:Panel>
+</Tabs>
+```
+
+### `Accordion` & `Accordion:Item`
+`Accordion` props: `{ value?: string | string[]; defaultValue?: string | string[]; onChange?: (next: string | string[]) => void; multiple?: boolean }`.
+```jsx
+<Accordion defaultValue="s1">
+  <Accordion:Item value="s1" title="Section 1" disabled={false}>...</Accordion:Item>
+</Accordion>
+```
+
+## Content, Feedback & Typography
+
+- **`Text`**: `{ inline?: boolean; muted?: boolean; size?: 'xs' | 'sm' | 'small' | 'md' | 'medium' | 'lg' | 'large' | 'xl' | number; weight?: 'normal' | 'medium' | 'semibold' | 'bold' | number; tone?: 'muted' | 'accent' | 'success' | 'warning' | 'danger'; align?: 'start' | 'center' | 'end'; tabular?: boolean; italic?: boolean; underline?: boolean; strikethrough?: boolean }`
+- **`Span`**: inline run accepting the same styling props as `Text` (except `inline` and `align`).
+- **`Heading`**: `{ level?: 1 | 2 | 3 | 4 | 5 | 6 /* default 3 */; align?: 'start' | 'center' | 'end' }`
+- **`List`** & **`List:Item`**: `List` takes `{ marker?: 'bullet' | 'number' | 'none'; gap?: number; span?: number }`; children are `<List:Item>...</List:Item>`.
+- **`Code`**: `{ children?: ReactNode }` — inline monospace span.
+- **`CodeBlock`**: `{ code?: string; language?: string; title?: string; children?: string }`
+- **`Diff`**: `{ before: string; after: string; title?: string; mode?: 'inline' | 'lines'; mono?: boolean }`
+- **`Link`**: `{ href: string /* https:, http:, or mailto: only */; children?: ReactNode }`
+- **`Badge`**: `{ tone?: 'neutral' | 'success' | 'warning' | 'danger' | 'running'; onClick?: () => void; children?: ReactNode }` (also inline in Markdown with literal props)
+- **`Icon`**: `{ name: string /* kebab-case Lucide icon name */; size?: number /* default 14 */; color?: 'accent' | 'success' | 'warning' | 'danger' }` (also inline in Markdown)
+- **`Progress`**: `{ value?: number | null; max?: number /* default 100 */; label?: string; showValue?: boolean; tone?: 'running' | 'neutral' | 'success' | 'warning' | 'danger' }` (also inline in Markdown)
+- **`Alert`**: `{ tone?: 'neutral' | 'success' | 'warning' | 'danger'; title?: string; children?: ReactNode }`

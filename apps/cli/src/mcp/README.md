@@ -168,7 +168,7 @@ annotations. `lody-mcp-server.test.ts` guards the exact published names and the 
 
 The built-in `lody` server publishes the
 [Skills extension](https://skills.extensions.modelcontextprotocol.io/) from
-[one bundled catalog](skills/server.ts) covering `lody-automations`, `genui`, and `lody`.
+[one bundled catalog](skills/server.ts) covering `lody-automations`, `lody-connectors`, `genui`, and `lody`.
 `skills/list` and `skills/get` return
 frontmatter and complete file manifests with SHA-256 digests and UTF-8 byte lengths.
 `resources/read` returns individual files. The App's modern HTTP handler advertises
@@ -194,7 +194,13 @@ The [ACP startup owner](../agent/agent-client.ts) passes the built-in server thr
 standard `mcpServers`, using the existing HTTP or stdio transport. The Agent owns
 its MCP connection and Skills extension consumption. ACP carries no additional skill
 metadata; Lody does not open a second client, install local snapshots, modify native
-plugin configuration or inject the guide into prompts.
+plugin configuration or inject skill bodies into prompts. Because `genui` is emitted
+as assistant Markdown with no published MCP tool in `tools/list`, and external ACP
+runtimes often neither call `skills/list` at startup nor surface MCP `instructions`
+eagerly, the first prompt of an ACP session (`firstAcpTurn`) carries one owner-approved
+pointer sentence (`LODY_GENUI_INSTRUCTIONS`) naming the standard
+`skill://genui/SKILL.md` MCP resource for in-chat interactive or visual answers
+([decision](../../../../.agents/notes/implemented/feature/2027-01-01-genui-first-turn-discovery.md)).
 
 Automatic summary discovery requires an MCP host implementing the Skills extension.
 Supporting MCP tools or ACP alone does not establish that support. Hosts without the

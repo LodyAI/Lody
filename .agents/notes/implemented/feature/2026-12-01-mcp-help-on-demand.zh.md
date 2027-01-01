@@ -15,8 +15,8 @@ Translation: current
 
 ## 决定
 
-- **规则（owner 于 2026-12-01 批准，每个位置一句）。** `LODY_HELP_INSTRUCTIONS`：“Before first using lody_session_create, lody_session_chat or lody_automation in this conversation, read its lody_help({command}); for other Lody commands, read help when their rules are unclear or a call fails, and add detail:"full" for the complete signature.” 名单来自 `LODY_HELP_FIRST_COMMANDS`，测试要求其中每个名称都已发布。这三个命令承载 schema 无法表达的语义：目录放置、引导忙碌中的 turn，以及 automation 条件。
-- **位置（owner 于 2026-12-01 批准）。** 这句话保留在 server instructions 中。携带它和已批准 PR 关联句（[操作工具](2026-11-21-mcp-action-tools.zh.md)）的提示提醒，现在只附加在 ACP 会话的第一条提示中（`firstAcpTurn`，依据是尚未存储 ACP 会话 id）。在每条提示中重复“压缩后重新读取”正是重读的原因。
+- **规则（owner 于 2026-12-01 批准，每个位置一句）。** `LODY_HELP_INSTRUCTIONS`：“Before first using lody_session_create or lody_automation in this conversation, read its lody_help({command}); for other Lody commands, read help when their rules are unclear or a call fails, and add detail:"full" for the complete signature.”（`lody_session_chat` 最初也在名单中，队列模式成为默认值后移出。）名单来自 `LODY_HELP_FIRST_COMMANDS`，测试要求其中每个名称都已发布。这些命令承载 schema 无法表达的语义：目录放置以及 automation 条件。
+- **位置（owner 于 2026-12-01 批准）。** 这句话保留在 server instructions 中。携带它、GenUI 资源发现指引（[GenUI 首轮发现与行为契约](2027-01-01-genui-first-turn-discovery.zh.md)）和已批准 PR 关联句（[操作工具](2026-11-21-mcp-action-tools.zh.md)）的提示提醒，只附加在 ACP 会话的第一条提示中（`firstAcpTurn`，依据是尚未存储 ACP 会话 id）。在每条提示中重复“压缩后重新读取”正是重读的原因。
 - **`lody_help` 描述（owner 于 2026-12-01 批准）。** “Command semantics on demand; detail:"full" adds the complete signature; section:"batch"/"legacy" read those parts.”
 - **帮助形式。** 默认回复返回命令描述、目录剥离的嵌套字段说明（`fields`，按路径列出）和小节名称；对操作工具，则返回每个操作的描述和一行字段摘要。`detail: "full"` 另加 TypeScript 风格的签名。`section` 返回批量或 legacy 说明，以及带该标记字段的签名。批量说明和 legacy wait 说明已从 create/chat 的描述中移入这些小节。
 - **单一来源。** Zod 仍是校验器，也是唯一的 schema。`tool-signature.ts` 根据 Zod 的 JSON 输出渲染帮助：带标题的 schema（`WorkContext`、`CreateItem`）只写一次，单独的 `>=1` 下界以及已由 `format` 表达的 pattern 会被省略。字段元数据 `HELP_SECTION_KEY` 和 `CATALOG_COLLAPSE_KEY` 标记 legacy、批量和折叠字段。覆盖测试要求每条字段描述都能通过目录、默认帮助或某个小节读到。
