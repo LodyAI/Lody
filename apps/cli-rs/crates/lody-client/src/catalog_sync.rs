@@ -158,6 +158,38 @@ pub(crate) async fn scan_flock_room_all(
     scan_flock_room_prefix(repo_client, workspace_id, room, None).await
 }
 
+/// Checks whether `room` contains at least one live row using a single-row
+/// `FlockScanPage` RPC without scanning the entire room.
+pub(crate) async fn flock_room_non_empty(
+    repo_client: &RepoClient,
+    workspace_id: &WorkspaceId,
+    room: RoomKey,
+) -> PortResult<bool> {
+    match repo_client
+        .raw_call(ClientRequest::FlockScanPage {
+            namespace: workspace_id.0.clone(),
+            room,
+            query: FlockScanQuery {
+                limit: Some(1),
+                ..FlockScanQuery::default()
+            },
+            budget: FlockReadBudget {
+                max_rows: 1,
+                max_bytes: FLOCK_SCAN_MAX_BYTES,
+            },
+            cursor: None,
+        })
+        .await
+    {
+        Ok(RpcResult::FlockPage { page, .. }) => Ok(page.entries.iter().any(|e| !e.deleted)),
+        Ok(other) => Err(PortError::new(
+            PortErrorKind::Internal,
+            format!("expected flock_page from non-empty check, got {other:?}"),
+        )),
+        Err(err) => Err(map_client_err(err)),
+    }
+}
+
 pub(crate) fn map_to_flock_rows(rows: &FlockRowMap) -> Vec<FlockRow> {
     rows.values()
         .map(|(k, v)| FlockRow {

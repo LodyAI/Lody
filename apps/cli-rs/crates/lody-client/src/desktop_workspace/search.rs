@@ -497,6 +497,9 @@ async fn readable_legacy_session_ids(
     ns: &Namespace,
     ws: &WorkspaceId,
 ) -> PortResult<HashSet<String>> {
+    if let Some(allowed) = window.readable_legacy_session_ids_for_search(ws).await? {
+        return Ok(allowed);
+    }
     let mut allowed = window.readable_session_ids(ws).await?;
     if allowed.is_empty() {
         return Ok(allowed);

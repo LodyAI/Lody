@@ -381,7 +381,7 @@ function buildParityEntries(args: {
         cacheCreationInputTokens: 12,
         reasoningOutputTokens: 34
       },
-      fileDiff: [{ path: 'src/parser.ts', additions: 14, deletions: 3 }],
+      fileDiff: [{ filePath: 'src/parser.ts', add: 14, del: 3 }],
       items: [
         { type: 'thought', text: 'Checking edge cases in lexer before editing.' },
         { type: 'text', text: 'I found the parsing bug and ran verification.' },
@@ -393,7 +393,15 @@ function buildParityEntries(args: {
           status: 'completed',
           rawInput: { file: 'src/parser.ts', line: 42 },
           rawOutput: { ok: true, patchedLines: 14 },
-          content: [{ type: 'text', text: 'Patched parser token boundary handling.' }],
+          content: [
+            { type: 'text', text: 'Patched parser token boundary handling.' },
+            {
+              type: 'diff',
+              path: 'src/parser.ts',
+              oldText: 'const limit = 10;\n',
+              newText: 'const limit = 24;\n'
+            }
+          ],
           locations: [{ path: 'src/parser.ts', line: 42 }]
         },
         {
@@ -411,6 +419,21 @@ function buildParityEntries(args: {
               { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' }
             ],
             outcome: { outcome: 'selected', optionId: 'allow_once' }
+          }
+        },
+        {
+          type: 'tool_call',
+          toolCallId: 'tc-parity-perm-pending',
+          title: 'Run pnpm deploy',
+          kind: 'execute',
+          status: 'pending',
+          rawInput: { command: 'pnpm deploy --dry-run' },
+          permissionRequest: {
+            requestId: 'perm-parity-pending-1',
+            options: [
+              { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+              { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' }
+            ]
           }
         },
         {
@@ -599,9 +622,17 @@ async function extractParitySnapshot(page: Page): Promise<Record<string, unknown
         assistantText: hasNeedle('I found the parsing bug and ran verification.'),
         thought: hasNeedle('Checking edge cases in lexer before editing.'),
         toolCallEditTitle: hasNeedle('Edit src/parser.ts'),
-        toolCallOutput: hasNeedle('Patched parser token boundary handling.'),
-        permissionTitle: hasNeedle('Run pnpm test'),
-        permissionSummary: hasNeedle('42 passed'),
+        toolCallEditRawInput: hasNeedle('line') && hasNeedle('42'),
+        toolCallEditDiff: hasNeedle('const limit = 10') && hasNeedle('const limit = 24'),
+        toolCallEditOutput: hasNeedle('Patched parser token boundary handling.'),
+        permissionApprovedTitle: hasNeedle('Run pnpm test'),
+        permissionApprovedCommand: hasNeedle('pnpm test'),
+        permissionApprovedSummary: hasNeedle('42 passed'),
+        permissionApprovedOutcome: hasNeedle('Allow once') || hasNeedle('Permission Approved'),
+        permissionPendingTitle: hasNeedle('Run pnpm deploy'),
+        permissionPendingCommand: hasNeedle('pnpm deploy --dry-run'),
+        permissionPendingStatus:
+          hasNeedle('Waiting for your answer') || hasNeedle('Waiting for the author'),
         subtaskTitle: hasNeedle('Audit edge cases'),
         subtaskSummary: hasNeedle('No regressions detected in 18 edge cases.'),
         fileDiffCard: hasNeedle('parser.ts') && hasNeedle('+14') && hasNeedle('-3'),
@@ -1263,6 +1294,7 @@ test('main desktop cloud scale: 2000 sessions, 10k-message Roost, live stream, a
     await record('open_large_roost', openStart, {
       lastTurnNeedle,
       seekStats: openSeekStats,
+      slowRpcs: extractSlowRpcs(openTrace),
       forbiddenFallbacks: openForbidden
     })
     expect(openForbidden).toEqual([])
@@ -1321,6 +1353,7 @@ test('main desktop cloud scale: 2000 sessions, 10k-message Roost, live stream, a
     const sendButton = page.getByTestId('composer-send')
     const stopButton = page.getByTestId('composer-stop')
     let sendError: string | null = null
+    let optimisticVisibleMs: number | null = null
     let sendViewportTail = ''
     let acpEventsAfterSend: unknown[] = []
     const acpBeforeSend = (await readFile(server.acpEventLogPath, 'utf8').catch(() => ''))
@@ -1329,7 +1362,14 @@ test('main desktop cloud scale: 2000 sessions, 10k-message Roost, live stream, a
     try {
       await composer.fill(`[MARK:${streamToken}] [SCRIPTED:HOLD:${holdBarrier}]`)
       await expect(sendButton).toBeEnabled({ timeout: 20000 })
+      const clickAt = performance.now()
       await sendButton.click()
+      await expect(
+        viewport.getByText(`[MARK:${streamToken}]`, { exact: false }).first()
+      ).toBeVisible({
+        timeout: 15000
+      })
+      optimisticVisibleMs = Math.round(performance.now() - clickAt)
 
       await expect
         .poll(() => existsSync(join(holdBarrier, 'entered')), { timeout: 25000 })
@@ -1371,66 +1411,118 @@ test('main desktop cloud scale: 2000 sessions, 10k-message Roost, live stream, a
       .map((r) => r.fields ?? {})
     await record('send_and_stream_large_roost', sendStart, {
       ok: sendError === null,
+      optimisticVisibleMs,
       ...(sendError ? { sendError, sendViewportTail, acpEventsAfterSend } : {}),
       portErrors: sendPortErrors,
+      slowRpcs: extractSlowRpcs(sendTrace),
       methods: Array.from(new Set(parseRpcCompleted(sendTrace).map((e) => e.method))).sort(),
       forbiddenFallbacks: sendForbidden
     })
     expect(sendForbidden).toEqual([])
 
     // --- 9. Content parity comparison: Roost (canonical) vs Loro (legacy) ---
+    const clickIfCollapsed = async (
+      locator: ReturnType<Page['locator']>,
+      p: Page,
+      waitMs = 250
+    ) => {
+      const count = await locator.count().catch(() => 0)
+      for (let i = 0; i < count; i += 1) {
+        const el = locator.nth(i)
+        if (!(await el.isVisible().catch(() => false))) continue
+        const expanded = await el
+          .evaluate((node) => {
+            const btn = node.closest('button, [aria-expanded]')
+            return btn?.getAttribute('aria-expanded') ?? null
+          })
+          .catch(() => null)
+        if (expanded === 'true') continue
+        await el.click({ force: true }).catch(() => undefined)
+        await p.waitForTimeout(waitMs)
+      }
+    }
+
     const expandAllDisclosures = async (p: Page) => {
       const vp = p.locator('[data-conversation-scroll-engine]')
-      const finishedBtn = vp.getByText('Finished working', { exact: false }).first()
+      const finishedBtn = vp.getByText('Finished working', { exact: false })
       for (let attempt = 0; attempt < 3; attempt += 1) {
-        if (await finishedBtn.isVisible().catch(() => false)) {
-          await finishedBtn.click({ force: true })
-          await p.waitForTimeout(400)
-          if (
-            await vp
-              .getByText('I found the parsing bug', { exact: false })
-              .isVisible()
-              .catch(() => false)
-          ) {
-            break
-          }
+        await clickIfCollapsed(finishedBtn, p, 400)
+        if (
+          await vp
+            .getByText('Edit src/parser.ts', { exact: false })
+            .first()
+            .isVisible()
+            .catch(() => false)
+        ) {
+          break
         }
       }
       for (const label of [
         'Thought',
         'Ran 1 command',
+        'Ran 2 commands',
         '1 task',
         'Edit src/parser.ts',
         'Run pnpm test',
+        'Run pnpm deploy',
         'Audit edge cases'
       ]) {
-        const inner = vp.getByText(label, { exact: false }).first()
-        if (await inner.isVisible().catch(() => false)) {
-          await inner.click({ force: true }).catch(() => undefined)
-          await p.waitForTimeout(200)
-        }
+        await clickIfCollapsed(vp.getByText(label, { exact: false }), p, 200)
       }
-      await p.waitForTimeout(300)
+      // Also expand any remaining collapsed disclosure buttons inside the first assistant turn,
+      // skipping action-bar menus (e.g., Fork dropdown) and Turn configuration popovers.
+      await p.evaluate(() => {
+        const vpEl = document.querySelector('[data-conversation-scroll-engine]')
+        if (!vpEl) return
+        const buttons = Array.from(vpEl.querySelectorAll('button[aria-expanded="false"]'))
+        for (const btn of buttons) {
+          if (btn.getAttribute('aria-label') === 'Turn configuration') continue
+          if (btn.getAttribute('aria-haspopup') === 'menu') continue
+          if (btn.closest('[data-assistant-turn-actions]')) continue
+          ;(btn as HTMLButtonElement).click()
+        }
+      })
+      await p.waitForTimeout(400)
     }
 
     const inspectInfoPopover = async (p: Page) => {
-      const vp = p.locator('[data-conversation-scroll-engine]')
-      const infoBtn = vp
-        .locator(
-          'button[aria-label*="info" i], button[title*="info" i], button[aria-label*="detail" i], button[aria-label*="usage" i]'
-        )
-        .first()
-      if (!(await infoBtn.isVisible().catch(() => false))) return { opened: false, text: '' }
-      await infoBtn.click({ force: true }).catch(() => undefined)
-      await p.waitForTimeout(250)
-      const bodyText = await p.evaluate(() => {
-        const pop = document.querySelector(
-          '[role="dialog"], [data-radix-popper-content-wrapper], [data-floating-ui-portal]'
-        )
-        return pop?.textContent ?? ''
-      })
       await p.keyboard.press('Escape').catch(() => undefined)
-      return { opened: bodyText.length > 0, text: bodyText.slice(0, 600) }
+      await p.waitForTimeout(100)
+      const vp = p.locator('[data-conversation-scroll-engine]')
+      const infoButtons = vp.locator('button[aria-label="Turn configuration"]')
+      const count = await infoButtons.count().catch(() => 0)
+      const popovers: Array<{ index: number; opened: boolean; text: string }> = []
+      for (let i = 0; i < count; i += 1) {
+        const btn = infoButtons.nth(i)
+        await btn.scrollIntoViewIfNeeded().catch(() => undefined)
+        const container = btn.locator('xpath=ancestor::div[@data-assistant-turn-actions][1]/..')
+        await container.hover({ force: true }).catch(() => undefined)
+        await p.waitForTimeout(150)
+        await btn.click({ force: true }).catch(() => undefined)
+        let bodyText = ''
+        for (let attempt = 0; attempt < 6; attempt += 1) {
+          await p.waitForTimeout(150)
+          bodyText = await p.evaluate(() => {
+            const candidates = Array.from(
+              document.querySelectorAll(
+                '[role="dialog"], [data-radix-popper-content-wrapper], [data-floating-ui-portal], [data-base-ui-portal], [data-slot="popover-content"]'
+              )
+            )
+            for (const el of candidates) {
+              const t = el.textContent?.trim() ?? ''
+              if (t.includes('Turn configuration') || t.includes('Tokens') || t.includes('Input')) {
+                return t
+              }
+            }
+            return candidates.map((c) => c.textContent?.trim() ?? '').find(Boolean) ?? ''
+          })
+          if (bodyText.length > 0) break
+        }
+        await p.keyboard.press('Escape').catch(() => undefined)
+        await p.waitForTimeout(150)
+        popovers.push({ index: i, opened: bodyText.length > 0, text: bodyText.slice(0, 800) })
+      }
+      return { buttonCount: count, popovers }
     }
 
     const roostParityStart = performance.now()

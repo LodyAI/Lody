@@ -37,7 +37,9 @@ use loro_repo_client::loro_repo_types::{FlockOp, RoomKey, TxId, WireValue, Write
 use loro_repo_client::{DocHandle, Namespace, ReadMode};
 use serde_json::Value;
 
-use crate::catalog_sync::{WorkspaceCatalogCoordinator, map_to_flock_rows, scan_flock_room_all};
+use crate::catalog_sync::{
+    WorkspaceCatalogCoordinator, map_to_flock_rows, scan_flock_room_all, scan_flock_room_prefix,
+};
 use crate::commands::is_precondition_failed;
 use crate::error::map_client_err;
 use crate::port::{ConnectivityMode, WorkspaceRolePolicy};
@@ -424,50 +426,70 @@ pub(super) async fn apply_doc_patch_cas(
     }
 }
 
+/// Loads the `["e", doc_id]` and `["m", doc_id]` rows for one or more `:meta`
+/// docs at a single consistent `room_tx_id` without scanning unrelated docs.
+pub(crate) async fn load_meta_docs_cas_with_client(
+    repo_client: &loro_repo_client::RepoClient,
+    ws: &WorkspaceId,
+    doc_ids: &[&str],
+) -> PortResult<(TxId, Vec<lody_mobile_projection::FlockRow>)> {
+    for _attempt in 0..8 {
+        let mut expected_tx: Option<TxId> = None;
+        let mut combined = BTreeMap::new();
+        let mut mismatch = false;
+        'docs: for doc_id in doc_ids {
+            for tag in ["e", "m"] {
+                let prefix = crate::rooms::flock_key(&[tag, doc_id]);
+                let scan =
+                    scan_flock_room_prefix(repo_client, ws, RoomKey::meta(), Some(prefix)).await?;
+                match expected_tx {
+                    None => expected_tx = Some(scan.room_tx_id),
+                    Some(prev) if prev != scan.room_tx_id => {
+                        mismatch = true;
+                        break 'docs;
+                    }
+                    Some(_) => {}
+                }
+                combined.extend(scan.rows);
+            }
+        }
+        if mismatch {
+            continue;
+        }
+        let tx_id = expected_tx.unwrap_or(TxId(0));
+        return Ok((tx_id, map_to_flock_rows(&combined)));
+    }
+    Err(PortError::new(
+        PortErrorKind::Conflict,
+        "meta_doc_load_cas_retry_exhausted",
+    ))
+}
+
+pub(crate) async fn load_meta_docs_cas(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    doc_ids: &[&str],
+) -> PortResult<(TxId, Vec<lody_mobile_projection::FlockRow>)> {
+    load_meta_docs_cas_with_client(runtime.repo_client(), ws, doc_ids).await
+}
+
 pub(crate) async fn load_session_meta_fields_cas(
     runtime: &LodyClientRuntime,
     ws: &WorkspaceId,
     sid: &SessionId,
 ) -> PortResult<(TxId, BTreeMap<String, Value>)> {
     let doc_id = session_doc_id(sid);
-    let e_prefix = crate::rooms::flock_key(&["e", &doc_id]);
-    let m_prefix = crate::rooms::flock_key(&["m", &doc_id]);
-    for _attempt in 0..8 {
-        let e_scan = crate::catalog_sync::scan_flock_room_prefix(
-            runtime.repo_client(),
-            ws,
-            RoomKey::meta(),
-            Some(e_prefix.clone()),
-        )
-        .await?;
-        let m_scan = crate::catalog_sync::scan_flock_room_prefix(
-            runtime.repo_client(),
-            ws,
-            RoomKey::meta(),
-            Some(m_prefix.clone()),
-        )
-        .await?;
-        if e_scan.room_tx_id != m_scan.room_tx_id {
-            continue;
-        }
-        let mut combined = e_scan.rows;
-        combined.extend(m_scan.rows);
-        let meta_rows = map_to_flock_rows(&combined);
-        if !session_present(&meta_rows, &doc_id) {
-            return Err(PortError::new(
-                PortErrorKind::NotFound,
-                format!("session_not_found: {}", sid.0),
-            ));
-        }
-        let fields: BTreeMap<String, Value> = doc_fields_from_meta(&meta_rows, &doc_id)
-            .into_iter()
-            .collect();
-        return Ok((m_scan.room_tx_id, fields));
+    let (room_tx_id, meta_rows) = load_meta_docs_cas(runtime, ws, &[&doc_id]).await?;
+    if !session_present(&meta_rows, &doc_id) {
+        return Err(PortError::new(
+            PortErrorKind::NotFound,
+            format!("session_not_found: {}", sid.0),
+        ));
     }
-    Err(PortError::new(
-        PortErrorKind::Conflict,
-        "session_meta_load_cas_retry_exhausted",
-    ))
+    let fields: BTreeMap<String, Value> = doc_fields_from_meta(&meta_rows, &doc_id)
+        .into_iter()
+        .collect();
+    Ok((room_tx_id, fields))
 }
 
 /// Loads session `:meta` fields for `sid`, performing a strict bounded remote pull of
@@ -602,7 +624,9 @@ pub(crate) async fn read_machine_acp_capability(
             .and_then(|r| r.value.clone())
     };
     let mf_room = RoomKey::flock(machine_flock_id(ws, &MachineId(machine_id.to_string())));
-    if let Ok(scan) = scan_flock_room_all(runtime.repo_client(), ws, mf_room).await {
+    let prefix = crate::rooms::flock_key(&["acpCapability"]);
+    if let Ok(scan) = scan_flock_room_prefix(runtime.repo_client(), ws, mf_room, Some(prefix)).await
+    {
         let rows = map_to_flock_rows(&scan.rows);
         if let Some(cap) = find_in_rows(&rows) {
             return Some(cap);

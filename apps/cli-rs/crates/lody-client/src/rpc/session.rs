@@ -46,7 +46,7 @@ use super::turns::load_session_meta_for_write;
 use super::turns_helpers::resolve_turn_quota_reason;
 use super::{
     S3_S4_CAS_RETRIES, batch_session_meta_cas, best_effort_feature_rpc, decode_params,
-    encode_result, load_session_meta_fields_strict, now_epoch_ms, now_iso,
+    encode_result, load_meta_docs_cas, load_session_meta_fields_strict, now_epoch_ms, now_iso,
     read_machine_acp_capability, read_machine_doc_fields, require_user_id, require_writable,
     resolve_s1_ctx, resolve_s2_ctx, trimmed_str, upsert_meta_fields_cas,
     validate_non_empty_session_id,
@@ -1939,9 +1939,9 @@ async fn schedule_edit_target(
             time_zone: "UTC".to_string(),
         });
     };
-    let scan = scan_flock_room_all(runtime.repo_client(), ws, RoomKey::meta()).await?;
-    let meta_rows = map_to_flock_rows(&scan.rows);
     let machine_id = text_of(&document.definition["machineId"]);
+    let machine_doc_id = format!("machine-{machine_id}");
+    let (_, meta_rows) = load_meta_docs_cas(runtime, ws, &[&machine_doc_id]).await?;
     let (host_owner, zone) = schedule_machine(&meta_rows, machine_id);
     let is_owner = document.definition["ownerId"] == user_id && row["ownerId"] == user_id;
     let landed = document
@@ -2110,9 +2110,8 @@ async fn create_proposed_schedule(
     let (Some(title), Some(prompt), Some(rule)) = (title, prompt, rule) else {
         return Err(proposal_error("proposal_unavailable"));
     };
-    let scan = scan_flock_room_all(runtime.repo_client(), ws, RoomKey::meta()).await?;
-    let meta_rows = map_to_flock_rows(&scan.rows);
     let session_room = format!("session-{session_id}");
+    let (_, meta_rows) = load_meta_docs_cas(runtime, ws, &[&session_room]).await?;
     if !session_present(&meta_rows, &session_room) {
         return Err(proposal_error("proposal_unavailable"));
     }
@@ -2154,7 +2153,9 @@ async fn create_proposed_schedule(
         .and_then(|r| r.value.clone())
         .filter(|v| v["machineId"] == machine_id.as_str())
         .ok_or_else(|| proposal_error("schedule_target_unavailable"))?;
-    let (host_owner, zone) = schedule_machine(&meta_rows, &machine_id);
+    let machine_doc_id = format!("machine-{machine_id}");
+    let (_, machine_rows) = load_meta_docs_cas(runtime, ws, &[&machine_doc_id]).await?;
+    let (host_owner, zone) = schedule_machine(&machine_rows, &machine_id);
     if host_owner != user_id {
         return Err(proposal_error("schedule_not_owner"));
     }
