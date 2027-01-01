@@ -354,7 +354,7 @@ impl MockMetaHarness {
                                 let entries = map.values().map(|e| FlockEntry { key: e.key.clone(), value: e.value.clone() }).collect();
                                 ServerMessage::Ok { req_id: env.req_id, data: RpcResult::FlockEntries { tx_id: tx, room_tx_id: tx, entries } }
                             }
-                            ClientRequest::FlockScanPage { room, .. } => {
+                            ClientRequest::FlockScanPage { room, query, .. } => {
                                 let should_fail = room == RoomKey::meta()
                                     && !allow_srv.swap(false, Ordering::SeqCst)
                                     && fail_srv.load(Ordering::SeqCst);
@@ -364,7 +364,18 @@ impl MockMetaHarness {
                                     let st = st_srv.lock();
                                     let (tx, entries) = if room == RoomKey::meta() {
                                         scans_srv.fetch_add(1, Ordering::SeqCst);
-                                        (st.meta_tx, st.meta.values().cloned().collect::<Vec<_>>())
+                                        let entries = st
+                                            .meta
+                                            .values()
+                                            .filter(|entry| {
+                                                query.prefix.as_ref().is_none_or(|p| {
+                                                    entry.key.len() >= p.len()
+                                                        && entry.key[..p.len()] == p[..]
+                                                })
+                                            })
+                                            .cloned()
+                                            .collect::<Vec<_>>();
+                                        (st.meta_tx, entries)
                                     } else {
                                         (TxId(2), st.ws.values().cloned().collect::<Vec<_>>())
                                     };
@@ -1405,4 +1416,184 @@ async fn load_meta_docs_cas_retries_on_tx_mismatch_and_non_empty_uses_limit_one(
     );
     assert_eq!(seen_calls.load(Ordering::SeqCst), 5);
     srv_task.abort();
+}
+
+#[tokio::test]
+async fn flush_session_after_mutation_never_clobbers_newer_delta_and_guards_intermediate_delta() {
+    use crate::rooms::{flock_key, wire_value_from_json};
+    use lody_mobile_projection::doc_fields_from_meta;
+    use serde_json::json;
+
+    let w = |v: &Value| wire_value_from_json(v).expect("wire");
+    let h = MockMetaHarness::start("ws-flush-race", |st| {
+        MockRooms::put(&mut st.meta, &["e", "session-s1"], json!(true));
+        MockRooms::put(&mut st.meta, &["m", "session-s1", "title"], json!("Init"));
+        MockRooms::put(&mut st.meta, &["e", "session-s2"], json!(true));
+        MockRooms::put(
+            &mut st.meta,
+            &["m", "session-s2", "title"],
+            json!("S2 Init"),
+        );
+    })
+    .await;
+
+    let initial_tx = h.coord.data.lock().meta.tx_id().expect("ready tx");
+    // (a) Read returns tx = initial_tx + 1 ("Stale Read"), while a newer delta at initial_tx + 3
+    // lands between the read and applying it ("Newer Delta", archived = true).
+    let stale_tx = TxId(initial_tx.0 + 1);
+    let newer_tx = TxId(initial_tx.0 + 3);
+    {
+        let mut st = h.srv_state.lock();
+        st.meta_tx = stale_tx;
+        MockRooms::put(
+            &mut st.meta,
+            &["m", "session-s1", "title"],
+            json!("Stale Read"),
+        );
+    }
+    let coord_for_hook = Arc::clone(&h.coord);
+    h.coord
+        .flush_session_after_mutation_inner(
+            &SessionId("s1".into()),
+            Some(Box::new(move || {
+                coord_for_hook
+                    .apply_meta_delta(FlockStateDelta {
+                        tx_id: newer_tx,
+                        room_tx_id: newer_tx,
+                        entries: vec![
+                            FlockStateEntry {
+                                key: flock_key(&["m", "session-s1", "title"]),
+                                value: w(&json!("Newer Delta")),
+                                deleted: false,
+                            },
+                            FlockStateEntry {
+                                key: flock_key(&["m", "session-s1", "archived"]),
+                                value: w(&json!(true)),
+                                deleted: false,
+                            },
+                        ],
+                        origin: None,
+                    })
+                    .expect("apply newer delta");
+            })),
+        )
+        .await
+        .expect("flush succeeds");
+
+    let snap = h.coord.snapshot();
+    let fields = doc_fields_from_meta(&snap.meta_rows, "session-s1");
+    assert_eq!(
+        fields.get("title").and_then(Value::as_str),
+        Some("Newer Delta"),
+        "stale read must not overwrite newer delta title"
+    );
+    assert_eq!(
+        fields.get("archived").and_then(Value::as_bool),
+        Some(true),
+        "stale read must not drop newer delta archived flag"
+    );
+    assert_eq!(h.coord.data.lock().meta.tx_id(), Some(newer_tx));
+
+    // (b) Read returns read_tx > current baseline (newer_tx + 4) for session-s1,
+    // then an intermediate delta (newer_tx + 2) arrives for both session-s1 and session-s2.
+    // session-s1 must keep read_tx state; session-s2 must advance to the intermediate delta.
+    let inter_tx = TxId(newer_tx.0 + 2);
+    let ahead_tx = TxId(newer_tx.0 + 4);
+    {
+        let mut st = h.srv_state.lock();
+        st.meta_tx = ahead_tx;
+        MockRooms::put(
+            &mut st.meta,
+            &["m", "session-s1", "title"],
+            json!("Ahead Tx"),
+        );
+    }
+    h.coord
+        .flush_session_after_mutation(&SessionId("s1".into()))
+        .await
+        .expect("ahead flush succeeds");
+    assert_eq!(
+        doc_fields_from_meta(&h.coord.snapshot().meta_rows, "session-s1")
+            .get("title")
+            .and_then(Value::as_str),
+        Some("Ahead Tx")
+    );
+    // Baseline tx must NOT jump ahead to ahead_tx so sibling deltas are preserved.
+    assert_eq!(h.coord.data.lock().meta.tx_id(), Some(newer_tx));
+
+    assert!(
+        h.coord
+            .apply_meta_delta(FlockStateDelta {
+                tx_id: inter_tx,
+                room_tx_id: inter_tx,
+                entries: vec![
+                    FlockStateEntry {
+                        key: flock_key(&["m", "session-s1", "title"]),
+                        value: w(&json!("Intermediate S1")),
+                        deleted: false,
+                    },
+                    FlockStateEntry {
+                        key: flock_key(&["m", "session-s2", "title"]),
+                        value: w(&json!("Intermediate S2")),
+                        deleted: false,
+                    },
+                ],
+                origin: None,
+            })
+            .expect("apply intermediate delta")
+    );
+    let snap2 = h.coord.snapshot();
+    assert_eq!(
+        doc_fields_from_meta(&snap2.meta_rows, "session-s1")
+            .get("title")
+            .and_then(Value::as_str),
+        Some("Ahead Tx"),
+        "intermediate delta must not revert newer patched session-s1"
+    );
+    assert_eq!(
+        doc_fields_from_meta(&snap2.meta_rows, "session-s2")
+            .get("title")
+            .and_then(Value::as_str),
+        Some("Intermediate S2"),
+        "intermediate delta must still apply to sibling session-s2"
+    );
+
+    // (c) A subsequent delta strictly newer than ahead_tx applies to session-s1 normally.
+    let final_tx = TxId(ahead_tx.0 + 1);
+    assert!(
+        h.coord
+            .apply_meta_delta(FlockStateDelta {
+                tx_id: final_tx,
+                room_tx_id: final_tx,
+                entries: vec![FlockStateEntry {
+                    key: flock_key(&["m", "session-s1", "title"]),
+                    value: w(&json!("Final Tx")),
+                    deleted: false,
+                }],
+                origin: None,
+            })
+            .expect("apply final delta")
+    );
+    assert_eq!(
+        doc_fields_from_meta(&h.coord.snapshot().meta_rows, "session-s1")
+            .get("title")
+            .and_then(Value::as_str),
+        Some("Final Tx")
+    );
+
+    // (d) Unready baseline while start() observer is active skips full scan instead of blocking.
+    h.coord.data.lock().meta.reset_baseline();
+    assert!(!h.coord.data.lock().meta.is_ready());
+    h.meta_scans.store(0, Ordering::SeqCst);
+    h.coord
+        .flush_session_after_mutation(&SessionId("s1".into()))
+        .await
+        .expect("unready flush while started returns Ok without full scan");
+    assert_eq!(
+        h.meta_scans.load(Ordering::SeqCst),
+        0,
+        "must not run full meta scan when start() observer is active"
+    );
+
+    h.shutdown();
 }
