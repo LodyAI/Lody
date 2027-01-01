@@ -73,7 +73,7 @@ fn ensure_roost_not_deleted(fields: &BTreeMap<String, Value>) -> PortResult<()> 
     Ok(())
 }
 
-fn respond_interaction_payload(
+pub(super) fn respond_interaction_payload(
     session_id: &str,
     response_id: &str,
     interaction_id: &str,

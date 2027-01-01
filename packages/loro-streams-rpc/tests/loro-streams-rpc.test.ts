@@ -7065,4 +7065,95 @@ describe('LoroStreamsMachineRpcClient proxyCall and callRaw', () => {
       dispatcher.stop();
     }
   });
+
+  it('validates Rust lody-client plaintext RPC sample payloads against strict schemas', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    const { LoroStreamsRpcRequestSchema } = await import('../src/rpc');
+    const { LocalMachineRpcRequestSchema } = await import('@lody/shared/local-machine-rpc');
+    const raw = readFileSync(
+      resolve(__dirname, 'fixtures/rust-plaintext-rpc-samples.json'),
+      'utf8'
+    );
+    const samples = JSON.parse(raw) as {
+      streams: Array<{ method: string; params: Record<string, unknown> }>;
+      local: Array<{ method: string; params: Record<string, unknown> }>;
+    };
+    const streamsEnvelope = {
+      jsonrpc: '2.0' as const,
+      id: '33333333-3333-4333-8333-333333333333',
+      rpcVersion: '1',
+      workspaceId: 'ws-1',
+      machineId: 'm-1',
+      replyTo: 'ws-1:rpc:res:client-1',
+      sentAt: 1_760_000_000_000,
+      expiresAt: 1_760_000_060_000,
+    };
+    for (const sample of samples.streams) {
+      const parsed = LoroStreamsRpcRequestSchema.safeParse({
+        ...streamsEnvelope,
+        method: sample.method,
+        params: sample.params,
+      });
+      expect(parsed.success, `${sample.method}: ${JSON.stringify(parsed)}`).toBe(true);
+    }
+    const localEnvelope = {
+      workspaceId: 'ws-1',
+      machineId: 'm-1',
+    };
+    for (const sample of samples.local) {
+      const parsed = LocalMachineRpcRequestSchema.safeParse({
+        ...localEnvelope,
+        method: sample.method,
+        params: sample.params,
+      });
+      expect(parsed.success, `${sample.method}: ${JSON.stringify(parsed)}`).toBe(true);
+    }
+    // Negative regressions for the five strict-schema bugs fixed in this series.
+    expect(
+      LoroStreamsRpcRequestSchema.safeParse({
+        ...streamsEnvelope,
+        method: 'session/cancel',
+        params: { sessionId: 'sess-1', turnId: 'turn-1', userId: 'u-1' },
+      }).success
+    ).toBe(false);
+    expect(
+      LoroStreamsRpcRequestSchema.safeParse({
+        ...streamsEnvelope,
+        method: 'session/queue-operation',
+        params: {
+          ...samples.streams[2]!.params,
+          command: { ...(samples.streams[2]!.params.command as object), leaseId: null },
+        },
+      }).success
+    ).toBe(false);
+    expect(
+      LoroStreamsRpcRequestSchema.safeParse({
+        ...streamsEnvelope,
+        method: 'session/steer',
+        params: {
+          sessionId: 'sess-1',
+          turnId: 'turn-2',
+          userTurnId: 'turn-2',
+          targetTurnId: 'assistant-1',
+          userId: 'u-1',
+          inputConfig: { prompt: 'guide' },
+        },
+      }).success
+    ).toBe(false);
+    expect(
+      LocalMachineRpcRequestSchema.safeParse({
+        ...localEnvelope,
+        method: 'session/respond-interaction',
+        params: {
+          sessionId: 'sess-1',
+          responseId: '22222222-2222-4222-8222-222222222222',
+          interactionId: 'int-1',
+          turnId: 'turn-1',
+          requestId: 'req-1',
+          outcome: { outcome: 'selected', optionId: 'allow-once' },
+        },
+      }).success
+    ).toBe(false);
+  });
 });
