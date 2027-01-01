@@ -7,7 +7,7 @@ description: "了解 Lody 隐私政策：我们如何在桌面端、网页版与
 
 <CookiePreferences id="cookie-preferences" locale="zh" />
 
-最后更新：2026 年 12 月 20 日
+最后更新：2027 年 1 月 1 日
 
 本隐私政策用于说明 LoroHub LLC（以下简称"Lody"、"我们"）在你使用服务（包括网站、Web 应用、桌面应用、移动应用及 CLI）时如何收集、使用、存储和保护信息。
 
@@ -51,6 +51,15 @@ iOS App Store 列出的开发者为 Shanghai Zhouchan Information Technology Co.
 - **外部服务。** 你或团队连接的模型、Agent、仓库和工具（包括 MCP 服务器）可能根据配置收到提示词、代码、附件及工具输入或结果。在加密工作区，获授权的设备也可能把这些内容发送给外部服务。
 
 **Lody 不会使用你的对话、代码、附件或 Agent 输出训练模型。** 你连接的第三方服务可能有自己的数据保留和训练规则。发送内容前，请查看相应条款和账号设置。
+
+### 2.5 Google API 服务与 Google Analytics MCP
+
+- **访问的数据范围。** 仅在你主动授权连接 Google Analytics MCP 时，Lody 会通过只读权限 `https://www.googleapis.com/auth/analytics.readonly`（`analytics.readonly`）读取你可访问的 Google Analytics 4（GA4）账户与媒体资源元数据，以及你请求查询的报表指标（如流量、来源媒介、落地页和 UTM 归因）。Lody 不申请也不拥有任何写入或修改权限。
+- **数据用途。** 我们仅将这些数据用于响应你在 Lody 会话中主动发起的查询并返回结果，不会出售 Google 用户数据，也不会将其用于广告或广告定向。
+- **共享与传输。** 查询结果会返回到你的 Lody 会话，并按你的配置发送给你所选的 AI 模型或服务商以生成回复；除此之外，我们不会向无关第三方共享这些数据。
+- **存储、保留与撤销。** OAuth 令牌仅用于代表你调用 Google Analytics API，且仅在连接有效期间保留。你可以随时在 Lody 中断开连接，或在 [Google 账号权限页面](https://myaccount.google.com/permissions) 撤销授权，也可以发邮件至 [contact@lody.ai](mailto:contact@lody.ai) 请求删除相关数据。除你的工作区会话记录外，Lody 不会额外留存你的 GA4 报表数据。
+
+Lody 对从 Google API 获取的信息的使用与传输，将遵循 [Google API 服务用户数据政策](https://developers.google.com/terms/api-services-user-data-policy)（Google API Services User Data Policy），包括其中的有限使用（Limited Use）要求。Lody 不会使用从 Google API 获取的 Google 用户数据来开发、改进或训练通用人工智能或机器学习模型。
 
 ## 3. 处理目的与法律依据
 

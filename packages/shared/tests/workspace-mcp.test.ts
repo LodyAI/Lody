@@ -7,6 +7,8 @@ import {
   createMcpServerFromOfficialTemplate,
   describeMcpServer,
   findOfficialMcpTemplate,
+  getOfficialMcpTemplate,
+  getOfficialMcpTemplates,
 } from '../src/official-mcp-catalog';
 import { assertPublicMcpServer } from '../src/mcp-authentication';
 import {
@@ -284,10 +286,31 @@ describe('official MCP catalog', () => {
     }
   });
 
+  it('hides beta templates by default while still resolving them when enabled or already added', () => {
+    const defaultIds = getOfficialMcpTemplates().map((template) => template.id);
+    const allIds = getOfficialMcpTemplates({ includeBeta: true }).map((template) => template.id);
+    expect(defaultIds).not.toContain('google-analytics');
+    expect(allIds).toContain('google-analytics');
+    expect(allIds).toEqual(OFFICIAL_MCP_TEMPLATES.map((template) => template.id));
+    expect(getOfficialMcpTemplate('google-analytics')?.beta).toBe(true);
+    expect(
+      findOfficialMcpTemplate({ transport: 'http', url: 'https://ga-mcp.lody.ai/mcp' })?.id
+    ).toBe('google-analytics');
+  });
+
   it('recognises edited endpoints by host, path and package, not by exact text', () => {
     expect(
       findOfficialMcpTemplate({ transport: 'http', url: 'https://MCP.LINEAR.APP/mcp/' })?.id
     ).toBe('linear');
+    expect(
+      findOfficialMcpTemplate({ transport: 'http', url: 'https://ga-mcp.lody.ai/mcp' })?.id
+    ).toBe('google-analytics');
+    expect(
+      findOfficialMcpTemplate({ transport: 'http', url: 'https://GA-MCP.LODY.AI/mcp/' })?.id
+    ).toBe('google-analytics');
+    expect(
+      findOfficialMcpTemplate({ transport: 'http', url: 'http://ga-mcp.lody.ai/mcp' })
+    ).toBe(undefined);
     expect(
       findOfficialMcpTemplate({
         transport: 'http',
