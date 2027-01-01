@@ -97,6 +97,30 @@ pub struct SorbetCustomProvider {
     pub models: Vec<SorbetCustomProviderModel>,
 }
 
+/// Input payload for creating a derived official provider account in Sorbet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SorbetProviderAccountInput {
+    pub base_provider_id: String,
+    pub name: String,
+}
+
+/// Editable fields when renaming an existing derived official provider account in Sorbet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SorbetProviderAccountEdit {
+    pub name: String,
+}
+
+/// Stored derived official provider account returned by Sorbet and store mirrors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SorbetProviderAccount {
+    pub id: String,
+    pub base_provider_id: String,
+    pub name: String,
+}
+
 /// Persisted or native endpoint configuration for an official Sorbet provider.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -354,6 +378,25 @@ pub enum SorbetControlCommand {
     #[serde(rename = "sorbet/providers-delete", rename_all = "camelCase")]
     ProvidersDelete { provider_id: String },
 
+    /// Lists derived official provider accounts registered in the machine's Sorbet store.
+    #[serde(rename = "sorbet/provider-accounts-list")]
+    ProviderAccountsList,
+
+    /// Creates a new derived official provider account in the machine's Sorbet store.
+    #[serde(rename = "sorbet/provider-accounts-create", rename_all = "camelCase")]
+    ProviderAccountsCreate { account: SorbetProviderAccountInput },
+
+    /// Updates mutable metadata for an existing derived official provider account.
+    #[serde(rename = "sorbet/provider-accounts-update", rename_all = "camelCase")]
+    ProviderAccountsUpdate {
+        provider_id: String,
+        account: SorbetProviderAccountEdit,
+    },
+
+    /// Deletes a derived official provider account from the machine's Sorbet store.
+    #[serde(rename = "sorbet/provider-accounts-delete", rename_all = "camelCase")]
+    ProviderAccountsDelete { provider_id: String },
+
     /// Refreshes provider/model discovery for one provider or all providers.
     #[serde(rename = "sorbet/providers-refresh", rename_all = "camelCase")]
     ProvidersRefresh {
@@ -464,6 +507,24 @@ pub enum SorbetControlResult {
     #[serde(rename = "sorbet/providers-delete")]
     ProvidersDelete,
 
+    /// Result for [`SorbetControlCommand::ProviderAccountsList`].
+    #[serde(rename = "sorbet/provider-accounts-list", rename_all = "camelCase")]
+    ProviderAccountsList {
+        accounts: Vec<SorbetProviderAccount>,
+    },
+
+    /// Result for [`SorbetControlCommand::ProviderAccountsCreate`].
+    #[serde(rename = "sorbet/provider-accounts-create", rename_all = "camelCase")]
+    ProviderAccountsCreate { account: SorbetProviderAccount },
+
+    /// Result for [`SorbetControlCommand::ProviderAccountsUpdate`].
+    #[serde(rename = "sorbet/provider-accounts-update", rename_all = "camelCase")]
+    ProviderAccountsUpdate { account: SorbetProviderAccount },
+
+    /// Result for [`SorbetControlCommand::ProviderAccountsDelete`].
+    #[serde(rename = "sorbet/provider-accounts-delete")]
+    ProviderAccountsDelete,
+
     /// Result for [`SorbetControlCommand::ProvidersRefresh`].
     #[serde(rename = "sorbet/providers-refresh")]
     ProvidersRefresh,
@@ -527,6 +588,8 @@ pub struct SorbetStoreMirror {
     pub providers: Vec<SorbetCustomProvider>,
     #[serde(default)]
     pub models: Vec<SorbetAvailableModel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accounts: Option<Vec<SorbetProviderAccount>>,
 }
 
 /// Observer notified when the machine's [`SorbetStoreMirror`] snapshot changes.
@@ -706,6 +769,7 @@ mod tests {
                         credentials: Vec::new(),
                         providers: vec![created.clone()],
                         models: Vec::new(),
+                        accounts: None,
                     };
                     *self.mirror.lock() = Some(snapshot.clone());
                     for sink in self.sinks.lock().iter() {
@@ -730,6 +794,33 @@ mod tests {
                 }),
                 SorbetControlCommand::ProvidersDelete { .. } => {
                     Ok(SorbetControlResult::ProvidersDelete)
+                }
+                SorbetControlCommand::ProviderAccountsList => {
+                    Ok(SorbetControlResult::ProviderAccountsList {
+                        accounts: Vec::new(),
+                    })
+                }
+                SorbetControlCommand::ProviderAccountsCreate { account } => {
+                    Ok(SorbetControlResult::ProviderAccountsCreate {
+                        account: SorbetProviderAccount {
+                            id: format!("{}--00000000-0000-4000-8000-000000000001", account.base_provider_id),
+                            base_provider_id: account.base_provider_id,
+                            name: account.name,
+                        },
+                    })
+                }
+                SorbetControlCommand::ProviderAccountsUpdate {
+                    provider_id,
+                    account,
+                } => Ok(SorbetControlResult::ProviderAccountsUpdate {
+                    account: SorbetProviderAccount {
+                        id: provider_id,
+                        base_provider_id: "openai-codex".to_string(),
+                        name: account.name,
+                    },
+                }),
+                SorbetControlCommand::ProviderAccountsDelete { .. } => {
+                    Ok(SorbetControlResult::ProviderAccountsDelete)
                 }
                 SorbetControlCommand::ProvidersRefresh { .. } => {
                     Ok(SorbetControlResult::ProvidersRefresh)
@@ -838,6 +929,22 @@ mod tests {
             SorbetControlCommand::ProvidersDelete {
                 provider_id: "custom-1".to_string(),
             },
+            SorbetControlCommand::ProviderAccountsList,
+            SorbetControlCommand::ProviderAccountsCreate {
+                account: SorbetProviderAccountInput {
+                    base_provider_id: "openai-codex".to_string(),
+                    name: "OpenAI Codex · Work".to_string(),
+                },
+            },
+            SorbetControlCommand::ProviderAccountsUpdate {
+                provider_id: "openai-codex--00000000-0000-4000-8000-000000000001".to_string(),
+                account: SorbetProviderAccountEdit {
+                    name: "OpenAI Codex · Enterprise".to_string(),
+                },
+            },
+            SorbetControlCommand::ProviderAccountsDelete {
+                provider_id: "openai-codex--00000000-0000-4000-8000-000000000001".to_string(),
+            },
             SorbetControlCommand::ProvidersRefresh {
                 provider_id: Some("custom-1".to_string()),
             },
@@ -892,7 +999,7 @@ mod tests {
             },
         ];
 
-        assert_eq!(commands.len(), 18);
+        assert_eq!(commands.len(), 22);
         for cmd in commands {
             let raw = serde_json::to_string(&cmd).expect("serialize command");
             assert!(

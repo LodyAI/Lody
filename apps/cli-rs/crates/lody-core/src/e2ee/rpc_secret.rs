@@ -715,8 +715,8 @@ const SESSION_WRITE: E2eeRpcPolicy = E2eeRpcPolicy::new(E2eeRpcLane::Write, E2ee
 const SESSION_CONTROL: E2eeRpcPolicy =
     E2eeRpcPolicy::new(E2eeRpcLane::Write, E2eeRpcScope::Session).with_remote_control();
 
-/// Complete `E2EE_RPC_POLICIES` table matching `packages/shared/src/e2ee-rpc.ts` (82 methods).
-pub const E2EE_RPC_POLICIES: [(&str, E2eeRpcPolicy); 82] = [
+/// Complete `E2EE_RPC_POLICIES` table matching `packages/shared/src/e2ee-rpc.ts` (86 methods).
+pub const E2EE_RPC_POLICIES: [(&str, E2eeRpcPolicy); 86] = [
     ("plugin/control", MACHINE_WRITE),
     ("plugin/catalog", MACHINE_WRITE),
     ("plugin/session-create", MACHINE_WRITE),
@@ -785,6 +785,22 @@ pub const E2EE_RPC_POLICIES: [(&str, E2eeRpcPolicy); 82] = [
     ("sorbet/providers-create", MACHINE_WRITE.with_owner_only()),
     ("sorbet/providers-update", MACHINE_WRITE.with_owner_only()),
     ("sorbet/providers-delete", MACHINE_WRITE.with_owner_only()),
+    (
+        "sorbet/provider-accounts-list",
+        MACHINE_WRITE.with_owner_only(),
+    ),
+    (
+        "sorbet/provider-accounts-create",
+        MACHINE_WRITE.with_owner_only(),
+    ),
+    (
+        "sorbet/provider-accounts-update",
+        MACHINE_WRITE.with_owner_only(),
+    ),
+    (
+        "sorbet/provider-accounts-delete",
+        MACHINE_WRITE.with_owner_only(),
+    ),
     ("sorbet/providers-refresh", MACHINE_WRITE.with_owner_only()),
     ("sorbet/models-list", MACHINE_WRITE.with_owner_only()),
     (
@@ -1167,7 +1183,7 @@ mod tests {
     #[test]
     fn e2ee_rpc_policies_cover_all_scopes_lanes_and_reject_all_local_only_methods() {
         assert_eq!(E2EE_LOCAL_ONLY_METHODS.len(), 11);
-        assert_eq!(E2EE_RPC_POLICIES.len(), 82);
+        assert_eq!(E2EE_RPC_POLICIES.len(), 86);
         assert_eq!(
             e2ee_rpc_policy("session/list-interactions"),
             Some(SESSION_READ)
@@ -1263,6 +1279,20 @@ mod tests {
         assert_eq!(owner_only_err.kind, PortErrorKind::Forbidden);
         assert_eq!(owner_only_err.message, "e2ee_machine_not_owned");
         assert!(authorize_remote_e2ee_rpc("machine/list-fork-conflicts", true, true).is_ok());
+        for method in [
+            "sorbet/provider-accounts-list",
+            "sorbet/provider-accounts-create",
+            "sorbet/provider-accounts-update",
+            "sorbet/provider-accounts-delete",
+        ] {
+            assert_eq!(
+                authorize_remote_e2ee_rpc(method, false, true)
+                    .expect_err("non-owner rejected for sorbet/provider-accounts-*")
+                    .message,
+                "e2ee_machine_not_owned"
+            );
+            assert!(authorize_remote_e2ee_rpc(method, true, false).is_ok());
+        }
 
         // Remote-control capability gating.
         assert_eq!(

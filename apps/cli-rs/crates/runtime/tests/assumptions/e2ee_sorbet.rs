@@ -3,8 +3,8 @@ use async_trait::async_trait;
 use lody_agent::{
     SorbetAvailableModel, SorbetControlCommand, SorbetControlPort, SorbetControlResult,
     SorbetCredentialSummary, SorbetCustomProvider, SorbetCustomProviderProtocol,
-    SorbetHostSettings, SorbetPermissionModeCeiling, SorbetSandboxMode, SorbetStoreMirror,
-    StoreMirrorSink, StoreMirrorSubscription,
+    SorbetHostSettings, SorbetPermissionModeCeiling, SorbetProviderAccount, SorbetSandboxMode,
+    SorbetStoreMirror, StoreMirrorSink, StoreMirrorSubscription,
 };
 use lody_app::RemoteE2eeRpcEnvelope;
 use lody_core::{
@@ -107,6 +107,7 @@ impl SorbetControlPort for RecordingSorbetControl {
                         model_id: "gpt-5".to_string(),
                         display_name: "GPT-5".to_string(),
                     }],
+                    accounts: None,
                 };
                 *self.mirror.lock().expect("mirror lock") = Some(snapshot);
                 Ok(SorbetControlResult::ProvidersCreate { provider: created })
@@ -128,6 +129,33 @@ impl SorbetControlPort for RecordingSorbetControl {
             }),
             SorbetControlCommand::ProvidersDelete { .. } => {
                 Ok(SorbetControlResult::ProvidersDelete)
+            }
+            SorbetControlCommand::ProviderAccountsList => {
+                Ok(SorbetControlResult::ProviderAccountsList {
+                    accounts: Vec::new(),
+                })
+            }
+            SorbetControlCommand::ProviderAccountsCreate { account } => {
+                Ok(SorbetControlResult::ProviderAccountsCreate {
+                    account: SorbetProviderAccount {
+                        id: format!("{}--00000000-0000-4000-8000-000000000001", account.base_provider_id),
+                        base_provider_id: account.base_provider_id,
+                        name: account.name,
+                    },
+                })
+            }
+            SorbetControlCommand::ProviderAccountsUpdate {
+                provider_id,
+                account,
+            } => Ok(SorbetControlResult::ProviderAccountsUpdate {
+                account: SorbetProviderAccount {
+                    id: provider_id,
+                    base_provider_id: "openai-codex".to_string(),
+                    name: account.name,
+                },
+            }),
+            SorbetControlCommand::ProviderAccountsDelete { .. } => {
+                Ok(SorbetControlResult::ProviderAccountsDelete)
             }
             SorbetControlCommand::ProvidersRefresh { .. } => {
                 Ok(SorbetControlResult::ProvidersRefresh)
@@ -1261,6 +1289,7 @@ async fn store_mirror_sink_debounces_renews_on_clock_and_rejects_secret_leaks() 
             model_id: "claude-sonnet".to_string(),
             display_name: "Claude Sonnet".to_string(),
         }],
+        accounts: None,
     };
 
     h.sorbet.push_mirror(clean_mirror.clone());

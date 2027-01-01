@@ -441,6 +441,7 @@ async fn assembled_four_layer_agent_subsystem_toggle_and_t10_sorbet_gateway_e2e(
                             model_id: "gpt-5".to_string(),
                             display_name: "GPT-5".to_string(),
                         }],
+                        accounts: None,
                     };
                     *self.mirror.lock().expect("mirror lock") = Some(snapshot.clone());
                     let sinks = self.sinks.lock().expect("sinks lock").clone();

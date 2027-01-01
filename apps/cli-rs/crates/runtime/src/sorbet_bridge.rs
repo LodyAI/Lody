@@ -1,7 +1,8 @@
 use crate::workspace::FleetWorkspaceTable;
 use lody_agent::{
     SorbetControlCommand, SorbetControlPort, SorbetControlResult, SorbetCustomProviderEdit,
-    SorbetCustomProviderInput, SorbetHostSettingsUpdate, SorbetStoreMirror, StoreMirrorSink,
+    SorbetCustomProviderInput, SorbetHostSettingsUpdate, SorbetProviderAccountEdit,
+    SorbetProviderAccountInput, SorbetStoreMirror, StoreMirrorSink,
 };
 use lody_core::{
     RPC_SECRET_V2_INFO, RpcSecretEnvelopeV2, e2ee::build_rpc_secret_v2_aad, open_xwing_sealed_box,
@@ -301,11 +302,21 @@ impl DaemonStoreMirrorSink {
             "models": mirror.models,
         });
 
-        let rows = [
+        let mut rows = vec![
             ("credentials", creds_row),
             ("providers", providers_row),
             ("models", models_row),
         ];
+        if let Some(accounts) = &mirror.accounts {
+            rows.push((
+                "accounts",
+                json!({
+                    "v": 1,
+                    "mirroredAt": now_ms,
+                    "accounts": accounts,
+                }),
+            ));
+        }
 
         let mut pending_puts: Vec<([&str; 2], Value)> = Vec::new();
         for (family, row_val) in rows {
@@ -374,6 +385,10 @@ pub fn validate_sorbet_config_in_flock(
             | "sorbet/providers-create"
             | "sorbet/providers-update"
             | "sorbet/providers-delete"
+            | "sorbet/provider-accounts-list"
+            | "sorbet/provider-accounts-create"
+            | "sorbet/provider-accounts-update"
+            | "sorbet/provider-accounts-delete"
             | "sorbet/providers-refresh"
             | "sorbet/models-list"
     );
@@ -656,6 +671,54 @@ pub fn build_sorbet_control_command(
         }
         "sorbet/providers-delete" => (
             SorbetControlCommand::ProvidersDelete {
+                provider_id: required_non_empty_str(params, "providerId", method)?,
+            },
+            true,
+        ),
+        "sorbet/provider-accounts-list" => (SorbetControlCommand::ProviderAccountsList, false),
+        "sorbet/provider-accounts-create" => {
+            let raw_account = params.get("account").ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "sorbet/provider-accounts-create requires params.account",
+                )
+            })?;
+            let sanitized_account = strip_secret_and_config_keys(raw_account);
+            let account: SorbetProviderAccountInput = serde_json::from_value(sanitized_account)
+                .map_err(|err| {
+                    PortError::new(
+                        PortErrorKind::InvalidInput,
+                        format!("invalid sorbet provider account input: {err}"),
+                    )
+                })?;
+            (SorbetControlCommand::ProviderAccountsCreate { account }, true)
+        }
+        "sorbet/provider-accounts-update" => {
+            let provider_id = required_non_empty_str(params, "providerId", method)?;
+            let raw_account = params.get("account").ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "sorbet/provider-accounts-update requires params.account",
+                )
+            })?;
+            let sanitized_account = strip_secret_and_config_keys(raw_account);
+            let account: SorbetProviderAccountEdit = serde_json::from_value(sanitized_account)
+                .map_err(|err| {
+                    PortError::new(
+                        PortErrorKind::InvalidInput,
+                        format!("invalid sorbet provider account edit: {err}"),
+                    )
+                })?;
+            (
+                SorbetControlCommand::ProviderAccountsUpdate {
+                    provider_id,
+                    account,
+                },
+                true,
+            )
+        }
+        "sorbet/provider-accounts-delete" => (
+            SorbetControlCommand::ProviderAccountsDelete {
                 provider_id: required_non_empty_str(params, "providerId", method)?,
             },
             true,
@@ -1003,6 +1066,7 @@ mod tests {
                 model_id: "m1".to_string(),
                 display_name: "M1".to_string(),
             }],
+            accounts: None,
         };
 
         assert!(
@@ -1060,6 +1124,129 @@ mod tests {
                 .lock()
                 .get(&vec!["localProject".to_string(), "proj-1".to_string()]),
             Some(&json!({"id": "proj-1", "rootPath": "/tmp/keep-me"}))
+        );
+    }
+
+    #[test]
+    fn builds_sorbet_provider_accounts_commands_without_config_id() {
+        let (list_cmd, list_mut) = build_sorbet_control_command(
+            "sorbet/provider-accounts-list",
+            &json!({ "configId": "cfg-1" }),
+        )
+        .expect("provider-accounts-list");
+        assert!(!list_mut);
+        assert_eq!(
+            serde_json::to_value(&list_cmd).expect("serialize list"),
+            json!({ "method": "sorbet/provider-accounts-list" })
+        );
+
+        let (create_cmd, create_mut) = build_sorbet_control_command(
+            "sorbet/provider-accounts-create",
+            &json!({
+                "configId": "cfg-1",
+                "account": {
+                    "baseProviderId": "openai-codex",
+                    "name": "OpenAI Codex · Work"
+                }
+            }),
+        )
+        .expect("provider-accounts-create");
+        assert!(create_mut);
+        assert_eq!(
+            serde_json::to_value(&create_cmd).expect("serialize create"),
+            json!({
+                "method": "sorbet/provider-accounts-create",
+                "account": {
+                    "baseProviderId": "openai-codex",
+                    "name": "OpenAI Codex · Work"
+                }
+            })
+        );
+
+        let (update_cmd, update_mut) = build_sorbet_control_command(
+            "sorbet/provider-accounts-update",
+            &json!({
+                "configId": "cfg-1",
+                "providerId": "openai-codex--00000000-0000-4000-8000-000000000001",
+                "account": { "name": "OpenAI Codex · Enterprise" }
+            }),
+        )
+        .expect("provider-accounts-update");
+        assert!(update_mut);
+        assert_eq!(
+            serde_json::to_value(&update_cmd).expect("serialize update"),
+            json!({
+                "method": "sorbet/provider-accounts-update",
+                "providerId": "openai-codex--00000000-0000-4000-8000-000000000001",
+                "account": { "name": "OpenAI Codex · Enterprise" }
+            })
+        );
+
+        let (delete_cmd, delete_mut) = build_sorbet_control_command(
+            "sorbet/provider-accounts-delete",
+            &json!({
+                "configId": "cfg-1",
+                "providerId": "openai-codex--00000000-0000-4000-8000-000000000001"
+            }),
+        )
+        .expect("provider-accounts-delete");
+        assert!(delete_mut);
+        assert_eq!(
+            serde_json::to_value(&delete_cmd).expect("serialize delete"),
+            json!({
+                "method": "sorbet/provider-accounts-delete",
+                "providerId": "openai-codex--00000000-0000-4000-8000-000000000001"
+            })
+        );
+    }
+
+    #[test]
+    fn sync_workspace_mirror_writes_fourth_accounts_key_when_present() {
+        use lody_agent::SorbetProviderAccount;
+        use lody_ports::VirtualClock;
+
+        let ws = WorkspaceId("ws-mirror-accounts".to_string());
+        let machine = MachineId("m-mirror-accounts".to_string());
+        let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+        let dp = Arc::new(RecordingMachineFlockDataPlane::default());
+        let sink = DaemonStoreMirrorSink::new(
+            machine,
+            clock,
+            Arc::new(RwLock::new(FleetWorkspaceTable::default())),
+            Arc::new(RwLock::new(Some(dp.clone() as Arc<dyn DataPlaneSyncPort>))),
+            Arc::new(RwLock::new(None)),
+        );
+
+        let mirror = SorbetStoreMirror {
+            credentials: Vec::new(),
+            providers: Vec::new(),
+            models: Vec::new(),
+            accounts: Some(vec![SorbetProviderAccount {
+                id: "openai-codex--00000000-0000-4000-8000-000000000001".to_string(),
+                base_provider_id: "openai-codex".to_string(),
+                name: "OpenAI Codex · Work".to_string(),
+            }]),
+        };
+
+        assert!(sink.sync_workspace_mirror(&ws, &mirror).expect("sync accounts"));
+        let batches = dp.batch_calls.lock();
+        assert_eq!(batches.len(), 1);
+        let written_keys: Vec<&[String]> = batches[0].iter().map(|(k, _)| k.as_slice()).collect();
+        assert_eq!(
+            written_keys,
+            vec![
+                vec!["sorbetStore".to_string(), "credentials".to_string()],
+                vec!["sorbetStore".to_string(), "providers".to_string()],
+                vec!["sorbetStore".to_string(), "models".to_string()],
+                vec!["sorbetStore".to_string(), "accounts".to_string()],
+            ]
+        );
+        assert_eq!(
+            dp.entries
+                .lock()
+                .get(&vec!["sorbetStore".to_string(), "accounts".to_string()])
+                .expect("accounts row")["accounts"][0]["name"],
+            "OpenAI Codex · Work"
         );
     }
 }

@@ -515,6 +515,7 @@ mod e2ee_sorbet_ipc_conformance {
                             model_id: "gpt-5".to_string(),
                             display_name: "GPT-5".to_string(),
                         }],
+                        accounts: None,
                     };
                     *self.mirror.lock().expect("mirror") = Some(snapshot.clone());
                     let sinks = self.sinks.lock().expect("sinks").clone();

@@ -34,7 +34,8 @@ pub use sorbet::{
     SorbetCustomProviderEdit, SorbetCustomProviderInput, SorbetCustomProviderModel,
     SorbetCustomProviderProtocol, SorbetHarnessFeedback, SorbetHostSettings,
     SorbetHostSettingsModelRef, SorbetHostSettingsNetwork, SorbetHostSettingsUpdate,
-    SorbetNetworkMode, SorbetPermissionModeCeiling, SorbetSandboxMode, SorbetStoreMirror,
+    SorbetNetworkMode, SorbetPermissionModeCeiling, SorbetProviderAccount,
+    SorbetProviderAccountEdit, SorbetProviderAccountInput, SorbetSandboxMode, SorbetStoreMirror,
     StoreMirrorSink, StoreMirrorSubscription, UnavailableSorbetControl,
 };
 

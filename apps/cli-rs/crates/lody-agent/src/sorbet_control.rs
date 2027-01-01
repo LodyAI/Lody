@@ -16,7 +16,7 @@ use crate::session::reader::{ReaderCallbacks, spawn_stdout_reader};
 use crate::session::rpc::RpcChannel;
 use crate::sorbet::{
     SorbetControlCommand, SorbetControlPort, SorbetControlResult, SorbetCustomProvider,
-    SorbetStoreMirror, StoreMirrorSink, StoreMirrorSubscription,
+    SorbetProviderAccount, SorbetStoreMirror, StoreMirrorSink, StoreMirrorSubscription,
 };
 use async_trait::async_trait;
 use lody_ports::{
@@ -242,6 +242,34 @@ impl SorbetControlHost {
                 )?;
                 Ok(SorbetControlResult::ProvidersDelete)
             }
+            SorbetControlCommand::ProviderAccountsCreate { account: input } => {
+                let reply = call("_sorbet/providers/accounts/create", json!(input))?;
+                Ok(SorbetControlResult::ProviderAccountsCreate {
+                    account: decode::<SorbetProviderAccount>(reply["account"].clone())?,
+                })
+            }
+            SorbetControlCommand::ProviderAccountsUpdate {
+                provider_id,
+                account: edit,
+            } => {
+                let reply = call(
+                    "_sorbet/providers/accounts/update",
+                    json!({
+                        "providerId": provider_id,
+                        "name": edit.name,
+                    }),
+                )?;
+                Ok(SorbetControlResult::ProviderAccountsUpdate {
+                    account: decode::<SorbetProviderAccount>(reply["account"].clone())?,
+                })
+            }
+            SorbetControlCommand::ProviderAccountsDelete { provider_id } => {
+                call(
+                    "_sorbet/providers/accounts/delete",
+                    json!({ "providerId": provider_id }),
+                )?;
+                Ok(SorbetControlResult::ProviderAccountsDelete)
+            }
             _ => Err(PortError::new(
                 PortErrorKind::Internal,
                 "not a Sorbet provider write",
@@ -303,6 +331,9 @@ impl SorbetControlPort for NodeSorbetControl {
             SorbetControlCommand::ProvidersCreate { .. }
                 | SorbetControlCommand::ProvidersUpdate { .. }
                 | SorbetControlCommand::ProvidersDelete { .. }
+                | SorbetControlCommand::ProviderAccountsCreate { .. }
+                | SorbetControlCommand::ProviderAccountsUpdate { .. }
+                | SorbetControlCommand::ProviderAccountsDelete { .. }
         ) {
             let host = Arc::clone(&self.host);
             return tokio::task::spawn_blocking(move || host.write_provider(command))
