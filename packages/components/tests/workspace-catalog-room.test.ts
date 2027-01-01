@@ -257,6 +257,37 @@ describe('tour-repo', () => {
                   collapsedByDefault: false,
                   revision: 1,
                 },
+                {
+                  kind: 'bot',
+                  id: 'bot:primary:ws-canonical-cat:u-1',
+                  name: 'Lody',
+                  botKind: 'primary',
+                  visibility: 'workspace',
+                  ownerUserId: 'u-1',
+                  machineId: 'm-1',
+                  isArchived: false,
+                  createdAtMs: 10,
+                  updatedAtMs: 20,
+                  revision: 2,
+                  memory: { providerId: 'lody', memoryId: 'mem-1' },
+                },
+                {
+                  kind: 'memoryRepo',
+                  id: 'mem-1',
+                  name: 'Shared Memory',
+                  ownerUserId: 'u-1',
+                  visibility: 'workspace',
+                  storage: { kind: 'cloud' },
+                  createdAtMs: 5,
+                  updatedAtMs: 15,
+                  revision: 1,
+                },
+                {
+                  kind: 'projectMcpDefault',
+                  id: '["v1","local","m-1","p-1"]',
+                  ids: ['mcp-1'],
+                  revision: 1,
+                },
               ],
             });
             return { close };
@@ -282,6 +313,23 @@ describe('tour-repo', () => {
       expect(latest.loaded).toBe(true);
       expect(latest.synced).toBe(true);
       expect(latest.pinSections).toEqual([{ id: 'ps-1', name: 'Pinned', orderKey: '0A' }]);
+      expect(latest.bots[0]?.memory).toEqual({ providerId: 'lody', memoryId: 'mem-1' });
+      expect(latest.memoryRepos).toEqual([
+        {
+          v: 1,
+          id: 'mem-1',
+          name: 'Shared Memory',
+          ownerUserId: 'u-1',
+          visibility: 'workspace',
+          storage: { kind: 'cloud' },
+          createdAt: 5,
+          updatedAt: 15,
+          revision: 1,
+        },
+      ]);
+      expect(latest.projectMcpDefaults).toEqual({
+        '["v1","local","m-1","p-1"]': { ids: ['mcp-1'] },
+      });
       lease.release();
       expect(close).toHaveBeenCalledTimes(1);
     });
