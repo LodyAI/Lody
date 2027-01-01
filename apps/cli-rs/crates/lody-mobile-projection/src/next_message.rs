@@ -493,6 +493,11 @@ fn hash_turn_structured_state(hasher: &mut Sha256, entry: &Value) {
         "finished",
         "status",
         "cancellationReason",
+        "startedAt",
+        "startedAtMs",
+        "endedAt",
+        "endedAtMs",
+        "permissionWaitMs",
         "read",
         "tokenUsage",
         "usage",
@@ -669,7 +674,7 @@ fn build_turn_summary(
         .and_then(Value::as_bool)
         .unwrap_or(matches!(
             status.as_deref(),
-            Some("finished" | "completed" | "cancelled" | "failed" | "stopped")
+            Some("finished" | "completed" | "cancelled" | "canceled" | "failed" | "stopped")
         ));
     let usage = entry.get("tokenUsage").or_else(|| entry.get("usage"));
     let model_info = entry.get("modelInfo");
