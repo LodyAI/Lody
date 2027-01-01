@@ -176,7 +176,7 @@ export function BotCollabInboxSource() {
 
       for (const row of Object.values(reqMap)) {
         // 1. Incoming `pending` requests live exclusively in the per-user Bot Inbox store
-        // (`BotInboxSource`). Only `draft_ready` stays here because private draft review
+        // (`BotNeedsYouDeck`). Only `draft_ready` stays here because private draft review
         // reads the owner-local draft without syncing draft text into Flock.
         if (ownedBot && row.toOwnerUserId === currentUserId) {
           const req = row;

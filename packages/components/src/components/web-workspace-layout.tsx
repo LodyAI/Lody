@@ -349,7 +349,7 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
               className={stylex.props(styles.content).className}
             >
               <WindowDragStrip />
-              <GlobalInboxIsland />
+              <GlobalInboxIsland hideCollapsedPill={/^\/[^/]+\/bots\/[^/]+/.test(pathname)} />
               <ErrorBoundary name="AppContent" variant="section" resetKeys={[pathname]}>
                 <WorkspaceCard anchored={(effectiveSidebarVisible || todayColumnShown) && !compact}>
                   {children}

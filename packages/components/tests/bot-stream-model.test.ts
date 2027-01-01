@@ -18,6 +18,7 @@ import { toggleBotReadGroupExpanded } from '../src/components/bot/bot-read-bubbl
 import {
   buildBotUserReactionsByTurnId,
   buildBotVirtualRows,
+  findLatestOpenBotQuestion,
   latestBotMessagePreview,
   resolveActiveBotStatus,
   type BotVirtualRow,
@@ -811,5 +812,41 @@ describe('bot-stream-model', () => {
     expect(isMessageContent(settled)).toBe(true);
     expect(isMessageContent({ ...question, id: '' })).toBe(false);
     expect(isMessageContent({ ...settled, status: 'pending' })).toBe(false);
+  });
+
+  it('docks open bot_question items outside the stream and keeps settled ones in the transcript', () => {
+    const question = {
+      type: 'bot_question',
+      id: 'q-dock',
+      questions: [
+        {
+          id: 'mode',
+          header: 'Rollback',
+          question: 'Auto-rollback?',
+          multiSelect: false,
+          options: [{ label: 'Yes' }, { label: 'No' }],
+        },
+      ],
+      createdAt: 1000,
+    } as MessageContent;
+    const settled = {
+      type: 'bot_question_settled',
+      questionId: 'q-dock',
+      status: 'answered',
+      answers: { mode: 'Yes' },
+      settledAt: 2000,
+    } as MessageContent;
+
+    const openStream = [wrap(makeMessage('a-open', 'assistant', [question]))];
+    expect(findLatestOpenBotQuestion(openStream, 'sess-1' as SessionId)?.id).toBe('q-dock');
+    expect(buildBotVirtualRows({ items: openStream })).toEqual([]);
+
+    const settledStream = [wrap(makeMessage('a-settled', 'assistant', [question, settled]))];
+    expect(findLatestOpenBotQuestion(settledStream, 'sess-1' as SessionId)).toBeNull();
+    const settledRows = buildBotVirtualRows({ items: settledStream });
+    expect(settledRows).toHaveLength(1);
+    expect(settledRows[0]?.type === 'assistant' && settledRows[0].content.kind).toBe(
+      'bot_question'
+    );
   });
 });

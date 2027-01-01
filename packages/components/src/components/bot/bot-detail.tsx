@@ -79,7 +79,12 @@ import { toast } from '@/lib/toast';
 import { useMacWindowControlsOverPage } from '@/hooks/use-mac-window-controls';
 import { getPublicBrowserBridge } from '@/lib/electron-ipc-client';
 import type { SessionNavigationTarget } from '@/lib/session-navigation';
-import { RAIL_HEADER_STYLE, useWindowsCaptionPadStyle } from '@/ui/window-drag-region';
+import {
+  RAIL_HEADER_STYLE,
+  useMacTrafficLightRowPadStyle,
+  useWindowsCaptionPadStyle,
+  useWindowsCaptionRowPadStyle,
+} from '@/ui/window-drag-region';
 import { BotConversationLinks } from './bot-conversation-links';
 import { ColleagueBotChat } from './colleague-bot-chat';
 import {
@@ -97,6 +102,7 @@ import {
   usePanelSessionRealMetaIds,
 } from './bot-side-panel';
 import { useBotPanelSessionActions } from './bot-panel-session-actions';
+import { useResetBotConversation } from './bot-session-lifecycle';
 import {
   BOT_CONNECTORS_PANEL_TAB_ID,
   BOT_MEMORY_PANEL_TAB_ID,
@@ -118,7 +124,7 @@ import {
 import { getBotThreadPanelTabId, parseBotThreadPanelTabId } from './bot-thread-model';
 import { ConnectedBotThreadPanel } from './bot-thread-panel';
 import { BotConnectorsPanel } from './bot-triggers-panel';
-import { BotSessionTopBar } from './lody-bot-icon';
+import { BotNewChatButton, BotSessionTopBar } from './lody-bot-icon';
 import { BotTaskBoard } from './bot-task-board';
 import { SpecialistBotDialog } from './specialist-bot-dialog';
 
@@ -286,6 +292,7 @@ export function BotDetail({ botId }: BotDetailProps) {
   const toggleMobileSidebar = useSetAtom(toggleMobileDrawerAtom);
   const { openSettings } = useOpenSettings();
   const { restoreSession } = useSessionActions();
+  const { resetBotConversation, creating: creatingFreshBotSession } = useResetBotConversation();
   const { members } = useWorkspaceMembers();
   const currentUserId = useWorkspaceLocalAccountId();
 
@@ -356,6 +363,11 @@ export function BotDetail({ botId }: BotDetailProps) {
   const hasMacOSTitlebarInset = useMacWindowControlsOverPage();
   const windowsCaptionPadStyle = useWindowsCaptionPadStyle();
   const headerStyle = useDesktopConversationHeaderStyle();
+  const macTrafficLightRowPadStyle = useMacTrafficLightRowPadStyle({
+    insideWorkspaceFrame: true,
+    includeDesktopWeb: true,
+  });
+  const windowsCaptionRowPadStyle = useWindowsCaptionRowPadStyle();
   const botChatRef = useRef<BotChatSurfaceHandle | null>(null);
   const childChatRefsMap = useRef<Map<string, SessionChatInterfaceHandle | null>>(new Map());
   const pendingChildPrefillRef = useRef<Map<string, string>>(new Map());
@@ -969,7 +981,26 @@ export function BotDetail({ botId }: BotDetailProps) {
     </Button>
   );
 
-  const topBar = (
+  const handleNewConversation = isOwner
+    ? () => {
+        void resetBotConversation(bot, { workspaceSlug });
+      }
+    : undefined;
+  const newConversationLabel = t('bot.newConversation', 'New chat');
+  const newConversationTitle = t(
+    'bot.newConversationTooltip',
+    'Start a fresh underlying conversation for this assistant'
+  );
+  const desktopNewChatButton = handleNewConversation ? (
+    <BotNewChatButton
+      onClick={handleNewConversation}
+      label={newConversationLabel}
+      title={newConversationTitle}
+      creating={creatingFreshBotSession}
+    />
+  ) : null;
+
+  const mobileTopBar = isMobile ? (
     <BotSessionTopBar
       botName={botName}
       avatarUrl={botAvatarUrl}
@@ -993,6 +1024,10 @@ export function BotDetail({ botId }: BotDetailProps) {
             : t('settings.tabs.bot', 'Assistant')
           : undefined
       }
+      onNewConversation={handleNewConversation}
+      newConversationLabel={newConversationLabel}
+      newConversationTitle={newConversationTitle}
+      creatingNewConversation={creatingFreshBotSession}
       leftSlot={leftSlot}
       rightSlot={
         !isPanelOpen || overlayPanel ? (
@@ -1005,13 +1040,25 @@ export function BotDetail({ botId }: BotDetailProps) {
         !isMobile && (!isPanelOpen || narrowCard) && windowsCaptionPadStyle,
       ]}
     />
-  );
+  ) : null;
 
   const chatSurface = (
     <BotChatSurface
       ref={botChatRef}
       session={activeSession}
       bot={bot}
+      botAvatarUrl={botAvatarUrl}
+      onOpenBotSettings={
+        isOwner
+          ? () => {
+              if (bot.kind === 'specialist') {
+                setSpecialistSettingsOpen(true);
+                return;
+              }
+              openSettings('bot');
+            }
+          : undefined
+      }
       isVisible={true}
       syncEnabled={true}
       replyDraft={replyDraft}
@@ -1020,8 +1067,36 @@ export function BotDetail({ botId }: BotDetailProps) {
       onNavigateSession={handleNavigatePanelSession}
       onRestoreSession={handleRestoreBotSession}
       onThreadHostStateChange={setThreadHostState}
-      toolbarContainer={toolbarContainer}
-      toolbarEndSlot={!isPanelOpen || overlayPanel ? panelToggleButton : null}
+      toolbarContainer={isMobile ? toolbarContainer : null}
+      toolbarEndSlot={isMobile ? panelToggleButton : null}
+      headerLeftSlot={!isMobile ? leftSlot : null}
+      headerLeftXstyle={
+        !isMobile
+          ? [
+              isLeftSidebarHidden && hasMacOSTitlebarInset && styles.topBarMacInset,
+              macTrafficLightRowPadStyle,
+              windowsCaptionRowPadStyle,
+            ]
+          : undefined
+      }
+      headerRightSlot={
+        !isMobile ? (
+          <>
+            {desktopNewChatButton}
+            {!isPanelOpen ? panelToggleButton : null}
+          </>
+        ) : null
+      }
+      headerRightXstyle={
+        !isMobile
+          ? [
+              macTrafficLightRowPadStyle,
+              windowsCaptionRowPadStyle,
+              !isPanelOpen && windowsCaptionPadStyle,
+            ]
+          : undefined
+      }
+      showWindowDragStrip={!isMobile}
     />
   );
 
@@ -1318,7 +1393,7 @@ export function BotDetail({ botId }: BotDetailProps) {
         >
           {isMobile ? (
             <div {...stylex.props(styles.mobileShell)}>
-              {topBar}
+              {mobileTopBar}
               <div {...stylex.props(styles.mobileBody)}>{chatSurface}</div>
               <Drawer.Root open={isPanelOpen} onOpenChange={setOverlayOpen}>
                 <Drawer.Content side="bottom" xstyle={styles.mobileDrawerContent}>
@@ -1369,7 +1444,7 @@ export function BotDetail({ botId }: BotDetailProps) {
               <DesktopSessionDetailLayout
                 overlaySidebar={narrowCard}
                 defaultSizes={defaultSizes}
-                topBar={topBar}
+                topBar={null}
                 chatSurfaces={chatSurface}
                 terminalDock={null}
                 secondaryPanel={desktopSecondaryPanel}

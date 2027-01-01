@@ -1,0 +1,1785 @@
+import * as stylex from '@stylexjs/stylex';
+import {
+  DEFAULT_BOT_NAME,
+  isGenericInboxSettleAllowed,
+  parsePermissionSubjectRef,
+  type BotId,
+  type BotInboxCardDoc,
+  type MachineId,
+  type SessionId,
+  type WorkspaceId,
+} from '@lody/shared';
+import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
+import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
+import { AnimatePresence, motion, type Transition } from 'framer-motion';
+import { useAtomValue } from 'jotai';
+import {
+  AlertCircle,
+  ChevronDown,
+  ChevronUp,
+  ClipboardList,
+  Clock,
+  ExternalLink,
+  FileText,
+  GitPullRequest,
+  Info,
+  KeyRound,
+  MessageSquare,
+  MoreHorizontal,
+  Star,
+  X,
+} from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useTranslation } from 'react-i18next';
+import { cn } from '@lody/views/lib/cn';
+import coordinatorIdleAvatarUrl from '../../assets/bot-avatar/idle.png';
+import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
+import { useBotInboxCards } from '@/hooks/use-bot-inbox-cards';
+import { sendBotInboxAction } from '@/lib/bot-inbox-client';
+import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
+import { openExternalUrl } from '@/lib/native-browser';
+import { Menu } from '@/ui/menu';
+import { WINDOW_DRAG_EXEMPT_CLASS, WindowDragStrip } from '@/ui/window-drag-region';
+import { BotAttachmentList } from './bot-attachment-list';
+import { sendBotCollabRequestAction } from './bot-collab-shared';
+
+const OTHER_CHOICE_KEY = '__other_reply_in_chat__';
+const MONO_FONT =
+  'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace';
+const ATTENTION_DOT = `color-mix(in oklab, ${colors.warning}, ${colors.destructive} 25%)`;
+const DANGER_BG = `color-mix(in oklab, transparent, ${colors.destructive} 10%)`;
+
+/** Calibrated DevinBot motion tokens (`@melo/design-system/src/lib/springs`). */
+const EASE_OUT_250: [number, number, number, number] = [0.22, 1, 0.36, 1];
+const SPRING_FAST: Transition = { type: 'tween', duration: 0.18, ease: EASE_OUT_250 };
+const SPRING_EXIT_FAST: Transition = { type: 'tween', duration: 0.16, ease: EASE_OUT_250 };
+const SPRING_MODERATE: Transition = {
+  type: 'spring',
+  stiffness: 340,
+  damping: 32,
+  mass: 0.85,
+};
+
+type DeckBucket = 'active' | 'held' | 'snoozed';
+
+const isSafeHttpUrl = (value: string | undefined): value is string => {
+  if (!value) return false;
+  try {
+    const parsed = new URL(value);
+    return (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      !parsed.username &&
+      !parsed.password
+    );
+  } catch {
+    return false;
+  }
+};
+
+const shortSha = (sha: string): string => sha.trim().slice(0, 8);
+
+const formatRelative = (timestamp: number, justNowLabel: string): string => {
+  const diffSec = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
+  if (diffSec < 60) return justNowLabel;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  return `${Math.floor(diffHr / 24)}d ago`;
+};
+
+const parsePrRepoAndNumber = (prUrl: string): { repoSlug?: string; numberLabel?: string } => {
+  try {
+    const parsed = new URL(prUrl);
+    const parts = parsed.pathname.split('/').filter(Boolean);
+    if (parts.length >= 2) {
+      const repoSlug = `${parts[0]}/${parts[1]}`;
+      if (parts.length >= 4 && parts[2] === 'pull' && parts[3]) {
+        return { repoSlug, numberLabel: `#${parts[3]}` };
+      }
+      return { repoSlug };
+    }
+  } catch {
+    // Ignore non-URL refs
+  }
+  return {};
+};
+
+const snoozeUntil = (preset: 'hour' | 'tomorrow' | 'monday'): number => {
+  const now = Date.now();
+  if (preset === 'hour') return now + 60 * 60_000;
+  const date = new Date(now);
+  date.setHours(9, 0, 0, 0);
+  if (preset === 'tomorrow') {
+    date.setDate(date.getDate() + 1);
+    return date.getTime();
+  }
+  const delta = (8 - date.getDay()) % 7 || 7;
+  date.setDate(date.getDate() + delta);
+  return date.getTime();
+};
+
+const styles = stylex.create({
+  headerIdentity: {
+    pointerEvents: 'none',
+    position: 'absolute',
+    insetInline: 0,
+    top: 0,
+    zIndex: 26,
+    display: 'grid',
+    gridTemplateColumns: '1fr auto 1fr',
+    alignItems: 'start',
+    paddingTop: 10,
+    paddingInline: space[3],
+  },
+  headerSide: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[1.5],
+    minWidth: 0,
+    height: 52,
+  },
+  headerSideLeft: {
+    justifyContent: 'flex-start',
+  },
+  headerSideRight: {
+    justifyContent: 'flex-end',
+  },
+  headerSideInteractive: {
+    pointerEvents: 'auto',
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space[1.5],
+    minWidth: 0,
+  },
+  headerCenter: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+  },
+  dragStrip: {
+    zIndex: 25,
+    height: 52,
+  },
+  avatarBtn: {
+    pointerEvents: 'auto',
+    position: 'relative',
+    zIndex: 2,
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: 56,
+    height: 56,
+    padding: 0,
+    borderWidth: 0,
+    borderRadius: 16,
+    cornerShape: corner.shape,
+    backgroundColor: 'transparent',
+    cursor: 'pointer',
+    outlineStyle: 'none',
+    transitionProperty: 'transform',
+    transitionDuration: '200ms',
+    transitionTimingFunction: 'cubic-bezier(0.22, 1, 0.36, 1)',
+    transform: {
+      default: 'scale(1)',
+      ':hover': 'scale(1.08)',
+    },
+  },
+  avatarImg: {
+    width: 52,
+    height: 52,
+    borderRadius: 16,
+    cornerShape: corner.shape,
+    objectFit: 'cover',
+    boxShadow: shadow.medium,
+  },
+  scrim: {
+    position: 'absolute',
+    inset: 0,
+    zIndex: 22,
+    backgroundColor: 'transparent',
+  },
+  identityPill: {
+    pointerEvents: 'auto',
+    position: 'relative',
+    zIndex: 3,
+    marginTop: -6,
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    justifyContent: 'center',
+    maxWidth: 260,
+    paddingBlock: 5,
+    paddingInline: 14,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    borderRadius: 16,
+    cornerShape: corner.shape,
+    backgroundColor: {
+      default: colors.elevatedBackground,
+      ':hover': colors.secondaryBackground,
+    },
+    boxShadow: shadow.raised,
+    color: colors.label,
+    fontFamily: 'inherit',
+    textAlign: 'center',
+    cursor: 'pointer',
+    whiteSpace: 'nowrap',
+    transitionProperty: 'background-color',
+    transitionDuration: '140ms',
+  },
+  pillName: {
+    maxWidth: '100%',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+    fontWeight: 500,
+    color: colors.label,
+  },
+  pillAttention: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 5,
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    fontWeight: 500,
+    color: colors.warning,
+    fontVariantNumeric: 'tabular-nums',
+  },
+  pillDot: {
+    width: 6,
+    height: 6,
+    borderRadius: radius.full,
+    backgroundColor: ATTENTION_DOT,
+    flexShrink: 0,
+  },
+  pillMuted: {
+    color: colors.tertiaryLabel,
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    fontVariantNumeric: 'tabular-nums',
+  },
+  deckWrap: {
+    pointerEvents: 'none',
+    position: 'absolute',
+    insetInline: space[3],
+    top: 72,
+    zIndex: 27,
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+  },
+  card: {
+    pointerEvents: 'auto',
+    transformOrigin: 'top center',
+    display: 'flex',
+    flexDirection: 'column',
+    width: '100%',
+    maxWidth: 520,
+    maxHeight: '100%',
+    overflow: 'hidden',
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    borderRadius: 24,
+    cornerShape: corner.shape,
+    backgroundColor: colors.elevatedBackground,
+    boxShadow: shadow.large,
+    color: colors.label,
+  },
+  cardPeeking: {
+    pointerEvents: 'none',
+  },
+  header: {
+    flexShrink: 0,
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
+    paddingTop: 14,
+    paddingBottom: 4,
+    paddingInlineStart: 20,
+    paddingInlineEnd: 14,
+  },
+  headerLeft: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 6,
+    minWidth: 0,
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+  },
+  bucketTitle: {
+    fontWeight: 600,
+    color: colors.label,
+  },
+  bucketCount: {
+    color: colors.secondaryLabel,
+    fontVariantNumeric: 'tabular-nums',
+  },
+  headerRight: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 2,
+    flexShrink: 0,
+  },
+  headerIconBtn: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: 28,
+    height: 28,
+    padding: 0,
+    borderWidth: 0,
+    borderRadius: radius.full,
+    backgroundColor: { default: 'transparent', ':hover': colors.hoverFill },
+    color: { default: colors.secondaryLabel, ':hover': colors.label },
+    cursor: 'pointer',
+    ':disabled': {
+      opacity: 0.35,
+      cursor: 'default',
+    },
+  },
+  body: {
+    flex: 1,
+    minHeight: 0,
+    overflowY: 'auto',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 10,
+    paddingTop: 4,
+    paddingBottom: 10,
+    paddingInline: 18,
+  },
+  titleBlock: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 4,
+  },
+  title: {
+    margin: 0,
+    fontSize: 18,
+    lineHeight: '24px',
+    fontWeight: 600,
+    letterSpacing: '-0.015em',
+    color: colors.label,
+    overflowWrap: 'anywhere',
+  },
+  metaLine: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: 8,
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    color: colors.secondaryLabel,
+  },
+  kindLabel: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 5,
+  },
+  effortBadge: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    paddingBlock: 2,
+    paddingInline: 6,
+    borderRadius: 4,
+    backgroundColor: colors.wellBackground,
+    color: colors.secondaryLabel,
+    fontWeight: 500,
+  },
+  summary: {
+    margin: 0,
+    fontSize: text.subheadlineSize,
+    lineHeight: 1.5,
+    color: colors.label,
+    whiteSpace: 'pre-wrap',
+    overflowWrap: 'anywhere',
+  },
+  dl: {
+    margin: 0,
+    display: 'grid',
+    gridTemplateColumns: '84px minmax(0, 1fr)',
+    rowGap: 6,
+    columnGap: 12,
+    alignItems: 'center',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+  },
+  dlRow: {
+    display: 'contents',
+  },
+  dt: {
+    color: colors.secondaryLabel,
+  },
+  dd: {
+    margin: 0,
+    minWidth: 0,
+    color: colors.label,
+    overflowWrap: 'anywhere',
+  },
+  subjectCard: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 3,
+    width: '100%',
+    boxSizing: 'border-box',
+    paddingBlock: 8,
+    paddingInline: 12,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    borderRadius: 12,
+    cornerShape: corner.shape,
+    backgroundColor: {
+      default: colors.secondaryBackground,
+      ':hover': colors.hoverFill,
+    },
+    textAlign: 'start',
+    fontFamily: 'inherit',
+    cursor: 'pointer',
+    color: colors.label,
+    transitionProperty: 'background-color',
+    transitionDuration: '120ms',
+  },
+  subjectCardTitle: {
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+    fontWeight: 500,
+    color: colors.label,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  subjectCardMeta: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: 10,
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    color: colors.secondaryLabel,
+  },
+  subjectPrNum: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 4,
+    fontWeight: 500,
+    color: colors.label,
+  },
+  monoBox: {
+    overflowX: 'auto',
+    paddingBlock: 8,
+    paddingInline: 12,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    borderRadius: 10,
+    cornerShape: corner.shape,
+    backgroundColor: colors.wellBackground,
+    fontFamily: MONO_FONT,
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    color: colors.label,
+  },
+  hint: {
+    margin: 0,
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    color: colors.secondaryLabel,
+  },
+  monoText: {
+    fontFamily: MONO_FONT,
+  },
+  options: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 6,
+  },
+  option: {
+    display: 'flex',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    gap: 10,
+    width: '100%',
+    boxSizing: 'border-box',
+    paddingBlock: 8,
+    paddingInline: 10,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    borderRadius: 12,
+    cornerShape: corner.shape,
+    backgroundColor: {
+      default: colors.elevatedBackground,
+      ':hover': colors.secondaryBackground,
+    },
+    fontFamily: 'inherit',
+    textAlign: 'start',
+    cursor: 'pointer',
+    color: colors.label,
+    transitionProperty: 'background-color, border-color',
+    transitionDuration: '120ms',
+    ':disabled': {
+      opacity: 0.5,
+      cursor: 'default',
+    },
+  },
+  optionSelected: {
+    borderColor: colors.label,
+    backgroundColor: colors.secondaryBackground,
+  },
+  optionLeft: {
+    display: 'flex',
+    alignItems: 'flex-start',
+    gap: 10,
+    minWidth: 0,
+    flex: 1,
+  },
+  letter: {
+    flexShrink: 0,
+    marginTop: 1,
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: 20,
+    height: 20,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    borderRadius: 6,
+    backgroundColor: colors.wellBackground,
+    color: colors.secondaryLabel,
+    fontFamily: MONO_FONT,
+    fontSize: text.captionSize,
+    fontWeight: 500,
+    transitionProperty: 'background-color, border-color, color',
+    transitionDuration: '120ms',
+  },
+  letterSelected: {
+    borderColor: colors.label,
+    backgroundColor: colors.label,
+    color: colors.elevatedBackground,
+  },
+  optionLabel: {
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+    fontWeight: 500,
+    color: colors.label,
+  },
+  optionDesc: {
+    margin: '2px 0 0',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    color: colors.secondaryLabel,
+  },
+  recBadge: {
+    flexShrink: 0,
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 4,
+    paddingBlock: 2,
+    paddingInline: 8,
+    borderRadius: radius.full,
+    cornerShape: corner.round,
+    backgroundColor: colors.wellBackground,
+    color: colors.label,
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    fontWeight: 500,
+  },
+  otherOption: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    width: '100%',
+    boxSizing: 'border-box',
+    paddingBlock: 8,
+    paddingInline: 12,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    borderRadius: 12,
+    cornerShape: corner.shape,
+    backgroundColor: {
+      default: colors.elevatedBackground,
+      ':hover': colors.secondaryBackground,
+    },
+    color: { default: colors.secondaryLabel, ':hover': colors.label },
+    fontFamily: 'inherit',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    fontWeight: 500,
+    cursor: 'pointer',
+  },
+  otherOptionLeft: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 8,
+  },
+  secretBox: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 8,
+    paddingBlock: 10,
+    paddingInline: 12,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    borderRadius: 12,
+    cornerShape: corner.shape,
+    backgroundColor: colors.secondaryBackground,
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: colors.label,
+  },
+  errorBox: {
+    display: 'flex',
+    alignItems: 'flex-start',
+    gap: 8,
+    paddingBlock: 8,
+    paddingInline: 12,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    borderRadius: 10,
+    cornerShape: corner.shape,
+    backgroundColor: DANGER_BG,
+    color: colors.destructive,
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+  },
+  footer: {
+    flexShrink: 0,
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    gap: 8,
+    paddingTop: 10,
+    paddingBottom: 12,
+    paddingInline: 18,
+    borderTopWidth: 1,
+    borderTopStyle: 'solid',
+    borderTopColor: colors.separator,
+    backgroundColor: colors.elevatedBackground,
+  },
+  splitPill: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    height: 32,
+    overflow: 'hidden',
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    borderRadius: radius.full,
+    cornerShape: corner.round,
+    backgroundColor: colors.elevatedBackground,
+  },
+  splitMain: {
+    height: '100%',
+    paddingInline: 14,
+    borderWidth: 0,
+    backgroundColor: { default: 'transparent', ':hover': colors.hoverFill },
+    color: colors.label,
+    fontFamily: 'inherit',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    fontWeight: 500,
+    cursor: 'pointer',
+    ':disabled': {
+      opacity: 0.45,
+      cursor: 'default',
+    },
+  },
+  splitCaret: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    height: '100%',
+    paddingInline: 8,
+    borderWidth: 0,
+    borderInlineStartWidth: 1,
+    borderInlineStartStyle: 'solid',
+    borderInlineStartColor: colors.separator,
+    backgroundColor: { default: 'transparent', ':hover': colors.hoverFill },
+    color: colors.secondaryLabel,
+    cursor: 'pointer',
+  },
+  secondaryPill: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    height: 32,
+    paddingInline: 14,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    borderRadius: radius.full,
+    cornerShape: corner.round,
+    backgroundColor: {
+      default: colors.secondaryBackground,
+      ':hover': colors.hoverFill,
+    },
+    color: colors.label,
+    fontFamily: 'inherit',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    fontWeight: 500,
+    cursor: 'pointer',
+    ':disabled': {
+      opacity: 0.45,
+      cursor: 'default',
+    },
+  },
+  primaryPill: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 6,
+    height: 32,
+    paddingInline: 16,
+    borderWidth: 0,
+    borderRadius: radius.full,
+    cornerShape: corner.round,
+    backgroundColor: colors.label,
+    color: colors.elevatedBackground,
+    fontFamily: 'inherit',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    fontWeight: 500,
+    cursor: 'pointer',
+    ':disabled': {
+      opacity: 0.45,
+      cursor: 'default',
+    },
+  },
+});
+
+function KindMeta({ kind }: { kind: BotInboxCardDoc['kind'] }) {
+  const { t } = useTranslation();
+  if (kind === 'pr_gate') {
+    return (
+      <span {...stylex.props(styles.kindLabel)}>
+        <GitPullRequest size={13} aria-hidden="true" />
+        <span>{t('inbox.bot.kindPr', 'Pull request review')}</span>
+      </span>
+    );
+  }
+  if (kind === 'permission') {
+    return (
+      <span {...stylex.props(styles.kindLabel)}>
+        <KeyRound size={13} aria-hidden="true" />
+        <span>{t('inbox.bot.kindPermission', 'Permission request')}</span>
+      </span>
+    );
+  }
+  if (kind === 'secret') {
+    return (
+      <span {...stylex.props(styles.kindLabel)}>
+        <KeyRound size={13} aria-hidden="true" />
+        <span>{t('inbox.bot.kindSecret', 'Secret')}</span>
+      </span>
+    );
+  }
+  if (kind === 'fyi') {
+    return (
+      <span {...stylex.props(styles.kindLabel)}>
+        <Info size={13} aria-hidden="true" />
+        <span>{t('inbox.bot.kindFyi', 'FYI')}</span>
+      </span>
+    );
+  }
+  if (kind === 'decision') {
+    return (
+      <span {...stylex.props(styles.kindLabel)}>
+        <MessageSquare size={13} aria-hidden="true" />
+        <span>{t('inbox.bot.kindDecision', 'Decision')}</span>
+      </span>
+    );
+  }
+  return (
+    <span {...stylex.props(styles.kindLabel)}>
+      <ClipboardList size={13} aria-hidden="true" />
+      <span>{t('inbox.bot.kindRequest', 'Request')}</span>
+    </span>
+  );
+}
+
+/**
+ * DevinBot `BotTopHeaderAndInbox` + morphing single-card `NeedsYouDeck`:
+ * - Top-center 52px live Bot avatar (`data-bot-header-identity="true"`)
+ * - Morphing floating identity pill (`Lody` + amber `N need you`)
+ * - Expands from `origin: top center` with calibrated spring + blur into one
+ *   focused 24px-radius card (`Needs you 1/N`, `On hold 1/N`, `Snoozed 1/N`)
+ * - Supports `Hold Alt` (180ms) peek transparency, `Esc` close, wheel-forwarding
+ *   scrim, dynamic `bottomOffset`, and `onExpandedChange` for transcript blur.
+ */
+export function BotNeedsYouDeck({
+  botId,
+  botName = DEFAULT_BOT_NAME,
+  avatarUrl,
+  workspaceId,
+  machineId,
+  bottomOffset = 148,
+  headerLeftSlot,
+  headerRightSlot,
+  headerLeftXstyle,
+  headerRightXstyle,
+  showWindowDragStrip = false,
+  onOpenBotSettings,
+  onExpandedChange,
+  onReplyInChat,
+}: {
+  botId: BotId;
+  botName?: string;
+  avatarUrl?: string | null;
+  workspaceId: WorkspaceId;
+  machineId: MachineId;
+  bottomOffset?: number;
+  headerLeftSlot?: ReactNode;
+  headerRightSlot?: ReactNode;
+  headerLeftXstyle?: stylex.StyleXStyles;
+  headerRightXstyle?: stylex.StyleXStyles;
+  showWindowDragStrip?: boolean;
+  onOpenBotSettings?: () => void;
+  onExpandedChange?: (expanded: boolean, peeking: boolean) => void;
+  onReplyInChat: (card: BotInboxCardDoc) => void;
+}) {
+  const { t } = useTranslation();
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const currentUserId = useWorkspaceLocalAccountId();
+  const { cards } = useBotInboxCards({ enabled: true });
+
+  const [selection, setSelection] = useState<{ bucket: DeckBucket; cardId: string } | null>(null);
+  const [holdPeeking, setHoldPeeking] = useState(false);
+  const [decisionSelection, setDecisionSelection] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const primaryRef = useRef<HTMLButtonElement | null>(null);
+
+  const buckets = useMemo(() => {
+    const mine = Object.values(cards).filter((card) => card.botId === botId);
+    const sortByPriority = (a: BotInboxCardDoc, b: BotInboxCardDoc) =>
+      (b.isBlocking ? 1 : 0) - (a.isBlocking ? 1 : 0) ||
+      b.priority - a.priority ||
+      (b.engagedAt || b.updatedAt) - (a.engagedAt || a.updatedAt);
+    return {
+      active: mine.filter((c) => c.status === 'active').sort(sortByPriority),
+      held: mine.filter((c) => c.status === 'snoozed' && c.automaticallyHeld).sort(sortByPriority),
+      snoozed: mine
+        .filter((c) => c.status === 'snoozed' && !c.automaticallyHeld)
+        .sort(sortByPriority),
+    };
+  }, [botId, cards]);
+
+  const activeBucket: DeckBucket = selection?.bucket ?? 'active';
+  const bucketItems = buckets[activeBucket];
+  const currentIndex = selection ? bucketItems.findIndex((c) => c.id === selection.cardId) : -1;
+  const item = currentIndex >= 0 ? bucketItems[currentIndex] : undefined;
+  const isExpanded = Boolean(item);
+  const deferredCount = buckets.held.length + buckets.snoozed.length;
+
+  useEffect(() => {
+    onExpandedChange?.(isExpanded, holdPeeking);
+  }, [holdPeeking, isExpanded, onExpandedChange]);
+
+  const closeDeck = useCallback(() => {
+    setSelection(null);
+    setHoldPeeking(false);
+    setError(null);
+  }, []);
+
+  useEffect(() => {
+    if (!selection || currentIndex >= 0) return;
+    const next = buckets[selection.bucket][0];
+    if (next) {
+      setSelection({ bucket: selection.bucket, cardId: next.id });
+    } else {
+      setSelection(null);
+      setHoldPeeking(false);
+    }
+  }, [buckets, currentIndex, selection]);
+
+  useEffect(() => {
+    if (!isExpanded) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let peeking = false;
+    const stopPeek = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (peeking) {
+        peeking = false;
+        setHoldPeeking(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      const inEditable = Boolean(
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+      );
+      if (event.key === 'Escape' && !inEditable) {
+        event.preventDefault();
+        stopPeek();
+        closeDeck();
+        return;
+      }
+      if (event.key === 'Enter' && event.altKey && !inEditable) {
+        event.preventDefault();
+        primaryRef.current?.click();
+        return;
+      }
+      if (event.key !== 'Alt' || event.metaKey || event.ctrlKey || event.shiftKey) {
+        stopPeek();
+        return;
+      }
+      if (event.repeat || timer) return;
+      timer = setTimeout(() => {
+        timer = null;
+        peeking = true;
+        setHoldPeeking(true);
+      }, 180);
+    };
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.key === 'Alt') stopPeek();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', stopPeek);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', stopPeek);
+      stopPeek();
+    };
+  }, [closeDeck, isExpanded]);
+
+  const runAction = async (
+    card: BotInboxCardDoc,
+    action: Parameters<typeof sendBotInboxAction>[0]['action']
+  ) => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    const result = await sendBotInboxAction({
+      machineId,
+      workspaceId,
+      sessionId: card.sourceSessionId as SessionId,
+      action,
+    });
+    setBusy(false);
+    if (!result.ok) {
+      setError(t('inbox.bot.actionFailed', 'Could not update this card'));
+    }
+  };
+
+  const runCollab = async (card: BotInboxCardDoc, optionId: string) => {
+    const requestId = card.subjectRef?.startsWith('collab_request:')
+      ? card.subjectRef.slice('collab_request:'.length)
+      : '';
+    if (!requestId || busy) return;
+    setBusy(true);
+    setError(null);
+    const base = { toBotId: card.botId as BotId, requestId };
+    const action =
+      optionId === 'approve'
+        ? { kind: 'approve' as const, ...base, reviewBeforeSend: false }
+        : optionId === 'draft'
+          ? { kind: 'approve' as const, ...base, reviewBeforeSend: true }
+          : optionId === 'decline'
+            ? { kind: 'reject' as const, ...base }
+            : { kind: 'acknowledge' as const, ...base };
+    const res = await sendBotCollabRequestAction({
+      bot: { machineId, activeSessionId: card.sourceSessionId as SessionId },
+      workspaceId,
+      action,
+      t,
+    });
+    setBusy(false);
+    if (!res) setError(t('inbox.bot.actionFailed', 'Could not update this card'));
+  };
+
+  const answerPermission = async (
+    card: BotInboxCardDoc,
+    kind: 'allow_once' | 'allow_always' | 'reject_once'
+  ) => {
+    const permissionRef = parsePermissionSubjectRef(card.subjectRef);
+    if (!permissionRef || busy || !runtime?.requestSessionInteractions || !currentUserId) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const targetSessionId = permissionRef.sessionId as SessionId;
+      const listed = (await runtime.requestSessionInteractions(
+        machineId,
+        targetSessionId,
+        currentUserId,
+        { action: 'list' }
+      )) as {
+        pending?: Array<{
+          interactionId?: string;
+          turnId?: string;
+          toolCall?: {
+            permissionRequest?: {
+              requestId?: string;
+              options?: Array<{ kind?: string; optionId?: string }>;
+            };
+          };
+        }>;
+      };
+      const pending = listed.pending?.find(
+        (entry) => entry.interactionId === permissionRef.interactionId
+      );
+      const request = pending?.toolCall?.permissionRequest;
+      if (!pending?.interactionId || !pending.turnId || !request?.requestId) {
+        throw new Error('This permission request is no longer pending.');
+      }
+      const option = request.options?.find((c) => c.kind === kind);
+      const result = (await runtime.requestSessionInteractions(
+        machineId,
+        targetSessionId,
+        currentUserId,
+        {
+          action: 'respond',
+          reply: {
+            interactionId: pending.interactionId,
+            turnId: pending.turnId,
+            requestId: request.requestId,
+            responseId: crypto.randomUUID(),
+            outcome: { outcome: 'selected', optionId: option?.optionId ?? kind },
+          },
+        }
+      )) as { disposition?: string };
+      if (result.disposition === 'rejected') throw new Error('Permission answer was rejected.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not answer the permission request.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const openCollapsed = () => {
+    if (buckets.active[0]) {
+      setSelection({ bucket: 'active', cardId: buckets.active[0].id });
+    } else if (buckets.held[0]) {
+      setSelection({ bucket: 'held', cardId: buckets.held[0].id });
+    } else if (buckets.snoozed[0]) {
+      setSelection({ bucket: 'snoozed', cardId: buckets.snoozed[0].id });
+    } else {
+      onOpenBotSettings?.();
+    }
+  };
+
+  const bucketTitle =
+    activeBucket === 'active'
+      ? t('inbox.bot.needsYou', 'Needs you')
+      : activeBucket === 'held'
+        ? t('inbox.bot.onHoldBadge', 'On hold')
+        : t('inbox.bot.snoozedBadge', 'Snoozed');
+  const isDeferred = activeBucket !== 'active';
+  const genericSettleAllowed = item ? isGenericInboxSettleAllowed(item) : false;
+  const permissionRef = item ? parsePermissionSubjectRef(item.subjectRef) : null;
+  const collabRequestId = item?.subjectRef?.startsWith('collab_request:')
+    ? item.subjectRef.slice('collab_request:'.length)
+    : null;
+  const defaultDecisionId =
+    item?.options?.find((opt) => opt.recommended)?.id ?? item?.options?.[0]?.id ?? '';
+  const selectedDecisionKey = item ? (decisionSelection[item.id] ?? defaultDecisionId) : '';
+  const prUrl =
+    item?.subject?.kind === 'pr' && item.subject.url && isSafeHttpUrl(item.subject.url)
+      ? item.subject.url
+      : undefined;
+  const prMeta = prUrl ? parsePrRepoAndNumber(prUrl) : {};
+  const docSubject = item?.subject?.kind === 'doc' ? item.subject : undefined;
+
+  const handlePrimaryDecision = () => {
+    if (!item) return;
+    if (selectedDecisionKey === OTHER_CHOICE_KEY) {
+      closeDeck();
+      onReplyInChat(item);
+      return;
+    }
+    const chosen = item.options?.find((opt) => opt.id === selectedDecisionKey);
+    if (!chosen) return;
+    if (collabRequestId) {
+      void runCollab(item, chosen.id);
+    } else {
+      void runAction(item, {
+        kind: 'resolve',
+        cardId: item.id,
+        optionId: chosen.id,
+        note: chosen.label,
+      });
+    }
+  };
+
+  return (
+    <>
+      {/* 1. Click-outside scrim */}
+      <AnimatePresence>
+        {isExpanded && !holdPeeking ? (
+          <motion.div
+            key="bot-inbox-scrim"
+            aria-hidden="true"
+            data-bot-needs-you-scrim=""
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.18 }}
+            onClick={closeDeck}
+            {...stylex.props(styles.scrim)}
+          />
+        ) : null}
+      </AnimatePresence>
+
+      {/* 2. Single Top Row: left controls + centered 52px avatar/pill + right actions */}
+      {showWindowDragStrip ? <WindowDragStrip xstyle={styles.dragStrip} /> : null}
+      <div {...stylex.props(styles.headerIdentity)} data-bot-header-identity="">
+        <div {...stylex.props(styles.headerSide, styles.headerSideLeft, headerLeftXstyle)}>
+          {headerLeftSlot ? (
+            <div
+              className={cn(
+                stylex.props(styles.headerSideInteractive).className,
+                WINDOW_DRAG_EXEMPT_CLASS
+              )}
+            >
+              {headerLeftSlot}
+            </div>
+          ) : null}
+        </div>
+
+        <div {...stylex.props(styles.headerCenter)}>
+          <button
+            type="button"
+            aria-label={`${botName} settings`}
+            onClick={() => onOpenBotSettings?.()}
+            className={cn(stylex.props(styles.avatarBtn).className, WINDOW_DRAG_EXEMPT_CLASS)}
+          >
+            <img
+              src={avatarUrl || coordinatorIdleAvatarUrl}
+              alt=""
+              width={52}
+              height={52}
+              draggable={false}
+              {...stylex.props(styles.avatarImg)}
+            />
+          </button>
+
+          <AnimatePresence initial={false}>
+            {!isExpanded ? (
+              <motion.button
+                key="bot-identity-pill"
+                type="button"
+                data-bot-needs-you-pill=""
+                initial={{ opacity: 0, scale: 0.9, filter: 'blur(4px)' }}
+                animate={{ opacity: 1, scale: 1, filter: 'blur(0px)' }}
+                exit={{ opacity: 0, scale: 0.9, filter: 'blur(4px)' }}
+                transition={SPRING_FAST}
+                onClick={openCollapsed}
+                className={cn(
+                  stylex.props(styles.identityPill).className,
+                  WINDOW_DRAG_EXEMPT_CLASS
+                )}
+              >
+                <span {...stylex.props(styles.pillName)}>{botName}</span>
+                {buckets.active.length > 0 ? (
+                  <span {...stylex.props(styles.pillAttention)}>
+                    <span {...stylex.props(styles.pillDot)} aria-hidden="true" />
+                    <span>
+                      {buckets.active.length === 1
+                        ? t('inbox.bot.needYouOne', '1 needs you')
+                        : t('inbox.bot.needYouMany', '{{count}} need you', {
+                            count: buckets.active.length,
+                          })}
+                    </span>
+                    {deferredCount > 0 ? (
+                      <span {...stylex.props(styles.pillMuted)}>{`+${deferredCount}`}</span>
+                    ) : null}
+                  </span>
+                ) : deferredCount > 0 ? (
+                  <span {...stylex.props(styles.pillMuted)}>
+                    {buckets.held.length > 0
+                      ? t('inbox.bot.onHoldCount', '{{count}} on hold', {
+                          count: buckets.held.length,
+                        })
+                      : t('inbox.bot.snoozedCount', '{{count}} snoozed', {
+                          count: buckets.snoozed.length,
+                        })}
+                  </span>
+                ) : null}
+              </motion.button>
+            ) : null}
+          </AnimatePresence>
+        </div>
+
+        <div {...stylex.props(styles.headerSide, styles.headerSideRight, headerRightXstyle)}>
+          {headerRightSlot ? (
+            <div
+              className={cn(
+                stylex.props(styles.headerSideInteractive).className,
+                WINDOW_DRAG_EXEMPT_CLASS
+              )}
+            >
+              {headerRightSlot}
+            </div>
+          ) : null}
+        </div>
+      </div>
+
+      {/* 3. Morphing Floating NeedsYouDeck Card (origin-top, blur + spring) */}
+      <AnimatePresence>
+        {isExpanded && item ? (
+          <div
+            {...stylex.props(styles.deckWrap)}
+            style={{ bottom: bottomOffset }}
+            data-bot-needs-you-deck=""
+          >
+            <motion.section
+              key="bot-needs-you-card"
+              role="dialog"
+              aria-label={`${bucketTitle} (${currentIndex + 1} of ${bucketItems.length})`}
+              initial={{ opacity: 0, scale: 0.92, y: -8, filter: 'blur(5px)' }}
+              animate={{
+                opacity: holdPeeking ? 0.08 : 1,
+                scale: 1,
+                y: 0,
+                filter: 'blur(0px)',
+              }}
+              exit={{
+                opacity: 0,
+                scale: 0.88,
+                y: -8,
+                filter: 'blur(5px)',
+                transition: SPRING_EXIT_FAST,
+              }}
+              transition={SPRING_MODERATE}
+              {...stylex.props(styles.card, holdPeeking && styles.cardPeeking)}
+            >
+              <header {...stylex.props(styles.header)}>
+                <div {...stylex.props(styles.headerLeft)}>
+                  <span {...stylex.props(styles.bucketTitle)}>{bucketTitle}</span>
+                  <span {...stylex.props(styles.bucketCount)}>
+                    {`${currentIndex + 1}/${bucketItems.length}`}
+                  </span>
+                </div>
+
+                <div {...stylex.props(styles.headerRight)}>
+                  <button
+                    type="button"
+                    aria-label={t('inbox.bot.prevItem', 'Previous item')}
+                    disabled={currentIndex <= 0}
+                    onClick={() => {
+                      const prev = bucketItems[currentIndex - 1];
+                      if (prev) {
+                        setError(null);
+                        setSelection({ bucket: activeBucket, cardId: prev.id });
+                      }
+                    }}
+                    {...stylex.props(styles.headerIconBtn)}
+                  >
+                    <ChevronUp size={16} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={t('inbox.bot.nextItem', 'Next item')}
+                    disabled={currentIndex >= bucketItems.length - 1}
+                    onClick={() => {
+                      const next = bucketItems[currentIndex + 1];
+                      if (next) {
+                        setError(null);
+                        setSelection({ bucket: activeBucket, cardId: next.id });
+                      }
+                    }}
+                    {...stylex.props(styles.headerIconBtn)}
+                  >
+                    <ChevronDown size={16} aria-hidden="true" />
+                  </button>
+
+                  <Menu.Root>
+                    <Menu.Trigger
+                      render={
+                        <button
+                          type="button"
+                          aria-label={t('inbox.bot.moreActions', 'More actions')}
+                          {...stylex.props(styles.headerIconBtn)}
+                        />
+                      }
+                    >
+                      <MoreHorizontal size={16} aria-hidden="true" />
+                    </Menu.Trigger>
+                    <Menu.Content align="end">
+                      <Menu.Item
+                        icon={MessageSquare}
+                        onClick={() => {
+                          closeDeck();
+                          onReplyInChat(item);
+                        }}
+                      >
+                        {t('inbox.bot.replyInChat', 'Reply in chat')}
+                      </Menu.Item>
+                      {prUrl ? (
+                        <Menu.Item icon={ExternalLink} onClick={() => void openExternalUrl(prUrl)}>
+                          {t('inbox.bot.openGithub', 'Open on GitHub')}
+                        </Menu.Item>
+                      ) : null}
+                      {genericSettleAllowed && activeBucket === 'active' ? (
+                        <>
+                          <Menu.Separator />
+                          <Menu.Item
+                            icon={Clock}
+                            onClick={() =>
+                              void runAction(item, {
+                                kind: 'snooze',
+                                cardId: item.id,
+                                until: snoozeUntil('hour'),
+                              })
+                            }
+                          >
+                            {t('inbox.bot.snoozeOneHour', 'Snooze for 1 hour')}
+                          </Menu.Item>
+                          <Menu.Item
+                            icon={Clock}
+                            onClick={() =>
+                              void runAction(item, {
+                                kind: 'snooze',
+                                cardId: item.id,
+                                until: snoozeUntil('tomorrow'),
+                              })
+                            }
+                          >
+                            {t('inbox.bot.snoozeTomorrow', 'Tomorrow morning (09:00)')}
+                          </Menu.Item>
+                          <Menu.Item
+                            icon={Clock}
+                            onClick={() =>
+                              void runAction(item, {
+                                kind: 'snooze',
+                                cardId: item.id,
+                                until: snoozeUntil('monday'),
+                              })
+                            }
+                          >
+                            {t('inbox.bot.snoozeMonday', 'Next Monday (09:00)')}
+                          </Menu.Item>
+                        </>
+                      ) : genericSettleAllowed ? (
+                        <>
+                          <Menu.Separator />
+                          <Menu.Item
+                            onClick={() =>
+                              void runAction(item, { kind: 'unsnooze', cardId: item.id })
+                            }
+                          >
+                            {t('inbox.bot.bringBack', 'Bring back to Needs you')}
+                          </Menu.Item>
+                        </>
+                      ) : null}
+                      <Menu.Separator />
+                      {buckets.active.length > 0 ? (
+                        <Menu.Item
+                          onClick={() =>
+                            setSelection({ bucket: 'active', cardId: buckets.active[0]!.id })
+                          }
+                        >
+                          {`${t('inbox.bot.needsYou', 'Needs you')} (${buckets.active.length})`}
+                        </Menu.Item>
+                      ) : null}
+                      {buckets.held.length > 0 ? (
+                        <Menu.Item
+                          onClick={() =>
+                            setSelection({ bucket: 'held', cardId: buckets.held[0]!.id })
+                          }
+                        >
+                          {`${t('inbox.bot.onHoldBadge', 'On hold')} (${buckets.held.length})`}
+                        </Menu.Item>
+                      ) : null}
+                      {buckets.snoozed.length > 0 ? (
+                        <Menu.Item
+                          onClick={() =>
+                            setSelection({ bucket: 'snoozed', cardId: buckets.snoozed[0]!.id })
+                          }
+                        >
+                          {`${t('inbox.bot.snoozedBadge', 'Snoozed')} (${buckets.snoozed.length})`}
+                        </Menu.Item>
+                      ) : null}
+                    </Menu.Content>
+                  </Menu.Root>
+
+                  <button
+                    type="button"
+                    aria-label={t('inbox.bot.closeDeck', 'Close Needs you')}
+                    onClick={closeDeck}
+                    {...stylex.props(styles.headerIconBtn)}
+                  >
+                    <X size={16} aria-hidden="true" />
+                  </button>
+                </div>
+              </header>
+
+              <AnimatePresence mode="wait" initial={false}>
+                <motion.div
+                  key={item.id}
+                  initial={{ opacity: 0, y: 4 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -4 }}
+                  transition={SPRING_FAST}
+                  {...stylex.props(styles.body)}
+                >
+                  <div {...stylex.props(styles.titleBlock)}>
+                    <h2 {...stylex.props(styles.title)}>{item.title}</h2>
+                    <div {...stylex.props(styles.metaLine)}>
+                      <KindMeta kind={item.kind} />
+                      <span>
+                        {formatRelative(
+                          item.engagedAt || item.updatedAt || item.createdAt,
+                          t('inbox.bot.justNow', 'Just now')
+                        )}
+                      </span>
+                      {item.effort && item.effort !== 'quick' ? (
+                        <span {...stylex.props(styles.effortBadge)}>
+                          {item.effort === 'deep'
+                            ? t('inbox.bot.effortDeep', 'Deep review')
+                            : t('inbox.bot.effortShort', 'Short')}
+                        </span>
+                      ) : null}
+                    </div>
+                  </div>
+
+                  {item.details || item.summary ? (
+                    <p {...stylex.props(styles.summary)}>{item.details || item.summary}</p>
+                  ) : null}
+
+                  {item.tickets?.length || item.connections?.length || item.attachments?.length ? (
+                    <dl {...stylex.props(styles.dl)}>
+                      {item.tickets?.length ? (
+                        <div {...stylex.props(styles.dlRow)}>
+                          <dt {...stylex.props(styles.dt)}>{t('inbox.bot.tickets', 'Tickets')}</dt>
+                          <dd {...stylex.props(styles.dd)}>{item.tickets.join(', ')}</dd>
+                        </div>
+                      ) : null}
+                      {item.attachments?.length ? (
+                        <div {...stylex.props(styles.dlRow)}>
+                          <dt {...stylex.props(styles.dt)}>
+                            {t('inbox.bot.attachments', 'Attachments')}
+                          </dt>
+                          <dd {...stylex.props(styles.dd)}>
+                            <BotAttachmentList
+                              attachments={item.attachments}
+                              sessionId={item.sourceSessionId as SessionId}
+                            />
+                          </dd>
+                        </div>
+                      ) : null}
+                      {item.connections?.length ? (
+                        <div {...stylex.props(styles.dlRow)}>
+                          <dt {...stylex.props(styles.dt)}>
+                            {t('inbox.bot.connections', 'Connections')}
+                          </dt>
+                          <dd {...stylex.props(styles.dd)}>{item.connections.join(', ')}</dd>
+                        </div>
+                      ) : null}
+                    </dl>
+                  ) : null}
+
+                  {prUrl ? (
+                    <button
+                      type="button"
+                      onClick={() => void openExternalUrl(prUrl)}
+                      {...stylex.props(styles.subjectCard)}
+                    >
+                      <span {...stylex.props(styles.subjectCardTitle)}>
+                        {prMeta.repoSlug || item.subject?.approvalLabel || item.title}
+                      </span>
+                      <span {...stylex.props(styles.subjectCardMeta)}>
+                        <span {...stylex.props(styles.subjectPrNum)}>
+                          <GitPullRequest size={13} aria-hidden="true" />
+                          <span>{prMeta.numberLabel || 'PR'}</span>
+                        </span>
+                        {item.subject?.headSha ? (
+                          <span {...stylex.props(styles.monoText)}>
+                            {shortSha(item.subject.headSha)}
+                          </span>
+                        ) : null}
+                        {item.subject?.base ? <span>{`→ ${item.subject.base}`}</span> : null}
+                      </span>
+                    </button>
+                  ) : null}
+
+                  {docSubject ? (
+                    <div {...stylex.props(styles.subjectCard)}>
+                      <span {...stylex.props(styles.subjectCardTitle)}>
+                        <FileText size={13} aria-hidden="true" />{' '}
+                        {docSubject.filename || item.title}
+                      </span>
+                      <span {...stylex.props(styles.subjectCardMeta)}>
+                        {docSubject.lineCount !== undefined ? (
+                          <span>{`${docSubject.lineCount} lines`}</span>
+                        ) : null}
+                        {docSubject.pageCount !== undefined ? (
+                          <span>{`${docSubject.pageCount} pages`}</span>
+                        ) : null}
+                      </span>
+                    </div>
+                  ) : null}
+
+                  {permissionRef ? (
+                    <>
+                      <div {...stylex.props(styles.monoBox)}>{item.subjectRef}</div>
+                      <p {...stylex.props(styles.hint)}>
+                        {t(
+                          'inbox.bot.permissionScopeHint',
+                          'Allow all for this session grants full access to this root session tree only; future sessions remain protected.'
+                        )}
+                      </p>
+                    </>
+                  ) : null}
+
+                  {item.kind === 'secret' ? (
+                    <div {...stylex.props(styles.secretBox)}>
+                      <KeyRound size={15} aria-hidden="true" />
+                      <span>
+                        {t(
+                          'inbox.bot.secretDomain',
+                          'Credentials are managed in the native connector dialog.'
+                        )}
+                      </span>
+                    </div>
+                  ) : null}
+
+                  {item.kind === 'decision' && activeBucket === 'active' ? (
+                    <div {...stylex.props(styles.options)}>
+                      {(item.options ?? []).map((opt, optIdx) => {
+                        const isSelected = selectedDecisionKey === opt.id;
+                        const letter = String.fromCharCode(65 + (optIdx % 26));
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              setDecisionSelection((prev) => ({ ...prev, [item.id]: opt.id }))
+                            }
+                            {...stylex.props(styles.option, isSelected && styles.optionSelected)}
+                          >
+                            <span {...stylex.props(styles.optionLeft)}>
+                              <span
+                                {...stylex.props(
+                                  styles.letter,
+                                  isSelected && styles.letterSelected
+                                )}
+                              >
+                                {letter}
+                              </span>
+                              <span>
+                                <span {...stylex.props(styles.optionLabel)}>{opt.label}</span>
+                                {opt.description ? (
+                                  <p {...stylex.props(styles.optionDesc)}>{opt.description}</p>
+                                ) : null}
+                              </span>
+                            </span>
+                            {opt.recommended ? (
+                              <span {...stylex.props(styles.recBadge)}>
+                                <Star size={11} aria-hidden="true" />
+                                <span>{t('inbox.bot.recommended', 'Recommended')}</span>
+                              </span>
+                            ) : null}
+                          </button>
+                        );
+                      })}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDecisionSelection((prev) => ({
+                            ...prev,
+                            [item.id]: OTHER_CHOICE_KEY,
+                          }));
+                          closeDeck();
+                          onReplyInChat(item);
+                        }}
+                        {...stylex.props(
+                          styles.otherOption,
+                          selectedDecisionKey === OTHER_CHOICE_KEY && styles.optionSelected
+                        )}
+                      >
+                        <span {...stylex.props(styles.otherOptionLeft)}>
+                          <MessageSquare size={13} aria-hidden="true" />
+                          <span>
+                            {t('inbox.bot.otherReplyInChat', 'Other (reply in chat below)')}
+                          </span>
+                        </span>
+                      </button>
+                    </div>
+                  ) : null}
+
+                  {error ? (
+                    <div role="alert" {...stylex.props(styles.errorBox)}>
+                      <AlertCircle size={14} aria-hidden="true" />
+                      <span>{error}</span>
+                    </div>
+                  ) : null}
+                </motion.div>
+              </AnimatePresence>
+
+              <footer {...stylex.props(styles.footer)} data-bot-needs-you-footer="">
+                {permissionRef || genericSettleAllowed ? (
+                  <div {...stylex.props(styles.splitPill)}>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => {
+                        if (isDeferred && genericSettleAllowed) {
+                          void runAction(item, { kind: 'unsnooze', cardId: item.id });
+                        } else if (permissionRef) {
+                          void answerPermission(item, 'reject_once');
+                        } else if (genericSettleAllowed) {
+                          void runAction(item, { kind: 'dismiss', cardId: item.id });
+                        }
+                      }}
+                      {...stylex.props(styles.splitMain)}
+                    >
+                      {isDeferred && genericSettleAllowed
+                        ? item.automaticallyHeld
+                          ? t('inbox.bot.bringBack', 'Bring back to Needs you')
+                          : t('inbox.bot.returnToQueue', 'Return to queue')
+                        : permissionRef
+                          ? t('inbox.bot.reject', 'Reject')
+                          : t('inbox.bot.dismiss', 'Dismiss')}
+                    </button>
+                    <Menu.Root>
+                      <Menu.Trigger
+                        render={
+                          <button
+                            type="button"
+                            aria-label={t('inbox.bot.moreActions', 'More actions')}
+                            {...stylex.props(styles.splitCaret)}
+                          />
+                        }
+                      >
+                        <ChevronDown size={13} aria-hidden="true" />
+                      </Menu.Trigger>
+                      <Menu.Content align="end">
+                        {genericSettleAllowed ? (
+                          <>
+                            <Menu.Item
+                              icon={Clock}
+                              onClick={() =>
+                                void runAction(item, {
+                                  kind: 'snooze',
+                                  cardId: item.id,
+                                  until: snoozeUntil('hour'),
+                                })
+                              }
+                            >
+                              {t('inbox.bot.snoozeOneHour', 'Snooze for 1 hour')}
+                            </Menu.Item>
+                            <Menu.Item
+                              icon={Clock}
+                              onClick={() =>
+                                void runAction(item, {
+                                  kind: 'snooze',
+                                  cardId: item.id,
+                                  until: snoozeUntil('tomorrow'),
+                                })
+                              }
+                            >
+                              {t('inbox.bot.snoozeTomorrow', 'Tomorrow morning (09:00)')}
+                            </Menu.Item>
+                            <Menu.Item
+                              icon={Clock}
+                              onClick={() =>
+                                void runAction(item, {
+                                  kind: 'snooze',
+                                  cardId: item.id,
+                                  until: snoozeUntil('monday'),
+                                })
+                              }
+                            >
+                              {t('inbox.bot.snoozeMonday', 'Next Monday (09:00)')}
+                            </Menu.Item>
+                            <Menu.Separator />
+                          </>
+                        ) : null}
+                        <Menu.Item
+                          icon={MessageSquare}
+                          onClick={() => {
+                            closeDeck();
+                            onReplyInChat(item);
+                          }}
+                        >
+                          {t('inbox.bot.replyInChat', 'Reply in chat')}
+                        </Menu.Item>
+                      </Menu.Content>
+                    </Menu.Root>
+                  </div>
+                ) : null}
+
+                {activeBucket === 'active' && permissionRef ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void answerPermission(item, 'allow_always')}
+                      {...stylex.props(styles.secondaryPill)}
+                    >
+                      {t('inbox.bot.allowAllSession', 'Allow all for this session')}
+                    </button>
+                    <button
+                      ref={primaryRef}
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void answerPermission(item, 'allow_once')}
+                      {...stylex.props(styles.primaryPill)}
+                    >
+                      {t('inbox.bot.approveOnce', 'Approve once')}
+                    </button>
+                  </>
+                ) : null}
+
+                {activeBucket === 'active' && item.kind === 'decision' ? (
+                  <button
+                    ref={primaryRef}
+                    type="button"
+                    disabled={busy || !selectedDecisionKey}
+                    onClick={handlePrimaryDecision}
+                    {...stylex.props(styles.primaryPill)}
+                  >
+                    {selectedDecisionKey === OTHER_CHOICE_KEY
+                      ? t('inbox.bot.replyInChat', 'Reply in chat')
+                      : t('inbox.bot.confirmChoice', 'Confirm choice')}
+                  </button>
+                ) : null}
+
+                {activeBucket === 'active' && item.kind === 'fyi' && genericSettleAllowed ? (
+                  <button
+                    ref={primaryRef}
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void runAction(item, { kind: 'dismiss', cardId: item.id })}
+                    {...stylex.props(styles.primaryPill)}
+                  >
+                    {t('inbox.bot.gotIt', 'Got it')}
+                  </button>
+                ) : null}
+
+                {(item.kind === 'pr_gate' || isDeferred) && prUrl ? (
+                  <button
+                    ref={primaryRef}
+                    type="button"
+                    onClick={() => void openExternalUrl(prUrl)}
+                    {...stylex.props(styles.primaryPill)}
+                  >
+                    <span>{t('inbox.bot.openPr', 'View PR')}</span>
+                  </button>
+                ) : null}
+              </footer>
+            </motion.section>
+          </div>
+        ) : null}
+      </AnimatePresence>
+    </>
+  );
+}

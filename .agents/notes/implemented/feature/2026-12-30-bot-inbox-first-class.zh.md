@@ -17,6 +17,8 @@ Bot 交互卡片此前分散在三套互不对齐的机制里：`SessionMeta.bot
 - **领域归属保护**：领域卡片（`permission`、`secret`、`pr_gate`、`question`）及带领域 `subjectRef` 前缀的卡片拒绝通用 `resolve`/`dismiss`。权限卡走实时 ACP 交互响应，行内问题存于 `SessionDoc.botQuestion`（`botQuestionAnswer:<questionId>`），PR 门禁保留 GitHub `headSha` 校验。
 - **注意力生命周期**：daemon 后台扫描（`BotInboxSweep`）到期恢复 snooze 卡片并确定性唤醒（`botInboxSnooze:<cardId>:<snoozeUntil>`），在 24 小时过期、Bot 归档或会话树失败时重置非零优先级，维护非保护类活跃卡片的前 3 席自动 pacing，按真实对象规模自动升级 `effort`，并防止打开冲突的重复 PR 卡。
 - **系统提示词纪律（2026-12-31 负责人批准）**：`bot-system-prompt.md` 直接移植 DevinBot `bot_main` 的通信规则、文风与去噪音规范、Needs you 建卡卫生、双向门/单向门授权边界及尺度示例（仅替换成 Lody 实际工具名）；内置 Bot skills（含 `bot-onboarding`）暂缓。
+- **界面呈现**：Bot Inbox 仅在顶部居中的独立变形卡片 `BotNeedsYouDeck`（`packages/components/src/components/bot/bot-needs-you-deck.tsx`）中渲染，不进入 `GlobalInboxIsland`（Bot 详情路由通过 `hideCollapsedPill` 隐藏全局收起 pill）；桌面端 Bot 详情把 `New chat` 与侧栏切换并入头像同行右侧。未结算的行内 `bot_question` 停靠在 Composer 外层 concentric wash tray 内（`BotQuestionEyebrow`）。
+- **并发与领域隔离（已通过 TLA-ts 校验）**：`BotInboxService`、`BotInboxSweep` 与 `BotCollabRequestService` 全部在 `upsertBotInboxCardInRepo` 写闭包内基于最新 `existing` 计算转换（sweep 带 `updatedAt` 乐观校验），杜绝旧快照重开或覆盖已结算卡片。`BotDomainCardService` 保护已结算 PR/权限卡并清除残留 snooze 字段。`applyAgentInboxMutation` 禁止对域卡片执行状态/snooze 修改，`BotNeedsYouDeck` 在 `!isGenericInboxSettleAllowed` 时隐藏通用 `Snooze`/`Dismiss` 按钮。`BotQuestionService` 在 `applyHistoryAction` 失败时回滚 `doc.setBotQuestion`。`BotConnectionRuntime` 用单调 `connectionStartGen` 与 `row.enabled` 隔离旧 handle 回调，在 `upsert` 与 `toggle(true)` 间共享 `upsertQueues[pluginId]` 并在 SQLite 事务内复检冲突，对 `handleConfirmPairing` 按连接加锁。
 
 ## 否决的方案
 
