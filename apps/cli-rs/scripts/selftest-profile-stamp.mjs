@@ -167,7 +167,7 @@ export function verifySelftestProfileStamp({
 
   if (stamp.profile !== expectedProfile) {
     throw new Error(
-      `Cannot use LODY_SKIP_BUILD=1: profile mismatch — requested LODY_SELFTEST_PROFILE='${expectedProfile}', but existing selftest artifacts were built with profile '${String(stamp.profile ?? 'unknown')}'. Re-run with LODY_SELFTEST_PROFILE=${expectedProfile} without LODY_SKIP_BUILD=1 (or switch to LODY_SELFTEST_PROFILE=${String(stamp.profile ?? 'debug')}).`
+      `Cannot use LODY_SKIP_BUILD=1: profile mismatch — requested LODY_SELFTEST_PROFILE='${expectedProfile}', but existing selftest artifacts were built with profile '${String(stamp.profile ?? 'unknown')}'. Re-run with LODY_SELFTEST_PROFILE=${expectedProfile} without LODY_SKIP_BUILD=1 (or switch to LODY_SELFTEST_PROFILE=${String(stamp.profile ?? 'release')}).`
     );
   }
 

@@ -294,24 +294,60 @@ void test('selftest profile stamp blocks profile mixing, target mismatch, artifa
   }
 })
 
-void test('start-cloud-next-selftest.sh rejects invalid LODY_SELFTEST_PROFILE values before building', () => {
+void test('start-cloud-next-selftest.sh defaults to release and supports explicit debug override', () => {
   if (process.platform === 'win32') return
   const scriptPath = path.resolve(
     path.dirname(fileURLToPath(import.meta.url)),
     '../../cli-rs/scripts/start-cloud-next-selftest.sh'
   )
-  const result = spawnSync('bash', [scriptPath], {
-    encoding: 'utf8',
-    env: {
+  const root = makeTempDir('lody-selftest-default-profile-')
+  try {
+    const baseEnv = {
       ...process.env,
+      HOME: path.join(root, 'home'),
+      LODY_SELFTEST_ROOT: path.join(root, 'selftest-root'),
       VITE_CONVEX_DEPLOY_URL: 'http://127.0.0.1:19443',
       VITE_CONVEX_SITE_URL: 'http://127.0.0.1:19443',
       VITE_SERVER_URL: 'http://127.0.0.1:19443',
       VITE_SITE_URL: 'http://127.0.0.1:19443',
-      LODY_SELFTEST_PROFILE: 'invalid-profile',
       LODY_SKIP_BUILD: '1'
     }
-  })
-  assert.notEqual(result.status, 0)
-  assert.match(result.stderr, /Invalid LODY_SELFTEST_PROFILE='invalid-profile'/u)
+    delete baseEnv.LODY_SELFTEST_PROFILE
+
+    // Invalid profile is rejected before building or checking stamps.
+    const invalid = spawnSync('bash', [scriptPath], {
+      encoding: 'utf8',
+      env: { ...baseEnv, LODY_SELFTEST_PROFILE: 'invalid-profile' }
+    })
+    assert.notEqual(invalid.status, 0)
+    assert.match(invalid.stderr, /Invalid LODY_SELFTEST_PROFILE='invalid-profile'/u)
+
+    // Unset LODY_SELFTEST_PROFILE defaults to release.
+    const defaultRun = spawnSync('bash', [scriptPath], {
+      encoding: 'utf8',
+      env: { ...baseEnv, CARGO_TARGET_DIR: path.join(root, 'target-default') }
+    })
+    assert.notEqual(defaultRun.status, 0)
+    assert.match(
+      defaultRun.stderr,
+      /requested LODY_SELFTEST_PROFILE='release'|build 'release' artifacts|CARGO_TARGET_DIR mismatch/u
+    )
+
+    // Explicit LODY_SELFTEST_PROFILE=debug still selects debug.
+    const debugRun = spawnSync('bash', [scriptPath], {
+      encoding: 'utf8',
+      env: {
+        ...baseEnv,
+        LODY_SELFTEST_PROFILE: 'debug',
+        CARGO_TARGET_DIR: path.join(root, 'target-debug')
+      }
+    })
+    assert.notEqual(debugRun.status, 0)
+    assert.match(
+      debugRun.stderr,
+      /requested LODY_SELFTEST_PROFILE='debug'|build 'debug' artifacts|CARGO_TARGET_DIR mismatch/u
+    )
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
 })

@@ -20,7 +20,7 @@
 #   VITE_LORO_STREAMS_BASE_URL, VITE_SESSION_SHARE_ORIGIN,
 #   VITE_LORO_STREAMS_WS_ENABLED, LODY_ENV (production|staging, default production),
 #   LODY_RELEASE_CHANNEL, LODY_SELFTEST_ROOT, CARGO_TARGET_DIR, LODY_CARGO_LOCK,
-#   LODY_SELFTEST_PROFILE (debug|release, default debug),
+#   LODY_SELFTEST_PROFILE (release|debug, default release),
 #   LODY_SKIP_BUILD=1 (relaunch without rebuilding; validates profile stamp),
 #   LODY_SELFTEST_BUILD_ONLY=1 (build and stamp artifacts, then exit without launching),
 #   LODY_RESET_SELFTEST_STATE=1.
@@ -120,7 +120,7 @@ fi
 # to shadow real cloud endpoints or hijack a running daily Lody installation.
 unset LODY_E2E_SELFHOST_URL LODY_E2E_SELFHOST_SITE_URL LODY_E2E_SELFHOST_WORKER_URL LODY_E2E_SELFHOST_STREAMS_URL LODY_E2EE_DEV_CUSTODY LODY_NEXT LODY_E2E_LOCAL_CLI_HOST_PORT LODY_E2E_LOCAL_CLI_HOST_PIPE LODY_HOST_LEASE_INSTANCE_ID LODY_HOST_LEASE_PID LODY_DAEMON_SUPERVISED LODY_ELECTRON_BOOTSTRAP LODY_SUPERVISOR_CONTRACT LODY_SUPERVISOR_INSTANCE_ID LODY_SUPERVISOR_PID LODY_SUPERVISOR_TOKEN
 
-selftest_profile="${LODY_SELFTEST_PROFILE:-debug}"
+selftest_profile="${LODY_SELFTEST_PROFILE:-release}"
 case "$selftest_profile" in
   debug|release) ;;
   *)
