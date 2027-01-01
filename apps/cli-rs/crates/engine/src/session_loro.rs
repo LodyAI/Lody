@@ -578,6 +578,7 @@ pub(crate) mod input_queue;
 mod late_repair;
 mod meta_scan;
 pub(crate) use meta_scan::LifecycleScans;
+pub(crate) use roost::ReplyBackfillRegistry;
 pub(crate) use meta_scan::visit_active_sessions_once;
 pub(crate) mod command_history;
 pub(crate) mod local_queue;

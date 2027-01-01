@@ -16,6 +16,41 @@ const IDX_REPLY_VERSION: u32 = 1;
 const EVENTS_PAGE_LIMIT: usize = 256;
 const MAX_CAS_RETRIES: usize = 8;
 const MAX_ATOMIC_INDEX_CHANGES: usize = 1001;
+const MAX_BACKFILL_CAS_RETRIES: usize = 16;
+
+/// Tracks single-flight background `lody_rs_reply_v1` backfill workers per hub.
+/// Dropping the hub flips `cancel` so running workers exit cleanly after their current page.
+pub(crate) struct ReplyBackfillRegistry {
+    active: std::sync::Arc<parking_lot::Mutex<std::collections::BTreeSet<(WorkspaceId, String)>>>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Default for ReplyBackfillRegistry {
+    fn default() -> Self {
+        Self {
+            active: std::sync::Arc::new(parking_lot::Mutex::new(std::collections::BTreeSet::new())),
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+}
+
+impl Drop for ReplyBackfillRegistry {
+    fn drop(&mut self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+struct ReplyBackfillGuard {
+    active: std::sync::Arc<parking_lot::Mutex<std::collections::BTreeSet<(WorkspaceId, String)>>>,
+    key: (WorkspaceId, String),
+}
+
+impl Drop for ReplyBackfillGuard {
+    fn drop(&mut self) {
+        self.active.lock().remove(&self.key);
+    }
+}
 
 pub(super) enum IndexCatchupOutcome {
     Ready {
@@ -93,16 +128,16 @@ fn push_sorted_unique(vec: &mut Vec<String>, item: String) {
     }
 }
 
-fn index_read_batch(
-    hub: &LoroEngineHub,
+fn index_read_batch_engine(
+    engine: &loro_repo_engine::RepoEngine,
     workspace_id: &WorkspaceId,
     room: &RoomKey,
     keys: &[RoostIndexKey],
 ) -> PortResult<Vec<Option<Vec<u8>>>> {
     let mut out = Vec::with_capacity(keys.len());
     for chunk in keys.chunks(1001) {
-        let Some(val) = roost_read_query(
-            hub,
+        let Some(val) = roost_read_query_engine(
+            engine,
             workspace_id,
             room,
             RoostQuery::IndexRead {
@@ -145,20 +180,31 @@ fn index_read_batch(
     Ok(out)
 }
 
-fn cas_index(
+fn index_read_batch(
     hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+    keys: &[RoostIndexKey],
+) -> PortResult<Vec<Option<Vec<u8>>>> {
+    index_read_batch_engine(hub.engine(), workspace_id, room, keys)
+}
+
+fn cas_index_engine(
+    engine: &loro_repo_engine::RepoEngine,
     workspace_id: &WorkspaceId,
     room: &RoomKey,
     expected: Vec<RoostIndexEntry>,
     changes: Vec<RoostIndexEntry>,
 ) -> PortResult<bool> {
-    let res = hub.execute(ClientRequest::RoostCompareAndWriteIndex {
-        namespace: workspace_id.0.clone(),
-        room: room.clone(),
-        expected,
-        changes,
-        event_keys: Vec::new(),
-    })?;
+    let res = engine
+        .execute(ClientRequest::RoostCompareAndWriteIndex {
+            namespace: workspace_id.0.clone(),
+            room: room.clone(),
+            expected,
+            changes,
+            event_keys: Vec::new(),
+        })
+        .map_err(map_v2_err)?;
     match res {
         RpcResult::RoostIndexCas { committed, .. } => Ok(committed),
         _ => Err(PortError::new(
@@ -166,6 +212,16 @@ fn cas_index(
             "unexpected rpc result for roost_compare_and_write_index",
         )),
     }
+}
+
+fn cas_index(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+    expected: Vec<RoostIndexEntry>,
+    changes: Vec<RoostIndexEntry>,
+) -> PortResult<bool> {
+    cas_index_engine(hub.engine(), workspace_id, room, expected, changes)
 }
 
 fn cas_index_single(
@@ -359,8 +415,8 @@ fn load_turn_entries(
     Ok(())
 }
 
-fn load_vec_entries(
-    hub: &LoroEngineHub,
+fn load_vec_entries_engine(
+    engine: &loro_repo_engine::RepoEngine,
     workspace_id: &WorkspaceId,
     room: &RoomKey,
     table: &str,
@@ -386,7 +442,7 @@ fn load_vec_entries(
             }
         })
         .collect();
-    let vals = index_read_batch(hub, workspace_id, room, &keys)?;
+    let vals = index_read_batch_engine(engine, workspace_id, room, &keys)?;
     for (id, val_opt) in missing.into_iter().zip(vals) {
         let entry = match val_opt {
             Some(bytes) => decode_index_json::<Vec<String>>(&bytes, table)?,
@@ -397,27 +453,270 @@ fn load_vec_entries(
     Ok(())
 }
 
+fn load_vec_entries(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+    table: &str,
+    ids: &HashSet<String>,
+    hash_key: bool,
+    map: &mut HashMap<String, Vec<String>>,
+) -> PortResult<()> {
+    load_vec_entries_engine(hub.engine(), workspace_id, room, table, ids, hash_key, map)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct RsReplyMeta {
     version: u32,
     event_cursor: u64,
 }
 
+/// Matches `admission::completed_input_ids`: exact non-empty `userTurnId` on an assistant entry.
 fn assistant_user_turn_id(entry: &Value) -> Option<&str> {
     (entry.get("role").and_then(Value::as_str) == Some("assistant"))
         .then(|| entry.get("userTurnId").and_then(Value::as_str))
         .flatten()
-        .map(str::trim)
         .filter(|s| !s.is_empty())
 }
 
-fn read_reply_meta(
-    hub: &LoroEngineHub,
+#[derive(Default)]
+struct StateReplyInfo {
+    direct_user_turn_ids: Vec<String>,
+    needs_primary_eval: bool,
+}
+
+fn patch_first_key(raw_patch: &Value) -> Option<&str> {
+    raw_patch
+        .get("path")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|seg| seg.get("key"))
+        .and_then(Value::as_str)
+}
+
+fn patch_path_len(raw_patch: &Value) -> Option<usize> {
+    raw_patch
+        .get("path")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+}
+
+/// Extracts candidate `userTurnId`s introduced or modified by a `state:*` segment.
+/// Direct `set` of `userTurnId`, root replacement (`path: []`), and full-snapshot states
+/// are indexed immediately (even before the primary arrives); relative text/role edits
+/// set `needs_primary_eval` so the caller evaluates `apply_roost_message_state`.
+fn extract_state_reply_info(content: &Value, primary_hex: &str) -> StateReplyInfo {
+    let mut info = StateReplyInfo::default();
+    let Some(obj) = content.as_object() else {
+        return info;
+    };
+    if obj.get("id").and_then(Value::as_str).is_some() {
+        if let Some(uid) = assistant_user_turn_id(content) {
+            info.direct_user_turn_ids.push(uid.to_string());
+        }
+        return info;
+    }
+    if obj.get("format").and_then(Value::as_str) != Some("lody-message-state")
+        || obj.get("version").and_then(Value::as_u64) != Some(1)
+        || obj.get("primaryTurnId").and_then(Value::as_str) != Some(primary_hex)
+    {
+        return info;
+    }
+    let Some(patches) = obj.get("patches").and_then(Value::as_array) else {
+        return info;
+    };
+    for patch in patches {
+        let kind = patch.get("kind").and_then(Value::as_str);
+        match patch_path_len(patch) {
+            Some(0) => {
+                if kind == Some("set")
+                    && let Some(raw_json) = patch.get("contentJson").and_then(Value::as_str)
+                    && let Ok(val) = serde_json::from_str::<Value>(raw_json)
+                    && let Some(uid) = assistant_user_turn_id(&val)
+                {
+                    info.direct_user_turn_ids.push(uid.to_string());
+                }
+            }
+            Some(1) => match patch_first_key(patch) {
+                Some("userTurnId") => {
+                    if kind == Some("set") {
+                        if let Some(raw_json) = patch.get("contentJson").and_then(Value::as_str)
+                            && let Ok(Value::String(uid)) = serde_json::from_str::<Value>(raw_json)
+                            && !uid.is_empty()
+                        {
+                            info.direct_user_turn_ids.push(uid);
+                        }
+                    } else if kind != Some("remove") {
+                        info.needs_primary_eval = true;
+                    }
+                }
+                Some("role") if kind != Some("remove") => {
+                    info.needs_primary_eval = true;
+                }
+                _ => {}
+            },
+            Some(_) => match patch_first_key(patch) {
+                Some("userTurnId") | Some("role") => {
+                    info.needs_primary_eval = true;
+                }
+                _ => {}
+            },
+            None => {}
+        }
+    }
+    info
+}
+
+fn extract_primary_entry_from_raw(turn: &RawTurnRecord) -> Option<Value> {
+    match parse_lody_envelope(turn) {
+        Ok(Some(ParsedEnvelope::Message {
+            segment_id,
+            content,
+            ..
+        })) if is_primary_segment_id(&segment_id) && content.is_object() => Some(content),
+        Ok(None) => classify_non_envelope_primary(turn.clone(), false)
+            .ok()
+            .flatten()
+            .map(|c| c.primary_entry),
+        _ => None,
+    }
+}
+
+/// Evaluates all `(user_turn_id, primary_turn_id)` pairs produced by a batch of raw turns,
+/// covering primaries, `state:*` patches (direct and relative), and out-of-order arrivals
+/// where a `state:*` segment was already recorded in `lody_rs_st_v1` before its primary.
+fn collect_reply_pairs_for_turns(
+    engine: &loro_repo_engine::RepoEngine,
     workspace_id: &WorkspaceId,
     room: &RoomKey,
-) -> PortResult<Option<RsReplyMeta>> {
-    let raw = index_read_batch(
-        hub,
+    parsed_turns: &[(RawTurnRecord, Result<Option<ParsedEnvelope>, String>)],
+) -> PortResult<Vec<(String, String)>> {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut arrived_primaries: HashMap<String, Value> = HashMap::new();
+    let mut pending_state_evals: Vec<(String, Value)> = Vec::new();
+
+    for (turn, parsed) in parsed_turns {
+        match parsed {
+            Ok(Some(ParsedEnvelope::Message {
+                segment_id,
+                content,
+                ..
+            })) => {
+                if is_primary_segment_id(segment_id) && content.is_object() {
+                    if let Some(uid) = assistant_user_turn_id(content) {
+                        pairs.push((uid.to_string(), turn.turn_id.clone()));
+                    }
+                    arrived_primaries.insert(turn.turn_id.clone(), content.clone());
+                } else if let Some((primary_hex, _, _)) = parse_state_segment_id(segment_id) {
+                    let info = extract_state_reply_info(content, primary_hex);
+                    for uid in info.direct_user_turn_ids {
+                        pairs.push((uid, primary_hex.to_string()));
+                    }
+                    if info.needs_primary_eval {
+                        pending_state_evals.push((primary_hex.to_string(), content.clone()));
+                    }
+                }
+            }
+            Ok(None) => {
+                if let Ok(Some(cand)) = classify_non_envelope_primary(turn.clone(), false) {
+                    if let Some(uid) = assistant_user_turn_id(&cand.primary_entry) {
+                        pairs.push((uid.to_string(), turn.turn_id.clone()));
+                    }
+                    arrived_primaries.insert(turn.turn_id.clone(), cand.primary_entry);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Out-of-order arrival: if a primary just arrived and `lody_rs_st_v1` already lists
+    // prior state segments for it, evaluate those state segments against this primary now.
+    if !arrived_primaries.is_empty() {
+        let primary_ids: HashSet<String> = arrived_primaries.keys().cloned().collect();
+        let mut existing_states: HashMap<String, Vec<String>> = HashMap::new();
+        load_vec_entries_engine(
+            engine,
+            workspace_id,
+            room,
+            IDX_STATE_TABLE,
+            &primary_ids,
+            false,
+            &mut existing_states,
+        )?;
+        let prior_state_ids: Vec<String> = existing_states.into_values().flatten().collect();
+        if !prior_state_ids.is_empty() {
+            let mut state_turns = Vec::with_capacity(prior_state_ids.len());
+            read_raw_turn_batch_engine(
+                engine,
+                workspace_id,
+                room,
+                &prior_state_ids,
+                &mut state_turns,
+            )?;
+            for st in state_turns {
+                if let Ok(Some(ParsedEnvelope::Message {
+                    segment_id,
+                    content,
+                    ..
+                })) = parse_lody_envelope(&st)
+                    && let Some((primary_hex, _, _)) = parse_state_segment_id(&segment_id)
+                {
+                    let info = extract_state_reply_info(&content, primary_hex);
+                    for uid in info.direct_user_turn_ids {
+                        pairs.push((uid, primary_hex.to_string()));
+                    }
+                    if info.needs_primary_eval {
+                        pending_state_evals.push((primary_hex.to_string(), content));
+                    }
+                }
+            }
+        }
+    }
+
+    if !pending_state_evals.is_empty() {
+        let missing_primary_ids: Vec<String> = pending_state_evals
+            .iter()
+            .map(|(pid, _)| pid.clone())
+            .filter(|pid| !arrived_primaries.contains_key(pid))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        if !missing_primary_ids.is_empty() {
+            let mut loaded_primaries = Vec::with_capacity(missing_primary_ids.len());
+            read_raw_turn_batch_engine(
+                engine,
+                workspace_id,
+                room,
+                &missing_primary_ids,
+                &mut loaded_primaries,
+            )?;
+            for raw in loaded_primaries {
+                if let Some(entry) = extract_primary_entry_from_raw(&raw) {
+                    arrived_primaries.insert(raw.turn_id, entry);
+                }
+            }
+        }
+        for (primary_hex, state_content) in pending_state_evals {
+            if let Some(primary_entry) = arrived_primaries.get(&primary_hex)
+                && let Ok(applied) =
+                    apply_roost_message_state(primary_entry, &primary_hex, &state_content)
+                && let Some(uid) = assistant_user_turn_id(&applied)
+            {
+                pairs.push((uid.to_string(), primary_hex));
+            }
+        }
+    }
+
+    Ok(pairs)
+}
+
+fn read_reply_meta_engine(
+    engine: &loro_repo_engine::RepoEngine,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+) -> PortResult<Option<(RsReplyMeta, Vec<u8>)>> {
+    let raw = index_read_batch_engine(
+        engine,
         workspace_id,
         room,
         &[index_key(IDX_REPLY_TABLE, IDX_REPLY_META_KEY)],
@@ -428,9 +727,18 @@ fn read_reply_meta(
     match raw {
         Some(bytes) => Ok(serde_json::from_slice::<RsReplyMeta>(&bytes)
             .ok()
-            .filter(|m| m.version == IDX_REPLY_VERSION)),
+            .filter(|m| m.version == IDX_REPLY_VERSION)
+            .map(|m| (m, bytes))),
         None => Ok(None),
     }
+}
+
+fn read_reply_meta(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+) -> PortResult<Option<RsReplyMeta>> {
+    Ok(read_reply_meta_engine(hub.engine(), workspace_id, room)?.map(|(m, _)| m))
 }
 
 fn decode_index_meta(raw: Option<Vec<u8>>) -> Option<(RsIndexMeta, Option<Vec<u8>>)> {
@@ -586,7 +894,6 @@ pub(super) fn ensure_roost_index_caught_up(
             let mut needed_biz: HashSet<String> = HashSet::new();
             let mut needed_state_primaries: HashSet<String> = HashSet::new();
             let mut needed_perm_assts: HashSet<String> = HashSet::new();
-            let mut needed_reply_users: HashSet<String> = HashSet::new();
             let mut sup_targets_to_load: Vec<String> = Vec::new();
 
             for turn in raw_turns {
@@ -614,15 +921,9 @@ pub(super) fn ensure_roost_index_caught_up(
                         Some(ParsedEnvelope::Message {
                             business_id,
                             segment_id,
-                            content,
+                            ..
                         }) => {
                             needed_biz.insert(business_id.clone());
-                            if reply_in_sync
-                                && is_primary_segment_id(segment_id)
-                                && let Some(uid) = assistant_user_turn_id(content)
-                            {
-                                needed_reply_users.insert(uid.to_string());
-                            }
                             if let Some((primary_hex, _, _)) = parse_state_segment_id(segment_id) {
                                 needed_state_primaries.insert(primary_hex.to_string());
                             }
@@ -630,15 +931,9 @@ pub(super) fn ensure_roost_index_caught_up(
                         None => {
                             if let Ok(Some(cand)) =
                                 classify_non_envelope_primary(turn.clone(), false)
+                                && let Some(biz) = &cand.business_id
                             {
-                                if let Some(biz) = &cand.business_id {
-                                    needed_biz.insert(biz.clone());
-                                }
-                                if reply_in_sync
-                                    && let Some(uid) = assistant_user_turn_id(&cand.primary_entry)
-                                {
-                                    needed_reply_users.insert(uid.to_string());
-                                }
+                                needed_biz.insert(biz.clone());
                             }
                         }
                     }
@@ -685,16 +980,31 @@ pub(super) fn ensure_roost_index_caught_up(
 
             let mut reply_map: HashMap<String, Vec<String>> = HashMap::new();
             let mut dirty_replies: HashSet<String> = HashSet::new();
-            if reply_in_sync && !needed_reply_users.is_empty() {
-                load_vec_entries(
-                    hub,
-                    workspace_id,
-                    room,
-                    IDX_REPLY_TABLE,
-                    &needed_reply_users,
-                    true,
-                    &mut reply_map,
-                )?;
+            if reply_in_sync {
+                let reply_pairs =
+                    collect_reply_pairs_for_turns(hub.engine(), workspace_id, room, &parsed_turns)?;
+                if !reply_pairs.is_empty() {
+                    let needed_reply_users: HashSet<String> =
+                        reply_pairs.iter().map(|(uid, _)| uid.clone()).collect();
+                    load_vec_entries(
+                        hub,
+                        workspace_id,
+                        room,
+                        IDX_REPLY_TABLE,
+                        &needed_reply_users,
+                        true,
+                        &mut reply_map,
+                    )?;
+                    for (uid, primary_tid) in reply_pairs {
+                        if let Some(replies) = reply_map.get_mut(&uid) {
+                            let before_len = replies.len();
+                            push_sorted_unique(replies, primary_tid);
+                            if replies.len() != before_len {
+                                dirty_replies.insert(uid);
+                            }
+                        }
+                    }
+                }
             }
 
             let mut candidate_meta = meta.clone();
@@ -812,16 +1122,6 @@ pub(super) fn ensure_roost_index_caught_up(
                                     dirty_biz.insert(business_id.clone());
                                 }
                             }
-                            if reply_in_sync
-                                && let Some(uid) = assistant_user_turn_id(&content)
-                                && let Some(replies) = reply_map.get_mut(uid)
-                            {
-                                let before_len = replies.len();
-                                push_sorted_unique(replies, tid_key.clone());
-                                if replies.len() != before_len {
-                                    dirty_replies.insert(uid.to_string());
-                                }
-                            }
                             if !prev_superseded
                                 && let Some(hash) = valid_seal
                                 && candidate_meta
@@ -889,16 +1189,6 @@ pub(super) fn ensure_roost_index_caught_up(
                                 push_sorted_unique(&mut biz.primary_turn_ids, tid_key.clone());
                                 if biz.primary_turn_ids.len() != before_len {
                                     dirty_biz.insert(biz_id);
-                                }
-                            }
-                            if reply_in_sync
-                                && let Some(uid) = assistant_user_turn_id(&cand.primary_entry)
-                                && let Some(replies) = reply_map.get_mut(uid)
-                            {
-                                let before_len = replies.len();
-                                push_sorted_unique(replies, tid_key.clone());
-                                if replies.len() != before_len {
-                                    dirty_replies.insert(uid.to_string());
                                 }
                             }
                             if !prev_superseded
@@ -1093,6 +1383,9 @@ pub(super) fn read_rpc_turn_lookup_indexed(
             None => meta.event_cursor == 0,
         };
         if !reply_in_sync {
+            if meta.event_cursor > 0 {
+                spawn_reply_index_backfill(hub, workspace_id, room);
+            }
             return Ok(IndexedRpcTurnLookup::Fallback);
         }
         let reply_bytes = index_read_batch(
@@ -1946,483 +2239,271 @@ fn append_indexed_entry_inner(
     })
 }
 
-#[cfg(test)]
-mod point_read_tests {
-    use super::*;
+pub(super) enum BackfillStepOutcome {
+    Progressed,
+    Complete,
+    Retry,
+    Stopped,
+}
 
-    fn full_find(hub: &LoroEngineHub, ws: &WorkspaceId, sid: &str, id: &str) -> Option<Value> {
-        roost_read_raw_entries(hub, ws, sid)
-            .expect("full read")
-            .into_iter()
-            .rev()
-            .find(|e| e.get("id").and_then(Value::as_str) == Some(id))
+/// Advances `lody_rs_reply_v1` by one bounded page toward `lody_rs_meta_v1.event_cursor`
+/// without mutating `lody_rs_meta_v1`. Safe under concurrent writers: while
+/// `reply_meta.event_cursor < meta.event_cursor`, writers leave `lody_rs_reply_v1` untouched
+/// and advance `meta.event_cursor`, which subsequent backfill steps pick up.
+pub(super) fn backfill_reply_index_step_with_engine(
+    engine: &loro_repo_engine::RepoEngine,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+    max_events: usize,
+) -> PortResult<BackfillStepOutcome> {
+    let raw_meta_opt = index_read_batch_engine(
+        engine,
+        workspace_id,
+        room,
+        &[index_key(IDX_META_TABLE, IDX_META_KEY)],
+    )?
+    .into_iter()
+    .next()
+    .flatten();
+    let Some((meta, Some(_))) = decode_index_meta(raw_meta_opt) else {
+        return Ok(BackfillStepOutcome::Stopped);
+    };
+    if meta.event_cursor == 0 {
+        return Ok(BackfillStepOutcome::Stopped);
     }
 
-    #[test]
-    fn point_read_preserves_permission_outcomes_before_envelope_id_normalization() {
-        let hub = LoroEngineHub::in_memory(lody_ports::MachineId("m-permission".into()));
-        let ws = WorkspaceId("lw_permission".into());
-        let owner = hub.roost_owner_b64();
-        let segment = format!("response:{}", roost_owner_hex(owner).expect("owner"));
-        for (sid, raw_id) in [("ordinary", "a-public"), ("legacy", "a-original")] {
-            let room = canonical_roost_room(&ws, sid).expect("room");
-            hub.ensure_room(&ws, &room, BTreeMap::new())
-                .expect("create room");
-            let assistant = json!({
-                "id": raw_id,
-                "role": "assistant",
-                "userTurnId": "u-1",
-                "items": [{
-                    "type": "tool_call",
-                    "toolCallId": "tool-1",
-                    "permissionRequest": { "requestId": "request-1" }
-                }]
-            });
-            create_lody_turn(
-                RoostRoomWriter {
-                    hub: &hub,
-                    workspace_id: &ws,
-                    room: &room,
-                    owner_b64: owner,
-                },
-                "a-public",
-                "primary",
-                Vec::new(),
-                &assistant,
+    let reply_raw = index_read_batch_engine(
+        engine,
+        workspace_id,
+        room,
+        &[index_key(IDX_REPLY_TABLE, IDX_REPLY_META_KEY)],
+    )?
+    .into_iter()
+    .next()
+    .flatten();
+    let (reply_cursor, expected_reply_bytes) = match reply_raw {
+        Some(bytes) => {
+            let Ok(rm) = serde_json::from_slice::<RsReplyMeta>(&bytes) else {
+                return Ok(BackfillStepOutcome::Stopped);
+            };
+            if rm.version != IDX_REPLY_VERSION {
+                return Ok(BackfillStepOutcome::Stopped);
+            }
+            (rm.event_cursor, Some(bytes))
+        }
+        None => (0, None),
+    };
+
+    if reply_cursor == meta.event_cursor {
+        return Ok(BackfillStepOutcome::Complete);
+    }
+    if reply_cursor > meta.event_cursor {
+        return Ok(BackfillStepOutcome::Stopped);
+    }
+
+    let remaining = (meta.event_cursor - reply_cursor) as usize;
+    let mut page_limit = max_events.max(1).min(remaining);
+    loop {
+        let Some(ev_val) = roost_read_query_engine(
+            engine,
+            workspace_id,
+            room,
+            RoostQuery::Events {
+                after: reply_cursor.to_string(),
+                limit: page_limit,
+            },
+        )?
+        else {
+            return Ok(BackfillStepOutcome::Stopped);
+        };
+        let events = ev_val
+            .get("events")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Internal,
+                    "roost events response missing events array during reply backfill",
+                )
+            })?;
+        let next_cursor = ev_val
+            .get("next_cursor")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Internal,
+                    "roost events response missing valid next_cursor during reply backfill",
+                )
+            })?;
+        let has_more = ev_val
+            .get("has_more")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !events_page_contiguous(events, reply_cursor, next_cursor, has_more, page_limit)
+            || next_cursor > meta.event_cursor
+            || events.is_empty()
+        {
+            return Ok(BackfillStepOutcome::Stopped);
+        }
+
+        let mut unique_turn_ids = Vec::new();
+        let mut seen_turn_ids = HashSet::new();
+        for item in events {
+            if let Some(change) = item.get("change")
+                && change.get("kind").and_then(Value::as_str) == Some("changed")
+                && let Some(tid) = change.get("turn_id").and_then(Value::as_str)
+                && seen_turn_ids.insert(tid.to_string())
+            {
+                unique_turn_ids.push(tid.to_string());
+            }
+        }
+        let mut raw_turns = Vec::with_capacity(unique_turn_ids.len());
+        if !unique_turn_ids.is_empty() {
+            read_raw_turn_batch_engine(
+                engine,
+                workspace_id,
+                room,
+                &unique_turn_ids,
+                &mut raw_turns,
+            )?;
+        }
+        let parsed_turns: Vec<(RawTurnRecord, Result<Option<ParsedEnvelope>, String>)> = raw_turns
+            .into_iter()
+            .map(|turn| {
+                let parsed = parse_lody_envelope(&turn);
+                (turn, parsed)
+            })
+            .collect();
+        let reply_pairs = collect_reply_pairs_for_turns(engine, workspace_id, room, &parsed_turns)?;
+
+        let mut reply_map: HashMap<String, Vec<String>> = HashMap::new();
+        let mut dirty_replies: HashSet<String> = HashSet::new();
+        if !reply_pairs.is_empty() {
+            let needed_users: HashSet<String> =
+                reply_pairs.iter().map(|(uid, _)| uid.clone()).collect();
+            load_vec_entries_engine(
+                engine,
+                workspace_id,
+                room,
+                IDX_REPLY_TABLE,
+                &needed_users,
                 true,
-            )
-            .expect("assistant");
-            let outcome = json!({ "outcome": "cancelled" });
-            let response = json!({
-                "lodyHistory": {
-                    "version": "1",
-                    "kind": "permission_response",
-                    "businessId": "request-1",
-                    "segmentId": segment
-                },
-                "content": { "assistantBusinessId": raw_id, "outcome": outcome },
-                "attachments": []
-            });
-            let key = lody_message_binding_key_b64("permission_response", "request-1", &segment);
-            execute_batch(
-                &hub,
-                &ws,
-                &room,
-                owner,
-                vec![
-                    RoostBatchWrite::CreateOnce {
-                        key_b64: key.clone(),
-                        parents: Vec::new(),
-                        content_json: response.to_string(),
-                    },
-                    RoostBatchWrite::SealOnce {
-                        key_b64: key,
-                        expected_next_seq: 1,
-                    },
-                ],
-            )
-            .expect("sealed permission response");
-            let full = full_find(&hub, &ws, sid, "a-public").expect("normalized assistant");
-            assert_eq!(full["items"][0]["permissionRequest"]["outcome"], outcome);
-            assert_eq!(
-                roost_read_raw_entry(&hub, &ws, sid, "a-public").expect("point read"),
-                Some(full),
-                "raw assistant id {raw_id}"
-            );
-            if raw_id == "a-public" {
-                assert!(matches!(
-                    read_raw_entry_indexed(&hub, &ws, &room, "a-public").expect("hot lookup"),
-                    IndexedRawEntry::Found(_)
+                &mut reply_map,
+            )?;
+            for (uid, primary_tid) in reply_pairs {
+                if let Some(replies) = reply_map.get_mut(&uid) {
+                    let before_len = replies.len();
+                    push_sorted_unique(replies, primary_tid);
+                    if replies.len() != before_len {
+                        dirty_replies.insert(uid);
+                    }
+                }
+            }
+        }
+
+        if dirty_replies.len() + 1 > MAX_ATOMIC_INDEX_CHANGES {
+            if events.len() > 1 {
+                page_limit = (events.len() / 2).max(1);
+                continue;
+            }
+            return Ok(BackfillStepOutcome::Stopped);
+        }
+
+        let mut changes = Vec::with_capacity(dirty_replies.len() + 1);
+        for uid in dirty_replies {
+            if let Some(replies) = reply_map.get(&uid) {
+                let bytes = encode_json_bytes(replies)?;
+                changes.push(index_entry(
+                    IDX_REPLY_TABLE,
+                    &sha256_bytes(uid.as_bytes()),
+                    Some(&bytes),
                 ));
             }
         }
-    }
-
-    #[test]
-    fn point_read_matches_full_scan_and_uses_index_for_hot_paths() {
-        let hub = LoroEngineHub::in_memory(lody_ports::MachineId("m-point".into()));
-        let ws = WorkspaceId("lw_point".into());
-        let sid = "sess-point";
-        let room = canonical_roost_room(&ws, sid).expect("room");
-
-        // Missing room returns Missing without scanning or creating storage.
-        assert!(matches!(
-            read_raw_entry_indexed(&hub, &ws, &room, "absent").expect("missing room"),
-            IndexedRawEntry::Missing
-        ));
-        assert_eq!(
-            roost_read_raw_entry(&hub, &ws, sid, "absent").expect("entry"),
-            None
-        );
-
-        // Standard envelope entry: hot hit returns Found (not Fallback).
-        let u1 = json!({"id":"u-1","role":"user","status":"pending","text":"first"});
-        roost_append_raw_entry(&hub, &ws, sid, &u1).expect("append u1");
-        let got = read_raw_entry_indexed(&hub, &ws, &room, "u-1").expect("indexed u1");
-        assert!(matches!(got, IndexedRawEntry::Found(_)));
-        assert_eq!(
-            roost_read_raw_entry(&hub, &ws, sid, "u-1").expect("entry u1"),
-            full_find(&hub, &ws, sid, "u-1")
-        );
-
-        // Live-room confirmed miss returns Missing (not Fallback).
-        assert!(matches!(
-            read_raw_entry_indexed(&hub, &ws, &room, "absent").expect("indexed absent"),
-            IndexedRawEntry::Missing
-        ));
-        assert_eq!(
-            roost_read_raw_entry(&hub, &ws, sid, "absent").expect("entry absent"),
-            None
-        );
-
-        // Non-envelope legacy entry written directly is indexed and matches full scan.
-        let legacy = json!({"id":"legacy-1","role":"user","text":"legacy"});
-        let content_json = serde_json::to_string(&json!({ "rawEntry": legacy })).expect("json");
-        execute_batch_with_cursor(
-            &hub,
-            &ws,
-            &room,
-            hub.roost_owner_b64(),
-            vec![RoostBatchWrite::Create {
-                parents: Vec::new(),
-                content_json,
-            }],
-        )
-        .expect("legacy write");
-        assert!(matches!(
-            read_raw_entry_indexed(&hub, &ws, &room, "legacy-1").expect("indexed legacy"),
-            IndexedRawEntry::Found(_)
-        ));
-        assert_eq!(
-            roost_read_raw_entry(&hub, &ws, sid, "legacy-1").expect("entry legacy"),
-            full_find(&hub, &ws, sid, "legacy-1")
-        );
-
-        // Multi-generation state updates match full scan (Fallback when state_len > 1).
-        let state_v1 = json!({"id":"u-state","role":"user","status":"pending","text":"s"});
-        let state_v2 = json!({"id":"u-state","role":"user","status":"running","text":"s"});
-        let state_v3 = json!({"id":"u-state","role":"user","status":"done","text":"s"});
-        roost_append_raw_entry_with_seal(&hub, &ws, sid, &state_v1, true).expect("state v1");
-        roost_upsert_raw_entry_with_seal(&hub, &ws, sid, &state_v2, true).expect("state v2");
-        roost_upsert_raw_entry_with_seal(&hub, &ws, sid, &state_v3, true).expect("state v3");
-        assert!(matches!(
-            read_raw_entry_indexed(&hub, &ws, &room, "u-state").expect("indexed multi-state"),
-            IndexedRawEntry::Fallback
-        ));
-        assert_eq!(
-            roost_read_raw_entry(&hub, &ws, sid, "u-state").expect("entry state"),
-            full_find(&hub, &ws, sid, "u-state")
-        );
-
-        // Duplicate primaries fall back and return the exact latest copy.
-        let dup_1 = json!({"id":"u-dup","role":"user","text":"old"});
-        let dup_2 = json!({"id":"u-dup","role":"user","text":"new"});
-        let owner_b64 = hub.roost_owner_b64().to_string();
-        for payload in [dup_1, dup_2] {
-            let env = build_lody_message_envelope("u-dup", "primary", &payload);
-            execute_batch_with_cursor(
-                &hub,
-                &ws,
-                &room,
-                &owner_b64,
-                vec![RoostBatchWrite::Create {
-                    parents: Vec::new(),
-                    content_json: serde_json::to_string(&env).expect("env json"),
-                }],
-            )
-            .expect("dup write");
-        }
-        assert!(matches!(
-            read_raw_entry_indexed(&hub, &ws, &room, "u-dup").expect("indexed dup"),
-            IndexedRawEntry::Fallback
-        ));
-        assert_eq!(
-            roost_read_raw_entry(&hub, &ws, sid, "u-dup").expect("entry dup"),
-            full_find(&hub, &ws, sid, "u-dup")
-        );
-        assert_eq!(
-            roost_read_raw_entry(&hub, &ws, sid, "").expect("empty id"),
-            full_find(&hub, &ws, sid, "")
-        );
-    }
-
-    #[test]
-    fn index_meta_decode_and_events_contiguity_fall_back_on_corruption_or_gaps() {
-        let valid = encode_json_bytes(&RsIndexMeta {
-            version: IDX_VERSION,
-            event_cursor: 7,
-            latest_sealed_id: None,
-            latest_sealed_hash: None,
-        })
-        .expect("encode valid meta");
-        let future = encode_json_bytes(&RsIndexMeta {
-            version: IDX_VERSION + 1,
-            event_cursor: 7,
-            latest_sealed_id: None,
-            latest_sealed_hash: None,
-        })
-        .expect("encode future meta");
-        assert_eq!(decode_index_meta(None).expect("empty").0.event_cursor, 0);
-        assert_eq!(
-            decode_index_meta(Some(valid))
-                .expect("valid")
-                .0
-                .event_cursor,
-            7
-        );
-        assert!(decode_index_meta(Some(future)).is_none());
-        assert!(decode_index_meta(Some(b"{not-json".to_vec())).is_none());
-
-        let page = [json!({"cursor": "4"}), json!({"cursor": 5})];
-        assert!(events_page_contiguous(&page, 3, 5, true, 2));
-        assert!(events_page_contiguous(&[], 5, 5, false, 2));
-        assert!(!events_page_contiguous(&[], 5, 5, true, 2));
-        assert!(!events_page_contiguous(&[], 5, 6, false, 2));
-        assert!(!events_page_contiguous(&page, 2, 5, false, 2));
-        assert!(!events_page_contiguous(&page, 3, 6, false, 2));
-        assert!(!events_page_contiguous(&page, 3, 5, false, 1));
-        assert!(!events_page_contiguous(
-            &[json!({"cursor": 0})],
-            u64::MAX,
-            0,
-            false,
-            1
-        ));
-    }
-    fn read_meta_bytes(hub: &LoroEngineHub, ws: &WorkspaceId, room: &RoomKey) -> Option<Vec<u8>> {
-        index_read_batch(hub, ws, room, &[index_key(IDX_META_TABLE, IDX_META_KEY)])
-            .expect("read meta")
-            .into_iter()
-            .next()
-            .flatten()
-    }
-
-    #[test]
-    fn bad_or_oversized_meta_uses_full_projection_without_overwriting_meta() {
-        for case in ["corrupt", "future_version", "oversized_cursor"] {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let mid = lody_ports::MachineId(format!("m-meta-{case}"));
-            let hub = LoroEngineHub::open_dir(dir.path(), mid.clone()).expect("open hub");
-            let ws = WorkspaceId(format!("lw_meta_{case}"));
-            let sid = "sess-meta";
-            let room = canonical_roost_room(&ws, sid).expect("room");
-
-            let u1 = json!({"id":"u-1","role":"user","status":"done","text":"first"});
-            let u2 = json!({"id":"u-2","role":"user","status":"done","text":"second"});
-            roost_append_raw_entry(&hub, &ws, sid, &u1).expect("append u1");
-            roost_append_raw_entry(&hub, &ws, sid, &u2).expect("append u2");
-
-            // Healthy baseline still uses the caught-up index.
-            assert!(
-                matches!(
-                    ensure_roost_index_caught_up(&hub, &ws, &room).expect("healthy catchup"),
-                    IndexCatchupOutcome::Ready { .. }
-                ),
-                "{case}: healthy room should be Ready"
-            );
-            assert!(
-                matches!(
-                    read_raw_entry_indexed(&hub, &ws, &room, "u-1").expect("healthy lookup"),
-                    IndexedRawEntry::Found(_)
-                ),
-                "{case}: healthy room should hit index"
-            );
-
-            let u1_key = sha256_bytes(b"u-1");
-            let dirty_key = sha256_bytes(b"dirty-biz");
-            let initial = index_read_batch(
-                &hub,
-                &ws,
-                &room,
-                &[
-                    index_key(IDX_META_TABLE, IDX_META_KEY),
-                    index_key(IDX_BIZ_TABLE, &u1_key),
-                    index_key(IDX_BIZ_TABLE, &dirty_key),
-                ],
-            )
-            .expect("read initial index");
-            let initial_meta = initial[0].clone().expect("healthy meta");
-            let u1_biz = initial[1].clone().expect("healthy u1 biz");
-            assert!(initial[2].is_none(), "{case}: dirty key starts absent");
-
-            let parsed_meta: RsIndexMeta =
-                serde_json::from_slice(&initial_meta).expect("decode healthy meta");
-            let bad_meta = match case {
-                "corrupt" => b"{corrupt-meta".to_vec(),
-                "future_version" => encode_json_bytes(&RsIndexMeta {
-                    version: IDX_VERSION + 1,
-                    event_cursor: 0,
-                    latest_sealed_id: None,
-                    latest_sealed_hash: None,
-                })
-                .expect("encode future meta"),
-                "oversized_cursor" => encode_json_bytes(&RsIndexMeta {
-                    version: IDX_VERSION,
-                    event_cursor: parsed_meta.event_cursor.saturating_add(100),
-                    latest_sealed_id: parsed_meta.latest_sealed_id.clone(),
-                    latest_sealed_hash: parsed_meta.latest_sealed_hash.clone(),
-                })
-                .expect("encode oversized meta"),
-                _ => unreachable!(),
-            };
-
-            // Atomically poison meta, drop u-1's biz row (catches false Missing),
-            // and inject a dirty biz row pointing at u-1's real turn.
-            let poisoned = cas_index(
-                &hub,
-                &ws,
-                &room,
-                vec![
-                    index_entry(IDX_META_TABLE, IDX_META_KEY, Some(&initial_meta)),
-                    index_entry(IDX_BIZ_TABLE, &u1_key, Some(&u1_biz)),
-                    index_entry(IDX_BIZ_TABLE, &dirty_key, None),
-                ],
-                vec![
-                    index_entry(IDX_META_TABLE, IDX_META_KEY, Some(&bad_meta)),
-                    index_entry(IDX_BIZ_TABLE, &u1_key, None),
-                    index_entry(IDX_BIZ_TABLE, &dirty_key, Some(&u1_biz)),
-                ],
-            )
-            .expect("poison index");
-            assert!(poisoned, "{case}: poison CAS must commit");
-
-            let assert_full_projection = |h: &LoroEngineHub, phase: &str, ids: &[&str]| {
-                assert!(
-                    matches!(
-                        ensure_roost_index_caught_up(h, &ws, &room).expect("catchup"),
-                        IndexCatchupOutcome::UseFullProjection
-                    ),
-                    "{case} ({phase}): must fall back to UseFullProjection"
-                );
-                for id in ids {
-                    assert!(
-                        matches!(
-                            read_raw_entry_indexed(h, &ws, &room, id).expect("indexed read"),
-                            IndexedRawEntry::Fallback
-                        ),
-                        "{case} ({phase}): indexed read for {id} must return Fallback"
-                    );
-                    assert_eq!(
-                        roost_read_raw_entry(h, &ws, sid, id).expect("point read"),
-                        full_find(h, &ws, sid, id),
-                        "{case} ({phase}): point read mismatch for {id}"
-                    );
-                }
-                assert_eq!(
-                    read_meta_bytes(h, &ws, &room),
-                    Some(bad_meta.clone()),
-                    "{case} ({phase}): meta bytes must not be overwritten"
-                );
-            };
-
-            assert_full_projection(
-                &hub,
-                "before_append",
-                &["u-1", "u-2", "dirty-biz", "absent"],
-            );
-            assert!(
-                roost_read_raw_entry(&hub, &ws, sid, "u-1")
-                    .expect("u1 present")
-                    .is_some(),
-                "{case}: u-1 must stay visible"
-            );
-            assert!(
-                roost_read_raw_entry(&hub, &ws, sid, "dirty-biz")
-                    .expect("dirty absent")
-                    .is_none(),
-                "{case}: dirty-biz must not resolve"
-            );
-
-            let u_new = json!({"id":"u-new","role":"user","status":"done","text":"after-poison"});
-            roost_append_raw_entry(&hub, &ws, sid, &u_new).expect("append u-new");
-            assert_full_projection(
-                &hub,
-                "after_append",
-                &["u-1", "u-2", "u-new", "dirty-biz", "absent"],
-            );
-
-            drop(hub);
-            let reopened = LoroEngineHub::open_dir(dir.path(), mid).expect("reopen hub");
-            assert_full_projection(
-                &reopened,
-                "after_reopen",
-                &["u-1", "u-2", "u-new", "dirty-biz", "absent"],
-            );
-            assert!(
-                roost_read_raw_entry(&reopened, &ws, sid, "u-new")
-                    .expect("u-new after reopen")
-                    .is_some(),
-                "{case}: u-new must persist across reopen"
-            );
-        }
-    }
-
-    #[test]
-    fn rpc_turn_lookup_indexed_tracks_user_and_completed_assistant_replies() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mid = lody_ports::MachineId("m-rpc-idx".to_owned());
-        let ws = WorkspaceId("ws-rpc-idx".to_owned());
-        let sid = "s-rpc-idx";
-        let hub = LoroEngineHub::open_dir(dir.path(), mid.clone()).expect("open hub");
-        let room = canonical_roost_room(&ws, sid).expect("room");
-
-        let u1 = json!({"id":"u-1","role":"user","status":"pending","text":"first"});
-        roost_append_raw_entry_with_seal(&hub, &ws, sid, &u1, true).expect("u1");
-        assert!(matches!(
-            read_rpc_turn_lookup_indexed(&hub, &ws, &room, "u-1").expect("lookup u1"),
-            IndexedRpcTurnLookup::Found(ref e) if e["id"] == "u-1"
-        ));
-        assert!(matches!(
-            read_rpc_turn_lookup_indexed(&hub, &ws, &room, "u-missing").expect("lookup missing"),
-            IndexedRpcTurnLookup::Missing
-        ));
-
-        // Assistant reply without finished/endedAt must not mark u-1 Completed.
-        let a1_pending = json!({"id":"a-1","role":"assistant","userTurnId":"u-1","text":"working"});
-        roost_append_raw_entry_with_seal(&hub, &ws, sid, &a1_pending, true).expect("a1 pending");
-        assert!(matches!(
-            read_rpc_turn_lookup_indexed(&hub, &ws, &room, "u-1").expect("lookup u1 still open"),
-            IndexedRpcTurnLookup::Found(_)
-        ));
-
-        // Updating a-1 with finished=true marks u-1 Completed via reply index.
-        let a1_done =
-            json!({"id":"a-1","role":"assistant","userTurnId":"u-1","finished":true,"text":"done"});
-        roost_upsert_raw_entry_with_seal(&hub, &ws, sid, &a1_done, true).expect("a1 done");
-        assert!(matches!(
-            read_rpc_turn_lookup_indexed(&hub, &ws, &room, "u-1").expect("lookup u1 completed"),
-            IndexedRpcTurnLookup::Completed
-        ));
-
-        // Second user turn after reply stays Found, proving reply index stays in lockstep.
-        let u2 = json!({"id":"u-2","role":"user","status":"pending","text":"second"});
-        roost_append_raw_entry_with_seal(&hub, &ws, sid, &u2, true).expect("u2");
-        assert!(matches!(
-            read_rpc_turn_lookup_indexed(&hub, &ws, &room, "u-2").expect("lookup u2"),
-            IndexedRpcTurnLookup::Found(ref e) if e["id"] == "u-2"
-        ));
-
-        // Stale reply metadata falls back cleanly instead of returning a wrong Missing.
-        let stale_rm = encode_json_bytes(&RsReplyMeta {
+        let next_rm_bytes = encode_json_bytes(&RsReplyMeta {
             version: IDX_REPLY_VERSION,
-            event_cursor: 0,
-        })
-        .expect("rm bytes");
-        cas_index(
-            &hub,
-            &ws,
-            &room,
-            Vec::new(),
+            event_cursor: next_cursor,
+        })?;
+        changes.push(index_entry(
+            IDX_REPLY_TABLE,
+            IDX_REPLY_META_KEY,
+            Some(&next_rm_bytes),
+        ));
+
+        let committed = cas_index_engine(
+            engine,
+            workspace_id,
+            room,
             vec![index_entry(
                 IDX_REPLY_TABLE,
                 IDX_REPLY_META_KEY,
-                Some(&stale_rm),
+                expected_reply_bytes.as_deref(),
             )],
-        )
-        .expect("write stale reply meta");
-        assert!(matches!(
-            read_rpc_turn_lookup_indexed(&hub, &ws, &room, "u-2").expect("stale fallback"),
-            IndexedRpcTurnLookup::Fallback
-        ));
+            changes,
+        )?;
+        if !committed {
+            return Ok(BackfillStepOutcome::Retry);
+        }
+        return Ok(if next_cursor == meta.event_cursor {
+            BackfillStepOutcome::Complete
+        } else {
+            BackfillStepOutcome::Progressed
+        });
     }
 }
+
+fn spawn_reply_index_backfill(hub: &LoroEngineHub, workspace_id: &WorkspaceId, room: &RoomKey) {
+    if hub
+        .reply_backfill
+        .cancel
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return;
+    }
+    let key = (workspace_id.clone(), room.id.clone());
+    if !hub.reply_backfill.active.lock().insert(key.clone()) {
+        return;
+    }
+    let guard = ReplyBackfillGuard {
+        active: std::sync::Arc::clone(&hub.reply_backfill.active),
+        key,
+    };
+    let engine = std::sync::Arc::clone(hub.engine());
+    let cancel = std::sync::Arc::clone(&hub.reply_backfill.cancel);
+    let ws = workspace_id.clone();
+    let room = room.clone();
+    drop(
+        std::thread::Builder::new()
+            .name("roost-reply-backfill".to_string())
+            .spawn(move || {
+                let _guard = guard;
+                let mut retries = 0usize;
+                while !cancel.load(std::sync::atomic::Ordering::Acquire) {
+                    match backfill_reply_index_step_with_engine(
+                        &engine,
+                        &ws,
+                        &room,
+                        EVENTS_PAGE_LIMIT,
+                    ) {
+                        Ok(BackfillStepOutcome::Progressed) => {
+                            retries = 0;
+                            std::thread::yield_now();
+                        }
+                        Ok(BackfillStepOutcome::Retry) => {
+                            retries += 1;
+                            if retries >= MAX_BACKFILL_CAS_RETRIES {
+                                break;
+                            }
+                            std::thread::yield_now();
+                        }
+                        Ok(BackfillStepOutcome::Complete | BackfillStepOutcome::Stopped)
+                        | Err(_) => break,
+                    }
+                }
+            }),
+    );
+}
+
+#[cfg(test)]
+#[path = "roost_index_tests.rs"]
+mod point_read_tests;

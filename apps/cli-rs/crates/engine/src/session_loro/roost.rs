@@ -30,6 +30,7 @@ pub(in crate::session_loro) use roost_cas::{
     roost_update_entry_by_id_locked,
 };
 pub(crate) use roost_copy::roost_copy_history;
+pub(crate) use roost_index::ReplyBackfillRegistry;
 pub(in crate::session_loro) use roost_repair::repair_roost_user_turn_status_if_matches;
 #[cfg(test)]
 pub(in crate::session_loro) use roost_repair::{
@@ -1407,13 +1408,13 @@ fn project_raw_turns(
     })
 }
 
-fn roost_read_query(
-    hub: &LoroEngineHub,
+fn roost_read_query_engine(
+    engine: &loro_repo_engine::RepoEngine,
     workspace_id: &WorkspaceId,
     room: &RoomKey,
     query: RoostQuery,
 ) -> PortResult<Option<Value>> {
-    match hub.engine().execute(ClientRequest::RoostRead {
+    match engine.execute(ClientRequest::RoostRead {
         namespace: workspace_id.0.clone(),
         room: room.clone(),
         query,
@@ -1428,6 +1429,25 @@ fn roost_read_query(
     }
 }
 
+fn roost_read_query(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+    query: RoostQuery,
+) -> PortResult<Option<Value>> {
+    roost_read_query_engine(hub.engine(), workspace_id, room, query)
+}
+
+fn read_raw_turn_batch_engine(
+    engine: &loro_repo_engine::RepoEngine,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+    turn_ids: &[String],
+    out: &mut Vec<RawTurnRecord>,
+) -> PortResult<()> {
+    read_raw_turn_batch_with_engine(engine, workspace_id, room, turn_ids, out, false)
+}
+
 fn read_raw_turn_batch(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
@@ -1435,7 +1455,7 @@ fn read_raw_turn_batch(
     turn_ids: &[String],
     out: &mut Vec<RawTurnRecord>,
 ) -> PortResult<()> {
-    read_raw_turn_batch_with(hub, workspace_id, room, turn_ids, out, false)
+    read_raw_turn_batch_with_engine(hub.engine(), workspace_id, room, turn_ids, out, false)
 }
 
 /// `strict` turns a missing or undecodable turn into an error instead of
@@ -1448,11 +1468,22 @@ fn read_raw_turn_batch_with(
     out: &mut Vec<RawTurnRecord>,
     strict: bool,
 ) -> PortResult<()> {
+    read_raw_turn_batch_with_engine(hub.engine(), workspace_id, room, turn_ids, out, strict)
+}
+
+fn read_raw_turn_batch_with_engine(
+    engine: &loro_repo_engine::RepoEngine,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+    turn_ids: &[String],
+    out: &mut Vec<RawTurnRecord>,
+    strict: bool,
+) -> PortResult<()> {
     if turn_ids.is_empty() {
         return Ok(());
     }
-    let snapshot = match roost_read_query(
-        hub,
+    let snapshot = match roost_read_query_engine(
+        engine,
         workspace_id,
         room,
         RoostQuery::Turns {
@@ -1468,8 +1499,22 @@ fn read_raw_turn_batch_with(
         Ok(None) => return Ok(()),
         Err(err) if turn_ids.len() > 1 && err.kind == PortErrorKind::InvalidInput => {
             let mid = turn_ids.len() / 2;
-            read_raw_turn_batch_with(hub, workspace_id, room, &turn_ids[..mid], out, strict)?;
-            read_raw_turn_batch_with(hub, workspace_id, room, &turn_ids[mid..], out, strict)?;
+            read_raw_turn_batch_with_engine(
+                engine,
+                workspace_id,
+                room,
+                &turn_ids[..mid],
+                out,
+                strict,
+            )?;
+            read_raw_turn_batch_with_engine(
+                engine,
+                workspace_id,
+                room,
+                &turn_ids[mid..],
+                out,
+                strict,
+            )?;
             return Ok(());
         }
         Err(err) => return Err(err),

@@ -945,69 +945,6 @@ impl DesktopWindow {
         let ws = ws.clone();
         let sid = sid.clone();
         let mut access_rx = self.subscribe_access_changes();
-        // Background step-wise prewarm for the derived MC index so the first
-        // post-open send/refresh doesn't stall on a cold full scan. Single task
-        // per room, cancelled immediately on close/switch/access-change, and
-        // retains no cache after exit.
-        let prewarm_key = (
-            Arc::as_ptr(self.runtime().repo_client()) as usize,
-            ws.0.clone(),
-            sid.0.clone(),
-        );
-        let prewarm_guard = PrewarmGuard::try_acquire(prewarm_key);
-        if let Some(guard) = prewarm_guard {
-            let pw_win = weak_win.clone();
-            let pw_ws = ws.clone();
-            let pw_sid = sid.clone();
-            let pw_stop = stop.clone();
-            let pw_closed = closed.clone();
-            let pw_changed = changed.clone();
-            let mut pw_access = self.subscribe_access_changes();
-            drop(tokio::spawn(async move {
-                let _guard = guard;
-                let step_cancel = pw_stop.child_token();
-                loop {
-                    if step_cancel.is_cancelled()
-                        || pw_closed.is_cancelled()
-                        || pw_changed.is_closed()
-                        || pw_access.has_changed().unwrap_or(true)
-                    {
-                        return;
-                    }
-                    let Some(win) = pw_win.upgrade() else {
-                        return;
-                    };
-                    if !win.runtime().is_workspace_connected(&pw_ws)
-                        || win.runtime().is_workspace_receive_halted(&pw_ws)
-                    {
-                        return;
-                    }
-                    let Ok(session) = authorize_local_session(&win, &pw_ws, &pw_sid).await else {
-                        return;
-                    };
-                    let Ok(open) = open_roost(&win, &session).await else {
-                        return;
-                    };
-                    let Ok(target) = read_roost_event_cursor(&open.roost).await else {
-                        return;
-                    };
-                    let outcome = tokio::select! {
-                        biased;
-                        () = pw_stop.cancelled() => return,
-                        () = pw_closed.cancelled() => return,
-                        () = pw_changed.closed() => return,
-                        _ = pw_access.changed() => return,
-                        res = open.catch_up_step(target, NEXT_CATCH_UP_MAX_EVENTS, false, &step_cancel) => res,
-                    };
-                    match outcome {
-                        Ok(StepOutcome::Ready) | Err(_) => return,
-                        Ok(StepOutcome::Progressed { .. }) => {
-                            tokio::task::yield_now().await;
-                        }
-                    }
-                }
-            }));
-        }
         drop(tokio::spawn(async move {
             let _roost = roost;
             loop {
@@ -1065,31 +1002,6 @@ impl DesktopWindow {
         let open = open_roost(self, &session).await?;
         open.catch_up().await.map_err(map_read_err)?;
         authorize_local_plaintext_check(self, ws, sid).await
-    }
-}
-
-type PrewarmKey = (usize, String, String);
-
-struct PrewarmGuard(PrewarmKey);
-
-impl PrewarmGuard {
-    fn registry() -> &'static parking_lot::Mutex<HashSet<PrewarmKey>> {
-        static ACTIVE: std::sync::OnceLock<parking_lot::Mutex<HashSet<PrewarmKey>>> =
-            std::sync::OnceLock::new();
-        ACTIVE.get_or_init(Default::default)
-    }
-
-    fn try_acquire(key: PrewarmKey) -> Option<Self> {
-        Self::registry()
-            .lock()
-            .insert(key.clone())
-            .then_some(Self(key))
-    }
-}
-
-impl Drop for PrewarmGuard {
-    fn drop(&mut self) {
-        Self::registry().lock().remove(&self.0);
     }
 }
 
