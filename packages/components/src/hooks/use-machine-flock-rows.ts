@@ -936,6 +936,8 @@ function projectCanonicalMachineFlockRows(
               cliType: 'builtin',
             },
             status: entry.status,
+            ...(entry.failureCode !== undefined ? { failureCode: entry.failureCode } : {}),
+            ...(entry.failureDetail !== undefined ? { failureDetail: entry.failureDetail } : {}),
             attempt: 1,
             createdAt: entry.updatedAtMs,
             updatedAt: entry.updatedAtMs,

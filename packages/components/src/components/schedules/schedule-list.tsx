@@ -40,6 +40,7 @@ import { mainPageAtWindowEdgeAtom, showNavigationSidebarAtom } from '@/atoms/lay
 import { useIsMobile } from '@/hooks/use-mobile';
 import { useMacWindowControlsOverPage } from '@/hooks/use-mac-window-controls';
 import { cn } from '@lody/views/lib/cn';
+import { useRailPageHeader } from '../workspace-frame';
 import { SidebarHistoryControls } from '../sidebar-history-controls';
 import {
   WINDOW_DRAG_EXEMPT_CLASS,
@@ -971,6 +972,7 @@ export function ScheduleListView({
   // Hidden sidebar and no pinned Today in front: this page owns the window's left edge.
   const isLeftSidebarHidden = useAtomValue(mainPageAtWindowEdgeAtom);
   const showNavigationSidebar = useSetAtom(showNavigationSidebarAtom);
+  const railHeader = useRailPageHeader();
   const windowDragStyle = useWindowDragRegionStyle();
   const windowsCaptionPadStyle = useWindowsCaptionPadStyle();
   const macTrafficLightRowPadStyle = useMacTrafficLightRowPadStyle({
@@ -1158,7 +1160,8 @@ export function ScheduleListView({
               windowDragStyle,
               windowsCaptionPadStyle,
               windowsCaptionRowPadStyle,
-              macTrafficLightRowPadStyle
+              macTrafficLightRowPadStyle,
+              railHeader?.header
             )}
             data-safe-area-inset={insetSafeArea ? '' : undefined}
             data-beside-traffic-lights={besideTrafficLights ? '' : undefined}
@@ -1172,7 +1175,9 @@ export function ScheduleListView({
                 )}
               />
             ) : null}
-            <h1 {...stylex.props(styles.pageTitle)}>{t('schedules.title', 'Schedules')}</h1>
+            <h1 {...stylex.props(styles.pageTitle, railHeader?.title)}>
+              {t('schedules.title', 'Schedules')}
+            </h1>
             {!empty ? (
               <Input
                 size="small"
@@ -1251,7 +1256,7 @@ export function ScheduleListView({
           ) : (
             <>
               <div
-                {...stylex.props(styles.filters)}
+                {...stylex.props(styles.filters, !hideHeader && railHeader?.firstRow)}
                 role="toolbar"
                 aria-label={t('schedules.filter.label', 'Filter and sort')}
               >

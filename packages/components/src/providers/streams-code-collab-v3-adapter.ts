@@ -23,6 +23,36 @@ export type StreamsReadAccess = {
   readonly port: SessionAccessPort;
 };
 
+export async function issueStreamsRpcIdentity(
+  tokenEndpoint: string,
+  loginToken: string,
+  input: { readonly workspaceId: string; readonly callerDeviceId: string; readonly popPublicKey: string },
+  signal: AbortSignal
+): Promise<unknown> {
+  const url = new URL('/api/rpc/identity', tokenEndpoint);
+  if (url.protocol !== 'https:' || signal.aborted) return null;
+  const response = await fetch(url, {
+    method: 'POST',
+    signal,
+    credentials: 'omit',
+    redirect: 'error',
+    cache: 'no-store',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + loginToken },
+    body: JSON.stringify(input),
+  });
+  if (response.status !== 200) return null;
+  const result: unknown = await response.json();
+  if (
+    result &&
+    typeof result === 'object' &&
+    (('grantToken' in result && result.grantToken === loginToken) ||
+      ('authGeneration' in result && result.authGeneration === loginToken))
+  ) {
+    return null;
+  }
+  return result;
+}
+
 export function createStreamsCodeCollabV3ReadAdapter(
   deps: StreamsReadAccess & {
     readonly accountId: string;
@@ -118,29 +148,10 @@ export function createStreamsCodeCollabV3ReadAdapter(
           notify();
         }
       },
-      issueIdentity: async (input, signal) => {
-        const url = new URL('/api/rpc/identity', deps.tokenEndpoint);
-        if (url.protocol !== 'https:' || !authenticated() || signal.aborted) return null;
-        const response = await fetch(url, {
-          method: 'POST',
-          signal,
-          credentials: 'omit',
-          redirect: 'error',
-          cache: 'no-store',
-          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + loginToken },
-          body: JSON.stringify(input),
-        });
-        if (response.status !== 200) return null;
-        const result: unknown = await response.json();
-        if (
-          result &&
-          typeof result === 'object' &&
-          (('grantToken' in result && result.grantToken === loginToken) ||
-            ('authGeneration' in result && result.authGeneration === loginToken))
-        )
-          return null;
-        return result;
-      },
+      issueIdentity: async (input, signal) =>
+        authenticated()
+          ? await issueStreamsRpcIdentity(deps.tokenEndpoint, loginToken, input, signal)
+          : null,
     });
     return {
       signProof,

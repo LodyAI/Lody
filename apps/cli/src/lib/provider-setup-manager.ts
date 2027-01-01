@@ -13,6 +13,7 @@ import {
   isManagedBuiltinAgentType,
   machineFlockKeys,
   readMachineFlockRowsFromFlock,
+  sanitizeProviderSetupFailureDetail,
   supportsBuiltinProviderSetup,
   writeMachineFlockRowToFlock,
   type AgentConfigId,
@@ -169,7 +170,7 @@ export class ProviderSetupManager {
     if (this.stopped) return;
     const setup = await this.readSetup(setupId);
     if (!setup || setup.status !== 'awaiting-auth') return;
-    const { failureCode: _failureCode, ...base } = setup;
+    const { failureCode: _failureCode, failureDetail: _failureDetail, ...base } = setup;
     await this.writeSetup({
       ...base,
       status: 'queued',
@@ -225,7 +226,12 @@ export class ProviderSetupManager {
         !supportsBuiltinProviderSetup(setup.config.agentType) ||
         hasBuiltinRuntimeOverrideValues(setup.config.runtimeOverrides)
       ) {
-        await this.fail(setup.id, attempt, 'runtime-unavailable');
+        await this.fail(
+          setup.id,
+          attempt,
+          'runtime-unavailable',
+          'This Agent configuration cannot be set up on this machine.'
+        );
         return;
       }
 
@@ -247,7 +253,12 @@ export class ProviderSetupManager {
           binaryStatus.status === 'incompatible-host' ||
           binaryStatus.status === 'error'
         ) {
-          await this.fail(setup.id, attempt, 'runtime-unavailable');
+          await this.fail(
+            setup.id,
+            attempt,
+            'runtime-unavailable',
+            binaryStatus.error ?? `Runtime status: ${binaryStatus.status}`
+          );
           return;
         }
         publishUnverified =
@@ -275,7 +286,12 @@ export class ProviderSetupManager {
           // The agent answered but its model catalog is empty: the provider is
           // degraded, not verified. Do not publish it as a working config — a
           // later setup attempt can verify again once the catalog heals.
-          await this.fail(verifying.id, attempt, 'verification-failed');
+          await this.fail(
+            verifying.id,
+            attempt,
+            'verification-failed',
+            'The agent started but returned an empty model catalog.'
+          );
           return;
         }
         await this.publishConfig(verifying.id, attempt);
@@ -296,11 +312,13 @@ export class ProviderSetupManager {
           (verifying.config.agentType !== 'sorbet' &&
             isMissingSystemDependencyError(response.error))
           ? 'runtime-unavailable'
-          : 'verification-failed'
+          : 'verification-failed',
+        response.error
       );
     } catch (error) {
-      this.logger.debug(`[provider-setup] Failed setup ${setup.id}: ${formatErrorMessage(error)}`);
-      await this.fail(setup.id, attempt, unexpectedFailureCode).catch(() => undefined);
+      const detail = formatErrorMessage(error);
+      this.logger.debug(`[provider-setup] Failed setup ${setup.id}: ${detail}`);
+      await this.fail(setup.id, attempt, unexpectedFailureCode, detail).catch(() => undefined);
     }
   }
 
@@ -396,7 +414,7 @@ export class ProviderSetupManager {
   ): Promise<ProviderSetupTask | undefined> {
     const current = await this.readSetup(setupId);
     if (!current || current.attempt !== attempt) return undefined;
-    const { failureCode: _failureCode, ...base } = current;
+    const { failureCode: _failureCode, failureDetail: _failureDetail, ...base } = current;
     const next: ProviderSetupTask = {
       ...base,
       status,
@@ -409,14 +427,18 @@ export class ProviderSetupManager {
   private async fail(
     setupId: AgentConfigId,
     attempt: number,
-    failureCode: ProviderSetupFailureCode
+    failureCode: ProviderSetupFailureCode,
+    rawDetail?: string
   ): Promise<void> {
     const current = await this.readSetup(setupId);
     if (!current || current.attempt !== attempt) return;
+    const failureDetail = sanitizeProviderSetupFailureDetail(rawDetail);
+    const { failureDetail: _oldDetail, ...base } = current;
     await this.writeSetup({
-      ...current,
+      ...base,
       status: 'failed',
       failureCode,
+      ...(failureDetail ? { failureDetail } : {}),
       updatedAt: getServerNow(),
     });
   }

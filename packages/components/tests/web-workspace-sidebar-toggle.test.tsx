@@ -26,6 +26,7 @@ import {
   todayPinnedAtom,
   todayPinnedTargetAtom,
 } from '../src/atoms/sidebar-state';
+import { botModeBetaEnabledAtom, developerModeEnabledAtom } from '../src/atoms/settings';
 import { WORKSPACE_FOCUS_SCOPES } from '../src/atoms/focus-layer';
 import { WebWorkspaceLayout } from '../src/components/web-workspace-layout';
 import { COMPACT_NAVIGATION_CLOSE_SETTLE_MS } from '../src/components/compact-navigation-dialog';
@@ -52,6 +53,10 @@ vi.mock('@tanstack/react-router', () => ({
   },
 }));
 vi.mock('../src/hooks/use-keyboard-navigation', () => ({ useKeyboardNavigation: () => {} }));
+vi.mock('../src/inbox', () => ({
+  WorkspaceInboxProvider: ({ children }: React.PropsWithChildren) => children,
+  GlobalInboxIsland: () => null,
+}));
 vi.mock('../src/hooks/use-mobile', () => ({
   useIsCompactDesktop: () => layout.compact,
   useIsMobile: () => false,
@@ -93,6 +98,49 @@ describe('desktop sidebar toggle', () => {
     flushSync(() => root?.render(node));
   }
 
+  function columnOrder() {
+    return Array.from(
+      container!.querySelectorAll('[data-sidebar-identity], [data-testid="today-column"]'),
+      (node) => (node.hasAttribute('data-sidebar-identity') ? 'list' : 'today')
+    );
+  }
+
+  it('keeps pinned Today before the list as the desktop rail collapses and reopens the list', async () => {
+    const store = createStore();
+    store.set(developerModeEnabledAtom, true);
+    store.set(botModeBetaEnabledAtom, true);
+    store.set(todayPinnedAtom, false);
+    store.set(sidebarCollapsedAtom, false);
+    try {
+      await act(async () =>
+        render(
+          <Provider store={store}>
+            <WebWorkspaceLayout>
+              <button>Content</button>
+            </WebWorkspaceLayout>
+          </Provider>
+        )
+      );
+      const list = container!.querySelector('[data-sidebar-identity]');
+      await act(async () => store.set(todayPinnedAtom, true));
+      expect(columnOrder()).toEqual(['today', 'list']);
+      const today = container!.querySelector('[data-testid="today-column"]');
+      await act(async () => store.set(sidebarCollapsedAtom, true));
+      expect(container!.querySelector('[data-testid="today-column"]')).toBe(today);
+      await act(async () => store.set(sidebarCollapsedAtom, false));
+      expect(columnOrder()).toEqual(['today', 'list']);
+      expect(container!.querySelector('[data-testid="today-column"]')).toBe(today);
+      await act(async () => store.set(todayPinnedAtom, false));
+      expect(columnOrder()).toEqual(['list']);
+      expect(container!.querySelector('[data-sidebar-identity]')).toBe(list);
+    } finally {
+      await act(async () => {
+        store.set(botModeBetaEnabledAtom, false);
+        store.set(developerModeEnabledAtom, false);
+      });
+    }
+  });
+
   it('shows the pinned Today column beside the sidebar, never in compact navigation, even with legacy opt-outs', async () => {
     window.localStorage.setItem('lody-experimental-features-enabled', 'false');
     window.localStorage.setItem('lody-today-enabled', 'false');
@@ -109,7 +157,7 @@ describe('desktop sidebar toggle', () => {
           </Provider>
         )
       );
-      expect(container!.querySelector('[data-testid="today-column"]')).not.toBeNull();
+      expect(columnOrder()).toEqual(['list', 'today']);
       await act(async () => store.set(todayPinnedAtom, false));
       expect(container!.querySelector('[data-testid="today-column"]')).toBeNull();
       await act(async () => store.set(todayPinnedAtom, true));

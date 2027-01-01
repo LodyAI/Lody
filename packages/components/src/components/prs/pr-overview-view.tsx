@@ -101,6 +101,7 @@ import {
   type LegacyWorkspaceQueryStatus,
 } from '@/hooks/use-workspace-feature';
 import { RemoteRepoIcon } from '@/components/sidebar-row-shared';
+import { useRailPageHeader } from '../workspace-frame';
 import { SidebarHistoryControls } from '@/components/sidebar-history-controls';
 import { PrTabContainer } from '@/components/sessions/pr-tab-container';
 import { canMachineHandleGitLabMrRpc } from '@/components/sessions/pr-tab-target';
@@ -394,6 +395,7 @@ export function PrOverviewContent({
   const [splitRatio, setSplitRatio] = useState<number>(readStoredSplitRatio);
   const [isNarrowContainer, setIsNarrowContainer] = useState(false);
 
+  const railHeader = useRailPageHeader();
   const windowDragStyle = useWindowDragRegionStyle();
   const windowsCaptionPadStyle = useWindowsCaptionPadStyle();
   const macTrafficLightRowPadStyle = useMacTrafficLightRowPadStyle({
@@ -671,7 +673,8 @@ export function PrOverviewContent({
               windowDragStyle,
               !splitActive && windowsCaptionPadStyle,
               !splitActive && windowsCaptionRowPadStyle,
-              macTrafficLightRowPadStyle
+              macTrafficLightRowPadStyle,
+              railHeader?.header
             )}
           >
             <div {...stylex.props(styles.headerLeft)}>
@@ -683,7 +686,9 @@ export function PrOverviewContent({
               ) : null}
 
               <div {...stylex.props(styles.titleGroup)}>
-                <h1 {...stylex.props(styles.title)}>{t('prs.title', 'Pull Requests')}</h1>
+                <h1 {...stylex.props(styles.title, railHeader?.title)}>
+                  {t('prs.title', 'Pull Requests')}
+                </h1>
                 <span {...stylex.props(styles.titleCount)}>{headerCountText}</span>
               </div>
             </div>

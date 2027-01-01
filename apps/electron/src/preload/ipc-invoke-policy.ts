@@ -127,7 +127,11 @@ export const CLIENT_LOSS_PROBE_POLICY = {
   channels: ['e2ee.inspectClientLoss', 'e2ee.clientLossEffects']
 } as const
 
-const NEXT_COMMON_INVOKE_CHANNELS = new Set<string>(['app.notifyRendererMounted', 'app.openWindow'])
+const NEXT_COMMON_INVOKE_CHANNELS = new Set<string>([
+  'app.notifyRendererMounted',
+  'app.openWindow',
+  'app.setNavigationRailVisible'
+])
 const NEXT_LOCAL_INVOKE_CHANNELS = new Set<string>([
   'app.openExternalUrl',
   'app.setWindowBadge',

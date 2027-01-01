@@ -67,11 +67,11 @@ type StartReadinessResult =
   | { status: 'probe_running'; existingPid: number; phase: string };
 
 async function checkDaemonStartReadiness(): Promise<StartReadinessResult> {
-  const existingHost = await inspectLocalCliHost();
-  if (existingHost) return { status: 'host_running', host: existingHost };
-
   const rustDaemon = await detectRunningRustDaemon();
   if (rustDaemon) return { status: 'rust_running', daemon: rustDaemon };
+
+  const existingHost = await inspectLocalCliHost();
+  if (existingHost) return { status: 'host_running', host: existingHost };
 
   const existingState = await fetchCliRuntimeState({ timeoutMs: 1000 });
   if (existingState) {
@@ -456,7 +456,7 @@ export const daemonCommand = new Command('daemon')
   .addCommand(
     new Command('status').description('Show daemon status').action(async () => {
       const host = await inspectLocalCliHost();
-      const rustDaemon = host ? null : await detectRunningRustDaemon();
+      const rustDaemon = host && host.runtime !== 'rust' ? null : await detectRunningRustDaemon();
       const runtimeState = await fetchCliRuntimeState();
       if (rustDaemon) {
         captureDaemonEvent('daemon_status_checked', {

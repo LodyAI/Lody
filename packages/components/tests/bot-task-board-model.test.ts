@@ -281,6 +281,14 @@ describe('project board', () => {
       { kind: 'machine', label: 'Linux Box' },
     ]);
 
+    expect(
+      resolveBotTaskOrigin(localChild, { machineNamesById: originOpts.machineNamesById })
+    ).toEqual({
+      kind: 'machine',
+      label: 'Mac Studio',
+    });
+    expect(resolveBotTaskOrigin(localChild)).toBeNull();
+
     const all = [bot, localChild, githubChild, chatChild];
     const live = new Map<string, SessionStatus>([['child-gh', { type: 'requestPermission' }]]);
     const built = board(all, {

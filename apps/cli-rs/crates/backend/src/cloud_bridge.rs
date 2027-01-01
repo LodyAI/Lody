@@ -6,6 +6,7 @@ mod catalog_cache;
 mod code_collab_envelope;
 mod code_collab_v3_streams;
 pub mod daemon_upgrade;
+mod duplicate_machine;
 mod e2ee_routing;
 pub(crate) mod engine_sync;
 mod git_host_rpc;
@@ -147,6 +148,7 @@ struct CloudCoordinator {
     active_session_presence: Mutex<BTreeMap<(String, String), Value>>,
     on_working_presence_heartbeat: Arc<RwLock<Option<WorkingPresenceHeartbeatCallback>>>,
     presence_states: Mutex<BTreeMap<String, remote_dispatch::WorkspacePresenceState>>,
+    duplicate_machines: Mutex<BTreeMap<String, duplicate_machine::DuplicateMachineWatch>>,
     registration: registration::CloudRegistrationTracker,
     registration_wakeup_tx: tokio::sync::watch::Sender<u64>,
     _registration_wakeup_rx: tokio::sync::watch::Receiver<u64>,
@@ -217,6 +219,7 @@ impl CloudCoordinator {
             active_session_presence: Mutex::default(),
             on_working_presence_heartbeat: Arc::default(),
             presence_states: Mutex::default(),
+            duplicate_machines: Mutex::default(),
             registration: registration::CloudRegistrationTracker::default(),
             registration_wakeup_tx,
             _registration_wakeup_rx,
@@ -974,6 +977,7 @@ impl CloudCoordinator {
             Ok(()) => {
                 if !link.cancel.is_cancelled() && !link.auth.is_revoked() {
                     self.record_presence_publish_success(&link.workspace_id);
+                    self.check_duplicate_machine(&link.workspace_id);
                 }
             }
             Err(err) => {

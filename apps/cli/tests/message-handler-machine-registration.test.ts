@@ -319,6 +319,7 @@ describe('MessageHandler machine registration', () => {
         sessionLiveActivity: 1,
         pendingInteractions: 1,
         botSessions: 1,
+        botTriggersControl: 1,
         sessionTitleRegeneration: 1,
         sessionAgentSwitch: 1,
         sessionForkNewSession: 1,

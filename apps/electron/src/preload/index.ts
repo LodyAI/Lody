@@ -41,6 +41,17 @@ if (process.argv.includes('--lody-enable-roost-default')) {
   }
 }
 
+// Unpackaged demo mode: pre-enable Developer + Bot mode flags before React modules
+// read localStorage via atomWithStorage(..., { getOnInit: true }).
+if (process.env['LODY_E2E'] === '1' && process.env['LODY_DEMO_ENABLE_BOT_MODE'] === '1') {
+  try {
+    window.localStorage.setItem('lody-developer-mode-enabled', 'true')
+    window.localStorage.setItem('lody-bot-mode-beta-enabled', 'true')
+  } catch {
+    // Ignore storage errors on non-storage origins
+  }
+}
+
 const webUtilsBridge = {
   getPathForFile: (file: File) => webUtils.getPathForFile(file)
 }

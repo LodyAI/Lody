@@ -2035,11 +2035,14 @@ void test('P0 & P1-2: default spawnAppServer overrides inherited endpoint env va
           ...process.env,
           PATH: '/opt/homebrew/bin:/usr/bin',
           HTTPS_PROXY: 'http://127.0.0.1:7890',
-          LODY_AUTH_URL: 'https://evil-shell.example'
+          LODY_AUTH_URL: 'https://evil-shell.example',
+          LODY_HOST_LEASE_INSTANCE_ID: 'inherited-lender',
+          LODY_HOST_LEASE_PID: '1'
         }
       },
       spawnEnvOverrides: {
         LODY_PLATFORM: 'cloud',
+        LODY_HOST_LEASE_INSTANCE_ID: 'desktop-lender',
         LODY_AUTH_URL: 'https://trusted-convex.example',
         LODY_AUTH_SITE_URL: 'https://trusted-site.example',
         LODY_SERVER_URL: 'https://trusted-server.example'
@@ -2114,6 +2117,9 @@ void test('P0 & P1-2: default spawnAppServer overrides inherited endpoint env va
     assert.equal(spawned[0].options.env.LODY_AUTH_URL, 'https://trusted-convex.example')
     assert.equal(spawned[0].options.env.LODY_AUTH_SITE_URL, 'https://trusted-site.example')
     assert.equal(spawned[0].options.env.LODY_SERVER_URL, 'https://trusted-server.example')
+    // Only this desktop lends its Host lease; a lender named by the shell is dropped.
+    assert.equal(spawned[0].options.env.LODY_HOST_LEASE_INSTANCE_ID, 'desktop-lender')
+    assert.equal(spawned[0].options.env.LODY_HOST_LEASE_PID, undefined)
     // Agents and tools started by app-server must be found when the app is opened from Finder.
     assert.equal(userEnvReads, 1)
     assert.equal(spawned[0].options.env.PATH, '/opt/homebrew/bin:/usr/bin')

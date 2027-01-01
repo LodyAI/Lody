@@ -1221,7 +1221,8 @@ pub enum LoroSessionDocMutation {
     PromotePendingApplyUserTurn {
         turn_id: String,
     },
-    /// Updates a user turn's status only when its current status is `pending_apply`.
+    /// Update only a still-pending Steer. A reader can observe `processing`
+    /// before its own confirmation arrives, so mark it read in the same write.
     SetUserTurnStatusIfPendingApply {
         turn_id: String,
         status: String,
@@ -2811,6 +2812,9 @@ pub struct RemoteWorkspaceDiagnostic {
     pub hint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at_ms: Option<u64>,
+    /// Another running daemon publishes this machine's ID in the workspace.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub duplicate_machine: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

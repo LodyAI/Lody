@@ -283,7 +283,7 @@ async fn phase3e_workspace_views_and_29_commands_roundtrip_over_uds() {
                         "visibility": "workspace",
                         "ownerUserId": "local:owner",
                         "machineId": machine_id.0,
-                        "activeSessionId": sid,
+                        "activeSessionId": "s-p3e-bot",
                         "name": "Lody Primary",
                         "updatedAt": 100
                     }),
@@ -440,7 +440,6 @@ async fn phase3e_workspace_views_and_29_commands_roundtrip_over_uds() {
                 ("status".to_owned(), json!({ "type": "idle" })),
                 ("title".to_owned(), json!("Initial Title")),
                 ("titleSource".to_owned(), json!("user")),
-                ("bot".to_owned(), json!({ "version": 1, "botId": bot_id })),
                 (
                     "project".to_owned(),
                     json!({ "kind": "local", "localProjectId": "lp-1", "name": "Lody Repo", "rootPath": "/Users/secret/lody" }),
@@ -448,6 +447,23 @@ async fn phase3e_workspace_views_and_29_commands_roundtrip_over_uds() {
             ]),
         )
         .expect("seed session");
+        hub.create_loro_session_meta(
+            &ws,
+            "s-p3e-bot",
+            &BTreeMap::from([
+                ("id".to_owned(), json!("s-p3e-bot")),
+                ("machineId".to_owned(), json!(machine_id.0)),
+                ("userId".to_owned(), json!("local:owner")),
+                ("historyBackend".to_owned(), json!("roost")),
+                ("cliType".to_owned(), json!("builtin")),
+                ("agentType".to_owned(), json!("codex")),
+                ("agentConfigId".to_owned(), json!("ag-1")),
+                ("status".to_owned(), json!({ "type": "idle" })),
+                ("title".to_owned(), json!("Lody Primary")),
+                ("bot".to_owned(), json!({ "version": 1, "botId": bot_id })),
+            ]),
+        )
+        .expect("seed bot session");
         hub.create_loro_session_meta(
             &ws,
             "s-p3e-2",

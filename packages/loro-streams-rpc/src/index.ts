@@ -7,3 +7,4 @@ export * from './e2ee-wire';
 export { callEncryptedReadFeature, isEncryptedMachineClientMethod } from './e2ee-read-adapter';
 export * from './e2ee-code-collab-v3';
 export * from './agent-config-exchange';
+export * from './bot-triggers-owner-proof';

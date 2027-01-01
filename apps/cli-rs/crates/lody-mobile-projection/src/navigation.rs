@@ -61,6 +61,7 @@ pub struct NavSessionMeta {
     pub owner_image: Option<String>,
     pub history_backend: Option<NavHistoryBackend>,
     pub status: String,
+    pub is_bot_session: bool,
     pub archived: bool,
     pub is_tab_closed: bool,
     pub child_session_placement: Option<String>,
@@ -345,6 +346,7 @@ impl NavSessionMeta {
             owner_image: non_empty_str(obj, "ownerImage").map(str::to_owned),
             history_backend,
             status,
+            is_bot_session: obj.get("bot").is_some_and(|v| !v.is_null()),
             archived: is_archived,
             is_tab_closed: obj.get("isTabClosed").and_then(Value::as_bool) == Some(true),
             child_session_placement: non_empty_str(obj, "childSessionPlacement").map(str::to_owned),
@@ -1249,7 +1251,7 @@ impl NavigationProjection {
         let mut matching: Vec<&NavSessionMeta> = input
             .sessions
             .iter()
-            .filter(|s| s.parent_session_id.is_none() && s.archived)
+            .filter(|s| s.parent_session_id.is_none() && s.archived && !s.is_bot_session)
             .filter(|s| {
                 matches_scope_and_filters(s, scope, None, None, None, input.current_user_id)
             })
@@ -1394,7 +1396,7 @@ impl NavigationProjection {
     ) -> Self {
         let needle = search.unwrap_or("").trim().to_lowercase();
         let is_non_archived_root =
-            |s: &NavSessionMeta| s.parent_session_id.is_none() && !s.archived;
+            |s: &NavSessionMeta| s.parent_session_id.is_none() && !s.archived && !s.is_bot_session;
         let rollups = build_tab_rollups(input.sessions, by_id, is_non_archived_root);
 
         let filtered_metas: Vec<&NavSessionMeta> = input

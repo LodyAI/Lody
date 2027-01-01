@@ -57,6 +57,7 @@ impl<'a> Admission<'a> {
         let live = |id: &str| {
             !id.is_empty()
                 && !gate.missing(id)
+                && !gate.steer_claimed(id)
                 && meta["settledActivationUserMsgId"].as_str() != Some(id)
         };
         gate.activation = meta["processingUserMsgId"]
@@ -102,9 +103,18 @@ impl<'a> Admission<'a> {
             || self.imported.contains(resolved_turn_id)
     }
 
+    // A stale history row or activation can arrive after the Steer RPC.
+    // Only an explicit fallback to pending is eligible for ordinary dispatch.
+    fn steer_claimed(&self, id: &str) -> bool {
+        self.meta["steerTurnStatuses"][id]
+            .as_str()
+            .is_some_and(|s| s != "pending")
+    }
+
     pub(super) fn is_queued_turn_settled_by_meta(&self, id: &str) -> bool {
         id.trim().is_empty()
             || self.missing(id)
+            || self.steer_claimed(id)
             || self
                 .replay_prefix
                 .as_ref()

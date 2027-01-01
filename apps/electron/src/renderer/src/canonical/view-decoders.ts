@@ -645,10 +645,14 @@ function parseCanonicalMachineFlockRow(entry: unknown): CanonicalMachineFlockRow
       }
     }
     case 'providerSetup': {
+      const failureCode = parseOptionalString(entry.failureCode)
+      const failureDetail = parseOptionalString(entry.failureDetail)
       if (
         !isNonEmptyString(entry.machineId) ||
         !isNonEmptyString(entry.provider) ||
         !isNonEmptyString(entry.status) ||
+        !failureCode.ok ||
+        !failureDetail.ok ||
         !isNonNegativeInt(entry.updatedAtMs) ||
         !isNonNegativeInt(entry.revision)
       ) {
@@ -660,6 +664,8 @@ function parseCanonicalMachineFlockRow(entry: unknown): CanonicalMachineFlockRow
         machineId: entry.machineId,
         provider: entry.provider,
         status: entry.status,
+        ...(failureCode.value !== undefined ? { failureCode: failureCode.value } : {}),
+        ...(failureDetail.value !== undefined ? { failureDetail: failureDetail.value } : {}),
         updatedAtMs: entry.updatedAtMs,
         revision: entry.revision
       }

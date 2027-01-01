@@ -241,14 +241,21 @@ function projectCanonicalCatalogRows(
         break;
       case 'bot':
         bots.push({
+          v: 1,
           id: entry.id,
           kind: entry.botKind,
           visibility: entry.visibility,
           ownerUserId: entry.ownerUserId,
           name: entry.name,
           ...(entry.description !== undefined ? { description: entry.description } : {}),
+          ...(entry.avatarRev !== undefined ? { avatarRev: entry.avatarRev } : {}),
+          ...(entry.activeSessionId !== undefined
+            ? { activeSessionId: entry.activeSessionId }
+            : {}),
           machineId: entry.machineId,
           isArchived: entry.isArchived,
+          createdAt: entry.createdAtMs ?? entry.updatedAtMs,
+          updatedAt: entry.updatedAtMs,
           updatedAtMs: entry.updatedAtMs,
           revision: entry.revision,
         } as unknown as WorkspaceBot);

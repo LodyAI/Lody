@@ -627,8 +627,11 @@ function navSessionRowToStatusViewRow(
  * / `SessionList` props with zero `SessionMeta[]` materialization.
  */
 export function buildCanonicalSidebarProjection(
-  navigation: NavigationSidebarSource
+  navigation: NavigationSidebarSource,
+  excludedSessionIds?: ReadonlyMap<string, unknown> | ReadonlySet<string>
 ): CanonicalSidebarProjection {
+  const isExcludedSession = (id: string) =>
+    excludedSessionIds !== undefined && excludedSessionIds.has(id);
   const activeLayout = navigation.layoutRevision;
   const groups = navigation.isInvalidated ? [] : (navigation.groups?.items ?? []);
 
@@ -718,10 +721,15 @@ export function buildCanonicalSidebarProjection(
   const seenPinnedIds = new Set<string>();
 
   for (const group of groups) {
-    if (group.count > 0) hasAnyGroups = true;
-    if (group.hasUnread) hasUnread = true;
     const rootsSlice = getValidRootsSlice(group.key);
-    const rootRows = rootsSlice?.items ?? [];
+    const rawRootRows = rootsSlice?.items ?? [];
+    const rootRows = excludedSessionIds
+      ? rawRootRows.filter((row) => row.placeholderForId != null || !isExcludedSession(row.id))
+      : rawRootRows;
+    const excludedCount = rawRootRows.length - rootRows.length;
+    const effectiveGroupCount = Math.max(0, group.count - excludedCount);
+    if (effectiveGroupCount > 0) hasAnyGroups = true;
+    if (group.hasUnread && excludedCount === 0) hasUnread = true;
 
     if (group.kind === 'pinned' || group.kind === 'pinSection') {
       const sectionId = group.kind === 'pinned' ? null : (group.pinSectionId ?? group.key);
@@ -745,7 +753,7 @@ export function buildCanonicalSidebarProjection(
       group.kind === 'recent'
     ) {
       const bucketKey: SidebarUpdatedBucketKey = group.kind === 'recent' ? 'all' : group.kind;
-      bucketCountByKey[bucketKey] = { count: group.count, countKind: group.countKind };
+      bucketCountByKey[bucketKey] = { count: effectiveGroupCount, countKind: group.countKind };
       groupKeyByBucket[bucketKey] = group.key;
       const bucketItems: SidebarUpdatedItem[] = [];
       collectItemsWithChildren(rootRows, bucketItems, seenUpdatedIds);

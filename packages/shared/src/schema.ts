@@ -657,7 +657,9 @@ export type SessionSteerOperationRecord = {
   userTurnId: string;
   expectedTurnId: string;
   cancellationPolicy: 'promote' | 'preserve';
-  phase: 'prepared' | 'submitted' | 'settled';
+  /** Present on new plaintext RPC receipts. A different payload cannot reuse an ACK. */
+  inputFingerprint?: string;
+  phase: 'prepared' | 'dispatched' | 'submitted' | 'settled';
   delivery: 'not_submitted' | 'applied' | 'not_applied' | 'unknown';
   status: 'pending' | 'processing' | 'handled' | 'failed' | 'canceled' | 'delivery_unknown';
   updatedAt: number;

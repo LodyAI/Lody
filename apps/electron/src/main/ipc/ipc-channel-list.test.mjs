@@ -28,7 +28,11 @@ void test('invoke policy allows methods only within renderer-facing service grou
   assert.equal(isIpcInvokeChannel('lodyAuth:getSession'), false)
   assert.equal(isIpcInvokeChannel('unknown.getState'), false)
   assert.equal(isIpcInvokeChannel('cli.restart.extra'), false)
-  for (const channel of ['app.notifyRendererMounted', 'app.openWindow']) {
+  for (const channel of [
+    'app.notifyRendererMounted',
+    'app.openWindow',
+    'app.setNavigationRailVisible'
+  ]) {
     assert.equal(isNextIpcInvokeChannel(channel, false), true)
     assert.equal(isNextIpcInvokeChannel(channel, true), true)
   }
@@ -242,7 +246,11 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
       /untrusted renderer/
     )
   }
-  for (const channel of ['app.notifyRendererMounted', 'app.openWindow']) {
+  for (const channel of [
+    'app.notifyRendererMounted',
+    'app.openWindow',
+    'app.setNavigationRailVisible'
+  ]) {
     nextGuard.assertProductWindowSender(primary, channel)
     nextCloudGuard.assertProductWindowSender(primary, channel)
   }

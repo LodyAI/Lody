@@ -404,11 +404,14 @@ export type CanonicalWorkspaceCatalogRow =
       readonly id: string;
       readonly name: string;
       readonly description?: string;
+      readonly activeSessionId?: string;
+      readonly avatarRev?: string;
       readonly botKind: CanonicalBotKind;
       readonly visibility: CanonicalBotVisibility;
       readonly ownerUserId: string;
       readonly machineId: string;
       readonly isArchived: boolean;
+      readonly createdAtMs?: number;
       readonly updatedAtMs: number;
       readonly revision: number;
     }
@@ -541,6 +544,8 @@ export type CanonicalMachineFlockRow =
       readonly machineId: string;
       readonly provider: string;
       readonly status: string;
+      readonly failureCode?: string;
+      readonly failureDetail?: string;
       readonly updatedAtMs: number;
       readonly revision: number;
     }

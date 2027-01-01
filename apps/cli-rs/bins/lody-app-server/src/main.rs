@@ -8,8 +8,9 @@ use lody_app_server::transport::{
     start_uds_server,
 };
 use lody_app_server::{APP_SERVER_VERSION, AppServerAssemblyConfig, build_assembled_server_state};
+use lody_entry::host_lease::{HostEndpoint, HostLease, HostMode, HostRecord};
 use lody_env::{AppServerEnv, HostEnv};
-use lody_ports::{ClockPort, IdGeneratorPort};
+use lody_ports::{ClockPort, IdGeneratorPort, PortError, PortErrorKind};
 use lody_runtime::lock::DataDirLock;
 use lody_runtime::{SystemClock, SystemIdGenerator};
 use lody_telemetry::{TelemetryConfig, append_daily_jsonl_sync, init_telemetry};
@@ -295,6 +296,35 @@ async fn run_command() -> ExitCode {
                     } else {
                         eprintln!("{err}");
                     }
+                    return ExitCode::FAILURE;
+                }
+            };
+
+            let host_lease = HostEndpoint::resolve(&host_env, &effective_data_dir)
+                .map_err(|err| PortError::new(PortErrorKind::Unavailable, err.to_string()))
+                .and_then(|endpoint| {
+                    let mode = if defer_agent_subsystem {
+                        HostMode::Electron
+                    } else {
+                        HostMode::Foreground
+                    };
+                    let record =
+                        HostRecord::current(ids.next_uuid(), mode, clock.now_epoch_ms().as_i64());
+                    endpoint
+                        .map(|endpoint| {
+                            HostLease::acquire(
+                                &endpoint,
+                                record,
+                                host_env.host_lease_lender().as_ref(),
+                            )
+                        })
+                        .transpose()
+                });
+            // Bound for the whole run: the lease must outlive the server state dropped below.
+            let _host_lease = match host_lease {
+                Ok(lease) => lease,
+                Err(err) => {
+                    eprintln!("cannot start lody-app-server: {}", err.message);
                     return ExitCode::FAILURE;
                 }
             };
