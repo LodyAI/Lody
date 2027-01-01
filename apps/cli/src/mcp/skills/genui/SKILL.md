@@ -89,7 +89,7 @@ Only tags in this index exist (raw HTML like `<div>` or `<span>` renders as a pl
 
 ## 5. Detailed References (Read Only If Needed)
 
-- [controls](references/controls.md) — prop contracts and minimal snippets for `SegmentedControl`, `Slider`, `NumberField`, `RadioGroup`, `Select`, `Input`, `Textarea`, `Checkbox`, `Switch`, `Button`.
+- [controls](references/controls.md) — prop & callback signatures for `SegmentedControl`, `Slider`, `NumberField`, `RadioGroup`, `Select`, `Input`, `Textarea`, `Checkbox`, `Switch`, `Button`.
 - [visuals](references/visuals.md) — `Chart`, `Stat`, `BarChart`, `Timeline`, `Flow`, inline table visuals.
 - [layout-text](references/layout-text.md) — `Card`, `Grid`, `Carousel`, `Box`, `Row`, `Column`, `Image`, `FileRef`/`SessionRef`/`TodayRef`, `Table`, `Accordion`, `Tabs`, `Alert`, `Progress`, `Badge`, `Icon`, typography.
 - [expressions](references/expressions.md) — top-level JS state & derived bindings, confined JS subset, next-turn dirty state, `lody.*` capabilities.

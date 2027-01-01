@@ -69,7 +69,7 @@ Agent 用声明式的、有状态的 UI 嵌入 Markdown 来回答，超越了 `h
   `window.lody.{copy,sendPrompt,fillPrompt,toast}`）严格校验 `event.source` 与每实例
   随机 `nonce`。
 - **目录下发**：模型通过渐进披露学习这套 DSL——一个紧凑索引（每个标签一行：用途
-  和关键 prop）始终在上下文里，完整的 prop 表和示例放在按组件族分开的参考文档里，
+  和关键 prop）始终在上下文里，完整的类型级 prop 与运行时契约放在按组件族分开的参考文档里，
   模型只为它实际使用的组件族去读这些文档。skill 和参考文件位于
   `apps/cli/src/mcp/skills/genui/`，通过 Lody MCP server 的 skills 扩展
   （`skill://genui/SKILL.md`）送达 agent。下发是静态的、不做运行时协商：目录随

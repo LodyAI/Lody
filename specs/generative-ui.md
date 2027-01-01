@@ -94,7 +94,7 @@ theme already in place.
   requires exact `event.source` and per-instance random `nonce` verification.
 - **Catalog delivery**: the model learns the DSL through progressive
   disclosure — a compact index (every tag, one line each: purpose and key
-  props) is always in context, while full prop tables and worked examples live
+  props) is always in context, while type-level prop and runtime contracts live
   in per-family reference documents the model reads only for the component
   families it uses. The skill and references live in
   `apps/cli/src/mcp/skills/genui/` and reach agents through the Lody MCP

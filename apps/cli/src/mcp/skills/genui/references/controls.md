@@ -1,160 +1,132 @@
-# Interactive Controls
+# Interactive Controls Reference
 
-Every control wraps an accessible `@lody/ui` primitive and shares one uniform controlled contract: `value` (or `checked` on `Checkbox`/`Switch`), `onChange`, and `options` (`string[]` or `Array<{ value: string | number; label: string; disabled?: boolean }>`).
+All controls wrap `@lody/ui` primitives and use direct value callbacks (`onChange` receives the new value, never a React DOM `ChangeEvent`).
+
+Shared option type:
+```ts
+type ControlOption =
+  | string
+  | number
+  | { value: string | number; label?: string; disabled?: boolean };
+```
 
 ## `SegmentedControl`
-
-Compact single-choice control for switching modes, tiers, or time windows.
-
-- `options`: `Array<string | number | { value: string | number; label: string; disabled?: boolean }>`
-- `value`: string | number
-- `onChange`: `(next: string | number) => void`
-- `size`: `'mini'` | `'small'` (default) | `'medium'` | `'large'`
-- `block`: boolean (stretch across full width)
-- `disabled`: boolean
-
-```genui
-const [windowDays, setWindowDays] = useState('7d')
-<SegmentedControl
-  block
-  value={windowDays}
-  onChange={setWindowDays}
-  options={[
-    { value: '7d', label: '7 days' },
-    { value: '30d', label: '30 days' },
-    { value: '90d', label: '90 days' },
-  ]}
-/>
+```ts
+interface SegmentedControlProps {
+  options: ControlOption[]; // returns null if empty
+  value?: string | number;
+  onChange?: (next: string | number) => void;
+  size?: 'mini' | 'small' | 'medium' | 'large'; // default 'small'
+  block?: boolean; // stretch full width
+  disabled?: boolean;
+}
 ```
 
 ## `Slider`
-
-Accessible `@lody/ui` range slider with tabular-numeral readout. Pass `label` to stack the label and formatted value above the track.
-
-- `value`: number
-- `onChange`: `(next: number) => void`
-- `min`: number (default `0`), `max`: number (default `100`), `step`: number (default `1`)
-- `label`: optional header label
-- `unit` / `valueSuffix` / `valuePrefix`: formatting around the readout (e.g. `unit="%"`, `valuePrefix="$"`)
-- `showValue`: boolean (default `true`)
-- `disabled`: boolean
-
-```genui
-const [concurrency, setConcurrency] = useState(8)
-<Slider label="Workers" value={concurrency} min={1} max={32} step={1} unit=" workers" onChange={setConcurrency} />
+```ts
+interface SliderProps {
+  value?: number; // defaults to min
+  onChange?: (next: number) => void;
+  min?: number; // default 0
+  max?: number; // default 100
+  step?: number; // default 1
+  label?: string;
+  unit?: string; // alias for valueSuffix
+  valuePrefix?: string;
+  valueSuffix?: string;
+  showValue?: boolean; // default true
+  disabled?: boolean;
+}
 ```
 
 ## `NumberField`
-
-Numeric stepper input (`value` + `−` / `+` buttons, arrow keys, range clamping) backed by `@lody/ui` `NumberField`. Ideal for discrete quantities like servings, counts, and port numbers.
-
-- `value`: number
-- `onChange`: `(next: number) => void`
-- `min`, `max`, `step` (default `1`)
-- `label`: optional header label
-- `size`: `'small'` (default) | `'medium'` | `'large'`
-- `disabled`: boolean
-
-```genui
-const [bagels, setBagels] = useState(7)
-<Card title="Bagel Recipe Scaler">
-  <Column gap={8}>
-    <NumberField label="Bagels" value={bagels} min={1} max={48} step={1} onChange={setBagels} />
-    <Row justify="between"><Text muted>Bread flour</Text><Text tabular weight="medium">{Math.round(bagels * 75)} g</Text></Row>
-    <Row justify="between"><Text muted>Water</Text><Text tabular weight="medium">{Math.round(bagels * 45)} g</Text></Row>
-    <Row justify="between"><Text muted>Salt</Text><Text tabular weight="medium">{Math.round(bagels * 2)} g</Text></Row>
-  </Column>
-</Card>
-```
-
-## `RadioGroup` & `Radio`
-
-Single-choice radio list supporting both `options` and rich `<Radio>` children.
-
-- `RadioGroup`: `options`, `value`, `onChange`, `direction` (`'col'` default | `'row'`), `label`, `disabled`
-- `Radio`: `value`, `label`, `disabled`, `children`
-
-```genui
-const [tier, setTier] = useState('balanced')
-<RadioGroup label="Model tier" value={tier} onChange={setTier}>
-  <Radio value="fast"><Row justify="between"><Text>Fast</Text><Text muted>$0.006 / turn</Text></Row></Radio>
-  <Radio value="balanced"><Row justify="between"><Text>Balanced</Text><Text muted>$0.020 / turn</Text></Row></Radio>
-  <Radio value="premium"><Row justify="between"><Text>Premium</Text><Text muted>$0.055 / turn</Text></Row></Radio>
-</RadioGroup>
+```ts
+interface NumberFieldProps {
+  value?: number | null;
+  onChange?: (next: number) => void;
+  min?: number;
+  max?: number;
+  step?: number; // default 1, must be > 0
+  label?: string;
+  size?: 'small' | 'medium' | 'large'; // default 'small'
+  disabled?: boolean;
+}
 ```
 
 ## `Select`
+```ts
+interface SelectProps {
+  options: ControlOption[];
+  value?: string | number | null;
+  onChange?: (next: string | number | null) => void;
+  label?: string;
+  placeholder?: string;
+  disabled?: boolean;
+}
+```
 
-Dropdown menu for picking one option from a list.
+## `RadioGroup` & `Radio`
+`RadioGroup` renders choices from `options`, `<Radio>` children, or both.
+```ts
+interface RadioGroupProps {
+  options?: ControlOption[];
+  value?: string | number;
+  onChange?: (next: string | number) => void;
+  direction?: 'col' | 'row'; // default 'col'
+  label?: string;
+  disabled?: boolean;
+  children?: ReactNode; // <Radio> elements
+}
 
-- `options`: `Array<string | number | { value: string | number; label: string; disabled?: boolean }>`
-- `value`: string | number
-- `onChange`: `(next: string | number | null) => void`
-- `label`: optional label above the trigger
-- `placeholder`: string
-- `disabled`: boolean
-
-```genui
-const [region, setRegion] = useState('iad')
-<Select
-  label="Primary region"
-  options={[
-    { value: 'iad', label: 'US East (iad)' },
-    { value: 'fra', label: 'EU Central (fra)' },
-    { value: 'nrt', label: 'Asia Pacific (nrt)' },
-  ]}
-  value={region}
-  placeholder="Choose region"
-  onChange={(v) => v && setRegion(v)}
-/>
+interface RadioProps {
+  value: string | number;
+  label?: string;
+  disabled?: boolean;
+  children?: ReactNode; // overrides label
+}
 ```
 
 ## `Checkbox` & `Switch`
-
-Controlled boolean toggles. Pass label text as children or `label` so clicking the label toggles the control.
-
-- `checked`: boolean
-- `onChange`: `(checked: boolean) => void`
-- `label`: optional string (alternative to children)
-- `disabled`: boolean
-
-```genui
-const [strict, setStrict] = useState(true)
-const [confirmed, setConfirmed] = useState(false)
-<Column gap={8}>
-  <Switch checked={strict} onChange={setStrict}>Enforce strict schema check</Switch>
-  <Checkbox checked={confirmed} onChange={setConfirmed}>I verified the backup snapshot</Checkbox>
-</Column>
+```ts
+interface ToggleProps {
+  checked?: boolean;
+  onChange?: (checked: boolean) => void;
+  label?: string;
+  disabled?: boolean;
+  children?: ReactNode; // clickable label content; overrides label
+}
 ```
 
 ## `Input` & `Textarea`
-
-- `Input`: `value`, `onChange`, `onSubmit` (fires on Enter with the current value), `label`, `type` (`'text'` | `'number'` | `'search'` | `'email'` | `'date'` | `'time'`), `placeholder`, `disabled`. With `type="number"`, `onChange` and `onSubmit` receive a parsed number (or `''` when cleared).
-- `Textarea`: `value`, `onChange`, `label`, `placeholder`, `rows` (`2`–`12`, default `3`), `disabled`.
-
-```genui
-const [draft, setDraft] = useState('')
-const [items, setItems] = useState(['Verify migrations', 'Run smoke test'])
-const addItem = (text) => {
-  const clean = String(text).trim()
-  if (!clean) return
-  setItems([...items, clean])
-  setDraft('')
+```ts
+interface InputProps {
+  value?: string | number;
+  onChange?: (next: string | number) => void; // number (or '' when empty) if type === 'number'
+  onSubmit?: (current: string | number) => void; // fires on Enter (non-IME)
+  label?: string;
+  type?: 'text' | 'number' | 'search' | 'email' | 'date' | 'time'; // default 'text'
+  placeholder?: string;
+  disabled?: boolean;
 }
-<Column gap={8}>
-  <Input label="Add checklist item" value={draft} placeholder="Press Enter to add…" onChange={setDraft} onSubmit={addItem} />
-  <List marker="bullet">
-    {items.map((item, i) => <List:Item key={i}>{item}</List:Item>)}
-  </List>
-</Column>
+
+interface TextareaProps {
+  value?: string;
+  onChange?: (next: string) => void;
+  label?: string;
+  placeholder?: string;
+  rows?: number; // clamped 2..12, default 3
+  disabled?: boolean;
+}
 ```
 
 ## `Button`
-
-Action trigger for state resets, mode switches, or `lody.*` host capabilities.
-
-- `variant`: `'secondary'` (default) | `'primary'` | `'ghost'` | `'destructive'` | `'link'`
-- `size`: `'medium'` (default) | `'mini'` | `'small'` | `'large'`
-- `block`: boolean (stretch to full width)
-- `disabled`: boolean
-- `onClick`: `() => void`
+```ts
+interface ButtonProps {
+  onClick?: () => void;
+  variant?: 'secondary' | 'primary' | 'ghost' | 'solid' | 'destructive' | 'link'; // default 'secondary'
+  size?: 'mini' | 'small' | 'medium' | 'large'; // default 'medium'
+  block?: boolean; // width: 100%
+  disabled?: boolean;
+  children?: ReactNode;
+}
+```
