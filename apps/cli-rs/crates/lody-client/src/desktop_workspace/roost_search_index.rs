@@ -1051,6 +1051,56 @@ mod sqlite_impl {
         Ok((direct, by_primary))
     }
 
+    pub(super) fn lookup_all_links_for_session(
+        state: &WorkspaceIndexState,
+        data_dir: &Path,
+        workspace_id: &str,
+        session_id: &str,
+    ) -> PortResult<(Vec<TurnLinkRow>, Vec<String>)> {
+        let _gate = state.write_gate.lock();
+        let Some(conn) = open_db_existing(data_dir, workspace_id)? else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        let mut links = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT turn_id, primary_id, message_id, is_primary
+                     FROM roost_turn_links
+                     WHERE session_id = ?1",
+                )
+                .map_err(internal)?;
+            let rows = stmt
+                .query_map(params![session_id], |row| {
+                    Ok(TurnLinkRow {
+                        turn_id: row.get(0)?,
+                        primary_id: row.get(1)?,
+                        message_id: row.get(2)?,
+                        is_primary: row.get::<_, i64>(3)? != 0,
+                    })
+                })
+                .map_err(internal)?;
+            for r in rows {
+                links.push(r.map_err(internal)?);
+            }
+        }
+        let mut message_ids = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT DISTINCT message_id FROM roost_entries WHERE session_id = ?1",
+                )
+                .map_err(internal)?;
+            let rows = stmt
+                .query_map(params![session_id], |row| row.get::<_, String>(0))
+                .map_err(internal)?;
+            for r in rows {
+                message_ids.push(r.map_err(internal)?);
+            }
+        }
+        Ok((links, message_ids))
+    }
+
     /// Replaces the entire session index (initial load or cursor reset), fenced by workspace
     /// `epoch`, `disabled`, pending-drop marker, and per-session `start_gen`.
     #[allow(clippy::too_many_arguments)]
@@ -1835,6 +1885,42 @@ async fn fetch_turns_strict(roost: &RoostHandle, turn_ids: &[String]) -> FetchTu
 }
 
 #[cfg(feature = "sqlite-store")]
+fn retain_non_preserved_removals(
+    all_links: &[TurnLinkRow],
+    preserve_turn_ids: &HashSet<String>,
+    verified_turn_ids: &HashSet<String>,
+    suppressed: &HashSet<String>,
+    remove_message_ids: &mut HashSet<String>,
+    remove_primary_ids: &mut HashSet<String>,
+    remove_turn_ids: &mut HashSet<String>,
+) {
+    let mut preserved_primary_ids: HashSet<String> = preserve_turn_ids.clone();
+    let mut preserved_message_ids: HashSet<String> = HashSet::new();
+    for link in all_links {
+        let tid = link.turn_id.to_ascii_lowercase();
+        let pid = link.primary_id.to_ascii_lowercase();
+        if suppressed.contains(&tid) || suppressed.contains(&pid) {
+            continue;
+        }
+        let preserve_link = preserve_turn_ids.contains(&pid)
+            || (preserve_turn_ids.contains(&tid) && !verified_turn_ids.contains(&pid));
+        if preserve_link {
+            preserved_primary_ids.insert(pid);
+            preserved_message_ids.insert(link.message_id.clone());
+        }
+    }
+    remove_turn_ids.retain(|tid| {
+        let lower = tid.to_ascii_lowercase();
+        suppressed.contains(&lower) || !preserve_turn_ids.contains(&lower)
+    });
+    remove_primary_ids.retain(|pid| {
+        let lower = pid.to_ascii_lowercase();
+        suppressed.contains(&lower) || !preserved_primary_ids.contains(&lower)
+    });
+    remove_message_ids.retain(|mid| !preserved_message_ids.contains(mid));
+}
+
+#[cfg(feature = "sqlite-store")]
 enum SessionSyncOutcome {
     UpToDate,
     Updated,
@@ -2005,17 +2091,19 @@ async fn sync_one_session_strict(
                     }
                 };
 
+                let all_links: Vec<TurnLinkRow> =
+                    direct_links.into_iter().chain(primary_links).collect();
                 let mut remove_message_ids: HashSet<String> = HashSet::new();
                 let mut remove_primary_ids: HashSet<String> = HashSet::new();
                 let mut remove_turn_ids: HashSet<String> =
                     changed_turn_ids.iter().cloned().collect();
                 let mut extra_fetch: Vec<String> = Vec::new();
-                for link in direct_links.into_iter().chain(primary_links) {
-                    remove_message_ids.insert(link.message_id);
-                    remove_primary_ids.insert(link.primary_id);
+                for link in &all_links {
+                    remove_message_ids.insert(link.message_id.clone());
+                    remove_primary_ids.insert(link.primary_id.clone());
                     remove_turn_ids.insert(link.turn_id.clone());
                     if !fetched.contains_key(&link.turn_id) {
-                        extra_fetch.push(link.turn_id);
+                        extra_fetch.push(link.turn_id.clone());
                     }
                 }
                 if !extra_fetch.is_empty() {
@@ -2036,36 +2124,43 @@ async fn sync_one_session_strict(
                 };
 
                 let mut unverified_turn_ids: HashSet<String> = HashSet::new();
+                let mut verified_turn_ids: HashSet<String> = HashSet::new();
                 let mut raw_turns: Vec<RawRoostTurn> = Vec::with_capacity(fetched.len());
                 for t in fetched.into_values() {
+                    let lower = t.turn_id.to_ascii_lowercase();
                     if encrypted && t.sealed && !(t.body_verified && t.hash_verified) {
-                        unverified_turn_ids.insert(t.turn_id.to_ascii_lowercase());
+                        // Retracted/suppressed turns must always be deleted even if unverified.
+                        if !suppressed.contains(&lower) {
+                            unverified_turn_ids.insert(lower);
+                        }
                     } else {
+                        verified_turn_ids.insert(lower);
                         raw_turns.push(t);
                     }
                 }
                 let has_unverified = !unverified_turn_ids.is_empty();
-                if has_unverified {
-                    // Never drop existing indexed rows for turns that are temporarily unverified.
-                    let preserved_links: HashSet<String> = unverified_turn_ids.clone();
-                    remove_turn_ids.retain(|tid| !preserved_links.contains(tid));
-                    remove_primary_ids.retain(|pid| !preserved_links.contains(pid));
-                    remove_message_ids.clear();
-                }
                 raw_turns.sort_by(|a, b| a.turn_id.cmp(&b.turn_id));
                 let opts = RoostProjectionOptions {
                     encrypted,
                     local_owner_hex: local_owner_hex.clone(),
-                    suppressed_turn_ids: suppressed,
+                    suppressed_turn_ids: suppressed.clone(),
                     authoritative_primary_by_business_id: None,
                 };
                 let (projected, superseded_ids) =
                     reconstruct_roost_entries_detailed_with_options(&raw_turns, &opts);
                 for sup in superseded_ids {
-                    let lower = sup.to_ascii_lowercase();
-                    if !unverified_turn_ids.contains(&lower) {
-                        remove_turn_ids.insert(lower);
-                    }
+                    remove_turn_ids.insert(sup.to_ascii_lowercase());
+                }
+                if has_unverified {
+                    retain_non_preserved_removals(
+                        &all_links,
+                        &unverified_turn_ids,
+                        &verified_turn_ids,
+                        &suppressed,
+                        &mut remove_message_ids,
+                        &mut remove_primary_ids,
+                        &mut remove_turn_ids,
+                    );
                 }
 
                 let mut entries = Vec::new();
@@ -2184,20 +2279,26 @@ async fn sync_one_session_strict(
         FetchTurnsOutcome::ReadError => return SessionSyncOutcome::FailedRetry,
     };
 
-    let mut has_unverified = false;
+    let mut unverified_turn_ids: HashSet<String> = HashSet::new();
+    let mut verified_turn_ids: HashSet<String> = HashSet::new();
     let mut raw_turns: Vec<RawRoostTurn> = Vec::with_capacity(fetched_map.len());
     for t in fetched_map.into_values() {
+        let lower = t.turn_id.to_ascii_lowercase();
         if encrypted && t.sealed && !(t.body_verified && t.hash_verified) {
-            has_unverified = true;
+            if !suppressed.contains(&lower) {
+                unverified_turn_ids.insert(lower);
+            }
         } else {
+            verified_turn_ids.insert(lower);
             raw_turns.push(t);
         }
     }
+    let has_unverified = !unverified_turn_ids.is_empty();
     raw_turns.sort_by(|a, b| a.turn_id.cmp(&b.turn_id));
     let opts = RoostProjectionOptions {
         encrypted,
         local_owner_hex,
-        suppressed_turn_ids: suppressed,
+        suppressed_turn_ids: suppressed.clone(),
         authoritative_primary_by_business_id: None,
     };
     let (projected, _) = reconstruct_roost_entries_detailed_with_options(&raw_turns, &opts);
@@ -2217,9 +2318,43 @@ async fn sync_one_session_strict(
     let ws = workspace_id.0.clone();
     let s = sid.to_owned();
     if has_unverified {
-        // Keep verified turns searchable without wiping existing rows or advancing `event_cursor`
-        // past unverified sealed turns; classify as `Unsynced` so it retries on future kicks
-        // without looping forever.
+        // Preserve only non-suppressed unverified turns' own rows while still deleting
+        // retracted, edited, superseded, or dropped rows from other turns (and any
+        // suppressed unverified turn itself). Keep `event_cursor` unadvanced.
+        let (existing_links, existing_msg_ids) = {
+            let st_q = Arc::clone(state);
+            let dir_q = data_dir.to_owned();
+            let ws_q = workspace_id.0.clone();
+            let s_q = sid.to_owned();
+            match tokio::task::spawn_blocking(move || {
+                sqlite_impl::lookup_all_links_for_session(&st_q, &dir_q, &ws_q, &s_q)
+            })
+            .await
+            {
+                Ok(Ok(pair)) => pair,
+                _ => return SessionSyncOutcome::FailedRetry,
+            }
+        };
+        let mut remove_message_ids: HashSet<String> = existing_msg_ids.into_iter().collect();
+        let mut remove_primary_ids: HashSet<String> = HashSet::new();
+        let mut remove_turn_ids: HashSet<String> = HashSet::new();
+        for link in &existing_links {
+            remove_message_ids.insert(link.message_id.clone());
+            remove_primary_ids.insert(link.primary_id.clone());
+            remove_turn_ids.insert(link.turn_id.clone());
+        }
+        retain_non_preserved_removals(
+            &existing_links,
+            &unverified_turn_ids,
+            &verified_turn_ids,
+            &suppressed,
+            &mut remove_message_ids,
+            &mut remove_primary_ids,
+            &mut remove_turn_ids,
+        );
+        let rm_msgs: Vec<String> = remove_message_ids.into_iter().collect();
+        let rm_prims: Vec<String> = remove_primary_ids.into_iter().collect();
+        let rm_turns: Vec<String> = remove_turn_ids.into_iter().collect();
         let keep_cursor = known_cursor.unwrap_or(0);
         return match tokio::task::spawn_blocking(move || {
             sqlite_impl::patch_session_turns_guarded(
@@ -2229,9 +2364,9 @@ async fn sync_one_session_strict(
                 &s,
                 keep_cursor,
                 now_ms,
-                &[],
-                &[],
-                &[],
+                &rm_msgs,
+                &rm_prims,
+                &rm_turns,
                 &entries,
                 &links,
                 expected_epoch,

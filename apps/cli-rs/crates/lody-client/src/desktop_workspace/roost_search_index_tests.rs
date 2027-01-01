@@ -2230,6 +2230,388 @@ mod suite {
         drop(std::fs::remove_dir_all(&dir));
     }
 
+    #[cfg(feature = "sqlite-store")]
+    #[tokio::test]
+    async fn encrypted_unverified_turn_still_deletes_retracted_edited_and_suppressed_rows() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+        use loro_repo_client::loro_repo_types::{
+            ClientEnvelope, ClientRequest, RepoError, RpcResult, ServerMessage, TxId,
+            decode_json_body, encode_length_prefixed,
+        };
+        use loro_repo_client::{ClientOptions, FramedStreamTransport, NamespaceConfig, RepoClient};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, duplex};
+
+        for mode in ["incremental", "full"] {
+            struct EncState {
+                cursor: u64,
+                turns: Vec<Value>,
+                events: Vec<Value>,
+                suppressed: HashSet<String>,
+            }
+            let u_keep = "000000000000000000000000000000a1";
+            let u_retract = "000000000000000000000000000000a2";
+            let v_retract = "000000000000000000000000000000a3";
+            let v_edit = "000000000000000000000000000000a4";
+            let mk_sealed = |tid: &str, text: &str, ts: &str, body_ok: bool, hash_ok: bool| {
+                let env = json!({
+                    "lodyHistory": {
+                        "version": "1",
+                        "kind": "message",
+                        "businessId": format!("msg-{tid}"),
+                        "segmentId": "primary"
+                    },
+                    "content": {
+                        "id": format!("msg-{tid}"),
+                        "role": "user",
+                        "timestamp": ts,
+                        "finished": true,
+                        "items": [{ "type": "text", "text": text }]
+                    }
+                });
+                json!({
+                    "status": "found",
+                    "turn": {
+                        "turn_id": tid,
+                        "owner": "aa".repeat(16),
+                        "parents": [],
+                        "content": env,
+                        "sealed": true,
+                        "sealed_hash": "11".repeat(32),
+                        "hash_verified": hash_ok,
+                        "body_verified": body_ok,
+                        "next_seq": 1
+                    }
+                })
+            };
+            let shared = Arc::new(Mutex::new(EncState {
+                cursor: 1,
+                turns: vec![
+                    mk_sealed(
+                        u_keep,
+                        "keep unverified alpha",
+                        "2026-12-01T00:00:00Z",
+                        true,
+                        true,
+                    ),
+                    mk_sealed(
+                        u_retract,
+                        "retract unverified beta",
+                        "2026-12-01T00:01:00Z",
+                        true,
+                        true,
+                    ),
+                    mk_sealed(
+                        v_retract,
+                        "retract verified gamma",
+                        "2026-12-01T00:02:00Z",
+                        true,
+                        true,
+                    ),
+                    mk_sealed(
+                        v_edit,
+                        "old edited delta",
+                        "2026-12-01T00:03:00Z",
+                        true,
+                        true,
+                    ),
+                ],
+                events: Vec::new(),
+                suppressed: HashSet::new(),
+            }));
+            let srv_state = Arc::clone(&shared);
+            let (client_io, server_io) = duplex(256 * 1024);
+            let srv = tokio::spawn(async move {
+                let (mut reader, mut writer) = tokio::io::split(server_io);
+                let mut len_buf = [0u8; 4];
+                while reader.read_exact(&mut len_buf).await.is_ok() {
+                    let len = u32::from_be_bytes(len_buf) as usize;
+                    let mut payload = vec![0u8; len];
+                    if reader.read_exact(&mut payload).await.is_err() {
+                        break;
+                    }
+                    let Ok(env) = decode_json_body::<ClientEnvelope>(&payload) else {
+                        continue;
+                    };
+                    let msg = match env.request {
+                        ClientRequest::RoostRead { room, query, .. } => {
+                            let st = srv_state.lock();
+                            match query {
+                                RoostQuery::Changes => Ok(RpcResult::DocSnapshot {
+                                    tx_id: TxId(1),
+                                    room_tx_id: TxId(1),
+                                    value: serde_json::from_value(json!({
+                                        "data": { "cursor": st.cursor.to_string() }
+                                    }))
+                                    .expect("changes"),
+                                }),
+                                RoostQuery::Events { after, .. } => {
+                                    let after_n = after.parse::<u64>().unwrap_or(0);
+                                    let filtered: Vec<Value> = st
+                                        .events
+                                        .iter()
+                                        .filter(|e| {
+                                            e["cursor"]
+                                                .as_str()
+                                                .and_then(|s| s.parse::<u64>().ok())
+                                                .unwrap_or(0)
+                                                > after_n
+                                        })
+                                        .cloned()
+                                        .collect();
+                                    Ok(RpcResult::DocSnapshot {
+                                        tx_id: TxId(1),
+                                        room_tx_id: TxId(1),
+                                        value: serde_json::from_value(json!({
+                                            "data": {
+                                                "events": filtered,
+                                                "next_cursor": st.cursor.to_string(),
+                                                "has_more": false
+                                            }
+                                        }))
+                                        .expect("events"),
+                                    })
+                                }
+                                RoostQuery::Headers { .. } => {
+                                    let headers: Vec<Value> = st
+                                        .turns
+                                        .iter()
+                                        .map(|t| json!({ "turn_id": t["turn"]["turn_id"] }))
+                                        .collect();
+                                    Ok(RpcResult::DocSnapshot {
+                                        tx_id: TxId(1),
+                                        room_tx_id: TxId(1),
+                                        value: serde_json::from_value(json!({
+                                            "data": { "headers": headers, "has_more": false }
+                                        }))
+                                        .expect("headers"),
+                                    })
+                                }
+                                RoostQuery::Turns { turn_ids } => {
+                                    let want: HashSet<String> =
+                                        turn_ids.iter().map(|s| s.to_ascii_lowercase()).collect();
+                                    let matched: Vec<Value> = st
+                                        .turns
+                                        .iter()
+                                        .filter(|t| {
+                                            t["turn"]["turn_id"]
+                                                .as_str()
+                                                .is_some_and(|id| want.contains(id))
+                                        })
+                                        .cloned()
+                                        .collect();
+                                    Ok(RpcResult::DocSnapshot {
+                                        tx_id: TxId(1),
+                                        room_tx_id: TxId(1),
+                                        value: serde_json::from_value(json!({
+                                            "data": { "turns": matched }
+                                        }))
+                                        .expect("turns"),
+                                    })
+                                }
+                                RoostQuery::IndexRead { keys } => {
+                                    let values_b64: Vec<Option<String>> = keys
+                                        .iter()
+                                        .map(|k| {
+                                            let raw_key =
+                                                STANDARD.decode(&k.key_b64).unwrap_or_default();
+                                            let key_str = String::from_utf8_lossy(&raw_key);
+                                            if st
+                                                .suppressed
+                                                .iter()
+                                                .any(|tid| key_str.ends_with(tid))
+                                            {
+                                                Some(STANDARD.encode(b"1"))
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .collect();
+                                    Ok(RpcResult::DocSnapshot {
+                                        tx_id: TxId(1),
+                                        room_tx_id: TxId(1),
+                                        value: serde_json::from_value(json!({
+                                            "data": { "values_b64": values_b64 }
+                                        }))
+                                        .expect("index_read"),
+                                    })
+                                }
+                                _ => Err(RepoError::RoomNotFound(room)),
+                            }
+                        }
+                        _ => Ok(RpcResult::Ack {
+                            tx_id: TxId(1),
+                            room_tx_id: TxId(1),
+                            receiving_held: false,
+                        }),
+                    };
+                    let wire = match msg {
+                        Ok(data) => ServerMessage::Ok {
+                            req_id: env.req_id,
+                            data,
+                        },
+                        Err(error) => ServerMessage::Err {
+                            req_id: env.req_id,
+                            error,
+                        },
+                    };
+                    if let Ok(frame) = encode_length_prefixed(&wire) {
+                        drop(writer.write_all(&frame).await);
+                    }
+                }
+            });
+
+            let repo = RepoClient::new(
+                Box::new(FramedStreamTransport::new(client_io)),
+                ClientOptions::default(),
+            );
+            let dir = temp_dir(&format!("enc-partial-rm-{mode}"));
+            let ws = WorkspaceId(format!("ws-enc-rm-{mode}"));
+            let sid = "s-enc-rm";
+            let ns = repo.namespace(&ws.0, NamespaceConfig::default());
+            let state = workspace_state(&dir, &ws.0);
+            let epoch = state.current_epoch();
+            let allowed = HashSet::from([sid.to_owned()]);
+
+            // Initial sync indexes all 4 verified turns.
+            assert!(matches!(
+                sync_one_session_strict(
+                    &state,
+                    &repo,
+                    &ns,
+                    &dir,
+                    &ws,
+                    sid,
+                    None,
+                    1000,
+                    1000,
+                    epoch,
+                    true,
+                    Some("aa".repeat(16)),
+                )
+                .await,
+                SessionSyncOutcome::Updated
+            ));
+
+            // Now in the same batch:
+            // - u_keep becomes transiently unverified (NOT suppressed) -> MUST remain indexed.
+            // - u_retract becomes unverified AND suppressed -> MUST be deleted.
+            // - v_retract stays verified AND becomes suppressed -> MUST be deleted.
+            // - v_edit stays verified AND changes text -> old text MUST be deleted, new text searchable.
+            {
+                let mut st = shared.lock();
+                st.cursor = 5;
+                st.turns = vec![
+                    mk_sealed(
+                        u_keep,
+                        "keep unverified alpha",
+                        "2026-12-01T00:00:00Z",
+                        false,
+                        true,
+                    ),
+                    mk_sealed(
+                        u_retract,
+                        "retract unverified beta",
+                        "2026-12-01T00:01:00Z",
+                        true,
+                        false,
+                    ),
+                    mk_sealed(
+                        v_retract,
+                        "retract verified gamma",
+                        "2026-12-01T00:02:00Z",
+                        true,
+                        true,
+                    ),
+                    mk_sealed(
+                        v_edit,
+                        "new edited epsilon",
+                        "2026-12-01T00:03:00Z",
+                        true,
+                        true,
+                    ),
+                ];
+                st.suppressed.insert(u_retract.to_owned());
+                st.suppressed.insert(v_retract.to_owned());
+                st.events = vec![
+                    json!({ "cursor": "2", "change": { "kind": "changed", "turn_id": u_keep } }),
+                    json!({ "cursor": "3", "change": { "kind": "changed", "turn_id": u_retract } }),
+                    json!({ "cursor": "4", "change": { "kind": "changed", "turn_id": v_retract } }),
+                    json!({ "cursor": "5", "change": { "kind": "changed", "turn_id": v_edit } }),
+                ];
+            }
+            let prev_cursor = if mode == "incremental" {
+                Some(1)
+            } else {
+                Some(999)
+            };
+            assert!(matches!(
+                sync_one_session_strict(
+                    &state,
+                    &repo,
+                    &ns,
+                    &dir,
+                    &ws,
+                    sid,
+                    prev_cursor,
+                    2000,
+                    2000,
+                    epoch,
+                    true,
+                    Some("aa".repeat(16)),
+                )
+                .await,
+                SessionSyncOutcome::Unsynced
+            ));
+
+            let count_hits = |q: &str| {
+                sqlite_impl::query_sync(
+                    &state,
+                    &dir,
+                    &ws.0,
+                    &allowed,
+                    q,
+                    RoostSearchOrder::Recent,
+                    2,
+                    160,
+                    3000,
+                    None,
+                )
+                .expect("query")
+                .0
+                .len()
+            };
+            assert_eq!(
+                count_hits("keep unverified alpha"),
+                1,
+                "{mode}: u_keep must be preserved"
+            );
+            assert_eq!(
+                count_hits("retract unverified beta"),
+                0,
+                "{mode}: suppressed u_retract must be deleted"
+            );
+            assert_eq!(
+                count_hits("retract verified gamma"),
+                0,
+                "{mode}: suppressed v_retract must be deleted"
+            );
+            assert_eq!(
+                count_hits("old edited delta"),
+                0,
+                "{mode}: old v_edit text must be deleted"
+            );
+            assert_eq!(
+                count_hits("new edited epsilon"),
+                1,
+                "{mode}: new v_edit text must be indexed"
+            );
+
+            srv.abort();
+            drop(std::fs::remove_dir_all(&dir));
+        }
+    }
+
     #[tokio::test]
     async fn stale_cancelled_worker_exit_never_clears_replacement_worker_handle() {
         let dir = temp_dir("stale-exit");
