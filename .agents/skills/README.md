@@ -23,6 +23,11 @@ vendoring another runtime checkout. See the
 
 ## Lody skills
 
+[`session-sync-debugging`](session-sync-debugging/SKILL.md) traces Session races
+across clients, hosts and history backends. It uses event ordering and baseline
+comparisons to separate necessary fixes and regressions from independent defects.
+`.claude/skills/session-sync-debugging` links to it.
+
 `failure-containment-review` is authored in this repository. It is the review
 procedure for [failure containment](../docs/failure-containment.md); the rules
 stay in that page and the root `AGENTS.md`. `.claude/skills/failure-containment-review`
