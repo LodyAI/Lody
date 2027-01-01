@@ -11,7 +11,11 @@ import type {
 import type { CanonicalCloudTransport } from '@lody/components/providers/canonical-cloud-registry'
 import type { CanonicalDocTransport } from '@lody/components/providers/canonical-doc-registry'
 import type { CanonicalHistoryTransport } from '@lody/components/providers/canonical-next-history-reader'
-import { AppServerBridgeClient, type BridgeNotificationEvent } from './app-server-bridge-client'
+import {
+  AppServerBridgeClient,
+  BridgePortAcquireRejectedError,
+  type BridgeNotificationEvent
+} from './app-server-bridge-client'
 import { createCanonicalCloudTransport } from './app-server-canonical-cloud'
 import { createCanonicalDocTransport } from './app-server-canonical-doc'
 import {
@@ -1583,12 +1587,30 @@ export async function initRendererAppServerBridge(
   let retryTimer: ReturnType<typeof setTimeout> | null = null
   const connect = async (): Promise<void> => {
     let backoffMs = 25
+    let immediateScopeRetries = 0
     while (!client.isClosed) {
       try {
         return await client.connect((nonce) => ipc.acquireBridgePort!(nonce))
       } catch (error) {
         if (client.isClosed) return
-        console.warn('[Lody] Rust engine is not reachable yet, trying again', error)
+        const isScopeChanged =
+          error instanceof BridgePortAcquireRejectedError &&
+          error.reason === 'scope_changed_while_waiting'
+        if (isScopeChanged && immediateScopeRetries === 0) {
+          immediateScopeRetries += 1
+          console.debug(
+            '[Lody] Bridge scope changed during port acquire; re-acquiring with latest scope'
+          )
+          continue
+        }
+        if (isScopeChanged) {
+          console.debug(
+            '[Lody] Bridge scope changed again during port acquire; retrying with backoff',
+            error
+          )
+        } else {
+          console.warn('[Lody] Rust engine is not reachable yet, trying again', error)
+        }
         await new Promise<void>((resolve) => {
           retryTimer = setTimeout(() => {
             retryTimer = null
