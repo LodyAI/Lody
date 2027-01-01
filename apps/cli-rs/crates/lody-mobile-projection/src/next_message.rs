@@ -510,6 +510,7 @@ fn hash_turn_structured_state(hasher: &mut Sha256, entry: &Value) {
         "scheduleRun",
         "derivedFrom",
         "queuedInput",
+        "queueRevisionId",
         "sendStatus",
         "threadRoots",
     ] {
@@ -2719,6 +2720,45 @@ mod tests {
         );
         let parsed: Vec<Value> = serde_json::from_str(&blocks_raw).expect("valid blocks json");
         assert!(parsed.iter().any(|item| item["id"] == "tc-escape-1"));
+    }
+
+    #[test]
+    fn queue_revision_id_changes_turn_version_and_empty_assistant_preserves_user_turn_id() {
+        let base_user = json!({
+            "id": "u-queued-1",
+            "role": "user",
+            "status": "pending",
+            "read": false,
+            "items": [{ "type": "text", "text": "follow-up" }],
+        });
+        let mut with_rev = base_user.clone();
+        with_rev["queueRevisionId"] = json!("qr1:rev-1");
+        let mut with_rev_2 = base_user.clone();
+        with_rev_2["queueRevisionId"] = json!("qr1:rev-2");
+
+        let v0 = project_turns(&base_user)[0].version;
+        let v1 = project_turns(&with_rev)[0].version;
+        let v2 = project_turns(&with_rev_2)[0].version;
+        assert_ne!(v0, v1, "adding queueRevisionId must advance turn version");
+        assert_ne!(v1, v2, "updating queueRevisionId must advance turn version");
+
+        let empty_assistant = json!({
+            "id": "a-empty-1",
+            "role": "assistant",
+            "userTurnId": "u-queued-1",
+            "finished": false,
+            "items": [],
+        });
+        let rows = project_turns(&empty_assistant);
+        assert_eq!(rows.len(), 1);
+        match rows[0].detail.as_ref() {
+            Some(RowDetail::Turn(detail)) => {
+                assert_eq!(detail.role, "assistant");
+                assert_eq!(detail.user_turn_id.as_deref(), Some("u-queued-1"));
+                assert!(!detail.finished);
+            }
+            other => panic!("expected TurnSummaryDetail, got {other:?}"),
+        }
     }
 }
 

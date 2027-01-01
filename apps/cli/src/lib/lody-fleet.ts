@@ -1968,6 +1968,7 @@ export class LodyFleet {
             enqueueSessionCheck: (sessionId) => startedLody.enqueueSessionCheck?.(sessionId),
             resolveUserDisplayName: (targetUserId) =>
               collabUserResolver.resolveDisplayName(targetUserId),
+            attachments: startedLody.createBotCollabAttachmentPort?.(),
           });
           startedLody.setBotCollabRequests?.(botCollabRequests);
           stopBotCollabRequests = async () => {
@@ -2716,19 +2717,6 @@ export class LodyFleet {
               { sessionId: message.sessionId, action: message.action },
               { actorUserId: this.userId }
             );
-      options.onResponse?.(response);
-      return [response];
-    }
-
-    if (message.type === 'session/bot-requests') {
-      const response: LocalSessionControlResponse = runtime.botCollabRequests
-        ? await runtime.botCollabRequests.handleAction(message.sessionId, message.action)
-        : {
-            type: 'session/bot-requests_response',
-            sessionId: message.sessionId,
-            ok: false,
-            error: 'Bot collaboration request service unavailable',
-          };
       options.onResponse?.(response);
       return [response];
     }

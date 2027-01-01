@@ -508,44 +508,6 @@ it('validates coordinator triggers requests and responses across both IPC guards
   ).toBe(false);
 });
 
-it('validates bot collaboration request IPC messages across both guards', () => {
-  const scope = { machineId: 'machine-1', workspaceId: 'workspace-1', sessionId: 'bot-1' };
-  for (const validate of [isLocalSessionControlRequest, isLocalSessionControlRequestCjs]) {
-    expect(
-      validate({
-        ...scope,
-        type: 'session/bot-requests',
-        action: { kind: 'approve', toBotId: 'bot:primary:ws-1:alice', requestId: 'req_1' },
-      })
-    ).toBe(true);
-    expect(
-      validate({
-        ...scope,
-        type: 'session/bot-requests',
-        action: {},
-      })
-    ).toBe(false);
-  }
-  for (const validate of [isLocalSessionControlResponse, isLocalSessionControlResponseCjs]) {
-    expect(
-      validate({
-        type: 'session/bot-requests_response',
-        sessionId: 'bot-1',
-        ok: true,
-        requestId: 'req_1',
-        status: 'draft_ready',
-        draftReplyText: 'Draft answer',
-      })
-    ).toBe(true);
-    expect(
-      validate({
-        type: 'session/bot-requests_response',
-        sessionId: 'bot-1',
-      })
-    ).toBe(false);
-  }
-});
-
 it('validates bot diagnostics requests and responses across both IPC guards', () => {
   const request = {
     type: 'session/bot-diagnostics',

@@ -1896,6 +1896,93 @@ describe('rpc-secret peer requirements in the facade', () => {
   });
 });
 
+describe('Bot request decisions sent to the host machine', () => {
+  const operation = {
+    sessionId,
+    action: { kind: 'approve', toBotId: 'bot-1' as never, requestId: 'req-1' },
+  } as const;
+  const createFacade = (args: {
+    capabilities: MachineProtocolCapabilities;
+    execute?: () => Promise<never>;
+    owner?: boolean;
+    protectedContent?: boolean;
+  }) => {
+    const sent: string[] = [];
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      protectedContent: args.protectedContent ?? false,
+      targetRouter: cloudTargetRouter,
+      getMachineProtocolCapabilities: async () => args.capabilities,
+      signBotOwnerProof: (async () =>
+        args.owner === false ? null : { signature: 'proof' }) as never,
+      getMachineRpcClient: async () =>
+        ({
+          requestMachineBotRequests: async (params: { action: string; requestId: string }) => {
+            sent.push(params.action);
+            if (params.action !== 'prepare') return await args.execute!();
+            const recipient = await createRpcSecretRecipient();
+            return {
+              type: 'machine/bot-requests_response',
+              machineId: remoteMachineId,
+              success: true,
+              action: 'prepare',
+              requestId: params.requestId,
+              runtimeNonce: 'a'.repeat(32),
+              operationPublicKey: recipient.publicKey,
+              expiresAt: Date.now() + 60_000,
+            };
+          },
+        }) as never,
+    });
+    return { facade, sent };
+  };
+
+  it('asks for an update without sending anything to a machine that cannot answer', async () => {
+    const { facade, sent } = createFacade({ capabilities: {} });
+    expect(await facade.requestMachineBotRequests(remoteMachineId, operation)).toMatchObject({
+      ok: false,
+      code: 'machine_outdated',
+    });
+    expect(sent).toEqual([]);
+  });
+
+  it('reports an unconfirmed decision once when the answer is lost, without resending', async () => {
+    const { facade, sent } = createFacade({
+      capabilities: CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      execute: async () => {
+        throw new Error('timed out');
+      },
+    });
+    expect(await facade.requestMachineBotRequests(remoteMachineId, operation)).toMatchObject({
+      ok: false,
+      code: 'unconfirmed',
+    });
+    expect(sent).toEqual(['prepare', 'execute']);
+  });
+
+  it('stops before the decision leaves when the owner proof is unavailable', async () => {
+    const { facade, sent } = createFacade({
+      capabilities: CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      owner: false,
+    });
+    expect(await facade.requestMachineBotRequests(remoteMachineId, operation)).toMatchObject({
+      ok: false,
+      code: 'not_owner',
+    });
+    expect(sent).toEqual(['prepare']);
+  });
+
+  it('never uses the ordinary channel in an encrypted workspace', async () => {
+    const { facade, sent } = createFacade({
+      capabilities: CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      protectedContent: true,
+    });
+    const reply = await facade.requestMachineBotRequests(remoteMachineId, operation);
+    expect(reply.ok).toBe(false);
+    expect(sent).toEqual([]);
+  });
+});
+
 describe('machine bug report client log', () => {
   const clientLog = {
     encoding: 'gzip-base64' as const,

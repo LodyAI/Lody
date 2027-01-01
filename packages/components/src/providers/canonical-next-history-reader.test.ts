@@ -1676,4 +1676,54 @@ describe('createCanonicalNextHistoryReader', () => {
       vi.useRealTimers();
     }
   });
+
+  it('omits tokenUsage when any required counter is missing instead of fabricating zeroes', async () => {
+    const fake = createFakeTransport([
+      {
+        row: makeTurnRow('a-partial-tokens', 1, 'Done', {
+          role: 'assistant',
+          inputTokens: 400,
+          outputTokens: 150,
+        }),
+        blocks: [{ index: 0, kind: 'markdown', text: 'Done' }],
+      },
+      {
+        row: makeTurnRow('a-full-tokens', 2, 'Complete', {
+          role: 'assistant',
+          inputTokens: 400,
+          outputTokens: 150,
+          cacheReadInputTokens: 0,
+          cacheCreationInputTokens: 0,
+          reasoningOutputTokens: 0,
+        }),
+        blocks: [{ index: 0, kind: 'markdown', text: 'Complete' }],
+      },
+    ]);
+    const reader = createCanonicalNextHistoryReader({
+      workspaceId: WORKSPACE_ID,
+      sessionId: SESSION_ID,
+      transport: fake.transport,
+    });
+    const obs = reader.observe(() => {});
+    await obs.initialPage;
+
+    const partial = await reader.readTurn('a-partial-tokens');
+    expect(partial.state).toBe('ready');
+    if (partial.state !== 'ready') throw new Error('expected ready partial turn');
+    expect(partial.turn.tokenUsage).toBeUndefined();
+
+    const full = await reader.readTurn('a-full-tokens');
+    expect(full.state).toBe('ready');
+    if (full.state !== 'ready') throw new Error('expected ready full turn');
+    expect(full.turn.tokenUsage).toEqual({
+      inputTokens: 400,
+      outputTokens: 150,
+      cacheReadInputTokens: 0,
+      cacheCreationInputTokens: 0,
+      reasoningOutputTokens: 0,
+    });
+
+    obs.unsubscribe();
+    reader.dispose();
+  });
 });
