@@ -735,7 +735,7 @@ mod tests {
                     assert!(resolved.env.contains_key("LODY_DSH_NODE_ARGS"));
                 }
                 "sorbet" => {
-                    assert!(!resolved.args.contains(&"--no-session-title".to_string()));
+                    assert!(resolved.args.contains(&"--no-session-title".to_string()));
                     assert!(!resolved.env.contains_key("SORBET_DATA_DIR"));
                     assert!(resolved.source_version.contains("@sorbetai/acp@"));
                     assert_eq!(

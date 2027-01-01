@@ -243,5 +243,7 @@ it('uses advertised title ownership for custom providers and runtime overrides',
   expect(
     acpOwnsSessionTitleGeneration('builtin', 'codex', { codexPath: '/opt/runtime' }, true)
   ).toBe(false);
+  expect(acpOwnsSessionTitleGeneration('builtin', 'sorbet', undefined, true)).toBe(false);
+  expect(trustsUntaggedAcpSessionTitle('builtin', 'sorbet')).toBe(false);
   expect(acpOwnsSessionTitleGeneration('custom', 'my-provider', undefined, false)).toBe(false);
 });

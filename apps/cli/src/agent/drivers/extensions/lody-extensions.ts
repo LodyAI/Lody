@@ -418,9 +418,11 @@ export const resolveAuthoritativeSessionTitle = (args: {
   const parsedSource = parsed?.success ? parsed.data : undefined;
 
   const trustsUntagged = trustsUntaggedAcpSessionTitle(args.cliType, args.agentType);
+  const lodyOwnsBuiltinTitle =
+    args.cliType === 'builtin' && (args.agentType === 'codex' || args.agentType === 'sorbet');
+  const acceptsGeneratedTitle = args.ownsSessionTitleCapability && !lodyOwnsBuiltinTitle;
   const isAuthoritative = hasTitleSourceTag
-    ? parsedSource === 'explicit' ||
-      (args.ownsSessionTitleCapability && parsedSource === 'generated')
+    ? parsedSource === 'explicit' || (acceptsGeneratedTitle && parsedSource === 'generated')
     : !args.ownsSessionTitleCapability && trustsUntagged;
 
   if (!isAuthoritative) return null;

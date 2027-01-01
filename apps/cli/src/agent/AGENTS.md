@@ -129,8 +129,9 @@ Adapter repos: [apps/cli/AGENTS.md](../../AGENTS.md).
 - Capability probes own unique temporary workdirs, never inherited cwd/projects. Remove
   after shutdown even on failure/cancellation; removal errors never replace probe
   outcomes. Keep provider homes unchanged.
-- Core `sessionTitle` v1 owns titles after init except builtin Codex.
-  Lody owns Codex titles/settings; never the adapter. Accept `generated`/`explicit`,
+- Core `sessionTitle` v1 owns titles after init except builtin Codex and Sorbet.
+  Lody owns Codex and Sorbet titles/settings (Sorbet launches with `--no-session-title`);
+  never the adapter. Accept `generated`/`explicit`,
   not `fallback`/`unset`. Untagged titles: only legacy managed Claude/Grok without overrides.
   Strip internal instructions; keep user titles.
   Isolated titles: accept absent phases; prefer final answers; discard commentary/pre-prompt
