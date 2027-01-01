@@ -532,6 +532,10 @@ export interface MobileSelfhostServerOptions {
   certDir?: string;
   readyFile?: string;
   rustBin?: string;
+  /** Optional daemon runtime target when `startDaemon` is true (defaults to `'rust'`). */
+  daemonTarget?: 'rust' | 'node';
+  /** Explicit Node CLI entry when `daemonTarget === 'node'`. */
+  daemonNodeEntry?: string;
   scriptedAcpBin?: string;
   buildIfMissing?: boolean;
   startDaemon?: boolean;
@@ -4975,15 +4979,20 @@ export async function startMobileSelfhostServer(
     streamsOrigin = options.splitStreams ? await listenPublic(0) : workerOrigin;
 
     let daemonEnv: Record<string, string> | undefined;
+    const daemonTarget: 'rust' | 'node' = options.daemonTarget ?? 'rust';
+    const daemonNodeEntry = options.daemonNodeEntry;
     let daemonRustBin: string | undefined;
     let daemonMachineRoomId: string | undefined;
     if (shouldStartDaemon) {
-      const rustBin = await resolveRustBinaryOrBuild(
-        'lody',
-        options.rustBin ?? process.env.LODY_PARITY_RUST_BIN,
-        buildIfMissing,
-        options.signal
-      );
+      const rustBin =
+        daemonTarget === 'rust'
+          ? await resolveRustBinaryOrBuild(
+              'lody',
+              options.rustBin ?? process.env.LODY_PARITY_RUST_BIN,
+              buildIfMissing,
+              options.signal
+            )
+          : undefined;
       daemonRustBin = rustBin;
       const scriptedAcpBin = await resolveRustBinaryOrBuild(
         'lody-scripted-acp',
@@ -5082,8 +5091,8 @@ export async function startMobileSelfhostServer(
         ...(tlsBundle ? { LODY_CA_BUNDLE: tlsBundle.caCertPath } : {}),
       };
       daemon = await startDaemon({
-        target: 'rust',
-        rustBin,
+        target: daemonTarget,
+        ...(daemonTarget === 'rust' ? { rustBin: daemonRustBin } : { nodeEntry: daemonNodeEntry }),
         platform: 'cloud',
         tmpRoot: sandbox.root,
         homeDir: sandbox.homeDir,
@@ -5102,12 +5111,32 @@ export async function startMobileSelfhostServer(
         }
       });
 
-      const addProj = await daemon.projectControl({
-        type: 'local-project/add',
-        machineId,
-        rootPath: projectDir,
-        workspace: workspaceId,
-      });
+      if (daemonTarget === 'node') {
+        await waitUntil(async () => {
+          const flock = await readMetaFlock();
+          if (!flock) return false;
+          try {
+            return Boolean(flock.get(['m', machineRoomId, 'cliVersion']));
+          } finally {
+            flock.free?.();
+          }
+        }, 'node daemon machine registration synced to Riverrun meta', 20_000);
+      }
+
+      const addProj = await waitUntil(async () => {
+        const res = await daemon!.projectControl({
+          type: 'local-project/add',
+          machineId,
+          rootPath: projectDir,
+          workspace: workspaceId,
+        });
+        if (res.json?.ok === true) return res;
+        if (daemonTarget === 'node' && res.json?.error === 'workspace_not_found') {
+          return null;
+        }
+        assert.equal(res.json?.ok, true, `local-project/add failed: ${JSON.stringify(res)}`);
+        return res;
+      }, 'local-project/add succeeded', 20_000);
       assert.equal(addProj.json?.ok, true, `local-project/add failed: ${JSON.stringify(addProj)}`);
       localProjectId = String(addProj.json.result.localProjectId);
       ensureProjectRegistered(workspaceId, machineId, localProjectId, userId);
@@ -5220,8 +5249,10 @@ export async function startMobileSelfhostServer(
                 await current.stop({ preserveTmp: true });
               }
               daemon = await startDaemon({
-                target: 'rust',
-                rustBin: daemonRustBin,
+                target: daemonTarget,
+                ...(daemonTarget === 'rust'
+                  ? { rustBin: daemonRustBin }
+                  : { nodeEntry: daemonNodeEntry }),
                 platform: 'cloud',
                 tmpRoot: sandbox.root,
                 homeDir: sandbox.homeDir,

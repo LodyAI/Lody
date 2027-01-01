@@ -73,6 +73,28 @@ fn ensure_roost_not_deleted(fields: &BTreeMap<String, Value>) -> PortResult<()> 
     Ok(())
 }
 
+fn respond_interaction_payload(
+    session_id: &str,
+    response_id: &str,
+    interaction_id: &str,
+    turn_id: &str,
+    request_id: &str,
+    outcome: Value,
+) -> Value {
+    // Both Rust (`e2ee_gateway_dispatch.rs`) and Node CLI (`local-machine-rpc.ts`)
+    // strictly require `{ sessionId, reply: { ... } }`.
+    json!({
+        "sessionId": session_id,
+        "reply": {
+            "responseId": response_id,
+            "interactionId": interaction_id,
+            "turnId": turn_id,
+            "requestId": request_id,
+            "outcome": outcome,
+        },
+    })
+}
+
 impl DesktopWindow {
     /// Lists live pending approvals and AskUserQuestion prompts from the remote
     /// machine executing a plaintext cloud Roost session.
@@ -185,14 +207,14 @@ impl DesktopWindow {
         }
 
         let response_id = crate::util::random_uuid_v4()?;
-        let payload = json!({
-            "sessionId": sid.0,
-            "responseId": response_id,
-            "interactionId": reply.interaction_id,
-            "turnId": reply.turn_id,
-            "requestId": reply.request_id,
-            "outcome": Value::Object(outcome),
-        });
+        let payload = respond_interaction_payload(
+            &sid.0,
+            &response_id,
+            &reply.interaction_id,
+            &reply.turn_id,
+            &reply.request_id,
+            Value::Object(outcome),
+        );
         let raw = best_effort_feature_rpc(
             runtime,
             ws,
@@ -233,5 +255,36 @@ impl DesktopWindow {
                 "unknown interaction reply disposition",
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::respond_interaction_payload;
+    use serde_json::json;
+
+    #[test]
+    fn respond_interaction_payload_wraps_reply_object() {
+        let payload = respond_interaction_payload(
+            "sess-1",
+            "resp-1",
+            "int-1",
+            "turn-1",
+            "req-1",
+            json!({ "outcome": "selected", "optionId": "allow-once" }),
+        );
+        let obj = payload.as_object().expect("object");
+        assert_eq!(obj.len(), 2);
+        assert_eq!(obj["sessionId"], "sess-1");
+        let reply = obj["reply"].as_object().expect("nested reply");
+        assert_eq!(reply.len(), 5);
+        assert_eq!(reply["responseId"], "resp-1");
+        assert_eq!(reply["interactionId"], "int-1");
+        assert_eq!(reply["turnId"], "turn-1");
+        assert_eq!(reply["requestId"], "req-1");
+        assert_eq!(
+            reply["outcome"],
+            json!({ "outcome": "selected", "optionId": "allow-once" })
+        );
     }
 }

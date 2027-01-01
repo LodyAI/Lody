@@ -1751,7 +1751,6 @@ async fn send_bound_roost_turn_inner(
                 json!({
                     "sessionId": ctx.sid.0,
                     "turnId": expected_turn_id,
-                    "userId": ctx.user_id,
                     "cancelId": cancel_id,
                     "pauseInbox": false,
                 }),
