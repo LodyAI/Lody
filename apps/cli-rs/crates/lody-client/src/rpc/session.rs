@@ -357,7 +357,7 @@ pub(super) async fn handle_fork_session(
         PortError::new(PortErrorKind::CapabilityUnavailable, "machine_unavailable")
     })?;
     let user_id = require_user_id(runtime, None).await?;
-    let rpc_payload = json!({
+    let mut rpc_payload = json!({
         "sourceSessionId": sid.0,
         "sourceTurnId": parsed.source_turn_id.trim(),
         "targetSessionId": target_session_id,
@@ -368,6 +368,12 @@ pub(super) async fn handle_fork_session(
             ForkSessionDestination::NewWorktree => json!({"kind":"new-worktree"}),
         },
     });
+    // The computer rejects a Side Chat in a new worktree, so the placement belongs to shared forks.
+    if destination == ForkSessionDestination::Shared
+        && let Some(placement) = parsed.target_placement
+    {
+        rpc_payload["targetPlacement"] = json!(placement);
+    }
 
     match best_effort_feature_rpc(runtime, &ws, &mid, "session/fork", rpc_payload).await {
         Ok(reply) => {
@@ -1082,7 +1088,29 @@ pub(super) async fn handle_set_tab_closed(
     )
     .await?;
     catalog_coord.flush_after_mutation().await?;
-    Ok(json!({}))
+    if !parsed.closed {
+        return Ok(json!({}));
+    }
+    let (_, meta_fields) = load_session_meta_fields_strict(runtime, &ws, &sid).await?;
+    let machine_id = trimmed_str(meta_fields.get("machineId"));
+    let side_chat = meta_fields
+        .get("childSessionPlacement")
+        .and_then(Value::as_str)
+        == Some("side-panel");
+    let Some(machine_id) = machine_id.filter(|_| side_chat) else {
+        return Ok(json!({}));
+    };
+    // The close is already saved and visible; only stopping the agent can still fail.
+    let stopped = best_effort_feature_rpc(
+        runtime,
+        &ws,
+        &machine_id,
+        "session/terminate",
+        json!({ "sessionId": sid.0 }),
+    )
+    .await
+    .is_ok_and(|reply| reply["success"] == true);
+    Ok(json!({ "agentStopped": stopped }))
 }
 
 fn collect_conversation_tree_ids(
