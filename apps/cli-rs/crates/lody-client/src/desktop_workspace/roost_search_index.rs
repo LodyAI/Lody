@@ -510,6 +510,8 @@ struct SyncSnapshot {
     allowed: HashSet<String>,
     session_times: HashMap<String, u64>,
     now_ms: u64,
+    encrypted: bool,
+    local_owner_hex: Option<String>,
 }
 
 struct WorkerHandle {
@@ -1846,6 +1848,8 @@ async fn sync_one_session_strict(
     session_time_hint: u64,
     now_ms: u64,
     expected_epoch: u64,
+    encrypted: bool,
+    local_owner_hex: Option<String>,
 ) -> SessionSyncOutcome {
     if sid.is_empty() {
         return SessionSyncOutcome::Unsynced;
@@ -1973,11 +1977,14 @@ async fn sync_one_session_strict(
                     return SessionSyncOutcome::FailedRetry;
                 };
 
-                let mut raw_turns: Vec<RawRoostTurn> = fetched.into_values().collect();
+                let mut raw_turns: Vec<RawRoostTurn> = fetched
+                    .into_values()
+                    .filter(|t| !encrypted || !t.sealed || (t.body_verified && t.hash_verified))
+                    .collect();
                 raw_turns.sort_by(|a, b| a.turn_id.cmp(&b.turn_id));
                 let opts = RoostProjectionOptions {
-                    encrypted: false,
-                    local_owner_hex: None,
+                    encrypted,
+                    local_owner_hex: local_owner_hex.clone(),
                     suppressed_turn_ids: suppressed,
                     authoritative_primary_by_business_id: None,
                 };
@@ -2097,11 +2104,14 @@ async fn sync_one_session_strict(
         FetchTurnsOutcome::ReadError => return SessionSyncOutcome::FailedRetry,
     };
 
-    let mut raw_turns: Vec<RawRoostTurn> = fetched_map.into_values().collect();
+    let mut raw_turns: Vec<RawRoostTurn> = fetched_map
+        .into_values()
+        .filter(|t| !encrypted || !t.sealed || (t.body_verified && t.hash_verified))
+        .collect();
     raw_turns.sort_by(|a, b| a.turn_id.cmp(&b.turn_id));
     let opts = RoostProjectionOptions {
-        encrypted: false,
-        local_owner_hex: None,
+        encrypted,
+        local_owner_hex,
         suppressed_turn_ids: suppressed,
         authoritative_primary_by_business_id: None,
     };
@@ -2336,6 +2346,8 @@ async fn run_background_worker(
                 snap.session_times.get(sid).copied().unwrap_or(0),
                 snap.now_ms,
                 expected_epoch,
+                snap.encrypted,
+                snap.local_owner_hex.clone(),
             )
             .await;
             remaining = remaining.saturating_sub(1);
@@ -2392,6 +2404,7 @@ async fn run_background_worker(
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "sqlite-store")]
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn kick_background_sync_and_read_status(
     ns: &Namespace,
     data_dir: &Path,
@@ -2399,6 +2412,8 @@ pub(super) async fn kick_background_sync_and_read_status(
     allowed: &HashSet<String>,
     session_times: &HashMap<String, u64>,
     now_ms: u64,
+    encrypted: bool,
+    local_owner_hex: Option<String>,
 ) -> PortResult<RoostSearchStatus> {
     let state = workspace_state(data_dir, workspace_id);
     sqlite_impl::ensure_pending_drop_applied(&state, data_dir, workspace_id);
@@ -2420,6 +2435,8 @@ pub(super) async fn kick_background_sync_and_read_status(
         allowed: allowed.clone(),
         session_times: session_times.clone(),
         now_ms,
+        encrypted,
+        local_owner_hex,
     });
 
     {
@@ -2585,6 +2602,7 @@ pub(super) fn sweep_pending_roost_drops(data_dir: &Path) {
 }
 
 #[cfg(not(feature = "sqlite-store"))]
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn kick_background_sync_and_read_status(
     _ns: &Namespace,
     _data_dir: &Path,
@@ -2592,6 +2610,8 @@ pub(super) async fn kick_background_sync_and_read_status(
     allowed: &HashSet<String>,
     _session_times: &HashMap<String, u64>,
     _now_ms: u64,
+    _encrypted: bool,
+    _local_owner_hex: Option<String>,
 ) -> PortResult<RoostSearchStatus> {
     let count = allowed.len() as u64;
     Ok(RoostSearchStatus {

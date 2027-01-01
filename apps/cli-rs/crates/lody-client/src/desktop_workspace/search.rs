@@ -649,20 +649,56 @@ fn parse_merged_cursor(cursor: Option<&str>) -> (usize, Option<String>) {
     (0, Some(raw.to_owned()))
 }
 
-/// Fail-closed check: Roost plaintext content search is permitted ONLY when the workspace
-/// access mode is explicitly confirmed to be local-only or plaintext cloud. Encrypted
-/// workspaces and resolution errors MUST NOT create, write, or query the Roost SQLite index.
-async fn can_use_roost_search(window: &DesktopWindow, ws: &WorkspaceId) -> bool {
+pub(super) struct RoostSearchMode {
+    pub(super) encrypted: bool,
+    pub(super) local_owner_hex: Option<String>,
+}
+
+/// Fail-closed check: Roost content search is permitted ONLY when the workspace
+/// access mode is explicitly confirmed to be local-only, plaintext cloud, or an
+/// unlocked encrypted workspace without `upgrade_required`. Resolution errors,
+/// locked encrypted workspaces, and halted workspaces MUST NOT create, write,
+/// or query the Roost SQLite index.
+pub(super) async fn resolve_roost_search_mode(
+    window: &DesktopWindow,
+    ws: &WorkspaceId,
+) -> Option<RoostSearchMode> {
     #[cfg(test)]
     if let Some(hook) = &window.test_access
         && hook.should_fail_mode_resolution()
     {
-        return false;
+        return None;
     }
-    matches!(
-        window.resolve_workspace_access_mode(ws).await,
-        Ok(WorkspaceAccessMode::LocalOnly | WorkspaceAccessMode::PlaintextCloud { .. })
-    )
+    match window.resolve_workspace_access_mode(ws).await {
+        Ok(WorkspaceAccessMode::LocalOnly | WorkspaceAccessMode::PlaintextCloud { .. }) => {
+            Some(RoostSearchMode {
+                encrypted: false,
+                local_owner_hex: None,
+            })
+        }
+        Ok(WorkspaceAccessMode::Encrypted {
+            upgrade_required: false,
+            ..
+        }) => {
+            if !window.runtime().e2ee_engine().is_workspace_unlocked(ws) {
+                return None;
+            }
+            let local_owner_hex =
+                crate::rpc::roost_write::load_roost_writer_identity(window.runtime())
+                    .await
+                    .ok()
+                    .map(|(_, hex)| hex);
+            Some(RoostSearchMode {
+                encrypted: true,
+                local_owner_hex,
+            })
+        }
+        Ok(WorkspaceAccessMode::Encrypted {
+            upgrade_required: true,
+            ..
+        })
+        | Err(_) => None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -720,8 +756,8 @@ async fn search_conversations(
     }
     let ns = window.runtime().open_namespace(&ws).await?;
     let split = readable_sessions_split(window, &ns, &ws).await?;
-    let roost_allowed = can_use_roost_search(window, &ws).await;
-    let use_roost = roost_allowed && !split.roost.is_empty();
+    let roost_mode = resolve_roost_search_mode(window, &ws).await;
+    let use_roost = roost_mode.is_some() && !split.roost.is_empty();
     let total_legacy = split.legacy.len();
     let enabled = data_dir.as_deref().is_none_or(read_enabled_from_dir);
     let now_ms = window.runtime().clock().now_epoch_ms().as_u64();
@@ -763,7 +799,9 @@ async fn search_conversations(
 
     // Non-blocking: kick the per-workspace background worker and return immediately using the
     // currently indexed SQLite contents plus live `building` / `pending` status.
-    let roost_status = if use_roost && let Some(dir) = data_dir.as_deref() {
+    let roost_status = if let Some(mode) = roost_mode.as_ref().filter(|_| use_roost)
+        && let Some(dir) = data_dir.as_deref()
+    {
         Some(
             roost_search_index::kick_background_sync_and_read_status(
                 &ns,
@@ -772,6 +810,8 @@ async fn search_conversations(
                 &split.roost,
                 &split.roost_times,
                 now_ms,
+                mode.encrypted,
+                mode.local_owner_hex.clone(),
             )
             .await?,
         )
@@ -983,7 +1023,8 @@ async fn conversation_search_status(
     }
     let ns = window.runtime().open_namespace(&ws).await?;
     let split = readable_sessions_split(window, &ns, &ws).await?;
-    let use_roost = can_use_roost_search(window, &ws).await && !split.roost.is_empty();
+    let roost_mode = resolve_roost_search_mode(window, &ws).await;
+    let use_roost = roost_mode.is_some() && !split.roost.is_empty();
     let enabled = data_dir.as_deref().is_none_or(read_enabled_from_dir);
     if !enabled {
         let roost_disabled = use_roost.then(|| RoostSearchStatus {
@@ -999,7 +1040,9 @@ async fn conversation_search_status(
     }
     ensure_index(&ns, data_dir.as_deref(), &ws.0).await?;
     let now_ms = window.runtime().clock().now_epoch_ms().as_u64();
-    let roost_status = if use_roost && let Some(dir) = data_dir.as_deref() {
+    let roost_status = if let Some(mode) = roost_mode.as_ref().filter(|_| use_roost)
+        && let Some(dir) = data_dir.as_deref()
+    {
         Some(
             roost_search_index::kick_background_sync_and_read_status(
                 &ns,
@@ -1008,6 +1051,8 @@ async fn conversation_search_status(
                 &split.roost,
                 &split.roost_times,
                 now_ms,
+                mode.encrypted,
+                mode.local_owner_hex.clone(),
             )
             .await?,
         )
@@ -1214,7 +1259,9 @@ mod tests {
         let window = harness.window_with_access(Arc::clone(&access));
 
         assert!(
-            !can_use_roost_search(&window, &WorkspaceId(harness.ws_id().to_owned())).await,
+            resolve_roost_search_mode(&window, &WorkspaceId(harness.ws_id().to_owned()))
+                .await
+                .is_none(),
             "mode resolution error must fail closed"
         );
 

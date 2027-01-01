@@ -762,6 +762,7 @@ struct MockE2eeEngine {
     views: RwLock<HashMap<String, DesktopEncryptedMachineSharing>>,
     read_calls: RwLock<Vec<String>>,
     verified_role: RwLock<Option<crate::e2ee::VerifiedWorkspaceRole>>,
+    unlocked: RwLock<bool>,
 }
 
 impl MockE2eeEngine {
@@ -780,6 +781,7 @@ impl MockE2eeEngine {
             views: RwLock::new(HashMap::new()),
             read_calls: RwLock::new(Vec::new()),
             verified_role: RwLock::new(None),
+            unlocked: RwLock::new(true),
         }
     }
 
@@ -791,6 +793,10 @@ impl MockE2eeEngine {
         *self.verified_role.write() = role;
     }
 
+    fn set_unlocked(&self, val: bool) {
+        *self.unlocked.write() = val;
+    }
+
     fn set_view(&self, view: DesktopEncryptedMachineSharing) {
         self.views.write().insert(view.machine_id.clone(), view);
     }
@@ -798,6 +804,10 @@ impl MockE2eeEngine {
 
 #[async_trait]
 impl ClientE2eeEngine for MockE2eeEngine {
+    fn is_workspace_unlocked(&self, _workspace_id: &WorkspaceId) -> bool {
+        *self.unlocked.read()
+    }
+
     fn pinned_mode(&self, workspace_id: &WorkspaceId) -> Option<WorkspaceSecurityMode> {
         self.modes.read().get(workspace_id).cloned()
     }
@@ -2342,5 +2352,91 @@ async fn single_flight_visibility_discards_stale_allow_after_invalidation() {
     assert!(
         backend.calls.load(Ordering::SeqCst) >= 2,
         "post-invalidation fetch must have executed"
+    );
+}
+
+#[tokio::test]
+async fn encrypted_roost_search_mode_gates_unlocked_locked_halted_and_error() {
+    let tmp = TestTempDir::new("enc-search-gates");
+    let ws = WorkspaceId("ws-enc-gates".to_string());
+    let backend = Arc::new(MockControlBackend::cloud(
+        Some("u1"),
+        WorkspaceVisibilityFacts::default(),
+    ));
+    let e2ee = Arc::new(MockE2eeEngine::new(
+        &ws,
+        WorkspaceSecurityMode::Encrypted {
+            genesis_hash: "aa".repeat(32),
+        },
+        DesktopEncryptedWorkspaceState {
+            membership_id: Some("mine".to_owned()),
+            may_write: true,
+            upgrade_required: false,
+            ledger_head_hex: Some("bb".repeat(32)),
+        },
+    ));
+    let (repo, _server) = spawn_drain_repo_client(64 * 1024);
+    let profile = backend.profile().clone();
+    let runtime = Arc::new(LodyClientRuntime::new(
+        repo,
+        backend,
+        Arc::new(StubHostBridge),
+        Arc::clone(&e2ee) as Arc<dyn ClientE2eeEngine>,
+        Arc::new(VirtualClock::new(1_000)) as Arc<dyn ClockPort>,
+    ));
+    runtime
+        .start(ClientStartConfig {
+            server_profile: profile,
+            base_data_dir: tmp.path().to_path_buf(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start runtime");
+    let window = DesktopWindow::new(Arc::clone(&runtime), Arc::new(|_| {}));
+
+    // 1. Unlocked, non-halted encrypted workspace -> allowed with `encrypted: true`.
+    let mode = crate::desktop_workspace::search::resolve_roost_search_mode(&window, &ws)
+        .await
+        .expect("unlocked encrypted workspace should allow Roost search");
+    assert!(mode.encrypted);
+
+    // 2. Locked (not signed out) -> denied (fail closed), no DB created.
+    e2ee.set_unlocked(false);
+    assert!(
+        crate::desktop_workspace::search::resolve_roost_search_mode(&window, &ws)
+            .await
+            .is_none(),
+        "locked encrypted workspace must not allow Roost search"
+    );
+    e2ee.set_unlocked(true);
+
+    // 3. `upgrade_required: true` -> denied.
+    e2ee.workspace_state.write().upgrade_required = true;
+    assert!(
+        crate::desktop_workspace::search::resolve_roost_search_mode(&window, &ws)
+            .await
+            .is_none(),
+        "halted upgrade_required encrypted workspace must not allow Roost search"
+    );
+    e2ee.workspace_state.write().upgrade_required = false;
+
+    // 4. Encrypted state resolution error (e.g. no access / revoked) -> denied.
+    *e2ee.workspace_state_err.write() =
+        Some(PortError::new(PortErrorKind::Forbidden, "e2ee_denied"));
+    assert!(
+        crate::desktop_workspace::search::resolve_roost_search_mode(&window, &ws)
+            .await
+            .is_none(),
+        "encrypted state error must not allow Roost search"
+    );
+    #[cfg(feature = "sqlite-store")]
+    assert!(
+        !crate::desktop_workspace::roost_search_index::db_path(
+            &tmp.path().join("native-repo").join("v1"),
+            &ws.0
+        )
+        .exists(),
+        "gated encrypted checks must never create a Roost SQLite DB"
     );
 }

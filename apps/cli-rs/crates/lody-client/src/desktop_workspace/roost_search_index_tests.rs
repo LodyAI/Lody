@@ -689,7 +689,10 @@ mod suite {
 
         // 1. Initial full sync indexes t1 & t2 at cursor 2.
         assert!(matches!(
-            sync_one_session_strict(&state, &ns, &dir, &ws, sid, None, 1000, 1000, epoch).await,
+            sync_one_session_strict(
+                &state, &ns, &dir, &ws, sid, None, 1000, 1000, epoch, false, None,
+            )
+            .await,
             SessionSyncOutcome::Updated
         ));
         let cursors = sqlite_impl::load_cursors_and_prune(&state, &dir, &ws.0, &allowed, epoch)
@@ -723,7 +726,20 @@ mod suite {
             "2026-12-01T00:02:00Z",
         ));
         assert!(matches!(
-            sync_one_session_strict(&state, &ns, &dir, &ws, sid, Some(2), 2000, 2000, epoch).await,
+            sync_one_session_strict(
+                &state,
+                &ns,
+                &dir,
+                &ws,
+                sid,
+                Some(2),
+                2000,
+                2000,
+                epoch,
+                false,
+                None,
+            )
+            .await,
             SessionSyncOutcome::Updated
         ));
         assert_eq!(
@@ -765,7 +781,20 @@ mod suite {
             st.fail_turns = true;
         }
         assert!(matches!(
-            sync_one_session_strict(&state, &ns, &dir, &ws, sid, Some(3), 3000, 3000, epoch).await,
+            sync_one_session_strict(
+                &state,
+                &ns,
+                &dir,
+                &ws,
+                sid,
+                Some(3),
+                3000,
+                3000,
+                epoch,
+                false,
+                None,
+            )
+            .await,
             SessionSyncOutcome::FailedRetry
         ));
         assert_eq!(
@@ -784,7 +813,20 @@ mod suite {
             st.fail_suppression = true;
         }
         assert!(matches!(
-            sync_one_session_strict(&state, &ns, &dir, &ws, sid, Some(3), 3000, 3000, epoch).await,
+            sync_one_session_strict(
+                &state,
+                &ns,
+                &dir,
+                &ws,
+                sid,
+                Some(3),
+                3000,
+                3000,
+                epoch,
+                false,
+                None,
+            )
+            .await,
             SessionSyncOutcome::FailedRetry
         ));
         assert_eq!(
@@ -799,7 +841,20 @@ mod suite {
         // 5. Clear failures & verify t4 is indexed on retry.
         fake.lock().fail_suppression = false;
         assert!(matches!(
-            sync_one_session_strict(&state, &ns, &dir, &ws, sid, Some(3), 3000, 3000, epoch).await,
+            sync_one_session_strict(
+                &state,
+                &ns,
+                &dir,
+                &ws,
+                sid,
+                Some(3),
+                3000,
+                3000,
+                epoch,
+                false,
+                None,
+            )
+            .await,
             SessionSyncOutcome::Updated
         ));
         assert_eq!(
@@ -836,7 +891,20 @@ mod suite {
             st.turns.push((t2.to_owned(), recalled_turn));
         }
         assert!(matches!(
-            sync_one_session_strict(&state, &ns, &dir, &ws, sid, Some(4), 4000, 4000, epoch).await,
+            sync_one_session_strict(
+                &state,
+                &ns,
+                &dir,
+                &ws,
+                sid,
+                Some(4),
+                4000,
+                4000,
+                epoch,
+                false,
+                None,
+            )
+            .await,
             SessionSyncOutcome::Updated
         ));
         assert!(
@@ -1136,7 +1204,10 @@ mod suite {
         let times = HashMap::from([("s-ok".to_owned(), 1000), ("s-missing".to_owned(), 2000)]);
         let state = workspace_state(&dir, ws);
 
-        let _ = kick_background_sync_and_read_status(&ns, &dir, ws, &allowed, &times, 5000).await;
+        let _ = kick_background_sync_and_read_status(
+            &ns, &dir, ws, &allowed, &times, 5000, false, None,
+        )
+        .await;
         wait_worker_idle(&state, 16).await;
 
         let alive_after = state
@@ -1193,9 +1264,11 @@ mod suite {
             .missing_turn_ids
             .clear();
         drop(
-            kick_background_sync_and_read_status(&ns, &dir, ws, &allowed, &times, 6000)
-                .await
-                .expect("kick retry"),
+            kick_background_sync_and_read_status(
+                &ns, &dir, ws, &allowed, &times, 6000, false, None,
+            )
+            .await
+            .expect("kick retry"),
         );
         wait_worker_idle(&state, 8).await;
         assert_eq!(
@@ -1270,7 +1343,10 @@ mod suite {
         let times = HashMap::from([("s-ok".to_owned(), 1000), ("s-err".to_owned(), 2000)]);
         let state = workspace_state(&dir, ws);
 
-        let _ = kick_background_sync_and_read_status(&ns, &dir, ws, &allowed, &times, 5000).await;
+        let _ = kick_background_sync_and_read_status(
+            &ns, &dir, ws, &allowed, &times, 5000, false, None,
+        )
+        .await;
         wait_worker_idle(&state, 40).await;
 
         let alive_after = state
@@ -1299,9 +1375,11 @@ mod suite {
         // Clear the error and kick again -> recovers cleanly.
         rooms.lock().get_mut("s-err").unwrap().rpc_error = false;
         drop(
-            kick_background_sync_and_read_status(&ns, &dir, ws, &allowed, &times, 6000)
-                .await
-                .expect("kick retry"),
+            kick_background_sync_and_read_status(
+                &ns, &dir, ws, &allowed, &times, 6000, false, None,
+            )
+            .await
+            .expect("kick retry"),
         );
         wait_worker_idle(&state, 10).await;
         assert_eq!(
@@ -1359,7 +1437,10 @@ mod suite {
         let times = HashMap::from([("s-one".to_owned(), 1000)]);
         let state = workspace_state(&dir, ws);
 
-        let _ = kick_background_sync_and_read_status(&ns, &dir, ws, &allowed, &times, 5000).await;
+        let _ = kick_background_sync_and_read_status(
+            &ns, &dir, ws, &allowed, &times, 5000, false, None,
+        )
+        .await;
         wait_worker_idle(&state, 40).await;
 
         assert_eq!(
@@ -1379,6 +1460,311 @@ mod suite {
         );
 
         srv.abort();
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[tokio::test]
+    async fn encrypted_workspace_indexes_verified_turns_and_rejects_unverified_or_legacy() {
+        use loro_repo_client::loro_repo_types::{
+            ClientEnvelope, ClientRequest, RepoError, RpcResult, ServerMessage, TxId,
+            decode_json_body, encode_length_prefixed,
+        };
+        use loro_repo_client::{ClientOptions, FramedStreamTransport, NamespaceConfig, RepoClient};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, duplex};
+
+        let t_ok = "000000000000000000000000000000e1";
+        let t_bad_body = "000000000000000000000000000000e2";
+        let t_bad_hash = "000000000000000000000000000000e3";
+        let t_legacy = "000000000000000000000000000000e4";
+
+        let turns = vec![
+            json!({
+                "status": "found",
+                "turn": {
+                    "turn_id": t_ok,
+                    "owner": "aa".repeat(16),
+                    "parents": [],
+                    "next_seq": 1,
+                    "sealed": true,
+                    "body_verified": true,
+                    "hash_verified": true,
+                    "content": {
+                        "lodyHistory": {
+                            "version": "1",
+                            "kind": "message",
+                            "businessId": "m-ok",
+                            "segmentId": "primary"
+                        },
+                        "content": {
+                            "id": "m-ok",
+                            "role": "user",
+                            "timestamp": "2026-12-01T00:00:00Z",
+                            "finished": true,
+                            "items": [{ "type": "text", "text": "verified encrypted needle" }]
+                        }
+                    }
+                }
+            }),
+            json!({
+                "status": "found",
+                "turn": {
+                    "turn_id": t_bad_body,
+                    "owner": "aa".repeat(16),
+                    "parents": [],
+                    "next_seq": 1,
+                    "sealed": true,
+                    "body_verified": false,
+                    "hash_verified": true,
+                    "content": {
+                        "lodyHistory": {
+                            "version": "1",
+                            "kind": "message",
+                            "businessId": "m-bad-body",
+                            "segmentId": "primary"
+                        },
+                        "content": {
+                            "id": "m-bad-body",
+                            "role": "assistant",
+                            "timestamp": "2026-12-01T00:01:00Z",
+                            "finished": true,
+                            "items": [{ "type": "text", "text": "tampered body unverified" }]
+                        }
+                    }
+                }
+            }),
+            json!({
+                "status": "found",
+                "turn": {
+                    "turn_id": t_bad_hash,
+                    "owner": "aa".repeat(16),
+                    "parents": [],
+                    "next_seq": 1,
+                    "sealed": true,
+                    "body_verified": true,
+                    "hash_verified": false,
+                    "content": {
+                        "lodyHistory": {
+                            "version": "1",
+                            "kind": "message",
+                            "businessId": "m-bad-hash",
+                            "segmentId": "primary"
+                        },
+                        "content": {
+                            "id": "m-bad-hash",
+                            "role": "assistant",
+                            "timestamp": "2026-12-01T00:02:00Z",
+                            "finished": true,
+                            "items": [{ "type": "text", "text": "forged hash unverified" }]
+                        }
+                    }
+                }
+            }),
+            json!({
+                "status": "found",
+                "turn": {
+                    "turn_id": t_legacy,
+                    "owner": "aa".repeat(16),
+                    "parents": [],
+                    "next_seq": 1,
+                    "sealed": true,
+                    "body_verified": true,
+                    "hash_verified": true,
+                    "content": {
+                        "id": "m-legacy",
+                        "role": "user",
+                        "timestamp": "2026-12-01T00:03:00Z",
+                        "items": [{ "type": "text", "text": "legacy non-envelope disallowed" }]
+                    }
+                }
+            }),
+        ];
+
+        let (client_io, server_io) = duplex(512 * 1024);
+        let turns_for_srv = turns.clone();
+        let srv_task = tokio::spawn(async move {
+            let (mut reader, mut writer) = tokio::io::split(server_io);
+            let mut len_buf = [0u8; 4];
+            while reader.read_exact(&mut len_buf).await.is_ok() {
+                let len = u32::from_be_bytes(len_buf) as usize;
+                let mut payload = vec![0u8; len];
+                if reader.read_exact(&mut payload).await.is_err() {
+                    break;
+                }
+                let Ok(env) = decode_json_body::<ClientEnvelope>(&payload) else {
+                    continue;
+                };
+                let msg: Result<RpcResult, RepoError> = match env.request {
+                    ClientRequest::RoostRead { query, .. } => match query {
+                        RoostQuery::Changes => Ok(RpcResult::DocSnapshot {
+                            tx_id: TxId(1),
+                            room_tx_id: TxId(1),
+                            value: serde_json::from_value(json!({
+                                "data": { "cursor": turns_for_srv.len().to_string() }
+                            }))
+                            .expect("changes"),
+                        }),
+                        RoostQuery::Headers { limit, .. } => {
+                            let headers: Vec<Value> = turns_for_srv
+                                .iter()
+                                .rev()
+                                .take(limit)
+                                .map(|item| {
+                                    json!({ "header": { "turn_id": item["turn"]["turn_id"] } })
+                                })
+                                .collect();
+                            Ok(RpcResult::DocSnapshot {
+                                tx_id: TxId(1),
+                                room_tx_id: TxId(1),
+                                value: serde_json::from_value(json!({
+                                    "data": { "headers": headers, "has_more": false }
+                                }))
+                                .expect("headers"),
+                            })
+                        }
+                        RoostQuery::Turns { turn_ids } => {
+                            let rows: Vec<Value> = turns_for_srv
+                                .iter()
+                                .filter(|item| {
+                                    item["turn"]["turn_id"]
+                                        .as_str()
+                                        .is_some_and(|id| turn_ids.iter().any(|q| q == id))
+                                })
+                                .cloned()
+                                .collect();
+                            Ok(RpcResult::DocSnapshot {
+                                tx_id: TxId(1),
+                                room_tx_id: TxId(1),
+                                value: serde_json::from_value(json!({
+                                    "data": { "turns": rows }
+                                }))
+                                .expect("turns"),
+                            })
+                        }
+                        RoostQuery::IndexRead { keys } => {
+                            let values_b64: Vec<Option<String>> =
+                                keys.iter().map(|_| None::<String>).collect();
+                            Ok(RpcResult::DocSnapshot {
+                                tx_id: TxId(1),
+                                room_tx_id: TxId(1),
+                                value: serde_json::from_value(json!({
+                                    "data": { "values_b64": values_b64 }
+                                }))
+                                .expect("index_read"),
+                            })
+                        }
+                        _ => Ok(RpcResult::Ack {
+                            tx_id: TxId(1),
+                            room_tx_id: TxId(1),
+                            receiving_held: false,
+                        }),
+                    },
+                    _ => Ok(RpcResult::Ack {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(1),
+                        receiving_held: false,
+                    }),
+                };
+                let wire = match msg {
+                    Ok(data) => ServerMessage::Ok {
+                        req_id: env.req_id,
+                        data,
+                    },
+                    Err(error) => ServerMessage::Err {
+                        req_id: env.req_id,
+                        error,
+                    },
+                };
+                if let Ok(frame) = encode_length_prefixed(&wire) {
+                    drop(writer.write_all(&frame).await);
+                }
+            }
+        });
+
+        let repo = RepoClient::new(
+            Box::new(FramedStreamTransport::new(client_io)),
+            ClientOptions::default(),
+        );
+        let dir = temp_dir("enc-verify");
+        let ws = WorkspaceId("ws-enc-verify".to_owned());
+        let sid = "s-enc";
+        let ns = repo.namespace(&ws.0, NamespaceConfig::default());
+        let state = workspace_state(&dir, &ws.0);
+        let epoch = state.current_epoch();
+        let allowed = HashSet::from([sid.to_owned()]);
+
+        assert!(matches!(
+            sync_one_session_strict(
+                &state,
+                &ns,
+                &dir,
+                &ws,
+                sid,
+                None,
+                1000,
+                1000,
+                epoch,
+                true,
+                Some("aa".repeat(16)),
+            )
+            .await,
+            SessionSyncOutcome::Updated
+        ));
+
+        // Verified sealed turn IS indexed and searchable.
+        assert_eq!(
+            sqlite_impl::query_sync(
+                &state,
+                &dir,
+                &ws.0,
+                &allowed,
+                "verified encrypted needle",
+                RoostSearchOrder::Recent,
+                2,
+                160,
+                2000,
+                None,
+            )
+            .expect("verified query")
+            .0
+            .len(),
+            1
+        );
+
+        // Unverified sealed turns and legacy non-envelope turns MUST NOT be indexed.
+        for forbidden in [
+            "tampered body unverified",
+            "forged hash unverified",
+            "legacy non-envelope disallowed",
+        ] {
+            assert!(
+                sqlite_impl::query_sync(
+                    &state,
+                    &dir,
+                    &ws.0,
+                    &allowed,
+                    forbidden,
+                    RoostSearchOrder::Recent,
+                    2,
+                    160,
+                    2000,
+                    None,
+                )
+                .expect("forbidden query")
+                .0
+                .is_empty(),
+                "unverified/disallowed turn must not be indexed: {forbidden}"
+            );
+        }
+
+        // Revocation/sign-out drop removes DB, WAL, and SHM files.
+        let db = db_path(&dir, &ws.0);
+        assert!(db.exists());
+        stop_and_drop_roost_search_workspace(&dir, &ws.0).await;
+        assert!(!db.exists());
+        assert!(!dir.join(format!("{}-wal", db.display())).exists());
+        assert!(!dir.join(format!("{}-shm", db.display())).exists());
+
+        srv_task.abort();
         drop(std::fs::remove_dir_all(&dir));
     }
 
