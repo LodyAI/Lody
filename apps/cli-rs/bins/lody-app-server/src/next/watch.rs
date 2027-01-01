@@ -214,13 +214,19 @@ impl Host {
             events = Some(notices);
         } else if let Query::Navigation { workspace_id, .. } = &request.query {
             let (tx, notices) = watch::channel(());
-            if self
+            match self
                 .window
                 .next_pin_sections_watch(workspace_id, tx, cancel.clone())
                 .await
-                .is_ok()
             {
-                events = Some(notices);
+                Ok(()) => events = Some(notices),
+                Err(err) => {
+                    lody_telemetry::tracing::warn!(
+                        reason = ?err,
+                        workspace = %workspace_id.0,
+                        "Next navigation pinSection watch unavailable"
+                    );
+                }
             }
         } else if let Query::Interactions {
             workspace_id,

@@ -6,7 +6,7 @@ use lody_app_protocol::navigation::{
 };
 use lody_app_protocol::next::{
     MESSAGE_BYTES, MachineFlockRow, Page, PageRequest, Position, Query, Read, RowDetail, SessionId,
-    Window, WorkspaceAttachResult, WorkspaceCatalogRow,
+    Watch, Window, WorkspaceAttachResult, WorkspaceCatalogRow,
 };
 use lody_app_protocol::workspace_commands::{
     NavigationMoveSectionResult, NavigationMoveSessionResult, SessionBatchResult,
@@ -21,8 +21,9 @@ use lody_app_protocol::{
     METHOD_PROJECT_ARCHIVE, METHOD_PROJECT_ENABLE, METHOD_PROJECT_STOP, METHOD_SESSION_BATCH,
     METHOD_SESSION_CREATE_TAB, METHOD_SESSION_DELETE, METHOD_SESSION_NEW_CHILD,
     METHOD_SESSION_RENAME, METHOD_SESSION_SET_ARCHIVED, METHOD_SESSION_SET_PINNED,
-    METHOD_SETTINGS_CHANGE, METHOD_VIEW_READ, METHOD_WORKSPACE_ATTACH, RequestId, WireFrame,
-    WireFrameKind, WireFrameReassembler, error_codes, split_into_wire_chunks,
+    METHOD_SETTINGS_CHANGE, METHOD_VIEW_CHANGED, METHOD_VIEW_READ, METHOD_VIEW_WATCH,
+    METHOD_WORKSPACE_ATTACH, RequestId, WireFrame, WireFrameKind, WireFrameReassembler,
+    error_codes, split_into_wire_chunks,
 };
 use lody_app_server::transport::start_uds_server;
 use lody_app_server::{AppServerAssemblyConfig, build_assembled_server_state};
@@ -893,18 +894,66 @@ async fn phase3e_workspace_views_and_29_commands_roundtrip_over_uds() {
     );
     let initial_layout_rev = u64::from(groups_before.revision.0);
 
-    let moved_sec = ui
+    // Watch Query::Navigation Groups so we verify pinSection mutations push immediately
+    // without touching any session row or waiting for a reconnect/5s poll.
+    let nav_watch_resp = ui
         .request(
-            51,
-            METHOD_NAVIGATION_MOVE_SECTION,
-            json!({
-                "workspaceId": ws.0,
-                "sectionId": "sec-2",
-                "beforeSectionId": "sec-1",
-                "expectedLayoutRevision": initial_layout_rev
-            }),
+            501,
+            METHOD_VIEW_WATCH,
+            serde_json::to_value(Watch {
+                query: Query::Navigation {
+                    workspace_id: ws.clone(),
+                    list: Box::new(nav_list.clone()),
+                    part: Box::new(NavigationPart::Groups {}),
+                },
+                window: Window {
+                    at: Position::Head,
+                    rows: 32,
+                    bytes: MESSAGE_BYTES,
+                },
+                push: None,
+                replace: None,
+            })
+            .expect("watch json"),
         )
         .await;
+    assert!(nav_watch_resp.get("error").is_none(), "{nav_watch_resp}");
+    let nav_watch_id = 501_u64;
+    let _nav_watch_scope = nav_watch_resp["result"]["scopeId"]
+        .as_u64()
+        .expect("scopeId");
+
+    ui.send(&JsonRpcRequest::new(
+        RequestId::Number(51),
+        METHOD_NAVIGATION_MOVE_SECTION,
+        Some(json!({
+            "workspaceId": ws.0,
+            "sectionId": "sec-2",
+            "beforeSectionId": "sec-1",
+            "expectedLayoutRevision": initial_layout_rev
+        })),
+    ))
+    .await;
+    let mut moved_sec_opt: Option<Value> = None;
+    let mut saw_nav_push = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while (moved_sec_opt.is_none() || !saw_nav_push) && tokio::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, ui.recv_json()).await {
+            Ok(msg)
+                if msg.get("method").and_then(Value::as_str) == Some(METHOD_VIEW_CHANGED)
+                    && msg["params"]["watchId"].as_u64() == Some(nav_watch_id) =>
+            {
+                saw_nav_push = true;
+            }
+            Ok(msg) if msg.get("id").and_then(Value::as_i64) == Some(51) => {
+                moved_sec_opt = Some(msg);
+            }
+            Ok(_) => continue,
+            Err(_) => break,
+        }
+    }
+    let moved_sec = moved_sec_opt.expect("moveSection response");
     assert!(moved_sec.get("error").is_none(), "{moved_sec}");
     let moved_sec_res: NavigationMoveSectionResult =
         serde_json::from_value(moved_sec["result"].clone()).expect("moveSection result");
@@ -915,6 +964,10 @@ async fn phase3e_workspace_views_and_29_commands_roundtrip_over_uds() {
         std::cmp::Ordering::Less
     );
     let after_sec_rev = moved_sec_res.layout_revision;
+    assert!(
+        saw_nav_push,
+        "Query::Navigation watch {nav_watch_id} must push immediately after pinSection reorder"
+    );
 
     let stale_sec = ui
         .request(

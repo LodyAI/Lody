@@ -20,6 +20,7 @@
 //! Strictly free of IO, async runtimes, databases, raw host paths, env maps,
 //! tokens, launch commands/args, and prompt bodies.
 
+use lody_app_protocol::commands::MemoryBinding;
 use lody_app_protocol::next::{
     BotKind, BotRow, BotSessionStatus, BotVisibility, BotWorkItemSummary, MachineFlockRow,
     MachineId, Position, ScheduleRow, SessionId, WorkspaceCatalogRow,
@@ -28,8 +29,9 @@ use lody_app_protocol::workspace_commands::{
     AcpCommandSummaryRow, AcpConfigOptionChoiceRow, AcpConfigOptionRow, AcpModelSummary,
     AcpSessionModeSummary, MAX_ACP_COMMANDS, MAX_ACP_CONFIG_OPTION_CHOICES, MAX_ACP_CONFIG_OPTIONS,
     MAX_ACP_DESC_BYTES, MAX_ACP_GOAL_ACTIONS, MAX_ACP_LABEL_BYTES, MAX_ACP_MODELS, MAX_ACP_MODES,
-    MAX_ACP_SHORT_BYTES, WORKSPACE_CMD_MAX_BOT_WORK_ITEMS, WORKSPACE_CMD_MAX_GROUP_PROJECTS,
-    WORKSPACE_CMD_MAX_ID_BYTES, WORKSPACE_CMD_MAX_LABEL_BYTES, is_sensitive_acp_config_key,
+    MAX_ACP_SHORT_BYTES, MemoryRepoStorage, WORKSPACE_CMD_MAX_BOT_WORK_ITEMS,
+    WORKSPACE_CMD_MAX_GROUP_PROJECTS, WORKSPACE_CMD_MAX_ID_BYTES, WORKSPACE_CMD_MAX_LABEL_BYTES,
+    is_sensitive_acp_config_key,
 };
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -43,6 +45,7 @@ const MAX_EMAIL_CHARS: usize = 160;
 const MAX_CAPABILITY_FLAGS: usize = 32;
 const ACP_CAPABILITY_ROW_TARGET_BYTES: usize = 48 * 1024;
 const WORKSPACE_BOT_VERSION: u64 = 1;
+const MEMORY_REPO_VERSION: u64 = 1;
 const DEFAULT_BOT_NAME: &str = "Lody";
 
 fn lower_hex(bytes: &[u8]) -> String {
@@ -236,14 +239,45 @@ fn verify_bot_id(
     }
 }
 
+fn parse_memory_binding(val: Option<&Value>) -> Option<MemoryBinding> {
+    let obj = val.and_then(Value::as_object)?;
+    let provider_id = clean_id(non_empty_trimmed(obj.get("providerId"))?)?;
+    let memory_id = clean_id(non_empty_trimmed(obj.get("memoryId"))?)?;
+    Some(MemoryBinding {
+        provider_id,
+        memory_id,
+    })
+}
+
+fn is_valid_project_mcp_key(value: &str) -> bool {
+    let Ok(Value::Array(parts)) = serde_json::from_str::<Value>(value) else {
+        return false;
+    };
+    if parts.first().and_then(Value::as_str) != Some("v1") {
+        return false;
+    }
+    let valid_len = match parts.get(1).and_then(Value::as_str) {
+        Some("github") => parts.len() == 3,
+        Some("local" | "gitlab") => parts.len() == 4,
+        _ => false,
+    };
+    valid_len
+        && parts
+            .iter()
+            .skip(2)
+            .all(|part| part.as_str().is_some_and(|s| !s.trim().is_empty()))
+}
+
 fn catalog_sort_key(row: &WorkspaceCatalogRow) -> (u8, &str) {
     match row {
         WorkspaceCatalogRow::PinSection { id, .. } => (0, id.as_str()),
         WorkspaceCatalogRow::McpServer { id, .. } => (1, id.as_str()),
         WorkspaceCatalogRow::AgentRole { id, .. } => (2, id.as_str()),
         WorkspaceCatalogRow::Bot { id, .. } => (3, id.as_str()),
-        WorkspaceCatalogRow::ProjectGroup { id, .. } => (4, id.as_str()),
-        WorkspaceCatalogRow::GitCommitIdentity { id, .. } => (5, id.as_str()),
+        WorkspaceCatalogRow::MemoryRepo { id, .. } => (4, id.as_str()),
+        WorkspaceCatalogRow::ProjectGroup { id, .. } => (5, id.as_str()),
+        WorkspaceCatalogRow::ProjectMcpDefault { id, .. } => (6, id.as_str()),
+        WorkspaceCatalogRow::GitCommitIdentity { id, .. } => (7, id.as_str()),
     }
 }
 
@@ -254,7 +288,9 @@ pub fn workspace_catalog_row_id(row: &WorkspaceCatalogRow) -> String {
         WorkspaceCatalogRow::McpServer { id, .. } => format!("mcpServer:{id}"),
         WorkspaceCatalogRow::AgentRole { id, .. } => format!("agentRole:{id}"),
         WorkspaceCatalogRow::Bot { id, .. } => format!("bot:{id}"),
+        WorkspaceCatalogRow::MemoryRepo { id, .. } => format!("memoryRepo:{id}"),
         WorkspaceCatalogRow::ProjectGroup { id, .. } => format!("projectGroup:{id}"),
+        WorkspaceCatalogRow::ProjectMcpDefault { id, .. } => format!("projectMcpDefault:{id}"),
         WorkspaceCatalogRow::GitCommitIdentity { id, .. } => format!("gitCommitIdentity:{id}"),
     }
 }
@@ -407,6 +443,7 @@ pub fn project_workspace_catalog_rows(
                 let active_session_id =
                     non_empty_trimmed(obj.get("activeSessionId")).and_then(clean_id);
                 let avatar_rev = clean_text(obj.get("avatarRev"), MAX_SHORT_CHARS);
+                let memory = parse_memory_binding(obj.get("memory"));
                 out.push(WorkspaceCatalogRow::Bot {
                     id,
                     name: clean_text(obj.get("name"), MAX_NAME_CHARS)
@@ -414,6 +451,7 @@ pub fn project_workspace_catalog_rows(
                     description: clean_text(obj.get("description"), MAX_DESC_CHARS),
                     active_session_id,
                     avatar_rev,
+                    memory,
                     bot_kind,
                     visibility,
                     owner_user_id: bot_owner.to_owned(),
@@ -421,6 +459,93 @@ pub fn project_workspace_catalog_rows(
                     is_archived,
                     created_at_ms: created_at,
                     updated_at_ms,
+                    revision: parse_revision(obj, doc_revision),
+                });
+            }
+            "memoryRepo" => {
+                if obj.get("v").and_then(Value::as_u64) != Some(MEMORY_REPO_VERSION) {
+                    continue;
+                }
+                if non_empty_trimmed(obj.get("id")) != Some(id.as_str()) {
+                    continue;
+                }
+                let Some(repo_owner) = non_empty_trimmed(obj.get("ownerUserId")) else {
+                    continue;
+                };
+                let visibility = match non_empty_trimmed(obj.get("visibility")) {
+                    Some("workspace") => BotVisibility::Workspace,
+                    Some("private") => BotVisibility::Private,
+                    _ => continue,
+                };
+                if visibility != BotVisibility::Workspace && repo_owner != owner_user_id {
+                    continue;
+                }
+                let Some(name) = clean_text(obj.get("name"), MAX_NAME_CHARS) else {
+                    continue;
+                };
+                let Some(storage_obj) = obj.get("storage").and_then(Value::as_object) else {
+                    continue;
+                };
+                let storage = match non_empty_trimmed(storage_obj.get("kind")) {
+                    Some("cloud") => MemoryRepoStorage::Cloud {},
+                    Some("local") => {
+                        let Some(mid) =
+                            non_empty_trimmed(storage_obj.get("machineId")).and_then(clean_id)
+                        else {
+                            continue;
+                        };
+                        MemoryRepoStorage::Local { machine_id: mid }
+                    }
+                    _ => continue,
+                };
+                let created_at_ms = parse_u64(obj.get("createdAt"));
+                let updated_at_ms = obj
+                    .get("updatedAt")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(created_at_ms);
+                out.push(WorkspaceCatalogRow::MemoryRepo {
+                    id,
+                    name,
+                    description: clean_text(obj.get("description"), 500),
+                    owner_user_id: repo_owner.to_owned(),
+                    visibility,
+                    storage,
+                    is_archived: obj
+                        .get("isArchived")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    created_at_ms,
+                    updated_at_ms,
+                    revision: parse_revision(obj, doc_revision),
+                });
+            }
+            "projectMcpDefault" => {
+                if !is_valid_project_mcp_key(&id) {
+                    continue;
+                }
+                let Some(raw_ids) = obj.get("ids").and_then(Value::as_array) else {
+                    continue;
+                };
+                let mut seen = BTreeSet::new();
+                let mut ids = Vec::new();
+                let mut valid = true;
+                for raw_id in raw_ids {
+                    let Some(s) = raw_id.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                        valid = false;
+                        break;
+                    };
+                    if let Some(clean) = clean_id(s)
+                        && seen.insert(clean.clone())
+                    {
+                        ids.push(clean);
+                    }
+                }
+                if !valid {
+                    continue;
+                }
+                out.push(WorkspaceCatalogRow::ProjectMcpDefault {
+                    id,
+                    ids,
                     revision: parse_revision(obj, doc_revision),
                 });
             }
@@ -1419,7 +1544,9 @@ pub fn count_workspace_catalog_by_kind(
             WorkspaceCatalogRow::McpServer { .. } => "mcpServer",
             WorkspaceCatalogRow::AgentRole { .. } => "agentRole",
             WorkspaceCatalogRow::Bot { .. } => "bot",
+            WorkspaceCatalogRow::MemoryRepo { .. } => "memoryRepo",
             WorkspaceCatalogRow::ProjectGroup { .. } => "projectGroup",
+            WorkspaceCatalogRow::ProjectMcpDefault { .. } => "projectMcpDefault",
             WorkspaceCatalogRow::GitCommitIdentity { .. } => "gitCommitIdentity",
         };
         *counts.entry(kind).or_insert(0) += 1;
@@ -1819,9 +1946,46 @@ mod tests {
                     "name": "Remote Bot",
                     "activeSessionId": "sess-bot-1",
                     "avatarRev": "rev-7",
+                    "memory": { "providerId": "lody", "memoryId": "mem-1" },
                     "createdAt": 10,
                     "updatedAt": 42
                 }),
+            ),
+            (
+                vec!["memoryRepo".to_owned(), "mem-1".to_owned()],
+                json!({
+                    "v": 1,
+                    "id": "mem-1",
+                    "name": "My Memory",
+                    "description": "Personal notes",
+                    "ownerUserId": "u-me",
+                    "visibility": "private",
+                    "storage": { "kind": "cloud" },
+                    "createdAt": 15,
+                    "updatedAt": 25,
+                    "revision": 3
+                }),
+            ),
+            (
+                vec!["memoryRepo".to_owned(), "mem-secret".to_owned()],
+                json!({
+                    "v": 1,
+                    "id": "mem-secret",
+                    "name": "Teammate Private",
+                    "ownerUserId": "u-other",
+                    "visibility": "private",
+                    "storage": { "kind": "local", "machineId": "m-other" },
+                    "createdAt": 15,
+                    "updatedAt": 25,
+                    "revision": 1
+                }),
+            ),
+            (
+                vec![
+                    "projectMcpDefault".to_owned(),
+                    "[\"v1\",\"local\",\"m-local\",\"p-1\"]".to_owned(),
+                ],
+                json!({ "ids": ["srv-1", "srv-2"] }),
             ),
             (
                 vec!["bot".to_owned(), "bot:specialist:u-other:team1".to_owned()],
@@ -1841,7 +2005,7 @@ mod tests {
 
         let projected =
             project_workspace_catalog_rows(&catalog_rows, "ws_cloud", "u-me", "m-local", 9);
-        assert_eq!(projected.len(), 2);
+        assert_eq!(projected.len(), 4);
         assert!(projected.iter().any(|row| matches!(
             row,
             WorkspaceCatalogRow::Bot {
@@ -1849,9 +2013,26 @@ mod tests {
                 machine_id,
                 active_session_id: Some(sid),
                 avatar_rev: Some(rev),
+                memory: Some(mem),
                 created_at_ms: 10,
                 ..
-            } if id == "bot:primary:ws_cloud:u-me" && machine_id == "m-remote" && sid == "sess-bot-1" && rev == "rev-7"
+            } if id == "bot:primary:ws_cloud:u-me" && machine_id == "m-remote" && sid == "sess-bot-1" && rev == "rev-7" && mem.provider_id == "lody" && mem.memory_id == "mem-1"
+        )));
+        assert!(projected.iter().any(|row| matches!(
+            row,
+            WorkspaceCatalogRow::MemoryRepo {
+                id,
+                name,
+                visibility: BotVisibility::Private,
+                storage: MemoryRepoStorage::Cloud {},
+                revision: 3,
+                ..
+            } if id == "mem-1" && name == "My Memory"
+        )));
+        assert!(projected.iter().any(|row| matches!(
+            row,
+            WorkspaceCatalogRow::ProjectMcpDefault { id, ids, .. }
+                if id == "[\"v1\",\"local\",\"m-local\",\"p-1\"]" && ids == &vec!["srv-1".to_owned(), "srv-2".to_owned()]
         )));
         assert!(projected.iter().any(|row| matches!(
             row,

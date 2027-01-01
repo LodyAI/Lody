@@ -406,6 +406,7 @@ export type CanonicalWorkspaceCatalogRow =
       readonly description?: string;
       readonly activeSessionId?: string;
       readonly avatarRev?: string;
+      readonly memory?: { readonly providerId: string; readonly memoryId: string };
       readonly botKind: CanonicalBotKind;
       readonly visibility: CanonicalBotVisibility;
       readonly ownerUserId: string;
@@ -416,11 +417,32 @@ export type CanonicalWorkspaceCatalogRow =
       readonly revision: number;
     }
   | {
+      readonly kind: 'memoryRepo';
+      readonly id: string;
+      readonly name: string;
+      readonly description?: string;
+      readonly ownerUserId: string;
+      readonly visibility: CanonicalBotVisibility;
+      readonly storage:
+        | { readonly kind: 'local'; readonly machineId: string }
+        | { readonly kind: 'cloud' };
+      readonly isArchived?: boolean;
+      readonly createdAtMs?: number;
+      readonly updatedAtMs: number;
+      readonly revision: number;
+    }
+  | {
       readonly kind: 'projectGroup';
       readonly id: string;
       readonly name: string;
       readonly memberProjectIds?: readonly string[];
       readonly orderKey?: string;
+      readonly revision: number;
+    }
+  | {
+      readonly kind: 'projectMcpDefault';
+      readonly id: string;
+      readonly ids: readonly string[];
       readonly revision: number;
     }
   | {

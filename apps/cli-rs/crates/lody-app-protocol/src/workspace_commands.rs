@@ -28,7 +28,7 @@ use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::commands::TurnRunConfig;
+use crate::commands::{MemoryBinding, TurnRunConfig};
 use crate::next::{Error, SessionId};
 use lody_ports::{LocalProjectId, MachineId, WorkspaceId};
 
@@ -424,6 +424,19 @@ impl InteractionRow {
     }
 }
 
+/// Secret-free storage location for a Lody Memory repository.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum MemoryRepoStorage {
+    Local { machine_id: String },
+    Cloud {},
+}
+
 /// Secret-free tagged union for `Query::WorkspaceCatalog`.
 ///
 /// Wrapped under `"entry"` inside `RowDetail::WorkspaceCatalog` on the wire so
@@ -478,6 +491,8 @@ pub enum WorkspaceCatalogRow {
         active_session_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         avatar_rev: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        memory: Option<MemoryBinding>,
         bot_kind: BotKind,
         visibility: BotVisibility,
         owner_user_id: String,
@@ -487,6 +502,27 @@ pub enum WorkspaceCatalogRow {
         #[serde(default)]
         created_at_ms: u64,
         updated_at_ms: u64,
+        revision: u64,
+    },
+    MemoryRepo {
+        id: String,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        owner_user_id: String,
+        visibility: BotVisibility,
+        storage: MemoryRepoStorage,
+        #[serde(default)]
+        is_archived: bool,
+        #[serde(default)]
+        created_at_ms: u64,
+        updated_at_ms: u64,
+        revision: u64,
+    },
+    ProjectMcpDefault {
+        id: String,
+        #[serde(default)]
+        ids: Vec<String>,
         revision: u64,
     },
     ProjectGroup {

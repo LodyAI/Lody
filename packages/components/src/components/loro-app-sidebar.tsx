@@ -647,11 +647,13 @@ import { SessionShareDialog } from '@/components/session-sharing';
 import type { SessionSharingState } from '@/lib/session-sharing';
 import { useSessionSharing } from '@/hooks/use-session-sharing';
 import {
+  applyCanonicalSidebarSharing,
   buildCanonicalSidebarProjection,
   buildCanonicalStatusViewInput,
   buildSidebarNavigationItems,
   buildSidebarNavigationItemsFromNavigation,
   getLocalProjectSessionGroupKey,
+  navSessionRowToSharingMeta,
   type SidebarNavigationLocalSection,
 } from '@/components/sidebar-navigation-model';
 import {
@@ -2534,23 +2536,33 @@ export function LoroAppSidebar({
         Number(!!b.isCurrentUser) - Number(!!a.isCurrentUser) || a.name.localeCompare(b.name)
     );
   }, [membersByUserId, myAccountId]);
-  const filterMachines = useMemo<SidebarFilterMachine[]>(
-    () =>
-      selectSidebarFilterMachines({
-        machines: machineMetaMap,
-        onlineMachineIds,
-        sessions: sessionsListLoading ? [] : sessions,
-        localMachineId: localMachineId ?? lastKnownLocalMachineId,
-      }),
-    [
-      machineMetaMap,
+  const [canonicalMachineIdsState, setCanonicalMachineIdsState] = useState<{
+    workspaceId: string | null;
+    ids: readonly string[];
+  }>({ workspaceId: null, ids: [] });
+  const filterMachines = useMemo<SidebarFilterMachine[]>(() => {
+    const baseSessions = sessionsListLoading ? [] : sessions;
+    const canonicalSessions =
+      !sessionsListLoading && canonicalMachineIdsState.workspaceId === scopedWorkspaceId
+        ? canonicalMachineIdsState.ids.map((machineId) => ({ machineId }))
+        : [];
+    return selectSidebarFilterMachines({
+      machines: machineMetaMap,
       onlineMachineIds,
-      sessionsListLoading,
-      sessions,
-      localMachineId,
-      lastKnownLocalMachineId,
-    ]
-  );
+      sessions:
+        canonicalSessions.length > 0 ? [...baseSessions, ...canonicalSessions] : baseSessions,
+      localMachineId: localMachineId ?? lastKnownLocalMachineId,
+    });
+  }, [
+    canonicalMachineIdsState,
+    machineMetaMap,
+    onlineMachineIds,
+    scopedWorkspaceId,
+    sessionsListLoading,
+    sessions,
+    localMachineId,
+    lastKnownLocalMachineId,
+  ]);
   const canFilterByMachine = filterMachines.length > 1;
   const knownFilterMachineIds = useMemo(
     () => (sessionsListLoading ? [] : filterMachines.map((machine) => machine.machineId)),
@@ -2612,6 +2624,28 @@ export function LoroAppSidebar({
   );
   const canonicalProjectionRef = useLatestRef(canonicalProjection);
   const navigationViewRef = useLatestRef(navigationView);
+  useEffect(() => {
+    if (!navTransport) {
+      setCanonicalMachineIdsState((prev) =>
+        prev.workspaceId === null && prev.ids.length === 0 ? prev : { workspaceId: null, ids: [] }
+      );
+      return;
+    }
+    setCanonicalMachineIdsState((prev) => {
+      const next = prev.workspaceId === scopedWorkspaceId ? new Set(prev.ids) : new Set<string>();
+      const beforeSize = next.size;
+      if (canonicalProjection) {
+        for (const row of canonicalProjection.navRowById.values()) {
+          if (row.machineId) next.add(row.machineId);
+        }
+        for (const group of canonicalProjection.localProjectGroups) {
+          if (group.machineId) next.add(group.machineId);
+        }
+      }
+      if (prev.workspaceId === scopedWorkspaceId && next.size === beforeSize) return prev;
+      return { workspaceId: scopedWorkspaceId, ids: [...next] };
+    });
+  }, [canonicalProjection, navTransport, scopedWorkspaceId]);
   const [showUpdatedProjectNames, setShowUpdatedProjectNames] = useAtom(
     sidebarUpdatedShowProjectNamesAtom
   );
@@ -2800,8 +2834,21 @@ export function LoroAppSidebar({
       if (showSessionSharing || historyOnlySessionIds.has(sessionId))
         map.set(sessionId, resolveSessionSharing(session));
     }
+    if (canonicalProjection && showSessionSharing) {
+      for (const [sessionId, row] of canonicalProjection.navRowById) {
+        if (!map.has(sessionId)) {
+          map.set(sessionId, resolveSessionSharing(navSessionRowToSharingMeta(row)));
+        }
+      }
+    }
     return map;
-  }, [resolveSessionSharing, sessionById, showSessionSharing, historyOnlySessionIds]);
+  }, [
+    canonicalProjection,
+    resolveSessionSharing,
+    sessionById,
+    showSessionSharing,
+    historyOnlySessionIds,
+  ]);
   // Rows display sharing but never act on it, so they get the action-free view,
   // and an unchanged session keeps its previous object (see sidebar-row-identity).
   const sidebarRowSharingById = useStableSidebarEntries(
@@ -2812,6 +2859,13 @@ export function LoroAppSidebar({
       }
       return map;
     }, [sessionSharingById])
+  );
+  const renderedCanonicalProjection = useMemo(
+    () =>
+      canonicalProjection
+        ? applyCanonicalSidebarSharing(canonicalProjection, sidebarRowSharingById)
+        : null,
+    [canonicalProjection, sidebarRowSharingById]
   );
   const sessionByIdRef = useLatestRef(sessionById);
   const sessionSharingByIdRef = useLatestRef(sessionSharingById);
@@ -4458,23 +4512,23 @@ export function LoroAppSidebar({
     () =>
       [
         ...sidebarIdleSessionIds(
-          statusLayout,
-          statusViewSessions,
+          effectiveStatusLayout,
+          effectiveStatusViewInput.sessions,
           organizeMode === 'status' ? 'status' : 'workspace',
           statusClockMs
         ),
       ]
         .sort()
         .join('\n'),
-    [organizeMode, statusClockMs, statusLayout, statusViewSessions]
+    [effectiveStatusLayout, effectiveStatusViewInput.sessions, organizeMode, statusClockMs]
   );
   const idleSessionIds = useMemo<ReadonlySet<string>>(
     () => new Set(idleKey ? idleKey.split('\n') : []),
     [idleKey]
   );
   const wokenKey = useMemo(
-    () => [...sidebarWokenSessionIds(statusLayout)].sort().join('\n'),
-    [statusLayout]
+    () => [...sidebarWokenSessionIds(effectiveStatusLayout)].sort().join('\n'),
+    [effectiveStatusLayout]
   );
   const wokenSessionIds = useMemo<ReadonlySet<string>>(
     () => new Set(wokenKey ? wokenKey.split('\n') : []),
@@ -4575,11 +4629,11 @@ export function LoroAppSidebar({
   const effectiveWorkspaceLocalProjectSessionsByKey = canonicalProjection
     ? canonicalProjection.workspaceLocalProjectSessionsByKey
     : workspaceLocalProjectSessionsByKey;
-  const effectiveWorkspaceChatSessions = canonicalProjection
-    ? canonicalProjection.workspaceChatSessions
+  const effectiveWorkspaceChatSessions = renderedCanonicalProjection
+    ? renderedCanonicalProjection.workspaceChatSessions
     : workspaceChatSessions;
-  const effectiveWorkspaceRepoSessions = canonicalProjection
-    ? canonicalProjection.workspaceRepoSessions
+  const effectiveWorkspaceRepoSessions = renderedCanonicalProjection
+    ? renderedCanonicalProjection.workspaceRepoSessions
     : workspaceRepoSessions;
   const repoFullNames = useMemo(
     () => getStableRepoFullNames(workspaceRepoSessions),
@@ -5961,8 +6015,8 @@ export function LoroAppSidebar({
     () => ({
       sessions: githubWorktreesSectionCollapsed
         ? []
-        : canonicalProjection
-          ? canonicalProjection.workspaceRepoSessions
+        : renderedCanonicalProjection
+          ? renderedCanonicalProjection.workspaceRepoSessions
           : githubWorktreesSessions,
       repos: githubWorktreesSectionCollapsed
         ? []
@@ -6559,9 +6613,13 @@ export function LoroAppSidebar({
         onClearNarrowedFilters={handleClearAllSidebarFilters}
         desktopFilterBar={sidebarFilterBars}
         onFilterShortcut={handleFilterShortcut}
-        pinnedItems={canonicalProjection ? canonicalProjection.pinnedItems : pinnedItems}
+        pinnedItems={
+          renderedCanonicalProjection ? renderedCanonicalProjection.pinnedItems : pinnedItems
+        }
         pinnedSectionCollapsed={pinnedSectionCollapsed}
-        pinnedSections={canonicalProjection ? canonicalProjection.pinnedSections : pinnedSections}
+        pinnedSections={
+          renderedCanonicalProjection ? renderedCanonicalProjection.pinnedSections : pinnedSections
+        }
         collapsedPinSectionIds={pinSectionsCollapsed}
         pinnedHiddenCounts={pinnedHiddenCounts}
         onTogglePinSection={handleTogglePinSection}
@@ -6574,7 +6632,9 @@ export function LoroAppSidebar({
         onShowMorePinSection={handleShowMorePinSectionRows}
         onShowLessPinSection={handleShowLessPinSectionRows}
         pinSectionActions={pinSectionActions}
-        updatedItems={canonicalProjection ? canonicalProjection.updatedItems : updatedItems}
+        updatedItems={
+          renderedCanonicalProjection ? renderedCanonicalProjection.updatedItems : updatedItems
+        }
         statusTiers={canonicalProjection ? canonicalProjection.statusTiers : statusTiers}
         updatedSelectedItemId={updatedSelectedItemId}
         updatedBucketsCollapsed={updatedBucketCollapseState}
