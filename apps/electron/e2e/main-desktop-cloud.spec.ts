@@ -1888,3 +1888,99 @@ test('main desktop cloud: rename, pin, mark unread/read, archive, and restore pe
     await d.dispose(failed)
   }
 })
+
+test('main desktop cloud: relaunch after Electron SIGKILL reclaims orphaned lody-app-server and restores Roost history', async () => {
+  test.setTimeout(180000)
+  const d = await createPlaintextCloudDesktop()
+  let failed = false
+  try {
+    const { page: initialPage, sessionId } = await createAndOpenCloudRoostSession(d, {
+      behavior: 'queue'
+    })
+    const composer = initialPage.locator(COMPOSER_SELECTOR).first()
+    const sendButton = initialPage.getByTestId('composer-send')
+    const token = `cloud-sigkill-orphan-${randomUUID().slice(0, 8)}`
+    await composer.fill(`[MARK:${token}]`)
+    await expect(sendButton).toBeEnabled({ timeout: 15000 })
+    await sendButton.click()
+    await expect(
+      initialPage
+        .locator('[data-conversation-scroll-engine]')
+        .getByText(`Echo: [MARK:${token}]`, { exact: false })
+        .first()
+    ).toBeVisible({ timeout: 30000 })
+
+    const metaPath = join(d.dataDir, 'run', 'app-server.json')
+    const readMetaPid = async (): Promise<number | null> => {
+      try {
+        const parsed = JSON.parse(await readFile(metaPath, 'utf8')) as { pid?: unknown }
+        return typeof parsed.pid === 'number' && parsed.pid > 0 ? parsed.pid : null
+      } catch {
+        return null
+      }
+    }
+    const isAlive = (pid: number): boolean => {
+      try {
+        process.kill(pid, 0)
+        return true
+      } catch {
+        return false
+      }
+    }
+
+    const oldServerPid = await readMetaPid()
+    expect(oldServerPid).not.toBeNull()
+    expect(isAlive(oldServerPid!)).toBe(true)
+
+    // Force-kill Electron main only (simulating crash / SIGKILL) so its detached
+    // lody-app-server stays alive as an orphan holding data_dir_lock.
+    const app = d.app!
+    const child = app.process()
+    const exited = new Promise<void>((resolveExit) => {
+      if (child.exitCode !== null || child.signalCode !== null) {
+        resolveExit()
+        return
+      }
+      child.once('exit', () => resolveExit())
+    })
+    child.kill('SIGKILL')
+    await exited
+    d.app = undefined
+
+    // Confirm the desktop-spawned lody-app-server is still alive before relaunch.
+    expect(isAlive(oldServerPid!)).toBe(true)
+
+    const page2 = await d.launch()
+    const status = await d.invoke<{
+      active?: boolean
+      bridgeReady?: boolean
+      ownership?: string
+      daemonPid?: number | null
+    }>('app.getAppServerBridgeStatus')
+    expect(status).toMatchObject({ active: true, bridgeReady: true, ownership: 'spawned' })
+
+    const newServerPid = await readMetaPid()
+    expect(newServerPid).not.toBeNull()
+    expect(newServerPid).not.toBe(oldServerPid)
+    expect(isAlive(oldServerPid!)).toBe(false)
+
+    await waitForRuntimeReady(page2)
+    await navigateToSession(page2, d, sessionId)
+    await expect(
+      page2
+        .locator('[data-conversation-scroll-engine]')
+        .getByText(`Echo: [MARK:${token}]`, { exact: false })
+        .first()
+    ).toBeVisible({ timeout: 30000 })
+
+    expect(d.pageErrors).toEqual([])
+    expect(d.reactErrors).toEqual([])
+    expect(d.canonicalBusyErrors).toEqual([])
+  } catch (error) {
+    failed = true
+    await d.saveFailureArtifacts('failure-cloud-sigkill-orphan')
+    throw error
+  } finally {
+    await d.dispose(failed)
+  }
+})

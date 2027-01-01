@@ -1,6 +1,8 @@
+import { execFileSync } from 'node:child_process'
 import { randomBytes, randomUUID } from 'node:crypto'
+import { readFileSync, readlinkSync, realpathSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { app, ipcMain, net, safeStorage, type BrowserWindow, type IpcMainEvent } from 'electron'
 import type { CliOutputEvent, CliRuntimeState, ElectronCliState } from '@lody/shared'
 import type { LocalE2eeResetRequest } from '@lody/shared/e2ee-local-pairing'
@@ -190,6 +192,15 @@ export interface AuthIdentitySource {
   ): Promise<{ token: string; userId: string | null } | null>
 }
 
+export interface InspectedProcessInfo {
+  readonly pid: number
+  readonly ppid: number
+  readonly executable: string
+  readonly args?: readonly string[]
+  readonly commandLine?: string
+  readonly parentName?: string
+}
+
 export interface AppServerRuntimeOptions {
   readonly getCutoverSwitch?: () => AppServerCutoverSwitch
   readonly discoverEndpoint?: () => AppServerDesktopDiscoveryResult
@@ -204,6 +215,8 @@ export interface AppServerRuntimeOptions {
   readonly probeDaemonState?: () => Promise<CliRuntimeState | null>
   readonly resetDaemonE2eeIdentity?: (message: LocalE2eeResetRequest) => Promise<unknown>
   readonly isPidAlive?: (pid: number) => boolean
+  readonly inspectProcess?: (pid: number) => InspectedProcessInfo | null
+  readonly signalProcess?: (pid: number, signal: NodeJS.Signals) => void
   readonly probeEndpoint?: (ipcPath: string) => Promise<AppServerEndpointProbeResult>
   readonly waitForServerExit?: (pid: number | undefined, timeoutMs: number) => Promise<boolean>
   readonly waitForServerReady?: (
@@ -509,6 +522,217 @@ function defaultIsPidAlive(pid: number): boolean {
   }
 }
 
+const SUBREAPER_BASENAMES = new Set([
+  'init',
+  'systemd',
+  'launchd',
+  'tini',
+  'dumb-init',
+  's6-svscan',
+  'runsvdir',
+  'catatonit',
+  'docker-init'
+])
+
+function normalizeProcessBasename(raw: string): string {
+  return basename(raw.replace(/ \(deleted\)$/, '')).toLowerCase()
+}
+
+function canonicalizePath(targetPath: string): string {
+  const resolved = resolve(targetPath)
+  try {
+    return realpathSync(resolved)
+  } catch {
+    return resolved
+  }
+}
+
+function isAppServerBinaryName(raw: string): boolean {
+  const base = normalizeProcessBasename(raw)
+  return base === 'lody-app-server' || base === 'lody-app-server.exe'
+}
+
+function extractDataDirFromArgs(args: readonly string[]): string | null {
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i]
+    if (token === '--data-dir') {
+      return i + 1 < args.length ? args[i + 1]! : null
+    }
+    if (token.startsWith('--data-dir=')) {
+      return token.slice('--data-dir='.length) || null
+    }
+  }
+  return null
+}
+
+function hasDataDirInCommandLine(commandLine: string, candidate: string): boolean {
+  for (const prefix of [`--data-dir ${candidate}`, `--data-dir=${candidate}`]) {
+    let idx = commandLine.indexOf(prefix)
+    while (idx !== -1) {
+      const before = idx === 0 ? ' ' : commandLine[idx - 1]!
+      const afterIdx = idx + prefix.length
+      const after = afterIdx >= commandLine.length ? ' ' : commandLine[afterIdx]!
+      if (/\s/.test(before) && /\s/.test(after)) {
+        return true
+      }
+      idx = commandLine.indexOf(prefix, idx + 1)
+    }
+  }
+  return false
+}
+
+function hasTokenInCommandLine(commandLine: string, token: string): boolean {
+  let idx = commandLine.indexOf(token)
+  while (idx !== -1) {
+    const before = idx === 0 ? ' ' : commandLine[idx - 1]!
+    const afterIdx = idx + token.length
+    const after = afterIdx >= commandLine.length ? ' ' : commandLine[afterIdx]!
+    if (/\s/.test(before) && /\s/.test(after)) {
+      return true
+    }
+    idx = commandLine.indexOf(token, idx + 1)
+  }
+  return false
+}
+
+export function isConfirmedOrphanedDesktopAppServer(
+  info: InspectedProcessInfo | null,
+  expectedPid: number,
+  expectedDataDir: string,
+  currentPid: number,
+  isPidAliveFn: (pid: number) => boolean
+): boolean {
+  if (!info || !Number.isInteger(expectedPid) || expectedPid <= 0) return false
+  if (info.pid !== expectedPid || info.pid === currentPid) return false
+  if (!isAppServerBinaryName(info.executable)) return false
+
+  const expectedResolved = resolve(expectedDataDir)
+  const expectedCanonical = canonicalizePath(expectedDataDir)
+  if (info.args) {
+    if (
+      !info.args.includes('serve') ||
+      !info.args.includes('--host-secret-stdin') ||
+      !info.args.includes('--defer-agent-subsystem')
+    ) {
+      return false
+    }
+    const argDataDir = extractDataDirFromArgs(info.args)
+    if (!argDataDir) return false
+    const actualResolved = resolve(argDataDir)
+    const actualCanonical = canonicalizePath(argDataDir)
+    if (actualCanonical !== expectedCanonical && actualResolved !== expectedResolved) {
+      return false
+    }
+  } else if (info.commandLine) {
+    if (
+      !hasTokenInCommandLine(info.commandLine, 'serve') ||
+      !hasTokenInCommandLine(info.commandLine, '--host-secret-stdin') ||
+      !hasTokenInCommandLine(info.commandLine, '--defer-agent-subsystem')
+    ) {
+      return false
+    }
+    if (
+      !hasDataDirInCommandLine(info.commandLine, expectedDataDir) &&
+      !hasDataDirInCommandLine(info.commandLine, expectedResolved) &&
+      !hasDataDirInCommandLine(info.commandLine, expectedCanonical)
+    ) {
+      return false
+    }
+  } else {
+    return false
+  }
+
+  if (info.ppid === currentPid) return false
+  if (info.ppid === 1 || !isPidAliveFn(info.ppid)) return true
+  if (!info.parentName) return false
+  return SUBREAPER_BASENAMES.has(normalizeProcessBasename(info.parentName))
+}
+
+function readLinuxParentName(ppid: number): string | undefined {
+  try {
+    return readlinkSync(`/proc/${ppid}/exe`)
+  } catch {
+    try {
+      return readFileSync(`/proc/${ppid}/comm`, 'utf8').trim() || undefined
+    } catch {
+      return undefined
+    }
+  }
+}
+
+function defaultInspectProcess(pid: number): InspectedProcessInfo | null {
+  if (!Number.isInteger(pid) || pid <= 0) return null
+  if (process.platform === 'linux') {
+    try {
+      const status = readFileSync(`/proc/${pid}/status`, 'utf8')
+      const ppidMatch = /^PPid:\s+(\d+)$/m.exec(status)
+      if (!ppidMatch) return null
+      const ppid = Number(ppidMatch[1])
+      const rawCmdline = readFileSync(`/proc/${pid}/cmdline`)
+      const args = rawCmdline
+        .toString('utf8')
+        .split('\0')
+        .filter((part) => part.length > 0)
+      if (args.length === 0) return null
+      let executable = args[0]!
+      try {
+        executable = readlinkSync(`/proc/${pid}/exe`)
+      } catch {
+        // Fall back to argv[0] when /proc/<pid>/exe is unreadable.
+      }
+      const parentName = ppid > 1 ? readLinuxParentName(ppid) : undefined
+      return { pid, ppid, executable, args, ...(parentName ? { parentName } : {}) }
+    } catch {
+      return null
+    }
+  }
+  if (process.platform === 'darwin') {
+    try {
+      const ppidOut = execFileSync('ps', ['-o', 'ppid=', '-p', String(pid)], {
+        encoding: 'utf8',
+        timeout: 2_000
+      }).trim()
+      const ppid = Number(ppidOut)
+      if (!Number.isInteger(ppid) || ppid < 0) return null
+      const comm = execFileSync('ps', ['-o', 'comm=', '-p', String(pid)], {
+        encoding: 'utf8',
+        timeout: 2_000
+      }).trim()
+      const commandLine = execFileSync('ps', ['-o', 'args=', '-p', String(pid)], {
+        encoding: 'utf8',
+        timeout: 2_000
+      }).trim()
+      if (!comm || !commandLine) return null
+      let parentName: string | undefined
+      if (ppid > 1) {
+        try {
+          parentName =
+            execFileSync('ps', ['-o', 'comm=', '-p', String(ppid)], {
+              encoding: 'utf8',
+              timeout: 2_000
+            }).trim() || undefined
+        } catch {
+          parentName = undefined
+        }
+      }
+      return {
+        pid,
+        ppid,
+        executable: comm,
+        commandLine,
+        ...(parentName ? { parentName } : {})
+      }
+    } catch {
+      return null
+    }
+  }
+  return null
+}
+
+function defaultSignalProcess(pid: number, signal: NodeJS.Signals): void {
+  process.kill(pid, signal)
+}
+
 export class AppServerRuntime {
   private readonly getCutoverSwitch: () => AppServerCutoverSwitch
   private readonly discoverEndpoint: () => AppServerDesktopDiscoveryResult
@@ -524,6 +748,8 @@ export class AppServerRuntime {
   private readonly resetDaemonE2eeIdentity?: (message: LocalE2eeResetRequest) => Promise<unknown>
   private readonly outputBuffer: CliOutputEvent[] = []
   private readonly isPidAlive: (pid: number) => boolean
+  private readonly inspectProcess: (pid: number) => InspectedProcessInfo | null
+  private readonly signalProcess: (pid: number, signal: NodeJS.Signals) => void
   private readonly probeEndpoint: (ipcPath: string) => Promise<AppServerEndpointProbeResult>
   private readonly waitForServerExitFn?: (
     pid: number | undefined,
@@ -706,6 +932,8 @@ export class AppServerRuntime {
         return spawnedHandle
       })
     this.isPidAlive = options.isPidAlive ?? defaultIsPidAlive
+    this.inspectProcess = options.inspectProcess ?? defaultInspectProcess
+    this.signalProcess = options.signalProcess ?? defaultSignalProcess
     this.probeEndpoint = options.probeEndpoint ?? ((ipcPath) => probeAppServerEndpoint(ipcPath))
     this.waitForServerExitFn = options.waitForServerExit
     this.waitForServerReadyFn = options.waitForServerReady
@@ -2081,6 +2309,76 @@ export class AppServerRuntime {
     return latest
   }
 
+  private async reclaimOrphanedDesktopServer(
+    discovery: ReadyDiscovery,
+    pid: number,
+    gen: number
+  ): Promise<boolean> {
+    const info = this.inspectProcess(pid)
+    if (
+      !isConfirmedOrphanedDesktopAppServer(
+        info,
+        pid,
+        discovery.dataDir,
+        process.pid,
+        this.isPidAlive
+      )
+    ) {
+      this.logInfo(
+        '[app-server-runtime] live app-server without credentials is not a reclaimable desktop orphan',
+        {
+          pid,
+          ppid: info?.ppid ?? null,
+          dataDir: discovery.dataDir
+        }
+      )
+      return false
+    }
+    this.logWarn('[app-server-runtime] reclaiming orphaned desktop lody-app-server', {
+      pid,
+      ppid: info?.ppid ?? null,
+      dataDir: discovery.dataDir
+    })
+    try {
+      this.signalProcess(pid, 'SIGTERM')
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ESRCH') return true
+      this.logWarn('[app-server-runtime] failed to SIGTERM orphaned lody-app-server', err)
+      return false
+    }
+    let exited = await this.waitForOldServerExit(pid, this.shutdownHandoffTimeoutMs, gen)
+    if (this.startGeneration !== gen) return false
+    if (!exited) {
+      const recheck = this.inspectProcess(pid)
+      if (
+        !isConfirmedOrphanedDesktopAppServer(
+          recheck,
+          pid,
+          discovery.dataDir,
+          process.pid,
+          this.isPidAlive
+        )
+      ) {
+        return false
+      }
+      try {
+        this.signalProcess(pid, 'SIGKILL')
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === 'ESRCH') return true
+        this.logWarn('[app-server-runtime] failed to SIGKILL orphaned lody-app-server', err)
+        return false
+      }
+      exited = await this.waitForOldServerExit(pid, 2_000, gen)
+      if (this.startGeneration !== gen) return false
+    }
+    if (!exited) {
+      this.logWarn('[app-server-runtime] orphaned lody-app-server did not exit after SIGKILL', {
+        pid
+      })
+    }
+    return exited
+  }
+
   private async startInternal(gen: number): Promise<boolean> {
     const cutover = this.getCutoverSwitch()
     if (!cutover.enabled) {
@@ -2143,6 +2441,22 @@ export class AppServerRuntime {
             reason: probe.reason,
             endpoint: discovery.endpoint
           })
+        } else if (
+          probe.status === 'reachable' &&
+          !discovery.hostSecret &&
+          !discovery.uiToken &&
+          binaryPath &&
+          pid !== undefined
+        ) {
+          const reclaimed = await this.reclaimOrphanedDesktopServer(discovery, pid, gen)
+          if (this.startGeneration !== gen) return false
+          if (reclaimed) {
+            discovery = {
+              status: 'absent',
+              dataDir: discovery.dataDir,
+              metadataPath: discovery.metadataPath ?? getAppServerMetadataPath(discovery.dataDir)
+            }
+          }
         }
       }
     }
