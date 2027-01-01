@@ -301,7 +301,12 @@ impl Host {
                 SendMode::Steer { expected_turn_id } => PlaintextCloudSubmitMode::Steer {
                     expected_turn_id: expected_turn_id.0,
                 },
-                SendMode::Queue {} | SendMode::InterruptAndSend { .. } => {
+                SendMode::InterruptAndSend { expected_turn_id } => {
+                    PlaintextCloudSubmitMode::InterruptAndSend {
+                        expected_turn_id: expected_turn_id.0,
+                    }
+                }
+                SendMode::Queue {} => {
                     return Err(Error::Unsupported);
                 }
             };

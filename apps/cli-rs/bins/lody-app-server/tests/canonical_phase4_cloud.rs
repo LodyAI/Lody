@@ -887,6 +887,7 @@ async fn cloud_canonical_plaintext_full_lifecycle_live_watch_fence_and_cold_rest
                 ("id", json!("m_remote_a")),
                 ("ownerUserId", json!("cloud-user-1")),
                 ("name", json!("MacBook Pro")),
+                ("protocolCapabilities", json!({ "sessionHistory": 5 })),
             ],
         );
         add_doc(
@@ -1453,6 +1454,69 @@ async fn cloud_canonical_plaintext_full_lifecycle_live_watch_fence_and_cold_rest
         error_codes::UNAUTHORIZED,
         "unauthorized",
         "mismatched machine_id must be rejected on plaintext cloud turn/stop",
+    );
+
+    // 7b. input/submit interruptAndSend validates expected_turn_id and target machine,
+    //     and passes the unsupported + capability gates (offline fake has no remote Streams,
+    //     so `connected_write_context` fails closed with Unauthorized rather than Unsupported).
+    let interrupt_stale = ui
+        .request(
+            206,
+            METHOD_INPUT_SUBMIT,
+            serde_json::to_value(Submit {
+                target: Target {
+                    workspace_id: ws_plain.clone(),
+                    session_id: sid_roost.clone(),
+                    machine_id: MachineId("m_remote_a".to_owned()),
+                },
+                input_id: InputId("45454545-4545-4545-8545-454545454545".to_owned()),
+                text: "interrupt stale".to_owned(),
+                mode: SendMode::InterruptAndSend {
+                    expected_turn_id: TurnId(user_turn_1.to_owned()),
+                },
+                attachments: Vec::new(),
+                quotes: Vec::new(),
+                run_config: None,
+                create_session: None,
+            })
+            .expect("interrupt stale"),
+        )
+        .await;
+    assert_rpc_err(
+        &interrupt_stale,
+        error_codes::UNAUTHORIZED,
+        "unauthorized",
+        "offline fake backend must pass unsupported/capability gates and fail closed at connected_write_context",
+    );
+
+    let interrupt_wrong_machine = ui
+        .request(
+            207,
+            METHOD_INPUT_SUBMIT,
+            serde_json::to_value(Submit {
+                target: Target {
+                    workspace_id: ws_plain.clone(),
+                    session_id: sid_roost.clone(),
+                    machine_id: MachineId("m_remote_b".to_owned()),
+                },
+                input_id: InputId("46464646-4646-4646-8646-464646464646".to_owned()),
+                text: "interrupt wrong machine".to_owned(),
+                mode: SendMode::InterruptAndSend {
+                    expected_turn_id: TurnId(user_turn_1.to_owned()),
+                },
+                attachments: Vec::new(),
+                quotes: Vec::new(),
+                run_config: None,
+                create_session: None,
+            })
+            .expect("interrupt wrong machine"),
+        )
+        .await;
+    assert_rpc_err(
+        &interrupt_wrong_machine,
+        error_codes::UNAUTHORIZED,
+        "unauthorized",
+        "mismatched machine_id must be rejected on plaintext cloud interruptAndSend",
     );
 
     // 8. Unsupported Round-1 cloud queries & mutations fail honestly with Unsupported (-32005).

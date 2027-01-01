@@ -61,7 +61,7 @@ export function canUseCanonicalInputForSend(args: {
   if (args.creation || args.queue) return false;
   if (args.attachments && args.attachments.length > 0) return false;
   if (args.delivery.kind === 'guide') return true;
-  if (args.delivery.kind === 'dispatch' && !args.delivery.interruptTurnId) return true;
+  if (args.delivery.kind === 'dispatch') return true;
   return false;
 }
 

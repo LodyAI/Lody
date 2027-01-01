@@ -15,7 +15,10 @@ use crate::rpc::{
     load_session_meta_fields_cas, now_epoch_ms, now_iso,
     roost_access::{assert_roost_write_allowed, is_roost_session},
     roost_ops::{RoostUserTurnLookup, lookup_roost_user_turn},
-    roost_write::{RoostSendTurnContext, meta_fields_mark_turn_retired, send_roost_direct_turn},
+    roost_write::{
+        RoostSendTurnContext, meta_fields_mark_turn_retired, send_roost_direct_turn,
+        send_roost_direct_turn_interrupting,
+    },
 };
 use lody_mobile_projection::{SendTurnResult, validate_uuid_like};
 use lody_ports::{
@@ -31,6 +34,7 @@ use std::sync::Arc;
 pub enum PlaintextCloudSubmitMode {
     Send,
     Steer { expected_turn_id: String },
+    InterruptAndSend { expected_turn_id: String },
 }
 
 /// Receipt verdict for a plaintext cloud Roost user turn lookup.
@@ -239,6 +243,21 @@ impl DesktopWindow {
                 "invalid cloud canonical input",
             ));
         }
+        if let PlaintextCloudSubmitMode::InterruptAndSend {
+            ref expected_turn_id,
+        }
+        | PlaintextCloudSubmitMode::Steer {
+            ref expected_turn_id,
+        } = mode
+            && (expected_turn_id.trim().is_empty()
+                || expected_turn_id.len() > 256
+                || expected_turn_id == input_id)
+        {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "invalid expected_turn_id",
+            ));
+        }
         self.next_plaintext_cloud_verify(ws, user).await?;
         let runtime = self.runtime();
         if runtime.workspace_read_only_for(ws) {
@@ -287,6 +306,15 @@ impl DesktopWindow {
             PlaintextCloudSubmitMode::Send => Box::pin(send_roost_direct_turn(ctx)).await,
             PlaintextCloudSubmitMode::Steer { expected_turn_id } => {
                 Box::pin(send_roost_guide_turn(ctx, &expected_turn_id)).await
+            }
+            PlaintextCloudSubmitMode::InterruptAndSend { expected_turn_id } => {
+                if active_processing_turn(&fields) != Some(expected_turn_id.as_str()) {
+                    return Ok(SendTurnResult::NotSent {
+                        id: Some(input_id.to_owned()),
+                        reason: "stale_turn".to_owned(),
+                    });
+                }
+                Box::pin(send_roost_direct_turn_interrupting(ctx, &expected_turn_id)).await
             }
         }
     }
