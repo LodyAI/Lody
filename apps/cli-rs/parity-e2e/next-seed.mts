@@ -612,6 +612,84 @@ async function main(): Promise<void> {
         ]);
         continue;
       }
+      if (sid === 'next-session-57') {
+        const tsUser = isoAt(BASE_TIME_MS + i * 60_000 + 10_000);
+        const tsAsst = isoAt(BASE_TIME_MS + i * 60_000 + 20_000);
+        await copyHistoryBatch(scoped, sid, [
+          {
+            ...buildTextEntry('msg-0000', 'user', 'Run full UI parity audit', tsUser, scoped.userId),
+            author: {
+              v: 1,
+              kind: 'external',
+              source: 'github',
+              label: 'ParityBot',
+            },
+          },
+          {
+            id: 'msg-0001',
+            role: 'assistant',
+            userTurnId: 'msg-0000',
+            timestamp: tsAsst,
+            finished: true,
+            status: 'handled',
+            modelInfo: { modelId: 'claude-opus-4-6', name: 'Claude Opus 4.6' },
+            tokenUsage: {
+              inputTokens: 1200,
+              outputTokens: 350,
+              cacheReadInputTokens: 900,
+              cacheCreationInputTokens: 180,
+              reasoningOutputTokens: 140,
+            },
+            fileDiff: [{ filePath: 'src/parity.rs', add: 5, del: 1, status: 'modified' }],
+            items: [
+              {
+                type: 'tool_call',
+                toolCallId: 'tc-parity-exec',
+                title: 'Run parity check',
+                kind: 'execute',
+                status: 'completed',
+                toolName: 'Bash',
+                rawInput: { command: 'cargo test --parity' },
+                rawOutput: { exitCode: 0, stdout: 'PARITY_STDOUT_OK' },
+                locations: [{ path: 'src/parity.rs', line: 7 }],
+                content: [
+                  { type: 'terminal_command', command: 'cargo', args: ['test', '--parity'] },
+                  {
+                    type: 'terminal_output',
+                    output: 'PARITY_STDOUT_OK',
+                    exitStatus: { exitCode: 0 },
+                  },
+                ],
+                permissionRequest: {
+                  requestId: 'req-parity-resolved',
+                  options: [
+                    { optionId: 'allow_once', name: 'Allow Parity Once', kind: 'allow_once' },
+                  ],
+                  outcome: { outcome: 'selected', optionId: 'allow_once' },
+                },
+              },
+              {
+                type: 'subagent_task',
+                taskId: 'task-parity-1',
+                status: 'completed',
+                description: 'Audit parity diff',
+                summary: 'Parity subagent clean',
+                run: {
+                  sessionId: 's-sub-parity',
+                  snapshot: { status: 'completed' },
+                  items: [{ type: 'text', text: 'Subagent check passed' }],
+                },
+              },
+              {
+                type: 'text',
+                text: 'Parity reply text',
+                messagePhase: 'final_answer',
+              },
+            ],
+          },
+        ]);
+        continue;
+      }
       await copyHistoryBatch(scoped, sid, [
         buildTextEntry(
           'msg-0000',

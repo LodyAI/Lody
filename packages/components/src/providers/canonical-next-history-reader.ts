@@ -32,7 +32,7 @@ const DEFAULT_INITIAL_WATCH_ROWS = 24;
 const HARD_MAX_DIRECTORY_PAGE_LIMIT = 128;
 const DEFAULT_MAX_BYTES = 65_536;
 const DEFAULT_MAX_CONCURRENCY = 8;
-const MAX_HYDRATE_RANGE_CHUNKS = 4;
+const MAX_HYDRATE_RANGE_CHUNKS = 64;
 
 const VALID_ROLES = new Set<SessionTurnRole>(['user', 'assistant', 'system']);
 const VALID_STATUSES = new Set<SessionTurnStatus>([
@@ -73,10 +73,14 @@ export interface NextTurnSummaryDetail {
   readonly hasSubagentTask?: boolean | null;
   readonly userId?: string | null;
   readonly authorName?: string | null;
+  readonly authorKind?: string | null;
   readonly modelId?: string | null;
   readonly modelName?: string | null;
   readonly inputTokens?: number | null;
   readonly outputTokens?: number | null;
+  readonly cacheReadInputTokens?: number | null;
+  readonly cacheCreationInputTokens?: number | null;
+  readonly reasoningOutputTokens?: number | null;
   readonly fileDiffCount: number;
   readonly fileDiffAdd: number;
   readonly fileDiffDel: number;
@@ -84,6 +88,7 @@ export interface NextTurnSummaryDetail {
   readonly agentRoleId?: string | null;
   readonly modeId?: string | null;
   readonly deliveryKind?: string | null;
+  readonly hasTurnMetadata?: boolean | null;
   readonly truncated?: boolean | null;
 }
 
@@ -340,22 +345,58 @@ const buildModelInfo = (detail: NextTurnSummaryDetail): ModelInfo | undefined =>
 };
 
 const buildTokenUsage = (detail: NextTurnSummaryDetail): SessionTurnTokenUsage | undefined => {
-  const hasInput = finiteNumber(detail.inputTokens) !== undefined;
-  const hasOutput = finiteNumber(detail.outputTokens) !== undefined;
-  if (!hasInput && !hasOutput) return undefined;
+  const hasAny =
+    finiteNumber(detail.inputTokens) !== undefined ||
+    finiteNumber(detail.outputTokens) !== undefined ||
+    finiteNumber(detail.cacheReadInputTokens) !== undefined ||
+    finiteNumber(detail.cacheCreationInputTokens) !== undefined ||
+    finiteNumber(detail.reasoningOutputTokens) !== undefined;
+  if (!hasAny) return undefined;
   return {
     inputTokens: nonNegativeInt(detail.inputTokens),
     outputTokens: nonNegativeInt(detail.outputTokens),
-    cacheReadInputTokens: 0,
-    cacheCreationInputTokens: 0,
-    reasoningOutputTokens: 0,
+    cacheReadInputTokens: nonNegativeInt(detail.cacheReadInputTokens),
+    cacheCreationInputTokens: nonNegativeInt(detail.cacheCreationInputTokens),
+    reasoningOutputTokens: nonNegativeInt(detail.reasoningOutputTokens),
   };
+};
+
+const parseCanonicalAuthor = (raw: unknown): MessageAuthor | undefined => {
+  if (!isRecord(raw) || raw.v !== 1 || typeof raw.kind !== 'string') return undefined;
+  switch (raw.kind) {
+    case 'human': {
+      const userId = nonEmptyString(raw.userId);
+      if (!userId) return undefined;
+      const name = nonEmptyString(raw.name);
+      return { v: 1, kind: 'human', userId, ...(name ? { name } : {}) };
+    }
+    case 'agent': {
+      const sessionId = nonEmptyString(raw.sessionId);
+      const turnId = nonEmptyString(raw.turnId);
+      const name = nonEmptyString(raw.name);
+      if (!sessionId || !turnId || !name) return undefined;
+      return raw as MessageAuthor;
+    }
+    case 'external': {
+      const source = nonEmptyString(raw.source);
+      if (!source) return undefined;
+      return raw as MessageAuthor;
+    }
+    case 'system':
+      return { v: 1, kind: 'system' };
+    default:
+      return undefined;
+  }
 };
 
 const buildAuthor = (
   detail: NextTurnSummaryDetail,
-  role: SessionTurnRole
+  role: SessionTurnRole,
+  metadataAuthor?: unknown
 ): MessageAuthor | undefined => {
+  const parsed = parseCanonicalAuthor(metadataAuthor);
+  if (parsed) return parsed;
+  if (detail.authorKind === 'system') return { v: 1, kind: 'system' };
   if (role !== 'user') return undefined;
   const userId = nonEmptyString(detail.userId);
   if (!userId) return undefined;
@@ -474,6 +515,43 @@ const parseJsonSafe = (raw: string): unknown => {
   }
 };
 
+const copyPresentProps = (
+  target: Record<string, unknown>,
+  source: Record<string, unknown>,
+  keys: readonly string[]
+) => {
+  for (const key of keys) {
+    const val = source[key];
+    if (val !== undefined && val !== null) target[key] = val;
+  }
+};
+
+const normalizeCanonicalImagePayload = (
+  raw: Record<string, unknown>,
+  fallbackId: string
+): Record<string, unknown> => {
+  const imageId = nonEmptyString(raw.imageId) ?? nonEmptyString(raw.id) ?? fallbackId;
+  const mimeType = nonEmptyString(raw.mimeType) ?? 'image/png';
+  const sizeBytes = nonNegativeInt(raw.sizeBytes);
+  const fileName = nonEmptyString(raw.fileName) ?? nonEmptyString(raw.name);
+  const out: Record<string, unknown> = {
+    imageId,
+    mimeType,
+    sizeBytes,
+    ...(fileName ? { fileName } : {}),
+  };
+  copyPresentProps(out, raw, [
+    'width',
+    'height',
+    'transport',
+    'machineId',
+    'localImageId',
+    'encryption',
+    'storageSessionId',
+  ]);
+  return out;
+};
+
 const normalizeCanonicalBlock = (
   raw: unknown,
   fallbackIndex: number,
@@ -485,8 +563,17 @@ const normalizeCanonicalBlock = (
   if (!kind) return null;
   const index = finiteNumber(raw.index) ?? fallbackIndex;
   switch (kind) {
-    case 'markdown':
-      return { type: 'text', text: typeof raw.text === 'string' ? raw.text : '' };
+    case 'markdown': {
+      const out: Record<string, unknown> = {
+        type: 'text',
+        text: typeof raw.text === 'string' ? raw.text : '',
+      };
+      if (raw.messagePhase === 'commentary' || raw.messagePhase === 'final_answer') {
+        out.messagePhase = raw.messagePhase;
+      }
+      if (Array.isArray(raw.spans)) out.spans = raw.spans;
+      return out;
+    }
     case 'thought':
       return { type: 'thought', text: typeof raw.text === 'string' ? raw.text : '' };
     case 'toolCall': {
@@ -494,13 +581,52 @@ const normalizeCanonicalBlock = (
       const title = nonEmptyString(raw.title);
       const status = nonEmptyString(raw.status) ?? 'completed';
       const toolKind = nonEmptyString(raw.toolKind);
-      return {
+      const out: Record<string, unknown> = {
         type: 'tool_call',
         toolCallId,
         status,
         ...(title ? { title } : {}),
         ...(toolKind ? { kind: toolKind } : {}),
       };
+      copyPresentProps(out, raw, [
+        'permissionRequest',
+        'content',
+        'locations',
+        'rawInput',
+        'rawOutput',
+        '_meta',
+        'activityKind',
+        'toolName',
+        'schedulingTimeZone',
+        'recordedAtMs',
+        'startedAtMs',
+        'endedAtMs',
+      ]);
+      return out;
+    }
+    case 'permission': {
+      const requestId = nonEmptyString(raw.id) ?? nonEmptyString(raw.requestId);
+      if (!requestId) return null;
+      const toolCallId = nonEmptyString(raw.toolCallId) ?? `perm-${requestId}`;
+      const title = nonEmptyString(raw.title);
+      const status = nonEmptyString(raw.status) ?? 'pending';
+      const toolKind = nonEmptyString(raw.toolKind);
+      const permissionRequest: Record<string, unknown> = {
+        requestId,
+        options: Array.isArray(raw.options) ? raw.options : [],
+      };
+      if (isRecord(raw._meta)) permissionRequest._meta = raw._meta;
+      if (isRecord(raw.outcome)) permissionRequest.outcome = raw.outcome;
+      const out: Record<string, unknown> = {
+        type: 'tool_call',
+        toolCallId,
+        status,
+        ...(title ? { title } : {}),
+        ...(toolKind ? { kind: toolKind } : {}),
+        permissionRequest,
+      };
+      copyPresentProps(out, raw, ['content', 'locations', 'rawInput']);
+      return out;
     }
     case 'media': {
       const mediaKind = nonEmptyString(raw.mediaKind) ?? 'file';
@@ -512,10 +638,7 @@ const normalizeCanonicalBlock = (
       if (mediaKind === 'image') {
         return {
           type: 'image',
-          imageId: nonEmptyString(raw.id) ?? `media-${index}`,
-          mimeType,
-          sizeBytes,
-          ...(name ? { fileName: name } : {}),
+          ...normalizeCanonicalImagePayload(raw, `media-${index}`),
         };
       }
       const transport = raw.transport === 'local' ? 'local' : 'r2';
@@ -527,7 +650,7 @@ const normalizeCanonicalBlock = (
           : undefined) ??
         finiteNumber(timestampMs) ??
         0;
-      return {
+      const out: Record<string, unknown> = {
         type: 'file',
         fileId: nonEmptyString(raw.id) ?? `media-${index}`,
         fileName: name,
@@ -539,7 +662,24 @@ const normalizeCanonicalBlock = (
         ...(machineId ? { machineId } : {}),
         uploadedAt,
       };
+      copyPresentProps(out, raw, ['sourcePath', 'encryption', 'storageSessionId']);
+      return out;
     }
+    case 'image_group': {
+      if (!Array.isArray(raw.images)) return null;
+      const images: Record<string, unknown>[] = [];
+      for (let imgIdx = 0; imgIdx < raw.images.length; imgIdx += 1) {
+        const entry = raw.images[imgIdx];
+        if (!isRecord(entry)) continue;
+        images.push(normalizeCanonicalImagePayload(entry, `media-${index}-${imgIdx}`));
+      }
+      return images.length > 0 ? { type: 'image_group', images } : null;
+    }
+    case 'plan':
+      return {
+        type: 'plan',
+        entries: Array.isArray(raw.entries) ? raw.entries : [],
+      };
     case 'proposed_plan': {
       const turnId = nonEmptyString(raw.turnId);
       const markdown = typeof raw.markdown === 'string' ? raw.markdown : undefined;
@@ -558,35 +698,83 @@ const normalizeCanonicalBlock = (
       const objective = typeof raw.objective === 'string' ? raw.objective : undefined;
       const status = nonEmptyString(raw.status);
       if (!threadId || objective === undefined || !status) return null;
-      return {
+      const out: Record<string, unknown> = {
         type: 'goal',
         threadId,
         objective,
         status,
       };
+      copyPresentProps(out, raw, [
+        'turnId',
+        'tokenBudget',
+        'tokensUsed',
+        'timeUsedSeconds',
+        'createdAt',
+        'updatedAt',
+      ]);
+      return out;
     }
     case 'system_notice': {
       const name = nonEmptyString(raw.name);
       if (!name) return null;
-      return {
+      const out: Record<string, unknown> = {
         type: 'system_notice',
         name,
         ...(typeof raw.text === 'string' ? { text: raw.text } : {}),
       };
+      if (isRecord(raw.meta)) out.meta = raw.meta;
+      return out;
     }
     case 'subagent_task': {
       const taskId = nonEmptyString(raw.taskId) ?? nonEmptyString(raw.id) ?? `subagent-${index}`;
       const status = nonEmptyString(raw.status) ?? 'completed';
       const title = nonEmptyString(raw.title);
-      return {
+      const sessionId = nonEmptyString(raw.sessionId);
+      const out: Record<string, unknown> = {
         type: 'subagent_task',
         taskId,
         status,
         ...(title ? { title } : {}),
+        ...(sessionId ? { sessionId } : {}),
       };
+      copyPresentProps(out, raw, [
+        'run',
+        'taskKind',
+        'actor',
+        'parentTaskId',
+        'modelId',
+        'startedAtEpochSeconds',
+        'endedAtEpochSeconds',
+        'event',
+        'toolUseId',
+        'subagentType',
+        'taskType',
+        'workflowName',
+        'description',
+        'summary',
+        'rawStatus',
+        'usage',
+        'lastToolName',
+        'isBackgrounded',
+        'error',
+        'skipTranscript',
+        'hasOutputFile',
+      ]);
+      return out;
     }
-    default:
-      return null;
+    default: {
+      if (isRecord(raw.block) && typeof raw.block.type === 'string') {
+        return raw.block;
+      }
+      const rest: Record<string, unknown> = {};
+      let hasExtra = false;
+      for (const [k, v] of Object.entries(raw)) {
+        if (k === 'index' || k === 'kind') continue;
+        rest[k] = v;
+        hasExtra = true;
+      }
+      return hasExtra ? { ...rest, type: kind } : null;
+    }
   }
 };
 
@@ -632,18 +820,31 @@ const parseFileDiffsPayload = (raw: string): unknown[] | undefined => {
   const parsed = parseJsonSafe(raw);
   if (!Array.isArray(parsed)) return undefined;
   return parsed.map((entry) => {
-    if (!isRecord(entry) || typeof entry.filePath === 'string') return entry;
-    const filePath = nonEmptyString(entry.path);
+    if (!isRecord(entry)) return entry;
+    const filePath = nonEmptyString(entry.filePath) ?? nonEmptyString(entry.path);
     if (!filePath) return entry;
-    const add = finiteNumber(entry.additions) ?? finiteNumber(entry.add) ?? 0;
-    const del = finiteNumber(entry.deletions) ?? finiteNumber(entry.del) ?? 0;
-    return {
+    const add = finiteNumber(entry.add) ?? finiteNumber(entry.additions) ?? 0;
+    const del = finiteNumber(entry.del) ?? finiteNumber(entry.deletions) ?? 0;
+    const out: Record<string, unknown> = {
       filePath,
       add,
       del,
-      ...(typeof entry.status === 'string' ? { status: entry.status } : {}),
-      ...(typeof entry.patch === 'string' ? { patch: entry.patch } : {}),
     };
+    copyPresentProps(out, entry, [
+      'status',
+      'patch',
+      'oldPath',
+      'newPath',
+      'binary',
+      'isBinary',
+      'isNew',
+      'isDeleted',
+      'isRenamed',
+      'hunks',
+      'beforeHash',
+      'afterHash',
+    ]);
+    return out;
   });
 };
 
@@ -1298,12 +1499,18 @@ export function createCanonicalNextHistoryReader(
     const itemCount = effectiveItemCount(detail);
     const planCount = nonNegativeInt(detail.planCount);
     const fileDiffCount = nonNegativeInt(detail.fileDiffCount);
+    const needsTurnMetadata =
+      detail.hasTurnMetadata === true ||
+      (typeof detail.authorKind === 'string' &&
+        detail.authorKind.length > 0 &&
+        detail.authorKind !== 'human');
 
     let blocksRaw: string | undefined;
     let planRaw: string | undefined;
     let fileDiffsRaw: string | undefined;
+    let userInputRaw: string | undefined;
     try {
-      [blocksRaw, planRaw, fileDiffsRaw] = await Promise.all([
+      [blocksRaw, planRaw, fileDiffsRaw, userInputRaw] = await Promise.all([
         itemCount > 0
           ? readBoundedFieldText(
               row.id,
@@ -1325,6 +1532,14 @@ export function createCanonicalNextHistoryReader(
               row.id,
               row.version,
               { kind: 'fileDiffs' },
+              { propagateStale: allowStaleRetry }
+            )
+          : Promise.resolve(undefined),
+        needsTurnMetadata
+          ? readBoundedFieldText(
+              row.id,
+              row.version,
+              { kind: 'userInput' },
               { propagateStale: allowStaleRetry }
             )
           : Promise.resolve(undefined),
@@ -1352,6 +1567,8 @@ export function createCanonicalNextHistoryReader(
 
     const plan = planRaw !== undefined ? parsePlanPayload(planRaw) : undefined;
     const fileDiff = fileDiffsRaw !== undefined ? (parseFileDiffsPayload(fileDiffsRaw) ?? []) : [];
+    const parsedMeta = userInputRaw !== undefined ? parseJsonSafe(userInputRaw) : undefined;
+    const turnMeta = isRecord(parsedMeta) ? parsedMeta : undefined;
 
     const status = normalizeStatus(detail.status);
     const cancellationReason = normalizeCancellationReason(detail.cancellationReason);
@@ -1361,10 +1578,18 @@ export function createCanonicalNextHistoryReader(
     const endedAt = finiteNumber(detail.endedAtMs);
     const permissionWaitMs = finiteNumber(detail.permissionWaitMs);
     const userId = nonEmptyString(detail.userId);
-    const author = buildAuthor(detail, role);
+    const author = buildAuthor(detail, role, turnMeta?.author);
     const modelInfo = buildModelInfo(detail);
     const tokenUsage = buildTokenUsage(detail);
-    const inputConfig = role === 'user' ? buildSummaryInputConfig(detail) : undefined;
+    const summaryInputConfig = role === 'user' ? buildSummaryInputConfig(detail) : undefined;
+    const metaInputConfig =
+      role === 'user' && isRecord(turnMeta?.inputConfig) ? turnMeta.inputConfig : undefined;
+    const inputConfig =
+      summaryInputConfig || metaInputConfig
+        ? { ...(summaryInputConfig ?? {}), ...(metaInputConfig ?? {}) }
+        : undefined;
+    const sendStatus = turnMeta?.sendStatus === 'timeout' ? 'timeout' : undefined;
+    const threadRoots = nonEmptyString(turnMeta?.threadRoots);
 
     const turn: SessionTurn = {
       id: row.id,
@@ -1379,6 +1604,9 @@ export function createCanonicalNextHistoryReader(
       ...(author ? { author } : {}),
       ...(modelInfo ? { modelInfo } : {}),
       ...(tokenUsage ? { tokenUsage } : {}),
+      ...(turnMeta?.scheduleRun !== undefined ? { scheduleRun: turnMeta.scheduleRun } : {}),
+      ...(turnMeta?.derivedFrom !== undefined ? { derivedFrom: turnMeta.derivedFrom } : {}),
+      ...(typeof turnMeta?.queuedInput === 'boolean' ? { queuedInput: turnMeta.queuedInput } : {}),
       fileDiff,
       ...(status ? { status } : {}),
       ...(cancellationReason ? { cancellationReason } : {}),
@@ -1386,7 +1614,9 @@ export function createCanonicalNextHistoryReader(
       ...(startedAt !== undefined ? { startedAt } : {}),
       ...(endedAt !== undefined ? { endedAt } : {}),
       ...(permissionWaitMs !== undefined ? { permissionWaitMs } : {}),
+      ...(threadRoots ? { threadRoots } : {}),
       ...(typeof detail.finished === 'boolean' ? { finished: detail.finished } : {}),
+      ...(sendStatus ? { sendStatus } : {}),
     };
     return { state: 'ready', turn };
   };
@@ -1428,17 +1658,14 @@ export function createCanonicalNextHistoryReader(
       assertAlive();
       if (!row) return undefined;
       try {
-        const result = await callReadRange({
-          workspaceId,
-          sessionId,
-          id: turnId,
-          version: row.version,
-          field: { kind: 'subagentRun', sessionId: subagentSessionId, runId },
-          start: { offset: 0 },
-          bytes: maxBytes,
+        const raw = await readBoundedFieldText(turnId, row.version, {
+          kind: 'subagentRun',
+          sessionId: subagentSessionId,
+          runId,
         });
         assertAlive();
-        const parsed = parseJsonSafe(result.data);
+        if (raw === undefined) return undefined;
+        const parsed = parseJsonSafe(raw);
         return isRecord(parsed) ? (parsed as SessionSubagentRun) : undefined;
       } catch (error) {
         if (invalidated) throw invalidatedError(invalidationReason);
