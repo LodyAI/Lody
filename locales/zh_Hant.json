@@ -11172,5 +11172,11 @@
   "inbox.bot.checksRunning": "檢查執行中",
   "inbox.bot.filesChanged": "{{count}} 個檔案",
   "inbox.bot.linesCount": "{{count}} 行",
-  "inbox.bot.pagesCount": "{{count}} 頁"
+  "inbox.bot.pagesCount": "{{count}} 頁",
+  "inbox.bot.kindApproval": "審批",
+  "inbox.bot.kindFreeform": "跟進",
+  "inbox.bot.approve": "核准",
+  "inbox.bot.done": "完成",
+  "inbox.bot.approvePr": "核准 PR",
+  "inbox.bot.mergePr": "合併 PR"
 }

@@ -629,6 +629,13 @@ export function createAgentInboxCardDoc(input: CreateAgentInboxCardInput): BotIn
   );
   const priority = input.priority ?? 0;
   assertPriority(priority);
+  const urgency = input.urgency ?? 'important';
+  if (input.kind === 'fyi') {
+    assertValid(
+      urgency !== 'low',
+      'fyi cards must never use low urgency; omit routine status updates'
+    );
+  }
   const status = input.status ?? 'active';
   const options = normalizeOptions(input.options, input.kind, true);
   if (input.kind === 'decision') {
@@ -783,7 +790,15 @@ export function applyAgentInboxMutation(
     next.priority = patch.priority;
   }
   if (patch.isBlocking !== undefined) next.isBlocking = patch.isBlocking;
-  if (patch.urgency !== undefined) next.urgency = patch.urgency;
+  if (patch.urgency !== undefined) {
+    if (existing.kind === 'fyi') {
+      assertValid(
+        patch.urgency !== 'low',
+        'fyi cards must never use low urgency; omit routine status updates'
+      );
+    }
+    next.urgency = patch.urgency;
+  }
   if (patch.effort !== undefined) {
     if (patch.effort === null) delete next.effort;
     else next.effort = patch.effort;

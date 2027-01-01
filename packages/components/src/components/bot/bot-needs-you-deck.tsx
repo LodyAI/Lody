@@ -939,6 +939,22 @@ function KindMeta({ kind }: { kind: BotInboxCardDoc['kind'] }) {
       </span>
     );
   }
+  if (kind === 'approval') {
+    return (
+      <span {...stylex.props(styles.kindLabel)}>
+        <CheckCircle2 size={13} aria-hidden="true" />
+        <span>{t('inbox.bot.kindApproval', 'Approval')}</span>
+      </span>
+    );
+  }
+  if (kind === 'freeform') {
+    return (
+      <span {...stylex.props(styles.kindLabel)}>
+        <MessageSquare size={13} aria-hidden="true" />
+        <span>{t('inbox.bot.kindFreeform', 'Follow-up')}</span>
+      </span>
+    );
+  }
   return (
     <span {...stylex.props(styles.kindLabel)}>
       <ClipboardList size={13} aria-hidden="true" />
@@ -1018,6 +1034,21 @@ function DeckPrSubjectCard({
           ) : null}
           {livePr?.baseRef || item.subject?.base ? (
             <span>{`→ ${livePr?.baseRef || item.subject!.base}`}</span>
+          ) : null}
+          {!hasConflict && item.subject?.actions?.includes('approve_pr') ? (
+            <span {...stylex.props(styles.effortBadge)}>
+              {t('inbox.bot.approvePr', 'Approve PR')}
+            </span>
+          ) : null}
+          {!hasConflict && item.subject?.actions?.includes('merge') ? (
+            <span {...stylex.props(styles.effortBadge)}>{t('inbox.bot.mergePr', 'Merge PR')}</span>
+          ) : null}
+          {!livePr && item.subject?.lineCount !== undefined ? (
+            <span>
+              {t('inbox.bot.linesCount', '{{count}} lines', {
+                count: item.subject.lineCount,
+              })}
+            </span>
           ) : null}
         </span>
         {livePr || (checkRuns && checkRuns.total > 0) ? (
@@ -2087,6 +2118,83 @@ export function BotNeedsYouDeck({
                   </button>
                 ) : null}
 
+                {activeBucket === 'active' && item.kind === 'approval' && !permissionRef ? (
+                  <button
+                    ref={primaryRef}
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      const opt = item.options?.[0];
+                      if (collabRequestId) {
+                        void runCollab(item, opt?.id ?? 'approve');
+                        return;
+                      }
+                      const label =
+                        item.subject?.approvalLabel ||
+                        opt?.label ||
+                        t('inbox.bot.approve', 'Approve');
+                      void runAction(item, {
+                        kind: 'resolve',
+                        cardId: item.id,
+                        ...(opt?.id ? { optionId: opt.id } : {}),
+                        note: label,
+                      });
+                    }}
+                    {...stylex.props(styles.primaryPill)}
+                  >
+                    {item.subject?.approvalLabel ||
+                      item.options?.[0]?.label ||
+                      t('inbox.bot.approve', 'Approve')}
+                  </button>
+                ) : null}
+
+                {activeBucket === 'active' &&
+                (item.kind === 'freeform' ||
+                  item.kind === 'review_ready' ||
+                  item.kind === 'handoff' ||
+                  item.kind === 'next_step') ? (
+                  item.options && item.options.length > 0 ? (
+                    item.options.slice(0, 3).map((opt, idx, arr) => {
+                      const isPrimary = idx === arr.length - 1;
+                      return (
+                        <button
+                          key={opt.id}
+                          ref={isPrimary ? primaryRef : undefined}
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            void runAction(item, {
+                              kind: 'resolve',
+                              cardId: item.id,
+                              optionId: opt.id,
+                              note: opt.label,
+                            })
+                          }
+                          {...stylex.props(isPrimary ? styles.primaryPill : styles.secondaryPill)}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })
+                  ) : (
+                    <button
+                      ref={primaryRef}
+                      type="button"
+                      disabled={busy}
+                      onClick={() =>
+                        void runAction(item, {
+                          kind: 'resolve',
+                          cardId: item.id,
+                          note: t('inbox.bot.done', 'Done'),
+                        })
+                      }
+                      {...stylex.props(styles.primaryPill)}
+                    >
+                      {t('inbox.bot.done', 'Done')}
+                    </button>
+                  )
+                ) : null}
+
                 {activeBucket === 'active' && item.kind === 'fyi' && genericSettleAllowed ? (
                   <button
                     ref={primaryRef}
@@ -2106,7 +2214,13 @@ export function BotNeedsYouDeck({
                     onClick={() => void openExternalUrl(prUrl)}
                     {...stylex.props(styles.primaryPill)}
                   >
-                    <span>{t('inbox.bot.openPr', 'View PR')}</span>
+                    <span>
+                      {item.subject?.actions?.includes('merge')
+                        ? t('inbox.bot.mergePr', 'Merge PR')
+                        : item.subject?.actions?.includes('approve_pr')
+                          ? t('inbox.bot.approvePr', 'Approve PR')
+                          : t('inbox.bot.openPr', 'View PR')}
+                    </span>
                   </button>
                 ) : null}
               </footer>

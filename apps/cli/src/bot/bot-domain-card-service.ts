@@ -3,9 +3,11 @@ import {
   BOT_INBOX_CARD_VERSION,
   buildPermissionSubjectRef,
   buildPrSubjectRef,
+  escalateInboxEffort,
   getServerNow,
   normalizeBotInboxCardDoc,
   type BotInboxCardDoc,
+  type BotInboxEffort,
   type MachineId,
   type SessionId,
   type WorkspaceId,
@@ -101,13 +103,48 @@ export class BotDomainCardService {
     prUrl: string;
     title?: string;
     summary?: string;
+    details?: string;
     headSha?: string;
     base?: string;
     mergeMethod?: 'merge' | 'squash' | 'rebase';
+    actions?: readonly ('approve_pr' | 'merge')[];
+    lineCount?: number;
+    effort?: BotInboxEffort;
+    mergeable?: boolean | null;
+    mergeableState?: string;
   }): Promise<BotInboxCardDoc | undefined> {
     const now = this.now();
     const id = prCardId(args.sessionId, args.prUrl);
     const subjectRef = buildPrSubjectRef(args.sessionId, args.prUrl);
+    const hasConflict = args.mergeable === false || args.mergeableState === 'dirty';
+    const rawActions = args.actions ? [...new Set(args.actions)] : undefined;
+    const effectiveActions = rawActions
+      ? hasConflict
+        ? rawActions.filter((action) => action !== 'merge')
+        : rawActions
+      : undefined;
+    const subject = {
+      kind: 'pr' as const,
+      url: args.prUrl.trim(),
+      ...(args.title?.trim() ? { approvalLabel: args.title.trim().slice(0, 80) } : {}),
+      ...(args.headSha ? { headSha: args.headSha } : {}),
+      ...(args.base ? { base: args.base } : {}),
+      ...(args.mergeMethod ? { mergeMethod: args.mergeMethod } : {}),
+      ...(effectiveActions && effectiveActions.length > 0 ? { actions: effectiveActions } : {}),
+      ...(args.lineCount !== undefined && Number.isFinite(args.lineCount) && args.lineCount >= 0
+        ? { lineCount: Math.floor(args.lineCount) }
+        : {}),
+    };
+    const effort = escalateInboxEffort({
+      kind: 'pr_gate',
+      effort: args.effort,
+      subject,
+    });
+    const summary =
+      args.summary?.trim() ||
+      (hasConflict
+        ? 'Branch has merge conflicts. Rebase and re-run checks before merging.'
+        : 'Review the pull request before merging');
     const raw = {
       v: BOT_INBOX_CARD_VERSION,
       id,
@@ -118,20 +155,15 @@ export class BotDomainCardService {
       status: 'active',
       priority: 5,
       isBlocking: true,
-      urgency: 'important',
+      urgency: hasConflict ? 'blocking' : 'important',
+      ...(effort ? { effort } : {}),
       engagementSource: 'auto',
       engagedAt: now,
       title: args.title?.trim() || 'Pull request ready',
-      summary: args.summary?.trim() || 'Review the pull request before merging',
+      summary,
+      ...(args.details?.trim() ? { details: args.details.trim() } : {}),
       subjectRef,
-      subject: {
-        kind: 'pr',
-        url: args.prUrl.trim(),
-        ...(args.title?.trim() ? { approvalLabel: args.title.trim().slice(0, 80) } : {}),
-        ...(args.headSha ? { headSha: args.headSha } : {}),
-        ...(args.base ? { base: args.base } : {}),
-        ...(args.mergeMethod ? { mergeMethod: args.mergeMethod } : {}),
-      },
+      subject,
       createdAt: now,
       updatedAt: now,
     };
@@ -153,6 +185,9 @@ export class BotDomainCardService {
                 ...existing,
                 title: card.title,
                 summary: card.summary,
+                ...(card.details ? { details: card.details } : {}),
+                ...(card.effort ? { effort: card.effort } : {}),
+                urgency: card.urgency,
                 subject: card.subject,
                 updatedAt: now,
               },

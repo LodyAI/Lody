@@ -11173,5 +11173,11 @@
   "inbox.bot.checksRunning": "체크 실행 중",
   "inbox.bot.filesChanged": "{{count}}개 파일",
   "inbox.bot.linesCount": "{{count}}줄",
-  "inbox.bot.pagesCount": "{{count}}페이지"
+  "inbox.bot.pagesCount": "{{count}}페이지",
+  "inbox.bot.kindApproval": "승인",
+  "inbox.bot.kindFreeform": "후속 조치",
+  "inbox.bot.approve": "승인",
+  "inbox.bot.done": "완료",
+  "inbox.bot.approvePr": "PR 승인",
+  "inbox.bot.mergePr": "PR 병합"
 }

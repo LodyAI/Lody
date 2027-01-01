@@ -11168,5 +11168,11 @@
   "inbox.bot.checksRunning": "检查运行中",
   "inbox.bot.filesChanged": "{{count}} 个文件",
   "inbox.bot.linesCount": "{{count}} 行",
-  "inbox.bot.pagesCount": "{{count}} 页"
+  "inbox.bot.pagesCount": "{{count}} 页",
+  "inbox.bot.kindApproval": "审批",
+  "inbox.bot.kindFreeform": "跟进",
+  "inbox.bot.approve": "批准",
+  "inbox.bot.done": "完成",
+  "inbox.bot.approvePr": "批准 PR",
+  "inbox.bot.mergePr": "合并 PR"
 }

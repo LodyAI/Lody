@@ -278,6 +278,13 @@ describe('BotInboxService', () => {
         { sessionId, meta: h.meta, bot: null }
       )
     ).rejects.toThrow(/domain inbox cards/i);
+
+    await expect(
+      h.service.manage(
+        { action: 'create', kind: 'fyi', title: 'Routine ping', urgency: 'low' },
+        { sessionId, meta: h.meta, bot: null }
+      )
+    ).rejects.toThrow(/low urgency/i);
   });
 
   it('rejects foreign owners and exposes the tool only to owner/background contexts', async () => {

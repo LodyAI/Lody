@@ -11173,5 +11173,11 @@
   "inbox.bot.checksRunning": "チェック実行中",
   "inbox.bot.filesChanged": "{{count}} ファイル",
   "inbox.bot.linesCount": "{{count}} 行",
-  "inbox.bot.pagesCount": "{{count}} ページ"
+  "inbox.bot.pagesCount": "{{count}} ページ",
+  "inbox.bot.kindApproval": "承認",
+  "inbox.bot.kindFreeform": "フォローアップ",
+  "inbox.bot.approve": "承認",
+  "inbox.bot.done": "完了",
+  "inbox.bot.approvePr": "PR を承認",
+  "inbox.bot.mergePr": "PR をマージ"
 }

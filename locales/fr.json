@@ -11175,5 +11175,11 @@
   "inbox.bot.checksRunning": "Vérifications en cours",
   "inbox.bot.filesChanged": "{{count}} fichiers",
   "inbox.bot.linesCount": "{{count}} lignes",
-  "inbox.bot.pagesCount": "{{count}} pages"
+  "inbox.bot.pagesCount": "{{count}} pages",
+  "inbox.bot.kindApproval": "Approbation",
+  "inbox.bot.kindFreeform": "Suivi",
+  "inbox.bot.approve": "Approuver",
+  "inbox.bot.done": "Terminé",
+  "inbox.bot.approvePr": "Approuver la PR",
+  "inbox.bot.mergePr": "Fusionner la PR"
 }

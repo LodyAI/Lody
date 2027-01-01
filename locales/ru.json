@@ -11343,5 +11343,11 @@
   "inbox.bot.checksRunning": "Проверки выполняются",
   "inbox.bot.filesChanged": "{{count}} файлов",
   "inbox.bot.linesCount": "{{count}} строк",
-  "inbox.bot.pagesCount": "{{count}} стр."
+  "inbox.bot.pagesCount": "{{count}} стр.",
+  "inbox.bot.kindApproval": "Одобрение",
+  "inbox.bot.kindFreeform": "Уточнение",
+  "inbox.bot.approve": "Одобрить",
+  "inbox.bot.done": "Готово",
+  "inbox.bot.approvePr": "Одобрить PR",
+  "inbox.bot.mergePr": "Слить PR"
 }

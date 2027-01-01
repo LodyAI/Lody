@@ -138,11 +138,21 @@ describe('BotDomainCardService', () => {
       botId,
       prUrl,
       title: 'Merge PR #42',
+      summary: 'Ready for review',
+      details: 'Folded rollout question: default to 10% canary.',
       headSha: 'abc12345',
       base: 'main',
+      actions: ['approve_pr', 'merge'],
+      lineCount: 412,
+      effort: 'quick',
+      mergeable: false,
     });
     expect(card?.kind).toBe('pr_gate');
     expect(card?.subject?.headSha).toBe('abc12345');
+    expect(card?.subject?.actions).toEqual(['approve_pr']);
+    expect(card?.effort).toBe('deep');
+    expect(card?.urgency).toBe('blocking');
+    expect(card?.details).toContain('10% canary');
 
     const generic = await inbox.handleAction(sessionId, { kind: 'dismiss', cardId: card!.id });
     expect(generic.ok).toBe(false);
