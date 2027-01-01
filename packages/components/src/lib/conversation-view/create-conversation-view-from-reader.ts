@@ -1828,6 +1828,10 @@ export function createConversationViewFromReader(
 
   const flushDirty = (): Promise<void> => {
     if (activeFlushPromise) return activeFlushPromise;
+    if (disposed || flushRetryPending || (dirtyFrom > dirtyTo && dirtyIds.size === 0)) {
+      return Promise.resolve();
+    }
+    let settled = false;
     const run = (async () => {
       try {
         while (dirtyFrom <= dirtyTo || dirtyIds.size > 0) {
@@ -1849,10 +1853,11 @@ export function createConversationViewFromReader(
           await flushContent();
         }
       } finally {
+        settled = true;
         activeFlushPromise = undefined;
       }
     })();
-    activeFlushPromise = run;
+    if (!settled) activeFlushPromise = run;
     return run;
   };
 
