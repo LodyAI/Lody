@@ -3391,6 +3391,18 @@ test('createWorkspaceDataTransport probes unsupported view kinds once per client
         srv.replyError(msg.id, -32005, 'unsupported', { code: 'unsupported' })
         return
       }
+      if (kind === 'interactions') {
+        // Unsupported belongs to one session's history backend, not to the view.
+        if (msg.params.query.sessionId === 'loro-1') {
+          srv.replyError(msg.id, -32005, 'unsupported', { code: 'unsupported' })
+        } else {
+          srv.reply(msg.id, {
+            scopeId: 55,
+            page: makeWirePage(1, [], { consistency: 'live' })
+          })
+        }
+        return
+      }
       if (kind === 'workspaceCatalog') {
         catalogCalls += 1
         if (catalogShouldFailUnauthorized) {
@@ -3442,6 +3454,13 @@ test('createWorkspaceDataTransport probes unsupported view kinds once per client
   const wCat = await data.watchWorkspaceCatalog(() => {})
   assert.equal(catalogCalls, 2)
   await wCat.close()
+
+  await assert.rejects(
+    () => data.watchInteractions('loro-1', () => {}),
+    (err) => err instanceof CanonicalClientError && err.code === 'unsupported'
+  )
+  const interactions = await data.watchInteractions('roost-1', () => {})
+  await interactions.close()
 
   srv.close()
 })

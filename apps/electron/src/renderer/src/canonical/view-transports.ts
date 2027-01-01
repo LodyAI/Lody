@@ -296,6 +296,8 @@ export function createCanonicalWorkspaceDataTransport(
   }
   const makeUnsupportedError = (kind: string): CanonicalClientError =>
     new CanonicalClientError('unsupported', `Canonical view ${kind} is unsupported`)
+  // Workspace-wide views only: a session view can be unsupported for one session's
+  // history backend and supported for the next.
   const guardDataView = async <T>(kind: string, run: () => Promise<T>): Promise<T> => {
     if (!dataViewCapabilityCache) return await run()
     const { unsupportedKinds, pendingProbes } = dataViewCapabilityCache
@@ -397,24 +399,20 @@ export function createCanonicalWorkspaceDataTransport(
       )
     },
     watchInteractions(sessionId, onEvent) {
-      return guardDataView('interactions', () =>
-        watch(
-          { kind: 'interactions', workspaceId, sessionId },
-          { at: 'tail', rows: DEFAULT_DATA_VIEW_MAX_ROWS, bytes: DEFAULT_DATA_VIEW_WINDOW_BYTES },
-          (event) => {
-            const mapped = mapWatchEventToCanonicalData(event, unwrapInteractionRow)
-            if (mapped) onEvent(mapped)
-          }
-        )
+      return watch(
+        { kind: 'interactions', workspaceId, sessionId },
+        { at: 'tail', rows: DEFAULT_DATA_VIEW_MAX_ROWS, bytes: DEFAULT_DATA_VIEW_WINDOW_BYTES },
+        (event) => {
+          const mapped = mapWatchEventToCanonicalData(event, unwrapInteractionRow)
+          if (mapped) onEvent(mapped)
+        }
       )
     },
     async readSessionMeta(sessionId, signal) {
-      const page = await guardDataView('session', () =>
-        readPage(
-          { kind: 'session', workspaceId, sessionId },
-          { at: 'tail', rows: 1, bytes: DEFAULT_DATA_VIEW_WINDOW_BYTES },
-          signal ? { signal } : undefined
-        )
+      const page = await readPage(
+        { kind: 'session', workspaceId, sessionId },
+        { at: 'tail', rows: 1, bytes: DEFAULT_DATA_VIEW_WINDOW_BYTES },
+        signal ? { signal } : undefined
       )
       const first = page.items[0]
       return first ? unwrapSessionMetaRow(first) : null
