@@ -57,20 +57,19 @@ export class MachineRuntime {
     request: import('@lody/shared/local-machine-rpc').LocalMachineRpcRequest,
     context?: EncryptedFeatureContext
   ) {
-    // Sorbet's credential/Provider stores, machine Git host stores, memory repos,
-    // and Bot trigger/connector stores and request decisions are the owner's: every method, read or write,
-    // needs the verified signer context.
+    // Sorbet's credential/Provider stores, machine Git host stores and memory repos are
+    // the owner's: every method, read or write, needs the verified signer context.
     if (
       (request.method.startsWith('sorbet/') ||
         request.method === 'machine/git-host-control' ||
-        request.method === 'machine/memory-repo' ||
-        request.method === 'machine/bot-triggers' ||
-        request.method === 'machine/bot-requests') &&
+        request.method === 'machine/memory-repo') &&
       !context
     )
       throw new Error('e2ee_feature_unavailable');
     // Owner-only policy entries must execute as this machine's own membership. The
     // receiver already refuses members fast; this is the last gate before side effects.
+    // `context.requester` names a signer only for Session, project and plugin work, so a
+    // machine-scoped method must never be gated on it.
     if (e2eeRpcPolicy(request.method)?.ownerOnly === true && context?.machineOwner !== true)
       throw new Error('Verified machine owner required');
     if (
@@ -191,11 +190,6 @@ export class MachineRuntime {
     // device, so account memory providers stay with the local channel.
     if (request.method === 'machine/memory' && isLocalOnlyMemoryProvider(request.params.providerId))
       throw new Error('e2ee_feature_unavailable');
-    if (
-      (request.method === 'machine/bot-triggers' || request.method === 'machine/bot-requests') &&
-      (!context?.requester || context.requester.accountId !== config.userId)
-    )
-      throw new Error('Verified machine owner required');
     return this.dispatchLocalMachineRpc(request, context?.signal, {
       allowMachineOwnerGitHubCredentials: context?.machineOwner === true,
       ...(context?.requester?.accountId
