@@ -178,6 +178,20 @@ const sorbetRemoteRequests = {
     provider: { name: 'Gateway', protocol: 'openai-responses', baseUrl: 'https://e.test' },
   },
   'sorbet/providers-delete': { configId: 'config', providerId: 'gateway' },
+  'sorbet/provider-accounts-list': { configId: 'config' },
+  'sorbet/provider-accounts-create': {
+    configId: 'config',
+    account: { baseProviderId: 'anthropic', name: 'Anthropic · Work' },
+  },
+  'sorbet/provider-accounts-update': {
+    configId: 'config',
+    providerId: 'anthropic--00000000-0000-4000-8000-000000000001',
+    account: { name: 'Anthropic · Enterprise' },
+  },
+  'sorbet/provider-accounts-delete': {
+    configId: 'config',
+    providerId: 'anthropic--00000000-0000-4000-8000-000000000001',
+  },
   'sorbet/models-list': { configId: 'config' },
 } as const;
 

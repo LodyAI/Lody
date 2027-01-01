@@ -10,8 +10,16 @@ import { createSorbetCredentialsHandler } from './sorbet-credentials';
 const openSorbetControl = vi.hoisted(() => vi.fn());
 vi.mock('@sorbetai/control', () => ({ openSorbetControl }));
 
+const createLocalSorbetProviderAccount = vi.hoisted(() => vi.fn());
+const updateLocalSorbetProviderAccount = vi.hoisted(() => vi.fn());
+const deleteLocalSorbetProviderAccount = vi.hoisted(() => vi.fn());
 const updateLocalSorbetProvider = vi.hoisted(() => vi.fn());
-vi.mock('@/agent/sorbet-provider-connection', () => ({ updateLocalSorbetProvider }));
+vi.mock('@/agent/sorbet-provider-connection', () => ({
+  createLocalSorbetProviderAccount,
+  updateLocalSorbetProviderAccount,
+  deleteLocalSorbetProviderAccount,
+  updateLocalSorbetProvider,
+}));
 const id = 'provider' as AgentConfigId;
 const machine = 'machine' as MachineId;
 
@@ -899,5 +907,56 @@ describe('daemon Sorbet credentials', () => {
       kind: 'local',
       presetId: 'ollama',
     });
+  });
+
+  it('lists, creates, renames, and deletes derived Sorbet provider accounts and falls back to empty when control is older', async () => {
+    const config = { id, machineId: machine, cliType: 'builtin', agentType: 'sorbet' };
+    const document = { getAgentConfigForMachineLaunch: async () => config as never };
+    const olderInstance = control();
+    openSorbetControl.mockResolvedValueOnce(olderInstance);
+
+    const handler = createSorbetCredentialsHandler(document, machine);
+    expect(await handler.listProviderAccounts(id)).toEqual([]);
+
+    const storedAccount = {
+      id: 'openai-codex--00000000-0000-4000-8000-000000000001',
+      baseProviderId: 'openai-codex',
+      name: 'OpenAI Codex · Work',
+    };
+    const newerInstance = control();
+    (newerInstance.providers as Record<string, unknown>).listAccounts = vi.fn(async () => [
+      storedAccount,
+    ]);
+    openSorbetControl.mockResolvedValueOnce(newerInstance);
+    expect(await handler.listProviderAccounts(id)).toEqual([storedAccount]);
+
+    createLocalSorbetProviderAccount.mockResolvedValueOnce(storedAccount);
+    expect(
+      await handler.createProviderAccount(id, {
+        baseProviderId: 'openai-codex',
+        name: 'OpenAI Codex · Work',
+      })
+    ).toEqual(storedAccount);
+    expect(createLocalSorbetProviderAccount).toHaveBeenCalledWith(
+      { baseProviderId: 'openai-codex', name: 'OpenAI Codex · Work' },
+      undefined
+    );
+
+    updateLocalSorbetProviderAccount.mockResolvedValueOnce({
+      ...storedAccount,
+      name: 'OpenAI Codex · Enterprise',
+    });
+    expect(
+      await handler.updateProviderAccount(id, storedAccount.id, {
+        name: 'OpenAI Codex · Enterprise',
+      })
+    ).toEqual({
+      ...storedAccount,
+      name: 'OpenAI Codex · Enterprise',
+    });
+
+    deleteLocalSorbetProviderAccount.mockResolvedValueOnce(undefined);
+    await handler.deleteProviderAccount(id, storedAccount.id);
+    expect(deleteLocalSorbetProviderAccount).toHaveBeenCalledWith(storedAccount.id, undefined);
   });
 });

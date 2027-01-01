@@ -17,6 +17,9 @@ import {
   type SorbetLocalGatewayProbeResult,
   type SorbetPluginScanOptions,
   type SorbetPluginsConfig,
+  type SorbetProviderAccount,
+  type SorbetProviderAccountEdit,
+  type SorbetProviderAccountInput,
 } from '@lody/shared/local-machine-rpc';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 
@@ -312,6 +315,64 @@ export function createSorbetCredentialsHandler(
       await validate(configId);
       const { deleteLocalSorbetProvider } = await import('@/agent/sorbet-provider-connection');
       await deleteLocalSorbetProvider(providerId, signal);
+    },
+    async listProviderAccounts(
+      configId: AgentConfigId,
+      signal?: AbortSignal
+    ): Promise<SorbetProviderAccount[]> {
+      await validate(configId);
+      const control = await openSorbetControl({ signal });
+      try {
+        const listAccounts = (
+          control.providers as {
+            listAccounts?: (options?: {
+              signal?: AbortSignal;
+            }) => Promise<readonly { id: string; baseProviderId: string; name: string }[]>;
+          }
+        ).listAccounts;
+        if (typeof listAccounts !== 'function') return [];
+        return (await listAccounts.call(control.providers, { signal })).map((account) => ({
+          id: account.id,
+          baseProviderId: account.baseProviderId,
+          name: account.name,
+        }));
+      } finally {
+        await control.close();
+      }
+    },
+    async createProviderAccount(
+      configId: AgentConfigId,
+      account: SorbetProviderAccountInput,
+      signal?: AbortSignal
+    ): Promise<SorbetProviderAccount> {
+      await validate(configId);
+      const { createLocalSorbetProviderAccount } = await import(
+        '@/agent/sorbet-provider-connection'
+      );
+      return createLocalSorbetProviderAccount(account, signal);
+    },
+    async updateProviderAccount(
+      configId: AgentConfigId,
+      providerId: string,
+      edit: SorbetProviderAccountEdit,
+      signal?: AbortSignal
+    ): Promise<SorbetProviderAccount> {
+      await validate(configId);
+      const { updateLocalSorbetProviderAccount } = await import(
+        '@/agent/sorbet-provider-connection'
+      );
+      return updateLocalSorbetProviderAccount({ providerId, name: edit.name }, signal);
+    },
+    async deleteProviderAccount(
+      configId: AgentConfigId,
+      providerId: string,
+      signal?: AbortSignal
+    ): Promise<void> {
+      await validate(configId);
+      const { deleteLocalSorbetProviderAccount } = await import(
+        '@/agent/sorbet-provider-connection'
+      );
+      await deleteLocalSorbetProviderAccount(providerId, signal);
     },
     async refreshProviders(configId: AgentConfigId, providerId?: string, signal?: AbortSignal) {
       await validate(configId);

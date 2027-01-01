@@ -49,6 +49,8 @@ export async function runSorbetControlCommand(raw: {
       return { type };
     case 'sorbet/providers-list':
       return { type, providers: await sorbet.listProviders(configId) };
+    case 'sorbet/provider-accounts-list':
+      return { type, accounts: await sorbet.listProviderAccounts(configId) };
     case 'sorbet/providers-refresh':
       await sorbet.refreshProviders(configId, operation.params.providerId);
       return { type };

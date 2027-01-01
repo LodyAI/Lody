@@ -55,6 +55,17 @@ export async function readSorbetStore(
   try {
     const credentials = await control.credentials.list({ signal });
     const providers = await control.providers.listCustom({ signal });
+    const listAccounts = (
+      control.providers as {
+        listAccounts?: (options?: {
+          signal?: AbortSignal;
+        }) => Promise<readonly { id: string; baseProviderId: string; name: string }[]>;
+      }
+    ).listAccounts;
+    const accounts =
+      typeof listAccounts === 'function'
+        ? await listAccounts.call(control.providers, { signal })
+        : undefined;
     const models = await control.providers.availableModels({ signal });
     return {
       credentials: credentials.map((credential) => ({
@@ -62,6 +73,15 @@ export async function readSorbetStore(
         type: credential.type,
       })),
       providers: providers.map(toSorbetMirrorProvider),
+      ...(accounts !== undefined
+        ? {
+            accounts: accounts.map((account) => ({
+              id: account.id,
+              baseProviderId: account.baseProviderId,
+              name: account.name,
+            })),
+          }
+        : {}),
       models: models.map((model): SorbetMirrorModel => ({
         selector: model.selector,
         providerId: model.providerId,

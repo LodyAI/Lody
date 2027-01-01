@@ -229,4 +229,33 @@ describe('Sorbet store mirror', () => {
     expect(published).toEqual(['anthropic-v1', 'openai-v2']);
     loop.stop();
   });
+
+  it('publishes derived provider accounts when Sorbet control supports listAccounts', async () => {
+    const instance = control();
+    (instance.providers as Record<string, unknown>).listAccounts = vi.fn(async () => [
+      {
+        id: 'anthropic--00000000-0000-4000-8000-000000000001',
+        baseProviderId: 'anthropic',
+        name: 'Anthropic · Work',
+      },
+    ]);
+    openSorbetControl.mockResolvedValueOnce(instance);
+    const document = { writeSorbetStoreMirror: vi.fn(async () => true) };
+
+    const mirror = createSorbetStoreMirror({ document, machineId, dataDirectory });
+    await expect(mirror()).resolves.toBe(true);
+
+    expect(document.writeSorbetStoreMirror).toHaveBeenCalledWith(
+      machineId,
+      expect.objectContaining({
+        accounts: [
+          {
+            id: 'anthropic--00000000-0000-4000-8000-000000000001',
+            baseProviderId: 'anthropic',
+            name: 'Anthropic · Work',
+          },
+        ],
+      })
+    );
+  });
 });

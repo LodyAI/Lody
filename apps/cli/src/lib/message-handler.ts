@@ -272,6 +272,8 @@ import {
   SORBET_PLUGINS_REMOTE_PROTOCOL_VERSION,
   SORBET_PROVIDER_ENDPOINTS_PROTOCOL_VERSION,
   SORBET_PROVIDER_ENDPOINTS_REMOTE_PROTOCOL_VERSION,
+  SORBET_PROVIDER_ACCOUNTS_PROTOCOL_VERSION,
+  SORBET_PROVIDER_ACCOUNTS_REMOTE_PROTOCOL_VERSION,
   SORBET_PROVIDERS_PROTOCOL_VERSION,
   SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION,
   SORBET_REMOTE_RPC_PROTOCOL_VERSION,
@@ -848,6 +850,26 @@ export interface MessageHandlerConfig {
       signal?: AbortSignal
     ) => Promise<SorbetCustomProvider>;
     deleteProvider: (
+      configId: AgentConfigId,
+      providerId: string,
+      signal?: AbortSignal
+    ) => Promise<void>;
+    listProviderAccounts?: (
+      configId: AgentConfigId,
+      signal?: AbortSignal
+    ) => Promise<import('@lody/shared/local-machine-rpc').SorbetProviderAccount[]>;
+    createProviderAccount?: (
+      configId: AgentConfigId,
+      account: import('@lody/shared/local-machine-rpc').SorbetProviderAccountInput,
+      signal?: AbortSignal
+    ) => Promise<import('@lody/shared/local-machine-rpc').SorbetProviderAccount>;
+    updateProviderAccount?: (
+      configId: AgentConfigId,
+      providerId: string,
+      account: import('@lody/shared/local-machine-rpc').SorbetProviderAccountEdit,
+      signal?: AbortSignal
+    ) => Promise<import('@lody/shared/local-machine-rpc').SorbetProviderAccount>;
+    deleteProviderAccount?: (
       configId: AgentConfigId,
       providerId: string,
       signal?: AbortSignal
@@ -5736,6 +5758,7 @@ export class MessageHandler {
                 sorbetCredentials: SORBET_CREDENTIALS_PROTOCOL_VERSION,
                 sorbetProviders: SORBET_PROVIDERS_PROTOCOL_VERSION,
                 sorbetProviderEndpoints: SORBET_PROVIDER_ENDPOINTS_PROTOCOL_VERSION,
+                sorbetProviderAccounts: SORBET_PROVIDER_ACCOUNTS_PROTOCOL_VERSION,
                 sorbetLocalProviders: SORBET_LOCAL_PROVIDERS_PROTOCOL_VERSION,
                 sorbetHostSettings: SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION,
                 sorbetPlugins: SORBET_PLUGINS_COMPATIBILITY_PROTOCOL_VERSION,
@@ -5745,6 +5768,8 @@ export class MessageHandler {
                       sorbetProvidersRemote: SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION,
                       sorbetProviderEndpointsRemote:
                         SORBET_PROVIDER_ENDPOINTS_REMOTE_PROTOCOL_VERSION,
+                      sorbetProviderAccountsRemote:
+                        SORBET_PROVIDER_ACCOUNTS_REMOTE_PROTOCOL_VERSION,
                       sorbetLocalProvidersRemote: SORBET_LOCAL_PROVIDERS_REMOTE_PROTOCOL_VERSION,
                       sorbetHostSettingsRemote: SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION,
                       sorbetPluginsRemote: SORBET_PLUGINS_REMOTE_PROTOCOL_VERSION,
@@ -8557,6 +8582,7 @@ export class MessageHandler {
                 sorbetCredentials: SORBET_CREDENTIALS_PROTOCOL_VERSION,
                 sorbetProviders: SORBET_PROVIDERS_PROTOCOL_VERSION,
                 sorbetProviderEndpoints: SORBET_PROVIDER_ENDPOINTS_PROTOCOL_VERSION,
+                sorbetProviderAccounts: SORBET_PROVIDER_ACCOUNTS_PROTOCOL_VERSION,
                 sorbetLocalProviders: SORBET_LOCAL_PROVIDERS_PROTOCOL_VERSION,
                 sorbetHostSettings: SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION,
                 sorbetPlugins: SORBET_PLUGINS_COMPATIBILITY_PROTOCOL_VERSION,
@@ -8566,6 +8592,8 @@ export class MessageHandler {
                       sorbetProvidersRemote: SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION,
                       sorbetProviderEndpointsRemote:
                         SORBET_PROVIDER_ENDPOINTS_REMOTE_PROTOCOL_VERSION,
+                      sorbetProviderAccountsRemote:
+                        SORBET_PROVIDER_ACCOUNTS_REMOTE_PROTOCOL_VERSION,
                       sorbetLocalProvidersRemote: SORBET_LOCAL_PROVIDERS_REMOTE_PROTOCOL_VERSION,
                       sorbetHostSettingsRemote: SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION,
                       sorbetPluginsRemote: SORBET_PLUGINS_REMOTE_PROTOCOL_VERSION,
@@ -10492,6 +10520,10 @@ export class MessageHandler {
       case 'sorbet/provider-endpoints-list':
       case 'sorbet/provider-endpoints-set':
       case 'sorbet/provider-endpoints-reset':
+      case 'sorbet/provider-accounts-list':
+      case 'sorbet/provider-accounts-create':
+      case 'sorbet/provider-accounts-update':
+      case 'sorbet/provider-accounts-delete':
       case 'sorbet/local-providers-probe':
       case 'sorbet/host-settings-get':
       case 'sorbet/host-settings-update':
@@ -10716,6 +10748,58 @@ export class MessageHandler {
             );
             this.mirrorSorbetStoreAfterWrite();
             return { type: 'sorbet/providers-delete' };
+          }
+          if (request.method === 'sorbet/provider-accounts-list') {
+            if (!this.sorbetCredentials.listProviderAccounts) {
+              throw new Error('Sorbet provider accounts unsupported');
+            }
+            return SorbetProvidersResultSchema.parse({
+              type: 'sorbet/provider-accounts-list',
+              accounts: await this.sorbetCredentials.listProviderAccounts(configId, signal),
+            });
+          }
+          if (request.method === 'sorbet/provider-accounts-create') {
+            if (!this.sorbetCredentials.createProviderAccount) {
+              throw new Error('Sorbet provider accounts unsupported');
+            }
+            const created = await this.sorbetCredentials.createProviderAccount(
+              configId,
+              request.params.account,
+              signal
+            );
+            this.mirrorSorbetStoreAfterWrite();
+            return SorbetProvidersResultSchema.parse({
+              type: 'sorbet/provider-accounts-create',
+              account: created,
+            });
+          }
+          if (request.method === 'sorbet/provider-accounts-update') {
+            if (!this.sorbetCredentials.updateProviderAccount) {
+              throw new Error('Sorbet provider accounts unsupported');
+            }
+            const updated = await this.sorbetCredentials.updateProviderAccount(
+              configId,
+              request.params.providerId,
+              request.params.account,
+              signal
+            );
+            this.mirrorSorbetStoreAfterWrite();
+            return SorbetProvidersResultSchema.parse({
+              type: 'sorbet/provider-accounts-update',
+              account: updated,
+            });
+          }
+          if (request.method === 'sorbet/provider-accounts-delete') {
+            if (!this.sorbetCredentials.deleteProviderAccount) {
+              throw new Error('Sorbet provider accounts unsupported');
+            }
+            await this.sorbetCredentials.deleteProviderAccount(
+              configId,
+              request.params.providerId,
+              signal
+            );
+            this.mirrorSorbetStoreAfterWrite();
+            return { type: 'sorbet/provider-accounts-delete' };
           }
           if (request.method === 'sorbet/providers-refresh') {
             await this.sorbetCredentials.refreshProviders(
