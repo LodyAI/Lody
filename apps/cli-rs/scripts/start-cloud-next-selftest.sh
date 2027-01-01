@@ -1,0 +1,261 @@
+#!/usr/bin/env bash
+# One-click self-test launcher for Lody Next plaintext cloud workspaces (macOS first).
+# Builds lody-app-server (desktop-next,connected), lody, lody-next-wasm, and the
+# cloud Electron app bundle, then launches Electron against a REAL cloud backend
+# using strictly isolated data/profile/state directories without touching ~/.lody*.
+#
+# Cloud endpoints are read from the current environment or an uncommitted local
+# env file (never committed to git):
+#   1. $LODY_CLOUD_ENV_FILE (if set)
+#   2. <repo>/.lody-cloud-selftest.env
+#   3. $HOME/.config/lody/cloud-next-selftest.env
+#
+# Required variables:
+#   VITE_CONVEX_DEPLOY_URL
+#   VITE_CONVEX_SITE_URL
+#   VITE_SERVER_URL
+#   VITE_SITE_URL
+#
+# Optional variables:
+#   VITE_LORO_STREAMS_BASE_URL, VITE_SESSION_SHARE_ORIGIN,
+#   VITE_LORO_STREAMS_WS_ENABLED, LODY_ENV (production|staging, default production),
+#   LODY_RELEASE_CHANNEL, LODY_SELFTEST_ROOT, CARGO_TARGET_DIR, LODY_CARGO_LOCK,
+#   LODY_SKIP_BUILD=1 (relaunch without rebuilding), LODY_RESET_SELFTEST_STATE=1.
+set -euo pipefail
+
+orig_pwd="$PWD"
+cli_rs_dir="$(cd "$(dirname "$0")/.." && pwd)"
+repo_root="$(cd "$cli_rs_dir/../.." && pwd)"
+electron_dir="$repo_root/apps/electron"
+
+# 1. Load uncommitted local cloud env file without overwriting explicit env vars.
+load_env_file() {
+  local env_file="$1"
+  local line key val
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    case "$line" in
+      ''|'#'*) continue ;;
+    esac
+    line="${line#export }"
+    if [[ "$line" != *=* ]]; then
+      echo "ERROR: Invalid line in $env_file (expected KEY=VALUE): $line" >&2
+      exit 1
+    fi
+    key="${line%%=*}"
+    val="${line#*=}"
+    # Strip optional matching single/double quotes.
+    if [[ "$val" == \"*\" && "$val" == *\" && ${#val} -ge 2 ]]; then
+      val="${val:1:${#val}-2}"
+    elif [[ "$val" == \'*\' && "$val" == *\' && ${#val} -ge 2 ]]; then
+      val="${val:1:${#val}-2}"
+    fi
+    if [[ -z "${!key+x}" ]]; then
+      export "$key=$val"
+    fi
+  done < "$env_file"
+}
+
+env_file_used=""
+if [[ -n "${LODY_CLOUD_ENV_FILE:-}" ]]; then
+  if [[ ! -f "$LODY_CLOUD_ENV_FILE" ]]; then
+    echo "ERROR: LODY_CLOUD_ENV_FILE does not exist: $LODY_CLOUD_ENV_FILE" >&2
+    exit 1
+  fi
+  env_file_used="$LODY_CLOUD_ENV_FILE"
+else
+  for candidate in \
+    "$repo_root/.lody-cloud-selftest.env" \
+    "$HOME/.config/lody/cloud-next-selftest.env"; do
+    if [[ -f "$candidate" ]]; then
+      env_file_used="$candidate"
+      break
+    fi
+  done
+fi
+
+if [[ -n "$env_file_used" ]]; then
+  echo "[selftest] Loading cloud config from: $env_file_used"
+  load_env_file "$env_file_used"
+fi
+
+required_vars=(
+  VITE_CONVEX_DEPLOY_URL
+  VITE_CONVEX_SITE_URL
+  VITE_SERVER_URL
+  VITE_SITE_URL
+)
+missing_vars=()
+for var in "${required_vars[@]}"; do
+  if [[ -z "${!var:-}" ]]; then
+    missing_vars+=("$var")
+  fi
+done
+
+if [[ ${#missing_vars[@]} -gt 0 ]]; then
+  cat >&2 <<EOF
+ERROR: Missing required cloud endpoint variables: ${missing_vars[*]}
+
+Provide them either in your environment or in an uncommitted local file:
+  $HOME/.config/lody/cloud-next-selftest.env
+  (or $repo_root/.lody-cloud-selftest.env, or set LODY_CLOUD_ENV_FILE=/path/to/file)
+
+Example file contents (do NOT commit real URLs or secrets):
+  VITE_CONVEX_DEPLOY_URL=https://<your-convex-deploy-host>
+  VITE_CONVEX_SITE_URL=https://<your-convex-site-host>
+  VITE_SERVER_URL=https://<your-server-host>
+  VITE_SITE_URL=https://<your-site-host>
+  # Optional:
+  # VITE_LORO_STREAMS_BASE_URL=https://<your-streams-host>
+  # VITE_SESSION_SHARE_ORIGIN=https://<your-share-host>
+  # LODY_ENV=production
+EOF
+  exit 1
+fi
+
+# Never allow loopback selfhost overrides to shadow real cloud endpoints.
+unset LODY_E2E_SELFHOST_URL LODY_E2E_SELFHOST_SITE_URL LODY_E2E_SELFHOST_WORKER_URL LODY_E2E_SELFHOST_STREAMS_URL LODY_E2EE_DEV_CUSTODY LODY_NEXT
+
+# 2. Pick strictly isolated data / profile / state directories outside ~/.lody*.
+if [[ -n "${LODY_SELFTEST_ROOT:-}" ]]; then
+  selftest_root="$LODY_SELFTEST_ROOT"
+elif [[ "$(uname -s)" == "Darwin" ]]; then
+  selftest_root="$HOME/Library/Application Support/Lody Next Cloud Selftest"
+else
+  selftest_root="${XDG_DATA_HOME:-$HOME/.local/share}/lody-next-cloud-selftest"
+fi
+
+data_dir="$selftest_root/data"
+profile_dir="$selftest_root/profile"
+xdg_state_dir="$selftest_root/xdg-state"
+
+for forbidden in \
+  "$HOME/.lody" \
+  "$HOME/.lody-oss" \
+  "$HOME/.lody-staging" \
+  "$HOME/.lody-nightly" \
+  "$HOME/.lody-canary" \
+  "$HOME/Library/Application Support/Lody" \
+  "$HOME/Library/Application Support/Lody OSS" \
+  "$HOME/Library/Application Support/Lody Nightly"; do
+  for chosen in "$selftest_root" "$data_dir" "$profile_dir" "$xdg_state_dir"; do
+    if [[ "$chosen" == "$forbidden" || "$chosen" == "$forbidden/"* ]]; then
+      echo "ERROR: Refusing to run with directory overlapping default Lody path: $chosen" >&2
+      exit 1
+    fi
+  done
+done
+
+if [[ "${LODY_RESET_SELFTEST_STATE:-0}" == "1" ]]; then
+  echo "[selftest] Resetting isolated state: $selftest_root"
+  rm -rf "$selftest_root"
+fi
+
+mkdir -p "$data_dir" "$profile_dir" "$xdg_state_dir"
+
+# 3. Resolve isolated CARGO_TARGET_DIR and build Rust binaries + Wasm + Electron cloud bundle.
+if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+  case "$CARGO_TARGET_DIR" in
+    /*) target="$CARGO_TARGET_DIR" ;;
+    *) target="$orig_pwd/$CARGO_TARGET_DIR" ;;
+  esac
+else
+  target="$cli_rs_dir/target/cloud-next-selftest"
+fi
+
+export CARGO_TARGET_DIR="$target"
+export CARGO_BUILD_BUILD_DIR="$target"
+export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
+export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}"
+export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
+
+cargo_lock="${LODY_CARGO_LOCK:-/tmp/lody-next-cargo.lock}"
+wasm_out="$electron_dir/src/renderer/src/generated/lody-next-wasm"
+
+build_rust() {
+  cargo \
+    --config 'profile.dev.opt-level=0' \
+    --config 'profile.dev.package."*".opt-level=0' \
+    build --locked \
+    -p lody \
+    -p lody-app-server \
+    --features lody-app-server/desktop-next,lody-app-server/connected
+
+  cargo \
+    --config 'profile.dev.opt-level=0' \
+    --config 'profile.dev.package."*".opt-level=0' \
+    build --locked \
+    -p lody-next-wasm \
+    --target wasm32-unknown-unknown
+}
+
+export VITE_LODY_PLATFORM=cloud
+export LODY_PLATFORM=cloud
+export LODY_ENV="${LODY_ENV:-production}"
+export LODY_REQUIRE_CANONICAL_WASM=1
+
+if [[ "${LODY_SKIP_BUILD:-0}" != "1" ]]; then
+  echo "[selftest] Building Rust binaries (desktop-next,connected) and Wasm SDK into $target"
+  if command -v flock >/dev/null 2>&1; then
+    flock "$cargo_lock" bash -c "cd '$cli_rs_dir' && $(declare -f build_rust); build_rust"
+  else
+    (cd "$cli_rs_dir" && build_rust)
+  fi
+
+  mkdir -p "$wasm_out"
+  wasm-bindgen \
+    "$target/wasm32-unknown-unknown/debug/lody_next_wasm.wasm" \
+    --out-dir "$wasm_out" \
+    --target web
+
+  echo "[selftest] Building Electron cloud desktop bundle (LODY_ENV=$LODY_ENV)"
+  pnpm --dir "$electron_dir" run build:e2e
+fi
+
+for bin in "$target/debug/lody-app-server" "$target/debug/lody"; do
+  if [[ ! -x "$bin" ]]; then
+    echo "ERROR: Expected built executable not found: $bin (unset LODY_SKIP_BUILD=1 to build)" >&2
+    exit 1
+  fi
+done
+
+if [[ ! -f "$electron_dir/out/main/index.js" ]]; then
+  echo "ERROR: Electron main bundle not found at $electron_dir/out/main/index.js" >&2
+  exit 1
+fi
+
+# 4. Launch Electron in isolated coexistence mode:
+#    - LODY_E2E=1 + LODY_E2E_SHOW_WINDOW=1 skips CLOUD_DESKTOP_LOCK (127.0.0.1:17790),
+#      localCliHostPort (17788), requestSingleInstanceLock, and lody:// protocol
+#      registration while keeping the window visible normally.
+#    - LODY_ELECTRON_PLAINTEXT_AUTH_STORAGE=1 adds --use-mock-keychain so auth tokens
+#      stay inside $profile_dir/config.json instead of the shared OS Keychain.
+#    - LODY_ENABLE_ROOST_DEFAULT=1 turns on Developer Mode + Roost history on first boot
+#      of this isolated profile (subsequent manual toggles in Settings are preserved).
+#    - LODY_E2EE_DEV_CUSTODY and LODY_E2E_SELFHOST_URL remain unset.
+electron_bin="$(node -e "process.stdout.write(require('$electron_dir/node_modules/electron'))")"
+
+export LODY_DESKTOP_APP_SERVER=1
+export LODY_CLI_RUNTIME=rust-strict
+export LODY_APP_SERVER_BIN="$target/debug/lody-app-server"
+export LODY_RUST_CLI_BIN="$target/debug/lody"
+export LODY_DATA_DIR="$data_dir"
+export LODY_ELECTRON_USER_DATA_DIR="$profile_dir"
+export XDG_STATE_HOME="$xdg_state_dir"
+export LODY_E2E=1
+export LODY_E2E_SHOW_WINDOW=1
+export LODY_ELECTRON_PLAINTEXT_AUTH_STORAGE=1
+export LODY_ENABLE_ROOST_DEFAULT=1
+export RUST_LOG="${RUST_LOG:-warn,lody_app_server::router_dispatch=debug,lody_app_server::next=debug,lody_client::desktop_workspace=debug}"
+
+echo "[selftest] Launching Lody Next Cloud Selftest"
+echo "  data dir:    $data_dir"
+echo "  profile dir: $profile_dir"
+echo "  state dir:   $xdg_state_dir"
+echo "  backend:     $VITE_CONVEX_DEPLOY_URL"
+echo "  roost:       enabled by default on fresh profile"
+
+exec "$electron_bin" \
+  "$electron_dir/out/main/index.js" \
+  "--user-data-dir=$profile_dir" \
+  --use-mock-keychain
