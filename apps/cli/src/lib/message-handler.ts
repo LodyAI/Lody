@@ -228,6 +228,8 @@ import {
   formatVisualAnnotationReferenceForPrompt,
   ACPSessionId,
   type SessionContextWindowUsage,
+  isSessionHistoryStatusAwaitingStart,
+  type SessionDispatchTurnResponse,
   type SessionHistoryInput,
   type SessionHistoryReadResponse,
   type SessionHistoryReadQuery,
@@ -1069,6 +1071,24 @@ type WrappedMachineRpcHandlers = Omit<
   | 'onFatalAuthFailure'
   | 'subscribeSessionHistory'
 >;
+
+function dispatchReceipt(
+  { sessionId, userTurnId }: Pick<SessionDispatchTurnResponse, 'sessionId' | 'userTurnId'>,
+  disposition: SessionDispatchTurnResponse['disposition'],
+  error?: string
+): SessionDispatchTurnResponse {
+  return {
+    type: 'session/dispatch-turn_response',
+    sessionId,
+    userTurnId,
+    disposition,
+    accepted:
+      disposition === 'accepted' ||
+      disposition === 'duplicate' ||
+      disposition === 'already-terminal',
+    ...(error && { error }),
+  };
+}
 
 function wrapMachineRpcHandlers(
   tonboHold: TonboHoldHandle,
@@ -5258,33 +5278,8 @@ export class MessageHandler {
             await this.generateSessionTitleWithAccessCheck(args, undefined, options),
           editAndResendSession: async (args) =>
             await this.editAndResendSessionWithAccessCheck(args),
-          dispatchSessionTurn: async ({
-            sessionId,
-            userTurnId,
-            userId,
-            timestamp,
-            inputConfig,
-            inputOrigin,
-          }) => {
-            const disposition = await this.sessionDispatchWatcher.offerRpcTurn({
-              sessionId,
-              userTurnId,
-              userId,
-              timestamp,
-              inputOrigin,
-              inputConfig,
-            });
-            return {
-              type: 'session/dispatch-turn_response' as const,
-              sessionId,
-              userTurnId,
-              accepted:
-                disposition === 'accepted' ||
-                disposition === 'duplicate' ||
-                disposition === 'already-terminal',
-              disposition,
-            };
-          },
+          dispatchSessionTurn: async (offer) =>
+            dispatchReceipt(offer, await this.sessionDispatchWatcher.offerRpcTurn(offer)),
           resolveSessionHistoryOwnerSessionId: this.resolveSessionHistoryOwnerSessionId,
           authorizeSessionHistoryRead: async ({ sessionId, readProof }) => {
             if (
@@ -8347,7 +8342,7 @@ export class MessageHandler {
       logger: this.logger,
       sessionId,
       userTurnId,
-      hasUserTurn: async (id) => {
+      hasUserTurn: async (id, signal) => {
         const backend = await this.getSessionBackend(sessionDoc);
         const read = await backend.readTurn(id);
         if (
@@ -8358,7 +8353,9 @@ export class MessageHandler {
           // Older one-shot clients can offer the RPC before their document
           // sync. A single durable lookup preserves the original gate timeout.
           checkedLocalHistory = true;
-          return Boolean(await this.workspaceDocument.recoverPersistedUserTurn(sessionDoc, id));
+          return Boolean(
+            await this.workspaceDocument.recoverPersistedUserTurn(sessionDoc, id, signal)
+          );
         }
         return read.state === 'ready' && read.turn.role === 'user';
       },
@@ -10350,16 +10347,7 @@ export class MessageHandler {
           timestamp: input.timestamp,
           inputConfig,
         });
-    return {
-      type: 'session/dispatch-turn_response',
-      sessionId,
-      userTurnId: input.userTurnId,
-      accepted:
-        disposition === 'accepted' ||
-        disposition === 'duplicate' ||
-        disposition === 'already-terminal',
-      disposition,
-    };
+    return dispatchReceipt({ sessionId, userTurnId: input.userTurnId }, disposition);
   }
 
   private async readSessionLiveStatus(
@@ -10403,16 +10391,17 @@ export class MessageHandler {
     userTurnId: string,
     signal?: AbortSignal
   ) {
-    const record = await this.workspaceDocument.repo.getDocMeta(getSessionRoomId(sessionId));
-    const meta = !record || isLoroRepoDocDeleted(record) ? undefined : (record.meta as SessionMeta);
+    const meta = await this.workspaceDocument.getAliveDocMeta<SessionMeta>(
+      getSessionRoomId(sessionId)
+    );
     if (!meta || meta.isArchived || meta.machineId !== this.machineId || signal?.aborted) return;
     const doc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
     const turn = await this.workspaceDocument.recoverPersistedUserTurn(doc, userTurnId, signal);
-    if (!turn || (turn.status !== 'pending' && turn.status !== 'seen')) return;
-    // A legacy handoff cannot claim a revision reserved by the queue owner.
-    if (turn.queueRevisionId || doc.hasOwnedInput(userTurnId, meta)) return;
+    if (!turn || !isSessionHistoryStatusAwaitingStart(turn.status)) return;
     const receipt = (await doc.getDocState())?.humanInputReceipts?.[userTurnId];
     if (signal?.aborted || doc.isDestroyed || !receipt || receipt.userId !== this.userId) return;
+    // Check the live queue head after the final await. Only its owner can dispatch a revision.
+    if (turn.queueRevisionId || doc.hasOwnedInput(userTurnId, meta)) return;
     return {
       userId: receipt.userId,
       timestamp: turn.timestamp,
@@ -10928,16 +10917,13 @@ export class MessageHandler {
             : request.params;
         const inputConfig = normalizeSessionTurnInputConfig(input?.inputConfig);
         if (!input || !inputConfig) {
-          return {
-            type: 'session/dispatch-turn_response' as const,
-            sessionId,
-            userTurnId,
-            accepted: false,
-            disposition: 'error' as const,
-            error: input
+          return dispatchReceipt(
+            request.params,
+            'error',
+            input
               ? 'Dispatch turn input config could not be parsed.'
-              : 'The original user turn is not available in local history yet.',
-          };
+              : 'The original user turn is not available in local history yet.'
+          );
         }
         const disposition = await this.sessionDispatchWatcher.offerRpcTurn({
           sessionId,
@@ -10947,16 +10933,7 @@ export class MessageHandler {
           inputOrigin: input.inputOrigin,
           inputConfig,
         });
-        return {
-          type: 'session/dispatch-turn_response' as const,
-          sessionId,
-          userTurnId,
-          accepted:
-            disposition === 'accepted' ||
-            disposition === 'duplicate' ||
-            disposition === 'already-terminal',
-          disposition,
-        };
+        return dispatchReceipt(request.params, disposition);
       }
       case 'ios-simulator/agent-control': {
         const sessionId = request.params.sessionId as SessionId;

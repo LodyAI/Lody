@@ -24,6 +24,8 @@ import {
   SessionCreateRequestValidated,
   type ProjectRef,
   type SessionChatRequestValidated,
+  type SessionDispatchTurnInput,
+  type SessionDispatchTurnResponse,
   type SessionHistoryInput,
   type SessionId,
   type SessionLaunchConfig,
@@ -234,22 +236,7 @@ type LifecycleCancelSubscriber = {
   cancel: () => void;
 };
 
-/** A user turn pushed over Machine RPC ahead of history CRDT sync. */
-export type SessionRpcTurnOffer = {
-  inputOrigin?: 'human' | 'agent';
-  sessionId: SessionId;
-  userTurnId: string;
-  userId: string;
-  timestamp: string;
-  inputConfig: SessionTurnInputConfig;
-};
-
-export type SessionRpcTurnOfferDisposition =
-  | 'accepted'
-  | 'duplicate'
-  | 'already-terminal'
-  | 'not-owned'
-  | 'error';
+type SessionRpcTurnOfferDisposition = SessionDispatchTurnResponse['disposition'];
 
 type StashedRpcTurn = {
   entry: SessionHistoryInput;
@@ -774,7 +761,7 @@ export class SessionDispatchWatcher {
    * path can never double-dispatch against the CRDT path. Idempotent by
    * `userTurnId`.
    */
-  async offerRpcTurn(offer: SessionRpcTurnOffer): Promise<SessionRpcTurnOfferDisposition> {
+  async offerRpcTurn(offer: SessionDispatchTurnInput): Promise<SessionRpcTurnOfferDisposition> {
     const { sessionId, userTurnId } = offer;
     this.deps.tonboHold?.markActivity('rpc-user-turn');
     const span = startTraceSpan(this.deps.logger, 'dispatch.offer_rpc_turn', {

@@ -104,19 +104,17 @@ pause new opens. Catalog and output failures remain fatal.
 - Direct/worktree local create records the Git remote's GitHub repository, matching desktop.
   Remote identity is not authorization: the PR reconciler uses authenticated GitHub reads,
   never a product-cloud registry. Absent/unreadable remotes leave creation local.
-- Dispatch point-of-no-rollback (`createSessionResult` / `sendSessionChatResult`):
-  `writeDispatchPointer` commits `latestUserMsgId` and enables execution. One-shot CLI
-  processes and cross-machine targets must AWAIT `confirmDispatchSyncedBestEffort` before
-  transport teardown so writes do not strand in a closing transport; it must NEVER throw.
-  When `resolveDaemonTarget` confirms the resident daemon's own replica, flush locally
-  (`repo.flush()`) instead because the daemon keeps syncing that replica in the background
-  and executes the turn in-process. Same-replica `acpCapability` hits are immediately
+- `writeDispatchPointer` commits `latestUserMsgId`. Never roll back after publication.
+  Await `confirmDispatchSyncedBestEffort` before closing a one-shot transport. Only
+  confirmed history permits a prompt-bearing remote RPC. A local flush suffices
+  for the resident daemon's own replica. Otherwise follow the
+  [ID-only handoff](../session/README.md#why-the-pointer-write-is-bundled-with-the-history-append).
+  Same-replica `acpCapability` hits are immediately
   confirmed (`confirmed: true`), while misses and multi-writer `agentConfig`/`localProject`
   misses run one `requireRemoteConfirmation` sync before rejecting
   ([authority note](../../../../.agents/notes/implemented/architecture/2026-11-23-per-model-session-config-and-same-replica-flock-authority.md)).
-  The durable pointer and SQLite Operation own delivery.
-  Create/chat may unwind only before dispatch (`if (!dispatched)`). Never roll back
-  a dispatched Session or introduce a hard-fail Streams acknowledgement.
+  The durable pointer and SQLite Operation own delivery. Keep sync best-effort
+  and unwind create/chat only before dispatch (`if (!dispatched)`).
 - MCP create combines semantic controls with `modeId`/`configOptionValues` via shared
   `acp-run-config.ts`. Validate advertised ids/types/values without requiring permission
   categories. Raw selectors override inherited scalars; reject legacy Plan/mode conflicts.

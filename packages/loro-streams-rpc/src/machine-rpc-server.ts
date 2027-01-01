@@ -140,6 +140,7 @@ import type {
   PreviewTargetApproval,
   SessionCancelResponse,
   SessionTerminateResponse,
+  SessionDispatchTurnInput,
   SessionDispatchTurnResponse,
   SessionHistoryReadResponse,
   SessionHistoryReadQuery,
@@ -654,14 +655,7 @@ type RpcServerDeps = {
    * agent turn inside this handler (it would pin a control-lane slot for the
    * turn duration).
    */
-  dispatchSessionTurn?: (args: {
-    sessionId: SessionId;
-    userTurnId: string;
-    userId: string;
-    timestamp: string;
-    inputOrigin?: 'human' | 'agent';
-    inputConfig: SessionTurnInputConfig;
-  }) => Promise<SessionDispatchTurnResponse>;
+  dispatchSessionTurn?: (args: SessionDispatchTurnInput) => Promise<SessionDispatchTurnResponse>;
   /** Encrypted Roost-backed logical history access for remote renderers. */
   /** Ordinary cloud reads need an online, operation-bound control-plane verdict. */
   authorizeSessionHistoryRead?: (args: {

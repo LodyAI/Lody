@@ -105,6 +105,7 @@ import {
   MachineAcpBinaryStatusResponseSchema,
   MachineIdSchema,
   SessionCancelResponseSchema,
+  SessionDispatchTurnPayloadSchema,
   SessionDispatchTurnResponseSchema,
   SessionEditAndResendResponseSchema,
   SessionEditAndResendSpecSchema,
@@ -1388,17 +1389,7 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('session/dispatch-turn'),
     params: z.union([
-      z
-        .object({
-          sessionId: SessionIdSchema,
-          userTurnId: z.string().trim().min(1),
-          userId: z.string().trim().min(1),
-          timestamp: z.string().trim().min(1),
-          inputOrigin: z.enum(['human', 'agent']).optional(),
-          // The CLI and the Streams RPC server both normalize the opaque config.
-          inputConfig: z.record(z.string(), z.unknown()),
-        })
-        .strict(),
+      SessionDispatchTurnPayloadSchema,
       // Never include a speculative payload with a history-only handoff. A
       // daemon without this capability cannot accidentally run the request.
       z
