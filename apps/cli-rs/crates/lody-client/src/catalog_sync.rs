@@ -24,8 +24,8 @@ use lody_ports::{
     ClockPort, MachineId, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId,
 };
 use loro_repo_client::loro_repo_types::{
-    ClientRequest, FlockOp, FlockPageCursor, FlockReadBudget, FlockScanQuery, RemoteHealthState,
-    RemoteStatus, RoomKey, RpcResult, TxId, WireValue, WritePrecondition,
+    ClientRequest, FlockKey, FlockOp, FlockPageCursor, FlockReadBudget, FlockScanQuery,
+    RemoteHealthState, RemoteStatus, RoomKey, RpcResult, TxId, WireValue, WritePrecondition,
 };
 use loro_repo_client::{FlockStateDelta, Namespace, Observed, ReadMode, RepoClient};
 use parking_lot::{Mutex, RwLock};
@@ -67,6 +67,86 @@ pub(crate) struct FlockScanSnapshot {
     pub(crate) rows: FlockRowMap,
 }
 
+const MAX_FLOCK_SCAN_RETRIES: usize = 8;
+
+/// Scans live rows in `room` (optionally scoped to `prefix`) using paginated
+/// `FlockScanPage` RPCs. Restarts from scratch on `PreconditionFailed` so a
+/// concurrent write advancing `room_tx_id` mid-scan does not abort the read.
+pub(crate) async fn scan_flock_room_prefix(
+    repo_client: &RepoClient,
+    workspace_id: &WorkspaceId,
+    room: RoomKey,
+    prefix: Option<FlockKey>,
+) -> PortResult<FlockScanSnapshot> {
+    'retry: for attempt in 0..MAX_FLOCK_SCAN_RETRIES {
+        let mut cursor: Option<FlockPageCursor> = None;
+        let mut rows = BTreeMap::new();
+
+        loop {
+            let res = repo_client
+                .raw_call(ClientRequest::FlockScanPage {
+                    namespace: workspace_id.0.clone(),
+                    room: room.clone(),
+                    query: FlockScanQuery {
+                        prefix: prefix.clone(),
+                        ..FlockScanQuery::default()
+                    },
+                    budget: FlockReadBudget {
+                        max_rows: FLOCK_SCAN_MAX_ROWS,
+                        max_bytes: FLOCK_SCAN_MAX_BYTES,
+                    },
+                    cursor: cursor.take(),
+                })
+                .await;
+
+            match res {
+                Ok(RpcResult::FlockPage {
+                    room_tx_id: page_room_tx_id,
+                    page,
+                    ..
+                }) => {
+                    for entry in &page.entries {
+                        apply_wire_row(
+                            &mut rows,
+                            &entry.key,
+                            (!entry.deleted).then_some(&entry.value),
+                        )?;
+                    }
+                    if page.eof {
+                        return Ok(FlockScanSnapshot {
+                            room_tx_id: page_room_tx_id,
+                            rows,
+                        });
+                    }
+                    cursor = page.cursor;
+                    if cursor.is_none() {
+                        return Ok(FlockScanSnapshot {
+                            room_tx_id: page_room_tx_id,
+                            rows,
+                        });
+                    }
+                }
+                Ok(other) => {
+                    return Err(PortError::new(
+                        PortErrorKind::Internal,
+                        format!("expected flock_page from scan, got {other:?}"),
+                    ));
+                }
+                Err(err)
+                    if is_precondition_failed(&err) && attempt + 1 < MAX_FLOCK_SCAN_RETRIES =>
+                {
+                    continue 'retry;
+                }
+                Err(err) => return Err(map_client_err(err)),
+            }
+        }
+    }
+    Err(PortError::new(
+        PortErrorKind::Conflict,
+        "flock_scan_cas_retry_exhausted",
+    ))
+}
+
 /// Scans every live row in `room` using paginated `FlockScanPage` RPCs so
 /// Meta keys outside `["e"]`/`["m"]` (such as `["p"]`, `["mc"]`, `["mi"]`)
 /// and Machine/Workspace Flock keys are observed completely alongside `room_tx_id`.
@@ -75,59 +155,7 @@ pub(crate) async fn scan_flock_room_all(
     workspace_id: &WorkspaceId,
     room: RoomKey,
 ) -> PortResult<FlockScanSnapshot> {
-    let mut cursor: Option<FlockPageCursor> = None;
-    let mut rows = BTreeMap::new();
-
-    loop {
-        let res = repo_client
-            .raw_call(ClientRequest::FlockScanPage {
-                namespace: workspace_id.0.clone(),
-                room: room.clone(),
-                query: FlockScanQuery::default(),
-                budget: FlockReadBudget {
-                    max_rows: FLOCK_SCAN_MAX_ROWS,
-                    max_bytes: FLOCK_SCAN_MAX_BYTES,
-                },
-                cursor: cursor.take(),
-            })
-            .await
-            .map_err(map_client_err)?;
-
-        match res {
-            RpcResult::FlockPage {
-                room_tx_id: page_room_tx_id,
-                page,
-                ..
-            } => {
-                for entry in &page.entries {
-                    apply_wire_row(
-                        &mut rows,
-                        &entry.key,
-                        (!entry.deleted).then_some(&entry.value),
-                    )?;
-                }
-                if page.eof {
-                    return Ok(FlockScanSnapshot {
-                        room_tx_id: page_room_tx_id,
-                        rows,
-                    });
-                }
-                cursor = page.cursor;
-                if cursor.is_none() {
-                    return Ok(FlockScanSnapshot {
-                        room_tx_id: page_room_tx_id,
-                        rows,
-                    });
-                }
-            }
-            other => {
-                return Err(PortError::new(
-                    PortErrorKind::Internal,
-                    format!("expected flock_page from scan, got {other:?}"),
-                ));
-            }
-        }
-    }
+    scan_flock_room_prefix(repo_client, workspace_id, room, None).await
 }
 
 pub(crate) fn map_to_flock_rows(rows: &FlockRowMap) -> Vec<FlockRow> {
