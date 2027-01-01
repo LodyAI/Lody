@@ -15,7 +15,7 @@ use crate::rpc::{
     load_session_meta_fields_cas, now_epoch_ms, now_iso,
     roost_access::{assert_roost_write_allowed, is_roost_session},
     roost_ops::{RoostUserTurnLookup, lookup_roost_user_turn},
-    roost_write::{RoostSendTurnContext, meta_fields_mark_turn_retired, send_roost_direct_turn},
+    roost_write::{RoostSendTurnContext, send_roost_direct_turn},
 };
 use lody_mobile_projection::{SendTurnResult, validate_uuid_like};
 use lody_ports::{
@@ -57,17 +57,6 @@ fn entitlement_allows_send(status: EntitlementStatus) -> bool {
                 ..
             }
     )
-}
-
-fn active_processing_turn(fields: &BTreeMap<String, Value>) -> Option<&str> {
-    fields.get("processingUserMsgId")?.as_str().filter(|id| {
-        !id.is_empty()
-            && id.len() <= 256
-            && id.trim() == *id
-            && *id != "cancel-active"
-            && !id.chars().any(char::is_control)
-            && !meta_fields_mark_turn_retired(fields, id)
-    })
 }
 
 fn target_machine_from_meta(fields: &BTreeMap<String, Value>) -> PortResult<&str> {
@@ -301,9 +290,9 @@ impl DesktopWindow {
         let (_, fields) = load_session_meta_fields_cas(runtime, ws, sid).await?;
         ensure_writable_roost_meta(&fields)?;
         let target_machine_id = target_machine_from_meta(&fields)?.to_owned();
-        if active_processing_turn(&fields) != Some(expected_turn_id) {
-            return Ok(false);
-        }
+        // Forward `expected_turn_id` directly to `session/cancel`: the UI supplies
+        // `activeAssistantTurnId` (or fallback turn ID), never `meta.processingUserMsgId`,
+        // so the executing runner owns authoritative turn matching.
         let request = json!({
             "sessionId": sid.0,
             "turnId": expected_turn_id,

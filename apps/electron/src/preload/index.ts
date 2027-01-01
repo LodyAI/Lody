@@ -28,6 +28,19 @@ const bootProfiler = process.env['LODY_E2E_BOOT_PROFILE'] === '1' ? createBootPr
 const clientLossProbe =
   process.argv.includes(E2EE_CLIENT_LOSS_PROBE.argument) && process.env['LODY_E2E'] === '1'
 
+if (process.argv.includes('--lody-enable-roost-default')) {
+  try {
+    if (window.localStorage.getItem('lody-roost-history-enabled') === null) {
+      if (window.localStorage.getItem('lody-developer-mode-enabled') === null) {
+        window.localStorage.setItem('lody-developer-mode-enabled', 'true')
+      }
+      window.localStorage.setItem('lody-roost-history-enabled', 'true')
+    }
+  } catch {
+    // Ignore origins without localStorage access.
+  }
+}
+
 const webUtilsBridge = {
   getPathForFile: (file: File) => webUtils.getPathForFile(file)
 }
