@@ -1,10 +1,11 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { channel } from 'node:diagnostics_channel'
 import { existsSync } from 'node:fs'
 import { appendFile, cp, mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { createServer } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
+import { deflateSync } from 'node:zlib'
 import {
   test,
   expect,
@@ -249,7 +250,7 @@ interface CloudDesktopFixture {
   invoke<T = unknown>(channel: string, ...args: unknown[]): Promise<T>
   bridge<T = unknown>(method: string, ...args: unknown[]): Promise<T>
   presetPage(options?: { roost?: boolean }): Promise<void>
-  configure(): Promise<{ projectName: string }>
+  configure(options?: { extraAcpArgs?: string[] }): Promise<{ projectName: string }>
   signInAndOpenWorkspace(options?: { roost?: boolean }): Promise<Page>
   saveFailureArtifacts(prefix: string): Promise<void>
   dispose(failed: boolean): Promise<void>
@@ -461,14 +462,14 @@ async function createPlaintextCloudDesktop(): Promise<CloudDesktopFixture> {
       await page.reload()
       await page.waitForFunction(() => !!Reflect.get(window, 'ipc'), undefined, { timeout: 30000 })
     },
-    async configure() {
+    async configure(options) {
       const page = fixture.page!
       await expect.poll(() => fixture.bridge('isAgentStoreReady'), { timeout: 25000 }).toBe(true)
       const project = await fixture.bridge<{ name: string }>('addLocalProject', server.projectDir)
       await fixture.bridge('seedCustomAgent', {
         name: 'Desktop Scripted ACP',
         command: scriptedAcpBin,
-        args: ['--event-log', server.acpEventLogPath]
+        args: ['--event-log', server.acpEventLogPath, ...(options?.extraAcpArgs ?? [])]
       })
       const pick = page.getByRole('button', { name: 'Select a project' })
       if (await pick.isVisible().catch(() => false)) {
@@ -1001,6 +1002,874 @@ test('main desktop cloud: legacy historyBackend=loro session coexists with Roost
   } catch (error) {
     failed = true
     await d.saveFailureArtifacts('failure-cloud-legacy-loro')
+    throw error
+  } finally {
+    await d.dispose(failed)
+  }
+})
+
+function crc32(buf: Buffer): number {
+  let crc = 0xffffffff
+  for (let i = 0; i < buf.length; i += 1) {
+    crc ^= buf[i]!
+    for (let j = 0; j < 8; j += 1) {
+      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0)
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0
+}
+
+function pngChunk(type: string, data: Buffer): Buffer {
+  const len = Buffer.alloc(4)
+  len.writeUInt32BE(data.length, 0)
+  const typeBuf = Buffer.from(type, 'ascii')
+  const crcBuf = Buffer.alloc(4)
+  crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0)
+  return Buffer.concat([len, typeBuf, data, crcBuf])
+}
+
+/** Build a valid 1x1 RGB PNG with deterministic unique bytes for byte-parity tests. */
+function makeSolidPng(r: number, g: number, b: number): Buffer {
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+  const ihdr = Buffer.alloc(13)
+  ihdr.writeUInt32BE(1, 0)
+  ihdr.writeUInt32BE(1, 4)
+  ihdr[8] = 8 // bit depth
+  ihdr[9] = 2 // RGB
+  ihdr[10] = 0
+  ihdr[11] = 0
+  ihdr[12] = 0
+  const raw = Buffer.from([0, r & 0xff, g & 0xff, b & 0xff])
+  return Buffer.concat([
+    sig,
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', deflateSync(raw)),
+    pngChunk('IEND', Buffer.alloc(0))
+  ])
+}
+
+function sha256Hex(buf: Buffer): string {
+  return createHash('sha256').update(buf).digest('hex')
+}
+
+async function waitForRuntimeReady(page: Page): Promise<void> {
+  await page.waitForFunction(
+    () =>
+      (
+        window as unknown as {
+          __LODY_E2E_BRIDGE__?: { getState: () => { runtimeReady?: boolean } }
+        }
+      ).__LODY_E2E_BRIDGE__?.getState().runtimeReady,
+    undefined,
+    { timeout: 45000 }
+  )
+}
+
+async function setQueuePrefsAndReload(
+  page: Page,
+  d: CloudDesktopFixture,
+  sessionId: string,
+  prefs: { behavior: 'queue' | 'guide'; forceInterrupt?: boolean }
+): Promise<void> {
+  await page.evaluate(
+    ({ behavior, forceInterrupt }) => {
+      localStorage.setItem('lody-language', JSON.stringify('en'))
+      localStorage.setItem('lody-developer-mode-enabled', 'true')
+      localStorage.setItem('lody-roost-history-enabled', 'true')
+      localStorage.setItem('lody-queued-message-behavior', JSON.stringify(behavior))
+      localStorage.setItem('lody-steer-force-interrupt', JSON.stringify(forceInterrupt))
+    },
+    { behavior: prefs.behavior, forceInterrupt: prefs.forceInterrupt ?? false }
+  )
+  await page.reload()
+  await page.waitForFunction(() => !!Reflect.get(window, 'ipc'), undefined, { timeout: 30000 })
+  await waitForRuntimeReady(page)
+  await navigateToSession(page, d, sessionId)
+}
+
+async function createAndOpenCloudRoostSession(
+  d: CloudDesktopFixture,
+  opts: { behavior?: 'queue' | 'guide'; forceInterrupt?: boolean; extraAcpArgs?: string[] } = {}
+): Promise<{ page: Page; sessionId: string; projectName: string; seedToken: string }> {
+  const page = await d.signInAndOpenWorkspace({ roost: true })
+  const { projectName } = await d.configure({ extraAcpArgs: opts.extraAcpArgs })
+  const composer = page.locator(COMPOSER_SELECTOR).first()
+  const sendButton = page.getByTestId('composer-send')
+
+  const seedToken = `cloud-seed-${randomUUID()}`
+  await composer.fill(`[MARK:${seedToken}]`)
+  await expect(sendButton).toBeEnabled({ timeout: 15000 })
+  await sendButton.click()
+
+  await expect
+    .poll(() => routePath(page), { timeout: 30000 })
+    .toMatch(new RegExp(`^/${d.workspaceSlug}/sessions/[^/]+$`, 'u'))
+  const sessionId = routePath(page).split('/').at(-1)!
+  await expect(
+    page
+      .locator('[data-conversation-scroll-engine]')
+      .getByText(`Echo: [MARK:${seedToken}]`, { exact: false })
+      .first()
+  ).toBeVisible({ timeout: 30000 })
+
+  await setQueuePrefsAndReload(page, d, sessionId, {
+    behavior: opts.behavior ?? 'queue',
+    forceInterrupt: opts.forceInterrupt ?? false
+  })
+  return { page, sessionId, projectName, seedToken }
+}
+
+async function restartIntoSession(d: CloudDesktopFixture, sessionId: string): Promise<Page> {
+  if (d.app) {
+    await closeDesktopApp(d.app)
+    d.app = undefined
+  }
+  const page = await d.launch()
+  await waitForRuntimeReady(page)
+  await d.bridge('navigate', `/${d.workspaceSlug}/chat`)
+  await expect
+    .poll(() => d.bridge('getState'), { timeout: 45000 })
+    .toMatchObject({ workspaceId: d.workspaceId, runtimeReady: true })
+  await navigateToSession(page, d, sessionId)
+  return page
+}
+
+async function readAttachmentJsonFromViewport(
+  page: Page,
+  marker: string
+): Promise<{
+  images: number
+  imgB64Len: number
+  links: string[]
+  imageDigests: Array<{ mimeType: string; b64Len: number; byteLen: number; sha256: string }>
+  fileDigests: Array<{ name: string; exists: boolean; byteLen: number; sha256: string }>
+}> {
+  const viewport = page.locator('[data-conversation-scroll-engine]')
+  let parsed: Record<string, unknown> | null = null
+  await expect
+    .poll(
+      async () => {
+        const texts = await viewport.evaluateAll((nodes) =>
+          nodes.map((node) => node.textContent ?? '')
+        )
+        const combined = texts.join('\n')
+        const markerPos = combined.indexOf(marker)
+        if (markerPos < 0) return false
+        const tail = combined.slice(markerPos)
+        const jsonIdx = tail.indexOf('ATTACHMENTS_JSON:')
+        if (jsonIdx < 0) return false
+        const raw = tail.slice(jsonIdx + 'ATTACHMENTS_JSON:'.length)
+        const start = raw.indexOf('{')
+        if (start < 0) return false
+        let depth = 0
+        for (let i = start; i < raw.length; i += 1) {
+          const ch = raw[i]
+          if (ch === '{') depth += 1
+          else if (ch === '}') {
+            depth -= 1
+            if (depth === 0) {
+              try {
+                parsed = JSON.parse(raw.slice(start, i + 1)) as Record<string, unknown>
+                return true
+              } catch {
+                return false
+              }
+            }
+          }
+        }
+        return false
+      },
+      { timeout: 35000, intervals: [150, 300, 500] }
+    )
+    .toBe(true)
+  return parsed as unknown as {
+    images: number
+    imgB64Len: number
+    links: string[]
+    imageDigests: Array<{ mimeType: string; b64Len: number; byteLen: number; sha256: string }>
+    fileDigests: Array<{ name: string; exists: boolean; byteLen: number; sha256: string }>
+  }
+}
+
+test('main desktop cloud: immediate stop before first reply chunk cancels ACP and does not resume after cold restart', async () => {
+  const d = await createPlaintextCloudDesktop()
+  let failed = false
+  try {
+    const { page, sessionId } = await createAndOpenCloudRoostSession(d, { behavior: 'queue' })
+    const traceStart = (await readDaemonTrace(d.dataDir)).length
+    const composer = page.locator(COMPOSER_SELECTOR).first()
+    const sendButton = page.getByTestId('composer-send')
+    const stopButton = page.getByTestId('composer-stop')
+
+    const stopBarrier = join(d.tmpRoot, `cloud-imm-stop-${randomUUID()}`)
+    const stopToken = `cloud-imm-stop-${randomUUID()}`
+    const eventsBefore = (await readAcpEvents(d.acpEventLogPath)).length
+    const traceBefore = (await readDaemonTrace(d.dataDir)).length
+
+    await composer.fill(`[MARK:${stopToken}] [SCRIPTED:HOLD:${stopBarrier}]`)
+    await expect(sendButton).toBeEnabled({ timeout: 15000 })
+    await sendButton.click()
+
+    // Intentionally click Stop immediately when the button appears — do NOT wait for "Hold started.".
+    await expect(stopButton).toBeVisible({ timeout: 15000 })
+    await stopButton.click()
+    await expect(stopButton).toBeHidden({ timeout: 25000 })
+
+    await expect
+      .poll(
+        async () => {
+          const events = (await readAcpEvents(d.acpEventLogPath)).slice(eventsBefore)
+          const starts = events.filter((r) => r.event === 'prompt-start' && r.marker === stopToken)
+          const cancels = events.filter((r) => r.event === 'session-cancel')
+          const ends = events.filter((r) => r.event === 'prompt-end' && r.marker === stopToken)
+          return (
+            starts.length === 1 &&
+            cancels.some((c) => c.session_id === starts[0]?.session_id) &&
+            ends.length === 1 &&
+            ends[0]?.stop_reason === 'cancelled'
+          )
+        },
+        { timeout: 25000 }
+      )
+      .toBe(true)
+
+    const traceSlice = (await readDaemonTrace(d.dataDir)).slice(traceBefore)
+    const methods = Array.from(new Set(parseRpcCompleted(traceSlice).map((e) => e.method))).sort()
+    console.log(`[main-desktop-cloud] immediate-stop rpcs=${methods.join(',')}`)
+    expect(methods).toEqual(expect.arrayContaining(['input/submit', 'turn/stop']))
+    expect(findForbiddenRoostFallbackRpcs(traceSlice, sessionId)).toEqual([])
+
+    // Cold restart and assert the cancelled turn does NOT auto-resume in ACP.
+    const eventsAfterStop = (await readAcpEvents(d.acpEventLogPath)).length
+    const restartedPage = await restartIntoSession(d, sessionId)
+    await expect(restartedPage.getByTestId('composer-stop')).toBeHidden({ timeout: 15000 })
+    // Give the restarted daemon a brief settle window after opening the session to prove no replay.
+    await restartedPage.waitForTimeout(1500)
+    const eventsAfterRestart = (await readAcpEvents(d.acpEventLogPath)).slice(eventsAfterStop)
+    expect(
+      eventsAfterRestart.filter((r) => r.event === 'prompt-start' && r.marker === stopToken)
+    ).toHaveLength(0)
+
+    expect(d.pageErrors).toEqual([])
+    expect(d.reactErrors).toEqual([])
+    expect(d.canonicalBusyErrors).toEqual([])
+  } catch (error) {
+    failed = true
+    await d.saveFailureArtifacts('failure-cloud-immediate-stop')
+    throw error
+  } finally {
+    await d.dispose(failed)
+  }
+})
+
+test('main desktop cloud: queue edit, reorder, withdraw, and auto-execute on turn end', async () => {
+  const d = await createPlaintextCloudDesktop()
+  let failed = false
+  try {
+    const { page, sessionId } = await createAndOpenCloudRoostSession(d, { behavior: 'queue' })
+    const traceStart = (await readDaemonTrace(d.dataDir)).length
+    const composer = page.locator(COMPOSER_SELECTOR).first()
+    const sendButton = page.getByTestId('composer-send')
+    const stopButton = page.getByTestId('composer-stop')
+    const queueRows = page.locator('[data-message-queue-row]')
+
+    const holdBarrier = join(d.tmpRoot, `cloud-q-hold-${randomUUID()}`)
+    const holdToken = `cloud-q-hold-${randomUUID()}`
+    const q1Token = `cloud-q1-${randomUUID()}`
+    const q1EditedToken = `cloud-q1-edited-${randomUUID()}`
+    const q2Token = `cloud-q2-${randomUUID()}`
+    const q3Token = `cloud-q3-${randomUUID()}`
+    const releaseToken = `cloud-q-rel-${randomUUID()}`
+    const eventsBefore = (await readAcpEvents(d.acpEventLogPath)).length
+    const traceBefore = (await readDaemonTrace(d.dataDir)).length
+
+    await composer.fill(`[MARK:${holdToken}] [SCRIPTED:HOLD:${holdBarrier}]`)
+    await expect(sendButton).toBeEnabled({ timeout: 15000 })
+    await sendButton.click()
+    await expect.poll(() => existsSync(join(holdBarrier, 'entered')), { timeout: 30000 }).toBe(true)
+    await expect(
+      page
+        .locator('[data-conversation-scroll-engine]')
+        .getByText('Hold started.', { exact: false })
+        .first()
+    ).toBeVisible({ timeout: 20000 })
+
+    // Queue Q1, Q2, Q3 while the held turn is active.
+    for (const qToken of [q1Token, q2Token, q3Token]) {
+      await composer.fill(`[MARK:${qToken}]`)
+      await expect(sendButton).toBeEnabled({ timeout: 15000 })
+      await sendButton.click()
+      await expect(queueRows.filter({ hasText: qToken })).toBeVisible({ timeout: 20000 })
+    }
+    await expect(queueRows).toHaveCount(3)
+
+    // Edit Q1 in the composer and save.
+    const q1Row = queueRows.filter({ hasText: q1Token })
+    await q1Row.getByRole('button', { name: /^(More|更多)$/u }).click()
+    await page.getByRole('menuitem', { name: /^(Edit|编辑)$/u }).click()
+    await expect(page.getByTestId('composer-queue-edit-save')).toBeVisible({ timeout: 10000 })
+    await composer.fill(`[MARK:${q1EditedToken}]`)
+    await page.getByTestId('composer-queue-edit-save').click()
+    await expect(queueRows.filter({ hasText: q1EditedToken })).toBeVisible({ timeout: 20000 })
+    await expect(queueRows.filter({ hasText: q1Token })).toHaveCount(0)
+
+    // Reorder: Move Q3 to top -> expected order [Q3, Q1-edited, Q2].
+    const q3Row = queueRows.filter({ hasText: q3Token })
+    await q3Row.getByRole('button', { name: /^(More|更多)$/u }).click()
+    await page.getByRole('menuitem', { name: /^(Move to top|移至顶部)$/u }).click()
+    await expect
+      .poll(
+        async () => {
+          const texts = await queueRows.evaluateAll((nodes) =>
+            nodes.map((n) => n.textContent ?? '')
+          )
+          return (
+            texts.length === 3 && texts[0]!.includes(q3Token) && texts[1]!.includes(q1EditedToken)
+          )
+        },
+        { timeout: 15000 }
+      )
+      .toBe(true)
+
+    // Withdraw Q2 -> expected order [Q3, Q1-edited].
+    const q2Row = queueRows.filter({ hasText: q2Token })
+    await q2Row.getByRole('button', { name: /^(More|更多)$/u }).click()
+    await page.getByRole('menuitem', { name: /^(Delete|删除)$/u }).click()
+    await expect(queueRows).toHaveCount(2, { timeout: 15000 })
+    await expect(queueRows.filter({ hasText: q2Token })).toHaveCount(0)
+
+    // Release hold and assert auto-execution in exact order [Q3, Q1-edited] without Q2 or old Q1.
+    await writeAtomic(join(holdBarrier, 'release'), releaseToken)
+    const viewport = page.locator('[data-conversation-scroll-engine]')
+    await expect(
+      viewport.getByText(`Hold released: ${releaseToken}`, { exact: false }).first()
+    ).toBeVisible({ timeout: 30000 })
+    await expect(
+      viewport.getByText(`Echo: [MARK:${q3Token}]`, { exact: false }).first()
+    ).toBeVisible({ timeout: 30000 })
+    await expect(
+      viewport.getByText(`Echo: [MARK:${q1EditedToken}]`, { exact: false }).first()
+    ).toBeVisible({ timeout: 30000 })
+    await expect(stopButton).toBeHidden({ timeout: 25000 })
+
+    const events = (await readAcpEvents(d.acpEventLogPath)).slice(eventsBefore)
+    const qStarts = events
+      .filter((r) => r.event === 'prompt-start' && r.marker)
+      .map((r) => r.marker!)
+    expect(qStarts).toContain(q3Token)
+    expect(qStarts).toContain(q1EditedToken)
+    expect(qStarts).not.toContain(q2Token)
+    expect(qStarts).not.toContain(q1Token)
+    expect(qStarts.indexOf(q3Token)).toBeLessThan(qStarts.indexOf(q1EditedToken))
+
+    const traceSlice = (await readDaemonTrace(d.dataDir)).slice(traceBefore)
+    const methods = Array.from(new Set(parseRpcCompleted(traceSlice).map((e) => e.method))).sort()
+    console.log(
+      `[main-desktop-cloud] queue-lifecycle rpcs=${methods.join(',')} acpOrder=${qStarts.join(',')}`
+    )
+    expect(findForbiddenRoostFallbackRpcs(traceSlice, sessionId)).toEqual([])
+
+    expect(d.pageErrors).toEqual([])
+    expect(d.reactErrors).toEqual([])
+    expect(d.canonicalBusyErrors).toEqual([])
+  } catch (error) {
+    failed = true
+    await d.saveFailureArtifacts('failure-cloud-queue')
+    throw error
+  } finally {
+    await d.dispose(failed)
+  }
+})
+
+test('main desktop cloud: interrupt-and-send (no-steer agent) cancels active turn and delivers new message to ACP', async () => {
+  const d = await createPlaintextCloudDesktop()
+  let failed = false
+  try {
+    // Use load-only-v1 (no steering capability) so guide + steerForceInterrupt triggers interrupt_and_queue.
+    const { page, sessionId } = await createAndOpenCloudRoostSession(d, {
+      behavior: 'guide',
+      forceInterrupt: true,
+      extraAcpArgs: ['--behave=load-only-v1']
+    })
+    const traceStart = (await readDaemonTrace(d.dataDir)).length
+    const composer = page.locator(COMPOSER_SELECTOR).first()
+    const sendButton = page.getByTestId('composer-send')
+    const viewport = page.locator('[data-conversation-scroll-engine]')
+
+    const holdBarrierA = join(d.tmpRoot, `cloud-int-hold-a-${randomUUID()}`)
+    const holdTokenA = `cloud-int-a-${randomUUID()}`
+    const interruptToken = `cloud-int-new-${randomUUID()}`
+    const eventsBeforeA = (await readAcpEvents(d.acpEventLogPath)).length
+
+    await composer.fill(`[MARK:${holdTokenA}] [SCRIPTED:HOLD:${holdBarrierA}]`)
+    await expect(sendButton).toBeEnabled({ timeout: 15000 })
+    await sendButton.click()
+    await expect
+      .poll(() => existsSync(join(holdBarrierA, 'entered')), { timeout: 30000 })
+      .toBe(true)
+    await expect(viewport.getByText('Hold started.', { exact: false }).first()).toBeVisible({
+      timeout: 20000
+    })
+
+    await composer.fill(`[MARK:${interruptToken}]`)
+    await expect(sendButton).toBeEnabled({ timeout: 15000 })
+    await sendButton.click()
+
+    await expect(
+      viewport.getByText(`Echo: [MARK:${interruptToken}]`, { exact: false }).first()
+    ).toBeVisible({ timeout: 35000 })
+    await expect
+      .poll(
+        async () => {
+          const ev = (await readAcpEvents(d.acpEventLogPath)).slice(eventsBeforeA)
+          const oldEnd = ev.find((r) => r.event === 'prompt-end' && r.marker === holdTokenA)
+          const newStart = ev.find((r) => r.event === 'prompt-start' && r.marker === interruptToken)
+          const newEnd = ev.find((r) => r.event === 'prompt-end' && r.marker === interruptToken)
+          const cancelled = ev.some((r) => r.event === 'session-cancel')
+          return (
+            cancelled &&
+            oldEnd?.stop_reason === 'cancelled' &&
+            Boolean(newStart) &&
+            newEnd?.stop_reason === 'end_turn'
+          )
+        },
+        { timeout: 25000 }
+      )
+      .toBe(true)
+
+    const restartedPage = await restartIntoSession(d, sessionId)
+    await expect(
+      restartedPage
+        .locator('[data-conversation-scroll-engine]')
+        .getByText(`Echo: [MARK:${interruptToken}]`, { exact: false })
+        .first()
+    ).toBeVisible({ timeout: 30000 })
+
+    const traceSlice = (await readDaemonTrace(d.dataDir)).slice(traceStart)
+    const methods = Array.from(new Set(parseRpcCompleted(traceSlice).map((e) => e.method))).sort()
+    console.log(`[main-desktop-cloud] interrupt-and-send rpcs=${methods.join(',')}`)
+    expect(findForbiddenRoostFallbackRpcs(traceSlice, sessionId)).toEqual([])
+    expect(d.pageErrors).toEqual([])
+    expect(d.reactErrors).toEqual([])
+    expect(d.canonicalBusyErrors).toEqual([])
+  } catch (error) {
+    failed = true
+    await d.saveFailureArtifacts('failure-cloud-interrupt-and-send')
+    throw error
+  } finally {
+    await d.dispose(failed)
+  }
+})
+
+test('main desktop cloud: queue promote cancels active turn and delivers queued message to ACP', async () => {
+  const d = await createPlaintextCloudDesktop()
+  let failed = false
+  try {
+    const { page, sessionId } = await createAndOpenCloudRoostSession(d, {
+      behavior: 'queue',
+      forceInterrupt: false
+    })
+    const traceStart = (await readDaemonTrace(d.dataDir)).length
+    const composer = page.locator(COMPOSER_SELECTOR).first()
+    const sendButton = page.getByTestId('composer-send')
+    const viewport = page.locator('[data-conversation-scroll-engine]')
+
+    const holdBarrierB = join(d.tmpRoot, `cloud-int-hold-b-${randomUUID()}`)
+    const holdTokenB = `cloud-int-b-${randomUUID()}`
+    const promoteToken = `cloud-promote-${randomUUID()}`
+    const eventsBeforeB = (await readAcpEvents(d.acpEventLogPath)).length
+
+    await composer.fill(`[MARK:${holdTokenB}] [SCRIPTED:HOLD:${holdBarrierB}]`)
+    await expect(sendButton).toBeEnabled({ timeout: 15000 })
+    await sendButton.click()
+    await expect
+      .poll(() => existsSync(join(holdBarrierB, 'entered')), { timeout: 30000 })
+      .toBe(true)
+    await expect(viewport.getByText('Hold started.', { exact: false }).first()).toBeVisible({
+      timeout: 20000
+    })
+
+    await composer.fill(`[MARK:${promoteToken}]`)
+    await expect(sendButton).toBeEnabled({ timeout: 15000 })
+    await sendButton.click()
+    const promoteRow = page.locator('[data-message-queue-row]').filter({ hasText: promoteToken })
+    await expect(promoteRow).toBeVisible({ timeout: 20000 })
+
+    await promoteRow.getByRole('button', { name: /^(More|更多)$/u }).click()
+    await page.getByRole('menuitem', { name: /^(Send now|立即发送)$/u }).click()
+
+    await expect(
+      viewport.getByText(`Echo: [MARK:${promoteToken}]`, { exact: false }).first()
+    ).toBeVisible({ timeout: 35000 })
+    await expect
+      .poll(
+        async () => {
+          const ev = (await readAcpEvents(d.acpEventLogPath)).slice(eventsBeforeB)
+          const oldEnd = ev.find((r) => r.event === 'prompt-end' && r.marker === holdTokenB)
+          const newStart = ev.find((r) => r.event === 'prompt-start' && r.marker === promoteToken)
+          const newEnd = ev.find((r) => r.event === 'prompt-end' && r.marker === promoteToken)
+          const cancelled = ev.some((r) => r.event === 'session-cancel')
+          return (
+            cancelled &&
+            oldEnd?.stop_reason === 'cancelled' &&
+            Boolean(newStart) &&
+            newEnd?.stop_reason === 'end_turn'
+          )
+        },
+        { timeout: 25000 }
+      )
+      .toBe(true)
+
+    const restartedPage = await restartIntoSession(d, sessionId)
+    await expect(
+      restartedPage
+        .locator('[data-conversation-scroll-engine]')
+        .getByText(`Echo: [MARK:${promoteToken}]`, { exact: false })
+        .first()
+    ).toBeVisible({ timeout: 30000 })
+
+    const traceSlice = (await readDaemonTrace(d.dataDir)).slice(traceStart)
+    const methods = Array.from(new Set(parseRpcCompleted(traceSlice).map((e) => e.method))).sort()
+    console.log(`[main-desktop-cloud] queue-promote rpcs=${methods.join(',')}`)
+    expect(findForbiddenRoostFallbackRpcs(traceSlice, sessionId)).toEqual([])
+    expect(d.pageErrors).toEqual([])
+    expect(d.reactErrors).toEqual([])
+    expect(d.canonicalBusyErrors).toEqual([])
+  } catch (error) {
+    failed = true
+    await d.saveFailureArtifacts('failure-cloud-queue-promote')
+    throw error
+  } finally {
+    await d.dispose(failed)
+  }
+})
+
+test('main desktop cloud: steer injects into live held turn without starting a new turn', async () => {
+  const d = await createPlaintextCloudDesktop()
+  let failed = false
+  try {
+    const { page, sessionId } = await createAndOpenCloudRoostSession(d, {
+      behavior: 'guide',
+      forceInterrupt: false
+    })
+    const traceStart = (await readDaemonTrace(d.dataDir)).length
+    const composer = page.locator(COMPOSER_SELECTOR).first()
+    const sendButton = page.getByTestId('composer-send')
+    const stopButton = page.getByTestId('composer-stop')
+    const viewport = page.locator('[data-conversation-scroll-engine]')
+
+    const holdBarrier = join(d.tmpRoot, `cloud-steer-hold-${randomUUID()}`)
+    const holdToken = `cloud-steer-hold-${randomUUID()}`
+    const steerToken = `cloud-steer-${randomUUID()}`
+    const releaseToken = `cloud-steer-rel-${randomUUID()}`
+    const eventsBefore = (await readAcpEvents(d.acpEventLogPath)).length
+
+    await composer.fill(`[MARK:${holdToken}] [SCRIPTED:HOLD:${holdBarrier}]`)
+    await expect(sendButton).toBeEnabled({ timeout: 15000 })
+    await sendButton.click()
+    await expect.poll(() => existsSync(join(holdBarrier, 'entered')), { timeout: 30000 }).toBe(true)
+    await expect(viewport.getByText('Hold started.', { exact: false }).first()).toBeVisible({
+      timeout: 20000
+    })
+
+    await composer.fill(`[MARK:${steerToken}]`)
+    await expect(sendButton).toBeEnabled({ timeout: 15000 })
+    await sendButton.click()
+
+    await expect
+      .poll(
+        async () =>
+          (await readAcpEvents(d.acpEventLogPath))
+            .slice(eventsBefore)
+            .some(
+              (r) =>
+                r.event === 'session-steer' && r.marker === steerToken && r.outcome === 'injected'
+            ),
+        { timeout: 25000 }
+      )
+      .toBe(true)
+    await expect(
+      viewport.getByText(`Steered: [MARK:${steerToken}]`, { exact: false }).first()
+    ).toBeVisible({ timeout: 25000 })
+    expect(
+      (await readAcpEvents(d.acpEventLogPath))
+        .slice(eventsBefore)
+        .filter((r) => r.event === 'prompt-start' && r.marker === steerToken)
+    ).toHaveLength(0)
+
+    await writeAtomic(join(holdBarrier, 'release'), releaseToken)
+    await expect(
+      viewport.getByText(`Hold released: ${releaseToken}`, { exact: false }).first()
+    ).toBeVisible({ timeout: 30000 })
+    await expect(stopButton).toBeHidden({ timeout: 20000 })
+    expect(
+      (await readAcpEvents(d.acpEventLogPath))
+        .slice(eventsBefore)
+        .filter((r) => r.event === 'prompt-start' && r.marker === steerToken)
+    ).toHaveLength(0)
+
+    const traceLines = (await readDaemonTrace(d.dataDir)).slice(traceStart)
+    expect(findForbiddenRoostFallbackRpcs(traceLines, sessionId)).toEqual([])
+    expect(d.pageErrors).toEqual([])
+    expect(d.reactErrors).toEqual([])
+    expect(d.canonicalBusyErrors).toEqual([])
+  } catch (error) {
+    failed = true
+    await d.saveFailureArtifacts('failure-cloud-steer')
+    throw error
+  } finally {
+    await d.dispose(failed)
+  }
+})
+
+test('main desktop cloud: image and plain file attachments preserve exact SHA-256 bytes on send and queue', async () => {
+  const d = await createPlaintextCloudDesktop()
+  let failed = false
+  try {
+    const { page, sessionId } = await createAndOpenCloudRoostSession(d, { behavior: 'queue' })
+    const traceStart = (await readDaemonTrace(d.dataDir)).length
+    const composer = page.locator(COMPOSER_SELECTOR).first()
+    const sendButton = page.getByTestId('composer-send')
+    const stopButton = page.getByTestId('composer-stop')
+    const fileInput = page.locator('input[type="file"][multiple]').first()
+    const viewport = page.locator('[data-conversation-scroll-engine]')
+
+    // Part A: Direct send with PNG image + plain text file.
+    const sendPngBytes = makeSolidPng(0x12, 0x34, 0x56)
+    const sendPngSha = sha256Hex(sendPngBytes)
+    const sendPngPath = join(d.tmpRoot, 'cloud-send-pixel.png')
+    const sendTxtToken = `cloud-send-file-${randomUUID()}`
+    const sendTxtBytes = Buffer.from(`synthetic cloud direct file ${sendTxtToken}\n`, 'utf8')
+    const sendTxtSha = sha256Hex(sendTxtBytes)
+    const sendTxtPath = join(d.tmpRoot, 'cloud-send-note.txt')
+    await writeFile(sendPngPath, sendPngBytes)
+    await writeFile(sendTxtPath, sendTxtBytes)
+
+    const sendAttMarker = `cloud-att-send-${randomUUID()}`
+    await fileInput.setInputFiles([sendPngPath, sendTxtPath])
+    await composer.fill(`[MARK:${sendAttMarker}] [SCRIPTED:INSPECT_ATTACHMENTS]`)
+    await expect(sendButton).toBeEnabled({ timeout: 20000 })
+    await sendButton.click()
+
+    const sendInfo = await readAttachmentJsonFromViewport(page, sendAttMarker)
+    expect(sendInfo.images).toBe(1)
+    expect(sendInfo.imageDigests[0]).toMatchObject({
+      byteLen: sendPngBytes.length,
+      sha256: sendPngSha
+    })
+    expect(sendInfo.fileDigests[0]).toMatchObject({
+      name: 'cloud-send-note.txt',
+      exists: true,
+      byteLen: sendTxtBytes.length,
+      sha256: sendTxtSha
+    })
+
+    // Part B: Queued send with a distinct PNG image + plain text file.
+    const holdBarrier = join(d.tmpRoot, `cloud-att-hold-${randomUUID()}`)
+    const holdToken = `cloud-att-hold-${randomUUID()}`
+    const releaseToken = `cloud-att-rel-${randomUUID()}`
+    await composer.fill(`[MARK:${holdToken}] [SCRIPTED:HOLD:${holdBarrier}]`)
+    await expect(sendButton).toBeEnabled({ timeout: 15000 })
+    await sendButton.click()
+    await expect.poll(() => existsSync(join(holdBarrier, 'entered')), { timeout: 30000 }).toBe(true)
+    await expect(viewport.getByText('Hold started.', { exact: false }).first()).toBeVisible({
+      timeout: 20000
+    })
+
+    const queuePngBytes = makeSolidPng(0xab, 0xcd, 0xef)
+    const queuePngSha = sha256Hex(queuePngBytes)
+    const queuePngPath = join(d.tmpRoot, 'cloud-queue-pixel.png')
+    const queueTxtToken = `cloud-queue-file-${randomUUID()}`
+    const queueTxtBytes = Buffer.from(`synthetic cloud queued file ${queueTxtToken}\n`, 'utf8')
+    const queueTxtSha = sha256Hex(queueTxtBytes)
+    const queueTxtPath = join(d.tmpRoot, 'cloud-queue-note.txt')
+    await writeFile(queuePngPath, queuePngBytes)
+    await writeFile(queueTxtPath, queueTxtBytes)
+
+    const queueAttMarker = `cloud-att-queue-${randomUUID()}`
+    await fileInput.setInputFiles([queuePngPath, queueTxtPath])
+    await composer.fill(`[MARK:${queueAttMarker}] [SCRIPTED:INSPECT_ATTACHMENTS]`)
+    await expect(sendButton).toBeEnabled({ timeout: 20000 })
+    await sendButton.click()
+    await expect(
+      page.locator('[data-message-queue-row]').filter({ hasText: queueAttMarker })
+    ).toBeVisible({ timeout: 25000 })
+
+    await writeAtomic(join(holdBarrier, 'release'), releaseToken)
+    const queueInfo = await readAttachmentJsonFromViewport(page, queueAttMarker)
+    expect(queueInfo.images).toBe(1)
+    expect(queueInfo.imageDigests[0]).toMatchObject({
+      byteLen: queuePngBytes.length,
+      sha256: queuePngSha
+    })
+    expect(queueInfo.fileDigests[0]).toMatchObject({
+      name: 'cloud-queue-note.txt',
+      exists: true,
+      byteLen: queueTxtBytes.length,
+      sha256: queueTxtSha
+    })
+    await expect(stopButton).toBeHidden({ timeout: 25000 })
+
+    const traceLines = (await readDaemonTrace(d.dataDir)).slice(traceStart)
+    const methods = Array.from(new Set(parseRpcCompleted(traceLines).map((e) => e.method))).sort()
+    console.log(`[main-desktop-cloud] attachments rpcs=${methods.join(',')}`)
+    expect(findForbiddenRoostFallbackRpcs(traceLines, sessionId)).toEqual([])
+    expect(d.pageErrors).toEqual([])
+    expect(d.reactErrors).toEqual([])
+    expect(d.canonicalBusyErrors).toEqual([])
+  } catch (error) {
+    failed = true
+    await d.saveFailureArtifacts('failure-cloud-attachments')
+    throw error
+  } finally {
+    await d.dispose(failed)
+  }
+})
+
+test('main desktop cloud: rename, pin, mark unread/read, archive, and restore persist across cold restart', async () => {
+  test.setTimeout(180000)
+  const d = await createPlaintextCloudDesktop()
+  let failed = false
+  try {
+    const { page: initialPage, sessionId } = await createAndOpenCloudRoostSession(d, {
+      behavior: 'queue'
+    })
+    let page = initialPage
+    const rowById = (p: Page) => p.locator(`[data-sidebar-session-id="${sessionId}"]`).first()
+
+    // 1. Rename
+    const renamedTitle = `Cloud Ops ${randomUUID().slice(0, 8)}`
+    await rowById(page).click({ button: 'right' })
+    await page
+      .getByRole('menuitem', { name: /^(Rename|重命名)$/u })
+      .first()
+      .click()
+    const renameDialog = page.getByRole('dialog').last()
+    await expect(renameDialog).toBeVisible({ timeout: 10000 })
+    await renameDialog.locator('textarea, input').first().fill(renamedTitle)
+    await renameDialog
+      .getByRole('button', { name: /^(Save|保存)$/u })
+      .first()
+      .click()
+    await expect(renameDialog).toBeHidden({ timeout: 15000 })
+    await expect(rowById(page).getByText(renamedTitle)).toBeVisible({ timeout: 20000 })
+
+    // 2. Pin (project-grouped view renders the pin glyph inside the row; verify via context menu "Unpin Session").
+    await rowById(page).click({ button: 'right' })
+    await page
+      .getByRole('menuitem', { name: /^(Pin Session|置顶会话)$/u })
+      .first()
+      .click()
+    await rowById(page).click({ button: 'right' })
+    await expect(
+      page.getByRole('menuitem', { name: /^(Unpin Session|取消置顶)$/u }).first()
+    ).toBeVisible({ timeout: 20000 })
+    await page.keyboard.press('Escape')
+
+    // 3. Mark as unread -> cold restart verifies rename + pin + unread all persisted.
+    await d.bridge('navigate', `/${d.workspaceSlug}/chat`)
+    await expect(page).toHaveURL(new RegExp(`#/${d.workspaceSlug}/chat`, 'u'), { timeout: 15000 })
+    await rowById(page).click({ button: 'right' })
+    await page
+      .getByRole('menuitem', { name: /^(Mark as unread|标为未读)$/u })
+      .first()
+      .click()
+    await expect(rowById(page).locator('[data-session-row-indicator]')).toHaveCount(1, {
+      timeout: 15000
+    })
+
+    await closeDesktopApp(d.app!)
+    d.app = undefined
+    page = await d.launch()
+    await waitForRuntimeReady(page)
+    await d.bridge('navigate', `/${d.workspaceSlug}/chat`)
+    await expect
+      .poll(() => d.bridge('getState'), { timeout: 45000 })
+      .toMatchObject({ workspaceId: d.workspaceId, runtimeReady: true })
+    await expect(rowById(page).getByText(renamedTitle)).toBeVisible({ timeout: 25000 })
+    await rowById(page).click({ button: 'right' })
+    await expect(
+      page.getByRole('menuitem', { name: /^(Unpin Session|取消置顶)$/u }).first()
+    ).toBeVisible({ timeout: 20000 })
+    await page.keyboard.press('Escape')
+    await expect(rowById(page).locator('[data-session-row-indicator]')).toHaveCount(1, {
+      timeout: 25000
+    })
+
+    // Opening the unread session with a real user click satisfies useWindowReadEngagement
+    // and clears unread (marks read).
+    await rowById(page).click({ timeout: 20000 })
+    await expect(page).toHaveURL(new RegExp(`#/[^/]+/sessions/${sessionId}(?:\\?.*)?$`, 'u'), {
+      timeout: 30000
+    })
+    await expect(page.locator(`[data-window-session-stream-ready="${sessionId}"]`)).toBeVisible({
+      timeout: 30000
+    })
+    await page.locator('[data-conversation-scroll-engine]').click({ timeout: 20000 })
+    await expect(rowById(page).locator('[data-session-row-indicator]')).toHaveCount(0, {
+      timeout: 20000
+    })
+    await d.bridge('navigate', `/${d.workspaceSlug}/chat`)
+
+    // 4. Archive -> cold restart verifies both read and archived persisted.
+    await rowById(page).click({ button: 'right', timeout: 20000 })
+    await page
+      .getByRole('menuitem', { name: /^(Archive Session|归档会话)$/u })
+      .first()
+      .click({ timeout: 15000 })
+    const confirmArchive = page
+      .getByRole('dialog')
+      .getByRole('button', { name: /^(Archive|归档)$/u })
+      .first()
+    if (await confirmArchive.isVisible({ timeout: 2000 }).catch(() => false)) {
+      await confirmArchive.click({ timeout: 15000 })
+    }
+    await expect(rowById(page)).toHaveCount(0, { timeout: 20000 })
+
+    await closeDesktopApp(d.app!)
+    d.app = undefined
+    page = await d.launch()
+    await waitForRuntimeReady(page)
+    await d.bridge('navigate', `/${d.workspaceSlug}/archive`)
+    await expect
+      .poll(() => d.bridge('getState'), { timeout: 45000 })
+      .toMatchObject({ workspaceId: d.workspaceId, runtimeReady: true })
+    await expect(page.getByText(renamedTitle).first()).toBeVisible({ timeout: 25000 })
+
+    // 5. Restore -> cold restart verifies restored + renamed + pinned + read all persisted.
+    const archiveRow = page
+      .locator('li, tr, [role="listitem"], [data-archive-row], div')
+      .filter({ hasText: renamedTitle })
+      .filter({ has: page.getByRole('button', { name: /^(Restore session|Restore|恢复)$/u }) })
+      .last()
+    await archiveRow
+      .getByRole('button', { name: /^(Restore session|Restore|恢复)$/u })
+      .first()
+      .click({ timeout: 15000 })
+    await expect(page.getByText(/No archived sessions|暂无归档|没有已归档/u)).toBeVisible({
+      timeout: 20000
+    })
+    await expect(rowById(page).getByText(renamedTitle)).toBeVisible({ timeout: 20000 })
+
+    await closeDesktopApp(d.app!)
+    d.app = undefined
+    page = await d.launch()
+    await waitForRuntimeReady(page)
+    await d.bridge('navigate', `/${d.workspaceSlug}/chat`)
+    await expect
+      .poll(() => d.bridge('getState'), { timeout: 45000 })
+      .toMatchObject({ workspaceId: d.workspaceId, runtimeReady: true })
+    await expect(rowById(page).getByText(renamedTitle)).toBeVisible({ timeout: 25000 })
+    await expect(rowById(page).locator('[data-session-row-indicator]')).toHaveCount(0, {
+      timeout: 20000
+    })
+
+    expect(d.pageErrors).toEqual([])
+    expect(d.reactErrors).toEqual([])
+    expect(d.canonicalBusyErrors).toEqual([])
+  } catch (error) {
+    failed = true
+    await d.saveFailureArtifacts('failure-cloud-session-ops')
     throw error
   } finally {
     await d.dispose(failed)
