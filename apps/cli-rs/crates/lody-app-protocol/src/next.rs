@@ -118,13 +118,6 @@ pub enum StopOutcome {
     Stale,
 }
 
-/// Send modes; targeted modes require the turn observed when composing.
-///
-/// ```compile_fail
-/// use lody_app_protocol::next::{SessionId, SendMode};
-/// let target = SessionId("conversation".into());
-/// let _mode = SendMode::Steer { expected_turn_id: target };
-/// ```
 impl Submit {
     /// Returns the effective execution prompt and whether it differs from the
     /// composed display text (for example when host-generated GenUI state notes
@@ -137,6 +130,13 @@ impl Submit {
     }
 }
 
+/// Send modes; targeted modes require the turn observed when composing.
+///
+/// ```compile_fail
+/// use lody_app_protocol::next::{SessionId, SendMode};
+/// let target = SessionId("conversation".into());
+/// let _mode = SendMode::Steer { expected_turn_id: target };
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "mode",
