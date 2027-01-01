@@ -1,5 +1,6 @@
 import { createLoroStreamsJsonStreamClient } from '@lody/loro-streams-rpc';
 import { ScheduleRepository } from '@lody/shared/schedule-repository';
+import { IDBFactory } from 'fake-indexeddb';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createLoroStreamsTokenProviderLegacy,
@@ -11,6 +12,7 @@ import {
 import type { LoroRepo, TransportAdapter, TransportSubscription } from 'loro-repo';
 import type { E2eeWorkspaceRuntime } from '@lody/platform';
 import { createE2eeContent } from '../src/providers/desktop-e2ee-content';
+import { setCanonicalWorkspaceTransportProvider } from '../src/providers/canonical-app-server-registry';
 import { setElectronIpcBridgeOverride } from '../src/lib/electron-ipc-client';
 
 const mocks = vi.hoisted(() => {
@@ -2145,6 +2147,254 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
     } finally {
       await runtime.dispose();
       setElectronIpcBridgeOverride(null);
+    }
+  });
+
+  it('keeps opening a canonical cloud session when Receipt::Accepted clears creation before doc-metadata arrives, and rejects genuine cancellation', async () => {
+    const previousIndexedDb = (globalThis as { indexedDB?: IDBFactory }).indexedDB;
+    (globalThis as { indexedDB?: IDBFactory }).indexedDB = new IDBFactory();
+    const sessionId = 'sess-canon-create-race' as SessionId;
+    const roomId = getSessionRoomId(sessionId);
+    const canceledSessionId = 'sess-canon-create-cancel' as SessionId;
+    const canceledRoomId = getSessionRoomId(canceledSessionId);
+    const machineId = 'm_cloud_create' as MachineId;
+
+    const submitStarted = Promise.withResolvers<void>();
+    const submitGate = Promise.withResolvers<'accepted'>();
+    const cancelStarted = Promise.withResolvers<void>();
+    const cancelGate = Promise.withResolvers<'accepted'>();
+    const observeCallbacks = new Map<
+      string,
+      Set<(event: { kind: string; patch?: Record<string, unknown>; to?: string }) => void>
+    >();
+    const docMetas = new Map<string, Record<string, unknown>>();
+
+    const bridge = {
+      nativeWorkspaceMeta: true,
+      appServerStreams: true,
+      invoke: vi.fn(async (channel: string) => {
+        if (channel === 'nativeWorkspaceMeta.available') return true;
+        if (channel === 'nativeWorkspaceMeta.ownsTodayPages') return true;
+        if (channel === 'nativeWorkspaceMeta.isRoostSupported') return true;
+        if (channel === 'nativeWorkspaceMeta.readDocPath') return { value: null, roomTxId: 'tx-0' };
+        if (channel === 'nativeWorkspaceMeta.observeDoc') return { subscriptionId: 'sub-1' };
+        if (channel === 'nativeWorkspaceMeta.unobserveDoc') return undefined;
+        if (channel === 'nativeWorkspaceMeta.sessionVersion') return { version: 0 };
+        if (channel === 'loro.isConnected') return false;
+        return undefined;
+      }),
+      on: vi.fn(() => () => {}),
+      send: vi.fn(),
+    };
+    setElectronIpcBridgeOverride(bridge);
+    Object.assign(window, { __LODY_ELECTRON__: true, ipc: bridge });
+
+    setCanonicalWorkspaceTransportProvider({
+      createHistoryTransport: () =>
+        ({
+          watchHistory: vi.fn(async () => ({
+            close: vi.fn(async () => {}),
+          })),
+          readHistoryPage: vi.fn(async () => ({
+            version: 1,
+            rows: [],
+            hasMoreBefore: false,
+            hasMoreAfter: false,
+          })),
+          readRange: vi.fn(async () => ({
+            version: 1,
+            text: '',
+            totalBytes: 0,
+            hasMore: false,
+          })),
+        }) as never,
+      createInputTransport: () => ({
+        cloudDirectOnly: true,
+        submit: vi.fn(async (params: { sessionId: string }, signal?: AbortSignal) => {
+          if (params.sessionId === sessionId) {
+            submitStarted.resolve();
+            return submitGate.promise;
+          }
+          cancelStarted.resolve();
+          return new Promise<'accepted'>((resolve, reject) => {
+            if (signal?.aborted) {
+              reject(new DOMException('Aborted', 'AbortError'));
+              return;
+            }
+            signal?.addEventListener(
+              'abort',
+              () => reject(new DOMException('Aborted', 'AbortError')),
+              { once: true }
+            );
+            void cancelGate.promise.then(resolve, reject);
+          });
+        }),
+        lookupReceipt: vi.fn(async () => 'unknown' as const),
+        stopTurn: vi.fn(async () => 'applied' as const),
+        stageAttachments: vi.fn(async () => {}),
+        cancelAttachmentStaging: vi.fn(async () => false),
+      }),
+    });
+
+    mocks.repoOverride = {
+      metadataMode: 'external' as const,
+      setTransportAdapter: mocks.setTransportAdapter,
+      addTransport: mocks.addTransport,
+      removeTransport: mocks.removeTransport,
+      refreshTransportRoutes: mocks.refreshTransportRoutes,
+      transportRooms: mocks.transportRooms,
+      flush: mocks.flush,
+      destroy: mocks.destroy,
+      reconnect: mocks.reconnect,
+      listDoc: mocks.listDoc,
+      getDocMeta: vi.fn(async (docId: string) =>
+        docMetas.has(docId) ? { meta: docMetas.get(docId) } : undefined
+      ),
+      observeDocs: vi.fn(
+        (
+          cb: (event: { kind: string; patch?: Record<string, unknown>; to?: string }) => void,
+          options?: { query?: { prefix?: string } }
+        ) => {
+          const prefix = options?.query?.prefix ?? '';
+          const set = observeCallbacks.get(prefix) ?? new Set();
+          set.add(cb);
+          observeCallbacks.set(prefix, set);
+          const meta = docMetas.get(prefix);
+          return {
+            snapshot: meta ? [{ docId: prefix, meta }] : [],
+            unsubscribe: () => {
+              set.delete(cb);
+            },
+          };
+        }
+      ),
+      watch: mocks.watch,
+      joinMetaRoom: mocks.joinMetaRoom,
+      getMeta: () => mocks.metaFlock,
+      getReplicaCheckpointStore: mocks.getReplicaCheckpointStore,
+      openFlockDoc: vi.fn(async () => ({
+        flock: { scan: vi.fn(() => []) },
+        syncOnce: vi.fn(async () => ({ ok: true, outcome: 'no-route', transports: [] })),
+      })),
+    } as unknown as LoroRepo;
+
+    const runtime = await createWorkspaceRuntime({
+      content: { mode: 'plaintext' },
+      streamsWebSocketEnabled: true,
+      workspaceSlug: 'workspace',
+      workspaceId: 'workspace-canon-create-race' as WorkspaceId,
+      accountId: 'account-a',
+      apiBaseUrl: 'https://api.example.test',
+      syncMode: 'cloud',
+    });
+
+    try {
+      await runtime.setAuthToken('synthetic-auth');
+      await flushPromises();
+      await runtime.pendingSends?.resume?.();
+
+      const creation = {
+        id: sessionId,
+        machineId,
+        userId: 'account-a',
+        agentConfigId: 'agent-1',
+        historyBackend: 'roost' as const,
+        project: { kind: 'local' as const, localProjectId: 'lp-1' },
+        createdAt: '2026-09-29T00:00:00.000Z',
+        isArchived: false,
+      };
+      runtime.pendingSends?.enqueue({
+        id: 'turn-canon-1',
+        sessionId,
+        workspaceId: 'workspace-canon-create-race',
+        targetMachineId: machineId,
+        historyBackend: 'roost',
+        creation: creation as never,
+        entry: {
+          id: 'turn-canon-1',
+          role: 'user',
+          userId: 'account-a',
+          timestamp: '2026-09-29T00:00:00.000Z',
+          status: 'pending',
+          read: false,
+          finished: true,
+          fileDiff: [],
+          items: [{ type: 'text', text: 'hello' }],
+        },
+        delivery: { kind: 'dispatch' },
+        attachments: [],
+      });
+      expect(runtime.pendingSends?.hasPendingCreation(sessionId)).toBe(true);
+      await submitStarted.promise;
+
+      // Start acquiring the session store while creation is still in flight.
+      const storePromise = runtime.acquireSessionStore(sessionId);
+      const creationCleared = new Promise<void>((resolve) => {
+        const stop = runtime.pendingSends!.subscribe(() => {
+          if (!runtime.pendingSends!.hasPendingCreation(sessionId)) {
+            stop();
+            resolve();
+          }
+        });
+      });
+
+      // Confirm input/submit BEFORE doc-metadata IPC arrives: `hasPendingCreation`
+      // becomes false while `hasSession` remains true. Must NOT throw cancelled.
+      submitGate.resolve('accepted');
+      await creationCleared;
+      expect(runtime.pendingSends?.hasPendingCreation(sessionId)).toBe(false);
+      expect(runtime.pendingSends?.hasSession(sessionId)).toBe(true);
+
+      // Now deliver doc-metadata asynchronously; acquireSessionStore resolves cleanly.
+      const committedMeta = { id: sessionId, machineId, historyBackend: 'roost' };
+      docMetas.set(roomId, committedMeta);
+      for (const cb of observeCallbacks.get(roomId) ?? []) {
+        cb({ kind: 'doc-metadata', patch: committedMeta });
+      }
+      const store = await storePromise;
+      expect(store).toBeTruthy();
+      runtime.releaseSessionStoreRef(sessionId);
+
+      // Genuine cancellation before metadata lands still rejects with Session creation cancelled.
+      runtime.pendingSends?.enqueue({
+        id: 'turn-canon-cancel',
+        sessionId: canceledSessionId,
+        workspaceId: 'workspace-canon-create-race',
+        targetMachineId: machineId,
+        historyBackend: 'roost',
+        creation: { ...creation, id: canceledSessionId } as never,
+        entry: {
+          id: 'turn-canon-cancel',
+          role: 'user',
+          userId: 'account-a',
+          timestamp: '2026-09-29T00:00:00.000Z',
+          status: 'pending',
+          read: false,
+          finished: true,
+          fileDiff: [],
+          items: [{ type: 'text', text: 'cancel me' }],
+        },
+        delivery: { kind: 'dispatch' },
+        attachments: [],
+      });
+      await cancelStarted.promise;
+      const canceledStorePromise = runtime.acquireSessionStore(canceledSessionId);
+      const cancelReject = expect(canceledStorePromise).rejects.toThrow(
+        'Session creation cancelled'
+      );
+      await runtime.pendingSends?.cancel('turn-canon-cancel');
+      expect(docMetas.has(canceledRoomId)).toBe(false);
+      await cancelReject;
+    } finally {
+      cancelGate.resolve('accepted');
+      await runtime.dispose();
+      setCanonicalWorkspaceTransportProvider(null);
+      setElectronIpcBridgeOverride(null);
+      if (previousIndexedDb === undefined) {
+        delete (globalThis as { indexedDB?: IDBFactory }).indexedDB;
+      } else {
+        (globalThis as { indexedDB?: IDBFactory }).indexedDB = previousIndexedDb;
+      }
     }
   });
 });

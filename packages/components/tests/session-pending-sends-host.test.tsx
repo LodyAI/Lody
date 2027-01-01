@@ -8,7 +8,7 @@
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { Provider, createStore } from 'jotai';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   getSessionRoomId,
   type SessionHistory,
@@ -21,6 +21,7 @@ import { SessionPendingSendsHost } from '../src/components/chat/session-pending-
 import { pendingSendSessionMetasAtom, sessionMetaCacheAtom } from '../src/atoms/doc-meta';
 import type { WorkspaceRuntime } from '../src/atoms/runtime';
 import { sessionSendStatusesAtom } from '../src/atoms/session-send-status';
+import { useSessionReadReceipts } from '../src/hooks/use-session-read-receipts';
 import { createPendingSessionSends } from '../src/lib/session-pending-sends';
 
 (
@@ -193,5 +194,97 @@ describe('SessionPendingSendsHost', () => {
     await act(async () => {
       await h.pendingSends.cancel(entry.id);
     });
+  });
+
+  it('defers markSessionRead until a pending creation placeholder hands over committed metadata', async () => {
+    const focusSpy = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    try {
+      const h = harness();
+      const markSessionRead = vi.fn(async () => {});
+      const acknowledgeSessionFailure = vi.fn(async () => {});
+      const creationWithActivity: SessionMeta = {
+        ...creation,
+        lastMessageAt: 1_700_000_000_000,
+      };
+      const Probe = () => {
+        useSessionReadReceipts({
+          session: creationWithActivity,
+          isVisible: true,
+          isHistoryLive: true,
+          markSessionRead,
+          acknowledgeSessionFailure,
+        });
+        return null;
+      };
+
+      await act(async () => {
+        root?.render(
+          createElement(
+            Provider,
+            { store },
+            createElement(SessionPendingSendsHost, { runtime: h.runtime }),
+            createElement(Probe)
+          )
+        );
+      });
+
+      // Simulate active interacted foreground window.
+      await act(async () => {
+        window.dispatchEvent(new Event('focus'));
+        window.dispatchEvent(new Event('pointerdown'));
+      });
+
+      // Reset mock and mount fresh with a pending creation already queued before first render.
+      markSessionRead.mockClear();
+      const h2 = harness();
+      h2.pendingSends.enqueue({
+        id: entry.id,
+        sessionId,
+        workspaceId: 'workspace-1',
+        entry,
+        delivery: { kind: 'dispatch' },
+        creation: creationWithActivity,
+        attachments: [
+          {
+            id: 'a',
+            kind: 'image',
+            source: new Blob(['x']),
+            name: 'a.png',
+            mimeType: 'image/png',
+            lastModified: 0,
+          },
+        ],
+      });
+
+      await act(async () => {
+        root?.render(
+          createElement(
+            Provider,
+            { store },
+            createElement(SessionPendingSendsHost, { runtime: h2.runtime }),
+            createElement(Probe)
+          )
+        );
+      });
+
+      // While pending creation placeholder owns the room, markSessionRead must not fire.
+      expect(store.get(pendingSendSessionMetasAtom)[roomId]).toMatchObject({ id: sessionId });
+      expect(markSessionRead).not.toHaveBeenCalled();
+
+      // Once creation commits and hands over to sessionMetaCacheAtom, markSessionRead fires cleanly.
+      await act(async () => {
+        h2.preparation.resolve();
+        await drained(h2.pendingSends);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(store.get(pendingSendSessionMetasAtom)).toEqual({});
+      expect(store.get(sessionMetaCacheAtom)[roomId]).toMatchObject({ id: sessionId });
+      expect(markSessionRead).toHaveBeenCalledWith(sessionId, 1_700_000_000_000);
+      expect(leaving()).toBe(false);
+    } finally {
+      focusSpy.mockRestore();
+    }
   });
 });

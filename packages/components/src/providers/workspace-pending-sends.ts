@@ -76,6 +76,7 @@ export function createWorkspacePendingSends(args: {
   });
   const barriers = new Map<string, Promise<readonly string[]>>();
   const admissionOrder = new Map<string, number>();
+  const persistedInOwner = new Set<string>();
   let nextAdmission = 0;
   const held = createPendingSessionSends({
     prepare: async (send, signal, update) => {
@@ -118,7 +119,10 @@ export function createWorkspacePendingSends(args: {
         const predecessors = (await barriers.get(send.id)) ?? [];
         if (!send.queue) {
           throwIfSendAborted(owned);
-          if (!inputOwner.getSnapshot().some((input) => input.id === send.id))
+          if (
+            !persistedInOwner.has(send.id) &&
+            !inputOwner.getSnapshot().some((input) => input.id === send.id)
+          )
             inputOwner.enqueue(send);
           return inputOwner.afterInputs(
             send.sessionId,
@@ -139,12 +143,28 @@ export function createWorkspacePendingSends(args: {
   let snapshot: readonly PendingSessionSend[] = [];
   const listeners = new Set<() => void>();
   const changed = () => {
+    const heldSends = held.getSnapshot();
+    const ownerSends = inputOwner.getSnapshot();
+    const heldIds = new Set(heldSends.map((send) => send.id));
+    const ownerIds = new Set(ownerSends.map((send) => send.id));
+    for (const send of ownerSends) {
+      if (send.persisted) persistedInOwner.add(send.id);
+    }
+    for (const id of persistedInOwner) {
+      if (!heldIds.has(id) && !ownerIds.has(id)) persistedInOwner.delete(id);
+    }
+    // Once a held Roost send has been persisted by `inputOwner`, do not let
+    // `held`'s unpersisted copy resurface if `inputOwner` lands/removes it
+    // before `afterInputs` resolves and `held` drops the barrier entry.
     const merged = [
       ...new Map(
-        [...held.getSnapshot(), ...inputOwner.getSnapshot()].map((send) => [send.id, send])
+        [
+          ...heldSends.filter((send) => !persistedInOwner.has(send.id) || ownerIds.has(send.id)),
+          ...ownerSends,
+        ].map((send) => [send.id, send])
       ).values(),
     ];
-    const live = new Set(merged.map((send) => send.id));
+    const live = new Set([...heldIds, ...ownerIds]);
     for (const id of admissionOrder.keys())
       if (!live.has(id)) {
         admissionOrder.delete(id);
@@ -197,6 +217,7 @@ export function createWorkspacePendingSends(args: {
           contentMode: runtime.contentMode,
           historyBackend: send.historyBackend,
           creation: send.creation,
+          inputConfig: send.entry.inputConfig,
           queue: send.queue,
           queueReplace: send.queueReplace,
           attachments: send.attachments,
@@ -238,7 +259,7 @@ export function createWorkspacePendingSends(args: {
     acknowledgeLanded: inputOwner.acknowledgeLanded,
     resume: inputOwner.resume,
     async dispose() {
-      const remainingHeld = held.getSnapshot();
+      const remainingHeld = held.getSnapshot().filter((send) => !persistedInOwner.has(send.id));
       if (remainingHeld.length > 0) {
         try {
           args.onDisposeHeld?.(remainingHeld);
@@ -247,6 +268,7 @@ export function createWorkspacePendingSends(args: {
         }
       }
       held.dispose();
+      persistedInOwner.clear();
       for (const release of unsubscribe) release();
       listeners.clear();
       await inputOwner.dispose();

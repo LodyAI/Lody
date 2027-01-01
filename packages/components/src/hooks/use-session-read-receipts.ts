@@ -1,10 +1,13 @@
 import {
   expiredSnoozeTimestamp,
   getServerNow,
+  getSessionRoomId,
   type SessionId,
   type SessionMeta,
 } from '@lody/shared';
+import { useAtomValue } from 'jotai';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { pendingSendSessionMetasAtom } from '@/atoms/doc-meta';
 import type { UnreadEntryAnchor } from '@/components/ai-gui/view';
 import type { SessionActions } from '@/hooks/use-session-actions';
 import {
@@ -65,10 +68,13 @@ export function useSessionReadReceipts({
     engagementRevision: windowReadEngagementRevision,
     getLatestState: getLatestWindowReadEngagement,
   } = useWindowReadEngagement();
+  const pendingSendMetas = useAtomValue(pendingSendSessionMetasAtom);
+  const isPendingCreation = getSessionRoomId(session.id) in pendingSendMetas;
   const prevReadSnapshotRef = useRef<ReadReceiptSnapshot | null>(null);
   const manualUnreadAtMessageRef = useRef<number | null>(null);
 
   useEffect(() => {
+    if (isPendingCreation) return;
     const lastMessageAt = getEffectiveSessionLastMessageAt({
       lastMessageAt: parseTimestamp(session.lastMessageAt),
       unreadMessageAt: parseTimestamp(session.unreadMessageAt),
@@ -134,6 +140,7 @@ export function useSessionReadReceipts({
     acknowledgeSessionFailure,
     getLatestWindowReadEngagement,
     hasWindowReadInteraction,
+    isPendingCreation,
     isVisible,
     isWindowReadActive,
     markSessionRead,

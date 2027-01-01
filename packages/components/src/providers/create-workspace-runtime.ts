@@ -6410,7 +6410,10 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       if (pendingSends.hasPendingCreation(sessionId)) {
         await new Promise<void>((resolve, reject) => {
           const signal = sessionReaderAbort.signal;
+          let settled = false;
           const finish = (error?: Error) => {
+            if (settled) return;
+            settled = true;
             observation.unsubscribe();
             stopPending();
             signal.removeEventListener('abort', abort);
@@ -6419,8 +6422,20 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           };
           const abort = () => finish(new Error('Runtime disposed'));
           const stopPending = pendingSends.subscribe(() => {
-            if (!pendingSends.hasPendingCreation(sessionId))
-              finish(new Error('Session creation cancelled'));
+            if (pendingSends.hasPendingCreation(sessionId)) return;
+            // Canonical cloud creation clears `creation` on Receipt::Accepted before
+            // the separate doc-metadata observation necessarily delivers `machineId`.
+            // Keep opening when the confirmed send is still active or metadata landed.
+            if (pendingSends.hasSession(sessionId)) {
+              finish();
+              return;
+            }
+            void Promise.resolve(repo.getDocMeta(roomId))
+              .then((found) => {
+                if (found && !isLoroRepoDocDeleted(found)) finish();
+                else finish(new Error('Session creation cancelled'));
+              })
+              .catch(() => finish(new Error('Session creation cancelled')));
           });
           const observation = repo.observeDocs(
             (event) => {

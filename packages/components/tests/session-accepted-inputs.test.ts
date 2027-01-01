@@ -4186,4 +4186,183 @@ describe('Phase 3C legacy IndexedDB outbox drain & reconciliation', () => {
     owner.retry('recovered');
     await vi.waitFor(() => expect(landed).toEqual(['recovered']));
   });
+
+  it('never re-exposes an unpersisted held copy or phantom creation after inputOwner lands', async () => {
+    const fixture = await workspaceHarness({
+      newSession: true,
+      accept: async (entry, owner) => {
+        await owner.commands.appendTurn(entry);
+        return { status: 'accepted', turnId: entry.id, active: true };
+      },
+    });
+    const fetchMock = vi.fn(async () =>
+      Response.json({
+        file: {
+          type: 'file',
+          fileId: 'file-1',
+          fileName: 'note.txt',
+          mimeType: 'text/plain',
+          sizeBytes: 3,
+          sha256: 'a'.repeat(64),
+          textPreview: false,
+          transport: 'r2',
+          uploadedAt: 1,
+        },
+      })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const signer = encryptedDispatchSigner();
+    const onDisposeHeld = vi.fn();
+    const { runtime, pending: unusedPending } = fixture.makeRuntime(signer);
+    const trackedPending = createWorkspacePendingSends({
+      runtime,
+      accountId: 'source-user',
+      workspaceId: fixture.input.workspaceId,
+      localIdentity: {
+        accountId: 'source-user',
+        workspaceId: fixture.input.workspaceId,
+        genesisHash: '11'.repeat(32),
+        signingPublicKey: '22'.repeat(32),
+      },
+      token: () => 'auth-token',
+      localMachineId: () => fixture.input.targetMachineId ?? null,
+      onDisposeHeld,
+    });
+    cleanup.push(async () => {
+      await trackedPending.dispose();
+    });
+    void unusedPending;
+
+    // Observe every snapshot transition once the send becomes persisted in inputOwner.
+    let sawPersisted = false;
+    let reexposedUnpersisted = false;
+    let reexposedCreationAfterClear = false;
+    let sawCreationCleared = false;
+    const stop = trackedPending.subscribe(() => {
+      const current = trackedPending.getSnapshot().find((s) => s.id === 'held-first-turn');
+      if (current?.persisted) {
+        sawPersisted = true;
+        if (!current.creation) sawCreationCleared = true;
+      } else if (current && sawPersisted) {
+        reexposedUnpersisted = true;
+      }
+      if (current?.creation && sawCreationCleared) {
+        reexposedCreationAfterClear = true;
+      }
+    });
+    cleanup.push(() => stop());
+
+    const creation = {
+      id: fixture.sessionId,
+      machineId: fixture.input.targetMachineId!,
+      userId: 'source-user',
+      historyBackend: 'roost',
+      createdAt: '2026-09-29T00:00:00.000Z',
+      isArchived: false,
+    } as unknown as SessionMeta;
+    await fixture.repo.upsertDocMeta(getSessionRoomId(fixture.sessionId), creation);
+
+    trackedPending.enqueue({
+      id: 'held-first-turn',
+      sessionId: fixture.sessionId,
+      workspaceId: fixture.input.workspaceId,
+      targetMachineId: fixture.input.targetMachineId,
+      historyBackend: 'roost',
+      creation,
+      entry: {
+        ...fixture.input.entry,
+        id: 'held-first-turn',
+        userId: 'source-user',
+      },
+      delivery: { kind: 'dispatch' },
+      attachments: [
+        {
+          id: 'att-note',
+          kind: 'file',
+          source: new Blob(['hey'], { type: 'text/plain' }),
+          name: 'note.txt',
+          mimeType: 'text/plain',
+          lastModified: 0,
+        },
+      ],
+    });
+
+    await vi.waitFor(() => {
+      expect(sawPersisted).toBe(true);
+      expect(trackedPending.getSnapshot()).toEqual([]);
+    });
+
+    expect(reexposedUnpersisted).toBe(false);
+    expect(reexposedCreationAfterClear).toBe(false);
+    await trackedPending.dispose();
+    expect(onDisposeHeld).not.toHaveBeenCalled();
+  });
+
+  it('forwards inputConfig to canUseCanonicalInputForSend in createWorkspacePendingSends so forkContext stays on legacyOwner', async () => {
+    const canonicalSubmitted: unknown[] = [];
+    setCanonicalWorkspaceTransportProvider({
+      createHistoryTransport: () => null,
+      createInputTransport: () => ({
+        cloudDirectOnly: true,
+        submit: async (params) => {
+          canonicalSubmitted.push(params);
+          return 'accepted';
+        },
+        lookupReceipt: async () => 'unknown',
+        stopTurn: async () => 'applied',
+        stageAttachments: async () => {},
+        cancelAttachmentStaging: async () => false,
+      }),
+    });
+
+    const fixture = await workspaceHarness({
+      newSession: true,
+      accept: async (entry, owner) => {
+        await owner.commands.appendTurn(entry);
+        return { status: 'accepted', turnId: entry.id, active: true };
+      },
+    });
+    const creation = {
+      id: fixture.sessionId,
+      machineId: fixture.input.targetMachineId!,
+      userId: 'input-account',
+      agentConfigId: 'agent-1',
+      historyBackend: 'roost',
+      project: { kind: 'local', localProjectId: 'lp-1' },
+      createdAt: '2026-09-29T00:00:00.000Z',
+      isArchived: false,
+    } as unknown as SessionMeta;
+    await fixture.repo.upsertDocMeta(getSessionRoomId(fixture.sessionId), creation);
+
+    const { pending } = fixture.makeRuntime();
+    pending.enqueue({
+      id: 'fork-create-turn',
+      sessionId: fixture.sessionId,
+      workspaceId: fixture.input.workspaceId,
+      targetMachineId: fixture.input.targetMachineId,
+      historyBackend: 'roost',
+      creation,
+      entry: {
+        ...fixture.input.entry,
+        id: 'fork-create-turn',
+        userId: 'input-account',
+        inputConfig: {
+          ...fixture.input.entry.inputConfig,
+          forkContext: {
+            v: 1,
+            sourceSessionId: 'source-sess',
+            sourceTitle: 'Earlier chat',
+            estimatedTokens: 120,
+          },
+        } as unknown as PendingSessionSend['entry']['inputConfig'],
+      },
+      delivery: { kind: 'dispatch' },
+      attachments: [],
+    });
+
+    await vi.waitFor(() => {
+      expect(fixture.delivered).toContain('fork-create-turn');
+    });
+    expect(canonicalSubmitted).toEqual([]);
+  });
 });
