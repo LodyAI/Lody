@@ -35,14 +35,14 @@ use lody_app_protocol::session_commands::{
     SessionSetTabClosedParams, SessionSetTabClosedResult, SessionStatusItemOutcome,
     SessionStatusMutation, SessionSuggestTitleAction, SessionSuggestTitleParams,
     SessionSuggestTitleResult, SessionTerminateParams, SessionTerminateResult,
-    SessionUndoStatusParams,
+    SessionUndoStatusParams, SessionUpsertTurnParams, SessionUpsertTurnResult,
 };
 use lody_app_protocol::{
     METHOD_PROPOSAL_DECIDE, METHOD_SESSION_ACKNOWLEDGE_FAILURE, METHOD_SESSION_EDIT_AND_RESEND,
     METHOD_SESSION_FORK, METHOD_SESSION_GOAL, METHOD_SESSION_MARK_READ, METHOD_SESSION_MARK_UNREAD,
     METHOD_SESSION_RETRY_SYNC, METHOD_SESSION_SET_COLLABORATION_STOPPED, METHOD_SESSION_SET_PARENT,
     METHOD_SESSION_SET_STATUS, METHOD_SESSION_SET_TAB_CLOSED, METHOD_SESSION_SUGGEST_TITLE,
-    METHOD_SESSION_TERMINATE, METHOD_SESSION_UNDO_STATUS,
+    METHOD_SESSION_TERMINATE, METHOD_SESSION_UNDO_STATUS, METHOD_SESSION_UPSERT_TURN,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -196,6 +196,35 @@ pub(crate) async fn run_session_command(
     method: &str,
     params: Value,
 ) -> Result<Value, NextError> {
+    if method == METHOD_SESSION_UPSERT_TURN {
+        let host = next.require_host()?;
+        let p: SessionUpsertTurnParams = parse_validated(params)?;
+        p.validate()?;
+        require_ws(&p.workspace_id, &host.owner.ws)?;
+        host.verify().await?;
+        let (_, meta) = host.view_session_header(&p.session_id)?;
+        if crate::next::source::history_backend_for(host.is_cloud(), &meta)?
+            != crate::next::source::HistoryBackend::Roost
+        {
+            return Err(NextError::Unsupported);
+        }
+        if lody_app::local_roost::archived(&meta) {
+            return Err(NextError::InvalidRequest);
+        }
+        let cloud_user = host.is_cloud().then_some(&host.owner.user);
+        let outcome = host
+            .window()
+            .next_roost_upsert_turn(&p.workspace_id, &p.session_id, cloud_user, p.turn)
+            .await
+            .map_err(port)?;
+        host.verify().await?;
+        return to_value(&SessionUpsertTurnResult {
+            session_id: p.session_id,
+            turn_id: outcome.turn_id,
+            matched: outcome.matched,
+            created: outcome.created,
+        });
+    }
     let host = next.require_local_host()?;
     host.verify().await?;
     match method {

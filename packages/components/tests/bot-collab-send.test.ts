@@ -11,9 +11,12 @@ import { Flock } from '@loro-dev/flock-wasm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { WorkspaceRuntime } from '@/atoms/runtime';
 import {
+  appendDirectRequestCard,
   resendColleagueRequest,
   sendColleagueRequest,
 } from '@/components/bot/bot-collab-request-send';
+import { createNativeRemoteSessionStore } from '@/providers/native-remote-session-store';
+import type { CanonicalHistoryTransport } from '@/providers/canonical-next-history-reader';
 import { waitForBotCollabRequestChange } from '@/components/bot/bot-collab-actions';
 import type { SessionAttachmentDraft } from '@/lib/session-attachment-draft';
 
@@ -190,5 +193,135 @@ describe('waiting for an unconfirmed decision', () => {
     );
     await vi.advanceTimersByTimeAsync(10);
     expect(await changed).toBe(true);
+  });
+});
+
+describe('appendDirectRequestCard over canonical Roost transport', () => {
+  it('writes deterministic user and outgoing card turn ids via canonical upsertTurn without duplicating on retry', async () => {
+    const upserts = new Map<string, Record<string, unknown>>();
+    const upsertCalls: Array<{ workspaceId: string; sessionId: string; turnId: string }> = [];
+    const canonicalTransport: CanonicalHistoryTransport = {
+      watchHistory: async () => ({ close: () => {} }),
+      readHistoryPage: async () => ({
+        revision: 1,
+        items: [],
+        info: {
+          hasBefore: false,
+          hasAfter: false,
+          beforeCursor: null,
+          afterCursor: null,
+          sync: 'ready',
+          coverage: 'complete',
+          coverageReason: null,
+        },
+      }),
+      readRange: async () => {
+        throw new Error('unexpected readRange');
+      },
+      readTurnOrder: async () => 'unknown',
+      readSessionFacts: async () => null,
+      upsertTurn: async ({ workspaceId, sessionId, turn }) => {
+        const turnId = String(turn.id);
+        upsertCalls.push({ workspaceId, sessionId, turnId });
+        const created = !upserts.has(turnId);
+        upserts.set(turnId, turn);
+        return { sessionId, turnId, matched: true, created };
+      },
+    };
+    const roots: Record<string, unknown> = {
+      session: { id: 'mine' },
+      mq: [],
+      humanInputReceipts: {},
+    };
+    const controlPort = {
+      readListFields: async () => ({ len: 0, start: 0, rows: [], roomTxId: 1 }),
+      readPathAt: async (path: readonly (string | number)[]) => ({
+        value: path.length === 1 ? roots[String(path[0])] : undefined,
+        roomTxId: 1,
+      }),
+      readPath: async (path: readonly (string | number)[]) =>
+        path.length === 1 ? roots[String(path[0])] : undefined,
+      applyPatch: async () => ({ frontiers: [] }),
+      observePaths: (listener: (ev: { kind: 'reset' }) => void) => {
+        queueMicrotask(() => listener({ kind: 'reset' }));
+        return { ready: Promise.resolve(), close: () => {} };
+      },
+    };
+
+    const store = await createNativeRemoteSessionStore({
+      sessionId: 'mine' as SessionId,
+      roomId: 'session-mine',
+      workspaceId: 'ws-cloud-1',
+      historyBackend: 'roost',
+      controlPort: controlPort as never,
+      canonicalHistoryTransport: canonicalTransport,
+    });
+
+    const runtime = {
+      sendResources: {
+        withSessionStore: async <T>(_sessionId: SessionId, use: (s: typeof store) => Promise<T>) =>
+          use(store),
+      },
+    } as unknown as WorkspaceRuntime;
+
+    const request: BotCollabRequestDoc = {
+      id: 'req_det_1',
+      fromBotId: 'bot-me' as BotId,
+      fromUserId: 'user-me',
+      fromUserName: 'Alice',
+      fromSessionId: 'mine' as SessionId,
+      toBotId: 'bot-alice' as BotId,
+      toBotName: 'Atlas',
+      toOwnerUserId: 'alice',
+      kind: 'notify',
+      prompt: 'check the build',
+      status: 'pending',
+      createdAt: 1_767_225_600_000,
+      updatedAt: 1_767_225_600_000,
+    };
+    const message = {
+      targetBot,
+      text: 'check the build',
+      originalText: '@Atlas check the build',
+      originalSpans: [
+        { kind: 'bot' as const, start: 0, end: 6, botId: 'bot-alice' as BotId, label: 'Atlas' },
+      ],
+      attachmentBlocks: [],
+    };
+
+    await appendDirectRequestCard({ runtime, request, message });
+    await appendDirectRequestCard({ runtime, request, message });
+
+    expect(Array.from(upserts.keys())).toEqual([
+      'bot_collab_request_user:req_det_1',
+      'bot_collab_request:req_det_1',
+    ]);
+    expect(upsertCalls).toEqual([
+      { workspaceId: 'ws-cloud-1', sessionId: 'mine', turnId: 'bot_collab_request_user:req_det_1' },
+      { workspaceId: 'ws-cloud-1', sessionId: 'mine', turnId: 'bot_collab_request:req_det_1' },
+      { workspaceId: 'ws-cloud-1', sessionId: 'mine', turnId: 'bot_collab_request_user:req_det_1' },
+      { workspaceId: 'ws-cloud-1', sessionId: 'mine', turnId: 'bot_collab_request:req_det_1' },
+    ]);
+    expect(upserts.get('bot_collab_request_user:req_det_1')).toMatchObject({
+      role: 'user',
+      userId: 'user-me',
+      status: 'handled',
+      items: [{ type: 'text', text: '@Atlas check the build', spans: message.originalSpans }],
+    });
+    expect(upserts.get('bot_collab_request:req_det_1')).toMatchObject({
+      role: 'assistant',
+      items: [
+        {
+          type: 'system_notice',
+          name: 'bot_collab_request',
+          meta: expect.objectContaining({
+            requestId: 'req_det_1',
+            direction: 'outgoing',
+            toBotName: 'Atlas',
+          }),
+        },
+      ],
+    });
+    store.dispose();
   });
 });

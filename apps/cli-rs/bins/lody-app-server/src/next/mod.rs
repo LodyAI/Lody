@@ -272,7 +272,7 @@ impl Connection {
     pub(crate) fn current_scope(&self) -> Option<ScopeId> {
         self.host.lock().as_ref().map(|h| h.scope)
     }
-    fn require_host(&self) -> Result<Arc<Host>, Error> {
+    pub(crate) fn require_host(&self) -> Result<Arc<Host>, Error> {
         self.current_host().ok_or(Error::Closed)
     }
     pub(crate) fn require_local_host(&self) -> Result<Arc<Host>, Error> {
@@ -642,7 +642,7 @@ impl Host {
         self.session_header_with(id, list::visible)
     }
 
-    fn view_session_header(
+    pub(crate) fn view_session_header(
         &self,
         id: &SessionId,
     ) -> Result<(u64, serde_json::Map<String, Value>), Error> {

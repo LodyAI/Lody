@@ -44,7 +44,7 @@ pub use cloud_canonical_interactions::{
 pub use cloud_next::{NextCloudHistory, NextCloudPage, NextCloudReader};
 pub use docs::{MAX_NEXT_LORO_WINDOW_ROWS, NextLoroHistoryRequest, NextLoroHistoryWindow};
 pub use meta::NextMeta;
-pub use roost::{NextPrimary, NextRoostPage};
+pub use roost::{NextPrimary, NextRoostPage, NextRoostUpsertTurnResult};
 pub use visibility::is_session_scoped_doc_id;
 
 use crate::runtime::LodyClientRuntime;
