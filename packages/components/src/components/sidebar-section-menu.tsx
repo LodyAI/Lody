@@ -35,16 +35,25 @@ export function SidebarSectionReadItem({
   );
 }
 
+export type SettledArchiveTargetItem = {
+  readonly id: string;
+  readonly settledAt?: number | null;
+  readonly sharing?: { readonly access?: string };
+};
+
 function SettledArchiveMenu({
   items,
+  getItems,
   onArchive,
 }: {
-  items: readonly SidebarUpdatedItem[];
+  items: readonly SettledArchiveTargetItem[];
+  getItems?: () => readonly SettledArchiveTargetItem[];
   onArchive: ArchiveSettled;
 }) {
   const { t } = useTranslation();
   const now = getServerNow();
-  const targets = items.flatMap(({ id, sharing, settledAt }) =>
+  const sourceItems = getItems ? getItems() : items;
+  const targets = sourceItems.flatMap(({ id, sharing, settledAt }) =>
     sharing?.access !== 'read' &&
     typeof settledAt === 'number' &&
     Number.isFinite(settledAt) &&
@@ -82,6 +91,7 @@ export function SidebarSectionMenu({
   onMarkSectionRead,
   getUnreadIds,
   settledItems,
+  getSettledItems,
   onArchiveSettled,
   isMobile,
   leading,
@@ -91,7 +101,8 @@ export function SidebarSectionMenu({
 }: {
   onMarkSectionRead?: MarkSectionRead;
   getUnreadIds: () => string[];
-  settledItems?: readonly SidebarUpdatedItem[];
+  settledItems?: readonly SettledArchiveTargetItem[];
+  getSettledItems?: () => readonly SettledArchiveTargetItem[];
   onArchiveSettled?: ArchiveSettled;
   isMobile?: boolean;
   /** Optional header and primary actions rendered before Mark all as read. */
@@ -127,7 +138,11 @@ export function SidebarSectionMenu({
           />
         ) : null}
         {settledItems && onArchiveSettled ? (
-          <SettledArchiveMenu items={settledItems} onArchive={onArchiveSettled} />
+          <SettledArchiveMenu
+            items={settledItems}
+            getItems={getSettledItems}
+            onArchive={onArchiveSettled}
+          />
         ) : null}
         {children && onMarkSectionRead ? <Menu.Separator /> : null}
         {children}

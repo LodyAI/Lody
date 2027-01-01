@@ -21,13 +21,18 @@ import {
 import { PlatformContext } from '@lody/platform/react';
 import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
 import { userAtom } from '../src/atoms';
-import { machineMetaCacheAtom, sessionMetaCacheAtom } from '../src/atoms/doc-meta';
+import {
+  docMetaCacheReadyAtom,
+  machineMetaCacheAtom,
+  sessionMetaCacheAtom,
+} from '../src/atoms/doc-meta';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '../src/atoms/workspace-context';
 import {
   setCanonicalWorkspaceTransportProvider,
   type CanonicalWorkspaceCommandTransport,
 } from '../src/providers/canonical-app-server-registry';
 import { useSessionActions, type SessionActions } from '../src/hooks/use-session-actions';
+import { useWorkspacePinSectionActions } from '../src/hooks/use-pin-section-actions';
 import { buildVisibleMachineIndex } from '../src/lib/visible-machine-index';
 import { createSessionMetaRepo } from './use-session-actions-test-helpers';
 
@@ -524,5 +529,103 @@ describe('useSessionActions canonical workspace command cutover', () => {
     expect(repoHandle.getSession('s-tab')?.lastReadAt).toBe(2_500);
     expect(repoHandle.getSession('s-tab')?.lastSeenFailedUserMsgId).toBe('u-fail-1');
     expect(repoHandle.getSession('s-root')?.lastReadAt).toBe(2_000);
+  });
+
+  it('orders moveToSection before unopened siblings via listDoc when docMetaCacheReadyAtom is false', async () => {
+    const store = createStore();
+    const workspaceId = 'ws_cloud_1' as WorkspaceId;
+    const existingSibling = baseSession('s-sib', {
+      isPinned: true,
+      pinSectionId: undefined,
+      orderKey: 'm',
+    });
+    const movingSession = baseSession('s-move', {
+      isPinned: false,
+      pinSectionId: undefined,
+      orderKey: undefined,
+    });
+    const repoHandle = createSessionMetaRepo([existingSibling, movingSession]);
+    const listDoc = vi.fn(async () => [
+      { docId: getSessionRoomId(existingSibling.id), meta: existingSibling, deleted: false },
+      { docId: getSessionRoomId(movingSession.id), meta: movingSession, deleted: false },
+    ]);
+    const upsertDocMeta = vi.fn(async (roomId: string, next: unknown) => {
+      await repoHandle.repo.upsertDocMeta(roomId, next as SessionMeta);
+    });
+    const runtime = {
+      workspaceId,
+      workspaceSlug: 'ws-cloud-1',
+      accountId: 'user-1',
+      repo: { ...repoHandle.repo, listDoc },
+      writer: {
+        upsertDocMeta,
+        deleteDoc: vi.fn(async () => undefined),
+        flockRowPut: vi.fn(async () => undefined),
+        flockRowDelete: vi.fn(async () => undefined),
+      },
+      readSessionOperationTargets: (
+        sessionId: SessionId,
+        operation: 'archive' | 'archive-tree' | 'restore' | 'delete' | 'collaboration'
+      ) => readSessionOperationTargets(repoHandle.repo, sessionId, operation),
+      releaseSessionStore: vi.fn(async () => undefined),
+    } as unknown as WorkspaceRuntime;
+
+    store.set(userAtom, { id: 'user-1', name: 'Test User' } as never);
+    store.set(currentWorkspaceIdAtom, workspaceId);
+    store.set(currentWorkspaceSlugAtom, 'ws-cloud-1');
+    store.set(runtimeAtom, runtime);
+    store.set(machineMetaCacheAtom, {
+      [getMachineRoomId('m-1' as MachineId)]: {
+        id: 'm-1' as MachineId,
+        userId: 'user-1',
+        name: 'Cloud Machine',
+      } as never,
+    });
+    store.set(docMetaCacheReadyAtom, false);
+    // Only the active session is cached; the pinned sibling was never opened.
+    store.set(sessionMetaCacheAtom, {
+      [getSessionRoomId(movingSession.id)]: movingSession,
+    });
+
+    function PinProbe({
+      onReady,
+    }: {
+      onReady: (next: ReturnType<typeof useWorkspacePinSectionActions>) => void;
+    }) {
+      const pinActions = useWorkspacePinSectionActions({ enabled: false, workspaceRole: 'owner' });
+      useEffect(() => {
+        onReady(pinActions);
+      }, [onReady, pinActions]);
+      return null;
+    }
+
+    let pinActions!: ReturnType<typeof useWorkspacePinSectionActions>;
+    await act(async () => {
+      root.render(
+        createElement(
+          PlatformContext.Provider,
+          { value: testPlatform },
+          createElement(
+            Provider,
+            { store },
+            createElement(PinProbe, {
+              onReady: (next) => {
+                pinActions = next;
+              },
+            })
+          )
+        )
+      );
+    });
+
+    await act(async () => {
+      await pinActions.moveToSection(movingSession.id, null);
+    });
+
+    const moved = repoHandle.getSession('s-move');
+    expect(moved?.isPinned).toBe(true);
+    expect(typeof moved?.orderKey).toBe('string');
+    expect(moved!.orderKey! < 'm').toBe(true);
+    expect(listDoc).toHaveBeenCalledTimes(1);
   });
 });

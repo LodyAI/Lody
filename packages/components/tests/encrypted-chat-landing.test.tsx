@@ -832,6 +832,281 @@ it('desktop sidebar renders an expanded local-project section without initializa
   expect(container.textContent).toContain(DEFAULT_TOUR_IDENTITY.projectName);
 });
 
+it('canonical sidebar Mark all as read and Archive settled cover unpaged sessions from sessionMetaCacheAtom', async () => {
+  const flushFrames = () =>
+    new Promise<void>((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+    );
+  const repo = await LoroRepo.create({});
+  const nowMs = getServerNow();
+  const loadedUnread: SessionMeta = {
+    id: 'canon-unread-loaded' as SessionId,
+    machineId: TOUR_MACHINE_ID,
+    userId: TOUR_USER_ID,
+    title: 'Loaded Unread',
+    lastMessageAt: nowMs - 1_000,
+    lastReadAt: nowMs - 5_000,
+    cliType: 'builtin',
+    agentType: 'codex',
+    createdAt: '2026-10-01T00:00:00Z',
+  };
+  const unpagedUnread: SessionMeta = {
+    id: 'canon-unread-unpaged' as SessionId,
+    machineId: TOUR_MACHINE_ID,
+    userId: TOUR_USER_ID,
+    title: 'Unpaged Unread',
+    lastMessageAt: nowMs - 2_000,
+    lastReadAt: nowMs - 9_000,
+    cliType: 'builtin',
+    agentType: 'codex',
+    createdAt: '2026-10-01T00:00:00Z',
+  };
+  const unpagedUnreadChild: SessionMeta = {
+    id: 'canon-unread-child' as SessionId,
+    parentSessionId: unpagedUnread.id,
+    machineId: TOUR_MACHINE_ID,
+    userId: TOUR_USER_ID,
+    title: 'Unpaged Unread Child',
+    lastMessageAt: nowMs - 500,
+    lastReadAt: nowMs - 9_000,
+    cliType: 'builtin',
+    agentType: 'codex',
+    createdAt: '2026-10-01T00:00:00Z',
+  };
+  const loadedSettled: SessionMeta = {
+    id: 'canon-settled-loaded' as SessionId,
+    machineId: TOUR_MACHINE_ID,
+    userId: TOUR_USER_ID,
+    title: 'Loaded Settled',
+    settledAt: nowMs - 10_000,
+    lastMessageAt: nowMs - 10_000,
+    lastReadAt: nowMs - 10_000,
+    cliType: 'builtin',
+    agentType: 'codex',
+    createdAt: '2026-10-01T00:00:00Z',
+  };
+  const unpagedSettled: SessionMeta = {
+    id: 'canon-settled-unpaged' as SessionId,
+    machineId: TOUR_MACHINE_ID,
+    userId: TOUR_USER_ID,
+    title: 'Unpaged Settled',
+    settledAt: nowMs - 20_000,
+    lastMessageAt: nowMs - 20_000,
+    lastReadAt: nowMs - 20_000,
+    cliType: 'builtin',
+    agentType: 'codex',
+    createdAt: '2026-10-01T00:00:00Z',
+  };
+  for (const meta of [
+    loadedUnread,
+    unpagedUnread,
+    unpagedUnreadChild,
+    loadedSettled,
+    unpagedSettled,
+  ]) {
+    await repo.upsertDocMeta(getSessionRoomId(meta.id), meta);
+  }
+
+  // Canonical navigation only has the first page loaded (loadedUnread + loadedSettled).
+  const navTransport: CanonicalNavigationTransport = {
+    watchGroups: async (_params, onEvent) => {
+      queueMicrotask(() => {
+        onEvent({
+          kind: 'snapshot',
+          page: {
+            layoutRevision: 1,
+            items: [
+              { key: 'focus', kind: 'focus', label: 'Focus', count: 2, countKind: 'exact' },
+              { key: 'settled', kind: 'settled', label: 'Settled', count: 2, countKind: 'exact' },
+            ],
+            after: null,
+            hasAfter: false,
+            consistency: 'live',
+          },
+        });
+      });
+      return { close: () => {} };
+    },
+    watchRoots: async (params, onEvent) => {
+      queueMicrotask(() => {
+        const groupKey = params.part.kind === 'roots' ? params.part.group : '';
+        const items =
+          groupKey === 'focus'
+            ? [
+                {
+                  id: loadedUnread.id,
+                  kind: 'chat' as const,
+                  title: loadedUnread.title,
+                  groupKey: 'focus',
+                  historyBackend: 'loro' as const,
+                  machineId: TOUR_MACHINE_ID,
+                  owner: { id: TOUR_USER_ID },
+                  latestMessageAt: loadedUnread.lastMessageAt,
+                  hasUnreadMessages: true,
+                  hasChildren: false,
+                },
+              ]
+            : [
+                {
+                  id: loadedSettled.id,
+                  kind: 'chat' as const,
+                  title: loadedSettled.title,
+                  groupKey: 'settled',
+                  historyBackend: 'loro' as const,
+                  machineId: TOUR_MACHINE_ID,
+                  owner: { id: TOUR_USER_ID },
+                  latestMessageAt: loadedSettled.lastMessageAt,
+                  settledAt: loadedSettled.settledAt,
+                  canManage: true,
+                  hasChildren: false,
+                },
+              ];
+        onEvent({
+          kind: 'snapshot',
+          page: {
+            layoutRevision: 1,
+            items,
+            after: 'more-cursor',
+            hasAfter: true,
+            consistency: 'live',
+          },
+        });
+      });
+      return { close: () => {} };
+    },
+    watchChildren: async () => ({ close: () => {} }),
+    readMoreGroups: async () => ({ layoutRevision: 1, items: [], after: null, hasAfter: false }),
+    readMoreRoots: async () => ({ layoutRevision: 1, items: [], after: null, hasAfter: false }),
+    readMoreChildren: async () => ({ layoutRevision: 1, items: [], after: null, hasAfter: false }),
+    locate: async () => null,
+    moveSession: async () => {},
+    moveSection: async () => {},
+  };
+
+  setCanonicalWorkspaceTransportProvider({
+    createHistoryTransport: () => null,
+    createNavigationTransport: () => navTransport,
+    createWorkspaceCommandTransport: () => null,
+  });
+
+  try {
+    await renderLanding((store) => {
+      store.set(chatScopeAtom, 'my');
+      store.set(sidebarOrganizeModeAtom, 'status');
+      store.set(workspaceContentModeAtom, {
+        accountId: TOUR_USER_ID,
+        workspaceSlug: TOUR_WORKSPACE_SLUG,
+        workspaceId: TOUR_WORKSPACE_ID,
+        descriptor: {
+          workspaceId: TOUR_WORKSPACE_ID,
+          contentMode: 'plaintext',
+          activation: 'active',
+          contentModeVersion: 1,
+        } as never,
+      });
+      store.set(machineMetaCacheAtom, {
+        [getMachineRoomId(TOUR_MACHINE_ID)]: {
+          ...buildTourMachine(DEFAULT_TOUR_IDENTITY),
+          ownerUserId: TOUR_USER_ID,
+        },
+      });
+      store.set(sessionMetaCacheAtom, {
+        [getSessionRoomId(loadedUnread.id)]: loadedUnread,
+        [getSessionRoomId(unpagedUnread.id)]: unpagedUnread,
+        [getSessionRoomId(unpagedUnreadChild.id)]: unpagedUnreadChild,
+        [getSessionRoomId(loadedSettled.id)]: loadedSettled,
+        [getSessionRoomId(unpagedSettled.id)]: unpagedSettled,
+      });
+      store.set(runtimeAtom, {
+        ...store.get(runtimeAtom)!,
+        contentMode: 'plaintext' as never,
+        repo,
+        writer: createDirectWorkspaceWriter({ repo } as never),
+        releaseSessionStore: async () => {},
+        readSessionOperationTargets: (target, kind) =>
+          readSessionOperationTargets(repo, target, kind),
+      });
+    }, 'sidebar');
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await flushFrames();
+    });
+    await vi.waitFor(() => {
+      expect(
+        container.querySelector(`[data-sidebar-updated-id="${loadedUnread.id}"]`)
+      ).not.toBeNull();
+    });
+
+    const trigger = container.querySelector<HTMLElement>('button[aria-label="Filter sidebar"]');
+    expect(trigger).not.toBeNull();
+    await act(async () => {
+      trigger?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
+      await flushFrames();
+    });
+    const markAllReadItem = document.body.querySelector<HTMLElement>(
+      '[data-sidebar-filter-mark-all-read]'
+    );
+    expect(markAllReadItem).not.toBeNull();
+    expect(markAllReadItem?.hasAttribute('data-disabled')).toBe(false);
+    await act(async () => {
+      markAllReadItem?.click();
+      await flushFrames();
+    });
+
+    await vi.waitFor(async () => {
+      expect((await repo.getDocMeta(getSessionRoomId(loadedUnread.id)))?.meta).toMatchObject({
+        lastReadAt: loadedUnread.lastMessageAt,
+      });
+      expect((await repo.getDocMeta(getSessionRoomId(unpagedUnread.id)))?.meta).toMatchObject({
+        lastReadAt: unpagedUnread.lastMessageAt,
+      });
+      expect((await repo.getDocMeta(getSessionRoomId(unpagedUnreadChild.id)))?.meta).toMatchObject({
+        lastReadAt: unpagedUnreadChild.lastMessageAt,
+      });
+    });
+
+    const settledMenuTrigger = [
+      ...container.querySelectorAll<HTMLButtonElement>('button[aria-label="Section actions"]'),
+    ].at(-1);
+    expect(settledMenuTrigger).not.toBeUndefined();
+    await act(async () => {
+      settledMenuTrigger?.click();
+      await flushFrames();
+    });
+    const archiveSubmenuTrigger = [
+      ...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]'),
+    ].find((el) => el.textContent?.trim() === 'Archive');
+    expect(archiveSubmenuTrigger).not.toBeUndefined();
+    await act(async () => {
+      archiveSubmenuTrigger?.dispatchEvent(new MouseEvent('pointerenter', { bubbles: true }));
+      archiveSubmenuTrigger?.dispatchEvent(new MouseEvent('mousemove', { bubbles: true }));
+      archiveSubmenuTrigger?.focus();
+      archiveSubmenuTrigger?.click();
+      await flushFrames();
+    });
+    const archiveAllItem = [
+      ...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]'),
+    ].find((el) => el.textContent?.includes('Archive all conversations'));
+    expect(archiveAllItem).not.toBeUndefined();
+    await act(async () => {
+      archiveAllItem?.click();
+      await flushFrames();
+    });
+    await vi.waitFor(async () => {
+      expect((await repo.getDocMeta(getSessionRoomId(loadedSettled.id)))?.meta?.isArchived).toBe(
+        true
+      );
+      expect((await repo.getDocMeta(getSessionRoomId(unpagedSettled.id)))?.meta?.isArchived).toBe(
+        true
+      );
+    });
+  } finally {
+    setCanonicalWorkspaceTransportProvider(null);
+    await repo.destroy();
+  }
+});
+
 it('desktop sidebar Mark all as read enables and clears unread local-project and open child-tab rows in Status view while leaving woken-snooze and out-of-scope rows untouched', async () => {
   const repo = await LoroRepo.create({});
   const nowMs = getServerNow();

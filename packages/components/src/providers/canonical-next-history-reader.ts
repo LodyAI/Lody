@@ -998,6 +998,10 @@ export function createCanonicalNextHistoryReader(
 
   // Bounded LRU cache of the latest observed canonical row headers.
   const rowCache = new Map<string, NextMessageRow>();
+  // Monotonic sequence assigned to live watch row updates so older in-flight
+  // readHistoryPage RPCs never downgrade rowCache or returned directory rows.
+  let watchSeq = 0;
+  const rowWatchSeq = new Map<string, number>();
   const inFlightHeaders = new Map<string, Promise<NextMessageRow | undefined>>();
   const inFlightHydrations = new Map<string, Promise<SessionTurnRead>>();
 
@@ -1040,9 +1044,19 @@ export function createCanonicalNextHistoryReader(
   let watchedRows = new Map<string, NextMessageRow>();
   let watchedPageInfo: NextHistoryPageInfo | null = null;
   let watchedRevision = 0;
+  let watchReconnectPending = false;
+  let watchReconnectAttempts = 0;
+  let watchReconnectTimer: ReturnType<typeof setTimeout> | undefined;
   let initialPagePromise: Promise<SessionHistoryDirectoryPage> | null = null;
   let resolveInitialPage: ((page: SessionHistoryDirectoryPage) => void) | null = null;
   let rejectInitialPage: ((error: unknown) => void) | null = null;
+
+  const clearWatchReconnectTimer = () => {
+    if (watchReconnectTimer !== undefined) {
+      clearTimeout(watchReconnectTimer);
+      watchReconnectTimer = undefined;
+    }
+  };
 
   const assertAlive = () => {
     if (invalidated) throw invalidatedError(invalidationReason);
@@ -1066,8 +1080,20 @@ export function createCanonicalNextHistoryReader(
     for (const listener of [...historySyncListeners]) listener();
   };
 
-  const cacheRow = (row: NextMessageRow) => {
-    if (invalidated || disposed) return;
+  const cacheRow = (
+    row: NextMessageRow,
+    options?: { fromWatch?: boolean; minWatchSeq?: number }
+  ): NextMessageRow => {
+    if (invalidated || disposed) return row;
+    if (options?.fromWatch) {
+      watchSeq += 1;
+      rowWatchSeq.set(row.id, watchSeq);
+    } else if (options?.minWatchSeq !== undefined) {
+      const seenSeq = rowWatchSeq.get(row.id) ?? 0;
+      if (seenSeq > options.minWatchSeq) {
+        return rowCache.get(row.id) ?? watchedRows.get(row.id) ?? row;
+      }
+    }
     // Row versions are opaque content hashes (FNV-1a u32), not monotonic counters,
     // so newer authoritative snapshots/patches may carry a numerically smaller version.
     rowCache.delete(row.id);
@@ -1076,20 +1102,26 @@ export function createCanonicalNextHistoryReader(
       const oldestKey = rowCache.keys().next().value;
       if (oldestKey === undefined) break;
       rowCache.delete(oldestKey);
+      if (!watchedRows.has(oldestKey)) rowWatchSeq.delete(oldestKey);
     }
+    return row;
   };
 
-  const cacheRows = (items: readonly NextMessageRow[]) => {
-    for (const row of items) cacheRow(row);
-  };
+  const cacheRows = (
+    items: readonly NextMessageRow[],
+    options?: { fromWatch?: boolean; minWatchSeq?: number }
+  ): NextMessageRow[] => items.map((row) => cacheRow(row, options));
 
-  const toDirectoryPage = (page: NextHistoryPage): SessionHistoryDirectoryPage => {
+  const toDirectoryPage = (
+    page: NextHistoryPage,
+    options?: { fromWatch?: boolean; minWatchSeq?: number }
+  ): SessionHistoryDirectoryPage => {
     updateHistorySync(mapSyncState(page.info.sync, page.info.syncDetail));
-    cacheRows(page.items);
+    const effectiveItems = cacheRows(page.items, options);
     const hasMoreOlder = typeof page.info.before === 'string' && page.info.before.length > 0;
     const hasMoreNewer = typeof page.info.after === 'string' && page.info.after.length > 0;
     return {
-      rows: page.items.map(mapRowToDirectoryRow),
+      rows: effectiveItems.map(mapRowToDirectoryRow),
       hasMoreOlder,
       cursor: hasMoreOlder ? page.info.before : null,
       hasMoreNewer,
@@ -1112,6 +1144,7 @@ export function createCanonicalNextHistoryReader(
   };
 
   const closeActiveWatch = () => {
+    clearWatchReconnectTimer();
     watchGeneration += 1;
     watchStarting = false;
     hasReceivedSnapshot = false;
@@ -1135,6 +1168,25 @@ export function createCanonicalNextHistoryReader(
     }
   };
 
+  const scheduleWatchReconnect = () => {
+    if (
+      disposed ||
+      invalidated ||
+      changeListeners.size === 0 ||
+      watchReconnectTimer !== undefined
+    ) {
+      return;
+    }
+    const delayMs = Math.min(200 * 2 ** watchReconnectAttempts, 5_000);
+    watchReconnectAttempts = Math.min(watchReconnectAttempts + 1, 5);
+    watchReconnectPending = true;
+    watchReconnectTimer = setTimeout(() => {
+      watchReconnectTimer = undefined;
+      if (disposed || invalidated || changeListeners.size === 0) return;
+      void ensureSharedWatch();
+    }, delayMs);
+  };
+
   const emitChange = (change: SessionDataChange) => {
     for (const listener of [...changeListeners]) listener(change);
   };
@@ -1150,6 +1202,7 @@ export function createCanonicalNextHistoryReader(
     invalidated = true;
     invalidationReason = reason;
     rowCache.clear();
+    rowWatchSeq.clear();
     inFlightHeaders.clear();
     inFlightHydrations.clear();
     wakeAllRpcWaiters();
@@ -1188,14 +1241,18 @@ export function createCanonicalNextHistoryReader(
     switch (event.kind) {
       case 'snapshot': {
         const page = event.page;
+        watchReconnectAttempts = 0;
+        const wasReconnecting = watchReconnectPending;
+        watchReconnectPending = false;
         watchedRevision = page.revision;
         watchedPageInfo = page.info;
         watchedPageIds = page.items.map((row) => row.id);
         watchedRows = new Map(page.items.map((row) => [row.id, row]));
-        const dirPage = toDirectoryPage(page);
+        const dirPage = toDirectoryPage(page, { fromWatch: true });
         if (!hasReceivedSnapshot) {
           hasReceivedSnapshot = true;
           settleInitialResolve(dirPage);
+          if (wasReconnecting) emitChange({ kind: 'structure' });
         } else {
           emitChange({ kind: 'structure' });
         }
@@ -1222,7 +1279,7 @@ export function createCanonicalNextHistoryReader(
         const newIds: string[] = [];
         const seenBefore = new Set(watchedPageIds);
         for (const row of event.items) {
-          cacheRow(row);
+          cacheRow(row, { fromWatch: true });
           watchedRows.set(row.id, row);
           if (seenBefore.has(row.id)) {
             existingIds.push(row.id);
@@ -1246,22 +1303,26 @@ export function createCanonicalNextHistoryReader(
       case 'replaceRow': {
         watchedRevision = event.revision;
         const row = event.row;
-        cacheRow(row);
-        if (watchedRows.has(row.id)) {
-          watchedRows.set(row.id, row);
-        } else {
-          watchedRows.set(row.id, row);
+        const existed = watchedRows.has(row.id);
+        cacheRow(row, { fromWatch: true });
+        watchedRows.set(row.id, row);
+        if (!existed) {
           watchedPageIds.push(row.id);
           while (watchedPageIds.length > maxCachedRows) {
             const evicted = watchedPageIds.shift();
             if (evicted !== undefined) watchedRows.delete(evicted);
           }
+          emitChange({ kind: 'structure', ids: [row.id] });
+          return;
         }
         emitChange({ kind: 'changed', ids: [row.id] });
         return;
       }
       case 'replacePage': {
         const page = event.page;
+        watchReconnectAttempts = 0;
+        const wasReconnecting = watchReconnectPending;
+        watchReconnectPending = false;
         const previousIds = watchedPageIds;
         const previousRows = watchedRows;
         const nextIds = page.items.map((row) => row.id);
@@ -1273,11 +1334,12 @@ export function createCanonicalNextHistoryReader(
         watchedPageInfo = page.info;
         watchedPageIds = nextIds;
         watchedRows = new Map(page.items.map((row) => [row.id, row]));
-        const dirPage = toDirectoryPage(page);
+        const dirPage = toDirectoryPage(page, { fromWatch: true });
 
         if (!hasReceivedSnapshot) {
           hasReceivedSnapshot = true;
           settleInitialResolve(dirPage);
+          if (wasReconnecting) emitChange({ kind: 'structure' });
           return;
         }
         if (sameOrder) {
@@ -1293,9 +1355,13 @@ export function createCanonicalNextHistoryReader(
         return;
       }
       case 'closed': {
+        const hadSnapshot = hasReceivedSnapshot;
         const pendingReject = rejectInitialPage;
         closeActiveWatch();
         pendingReject?.(new Error(event.reason ?? 'next_history_watch_closed'));
+        if (hadSnapshot || watchReconnectPending) {
+          scheduleWatchReconnect();
+        }
         return;
       }
     }
@@ -1346,7 +1412,12 @@ export function createCanonicalNextHistoryReader(
           if (gen !== watchGeneration) return;
           watchStarting = false;
           initialPagePromise = null;
-          settleInitialReject(error);
+          if (resolveInitialPage || rejectInitialPage) {
+            settleInitialReject(error);
+          }
+          if (watchReconnectPending) {
+            scheduleWatchReconnect();
+          }
         }
       );
 
@@ -1358,6 +1429,7 @@ export function createCanonicalNextHistoryReader(
     limit: number
   ): Promise<SessionHistoryDirectoryPage> => {
     assertAlive();
+    const startWatchSeq = watchSeq;
     const page = await withRpcSlot(() =>
       transport.readHistoryPage({
         workspaceId,
@@ -1369,7 +1441,7 @@ export function createCanonicalNextHistoryReader(
       })
     );
     assertAlive();
-    return toDirectoryPage(page);
+    return toDirectoryPage(page, { minWatchSeq: startWatchSeq });
   };
 
   const resolveHeaderRow = async (turnId: string): Promise<NextMessageRow | undefined> => {
@@ -1382,6 +1454,7 @@ export function createCanonicalNextHistoryReader(
     }
     const existing = inFlightHeaders.get(turnId);
     if (existing) return await existing;
+    const startWatchSeq = watchSeq;
     const promise = (async () => {
       const page = await withRpcSlot(() =>
         transport.readHistoryPage({
@@ -1395,8 +1468,8 @@ export function createCanonicalNextHistoryReader(
       );
       assertAlive();
       updateHistorySync(mapSyncState(page.info.sync, page.info.syncDetail));
-      cacheRows(page.items);
-      return page.items.find((row) => row.id === turnId);
+      const effectiveItems = cacheRows(page.items, { minWatchSeq: startWatchSeq });
+      return effectiveItems.find((row) => row.id === turnId);
     })();
     inFlightHeaders.set(turnId, promise);
     try {
@@ -1802,7 +1875,11 @@ export function createCanonicalNextHistoryReader(
           if (!active) return;
           active = false;
           changeListeners.delete(listener);
-          if (changeListeners.size === 0 && (activeWatchHandle || watchStarting)) {
+          if (
+            changeListeners.size === 0 &&
+            (activeWatchHandle || watchStarting || watchReconnectTimer !== undefined)
+          ) {
+            watchReconnectPending = false;
             const pendingReject = rejectInitialPage;
             closeActiveWatch();
             pendingReject?.(new Error('Observation closed'));
@@ -1829,6 +1906,7 @@ export function createCanonicalNextHistoryReader(
       closeActiveWatch();
       pendingReject?.(new Error('canonical_next_history_reader_disposed'));
       rowCache.clear();
+      rowWatchSeq.clear();
       changeListeners.clear();
       historySyncListeners.clear();
     },

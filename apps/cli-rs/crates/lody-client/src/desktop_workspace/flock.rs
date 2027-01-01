@@ -8,14 +8,14 @@ use super::{
 };
 use crate::e2ee::VerifiedNamespaceEncryption;
 use crate::error::map_client_err;
-use crate::rooms::{DEFAULT_REMOTE_ID, json_from_wire_value};
+use crate::rooms::{DEFAULT_REMOTE_ID, json_from_wire_value, workspace_flock_id};
 use crate::runtime::LodyClientRuntime;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use lody_ports::{DataPlaneRoom, PortError, PortErrorKind, PortResult, WorkspaceId};
 use loro_repo_client::loro_repo_types::{
     ClientRequest, FlockEntry, FlockReadBudget, FlockRegisterEntry, FlockStateEntry,
-    RemoteHealthState, RoomKey, RpcResult, TxId,
+    RemoteHealthState, RoomKey, RpcResult, TxId, WireValue,
 };
 use loro_repo_client::{Namespace, Observed, ReadMode};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
@@ -23,7 +23,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
+use tokio_util::sync::CancellationToken;
 
 const MAX_FLOCK_COMMIT_PAYLOADS: usize = 64;
 const MAX_FLOCK_COMMIT_BYTES: usize = 8 * 1024 * 1024;
@@ -717,6 +718,72 @@ fn encode_state_entries(entries: &[FlockStateEntry]) -> PortResult<Vec<Value>> {
         out.push(Value::Object(obj));
     }
     Ok(out)
+}
+
+impl DesktopWindow {
+    /// Observes `["pinSection", ...]` rows in `{ws}:wf:workspace` and signals
+    /// `changed.send_replace(())` whenever pin sections change or resync.
+    pub async fn next_pin_sections_watch(
+        self: &Arc<Self>,
+        ws: &WorkspaceId,
+        changed: watch::Sender<()>,
+        stop: CancellationToken,
+    ) -> PortResult<()> {
+        self.require_attached(ws)?;
+        let ns = self.runtime().open_namespace(ws).await?;
+        let flock = ns.flock(workspace_flock_id(ws));
+        let closed = self.closed_token();
+        let mut obs = flock.observe_state(Vec::new());
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => {
+                return Err(PortError::new(PortErrorKind::Unavailable, "next_pin_sections_watch_stopped"));
+            }
+            () = closed.cancelled() => {
+                return Err(PortError::new(PortErrorKind::Unavailable, "desktop window closed"));
+            }
+            res = obs.ready() => res.map_err(map_client_err)?,
+        }
+        let weak_win = Arc::downgrade(self);
+        drop(tokio::spawn(async move {
+            let mut delivered_first = false;
+            loop {
+                tokio::select! {
+                    biased;
+                    () = stop.cancelled() => return,
+                    () = closed.cancelled() => return,
+                    () = changed.closed() => return,
+                    ev = obs.next() => {
+                        if weak_win.upgrade().is_none() {
+                            return;
+                        }
+                        match ev {
+                            Some(Observed::Snapshot(_)) => {
+                                if delivered_first {
+                                    changed.send_replace(());
+                                } else {
+                                    delivered_first = true;
+                                }
+                            }
+                            Some(Observed::Delta(delta)) => {
+                                if delta.entries.iter().any(|e| {
+                                    e.key.first().and_then(|v: &WireValue| v.0.as_str())
+                                        == Some("pinSection")
+                                }) {
+                                    changed.send_replace(());
+                                }
+                            }
+                            Some(Observed::Invalidated) => {
+                                changed.send_replace(());
+                            }
+                            None => return,
+                        }
+                    }
+                }
+            }
+        }));
+        Ok(())
+    }
 }
 
 #[cfg(test)]

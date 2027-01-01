@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { SessionId } from '@lody/shared';
 import type { SessionDataChange } from '@lody/shared/session-data';
 import { createConversationViewFromReader } from '@/lib/conversation-view/create-conversation-view-from-reader';
@@ -1558,5 +1558,122 @@ describe('createCanonicalNextHistoryReader', () => {
 
     obs.unsubscribe();
     reader.dispose();
+  });
+
+  it('prevents stale readHistoryPage from downgrading live watch rows, emits structure for unseen replaceRow, and reconnects after post-snapshot close', async () => {
+    vi.useFakeTimers();
+    try {
+      const streamingRow = makeTurnRow('a-2', 100, 'Hel', {
+        role: 'assistant',
+        finished: false,
+      });
+      const finishedRow = makeTurnRow('a-2', 200, 'Hello world', {
+        role: 'assistant',
+        finished: true,
+        endedAtMs: 5_000,
+      });
+      const unseenRow = makeTurnRow('a-3', 300, 'Brand new', {
+        role: 'assistant',
+        finished: false,
+      });
+
+      let watchCalls = 0;
+      const emitters: ((event: NextHistoryWatchEvent) => void)[] = [];
+      let resolveStalePage: ((page: NextHistoryPage) => void) | null = null;
+      let readPageCalls = 0;
+
+      const transport: CanonicalHistoryTransport = {
+        watchHistory: async (_params, onEvent) => {
+          watchCalls += 1;
+          emitters.push(onEvent);
+          const idx = watchCalls;
+          queueMicrotask(() => {
+            onEvent({
+              kind: 'snapshot',
+              page: {
+                revision: idx * 10,
+                items: idx === 1 ? [streamingRow] : [finishedRow, unseenRow],
+                info: defaultInfo({ sync: 'local' }),
+              },
+            });
+          });
+          return { close: () => {} };
+        },
+        readHistoryPage: async () => {
+          readPageCalls += 1;
+          if (readPageCalls === 1) {
+            return await new Promise<NextHistoryPage>((resolve) => {
+              resolveStalePage = resolve;
+            });
+          }
+          return {
+            revision: 99,
+            items: [finishedRow],
+            info: defaultInfo({ sync: 'local' }),
+          };
+        },
+        readRange: async ({ id, version }) => ({
+          scopeId: 1,
+          id,
+          version,
+          start: { offset: 0 },
+          data: JSON.stringify([{ type: 'text', text: 'Hello world' }]),
+          next: null,
+        }),
+        readTurnOrder: async () => 'before',
+        readSessionFacts: async () => null,
+      };
+
+      const reader = createCanonicalNextHistoryReader({
+        workspaceId: WORKSPACE_ID,
+        sessionId: SESSION_ID,
+        transport,
+      });
+      const changes: SessionDataChange[] = [];
+      const obs = reader.observe((change) => changes.push(change));
+      await obs.initialPage;
+
+      // Start an in-flight readLatestDirectoryPage while a-2 is still streaming.
+      const stalePagePromise = reader.readLatestDirectoryPage!(2);
+      await Promise.resolve();
+
+      // Live watch delivers finished: true before the stale RPC resolves.
+      emitters[0]!({ kind: 'replaceRow', revision: 11, row: finishedRow });
+
+      // Stale RPC finally resolves with finished: false — must NOT downgrade returned row or rowCache.
+      resolveStalePage!({
+        revision: 10,
+        items: [streamingRow],
+        info: defaultInfo({ sync: 'local' }),
+      });
+      const stalePageResult = await stalePagePromise;
+      expect(stalePageResult.rows[0]?.scalars?.finished).toBe(true);
+      expect(stalePageResult.rows[0]?.scalars?.endedAt).toBe(5_000);
+
+      const hydrated = await reader.readTurn('a-2');
+      expect(hydrated.state).toBe('ready');
+      if (hydrated.state === 'ready') {
+        expect(hydrated.turn.finished).toBe(true);
+      }
+
+      // Unseen replaceRow must emit structure so ConversationView does not drop it.
+      changes.length = 0;
+      emitters[0]!({ kind: 'replaceRow', revision: 12, row: unseenRow });
+      expect(changes).toEqual([{ kind: 'structure', ids: ['a-3'] }]);
+
+      // Post-snapshot close must schedule a reconnect and emit structure on fresh snapshot.
+      changes.length = 0;
+      emitters[0]!({ kind: 'closed', reason: 'transient_drop' });
+      await vi.advanceTimersByTimeAsync(250);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(watchCalls).toBe(2);
+      expect(changes).toContainEqual({ kind: 'structure' });
+
+      obs.unsubscribe();
+      reader.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -100,6 +100,7 @@ import {
   focusDropBeforeId,
   pinnedDropBeforeId,
   sectionDropBeforeId,
+  statusViewSessionsFromMetas,
 } from '@/lib/status-view-state';
 import type { SidebarPinSectionActions, SidebarPinnedSection } from './sidebar-pinned-sections';
 import { useTranslation } from 'react-i18next';
@@ -3801,6 +3802,33 @@ export function LoroAppSidebar({
     () => allSidebarItems.filter((item) => item.hasUnreadMessages),
     [allSidebarItems]
   );
+  const readCanonicalBulkSnapshot = useCallback(() => {
+    const allActive = Object.values(store.get(sessionMetaCacheAtom)).filter(
+      (meta): meta is SessionMeta => Boolean(meta?.id) && meta.isArchived !== true
+    );
+    if (allActive.length === 0) return null;
+    const sessionMap = new Map<string, SessionMeta>();
+    const scopedRoots: SessionMeta[] = [];
+    for (const meta of allActive) {
+      sessionMap.set(meta.id, meta);
+      if (meta.parentSessionId) continue;
+      if (showsRail && botHostedSessions.has(meta.id)) continue;
+      if (scope === 'my') {
+        if (myAccountId && meta.userId !== myAccountId) continue;
+      } else {
+        if (taskOwnerFilter !== null && !taskOwnerFilter.has(meta.userId)) continue;
+        if (taskMachineFilter !== null && !taskMachineFilter.has(meta.machineId)) continue;
+      }
+      scopedRoots.push(meta);
+    }
+    return {
+      allActive,
+      scopedRoots,
+      sessionById: sessionMap,
+      childSessionsByParent: buildChildSessionsByParent(allActive),
+    };
+  }, [botHostedSessions, myAccountId, scope, showsRail, store, taskMachineFilter, taskOwnerFilter]);
+  const readCanonicalBulkSnapshotRef = useLatestRef(readCanonicalBulkSnapshot);
   const hasUnreadSidebarItems = canonicalProjection
     ? canonicalProjection.hasUnread
     : unreadSidebarItems.length > 0;
@@ -3808,11 +3836,13 @@ export function LoroAppSidebar({
     unreadItems: canonicalProjection ? canonicalProjection.unreadItems : unreadSidebarItems,
     sessionById,
     childSessionsByParent,
+    hasCanonicalProjection: Boolean(canonicalProjection),
   });
   markAllReadStateRef.current = {
     unreadItems: canonicalProjection ? canonicalProjection.unreadItems : unreadSidebarItems,
     sessionById,
     childSessionsByParent,
+    hasCanonicalProjection: Boolean(canonicalProjection),
   };
   const handleMarkRead = useCallback(
     (sessionIds?: readonly string[]) => {
@@ -3820,13 +3850,50 @@ export function LoroAppSidebar({
         unreadItems,
         sessionById: currentSessionById,
         childSessionsByParent: currentChildrenByParent,
+        hasCanonicalProjection,
       } = markAllReadStateRef.current;
+      const nowMs = getServerNow();
+      const canonicalBulk = hasCanonicalProjection ? readCanonicalBulkSnapshotRef.current() : null;
+      const effectiveSessionById = canonicalBulk ? canonicalBulk.sessionById : currentSessionById;
+      const effectiveChildrenByParent = canonicalBulk
+        ? canonicalBulk.childSessionsByParent
+        : currentChildrenByParent;
       const sectionIds = sessionIds && new Set(sessionIds);
+      let effectiveUnreadItems: ReadonlyArray<{
+        id: string;
+        latestMessageAt?: number | string | Date | null;
+      }> = unreadItems;
+      if (hasCanonicalProjection && !sectionIds && canonicalBulk) {
+        const merged = new Map<
+          string,
+          { id: string; latestMessageAt?: number | string | Date | null }
+        >();
+        for (const item of unreadItems) {
+          merged.set(item.id, item);
+        }
+        for (const meta of canonicalBulk.scopedRoots) {
+          if (isAttachedConversation(meta)) continue;
+          const hasUnreadChild =
+            canonicalBulk.childSessionsByParent
+              .get(meta.id)
+              ?.some((child) => sessionHasUnreadMessages(child, nowMs)) ?? false;
+          if (!sessionHasUnreadMessages(meta, nowMs) && !hasUnreadChild) continue;
+          if (!merged.has(meta.id)) {
+            merged.set(meta.id, {
+              id: meta.id,
+              latestMessageAt: meta.lastMessageAt ?? null,
+            });
+          }
+        }
+        effectiveUnreadItems = [...merged.values()];
+      }
       const chains = planSidebarMarkAllRead(
-        sectionIds ? unreadItems.filter((item) => sectionIds.has(item.id)) : unreadItems,
-        currentSessionById,
-        currentChildrenByParent,
-        getServerNow()
+        sectionIds
+          ? effectiveUnreadItems.filter((item) => sectionIds.has(item.id))
+          : effectiveUnreadItems,
+        effectiveSessionById,
+        effectiveChildrenByParent,
+        nowMs
       );
       if (chains.length === 0) return;
       capturePostHogEvent(postHog, 'settings/changed', {
@@ -3845,7 +3912,7 @@ export function LoroAppSidebar({
         })();
       }
     },
-    [markSessionRead, postHog]
+    [markSessionRead, postHog, readCanonicalBulkSnapshotRef]
   );
   const handleMarkAllRead = useCallback(() => handleMarkRead(), [handleMarkRead]);
   const handleSettleSession = useCallback(
@@ -4258,6 +4325,60 @@ export function LoroAppSidebar({
       return new Set(rows.filter((row) => row.canManage).map((row) => row.id));
     }, [canonicalProjection, settledRows])
   );
+  const readCanonicalSettledRows = useCallback(
+    (nowMs: number) => {
+      const snapshot = readCanonicalBulkSnapshotRef.current();
+      if (snapshot) {
+        const layout = buildStatusViewLayout({
+          sessions: statusViewSessionsFromMetas(snapshot.scopedRoots).map((session) => ({
+            ...session,
+            canManage:
+              sidebarRowSharingById.get(session.id)?.access !== 'read' &&
+              canonicalProjectionRef.current?.navRowById.get(session.id)?.canManage !== false,
+          })),
+          sections: [...pinSections],
+          sectionsLoaded: pinSectionsLoaded,
+          canManageSections: statusViewWritable,
+          nowMs,
+        });
+        return flattenStatusViewRows(layout.settled).map((row) => ({
+          id: row.id,
+          settledAt:
+            typeof snapshot.sessionById.get(row.id)?.settledAt === 'number'
+              ? (snapshot.sessionById.get(row.id)!.settledAt as number)
+              : null,
+          canManage: row.canManage,
+        }));
+      }
+      const projection = canonicalProjectionRef.current;
+      return projection
+        ? flattenStatusViewRows(projection.statusTiers.settled).map((row) => ({
+            id: row.id,
+            settledAt:
+              typeof projection.navRowById.get(row.id)?.settledAt === 'number'
+                ? (projection.navRowById.get(row.id)!.settledAt as number)
+                : null,
+            canManage: row.canManage,
+          }))
+        : [];
+    },
+    [
+      canonicalProjectionRef,
+      pinSections,
+      pinSectionsLoaded,
+      readCanonicalBulkSnapshotRef,
+      sidebarRowSharingById,
+      statusViewWritable,
+    ]
+  );
+  const getCanonicalSettledItems = useCallback(() => {
+    const rows = readCanonicalSettledRows(getServerNow());
+    return rows.map((row) => ({
+      id: row.id,
+      settledAt: row.settledAt,
+      sharing: row.canManage ? undefined : ({ access: 'read' } as const),
+    }));
+  }, [readCanonicalSettledRows]);
   const handleArchiveSettled = useCallback<ArchiveSettled>(
     (targets) => {
       if (!runtime) return;
@@ -4274,11 +4395,18 @@ export function LoroAppSidebar({
             params: { workspaceName: workspaceSlug },
           });
         };
+        const archivableIds = canonicalProjectionRef.current
+          ? new Set(
+              readCanonicalSettledRows(getServerNow())
+                .filter((row) => row.canManage)
+                .map((row) => row.id)
+            )
+          : archivableSettledIds.current;
         const { firstError } = await archiveSettledSessions(
           targets.map(({ id, settledAt }) => ({ id: id as SessionId, settledAt })),
           {
             // A pin or filter change can move even an unpinned descendant out of this group.
-            canArchive: (id) => archivableSettledIds.current.has(id),
+            canArchive: (id) => archivableIds.has(id),
             onBatchArchived: navigateIfSelectedArchived,
           }
         );
@@ -4289,6 +4417,8 @@ export function LoroAppSidebar({
     [
       archivableSettledIds,
       archiveSettledSessions,
+      canonicalProjectionRef,
+      readCanonicalSettledRows,
       reportStatusViewError,
       router,
       runtime,
@@ -6453,6 +6583,7 @@ export function LoroAppSidebar({
         onMarkAllRead={handleMarkAllRead}
         onMarkSectionRead={handleMarkRead}
         onArchiveSettled={statusViewWritable ? handleArchiveSettled : undefined}
+        getSettledItems={canonicalProjection ? getCanonicalSettledItems : undefined}
         hasUnreadItems={hasUnreadSidebarItems}
         onChatScopeChange={handleChatScopeChanged}
         onSelectUpdatedItem={handleSelectUpdatedItem}
