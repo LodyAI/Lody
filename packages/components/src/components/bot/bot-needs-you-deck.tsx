@@ -4,6 +4,7 @@ import {
   isGenericInboxSettleAllowed,
   parsePermissionSubjectRef,
   type BotId,
+  type BotInboxAttachment,
   type BotInboxCardDoc,
   type MachineId,
   type SessionId,
@@ -1141,6 +1142,8 @@ export function BotNeedsYouDeck({
   onScrimWheel,
   onFixConflicts,
   onReplyInChat,
+  onOpenAttachment,
+  resolvableAttachmentRefs,
 }: {
   botId: BotId;
   botName?: string;
@@ -1158,6 +1161,8 @@ export function BotNeedsYouDeck({
   onScrimWheel?: (deltaX: number, deltaY: number) => void;
   onFixConflicts?: (prUrl: string, title?: string) => void;
   onReplyInChat: (card: BotInboxCardDoc) => void;
+  onOpenAttachment?: (attachment: BotInboxAttachment) => boolean;
+  resolvableAttachmentRefs?: ReadonlySet<string>;
 }) {
   const { t } = useTranslation();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
@@ -1823,6 +1828,8 @@ export function BotNeedsYouDeck({
                             <BotAttachmentList
                               attachments={item.attachments}
                               sessionId={item.sourceSessionId as SessionId}
+                              onOpenAttachment={onOpenAttachment}
+                              resolvableRefs={resolvableAttachmentRefs}
                               showPreviews
                             />
                           </dd>

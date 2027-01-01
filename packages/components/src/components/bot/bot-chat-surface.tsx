@@ -132,6 +132,7 @@ import { toast } from '@/lib/toast';
 import { useResolvedTheme } from '@/theme-provider';
 import { BotConversationEmptyState } from './bot-conversation-empty-state';
 import { BotMessageStream, type BotMessageStreamHandle } from './bot-message-stream';
+import { Dialog } from '@lody/ui/dialog';
 import { BotNeedsYouDeck } from './bot-needs-you-deck';
 import { BotQuestionEyebrow } from './bot-question-card';
 import { findLatestOpenBotQuestion } from './bot-stream-model';
@@ -401,6 +402,14 @@ export const BotChatSurface = memo(
     const [connectorSetupRequest, setConnectorSetupRequest] =
       useState<GenuiConnectorSetupRequest | null>(null);
     const [inboxReplyCard, setInboxReplyCard] = useState<BotInboxCardDoc | null>(null);
+    const [previewAttachment, setPreviewAttachment] = useState<{
+      readonly label: string;
+      readonly ref: string;
+      readonly kind: 'image' | 'file';
+      readonly mimeType?: string;
+      readonly dataUrl?: string;
+      readonly textContent?: string;
+    } | null>(null);
     const [deckState, setDeckState] = useState<{ expanded: boolean; peeking: boolean }>({
       expanded: false,
       peeking: false,
@@ -1163,6 +1172,93 @@ export const BotChatSurface = memo(
           onOpenThread={onOpenThread}
         />
       ) : null;
+    const sessionAttachmentLookup = useMemo(() => {
+      const map = new Map<
+        string,
+        {
+          readonly kind: 'image' | 'file';
+          readonly mimeType?: string;
+          readonly dataUrl?: string;
+          readonly textContent?: string;
+          readonly label: string;
+        }
+      >();
+      const registerImage = (img: Record<string, unknown>) => {
+        const id = typeof img.id === 'string' ? img.id : undefined;
+        if (!id) return;
+        const mimeType = typeof img.mimeType === 'string' ? img.mimeType : undefined;
+        const data = typeof img.data === 'string' ? img.data : undefined;
+        const dataUrl =
+          typeof img.url === 'string'
+            ? img.url
+            : data && mimeType
+              ? `data:${mimeType};base64,${data}`
+              : undefined;
+        const label =
+          typeof img.name === 'string' && img.name.trim() ? img.name.trim() : `image:${id}`;
+        map.set(`image:${id}`, { kind: 'image', mimeType, dataUrl, label });
+      };
+      const registerFile = (file: Record<string, unknown>) => {
+        const id = typeof file.id === 'string' ? file.id : undefined;
+        if (!id) return;
+        const mimeType = typeof file.mimeType === 'string' ? file.mimeType : undefined;
+        const data = typeof file.data === 'string' ? file.data : undefined;
+        const textContent = typeof file.text === 'string' ? file.text : undefined;
+        const dataUrl =
+          typeof file.url === 'string'
+            ? file.url
+            : data && mimeType
+              ? `data:${mimeType};base64,${data}`
+              : undefined;
+        const label =
+          typeof file.name === 'string' && file.name.trim() ? file.name.trim() : `file:${id}`;
+        map.set(`file:${id}`, { kind: 'file', mimeType, dataUrl, textContent, label });
+      };
+      for (const item of streamItems) {
+        if (item.type !== 'message') continue;
+        for (const content of item.message.items ?? []) {
+          const rec = content as Record<string, unknown>;
+          if (rec.type === 'bot_message') {
+            if (Array.isArray(rec.images)) {
+              for (const img of rec.images)
+                if (img && typeof img === 'object') registerImage(img as Record<string, unknown>);
+            }
+            if (Array.isArray(rec.files)) {
+              for (const f of rec.files)
+                if (f && typeof f === 'object') registerFile(f as Record<string, unknown>);
+            }
+          } else if (rec.type === 'image_group' && Array.isArray(rec.images)) {
+            for (const img of rec.images)
+              if (img && typeof img === 'object') registerImage(img as Record<string, unknown>);
+          } else if (rec.type === 'file_group' && Array.isArray(rec.files)) {
+            for (const f of rec.files)
+              if (f && typeof f === 'object') registerFile(f as Record<string, unknown>);
+          }
+        }
+      }
+      return map;
+    }, [streamItems]);
+    const resolvableAttachmentRefs = useMemo(
+      () => new Set(sessionAttachmentLookup.keys()),
+      [sessionAttachmentLookup]
+    );
+    const handleOpenDeckAttachment = useCallback(
+      (attachment: { ref: string; label: string }) => {
+        const resolved = sessionAttachmentLookup.get(attachment.ref);
+        if (!resolved) return false;
+        setPreviewAttachment({
+          ref: attachment.ref,
+          label: attachment.label || resolved.label,
+          kind: resolved.kind,
+          ...(resolved.mimeType ? { mimeType: resolved.mimeType } : {}),
+          ...(resolved.dataUrl ? { dataUrl: resolved.dataUrl } : {}),
+          ...(resolved.textContent !== undefined ? { textContent: resolved.textContent } : {}),
+        });
+        return true;
+      },
+      [sessionAttachmentLookup]
+    );
+
     const openBotQuestion = useMemo(
       () => findLatestOpenBotQuestion(streamItems, session.id),
       [session.id, streamItems]
@@ -1361,6 +1457,8 @@ export const BotChatSurface = memo(
                   setInboxReplyCard(card);
                   inputAreaRef.current?.focusInput();
                 }}
+                onOpenAttachment={handleOpenDeckAttachment}
+                resolvableAttachmentRefs={resolvableAttachmentRefs}
               />
             ) : null}
             <BotCollabApprovalBanner bot={bot} />
@@ -1566,6 +1664,69 @@ export const BotChatSurface = memo(
               onNavigateSession ? (sessionId) => onNavigateSession({ sessionId }) : undefined
             }
           />
+        ) : null}
+        {previewAttachment ? (
+          <Dialog.Root
+            open
+            onOpenChange={(open) => {
+              if (!open) setPreviewAttachment(null);
+            }}
+          >
+            <Dialog.Content
+              padding="none"
+              gap="none"
+              style={{ width: 'min(80vw, 960px)', maxHeight: '85vh' }}
+            >
+              <Dialog.Header>
+                <Dialog.Title>{previewAttachment.label}</Dialog.Title>
+              </Dialog.Header>
+              <div style={{ padding: 16, overflow: 'auto', maxHeight: 'calc(85vh - 64px)' }}>
+                {previewAttachment.kind === 'image' && previewAttachment.dataUrl ? (
+                  <img
+                    src={previewAttachment.dataUrl}
+                    alt={previewAttachment.label}
+                    style={{
+                      maxWidth: '100%',
+                      maxHeight: '72vh',
+                      display: 'block',
+                      margin: '0 auto',
+                    }}
+                  />
+                ) : (previewAttachment.mimeType === 'text/html' ||
+                    previewAttachment.mimeType === 'image/svg+xml' ||
+                    /\.(html?|svg)$/i.test(previewAttachment.label)) &&
+                  previewAttachment.textContent !== undefined ? (
+                  <iframe
+                    title={previewAttachment.label}
+                    sandbox="allow-scripts"
+                    srcDoc={previewAttachment.textContent}
+                    style={{ width: '100%', height: '65vh', border: 0, background: '#fff' }}
+                  />
+                ) : previewAttachment.textContent !== undefined ? (
+                  <pre
+                    style={{
+                      margin: 0,
+                      fontSize: 12,
+                      lineHeight: 1.5,
+                      whiteSpace: 'pre-wrap',
+                      wordBreak: 'break-word',
+                    }}
+                  >
+                    {previewAttachment.textContent}
+                  </pre>
+                ) : previewAttachment.mimeType === 'application/pdf' &&
+                  previewAttachment.dataUrl ? (
+                  <iframe
+                    title={previewAttachment.label}
+                    src={previewAttachment.dataUrl}
+                    style={{ width: '100%', height: '70vh', border: 0 }}
+                  />
+                ) : (
+                  <div style={{ fontSize: 13, opacity: 0.75 }}>{previewAttachment.label}</div>
+                )}
+              </div>
+            </Dialog.Content>
+          </Dialog.Root>
         ) : null}
       </SessionLinkProvider>
     );

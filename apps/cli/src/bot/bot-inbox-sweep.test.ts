@@ -1,18 +1,30 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { LoroRepo } from 'loro-repo';
 import {
+  WORKSPACE_BOT_VERSION,
   createAgentInboxCardDoc,
+  createBotChildWatchDoc,
+  createBotPromiseDoc,
   getSessionRoomId,
+  getWorkspaceFlockDocId,
+  writeWorkspaceBotToFlock,
   type BotId,
   type MachineId,
   type SessionId,
   type SessionMeta,
+  type WorkspaceBot,
   type WorkspaceId,
 } from '@lody/shared';
 import { SessionDocument, type LoroDocumentManager } from '@/lib/loro/doc';
 import type { Logger } from '@/utils/logger';
 import { composeTestSessionDoc } from '../../tests/session-doc-fixture';
-import { upsertBotInboxCardInRepo } from './bot-catalog';
+import {
+  readBotChildWatchesFromRepo,
+  readBotPromisesFromRepo,
+  upsertBotChildWatchInRepo,
+  upsertBotInboxCardInRepo,
+  upsertBotPromiseInRepo,
+} from './bot-catalog';
 import { BotInboxSweep } from './bot-inbox-sweep';
 
 const noop = () => {};
@@ -161,8 +173,113 @@ describe('BotInboxSweep', () => {
       reset: 0,
       paced: 0,
       woken: 0,
+      promisesWoken: 0,
+      promisesExpired: 0,
+      childWatchesWoken: 0,
       hasActionableOutcome: false,
     });
+    await sweep.stop();
+  });
+
+  it('wakes sleeping parents once for armed child watches and manages promise due/overdue/7d expiry', async () => {
+    const h = await harness();
+    const botId = 'bot:primary:ws-sweep:alice' as BotId;
+    const { flock } = await h.repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+    const bot: WorkspaceBot = {
+      v: WORKSPACE_BOT_VERSION,
+      id: botId,
+      kind: 'primary',
+      ownerUserId: 'alice',
+      visibility: 'private',
+      name: 'Alice Bot',
+      activeSessionId: sessionId,
+      machineId,
+      createdAt: 100,
+      updatedAt: 100,
+      revision: 1,
+    };
+    writeWorkspaceBotToFlock(flock, bot);
+
+    // Put parent to sleep so wake must clear sleeping state.
+    await h.repo.upsertDocMeta(getSessionRoomId(sessionId), {
+      ...h.meta,
+      bot: { version: 1, botId, turnState: 'sleeping' },
+    } as never);
+
+    // Seed a completed child and arm a one-shot watch.
+    const childId = 'sess-watched-child' as SessionId;
+    await h.repo.upsertDocMeta(getSessionRoomId(childId), {
+      ...h.meta,
+      id: childId,
+      title: 'Fix auth redirect',
+      bot: undefined,
+      status: { type: 'idle' },
+      latestUserMsgId: 'u-1',
+      lastHandledUserMsgId: 'u-1',
+    } as never);
+    await upsertBotChildWatchInRepo(h.repo, workspaceId, botId, childId, () =>
+      createBotChildWatchDoc({
+        childSessionId: childId,
+        parentSessionId: sessionId,
+        botId,
+        ownerUserId: 'alice',
+        now: 1_000,
+      })
+    );
+
+    // Seed a due promise and a 7d+ overdue promise.
+    await upsertBotPromiseInRepo(h.repo, workspaceId, botId, 'p-due', () =>
+      createBotPromiseDoc({
+        id: 'p-due',
+        botId,
+        ownerUserId: 'alice',
+        sourceSessionId: sessionId,
+        outcome: 'Share staging metrics',
+        dueAt: 5_000,
+        now: 1_000,
+      })
+    );
+    await upsertBotPromiseInRepo(h.repo, workspaceId, botId, 'p-old', () =>
+      createBotPromiseDoc({
+        id: 'p-old',
+        botId,
+        ownerUserId: 'alice',
+        sourceSessionId: sessionId,
+        outcome: 'Old commitment',
+        dueAt: 2_000,
+        now: 1_000,
+      })
+    );
+
+    const sweep = new BotInboxSweep({
+      workspaceId,
+      machineId,
+      userId: 'alice',
+      manager: h.manager,
+      logger: silentLogger,
+      intervalMs: 60_000,
+    });
+
+    const first = await sweep.scanOnce(10_000);
+    expect(first.childWatchesWoken).toBe(1);
+    expect(first.promisesWoken).toBe(2);
+    expect(first.promisesExpired).toBe(0);
+    expect(first.hasActionableOutcome).toBe(true);
+
+    const watches = await readBotChildWatchesFromRepo(h.repo, workspaceId, botId);
+    expect(watches[childId]?.status).toBe('notified');
+
+    // Second immediate scan does NOT double-fire child watch or promise wake.
+    const second = await sweep.scanOnce(11_000);
+    expect(second.childWatchesWoken).toBe(0);
+    expect(second.promisesWoken).toBe(0);
+
+    // 7 days later: p-old auto-closes as unconfirmed.
+    const sevenDaysLater = 2_000 + 7 * 24 * 60 * 60_000;
+    const third = await sweep.scanOnce(sevenDaysLater);
+    expect(third.promisesExpired).toBe(1);
+    const promises = await readBotPromisesFromRepo(h.repo, workspaceId, botId);
+    expect(promises['p-old']?.status).toBe('unconfirmed');
     await sweep.stop();
   });
 });

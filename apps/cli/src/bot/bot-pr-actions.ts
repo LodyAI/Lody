@@ -1,0 +1,200 @@
+import {
+  githubCreatePRIssueComment,
+  githubFetchPullRequestDetails,
+  githubFetchRepoPullRequests,
+  githubMarkPullRequestReadyForReview,
+  githubSetPullRequestState,
+  type GitHubPullRequestDetails,
+  type PrStatus,
+  type RemotePullRequestSummary,
+} from '@lody/shared';
+import { runCommandTextLegacy } from '@lody/shared/node/process';
+import { toShared } from '@/platform/process-options';
+
+/**
+ * Resolves a GitHub token for owner-initiated PR maintenance calls using the
+ * local `gh` CLI (never guessing or fabricating credentials).
+ */
+export async function resolveBotGitHubToken(): Promise<string> {
+  try {
+    const { stdout } = await runCommandTextLegacy(
+      {
+        command: 'gh',
+        args: ['auth', 'token', '--hostname', 'github.com'],
+        timeout: 5000,
+        check: 'exit-0',
+      },
+      toShared()
+    );
+    const token = stdout.trim();
+    if (token) return token;
+  } catch {
+    // Fall through to explicit error below.
+  }
+  throw new Error(
+    'GitHub token unavailable on this machine. Sign in with `gh auth login` or configure GitHub credentials.'
+  );
+}
+
+async function githubJsonRequest(token: string, url: string, init: RequestInit): Promise<unknown> {
+  const response = await fetch(url, {
+    ...init,
+    headers: {
+      accept: 'application/vnd.github+json',
+      authorization: `Bearer ${token}`,
+      'x-github-api-version': '2022-11-28',
+      ...(init.headers ?? {}),
+    },
+  });
+  if (!response.ok) {
+    const body = await response.text().catch(() => '');
+    throw new Error(`GitHub API ${response.status}: ${body.slice(0, 300) || response.statusText}`);
+  }
+  if (response.status === 204) return null;
+  return await response.json();
+}
+
+export async function botFetchPrDetails(
+  token: string,
+  repoFullName: string,
+  prNumber: number
+): Promise<GitHubPullRequestDetails> {
+  return await githubFetchPullRequestDetails(token, repoFullName, prNumber);
+}
+
+export async function botListRepoPrs(
+  token: string,
+  repoFullName: string,
+  state: 'open' | 'closed' | 'all' = 'open'
+): Promise<readonly RemotePullRequestSummary[]> {
+  return await githubFetchRepoPullRequests(token, repoFullName, { states: state });
+}
+
+export async function botUpdatePr(
+  token: string,
+  repoFullName: string,
+  prNumber: number,
+  patch: { readonly title?: string; readonly body?: string; readonly base?: string }
+): Promise<unknown> {
+  return await githubJsonRequest(
+    token,
+    `https://api.github.com/repos/${repoFullName}/pulls/${prNumber}`,
+    {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(patch),
+    }
+  );
+}
+
+export async function botCommentOnPr(
+  token: string,
+  repoFullName: string,
+  prNumber: number,
+  body: string
+): Promise<unknown> {
+  return await githubCreatePRIssueComment(token, repoFullName, prNumber, body);
+}
+
+export async function botAddPrLabels(
+  token: string,
+  repoFullName: string,
+  prNumber: number,
+  labels: readonly string[]
+): Promise<unknown> {
+  return await githubJsonRequest(
+    token,
+    `https://api.github.com/repos/${repoFullName}/issues/${prNumber}/labels`,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ labels }),
+    }
+  );
+}
+
+export async function botRemovePrLabel(
+  token: string,
+  repoFullName: string,
+  prNumber: number,
+  label: string
+): Promise<void> {
+  await githubJsonRequest(
+    token,
+    `https://api.github.com/repos/${repoFullName}/issues/${prNumber}/labels/${encodeURIComponent(label)}`,
+    { method: 'DELETE' }
+  );
+}
+
+export async function botRequestPrReviewers(
+  token: string,
+  repoFullName: string,
+  prNumber: number,
+  reviewers: readonly string[]
+): Promise<unknown> {
+  return await githubJsonRequest(
+    token,
+    `https://api.github.com/repos/${repoFullName}/pulls/${prNumber}/requested_reviewers`,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ reviewers }),
+    }
+  );
+}
+
+export async function botSetPrState(
+  token: string,
+  repoFullName: string,
+  prNumber: number,
+  state: 'open' | 'closed'
+): Promise<GitHubPullRequestDetails> {
+  return await githubSetPullRequestState(token, repoFullName, prNumber, state);
+}
+
+export async function botSetPrDraft(
+  token: string,
+  repoFullName: string,
+  prNumber: number,
+  draft: boolean
+): Promise<void> {
+  const details = await githubFetchPullRequestDetails(token, repoFullName, prNumber);
+  if (!details.nodeId) {
+    throw new Error('Pull request GraphQL node id unavailable');
+  }
+  if (!draft) {
+    await githubMarkPullRequestReadyForReview(token, details.nodeId);
+    return;
+  }
+  const response = await fetch('https://api.github.com/graphql', {
+    method: 'POST',
+    headers: {
+      accept: 'application/vnd.github+json',
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      query: `mutation ConvertDraft($id: ID!) { convertPullRequestToDraft(input: { pullRequestId: $id }) { pullRequest { id isDraft } } }`,
+      variables: { id: details.nodeId },
+    }),
+  });
+  if (!response.ok) {
+    const body = await response.text().catch(() => '');
+    throw new Error(`GitHub GraphQL ${response.status}: ${body.slice(0, 300)}`);
+  }
+  const payload = (await response.json()) as { errors?: Array<{ message?: string }> };
+  if (payload.errors?.length) {
+    throw new Error(payload.errors.map((e) => e.message ?? 'GraphQL error').join('; '));
+  }
+}
+
+export function deriveWatchedPrStatus(details: {
+  readonly state: string;
+  readonly draft?: boolean;
+  readonly merged?: boolean;
+}): PrStatus {
+  if (details.merged) return 'merged';
+  if (details.state === 'closed') return 'closed';
+  if (details.draft) return 'draft';
+  return 'open';
+}

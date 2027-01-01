@@ -1,12 +1,17 @@
 import {
+  evaluateBotPromisesTick,
   expireDueSnoozedCards,
+  formatBotChildWatchWakePrompt,
+  formatBotPromiseWakePrompt,
   getServerNow,
   getSessionRoomId,
   hasActionableInboxSweepOutcome,
   hasFailedLatestTurn,
   isBotSession,
+  patchSessionBotMarker,
   reconcilePacing,
   resetStalePriorities,
+  type BotId,
   type SessionId,
   type SessionMeta,
   type MachineId,
@@ -18,9 +23,13 @@ import { getAliveDocMeta } from '@/lib/loro/repo-existence';
 import { formatErrorMessage } from '@/utils/format-error';
 import type { Logger } from '@/utils/logger';
 import {
+  readBotChildWatchesFromRepo,
   readBotInboxCardsFromRepo,
+  readBotPromisesFromRepo,
   readWorkspaceBotsFromRepo,
+  upsertBotChildWatchInRepo,
   upsertBotInboxCardInRepo,
+  upsertBotPromiseInRepo,
 } from './bot-catalog';
 import { enqueueBotSessionTurn } from './bot-turn-enqueue';
 
@@ -40,6 +49,9 @@ export interface BotInboxSweepResult {
   readonly reset: number;
   readonly paced: number;
   readonly woken: number;
+  readonly promisesWoken?: number;
+  readonly promisesExpired?: number;
+  readonly childWatchesWoken?: number;
   readonly hasActionableOutcome: boolean;
 }
 
@@ -112,7 +124,23 @@ export class BotInboxSweep {
       this.deps.userId
     );
     const list = Object.values(cards);
-    if (list.length === 0) return EMPTY_RESULT;
+
+    const { promisesWoken, promisesExpired, childWatchesWoken } =
+      await this.sweepOwnedBotWorkflows(now);
+    const workflowOutcome = promisesWoken > 0 || promisesExpired > 0 || childWatchesWoken > 0;
+
+    if (list.length === 0) {
+      return {
+        expired: 0,
+        reset: 0,
+        paced: 0,
+        woken: 0,
+        promisesWoken,
+        promisesExpired,
+        childWatchesWoken,
+        hasActionableOutcome: workflowOutcome,
+      };
+    }
 
     const dueSnoozeAt = new Map<string, number>();
     for (const card of list) {
@@ -228,7 +256,182 @@ export class BotInboxSweep {
     };
     return {
       ...outcome,
-      hasActionableOutcome: hasActionableInboxSweepOutcome(outcome),
+      promisesWoken,
+      promisesExpired,
+      childWatchesWoken,
+      hasActionableOutcome: hasActionableInboxSweepOutcome(outcome) || workflowOutcome,
     };
+  }
+
+  private async sweepOwnedBotWorkflows(
+    now: number
+  ): Promise<{ promisesWoken: number; promisesExpired: number; childWatchesWoken: number }> {
+    let promisesWoken = 0;
+    let promisesExpired = 0;
+    let childWatchesWoken = 0;
+    let bots: Array<{ id?: string; ownerUserId?: string; isArchived?: boolean } | undefined> = [];
+    try {
+      bots = await readWorkspaceBotsFromRepo(this.deps.manager.repo, this.deps.workspaceId);
+    } catch {
+      return { promisesWoken, promisesExpired, childWatchesWoken };
+    }
+    const ownedBotIds = bots
+      .filter((b) => b?.id && !b.isArchived && b.ownerUserId === this.deps.userId)
+      .map((b) => b!.id as BotId);
+
+    for (const botId of ownedBotIds) {
+      // 1. Evaluate due / overdue / 7d-expired promises (#9)
+      try {
+        const promiseMap = await readBotPromisesFromRepo(
+          this.deps.manager.repo,
+          this.deps.workspaceId,
+          botId
+        );
+        const actions = evaluateBotPromisesTick(Object.values(promiseMap), now);
+        for (const action of actions) {
+          if (action.kind === 'expire_unconfirmed') {
+            await upsertBotPromiseInRepo(
+              this.deps.manager.repo,
+              this.deps.workspaceId,
+              botId,
+              action.promise.id,
+              (latest) =>
+                latest && latest.status === 'pending' ? action.promise : (latest ?? action.promise)
+            );
+            promisesExpired += 1;
+            continue;
+          }
+          let applied = false;
+          await upsertBotPromiseInRepo(
+            this.deps.manager.repo,
+            this.deps.workspaceId,
+            botId,
+            action.promise.id,
+            (latest) => {
+              if (!latest || latest.status !== 'pending') return latest ?? action.promise;
+              if (latest.lastReminderAt === action.promise.lastReminderAt) return latest;
+              applied = true;
+              return action.promise;
+            }
+          );
+          if (!applied) continue;
+          const meta = await getAliveDocMeta<SessionMeta>(
+            this.deps.manager,
+            getSessionRoomId(action.promise.sourceSessionId)
+          ).catch(() => undefined);
+          if (meta && isBotSession(meta)) {
+            if (meta.bot?.turnState === 'sleeping') {
+              await this.deps.manager.repo
+                .upsertDocMeta(getSessionRoomId(meta.id), {
+                  bot: patchSessionBotMarker(meta.bot, { turnState: 'working' }),
+                })
+                .catch(() => undefined);
+            }
+            await enqueueBotSessionTurn({
+              manager: this.deps.manager,
+              workspaceId: this.deps.workspaceId,
+              machineId: this.deps.machineId,
+              sessionId: action.promise.sourceSessionId,
+              meta,
+              userId: this.deps.userId,
+              prompt: formatBotPromiseWakePrompt({
+                promise: action.promise,
+                overdueDays: action.overdueDays,
+              }),
+              operationId: `botPromise:${action.promise.id}:${action.bucket}`,
+              enqueueSessionCheck: this.deps.enqueueSessionCheck,
+            });
+            promisesWoken += 1;
+          }
+        }
+      } catch (error) {
+        this.deps.logger.debug(
+          `[bot-inbox-sweep] promise sweep failed for ${botId}: ${formatErrorMessage(error)}`
+        );
+      }
+
+      // 2. Evaluate armed one-shot child watches (#8)
+      try {
+        const watchMap = await readBotChildWatchesFromRepo(
+          this.deps.manager.repo,
+          this.deps.workspaceId,
+          botId
+        );
+        for (const watch of Object.values(watchMap)) {
+          if (watch.status !== 'armed' || !watch.notifyOnResponse) continue;
+          const childMeta = await getAliveDocMeta<SessionMeta>(
+            this.deps.manager,
+            getSessionRoomId(watch.childSessionId)
+          ).catch(() => undefined);
+          if (!childMeta) continue;
+          const reason: 'completed' | 'failed' | 'blocked' | null =
+            childMeta.status?.type === 'requestPermission' || childMeta.bot?.turnState === 'blocked'
+              ? 'blocked'
+              : hasFailedLatestTurn(childMeta)
+                ? 'failed'
+                : childMeta.status?.type === 'idle' &&
+                    Boolean(childMeta.lastHandledUserMsgId) &&
+                    childMeta.lastHandledUserMsgId === childMeta.latestUserMsgId
+                  ? 'completed'
+                  : null;
+          if (!reason) continue;
+          let claimed = false;
+          await upsertBotChildWatchInRepo(
+            this.deps.manager.repo,
+            this.deps.workspaceId,
+            botId,
+            watch.childSessionId,
+            (latest) => {
+              if (!latest || latest.status !== 'armed') return latest ?? watch;
+              claimed = true;
+              return {
+                ...latest,
+                status: 'notified',
+                settledReason: reason,
+                notifiedAt: now,
+                updatedAt: now,
+              };
+            }
+          );
+          if (!claimed) continue;
+          const parentMeta = await getAliveDocMeta<SessionMeta>(
+            this.deps.manager,
+            getSessionRoomId(watch.parentSessionId)
+          ).catch(() => undefined);
+          if (parentMeta && isBotSession(parentMeta)) {
+            if (parentMeta.bot?.turnState === 'sleeping') {
+              await this.deps.manager.repo
+                .upsertDocMeta(getSessionRoomId(parentMeta.id), {
+                  bot: patchSessionBotMarker(parentMeta.bot, { turnState: 'working' }),
+                })
+                .catch(() => undefined);
+            }
+            await enqueueBotSessionTurn({
+              manager: this.deps.manager,
+              workspaceId: this.deps.workspaceId,
+              machineId: this.deps.machineId,
+              sessionId: watch.parentSessionId,
+              meta: parentMeta,
+              userId: this.deps.userId,
+              prompt: formatBotChildWatchWakePrompt({
+                childSessionId: watch.childSessionId,
+                childTitle: childMeta.title,
+                reason,
+                note: watch.note,
+              }),
+              operationId: `botChildWatch:${watch.childSessionId}:${watch.armedAt}`,
+              enqueueSessionCheck: this.deps.enqueueSessionCheck,
+            });
+            childWatchesWoken += 1;
+          }
+        }
+      } catch (error) {
+        this.deps.logger.debug(
+          `[bot-inbox-sweep] child watch sweep failed for ${botId}: ${formatErrorMessage(error)}`
+        );
+      }
+    }
+
+    return { promisesWoken, promisesExpired, childWatchesWoken };
   }
 }

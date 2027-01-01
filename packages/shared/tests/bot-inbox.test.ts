@@ -1,5 +1,19 @@
 import { describe, expect, it } from 'vitest';
 import { patchSessionBotMarker, readSessionBotTurnState } from '../src/bot-session';
+import { createBotPromiseDoc, rescheduleBotPromise } from '../src/bot-promises';
+import {
+  createDefaultBoardStatuses,
+  findUnresolvedTicketBlockers,
+  wouldCreateTicketDependencyCycle,
+  type BotBoardDoc,
+  type BotTicketDoc,
+} from '../src/bot-board';
+import {
+  groupWatchedPrStacks,
+  parseGitHubPrCoordinate,
+  type BotWatchedPrDoc,
+} from '../src/bot-watched-prs';
+import type { BotId, SessionId } from '../src/ids';
 import {
   BOT_INBOX_RETENTION_LIMIT,
   applyAgentInboxMutation,
@@ -280,5 +294,87 @@ describe('bot inbox card contract', () => {
     const cards = { [resolved.id]: resolved, [closed.id]: closed, [high.id]: high };
     expect(selectPrunableBotInboxCardIds(cards, 1)).toEqual(['card_e']);
     expect(selectPrunableBotInboxCardIds(cards, BOT_INBOX_RETENTION_LIMIT)).toEqual([]);
+  });
+
+  it('enforces promise reschedule cap, ticket dependency cycles/blockers, and PR stack ordering', () => {
+    const botId = 'bot:primary:ws-1:alice' as BotId;
+    const sessionId = 'sess-1' as SessionId;
+    let promise = createBotPromiseDoc({
+      id: 'prm-1',
+      botId,
+      ownerUserId: 'alice',
+      sourceSessionId: sessionId,
+      outcome: 'Post release note',
+      dueAt: 5_000,
+      now: 1_000,
+    });
+    promise = rescheduleBotPromise(promise, 6_000, 2_000);
+    promise = rescheduleBotPromise(promise, 7_000, 3_000);
+    promise = rescheduleBotPromise(promise, 8_000, 4_000);
+    expect(promise.rescheduleCount).toBe(3);
+    expect(() => rescheduleBotPromise(promise, 9_000, 4_500)).toThrow(/limit/);
+
+    const board: BotBoardDoc = {
+      v: 1,
+      id: 'brd-1',
+      botId,
+      name: 'Launch',
+      statuses: createDefaultBoardStatuses(),
+      folders: [],
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const t1: BotTicketDoc = {
+      v: 1,
+      id: 't1',
+      boardId: 'brd-1',
+      botId,
+      statusId: 'todo',
+      title: 'Step 1',
+      description: '',
+      statusUpdates: [],
+      prerequisiteIds: [],
+      dispatchState: 'idle',
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const t2: BotTicketDoc = { ...t1, id: 't2', title: 'Step 2', prerequisiteIds: ['t1'] };
+    const tickets = { t1, t2 };
+    expect(findUnresolvedTicketBlockers(board, t2, tickets)).toEqual(['t1']);
+    expect(wouldCreateTicketDependencyCycle('t1', 't2', tickets)).toBe(true);
+    expect(
+      findUnresolvedTicketBlockers(board, t2, { t1: { ...t1, statusId: 'done' }, t2 })
+    ).toEqual([]);
+
+    expect(parseGitHubPrCoordinate('https://github.com/LodyAI/Lody/pull/42')).toEqual({
+      repoFullName: 'LodyAI/Lody',
+      prNumber: 42,
+      url: 'https://github.com/LodyAI/Lody/pull/42',
+    });
+    const basePr: BotWatchedPrDoc = {
+      v: 1,
+      key: 'lodyai/lody#10',
+      botId,
+      sourceSessionId: sessionId,
+      repoFullName: 'LodyAI/Lody',
+      prNumber: 10,
+      url: 'https://github.com/LodyAI/Lody/pull/10',
+      status: 'open',
+      baseRef: 'main',
+      headRef: 'feat/a',
+      watchedAt: 1,
+      updatedAt: 1,
+    };
+    const stackedPr: BotWatchedPrDoc = {
+      ...basePr,
+      key: 'lodyai/lody#11',
+      prNumber: 11,
+      url: 'https://github.com/LodyAI/Lody/pull/11',
+      baseRef: 'feat/a',
+      headRef: 'feat/b',
+    };
+    const stacks = groupWatchedPrStacks([stackedPr, basePr]);
+    expect(stacks).toHaveLength(1);
+    expect(stacks[0]!.prs.map((p) => p.prNumber)).toEqual([10, 11]);
   });
 });

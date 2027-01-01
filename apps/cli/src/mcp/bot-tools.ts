@@ -124,6 +124,7 @@ import { getDaemonWorkspace, type DaemonWorkspace } from '@/lib/session-command-
 import { createSessionBackend } from '@/session/session-backend';
 import { getLogger } from '@/utils/logger';
 import { formatWorkspaceBotForMcp, registerBotManageTool } from './bot-manage';
+import { registerBotWorkflowTools } from './bot-workflow-tools';
 import type { BotToolsExposure } from './lody-mcp-http-protocol';
 import type { McpSessionContext } from './lody-mcp-server';
 import type { createSessionToolRegistrar } from './session-tool-router';
@@ -2436,6 +2437,14 @@ export function registerBotTools(deps: BotToolsDeps): void {
       }
     );
   }
+
+  registerBotWorkflowTools({
+    registerSessionTool,
+    isToolAllowed,
+    resolveBotToolContext,
+    jsonTextResult,
+    mcpErrorResult,
+  });
 }
 
 export async function handleCatalogBots(
