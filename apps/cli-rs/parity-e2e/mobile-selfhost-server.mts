@@ -2979,6 +2979,8 @@ export async function startMobileSelfhostServer(
               status: fields.status ?? null,
               machineId: fields.machineId ?? null,
               agentType: fields.agentType ?? null,
+              parentSessionId: fields.parentSessionId ?? null,
+              childSessionPlacement: fields.childSessionPlacement ?? null,
               messageCount,
               latestUserText,
               latestAssistantText,
@@ -5182,6 +5184,25 @@ export async function startMobileSelfhostServer(
         const org = organizations.get(wsId);
         const member = org?.members.find((m) => m.userId === targetUserId);
         if (member) member.role = role;
+      },
+      inspectRiverrunState,
+      tombstoneSessionInMeta: async (wsId: string, sid: string) => {
+        const metaStreamUrl = `${riverrun.baseUrl}/ds/lody/${encodeURIComponent(`${wsId}:meta`)}`;
+        const flock = new Flock(`tombstone-${randomUUID().slice(0, 8)}`);
+        const crdt = new streamsFlock.StreamsCrdt({
+          streamUrl: metaStreamUrl,
+          adapter: streamsFlock.createFlockAdapter(flock),
+          snapshotCodec: streamsSnapshotCodec,
+        });
+        try {
+          await crdt.join();
+          flock.set(['e', `session-${sid}`], false);
+          const res = await crdt.sync();
+          return { ok: Boolean(res?.ok), status: res?.ok ? 'tombstoned' : JSON.stringify(res) };
+        } finally {
+          await crdt.close?.().catch(() => {});
+          flock.free?.();
+        }
       },
       close,
     };

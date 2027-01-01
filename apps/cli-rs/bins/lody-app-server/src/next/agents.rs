@@ -456,6 +456,9 @@ fn project_capabilities(
     if let Some(flag) = raw.get("sessionFork").and_then(Value::as_bool) {
         out.insert("sessionFork".to_string(), json!(flag));
     }
+    if let Some(flag) = raw.get("sessionForkWorktree").and_then(Value::as_bool) {
+        out.insert("sessionForkWorktree".to_string(), json!(flag));
+    }
     out.insert("items".to_string(), Value::Array(items));
     out.insert("next".to_string(), json!(next));
     out.insert("total".to_string(), json!(total));

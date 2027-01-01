@@ -470,8 +470,8 @@ impl Connection {
     pub(crate) async fn submit_canonical(
         &self,
         submit: Submit,
-    ) -> Result<ScopedResult<InputKey, Receipt>, Error> {
-        let host = self.require_host()?;
+    ) -> Result<ScopedResult<InputKey, Receipt>, (Error, Option<&'static str>)> {
+        let host = self.require_host().map_err(|e| (e, None))?;
         let (key, result) = host.exec_submit(submit).await?;
         Ok(ScopedResult {
             scope_id: host.scope,
@@ -715,9 +715,12 @@ impl Host {
         Ok(receipt)
     }
 
-    async fn exec_submit(&self, req: Submit) -> Result<(InputKey, Receipt), Error> {
-        req.validate(CAPS)?;
-        self.check_target(&req.target)?;
+    async fn exec_submit(
+        &self,
+        req: Submit,
+    ) -> Result<(InputKey, Receipt), (Error, Option<&'static str>)> {
+        req.validate(CAPS).map_err(|e| (e, None))?;
+        self.check_target(&req.target).map_err(|e| (e, None))?;
         let key = req.key();
         Ok((key, self.send(req).await?))
     }

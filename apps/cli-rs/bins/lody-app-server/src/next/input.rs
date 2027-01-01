@@ -382,25 +382,31 @@ impl Host {
         Ok(receipt)
     }
 
-    pub(super) async fn send(&self, mut input: Submit) -> Result<Receipt, Error> {
-        self.validate_input(&input)?;
-        let composed = compose_input(&input.text, &input.quotes)?;
+    pub(super) async fn send(
+        &self,
+        mut input: Submit,
+    ) -> Result<Receipt, (Error, Option<&'static str>)> {
+        let plain = |e: Error| (e, None);
+        self.validate_input(&input).map_err(plain)?;
+        let composed = compose_input(&input.text, &input.quotes).map_err(plain)?;
         let run_config_override = input
             .run_config
             .as_ref()
             .map(run_config_override_json)
-            .transpose()?;
+            .transpose()
+            .map_err(plain)?;
         if self.is_cloud() {
             if let Some(create) = input.create_session.take() {
                 if !input.attachments.is_empty() {
-                    return Err(Error::Unsupported);
+                    return Err((Error::Unsupported, None));
                 }
                 if !matches!(input.mode, SendMode::Send {}) {
-                    return Err(Error::InvalidRequest);
+                    return Err((Error::InvalidRequest, None));
                 }
                 return self
                     .send_cloud_create(&input, create, &composed, run_config_override)
-                    .await;
+                    .await
+                    .map_err(plain);
             }
             let target = &input.target;
             let (sid, machine, id) = (&target.session_id, &target.machine_id, &input.input_id);
@@ -420,16 +426,18 @@ impl Host {
             if !input.attachments.is_empty() {
                 let prior = self
                     .lookup_for_target(sid, Some(machine), &id.0, None)
-                    .await?;
+                    .await
+                    .map_err(plain)?;
                 if prior == Receipt::Accepted {
                     self.record_receipt_for_machine(sid, machine, id, prior)
                         .await;
                     return Ok(prior);
                 }
-                attachment_blocks = match self.materialize_cloud_offer(&input).await? {
-                    Offer::Known(receipt) => return Ok(receipt),
-                    Offer::New { blocks, .. } => blocks,
-                };
+                attachment_blocks =
+                    match self.materialize_cloud_offer(&input).await.map_err(plain)? {
+                        Offer::Known(receipt) => return Ok(receipt),
+                        Offer::New { blocks, .. } => blocks,
+                    };
             }
             let has_blocks = !input.attachments.is_empty() || !input.quotes.is_empty();
             let text_block = composed.text_block.clone().filter(|_| has_blocks);
@@ -452,8 +460,11 @@ impl Host {
                     cfg,
                 )
                 .await
-                .map_err(port)?;
-            self.verify().await?;
+                .map_err(|e| {
+                    let msg = lody_client::desktop_workspace::user_facing_cloud_input_error(&e);
+                    (port(e), msg)
+                })?;
+            self.verify().await.map_err(plain)?;
             let receipt = match outcome {
                 SendTurnResult::Accepted { .. }
                 | SendTurnResult::Uploaded { .. }
@@ -467,6 +478,17 @@ impl Host {
             }
             return Ok(receipt);
         }
+        self.send_local(input, composed, run_config_override)
+            .await
+            .map_err(plain)
+    }
+
+    async fn send_local(
+        &self,
+        input: Submit,
+        composed: crate::router_helpers::next_commands::ComposedInput,
+        run_config_override: Option<Value>,
+    ) -> Result<Receipt, Error> {
         let target = &input.target;
         let runtime = self
             .server

@@ -67,6 +67,7 @@ struct SessionState {
     cwd: PathBuf,
     mcp_servers: Value,
     revision: usize,
+    turn_seq: usize,
     model_id: String,
     reply_style: String,
 }
@@ -77,6 +78,7 @@ impl SessionState {
             cwd,
             mcp_servers,
             revision: 0,
+            turn_seq: 0,
             model_id: "scripted-standard".to_string(),
             reply_style: "normal".to_string(),
         }
@@ -533,6 +535,22 @@ fn emit_text_chunk<W: Write>(
     session_id: &str,
     text: &str,
 ) -> io::Result<()> {
+    emit_text_chunk_with_turn(writer, session_id, text, None)
+}
+
+fn emit_text_chunk_with_turn<W: Write>(
+    writer: &Arc<Mutex<W>>,
+    session_id: &str,
+    text: &str,
+    turn_id: Option<&str>,
+) -> io::Result<()> {
+    let mut update = json!({
+        "sessionUpdate": "agent_message_chunk",
+        "content": { "type": "text", "text": text }
+    });
+    if let Some(tid) = turn_id {
+        update["_meta"] = json!({ "lody": { "turnId": tid } });
+    }
     send_json(
         writer,
         &json!({
@@ -540,10 +558,7 @@ fn emit_text_chunk<W: Write>(
             "method": "session/update",
             "params": {
                 "sessionId": session_id,
-                "update": {
-                    "sessionUpdate": "agent_message_chunk",
-                    "content": { "type": "text", "text": text }
-                }
+                "update": update
             }
         }),
     )
@@ -1085,6 +1100,7 @@ fn process_requests<W: Write + Send + 'static>(
                             .or_else(|| parent.map(|s| s.mcp_servers.clone()))
                             .unwrap_or_else(|| json!([])),
                         revision: 0,
+                        turn_seq: 0,
                         model_id: parent
                             .map(|s| s.model_id.clone())
                             .unwrap_or_else(|| "scripted-standard".to_string()),
@@ -1478,7 +1494,18 @@ fn process_requests<W: Write + Send + 'static>(
                         )?;
                     }
                     PromptDirective::Reply { text: reply } => {
-                        emit_text_chunk(writer, &session_id, &reply)?;
+                        let turn_id = (behave == BehaveMode::NextOptions).then(|| {
+                            let mut guard = sessions.lock().unwrap();
+                            let seq = guard
+                                .get_mut(&session_id)
+                                .map(|s| {
+                                    s.turn_seq += 1;
+                                    s.turn_seq
+                                })
+                                .unwrap_or(1);
+                            format!("scripted-turn-{session_id}-{seq}")
+                        });
+                        emit_text_chunk_with_turn(writer, &session_id, &reply, turn_id.as_deref())?;
                         finish_prompt(
                             writer,
                             recorder,
