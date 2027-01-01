@@ -10,8 +10,8 @@ import {
 
 export const pageSurface = stylex.create({
   authTitle: {
-    [card.titleSize]: 'var(--text-2xl)',
-    [card.titleLeading]: 'var(--text-2xl--line-height)',
+    [card.titleSize]: 'calc(var(--ui-font-size, 14px) * 24 / 14)',
+    [card.titleLeading]: 'calc(var(--ui-font-size, 14px) * 30 / 14)',
   },
   page: {
     display: 'flex',

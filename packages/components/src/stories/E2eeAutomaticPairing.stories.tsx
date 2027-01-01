@@ -1,328 +1,376 @@
-import { text as uiText } from '@lody/ui/tokens/scales.stylex';
-import { colors as uiColors } from '@lody/ui/tokens/colors.stylex';
-import * as stylex from '@stylexjs/stylex';
 import type { Meta, StoryObj } from '@storybook/react';
-import { expect, userEvent, within } from 'storybook/test';
-import { useMemo, type ReactNode } from 'react';
-import type { E2eeAutomaticPairingState, E2eeWorkspaceRuntime } from '@lody/platform';
-import {
-  E2eeAutomaticPairingInbox,
-  E2eeAutomaticPairingPage,
-  E2eeDeviceRequestsButton,
-} from '@/components/pages/e2ee-automatic-pairing';
-import { E2eeAddDeviceCard } from '@/components/pages/e2ee-instant-qr';
+import { getDefaultStore } from 'jotai';
+import { useState } from 'react';
+import { expect, userEvent, waitFor, within } from 'storybook/test';
+import type {
+  E2eeAccountPairingRequestState,
+  E2eeAutomaticPairingState,
+  E2eeWorkspaceRuntime,
+} from '@lody/platform';
+import { Toast } from '@lody/ui';
+import { browserOnlineAtom } from '@/atoms/control-connection';
+import { E2eeAutomaticPairingPage } from '@/components/pages/e2ee-automatic-pairing';
+import { E2eeRecoveryHostContext } from '@/components/settings/e2ee/recovery-port';
 import { ForceDesktopLayoutProvider, ForceMobileLayoutProvider } from '@/hooks/use-mobile';
+import { toastManager } from '@/lib/toast';
+import { syntheticCamera } from './synthetic-camera';
+import { isSyntheticPhone, syntheticDevice, type SyntheticDevice } from './synthetic-device';
+import { syntheticRecoveryPort } from './synthetic-recovery-port';
 
-/** Synthetic one-time code; this preview never signs a request under it. */
-const SYNTHETIC_PAIRING = '50M6-HA79-55MT-KTHA-DANE-PAVB-NF38';
+/** Synthetic one-time codes (packages/e2ee-core/test/pairing-vector.json), never a secret. */
+const CODE = '50M6-HA79-55MT-KTHA-DANE-PAVB-NF38';
+const NEW_CODE = '070W-3GE1-R70W-3GE1-R70W-3GE1-R7H5';
+const payload = (code: string) => `lody://pair/${code.replaceAll('-', '')}`;
+const ACME = { workspaceId: 'story-acme', name: 'Acme' };
+const STUDIO = { workspaceId: 'story-studio', name: 'Studio' };
+const refusal = (code: string) => Object.assign(new Error(`e2ee_${code}`), { code });
+const browser = new EventTarget();
+type Request = E2eeAccountPairingRequestState;
+type Row = Request['workspaces'][number];
 
-function Layout({ form, children }: { form: 'phone' | 'desktop'; children: ReactNode }) {
-  return form === 'phone' ? (
-    <ForceMobileLayoutProvider force>{children}</ForceMobileLayoutProvider>
-  ) : (
-    <ForceDesktopLayoutProvider>{children}</ForceDesktopLayoutProvider>
-  );
-}
+/** What the other device ticked, and what of it arrived. */
+const row = (
+  workspace: typeof ACME,
+  state: Row['state'] = 'pending',
+  approval: Row['approval'] = 'waiting'
+): Row => ({ ...workspace, state, approval });
 
-/** Production components over a synthetic capability; never performs cryptographic approval. */
-function Preview({
-  mode,
-  backup = false,
-  access,
-  removal = 'removed',
-  form = 'phone',
-  browser = false,
-  severalWorkspaces = false,
-}: {
-  mode:
-    | 'awaiting'
-    | 'waiting'
-    | 'expired'
-    | 'syncing'
-    | 'revoked'
-    | 'removed'
-    | 'approval'
-    | 'previous'
-    | 'addDevice';
-  /** This host can restore from a backup: "Can't approve on another device?" offers it first. */
-  backup?: boolean;
-  /** The account role the lost-access steps read; absent hides the way out. */
-  access?: 'owner' | 'member';
-  /** How the synthetic server answers a deletion or leave. */
-  removal?: 'removed' | 'pending' | 'not-owner' | 'billing';
-  /** Phones scan codes; computers show them and take typed codes. */
-  form?: 'phone' | 'desktop';
-  /** A browser host: the person confirms this is their own device before anything starts. */
-  browser?: boolean;
-  /** The request names several workspaces this device can approve. */
-  severalWorkspaces?: boolean;
-}) {
-  const runtime = useMemo(() => {
-    const state: E2eeAutomaticPairingState & { requestId: string } = {
-      id: 'synthetic-only',
-      workspaceId: 'preview',
-      workspaceName: 'Lody Design',
-      deviceName: 'iPhone 16 Pro · iOS 26.1',
-      requestId: 'synthetic-request',
-      pairingString: mode === 'awaiting' ? null : SYNTHETIC_PAIRING,
-      phase:
-        mode === 'approval' || mode === 'previous' || mode === 'addDevice'
-          ? 'waiting'
-          : mode === 'awaiting'
-            ? 'preparing'
-            : mode,
-      expiresAt: Date.now() + 600_000,
-    };
-    let terminal = false;
-    let verified = false;
-    let previous = mode === 'previous';
-    return {
-      automaticPairingState: async () => {
-        if (previous)
-          throw Object.assign(new Error('e2ee_pairing-elsewhere'), { code: 'pairing-elsewhere' });
-        return { ...state };
-      },
-      accountPairingRequest: async () => ({
-        lookupId: 'a1'.repeat(16),
-        direction: 'approver-shows',
-        pairingString: null,
-        status: previous ? 'waiting' : 'expired',
-        expiresAt: state.expiresAt,
-        workspaces: [{ workspaceId: 'preview', name: 'Lody Design', state: 'pending' }],
-      }),
-      restartAutomaticPairing: async () => {
-        previous = false;
-        return { ...state };
-      },
-      startAutomaticPairing: async () => {
-        state.phase = 'waiting';
-        return { ...state };
-      },
-      cancelAutomaticPairing: async () => {
-        terminal = true;
-        state.phase = 'cancelled';
-      },
-      pendingAutomaticPairing: async () => {
-        if (terminal) return [];
-        return [review()];
-      },
-      // Enter SYNTHETIC_PAIRING (the code the new device shows) to see the workspaces;
-      // any other well-formed code belongs to no request.
-      verifyAutomaticPairingCode: async (_id: string, code: string) => {
-        if (code.replace(/[\s-]/g, '') !== SYNTHETIC_PAIRING.replace(/-/g, ''))
-          throw Object.assign(new Error('e2ee_pairing-code-mismatch'), {
-            code: 'pairing-code-mismatch',
-          });
-        verified = true;
-        return review();
-      },
-      approveAutomaticPairing: async () => {
-        terminal = true;
-      },
-      declineAutomaticPairing: async () => {
-        terminal = true;
-      },
-      requestAccountPairing: async () => ({
-        direction: 'approver-shows',
-        pairingString: null,
-        status: 'waiting',
-        expiresAt: state.expiresAt,
-        workspaces: [{ workspaceId: 'preview', name: 'Lody Design', state: 'pending' }],
-      }),
-      accountPairingCode: async () => ({
-        pairingString: SYNTHETIC_PAIRING,
-        expiresAt: Date.now() + 600_000,
-      }),
-      // No request ever arrives under the synthetic code, so nothing is signed.
-      inspectAccountPairing: async () => null,
-      approveAccountPairing: async () => ({ workspaces: [] }),
-      ...(browser ? { requirePersonalComputer: true } : {}),
-    } as unknown as E2eeWorkspaceRuntime;
-    function review() {
-      const { pairingString: _approverNeverSeesIt, ...announced } = state;
-      return {
-        ...announced,
-        deviceName: verified ? 'iPhone 16 Pro · iOS 26.1' : 'Lody iOS',
-        ...(verified
-          ? {
-              workspaces: severalWorkspaces
-                ? [
-                    { workspaceId: 'preview', name: 'Lody Design' },
-                    { workspaceId: 'platform', name: 'Platform' },
-                    { workspaceId: 'archive', name: 'Archive' },
-                  ]
-                : [{ workspaceId: 'preview', name: 'Lody Design' }],
-            }
-          : {}),
+type HostProps = {
+  on: SyntheticDevice;
+  /** What the request this device announced came to. */
+  phase?: E2eeAutomaticPairingState['phase'];
+  workspaces?: readonly Row[];
+  /** What becomes of a code from the other screen. */
+  answer?: Partial<Request> | Error;
+  /** An earlier request of this device, for another workspace, is still open. */
+  earlier?: boolean;
+  /** This device cannot make a request. */
+  failure?: Error;
+  /** The host asks whose browser this is. */
+  asks?: boolean;
+  keyFailure?: boolean;
+  name: string;
+  /** The account has recovery; Touch ID confirms it on a Mac. */
+  recovery?: boolean;
+  /** No other workspace of the account opens on this device. */
+  only?: boolean;
+};
+
+function host({
+  phase = 'waiting',
+  workspaces = [row(ACME), row(STUDIO)],
+  answer = {},
+  earlier = false,
+  failure,
+  asks = false,
+}: HostProps): E2eeWorkspaceRuntime {
+  const expiresAt = Date.now() + 600_000;
+  let blocked = earlier;
+  let own: E2eeAutomaticPairingState = {
+    id: 'story-request',
+    workspaceId: ACME.workspaceId,
+    workspaceName: ACME.name,
+    deviceName: 'iPhone 16',
+    pairingString: phase === 'waiting' ? CODE : null,
+    expiresAt,
+    phase,
+  };
+  const initial: Request = {
+    lookupId: 'a1'.repeat(16),
+    direction: 'requester-shows',
+    pairingString: null,
+    expiresAt,
+    status: 'waiting',
+    workspaces: earlier ? [row(STUDIO)] : [...workspaces],
+  };
+  let request: Request | null = initial;
+  const start = async () => {
+    if (failure) throw failure;
+    request = initial;
+    return (own = { ...own, phase: 'waiting', pairingString: CODE });
+  };
+  // Partial host: only what a device that wants in reads.
+  return {
+    ...(asks ? { requirePersonalComputer: true } : {}),
+    automaticPairingState: async () => {
+      if (blocked) throw refusal('pairing-elsewhere');
+      if (failure) throw failure;
+      return own;
+    },
+    subscribeAutomaticPairing: (changed: () => void) => {
+      const decline = () => {
+        own = { ...own, phase: 'declined', pairingString: null };
+        changed();
       };
-    }
-  }, [mode, browser, severalWorkspaces]);
-  if (mode === 'addDevice')
-    return (
-      <Layout form={form}>
-        <div {...stylex.props(previewStyles.glyph)}>
-          <E2eeAddDeviceCard runtime={runtime} />
-        </div>
-      </Layout>
-    );
-  return <Layout form={form}>{body(mode, runtime, backup, access, removal)}</Layout>;
+      browser.addEventListener('decline', decline);
+      return () => browser.removeEventListener('decline', decline);
+    },
+    startAutomaticPairing: start,
+    restartAutomaticPairing: () => {
+      blocked = false;
+      return start();
+    },
+    cancelAutomaticPairing: async () => {
+      if (request === initial) request = null;
+    },
+    requestAccountPairing: async ({
+      pairingString,
+      expiresAt = initial.expiresAt,
+    }: {
+      pairingString?: string;
+      expiresAt?: number;
+    }) => {
+      if (answer instanceof Error) throw answer;
+      request = {
+        ...initial,
+        expiresAt,
+        direction: pairingString ? 'approver-shows' : 'requester-shows',
+        pairingString: pairingString ? null : NEW_CODE,
+        ...(pairingString ? answer : {}),
+      };
+      return request;
+    },
+    accountPairingRequest: async () => request,
+    cancelAccountPairing: async (input?: { expectedLookupId: string }) => {
+      if (!input || input.expectedLookupId === request?.lookupId) request = null;
+    },
+  } as unknown as E2eeWorkspaceRuntime;
 }
-function body(
-  mode: string,
-  runtime: E2eeWorkspaceRuntime,
-  backup: boolean,
-  access: 'owner' | 'member' | undefined,
-  removal: 'removed' | 'pending' | 'not-owner' | 'billing'
-) {
-  return mode === 'approval' ? (
-    <E2eeAutomaticPairingInbox runtime={runtime}>
-      <div {...stylex.props(themeStyles.copy)}>
-        <header {...stylex.props(themeStyles.row)}>
-          <span {...stylex.props(themeStyles.layout)}>Lody Design</span>
-          <E2eeDeviceRequestsButton />
-        </header>
-        <main {...stylex.props(previewStyles.glyph2)}>
-          <h1 {...stylex.props(previewStyles.copy)}>设备授权预览</h1>
-          <p {...stylex.props(themeStyles.hint)}>
-            此处为合成数据；审批不会连接账号或授予真实权限。
-          </p>
-        </main>
-      </div>
-    </E2eeAutomaticPairingInbox>
-  ) : (
-    <E2eeAutomaticPairingPage
-      runtime={runtime}
-      workspaceId="preview"
-      onJoined={() => {}}
-      onBack={() => {}}
-      onManual={() => {}}
-      {...(access
-        ? {
-            lostAccess: {
-              workspaceName: 'Lody Design',
-              accountRole: access,
-              ...(backup
-                ? {
-                    recovery: {
-                      passkeyAvailable: true,
-                      restore: async () => ({
-                        outcome: 'restored' as const,
-                        results: [
-                          { workspaceId: 'preview', name: 'Lody Design', outcome: 'Committed' },
-                          { workspaceId: 'platform', name: 'Platform', outcome: 'Committed' },
-                          { workspaceId: 'archive', name: 'Archive', outcome: 'Failed' },
-                        ],
-                      }),
-                      onRecovered: () => {},
-                    },
-                  }
-                : {}),
-              removal: {
-                submit: () =>
-                  removal === 'removed'
-                    ? Promise.resolve()
-                    : removal === 'pending'
-                      ? new Promise<void>(() => {})
-                      : Promise.reject(
-                          removal === 'billing'
-                            ? { status: 500, message: 'Workspace has an active subscription.' }
-                            : { status: 403, message: 'Forbidden' }
-                        ),
-                listed: async () => removal !== 'removed',
-                refresh: () => {},
-              },
-              onBackToWorkspaces: () => {},
-              onRemoved: () => {},
+
+/** A device that wants in, over a synthetic host: nothing is requested or opened. */
+function Device(props: HostProps) {
+  const { on, keyFailure, name, recovery = true, only } = props;
+  const [runtime] = useState(() => host(props));
+  const leave = only ? undefined : () => {};
+  const Layout = isSyntheticPhone(on) ? ForceMobileLayoutProvider : ForceDesktopLayoutProvider;
+  const passkeyAvailable = on !== 'windows';
+  const plan = {
+    hasVault: recovery,
+    replacing: false,
+    methods: { hasFile: true, hasPassword: true, hasPasskey: true },
+    covered: [],
+    uncovered: [],
+  };
+  return (
+    <E2eeRecoveryHostContext.Provider
+      value={{
+        port: syntheticRecoveryPort({ plan: async () => plan }),
+      }}
+    >
+      <Toast.Provider manager={toastManager} timeout={0} />
+      <Layout force>
+        <E2eeAutomaticPairingPage
+          runtime={runtime}
+          workspaceId={ACME.workspaceId}
+          onJoined={() => {}}
+          onBack={leave}
+          keyFailure={keyFailure}
+          onRetryKeys={() => {}}
+          onSwitchAccount={() => {}}
+          lostAccess={{
+            workspaceName: name,
+            accountRole: 'member',
+            me: { id: 'story-lin', name: 'Lin Xiao', email: 'lin@example.com' },
+            recovery: {
+              passkeyAvailable,
+              plan,
+              restore: () => new Promise<never>(() => {}),
+              onRecovered: () => {},
             },
-          }
-        : {})}
-    />
+            onBackToWorkspaces: leave,
+            onOpenWorkspace: () => {},
+            onRemoved: () => {},
+          }}
+        />
+      </Layout>
+    </E2eeRecoveryHostContext.Provider>
   );
 }
+
 const meta = {
-  title: 'Pages/E2eeAutomaticPairing',
-  component: Preview,
+  title: 'Pages/EncryptedWorkspace/GetIn',
+  component: Device,
   parameters: { layout: 'fullscreen' },
-} satisfies Meta<typeof Preview>;
+  args: { on: 'iphone', name: 'Acme' },
+  beforeEach: ({ args }) => syntheticDevice(args.on),
+} satisfies Meta<typeof Device>;
 export default meta;
 type Story = StoryObj<typeof meta>;
-/** The request is being prepared; its pairing code appears in a moment. */
-export const PhoneAwaitingDevice: Story = { args: { mode: 'awaiting' } };
-export const PhoneWaiting: Story = { args: { mode: 'waiting' } };
-/** A new computer shows its pairing code, and the same code as a QR a phone can scan. */
-export const DesktopNewDevice: Story = { args: { mode: 'waiting', form: 'desktop' } };
-/** Open "无法在其他设备上批准？": restore first, then "我没有设置过备份" → owner deletion. */
-export const PhoneWaitingWithBackup: Story = {
-  args: { mode: 'waiting', backup: true, access: 'owner' },
+type Play = NonNullable<Story['play']>;
+
+const body = () => within(document.body);
+const press = (id: string) => async () => userEvent.click(await body().findByTestId(id));
+/** From the menu that holds the less common ways on. */
+const pressOther = (id: string) => async () => {
+  await press('e2ee-other-ways')();
+  await press(id)();
 };
-/** Desktop owner without a backup host: the steps start at deletion; type the name to submit. */
-export const DesktopOwnerLostAccess: Story = {
-  args: { mode: 'waiting', form: 'desktop', access: 'owner' },
+const steps =
+  (...all: (() => Promise<unknown>)[]): Play =>
+  async () => {
+    for (const step of all) await step();
+  };
+const reaches = (step: string) => () =>
+  waitFor(
+    () => expect(body().getByTestId('e2ee-pairing-step')).toHaveAttribute('data-step', step),
+    {
+      timeout: 8000,
+    }
+  );
+const scan = press('e2ee-scan-join');
+const type =
+  (code = NEW_CODE) =>
+  async () => {
+    await press('e2ee-scan-join-type')();
+    await userEvent.click(await body().findByTestId('e2ee-scan-join-code'));
+    await userEvent.paste(code);
+  };
+const stuck = press('e2ee-open-here-stuck');
+
+/** A webview cannot tell Face ID from Touch ID, so it says passkey. */
+export const Phone: Story = {};
+/** For an account that never set up recovery. */
+export const PhoneWithoutRecovery: Story = { args: { recovery: false } };
+export const PhoneLongName: Story = {
+  args: { name: 'International Research and Development Cooperative of Northern Provinces' },
 };
-/** Expanded owner workspace deletion confirmation dialog when all devices are lost. */
-export const LostAccessDeleteConfirm: Story = {
-  args: { mode: 'waiting', form: 'desktop', access: 'owner' },
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    await userEvent.click(await canvas.findByTestId('e2ee-lost-access-entry'));
-    const body = within(document.body);
-    await userEvent.click(await body.findByTestId('e2ee-lost-access-delete'));
-    await expect(await body.findByTestId('e2ee-lost-access-confirm')).toBeVisible();
+/** Nothing else opens: there is no Back, and no Later behind “I can’t get to
+ * any of them”. */
+export const PhoneNowhereToGo: Story = { args: { only: true } };
+export const PhoneNowhereToGoAway: Story = {
+  args: { only: true },
+  play: steps(pressOther('e2ee-lost-access-entry')),
+};
+/** A phone's browser that the host asks about. */
+export const PhoneBrowserAsks: Story = { args: { on: 'iphone-browser', asks: true } };
+export const PhoneNoCodeThere: Story = { play: steps(stuck) };
+/** Carry the app’s code over to its own browser without scanning. */
+export const PhoneOwnBrowser: Story = { play: steps(pressOther('e2ee-opens-in-browser')) };
+export const PhoneOwnBrowserDeclined: Story = {
+  play: async () => {
+    await pressOther('e2ee-opens-in-browser')();
+    await body().findByTestId('e2ee-auto-pair-code');
+    browser.dispatchEvent(new Event('decline'));
+    await reaches('declined')();
+    await expect(body().queryByTestId('e2ee-scan-join')).not.toBeInTheDocument();
   },
 };
-/** A non-owner sees leave instead of delete. */
-export const DesktopMemberLostAccess: Story = {
-  args: { mode: 'waiting', form: 'desktop', access: 'member' },
+export const PhoneScan: Story = { beforeEach: () => syntheticCamera(''), play: steps(scan) };
+export const PhoneCameraOff: Story = { beforeEach: () => syntheticCamera(null), play: steps(scan) };
+export const PhoneType: Story = { play: steps(press('e2ee-scan-join-type')) };
+export const PhoneTypeMistake: Story = { play: steps(type(NEW_CODE.replace('R7H5', 'R7H6'))) };
+/** The code for the Camera app. */
+export const PhoneScanInstallCode: Story = {
+  beforeEach: () => syntheticCamera('https://lody.ai/download'),
+  play: steps(scan),
 };
-/** A deletion the server never answers: slow notice at 10 s, unknown at 30 s. */
-export const DesktopOwnerDeletionUnanswered: Story = {
-  args: { mode: 'waiting', form: 'desktop', access: 'owner', removal: 'pending' },
+/** Any other QR code. */
+export const PhoneScanNotLody: Story = {
+  beforeEach: () => syntheticCamera('https://example.invalid/menu'),
+  play: steps(scan),
 };
-/** The server refuses on billing grounds; nothing changed. */
-export const DesktopOwnerDeletionBillingRefused: Story = {
-  args: { mode: 'waiting', form: 'desktop', access: 'owner', removal: 'billing' },
+/** An old or used code. */
+export const PhoneScanUsedCode: Story = {
+  args: { answer: refusal('pairing-used') },
+  beforeEach: () => syntheticCamera(payload(NEW_CODE)),
+  play: steps(scan),
 };
-export const PhoneExpired: Story = { args: { mode: 'expired' } };
-export const PhoneSyncing: Story = { args: { mode: 'syncing' } };
-/** Another device revoked this one: it offers pairing again, never "approved". */
-export const PhoneRevoked: Story = { args: { mode: 'revoked' } };
-/** The member was removed: only a new invitation helps. */
-export const PhoneRemoved: Story = { args: { mode: 'removed' } };
-/** Open “Restart this device’s previous pairing” to inspect its confirmation. */
-export const PhonePreviousRequest: Story = { args: { mode: 'previous' } };
-/** A computer approving: type or paste the new device's pairing code. */
-export const DeviceApproval: Story = { args: { mode: 'approval', form: 'desktop' } };
-/** A phone approving: type the code, or scan the new screen instead of typing. */
-export const DeviceApprovalOnPhone: Story = { args: { mode: 'approval' } };
-/** Once the code is checked, the request names three workspaces: all are ticked, and the
- * requested one stays ticked. Enter the synthetic code to see them. */
-export const DeviceApprovalSeveralWorkspaces: Story = {
-  args: { mode: 'approval', form: 'desktop', severalWorkspaces: true },
+/** The code may be right; only the answer did not arrive. */
+export const PhoneScanNoAnswer: Story = {
+  args: { answer: new TypeError('Failed to fetch') },
+  beforeEach: () => syntheticCamera(payload(NEW_CODE)),
+  play: steps(scan),
 };
-/** The same choice on a phone. */
-export const DeviceApprovalSeveralWorkspacesOnPhone: Story = {
-  args: { mode: 'approval', severalWorkspaces: true },
+export const PhonePressAllow: Story = { play: steps(type(), reaches('allow')) };
+/** For a single workspace: there is nothing to tick. */
+export const PhonePressAllowOne: Story = {
+  args: { answer: { workspaces: [row(ACME)] } },
+  play: steps(type(), reaches('allow')),
 };
-/** A phone browser: confirm this is your own device, then request access. */
-export const PhoneBrowserConsent: Story = { args: { mode: 'awaiting', browser: true } };
-/** The add-device card of Settings > Encryption. */
-export const AddDeviceCard: Story = { args: { mode: 'addDevice', form: 'desktop' } };
-
-const themeStyles = stylex.create({
-  copy: { minHeight: '100dvh', backgroundColor: uiColors.background, color: uiColors.label },
-  row: {
-    display: 'flex',
-    height: 'calc(var(--spacing) * 16)',
-    alignItems: 'center',
-    gap: 'calc(var(--spacing) * 6)',
-    paddingInline: 'calc(var(--spacing) * 6)',
+export const PhoneNothingToPress: Story = {
+  play: steps(type(), press('e2ee-press-allow-nothing')),
+};
+export const PhoneNotLetIn: Story = {
+  args: { answer: { status: 'declined' } },
+  play: steps(type(), reaches('declined')),
+};
+/** The question was there, and its time ran out. */
+export const PhoneTookTooLong: Story = {
+  args: { answer: { status: 'expired' } },
+  play: steps(type(), reaches('expired')),
+};
+export const PhoneKeysOnTheWay: Story = {
+  args: {
+    answer: {
+      workspaces: [row(ACME, 'pending', 'approved'), row(STUDIO, 'joined', 'approved')],
+    },
   },
-  layout: { fontWeight: 600 },
-  hint: { marginTop: 'calc(var(--spacing) * 3)', color: uiColors.secondaryLabel },
-});
+  play: steps(type(), reaches('keys')),
+};
+/** The keys did not come, whatever was tried. */
+export const PhoneNoKeys: Story = {
+  args: { keyFailure: true, workspaces: [row(ACME, 'pending', 'approved')] },
+};
+export const PhoneOffline: Story = {
+  args: { phase: 'syncing' },
+  beforeEach: () => {
+    getDefaultStore().set(browserOnlineAtom, false);
+    return () => getDefaultStore().set(browserOnlineAtom, true);
+  },
+};
+export const PhoneLeftOut: Story = {
+  args: {
+    answer: {
+      status: 'joined',
+      workspaces: [row(ACME, 'pending', 'omitted'), row(STUDIO, 'joined', 'approved')],
+    },
+  },
+  play: steps(type(), reaches('left-out')),
+};
+/** This Lody is too old: its store has the new one. */
+export const PhoneUpdate: Story = { args: { phase: 'upgrade-required' } };
+/** Another device removed this one. */
+export const PhoneRemovedDevice: Story = { args: { phase: 'revoked' } };
+/** The person is not in the workspace any more. */
+export const PhoneRemovedPerson: Story = { args: { phase: 'removed' } };
 
-const previewStyles = stylex.create({
-  glyph: { marginInline: 'auto', maxWidth: '36rem', padding: 'calc(var(--spacing) * 8)' },
-  glyph2: { marginInline: 'auto', maxWidth: '42rem', padding: 'calc(var(--spacing) * 8)' },
-  copy: { fontSize: uiText.headlineSize, lineHeight: uiText.headlineLeading, fontWeight: 500 },
-});
+export const Computer: Story = { args: { on: 'mac' } };
+/** Windows and Linux, where the app cannot use a passkey. */
+export const ComputerWindows: Story = { args: { on: 'windows' } };
+export const ComputerNowhereToGo: Story = { args: { on: 'mac', only: true } };
+export const ComputerLongName: Story = {
+  args: {
+    on: 'mac',
+    name: 'International Research and Development Cooperative of Northern Provinces',
+  },
+};
+/** The request is being prepared. */
+export const ComputerPreparing: Story = { args: { on: 'mac', phase: 'preparing' } };
+/** No code without a connection to Lody. */
+export const ComputerNoCode: Story = {
+  args: { on: 'mac', failure: new TypeError('Failed to fetch') },
+};
+export const ComputerBrowserAsks: Story = { args: { on: 'browser', asks: true } };
+export const ComputerNothingThere: Story = { args: { on: 'mac' }, play: steps(stuck) };
+export const ComputerNotLetIn: Story = { args: { on: 'mac', phase: 'declined' } };
+/** The same screen as on a phone, once the other device allowed this one. */
+export const ComputerKeysOnTheWay: Story = {
+  args: {
+    on: 'mac',
+    phase: 'syncing',
+    workspaces: [row(ACME, 'pending', 'approved'), row(STUDIO, 'joined', 'approved')],
+  },
+};
+export const ComputerLeftOut: Story = {
+  args: {
+    on: 'mac',
+    workspaces: [row(ACME, 'pending', 'omitted'), row(STUDIO, 'joined', 'approved')],
+  },
+};
+/** This computer still asks for another workspace, which someone may be answering. */
+export const ComputerEarlierRequest: Story = { args: { on: 'mac', earlier: true } };
+export const ComputerEndEarlierRequest: Story = {
+  args: { on: 'mac', earlier: true },
+  play: async () => userEvent.click(await body().findByRole('button', { name: 'Start over' })),
+};
+export const ComputerUpdate: Story = { args: { on: 'mac', phase: 'upgrade-required' } };

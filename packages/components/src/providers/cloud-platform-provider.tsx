@@ -4,7 +4,7 @@ import i18next from 'i18next';
 import { normalizeSupportedLanguage } from '@lody/shared/language';
 import { Effect } from 'effect';
 import { makeAutomaticPairingRuntime } from '@lody/e2ee-client/automatic-pairing';
-import { E2eeAutomaticPairingInbox } from '@/components/pages/e2ee-automatic-pairing';
+import { E2eeDeviceRequestsHost } from '@/components/e2ee-device-requests-host';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { assertLegacyWorkspaceAccess } from '@/lib/legacy-workspace-admission';
 import { e2eeAccessLoss } from '@/lib/e2ee-member-removal';
@@ -58,6 +58,7 @@ import { createCloudGitHubTokenPort } from './cloud-github-token-port';
 import { installAttachmentWorkspaceAccess } from '@/lib/attachment-workspace-access';
 import { readBootstrappedCurrentUser } from '@/lib/auth-bootstrap';
 import { installCloudHttpPort } from '@/lib/cloud-http-port';
+import { namesPhone } from '@/lib/names-phone';
 import { localAgentEnabledAtom } from '@/atoms/local-probe';
 import { resolveCloudPlatformRuntimePolicy } from './cloud-platform-runtime-policy';
 import { createCloudSessionAccess } from './cloud-session-access';
@@ -580,11 +581,12 @@ export function CloudPlatformProvider({
       // answers; only a hidden window falls back to the system notification.
       canPresent: () => document.visibilityState === 'visible',
       accessLoss: e2eeAccessLoss,
-      notifyPending: (id) => {
+      notifyPending: (id, deviceName) => {
         if (!electron) return;
         void getIpcServices()
           ?.notifications.showDevicePairingRequest({
             requestId: id,
+            phone: namesPhone(deviceName),
             language:
               normalizeSupportedLanguage(i18next.resolvedLanguage ?? i18next.language) ?? 'en',
           })
@@ -843,12 +845,12 @@ export function CloudPlatformProvider({
   return (
     <PlatformContext.Provider value={provider}>
       <CloudWorkspaceBridge organizationRef={organizationRef} workspacesStore={workspacesStore} />
-      <E2eeAutomaticPairingInbox
+      <E2eeDeviceRequestsHost
         accountKey={session.data?.user?.id ?? 'signed-out'}
-        runtime={e2eeWorkspaces.runtime}
+        email={session.data?.user?.email}
       >
         {children}
-      </E2eeAutomaticPairingInbox>
+      </E2eeDeviceRequestsHost>
     </PlatformContext.Provider>
   );
 }

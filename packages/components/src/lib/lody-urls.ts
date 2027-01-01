@@ -9,6 +9,9 @@ export const LODY_DISCORD_URL = 'https://discord.gg/E8mZtMu38s';
 /** Public source repository for Lody's open-source CLI and desktop client. */
 export const LODY_GITHUB_URL = 'https://github.com/LodyAI/Lody';
 
+/** The iPhone app; the store sends each country to its own page. */
+export const LODY_APP_STORE_URL = 'https://apps.apple.com/app/id6761373528';
+
 /**
  * Resolve the origin to use for Lody marketing/site links (download page,
  * website, etc.). Borrows the current web origin when there is a real one so

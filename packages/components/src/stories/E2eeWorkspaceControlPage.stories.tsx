@@ -224,10 +224,14 @@ export const MemberView: Story = {
   },
 };
 export const MemberRemoveConfirm: Story = {
-  args: { ...OwnerMemberControls.args },
+  args: {
+    ...OwnerMemberControls.args,
+    memberManagement: { actorRole: 'owner', remove: fn(), setRole: fn(), rotate: fn() },
+  },
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await userEvent.click(await canvas.findByTestId('e2ee-member-manage'));
+    const [member] = await canvas.findAllByTestId('e2ee-member-manage');
+    await userEvent.click(member!);
     const body = within(document.body);
     await userEvent.click(await body.findByTestId('e2ee-member-remove'));
     await expect(await body.findByTestId('e2ee-member-remove-dialog')).toBeVisible();
@@ -245,7 +249,8 @@ export const OwnershipTransferConfirm: Story = {
   },
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await userEvent.click(await canvas.findByTestId('e2ee-member-manage'));
+    const [member] = await canvas.findAllByTestId('e2ee-member-manage');
+    await userEvent.click(member!);
     const body = within(document.body);
     await userEvent.click(await body.findByTestId('e2ee-member-transfer'));
     await expect(await body.findByTestId('e2ee-member-transfer-dialog')).toBeVisible();

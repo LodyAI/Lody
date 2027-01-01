@@ -9,6 +9,7 @@ import { filterChipStyles } from '@/components/sidebar-filter-option-styles';
 import { registerBuiltInCommands, unregisterBuiltInCommands } from '@/lib/commands';
 import { __resetPlatformCacheForTests } from '@/lib/commands/platform';
 import type { Meta, StoryObj } from '@storybook/react';
+import { userEvent, within } from 'storybook/test';
 import { TodayColumnSash, TodayPinnedCard } from '@/components/today/today-pinned-column';
 import todayDayStreamMeta, {
   PinnedTodayToolbar,
@@ -16,7 +17,9 @@ import todayDayStreamMeta, {
 } from './TodayDayStream.stories';
 
 const TodayDayStreamDemo = todayDayStreamMeta.component!;
+import { E2eeAddDeviceMenuItems } from '@/components/e2ee-add-device-menu-items';
 import { E2eeOfflineSummaryText } from '@/components/e2ee-offline-window';
+import { E2eeDeviceRequestsContext } from '@/components/pages/e2ee-device-requests';
 import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import { createStore, Provider, useAtom } from 'jotai';
 import { FolderPlus } from 'lucide-react';
@@ -842,6 +845,44 @@ export const EncryptedWorkspace: Story = {
       { id: 'ws-2', name: 'Acme Studio' },
     ],
     currentWorkspaceId: 'ws-e2ee',
+  },
+};
+
+/** The workspace menu lets other devices in, and says which encrypted workspace
+ * this computer does not open yet, and which one it was let into meanwhile. */
+export const EncryptedWorkspaceMenu: Story = {
+  ...EncryptedWorkspace,
+  args: {
+    ...EncryptedWorkspace.args,
+    workspaces: [
+      { id: 'ws-e2ee', name: 'Cipher Lab', memberCount: 3, encrypted: true },
+      {
+        id: 'ws-studio',
+        name: 'Studio for Encrypted Field Recordings',
+        encrypted: true,
+        detail: 'Not open on this computer yet',
+      },
+      { id: 'ws-acme', name: 'Acme', encrypted: true, detail: 'Ready to open' },
+      { id: 'ws-1', name: 'Lody', planTier: 'plus' },
+    ],
+    workspaceMenuItems: <E2eeAddDeviceMenuItems />,
+  },
+  decorators: [
+    (Story) => (
+      <E2eeDeviceRequestsContext.Provider
+        value={{
+          count: 0,
+          review: () => {},
+          addPhone: () => {},
+          addComputer: () => {},
+        }}
+      >
+        <Story />
+      </E2eeDeviceRequestsContext.Provider>
+    ),
+  ],
+  play: async ({ canvasElement }) => {
+    await userEvent.click(await within(canvasElement).findByTestId('workspace-ready'));
   },
 };
 

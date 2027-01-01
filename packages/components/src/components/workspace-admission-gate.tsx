@@ -41,6 +41,7 @@ import {
   recoverE2eeWorkspaceIdentity,
 } from '@/lib/e2ee-workspace-storage';
 import { isWebBrowserStorageRuntime, safeStorage } from '@/lib/e2ee-actionable-failure';
+import { getCachedWorkspaceName } from '@/lib/local-storage-cache';
 
 function admissionFailureHelp(errorType: string): string {
   switch (errorType) {
@@ -132,10 +133,13 @@ function hasVerifiedLocalOrdinaryModeProof(input: {
  */
 export function WorkspaceAdmissionGate({
   workspaceName,
+  removed = false,
   children,
 }: {
   workspaceName: string;
-  children: ReactNode;
+  /** The server took this person out of the workspace, whatever this device knows of it yet. */
+  removed?: boolean;
+  children?: ReactNode;
 }) {
   const platform = usePlatform();
   const mode = useAtomValue(workspaceContentModeAtom);
@@ -245,6 +249,22 @@ export function WorkspaceAdmissionGate({
     );
   };
   if (
+    removed ||
+    (failure?.workspaceSlug === workspaceName && failure.errorType === 'e2ee_member_removed')
+  )
+    return (
+      <RouteMessage
+        gate={null}
+        testId="workspace-access-removed"
+        title={t('e2ee.members.removedTitle')}
+        description={t('e2ee.members.removed', {
+          workspace: getCachedWorkspaceName(workspaceName) || t('e2ee.join.unnamed'),
+        })}
+        actionLabel={t('e2ee.lostAccess.back')}
+        onRetry={backToWorkspaces}
+      />
+    );
+  if (
     failure?.workspaceSlug === workspaceName &&
     failure.errorType === 'e2ee_device_revoked' &&
     failure.workspaceId
@@ -268,17 +288,6 @@ export function WorkspaceAdmissionGate({
       />
     );
   }
-  if (failure?.workspaceSlug === workspaceName && failure.errorType === 'e2ee_member_removed')
-    return (
-      <RouteMessage
-        gate={null}
-        testId="workspace-access-removed"
-        title={t('e2ee.members.removedTitle')}
-        description={t('e2ee.members.removed')}
-        actionLabel={t('e2ee.lostAccess.back')}
-        onRetry={backToWorkspaces}
-      />
-    );
   if (
     failure?.workspaceSlug === workspaceName &&
     failure.errorType === E2eeWebAssemblyUnavailableError.name

@@ -1,9 +1,21 @@
 import * as stylex from '@stylexjs/stylex';
 import type { Meta, StoryObj } from '@storybook/react';
-import { useEffect, useState, type CSSProperties } from 'react';
+import {
+  useEffect,
+  useState,
+  type ComponentProps,
+  type CSSProperties,
+  type ReactNode,
+} from 'react';
+import { useTranslation } from 'react-i18next';
 import { fn } from 'storybook/test';
 import { createLocalPlatformProvider, createStaticStore } from '@lody/platform';
 import { PlatformContext } from '@lody/platform/react';
+import type { MachineId } from '@lody/shared';
+import { Button } from '@lody/ui/button';
+import { E2eeFirstTaskList } from '@/components/e2ee/e2ee-first-task-list';
+import { E2eeSetupList } from '@/components/e2ee/e2ee-setup-list';
+import { E2eeSetupRow } from '@/components/e2ee/e2ee-setup-row';
 import { ForceMobileLayoutProvider } from '@/hooks/use-mobile';
 
 import type { FilterPill } from '@/components/mobile/mobile-filter-pill-bar';
@@ -227,6 +239,9 @@ function MobileHomeScreenStory({
   inboxItems: inboxItemsProp = [],
   workspaceSwitcher = false,
   projectActions = false,
+  notices,
+  firstTask,
+  encrypted = false,
 }: {
   theme: 'ios' | 'material';
   connectionUiState?: 'online' | 'loading' | 'offline' | 'reconnecting';
@@ -250,7 +265,12 @@ function MobileHomeScreenStory({
   inboxItems?: MobileInboxItem[];
   workspaceSwitcher?: boolean;
   projectActions?: boolean;
+  notices?: ReactNode;
+  firstTask?: ReactNode;
+  /** The first-run guide of an encrypted workspace. */
+  encrypted?: boolean;
 }) {
+  const { t } = useTranslation();
   const [projectAction, setProjectAction] = useState('none');
   const [selectedTab, setSelectedTab] = useState<MobileHomeTab>(initialTab);
   const [selectedProjectsSubTab, setSelectedProjectsSubTab] =
@@ -268,6 +288,8 @@ function MobileHomeScreenStory({
             { id: 'loro-dev', name: 'loro-dev' },
             { id: 'personal', name: 'Personal' },
           ]}
+          notices={notices}
+          firstTask={firstTask}
           machines={machinesProp}
           showInboxTab={showInboxTab}
           inboxItems={inboxItemsProp}
@@ -332,6 +354,15 @@ function MobileHomeScreenStory({
               nextStepMachine: 'It shows up in this workspace automatically.',
               nextStepProject: 'Add a project folder on it from Projects → +.',
               nextStepAgent: 'Pick an agent in Settings → Agents, then send your first task.',
+              ...(encrypted && {
+                title: t('e2ee.firstMachine.title'),
+                description: t('e2ee.firstMachine.description', { workspace: workspaceName }),
+                commandHeading: t('e2ee.firstMachine.server'),
+                commandHint: t('e2ee.firstMachine.serverHelp'),
+                encryptedActionLabel: t('e2ee.firstMachine.createCommand'),
+                nextStepsHeading: t('e2ee.firstMachine.next'),
+                encryptedNextSteps: t('e2ee.firstMachine.appears'),
+              }),
             },
           }}
           onWorkspaceSelect={fn()}
@@ -345,6 +376,7 @@ function MobileHomeScreenStory({
           onSettingsOpen={fn()}
           onNewChat={fn()}
           onboardingDownloadUrl="https://lody.ai/download"
+          onOnboardingConnectMachine={encrypted ? fn() : undefined}
         />
         {projectActions ? <output data-project-action={projectAction} hidden /> : null}
       </div>
@@ -712,3 +744,92 @@ export const FirstRunOnboarding: Story = {
     />
   ),
 };
+
+/** A setup card with synthetic content, spaced as `E2eeHomeNotices` spaces it. */
+const setupCard = (
+  <div style={{ marginBottom: 12 }}>
+    <E2eeSetupList testId="story-setup" title="Acme setup" onHide={fn()}>
+      <E2eeSetupRow title="Workspace recovery" text="Saved and tested" done />
+      <E2eeSetupRow
+        title="Computer access"
+        action={
+          <Button size="small" variant="secondary">
+            Add a computer
+          </Button>
+        }
+      />
+    </E2eeSetupList>
+  </div>
+);
+
+/** What waits for the person leads the list. */
+export const WithNotices: Story = {
+  args: IOS.args,
+  render: () => <MobileHomeScreenStory theme="ios" notices={setupCard} />,
+};
+
+/** The same above the first-run guide of an encrypted workspace, as right after creating it on
+ * a phone. */
+export const FirstRunWithNotices: Story = {
+  args: FirstRunOnboarding.args,
+  render: () => (
+    <MobileHomeScreenStory
+      theme="ios"
+      machines={[]}
+      chats={[]}
+      localProjects={[]}
+      githubRepositories={[]}
+      workspaceName="Acme"
+      notices={setupCard}
+      encrypted
+    />
+  ),
+};
+
+const linDesktop = { id: 'lin-desktop' as MachineId, name: 'lin-desktop', isOnline: true };
+/** An encrypted workspace from its first machine to its first chat. */
+const firstTaskStory = (props: Partial<ComponentProps<typeof E2eeFirstTaskList>>): Story => ({
+  args: FirstRunOnboarding.args,
+  render: () => (
+    <MobileHomeScreenStory
+      theme="ios"
+      machines={[linDesktop]}
+      chats={[]}
+      localProjects={[]}
+      githubRepositories={[]}
+      workspaceName="Acme"
+      notices={setupCard}
+      firstTask={
+        <E2eeFirstTaskList
+          machines={[linDesktop]}
+          presenceSynced
+          agents={[]}
+          hasProject={false}
+          onChooseAgent={fn()}
+          onAddProject={fn()}
+          onNewChat={fn()}
+          {...props}
+        />
+      }
+    />
+  ),
+});
+export const FirstTask: Story = firstTaskStory({});
+export const FirstTaskAgentChosen: Story = firstTaskStory({
+  agents: [{ machineId: linDesktop.id }],
+});
+export const FirstTaskReady: Story = firstTaskStory({
+  agents: [{ machineId: linDesktop.id }],
+  hasProject: true,
+});
+export const FirstTaskSeveralMachines: Story = firstTaskStory({
+  machines: [linDesktop, { ...linDesktop, id: 'macbook-air' as MachineId, name: 'MacBook Air' }],
+});
+export const FirstTaskMachineOffline: Story = firstTaskStory({
+  machines: [{ ...linDesktop, isOnline: false }],
+});
+/** Right after opening the app: nobody knows yet whether the machine is online. */
+export const FirstTaskConnecting: Story = firstTaskStory({
+  machines: [{ ...linDesktop, isOnline: false }],
+  presenceSynced: false,
+});

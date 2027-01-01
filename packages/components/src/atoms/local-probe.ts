@@ -27,6 +27,13 @@ export const lastKnownLocalMachineIdAtom = atom<MachineId | null>(null);
  */
 export const localProbeAttemptedAtom = atom<boolean>(false);
 
+/**
+ * The desktop CLI's latest state; `null` before the first one and outside Electron. It
+ * changes with every session and room the agent opens: read one fact of it through a
+ * derived atom.
+ */
+export const localCliStateAtom = atom<ElectronCliState | null>(null);
+
 /** Electron's Run local agent setting; `null` means the first read is pending. */
 export const localAgentEnabledAtom = atom<boolean | null>(null);
 
@@ -140,6 +147,7 @@ export const localProbeEffectAtom = atomEffect((_get, set) => {
   const applyState = (state: ElectronCliState) => {
     if (cancelled) return;
     const machineId = getMachineIdFromCliState(state);
+    set(localCliStateAtom, state);
     if (!state.localAgentEnabled) set(lastKnownLocalMachineIdAtom, null);
     else if (machineId) set(lastKnownLocalMachineIdAtom, machineId);
     set(localAgentEnabledAtom, state.localAgentEnabled);

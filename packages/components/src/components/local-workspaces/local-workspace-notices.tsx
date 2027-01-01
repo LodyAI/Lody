@@ -7,7 +7,7 @@ import type { LocalWorkspace } from '@lody/shared/local-workspaces';
 import { useLocalWorkspaceListing } from '../../providers/local-platform-provider';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { useElectronCliDaemon } from '@/hooks/use-electron-cli-daemon';
-import { localAgentRunsWorkspace } from '../e2ee-local-agent-approval';
+import { localAgentRunsWorkspace } from '@/lib/local-agent-runs-workspace';
 import { localWorkspaceErrorText } from './local-workspace-error';
 import { readMoveToStart, startLocalWorkspaceMove } from './start-move';
 import { NoticeCard } from './notice-card';

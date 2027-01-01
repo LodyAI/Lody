@@ -207,7 +207,7 @@ function EncryptionSettings({
   const machines = useAtomValue(getMachineMetaMapAtom);
   const notes = useE2eeDeviceNotes(workspaceId);
   const localLabel = useLocalDeviceLabel();
-  const { native } = scope;
+  const { native, state } = scope;
   const workspaceName =
     workspaces.status === 'ready'
       ? workspaces.workspaces.find((workspace) => workspace.id === workspaceId)?.name
@@ -217,6 +217,9 @@ function EncryptionSettings({
       {...host.console}
       presentation="encryption"
       {...(section ? { initialTab: section } : {})}
+      ledgerDevices={
+        state.data?.devices ?? (state.error || !native?.managementState ? null : undefined)
+      }
       onOpenOtherWorkspace={(otherId) => {
         const slug =
           workspaces.status === 'ready'

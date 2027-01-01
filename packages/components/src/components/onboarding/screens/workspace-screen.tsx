@@ -22,6 +22,7 @@ import {
   EncryptedWorkspaceMark,
   isListedEncryptedWorkspace,
 } from '@/components/e2ee/encrypted-workspace-mark';
+import { WorkspaceSlugSuggestion } from '@/components/pages/workspace-slug-suggestion';
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
 import { Field as UiField } from '@lody/ui/field';
@@ -396,15 +397,11 @@ export function WorkspaceScreenView({
                   {t('organization.workspaceSlug', 'Handle')}
                 </UiField.Label>
                 {canResetSlug ? (
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="mini"
-                    onClick={onResetNewSlug}
+                  <WorkspaceSlugSuggestion
+                    workspaceName={newName}
                     disabled={writePending}
-                  >
-                    {t('organization.workspaceSlugReset', 'Reset')}
-                  </Button>
+                    onUse={onResetNewSlug}
+                  />
                 ) : null}
               </div>
               <Input

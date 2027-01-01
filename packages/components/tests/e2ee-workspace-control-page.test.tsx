@@ -9,7 +9,6 @@ import { classifyE2eeControlFailure } from '../src/lib/e2ee-control-failure';
 import { E2eeMemberActions } from '../src/components/pages/e2ee-member-actions';
 import { E2eeLostAccess } from '../src/components/pages/e2ee-lost-access';
 import { E2eeIdentityRecovery } from '../src/components/pages/e2ee-identity-recovery';
-import { E2eeLostAllRecovery } from '../src/components/pages/e2ee-lost-all-recovery';
 import { E2eeLedgerAudit } from '../src/components/pages/e2ee-ledger-audit';
 
 import { act } from 'react';
@@ -70,7 +69,20 @@ function render(overrides: Partial<ComponentProps<typeof E2eeWorkspaceControlPag
 }
 
 const button = (label: string) =>
-  [...container!.querySelectorAll('button')].find((item) => item.textContent === label);
+  [...container!.querySelectorAll('button')].find(
+    (item) =>
+      // A row's button has only an arrow of its own, and is named by the row.
+      (document.getElementById(item.getAttribute('aria-labelledby') ?? '') ?? item).textContent ===
+      label
+  );
+/** Presses each control by its automation id or, where it has none, by its label. */
+const press = async (...names: string[]) => {
+  for (const name of names)
+    await act(async () =>
+      (container!.querySelector<HTMLButtonElement>(`[data-testid="${name}"]`) ??
+        button(name))!.click()
+    );
+};
 
 const memberRows = () => [...container!.querySelectorAll('[data-testid="e2ee-member"]')];
 
@@ -986,7 +998,7 @@ describe('QR camera', () => {
 });
 
 describe('E2eeLostAccess delete confirmation guardrail', () => {
-  it('never enables delete confirmation when workspaceName is empty or whitespace', () => {
+  it('never enables delete confirmation when workspaceName is empty or whitespace', async () => {
     container = document.createElement('div');
     document.body.append(container);
     root = createRoot(container);
@@ -1003,18 +1015,16 @@ describe('E2eeLostAccess delete confirmation guardrail', () => {
               listed: async () => true,
               refresh: () => {},
             }}
-            onBackToWorkspaces={() => {}}
+            onBack={() => {}}
             onRemoved={() => {}}
           />,
           testI18n
         )
       )
     );
-    const deleteBtn = container.querySelector<HTMLButtonElement>(
-      '[data-testid="e2ee-lost-access-delete"]'
-    );
-    expect(deleteBtn).not.toBeNull();
-    act(() => deleteBtn!.click());
+    // Without a recovery or another workspace there is nothing to ask first. Deleting is still
+    // the last step, for an owner whom nobody can help.
+    await press('e2ee-nobody-else-opens', 'e2ee-lost-access-delete');
     const confirmSubmit = container.querySelector<HTMLButtonElement>(
       '[data-testid="e2ee-lost-access-submit"]'
     );
@@ -1125,27 +1135,34 @@ describe('distinct recoverable control failures and P2 recovery UX', () => {
     expect(container.textContent).toBe('');
   });
 
-  it('reads structured error code in E2eeLostAllRecovery', async () => {
+  it('reads structured error code when a restore fails', async () => {
     container = document.createElement('div');
     document.body.append(container);
     root = createRoot(container);
     await act(async () =>
       root!.render(
         withTestI18n(
-          <E2eeLostAllRecovery
+          <E2eeLostAccess
             workspaceId="ws-1"
-            passkeyAvailable={false}
-            restore={async () => {
-              throw Object.assign(new Error('opaque failure'), {
-                code: 'e2ee_recovery_missing',
-              });
+            workspaceName="Beta"
+            accountRole="member"
+            recovery={{
+              passkeyAvailable: false,
+              restore: async () => {
+                throw Object.assign(new Error('opaque failure'), {
+                  code: 'e2ee_recovery_missing',
+                });
+              },
+              onRecovered: () => {},
             }}
-            onRecovered={() => {}}
+            onBack={() => {}}
+            onRemoved={() => {}}
           />,
           testI18n
         )
       )
     );
+    await press('e2ee.recovery.passwordLabel');
     const input = container.querySelector(
       '[data-testid="e2ee-lost-all-password"]'
     ) as HTMLInputElement;
@@ -1156,10 +1173,7 @@ describe('distinct recoverable control failures and P2 recovery UX', () => {
       );
       input.dispatchEvent(new Event('input', { bubbles: true }));
     });
-    await act(async () => {
-      button('e2ee.lostAll.continue')!.click();
-      await Promise.resolve();
-    });
+    await press('e2ee-lost-all-submit');
     expect(container.textContent).toContain('e2ee.lostAll.missing');
   });
 
@@ -1180,18 +1194,20 @@ describe('distinct recoverable control failures and P2 recovery UX', () => {
               listed: async () => true,
               refresh,
             }}
-            onBackToWorkspaces={() => {}}
+            onBack={() => {}}
             onRemoved={() => {}}
           />,
           testI18n
         )
       )
     );
+    // Nothing is offered on a guess: neither whom to ask nor deleting.
+    expect(container.querySelector('[data-testid="e2ee-nobody-else-opens"]')).toBeNull();
     const checkAgain = container.querySelector(
       '[data-testid="e2ee-lost-access-check-again"]'
     ) as HTMLButtonElement;
     expect(checkAgain).not.toBeNull();
-    expect(checkAgain.textContent).toBe('e2ee.failure.action.refresh');
+    expect(checkAgain.textContent).toBe('e2ee.lostAccess.retry');
     await act(async () => checkAgain.click());
     expect(refresh).toHaveBeenCalledTimes(1);
 
@@ -1213,18 +1229,15 @@ describe('distinct recoverable control failures and P2 recovery UX', () => {
               listed: async () => true,
               refresh: vi.fn(),
             }}
-            onBackToWorkspaces={() => {}}
+            onBack={() => {}}
             onRemoved={() => {}}
           />,
           testI18n
         )
       )
     );
-    await act(async () =>
-      container!
-        .querySelector<HTMLButtonElement>('[data-testid="e2ee-lost-access-delete"]')!
-        .click()
-    );
+    // The role is known now, so the same step names what an owner can do.
+    await press('e2ee-nobody-else-opens', 'e2ee-lost-access-delete');
     const nameInput = container.querySelector('#e2ee-lost-access-name') as HTMLInputElement;
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(

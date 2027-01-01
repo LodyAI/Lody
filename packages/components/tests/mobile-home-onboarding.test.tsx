@@ -5,6 +5,8 @@ import { createElement, type ReactNode } from 'react';
 import { afterEach, describe, expect, it, vi, beforeEach } from 'vitest';
 import { flushSync } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
+import { createLocalPlatformProvider, createStaticStore } from '@lody/platform';
+import { PlatformContext } from '@lody/platform/react';
 import {
   MobileHomeOnboarding,
   MobileHomeScreen,
@@ -463,6 +465,29 @@ describe('mobile-home-header-layout', () => {
     expect(onShowArchivedToggle).toHaveBeenCalledTimes(2);
   });
 
+  it('shows the first steps where the chats will be, until there is one', () => {
+    const baseProps = {
+      workspace: { id: 'ws-1', name: 'Acme' },
+      machines: [{ id: 'm1', name: 'lin-desktop', isOnline: true }],
+      selectedTab: 'chat' as const,
+      localProjects: [],
+      githubRepositories: [],
+      chats: [],
+      firstTask: <p data-first-task />,
+    };
+    const shows = (props: Partial<Parameters<typeof MobileHomeScreen>[0]>) => {
+      render(<MobileHomeScreen {...baseProps} {...props} />);
+      return container!.querySelector('[data-first-task]') !== null;
+    };
+    expect(shows({})).toBe(true);
+    // The guide to a first machine comes before them.
+    expect(shows({ machines: [] })).toBe(false);
+    expect(shows({ chats: [{ id: 'c1', title: 'First chat' }] })).toBe(false);
+    // An empty archive or filter says so itself.
+    expect(shows({ showArchived: true })).toBe(false);
+    expect(shows({ hasActiveChatFilters: true })).toBe(false);
+  });
+
   it('places Add project on the Projects sub-tab row instead of the top header', () => {
     render(
       <MobileHomeScreen
@@ -494,38 +519,56 @@ describe('mobile-home-header-layout', () => {
     expect(header.contains(addProjectButton)).toBe(false);
   });
 
-  it('renders Scan to join inside MobileWorkspaceSwitcherSheet above Create Workspace', () => {
+  it('lets other devices in from the workspace sheet and says which workspace is not open here', () => {
+    const i18n = createTestI18n({ language: 'en' });
+    i18n.addResourceBundle('en', 'translation', en);
     const onOpenChange = vi.fn();
-    const onScanToJoin = vi.fn();
-    render(
-      <MobileWorkspaceSwitcherSheet
-        open
-        onOpenChange={onOpenChange}
-        workspaces={[{ id: 'ws-1', name: 'Cipher', isActive: true, encrypted: true }]}
-        onSelect={vi.fn()}
-        onScanToJoin={onScanToJoin}
-        onCreateWorkspace={vi.fn()}
-        labels={{
-          scanToJoin: 'Scan to join',
-          createWorkspace: 'Create Workspace',
-        }}
-      />
-    );
+    const onSelect = vi.fn();
+    const onAddPhone = vi.fn();
+    const onAddComputer = vi.fn();
+    const platform = createLocalPlatformProvider({
+      session: createStaticStore({ status: 'loading' }),
+      workspaces: createStaticStore({ status: 'loading' }),
+    });
+    const show = (canAdd: boolean) =>
+      render(
+        withTestI18n(
+          <PlatformContext.Provider value={platform}>
+            <MobileWorkspaceSwitcherSheet
+              open
+              onOpenChange={onOpenChange}
+              workspaces={[
+                { id: 'ws-1', name: 'Personal', isActive: true },
+                { id: 'ws-2', name: 'Cipher', encrypted: true },
+              ]}
+              unopened={[{ workspaceId: 'ws-2' }]}
+              onSelect={onSelect}
+              onAddPhone={canAdd ? onAddPhone : undefined}
+              onAddComputer={canAdd ? onAddComputer : undefined}
+            />
+          </PlatformContext.Provider>,
+          i18n
+        )
+      );
+    const button = (label: string) =>
+      Array.from(document.body.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes(label)
+      );
 
-    const buttons = Array.from(document.body.querySelectorAll('button')).map((b) =>
-      b.textContent?.trim()
-    );
-    const scanIdx = buttons.indexOf('Scan to join');
-    const createIdx = buttons.indexOf('Create Workspace');
-    expect(scanIdx).toBeGreaterThanOrEqual(0);
-    expect(createIdx).toBeGreaterThan(scanIdx);
-
-    const scanButton = Array.from(document.body.querySelectorAll('button')).find(
-      (b) => b.textContent?.trim() === 'Scan to join'
-    )!;
-    flushSync(() => scanButton.click());
-    expect(onOpenChange).toHaveBeenCalledWith(false);
-    expect(onScanToJoin).toHaveBeenCalledTimes(1);
+    show(true);
+    flushSync(() => button('Add a phone')!.click());
+    expect(onAddPhone).toHaveBeenCalledTimes(1);
+    flushSync(() => button('Add a computer')!.click());
+    expect(onAddComputer).toHaveBeenCalledTimes(1);
+    expect(button('Personal')!.textContent).not.toContain('Not open on this phone yet');
+    expect(button('Cipher')!.textContent).toContain('Not open on this phone yet');
+    // Its page is where the way in is.
+    flushSync(() => button('Cipher')!.click());
+    expect(onSelect).toHaveBeenCalledWith('ws-2');
+    expect(onOpenChange.mock.calls).toEqual([[false], [false], [false]]);
+    show(false);
+    expect(button('Add a phone')).toBeUndefined();
+    expect(button('Add a computer')).toBeUndefined();
   });
 
   it('uses default i18n action copy and renders the encrypted mark only on encrypted workspaces', () => {
@@ -543,7 +586,8 @@ describe('mobile-home-header-layout', () => {
             { id: 'ws-e2ee', name: 'Cipher Lab', encrypted: true },
           ]}
           onSelect={vi.fn()}
-          onScanToJoin={vi.fn()}
+          onAddPhone={vi.fn()}
+          onAddComputer={vi.fn()}
           onCreateWorkspace={onCreateWorkspace}
           onInviteMembers={vi.fn()}
         />,
@@ -553,12 +597,13 @@ describe('mobile-home-header-layout', () => {
 
     const buttons = Array.from(document.body.querySelectorAll('button'));
     const labels = buttons.map((b) => b.textContent?.trim());
-    const scanIdx = labels.indexOf('Scan the code on your computer');
     const createIdx = labels.indexOf('Create workspace');
-    const inviteIdx = labels.indexOf('Invite members');
-    expect(scanIdx).toBeGreaterThanOrEqual(0);
-    expect(createIdx).toBeGreaterThan(scanIdx);
-    expect(inviteIdx).toBeGreaterThan(createIdx);
+    expect(labels.slice(createIdx - 2, createIdx + 2)).toEqual([
+      'Add a phone',
+      'Add a computer',
+      'Create workspace',
+      'Invite members',
+    ]);
 
     const plainRow = buttons.find((b) => b.textContent?.includes('Lody'))!;
     const encryptedRow = buttons.find((b) => b.textContent?.includes('Cipher Lab'))!;

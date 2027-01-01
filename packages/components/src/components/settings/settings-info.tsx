@@ -8,8 +8,16 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { text } from '@lody/ui/tokens/scales.stylex';
 import { settingsType as type } from './type.stylex';
 
+const TOUCH = '@media (pointer: coarse)';
+
 const styles = stylex.create({
   icon: { width: '14px', height: '14px', strokeWidth: 1.75 },
+  // Small beside its label, and still easy to hit with a finger.
+  target: {
+    width: { default: null, [TOUCH]: '2.75rem' },
+    height: { default: null, [TOUCH]: '2.75rem' },
+    margin: { default: 0, [TOUCH]: '-0.625rem' },
+  },
   body: {
     boxSizing: 'border-box',
     maxWidth: '280px',
@@ -33,6 +41,7 @@ export function SettingsInfo({ label, children }: { label: string; children: Rea
             variant="ghost"
             size="mini"
             icon
+            xstyle={styles.target}
             aria-label={t('settings.info.about', { label })}
           />
         }

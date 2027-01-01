@@ -101,7 +101,7 @@ import { maybeClearLodyCacheOnBoot } from '@/lib/clear-local-cache';
 import { describeErrorType } from '@/lib/workspace-data-scope';
 import { isElectronRenderer } from '@/lib/electron';
 import { isNativeAppShell } from '@/lib/native-platform';
-import { isWebAssemblyCryptoAvailable } from '@lody/e2ee-core/protocol';
+import { lacksWasmCrypto } from '@/lib/lacks-wasm-crypto';
 import { personalHostFailureCode } from '@/lib/e2ee-control-failure';
 import { E2eeWebAssemblyUnavailableError } from './cloud-e2ee-workspaces';
 import { usePlatform } from '@lody/platform/react';
@@ -1389,7 +1389,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
           admit(descriptor);
           admitting = false;
           if (isEncryptedDescriptor(descriptor)) {
-            if (!isElectronRenderer() && !isWebAssemblyCryptoAvailable()) {
+            if (lacksWasmCrypto()) {
               throw new E2eeWebAssemblyUnavailableError();
             }
             const native = encryptedRuntime;

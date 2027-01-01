@@ -137,7 +137,8 @@ describe('new device notice', () => {
           <E2eeNewDeviceNotice
             workspaceId="w"
             accountId="a"
-            runtime={{ managementState: async () => ({ devices }) as E2eeManagementState }}
+            workspaceName="Acme"
+            devices={devices}
             memberProfiles={async () => ({
               workspaceId: 'w',
               profiles: [
@@ -175,7 +176,7 @@ describe('new device notice', () => {
       device(id(n), { cryptoUserId: user, mayRevoke: true });
     const devices = ledger(
       me,
-      device(id('2b')),
+      device(id('2b'), { kind: 'machine' }),
       other('3c', 'alex'),
       other('4d', 'bo'),
       other('5e', 'cy'),
@@ -191,7 +192,8 @@ describe('new device notice', () => {
           <E2eeNewDeviceNotice
             workspaceId="w"
             accountId="a"
-            runtime={{ managementState: async () => ({ devices }) as E2eeManagementState }}
+            workspaceName="Acme"
+            devices={devices}
             memberProfiles={async () => ({
               workspaceId: 'w',
               profiles: [
@@ -207,8 +209,8 @@ describe('new device notice', () => {
       )
     );
     const notice = () => container.querySelector('[data-testid="e2ee-new-device-notice"]');
-    // The viewer's own device comes first, answered with "That's me".
-    expect(notice()!.textContent).toContain('e2ee.newDevice.titleOwn');
+    // The viewer's own machine comes first, named for its agents, answered with "It was me".
+    expect(notice()!.textContent).toContain('e2ee.newDevice.titleOwnMachine');
     expect(notice()!.textContent).toContain('e2ee.newDevice.ack');
     await act(async () =>
       container

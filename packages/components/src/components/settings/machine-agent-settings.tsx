@@ -96,6 +96,7 @@ import { formatSessionTabSearch } from '@/lib/session-tab-url';
 import { useMachineMonitor } from '@/hooks/use-machine-monitor';
 import { useMachineLifecycleCapability } from '@/hooks/use-machine-lifecycle-capability';
 import { useOpenSettings } from '@/hooks/use-open-settings';
+import { E2eeLocalAgentOffer } from '@/components/e2ee-local-agent-offer';
 import { CloudMachineCreateButton } from './cloud-machine-create-dialog';
 import {
   useMachinePairingEntry,
@@ -2022,10 +2023,14 @@ function MachineAgentSettingsView({
     );
   }
 
+  // Keyed: agents turned on here add the first machine, and the offer keeps its state while
+  // the list takes the place of the empty page.
+  const localAgentOffer = <E2eeLocalAgentOffer key="local-agent" />;
   if (!hasMachines) {
     if (machinePairing) {
       return (
         <div {...stylex.props(inSettingsPane && surface.container, styles.page)}>
+          {localAgentOffer}
           <SettingsEmptyState
             title={t('workspace.machines.empty', 'No machines connected')}
             description={
@@ -2556,6 +2561,7 @@ function MachineAgentSettingsView({
     return (
       <div {...stylex.props(inSettingsPane && surface.container, styles.page)}>
         {header}
+        {localAgentOffer}
 
         <div {...stylex.props(styles.fleetToolbar)}>
           <div {...stylex.props(styles.fleetSearchWrap)}>

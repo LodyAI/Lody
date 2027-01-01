@@ -5,6 +5,7 @@ import { useTranslation } from 'react-i18next';
 import { toast } from '@/lib/toast';
 import { X } from 'lucide-react';
 import { useAtomValue } from 'jotai';
+import type { E2eeWorkspaceCreateResult } from '@lody/cloud-api';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import * as stylex from '@stylexjs/stylex';
 import { useCloudQuery, usePlatform, usePlatformSession } from '@lody/platform/react';
@@ -14,30 +15,28 @@ import {
   createPreparedE2eeWorkspace,
   deleteSavedE2eeCreation,
   E2eeCreationDeleteError,
-  e2eeCreateRefusalMessageKey,
-  e2eeCreateRefusalReasonKey,
   e2eeCreationAvailability,
-  e2eeCreationErrorCode,
-  isE2eeCreationNotEnabled,
   keepSameRequestLists,
   reconcilePendingE2eeWorkspaces,
   type PendingE2eeRequestLists,
 } from '../../lib/create-e2ee-workspace';
-import { isLocalStorageFailure, localStorageFailureKey } from '../../lib/e2ee-actionable-failure';
 import {
   clearPendingE2eeWorkspace,
   isPendingE2eeCreationStorageKey,
-  listPendingE2eeWorkspacesByArchive,
   savePendingE2eeWorkspace,
   setPendingE2eeWorkspaceArchived,
   type PendingE2eeWorkspace,
 } from '@/lib/e2ee-workspace-storage';
-import { isE2eeActionTimeoutError } from '../../providers/cloud-e2ee-workspaces';
+import { PrivatePairingSurface } from '@/components/pages/e2ee-pairing-shared';
 import { E2eeWorkspaceCreationOption } from '@/components/pages/e2ee-workspace-creation-option';
+import { WorkspaceSlugHint } from '@/components/pages/workspace-slug-hint';
+import { WorkspaceSlugStatus } from '@/components/pages/workspace-slug-status';
+import { E2eeRecoverySetup } from '@/components/e2ee-recovery-setup';
+import { E2eeGetAppLink } from '@/components/e2ee/e2ee-get-app-link';
 import { E2eeSavedCreationRequests } from '@/components/e2ee/e2ee-saved-creation-requests';
-import { isWebAssemblyCryptoAvailable } from '@lody/e2ee-core/protocol';
-import { isElectronRenderer } from '@/lib/electron';
-import { isWasmUnavailableError } from '@/lib/e2ee-control-failure';
+import { e2eeCreateErrorMessage } from '@/lib/e2ee-create-error-message';
+import { lacksWasmCrypto } from '@/lib/lacks-wasm-crypto';
+import { readPendingRequestLists } from '@/lib/read-pending-request-lists';
 
 import { Drawer, DrawerClose, DrawerContent, DrawerDescription, DrawerTitle } from '@/ui/drawer';
 import { Button } from '@lody/ui/button';
@@ -45,74 +44,54 @@ import { Input } from '@lody/ui/input';
 import { Field as UiField } from '@lody/ui/field';
 import { field } from '@lody/ui/field/field.tokens.stylex';
 import { Alert } from '@lody/ui/alert';
+import { text } from '@lody/ui/tokens/scales.stylex';
 import { useOrganization } from '../../hooks/useOrganization';
 import { useWorkspaceSlugField } from '../../hooks/useWorkspaceSlugField';
+import { useWorkspaceSlugFeedback } from '@/hooks/use-workspace-slug-feedback';
 import { useAuthenticatedConvex } from '@/hooks/use-authenticated-convex';
+import { useLatestRef } from '@/hooks/use-latest-ref';
 import { useStableSession } from '@/hooks/useStableSession';
-import { themeColors } from '../../style/theme-colors.stylex';
-import { themeFontWeight, themeSpace, themeRadius } from '../../style/theme-scale.stylex';
+import { themeSpace } from '../../style/theme-scale.stylex';
 import { sheetSurface } from './sheet-surface';
 
 export type MobileCreateWorkspaceSheetProps = {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  /** Fired with the new workspace's slug after a successful create.
-     Caller is expected to navigate the user into the new workspace.
-     `workspaceId` is present for an encrypted create so the caller can open
-     its device/ledger control page instead of an ordinary chat route. */
+  /** Fired once with the new workspace's slug when it should open: after a
+     successful create, and for an encrypted one after its recovery step.
+     Caller is expected to navigate the user into the new workspace. */
   onCreated?: (slug: string) => void;
 };
 
-/** Tailwind's `transition-colors`: colour properties only, 150ms, standard ease. */
-const TRANSITION_COLORS = {
-  transitionProperty: 'color, background-color, border-color, text-decoration-color, fill, stroke',
-  transitionDuration: '150ms',
-  transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
-} as const;
-
 const styles = stylex.create({
-  encryptedOption: {
-    display: 'flex',
-    alignItems: 'flex-start',
-    justifyContent: 'space-between',
-    gap: '16px',
-    borderRadius: themeRadius.xl,
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: 'color-mix(in oklab, hsl(var(--border) / 1) 60%, transparent)',
-    padding: '12px',
-  },
-  encryptedText: {
-    minWidth: 0,
-    ':is(*) > :not(:last-child)': { marginBlockStart: 0, marginBlockEnd: '4px' },
-  },
-  encryptedLabel: { fontSize: '0.78rem', fontWeight: 500 },
-  encryptedHint: { fontSize: '0.72rem', lineHeight: 1.375, color: themeColors.mutedForeground },
-
-  formAlert: { flexShrink: 0, paddingInline: '16px', paddingBottom: '12px' },
+  formAlert: { flexShrink: 0, paddingInline: themeSpace[5], paddingBottom: themeSpace[3] },
   sheet: {
     height: 'auto',
     maxHeight: '92dvh',
     bottom: 'var(--native-keyboard-height,0px)',
   },
   fieldSpacing: {
-    ':is(*) > :not(:last-child)': {
-      'margin-block-start': 0,
-      'margin-block-end': 'calc(var(--spacing) * 1.5)',
-    },
+    display: 'flex',
+    flexDirection: 'column',
+    gap: field.gap,
+    [field.heightLarge]: themeSpace[10],
+    [field.text]: text.bodySize,
+    [field.labelSize]: text.subheadlineSize,
+    [field.labelLeading]: text.subheadlineLeading,
   },
-
-  fieldLabel: {
-    [field.labelSize]: '0.78rem',
-    [field.labelWeight]: 'var(--font-weight-medium)',
+  labelRow: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: themeSpace[2],
+    // The label keeps its line, whatever its status says: a second one would move the form.
+    whiteSpace: 'nowrap',
   },
-  /** The sheet's description, under the header. */
   description: {
     whiteSpace: 'pre-line',
     textAlign: 'center',
     paddingInline: themeSpace[4],
     paddingBottom: themeSpace[3],
-    color: themeColors.mutedForeground,
   },
   /** The sheet's body. */
   body: {
@@ -121,7 +100,7 @@ const styles = stylex.create({
     flexShrink: 1,
     flexBasis: '0%',
     overflowY: 'auto',
-    paddingInline: themeSpace[4],
+    paddingInline: themeSpace[5],
     paddingBottom: themeSpace[2],
   },
   /** The form's fields, set apart from each other. */
@@ -129,58 +108,16 @@ const styles = stylex.create({
     display: 'flex',
     flexDirection: 'column',
     gap: themeSpace[4],
+    paddingTop: themeSpace[2],
   },
-  /** The slug row: its label, and the action that restores the suggestion. */
-  slugHead: {
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-  },
-  /** The action that restores the suggested slug. */
-  slugReset: {
-    fontSize: '0.72rem',
-    fontWeight: themeFontWeight.medium,
-    color: { default: themeColors.mutedForeground, ':hover': themeColors.foreground },
-    scale: { default: null, ':active': '0.97' },
-    ...TRANSITION_COLORS,
-  },
-  /** The slug's hint line. */
-  slugHint: {
-    fontSize: '0.72rem',
-  },
-  slugHintError: { color: themeColors.destructive },
-  slugHintChecking: { color: themeColors.mutedForeground },
-  slugHintAvailable: { color: themeColors.primary },
-  slugBorderError: { borderColor: 'hsl(var(--destructive) / 1)' },
-  action: { flexGrow: 1, flexShrink: 1, flexBasis: '0%' },
+  // As tall as the close button's row, so the title is level with it.
+  header: { minHeight: themeSpace[12] },
+  close: { width: themeSpace[11], height: themeSpace[11], top: themeSpace[0.5] },
+  title: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  answers: { flexDirection: 'column', alignItems: 'stretch', paddingInline: themeSpace[5] },
+  submit: { minHeight: themeSpace[11] },
+  truncate: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' },
 });
-
-/**
- * Bottom-sheet workspace creation form on mobile. Replaces the old
- * "navigate to /settings/account" behavior the workspace switcher
- * used to fall through to — settings was a wrong destination both
- * functionally (you go there to manage existing workspaces, not
- * create new ones) and visually (a full screen swap for what's
- * really just a 2-field form).
- *
- * Structure mirrors the rest of the mobile bottom-sheet family
- * (`mobile-new-chat-sheet`, `mobile-workspace-switcher-sheet`,
- * `mobile-filter-drawer`):
- *   - vaul `Drawer` with `rounded-t-2xl border-border/60`
- *   - Centered title + close button on the right
- *   - The shared keyboard-aware sheet contract lifts and scrolls the form
- *   - Safe-area aware footer
- *   - Single shared validation hook (`useWorkspaceSlugField`) so
- *     the slug rules / availability check match the desktop dialog
- */
-function readPendingRequestLists(accountId: string | null): PendingE2eeRequestLists {
-  if (!accountId) return { active: [], archived: [] };
-  try {
-    return listPendingE2eeWorkspacesByArchive(localStorage, accountId);
-  } catch {
-    return { active: [], archived: [] };
-  }
-}
 
 export function MobileCreateWorkspaceSheet({
   open,
@@ -198,6 +135,7 @@ export function MobileCreateWorkspaceSheet({
   const creationEnabled = useAtomValue(e2eeWorkspaceCreationFeatureEnabledAtom);
   const accountId = useE2eeAccountId(open);
   const [name, setName] = useState('');
+  const slugInput = useRef<HTMLInputElement>(null);
   const [creating, setCreating] = useState(false);
   const [encrypted, setEncrypted] = useState(false);
   const submitInFlight = useRef(false);
@@ -220,13 +158,32 @@ export function MobileCreateWorkspaceSheet({
   const creationAvailability = useCloudQuery(
     cloudOperations.billing.getWorkspaceCreationAvailability
   );
-  const creationAvailable = creationAvailability?.canCreateFree === true;
-  const creationBlocked = creationAvailability?.canCreateFree === false;
+  const live = { canCreateFree: creationAvailability?.canCreateFree, requestLists: pendingLists };
+  /** The sheet as it was when an encrypted creation started: the server counts the
+   * workspace before its reply is here, which must not change the form under it. */
+  const [held, setHeld] = useState<Partial<typeof live> | null>(null);
+  const canCreateFree = held?.canCreateFree ?? live.canCreateFree;
+  const requestLists = held?.requestLists ?? live.requestLists;
+  const canCreateFreeRef = useLatestRef(canCreateFree);
   const encryptionSupported = Boolean(platform.e2eeWorkspaces?.prepareCreation);
   const { slug, setSlug, resetSlug, canReset, isChecking, isAvailable, error } =
     useWorkspaceSlugField(name);
-  const onCreatedRef = useRef(onCreated);
-  onCreatedRef.current = onCreated;
+  const [lastCreated, setLastCreated] = useState<
+    (E2eeWorkspaceCreateResult & { accountId: string | null }) | null
+  >(null);
+  /** No account is read while the sheet closes, which does not make it another account. */
+  const [lastAccountId, setLastAccountId] = useState(accountId);
+  if (accountId && accountId !== lastAccountId) setLastAccountId(accountId);
+  /** The encrypted workspace this account just created here, while its recovery is open. It
+   * stays through the closing animation, and the next opening starts with the form. */
+  const created = lastCreated?.accountId === lastAccountId ? lastCreated : null;
+  const [wasOpen, setWasOpen] = useState(open);
+  if (open !== wasOpen) {
+    setWasOpen(open);
+    if (open) setLastCreated(null);
+  }
+  const openRef = useRef(open);
+  openRef.current = open;
   const handleClose = (next: boolean) => {
     onOpenChange(next);
     if (!next) {
@@ -242,12 +199,17 @@ export function MobileCreateWorkspaceSheet({
       userEditedFormRef.current = false;
       lastSubmittedIntentRef.current = null;
       resetSlug();
+      // Closing the recovery step is "Not now": the workspace exists, so it opens. A setup
+      // that finishes while the sheet is already closing must not open it a second time.
+      if (openRef.current && created) onCreated?.(created.slug);
     }
   };
-  const openRef = useRef(open);
-  openRef.current = open;
-  const handleCloseRef = useRef(handleClose);
-  handleCloseRef.current = handleClose;
+  /** Runs once the creation is settled. Whoever closed the sheet meanwhile goes straight to
+   * the workspace, whose Home offers recovery. */
+  const showCreated = (workspace: E2eeWorkspaceCreateResult) => {
+    if (openRef.current) setLastCreated({ ...workspace, accountId });
+    else onCreated?.(workspace.slug);
+  };
 
   useEffect(() => {
     refreshPendingLists();
@@ -263,6 +225,7 @@ export function MobileCreateWorkspaceSheet({
     const port = platform.e2eeWorkspaces;
     if (
       !open ||
+      created ||
       !accountId ||
       !accountConfirmed ||
       !isConvexAuthenticated ||
@@ -287,17 +250,18 @@ export function MobileCreateWorkspaceSheet({
       !userEditedFormRef.current &&
       (Boolean(matchedSubmitted) || creationEnabled);
     const task = matchedSubmitted
-      ? createPreparedE2eeWorkspace(port, localStorage, matchedSubmitted).catch((err: unknown) => {
-          if (err instanceof Error && err.message === 'e2ee_creation_cancelled') return null;
-          return null;
-        })
+      ? createPreparedE2eeWorkspace(port, localStorage, matchedSubmitted).catch(() => null)
       : reconcilePendingE2eeWorkspaces(port, localStorage, accountId, isStillCurrent);
-    void task.then((created) => {
+    // The saved requests stay live: they can be archived or deleted meanwhile.
+    const hold = { canCreateFree: canCreateFreeRef.current };
+    setHeld(hold);
+    void task.then((workspace) => {
       refreshPendingLists();
-      if (!created || !isStillCurrent()) return;
+      // Not the hold of a later run, or of a creation the person started meanwhile.
+      setHeld((current) => (current === hold ? null : current));
+      if (!workspace || !isStillCurrent()) return;
       lastSubmittedIntentRef.current = null;
-      handleCloseRef.current(false);
-      onCreatedRef.current?.(created.slug);
+      setLastCreated({ ...workspace, accountId });
     });
     return () => {
       active = false;
@@ -305,6 +269,7 @@ export function MobileCreateWorkspaceSheet({
   }, [
     accountId,
     accountConfirmed,
+    created,
     creationEnabled,
     sessionCheckFailed,
     isConvexAuthenticated,
@@ -314,22 +279,19 @@ export function MobileCreateWorkspaceSheet({
   ]);
 
   const trimmedName = name.trim();
-  const hasSavedRequests = pendingLists.active.length > 0 || pendingLists.archived.length > 0;
+  const hasSavedRequests = requestLists.active.length > 0 || requestLists.archived.length > 0;
   const matchingPending =
     [...pendingLists.active, ...pendingLists.archived].find(
       (item) => item.name === trimmedName && item.slug === slug
     ) ?? null;
   const resumableMatchingPending = encrypted ? matchingPending : null;
   const e2eeAvailability = e2eeCreationAvailability(resumableMatchingPending, creationAvailability);
-  const effectiveCreationAvailable = creationAvailable || Boolean(resumableMatchingPending);
-  const effectiveCreationBlocked =
-    creationBlocked && !resumableMatchingPending && !hasSavedRequests;
-  const wasmUnavailable = !isElectronRenderer() && !isWebAssemblyCryptoAvailable();
-  const effectiveSlugError = e2eeAvailability.slugCheckApplies
-    ? error
-    : error === 'unavailable'
-      ? null
-      : error;
+  const effectiveCreationAvailable = canCreateFree === true || Boolean(resumableMatchingPending);
+  const limitReached =
+    canCreateFree === false && !created && !resumableMatchingPending && !hasSavedRequests;
+  const showForm = !created && effectiveCreationAvailable;
+  const effectiveSlugError =
+    error === 'unavailable' && !e2eeAvailability.slugCheckApplies ? null : error;
   const slugReady = !e2eeAvailability.slugCheckApplies
     ? !!slug && !effectiveSlugError
     : !!slug && !error && !isChecking && isAvailable;
@@ -338,47 +300,10 @@ export function MobileCreateWorkspaceSheet({
     !!trimmedName &&
     slugReady &&
     !creating &&
-    (!encrypted || (encryptionSupported && !wasmUnavailable));
+    (!encrypted || (encryptionSupported && !lacksWasmCrypto()));
 
-  /* While the create mutation is in flight (and during the close
-     animation right after success), suppress the slug field's error
-     + checking states. Reason: `useWorkspaceSlugField` runs a
-     reactive Convex query for slug availability. The moment
-     `createOrganization` succeeds, the new row hits the database
-     and Convex revalidates the query — it returns
-     `{ available: false }` for the slug the user just took, which
-     flips `error` to `'unavailable'`. The sheet is still on-screen
-     during the vaul close animation (~300ms), so the user briefly
-     sees a destructive-red "slug taken" message for the workspace
-     they just successfully created. Skipping the message while
-     `creating` is true bridges that window cleanly — the canSubmit
-     check above already rules out re-submitting from this state, so
-     hiding the message has no functional risk. */
-  // An untouched form has nothing to correct yet: "required" only appears once
-  // a typed name produced no usable slug (or the slug was cleared).
-  const showError =
-    !creating &&
-    effectiveSlugError &&
-    (effectiveSlugError !== 'required' || trimmedName.length > 0);
-  const showCheckingHint = !creating && e2eeAvailability.slugCheckApplies && slug && isChecking;
-  const showAvailableHint =
-    !creating && e2eeAvailability.slugCheckApplies && slug && isAvailable && !error;
-
-  const formatE2eeCreateError = (err: unknown) => {
-    const refusalReasonKey = e2eeCreateRefusalReasonKey(e2eeCreationErrorCode(err), i18n);
-    const refusalReason = refusalReasonKey ? t(refusalReasonKey) : undefined;
-    return isWasmUnavailableError(err)
-      ? t('e2ee.failure.wasmUnavailable.body')
-      : isE2eeCreationNotEnabled(err)
-        ? t('e2ee.create.notEnabled')
-        : isE2eeActionTimeoutError(err)
-          ? t('e2ee.create.timeout')
-          : isLocalStorageFailure(err)
-            ? t(localStorageFailureKey('create'))
-            : refusalReason
-              ? t(e2eeCreateRefusalMessageKey(e2eeCreationErrorCode(err)), { code: refusalReason })
-              : t('e2ee.create.failed');
-  };
+  const feedback = useWorkspaceSlugFeedback({ name, slug, error: effectiveSlugError, creating });
+  const showStatus = feedback.showStatus && e2eeAvailability.slugCheckApplies;
 
   const handleResumePending = async (pending: PendingE2eeWorkspace) => {
     const port = platform.e2eeWorkspaces;
@@ -392,23 +317,24 @@ export function MobileCreateWorkspaceSheet({
       return;
     submitInFlight.current = true;
     setCreating(true);
+    setHeld({ canCreateFree, requestLists });
     setResumingRequestId(pending.requestId);
     setSavedRequestError(null);
     setCreateError(null);
     userEditedFormRef.current = false;
     lastSubmittedIntentRef.current = pending;
     try {
-      const created = await createPreparedE2eeWorkspace(port, localStorage, pending);
+      const workspace = await createPreparedE2eeWorkspace(port, localStorage, pending);
       lastSubmittedIntentRef.current = null;
       refreshPendingLists();
-      handleClose(false);
-      onCreated?.(created.slug);
+      showCreated(workspace);
     } catch (err) {
       refreshPendingLists();
       if (err instanceof Error && err.message === 'e2ee_creation_cancelled') return;
-      setSavedRequestError(formatE2eeCreateError(err));
+      setSavedRequestError(e2eeCreateErrorMessage(err, t, i18n));
     } finally {
       submitInFlight.current = false;
+      setHeld(null);
       setResumingRequestId(null);
       setCreating(false);
     }
@@ -476,6 +402,7 @@ export function MobileCreateWorkspaceSheet({
     let isFreshIntent = false;
     try {
       if (encrypted) {
+        setHeld({ canCreateFree, requestLists });
         const port = platform.e2eeWorkspaces;
         if (!port?.prepareCreation || !accountId) throw new Error('e2ee_creation_unavailable');
         const intent: PendingE2eeWorkspace = resumableMatchingPending ?? {
@@ -492,15 +419,14 @@ export function MobileCreateWorkspaceSheet({
           savePendingE2eeWorkspace(localStorage, intent);
           refreshPendingLists();
         }
-        const created = await createPreparedE2eeWorkspace(port, localStorage, intent);
+        const workspace = await createPreparedE2eeWorkspace(port, localStorage, intent);
         lastSubmittedIntentRef.current = null;
         refreshPendingLists();
-        handleClose(false);
-        onCreated?.(created.slug);
+        showCreated(workspace);
         return;
       }
-      const created = await createOrganization(trimmedName, slug);
-      const targetSlug = created?.slug ?? slug;
+      const organization = await createOrganization(trimmedName, slug);
+      const targetSlug = organization?.slug ?? slug;
       handleClose(false);
       onCreated?.(targetSlug);
     } catch (err) {
@@ -520,12 +446,15 @@ export function MobileCreateWorkspaceSheet({
       }
       refreshPendingLists();
       if (err instanceof Error && err.message === 'e2ee_creation_cancelled') return;
-      const message = encrypted ? formatE2eeCreateError(err) : t('organization.createFailed');
+      const message = encrypted
+        ? e2eeCreateErrorMessage(err, t, i18n)
+        : t('organization.createFailed');
       if (openRef.current) setCreateError(message);
       else toast.error(message);
       console.error('Failed to create organization:', err);
     } finally {
       submitInFlight.current = false;
+      setHeld(null);
       setCreating(false);
     }
   };
@@ -534,35 +463,59 @@ export function MobileCreateWorkspaceSheet({
     <Drawer open={open} onOpenChange={handleClose} repositionInputs={false}>
       <DrawerContent
         className="mobile-create-workspace-sheet"
+        {...(limitReached || showForm ? {} : { 'aria-describedby': undefined })}
         xstyle={[styles.sheet, keyboard.contentXstyle]}
         style={{
           maxHeight: `min(${maxHeight}, calc(100dvh - var(--native-keyboard-height, 0px)))`,
         }}
       >
         <div {...stylex.props(sheetSurface.columnAuto)}>
-          <header {...stylex.props(sheetSurface.header)}>
-            <DrawerTitle {...stylex.props(sheetSurface.title, sheetSurface.titleCentered)}>
-              {effectiveCreationBlocked
-                ? t('organization.mobileWorkspaceLimitReachedTitle')
-                : t('organization.createNewWorkspace', 'Create New Workspace')}
+          <header {...stylex.props(sheetSurface.header, sheetSurface.headerWide, styles.header)}>
+            <DrawerTitle xstyle={[sheetSurface.title, sheetSurface.titleCentered, styles.title]}>
+              {created
+                ? created.name
+                : limitReached
+                  ? t('organization.mobileWorkspaceLimitReachedTitle')
+                  : t('workspace.newWorkspace')}
             </DrawerTitle>
             <DrawerClose asChild>
               <button
                 type="button"
                 aria-label={t('common.close', 'Close')}
-                {...stylex.props(sheetSurface.iconButton, sheetSurface.iconButtonRight)}
+                {...stylex.props(
+                  sheetSurface.iconButton,
+                  sheetSurface.iconButtonRight,
+                  styles.close
+                )}
               >
                 <X {...stylex.props(sheetSurface.glyph20)} aria-hidden="true" strokeWidth={1.8} />
               </button>
             </DrawerClose>
           </header>
-          <DrawerDescription {...stylex.props(styles.description)} fontSize="0.78rem">
-            {effectiveCreationBlocked
-              ? t('organization.mobileWorkspaceLimitReachedDescription')
-              : t('organization.createNewWorkspaceDescription')}
-          </DrawerDescription>
+          {limitReached ? (
+            <DrawerDescription {...stylex.props(styles.description)} fontSize="0.78rem">
+              {t('organization.mobileWorkspaceLimitReachedDescription')}
+            </DrawerDescription>
+          ) : null}
 
-          {effectiveCreationAvailable || hasSavedRequests ? (
+          {created ? (
+            <div
+              ref={keyboard.scrollRef}
+              style={keyboard.scrollStyle}
+              {...stylex.props(styles.body)}
+            >
+              <PrivatePairingSurface>
+                <E2eeRecoverySetup
+                  justCreated
+                  workspaceId={created.workspaceId}
+                  workspaceName={created.name}
+                  accountId={created.accountId}
+                  onDone={() => handleClose(false)}
+                  onSkip={() => handleClose(false)}
+                />
+              </PrivatePairingSurface>
+            </div>
+          ) : effectiveCreationAvailable || hasSavedRequests ? (
             <div
               ref={keyboard.scrollRef}
               style={{ ...keyboard.scrollStyle, paddingBottom: '0.5rem' }}
@@ -571,13 +524,12 @@ export function MobileCreateWorkspaceSheet({
               <div {...stylex.props(styles.fields)}>
                 {hasSavedRequests ? (
                   <E2eeSavedCreationRequests
-                    lists={pendingLists}
+                    lists={requestLists}
                     busy={creating}
                     resumingRequestId={resumingRequestId}
                     deletingRequestId={deletingRequestId}
                     error={savedRequestError}
-                    canResume={accountConfirmed && encryptionSupported}
-                    canDelete={accountConfirmed && encryptionSupported}
+                    canResumeOrDelete={accountConfirmed && encryptionSupported}
                     onResume={(pending) => {
                       void handleResumePending(pending);
                     }}
@@ -590,21 +542,21 @@ export function MobileCreateWorkspaceSheet({
                 {effectiveCreationAvailable ? (
                   <>
                     <div {...stylex.props(styles.fieldSpacing)}>
-                      <UiField.Label
-                        htmlFor="mobile-create-workspace-name"
-                        className={stylex.props(styles.fieldLabel).className}
-                      >
+                      <UiField.Label htmlFor="mobile-create-workspace-name">
                         {t('organization.workspaceName', 'Workspace name')}
                       </UiField.Label>
                       <Input
                         id="mobile-create-workspace-name"
+                        size="large"
                         value={name}
                         onChange={(event) => {
+                          if (!canReset) feedback.onEdit();
                           userEditedFormRef.current = true;
                           lastSubmittedIntentRef.current = null;
                           setName(event.target.value);
                           setCreateError(null);
                         }}
+                        onBlur={feedback.onBlur}
                         placeholder={t(
                           'organization.workspaceNamePlaceholder',
                           'Enter workspace name'
@@ -612,68 +564,67 @@ export function MobileCreateWorkspaceSheet({
                         disabled={creating}
                         autoFocus
                         enterKeyHint="next"
+                        onKeyDown={(event) => {
+                          if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
+                          event.preventDefault();
+                          slugInput.current?.focus();
+                        }}
                       />
                     </div>
 
                     <div {...stylex.props(styles.fieldSpacing)}>
-                      <div {...stylex.props(styles.slugHead)}>
-                        <UiField.Label
-                          htmlFor="mobile-create-workspace-slug"
-                          className={stylex.props(styles.fieldLabel).className}
-                        >
-                          {t('organization.workspaceSlug', 'Workspace slug')}
+                      <div {...stylex.props(styles.labelRow)}>
+                        <UiField.Label htmlFor="mobile-create-workspace-slug">
+                          {t('organization.workspaceSlug', 'Workspace handle')}
                         </UiField.Label>
-                        {canReset && !creating ? (
-                          <button
-                            type="button"
-                            onClick={resetSlug}
-                            disabled={creating}
-                            {...stylex.props(styles.slugReset)}
-                          >
-                            {t('organization.workspaceSlugReset', 'Use suggestion')}
-                          </button>
-                        ) : null}
+                        <WorkspaceSlugStatus
+                          workspaceName={name}
+                          checking={showStatus && isChecking}
+                          available={showStatus && isAvailable}
+                          onReset={canReset && !creating ? resetSlug : undefined}
+                        />
                       </div>
                       <Input
+                        ref={slugInput}
                         id="mobile-create-workspace-slug"
+                        size="large"
                         value={slug}
                         onChange={(event) => {
+                          feedback.onEdit();
                           userEditedFormRef.current = true;
                           lastSubmittedIntentRef.current = null;
                           setSlug(event.target.value);
                           setCreateError(null);
                         }}
+                        onBlur={feedback.onBlur}
                         placeholder={t('organization.workspaceSlugPlaceholder', 'my-workspace')}
                         disabled={creating}
-                        {...stylex.props(showError && styles.slugBorderError)}
+                        aria-invalid={Boolean(feedback.error) || undefined}
+                        aria-describedby="mobile-create-workspace-slug-error"
                         autoCapitalize="none"
                         autoCorrect="off"
                         spellCheck={false}
                         enterKeyHint="done"
                         onKeyDown={(event) => {
-                          if (event.key === 'Enter' && canSubmit) {
+                          if (
+                            event.key === 'Enter' &&
+                            !event.nativeEvent.isComposing &&
+                            canSubmit
+                          ) {
                             event.preventDefault();
                             void handleSubmit();
                           }
                         }}
                       />
-                      {showError ? (
-                        <p {...stylex.props(styles.slugHint, styles.slugHintError)}>
-                          {t(`organization.workspaceSlugError.${effectiveSlugError}`)}
-                        </p>
-                      ) : showCheckingHint ? (
-                        <p {...stylex.props(styles.slugHint, styles.slugHintChecking)}>
-                          {t('organization.workspaceSlugChecking', 'Checking availability...')}
-                        </p>
-                      ) : showAvailableHint ? (
-                        <p {...stylex.props(styles.slugHint, styles.slugHintAvailable)}>
-                          {t('organization.workspaceSlugAvailable', 'Slug available')}
-                        </p>
-                      ) : null}
+                      <WorkspaceSlugHint
+                        id="mobile-create-workspace-slug-error"
+                        error={feedback.error}
+                      />
                     </div>
 
                     {creationEnabled ? (
                       <E2eeWorkspaceCreationOption
+                        layout="sheet"
                         selected={encrypted}
                         supported={encryptionSupported}
                         disabled={creating || !accountId}
@@ -703,30 +654,43 @@ export function MobileCreateWorkspaceSheet({
             </div>
           ) : null}
 
-          <div {...stylex.props(sheetSurface.footer, sheetSurface.footerPadKeyboard)}>
-            <Button
-              type="button"
-              variant={effectiveCreationBlocked ? 'primary' : 'secondary'}
-              {...stylex.props(styles.action)}
-              onClick={() => handleClose(false)}
+          {created ? null : (
+            <div
+              {...stylex.props(sheetSurface.footer, sheetSurface.footerPadKeyboard, styles.answers)}
             >
-              {effectiveCreationBlocked ? t('common.close', 'Close') : t('common.cancel', 'Cancel')}
-            </Button>
-            {effectiveCreationAvailable ? (
-              <Button
-                type="button"
-                {...stylex.props(styles.action)}
-                onClick={() => void handleSubmit()}
-                disabled={!canSubmit}
-              >
-                {creating
-                  ? encrypted
-                    ? t('e2ee.create.creating')
-                    : t('common.creating', 'Creating...')
-                  : t('common.create', 'Create')}
-              </Button>
-            ) : null}
-          </div>
+              {effectiveCreationAvailable ? (
+                <Button
+                  type="button"
+                  size="large"
+                  xstyle={styles.submit}
+                  onClick={() => void handleSubmit()}
+                  disabled={!canSubmit}
+                >
+                  <span {...stylex.props(styles.truncate)}>
+                    {creating
+                      ? encrypted && !resumingRequestId && !deletingRequestId
+                        ? t('e2ee.create.creating', { workspace: trimmedName })
+                        : t('common.creating', 'Creating...')
+                      : trimmedName
+                        ? t('organization.createWorkspaceNamed', { name: trimmedName })
+                        : t('organization.createWorkspace')}
+                  </span>
+                </Button>
+              ) : (
+                <Button
+                  type="button"
+                  size="large"
+                  variant={limitReached ? 'primary' : 'secondary'}
+                  onClick={() => handleClose(false)}
+                >
+                  {t('common.close', 'Close')}
+                </Button>
+              )}
+              {effectiveCreationAvailable && creationEnabled && !encryptionSupported ? (
+                <E2eeGetAppLink />
+              ) : null}
+            </div>
+          )}
         </div>
       </DrawerContent>
     </Drawer>

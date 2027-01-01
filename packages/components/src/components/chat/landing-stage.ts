@@ -6,7 +6,7 @@ import { createContext, useContext, useLayoutEffect, useState, type RefObject } 
  * the group that can change its own height, the home boards, reads it to know how much room the
  * window leaves it. `null` outside a landing (stories, tests): no limit.
  */
-export type LandingStage = { stage: HTMLElement; group: HTMLElement };
+export type LandingStage = { stage: HTMLElement; group: HTMLElement; notices: HTMLElement | null };
 
 export const LandingStageContext = createContext<LandingStage | null>(null);
 
@@ -14,10 +14,9 @@ export const LandingStageContext = createContext<LandingStage | null>(null);
 export const LANDING_STAGE_BREATHING_PX = 24;
 
 /**
- * The height `target` may take without the stage scrolling: the stage's height less everything
- * else in the group. That difference does not depend on `target`'s own height, so a target that
- * resizes itself to fit settles at once instead of chasing its own measurement. `null` without a
- * stage, or before the first measure.
+ * Room left after the rest of the group and the notices below it. Excluding `target`'s own
+ * height lets it resize to fit without chasing its own measurement. `null` without a stage,
+ * or before the first measure.
  */
 export function useLandingRoom(target: RefObject<HTMLElement | null>): number | null {
   const landing = useContext(LandingStageContext);
@@ -28,14 +27,14 @@ export function useLandingRoom(target: RefObject<HTMLElement | null>): number | 
       setRoom(null);
       return undefined;
     }
-    const { stage, group } = landing;
+    const { stage, group, notices } = landing;
     const measure = () => {
       const element = target.current;
       // A target may carry a bottom reserve margin (the home boards); what it reserves is its own,
       // not the rest's.
       const margin = element ? Number.parseFloat(getComputedStyle(element).marginBottom) || 0 : 0;
       const own = (element?.offsetHeight ?? 0) + margin;
-      const rest = group.offsetHeight - own;
+      const rest = group.offsetHeight - own + (notices?.offsetHeight ?? 0);
       setRoom(Math.max(0, stage.clientHeight - rest - LANDING_STAGE_BREATHING_PX));
     };
     measure();
@@ -43,6 +42,7 @@ export function useLandingRoom(target: RefObject<HTMLElement | null>): number | 
     const observer = new ResizeObserver(measure);
     observer.observe(stage);
     observer.observe(group);
+    if (notices) observer.observe(notices);
     return () => observer.disconnect();
   }, [landing, target]);
 

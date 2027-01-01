@@ -4,7 +4,7 @@ import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useAtomValue } from 'jotai';
 import { workspaceContentModeAtom } from '../atoms/workspace-content-mode';
-import { runtimeAtom } from '../atoms/runtime';
+import { runtimeAtom, workspaceRuntimeInitFailureAtom } from '../atoms/runtime';
 import { useOrganization } from '@/hooks/useOrganization';
 import { useStableSession } from '@/hooks/useStableSession';
 import { useCloudQuery } from '@lody/platform/react';
@@ -205,6 +205,14 @@ function CloudWorkspaceGuardRoute() {
   });
   const [sessionSettled, setSessionSettled] = useState(!isPending);
   const preferredWorkspaceSlug = readPreferredWorkspaceSlug();
+  const mode = useAtomValue(workspaceContentModeAtom);
+  const runtime = useAtomValue(runtimeAtom);
+  const failure = useAtomValue(workspaceRuntimeInitFailureAtom);
+  /** It was open here, or this device just lost its access to it. */
+  const openedEncrypted =
+    isAdmittedEncryptedWorkspace(workspaceName, mode, runtime) ||
+    (failure?.workspaceSlug === workspaceName &&
+      ['e2ee_member_removed', 'e2ee_device_revoked'].includes(failure.errorType));
 
   useEffect(() => {
     if (!isPending) setSessionSettled(true);
@@ -228,6 +236,9 @@ function CloudWorkspaceGuardRoute() {
        is what keeps a stale org list from bouncing between two denied
        workspaces forever — see `resolveWorkspaceAccessDeniedFallback`. */
     recordWorkspaceAccessDenied(workspaceName);
+    // Nobody leaves an encrypted workspace by themselves: say why it closed before moving on.
+    if (openedEncrypted && access?.status === 'not_member')
+      return <WorkspaceAdmissionGate workspaceName={workspaceName} removed />;
     const fallback = resolveWorkspaceAccessDeniedFallback({
       workspaceName,
       organizations,

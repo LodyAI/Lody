@@ -14,9 +14,16 @@ const passkeys = (state: RecoveryPasskeys): RecoveryPasskeys => ({
 const replacementOutcome = (
   result:
     | { readonly outcome: 'cancelled' }
-    | { readonly outcome: string; readonly workspace?: string; readonly step?: 'setup' | 'revoke' }
+    | {
+        readonly outcome: string;
+        readonly proven?: readonly string[];
+        readonly workspace?: string;
+        readonly step?: 'setup' | 'revoke';
+      }
 ): RecoveryCancelled | RecoveryReplacementResult => {
   if (result.outcome === 'cancelled') return { outcome: 'cancelled' };
+  if (result.outcome === 'Committed' && result.proven)
+    return { outcome: result.outcome, proven: result.proven };
   return result.outcome === 'Pending'
     ? {
         outcome: result.outcome,

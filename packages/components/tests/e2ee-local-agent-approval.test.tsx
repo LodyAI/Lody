@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
-import { act } from 'react';
+import { getDefaultStore } from 'jotai';
+import { localAgentStartAtom } from '../src/atoms/local-agent-start';
+import { act, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { E2eeWorkspaceRuntime } from '@lody/platform';
@@ -7,13 +9,16 @@ import {
   E2eeLocalAgentApproval,
   LOCAL_AGENT_RECHECK_DELAYS_MS,
   LOCAL_AGENT_STEP_DEADLINE_MS,
-  localAgentRunsWorkspace,
 } from '../src/components/e2ee-local-agent-approval';
+import { localAgentRunsWorkspace } from '../src/lib/local-agent-runs-workspace';
 import type { ElectronCliState } from '@lody/shared';
 import type { RemoteMachineStatusV2 } from '@lody/shared/e2ee-remote-pairing';
 import { createTestI18n, withTestI18n } from './test-i18n';
 
 const testI18n = createTestI18n({ keyLabels: true });
+
+/** What the composer is told while the offer is on screen. */
+const told = () => getDefaultStore().get(localAgentStartAtom);
 
 describe('local encrypted agent approval', () => {
   let root: Root;
@@ -56,18 +61,30 @@ describe('local encrypted agent approval', () => {
   afterEach(async () => {
     await act(async () => root.unmount());
     container.remove();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
   });
-  const render = (enabled = true, localAgentRunning: boolean | null = false, askNow = false) =>
+  /** What the last render handed over: `undefined` while it is not known yet. */
+  let offer: ReactNode;
+  const place = (row: ReactNode) => (offer = row);
+  const render = (
+    enabled: boolean | null = true,
+    localAgentRunning: boolean | null = false,
+    askNow = false
+  ) =>
     act(async () =>
       root.render(
         withTestI18n(
           <E2eeLocalAgentApproval
             workspaceId="workspace"
+            workspaceName="Acme"
             runtime={runtime}
             enabled={enabled}
             localAgentRunning={localAgentRunning}
             askNow={askNow}
-          />,
+          >
+            {place}
+          </E2eeLocalAgentApproval>,
           testI18n
         )
       )
@@ -126,6 +143,7 @@ describe('local encrypted agent approval', () => {
       throw new Error('wrong recovery scope');
     };
     await render();
+    expect(container.textContent).toContain('e2ee.localAgent.checkFailed');
     expect(container.textContent).toContain('e2ee.identity.resetWorkspace');
     expect(container.textContent).not.toContain('e2ee.identity.resetMachine');
     await click('e2ee.identity.resetWorkspace');
@@ -203,8 +221,13 @@ describe('local encrypted agent approval', () => {
     expect(prepared).toBe(false);
   });
   it('waits for the local agent state before offering enablement', async () => {
+    // Not "nothing to offer": what is shown next to it has to wait, too.
+    await render(null, false);
+    expect(offer).toBeUndefined();
     await render(true, null);
-    expect(container.textContent).toBe('');
+    expect(offer).toBeUndefined();
+    await render(false, null);
+    expect(offer).toBeNull();
     await render(true, false);
     expect(container.textContent).toContain('e2ee.localAgent.enable');
     expect(prepared).toBe(false);
@@ -228,7 +251,7 @@ describe('local encrypted agent approval', () => {
       await render();
       await click('e2ee.localAgent.enable');
       await click('e2ee.localAgent.allow');
-      expect(container.textContent).toContain('e2ee.localAgent.waiting');
+      expect(container.textContent).toContain('e2ee.localAgent.starting');
       await render(true, true);
       expect(container.textContent).toBe('');
       for (const delay of LOCAL_AGENT_RECHECK_DELAYS_MS)
@@ -253,12 +276,12 @@ describe('local encrypted agent approval', () => {
     };
     await render();
     await click('e2ee.localAgent.enable');
-    expect(container.textContent).toContain('e2ee.localAgent.preparationPending');
+    expect(container.querySelector('[role="status"]')?.textContent).toBe('e2ee.localAgent.pending');
     expect(container.querySelector('[role="alert"]')).toBeNull();
     expect(admitted).toBe(false);
     runtime.prepareLocalAgent = prepare;
     await render();
-    await click('common.tryAgain');
+    await click('e2ee.lostAccess.retry');
     expect(document.querySelector('[role="alertdialog"]')).not.toBeNull();
     expect(admitted).toBe(false);
     await click('e2ee.localAgent.allow');
@@ -266,34 +289,43 @@ describe('local encrypted agent approval', () => {
     expect(container.textContent).toBe('');
   });
   it('asks again when a lost CLI identity starts a new session after approval', async () => {
+    vi.useFakeTimers();
     ready = false;
     await render();
     await click('e2ee.localAgent.enable');
     await click('e2ee.localAgent.allow');
     session = 'replacement-session';
     admitted = false;
-    await click('common.tryAgain');
+    await act(async () => vi.advanceTimersByTime(LOCAL_AGENT_RECHECK_DELAYS_MS[0]!));
     expect(admitted).toBe(false);
     expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain(
-      'e2ee.localAgent.fileProtection'
+      'e2ee.localAgent.keysInFile'
     );
     ready = true;
     await click('e2ee.localAgent.allow');
     expect(admitted).toBe(true);
     expect(container.textContent).toBe('');
   });
-  it('requires explicit approval and discloses file protection before admitting', async () => {
-    await render();
-    expect(prepared).toBe(false);
-    await click('e2ee.localAgent.enable');
-    expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain(
-      'e2ee.localAgent.fileProtection'
-    );
-    expect(admitted).toBe(false);
-    await click('e2ee.localAgent.allow');
-    expect(admitted).toBe(true);
-    expect(container.textContent).toBe('');
-  });
+  it.each([
+    ['file', 'keysInFile', 'keysInSystem'],
+    ['os-keystore', 'keysInSystem', 'keysInFile'],
+  ] as const)(
+    'discloses access and %s protection before admitting',
+    async (mode, shown, hidden) => {
+      protection = mode;
+      await render();
+      expect(prepared).toBe(false);
+      await click('e2ee.localAgent.enable');
+      const confirmation = document.querySelector('[role="alertdialog"]')?.textContent;
+      expect(confirmation).toContain('e2ee.localAgent.confirmHelp');
+      expect(confirmation).toContain(`e2ee.localAgent.${shown}`);
+      expect(confirmation).not.toContain(`e2ee.localAgent.${hidden}`);
+      expect(admitted).toBe(false);
+      await click('e2ee.localAgent.allow');
+      expect(admitted).toBe(true);
+      expect(container.textContent).toBe('');
+    }
+  );
   it('asks by itself during a move, once, and leaves consent to the user', async () => {
     await render(true, null, true);
     expect(prepared).toBe(false);
@@ -323,19 +355,23 @@ describe('local encrypted agent approval', () => {
     expect(document.querySelector('[role="alertdialog"]')).toBeNull();
   });
   it('retains a successful admission while waiting and retries activation without asking again', async () => {
+    vi.useFakeTimers();
     ready = false;
     await render();
     await click('e2ee.localAgent.enable');
     await click('e2ee.localAgent.allow');
     expect(admitted).toBe(true);
-    expect(container.textContent).toContain('e2ee.localAgent.waiting');
+    expect(container.textContent).toContain('e2ee.localAgent.starting');
+    // A check that fails is no slow start: it can be retried at once.
     admissionFails = true;
-    await click('common.tryAgain');
-    expect(container.textContent).toContain('e2ee.localAgent.admittedRetry');
+    await act(async () => vi.advanceTimersByTime(LOCAL_AGENT_RECHECK_DELAYS_MS[0]!));
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe('e2ee.localAgent.failed');
+    await click('e2ee.lostAccess.retry');
+    expect(container.textContent).toContain('e2ee.localAgent.stillNot');
     expect(admitted).toBe(true);
     admissionFails = false;
     ready = true;
-    await click('common.tryAgain');
+    await click('e2ee.lostAccess.retry');
     expect(container.textContent).toBe('');
     expect(document.querySelector('[role="alertdialog"]')).toBeNull();
   });
@@ -344,10 +380,10 @@ describe('local encrypted agent approval', () => {
     await render();
     await click('e2ee.localAgent.enable');
     await click('e2ee.localAgent.allow');
-    expect(container.textContent).toContain('e2ee.localAgent.approvedRetry');
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe('e2ee.localAgent.failed');
     expect(admitted).toBe(false);
     admissionFails = false;
-    await click('common.tryAgain');
+    await click('e2ee.lostAccess.retry');
     expect(admitted).toBe(true);
     expect(container.textContent).toBe('');
   });
@@ -373,7 +409,7 @@ describe('local encrypted agent approval', () => {
       await render();
       await click('e2ee.localAgent.enable');
       await click('e2ee.localAgent.allow');
-      expect(container.textContent).toContain('e2ee.localAgent.waiting');
+      expect(container.textContent).toContain('e2ee.localAgent.starting');
       ready = true;
       await act(async () => vi.advanceTimersByTime(LOCAL_AGENT_RECHECK_DELAYS_MS[0]!));
       expect(document.querySelector('[role="alertdialog"]')).toBeNull();
@@ -381,6 +417,32 @@ describe('local encrypted agent approval', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('keeps starting when an automatic check cannot reach the host, but shows a damaged identity', async () => {
+    vi.useFakeTimers();
+    ready = false;
+    await render();
+    await click('e2ee.localAgent.enable');
+    await click('e2ee.localAgent.allow');
+    const { status } = runtime;
+    runtime.status = async () => {
+      throw new Error(
+        "Error invoking remote method 'e2ee:status': Error: e2ee_host_operation_failed"
+      );
+    };
+    await act(async () => vi.advanceTimersByTime(LOCAL_AGENT_RECHECK_DELAYS_MS[0]!));
+    expect(container.textContent).toBe('e2ee.localAgent.titlee2ee.localAgent.starting');
+    expect(told()).toEqual({ workspaceId: 'workspace', state: 'starting' });
+    runtime.status = async () => {
+      throw new Error("Error invoking remote method 'e2ee:status': Error: e2ee_corrupt");
+    };
+    await act(async () => vi.advanceTimersByTime(LOCAL_AGENT_RECHECK_DELAYS_MS[1]!));
+    expect(container.textContent).toContain('e2ee.identity.lostTitle');
+    runtime.status = status;
+    ready = true;
+    await click('e2ee.lostAccess.retry');
+    expect(container.textContent).toBe('');
   });
 
   it('moves an unanswered admission to waiting, ignores its late answer, and rejoins it', async () => {
@@ -398,7 +460,10 @@ describe('local encrypted agent approval', () => {
       expect(container.textContent).toContain('e2ee.localAgent.working');
       await act(async () => vi.advanceTimersByTime(LOCAL_AGENT_STEP_DEADLINE_MS));
       // The button is usable again instead of saying "Preparing…" forever.
-      expect(container.textContent).toContain('common.tryAgain');
+      expect(container.textContent).toContain('e2ee.lostAccess.retry');
+      expect(container.querySelector('[role="status"]')?.textContent).toBe(
+        'e2ee.localAgent.pending'
+      );
       const stale = answer;
       // The automatic check re-prepares the same, already approved session.
       await act(async () => vi.advanceTimersByTime(LOCAL_AGENT_RECHECK_DELAYS_MS[0]!));
@@ -414,10 +479,11 @@ describe('local encrypted agent approval', () => {
     }
   });
 
-  it('stops checking automatically after its bounded rounds and leaves retry to the user', async () => {
+  it('offers no retry while automatic checks remain, then one, and a restart only after it', async () => {
     vi.useFakeTimers();
     try {
       ready = false;
+      const starting = 'e2ee.localAgent.titlee2ee.localAgent.starting';
       let admissions = 0;
       const admitOriginal = runtime.admitLocalAgent!;
       runtime.admitLocalAgent = async (...args) => {
@@ -426,15 +492,32 @@ describe('local encrypted agent approval', () => {
       };
       await render();
       await click('e2ee.localAgent.enable');
+      expect(told()).toBeNull();
       await click('e2ee.localAgent.allow');
-      for (const delay of LOCAL_AGENT_RECHECK_DELAYS_MS)
+      expect(told()).toEqual({ workspaceId: 'workspace', state: 'starting' });
+      // A hidden window pauses the checks; nothing is over yet.
+      const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+      await act(async () => vi.advanceTimersByTime(10 * LOCAL_AGENT_STEP_DEADLINE_MS));
+      expect(admissions).toBe(1);
+      expect(container.textContent).toBe(starting);
+      visibility.mockReturnValue('visible');
+      await act(async () => document.dispatchEvent(new Event('visibilitychange')));
+      for (const delay of LOCAL_AGENT_RECHECK_DELAYS_MS.slice(1)) {
+        expect(container.textContent).toBe(starting);
+        expect(container.querySelector('button')).toBeNull();
         await act(async () => vi.advanceTimersByTime(delay));
+      }
       expect(admissions).toBe(1 + LOCAL_AGENT_RECHECK_DELAYS_MS.length);
       await act(async () => vi.advanceTimersByTime(10 * LOCAL_AGENT_STEP_DEADLINE_MS));
       expect(admissions).toBe(1 + LOCAL_AGENT_RECHECK_DELAYS_MS.length);
-      expect(container.textContent).toContain('e2ee.localAgent.waiting');
+      expect(container.textContent).toContain('e2ee.localAgent.late');
+      expect(container.textContent).not.toContain('e2ee.localAgent.notStarted');
+      expect(told()).toEqual({ workspaceId: 'workspace', state: 'late' });
+      await click('e2ee.action.check');
+      expect(container.textContent).toContain('e2ee.localAgent.notStarted');
+      expect(admissions).toBe(2 + LOCAL_AGENT_RECHECK_DELAYS_MS.length);
       ready = true;
-      await click('common.tryAgain');
+      await click('e2ee.action.check');
       expect(container.textContent).toBe('');
     } finally {
       vi.useRealTimers();
@@ -446,7 +529,7 @@ describe('local encrypted agent approval', () => {
     await render();
     await click('e2ee.localAgent.enable');
     await click('e2ee.localAgent.allow');
-    expect(container.textContent).toContain('e2ee.localAgent.waiting');
+    expect(container.textContent).toContain('e2ee.localAgent.starting');
     admitted = false;
     let admittedOther = false;
     runtime.admitLocalAgent = async () => {
@@ -456,12 +539,21 @@ describe('local encrypted agent approval', () => {
     await act(async () =>
       root.render(
         withTestI18n(
-          <E2eeLocalAgentApproval workspaceId="other" runtime={runtime} enabled />,
+          <E2eeLocalAgentApproval
+            workspaceId="other"
+            workspaceName="Other"
+            runtime={runtime}
+            enabled
+            localAgentRunning={false}
+          >
+            {place}
+          </E2eeLocalAgentApproval>,
           testI18n
         )
       )
     );
     expect(container.textContent).toContain('e2ee.localAgent.enable');
+    expect(told()).toBeNull();
     await click('e2ee.localAgent.enable');
     // The same pairing session id in another workspace still needs its own consent.
     expect(admittedOther).toBe(false);
@@ -484,7 +576,7 @@ describe('local encrypted agent approval', () => {
       expect(document.querySelector('[role="alertdialog"]')).not.toBeNull();
       await click('e2ee.localAgent.allow');
       expect(document.querySelector('[role="alertdialog"]')).toBeNull();
-      expect(container.textContent).toContain('e2ee.localAgent.waiting');
+      expect(container.textContent).toContain('e2ee.localAgent.starting');
       // Main rotates pairingSessionId after settling admission while machine activation finishes.
       session = 'rotated-settled-session';
       ready = true;
