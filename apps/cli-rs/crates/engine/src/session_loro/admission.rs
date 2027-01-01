@@ -4,6 +4,7 @@ use super::{
     roost_read_rpc_turn_lookup,
 };
 use lody_ports::{LoroPendingUserTurn, RpcTurnState};
+use loro_repo_engine::EncryptionPolicy;
 use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -399,7 +400,14 @@ pub(crate) fn read_pending_loro_session_turns(
     let meta =
         Value::Object(read_session_meta_fields(hub, workspace_id, session_id)?.unwrap_or_default());
     if meta["historyBackend"].as_str() == Some("roost") {
-        let cursor_before = super::roost_read_event_cursor(hub, workspace_id, session_id)?;
+        // An encrypted turn can become verified without a new event, so an
+        // empty result there is never reusable.
+        let cacheable = hub.encryption_policy(workspace_id) == EncryptionPolicy::Plaintext;
+        let cursor_before = if cacheable {
+            super::roost_read_event_cursor(hub, workspace_id, session_id)?
+        } else {
+            None
+        };
         let control = super::load_session_doc(hub, workspace_id, session_id)?.1;
         let control_vv = control.oplog_vv().encode();
         if let Some(c) = cursor_before

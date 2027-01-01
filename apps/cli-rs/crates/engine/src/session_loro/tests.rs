@@ -2152,6 +2152,46 @@ mod cases {
     }
 
     #[test]
+    fn roost_empty_pending_cache_is_never_used_for_encrypted_workspaces() {
+        let hub = LoroEngineHub::in_memory(MachineId("m-roost-enc".to_string()));
+        let ws = WorkspaceId("ws-roost-enc".to_string());
+        let sid = "s-roost-enc";
+        write_session_meta_entry(
+            &hub,
+            &ws,
+            sid,
+            true,
+            &BTreeMap::from([("historyBackend".to_string(), json!("roost"))]),
+        )
+        .expect("seed meta");
+        roost_append_raw_entry(
+            &hub,
+            &ws,
+            sid,
+            &json!({ "id": "u-done", "role": "user", "status": "handled", "read": true }),
+        )
+        .expect("seed handled turn");
+        read_pending_loro_session_turns(&hub, &ws, sid).expect("plain read");
+        assert_eq!(hub.roost_empty_pending.len(), 1);
+
+        // A verified turn may appear here without a new event or metadata change.
+        hub.record_declarative_keyring_v0(
+            &ws,
+            [1; 32],
+            [2; 32],
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+        roost_test_take_projection_count();
+        for _ in 0..2 {
+            read_pending_loro_session_turns(&hub, &ws, sid).expect("encrypted read");
+            assert_eq!(roost_test_take_projection_count(), 1);
+        }
+        assert_eq!(hub.roost_empty_pending.len(), 0);
+    }
+
+    #[test]
     fn roost_empty_pending_cache_skips_idle_and_invalidates_on_every_wake() {
         let dir = tempfile::tempdir().expect("tempdir");
         let ws = WorkspaceId("ws-roost-idle".to_string());
