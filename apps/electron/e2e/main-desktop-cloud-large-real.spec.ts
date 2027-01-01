@@ -488,10 +488,29 @@ test('large real workspace benchmark: 2000 content-rich sessions (1000 roost + 1
     'utf8'
   )
 
+  const sendTraceEvents: Array<{ t: number; method: string; url: string; port: number }> = []
+  let activeSendWallStart: number | null = null
+  const riverrunPort = Number(new URL(server.riverrunOrigin).port)
+  const internalPort = Number(new URL(url).port)
   const requests = channel('http.server.request.start')
   const observe = (event: unknown) => {
     const { request, response } = event as { request: IncomingMessage; response: ServerResponse }
-    if (request.socket.localPort !== Number(new URL(url).port)) return
+    const localPort = request.socket.localPort ?? 0
+    if (
+      activeSendWallStart !== null &&
+      (localPort === internalPort || localPort === riverrunPort)
+    ) {
+      const reqUrl = request.url ?? ''
+      if (!reqUrl.includes('/health') && !reqUrl.includes('/metrics')) {
+        sendTraceEvents.push({
+          t: Date.now() - activeSendWallStart,
+          method: request.method ?? '?',
+          url: reqUrl.slice(0, 140),
+          port: localPort
+        })
+      }
+    }
+    if (localPort !== internalPort) return
     if (request.headers.origin === 'null' || request.headers.origin === 'file://') {
       response.setHeader('Access-Control-Allow-Origin', request.headers.origin)
       response.setHeader('Access-Control-Allow-Credentials', 'true')
@@ -968,42 +987,135 @@ test('large real workspace benchmark: 2000 content-rich sessions (1000 roost + 1
     const sendBubbleMs: number[] = []
     const sendSubmitMs: number[] = []
     const firstReplyMs: number[] = []
+    const firstReplyBreakdowns: Array<Record<string, unknown>> = []
+    const parseIsoRel = (line: string, startWallMs: number) => {
+      try {
+        const rec = JSON.parse(line) as {
+          timestamp?: string
+          ts?: string
+          target?: string
+          message?: string
+          method?: string
+          duration_ms?: number
+          fields?: { method?: string; duration_ms?: number; elapsed_ms?: number }
+        }
+        const rawTs = rec.timestamp ?? rec.ts
+        const t = typeof rawTs === 'string' ? Date.parse(rawTs) - startWallMs : null
+        const fields = rec.fields ?? {}
+        const method =
+          typeof rec.method === 'string'
+            ? rec.method
+            : typeof fields.method === 'string'
+              ? fields.method
+              : undefined
+        const durationMs =
+          typeof rec.duration_ms === 'number'
+            ? rec.duration_ms
+            : typeof fields.duration_ms === 'number'
+              ? fields.duration_ms
+              : typeof fields.elapsed_ms === 'number'
+                ? fields.elapsed_ms
+                : undefined
+        return { t, target: rec.target, message: rec.message, method, durationMs }
+      } catch {
+        return null
+      }
+    }
+    const readAcpLines = async () =>
+      existsSync(server.acpEventLogPath)
+        ? (await readFile(server.acpEventLogPath, 'utf8').catch(() => ''))
+            .split('\n')
+            .filter(Boolean)
+        : []
     const sendOne = async (tag: string) => {
       const composer = page!.locator(COMPOSER_SELECTOR).first()
       const sendButton = page!.getByTestId('composer-send')
       const stopButton = page!.getByTestId('composer-stop')
       const traceBefore = (await readDaemonTrace(dataDir)).length
+      const remoteTraceBefore = (await readDaemonTrace(server.dataDir)).length
+      const acpBefore = (await readAcpLines()).length
       const token = `${tag}-${randomUUID().slice(0, 8)}`
       await composer.fill(`[MARK:${token}]`)
       await expect(sendButton).toBeEnabled({ timeout: 20000 })
+      sendTraceEvents.length = 0
+      const clickWallMs = Date.now()
+      activeSendWallStart = clickWallMs
       const clickAt = performance.now()
-      await sendButton.click()
-      await expect(viewport.getByText(`[MARK:${token}]`, { exact: false }).first()).toBeVisible({
-        timeout: 30000
-      })
-      const bubble = Math.round(performance.now() - clickAt)
-      await expect(
-        viewport.getByText(`Echo: [MARK:${token}]`, { exact: false }).first()
-      ).toBeVisible({
-        timeout: 60000
-      })
-      const reply = Math.round(performance.now() - clickAt)
-      await expect(stopButton).toBeHidden({ timeout: 30000 })
+      let bubble = -1
+      let reply = -1
+      let stopHidden = -1
+      try {
+        await sendButton.click()
+        await expect(viewport.getByText(`[MARK:${token}]`, { exact: false }).first()).toBeVisible({
+          timeout: 30000
+        })
+        bubble = Math.round(performance.now() - clickAt)
+        await expect(
+          viewport.getByText(`Echo: [MARK:${token}]`, { exact: false }).first()
+        ).toBeVisible({
+          timeout: 60000
+        })
+        reply = Math.round(performance.now() - clickAt)
+        await expect(stopButton).toBeHidden({ timeout: 30000 })
+        stopHidden = Math.round(performance.now() - clickAt)
+      } finally {
+        activeSendWallStart = null
+      }
       const sendTrace = (await readDaemonTrace(dataDir)).slice(traceBefore)
+      const remoteTrace = (await readDaemonTrace(server.dataDir)).slice(remoteTraceBefore)
+      const acpDelta = (await readAcpLines()).slice(acpBefore)
       const submits = parseRpcCompleted(sendTrace).filter(
         (e) => e.method === 'input/submit' && e.durationMs !== null
       )
       const submit = submits.length > 0 ? Math.max(...submits.map((r) => r.durationMs!)) : -1
-      return { bubble, submit, reply }
+      const parsedDesktop = sendTrace
+        .map((l) => parseIsoRel(l, clickWallMs))
+        .filter((e): e is NonNullable<typeof e> => e !== null)
+      const submitEvent = parsedDesktop.find((e) => e.method === 'input/submit')
+      const interestingDesktop = parsedDesktop
+        .filter(
+          (e) =>
+            e.method === 'input/submit' ||
+            e.target?.includes('roost') ||
+            e.target?.includes('loro_repo') ||
+            (e.durationMs ?? 0) >= 20
+        )
+        .slice(0, 30)
+      const interestingRemote = remoteTrace
+        .map((l) => parseIsoRel(l, clickWallMs))
+        .filter((e): e is NonNullable<typeof e> => e !== null)
+        .slice(0, 30)
+      const breakdown = {
+        tag,
+        bubbleMs: bubble,
+        submitDurationMs: submit,
+        submitReturnRelMs: submitEvent?.t ?? null,
+        replyVisibleMs: reply,
+        stopHiddenMs: stopHidden,
+        scriptedAcpFixedDelayMs: 0,
+        httpEventCount: sendTraceEvents.length,
+        httpEvents: sendTraceEvents.slice(0, 40),
+        desktopTraceCount: sendTrace.length,
+        desktopEvents: interestingDesktop,
+        remoteTraceCount: remoteTrace.length,
+        remoteEvents: interestingRemote,
+        acpEvents: acpDelta.slice(0, 10)
+      }
+      return { bubble, submit, reply, breakdown }
     }
     await sendOne('warmup')
     for (let i = 0; i < SAMPLES; i += 1) {
       try {
         const r = await sendOne(`real-${i}`)
-        console.log(`[real-bench] send[${i}]:`, JSON.stringify(r))
+        console.log(
+          `[real-bench] send[${i}]:`,
+          JSON.stringify({ bubble: r.bubble, submit: r.submit, reply: r.reply })
+        )
+        console.log(`[real-bench] send[${i}] breakdown:`, JSON.stringify(r.breakdown))
         sendBubbleMs.push(r.bubble)
         sendSubmitMs.push(r.submit)
         firstReplyMs.push(r.reply)
+        firstReplyBreakdowns.push(r.breakdown)
       } catch (err) {
         const tail = (await readDaemonTrace(dataDir)).slice(-20)
         console.log(
@@ -1017,6 +1129,8 @@ test('large real workspace benchmark: 2000 content-rich sessions (1000 roost + 1
     report.sendBubbleMs = summarize(sendBubbleMs)
     report.sendSubmitMs = summarize(sendSubmitMs)
     report.firstReplyMs = summarize(firstReplyMs)
+    report.firstReplyBreakdowns = firstReplyBreakdowns
+    report.scriptedAcpFixedDelayMs = 0
     console.log(
       '[real-bench] send:',
       JSON.stringify({
@@ -1096,16 +1210,12 @@ test('large real workspace benchmark: 2000 content-rich sessions (1000 roost + 1
         ftsInitialHit = true
         break
       }
-      await page!.waitForTimeout(2000)
-      // Re-trigger query in case CommandPalette only refreshes status while dialog stays open.
-      await ftsInput.fill('')
-      await ftsInput.fill(seeded.searchNeedles.roostRecentNeedle)
-      await page!.waitForTimeout(500)
+      await page!.waitForTimeout(1000)
     }
     const ftsInitialWaitMs = Math.round(performance.now() - ftsStart)
     const settledCoverage = (await coverage.textContent().catch(() => '')) ?? ''
     console.log(
-      `[real-bench] settled search hit=${ftsInitialHit} waitMs=${ftsInitialWaitMs} coverage=${settledCoverage}`
+      `[real-bench] settled search (no re-type) hit=${ftsInitialHit} waitMs=${ftsInitialWaitMs} coverage=${settledCoverage}`
     )
     await page!.keyboard.press('Escape')
     await page!.waitForTimeout(150)
@@ -1187,7 +1297,9 @@ test('large real workspace benchmark: 2000 content-rich sessions (1000 roost + 1
           .catch(() => false)
       ) {
         await renameItem.click()
-        const input = page!.locator('[role="dialog"] input, input[type="text"]').first()
+        const input = page!
+          .locator('[role="dialog"] textarea, [role="dialog"] input, input[type="text"]')
+          .first()
         const nextTitle = `Renamed-${i}`
         if (
           await input
