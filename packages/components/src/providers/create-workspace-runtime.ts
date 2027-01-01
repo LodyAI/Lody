@@ -311,6 +311,11 @@ declare global {
  * runtime must stay framework-agnostic and unit-testable without a client.
  */
 const { formatLoroSyncError } = createLoroSyncErrorTools({ RepoSyncError, RepoTransportError });
+// Reuse module-scoped abort reasons so V8 ErrorStackData on AbortSignal.reason
+// cannot retain disposed createWorkspaceRuntime/RuntimeProvider closures.
+const RUNTIME_DISPOSED_ERROR = new Error('Runtime disposed');
+const RUNTIME_ABORT_REASON = new DOMException('Workspace runtime aborted', 'AbortError');
+const AUTH_SUPERSEDED_ABORT_REASON = new DOMException('Authentication superseded', 'AbortError');
 
 export type WorkspaceRuntimeAnalyticsEvent = {
   name: string;
@@ -4692,7 +4697,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       if (state === 'synced') {
         scheduleStartupAcpCapabilitiesRefresh();
       } else {
-        startupAcpCapabilitiesRefreshAbortController?.abort();
+        startupAcpCapabilitiesRefreshAbortController?.abort(RUNTIME_ABORT_REASON);
         cancelDelayedStartupAcpCapabilitiesRefresh?.();
         cancelDelayedStartupAcpCapabilitiesRefresh = null;
       }
@@ -5732,7 +5737,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   const setAuthToken = async (token: string | null) => {
     if (token !== authToken) streamsV3?.setToken(null);
     const generation = ++authAdmissionGeneration;
-    authAdmissionAbort?.abort(new DOMException('Authentication superseded', 'AbortError'));
+    authAdmissionAbort?.abort(AUTH_SUPERSEDED_ABORT_REASON);
     authAdmissionAbort = null;
     if (token && deps.waitForContentAdmission) {
       const admission = new AbortController();
@@ -7785,7 +7790,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   };
 
   const dispose = () => {
-    legacyBacklogReplay.abort();
+    legacyBacklogReplay.abort(RUNTIME_ABORT_REASON);
     if (disposeAttempt) return disposeAttempt;
     // loro-repo marks itself destroyed before closing its children. A failed
     // terminal destroy has no retry/drain receipt; its later no-op is not proof.
@@ -7829,10 +7834,10 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         notifyAuthTokenWaiters();
         const replicas = [...activeRoostReplicas];
         activeRoostReplicas.clear();
-        sessionReaderAbort.abort();
+        sessionReaderAbort.abort(RUNTIME_ABORT_REASON);
         windowBootstrap?.close();
         sharedWindowDocuments.clear();
-        streamsTokenAbort?.abort();
+        streamsTokenAbort?.abort(RUNTIME_ABORT_REASON);
         await Promise.allSettled([
           ...replicas.map((replica) => replica.close()),
           ...closingRoostReplicas,
@@ -7854,7 +7859,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         cancelDelayedBackgroundSyncStart = null;
         cancelDelayedStartupAcpCapabilitiesRefresh?.();
         cancelDelayedStartupAcpCapabilitiesRefresh = null;
-        startupAcpCapabilitiesRefreshAbortController?.abort();
+        startupAcpCapabilitiesRefreshAbortController?.abort(RUNTIME_ABORT_REASON);
         startupAcpCapabilitiesRefreshAbortController = null;
         startupAcpWindowLockPending = false;
         for (const entry of inFlightAcpCapabilitiesRefreshes.values()) {
@@ -8012,8 +8017,8 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     // disposePromise remains a permanent admission fence between attempts.
     disposePromise = disposeAttempt = attempt;
     // Fence readers before a metadata-ready continuation can win against close.
-    egressAbort.abort(new Error('Runtime disposed'));
-    sessionReaderAbort.abort();
+    egressAbort.abort(RUNTIME_DISPOSED_ERROR);
+    sessionReaderAbort.abort(RUNTIME_ABORT_REASON);
     void attempt.catch(() => {
       if (disposeAttempt === attempt) disposeAttempt = null;
     });

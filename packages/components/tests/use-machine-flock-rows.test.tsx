@@ -34,6 +34,7 @@ import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '../src/atoms/workspace-context';
 import {
   applyRefreshedCapability,
+  releaseMachineFlockRuntimeCaches,
   resyncMachineFlockRows,
   useMachineFlockRows,
   useMachineFlockRowsByMachineIdsState,
@@ -2166,5 +2167,71 @@ describe('Machine Flock Phase 0 optimizations', () => {
     } finally {
       setCanonicalWorkspaceTransportProvider(null);
     }
+  });
+
+  it('evicts cached flock doc handles on release so closed-over repos are not retained or re-cached', async () => {
+    const workspaceId = 'ws-release-cache' as WorkspaceId;
+    const machineId = 'machine-release-cache' as MachineId;
+    const repo = {
+      openFlockDoc: vi.fn(),
+    };
+    const openFlockDoc = repo.openFlockDoc.mockImplementation(async () => ({
+      flock: {
+        getByPath: () => ({
+          data: {
+            v: 1,
+            value: '/released/.lody',
+            updatedAt: 1,
+          },
+        }),
+        keys: () => [serializeMachineFlockKey(machineFlockKeys.dotlodyPath())],
+        subscribe: () => () => {},
+        onChange: () => () => {},
+      },
+      // Mirrors LoroRepo's handle closing over `repo` (the WeakMap key).
+      syncOnce: async () => ({
+        ok: true,
+        repo,
+        outcome: 'no-route' as const,
+        transports: [],
+      }),
+    }));
+    const runtime = {
+      workspaceId,
+      workspaceSlug: 'release-cache',
+      repo,
+    } as unknown as WorkspaceRuntime;
+
+    const store = createStore();
+    store.set(runtimeAtom, runtime);
+
+    const mountProbe = async () => {
+      render(
+        createElement(
+          Provider,
+          { store },
+          createElement(RowsProbe, {
+            machineId,
+            families: ['dotlodyPath'],
+            syncRemote: false,
+            onRows: () => {},
+          })
+        )
+      );
+      await flushMicrotasks();
+      unmountCurrentRoot();
+    };
+
+    await mountProbe();
+    await mountProbe();
+    expect(openFlockDoc).toHaveBeenCalledTimes(1);
+
+    releaseMachineFlockRuntimeCaches(runtime);
+    await mountProbe();
+    expect(openFlockDoc).toHaveBeenCalledTimes(2);
+
+    // Released repos must not re-populate the shared WeakMap cache.
+    await mountProbe();
+    expect(openFlockDoc).toHaveBeenCalledTimes(3);
   });
 });
