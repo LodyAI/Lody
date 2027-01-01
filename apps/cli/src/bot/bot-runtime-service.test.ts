@@ -6,7 +6,6 @@ import {
   buildBotTurnEndDigest,
   createAgentInboxCardDoc,
   getSessionRoomId,
-  resolveBotUnpromptedMessageCap,
   SessionStatusFactory,
   type BotId,
   type MachineId,
@@ -172,14 +171,7 @@ describe('bot and memory prompt bootstrap', () => {
   });
 });
 
-describe('proactivity cap and replaceable turn-end digest', () => {
-  it('bounds unprompted message cap to 1..5 defaulting to 3', () => {
-    expect(resolveBotUnpromptedMessageCap(undefined)).toBe(3);
-    expect(resolveBotUnpromptedMessageCap({ maxUnpromptedMessages: 0 })).toBe(1);
-    expect(resolveBotUnpromptedMessageCap({ maxUnpromptedMessages: 5 })).toBe(5);
-    expect(resolveBotUnpromptedMessageCap({ maxUnpromptedMessages: 9 })).toBe(5);
-  });
-
+describe('replaceable turn-end digest', () => {
   it('builds a compact digest with held-item rollup and replaces previous digest only when changed', async () => {
     const botId = 'bot:primary:ws-digest:alice' as BotId;
     const workspaceId = 'ws-digest' as WorkspaceId;

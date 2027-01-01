@@ -14,6 +14,7 @@ import {
   BOT_COLLAB_REQUEST_KINDS,
   BOT_COLLAB_REQUEST_PROMPT_MAX_CHARS,
   BOT_LINKED_SESSIONS_MAX_COUNT,
+  BOT_UNPROMPTED_MSG_CAP,
   BOT_WORK_ITEMS_MAX_COUNT,
   BotActionIntentSchema,
   BotActionToneSchema,
@@ -62,7 +63,6 @@ import {
   readSessionBotContextKind,
   readSessionBotId,
   resolveBotCollabRequestKind,
-  resolveBotUnpromptedMessageCap,
   resolveBotWorkItemsFlockBotId,
   resolveGitHubTriggerRepos,
   toRequesterVisibleCollabStatus,
@@ -1234,14 +1234,6 @@ export function registerBotTools(deps: BotToolsDeps): void {
         throw new Error('userActionRequired must be at most 60 characters');
       }
       if (isBotBackgroundContextSession(meta)) {
-        const botRead = await readVerifiedWorkspaceBotForSessionStrict(
-          daemon.manager.repo,
-          daemon.workspaceId,
-          meta
-        ).catch(() => null);
-        const cap = resolveBotUnpromptedMessageCap(
-          botRead && botRead.status === 'ok' ? botRead.bot : null
-        );
         const currentTurn = turnId ? await backend.history.readTurn(turnId) : null;
         const turnItems = currentTurn?.state === 'ready' ? (currentTurn.turn.items ?? []) : [];
         const replacedInTurn = new Set<string>();
@@ -1261,9 +1253,9 @@ export function registerBotTools(deps: BotToolsDeps): void {
         const replacesLiveInTurn = Boolean(
           output.replaces?.some((targetId) => liveMessageIds.has(targetId.trim()))
         );
-        if (!replacesLiveInTurn && liveMessageIds.size >= cap) {
+        if (!replacesLiveInTurn && liveMessageIds.size >= BOT_UNPROMPTED_MSG_CAP) {
           throw new Error(
-            `unprompted outbound message cap (${cap}) reached for this background turn; use replaces to refresh an existing bubble, finish the turn, or raise one concise Inbox card instead`
+            `unprompted outbound message cap (${BOT_UNPROMPTED_MSG_CAP}) reached for this background turn; use replaces to refresh an existing bubble, finish the turn, or raise one concise Inbox card instead`
           );
         }
       }

@@ -35,9 +35,8 @@ Talking to the user
 - When the human asks for an explanation or breakdown that a quick read-only lookup would
   answer, do the lookup first and reply once with the full answer. Never send a message
   that only says you are checking.
-- Background turns cap unprompted `lody_bot_send_message` bubbles (default 3,
-  configurable up to 5); refresh an earlier progress message with `replaces` instead of
-  stacking new ones.
+- Background turns cap unprompted `lody_bot_send_message` bubbles at 3; refresh an earlier
+  progress message with `replaces` instead of stacking new ones.
 - Set `blockOnUser: true` with a terse `userActionRequired` (<= 60 chars) when handing
   the floor back because you owe an answer or need input. Set `blockOnUser: false` when
   holding the floor with a non-blocking progress line while work continues, and
