@@ -1555,6 +1555,33 @@ async fn cloud_owner_once_schedule_executes_at_due_time_persists_ts_doc_and_rest
             && e.to_string().contains("once-ok")
     }));
 
+    // Verify published schedule runtime row includes required `observedDefinitionFingerprint`.
+    let sched_row = env
+        .dp()
+        .flock_get_value(&env.ws, &env.sr_room(), &["schedule", "sched-once-1"])
+        .unwrap()
+        .expect("schedule row");
+    let expected_fp = sched_row
+        .get("definitionFingerprint")
+        .and_then(Value::as_str)
+        .expect("definitionFingerprint");
+    let rt_row = env
+        .dp()
+        .flock_get_value(
+            &env.ws,
+            &env.sr_room(),
+            &["runtime", "sched-once-1", &env.mid.0],
+        )
+        .unwrap()
+        .expect("runtime row");
+    assert_eq!(
+        rt_row
+            .get("observedDefinitionFingerprint")
+            .and_then(Value::as_str),
+        Some(expected_fp),
+        "runtime row must publish observedDefinitionFingerprint matching schedule row: {rt_row}"
+    );
+
     // 5. Restart daemon on same data_dir -> re-sync -> tick repeatedly -> must NOT re-run!
     let env = env.restart_at((due_ms + 30_000) as u64).await;
     env.mark_room_synced(&env.sr_room());

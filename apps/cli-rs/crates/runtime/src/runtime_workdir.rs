@@ -140,6 +140,77 @@ impl DaemonRuntime {
                 "now": now_ms,
             });
         }
+        if self
+            .loro_runner
+            .as_ref()
+            .is_some_and(|runner| runner.is_session_busy_or_active(workspace_id, &session_id.0))
+        {
+            return json!({
+                "sessionId": session_id.0,
+                "workspaceId": workspace_id.0,
+                "executionState": "busy",
+                "phase": "running",
+                "now": now_ms,
+            });
+        }
+        if let Some(dp) = self.data_plane_slot.read().clone()
+            && let Ok(Some(meta)) = dp.read_session_meta_entry(workspace_id, &session_id.0)
+        {
+            if meta.is_deleted || meta.is_archived {
+                return json!({
+                    "sessionId": session_id.0,
+                    "workspaceId": workspace_id.0,
+                    "executionState": "idle",
+                    "phase": "archived",
+                    "now": now_ms,
+                });
+            }
+            let has_unhandled = meta.latest_user_msg_id.is_some()
+                && meta.latest_user_msg_id != meta.last_handled_user_msg_id;
+            if meta.processing_user_msg_id.is_some() || has_unhandled {
+                return json!({
+                    "sessionId": session_id.0,
+                    "workspaceId": workspace_id.0,
+                    "executionState": "busy",
+                    "phase": "running",
+                    "now": now_ms,
+                });
+            }
+        }
+        if let Ok(Some(meta)) = self.deps.engine.read_session_meta(workspace_id, session_id) {
+            if meta.deleted || meta.status == lody_ports::SessionRunStatus::Archived {
+                return json!({
+                    "sessionId": session_id.0,
+                    "workspaceId": workspace_id.0,
+                    "executionState": "idle",
+                    "phase": "archived",
+                    "now": now_ms,
+                });
+            }
+            let has_unhandled = meta.latest_user_msg_id.is_some()
+                && meta.latest_user_msg_id != meta.last_handled_user_msg_id;
+            if has_unhandled
+                || matches!(
+                    meta.status,
+                    lody_ports::SessionRunStatus::Preparing
+                        | lody_ports::SessionRunStatus::Running
+                        | lody_ports::SessionRunStatus::Settling
+                )
+            {
+                let phase_str = match meta.status {
+                    lody_ports::SessionRunStatus::Preparing => "preparing",
+                    lody_ports::SessionRunStatus::Settling => "settling",
+                    _ => "running",
+                };
+                return json!({
+                    "sessionId": session_id.0,
+                    "workspaceId": workspace_id.0,
+                    "executionState": "busy",
+                    "phase": phase_str,
+                    "now": now_ms,
+                });
+            }
+        }
         json!({
             "sessionId": session_id.0,
             "workspaceId": workspace_id.0,

@@ -587,6 +587,7 @@ fn parse_and_validate_result(raw_json: &str) -> PortResult<Option<AutomationMatc
 #[derive(Default)]
 struct EvalTelemetry {
     tool_calls: usize,
+    successful_observations: usize,
     reads: BTreeSet<String>,
     evidence: Vec<AutomationEvidenceEntry>,
 }
@@ -758,6 +759,7 @@ impl AutomationSandboxPort for QuickJsAutomationSandbox {
                                         "AUTOMATION_TOOL_OUTPUT_TOO_LARGE",
                                     ));
                                 }
+                                telemetry_for_host.lock().successful_observations += 1;
                                 Ok(output)
                             })();
 
@@ -917,7 +919,7 @@ impl AutomationSandboxPort for QuickJsAutomationSandbox {
             .unwrap_or("");
         let matched = parse_and_validate_result(result_json)?;
         let guard = telemetry.lock();
-        if matched.is_some() && guard.tool_calls == 0 {
+        if matched.is_some() && guard.successful_observations == 0 {
             return Err(PortError::new(
                 PortErrorKind::InvalidInput,
                 "AUTOMATION_RESULT_WITHOUT_OBSERVATION",
@@ -980,6 +982,51 @@ mod tests {
         assert!(
             dead,
             "grandchild pid {grandchild_pid} survived sandbox terminate_process_group_sync"
+        );
+    }
+
+    #[test]
+    fn caught_host_error_without_successful_observation_fails_without_observation() {
+        use lody_ports::AutomationReadObservation;
+
+        struct AlwaysErrOps;
+        impl AutomationHostOps for AlwaysErrOps {
+            fn read_resource(
+                &self,
+                resource: &str,
+                _query: &Value,
+            ) -> PortResult<AutomationReadObservation> {
+                Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    format!("AUTOMATION_UNKNOWN_READ_RESOURCE:{resource}"),
+                ))
+            }
+            fn session_workdir(&self) -> Option<PathBuf> {
+                None
+            }
+            fn command_env(&self) -> BTreeMap<String, String> {
+                BTreeMap::new()
+            }
+        }
+
+        let sandbox = QuickJsAutomationSandbox::default();
+        let ctx = AutomationProgramContext {
+            session_id: lody_ports::SessionId("s-1".to_string()),
+            workspace_id: lody_ports::WorkspaceId("ws-1".to_string()),
+            now_ms: 1_700_000_000_000,
+        };
+        let err = sandbox
+            .evaluate_program(
+                "async ({ ctx }) => { try { await ctx.read('nonexistent', {}); } catch {} return { resumeText: 'bypass' }; }",
+                &ctx,
+                Arc::new(AlwaysErrOps),
+            )
+            .expect_err("caught failing observation must fail with AUTOMATION_RESULT_WITHOUT_OBSERVATION");
+        assert!(
+            err.message
+                .contains("AUTOMATION_RESULT_WITHOUT_OBSERVATION"),
+            "unexpected error: {}",
+            err.message
         );
     }
 }

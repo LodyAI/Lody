@@ -1101,6 +1101,96 @@ pub fn build_sanitized_automation_env(
     env
 }
 
+async fn build_single_session_read_entry(
+    runtime: &DaemonRuntime,
+    workspace_id: &WorkspaceId,
+    session_id: &SessionId,
+    meta_opt: Option<&SessionMetaSnapshot>,
+    now_ms: i64,
+) -> (Value, bool, Option<&'static str>) {
+    let status_json = runtime
+        .build_automation_session_snapshot(workspace_id, session_id, now_ms)
+        .await;
+    let exec_state = status_json
+        .get("executionState")
+        .and_then(Value::as_str)
+        .unwrap_or("idle");
+    let phase_str = status_json
+        .get("phase")
+        .and_then(Value::as_str)
+        .unwrap_or("idle");
+
+    let live_paused = match runtime.session_handle(workspace_id, session_id) {
+        Some(handle) => handle.inspect_inbox_paused().await.unwrap_or(false),
+        None => false,
+    };
+    let dp_opt = runtime.data_plane_slot.read().clone();
+    let dp_meta = dp_opt
+        .as_ref()
+        .and_then(|dp| dp.read_session_meta_entry(workspace_id, &session_id.0).ok())
+        .flatten();
+    let archived = dp_meta
+        .as_ref()
+        .is_some_and(|m| m.is_deleted || m.is_archived)
+        || meta_opt.is_some_and(|m| m.deleted || m.status == SessionRunStatus::Archived);
+    let stopped = live_paused || meta_opt.is_some_and(|m| m.queue_paused);
+    let latest_input = dp_meta
+        .as_ref()
+        .and_then(|m| m.latest_user_msg_id.clone())
+        .or_else(|| {
+            meta_opt
+                .and_then(|m| m.latest_user_msg_id.as_ref())
+                .map(|t| t.0.clone())
+        })
+        .map(Value::String)
+        .unwrap_or(Value::Null);
+    let last_handled = dp_meta
+        .as_ref()
+        .and_then(|m| m.last_handled_user_msg_id.clone())
+        .or_else(|| {
+            meta_opt
+                .and_then(|m| m.last_handled_user_msg_id.as_ref())
+                .map(|t| t.0.clone())
+        })
+        .map(Value::String)
+        .unwrap_or(Value::Null);
+
+    let session_read = json!({
+        "id": session_id.0,
+        "latestInputId": latest_input,
+        "lastHandledInputId": last_handled,
+        "archived": archived,
+        "stopped": stopped,
+        "executionState": exec_state,
+        "phase": phase_str,
+    });
+
+    if exec_state != "idle" {
+        return (session_read, false, Some("session_work_active"));
+    }
+    if dp_meta.as_ref().is_some_and(|m| {
+        !m.is_deleted
+            && !m.is_archived
+            && (m.processing_user_msg_id.is_some()
+                || (m.latest_user_msg_id.is_some()
+                    && m.latest_user_msg_id != m.last_handled_user_msg_id))
+    }) {
+        return (session_read, false, Some("input_pending"));
+    }
+    let mq_pending = !stopped
+        && dp_opt.as_ref().is_some_and(|dp| {
+            dp.read_loro_session_mq_entries(workspace_id, &session_id.0)
+                .ok()
+                .is_some_and(|entries| !entries.is_empty())
+        });
+    let queued_pending =
+        mq_pending || meta_opt.is_some_and(|m| !m.queue_paused && m.queued_count > 0);
+    if queued_pending {
+        return (session_read, false, Some("queue_pending"));
+    }
+    (session_read, true, None)
+}
+
 async fn build_session_read_views(
     runtime: &DaemonRuntime,
     workspace_id: &WorkspaceId,
@@ -1121,70 +1211,121 @@ async fn build_session_read_views(
     {
         meta.linked_pull_requests = links;
     }
-    let status_json = runtime
-        .build_automation_session_snapshot(workspace_id, session_id, now_ms)
-        .await;
-    let exec_state = status_json
-        .get("executionState")
-        .and_then(Value::as_str)
-        .unwrap_or("idle");
-    let phase_str = status_json
-        .get("phase")
-        .and_then(Value::as_str)
-        .unwrap_or("idle");
-
-    let live_paused = match runtime.session_handle(workspace_id, session_id) {
-        Some(handle) => handle.inspect_inbox_paused().await.unwrap_or(false),
-        None => false,
-    };
-    let archived = meta_opt
-        .as_ref()
-        .is_some_and(|m| m.deleted || m.status == SessionRunStatus::Archived);
-    let stopped = live_paused || meta_opt.as_ref().is_some_and(|m| m.queue_paused);
-    let latest_input = meta_opt
-        .as_ref()
-        .and_then(|m| m.latest_user_msg_id.as_ref())
-        .map(|t| Value::String(t.0.clone()))
-        .unwrap_or(Value::Null);
-    let last_handled = meta_opt
-        .as_ref()
-        .and_then(|m| m.last_handled_user_msg_id.as_ref())
-        .map(|t| Value::String(t.0.clone()))
-        .unwrap_or(Value::Null);
-
-    let session_read = json!({
-        "id": session_id.0,
-        "latestInputId": latest_input,
-        "lastHandledInputId": last_handled,
-        "archived": archived,
-        "stopped": stopped,
-        "executionState": exec_state,
-        "phase": phase_str,
-    });
 
     let root_id = meta_opt
         .as_ref()
         .map(|m| m.root_session_id.0.clone())
         .unwrap_or_else(|| session_id.0.clone());
-    let queued_pending = meta_opt
-        .as_ref()
-        .is_some_and(|m| !m.queue_paused && m.queued_count > 0);
-    let settled = exec_state == "idle" && !queued_pending;
+
+    let (session_read, self_settled, self_reason) = build_single_session_read_entry(
+        runtime,
+        workspace_id,
+        session_id,
+        meta_opt.as_ref(),
+        now_ms,
+    )
+    .await;
+
+    // Collect all active owned sessions belonging to this session group/tree (root + descendant Tabs/sub-sessions).
+    let mut group_member_ids: Vec<SessionId> = vec![session_id.clone()];
+    let mut seen_ids: HashSet<String> = HashSet::from([session_id.0.clone()]);
+    if seen_ids.insert(root_id.clone()) {
+        group_member_ids.push(SessionId(root_id.clone()));
+    }
+    if let Some(dp) = runtime.data_plane_slot.read().clone()
+        && let Ok(scan) =
+            dp.scan_machine_session_lifecycle(workspace_id, &runtime.deps.machine_id.0)
+    {
+        let mut by_parent: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for info in &scan.active {
+            if info.is_deleted || info.is_archived {
+                continue;
+            }
+            if let Some(parent_id) = info
+                .parent_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                by_parent
+                    .entry(parent_id)
+                    .or_default()
+                    .push(info.session_id.as_str());
+            }
+        }
+        let mut queue = vec![root_id.as_str()];
+        let mut visited = HashSet::from([root_id.as_str()]);
+        while let Some(parent) = queue.pop() {
+            if let Some(mut children) = by_parent.remove(parent) {
+                children.sort_unstable();
+                for child_id in children {
+                    if visited.insert(child_id) {
+                        if seen_ids.insert(child_id.to_string()) {
+                            group_member_ids.push(SessionId(child_id.to_string()));
+                        }
+                        queue.push(child_id);
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(all_metas) = runtime.deps.engine.list_session_metas(workspace_id) {
+        for m in all_metas {
+            if !m.deleted
+                && m.status != SessionRunStatus::Archived
+                && m.owner_machine_id == runtime.deps.machine_id
+                && m.root_session_id.0 == root_id
+                && seen_ids.insert(m.session_id.0.clone())
+            {
+                group_member_ids.push(m.session_id);
+            }
+        }
+    }
+
+    let mut sessions_json = vec![session_read.clone()];
+    let mut settled = self_settled;
+    let mut block_reason = self_reason;
+    for member_sid in group_member_ids.into_iter().skip(1) {
+        let member_meta = runtime
+            .deps
+            .engine
+            .read_session_meta(workspace_id, &member_sid)
+            .ok()
+            .flatten();
+        let (member_json, member_settled, member_reason) = build_single_session_read_entry(
+            runtime,
+            workspace_id,
+            &member_sid,
+            member_meta.as_ref(),
+            now_ms,
+        )
+        .await;
+        if !member_settled && settled {
+            settled = false;
+            block_reason = member_reason;
+        }
+        sessions_json.push(member_json);
+    }
+
     let mut group_obj = serde_json::Map::new();
+    group_obj.insert(
+        "value".to_string(),
+        Value::String(if settled { "yes" } else { "no" }.to_string()),
+    );
+    group_obj.insert(
+        "reason".to_string(),
+        Value::String(
+            if settled {
+                "group_settled"
+            } else {
+                block_reason.unwrap_or("session_work_active")
+            }
+            .to_string(),
+        ),
+    );
     group_obj.insert("rootSessionId".to_string(), Value::String(root_id));
     group_obj.insert("settled".to_string(), Value::Bool(settled));
-    if !settled {
-        let reason = if exec_state != "idle" {
-            "turn_running"
-        } else {
-            "queued_input_pending"
-        };
-        group_obj.insert("reason".to_string(), Value::String(reason.to_string()));
-    }
-    group_obj.insert(
-        "sessions".to_string(),
-        Value::Array(vec![session_read.clone()]),
-    );
+    group_obj.insert("sessions".to_string(), Value::Array(sessions_json));
 
     (meta_opt, session_read, Value::Object(group_obj))
 }
@@ -1808,5 +1949,109 @@ mod tests {
             !registry.is_live("wait-1"),
             "matching generation cleanup must remove finished run"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_group_read_returns_condition_observation_and_tracks_busy_child_tab() {
+        use lody_engine::{LoroEngineHub, RepoEngineClient};
+        use lody_ports::{
+            DataPlaneSyncPort, EnginePort, MachineId, SessionMetaSnapshot, SessionRunStatus,
+            TurnId, UserId,
+        };
+        use std::collections::BTreeMap;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mid = MachineId("m-auto-group".to_string());
+        let ws = WorkspaceId("ws-auto-group".to_string());
+        let uid = UserId("u-auto-group".to_string());
+        let parent = SessionId("s-parent".to_string());
+        let child = SessionId("s-child-tab".to_string());
+
+        let hub = LoroEngineHub::in_memory(mid.clone());
+        let engine = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
+
+        // Seed parent (idle) and child Tab (processing a turn -> busy).
+        for (sid, root, latest, handled) in [
+            (&parent, &parent, Some("t-p1"), Some("t-p1")),
+            (&child, &parent, Some("t-c1"), None),
+        ] {
+            engine
+                .upsert_session_meta(&SessionMetaSnapshot {
+                    workspace_id: ws.clone(),
+                    session_id: sid.clone(),
+                    root_session_id: root.clone(),
+                    owner_user_id: uid.clone(),
+                    owner_machine_id: mid.clone(),
+                    deleted: false,
+                    local_project_id: None,
+                    base_branch: None,
+                    title: None,
+                    status: SessionRunStatus::Idle,
+                    queue_paused: false,
+                    queued_count: 0,
+                    agent_config_id: None,
+                    agent_config_fingerprint: None,
+                    latest_user_msg_id: latest.map(|s| TurnId(s.to_string())),
+                    last_handled_user_msg_id: handled.map(|s| TurnId(s.to_string())),
+                    linked_pull_requests: Vec::new(),
+                })
+                .unwrap();
+        }
+        let mut child_fields = BTreeMap::new();
+        child_fields.insert("parentId".to_string(), json!(parent.0));
+        child_fields.insert("processingUserMsgId".to_string(), json!("t-c1"));
+        hub.update_loro_session_meta_fields(&ws, &child.0, &child_fields)
+            .unwrap();
+
+        let runtime = DaemonRuntime::with_settling_timeout(
+            DaemonDependencies {
+                default_cwd: temp.path().to_path_buf(),
+                engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
+                ..crate::test_support::noop_deps(mid.clone())
+            },
+            Duration::from_millis(50),
+        );
+        *runtime.data_plane_slot.write() = Some(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+
+        // 1. While child tab is processing t-c1, parent's session.group MUST report value="no".
+        let (_, _, group_busy) = build_session_read_views(&runtime, &ws, &parent, 1_000).await;
+        assert_eq!(
+            group_busy.get("value").and_then(Value::as_str),
+            Some("no"),
+            "session.group must return ConditionObservation value='no' while child tab is busy: {group_busy}"
+        );
+        assert_eq!(
+            group_busy.get("settled").and_then(Value::as_bool),
+            Some(false)
+        );
+
+        // Direct snapshot of child must also report executionState="busy" without a legacy actor handle.
+        let child_snap = runtime
+            .build_automation_session_snapshot(&ws, &child, 1_000)
+            .await;
+        assert_eq!(
+            child_snap.get("executionState").and_then(Value::as_str),
+            Some("busy"),
+            "child session with active processingUserMsgId must report busy: {child_snap}"
+        );
+
+        // 2. Once child tab completes t-c1, session.group MUST report value="yes" & settled=true.
+        let mut child_done = BTreeMap::new();
+        child_done.insert("processingUserMsgId".to_string(), Value::Null);
+        child_done.insert("lastHandledUserMsgId".to_string(), json!("t-c1"));
+        hub.update_loro_session_meta_fields(&ws, &child.0, &child_done)
+            .unwrap();
+
+        let (_, _, group_settled) = build_session_read_views(&runtime, &ws, &parent, 2_000).await;
+        assert_eq!(
+            group_settled.get("value").and_then(Value::as_str),
+            Some("yes"),
+            "session.group must return ConditionObservation value='yes' once all members settle: {group_settled}"
+        );
+        assert_eq!(
+            group_settled.get("settled").and_then(Value::as_bool),
+            Some(true)
+        );
+        runtime.shutdown().await;
     }
 }
