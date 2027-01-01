@@ -3542,3 +3542,181 @@ test(
     ]);
   }
 );
+
+test(
+  'plaintext mock Loro Streams enforces 403 space_read_only on writes after mid-session member downgrade to guest',
+  { timeout: 60_000 },
+  async (t) => {
+    const server = await startMobileSelfhostServer({
+      port: 0,
+      httpOnly: true,
+      publicUrl: '',
+      startDaemon: false,
+      seedE2ee: false,
+    });
+    t.after(() => server.close());
+
+    const { convexUrl: base, workspaceId, testAccount } = server.readyInfo;
+
+    const postJson = async (
+      path: string,
+      body: Record<string, unknown>,
+      cookie?: string
+    ): Promise<{ status: number; json: Record<string, unknown> }> => {
+      const res = await undiciFetch(`${base}${path}`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          origin: base,
+          ...(cookie ? { cookie } : {}),
+        },
+        body: JSON.stringify(body),
+      });
+      const text = await res.text();
+      return {
+        status: res.status,
+        json: text ? (JSON.parse(text) as Record<string, unknown>) : {},
+      };
+    };
+
+    // Sign in owner and invite a second workspace member so we verify per-user enforcement.
+    const ownerSignIn = await postJson('/api/auth/sign-in/email', {
+      email: testAccount.email,
+      password: testAccount.password,
+    });
+    assert.equal(ownerSignIn.status, 200);
+    const ownerCookie = `better-auth.session_token=${String(ownerSignIn.json.token)}`;
+
+    const peerEmail = 'peer-readonly-test@lody.local';
+    const peerPassword = 'peer-password-12345';
+    const peerSignUp = await postJson('/api/auth/sign-up/email', {
+      email: peerEmail,
+      password: peerPassword,
+      name: 'Peer Member',
+    });
+    assert.equal(peerSignUp.status, 200);
+    const peerUserId = String((peerSignUp.json.user as { id?: string }).id);
+    const peerCookie = `better-auth.session_token=${String(peerSignUp.json.token)}`;
+
+    const invite = await postJson(
+      '/api/auth/organization/invite-member',
+      { email: peerEmail, role: 'member', organizationId: workspaceId },
+      ownerCookie
+    );
+    assert.equal(invite.status, 200);
+    const accept = await postJson(
+      '/api/auth/organization/accept-invitation',
+      { invitationId: String(invite.json.id) },
+      peerCookie
+    );
+    assert.equal(accept.status, 200);
+
+    // Mint streams tokens for both members BEFORE the downgrade (simulating mid-session downgrade
+    // with an already-cached streams token).
+    const mintStreamsToken = async (cookie: string): Promise<string> => {
+      const res = await undiciFetch(`${base}/api/loro-streams/token`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          origin: base,
+          cookie,
+        },
+        body: JSON.stringify({ workspaceId }),
+      });
+      assert.equal(res.status, 200);
+      const payload = (await res.json()) as { token: string };
+      assert.ok(payload.token);
+      return payload.token;
+    };
+
+    const ownerToken = await mintStreamsToken(ownerCookie);
+    const peerToken = await mintStreamsToken(peerCookie);
+
+    const sessionStreamUrl = `${base}/ds/lody/${encodeURIComponent(`${workspaceId}:s:legacy-loro-ro`)}`;
+    const rpcStreamUrl = `${base}/ds/lody/${encodeURIComponent(`${workspaceId}:rpc:req:remote-machine-1`)}`;
+
+    // 1. Before downgrade, both owner and peer can create/append plaintext Loro streams.
+    const putBefore = await undiciFetch(sessionStreamUrl, {
+      method: 'PUT',
+      headers: {
+        authorization: `Bearer ${peerToken}`,
+        'content-type': 'application/octet-stream',
+      },
+    });
+    assert.ok(putBefore.status === 200 || putBefore.status === 201 || putBefore.status === 409);
+    const rpcPutBefore = await undiciFetch(rpcStreamUrl, {
+      method: 'PUT',
+      headers: {
+        authorization: `Bearer ${peerToken}`,
+        'content-type': 'application/json',
+      },
+    });
+    assert.ok(
+      rpcPutBefore.status === 200 || rpcPutBefore.status === 201 || rpcPutBefore.status === 409
+    );
+
+    // 2. Downgrade peer mid-session to guest -> remote Loro doc and RPC writes return 403 space_read_only.
+    server.clearStreamsReadOnlyRejections();
+    server.setMemberRole(workspaceId, peerUserId, 'guest');
+
+    const deniedDocPost = await undiciFetch(sessionStreamUrl, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${peerToken}`,
+        'content-type': 'application/octet-stream',
+      },
+      body: Buffer.from('blocked-loro-update'),
+    });
+    assert.equal(deniedDocPost.status, 403);
+    assert.equal(deniedDocPost.headers.get('stream-error-code'), 'space_read_only');
+
+    const deniedRpcPost = await undiciFetch(rpcStreamUrl, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${peerToken}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ type: 'session/queue-operation', workspaceId }),
+    });
+    assert.equal(deniedRpcPost.status, 403);
+    assert.equal(deniedRpcPost.headers.get('stream-error-code'), 'space_read_only');
+
+    assert.equal(server.getStreamsReadOnlyRejections().length, 2);
+    assert.ok(
+      server
+        .getStreamsReadOnlyRejections()
+        .every(
+          (r) => r.workspaceId === workspaceId && r.userId === peerUserId && r.role === 'guest'
+        )
+    );
+
+    // 3. Read-only peer can still read (HEAD/GET), and owner retains full write access.
+    const peerRead = await undiciFetch(sessionStreamUrl, {
+      method: 'HEAD',
+      headers: { authorization: `Bearer ${peerToken}` },
+    });
+    assert.equal(peerRead.status, 200);
+
+    const ownerWrite = await undiciFetch(sessionStreamUrl, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${ownerToken}`,
+        'content-type': 'application/octet-stream',
+      },
+      body: Buffer.from('allowed-owner-update'),
+    });
+    assert.ok(ownerWrite.status === 200 || ownerWrite.status === 204);
+
+    // 4. Restoring peer to member re-enables writes immediately.
+    server.setMemberRole(workspaceId, peerUserId, 'member');
+    const restoredWrite = await undiciFetch(rpcStreamUrl, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${peerToken}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ type: 'session/queue-operation', workspaceId }),
+    });
+    assert.ok(restoredWrite.status === 200 || restoredWrite.status === 204);
+  }
+);

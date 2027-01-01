@@ -1418,6 +1418,15 @@ export async function startMobileSelfhostServer(
       return Result.isSuccess(acctRes) ? acctRes.success : null;
     };
 
+    const plaintextStreamsTokenUsers = new Map<string, string>();
+    const streamsReadOnlyRejections: Array<{
+      method: string;
+      url: string;
+      workspaceId: string;
+      userId: string;
+      role: string;
+    }> = [];
+
     fakeE2eeCloud = await startFakeE2eeCloud({
       directory: sandbox.root,
       workspaceId: e2eeWorkspaceId,
@@ -1430,6 +1439,46 @@ export async function startMobileSelfhostServer(
       verifyConvexToken: (token) => verifyJwt(token) !== null,
       isAuthorizedAccount: (accountId) => authUsers.has(accountId),
       isValidCliToken: (tok) => cliTokens.get(tok) ?? null,
+      onIssuePlaintextStreamsToken: ({ req, token }) => {
+        const caller = resolveAuthorizedUser(req);
+        plaintextStreamsTokenUsers.set(token, caller?.id ?? userId);
+      },
+      onAuthorizePlaintextDsRequest: ({ method, url: reqUrl, authorization }) => {
+        if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(method.toUpperCase())) {
+          return 'allow';
+        }
+        const pathname = reqUrl.split('?')[0] ?? '';
+        if (!pathname.startsWith('/ds/lody/')) return 'allow';
+        const rawStreamId = pathname.slice('/ds/lody/'.length);
+        let decodedStreamId = rawStreamId;
+        try {
+          decodedStreamId = decodeURIComponent(rawStreamId);
+        } catch {
+          decodedStreamId = rawStreamId;
+        }
+        const colonIdx = decodedStreamId.indexOf(':');
+        if (colonIdx <= 0) return 'allow';
+        const wsId = decodedStreamId.slice(0, colonIdx);
+        const org = organizations.get(wsId);
+        if (!org) return 'allow';
+        const bearer =
+          typeof authorization === 'string' && /^Bearer\s+/i.test(authorization)
+            ? authorization.replace(/^Bearer\s+/i, '').trim()
+            : '';
+        const callerUserId = (bearer && plaintextStreamsTokenUsers.get(bearer)) || userId;
+        const member = org.members.find((m) => m.userId === callerUserId);
+        if (member && (member.role === 'guest' || member.role === 'viewer')) {
+          streamsReadOnlyRejections.push({
+            method: method.toUpperCase(),
+            url: reqUrl,
+            workspaceId: wsId,
+            userId: callerUserId,
+            role: member.role,
+          });
+          return 'read_only';
+        }
+        return 'allow';
+      },
       onWorkspaceCreated: ({ workspaceId: wsId, accountId, name, slug, genesisHash }) => {
         if (wsId === e2eeWorkspaceId) e2eeCreated = true;
         const u = authUsers.get(accountId) ?? authUsers.get(userId)!;
@@ -5220,6 +5269,30 @@ export async function startMobileSelfhostServer(
         const org = organizations.get(wsId);
         const member = org?.members.find((m) => m.userId === targetUserId);
         if (member) member.role = role;
+      },
+      getStreamsReadOnlyRejections: () => [...streamsReadOnlyRejections],
+      clearStreamsReadOnlyRejections: () => {
+        streamsReadOnlyRejections.length = 0;
+      },
+      readSessionDocJson: async (sid: string, targetWsId: string = workspaceId) => {
+        const doc = new LoroDoc();
+        const streamId = `${targetWsId}:s:${sid}`;
+        const crdt = new streamsLoro.StreamsCrdt({
+          streamUrl: `${riverrun.baseUrl}/ds/lody/${encodeURIComponent(streamId)}`,
+          adapter: streamsLoro.createLoroDocAdapter(doc),
+          snapshotCodec: streamsSnapshotCodec,
+          auth: async () => 'parity-cloud-streams-token',
+        });
+        try {
+          const res = await crdt.sync();
+          if (!res.ok) return null;
+          return doc.toJSON();
+        } catch {
+          return null;
+        } finally {
+          await crdt.close().catch(() => {});
+          doc.free();
+        }
       },
       inspectRiverrunState,
       tombstoneSessionInMeta: async (wsId: string, sid: string) => {
