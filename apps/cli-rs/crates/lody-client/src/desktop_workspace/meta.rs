@@ -1353,8 +1353,23 @@ async fn observe_meta_once(
                     );
                 }
                 shared.notify_progress();
+                let search_dir = shared
+                    ._runtime
+                    .base_data_dir()
+                    .map(|base| base.join("native-repo").join("v1"));
                 for doc_id in deleted_sessions {
                     let ns_clone = ns.clone();
+                    if let (Some(dir), Some(sid)) = (
+                        search_dir.clone(),
+                        doc_id.strip_prefix(SESSION_DOC_PREFIX).map(str::to_owned),
+                    ) {
+                        let ws_id = ws.0.clone();
+                        drop(tokio::task::spawn_blocking(move || {
+                            drop(super::roost_search_index::delete_roost_search_session(
+                                &dir, &ws_id, &sid,
+                            ));
+                        }));
+                    }
                     drop(tokio::spawn(async move {
                         drop(ns_clone.doc(doc_id, None).delete().await);
                     }));

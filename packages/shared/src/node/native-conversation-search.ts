@@ -1,5 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { mkdir, open, readdir, readFile, rename, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import {
@@ -81,6 +88,9 @@ export const CONVERSATION_SEARCH_INDEX_DEFINITION: TextIndexDefinition = {
 const SETTING_FILE = 'conversation-search-setting.json';
 const PENDING_DROPS_DIR = 'pending-text-index-drops';
 const INDEXED_WORKSPACES_DIR = 'text-index-workspaces';
+const ROOST_SEARCH_DIR = 'roost-search';
+const PENDING_ROOST_DROPS_DIR = 'pending-roost-search-drops';
+const ROOST_TRACKED_WORKSPACES_DIR = 'roost-search-workspaces';
 
 const encodeWorkspaceHex = (workspaceId: string) => Buffer.from(workspaceId).toString('hex');
 const decodeWorkspaceHex = (hex: string) => Buffer.from(hex, 'hex').toString();
@@ -90,6 +100,21 @@ const pendingDropPath = (dataDir: string, workspaceId: string) =>
   join(dataDir, PENDING_DROPS_DIR, `${encodeWorkspaceHex(workspaceId)}.json`);
 const indexedWorkspacePath = (dataDir: string, workspaceId: string) =>
   join(dataDir, INDEXED_WORKSPACES_DIR, `${encodeWorkspaceHex(workspaceId)}.json`);
+const roostDbPath = (dataDir: string, workspaceId: string) =>
+  join(dataDir, ROOST_SEARCH_DIR, `${encodeWorkspaceHex(workspaceId)}.db`);
+const roostPendingDropPath = (dataDir: string, workspaceId: string) =>
+  join(dataDir, PENDING_ROOST_DROPS_DIR, `${encodeWorkspaceHex(workspaceId)}.json`);
+const roostTrackedPath = (dataDir: string, workspaceId: string) =>
+  join(dataDir, ROOST_TRACKED_WORKSPACES_DIR, `${encodeWorkspaceHex(workspaceId)}.json`);
+
+async function removeRoostSearchFiles(dataDir: string, workspaceId: string): Promise<void> {
+  const base = roostDbPath(dataDir, workspaceId);
+  await unlinkIfPresent(base).catch(() => {});
+  await unlinkIfPresent(`${base}-wal`).catch(() => {});
+  await unlinkIfPresent(`${base}-shm`).catch(() => {});
+  await unlinkIfPresent(roostTrackedPath(dataDir, workspaceId)).catch(() => {});
+  await unlinkIfPresent(roostPendingDropPath(dataDir, workspaceId)).catch(() => {});
+}
 
 const enabledCache = new Map<string, boolean>();
 
@@ -295,6 +320,10 @@ export async function scheduleConversationSearchDrop(
   connect?: () => Promise<{ client: RepoClient }>
 ): Promise<void> {
   await conversationSearchPendingDropMarker(dataDir, workspaceId).write();
+  await atomicWriteJson(roostPendingDropPath(dataDir, workspaceId), { workspaceId }).catch(
+    () => {}
+  );
+  await removeRoostSearchFiles(dataDir, workspaceId);
   if (!connect || !existsSync(dataDir)) return;
   try {
     const { client } = await connect();
@@ -310,9 +339,31 @@ export async function dropAllConversationSearchIndices(
   }
 ): Promise<void> {
   const tracked = await listConversationSearchWorkspaces(dataDir);
-  const allIds = [...new Set([...tracked, ...(options?.workspaceIds ?? [])])];
+  const roostTracked = await readdir(join(dataDir, ROOST_TRACKED_WORKSPACES_DIR))
+    .catch(() => [] as string[])
+    .then((names) =>
+      names
+        .filter((name) => name.endsWith('.json'))
+        .map((name) => decodeWorkspaceHex(name.slice(0, -'.json'.length)))
+        .filter(Boolean)
+    );
+  const roostPending = await readdir(join(dataDir, PENDING_ROOST_DROPS_DIR))
+    .catch(() => [] as string[])
+    .then((names) =>
+      names
+        .filter((name) => name.endsWith('.json'))
+        .map((name) => decodeWorkspaceHex(name.slice(0, -'.json'.length)))
+        .filter(Boolean)
+    );
+  const allIds = [
+    ...new Set([...tracked, ...roostTracked, ...roostPending, ...(options?.workspaceIds ?? [])]),
+  ];
   for (const workspaceId of allIds) {
     await conversationSearchPendingDropMarker(dataDir, workspaceId).write();
+    await atomicWriteJson(roostPendingDropPath(dataDir, workspaceId), { workspaceId }).catch(
+      () => {}
+    );
+    await removeRoostSearchFiles(dataDir, workspaceId);
   }
   if (!options?.connect || allIds.length === 0 || !existsSync(dataDir)) return;
   try {

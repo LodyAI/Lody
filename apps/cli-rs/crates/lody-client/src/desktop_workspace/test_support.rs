@@ -104,6 +104,7 @@ pub(super) struct TestAccess {
     readable_sessions: Mutex<HashSet<String>>,
     recheck_denied: Mutex<HashSet<String>>,
     ephemeral_read_denied: Mutex<bool>,
+    fail_mode_resolution: Mutex<bool>,
     writable_workspace: bool,
 }
 
@@ -118,8 +119,17 @@ impl TestAccess {
             readable_sessions: Mutex::new(readable_sessions),
             recheck_denied: Mutex::new(HashSet::new()),
             ephemeral_read_denied: Mutex::new(false),
+            fail_mode_resolution: Mutex::new(false),
             writable_workspace,
         }
+    }
+
+    pub(super) fn set_fail_mode_resolution(&self, fail: bool) {
+        *self.fail_mode_resolution.lock() = fail;
+    }
+
+    pub(super) fn should_fail_mode_resolution(&self) -> bool {
+        *self.fail_mode_resolution.lock()
     }
 
     pub(super) fn revoke_ephemeral_read(&self) {

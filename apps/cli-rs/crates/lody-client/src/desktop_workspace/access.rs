@@ -897,6 +897,36 @@ struct MetaWorkspaceScan {
     sessions_by_id: HashMap<String, SessionMachineRecord>,
     machines_in_meta: HashSet<String>,
     roost_session_ids: HashSet<String>,
+    roost_session_times: HashMap<String, u64>,
+}
+
+pub(super) struct SplitSearchSessions {
+    pub(super) legacy: HashSet<String>,
+    pub(super) roost: HashSet<String>,
+    pub(super) roost_times: HashMap<String, u64>,
+}
+
+fn parse_meta_activity_ms(fields: &serde_json::Map<String, Value>) -> u64 {
+    for key in ["lastMessageAt", "updatedAt", "createdAt"] {
+        let Some(raw) = fields.get(key) else {
+            continue;
+        };
+        if let Some(n) = raw.as_u64() {
+            return n;
+        }
+        if let Some(f) = raw.as_f64()
+            && f.is_finite()
+            && f >= 0.0
+        {
+            return f as u64;
+        }
+        if let Some(s) = raw.as_str()
+            && let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s.trim())
+        {
+            return dt.timestamp_millis().max(0) as u64;
+        }
+    }
+    0
 }
 
 async fn scan_all_meta_sessions_and_machines(
@@ -950,12 +980,14 @@ async fn scan_all_meta_sessions_and_machines(
 
     let mut sessions_by_id = HashMap::with_capacity(sessions_acc.len());
     let mut roost_session_ids = HashSet::new();
+    let mut roost_session_times = HashMap::new();
     for (doc_id, acc) in sessions_acc {
         if !acc.is_present() {
             continue;
         }
         let session_id = doc_id[SESSION_DOC_PREFIX.len()..].to_owned();
         if acc.fields.get("historyBackend").and_then(Value::as_str) == Some("roost") {
+            roost_session_times.insert(session_id.clone(), parse_meta_activity_ms(&acc.fields));
             roost_session_ids.insert(session_id.clone());
         }
         sessions_by_id.insert(
@@ -980,6 +1012,7 @@ async fn scan_all_meta_sessions_and_machines(
         sessions_by_id,
         machines_in_meta,
         roost_session_ids,
+        roost_session_times,
     })
 }
 
@@ -1818,12 +1851,12 @@ impl DesktopWindow {
             .await
     }
 
-    /// Ids of the readable legacy-format (non-Roost, non-deleted) Sessions for `workspace_id`,
-    /// computed from a single `:meta` scan without re-reading the room.
-    pub(super) async fn readable_legacy_session_ids_for_search(
+    /// Ids of readable legacy and Roost Sessions for `workspace_id`, computed from a single
+    /// `:meta` scan without re-reading the room.
+    pub(super) async fn readable_sessions_for_search(
         &self,
         workspace_id: &WorkspaceId,
-    ) -> PortResult<Option<HashSet<String>>> {
+    ) -> PortResult<Option<SplitSearchSessions>> {
         #[cfg(test)]
         if self.test_access.is_some() {
             return Ok(None);
@@ -1837,11 +1870,17 @@ impl DesktopWindow {
                 .await
             {
                 Ok(res) => res,
-                Err(err) if err.kind == PortErrorKind::NotFound => return Ok(Some(HashSet::new())),
+                Err(err) if err.kind == PortErrorKind::NotFound => {
+                    return Ok(Some(SplitSearchSessions {
+                        legacy: HashSet::new(),
+                        roost: HashSet::new(),
+                        roost_times: HashMap::new(),
+                    }));
+                }
                 Err(err) => return Err(err),
             };
         let sessions: Vec<SessionMachineRecord> = scan.sessions_by_id.values().cloned().collect();
-        let mut allowed = self
+        let allowed = self
             .filter_readable_sessions_with_options(
                 workspace_id,
                 &sessions,
@@ -1850,8 +1889,24 @@ impl DesktopWindow {
                 opts,
             )
             .await?;
-        allowed.retain(|sid| !scan.roost_session_ids.contains(sid));
-        Ok(Some(allowed))
+        let mut legacy = HashSet::new();
+        let mut roost = HashSet::new();
+        let mut roost_times = HashMap::new();
+        for sid in allowed {
+            if scan.roost_session_ids.contains(&sid) {
+                if let Some(&t) = scan.roost_session_times.get(&sid) {
+                    roost_times.insert(sid.clone(), t);
+                }
+                roost.insert(sid);
+            } else {
+                legacy.insert(sid);
+            }
+        }
+        Ok(Some(SplitSearchSessions {
+            legacy,
+            roost,
+            roost_times,
+        }))
     }
 
     pub(super) async fn readable_session_ids_with_options(

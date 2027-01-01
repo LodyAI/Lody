@@ -179,9 +179,10 @@ impl WorkspaceEvictionHandles {
         }
 
         let mut invalidate_plain_reads = false;
-        {
+        let base_dir = {
             let mut guard = self.state.lock();
             if let RuntimePhase::Running {
+                start_config,
                 active_workspace,
                 workspaces,
                 ..
@@ -192,8 +193,11 @@ impl WorkspaceEvictionHandles {
                     *active_workspace = None;
                     invalidate_plain_reads = true;
                 }
+                Some(start_config.base_data_dir.clone())
+            } else {
+                None
             }
-        }
+        };
         if invalidate_plain_reads {
             let reads = self.plain_reads.lock().clone();
             if let Some(reads) = reads {
@@ -211,40 +215,13 @@ impl WorkspaceEvictionHandles {
         backend.release_streams_grant(&format!("e2ee:{}", workspace_id.0));
         backend.release_streams_grant(&format!("rpc:{}", workspace_id.0));
 
-        if reason == WorkspaceEvictionReason::Revoked
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
-        {
-            let repo_client = Arc::clone(&self.repo_client);
-            let ws_name = workspace_id.0.clone();
-            drop(handle.spawn(async move {
-                let mut backoff_ms = 25u64;
-                for attempt in 0..DROP_NAMESPACE_MAX_ATTEMPTS {
-                    match repo_client.drop_namespace(&ws_name).await {
-                        Ok(()) => return,
-                        Err(loro_repo_client::ClientError::Rpc(
-                            loro_repo_client::loro_repo_types::RepoError::RoomNotFound(_),
-                        )) => return,
-                        Err(loro_repo_client::ClientError::Rpc(
-                            loro_repo_client::loro_repo_types::RepoError::Storage(ref msg),
-                        )) if msg.contains("NAMESPACE_DROP_BUSY")
-                            && attempt + 1 < DROP_NAMESPACE_MAX_ATTEMPTS =>
-                        {
-                            tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
-                            backoff_ms = (backoff_ms * 2).min(400);
-                        }
-                        Err(err) => {
-                            lody_telemetry::tracing::warn!(
-                                workspace_id = %ws_name,
-                                attempt,
-                                error = %err,
-                                "evict_workspace drop_namespace stopped"
-                            );
-                            return;
-                        }
-                    }
-                }
-            }));
-        }
+        crate::desktop_workspace::evict_workspace_search_and_drop_ns(
+            base_dir.as_deref(),
+            Arc::clone(&self.repo_client),
+            workspace_id.0.clone(),
+            reason == WorkspaceEvictionReason::Revoked,
+            DROP_NAMESPACE_MAX_ATTEMPTS,
+        );
     }
 }
 

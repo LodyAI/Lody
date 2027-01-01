@@ -1,6 +1,6 @@
 # Conversation content search
 
-Status: approved · owner Zixuan Chen (zxch3n) approved [revision `53ce15be1`](https://github.com/LodyAI/Lody/blob/53ce15be1af4f22b315d268b61ed8b6cc1d4e426/specs/conversation-search.md) on 2026-12-05 in the native engine coordination session (relayed by the coordinator; reply "都按推荐", "all as recommended")
+Status: draft · pending owner review (extends previously approved [revision `53ce15be1`](https://github.com/LodyAI/Lody/blob/53ce15be1af4f22b315d268b61ed8b6cc1d4e426/specs/conversation-search.md) of 2026-12-05 to cover Roost Sessions in plaintext cloud and local workspaces)
 Translation: current
 
 [中文](conversation-search.zh.md)
@@ -12,9 +12,13 @@ Session at that message. Without it, the sidebar and command palette match only 
 and metadata, and in-session search covers one Session at a time.
 
 The owner made the product decisions below on 2026-12-05 in the coordination
-session for the native engine integration. The engine-side design is
+session for the native engine integration. For legacy `loro_doc` Sessions, the
+engine-side design is
 [`rust/docs/text-index.md`](https://github.com/loro-dev/loro-repo/pull/378) in
-loro-repo, capability `text_index`.
+loro-repo, capability `text_index`. For Roost Sessions in plaintext cloud and
+local workspaces, this draft adds a local, rebuildable SQLite FTS5 index in
+`lody-client` fed incrementally from locally synced Roost history; encrypted
+workspaces' Roost Sessions remain unindexed in this revision.
 
 ## Behavior
 
@@ -24,9 +28,12 @@ reason: "Tools make it too complex, and they are usually not what people are
 looking for." Session titles keep their existing in-memory search; the palette
 merges title matches with content matches.
 
-**Scope.** Only the current workspace (A1). Only Sessions whose documents are
-on this device can match. The search screen states how many Sessions are not yet
-synced to this device.
+**Scope.** Only the current workspace (A1). Only Sessions whose documents or
+Roost history are on this device can match; indexing never downloads full
+remote Roost history just to build the index. The search screen states how many
+Sessions are not yet synced to this device. Legacy `loro_doc` and Roost matches
+merge into the same result list. Encrypted workspaces' Roost Sessions are
+excluded and remain unindexed in this revision.
 
 **Results.** Results are grouped by Session (B1). Each group shows the title,
 the time of its latest match, the number of matches and the two most recent
@@ -69,10 +76,13 @@ and results carry Session and message identifiers, not engine room ids.
 one local surface to
 [§6 of the native engine Spec](native-engine-cloud-e2ee.md#6-plaintext-stays-on-the-device-new-surfaces):
 
-- The device keeps a plaintext index of the searched text, in a separate file
-  per workspace next to the engine database. It is not separately encrypted;
-  its protection equals the engine's local snapshots.
-- It is never uploaded, replicated or included in Streams traffic.
+- The device keeps a plaintext index of the searched text in separate files per
+  workspace next to the engine database (one `text_index` file for legacy
+  `loro_doc` Sessions, and one rebuildable SQLite FTS5 file for plaintext
+  cloud/local Roost Sessions under `native-repo/v1/roost-search/`). Neither is
+  separately encrypted; protection equals the engine's local snapshots.
+- No wire or cloud data format changes: the index is strictly local and never
+  uploaded, replicated or included in Streams traffic.
 - Queries and snippets never appear in logs, diagnostics or crash reports;
   diagnostics carry counts only.
 
@@ -93,7 +103,10 @@ excluded, per the owner's 2026-12-06 decision in
 
 - Pinyin matching for titles is deferred. It would belong to the in-memory title
   search, not the content index.
-- Whether recency decay and field weights need tuning after real use.
+- Whether recency decay, field weights, and cross-format relevance score
+  calibration (legacy `text_index` vs. Roost SQLite FTS5) need tuning after real
+  use.
+- When and how to extend Roost content search to encrypted workspaces.
 
 ## Evidence
 
@@ -105,6 +118,11 @@ excluded, per the owner's 2026-12-06 decision in
   (`rust/docs/text-index.md`, roadmap M4.11). The measurements were run locally
   by the author and have not been re-run independently.
 - Implementation: `packages/shared/src/node/native-conversation-search.ts`,
-  `packages/components/src/lib/conversation-search-native.ts` and
-  `packages/components/src/components/commands/command-palette.tsx`. In-session search:
-  `packages/components/src/hooks/use-incremental-search-blocks.ts`. Read authorization: `apps/electron/src/main/services/native-session-read.ts`.
+  `packages/components/src/lib/conversation-search-native.ts`,
+  `packages/components/src/components/commands/command-palette.tsx`,
+  `apps/cli-rs/crates/lody-client/src/desktop_workspace/search.rs`, and the
+  draft Roost SQLite index in
+  `apps/cli-rs/crates/lody-client/src/desktop_workspace/roost_search_index.rs`.
+  In-session search: `packages/components/src/hooks/use-incremental-search-blocks.ts`.
+  Read authorization: `apps/electron/src/main/services/native-session-read.ts` and
+  `apps/cli-rs/crates/lody-client/src/desktop_workspace/access.rs`.

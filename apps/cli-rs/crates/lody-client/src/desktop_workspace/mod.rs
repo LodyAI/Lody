@@ -23,6 +23,7 @@ mod meta;
 mod meta_flock_tests;
 pub mod next_doc;
 mod roost;
+mod roost_search_index;
 mod rpc;
 mod search;
 #[cfg(test)]
@@ -45,6 +46,65 @@ pub use cloud_next::{NextCloudHistory, NextCloudPage, NextCloudReader};
 pub use docs::{MAX_NEXT_LORO_WINDOW_ROWS, NextLoroHistoryRequest, NextLoroHistoryWindow};
 pub use meta::NextMeta;
 pub use roost::{NextPrimary, NextRoostPage, NextRoostUpsertTurnResult};
+pub(crate) use roost_search_index::{
+    persist_pending_roost_drop, stop_and_drop_roost_search_workspace,
+    stop_workspace_worker as stop_roost_search_worker,
+};
+pub(crate) use search::{clear_pending_text_index_drop, persist_pending_text_index_drop};
+
+pub(crate) fn evict_workspace_search_and_drop_ns(
+    base_dir: Option<&std::path::Path>,
+    repo_client: Arc<loro_repo_client::RepoClient>,
+    ws_name: String,
+    revoked: bool,
+    max_attempts: usize,
+) {
+    let search_dir = base_dir.map(|b| b.join("native-repo").join("v1"));
+    if let Some(ref dir) = search_dir {
+        if revoked {
+            persist_pending_text_index_drop(dir, &ws_name);
+            persist_pending_roost_drop(dir, &ws_name);
+        } else {
+            stop_roost_search_worker(dir, &ws_name);
+        }
+    }
+    if revoked && let Ok(handle) = tokio::runtime::Handle::try_current() {
+        drop(handle.spawn(async move {
+            if let Some(ref dir) = search_dir {
+                stop_and_drop_roost_search_workspace(dir, &ws_name).await;
+            }
+            let mut backoff_ms = 25u64;
+            for attempt in 0..max_attempts {
+                match repo_client.drop_namespace(&ws_name).await {
+                    Ok(())
+                    | Err(loro_repo_client::ClientError::Rpc(
+                        loro_repo_client::loro_repo_types::RepoError::RoomNotFound(_),
+                    )) => {
+                        if let Some(ref dir) = search_dir {
+                            clear_pending_text_index_drop(dir, &ws_name);
+                        }
+                        return;
+                    }
+                    Err(loro_repo_client::ClientError::Rpc(
+                        loro_repo_client::loro_repo_types::RepoError::Storage(ref msg),
+                    )) if msg.contains("NAMESPACE_DROP_BUSY") && attempt + 1 < max_attempts => {
+                        tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                        backoff_ms = (backoff_ms * 2).min(400);
+                    }
+                    Err(err) => {
+                        lody_telemetry::tracing::warn!(
+                            workspace_id = %ws_name,
+                            attempt,
+                            error = %err,
+                            "evict_workspace drop_namespace stopped"
+                        );
+                        return;
+                    }
+                }
+            }
+        }));
+    }
+}
 pub use visibility::is_session_scoped_doc_id;
 
 use crate::runtime::LodyClientRuntime;
@@ -289,7 +349,9 @@ impl DesktopWindow {
             | "cancelConversationSearch"
             | "conversationSearchStatus"
             | "getConversationSearchEnabled"
-            | "setConversationSearchEnabled" => search::execute(self, action, payload).await,
+            | "setConversationSearchEnabled"
+            | "dropConversationSearch"
+            | "dropAllConversationSearch" => search::execute(self, action, payload).await,
             _ if action.starts_with("roost") => roost::execute(self, action, payload).await,
             _ => Err(unsupported(action)),
         }

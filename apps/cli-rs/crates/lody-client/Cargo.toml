@@ -7,7 +7,7 @@ publish.workspace = true
 license.workspace = true
 
 [features]
-sqlite-store = ["loro-e2ee/sqlite"]
+sqlite-store = ["loro-e2ee/sqlite", "dep:rusqlite"]
 
 [dependencies]
 aes-gcm.workspace = true
@@ -16,6 +16,7 @@ base64.workspace = true
 chacha20poly1305.workspace = true
 chrono.workspace = true
 ed25519-dalek.workspace = true
+fast2s = "0.3.1"
 flate2.workspace = true
 getrandom.workspace = true
 hex.workspace = true
@@ -30,6 +31,7 @@ loro-e2ee-core.workspace = true
 loro-repo-client.workspace = true
 parking_lot.workspace = true
 percent-encoding.workspace = true
+rusqlite = { workspace = true, optional = true }
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 sha1.workspace = true
@@ -37,6 +39,7 @@ sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+unicode-normalization = "0.1.26"
 url.workspace = true
 zeroize.workspace = true
 
