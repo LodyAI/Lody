@@ -1724,8 +1724,12 @@ mod suite {
                 Some("aa".repeat(16)),
             )
             .await,
-            SessionSyncOutcome::Updated
+            SessionSyncOutcome::Unsynced
         ));
+        // Unverified sealed turns must leave `event_cursor` unadvanced at 0.
+        let cursors = sqlite_impl::load_cursors_and_prune(&state, &dir, &ws.0, &allowed, epoch)
+            .expect("cursors");
+        assert_eq!(cursors.get(sid).copied(), Some(0));
 
         // Verified sealed turn IS indexed and searchable.
         assert_eq!(
@@ -1782,6 +1786,447 @@ mod suite {
         assert!(!dir.join(format!("{}-shm", db.display())).exists());
 
         srv_task.abort();
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[cfg(feature = "sqlite-store")]
+    #[tokio::test]
+    async fn encrypted_unverified_turn_preserves_rows_keeps_cursor_and_reindexes_when_verified() {
+        use loro_repo_client::loro_repo_types::{
+            ClientEnvelope, ClientRequest, RepoError, RpcResult, ServerMessage, TxId,
+            decode_json_body, encode_length_prefixed,
+        };
+        use loro_repo_client::{ClientOptions, FramedStreamTransport, NamespaceConfig, RepoClient};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, duplex};
+
+        struct EncState {
+            cursor: u64,
+            turns: Vec<Value>,
+            events: Vec<Value>,
+        }
+        let t1 = "000000000000000000000000000000f1";
+        let t2 = "000000000000000000000000000000f2";
+        let mk_sealed = |tid: &str, text: &str, ts: &str, body_ok: bool, hash_ok: bool| {
+            let env = json!({
+                "lodyHistory": {
+                    "version": "1",
+                    "kind": "message",
+                    "businessId": format!("msg-{tid}"),
+                    "segmentId": "primary"
+                },
+                "content": {
+                    "id": format!("msg-{tid}"),
+                    "role": "user",
+                    "timestamp": ts,
+                    "finished": true,
+                    "items": [{ "type": "text", "text": text }]
+                }
+            });
+            json!({
+                "status": "found",
+                "turn": {
+                    "turn_id": tid,
+                    "owner": "aa".repeat(16),
+                    "parents": [],
+                    "content": env,
+                    "sealed": true,
+                    "sealed_hash": "11".repeat(32),
+                    "hash_verified": hash_ok,
+                    "body_verified": body_ok,
+                    "next_seq": 1
+                }
+            })
+        };
+        let shared = Arc::new(Mutex::new(EncState {
+            cursor: 1,
+            turns: vec![mk_sealed(
+                t1,
+                "first verified alpha",
+                "2026-12-01T00:00:00Z",
+                true,
+                true,
+            )],
+            events: vec![json!({
+                "cursor": "1",
+                "change": { "kind": "changed", "turn_id": t1 }
+            })],
+        }));
+        let srv_state = Arc::clone(&shared);
+        let (client_io, server_io) = duplex(256 * 1024);
+        let srv = tokio::spawn(async move {
+            let (mut reader, mut writer) = tokio::io::split(server_io);
+            let mut len_buf = [0u8; 4];
+            while reader.read_exact(&mut len_buf).await.is_ok() {
+                let len = u32::from_be_bytes(len_buf) as usize;
+                let mut payload = vec![0u8; len];
+                if reader.read_exact(&mut payload).await.is_err() {
+                    break;
+                }
+                let Ok(env) = decode_json_body::<ClientEnvelope>(&payload) else {
+                    continue;
+                };
+                let msg = match env.request {
+                    ClientRequest::RoostRead { room, query, .. } => {
+                        let st = srv_state.lock();
+                        match query {
+                            RoostQuery::Changes => Ok(RpcResult::DocSnapshot {
+                                tx_id: TxId(1),
+                                room_tx_id: TxId(1),
+                                value: serde_json::from_value(json!({
+                                    "data": { "cursor": st.cursor.to_string() }
+                                }))
+                                .expect("changes"),
+                            }),
+                            RoostQuery::Events { after, .. } => {
+                                let after_n = after.parse::<u64>().unwrap_or(0);
+                                let filtered: Vec<Value> = st
+                                    .events
+                                    .iter()
+                                    .filter(|e| {
+                                        e["cursor"]
+                                            .as_str()
+                                            .and_then(|s| s.parse::<u64>().ok())
+                                            .unwrap_or(0)
+                                            > after_n
+                                    })
+                                    .cloned()
+                                    .collect();
+                                Ok(RpcResult::DocSnapshot {
+                                    tx_id: TxId(1),
+                                    room_tx_id: TxId(1),
+                                    value: serde_json::from_value(json!({
+                                        "data": {
+                                            "events": filtered,
+                                            "next_cursor": st.cursor.to_string(),
+                                            "has_more": false
+                                        }
+                                    }))
+                                    .expect("events"),
+                                })
+                            }
+                            RoostQuery::Headers { .. } => {
+                                let headers: Vec<Value> = st
+                                    .turns
+                                    .iter()
+                                    .map(|t| json!({ "turn_id": t["turn"]["turn_id"] }))
+                                    .collect();
+                                Ok(RpcResult::DocSnapshot {
+                                    tx_id: TxId(1),
+                                    room_tx_id: TxId(1),
+                                    value: serde_json::from_value(json!({
+                                        "data": { "headers": headers, "has_more": false }
+                                    }))
+                                    .expect("headers"),
+                                })
+                            }
+                            RoostQuery::Turns { turn_ids } => {
+                                let want: HashSet<String> =
+                                    turn_ids.iter().map(|s| s.to_ascii_lowercase()).collect();
+                                let matched: Vec<Value> = st
+                                    .turns
+                                    .iter()
+                                    .filter(|t| {
+                                        t["turn"]["turn_id"]
+                                            .as_str()
+                                            .is_some_and(|id| want.contains(id))
+                                    })
+                                    .cloned()
+                                    .collect();
+                                Ok(RpcResult::DocSnapshot {
+                                    tx_id: TxId(1),
+                                    room_tx_id: TxId(1),
+                                    value: serde_json::from_value(json!({
+                                        "data": { "turns": matched }
+                                    }))
+                                    .expect("turns"),
+                                })
+                            }
+                            RoostQuery::IndexRead { keys } => {
+                                let values_b64: Vec<Option<String>> =
+                                    keys.iter().map(|_| None::<String>).collect();
+                                Ok(RpcResult::DocSnapshot {
+                                    tx_id: TxId(1),
+                                    room_tx_id: TxId(1),
+                                    value: serde_json::from_value(json!({
+                                        "data": { "values_b64": values_b64 }
+                                    }))
+                                    .expect("index_read"),
+                                })
+                            }
+                            _ => Err(RepoError::RoomNotFound(room)),
+                        }
+                    }
+                    _ => Ok(RpcResult::Ack {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(1),
+                        receiving_held: false,
+                    }),
+                };
+                let wire = match msg {
+                    Ok(data) => ServerMessage::Ok {
+                        req_id: env.req_id,
+                        data,
+                    },
+                    Err(error) => ServerMessage::Err {
+                        req_id: env.req_id,
+                        error,
+                    },
+                };
+                if let Ok(frame) = encode_length_prefixed(&wire) {
+                    drop(writer.write_all(&frame).await);
+                }
+            }
+        });
+
+        let repo = RepoClient::new(
+            Box::new(FramedStreamTransport::new(client_io)),
+            ClientOptions::default(),
+        );
+        let dir = temp_dir("enc-unverified-retry");
+        let ws = WorkspaceId("ws-enc-retry".to_owned());
+        let sid = "s-enc-retry";
+        let ns = repo.namespace(&ws.0, NamespaceConfig::default());
+        let state = workspace_state(&dir, &ws.0);
+        let epoch = state.current_epoch();
+        let allowed = HashSet::from([sid.to_owned()]);
+        let times = HashMap::from([(sid.to_owned(), 1000)]);
+
+        // 1. Initial verified turn t1 indexed at cursor 1.
+        assert!(matches!(
+            sync_one_session_strict(
+                &state,
+                &repo,
+                &ns,
+                &dir,
+                &ws,
+                sid,
+                None,
+                1000,
+                1000,
+                epoch,
+                true,
+                Some("aa".repeat(16)),
+            )
+            .await,
+            SessionSyncOutcome::Updated
+        ));
+
+        // 2. t1 temporarily returns body_verified=false and t2 arrives hash_verified=false at cursor 3.
+        {
+            let mut st = shared.lock();
+            st.cursor = 3;
+            st.turns = vec![
+                mk_sealed(
+                    t1,
+                    "first verified alpha",
+                    "2026-12-01T00:00:00Z",
+                    false,
+                    true,
+                ),
+                mk_sealed(t2, "second later beta", "2026-12-01T00:01:00Z", true, false),
+            ];
+            st.events.push(json!({
+                "cursor": "2",
+                "change": { "kind": "changed", "turn_id": t1 }
+            }));
+            st.events.push(json!({
+                "cursor": "3",
+                "change": { "kind": "changed", "turn_id": t2 }
+            }));
+        }
+        assert!(
+            matches!(
+                sync_one_session_strict(
+                    &state,
+                    &repo,
+                    &ns,
+                    &dir,
+                    &ws,
+                    sid,
+                    Some(1),
+                    2000,
+                    2000,
+                    epoch,
+                    true,
+                    Some("aa".repeat(16)),
+                )
+                .await,
+                SessionSyncOutcome::Unsynced
+            ),
+            "unverified turns must report Unsynced and never advance cursor"
+        );
+        // Existing indexed t1 row MUST still be searchable.
+        assert_eq!(
+            sqlite_impl::query_sync(
+                &state,
+                &dir,
+                &ws.0,
+                &allowed,
+                "first verified alpha",
+                RoostSearchOrder::Recent,
+                2,
+                160,
+                2000,
+                None,
+            )
+            .expect("t1 preserved")
+            .0
+            .len(),
+            1,
+            "existing verified row must not be deleted when transiently unverified"
+        );
+        // Unverified t2 MUST NOT be indexed.
+        assert!(
+            sqlite_impl::query_sync(
+                &state,
+                &dir,
+                &ws.0,
+                &allowed,
+                "second later beta",
+                RoostSearchOrder::Recent,
+                2,
+                160,
+                2000,
+                None,
+            )
+            .expect("t2 excluded")
+            .0
+            .is_empty()
+        );
+        // Cursor MUST stay at 1 (not advanced to 2).
+        let cursors = sqlite_impl::load_cursors_and_prune(&state, &dir, &ws.0, &allowed, epoch)
+            .expect("cursors");
+        assert_eq!(cursors.get(sid).copied(), Some(1));
+
+        // Background worker must exit cleanly without retrying forever (unsynced=1, pending=0).
+        let _ = kick_background_sync_and_read_status(
+            &repo,
+            &ns,
+            &dir,
+            &ws.0,
+            &allowed,
+            &times,
+            3000,
+            true,
+            Some("aa".repeat(16)),
+        )
+        .await;
+        wait_worker_idle(&state, 10).await;
+        let status = sqlite_impl::read_status_sync(&state, &dir, &ws.0, &allowed).expect("status");
+        assert_eq!(status.unsynced_sessions, 1);
+        assert_eq!(status.pending_sessions, 0);
+
+        // 3. Turns become verified WITHOUT advancing stream cursor beyond 2.
+        {
+            let mut st = shared.lock();
+            st.turns = vec![
+                mk_sealed(
+                    t1,
+                    "first verified alpha",
+                    "2026-12-01T00:00:00Z",
+                    true,
+                    true,
+                ),
+                mk_sealed(t2, "second later beta", "2026-12-01T00:01:00Z", true, true),
+            ];
+        }
+        assert!(matches!(
+            sync_one_session_strict(
+                &state,
+                &repo,
+                &ns,
+                &dir,
+                &ws,
+                sid,
+                Some(1),
+                4000,
+                4000,
+                epoch,
+                true,
+                Some("aa".repeat(16)),
+            )
+            .await,
+            SessionSyncOutcome::Updated
+        ));
+        assert_eq!(
+            sqlite_impl::query_sync(
+                &state,
+                &dir,
+                &ws.0,
+                &allowed,
+                "second later beta",
+                RoostSearchOrder::Recent,
+                2,
+                160,
+                4000,
+                None,
+            )
+            .expect("t2 indexed")
+            .0
+            .len(),
+            1
+        );
+        let cursors_after =
+            sqlite_impl::load_cursors_and_prune(&state, &dir, &ws.0, &allowed, epoch)
+                .expect("cursors after");
+        assert_eq!(cursors_after.get(sid).copied(), Some(3));
+
+        // 4. Simulate lock mid-sync via stop_workspace_worker: DB and indexed rows survive,
+        // and re-kicking after unlock indexes new verified turn t3.
+        let t3 = "000000000000000000000000000000f3";
+        {
+            let mut st = shared.lock();
+            st.cursor = 4;
+            st.turns.push(mk_sealed(
+                t3,
+                "third after unlock gamma",
+                "2026-12-01T00:02:00Z",
+                true,
+                true,
+            ));
+            st.events.push(json!({
+                "cursor": "4",
+                "change": { "kind": "changed", "turn_id": t3 }
+            }));
+        }
+        stop_workspace_worker(&dir, &ws.0);
+        assert!(
+            db_path(&dir, &ws.0).exists(),
+            "locking must not delete DB file"
+        );
+        let _ = kick_background_sync_and_read_status(
+            &repo,
+            &ns,
+            &dir,
+            &ws.0,
+            &allowed,
+            &times,
+            5000,
+            true,
+            Some("aa".repeat(16)),
+        )
+        .await;
+        wait_worker_idle(&state, 10).await;
+        assert_eq!(
+            sqlite_impl::query_sync(
+                &state,
+                &dir,
+                &ws.0,
+                &allowed,
+                "third after unlock gamma",
+                RoostSearchOrder::Recent,
+                2,
+                160,
+                5000,
+                None,
+            )
+            .expect("t3 indexed after unlock")
+            .0
+            .len(),
+            1
+        );
+
+        srv.abort();
         drop(std::fs::remove_dir_all(&dir));
     }
 

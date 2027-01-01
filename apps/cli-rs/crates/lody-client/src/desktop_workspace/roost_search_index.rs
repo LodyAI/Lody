@@ -2035,10 +2035,23 @@ async fn sync_one_session_strict(
                     return SessionSyncOutcome::FailedRetry;
                 };
 
-                let mut raw_turns: Vec<RawRoostTurn> = fetched
-                    .into_values()
-                    .filter(|t| !encrypted || !t.sealed || (t.body_verified && t.hash_verified))
-                    .collect();
+                let mut unverified_turn_ids: HashSet<String> = HashSet::new();
+                let mut raw_turns: Vec<RawRoostTurn> = Vec::with_capacity(fetched.len());
+                for t in fetched.into_values() {
+                    if encrypted && t.sealed && !(t.body_verified && t.hash_verified) {
+                        unverified_turn_ids.insert(t.turn_id.to_ascii_lowercase());
+                    } else {
+                        raw_turns.push(t);
+                    }
+                }
+                let has_unverified = !unverified_turn_ids.is_empty();
+                if has_unverified {
+                    // Never drop existing indexed rows for turns that are temporarily unverified.
+                    let preserved_links: HashSet<String> = unverified_turn_ids.clone();
+                    remove_turn_ids.retain(|tid| !preserved_links.contains(tid));
+                    remove_primary_ids.retain(|pid| !preserved_links.contains(pid));
+                    remove_message_ids.clear();
+                }
                 raw_turns.sort_by(|a, b| a.turn_id.cmp(&b.turn_id));
                 let opts = RoostProjectionOptions {
                     encrypted,
@@ -2049,7 +2062,10 @@ async fn sync_one_session_strict(
                 let (projected, superseded_ids) =
                     reconstruct_roost_entries_detailed_with_options(&raw_turns, &opts);
                 for sup in superseded_ids {
-                    remove_turn_ids.insert(sup.to_ascii_lowercase());
+                    let lower = sup.to_ascii_lowercase();
+                    if !unverified_turn_ids.contains(&lower) {
+                        remove_turn_ids.insert(lower);
+                    }
                 }
 
                 let mut entries = Vec::new();
@@ -2060,6 +2076,11 @@ async fn sync_one_session_strict(
                 let rm_msgs: Vec<String> = remove_message_ids.into_iter().collect();
                 let rm_prims: Vec<String> = remove_primary_ids.into_iter().collect();
                 let rm_turns: Vec<String> = remove_turn_ids.into_iter().collect();
+                let target_cursor = if has_unverified {
+                    prev_cursor
+                } else {
+                    new_cursor
+                };
 
                 let st = Arc::clone(state);
                 let dir = data_dir.to_owned();
@@ -2071,7 +2092,7 @@ async fn sync_one_session_strict(
                         &dir,
                         &ws,
                         &s,
-                        new_cursor,
+                        target_cursor,
                         now_ms,
                         &rm_msgs,
                         &rm_prims,
@@ -2084,6 +2105,7 @@ async fn sync_one_session_strict(
                 })
                 .await
                 {
+                    Ok(Ok(true)) if has_unverified => SessionSyncOutcome::Unsynced,
                     Ok(Ok(true)) => SessionSyncOutcome::Updated,
                     Ok(Ok(false)) => SessionSyncOutcome::UpToDate,
                     _ => SessionSyncOutcome::FailedRetry,
@@ -2162,10 +2184,15 @@ async fn sync_one_session_strict(
         FetchTurnsOutcome::ReadError => return SessionSyncOutcome::FailedRetry,
     };
 
-    let mut raw_turns: Vec<RawRoostTurn> = fetched_map
-        .into_values()
-        .filter(|t| !encrypted || !t.sealed || (t.body_verified && t.hash_verified))
-        .collect();
+    let mut has_unverified = false;
+    let mut raw_turns: Vec<RawRoostTurn> = Vec::with_capacity(fetched_map.len());
+    for t in fetched_map.into_values() {
+        if encrypted && t.sealed && !(t.body_verified && t.hash_verified) {
+            has_unverified = true;
+        } else {
+            raw_turns.push(t);
+        }
+    }
     raw_turns.sort_by(|a, b| a.turn_id.cmp(&b.turn_id));
     let opts = RoostProjectionOptions {
         encrypted,
@@ -2189,6 +2216,35 @@ async fn sync_one_session_strict(
     let dir = data_dir.to_owned();
     let ws = workspace_id.0.clone();
     let s = sid.to_owned();
+    if has_unverified {
+        // Keep verified turns searchable without wiping existing rows or advancing `event_cursor`
+        // past unverified sealed turns; classify as `Unsynced` so it retries on future kicks
+        // without looping forever.
+        let keep_cursor = known_cursor.unwrap_or(0);
+        return match tokio::task::spawn_blocking(move || {
+            sqlite_impl::patch_session_turns_guarded(
+                &st,
+                &dir,
+                &ws,
+                &s,
+                keep_cursor,
+                now_ms,
+                &[],
+                &[],
+                &[],
+                &entries,
+                &links,
+                expected_epoch,
+                start_gen,
+            )
+        })
+        .await
+        {
+            Ok(Ok(true)) => SessionSyncOutcome::Unsynced,
+            Ok(Ok(false)) => SessionSyncOutcome::UpToDate,
+            _ => SessionSyncOutcome::FailedRetry,
+        };
+    }
     match tokio::task::spawn_blocking(move || {
         sqlite_impl::replace_session_guarded(
             &st,
