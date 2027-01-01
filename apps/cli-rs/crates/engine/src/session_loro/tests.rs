@@ -2150,6 +2150,188 @@ mod cases {
             );
         }
     }
+
+    #[test]
+    fn roost_empty_pending_cache_skips_idle_and_invalidates_on_every_wake() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = WorkspaceId("ws-roost-idle".to_string());
+        let sid = "s-roost-idle";
+        let hub = LoroEngineHub::open_dir(dir.path(), MachineId("m-roost-idle".to_string()))
+            .expect("hub");
+        write_session_meta_entry(
+            &hub,
+            &ws,
+            sid,
+            true,
+            &BTreeMap::from([
+                ("historyBackend".to_string(), json!("roost")),
+                ("latestUserMsgId".to_string(), json!("u-done")),
+                ("lastHandledUserMsgId".to_string(), json!("u-done")),
+            ]),
+        )
+        .expect("seed meta");
+        roost_append_raw_entry(
+            &hub,
+            &ws,
+            sid,
+            &json!({
+                "id": "u-done",
+                "role": "user",
+                "status": "handled",
+                "read": true,
+                "inputConfig": {"prompt": "done"}
+            }),
+        )
+        .expect("seed handled turn");
+
+        // 1. First read populates the cache with a single full projection.
+        roost_test_take_projection_count();
+        assert!(
+            read_pending_loro_session_turns(&hub, &ws, sid)
+                .expect("initial read")
+                .is_empty()
+        );
+        assert_eq!(roost_test_take_projection_count(), 1);
+        assert_eq!(hub.roost_empty_pending.len(), 1);
+
+        // 2. Repeated idle poll skips full room projection entirely.
+        assert!(
+            read_pending_loro_session_turns(&hub, &ws, sid)
+                .expect("cached idle read")
+                .is_empty()
+        );
+        assert_eq!(roost_test_take_projection_count(), 0);
+
+        // 3. A user turn arriving BEFORE `:meta` advances Roost event_cursor -> immediate scan, no miss.
+        roost_append_raw_entry(
+            &hub,
+            &ws,
+            sid,
+            &json!({
+                "id": "u-before-meta",
+                "role": "user",
+                "status": "pending",
+                "inputConfig": {"prompt": "arrived before meta"}
+            }),
+        )
+        .expect("write turn before meta");
+        let pending = read_pending_loro_session_turns(&hub, &ws, sid).expect("scan new turn");
+        assert_eq!(
+            pending
+                .iter()
+                .map(|t| t.turn_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["u-before-meta"]
+        );
+        assert_eq!(roost_test_take_projection_count(), 1);
+        assert_eq!(hub.roost_empty_pending.len(), 0);
+
+        // 4. Completing that turn re-caches empty; repeating stays empty and never duplicates.
+        roost_upsert_raw_entry(
+            &hub,
+            &ws,
+            sid,
+            &json!({
+                "id": "u-before-meta",
+                "role": "user",
+                "status": "handled",
+                "read": true,
+                "inputConfig": {"prompt": "arrived before meta"}
+            }),
+        )
+        .expect("mark handled");
+        assert!(
+            read_pending_loro_session_turns(&hub, &ws, sid)
+                .expect("re-scan after completion")
+                .is_empty()
+        );
+        assert_eq!(roost_test_take_projection_count(), 1);
+        assert!(
+            read_pending_loro_session_turns(&hub, &ws, sid)
+                .expect("idle after completion")
+                .is_empty()
+        );
+        assert_eq!(roost_test_take_projection_count(), 0);
+
+        // 5. Updating `:meta` invalidates the cached stamp even with unchanged Roost cursor.
+        write_session_meta_entry(
+            &hub,
+            &ws,
+            sid,
+            true,
+            &BTreeMap::from([
+                ("historyBackend".to_string(), json!("roost")),
+                ("latestUserMsgId".to_string(), json!("u-meta-wake")),
+                ("lastHandledUserMsgId".to_string(), json!("u-done")),
+            ]),
+        )
+        .expect("update meta");
+        assert!(
+            read_pending_loro_session_turns(&hub, &ws, sid)
+                .expect("rescan after meta update")
+                .is_empty()
+        );
+        assert_eq!(roost_test_take_projection_count(), 1);
+
+        // 6. Updating control doc invalidates the cached stamp even with unchanged Roost cursor and meta.
+        let (room, control) = load_session_doc(&hub, &ws, sid).expect("load control");
+        let before_vv = control.oplog_vv();
+        control
+            .get_map("other")
+            .insert("k", "v")
+            .expect("edit control");
+        commit_session_doc_delta(&hub, &ws, &room, &control, &before_vv).expect("commit control");
+        assert!(
+            read_pending_loro_session_turns(&hub, &ws, sid)
+                .expect("rescan after control edit")
+                .is_empty()
+        );
+        assert_eq!(roost_test_take_projection_count(), 1);
+
+        // 7. Reopening the hub (process restart) starts with an empty cache and scans on first call.
+        drop(hub);
+        let reopened = LoroEngineHub::open_dir(dir.path(), MachineId("m-roost-idle".to_string()))
+            .expect("reopen hub");
+        assert_eq!(reopened.roost_empty_pending.len(), 0);
+        assert!(
+            read_pending_loro_session_turns(&reopened, &ws, sid)
+                .expect("first scan after restart")
+                .is_empty()
+        );
+        assert_eq!(roost_test_take_projection_count(), 1);
+        assert!(
+            read_pending_loro_session_turns(&reopened, &ws, sid)
+                .expect("second idle scan after restart")
+                .is_empty()
+        );
+        assert_eq!(roost_test_take_projection_count(), 0);
+
+        // 8. Cache stays bounded at 512 entries.
+        for i in 0..530 {
+            let s = format!("s-cap-{i}");
+            write_session_meta_entry(
+                &reopened,
+                &ws,
+                &s,
+                true,
+                &BTreeMap::from([("historyBackend".to_string(), json!("roost"))]),
+            )
+            .expect("seed cap meta");
+            roost_append_raw_entry(
+                &reopened,
+                &ws,
+                &s,
+                &json!({"id": "u0", "role": "user", "status": "handled", "read": true}),
+            )
+            .expect("seed cap turn");
+            assert!(
+                read_pending_loro_session_turns(&reopened, &ws, &s)
+                    .expect("cap scan")
+                    .is_empty()
+            );
+        }
+        assert_eq!(reopened.roost_empty_pending.len(), 512);
+    }
 }
 
 #[cfg(test)]

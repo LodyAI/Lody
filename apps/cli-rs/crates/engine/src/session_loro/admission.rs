@@ -4,8 +4,81 @@ use super::{
     roost_read_rpc_turn_lookup,
 };
 use lody_ports::{LoroPendingUserTurn, RpcTurnState};
+use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
+
+const MAX_ROOST_EMPTY_PENDING_ENTRIES: usize = 512;
+
+struct RoostEmptyPendingStamp {
+    event_cursor: u64,
+    meta_snapshot: Value,
+    control_vv: Vec<u8>,
+}
+
+/// Bounded in-memory cache of Roost sessions whose last `filter_pending` scan
+/// returned empty for a specific `(event_cursor, meta_snapshot, control_vv)`.
+/// Any new Roost event (including a user turn written before `:meta`), any
+/// `:meta` update, any control-doc edit, or a process restart misses the cache
+/// and triggers a fresh scan.
+#[derive(Default)]
+pub(crate) struct RoostEmptyPendingCache {
+    entries: Mutex<BTreeMap<(WorkspaceId, String), RoostEmptyPendingStamp>>,
+}
+
+impl RoostEmptyPendingCache {
+    fn matches(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        event_cursor: u64,
+        meta: &Value,
+        control_vv: &[u8],
+    ) -> bool {
+        let guard = self.entries.lock();
+        guard
+            .get(&(workspace_id.clone(), session_id.to_owned()))
+            .is_some_and(|stamp| {
+                stamp.event_cursor == event_cursor
+                    && stamp.control_vv == control_vv
+                    && stamp.meta_snapshot == *meta
+            })
+    }
+
+    fn insert(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        event_cursor: u64,
+        meta: Value,
+        control_vv: Vec<u8>,
+    ) {
+        let mut guard = self.entries.lock();
+        let key = (workspace_id.clone(), session_id.to_owned());
+        if !guard.contains_key(&key) && guard.len() >= MAX_ROOST_EMPTY_PENDING_ENTRIES {
+            guard.pop_first();
+        }
+        guard.insert(
+            key,
+            RoostEmptyPendingStamp {
+                event_cursor,
+                meta_snapshot: meta,
+                control_vv,
+            },
+        );
+    }
+
+    fn remove(&self, workspace_id: &WorkspaceId, session_id: &str) {
+        self.entries
+            .lock()
+            .remove(&(workspace_id.clone(), session_id.to_owned()));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.lock().len()
+    }
+}
 
 pub(super) fn owned_marker(meta: &Value, id: &str) -> bool {
     meta.as_object()
@@ -325,10 +398,38 @@ pub(crate) fn read_pending_loro_session_turns(
 ) -> PortResult<Vec<LoroPendingUserTurn>> {
     let meta =
         Value::Object(read_session_meta_fields(hub, workspace_id, session_id)?.unwrap_or_default());
+    if meta["historyBackend"].as_str() == Some("roost") {
+        let cursor_before = super::roost_read_event_cursor(hub, workspace_id, session_id)?;
+        let control = super::load_session_doc(hub, workspace_id, session_id)?.1;
+        let control_vv = control.oplog_vv().encode();
+        if let Some(c) = cursor_before
+            && hub
+                .roost_empty_pending
+                .matches(workspace_id, session_id, c, &meta, &control_vv)
+        {
+            return Ok(Vec::new());
+        }
+        let rows = SessionRows {
+            history: roost_read_raw_entries(hub, workspace_id, session_id)?,
+            control,
+            queue: Vec::new(),
+        };
+        let pending =
+            super::input_queue::filter_pending(hub, workspace_id, session_id, &rows, &meta);
+        if pending.is_empty()
+            && let Some(c) = cursor_before
+            && super::roost_read_event_cursor(hub, workspace_id, session_id)? == Some(c)
+        {
+            hub.roost_empty_pending
+                .insert(workspace_id, session_id, c, meta, control_vv);
+        } else {
+            hub.roost_empty_pending.remove(workspace_id, session_id);
+        }
+        return Ok(pending);
+    }
     // An active legacy input may already have read=true without a status.
     // Only skip an idle Loro session when neither metadata nor rows can wake it.
-    if meta["historyBackend"].as_str() != Some("roost")
-        && !meta["processingUserMsgId"].is_string()
+    if !meta["processingUserMsgId"].is_string()
         && (!meta["latestUserMsgId"].is_string()
             || meta["latestUserMsgId"] == meta["lastHandledUserMsgId"])
         && !super::needs_full_read(
