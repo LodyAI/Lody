@@ -1042,6 +1042,8 @@ pub struct MachinePrDiscoveryRepo {
     pub base_url: String,
     pub repo_path: String,
     pub branch: String,
+    #[serde(default)]
+    pub native_credentials: bool,
 }
 
 /// Slim PR-polling projection for one active, non-archived, machine-owned session in Meta.
@@ -1060,6 +1062,10 @@ pub struct MachinePrPollSessionMeta {
     pub local_project_id: Option<String>,
     #[serde(default)]
     pub discovery_repos: Vec<MachinePrDiscoveryRepo>,
+    /// Lowercase GitHub `owner/repo` names whose Project Group member uses a local checkout
+    /// (`src.kind == "local"` or `repositoryCheckout.kind == "local"`), requiring ambient credentials only.
+    #[serde(default)]
+    pub native_github_repos: std::collections::BTreeSet<String>,
     #[serde(default)]
     pub last_message_at_ms: Option<i64>,
 }

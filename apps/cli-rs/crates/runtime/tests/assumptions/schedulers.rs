@@ -1691,6 +1691,7 @@ async fn github_pr_poller_runner_writes_automation_checkpoints_and_backs_off_on_
         scope_key: "scope_gh".to_string(),
         interval_ms: 10_000,
         token: Some("ghp_test".to_string()),
+        native_credentials: false,
     };
 
     let pass1 = poll_github_targets(&runtime, std::slice::from_ref(&target), 1_000_000)

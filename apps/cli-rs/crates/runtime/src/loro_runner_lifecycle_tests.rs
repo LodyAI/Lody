@@ -341,6 +341,7 @@ async fn collect_workspace_pr_poll_targets_uses_single_pass_projection_without_p
                     discovery_branch: None,
                     local_project_id: None,
                     discovery_repos: Vec::new(),
+                    native_github_repos: std::collections::BTreeSet::new(),
                     last_message_at_ms: None,
                 },
                 lody_ports::MachinePrPollSessionMeta {
@@ -353,6 +354,7 @@ async fn collect_workspace_pr_poll_targets_uses_single_pass_projection_without_p
                     discovery_branch: None,
                     local_project_id: None,
                     discovery_repos: Vec::new(),
+                    native_github_repos: std::collections::BTreeSet::new(),
                     last_message_at_ms: None,
                 },
             ]))

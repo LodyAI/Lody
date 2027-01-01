@@ -85,6 +85,7 @@ mod plugin_mcp;
 mod plugin_session_events;
 mod plugin_worker;
 mod plugin_workflow_provider;
+pub(crate) mod pr_github_credentials;
 mod session_branch_preflight;
 mod session_inbox_deliver;
 #[cfg(test)]
@@ -277,6 +278,7 @@ pub struct DaemonDependencies {
 }
 
 type AmbientGhTokenCache = Arc<parking_lot::Mutex<Option<(u64, Option<String>)>>>;
+pub type AmbientGithubTokenResolver = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 type FallbackDispatchLockMap =
     Arc<parking_lot::Mutex<BTreeMap<WorkspaceId, Arc<tokio::sync::Mutex<()>>>>>;
 
@@ -319,6 +321,8 @@ pub struct DaemonRuntime {
     auto_title_in_flight: Arc<parking_lot::Mutex<std::collections::BTreeSet<(String, String)>>>,
     fallback_dispatch_locks: FallbackDispatchLockMap,
     gh_token_cache: AmbientGhTokenCache,
+    ambient_github_token_override: Arc<RwLock<Option<AmbientGithubTokenResolver>>>,
+    pub(crate) managed_github_tokens: Arc<pr_github_credentials::ManagedGithubTokenStore>,
     pub(crate) provider_quota_updates: rate_limits::ProviderQuotaRevisions,
     pub(crate) gitlab_mr_poller: Arc<gitlab_mr_poller::GitLabMrPollerClient>,
     pub(crate) git_identity_cache: Arc<git_identity::GitIdentityCache>,
@@ -473,6 +477,10 @@ impl DaemonRuntime {
             )),
             fallback_dispatch_locks: Arc::new(parking_lot::Mutex::new(BTreeMap::new())),
             gh_token_cache: Arc::new(parking_lot::Mutex::new(None)),
+            ambient_github_token_override: Arc::new(RwLock::new(None)),
+            managed_github_tokens: Arc::new(
+                pr_github_credentials::ManagedGithubTokenStore::default(),
+            ),
             gitlab_mr_poller: Arc::new(gitlab_mr_poller::GitLabMrPollerClient::default()),
             git_identity_cache: Arc::new(git_identity::GitIdentityCache::default()),
             git_cred_brokers: Arc::new(git_credential_broker::WorkspaceBrokerRegistry::default()),
@@ -508,6 +516,25 @@ impl DaemonRuntime {
     pub fn set_schedules_disabled(&self, disabled: bool) {
         self.schedules_disabled_override
             .store(disabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Immediately purges and zeroizes all in-memory managed GitHub poll tokens
+    /// (called on sign-out, account switch, or teardown).
+    pub fn purge_managed_github_tokens(&self) {
+        self.managed_github_tokens.purge_all();
+    }
+
+    /// Returns a weak-referenced callback that purges all managed GitHub poll tokens
+    /// whenever the control backend signals logout or an account switch.
+    pub fn managed_github_token_purge_hook(&self) -> Arc<dyn Fn() + Send + Sync> {
+        self.managed_github_tokens.purge_hook()
+    }
+
+    /// Overrides ambient host GitHub token lookup (`GITHUB_TOKEN`/`GH_TOKEN`/`gh auth token`)
+    /// so deterministic tests never read host credentials or invoke `gh`.
+    pub fn with_ambient_github_token_resolver(self, resolver: AmbientGithubTokenResolver) -> Self {
+        *self.ambient_github_token_override.write() = Some(resolver);
+        self
     }
 
     pub fn tonbo_hold(&self) -> &Arc<TonboHoldManager> {
@@ -987,6 +1014,7 @@ impl DaemonRuntime {
         workspace_id: &WorkspaceId,
         erase_local_state: bool,
     ) -> PortResult<usize> {
+        self.managed_github_tokens.purge_workspace(workspace_id);
         self.attachment_backfill.disable_workspace(workspace_id);
         self.store_mirror_sink.unregister_workspace(workspace_id);
         self.deps.diff_store.close_workspace(workspace_id);
@@ -2387,6 +2415,7 @@ impl DaemonRuntime {
     }
 
     pub async fn shutdown_with_budget(&self, budget: Duration) {
+        self.managed_github_tokens.purge_all();
         self.preview_worker.shutdown();
         self.plugin_worker.shutdown();
         self.attachment_backfill.disable_all();

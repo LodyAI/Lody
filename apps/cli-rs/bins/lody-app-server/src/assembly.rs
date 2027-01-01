@@ -1141,6 +1141,12 @@ impl AgentSubsystemController {
                         "started daemon missing during enable",
                     ));
                 };
+                #[cfg(feature = "connected")]
+                if let Some(ref ctrl) = convex_control {
+                    ctrl.set_credential_change_hook(Some(
+                        runtime.managed_github_token_purge_hook(),
+                    ));
+                }
                 let mcp_dispatcher = Some(Arc::new(lody_entry::McpDispatcher::new(
                     Arc::clone(&runtime) as Arc<dyn ApplicationService>,
                     crate::APP_SERVER_VERSION,
@@ -1274,6 +1280,10 @@ impl AgentSubsystemController {
                 budget_ms = ipc_budget.as_millis() as u64,
                 "agentSubsystem IPC handle shutdown exceeded default drain budget"
             );
+        }
+        #[cfg(feature = "connected")]
+        if let Some(ref ctrl) = entry.convex_control {
+            ctrl.set_credential_change_hook(None);
         }
         if let Some(runtime) = entry.runtime {
             runtime.shutdown().await;

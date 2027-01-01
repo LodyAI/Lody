@@ -453,6 +453,7 @@ macro_rules! open_standard_daemon_host {
                 github_poller: ::std::sync::Arc::new(
                     lody_runtime::HttpGithubPollerClient::default()
                         .with_proxy_url(ctx.https_proxy.clone())
+                        .with_ca_bundle(ctx.host_env.custom_ca_bundle_path.clone())
                         .with_clock(::std::sync::Arc::clone(&ctx.clock)),
                 )
                     as ::std::sync::Arc<dyn lody_ports::GithubPollerClientPort>,
