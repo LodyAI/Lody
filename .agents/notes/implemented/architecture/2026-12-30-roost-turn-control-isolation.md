@@ -154,6 +154,12 @@ The interrupting transaction saves the matching producer activation in
 grants no restart. After claim retirement only the same last handled input
 can use the saved evidence.
 
+For an ordinary prompt the original processing claim supplies that evidence.
+Clearing it before the continuation write lost the only reason to retry.
+The host now saves the stable input first. It then records a cancellation
+for the matching submitted pair in the Inbox. This decision lets repair
+close the input and reply together without granting another continuation.
+
 The continuation may reach history after a Stop or before a newer RPC has
 published its activation. A check during planning alone misses both orders.
 The host also checks the original Stop marker on rediscovery. The Inbox

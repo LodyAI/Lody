@@ -505,26 +505,65 @@ async function restartAt(
 
 registerRoostNativeBackendSuite();
 describe('Native turn recovery', () => {
-  it('continues an ordinary interrupted input once without replaying its text', async () => {
-    const f = await steeredExecution();
-    try {
-      const g = await restartAt(f);
+  it.each([
+    'startup',
+    'before write',
+    'before activation',
+    'after write',
+    'before cleanup',
+    'RPC write',
+  ] as const)(
+    'continues an ordinary interrupted input once without replaying its text (%s)',
+    async (cut) => {
+      const f = await steeredExecution();
       try {
-        await g.w.start();
-        await g.w.enqueueSessionCheck(f.sessionId);
-        await g.service.drainInboxExecutions();
-        await g.w.enqueueSessionCheck(f.sessionId);
-        expect(g.prompt).toHaveBeenCalledExactlyOnceWith([{ type: 'text', text: 'continue' }]);
-        expect(await g.backend.readTurn('lody-continue-human-input')).toMatchObject({
-          turn: { status: 'handled', author: { kind: 'system' } },
-        });
+        const g = await restartAt(f);
+        let next = g;
+        try {
+          if (cut === 'before cleanup') {
+            await g.service.continueInterruptedTurn(f.sessionId, g.doc, f.input.inputId);
+          } else if (cut !== 'startup') {
+            const fault = Error('Lost ordinary restart');
+            const append = g.backend.appendUserTurn.bind(g.backend);
+            vi.spyOn(g.backend, 'appendUserTurn').mockImplementationOnce(async (entry) => {
+              if (cut === 'before activation') await g.backend.appendHistoryTurn(entry);
+              if (cut === 'after write') await append(entry);
+              throw fault;
+            });
+            if (cut === 'RPC write') {
+              const failure = vi.spyOn(g.deps, 'recordChatFailure');
+              await g.service.continueSession(g.message, { dispatchSource: 'rpc' });
+              expect(failure).not.toHaveBeenCalled();
+            } else
+              await expect(
+                g.service.continueInterruptedTurn(f.sessionId, g.doc, f.input.inputId)
+              ).rejects.toThrow(fault);
+          }
+          if (cut !== 'startup') next = await restartAt(g);
+          await next.w.start();
+          await next.w.enqueueSessionCheck(f.sessionId);
+          await next.service.drainInboxExecutions();
+          await next.w.enqueueSessionCheck(f.sessionId);
+          if (next !== g) expect(g.prompt).not.toHaveBeenCalled();
+          expect(next.prompt).toHaveBeenCalledExactlyOnceWith([{ type: 'text', text: 'continue' }]);
+          expect(await next.backend.readTurn('human-input')).toMatchObject({
+            turn: { status: 'canceled' },
+          });
+          expect(await next.backend.readTurn('assistant:human-input')).toMatchObject({
+            turn: { finished: true },
+          });
+          expect(await next.backend.readTurn('lody-continue-human-input')).toMatchObject({
+            turn: { status: 'handled', author: { kind: 'system' } },
+          });
+        } finally {
+          if (next !== g) await next.close();
+          await g.close();
+        }
       } finally {
-        await g.close();
+        await f.close();
       }
-    } finally {
-      await f.close();
     }
-  });
+  );
 
   it.each(['initial input', 'open failed', 'gate deadline', 'reopen before finish'] as const)(
     'retains the input link when ACP creates the reply (%s)',
@@ -616,22 +655,29 @@ describe('Native turn recovery', () => {
     }
   );
 
-  it.each(['Stop', 'new RPC', 'new RPC before submit', 'Stop before submit'] as const)(
-    'rejects a continuation overtaken before execution (%s)',
-    async (intent) => {
+  it.each(
+    ['Stop', 'new RPC', 'new RPC before submit', 'Stop before submit'].flatMap((intent) =>
+      ['human-input', 'B'].map((source) => ({ intent, source }))
+    )
+  )(
+    'rejects a continuation overtaken before execution ($intent, $source)',
+    async ({ intent, source }) => {
       const f = await steeredExecution();
       const { sessionId, input } = f;
+      const continuation = `lody-continue-${source}`;
       const writing = createDeferred(),
         release = createDeferred();
       try {
-        expect(await f.steer('B', 'assistant:human-input')).toMatchObject({ applied: true });
+        if (source === 'B')
+          expect(await f.steer('B', 'assistant:human-input')).toMatchObject({ applied: true });
         const g = await restartAt(f);
         const { w, bridge, backend, service } = g;
         try {
           if (intent.endsWith('before submit')) {
             const open = bridge.openExecution;
-            vi.spyOn(bridge, 'openExecution').mockImplementationOnce(async (...args) => {
+            vi.spyOn(bridge, 'openExecution').mockImplementation(async (...args) => {
               const owner = await open(...args);
+              if (args[0].inputId !== continuation) return owner;
               writing.resolve();
               await release.promise;
               return owner;
@@ -642,7 +688,7 @@ describe('Native turn recovery', () => {
               this: NodeLodyHistory,
               ...args
             ) {
-              if (args[0].businessId === 'lody-continue-B') {
+              if (args[0].businessId === continuation) {
                 writing.resolve();
                 await release.promise;
               }
@@ -653,7 +699,7 @@ describe('Native turn recovery', () => {
           await writing.promise;
           let stop;
           if (intent.startsWith('Stop')) {
-            stop = g.stop('assistant:B', 'stop-before-primary');
+            stop = g.stop(`assistant:${source}`, 'stop-before-primary');
             await vi.waitFor(() => expect(readInboxPause(g.storePath, input)).toBe(1), {
               timeout: 5000,
             });
@@ -684,7 +730,7 @@ describe('Native turn recovery', () => {
           if (stop) expect(g.prompt).not.toHaveBeenCalled();
           else expect(g.prompt).toHaveBeenCalledExactlyOnceWith([{ type: 'text', text: 'newer' }]);
           expect(readInboxPause(g.storePath, input)).toBe(stop ? 1 : 0);
-          expect(await backend.readTurn('lody-continue-B')).toMatchObject({
+          expect(await backend.readTurn(continuation)).toMatchObject({
             turn: { status: 'canceled' },
           });
         } finally {

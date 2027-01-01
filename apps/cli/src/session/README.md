@@ -460,9 +460,10 @@ changes who owns the processing claim, and completion never publishes an activat
 - A process end (crash, kill, or shutdown during a running prompt) leaves the input's
   `processingUserMsgId` claim in Session metadata; shutdown keeps it only when the prompt
   was still in flight and the user had not stopped it. When restart dispatch finds that
-  claim on its own Machine for an ended Inbox input, it settles the input as stopped
-  and appends one Lody-authored `continue` input with the
-  interrupted input's Agent configuration (`interrupted-turn-continuation.ts`), unless the
+  claim on its own Machine for an ended Inbox input, it keeps the claim until it
+  has saved the Lody-authored `continue` input with the interrupted Agent configuration
+  or confirmed that continuation is unnecessary. A matching Roost release lets
+  the Inbox close both the input and its reply. Creation is skipped if the
   Session is archived or deleted, newer or queued input exists, a continuation already
   exists, or the input was itself a continuation (id prefix `lody-continue-`). For a
   published Steer, [Inbox settlement](../orchestration/README.md#roost-turn-settlement)

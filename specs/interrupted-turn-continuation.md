@@ -67,8 +67,11 @@ delay); `LODY-TURN-005` guards it.
 - Ordinary dispatch identifies an interrupted prompt by the local Machine's
   `processingUserMsgId` claim and the retired Inbox input. Shutdown retains the
   claim only while an unstopped prompt is running. The Session can look idle
-  on other devices until the Machine restarts. On restart the CLI settles the
-  original input as canceled. The system input uses `lody-continue-<interrupted id>`
+  on other devices until the Machine restarts. For an eligible ordinary prompt,
+  the CLI saves the continuation before retiring the claim. A failed write
+  leaves the claim available. A lost acknowledgment leaves the same ID in
+  history. A matching Roost binding lets repair cancel the input and finish
+  its reply together. The system input uses `lody-continue-<interrupted id>`
   and keeps the Agent, model, mode, options, MCP and Role selection. Ordinary
   dispatch runs it. A prior continuation, archive, deletion, newer activation
   or queued message suppresses creation.

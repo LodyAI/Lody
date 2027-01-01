@@ -138,9 +138,11 @@ succeed only after its ACP output drains. Uncertain delivery stays
 last released pair, without another Stop. For a published handoff, the same
 transaction stores the earlier activation in `resume_after`. This distinguishes
 a process interruption from a user cancellation after the claim is gone.
-Repair acknowledges the binding after both records, the matching claim,
-Steer state and any failure notice
-agree. Once the pair and claim settle, cleanup retries allow fresh work.
+An ordinary prompt keeps its claim until the continuation is durable or
+ineligible. It uses the same released binding to close the input and reply
+together. Repair acknowledges the binding after both records, the matching
+claim, Steer state and any failure notice agree. Once the pair and claim
+settle, cleanup retries allow fresh work.
 A superseded binding cannot change the new history.
 
 The [restart input](../../../../specs/interrupted-turn-continuation.md) cannot

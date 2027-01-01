@@ -5017,18 +5017,28 @@ export class SessionExecutionService {
       continuationExists: existing.state !== 'missing',
       timestamp: new Date(getServerNow()).toISOString(),
     });
-    // Pair repair already owns the verdict and claim of an interrupted handoff.
-    if (!handoff) {
-      await this.markDispatchCancelled(sessionId, sessionDoc, userTurnId);
-      await setTurnIdle(sessionDoc, userTurnId);
-    }
     this.deps.logger.info(
       `[${sessionId}] Interrupted Turn ${userTurnId}: ${plan.kind === 'continue' ? 'continuing' : `not continued (${plan.reason})`}`
     );
-    if (plan.kind === 'continue') {
-      await backend.appendUserTurn(plan.entry);
-      this.onInboxReleased?.(sessionId);
+    if (plan.kind === 'continue') await backend.appendUserTurn(plan.entry);
+    // Keep the ordinary claim until the continuation is durable. Then close the
+    // released pair together, even if this process exits before finalization.
+    if (!handoff) {
+      const decision =
+        backend.turnSettlement &&
+        this.operationInbox?.interruptTurn({
+          sessionId,
+          inputId: userTurnId,
+          executionId: this.getAssistantEntryIdForUserTurn(userTurnId),
+          generation: backend.turnSettlement.generation,
+        });
+      if (decision) await this.repairTurnHistory(sessionId, sessionDoc);
+      else {
+        await this.markDispatchCancelled(sessionId, sessionDoc, userTurnId);
+        await setTurnIdle(sessionDoc, userTurnId);
+      }
     }
+    if (plan.kind === 'continue') this.onInboxReleased?.(sessionId);
     return true;
   }
 
@@ -6528,32 +6538,30 @@ export class SessionExecutionService {
           span.end({ outcome: 'inbox-input-ended' });
           return 'inbox-input-ended';
         }
-        // A process end interrupted this input: settle it like Stop and continue once.
+        // A storage failure leaves the claim or the saved pair for the watcher's
+        // existing retry. Only a definitive rejection is a send-again failure.
         const continued = await this.continueInterruptedTurn(
           sessionId,
           sessionDoc,
           userTurnId
-        ).catch((continueCause: unknown) => {
+        ).catch((error: unknown) => {
           this.deps.logger.warn(
-            `[${sessionId}] Cannot continue interrupted input ${userTurnId}: ${formatErrorMessage(continueCause)}`
+            `[${sessionId}] Cannot continue interrupted input ${userTurnId}: ${formatErrorMessage(error)}`
           );
-          return false;
         });
-        if (continued) {
-          await closeLeftoverEntry();
-          span.end({ outcome: 'inbox-input-interrupted' });
-          return 'inbox-input-ended';
+        if (continued === undefined) {
+          span.end({ outcome: 'execution-deferred' });
+          return 'execution-deferred';
         }
-        // An ended input is never admitted again (no replay), so leaving its user
-        // turn pending would make dispatch select it ahead of every later message.
-        await this.retireEndedInboxInputTurn(sessionId, sessionDoc, userTurnId).catch(
-          (retireCause: unknown) =>
-            this.deps.logger.warn(
-              `[${sessionId}] Failed to retire ended Inbox input ${userTurnId}: ${formatErrorMessage(retireCause)}`
-            )
-        );
+        if (!continued)
+          await this.retireEndedInboxInputTurn(sessionId, sessionDoc, userTurnId).catch(
+            (error: unknown) =>
+              this.deps.logger.warn(
+                `[${sessionId}] Failed to retire ended Inbox input ${userTurnId}: ${formatErrorMessage(error)}`
+              )
+          );
         await closeLeftoverEntry();
-        span.end({ outcome: 'inbox-input-ended' });
+        span.end({ outcome: continued ? 'inbox-input-interrupted' : 'inbox-input-ended' });
         return 'inbox-input-ended';
       }
       if (releaseRetryFailed) {
@@ -8225,7 +8233,7 @@ export class SessionExecutionService {
         before?.processingUserMsgId === source.continuedBy
           ? (predecessor?.inputId ?? source.continuedBy)
           : null;
-      const tail = inbox.interruptHandoff(source, resumeAfter);
+      const tail = inbox.interruptTurn({ ...source, inputId: source.continuedBy }, resumeAfter);
       if (tail) pending = [...pending, tail];
     }
     let firstFailure: { cause: unknown } | undefined;

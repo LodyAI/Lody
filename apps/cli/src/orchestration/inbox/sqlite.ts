@@ -610,11 +610,7 @@ export class InboxSqlite {
     return this.transaction(() => {
       const current = this.state(input);
       if (input.kind === 'automation' && current.paused) return false;
-      const old = this.db
-        .prepare(
-          'SELECT canceled FROM inbox_inputs WHERE workspace_id=? AND session_id=? AND input_id=?'
-        )
-        .get(input.workspaceId, input.sessionId, input.inputId) as { canceled: number } | undefined;
+      const old = this.inputStatus(input.workspaceId, input.sessionId, input.inputId);
       const decision = inputAcceptance(old ? old.canceled !== 0 : undefined);
       if (decision !== 'accept') return decision === 'duplicate';
       if (
@@ -752,15 +748,15 @@ export class InboxSqlite {
     });
   }
   /** The latest released reply can be stopped directly. Automatic retirement
-   * additionally requires the submitted successor of an actual transfer. */
+   * additionally requires a matching submitted input in this generation. */
   private cancelReleasedTurn(
     workspaceId: string,
     sessionId: string,
     executionId: string,
-    source?: InboxTurnDecision,
+    source?: Pick<InboxTurnBinding, 'inputId' | 'generation'>,
     resumeAfter: string | null = null
   ) {
-    const inputId = source?.continuedBy ?? null;
+    const inputId = source?.inputId ?? null;
     const generation = source?.generation ?? null;
     const endedAt = Date.parse(this.now());
     const row = this.db
@@ -776,10 +772,10 @@ export class InboxSqlite {
       | undefined;
     return row && resumeAfter ? { ...row, resumeAfter } : row;
   }
-  interruptHandoff(
+  interruptTurn(
     workspaceId: string,
     owner: string,
-    source: InboxTurnDecision,
+    source: Omit<InboxTurnBinding, 'assistantId'>,
     resumeAfter: string | null
   ) {
     return this.transaction(() => {
@@ -921,24 +917,21 @@ export class InboxSqlite {
       return true;
     });
   }
-  inputKind(scope: InboxScope, inputId: string): 'human' | 'task' | 'automation' | undefined {
-    const row = this.db
+  private requesterInput(scope: InboxScope, inputId: string) {
+    return this.db
       .prepare(
-        'SELECT kind FROM inbox_inputs WHERE workspace_id=? AND session_id=? AND user_id=? AND input_id=? AND canceled=0'
+        'SELECT kind,canceled,finished FROM inbox_inputs WHERE workspace_id=? AND session_id=? AND user_id=? AND input_id=?'
       )
       .get(scope.workspaceId, scope.sessionId, scope.userId, inputId) as
-      | { kind: 'human' | 'task' | 'automation' }
+      | { kind: 'human' | 'task' | 'automation'; canceled: number; finished: number }
       | undefined;
-    return row?.kind;
+  }
+  inputKind(scope: InboxScope, inputId: string) {
+    const row = this.requesterInput(scope, inputId);
+    return row?.canceled === 0 ? row.kind : undefined;
   }
   acceptedAutomationInput(scope: InboxScope, inputId: string): boolean {
-    return (
-      this.db
-        .prepare(
-          "SELECT 1 FROM inbox_inputs WHERE workspace_id=? AND session_id=? AND user_id=? AND input_id=? AND kind='automation'"
-        )
-        .get(scope.workspaceId, scope.sessionId, scope.userId, inputId) !== undefined
-    );
+    return this.requesterInput(scope, inputId)?.kind === 'automation';
   }
   preferredHumanInput(workspaceId: string, sessionId: string): string | undefined {
     const row = this.db
@@ -948,16 +941,21 @@ export class InboxSqlite {
       .get(workspaceId, sessionId) as { input_id: string } | undefined;
     return row?.input_id;
   }
+  private inputStatus(workspaceId: string, sessionId: string, inputId: string) {
+    return this.db
+      .prepare(
+        'SELECT canceled,finished,cancellation_reason FROM inbox_inputs WHERE workspace_id=? AND session_id=? AND input_id=?'
+      )
+      .get(workspaceId, sessionId, inputId) as
+      | { canceled: number; finished: number; cancellation_reason: string | null }
+      | undefined;
+  }
   inputCancellationReason(
     workspaceId: string,
     sessionId: string,
     inputId: string
   ): 'user_stop' | undefined {
-    const row = this.db
-      .prepare(
-        'SELECT cancellation_reason FROM inbox_inputs WHERE workspace_id=? AND session_id=? AND input_id=?'
-      )
-      .get(workspaceId, sessionId, inputId) as { cancellation_reason: string | null } | undefined;
+    const row = this.inputStatus(workspaceId, sessionId, inputId);
     return row?.cancellation_reason === 'user_stop' ? 'user_stop' : undefined;
   }
   executionRelease(scope: InboxScope, executionId: string): InboxRelease['outcome'] | undefined {
@@ -972,20 +970,11 @@ export class InboxSqlite {
   }
   /** True once an input finished or was canceled; `begin` never admits it again. */
   inputEnded(workspaceId: string, sessionId: string, inputId: string): boolean {
-    const row = this.db
-      .prepare(
-        'SELECT canceled,finished FROM inbox_inputs WHERE workspace_id=? AND session_id=? AND input_id=?'
-      )
-      .get(workspaceId, sessionId, inputId) as { canceled: number; finished: number } | undefined;
+    const row = this.inputStatus(workspaceId, sessionId, inputId);
     return row?.canceled === 1 || row?.finished === 1;
   }
   inputCanceled(workspaceId: string, sessionId: string, inputId: string): boolean {
-    const row = this.db
-      .prepare(
-        'SELECT canceled FROM inbox_inputs WHERE workspace_id=? AND session_id=? AND input_id=?'
-      )
-      .get(workspaceId, sessionId, inputId) as { canceled: number } | undefined;
-    return row?.canceled === 1;
+    return this.inputStatus(workspaceId, sessionId, inputId)?.canceled === 1;
   }
   canSubmit(scope: InboxScope, executionId: string, owner: string): boolean {
     const current = this.state(scope);
@@ -1261,13 +1250,7 @@ export class InboxSqlite {
       const current = this.state(s);
       if (owner && !this.currentOwner(s.workspaceId, owner)) return false;
       if (!('inputId' in s) || typeof s.inputId !== 'string') return false;
-      const input = this.db
-        .prepare(
-          'SELECT canceled,finished,kind FROM inbox_inputs WHERE workspace_id=? AND session_id=? AND user_id=? AND input_id=?'
-        )
-        .get(s.workspaceId, s.sessionId, s.userId, s.inputId) as
-        | { canceled: number; finished: number; kind: string }
-        | undefined;
+      const input = this.requesterInput(s, s.inputId);
       if (
         input
           ? input.canceled || input.finished

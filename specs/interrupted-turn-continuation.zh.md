@@ -35,7 +35,7 @@ CLI 接收输入后，即使进程被强制终止，用户仍要能在会话列�
 
 - 初始调查检查了 `apps/cli/src/orchestration/inbox/sqlite.ts` 的启动收尾、`apps/cli/src/orchestration/README.md` 的不重放约定、`packages/components/src/providers/workspace-writer-impl.ts` 的启动顺序，以及 loro-repo 0.25.1 的 `MetaPersister`、`apps/cli/src/lib/loro/doc.ts` 和 `packages/components/src/providers/create-workspace-runtime.ts` 的默认延迟。
 - 当时的实测中，直接终止进程后，`repo.sqlite3` 有历史记录却没有元数据。延迟 7 秒再终止时，元数据在最后一次历史写入后 5.2 秒出现，重启后能看到会话。
-- 普通调度根据本机的 `processingUserMsgId` 和已结束的 Inbox 输入识别中断。正常退出时，只有仍在运行、用户未叫停的请求才保留处理标记。本机重启前，其他设备可能看到空闲的会话。重启时 CLI 将原输入标为已取消。系统输入使用 `lody-continue-<interrupted id>`，沿用原 Agent、模型、模式、选项、MCP 和角色配置，由普通调度执行。原输入已是续跑、续跑已存在、会话归档或删除、有更新的激活或排队消息时，均跳过创建。
+- 普通调度根据本机的 `processingUserMsgId` 和已结束的 Inbox 输入识别中断。正常退出时，只有仍在运行、用户未叫停的请求才保留处理标记。本机重启前，其他设备可能看到空闲的会话。符合续跑条件时，CLI 先保存续跑输入，再清除处理标记。写入失败时仍可根据标记恢复，回执丢失时可按同一个 ID 找回正文。Roost 绑定匹配时，收尾会一起取消原输入并结束回复。系统输入使用 `lody-continue-<interrupted id>`，沿用原 Agent、模型、模式、选项、MCP 和角色配置，由普通调度执行。原输入已是续跑、续跑已存在、会话归档或删除、有更新的激活或排队消息时，均跳过创建。
 - 已发布的 Roost Steer 在 [Inbox 收尾](../apps/cli/src/orchestration/README.md#roost-turn-settlement)时把原激活 ID 存在本地中断记录中。即使处理标记已清除，迟到的输入或再次重启仍能使用这一证据。提交前始终优先处理 Stop 和新请求。[原生恢复测试](../apps/cli/tests/roost-session-backend-contract-queries-part-2.test.ts)重新打开已提交的状态，核对实际发给 Agent 的请求。
 - 当前界面将系统发送的 `continue` 显示得和人工输入一样。自动 Inbox 批次不会续跑。加密工作区中，Lody 无法代替用户签名，仍会提示重新发送。请求开始前正常退出不会续跑，请求已结束但尚未清除处理标记时崩溃仍可能触发一次续跑。远程机器只继续本机中断的回合，定时任务按记录的输入继续。
 - 既有验证包括 `apps/cli/src/session/interrupted-turn-continuation.test.ts` 的机器归属、文本、作者、配置、至多一次和用户优先规则，`apps/cli/tests/session-execution-service-inbox.test.ts` 的退出行为，以及 `apps/cli/tests/session-execution-service-turns-part-2.test.ts` 的启动收尾。桌面旅程 `e2e/src/specs/turn-lifecycle.spec.ts` 中的 `LODY-TURN-001` 到 `005` 曾通过。禁用续跑后，正常重启的 `LODY-TURN-003` 和强制终止进程树的 `LODY-TURN-004` 会失败。
