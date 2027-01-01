@@ -215,6 +215,27 @@ async fn machine_supports_session_queue_operations(
         .is_some_and(|v| (1..=9_007_199_254_740_991).contains(&v))
 }
 
+fn map_queue_enqueue_rpc_error(input_id: &str, err: PortError) -> PortResult<SendTurnResult> {
+    match err.kind {
+        PortErrorKind::Forbidden | PortErrorKind::InvalidInput => Err(err),
+        PortErrorKind::Timeout if err.message == "rpc_pre_send_timeout" => {
+            Err(PortError::new(PortErrorKind::Unavailable, err.message))
+        }
+        PortErrorKind::Unavailable
+            if matches!(
+                err.message.as_str(),
+                "rpc_unavailable" | "machine_unavailable" | "machine_offline"
+            ) =>
+        {
+            Err(err)
+        }
+        _ => Ok(SendTurnResult::Unknown {
+            id: input_id.to_owned(),
+            reason: Some("queue_operation_unconfirmed".to_owned()),
+        }),
+    }
+}
+
 fn parse_queue_enqueue_reply(sid: &str, input_id: &str, reply: &Value) -> SendTurnResult {
     let envelope_ok = reply["type"] == "session/queue-operation_response"
         && reply["sessionId"] == sid
@@ -672,10 +693,7 @@ impl DesktopWindow {
                             }
                             Ok(res)
                         }
-                        Err(_) => Ok(SendTurnResult::Unknown {
-                            id: input_id.to_owned(),
-                            reason: Some("queue_operation_unconfirmed".to_owned()),
-                        }),
+                        Err(err) => map_queue_enqueue_rpc_error(input_id, err),
                     };
                 }
                 let mq_item = json!({
@@ -2209,5 +2227,49 @@ mod tests {
             rows < 50,
             "expected O(1) machine doc read, scanned {rows} rows"
         );
+    }
+
+    #[test]
+    fn queue_enqueue_rpc_error_retries_only_pre_send_and_rejects_forbidden() {
+        // Pre-send failures (`append_started == false`) map to Unavailable -> Error::Busy (-32001).
+        for err in [
+            PortError::new(PortErrorKind::Timeout, "rpc_pre_send_timeout"),
+            PortError::new(PortErrorKind::Unavailable, "rpc_unavailable"),
+            PortError::new(PortErrorKind::Unavailable, "machine_unavailable"),
+            PortError::new(PortErrorKind::Unavailable, "machine_offline"),
+        ] {
+            let mapped = super::map_queue_enqueue_rpc_error("in-1", err.clone())
+                .expect_err("pre-send failure must be retryable");
+            assert_eq!(mapped.kind, PortErrorKind::Unavailable, "for {err:?}");
+            assert_eq!(mapped.message, err.message);
+        }
+
+        // Permission/auth refusals fail closed and are never retried.
+        for err in [
+            PortError::new(PortErrorKind::Forbidden, "permission_denied"),
+            PortError::new(PortErrorKind::Forbidden, "e2ee_workspace_locked"),
+            PortError::new(PortErrorKind::InvalidInput, "invalid_request"),
+        ] {
+            let mapped = super::map_queue_enqueue_rpc_error("in-1", err.clone())
+                .expect_err("refusal must propagate");
+            assert_eq!(mapped.kind, err.kind);
+            assert_eq!(mapped.message, err.message);
+        }
+
+        // Post-send timeouts / unconfirmed errors stay Unknown.
+        for err in [
+            PortError::new(PortErrorKind::Timeout, "rpc_timeout"),
+            PortError::new(PortErrorKind::Unavailable, "remote_rpc_failed"),
+        ] {
+            let mapped = super::map_queue_enqueue_rpc_error("in-1", err)
+                .expect("post-send error must become Unknown");
+            assert_eq!(
+                mapped,
+                SendTurnResult::Unknown {
+                    id: "in-1".to_owned(),
+                    reason: Some("queue_operation_unconfirmed".to_owned()),
+                }
+            );
+        }
     }
 }

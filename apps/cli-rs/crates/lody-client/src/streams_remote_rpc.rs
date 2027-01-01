@@ -407,6 +407,22 @@ impl StreamsRemoteMachineRpc {
         }
     }
 
+    fn is_queue_enqueue(method: &str, params: &Value) -> bool {
+        method == "session/queue-operation"
+            && params
+                .get("command")
+                .and_then(|c| c.get("action"))
+                .and_then(Value::as_str)
+                == Some("enqueue")
+    }
+
+    /// Reply-only budget applied after `append` succeeds. Queue enqueue uses the
+    /// full `deadline` before/during `append` so slow grants or stream setup do not
+    /// abort persistence, then bounds only the wait for the machine's confirmation.
+    fn reply_wait_timeout(&self, method: &str, params: &Value) -> Option<Duration> {
+        Self::is_queue_enqueue(method, params).then(|| Duration::from_secs(3).min(self.timeout))
+    }
+
     async fn send(
         &self,
         call: Call<'_>,
@@ -532,37 +548,22 @@ impl StreamsRemoteMachineRpc {
                 .await
                 .map_err(map_post_send_transport_err)?;
         }
-        let mut skipped_bad_frames: usize = 0;
-        loop {
-            let (next, batch) = self
-                .http
-                .read(&res, token, &offset)
-                .await
-                .map_err(map_post_send_transport_err)?;
-            if engine.workspace_security_mode(ws) != mode {
-                return Err(rejected());
-            }
-            let v3_id = crypto.as_ref().filter(|c| c.v3).map(|c| c.id.as_str());
-            for item in response_batch(&batch, v3_id)? {
-                let reply = match item {
-                    ResponseBatchItem::Record(val) => val,
-                    ResponseBatchItem::BadMatchingV3 => {
-                        skipped_bad_frames = skipped_bad_frames.saturating_add(1);
-                        if skipped_bad_frames > MAX_SKIPPED_BAD_FRAMES_PER_CALL {
-                            return Err(rejected());
-                        }
-                        continue;
-                    }
-                };
-                let (responder, mut result) = if let Some(c) = crypto.as_mut() {
-                    if reply["id"] != c.id {
-                        continue;
-                    }
-                    let result = match c.open_classified(&reply) {
-                        EncryptedOpenOutcome::Complete(val) => val,
-                        EncryptedOpenOutcome::PendingPage => continue,
-                        EncryptedOpenOutcome::AuthenticatedError(err) => return Err(err),
-                        EncryptedOpenOutcome::UnauthenticatedOrMalformed => {
+        let reply_loop = async {
+            let mut skipped_bad_frames: usize = 0;
+            loop {
+                let (next, batch) = self
+                    .http
+                    .read(&res, token, &offset)
+                    .await
+                    .map_err(map_post_send_transport_err)?;
+                if engine.workspace_security_mode(ws) != mode {
+                    return Err(rejected());
+                }
+                let v3_id = crypto.as_ref().filter(|c| c.v3).map(|c| c.id.as_str());
+                for item in response_batch(&batch, v3_id)? {
+                    let reply = match item {
+                        ResponseBatchItem::Record(val) => val,
+                        ResponseBatchItem::BadMatchingV3 => {
                             skipped_bad_frames = skipped_bad_frames.saturating_add(1);
                             if skipped_bad_frames > MAX_SKIPPED_BAD_FRAMES_PER_CALL {
                                 return Err(rejected());
@@ -570,53 +571,77 @@ impl StreamsRemoteMachineRpc {
                             continue;
                         }
                     };
-                    c.recheck(&engine, ws).await?;
-                    if let Some(target) = personal {
-                        target.verify(engine.as_ref()).await?;
-                    }
-                    (hex::encode(c.peer), result)
-                } else {
-                    if reply["id"] != call.id {
-                        continue;
-                    }
-                    if reply["machineId"] != call.mid.0
-                        || reply["rpcVersion"] != "1"
-                        || reply["jsonrpc"] != "2.0"
-                        || reply["method"] != call.method
-                        || reply.get("error").is_some() == reply.get("result").is_some()
-                    {
-                        return Err(invalid());
-                    }
-                    if let Some(error) = reply.get("error") {
-                        return Err(remote_error(error["code"].as_str()));
-                    }
-                    let result = if let Some(owner) = &call.owner {
-                        OwnerCipher::new(owner)?.open(&reply["result"])?
+                    let (responder, mut result) = if let Some(c) = crypto.as_mut() {
+                        if reply["id"] != c.id {
+                            continue;
+                        }
+                        let result = match c.open_classified(&reply) {
+                            EncryptedOpenOutcome::Complete(val) => val,
+                            EncryptedOpenOutcome::PendingPage => continue,
+                            EncryptedOpenOutcome::AuthenticatedError(err) => return Err(err),
+                            EncryptedOpenOutcome::UnauthenticatedOrMalformed => {
+                                skipped_bad_frames = skipped_bad_frames.saturating_add(1);
+                                if skipped_bad_frames > MAX_SKIPPED_BAD_FRAMES_PER_CALL {
+                                    return Err(rejected());
+                                }
+                                continue;
+                            }
+                        };
+                        c.recheck(&engine, ws).await?;
+                        if let Some(target) = personal {
+                            target.verify(engine.as_ref()).await?;
+                        }
+                        (hex::encode(c.peer), result)
                     } else {
-                        reply["result"].clone()
+                        if reply["id"] != call.id {
+                            continue;
+                        }
+                        if reply["machineId"] != call.mid.0
+                            || reply["rpcVersion"] != "1"
+                            || reply["jsonrpc"] != "2.0"
+                            || reply["method"] != call.method
+                            || reply.get("error").is_some() == reply.get("result").is_some()
+                        {
+                            return Err(invalid());
+                        }
+                        if let Some(error) = reply.get("error") {
+                            return Err(remote_error(error["code"].as_str()));
+                        }
+                        let result = if let Some(owner) = &call.owner {
+                            OwnerCipher::new(owner)?.open(&reply["result"])?
+                        } else {
+                            reply["result"].clone()
+                        };
+                        (String::new(), result)
                     };
-                    (String::new(), result)
-                };
-                if call.method == "local-project/control" {
-                    if result["ok"] != true {
-                        return Err(remote_error(result["code"].as_str()));
+                    if call.method == "local-project/control" {
+                        if result["ok"] != true {
+                            return Err(remote_error(result["code"].as_str()));
+                        }
+                        if result["type"] != call.params["request"]["type"]
+                            || result.get("result").is_none()
+                        {
+                            return Err(invalid());
+                        }
+                        result = result["result"].take();
                     }
-                    if result["type"] != call.params["request"]["type"]
-                        || result.get("result").is_none()
-                    {
-                        return Err(invalid());
-                    }
-                    result = result["result"].take();
+                    return Ok(RemoteFeatureRpcReply {
+                        responder_device_id: responder,
+                        result,
+                    });
                 }
-                return Ok(RemoteFeatureRpcReply {
-                    responder_device_id: responder,
-                    result,
-                });
+                if next.is_empty() {
+                    return Err(invalid());
+                }
+                offset = next;
             }
-            if next.is_empty() {
-                return Err(invalid());
-            }
-            offset = next;
+        };
+        if let Some(reply_timeout) = self.reply_wait_timeout(call.method, &call.params) {
+            tokio::time::timeout(reply_timeout, reply_loop)
+                .await
+                .map_err(|_| remote_error(Some("rpc_timeout")))?
+        } else {
+            reply_loop.await
         }
     }
 }
@@ -2860,3 +2885,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "streams_remote_rpc_queue_tests.rs"]
+mod queue_tests;
