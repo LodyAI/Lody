@@ -1085,9 +1085,16 @@ fn canonical_attach_control_range_refresh_and_turn_detail_round_trip() {
         user_turn_id: Some("u1".into()),
         finished: true,
         item_count: 3,
+        author_kind: Some("agent".into()),
+        input_tokens: Some(100),
+        output_tokens: Some(40),
+        cache_read_input_tokens: Some(80),
+        cache_creation_input_tokens: Some(15),
+        reasoning_output_tokens: Some(25),
         file_diff_count: 1,
         file_diff_add: 10,
         file_diff_del: 2,
+        has_turn_metadata: true,
         ..TurnSummaryDetail::default()
     }));
     assert_eq!(

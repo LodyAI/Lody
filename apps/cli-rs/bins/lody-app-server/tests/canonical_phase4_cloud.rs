@@ -1283,6 +1283,232 @@ async fn cloud_canonical_plaintext_full_lifecycle_live_watch_fence_and_cold_rest
         .await;
     assert!(range_resp.get("error").is_none(), "{range_resp}");
 
+    // Seed a rich Roost turn with permissionRequest, tool details, image_group (2 distinct IDs),
+    // all 5 tokenUsage counters, singular fileDiff, and agent author; verify full wire parity over UDS.
+    let rich_asst_id = "cloud-asst-rich-parity";
+    let rich_entry = json!({
+        "id": rich_asst_id,
+        "role": "assistant",
+        "userTurnId": user_turn_1,
+        "timestamp": "2026-12-31T00:00:05.000Z",
+        "finished": false,
+        "status": "processing",
+        "author": {
+            "v": 1,
+            "kind": "agent",
+            "sessionId": "s-parent-cloud",
+            "turnId": user_turn_1,
+            "name": "Cloud Reviewer"
+        },
+        "modelInfo": { "modelId": "claude-opus-4-6", "name": "Claude Opus 4.6" },
+        "tokenUsage": {
+            "inputTokens": 400,
+            "outputTokens": 120,
+            "cacheReadInputTokens": 300,
+            "cacheCreationInputTokens": 50,
+            "reasoningOutputTokens": 60
+        },
+        "fileDiff": [{ "filePath": "src/cloud.rs", "add": 8, "del": 2, "status": "modified" }],
+        "items": [
+            {
+                "type": "tool_call",
+                "toolCallId": "tc-cloud-perm",
+                "title": "Run cloud check",
+                "kind": "execute",
+                "status": "pending",
+                "rawInput": { "command": "cargo check" },
+                "rawOutput": { "stdout": "ok" },
+                "locations": [{ "path": "src/cloud.rs", "line": 10 }],
+                "content": [{ "type": "terminal_command", "command": "cargo", "args": ["check"] }],
+                "permissionRequest": {
+                    "requestId": "req-cloud-approve-1",
+                    "options": [{ "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" }]
+                }
+            },
+            {
+                "type": "image_group",
+                "images": [
+                    { "imageId": "cloud-img-1", "fileName": "a.png", "mimeType": "image/png", "sizeBytes": 100 },
+                    { "imageId": "cloud-img-2", "fileName": "b.png", "mimeType": "image/png", "sizeBytes": 200 }
+                ]
+            },
+            { "type": "text", "text": "Cloud rich turn ready", "messagePhase": "final_answer" }
+        ]
+    });
+    let rich_key_b64 = base64::engine::general_purpose::STANDARD.encode(
+        serde_json::to_vec(&json!(["message", rich_asst_id, "primary"])).expect("rich key json"),
+    );
+    let rich_envelope = json!({
+        "lodyHistory": {
+            "version": "1",
+            "kind": "message",
+            "businessId": rich_asst_id,
+            "segmentId": "primary",
+        },
+        "content": rich_entry
+    });
+    live_roost
+        .write_batch(
+            vec![
+                loro_repo_client::loro_repo_types::RoostBatchWrite::CreateOnce {
+                    key_b64: rich_key_b64.clone(),
+                    parents: Vec::new(),
+                    content_json: serde_json::to_string(&rich_envelope).expect("rich envelope"),
+                },
+                loro_repo_client::loro_repo_types::RoostBatchWrite::SealOnce {
+                    key_b64: rich_key_b64,
+                    expected_next_seq: 1,
+                },
+            ],
+            loro_repo_client::RoostWriteBatchOpts {
+                owner_b64: owner_b64.clone(),
+                ..loro_repo_client::RoostWriteBatchOpts::default()
+            },
+        )
+        .await
+        .expect("write rich parity roost turn");
+    let rich_tail = ui
+        .request(
+            141,
+            METHOD_VIEW_READ,
+            serde_json::to_value(Read::Page(PageRequest {
+                query: Query::History {
+                    workspace_id: ws_plain.clone(),
+                    session_id: sid_roost.clone(),
+                    projection: Projection::Turns,
+                },
+                window: Window {
+                    at: Position::Tail,
+                    rows: 10,
+                    bytes: MESSAGE_BYTES,
+                },
+            }))
+            .expect("rich tail read"),
+        )
+        .await;
+    assert!(rich_tail.get("error").is_none(), "{rich_tail}");
+    let rich_row = rich_tail["result"]["page"]["items"]
+        .as_array()
+        .expect("rich items")
+        .iter()
+        .find(|row| row["id"] == rich_asst_id)
+        .expect("rich row present");
+    assert_eq!(rich_row["detail"]["hasPendingPermission"], json!(true));
+    assert_eq!(rich_row["detail"]["cacheReadInputTokens"], json!(300));
+    assert_eq!(rich_row["detail"]["cacheCreationInputTokens"], json!(50));
+    assert_eq!(rich_row["detail"]["reasoningOutputTokens"], json!(60));
+    assert_eq!(rich_row["detail"]["authorKind"], json!("agent"));
+    assert_eq!(rich_row["detail"]["hasTurnMetadata"], json!(true));
+    assert_eq!(rich_row["detail"]["fileDiffCount"], json!(1));
+    let rich_ver = rich_row["version"].as_u64().expect("rich version") as u32;
+
+    let rich_blocks_resp = ui
+        .request(
+            142,
+            METHOD_VIEW_READ,
+            serde_json::to_value(Read::Range(RangeRead {
+                query: RangeQuery {
+                    workspace_id: ws_plain.clone(),
+                    session_id: sid_roost.clone(),
+                    id: TurnId(rich_asst_id.to_owned()),
+                    version: Revision(rich_ver),
+                    field: FieldTarget::Blocks,
+                },
+                range: RangeWindow {
+                    start: RangeStart::Offset(0),
+                    bytes: MESSAGE_BYTES,
+                    rows: Some(16),
+                },
+            }))
+            .expect("rich blocks read"),
+        )
+        .await;
+    assert!(
+        rich_blocks_resp.get("error").is_none(),
+        "{rich_blocks_resp}"
+    );
+    let rich_blocks: Vec<Value> = serde_json::from_str(
+        rich_blocks_resp["result"]["data"]
+            .as_str()
+            .expect("blocks data"),
+    )
+    .expect("valid blocks json");
+    assert_eq!(
+        rich_blocks[0]["permissionRequest"]["requestId"],
+        json!("req-cloud-approve-1")
+    );
+    assert_eq!(rich_blocks[0]["rawInput"]["command"], json!("cargo check"));
+    assert_eq!(
+        rich_blocks[0]["locations"][0]["path"],
+        json!("src/cloud.rs")
+    );
+    assert_eq!(rich_blocks[1]["kind"], json!("image_group"));
+    assert_eq!(rich_blocks[1]["images"][0]["imageId"], json!("cloud-img-1"));
+    assert_eq!(rich_blocks[1]["images"][1]["imageId"], json!("cloud-img-2"));
+
+    let rich_meta_resp = ui
+        .request(
+            143,
+            METHOD_VIEW_READ,
+            serde_json::to_value(Read::Range(RangeRead {
+                query: RangeQuery {
+                    workspace_id: ws_plain.clone(),
+                    session_id: sid_roost.clone(),
+                    id: TurnId(rich_asst_id.to_owned()),
+                    version: Revision(rich_ver),
+                    field: FieldTarget::UserInput,
+                },
+                range: RangeWindow {
+                    start: RangeStart::Offset(0),
+                    bytes: MESSAGE_BYTES,
+                    rows: None,
+                },
+            }))
+            .expect("rich meta read"),
+        )
+        .await;
+    assert!(rich_meta_resp.get("error").is_none(), "{rich_meta_resp}");
+    let rich_meta: Value = serde_json::from_str(
+        rich_meta_resp["result"]["data"]
+            .as_str()
+            .expect("meta data"),
+    )
+    .expect("valid meta json");
+    assert_eq!(rich_meta["author"]["kind"], json!("agent"));
+    assert_eq!(rich_meta["author"]["name"], json!("Cloud Reviewer"));
+
+    let rich_diffs_resp = ui
+        .request(
+            144,
+            METHOD_VIEW_READ,
+            serde_json::to_value(Read::Range(RangeRead {
+                query: RangeQuery {
+                    workspace_id: ws_plain.clone(),
+                    session_id: sid_roost.clone(),
+                    id: TurnId(rich_asst_id.to_owned()),
+                    version: Revision(rich_ver),
+                    field: FieldTarget::FileDiffs,
+                },
+                range: RangeWindow {
+                    start: RangeStart::Offset(0),
+                    bytes: MESSAGE_BYTES,
+                    rows: None,
+                },
+            }))
+            .expect("rich diffs read"),
+        )
+        .await;
+    assert!(rich_diffs_resp.get("error").is_none(), "{rich_diffs_resp}");
+    let rich_diffs: Vec<Value> = serde_json::from_str(
+        rich_diffs_resp["result"]["data"]
+            .as_str()
+            .expect("diffs data"),
+    )
+    .expect("valid diffs json");
+    assert_eq!(rich_diffs[0]["filePath"], json!("src/cloud.rs"));
+    assert_eq!(rich_diffs[0]["add"], json!(8));
+    assert_eq!(rich_diffs[0]["del"], json!(2));
+
     let facts_resp = ui
         .request(
             15,
@@ -1476,7 +1702,7 @@ async fn cloud_canonical_plaintext_full_lifecycle_live_watch_fence_and_cold_rest
     drop(live_writer);
     hub1.suspend_storage().await.expect("suspend hub1");
 
-    // --- Boot 2: cold restart from disk confirms all 3 turns persist ---
+    // --- Boot 2: cold restart from disk confirms all 4 turns persist ---
     let state2 = make_state(None, "host-cloud-canon-2").await;
     state2
         .ports
@@ -1541,10 +1767,14 @@ async fn cloud_canonical_plaintext_full_lifecycle_live_watch_fence_and_cold_rest
     let items2 = hist2["result"]["page"]["items"]
         .as_array()
         .expect("cold history items");
-    assert_eq!(items2.len(), 3, "{hist2}");
+    assert_eq!(items2.len(), 4, "{hist2}");
     assert_eq!(items2[0]["id"], user_turn_1);
     assert_eq!(items2[1]["id"], asst_turn_1);
     assert_eq!(items2[2]["id"], asst_turn_live);
+    assert_eq!(items2[3]["id"], rich_asst_id);
+    assert_eq!(items2[3]["detail"]["hasPendingPermission"], json!(true));
+    assert_eq!(items2[3]["detail"]["cacheReadInputTokens"], json!(300));
+    assert_eq!(items2[3]["detail"]["authorKind"], json!("agent"));
 
     ui2.close().await;
     server2.shutdown().await;

@@ -93,7 +93,7 @@ pub fn body_chunk_for_range(
     let Some(row) = project_at_mode(entry, Some(id), skip, budget, true).pop() else {
         return Err(Error::InvalidRequest);
     };
-    if row.version != version {
+    if !version_matches_entry(entry, id, row.version, version) {
         return Err(Error::Stale);
     }
     let truncated = matches!(
@@ -130,7 +130,7 @@ pub fn extract_field_text(
     let Some(row) = project_turns(entry).into_iter().find(|r| r.id.0 == id) else {
         return Err(Error::NotFound);
     };
-    if row.version != version {
+    if !version_matches_entry(entry, id, row.version, version) {
         return Err(Error::Stale);
     }
     let value = match field {
@@ -204,16 +204,32 @@ pub fn summarize_session_facts(
                 .and_then(Value::as_str);
             match item_type {
                 Some("goal") if latest_goal.is_none() => {
-                    latest_goal = non_empty_trimmed(item.get("text").or_else(|| item.get("goal")))
-                        .map(ToOwned::to_owned);
+                    latest_goal = non_empty_trimmed(
+                        item.get("objective")
+                            .or_else(|| item.get("text"))
+                            .or_else(|| item.get("goal")),
+                    )
+                    .map(ToOwned::to_owned);
                 }
                 Some("proposed_plan") if latest_proposed_plan.is_none() => {
                     latest_proposed_plan = non_empty_trimmed(
-                        item.get("text")
+                        item.get("markdown")
+                            .or_else(|| item.get("text"))
                             .or_else(|| item.get("plan"))
                             .or_else(|| item.get("summary")),
                     )
                     .map(ToOwned::to_owned);
+                }
+                Some("tool_call") => {
+                    if is_pending_tool_call_permission(item)
+                        && let Some(pid) = item.get("permissionRequest").and_then(|pr| {
+                            non_empty_trimmed(pr.get("requestId").or_else(|| pr.get("id")))
+                        })
+                        && pending_permission_ids.len() < MAX_FACT_REFS
+                        && seen_perms.insert(pid.to_owned())
+                    {
+                        pending_permission_ids.push(pid.to_owned());
+                    }
                 }
                 Some("permission_request" | "permission") => {
                     if is_pending_permission(item)
@@ -240,21 +256,20 @@ pub fn summarize_session_facts(
             }
         }
         if latest_goal.is_none() {
-            latest_goal =
-                non_empty_trimmed(entry.pointer("/goal/text").or_else(|| entry.get("goal")))
-                    .map(ToOwned::to_owned);
+            latest_goal = non_empty_trimmed(
+                entry
+                    .pointer("/goal/objective")
+                    .or_else(|| entry.pointer("/goal/text"))
+                    .or_else(|| entry.get("goal")),
+            )
+            .map(ToOwned::to_owned);
         }
-        if let Some(diffs) = entry
-            .get("fileDiffs")
-            .or_else(|| entry.get("diffs"))
-            .and_then(Value::as_array)
-        {
-            for diff in diffs {
-                if let Some(path) = non_empty_trimmed(diff.get("path")) {
-                    edited_paths.insert(path.to_owned());
-                } else {
-                    unkeyed_diffs = unkeyed_diffs.saturating_add(1);
-                }
+        for diff in entry_diffs_slice(entry) {
+            if let Some(path) = non_empty_trimmed(diff.get("filePath").or_else(|| diff.get("path")))
+            {
+                edited_paths.insert(path.to_owned());
+            } else {
+                unkeyed_diffs = unkeyed_diffs.saturating_add(1);
             }
         }
     }
@@ -321,6 +336,9 @@ fn project_at_mode(
         let skip_ok = sink.skip == Some(0) || (!sink.has_any && offset == 0);
         if (!turns_mode && !sink.has_any) || !skip_ok {
             return;
+        }
+        if turns_mode {
+            hash_turn_structured_state(&mut sink.hasher, entry);
         }
         let digest = sink.hasher.finalize();
         let mut head = [0u8; 4];
@@ -414,10 +432,170 @@ fn parse_timestamp_ms(val: Option<&Value>) -> Option<u64> {
         .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
 }
 
+fn version_matches_entry(
+    entry: &Value,
+    id: &str,
+    turns_version: Revision,
+    requested: Revision,
+) -> bool {
+    if turns_version == requested {
+        return true;
+    }
+    project(entry)
+        .into_iter()
+        .any(|row| row.id.0 == id && row.version == requested)
+}
+
+fn hash_json_value(hasher: &mut Sha256, value: &Value) {
+    match value {
+        Value::Null => hasher.update([0]),
+        Value::Bool(flag) => hasher.update([1, u8::from(*flag)]),
+        Value::Number(num) => {
+            hasher.update([2]);
+            hasher.update(num.to_string().as_bytes());
+            hasher.update([0]);
+        }
+        Value::String(s) => {
+            hasher.update([3]);
+            hasher.update((s.len() as u64).to_le_bytes());
+            hasher.update(s.as_bytes());
+        }
+        Value::Array(arr) => {
+            hasher.update([4]);
+            hasher.update((arr.len() as u64).to_le_bytes());
+            for elem in arr {
+                hash_json_value(hasher, elem);
+            }
+        }
+        Value::Object(map) => {
+            hasher.update([5]);
+            hasher.update((map.len() as u64).to_le_bytes());
+            for (k, v) in map {
+                hasher.update((k.len() as u64).to_le_bytes());
+                hasher.update(k.as_bytes());
+                hash_json_value(hasher, v);
+            }
+        }
+    }
+}
+
+fn hash_turn_structured_state(hasher: &mut Sha256, entry: &Value) {
+    hasher.update(b"\x1fturn-v2\x1f");
+    for key in [
+        "items",
+        "assistantBlocks",
+        "plan",
+        "proposedPlan",
+        "goal",
+        "fileDiff",
+        "fileDiffs",
+        "diffs",
+        "finished",
+        "status",
+        "cancellationReason",
+        "read",
+        "tokenUsage",
+        "usage",
+        "modelInfo",
+        "modelId",
+        "modelName",
+        "author",
+        "sender",
+        "inputConfig",
+        "scheduleRun",
+        "derivedFrom",
+        "queuedInput",
+        "sendStatus",
+        "threadRoots",
+    ] {
+        if let Some(v) = entry.get(key) {
+            hasher.update(key.as_bytes());
+            hasher.update([0x1e]);
+            hash_json_value(hasher, v);
+        }
+    }
+}
+
+fn entry_diffs_slice(entry: &Value) -> &[Value] {
+    entry
+        .get("fileDiff")
+        .or_else(|| entry.get("fileDiffs"))
+        .or_else(|| entry.get("diffs"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
 fn is_pending_permission(item: &Value) -> bool {
+    if item
+        .get("outcome")
+        .is_some_and(|outcome| !outcome.is_null())
+    {
+        return false;
+    }
     let status = item.get("status").and_then(Value::as_str).unwrap_or("");
     matches!(status, "" | "pending" | "waiting")
         || item.get("pending").and_then(Value::as_bool) == Some(true)
+}
+
+fn is_pending_tool_call_permission(item: &Value) -> bool {
+    item.get("permissionRequest")
+        .and_then(Value::as_object)
+        .is_some_and(|pr| pr.get("outcome").is_none_or(Value::is_null))
+}
+
+const SAFE_INPUT_CONFIG_METADATA_KEYS: &[&str] = &[
+    "_lodyDeliveryKind",
+    "_lodyStandaloneCreate",
+    "agentConfigId",
+    "agentRoleId",
+    "agentRoleRevision",
+    "agentRoleSnapshot",
+    "modeId",
+    "modelId",
+    "cliType",
+    "agentType",
+    "memory",
+    "mcpServerIds",
+    "configOptionValues",
+    "forkContext",
+];
+
+const EXTRA_INPUT_CONFIG_METADATA_KEYS: &[&str] = &[
+    "_lodyStandaloneCreate",
+    "agentRoleRevision",
+    "agentRoleSnapshot",
+    "cliType",
+    "agentType",
+    "memory",
+    "mcpServerIds",
+    "configOptionValues",
+    "forkContext",
+];
+
+fn entry_has_turn_metadata(entry: &Value, role: &str) -> bool {
+    if let Some(author) = entry.get("author").and_then(Value::as_object) {
+        let kind = author.get("kind").and_then(Value::as_str);
+        if kind != Some("human") || role != "user" {
+            return true;
+        }
+    }
+    if let Some(input_cfg) = entry.get("inputConfig").and_then(Value::as_object)
+        && EXTRA_INPUT_CONFIG_METADATA_KEYS
+            .iter()
+            .any(|key| input_cfg.get(*key).is_some_and(|v| !v.is_null()))
+    {
+        return true;
+    }
+    [
+        "scheduleRun",
+        "derivedFrom",
+        "queuedInput",
+        "sendStatus",
+        "threadRoots",
+    ]
+    .iter()
+    .any(|key| entry.get(*key).is_some_and(|v| !v.is_null()))
 }
 
 fn build_turn_summary(
@@ -448,7 +626,12 @@ fn build_turn_summary(
             .or_else(|| item.get("kind"))
             .and_then(Value::as_str)
         {
-            Some("tool_call") => tool_call_count = tool_call_count.saturating_add(1),
+            Some("tool_call") => {
+                tool_call_count = tool_call_count.saturating_add(1);
+                if is_pending_tool_call_permission(item) {
+                    has_pending_permission = true;
+                }
+            }
             Some("thought") => thought_count = thought_count.saturating_add(1),
             Some("plan") => plan_count = plan_count.saturating_add(1),
             Some("proposed_plan") => has_proposed_plan = true,
@@ -460,12 +643,7 @@ fn build_turn_summary(
             _ => {}
         }
     }
-    let diffs = entry
-        .get("fileDiffs")
-        .or_else(|| entry.get("diffs"))
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
+    let diffs = entry_diffs_slice(entry);
     let mut file_diff_add = 0u64;
     let mut file_diff_del = 0u64;
     for diff in diffs {
@@ -493,9 +671,10 @@ fn build_turn_summary(
             status.as_deref(),
             Some("finished" | "completed" | "cancelled" | "failed" | "stopped")
         ));
-    let usage = entry.get("usage");
+    let usage = entry.get("tokenUsage").or_else(|| entry.get("usage"));
+    let model_info = entry.get("modelInfo");
     let input_cfg = entry.get("inputConfig");
-    let sender = entry.get("sender");
+    let author = entry.get("author").or_else(|| entry.get("sender"));
     TurnSummaryDetail {
         role: role.to_owned(),
         user_turn_id: turn_id.map(ToOwned::to_owned),
@@ -529,25 +708,28 @@ fn build_turn_summary(
         user_id: non_empty_trimmed(
             entry
                 .get("userId")
-                .or_else(|| sender.and_then(|s| s.get("userId"))),
+                .or_else(|| author.and_then(|s| s.get("userId"))),
         )
         .map(ToOwned::to_owned),
         author_name: non_empty_trimmed(
             entry
                 .get("authorName")
-                .or_else(|| sender.and_then(|s| s.get("name"))),
+                .or_else(|| author.and_then(|s| s.get("name").or_else(|| s.get("label")))),
         )
         .map(ToOwned::to_owned),
+        author_kind: non_empty_trimmed(author.and_then(|s| s.get("kind"))).map(ToOwned::to_owned),
         model_id: non_empty_trimmed(
-            entry
-                .get("modelId")
+            model_info
+                .and_then(|m| m.get("modelId"))
+                .or_else(|| entry.get("modelId"))
                 .or_else(|| usage.and_then(|u| u.get("modelId")))
                 .or_else(|| input_cfg.and_then(|c| c.get("modelId"))),
         )
         .map(ToOwned::to_owned),
         model_name: non_empty_trimmed(
-            entry
-                .get("modelName")
+            model_info
+                .and_then(|m| m.get("name"))
+                .or_else(|| entry.get("modelName"))
                 .or_else(|| usage.and_then(|u| u.get("modelName"))),
         )
         .map(ToOwned::to_owned),
@@ -558,6 +740,18 @@ fn build_turn_summary(
         output_tokens: entry
             .get("outputTokens")
             .or_else(|| usage.and_then(|u| u.get("outputTokens")))
+            .and_then(Value::as_u64),
+        cache_read_input_tokens: entry
+            .get("cacheReadInputTokens")
+            .or_else(|| usage.and_then(|u| u.get("cacheReadInputTokens")))
+            .and_then(Value::as_u64),
+        cache_creation_input_tokens: entry
+            .get("cacheCreationInputTokens")
+            .or_else(|| usage.and_then(|u| u.get("cacheCreationInputTokens")))
+            .and_then(Value::as_u64),
+        reasoning_output_tokens: entry
+            .get("reasoningOutputTokens")
+            .or_else(|| usage.and_then(|u| u.get("reasoningOutputTokens")))
             .and_then(Value::as_u64),
         file_diff_count: u32::try_from(diffs.len()).unwrap_or(u32::MAX),
         file_diff_add,
@@ -580,9 +774,91 @@ fn build_turn_summary(
                 .or_else(|| input_cfg.and_then(|c| c.get("modeId"))),
         )
         .map(ToOwned::to_owned),
-        delivery_kind: non_empty_trimmed(entry.get("deliveryKind")).map(ToOwned::to_owned),
+        delivery_kind: non_empty_trimmed(
+            entry
+                .get("deliveryKind")
+                .or_else(|| input_cfg.and_then(|c| c.get("_lodyDeliveryKind"))),
+        )
+        .map(ToOwned::to_owned),
+        has_turn_metadata: entry_has_turn_metadata(entry, role),
         truncated,
     }
+}
+
+fn is_safe_workspace_relative_path(value: &str) -> bool {
+    if let Some(rest) = value.strip_prefix('\0') {
+        let Some((root_id, rel)) = rest.split_once('\0') else {
+            return false;
+        };
+        return !root_id.is_empty() && root_id != "main" && is_safe_workspace_relative_path(rel);
+    }
+    if value.is_empty() || value.contains('\0') {
+        return false;
+    }
+    let normalized = value.replace('\\', "/");
+    if normalized == "." || normalized.starts_with('/') {
+        return false;
+    }
+    let bytes = normalized.as_bytes();
+    if bytes.len() >= 2
+        && bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes.get(1) == Some(&b':')
+    {
+        return false;
+    }
+    !normalized.split('/').any(|segment| segment == "..")
+}
+
+fn copy_present_keys(dst: &mut serde_json::Map<String, Value>, src: &Value, keys: &[&str]) {
+    let Some(obj) = src.as_object() else {
+        return;
+    };
+    for &key in keys {
+        if let Some(val) = obj.get(key)
+            && !val.is_null()
+        {
+            dst.insert(key.to_owned(), val.clone());
+        }
+    }
+}
+
+fn extract_safe_image_payload(img: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    if let Some(id) = img
+        .get("imageId")
+        .or_else(|| img.get("id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.len() <= 256)
+    {
+        out.insert("imageId".to_owned(), Value::String(id.to_owned()));
+    }
+    if let Some(mime) = img.get("mimeType").and_then(Value::as_str) {
+        out.insert("mimeType".to_owned(), Value::String(mime.to_owned()));
+    }
+    if let Some(name) = img
+        .get("fileName")
+        .or_else(|| img.get("name"))
+        .and_then(Value::as_str)
+    {
+        out.insert("fileName".to_owned(), Value::String(name.to_owned()));
+    }
+    if let Some(size) = img.get("sizeBytes").and_then(Value::as_u64) {
+        out.insert("sizeBytes".to_owned(), json!(size));
+    }
+    copy_present_keys(
+        &mut out,
+        img,
+        &[
+            "width",
+            "height",
+            "transport",
+            "machineId",
+            "localImageId",
+            "encryption",
+            "storageSessionId",
+        ],
+    );
+    Value::Object(out)
 }
 
 fn extract_safe_blocks(entry: &Value) -> Value {
@@ -596,31 +872,111 @@ fn extract_safe_blocks(entry: &Value) -> Value {
             continue;
         };
         match kind {
-            "text" | "markdown" => items.push(json!({
-                "index": index,
-                "kind": "markdown",
-                "text": item.get("text").and_then(Value::as_str).unwrap_or(""),
-            })),
+            "text" | "markdown" => {
+                let mut block = serde_json::Map::new();
+                block.insert("index".to_owned(), json!(index));
+                block.insert("kind".to_owned(), json!("markdown"));
+                block.insert(
+                    "text".to_owned(),
+                    json!(item.get("text").and_then(Value::as_str).unwrap_or("")),
+                );
+                copy_present_keys(&mut block, item, &["messagePhase", "spans"]);
+                items.push(Value::Object(block));
+            }
             "thought" => items.push(json!({
                 "index": index,
                 "kind": "thought",
                 "text": item.get("text").and_then(Value::as_str).unwrap_or(""),
             })),
-            "tool_call" => items.push(json!({
-                "index": index,
-                "kind": "toolCall",
-                "id": item.get("id").or_else(|| item.get("toolCallId")).and_then(Value::as_str),
-                "title": item.get("title").or_else(|| item.get("name")).and_then(Value::as_str),
-                "status": item.get("status").and_then(Value::as_str),
-                "toolKind": item.get("kind").and_then(Value::as_str),
-            })),
-            "permission_request" | "permission" => items.push(json!({
-                "index": index,
-                "kind": "permission",
-                "id": item.get("id").or_else(|| item.get("requestId")).and_then(Value::as_str),
-                "status": item.get("status").and_then(Value::as_str),
-                "title": item.get("title").and_then(Value::as_str),
-            })),
+            "tool_call" => {
+                let mut block = serde_json::Map::new();
+                block.insert("index".to_owned(), json!(index));
+                block.insert("kind".to_owned(), json!("toolCall"));
+                block.insert(
+                    "id".to_owned(),
+                    json!(
+                        item.get("id")
+                            .or_else(|| item.get("toolCallId"))
+                            .and_then(Value::as_str)
+                    ),
+                );
+                block.insert(
+                    "title".to_owned(),
+                    json!(
+                        item.get("title")
+                            .or_else(|| item.get("name"))
+                            .and_then(Value::as_str)
+                    ),
+                );
+                block.insert(
+                    "status".to_owned(),
+                    json!(item.get("status").and_then(Value::as_str)),
+                );
+                block.insert(
+                    "toolKind".to_owned(),
+                    json!(item.get("kind").and_then(Value::as_str)),
+                );
+                copy_present_keys(
+                    &mut block,
+                    item,
+                    &[
+                        "permissionRequest",
+                        "content",
+                        "locations",
+                        "rawInput",
+                        "rawOutput",
+                        "_meta",
+                        "activityKind",
+                        "toolName",
+                        "schedulingTimeZone",
+                        "recordedAtMs",
+                        "startedAtMs",
+                        "endedAtMs",
+                    ],
+                );
+                items.push(Value::Object(block));
+            }
+            "permission_request" | "permission" => {
+                let mut block = serde_json::Map::new();
+                block.insert("index".to_owned(), json!(index));
+                block.insert("kind".to_owned(), json!("permission"));
+                block.insert(
+                    "id".to_owned(),
+                    json!(
+                        item.get("id")
+                            .or_else(|| item.get("requestId"))
+                            .and_then(Value::as_str)
+                    ),
+                );
+                block.insert(
+                    "status".to_owned(),
+                    json!(item.get("status").and_then(Value::as_str)),
+                );
+                block.insert(
+                    "title".to_owned(),
+                    json!(item.get("title").and_then(Value::as_str)),
+                );
+                if let Some(tool_kind) = item.get("kind").and_then(Value::as_str)
+                    && tool_kind != "permission_request"
+                    && tool_kind != "permission"
+                {
+                    block.insert("toolKind".to_owned(), json!(tool_kind));
+                }
+                copy_present_keys(
+                    &mut block,
+                    item,
+                    &[
+                        "toolCallId",
+                        "options",
+                        "_meta",
+                        "outcome",
+                        "content",
+                        "locations",
+                        "rawInput",
+                    ],
+                );
+                items.push(Value::Object(block));
+            }
             "image" | "file" | "local_attachment" => {
                 let media_kind = if kind == "local_attachment" {
                     item.get("kind")
@@ -685,22 +1041,58 @@ fn extract_safe_blocks(entry: &Value) -> Value {
                     {
                         obj.insert("machineId".to_owned(), Value::String(machine_id.to_owned()));
                     }
+                    if kind == "image" {
+                        copy_present_keys(
+                            obj,
+                            item,
+                            &[
+                                "width",
+                                "height",
+                                "localImageId",
+                                "encryption",
+                                "storageSessionId",
+                            ],
+                        );
+                    } else if kind == "file" {
+                        if let Some(source_path) = item
+                            .get("sourcePath")
+                            .and_then(Value::as_str)
+                            .filter(|s| is_safe_workspace_relative_path(s))
+                        {
+                            obj.insert(
+                                "sourcePath".to_owned(),
+                                Value::String(source_path.to_owned()),
+                            );
+                        }
+                        copy_present_keys(obj, item, &["encryption", "storageSessionId"]);
+                    }
                 }
                 items.push(block);
             }
             "image_group" => {
                 if let Some(images) = item.get("images").and_then(Value::as_array) {
-                    for img in images {
-                        items.push(json!({
-                            "index": index,
-                            "kind": "media",
-                            "mediaKind": "image",
-                            "name": img.get("fileName").or_else(|| img.get("name")).and_then(Value::as_str),
-                            "mimeType": img.get("mimeType").and_then(Value::as_str),
-                            "sizeBytes": img.get("sizeBytes").and_then(Value::as_u64),
-                        }));
-                    }
+                    let safe_images: Vec<Value> = images
+                        .iter()
+                        .map(extract_safe_image_payload)
+                        .collect();
+                    items.push(json!({
+                        "index": index,
+                        "kind": "image_group",
+                        "images": safe_images,
+                    }));
                 }
+            }
+            "plan" => {
+                let mut block = serde_json::Map::new();
+                block.insert("index".to_owned(), json!(index));
+                block.insert("kind".to_owned(), json!("plan"));
+                block.insert(
+                    "entries".to_owned(),
+                    item.get("entries")
+                        .cloned()
+                        .unwrap_or_else(|| Value::Array(Vec::new())),
+                );
+                items.push(Value::Object(block));
             }
             "proposed_plan" => items.push(json!({
                 "index": index,
@@ -710,31 +1102,131 @@ fn extract_safe_blocks(entry: &Value) -> Value {
                 "status": item.get("status").and_then(Value::as_str),
                 "isLatest": item.get("isLatest").and_then(Value::as_bool),
             })),
-            "goal" => items.push(json!({
-                "index": index,
-                "kind": "goal",
-                "threadId": item.get("threadId").and_then(Value::as_str),
-                "objective": item.get("objective").or_else(|| item.get("text")).and_then(Value::as_str),
-                "status": item.get("status").and_then(Value::as_str),
-            })),
-            "system_notice" => items.push(json!({
-                "index": index,
-                "kind": "system_notice",
-                "name": item.get("name").and_then(Value::as_str),
-                "text": item.get("text").and_then(Value::as_str),
-            })),
-            "subagent_task" | "subagent_run" => items.push(json!({
-                "index": index,
-                "kind": "subagent_task",
-                "taskId": item.get("taskId").or_else(|| item.get("runId")).or_else(|| item.get("id")).and_then(Value::as_str),
-                "status": item.get("status").and_then(Value::as_str),
-                "title": item.get("title").and_then(Value::as_str),
-                "sessionId": item.get("sessionId").or_else(|| item.get("childSessionId")).and_then(Value::as_str),
-            })),
-            other => items.push(json!({
-                "index": index,
-                "kind": other,
-            })),
+            "goal" => {
+                let mut block = serde_json::Map::new();
+                block.insert("index".to_owned(), json!(index));
+                block.insert("kind".to_owned(), json!("goal"));
+                block.insert(
+                    "threadId".to_owned(),
+                    json!(item.get("threadId").and_then(Value::as_str)),
+                );
+                block.insert(
+                    "objective".to_owned(),
+                    json!(
+                        item.get("objective")
+                            .or_else(|| item.get("text"))
+                            .and_then(Value::as_str)
+                    ),
+                );
+                block.insert(
+                    "status".to_owned(),
+                    json!(item.get("status").and_then(Value::as_str)),
+                );
+                copy_present_keys(
+                    &mut block,
+                    item,
+                    &[
+                        "turnId",
+                        "tokenBudget",
+                        "tokensUsed",
+                        "timeUsedSeconds",
+                        "createdAt",
+                        "updatedAt",
+                    ],
+                );
+                items.push(Value::Object(block));
+            }
+            "system_notice" => {
+                let mut block = serde_json::Map::new();
+                block.insert("index".to_owned(), json!(index));
+                block.insert("kind".to_owned(), json!("system_notice"));
+                block.insert(
+                    "name".to_owned(),
+                    json!(item.get("name").and_then(Value::as_str)),
+                );
+                block.insert(
+                    "text".to_owned(),
+                    json!(item.get("text").and_then(Value::as_str)),
+                );
+                copy_present_keys(&mut block, item, &["meta"]);
+                items.push(Value::Object(block));
+            }
+            "subagent_task" | "subagent_run" => {
+                let mut block = serde_json::Map::new();
+                block.insert("index".to_owned(), json!(index));
+                block.insert("kind".to_owned(), json!("subagent_task"));
+                block.insert(
+                    "taskId".to_owned(),
+                    json!(
+                        item.get("taskId")
+                            .or_else(|| item.get("runId"))
+                            .or_else(|| item.get("id"))
+                            .and_then(Value::as_str)
+                    ),
+                );
+                block.insert(
+                    "status".to_owned(),
+                    json!(item.get("status").and_then(Value::as_str)),
+                );
+                block.insert(
+                    "title".to_owned(),
+                    json!(item.get("title").and_then(Value::as_str)),
+                );
+                block.insert(
+                    "sessionId".to_owned(),
+                    json!(
+                        item.pointer("/run/sessionId")
+                            .or_else(|| item.get("sessionId"))
+                            .or_else(|| item.get("childSessionId"))
+                            .and_then(Value::as_str)
+                    ),
+                );
+                copy_present_keys(
+                    &mut block,
+                    item,
+                    &[
+                        "run",
+                        "taskKind",
+                        "actor",
+                        "parentTaskId",
+                        "modelId",
+                        "startedAtEpochSeconds",
+                        "endedAtEpochSeconds",
+                        "event",
+                        "toolUseId",
+                        "subagentType",
+                        "taskType",
+                        "workflowName",
+                        "description",
+                        "summary",
+                        "rawStatus",
+                        "usage",
+                        "lastToolName",
+                        "isBackgrounded",
+                        "error",
+                        "skipTranscript",
+                        "hasOutputFile",
+                    ],
+                );
+                items.push(Value::Object(block));
+            }
+            other => {
+                let mut sanitized = item.as_object().cloned().unwrap_or_default();
+                sanitized.insert("type".to_owned(), Value::String(other.to_owned()));
+                sanitized.remove("localPath");
+                if sanitized
+                    .get("sourcePath")
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| !is_safe_workspace_relative_path(p))
+                {
+                    sanitized.remove("sourcePath");
+                }
+                items.push(json!({
+                    "index": index,
+                    "kind": other,
+                    "block": Value::Object(sanitized),
+                }));
+            }
         }
     }
     Value::Array(items)
@@ -778,23 +1270,57 @@ fn extract_block_detail(
 }
 
 fn extract_safe_file_diffs(entry: &Value) -> Value {
-    let diffs = entry
-        .get("fileDiffs")
-        .or_else(|| entry.get("diffs"))
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
     Value::Array(
-        diffs
+        entry_diffs_slice(entry)
             .iter()
             .map(|d| {
-                json!({
-                    "path": d.get("path"),
-                    "status": d.get("status"),
-                    "additions": d.get("additions").or_else(|| d.get("add")).or_else(|| d.get("added")),
-                    "deletions": d.get("deletions").or_else(|| d.get("del")).or_else(|| d.get("deleted")),
-                    "patch": d.get("patch").or_else(|| d.get("diff")),
-                })
+                let mut out = serde_json::Map::new();
+                let path = d.get("filePath").or_else(|| d.get("path")).cloned();
+                if let Some(p) = path.clone() {
+                    out.insert("filePath".to_owned(), p.clone());
+                    out.insert("path".to_owned(), p);
+                }
+                let add = d
+                    .get("add")
+                    .or_else(|| d.get("additions"))
+                    .or_else(|| d.get("added"))
+                    .cloned();
+                if let Some(a) = add {
+                    out.insert("add".to_owned(), a.clone());
+                    out.insert("additions".to_owned(), a);
+                }
+                let del = d
+                    .get("del")
+                    .or_else(|| d.get("deletions"))
+                    .or_else(|| d.get("deleted"))
+                    .cloned();
+                if let Some(dl) = del {
+                    out.insert("del".to_owned(), dl.clone());
+                    out.insert("deletions".to_owned(), dl);
+                }
+                if let Some(patch) = d.get("patch").or_else(|| d.get("diff"))
+                    && !patch.is_null()
+                {
+                    out.insert("patch".to_owned(), patch.clone());
+                }
+                copy_present_keys(
+                    &mut out,
+                    d,
+                    &[
+                        "status",
+                        "oldPath",
+                        "newPath",
+                        "binary",
+                        "isBinary",
+                        "isNew",
+                        "isDeleted",
+                        "isRenamed",
+                        "hunks",
+                        "beforeHash",
+                        "afterHash",
+                    ],
+                );
+                Value::Object(out)
             })
             .collect(),
     )
@@ -835,23 +1361,33 @@ fn extract_safe_subagent_run(
         .iter()
         .find(|item| {
             let item_run = item
-                .get("runId")
+                .get("taskId")
+                .or_else(|| item.get("runId"))
                 .or_else(|| item.get("id"))
                 .and_then(Value::as_str);
             let item_sid = item
-                .get("sessionId")
+                .pointer("/run/sessionId")
+                .or_else(|| item.get("sessionId"))
                 .or_else(|| item.get("childSessionId"))
                 .and_then(Value::as_str);
             item_run == Some(run_id) && (item_sid.is_none() || item_sid == Some(session_id))
         })
         .map(|item| {
-            json!({
-                "sessionId": item.get("sessionId").or_else(|| item.get("childSessionId")),
-                "runId": item.get("runId").or_else(|| item.get("id")),
-                "status": item.get("status"),
-                "title": item.get("title"),
-                "summary": item.get("summary").or_else(|| item.get("text")),
-            })
+            if let Some(run_obj) = item.get("run").and_then(Value::as_object) {
+                let mut out = run_obj.clone();
+                if !out.contains_key("sessionId") {
+                    out.insert("sessionId".to_owned(), Value::String(session_id.to_owned()));
+                }
+                Value::Object(out)
+            } else {
+                json!({
+                    "sessionId": item.get("sessionId").or_else(|| item.get("childSessionId")),
+                    "runId": item.get("taskId").or_else(|| item.get("runId")).or_else(|| item.get("id")),
+                    "status": item.get("status"),
+                    "title": item.get("title"),
+                    "summary": item.get("summary").or_else(|| item.get("text")),
+                })
+            }
         })
         .ok_or(Error::NotFound)
 }
@@ -1091,14 +1627,45 @@ pub fn slice_entry_range(
 }
 
 fn extract_safe_user_input(entry: &Value) -> Value {
-    json!({
-        "prompt": entry
+    let mut out = serde_json::Map::new();
+    out.insert(
+        "prompt".to_owned(),
+        entry
             .pointer("/inputConfig/prompt")
             .or_else(|| entry.get("userPrompt"))
             .cloned()
             .unwrap_or(Value::Null),
-        "quotes": entry.get("quotes").cloned().unwrap_or(Value::Null),
-    })
+    );
+    out.insert(
+        "quotes".to_owned(),
+        entry.get("quotes").cloned().unwrap_or(Value::Null),
+    );
+    if let Some(author) = entry.get("author")
+        && author.is_object()
+    {
+        out.insert("author".to_owned(), author.clone());
+    }
+    if let Some(input_cfg) = entry.get("inputConfig")
+        && input_cfg.is_object()
+    {
+        let mut safe_cfg = serde_json::Map::new();
+        copy_present_keys(&mut safe_cfg, input_cfg, SAFE_INPUT_CONFIG_METADATA_KEYS);
+        if !safe_cfg.is_empty() {
+            out.insert("inputConfig".to_owned(), Value::Object(safe_cfg));
+        }
+    }
+    copy_present_keys(
+        &mut out,
+        entry,
+        &[
+            "scheduleRun",
+            "derivedFrom",
+            "queuedInput",
+            "sendStatus",
+            "threadRoots",
+        ],
+    );
+    Value::Object(out)
 }
 
 fn stream_standard_body(entry: &Value, role: &str, sink: &mut BodyStream) {
@@ -1914,7 +2481,8 @@ mod tests {
                 {
                     "type": "image_group",
                     "images": [
-                        { "imageId": "img-1", "name": "shot.png", "mimeType": "image/png", "sizeBytes": 128 }
+                        { "imageId": "img-1", "name": "shot.png", "mimeType": "image/png", "sizeBytes": 128 },
+                        { "imageId": "img-2", "fileName": "shot-2.png", "mimeType": "image/png", "sizeBytes": 256, "width": 640, "height": 480 }
                     ]
                 }
             ]
@@ -1945,9 +2513,13 @@ mod tests {
         assert_eq!(blocks[1]["mimeType"], "text/plain");
         assert_eq!(blocks[1]["sizeBytes"], 42);
         assert!(blocks[1].get("transport").is_none());
-        assert_eq!(blocks[2]["kind"], "media");
-        assert_eq!(blocks[2]["mediaKind"], "image");
-        assert_eq!(blocks[2]["name"], "shot.png");
+        assert_eq!(blocks[2]["kind"], "image_group");
+        assert_eq!(blocks[2]["images"][0]["imageId"], "img-1");
+        assert_eq!(blocks[2]["images"][0]["fileName"], "shot.png");
+        assert_eq!(blocks[2]["images"][1]["imageId"], "img-2");
+        assert_eq!(blocks[2]["images"][1]["fileName"], "shot-2.png");
+        assert_eq!(blocks[2]["images"][1]["width"], 640);
+        assert_eq!(blocks[2]["images"][1]["height"], 480);
     }
 
     #[test]
@@ -2142,3 +2714,7 @@ mod tests {
         assert!(parsed.iter().any(|item| item["id"] == "tc-escape-1"));
     }
 }
+
+#[cfg(test)]
+#[path = "next_message_parity_tests.rs"]
+mod parity_tests;

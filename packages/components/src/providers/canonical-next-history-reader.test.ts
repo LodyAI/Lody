@@ -3,6 +3,8 @@ import type { SessionId } from '@lody/shared';
 import type { SessionDataChange } from '@lody/shared/session-data';
 import { createConversationViewFromReader } from '@/lib/conversation-view/create-conversation-view-from-reader';
 import { isEmptyAssistantIndexRow } from '@/lib/conversation-view/index-row';
+import { isMessageContent } from '@/components/ai-gui/message-content-guards';
+import { findPendingPermissions } from '@/components/sessions/pending-permission-queue';
 import {
   createCanonicalNextHistoryReader,
   type CanonicalHistoryTransport,
@@ -1201,6 +1203,358 @@ describe('createCanonicalNextHistoryReader', () => {
         items: [{ type: 'text', text: 'Hold started. Hold released: tok-final' }],
       },
     });
+
+    obs.unsubscribe();
+    reader.dispose();
+  });
+
+  it('restores full stable UI parity from Rust canonical wire shapes (permissions, tool details, image_group IDs, subagent runs, unknown blocks, all token counters, non-human authors, and >256 KiB blocks)', async () => {
+    const largeToolStdout = 'L'.repeat(280_000);
+    const turns: SyntheticTurn[] = [
+      {
+        row: makeTurnRow('u-bot-1', 11, 'Automated review request', {
+          role: 'user',
+          timestampMs: Date.UTC(2026, 1, 1, 12, 0, 0),
+          authorKind: 'external',
+          authorName: 'Dependabot',
+          hasTurnMetadata: true,
+          itemCount: 1,
+        }),
+        blocks: [
+          {
+            index: 0,
+            kind: 'markdown',
+            text: 'Review @src/app.ts',
+            spans: [{ start: 7, end: 18, kind: 'file', path: 'src/app.ts' }],
+          },
+        ],
+        fieldChunks: {
+          userInput: JSON.stringify({
+            prompt: 'Review @src/app.ts',
+            author: {
+              v: 1,
+              kind: 'external',
+              source: 'github',
+              label: 'Dependabot',
+              eventType: 'pull_request',
+            },
+            inputConfig: {
+              cliType: 'builtin',
+              agentType: 'claude',
+              mcpServerIds: ['mcp-1'],
+            },
+          }),
+        },
+      },
+      {
+        row: makeTurnRow('a-parity-1', 22, 'Running tool', {
+          role: 'assistant',
+          userTurnId: 'u-bot-1',
+          timestampMs: Date.UTC(2026, 1, 1, 12, 0, 5),
+          authorKind: 'agent',
+          authorName: 'Reviewer Agent',
+          hasTurnMetadata: true,
+          hasPendingPermission: true,
+          hasSubagentTask: true,
+          modelId: 'claude-opus-4-6',
+          modelName: 'Claude Opus 4.6',
+          inputTokens: 1200,
+          outputTokens: 350,
+          cacheReadInputTokens: 900,
+          cacheCreationInputTokens: 180,
+          reasoningOutputTokens: 140,
+          itemCount: 8,
+          toolCallCount: 1,
+          fileDiffCount: 1,
+          fileDiffAdd: 12,
+          fileDiffDel: 3,
+        }),
+        blocks: [
+          {
+            index: 0,
+            kind: 'markdown',
+            text: 'Checking build',
+            messagePhase: 'commentary',
+          },
+          {
+            index: 1,
+            kind: 'toolCall',
+            id: 'tc-perm-1',
+            title: 'Run cargo test',
+            status: 'pending',
+            toolKind: 'execute',
+            toolName: 'Bash',
+            activityKind: 'codex_retry',
+            startedAtMs: 1700000000200,
+            endedAtMs: 1700000000900,
+            rawInput: { command: 'cargo test' },
+            rawOutput: { exitCode: 0, stdout: largeToolStdout },
+            locations: [{ path: 'src/main.rs', line: 42 }],
+            content: [
+              { type: 'terminal_command', command: 'cargo', args: ['test'] },
+              { type: 'terminal_output', output: 'ok', exitStatus: { exitCode: 0 } },
+              { type: 'diff', path: 'src/main.rs', oldText: 'a', newText: 'b' },
+            ],
+            permissionRequest: {
+              requestId: 'req-approve-1',
+              options: [{ optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' }],
+              _meta: { source: 'acp' },
+            },
+          },
+          {
+            index: 2,
+            kind: 'permission',
+            id: 'req-standalone-2',
+            status: 'pending',
+            title: 'Confirm deploy',
+            toolKind: 'execute',
+            options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+          },
+          {
+            index: 3,
+            kind: 'image_group',
+            images: [
+              {
+                imageId: 'img-real-1',
+                fileName: 'before.png',
+                mimeType: 'image/png',
+                sizeBytes: 1024,
+                width: 800,
+                height: 600,
+              },
+              {
+                imageId: 'img-real-2',
+                fileName: 'after.png',
+                mimeType: 'image/png',
+                sizeBytes: 2048,
+                width: 800,
+                height: 600,
+              },
+            ],
+          },
+          {
+            index: 4,
+            kind: 'plan',
+            entries: [{ content: 'Run tests', priority: 'high', status: 'in_progress' }],
+          },
+          {
+            index: 5,
+            kind: 'system_notice',
+            name: 'chat_failed',
+            meta: { reason: 'rate_limit', retryable: true },
+          },
+          {
+            index: 6,
+            kind: 'subagent_task',
+            taskId: 'task-42',
+            status: 'completed',
+            title: 'Audit diff',
+            sessionId: 's-child-42',
+            actor: 'reviewer',
+            summary: 'All clean',
+            run: {
+              sessionId: 's-child-42',
+              snapshot: { status: 'completed' },
+              progress: { completedSteps: 2 },
+              items: [{ type: 'text', text: 'Subagent detail' }],
+            },
+          },
+          {
+            index: 7,
+            kind: 'future_widget_v9',
+            block: {
+              type: 'future_widget_v9',
+              widgetId: 'w-99',
+              label: 'Preserved future block',
+            },
+          },
+        ],
+        fileDiffs: [
+          {
+            filePath: 'src/main.rs',
+            path: 'src/main.rs',
+            add: 12,
+            additions: 12,
+            del: 3,
+            deletions: 3,
+            status: 'modified',
+          },
+        ],
+        fieldChunks: {
+          userInput: JSON.stringify({
+            prompt: null,
+            author: {
+              v: 1,
+              kind: 'agent',
+              sessionId: 's-parent',
+              turnId: 't-origin',
+              name: 'Reviewer Agent',
+              brandId: 'claude',
+            },
+          }),
+        },
+        subagentRuns: {
+          's-child-42:task-42': {
+            sessionId: 's-child-42',
+            snapshot: { status: 'completed' },
+            progress: { completedSteps: 2 },
+            items: [{ type: 'text', text: 'X'.repeat(90_000) }],
+          },
+        },
+      },
+    ];
+
+    const fake = createFakeTransport(turns);
+    const reader = createCanonicalNextHistoryReader({
+      workspaceId: WORKSPACE_ID,
+      sessionId: SESSION_ID,
+      transport: fake.transport,
+    });
+    const obs = reader.observe(() => {});
+    await obs.initialPage;
+
+    const userRead = await reader.readTurn('u-bot-1');
+    expect(userRead.state).toBe('ready');
+    if (userRead.state !== 'ready') throw new Error('expected ready user turn');
+    expect(userRead.turn.author).toEqual({
+      v: 1,
+      kind: 'external',
+      source: 'github',
+      label: 'Dependabot',
+      eventType: 'pull_request',
+    });
+    expect(userRead.turn.inputConfig).toMatchObject({
+      cliType: 'builtin',
+      agentType: 'claude',
+      mcpServerIds: ['mcp-1'],
+    });
+    expect(userRead.turn.items?.[0]).toEqual({
+      type: 'text',
+      text: 'Review @src/app.ts',
+      spans: [{ start: 7, end: 18, kind: 'file', path: 'src/app.ts' }],
+    });
+
+    const asstRead = await reader.readTurn('a-parity-1');
+    expect(asstRead.state).toBe('ready');
+    if (asstRead.state !== 'ready') throw new Error('expected ready assistant turn');
+    const turn = asstRead.turn;
+
+    // 1. All 5 token counters preserved (cache + reasoning no longer hardcoded to 0).
+    expect(turn.tokenUsage).toEqual({
+      inputTokens: 1200,
+      outputTokens: 350,
+      cacheReadInputTokens: 900,
+      cacheCreationInputTokens: 180,
+      reasoningOutputTokens: 140,
+    });
+
+    // 2. Non-human agent author restored on assistant turn.
+    expect(turn.author).toEqual({
+      v: 1,
+      kind: 'agent',
+      sessionId: 's-parent',
+      turnId: 't-origin',
+      name: 'Reviewer Agent',
+      brandId: 'claude',
+    });
+
+    // 3. Pending permissions visible through real UI findPendingPermissions (both tool_call and standalone).
+    const pendingPermissions = findPendingPermissions([turn] as never);
+    expect(pendingPermissions.map((p) => p.permission.requestId)).toEqual([
+      'req-approve-1',
+      'req-standalone-2',
+    ]);
+
+    // 4. Rich tool call details survived multi-chunk hydration (>256 KiB JSON).
+    const items = turn.items ?? [];
+    expect(items).toHaveLength(8);
+    expect(items[0]).toEqual({
+      type: 'text',
+      text: 'Checking build',
+      messagePhase: 'commentary',
+    });
+    expect(items[1]).toMatchObject({
+      type: 'tool_call',
+      toolCallId: 'tc-perm-1',
+      title: 'Run cargo test',
+      kind: 'execute',
+      status: 'pending',
+      toolName: 'Bash',
+      activityKind: 'codex_retry',
+      rawInput: { command: 'cargo test' },
+      locations: [{ path: 'src/main.rs', line: 42 }],
+      permissionRequest: { requestId: 'req-approve-1' },
+    });
+    expect(((items[1] as { rawOutput?: { stdout?: string } }).rawOutput?.stdout ?? '').length).toBe(
+      280_000
+    );
+
+    // 5. image_group preserved with distinct real imageIds & dimensions, passing isMessageContent.
+    expect(isMessageContent(items[3])).toBe(true);
+    expect(items[3]).toEqual({
+      type: 'image_group',
+      images: [
+        {
+          imageId: 'img-real-1',
+          fileName: 'before.png',
+          mimeType: 'image/png',
+          sizeBytes: 1024,
+          width: 800,
+          height: 600,
+        },
+        {
+          imageId: 'img-real-2',
+          fileName: 'after.png',
+          mimeType: 'image/png',
+          sizeBytes: 2048,
+          width: 800,
+          height: 600,
+        },
+      ],
+    });
+
+    // 6. Inline plan, system_notice.meta, subagent_task (with sessionId + run), and unknown block preserved.
+    expect(isMessageContent(items[4])).toBe(true);
+    expect(items[4]).toEqual({
+      type: 'plan',
+      entries: [{ content: 'Run tests', priority: 'high', status: 'in_progress' }],
+    });
+    expect(isMessageContent(items[5])).toBe(true);
+    expect(items[5]).toEqual({
+      type: 'system_notice',
+      name: 'chat_failed',
+      meta: { reason: 'rate_limit', retryable: true },
+    });
+    expect(isMessageContent(items[6])).toBe(true);
+    expect(items[6]).toMatchObject({
+      type: 'subagent_task',
+      taskId: 'task-42',
+      sessionId: 's-child-42',
+      actor: 'reviewer',
+      summary: 'All clean',
+      run: {
+        sessionId: 's-child-42',
+        snapshot: { status: 'completed' },
+        items: [{ type: 'text', text: 'Subagent detail' }],
+      },
+    });
+    expect(items[7]).toEqual({
+      type: 'future_widget_v9',
+      widgetId: 'w-99',
+      label: 'Preserved future block',
+    });
+
+    // 7. fileDiff restored cleanly without duplicate alias keys.
+    expect(turn.fileDiff).toEqual([
+      { filePath: 'src/main.rs', add: 12, del: 3, status: 'modified' },
+    ]);
+
+    // 8. Multi-chunk readSubagentRun (>64 KiB) assembles intact.
+    const fullRun = await reader.readSubagentRun!('a-parity-1', 's-child-42', 'task-42');
+    expect(fullRun?.sessionId).toBe('s-child-42');
+    expect(((fullRun?.items?.[0] as { text?: string } | undefined)?.text ?? '').length).toBe(
+      90_000
+    );
 
     obs.unsubscribe();
     reader.dispose();

@@ -1224,6 +1224,63 @@ test('main desktop canonical: send, streaming reply, steer with attachment, queu
       )
       .toBe(true)
 
+    // Step F: Open rich seeded Roost session (`next-session-57`) and assert stable UI parity
+    // in real Electron DOM: external author, tool call details, permission record, subagent task, and fileDiff.
+    await navigateToSession(restartedPage, workspaceSlug, 'next-session-57')
+    const parityViewport = restartedPage.locator('[data-conversation-scroll-engine]')
+    await expect(
+      parityViewport.getByText('Parity reply text', { exact: false }).first()
+    ).toBeVisible({ timeout: 20000 })
+    await expect(parityViewport.getByText('From ParityBot', { exact: false }).first()).toBeVisible({
+      timeout: 15000
+    })
+    await expect(parityViewport.getByText('parity.rs', { exact: false }).first()).toBeVisible({
+      timeout: 15000
+    })
+    // Expand the folded assistant process section ("Finished working"), then expand
+    // the command group ("Ran 1 command") and subagent task panel ("1 task") to verify
+    // tool call details, permission record, subagent task, and full token usage in the DOM.
+    const finishedWorkingToggle = parityViewport
+      .getByText('Finished working', { exact: false })
+      .first()
+    await expect(finishedWorkingToggle).toBeVisible({ timeout: 15000 })
+    await finishedWorkingToggle.click()
+    const ranCommandToggle = parityViewport.getByText('Ran 1 command', { exact: false }).first()
+    await expect(ranCommandToggle).toBeVisible({ timeout: 15000 })
+    await ranCommandToggle.click()
+    const parityToolRow = parityViewport.getByText('parity check', { exact: false }).first()
+    await expect(parityToolRow).toBeVisible({ timeout: 15000 })
+    await parityToolRow.click()
+    await expect(
+      parityViewport.getByText('PARITY_STDOUT_OK', { exact: false }).first()
+    ).toBeVisible({ timeout: 15000 })
+    await expect(
+      parityViewport.getByText('Allow Parity Once', { exact: false }).first()
+    ).toBeVisible({ timeout: 15000 })
+    const taskToggle = parityViewport.getByText('1 task', { exact: false }).first()
+    await expect(taskToggle).toBeVisible({ timeout: 15000 })
+    await taskToggle.click()
+    await expect(
+      parityViewport.getByText('Audit parity diff', { exact: false }).first()
+    ).toBeVisible({ timeout: 15000 })
+    const turnConfigBtn = parityViewport.getByRole('button', { name: 'Turn configuration' }).first()
+    await expect(turnConfigBtn).toBeVisible({ timeout: 15000 })
+    await turnConfigBtn.click()
+    await expect(restartedPage.getByText('Claude Opus 4.6', { exact: false }).first()).toBeVisible({
+      timeout: 15000
+    })
+    // Output = 350 + 140 reasoning = 490; Cache = 900 read + 180 write = 1.1K
+    // (proves cache + reasoning tokens are preserved instead of hardcoded to 0).
+    await expect(restartedPage.getByText('490', { exact: true }).first()).toBeVisible({
+      timeout: 15000
+    })
+    await expect(restartedPage.getByText('1.1K', { exact: true }).first()).toBeVisible({
+      timeout: 15000
+    })
+    await restartedPage.screenshot({
+      path: test.info().outputPath('main-desktop-canonical-parity-expanded.png')
+    })
+
     const allLines = await readDaemonTrace(ctx.dataDir)
     const afterRestartSessionOpenLines = allLines.slice(traceCountBeforeRestartSessionOpen)
     const allRpcMethods = parseRpcCompleted(allLines).map((e) => e.method)
