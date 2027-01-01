@@ -233,5 +233,44 @@ describe('conversation-copy-range', () => {
       expect(buildConversationMarkdown({ history }).stats.entryCount).toBe(expected.length);
       doc.free();
     });
+    it('falls back to directory + range hydration when view.readAll is unsupported (canonical Roost)', async () => {
+      const turns = buildFixtureHistory(4);
+      let dirReleased = false;
+      let rangeReleased = false;
+      const view = {
+        turnCount: turns.length,
+        readAll: async () => {
+          throw new Error('remote_session_command_unsupported:readAll');
+        },
+        acquireDirectory: () => ({
+          ready: Promise.resolve(),
+          release: () => {
+            dirReleased = true;
+          },
+        }),
+        acquireRange: (from: number, to: number) => {
+          expect([from, to]).toEqual([0, turns.length]);
+          return {
+            ready: Promise.resolve(),
+            release: () => {
+              rangeReleased = true;
+            },
+          };
+        },
+        turn: (index: number) => turns[index],
+      };
+      const runtime: Pick<WorkspaceRuntime, 'withSessionStore'> = {
+        withSessionStore: async (_sid, read) =>
+          read({ history: view } as unknown as SessionDocStore),
+      };
+      const result = await readConversationCopySource(
+        runtime,
+        FIXTURE_SESSION_ID,
+        view as unknown as Parameters<typeof readConversationCopySource>[2]
+      );
+      expect(result).toEqual(turns);
+      expect(dirReleased).toBe(true);
+      expect(rangeReleased).toBe(true);
+    });
   });
 });
