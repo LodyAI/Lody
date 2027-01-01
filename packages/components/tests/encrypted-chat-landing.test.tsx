@@ -44,6 +44,11 @@ import {
   machineMetaCacheAtom,
   sessionMetaCacheAtom,
 } from '../src/atoms/doc-meta';
+import {
+  setCanonicalWorkspaceTransportProvider,
+  type CanonicalWorkspaceCommandTransport,
+} from '../src/providers/canonical-app-server-registry';
+import type { CanonicalNavigationTransport } from '../src/hooks/use-navigation-view';
 import { LoroRepo } from 'loro-repo';
 import {
   getLodyDesktopForegroundPresenceKey,
@@ -304,6 +309,7 @@ async function renderLanding(
     });
   const refused: string[] = [];
   const notifications: string[] = [];
+  const isE2eeControlOnly = store.get(workspaceContentModeAtom)?.descriptor.contentMode === 'e2ee';
   const useQuery: CloudApi['useQuery'] = (operation, args) => {
     if (
       args !== 'skip' &&
@@ -312,7 +318,11 @@ async function renderLanding(
       notifications.push(operation.name);
       return (operation.name === 'inbox:listMine' ? [] : null) as never;
     }
-    if (args !== 'skip' && /^(machines:|localProjects:|inbox:|github:)/.test(operation.name)) {
+    if (
+      isE2eeControlOnly &&
+      args !== 'skip' &&
+      /^(machines:|localProjects:|inbox:|github:)/.test(operation.name)
+    ) {
       refused.push(operation.name);
       throw Object.assign(new Error('e2ee_control_only'), { data: { code: 'e2ee_control_only' } });
     }
@@ -333,17 +343,26 @@ async function renderLanding(
       session: createStaticStore({ status: 'authenticated', user: { id: TOUR_USER_ID } }),
     },
     sessionAccess: {
-      list: async () => [
-        {
-          machineId: 'unshared-owner-machine',
-          canManage: false,
-          readSharedSessionIds: ['private-history', 'archived-private'],
-        },
-      ],
+      list: async () =>
+        isE2eeControlOnly
+          ? [
+              {
+                machineId: 'unshared-owner-machine',
+                canManage: false,
+                readSharedSessionIds: ['private-history', 'archived-private'],
+              },
+            ]
+          : [
+              {
+                machineId: TOUR_MACHINE_ID,
+                canManage: true,
+                readSharedSessionIds: [],
+              },
+            ],
       read: async (_workspace, machineId) => ({
         machineId,
-        canManage: false,
-        readSharedSessionIds: ['private-history', 'archived-private'],
+        canManage: !isE2eeControlOnly && machineId === TOUR_MACHINE_ID,
+        readSharedSessionIds: isE2eeControlOnly ? ['private-history', 'archived-private'] : [],
       }),
       set: async () => {
         throw new Error('not-owner');
@@ -518,6 +537,221 @@ it('desktop archive offers no permanent delete for a history-only session of ano
     for (const original of [meta, child])
       expect((await repo.getDocMeta(getSessionRoomId(original.id)))?.meta).toEqual(original);
   } finally {
+    await repo.destroy();
+  }
+});
+
+it('canonical plaintext cloud archive restores roost and legacy loro sessions and keeps multi-select state', async () => {
+  const repo = await LoroRepo.create({});
+  const roostMeta = {
+    id: 'arch-roost' as SessionId,
+    machineId: TOUR_MACHINE_ID,
+    userId: TOUR_USER_ID,
+    title: 'Archived Roost Chat',
+    isArchived: true,
+    historyBackend: 'roost',
+    cliType: 'builtin',
+    agentType: 'codex',
+    lastMessageAt: 2_000,
+    createdAt: '2026-10-01T00:00:00Z',
+  } as SessionMeta;
+  const loroMeta = {
+    id: 'arch-loro' as SessionId,
+    machineId: TOUR_MACHINE_ID,
+    userId: TOUR_USER_ID,
+    title: 'Archived Legacy Loro Chat',
+    isArchived: true,
+    historyBackend: 'loro',
+    cliType: 'builtin',
+    agentType: 'codex',
+    lastMessageAt: 1_000,
+    createdAt: '2026-10-01T00:00:00Z',
+  } as SessionMeta;
+  await repo.upsertDocMeta(getSessionRoomId(roostMeta.id), roostMeta);
+  await repo.upsertDocMeta(getSessionRoomId(loroMeta.id), loroMeta);
+
+  const unsupportedError = Object.assign(new Error('unsupported'), {
+    code: -32005,
+    data: { code: 'unsupported' },
+  });
+  const setSessionArchivedMock = vi.fn(async () => {
+    throw unsupportedError;
+  });
+  const commandTransport: CanonicalWorkspaceCommandTransport = {
+    createSession: vi.fn(),
+    renameSession: vi.fn(),
+    setSessionArchived: setSessionArchivedMock,
+    setSessionPinned: vi.fn(),
+    deleteSession: vi.fn(),
+    batchSessions: vi.fn(),
+    createSessionTab: vi.fn(),
+    createChildSession: vi.fn(),
+    changeSettings: vi.fn(),
+    saveSchedule: vi.fn(),
+    runSchedule: vi.fn(),
+    configureAutomation: vi.fn(),
+    cancelAutomation: vi.fn(),
+    installProvider: vi.fn(),
+    probeProvider: vi.fn(),
+    authenticateProvider: vi.fn(),
+    createCatalogEntity: vi.fn(),
+    updateCatalogEntity: vi.fn(),
+    deleteCatalogEntity: vi.fn(),
+    addProject: vi.fn(),
+    removeProject: vi.fn(),
+    archiveProject: vi.fn(),
+    enableProject: vi.fn(),
+    stopProject: vi.fn(),
+    renameAgent: vi.fn(),
+    deleteAgent: vi.fn(),
+    selectSessionModel: vi.fn(),
+  };
+  const navTransport: CanonicalNavigationTransport = {
+    watchGroups: async (_params, onEvent) => {
+      queueMicrotask(() => {
+        onEvent({
+          kind: 'snapshot',
+          page: {
+            layoutRevision: 1,
+            items: [
+              { key: 'archive', kind: 'archive', label: 'Archive', count: 2, countKind: 'exact' },
+            ],
+            after: null,
+            hasAfter: false,
+            consistency: 'live',
+          },
+        });
+      });
+      return { close: () => {} };
+    },
+    watchRoots: async (_params, onEvent) => {
+      queueMicrotask(() => {
+        onEvent({
+          kind: 'snapshot',
+          page: {
+            layoutRevision: 1,
+            items: [
+              {
+                id: roostMeta.id,
+                kind: 'chat',
+                title: roostMeta.title,
+                groupKey: 'archive',
+                historyBackend: 'roost',
+                machineId: TOUR_MACHINE_ID,
+                owner: { id: TOUR_USER_ID },
+                latestMessageAt: 2_000,
+                hasChildren: false,
+              },
+              {
+                id: loroMeta.id,
+                kind: 'chat',
+                title: loroMeta.title,
+                groupKey: 'archive',
+                historyBackend: 'loro',
+                machineId: TOUR_MACHINE_ID,
+                owner: { id: TOUR_USER_ID },
+                latestMessageAt: 1_000,
+                hasChildren: false,
+              },
+            ],
+            after: null,
+            hasAfter: false,
+            consistency: 'live',
+          },
+        });
+      });
+      return { close: () => {} };
+    },
+    watchChildren: async () => ({ close: () => {} }),
+    readMoreGroups: async () => ({ layoutRevision: 1, items: [], after: null, hasAfter: false }),
+    readMoreRoots: async () => ({ layoutRevision: 1, items: [], after: null, hasAfter: false }),
+    readMoreChildren: async () => ({ layoutRevision: 1, items: [], after: null, hasAfter: false }),
+    locate: async () => null,
+    moveSession: async () => {},
+    moveSection: async () => {},
+  };
+
+  setCanonicalWorkspaceTransportProvider({
+    createHistoryTransport: () => null,
+    createNavigationTransport: () => navTransport,
+    createWorkspaceCommandTransport: () => commandTransport,
+  });
+
+  try {
+    await renderLanding((store) => {
+      store.set(archiveScopeAtom, 'team');
+      // Plaintext cloud workspace with empty sessionMetaCacheAtom (canonical navigation disables useVisibleArchivedSessionMetas).
+      store.set(workspaceContentModeAtom, {
+        accountId: TOUR_USER_ID,
+        workspaceSlug: TOUR_WORKSPACE_SLUG,
+        workspaceId: TOUR_WORKSPACE_ID,
+        descriptor: {
+          workspaceId: TOUR_WORKSPACE_ID,
+          contentMode: 'plaintext',
+          activation: 'active',
+          contentModeVersion: 1,
+        } as never,
+      });
+      store.set(machineMetaCacheAtom, {
+        [getMachineRoomId(TOUR_MACHINE_ID)]: {
+          ...buildTourMachine(DEFAULT_TOUR_IDENTITY),
+          ownerUserId: TOUR_USER_ID,
+        },
+      });
+      store.set(sessionMetaCacheAtom, {});
+      store.set(runtimeAtom, {
+        ...store.get(runtimeAtom)!,
+        contentMode: 'plaintext' as never,
+        repo,
+        writer: createDirectWorkspaceWriter({ repo } as never),
+        releaseSessionStore: async () => {},
+        readSessionOperationTargets: (target, kind) =>
+          readSessionOperationTargets(repo, target, kind),
+      });
+    }, 'archive');
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(container.textContent).toContain('Archived Roost Chat');
+    expect(container.textContent).toContain('Archived Legacy Loro Chat');
+
+    // Selecting a row in canonical archive mode must NOT be cleared by the selection cleanup effect.
+    const selectRoost = container.querySelector(
+      'input[aria-label="Select Archived Roost Chat"], button[aria-label="Select Archived Roost Chat"]'
+    ) as HTMLElement | null;
+    expect(selectRoost).not.toBeNull();
+    await act(async () => {
+      selectRoost!.click();
+    });
+    expect(
+      selectRoost!.getAttribute('aria-checked') ?? (selectRoost as HTMLInputElement).checked
+    ).toBeTruthy();
+
+    // Restore both Roost (canonical Unsupported -> fallback) and legacy Loro (bypass canonical).
+    const restoreButtons = [...container.querySelectorAll('button[aria-label="Restore session"]')];
+    expect(restoreButtons).toHaveLength(2);
+    await act(async () => {
+      (restoreButtons[0] as HTMLButtonElement).click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      (restoreButtons[1] as HTMLButtonElement).click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(setSessionArchivedMock).toHaveBeenCalledTimes(1);
+    expect(setSessionArchivedMock).toHaveBeenCalledWith({
+      sessionId: 'arch-roost',
+      archived: false,
+    });
+    expect((await repo.getDocMeta(getSessionRoomId(roostMeta.id)))?.meta?.isArchived).toBe(false);
+    expect((await repo.getDocMeta(getSessionRoomId(loroMeta.id)))?.meta?.isArchived).toBe(false);
+  } finally {
+    setCanonicalWorkspaceTransportProvider(null);
     await repo.destroy();
   }
 });
