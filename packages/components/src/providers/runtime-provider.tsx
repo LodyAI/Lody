@@ -26,6 +26,7 @@ import {
   type WorkspaceRuntimeResources,
 } from './workspace-runtime-retirements';
 import { createE2eeContent } from './desktop-e2ee-content';
+import { getCanonicalWorkspaceTransportProvider } from './canonical-app-server-registry';
 import { useE2eeAccountId } from '@/lib/e2ee-account';
 import { SessionPendingSendsHost } from '../components/chat/session-pending-sends-host';
 import { clearAllDevicePreviewCaches } from '../components/sessions/ios-simulator/device-preview-cache';
@@ -1752,6 +1753,9 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       setRuntimeInitializing(true);
       clearDocMetaCache();
       clearPresenceStates();
+      if (effectiveWorkspaceId) {
+        getCanonicalWorkspaceTransportProvider()?.disposeWorkspace?.(effectiveWorkspaceId);
+      }
       void retirementOwners.retire(retirement).catch((error: unknown) => {
         logRuntimeOperationError('cleanup dispose', error);
       });

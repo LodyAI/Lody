@@ -320,21 +320,25 @@ impl ConnectionSubscriptions {
         Some(window)
     }
 
+    /// Cancels pending read/open arrivals and clears closed-open tombstones for the previous scope.
+    #[cfg(feature = "desktop-next")]
+    pub(crate) fn reset_arrivals(&self) {
+        let mut st = self.arrivals.lock();
+        for (_, tok) in st.pending_reads.drain() {
+            tok.cancel();
+        }
+        for (_, tok) in st.pending_opens.drain() {
+            tok.cancel();
+        }
+        st.closed_opens.clear();
+        st.closed_order.clear();
+    }
+
     /// Closes any opened desktop window and prevents new ones from opening.
     pub(crate) fn abort_all(&self) {
         self.closed.store(true, Ordering::Release);
         #[cfg(feature = "desktop-next")]
-        {
-            let mut st = self.arrivals.lock();
-            for (_, tok) in st.pending_reads.drain() {
-                tok.cancel();
-            }
-            for (_, tok) in st.pending_opens.drain() {
-                tok.cancel();
-            }
-            st.closed_opens.clear();
-            st.closed_order.clear();
-        }
+        self.reset_arrivals();
         #[cfg(feature = "desktop-next")]
         self.next.close();
         #[cfg(feature = "desktop-next")]
@@ -1210,6 +1214,7 @@ impl ReadySessionContext {
                     self.send_next_err(&call, NextError::Unsupported, None, WirePriority::P1);
                     return;
                 };
+                let prev_scope = self.subscriptions.next.current_scope();
                 match self
                     .subscriptions
                     .next
@@ -1223,6 +1228,9 @@ impl ReadySessionContext {
                     .await
                 {
                     Ok(attached) => {
+                        if prev_scope.is_some_and(|scope| scope != attached.scope_id) {
+                            self.subscriptions.reset_arrivals();
+                        }
                         let res = WorkspaceAttachResult {
                             scope_id: attached.scope_id,
                             workspace_id: attached.workspace_id,
@@ -1264,11 +1272,16 @@ impl ReadySessionContext {
                     return;
                 }
                 match self.subscriptions.next.detach_canonical(parsed.scope_id) {
-                    Ok(detached) => self.send_next_ok(
-                        &call,
-                        WirePriority::P0,
-                        &WorkspaceDetachResult { detached },
-                    ),
+                    Ok(detached) => {
+                        if detached {
+                            self.subscriptions.reset_arrivals();
+                        }
+                        self.send_next_ok(
+                            &call,
+                            WirePriority::P0,
+                            &WorkspaceDetachResult { detached },
+                        );
+                    }
                     Err(err) => self.send_next_err(&call, err, None, WirePriority::P0),
                 }
                 return;
