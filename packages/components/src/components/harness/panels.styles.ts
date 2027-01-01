@@ -631,11 +631,7 @@ export const panelStyles = stylex.create({
   addAccountWrap: {
     paddingBlockStart: '10px',
     paddingBlockEnd: '12px',
-    paddingInlineEnd: '14px',
-    paddingInlineStart: {
-      default: '34px',
-      '@media (max-width: 600px)': '16px',
-    },
+    paddingInline: '14px',
     borderTopWidth: '1px',
     borderTopStyle: 'dashed',
     borderTopColor: hx.lineSoft,
