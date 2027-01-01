@@ -21,6 +21,23 @@ The queue item records when the sender enqueued it. When the watcher promotes th
 item, it timestamps the new user history entry with the current server-adjusted
 time. Recovery reuses an existing history entry with its original timestamp.
 
+For legacy `mq`, both daemons record a fingerprint of the stored input at
+promotion and verify it when taking over from each other. The TypeScript watcher
+checks it before writing history and again when removing the row after activation.
+An edit, a live lease or a failed checkpoint
+leaves the source available for reconciliation. This protects observed changes
+but cannot serialize a remote edit that has yet to sync. The TypeScript daemon
+does not advertise the [owner protocol](../../../cli-rs/README.md#versioned-queue-operations)
+or copy its rows into `mq`. On rollback the watcher keeps matching legacy
+copies visible and skips them during dispatch and repair. A local
+`inputQueueHeads` entry reserves both the original and paused resend IDs
+even before a wake-up. If Meta arrives first, `queueActivation.inputId`
+and `processingOwnedInputId` reserve both IDs. If history arrives first, the
+watcher reads the full entry before dispatch or settlement because the
+directory can omit its revision. A stale Stop, pause or ended turn cannot
+retire that revision. Only the [versioned owner](../../../cli-rs/README.md#upgrade-and-rollback)
+can use its receipt for recovery. Independent legacy work can still proceed.
+
 An encrypted human draft can also arrive by dispatch RPC. Withdrawal removes the
 matching row, drops its RPC offer and retry, and retires its ID in the execution
 journal under the promotion lease. A selected offer rechecks retirement after

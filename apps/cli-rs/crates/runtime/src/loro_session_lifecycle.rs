@@ -14,7 +14,6 @@ use lody_ports::{
 };
 use lody_telemetry::ResultObserveExt as _;
 use parking_lot::{Mutex, RwLock};
-use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -331,11 +330,8 @@ pub(crate) async fn promote_first_queued_loro(
         if is_roost && let Some(cb) = roost_mutated.read().clone() {
             cb(workspace_id, session_id);
         }
-        let mut fields = BTreeMap::new();
-        fields.insert("latestUserMsgId".to_string(), json!(promoted_id));
-        data_plane
-            .update_loro_session_meta_fields(workspace_id, session_id, &fields)
-            .log_warn_if_err("loro_runner.promote_mq_update_meta");
+        // The engine publishes before queue removal. Repeating
+        // that write here can rewind a newer activation.
         if let Some(sink) = push_sink.read().clone() {
             sink.notify_room_updated(
                 &workspace_id.0,

@@ -1,8 +1,8 @@
 use super::admission::Admission;
 use super::{
-    append_json_streaming_text, append_streaming_text_item, commit_session_doc_delta,
-    json_to_loro_value, load_session_doc, loro_to_json, read_session_meta_fields,
-    roost_append_raw_entry_locked, roost_find_queued_turn_status, update_loro_session_meta_fields,
+    append_json_streaming_text, commit_session_doc_delta, load_session_doc, loro_to_json,
+    read_session_meta_fields, roost_append_raw_entry_locked, roost_find_queued_turn_status,
+    update_loro_session_meta_fields, write::append_loro_history_entry,
 };
 use crate::hub::LoroEngineHub;
 use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId};
@@ -10,10 +10,11 @@ use lody_telemetry::ResultObserveExt as _;
 use loro::{ContainerTrait, LoroList, LoroMap, LoroMovableList, LoroValue, ValueOrContainer};
 use loro_repo_engine::RoomKey;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 /// Matches TS `EDITING_LEASE_MS` (`apps/cli/src/lib/loro/doc.ts`).
-const EDITING_LEASE_MS: u64 = 5 * 60 * 1000;
+pub(super) const EDITING_LEASE_MS: u64 = 5 * 60 * 1000;
 /// Matches TS bounded `queuePromotionLedger` (`apps/cli/src/lib/loro/doc.ts`).
 const QUEUE_PROMOTION_LEDGER_LIMIT: usize = 64;
 
@@ -56,7 +57,12 @@ impl QueuedHistoryState {
     }
 }
 
-fn peek_ready_mq_entry(mq: &LoroMovableList, now_ms: Option<u64>) -> Option<MqEntry> {
+fn peek_ready_mq_entry(
+    doc: &loro::LoroDoc,
+    meta: &Value,
+    mq: &LoroMovableList,
+    now_ms: Option<u64>,
+) -> Option<MqEntry> {
     for idx in 0..mq.len() {
         let (cid, map, value) = match mq.get(idx) {
             Some(ValueOrContainer::Container(c)) => {
@@ -75,7 +81,11 @@ fn peek_ready_mq_entry(mq: &LoroMovableList, now_ms: Option<u64>) -> Option<MqEn
             }
             None => continue,
         };
-        if value.get("paused").and_then(Value::as_bool) == Some(true) {
+        if value.get("paused").and_then(Value::as_bool) == Some(true)
+            || non_empty_trimmed_str(value.get("userTurnId")).is_some_and(|id| {
+                super::input_queue::reserved(doc, id) || super::admission::owned_marker(meta, id)
+            })
+        {
             continue;
         }
         // Preserve queue order and editing lease at the head of the ready queue.
@@ -220,44 +230,42 @@ fn find_queued_turn_history_state(
     }
 }
 
-fn build_queued_user_entry(item: &Value, turn_id: &str, timestamp: &str) -> Value {
+fn build_queued_user_entry<'a>(
+    item: &'a Value,
+    turn_id: &str,
+    timestamp: &str,
+) -> (Value, Option<&'a str>) {
     let task = item.get("task").and_then(Value::as_str).unwrap_or("");
     let user_id = item.get("userId").and_then(Value::as_str).unwrap_or("");
-    let mut map = serde_json::Map::new();
-    map.insert("id".to_string(), json!(turn_id));
-    map.insert("role".to_string(), json!("user"));
-    map.insert("status".to_string(), json!("pending"));
-    map.insert("finished".to_string(), json!(true));
-    map.insert("read".to_string(), json!(false));
-    map.insert("timestamp".to_string(), json!(timestamp));
+    let mut entry = json!({
+        "id":turn_id, "role":"user", "status":"pending", "finished":true,
+        "read":false, "timestamp":timestamp, "fileDiff":[],
+    });
     if !user_id.is_empty() {
-        map.insert("userId".to_string(), json!(user_id));
+        entry["userId"] = json!(user_id);
     }
     if let Some(author) = item.get("author").filter(|v| v.is_object()) {
-        map.insert("author".to_string(), author.clone());
+        entry["author"] = author.clone();
     }
     if let Some(cfg) = item.get("acpSessionConfig").filter(|v| !v.is_null()) {
-        map.insert("inputConfig".to_string(), cfg.clone());
+        entry["inputConfig"] = cfg.clone();
     }
     if let Some(intent) = item.get("e2eeIntent").and_then(Value::as_str) {
-        map.insert("e2eeIntent".to_string(), json!(intent));
+        entry["e2eeIntent"] = json!(intent);
         if let Some(derived) = item.get("derivedFrom").filter(|v| v.is_object()) {
-            map.insert("derivedFrom".to_string(), derived.clone());
+            entry["derivedFrom"] = derived.clone();
         }
     }
-    map.insert("fileDiff".to_string(), json!([]));
-    let mut entry = Value::Object(map);
     if let Some(items) = queued_turn_items_with_attachments(task, item.get("acpSessionConfig")) {
-        if let Some(obj) = entry.as_object_mut() {
-            obj.insert("items".to_string(), Value::Array(items));
-        }
+        entry["items"] = Value::Array(items);
+        (entry, None)
     } else {
         append_json_streaming_text(&mut entry, "text", task);
+        (entry, Some(task))
     }
-    entry
 }
 
-fn queued_turn_items_with_attachments(
+pub(super) fn queued_turn_items_with_attachments(
     task: &str,
     acp_session_config: Option<&Value>,
 ) -> Option<Vec<Value>> {
@@ -283,50 +291,36 @@ fn queued_turn_items_with_attachments(
     Some(items)
 }
 
-fn append_loro_history_entry(
-    history: &LoroList,
-    item: &Value,
-    turn_id: &str,
-    timestamp: &str,
-) -> PortResult<()> {
-    let task = item.get("task").and_then(Value::as_str).unwrap_or("");
-    let user_id = item.get("userId").and_then(Value::as_str).unwrap_or("");
-    let map = history
-        .push_container(LoroMap::new())
-        .map_err(map_loro_err)?;
-    map.insert("id", turn_id).map_err(map_loro_err)?;
-    map.insert("role", "user").map_err(map_loro_err)?;
-    map.insert("status", "pending").map_err(map_loro_err)?;
-    map.insert("finished", true).map_err(map_loro_err)?;
-    map.insert("read", false).map_err(map_loro_err)?;
-    map.insert("timestamp", timestamp).map_err(map_loro_err)?;
-    if !user_id.is_empty() {
-        map.insert("userId", user_id).map_err(map_loro_err)?;
-    }
-    if let Some(author) = item.get("author").filter(|v| v.is_object()) {
-        map.insert("author", json_to_loro_value(author))
-            .map_err(map_loro_err)?;
-    }
-    if let Some(cfg) = item.get("acpSessionConfig").filter(|v| !v.is_null()) {
-        map.insert("inputConfig", json_to_loro_value(cfg))
-            .map_err(map_loro_err)?;
-    }
-    if let Some(intent) = item.get("e2eeIntent").and_then(Value::as_str) {
-        map.insert("e2eeIntent", intent).map_err(map_loro_err)?;
-        if let Some(derived) = item.get("derivedFrom").filter(|v| v.is_object()) {
-            map.insert("derivedFrom", json_to_loro_value(derived))
-                .map_err(map_loro_err)?;
+/// Match queueSourceFingerprint in session-backend.ts across daemon upgrades.
+/// Identity, the frozen input and pause state are durable. Container ids,
+/// display names and leases are not part of the content.
+fn queue_source_fingerprint(item: &Value) -> PortResult<String> {
+    let mut body = json!({ "paused":item["paused"] == true });
+    for key in [
+        "task",
+        "userId",
+        "timestamp",
+        "acpSessionConfig",
+        "userTurnId",
+        "operationId",
+        "author",
+        "project",
+        "derivedFrom",
+        "e2eeIntent",
+    ] {
+        if let Some(field) = item.get(key) {
+            body[key] = field.clone();
         }
     }
-    map.insert_container("fileDiff", LoroList::new())
-        .map_err(map_loro_err)?;
-    if let Some(items) = queued_turn_items_with_attachments(task, item.get("acpSessionConfig")) {
-        map.insert("items", json_to_loro_value(&Value::Array(items)))
-            .map_err(map_loro_err)?;
-        Ok(())
-    } else {
-        append_streaming_text_item(&map, "text", task)
-    }
+    let mut canonical = String::new();
+    crate::schedules::write_canonical_json(&body, &mut canonical).map_err(|error| {
+        PortError::from_source(
+            PortErrorKind::InvalidInput,
+            "Invalid stored queue input",
+            error,
+        )
+    })?;
+    Ok(hex::encode(Sha256::digest(canonical.as_bytes())))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -338,6 +332,7 @@ fn update_queue_promotion_meta(
     operation_id: &str,
     queue_cid: &str,
     queued_turn_id: &str,
+    source_fingerprint: &str,
     state: &str,
     now_ms: Option<u64>,
     publish_latest: bool,
@@ -355,6 +350,7 @@ fn update_queue_promotion_meta(
         json!({
             "queueCid": queue_cid,
             "userTurnId": queued_turn_id,
+            "sourceFingerprint": source_fingerprint,
             "state": state,
             "updatedAt": now_ms.unwrap_or(0),
         }),
@@ -420,12 +416,13 @@ pub(super) fn promote_first_queued_message(
         .and_then(|c| c.get("pauseInbox").and_then(Value::as_bool))
         .unwrap_or(true);
 
-    let mut meta_val: Option<Value> = None;
+    let mut meta_val =
+        Value::Object(read_session_meta_fields(hub, workspace_id, session_id)?.unwrap_or_default());
     let mut doc_mutated = false;
     let mut returned_id = None;
     let mut last_paused_index: Option<usize> = None;
 
-    while let Some(head) = peek_ready_mq_entry(&mq, now_ms) {
+    while let Some(head) = peek_ready_mq_entry(&doc, &meta_val, &mq, now_ms) {
         if last_paused_index == Some(head.index) {
             break;
         }
@@ -441,6 +438,13 @@ pub(super) fn promote_first_queued_message(
             .map(ToOwned::to_owned)
             .or_else(|| head.cid.as_deref().map(|c| format!("queued-{c}")))
             .unwrap_or_else(|| new_turn_id.to_string());
+        // A delayed legacy writer can recreate mq, but cannot execute a copy
+        // under an ID reserved by a versioned decision (even after retirement).
+        if super::input_queue::reserved(&doc, &queued_turn_id)
+            || super::admission::owned_marker(&meta_val, &queued_turn_id)
+        {
+            break;
+        }
         let queue_cid = head.cid.clone().unwrap_or_else(|| queued_turn_id.clone());
         let operation_id = non_empty_trimmed_str(head.value.get("operationId"))
             .map(ToOwned::to_owned)
@@ -451,13 +455,35 @@ pub(super) fn promote_first_queued_message(
                 format!("queue:{op_suffix}")
             });
 
-        let meta = match meta_val.as_mut() {
-            Some(meta) => meta,
-            None => {
-                let fields =
-                    read_session_meta_fields(hub, workspace_id, session_id)?.unwrap_or_default();
-                meta_val.insert(Value::Object(fields))
-            }
+        let meta = &mut meta_val;
+
+        // A resumed or already consumed promotion authorizes only the input
+        // prepared by that daemon. Never retire a newer edit under the same id.
+        let fingerprint = queue_source_fingerprint(&head.value)?;
+        let prior = &meta["queuePromotionLedger"][&operation_id];
+        if prior
+            .get("sourceFingerprint")
+            .is_some_and(|digest| digest != &fingerprint)
+            || prior
+                .get("userTurnId")
+                .is_some_and(|id| id != &queued_turn_id)
+        {
+            break;
+        }
+        let checkpoint = |meta: &mut Value, state: &str, publish_latest: bool| {
+            update_queue_promotion_meta(
+                hub,
+                workspace_id,
+                session_id,
+                meta,
+                &operation_id,
+                &queue_cid,
+                &queued_turn_id,
+                &fingerprint,
+                state,
+                now_ms,
+                publish_latest,
+            )
         };
 
         enum GateOutcome {
@@ -531,19 +557,8 @@ pub(super) fn promote_first_queued_message(
             GateOutcome::ConsumeStale => {
                 mq.delete(head.index, 1).map_err(map_loro_err)?;
                 doc_mutated = true;
-                update_queue_promotion_meta(
-                    hub,
-                    workspace_id,
-                    session_id,
-                    meta,
-                    &operation_id,
-                    &queue_cid,
-                    &queued_turn_id,
-                    "queue_consumed",
-                    now_ms,
-                    false,
-                )
-                .log_warn_if_err("engine.queue_consumed_receipt");
+                checkpoint(meta, "queue_consumed", false)
+                    .log_warn_if_err("engine.queue_consumed_receipt");
                 continue;
             }
             GateOutcome::InspectHistory {
@@ -564,19 +579,8 @@ pub(super) fn promote_first_queued_message(
                 if history_state.is_settled_or_processing() {
                     mq.delete(head.index, 1).map_err(map_loro_err)?;
                     doc_mutated = true;
-                    update_queue_promotion_meta(
-                        hub,
-                        workspace_id,
-                        session_id,
-                        meta,
-                        &operation_id,
-                        &queue_cid,
-                        &queued_turn_id,
-                        "queue_consumed",
-                        now_ms,
-                        false,
-                    )
-                    .log_warn_if_err("engine.queue_consumed_receipt");
+                    checkpoint(meta, "queue_consumed", false)
+                        .log_warn_if_err("engine.queue_consumed_receipt");
                     continue;
                 }
                 if steer_pending {
@@ -584,13 +588,17 @@ pub(super) fn promote_first_queued_message(
                     break;
                 }
 
-                let already_accepted = history_state.user_exists
-                    || matches!(
+                if !history_state.user_exists
+                    && matches!(
                         ledger_state.as_deref(),
                         Some("history_accepted" | "activation_published")
-                    );
+                    )
+                {
+                    // The ledger can sync ahead of the history room.
+                    break;
+                }
 
-                if already_accepted {
+                if history_state.user_exists {
                     if pending_activation
                         .as_deref()
                         .is_some_and(|pending| pending != queued_turn_id)
@@ -604,68 +612,25 @@ pub(super) fn promote_first_queued_message(
                     {
                         mq.delete(head.index, 1).map_err(map_loro_err)?;
                         doc_mutated = true;
-                        update_queue_promotion_meta(
-                            hub,
-                            workspace_id,
-                            session_id,
-                            meta,
-                            &operation_id,
-                            &queue_cid,
-                            &queued_turn_id,
-                            "queue_consumed",
-                            now_ms,
-                            false,
-                        )
-                        .log_warn_if_err("engine.queue_consumed_receipt");
+                        checkpoint(meta, "queue_consumed", false)
+                            .log_warn_if_err("engine.queue_consumed_receipt");
                         continue;
                     }
                     // History committed before activation or queue removal completed; repair
                     // activation and retire the queue row without overwriting history.
-                    update_queue_promotion_meta(
-                        hub,
-                        workspace_id,
-                        session_id,
-                        meta,
-                        &operation_id,
-                        &queue_cid,
-                        &queued_turn_id,
-                        "activation_published",
-                        now_ms,
-                        true,
-                    )?;
+                    checkpoint(meta, "activation_published", true)?;
                     mq.delete(head.index, 1).map_err(map_loro_err)?;
                     commit_session_doc_delta(hub, workspace_id, &room, &doc, &before_vv)?;
-                    update_queue_promotion_meta(
-                        hub,
-                        workspace_id,
-                        session_id,
-                        meta,
-                        &operation_id,
-                        &queue_cid,
-                        &queued_turn_id,
-                        "queue_consumed",
-                        now_ms,
-                        false,
-                    )
-                    .log_warn_if_err("engine.queue_consumed_receipt");
+                    checkpoint(meta, "queue_consumed", false)
+                        .log_warn_if_err("engine.queue_consumed_receipt");
                     returned_id = Some(queued_turn_id);
                     break;
                 }
 
-                let prepared_res = update_queue_promotion_meta(
-                    hub,
-                    workspace_id,
-                    session_id,
-                    meta,
-                    &operation_id,
-                    &queue_cid,
-                    &queued_turn_id,
-                    "prepared",
-                    now_ms,
-                    false,
-                );
+                checkpoint(meta, "prepared", false)?;
+                let (entry, stream) =
+                    build_queued_user_entry(&head.value, &queued_turn_id, timestamp);
                 if is_roost {
-                    let entry = build_queued_user_entry(&head.value, &queued_turn_id, timestamp);
                     roost_append_raw_entry_locked(
                         hub,
                         workspace_id,
@@ -673,53 +638,22 @@ pub(super) fn promote_first_queued_message(
                         &entry,
                         &_doc_guard,
                     )?;
-                    prepared_res?;
-                    update_queue_promotion_meta(
-                        hub,
-                        workspace_id,
-                        session_id,
-                        meta,
-                        &operation_id,
-                        &queue_cid,
-                        &queued_turn_id,
-                        "activation_published",
-                        now_ms,
-                        true,
-                    )?;
-                    mq.delete(head.index, 1).map_err(map_loro_err)?;
-                    commit_session_doc_delta(hub, workspace_id, &room, &doc, &before_vv)?;
-                    update_queue_promotion_meta(
-                        hub,
-                        workspace_id,
-                        session_id,
-                        meta,
-                        &operation_id,
-                        &queue_cid,
-                        &queued_turn_id,
-                        "queue_consumed",
-                        now_ms,
-                        false,
-                    )
-                    .log_warn_if_err("engine.queue_consumed_receipt");
                 } else {
-                    append_loro_history_entry(&history, &head.value, &queued_turn_id, timestamp)?;
-                    prepared_res?;
-                    mq.delete(head.index, 1).map_err(map_loro_err)?;
+                    append_loro_history_entry(&history, &entry, stream)?;
                     commit_session_doc_delta(hub, workspace_id, &room, &doc, &before_vv)?;
-                    update_queue_promotion_meta(
-                        hub,
-                        workspace_id,
-                        session_id,
-                        meta,
-                        &operation_id,
-                        &queue_cid,
-                        &queued_turn_id,
-                        "queue_consumed",
-                        now_ms,
-                        true,
-                    )
-                    .log_warn_if_err("engine.queue_consumed_receipt");
                 }
+                // Both backends keep the source until publication succeeds.
+                // A retry after a failed activation repairs the existing history.
+                let before_removal = if is_roost {
+                    before_vv.clone()
+                } else {
+                    doc.oplog_vv()
+                };
+                checkpoint(meta, "activation_published", true)?;
+                mq.delete(head.index, 1).map_err(map_loro_err)?;
+                commit_session_doc_delta(hub, workspace_id, &room, &doc, &before_removal)?;
+                checkpoint(meta, "queue_consumed", false)
+                    .log_warn_if_err("engine.queue_consumed_receipt");
                 returned_id = Some(queued_turn_id);
                 break;
             }
@@ -735,8 +669,8 @@ pub(super) fn promote_first_queued_message(
 #[cfg(test)]
 mod tests {
     use super::super::{
-        mutate_loro_session_doc, read_loro_session_history_entries, roost_append_raw_entry,
-        roost_read_raw_entries, write_session_meta_entry,
+        json_to_loro_value, mutate_loro_session_doc, read_loro_session_history_entries,
+        roost_append_raw_entry, roost_read_raw_entries, write_session_meta_entry,
     };
     use super::*;
     use lody_ports::{LoroSessionDocMutation, MachineId};
@@ -1108,6 +1042,103 @@ mod tests {
             assert_eq!(remaining.len(), 1);
             assert_eq!(remaining[0].1["userTurnId"], "paused-1");
             assert_eq!(remaining[0].1["paused"], true);
+        }
+    }
+
+    #[test]
+    fn a_typescript_checkpoint_cannot_consume_a_subsequent_edit_on_takeover() {
+        // Captured from the synthetic real-Loro fixture in session-backend.test.ts.
+        let original = "77010f51a7271e9739b1e9249757dfe46cd699b103bf8283233befe80bf682ba";
+        for roost in [true, false] {
+            for (stage, task) in [
+                ("activation_published", "new text"),
+                ("prepared", "new text"),
+                ("queue_consumed", "new text"),
+                ("activation_published", "hello"),
+                ("prepared", "hello"),
+            ] {
+                let hub = LoroEngineHub::in_memory(MachineId("m".into()));
+                let ws = WorkspaceId("w".into());
+                let sid = "takeover";
+                let cid = push_mq_item(
+                    &hub,
+                    &ws,
+                    sid,
+                    &[
+                        ("task", json!(task)),
+                        ("userId", json!("user-1")),
+                        ("userTurnId", json!("turn-1")),
+                        ("operationId", json!("queue:turn-1")),
+                        ("timestamp", json!("2026-09-30T00:00:00.000Z")),
+                        ("acpSessionConfig", json!({})),
+                    ],
+                );
+                let record = json!({
+                    "queueCid":cid, "userTurnId":"turn-1", "state":stage,
+                    "sourceFingerprint":original,"updatedAt":100,
+                });
+                write_session_meta_entry(
+                    &hub,
+                    &ws,
+                    sid,
+                    true,
+                    &BTreeMap::from([(
+                        "queuePromotionLedger".into(),
+                        json!({"queue:turn-1":record}),
+                    )]),
+                )
+                .unwrap();
+                // A late edit reached mq after v1's history was accepted.
+                let already_landed = stage != "prepared" && task != "hello";
+                if already_landed {
+                    let source = json!({"userId":"user-1", "task":"hello","acpSessionConfig":{}});
+                    if roost {
+                        roost_append_raw_entry(
+                            &hub,
+                            &ws,
+                            sid,
+                            &build_queued_user_entry(&source, "turn-1", "T0").0,
+                        )
+                        .unwrap();
+                    } else {
+                        let (room, doc) = load_session_doc(&hub, &ws, sid).unwrap();
+                        let before = doc.oplog_vv();
+                        let (entry, stream) = build_queued_user_entry(&source, "turn-1", "T0");
+                        append_loro_history_entry(&doc.get_list("history"), &entry, stream)
+                            .unwrap();
+                        commit_session_doc_delta(&hub, &ws, &room, &doc, &before).unwrap();
+                    }
+                    update_loro_session_meta_fields(
+                        &hub,
+                        &ws,
+                        sid,
+                        &BTreeMap::from([("latestUserMsgId".into(), json!("turn-1"))]),
+                    )
+                    .unwrap();
+                }
+                let result = promote(&hub, &ws, sid, roost, "fallback", "T1", Some(200));
+                let meta = read_session_meta_fields(&hub, &ws, sid).unwrap().unwrap();
+                let after = &meta["queuePromotionLedger"]["queue:turn-1"];
+                let history = read_history(&hub, &ws, sid, roost);
+                let queue = read_mq(&hub, &ws, sid);
+                if task == "hello" && stage == "prepared" {
+                    assert_eq!(result.as_deref(), Some("turn-1"));
+                    assert!(queue.is_empty());
+                    assert_eq!(history.len(), 1);
+                    assert_eq!(after["state"], "queue_consumed");
+                    assert_eq!(after["sourceFingerprint"], original);
+                } else {
+                    assert!(result.is_none(), "{stage}: executed the changed input");
+                    assert_eq!(queue.len(), 1, "{stage}: dropped the changed input");
+                    assert_eq!(queue[0].1["task"], task);
+                    assert_eq!(history.len(), usize::from(already_landed));
+                    if already_landed {
+                        assert_eq!(history[0]["items"][0]["text"], "hello");
+                    }
+                    assert_eq!(after, &record);
+                    assert_eq!(meta.contains_key("latestUserMsgId"), already_landed);
+                }
+            }
         }
     }
 

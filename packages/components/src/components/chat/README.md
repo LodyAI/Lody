@@ -28,7 +28,8 @@ see [attachment rendering](../ai-gui/session-files-rendering.md#upload-to-histor
 `useSessionPendingMessages` separates ready accepted inputs into individually keyed
 UI rows and leaves attachment preparation in the trailing slot. It retains local
 bodies until matching formal history is hydrated; only real owner receipts mark
-delivery. The wrapper component keeps the standalone pending-message surface.
+delivery. It also checks [legacy queue edits](../../../../../.agents/docs/sessions-live-status.md#concurrent-legacy-edits)
+against hydrated history. Recovery actions stay in the queue sheet.
 
 The composer sharing reminder follows the selected machine and projects, and only
 offers sharing to their owner. Private resources elsewhere in the workspace do

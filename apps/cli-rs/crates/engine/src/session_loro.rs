@@ -436,9 +436,12 @@ pub(crate) fn parse_meta_session_info(
         message_queue_updated_at,
         latest_user_msg_id: latest,
         last_handled_user_msg_id: handled,
+        // Both are recovery hints for this runner. Keep them separate on
+        // the wire: old runners create a continuation for the legacy field.
         processing_user_msg_id: fields
             .get("processingUserMsgId")
             .and_then(Value::as_str)
+            .or_else(|| fields.get("processingOwnedInputId").and_then(Value::as_str))
             .map(ToOwned::to_owned),
         last_canceled_turn: canceled,
         is_archived,
@@ -511,6 +514,7 @@ pub(crate) fn read_loro_session_history_entries(
 }
 
 struct SessionRows {
+    control: LoroDoc,
     history: Vec<Value>,
     queue: Vec<Value>,
 }
@@ -527,6 +531,7 @@ fn read_loro_session_rows(
         _ => Vec::new(),
     };
     Ok(SessionRows {
+        control: doc,
         history: rows("history"),
         queue: rows("mq"),
     })
@@ -567,6 +572,7 @@ use roost::{
 mod admission;
 pub(crate) mod external_history;
 mod file_diff;
+pub(crate) mod input_queue;
 mod late_repair;
 mod meta_scan;
 pub(crate) use meta_scan::LifecycleScans;
@@ -591,6 +597,8 @@ pub(crate) use write::{has_ready_mq_entry, interrupt_queued_turn, read_mq_entrie
 enum DrainList {
     History,
     Queue,
+    InputQueue,
+    InputSubmissions,
 }
 
 // The drain loop rechecks both lists after every turn. When there is nothing
@@ -607,6 +615,8 @@ fn needs_full_read(
         DrainList::History => ("history", &["role", "status", "read"], None),
         // An empty range returns the list length without reading queued input.
         DrainList::Queue => ("mq", &[], Some(0)),
+        DrainList::InputQueue => ("inputQueue", &[], Some(0)),
+        DrainList::InputSubmissions => (input_queue::SUBMISSIONS, &[], Some(0)),
     };
     let result = hub.engine().execute(ClientRequest::DocReadListFields {
         namespace: workspace_id.0.clone(),
@@ -628,12 +638,10 @@ fn needs_full_read(
     match result {
         // The fieldless mq query has no field filters to validate. Its only
         // InvalidQuery is a missing/non-list root, common before the first queue.
-        Err(RepoError::InvalidQuery(_)) if matches!(list, DrainList::Queue) => Ok(false),
+        Err(RepoError::InvalidQuery(_)) if end.is_some() => Ok(false),
         Err(RepoError::InvalidQuery(_)) => Ok(true),
         Err(err) => Err(map_v2_err(err)),
-        Ok(RpcResult::DocListFields { len, .. }) if matches!(list, DrainList::Queue) => {
-            Ok(len != 0)
-        }
+        Ok(RpcResult::DocListFields { len, .. }) if end.is_some() => Ok(len != 0),
         Ok(RpcResult::DocListFields { len, rows, .. }) => {
             let Some(rows) = rows.0.as_array() else {
                 return Ok(true);
@@ -675,7 +683,16 @@ pub(crate) fn read_session_doc_mq_rows(
         return Ok(None);
     }
     let room = RoomKey::doc(format!("session-{session_id}"));
-    let mq_path = WirePath(JsonPath::from(vec![PathSeg::Key("mq".to_string())]));
+    read_queue_list(hub, workspace_id, room, "mq")
+}
+
+fn read_queue_list(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: RoomKey,
+    root: &str,
+) -> PortResult<Option<Vec<Value>>> {
+    let mq_path = WirePath(JsonPath::from(vec![PathSeg::Key(root.to_string())]));
     match hub.engine().execute(ClientRequest::DocReadListFields {
         namespace: workspace_id.0.clone(),
         room: room.clone(),
@@ -720,6 +737,8 @@ pub(crate) fn read_loro_session_control(
         return Ok(LoroSessionControlSnapshot::default());
     };
     let room = RoomKey::doc(format!("session-{session_id}"));
+    let inputs =
+        read_queue_list(hub, workspace_id, room.clone(), "inputQueue")?.unwrap_or_default();
     let cancel = match hub.engine().execute(ClientRequest::DocRead {
         namespace: workspace_id.0.clone(),
         room,
@@ -754,8 +773,13 @@ pub(crate) fn read_loro_session_control(
         cancel_request_id,
         cancel_turn_id,
         cancel_pause_inbox,
-        has_queued_drafts: !queue.is_empty(),
-        queued_count,
+        has_queued_drafts: !queue.is_empty() || !inputs.is_empty(),
+        has_input_claim: inputs.iter().any(|row| row["claim"].is_string()),
+        queued_count: queued_count
+            + inputs
+                .iter()
+                .filter(|row| row["paused"] != true && row["lease"].is_null())
+                .count(),
     })
 }
 

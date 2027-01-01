@@ -43,8 +43,13 @@ pub(crate) fn repair_user_turn_status_if_matches(
     {
         return Ok(lody_ports::LoroUserTurnRepairOutcome::default());
     }
-    let is_roost = meta.history_backend.as_deref() == Some("roost");
-    if is_roost {
+    // A reserved row can arrive before its revision or after the owner
+    // has moved on. Both history backends keep the head in the Session Doc.
+    let (room, doc) = load_session_doc(hub, workspace_id, session_id)?;
+    if super::input_queue::reserved(&doc, &request.turn_id) {
+        return Ok(lody_ports::LoroUserTurnRepairOutcome::default());
+    }
+    if meta.history_backend.as_deref() == Some("roost") {
         return roost::repair_roost_user_turn_status_if_matches(
             hub,
             workspace_id,
@@ -53,7 +58,6 @@ pub(crate) fn repair_user_turn_status_if_matches(
         );
     }
 
-    let (room, doc) = load_session_doc(hub, workspace_id, session_id)?;
     let before_vv = doc.oplog_vv();
     let history = doc.get_list("history");
     let Some(map) = find_history_entry_map(&history, &request.turn_id) else {

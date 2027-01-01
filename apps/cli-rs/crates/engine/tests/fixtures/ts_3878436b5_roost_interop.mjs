@@ -1,11 +1,9 @@
 #!/usr/bin/env node
 /**
- * Portable, reproducible TS (`3878436b569d637749037c9a0eaf06d582f6c6ea`) <-> Rust Roost interop driver.
- *
- * Runs TS strictly against an already installed & built `3878436b569d637749037c9a0eaf06d582f6c6ea`
- * checkout supplied via `--ts-dir <path>` or `ROOST_INTEROP_TS_DIR=<path>` (never mutated, never mixed
- * with a divergent Rust branch's `node_modules`). Execution always happens inside a fresh detached
- * temporary `git worktree` of `3878436b569d637749037c9a0eaf06d582f6c6ea`.
+ * Exercise a real upgrade from TS 3878436b5 (wire v1) through the Rust writer to current TS.
+ * The pinned checkout supplied via --ts-dir or ROOST_INTEROP_TS_DIR only provides dependencies
+ * for fresh detached worktrees. The old reader must reject newer writes and retain its own
+ * history. Current apps/cli then reopens the same database and replays the entire stream.
  *
  * Usage:
  *   node apps/cli-rs/crates/engine/tests/fixtures/ts_3878436b5_roost_interop.mjs --roundtrip --ts-dir <path>
@@ -14,6 +12,7 @@
  */
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
+  constants,
   copyFileSync,
   existsSync,
   lstatSync,
@@ -33,7 +32,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const TS_BASELINE_COMMIT = '3878436b569d637749037c9a0eaf06d582f6c6ea';
-const EXPECTED_ROOST_REV = 'e607667ee794f9938132a69c6c75e924c9ca3d7b';
+const EXPECTED_ROOST_REV = '591dafc5ba05803f17b087104e310150f133790a';
 const EXPECTED_ROOST_VERSION = '0.4.0';
 const EXPECTED_STREAMS_CLIENT_VERSION = '0.17.2';
 const EXPECTED_ACP_CORE_REV = '9fc8d81d3bcda55a731d8ceea297b195f09b3109';
@@ -592,6 +591,34 @@ function runWorkerInTsBaseline(mode, extraEnv, deps) {
   }
 }
 
+function verifyAfterUpgrade(deps) {
+  const dir = mkdtempSync(join(tmpdir(), 'lody-roost-upgrade-'));
+  const env = {
+    ROOST_INTEROP_INPUT: rustBatchesPath,
+    ROOST_INTEROP_ORIGINAL: tsFixturePath,
+    ROOST_INTEROP_DB: join(dir, 'verify.db'),
+  };
+  try {
+    runWorkerInTsBaseline('read-legacy', env, deps);
+    const cli = join(repoRoot, 'apps', 'cli');
+    const name = `tests/__roost_upgrade_${process.pid}.test.ts`;
+    const target = join(cli, name);
+    copyFileSync(workerSourcePath, target, constants.COPYFILE_EXCL);
+    try {
+      const vitest = join(cli, 'node_modules', 'vitest', 'vitest.mjs');
+      execFileSync(process.execPath, [vitest, 'run', name], {
+        cwd: cli,
+        env: { ...process.env, ...env, ROOST_INTEROP_MODE: 'verify-rust' },
+        stdio: 'inherit',
+      });
+    } finally {
+      unlinkSync(target);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 function runGeneratePhase(deps) {
   rmSync(tsFixturePath, { force: true });
   const startedAtMs = Date.now();
@@ -707,14 +734,16 @@ if (parsed.mode === '--generate') {
   runGeneratePhase(deps);
   console.log(`[roost-interop] Generated real TS fixture: ${tsFixturePath}`);
 } else if (parsed.mode === '--verify-rust') {
-  if (!existsSync(rustBatchesPath)) {
-    fail(`Missing Rust-exported batches at ${rustBatchesPath}; run Rust interop test first.`);
+  if (!existsSync(tsFixturePath) || !existsSync(rustBatchesPath)) {
+    fail('Missing the original TS fixture or Rust export. Run --roundtrip first.');
   }
-  runWorkerInTsBaseline('verify-rust', { ROOST_INTEROP_INPUT: rustBatchesPath }, deps);
-  console.log(`[roost-interop] Verified Rust -> TS decode on ${rustBatchesPath}`);
+  verifyAfterUpgrade(deps);
+  console.log(
+    `[roost-interop] Verified legacy rejection and upgraded TS decode on ${rustBatchesPath}`
+  );
 } else if (parsed.mode === '--roundtrip') {
   runGeneratePhase(deps);
   runRustInteropTest();
-  runWorkerInTsBaseline('verify-rust', { ROOST_INTEROP_INPUT: rustBatchesPath }, deps);
-  console.log('[roost-interop] Real TS <-> Rust Roost bidirectional roundtrip succeeded.');
+  verifyAfterUpgrade(deps);
+  console.log('[roost-interop] Legacy TS -> Rust -> upgraded TS Roost roundtrip succeeded.');
 }

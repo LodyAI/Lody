@@ -5,7 +5,7 @@
 //! - [`machine_pairing`][] — Local + Remote Machine Pairing v2 codecs, `possess/v3` evidence, claim MAC, and bootstrap verification
 //! - [`machine_sharing`][] — `MachineSharingV4` state machine (generation isolation, monotonic pin, RAM `<15m` clock fence, inline head validation)
 //! - [`retained_binding`][] — `binding.json` anti-downgrade classifier and atomic persistence
-//! - [`rpc_secret`][] — `rpc-secret` v2 X-Wing HPKE Sealed Box + `E2EE_RPC_POLICIES` & 10-method `E2eeLocalOnlyMethod` remote denial table
+//! - [`rpc_secret`][] — `rpc-secret` v2 X-Wing HPKE Sealed Box + `E2EE_RPC_POLICIES` & `E2eeLocalOnlyMethod` exclusion from encrypted feature RPC
 //! - [`account_id`][] — canonical Crockford Base32 `accountId` <-> packed ledger `userId` codec
 //! - [`encrypted_attachment`][] — 4 MiB AES-GCM chunked attachment streaming codec
 

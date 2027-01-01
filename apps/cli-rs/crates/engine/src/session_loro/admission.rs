@@ -6,6 +6,11 @@ use lody_ports::{LoroPendingUserTurn, RpcTurnState};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+pub(super) fn owned_marker(meta: &Value, id: &str) -> bool {
+    meta.as_object()
+        .is_some_and(|fields| lody_ports::input_queue::has_owned_input_marker(fields, id))
+}
+
 /// Admission uses one metadata snapshot, including exact-ID receipts for
 /// timed-out inputs. The current activation must never revive an older receipt.
 pub(super) struct Admission<'a> {
@@ -57,6 +62,7 @@ impl<'a> Admission<'a> {
         let live = |id: &str| {
             !id.is_empty()
                 && !gate.missing(id)
+                && !owned_marker(meta, id)
                 && !gate.steer_claimed(id)
                 && meta["settledActivationUserMsgId"].as_str() != Some(id)
         };
@@ -129,9 +135,12 @@ impl<'a> Admission<'a> {
             || self.meta["lastCanceledTurn"].as_str() == Some(id)
     }
 
-    fn ready_status<'b>(&self, entry: &'b Value, id: &str) -> Option<&'b str> {
+    pub(super) fn ready_status<'b>(&self, entry: &'b Value, id: &str) -> Option<&'b str> {
         if entry["role"].as_str() != Some("user")
             || self.retired(id)
+            || owned_marker(self.meta, id)
+            // Only filter_pending can verify the actual claim and execution record.
+            || !entry["queueRevisionId"].is_null()
             || entry["inputConfig"]["_lodyDeliveryKind"].as_str() == Some("steer")
         {
             return None;
@@ -177,6 +186,17 @@ pub(super) fn dispatchable_history_inputs(
     workspace_id: &str,
 ) -> Vec<LoroPendingUserTurn> {
     let gate = Admission::new(meta, workspace_id);
+    matching_inputs(history, |entry, id| {
+        Some(pending_input(entry, id, gate.ready_status(entry, id)?))
+    })
+}
+
+// One traversal supplies both ownership paths with the final copy and the
+// same completion evidence. An assistant may precede a late user row.
+pub(super) fn matching_inputs(
+    history: &[Value],
+    mut select: impl FnMut(&Value, &str) -> Option<LoroPendingUserTurn>,
+) -> Vec<LoroPendingUserTurn> {
     let completed: HashSet<_> = completed_input_ids(history).collect();
     let last_positions: HashMap<_, _> = history
         .iter()
@@ -191,89 +211,94 @@ pub(super) fn dispatchable_history_inputs(
         if last_positions.get(turn_id) != Some(&position) || completed.contains(turn_id) {
             continue;
         }
-        let Some(status) = gate.ready_status(entry, turn_id) else {
-            continue;
-        };
-        let input_cfg = entry.get("inputConfig");
-        let prompt_from_cfg = input_cfg
-            .and_then(|c| c.get("prompt"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let prompt = if !prompt_from_cfg.is_empty() {
-            prompt_from_cfg
-        } else {
+        if entry["role"] == "user"
+            && let Some(turn) = select(entry, turn_id)
+        {
+            out.push(turn);
+        }
+    }
+    out
+}
+
+pub(super) fn pending_input(entry: &Value, turn_id: &str, status: &str) -> LoroPendingUserTurn {
+    let input_cfg = entry.get("inputConfig");
+    let prompt_from_cfg = input_cfg
+        .and_then(|c| c.get("prompt"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let prompt = if !prompt_from_cfg.is_empty() {
+        prompt_from_cfg
+    } else {
+        entry
+            .get("items")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter(|i| i.get("type").and_then(Value::as_str) == Some("text"))
+                    .filter_map(|i| i.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default()
+    };
+    let mut config_option_values = BTreeMap::new();
+    if let Some(obj) = input_cfg
+        .and_then(|c| c.get("configOptionValues"))
+        .and_then(Value::as_object)
+    {
+        for (k, v) in obj {
+            if !v.is_null() {
+                config_option_values.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    let input_blocks = input_cfg
+        .and_then(|c| c.get("inputBlocks"))
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+        .cloned()
+        .or_else(|| {
             entry
                 .get("items")
                 .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter(|i| i.get("type").and_then(Value::as_str) == Some("text"))
-                        .filter_map(|i| i.get("text").and_then(Value::as_str))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
-                .unwrap_or_default()
-        };
-        let mut config_option_values = BTreeMap::new();
-        if let Some(obj) = input_cfg
-            .and_then(|c| c.get("configOptionValues"))
-            .and_then(Value::as_object)
-        {
-            for (k, v) in obj {
-                if !v.is_null() {
-                    config_option_values.insert(k.clone(), v.clone());
-                }
-            }
-        }
-        let input_blocks = input_cfg
-            .and_then(|c| c.get("inputBlocks"))
-            .and_then(Value::as_array)
-            .filter(|arr| !arr.is_empty())
-            .cloned()
-            .or_else(|| {
-                entry
-                    .get("items")
-                    .and_then(Value::as_array)
-                    .filter(|arr| !arr.is_empty())
-                    .cloned()
-            })
-            .unwrap_or_default();
-        out.push(LoroPendingUserTurn {
-            turn_id: turn_id.to_string(),
-            user_id: entry
-                .get("userId")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            prompt,
-            input_blocks,
-            mcp_server_ids: lody_ports::read_turn_mcp_server_ids(input_cfg),
-            agent_config_id: lody_ports::read_turn_agent_config_id(input_cfg),
-            cli_type: input_cfg
-                .and_then(|c| c.get("cliType"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned),
-            agent_type: input_cfg
-                .and_then(|c| c.get("agentType"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned),
-            mode_id: input_cfg
-                .and_then(|c| c.get("modeId"))
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            model_id: input_cfg
-                .and_then(|c| c.get("modelId"))
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            config_option_values,
-            status: status.to_string(),
-        });
+                .filter(|arr| !arr.is_empty())
+                .cloned()
+        })
+        .unwrap_or_default();
+    LoroPendingUserTurn {
+        turn_id: turn_id.to_string(),
+        user_id: entry
+            .get("userId")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        prompt,
+        input_blocks,
+        mcp_server_ids: lody_ports::read_turn_mcp_server_ids(input_cfg),
+        agent_config_id: lody_ports::read_turn_agent_config_id(input_cfg),
+        cli_type: input_cfg
+            .and_then(|c| c.get("cliType"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        agent_type: input_cfg
+            .and_then(|c| c.get("agentType"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        mode_id: input_cfg
+            .and_then(|c| c.get("modeId"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        model_id: input_cfg
+            .and_then(|c| c.get("modelId"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        config_option_values,
+        status: status.to_string(),
     }
-    out
 }
 
 fn read_session_rows(
@@ -285,6 +310,7 @@ fn read_session_rows(
     if meta["historyBackend"].as_str() == Some("roost") {
         return Ok(SessionRows {
             history: roost_read_raw_entries(hub, workspace_id, session_id)?,
+            control: super::load_session_doc(hub, workspace_id, session_id)?.1,
             queue: Vec::new(),
         });
     }
@@ -313,11 +339,15 @@ pub(crate) fn read_pending_loro_session_turns(
     {
         return Ok(Vec::new());
     }
-    let history = read_session_rows(hub, workspace_id, session_id, &meta)?.history;
-    Ok(dispatchable_history_inputs(
-        &history,
+    // A Doc head can precede every Meta wake, including messageQueueUpdatedAt.
+    // Use the same control snapshot for history admission and reservation.
+    let rows = read_session_rows(hub, workspace_id, session_id, &meta)?;
+    Ok(super::input_queue::filter_pending(
+        hub,
+        workspace_id,
+        session_id,
+        &rows,
         &meta,
-        &workspace_id.0,
     ))
 }
 
@@ -330,11 +360,17 @@ pub(crate) fn rpc_turn_state(
     let meta =
         Value::Object(read_session_meta_fields(hub, workspace_id, session_id)?.unwrap_or_default());
     let gate = Admission::new(&meta, &workspace_id.0);
-    if gate.retired(id) {
+    if gate.retired(id) || owned_marker(&meta, id) {
         return Ok(RpcTurnState::Retired);
     }
-    let SessionRows { history, queue } = read_session_rows(hub, workspace_id, session_id, &meta)?;
-    if completed_input_ids(&history).any(|completed| completed == id) {
+    let SessionRows {
+        history,
+        queue,
+        control,
+    } = read_session_rows(hub, workspace_id, session_id, &meta)?;
+    if super::input_queue::reserved(&control, id)
+        || completed_input_ids(&history).any(|completed| completed == id)
+    {
         return Ok(RpcTurnState::Retired);
     }
     let Some(entry) = history
@@ -353,6 +389,9 @@ pub(crate) fn rpc_turn_state(
             RpcTurnState::AwaitingHistory
         });
     };
+    if entry["queueRevisionId"].is_string() {
+        return Ok(RpcTurnState::Retired);
+    }
     if gate.ready_status(entry, id).is_some()
         || matches!(
             entry["status"].as_str(),

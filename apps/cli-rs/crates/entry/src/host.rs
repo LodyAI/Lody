@@ -947,7 +947,7 @@ pub async fn dispatch_machine_rpc_value(
             ))
         }
         "machine/status" => execute_machine_status(service, machine_id, caller, params, None).await,
-        control @ ("session/terminate" | "session/edit-and-resend") => {
+        control @ ("session/terminate" | "session/edit-and-resend" | "session/queue-operation") => {
             let (control, params) = (control.to_string(), params.clone());
             tokio::task::spawn_blocking(move || {
                 service.verified_session_control(&caller, &workspace_id, &control, params)

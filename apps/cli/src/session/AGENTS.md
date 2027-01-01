@@ -28,7 +28,7 @@ and the isolation of Roost reads alongside authorization, execution, and handove
 ## Dispatch
 
 - Metadata reconciliation keeps four global slots and fills each free slot without waiting for siblings.
-- [Queue promotion](README.md#queue-promotion) preserves frozen fields and author; remove only after history+activation succeed.
+- [Queue promotion](README.md#queue-promotion) preserves frozen fields and author. Match the source fingerprint before history and removal. Confirm history and activation before removal. Exclude owner revisions, early owner markers and reserved IDs from promotion, RPC, Steer and continuation.
 - Queue dispatch uses the same normalized input config as history dispatch. JavaScript-only
   undefined fields must not make an unchanged encrypted original fail equality.
 - Encrypted promotion marks the row `queuedInput` and copies the queue item's signed

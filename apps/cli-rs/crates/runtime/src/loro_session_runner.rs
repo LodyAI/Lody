@@ -75,6 +75,7 @@ const DEFAULT_OFFERED_MESSAGE_WAIT: Duration = Duration::from_secs(60);
 mod accessors;
 mod cancel;
 mod github_cred;
+mod input_queue;
 mod interactions;
 mod pending_evidence;
 mod room_sync;
@@ -147,6 +148,8 @@ pub(crate) struct LoroSessionRunner {
     cancel_drain_timeout: Duration,
     pub(crate) slots: Arc<Mutex<SessionSlotMap>>,
     steer_locks: SteerLockMap,
+    pending_handoffs: Arc<Mutex<BTreeSet<(String, String, String)>>>,
+    queue_lease_checks: Arc<Mutex<BTreeMap<(String, String), CancellationToken>>>,
     known_workspaces: Arc<Mutex<BTreeSet<String>>>,
     rpc_pending_turns: Arc<Mutex<RpcPendingTurnMap>>,
     pub(crate) goal_prompt_controls: Arc<Mutex<BTreeMap<String, lody_ports::AcpGoalPromptControl>>>,
@@ -251,6 +254,8 @@ impl LoroSessionRunner {
             cancel_drain_timeout,
             slots: Arc::new(Mutex::new(BTreeMap::new())),
             steer_locks: Arc::new(Mutex::new(BTreeMap::new())),
+            pending_handoffs: Arc::new(Mutex::new(BTreeSet::new())),
+            queue_lease_checks: Arc::new(Mutex::new(BTreeMap::new())),
             known_workspaces: Arc::new(Mutex::new(BTreeSet::new())),
             rpc_pending_turns: Arc::new(Mutex::new(BTreeMap::new())),
             goal_prompt_controls: Arc::new(Mutex::new(BTreeMap::new())),
@@ -533,11 +538,26 @@ impl LoroSessionRunner {
         }
         let is_roost = meta.history_backend.as_deref() == Some("roost");
         let sink = self.history_sink_for(workspace_id, &meta.session_id, is_roost);
+        let encrypted = self.is_workspace_encrypted(workspace_id);
+        let receipt = if !encrypted && let Some(user) = meta.owner_user_id.as_deref() {
+            let Ok(progress) = self.queue_step(
+                workspace_id,
+                &meta.session_id,
+                user,
+                lody_ports::input_queue::QueueStep::Lookup { input_id: turn_id },
+            ) else {
+                return false;
+            };
+            progress.receipt
+        } else {
+            None
+        };
         if reconcile_loro_session_startup_processing(
             &sink,
-            self.is_workspace_encrypted(workspace_id),
+            encrypted,
             meta,
             turn_id,
+            receipt.as_ref(),
         )
         .await
         {
@@ -762,6 +782,23 @@ impl LoroSessionRunner {
 
             let is_roost = meta.history_backend.as_deref() == Some("roost");
             slot.lock().is_roost = is_roost;
+            // This drain owns ordinary execution, and the separate Steer
+            // guard excludes any provider submission still in flight.
+            if meta.message_queue_updated_at.is_some()
+                && !self.is_workspace_encrypted(&workspace_id)
+                && let Some(user) = meta.owner_user_id.as_deref()
+                && let Ok(_guard) = self
+                    .steer_lock_for(&workspace_id, &session_id)
+                    .try_lock_owned()
+            {
+                self.queue_step(
+                    &workspace_id,
+                    &session_id,
+                    user,
+                    lody_ports::input_queue::QueueStep::Recover,
+                )
+                .log_warn_if_err("input.recover");
+            }
             if self
                 .reconcile_session_startup_processing(&workspace_id, &meta)
                 .await
@@ -1063,6 +1100,15 @@ impl LoroSessionRunner {
         if fresh_meta.is_archived || fresh_meta.is_deleted {
             return false;
         }
+        if expected_user_turn_id.is_none()
+            && fresh_meta.message_queue_updated_at.is_some()
+            && let Some(user) = fresh_meta.owner_user_id.as_deref()
+            && self
+                .advance_owned_queue(workspace_id, session_id, user, true)
+                .await
+        {
+            return true;
+        }
         promote_first_queued_loro(
             &self.deps,
             &self.data_plane,
@@ -1134,6 +1180,12 @@ impl LoroSessionRunner {
             guard.absorbed_turn_ids.clear();
             guard.absorbed_turn_ids.push(turn_id.clone());
             guard.active_assistant_id = Some(assistant_id.clone());
+            if turn.status == lody_ports::input_queue::OWNED_INPUT_READY {
+                guard.input_owner = meta
+                    .owner_user_id
+                    .as_ref()
+                    .map(|user| (assistant_id.clone(), user.clone()));
+            }
             guard.sync_work_hold(session_id);
         }
         let _in_flight_guard = InFlightTurnGuard {
@@ -1142,15 +1194,8 @@ impl LoroSessionRunner {
         };
         let sink = self.history_sink_for(workspace_id, session_id, is_roost);
         if self.is_pre_start_canceled(workspace_id, session_id, &turn_id) {
-            self.finish_pre_submit_canceled(
-                workspace_id,
-                session_id,
-                &turn_id,
-                &assistant_id,
-                slot,
-                &sink,
-            )
-            .await;
+            self.finish_canceled(&turn_id, &assistant_id, None, slot, &sink)
+                .await;
             roost_steer::clear_slot_active_assistant_id(slot);
             return TurnExecOutcome::Completed;
         }
@@ -1270,16 +1315,8 @@ impl LoroSessionRunner {
                             None,
                         )
                         .await;
-                    self.finish_simple_failure(
-                        workspace_id,
-                        session_id,
-                        &turn_id,
-                        &assistant_id,
-                        message,
-                        slot,
-                        &sink,
-                    )
-                    .await;
+                    self.finish_simple_failure(&turn_id, &assistant_id, message, slot, &sink)
+                        .await;
                     roost_steer::clear_slot_active_assistant_id(slot);
                     return TurnExecOutcome::Completed;
                 }
@@ -1314,14 +1351,8 @@ impl LoroSessionRunner {
         {
             Ok(prepared) => prepared,
             Err(reason) => {
-                self.finish_prepare_start_failed(
-                    workspace_id,
-                    session_id,
-                    &turn_id,
-                    &assistant_id,
-                    &reason,
-                    slot,
-                );
+                self.finish_prepare_start_failed(&sink, &turn_id, &assistant_id, &reason, slot)
+                    .await;
                 return TurnExecOutcome::Completed;
             }
         };
@@ -1342,15 +1373,8 @@ impl LoroSessionRunner {
             return TurnExecOutcome::Completed;
         }
         if self.is_turn_canceled_before_submit(workspace_id, session_id, slot, &turn_id) {
-            self.finish_pre_submit_canceled(
-                workspace_id,
-                session_id,
-                &turn_id,
-                &assistant_id,
-                slot,
-                &sink,
-            )
-            .await;
+            self.finish_canceled(&turn_id, &assistant_id, None, slot, &sink)
+                .await;
             roost_steer::clear_slot_active_assistant_id(slot);
             return TurnExecOutcome::Completed;
         }
@@ -1376,16 +1400,8 @@ impl LoroSessionRunner {
                     "Failed to read session history for the agent switch ({}).",
                     err.code().as_str()
                 );
-                self.finish_simple_failure(
-                    workspace_id,
-                    session_id,
-                    &turn_id,
-                    &assistant_id,
-                    &reason,
-                    slot,
-                    &sink,
-                )
-                .await;
+                self.finish_simple_failure(&turn_id, &assistant_id, &reason, slot, &sink)
+                    .await;
                 return TurnExecOutcome::Completed;
             }
         };
@@ -1451,16 +1467,8 @@ impl LoroSessionRunner {
             match plugin_mounts {
                 Ok(mounts) => external_mcp.mounts.extend(mounts),
                 Err(err) => {
-                    self.finish_simple_failure(
-                        workspace_id,
-                        session_id,
-                        &turn_id,
-                        &assistant_id,
-                        &err.message,
-                        slot,
-                        &sink,
-                    )
-                    .await;
+                    self.finish_simple_failure(&turn_id, &assistant_id, &err.message, slot, &sink)
+                        .await;
                     roost_steer::clear_slot_active_assistant_id(slot);
                     return TurnExecOutcome::Completed;
                 }
@@ -1472,16 +1480,8 @@ impl LoroSessionRunner {
             &mut cfg.env,
             &mut mcp_selection_digest,
         ) {
-            self.finish_simple_failure(
-                workspace_id,
-                session_id,
-                &turn_id,
-                &assistant_id,
-                err.message(),
-                slot,
-                &sink,
-            )
-            .await;
+            self.finish_simple_failure(&turn_id, &assistant_id, err.message(), slot, &sink)
+                .await;
             roost_steer::clear_slot_active_assistant_id(slot);
             return TurnExecOutcome::Completed;
         }
@@ -1556,19 +1556,43 @@ impl LoroSessionRunner {
             .await
             || self.is_turn_canceled_before_submit(workspace_id, session_id, slot, &turn_id)
         {
-            self.finish_pre_submit_canceled(
-                workspace_id,
-                session_id,
-                &turn_id,
-                &assistant_id,
-                slot,
-                &sink,
-            )
-            .await;
+            self.finish_canceled(&turn_id, &assistant_id, None, slot, &sink)
+                .await;
             roost_steer::clear_slot_active_assistant_id(slot);
             return TurnExecOutcome::Completed;
         }
 
+        let owned = turn.status == lody_ports::input_queue::OWNED_INPUT_READY
+            || raw_turn_entry
+                .as_ref()
+                .is_some_and(|e| e["queueRevisionId"].is_string());
+        if owned {
+            let admitted = !workspace_encrypted
+                && fresh_meta.owner_user_id.as_deref().is_some_and(|user| {
+                    self.queue_step(
+                        workspace_id,
+                        session_id,
+                        user,
+                        lody_ports::input_queue::QueueStep::Submit {
+                            turn: &turn,
+                            execution_id: &assistant_id,
+                        },
+                    )
+                    .is_ok_and(|progress| progress.changed)
+                });
+            if admitted {
+                turn.status = lody_ports::input_queue::OWNED_INPUT_READY.into();
+                slot.lock().input_owner = fresh_meta
+                    .owner_user_id
+                    .as_ref()
+                    .map(|user| (assistant_id.clone(), user.clone()));
+            } else {
+                // The claim may have committed even when its ACK failed. A new
+                // drain must read the owner's evidence before deciding again.
+                roost_steer::clear_slot_active_assistant_id(slot);
+                return TurnExecOutcome::PendingEvidence;
+            }
+        }
         let started_ms = self.deps.clock.now_epoch_ms().as_u64();
         let model_info = turn.model_id.as_ref().map(|m| {
             json!({
@@ -1596,6 +1620,7 @@ impl LoroSessionRunner {
                 started_ms,
                 &started_iso,
                 model_info,
+                owned,
             )
             .await
         {
@@ -2042,11 +2067,29 @@ impl LoroSessionRunner {
                             active_replay,
                             goal_control.as_ref(),
                             &decorations,
+                            (turn.status == lody_ports::input_queue::OWNED_INPUT_READY).then(
+                                || {
+                                    self.input_call_guard(
+                                        workspace_id,
+                                        session_id,
+                                        slot,
+                                        turn_id,
+                                        None,
+                                    )
+                                },
+                            ),
                         )
                         .await
                         {
                             DispatchPromptOutcome::Started => {
                                 prepared_ready = true;
+                            }
+                            DispatchPromptOutcome::Withheld => {
+                                // Retire this handle, retaining the durable input and
+                                // independent RPC offers. Only the owner may reconcile.
+                                slot.lock().ownership_lost = true;
+                                self.drop_warm_agent(slot).await;
+                                return;
                             }
                             DispatchPromptOutcome::RetryPreEvent(stage, events) => {
                                 for ke in events {
@@ -2101,8 +2144,6 @@ impl LoroSessionRunner {
                         outcome,
                     } => {
                         self.finalize_turn_step(
-                            workspace_id,
-                            session_id,
                             &tid,
                             assistant_id,
                             &reason,
@@ -2536,8 +2577,6 @@ impl LoroSessionRunner {
                 LoroTurnLoopExit::FailedNoRetry => {
                     self.drop_warm_agent(slot).await;
                     self.finish_simple_failure(
-                        workspace_id,
-                        session_id,
                         turn_id,
                         assistant_id,
                         "ACP disconnected before responding",
