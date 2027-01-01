@@ -6,13 +6,14 @@ use super::local_file;
 use lody_app_protocol::commands::{
     InputAbandonParams, InputAbandonResult, InputRetryParams, InputRetryResult,
 };
-#[cfg(test)]
-use lody_app_protocol::next::InputId;
-use lody_app_protocol::next::{Error, InputKey, MachineId, Receipt, SessionId, WorkspaceId};
+use lody_app_protocol::next::{
+    Error, InputId, InputKey, MachineId, Receipt, SessionId, Target, WorkspaceId,
+};
 use lody_ports::UserId;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const STORE_LABEL: &str = "next-pending";
 const LEDGER_VERSION: u32 = 1;
@@ -526,68 +527,75 @@ impl NextPendingStore {
 }
 
 impl super::Connection {
+    async fn resolve_input_op(
+        &self,
+        target: &Target,
+        id: &InputId,
+    ) -> Result<(Arc<super::Host>, PendingScope, InputKey), Error> {
+        let host = self.require_host()?;
+        host.check_target(target)?;
+        host.verify().await?;
+        if !host.is_cloud() {
+            host.session(&target.session_id)?;
+        }
+        let scope = host.pending_scope_for(&target.session_id, &target.machine_id)?;
+        let key = InputKey { target: target.clone(), input_id: id.clone() };
+        Ok((host, scope, key))
+    }
+
     pub(crate) async fn input_retry_canonical(
         &self,
-        params: InputRetryParams,
+        p: InputRetryParams,
     ) -> Result<InputRetryResult, Error> {
-        let host = self.require_local_host()?;
-        params.validate()?;
-        host.check_target(&params.target)?;
-        host.verify().await?;
-        let sid = params.target.session_id.clone();
-        host.session(&sid)?;
-        let prior = host.prior(&sid, &params.input_id.0, None).await?;
-        let scope = host.pending_scope(&sid)?;
-        let store = std::sync::Arc::clone(&host.server.next_pending);
-        let input_id_raw = params.input_id.0.clone();
-        let tracked = tokio::task::spawn_blocking(move || {
-            let snap = store.snapshot(&scope)?;
-            Ok::<_, Error>(snap.entries.get(&input_id_raw).map(|e| e.state))
-        })
-        .await
-        .map_err(|_| Error::Unconfirmed)??;
-        let key = InputKey {
-            target: params.target,
-            input_id: params.input_id.clone(),
+        p.validate()?;
+        let (host, scope, key) = self.resolve_input_op(&p.target, &p.input_id).await?;
+        let (sid, machine, id) = (&key.target.session_id, &key.target.machine_id, &key.input_id);
+        let raw = id.0.as_str();
+        let receipt = if host.is_cloud() {
+            let r = host.lookup_for_target(sid, Some(machine), raw, None).await?;
+            if r != Receipt::Unknown {
+                host.record_receipt_for_machine(sid, machine, id, r).await;
+            }
+            r
+        } else {
+            let prior = host.prior(sid, raw, None).await?;
+            let (store, raw_id) = (Arc::clone(&host.server.next_pending), raw.to_owned());
+            let tracked = tokio::task::spawn_blocking(move || {
+                Ok::<_, Error>(store.snapshot(&scope)?.entries.get(&raw_id).map(|e| e.state))
+            })
+            .await
+            .map_err(|_| Error::Unconfirmed)??;
+            match (prior, tracked) {
+                (Some(r), _) if r != Receipt::Unknown => {
+                    host.record_receipt(sid, id, r).await;
+                    r
+                }
+                (_, Some(PendingState::Confirmed { receipt })) => receipt,
+                (Some(Receipt::Unknown), _) | (_, Some(_)) => Receipt::Unknown,
+                _ => return Err(Error::NotFound),
+            }
         };
-        if let Some(receipt) = prior.filter(|r| *r != Receipt::Unknown) {
-            host.record_receipt(&sid, &params.input_id, receipt).await;
-            return Ok(InputRetryResult {
-                key,
-                receipt,
-                retried: false,
-            });
-        }
-        if let Some(PendingState::Confirmed { receipt }) = tracked {
-            return Ok(InputRetryResult {
-                key,
-                receipt,
-                retried: false,
-            });
-        }
-        if prior == Some(Receipt::Unknown) || tracked.is_some() {
-            return Ok(InputRetryResult {
-                key,
-                receipt: Receipt::Unknown,
-                retried: false,
-            });
-        }
-        Err(Error::NotFound)
+        Ok(InputRetryResult { key, receipt, retried: false })
     }
 
     pub(crate) async fn input_abandon_canonical(
         &self,
-        params: InputAbandonParams,
+        p: InputAbandonParams,
     ) -> Result<InputAbandonResult, Error> {
-        let host = self.require_local_host()?;
-        params.validate()?;
-        host.check_target(&params.target)?;
-        host.verify().await?;
-        let sid = params.target.session_id.clone();
-        host.session(&sid)?;
-        let scope = host.pending_scope(&sid)?;
-        let store = std::sync::Arc::clone(&host.server.next_pending);
-        let raw_id = params.input_id.0.clone();
+        p.validate()?;
+        let (host, scope, key) = self.resolve_input_op(&p.target, &p.input_id).await?;
+        let (sid, machine) = (&key.target.session_id, &key.target.machine_id);
+        let (cloud, raw_id) = (host.is_cloud(), key.input_id.0.clone());
+        if cloud {
+            match host.lookup_for_target(sid, Some(machine), &raw_id, None).await {
+                Ok(receipt) if !matches!(receipt, Receipt::Unknown | Receipt::Abandoned) => {
+                    return Ok(InputAbandonResult { key, abandoned: false, receipt });
+                }
+                Ok(_) | Err(Error::Busy | Error::Unconfirmed) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        let store = Arc::clone(&host.server.next_pending);
         let dir = host.server.data_dir.clone();
         let now_ms = host.server.ports.clock.now_epoch_ms().as_u64();
         let outcome = tokio::task::spawn_blocking(move || {
@@ -600,21 +608,16 @@ impl super::Connection {
         .await
         .map_err(|_| Error::Unconfirmed)??;
         host.verify().await?;
-        host.session(&sid)?;
-        let key = InputKey {
-            target: params.target,
-            input_id: params.input_id,
-        };
+        if !cloud {
+            host.session(sid)?;
+        }
         let (abandoned, receipt) = match outcome {
             DismissOutcome::Removed => (true, Receipt::Abandoned),
             DismissOutcome::AlreadyConfirmed(r) => (false, r),
+            DismissOutcome::NotFound if cloud => (true, Receipt::Abandoned),
             DismissOutcome::NotFound => (false, Receipt::Unknown),
         };
-        Ok(InputAbandonResult {
-            key,
-            abandoned,
-            receipt,
-        })
+        Ok(InputAbandonResult { key, abandoned, receipt })
     }
 }
 
