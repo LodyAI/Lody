@@ -54,3 +54,14 @@ interface LodyHostCapabilities {
   ): void;
 }
 ```
+
+Minimal event-only capability vs local state contract (`lody.*` runs inside `onClick`, never during top-level render):
+
+```genui
+const [format, setFormat] = useState('json')
+const payload = format === 'json' ? '{"ok":true}' : 'ok=true'
+<Row gap={8} align="center">
+  <SegmentedControl options={['json', 'env']} value={format} onChange={setFormat} />
+  <Button size="small" onClick={() => lody.copy(payload)}>Copy {format}</Button>
+</Row>
+```

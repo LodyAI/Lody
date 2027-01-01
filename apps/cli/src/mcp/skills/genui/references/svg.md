@@ -116,3 +116,18 @@ Attributes outside this whitelist — including `style`, `class`, `className`, `
   `onPointerDown?: (pt: SvgPointerPoint) => void`
   `onPointerMove?: (pt: SvgPointerPoint) => void`
   `onPointerUp?: (pt: SvgPointerPoint) => void`
+
+Minimal `viewBox`-projected drag contract:
+
+```genui
+const [knobX, setKnobX] = useState(80)
+<svg
+  viewBox="0 0 200 40"
+  height="40"
+  onPointerDown={(pt) => setKnobX(Math.max(12, Math.min(188, Math.round(pt.x))))}
+  onPointerMove={(pt) => pt.pressed && setKnobX(Math.max(12, Math.min(188, Math.round(pt.x))))}
+>
+  <line x1="12" y1="20" x2="188" y2="20" stroke="currentColor" stroke-opacity="0.25" stroke-width="2" />
+  <circle cx={knobX} cy="20" r="8" fill="currentColor" cursor="pointer" />
+</svg>
+```

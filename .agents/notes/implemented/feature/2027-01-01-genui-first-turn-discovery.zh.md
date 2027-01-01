@@ -7,7 +7,7 @@ Translation: current
 
 ## 摘要
 
-Agent 在实际对话中很少主动使用 Lody 的 `genui` 能力；一旦使用，又容易把内置的 SaaS 计费器与发布调度面板样板拟合成整页仪表盘。由于 `genui` 是嵌在回复 Markdown 中的声明式 DSL、在 `tools/list` 里没有对应的 MCP 工具，启动时不调用 `skills/list` 且不主动注入 MCP server instructions 的外部 ACP 运行时根本无法得知 `skill://genui/SKILL.md` 的存在。owner 批准在 ACP 会话首轮提醒（`firstAcpTurn`）中加入一句资源发现指引，同步把 MCP server instructions 改为边际价值与交付边界判断，并将内置技能中的全部完整业务样板替换为最小语法见证、五条表达与诚实性契约以及纯 TypeScript 类型签名参考。去业务样板后不同模型提供方在真实会话中的主动触发准确率、版式泛化度与首次无容错渲染率尚未通过对照评测度量。
+Agent 在实际对话中很少主动使用 Lody 的 `genui` 能力；一旦使用，又容易把内置的 SaaS 计费器与发布调度面板样板拟合成整页仪表盘。由于 `genui` 是嵌在回复 Markdown 中的声明式 DSL、在 `tools/list` 里没有对应的 MCP 工具，启动时不调用 `skills/list` 且不主动注入 MCP server instructions 的外部 ACP 运行时根本无法得知 `skill://genui/SKILL.md` 的存在。owner 批准在 ACP 会话首轮提醒（`firstAcpTurn`）中加入一句资源发现指引，同步把 MCP server instructions 改为边际价值与交付边界判断，并将内置技能中的全部整页业务样板替换为完整的核心属性/回调签名、外部数据溯源与缺失值契约、四大垂直场景质量底线以及可执行微结构见证。去业务样板并补齐微契约后不同模型提供方在真实会话中的主动触发准确率、版式泛化度与首次无容错渲染率尚未通过对照评测度量。
 
 ## 问题
 
@@ -20,8 +20,8 @@ Agent 在实际对话中很少主动使用 Lody 的 `genui` 能力；一旦使�
 
 - **首轮发现规则（owner 于 2027-01-01 批准，每个位置一句）。** [tool-help.ts](../../../../apps/cli/src/mcp/tool-help.ts) 导出 `LODY_GENUI_INSTRUCTIONS`：`"For in-chat answers where interactive controls or visuals materially improve understanding or comparison, read the lody MCP resource skill://genui/SKILL.md (edit workspace files for requested project UI changes)."` [session-execution-helpers.ts](../../../../apps/cli/src/session/session-execution-helpers.ts) 沿用[按需命令帮助](2026-12-01-mcp-help-on-demand.zh.md)的边界，仅在 `firstAcpTurn` 将这句话附加到 `LODY_MCP_TOOLS_REMINDER`。在 MCP server instructions 表面，[server.ts](../../../../apps/cli/src/mcp/skills/server.ts)（`LODY_SKILL_INSTRUCTIONS`）去掉计算器场景枚举，改为同样的边际价值与项目源码修改分界，并覆盖扩充后的原语族（`controls, charts, schematics, carousels, images, workspace object chips, and inline Markdown visuals`）。
 - **保持标准 MCP 资源消费边界。** 首轮指引直接点明标准 MCP 资源 `skill://genui/SKILL.md`，不新增自定义技能读取工具、不引入私有 ACP 启动技能元数据、不落盘本地快照文件，也不将 `resources/read` 表述为原生 MCP Skills 激活。
-- **最小语法见证与五维行为契约（`SKILL.md`）。** [SKILL.md](../../../../apps/cli/src/mcp/skills/genui/SKILL.md) 删除完整业务示例，仅保留 4 行顶层 `useState` + 单根 JSX 语法见证，用于校正标准 React 的 `import` / `export default` 先验。顶部新增精炼的 `Use & Integrity` 小节，在不规定页面布局、不微操多轮追问重绘策略的前提下约束五个维度：边际价值触发与“改项目文件 vs 对话内呈现”的交付路由；自然嵌入正文且文字与 UI 互补不重复；控件必须驱动输出或触发 `lody.*` 事件并使用语义化 `useState` 变量名；实体名称、`Image` 与跳转动作（`FileRef`、`SessionRef`、`TodayRef`、`Link`、`lody.*`）指代一致且绝不编造 URL 或 ID；诚实区分本地 `useState` 状态、未提交草稿与已确认的外部持久化结果。
-- **纯类型契约参考（`references/*.md`）。** 五份按需参考文档（`controls.md`、`layout-text.md`、`visuals.md`、`expressions.md`、`svg.md`）全部删去 `Worked Exemplar` 业务面板，改为精确的 TypeScript 属性接口、回调参数类型、复合标签嵌套骨架与运行时限制。
+- **完整核心签名、数据溯源、领域质量底线与微结构见证（`SKILL.md`）。** [SKILL.md](../../../../apps/cli/src/mcp/skills/genui/SKILL.md) 删除整页业务示例，同时避免只给半截 `Key props` 速查表而诱导模型跳过参考文档硬猜嵌套结构。入口规范依次收敛为：（1）表达与操作诚实性规则（边际价值触发、改项目源码与对话内呈现分界、局部自然嵌入且文字互补不重复、控件因果闭环与语义化 `useState` 命名、气泡本地状态与外部持久化区分）；（2）数据溯源与缺失处理契约（区分上下文真实检索观察与模型推算假设，缺失或未核实字段显式展示为 `"—"` 而非脑补填数或当作负面证据，单条检索记录同时绑定实体的标题/媒体/来源与动作，且仅在上下文观察到真实图片路径或 URL 时才使用 `<Image>` / `SourceCard.image`，示意图形改走 `<svg>` / `<Mock>`）；（3）不限定版式的四类领域质量底线（方案/商品对比、带时区与草案/冲突区分的日程规划、带单位与假设的定量测算、锚定真实工作区对象的代码与多会话协作）；（4）目录索引中的精确属性与回调签名；以及（5）消除 `Chart` vs `BarChart`、`ScheduleGrid` 状态、`Popover` JSX 触发器与 `Flow:Split` / `<svg>` 结构歧义的 3–8 行可执行微片段。
+- **深度类型契约参考（`references/*.md`）。** 五份按需参考文档（`controls.md`、`layout-text.md`、`visuals.md`、`expressions.md`、`svg.md`）全部删去 `Worked Exemplar` 业务面板，保留完整的 TypeScript 属性接口、边界裁剪规则、SVG 属性白名单，以及指针 `viewBox` 坐标拖拽和事件内调用 `lody.*` 的最小机械片段。
 
 ## 备选方案
 

@@ -98,11 +98,11 @@ theme already in place.
   user-activated, rate-limited `window.lody.{copy,sendPrompt,fillPrompt,toast}`)
   requires exact `event.source` and per-instance random `nonce` verification.
 - **Catalog delivery**: the model learns the DSL through progressive
-  disclosure — a compact index (every tag, one line each: purpose and key
-  props), a minimal syntax witness, and behavioral/referential integrity rules
-  live in the entry guide, while pure type-level prop and runtime contracts live
-  in per-family reference documents the model reads only for the component
-  families it uses. The skill and references live in
+  disclosure — complete core prop/callback signatures, data-grounding and
+  domain quality-floor contracts, and runnable single-invariant micro-witnesses
+  live in the entry guide, while exhaustive edge-case bounds, SVG attribute
+  tables, and full TypeScript interfaces live in per-family reference documents
+  the model reads on demand. The skill and references live in
   `apps/cli/src/mcp/skills/genui/` and reach agents through the Lody MCP
   server's skills extension (`skill://genui/SKILL.md`), advertised in MCP server
   instructions and a single first-turn ACP resource pointer
