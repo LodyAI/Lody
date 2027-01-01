@@ -25,6 +25,20 @@ export const BOT_LIST_MAX_ITEMS = 64;
 export const BOT_RUN_CONFIG_MODEL_ID_MAX_CHARS = 240;
 export const BOT_RUN_CONFIG_OPTION_VALUE_MAX_CHARS = 120;
 export const BOT_RUN_CONFIG_MAX_OPTIONS = 16;
+export const BOT_UNPROMPTED_MSG_CAP_MIN = 1;
+export const BOT_UNPROMPTED_MSG_CAP_DEFAULT = 3;
+export const BOT_UNPROMPTED_MSG_CAP_MAX = 5;
+
+export const resolveBotUnpromptedMessageCap = (
+  bot?: Pick<WorkspaceBot, 'maxUnpromptedMessages'> | null
+): number => {
+  const raw = bot?.maxUnpromptedMessages;
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return BOT_UNPROMPTED_MSG_CAP_DEFAULT;
+  return Math.min(
+    BOT_UNPROMPTED_MSG_CAP_MAX,
+    Math.max(BOT_UNPROMPTED_MSG_CAP_MIN, Math.floor(raw))
+  );
+};
 
 type BotKind = 'primary' | 'specialist';
 export type BotVisibility = 'private' | 'workspace';
@@ -88,6 +102,8 @@ export type WorkspaceBot = {
   readonly mcpServerIds?: readonly McpServerId[];
   /** Bound skill names loaded into the Bot's instructions. */
   readonly skillNames?: readonly string[];
+  /** Per-turn outbound cap for background/unprompted wakes (1..5, default 3). */
+  readonly maxUnpromptedMessages?: number;
   readonly isArchived?: boolean;
   readonly createdAt: number;
   readonly updatedAt: number;
@@ -374,6 +390,13 @@ export const normalizeWorkspaceBot = (raw: unknown): WorkspaceBot | undefined =>
   const memory = parsedMemory?.success ? parsedMemory.data : undefined;
   const mcpServerIds = normalizeMcpServerIdSelection(raw.mcpServerIds);
   const skillNames = normalizeStringList(raw.skillNames);
+  const maxUnpromptedMessages =
+    typeof raw.maxUnpromptedMessages === 'number' && Number.isFinite(raw.maxUnpromptedMessages)
+      ? Math.min(
+          BOT_UNPROMPTED_MSG_CAP_MAX,
+          Math.max(BOT_UNPROMPTED_MSG_CAP_MIN, Math.floor(raw.maxUnpromptedMessages))
+        )
+      : undefined;
   const createdAt = normalizeNonNegativeTimestamp(raw.createdAt, 0);
   const updatedAt = normalizeNonNegativeTimestamp(raw.updatedAt, createdAt);
   const revision = normalizeRevision(raw.revision);
@@ -394,6 +417,7 @@ export const normalizeWorkspaceBot = (raw: unknown): WorkspaceBot | undefined =>
     ...(memory ? { memory } : {}),
     ...(mcpServerIds !== undefined ? { mcpServerIds } : {}),
     ...(skillNames ? { skillNames } : {}),
+    ...(maxUnpromptedMessages !== undefined ? { maxUnpromptedMessages } : {}),
     ...(isArchived ? { isArchived } : {}),
     createdAt,
     updatedAt,
@@ -410,9 +434,7 @@ export const serializeWorkspaceBotRow = (bot: WorkspaceBot): WorkspaceBot => {
 };
 
 /** True when `bot` is an active workspace-shared Specialist Bot (Team Bot). */
-export const isSharedTeamBot = <
-  T extends Pick<WorkspaceBot, 'kind' | 'visibility' | 'isArchived'>,
->(
+export const isSharedTeamBot = <T extends Pick<WorkspaceBot, 'kind' | 'visibility' | 'isArchived'>>(
   bot: T | null | undefined
 ): bot is T & { readonly kind: 'specialist'; readonly visibility: 'workspace' } =>
   Boolean(
@@ -445,11 +467,7 @@ export const isOwnedActivePrimaryBot = <
   userId: string | null | undefined
 ): bot is T & { readonly kind: 'primary' } =>
   Boolean(
-    bot &&
-    bot.isArchived !== true &&
-    bot.kind === 'primary' &&
-    userId &&
-    bot.ownerUserId === userId
+    bot && bot.isArchived !== true && bot.kind === 'primary' && userId && bot.ownerUserId === userId
   );
 
 /**
@@ -505,14 +523,17 @@ export const resolveBotChildSessionScopeForUser = (
   bot: Pick<WorkspaceBot, 'kind' | 'visibility' | 'isArchived'> | null | undefined,
   currentUserId: string | null | undefined
 ): BotChildSessionScope =>
-  isSharedTeamBot(bot) ? { kind: 'team_shared' } : { kind: 'owner_only', ownerUserId: currentUserId };
+  isSharedTeamBot(bot)
+    ? { kind: 'team_shared' }
+    : { kind: 'owner_only', ownerUserId: currentUserId };
 
 /** True when `child` falls within a coordinator's resolved child-session scope. */
 export const isChildSessionInBotScope = (
   child: Pick<SessionMeta, 'userId'>,
   scope: BotChildSessionScope
 ): boolean =>
-  scope.kind === 'team_shared' || (Boolean(scope.ownerUserId) && child.userId === scope.ownerUserId);
+  scope.kind === 'team_shared' ||
+  (Boolean(scope.ownerUserId) && child.userId === scope.ownerUserId);
 
 /** Whether `currentUserId` is allowed to discover and read this Bot in the workspace catalog. */
 export const canReadWorkspaceBot = (

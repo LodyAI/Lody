@@ -55,6 +55,7 @@ export interface BotInboxManageRequest {
   readonly effort?: BotInboxEffort;
   readonly priority?: number;
   readonly delta?: number;
+  readonly engagedAt?: number;
   readonly options?: readonly BotInboxOption[];
   readonly subject?: BotInboxSubject;
   readonly attachments?: readonly BotInboxAttachment[];
@@ -299,6 +300,7 @@ export class BotInboxService {
           ...(input.isBlocking !== undefined ? { isBlocking: input.isBlocking } : {}),
           ...(input.urgency !== undefined ? { urgency: input.urgency } : {}),
           ...(effort !== undefined ? { effort } : {}),
+          ...(input.engagedAt !== undefined ? { engagedAt: input.engagedAt } : {}),
           ...(input.options !== undefined ? { options: input.options } : {}),
           ...(input.subject !== undefined ? { subject: input.subject } : {}),
           ...(input.attachments !== undefined ? { attachments: input.attachments } : {}),
@@ -351,8 +353,12 @@ export class BotInboxService {
       case 'adjust': {
         const itemId = input.itemId?.trim();
         if (!itemId) throw new Error('itemId is required for adjust');
-        if (input.priority === undefined && input.delta === undefined) {
-          throw new Error('priority or delta is required for adjust');
+        if (
+          input.priority === undefined &&
+          input.delta === undefined &&
+          input.engagedAt === undefined
+        ) {
+          throw new Error('priority, delta, or engagedAt is required for adjust');
         }
         const saved = await upsertBotInboxCardInRepo(
           this.deps.manager.repo,
@@ -361,13 +367,21 @@ export class BotInboxService {
           itemId,
           (latest) => {
             if (!latest) throw new Error('Inbox card not found');
-            const rawPriority =
-              input.priority !== undefined ? input.priority : latest.priority + (input.delta ?? 0);
-            const priority = Math.min(
-              BOT_INBOX_PRIORITY_MAX,
-              Math.max(BOT_INBOX_PRIORITY_MIN, rawPriority)
-            );
-            return applyAgentInboxMutation(latest, { priority }, now);
+            const patch: { priority?: number; engagedAt?: number } = {};
+            if (input.priority !== undefined || input.delta !== undefined) {
+              const rawPriority =
+                input.priority !== undefined
+                  ? input.priority
+                  : latest.priority + (input.delta ?? 0);
+              patch.priority = Math.min(
+                BOT_INBOX_PRIORITY_MAX,
+                Math.max(BOT_INBOX_PRIORITY_MIN, rawPriority)
+              );
+            }
+            if (input.engagedAt !== undefined) {
+              patch.engagedAt = input.engagedAt;
+            }
+            return applyAgentInboxMutation(latest, patch, now);
           }
         );
         return { item: saved };
@@ -501,16 +515,18 @@ export class BotInboxService {
         if (!sameOption || !sameNote) {
           return response(sessionId, { ok: false, error: 'Inbox card is already settled' });
         }
-        try {
-          await this.maybeWakeForResolution(existing);
-        } catch (error) {
-          this.deps.logger.debug(`[bot-inbox] wake retry failed: ${formatErrorMessage(error)}`);
-          return response(sessionId, {
-            ok: false,
-            error: formatErrorMessage(error),
-            cardId: existing.id,
-            card: existing,
-          });
+        if (action.notifyAgent !== false) {
+          try {
+            await this.maybeWakeForResolution(existing);
+          } catch (error) {
+            this.deps.logger.debug(`[bot-inbox] wake retry failed: ${formatErrorMessage(error)}`);
+            return response(sessionId, {
+              ok: false,
+              error: formatErrorMessage(error),
+              cardId: existing.id,
+              card: existing,
+            });
+          }
         }
         return response(sessionId, { ok: true, cardId: existing.id, card: existing });
       }
@@ -569,7 +585,7 @@ export class BotInboxService {
       this.deps.logger.debug(`[bot-inbox] persist failed: ${formatErrorMessage(error)}`);
       return response(sessionId, { ok: false, error: formatErrorMessage(error) });
     }
-    if (action.kind === 'resolve') {
+    if (action.kind === 'resolve' && action.notifyAgent !== false) {
       try {
         await this.maybeWakeForResolution(saved);
       } catch (error) {

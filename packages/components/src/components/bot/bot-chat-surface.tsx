@@ -1038,7 +1038,7 @@ export const BotChatSurface = memo(
               machineId: session.machineId,
               workspaceId: workspaceId as WorkspaceId,
               sessionId: targetCard.sourceSessionId as typeof session.id,
-              action: { kind: 'resolve', cardId: targetCard.id, note },
+              action: { kind: 'resolve', cardId: targetCard.id, note, notifyAgent: false },
             }).then((result) => {
               if (!result.ok) {
                 toast.error(t('inbox.bot.actionFailed', 'Could not update this card'), {

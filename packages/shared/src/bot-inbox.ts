@@ -249,6 +249,7 @@ export type CreateAgentInboxCardInput = {
   connections?: readonly string[];
   snoozeUntil?: number;
   automaticallyHeld?: boolean;
+  engagedAt?: number;
   createdAt: number;
 };
 
@@ -265,6 +266,7 @@ export type BotInboxAgentPatch = {
   isBlocking?: boolean;
   urgency?: BotInboxUrgency;
   effort?: BotInboxEffort | null;
+  engagedAt?: number;
   status?: 'active' | 'snoozed';
   snoozeUntil?: number | null;
   automaticallyHeld?: boolean | null;
@@ -290,6 +292,7 @@ export const BotInboxHumanActionSchema = z.discriminatedUnion('kind', [
       optionId: z.string().trim().min(1).max(BOT_INBOX_OPTION_ID_MAX_CHARS).optional(),
       note: z.string().trim().max(BOT_INBOX_RESOLUTION_NOTE_MAX_CHARS).optional(),
       outcome: z.enum(['succeeded', 'failed', 'unknown']).optional(),
+      notifyAgent: z.boolean().optional(),
     })
     .strict(),
   z
@@ -297,6 +300,7 @@ export const BotInboxHumanActionSchema = z.discriminatedUnion('kind', [
       kind: z.literal('dismiss'),
       cardId: z.string().trim().min(1).max(128),
       reason: z.string().trim().max(500).optional(),
+      notifyAgent: z.boolean().optional(),
     })
     .strict(),
   z
@@ -627,6 +631,12 @@ export function createAgentInboxCardDoc(input: CreateAgentInboxCardInput): BotIn
     typeof createdAt === 'number' && Number.isFinite(createdAt) && createdAt >= 0,
     'createdAt must be a non-negative finite timestamp'
   );
+  const engagedAt = input.engagedAt === undefined ? createdAt : input.engagedAt;
+  assertValid(
+    typeof engagedAt === 'number' && Number.isFinite(engagedAt) && engagedAt >= 0,
+    'engagedAt must be a non-negative finite timestamp'
+  );
+  assertValid(engagedAt <= createdAt, 'engagedAt cannot be in the future');
   const priority = input.priority ?? 0;
   assertPriority(priority);
   const urgency = input.urgency ?? 'important';
@@ -690,7 +700,7 @@ export function createAgentInboxCardDoc(input: CreateAgentInboxCardInput): BotIn
     urgency: input.urgency ?? 'important',
     ...(input.effort ? { effort: input.effort } : {}),
     engagementSource: 'auto' as const,
-    engagedAt: createdAt,
+    engagedAt,
     ...(priority !== 0 ? { priorityChangedAt: createdAt } : {}),
     ...(snoozeUntil !== undefined ? { snoozeUntil } : {}),
     ...(automaticallyHeld ? { automaticallyHeld } : {}),
@@ -803,6 +813,20 @@ export function applyAgentInboxMutation(
     if (patch.effort === null) delete next.effort;
     else next.effort = patch.effort;
   }
+  if (patch.engagedAt !== undefined) {
+    assertValid(
+      existing.engagementSource !== 'human',
+      'human-engaged timestamp is sticky and cannot be overridden by agent'
+    );
+    assertValid(
+      typeof patch.engagedAt === 'number' &&
+        Number.isFinite(patch.engagedAt) &&
+        patch.engagedAt >= 0 &&
+        patch.engagedAt <= now,
+      'engagedAt must be a non-negative timestamp not in the future'
+    );
+    next.engagedAt = patch.engagedAt;
+  }
   if (patch.close) {
     assertValid(
       !isBotInboxDomainKind(existing.kind),
@@ -882,7 +906,8 @@ export function applyAgentInboxMutation(
       normalized.sourceSessionId === existing.sourceSessionId &&
       normalized.createdAt === existing.createdAt &&
       normalized.engagementSource === existing.engagementSource &&
-      normalized.engagedAt === existing.engagedAt,
+      (normalized.engagedAt === existing.engagedAt ||
+        (patch.engagedAt !== undefined && existing.engagementSource !== 'human')),
     'agent mutation changed an immutable inbox card field'
   );
   return normalized;

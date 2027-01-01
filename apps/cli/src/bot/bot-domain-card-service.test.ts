@@ -186,4 +186,62 @@ describe('BotDomainCardService', () => {
     expect(resynced?.status).toBe('closed');
     expect(resynced?.title).toBe('Merge PR #42');
   });
+
+  it('reconciles open PR cards from live poller observations without creating unsolicited cards', async () => {
+    const now = { value: 1_000 };
+    const { domain } = await createHarness(now);
+    const trackedUrl = 'https://github.com/LodyAI/Lody/pull/77';
+    const untrackedUrl = 'https://github.com/LodyAI/Lody/pull/99';
+    const childSessionId = 'sess-child-worker' as SessionId;
+
+    await domain.syncPrCard({
+      sessionId,
+      botId,
+      prUrl: trackedUrl,
+      title: 'Merge PR #77',
+      summary: 'Ready for review',
+      headSha: 'sha11111',
+      base: 'main',
+      actions: ['approve_pr', 'merge'],
+    });
+
+    // Dirty conflict observation originating from child session strips merge & escalates blocking.
+    now.value = 2_000;
+    const conflictRes = await domain.syncPrObservations({
+      sessionId: childSessionId,
+      botId,
+      observations: [
+        { url: trackedUrl, status: 'open', headSha: 'sha11111', mergeState: 'd' },
+        { url: untrackedUrl, status: 'open', headSha: 'sha99999', mergeState: 'c' },
+      ],
+    });
+    expect(conflictRes).toEqual({ updated: 1, settled: 0 });
+
+    // Clean observation restores merge action and clears auto conflict summary.
+    now.value = 3_000;
+    const cleanRes = await domain.syncPrObservations({
+      sessionId: childSessionId,
+      botId,
+      observations: [{ url: trackedUrl, status: 'open', headSha: 'sha22222', mergeState: 'c' }],
+    });
+    expect(cleanRes).toEqual({ updated: 1, settled: 0 });
+
+    // Merged observation settles the coordinator-filed card.
+    now.value = 4_000;
+    const mergedRes = await domain.syncPrObservations({
+      sessionId: childSessionId,
+      botId,
+      observations: [{ url: trackedUrl, status: 'merged', headSha: 'sha22222', mergeState: 'c' }],
+    });
+    expect(mergedRes).toEqual({ updated: 0, settled: 1 });
+
+    // Repeated observation is a no-op once settled.
+    now.value = 5_000;
+    const noopRes = await domain.syncPrObservations({
+      sessionId: childSessionId,
+      botId,
+      observations: [{ url: trackedUrl, status: 'merged', headSha: 'sha22222', mergeState: 'c' }],
+    });
+    expect(noopRes).toEqual({ updated: 0, settled: 0 });
+  });
 });

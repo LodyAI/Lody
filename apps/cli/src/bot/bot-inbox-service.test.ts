@@ -316,4 +316,71 @@ describe('BotInboxService', () => {
     expect(isToolAllowedForBotExposure('collab_request', 'lody_bot_inbox')).toBe(false);
     expect(isToolAllowedForBotExposure('none', 'lody_bot_inbox')).toBe(false);
   });
+
+  it('supports engagedAt backdating on auto cards, keeps human engagement sticky, and skips wake on notifyAgent=false', async () => {
+    const now = { value: 5_000 };
+    const h = await createHarness(now);
+
+    const created = await h.service.manage(
+      {
+        action: 'create',
+        kind: 'freeform',
+        title: 'Old ask registered late',
+        engagedAt: 1_200,
+      },
+      { sessionId, meta: h.meta, bot: null }
+    );
+    expect(created.item?.engagedAt).toBe(1_200);
+    expect(created.item?.engagementSource).toBe('auto');
+
+    const adjusted = await h.service.manage(
+      { action: 'adjust', itemId: created.item!.id, engagedAt: 1_500 },
+      { sessionId, meta: h.meta, bot: null }
+    );
+    expect(adjusted.item?.engagedAt).toBe(1_500);
+
+    await expect(
+      h.service.manage(
+        { action: 'adjust', itemId: created.item!.id, engagedAt: 9_999 },
+        { sessionId, meta: h.meta, bot: null }
+      )
+    ).rejects.toThrow(/not in the future/i);
+
+    await expect(
+      h.service.manage(
+        { action: 'create', kind: 'fyi', title: 'Future engagedAt', engagedAt: 9_999 },
+        { sessionId, meta: h.meta, bot: null }
+      )
+    ).rejects.toThrow(/future/i);
+
+    // Human snooze/unsnooze stamps sticky human engagement.
+    now.value = 6_000;
+    const snoozed = await h.service.handleAction(sessionId, {
+      kind: 'snooze',
+      cardId: created.item!.id,
+      until: 10_000,
+    });
+    expect(snoozed.ok).toBe(true);
+    expect(snoozed.card?.engagementSource).toBe('human');
+    expect(snoozed.card?.engagedAt).toBe(6_000);
+
+    await expect(
+      h.service.manage(
+        { action: 'adjust', itemId: created.item!.id, engagedAt: 2_000 },
+        { sessionId, meta: h.meta, bot: null }
+      )
+    ).rejects.toThrow(/sticky/i);
+
+    // Rule 40: replying in chat + resolving with notifyAgent=false does NOT enqueue a second wake.
+    now.value = 7_000;
+    const resolved = await h.service.handleAction(sessionId, {
+      kind: 'resolve',
+      cardId: created.item!.id,
+      note: 'Already replied in chat',
+      notifyAgent: false,
+    });
+    expect(resolved.ok).toBe(true);
+    expect(resolved.card?.status).toBe('resolved');
+    expect(await h.readQueue()).toHaveLength(0);
+  });
 });

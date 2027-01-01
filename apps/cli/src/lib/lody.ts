@@ -1086,6 +1086,19 @@ export class Lody {
     return this.runtime.createBotCollabAttachmentPort();
   }
 
+  async syncBotPrObservations(
+    meta: SessionMeta,
+    observations: readonly {
+      readonly url: string;
+      readonly status: import('@lody/shared').PrStatus;
+      readonly headSha?: string;
+      readonly mergeState: import('@lody/shared').SessionPullRequestMergeState | null;
+    }[],
+    members?: readonly SessionMeta[]
+  ): Promise<void> {
+    await this.runtime.syncBotPrObservations(meta, observations, members);
+  }
+
   enqueueSessionCheck(sessionId: SessionId): void {
     this.runtime.enqueueSessionCheck(sessionId);
   }
