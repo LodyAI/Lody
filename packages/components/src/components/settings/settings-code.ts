@@ -129,6 +129,8 @@ export function peekSettingsPanel<T extends SettingsTabId>(
     | Awaited<ReturnType<(typeof panels)[T]>>['default']
     | undefined;
 }
+/** For idle warm-up: `peekSettingsPanel` only sees imports made through these. */
+export const settingsPanelLoaders = Object.values(panels);
 export function preloadSettingsPanel(tab: SettingsTabId) {
   return panels[tab]();
 }

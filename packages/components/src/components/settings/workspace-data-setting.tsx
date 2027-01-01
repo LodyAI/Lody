@@ -10,8 +10,11 @@ import { AlertDialog } from '@/ui/dialog';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { useOrganization } from '@/hooks/useOrganization';
 import { useIsEncryptedWorkspace } from '@/hooks/use-workspace-feature';
+import { useIsLocalComposition } from '@/lib/app-composition';
+import { useWorkspaceRouteTargetSlug } from '../../providers/workspace-route-target';
 import { CompactRow, CompactSection } from './compact-layout';
 import { SettingsPageLead } from './settings-page-header';
+import { WorkspaceSwitchRecovery } from './workspace-switch-recovery';
 import { settingsSurface } from './surface';
 import {
   BUNDLE_KINDS,
@@ -434,12 +437,31 @@ export function WorkspaceDataSettingContent({
 
 /** Desktop entry: the main-process bundle service and the active workspace. */
 export function WorkspaceDataSetting() {
+  const { t } = useTranslation();
   const { activeOrganization, role } = useOrganization();
+  const routeSlug = useWorkspaceRouteTargetSlug();
+  // A local workspace follows the route already, and its slug can differ from the route's.
+  const isLocal = useIsLocalComposition();
   const encrypted = useIsEncryptedWorkspace();
   const api = getIpcServices()?.workspaceBundle;
-  if (!api || !activeOrganization) return null;
+  if (!api) return null;
+  // The server's active workspace can still be the previous one while the route is already
+  // on the next.
+  if (
+    !activeOrganization ||
+    (!isLocal && routeSlug !== null && activeOrganization.slug !== routeSlug)
+  ) {
+    return (
+      <div {...stylex.props(settingsSurface.container)}>
+        <SettingsPageLead>{t('settings.workspaceData.lead')}</SettingsPageLead>
+        <WorkspaceSwitchRecovery />
+      </div>
+    );
+  }
   return (
     <WorkspaceDataSettingContent
+      // An import reviewed for one workspace must not be confirmed into another.
+      key={activeOrganization.id}
       workspaceId={activeOrganization.id}
       workspaceName={activeOrganization.name}
       canManage={role === 'owner' || role === 'admin'}

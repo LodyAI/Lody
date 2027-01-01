@@ -34,9 +34,7 @@ A running turn can accept multiple Steers. Each accepted input keeps its own
 user turn ID while the latest input owns the active invocation. The runtime
 tracks the IDs accepted in that generation and writes their terminal status
 to Loro or Roost before publishing the last input's completion pointer. An
-unrelated queued or unconfirmed input stays outside that set. The mobile
-[self-host diagnostic](../mobile/ios/apps/ios/verification/e2e/README.md#webview-message-recovery)
-checks both histories against a real daemon and scripted ACP.
+unrelated queued or unconfirmed input stays outside that set.
 
 ## Notification previews
 

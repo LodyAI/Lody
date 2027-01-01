@@ -248,10 +248,21 @@ it('peeks preloaded route components synchronously and warms settings/pinned col
   const actualSurface = await vi.importActual<
     typeof import('../src/components/workspace-surface-code')
   >('../src/components/workspace-surface-code');
-  const { loadSettingsModal } = await import('../src/components/settings/settings-code');
+  const {
+    loadGeneralSettingsComponent,
+    loadMachineAgentSettings,
+    loadMcpSetting,
+    loadSettingsModal,
+  } = await import('../src/components/settings/settings-code');
   const { preloadTodayPinnedColumn } =
     await import('../src/components/today/today-pinned-column-code');
   const loaders = [...actualSurface.workspaceSurfaceCode({ mobile: false, electron: false })];
   expect(loaders[0]).toBe(loadSettingsModal);
   expect(loaders[1]).toBe(preloadTodayPinnedColumn);
+  // Route warm-up imports the same files, but only a panel's own loader makes it peekable.
+  const mobileLoaders = [...actualSurface.workspaceSurfaceCode({ mobile: true, electron: false })];
+  for (const load of [loadGeneralSettingsComponent, loadMcpSetting, loadMachineAgentSettings]) {
+    expect(loaders).toContain(load);
+    expect(mobileLoaders).not.toContain(load);
+  }
 });

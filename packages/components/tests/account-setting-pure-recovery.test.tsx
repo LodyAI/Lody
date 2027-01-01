@@ -102,7 +102,8 @@ describe('AccountSettingsPure workspace General and Members', () => {
 
   async function renderWorkspace(
     surface: 'workspace' | 'members',
-    extra: Partial<AccountSettingsPureProps> = {}
+    extra: Partial<AccountSettingsPureProps> = {},
+    mobile = false
   ) {
     const noop = async () => {};
     const props: AccountSettingsPureProps = {
@@ -133,9 +134,15 @@ describe('AccountSettingsPure workspace General and Members', () => {
     await act(async () =>
       root.render(
         <PlatformContext.Provider value={TEST_CLOUD_PLATFORM}>
-          <ForceDesktopLayoutProvider>
-            <AccountSettingsPure {...props} />
-          </ForceDesktopLayoutProvider>
+          {mobile ? (
+            <ForceMobileLayoutProvider force>
+              <AccountSettingsPure {...props} />
+            </ForceMobileLayoutProvider>
+          ) : (
+            <ForceDesktopLayoutProvider>
+              <AccountSettingsPure {...props} />
+            </ForceDesktopLayoutProvider>
+          )}
         </PlatformContext.Provider>
       )
     );
@@ -147,6 +154,42 @@ describe('AccountSettingsPure workspace General and Members', () => {
     await renderWorkspace('members', { initialInviteOpen: true, hasAdminPermission: true });
     expect(document.querySelector('#invite-email')).not.toBeNull();
   });
+
+  it.each([false, true])(
+    'draws the page around an unknown workspace without offering its actions (mobile=%s)',
+    async (mobile) => {
+      await initI18n('en');
+      const pending: Partial<AccountSettingsPureProps> = {
+        loading: true,
+        organization: { id: '', name: '' },
+        members: [],
+        pendingInvitations: [],
+        workspaceJoinRequestsSlot: undefined,
+        onRenameOrganization: async () => {},
+      };
+      const buttons = () =>
+        [...container.querySelectorAll('button')].map(
+          (button) => button.getAttribute('aria-label') ?? button.textContent
+        );
+
+      await renderWorkspace('workspace', pending, mobile);
+      expect(container.textContent).toContain('Workspace logo');
+      // An empty name would satisfy the typed delete confirmation.
+      expect(container.textContent).not.toContain('Delete');
+      expect(buttons()).not.toContain('Rename workspace');
+      expect(container.querySelector('[role="status"]')).not.toBeNull();
+      await renderWorkspace('workspace', { onRenameOrganization: async () => {} }, mobile);
+      expect(container.textContent).toContain('Delete');
+      expect(buttons()).toContain('Rename workspace');
+
+      await renderWorkspace('members', pending, mobile);
+      expect(container.textContent).toContain('Members');
+
+      await renderWorkspace('members', {}, mobile);
+      expect(container.textContent).toContain('Alice Example');
+      expect(container.querySelector('[role="status"]')).toBeNull();
+    }
+  );
 
   it('keeps people off the General page', async () => {
     await renderWorkspace('workspace');

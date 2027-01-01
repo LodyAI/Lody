@@ -5,13 +5,14 @@ import * as stylex from '@stylexjs/stylex';
 import type { Invitation } from 'better-auth/plugins';
 import type { AvatarKind, CliApiKeyRecord } from '@lody/shared';
 import { Copy, Trash2, ChevronDown, Check, Pencil, X } from 'lucide-react';
+import { Skeleton } from '@lody/ui/skeleton';
 import { Spinner } from '@lody/ui/spinner';
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
 import { Field as UiField } from '@lody/ui/field';
 import { Alert } from '@lody/ui/alert';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { duration, space, text } from '@lody/ui/tokens/scales.stylex';
+import { control, duration, space, text } from '@lody/ui/tokens/scales.stylex';
 import { Menu } from '@/ui/menu';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import type { OrganizationMemberRef, OrganizationMemberRole } from '@/lib/organization-member-role';
@@ -25,24 +26,21 @@ import {
   type SeatInvitePreview,
 } from './invite-member-dialog';
 import { AvatarEditor } from './avatar-editor';
+import { MemberRowSkeleton } from './member-row-skeleton';
 import { ChangePasswordButton } from './change-password-button';
 import { LinkedAccountsList, type LinkedAccountInfo } from './linked-accounts-list';
 import { MobileAccountSettings } from '@/components/mobile/mobile-account-settings';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { UserAvatar } from '@/components/user-avatar';
-import { settingsSurface } from './surface';
+import { settingsCatalog, settingsSurface } from './surface';
 import { describeCliApiKey, partitionCliApiKeys } from './cli-api-key-display';
 import { Collapsible } from '@lody/ui/collapsible';
 import { Badge } from '@lody/ui/badge';
 import { SettingsSubpageRow, useAvailableSettingsSubpages } from './settings-subpage-row';
 
 const styles = stylex.create({
-  loading: {
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingBlock: space[8],
-  },
+  /** Holds the height of the control that will answer the row. */
+  valuePending: { display: 'flex', alignItems: 'center', height: control.small },
   /** An editable value is a ghost button holding it; it may shrink to the row. */
   valueButton: { maxWidth: '100%', minWidth: 0 },
   value: {
@@ -202,6 +200,7 @@ export interface AccountSettingsPureProps {
   seatPreview?: SeatInvitePreview | null;
   onRefreshSeatPreview?: () => void;
   refreshingSeatPreview?: boolean;
+  /** The workspace is not known yet: its values hold their place and its actions wait. */
   loading?: boolean;
   onSignOut: () => void | Promise<void>;
   onInviteMember: (email: string, role: 'member' | 'admin') => Promise<Invitation | null>;
@@ -213,7 +212,8 @@ export interface AccountSettingsPureProps {
   onDeleteOrganization: () => Promise<void>;
   /** Billing state gating workspace deletion (see WorkspaceDeleteBillingGuard). */
   deleteBillingGuard?: WorkspaceDeleteBillingGuard | null;
-  onDeleteAccount: () => Promise<void>;
+  /** Absent until the workspaces to delete with the account are known. */
+  onDeleteAccount?: () => Promise<void>;
   onRenameOrganization?: (name: string) => Promise<void>;
   onOpenBilling?: () => void;
   onOpenRecovery?: () => void;
@@ -272,7 +272,7 @@ export function AccountSettingsPure({
   seatPreview,
   onRefreshSeatPreview,
   refreshingSeatPreview = false,
-  loading,
+  loading = false,
   onSignOut,
   onInviteMember,
   onRemoveMember,
@@ -658,7 +658,7 @@ export function AccountSettingsPure({
     setDeleteAccountDialogOpen(false);
     setDeleteAccountConfirmText('');
     setDeleteAccountConfirmTouched(false);
-    void onDeleteAccount();
+    void onDeleteAccount?.();
   };
 
   const showDeleteWorkspaceMismatch =
@@ -672,25 +672,22 @@ export function AccountSettingsPure({
   const securitySlot = surface === 'workspace' ? workspaceSecuritySlot : undefined;
   const membersView = encryptedMembersSlot ?? ((accountList: ReactNode) => accountList);
 
-  if (loading) {
-    return (
-      <>
-        {securitySlot ? (
-          <div {...stylex.props(settingsSurface.container)}>{securitySlot}</div>
-        ) : null}
-        <div {...stylex.props(styles.loading)}>
-          <Spinner size="large" />
-        </div>
-      </>
-    );
-  }
+  // The placeholders are silent; Account shows its known values and announces its own reads.
+  const loadingStatus =
+    loading && surface !== 'account' ? (
+      <span role="status" {...stylex.props(settingsCatalog.srOnly)}>
+        {t('common.loading')}
+      </span>
+    ) : null;
 
   if (isMobile) {
     return (
       <>
         {securitySlot}
+        {loadingStatus}
         <MobileAccountSettings
           surface={surface}
+          loading={loading}
           encryptedWorkspace={encryptedWorkspace}
           currentUser={currentUser}
           organization={organization}
@@ -755,6 +752,7 @@ export function AccountSettingsPure({
   return (
     <div {...stylex.props(settingsSurface.container)}>
       {securitySlot}
+      {loadingStatus}
       {/* Profile: who the person is — email, display name, avatar, connected accounts. */}
       {surface === 'account' ? (
         <CompactSection title={t('settings.profile.title')}>
@@ -836,9 +834,13 @@ export function AccountSettingsPure({
 
       {/* Workspace: name + logo. */}
       {isWorkspaceSurface ? (
-        <CompactSection title={t('settings.workspace.title')}>
+        <CompactSection title={t('settings.workspace.title')} ariaBusy={loading}>
           <CompactRow label={t('settings.account.workspaceName')}>
-            {canRenameOrganization ? (
+            {loading ? (
+              <span {...stylex.props(styles.valuePending)}>
+                <Skeleton width={96} height={12} />
+              </span>
+            ) : canRenameOrganization ? (
               isEditingWorkspaceName ? (
                 <Input
                   ref={workspaceNameInputRef}
@@ -876,13 +878,17 @@ export function AccountSettingsPure({
             )}
           </CompactRow>
           <CompactRow label={t('settings.workspace.avatar.label')}>
-            <AvatarEditor
-              kind="workspace"
-              name={workspaceNameBaseline}
-              image={workspaceLogo}
-              editable={canRenameOrganization && Boolean(onUploadAvatar)}
-              onUpload={(file) => handleUploadAvatar('workspace', file)}
-            />
+            {loading ? (
+              <Skeleton shape="block" width={32} height={32} />
+            ) : (
+              <AvatarEditor
+                kind="workspace"
+                name={workspaceNameBaseline}
+                image={workspaceLogo}
+                editable={canRenameOrganization && Boolean(onUploadAvatar)}
+                onUpload={(file) => handleUploadAvatar('workspace', file)}
+              />
+            )}
           </CompactRow>
         </CompactSection>
       ) : null}
@@ -1005,6 +1011,9 @@ export function AccountSettingsPure({
         ? membersView(
             <CompactSection
               title={t('workspace.members.title')}
+              ariaBusy={loading}
+              // The header is as tall as the invite button most people will get.
+              headerRight={loading ? <span {...stylex.props(styles.valuePending)} /> : undefined}
               actions={
                 hasAdminPermission && (
                   <Button variant="ghost" icon={false} onClick={() => setInviteDialogOpen(true)}>
@@ -1013,6 +1022,7 @@ export function AccountSettingsPure({
                 )
               }
             >
+              {loading ? [0, 1, 2].map((index) => <MemberRowSkeleton key={index} />) : null}
               {members.map((member) => {
                 const isEditable =
                   hasAdminPermission &&
@@ -1259,17 +1269,28 @@ export function AccountSettingsPure({
             <CompactRow
               label={t('settings.profile.password.label')}
               helper={
-                hasPasswordCredential
-                  ? t('settings.profile.password.helper')
-                  : t('settings.profile.password.setupHelper')
+                isLoadingLinkedAccounts ? (
+                  <Skeleton inline width={192} height="0.75em" />
+                ) : hasPasswordCredential ? (
+                  t('settings.profile.password.helper')
+                ) : (
+                  t('settings.profile.password.setupHelper')
+                )
               }
+              helperBlock={isLoadingLinkedAccounts}
             >
-              <ChangePasswordButton
-                hasPassword={hasPasswordCredential}
-                onChangePassword={onChangePassword}
-                onVerifyCurrentPassword={onVerifyCurrentPassword}
-                onSetupPassword={onSetupPassword}
-              />
+              {isLoadingLinkedAccounts ? (
+                <span {...stylex.props(styles.valuePending)}>
+                  <Skeleton width={72} height={12} />
+                </span>
+              ) : (
+                <ChangePasswordButton
+                  hasPassword={hasPasswordCredential}
+                  onChangePassword={onChangePassword}
+                  onVerifyCurrentPassword={onVerifyCurrentPassword}
+                  onSetupPassword={onSetupPassword}
+                />
+              )}
             </CompactRow>
           ) : null}
           <CompactRow label={t('settings.account.signOut')}>
@@ -1294,8 +1315,8 @@ export function AccountSettingsPure({
         </CompactSection>
       ) : null}
 
-      {/* Danger Zone */}
-      {isWorkspaceSurface ? (
+      {/* Danger Zone: which rows it holds follows the person's role, so it waits for one. */}
+      {isWorkspaceSurface && !loading ? (
         <CompactSection title={t('workspace.danger.title')} tone="danger">
           {role === 'owner' ? workspaceOwnershipSlot : null}
           {role !== 'owner' && (
