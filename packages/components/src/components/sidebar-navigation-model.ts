@@ -11,10 +11,13 @@ import {
 import type {
   LocalProjectId,
   MachineId,
+  PinSection,
   SessionId,
   SessionMeta,
+  StatusViewLayoutInput,
   StatusViewRow,
   StatusViewRowTier,
+  StatusViewSession,
 } from '@lody/shared';
 import type { SidebarPinnedSection } from '@/components/sidebar-pinned-sections';
 import {
@@ -476,6 +479,9 @@ export interface CanonicalSidebarProjection {
   readonly workspaceChatSessions: SessionListRow[];
   readonly hasUnread: boolean;
   readonly hasAnyGroups: boolean;
+  readonly unreadItems: ReadonlyArray<{ id: string; latestMessageAt: number }>;
+  readonly navRowById: ReadonlyMap<string, NavSessionRow>;
+  readonly pinSectionIdBySessionId: ReadonlyMap<string, string | null>;
 }
 
 function navSessionRowToLocalProjectSessionMeta(
@@ -657,6 +663,19 @@ export function buildCanonicalSidebarProjection(
 
   let hasUnread = false;
   let hasAnyGroups = false;
+  const navRowById = new Map<string, NavSessionRow>();
+  const pinSectionIdBySessionId = new Map<string, string | null>();
+  const unreadItems: Array<{ id: string; latestMessageAt: number }> = [];
+  const seenUnreadIds = new Set<string>();
+  const recordCanonicalRow = (row: NavSessionRow, pinSectionId?: string | null) => {
+    if (row.placeholderForId != null) return;
+    if (!navRowById.has(row.id)) navRowById.set(row.id, row);
+    if (pinSectionId !== undefined) pinSectionIdBySessionId.set(row.id, pinSectionId);
+    if (row.hasUnreadMessages && !seenUnreadIds.has(row.id)) {
+      seenUnreadIds.add(row.id);
+      unreadItems.push({ id: row.id, latestMessageAt: row.latestMessageAt });
+    }
+  };
 
   const getValidRootsSlice = (groupKey: string): NavSliceState<NavSessionRow> | null => {
     const slice = navigation.rootsByGroup[groupKey];
@@ -668,7 +687,8 @@ export function buildCanonicalSidebarProjection(
   const collectItemsWithChildren = (
     rows: readonly NavSessionRow[],
     into: SidebarUpdatedItem[],
-    seen: Set<string>
+    seen: Set<string>,
+    pinSectionId?: string | null
   ) => {
     for (const row of rows) {
       if (row.placeholderForId != null) {
@@ -678,6 +698,7 @@ export function buildCanonicalSidebarProjection(
       if (seen.has(row.id)) continue;
       seen.add(row.id);
       if (row.hasUnreadMessages) hasUnread = true;
+      recordCanonicalRow(row, pinSectionId);
       const mapped = navSessionRowToSidebarUpdatedItem(row);
       into.push(mapped);
       updatedById.set(row.id, mapped);
@@ -688,7 +709,7 @@ export function buildCanonicalSidebarProjection(
         childSlice &&
         (activeLayout === null || childSlice.layoutRevision === activeLayout)
       ) {
-        collectItemsWithChildren(childSlice.items, into, seen);
+        collectItemsWithChildren(childSlice.items, into, seen, pinSectionId);
       }
     }
   };
@@ -707,7 +728,7 @@ export function buildCanonicalSidebarProjection(
       const sectionKey = pinSectionKey(sectionId);
       groupKeyByPinSectionKey[sectionKey] = group.key;
       const sectionItems: SidebarUpdatedItem[] = [];
-      collectItemsWithChildren(rootRows, sectionItems, seenPinnedIds);
+      collectItemsWithChildren(rootRows, sectionItems, seenPinnedIds, sectionId);
       pinnedSections.push({ id: sectionId, name: group.label, items: sectionItems });
       for (const item of sectionItems) pinnedItems.push(item);
       if (rootsSlice?.hasAfter) pinnedHasMore[sectionKey] = true;
@@ -768,6 +789,7 @@ export function buildCanonicalSidebarProjection(
           if (row.placeholderForId != null || seenLocalIds.has(row.id)) continue;
           seenLocalIds.add(row.id);
           if (row.hasUnreadMessages) hasUnread = true;
+          recordCanonicalRow(row);
           projectSessions.push(navSessionRowToLocalProjectSessionMeta(row, group));
           const childSlice = navigation.childrenByParent[row.id];
           if (
@@ -792,6 +814,7 @@ export function buildCanonicalSidebarProjection(
       for (const row of rootRows) {
         if (row.placeholderForId != null) continue;
         if (row.hasUnreadMessages) hasUnread = true;
+        recordCanonicalRow(row);
         workspaceRepoSessions.push(navSessionRowToSessionListRow(row));
       }
       continue;
@@ -806,6 +829,7 @@ export function buildCanonicalSidebarProjection(
       for (const row of rootRows) {
         if (row.placeholderForId != null) continue;
         if (row.hasUnreadMessages) hasUnread = true;
+        recordCanonicalRow(row);
         workspaceRepoSessions.push(navSessionRowToSessionListRow(row));
       }
       continue;
@@ -815,6 +839,7 @@ export function buildCanonicalSidebarProjection(
       for (const row of rootRows) {
         if (row.placeholderForId != null) continue;
         if (row.hasUnreadMessages) hasUnread = true;
+        recordCanonicalRow(row);
         workspaceChatSessions.push(navSessionRowToSessionListRow(row));
       }
     }
@@ -848,5 +873,55 @@ export function buildCanonicalSidebarProjection(
     workspaceChatSessions,
     hasUnread,
     hasAnyGroups,
+    unreadItems,
+    navRowById,
+    pinSectionIdBySessionId,
+  };
+}
+
+/**
+ * Projects a canonical sidebar snapshot into the `StatusViewLayoutInput` used
+ * by `planStatusViewCommand` and drop-neighbor helpers when `useVisibleSessionMetas`
+ * is disabled on the canonical navigation path.
+ */
+export function buildCanonicalStatusViewInput(
+  projection: CanonicalSidebarProjection,
+  options: {
+    readonly sections: readonly PinSection[];
+    readonly sectionsLoaded: boolean;
+    readonly canManageSections: boolean;
+    readonly nowMs: number;
+  }
+): StatusViewLayoutInput {
+  const sessions: StatusViewSession[] = [];
+  for (const row of projection.navRowById.values()) {
+    const pinSectionId = projection.pinSectionIdBySessionId.has(row.id)
+      ? (projection.pinSectionIdBySessionId.get(row.id) ?? null)
+      : null;
+    sessions.push({
+      id: row.id,
+      title: row.title,
+      lastMessageAt: typeof row.latestMessageAt === 'number' ? row.latestMessageAt : null,
+      activityAt: typeof row.latestMessageAt === 'number' ? row.latestMessageAt : null,
+      lastReadAt: typeof row.lastReadAt === 'number' ? row.lastReadAt : null,
+      isPinned: row.isPinned === true,
+      pinSectionId,
+      orderKey: row.orderKey ?? null,
+      snoozedUntil: typeof row.snoozedUntil === 'number' ? row.snoozedUntil : null,
+      settledAt: typeof row.settledAt === 'number' ? row.settledAt : null,
+      focusRestoredAt: typeof row.focusRestoredAt === 'number' ? row.focusRestoredAt : null,
+      openedById: row.openedByRowSessionId ?? row.openedBySessionId ?? null,
+      isWorking: row.isWorking === true,
+      isWaitingPermission: row.isWaitingPermission === true,
+      canManage: row.canManage ?? options.canManageSections,
+      canPrefer: row.canPrefer ?? true,
+    });
+  }
+  return {
+    sessions,
+    sections: [...options.sections],
+    sectionsLoaded: options.sectionsLoaded,
+    canManageSections: options.canManageSections,
+    nowMs: options.nowMs,
   };
 }

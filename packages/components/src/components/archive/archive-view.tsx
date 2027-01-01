@@ -1781,10 +1781,12 @@ function navArchiveRowToSessionMeta(row: NavSessionRow): SessionMeta {
     createdAt: row.latestMessageAt,
     lastMessageAt: row.latestMessageAt,
     archived: true,
+    isArchived: true,
     userId: row.owner?.id ?? '',
     machineId: (row.machineId ?? '') as MachineId,
     cliType: '',
     agentType: '',
+    ...(row.historyBackend ? { historyBackend: row.historyBackend } : {}),
     ...(row.repoFullName ? { repoFullName: row.repoFullName } : {}),
     ...(row.branchName ? { branchName: row.branchName } : {}),
     ...(row.openedBySessionId ? { openedBySessionId: row.openedBySessionId as SessionId } : {}),
@@ -1871,29 +1873,67 @@ export function ArchiveView() {
     list: archiveNavList,
     enabled: Boolean(navTransport),
   });
+  // Track collapsed state for each group
+  const [collapsedState, setCollapsedState] = useState<Record<string, boolean>>({});
+  const canonicalArchiveProjection = useMemo(() => {
+    if (!navTransport) return null;
+    const activeLayout = archiveNavigationView.layoutRevision;
+    const groups: ArchivedSessionGroup[] = [];
+    const sessions: SessionMeta[] = [];
+    const hasMoreGroupKeys: string[] = [];
+    for (const group of archiveNavigationView.groups?.items ?? []) {
+      const rootsSlice = archiveNavigationView.rootsByGroup[group.key];
+      const validSlice =
+        rootsSlice && (activeLayout === null || rootsSlice.layoutRevision === activeLayout)
+          ? rootsSlice
+          : null;
+      const groupSessions = (validSlice?.items ?? [])
+        .filter((row) => row.placeholderForId == null)
+        .map(navArchiveRowToSessionMeta);
+      for (const s of groupSessions) sessions.push(s);
+      if (validSlice?.hasAfter) hasMoreGroupKeys.push(group.key);
+      groups.push({
+        key: group.key,
+        kind: group.kind === 'localProject' ? 'local' : group.kind === 'chats' ? 'chat' : 'repo',
+        label: group.label,
+        sessions: groupSessions,
+        collapsed: collapsedState[group.key] ?? false,
+      });
+    }
+    return { groups, sessions, hasMoreGroupKeys };
+  }, [
+    navTransport,
+    archiveNavigationView.groups,
+    archiveNavigationView.rootsByGroup,
+    archiveNavigationView.layoutRevision,
+    collapsedState,
+  ]);
   const { activeOrganization } = useOrganization();
   const { members: directoryMembers } = useWorkspaceMembers();
   const machineMetaMap = useAtomValue(getMachineMetaMapAtom);
   const { currentUserId: myAccountId, ownedMachineIds } = useMySessionScope();
   const localMachineId = useAtomValue(localMachineIdAtom);
+  const archiveSourceSessions = canonicalArchiveProjection
+    ? canonicalArchiveProjection.sessions
+    : archivedSessions;
   const archivedLocalSessionMachineIds = useMemo(
     () =>
       workspaceHistoryReadable
         ? availableLocalHistoryMachineIds(
-            archivedSessions,
+            archiveSourceSessions,
             visibleMachineIds,
             visibleLocalProjectKeys,
             openLocalProjectMachineIds
           )
         : Array.from(
             new Set(
-              archivedSessions
+              archiveSourceSessions
                 .filter((session) => session.project?.kind === 'local')
                 .map((session) => session.machineId as MachineId)
             )
           ),
     [
-      archivedSessions,
+      archiveSourceSessions,
       workspaceHistoryReadable,
       visibleMachineIds,
       visibleLocalProjectKeys,
@@ -1985,6 +2025,10 @@ export function ArchiveView() {
     workspaceHistoryReadable,
   ]);
 
+  const effectiveArchivedSessions = canonicalArchiveProjection
+    ? canonicalArchiveProjection.sessions
+    : scopedArchivedSessions;
+
   const localProjectLabelByKey = useMemo(() => {
     const map = new Map<
       string,
@@ -1996,7 +2040,7 @@ export function ArchiveView() {
       }
     >();
 
-    for (const session of scopedArchivedSessions) {
+    for (const session of effectiveArchivedSessions) {
       const project = session.project;
       if (!project || project.kind !== 'local') continue;
       const key = `local:${session.machineId}:${project.localProjectId}`;
@@ -2028,7 +2072,7 @@ export function ArchiveView() {
     machineFlockRowsByMachineId,
     machineMetaMap,
     removedProjectGroupLabel,
-    scopedArchivedSessions,
+    effectiveArchivedSessions,
   ]);
 
   const canRestoreArchivedSession = useCallback(
@@ -2066,9 +2110,6 @@ export function ArchiveView() {
     });
   }, [filteredArchivedSessions, groupMode, localProjectLabelByKey, sortMode, t]);
 
-  // Track collapsed state for each group
-  const [collapsedState, setCollapsedState] = useState<Record<string, boolean>>({});
-
   useEffect(() => {
     if (!navTransport || !archiveNavigationView.groups) return;
     for (const group of archiveNavigationView.groups.items) {
@@ -2078,40 +2119,6 @@ export function ArchiveView() {
     navTransport,
     archiveNavigationView.groups,
     archiveNavigationView.setGroupExpanded,
-    collapsedState,
-  ]);
-
-  const canonicalArchiveProjection = useMemo(() => {
-    if (!navTransport) return null;
-    const activeLayout = archiveNavigationView.layoutRevision;
-    const groups: ArchivedSessionGroup[] = [];
-    const sessions: SessionMeta[] = [];
-    const hasMoreGroupKeys: string[] = [];
-    for (const group of archiveNavigationView.groups?.items ?? []) {
-      const rootsSlice = archiveNavigationView.rootsByGroup[group.key];
-      const validSlice =
-        rootsSlice && (activeLayout === null || rootsSlice.layoutRevision === activeLayout)
-          ? rootsSlice
-          : null;
-      const groupSessions = (validSlice?.items ?? [])
-        .filter((row) => row.placeholderForId == null)
-        .map(navArchiveRowToSessionMeta);
-      for (const s of groupSessions) sessions.push(s);
-      if (validSlice?.hasAfter) hasMoreGroupKeys.push(group.key);
-      groups.push({
-        key: group.key,
-        kind: group.kind === 'localProject' ? 'local' : group.kind === 'chats' ? 'chat' : 'repo',
-        label: group.label,
-        sessions: groupSessions,
-        collapsed: collapsedState[group.key] ?? false,
-      });
-    }
-    return { groups, sessions, hasMoreGroupKeys };
-  }, [
-    navTransport,
-    archiveNavigationView.groups,
-    archiveNavigationView.rootsByGroup,
-    archiveNavigationView.layoutRevision,
     collapsedState,
   ]);
 
@@ -2132,7 +2139,7 @@ export function ArchiveView() {
 
   const handleRestore = (sessionId: SessionId) => {
     if (rejectHistoryWrite([sessionId])) return;
-    const session = scopedArchivedSessions.find((candidate) => candidate.id === sessionId);
+    const session = effectiveArchivedSessions.find((candidate) => candidate.id === sessionId);
     if (!session || !canRestoreArchivedSession(session)) {
       toast.info(restoreUnavailableLabel);
       return;
@@ -2210,20 +2217,20 @@ export function ArchiveView() {
   // Use scoped (pre-search) sessions so hidden-by-search selections still warn correctly.
   const hasCodeSessionInSelection = useMemo(() => {
     if (selectedCount === 0) return false;
-    return scopedArchivedSessions.some((s) => selectedIds.has(s.id) && s.repoFullName);
-  }, [scopedArchivedSessions, selectedIds, selectedCount]);
+    return effectiveArchivedSessions.some((s) => selectedIds.has(s.id) && s.repoFullName);
+  }, [effectiveArchivedSessions, selectedIds, selectedCount]);
   const hasUnrestorableSessionInSelection = useMemo(() => {
     if (selectedCount === 0) return false;
-    return scopedArchivedSessions.some(
+    return effectiveArchivedSessions.some(
       (session) => selectedIds.has(session.id) && !canRestoreArchivedSession(session)
     );
-  }, [canRestoreArchivedSession, scopedArchivedSessions, selectedCount, selectedIds]);
+  }, [canRestoreArchivedSession, effectiveArchivedSessions, selectedCount, selectedIds]);
   const hasUndeletableSessionInSelection = useMemo(() => {
     if (selectedCount === 0) return false;
-    return scopedArchivedSessions.some(
+    return effectiveArchivedSessions.some(
       (session) => selectedIds.has(session.id) && !canDeleteArchiveSession(session)
     );
-  }, [canDeleteArchiveSession, scopedArchivedSessions, selectedCount, selectedIds]);
+  }, [canDeleteArchiveSession, effectiveArchivedSessions, selectedCount, selectedIds]);
   const bulkDeleteUnavailableLabel = t(
     'archive.bulkDeletePermissionDenied',
     'Some selected conversations can only be permanently deleted by their owner or a workspace admin.'
@@ -2358,7 +2365,7 @@ export function ArchiveView() {
   // Clean up selection when archived sessions leave scope (restored/deleted or scope change).
   // Validate against scoped (pre-search) sessions so text search does not drop selections.
   useEffect(() => {
-    const validIds = new Set(scopedArchivedSessions.map((s) => s.id));
+    const validIds = new Set(effectiveArchivedSessions.map((s) => s.id));
     let changed = false;
     for (const id of selectedIds) {
       if (!validIds.has(id)) {
@@ -2378,7 +2385,7 @@ export function ArchiveView() {
     if (cleaned.size === 0 && isMultiSelectMode) {
       setIsMultiSelectMode(false);
     }
-  }, [scopedArchivedSessions, selectedIds, isMultiSelectMode]);
+  }, [effectiveArchivedSessions, selectedIds, isMultiSelectMode]);
 
   const restoreLabel = t('archive.restore', 'Restore session');
   const restoreActionLabel = t('archive.multiSelect.restore', 'Restore');

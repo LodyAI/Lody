@@ -646,6 +646,7 @@ import type { SessionSharingState } from '@/lib/session-sharing';
 import { useSessionSharing } from '@/hooks/use-session-sharing';
 import {
   buildCanonicalSidebarProjection,
+  buildCanonicalStatusViewInput,
   buildSidebarNavigationItems,
   buildSidebarNavigationItemsFromNavigation,
   getLocalProjectSessionGroupKey,
@@ -2747,7 +2748,7 @@ export function LoroAppSidebar({
     (sessionId: string, nextPinned: boolean) => {
       void runStatusViewCommand(
         { type: 'setPinned', sessionId, pinned: nextPinned },
-        statusViewInputRef.current
+        effectiveStatusViewInputRef.current
       ).catch((error: unknown) =>
         toast.error(error instanceof Error ? error.message : String(error))
       );
@@ -3804,12 +3805,12 @@ export function LoroAppSidebar({
     ? canonicalProjection.hasUnread
     : unreadSidebarItems.length > 0;
   const markAllReadStateRef = useRef({
-    unreadItems: unreadSidebarItems,
+    unreadItems: canonicalProjection ? canonicalProjection.unreadItems : unreadSidebarItems,
     sessionById,
     childSessionsByParent,
   });
   markAllReadStateRef.current = {
-    unreadItems: unreadSidebarItems,
+    unreadItems: canonicalProjection ? canonicalProjection.unreadItems : unreadSidebarItems,
     sessionById,
     childSessionsByParent,
   };
@@ -4004,17 +4005,40 @@ export function LoroAppSidebar({
     return previous && next && jsonValueEqual(previous, next) ? previous : next;
   }, [statusLayout]);
   previousPinnedHiddenCountsRef.current = pinnedHiddenCounts;
-  const statusViewInputRef = useRef(statusViewInput);
-  statusViewInputRef.current = statusViewInput;
+  const effectiveStatusViewInput = useMemo<StatusViewLayoutInput>(
+    () =>
+      canonicalProjection
+        ? buildCanonicalStatusViewInput(canonicalProjection, {
+            sections: pinSections,
+            sectionsLoaded: pinSectionsLoaded,
+            canManageSections: statusViewWritable,
+            nowMs: statusClockMs,
+          })
+        : statusViewInput,
+    [
+      canonicalProjection,
+      pinSections,
+      pinSectionsLoaded,
+      statusClockMs,
+      statusViewInput,
+      statusViewWritable,
+    ]
+  );
+  const effectiveStatusLayout = useMemo(
+    () => (canonicalProjection ? buildStatusViewLayout(effectiveStatusViewInput) : statusLayout),
+    [canonicalProjection, effectiveStatusViewInput, statusLayout]
+  );
+  const effectiveStatusViewInputRef = useRef(effectiveStatusViewInput);
+  effectiveStatusViewInputRef.current = effectiveStatusViewInput;
   useEffect(() => {
     if (!runtime) return undefined;
     return registerActiveStatusViewStateSource(store, {
       workspaceId: runtime.workspaceId,
-      getState: () => statusViewInputRef.current,
+      getState: () => effectiveStatusViewInputRef.current,
     });
   }, [runtime, store]);
-  const statusLayoutRef = useRef(statusLayout);
-  statusLayoutRef.current = statusLayout;
+  const effectiveStatusLayoutRef = useRef(effectiveStatusLayout);
+  effectiveStatusLayoutRef.current = effectiveStatusLayout;
   const reportStatusViewError = useCallback((error: unknown) => {
     toast.error(error instanceof Error ? error.message : String(error));
   }, []);
@@ -4025,7 +4049,7 @@ export function LoroAppSidebar({
    */
   const runSidebarStatusViewCommand = useCallback(
     async (command: StatusViewCommand) => {
-      const writes = await runStatusViewCommand(command, statusViewInputRef.current);
+      const writes = await runStatusViewCommand(command, effectiveStatusViewInputRef.current);
       if (command.type === 'move' && writes.length === 0) {
         throw new Error(t('sidebar.status.moveRefused'));
       }
@@ -4037,9 +4061,17 @@ export function LoroAppSidebar({
     if (!runtime || (!statusViewWritable && !navTransport)) return undefined;
     return {
       onDropItem: (itemId, sectionId, toIndex) => {
-        const beforeId = pinnedDropBeforeId(statusLayoutRef.current, sectionId, itemId, toIndex);
+        const beforeId = pinnedDropBeforeId(
+          effectiveStatusLayoutRef.current,
+          sectionId,
+          itemId,
+          toIndex
+        );
         const itemMeta = store.get(sessionMetaCacheAtom)[getSessionRoomId(itemId as SessionId)];
-        const isRoostItem = itemMeta?.historyBackend === 'roost';
+        const backend =
+          itemMeta?.historyBackend ??
+          canonicalProjectionRef.current?.navRowById.get(itemId)?.historyBackend;
+        const isRoostItem = backend === 'roost';
         void runSidebarPinActionWithFallback({
           useCanonical: Boolean(navTransport) && isRoostItem,
           runCanonical: () =>
@@ -4054,7 +4086,7 @@ export function LoroAppSidebar({
         }).catch(reportStatusViewError);
       },
       onMoveSection: (sectionId, toIndex) => {
-        const beforeId = sectionDropBeforeId(statusLayoutRef.current, sectionId, toIndex);
+        const beforeId = sectionDropBeforeId(effectiveStatusLayoutRef.current, sectionId, toIndex);
         void runSidebarPinActionWithFallback({
           useCanonical: Boolean(navTransport),
           runCanonical: () => navigationViewRef.current.moveSection(sectionId, beforeId),
@@ -4075,7 +4107,7 @@ export function LoroAppSidebar({
         const created = writes.find((write) => write.type === 'putSection')?.section;
         if (!moveItemId || !created) return;
         // The written row may not have been read back yet.
-        const base = statusViewInputRef.current;
+        const base = effectiveStatusViewInputRef.current;
         const moveWrites = await runStatusViewCommand(
           {
             type: 'move',
@@ -4219,10 +4251,12 @@ export function LoroAppSidebar({
   const laterRows = useMemo(() => flattenStatusViewRows(statusLayout.later), [statusLayout]);
   const settledRows = useMemo(() => flattenStatusViewRows(statusLayout.settled), [statusLayout]);
   const archivableSettledIds = useLatestRef(
-    useMemo(
-      () => new Set(settledRows.filter((row) => row.canManage).map((row) => row.id)),
-      [settledRows]
-    )
+    useMemo(() => {
+      const rows = canonicalProjection
+        ? flattenStatusViewRows(canonicalProjection.statusTiers.settled)
+        : settledRows;
+      return new Set(rows.filter((row) => row.canManage).map((row) => row.id));
+    }, [canonicalProjection, settledRows])
   );
   const handleArchiveSettled = useCallback<ArchiveSettled>(
     (targets) => {
@@ -5899,14 +5933,33 @@ export function LoroAppSidebar({
 
   const handleDropFocusItem = useCallback(
     (sessionId: string, toIndex: number) => {
-      void runSidebarStatusViewCommand({
-        type: 'move',
-        sessionId,
-        to: { area: 'focus' },
-        beforeId: focusDropBeforeId(statusLayoutRef.current, sessionId, toIndex),
+      const beforeId = focusDropBeforeId(effectiveStatusLayoutRef.current, sessionId, toIndex);
+      const itemMeta = store.get(sessionMetaCacheAtom)[getSessionRoomId(sessionId as SessionId)];
+      const backend =
+        itemMeta?.historyBackend ??
+        canonicalProjectionRef.current?.navRowById.get(sessionId)?.historyBackend;
+      const isRoostItem = backend === 'roost';
+      void runSidebarPinActionWithFallback({
+        useCanonical: Boolean(navTransport) && isRoostItem,
+        runCanonical: () =>
+          navigationViewRef.current.moveSession(sessionId, { area: 'focus' }, beforeId),
+        runFallback: () =>
+          runSidebarStatusViewCommand({
+            type: 'move',
+            sessionId,
+            to: { area: 'focus' },
+            beforeId,
+          }),
       }).catch(reportStatusViewError);
     },
-    [reportStatusViewError, runSidebarStatusViewCommand]
+    [
+      canonicalProjectionRef,
+      navTransport,
+      navigationViewRef,
+      reportStatusViewError,
+      runSidebarStatusViewCommand,
+      store,
+    ]
   );
   const [updatedBucketRevealedRows, setUpdatedBucketRevealedRows] = useAtom(
     sidebarUpdatedBucketRevealedRowsAtom

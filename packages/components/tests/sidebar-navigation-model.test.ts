@@ -3,9 +3,11 @@ import { describe, expect, it } from 'vitest';
 import { ONLY_CHATS_KEY, type SidebarNavItem } from '../src/atoms/focus-layer';
 import {
   buildCanonicalSidebarProjection,
+  buildCanonicalStatusViewInput,
   buildSidebarNavigationItems,
   buildSidebarNavigationItemsFromNavigation,
 } from '../src/components/sidebar-navigation-model';
+import { focusDropBeforeId, pinnedDropBeforeId } from '../src/lib/status-view-state';
 import type {
   NavigationSidebarSource,
   NavGroupRow,
@@ -1097,5 +1099,145 @@ describe('buildCanonicalSidebarProjection', () => {
       later: { count: 4, countKind: 'exact' },
       settled: { count: 23, countKind: 'atLeast' },
     });
+  });
+
+  it('exposes unreadItems, navRowById, and pinSectionIdBySessionId for canonical sidebar actions and drag-reorder', () => {
+    const nav = makeNavSource({
+      layoutRevision: 15,
+      groups: [
+        { key: 'pinned', kind: 'pinned', label: 'Pinned', count: 2, countKind: 'exact' },
+        {
+          key: 'pin:sec-work',
+          kind: 'pinSection',
+          pinSectionId: 'sec-work',
+          label: 'Work',
+          count: 1,
+          countKind: 'exact',
+        },
+        { key: 'focus', kind: 'focus', label: 'Focus', count: 2, countKind: 'exact' },
+        { key: 'settled', kind: 'settled', label: 'Settled', count: 1, countKind: 'exact' },
+      ],
+      expandedGroups: new Set(['pinned', 'pin:sec-work', 'focus', 'settled']),
+      rootsByGroup: {
+        pinned: {
+          layoutRevision: 15,
+          items: [
+            makeNavSession({
+              id: 'pin-roost',
+              groupKey: 'pinned',
+              isPinned: true,
+              orderKey: '80',
+              historyBackend: 'roost',
+              hasUnreadMessages: true,
+              latestMessageAt: 500,
+              canManage: true,
+              canPrefer: true,
+            }),
+            makeNavSession({
+              id: 'pin-loro',
+              groupKey: 'pinned',
+              isPinned: true,
+              orderKey: '90',
+              historyBackend: 'loro',
+              hasUnreadMessages: false,
+              latestMessageAt: 400,
+              canManage: true,
+              canPrefer: true,
+            }),
+          ],
+          after: null,
+          hasAfter: false,
+          isLoadingMore: false,
+        },
+        'pin:sec-work': {
+          layoutRevision: 15,
+          items: [
+            makeNavSession({
+              id: 'pin-sec-row',
+              groupKey: 'pin:sec-work',
+              isPinned: true,
+              orderKey: '85',
+              historyBackend: 'loro',
+              canManage: true,
+              canPrefer: true,
+            }),
+          ],
+          after: null,
+          hasAfter: false,
+          isLoadingMore: false,
+        },
+        focus: {
+          layoutRevision: 15,
+          items: [
+            makeNavSession({
+              id: 'focus-a',
+              groupKey: 'focus',
+              orderKey: '70',
+              historyBackend: 'roost',
+              hasUnreadMessages: true,
+              latestMessageAt: 900,
+              canManage: true,
+              canPrefer: true,
+            }),
+            makeNavSession({
+              id: 'focus-b',
+              groupKey: 'focus',
+              orderKey: '75',
+              historyBackend: 'loro',
+              latestMessageAt: 800,
+              canManage: true,
+              canPrefer: true,
+            }),
+          ],
+          after: null,
+          hasAfter: false,
+          isLoadingMore: false,
+        },
+        settled: {
+          layoutRevision: 15,
+          items: [
+            makeNavSession({
+              id: 'settled-1',
+              groupKey: 'settled',
+              settledAt: 1_000,
+              latestMessageAt: 500,
+              historyBackend: 'loro',
+              canManage: true,
+            }),
+          ],
+          after: null,
+          hasAfter: false,
+          isLoadingMore: false,
+        },
+      },
+    });
+
+    const projection = buildCanonicalSidebarProjection(nav);
+
+    expect(projection.unreadItems).toEqual([
+      { id: 'pin-roost', latestMessageAt: 500 },
+      { id: 'focus-a', latestMessageAt: 900 },
+    ]);
+    expect(projection.navRowById.get('pin-loro')?.historyBackend).toBe('loro');
+    expect(projection.navRowById.get('pin-roost')?.historyBackend).toBe('roost');
+    expect(projection.pinSectionIdBySessionId.get('pin-roost')).toBeNull();
+    expect(projection.pinSectionIdBySessionId.get('pin-sec-row')).toBe('sec-work');
+
+    const statusInput = buildCanonicalStatusViewInput(projection, {
+      sections: [{ id: 'sec-work', name: 'Work', orderKey: '80' }],
+      sectionsLoaded: true,
+      canManageSections: true,
+      nowMs: 2_000,
+    });
+    const layout = buildStatusViewLayout(statusInput);
+
+    // Dragging pin-loro to index 0 of default Pinned must target pin-roost, not null.
+    expect(pinnedDropBeforeId(layout, null, 'pin-loro', 0)).toBe('pin-roost');
+    // Dragging focus-b to index 0 of Focus must target focus-a, not null.
+    expect(focusDropBeforeId(layout, 'focus-b', 0)).toBe('focus-a');
+    // Settled rows carry canManage so "Archive all settled" authorizes them.
+    expect(layout.settled.map((r) => ({ id: r.id, canManage: r.canManage }))).toEqual([
+      { id: 'settled-1', canManage: true },
+    ]);
   });
 });

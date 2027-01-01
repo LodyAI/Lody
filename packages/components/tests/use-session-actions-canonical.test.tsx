@@ -444,4 +444,85 @@ describe('useSessionActions canonical workspace command cutover', () => {
     expect(commandTransport.batchSessions).not.toHaveBeenCalled();
     expect(upsertDocMeta).toHaveBeenCalled();
   });
+
+  it('reads unreadMessageAt, expired snooze, failure id, and parent session from repo when cache is cold in markSessionRead', async () => {
+    const rootSession = baseSession('s-root', {
+      historyBackend: 'loro',
+      lastMessageAt: 1_000,
+      lastReadAt: 1_000,
+      snoozedUntil: 2_000,
+    });
+    const tabSession = baseSession('s-tab', {
+      historyBackend: 'roost',
+      parentSessionId: 's-root' as SessionId,
+      lastMessageAt: 1_500,
+      unreadMessageAt: 2_500,
+      lastReadAt: 1_000,
+      lastFailedUserMsgId: 'u-fail-1',
+      lastHandledUserMsgId: 'u-fail-1',
+    });
+
+    const store = createStore();
+    const repoHandle = createSessionMetaRepo([rootSession, tabSession]);
+    const upsertDocMeta = vi.fn(repoHandle.repo.upsertDocMeta);
+    const workspaceId = 'ws_cloud_1' as WorkspaceId;
+    const runtime = {
+      workspaceId,
+      workspaceSlug: 'ws-cloud-1',
+      accountId: 'user-1',
+      repo: repoHandle.repo,
+      writer: {
+        upsertDocMeta,
+        deleteDoc: vi.fn(async () => undefined),
+        flockRowPut: vi.fn(async () => undefined),
+        flockRowDelete: vi.fn(async () => undefined),
+      },
+      readSessionOperationTargets: (
+        sessionId: SessionId,
+        operation: 'archive' | 'archive-tree' | 'restore' | 'delete' | 'collaboration'
+      ) => readSessionOperationTargets(repoHandle.repo, sessionId, operation),
+      releaseSessionStore: vi.fn(async () => undefined),
+    } as unknown as WorkspaceRuntime;
+
+    store.set(userAtom, { id: 'user-1', name: 'Test User' } as never);
+    store.set(currentWorkspaceIdAtom, workspaceId);
+    store.set(currentWorkspaceSlugAtom, 'ws-cloud-1');
+    store.set(runtimeAtom, runtime);
+    store.set(machineMetaCacheAtom, {
+      [getMachineRoomId('m-1' as MachineId)]: {
+        id: 'm-1' as MachineId,
+        userId: 'user-1',
+        name: 'Cloud Machine',
+      } as never,
+    });
+    // Intentionally leave sessionMetaCacheAtom empty to simulate canonical sidebar mode.
+    store.set(sessionMetaCacheAtom, {});
+
+    let actions!: SessionActions;
+    await act(async () => {
+      root.render(
+        createElement(
+          PlatformContext.Provider,
+          { value: testPlatform },
+          createElement(
+            Provider,
+            { store },
+            createElement(ActionsProbe, {
+              onReady: (next) => {
+                actions = next;
+              },
+            })
+          )
+        )
+      );
+    });
+
+    await act(async () => {
+      await actions.markSessionRead(tabSession.id, 1_500);
+    });
+
+    expect(repoHandle.getSession('s-tab')?.lastReadAt).toBe(2_500);
+    expect(repoHandle.getSession('s-tab')?.lastSeenFailedUserMsgId).toBe('u-fail-1');
+    expect(repoHandle.getSession('s-root')?.lastReadAt).toBe(2_000);
+  });
 });
