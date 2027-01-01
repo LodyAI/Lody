@@ -689,7 +689,19 @@ mod suite {
 
         // 1. Initial full sync indexes t1 & t2 at cursor 2.
         assert!(matches!(
-            sync_one_session_strict(&state, &ns, &dir, &ws, sid, None, 1000, 1000, epoch).await,
+            sync_one_session_strict(
+                &state,
+                &repo_client,
+                &ns,
+                &dir,
+                &ws,
+                sid,
+                None,
+                1000,
+                1000,
+                epoch,
+            )
+            .await,
             SessionSyncOutcome::Updated
         ));
         let cursors = sqlite_impl::load_cursors_and_prune(&state, &dir, &ws.0, &allowed, epoch)
@@ -723,7 +735,19 @@ mod suite {
             "2026-12-01T00:02:00Z",
         ));
         assert!(matches!(
-            sync_one_session_strict(&state, &ns, &dir, &ws, sid, Some(2), 2000, 2000, epoch).await,
+            sync_one_session_strict(
+                &state,
+                &repo_client,
+                &ns,
+                &dir,
+                &ws,
+                sid,
+                Some(2),
+                2000,
+                2000,
+                epoch,
+            )
+            .await,
             SessionSyncOutcome::Updated
         ));
         assert_eq!(
@@ -765,7 +789,19 @@ mod suite {
             st.fail_turns = true;
         }
         assert!(matches!(
-            sync_one_session_strict(&state, &ns, &dir, &ws, sid, Some(3), 3000, 3000, epoch).await,
+            sync_one_session_strict(
+                &state,
+                &repo_client,
+                &ns,
+                &dir,
+                &ws,
+                sid,
+                Some(3),
+                3000,
+                3000,
+                epoch,
+            )
+            .await,
             SessionSyncOutcome::FailedRetry
         ));
         assert_eq!(
@@ -784,7 +820,19 @@ mod suite {
             st.fail_suppression = true;
         }
         assert!(matches!(
-            sync_one_session_strict(&state, &ns, &dir, &ws, sid, Some(3), 3000, 3000, epoch).await,
+            sync_one_session_strict(
+                &state,
+                &repo_client,
+                &ns,
+                &dir,
+                &ws,
+                sid,
+                Some(3),
+                3000,
+                3000,
+                epoch,
+            )
+            .await,
             SessionSyncOutcome::FailedRetry
         ));
         assert_eq!(
@@ -799,7 +847,19 @@ mod suite {
         // 5. Clear failures & verify t4 is indexed on retry.
         fake.lock().fail_suppression = false;
         assert!(matches!(
-            sync_one_session_strict(&state, &ns, &dir, &ws, sid, Some(3), 3000, 3000, epoch).await,
+            sync_one_session_strict(
+                &state,
+                &repo_client,
+                &ns,
+                &dir,
+                &ws,
+                sid,
+                Some(3),
+                3000,
+                3000,
+                epoch,
+            )
+            .await,
             SessionSyncOutcome::Updated
         ));
         assert_eq!(
@@ -836,7 +896,19 @@ mod suite {
             st.turns.push((t2.to_owned(), recalled_turn));
         }
         assert!(matches!(
-            sync_one_session_strict(&state, &ns, &dir, &ws, sid, Some(4), 4000, 4000, epoch).await,
+            sync_one_session_strict(
+                &state,
+                &repo_client,
+                &ns,
+                &dir,
+                &ws,
+                sid,
+                Some(4),
+                4000,
+                4000,
+                epoch,
+            )
+            .await,
             SessionSyncOutcome::Updated
         ));
         assert!(
@@ -1136,7 +1208,8 @@ mod suite {
         let times = HashMap::from([("s-ok".to_owned(), 1000), ("s-missing".to_owned(), 2000)]);
         let state = workspace_state(&dir, ws);
 
-        let _ = kick_background_sync_and_read_status(&ns, &dir, ws, &allowed, &times, 5000).await;
+        let _ = kick_background_sync_and_read_status(&repo, &ns, &dir, ws, &allowed, &times, 5000)
+            .await;
         wait_worker_idle(&state, 16).await;
 
         let alive_after = state
@@ -1193,7 +1266,7 @@ mod suite {
             .missing_turn_ids
             .clear();
         drop(
-            kick_background_sync_and_read_status(&ns, &dir, ws, &allowed, &times, 6000)
+            kick_background_sync_and_read_status(&repo, &ns, &dir, ws, &allowed, &times, 6000)
                 .await
                 .expect("kick retry"),
         );
@@ -1270,7 +1343,8 @@ mod suite {
         let times = HashMap::from([("s-ok".to_owned(), 1000), ("s-err".to_owned(), 2000)]);
         let state = workspace_state(&dir, ws);
 
-        let _ = kick_background_sync_and_read_status(&ns, &dir, ws, &allowed, &times, 5000).await;
+        let _ = kick_background_sync_and_read_status(&repo, &ns, &dir, ws, &allowed, &times, 5000)
+            .await;
         wait_worker_idle(&state, 40).await;
 
         let alive_after = state
@@ -1299,7 +1373,7 @@ mod suite {
         // Clear the error and kick again -> recovers cleanly.
         rooms.lock().get_mut("s-err").unwrap().rpc_error = false;
         drop(
-            kick_background_sync_and_read_status(&ns, &dir, ws, &allowed, &times, 6000)
+            kick_background_sync_and_read_status(&repo, &ns, &dir, ws, &allowed, &times, 6000)
                 .await
                 .expect("kick retry"),
         );
@@ -1359,7 +1433,8 @@ mod suite {
         let times = HashMap::from([("s-one".to_owned(), 1000)]);
         let state = workspace_state(&dir, ws);
 
-        let _ = kick_background_sync_and_read_status(&ns, &dir, ws, &allowed, &times, 5000).await;
+        let _ = kick_background_sync_and_read_status(&repo, &ns, &dir, ws, &allowed, &times, 5000)
+            .await;
         wait_worker_idle(&state, 40).await;
 
         assert_eq!(
@@ -1379,6 +1454,70 @@ mod suite {
         );
 
         srv.abort();
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[tokio::test]
+    async fn stale_cancelled_worker_exit_never_clears_replacement_worker_handle() {
+        let dir = temp_dir("stale-exit");
+        let ws = "ws-stale-exit";
+        let state = workspace_state(&dir, ws);
+
+        // Simulate old worker A having been cancelled and its handle replaced by new worker B.
+        let old_cancel = CancellationToken::new();
+        old_cancel.cancel();
+
+        let new_cancel = CancellationToken::new();
+        let new_join = tokio::spawn(std::future::pending::<()>());
+        *state.worker.lock().await = Some(WorkerHandle {
+            id: 2,
+            cancel: new_cancel.clone(),
+            join: new_join,
+        });
+        state.progress.lock().building = true;
+
+        assert!(
+            try_exit_worker(&state, &dir, ws, 1, &old_cancel).await,
+            "stale cancelled worker must return true to exit"
+        );
+        {
+            let guard = state.worker.lock().await;
+            assert!(
+                guard.as_ref().is_some_and(|w| w.id == 2),
+                "stale cancelled worker must NOT clear the replacement worker handle"
+            );
+            assert!(
+                state.progress.lock().building,
+                "stale cancelled worker must NOT clear replacement worker building flag"
+            );
+        }
+
+        // Current cancelled worker still must not clear its own slot.
+        new_cancel.cancel();
+        assert!(try_exit_worker(&state, &dir, ws, 2, &new_cancel).await);
+        {
+            let guard = state.worker.lock().await;
+            assert!(
+                guard.is_some(),
+                "cancelled worker must not clear stored handle"
+            );
+        }
+
+        // Uncancelled owner with no pending snapshot clears its slot normally.
+        let owner_cancel = CancellationToken::new();
+        let owner_join = tokio::spawn(std::future::pending::<()>());
+        let old_handle = state.worker.lock().await.replace(WorkerHandle {
+            id: 3,
+            cancel: owner_cancel.clone(),
+            join: owner_join,
+        });
+        if let Some(h) = old_handle {
+            h.join.abort();
+        }
+        assert!(try_exit_worker(&state, &dir, ws, 3, &owner_cancel).await);
+        assert!(state.worker.lock().await.is_none());
+        assert!(!state.progress.lock().building);
+
         drop(std::fs::remove_dir_all(&dir));
     }
 
@@ -1538,6 +1677,95 @@ mod suite {
             small_sessions + 1,
             small_sessions * 10 + big_turns
         );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[cfg(feature = "sqlite-store")]
+    #[tokio::test]
+    async fn missing_local_roost_room_never_creates_room_on_sync() {
+        use loro_repo_client::loro_repo_types::{
+            ClientEnvelope, ClientRequest, RepoError, RpcResult, ServerMessage, TxId,
+            decode_json_body, encode_length_prefixed,
+        };
+        use loro_repo_client::{ClientOptions, FramedStreamTransport, NamespaceConfig, RepoClient};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, duplex};
+
+        let created_rooms = Arc::new(Mutex::new(Vec::<String>::new()));
+        let created_srv = Arc::clone(&created_rooms);
+        let (client_io, server_io) = duplex(64 * 1024);
+        let srv = tokio::spawn(async move {
+            let (mut reader, mut writer) = tokio::io::split(server_io);
+            let mut len_buf = [0u8; 4];
+            while reader.read_exact(&mut len_buf).await.is_ok() {
+                let len = u32::from_be_bytes(len_buf) as usize;
+                let mut payload = vec![0u8; len];
+                if reader.read_exact(&mut payload).await.is_err() {
+                    break;
+                }
+                let Ok(env) = decode_json_body::<ClientEnvelope>(&payload) else {
+                    continue;
+                };
+                let msg = match env.request {
+                    ClientRequest::CreateRoom { room, .. } => {
+                        created_srv.lock().push(room.id);
+                        Ok(RpcResult::Ack {
+                            tx_id: TxId(1),
+                            room_tx_id: TxId(1),
+                            receiving_held: false,
+                        })
+                    }
+                    ClientRequest::RoostRead { room, .. } => Err(RepoError::RoomNotFound(room)),
+                    _ => Ok(RpcResult::Ack {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(1),
+                        receiving_held: false,
+                    }),
+                };
+                let wire = match msg {
+                    Ok(data) => ServerMessage::Ok {
+                        req_id: env.req_id,
+                        data,
+                    },
+                    Err(error) => ServerMessage::Err {
+                        req_id: env.req_id,
+                        error,
+                    },
+                };
+                if let Ok(frame) = encode_length_prefixed(&wire) {
+                    drop(writer.write_all(&frame).await);
+                }
+            }
+        });
+
+        let repo = RepoClient::new(
+            Box::new(FramedStreamTransport::new(client_io)),
+            ClientOptions::default(),
+        );
+        let dir = temp_dir("no-phantom-create");
+        let ws = "ws-no-phantom";
+        let ns = repo.namespace(ws, NamespaceConfig::default());
+        let allowed = HashSet::from(["s-unopened-1".to_owned(), "s-unopened-2".to_owned()]);
+        let times = HashMap::from([
+            ("s-unopened-1".to_owned(), 1000),
+            ("s-unopened-2".to_owned(), 2000),
+        ]);
+        let state = workspace_state(&dir, ws);
+
+        let _ = kick_background_sync_and_read_status(&repo, &ns, &dir, ws, &allowed, &times, 5000)
+            .await
+            .expect("kick");
+        wait_worker_idle(&state, 10).await;
+
+        assert!(
+            created_rooms.lock().is_empty(),
+            "roost search sync must never send CreateRoom for unopened sessions, got {:?}",
+            *created_rooms.lock()
+        );
+        let status = sqlite_impl::read_status_sync(&state, &dir, ws, &allowed).expect("status");
+        assert_eq!(status.unsynced_sessions, 2);
+        assert_eq!(status.pending_sessions, 0);
+
+        srv.abort();
         drop(std::fs::remove_dir_all(&dir));
     }
 }

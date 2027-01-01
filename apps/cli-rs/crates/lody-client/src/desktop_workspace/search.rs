@@ -766,6 +766,7 @@ async fn search_conversations(
     let roost_status = if use_roost && let Some(dir) = data_dir.as_deref() {
         Some(
             roost_search_index::kick_background_sync_and_read_status(
+                window.runtime().repo_client(),
                 &ns,
                 dir,
                 &ws.0,
@@ -1002,6 +1003,7 @@ async fn conversation_search_status(
     let roost_status = if use_roost && let Some(dir) = data_dir.as_deref() {
         Some(
             roost_search_index::kick_background_sync_and_read_status(
+                window.runtime().repo_client(),
                 &ns,
                 dir,
                 &ws.0,
