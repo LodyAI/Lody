@@ -54,6 +54,8 @@ export interface LodyAgentConnectionsProps {
   machineId?: MachineId;
   credentials: readonly LodyAgentCredential[];
   providers: readonly LodyAgentCustomProvider[];
+  /** Human-readable display labels keyed by `providerId` (for derived official provider accounts). */
+  accountNames?: Readonly<Record<string, string>>;
   /** Connections whose removal was sent but never confirmed; they stay until a re-read. */
   uncertainRemovalIds: readonly string[];
   removingId?: string | null;
@@ -205,6 +207,7 @@ export function LodyAgentConnections({
   machineId,
   credentials,
   providers,
+  accountNames,
   uncertainRemovalIds,
   removingId,
   onRetry,
@@ -230,7 +233,8 @@ export function LodyAgentConnections({
     ...credentials
       .filter((credential) => !endpointIds.has(credential.providerId))
       .map((credential) => {
-        const trimmedName = credential.providerId.trim();
+        const mappedName = accountNames?.[credential.providerId]?.trim();
+        const trimmedName = mappedName || credential.providerId.trim();
         return {
           kind: 'account' as const,
           id: credential.providerId,

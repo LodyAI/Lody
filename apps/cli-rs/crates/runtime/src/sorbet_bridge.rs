@@ -691,7 +691,10 @@ pub fn build_sorbet_control_command(
                         format!("invalid sorbet provider account input: {err}"),
                     )
                 })?;
-            (SorbetControlCommand::ProviderAccountsCreate { account }, true)
+            (
+                SorbetControlCommand::ProviderAccountsCreate { account },
+                true,
+            )
         }
         "sorbet/provider-accounts-update" => {
             let provider_id = required_non_empty_str(params, "providerId", method)?;
@@ -1228,7 +1231,10 @@ mod tests {
             }]),
         };
 
-        assert!(sink.sync_workspace_mirror(&ws, &mirror).expect("sync accounts"));
+        assert!(
+            sink.sync_workspace_mirror(&ws, &mirror)
+                .expect("sync accounts")
+        );
         let batches = dp.batch_calls.lock();
         assert_eq!(batches.len(), 1);
         let written_keys: Vec<&[String]> = batches[0].iter().map(|(k, _)| k.as_slice()).collect();

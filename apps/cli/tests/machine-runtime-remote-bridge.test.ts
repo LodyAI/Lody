@@ -68,7 +68,13 @@ const createHarness = (encrypted = false) => {
     logger: createSilentLogger(),
   } satisfies MachineRuntimeOptions);
   (runtime as unknown as { handler: unknown }).handler = handler;
-  return { runtime, workspaceDocument, handler, state, isRegistrationActive: () => registrationActive };
+  return {
+    runtime,
+    workspaceDocument,
+    handler,
+    state,
+    isRegistrationActive: () => registrationActive,
+  };
 };
 
 describe('MachineRuntime remote bridge transitions', () => {

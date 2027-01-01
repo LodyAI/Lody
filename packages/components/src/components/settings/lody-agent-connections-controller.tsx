@@ -6,7 +6,11 @@ import type { AgentConfigId, MachineId } from '@lody/shared';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import type { Credential } from '@/components/harness/store';
 import { useLodyQueryClient } from '@/lib/query-client';
-import { sorbetCredentialsQueryOptions, sorbetProvidersQueryOptions } from '@/queries/sorbet';
+import {
+  sorbetAuthCatalogQueryOptions,
+  sorbetCredentialsQueryOptions,
+  sorbetProvidersQueryOptions,
+} from '@/queries/sorbet';
 import { FormMessage } from './form-primitives';
 import {
   LodyAgentConnections,
@@ -76,6 +80,15 @@ export function LodyAgentConnectionsController({
 
   // Each list starts its own agent process against one data directory, so providers
   // only query after credentials settle.
+  const authCatalogQuery = useQuery(
+    sorbetAuthCatalogQueryOptions({
+      runtime,
+      workspaceId,
+      machineId,
+      enabled: available,
+    }),
+    queryClient
+  );
   const credentialsQuery = useQuery(
     sorbetCredentialsQueryOptions({
       runtime,
@@ -231,6 +244,15 @@ export function LodyAgentConnectionsController({
     await reprobeSignIn();
   };
 
+  const accountNames = useMemo<Record<string, string>>(() => {
+    const names: Record<string, string> = {};
+    for (const method of authCatalogQuery.data?.methods ?? []) {
+      if (!method.isCustom && method.providerName.trim()) {
+        names[method.providerId] = method.providerName.trim();
+      }
+    }
+    return names;
+  }, [authCatalogQuery.data]);
   const credentials = useMemo(
     () => (available ? toConnectionCredentials(credentialsQuery.data) : EMPTY_CREDENTIALS),
     [available, credentialsQuery.data]
@@ -252,6 +274,7 @@ export function LodyAgentConnectionsController({
         status={!available ? 'unsupported' : isError ? 'error' : isLoading ? 'loading' : 'ready'}
         credentials={credentials}
         providers={providers}
+        accountNames={accountNames}
         uncertainRemovalIds={uncertain.map((entry) => entry.id)}
         removingId={removing}
         onRetry={() => void read()}

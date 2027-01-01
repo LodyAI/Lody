@@ -1,7 +1,7 @@
 /* Presentation types and pairing choices. Provider availability comes from Sorbet. */
 
 import { isDerivedSorbetProviderId, sorbetBaseProviderId } from '../settings/sorbet-provider-icon';
-import type { Credential, ProviderAccount } from './store';
+import type { Credential, CustomProvider, ProviderAccount } from './store';
 
 export type DeviceKind = 'laptop' | 'desktop' | 'server' | 'cloud';
 export type DeviceStatus = 'online' | 'idle' | 'offline';
@@ -167,11 +167,7 @@ export function derivedAccountRows(
     }
   }
   for (const id of [...connectedIds, ...overriddenIds]) {
-    if (
-      !byId.has(id) &&
-      isDerivedSorbetProviderId(id) &&
-      sorbetBaseProviderId(id) === parent.id
-    ) {
+    if (!byId.has(id) && isDerivedSorbetProviderId(id) && sorbetBaseProviderId(id) === parent.id) {
       byId.set(id, {
         id,
         baseProviderId: parent.id,
@@ -264,6 +260,59 @@ export function resolveAllowedAccountMethods(args: {
     allowedMethods: methods.filter((method) => method.type !== 'oauth'),
     kimiOauthBlocked: methods.some((method) => method.type === 'oauth'),
   };
+}
+
+/**
+ * Connected provider and endpoint display names for Setup Review, including
+ * connected derived official provider accounts even when their base slot is disconnected.
+ */
+export function connectedProviderNames(args: {
+  authenticationMethods: AuthenticationMethod[];
+  credentials: Readonly<Record<string, Credential>>;
+  customs: readonly CustomProvider[];
+  accounts?: readonly ProviderAccount[];
+  unnamedProviderLabel: string;
+  unnamedEndpointLabel: string;
+}): string[] {
+  const {
+    authenticationMethods,
+    credentials,
+    customs,
+    accounts = [],
+    unnamedProviderLabel,
+    unnamedEndpointLabel,
+  } = args;
+  const connectedIds = Object.keys(credentials);
+  const baseRows = providerRows(
+    authenticationMethods,
+    connectedIds,
+    customs.map((custom) => custom.id),
+    [],
+    accounts
+  );
+  const names: string[] = [];
+  for (const base of baseRows) {
+    if (credentials[base.id]) {
+      names.push(base.name.trim() || unnamedProviderLabel);
+    }
+    for (const derived of derivedAccountRows(
+      base,
+      accounts,
+      authenticationMethods,
+      connectedIds,
+      []
+    )) {
+      if (credentials[derived.id]) {
+        names.push(derived.name.trim() || unnamedProviderLabel);
+      }
+    }
+  }
+  for (const custom of customs) {
+    if (credentials[custom.id]) {
+      names.push(custom.name.trim() || unnamedEndpointLabel);
+    }
+  }
+  return names;
 }
 
 /**

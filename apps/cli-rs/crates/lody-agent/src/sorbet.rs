@@ -803,7 +803,10 @@ mod tests {
                 SorbetControlCommand::ProviderAccountsCreate { account } => {
                     Ok(SorbetControlResult::ProviderAccountsCreate {
                         account: SorbetProviderAccount {
-                            id: format!("{}--00000000-0000-4000-8000-000000000001", account.base_provider_id),
+                            id: format!(
+                                "{}--00000000-0000-4000-8000-000000000001",
+                                account.base_provider_id
+                            ),
                             base_provider_id: account.base_provider_id,
                             name: account.name,
                         },

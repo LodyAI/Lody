@@ -112,7 +112,10 @@ async function mutateProvider(
 
 async function mutateProviderAccount(
   method: string,
-  params: SorbetProviderAccountInput | { providerId: string; name: string } | { providerId: string },
+  params:
+    | SorbetProviderAccountInput
+    | { providerId: string; name: string }
+    | { providerId: string },
   requestSignal?: AbortSignal
 ) {
   const timeout = AbortSignal.timeout(30_000);

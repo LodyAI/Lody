@@ -18,7 +18,7 @@ import type { MachineId } from '@lody/shared';
 import { useScopedMcpDefaults } from '@/hooks/use-scoped-mcp-defaults';
 import { useWorkspaceMcpCatalog } from '@/hooks/use-workspace-mcp-catalog';
 
-import { AUTONOMY, providerRows } from './catalog';
+import { AUTONOMY, connectedProviderNames } from './catalog';
 import { useDeviceCapabilities } from './device-capabilities';
 import {
   localizeAutonomy,
@@ -493,18 +493,14 @@ function Review({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [at]);
 
-  const providers = [
-    ...providerRows(
-      sorbet.authenticationMethods,
-      Object.keys(sorbet.credentials),
-      sorbet.customs.map((custom) => custom.id)
-    )
-      .filter((p) => sorbet.credentials[p.id])
-      .map((p) => p.name.trim() || t('lodyAgentConnections.unnamedProvider', 'Unnamed provider')),
-    ...sorbet.customs
-      .filter((c) => sorbet.credentials[c.id])
-      .map((c) => c.name.trim() || t('lodyAgentConnections.unnamedEndpoint', 'Unnamed endpoint')),
-  ];
+  const providers = connectedProviderNames({
+    authenticationMethods: sorbet.authenticationMethods,
+    credentials: sorbet.credentials,
+    customs: sorbet.customs,
+    accounts: sorbet.accounts,
+    unnamedProviderLabel: t('lodyAgentConnections.unnamedProvider', 'Unnamed provider'),
+    unnamedEndpointLabel: t('lodyAgentConnections.unnamedEndpoint', 'Unnamed endpoint'),
+  });
   const providersValue = providers.length
     ? providers.join(', ')
     : sorbet.status === 'ready' || storeMirrored(sorbet)

@@ -346,9 +346,8 @@ export function createSorbetCredentialsHandler(
       signal?: AbortSignal
     ): Promise<SorbetProviderAccount> {
       await validate(configId);
-      const { createLocalSorbetProviderAccount } = await import(
-        '@/agent/sorbet-provider-connection'
-      );
+      const { createLocalSorbetProviderAccount } =
+        await import('@/agent/sorbet-provider-connection');
       return createLocalSorbetProviderAccount(account, signal);
     },
     async updateProviderAccount(
@@ -358,9 +357,8 @@ export function createSorbetCredentialsHandler(
       signal?: AbortSignal
     ): Promise<SorbetProviderAccount> {
       await validate(configId);
-      const { updateLocalSorbetProviderAccount } = await import(
-        '@/agent/sorbet-provider-connection'
-      );
+      const { updateLocalSorbetProviderAccount } =
+        await import('@/agent/sorbet-provider-connection');
       return updateLocalSorbetProviderAccount({ providerId, name: edit.name }, signal);
     },
     async deleteProviderAccount(
@@ -369,9 +367,8 @@ export function createSorbetCredentialsHandler(
       signal?: AbortSignal
     ): Promise<void> {
       await validate(configId);
-      const { deleteLocalSorbetProviderAccount } = await import(
-        '@/agent/sorbet-provider-connection'
-      );
+      const { deleteLocalSorbetProviderAccount } =
+        await import('@/agent/sorbet-provider-connection');
       await deleteLocalSorbetProviderAccount(providerId, signal);
     },
     async refreshProviders(configId: AgentConfigId, providerId?: string, signal?: AbortSignal) {

@@ -604,9 +604,7 @@ export function useSorbetPlugins() {
  * may claim. An absent row is never an empty store. The stamp is the oldest
  * family's: the newest list is only as good as the stalest one beside it.
  */
-function mirroredStore(
-  mirror: MachineFlockSorbetStore
-):
+function mirroredStore(mirror: MachineFlockSorbetStore):
   | (Pick<SorbetState, 'credentials' | 'customs' | 'accounts' | 'models'> & {
       mirroredAt: number | null;
     })
@@ -976,7 +974,9 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
       mirroredAt: null,
       credentials: credentialsQuery.data ?? EMPTY_CREDENTIALS,
       customs: providersQuery.data ?? EMPTY_CUSTOMS,
-      accounts: providerAccountsCapable ? (providerAccountsQuery.data ?? EMPTY_ACCOUNTS) : EMPTY_ACCOUNTS,
+      accounts: providerAccountsCapable
+        ? (providerAccountsQuery.data ?? EMPTY_ACCOUNTS)
+        : EMPTY_ACCOUNTS,
       models: modelsQuery.data ?? EMPTY_MODELS,
       authenticationMethods,
       authenticationStatus,
@@ -1103,10 +1103,12 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
         const currentHost = queryClient.getQueryData<SorbetHostSettings>(
           sorbetQueryKeys.hostSettings(activeWorkspace, activeMachineId)
         );
+        const clearDefault = currentHost?.defaultModel?.providerId === providerId;
         const clearChild = currentHost?.defaultChildModel?.providerId === providerId;
         const clearReviewer = currentHost?.approvalReviewer?.providerId === providerId;
-        if (clearChild || clearReviewer) {
+        if (clearDefault || clearChild || clearReviewer) {
           await writeHost({
+            ...(clearDefault ? { defaultModel: null } : {}),
             ...(clearChild ? { defaultChildModel: null } : {}),
             ...(clearReviewer ? { approvalReviewer: null } : {}),
           }).catch(() => {});
@@ -1433,6 +1435,11 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
             endpointsCapable
               ? queryClient.invalidateQueries({
                   queryKey: sorbetQueryKeys.providerEndpoints(workspaceScope, activeMachineId),
+                })
+              : Promise.resolve(),
+            hostClearRef.current.hostSettingsCapable
+              ? queryClient.invalidateQueries({
+                  queryKey: sorbetQueryKeys.hostSettings(workspaceScope, activeMachineId),
                 })
               : Promise.resolve(),
           ]);

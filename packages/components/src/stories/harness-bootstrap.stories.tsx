@@ -43,6 +43,30 @@ const authenticationMethods = [
     name: 'ChatGPT Plus / Pro',
     isCustom: false,
   },
+  {
+    id: 'sorbet:openai-codex:oauth',
+    providerId: 'openai-codex',
+    providerName: 'OpenAI Codex',
+    type: 'oauth' as const,
+    name: 'ChatGPT (Codex)',
+    isCustom: false,
+  },
+  {
+    id: 'sorbet:kimi-coding:api_key',
+    providerId: 'kimi-coding',
+    providerName: 'Kimi For Coding',
+    type: 'api_key' as const,
+    name: 'Kimi API key',
+    isCustom: false,
+  },
+  {
+    id: 'sorbet:kimi-coding:oauth',
+    providerId: 'kimi-coding',
+    providerName: 'Kimi For Coding',
+    type: 'oauth' as const,
+    name: 'Kimi Code (subscription)',
+    isCustom: false,
+  },
   ...[
     ['deepseek', 'DeepSeek'],
     ['zai', 'Z.AI'],
@@ -78,6 +102,7 @@ type Phase =
   | 'review'
   | 'custom-endpoint'
   | 'configured'
+  | 'multi-account'
   | 'first-connected'
   | 'plugins'
   | 'remote-loading'
@@ -120,9 +145,11 @@ function Preview({ phase }: { phase: Phase }) {
     harness.reset();
     if (phase === 'review') harness.step(4);
     if (phase === 'first-connected') harness.step(1);
-    const hasConnection = phase === 'configured' || phase === 'first-connected';
+    const hasConnection =
+      phase === 'configured' || phase === 'multi-account' || phase === 'first-connected';
     const isSettingsPhase =
       phase === 'configured' ||
+      phase === 'multi-account' ||
       phase === 'plugins' ||
       phase === 'remote-loading' ||
       phase === 'remote-error';
@@ -153,6 +180,7 @@ function Preview({ phase }: { phase: Phase }) {
         ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
         sorbetCredentials: 2,
         sorbetProviders: 3,
+        sorbetProviderAccounts: 1,
         sorbetHostSettings: 4,
         sorbetPlugins: 2,
       },
@@ -194,6 +222,7 @@ function Preview({ phase }: { phase: Phase }) {
         ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
         sorbetCredentials: 2,
         sorbetProviders: 3,
+        sorbetProviderAccounts: 1,
         sorbetHostSettings: 4,
         sorbetPlugins: 2,
       },
@@ -266,6 +295,24 @@ function Preview({ phase }: { phase: Phase }) {
     };
 
     const neverSettles = () => new Promise<never>(() => {});
+    const derivedCodexWorkId = 'openai-codex--00000000-0000-4000-8000-000000000001';
+    const derivedAnthropicKeyId = 'anthropic--00000000-0000-4000-8000-000000000002';
+    const accounts =
+      phase === 'multi-account'
+        ? [
+            {
+              id: derivedCodexWorkId,
+              baseProviderId: 'openai-codex',
+              name: 'OpenAI Codex · 工作号',
+            },
+            {
+              id: derivedAnthropicKeyId,
+              baseProviderId: 'anthropic',
+              name: 'Anthropic · 团队 API 密钥',
+            },
+          ]
+        : [];
+    let accountCounter = 3;
 
     store.set(runtimeAtom, {
       workspaceId,
@@ -273,25 +320,87 @@ function Preview({ phase }: { phase: Phase }) {
       requestLocalSorbetCredentials: async () => {
         if (phase === 'remote-loading') return neverSettles();
         if (phase === 'remote-error') throw new Error('Remote machine stream timed out');
+        const derivedMethods = accounts.flatMap((acc) => {
+          const baseMethods = authenticationMethods.filter(
+            (m) => m.providerId === acc.baseProviderId
+          );
+          return baseMethods.map((m) => ({
+            ...m,
+            id: `sorbet:${acc.id}:${m.type}`,
+            providerId: acc.id,
+            providerName: acc.name,
+          }));
+        });
         return {
           type: 'sorbet/credentials-list',
-          credentials: hasConnection
-            ? [
-                { providerId: 'anthropic', type: 'oauth' },
-                { providerId: custom.id, type: 'api-key' },
-              ]
-            : [],
+          credentials:
+            phase === 'multi-account'
+              ? [
+                  { providerId: 'anthropic', type: 'oauth' },
+                  { providerId: derivedAnthropicKeyId, type: 'api_key' },
+                  { providerId: 'openai-codex', type: 'oauth' },
+                  { providerId: derivedCodexWorkId, type: 'oauth' },
+                  { providerId: 'kimi-coding', type: 'oauth' },
+                  { providerId: custom.id, type: 'api-key' },
+                ]
+              : hasConnection
+                ? [
+                    { providerId: 'anthropic', type: 'oauth' },
+                    { providerId: custom.id, type: 'api-key' },
+                  ]
+                : [],
           authenticationMethods:
             phase === 'custom-endpoint'
               ? [customMethod]
               : hasConnection
-                ? [...authenticationMethods, customMethod]
+                ? [...authenticationMethods, ...derivedMethods, customMethod]
                 : authenticationMethods,
         };
       },
-      requestLocalSorbetProviders: async (_machineId: string, request: { method: string }) => {
+      requestLocalSorbetProviders: async (
+        _machineId: string,
+        request: {
+          method: string;
+          params?: {
+            providerId?: string;
+            account?: { baseProviderId?: string; name: string };
+          };
+        }
+      ) => {
         if (phase === 'remote-loading') return neverSettles();
         if (phase === 'remote-error') throw new Error('Remote machine stream timed out');
+        if (request.method === 'sorbet/provider-accounts-list') {
+          return { type: 'sorbet/provider-accounts-list', accounts: [...accounts] };
+        }
+        if (request.method === 'sorbet/provider-accounts-create') {
+          const baseId = request.params?.account?.baseProviderId ?? 'openai-codex';
+          const created = {
+            id: `${baseId}--00000000-0000-4000-8000-${String(accountCounter++).padStart(12, '0')}`,
+            baseProviderId: baseId,
+            name: request.params?.account?.name ?? `${baseId} · ${accountCounter}`,
+          };
+          accounts.push(created);
+          return { type: 'sorbet/provider-accounts-create', account: created };
+        }
+        if (request.method === 'sorbet/provider-accounts-update') {
+          const found = accounts.find((acc) => acc.id === request.params?.providerId);
+          if (found && request.params?.account?.name) {
+            found.name = request.params.account.name;
+          }
+          return {
+            type: 'sorbet/provider-accounts-update',
+            account: found ?? {
+              id: request.params?.providerId ?? derivedCodexWorkId,
+              baseProviderId: 'openai-codex',
+              name: request.params?.account?.name ?? '',
+            },
+          };
+        }
+        if (request.method === 'sorbet/provider-accounts-delete') {
+          const idx = accounts.findIndex((acc) => acc.id === request.params?.providerId);
+          if (idx >= 0) accounts.splice(idx, 1);
+          return { type: 'sorbet/provider-accounts-delete' };
+        }
         return request.method === 'sorbet/providers-list'
           ? {
               type: request.method,
@@ -313,6 +422,34 @@ function Preview({ phase }: { phase: Phase }) {
                       modelId: 'claude-sonnet-4-6',
                       displayName: 'Claude Sonnet 4.6',
                     },
+                    ...(phase === 'multi-account'
+                      ? [
+                          {
+                            selector: `${derivedAnthropicKeyId}/claude-sonnet-4-6`,
+                            providerId: derivedAnthropicKeyId,
+                            modelId: 'claude-sonnet-4-6',
+                            displayName: 'Claude Sonnet 4.6',
+                          },
+                          {
+                            selector: 'openai-codex/gpt-5-codex',
+                            providerId: 'openai-codex',
+                            modelId: 'gpt-5-codex',
+                            displayName: 'GPT-5 Codex',
+                          },
+                          {
+                            selector: `${derivedCodexWorkId}/gpt-5-codex`,
+                            providerId: derivedCodexWorkId,
+                            modelId: 'gpt-5-codex',
+                            displayName: 'GPT-5 Codex',
+                          },
+                          {
+                            selector: 'kimi-coding/kimi-k2.5-coding',
+                            providerId: 'kimi-coding',
+                            modelId: 'kimi-k2.5-coding',
+                            displayName: 'Kimi K2.5 Coding',
+                          },
+                        ]
+                      : []),
                     {
                       selector: 'first-gateway/qwen-3-coder',
                       providerId: custom.id,
@@ -602,6 +739,7 @@ export const CustomEndpoint: Story = { args: { phase: 'custom-endpoint' } };
 /** The first sign-in is done: a chat is one press away, the other steps are optional. */
 export const FirstConnected: Story = { args: { phase: 'first-connected' } };
 export const ConfiguredSettings: Story = { args: { phase: 'configured' } };
+export const MultiAccountSettings: Story = { args: { phase: 'multi-account' } };
 export const ExternalPlugins: Story = { args: { phase: 'plugins' } };
 export const RemoteLoading: Story = { args: { phase: 'remote-loading' } };
 export const RemoteError: Story = { args: { phase: 'remote-error' } };

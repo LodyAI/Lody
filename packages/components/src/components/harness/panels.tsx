@@ -123,6 +123,7 @@ import {
   type EndpointKind,
   type EndpointProtocol,
   type LocalGatewayProbeResult,
+  type ProviderAccount,
 } from './store';
 import {
   ENDPOINT_AUTH_MODES,
@@ -1272,9 +1273,7 @@ function ProviderRow({
             pendingAutoStart?.providerId === account.id ? pendingAutoStart.methodType : undefined
           }
           onConsumeAutoStart={() =>
-            setPendingAutoStart((current) =>
-              current?.providerId === account.id ? null : current
-            )
+            setPendingAutoStart((current) => (current?.providerId === account.id ? null : current))
           }
         />
       ))}
@@ -3111,21 +3110,23 @@ function ModelSelect({
 }) {
   const { t } = useTranslation();
   const { models } = useDeviceCapabilities();
-  const { authenticationMethods, customs } = useSorbetState();
+  const { authenticationMethods, customs, accounts } = useSorbetState();
   const fallbackGroupLabel = t('harness.nav.models', 'Models');
   const groups = useMemo(
     () =>
-      modelGroups(models, fallbackGroupLabel, authenticationMethods, customs).map((group) => ({
-        key: group.key,
-        label: group.label,
-        options: group.models.map((model) => ({
-          value: model.id,
-          label: model.name,
-          model,
-          group,
-        })),
-      })),
-    [authenticationMethods, customs, fallbackGroupLabel, models]
+      modelGroups(models, fallbackGroupLabel, authenticationMethods, customs, accounts).map(
+        (group) => ({
+          key: group.key,
+          label: group.label,
+          options: group.models.map((model) => ({
+            value: model.id,
+            label: model.name,
+            model,
+            group,
+          })),
+        })
+      ),
+    [accounts, authenticationMethods, customs, fallbackGroupLabel, models]
   );
   const mark = ({ group }: ModelOption, size: number) =>
     group.provider ? <ProviderMark provider={group.provider} size={size} /> : null;
@@ -3180,12 +3181,33 @@ const modelOptionSearchText = ({ group }: ModelOption) => [group.label, group.ve
 const modelProvider = (
   model: HarnessModel,
   authenticationMethods: AuthenticationMethod[],
-  customs: CustomProvider[]
+  customs: CustomProvider[],
+  accounts: readonly ProviderAccount[] = []
 ): Provider | undefined => {
   const owner = model.providerId ?? (model.id.includes('/') ? model.id.split('/')[0] : undefined);
   if (!owner) return undefined;
-  const row = providerRows(authenticationMethods).find((provider) => provider.id === owner);
+  const row = providerRows(authenticationMethods, [], [], [], accounts).find(
+    (provider) => provider.id === owner
+  );
   if (row) return row;
+  const account = accounts.find((entry) => entry.id === owner);
+  if (account) {
+    return {
+      ...providerAppearance(owner, account.name),
+      kind: 'subscription' as const,
+      methods: [],
+    };
+  }
+  const methodMatch = authenticationMethods.find(
+    (method) => !method.isCustom && method.providerId === owner
+  );
+  if (methodMatch) {
+    return {
+      ...providerAppearance(owner, methodMatch.providerName || owner),
+      kind: methodMatch.type === 'oauth' ? ('subscription' as const) : ('token' as const),
+      methods: [],
+    };
+  }
   const custom = customs.find((endpoint) => endpoint.id === owner);
   return custom
     ? { ...providerAppearance(owner, custom.name), kind: 'custom' as const, methods: [] }
@@ -3204,7 +3226,7 @@ const modelVendor = (model: HarnessModel): string | undefined => {
   return slash > 0 ? id.slice(0, slash) : undefined;
 };
 
-interface ModelGroup {
+export interface ModelGroup {
   key: string;
   label: string;
   vendor?: string;
@@ -3213,18 +3235,19 @@ interface ModelGroup {
 }
 
 /** The select's groups, in pool order: real group names first, catalogue providers, then the rest. */
-function modelGroups(
+export function modelGroups(
   models: HarnessModel[],
   fallbackLabel: string,
   authenticationMethods: AuthenticationMethod[],
-  customs: CustomProvider[]
+  customs: CustomProvider[],
+  accounts: readonly ProviderAccount[] = []
 ): ModelGroup[] {
   // Whether each provider's pool mixes vendors decides if the vendor earns a
   // sub-group of its own; counting first keeps single-vendor endpoints simple.
   const providerVendors = new Map<string, Set<string>>();
   for (const model of models) {
     if (model.group) continue;
-    const provider = modelProvider(model, authenticationMethods, customs);
+    const provider = modelProvider(model, authenticationMethods, customs, accounts);
     const vendor = modelVendor(model);
     if (!provider || !vendor) continue;
     const vendors = providerVendors.get(provider.id) ?? new Set<string>();
@@ -3233,7 +3256,9 @@ function modelGroups(
   }
   const groups = new Map<string, ModelGroup>();
   for (const model of models) {
-    const provider = model.group ? undefined : modelProvider(model, authenticationMethods, customs);
+    const provider = model.group
+      ? undefined
+      : modelProvider(model, authenticationMethods, customs, accounts);
     const vendor =
       provider && (providerVendors.get(provider.id)?.size ?? 0) > 1
         ? modelVendor(model)

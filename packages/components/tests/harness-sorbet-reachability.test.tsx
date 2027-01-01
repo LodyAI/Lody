@@ -41,6 +41,7 @@ import {
   PermissionsPanel,
   PluginsPanel,
   ProvidersPanel,
+  modelGroups,
 } from '../src/components/harness/panels';
 import {
   SorbetBridge,
@@ -58,6 +59,7 @@ import {
   type SorbetState,
 } from '../src/components/harness/sorbet';
 import {
+  connectedProviderNames,
   defaultDerivedAccountName,
   derivedAccountRows,
   providerRows,
@@ -3914,10 +3916,9 @@ describe('Sorbet multi-account catalog helpers and bridge integration', () => {
         },
       });
       getDefaultStore().set(localMachineIdAtom, machineId);
-      getDefaultStore().set(
-        machineMetaCacheAtom,
-        { [getMachineRoomId(machineId)]: mounted.machine } as never
-      );
+      getDefaultStore().set(machineMetaCacheAtom, {
+        [getMachineRoomId(machineId)]: mounted.machine,
+      } as never);
       getDefaultStore().set(activeWorkspaceRuntimeAtom, {
         ...runtime,
         requestLocalSorbetCredentials: async () => ({
@@ -4093,6 +4094,165 @@ describe('Sorbet multi-account catalog helpers and bridge integration', () => {
       container.remove();
       mounted.authTargets.length = 0;
       getDefaultStore().set(machineMetaCacheAtom, {} as never);
+    }
+  });
+
+  it('groups derived account models under their custom account name & brand mark in model pickers and includes derived accounts in connected summaries', () => {
+    const accounts = [
+      {
+        id: derivedCodexId,
+        baseProviderId: 'openai-codex',
+        name: 'OpenAI Codex · Work',
+      },
+    ];
+    const methods = [
+      {
+        id: 'sorbet:openai-codex:oauth',
+        providerId: 'openai-codex',
+        providerName: 'OpenAI Codex',
+        type: 'oauth' as const,
+        name: 'ChatGPT',
+        isCustom: false,
+      },
+      {
+        id: `sorbet:${derivedCodexId}:oauth`,
+        providerId: derivedCodexId,
+        providerName: 'OpenAI Codex · Work',
+        type: 'oauth' as const,
+        name: 'ChatGPT',
+        isCustom: false,
+      },
+    ];
+
+    const groups = modelGroups(
+      [
+        {
+          id: 'openai-codex/gpt-5-codex',
+          providerId: 'openai-codex',
+          modelId: 'gpt-5-codex',
+          name: 'GPT-5 Codex',
+        },
+        {
+          id: `${derivedCodexId}/gpt-5-codex`,
+          providerId: derivedCodexId,
+          modelId: 'gpt-5-codex',
+          name: 'GPT-5 Codex',
+        },
+      ],
+      'Models',
+      methods,
+      [],
+      accounts
+    );
+    expect(
+      groups.map((group) => ({
+        key: group.key,
+        label: group.label,
+        providerId: group.provider?.id,
+      }))
+    ).toEqual([
+      { key: 'openai-codex', label: 'OpenAI Codex', providerId: 'openai-codex' },
+      { key: derivedCodexId, label: 'OpenAI Codex · Work', providerId: derivedCodexId },
+    ]);
+
+    // When only the derived account is connected, Setup Review still lists its custom name:
+    const summaryNames = connectedProviderNames({
+      authenticationMethods: methods,
+      credentials: {
+        [derivedCodexId]: {
+          provider: derivedCodexId,
+          method: 'oauth',
+          account: 'Signed in',
+          addedAt: 1,
+        },
+      },
+      customs: [],
+      accounts,
+      unnamedProviderLabel: 'Unnamed provider',
+      unnamedEndpointLabel: 'Unnamed endpoint',
+    });
+    expect(summaryNames).toEqual(['OpenAI Codex · Work']);
+  });
+
+  it('invalidates cached hostSettings when deleting a derived account that was set as defaultModel on the daemon', async () => {
+    const queryClient = createTestQueryClient();
+    const observed: ObservedSorbet = { state: null, host: null, actions: null };
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    let daemonDefaultModel: { providerId: string; modelId: string } | undefined = {
+      providerId: derivedCodexId,
+      modelId: 'gpt-5-codex',
+    };
+
+    try {
+      mounted.configs = [lodyAgent];
+      mounted.machine = machine({
+        protocolCapabilities: {
+          ...PLAINTEXT_DAEMON,
+          sorbetProviderAccounts: 1,
+          sorbetHostSettings: 4,
+        },
+      });
+      getDefaultStore().set(localMachineIdAtom, machineId);
+      getDefaultStore().set(activeWorkspaceRuntimeAtom, {
+        ...runtime,
+        requestLocalSorbetHostSettings: async () => ({
+          type: 'sorbet/host-settings-get',
+          settings: daemonDefaultModel ? { defaultModel: daemonDefaultModel } : {},
+        }),
+        requestLocalSorbetProviders: async (id: string, req: { method: string }) => {
+          if (req.method === 'sorbet/provider-accounts-list') {
+            return {
+              type: 'sorbet/provider-accounts-list',
+              accounts: [
+                {
+                  id: derivedCodexId,
+                  baseProviderId: 'openai-codex',
+                  name: 'OpenAI Codex · Work',
+                },
+              ],
+            };
+          }
+          if (req.method === 'sorbet/provider-accounts-delete') {
+            // Daemon's deleteAccount clears host-settings.json defaultModel server-side:
+            daemonDefaultModel = undefined;
+            return { type: 'sorbet/provider-accounts-delete' };
+          }
+          return runtime.requestLocalSorbetProviders(id, req);
+        },
+      } as never);
+
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <SorbetBridge>
+              <SorbetProbe out={observed} />
+            </SorbetBridge>
+          </QueryClientProvider>
+        );
+      });
+      for (let turn = 0; turn < 15 && observed.host?.status !== 'ready'; turn += 1) {
+        await act(async () => {
+          await Promise.resolve();
+        });
+      }
+      expect(observed.host?.settings?.defaultModel).toEqual({
+        providerId: derivedCodexId,
+        modelId: 'gpt-5-codex',
+      });
+
+      await act(async () => {
+        await observed.actions?.deleteAccount(derivedCodexId);
+        for (let turn = 0; turn < 15; turn += 1) {
+          await Promise.resolve();
+        }
+      });
+      expect(observed.host?.settings?.defaultModel).toBeUndefined();
+    } finally {
+      await act(async () => root.unmount());
+      queryClient.clear();
+      container.remove();
     }
   });
 });
