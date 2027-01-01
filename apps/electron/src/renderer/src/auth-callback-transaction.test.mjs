@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
+import { PassThrough } from 'node:stream'
 import test from 'node:test'
 import { betterAuth } from 'better-auth'
 import { createAuthClient } from 'better-auth/client'
@@ -9,6 +10,8 @@ import { crossDomainClient } from '@convex-dev/better-auth/client/plugins'
 import { createDesktopAuthFetch } from '../../main/auth-fetch.ts'
 import {
   DesktopLogin,
+  attachSelftestAuthCallbackStdin,
+  isSelftestAuthCallbackStdinEnabled,
   readDesktopLoginCallback,
   redactNextCloudLoginState
 } from '../../main/services/desktop-login.ts'
@@ -592,4 +595,116 @@ void test('auth query store stays pending across null-data refetches and pending
   )
 
   stopListen()
+})
+
+void test('selftest stdin callback bridge stays unpackaged-cloud-only and completes PKCE login without leaking tokens', async (t) => {
+  assert.equal(
+    isSelftestAuthCallbackStdinEnabled({
+      isPackaged: true,
+      localPlatform: false,
+      env: { LODY_E2E: '1', LODY_SELFTEST_AUTH_CALLBACK_STDIN: '1' }
+    }),
+    false
+  )
+  assert.equal(
+    isSelftestAuthCallbackStdinEnabled({
+      isPackaged: false,
+      localPlatform: true,
+      env: { LODY_E2E: '1', LODY_SELFTEST_AUTH_CALLBACK_STDIN: '1' }
+    }),
+    false
+  )
+  assert.equal(
+    isSelftestAuthCallbackStdinEnabled({
+      isPackaged: false,
+      localPlatform: false,
+      env: { LODY_E2E: '1' }
+    }),
+    false
+  )
+  assert.equal(
+    isSelftestAuthCallbackStdinEnabled({
+      isPackaged: false,
+      localPlatform: false,
+      env: { LODY_E2E: '1', LODY_SELFTEST_AUTH_CALLBACK_STDIN: '1' }
+    }),
+    true
+  )
+
+  const input = new PassThrough()
+  const lines = []
+  let focused = 0
+  const focusedDone = deferred()
+  let bridge = null
+  let nextLineSignal = null
+  const waitForOutput = () => {
+    const signal = deferred()
+    nextLineSignal = signal
+    return signal.promise
+  }
+  const { login, callback } = harness(t, {
+    publish: (state) => {
+      bridge?.onLoginState(state)
+    }
+  })
+  bridge = attachSelftestAuthCallbackStdin({
+    protocols: ['ai.lody.stable', 'lody'],
+    getPhase: () => login.getState().phase,
+    complete: (token) => login.complete(token),
+    focusWindow: () => {
+      focused += 1
+      focusedDone.resolve()
+    },
+    input,
+    output: {
+      write(chunk) {
+        const text = String(chunk)
+        lines.push(text)
+        const pending = nextLineSignal
+        if (pending) {
+          nextLineSignal = null
+          pending.resolve(text)
+        }
+        return true
+      }
+    }
+  })
+  t.after(() => bridge.dispose())
+
+  // Reject invalid lines and idle callbacks without echoing secret payloads.
+  const secretToken = 'secret-never-echo-token'
+  const ignoredLine = waitForOutput()
+  input.write(`https://evil.example/auth/callback#token=${secretToken}\n`)
+  assert.match(await ignoredLine, /Ignored input/)
+
+  const idleLine = waitForOutput()
+  input.write(`ai.lody.stable://auth/callback#token=${secretToken}\n`)
+  assert.match(await idleLine, /No browser sign-in is waiting/)
+  assert.equal(login.getState().phase, 'idle')
+  assert.equal(lines.join('').includes(secretToken), false)
+
+  // Start PKCE login, paste stale-state link first, then paste matching quoted link.
+  const waitingLine = waitForOutput()
+  await login.start()
+  assert.match(await waitingLine, /Browser sign-in waiting/)
+
+  const staleToken = Buffer.from(
+    JSON.stringify({ identifier: 'stale-code', state: 'wrong-state' })
+  ).toString('base64url')
+  const staleReceived = waitForOutput()
+  input.write(`ai.lody.stable://auth/callback#token=${staleToken}\n`)
+  assert.match(await staleReceived, /Received browser sign-in callback/)
+  const staleRejected = waitForOutput()
+  assert.match(await staleRejected, /did not match the active sign-in attempt/)
+  assert.equal(login.getState().phase, 'waiting')
+  assert.equal(lines.join('').includes(staleToken), false)
+
+  const validToken = callback()
+  input.write(`  "ai.lody.stable://auth/callback#token=${validToken}"  \n`)
+  await focusedDone.promise
+  assert.equal(login.getState().phase, 'authenticated')
+  assert.equal(login.getState().session, session)
+  assert.equal(focused, 1)
+  assert.equal(lines.join('').includes(validToken), false)
+  assert.match(lines.join(''), /Browser sign-in succeeded/)
 })

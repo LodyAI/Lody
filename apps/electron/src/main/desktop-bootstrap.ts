@@ -83,6 +83,11 @@ if (isNextBuild) {
   mkdirSync(profile, { recursive: true })
   app.setPath('userData', profile)
   app.setPath('sessionData', profile)
+} else if (!app.isPackaged && process.env.LODY_ELECTRON_USER_DATA_DIR?.trim()) {
+  const userData = resolve(process.env.LODY_ELECTRON_USER_DATA_DIR.trim())
+  mkdirSync(userData, { recursive: true })
+  app.setPath('userData', userData)
+  app.setPath('sessionData', userData)
 } else if (desktopInstallationProfile.desktopUserDataName) {
   app.setName(desktopInstallationProfile.desktopProductName)
   const userData = join(app.getPath('appData'), desktopInstallationProfile.desktopUserDataName)

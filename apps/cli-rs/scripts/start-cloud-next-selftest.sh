@@ -116,6 +116,14 @@ fi
 # Never allow loopback selfhost overrides to shadow real cloud endpoints.
 unset LODY_E2E_SELFHOST_URL LODY_E2E_SELFHOST_SITE_URL LODY_E2E_SELFHOST_WORKER_URL LODY_E2E_SELFHOST_STREAMS_URL LODY_E2EE_DEV_CUSTODY LODY_NEXT
 
+if [[ "${LODY_SKIP_BUILD:-0}" != "1" ]]; then
+  if command -v rustup >/dev/null 2>&1 && ! rustup target list --installed 2>/dev/null | grep -qx 'wasm32-unknown-unknown'; then
+    echo "ERROR: Rust target wasm32-unknown-unknown is required." >&2
+    echo "  rustup target add wasm32-unknown-unknown" >&2
+    exit 1
+  fi
+fi
+
 required_bindgen="$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/"/, "", $3); print $3; exit }' "$cli_rs_dir/Cargo.lock")"
 installed_bindgen="$(wasm-bindgen --version 2>/dev/null | awk '{ print $2 }' || true)"
 if [[ "${LODY_SKIP_BUILD:-0}" != "1" && "$installed_bindgen" != "$required_bindgen" ]]; then
@@ -202,6 +210,27 @@ export LODY_PLATFORM=cloud
 export LODY_ENV="${LODY_ENV:-production}"
 export LODY_REQUIRE_CANONICAL_WASM=1
 
+# Unpackaged selftest builds never auto-update, but electron.cloud.config.ts
+# requires a valid update URL/channel pair matching LODY_ENV and LODY_RELEASE_CHANNEL.
+if [[ -z "${VITE_ELECTRON_UPDATE_URL:-}" ]]; then
+  if [[ "$LODY_ENV" == "staging" ]]; then
+    export VITE_ELECTRON_UPDATE_URL="http://127.0.0.1:0/staging"
+  elif [[ "${LODY_RELEASE_CHANNEL:-}" == "nightly" ]]; then
+    export VITE_ELECTRON_UPDATE_URL="http://127.0.0.1:0/production/nightly"
+  else
+    export VITE_ELECTRON_UPDATE_URL="http://127.0.0.1:0/production"
+  fi
+fi
+if [[ -z "${VITE_ELECTRON_UPDATE_CHANNEL:-}" ]]; then
+  if [[ "$LODY_ENV" == "staging" ]]; then
+    export VITE_ELECTRON_UPDATE_CHANNEL="next"
+  elif [[ "${LODY_RELEASE_CHANNEL:-}" == "nightly" ]]; then
+    export VITE_ELECTRON_UPDATE_CHANNEL="nightly"
+  else
+    export VITE_ELECTRON_UPDATE_CHANNEL="latest"
+  fi
+fi
+
 if [[ "${LODY_SKIP_BUILD:-0}" != "1" ]]; then
   echo "[selftest] Building Rust binaries (desktop-next,connected) and Wasm SDK into $target"
   if command -v flock >/dev/null 2>&1; then
@@ -254,6 +283,7 @@ export LODY_E2E=1
 export LODY_E2E_SHOW_WINDOW=1
 export LODY_ELECTRON_PLAINTEXT_AUTH_STORAGE=1
 export LODY_ENABLE_ROOST_DEFAULT=1
+export LODY_SELFTEST_AUTH_CALLBACK_STDIN=1
 export RUST_LOG="${RUST_LOG:-warn,lody_app_server::router_dispatch=debug,lody_app_server::next=debug,lody_client::desktop_workspace=debug}"
 
 echo "[selftest] Launching Lody Next Cloud Selftest"
@@ -262,6 +292,7 @@ echo "  profile dir: $profile_dir"
 echo "  state dir:   $xdg_state_dir"
 echo "  backend:     $VITE_CONVEX_DEPLOY_URL"
 echo "  roost:       enabled by default on fresh profile"
+echo "  sign-in:     keep this terminal open; after browser sign-in, right-click 'Open Lody Desktop' -> Copy Link and paste it here"
 
 exec "$electron_bin" \
   "$electron_dir/out/main/index.js" \

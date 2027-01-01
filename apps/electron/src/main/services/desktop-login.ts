@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { createInterface } from 'node:readline'
 import type { ElectronAuthCallbackSession, ElectronLoginState } from '@lody/shared/electron-ipc'
 
 export type DesktopLoginError = NonNullable<ElectronLoginState['error']>
@@ -323,4 +324,136 @@ export function readDesktopLoginCallback(url: string, protocol = 'lody'): string
   } catch {
     return null
   }
+}
+
+export function isSelftestAuthCallbackStdinEnabled(input: {
+  isPackaged: boolean
+  localPlatform: boolean
+  env: NodeJS.ProcessEnv
+}): boolean {
+  return (
+    !input.isPackaged &&
+    !input.localPlatform &&
+    input.env.LODY_E2E === '1' &&
+    input.env.LODY_SELFTEST_AUTH_CALLBACK_STDIN === '1'
+  )
+}
+
+function stripOptionalQuotes(raw: string): string {
+  const trimmed = raw.trim()
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1).trim()
+  }
+  return trimmed
+}
+
+/**
+ * Unpackaged coexistence self-test runs skip OS protocol registration so daily
+ * Lody installations keep owning `lody://` and `ai.lody.*://`. Accepting the
+ * browser's one-time PKCE callback URL on stdin lets the user complete real
+ * cloud browser sign-in (OAuth, passkey, email) through the exact same
+ * `DesktopLogin.complete` verifier check without hijacking any OS URL scheme.
+ */
+export function attachSelftestAuthCallbackStdin(options: {
+  protocols: readonly string[]
+  getPhase: () => ElectronLoginState['phase']
+  complete: (token: string) => Promise<void>
+  focusWindow?: () => void
+  input?: NodeJS.ReadableStream
+  output?: Pick<NodeJS.WritableStream, 'write'>
+}): {
+  onLoginState: (state: ElectronLoginState) => void
+  dispose: () => void
+} {
+  const protocols = Array.from(new Set(options.protocols.filter((p) => p.length > 0)))
+  const primaryProtocol = protocols[0] ?? 'ai.lody.stable'
+  const input = options.input ?? process.stdin
+  const output = options.output ?? process.stdout
+  let disposed = false
+  let lastNotifiedKey = ''
+
+  const writeLine = (message: string): void => {
+    if (disposed) return
+    try {
+      output.write(`${message}\n`)
+    } catch {
+      /* stdout may already be closed during shutdown */
+    }
+  }
+
+  const rl = createInterface({ input, terminal: false })
+  const onInputError = (): void => {
+    dispose()
+  }
+  input.on('error', onInputError)
+
+  rl.on('line', (rawLine) => {
+    if (disposed) return
+    const candidate = stripOptionalQuotes(rawLine)
+    if (!candidate) return
+    let token: string | null = null
+    for (const protocol of protocols) {
+      token = readDesktopLoginCallback(candidate, protocol)
+      if (token !== null) break
+    }
+    if (token === null) {
+      writeLine(
+        `[selftest] Ignored input: paste the ${primaryProtocol}://auth/callback#token=... link copied from "Open Lody Desktop".`
+      )
+      return
+    }
+    if (options.getPhase() !== 'waiting') {
+      writeLine(
+        '[selftest] No browser sign-in is waiting; click "Open browser to sign in" in the app first.'
+      )
+      return
+    }
+    writeLine('[selftest] Received browser sign-in callback; completing exchange...')
+    void Promise.resolve()
+      .then(() => options.complete(token))
+      .then(() => {
+        if (disposed) return
+        if (options.getPhase() === 'waiting') {
+          writeLine(
+            '[selftest] Callback did not match the active sign-in attempt. Copy the latest "Open Lody Desktop" link or start a new sign-in.'
+          )
+          return
+        }
+        options.focusWindow?.()
+      })
+      .catch(() => {
+        /* DesktopLogin publishes structured failure state via onLoginState */
+      })
+  })
+
+  const onLoginState = (state: ElectronLoginState): void => {
+    const key = `${state.attemptId ?? 'none'}:${state.phase}:${state.error ?? ''}`
+    if (key === lastNotifiedKey) return
+    lastNotifiedKey = key
+    if (state.phase === 'waiting') {
+      writeLine(
+        '[selftest] Browser sign-in waiting. In your browser, click "Continue with this account", cancel any prompt to open installed Lody, then right-click "Open Lody Desktop" -> Copy Link, paste it here, and press Enter:'
+      )
+    } else if (state.phase === 'authenticated') {
+      writeLine('[selftest] Browser sign-in succeeded.')
+    } else if (state.phase === 'error') {
+      writeLine(
+        `[selftest] Browser sign-in failed (${state.error ?? 'unknown'}). Start a fresh attempt from the app.`
+      )
+    }
+  }
+
+  const dispose = (): void => {
+    if (disposed) return
+    disposed = true
+    input.off('error', onInputError)
+    rl.close()
+    input.pause()
+  }
+
+  return { onLoginState, dispose }
 }

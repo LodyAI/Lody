@@ -23,7 +23,11 @@ import aquaIcon from '../../resources/app-icons/aqua.png?asset'
 import trayIcon from '../../build/icon-win-transparent.png?asset'
 import { createElectronAppIconService } from './services/app-icon-service'
 import { handleDeepLink, initializeAuthDeepLinks } from './deep-link'
-import { redactNextCloudLoginState } from './services/desktop-login'
+import {
+  attachSelftestAuthCallbackStdin,
+  isSelftestAuthCallbackStdinEnabled,
+  redactNextCloudLoginState
+} from './services/desktop-login'
 import type { DesktopLaunchEvent } from './services/desktop-launch-buffer'
 import { registerLodyProtocolClient } from './protocol-client'
 import { getDesktopCallbackProtocol } from './desktop-channel'
@@ -265,6 +269,7 @@ export function startApplication(
     })
     const nextCloudBuild =
       typeof __LODY_NEXT_CLOUD_BUILD__ !== 'undefined' && __LODY_NEXT_CLOUD_BUILD__ === true
+    let selftestAuthCallbackStdin: ReturnType<typeof attachSelftestAuthCallbackStdin> | null = null
     const authService = new AuthService(
       (state) => {
         // Only redacted lifecycle data goes to diagnostics, never the session.
@@ -273,6 +278,7 @@ export function startApplication(
           phase: state.phase,
           error: state.error
         })
+        selftestAuthCallbackStdin?.onLoginState(state)
         const outgoing = nextCloudBuild ? redactNextCloudLoginState(state) : state
         for (const window of productWindows) {
           if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
@@ -292,6 +298,26 @@ export function startApplication(
       },
       selfhost?.VITE_SITE_URL ? { siteOrigin: selfhost.VITE_SITE_URL } : undefined
     )
+    if (
+      isSelftestAuthCallbackStdinEnabled({
+        isPackaged: app.isPackaged,
+        localPlatform: isLocalPlatform(),
+        env: process.env
+      })
+    ) {
+      selftestAuthCallbackStdin = attachSelftestAuthCallbackStdin({
+        protocols: [
+          getDesktopCallbackProtocol(desktopInstallationProfile),
+          desktopInstallationProfile.desktopProtocol
+        ],
+        getPhase: () => authService.login.getState().phase,
+        complete: (token) => authService.login.complete(token),
+        focusWindow: () => {
+          const window = getPreferredConversationWindow()
+          if (window && !window.isDestroyed()) focusMainWindow(window)
+        }
+      })
+    }
     const storageGuard = createElectronStorageGuard()
     const observeStorageFailure = observeCliStorageWriteFailures(storageGuard)
     let terminalRelay: TerminalRelay
@@ -678,7 +704,10 @@ export function startApplication(
         cancelRequestedRelaunch()
       }
     })
-    app.on('will-quit', relaunchIfRequested)
+    app.on('will-quit', () => {
+      selftestAuthCallbackStdin?.dispose()
+      relaunchIfRequested()
+    })
     app.on('before-quit', (event) => {
       void beforeQuit(event)
     })

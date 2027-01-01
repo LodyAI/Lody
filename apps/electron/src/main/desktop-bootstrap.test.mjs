@@ -232,4 +232,38 @@ void test('preserves local Next and non-Next bootstrap behavior', (t) => {
   assert.equal(normalNightly.paths.get('userData'), join(f.appData, 'Lody Nightly'))
   assert.equal(normalNightly.paths.get('sessionData'), join(f.appData, 'Lody Nightly'))
   assert.equal(normalNightly.logInstalled, true)
+
+  const unpackagedIsolatedNightly = runBootstrap({
+    nextBuild: false,
+    nextCloudBuild: false,
+    localPlatform: false,
+    packaged: false,
+    desktopUserDataName: 'Lody Nightly',
+    home: f.home,
+    appData: f.appData,
+    env: { LODY_ELECTRON_USER_DATA_DIR: f.profile }
+  })
+  assert.equal(unpackagedIsolatedNightly.paths.get('userData'), f.profile)
+  assert.equal(unpackagedIsolatedNightly.paths.get('sessionData'), f.profile)
+  assert.equal(unpackagedIsolatedNightly.logInstalled, true)
+
+  const packagedNightlyIgnoresOverride = runBootstrap({
+    nextBuild: false,
+    nextCloudBuild: false,
+    localPlatform: false,
+    packaged: true,
+    desktopUserDataName: 'Lody Nightly',
+    home: f.home,
+    appData: f.appData,
+    env: { LODY_ELECTRON_USER_DATA_DIR: f.profile }
+  })
+  assert.equal(
+    packagedNightlyIgnoresOverride.paths.get('userData'),
+    join(f.appData, 'Lody Nightly')
+  )
+  assert.equal(
+    packagedNightlyIgnoresOverride.paths.get('sessionData'),
+    join(f.appData, 'Lody Nightly')
+  )
+  assert.equal(packagedNightlyIgnoresOverride.logInstalled, true)
 })
