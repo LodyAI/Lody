@@ -499,6 +499,97 @@ export const CarouselMediaAndRefs: Story = {
   ),
 };
 
+const scheduleCitationsAndMicroDoc = `消费级日程网格 \`ScheduleGrid\`（已确认实框 vs 提议草案虚框 + 自动冲突高亮）、日期区间选择 \`DateRangePicker\`、防伪来源引用 \`Citation\` / \`SourceCard\` 以及 \`Kbd\` / \`AvatarGroup\` / \`Tooltip\` / \`Popover\`：
+
+\`\`\`genui
+const [range, setRange] = useState({ start: '2027-01-05', end: '2027-01-07', days: 3 })
+const [focused, setFocused] = useState('sync')
+<Column gap={14}>
+  <Row justify="between" align="center">
+    <DateRangePicker
+      label="出差窗口"
+      start={range.start}
+      end={range.end}
+      defaultMonth="2027-01"
+      presets={[
+        { label: '3 天紧凑版', start: '2027-01-05', end: '2027-01-07' },
+        { label: '整周驻场', start: '2027-01-04', end: '2027-01-08' }
+      ]}
+      onChange={setRange}
+    />
+    <Row gap={10} align="center">
+      <Tooltip content="参与评审的 4 位协作者">
+        <AvatarGroup max={3} items={[
+          { name: 'Ada Lovelace' },
+          { name: '林晓' },
+          { name: 'Grace Hopper' },
+          { name: 'Ken Thompson' }
+        ]} />
+      </Tooltip>
+      <Popover label="排期假设" title="时区与缓冲假设" description="基于 UTC+8 航班时刻计算">
+        <Text size="small">市内通勤默认预留 45 分钟；虚框代表尚未写入日历的提议草案。</Text>
+        <Row gap={6} align="center">
+          <Text size="xs" muted>快速搜索日程：</Text>
+          <Kbd keys="⌘+K" />
+        </Row>
+      </Popover>
+    </Row>
+  </Row>
+
+  <ScheduleGrid
+    title="东京技术峰会行程推演"
+    subtitle={'当前窗口：' + range.start + ' → ' + range.end + '（共 ' + range.days + ' 天）'}
+    timeZone="UTC+9"
+    startHour={9}
+    endHour={16}
+    now={{ day: 'tue', time: '10:45' }}
+    days={[
+      { key: 'tue', label: '周二', sublabel: '1月5日', today: true },
+      { key: 'wed', label: '周三', sublabel: '1月6日' },
+      { key: 'thu', label: '周四', sublabel: '1月7日' }
+    ]}
+    events={[
+      { id: 'pass', day: 'tue', title: '峰会通行证有效', allDay: true, status: 'confirmed', tone: 'teal' },
+      { id: 'flight', day: 'tue', title: 'NH960 抵达成田', start: '09:30', end: '11:30', location: 'NRT T1', status: 'confirmed' },
+      { id: 'sync', day: 'tue', title: '合作伙伴午餐会', start: '11:00', end: '12:30', location: '丸之内', status: 'proposed' },
+      { id: 'keynote', day: 'wed', title: '主会场架构演讲', start: '10:00', end: '11:30', location: 'Hall A', status: 'confirmed', tone: 'teal' },
+      { id: 'free-wed', day: 'wed', title: '可约时段', start: '13:00', end: '15:00', status: 'free' },
+      { id: 'demo', day: 'thu', title: '路线方案 B（待定）', start: '10:30', end: '12:00', location: '涩谷', status: 'proposed' }
+    ]}
+    selectedId={focused}
+    onSelect={(ev) => setFocused(ev.id)}
+    caption={'当前选中事件 ID：' + focused + '（周二 11:00–11:30 存在航班与午餐会重叠冲突）'}
+  />
+
+  <Grid cols={2} gap={10}>
+    <SourceCard
+      index={1}
+      title="RFC 9110: HTTP Semantics"
+      href="https://www.rfc-editor.org/rfc/rfc9110"
+      source="IETF"
+      meta="Std 97"
+      badge="Verified"
+      tone="success"
+      snippet="Defines core HTTP request, response, caching, and content-negotiation semantics."
+      image="${SAMPLE_PREVIEW_A}"
+    />
+    <SourceCard
+      index={2}
+      title="Narita Express Timetable & Transfer Guide"
+      href="https://www.jreast.co.jp/multi/en/nex/"
+      meta="53 min to Tokyo Stn"
+      snippet="Direct express service every 30 minutes from Narita Terminal 1 to Tokyo Station."
+      image="${SAMPLE_PREVIEW_B}"
+    />
+  </Grid>
+</Column>
+\`\`\``;
+
+export const ScheduleCitationsAndMicro: Story = {
+  args: { code: scheduleCitationsAndMicroDoc },
+  render: () => <MarkdownRenderer text={scheduleCitationsAndMicroDoc} />,
+};
+
 /** Widgets that size themselves from the viewport, and ones that are shorter than the default. */
 const htmlSizingDocs = [
   '<title>Short</title><div style="height:150px">Short content</div>',

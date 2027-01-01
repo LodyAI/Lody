@@ -234,6 +234,10 @@ function evalUiValue(value: UiValue, ctx: RenderContext): unknown {
 }
 
 function wrapPropValue(value: unknown, ctx: RenderContext): unknown {
+  if (isEvaluatedElement(value)) return renderDynamicValue(value, ctx, 'prop');
+  if (Array.isArray(value) && value.some(containsEvaluatedElement)) {
+    return renderDynamicValue(value, ctx, 'prop');
+  }
   if (!isInterpretedFunction(value)) return value;
   return (...args: unknown[]) => {
     try {

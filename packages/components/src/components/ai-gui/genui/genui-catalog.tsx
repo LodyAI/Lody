@@ -51,6 +51,16 @@ import {
   GenuiTodayRef,
 } from './genui-content';
 import {
+  GenuiAvatar,
+  GenuiAvatarGroup,
+  GenuiCitation,
+  GenuiKbd,
+  GenuiPopover,
+  GenuiSourceCard,
+  GenuiTooltip,
+} from './genui-entities';
+import { GenuiDateRangePicker, GenuiScheduleGrid } from './genui-schedule';
+import {
   GenuiBarChart,
   GenuiFlow,
   GenuiFlowArrow,
@@ -2418,6 +2428,15 @@ export const GENUI_CATALOG: Record<string, GenuiRenderer> = {
   RadioGroup: (props) => <GenuiRadioGroup {...props} />,
   Radio: (props) => <GenuiRadio {...props} />,
   Slider: (props) => <GenuiSlider {...props} />,
+  DateRangePicker: (props) => <GenuiDateRangePicker {...props} />,
+  ScheduleGrid: (props) => <GenuiScheduleGrid {...props} />,
+  Citation: (props) => <GenuiCitation {...props} />,
+  SourceCard: (props) => <GenuiSourceCard {...props} />,
+  Kbd: (props) => <GenuiKbd {...props} />,
+  Avatar: (props) => <GenuiAvatar {...props} />,
+  AvatarGroup: (props) => <GenuiAvatarGroup {...props} />,
+  Tooltip: (props) => <GenuiTooltip {...props} />,
+  Popover: (props) => <GenuiPopover {...props} />,
   Mock: (props) => <GenuiMock {...props} />,
   'Mock:Col': mockTag('col'),
   'Mock:Row': mockTag('row'),
@@ -2472,6 +2491,9 @@ export const GENUI_INLINE_LEAF_TAGS: ReadonlySet<string> = new Set([
   'FileRef',
   'SessionRef',
   'TodayRef',
+  'Citation',
+  'Kbd',
+  'Avatar',
 ]);
 
 /**

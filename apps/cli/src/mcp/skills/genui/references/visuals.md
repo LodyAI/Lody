@@ -110,6 +110,59 @@ interface TimelineProps {
 }
 ```
 
+## `ScheduleGrid`
+
+Day or multi-day hour-axis calendar distinguishing `confirmed` events (solid fill + accent bar) from `proposed` drafts (dashed border + `Proposed` badge), packing concurrent events side-by-side and flagging overlapping non-`free` intervals with a `Conflict` badge when `detectConflicts !== false`.
+
+```ts
+interface ScheduleDayColumn {
+  key?: string;
+  label: string;
+  sublabel?: string; // e.g. 'Jan 2'
+  date?: string; // 'YYYY-MM-DD'
+  today?: boolean;
+}
+
+interface ScheduleEventItem {
+  id?: string;
+  day?: string | number; // matches ScheduleDayColumn.key / date / label, or 0-based column index
+  date?: string; // alias for day matching
+  title: string;
+  start?: string | number; // '09:30', '2:30pm', or decimal hour 9.5 (omitted when allDay: true)
+  end?: string | number; // '11:00' or decimal hour 11
+  allDay?: boolean;
+  status?: 'confirmed' | 'proposed' | 'conflict' | 'blocked' | 'free'; // default 'confirmed' ('draft'/'tentative' -> 'proposed')
+  location?: string;
+  meta?: string; // e.g. travel ETA, room, attendees
+  tone?: SeriesTone;
+}
+
+interface ScheduleGridProps {
+  days?: Array<string | ScheduleDayColumn>; // derived from events[].day / date when omitted
+  events: ScheduleEventItem[];
+  timeZone?: string; // displayed in top-left axis corner, e.g. 'UTC+8'
+  startHour?: number; // 0..23 (auto-expands if an event starts earlier)
+  endHour?: number; // 1..24 (auto-expands if an event ends later)
+  hourHeight?: number; // px per hour, clamped 36..96, default 48
+  now?: string | number | { day?: string | number; time: string | number }; // current-time line
+  detectConflicts?: boolean; // default true
+  selectedId?: string;
+  onSelect?: (event: {
+    id: string;
+    title: string;
+    day: string;
+    start?: string;
+    end?: string;
+    allDay?: true;
+    status: string;
+  }) => void;
+  title?: string;
+  subtitle?: string;
+  caption?: string;
+  span?: number;
+}
+```
+
 ## `Flow`, `Flow:Node`, `Flow:Arrow`, `Flow:Split`
 
 Vertical step chains and orthogonal 1–2 level branches (use ```` ```mermaid ```` for arbitrary graphs with cycles or cross-edges).
@@ -162,4 +215,4 @@ Nesting structure:
 
 ## Literal-Prop Inline Tags in Markdown
 
-`<Badge>`, `<Icon>`, `<Progress>`, `<FileRef>`, `<SessionRef>`, `<TodayRef>`, `<Mock>` (`Mock:*`), and `<svg>` may appear directly in ordinary Markdown prose or single-line GFM table cells when every attribute is a static literal (string, number, boolean — no `{expr}` bindings or event callbacks).
+`<Badge>`, `<Icon>`, `<Progress>`, `<Kbd>`, `<Avatar>`, `<Citation>`, `<FileRef>`, `<SessionRef>`, `<TodayRef>`, `<Mock>` (`Mock:*`), and `<svg>` may appear directly in ordinary Markdown prose or single-line GFM table cells when every attribute is a static literal (string, number, boolean — no `{expr}` bindings or event callbacks).

@@ -119,6 +119,31 @@ interface TextareaProps {
 }
 ```
 
+## `DateRangePicker`
+Controlled ISO (`YYYY-MM-DD`) date and range selector using UTC calendar math (first click sets `start = end`, second click completes the ordered `{ start, end, days }` range):
+```ts
+interface DateRangeValue {
+  start: string; // 'YYYY-MM-DD'
+  end: string; // 'YYYY-MM-DD' (>= start)
+  days: number; // inclusive day count (>= 1)
+}
+
+interface DateRangePickerProps {
+  start?: string; // 'YYYY-MM-DD' (alias: value)
+  end?: string; // 'YYYY-MM-DD'
+  onChange?: (next: DateRangeValue) => void;
+  min?: string; // 'YYYY-MM-DD' lower bound
+  max?: string; // 'YYYY-MM-DD' upper bound
+  label?: string;
+  placeholder?: string;
+  presets?: Array<{ label: string; start: string; end: string }>;
+  defaultMonth?: string; // 'YYYY-MM'
+  inline?: boolean; // default false (Popover trigger); true mounts month grid inline
+  disabled?: boolean;
+  span?: number;
+}
+```
+
 ## `Button`
 ```ts
 interface ButtonProps {

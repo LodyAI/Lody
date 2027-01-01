@@ -117,6 +117,86 @@ interface TodayRefProps {
 }
 ```
 
+## Grounded Citations & External Entity Cards (`Citation`, `SourceCard`)
+
+`Citation` works inside ```` ```genui ```` fences and as a literal-prop inline tag in ordinary Markdown prose and GFM table cells. `SourceCard` automatically derives the leading domain label from `href` so displayed hostnames cannot spoof another origin, and validates `image` under the same `Image` safety and readonly-share boundaries:
+
+```ts
+interface CitationProps {
+  href?: string; // explicit https:// or http:// URL (degrades to inert <span> when omitted/invalid)
+  index?: number | string; // e.g. 1, 'A'
+  label?: string; // defaults to clean hostname of href; overridden by plain-text children
+  title?: string; // optional full source title shown in hover/focus tooltip
+  children?: string;
+}
+
+interface SourceCardProps {
+  title: string;
+  href?: string; // explicit https:// or http:// URL; renders native <a target="_blank"> unless onClick is set
+  source?: string; // publisher/repository qualifier (appended after parsed hostname when href is set)
+  snippet?: string; // alias: description (2-line clamped excerpt)
+  image?: string; // safe image URL or base64 data:image/* thumbnail
+  index?: number | string; // citation number badge matching <Citation index={...} />
+  meta?: string; // alias: publishedAt (e.g. '2026-11', '$249 · In stock')
+  badge?: string;
+  tone?: 'neutral' | 'accent' | 'success' | 'warning' | 'danger';
+  onClick?: () => void;
+  span?: number;
+}
+```
+
+## Avatars, Keycaps & Floating Disclosures (`Avatar`, `AvatarGroup`, `Kbd`, `Tooltip`, `Popover`)
+
+`Avatar` and `Kbd` also work as literal-prop inline tags in ordinary Markdown prose and GFM table cells.
+
+```ts
+type AvatarSize = 'mini' | 'small' | 'medium' | 'large' | 'xlarge';
+
+interface AvatarProps {
+  name?: string; // derives 1–2 grapheme initials when fallback is omitted
+  src?: string; // safe image URL; omitted automatically in readonly shares to show initials
+  fallback?: string; // explicit 1–3 char override
+  alt?: string;
+  size?: AvatarSize; // default 'small'
+  shape?: 'circle' | 'tile'; // default 'circle' ('tile' for repos/workspaces/products)
+}
+
+interface AvatarGroupProps {
+  items?: Array<string | { id?: string; name?: string; src?: string; fallback?: string; shape?: 'circle' | 'tile' }>;
+  max?: number; // default 5; renders '+N' overflow counter for remaining items
+  size?: AvatarSize; // default 'small'
+  shape?: 'circle' | 'tile';
+  children?: ReactNode; // <Avatar> elements when items is omitted
+}
+
+interface KbdProps {
+  keys?: string[] | string; // e.g. ['⌘', 'Shift', 'P'] or '⌘+K'
+  size?: 'small' | 'medium'; // default 'small'
+  children?: string; // e.g. <Kbd>Esc</Kbd> or <Kbd>⌘+K</Kbd>
+}
+
+interface TooltipProps {
+  content: ReactNode; // string or catalog JSX shown on hover/focus
+  side?: 'top' | 'bottom' | 'left' | 'right'; // default 'top'
+  align?: 'start' | 'center' | 'end'; // default 'center'
+  children: ReactNode; // trigger text or catalog element
+}
+
+interface PopoverProps {
+  label?: string; // default @lody/ui Button trigger label when trigger is omitted
+  trigger?: ReactNode; // optional custom catalog JSX trigger element
+  title?: string;
+  description?: string;
+  variant?: 'secondary' | 'ghost' | 'primary' | 'destructive' | 'link'; // default 'secondary'
+  size?: 'mini' | 'small' | 'medium' | 'large'; // default 'small'
+  side?: 'top' | 'bottom' | 'left' | 'right'; // default 'bottom'
+  align?: 'start' | 'center' | 'end'; // default 'start'
+  width?: SafeLength;
+  maxWidth?: SafeLength; // default 340
+  children: ReactNode; // floating panel body
+}
+```
+
 ## Compound Data & Disclosure Components
 
 ### `Table`, `Table:Row`, `Table:Cell`

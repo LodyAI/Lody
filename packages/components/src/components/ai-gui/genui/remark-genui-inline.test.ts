@@ -148,18 +148,18 @@ describe('remarkGenuiInline', () => {
     ).toHaveLength(0);
   });
 
-  it('rewrites inline FileRef, SessionRef, and TodayRef chips with literal props in prose and GFM tables', () => {
+  it('rewrites inline FileRef, SessionRef, TodayRef, Citation, Kbd, and Avatar tags with literal props in prose and GFM tables', () => {
     const md = [
-      'Check <FileRef path="src/app.ts" line={42} endLine={50} /> and <SessionRef id="sess-1">Audit</SessionRef>.',
+      'Check <FileRef path="src/app.ts" line={42} endLine={50} />, <SessionRef id="sess-1">Audit</SessionRef>, press <Kbd keys="⌘+K" />, and cite <Citation index={1} href="https://rfc-editor.org/rfc/rfc9110" label="RFC 9110" />.',
       '',
-      '| Item | Target |',
+      '| Owner | Target |',
       '|---|---|',
-      '| Plan | <TodayRef date="2027-01-01" focus="day" /> |',
-      '| Dynamic | <FileRef path={dynamicPath} /> |',
+      '| <Avatar name="Ada Lovelace" size="mini" /> | <TodayRef date="2027-01-01" focus="day" /> |',
+      '| <Citation href={dynamicHref} label="Skip" /> | <FileRef path={dynamicPath} /> |',
     ].join('\n');
     const tree = run(md);
     const nodes = collect(tree, 'genuiInline');
-    expect(nodes).toHaveLength(3);
+    expect(nodes).toHaveLength(6);
     expect(
       nodes.map((node) => ({
         tag: node.data?.hProperties?.['dataGenuiTag'],
@@ -168,6 +168,12 @@ describe('remarkGenuiInline', () => {
     ).toEqual([
       { tag: 'FileRef', props: { path: 'src/app.ts', line: 42, endLine: 50 } },
       { tag: 'SessionRef', props: { id: 'sess-1', children: 'Audit' } },
+      { tag: 'Kbd', props: { keys: '⌘+K' } },
+      {
+        tag: 'Citation',
+        props: { index: 1, href: 'https://rfc-editor.org/rfc/rfc9110', label: 'RFC 9110' },
+      },
+      { tag: 'Avatar', props: { name: 'Ada Lovelace', size: 'mini' } },
       { tag: 'TodayRef', props: { date: '2027-01-01', focus: 'day' } },
     ]);
   });

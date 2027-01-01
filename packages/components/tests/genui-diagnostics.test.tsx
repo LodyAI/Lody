@@ -1411,4 +1411,63 @@ describe('genui-html sandboxed escape hatch', () => {
     expect(container!.querySelectorAll('iframe')).toHaveLength(2);
     expect(container!.querySelectorAll('[data-lody-genui-html-paused]')).toHaveLength(1);
   });
+
+  it('commits ordered DateRangePicker selections, dispatches ScheduleGrid event clicks, and renders JSX prop triggers', async () => {
+    const tracker = createGenuiStateTracker();
+    const store = createGenuiSurfaceStateStore();
+    const code = `const [trip, setTrip] = useState({ start: '2027-01-02', end: '2027-01-03', days: 2 })
+const [pickedEvent, setPickedEvent] = useState('none')
+<Column gap={10}>
+  <DateRangePicker inline start={trip.start} end={trip.end} defaultMonth="2027-01" onChange={setTrip} />
+  <ScheduleGrid
+    days={[{ key: 'sat', label: 'Sat Jan 2' }]}
+    events={[
+      { id: 'flight', day: 'sat', title: 'Flight Arrival', start: '10:00', end: '11:30', status: 'confirmed' },
+      { id: 'hotel', day: 'sat', title: 'Early Check-in', start: '11:00', end: '12:00', status: 'proposed' }
+    ]}
+    selectedId={pickedEvent}
+    onSelect={(ev) => setPickedEvent(ev.id + ':' + ev.status)}
+  />
+  <Popover trigger={<Badge tone="neutral">Trigger Badge</Badge>} title="Range Debug">
+    <Text>{trip.start}..{trip.end} ({trip.days}d) / {pickedEvent}</Text>
+  </Popover>
+</Column>`;
+
+    await act(async () => {
+      root!.render(
+        createElement(
+          GenuiStateContext.Provider,
+          { value: tracker.record },
+          withTestI18n(
+            createElement(GenuiSurface, { code, surfaceId: 'schedule@1', stateStore: store }),
+            testI18n
+          )
+        )
+      );
+    });
+
+    // Click end date first (Jan 9), then earlier start date (Jan 6) -> normalizes to 2027-01-06..2027-01-09 (4 days)
+    const jan9 = container!.querySelector<HTMLButtonElement>('[data-genui-date-cell="2027-01-09"]');
+    const jan6 = container!.querySelector<HTMLButtonElement>('[data-genui-date-cell="2027-01-06"]');
+    expect(jan9).not.toBeNull();
+    expect(jan6).not.toBeNull();
+    await act(async () => jan9!.click());
+    await act(async () => jan6!.click());
+
+    // Click the overlapping proposed event -> status reports 'conflict'
+    const hotelBtn = container!.querySelector<HTMLButtonElement>(
+      '[data-genui-schedule-event="hotel"]'
+    );
+    expect(hotelBtn).not.toBeNull();
+    expect(hotelBtn!.getAttribute('data-genui-schedule-status')).toBe('conflict');
+    await act(async () => hotelBtn!.click());
+
+    // JSX passed in `trigger={<Badge>...}` rendered inside the Popover trigger button
+    const popTrigger = container!.querySelector<HTMLButtonElement>('[data-genui-popover-trigger]');
+    expect(popTrigger?.textContent).toContain('Trigger Badge');
+
+    const note = tracker.formatNote() ?? '';
+    expect(note).toContain('"trip":{"start":"2027-01-06","end":"2027-01-09","days":4}');
+    expect(note).toContain('"pickedEvent":"hotel:conflict"');
+  });
 });

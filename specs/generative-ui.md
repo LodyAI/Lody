@@ -30,7 +30,8 @@ theme already in place.
   close, children stream into open elements, and the truncated tail waits
   offscreen — only closed constructs ever land.
 - **Inline tags**: presentational catalog tags (`GENUI_INLINE_TAGS`: leaf tags
-  `Icon`, `Badge`, `Progress`, `FileRef`, `SessionRef`, and `TodayRef`, plus
+  `Icon`, `Badge`, `Progress`, `Kbd`, `Avatar`, `Citation`, `FileRef`,
+  `SessionRef`, and `TodayRef`, plus
   static visual subtrees `Mock` / `Mock:*` and `svg` / SVG primitives) may also
   appear directly in ordinary Markdown — inside a sentence or a GFM table cell —
   with literal props (strings, numbers, booleans) and static children only; runtime
@@ -58,15 +59,19 @@ theme already in place.
   scrolling, positioning, allowlisted `transform`/`transition`, and
   `onClick`/`onMouseEnter` props, controlled `Image` with safe-scheme/share-readonly
   enforcement and zoomable lightbox or custom `onClick`, workspace reference
-  chips `FileRef`/`SessionRef`/`TodayRef`, `Text` (with `inline`) / `Span`, `List` /
+  chips `FileRef`/`SessionRef`/`TodayRef`, grounded external citation & entity
+  primitives `Citation`/`SourceCard` with anti-spoofing host derivation,
+  `Avatar`/`AvatarGroup`, `Kbd`, floating `Tooltip`/`Popover`, `Text` (with `inline`) / `Span`, `List` /
   `List:Item`, `Code`, `CodeBlock`, `Diff`, `Link`, `Progress`, `Alert`, `Tabs`,
   `Accordion`, `Table`, `SegmentedControl`, `RadioGroup`/`Radio`, `Select`,
   `Slider`, `NumberField`, `Input` (with Enter `onSubmit`), `Textarea`,
-  `Checkbox`, `Switch`, `Button`), sharing a uniform
+  `DateRangePicker`, `Checkbox`, `Switch`, `Button`), sharing a uniform
   controlled contract (`value`/`checked`, `onChange`, `options`, with legacy
   `onValueChange`/`onCheckedChange`/`items` accepted for historical messages).
   Zero-coordinate explanatory visuals (`Chart` for interactive `bar`/`line`/`pie`
-  with hover readout and `onSelect`, `Stat`, `BarChart`, `Timeline`, and `Flow`
+  with hover readout and `onSelect`, `Stat`, `BarChart`, `Timeline`, day/week
+  time-axis `ScheduleGrid` with confirmed-vs-proposed distinction and overlap
+  conflict detection, and `Flow`
   / `Flow:Node` / `Flow:Arrow` / `Flow:Split`) let the model declare metrics,
   data series, comparisons, schedules, and structured flows while the host
   computes alignment, axis ticks, and theme-aware tones. An SVG family (`svg`,

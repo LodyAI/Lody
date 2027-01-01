@@ -24,7 +24,7 @@ Agent 用声明式的、有状态的 UI 嵌入 Markdown 来回答，超越了 `h
   开标签闭合时出现，子节点流入开元素中，被截断的尾部在屏外等待——只有闭合的构造
   才会落地。
 - **内联标签**：展示型目录标签（`GENUI_INLINE_TAGS`：叶子标签 `Icon`、`Badge`、
-  `Progress`、`FileRef`、`SessionRef`、`TodayRef`，以及静态视觉子树 `Mock` /
+  `Progress`、`Kbd`、`Avatar`、`Citation`、`FileRef`、`SessionRef`、`TodayRef`，以及静态视觉子树 `Mock` /
   `Mock:*` 与 `svg` / SVG 原语）也可以直接出现在普通 Markdown 里——句子中或 GFM
   表格单元格里——仅允许字面量 prop（字符串、数字、布尔值）和静态子节点；运行时表达
   式、事件、状态或不在允许名单里的标签会让这段标记保持原样。一个 remark pass（`remarkGenuiInline`）把符合条件的节点
@@ -44,12 +44,13 @@ Agent 用声明式的、有状态的 UI 嵌入 Markdown 来回答，超越了 `h
   控件标签包装 `@lody/ui` 基元（`Card`、响应式 `Grid`、横向吸附轮播 `Carousel`、支持完整安全尺寸/背景/圆角/
   边框/裁剪/滚动/定位、白名单 `transform`/`transition` 与 `onClick`/`onMouseEnter` 的低粒度 `Box`/`Row`/`Column`、
   遵循安全协议与只读分享边界并支持缩放预览或自定义 `onClick` 的受控 `Image`、工作区对象引用胶囊 `FileRef`/`SessionRef`/`TodayRef`、
+  自动校验来源域名防止伪造的外部引用胶囊与实体卡 `Citation`/`SourceCard`、`Avatar`/`AvatarGroup`、`Kbd`、局部浮层 `Tooltip`/`Popover`、
   `Text`（支持 `inline`）/`Span`、`List`/`List:Item`、`Code`、`CodeBlock`、`Diff`、`Link`、`Progress`、`Alert`、`Tabs`、`Accordion`、
   `Table`、`SegmentedControl`、`RadioGroup`/`Radio`、`Select`、`Slider`、`NumberField`、`Input`（支持回车 `onSubmit`）、
-  `Textarea`、`Checkbox`、`Switch`、`Button`），共享统一的受控契约（`value`/`checked`、
+  `Textarea`、`DateRangePicker`、`Checkbox`、`Switch`、`Button`），共享统一的受控契约（`value`/`checked`、
   `onChange`、`options`，并静默兼容历史消息中的 `onValueChange`/`onCheckedChange`/`items`）。
   零坐标解释性视觉原语（带 hover 读数与 `onSelect` 的 `Chart`、`Stat`、`BarChart`、
-  `Timeline`，以及 `Flow` / `Flow:Node` / `Flow:Arrow` / `Flow:Split`）让模型只需声明
+  `Timeline`、区分已确认日程与提议草案并自动检测时段重叠冲突的日/周网格 `ScheduleGrid`，以及 `Flow` / `Flow:Node` / `Flow:Arrow` / `Flow:Split`）让模型只需声明
   指标、数据序列、对比、排期与结构化流程，由宿主计算对齐、坐标轴刻度与主题语义色。
   SVG 族（`svg`、`defs`/`linearGradient`/`radialGradient`/`stop`/`clipPath`/`marker`、
   基础图形、`svg:text`）放行固定白名单——几何、绘制、严格本地 `url(#id)` 引用、图形级

@@ -5,6 +5,15 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { SessionReadonlyContext } from '../session-readonly-context';
 import { GENUI_CATALOG, resolveIcon } from './genui-catalog';
+import { deriveAvatarInitials, parseSafeExternalHttpUrl, splitKbdKeys } from './genui-entities';
+import {
+  buildCalendarMonthCells,
+  computeScheduleDayLayout,
+  diffIsoDaysInclusive,
+  parseIsoDateParts,
+  parseScheduleTimeMinutes,
+  type NormalizedScheduleEvent,
+} from './genui-schedule';
 import { GenuiSurface } from './genui-surface';
 
 describe('resolveIcon', () => {
@@ -675,5 +684,118 @@ const [txt, setTxt] = useState('notes')
     expect(readonlyHtml).toContain('<span data-genui-file-ref=');
     expect(readonlyHtml).toContain('<span data-genui-session-ref=');
     expect(readonlyHtml).toContain('<span data-genui-today-ref=');
+  });
+
+  it('packs overlapping ScheduleGrid events into lanes, flags non-free conflicts, and validates UTC ISO dates', () => {
+    expect(parseScheduleTimeMinutes('09:30')).toBe(570);
+    expect(parseScheduleTimeMinutes('2:30pm')).toBe(870);
+    expect(parseScheduleTimeMinutes('12am')).toBe(0);
+    expect(parseScheduleTimeMinutes(10.5)).toBe(630);
+    expect(parseScheduleTimeMinutes('25:00')).toBeNull();
+    expect(parseScheduleTimeMinutes('13pm')).toBeNull();
+
+    const makeEvent = (
+      id: string,
+      startMin: number,
+      endMin: number,
+      status: NormalizedScheduleEvent['status'] = 'confirmed'
+    ): NormalizedScheduleEvent => ({
+      id,
+      dayIndex: 0,
+      dayKey: 'Mon',
+      title: id,
+      allDay: false,
+      startMin,
+      endMin,
+      startLabel: '',
+      endLabel: '',
+      status,
+      conflict: false,
+      tone: 'accent',
+    });
+
+    const laidOut = computeScheduleDayLayout([
+      makeEvent('a', 9 * 60, 10 * 60 + 30, 'confirmed'),
+      makeEvent('b', 10 * 60, 11 * 60, 'proposed'),
+      makeEvent('freeSlot', 10 * 60, 12 * 60, 'free'),
+      makeEvent('c', 13 * 60, 14 * 60, 'confirmed'),
+    ]);
+    const byId = Object.fromEntries(laidOut.map((ev) => [ev.id, ev]));
+    // 'a' and 'b' overlap and are non-free -> both conflict, packed across lanes.
+    expect(byId.a.conflict).toBe(true);
+    expect(byId.b.conflict).toBe(true);
+    // 'freeSlot' overlaps in time for lane packing (3 lanes in cluster 1), but never triggers conflict.
+    expect(byId.freeSlot.conflict).toBe(false);
+    expect(byId.a.laneCount).toBe(3);
+    expect(new Set([byId.a.lane, byId.b.lane, byId.freeSlot.lane]).size).toBe(3);
+    // 'c' starts after cluster 1 ends -> resets to 1 lane and has no conflict.
+    expect(byId.c.lane).toBe(0);
+    expect(byId.c.laneCount).toBe(1);
+    expect(byId.c.conflict).toBe(false);
+
+    // Leap-year and cross-year UTC date math
+    expect(parseIsoDateParts('2027-02-29')).toBeNull();
+    expect(parseIsoDateParts('2028-02-29')?.iso).toBe('2028-02-29');
+    expect(diffIsoDaysInclusive('2026-12-30', '2027-01-02')).toBe(4);
+    const jan2027 = buildCalendarMonthCells(2027, 1);
+    // 2027-01-01 is a Friday -> 4 leading Dec 2026 days (Mon Dec 28 .. Thu Dec 31)
+    expect(jan2027[0]).toEqual({ iso: '2026-12-28', day: 28, inMonth: false });
+    expect(jan2027[4]).toEqual({ iso: '2027-01-01', day: 1, inMonth: true });
+    expect(jan2027).toHaveLength(35);
+  });
+
+  it('prevents SourceCard domain spoofing, strips unsafe URLs/readonly avatars, and parses Kbd/Avatar helpers', () => {
+    expect(parseSafeExternalHttpUrl('https://www.rfc-editor.org/rfc/rfc9110')).toEqual({
+      href: 'https://www.rfc-editor.org/rfc/rfc9110',
+      host: 'www.rfc-editor.org',
+      cleanDomain: 'rfc-editor.org',
+    });
+    expect(parseSafeExternalHttpUrl('javascript:alert(1)')).toBeNull();
+    expect(parseSafeExternalHttpUrl('https://user:secret@evil.example/a')).toBeNull();
+    expect(deriveAvatarInitials('Ada Lovelace')).toBe('AL');
+    expect(deriveAvatarInitials('@code-reviewer')).toBe('CR');
+    expect(deriveAvatarInitials('林晓')).toBe('林');
+    expect(splitKbdKeys('⌘+Shift+P', '')).toEqual(['⌘', 'Shift', 'P']);
+    expect(splitKbdKeys(undefined, '+')).toEqual(['+']);
+
+    const code = `<Column gap={8}>
+  <SourceCard
+    index={1}
+    title="HTTP Semantics"
+    href="https://www.Editor-Actual.example/rfc9110"
+    source="github.com"
+    image="https://cdn.example.com/thumb.png"
+    snippet="Authoritative specification"
+  />
+  <Citation index={2} href="javascript:alert(1)" label="Unsafe ref" />
+  <AvatarGroup max={2} items={[
+    { name: 'Ada Lovelace', src: 'https://cdn.example.com/ada.png' },
+    { name: '林晓' },
+    { name: 'Grace Hopper' }
+  ]} />
+  <Kbd keys="⌘+K" />
+</Column>`;
+
+    const liveHtml = renderToStaticMarkup(createElement(GenuiSurface, { code }));
+    // Real parsed host always leads even when `source` names a different domain.
+    expect(liveHtml).toContain('editor-actual.example · github.com');
+    expect(liveHtml).toContain('src="https://cdn.example.com/thumb.png"');
+    expect(liveHtml).toContain('data-genui-citation="inert"');
+    expect(liveHtml).not.toContain('javascript:alert');
+    expect(liveHtml).toContain('data-genui-avatar-overflow="1"');
+    expect(liveHtml).toContain('+1');
+    expect(liveHtml).not.toContain('data-genui-error');
+
+    const readonlyHtml = renderToStaticMarkup(
+      createElement(
+        SessionReadonlyContext.Provider,
+        { value: { renderImage: () => null, renderFiles: () => null } },
+        createElement(GenuiSurface, { code })
+      )
+    );
+    expect(readonlyHtml).not.toContain('src="https://cdn.example.com/thumb.png"');
+    expect(readonlyHtml).not.toContain('src="https://cdn.example.com/ada.png"');
+    expect(readonlyHtml).toContain('AL');
+    expect(readonlyHtml).toContain('林');
   });
 });
