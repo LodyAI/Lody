@@ -1,0 +1,16 @@
+{
+  "syncCommit": "39470aabb5d078796dfcc380588dfb3eb5b6be74",
+  "sources": {
+    "apps/cli/src/session/roost-dispatch-index.ts": "f57069ff6c2515afa1a355a5e3e67e2a1bbc63488872704046f17a3d5cde4584",
+    "apps/cli/src/session/roost-node-session.ts": "ffeb3ce60168602b4438805aa523bf2532b5ef4fcbc0fd9962b3e29e2865b14f",
+    "apps/cli/src/session/session-execution-service.ts": "22642585ff921d3889e824f7d04f3b7730707236d2358d964d2d9b0f939be932",
+    "apps/cli/src/session/session-backend.ts": "18b3db6d3991f89257fb0486dd308ed84da6f5807e90d868cbe0a509fd8056d7",
+    "apps/cli/src/session/roost-session-backend.ts": "cdf7edec39376a82ad432d2519cfd86c18ce52f6a49c27f1b837f64efe0b56bf",
+    "apps/cli/src/session/roost-history-generation.ts": "2f5c9500470b62fe5702e6a30b8399573966cba2d7f0e1d8d59a87413be0f88c",
+    "apps/cli/src/session/session-dispatch-history.ts": "91da457ad73d615829d4f2941d566d17747cea3e48e77620effedb970d962c1e",
+    "packages/shared/src/session-data/history-actions.ts": "54d76df6e1b35e6892f2d0f1c483e2a3bc86640839e491c2669883b3ca5822e3",
+    "apps/cli/tests/roost-session-backend-contract-queries-part-2.test.ts": "636234e769b7075f41530865f492369bd27a93ee767af873b695374e1d7a5aba",
+    "apps/cli/tests/session-execution-service-helpers.ts": "bdd0def33a4f6691d41df9f99cea6e71ee83d064d313e407bf6502923684034b",
+    "apps/cli/tests/roost-session-backend-test-helpers.ts": "2ea50b768dda801fc33922cd84427dabcb90f82a945dd426d5c02be8f891bb7d"
+  }
+}
