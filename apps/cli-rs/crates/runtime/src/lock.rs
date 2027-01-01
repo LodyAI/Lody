@@ -445,6 +445,15 @@ fn detect_active_external_daemon(data_dir: &Path, locks_dir: &Path) -> Option<Da
         ));
     }
 
+    if let Some(worker_lease) = find_active_legacy_node_worker_lease(data_dir) {
+        let holder = read_daemon_json_metadata(data_dir);
+        return Some(build_external_daemon_conflict(
+            &worker_lease,
+            "active Node CLI worker lease",
+            holder,
+        ));
+    }
+
     if let Some(holder) = read_daemon_json_metadata(data_dir)
         && let Some(pipe_path) = holder.pipe_path.as_deref()
         && is_live_daemon_endpoint(pipe_path)
@@ -456,6 +465,124 @@ fn detect_active_external_daemon(data_dir: &Path, locks_dir: &Path) -> Option<Da
         ));
     }
 
+    None
+}
+
+#[cfg(unix)]
+fn find_active_legacy_node_worker_lease(data_dir: &Path) -> Option<PathBuf> {
+    use sha2::{Digest as _, Sha256};
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
+
+    let run_dir = data_dir.join("run");
+    let mut candidates = vec![
+        run_dir.join("lody-worker.sock"),
+        run_dir.join("lody-local-worker.sock"),
+        run_dir.join("w.sock"),
+    ];
+
+    // Match `packages/shared/src/node/local-socket-paths.ts` short-dir fallback for deep data dirs.
+    let normalized: PathBuf = data_dir.components().collect();
+    let digest = Sha256::digest(normalized.as_os_str().as_encoded_bytes());
+    let leaf = format!("ld-{}", hex::encode(&digest[..6]));
+    let uid = rustix::process::geteuid().as_raw();
+    let is_owned_dir = |dir: &Path, strict_private: bool| -> bool {
+        if !dir.is_absolute()
+            || dir
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return false;
+        }
+        let normalized_dir: PathBuf = dir.components().collect();
+        let Ok(meta) = fs::symlink_metadata(&normalized_dir) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != uid {
+            return false;
+        }
+        let mode = meta.permissions().mode() & 0o777;
+        if strict_private {
+            mode & 0o077 == 0
+        } else {
+            mode & 0o022 == 0
+        }
+    };
+
+    for root in [lody_env::xdg_runtime_dir(), Some(std::env::temp_dir())]
+        .into_iter()
+        .flatten()
+    {
+        if is_owned_dir(&root, true) {
+            let short_dir = root.join(&leaf);
+            if is_owned_dir(&short_dir, true) {
+                candidates.push(short_dir.join("w.sock"));
+            }
+        }
+    }
+    if let Some(home) = lody_env::home_dir()
+        && is_owned_dir(&home, false)
+    {
+        let base = home.join(".lody-run");
+        if is_owned_dir(&base, true) {
+            let short_dir = base.join(&leaf);
+            if is_owned_dir(&short_dir, true) {
+                candidates.push(short_dir.join("w.sock"));
+            }
+        }
+    }
+
+    for candidate in candidates {
+        let Ok(meta) = fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if !meta.file_type().is_socket() {
+            continue;
+        }
+        match std::os::unix::net::UnixStream::connect(&candidate) {
+            Ok(_) => return Some(candidate),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                ) =>
+            {
+                continue;
+            }
+            // Fail closed on permission denied or transient socket backpressure.
+            Err(_) => return Some(candidate),
+        }
+    }
+
+    None
+}
+
+#[cfg(windows)]
+fn find_active_legacy_node_worker_lease(data_dir: &Path) -> Option<PathBuf> {
+    use sha2::{Digest as _, Sha256};
+
+    let host_env = lody_env::HostEnv::from_process().ok()?;
+    let user_suffix = hex::encode(Sha256::digest(
+        host_env.windows_host_pipe_identity().as_bytes(),
+    ));
+    let user_suffix_short = &user_suffix[..16];
+    let resolved_dir = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let dir_str = resolved_dir.to_string_lossy();
+    let dir_str = dir_str.strip_prefix(r"\\?\").unwrap_or(&dir_str);
+    let pipe_suffix = hex::encode(Sha256::digest(
+        format!("{user_suffix_short}:{dir_str}").as_bytes(),
+    ));
+    let pipe_suffix_short = &pipe_suffix[..16];
+    for namespace in ["lody", "lody-local"] {
+        let pipe_path = format!(r"\\.\pipe\{namespace}-worker-{pipe_suffix_short}");
+        if is_live_daemon_endpoint(&pipe_path) {
+            return Some(PathBuf::from(pipe_path));
+        }
+    }
+    None
+}
+
+#[cfg(not(any(unix, windows)))]
+fn find_active_legacy_node_worker_lease(_data_dir: &Path) -> Option<PathBuf> {
     None
 }
 
@@ -604,5 +731,37 @@ mod tests {
         assert_eq!(compare_semver("0.0.9", "0.1.0"), Ordering::Less);
         assert_eq!(compare_semver("1.0.0", "1.0.0-rc.1"), Ordering::Greater);
         assert_eq!(compare_semver("1.0.0-alpha", "1.0.0-beta"), Ordering::Less);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn data_dir_lock_refuses_live_legacy_node_worker_lease_and_allows_stale_socket() {
+        use std::os::unix::net::UnixListener;
+
+        for sock_name in ["lody-worker.sock", "lody-local-worker.sock", "w.sock"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let run_dir = dir.path().join("run");
+            fs::create_dir_all(&run_dir).expect("mkdir run");
+            let sock_path = run_dir.join(sock_name);
+
+            let listener = UnixListener::bind(&sock_path).expect("bind worker lease sock");
+            let conflict = match DataDirLock::try_acquire(dir.path(), "0.1.0", 1) {
+                Err(err) => err,
+                Ok(_) => panic!("must refuse startup while Node worker lease {sock_name} is live"),
+            };
+            let details = conflict
+                .as_conflict()
+                .expect("worker lease contention must produce structured Conflict");
+            assert_eq!(details.error_code, ERROR_CODE_LOCKED_LEGACY_OR_OTHER);
+            assert_eq!(details.kind, LockConflictKind::LegacyOrOtherImplementation);
+            assert_eq!(details.lock_path, sock_path);
+
+            // Dropping the listener leaves a dead socket file on disk (crash aftermath).
+            drop(listener);
+            assert!(sock_path.exists());
+            let acquired = DataDirLock::try_acquire(dir.path(), "0.1.0", 1)
+                .expect("dead worker lease socket must not block startup");
+            drop(acquired);
+        }
     }
 }
