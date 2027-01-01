@@ -3,6 +3,7 @@ import { createElement } from 'react';
 import type { ReactElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
+import { SessionReadonlyContext } from '../session-readonly-context';
 import { GENUI_CATALOG, resolveIcon } from './genui-catalog';
 import { GenuiSurface } from './genui-surface';
 
@@ -608,5 +609,71 @@ const [txt, setTxt] = useState('notes')
     expect(html).not.toContain('font-size:0');
     expect(html).not.toContain('font-size:-4');
     expect(html).not.toContain('data-genui-error');
+  });
+
+  it('renders Image, Carousel, and FileRef/SessionRef/TodayRef while enforcing scheme and readonly boundaries', () => {
+    const DATA_PNG =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    const code = `<Column gap={10}>
+  <Carousel title="Previews" subtitle="Snap gallery" itemWidth={220} gap={14}>
+    <Image src="https://images.example.com/a.png" alt="Remote preview" caption="Hero card" aspectRatio="16/9" fit="cover" />
+    <Image src="${DATA_PNG}" alt="Inline pixel" aspectRatio={1.5} />
+    <Image src="javascript:alert(1)" alt="Blocked script" />
+    <Image src="http://evil.example/track.png" alt="Blocked cleartext" />
+    <Image src="data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=" alt="Blocked svg data" />
+  </Carousel>
+  <Row gap={6}>
+    <FileRef path="apps/cli/src/index.ts" line={12} />
+    <SessionRef id="sess_1">Design Review</SessionRef>
+    <TodayRef date="2027-01-01" />
+  </Row>
+</Column>`;
+
+    const caps = {
+      openFile: () => {},
+      openSession: () => {},
+      openToday: () => {},
+    };
+
+    const liveHtml = renderToStaticMarkup(
+      createElement(GenuiSurface, { code, capabilities: caps })
+    );
+    expect(liveHtml).toContain('Previews');
+    expect(liveHtml).toContain('Snap gallery');
+    expect(liveHtml).toContain('data-genui-carousel-slide');
+    expect(liveHtml).toContain('width:220px');
+    expect(liveHtml).toContain('src="https://images.example.com/a.png"');
+    expect(liveHtml).toContain('Hero card');
+    expect(liveHtml).toContain('aspect-ratio:16 / 9');
+    expect(liveHtml).not.toContain('javascript:alert');
+    expect(liveHtml).not.toContain('http://evil.example');
+    expect(liveHtml).not.toContain('data:image/svg+xml');
+    expect(liveHtml).toContain('Blocked script');
+    expect(liveHtml).toContain('index.ts:12');
+    expect(liveHtml).toContain('Design Review');
+    expect(liveHtml).toContain('2027-01-01');
+    expect(liveHtml).toContain('<button type="button" data-genui-file-ref=');
+    expect(liveHtml).toContain('<button type="button" data-genui-session-ref=');
+    expect(liveHtml).toContain('<button type="button" data-genui-today-ref=');
+    expect(liveHtml).not.toContain('data-genui-error');
+
+    // In anonymous readonly share views, external images degrade to alt fallback
+    // (while inline base64 raster images still render) and ref chips render inert spans.
+    const readonlyHtml = renderToStaticMarkup(
+      createElement(
+        SessionReadonlyContext.Provider,
+        { value: { renderImage: () => null, renderFiles: () => null } },
+        createElement(GenuiSurface, { code, capabilities: caps })
+      )
+    );
+    expect(readonlyHtml).not.toContain('src="https://images.example.com/a.png"');
+    expect(readonlyHtml).toContain(`src="${DATA_PNG}"`);
+    expect(readonlyHtml).toContain('Remote preview');
+    expect(readonlyHtml).not.toContain('<button type="button" data-genui-file-ref=');
+    expect(readonlyHtml).not.toContain('<button type="button" data-genui-session-ref=');
+    expect(readonlyHtml).not.toContain('<button type="button" data-genui-today-ref=');
+    expect(readonlyHtml).toContain('<span data-genui-file-ref=');
+    expect(readonlyHtml).toContain('<span data-genui-session-ref=');
+    expect(readonlyHtml).toContain('<span data-genui-today-ref=');
   });
 });

@@ -4,7 +4,7 @@ Visual figures in chat map to three distinct mediums according to structural int
 
 1. **Directed graphs & flows (` ```mermaid `)** — When arrows, call order, state transitions, or dependency edges carry the message, emit a ```` ```mermaid ```` block (`flowchart`, `sequenceDiagram`, `stateDiagram-v2`). Mermaid routes edges automatically; do not reconstruct node-and-arrow graphs with `Mock` or manual `<svg>` coordinates.
 2. **Spatial containment & wireframes (`<Mock>`)** — When containment, peer layout, UI regions, or layered architectural boundaries carry the message (*what sits inside or beside what*), emit `<Mock>` inside ```` ```genui ````. You declare the hierarchy; the flex layout pass computes every coordinate.
-3. **Custom vector geometry (`<svg>`)** — When a figure requires curves, coordinate plots, gauges, or custom geometric marks that neither `mermaid` nor `Mock` expresses, use the confined lowercase `svg` family inside ```` ```genui ````.
+3. **Custom vector geometry (`<svg>`)** — When a figure requires curves, coordinate plots, gauges, overlapping intervals, or custom geometric marks that neither `mermaid` nor `Mock` expresses, use the confined lowercase `svg` family inside ```` ```genui ```` (standalone or mixed freely inside `Grid`, `Carousel`, `Row`, `Column`, and `Box` cards).
 
 ---
 

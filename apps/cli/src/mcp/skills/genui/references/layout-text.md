@@ -2,31 +2,27 @@
 
 All UI and typography tags use `PascalCase` and map to `@lody/ui` design-token primitives. Raw HTML tags (`<div>`, `<span>`, `<table>`, `<strong>`) are not part of the catalog.
 
-## `Card`, `Grid` & `Box`
+## `Card`, `Grid`, `Carousel` & `Box`
 
 - **`Card`**: framed container for a tool, visual, or structured summary (`title`, `subtitle`, `caption`, `padding`, `span`). Never wrap plain narrative prose in a `<Card>`.
 - **`Grid`**: responsive equal-width grid (`cols`: `1`–`6` default `2`, `gap` default `12`, `align`). Automatically collapses to a single column on narrow panes (including spanning children).
+- **`Carousel`**: horizontal scroll-snap gallery with keyboard arrow support and prev/next chevron buttons (`itemWidth`: px number `80`–`640` or safe CSS length, default `240`; `gap` default `12`; optional `title`, `subtitle`, `span`). Each direct or `.map(...)` child mounts as one snap slide (`maxWidth: 88%` so the next card peeks on narrow viewports).
 - **`Box`**: low-level composable layout & surface primitive. Good defaults when bare (`variant="subtle"`, padding `12`, rounded); open full composition when needed:
-  - Surface: `variant` (`'subtle'` | `'outlined'` | `'tinted'` | `'plain'`), `tone`, `background` (`'surface'`, `'surface-secondary'`, `'surface-tertiary'`, `'accent'`, `'accent-solid'`, `'success'`, `'success-solid'`, `'warning'`, `'warning-solid'`, `'danger'`, `'danger-solid'`, `'transparent'`, or safe `#hex`/`rgb()`/`hsl()`), `radius` (`'none'` | `'sm'` | `'md'` | `'lg'` | `'xl'` | `'2xl'` | `'full'` | px), `border` (`true` | `'subtle'` | `'strong'` | `'dashed'` | tone), `opacity` (`0`–`1`).
+  - Surface: `variant` (`'subtle'` | `'outlined'` | `'tinted'` | `'plain'`), `tone`, `background` (`'subtle'`/`'surface-secondary'`, `'sunken'`/`'surface-tertiary'`, `'surface'`/`'elevated'`, `'accent'`, `'accent-solid'`, `'success'`, `'success-solid'`, `'warning'`, `'warning-solid'`, `'danger'`, `'danger-solid'`, `'transparent'`, or safe `#hex`/`rgb()`/`hsl()`/`oklch()`), `radius` (`'none'` | `'sm'` | `'md'` | `'lg'` | `'xl'` | `'2xl'` | `'full'` | px), `border` (`true` | `'subtle'` | `'strong'` | `'dashed'` | tone | color), `opacity` (`0`–`1`).
   - Geometry, layout & motion: `direction` (`'column'` | `'row'`), `width`, `height`, `minWidth`, `maxWidth`, `minHeight`, `maxHeight`, `gap`, `padding`, `paddingX`, `paddingY`, `align`, `justify`, `flex`, `shrink`, `span`, `clip` (`overflow: hidden`), `scroll` (`true` | `'x'` | `'y'`), `position` (`'relative'` | `'absolute'`), `top`/`right`/`bottom`/`left`/`inset`, `zIndex`, `transform` (allowlisted `translate`/`scale`/`rotate`/`skew`), `transformOrigin`, `transition` (`true` | `'fast'` | `'normal'` | `'slow'` | ms | `'none'`).
-  - Interaction: `selected`, `onClick`, `onMouseEnter`, `onMouseLeave`.
+  - Interaction: `onClick`, `onMouseEnter`, `onMouseLeave`.
   `Row`, `Column`, and `Card` share the same sizing, surface, clipping, positioning, motion, and interaction props.
 
 ```genui
-const [picked, setPicked] = useState('beta')
+const [channel, setChannel] = useState('beta')
 <Column gap={10}>
-  <Grid cols={2} gap={12}>
-    <Box variant="outlined" selected={picked === 'alpha'} onClick={() => setPicked('alpha')}>
-      <Text weight="semibold">Alpha</Text>
-      <Text muted>Fast channel, unit checks only</Text>
-    </Box>
-    <Box variant="outlined" selected={picked === 'beta'} onClick={() => setPicked('beta')}>
-      <Text weight="semibold">Beta & Latest</Text>
-      <Text muted>Full E2E journey suite required</Text>
-    </Box>
-  </Grid>
-  <Box background="surface-tertiary" height={6} padding={0} radius="full" clip>
-    <Box background="accent-solid" width={picked === 'beta' ? '92%' : '35%'} height="100%" padding={0} radius="full" transition />
+  <SegmentedControl
+    value={channel}
+    onChange={setChannel}
+    options={[{ value: 'alpha', label: 'Alpha' }, { value: 'beta', label: 'Beta & Latest' }]}
+  />
+  <Box background="sunken" height={6} padding={0} radius="full" clip>
+    <Box background="accent-solid" width={channel === 'beta' ? '92%' : '35%'} height="100%" padding={0} radius="full" transition />
   </Box>
 </Column>
 ```
@@ -37,6 +33,29 @@ const [picked, setPicked] = useState('beta')
 - **`Column`**: vertical flex (`gap`, `align`, `justify`, `flex`, `span`).
 - **`Divider`**: horizontal hairline separator.
 - **`Spacer`**: expands (`flex: 1`, optional `size` minimum px) to push siblings apart.
+
+## `Image` & Workspace Object Chips (`FileRef`, `SessionRef`, `TodayRef`)
+
+- **`Image`**: controlled image surface (`src`, `alt`, `caption`, `aspectRatio`: `"16/9"` / `"4:3"` or positive number clamped `0.2`–`5`, `fit`: `'cover'` | `'contain'`, `width`, `height`, `maxHeight`, `radius`, `border`, `onClick`, `span`). Accepts `https://`, loopback `http://localhost`, same-origin `/session-images/...` or `/api/...`, and base64 raster `data:image/(png|jpeg|gif|webp|avif);base64,...` (rejecting unsafe schemes or unverified URLs to an accessible fallback slot). Clicking opens Lody's zoomable lightbox unless a custom `onClick` action is provided.
+- **`FileRef`**: inline clickable file capsule (`path`, optional 1-based `line` and `endLine`, optional `label` or plain-text children) wired to `lody.openFile`. Also valid inline in ordinary Markdown prose and GFM table cells with literal props.
+- **`SessionRef`**: inline clickable session capsule (`id` or `target`, optional `label` or plain-text children) wired to `lody.openSession`. Also valid inline in Markdown.
+- **`TodayRef`**: inline clickable Today note capsule (`date` as `YYYY-MM-DD`, optional `focus` as `'day'` or `<counter>@<peer>`, or `target` `lody://today/...`, optional `label` or plain-text children) wired to `lody.openToday`. Also valid inline in Markdown.
+
+```genui
+<Carousel title="Artifacts" itemWidth={210} gap={10}>
+  <Box variant="outlined">
+    <Text weight="semibold">Schema Patch</Text>
+    <Row><FileRef path="packages/genui/src/jsx.ts" line={18} endLine={26} /></Row>
+  </Box>
+  <Box variant="outlined">
+    <Text weight="semibold">Review Context</Text>
+    <Row gap={6}>
+      <SessionRef id="sess_review_1">Design Thread</SessionRef>
+      <TodayRef date="2027-01-01" />
+    </Row>
+  </Box>
+</Carousel>
+```
 
 ## `Table`, `Table:Row` & `Table:Cell`
 

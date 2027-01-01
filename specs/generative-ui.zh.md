@@ -24,10 +24,10 @@ Agent 用声明式的、有状态的 UI 嵌入 Markdown 来回答，超越了 `h
   开标签闭合时出现，子节点流入开元素中，被截断的尾部在屏外等待——只有闭合的构造
   才会落地。
 - **内联标签**：展示型目录标签（`GENUI_INLINE_TAGS`：叶子标签 `Icon`、`Badge`、
-  `Progress`，以及静态视觉子树 `Mock` / `Mock:*` 与 `svg` / SVG 原语）也可以直接
-  出现在普通 Markdown 里——句子中或 GFM 表格单元格里——仅允许字面量 prop（字符
-  串、数字、布尔值）和静态子节点；运行时表达式、事件、状态或不在允许名单里的标签
-  会让这段标记保持原样。一个 remark pass（`remarkGenuiInline`）把符合条件的节点
+  `Progress`、`FileRef`、`SessionRef`、`TodayRef`，以及静态视觉子树 `Mock` /
+  `Mock:*` 与 `svg` / SVG 原语）也可以直接出现在普通 Markdown 里——句子中或 GFM
+  表格单元格里——仅允许字面量 prop（字符串、数字、布尔值）和静态子节点；运行时表达
+  式、事件、状态或不在允许名单里的标签会让这段标记保持原样。一个 remark pass（`remarkGenuiInline`）把符合条件的节点
   改写进同一套 `GENUI_CATALOG` 渲染器，且标签或容器只在闭合标签到达后提交，所以
   流式写了一半的标记永远不会挂载。
 - **`@lody/genui`（packages/genui）**：与框架无关的运行时——指令切分、用
@@ -40,9 +40,10 @@ Agent 用声明式的、有状态的 UI 嵌入 Markdown 来回答，超越了 `h
   `GENUI_CATALOG` 把标签映射到 @lody/ui 组件。只有已提交的节点到达 DOM：未提交的
   流式尾部被扣住，不会以原始标记的形式展示。
 - **目录（catalog）**：模型可用的完整标签清单（另支持同一 surface 内定义的局部
-  函数组件）。未知标签渲染为诊断，不进 DOM。布局、表面、反馈、数据、内容、折叠与
-  控件标签包装 `@lody/ui` 基元（`Card`、响应式 `Grid`、支持完整安全尺寸/背景/圆角/
+  函数组件）。未知标签渲染为诊断，不进 DOM。布局、表面、媒体、引用、反馈、数据、内容、折叠与
+  控件标签包装 `@lody/ui` 基元（`Card`、响应式 `Grid`、横向吸附轮播 `Carousel`、支持完整安全尺寸/背景/圆角/
   边框/裁剪/滚动/定位、白名单 `transform`/`transition` 与 `onClick`/`onMouseEnter` 的低粒度 `Box`/`Row`/`Column`、
+  遵循安全协议与只读分享边界并支持缩放预览或自定义 `onClick` 的受控 `Image`、工作区对象引用胶囊 `FileRef`/`SessionRef`/`TodayRef`、
   `Text`（支持 `inline`）/`Span`、`List`/`List:Item`、`Code`、`CodeBlock`、`Diff`、`Link`、`Progress`、`Alert`、`Tabs`、`Accordion`、
   `Table`、`SegmentedControl`、`RadioGroup`/`Radio`、`Select`、`Slider`、`NumberField`、`Input`（支持回车 `onSubmit`）、
   `Textarea`、`Checkbox`、`Switch`、`Button`），共享统一的受控契约（`value`/`checked`、
@@ -108,8 +109,8 @@ const status = enabled ? `${value}%` : 'Paused'
   这是 surface 唯一的对外桥梁，且被限定只能在用户触发的事件回调中执行（渲染期
   被动调用会报 `eval` 诊断）。能力集合是静态的——固定在 skill 里文档化、由同一
   Lody 发布版本绑定，绝不按 surface 或按请求协商——目前提供 `sendPrompt`、
-  `fillPrompt`、`copy`、`openFile`、`openSession`、`openToday`、`downloadText`
-  和 `toast`。调用一个不在清单里的成员会像其他目录违规一样产生诊断。
+  `fillPrompt`、`copy`、`openFile`、`openSession`、`openToday`、
+  `openConnectorSetup`、`downloadText` 和 `toast`。调用一个不在清单里的成员会像其他目录违规一样产生诊断。
 
 ## 保证
 

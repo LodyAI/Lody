@@ -457,13 +457,13 @@ export function GenuiSurface({
   const reportFailure = useContext(GenuiDiagnosticsContext);
   const reportState = useContext(GenuiStateContext);
   const eventDepthRef = useRef(0);
-  const guardedCapabilities = useMemo(
-    () =>
-      guardCapabilitiesForEvents(
-        { ...hostCapabilities, ...capabilities },
-        () => eventDepthRef.current > 0
-      ),
+  const mergedCapabilities = useMemo(
+    () => (capabilities ? { ...hostCapabilities, ...capabilities } : hostCapabilities),
     [hostCapabilities, capabilities]
+  );
+  const guardedCapabilities = useMemo(
+    () => guardCapabilitiesForEvents(mergedCapabilities, () => eventDepthRef.current > 0),
+    [mergedCapabilities]
   );
   const { t } = useTranslation();
   // Keep translations out of persisted surface state and skip unrelated GenUI blocks.
@@ -571,7 +571,13 @@ export function GenuiSurface({
   const fatal = empty && !streaming;
   return (
     <div {...stylex.props(styles.surface)}>
-      {fatal ? (fallback ?? <GenuiErrorView diagnostics={diagnostics} />) : body}
+      {fatal ? (
+        fallback ?? <GenuiErrorView diagnostics={diagnostics} />
+      ) : (
+        <GenuiCapabilitiesContext.Provider value={mergedCapabilities}>
+          {body}
+        </GenuiCapabilitiesContext.Provider>
+      )}
       {!fatal && fallback === undefined && diagnostics.length > 0 ? (
         <GenuiErrorView diagnostics={diagnostics.slice(0, 3)} />
       ) : null}

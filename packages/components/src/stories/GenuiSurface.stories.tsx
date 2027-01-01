@@ -438,6 +438,67 @@ export const InlineTableVisuals: Story = {
   render: () => <MarkdownRenderer text={inlineTableVisualsDoc} />,
 };
 
+const SAMPLE_PREVIEW_A =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAFCAIAAAD38zoCAAAADklEQVR42mNk+M9AFAAABVABAf7H0W0AAAAASUVORK5CYII=';
+const SAMPLE_PREVIEW_B =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAFCAIAAAD38zoCAAAAEElEQVR42mNgYGD4z0AUAAAFUAEB/sfRbQAAAABJRU5ErkJggg==';
+
+const carouselMediaAndRefsDoc = `横向吸附轮播 \`Carousel\`、受控图片 \`Image\` 与内联对象胶囊 \`FileRef\` / \`SessionRef\` / \`TodayRef\`：
+
+\`\`\`genui
+<Carousel title="方案与现场证据" subtitle="横向吸附浏览，点击图片可放大预览，点击胶囊直达对象" itemWidth={220} gap={12}>
+  <Box variant="outlined">
+    <Image src="${SAMPLE_PREVIEW_A}" alt="Visual Layout" aspectRatio="16/10" fit="cover" />
+    <Text weight="semibold">商品视觉比较</Text>
+    <Row><FileRef path="packages/components/src/components/ai-gui/genui/genui-content.tsx" line={440} /></Row>
+  </Box>
+  <Box variant="outlined">
+    <svg viewBox="0 0 180 96" role="img" aria-label="Conflict diagram">
+      <rect x="0" y="0" width="180" height="96" rx="8" fill="currentColor" fill-opacity="0.05" />
+      <rect x="14" y="20" width="96" height="22" rx="5" fill="currentColor" fill-opacity="0.2" />
+      <rect x="70" y="48" width="96" height="22" rx="5" fill="currentColor" fill-opacity="0.2" />
+      <rect x="70" y="20" width="40" height="50" fill="#ef4444" fill-opacity="0.18" />
+      <line x1="70" y1="12" x2="70" y2="82" stroke="#ef4444" stroke-dasharray="3 2" />
+      <line x1="110" y1="12" x2="110" y2="82" stroke="#ef4444" stroke-dasharray="3 2" />
+    </svg>
+    <Text weight="semibold">时间冲突分析</Text>
+    <Row gap={6}>
+      <SessionRef id="sess_schedule_audit">排期评审</SessionRef>
+      <TodayRef date="2027-01-01" />
+    </Row>
+  </Box>
+  <Box variant="outlined">
+    <Image src="${SAMPLE_PREVIEW_B}" alt="Snapshot B" aspectRatio="16/10" caption="离线栅格快照" />
+    <Text weight="semibold">附件快照</Text>
+    <Row><FileRef path="specs/generative-ui.md" line={30} endLine={42} /></Row>
+  </Box>
+</Carousel>
+\`\`\``;
+
+export const CarouselMediaAndRefs: Story = {
+  args: { code: carouselMediaAndRefsDoc },
+  render: () => (
+    <GenuiCapabilitiesContext.Provider
+      value={{
+        openFile: (path: unknown, opts?: unknown) => {
+          // eslint-disable-next-line no-console -- storybook only
+          console.log('lody.openFile', path, opts);
+        },
+        openSession: (target: unknown) => {
+          // eslint-disable-next-line no-console -- storybook only
+          console.log('lody.openSession', target);
+        },
+        openToday: (target?: unknown) => {
+          // eslint-disable-next-line no-console -- storybook only
+          console.log('lody.openToday', target);
+        },
+      }}
+    >
+      <MarkdownRenderer text={carouselMediaAndRefsDoc} />
+    </GenuiCapabilitiesContext.Provider>
+  ),
+};
+
 /** Widgets that size themselves from the viewport, and ones that are shorter than the default. */
 const htmlSizingDocs = [
   '<title>Short</title><div style="height:150px">Short content</div>',

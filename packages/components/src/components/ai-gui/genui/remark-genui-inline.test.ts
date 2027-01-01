@@ -147,4 +147,28 @@ describe('remarkGenuiInline', () => {
       collect(run('<Mock w={80} h={32}><Button>Click</Button></Mock>'), 'genuiInline')
     ).toHaveLength(0);
   });
+
+  it('rewrites inline FileRef, SessionRef, and TodayRef chips with literal props in prose and GFM tables', () => {
+    const md = [
+      'Check <FileRef path="src/app.ts" line={42} endLine={50} /> and <SessionRef id="sess-1">Audit</SessionRef>.',
+      '',
+      '| Item | Target |',
+      '|---|---|',
+      '| Plan | <TodayRef date="2027-01-01" focus="day" /> |',
+      '| Dynamic | <FileRef path={dynamicPath} /> |',
+    ].join('\n');
+    const tree = run(md);
+    const nodes = collect(tree, 'genuiInline');
+    expect(nodes).toHaveLength(3);
+    expect(
+      nodes.map((node) => ({
+        tag: node.data?.hProperties?.['dataGenuiTag'],
+        props: JSON.parse(String(node.data?.hProperties?.['dataGenuiProps'])),
+      }))
+    ).toEqual([
+      { tag: 'FileRef', props: { path: 'src/app.ts', line: 42, endLine: 50 } },
+      { tag: 'SessionRef', props: { id: 'sess-1', children: 'Audit' } },
+      { tag: 'TodayRef', props: { date: '2027-01-01', focus: 'day' } },
+    ]);
+  });
 });

@@ -30,11 +30,11 @@ theme already in place.
   close, children stream into open elements, and the truncated tail waits
   offscreen — only closed constructs ever land.
 - **Inline tags**: presentational catalog tags (`GENUI_INLINE_TAGS`: leaf tags
-  `Icon`, `Badge`, and `Progress`, plus static visual subtrees `Mock` /
-  `Mock:*` and `svg` / SVG primitives) may also appear directly in ordinary
-  Markdown — inside a sentence or a GFM table cell — with literal props
-  (strings, numbers, booleans) and static children only; runtime expressions,
-  events, state, or non-allowlist tags leave the markup untouched. A remark
+  `Icon`, `Badge`, `Progress`, `FileRef`, `SessionRef`, and `TodayRef`, plus
+  static visual subtrees `Mock` / `Mock:*` and `svg` / SVG primitives) may also
+  appear directly in ordinary Markdown — inside a sentence or a GFM table cell —
+  with literal props (strings, numbers, booleans) and static children only; runtime
+  expressions, events, state, or non-allowlist tags leave the markup untouched. A remark
   pass (`remarkGenuiInline`) rewrites qualifying nodes to the same
   `GENUI_CATALOG` renderers, and a tag or container commits only when its
   closing tag arrives, so half-streamed markup never mounts.
@@ -51,11 +51,14 @@ theme already in place.
   the uncommitted streaming tail is withheld, not shown as raw markup.
 - **The catalog**: the complete list of tags the model may use (plus local
   function components defined in the same surface). Unknown tags render as
-  diagnostics, not DOM. Layout, surface, feedback, data, content, disclosure,
-  and control tags wrap `@lody/ui` primitives (`Card`, responsive `Grid`,
-  composable `Box`/`Row`/`Column` with full safe sizing, surface, radius,
-  border, clipping, scrolling, positioning, allowlisted `transform`/`transition`,
-  and `onClick`/`onMouseEnter` props, `Text` (with `inline`) / `Span`, `List` /
+  diagnostics, not DOM. Layout, surface, media, reference, feedback, data,
+  content, disclosure, and control tags wrap `@lody/ui` primitives (`Card`,
+  responsive `Grid`, horizontal scroll-snap `Carousel`, composable
+  `Box`/`Row`/`Column` with full safe sizing, surface, radius, border, clipping,
+  scrolling, positioning, allowlisted `transform`/`transition`, and
+  `onClick`/`onMouseEnter` props, controlled `Image` with safe-scheme/share-readonly
+  enforcement and zoomable lightbox or custom `onClick`, workspace reference
+  chips `FileRef`/`SessionRef`/`TodayRef`, `Text` (with `inline`) / `Span`, `List` /
   `List:Item`, `Code`, `CodeBlock`, `Diff`, `Link`, `Progress`, `Alert`, `Tabs`,
   `Accordion`, `Table`, `SegmentedControl`, `RadioGroup`/`Radio`, `Select`,
   `Slider`, `NumberField`, `Input` (with Enter `onSubmit`), `Textarea`,
@@ -140,9 +143,9 @@ const status = enabled ? `${value}%` : 'Paused'
   (passive render-time calls fail with an `eval` diagnostic). The capability set
   is static — documented in the skill and bound by the same Lody release, never
   negotiated per surface or per request — and currently ships `sendPrompt`,
-  `fillPrompt`, `copy`, `openFile`, `openSession`, `openToday`, `downloadText`,
-  and `toast`. A call to an absent member produces a diagnostic like any other
-  catalog violation.
+  `fillPrompt`, `copy`, `openFile`, `openSession`, `openToday`,
+  `openConnectorSetup`, `downloadText`, and `toast`. A call to an absent member
+  produces a diagnostic like any other catalog violation.
 
 ## Guarantees
 
