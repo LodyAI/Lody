@@ -1658,6 +1658,7 @@ export interface BotMessageStreamHandle {
   scrollToBottom: () => void;
   scrollToMessage: (messageId: string) => void;
   scrollToBlock: (blockId: string) => void;
+  scrollBy: (deltaX: number, deltaY: number) => void;
   anchorMessage: (messageId: string) => void;
   isAtBottom: () => boolean;
 }
@@ -1961,16 +1962,23 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
       [virtualRows]
     );
 
+    const scrollBy = useCallback((deltaX: number, deltaY: number) => {
+      const el = scrollElementRef.current;
+      if (!el) return;
+      el.scrollBy({ left: deltaX, top: deltaY });
+    }, []);
+
     useImperativeHandle(
       ref,
       () => ({
         scrollToBottom,
         scrollToMessage,
         scrollToBlock,
+        scrollBy,
         anchorMessage: scrollToBottom,
         isAtBottom: () => isAtBottomRef.current,
       }),
-      [scrollToBlock, scrollToBottom, scrollToMessage]
+      [scrollBy, scrollToBlock, scrollToBottom, scrollToMessage]
     );
 
     const syncBottomState = useCallback((stickyOverride?: boolean) => {

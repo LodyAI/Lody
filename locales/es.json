@@ -11164,5 +11164,16 @@
   "inbox.bot.moreActions": "Más acciones",
   "inbox.bot.closeDeck": "Cerrar Te necesita",
   "inbox.bot.openGithub": "Abrir en GitHub",
-  "inbox.bot.justNow": "Ahora mismo"
+  "inbox.bot.justNow": "Ahora mismo",
+  "inbox.bot.resolvedToday": "Resueltos hoy",
+  "inbox.bot.retry": "Reintentar",
+  "inbox.bot.openDoc": "Abrir",
+  "inbox.bot.fixConflicts": "Resolver conflictos",
+  "inbox.bot.mergeConflict": "Conflictos de fusión detectados",
+  "inbox.bot.checksPassing": "{{passed}}/{{total}} comprobaciones correctas",
+  "inbox.bot.checksFailing": "{{failed}} comprobación(es) fallando",
+  "inbox.bot.checksRunning": "Comprobaciones en curso",
+  "inbox.bot.filesChanged": "{{count}} archivos",
+  "inbox.bot.linesCount": "{{count}} líneas",
+  "inbox.bot.pagesCount": "{{count}} páginas"
 }

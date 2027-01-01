@@ -11162,5 +11162,16 @@
   "inbox.bot.moreActions": "더 보기",
   "inbox.bot.closeDeck": "확인 필요 닫기",
   "inbox.bot.openGithub": "GitHub에서 열기",
-  "inbox.bot.justNow": "방금 전"
+  "inbox.bot.justNow": "방금 전",
+  "inbox.bot.resolvedToday": "오늘 해결됨",
+  "inbox.bot.retry": "다시 시도",
+  "inbox.bot.openDoc": "열기",
+  "inbox.bot.fixConflicts": "충돌 해결",
+  "inbox.bot.mergeConflict": "병합 충돌이 감지됨",
+  "inbox.bot.checksPassing": "{{passed}}/{{total}} 체크 통과",
+  "inbox.bot.checksFailing": "{{failed}}개 체크 실패",
+  "inbox.bot.checksRunning": "체크 실행 중",
+  "inbox.bot.filesChanged": "{{count}}개 파일",
+  "inbox.bot.linesCount": "{{count}}줄",
+  "inbox.bot.pagesCount": "{{count}}페이지"
 }

@@ -11161,5 +11161,16 @@
   "inbox.bot.moreActions": "更多操作",
   "inbox.bot.closeDeck": "關閉待你處理",
   "inbox.bot.openGithub": "在 GitHub 開啟",
-  "inbox.bot.justNow": "剛剛"
+  "inbox.bot.justNow": "剛剛",
+  "inbox.bot.resolvedToday": "今日已解決",
+  "inbox.bot.retry": "重試",
+  "inbox.bot.openDoc": "開啟",
+  "inbox.bot.fixConflicts": "解決衝突",
+  "inbox.bot.mergeConflict": "偵測到合併衝突",
+  "inbox.bot.checksPassing": "{{passed}}/{{total}} 項檢查通過",
+  "inbox.bot.checksFailing": "{{failed}} 項檢查失敗",
+  "inbox.bot.checksRunning": "檢查執行中",
+  "inbox.bot.filesChanged": "{{count}} 個檔案",
+  "inbox.bot.linesCount": "{{count}} 行",
+  "inbox.bot.pagesCount": "{{count}} 頁"
 }

@@ -1191,14 +1191,33 @@ export const BotChatSurface = memo(
         </button>
       </div>
     ) : null;
+    const queuedMessagesNode =
+      (queueItems.length > 0 || hasPendingQueue) && !shouldReplaceComposerWithPermission ? (
+        <MessageQueueDisplay
+          sessionId={session.id}
+          items={queueItems}
+          onRemove={handleRemoveQueueItem}
+          onReorder={reorderMessageQueueItem}
+          onEditStart={() => undefined}
+          onSteer={() => undefined}
+          showSteerAction={false}
+          roomy={isMobile}
+          footerPosition={isMobile ? 'inline' : 'below'}
+        />
+      ) : null;
+    const desktopTrayQueueNode = !isMobile ? queuedMessagesNode : null;
+    const eyebrowParts = [questionEyebrowNode, desktopTrayQueueNode, inboxReplyBannerNode].filter(
+      Boolean
+    );
     const composerEyebrowNode =
-      questionEyebrowNode || inboxReplyBannerNode ? (
+      eyebrowParts.length > 0 ? (
         <div {...stylex.props(styles.eyebrowStack)}>
-          {questionEyebrowNode}
-          {questionEyebrowNode && inboxReplyBannerNode ? (
-            <div {...stylex.props(styles.eyebrowDivider)} aria-hidden="true" />
-          ) : null}
-          {inboxReplyBannerNode}
+          {eyebrowParts.map((part, idx) => (
+            <div key={idx}>
+              {idx > 0 ? <div {...stylex.props(styles.eyebrowDivider)} aria-hidden="true" /> : null}
+              {part}
+            </div>
+          ))}
         </div>
       ) : null;
     const composerBannerNode =
@@ -1327,6 +1346,13 @@ export const BotChatSurface = memo(
                 showWindowDragStrip={showWindowDragStrip}
                 onOpenBotSettings={onOpenBotSettings}
                 onExpandedChange={handleDeckExpandedChange}
+                onScrimWheel={(deltaX, deltaY) => streamRef.current?.scrollBy(deltaX, deltaY)}
+                onFixConflicts={(prUrl, prTitle) => {
+                  inputAreaRef.current?.setInputText(
+                    `Please rebase and resolve merge conflicts on ${prTitle ? `"${prTitle}" ` : ''}(${prUrl}), then re-run checks.`
+                  );
+                  inputAreaRef.current?.focusInput();
+                }}
                 onReplyInChat={(card) => {
                   setInboxReplyCard(card);
                   inputAreaRef.current?.focusInput();
@@ -1451,22 +1477,7 @@ export const BotChatSurface = memo(
                         ? 'syncing'
                         : null
                 }
-                queue={
-                  (queueItems.length > 0 || hasPendingQueue) &&
-                  !shouldReplaceComposerWithPermission ? (
-                    <MessageQueueDisplay
-                      sessionId={session.id}
-                      items={queueItems}
-                      onRemove={handleRemoveQueueItem}
-                      onReorder={reorderMessageQueueItem}
-                      onEditStart={() => undefined}
-                      onSteer={() => undefined}
-                      showSteerAction={false}
-                      roomy={isMobile}
-                      footerPosition={isMobile ? 'inline' : 'below'}
-                    />
-                  ) : undefined
-                }
+                queue={isMobile ? (queuedMessagesNode ?? undefined) : undefined}
               />
 
               {!shouldReplaceComposerWithPermission ? (

@@ -9,12 +9,14 @@ import {
   type SessionId,
   type WorkspaceId,
 } from '@lody/shared';
+import { Dialog } from '@lody/ui/dialog';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { AnimatePresence, motion, type Transition } from 'framer-motion';
 import { useAtomValue } from 'jotai';
 import {
   AlertCircle,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   ClipboardList,
@@ -26,6 +28,7 @@ import {
   KeyRound,
   MessageSquare,
   MoreHorizontal,
+  RotateCcw,
   Star,
   X,
 } from 'lucide-react';
@@ -34,7 +37,10 @@ import { useTranslation } from 'react-i18next';
 import { cn } from '@lody/views/lib/cn';
 import coordinatorIdleAvatarUrl from '../../assets/bot-avatar/idle.png';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
+import { parseGitHubReferenceUrl } from '@/components/ai-gui/github-reference-link';
+import { MarkdownRenderer } from '@/components/ai-gui/markdown-renderer';
 import { useBotInboxCards } from '@/hooks/use-bot-inbox-cards';
+import { useGitHubPrDetails } from '@/hooks/use-github-pr-details';
 import { sendBotInboxAction } from '@/lib/bot-inbox-client';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { openExternalUrl } from '@/lib/native-browser';
@@ -60,7 +66,13 @@ const SPRING_MODERATE: Transition = {
   mass: 0.85,
 };
 
-type DeckBucket = 'active' | 'held' | 'snoozed';
+type DeckBucket = 'active' | 'held' | 'snoozed' | 'resolved';
+
+const startOfLocalTodayMs = (): number => {
+  const d = new Date();
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
+};
 
 const isSafeHttpUrl = (value: string | undefined): value is string => {
   if (!value) return false;
@@ -391,13 +403,140 @@ const styles = stylex.create({
     color: colors.secondaryLabel,
     fontWeight: 500,
   },
+  titleResolved: {
+    textDecorationLine: 'line-through',
+    textDecorationColor: `color-mix(in oklab, ${colors.label} 55%, transparent)`,
+    opacity: 0.72,
+  },
   summary: {
     margin: 0,
     fontSize: text.subheadlineSize,
     lineHeight: 1.5,
     color: colors.label,
-    whiteSpace: 'pre-wrap',
     overflowWrap: 'anywhere',
+  },
+  prStatsRow: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: 8,
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    fontVariantNumeric: 'tabular-nums',
+  },
+  statAdd: {
+    color: colors.success,
+    fontWeight: 500,
+  },
+  statDel: {
+    color: colors.destructive,
+    fontWeight: 500,
+  },
+  ciOk: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 4,
+    color: colors.success,
+    fontWeight: 500,
+  },
+  ciFail: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 4,
+    color: colors.destructive,
+    fontWeight: 500,
+  },
+  ciPending: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 4,
+    color: colors.warning,
+    fontWeight: 500,
+  },
+  conflictBanner: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    paddingBlock: 6,
+    paddingInline: 10,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: `color-mix(in oklab, ${colors.destructive} 35%, transparent)`,
+    borderRadius: 10,
+    cornerShape: corner.shape,
+    backgroundColor: DANGER_BG,
+    color: colors.destructive,
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+  },
+  conflictBannerLeft: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 6,
+    minWidth: 0,
+  },
+  conflictBtn: {
+    flexShrink: 0,
+    height: 24,
+    paddingInline: 10,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    borderRadius: radius.full,
+    cornerShape: corner.round,
+    backgroundColor: { default: colors.elevatedBackground, ':hover': colors.hoverFill },
+    color: colors.label,
+    fontFamily: 'inherit',
+    fontSize: text.captionSize,
+    fontWeight: 500,
+    cursor: 'pointer',
+  },
+  docOpenRow: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    width: '100%',
+  },
+  docOpenBadge: {
+    flexShrink: 0,
+    fontSize: text.captionSize,
+    fontWeight: 500,
+    color: colors.secondaryLabel,
+  },
+  docDialog: {
+    width: '80vw',
+    maxWidth: 1040,
+    height: '85vh',
+    display: 'flex',
+    flexDirection: 'column',
+  },
+  docDialogBody: {
+    flex: 1,
+    minHeight: 0,
+    overflowY: 'auto',
+    paddingBlock: space[3],
+    paddingInline: space[4],
+  },
+  retryBtn: {
+    marginInlineStart: 'auto',
+    flexShrink: 0,
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 4,
+    height: 24,
+    paddingInline: 8,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    borderRadius: radius.full,
+    backgroundColor: { default: colors.elevatedBackground, ':hover': colors.hoverFill },
+    color: colors.label,
+    fontFamily: 'inherit',
+    fontSize: text.captionSize,
+    fontWeight: 500,
+    cursor: 'pointer',
   },
   dl: {
     margin: 0,
@@ -808,6 +947,143 @@ function KindMeta({ kind }: { kind: BotInboxCardDoc['kind'] }) {
   );
 }
 
+function DeckPrSubjectCard({
+  item,
+  prUrl,
+  workspaceId,
+  machineId,
+  onFixConflicts,
+}: {
+  item: BotInboxCardDoc;
+  prUrl: string;
+  workspaceId: WorkspaceId;
+  machineId: MachineId;
+  onFixConflicts?: (prUrl: string, title?: string) => void;
+}) {
+  const { t } = useTranslation();
+  const prMeta = useMemo(() => parsePrRepoAndNumber(prUrl), [prUrl]);
+  const parsedRef = useMemo(() => parseGitHubReferenceUrl(prUrl), [prUrl]);
+  const repoFullName = parsedRef ? `${parsedRef.owner}/${parsedRef.repo}` : null;
+  const prNumber = parsedRef?.kind === 'pull' ? parsedRef.number : null;
+
+  const details = useGitHubPrDetails({
+    sessionId: item.sourceSessionId as SessionId,
+    workspaceId,
+    repoFullName,
+    prNumber,
+    headCommitSha: item.subject?.headSha,
+    fallbackMachineId: machineId,
+    enabled: Boolean(repoFullName && prNumber !== null),
+    visible: true,
+  });
+
+  const livePr = details.data?.pullRequest ?? null;
+  const checkRuns = details.data?.checkRuns;
+  const hasConflict = livePr?.mergeable === false || livePr?.mergeableState === 'dirty';
+  const passedChecks = checkRuns
+    ? checkRuns.runs.filter(
+        (r) =>
+          r.conclusion === 'success' || r.conclusion === 'skipped' || r.conclusion === 'neutral'
+      ).length
+    : 0;
+  const failedChecks = checkRuns
+    ? checkRuns.runs.filter(
+        (r) =>
+          r.conclusion === 'failure' ||
+          r.conclusion === 'timed_out' ||
+          r.conclusion === 'action_required' ||
+          r.conclusion === 'cancelled'
+      ).length
+    : 0;
+
+  return (
+    <>
+      <button
+        type="button"
+        onClick={() => void openExternalUrl(prUrl)}
+        {...stylex.props(styles.subjectCard)}
+      >
+        <span {...stylex.props(styles.subjectCardTitle)}>
+          {prMeta.repoSlug || livePr?.title || item.subject?.approvalLabel || item.title}
+        </span>
+        <span {...stylex.props(styles.subjectCardMeta)}>
+          <span {...stylex.props(styles.subjectPrNum)}>
+            <GitPullRequest size={13} aria-hidden="true" />
+            <span>{prMeta.numberLabel || (livePr ? `#${livePr.number}` : 'PR')}</span>
+          </span>
+          {livePr?.headSha || item.subject?.headSha ? (
+            <span {...stylex.props(styles.monoText)}>
+              {shortSha(livePr?.headSha || item.subject!.headSha!)}
+            </span>
+          ) : null}
+          {livePr?.baseRef || item.subject?.base ? (
+            <span>{`→ ${livePr?.baseRef || item.subject!.base}`}</span>
+          ) : null}
+        </span>
+        {livePr || (checkRuns && checkRuns.total > 0) ? (
+          <span {...stylex.props(styles.prStatsRow)}>
+            {livePr ? (
+              <>
+                <span {...stylex.props(styles.statAdd)}>{`+${livePr.additions}`}</span>
+                <span {...stylex.props(styles.statDel)}>{`-${livePr.deletions}`}</span>
+                <span>
+                  {t('inbox.bot.filesChanged', '{{count}} files', {
+                    count: livePr.changedFiles,
+                  })}
+                </span>
+              </>
+            ) : null}
+            {checkRuns && checkRuns.total > 0 ? (
+              failedChecks > 0 ? (
+                <span {...stylex.props(styles.ciFail)}>
+                  <AlertCircle size={12} aria-hidden="true" />
+                  <span>
+                    {t('inbox.bot.checksFailing', '{{failed}} check(s) failing', {
+                      failed: failedChecks,
+                    })}
+                  </span>
+                </span>
+              ) : checkRuns.status !== 'completed' ? (
+                <span {...stylex.props(styles.ciPending)}>
+                  <Clock size={12} aria-hidden="true" />
+                  <span>{t('inbox.bot.checksRunning', 'Checks running')}</span>
+                </span>
+              ) : (
+                <span {...stylex.props(styles.ciOk)}>
+                  <CheckCircle2 size={12} aria-hidden="true" />
+                  <span>
+                    {t('inbox.bot.checksPassing', '{{passed}}/{{total}} checks passing', {
+                      passed: passedChecks,
+                      total: checkRuns.total,
+                    })}
+                  </span>
+                </span>
+              )
+            ) : null}
+          </span>
+        ) : null}
+      </button>
+      {hasConflict ? (
+        <div role="alert" {...stylex.props(styles.conflictBanner)}>
+          <span {...stylex.props(styles.conflictBannerLeft)}>
+            <AlertCircle size={13} aria-hidden="true" />
+            <span>{t('inbox.bot.mergeConflict', 'Merge conflicts detected')}</span>
+          </span>
+          {onFixConflicts ? (
+            <button
+              type="button"
+              onClick={() => onFixConflicts(prUrl, livePr?.title || item.title)}
+              {...stylex.props(styles.conflictBtn)}
+            >
+              {t('inbox.bot.fixConflicts', 'Fix conflicts')}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+    </>
+  );
+}
+
 /**
  * DevinBot `BotTopHeaderAndInbox` + morphing single-card `NeedsYouDeck`:
  * - Top-center 52px live Bot avatar (`data-bot-header-identity="true"`)
@@ -831,6 +1107,8 @@ export function BotNeedsYouDeck({
   showWindowDragStrip = false,
   onOpenBotSettings,
   onExpandedChange,
+  onScrimWheel,
+  onFixConflicts,
   onReplyInChat,
 }: {
   botId: BotId;
@@ -846,6 +1124,8 @@ export function BotNeedsYouDeck({
   showWindowDragStrip?: boolean;
   onOpenBotSettings?: () => void;
   onExpandedChange?: (expanded: boolean, peeking: boolean) => void;
+  onScrimWheel?: (deltaX: number, deltaY: number) => void;
+  onFixConflicts?: (prUrl: string, title?: string) => void;
   onReplyInChat: (card: BotInboxCardDoc) => void;
 }) {
   const { t } = useTranslation();
@@ -858,10 +1138,13 @@ export function BotNeedsYouDeck({
   const [decisionSelection, setDecisionSelection] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [retryFn, setRetryFn] = useState<(() => void) | null>(null);
+  const [docPreviewOpen, setDocPreviewOpen] = useState(false);
   const primaryRef = useRef<HTMLButtonElement | null>(null);
 
   const buckets = useMemo(() => {
     const mine = Object.values(cards).filter((card) => card.botId === botId);
+    const todayStart = startOfLocalTodayMs();
     const sortByPriority = (a: BotInboxCardDoc, b: BotInboxCardDoc) =>
       (b.isBlocking ? 1 : 0) - (a.isBlocking ? 1 : 0) ||
       b.priority - a.priority ||
@@ -872,6 +1155,13 @@ export function BotNeedsYouDeck({
       snoozed: mine
         .filter((c) => c.status === 'snoozed' && !c.automaticallyHeld)
         .sort(sortByPriority),
+      resolved: mine
+        .filter(
+          (c) =>
+            (c.status === 'resolved' || c.status === 'closed') &&
+            (c.resolvedAt ?? c.updatedAt) >= todayStart
+        )
+        .sort((a, b) => (b.resolvedAt ?? b.updatedAt) - (a.resolvedAt ?? a.updatedAt)),
     };
   }, [botId, cards]);
 
@@ -890,6 +1180,8 @@ export function BotNeedsYouDeck({
     setSelection(null);
     setHoldPeeking(false);
     setError(null);
+    setRetryFn(null);
+    setDocPreviewOpen(false);
   }, []);
 
   useEffect(() => {
@@ -966,6 +1258,7 @@ export function BotNeedsYouDeck({
     if (busy) return;
     setBusy(true);
     setError(null);
+    setRetryFn(null);
     const result = await sendBotInboxAction({
       machineId,
       workspaceId,
@@ -974,7 +1267,8 @@ export function BotNeedsYouDeck({
     });
     setBusy(false);
     if (!result.ok) {
-      setError(t('inbox.bot.actionFailed', 'Could not update this card'));
+      setError(result.error || t('inbox.bot.actionFailed', 'Could not update this card'));
+      setRetryFn(() => () => void runAction(card, action));
     }
   };
 
@@ -1069,6 +1363,8 @@ export function BotNeedsYouDeck({
       setSelection({ bucket: 'held', cardId: buckets.held[0].id });
     } else if (buckets.snoozed[0]) {
       setSelection({ bucket: 'snoozed', cardId: buckets.snoozed[0].id });
+    } else if (buckets.resolved[0]) {
+      setSelection({ bucket: 'resolved', cardId: buckets.resolved[0].id });
     } else {
       onOpenBotSettings?.();
     }
@@ -1079,8 +1375,11 @@ export function BotNeedsYouDeck({
       ? t('inbox.bot.needsYou', 'Needs you')
       : activeBucket === 'held'
         ? t('inbox.bot.onHoldBadge', 'On hold')
-        : t('inbox.bot.snoozedBadge', 'Snoozed');
-  const isDeferred = activeBucket !== 'active';
+        : activeBucket === 'resolved'
+          ? t('inbox.bot.resolvedToday', 'Resolved today')
+          : t('inbox.bot.snoozedBadge', 'Snoozed');
+  const isDeferred = activeBucket === 'held' || activeBucket === 'snoozed';
+  const isResolvedBucket = activeBucket === 'resolved';
   const genericSettleAllowed = item ? isGenericInboxSettleAllowed(item) : false;
   const permissionRef = item ? parsePermissionSubjectRef(item.subjectRef) : null;
   const collabRequestId = item?.subjectRef?.startsWith('collab_request:')
@@ -1093,7 +1392,6 @@ export function BotNeedsYouDeck({
     item?.subject?.kind === 'pr' && item.subject.url && isSafeHttpUrl(item.subject.url)
       ? item.subject.url
       : undefined;
-  const prMeta = prUrl ? parsePrRepoAndNumber(prUrl) : {};
   const docSubject = item?.subject?.kind === 'doc' ? item.subject : undefined;
 
   const handlePrimaryDecision = () => {
@@ -1131,6 +1429,9 @@ export function BotNeedsYouDeck({
             exit={{ opacity: 0 }}
             transition={{ duration: 0.18 }}
             onClick={closeDeck}
+            onWheel={(event) => {
+              onScrimWheel?.(event.deltaX, event.deltaY);
+            }}
             {...stylex.props(styles.scrim)}
           />
         ) : null}
@@ -1406,6 +1707,15 @@ export function BotNeedsYouDeck({
                           {`${t('inbox.bot.snoozedBadge', 'Snoozed')} (${buckets.snoozed.length})`}
                         </Menu.Item>
                       ) : null}
+                      {buckets.resolved.length > 0 ? (
+                        <Menu.Item
+                          onClick={() =>
+                            setSelection({ bucket: 'resolved', cardId: buckets.resolved[0]!.id })
+                          }
+                        >
+                          {`${t('inbox.bot.resolvedToday', 'Resolved today')} (${buckets.resolved.length})`}
+                        </Menu.Item>
+                      ) : null}
                     </Menu.Content>
                   </Menu.Root>
 
@@ -1430,7 +1740,9 @@ export function BotNeedsYouDeck({
                   {...stylex.props(styles.body)}
                 >
                   <div {...stylex.props(styles.titleBlock)}>
-                    <h2 {...stylex.props(styles.title)}>{item.title}</h2>
+                    <h2 {...stylex.props(styles.title, isResolvedBucket && styles.titleResolved)}>
+                      {item.title}
+                    </h2>
                     <div {...stylex.props(styles.metaLine)}>
                       <KindMeta kind={item.kind} />
                       <span>
@@ -1450,7 +1762,14 @@ export function BotNeedsYouDeck({
                   </div>
 
                   {item.details || item.summary ? (
-                    <p {...stylex.props(styles.summary)}>{item.details || item.summary}</p>
+                    <div {...stylex.props(styles.summary)}>
+                      <MarkdownRenderer
+                        text={item.details || item.summary || ''}
+                        compact
+                        flush
+                        allowImages={false}
+                      />
+                    </div>
                   ) : null}
 
                   {item.tickets?.length || item.connections?.length || item.attachments?.length ? (
@@ -1470,6 +1789,7 @@ export function BotNeedsYouDeck({
                             <BotAttachmentList
                               attachments={item.attachments}
                               sessionId={item.sourceSessionId as SessionId}
+                              showPreviews
                             />
                           </dd>
                         </div>
@@ -1486,44 +1806,47 @@ export function BotNeedsYouDeck({
                   ) : null}
 
                   {prUrl ? (
-                    <button
-                      type="button"
-                      onClick={() => void openExternalUrl(prUrl)}
-                      {...stylex.props(styles.subjectCard)}
-                    >
-                      <span {...stylex.props(styles.subjectCardTitle)}>
-                        {prMeta.repoSlug || item.subject?.approvalLabel || item.title}
-                      </span>
-                      <span {...stylex.props(styles.subjectCardMeta)}>
-                        <span {...stylex.props(styles.subjectPrNum)}>
-                          <GitPullRequest size={13} aria-hidden="true" />
-                          <span>{prMeta.numberLabel || 'PR'}</span>
-                        </span>
-                        {item.subject?.headSha ? (
-                          <span {...stylex.props(styles.monoText)}>
-                            {shortSha(item.subject.headSha)}
-                          </span>
-                        ) : null}
-                        {item.subject?.base ? <span>{`→ ${item.subject.base}`}</span> : null}
-                      </span>
-                    </button>
+                    <DeckPrSubjectCard
+                      item={item}
+                      prUrl={prUrl}
+                      workspaceId={workspaceId}
+                      machineId={machineId}
+                      onFixConflicts={onFixConflicts}
+                    />
                   ) : null}
 
                   {docSubject ? (
-                    <div {...stylex.props(styles.subjectCard)}>
-                      <span {...stylex.props(styles.subjectCardTitle)}>
-                        <FileText size={13} aria-hidden="true" />{' '}
-                        {docSubject.filename || item.title}
+                    <button
+                      type="button"
+                      onClick={() => setDocPreviewOpen(true)}
+                      {...stylex.props(styles.subjectCard)}
+                    >
+                      <span {...stylex.props(styles.docOpenRow)}>
+                        <span {...stylex.props(styles.subjectCardTitle)}>
+                          <FileText size={13} aria-hidden="true" />{' '}
+                          {docSubject.filename || item.title}
+                        </span>
+                        <span {...stylex.props(styles.docOpenBadge)}>
+                          {t('inbox.bot.openDoc', 'Open')}
+                        </span>
                       </span>
                       <span {...stylex.props(styles.subjectCardMeta)}>
                         {docSubject.lineCount !== undefined ? (
-                          <span>{`${docSubject.lineCount} lines`}</span>
+                          <span>
+                            {t('inbox.bot.linesCount', '{{count}} lines', {
+                              count: docSubject.lineCount,
+                            })}
+                          </span>
                         ) : null}
                         {docSubject.pageCount !== undefined ? (
-                          <span>{`${docSubject.pageCount} pages`}</span>
+                          <span>
+                            {t('inbox.bot.pagesCount', '{{count}} pages', {
+                              count: docSubject.pageCount,
+                            })}
+                          </span>
                         ) : null}
                       </span>
-                    </div>
+                    </button>
                   ) : null}
 
                   {permissionRef ? (
@@ -1619,13 +1942,24 @@ export function BotNeedsYouDeck({
                     <div role="alert" {...stylex.props(styles.errorBox)}>
                       <AlertCircle size={14} aria-hidden="true" />
                       <span>{error}</span>
+                      {retryFn ? (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={retryFn}
+                          {...stylex.props(styles.retryBtn)}
+                        >
+                          <RotateCcw size={11} aria-hidden="true" />
+                          <span>{t('inbox.bot.retry', 'Retry')}</span>
+                        </button>
+                      ) : null}
                     </div>
                   ) : null}
                 </motion.div>
               </AnimatePresence>
 
               <footer {...stylex.props(styles.footer)} data-bot-needs-you-footer="">
-                {permissionRef || genericSettleAllowed ? (
+                {!isResolvedBucket && (permissionRef || genericSettleAllowed) ? (
                   <div {...stylex.props(styles.splitPill)}>
                     <button
                       type="button"
@@ -1780,6 +2114,23 @@ export function BotNeedsYouDeck({
           </div>
         ) : null}
       </AnimatePresence>
+
+      {docSubject && item ? (
+        <Dialog.Root open={docPreviewOpen} onOpenChange={setDocPreviewOpen}>
+          <Dialog.Content xstyle={styles.docDialog} padding="none" gap="none">
+            <Dialog.Header>
+              <Dialog.Title>{docSubject.filename || item.title}</Dialog.Title>
+            </Dialog.Header>
+            <div {...stylex.props(styles.docDialogBody)}>
+              <MarkdownRenderer
+                text={item.details || item.summary || ''}
+                headingAnchors
+                allowImages={false}
+              />
+            </div>
+          </Dialog.Content>
+        </Dialog.Root>
+      ) : null}
     </>
   );
 }

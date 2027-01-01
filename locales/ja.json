@@ -11162,5 +11162,16 @@
   "inbox.bot.moreActions": "その他の操作",
   "inbox.bot.closeDeck": "確認が必要を閉じる",
   "inbox.bot.openGithub": "GitHub で開く",
-  "inbox.bot.justNow": "たった今"
+  "inbox.bot.justNow": "たった今",
+  "inbox.bot.resolvedToday": "今日解決済み",
+  "inbox.bot.retry": "再試行",
+  "inbox.bot.openDoc": "開く",
+  "inbox.bot.fixConflicts": "コンフリクトを解消",
+  "inbox.bot.mergeConflict": "マージコンフリクトがあります",
+  "inbox.bot.checksPassing": "{{passed}}/{{total}} 件のチェック通過",
+  "inbox.bot.checksFailing": "{{failed}} 件のチェック失敗",
+  "inbox.bot.checksRunning": "チェック実行中",
+  "inbox.bot.filesChanged": "{{count}} ファイル",
+  "inbox.bot.linesCount": "{{count}} 行",
+  "inbox.bot.pagesCount": "{{count}} ページ"
 }

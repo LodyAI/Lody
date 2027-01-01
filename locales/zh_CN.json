@@ -11157,5 +11157,16 @@
   "inbox.bot.moreActions": "更多操作",
   "inbox.bot.closeDeck": "关闭待你处理",
   "inbox.bot.openGithub": "在 GitHub 打开",
-  "inbox.bot.justNow": "刚刚"
+  "inbox.bot.justNow": "刚刚",
+  "inbox.bot.resolvedToday": "今日已解决",
+  "inbox.bot.retry": "重试",
+  "inbox.bot.openDoc": "打开",
+  "inbox.bot.fixConflicts": "解决冲突",
+  "inbox.bot.mergeConflict": "检测到合并冲突",
+  "inbox.bot.checksPassing": "{{passed}}/{{total}} 项检查通过",
+  "inbox.bot.checksFailing": "{{failed}} 项检查失败",
+  "inbox.bot.checksRunning": "检查运行中",
+  "inbox.bot.filesChanged": "{{count}} 个文件",
+  "inbox.bot.linesCount": "{{count}} 行",
+  "inbox.bot.pagesCount": "{{count}} 页"
 }

@@ -11332,5 +11332,16 @@
   "inbox.bot.moreActions": "Другие действия",
   "inbox.bot.closeDeck": "Закрыть Требует вас",
   "inbox.bot.openGithub": "Открыть на GitHub",
-  "inbox.bot.justNow": "Только что"
+  "inbox.bot.justNow": "Только что",
+  "inbox.bot.resolvedToday": "Решено сегодня",
+  "inbox.bot.retry": "Повторить",
+  "inbox.bot.openDoc": "Открыть",
+  "inbox.bot.fixConflicts": "Исправить конфликты",
+  "inbox.bot.mergeConflict": "Обнаружены конфликты слияния",
+  "inbox.bot.checksPassing": "{{passed}}/{{total}} проверок пройдено",
+  "inbox.bot.checksFailing": "{{failed}} проверок не пройдено",
+  "inbox.bot.checksRunning": "Проверки выполняются",
+  "inbox.bot.filesChanged": "{{count}} файлов",
+  "inbox.bot.linesCount": "{{count}} строк",
+  "inbox.bot.pagesCount": "{{count}} стр."
 }

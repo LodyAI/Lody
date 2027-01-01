@@ -272,7 +272,7 @@ const styles = stylex.create({
     padding: 6,
     borderWidth: 1,
     borderStyle: 'solid',
-    borderColor: colors.separator,
+    borderColor: `color-mix(in oklab, ${colors.separator} 52%, transparent)`,
     borderRadius: 24,
     cornerShape: corner.shape,
     backgroundColor: colors.wellBackground,
