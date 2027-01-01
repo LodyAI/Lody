@@ -805,6 +805,18 @@ export function createWorkspaceAcceptedInputs(args: {
           return { status: 'accepted' as const, turnId: inputId, active: false };
       }
     };
+    /** Most wire errors carry only a code word. Keep the code and any real reason. */
+    const readable = (error: unknown): unknown => {
+      if (error instanceof SessionInputNotSentError || !(error instanceof Error)) return error;
+      const key = isTransientCanonicalSendError(error)
+        ? 'sessions.inputWaitingToSend'
+        : isExplicitCanonicalRefusal(error) && !/\s/.test(error.message)
+          ? 'sessions.sendError'
+          : undefined;
+      if (!key) return error;
+      const code = (error as { code?: unknown }).code ?? 'busy';
+      return Object.assign(new Error(text(key), { cause: error }), { code });
+    };
     const durableStorage = durableCloud
       ? createCloudCanonicalInputStorage(
           args.accountId,
@@ -855,11 +867,15 @@ export function createWorkspaceAcceptedInputs(args: {
               // The create request authorizes itself and is idempotent per input id.
               if (send.creation && isMissingOrDeniedSession(error))
                 return { status: 'unobserved' as const };
-              throw error;
+              throw readable(error);
             }
           },
           write: async (send, signal) => {
-            const receipt = await basePorts.resources.run(() => submitCanonicalSend(send, signal));
+            const receipt = await basePorts.resources
+              .run(() => submitCanonicalSend(send, signal))
+              .catch((error: unknown) => {
+                throw readable(error);
+              });
             return {
               ...mapCloudReceipt(send.id, receipt),
               dispatchHandled: true,

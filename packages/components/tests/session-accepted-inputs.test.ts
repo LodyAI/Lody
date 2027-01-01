@@ -4115,7 +4115,7 @@ describe('Phase 3C legacy IndexedDB outbox drain & reconciliation', () => {
     let online = false;
     const landed: string[] = [];
     const denied = async () => {
-      throw Object.assign(new Error('session denied'), { code: 'forbidden' });
+      throw Object.assign(new Error('session denied'), { code: 'unauthorized' });
     };
     setCanonicalWorkspaceTransportProvider({
       createHistoryTransport: () => null,

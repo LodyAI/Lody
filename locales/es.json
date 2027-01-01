@@ -6966,6 +6966,7 @@
   "billing.deletedWorkspaces": "Espacios de trabajo eliminados",
   "sessions.inputTargetUnavailable": "Esta conversación fue archivada o eliminada. Se conservó la entrada local.",
   "sessions.inputTargetChanged": "El destino de la conversación cambió. La entrada sigue vinculada a su máquina original.",
+  "sessions.inputWaitingToSend": "Aún no se ha enviado. Se enviará automáticamente cuando se recupere la conexión.",
   "sessions.encryptedRoostNeedsUpdate": "Actualiza Lody en la máquina de la conversación para usar el historial cifrado de Roost.",
   "sessions.inputOwnerNeedsUpdate": "Actualiza la máquina de la conversación para recibir este mensaje.",
   "sessions.inputStorageUnavailable": "Este entorno no puede guardar y entregar el mensaje de forma segura.",

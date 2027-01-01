@@ -6972,6 +6972,7 @@
   "billing.deletedWorkspaces": "Удалённые рабочие пространства",
   "sessions.inputTargetUnavailable": "Эта переписка была архивирована или удалена. Локальный ввод сохранён.",
   "sessions.inputTargetChanged": "Цель переписки изменилась. Ввод по-прежнему привязан к исходной машине.",
+  "sessions.inputWaitingToSend": "Ещё не отправлено. Сообщение отправится автоматически, когда связь восстановится.",
   "sessions.encryptedRoostNeedsUpdate": "Обновите Lody на машине переписки, чтобы использовать зашифрованную историю Roost.",
   "sessions.inputOwnerNeedsUpdate": "Обновите машину переписки, чтобы получить это сообщение.",
   "sessions.inputStorageUnavailable": "Эта среда не может безопасно сохранить и доставить сообщение.",

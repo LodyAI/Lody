@@ -7255,6 +7255,7 @@
   "billing.deletedWorkspaces": "Deleted workspaces",
   "sessions.inputTargetUnavailable": "This conversation was archived or deleted. The local input has been kept.",
   "sessions.inputTargetChanged": "The conversation target changed. The input is still bound to its original machine.",
+  "sessions.inputWaitingToSend": "Not sent yet. It will be sent automatically once the connection is back.",
   "sessions.encryptedRoostNeedsUpdate": "Update Lody on the conversation machine to use encrypted Roost history.",
   "sessions.inputOwnerNeedsUpdate": "Update the conversation machine to receive this message.",
   "sessions.inputStorageUnavailable": "This environment cannot safely save and deliver the message.",

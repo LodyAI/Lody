@@ -6965,6 +6965,7 @@
   "billing.deletedWorkspaces": "삭제된 워크스페이스",
   "sessions.inputTargetUnavailable": "이 대화가 보관되었거나 삭제되었습니다. 로컬 입력 내용은 유지되었습니다.",
   "sessions.inputTargetChanged": "대화 대상이 변경되었습니다. 입력 내용은 여전히 원래 머신에 연결되어 있습니다.",
+  "sessions.inputWaitingToSend": "아직 전송되지 않았습니다. 연결이 복구되면 자동으로 전송됩니다.",
   "sessions.encryptedRoostNeedsUpdate": "암호화된 Roost 기록을 사용하려면 대화 머신의 Lody를 업데이트하세요.",
   "sessions.inputOwnerNeedsUpdate": "이 메시지를 수신하려면 대화 머신을 업데이트하세요.",
   "sessions.inputStorageUnavailable": "이 환경에서는 메시지를 안전하게 저장하고 전달할 수 없습니다.",

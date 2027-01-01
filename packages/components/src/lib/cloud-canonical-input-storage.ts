@@ -94,7 +94,7 @@ export function isExplicitCanonicalRefusal(error: unknown): boolean {
  */
 export function isMissingOrDeniedSession(error: unknown): boolean {
   const code = readCanonicalErrorCode(error);
-  return code === 'forbidden' || code === 'notFound';
+  return code === 'unauthorized' || code === 'forbidden' || code === 'notFound';
 }
 
 type StoredAttachmentBlob = {

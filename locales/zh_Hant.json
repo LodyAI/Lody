@@ -7252,6 +7252,7 @@
   "billing.deletedWorkspaces": "已刪除的工作區",
   "sessions.inputTargetUnavailable": "此對話已封存或刪除，本機輸入內容已保留。",
   "sessions.inputTargetChanged": "對話的目標機器已變更，此輸入仍繫結至原本的機器。",
+  "sessions.inputWaitingToSend": "尚未傳送，恢復連線後會自動傳送。",
   "sessions.encryptedRoostNeedsUpdate": "請更新對話所在機器上的 Lody，以使用加密 Roost 歷史記錄。",
   "sessions.inputOwnerNeedsUpdate": "請更新對話所在的機器，才能接收此訊息。",
   "sessions.inputStorageUnavailable": "目前環境無法安全儲存並傳遞此訊息。",

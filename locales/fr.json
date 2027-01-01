@@ -6966,6 +6966,7 @@
   "billing.deletedWorkspaces": "Espaces de travail supprimés",
   "sessions.inputTargetUnavailable": "Cette conversation a été archivée ou supprimée. La saisie locale a été conservée.",
   "sessions.inputTargetChanged": "La cible de la conversation a changé. La saisie reste liée à sa machine d’origine.",
+  "sessions.inputWaitingToSend": "Pas encore envoyé. L’envoi se fera automatiquement dès le retour de la connexion.",
   "sessions.encryptedRoostNeedsUpdate": "Mettez à jour Lody sur la machine de la conversation pour utiliser l’historique Roost chiffré.",
   "sessions.inputOwnerNeedsUpdate": "Mettez à jour la machine de la conversation pour recevoir ce message.",
   "sessions.inputStorageUnavailable": "Cet environnement ne peut pas enregistrer et remettre le message de manière fiable.",

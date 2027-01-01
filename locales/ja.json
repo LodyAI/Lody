@@ -6965,6 +6965,7 @@
   "billing.deletedWorkspaces": "削除済みのワークスペース",
   "sessions.inputTargetUnavailable": "この会話はアーカイブまたは削除されました。ローカルの入力内容は保持されています。",
   "sessions.inputTargetChanged": "会話の対象マシンが変更されました。入力内容は元のマシンに紐づいたままです。",
+  "sessions.inputWaitingToSend": "まだ送信されていません。接続が回復すると自動的に送信されます。",
   "sessions.encryptedRoostNeedsUpdate": "暗号化された Roost 履歴を使用するには、会話マシンの Lody をアップデートしてください。",
   "sessions.inputOwnerNeedsUpdate": "このメッセージを受信するには、会話マシンをアップデートしてください。",
   "sessions.inputStorageUnavailable": "この環境ではメッセージを安全に保存・送信できません。",

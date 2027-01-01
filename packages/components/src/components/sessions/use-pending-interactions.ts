@@ -38,6 +38,9 @@ export interface InteractionQueue {
   respond: (entry: PendingPermission, outcome: PermissionOutcome) => Promise<void>;
 }
 
+/** The watch opens before a new conversation exists, and ends with the connection. */
+const WATCH_REOPEN_MS = [500, 1_000, 2_000, 5_000];
+
 type Snapshot = { target: object; pending: PendingPermission[]; failed: boolean };
 
 function mapOutcomeToCanonicalAnswer(outcome: PermissionOutcome): {
@@ -162,11 +165,18 @@ export function usePendingInteractions({
   const hasPending = !!current?.pending.length;
   const waiting = status === 'requestPermission' || (!status && !!awaitingUserSince);
   const sequence = useRef(0);
+  const reopenAttempts = useRef(0);
   const lastAttempt = useRef<{ key: string; reply: InteractionReply } | null>(null);
 
   useEffect(() => {
     if (!canonicalTarget || !visible) return;
     let stopped = false;
+    let reopenTimer: ReturnType<typeof setTimeout> | undefined;
+    const reopen = () => {
+      if (stopped || reopenTimer) return;
+      const attempt = Math.min(reopenAttempts.current++, WATCH_REOPEN_MS.length - 1);
+      reopenTimer = setTimeout(retry, WATCH_REOPEN_MS[attempt]);
+    };
     let handle: { close(): void | Promise<void> } | null = null;
     const closeHandle = () => {
       if (!handle) return;
@@ -176,6 +186,7 @@ export function usePendingInteractions({
     };
     const applyItems = (items: readonly CanonicalInteractionRow[]) => {
       if (stopped) return;
+      reopenAttempts.current = 0;
       const pending = items.map(projectCanonicalInteractionRow);
       setSnapshot({ target: canonicalTarget, pending, failed: false });
     };
@@ -200,6 +211,7 @@ export function usePendingInteractions({
             pending: prev?.target === canonicalTarget ? prev.pending : [],
             failed: true,
           }));
+          reopen();
         }
       })
       .then(
@@ -221,14 +233,16 @@ export function usePendingInteractions({
             pending: prev?.target === canonicalTarget ? prev.pending : [],
             failed: true,
           }));
+          reopen();
         }
       );
 
     return () => {
       stopped = true;
+      clearTimeout(reopenTimer);
       closeHandle();
     };
-  }, [canonicalTarget, visible, connection, revision, targetKey]);
+  }, [canonicalTarget, visible, connection, revision, targetKey, retry]);
 
   useEffect(() => {
     if (!legacyTarget || !visible) return;

@@ -560,4 +560,68 @@ describe('usePendingInteractions canonical plaintext cloud flow', () => {
       });
     });
   });
+
+  it('shows a pending approval once a watch refused before the conversation existed reopens', async () => {
+    let refusals = 1;
+    setCanonicalWorkspaceTransportProvider({
+      createHistoryTransport: () => null,
+      createInputTransport: () =>
+        ({ respondInteraction: async () => ({ requestId: 'r', outcome: 'accepted' }) }) as never,
+      createWorkspaceDataTransport: () =>
+        ({
+          watchInteractions: async (_sessionId: string, onEvent: (event: unknown) => void) => {
+            if (refusals-- > 0)
+              throw Object.assign(new Error('unauthorized'), { code: 'unauthorized' });
+            onEvent({
+              kind: 'snapshot',
+              revision: 1,
+              consistency: 'live',
+              items: [
+                {
+                  requestId: 'req-late',
+                  bindingToken: 'bt_late',
+                  title: 'Approve edit',
+                  options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+                  requestedAtMs: 1,
+                  deadlineMs: null,
+                  contextComplete: true,
+                },
+              ],
+            });
+            return { close: () => {} };
+          },
+        }) as never,
+    });
+    const runtime = {
+      workspaceId: 'jx7plaincloud' as WorkspaceId,
+      contentMode: 'plaintext',
+    } as unknown as WorkspaceRuntime;
+    let queue: ReturnType<typeof usePendingInteractions>;
+    const Probe = () => {
+      queue = usePendingInteractions({
+        runtime,
+        machineId: 'm_remote_a' as MachineId,
+        sessionId: 's-new' as SessionId,
+        userId: 'cloud-user-1',
+        historyBackend: 'roost',
+        supported: true,
+        visible: true,
+        connection: 'online',
+        status: 'requestPermission',
+      });
+      return null;
+    };
+    vi.useFakeTimers();
+    try {
+      container = document.createElement('div');
+      document.body.appendChild(container);
+      root = createRoot(container);
+      await act(async () => root!.render(createElement(Probe)));
+      expect(queue?.pending).toEqual([]);
+      await act(async () => vi.advanceTimersByTimeAsync(5_000));
+      expect(queue?.pending.map((entry) => entry.permission.requestId)).toEqual(['req-late']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

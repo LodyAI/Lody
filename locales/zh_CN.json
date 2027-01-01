@@ -7254,6 +7254,7 @@
   "billing.deletedWorkspaces": "已删除的工作区",
   "sessions.inputTargetUnavailable": "这个对话已归档或删除，本地输入仍然保留。",
   "sessions.inputTargetChanged": "对话的目标机器发生了变化，输入仍绑定原来的机器。",
+  "sessions.inputWaitingToSend": "尚未发送，恢复连接后会自动发送。",
   "sessions.encryptedRoostNeedsUpdate": "请更新会话所在机器的 Lody，以使用加密 Roost 历史记录。",
   "sessions.inputOwnerNeedsUpdate": "请更新会话所在的机器，再接收这条消息。",
   "sessions.inputStorageUnavailable": "当前环境无法安全保存和投递这条消息。",
