@@ -77,6 +77,14 @@ pub(crate) fn take_settled_turn_ids(slot: &Arc<Mutex<SessionSlot>>, primary: &st
     ids
 }
 
+pub(super) fn terminal_status(outcome: TurnOutcome) -> (&'static str, bool) {
+    match outcome {
+        TurnOutcome::Completed => ("handled", false),
+        TurnOutcome::Canceled => ("canceled", false),
+        TurnOutcome::Silent | TurnOutcome::Failed | TurnOutcome::Interrupted => ("failed", true),
+    }
+}
+
 impl LoroSessionRunner {
     pub(crate) fn set_turn_settlement_hook(&self, hook: TurnSettlementHook) {
         *self.settlement_hook.write() = Some(hook);
@@ -123,13 +131,7 @@ impl LoroSessionRunner {
         let latest_usage = port.and_then(|p| p.latest_usage());
         let turn_ids = take_settled_turn_ids(slot, turn_id);
         if !ownership_lost {
-            let (status, failed) = match outcome {
-                TurnOutcome::Completed => ("handled", false),
-                TurnOutcome::Canceled => ("canceled", false),
-                TurnOutcome::Silent | TurnOutcome::Failed | TurnOutcome::Interrupted => {
-                    ("failed", true)
-                }
-            };
+            let (status, failed) = terminal_status(outcome);
             for tid in &turn_ids {
                 self.record_terminal_turn(ws, session_id, tid, status, failed);
             }

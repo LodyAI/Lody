@@ -28,6 +28,14 @@ The runtime sets the Lody Session and workspace owner after merging launch envir
 A Tab keeps its own Session id and uses its parent as workspace owner. The adapter's
 ACP id is for protocol calls such as resume and fork. Title generation runs separately.
 
+## Steer history
+
+A running turn can accept multiple Steers. Each accepted input keeps its own
+user turn ID while the latest input owns the active invocation. The runtime
+tracks the IDs accepted in that generation and writes their terminal status
+to Loro or Roost before publishing the last input's completion pointer. An
+unrelated queued or unconfirmed input stays outside that set.
+
 ## Notification previews
 
 For plaintext workspaces, the [notification dispatcher](crates/runtime/src/notifications.rs)
@@ -166,6 +174,15 @@ The first `session/dispatch-turn` request can arrive before or after its Loro
 queue row. Once the daemon sees that row, the request only wakes the queue.
 The stored message supplies the content. Withdrawing it also retires its pending
 request, so a retry cannot submit the original text.
+
+A legacy plaintext `session/steer` can reach the Rust host before its history
+row. Loro and Roost share the Session lock and record the attempt in
+`steerOperationLedger` before calling the Agent. New receipts bind the verified
+sender, input and target. A matching retry reuses an applied result or an
+explicit refusal. After a refusal the Loro client must publish the follow-up
+before recovery can show it as queued. The Roost host owns that step. A
+conflicting retry or an uncertain delivery stays unresolved. History dispatch
+and queue promotion both honor `steerTurnStatuses` when a late row arrives.
 
 After Stop, a request may promote only its own unpaused, unedited row at the
 front of the ready queue. The daemon checks the turn ID while holding the session

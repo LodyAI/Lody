@@ -1063,7 +1063,8 @@ pub enum LoroSessionDocMutation {
     PromotePendingApplyUserTurn {
         turn_id: String,
     },
-    /// Updates a user turn's status only when its current status is `pending_apply`.
+    /// Update only a still-pending Steer. A reader can observe `processing`
+    /// before its own confirmation arrives, so mark it read in the same write.
     SetUserTurnStatusIfPendingApply {
         turn_id: String,
         status: String,

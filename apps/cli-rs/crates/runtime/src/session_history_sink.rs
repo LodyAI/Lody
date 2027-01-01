@@ -1,4 +1,5 @@
 mod interactions;
+mod steer;
 mod worktree_script;
 
 use crate::parse_agent_config_record;
