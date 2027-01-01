@@ -397,7 +397,7 @@ describe('resolveBuiltinACPSetting', () => {
       });
       expect(launch).toEqual({
         command: process.execPath,
-        args: [expect.stringContaining('stdio-cli.js'), '--example'],
+        args: [expect.stringContaining('stdio-cli.js'), '--no-session-title', '--example'],
         env: {
           SORBET_OBSERVABILITY_RECORDING: 'false',
           SORBET_OBSERVABILITY_CONFIG: '',
