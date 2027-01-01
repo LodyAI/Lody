@@ -357,24 +357,23 @@ impl DesktopWindow {
         Ok(())
     }
 
-    async fn check_cloud_write_role(&self, ws: &WorkspaceId, user: &UserId) -> PortResult<()> {
+    /// Refreshes the cached read-only state from the live workspace role. A lookup
+    /// that fails or returns nothing leaves the last known state in place.
+    async fn refresh_cloud_write_role(&self, ws: &WorkspaceId, user: &UserId) {
         let runtime = self.runtime();
-        let role = runtime
+        let Ok(Some(role)) = runtime
             .control_backend()
             .auth_and_access()
             .fetch_ordinary_workspace_role(ws, user)
-            .await?;
-        if let Some(role) = role.as_deref() {
-            let normalized = role.trim().to_ascii_lowercase();
-            if matches!(normalized.as_str(), "guest" | "viewer") {
-                runtime.set_workspace_read_only_for(ws, true);
-                return Err(forbidden("cloud workspace read only"));
-            }
-            if matches!(normalized.as_str(), "owner" | "admin" | "member") {
-                runtime.set_workspace_read_only_for(ws, false);
-            }
+            .await
+        else {
+            return;
+        };
+        match role.trim().to_ascii_lowercase().as_str() {
+            "guest" | "viewer" => runtime.set_workspace_read_only_for(ws, true),
+            "owner" | "admin" | "member" => runtime.set_workspace_read_only_for(ws, false),
+            _ => {}
         }
-        Ok(())
     }
 
     async fn check_cloud_entitlement(&self, ws: &WorkspaceId, user: &UserId) -> PortResult<()> {
@@ -438,7 +437,10 @@ impl DesktopWindow {
             ));
         }
         self.next_plaintext_cloud_verify(ws, user).await?;
-        self.check_cloud_write_role(ws, user).await?;
+        let ((), entitlement) = tokio::join!(
+            self.refresh_cloud_write_role(ws, user),
+            self.check_cloud_entitlement(ws, user),
+        );
         let runtime = self.runtime();
         if runtime.workspace_read_only_for(ws) {
             return Err(forbidden("cloud workspace read only"));
@@ -446,7 +448,7 @@ impl DesktopWindow {
         self.authorize_workspace_write(ws).await?;
         self.authorize_roost_session(ws.clone(), sid.clone(), SessionAccess::Write)
             .await?;
-        self.check_cloud_entitlement(ws, user).await?;
+        entitlement?;
 
         let (_, fields) = load_session_meta_fields_cas(runtime, ws, sid).await?;
         ensure_writable_roost_meta(&fields)?;
@@ -711,7 +713,6 @@ impl DesktopWindow {
         change: LocalDraftChange,
     ) -> PortResult<bool> {
         self.next_plaintext_cloud_verify(ws, user).await?;
-        self.check_cloud_write_role(ws, user).await?;
         let runtime = self.runtime();
         if runtime.workspace_read_only_for(ws) {
             return Err(forbidden("cloud workspace read only"));
@@ -900,7 +901,6 @@ impl DesktopWindow {
         edit: LocalDraftEdit,
     ) -> PortResult<Value> {
         self.next_plaintext_cloud_verify(ws, user).await?;
-        self.check_cloud_write_role(ws, user).await?;
         let runtime = self.runtime();
         if runtime.workspace_read_only_for(ws) {
             return Err(forbidden("cloud workspace read only"));
