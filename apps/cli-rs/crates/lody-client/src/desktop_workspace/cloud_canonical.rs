@@ -346,7 +346,15 @@ impl DesktopWindow {
         composed_text: &str,
         input_config: Value,
     ) -> PortResult<SendTurnResult> {
-        if !validate_uuid_like(input_id) || composed_text.trim().is_empty() {
+        let has_non_text_block = input_config
+            .get("inputBlocks")
+            .and_then(Value::as_array)
+            .is_some_and(|blocks| {
+                blocks
+                    .iter()
+                    .any(|b| b.get("type").and_then(Value::as_str) != Some("text"))
+            });
+        if !validate_uuid_like(input_id) || (composed_text.trim().is_empty() && !has_non_text_block) {
             return Err(PortError::new(
                 PortErrorKind::InvalidInput,
                 "invalid cloud canonical input",

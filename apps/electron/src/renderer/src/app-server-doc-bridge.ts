@@ -886,10 +886,7 @@ export function createCanonicalWorkspaceClientRegistry(options: {
             .readSessionMeta(sessionId, signal)
           const remoteMachineId = meta?.machineId?.trim()
           if (!remoteMachineId) {
-            throw new CanonicalClientError(
-              'unauthorized',
-              'Target session metadata is unavailable'
-            )
+            throw new CanonicalClientError('unauthorized', 'Target session metadata is unavailable')
           }
           machineId = remoteMachineId
         }
@@ -907,11 +904,7 @@ export function createCanonicalWorkspaceClientRegistry(options: {
     return {
       cloudDirectOnly: !isLocalWorkspace,
       async submit(params, signal) {
-        const { wsClient, target } = await requireTarget(
-          params.sessionId,
-          signal,
-          params.machineId
-        )
+        const { wsClient, target } = await requireTarget(params.sessionId, signal, params.machineId)
         let modePart: CanonicalSendMode
         if (params.mode === 'steer' || params.mode === 'interruptAndSend') {
           if (!params.expectedTurnId) {

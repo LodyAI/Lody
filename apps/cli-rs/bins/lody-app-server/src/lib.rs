@@ -174,6 +174,8 @@ pub fn build_server_state_with_data_dir_and_ports(
         server_version: APP_SERVER_VERSION.to_string(),
         #[cfg(feature = "desktop-next")]
         next_pending: Arc::new(crate::next::NextPendingStore::new(&data_dir)),
+        #[cfg(feature = "desktop-next")]
+        cloud_attachments: None,
         data_dir,
         #[cfg(feature = "desktop-next")]
         desktop_next_allowed: false,

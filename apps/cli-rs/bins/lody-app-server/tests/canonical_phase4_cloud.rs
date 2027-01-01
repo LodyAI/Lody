@@ -1580,13 +1580,109 @@ async fn cloud_canonical_plaintext_full_lifecycle_live_watch_fence_and_cold_rest
         ),
     ] {
         let resp = ui.request(q_id, q_method, q_params).await;
-        assert_rpc_err(
-            &resp,
-            error_codes::UNAUTHORIZED,
-            "unauthorized",
-            q_method,
-        );
+        assert_rpc_err(&resp, error_codes::UNAUTHORIZED, "unauthorized", q_method);
     }
+
+    // 7d. Attachment staging works on plaintext cloud Roost sessions without local
+    //     agent runtime, scoped to the session's remote machineId; submit returns
+    //     Unsupported honestly when no cloud attachment uploader is configured.
+    let att_input_id = "55555555-5555-4555-8555-555555555555";
+    let att_bytes = b"hello";
+    let begin_resp = ui
+        .request(
+            220,
+            lody_app_protocol::METHOD_ATTACHMENT_STAGE,
+            json!({
+                "op": "begin",
+                "workspaceId": ws_plain.0,
+                "sessionId": sid_roost.0,
+                "inputId": att_input_id,
+                "text": "",
+                "mode": "send",
+                "attachments": [{
+                    "kind": "file",
+                    "fileName": "hello.txt",
+                    "mimeType": "text/plain",
+                    "sizeBytes": att_bytes.len(),
+                }],
+            }),
+        )
+        .await;
+    assert_eq!(
+        begin_resp.get("result").and_then(|r| r.get("ready")),
+        Some(&json!(false)),
+        "begin response: {begin_resp}"
+    );
+    let chunk_resp = ui
+        .request(
+            221,
+            lody_app_protocol::METHOD_ATTACHMENT_STAGE,
+            json!({
+                "op": "chunk",
+                "workspaceId": ws_plain.0,
+                "sessionId": sid_roost.0,
+                "inputId": att_input_id,
+                "index": 0,
+                "offset": 0,
+                "base64": base64::engine::general_purpose::STANDARD.encode(att_bytes),
+            }),
+        )
+        .await;
+    assert_eq!(
+        chunk_resp.get("result").and_then(|r| r.get("ready")),
+        Some(&json!(true)),
+        "chunk response: {chunk_resp}"
+    );
+    let submit_att_resp = ui
+        .request(
+            222,
+            METHOD_INPUT_SUBMIT,
+            serde_json::to_value(Submit {
+                target: Target {
+                    workspace_id: ws_plain.clone(),
+                    session_id: sid_roost.clone(),
+                    machine_id: MachineId("m_remote_a".to_owned()),
+                },
+                input_id: InputId(att_input_id.to_owned()),
+                text: String::new(),
+                mode: SendMode::Send {},
+                attachments: vec![lody_app_protocol::next::Attachment {
+                    kind: lody_app_protocol::next::AttachmentKind::File,
+                    file_name: "hello.txt".to_owned(),
+                    mime_type: "text/plain".to_owned(),
+                    size_bytes: att_bytes.len() as u64,
+                }],
+                quotes: Vec::new(),
+                run_config: None,
+                create_session: None,
+            })
+            .expect("attachment submit"),
+        )
+        .await;
+    assert_rpc_err(
+        &submit_att_resp,
+        error_codes::UNAVAILABLE,
+        "unsupported",
+        "attachment submit without cloud uploader",
+    );
+    let cancel_att_resp = ui
+        .request(
+            223,
+            lody_app_protocol::METHOD_ATTACHMENT_CANCEL,
+            json!({
+                "workspaceId": ws_plain.0,
+                "sessionId": sid_roost.0,
+                "inputId": att_input_id,
+            }),
+        )
+        .await;
+    assert_eq!(
+        cancel_att_resp
+            .get("result")
+            .and_then(|r| r.get("canceled")),
+        Some(&json!(true)),
+        "cancel response: {cancel_att_resp}"
+    );
 
     // 8. Unsupported Round-1 cloud queries & mutations fail honestly with Unsupported (-32005).
     for (id, method, params) in [

@@ -293,24 +293,53 @@ impl Host {
             .transpose()?;
         let target = &input.target;
         if self.is_cloud() {
-            if !input.attachments.is_empty() || input.create_session.is_some() {
+            if input.create_session.is_some() {
                 return Err(Error::Unsupported);
             }
-            let cloud_mode = match input.mode {
+            let cloud_mode = match &input.mode {
                 SendMode::Send {} => PlaintextCloudSubmitMode::Send,
                 SendMode::Queue {} => PlaintextCloudSubmitMode::Queue,
                 SendMode::Steer { expected_turn_id } => PlaintextCloudSubmitMode::Steer {
-                    expected_turn_id: expected_turn_id.0,
+                    expected_turn_id: expected_turn_id.0.clone(),
                 },
                 SendMode::InterruptAndSend { expected_turn_id } => {
                     PlaintextCloudSubmitMode::InterruptAndSend {
-                        expected_turn_id: expected_turn_id.0,
+                        expected_turn_id: expected_turn_id.0.clone(),
                     }
                 }
             };
             let mut cfg = serde_json::Map::new();
             cfg.insert("prompt".to_owned(), Value::String(composed.prompt.clone()));
-            if !input.quotes.is_empty()
+            if !input.attachments.is_empty() {
+                if self
+                    .lookup_for_target(
+                        &target.session_id,
+                        Some(&target.machine_id),
+                        &input.input_id.0,
+                        None,
+                    )
+                    .await?
+                    == Receipt::Accepted
+                {
+                    self.record_receipt_for_machine(
+                        &target.session_id,
+                        &target.machine_id,
+                        &input.input_id,
+                        Receipt::Accepted,
+                    )
+                    .await;
+                    return Ok(Receipt::Accepted);
+                }
+                let offer = self.materialize_cloud_offer(&input).await?;
+                let mut blocks = match offer {
+                    Offer::Known(receipt) => return Ok(receipt),
+                    Offer::New { blocks, .. } => blocks,
+                };
+                if let Some(text_block) = composed.text_block.clone() {
+                    blocks.insert(0, text_block);
+                }
+                cfg.insert("inputBlocks".to_owned(), Value::Array(blocks));
+            } else if !input.quotes.is_empty()
                 && let Some(text_block) = composed.text_block.clone()
             {
                 cfg.insert("inputBlocks".to_owned(), Value::Array(vec![text_block]));
@@ -335,13 +364,23 @@ impl Host {
                 .await
                 .map_err(port)?;
             self.verify().await?;
-            return Ok(match outcome {
+            let receipt = match outcome {
                 SendTurnResult::Accepted { .. }
                 | SendTurnResult::Uploaded { .. }
                 | SendTurnResult::Queued { .. } => Receipt::Accepted,
                 SendTurnResult::Unknown { .. } => Receipt::Unknown,
                 SendTurnResult::NotSent { .. } => Receipt::Rejected,
-            });
+            };
+            if !input.attachments.is_empty() {
+                self.record_receipt_for_machine(
+                    &target.session_id,
+                    &target.machine_id,
+                    &input.input_id,
+                    receipt,
+                )
+                .await;
+            }
+            return Ok(receipt);
         }
         let runtime = self
             .server

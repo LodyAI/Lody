@@ -9,11 +9,12 @@ use super::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use lody_app::ApplicationService as _;
 use lody_app_protocol::next::{
-    Attachment, AttachmentKind, Error, InputId, Receipt, ScopeId, SessionId, Submit,
+    Attachment, AttachmentKind, Error, InputId, MachineId, Receipt, ScopeId, SessionId, Submit,
 };
 use lody_ports::{
-    LocalImageSource, PrepareAttachmentRequest, PrepareLocalImageRequest, SessionAttachmentPort,
-    SessionImageMime,
+    CloudAttachmentUploadPort, LocalImageSource, PrepareAttachmentRequest,
+    PrepareLocalImageRequest, SessionAttachmentPort, SessionImageMime, UploadedSessionFile,
+    UploadedSessionImage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -182,6 +183,102 @@ fn storage(_: std::io::Error) -> Error {
 
 fn part_path(root: &Path, scope: &str, input: &InputId, index: usize) -> PathBuf {
     root.join(format!("{scope}-{}-{index}.part", input.0))
+}
+
+struct TempUploadLink {
+    dir: PathBuf,
+    path: PathBuf,
+}
+
+impl TempUploadLink {
+    fn create(root: &Path, part: &Path, file_name: &str, fallback: &str) -> Result<Self, Error> {
+        let base = file_name
+            .rsplit(['/', '\\'])
+            .next()
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty() && *s != "." && *s != ".." && !s.chars().any(char::is_control)
+            })
+            .unwrap_or(fallback);
+        let dir = root.join(format!(".upload-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).map_err(storage)?;
+        let path = dir.join(base);
+        if fs::hard_link(part, &path).is_err() {
+            if let Err(err) = fs::copy(part, &path) {
+                let _ = fs::remove_dir_all(&dir);
+                return Err(storage(err));
+            }
+        }
+        Ok(Self { dir, path })
+    }
+}
+
+impl Drop for TempUploadLink {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn cloud_image_block(uploaded: UploadedSessionImage, spec: &Attachment) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("type".to_owned(), json!("image"));
+    map.insert("imageId".to_owned(), json!(uploaded.image_id));
+    if let Some(transport) = uploaded.transport.filter(|t| t == "r2" || t == "local") {
+        map.insert("transport".to_owned(), json!(transport));
+        if transport == "local" {
+            if let Some(machine_id) = uploaded.machine_id {
+                map.insert("machineId".to_owned(), json!(machine_id));
+            }
+            if let Some(local_image_id) = uploaded.local_image_id {
+                map.insert("localImageId".to_owned(), json!(local_image_id));
+            }
+        }
+    } else if let Some(machine_id) = uploaded.machine_id
+        && let Some(local_image_id) = uploaded.local_image_id
+    {
+        map.insert("machineId".to_owned(), json!(machine_id));
+        map.insert("localImageId".to_owned(), json!(local_image_id));
+    }
+    map.insert("mimeType".to_owned(), json!(uploaded.mime_type));
+    if let Some(name) = uploaded
+        .file_name
+        .filter(|n| !n.trim().is_empty())
+        .or_else(|| (!spec.file_name.trim().is_empty()).then(|| spec.file_name.clone()))
+    {
+        map.insert("fileName".to_owned(), json!(name));
+    }
+    map.insert("sizeBytes".to_owned(), json!(uploaded.size_bytes));
+    if let Some(w) = uploaded.width.filter(|&v| v > 0) {
+        map.insert("width".to_owned(), json!(w));
+    }
+    if let Some(h) = uploaded.height.filter(|&v| v > 0) {
+        map.insert("height".to_owned(), json!(h));
+    }
+    if let Some(storage_session_id) = uploaded.storage_session_id {
+        map.insert("storageSessionId".to_owned(), json!(storage_session_id));
+    }
+    Value::Object(map)
+}
+
+fn cloud_file_block(uploaded: UploadedSessionFile) -> Value {
+    let mut map = serde_json::Map::new();
+    let transport = uploaded
+        .transport
+        .filter(|t| t == "r2" || t == "local")
+        .unwrap_or_else(|| "r2".to_owned());
+    map.insert("type".to_owned(), json!("file"));
+    map.insert("fileId".to_owned(), json!(uploaded.file_id));
+    map.insert("fileName".to_owned(), json!(uploaded.file_name));
+    map.insert("mimeType".to_owned(), json!(uploaded.mime_type));
+    map.insert("sizeBytes".to_owned(), json!(uploaded.size_bytes));
+    map.insert("sha256".to_owned(), json!(uploaded.sha256));
+    map.insert("textPreview".to_owned(), json!(uploaded.text_preview));
+    map.insert("transport".to_owned(), json!(transport));
+    map.insert("uploadedAt".to_owned(), json!(uploaded.uploaded_at));
+    if let Some(storage_session_id) = uploaded.storage_session_id {
+        map.insert("storageSessionId".to_owned(), json!(storage_session_id));
+    }
+    Value::Object(map)
 }
 
 fn seal(path: &Path, spec: &Attachment) -> Result<String, Error> {
@@ -582,6 +679,86 @@ impl<'a> Sources<'a> {
         Ok(blocks)
     }
 
+    fn materialize_cloud(
+        &mut self,
+        idx: usize,
+        uploader: &dyn CloudAttachmentUploadPort,
+    ) -> Result<Vec<Value>, Error> {
+        if !self.entries[idx].ready() {
+            return Err(Error::Busy);
+        }
+        let attachment_count = self.entries[idx].input.attachments.len();
+        if self.entries[idx].prepared.len() > attachment_count {
+            return Err(Error::Unconfirmed);
+        }
+        for i in self.entries[idx].prepared.len()..attachment_count {
+            let (ws, sid, input_id, spec, sealed) = {
+                let source = &self.entries[idx];
+                (
+                    source.input.target.workspace_id.clone(),
+                    source.input.target.session_id.clone(),
+                    source.input.input_id.clone(),
+                    source.input.attachments[i].clone(),
+                    source.parts[i].sealed.clone(),
+                )
+            };
+            let path = part_path(&self.root, &self.key, &input_id, i);
+            if sealed.as_deref() != Some(seal(&path, &spec)?.as_str()) {
+                return Err(Error::Unconfirmed);
+            }
+            let fallback = match spec.kind {
+                AttachmentKind::Image => "image",
+                AttachmentKind::File => "file",
+            };
+            let link = TempUploadLink::create(&self.root, &path, &spec.file_name, fallback)?;
+            let block = match spec.kind {
+                AttachmentKind::Image => {
+                    let uploaded = uploader
+                        .upload_session_image(&ws, &sid, &link.path, Some(&spec.mime_type))
+                        .map_err(port)?;
+                    cloud_image_block(uploaded, &spec)
+                }
+                AttachmentKind::File => {
+                    let uploaded = uploader
+                        .upload_session_file(&ws, &sid, &link.path, Some(&spec.mime_type))
+                        .map_err(port)?;
+                    cloud_file_block(uploaded)
+                }
+            };
+            drop(link);
+            // Persist each uploaded block immediately while leaving `submitted = false`
+            // so a partial failure retries only the remaining attachments.
+            self.entries[idx].prepared.push(block);
+            self.save()?;
+        }
+        Ok(self.entries[idx].prepared.clone())
+    }
+
+    fn freeze_cloud(
+        &mut self,
+        snapshot: Option<&PendingSnapshot>,
+        input: &Submit,
+        config: Value,
+        uploader: &dyn CloudAttachmentUploadPort,
+        now: u64,
+    ) -> Result<Offer, Error> {
+        if input.attachments.is_empty() || self.find(&input.input_id).is_none() {
+            return Err(Error::InvalidRequest);
+        }
+        let (idx, _) = self.reserve(snapshot, input, &config, now)?;
+        let blocks = self.materialize_cloud(idx, uploader)?;
+        let digest = binding(input, &config)?;
+        let reserved =
+            self.pending
+                .freeze_bound(self.scope, &input.input_id.0, now, Some(digest))?;
+        if reserved.is_some() {
+            return Err(Error::Unconfirmed);
+        }
+        self.entries[idx].submitted = true;
+        self.save()?;
+        Ok(Offer::New { config, blocks })
+    }
+
     fn freeze(
         &mut self,
         snapshot: Option<&PendingSnapshot>,
@@ -681,6 +858,123 @@ pub(super) fn expected_config(
 }
 
 impl Host {
+    fn cloud_target_machine(&self, sid: &SessionId) -> Result<MachineId, Error> {
+        let meta = self.session(sid)?;
+        let machine = meta
+            .get("machineId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && !m.chars().any(char::is_control))
+            .ok_or(Error::Unauthorized)?;
+        Ok(MachineId(machine.to_owned()))
+    }
+
+    pub(super) async fn attachments_cloud(&self, mut data: Value) -> Result<Value, Error> {
+        let object = data.as_object_mut().ok_or(Error::InvalidRequest)?;
+        let sid: SessionId = parse(object.remove("sessionId").ok_or(Error::InvalidRequest)?)?;
+        if lody_app::local_roost::archived(&self.session(&sid)?) {
+            return Err(Error::Unauthorized);
+        }
+        let machine = self.cloud_target_machine(&sid)?;
+        let clock = self.server.ports.clock.clone();
+        let pending = self.server.next_pending.clone();
+        let scope = self.pending_scope_for(&sid, &machine)?;
+        let window = self.scope;
+        let dir = self.server.data_dir.clone();
+        let result = if object.get("action").and_then(Value::as_str) == Some("begin") {
+            object.remove("action");
+            if object
+                .insert(
+                    "target".to_owned(),
+                    json!({
+                        "workspaceId": self.owner.ws,
+                        "sessionId": sid,
+                        "machineId": machine,
+                    }),
+                )
+                .is_some()
+            {
+                return Err(Error::InvalidRequest);
+            }
+            let input: Submit = parse(data)?;
+            input.validate(CAPS)?;
+            if input.create_session.is_some() {
+                return Err(Error::Unsupported);
+            }
+            self.validate_input(&input)?;
+            if self
+                .lookup_for_target(&sid, Some(&machine), &input.input_id.0, None)
+                .await?
+                == Receipt::Accepted
+            {
+                return Err(Error::Unconfirmed);
+            }
+            tokio::task::spawn_blocking(move || {
+                let config = json!({});
+                if pending
+                    .binding(&scope, &input.input_id.0, &binding(&input, &config)?)?
+                    .is_some()
+                {
+                    return Err(Error::Unconfirmed);
+                }
+                let now = clock.now_epoch_ms().as_u64();
+                Sources::with(&dir, &pending, &scope, now, |store, snapshot| {
+                    store.begin(snapshot, &input, &config, now, window)
+                })
+            })
+            .await
+        } else {
+            let action: Action = parse(data)?;
+            tokio::task::spawn_blocking(move || {
+                let now = clock.now_epoch_ms().as_u64();
+                Sources::with(&dir, &pending, &scope, now, |store, snapshot| {
+                    store.action(action, window, snapshot, now)
+                })
+            })
+            .await
+        }
+        .map_err(|_| Error::Unconfirmed)??;
+        self.verify().await?;
+        self.session(&sid)?;
+        Ok(result)
+    }
+
+    pub(super) async fn materialize_cloud_offer(&self, input: &Submit) -> Result<Offer, Error> {
+        let uploader = self
+            .server
+            .cloud_attachments
+            .as_ref()
+            .cloned()
+            .ok_or(Error::Unsupported)?;
+        let expected_machine = self.cloud_target_machine(&input.target.session_id)?;
+        if input.target.machine_id != expected_machine {
+            return Err(Error::Unauthorized);
+        }
+        let scope = self.pending_scope_for(&input.target.session_id, &expected_machine)?;
+        let input = input.clone();
+        let clock = self.server.ports.clock.clone();
+        let pending = self.server.next_pending.clone();
+        let dir = self.server.data_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            let config = json!({});
+            let existing =
+                pending.binding(&scope, &input.input_id.0, &binding(&input, &config)?)?;
+            if let Some(receipt) = existing {
+                return if receipt == Receipt::Rejected {
+                    Ok(Offer::Known(Receipt::Rejected))
+                } else {
+                    Err(Error::Unconfirmed)
+                };
+            }
+            let now = clock.now_epoch_ms().as_u64();
+            Sources::with(&dir, &pending, &scope, now, |store, snapshot| {
+                store.freeze_cloud(snapshot, &input, config, uploader.as_ref(), now)
+            })
+        })
+        .await
+        .map_err(|_| Error::Unconfirmed)?
+    }
+
     pub(super) async fn attachments(&self, mut data: Value) -> Result<Value, Error> {
         let object = data.as_object_mut().ok_or(Error::InvalidRequest)?;
         let sid: SessionId = parse(object.remove("sessionId").ok_or(Error::InvalidRequest)?)?;
@@ -1419,5 +1713,215 @@ mod tests {
             );
             Ok(())
         })
+    }
+
+    #[test]
+    fn cloud_materialize_caches_partial_uploads_and_emits_strict_blocks() -> Result<(), Error> {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct FakeUploader {
+            image_calls: AtomicUsize,
+            file_calls: AtomicUsize,
+            fail_file_once: AtomicBool,
+            seen_names: parking_lot::Mutex<Vec<String>>,
+        }
+
+        impl CloudAttachmentUploadPort for FakeUploader {
+            fn upload_session_image(
+                &self,
+                _ws: &WorkspaceId,
+                _sid: &SessionId,
+                file_path: &Path,
+                mime_hint: Option<&str>,
+            ) -> lody_ports::PortResult<UploadedSessionImage> {
+                self.image_calls.fetch_add(1, Ordering::SeqCst);
+                let name = file_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_owned();
+                self.seen_names.lock().push(name.clone());
+                Ok(UploadedSessionImage {
+                    image_id: "img-1".into(),
+                    local_image_id: None,
+                    transport: Some("r2".into()),
+                    machine_id: None,
+                    storage_id: Some("internal-storage-id".into()),
+                    url: Some("https://internal.example/img".into()),
+                    download_url: Some("https://internal.example/dl".into()),
+                    mime_type: mime_hint.unwrap_or("image/png").into(),
+                    file_name: Some(name),
+                    size_bytes: 67,
+                    width: Some(1),
+                    height: Some(1),
+                    storage_session_id: Some("session".into()),
+                    uploaded_at: Some(123),
+                })
+            }
+
+            fn upload_session_file(
+                &self,
+                _ws: &WorkspaceId,
+                _sid: &SessionId,
+                file_path: &Path,
+                mime_hint: Option<&str>,
+            ) -> lody_ports::PortResult<UploadedSessionFile> {
+                self.file_calls.fetch_add(1, Ordering::SeqCst);
+                let name = file_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_owned();
+                self.seen_names.lock().push(name.clone());
+                if self.fail_file_once.swap(false, Ordering::SeqCst) {
+                    return Err(lody_ports::PortError::new(
+                        lody_ports::PortErrorKind::Unavailable,
+                        "transient upload failure",
+                    ));
+                }
+                Ok(UploadedSessionFile {
+                    block_type: "file".into(),
+                    file_id: "file-1".into(),
+                    file_name: name,
+                    mime_type: mime_hint.unwrap_or("text/plain").into(),
+                    size_bytes: 6,
+                    sha256: "abc".into(),
+                    text_preview: true,
+                    storage_id: Some("internal-file-storage".into()),
+                    download_url: Some("https://internal.example/file".into()),
+                    transport: None,
+                    storage_session_id: Some("session".into()),
+                    uploaded_at: 456,
+                })
+            }
+        }
+
+        // Valid 1x1 PNG (67 bytes).
+        let png: Vec<u8> = STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+            .unwrap();
+        let file_bytes = b"hello!".to_vec();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let target = Target {
+            workspace_id: WorkspaceId("jx7plaincloud".into()),
+            session_id: SessionId("session".into()),
+            machine_id: MachineId("m_remote_a".into()),
+        };
+        let scope = PendingScope::new(
+            UserId("user_1".into()),
+            target.workspace_id.clone(),
+            target.machine_id.clone(),
+            target.session_id.clone(),
+        )?;
+        let input = Submit {
+            target,
+            input_id: InputId(uuid::Uuid::from_u128(99).to_string()),
+            text: String::new(),
+            quotes: Vec::new(),
+            run_config: None,
+            create_session: None,
+            mode: SendMode::Send {},
+            attachments: vec![
+                Attachment {
+                    kind: AttachmentKind::Image,
+                    file_name: "pixel.png".into(),
+                    mime_type: "image/png".into(),
+                    size_bytes: png.len() as u64,
+                },
+                Attachment {
+                    kind: AttachmentKind::File,
+                    file_name: "note.txt".into(),
+                    mime_type: "text/plain".into(),
+                    size_bytes: file_bytes.len() as u64,
+                },
+            ],
+        };
+        let config = json!({});
+        let pending = NextPendingStore::new(dir);
+        Sources::with(dir, &pending, &scope, 10, |store, snapshot| {
+            store.begin(snapshot, &input, &config, 10, ScopeId(1))
+        })?;
+        Sources::with(dir, &pending, &scope, 10, |store, snapshot| {
+            store.action(
+                Action::Chunk {
+                    input_id: input.input_id.clone(),
+                    index: 0,
+                    offset: 0,
+                    base64: STANDARD.encode(&png),
+                },
+                ScopeId(1),
+                snapshot,
+                10,
+            )
+        })?;
+        Sources::with(dir, &pending, &scope, 10, |store, snapshot| {
+            store.action(
+                Action::Chunk {
+                    input_id: input.input_id.clone(),
+                    index: 1,
+                    offset: 0,
+                    base64: STANDARD.encode(&file_bytes),
+                },
+                ScopeId(1),
+                snapshot,
+                10,
+            )
+        })?;
+
+        let uploader = FakeUploader {
+            image_calls: AtomicUsize::new(0),
+            file_calls: AtomicUsize::new(0),
+            fail_file_once: AtomicBool::new(true),
+            seen_names: parking_lot::Mutex::new(Vec::new()),
+        };
+
+        // First attempt uploads image, fails on file -> remains unsubmitted and unfrozen.
+        let first = Sources::with(dir, &pending, &scope, 11, |store, snapshot| {
+            store.freeze_cloud(snapshot, &input, config.clone(), &uploader, 11)
+        });
+        assert!(matches!(first, Err(Error::Busy)));
+        assert_eq!(uploader.image_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(uploader.file_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            pending
+                .binding(&scope, &input.input_id.0, &binding(&input, &config)?)?
+                .is_none()
+        );
+
+        // Retry skips the already-uploaded image and only retries the file.
+        let offer = Sources::with(dir, &pending, &scope, 12, |store, snapshot| {
+            store.freeze_cloud(snapshot, &input, config.clone(), &uploader, 12)
+        })?;
+        assert_eq!(uploader.image_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(uploader.file_calls.load(Ordering::SeqCst), 2);
+        let seen = uploader.seen_names.lock().clone();
+        assert_eq!(seen, vec!["pixel.png", "note.txt", "note.txt"]);
+
+        let Offer::New { blocks, .. } = offer else {
+            panic!("expected Offer::New");
+        };
+        assert_eq!(blocks.len(), 2);
+        let img = blocks[0].as_object().unwrap();
+        assert_eq!(img["type"], json!("image"));
+        assert!(!img.contains_key("storageId"));
+        assert!(!img.contains_key("url"));
+        assert!(!img.contains_key("downloadUrl"));
+        assert!(!img.contains_key("uploadedAt"));
+
+        let file = blocks[1].as_object().unwrap();
+        assert_eq!(file["type"], json!("file"));
+        assert_eq!(file["transport"], json!("r2"));
+        assert!(!file.contains_key("storageId"));
+        assert!(!file.contains_key("downloadUrl"));
+
+        // Entry is now frozen in next-pending.
+        assert!(
+            pending
+                .binding(&scope, &input.input_id.0, &binding(&input, &config)?)?
+                .is_some()
+        );
+        Ok(())
     }
 }

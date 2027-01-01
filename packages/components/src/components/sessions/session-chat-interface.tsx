@@ -7795,9 +7795,7 @@ export const SessionChatInterface = memo(
             item = current as MessageQueueItem;
           }
           const canonicalInput =
-            runtime &&
-            runtime.contentMode !== 'e2ee' &&
-            session.historyBackend === 'roost'
+            runtime && runtime.contentMode !== 'e2ee' && session.historyBackend === 'roost'
               ? getCanonicalWorkspaceTransportProvider()?.createInputTransport?.(
                   runtime.workspaceId
                 )
@@ -7974,9 +7972,7 @@ export const SessionChatInterface = memo(
       async (itemId: string) => {
         try {
           const canonicalInput =
-            runtime &&
-            runtime.contentMode !== 'e2ee' &&
-            session.historyBackend === 'roost'
+            runtime && runtime.contentMode !== 'e2ee' && session.historyBackend === 'roost'
               ? getCanonicalWorkspaceTransportProvider()?.createInputTransport?.(
                   runtime.workspaceId
                 )

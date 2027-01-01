@@ -494,14 +494,15 @@ impl Connection {
         data: Value,
     ) -> Result<Value, Error> {
         let host = self.current_host().ok_or(Error::Unauthorized)?;
-        if host.is_cloud() {
-            return Err(Error::Unsupported);
-        }
         if host.owner.ws != *ws {
             return Err(Error::Unauthorized);
         }
         host.verify().await?;
-        host.attachments(data).await
+        if host.is_cloud() {
+            host.attachments_cloud(data).await
+        } else {
+            host.attachments(data).await
+        }
     }
 }
 

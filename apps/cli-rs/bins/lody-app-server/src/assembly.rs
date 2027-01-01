@@ -2658,6 +2658,8 @@ pub async fn build_assembled_server_state(
     if config.desktop_host_managed && daemon_config.convex_control.is_none() {
         daemon_config.convex_control = connected_convex_control.clone();
     }
+    #[cfg(feature = "desktop-next")]
+    let mut cloud_attachments: Option<Arc<dyn lody_ports::CloudAttachmentUploadPort>> = None;
     if daemon_config.backend.is_none() && has_backend_profile {
         #[cfg(feature = "connected")]
         let wired_backend = connected_convex_control
@@ -2670,9 +2672,13 @@ pub async fn build_assembled_server_state(
                         resolved_bearer_token.clone(),
                     )
                 {
-                    adapter = adapter.with_cloud_attachments(Arc::new(
-                        uploader.with_shared_convex(convex.shared_convex()),
-                    ));
+                    let uploader: Arc<dyn lody_ports::CloudAttachmentUploadPort> =
+                        Arc::new(uploader.with_shared_convex(convex.shared_convex()));
+                    #[cfg(feature = "desktop-next")]
+                    {
+                        cloud_attachments = Some(Arc::clone(&uploader));
+                    }
+                    adapter = adapter.with_cloud_attachments(uploader);
                 }
                 Arc::new(adapter) as Arc<dyn BackendPort>
             })
@@ -2866,6 +2872,8 @@ pub async fn build_assembled_server_state(
         server_version: crate::APP_SERVER_VERSION.to_string(),
         #[cfg(feature = "desktop-next")]
         next_pending: Arc::new(crate::next::NextPendingStore::new(&config.data_dir)),
+        #[cfg(feature = "desktop-next")]
+        cloud_attachments,
         data_dir: config.data_dir,
         #[cfg(feature = "desktop-next")]
         desktop_next_allowed,
