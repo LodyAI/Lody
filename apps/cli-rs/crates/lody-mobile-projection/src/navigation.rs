@@ -1251,7 +1251,7 @@ impl NavigationProjection {
         let mut matching: Vec<&NavSessionMeta> = input
             .sessions
             .iter()
-            .filter(|s| s.parent_session_id.is_none() && s.archived && !s.is_bot_session)
+            .filter(|s| s.parent_session_id.is_none() && s.archived)
             .filter(|s| {
                 matches_scope_and_filters(s, scope, None, None, None, input.current_user_id)
             })

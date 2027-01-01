@@ -630,7 +630,7 @@ fn ten_thousand_session_projection_pages_and_locates_accurately() {
 }
 
 #[test]
-fn bot_sessions_are_excluded_from_active_and_archive_navigation() {
+fn bot_sessions_leave_active_navigation_but_stay_in_the_archive() {
     let m = machines();
     let human = NavSessionMeta::from_meta_map(
         "s-human",
@@ -668,7 +668,7 @@ fn bot_sessions_are_excluded_from_active_and_archive_navigation() {
             "title": "Old Bot",
             "userId": "u-me",
             "status": "idle",
-            "archived": true,
+            "isArchived": true,
             "bot": { "version": 1, "botId": "bot:primary:ws_1:u-me" },
             "createdAt": NOW_MS - DAY_MS,
             "lastMessageAt": NOW_MS - HOUR_MS,
@@ -701,5 +701,6 @@ fn bot_sessions_are_excluded_from_active_and_archive_navigation() {
         },
     )
     .unwrap();
-    assert_eq!(archive.group("archive").unwrap().count, 0);
+    assert!(archive.locate("s-bot-archived", None).unwrap().is_some());
+    assert!(archive.locate("s-bot-chat", None).unwrap().is_none());
 }
