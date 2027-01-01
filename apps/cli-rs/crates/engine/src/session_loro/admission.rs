@@ -1,6 +1,7 @@
 use super::{
-    LoroEngineHub, PortResult, SessionRows, WorkspaceId, read_loro_session_rows,
-    read_session_meta_fields, roost_read_raw_entries,
+    LoroEngineHub, PortResult, RoostRpcTurnLookup, SessionRows, WorkspaceId,
+    read_loro_session_rows, read_session_meta_fields, roost_read_raw_entries,
+    roost_read_rpc_turn_lookup,
 };
 use lody_ports::{LoroPendingUserTurn, RpcTurnState};
 use serde_json::Value;
@@ -362,6 +363,46 @@ pub(crate) fn rpc_turn_state(
     let gate = Admission::new(&meta, &workspace_id.0);
     if gate.retired(id) || owned_marker(&meta, id) {
         return Ok(RpcTurnState::Retired);
+    }
+    if meta["historyBackend"].as_str() == Some("roost") {
+        let control = super::load_session_doc(hub, workspace_id, session_id)?.1;
+        if super::input_queue::reserved(&control, id) {
+            return Ok(RpcTurnState::Retired);
+        }
+        let entry = match roost_read_rpc_turn_lookup(hub, workspace_id, session_id, id)? {
+            RoostRpcTurnLookup::Completed => return Ok(RpcTurnState::Retired),
+            RoostRpcTurnLookup::Missing => return Ok(RpcTurnState::AwaitingHistory),
+            RoostRpcTurnLookup::Found(entry) => entry,
+            RoostRpcTurnLookup::Fallback => {
+                let history = roost_read_raw_entries(hub, workspace_id, session_id)?;
+                if completed_input_ids(&history).any(|completed| completed == id) {
+                    return Ok(RpcTurnState::Retired);
+                }
+                let Some(entry) = history
+                    .into_iter()
+                    .rev()
+                    .find(|entry| entry["id"].as_str() == Some(id))
+                else {
+                    return Ok(RpcTurnState::AwaitingHistory);
+                };
+                entry
+            }
+        };
+        if entry["queueRevisionId"].is_string() {
+            return Ok(RpcTurnState::Retired);
+        }
+        return Ok(
+            if gate.ready_status(&entry, id).is_some()
+                || matches!(
+                    entry["status"].as_str(),
+                    Some("prepared" | "pending_apply" | "processing")
+                )
+            {
+                RpcTurnState::InHistory
+            } else {
+                RpcTurnState::Retired
+            },
+        );
     }
     let SessionRows {
         history,

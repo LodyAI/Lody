@@ -9,7 +9,7 @@ import {
   normalizeAgentRoleRunConfig,
   getReadableAcpCapabilityCacheEntryForRuntimeOverrides,
   parseRateLimitEntryKey,
-  OFFICIAL_MCP_TEMPLATES,
+  getOfficialMcpTemplates,
   groupWorkspaceMcpServersByOfficialTemplate,
   describeMcpServer,
   type AcpCapabilityCacheEntry,
@@ -132,7 +132,7 @@ export function summarizeOfficialMcpTemplates(
   servers: readonly WorkspaceMcpServerMeta[]
 ): DiscoveryRow[] {
   const added = groupWorkspaceMcpServersByOfficialTemplate(servers);
-  return OFFICIAL_MCP_TEMPLATES.map((template) => ({
+  return getOfficialMcpTemplates().map((template) => ({
     id: `official:${template.id}`,
     name: template.name,
     publisher: template.publisher,

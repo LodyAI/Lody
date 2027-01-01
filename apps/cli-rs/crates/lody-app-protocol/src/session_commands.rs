@@ -25,6 +25,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::commands::TurnRunConfig;
 use crate::next::{Attachment, Error, Quote, Revision};
@@ -50,6 +51,8 @@ pub const SESSION_CMD_MAX_TITLE_BYTES: usize = 256;
 pub const SESSION_CMD_MAX_BATCH_ITEMS: usize = 20;
 /// Maximum warnings returned in a single `SessionForkResult`.
 pub const SESSION_CMD_MAX_WARNINGS: usize = 16;
+/// Maximum serialized UTF-8 bytes for one `session/upsertTurn` turn payload.
+pub const SESSION_CMD_MAX_TURN_BYTES: usize = 64 * 1024;
 
 // ============================================================================
 // Validation helpers
@@ -862,6 +865,60 @@ pub struct SessionTerminateResult {
     pub terminated: bool,
 }
 
+// ============================================================================
+// 16. `session/upsertTurn` (canonical Roost turn upsert, e.g. colleague cards)
+// ============================================================================
+
+/// Parameters for `session/upsertTurn`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionUpsertTurnParams {
+    pub workspace_id: WorkspaceId,
+    pub session_id: SessionId,
+    pub turn: Value,
+}
+
+impl SessionUpsertTurnParams {
+    pub fn validate(&self) -> Result<(), Error> {
+        validate_id(&self.workspace_id.0, SESSION_CMD_MAX_ID_BYTES)?;
+        validate_session_id(&self.session_id)?;
+        let Some(obj) = self.turn.as_object() else {
+            return Err(Error::InvalidRequest);
+        };
+        let Some(turn_id) = obj.get("id").and_then(Value::as_str) else {
+            return Err(Error::InvalidRequest);
+        };
+        validate_id(turn_id, SESSION_CMD_MAX_TURN_ID_BYTES)?;
+        let Some(role) = obj.get("role").and_then(Value::as_str) else {
+            return Err(Error::InvalidRequest);
+        };
+        if !matches!(role, "user" | "assistant" | "system") {
+            return Err(Error::InvalidRequest);
+        }
+        let Some(ts) = obj.get("timestamp").and_then(Value::as_str) else {
+            return Err(Error::InvalidRequest);
+        };
+        if ts.trim().is_empty() {
+            return Err(Error::InvalidRequest);
+        }
+        let encoded = serde_json::to_vec(&self.turn).map_err(|_| Error::InvalidRequest)?;
+        if encoded.len() > SESSION_CMD_MAX_TURN_BYTES {
+            return Err(Error::InvalidRequest);
+        }
+        Ok(())
+    }
+}
+
+/// Result of `session/upsertTurn`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionUpsertTurnResult {
+    pub session_id: SessionId,
+    pub turn_id: String,
+    pub matched: bool,
+    pub created: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1028,5 +1085,69 @@ mod tests {
         }))
         .expect("parse setStatus");
         assert!(status.validate().is_ok());
+    }
+
+    #[test]
+    fn upsert_turn_params_validate_shape_and_bounds() {
+        let valid: SessionUpsertTurnParams = serde_json::from_value(json!({
+            "workspaceId": "ws_1",
+            "sessionId": "s1",
+            "turn": {
+                "id": "bot_collab_request:req_1",
+                "role": "assistant",
+                "timestamp": "2027-01-01T00:00:00.000Z",
+                "fileDiff": [],
+                "items": [{
+                    "type": "system_notice",
+                    "name": "bot_collab_request",
+                    "meta": { "requestId": "req_1" }
+                }]
+            }
+        }))
+        .expect("parse valid upsertTurn");
+        assert!(valid.validate().is_ok());
+
+        let bad_role: SessionUpsertTurnParams = serde_json::from_value(json!({
+            "workspaceId": "ws_1",
+            "sessionId": "s1",
+            "turn": {
+                "id": "t1",
+                "role": "tool",
+                "timestamp": "2027-01-01T00:00:00.000Z"
+            }
+        }))
+        .expect("parse bad role");
+        assert_eq!(bad_role.validate(), Err(Error::InvalidRequest));
+
+        let missing_ts: SessionUpsertTurnParams = serde_json::from_value(json!({
+            "workspaceId": "ws_1",
+            "sessionId": "s1",
+            "turn": { "id": "t1", "role": "assistant" }
+        }))
+        .expect("parse missing ts");
+        assert_eq!(missing_ts.validate(), Err(Error::InvalidRequest));
+
+        let oversized: SessionUpsertTurnParams = serde_json::from_value(json!({
+            "workspaceId": "ws_1",
+            "sessionId": "s1",
+            "turn": {
+                "id": "t1",
+                "role": "user",
+                "timestamp": "2027-01-01T00:00:00.000Z",
+                "blob": "x".repeat(SESSION_CMD_MAX_TURN_BYTES + 16)
+            }
+        }))
+        .expect("parse oversized");
+        assert_eq!(oversized.validate(), Err(Error::InvalidRequest));
+
+        assert!(
+            serde_json::from_value::<SessionUpsertTurnParams>(json!({
+                "workspaceId": "ws_1",
+                "sessionId": "s1",
+                "turn": { "id": "t1", "role": "assistant", "timestamp": "2027-01-01T00:00:00.000Z" },
+                "extra": 1
+            }))
+            .is_err()
+        );
     }
 }

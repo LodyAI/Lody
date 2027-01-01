@@ -972,3 +972,176 @@ it('uses readSessionFacts without scanning directory pages and coalesces version
   expect(readOlderCalls).toBe(0);
   expect(readDirectoryCalls).toBe(0);
 });
+
+describe('useTurnRange loadOlder transient busy retry', () => {
+  const makeError = (code: string) => Object.assign(new Error(code), { code });
+
+  function makeStubView(loadOlder: () => Promise<boolean>): ConversationView {
+    let rows = [{ id: 'turn-10', role: 'assistant' as const, index: 0 }];
+    const listeners = new Set<() => void>();
+    return {
+      get turnCount() {
+        return rows.length;
+      },
+      get loadedFrom() {
+        return 0;
+      },
+      get hasMoreOlder() {
+        return true;
+      },
+      get structureVersion() {
+        return rows.length;
+      },
+      index: (i: number) => rows[i],
+      indexOf: (id: string) => rows.findIndex((r) => r.id === id),
+      isHydrated: () => true,
+      turn: () => undefined,
+      acquireRange: () => ({ ready: Promise.resolve(), release: () => {} }),
+      subscribe: (listener: (event: { kind: string }) => void) => {
+        listeners.add(listener as () => void);
+        return () => listeners.delete(listener as () => void);
+      },
+      dispose: () => {},
+      loadOlder: async () => {
+        const ok = await loadOlder();
+        if (ok) {
+          rows = [
+            { id: 'turn-9', role: 'assistant' as const, index: 0 },
+            { id: 'turn-10', role: 'assistant' as const, index: 1 },
+          ];
+          for (const l of listeners)
+            (l as (event: { kind: string }) => void)({ kind: 'structure' });
+        }
+        return ok;
+      },
+    } as unknown as ConversationView;
+  }
+
+  it('retries transient busy errors with bounded backoff and clears error once loadOlder succeeds', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    let attempts = 0;
+    const view = makeStubView(async () => {
+      attempts += 1;
+      if (attempts < 3) throw makeError('busy');
+      return true;
+    });
+
+    function Probe({ v }: { v: ConversationView }) {
+      useTurnRange(v, 0, 1, { loadOlderAtStart: true, loadOlderAtPosition: 0 });
+      return null;
+    }
+
+    try {
+      await act(async () => root.render(<Probe v={view} />));
+      expect(attempts).toBe(1);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(150);
+      });
+      expect(attempts).toBe(2);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(250);
+      });
+      expect(attempts).toBe(3);
+      expect(view.turnCount).toBe(2);
+      expect(errSpy).not.toHaveBeenCalled();
+    } finally {
+      errSpy.mockRestore();
+    }
+  });
+
+  it('does not retry permanent errors such as unauthorized and still allows a later scroll to retry', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    let attempts = 0;
+    const view = makeStubView(async () => {
+      attempts += 1;
+      if (attempts === 1) throw makeError('unauthorized');
+      return true;
+    });
+
+    function Probe({ v, to }: { v: ConversationView; to: number }) {
+      useTurnRange(v, 0, to, { loadOlderAtStart: true, loadOlderAtPosition: 0 });
+      return null;
+    }
+
+    try {
+      await act(async () => root.render(<Probe v={view} to={1} />));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000);
+      });
+      expect(attempts).toBe(1);
+      expect(errSpy).toHaveBeenCalledTimes(1);
+
+      // A later scroll / range change must still be able to load older history.
+      await act(async () => root.render(<Probe v={view} to={2} />));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(50);
+      });
+      expect(attempts).toBe(2);
+      expect(view.turnCount).toBe(2);
+    } finally {
+      errSpy.mockRestore();
+    }
+  });
+
+  it('cancels pending busy backoff timers on unmount', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    let attempts = 0;
+    const view = makeStubView(async () => {
+      attempts += 1;
+      throw makeError('busy');
+    });
+
+    function Probe({ v }: { v: ConversationView }) {
+      useTurnRange(v, 0, 1, { loadOlderAtStart: true, loadOlderAtPosition: 0 });
+      return null;
+    }
+
+    try {
+      await act(async () => root.render(<Probe v={view} />));
+      expect(attempts).toBe(1);
+      await act(async () => root.unmount());
+      root = createRoot(container);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000);
+      });
+      expect(attempts).toBe(1);
+    } finally {
+      errSpy.mockRestore();
+    }
+  });
+
+  it('stops after bounded busy retries and allows a subsequent scroll to trigger loadOlder again', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    let attempts = 0;
+    let shouldFail = true;
+    const view = makeStubView(async () => {
+      attempts += 1;
+      if (shouldFail) throw makeError('busy');
+      return true;
+    });
+
+    function Probe({ v, to }: { v: ConversationView; to: number }) {
+      useTurnRange(v, 0, to, { loadOlderAtStart: true, loadOlderAtPosition: 0 });
+      return null;
+    }
+
+    try {
+      await act(async () => root.render(<Probe v={view} to={1} />));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000);
+      });
+      expect(attempts).toBe(5);
+      expect(errSpy).toHaveBeenCalledTimes(1);
+
+      shouldFail = false;
+      await act(async () => root.render(<Probe v={view} to={2} />));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(50);
+      });
+      expect(attempts).toBe(6);
+      expect(view.turnCount).toBe(2);
+    } finally {
+      errSpy.mockRestore();
+    }
+  });
+});

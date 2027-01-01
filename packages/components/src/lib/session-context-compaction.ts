@@ -1,4 +1,49 @@
-import type { SessionHistory } from '@lody/shared';
+import { isMissingHistoryUserTurn, type SessionHistory, type SessionMeta } from '@lody/shared';
+
+type ProcessingTurnMeta = Pick<
+  SessionMeta,
+  | 'processingUserMsgId'
+  | 'processingOwnedInputId'
+  | 'lastHandledUserMsgId'
+  | 'settledActivationUserMsgId'
+  | 'lastCanceledTurn'
+  | 'lastFailedUserMsgId'
+  | 'missingHistoryUserMsgIds'
+>;
+
+const matchesTurnId = (recorded: string | undefined, target: string): boolean => {
+  const trimmed = recorded?.trim();
+  if (!trimmed) return false;
+  return (
+    trimmed === target || trimmed === `assistant:${target}` || trimmed === `assistant-${target}`
+  );
+};
+
+/**
+ * Returns the unretired processing turn id recorded in Session Meta, matching
+ * `active_processing_turn` / `meta_fields_mark_turn_retired` on the daemon.
+ */
+export const getActiveProcessingTurnId = (
+  meta: Partial<ProcessingTurnMeta> | null | undefined
+): string | null => {
+  if (!meta) return null;
+  for (const candidate of [meta.processingUserMsgId, meta.processingOwnedInputId]) {
+    if (typeof candidate !== 'string') continue;
+    const id = candidate.trim();
+    if (!id || id !== candidate || id.length > 256 || id === 'cancel-active') continue;
+    if (
+      matchesTurnId(meta.lastHandledUserMsgId, id) ||
+      matchesTurnId(meta.settledActivationUserMsgId, id) ||
+      matchesTurnId(meta.lastCanceledTurn, id) ||
+      matchesTurnId(meta.lastFailedUserMsgId, id) ||
+      isMissingHistoryUserTurn(meta as SessionMeta, id)
+    ) {
+      continue;
+    }
+    return id;
+  }
+  return null;
+};
 
 export const isSessionContextCompacting = (
   history: readonly Pick<SessionHistory, 'items'>[]
@@ -28,12 +73,14 @@ export type SessionStopAction<
 export const resolveSessionStopAction = <TGoal extends { turnId?: string | null }>({
   activeAssistantTurnId,
   isSessionActive = false,
+  processingUserTurnId = null,
   pausableGoal = null,
   history,
   fallbackSessionId,
 }: {
   activeAssistantTurnId: string | null | undefined;
   isSessionActive?: boolean;
+  processingUserTurnId?: string | null | undefined;
   pausableGoal?: TGoal | null;
   history: ReadonlyArray<Pick<SessionHistory, 'id' | 'role'> | undefined>;
   fallbackSessionId: string;
@@ -43,6 +90,14 @@ export const resolveSessionStopAction = <TGoal extends { turnId?: string | null 
 
   const goalTurnId = pausableGoal?.turnId?.trim() || null;
   if (isSessionActive) {
+    const metaProcessingTurnId = processingUserTurnId?.trim() || null;
+    if (metaProcessingTurnId) {
+      return {
+        kind: 'cancel',
+        cancelTurnId: `assistant:${metaProcessingTurnId}`,
+        pauseGoal: pausableGoal,
+      };
+    }
     let latestTurnId: string | null = null;
     for (let i = history.length - 1; i >= 0 && !latestTurnId; i -= 1) {
       const entry = history[i];

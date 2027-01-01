@@ -1125,6 +1125,15 @@ void test('createHistoryTransport satisfies CanonicalHistoryTransport end-to-end
       srv.reply(msg.id, {})
       return
     }
+    if (msg.method === 'session/upsertTurn') {
+      srv.reply(msg.id, {
+        sessionId: msg.params?.sessionId ?? 's1',
+        turnId: msg.params?.turn?.id ?? 'bot_collab_request:req_1',
+        matched: true,
+        created: true
+      })
+      return
+    }
     if (msg.method === 'navigation/moveSession' || msg.method === 'navigation/moveSection') {
       srv.replyError(msg.id, -32601, 'Method not found')
     }
@@ -1203,6 +1212,23 @@ void test('createHistoryTransport satisfies CanonicalHistoryTransport end-to-end
     bytes: 4096
   })
   assert.equal(range.id, 'turn_1')
+  const upserted = await transport.upsertTurn?.({
+    workspaceId: 'lw_alpha',
+    sessionId: 's1',
+    turn: {
+      id: 'bot_collab_request:req_1',
+      role: 'assistant',
+      timestamp: '2027-01-01T00:00:00.000Z',
+      fileDiff: [],
+      items: [{ type: 'system_notice', name: 'bot_collab_request', meta: { requestId: 'req_1' } }]
+    }
+  })
+  assert.deepEqual(upserted, {
+    sessionId: 's1',
+    turnId: 'bot_collab_request:req_1',
+    matched: true,
+    created: true
+  })
   srv.assertNoLegacyWireTraffic()
   srv.close()
 

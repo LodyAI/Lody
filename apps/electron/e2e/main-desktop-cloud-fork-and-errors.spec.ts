@@ -650,6 +650,11 @@ async function runBatch7Suite(mode: 'roost' | 'loro') {
     }
 
     // 4b. Live role downgrade to guest (read-only) -> send -> reason & text preserved & no infinite retry
+    // In official/stable, plaintext legacy `loro` sessions have no client-side workspace-role
+    // gate (local-machine sends dispatch over local IPC, while Loro Streams blocks remote sync /
+    // remote-machine RPC writes with HTTP 403 `Stream-Error-Code: space_read_only`).
+    // Canonical Roost additionally performs live role refresh in `cloud_canonical.rs`.
+    d.server.clearStreamsReadOnlyRejections()
     d.server.setMemberRole(d.workspaceId, d.userId, 'guest')
     const roTok = `${mode}-b7-readonly-${randomUUID().slice(0, 6)}`
     await composer.fill(`[MARK:${roTok}]`)
@@ -669,6 +674,7 @@ async function runBatch7Suite(mode: 'roost' | 'loro') {
         inViewport: roViewport.includes(roTok),
         echoed: roViewport.includes(`Echo: [MARK:${roTok}]`),
         hasReadOnlyReason: /read[- ]only/i.test(roViewport),
+        streamsReadOnlyRejections: d.server.getStreamsReadOnlyRejections().length,
         beforeLines: roBeforeLines,
         afterLines: roAfterLines,
         tail: roViewport.slice(-300)
@@ -684,6 +690,30 @@ async function runBatch7Suite(mode: 'roost' | 'loro') {
         await removeBtn.click()
         await pRestart.waitForTimeout(400)
       }
+    } else {
+      // Legacy `loro` takes the identical path as official/stable: local-machine IPC does not
+      // consult Better Auth role, so the enforcement boundary is Loro Streams returning
+      // HTTP 403 `space_read_only` on remote sync and remote-machine RPC appends.
+      await expect
+        .poll(() => d.server.getStreamsReadOnlyRejections().length, { timeout: 10000 })
+        .toBeGreaterThan(0)
+      const riverrunSession = await d.server.readSessionDocJson(forkedSessionId, d.workspaceId)
+      expect(JSON.stringify(riverrunSession ?? {})).not.toContain(roTok)
+
+      // Verify remote-machine RPC append on Loro Streams is also rejected with 403 space_read_only.
+      const rpcRes = await fetch(
+        `${d.server.readyInfo.convexUrl}/ds/lody/${encodeURIComponent(`${d.workspaceId}:rpc:req:remote-ro-check`)}`,
+        {
+          method: 'POST',
+          headers: {
+            authorization: 'Bearer parity-cloud-streams-token',
+            'content-type': 'application/json'
+          },
+          body: JSON.stringify({ type: 'session/queue-operation', workspaceId: d.workspaceId })
+        }
+      )
+      expect(rpcRes.status).toBe(403)
+      expect(rpcRes.headers.get('stream-error-code')).toBe('space_read_only')
     }
     d.server.setMemberRole(d.workspaceId, d.userId, 'owner')
 

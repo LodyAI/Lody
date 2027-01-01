@@ -225,6 +225,7 @@ export const METHOD_SESSION_SET_PARENT = 'session/setParent' as const;
 export const METHOD_SESSION_SET_STATUS = 'session/setStatus' as const;
 export const METHOD_SESSION_UNDO_STATUS = 'session/undoStatus' as const;
 export const METHOD_SESSION_TERMINATE = 'session/terminate' as const;
+export const METHOD_SESSION_UPSERT_TURN = 'session/upsertTurn' as const;
 
 export const METHOD_DOC_OPEN = 'doc/open' as const;
 export const METHOD_DOC_READ = 'doc/read' as const;
@@ -317,6 +318,7 @@ export const CANONICAL_UI_REQUEST_METHODS: ReadonlySet<string> = new Set<string>
   METHOD_SESSION_SET_STATUS,
   METHOD_SESSION_UNDO_STATUS,
   METHOD_SESSION_TERMINATE,
+  METHOD_SESSION_UPSERT_TURN,
   METHOD_DOC_OPEN,
   METHOD_DOC_READ,
   METHOD_DOC_EDIT,

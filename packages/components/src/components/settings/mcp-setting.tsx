@@ -19,7 +19,6 @@ import { ArrowUpRight, Plus, Trash2 } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import { useTranslation } from 'react-i18next';
 import {
-  OFFICIAL_MCP_TEMPLATES,
   createMcpServerFromOfficialTemplate,
   describeMcpConnection,
   describeMcpServer,
@@ -28,6 +27,7 @@ import {
   getMachineFlockMcpDefault,
   getMachineFlockMcpReadiness,
   getOfficialMcpTemplate,
+  getOfficialMcpTemplates,
   getServerNow,
   groupWorkspaceMcpServersByOfficialTemplate,
   officialMcpDescription,
@@ -37,7 +37,7 @@ import {
   type McpServerId,
   type WorkspaceMcpServerMeta,
 } from '@lody/shared';
-import { settingsActionIntentAtom, userAtom } from '@/atoms';
+import { betaMcpIntegrationsFeatureEnabledAtom, settingsActionIntentAtom, userAtom } from '@/atoms';
 import { useConfirmedForm } from '@/hooks/use-confirmed-form';
 import { useDialogExitSnapshot } from '@/hooks/use-dialog-exit-snapshot';
 import {
@@ -203,6 +203,11 @@ export function McpSetting() {
   const localMachineId = useAtomValue(localMachineIdAtom);
   const onlineIds = useOnlineMachineIds();
   const presenceSynced = useAtomValue(lodyPresenceSyncStateAtom) === 'synced';
+  const betaMcpIntegrationsEnabled = useAtomValue(betaMcpIntegrationsFeatureEnabledAtom);
+  const officialTemplates = useMemo(
+    () => getOfficialMcpTemplates({ includeBeta: betaMcpIntegrationsEnabled }),
+    [betaMcpIntegrationsEnabled]
+  );
   const inPane = useInSettingsPane();
   const { servers, synced } = useWorkspaceMcpCatalog();
   const { upsert, remove } = useWorkspaceMcpCatalogActions();
@@ -818,7 +823,7 @@ export function McpSetting() {
           {picker === 'integrations' ? (
             <div {...stylex.props(styles.gallery)}>
               <OfficialMcpGallery
-                templates={OFFICIAL_MCP_TEMPLATES}
+                templates={officialTemplates}
                 added={cardEntries}
                 onAdd={addFromTemplate}
                 onOpen={(entry) => openEditor({ mode: 'edit', entry })}

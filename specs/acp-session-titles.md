@@ -5,7 +5,7 @@ Translation: current
 
 [中文](acp-session-titles.zh.md)
 
-Except for builtin Codex below, when a Provider generates its own session title, Lody must not launch another
+Except for builtin Codex and Sorbet below, when a Provider generates its own session title, Lody must not launch another
 ACP process for the same job. A Provider opts in through Core's initialize
 capability `agentCapabilities._meta.lody.sessionTitle: { version: 1 }`.
 
@@ -44,6 +44,16 @@ The bundled Codex adapter does not generate titles or advertise `sessionTitle`.
 It retains native explicit name updates and tagged prompt previews. Only the
 independent Lody session performs the title request, using the Provider's existing
 authentication. Other Providers retain their negotiated title ownership.
+
+## Builtin Sorbet (Lody Agent)
+
+Lody owns builtin Sorbet titles, including when old capability caches or runtimes
+advertise `sessionTitle`. Builtin Sorbet launches pass `--no-session-title`, so
+Sorbet does not advertise `sessionTitle` or run its own title generation over a
+composed Config/Role prompt. Lody's isolated title session uses the authored user
+prompt (`resolveSessionAuthoredText`) and exposes Sorbet's title settings. Explicit
+native title updates remain accepted; `generated` pushes from builtin Sorbet are
+ignored.
 
 ## Evidence
 

@@ -21,6 +21,14 @@ mod tests;
 
 pub use next::{NextPrimary, NextRoostPage};
 
+/// Outcome of a canonical Roost `session/upsertTurn` write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NextRoostUpsertTurnResult {
+    pub turn_id: String,
+    pub matched: bool,
+    pub created: bool,
+}
+
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
@@ -31,7 +39,7 @@ use lody_mobile_projection::roost_history::{
     preserves_immutable_encrypted_user_fields,
 };
 use lody_ports::{
-    DataPlaneRoom, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId,
+    DataPlaneRoom, PortError, PortErrorKind, PortResult, SessionId, UserId, WorkspaceId,
     WorkspaceSecurityMode,
 };
 use loro_repo_client::loro_repo_types::{
@@ -1706,10 +1714,14 @@ async fn handle_apply_history_action(
                 .filter(|s| !s.trim().is_empty() && s.trim() == *s)
                 .ok_or_else(|| invalid_input("upsert-turn requires valid turn.id"))?;
             let existing = open.entry_by_id(turn_id).await?;
-            if existing.is_some() {
-                PlannedHistoryAction::ReplaceTurn {
-                    turn_id: turn_id.to_string(),
-                    turn: turn.clone(),
+            if let Some((found, _)) = existing {
+                if json_value_equal(&found.entry, turn) {
+                    PlannedHistoryAction::NoOp { matched: true }
+                } else {
+                    PlannedHistoryAction::ReplaceTurn {
+                        turn_id: turn_id.to_string(),
+                        turn: turn.clone(),
+                    }
                 }
             } else {
                 PlannedHistoryAction::AppendPrimary {
@@ -1759,6 +1771,134 @@ async fn handle_apply_history_action(
             open.edited();
             Ok(json!({ "matched": true }))
         }
+    }
+}
+
+impl DesktopWindow {
+    /// Canonical `session/upsertTurn` write for plaintext Roost sessions
+    /// (both local and plaintext cloud workspaces).
+    ///
+    /// Uses the existing `lodyHistory` v1 Roost envelope format and deterministic
+    /// `CreateOnce` + `SealOnce` binding key so retries and restarts never
+    /// duplicate a turn. Encrypted workspaces fail closed as unsupported.
+    pub async fn next_roost_upsert_turn(
+        self: &Arc<Self>,
+        ws: &WorkspaceId,
+        sid: &SessionId,
+        cloud_user: Option<&UserId>,
+        turn: Value,
+    ) -> PortResult<NextRoostUpsertTurnResult> {
+        validate_workspace_id(&ws.0)?;
+        validate_roost_session_id(&sid.0)?;
+        validate_bounded_record(&turn, "upsert-turn")?;
+        let turn_id = turn
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty() && s.trim() == *s)
+            .ok_or_else(|| invalid_input("upsert-turn requires valid turn.id"))?
+            .to_owned();
+        let role = turn
+            .get("role")
+            .and_then(Value::as_str)
+            .filter(|r| matches!(*r, "user" | "assistant" | "system"))
+            .ok_or_else(|| invalid_input("upsert-turn requires valid turn.role"))?;
+        if turn
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .is_none_or(|ts| ts.trim().is_empty())
+        {
+            return Err(invalid_input("upsert-turn requires turn.timestamp"));
+        }
+
+        if let Some(user) = cloud_user {
+            self.next_plaintext_cloud_verify(ws, user).await?;
+            if self.runtime().workspace_read_only_for(ws) {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "cloud workspace read only",
+                ));
+            }
+            self.authorize_workspace_write(ws).await?;
+        }
+        let session = self
+            .authorize_roost_session(ws.clone(), sid.clone(), SessionAccess::Write)
+            .await?;
+        let open = open_roost(self, &session).await?;
+        if open.encrypted {
+            return Err(PortError::capability_unavailable(
+                "session/upsertTurn:encrypted",
+            ));
+        }
+        if role == "user" {
+            require_own_user_turn(self, ws, &turn).await?;
+        }
+
+        open.catch_up().await.map_err(map_read_err)?;
+        if let Some((found, _)) = open.entry_by_id(&turn_id).await.map_err(map_read_err)? {
+            if json_value_equal(&found.entry, &turn) {
+                return Ok(NextRoostUpsertTurnResult {
+                    turn_id,
+                    matched: true,
+                    created: false,
+                });
+            }
+            replace_turn_inner(&open, &turn_id, &turn)
+                .await
+                .map_err(map_read_err)?;
+            open.edited();
+            if cloud_user.is_some()
+                && !sync_roost_room_bounded(
+                    self.runtime(),
+                    &open.ns,
+                    &session,
+                    false,
+                    DEFAULT_SYNC_TIMEOUT_MS,
+                )
+                .await
+            {
+                lody_telemetry::tracing::debug!(
+                    workspace_id = %ws.0,
+                    session_id = %sid.0,
+                    turn_id = %turn_id,
+                    "roost upsertTurn deferred background upload sync"
+                );
+            }
+            return Ok(NextRoostUpsertTurnResult {
+                turn_id,
+                matched: true,
+                created: false,
+            });
+        }
+
+        let (owner_b64, _) = load_roost_writer_identity(self.runtime()).await?;
+        let envelope = build_lody_message_envelope(&turn_id, "primary", &turn);
+        let key_b64 = roost_binding_key_b64("message", &turn_id, "primary");
+        let write_res =
+            atomic_write_and_seal_roost_turn(&open.ns, ws, sid, &owner_b64, &key_b64, &envelope)
+                .await?;
+        open.edited();
+        if cloud_user.is_some()
+            && !sync_roost_room_bounded(
+                self.runtime(),
+                &open.ns,
+                &session,
+                false,
+                DEFAULT_SYNC_TIMEOUT_MS,
+            )
+            .await
+        {
+            lody_telemetry::tracing::debug!(
+                workspace_id = %ws.0,
+                session_id = %sid.0,
+                turn_id = %turn_id,
+                "roost upsertTurn deferred background upload sync"
+            );
+        }
+        Ok(NextRoostUpsertTurnResult {
+            turn_id,
+            matched: true,
+            created: !write_res.replayed,
+        })
     }
 }
 

@@ -20,7 +20,10 @@
 #   VITE_LORO_STREAMS_BASE_URL, VITE_SESSION_SHARE_ORIGIN,
 #   VITE_LORO_STREAMS_WS_ENABLED, LODY_ENV (production|staging, default production),
 #   LODY_RELEASE_CHANNEL, LODY_SELFTEST_ROOT, CARGO_TARGET_DIR, LODY_CARGO_LOCK,
-#   LODY_SKIP_BUILD=1 (relaunch without rebuilding), LODY_RESET_SELFTEST_STATE=1.
+#   LODY_SELFTEST_PROFILE (debug|release, default debug),
+#   LODY_SKIP_BUILD=1 (relaunch without rebuilding; validates profile stamp),
+#   LODY_SELFTEST_BUILD_ONLY=1 (build and stamp artifacts, then exit without launching),
+#   LODY_RESET_SELFTEST_STATE=1.
 set -euo pipefail
 
 orig_pwd="$PWD"
@@ -117,6 +120,15 @@ fi
 # to shadow real cloud endpoints or hijack a running daily Lody installation.
 unset LODY_E2E_SELFHOST_URL LODY_E2E_SELFHOST_SITE_URL LODY_E2E_SELFHOST_WORKER_URL LODY_E2E_SELFHOST_STREAMS_URL LODY_E2EE_DEV_CUSTODY LODY_NEXT LODY_E2E_LOCAL_CLI_HOST_PORT LODY_E2E_LOCAL_CLI_HOST_PIPE LODY_HOST_LEASE_INSTANCE_ID LODY_HOST_LEASE_PID LODY_DAEMON_SUPERVISED LODY_ELECTRON_BOOTSTRAP LODY_SUPERVISOR_CONTRACT LODY_SUPERVISOR_INSTANCE_ID LODY_SUPERVISOR_PID LODY_SUPERVISOR_TOKEN
 
+selftest_profile="${LODY_SELFTEST_PROFILE:-debug}"
+case "$selftest_profile" in
+  debug|release) ;;
+  *)
+    echo "ERROR: Invalid LODY_SELFTEST_PROFILE='$selftest_profile' (expected 'debug' or 'release')." >&2
+    exit 1
+    ;;
+esac
+
 if [[ "${LODY_SKIP_BUILD:-0}" != "1" ]]; then
   if command -v rustup >/dev/null 2>&1 && ! rustup target list --installed 2>/dev/null | grep -qx 'wasm32-unknown-unknown'; then
     echo "ERROR: Rust target wasm32-unknown-unknown is required." >&2
@@ -177,7 +189,7 @@ if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
     *) target="$orig_pwd/$CARGO_TARGET_DIR" ;;
   esac
 else
-  target="$cli_rs_dir/target/cloud-next-selftest"
+  target="$cli_rs_dir/target/cloud-next-selftest-$selftest_profile"
 fi
 
 export CARGO_TARGET_DIR="$target"
@@ -187,29 +199,53 @@ export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}"
 export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
 
 cargo_lock="${LODY_CARGO_LOCK:-/tmp/lody-next-cargo.lock}"
+rust_features="lody-app-server/desktop-next,lody-app-server/connected"
 wasm_out="$electron_dir/src/renderer/src/generated/lody-next-wasm"
+app_server_bin="$target/$selftest_profile/lody-app-server"
+rust_cli_bin="$target/$selftest_profile/lody"
+wasm_source="$target/wasm32-unknown-unknown/$selftest_profile/lody_next_wasm.wasm"
+profile_stamp="$electron_dir/.cache/cloud-next-selftest-profile.json"
+stamp_helper="$cli_rs_dir/scripts/selftest-profile-stamp.mjs"
 
 build_rust() {
-  cargo \
-    --config 'profile.dev.opt-level=0' \
-    --config 'profile.dev.package."*".opt-level=0' \
-    build --locked \
-    -p lody \
-    -p lody-app-server \
-    --features lody-app-server/desktop-next,lody-app-server/connected
+  local profile="$1"
+  local features="$2"
+  if [[ "$profile" == "release" ]]; then
+    cargo build --locked --release \
+      -p lody \
+      -p lody-app-server \
+      --features "$features"
 
-  cargo \
-    --config 'profile.dev.opt-level=0' \
-    --config 'profile.dev.package."*".opt-level=0' \
-    build --locked \
-    -p lody-next-wasm \
-    --target wasm32-unknown-unknown
+    cargo build --locked --release \
+      -p lody-next-wasm \
+      --target wasm32-unknown-unknown
+  else
+    cargo \
+      --config 'profile.dev.opt-level=0' \
+      --config 'profile.dev.package."*".opt-level=0' \
+      build --locked \
+      -p lody \
+      -p lody-app-server \
+      --features "$features"
+
+    cargo \
+      --config 'profile.dev.opt-level=0' \
+      --config 'profile.dev.package."*".opt-level=0' \
+      build --locked \
+      -p lody-next-wasm \
+      --target wasm32-unknown-unknown
+  fi
 }
 
 export VITE_LODY_PLATFORM=cloud
 export LODY_PLATFORM=cloud
 export LODY_ENV="${LODY_ENV:-production}"
 export LODY_REQUIRE_CANONICAL_WASM=1
+if [[ "$selftest_profile" == "release" ]]; then
+  export LODY_RELEASE_WASM=1
+else
+  export LODY_RELEASE_WASM=0
+fi
 
 # Unpackaged selftest builds never auto-update, but electron.cloud.config.ts
 # requires a valid update URL/channel pair matching LODY_ENV and LODY_RELEASE_CHANNEL.
@@ -233,24 +269,41 @@ if [[ -z "${VITE_ELECTRON_UPDATE_CHANNEL:-}" ]]; then
 fi
 
 if [[ "${LODY_SKIP_BUILD:-0}" != "1" ]]; then
-  echo "[selftest] Building Rust binaries (desktop-next,connected) and Wasm SDK into $target"
+  # Invalidate any previous profile stamp before mutating shared Wasm/Electron outputs
+  # so an interrupted build can never pass LODY_SKIP_BUILD=1 with mixed artifacts.
+  rm -f "$profile_stamp"
+
+  echo "[selftest] Building Rust binaries ($selftest_profile, desktop-next,connected) and Wasm SDK into $target"
   if command -v flock >/dev/null 2>&1; then
-    flock "$cargo_lock" bash -c "cd '$cli_rs_dir' && $(declare -f build_rust); build_rust"
+    flock "$cargo_lock" bash -c "set -euo pipefail; cd \"\$1\" && $(declare -f build_rust); build_rust \"\$2\" \"\$3\"" _ "$cli_rs_dir" "$selftest_profile" "$rust_features"
   else
-    (cd "$cli_rs_dir" && build_rust)
+    (cd "$cli_rs_dir" && build_rust "$selftest_profile" "$rust_features")
   fi
 
+  rm -rf "$wasm_out"
   mkdir -p "$wasm_out"
   wasm-bindgen \
-    "$target/wasm32-unknown-unknown/debug/lody_next_wasm.wasm" \
+    "$wasm_source" \
     --out-dir "$wasm_out" \
     --target web
 
-  echo "[selftest] Building Electron cloud desktop bundle (LODY_ENV=$LODY_ENV)"
+  echo "[selftest] Building Electron cloud desktop bundle (LODY_ENV=$LODY_ENV, profile=$selftest_profile)"
   pnpm --dir "$electron_dir" run build:e2e
+
+  node "$stamp_helper" write \
+    --stamp "$profile_stamp" \
+    --profile "$selftest_profile" \
+    --target "$target" \
+    --electron-dir "$electron_dir"
 fi
 
-for bin in "$target/debug/lody-app-server" "$target/debug/lody"; do
+node "$stamp_helper" verify \
+  --stamp "$profile_stamp" \
+  --profile "$selftest_profile" \
+  --target "$target" \
+  --electron-dir "$electron_dir"
+
+for bin in "$app_server_bin" "$rust_cli_bin"; do
   if [[ ! -x "$bin" ]]; then
     echo "ERROR: Expected built executable not found: $bin (unset LODY_SKIP_BUILD to build)" >&2
     exit 1
@@ -260,6 +313,14 @@ done
 if [[ ! -f "$electron_dir/out/main/index.js" ]]; then
   echo "ERROR: Electron main bundle not found at $electron_dir/out/main/index.js" >&2
   exit 1
+fi
+
+if [[ "${LODY_SELFTEST_BUILD_ONLY:-0}" == "1" ]]; then
+  echo "[selftest] Build complete (profile=$selftest_profile, build-only mode)"
+  echo "  app-server:  $app_server_bin"
+  echo "  rust cli:    $rust_cli_bin"
+  echo "  wasm bundle: $wasm_out"
+  exit 0
 fi
 
 # 4. Launch Electron in isolated coexistence mode:
@@ -276,8 +337,8 @@ electron_bin="$(node -e "process.stdout.write(require('$electron_dir/node_module
 
 export LODY_DESKTOP_APP_SERVER=1
 export LODY_CLI_RUNTIME=rust-strict
-export LODY_APP_SERVER_BIN="$target/debug/lody-app-server"
-export LODY_RUST_CLI_BIN="$target/debug/lody"
+export LODY_APP_SERVER_BIN="$app_server_bin"
+export LODY_RUST_CLI_BIN="$rust_cli_bin"
 export LODY_DATA_DIR="$data_dir"
 export LODY_ELECTRON_USER_DATA_DIR="$profile_dir"
 export XDG_STATE_HOME="$xdg_state_dir"
@@ -289,6 +350,7 @@ export LODY_SELFTEST_AUTH_CALLBACK_STDIN=1
 export RUST_LOG="${RUST_LOG:-warn,lody_app_server::router_dispatch=debug,lody_app_server::next=debug,lody_client::desktop_workspace=debug}"
 
 echo "[selftest] Launching Lody Next Cloud Selftest"
+echo "  profile:     $selftest_profile"
 echo "  data dir:    $data_dir"
 echo "  profile dir: $profile_dir"
 echo "  state dir:   $xdg_state_dir"

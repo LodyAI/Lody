@@ -1,6 +1,7 @@
 import {
   METHOD_NAVIGATION_MOVE_SECTION,
-  METHOD_NAVIGATION_MOVE_SESSION
+  METHOD_NAVIGATION_MOVE_SESSION,
+  METHOD_SESSION_UPSERT_TURN
 } from '@lody/shared/app-server-wire'
 import type { CanonicalNavigationTransport } from '@lody/components/hooks/use-navigation-view'
 import type { CanonicalWorkspaceDataTransport } from '@lody/components/providers/canonical-app-server-registry'
@@ -9,7 +10,8 @@ import type {
   CanonicalWatchHandle,
   NextRangeResult,
   NextSessionFactsResult,
-  NextTurnOrdering
+  NextTurnOrdering,
+  NextUpsertTurnResult
 } from '@lody/components/providers/canonical-next-history-reader'
 import {
   CanonicalClientError,
@@ -84,7 +86,15 @@ export function createCanonicalHistoryTransport(
   deps: ViewTransportDeps,
   defaultSessionId: string
 ): CanonicalHistoryTransport {
-  const { workspaceId, watch, readPage, readRange, readTurnOrder, readSessionFacts } = deps
+  const {
+    workspaceId,
+    watch,
+    readPage,
+    readRange,
+    readTurnOrder,
+    readSessionFacts,
+    executeCanonicalCommand
+  } = deps
   return {
     watchHistory(params, onEvent) {
       const targetSessionId = params.sessionId || defaultSessionId
@@ -138,6 +148,37 @@ export function createCanonicalHistoryTransport(
         workspaceId: params.workspaceId || workspaceId,
         sessionId: params.sessionId || defaultSessionId
       })
+    },
+    upsertTurn(params) {
+      return executeCanonicalCommand<NextUpsertTurnResult>(
+        METHOD_SESSION_UPSERT_TURN,
+        {
+          workspaceId: params.workspaceId || workspaceId,
+          sessionId: params.sessionId || defaultSessionId,
+          turn: params.turn
+        },
+        undefined,
+        (raw) => {
+          if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+            throw new CanonicalClientError('invalidRequest', 'Malformed session/upsertTurn result')
+          }
+          const rec = raw as Record<string, unknown>
+          if (
+            !isNonEmptyString(rec.sessionId) ||
+            !isNonEmptyString(rec.turnId) ||
+            typeof rec.matched !== 'boolean' ||
+            typeof rec.created !== 'boolean'
+          ) {
+            throw new CanonicalClientError('invalidRequest', 'Malformed session/upsertTurn result')
+          }
+          return {
+            sessionId: rec.sessionId,
+            turnId: rec.turnId,
+            matched: rec.matched,
+            created: rec.created
+          }
+        }
+      )
     }
   }
 }

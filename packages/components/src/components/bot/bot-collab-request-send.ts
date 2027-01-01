@@ -364,7 +364,7 @@ export async function appendDirectRequestCard(args: {
     await store.sessionData.commands.applyHistoryAction({
       kind: 'upsert-turn',
       turn: {
-        id: uuidv4(),
+        id: `bot_collab_request_user:${request.id}`,
         role: 'user',
         userId: fromUserId,
         author: buildHumanMessageAuthor(fromUserId, fromUserName),

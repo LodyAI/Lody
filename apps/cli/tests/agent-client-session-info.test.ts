@@ -110,6 +110,10 @@ describe('AgentClient session title updates', () => {
       { lody: { titleSource: 'fallback' }, codex: { titleSource: 'explicit' } },
       undefined,
     ],
+    ['sorbet', true, { lody: { titleSource: 'generated' } }, undefined],
+    ['sorbet', true, { lody: { titleSource: 'fallback' } }, undefined],
+    ['sorbet', true, { lody: { titleSource: 'explicit' } }, 'Accepted'],
+    ['sorbet', false, { lody: { titleSource: 'generated' } }, undefined],
     ['claude', false, { lody: { titleSource: 'unknown' } }, undefined],
   ] as const)(
     'routes %s title with capability=%s and metadata=%j',

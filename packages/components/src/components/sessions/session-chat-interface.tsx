@@ -170,6 +170,7 @@ import { getIpcServices } from '@/lib/electron-ipc-client';
 import { matchesKeyboardEvent } from '@/lib/commands/key-matcher';
 import { isPreviewFocusCaptured } from '@/lib/commands/preview-focus-capture';
 import {
+  getActiveProcessingTurnId,
   isSessionContextCompacting,
   getSessionStopTargetKey,
   resolveSessionStopAction,
@@ -5348,15 +5349,19 @@ export const SessionChatInterface = memo(
     const resolveStopAction = useCallback(() => {
       const sent = sentTurnRef.current;
       const sentTurnId = sent?.sessionId === session.id ? sent.turnId : null;
-      const latestTurn =
+      const pendingSent = Boolean(
         sentTurnId && conversationView && conversationView.indexOf(sentTurnId) < 0
-          ? { id: sentTurnId, role: 'user' as const }
-          : conversationView && latestConversationTurnRow(conversationView);
+      );
+      const latestTurn = pendingSent
+        ? { id: sentTurnId!, role: 'user' as const }
+        : conversationView && latestConversationTurnRow(conversationView);
+      const processingUserTurnId = pendingSent ? null : getActiveProcessingTurnId(session);
       return resolveSessionStopAction({
         activeAssistantTurnId:
           interactionTurnId ??
           (conversationView ? resolveActiveAssistantTurnIdFromIndex(conversationView) : undefined),
         isSessionActive,
+        processingUserTurnId,
         pausableGoal: isGoalActive && canPauseGoal ? latestGoal : null,
         history: latestTurn ? [latestTurn] : [],
         fallbackSessionId: session.id,
@@ -5368,7 +5373,7 @@ export const SessionChatInterface = memo(
       isGoalActive,
       isSessionActive,
       latestGoal,
-      session.id,
+      session,
     ]);
     const stopAction = useMemo(
       () => resolveStopAction(),
