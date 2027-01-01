@@ -185,6 +185,18 @@ pub(super) const OFFICIAL_MCP_TEMPLATES: &[OfficialMcpTemplate] = &[
         package_name: None,
     },
     OfficialMcpTemplate {
+        id: "google-analytics",
+        name: "Google Analytics",
+        publisher: "Google",
+        description: "Query Google Analytics 4 traffic, channels, UTM attribution and reports.",
+        category: "development",
+        transport: "http",
+        authentication: "oauth",
+        endpoint_url: Some("https://ga-mcp.lody.ai/mcp"),
+        command: None,
+        package_name: None,
+    },
+    OfficialMcpTemplate {
         id: "figma-desktop",
         name: "Figma",
         publisher: "Figma",

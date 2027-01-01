@@ -289,6 +289,15 @@ describe('official MCP catalog', () => {
       findOfficialMcpTemplate({ transport: 'http', url: 'https://MCP.LINEAR.APP/mcp/' })?.id
     ).toBe('linear');
     expect(
+      findOfficialMcpTemplate({ transport: 'http', url: 'https://ga-mcp.lody.ai/mcp' })?.id
+    ).toBe('google-analytics');
+    expect(
+      findOfficialMcpTemplate({ transport: 'http', url: 'https://GA-MCP.LODY.AI/mcp/' })?.id
+    ).toBe('google-analytics');
+    expect(
+      findOfficialMcpTemplate({ transport: 'http', url: 'http://ga-mcp.lody.ai/mcp' })
+    ).toBe(undefined);
+    expect(
       findOfficialMcpTemplate({
         transport: 'http',
         url: 'https://api.githubcopilot.com/mcp',

@@ -1,17 +1,17 @@
 ---
 title: MCP 服务器
-description: 一键接入全部 15 个官方 MCP 集成或自定义 stdio / Streamable HTTP 服务器，支持本机与跨机 OAuth 授权及会话内按轮开关。
+description: 一键接入全部 16 个官方 MCP 集成或自定义 stdio / Streamable HTTP 服务器，支持本机与跨机 OAuth 授权及会话内按轮开关。
 ---
 
 # MCP 服务器
 
 前往 **设置 → MCP** 即可为工作区统一管理 Model Context Protocol（MCP）服务器。服务器定义在工作区内共享，而登录态与访问令牌始终严格保存在每台执行机器的本地凭据库中。
 
-## 15 个官方一键集成
+## 16 个官方一键集成
 
 <SettingsSpotlightPreview locale="zh" target="mcp" />
 
-打开 **设置 → MCP → 添加服务器 → Integrations（官方集成）**，或在终端执行 `lody mcp catalog` / `lody mcp add --official <id>`，即可一键添加以下 15 个预置 MCP 服务：
+打开 **设置 → MCP → 添加服务器 → Integrations（官方集成）**，或在终端执行 `lody mcp catalog` / `lody mcp add --official <id>`，即可一键添加以下 16 个预置 MCP 服务：
 
 | 官方集成 | CLI ID | 分类 | 传输方式 | 认证方式 |
 | --- | --- | --- | --- | --- |
@@ -27,6 +27,7 @@ description: 一键接入全部 15 个官方 MCP 集成或自定义 stdio / Stre
 | **GitHub** | `github` | 开发 | Streamable HTTP | Token（`GITHUB_PERSONAL_ACCESS_TOKEN`） |
 | **Stripe** | `stripe` | 开发 | Streamable HTTP | 本机 OAuth |
 | **PostHog** | `posthog` | 开发 | Streamable HTTP | 本机 OAuth |
+| **Google Analytics** | `google-analytics` | 开发 | Streamable HTTP | 本机 OAuth |
 | **Playwright** | `playwright` | 浏览器 | `stdio`（`npx -y @playwright/mcp@latest`） | 无需认证 |
 | **Chrome DevTools** | `chrome-devtools` | 浏览器 | `stdio`（`npx -y chrome-devtools-mcp@latest`） | 无需认证 |
 | **Figma** | `figma-desktop` | 设计 | Streamable HTTP（本机桌面端 `http://127.0.0.1:3845/mcp`） | 无需认证 |

@@ -253,7 +253,7 @@ Turn any message into a delayed prompt or a recurring [Schedule](https://lody.ai
 
 ### Built-in Lody MCP
 
-Every agent in Lody automatically receives **Lody's built-in MCP server** — alongside 15 one-click OAuth [MCP integrations](https://lody.ai/docs/mcp/) (Linear, Sentry, Notion, Supabase, Figma, or custom `stdio` / HTTP servers) with per-turn toggles:
+Every agent in Lody automatically receives **Lody's built-in MCP server** — alongside 16 one-click OAuth [MCP integrations](https://lody.ai/docs/mcp/) (Linear, Sentry, Notion, Supabase, Figma, or custom `stdio` / HTTP servers) with per-turn toggles:
 
 - **Orchestrate other agents:** Spin up child sessions, live-steer running threads, read transcripts, and poll batch status — all from inside a conversation.
 - **Automate on a schedule:** Create recurring tasks and register condition-driven workflows that fire without manual intervention.

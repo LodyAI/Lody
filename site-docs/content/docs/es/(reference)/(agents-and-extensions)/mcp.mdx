@@ -1,17 +1,17 @@
 ---
 title: "Servidores MCP"
-description: "Conecta 15 integraciones MCP en un clic o servidores stdio y Streamable HTTP, autoriza OAuth local o remotamente y activa herramientas por turno."
+description: "Conecta 16 integraciones MCP en un clic o servidores stdio y Streamable HTTP, autoriza OAuth local o remotamente y activa herramientas por turno."
 ---
 
 # Servidores MCP
 
 Gestiona servidores Model Context Protocol (MCP) para tu espacio de trabajo en **Configuración → MCP**. Añadir un servidor una sola vez deja su definición disponible en todo tu espacio de trabajo manteniendo los tokens de autenticación y sesiones OAuth estrictamente locales en cada máquina.
 
-## Integraciones oficiales en un clic (15)
+## Integraciones oficiales en un clic (16)
 
 <SettingsSpotlightPreview locale="es" target="mcp" />
 
-Abre **Configuración → MCP → Añadir servidor → Integraciones** (o ejecuta `lody mcp catalog` y `lody mcp add --official <id>`) para añadir cualquiera de los 15 servidores MCP curados por Lody con endpoints y descripciones ya completados:
+Abre **Configuración → MCP → Añadir servidor → Integraciones** (o ejecuta `lody mcp catalog` y `lody mcp add --official <id>`) para añadir cualquiera de los 16 servidores MCP curados por Lody con endpoints y descripciones ya completados:
 
 | Integración | ID CLI | Categoría | Transporte | Autenticación |
 | --- | --- | --- | --- | --- |
@@ -27,6 +27,7 @@ Abre **Configuración → MCP → Añadir servidor → Integraciones** (o ejecut
 | **GitHub** | `github` | Desarrollo | Streamable HTTP | Token (`GITHUB_PERSONAL_ACCESS_TOKEN`) |
 | **Stripe** | `stripe` | Desarrollo | Streamable HTTP | OAuth local |
 | **PostHog** | `posthog` | Desarrollo | Streamable HTTP | OAuth local |
+| **Google Analytics** | `google-analytics` | Desarrollo | Streamable HTTP | OAuth local |
 | **Playwright** | `playwright` | Navegador | `stdio` (`npx -y @playwright/mcp@latest`) | Ninguna |
 | **Chrome DevTools** | `chrome-devtools` | Navegador | `stdio` (`npx -y chrome-devtools-mcp@latest`) | Ninguna |
 | **Figma** | `figma-desktop` | Diseño | Streamable HTTP (`http://127.0.0.1:3845/mcp`, app de escritorio local) | Ninguna |

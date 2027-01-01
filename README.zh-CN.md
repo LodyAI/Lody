@@ -253,7 +253,7 @@ Agent 可在桌面端和移动端原生渲染 [GenUI](https://lody.ai/zh/docs/ge
 
 ### 内置 Lody MCP
 
-接入 Lody 的每个 Agent 都会自动获得 **Lody 内置 MCP**，同时支持 15 个一键 OAuth 接入的 [MCP 集成](https://lody.ai/zh/docs/mcp/)（Linear、Sentry、Notion、Supabase、Figma 或任意自定义 `stdio` / HTTP 服务器），并可按单轮对话灵活开关：
+接入 Lody 的每个 Agent 都会自动获得 **Lody 内置 MCP**，同时支持 16 个一键 OAuth 接入的 [MCP 集成](https://lody.ai/zh/docs/mcp/)（Linear、Sentry、Notion、Supabase、Figma 或任意自定义 `stdio` / HTTP 服务器），并可按单轮对话灵活开关：
 
 - **编排其他 Agent：** 启动子会话、实时引导运行中的对话、读取历史记录、批量查询状态，全部在对话内完成。
 - **按计划自动执行：** 创建循环定时任务和条件触发的自动化流程，无需人工干预。

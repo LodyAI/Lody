@@ -510,6 +510,16 @@ describe('resource discovery across MCP and CLI', () => {
           authentication: 'local',
         },
       } as WorkspaceMcpServerMeta,
+      {
+        id: 'ga-entry',
+        name: 'Site Analytics',
+        transport: 'http',
+        connection: {
+          transport: 'http',
+          url: 'https://GA-MCP.LODY.AI/mcp/',
+          authentication: 'local',
+        },
+      } as WorkspaceMcpServerMeta,
     ];
     const discovery = new ResourceDiscovery(source({ mcpServers: async () => servers }));
     const page = await discovery.list('mcp', { source: 'official', limit: 100 });
@@ -519,11 +529,20 @@ describe('resource discovery across MCP and CLI', () => {
       authentication: 'oauth',
       workspaceMcpServerIds: ['linear-entry'],
     });
+    expect(page.items.find((item) => item.id === 'official:google-analytics')).toMatchObject({
+      name: 'Google Analytics',
+      publisher: 'Google',
+      category: 'development',
+      transport: 'http',
+      authentication: 'oauth',
+      workspaceMcpServerIds: ['ga-entry'],
+    });
     expect(page.items.find((item) => item.id === 'official:github')).toMatchObject({
       authentication: 'token',
       workspaceMcpServerIds: [],
     });
     expect(JSON.stringify(page)).not.toContain('https://');
+    expect(JSON.stringify(page)).not.toContain('ga-mcp.lody.ai');
     expect(JSON.stringify(page)).not.toContain('npx');
     const first = await discovery.list('mcp', { source: 'official', limit: 2 });
     await expect(discovery.list('mcp', { cursor: first.nextCursor, limit: 2 })).rejects.toThrow(

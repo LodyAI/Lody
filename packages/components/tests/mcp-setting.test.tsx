@@ -801,6 +801,26 @@ it('puts what an official service needs first: the token, or sign-in', async () 
     expect(signIn).toBeLessThan(text.indexOf('URL'));
     expect(text).not.toContain('Access token');
     expect(text).toContain('Manual credentials (advanced)');
+    await close(linear);
+
+    const ga = await open('google-analytics');
+    const gaText = ga.textContent ?? '';
+    const gaSignIn = gaText.indexOf('Each machine that runs it then signs in once');
+    expect(gaSignIn).toBeGreaterThan(gaText.indexOf('Server name'));
+    expect(gaSignIn).toBeLessThan(gaText.indexOf('URL'));
+    expect(gaText).toContain(
+      'Query Google Analytics 4 traffic, channels, UTM attribution and reports.'
+    );
+    expect(gaText).not.toContain('Access token');
+    catalog.openExternal.mockClear();
+    const gaGuide = [...ga.querySelectorAll('button')].find(
+      (button) => button.textContent === 'Official guide'
+    );
+    await act(async () => gaGuide?.click());
+    expect(catalog.openExternal).toHaveBeenCalledWith('https://ga-mcp.lody.ai');
+    expect(ga.querySelector<HTMLInputElement>('input[id$="-url"]')?.value).toBe(
+      'https://ga-mcp.lody.ai/mcp'
+    );
   } finally {
     await act(async () => root.unmount());
     container.remove();
