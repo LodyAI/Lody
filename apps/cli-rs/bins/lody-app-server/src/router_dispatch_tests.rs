@@ -797,4 +797,15 @@ fn canonical_ui_control_lane_and_arrival_registry_prevent_overtake() {
     assert!(subs.mark_read_cancelled(11));
     assert!(read_tok.is_cancelled());
     assert!(!subs.mark_read_cancelled(11));
+
+    let pending_open = subs.register_open(12);
+    let pending_read = subs.register_read(13);
+    subs.reset_arrivals();
+    assert!(pending_open.is_cancelled());
+    assert!(pending_read.is_cancelled());
+    let reopened = subs.register_open(10);
+    assert!(
+        !reopened.is_cancelled(),
+        "reset_arrivals must clear closed tombstones before a newly attached scope reuses watch IDs"
+    );
 }

@@ -584,6 +584,8 @@ export interface MobileSelfhostServer {
   readonly dataDir: string;
   reset: (hard?: boolean) => Promise<{ ok: true; hard: boolean; resetMs: number }>;
   getState: () => Promise<Record<string, unknown>>;
+  stopDaemon?: () => Promise<void>;
+  restartDaemon?: () => Promise<number>;
   close: () => Promise<void>;
 }
 
@@ -4534,11 +4536,9 @@ export async function startMobileSelfhostServer(
             image: {
               type: 'image',
               imageId,
-              storageId,
               mimeType,
               fileName,
               sizeBytes: bytes.length,
-              uploadedAt,
             },
           });
           return;
@@ -4624,7 +4624,6 @@ export async function startMobileSelfhostServer(
               sha256: actualSha,
               textPreview,
               transport: 'r2',
-              storageId,
               uploadedAt,
             },
           });
@@ -4750,7 +4749,6 @@ export async function startMobileSelfhostServer(
               sha256: session.sha256,
               textPreview: session.textPreview,
               transport: 'r2',
-              storageId,
               uploadedAt,
             },
           });
@@ -4878,6 +4876,9 @@ export async function startMobileSelfhostServer(
     workerOrigin = options.splitOrigins ? await listenPublic(0) : publicOrigin;
     streamsOrigin = options.splitStreams ? await listenPublic(0) : workerOrigin;
 
+    let daemonEnv: Record<string, string> | undefined;
+    let daemonRustBin: string | undefined;
+    let daemonMachineRoomId: string | undefined;
     if (shouldStartDaemon) {
       const rustBin = await resolveRustBinaryOrBuild(
         'lody',
@@ -4885,6 +4886,7 @@ export async function startMobileSelfhostServer(
         buildIfMissing,
         options.signal
       );
+      daemonRustBin = rustBin;
       const scriptedAcpBin = await resolveRustBinaryOrBuild(
         'lody-scripted-acp',
         options.scriptedAcpBin ?? process.env.LODY_SCRIPTED_ACP_BIN,
@@ -4920,6 +4922,7 @@ export async function startMobileSelfhostServer(
       });
       await seedMetaCrdt.join();
       const machineRoomId = `machine-${machineId}`;
+      daemonMachineRoomId = machineRoomId;
       seedMetaFlock.set(['e', machineRoomId], true);
       seedMetaFlock.set(['m', machineRoomId, 'id'], machineId);
       seedMetaFlock.set(['m', machineRoomId, 'name'], 'Lody Selfhost Dev Machine');
@@ -4970,6 +4973,16 @@ export async function startMobileSelfhostServer(
       await seedMfCrdt.close?.();
       seedMfFlock.free?.();
 
+      daemonEnv = {
+        LODY_AUTH_URL: internalHttpOrigin,
+        LODY_AUTH_SITE_URL: enableNativeReads ? siteOrigin : internalHttpOrigin,
+        ...(enableWrites ? {} : { LODY_CODE_COLLAB_V3_STREAMS_SAVE: '0' }),
+        LODY_SERVER_URL: internalHttpOrigin,
+        LODY_LORO_STREAMS_BASE_URL: internalHttpOrigin,
+        LODY_LORO_STREAMS_WS_ENABLED: options.enableDaemonStreamsWs ? 'true' : 'false',
+        LODY_E2EE_DEV_CUSTODY: '1',
+        ...(tlsBundle ? { LODY_CA_BUNDLE: tlsBundle.caCertPath } : {}),
+      };
       daemon = await startDaemon({
         target: 'rust',
         rustBin,
@@ -4977,21 +4990,12 @@ export async function startMobileSelfhostServer(
         tmpRoot: sandbox.root,
         homeDir: sandbox.homeDir,
         dataDir: sandbox.dataDir,
-        extraEnv: {
-          LODY_AUTH_URL: internalHttpOrigin,
-          LODY_AUTH_SITE_URL: enableNativeReads ? siteOrigin : internalHttpOrigin,
-          ...(enableWrites ? {} : { LODY_CODE_COLLAB_V3_STREAMS_SAVE: '0' }),
-          LODY_SERVER_URL: internalHttpOrigin,
-          LODY_LORO_STREAMS_BASE_URL: internalHttpOrigin,
-          LODY_LORO_STREAMS_WS_ENABLED: options.enableDaemonStreamsWs ? 'true' : 'false',
-          LODY_E2EE_DEV_CUSTODY: '1',
-          ...(tlsBundle ? { LODY_CA_BUNDLE: tlsBundle.caCertPath } : {}),
-        },
+        extraEnv: daemonEnv,
         beforeStart: ({ dataDir }) => {
           seedCliAccount(dataDir, { userId, email, machineId, cliToken });
         },
       });
-      registerCleanup(() => daemon!.stop({ preserveTmp: true }));
+      registerCleanup(() => daemon?.stop({ preserveTmp: true }));
 
       daemon.child.stderr?.on('data', (chunk: Buffer | string) => {
         const text = chunk.toString().trim();
@@ -5102,6 +5106,50 @@ export async function startMobileSelfhostServer(
       dataDir: sandbox.dataDir,
       reset: resetServerState,
       getState: getDiagnosticState,
+      ...(shouldStartDaemon
+        ? {
+            stopDaemon: async () => {
+              if (!daemon) return;
+              const current = daemon;
+              daemon = null;
+              await current.stop({ preserveTmp: true });
+            },
+            restartDaemon: async () => {
+              if (daemon) {
+                const current = daemon;
+                daemon = null;
+                await current.stop({ preserveTmp: true });
+              }
+              daemon = await startDaemon({
+                target: 'rust',
+                rustBin: daemonRustBin,
+                platform: 'cloud',
+                tmpRoot: sandbox.root,
+                homeDir: sandbox.homeDir,
+                dataDir: sandbox.dataDir,
+                extraEnv: daemonEnv,
+              });
+              daemon.child.stderr?.on('data', (chunk: Buffer | string) => {
+                const text = chunk.toString().trim();
+                if (text && /error|panic|fatal/i.test(text)) {
+                  recordError('daemon:stderr', text.slice(-300));
+                }
+              });
+              if (daemonMachineRoomId) {
+                await waitUntil(async () => {
+                  const flock = await readMetaFlock();
+                  if (!flock) return false;
+                  try {
+                    return Boolean(flock.get(['m', daemonMachineRoomId!, 'cliVersion']));
+                  } finally {
+                    flock.free?.();
+                  }
+                }, 'restarted daemon machine registration synced to Riverrun meta');
+              }
+              return daemon.runInfo.pid;
+            },
+          }
+        : {}),
       uploadedFiles: () => [...files.values()],
       close,
     };

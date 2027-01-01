@@ -269,6 +269,9 @@ impl Connection {
     pub(crate) fn current_host(&self) -> Option<Arc<Host>> {
         self.host.lock().clone()
     }
+    pub(crate) fn current_scope(&self) -> Option<ScopeId> {
+        self.host.lock().as_ref().map(|h| h.scope)
+    }
     fn require_host(&self) -> Result<Arc<Host>, Error> {
         self.current_host().ok_or(Error::Closed)
     }
