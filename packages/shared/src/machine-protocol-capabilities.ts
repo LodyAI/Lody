@@ -28,6 +28,8 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   sorbetProvidersRemote: 'sorbetProvidersRemote',
   sorbetProviderEndpoints: 'sorbetProviderEndpoints',
   sorbetProviderEndpointsRemote: 'sorbetProviderEndpointsRemote',
+  sorbetProviderAccounts: 'sorbetProviderAccounts',
+  sorbetProviderAccountsRemote: 'sorbetProviderAccountsRemote',
   sorbetLocalProviders: 'sorbetLocalProviders',
   sorbetLocalProvidersRemote: 'sorbetLocalProvidersRemote',
   sorbetHostSettings: 'sorbetHostSettings',
@@ -180,6 +182,10 @@ export const SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION = SORBET_PROVIDERS_PROTOCO
 export const SORBET_PROVIDER_ENDPOINTS_PROTOCOL_VERSION = 1;
 export const SORBET_PROVIDER_ENDPOINTS_REMOTE_PROTOCOL_VERSION =
   SORBET_PROVIDER_ENDPOINTS_PROTOCOL_VERSION;
+/** `sorbet/provider-accounts-{list,create,update,delete}` over Local Machine RPC. */
+export const SORBET_PROVIDER_ACCOUNTS_PROTOCOL_VERSION = 1;
+export const SORBET_PROVIDER_ACCOUNTS_REMOTE_PROTOCOL_VERSION =
+  SORBET_PROVIDER_ACCOUNTS_PROTOCOL_VERSION;
 /** `sorbet/local-providers-probe` over Local Machine RPC. */
 export const SORBET_LOCAL_PROVIDERS_PROTOCOL_VERSION = 1;
 export const SORBET_LOCAL_PROVIDERS_REMOTE_PROTOCOL_VERSION =

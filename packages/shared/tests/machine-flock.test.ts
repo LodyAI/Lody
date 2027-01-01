@@ -976,6 +976,39 @@ describe('Sorbet store mirror rows', () => {
     expect(store.credentials?.credentials).toEqual([{ providerId: 'anthropic', type: 'oauth' }]);
     expect(JSON.stringify(store.credentials)).not.toContain('synthetic-secret');
   });
+
+  it('mirrors derived Sorbet provider accounts when present and stays compatible when omitted', () => {
+    const flock = new FakeMachineFlock();
+    writeSorbetStoreMirrorToFlock(
+      flock,
+      {
+        ...mirror,
+        accounts: [
+          {
+            id: 'anthropic--00000000-0000-4000-8000-000000000001',
+            baseProviderId: 'anthropic',
+            name: 'Anthropic · Work',
+          },
+        ],
+      },
+      1_500
+    );
+
+    const store = getMachineFlockSorbetStore(
+      readMachineFlockRowsFromFlock(flock, { families: ['sorbetStore'] })
+    );
+    expect(store.accounts).toEqual({
+      v: 1,
+      mirroredAt: 1_500,
+      accounts: [
+        {
+          id: 'anthropic--00000000-0000-4000-8000-000000000001',
+          baseProviderId: 'anthropic',
+          name: 'Anthropic · Work',
+        },
+      ],
+    });
+  });
 });
 
 describe('MCP readiness rows', () => {

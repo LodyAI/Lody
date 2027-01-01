@@ -284,16 +284,26 @@ export type SorbetMirrorModel = {
  */
 export type SorbetMirrorStamp = { v: 1; mirroredAt: number };
 
+export type SorbetMirrorProviderAccount = {
+  id: string;
+  baseProviderId: string;
+  name: string;
+};
+
 export type SorbetMirrorCredentials = SorbetMirrorStamp & {
   credentials: SorbetMirrorCredential[];
 };
 export type SorbetMirrorProviders = SorbetMirrorStamp & { providers: SorbetMirrorProvider[] };
+export type SorbetMirrorAccounts = SorbetMirrorStamp & {
+  accounts: SorbetMirrorProviderAccount[];
+};
 export type SorbetMirrorModels = SorbetMirrorStamp & { models: SorbetMirrorModel[] };
 
 /** What one successful read of the machine's store puts in the Flock. */
 export type SorbetStoreMirror = {
   credentials: readonly SorbetMirrorCredential[];
   providers: readonly SorbetMirrorProvider[];
+  accounts?: readonly SorbetMirrorProviderAccount[];
   models: readonly SorbetMirrorModel[];
 };
 
@@ -301,6 +311,7 @@ export type SorbetStoreMirror = {
 export type MachineFlockSorbetStore = {
   credentials?: SorbetMirrorCredentials;
   providers?: SorbetMirrorProviders;
+  accounts?: SorbetMirrorAccounts;
   models?: SorbetMirrorModels;
 };
 
@@ -321,10 +332,12 @@ export type MachineFlockAgentConfigIndexKey = ['agentConfigIndex', AgentConfigId
 export type MachineFlockAcpCapabilityKey = ['acpCapability', AgentConfigId];
 export type MachineFlockSorbetCredentialsKey = ['sorbetStore', 'credentials'];
 export type MachineFlockSorbetProvidersKey = ['sorbetStore', 'providers'];
+export type MachineFlockSorbetAccountsKey = ['sorbetStore', 'accounts'];
 export type MachineFlockSorbetModelsKey = ['sorbetStore', 'models'];
 export type MachineFlockSorbetStoreKey =
   | MachineFlockSorbetCredentialsKey
   | MachineFlockSorbetProvidersKey
+  | MachineFlockSorbetAccountsKey
   | MachineFlockSorbetModelsKey;
 /** Per-model controls an agent config's adapter declared (`AcpModelCapabilities`). */
 export type MachineFlockAcpModelCapabilityKey = ['acpModelCapability', AgentConfigId];
@@ -417,6 +430,7 @@ export type ParsedMachineFlockKey =
     }
   | { kind: 'sorbetStoreCredentials'; key: MachineFlockSorbetCredentialsKey }
   | { kind: 'sorbetStoreProviders'; key: MachineFlockSorbetProvidersKey }
+  | { kind: 'sorbetStoreAccounts'; key: MachineFlockSorbetAccountsKey }
   | { kind: 'sorbetStoreModels'; key: MachineFlockSorbetModelsKey }
   | {
       kind: 'acpModelCapability';
@@ -500,6 +514,7 @@ export const machineFlockKeys = {
   ],
   sorbetStoreCredentials: (): MachineFlockSorbetCredentialsKey => ['sorbetStore', 'credentials'],
   sorbetStoreProviders: (): MachineFlockSorbetProvidersKey => ['sorbetStore', 'providers'],
+  sorbetStoreAccounts: (): MachineFlockSorbetAccountsKey => ['sorbetStore', 'accounts'],
   sorbetStoreModels: (): MachineFlockSorbetModelsKey => ['sorbetStore', 'models'],
   acpModelCapability: (configId: AgentConfigId): MachineFlockAcpModelCapabilityKey => [
     'acpModelCapability',
@@ -703,6 +718,10 @@ export const parseMachineFlockKey = (
     return { kind: 'sorbetStoreProviders', key: machineFlockKeys.sorbetStoreProviders() };
   }
 
+  if (key.length === 2 && key[0] === 'sorbetStore' && key[1] === 'accounts') {
+    return { kind: 'sorbetStoreAccounts', key: machineFlockKeys.sorbetStoreAccounts() };
+  }
+
   if (key.length === 2 && key[0] === 'sorbetStore' && key[1] === 'models') {
     return { kind: 'sorbetStoreModels', key: machineFlockKeys.sorbetStoreModels() };
   }
@@ -788,6 +807,7 @@ export type MachineFlockRow =
   | { key: MachineFlockAcpCapabilityKey; value: AcpCapabilityCacheEntry }
   | { key: MachineFlockSorbetCredentialsKey; value: SorbetMirrorCredentials }
   | { key: MachineFlockSorbetProvidersKey; value: SorbetMirrorProviders }
+  | { key: MachineFlockSorbetAccountsKey; value: SorbetMirrorAccounts }
   | { key: MachineFlockSorbetModelsKey; value: SorbetMirrorModels }
   | { key: MachineFlockAcpModelCapabilityKey; value: AcpModelCapabilities }
   | { key: MachineFlockAcpModelConfigOptionsKey; value: AcpModelConfigOptions }
@@ -1721,6 +1741,10 @@ export function parseMachineFlockRow(
       const mirror = normalizeSorbetMirrorProviders(value);
       return mirror ? { key: parsedKey.key, value: mirror } : undefined;
     }
+    case 'sorbetStoreAccounts': {
+      const mirror = normalizeSorbetMirrorAccounts(value);
+      return mirror ? { key: parsedKey.key, value: mirror } : undefined;
+    }
     case 'sorbetStoreModels': {
       const mirror = normalizeSorbetMirrorModels(value);
       return mirror ? { key: parsedKey.key, value: mirror } : undefined;
@@ -2457,6 +2481,29 @@ const normalizeSorbetMirrorProviders = (value: unknown): SorbetMirrorProviders |
   };
 };
 
+const normalizeSorbetMirrorAccounts = (value: unknown): SorbetMirrorAccounts | undefined => {
+  if (!isRecord(value) || !isSorbetMirrorStamp(value) || !Array.isArray(value.accounts)) {
+    return undefined;
+  }
+  const accounts: SorbetMirrorProviderAccount[] = [];
+  for (const account of value.accounts) {
+    if (
+      !isRecord(account) ||
+      !isNonEmptyString(account.id) ||
+      !isNonEmptyString(account.baseProviderId) ||
+      !isNonEmptyString(account.name)
+    ) {
+      return undefined;
+    }
+    accounts.push({
+      id: account.id,
+      baseProviderId: account.baseProviderId,
+      name: account.name,
+    });
+  }
+  return { v: 1, mirroredAt: value.mirroredAt as number, accounts };
+};
+
 const normalizeSorbetMirrorModels = (value: unknown): SorbetMirrorModels | undefined => {
   if (!isRecord(value) || !isSorbetMirrorStamp(value) || !Array.isArray(value.models)) {
     return undefined;
@@ -2502,11 +2549,17 @@ const isMachineFlockSorbetModelsRow = (
 ): row is Extract<MachineFlockRow, { key: MachineFlockSorbetModelsKey }> =>
   row.key[0] === 'sorbetStore' && row.key[1] === 'models';
 
+const isMachineFlockSorbetAccountsRow = (
+  row: MachineFlockRow
+): row is Extract<MachineFlockRow, { key: MachineFlockSorbetAccountsKey }> =>
+  row.key[0] === 'sorbetStore' && row.key[1] === 'accounts';
+
 export function getMachineFlockSorbetStore(rows: MachineFlockRowMap): MachineFlockSorbetStore {
   const store: MachineFlockSorbetStore = {};
   for (const row of Object.values(rows)) {
     if (isMachineFlockSorbetCredentialsRow(row)) store.credentials = row.value;
     else if (isMachineFlockSorbetProvidersRow(row)) store.providers = row.value;
+    else if (isMachineFlockSorbetAccountsRow(row)) store.accounts = row.value;
     else if (isMachineFlockSorbetModelsRow(row)) store.models = row.value;
   }
   return store;
@@ -2568,6 +2621,13 @@ export function writeSorbetStoreMirrorToFlock(
     { v: 1, mirroredAt: nowMs, providers: [...mirror.providers] } satisfies SorbetMirrorProviders,
     stored.providers
   );
+  if (mirror.accounts !== undefined) {
+    write(
+      machineFlockKeys.sorbetStoreAccounts(),
+      { v: 1, mirroredAt: nowMs, accounts: [...mirror.accounts] } satisfies SorbetMirrorAccounts,
+      stored.accounts
+    );
+  }
   write(
     machineFlockKeys.sorbetStoreModels(),
     { v: 1, mirroredAt: nowMs, models: [...mirror.models] } satisfies SorbetMirrorModels,

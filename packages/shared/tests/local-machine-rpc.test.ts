@@ -500,4 +500,76 @@ describe('Code Collab v3 RPC transport contracts', () => {
       result: scanResult,
     });
   });
+
+  it('validates sorbet/provider-accounts-* local and remote RPC contracts and owner-only E2EE policy', () => {
+    const createReq = {
+      machineId: 'm',
+      workspaceId: 'w',
+      method: 'sorbet/provider-accounts-create',
+      params: {
+        configId: 'config',
+        account: { baseProviderId: 'openai-codex', name: 'OpenAI Codex · Work' },
+      },
+    };
+    expect(LocalMachineRpcRequestSchema.parse(createReq)).toEqual(createReq);
+    expect(
+      SorbetRemoteControlOperationSchema.parse({
+        method: createReq.method,
+        params: createReq.params,
+      })
+    ).toEqual({
+      method: createReq.method,
+      params: createReq.params,
+    });
+
+    const updateReq = {
+      machineId: 'm',
+      workspaceId: 'w',
+      method: 'sorbet/provider-accounts-update',
+      params: {
+        configId: 'config',
+        providerId: 'openai-codex--00000000-0000-4000-8000-000000000001',
+        account: { name: 'OpenAI Codex · Team' },
+      },
+    };
+    expect(LocalMachineRpcRequestSchema.parse(updateReq)).toEqual(updateReq);
+    expect(
+      LocalMachineRpcRequestSchema.safeParse({
+        ...updateReq,
+        params: {
+          ...updateReq.params,
+          account: { name: 'OpenAI Codex · Team', baseProviderId: 'anthropic' },
+        },
+      }).success
+    ).toBe(false);
+
+    const listResp = {
+      ok: true,
+      result: {
+        type: 'sorbet/provider-accounts-list',
+        accounts: [
+          {
+            id: 'openai-codex--00000000-0000-4000-8000-000000000001',
+            baseProviderId: 'openai-codex',
+            name: 'OpenAI Codex · Team',
+          },
+        ],
+      },
+    };
+    expect(LocalMachineRpcResponseSchema.parse(listResp)).toEqual(listResp);
+
+    for (const method of [
+      'sorbet/provider-accounts-list',
+      'sorbet/provider-accounts-create',
+      'sorbet/provider-accounts-update',
+      'sorbet/provider-accounts-delete',
+    ] as const) {
+      expect(isE2eeFeatureMethod(method)).toBe(true);
+      expect(e2eeRpcPolicy(method)).toEqual({
+        lane: 'write',
+        scope: 'machine',
+        ownerOnly: true,
+      });
+    }
+  });
 });

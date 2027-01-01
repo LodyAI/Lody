@@ -264,6 +264,21 @@ export const SorbetCustomProviderSchema = SorbetCustomProviderInputSchema.extend
   id: SorbetProviderIdSchema,
 }).strict();
 
+export const SorbetProviderAccountInputSchema = z
+  .object({
+    baseProviderId: SorbetProviderIdSchema,
+    name: z.string().trim().min(1).max(200),
+  })
+  .strict();
+export const SorbetProviderAccountEditSchema = z
+  .object({
+    name: z.string().trim().min(1).max(200),
+  })
+  .strict();
+export const SorbetProviderAccountSchema = SorbetProviderAccountInputSchema.extend({
+  id: SorbetProviderIdSchema,
+}).strict();
+
 export const SorbetProviderEndpointConfigSchema = z
   .object({
     apiType: z.string().trim().min(1).max(128),
@@ -348,7 +363,30 @@ export const SorbetProvidersResultSchema = z.discriminatedUnion('type', [
       results: z.array(SorbetLocalGatewayProbeResultSchema).max(64),
     })
     .strict(),
+  z
+    .object({
+      type: z.literal('sorbet/provider-accounts-list'),
+      accounts: z.array(SorbetProviderAccountSchema).max(SORBET_CREDENTIALS_MAX_COUNT),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('sorbet/provider-accounts-create'),
+      account: SorbetProviderAccountSchema,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('sorbet/provider-accounts-update'),
+      account: SorbetProviderAccountSchema,
+    })
+    .strict(),
+  z.object({ type: z.literal('sorbet/provider-accounts-delete') }).strict(),
 ]);
+
+export type SorbetProviderAccountInput = z.infer<typeof SorbetProviderAccountInputSchema>;
+export type SorbetProviderAccountEdit = z.infer<typeof SorbetProviderAccountEditSchema>;
+export type SorbetProviderAccount = z.infer<typeof SorbetProviderAccountSchema>;
 
 export type SorbetCustomProviderAuthMode = z.infer<typeof SorbetCustomProviderAuthModeSchema>;
 export type SorbetCustomProviderKind = z.infer<typeof SorbetCustomProviderKindSchema>;
@@ -751,6 +789,46 @@ export const SorbetRemoteControlOperationSchema = z.discriminatedUnion('method',
     .strict(),
   z
     .object({
+      method: z.literal('sorbet/provider-accounts-list'),
+      params: z.object({ configId: AgentConfigIdSchema }).strict(),
+    })
+    .strict(),
+  z
+    .object({
+      method: z.literal('sorbet/provider-accounts-create'),
+      params: z
+        .object({
+          configId: AgentConfigIdSchema,
+          account: SorbetProviderAccountInputSchema,
+        })
+        .strict(),
+    })
+    .strict(),
+  z
+    .object({
+      method: z.literal('sorbet/provider-accounts-update'),
+      params: z
+        .object({
+          configId: AgentConfigIdSchema,
+          providerId: SorbetProviderIdSchema,
+          account: SorbetProviderAccountEditSchema,
+        })
+        .strict(),
+    })
+    .strict(),
+  z
+    .object({
+      method: z.literal('sorbet/provider-accounts-delete'),
+      params: z
+        .object({
+          configId: AgentConfigIdSchema,
+          providerId: SorbetProviderIdSchema,
+        })
+        .strict(),
+    })
+    .strict(),
+  z
+    .object({
       method: z.literal('sorbet/host-settings-get'),
       params: SorbetHostSettingsGetParamsSchema,
     })
@@ -1057,6 +1135,38 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('sorbet/local-providers-probe'),
     params: z.object({}).strict(),
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('sorbet/provider-accounts-list'),
+    params: z.object({ configId: AgentConfigIdSchema }).strict(),
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('sorbet/provider-accounts-create'),
+    params: z
+      .object({
+        configId: AgentConfigIdSchema,
+        account: SorbetProviderAccountInputSchema,
+      })
+      .strict(),
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('sorbet/provider-accounts-update'),
+    params: z
+      .object({
+        configId: AgentConfigIdSchema,
+        providerId: SorbetProviderIdSchema,
+        account: SorbetProviderAccountEditSchema,
+      })
+      .strict(),
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('sorbet/provider-accounts-delete'),
+    params: z
+      .object({
+        configId: AgentConfigIdSchema,
+        providerId: SorbetProviderIdSchema,
+      })
+      .strict(),
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('sorbet/host-settings-get'),
