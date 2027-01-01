@@ -942,7 +942,10 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
             return jsonTextResult({ ok: true, key, removed });
           }
 
-          const token = await resolveBotGitHubToken();
+          const resolveWorkspaceCredential = context.daemon.botTriggers
+            ? (repoFullName: string) =>
+                context.daemon.botTriggers!.resolveCredential('github', repoFullName)
+            : undefined;
 
           if (args.action === 'list') {
             if (!args.repo) throw new Error('repo (owner/repo) is required for list');
@@ -951,11 +954,19 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
               .replace(/^https?:\/\/github\.com\//i, '')
               .replace(/^github\.com\//i, '')
               .replace(/\.git$/i, '');
+            const token = await resolveBotGitHubToken({
+              repoFullName: cleanRepo,
+              resolveWorkspaceCredential,
+            });
             const prs = await botListRepoPrs(token, cleanRepo, args.state ?? 'open');
             return jsonTextResult({ ok: true, prs });
           }
 
           if (!coord) throw new Error('prUrl or (repo + prNumber) is required');
+          const token = await resolveBotGitHubToken({
+            repoFullName: coord.repoFullName,
+            resolveWorkspaceCredential,
+          });
           const key = buildWatchedPrKey(coord.repoFullName, coord.prNumber);
 
           if (args.action === 'take_over') {

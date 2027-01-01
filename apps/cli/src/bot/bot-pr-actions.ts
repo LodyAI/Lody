@@ -12,10 +12,25 @@ import { runCommandTextLegacy } from '@lody/shared/node/process';
 import { toShared } from '@/platform/process-options';
 
 /**
- * Resolves a GitHub token for owner-initiated PR maintenance calls using the
- * local `gh` CLI (never guessing or fabricating credentials).
+ * Resolves a GitHub token for owner-initiated PR maintenance calls:
+ * reuses the workspace's PR poller credential resolver (managed App token cache
+ * with ambient `gh auth token` fallback) when available, otherwise falls back
+ * directly to the local `gh` CLI. Never fabricates credentials.
  */
-export async function resolveBotGitHubToken(): Promise<string> {
+export async function resolveBotGitHubToken(options?: {
+  readonly repoFullName?: string;
+  readonly resolveWorkspaceCredential?: (
+    repoFullName: string
+  ) => Promise<{ readonly token: string } | null>;
+}): Promise<string> {
+  if (options?.repoFullName && options.resolveWorkspaceCredential) {
+    try {
+      const resolved = await options.resolveWorkspaceCredential(options.repoFullName);
+      if (resolved?.token?.trim()) return resolved.token.trim();
+    } catch {
+      // Fall through to direct ambient gh CLI lookup below.
+    }
+  }
   try {
     const { stdout } = await runCommandTextLegacy(
       {
