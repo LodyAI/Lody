@@ -86,12 +86,28 @@ impl DaemonRuntime {
                 self.mcp_get_session_statuses(caller, workspace_id, session_ids)
                     .await
             }
+            AppQuery::GetCliSessionHistory {
+                workspace_id,
+                session_id,
+                limit,
+            } => {
+                self.get_session_history(
+                    caller,
+                    workspace_id,
+                    mcp_session_read::TranscriptRequest::Cli { session_id, limit },
+                )
+                .await
+            }
             AppQuery::McpGetSessionHistory {
                 workspace_id,
                 params,
             } => {
-                self.mcp_get_session_history(caller, workspace_id, params)
-                    .await
+                self.get_session_history(
+                    caller,
+                    workspace_id,
+                    mcp_session_read::TranscriptRequest::Mcp(params),
+                )
+                .await
             }
             AppQuery::McpListSessionQueue {
                 workspace_id,

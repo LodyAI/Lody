@@ -194,6 +194,7 @@ import type {
   SessionGoalAction,
   SessionGoalResponse,
   SessionTerminateResponse,
+  SessionDispatchTurnInput,
   SessionDispatchTurnResponse,
   SessionEditAndResendResponse,
   SessionEditAndResendSpec,
@@ -255,6 +256,7 @@ import {
   MachineUpgradeResponseSchema,
   SessionCancelResponseSchema,
   SessionTerminateResponseSchema,
+  SessionDispatchTurnPayloadSchema,
   SessionDispatchTurnResponseSchema,
   matchedSessionQueueResponse,
   SessionQueueOperationSchema,
@@ -997,19 +999,7 @@ export const LoroSessionQueueRpcRequestSchema = BaseRpcRequestSchema.extend({
  */
 export const LoroSessionDispatchTurnRpcRequestSchema = BaseRpcRequestSchema.extend({
   method: z.literal('session/dispatch-turn'),
-  params: z
-    .object({
-      sessionId: SessionIdSchema,
-      userTurnId: z.string().trim().min(1),
-      userId: z.string().trim().min(1),
-      timestamp: z.string().trim().min(1),
-      inputOrigin: z.enum(['human', 'agent']).optional(),
-      // Opaque at the transport layer; the server normalizes it with
-      // `normalizeSessionTurnInputConfig` before handing it to the CLI, the
-      // same guard used for turn input configs read from CRDT history.
-      inputConfig: z.record(z.string(), z.unknown()),
-    })
-    .strict(),
+  params: SessionDispatchTurnPayloadSchema,
 }).strict();
 
 /** Roost history payloads are encrypted with the owner-session envelope. */
@@ -4849,15 +4839,9 @@ export class LoroStreamsMachineRpcClient {
    * can replay this dispatch from the request stream. `null` means no ACK
    * arrived in time — the caller falls back to the CRDT dispatch path.
    */
-  async requestSessionDispatchTurn(options: {
-    sessionId: SessionId;
-    userTurnId: string;
-    userId: string;
-    timestamp: string;
-    inputOrigin?: 'human' | 'agent';
-    inputConfig: SessionTurnInputConfig;
-    timeoutMs?: number;
-  }): Promise<SessionDispatchTurnResponse | null> {
+  async requestSessionDispatchTurn(
+    options: SessionDispatchTurnInput & { timeoutMs?: number }
+  ): Promise<SessionDispatchTurnResponse | null> {
     return (await this.sendRequest({
       method: 'session/dispatch-turn',
       timeoutMs: options.timeoutMs ?? 15_000,

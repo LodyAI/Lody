@@ -105,6 +105,7 @@ import {
   MachineAcpBinaryStatusResponseSchema,
   MachineIdSchema,
   SessionCancelResponseSchema,
+  SessionDispatchTurnPayloadSchema,
   SessionDispatchTurnResponseSchema,
   SessionEditAndResendResponseSchema,
   SessionEditAndResendSpecSchema,
@@ -1387,19 +1388,18 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('session/dispatch-turn'),
-    params: z
-      .object({
-        sessionId: SessionIdSchema,
-        userTurnId: z.string().trim().min(1),
-        userId: z.string().trim().min(1),
-        timestamp: z.string().trim().min(1),
-        inputOrigin: z.enum(['human', 'agent']).optional(),
-        // Opaque at the transport layer; the CLI normalizes it with
-        // `normalizeSessionTurnInputConfig` before offering the turn, the same
-        // guard the Loro Streams Machine RPC server applies.
-        inputConfig: z.record(z.string(), z.unknown()),
-      })
-      .strict(),
+    params: z.union([
+      SessionDispatchTurnPayloadSchema,
+      // Never include a speculative payload with a history-only handoff. A
+      // daemon without this capability cannot accidentally run the request.
+      z
+        .object({
+          sessionId: SessionIdSchema,
+          userTurnId: z.string().trim().min(1),
+          requireHistory: z.literal(true),
+        })
+        .strict(),
+    ]),
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('session/steer'),

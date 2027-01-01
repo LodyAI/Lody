@@ -156,15 +156,10 @@ export const BuiltinRuntimeOverridesSchema = z
     piPath: SharedOptionalStringSchema,
     piExtensions: z
       .array(
-        z
-          .string()
-          .trim()
-          .min(1)
-          .max(PI_EXTENSION_PATH_MAX_LENGTH)
-          .refine(isValidPiExtensionPath, {
-            message:
-              'Pi extension path must be an absolute path or start with ~/ without NUL bytes or leading -',
-          })
+        z.string().trim().min(1).max(PI_EXTENSION_PATH_MAX_LENGTH).refine(isValidPiExtensionPath, {
+          message:
+            'Pi extension path must be an absolute path or start with ~/ without NUL bytes or leading -',
+        })
       )
       .max(PI_EXTENSIONS_MAX_SELECTIONS)
       .optional(),
@@ -1153,6 +1148,24 @@ export function sessionGenerateTitleFailure(
     error: { code, message },
   };
 }
+
+/** Only the local IPC transport also accepts an ID-only history handoff. */
+export const SessionDispatchTurnPayloadSchema = z
+  .object({
+    sessionId: SessionIdSchema,
+    userTurnId: SharedTrimmedNonEmptyStringSchema,
+    userId: SharedTrimmedNonEmptyStringSchema,
+    timestamp: SharedTrimmedNonEmptyStringSchema,
+    inputOrigin: z.enum(['human', 'agent']).optional(),
+    // Each transport normalizes this opaque value before offering the turn.
+    inputConfig: z.record(SharedStringSchema, z.unknown()),
+  })
+  .strict();
+
+export type SessionDispatchTurnInput = Omit<
+  z.infer<typeof SessionDispatchTurnPayloadSchema>,
+  'inputConfig'
+> & { inputConfig: SessionTurnInputConfig };
 
 /**
  * Machine RPC fast-path dispatch of a user turn (`session/dispatch-turn`).

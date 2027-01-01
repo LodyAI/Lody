@@ -2,8 +2,6 @@ import { forwardRef, memo, useCallback, useMemo, useState, type ReactNode } from
 import { useAtomValue } from 'jotai';
 import {
   isHumanOrLegacyMessageAuthor,
-  isSessionHistoryStatusAwaitingStart,
-  resolveSessionHistoryStatus,
   type SessionFilePayload,
   type SessionHistoryParsed,
   type SessionId,
@@ -19,6 +17,7 @@ import type { HistoryLiveWindow, LiveTurnActivity } from './assistant-turn-timin
 import {
   MessageRowView,
   SessionChatStreamView,
+  collectQueuedBehindActiveAssistantIds,
   type AssistantMessageAction,
   type CapacityRetryControl,
   type MessageFileDiffEntriesByTurn,
@@ -30,8 +29,8 @@ import {
 } from './view';
 import { useStableCallback } from '@/hooks/use-stable-callback';
 import { useConversationStreamItems } from '@/hooks/use-conversation-stream-items';
-import { useConversationVersion } from '@/hooks/use-conversation-view';
-import { findLastIndex, loadedStart, type ConversationView } from '@/lib/conversation-view';
+import { useConversationIndexRows } from '@/hooks/use-conversation-view';
+import type { ConversationView } from '@/lib/conversation-view';
 import type { SessionNavigationTarget } from '@/lib/session-navigation';
 import type {
   SessionForkDestination,
@@ -231,36 +230,20 @@ const SessionChatStreamImpl = forwardRef<SessionChatStreamHandle, SessionChatStr
     },
     ref
   ) => {
-    const version = useConversationVersion(view);
+    const rows = useConversationIndexRows(view, { includeSummary: false, directory: 'loaded' });
     // Read once per mount: the scroll engine restores this session's reading
     // position into this turn, so load it before the first viewport report.
     const [savedFocusTurnId] = useState(() => getSavedAnchorTurnId(sessionId));
-    const lastUnreadAnchorTurnId = useMemo(() => {
-      if (!unreadEntry?.active || !view) return null;
-      let hasUnfinishedAssistant = false;
-      let candidate: string | null = null;
-      const start = loadedStart(view);
-      for (let i = start; i < view.turnCount; i += 1) {
-        const row = view.index(i);
-        if (!row) continue;
-        if (row.role === 'assistant') {
-          hasUnfinishedAssistant = row.finished !== true && typeof row.endedAt !== 'number';
-          continue;
-        }
-        if (row.role !== 'user') continue;
-        const isSteer = view.turn(i)?.inputConfig?._lodyDeliveryKind === 'steer';
-        if (
-          hasUnfinishedAssistant &&
-          !isSteer &&
-          isSessionHistoryStatusAwaitingStart(resolveSessionHistoryStatus(row))
-        ) {
-          continue;
-        }
-        candidate = row.id;
-      }
-      return candidate;
-      // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [unreadEntry?.active, view, version]);
+    // Use the same loaded snapshot for unread positioning and queue badges.
+    const { queuedUserTurnIds, lastUnreadAnchorTurnId, lastUserMessageId } = useMemo(() => {
+      const queuedUserTurnIds = collectQueuedBehindActiveAssistantIds(rows);
+      const lastUserMessageId = rows.findLast((row) => row.role === 'user')?.id;
+      const lastUnreadAnchorTurnId =
+        lastUserMessageId && queuedUserTurnIds.has(lastUserMessageId)
+          ? rows.findLast((row) => row.role === 'user' && !queuedUserTurnIds.has(row.id))?.id
+          : lastUserMessageId;
+      return { queuedUserTurnIds, lastUnreadAnchorTurnId, lastUserMessageId };
+    }, [rows]);
     const searchJumpTarget = useAtomValue(conversationSearchJumpTargetAtom);
     const searchJumpTurnId =
       searchJumpTarget?.sessionId === sessionId ? searchJumpTarget.messageId : null;
@@ -302,12 +285,6 @@ const SessionChatStreamImpl = forwardRef<SessionChatStreamHandle, SessionChatStr
     const hasFilePathClick = onFilePathClick !== undefined;
     const hasNavigateSession = onNavigateSession !== undefined;
     const hasForkLastAssistant = onForkLastAssistant !== undefined;
-    const lastUserMessageId = useMemo(() => {
-      if (!view) return null;
-      const index = findLastIndex(view, (row) => row.role === 'user');
-      return index >= 0 ? (view.index(index)?.id ?? null) : null;
-      // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [view, version]);
 
     const renderMessageRow = useCallback(
       ({
@@ -355,6 +332,7 @@ const SessionChatStreamImpl = forwardRef<SessionChatStreamHandle, SessionChatStr
         unreadEntry={unreadEntry}
         ref={ref}
         items={items}
+        queuedUserTurnIds={queuedUserTurnIds}
         sessionId={sessionId}
         className={className}
         leadingContent={leadingContent}

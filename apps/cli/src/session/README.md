@@ -311,6 +311,19 @@ its captured gate before persisting `finish-assistant`, closing the gap before t
 and startup can discover an ordinary send. Durable create and edit-and-resend publish their
 own producer activation; execution start, completion, and steer handoff never rewrite it.
 
+A resident daemon can dispatch from its own flushed replica. A one-shot CLI must
+confirm history before sending a prompt over RPC. A later metadata timeout leaves
+that confirmation valid. If history sync fails, flush locally and retry sync once.
+An unconfirmed handoff sends only the session and turn IDs to the same machine
+and account. The daemon checks the original waiting user row and frozen human
+receipt. A queue revision belongs exclusively to its owner.
+
+A live plaintext Loro room can import the original SQLite operations for a missing
+input. Importing those operations preserves causal order and makes a later Streams
+replay idempotent. A pending activation can recover even if the CLI exits before
+making the RPC. Stop the probe when its room or gate closes. Roost and encrypted
+rooms retain their own replication paths.
+
 Refused steers use daemon-owned `steerTurnStatuses[userTurnId] = 'pending'`. A history-only
 status change would not wake an idle watcher, while reusing the latest pointer could erase a
 newer send. The shared activation predicate includes these exact-id pending records; ordinary
