@@ -9,7 +9,7 @@
  */
 import * as stylex from '@stylexjs/stylex';
 import { Button, Card, Popover } from '@lody/ui';
-import { colors } from '@lody/ui/tokens/colors.stylex';
+import { colors, shadow, sheen } from '@lody/ui/tokens/colors.stylex';
 import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { AlertTriangle, Calendar, ChevronLeft, ChevronRight, Clock, MapPin } from 'lucide-react';
 import { useMemo, useState, type CSSProperties } from 'react';
@@ -666,9 +666,84 @@ const styles = stylex.create({
       zIndex: 5,
     },
   },
-  eventSelected: {
-    boxShadow: `0 0 0 2px ${colors.accent}`,
+  eventSelectedBase: {
+    boxShadow: shadow.inkEdge,
+    backgroundImage: sheen.ink,
     zIndex: 5,
+  },
+  selectedAccent: {
+    backgroundColor: colors.accent,
+    color: colors.onAccent,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: colors.accent,
+  },
+  selectedProposed: {
+    backgroundColor: colors.accent,
+    color: colors.onAccent,
+    borderWidth: '1.5px',
+    borderStyle: 'dashed',
+    borderColor: `color-mix(in oklab, ${colors.onAccent} 55%, ${colors.accent})`,
+  },
+  selectedConflict: {
+    backgroundColor: colors.destructive,
+    color: colors.onDestructive,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: colors.destructive,
+  },
+  selectedTeal: {
+    backgroundColor: {
+      default: 'hsl(171 58% 34%)',
+      [DARK_SCOPE]: 'hsl(171 56% 58%)',
+    },
+    color: {
+      default: '#ffffff',
+      [DARK_SCOPE]: 'hsl(0 0% 6%)',
+    },
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: {
+      default: 'hsl(171 58% 30%)',
+      [DARK_SCOPE]: 'hsl(171 56% 58%)',
+    },
+  },
+  selectedSuccess: {
+    backgroundColor: colors.success,
+    color: {
+      default: '#ffffff',
+      [DARK_SCOPE]: 'hsl(0 0% 6%)',
+    },
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: colors.success,
+  },
+  selectedFree: {
+    backgroundColor: colors.success,
+    color: {
+      default: '#ffffff',
+      [DARK_SCOPE]: 'hsl(0 0% 6%)',
+    },
+    borderWidth: '1.5px',
+    borderStyle: 'dashed',
+    borderColor: `color-mix(in oklab, currentColor 55%, ${colors.success})`,
+  },
+  selectedWarning: {
+    backgroundColor: colors.warning,
+    color: {
+      default: '#ffffff',
+      [DARK_SCOPE]: 'hsl(0 0% 6%)',
+    },
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: colors.warning,
+  },
+  selectedNeutral: {
+    backgroundColor: colors.label,
+    color: colors.background,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: colors.label,
   },
   /* Confirmed solid styles per tone */
   confirmedAccent: {
@@ -780,6 +855,9 @@ const styles = stylex.create({
     WebkitLineClamp: 2,
     WebkitBoxOrient: 'vertical',
   },
+  eventTitleSelected: {
+    color: 'inherit',
+  },
   eventBadge: {
     display: 'inline-flex',
     alignItems: 'center',
@@ -801,6 +879,10 @@ const styles = stylex.create({
     color: colors.destructive,
     backgroundColor: `color-mix(in oklab, ${colors.destructive} 15%, transparent)`,
   },
+  eventBadgeSelected: {
+    color: 'inherit',
+    backgroundColor: 'color-mix(in oklab, currentColor 18%, transparent)',
+  },
   eventTime: {
     display: 'inline-flex',
     alignItems: 'center',
@@ -821,6 +903,10 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
+  },
+  eventSubSelected: {
+    color: 'inherit',
+    opacity: 0.86,
   },
 
   /* DateRangePicker styles */
@@ -1002,7 +1088,7 @@ const styles = stylex.create({
   },
   dayEndpointSelected: {
     backgroundColor: colors.accent,
-    color: '#ffffff',
+    color: colors.onAccent,
     fontWeight: 600,
     '@media (hover: hover)': {
       ':hover': {
@@ -1072,7 +1158,38 @@ function confirmedStyleForTone(tone: SeriesTone) {
   }
 }
 
-function eventVisualStyle(ev: { status: ScheduleEventStatus; conflict: boolean; tone: SeriesTone }) {
+function eventVisualStyle(
+  ev: { status: ScheduleEventStatus; conflict: boolean; tone: SeriesTone },
+  selected: boolean
+) {
+  if (selected) {
+    if (ev.conflict || ev.status === 'conflict' || ev.tone === 'danger') {
+      return [styles.eventSelectedBase, styles.selectedConflict];
+    }
+    if (ev.status === 'proposed') {
+      return [styles.eventSelectedBase, styles.selectedProposed];
+    }
+    if (ev.status === 'free') {
+      return [styles.eventSelectedBase, styles.selectedFree];
+    }
+    if (ev.status === 'blocked') {
+      return [styles.eventSelectedBase, styles.selectedNeutral];
+    }
+    switch (ev.tone) {
+      case 'teal':
+        return [styles.eventSelectedBase, styles.selectedTeal];
+      case 'success':
+        return [styles.eventSelectedBase, styles.selectedSuccess];
+      case 'warning':
+        return [styles.eventSelectedBase, styles.selectedWarning];
+      case 'neutral':
+      case 'slate':
+        return [styles.eventSelectedBase, styles.selectedNeutral];
+      case 'accent':
+      default:
+        return [styles.eventSelectedBase, styles.selectedAccent];
+    }
+  }
   if (ev.conflict || ev.status === 'conflict') return styles.statusConflict;
   if (ev.status === 'proposed') return styles.statusProposed;
   if (ev.status === 'blocked') return styles.statusBlocked;
@@ -1349,20 +1466,36 @@ export function GenuiScheduleGrid(props: GenuiProps) {
                   {list.map((ev) => {
                     const selected = activeId !== '' && activeId === ev.id;
                     const badgeNode = ev.conflict ? (
-                      <span {...stylex.props(styles.eventBadge, styles.eventBadgeConflict)}>
+                      <span
+                        {...stylex.props(
+                          styles.eventBadge,
+                          selected ? styles.eventBadgeSelected : styles.eventBadgeConflict
+                        )}
+                      >
                         <AlertTriangle size={9} aria-hidden="true" />
                         <span>{t('sessions.genui.scheduleConflictBadge', 'Conflict')}</span>
                       </span>
                     ) : ev.status === 'proposed' ? (
-                      <span {...stylex.props(styles.eventBadge, styles.eventBadgeProposed)}>
+                      <span
+                        {...stylex.props(
+                          styles.eventBadge,
+                          selected ? styles.eventBadgeSelected : styles.eventBadgeProposed
+                        )}
+                      >
                         {t('sessions.genui.scheduleProposed', 'Proposed')}
                       </span>
                     ) : null;
                     const chipProps = stylex.props(
                       styles.allDayChip,
-                      eventVisualStyle(ev),
-                      selectHandler && styles.eventButton,
-                      selected && styles.eventSelected
+                      eventVisualStyle(ev, selected),
+                      selectHandler && styles.eventButton
+                    );
+                    const titleNode = (
+                      <span
+                        {...stylex.props(styles.eventTitle, selected && styles.eventTitleSelected)}
+                      >
+                        {ev.title}
+                      </span>
                     );
                     return selectHandler ? (
                       <button
@@ -1373,7 +1506,7 @@ export function GenuiScheduleGrid(props: GenuiProps) {
                         {...chipProps}
                         onClick={() => emitSelect(ev)}
                       >
-                        <span {...stylex.props(styles.eventTitle)}>{ev.title}</span>
+                        {titleNode}
                         {badgeNode}
                       </button>
                     ) : (
@@ -1383,7 +1516,7 @@ export function GenuiScheduleGrid(props: GenuiProps) {
                         data-genui-schedule-status={ev.conflict ? 'conflict' : ev.status}
                         {...chipProps}
                       >
-                        <span {...stylex.props(styles.eventTitle)}>{ev.title}</span>
+                        {titleNode}
                         {badgeNode}
                       </div>
                     );
@@ -1467,12 +1600,22 @@ export function GenuiScheduleGrid(props: GenuiProps) {
                       width: `calc(${widthPct}% - 4px)`,
                     };
                     const statusBadge = ev.conflict ? (
-                      <span {...stylex.props(styles.eventBadge, styles.eventBadgeConflict)}>
+                      <span
+                        {...stylex.props(
+                          styles.eventBadge,
+                          selected ? styles.eventBadgeSelected : styles.eventBadgeConflict
+                        )}
+                      >
                         <AlertTriangle size={9} aria-hidden="true" />
                         <span>{t('sessions.genui.scheduleConflictBadge', 'Conflict')}</span>
                       </span>
                     ) : ev.status === 'proposed' ? (
-                      <span {...stylex.props(styles.eventBadge, styles.eventBadgeProposed)}>
+                      <span
+                        {...stylex.props(
+                          styles.eventBadge,
+                          selected ? styles.eventBadgeSelected : styles.eventBadgeProposed
+                        )}
+                      >
                         {t('sessions.genui.scheduleProposed', 'Proposed')}
                       </span>
                     ) : null;
@@ -1489,7 +1632,8 @@ export function GenuiScheduleGrid(props: GenuiProps) {
                           <span
                             {...stylex.props(
                               styles.eventTitle,
-                              allowMultilineTitle && styles.eventTitleMultiline
+                              allowMultilineTitle && styles.eventTitleMultiline,
+                              selected && styles.eventTitleSelected
                             )}
                           >
                             {ev.title}
@@ -1497,7 +1641,12 @@ export function GenuiScheduleGrid(props: GenuiProps) {
                           {!stackHeader ? statusBadge : null}
                         </div>
                         {!compact ? (
-                          <span {...stylex.props(styles.eventTime)}>
+                          <span
+                            {...stylex.props(
+                              styles.eventTime,
+                              selected && styles.eventSubSelected
+                            )}
+                          >
                             <Clock size={9} aria-hidden="true" />
                             <span>
                               {ev.startLabel}–{ev.endLabel}
@@ -1505,7 +1654,12 @@ export function GenuiScheduleGrid(props: GenuiProps) {
                           </span>
                         ) : null}
                         {heightPx >= 56 && (ev.location || ev.meta) ? (
-                          <span {...stylex.props(styles.eventMeta)}>
+                          <span
+                            {...stylex.props(
+                              styles.eventMeta,
+                              selected && styles.eventSubSelected
+                            )}
+                          >
                             {ev.location ? <MapPin size={9} aria-hidden="true" /> : null}
                             <span>{[ev.location, ev.meta].filter(Boolean).join(' · ')}</span>
                           </span>
@@ -1515,9 +1669,8 @@ export function GenuiScheduleGrid(props: GenuiProps) {
 
                     const blockSx = stylex.props(
                       styles.eventBlock,
-                      eventVisualStyle(ev),
-                      selectHandler && styles.eventButton,
-                      selected && styles.eventSelected
+                      eventVisualStyle(ev, selected),
+                      selectHandler && styles.eventButton
                     );
 
                     return selectHandler ? (
