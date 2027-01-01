@@ -1079,6 +1079,12 @@ for (const format of ['roost', 'loro'] as const) {
           test.info().outputPath(`acp-events-two-desktops-${format}.jsonl`)
         ).catch(() => undefined)
       }
+      const cloudState = await ctx.server.getState().catch(() => ({}))
+      await writeFile(
+        test.info().outputPath(`cloud-state-two-desktops-${format}.json`),
+        JSON.stringify(cloudState, null, 2),
+        'utf8'
+      ).catch(() => undefined)
       throw error
     } finally {
       await b.dispose(failed)
@@ -1280,7 +1286,7 @@ for (const format of ['roost', 'loro'] as const) {
         sha256: txtSha
       })
 
-      // 5. Remote machine goes offline -> send -> observe UI -> restore online -> delivered at most once.
+      // 5. Remote machine goes offline -> send -> observe UI -> restore online -> delivered exactly once.
       await ctx.server.stopDaemon!()
       const offlineToken = `rem-offline-${format}-${randomUUID().slice(0, 8)}`
       await page.waitForTimeout(1000)
@@ -1297,31 +1303,84 @@ for (const format of ['roost', 'loro'] as const) {
             .catch(() => '')
         ).slice(0, 600)
       }
+      const inComposerOffline = (await readComposerText(page)).includes(offlineToken)
+      const inViewportOffline =
+        (await viewport.getByText(offlineToken, { exact: false }).count()) > 0
+      const fakeReplyOffline =
+        (await viewport.getByText(`Echo: [MARK:${offlineToken}]`, { exact: false }).count()) > 0
+      const stateBeforeRestart = await ctx.server.getState().catch(() => ({}))
       console.log(
         `[multi:remote-${format}] offline state:`,
         JSON.stringify({
           sendEnabledOffline,
-          inComposer: (await readComposerText(page)).includes(offlineToken),
-          inViewport: (await viewport.getByText(offlineToken, { exact: false }).count()) > 0,
+          inComposer: inComposerOffline,
+          inViewport: inViewportOffline,
+          fakeReplyOffline,
           hasOfflineText: /offline|离线|reconnecting|disconnected|pending|queued/i.test(
             uiAfterOfflineSend
-          )
+          ),
+          serverStateKeys: Object.keys(stateBeforeRestart as Record<string, unknown>)
         })
       )
+      await writeFile(
+        test.info().outputPath(`remote-offline-state-${format}.json`),
+        JSON.stringify({ sessionId, offlineToken, stateBeforeRestart }, null, 2),
+        'utf8'
+      ).catch(() => undefined)
+      // Waiting message must stay visible in the session and never falsely appear completed.
+      expect(sendEnabledOffline).toBe(true)
+      expect(inViewportOffline).toBe(true)
+      expect(fakeReplyOffline).toBe(false)
 
+      const restartStartedAt = Date.now()
       await ctx.server.restartDaemon!()
-      await page.waitForTimeout(4000)
-      const acpOfflineCount = (await readAcpEvents(ctx.acpEventLogPath)).filter(
+      const restartDoneMs = Date.now() - restartStartedAt
+      let deliveredAfterMs: number | null = null
+      let acpOfflineCount = 0
+      await expect
+        .poll(
+          async () => {
+            const evs = await readAcpEvents(ctx.acpEventLogPath)
+            acpOfflineCount = evs.filter(
+              (ev) => ev.event === 'prompt-start' && ev.marker === offlineToken
+            ).length
+            if (acpOfflineCount > 0 && deliveredAfterMs === null) {
+              deliveredAfterMs = Date.now() - restartStartedAt
+            }
+            return acpOfflineCount
+          },
+          {
+            timeout: Number(process.env.LODY_REMOTE_OFFLINE_WAIT_MS ?? 120000),
+            intervals: [500, 1000, 2000]
+          }
+        )
+        .toBe(1)
+      await expect(
+        viewport.getByText(`Echo: [MARK:${offlineToken}]`, { exact: false }).first()
+      ).toBeVisible({ timeout: 30000 })
+      const finalEvents = await readAcpEvents(ctx.acpEventLogPath)
+      const finalAcpOfflineCount = finalEvents.filter(
         (ev) => ev.event === 'prompt-start' && ev.marker === offlineToken
       ).length
+      const inViewportAfter = (await viewport.getByText(offlineToken, { exact: false }).count()) > 0
       const viewportOfflineReply = await viewport
         .getByText(`Echo: [MARK:${offlineToken}]`, { exact: false })
         .count()
       console.log(
         `[multi:remote-${format}] after remote online:`,
-        JSON.stringify({ sessionId, acpOfflineCount, viewportOfflineReply })
+        JSON.stringify({
+          sessionId,
+          offlineToken,
+          restartDoneMs,
+          deliveredAfterMs,
+          acpOfflineCount: finalAcpOfflineCount,
+          inViewportAfter,
+          viewportOfflineReply
+        })
       )
-      expect(acpOfflineCount).toBeLessThanOrEqual(1)
+      expect(finalAcpOfflineCount).toBe(1)
+      expect(inViewportAfter).toBe(true)
+      expect(viewportOfflineReply).toBeGreaterThanOrEqual(1)
 
       expect(d.pageErrors).toEqual([])
       expect(d.reactErrors).toEqual([])
