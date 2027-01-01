@@ -827,6 +827,7 @@ const styles = stylex.create({
   pickerField: {
     display: 'flex',
     flexDirection: 'column',
+    alignItems: 'flex-start',
     gap: space[1.5],
     minWidth: 0,
   },
@@ -835,6 +836,7 @@ const styles = stylex.create({
     lineHeight: text.footnoteLeading,
     fontWeight: 500,
     color: colors.secondaryLabel,
+    textAlign: 'start',
   },
   pickerTrigger: {
     display: 'inline-flex',

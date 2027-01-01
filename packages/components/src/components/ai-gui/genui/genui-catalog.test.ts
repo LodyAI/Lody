@@ -798,4 +798,14 @@ const [txt, setTxt] = useState('notes')
     expect(readonlyHtml).toContain('AL');
     expect(readonlyHtml).toContain('林');
   });
+
+  it('does not leak text-align from Row/Box cross-axis align props into child labels or prose', () => {
+    const code = `<Row justify="between" align="center">
+  <DateRangePicker label="出差窗口" start="2027-01-05" end="2027-01-07" defaultMonth="2027-01" />
+  <Input label="检索词" value="tokyo" />
+</Row>`;
+    const html = renderToStaticMarkup(createElement(GenuiSurface, { code }));
+    expect(html).toContain('align-items:center');
+    expect(html).not.toContain('text-align:center');
+  });
 });

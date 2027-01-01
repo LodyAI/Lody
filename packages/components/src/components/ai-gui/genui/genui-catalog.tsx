@@ -312,6 +312,7 @@ const styles = stylex.create({
     lineHeight: text.footnoteLeading,
     fontWeight: 500,
     color: colors.secondaryLabel,
+    textAlign: 'start',
   },
   checkLabel: {
     display: 'inline-flex',
@@ -1684,7 +1685,6 @@ function containerInlineStyle(props: GenuiProps): CSSProperties {
         : undefined,
     alignItems: flexAlign(props.align),
     justifyContent: flexJustify(props.justify),
-    textAlign: textAlignValue(props.align),
     flex:
       typeof props.flex === 'number' || typeof props.flex === 'string'
         ? props.flex
