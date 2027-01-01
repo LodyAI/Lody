@@ -3,44 +3,25 @@ name: genui
 description: Render interactive `@lody/ui` controls, charts, schedules, carousels, images, grounded citations, workspace object chips, wireframes, and confined SVG directly inside Lody chat bubbles via `genui` fences, literal-prop inline Markdown tags, or `genui-html` canvases when visualization or interaction materially improves an in-chat answer (edit workspace files for requested project UI changes).
 ---
 
-# GenUI Runtime, Data Grounding & Catalog Contract
+# GenUI Runtime & Catalog Contract
 
 ```` ```genui ```` fences and literal-prop inline `<Badge>`, `<Icon>`, `<Progress>`, `<Kbd>`, `<Avatar>`, `<Citation>`, `<FileRef>`, `<SessionRef>`, `<TodayRef>`, `<Mock>` (`Mock:*`), and `<svg>` tags render directly inside Lody chat bubbles as native `@lody/ui` surfaces.
 
-## 1. Expression & Operational Integrity
+## 1. Use & Integrity
 
 - **Marginal value & deliverable boundary**: Use GenUI when visualization or interaction materially improves in-chat understanding, comparison, or inspection, or when explicitly requested; prefer plain Markdown otherwise. Edit workspace files for requested project UI changes. External IM channels do not render `genui` or `genui-html` fences.
-- **Local composition & complementary prose**: Keep the answer's natural structure and embed UI locally where helpful rather than wrapping the whole answer in an outer `Card` panel by default. Let UI carry the information it displays; use surrounding prose for complementary reasoning, trade-offs, or conclusions without repeating displayed values or explaining how to operate controls.
-- **Interactive causality**: Bind every interactive control and its dependent output to shared state, or invoke the advertised `lody.*` action from a user event. Never emit decorative no-op controls. Name `useState` variables semantically (`budget`, not `v1`) because host follow-up notes report user-adjusted values under those names.
+- **Local composition & complementary prose**: Keep the answer's natural structure and embed UI locally where helpful rather than wrapping the whole answer in an outer `Card` panel by default. Let UI carry the information it displays; use surrounding prose for complementary reasoning or conclusions without repeating displayed values or explaining how to operate controls.
+- **Interactive causality**: Bind every interactive control and its dependent output to shared state, or invoke the advertised `lody.*` action from a user event. Never emit decorative no-op controls. Name `useState` variables semantically (`budget`, not `v1`) so host follow-up dirty-state notes stay readable.
 - **Operational honesty & host feedback**: Distinguish bubble-local `useState` state, unsubmitted drafts (e.g. `ScheduleGrid` `status: "proposed"`), and confirmed external mutations. Local controls never persist workspace or external changes; never claim an external mutation succeeded before an authorized operation confirms it. Treat host-reported dirty state as current user input and render diagnostics as feedback for correction.
+- **Grounded identifiers & media**: Never invent external URLs, image sources, file paths, or session/Today IDs; render unavailable fields as `"—"` rather than fabricating values, and pass `src` or `image` to `<Image>`, `<Avatar>`, or `<SourceCard>` only when observed in context (otherwise omit entity photos or draw schematics with `<svg>` / `<Mock>`).
 
-## 2. Data Grounding, Missing Data & Media Provenance
-
-- **Retrieved observations vs model estimates**: Populate entity attributes, file paths, session/Today IDs, external URLs, prices, and metrics from actual observations in context (workspace reads, command output, MCP tool replies, search results). When displaying model-derived estimates or projections, expose the underlying assumptions or formula explicitly.
-- **Missing data is not negative evidence**: Render unavailable or unverified fields as `"—"` or an explicit unverified notice. Never fabricate plausible numbers to fill empty table cells or chart series, and never present missing evidence as a drawback of an option.
-- **Single-record entity alignment**: Bind an entity's title, attributes, media, citation, and action (`SourceCard`, `Citation`, `FileRef`, `SessionRef`, `TodayRef`, `Link`, `lody.*`) from the same retrieved record so displayed content and click target never diverge:
-
-```genui
-const doc = { title: 'RFC 9110: HTTP Semantics', url: 'https://www.rfc-editor.org/rfc/rfc9110', meta: 'STD 97' }
-<SourceCard index={1} title={doc.title} href={doc.url} meta={doc.meta} />
-```
-- **Verified entity media vs illustrative graphics**: Pass `src` or `image` to `<Image>`, `<Avatar>`, or `<SourceCard>` only when a verified URL, `/session-images/...` attachment, or base64 raster `data:image/*` was observed in context. Never guess external image URLs from memory; omit unavailable entity photos or draw explanatory schematics with `<svg>` / `<Mock>`.
-
-## 3. Domain Quality Floors
-
-- **Option, product, or architecture comparison**: Compare candidates across consistent, decision-relevant dimensions; separate missing measurements (`"—"`) from negative findings; make weights or thresholds adjustable when user preferences can flip the conclusion; keep each entity's identity, media, citation, and action aligned.
-- **Schedules, itineraries & time planning**: State `timeZone`, chronological sequence, and transfer/buffer feasibility; distinguish `confirmed` arrangements from `proposed` drafts; expose overlapping time conflicts (`ScheduleGrid` packs concurrent lanes and flags non-`free` overlaps automatically when `detectConflicts !== false`).
-- **Quantitative, financial & performance modeling**: State units on inputs and outputs, keep assumptions visible (inline or via `Popover` / `Tooltip`), and bind sensitive variables to controls (`Slider`, `NumberField`, `SegmentedControl`) so thresholds and non-linear trade-offs are directly observable.
-- **Workspace code, sessions & Today tasks**: Anchor every referenced workspace file/line, session, and Today item to real observed targets via `<FileRef>`, `<SessionRef>`, and `<TodayRef>` (inline in Markdown or inside `genui`); never imply a bubble-local `Checkbox` or `Switch` mutated workspace files, Today notes, or schedules.
-
-## 4. Syntax, Interpreter & Host Bridge
+## 2. Syntax, Interpreter & Host Bridge
 
 ```genui
 const [workers, setWorkers] = useState(4)
-const rps = workers * 120
 <Row gap={10} align="center">
   <NumberField label="Workers" value={workers} min={1} max={16} onChange={setWorkers} />
-  <Badge tone="running">{rps} req/s</Badge>
+  <Badge tone="running">{workers * 120} req/s</Badge>
 </Row>
 ```
 
@@ -49,7 +30,7 @@ const rps = workers * 120
 - **Confined synchronous JS (`20,000` steps, `64` frames)**: Supports `const`/`let`, loops, destructuring, `?.`/`??`, `Array.from`, array/Map/Set methods, `Math`, `JSON`, `Number`, `String`, `Boolean`, `Object`, `Date`, `RegExp`, `Map`, `Set`, `Intl`, `URLSearchParams`, `encodeURIComponent`, `decodeURIComponent`. No `window`, `document`, `fetch`, `Promise`, `async`/`await`, or `eval`.
 - **Host bridge (`lody.*`, user-triggered event callbacks only; throws during render)**: `lody.sendPrompt(text)`, `lody.fillPrompt(text)`, `lody.copy(text)`, `lody.openFile(path, { line?, endLine? })`, `lody.openSession(target)`, `lody.openToday(target?)`, `lody.openConnectorSetup({ pluginId, mode?, connectionId?, botId? })`, `lody.downloadText(filename, content)`, `lody.toast(message, tone?)`.
 
-## 5. Catalog Index
+## 3. Catalog Index
 
 Only tags in this index exist. `Box`, `Row`, `Column`, and `Card` share container layout/surface props: `width`, `height`, `minWidth`, `maxWidth`, `minHeight`, `maxHeight`, `gap`, `padding`, `paddingX`, `paddingY`, `align` (`start`/`center`/`end`/`stretch`/`baseline`, cross-axis only), `justify` (`start`/`center`/`end`/`between`), `flex`, `shrink`, `span` (grid column span), `background` (`subtle`/`sunken`/`surface`/`accent`/`accent-solid`/`success`/`success-solid`/`warning`/`warning-solid`/`danger`/`danger-solid`/`transparent` or `#hex`/`rgb()`/`hsl()`/`oklch()`), `radius` (`none`/`sm`/`md`/`lg`/`xl`/`2xl`/`full` or px), `border` (`true`/`subtle`/`strong`/`dashed`/`accent`/`success`/`warning`/`danger` or color), `opacity` (`0`–`1`), `clip`, `scroll` (`true`/`x`/`y`), `position` (`relative`/`absolute`), `top`/`right`/`bottom`/`left`/`inset`, `transform`, `transformOrigin`, `transition` (`true`/`fast`/`normal`/`slow` or ms), and `onClick`/`onMouseEnter`/`onMouseLeave`.
 
@@ -92,82 +73,24 @@ Only tags in this index exist. `Box`, `Row`, `Column`, and `Card` share containe
 | `Input` / `Textarea` | Single-line / multi-line text input | `Input`: `value?: string \| number`, `onChange?: (val: string \| number) => void`, `onSubmit?: (val: string \| number) => void` (on Enter key), `type?: 'text' \| 'number' \| 'search' \| 'email' \| 'date' \| 'time'`, `label?`, `placeholder?`, `disabled?`; `Textarea`: `value?: string`, `onChange?: (val: string) => void`, `rows?: 2..12` (`3`), `label?`, `placeholder?`, `disabled?` |
 | `DateRangePicker` | UTC calendar date/range selector | `start?: 'YYYY-MM-DD'` (alias `value`), `end?: 'YYYY-MM-DD'`, `onChange?: (r: { start: string, end: string, days: number }) => void`, `min?`, `max?`, `label?`, `placeholder?`, `presets?: Array<{ label: string, start: string, end: string }>`, `defaultMonth?: 'YYYY-MM'`, `inline?: boolean`, `disabled?`, `span?` |
 
-**Charts, schedules, flows, wireframes & vector geometry** (check §6 micro-contracts below; read [visuals.md](references/visuals.md) or [svg.md](references/svg.md) for extended options — never guess nested schemas)
+**Charts, schedules, flows, wireframes & vector geometry** (read [visuals.md](references/visuals.md) or [svg.md](references/svg.md) for extended options — never guess nested schemas)
 
 | Tag | Purpose | Schema summary & reference |
 |---|---|---|
-| `Chart` | Interactive bar, line, or donut pie chart | `type?: 'bar' \| 'line' \| 'pie'`, `data: Array<Record<string, unknown>>`, `xKey?: string`, `series: Array<string \| { dataKey: string, label?: string, tone?, type?: 'bar' \| 'line' }>`, `title?`, `subtitle?`, `caption?`, `height?`, `valuePrefix?`, `valueSuffix?`, `selectedIndex?`, `onSelect?: (row, idx) => void`, `span?` (§6.1, [visuals.md](references/visuals.md)) |
+| `Chart` | Interactive bar, line, or donut pie chart | `type?: 'bar' \| 'line' \| 'pie'`, `data: Array<Record<string, unknown>>`, `xKey?: string`, `series: Array<string \| { dataKey: string, label?: string, tone?, type?: 'bar' \| 'line' }>`, `title?`, `subtitle?`, `caption?`, `height?`, `valuePrefix?`, `valueSuffix?`, `selectedIndex?`, `onSelect?: (row, idx) => void`, `span?` ([visuals.md](references/visuals.md)) |
 | `Stat` | KPI / ratio card with optional meter | `label: string`, `value: string \| number`, `tone?: 'neutral' \| 'accent' \| 'success' \| 'warning' \| 'danger'`, `caption?`, `progress?: number`, `max?: number` (`100`), `progressTone?`, `span?` |
-| `BarChart` | Horizontal single or multi-series comparison bars | `items: Array<{ label: string, subtitle?: string, value?: number, values?: number[] \| Record<string, number>, tone? }>`, `series?: Array<string \| { key?: string, label: string, tone? }>`, `max?`, `unit?`, `showValues?`, `title?`, `subtitle?`, `caption?` (§6.1, [visuals.md](references/visuals.md)) |
+| `BarChart` | Horizontal single or multi-series comparison bars | `items: Array<{ label: string, subtitle?: string, value?: number, values?: number[] \| Record<string, number>, tone? }>`, `series?: Array<string \| { key?: string, label: string, tone? }>`, `max?`, `unit?`, `showValues?`, `title?`, `subtitle?`, `caption?` ([visuals.md](references/visuals.md)) |
 | `Timeline` | Gantt / phase schedule across named columns | `columns: string[]`, `rows: Array<{ label: string, subtitle?: string, start: string \| number, end: string \| number, tone?, badge? }>`, `milestones?: Array<{ at: string \| number, label?: string, tone? }>`, `title?`, `subtitle?`, `caption?` ([visuals.md](references/visuals.md)) |
-| `ScheduleGrid` | Day/week hour-axis calendar with `confirmed` vs `proposed` & overlap conflict detection | `days?: Array<string \| { key?: string, label: string, sublabel?: string, date?: 'YYYY-MM-DD', today?: boolean }>`, `events: Array<{ id?: string, day?: string \| number, date?: string, title: string, start?: 'HH:MM' \| number, end?: 'HH:MM' \| number, allDay?: boolean, status?: 'confirmed' \| 'proposed' \| 'conflict' \| 'blocked' \| 'free', location?: string, meta?: string, tone? }>`, `timeZone?`, `startHour?`, `endHour?`, `now?`, `detectConflicts?: boolean` (`true`), `selectedId?`, `onSelect?: (ev) => void`, `title?`, `subtitle?`, `caption?`, `span?` (§6.2, [visuals.md](references/visuals.md)) |
-| `Flow` + `Flow:Node` / `Flow:Arrow` / `Flow:Split` | Vertical chains & 1–2 level orthogonal decision trees | `Flow` (`gap?`, `title?`, `subtitle?`, `caption?`); `Flow:Node` (`title?`, `subtitle?`, `note?`, `items?: string[]`, `variant?`, `tone?`, `width?: 'full' \| 'auto'`); `Flow:Arrow` (`label?`, `variant?: 'arrow' \| 'line'`, `tone?`); `Flow:Split` (`labels?: string[]`, `from?`) (§6.3, [visuals.md](references/visuals.md)) |
+| `ScheduleGrid` | Day/week hour-axis calendar with `confirmed` vs `proposed` & overlap conflict detection | `days?: Array<string \| { key?: string, label: string, sublabel?: string, date?: 'YYYY-MM-DD', today?: boolean }>`, `events: Array<{ id?: string, day?: string \| number, date?: string, title: string, start?: 'HH:MM' \| number, end?: 'HH:MM' \| number, allDay?: boolean, status?: 'confirmed' \| 'proposed' \| 'conflict' \| 'blocked' \| 'free', location?: string, meta?: string, tone? }>`, `timeZone?`, `startHour?`, `endHour?`, `now?`, `detectConflicts?: boolean` (`true`), `selectedId?`, `onSelect?: (ev) => void`, `title?`, `subtitle?`, `caption?`, `span?` ([visuals.md](references/visuals.md)) |
+| `Flow` + `Flow:Node` / `Flow:Arrow` / `Flow:Split` | Vertical chains & 1–2 level orthogonal decision trees | `Flow` (`gap?` — use `0` with `Flow:Split`, `title?`, `subtitle?`, `caption?`); `Flow:Node` (`title?`, `subtitle?`, `note?`, `items?: string[]`, `variant?`, `tone?`, `width?: 'full' \| 'auto'`); `Flow:Arrow` (`label?`, `variant?: 'arrow' \| 'line'`, `tone?`); `Flow:Split` (`labels?: string[]`, `from?`) ([visuals.md](references/visuals.md)) |
 | `Mock` + `Mock:Col` / `Mock:Row` / `Mock:Box` / `Mock:Cell` / `Mock:Lines` | Auto-laid-out greyscale wireframes (also inline) | `Mock` (`w?`, `h?`, `pad?`, `gap?`); `Mock:Row`/`Mock:Col` (`w?`, `h?`, `flex?`, `gap?`, `pad?`); `Mock:Box` (`label?`, `sub?`, `hint?`, `tone?: 'deep' \| 'mid' \| 'band' \| 'soft' \| 'faint'`, `w?`, `h?`, `flex?`); `Mock:Cell` (`label?`, `tone?`, `w?`, `h?`, `flex?`); `Mock:Lines` (`count?`, `size?`, `lastShort?`) ([svg.md](references/svg.md)) |
-| `svg` + `defs`/`linearGradient`/`radialGradient`/`stop`/`clipPath`/`marker`/`g`/`rect`/`circle`/`ellipse`/`line`/`polyline`/`polygon`/`path`/`svg:text`/`svg:tspan` | Confined interactive vector geometry (also inline when static) | `viewBox`, `width`, `height`, presentation attributes only (`fill`, `fill-opacity`, `stroke`, `stroke-width`, `stroke-opacity`, `stroke-dasharray`, `rx`, `opacity`, `font-size`, `font-weight`, `text-anchor`, local `url(#id)` — `style`/`className` stripped; text must use `svg:text`), `onClick`, `onMouseEnter`, `transition`, and `viewBox`-projected `{ x, y, pressed }` `onPointerDown`/`onPointerMove`/`onPointerUp` (§6.4, [svg.md](references/svg.md)) |
+| `svg` + `defs`/`linearGradient`/`radialGradient`/`stop`/`clipPath`/`marker`/`g`/`rect`/`circle`/`ellipse`/`line`/`polyline`/`polygon`/`path`/`svg:text`/`svg:tspan` | Confined interactive vector geometry (also inline when static) | `viewBox`, `width`, `height`, presentation attributes only (`fill`, `fill-opacity`, `stroke`, `stroke-width`, `stroke-opacity`, `stroke-dasharray`, `rx`, `opacity`, `font-size`, `font-weight`, `text-anchor`, local `url(#id)` — `style`/`className` stripped; text must use `svg:text`), `onClick`, `onMouseEnter`, `transition`, and `viewBox`-projected `{ x, y, pressed }` `onPointerDown`/`onPointerMove`/`onPointerUp` ([svg.md](references/svg.md)) |
 
-## 6. Key Data & Nesting Micro-Contracts
-
-1. **`Chart` (`data` + `series` by `dataKey`) vs `BarChart` (`items` with `value` / `values`)**:
-
-```genui
-<Grid cols={2} gap={10}>
-  <Chart type="line" xKey="t" data={[{ t: '10:00', p95: 42 }, { t: '10:05', p95: 31 }]} series={[{ dataKey: 'p95', label: 'P95 (ms)', tone: 'teal' }]} height={150} />
-  <BarChart unit="ms" series={['Before', 'After']} items={[{ label: 'Cold', values: [180, 95] }, { label: 'Warm', values: [42, 31] }]} />
-</Grid>
-```
-
-2. **`ScheduleGrid` (`confirmed` vs `proposed` draft + automatic overlap conflict)**:
-
-```genui
-<ScheduleGrid
-  timeZone="UTC+9"
-  days={[{ key: 'd1', label: 'Tue', sublabel: 'Jan 5' }]}
-  events={[
-    { id: 'a', day: 'd1', title: 'Flight Arrival', start: '09:30', end: '11:30', status: 'confirmed' },
-    { id: 'b', day: 'd1', title: 'Hotel Check-in', start: '11:00', end: '12:00', status: 'proposed' }
-  ]}
-/>
-```
-
-3. **Compound `Tabs` & JSX-prop `Popover` / `Tooltip`**:
-
-```genui
-<Tabs defaultValue="summary">
-  <Tabs:Panel value="summary" label="Summary">
-    <Row gap={8} align="center">
-      <Tooltip content="95th percentile over 5m"><Badge tone="neutral">P95: 31 ms</Badge></Tooltip>
-      <Popover trigger={<Badge tone="running">Assumptions</Badge>} title="Sampling">
-        <Text size="sm">Excludes warmup; press <Kbd keys="⌘+K" /> to filter.</Text>
-      </Popover>
-    </Row>
-  </Tabs:Panel>
-</Tabs>
-```
-
-4. **Orthogonal `Flow:Split` (`gap={0}`) & confined `<svg>` (`svg:text`, presentation attributes)**:
-
-```genui
-<Row gap={12} align="center">
-  <Flow gap={0}>
-    <Flow:Node width="auto" title="Check cache" />
-    <Flow:Arrow variant="line" />
-    <Flow:Split labels={['Hit', 'Miss']}>
-      <Flow:Node title="Return local" tone="success" />
-      <Flow:Node title="Fetch origin" tone="warning" />
-    </Flow:Split>
-  </Flow>
-  <svg viewBox="0 0 120 44" width="120" height="44" role="img" aria-label="Aspect box">
-    <rect x="4" y="4" width="112" height="36" rx="6" fill="currentColor" fill-opacity="0.08" stroke="currentColor" stroke-opacity="0.35" />
-    <svg:text x="60" y="26" text-anchor="middle" font-size="11">16:9 frame</svg:text>
-  </svg>
-</Row>
-```
-
-## 7. Inline HTML Escape Hatch (`genui-html`) & Deep References
+## 4. Inline HTML Escape Hatch (`genui-html`) & Deep References
 
 ```` ```genui-html ```` mounts a zero-network (`connect-src 'none'`, no external `<script src>` / CDNs) sandboxed HTML document only when imperative browser APIs outside JSX (`<canvas>`, WebGL, Web Audio, 60fps simulation) are required; ordinary ```` ```html ```` stays a code block. Host injects live `--lody-*` CSS variables (`--lody-bg`, `--lody-surface`, `--lody-surface-secondary`, `--lody-text`, `--lody-text-muted`, `--lody-border`, `--lody-accent`, `--lody-on-accent`, `--lody-success`, `--lody-warning`, `--lody-danger`, `--lody-radius`, `--lody-font-sans`, `--lody-font-mono`), sizes height via `ResizeObserver` (`120`–`720` px; `100vh`/`innerHeight` resolve to `280` px), and exposes `window.lody.{copy,sendPrompt,fillPrompt,toast}` on user click.
 
-Read a reference below only when you need exhaustive edge-case bounds, full SVG attribute tables, or full TypeScript interfaces beyond §§4–6:
+Read a reference below only when you need exhaustive edge-case bounds, full SVG attribute tables, or full TypeScript interfaces beyond §§2–3:
 - [layout-text](references/layout-text.md) — full `ContainerStyleProps` bounds, `Image` scheme/readonly rules, `Table`/`Tabs`/`Accordion` edge cases.
 - [controls](references/controls.md) — full control prop interfaces, `DateRangePicker` two-click state machine, option normalization.
 - [visuals](references/visuals.md) — mixed bar/line `Chart` overrides, `ScheduleGrid` conflict/lane rules, `Timeline` fractional indices, `Flow:Split` chaining.

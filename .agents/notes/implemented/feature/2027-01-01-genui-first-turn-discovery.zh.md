@@ -7,7 +7,7 @@ Translation: current
 
 ## 摘要
 
-Agent 在实际对话中很少主动使用 Lody 的 `genui` 能力；一旦使用，又容易把内置的 SaaS 计费器与发布调度面板样板拟合成整页仪表盘。由于 `genui` 是嵌在回复 Markdown 中的声明式 DSL、在 `tools/list` 里没有对应的 MCP 工具，启动时不调用 `skills/list` 且不主动注入 MCP server instructions 的外部 ACP 运行时根本无法得知 `skill://genui/SKILL.md` 的存在。owner 批准在 ACP 会话首轮提醒（`firstAcpTurn`）中加入一句资源发现指引，同步把 MCP server instructions 改为边际价值与交付边界判断，并将内置技能中的全部整页业务样板替换为完整的核心属性/回调签名、外部数据溯源与缺失值契约、四大垂直场景质量底线以及可执行微结构见证。去业务样板并补齐微契约后不同模型提供方在真实会话中的主动触发准确率、版式泛化度与首次无容错渲染率尚未通过对照评测度量。
+Agent 在实际对话中很少主动使用 Lody 的 `genui` 能力；一旦使用，又容易把内置的 SaaS 计费器与发布调度面板样板拟合成整页仪表盘。由于 `genui` 是嵌在回复 Markdown 中的声明式 DSL、在 `tools/list` 里没有对应的 MCP 工具，启动时不调用 `skills/list` 且不主动注入 MCP server instructions 的外部 ACP 运行时根本无法得知 `skill://genui/SKILL.md` 的存在。owner 批准在 ACP 会话首轮提醒（`firstAcpTurn`）中加入一句资源发现指引，同步把 MCP server instructions 改为边际价值与交付边界判断，并将内置技能中的整页业务样板与领域说教替换为五条精简行为与防幻觉边界、一段最小顶层语法骨架以及完整的核心属性/回调签名（辅以按需加载的类型参考）。去业务样板后不同模型提供方在真实会话中的主动触发准确率、版式泛化度与首次无容错渲染率尚未通过对照评测度量。
 
 ## 问题
 
@@ -20,7 +20,7 @@ Agent 在实际对话中很少主动使用 Lody 的 `genui` 能力；一旦使�
 
 - **首轮发现规则（owner 于 2027-01-01 批准，每个位置一句）。** [tool-help.ts](../../../../apps/cli/src/mcp/tool-help.ts) 导出 `LODY_GENUI_INSTRUCTIONS`：`"For in-chat answers where interactive controls or visuals materially improve understanding or comparison, read the lody MCP resource skill://genui/SKILL.md (edit workspace files for requested project UI changes)."` [session-execution-helpers.ts](../../../../apps/cli/src/session/session-execution-helpers.ts) 沿用[按需命令帮助](2026-12-01-mcp-help-on-demand.zh.md)的边界，仅在 `firstAcpTurn` 将这句话附加到 `LODY_MCP_TOOLS_REMINDER`。在 MCP server instructions 表面，[server.ts](../../../../apps/cli/src/mcp/skills/server.ts)（`LODY_SKILL_INSTRUCTIONS`）去掉计算器场景枚举，改为同样的边际价值与项目源码修改分界，并覆盖扩充后的原语族（`controls, charts, schematics, carousels, images, workspace object chips, and inline Markdown visuals`）。
 - **保持标准 MCP 资源消费边界。** 首轮指引直接点明标准 MCP 资源 `skill://genui/SKILL.md`，不新增自定义技能读取工具、不引入私有 ACP 启动技能元数据、不落盘本地快照文件，也不将 `resources/read` 表述为原生 MCP Skills 激活。
-- **完整核心签名、数据溯源、领域质量底线与微结构见证（`SKILL.md`）。** [SKILL.md](../../../../apps/cli/src/mcp/skills/genui/SKILL.md) 删除整页业务示例，同时避免只给半截 `Key props` 速查表而诱导模型跳过参考文档硬猜嵌套结构。入口规范依次收敛为：（1）表达与操作诚实性规则（边际价值触发、改项目源码与对话内呈现分界、局部自然嵌入且文字互补不重复、控件因果闭环与语义化 `useState` 命名、气泡本地状态与外部持久化区分）；（2）数据溯源与缺失处理契约（区分上下文真实检索观察与模型推算假设，缺失或未核实字段显式展示为 `"—"` 而非脑补填数或当作负面证据，单条检索记录同时绑定实体的标题/媒体/来源与动作，且仅在上下文观察到真实图片路径或 URL 时才使用 `<Image>` / `SourceCard.image`，示意图形改走 `<svg>` / `<Mock>`）；（3）不限定版式的四类领域质量底线（方案/商品对比、带时区与草案/冲突区分的日程规划、带单位与假设的定量测算、锚定真实工作区对象的代码与多会话协作）；（4）目录索引中的精确属性与回调签名；以及（5）消除 `Chart` vs `BarChart`、`ScheduleGrid` 状态、`Popover` JSX 触发器与 `Flow:Split` / `<svg>` 结构歧义的 3–8 行可执行微片段。
+- **只保留运行时增量的入口契约（`SKILL.md`）。** [SKILL.md](../../../../apps/cli/src/mcp/skills/genui/SKILL.md) 删除整页业务样板、通用领域方法论说教以及与签名表重复的代码片段，只保留模型预训练 JSX 知识之外的 Lody 运行时增量：（1）五条精简使用与诚实性边界（边际价值触发及改项目源码与对话内呈现分界、局部自然嵌入不默认套外层 `Card` 且正文互补不复述、控件因果绑定与语义化 `useState` 命名、区分气泡本地状态/草案状态与已确认的外部持久化变更、禁编造 URL/图源/ID 且缺失值标 `"—"`、无上下文实测图源时改用 `<svg>` / `<Mock>`）；（2）一段 5 行顶层 `useState` + 单根 JSX 语法见证及受限同步 JS（`20,000` 步）与事件专属 `lody.*` 边界；以及（3）目录索引中的精确属性、子标签嵌套与回调签名，避免模型在常规调用时瞎猜 schema。
 - **深度类型契约参考（`references/*.md`）。** 五份按需参考文档（`controls.md`、`layout-text.md`、`visuals.md`、`expressions.md`、`svg.md`）全部删去 `Worked Exemplar` 业务面板，保留完整的 TypeScript 属性接口、边界裁剪规则、SVG 属性白名单，以及指针 `viewBox` 坐标拖拽和事件内调用 `lody.*` 的最小机械片段。
 
 ## 备选方案
@@ -28,7 +28,7 @@ Agent 在实际对话中很少主动使用 Lody 的 `genui` 能力；一旦使�
 - **仅依赖 MCP `skills/list` 与 server `instructions`：** 未采用。延迟加载 MCP 工具且启动不调用 `skills/list` 的外部 ACP 宿主在常规对话轮次中不会暴露 `skill://genui/SKILL.md`，导致能力不可见。
 - **把 `SKILL.md` 正文或组件目录常驻注入每个会话提示：** 未采用。违反 [MCP 技能交付边界](../../../../apps/cli/src/mcp/README.md#skills-over-mcp)的按需加载原则，并会让不需要 UI 的普通轮次白白承担两千余 Token。
 - **专门新增 `lody_genui_read` MCP 工具以进入 `tools/list`：** 未采用。`apps/cli/src/mcp/skills/AGENTS.md` 明确禁止在标准 `resources/read` 已能读取 `skill://` URI 时增加产品自定义读取工具。
-- **保留一个更短的业务示例或规定多轮追问何时重绘：** owner 否决。再短的业务面板也会诱导模型复刻其组件组合，而强行规定追问必须纯文字或重绘会过度限制模型的对话判断。
+- **保留更短的业务示例、多轮追问重绘决策树或通用领域分析教程：** owner 否决。再短的业务面板也会诱导模型复刻组件组合，而手把手教前沿模型如何对比方案、绑定单对象属性或决定何时重绘，只会用模型原本已具备的常识挤占上下文。
 - **只留组件参数表、不写任何行为与数据诚实性规则：** 未采用。模型不需要 UI 排版教程，但缺少指代一致性与副作用诚实性契约时，容易出现图文链接错位，或让用户误以为勾选气泡内的 `Checkbox` 已持久化到真实工作区。
 
 ## 影响

@@ -69,7 +69,7 @@ Agent 用声明式的、有状态的 UI 嵌入 Markdown 来回答，超越了 `h
   `postMessage` 桥（自适应高度 `resize` 与受用户激活和限流门控的
   `window.lody.{copy,sendPrompt,fillPrompt,toast}`）严格校验 `event.source` 与每实例
   随机 `nonce`。
-- **目录下发**：模型通过渐进披露学习这套 DSL——入口文档提供核心组件的完整属性/回调签名、数据溯源与领域质量底线契约以及可执行的单性质微结构见证，详尽的边界规则、SVG 属性白名单与完整 TypeScript 接口放在按组件族分开的参考文档里按需读取。skill 和参考文件位于
+- **目录下发**：模型通过渐进披露学习这套 DSL——入口文档提供精简的表达与数据诚实性边界、最小语法骨架以及核心组件的完整属性/回调签名，详尽的边界规则、SVG 属性白名单与完整 TypeScript 接口放在按组件族分开的参考文档里按需读取。skill 和参考文件位于
   `apps/cli/src/mcp/skills/genui/`，通过 Lody MCP server 的 skills 扩展
   （`skill://genui/SKILL.md`）送达 agent，并由 MCP server instructions 与 ACP 会话首轮单句资源指引共同暴露入口（[首轮发现与去业务样板契约](../.agents/notes/implemented/feature/2027-01-01-genui-first-turn-discovery.zh.md)）。下发是静态的、不做运行时协商：目录随
   Lody 自己的 prompt/skill 文档一起发布，所以模型看到的 DSL 与渲染它的发布版本
