@@ -1,4 +1,8 @@
-import { readSessionHistoryMetadata } from '@lody/shared/session-data';
+import {
+  readLatestTurn,
+  readSessionHistoryMetadata,
+  type SessionHistoryReader,
+} from '@lody/shared/session-data';
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { atom, useAtomValue } from 'jotai';
@@ -69,6 +73,15 @@ import { collectScheduleSaveBlockers } from './schedule-save-blockers';
 
 const DARK =
   ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))';
+
+async function readProposalConversationHistory(reader: SessionHistoryReader) {
+  if (reader.readMetadata) return await reader.readMetadata();
+  if (reader.readLatestDirectoryPage && reader.readOlderDirectoryPage) {
+    const latest = await readLatestTurn(reader, 'user');
+    return latest ? [latest] : [];
+  }
+  return await readSessionHistoryMetadata(reader);
+}
 const COLOR_MIX = '@supports (color: color-mix(in lab, red, red))';
 const noSessionMeta = atom<SessionMeta | undefined>(undefined);
 
@@ -366,7 +379,9 @@ export function ScheduleProposalNotice({
     if (!runtime) return undefined;
     let cancelled = false;
     void runtime
-      .withSessionStore(sessionId, (store) => readSessionHistoryMetadata(store.sessionData.history))
+      .withSessionStore(sessionId, (store) =>
+        readProposalConversationHistory(store.sessionData.history)
+      )
       .then((history) => {
         if (cancelled) return;
         const config = resolveSessionConversationConfig(history);
@@ -508,7 +523,7 @@ export function ScheduleProposalNotice({
         // Re-resolve from history at click time, so a mode changed since the
         // card rendered is the one that gets persisted.
         const history = await runtime.withSessionStore(sessionId, (store) =>
-          readSessionHistoryMetadata(store.sessionData.history)
+          readProposalConversationHistory(store.sessionData.history)
         );
         const latest = resolveSessionConversationConfig(history);
         const final = resolveScheduleProposalTarget({

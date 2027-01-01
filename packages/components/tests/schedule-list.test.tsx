@@ -3237,4 +3237,84 @@ describe('ScheduleProposalNotice Send to destination', () => {
     expect(sendToCell().textContent).toBe(en['schedules.destination.currentChat']);
     expect(sendToCell().querySelector('button')).toBeNull();
   });
+
+  it('creates a proposed schedule on a bounded canonical reader where readDirectory throws', async () => {
+    const repo = await LoroRepo.create({});
+    const readDirectory = vi.fn(async () => {
+      throw new Error('remote_session_command_unsupported:readDirectory');
+    });
+    const withSessionStore = vi.fn(
+      async (
+        _sid: SessionId,
+        fn: (s: { sessionData: { history: Record<string, unknown> } }) => Promise<unknown>
+      ) =>
+        fn({
+          sessionData: {
+            history: {
+              readDirectory,
+              readLatestDirectoryPage: async () => ({
+                rows: [{ turnId: 'u-1', scalars: { id: 'u-1', role: 'user' } }],
+                hasMoreOlder: false,
+                cursor: null,
+              }),
+              readOlderDirectoryPage: async () => ({ rows: [], hasMoreOlder: false, cursor: null }),
+              readTurn: async (turnId: string) =>
+                turnId === 'u-1'
+                  ? {
+                      state: 'ready',
+                      turn: {
+                        id: 'u-1',
+                        role: 'user',
+                        inputConfig: {
+                          prompt: 'hi',
+                          modeId: 'code',
+                          modelId: 'claude-sonnet-4-5',
+                        },
+                      },
+                    }
+                  : { state: 'missing' },
+            },
+          },
+        })
+    );
+    const withScheduleStore = vi.fn(async (_id: string, fn: () => Promise<unknown>) => fn());
+    store.set(runtimeAtom, {
+      workspaceId,
+      workspaceSlug: 'ws-slug',
+      contentMode: 'plaintext',
+      repo,
+      withSessionStore,
+      withScheduleStore,
+      writeSessionNoticeOutcome: vi.fn(async () => undefined),
+    } as unknown as WorkspaceRuntime);
+
+    await renderNotice({
+      proposalId: 'prop-bounded-1',
+      title: 'Bounded check',
+      prompt: 'Check status.',
+      rule: { kind: 'daily', hour: 9, minute: 30 },
+      destination: { kind: 'new_session' },
+      target: { machineId, agentConfigId: 'agent-1' },
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const createBtn = [...container.querySelectorAll<HTMLButtonElement>('button')].find(
+      (b) => b.textContent?.trim() === en['schedules.proposal.create']
+    );
+    expect(createBtn).toBeDefined();
+    expect(createBtn!.disabled).toBe(false);
+    await act(async () => {
+      createBtn!.click();
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 50));
+    });
+    expect(readDirectory).not.toHaveBeenCalled();
+    expect(withScheduleStore).toHaveBeenCalledWith('prop-bounded-1', expect.any(Function), {
+      create: true,
+    });
+  });
 });
