@@ -6818,3 +6818,268 @@ void test('reconnecting to suspended negotiated host runs runtime/resume before 
   await h.rt.shutdown('app_quit')
   assert.equal(stopped, false, 'a superseded owner cannot terminate its former child')
 })
+
+void test('reclaims orphaned desktop-spawned lody-app-server after Electron SIGKILL without affecting unrelated servers', async (t) => {
+  const dataDir = '/tmp/lody-orphan-data'
+  const orphanPid = 4242
+  const spawnedPid = 4343
+
+  // 1. Confirmed orphan (ppid=1, matching flags and data-dir) -> SIGTERM then respawn.
+  {
+    const signals = []
+    let orphanAlive = true
+    let spawnCount = 0
+    let currentMetaPid = orphanPid
+    const h = await createRuntimeHarness(t, {
+      runtimeOptions: {
+        discoverEndpoint: () =>
+          currentMetaPid === orphanPid
+            ? {
+                status: 'ready',
+                source: 'metadata',
+                dataDir,
+                endpoint: `unix://${dataDir}/run/app-server.sock`,
+                ipcPath: `${dataDir}/run/app-server.sock`,
+                metadata: { pid: orphanPid, version: '0.121.0' }
+              }
+            : {
+                status: 'ready',
+                source: 'metadata',
+                dataDir,
+                endpoint: `unix://${dataDir}/run/app-server.sock`,
+                ipcPath: `${dataDir}/run/app-server.sock`,
+                metadata: { pid: spawnedPid, version: '0.121.0' }
+              },
+        isPidAlive: (pid) => (pid === orphanPid ? orphanAlive : true),
+        probeEndpoint: async () => ({ status: 'reachable' }),
+        inspectProcess: (pid) =>
+          pid === orphanPid
+            ? {
+                pid: orphanPid,
+                ppid: 1,
+                executable: '/opt/lody/lody-app-server',
+                args: [
+                  '/opt/lody/lody-app-server',
+                  'serve',
+                  '--host-secret-stdin',
+                  '--defer-agent-subsystem',
+                  '--data-dir',
+                  dataDir
+                ]
+              }
+            : null,
+        signalProcess: (pid, signal) => {
+          signals.push({ pid, signal })
+          if (pid === orphanPid && signal === 'SIGTERM') orphanAlive = false
+        },
+        spawnAppServer: async () => {
+          spawnCount += 1
+          currentMetaPid = spawnedPid
+          return { pid: spawnedPid, hostSecret: 'fresh-after-orphan', stop: async () => {} }
+        }
+      }
+    })
+    assert.equal(await h.rt.start(), true)
+    assert.deepEqual(signals, [{ pid: orphanPid, signal: 'SIGTERM' }])
+    assert.equal(spawnCount, 1)
+    assert.equal(h.rt.getStatus().ownership, 'spawned')
+    assert.equal(h.hosts[0].opts.hostSecret, 'fresh-after-orphan')
+    await h.rt.shutdown('test_done')
+  }
+
+  // 2. Confirmed orphan under systemd subreaper ignoring SIGTERM -> escalates to SIGKILL.
+  {
+    const signals = []
+    let orphanAlive = true
+    let currentMetaPid = orphanPid
+    const h = await createRuntimeHarness(t, {
+      runtimeOptions: {
+        shutdownHandoffTimeoutMs: 40,
+        discoverEndpoint: () => ({
+          status: 'ready',
+          source: 'metadata',
+          dataDir,
+          endpoint: `unix://${dataDir}/run/app-server.sock`,
+          ipcPath: `${dataDir}/run/app-server.sock`,
+          metadata: { pid: currentMetaPid, version: '0.121.0' }
+        }),
+        isPidAlive: (pid) => (pid === orphanPid ? orphanAlive : true),
+        probeEndpoint: async () => ({ status: 'reachable' }),
+        inspectProcess: (pid) =>
+          pid === orphanPid
+            ? {
+                pid: orphanPid,
+                ppid: 42,
+                executable: '/opt/lody/lody-app-server (deleted)',
+                args: [
+                  '/opt/lody/lody-app-server',
+                  'serve',
+                  '--host-secret-stdin',
+                  '--defer-agent-subsystem',
+                  `--data-dir=${dataDir}`
+                ],
+                parentName: '/usr/lib/systemd/systemd'
+              }
+            : null,
+        signalProcess: (pid, signal) => {
+          signals.push({ pid, signal })
+          if (pid === orphanPid && signal === 'SIGKILL') orphanAlive = false
+        },
+        spawnAppServer: async () => {
+          currentMetaPid = spawnedPid
+          return { pid: spawnedPid, hostSecret: 'fresh-after-kill', stop: async () => {} }
+        }
+      }
+    })
+    assert.equal(await h.rt.start(), true)
+    assert.deepEqual(signals, [
+      { pid: orphanPid, signal: 'SIGTERM' },
+      { pid: orphanPid, signal: 'SIGKILL' }
+    ])
+    assert.equal(h.rt.getStatus().ownership, 'spawned')
+    await h.rt.shutdown('test_done')
+  }
+
+  // 3. Refuses to signal standalone CLI, different data-dir, reused PID, live desktop parent, or env endpoint.
+  const refusals = [
+    {
+      name: 'standalone CLI server without desktop flags',
+      source: 'metadata',
+      info: {
+        pid: orphanPid,
+        ppid: 1,
+        executable: '/usr/local/bin/lody-app-server',
+        args: ['/usr/local/bin/lody-app-server', 'serve', '--data-dir', dataDir]
+      }
+    },
+    {
+      name: 'other data-dir desktop server',
+      source: 'metadata',
+      info: {
+        pid: orphanPid,
+        ppid: 1,
+        executable: '/opt/lody/lody-app-server',
+        args: [
+          '/opt/lody/lody-app-server',
+          'serve',
+          '--host-secret-stdin',
+          '--defer-agent-subsystem',
+          '--data-dir',
+          '/tmp/other-lody-profile'
+        ]
+      }
+    },
+    {
+      name: 'reused PID',
+      source: 'metadata',
+      info: {
+        pid: orphanPid,
+        ppid: 1,
+        executable: '/usr/bin/python3',
+        args: [
+          'python3',
+          'serve',
+          '--host-secret-stdin',
+          '--defer-agent-subsystem',
+          '--data-dir',
+          dataDir
+        ]
+      }
+    },
+    {
+      name: 'live second desktop parent',
+      source: 'metadata',
+      info: {
+        pid: orphanPid,
+        ppid: 999,
+        executable: '/opt/lody/lody-app-server',
+        args: [
+          '/opt/lody/lody-app-server',
+          'serve',
+          '--host-secret-stdin',
+          '--defer-agent-subsystem',
+          '--data-dir',
+          dataDir
+        ],
+        parentName: '/Applications/Lody.app/Contents/MacOS/Lody'
+      }
+    },
+    {
+      name: 'env-discovered endpoint',
+      source: 'env',
+      info: {
+        pid: orphanPid,
+        ppid: 1,
+        executable: '/opt/lody/lody-app-server',
+        args: [
+          '/opt/lody/lody-app-server',
+          'serve',
+          '--host-secret-stdin',
+          '--defer-agent-subsystem',
+          '--data-dir',
+          dataDir
+        ]
+      }
+    }
+  ]
+
+  for (const scenario of refusals) {
+    const signals = []
+    const h = await createRuntimeHarness(t, {
+      runtimeOptions: {
+        discoverEndpoint: () => ({
+          status: 'ready',
+          source: scenario.source,
+          dataDir,
+          endpoint: `unix://${dataDir}/run/app-server.sock`,
+          ipcPath: `${dataDir}/run/app-server.sock`,
+          metadata: { pid: orphanPid, version: '0.121.0' }
+        }),
+        isPidAlive: () => true,
+        probeEndpoint: async () => ({ status: 'reachable' }),
+        inspectProcess: () => scenario.info,
+        signalProcess: (pid, signal) => signals.push({ pid, signal }),
+        spawnAppServer: () => assert.fail(`must not spawn for ${scenario.name}`)
+      }
+    })
+    assert.equal(await h.rt.start(), false, scenario.name)
+    assert.deepEqual(signals, [], scenario.name)
+    await h.rt.shutdown('test_done')
+  }
+
+  // 4. macOS commandLine matching handles spaces in --data-dir.
+  {
+    const spacedDir = '/Users/Alice Smith/Library/Application Support/Lody'
+    const mods = await loadRuntimeModules()
+    assert.equal(
+      mods.runtime.isConfirmedOrphanedDesktopAppServer(
+        {
+          pid: orphanPid,
+          ppid: 1,
+          executable: '/Applications/Lody.app/Contents/Resources/lody-app-server',
+          commandLine: `/Applications/Lody.app/Contents/Resources/lody-app-server serve --host-secret-stdin --defer-agent-subsystem --data-dir ${spacedDir}`
+        },
+        orphanPid,
+        spacedDir,
+        process.pid,
+        () => true
+      ),
+      true
+    )
+    assert.equal(
+      mods.runtime.isConfirmedOrphanedDesktopAppServer(
+        {
+          pid: orphanPid,
+          ppid: 1,
+          executable: '/Applications/Lody.app/Contents/Resources/lody-app-server',
+          commandLine: `/Applications/Lody.app/Contents/Resources/lody-app-server serve --host-secret-stdin --defer-agent-subsystem --data-dir ${spacedDir}2`
+        },
+        orphanPid,
+        spacedDir,
+        process.pid,
+        () => true
+      ),
+      false
+    )
+  }
+})
