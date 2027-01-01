@@ -418,6 +418,16 @@ pub(super) fn promote_first_queued_message(
 
     let mut meta_val =
         Value::Object(read_session_meta_fields(hub, workspace_id, session_id)?.unwrap_or_default());
+    if expected_user_turn_id.is_none() {
+        let doc_meta_paused = loro_to_json(&doc.get_map("meta").get_deep_value())
+            .get("queuePaused")
+            .and_then(Value::as_bool);
+        let queue_paused = doc_meta_paused
+            .unwrap_or_else(|| meta_val.get("queuePaused").and_then(Value::as_bool) == Some(true));
+        if queue_paused {
+            return Ok(None);
+        }
+    }
     let mut doc_mutated = false;
     let mut returned_id = None;
     let mut last_paused_index: Option<usize> = None;
@@ -1750,5 +1760,128 @@ mod tests {
         let all = roost_read_raw_entries(&hub, &ws, sid).expect("read roost");
         assert_eq!(all.len(), 271);
         assert_eq!(all[270]["timestamp"], "KEEP_ME");
+    }
+
+    #[test]
+    fn auto_promote_honors_queue_paused_while_explicit_offer_and_resume_still_work() {
+        for is_roost in [false, true] {
+            let hub = LoroEngineHub::in_memory(MachineId("m_queue_paused".to_string()));
+            let ws = WorkspaceId("ws_queue_paused".to_string());
+            let sid = "s_queue_paused";
+
+            let cid = push_mq_item(
+                &hub,
+                &ws,
+                sid,
+                &[
+                    ("task", json!("stopped draft")),
+                    ("userTurnId", json!("u-q1")),
+                ],
+            );
+            write_session_meta_entry(
+                &hub,
+                &ws,
+                sid,
+                true,
+                &BTreeMap::from([("queuePaused".to_string(), json!(true))]),
+            )
+            .expect("write paused workspace meta");
+            {
+                let (room, doc) = load_session_doc(&hub, &ws, sid).expect("load doc");
+                let before = doc.oplog_vv();
+                doc.get_map("meta")
+                    .insert("queuePaused", true)
+                    .expect("set doc meta queuePaused");
+                commit_session_doc_delta(&hub, &ws, &room, &doc, &before).expect("commit");
+            }
+
+            // 1. Automatic promotion (expected_user_turn_id == None) must stay paused even if
+            //    the mq row itself was left without `paused: true` (e.g. upgraded from an older
+            //    cloud canonical Stop).
+            assert_eq!(
+                promote(&hub, &ws, sid, is_roost, "fb", "T1", Some(1_000)),
+                None
+            );
+            let mq = read_mq(&hub, &ws, sid);
+            assert_eq!(mq.len(), 1);
+            assert_eq!(mq[0].0, cid);
+
+            // 2. Explicit RPC offer targeting that exact userTurnId must still be allowed.
+            let cid2 = push_mq_item(
+                &hub,
+                &ws,
+                sid,
+                &[
+                    ("task", json!("explicit offer")),
+                    ("userTurnId", json!("u-q2")),
+                ],
+            );
+            assert_eq!(
+                promote_first_queued_message(
+                    &hub,
+                    &ws,
+                    sid,
+                    is_roost,
+                    "fb",
+                    "T2",
+                    Some(1_001),
+                    Some("u-q1"),
+                )
+                .expect("explicit offer promote"),
+                Some("u-q1".to_string())
+            );
+            let mq_after_offer = read_mq(&hub, &ws, sid);
+            assert_eq!(mq_after_offer.len(), 1);
+            assert_eq!(mq_after_offer[0].0, cid2);
+
+            // 3. Automatic promotion still stays paused for remaining unpaused item u-q2 while
+            //    doc meta.queuePaused == true.
+            assert_eq!(
+                promote(&hub, &ws, sid, is_roost, "fb", "T3", Some(1_002)),
+                None
+            );
+            assert_eq!(read_mq(&hub, &ws, sid).len(), 1);
+
+            // 4. Clearing doc meta.queuePaused = false (as client resume/send does) resumes
+            //    automatic promotion even if workspace-meta.queuePaused hasn't refreshed yet.
+            {
+                let (room, doc) = load_session_doc(&hub, &ws, sid).expect("load doc");
+                let before = doc.oplog_vv();
+                doc.get_map("meta")
+                    .insert("queuePaused", false)
+                    .expect("clear doc meta queuePaused");
+                commit_session_doc_delta(&hub, &ws, &room, &doc, &before).expect("commit");
+            }
+            assert_eq!(
+                promote(&hub, &ws, sid, is_roost, "fb", "T4", Some(1_003)),
+                Some("u-q2".to_string())
+            );
+            assert!(read_mq(&hub, &ws, sid).is_empty());
+
+            // 5. Fallback: if doc meta.queuePaused is absent, workspace-meta.queuePaused == true
+            //    still blocks automatic promotion.
+            let _cid3 = push_mq_item(
+                &hub,
+                &ws,
+                sid,
+                &[
+                    ("task", json!("meta-only paused")),
+                    ("userTurnId", json!("u-q3")),
+                ],
+            );
+            {
+                let (room, doc) = load_session_doc(&hub, &ws, sid).expect("load doc");
+                let before = doc.oplog_vv();
+                doc.get_map("meta")
+                    .delete("queuePaused")
+                    .expect("delete doc meta queuePaused");
+                commit_session_doc_delta(&hub, &ws, &room, &doc, &before).expect("commit");
+            }
+            assert_eq!(
+                promote(&hub, &ws, sid, is_roost, "fb", "T5", Some(1_004)),
+                None
+            );
+            assert_eq!(read_mq(&hub, &ws, sid).len(), 1);
+        }
     }
 }
