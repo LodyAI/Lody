@@ -212,6 +212,16 @@ impl Host {
             validate_history_backend_for(self.is_cloud(), &current, backend)?;
             history_backend_kind = Some(backend);
             events = Some(notices);
+        } else if let Query::Navigation { workspace_id, .. } = &request.query {
+            let (tx, notices) = watch::channel(());
+            if self
+                .window
+                .next_pin_sections_watch(workspace_id, tx, cancel.clone())
+                .await
+                .is_ok()
+            {
+                events = Some(notices);
+            }
         }
         let source = self
             .capture_with_backend(&request.query, &request.window, history_backend_kind)
@@ -427,7 +437,7 @@ impl Task<'_> {
                     meta_change.map_err(port)?;
                     meta.on_change(
                         true,
-                        events.is_some(),
+                        events.is_some() && target_ref.is_some(),
                         || self.ensure_access(),
                         || self.host.verify(),
                         |since| {
