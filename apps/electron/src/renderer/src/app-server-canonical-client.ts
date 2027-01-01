@@ -1038,6 +1038,11 @@ export function createCanonicalWorkspaceClient(
     executeCanonicalCommand
   })
 
+  const dataViewCapabilityCache = {
+    unsupportedKinds: new Set<string>(),
+    pendingProbes: new Map<string, Promise<void>>()
+  }
+
   const viewTransportDeps = {
     workspaceId,
     watch,
@@ -1045,7 +1050,8 @@ export function createCanonicalWorkspaceClient(
     readRange,
     readTurnOrder,
     readSessionFacts,
-    executeCanonicalCommand
+    executeCanonicalCommand,
+    dataViewCapabilityCache
   }
 
   const createHistoryTransport = (defaultSessionId: string) =>
