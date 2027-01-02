@@ -60,6 +60,7 @@ export async function readWorkspaceResource(
       transport.listGlobalSkills(),
       ...(p ? [transport.listSkills({ skillDirs: getSkillScanCandidateDirs() })] : []),
     ]);
+    signal.throwIfAborted();
     return {
       items: results.flatMap((r) =>
         r.groups.flatMap((g) =>
@@ -76,16 +77,44 @@ export async function readWorkspaceResource(
   if (id === 'pullRequests') {
     const repo = p?.project.githubRepoFullName;
     if (!repo) throw Error('Repository unavailable');
-    const number = a.number ?? Number(a.url?.split('/').at(-1));
-    if (
-      !Number.isSafeInteger(number) ||
-      number < 1 ||
-      (a.url && a.url.toLowerCase() !== `https://github.com/${repo}/pull/${number}`.toLowerCase())
-    )
+    let urlNum: number | undefined;
+    if (a.url !== undefined) {
+      let parsed: URL;
+      try {
+        parsed = new URL(a.url);
+      } catch {
+        throw Error('Invalid pull request');
+      }
+      if (
+        parsed.protocol !== 'https:' ||
+        parsed.hostname.toLowerCase() !== 'github.com' ||
+        parsed.port ||
+        parsed.username ||
+        parsed.password
+      )
+        throw Error('Invalid pull request');
+      const [owner, name, kind, rawNum] = parsed.pathname.split('/').filter(Boolean);
+      const parsedNum = rawNum && /^\d+$/.test(rawNum) ? Number(rawNum) : NaN;
+      if (
+        !owner ||
+        !name ||
+        `${owner}/${name}`.toLowerCase() !== repo.toLowerCase() ||
+        kind !== 'pull' ||
+        !Number.isSafeInteger(parsedNum) ||
+        parsedNum < 1
+      )
+        throw Error('Invalid pull request');
+      urlNum = parsedNum;
+    }
+    if (a.number !== undefined && urlNum !== undefined && a.number !== urlNum)
+      throw Error('Invalid pull request');
+    const number = a.number ?? urlNum;
+    if (typeof number !== 'number' || !Number.isSafeInteger(number) || number < 1)
       throw Error('Invalid pull request');
     const pr = await withGitHubTokenRetry(runtime.workspaceId, repo, (t) =>
       githubFetchPullRequestDetails(t, repo, number)
     );
+    signal.throwIfAborted();
     return {
       number,
       url: pr.htmlUrl,
@@ -111,14 +140,22 @@ export async function readWorkspaceResource(
         { sessionId: s.id, path: a.path, maxBytes },
         { ownerSessionId: s.parentSessionId ?? s.id }
       );
+      signal.throwIfAborted();
       if ((r.status !== 'ok' && r.status !== 'resource') || r.external)
         throw Error('File unavailable');
       let content: string | undefined;
       if (r.kind === 'text') {
         if (r.status === 'resource') {
           if (r.sizeBytes > maxBytes) throw Error('File exceeds preview limit');
-          content = await (await fetch(r.url, { signal })).text();
-        } else content = await decodeFilePreviewText(r);
+          const res = await fetch(r.url, { signal });
+          signal.throwIfAborted();
+          if (!res.ok) throw Error('File unavailable');
+          content = await res.text();
+          signal.throwIfAborted();
+        } else {
+          content = await decodeFilePreviewText(r);
+          signal.throwIfAborted();
+        }
       }
       return { path: r.path, kind: 'file', content, truncated: false };
     }
@@ -127,6 +164,7 @@ export async function readWorkspaceResource(
       ...args,
       localProjectId: p.project.id,
     }).readFile({ relativePath: a.path, maxBytes });
+    signal.throwIfAborted();
     if (!r) throw Error('File unavailable');
     return {
       path: r.path,
@@ -148,6 +186,7 @@ export async function readWorkspaceResource(
         : await runtime.requestSessionAutomationControl?.(machineId, s.id, account, {
             type: 'list',
           });
+    signal.throwIfAborted();
     if (r?.type !== 'list') throw Error('Automations unavailable');
     return {
       items: r.waits.map((w) => ({
@@ -169,6 +208,7 @@ export async function readWorkspaceResource(
       { sessionId: s.id },
       { ownerSessionId: s.parentSessionId ?? s.id }
     );
+    signal.throwIfAborted();
     if (r?.status !== 'ok') throw Error('Diff unavailable');
     return {
       files: r.entries.flatMap((e) =>
@@ -193,12 +233,16 @@ export async function readWorkspaceResource(
   if (id === 'sessionDiff' && a.turnId) {
     const store = await runtime.acquireSessionStore(s.id);
     try {
+      signal.throwIfAborted();
       await store.history.ready;
+      signal.throwIfAborted();
       const index = store.history.indexOf(a.turnId);
       if (index < 0) throw Error('Turn unavailable');
       const range = store.history.acquireRange(index, index + 1);
       try {
+        signal.throwIfAborted();
         await range.ready;
+        signal.throwIfAborted();
         return {
           files: (store.history.turn(index)?.fileDiff ?? []).map((f) => ({
             path: f.filePath,

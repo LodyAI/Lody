@@ -13,7 +13,7 @@ export function workspaceSnapshotSource(
   archived: readonly SessionMeta[],
   projects: VisibleLocalProjectIndex['projects'],
   roles: readonly AgentRole[],
-  schedules: readonly ScheduleRegistryRow[],
+  schedules: readonly (ScheduleRegistryRow & { readonly nextRunAt?: number })[],
   extra: { machines?: ReadonlyMap<string, unknown>; rateLimits?: (key: string) => unknown } = {}
 ): SnapshotSource {
   const find = (t: Extract<UnstableSnapshotTarget, { session: unknown }>) => {

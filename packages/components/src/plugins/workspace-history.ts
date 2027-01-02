@@ -41,14 +41,17 @@ export async function readPluginHistory(
       pendingInteraction,
       queuedCount: store.getState().mq?.length ?? 0,
       recentTurns: limit
-        ? items.map(({ turnId, role, userTurnId, previewText, createdAt, finished }) => ({
-            turnId,
-            role,
-            userTurnId,
-            previewText,
-            createdAt,
-            finished,
-          }))
+        ? items.map(
+            ({ turnId, role, userTurnId, previewText, createdAt, finished, stopReason }) => ({
+              turnId,
+              role,
+              userTurnId,
+              previewText,
+              createdAt,
+              finished,
+              ...(stopReason ? { stopReason } : {}),
+            })
+          )
         : [],
     };
   } finally {

@@ -1959,6 +1959,324 @@ it('renders Pulse recap diagnostics, active delegation fleet, and session trace 
   }
 }, 15_000);
 
+it('resolves >200th active and archived session traces in SessionTraceHeaderAction and deep-linked PulseScreen without falling back to session #1', async () => {
+  const { clearPulseTurnSampleCache } =
+    await import('../src/plugins/builtins/pulse/use-pulse-sampler');
+  const { builtinClientCatalog, setBuiltinClientPluginEnabled } =
+    await import('../src/plugins/builtins/catalog');
+  const { WorkspaceClientPlugins, WorkspaceClientPluginsContext } =
+    await import('../src/plugins/client-host-provider');
+  const { createWorkspacePluginRegistry } =
+    await import('../src/plugins/workspace-plugin-registry');
+  const { WorkspacePluginReads } = await import('../src/plugins/workspace-client');
+  const { PluginSessionActions, RoutedSurface } = await import('../src/plugins/shell-surfaces');
+  const { SettingsStoryProviders, RoutedStory } =
+    await import('../src/stories/settings-story-shell');
+  const { AuthenticatedConvexContext } = await import('../src/hooks/use-authenticated-convex');
+  const { Provider, createStore } = await import('jotai');
+
+  clearPulseTurnSampleCache();
+  const workspaceId = 'ws-pulse-deep-trace';
+  const nowMs = Date.parse('2026-12-08T12:00:00.000Z');
+
+  // Seed 210 active sessions (so session #205 falls outside both the 200-session recap window
+  // and the 60-item picker slice) plus an archived session and a child subagent run of #205.
+  const activeSessions: import('@lody/plugin-sdk').SessionSummary[] = Array.from(
+    { length: 210 },
+    (_, idx) => {
+      const rank = idx + 1;
+      const id = `s-${String(rank).padStart(3, '0')}`;
+      return {
+        session: {
+          workspaceId,
+          machineId: 'm-local',
+          sessionId: id,
+          projectId: 'p-lody',
+        } as import('@lody/plugin-sdk').SessionRef,
+        title: rank === 1 ? 'Newest Session #1' : rank === 205 ? 'Deep Incident #205' : `Session #${rank}`,
+        status: 'idle',
+        machinePresence: 'online',
+        isMine: true,
+        userId: 'u-1',
+        archived: false,
+        createdAt: nowMs - 14 * 86_400_000 - rank * 60_000,
+        updatedAt: nowMs - 10 * 86_400_000 - rank * 60_000,
+        agentType: 'codex',
+        lastModel: { modelId: 'gpt-6.1-sol', name: 'gpt-6.1-sol' },
+        pullRequests: [],
+      };
+    }
+  );
+
+  const deepSessionRef = activeSessions[204]!.session; // s-205
+  const deepChildRef = {
+    workspaceId,
+    machineId: 'm-local',
+    sessionId: 's-205-child',
+    projectId: 'p-lody',
+  } as import('@lody/plugin-sdk').SessionRef;
+  const archivedRef = {
+    workspaceId,
+    machineId: 'm-local',
+    sessionId: 's-archived-postmortem',
+    projectId: 'p-lody',
+  } as import('@lody/plugin-sdk').SessionRef;
+
+  const sessions: readonly import('@lody/plugin-sdk').SessionSummary[] = [
+    ...activeSessions,
+    {
+      session: deepChildRef,
+      title: 'Verify rollback telemetry',
+      status: 'idle',
+      machinePresence: 'online',
+      isMine: true,
+      userId: 'u-1',
+      archived: true,
+      openedBySessionId: 's-205',
+      openedByRootSessionId: 's-205',
+      createdAt: nowMs - 14 * 86_400_000 - 205 * 60_000 + 5_000,
+      updatedAt: nowMs - 10 * 86_400_000 - 205 * 60_000 + 10_000,
+      agentType: 'claude',
+      lastModel: { modelId: 'sonnet-5.5', name: 'sonnet-5.5' },
+      pullRequests: [],
+    },
+    {
+      session: archivedRef,
+      title: 'Archived Postmortem #212',
+      status: 'idle',
+      machinePresence: 'online',
+      isMine: true,
+      userId: 'u-1',
+      archived: true,
+      createdAt: nowMs - 20 * 86_400_000,
+      updatedAt: nowMs - 19 * 86_400_000,
+      agentType: 'codex',
+      lastModel: { modelId: 'gpt-6.1-sol', name: 'gpt-6.1-sol' },
+      pullRequests: [],
+    },
+  ];
+
+  const turnsBySession: Record<string, readonly import('@lody/plugin-sdk').SessionTurnRecord[]> = {
+    's-001': [
+      {
+        turnId: 't-001',
+        role: 'assistant',
+        createdAt: nowMs - 30_000,
+        endedAt: nowMs - 10_000,
+        finished: true,
+        stopReason: 'end_turn',
+        previewText: 'Top session turn',
+        proseMarkdown: 'Top session turn',
+        toolCalls: [
+          {
+            toolCallId: 'tc-top',
+            toolName: 'bash',
+            acpKind: 'execute',
+            title: 'echo top-session-1',
+            command: 'echo top-session-1',
+            status: 'completed',
+            locations: [],
+            startedAt: nowMs - 25_000,
+            endedAt: nowMs - 15_000,
+          },
+        ],
+        subagentRuns: [],
+      },
+    ],
+    's-205': [
+      {
+        turnId: 't-205',
+        role: 'assistant',
+        createdAt: nowMs - 10 * 86_400_000 - 205 * 60_000,
+        endedAt: nowMs - 10 * 86_400_000 - 205 * 60_000 + 30_000,
+        finished: true,
+        stopReason: 'end_turn',
+        previewText: 'Rolled back API deployment',
+        proseMarkdown: 'Rolled back API deployment',
+        toolCalls: [
+          {
+            toolCallId: 'tc-205',
+            toolName: 'bash',
+            acpKind: 'execute',
+            title: 'kubectl rollout undo deployment/api',
+            command: 'kubectl rollout undo deployment/api',
+            status: 'failed',
+            locations: [],
+            startedAt: nowMs - 10 * 86_400_000 - 205 * 60_000 + 2_000,
+            endedAt: nowMs - 10 * 86_400_000 - 205 * 60_000 + 18_000,
+          },
+        ],
+        subagentRuns: [],
+      },
+    ],
+    's-archived-postmortem': [
+      {
+        turnId: 't-arch',
+        role: 'assistant',
+        createdAt: nowMs - 19 * 86_400_000,
+        endedAt: nowMs - 19 * 86_400_000 + 20_000,
+        finished: true,
+        stopReason: 'end_turn',
+        previewText: 'Archived trace restored',
+        proseMarkdown: 'Archived trace restored',
+        toolCalls: [
+          {
+            toolCallId: 'tc-arch',
+            toolName: 'bash',
+            acpKind: 'execute',
+            title: 'pg_restore postmortem.dump',
+            command: 'pg_restore postmortem.dump',
+            status: 'failed',
+            locations: [],
+            startedAt: nowMs - 19 * 86_400_000 + 1_000,
+            endedAt: nowMs - 19 * 86_400_000 + 12_000,
+          },
+        ],
+        subagentRuns: [],
+      },
+    ],
+  };
+
+  const owner = new WorkspaceClientPlugins(workspaceId, 'pulse-deep-host');
+  const reads = new WorkspacePluginReads(workspaceId);
+  reads.publish({
+    projects: [],
+    agentRoles: { synced: true, items: [] },
+    machines: [
+      {
+        machine: { workspaceId, machineId: 'm-local' } as import('@lody/plugin-sdk').MachineRef,
+        name: 'MacBook Pro',
+        presence: 'online',
+        agentConfigs: [],
+      },
+    ],
+    sessions,
+    history: async (s, id) => {
+      if (id === 'sessionTurns') {
+        return { items: turnsBySession[s.session.sessionId] ?? [] };
+      }
+      return null;
+    },
+  });
+
+  setBuiltinClientPluginEnabled(workspaceId, 'pulse', true);
+  const entries = builtinClientCatalog(workspaceId, 'm-local', (entry) =>
+    createWorkspacePluginRegistry(entry, reads, owner)
+  );
+  await owner.update(entries);
+
+  const store = createStore();
+  const convexAuth = {
+    authSessionId: 'pulse-deep-session',
+    isAuthenticated: true,
+    isLoading: false,
+    isRecovering: false,
+    confirmedUnauthenticated: false,
+    claimAutomaticCommand: () => false,
+    requestAuthRecovery: () => {},
+  };
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  vi.useFakeTimers({ toFake: ['Date'], now: nowMs });
+  try {
+    await act(async () =>
+      root.render(
+        <SettingsStoryProviders>
+          <AuthenticatedConvexContext.Provider value={convexAuth}>
+            <Provider store={store}>
+              <WorkspaceClientPluginsContext.Provider value={owner}>
+                <RoutedStory initialPath="/lody/p/pulse/overview">
+                  <RoutedSurface
+                    workspaceId={workspaceId}
+                    pluginId="pulse"
+                    kind="screen"
+                    id="overview"
+                    params={{ tab: 'trace', session: deepSessionRef.sessionId, range: '7d' }}
+                  />
+                </RoutedStory>
+                <div data-testid="header-deep">
+                  <PluginSessionActions session={deepSessionRef} />
+                </div>
+                <div data-testid="header-archived">
+                  <PluginSessionActions session={archivedRef} />
+                </div>
+              </WorkspaceClientPluginsContext.Provider>
+            </Provider>
+          </AuthenticatedConvexContext.Provider>
+        </SettingsStoryProviders>
+      )
+    );
+    for (let i = 0; i < 8; i += 1) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+
+    // 1. Deep-linked PulseScreen (?tab=trace&session=s-205) renders session #205's trace,
+    // its child delegation, and prepends #205 into the session picker instead of falling back to #1.
+    const screenEl = container.querySelector<HTMLElement>('[data-testid="pulse-screen"]');
+    expect(screenEl).not.toBeNull();
+    expect(screenEl?.textContent).toContain('Deep Incident #205');
+    expect(screenEl?.textContent).toContain('kubectl rollout undo');
+    expect(screenEl?.textContent).toContain('Verify rollback telemetry');
+    expect(screenEl?.textContent).not.toContain('echo top-session-1');
+
+    // Selecting the command step reveals the full command detail for session #205.
+    const commandStepOption = Array.from(
+      screenEl?.querySelectorAll<HTMLButtonElement>('[role="option"]') ?? []
+    ).find((opt) => opt.textContent?.includes('kubectl rollout undo'));
+    expect(commandStepOption).toBeDefined();
+    await act(async () => {
+      commandStepOption?.click();
+    });
+    expect(screenEl?.textContent).toContain('kubectl rollout undo deployment/api');
+
+    const pickerTrigger = screenEl?.querySelector<HTMLElement>(
+      '[aria-label="Conversation"], button[role="combobox"]'
+    );
+    expect(pickerTrigger).not.toBeNull();
+    expect(pickerTrigger?.textContent).toContain('Deep Incident #205');
+
+    // 2. SessionTraceHeaderAction resolves >150th active sessions (with child delegations) and archived sessions.
+    const deepHeaderTrigger = container.querySelector<HTMLButtonElement>(
+      '[data-testid="header-deep"] [data-testid="pulse-session-trace-trigger"]'
+    );
+    expect(deepHeaderTrigger).not.toBeNull();
+    await act(async () => {
+      deepHeaderTrigger?.click();
+    });
+    for (let i = 0; i < 6; i += 1) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+    const drawerContent = document.body.querySelector('[role="dialog"]');
+    expect(drawerContent?.textContent).toContain('Deep Incident #205');
+    expect(drawerContent?.textContent).toContain('Verify rollback telemetry');
+
+    const headerTrigger = container.querySelector<HTMLButtonElement>(
+      '[data-testid="header-archived"] [data-testid="pulse-session-trace-trigger"]'
+    );
+    expect(headerTrigger).not.toBeNull();
+    await act(async () => {
+      headerTrigger?.click();
+    });
+    for (let i = 0; i < 6; i += 1) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+    expect(document.body.textContent).toContain('Archived Postmortem #212');
+    expect(document.body.textContent).toContain('pg_restore postmortem.dump');
+  } finally {
+    vi.useRealTimers();
+    setBuiltinClientPluginEnabled(workspaceId, 'pulse', false);
+    await act(async () => root.unmount());
+    container.remove();
+    await owner.close();
+  }
+}, 15_000);
+
 it('replaces router history when opening or closing a plugin panel on the active session', async () => {
   const {
     createMemoryHistory,

@@ -59,6 +59,7 @@ import {
 import { isBuiltinClientDigest } from './builtins/manifest-text';
 import { createContext, useContext, useLayoutEffect, useState, type ReactNode } from 'react';
 import { ClientPluginHost, type ClientInstallation, type InstallationKey } from './client-host';
+import { closeClientPluginStorage } from './client-storage';
 import { canonicalJsonKey } from './identity';
 import {
   acquireWorkspaceShellRegistry,
@@ -831,6 +832,7 @@ export class WorkspaceClientPlugins {
       this.fallbackQueryClient.clear();
       this.boundQueryClient = null;
       this.store.dispose();
+      await closeClientPluginStorage(this.storageNamespace);
     }
   }
 }

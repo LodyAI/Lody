@@ -27,7 +27,9 @@ export function pluginInteractionOutcome(
     ...(meta.success && meta.data !== undefined ? { _meta: meta.data } : {}),
   };
 }
-export type SessionIdentity = Pick<SessionMeta, 'id' | 'machineId' | 'project'>;
+export type SessionIdentity = Pick<SessionMeta, 'id' | 'machineId' | 'project'> & {
+  readonly agentRoleId?: string;
+};
 export function eventRefs(workspaceId: string, s: SessionIdentity) {
   const projectId =
     s.project?.kind === 'local'
@@ -137,12 +139,13 @@ export class PluginTurnTransitions {
         bus?.publish('session.turn.completed', {
           ...refs,
           ...ids,
+          ...(s.agentRoleId ? { agentRoleId: s.agentRoleId } : {}),
           stopReason:
             turn.cancellationReason || turn.status === 'canceled'
               ? 'cancelled'
               : turn.status === 'failed'
                 ? 'error'
-                : 'unknown',
+                : 'end_turn',
           ...(turn.startedAt != null && turn.endedAt != null
             ? { durationMs: Math.max(0, turn.endedAt - turn.startedAt) }
             : {}),

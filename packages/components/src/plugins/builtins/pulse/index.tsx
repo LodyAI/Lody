@@ -103,8 +103,8 @@ function SessionTraceHeaderAction({ session }: { session: SessionRef }) {
     [session.workspaceId]
   );
   const sessionsQuery = useLodyQuery(workspace, lodyQueries.sessions, {
-    archived: false,
-    limit: 150,
+    rootSessionId: session.sessionId,
+    limit: 50,
   });
 
   const allSessions = sessionsQuery.status === 'ready' ? sessionsQuery.data.items : [];
