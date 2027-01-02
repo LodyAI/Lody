@@ -38,6 +38,12 @@ export function identityPluginVault(
   const file = (key: string) => join(directory, createHash('sha256').update(key).digest('hex'));
   let cachedKey: Buffer | undefined;
   let creatingKey: Promise<Buffer> | undefined;
+  let writeChain: Promise<unknown> = Promise.resolve();
+  const enqueueWrite = <T>(work: () => Promise<T>): Promise<T> => {
+    const next = writeChain.then(work, work);
+    writeChain = next.catch(() => undefined);
+    return next;
+  };
   const ensureKey = () =>
     cachedKey
       ? Promise.resolve(cachedKey)
@@ -81,18 +87,28 @@ export function identityPluginVault(
         return undefined;
       }
     },
-    async write(key, value) {
-      // Persist ownership before creating the key, including on an interrupted first write.
-      await mkdir(directory, { recursive: true, mode: 0o700 });
-      const nonce = randomBytes(12);
-      const cipher = createCipheriv('aes-256-gcm', await ensureKey(), nonce);
-      cipher.setAAD(Buffer.from(key));
-      const ciphertext = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()]);
-      const tmp = join(directory, randomUUID());
-      await writeFile(tmp, Buffer.concat([nonce, cipher.getAuthTag(), ciphertext]), {
-        mode: 0o600,
+    write(key, value) {
+      return enqueueWrite(async () => {
+        // Persist ownership before creating the key, including on an interrupted first write.
+        await mkdir(directory, { recursive: true, mode: 0o700 });
+        const nonce = randomBytes(12);
+        const cipher = createCipheriv('aes-256-gcm', await ensureKey(), nonce);
+        cipher.setAAD(Buffer.from(key));
+        const ciphertext = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()]);
+        const tmp = join(directory, randomUUID());
+        await writeFile(tmp, Buffer.concat([nonce, cipher.getAuthTag(), ciphertext]), {
+          mode: 0o600,
+        });
+        await rename(tmp, file(key));
       });
-      await rename(tmp, file(key));
+    },
+    remove(key) {
+      return enqueueWrite(async () => {
+        const target = file(key);
+        const existed = await dirExists(target);
+        await rm(target, { force: true });
+        return existed;
+      });
     },
   };
 }

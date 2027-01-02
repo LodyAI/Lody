@@ -1561,9 +1561,11 @@ it('renders plugin cards with author/stage badges, toggles host switch, and open
     expect(
       dialog?.querySelector('[data-plugin-detail-host-switch="inline-attachments"]')
     ).not.toBeNull();
-    // Both the host switch AND the plugin's internal secondary switch are present
+    // Single host switch + declarative workspace preferences (no redundant inner enable switch or daemon inspector)
     expect(dialog?.textContent).toContain('Enabled in workspace');
-    expect(dialog?.textContent).toContain('Enable inline attachments');
+    expect(dialog?.textContent).toContain('Auto-insert at cursor');
+    expect(dialog?.textContent).not.toContain('Enable inline attachment');
+    expect(dialog?.querySelector('[data-phase]')).toBeNull();
 
     // Close dialog and verify filter + search + Clear filter recovery
     const closeDialog = dialog?.querySelector<HTMLButtonElement>('button[aria-label="Close"]');
@@ -3008,5 +3010,296 @@ it('preserves child-tab ?tab=<childId> in panel navigation, opens desktop plugin
       navRoot.unmount();
     });
     navContainer.remove();
+  }
+});
+
+it('syncs machine readback/clearing, reactive project usePluginConfig, and instant workspace PluginConfigForm controls', async () => {
+  await import('../src/i18n');
+  const { projectConfigPrefix } = await import('@lody/shared');
+  const {
+    defineClientPlugin,
+    PluginConfigForm,
+    usePluginConfig,
+  } = await import('@lody/plugin-sdk/client');
+  const {
+    builtinClientCatalog,
+    resetBuiltinClientPluginConfigCache,
+    setBuiltinClientPluginEnabled,
+  } = await import('../src/plugins/builtins/catalog');
+  const {
+    WorkspaceClientPlugins,
+    WorkspaceClientPluginsContext,
+  } = await import('../src/plugins/client-host-provider');
+  const { PluginSecretEditorProvider } = await import('../src/plugins/settings-fields');
+  const { RoutedSurface, PluginInstallationSettings } =
+    await import('../src/plugins/shell-surfaces');
+  const { createWorkspacePluginRegistry } =
+    await import('../src/plugins/workspace-plugin-registry');
+  const { WorkspacePluginReads } = await import('../src/plugins/workspace-client');
+  const { SettingsStoryProviders, RoutedStory } =
+    await import('../src/stories/settings-story-shell');
+
+  const workspaceId = 'ws-unified-config-dom';
+  const otherWorkspaceId = 'ws-unified-config-dom-other';
+  resetBuiltinClientPluginConfigCache();
+  setBuiltinClientPluginEnabled(workspaceId, 'pulse', true);
+  setBuiltinClientPluginEnabled(otherWorkspaceId, 'pulse', true);
+
+  const owner = new WorkspaceClientPlugins(workspaceId, 'unified-dom');
+  const otherOwner = new WorkspaceClientPlugins(otherWorkspaceId, 'unified-dom-other');
+  const reads = new WorkspacePluginReads(workspaceId);
+  const otherReads = new WorkspacePluginReads(otherWorkspaceId);
+  owner.setOnlineMachines(['m-1']);
+
+  const controlCalls: Array<{
+    action: string;
+    changes?: Record<string, string | number | boolean | null>;
+  }> = [];
+  const secretCalls: Array<{ fieldKey: string; value: string }> = [];
+  const projectWrites: Array<Record<string, string | number | boolean | null>> = [];
+  owner.projectWriter = async (_entry, _machine, _project, changes) => {
+    projectWrites.push(changes);
+  };
+
+  let clearProjectBranchPrefix: (() => Promise<void>) | null = null;
+  const manifest = {
+    id: 'cfg-suite',
+    title: 'Config Suite',
+    version: '1.0.0',
+    config: {
+      optionalToken: { type: 'secret' as const, label: 'Optional token' },
+      templateId: {
+        type: 'string' as const,
+        scope: 'machine' as const,
+        label: 'Template',
+        default: 'agent-browser',
+      },
+      bootstrapCommand: {
+        type: 'string' as const,
+        scope: 'machine' as const,
+        label: 'Bootstrap command',
+      },
+      branchPrefix: {
+        type: 'string' as const,
+        scope: 'project' as const,
+        label: 'Branch prefix',
+        default: 'feat/',
+      },
+    },
+  };
+
+  let currentMachinePrefs: Record<string, string | number | boolean> = {
+    templateId: 'saved-template',
+    bootstrapCommand: 'echo custom-boot',
+  };
+  let currentConfigured = ['optionalToken', 'templateId', 'bootstrapCommand'];
+
+  const workspaceHalf: import('../src/plugins/client-host-provider').ClientCatalogInstallation = {
+    workspaceId,
+    machineId: 'm-1',
+    sourceKey: 'workspace',
+    pluginId: 'cfg-suite',
+    digest: 'v1',
+    enabled: true,
+    dev: { workspaceId, machineId: 'm-1', owner: false, manifest },
+    definition: defineClientPlugin((lody) => {
+      lody.screens.add({
+        id: 'probe',
+        title: 'Probe',
+        Component: function ConfigProbe() {
+          const projectRef = {
+            workspaceId,
+            machineId: 'm-1',
+            projectId: 'proj-1',
+          } as import('@lody/plugin-sdk').ProjectRef;
+          const machineRef = {
+            workspaceId,
+            machineId: 'm-1',
+          } as import('@lody/plugin-sdk').MachineRef;
+          const projectCfg = usePluginConfig<{ branchPrefix: string | null }>(projectRef);
+          clearProjectBranchPrefix = () => projectCfg.set('branchPrefix', null);
+          return (
+            <div>
+              <output data-testid="project-branch">{String(projectCfg.values.branchPrefix)}</output>
+              <PluginConfigForm scope="machine" target={machineRef} />
+            </div>
+          );
+        },
+      });
+    }),
+    registry: (...args) => createWorkspacePluginRegistry(workspaceHalf, reads, owner)(...args),
+  };
+
+  const machineHalf: import('../src/plugins/client-host-provider').ClientCatalogInstallation = {
+    workspaceId,
+    machineId: 'm-1',
+    sourceKey: 'machine:m-1',
+    pluginId: 'cfg-suite',
+    digest: '',
+    enabled: true,
+    dev: { workspaceId, machineId: 'm-1', owner: true, manifest },
+    inspection: {
+      lifecycle: 'Running',
+      registrations: [],
+      diagnostics: [],
+      logs: [],
+      preferences: { ...currentMachinePrefs },
+      configured: [...currentConfigured],
+    },
+    setSecret: async (fieldKey, value) => {
+      secretCalls.push({ fieldKey, value });
+      currentConfigured =
+        value === ''
+          ? currentConfigured.filter((k) => k !== fieldKey)
+          : [...new Set([...currentConfigured, fieldKey])];
+      return {
+        lifecycle: 'Running',
+        registrations: [],
+        diagnostics: [],
+        logs: [],
+        preferences: { ...currentMachinePrefs },
+        configured: [...currentConfigured],
+      };
+    },
+    control: async (action, changes) => {
+      controlCalls.push({ action, changes });
+      for (const [k, v] of Object.entries(changes ?? {})) {
+        if (v === null) delete currentMachinePrefs[k];
+        else currentMachinePrefs[k] = v;
+      }
+      return {
+        lifecycle: 'Running',
+        registrations: [],
+        diagnostics: [],
+        logs: [],
+        preferences: { ...currentMachinePrefs },
+        configured: [...currentConfigured],
+      };
+    },
+    registry: (...args) => createWorkspacePluginRegistry(machineHalf, reads, owner)(...args),
+  };
+
+  const builtins = builtinClientCatalog(workspaceId, 'm-1', (entry) =>
+    createWorkspacePluginRegistry(entry, reads, owner)
+  );
+  const otherBuiltins = builtinClientCatalog(otherWorkspaceId, 'm-1', (entry) =>
+    createWorkspacePluginRegistry(entry, otherReads, otherOwner)
+  );
+  await owner.update([...builtins, workspaceHalf, machineHalf]);
+  await otherOwner.update(otherBuiltins);
+
+  const pulseEntry = owner.installations().find((e) => e.pluginId === 'pulse')!;
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+
+  try {
+    await act(async () => {
+      root.render(
+        <SettingsStoryProviders>
+          <WorkspaceClientPluginsContext.Provider value={owner}>
+            <PluginSecretEditorProvider>
+              <RoutedStory initialPath="/acme/p/cfg-suite/probe">
+                <RoutedSurface
+                  workspaceId={workspaceId}
+                  pluginId="cfg-suite"
+                  kind="screen"
+                  id="probe"
+                  params={{}}
+                />
+                <div data-testid="pulse-workspace-settings">
+                  <PluginInstallationSettings entry={pulseEntry} />
+                </div>
+              </RoutedStory>
+            </PluginSecretEditorProvider>
+          </WorkspaceClientPluginsContext.Provider>
+        </SettingsStoryProviders>
+      );
+    });
+
+    // 1. Unconfigured project returns manifest default ('feat/') without throwing, and updates reactively on setProjectRows.
+    expect(container.querySelector('[data-testid="project-branch"]')?.textContent).toBe('feat/');
+    await act(async () => {
+      await owner.setProjectRows([
+        {
+          key: [...projectConfigPrefix('m-1', 'cfg-suite'), 'proj-1'],
+          value: { branchPrefix: 'hotfix/', obsoleteField: true },
+        } as never,
+      ]);
+    });
+    expect(container.querySelector('[data-testid="project-branch"]')?.textContent).toBe('hotfix/');
+
+    await act(async () => {
+      await clearProjectBranchPrefix!();
+    });
+    expect(projectWrites).toEqual([{ branchPrefix: null }]);
+
+    // 2. Machine PluginConfigForm reads saved machine values, clears optional bootstrapCommand to null, and updates immediately.
+    const inputs = [...container.querySelectorAll<HTMLInputElement>('input[type="text"]')];
+    expect(inputs.map((el) => el.value)).toEqual(['saved-template', 'echo custom-boot']);
+
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    await act(async () => {
+      setValue.call(inputs[0], 'next-template');
+      inputs[0]!.dispatchEvent(new Event('input', { bubbles: true }));
+      setValue.call(inputs[1], '');
+      inputs[1]!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const form = container.querySelector('form')!;
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(controlCalls).toEqual([
+      {
+        action: 'configure',
+        changes: { templateId: 'next-template', bootstrapCommand: null },
+      },
+    ]);
+    const refreshedInputs = [
+      ...container.querySelectorAll<HTMLInputElement>('input[type="text"]'),
+    ];
+    expect(refreshedInputs.map((el) => el.value)).toEqual(['next-template', '']);
+
+    // Optional secret can be cleared via the Clear button in SecretEditorDialog.
+    const secretTrigger = [...container.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+      b.textContent?.includes('Optional token')
+    );
+    expect(secretTrigger?.textContent).toContain('Saved');
+    await act(async () => {
+      secretTrigger?.click();
+    });
+    const clearSecretBtn = [...document.body.querySelectorAll<HTMLButtonElement>('button')].find(
+      (b) => b.textContent?.trim() === 'Clear'
+    );
+    expect(clearSecretBtn).toBeDefined();
+    await act(async () => {
+      clearSecretBtn?.click();
+    });
+    expect(secretCalls).toEqual([{ fieldKey: 'optionalToken', value: '' }]);
+    expect(secretTrigger?.textContent).not.toContain('Saved');
+
+    // 3. Workspace PluginConfigForm for Pulse applies discrete Switch immediately (no Save button) and stays workspace-isolated.
+    const pulsePanel = container.querySelector('[data-testid="pulse-workspace-settings"]')!;
+    expect(pulsePanel.querySelector('form')).toBeNull();
+    const switches = [...pulsePanel.querySelectorAll<HTMLElement>('[role="switch"]')];
+    expect(switches.length).toBe(2);
+    expect(switches[0]?.getAttribute('aria-checked')).toBe('true');
+    await act(async () => {
+      switches[0]?.click();
+    });
+    expect(switches[0]?.getAttribute('aria-checked')).toBe('false');
+    expect(
+      owner.installations().find((e) => e.pluginId === 'pulse')?.clientPreferences
+    ).toMatchObject({ showSidebarEntry: false });
+    expect(
+      otherOwner.installations().find((e) => e.pluginId === 'pulse')?.clientPreferences
+    ).toEqual({});
+  } finally {
+    setBuiltinClientPluginEnabled(workspaceId, 'pulse', false);
+    setBuiltinClientPluginEnabled(otherWorkspaceId, 'pulse', false);
+    resetBuiltinClientPluginConfigCache();
+    await act(async () => root.unmount());
+    container.remove();
+    await owner.close();
+    await otherOwner.close();
   }
 });

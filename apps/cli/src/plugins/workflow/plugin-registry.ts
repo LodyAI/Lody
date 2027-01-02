@@ -59,13 +59,13 @@ const request = z.discriminatedUnion('action', [
     action: z.enum(['enable', 'configure-many']),
     projectId: z.string().min(1).max(256).optional(),
     pluginId: pluginIdSchema,
-    changes: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])),
+    changes: z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()])),
   }),
   z.strictObject({
     action: z.literal('configure'),
     pluginId: pluginIdSchema,
     key: z.string(),
-    value: z.union([z.string(), z.number(), z.boolean()]),
+    value: z.union([z.string(), z.number(), z.boolean(), z.null()]),
   }),
 ]);
 type Item = z.infer<typeof installation>;
@@ -335,15 +335,16 @@ export function registryLayer(
         const status = host.inspect(id);
         const wf = workflow.inspect(id);
         const regIssue = registryIssues.get(id);
-        const preferences = Object.fromEntries(
+        const clientPreferences = Object.fromEntries(
           Object.entries(item.preferences ?? {}).filter(([k]) => {
             const f = manifest.config?.[k];
             return f && f.type !== 'secret' && f.scope !== 'machine';
           })
         );
-        const configured = yield* io(() =>
-          machineConfig(manifest, workspaceId, machineId, vault).configured(preferences)
-        );
+        const cfg = machineConfig(manifest, workspaceId, machineId, vault);
+        const machinePreferences = yield* io(() => cfg.readNonSecretMachineValues());
+        const preferences = { ...clientPreferences, ...machinePreferences };
+        const configured = yield* io(() => cfg.configured(clientPreferences));
         const missingFields = Object.entries(manifest.config ?? {})
           .filter(([, f]) => f.scope !== 'project' && f.required)
           .map(([k]) => k)
@@ -549,16 +550,46 @@ export function registryLayer(
                     (projectId && r.action !== 'configure-many')
                   )
                     throw Error('Configuration target mismatch');
-                  return { key, field, value: valueFor(field, value) };
+                  const isOptionalEmptyClear =
+                    value === '' &&
+                    !field.required &&
+                    (field.type === 'secret' || field.type === 'string' || field.type === 'number');
+                  if (value === null || isOptionalEmptyClear) {
+                    const hasDefault = 'default' in field && field.default !== undefined;
+                    if (!projectId && item.enabled && field.required && !hasDefault) {
+                      throw new Error(`Cannot clear required configuration: ${key}`);
+                    }
+                    return { key, field, clear: true as const, value: null };
+                  }
+                  return { key, field, clear: false as const, value: valueFor(field, value) };
                 }),
             });
-            for (const { key, field, value } of validated) {
-              if (field.type === 'secret' || field.scope === 'machine')
-                yield* io(() =>
-                  machineConfig(manifest, workspaceId, machineId, vault).set(key, value)
-                );
-              else if (field.scope === 'project') continue;
-              else item.preferences = { ...item.preferences, [key]: value };
+            for (const entry of validated) {
+              const { key, field } = entry;
+              if (field.type === 'secret' || field.scope === 'machine') {
+                if (entry.clear) {
+                  yield* io(() =>
+                    machineConfig(manifest, workspaceId, machineId, vault).remove(key, {
+                      enabled: item.enabled,
+                    })
+                  );
+                } else {
+                  yield* io(() =>
+                    machineConfig(manifest, workspaceId, machineId, vault).set(key, entry.value)
+                  );
+                }
+              } else if (field.scope === 'project') {
+                continue;
+              } else if (entry.clear) {
+                if (item.preferences && Object.hasOwn(item.preferences, key)) {
+                  const nextPreferences = { ...item.preferences };
+                  delete nextPreferences[key];
+                  item.preferences =
+                    Object.keys(nextPreferences).length > 0 ? nextPreferences : undefined;
+                }
+              } else {
+                item.preferences = { ...item.preferences, [key]: entry.value };
+              }
             }
             if ('projectId' in r && r.projectId) {
               if (!projectStore)
@@ -568,7 +599,7 @@ export function registryLayer(
                 projectStore(
                   manifest,
                   project,
-                  Object.fromEntries(validated.map((x) => [x.key, x.value])),
+                  Object.fromEntries(validated.map((x) => [x.key, x.clear ? null : x.value])),
                   checkProjectWrite
                 )
               );

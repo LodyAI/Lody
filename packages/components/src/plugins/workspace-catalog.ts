@@ -1,9 +1,9 @@
 import {
-  projectPluginValues,
   projectConfigPrefix,
   type WorkspaceFlockReadableFlock,
   type MachineId,
 } from '@lody/shared';
+import { readStoredProjectPluginValues } from '@lody/shared/plugins/project-config';
 import type { createWorkspaceMachineRpcFacade } from '../providers/workspace-machine-rpc-facade';
 import type { ClientCatalogInstallation } from './client-host-provider';
 import type { PluginCallPort } from './query-bindings';
@@ -31,11 +31,7 @@ export async function readPluginCatalog(
         configFlock?.scan({ prefix: projectConfigPrefix(target, pluginId) }) ?? []
       ).flatMap((rowValue) => {
         if (rowValue.key.length !== 4 || typeof rowValue.key[3] !== 'string') return [];
-        try {
-          return [[rowValue.key[3], projectPluginValues(row.manifest, rowValue.value)]];
-        } catch {
-          return [];
-        }
+        return [[rowValue.key[3], readStoredProjectPluginValues(row.manifest, rowValue.value)]];
       })
     );
     const port: PluginCallPort = {
@@ -186,6 +182,7 @@ export async function readPluginCatalog(
               );
               if (reply.type !== 'plugin/control' || !('inspection' in reply))
                 throw Error('Unexpected secret response');
+              return reply.inspection;
             },
             control: async (action, changes, projectId) => {
               const result = await request(

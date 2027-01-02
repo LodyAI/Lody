@@ -364,3 +364,75 @@ it('treats undecryptable settings-v2 ciphertext after wrapping-key loss as uncon
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+it('reads non-secret machine values separately from secrets and supports removing optional fields', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'plugin-config-machine-readback-'));
+  try {
+    const vault = createFileMachineConfigVault(join(dir, 'plugin-config'));
+    const identityVault = identityPluginVault(join(dir, 'identity', 'plugins'), vault);
+    const manifest: PluginManifest = {
+      id: 'instabox',
+      title: 'InstaBox',
+      version: '1.0.0',
+      sdk: '^1.0.0',
+      config: {
+        apiKey: { type: 'secret', label: 'API Key', required: true },
+        registrationToken: { type: 'secret', label: 'Pairing Token' },
+        templateId: {
+          type: 'string',
+          scope: 'machine',
+          label: 'Template',
+          default: 'agent-browser',
+        },
+        bootstrapCommand: {
+          type: 'string',
+          scope: 'machine',
+          label: 'Bootstrap command',
+        },
+      },
+    };
+    const config = machineConfig(manifest, 'ws-1', 'machine-1', identityVault);
+    await config.set('apiKey', 'ibk_secret');
+    await config.set('registrationToken', 'pair_optional');
+    await config.set('templateId', 'custom-template');
+    await config.set('bootstrapCommand', 'echo boot');
+
+    expect(await config.readNonSecretMachineValues()).toEqual({
+      templateId: 'custom-template',
+      bootstrapCommand: 'echo boot',
+    });
+    expect(await config.configured()).toEqual([
+      'apiKey',
+      'registrationToken',
+      'templateId',
+      'bootstrapCommand',
+    ]);
+
+    // Clearing optional machine string and optional secret removes them from vault & configured.
+    expect(await config.remove('bootstrapCommand', { enabled: true })).toBe(true);
+    expect(await config.remove('registrationToken', { enabled: true })).toBe(true);
+    expect(await config.remove('registrationToken', { enabled: true })).toBe(false);
+    expect(await config.readNonSecretMachineValues()).toEqual({
+      templateId: 'custom-template',
+    });
+    expect(await config.configured()).toEqual(['apiKey', 'templateId']);
+    expect(await config.resolve()).toEqual({
+      apiKey: 'ibk_secret',
+      templateId: 'custom-template',
+    });
+
+    // Required field without default cannot be removed while plugin is enabled,
+    // while a field with a default reverts to its manifest default.
+    await expect(config.remove('apiKey', { enabled: true })).rejects.toThrow(
+      'Cannot clear required configuration: apiKey'
+    );
+    expect(await config.remove('templateId', { enabled: true })).toBe(true);
+    expect(await config.readNonSecretMachineValues()).toEqual({});
+    expect(await config.resolve()).toEqual({
+      apiKey: 'ibk_secret',
+      templateId: 'agent-browser',
+    });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

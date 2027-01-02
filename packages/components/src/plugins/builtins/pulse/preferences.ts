@@ -1,3 +1,5 @@
+import { usePluginConfig } from '@lody/plugin-sdk/client';
+
 export const PULSE_PREFERENCES_STORAGE_KEY = 'lody:plugin:pulse:v1';
 
 export type PulseRange = '24h' | '7d' | '30d' | 'all';
@@ -20,79 +22,32 @@ export const DEFAULT_PULSE_PREFERENCES: PulsePreferences = Object.freeze({
 const VALID_RANGES: ReadonlySet<string> = new Set<PulseRange>(['24h', '7d', '30d', 'all']);
 const VALID_LIMITS: ReadonlySet<number> = new Set<PulseSampleLimit>([25, 50, 100]);
 
-let cachedPreferences: PulsePreferences | null = null;
-const listeners = new Set<() => void>();
-
-function parseStoredPreferences(raw: string | null): PulsePreferences {
-  if (!raw) return DEFAULT_PULSE_PREFERENCES;
-  try {
-    const parsed = JSON.parse(raw) as Record<string, unknown> | null;
-    if (!parsed || typeof parsed !== 'object') return DEFAULT_PULSE_PREFERENCES;
-    return Object.freeze({
-      defaultRange:
-        typeof parsed.defaultRange === 'string' && VALID_RANGES.has(parsed.defaultRange)
-          ? (parsed.defaultRange as PulseRange)
-          : DEFAULT_PULSE_PREFERENCES.defaultRange,
-      showSidebarEntry:
-        typeof parsed.showSidebarEntry === 'boolean'
-          ? parsed.showSidebarEntry
-          : DEFAULT_PULSE_PREFERENCES.showSidebarEntry,
-      showSessionHeaderAction:
-        typeof parsed.showSessionHeaderAction === 'boolean'
-          ? parsed.showSessionHeaderAction
-          : DEFAULT_PULSE_PREFERENCES.showSessionHeaderAction,
-      sampleLimit:
-        typeof parsed.sampleLimit === 'number' && VALID_LIMITS.has(parsed.sampleLimit)
-          ? (parsed.sampleLimit as PulseSampleLimit)
-          : DEFAULT_PULSE_PREFERENCES.sampleLimit,
-    });
-  } catch {
-    return DEFAULT_PULSE_PREFERENCES;
-  }
-}
-
-export function readPulsePreferences(): PulsePreferences {
-  if (cachedPreferences) return cachedPreferences;
-  try {
-    const raw =
-      typeof localStorage !== 'undefined'
-        ? localStorage.getItem(PULSE_PREFERENCES_STORAGE_KEY)
-        : null;
-    cachedPreferences = parseStoredPreferences(raw);
-  } catch {
-    cachedPreferences = DEFAULT_PULSE_PREFERENCES;
-  }
-  return cachedPreferences;
-}
-
-export function writePulsePreferences(patch: Partial<PulsePreferences>): PulsePreferences {
-  const current = readPulsePreferences();
-  const next: PulsePreferences = Object.freeze({
-    defaultRange: patch.defaultRange ?? current.defaultRange,
-    showSidebarEntry: patch.showSidebarEntry ?? current.showSidebarEntry,
-    showSessionHeaderAction: patch.showSessionHeaderAction ?? current.showSessionHeaderAction,
-    sampleLimit: patch.sampleLimit ?? current.sampleLimit,
-  });
-  cachedPreferences = next;
-  try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(PULSE_PREFERENCES_STORAGE_KEY, JSON.stringify(next));
-    }
-  } catch {
-    void 0;
-  }
-  listeners.forEach((fn) => fn());
-  return next;
-}
-
-export function resetPulsePreferencesCache(): void {
-  cachedPreferences = null;
-  listeners.forEach((fn) => fn());
-}
-
-export function subscribePulsePreferences(listener: () => void): () => void {
-  listeners.add(listener);
-  return () => {
-    listeners.delete(listener);
+export function resolvePulsePreferences(
+  values: Readonly<Record<string, unknown>>
+): PulsePreferences {
+  const defaultRange =
+    typeof values.defaultRange === 'string' && VALID_RANGES.has(values.defaultRange)
+      ? (values.defaultRange as PulseRange)
+      : DEFAULT_PULSE_PREFERENCES.defaultRange;
+  const numericLimit = Number(values.sampleLimit) || DEFAULT_PULSE_PREFERENCES.sampleLimit;
+  const sampleLimit = VALID_LIMITS.has(numericLimit)
+    ? (numericLimit as PulseSampleLimit)
+    : DEFAULT_PULSE_PREFERENCES.sampleLimit;
+  return {
+    defaultRange,
+    showSidebarEntry:
+      typeof values.showSidebarEntry === 'boolean'
+        ? values.showSidebarEntry
+        : DEFAULT_PULSE_PREFERENCES.showSidebarEntry,
+    showSessionHeaderAction:
+      typeof values.showSessionHeaderAction === 'boolean'
+        ? values.showSessionHeaderAction
+        : DEFAULT_PULSE_PREFERENCES.showSessionHeaderAction,
+    sampleLimit,
   };
+}
+
+export function usePulsePreferences(): PulsePreferences {
+  const { values } = usePluginConfig();
+  return resolvePulsePreferences(values);
 }

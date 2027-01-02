@@ -12,7 +12,16 @@ type BuiltinManifest = ClientCatalogInstallation['dev']['manifest'];
 
 type BuiltinManifestText = {
   readonly title?: string;
-  readonly config?: Readonly<Record<string, { label: string; description?: string }>>;
+  readonly config?: Readonly<
+    Record<
+      string,
+      {
+        label: string;
+        description?: string;
+        options?: Readonly<Record<string, string>>;
+      }
+    >
+  >;
   readonly themes?: Readonly<Record<string, string>>;
 };
 
@@ -64,6 +73,75 @@ const BUILTIN_MANIFEST_TEXT: Readonly<Record<string, (t: TFunction) => BuiltinMa
   worktrees: (t) => ({ title: t('extensions.worktrees.title', 'Worktrees') }),
   'inline-attachments': (t) => ({
     title: t('extensions.inlineAttachments.title', 'Inline Attachments'),
+    config: {
+      autoInsert: {
+        label: t('extensions.inlineAttachments.autoInsertLabel', 'Auto-insert at cursor'),
+        options: {
+          all: t('extensions.inlineAttachments.autoInsert.all', 'Paste, drop, and + picker'),
+          'paste-and-drop': t(
+            'extensions.inlineAttachments.autoInsert.pasteAndDrop',
+            'Paste and drop only'
+          ),
+          'non-empty-only': t(
+            'extensions.inlineAttachments.autoInsert.nonEmptyOnly',
+            'Only when composer already has text'
+          ),
+          manual: t(
+            'extensions.inlineAttachments.autoInsert.manual',
+            'Manual only (@ or drag from top)'
+          ),
+        },
+      },
+      chipDetail: {
+        label: t('extensions.inlineAttachments.chipDetailLabel', 'Inline chip appearance'),
+        options: {
+          smart: t(
+            'extensions.inlineAttachments.chipDetail.smart',
+            'Smart (size only on duplicate names)'
+          ),
+          full: t('extensions.inlineAttachments.chipDetail.full', 'Full (always show file size)'),
+          minimal: t(
+            'extensions.inlineAttachments.chipDetail.minimal',
+            'Minimal (thumbnail and name only)'
+          ),
+        },
+      },
+      atMenuMode: {
+        label: t('extensions.inlineAttachments.atMenuLabel', 'Recall from @ menu'),
+        options: {
+          'top-flat': t(
+            'extensions.inlineAttachments.atMenu.topFlat',
+            'Pin draft attachments at top of @'
+          ),
+          'category-only': t(
+            'extensions.inlineAttachments.atMenu.categoryOnly',
+            'Show as Attachments category only'
+          ),
+        },
+      },
+    },
+  }),
+  pulse: (t) => ({
+    config: {
+      showSidebarEntry: {
+        label: t('extensions.pulse.sidebarEntry', 'Show Pulse in sidebar'),
+      },
+      showSessionHeaderAction: {
+        label: t('extensions.pulse.sessionHeaderAction', 'Show Trace button in session header'),
+      },
+      defaultRange: {
+        label: t('extensions.pulse.defaultRange', 'Default recap window'),
+        options: {
+          '24h': t('extensions.pulse.range.24h', 'Last 24 hours'),
+          '7d': t('extensions.pulse.range.7d', 'Last 7 days'),
+          '30d': t('extensions.pulse.range.30d', 'Last 30 days'),
+          all: t('extensions.pulse.range.all', 'All time'),
+        },
+      },
+      sampleLimit: {
+        label: t('extensions.pulse.sampleLimit', 'Auto-inspected conversations'),
+      },
+    },
   }),
   aqua: (t) => ({ themes: { classic: t('extensions.aqua.themeClassic', 'Aqua Classic') } }),
   'feedback-triage': (t) => ({
@@ -91,10 +169,25 @@ export function localizeBuiltinClientManifest(
     ...(config && manifest.config
       ? {
           config: Object.fromEntries(
-            Object.entries(manifest.config).map(([key, field]) => [
-              key,
-              config[key] ? { ...field, ...config[key] } : field,
-            ])
+            Object.entries(manifest.config).map(([key, field]) => {
+              const override = config[key];
+              if (!override) return [key, field];
+              const { options, ...rest } = override;
+              return [
+                key,
+                {
+                  ...field,
+                  ...rest,
+                  ...(field.type === 'select' && options
+                    ? {
+                        options: field.options.map((opt) =>
+                          options[opt.value] ? { ...opt, label: options[opt.value]! } : opt
+                        ),
+                      }
+                    : {}),
+                },
+              ];
+            })
           ),
         }
       : {}),

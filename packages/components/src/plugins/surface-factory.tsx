@@ -1,6 +1,11 @@
+import { useContext, useSyncExternalStore } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { usePluginNavigation } from './routed-navigation';
 import { settingsFields } from './settings-fields';
+import {
+  useWorkspaceClientPlugins,
+  WorkspaceClientPluginsContext,
+} from './client-host-provider';
 import { pluginUi } from './plugin-ui';
 import { clientDiagnostics } from './client-diagnostics';
 import { composerContributions } from './composer-contributions';
@@ -26,6 +31,8 @@ const styles = stylex.create({
 const unavailable = (): never => {
   throw Error('Plugin operation unavailable on this host');
 };
+const noSubscribe = () => () => {};
+const zero = () => 0;
 export const createProductionSurfaces: SurfaceFactory = (entry, signal, hooks, assets) => {
   const contributions = composerContributions(entry.workspaceId, entry.pluginId, signal);
   const source = JSON.stringify([entry.pluginId, entry.sourceKey, entry.digest]);
@@ -87,6 +94,14 @@ export const createProductionSurfaces: SurfaceFactory = (entry, signal, hooks, a
           (!entry.readProject && project.machineId !== entry.dev.machineId))
       )
         throw Error('Invalid project configuration target');
+      const featureOwner = useWorkspaceClientPlugins();
+      const contextOwner = useContext(WorkspaceClientPluginsContext);
+      const owner = featureOwner ?? contextOwner;
+      useSyncExternalStore(
+        owner?.subscribe ?? noSubscribe,
+        owner?.snapshot ?? zero,
+        owner?.snapshot ?? zero
+      );
       return {
         values: Object.fromEntries(
           Object.entries(entry.dev.manifest.config ?? {})
@@ -99,36 +114,47 @@ export const createProductionSurfaces: SurfaceFactory = (entry, signal, hooks, a
               (f.scope === 'project'
                 ? (entry.readProject?.(project!.machineId, project!.projectId) ??
                     entry.projectValues?.[project!.projectId])?.[k]
-                : entry.inspection?.preferences[k]) ?? ('default' in f ? f.default : undefined),
+                : entry.sourceKey === 'workspace'
+                  ? entry.clientPreferences?.[k]
+                  : (entry.clientPreferences?.[k] ?? entry.inspection?.preferences[k])) ??
+                ('default' in f ? f.default : undefined),
             ])
         ) as never,
         set: async (k, v) => {
           signal.throwIfAborted();
-          if (entry.dev.manifest.config?.[String(k)]?.scope === 'project') {
-            if (!project || v === null) throw Error('Project configuration target required');
+          const key = String(k);
+          const field = Object.hasOwn(entry.dev.manifest.config ?? {}, key)
+            ? entry.dev.manifest.config?.[key]
+            : undefined;
+          if (typeof k !== 'string' || !field) {
+            return unavailable();
+          }
+          const clearing = v === null;
+          if (clearing && field.required && !('default' in field && field.default !== undefined)) {
+            throw Error(`Required configuration cannot be cleared: ${key}`);
+          }
+          if (field.scope === 'project') {
+            if (!project) throw Error('Project configuration target required');
             const destination = entry;
             if (!destination.configureProject) throw Error('Project configuration unavailable');
             await destination.configureProject(project.machineId, project.projectId, {
-              [String(k)]: v as string | number | boolean,
+              [key]: (clearing ? null : v) as string | number | boolean | null,
             });
             return;
           }
           if (entry.configureClient) {
-            if (typeof k !== 'string' || v === null) unavailable();
-            await entry.configureClient({ [String(k)]: v as string | number | boolean });
+            if (field.type === 'secret' || field.scope === 'machine') return unavailable();
+            await entry.configureClient({
+              [key]: (clearing ? null : v) as string | number | boolean | null,
+            });
             return;
           }
-          const field = entry.dev.manifest.config?.[String(k)];
-          if (
-            !entry.control ||
-            typeof k !== 'string' ||
-            !field ||
-            field.type === 'secret' ||
-            field.scope === 'machine' ||
-            v === null
-          )
-            unavailable();
-          await entry.control!('configure', { [k]: v as string | number | boolean });
+          if (!entry.control || field.type === 'secret' || field.scope === 'machine')
+            return unavailable();
+          const nextInspection = await entry.control('configure', {
+            [key]: (clearing ? null : v) as string | number | boolean | null,
+          });
+          owner?.applyMachineInspection(entry.sourceKey, entry.pluginId, nextInspection);
         },
       };
     },

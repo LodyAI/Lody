@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useState,
+  useSyncExternalStore,
   type FormEvent,
   type ReactNode,
 } from 'react';
@@ -25,10 +26,20 @@ import type {
   PluginSecretFieldProps,
 } from '@lody/plugin-sdk/client';
 import type { PluginConfigField } from '@lody/plugin-sdk/manifest';
-import type { ClientCatalogInstallation } from './client-host-provider';
+import { localizeBuiltinClientManifest } from './builtins/manifest-text';
+import {
+  useWorkspaceClientPlugins,
+  WorkspaceClientPluginsContext,
+  type ClientCatalogInstallation,
+} from './client-host-provider';
+
+const noSubscribe = () => () => {};
+const zero = () => 0;
 
 interface SecretRequest {
   label: string;
+  required: boolean;
+  placeholder?: string;
   signal: AbortSignal;
   save: (value: string) => Promise<void>;
 }
@@ -38,6 +49,7 @@ const styles = stylex.create({
   /** A field's well inside a row: full width on narrow screens, aligned 240px on desktop. */
   field: { width: { default: '100%', '@media (min-width: 640px)': '240px' }, maxWidth: '100%' },
   dialogForm: { display: 'flex', flexDirection: 'column', gap: space[3] },
+  dialogActions: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: space[2] },
   /** A message is a line of the group, so it keeps the rows' own inset. */
   messageLine: { paddingInline: space[4], paddingBlock: space[2] },
   selectOption: {
@@ -159,6 +171,21 @@ function SecretEditorDialog({ request, close }: { request: SecretRequest; close:
     request.signal.addEventListener('abort', close);
     return () => request.signal.removeEventListener('abort', close);
   }, [request, close]);
+  const commitValue = (value: string) => {
+    close();
+    void runConfirmedAction(
+      t,
+      async () => {
+        // Its plugin page is gone; there is no field left to save.
+        if (request.signal.aborted) return;
+        await request.save(value);
+      },
+      {
+        pendingTitle: t('common.saving'),
+        failureTitle: t('common.saveNamedFailed', { name: request.label }),
+      }
+    );
+  };
   return (
     <Dialog.Root
       open
@@ -173,30 +200,30 @@ function SecretEditorDialog({ request, close }: { request: SecretRequest; close:
           onSubmit={(e) => {
             e.preventDefault();
             const form = e.currentTarget;
-            const value = String(new FormData(form).get('value'));
+            const value = String(new FormData(form).get('value') ?? '');
+            if (request.required && value === '') return;
             form.reset();
-            close();
-            void runConfirmedAction(
-              t,
-              async () => {
-                // Its plugin page is gone; there is no field left to save.
-                if (request.signal.aborted) return;
-                await request.save(value);
-              },
-              {
-                pendingTitle: t('common.saving'),
-                failureTitle: t('common.saveNamedFailed', { name: request.label }),
-              }
-            );
+            commitValue(value);
           }}
         >
           <Field label={request.label}>
-            <Input name="value" type="password" autoComplete="new-password" required />
+            <Input
+              name="value"
+              type="password"
+              autoComplete="new-password"
+              placeholder={request.placeholder}
+              required={Boolean(request.required)}
+            />
           </Field>
-          <div>
+          <div {...stylex.props(styles.dialogActions)}>
             <Button type="submit" variant="primary">
               {t('common.save')}
             </Button>
+            {!request.required ? (
+              <Button type="button" variant="secondary" onClick={() => commitValue('')}>
+                {t('common.clear', 'Clear')}
+              </Button>
+            ) : null}
           </div>
         </form>
       </Dialog.Content>
@@ -220,22 +247,54 @@ function lookupErrorCode(error: unknown): string | undefined {
     : undefined;
 }
 
+type SettingsFieldsHostState = {
+  entry: ClientCatalogInstallation;
+  signal: AbortSignal;
+  resolveMachine: (id: string) => ClientCatalogInstallation;
+};
+
+type CachedSettingsFieldsSlot = {
+  state: SettingsFieldsHostState;
+  bindings: Pick<ClientHostBindings, 'PluginConfigForm' | 'PluginSecretField'>;
+};
+
+const settingsFieldsSlotCache = new Map<string, CachedSettingsFieldsSlot>();
+
 export function settingsFields(
-  entry: ClientCatalogInstallation,
-  signal: AbortSignal,
-  resolveMachine: (id: string) => ClientCatalogInstallation
+  initialEntry: ClientCatalogInstallation,
+  initialSignal: AbortSignal,
+  initialResolveMachine: (id: string) => ClientCatalogInstallation
 ): Pick<ClientHostBindings, 'PluginConfigForm' | 'PluginSecretField'> {
+  const slotKey = JSON.stringify([
+    initialEntry.workspaceId,
+    initialEntry.sourceKey,
+    initialEntry.pluginId,
+  ]);
+  const existing = settingsFieldsSlotCache.get(slotKey);
+  if (existing) {
+    existing.state.entry = initialEntry;
+    existing.state.signal = initialSignal;
+    existing.state.resolveMachine = initialResolveMachine;
+    return existing.bindings;
+  }
+
+  const hostState: SettingsFieldsHostState = {
+    entry: initialEntry,
+    signal: initialSignal,
+    resolveMachine: initialResolveMachine,
+  };
+
   const lookup = (id: string) => {
-    signal.throwIfAborted();
-    return resolveMachine(id);
+    hostState.signal.throwIfAborted();
+    return hostState.resolveMachine(id);
   };
 
   const tryLookup = (id: string): MachineLookupResult => {
-    if (signal.aborted) return { status: 'aborted' };
+    if (hostState.signal.aborted) return { status: 'aborted' };
     try {
       return { status: 'ready', installation: lookup(id) };
     } catch (error) {
-      if (signal.aborted) return { status: 'aborted' };
+      if (hostState.signal.aborted) return { status: 'aborted' };
       const code = lookupErrorCode(error);
       if (code === 'forbidden') throw error;
       return {
@@ -280,10 +339,23 @@ export function settingsFields(
     onSaved,
     destination,
   }: PluginSecretFieldProps & { destination?: ClientCatalogInstallation }) {
+    const { entry, signal } = hostState;
     const { t } = useTranslation();
+    const featureOwner = useWorkspaceClientPlugins();
+    const contextOwner = useContext(WorkspaceClientPluginsContext);
+    const owner = featureOwner ?? contextOwner;
+    useSyncExternalStore(
+      owner?.subscribe ?? noSubscribe,
+      owner?.snapshot ?? zero,
+      owner?.snapshot ?? zero
+    );
     const open = useContext(SecretEditor);
-    const [savedMachineId, setSavedMachineId] = useState<string | null>(null);
-    const field = entry.dev.manifest.config?.[fieldKey];
+    const [savedState, setSavedState] = useState<{
+      machineId: string;
+      configured: boolean;
+    } | null>(null);
+    const manifest = localizeBuiltinClientManifest(entry, t);
+    const field = manifest.config?.[fieldKey];
     if (target.workspaceId !== entry.workspaceId || field?.type !== 'secret')
       throw Error('Invalid secret field');
     let resolved = destination;
@@ -300,8 +372,9 @@ export function settingsFields(
       resolved = result.installation;
     }
     const configured =
-      savedMachineId === target.machineId ||
-      Boolean(resolved.inspection?.configured.includes(fieldKey));
+      savedState?.machineId === target.machineId
+        ? savedState.configured
+        : Boolean(resolved.inspection?.configured.includes(fieldKey));
     const canSaveSecret = Boolean(open && resolved.setSecret);
     return (
       <CompactLinkRow
@@ -313,15 +386,21 @@ export function settingsFields(
         onClick={() =>
           open?.({
             label: field.label,
+            required: Boolean(field.required),
+            placeholder: field.placeholder,
             signal,
             save: async (value) => {
               const dest = lookup(target.machineId);
               if (!dest.setSecret || dest.dev.manifest.config?.[fieldKey]?.type !== 'secret')
                 throw Error('Secret field unavailable');
-              await dest.setSecret(fieldKey, value);
+              const nextInspection = await dest.setSecret(fieldKey, value);
               signal.throwIfAborted();
-              setSavedMachineId(target.machineId);
-              onSaved?.({ configured: true });
+              if (nextInspection) {
+                owner?.applyMachineInspection(dest.sourceKey, dest.pluginId, nextInspection);
+              }
+              const nextConfigured = value !== '';
+              setSavedState({ machineId: target.machineId, configured: nextConfigured });
+              onSaved?.({ configured: nextConfigured });
             },
           })
         }
@@ -339,11 +418,22 @@ export function settingsFields(
   }
 
   function ConfigFormBody({ target, scope, fields }: PluginConfigFormProps) {
+    const { entry, signal } = hostState;
     const { t } = useTranslation();
+    const featureOwner = useWorkspaceClientPlugins();
+    const contextOwner = useContext(WorkspaceClientPluginsContext);
+    const owner = featureOwner ?? contextOwner;
+    useSyncExternalStore(
+      owner?.subscribe ?? noSubscribe,
+      owner?.snapshot ?? zero,
+      owner?.snapshot ?? zero
+    );
     const [busy, setBusy] = useState(false),
       [error, setError] = useState(false),
+      [validationError, setValidationError] = useState<string | null>(null),
       [draft, setDraft] = useState<Record<string, string | boolean>>({});
-    const rows = Object.entries(entry.dev.manifest.config ?? {}).filter(
+    const manifest = localizeBuiltinClientManifest(entry, t);
+    const rows = Object.entries(manifest.config ?? {}).filter(
       ([key, f]) =>
         (!fields || fields.includes(key)) &&
         (f.scope === 'both'
@@ -374,33 +464,82 @@ export function settingsFields(
     const prefs = projectId
       ? (('machineId' in target ? entry.readProject?.(target.machineId, projectId) : undefined) ??
         destination.projectValues?.[projectId])
-      : destination.inspection?.preferences;
+      : scope === 'workspace' && destination.configureClient
+        ? destination.clientPreferences
+        : (destination.clientPreferences ?? destination.inspection?.preferences);
     const canSave =
       scope === 'project'
         ? Boolean(projectId && 'machineId' in target && destination.configureProject)
         : scope === 'workspace'
           ? Boolean(destination.configureClient || destination.control)
           : Boolean(destination.control);
+    const instantApply =
+      scope === 'workspace' &&
+      Boolean(destination.configureClient) &&
+      editable.length > 0 &&
+      editable.every(([, f]) => f.type === 'boolean' || f.type === 'select');
     const changed = Object.keys(draft).length > 0;
-    const edit = (key: string, value: string | boolean) =>
+    const edit = (key: string, field: PluginConfigField, value: string | boolean) => {
+      setValidationError(null);
+      setError(false);
+      if (instantApply && destination.configureClient) {
+        if (!canSave || busy || signal.aborted) return;
+        const nextValue: string | boolean | null =
+          field.type === 'boolean'
+            ? value === true
+            : value === ''
+              ? field.required
+                ? null
+                : null
+              : String(value);
+        if (nextValue === null && field.required) return;
+        void destination.configureClient({ [key]: nextValue }).catch(() => {
+          setError(true);
+        });
+        return;
+      }
       setDraft((current) => ({ ...current, [key]: value }));
+    };
 
     /**
      * Only the values the reader changed are written: a field left alone keeps
-     * whatever the machine already stored, and an emptied one is not a value.
+     * whatever the machine already stored, and an emptied optional field clears its override.
      */
     const submit = async (event: FormEvent<HTMLFormElement>) => {
       event.preventDefault();
-      const changes: Record<string, string | number | boolean> = {};
+      const changes: Record<string, string | number | boolean | null> = {};
       for (const [key, f] of editable) {
         const value = draft[key];
         if (value === undefined) continue;
-        if (f.type === 'boolean') changes[key] = value === true;
-        else if (value !== '') changes[key] = f.type === 'number' ? Number(value) : String(value);
+        if (f.type === 'boolean') {
+          changes[key] = value === true;
+        } else if (value === '') {
+          if (f.required) {
+            setValidationError(
+              t('settings.plugins.blocker.missingConfiguration', { fields: f.label })
+            );
+            return;
+          }
+          changes[key] = null;
+        } else if (f.type === 'number') {
+          const num = Number(value);
+          if (
+            !Number.isFinite(num) ||
+            (f.min !== undefined && num < f.min) ||
+            (f.max !== undefined && num > f.max)
+          ) {
+            setValidationError(t('settings.plugins.recovery.configure'));
+            return;
+          }
+          changes[key] = num;
+        } else {
+          changes[key] = String(value);
+        }
       }
       if (Object.keys(changes).length === 0) return;
       setBusy(true);
       setError(false);
+      setValidationError(null);
       try {
         signal.throwIfAborted();
         const dest =
@@ -409,10 +548,14 @@ export function settingsFields(
           if (!projectId || !('machineId' in target) || !dest.configureProject)
             throw Error('Project configuration unavailable');
           await dest.configureProject(target.machineId, projectId, changes);
-        } else if (dest.configureClient && scope === 'workspace')
+        } else if (dest.configureClient && scope === 'workspace') {
           await dest.configureClient(changes);
-        else if (dest.control) await dest.control('configure', changes);
-        else throw Error();
+        } else if (dest.control) {
+          const nextInspection = await dest.control('configure', changes);
+          owner?.applyMachineInspection(dest.sourceKey, dest.pluginId, nextInspection);
+        } else {
+          throw Error();
+        }
         setDraft({});
       } catch {
         setError(true);
@@ -426,7 +569,7 @@ export function settingsFields(
         boxed
         title={t('settings.plugins.configuration')}
         headerRight={
-          editable.length > 0 ? (
+          !instantApply && editable.length > 0 ? (
             <Button
               type="submit"
               size="small"
@@ -454,24 +597,31 @@ export function settingsFields(
                 field={f}
                 labelId={labelId}
                 value={draft[key] ?? prefs?.[key] ?? ('default' in f ? f.default : undefined)}
-                onChange={(value) => edit(key, value)}
+                onChange={(value) => edit(key, f, value)}
               />
             </CompactRow>
           );
         })}
-        {error ? (
+        {validationError || error ? (
           <div {...stylex.props(styles.messageLine)}>
-            <FormMessage tone="error">{t('settings.plugins.failed')}</FormMessage>
+            <FormMessage tone="error">
+              {validationError ?? t('settings.plugins.failed')}
+            </FormMessage>
           </div>
         ) : null}
       </CompactSection>
     );
-    return editable.length > 0 ? <form onSubmit={submit}>{section}</form> : section;
+    return !instantApply && editable.length > 0 ? (
+      <form onSubmit={submit}>{section}</form>
+    ) : (
+      section
+    );
   }
 
-  return {
+  const slotBindings: Pick<ClientHostBindings, 'PluginConfigForm' | 'PluginSecretField'> = {
     PluginSecretField,
     PluginConfigForm(props: PluginConfigFormProps) {
+      const { entry } = hostState;
       const { target, scope } = props;
       if (
         target.workspaceId !== entry.workspaceId ||
@@ -488,4 +638,10 @@ export function settingsFields(
       return <ConfigFormBody key={targetKey} {...props} />;
     },
   };
+  if (settingsFieldsSlotCache.size >= 64) {
+    const oldestKey = settingsFieldsSlotCache.keys().next().value;
+    if (oldestKey !== undefined) settingsFieldsSlotCache.delete(oldestKey);
+  }
+  settingsFieldsSlotCache.set(slotKey, { state: hostState, bindings: slotBindings });
+  return slotBindings;
 }
