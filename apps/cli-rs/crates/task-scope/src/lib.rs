@@ -186,11 +186,12 @@ pub async fn run_service_loop<F, Fut>(
                     let healthy_sleep = tokio::time::sleep(backoff.healthy_reset);
                     tokio::pin!(healthy_sleep);
                     tokio::select! {
-                        res = &mut caught => res,
+                        biased;
                         () = &mut healthy_sleep => {
                             healthy = true;
                             caught.await
                         }
+                        res = &mut caught => res,
                     }
                 }
             }
