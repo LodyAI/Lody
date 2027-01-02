@@ -13,6 +13,11 @@ import { Provider, createStore } from 'jotai';
 import { authTokenAtom, runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
 import { currentWorkspaceIdAtom } from '../src/atoms';
 import { LocalAttachmentCard, WorkspaceSessionFileGroup } from '../src/components/ai-gui/view';
+import { isMessageContent } from '../src/components/ai-gui/message-content-guards';
+import {
+  getElectronIpcBridgeOverride,
+  setElectronIpcBridgeOverride,
+} from '../src/lib/electron-ipc-client';
 import { SessionFileAttachmentPane } from '../src/components/ai-gui/session-file-attachment';
 import * as fileSaver from '../src/lib/download-file';
 
@@ -797,5 +802,206 @@ describe('attachment preview routing', () => {
     await act(async () => root.unmount());
     expect(revokeObjectURL).toHaveBeenCalledTimes(1);
     expect(blobs.size).toBe(0);
+  });
+});
+
+describe('canonical redacted local_attachment', () => {
+  it('accepts redacted canonical local_attachment display blocks and rejects malformed ones', () => {
+    expect(
+      isMessageContent({
+        type: 'local_attachment',
+        kind: 'file',
+        path: '',
+        machineId: 'm-local',
+        fileName: 'note.txt',
+        mimeType: 'text/plain',
+        sizeBytes: 12,
+      })
+    ).toBe(true);
+    expect(
+      isMessageContent({
+        type: 'local_attachment',
+        kind: 'image',
+        path: '',
+        machineId: '',
+        fileName: 'shot.png',
+        mimeType: 'image/png',
+        sizeBytes: 0,
+      })
+    ).toBe(true);
+    expect(
+      isMessageContent({
+        type: 'local_attachment',
+        kind: 'file',
+        path: '',
+        machineId: 'm-local',
+        fileName: '',
+        mimeType: 'text/plain',
+        sizeBytes: 12,
+      })
+    ).toBe(false);
+    expect(
+      isMessageContent({
+        type: 'local_attachment',
+        kind: 'file',
+        path: '',
+        machineId: 'm-local',
+        fileName: 'note.txt',
+        mimeType: 'text/plain',
+        sizeBytes: -1,
+      })
+    ).toBe(false);
+    expect(
+      isMessageContent({
+        type: 'local_attachment',
+        kind: 'file',
+        path: '',
+        machineId: 'm-local',
+        fileName: 'note.txt',
+        mimeType: 'text/plain',
+        sizeBytes: 12,
+        extra: 'rejected',
+      })
+    ).toBe(false);
+  });
+
+  it('resolves same-machine redacted image preview and file open through authorized host lookup', async () => {
+    const previousOverride = getElectronIpcBridgeOverride();
+    const opened: string[] = [];
+    const resolvedCalls: unknown[] = [];
+    setElectronIpcBridgeOverride({
+      nativeWorkspaceMeta: true,
+      invoke: async (channel, input) => {
+        if (channel === 'nativeWorkspaceMeta.resolveLocalAttachment') {
+          resolvedCalls.push(input);
+          const req = input as { fileName?: string; machineId?: string; kind?: string };
+          if (req.fileName === 'shot.png') {
+            return {
+              status: 'ok',
+              attachment: {
+                type: 'local_attachment',
+                kind: 'image',
+                machineId: 'm-local',
+                path: '/synthetic/shot.png',
+                fileName: 'shot.png',
+                mimeType: 'image/png',
+                sizeBytes: 70,
+              },
+            };
+          }
+          if (req.fileName === 'note.txt') {
+            return {
+              status: 'ok',
+              attachment: {
+                type: 'local_attachment',
+                kind: 'file',
+                machineId: 'm-local',
+                path: '/synthetic/note.txt',
+                fileName: 'note.txt',
+                mimeType: 'text/plain',
+                sizeBytes: 12,
+              },
+            };
+          }
+          return { status: 'unavailable' };
+        }
+        if (channel === 'machineRpc.previewFile') {
+          return {
+            status: 'resource',
+            kind: 'binary',
+            url: 'lody-local-file://synthetic/shot.png',
+            mimeType: 'image/png',
+          };
+        }
+        return null;
+      },
+    });
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const store = createStore();
+    store.set(currentWorkspaceIdAtom, 'ws-1' as never);
+    store.set(localProbeResultAtom, { ok: true, machineId: 'm-local' });
+    try {
+      // Redacted same-machine image resolves on mount and renders inline <img>.
+      await act(async () =>
+        root.render(
+          createElement(
+            Provider,
+            { store },
+            createElement(LocalAttachmentCard, {
+              sessionId: 's-1' as never,
+              messageId: 'u-1',
+              itemIndex: 2,
+              attachment: {
+                type: 'local_attachment',
+                kind: 'image',
+                path: '',
+                machineId: 'm-local',
+                fileName: 'shot.png',
+                mimeType: 'image/png',
+                sizeBytes: 70,
+              },
+            })
+          )
+        )
+      );
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const img = container.querySelector('img');
+      expect(img).not.toBeNull();
+      expect(img?.getAttribute('src')).toBe('lody-local-file://synthetic/shot.png');
+
+      // Redacted same-machine file resolves on click and invokes openLocalFile.
+      await act(async () =>
+        root.render(
+          createElement(
+            Provider,
+            { store },
+            createElement(
+              SessionChatActionContext.Provider,
+              {
+                value: {
+                  openLocalFile: (path) => {
+                    opened.push(path);
+                  },
+                },
+              },
+              createElement(LocalAttachmentCard, {
+                sessionId: 's-1' as never,
+                messageId: 'u-1',
+                itemIndex: 1,
+                attachment: {
+                  type: 'local_attachment',
+                  kind: 'file',
+                  path: '',
+                  machineId: 'm-local',
+                  fileName: 'note.txt',
+                  mimeType: 'text/plain',
+                  sizeBytes: 12,
+                },
+              })
+            )
+          )
+        )
+      );
+      const fileBtn = container.querySelector('button') as HTMLButtonElement;
+      expect(fileBtn).not.toBeNull();
+      expect(fileBtn.disabled).toBe(false);
+      await act(async () => {
+        fileBtn.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(opened).toEqual(['/synthetic/note.txt']);
+      expect(resolvedCalls.length).toBeGreaterThanOrEqual(2);
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+      setElectronIpcBridgeOverride(previousOverride);
+    }
   });
 });

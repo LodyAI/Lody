@@ -7,6 +7,40 @@ import {
   type MessageContent,
 } from '@lody/shared';
 
+const CANONICAL_LOCAL_ATTACHMENT_KEYS = new Set([
+  'type',
+  'kind',
+  'machineId',
+  'path',
+  'fileName',
+  'mimeType',
+  'sizeBytes',
+]);
+
+/**
+ * Canonical history redacts host filesystem paths (`path: ''`) from `local_attachment`
+ * items so read projections never leak host paths. Admit only that exact display shape;
+ * durable inputs and local downloads still require `SessionLocalAttachmentSchema`.
+ */
+function isCanonicalRedactedLocalAttachment(value: Record<string, unknown>): boolean {
+  for (const key of Object.keys(value)) {
+    if (!CANONICAL_LOCAL_ATTACHMENT_KEYS.has(key)) return false;
+  }
+  return (
+    value.type === 'local_attachment' &&
+    (value.kind === 'file' || value.kind === 'image') &&
+    value.path === '' &&
+    typeof value.machineId === 'string' &&
+    typeof value.fileName === 'string' &&
+    value.fileName.trim().length > 0 &&
+    typeof value.mimeType === 'string' &&
+    value.mimeType.trim().length > 0 &&
+    typeof value.sizeBytes === 'number' &&
+    Number.isFinite(value.sizeBytes) &&
+    value.sizeBytes >= 0
+  );
+}
+
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
@@ -150,7 +184,10 @@ export const isMessageContent = (value: unknown): value is MessageContent => {
         )
       );
     case 'local_attachment':
-      return SessionLocalAttachmentSchema.safeParse(value).success;
+      return (
+        SessionLocalAttachmentSchema.safeParse(value).success ||
+        isCanonicalRedactedLocalAttachment(value)
+      );
     case 'file':
       return (
         typeof value.fileId === 'string' &&
