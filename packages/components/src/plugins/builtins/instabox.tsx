@@ -737,7 +737,7 @@ function InstaboxMachinePanel({
             <Alert.Description>
               {t(
                 'extensions.instabox.machineDisabled',
-                'Enable InstaBox sandboxes on {{name}} under Machine Workflows to manage sandboxes.',
+                'Enable InstaBox sandboxes on {{name}} above to manage sandboxes.',
                 { name: machineName }
               )}
             </Alert.Description>

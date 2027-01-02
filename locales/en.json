@@ -238,7 +238,7 @@
   "extensions.instabox.noMachine": "Connect a machine before configuring InstaBox.",
   "extensions.instabox.machineOfflineLabel": "{{name}} (offline)",
   "extensions.instabox.machineOffline": "{{name}} is offline. Connect it to configure or manage InstaBox sandboxes.",
-  "extensions.instabox.machineDisabled": "Enable InstaBox sandboxes on {{name}} under Machine Workflows to manage sandboxes.",
+  "extensions.instabox.machineDisabled": "Enable InstaBox sandboxes on {{name}} above to manage sandboxes.",
   "extensions.instabox.idleMinutes": "Suspends after {{minutes}} min idle",
   "extensions.instabox.adoptHint": "Attach an existing sandbox by ID (m_…) or name.",
   "extensions.instabox.adoptAction": "Attach",
@@ -11115,5 +11115,16 @@
   "extensions.worktrees.detached": "(detached)",
   "extensions.worktrees.lockState.unknown": "unknown",
   "extensions.worktrees.lockState.locked": "locked",
-  "extensions.worktrees.lockState.unlocked": "unlocked"
+  "extensions.worktrees.lockState.unlocked": "unlocked",
+  "extensions.feedbackTriage.machineDisabledInSettings": "Enable Feedback Triage on {{name}} above to configure dispatch and swipe actions.",
+  "settings.plugins.machinesHeading": "Machines",
+  "settings.plugins.daemonActiveOne": "Daemon active on 1 machine",
+  "settings.plugins.daemonActiveCount": "Daemon active on {{count}} machines",
+  "settings.plugins.machinesActiveOne": "1 machine active",
+  "settings.plugins.machinesActiveCount": "{{count}} machines active",
+  "settings.plugins.pendingSetupOnMachine": "Pending setup on {{machine}}",
+  "settings.plugins.pendingSetupCount": "Pending setup on {{count}} machines",
+  "settings.plugins.noMachinesActive": "No machines active",
+  "settings.plugins.togglePluginOnMachine": "Enable {{title}} on {{machine}}",
+  "settings.plugins.machineDetailsToggle": "Details"
 }

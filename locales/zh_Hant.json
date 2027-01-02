@@ -216,7 +216,7 @@
   "extensions.instabox.noMachine": "先連接一台機器，再設定 InstaBox。",
   "extensions.instabox.machineOfflineLabel": "{{name}}（離線）",
   "extensions.instabox.machineOffline": "{{name}} 目前離線。連線後再設定或管理 InstaBox 沙盒。",
-  "extensions.instabox.machineDisabled": "請先在「機器工作流程」中為 {{name}} 啟用 InstaBox 沙盒，再管理沙盒。",
+  "extensions.instabox.machineDisabled": "請先在上方為 {{name}} 啟用 InstaBox 沙盒，再管理沙盒。",
   "extensions.instabox.idleMinutes": "閒置 {{minutes}} 分鐘後暫停",
   "extensions.instabox.adoptHint": "輸入現有沙盒的 ID（m_…）或名稱以接管。",
   "extensions.instabox.adoptAction": "接管",
@@ -11115,5 +11115,16 @@
   "extensions.worktrees.detached": "（分離 HEAD）",
   "extensions.worktrees.lockState.unknown": "未知",
   "extensions.worktrees.lockState.locked": "已鎖定",
-  "extensions.worktrees.lockState.unlocked": "未鎖定"
+  "extensions.worktrees.lockState.unlocked": "未鎖定",
+  "extensions.feedbackTriage.machineDisabledInSettings": "請先在上方為 {{name}} 啟用回饋審閱，以設定派發與滑動動作。",
+  "settings.plugins.machinesHeading": "機器",
+  "settings.plugins.daemonActiveOne": "1 台機器背景執行中",
+  "settings.plugins.daemonActiveCount": "{{count}} 台機器背景執行中",
+  "settings.plugins.machinesActiveOne": "1 台機器已啟用",
+  "settings.plugins.machinesActiveCount": "{{count}} 台機器已啟用",
+  "settings.plugins.pendingSetupOnMachine": "{{machine}} 待完成設定",
+  "settings.plugins.pendingSetupCount": "{{count}} 台機器待完成設定",
+  "settings.plugins.noMachinesActive": "尚未啟用任何機器",
+  "settings.plugins.togglePluginOnMachine": "在 {{machine}} 上啟用 {{title}}",
+  "settings.plugins.machineDetailsToggle": "詳情"
 }

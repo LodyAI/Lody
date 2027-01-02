@@ -238,7 +238,7 @@
   "extensions.instabox.noMachine": "先连接一台机器，再配置 InstaBox。",
   "extensions.instabox.machineOfflineLabel": "{{name}}（离线）",
   "extensions.instabox.machineOffline": "{{name}} 当前离线。连接后再配置或管理 InstaBox 沙盒。",
-  "extensions.instabox.machineDisabled": "先在「机器工作流」中为 {{name}} 启用 InstaBox 沙盒，再管理沙盒。",
+  "extensions.instabox.machineDisabled": "先在上方为 {{name}} 启用 InstaBox 沙盒，再管理沙盒。",
   "extensions.instabox.idleMinutes": "空闲 {{minutes}} 分钟后挂起",
   "extensions.instabox.adoptHint": "输入已有沙盒的 ID（m_…）或名称进行接管。",
   "extensions.instabox.adoptAction": "接管",
@@ -11111,5 +11111,16 @@
   "extensions.worktrees.detached": "（游离 HEAD）",
   "extensions.worktrees.lockState.unknown": "未知",
   "extensions.worktrees.lockState.locked": "已锁定",
-  "extensions.worktrees.lockState.unlocked": "未锁定"
+  "extensions.worktrees.lockState.unlocked": "未锁定",
+  "extensions.feedbackTriage.machineDisabledInSettings": "请先在上方为 {{name}} 启用反馈审阅，以配置派发与滑动动作。",
+  "settings.plugins.machinesHeading": "机器",
+  "settings.plugins.daemonActiveOne": "1 台机器后台运行中",
+  "settings.plugins.daemonActiveCount": "{{count}} 台机器后台运行中",
+  "settings.plugins.machinesActiveOne": "1 台机器已启用",
+  "settings.plugins.machinesActiveCount": "{{count}} 台机器已启用",
+  "settings.plugins.pendingSetupOnMachine": "{{machine}} 待完成设置",
+  "settings.plugins.pendingSetupCount": "{{count}} 台机器待完成设置",
+  "settings.plugins.noMachinesActive": "尚未启用任何机器",
+  "settings.plugins.togglePluginOnMachine": "在 {{machine}} 上启用 {{title}}",
+  "settings.plugins.machineDetailsToggle": "详情"
 }

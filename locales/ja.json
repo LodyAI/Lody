@@ -8377,7 +8377,7 @@
   "extensions.instabox.noMachine": "InstaBox を設定する前にマシンを接続してください。",
   "extensions.instabox.machineOfflineLabel": "{{name}}（オフライン）",
   "extensions.instabox.machineOffline": "{{name}} はオフラインです。InstaBox サンドボックスを設定・管理するには接続してください。",
-  "extensions.instabox.machineDisabled": "サンドボックスを管理するには、マシンワークフローで {{name}} の InstaBox sandboxes を有効にしてください。",
+  "extensions.instabox.machineDisabled": "サンドボックスを管理するには、上で {{name}} の InstaBox sandboxes を有効にしてください。",
   "extensions.instabox.idleMinutes": "{{minutes}} 分間アイドル後に一時停止",
   "extensions.instabox.adoptHint": "既存のサンドボックスの ID（m_…）または名前で接続します。",
   "extensions.instabox.adoptAction": "接続",
@@ -11116,5 +11116,16 @@
   "extensions.worktrees.detached": "(detached)",
   "extensions.worktrees.lockState.unknown": "不明",
   "extensions.worktrees.lockState.locked": "ロック中",
-  "extensions.worktrees.lockState.unlocked": "ロック解除"
+  "extensions.worktrees.lockState.unlocked": "ロック解除",
+  "extensions.feedbackTriage.machineDisabledInSettings": "ディスパッチとスワイプ操作を設定するには、上で {{name}} のフィードバックトリアージを有効にしてください。",
+  "settings.plugins.machinesHeading": "マシン",
+  "settings.plugins.daemonActiveOne": "1 台のマシンでデーモン稼働中",
+  "settings.plugins.daemonActiveCount": "{{count}} 台のマシンでデーモン稼働中",
+  "settings.plugins.machinesActiveOne": "1 台のマシンで有効",
+  "settings.plugins.machinesActiveCount": "{{count}} 台のマシンで有効",
+  "settings.plugins.pendingSetupOnMachine": "{{machine}} でセットアップ待ち",
+  "settings.plugins.pendingSetupCount": "{{count}} 台のマシンでセットアップ待ち",
+  "settings.plugins.noMachinesActive": "有効なマシンなし",
+  "settings.plugins.togglePluginOnMachine": "{{machine}} で {{title}} を有効にする",
+  "settings.plugins.machineDetailsToggle": "詳細"
 }

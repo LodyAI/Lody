@@ -8378,7 +8378,7 @@
   "extensions.instabox.noMachine": "Conecta una máquina antes de configurar InstaBox.",
   "extensions.instabox.machineOfflineLabel": "{{name}} (sin conexión)",
   "extensions.instabox.machineOffline": "{{name}} está sin conexión. Conéctala para configurar o administrar los sandboxes de InstaBox.",
-  "extensions.instabox.machineDisabled": "Activa InstaBox sandboxes en {{name}} desde Flujos de trabajo de máquina para administrar sandboxes.",
+  "extensions.instabox.machineDisabled": "Activa InstaBox sandboxes en {{name}} arriba para administrar sandboxes.",
   "extensions.instabox.idleMinutes": "Se suspende tras {{minutes}} min de inactividad",
   "extensions.instabox.adoptHint": "Vincula un sandbox existente por ID (m_…) o nombre.",
   "extensions.instabox.adoptAction": "Vincular",
@@ -11118,5 +11118,16 @@
   "extensions.worktrees.detached": "(desacoplada)",
   "extensions.worktrees.lockState.unknown": "desconocido",
   "extensions.worktrees.lockState.locked": "bloqueado",
-  "extensions.worktrees.lockState.unlocked": "desbloqueado"
+  "extensions.worktrees.lockState.unlocked": "desbloqueado",
+  "extensions.feedbackTriage.machineDisabledInSettings": "Activa Triaje de comentarios en {{name}} arriba para configurar el envío y las acciones de deslizamiento.",
+  "settings.plugins.machinesHeading": "Máquinas",
+  "settings.plugins.daemonActiveOne": "Daemon activo en 1 máquina",
+  "settings.plugins.daemonActiveCount": "Daemon activo en {{count}} máquinas",
+  "settings.plugins.machinesActiveOne": "1 máquina activa",
+  "settings.plugins.machinesActiveCount": "{{count}} máquinas activas",
+  "settings.plugins.pendingSetupOnMachine": "Configuración pendiente en {{machine}}",
+  "settings.plugins.pendingSetupCount": "Configuración pendiente en {{count}} máquinas",
+  "settings.plugins.noMachinesActive": "Ninguna máquina activa",
+  "settings.plugins.togglePluginOnMachine": "Activar {{title}} en {{machine}}",
+  "settings.plugins.machineDetailsToggle": "Detalles"
 }
