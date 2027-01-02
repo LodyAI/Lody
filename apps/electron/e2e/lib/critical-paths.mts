@@ -35,7 +35,7 @@ export interface CoverageGap {
   pathId: string
   format: 'roost' | 'loro'
   backend: 'mock' | 'external'
-  reason: 'unmapped' | 'not_run' | 'not_applicable' | 'failed'
+  reason: 'unmapped' | 'not_run' | 'not_applicable' | 'skipped' | 'failed'
 }
 
 export interface CoverageReport {
@@ -43,8 +43,16 @@ export interface CoverageReport {
   mappedCells: number
   coveredCells: number
   gaps: CoverageGap[]
-  specCountMismatches: Array<{ file: string; expected: number; actual: number }>
+  specCountMismatches: Array<{ file: string; expected: number; actual: number; executed: number }>
 }
+
+export type CaseOutcomeStatus =
+  | 'passed'
+  | 'failed'
+  | 'env_fault'
+  | 'not_applicable'
+  | 'skipped'
+  | 'allowed_skip'
 
 export function loadCriticalPathManifest(manifestPath: string): CriticalPathManifest {
   return JSON.parse(readFileSync(resolve(manifestPath), 'utf8')) as CriticalPathManifest
@@ -52,13 +60,11 @@ export function loadCriticalPathManifest(manifestPath: string): CriticalPathMani
 
 export function evaluateCriticalPathCoverage(params: {
   manifest: CriticalPathManifest
-  executedSpecs: Map<
-    string,
-    Array<{ title: string; status: 'passed' | 'failed' | 'env_fault' | 'not_applicable' }>
-  >
+  executedSpecs: Map<string, Array<{ title: string; status: CaseOutcomeStatus }>>
   activeBackend: 'mock' | 'external'
+  allowSkipSpecs?: ReadonlySet<string>
 }): CoverageReport {
-  const { manifest, executedSpecs, activeBackend } = params
+  const { manifest, executedSpecs, activeBackend, allowSkipSpecs } = params
   const gaps: CoverageGap[] = []
   let totalCells = 0
   let mappedCells = 0
@@ -88,6 +94,8 @@ export function evaluateCriticalPathCoverage(params: {
           gaps.push({ pathId: pathEntry.id, format, backend, reason: 'not_run' })
         } else if (match.every((r) => r.status === 'passed')) {
           coveredCells += 1
+        } else if (match.some((r) => r.status === 'skipped' || r.status === 'allowed_skip')) {
+          gaps.push({ pathId: pathEntry.id, format, backend, reason: 'skipped' })
         } else if (match.some((r) => r.status === 'not_applicable')) {
           gaps.push({ pathId: pathEntry.id, format, backend, reason: 'not_applicable' })
         } else {
@@ -101,11 +109,19 @@ export function evaluateCriticalPathCoverage(params: {
   for (const specEntry of manifest.specs) {
     const actualResults = executedSpecs.get(specEntry.file)
     if (!actualResults) continue
-    if (actualResults.length !== specEntry.expectedCases) {
+    const executed = actualResults.filter(
+      (r) => r.status === 'passed' || r.status === 'failed' || r.status === 'env_fault'
+    ).length
+    const isAllowedSkipSpec = allowSkipSpecs?.has(specEntry.file) ?? false
+    if (
+      actualResults.length !== specEntry.expectedCases ||
+      (!isAllowedSkipSpec && executed !== specEntry.expectedCases)
+    ) {
       specCountMismatches.push({
         file: specEntry.file,
         expected: specEntry.expectedCases,
-        actual: actualResults.length
+        actual: actualResults.length,
+        executed
       })
     }
   }

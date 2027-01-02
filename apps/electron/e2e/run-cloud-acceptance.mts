@@ -12,7 +12,9 @@ import {
 } from './lib/external-backend.mts'
 import {
   checkBackendLiveness,
+  checkStableInteropPrerequisites,
   checkSystemResources,
+  classifySkippedCase,
   detectElectronBuildMode,
   diffBuildArtifacts,
   snapshotBuildArtifacts
@@ -45,6 +47,7 @@ const { values } = parseArgs({
     'output-dir': { type: 'string' },
     'build-mode': { type: 'string' },
     'local-electron-dir': { type: 'string' },
+    'allow-skip': { type: 'string', multiple: true, default: [] },
     'show-window': { type: 'boolean', default: false }
   },
   strict: true
@@ -71,6 +74,7 @@ if (values.help) {
   --output-dir <path>        Override round artifact directory
   --build-mode <cloud|local> Override detected Electron build mode for preflight check
   --local-electron-dir <path> Optional local-mode Electron app dir for canonical specs
+  --allow-skip <spec>        Explicitly allow skipped cases in <spec> (repeatable; recorded verbatim in summary)
   --show-window              Show Electron windows`)
   process.exit(0)
 }
@@ -140,6 +144,7 @@ interface PlaywrightSpecResult {
   ok: boolean
   status: string
   errorMessage?: string
+  skipReasons: string[]
 }
 
 interface PlaywrightJsonReport {
@@ -148,8 +153,10 @@ interface PlaywrightJsonReport {
       title: string
       file?: string
       tests?: Array<{
+        annotations?: Array<{ type?: string; description?: string }>
         results?: Array<{
           status: string
+          annotations?: Array<{ type?: string; description?: string }>
           error?: { message?: string; stack?: string }
           errors?: Array<{ message?: string; stack?: string }>
         }>
@@ -165,23 +172,38 @@ function collectSpecs(
 ) {
   for (const suite of suites ?? []) {
     for (const spec of suite.specs ?? []) {
-      const results = (spec.tests ?? []).flatMap((t) =>
-        (t.results ?? []).map((r) => {
+      const results = (spec.tests ?? []).flatMap((t) => {
+        const testSkipReasons = (t.annotations ?? [])
+          .filter((a) => a.type === 'skip' && a.description)
+          .map((a) => a.description!)
+        return (t.results ?? []).map((r) => {
           const err = r.error ?? r.errors?.[0]
           const errorMessage = err?.stack || err?.message
+          const resultSkipReasons = (r.annotations ?? [])
+            .filter((a) => a.type === 'skip' && a.description)
+            .map((a) => a.description!)
+          const skipReasons = [...new Set([...testSkipReasons, ...resultSkipReasons])]
           return {
             ok: r.status === 'passed',
             status: r.status,
-            ...(errorMessage ? { errorMessage } : {})
+            ...(errorMessage ? { errorMessage } : {}),
+            skipReasons
           }
         })
-      )
+      })
       out.push({ title: spec.title, results })
     }
     if (suite.suites) collectSpecs(suite.suites, out)
   }
   return out
 }
+
+const allowSkipSpecs = new Set(
+  (values['allow-skip'] ?? [])
+    .flatMap((v) => v.split(','))
+    .map((s) => s.trim())
+    .filter(Boolean)
+)
 
 const manifestPath = join(__dirname, 'critical-paths.json')
 const manifest = loadCriticalPathManifest(manifestPath)
@@ -373,9 +395,12 @@ const perCase = new Map<
     caseSeed: string
     passed: number
     failed: number
+    skipped: number
+    allowedSkip: number
     notApplicable: number
     envFault: number
     total: number
+    skipReasons: string[]
     artifactDirs: string[]
     rerunCommand?: string
   }
@@ -426,7 +451,31 @@ if (runDesktop && detectedBuildMode !== 'unknown') {
     )
     writeFileSync(
       join(roundDir, 'summary.json'),
-      `${JSON.stringify({ schemaVersion: 3, roundId, roundDir, status: 'env_fault', reason: 'preflight_build_mode_mismatch', detectedBuildMode, modeMismatches, git }, null, 2)}\n`,
+      `${JSON.stringify({ schemaVersion: 3, roundId, roundDir, status: 'env_fault', reason: 'preflight_build_mode_mismatch', detectedBuildMode, modeMismatches, allowedSkips: Array.from(allowSkipSpecs), git }, null, 2)}\n`,
+      'utf8'
+    )
+    process.exit(2)
+  }
+}
+
+// Preflight 2c: fail fast before running if stable-interop prerequisites are missing (unless explicitly allowed).
+if (
+  runDesktop &&
+  desktopSpecs.includes('main-desktop-cloud-stable-interop.spec.ts') &&
+  !allowSkipSpecs.has('main-desktop-cloud-stable-interop.spec.ts')
+) {
+  const stableCheck = checkStableInteropPrerequisites(process.env)
+  if (!stableCheck.ok) {
+    console.error(
+      '[acceptance] Preflight stable-interop check failed (refusing to silently skip 8/12 cases). Missing:',
+      JSON.stringify(stableCheck.missing)
+    )
+    console.error(
+      `[acceptance] Build stable artifacts under LODY_STABLE_WORKTREE_DIR=${stableCheck.stableRoot} or pass --allow-skip main-desktop-cloud-stable-interop.spec.ts`
+    )
+    writeFileSync(
+      join(roundDir, 'summary.json'),
+      `${JSON.stringify({ schemaVersion: 3, roundId, roundDir, status: 'env_fault', reason: 'preflight_stable_interop_missing', stableCheck, allowedSkips: Array.from(allowSkipSpecs), git }, null, 2)}\n`,
       'utf8'
     )
     process.exit(2)
@@ -518,9 +567,12 @@ if (runDesktop) {
             caseSeed: deriveCaseSeed(seed, spec.title),
             passed: 0,
             failed: 0,
+            skipped: 0,
+            allowedSkip: 0,
             notApplicable: 0,
             envFault: 0,
             total: 0,
+            skipReasons: [],
             artifactDirs: []
           }
           entry.total += 1
@@ -545,15 +597,29 @@ if (runDesktop) {
           const allOk = spec.results.length > 0 && spec.results.every((r) => r.ok)
           const allSkipped =
             spec.results.length > 0 && spec.results.every((r) => r.status === 'skipped')
+          const caseSkipReasons = [...new Set(spec.results.flatMap((r) => r.skipReasons ?? []))]
+          for (const reason of caseSkipReasons) {
+            if (!entry.skipReasons.includes(reason)) entry.skipReasons.push(reason)
+          }
+          const skipClass = classifySkippedCase({
+            specFile: currentSpec,
+            hasNotApplicableMarker: caseNotApplicable,
+            allSkipped,
+            allowSkipSpecs
+          })
           if (caseEnvFault || diagnosisEnvFault) {
             entry.envFault += 1
             entry.artifactDirs.push(caseDir)
             sawCaseEnvFault = true
             proc.status = 'env_fault'
             envFaultReason ??= diagnosisEnvFault ?? `backend_env_fault_in_case:${spec.title}`
-          } else if (caseNotApplicable || allSkipped) {
+          } else if (skipClass === 'not_applicable') {
             entry.notApplicable += 1
-            if (caseNotApplicable) entry.artifactDirs.push(caseDir)
+            entry.artifactDirs.push(caseDir)
+          } else if (skipClass === 'allowed_skip') {
+            entry.allowedSkip += 1
+          } else if (skipClass === 'skipped') {
+            entry.skipped += 1
           } else if (allOk) {
             entry.passed += 1
           } else {
@@ -647,17 +713,47 @@ const cases = Array.from(perCase.values()).map((c) => ({
     ? 'env_fault'
     : c.failed > 0
       ? 'failed'
-      : c.notApplicable > 0 && c.passed === 0
-        ? 'not_applicable'
-        : c.passed === c.total
-          ? 'passed'
-          : 'failed') as 'passed' | 'failed' | 'env_fault' | 'not_applicable'
+      : c.skipped > 0
+        ? 'skipped'
+        : c.allowedSkip > 0 && c.passed === 0
+          ? 'allowed_skip'
+          : c.notApplicable > 0 && c.passed === 0
+            ? 'not_applicable'
+            : c.passed === c.total
+              ? 'passed'
+              : 'failed') as
+    | 'passed'
+    | 'failed'
+    | 'env_fault'
+    | 'not_applicable'
+    | 'skipped'
+    | 'allowed_skip'
 }))
+
+const untested = cases
+  .filter((c) => c.skipped > 0 || c.allowedSkip > 0 || c.notApplicable > 0)
+  .map((c) => ({
+    specFile: c.specFile,
+    title: c.title,
+    status: c.status,
+    count: c.skipped + c.allowedSkip + c.notApplicable,
+    allowed: c.skipped === 0 && (c.allowedSkip > 0 || c.notApplicable > 0),
+    reason:
+      c.skipReasons.length > 0
+        ? c.skipReasons.join('; ')
+        : c.status === 'not_applicable'
+          ? 'marked not-applicable.json'
+          : 'skipped without explicit reason'
+  }))
+const untestedTotalCount = untested.reduce((sum, u) => sum + u.count, 0)
 
 // Evaluate critical-path coverage and spec case-count integrity (when not filtered by --grep).
 const executedSpecs = new Map<
   string,
-  Array<{ title: string; status: 'passed' | 'failed' | 'env_fault' | 'not_applicable' }>
+  Array<{
+    title: string
+    status: 'passed' | 'failed' | 'env_fault' | 'not_applicable' | 'skipped' | 'allowed_skip'
+  }>
 >()
 for (const c of cases) {
   const list = executedSpecs.get(c.specFile) ?? []
@@ -668,7 +764,8 @@ const coverage = runDesktop
   ? evaluateCriticalPathCoverage({
       manifest,
       executedSpecs,
-      activeBackend: backend
+      activeBackend: backend,
+      allowSkipSpecs
     })
   : null
 const countMismatches = runDesktop && !values.grep ? (coverage?.specCountMismatches ?? []) : []
@@ -679,9 +776,11 @@ if (countMismatches.length > 0) {
   )
 }
 
+const anyUnregisteredSkip = cases.some((c) => c.status === 'skipped')
 const anyStepFailed = steps.some((s) => s.status === 'failed')
 const anyFailed =
   cases.some((c) => c.status === 'failed') ||
+  anyUnregisteredSkip ||
   countMismatches.length > 0 ||
   anyStepFailed ||
   (!envFaultReason && runResults.some((r) => r.exitCode !== 0))
@@ -700,6 +799,7 @@ const summary = {
   repeat,
   spec: specPath,
   grep: values.grep ?? null,
+  allowedSkips: Array.from(allowSkipSpecs),
   git,
   binaries: { appServerBin, rustCliBin, scriptedAcpBin, electronDir },
   cargoTargetDir,
@@ -712,6 +812,8 @@ const summary = {
   steps,
   coverage,
   countMismatches,
+  untested,
+  untestedTotalCount,
   environment: collectEnvironmentInfo({ seed, backend, suite }),
   status: overallStatus,
   cases,
@@ -732,11 +834,17 @@ if (cases.length > 0) {
       case: c.title,
       seed: c.caseSeed,
       passed: `${c.passed}/${c.total}`,
+      skipped: c.skipped,
+      allowedSkip: c.allowedSkip,
       notApplicable: c.notApplicable,
       envFault: c.envFault,
       status: c.status
     }))
   )
+}
+if (untested.length > 0) {
+  console.log(`\n[acceptance] Untested / Skipped (${untestedTotalCount} total):`)
+  console.table(untested)
 }
 if (coverage) {
   console.log(
@@ -747,6 +855,14 @@ for (const c of cases) {
   if (c.status === 'failed' && c.rerunCommand) {
     console.error(`[acceptance] FAILED: ${c.specFile} :: ${c.title}`)
     console.error(`[acceptance]   Rerun: ${c.rerunCommand}`)
+  } else if (c.status === 'skipped') {
+    console.error(
+      `[acceptance] UNTESTED (FAIL): ${c.specFile} :: ${c.title} (${c.skipReasons.join('; ') || 'unregistered skip'})`
+    )
+  } else if (c.status === 'allowed_skip') {
+    console.error(
+      `[acceptance] ALLOWED_SKIP: ${c.specFile} :: ${c.title} (${c.skipReasons.join('; ') || 'allowed by --allow-skip'})`
+    )
   } else if (c.status === 'not_applicable') {
     console.error(
       `[acceptance] NOT_APPLICABLE: ${c.specFile} :: ${c.title} (not counted as pass or failure)`

@@ -1,5 +1,5 @@
 import { channel } from 'node:diagnostics_channel'
-import { existsSync, readdirSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs'
 import { appendFile, cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { dirname, join, resolve } from 'node:path'
@@ -11,7 +11,8 @@ import {
   type Page
 } from '../../../e2e/node_modules/@playwright/test'
 import { getCaseRng, resolveLocalCliHostEnv, selectProject } from './lib/host-endpoint.mts'
-import { closeDesktopApp } from './lib/cloud-fixture.mts'
+import { archiveDesktopFailureBundle, closeDesktopApp } from './lib/cloud-fixture.mts'
+import { caseSlug } from './lib/rng.mts'
 
 const electronDir = resolve(__dirname, '..')
 const repoRoot = resolve(electronDir, '../..')
@@ -591,30 +592,59 @@ async function createHarness() {
       await expect(streamLocator).toBeVisible({ timeout: 30000 })
       await expect(p.locator(VISIBLE_COMPOSER_SELECTOR).first()).toBeEditable({ timeout: 20000 })
     },
-    async saveArtifacts(prefix: string) {
-      for (const [index, win] of (app?.windows() ?? []).entries()) {
-        await win
-          .screenshot({ path: test.info().outputPath(`${prefix}-${index}.png`), timeout: 5000 })
-          .catch(() => undefined)
+    async saveArtifacts(
+      prefix: string,
+      opts?: { error?: unknown; progress?: Record<string, unknown> }
+    ) {
+      let lastQueueRows: QueueRowMatch[] = []
+      if (page) {
+        lastQueueRows = await Promise.race([
+          readQueueRows(page).catch(() => []),
+          new Promise<QueueRowMatch[]>((r) => setTimeout(() => r([]), 2000))
+        ])
       }
-      if (existsSync(join(dataDir, 'logs'))) {
-        await cp(join(dataDir, 'logs'), test.info().outputPath('logs'), {
-          recursive: true
-        }).catch(() => undefined)
-      }
-      if (existsSync(consoleLogPath)) {
-        await cp(consoleLogPath, test.info().outputPath('console.log')).catch(() => undefined)
-      }
+      const lastAcpEvents = (await readAcpEvents(server.acpEventLogPath).catch(() => [])).slice(-30)
+      await archiveDesktopFailureBundle({
+        testInfo: test.info(),
+        specFile: 'main-desktop-cloud-queue-drain.spec.ts',
+        prefix,
+        error: opts?.error,
+        app,
+        dataDir,
+        profileDir,
+        consoleLogPath,
+        acpEventLogPath: server.acpEventLogPath,
+        pageErrors,
+        reactErrors,
+        electronDir,
+        repoRoot,
+        appServerBin,
+        rustCliBin,
+        scriptedAcpBin,
+        ports: { convex: Number(new URL(url).port) || 0 },
+        timeoutMs: 12_000,
+        extraPageState: {
+          progress: opts?.progress ?? null,
+          lastQueueRows,
+          lastAcpEvents
+        }
+      })
     },
-    async dispose(failed: boolean) {
+    async dispose(failed: boolean, saveIfAborted?: () => Promise<void>) {
       requests.unsubscribe(observe)
+      const timedOutOrFailed =
+        failed ||
+        (test.info().status !== undefined && test.info().status !== test.info().expectedStatus)
+      if (timedOutOrFailed && saveIfAborted) {
+        await saveIfAborted().catch(() => undefined)
+      }
       if (app) {
         await closeDesktopApp(app).catch(() => undefined)
       }
       await box.close().catch(() => undefined)
-      if (!failed && process.env.LODY_E2E_KEEP_TMP !== '1') {
+      if (!timedOutOrFailed && process.env.LODY_E2E_KEEP_TMP !== '1') {
         await rm(tmpRoot, { recursive: true, force: true }).catch(() => undefined)
-      } else if (failed) {
+      } else if (timedOutOrFailed) {
         console.log('[queue-drain] preserved temp root:', tmpRoot)
       }
     }
@@ -625,7 +655,70 @@ async function createHarness() {
 async function runQueueDrainForFormat(format: SessionFormat): Promise<void> {
   const h = await createHarness()
   let failed = false
+  let artifactsSaved = false
   const results: DrainRoundResult[] = []
+  const repeatLabel = process.env.LODY_ACCEPTANCE_REPEAT_INDEX?.trim() || '1'
+  const artifactBase = process.env.LODY_ACCEPTANCE_ROUND_DIR?.trim() || test.info().outputDir
+  const progressDir = join(artifactBase, `${caseSlug(test.info().title)}-r${repeatLabel}`)
+  const progress: {
+    format: SessionFormat
+    startedAt: string
+    currentPattern: string
+    currentRound: number
+    currentSessionId: string | null
+    roundStartedAtMs: number | null
+    completedRounds: Array<{
+      pattern: string
+      round: number
+      sessionId: string
+      durationMs: number
+    }>
+  } = {
+    format,
+    startedAt: new Date().toISOString(),
+    currentPattern: 'init',
+    currentRound: 0,
+    currentSessionId: null,
+    roundStartedAtMs: null,
+    completedRounds: []
+  }
+  const flushProgress = () => {
+    try {
+      mkdirSync(progressDir, { recursive: true })
+      writeFileSync(
+        join(progressDir, 'queue-drain-progress.json'),
+        `${JSON.stringify(progress, null, 2)}\n`,
+        'utf8'
+      )
+    } catch {
+      // Best-effort snapshot so even a hard Playwright timeout preserves progress.
+    }
+  }
+  const markRoundStart = (pattern: string, round: number, sessionId: string) => {
+    progress.currentPattern = pattern
+    progress.currentRound = round
+    progress.currentSessionId = sessionId
+    progress.roundStartedAtMs = Date.now()
+    flushProgress()
+  }
+  const markRoundEnd = (pattern: string, round: number, sessionId: string) => {
+    if (progress.roundStartedAtMs !== null) {
+      progress.completedRounds.push({
+        pattern,
+        round,
+        sessionId,
+        durationMs: Date.now() - progress.roundStartedAtMs
+      })
+      progress.roundStartedAtMs = null
+      flushProgress()
+    }
+  }
+  const saveOnce = async (prefix: string, error?: unknown) => {
+    if (artifactsSaved) return
+    artifactsSaved = true
+    flushProgress()
+    await h.saveArtifacts(prefix, { error, progress })
+  }
 
   try {
     const { projectName } = await h.signInAndSetup()
@@ -653,6 +746,7 @@ async function runQueueDrainForFormat(format: SessionFormat): Promise<void> {
       const rel = `qdrel-${getCaseRng(test.info()).uuid().slice(0, 6)}`
 
       await h.navigateToSession(sid)
+      markRoundStart('stop_then_queue_drain', round, sid)
 
       // Step 1: Send held message & click Stop (empty queue).
       await composer.fill(`[MARK:${stopTok}] [SCRIPTED:HOLD:${stopHold}]`)
@@ -720,6 +814,7 @@ async function runQueueDrainForFormat(format: SessionFormat): Promise<void> {
           }
         }
       })
+      markRoundEnd('stop_then_queue_drain', round, sid)
     }
 
     // Pattern B1: Queue 2 while running -> wait until both input/submit RPCs succeed -> Stop ->
@@ -732,6 +827,7 @@ async function runQueueDrainForFormat(format: SessionFormat): Promise<void> {
       const hold = join(h.tmpRoot, `qp-hold-${getCaseRng(test.info()).uuid()}`)
 
       await h.navigateToSession(sid)
+      markRoundStart('queue_two_stop_resume', round, sid)
       await composer.fill(`[MARK:${p0Tok}] [SCRIPTED:HOLD:${hold}]`)
       await expect(sendBtn).toBeEnabled({ timeout: 20000 })
       await sendBtn.click()
@@ -839,6 +935,7 @@ async function runQueueDrainForFormat(format: SessionFormat): Promise<void> {
 
       // Clean up p2 by removing it from the queue so next round starts clean.
       await cleanupPausedQueueRows(p)
+      markRoundEnd('queue_two_stop_resume', round, sid)
     }
 
     // Pattern B2: Queue 2 while running -> click Stop immediately on optimistic DOM while
@@ -852,6 +949,7 @@ async function runQueueDrainForFormat(format: SessionFormat): Promise<void> {
       const hold = join(h.tmpRoot, `qpr-hold-${getCaseRng(test.info()).uuid()}`)
 
       await h.navigateToSession(sid)
+      markRoundStart('queue_two_stop_racing_submit', round, sid)
       await composer.fill(`[MARK:${p0Tok}] [SCRIPTED:HOLD:${hold}]`)
       await expect(sendBtn).toBeEnabled({ timeout: 20000 })
       await sendBtn.click()
@@ -924,6 +1022,7 @@ async function runQueueDrainForFormat(format: SessionFormat): Promise<void> {
       })
 
       await cleanupPausedQueueRows(p)
+      markRoundEnd('queue_two_stop_racing_submit', round, sid)
     }
 
     // Pattern C: Exact soak Op 3 (Stop) -> switch away & back -> Op 4 (send q1, queue q2, wait 400ms, release q1).
@@ -938,6 +1037,7 @@ async function runQueueDrainForFormat(format: SessionFormat): Promise<void> {
       const rel = `screl-${getCaseRng(test.info()).uuid().slice(0, 6)}`
 
       await h.navigateToSession(sid)
+      markRoundStart('soak_exact_400ms_race', round, sid)
       await composer.fill(`[MARK:${stopTok}] [SCRIPTED:HOLD:${stopHold}]`)
       await expect(sendBtn).toBeEnabled({ timeout: 20000 })
       await sendBtn.click()
@@ -992,6 +1092,7 @@ async function runQueueDrainForFormat(format: SessionFormat): Promise<void> {
           }
         }
       })
+      markRoundEnd('soak_exact_400ms_race', round, sid)
     }
     console.log(`[queue-drain-summary-${format}]`, JSON.stringify(results, null, 2))
     await writeFile(
@@ -1069,10 +1170,10 @@ async function runQueueDrainForFormat(format: SessionFormat): Promise<void> {
     expect(h.reactErrors).toEqual([])
   } catch (err) {
     failed = true
-    await h.saveArtifacts(`failure-queue-drain-${format}`)
+    await saveOnce(`failure-queue-drain-${format}`, err)
     throw err
   } finally {
-    await h.dispose(failed)
+    await h.dispose(failed, () => saveOnce(`timeout-queue-drain-${format}`))
   }
 }
 

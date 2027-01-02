@@ -245,11 +245,14 @@ export interface DesktopFailureBundleOptions {
   backend?: AcceptanceBackendMode
   roundSeed?: string
   extraPageState?: Record<string, unknown>
+  /** Hard time budget (ms) for archiving so teardown cannot exceed Playwright's limit. */
+  timeoutMs?: number
 }
 
 export async function archiveDesktopFailureBundle(
   opts: DesktopFailureBundleOptions
 ): Promise<string> {
+  const timeoutMs = opts.timeoutMs ?? 12_000
   const electronDir = resolve(
     opts.electronDir ?? process.env.LODY_E2E_APP_DIR ?? join(__dirname, '../..')
   )
@@ -305,123 +308,12 @@ export async function archiveDesktopFailureBundle(
     electronDir,
     commit: git.commit
   })
-  await writeFile(join(artifactDir, 'repro.txt'), `${rerunCommand}\n`, 'utf8')
 
-  const windowStates: Array<Record<string, unknown>> = []
-  for (const [index, win] of (opts.app?.windows() ?? []).entries()) {
-    await win
-      .screenshot({ path: join(artifactDir, `${opts.prefix}-${index}.png`), timeout: 5000 })
-      .catch(() => undefined)
-    const html = await win.content().catch(() => '')
-    if (html) {
-      await writeFile(
-        join(artifactDir, `${opts.prefix}-${index}-dom.html`),
-        redactText(html),
-        'utf8'
-      ).catch(() => undefined)
-    }
-    const text = await win
-      .locator('body')
-      .innerText({ timeout: 3000 })
-      .catch(() => '')
-    if (text) {
-      await writeFile(
-        join(artifactDir, `${opts.prefix}-${index}-text.txt`),
-        redactText(text),
-        'utf8'
-      ).catch(() => undefined)
-    }
-    const snap = await win
-      .evaluate(() => {
-        const composer = document.querySelector('#chat-prompt, [data-keyboard-nav="composer"]')
-        const composerValue =
-          composer instanceof HTMLInputElement || composer instanceof HTMLTextAreaElement
-            ? composer.value
-            : (composer?.textContent ?? null)
-        const composerDisabled =
-          composer instanceof HTMLInputElement || composer instanceof HTMLTextAreaElement
-            ? composer.disabled
-            : composer?.getAttribute('aria-disabled')
-        const sendBtn = document.querySelector('[data-testid="composer-send"]')
-        const sendDisabled = sendBtn instanceof HTMLButtonElement ? sendBtn.disabled : null
-        const bridge = (window as unknown as { __LODY_E2E_BRIDGE__?: { getState?: () => unknown } })
-          .__LODY_E2E_BRIDGE__
-        return {
-          url: window.location.href,
-          composerValue,
-          composerDisabled,
-          sendDisabled,
-          toasts: Array.from(document.querySelectorAll('[data-sonner-toast], [role="status"]')).map(
-            (el) => (el.textContent ?? '').slice(0, 300)
-          ),
-          bridgeState: bridge?.getState?.() ?? null
-        }
-      })
-      .catch((err) => ({ evalError: err instanceof Error ? err.message : String(err) }))
-    windowStates.push({ index, ...snap })
-  }
-
-  await writeFile(
-    join(artifactDir, 'page-state.json'),
-    `${JSON.stringify(
-      redactValue({ windows: windowStates, extra: opts.extraPageState ?? null }),
-      null,
-      2
-    )}\n`,
-    'utf8'
-  ).catch(() => undefined)
-
-  await copyLogsRedacted(join(opts.dataDir, 'logs'), join(artifactDir, 'logs'))
-  await copyLogsRedacted(join(opts.profileDir, 'logs'), join(artifactDir, 'main-process-logs'))
-  if (opts.remoteDataDir) {
-    await copyLogsRedacted(
-      join(opts.remoteDataDir, 'logs'),
-      join(artifactDir, 'remote-daemon-logs')
-    )
-  }
-  if (existsSync(opts.consoleLogPath)) {
-    const raw = await readFile(opts.consoleLogPath, 'utf8').catch(() => '')
-    await writeFile(join(artifactDir, 'console.log'), redactText(raw), 'utf8').catch(
-      () => undefined
-    )
-  }
-  await writeFile(
-    join(artifactDir, 'page-errors.json'),
-    `${JSON.stringify(
-      {
-        pageErrors: (opts.pageErrors ?? []).map(redactText),
-        reactErrors: (opts.reactErrors ?? []).map(redactText)
-      },
-      null,
-      2
-    )}\n`,
-    'utf8'
+  // Flush fast, high-signal artifacts BEFORE slow screenshots/log copies so a hard timeout
+  // still leaves actionable evidence on disk.
+  await writeFile(join(artifactDir, 'repro.txt'), `${rerunCommand}\n`, 'utf8').catch(
+    () => undefined
   )
-
-  let acpRaw: Record<string, unknown>[] = []
-  if (opts.acpEventLogPath && existsSync(opts.acpEventLogPath)) {
-    const raw = await readFile(opts.acpEventLogPath, 'utf8').catch(() => '')
-    await writeFile(join(artifactDir, 'acp-events.jsonl'), redactText(raw), 'utf8').catch(
-      () => undefined
-    )
-    acpRaw = raw
-      .split('\n')
-      .filter(Boolean)
-      .flatMap((line) => {
-        try {
-          return [JSON.parse(line) as Record<string, unknown>]
-        } catch {
-          return []
-        }
-      })
-  }
-  if (opts.backendLogPath && existsSync(opts.backendLogPath)) {
-    const raw = await readFile(opts.backendLogPath, 'utf8').catch(() => '')
-    await writeFile(join(artifactDir, 'backend.log'), redactText(raw), 'utf8').catch(
-      () => undefined
-    )
-  }
-
   const envInfo = collectEnvironmentInfo({
     roundSeed,
     caseSeed,
@@ -437,42 +329,192 @@ export async function archiveDesktopFailureBundle(
     join(artifactDir, 'environment.json'),
     `${JSON.stringify(envInfo, null, 2)}\n`,
     'utf8'
-  )
+  ).catch(() => undefined)
+  if (opts.extraPageState) {
+    await writeFile(
+      join(artifactDir, 'page-state.json'),
+      `${JSON.stringify(redactValue({ windows: [], extra: opts.extraPageState }), null, 2)}\n`,
+      'utf8'
+    ).catch(() => undefined)
+  }
 
-  const daemonLines = await readJsonlFiles(join(opts.dataDir, 'logs'), /^daemon-.*\.jsonl$/)
-  const remoteDaemonLines = opts.remoteDataDir
-    ? await readJsonlFiles(join(opts.remoteDataDir, 'logs'), /^daemon-.*\.jsonl$/)
-    : []
-  const { events, diagnosis } = buildMergedTimeline({
-    uiEvents: [],
-    daemonLines,
-    remoteDaemonLines,
-    acpEvents: acpRaw,
-    proxyRequests: [],
-    faultEvents: [],
-    backendEvents: [],
-    failureError
+  let archiveTimedOut = false
+  let capTimer: ReturnType<typeof setTimeout> | undefined
+  const deadlinePromise = new Promise<'timeout'>((resolveCap) => {
+    capTimer = setTimeout(() => {
+      archiveTimedOut = true
+      resolveCap('timeout')
+    }, timeoutMs)
   })
-  await writeFile(
-    join(artifactDir, 'timeline.jsonl'),
-    `${events.map((e) => JSON.stringify(redactValue(e))).join('\n')}${events.length ? '\n' : ''}`,
-    'utf8'
-  )
-  await writeFile(
-    join(artifactDir, 'diagnosis.json'),
-    `${JSON.stringify(redactValue(diagnosis), null, 2)}\n`,
-    'utf8'
-  )
-  await writeFile(
-    join(artifactDir, 'diagnosis.md'),
-    redactText(renderDiagnosisMarkdown(diagnosis, rerunCommand)),
-    'utf8'
-  )
 
-  console.error(`\n[acceptance-failure] ${caseName}`)
-  console.error(`[acceptance-failure] Artifacts: ${artifactDir}`)
-  console.error(`[acceptance-failure] Diagnosis: ${diagnosis.summary}`)
-  console.error(`[acceptance-failure] Rerun: ${rerunCommand}\n`)
+  const collectFullBundle = async () => {
+    let acpRaw: Record<string, unknown>[] = []
+    if (opts.acpEventLogPath && existsSync(opts.acpEventLogPath)) {
+      const raw = await readFile(opts.acpEventLogPath, 'utf8').catch(() => '')
+      await writeFile(join(artifactDir, 'acp-events.jsonl'), redactText(raw), 'utf8').catch(
+        () => undefined
+      )
+      acpRaw = raw
+        .split('\n')
+        .filter(Boolean)
+        .flatMap((line) => {
+          try {
+            return [JSON.parse(line) as Record<string, unknown>]
+          } catch {
+            return []
+          }
+        })
+    }
+
+    const windowStates: Array<Record<string, unknown>> = []
+    for (const [index, win] of (opts.app?.windows() ?? []).entries()) {
+      await win
+        .screenshot({ path: join(artifactDir, `${opts.prefix}-${index}.png`), timeout: 3000 })
+        .catch(() => undefined)
+      const html = await win.content().catch(() => '')
+      if (html) {
+        await writeFile(
+          join(artifactDir, `${opts.prefix}-${index}-dom.html`),
+          redactText(html),
+          'utf8'
+        ).catch(() => undefined)
+      }
+      const text = await win
+        .locator('body')
+        .innerText({ timeout: 2000 })
+        .catch(() => '')
+      if (text) {
+        await writeFile(
+          join(artifactDir, `${opts.prefix}-${index}-text.txt`),
+          redactText(text),
+          'utf8'
+        ).catch(() => undefined)
+      }
+      const snap = await win
+        .evaluate(() => {
+          const composer = document.querySelector('#chat-prompt, [data-keyboard-nav="composer"]')
+          const composerValue =
+            composer instanceof HTMLInputElement || composer instanceof HTMLTextAreaElement
+              ? composer.value
+              : (composer?.textContent ?? null)
+          const composerDisabled =
+            composer instanceof HTMLInputElement || composer instanceof HTMLTextAreaElement
+              ? composer.disabled
+              : composer?.getAttribute('aria-disabled')
+          const sendBtn = document.querySelector('[data-testid="composer-send"]')
+          const sendDisabled = sendBtn instanceof HTMLButtonElement ? sendBtn.disabled : null
+          const bridge = (
+            window as unknown as { __LODY_E2E_BRIDGE__?: { getState?: () => unknown } }
+          ).__LODY_E2E_BRIDGE__
+          return {
+            url: window.location.href,
+            composerValue,
+            composerDisabled,
+            sendDisabled,
+            toasts: Array.from(
+              document.querySelectorAll('[data-sonner-toast], [role="status"]')
+            ).map((el) => (el.textContent ?? '').slice(0, 300)),
+            bridgeState: bridge?.getState?.() ?? null
+          }
+        })
+        .catch((err) => ({ evalError: err instanceof Error ? err.message : String(err) }))
+      windowStates.push({ index, ...snap })
+    }
+
+    await writeFile(
+      join(artifactDir, 'page-state.json'),
+      `${JSON.stringify(
+        redactValue({ windows: windowStates, extra: opts.extraPageState ?? null }),
+        null,
+        2
+      )}\n`,
+      'utf8'
+    ).catch(() => undefined)
+
+    await copyLogsRedacted(join(opts.dataDir, 'logs'), join(artifactDir, 'logs'))
+    await copyLogsRedacted(join(opts.profileDir, 'logs'), join(artifactDir, 'main-process-logs'))
+    if (opts.remoteDataDir) {
+      await copyLogsRedacted(
+        join(opts.remoteDataDir, 'logs'),
+        join(artifactDir, 'remote-daemon-logs')
+      )
+    }
+    if (existsSync(opts.consoleLogPath)) {
+      const raw = await readFile(opts.consoleLogPath, 'utf8').catch(() => '')
+      await writeFile(join(artifactDir, 'console.log'), redactText(raw), 'utf8').catch(
+        () => undefined
+      )
+    }
+    await writeFile(
+      join(artifactDir, 'page-errors.json'),
+      `${JSON.stringify(
+        {
+          pageErrors: (opts.pageErrors ?? []).map(redactText),
+          reactErrors: (opts.reactErrors ?? []).map(redactText)
+        },
+        null,
+        2
+      )}\n`,
+      'utf8'
+    ).catch(() => undefined)
+    if (opts.backendLogPath && existsSync(opts.backendLogPath)) {
+      const raw = await readFile(opts.backendLogPath, 'utf8').catch(() => '')
+      await writeFile(join(artifactDir, 'backend.log'), redactText(raw), 'utf8').catch(
+        () => undefined
+      )
+    }
+
+    const daemonLines = await readJsonlFiles(join(opts.dataDir, 'logs'), /^daemon-.*\.jsonl$/)
+    const remoteDaemonLines = opts.remoteDataDir
+      ? await readJsonlFiles(join(opts.remoteDataDir, 'logs'), /^daemon-.*\.jsonl$/)
+      : []
+    const { events, diagnosis } = buildMergedTimeline({
+      uiEvents: [],
+      daemonLines,
+      remoteDaemonLines,
+      acpEvents: acpRaw,
+      proxyRequests: [],
+      faultEvents: [],
+      backendEvents: [],
+      failureError
+    })
+    await writeFile(
+      join(artifactDir, 'timeline.jsonl'),
+      `${events.map((e) => JSON.stringify(redactValue(e))).join('\n')}${events.length ? '\n' : ''}`,
+      'utf8'
+    ).catch(() => undefined)
+    await writeFile(
+      join(artifactDir, 'diagnosis.json'),
+      `${JSON.stringify(redactValue(diagnosis), null, 2)}\n`,
+      'utf8'
+    ).catch(() => undefined)
+    await writeFile(
+      join(artifactDir, 'diagnosis.md'),
+      redactText(renderDiagnosisMarkdown(diagnosis, rerunCommand)),
+      'utf8'
+    ).catch(() => undefined)
+
+    console.error(`\n[acceptance-failure] ${caseName}`)
+    console.error(`[acceptance-failure] Artifacts: ${artifactDir}`)
+    console.error(`[acceptance-failure] Diagnosis: ${diagnosis.summary}`)
+    console.error(`[acceptance-failure] Rerun: ${rerunCommand}\n`)
+  }
+
+  try {
+    await Promise.race([collectFullBundle(), deadlinePromise])
+  } finally {
+    if (capTimer) clearTimeout(capTimer)
+  }
+
+  if (archiveTimedOut) {
+    const partialNote = `# Failure Diagnosis (Archive Timed Out After ${timeoutMs}ms)\n\n- Case: ${caseName}\n- Error: ${redactText(failureError ?? 'unknown')}\n- Note: Partial artifacts (repro.txt, environment.json, page-state.json if available) were flushed before deadline.\n\n## Repro Command\n\n\`\`\`bash\n${rerunCommand}\n\`\`\`\n`
+    if (!existsSync(join(artifactDir, 'diagnosis.md'))) {
+      await writeFile(join(artifactDir, 'diagnosis.md'), partialNote, 'utf8').catch(() => undefined)
+    }
+    console.error(
+      `[acceptance-failure] Archive timed out after ${timeoutMs}ms; partial artifacts at ${artifactDir}`
+    )
+  }
   return artifactDir
 }
 
