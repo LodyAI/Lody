@@ -19,6 +19,7 @@ import { readPidFileRecord, stopDaemonProcess } from './daemon-shared';
 import { Command } from 'commander';
 import {
   describeDaemonAutostart,
+  extractAutostartLingerWarning,
   registerDaemonAutostart,
   runInstallCommand,
 } from './daemon-autostart';
@@ -319,6 +320,7 @@ export async function installManagedDaemon(
     let shimPath: string | null = null;
     let pathHint: string | undefined;
     let autostart = 'not registered';
+    let autostartLingerWarning: string | null = null;
     try {
       const shim = await installCommandShim(service, { noModifyPath: options.noModifyPath });
       if (shim.status === 'installed') {
@@ -383,7 +385,11 @@ export async function installManagedDaemon(
     }
     if (options.autostart) {
       try {
-        console.log(await registerDaemonAutostart({ service, dataDir: getLodyDataDir() }));
+        const registered = await registerDaemonAutostart({ service, dataDir: getLodyDataDir() });
+        if (typeof registered === 'string') {
+          autostartLingerWarning = extractAutostartLingerWarning(registered);
+          console.log(registered.split('\n')[0] ?? registered);
+        }
         autostart = describeDaemonAutostart({ service, dataDir: getLodyDataDir() });
       } catch {
         console.warn(
@@ -429,6 +435,7 @@ export async function installManagedDaemon(
         `  Command:   ${shimPath ?? `"${service}" (no lody command shim)`}`,
         `  Data:      ${getLodyDataDir()}`,
         `  Autostart: ${autostart}`,
+        ...(autostartLingerWarning ? [`  Warning:   ${autostartLingerWarning}`] : []),
         `To uninstall: ${commandLabel} uninstall  (keeps your data; add --purge to delete it)`,
       ].join('\n')
     );

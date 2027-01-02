@@ -1,4 +1,7 @@
-use lody_entry::{DaemonRunMetadata, probe_live_daemon, send_unix_http};
+use lody_entry::{
+    DaemonRunMetadata, daemon_autostart::inspect_current_host_linux_linger, probe_live_daemon,
+    send_unix_http,
+};
 use lody_env::AppServerEnv;
 use lody_ports::ClockPort;
 use lody_telemetry::{
@@ -228,6 +231,8 @@ fn collect_doctor_report(data_dir: &Path, app_env: &AppServerEnv, clock: &dyn Cl
 
     let logs = inspect_daemon_logs(&data_dir.join("logs"));
     let sync_logs = inspect_sync_logs(&data_dir.join("sync-logs"), now_ms);
+    let systemd_linger = inspect_current_host_linux_linger(data_dir)
+        .map(|(status, warning)| json!({ "status": status, "warning": warning }));
 
     let online = probe.reachable || daemon_meta_live.is_some();
     let status = if online { "online" } else { "offline" };
@@ -266,6 +271,7 @@ fn collect_doctor_report(data_dir: &Path, app_env: &AppServerEnv, clock: &dyn Cl
         "workspaces": workspaces,
         "cloud": cloud,
         "e2ee": e2ee,
+        "systemdLinger": systemd_linger,
         "logs": logs,
         "syncLogs": sync_logs,
     })
@@ -1190,6 +1196,15 @@ fn print_human_report(report: &Value) {
 
     if let Some(proc_info) = report.get("process") {
         println!("{}", format_human_process_line(proc_info));
+    }
+
+    if let Some(linger) = report.get("systemdLinger").filter(|v| !v.is_null()) {
+        if let Some(st) = linger.get("status").and_then(Value::as_str) {
+            println!("Systemd user linger: {st}");
+        }
+        if let Some(warning) = linger.get("warning").and_then(Value::as_str) {
+            println!("  WARNING: {warning}");
+        }
     }
 
     if let Some(locks) = report.get("locks").and_then(Value::as_array) {

@@ -10,7 +10,11 @@ import { startProcessLegacy } from '@lody/shared/node/process';
 
 import type { NodeProcessApi } from '@lody/shared/node/process';
 import { FakeProcessTable } from '@lody/shared/node/process-testing';
-import { registerDaemonAutostart } from './daemon-autostart';
+import {
+  extractAutostartLingerWarning,
+  inspectDaemonLinuxLingerWarning,
+  registerDaemonAutostart,
+} from './daemon-autostart';
 import { buildDaemonStartPassthroughArgs } from './daemon-start-options';
 import { formatDaemonBackendStatus, type DaemonStatusPalette } from './daemon-status-format';
 import { pairedWorkspacesWaitingForKey, recordPairedWorkspaceService } from './daemon-service-mode';
@@ -447,12 +451,14 @@ describe('registerDaemonAutostart', () => {
     const options = await autostartFixture();
     options.dataDir += '%profile';
     const commands: string[][] = [];
-    await registerDaemonAutostart({
+    const registered = await registerDaemonAutostart({
       ...options,
       platform: 'linux',
+      username: 'dmc',
       run: async (command, args) => {
         commands.push([command, ...args]);
       },
+      runText: async () => 'no\n',
     });
     const directory = path.join(options.home, '.config', 'systemd', 'user');
     const [name] = await fsp.readdir(directory);
@@ -462,6 +468,40 @@ describe('registerDaemonAutostart', () => {
       ['systemctl', '--user', 'daemon-reload'],
       ['systemctl', '--user', 'enable', name],
     ]);
+    const warning = extractAutostartLingerWarning(registered);
+    expect(warning).toContain('sudo loginctl enable-linger dmc');
+    expect(warning).toContain('not root');
+
+    // Status warning follows loginctl / linger-dir fallback and stays quiet when enabled or absent.
+    const lingerDir = path.join(options.home, 'linger');
+    await fsp.mkdir(lingerDir);
+    const failLoginctl = async () => {
+      throw new Error('no loginctl');
+    };
+    const base = {
+      dataDir: options.dataDir,
+      platform: 'linux' as const,
+      system: false,
+      home: options.home,
+      username: 'dmc',
+      lingerDirectory: lingerDir,
+    };
+    expect(await inspectDaemonLinuxLingerWarning({ ...base, runText: failLoginctl })).toContain(
+      'Linger=no'
+    );
+    expect(
+      await inspectDaemonLinuxLingerWarning({ ...base, username: '../root', runText: failLoginctl })
+    ).toBeNull();
+    await fsp.writeFile(path.join(lingerDir, 'dmc'), '');
+    expect(await inspectDaemonLinuxLingerWarning({ ...base, runText: failLoginctl })).toBeNull();
+    expect(
+      await inspectDaemonLinuxLingerWarning({
+        ...base,
+        dataDir: '/absent',
+        runText: async () => 'no',
+      })
+    ).toBeNull();
+
     const unavailable = await autostartFixture();
     await expect(
       registerDaemonAutostart({

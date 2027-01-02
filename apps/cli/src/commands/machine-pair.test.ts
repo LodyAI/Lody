@@ -17,6 +17,7 @@ const state = vi.hoisted(() => ({
   ownDaemon: null as { pid: number; instanceId: string } | null,
   publishedService: null as string | null,
   autostart: [] as string[],
+  autostartResult: null as string | null,
   progress: [] as {
     status: string;
     workspaceName?: string | null;
@@ -83,10 +84,11 @@ vi.mock('@lody/shared/node/local-cli-host-lease', () => ({
 vi.mock('@/lib/managed-daemon-release', () => ({
   resolvePublishedManagedService: () => state.publishedService,
 }));
-vi.mock('./daemon-autostart', () => ({
+vi.mock('./daemon-autostart', async (original) => ({
+  ...(await original<typeof import('./daemon-autostart')>()),
   registerDaemonAutostart: async (options: { service: string; dataDir: string }) => {
     state.autostart.push(`${options.service} ${options.dataDir}`);
-    return `Login autostart registered for ${options.service}`;
+    return state.autostartResult ?? `Login autostart registered for ${options.service}`;
   },
 }));
 vi.mock('./daemon-install', () => ({
@@ -117,6 +119,7 @@ describe('machine pair command', () => {
     state.ownDaemon = null;
     state.publishedService = null;
     state.autostart = [];
+    state.autostartResult = null;
     state.progress = [];
     state.workspaceName = null;
     state.accountEmail = null;
@@ -150,6 +153,18 @@ describe('machine pair command', () => {
     expect(output()).toContain('PID 4242');
     expect(output()).toContain('Acme Engineering');
     expect(output()).not.toContain('/managed/service');
+    expect(output()).not.toContain('Linger');
+    expect(process.exitCode).toBe(0);
+  });
+
+  it('surfaces a Linux linger warning in the pairing success summary', async () => {
+    state.publishedService = '/managed/service';
+    state.autostartResult =
+      'Login autostart registered: unit.\nWarning: User lingering is disabled (Linger=no): sudo loginctl enable-linger dmc (not root).';
+    const { machinePairCommand } = await import('./machine-pair');
+    await machinePairCommand.parseAsync(['--offer', 'synthetic-offer'], { from: 'user' });
+    expect(output()).toContain('Linger');
+    expect(output()).toContain('sudo loginctl enable-linger dmc');
     expect(process.exitCode).toBe(0);
   });
 

@@ -48,6 +48,8 @@ import {
   type DaemonServiceMode,
 } from './daemon-service-mode';
 import { formatDaemonBackendStatus, formatDaemonConnectivityStatus } from './daemon-status-format';
+import { inspectDaemonLinuxLingerWarning } from './daemon-autostart';
+import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import { readLatestLogTail } from '@/utils/log-files';
 
 async function exitDaemonCommand(code: number): Promise<void> {
@@ -510,11 +512,16 @@ export const daemonCommand = new Command('daemon')
   )
   .addCommand(
     new Command('status').description('Show daemon status').action(async () => {
+      const printLingerWarning = async () => {
+        const warning = await inspectDaemonLinuxLingerWarning({ dataDir: getLodyDataDir() });
+        if (warning) console.log(`  Linger:       ${chalk.yellow(warning)}`);
+      };
       const host = await inspectLocalCliHost();
       const rustDaemon = host && host.runtime !== 'rust' ? null : await detectRunningRustDaemon();
       if (host && !rustDaemon) {
         if (host.mode === 'daemon') {
           reportDaemonHostStatus(host.pid, await Effect.runPromise(probeHostRuntime(host)));
+          await printLingerWarning();
           // Service managers use the exit code for Host ownership, including while
           // a worker is starting or unreachable. A failed probe never allows a restart.
           await exitDaemonCommand(0);
@@ -546,6 +553,7 @@ export const daemonCommand = new Command('daemon')
           if (runtimeState?.activeSessionCount !== undefined) {
             console.log(`  Sessions:     ${runtimeState.activeSessionCount}`);
           }
+          await printLingerWarning();
         }
         await exitDaemonCommand(0);
         return;
@@ -577,6 +585,7 @@ export const daemonCommand = new Command('daemon')
         captureDaemonEvent('daemon_status_checked', { daemon_status: 'not_running' });
         console.log(chalk.red('● Daemon is not running'));
       }
+      await printLingerWarning();
       await exitDaemonCommand(1);
       return;
     })

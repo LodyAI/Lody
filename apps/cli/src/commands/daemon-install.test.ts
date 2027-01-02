@@ -126,6 +126,30 @@ it.skipIf(process.platform === 'win32')(
     expect(record).not.toContain(credential);
   }
 );
+it.skipIf(process.platform === 'win32')(
+  'surfaces a Linux linger warning in the install summary only when disabled',
+  async () => {
+    await fixture();
+    ports.login.mockResolvedValue({ success: true });
+    const logs: string[] = [];
+    const spy = vi.spyOn(console, 'log').mockImplementation((...a) => logs.push(a.join(' ')));
+    try {
+      ports.autostart.mockResolvedValueOnce(
+        'Login autostart registered: unit.\nWarning: User lingering is disabled (Linger=no): sudo loginctl enable-linger dmc'
+      );
+      await installManagedDaemon({ auth: 'lody_pair_synthetic', start: true, autostart: true });
+      expect(logs.at(-1)).toContain('Warning:   User lingering is disabled (Linger=no)');
+      logs.length = 0;
+      ports.autostart.mockResolvedValueOnce(
+        'Login autostart registered: unit (user lingering enabled).'
+      );
+      await installManagedDaemon({ auth: 'lody_pair_synthetic', start: true, autostart: true });
+      expect(logs.at(-1)).not.toContain('Warning:');
+    } finally {
+      spy.mockRestore();
+    }
+  }
+);
 it('a rejected credential leaves an installed entry but never registers or starts an unauthorized daemon', async () => {
   const f = await fixture();
   ports.login.mockResolvedValue({ success: false, error: 'Expired synthetic credential' });
