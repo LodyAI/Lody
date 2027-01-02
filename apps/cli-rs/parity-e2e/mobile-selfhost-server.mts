@@ -543,6 +543,10 @@ export interface MobileSelfhostServerOptions {
   enableCodeCollabWrites?: boolean;
   seedE2ee?: boolean;
   seedRateLimitProvider?: boolean;
+  /** Optional managed GitHub operation-token stub for E2E tests of `github:getOperationAccessTokenByRepoNameForCli`. */
+  githubOperationAccessToken?: (args: Record<string, unknown>) => unknown;
+  /** Optional callback invoked when `github:associatePullRequestForCli` is called. */
+  onGithubAssociatePullRequest?: (args: Record<string, unknown>) => void;
   /** Strip Set-Cookie on auth responses and emit only Set-Better-Auth-Cookie (crossDomain mirror). */
   mirrorCrossDomainCookiesOnly?: boolean;
   email?: string;
@@ -1876,6 +1880,18 @@ export async function startMobileSelfhostServer(
 
         if (path === 'github:getWorkspaceRepositories') {
           return [];
+        }
+
+        if (
+          path === 'github:getOperationAccessTokenByRepoNameForCli' &&
+          options.githubOperationAccessToken
+        ) {
+          return options.githubOperationAccessToken(input);
+        }
+
+        if (path === 'github:associatePullRequestForCli') {
+          options.onGithubAssociatePullRequest?.(input);
+          return { ok: true };
         }
 
         if (path === 'billing:getWorkspaceBillingEntitlement') {
@@ -3925,8 +3941,8 @@ export async function startMobileSelfhostServer(
             if (o.type === 'cancel') return Object.keys(o).length === 2 && isNonEmptyStr(o.id);
             if (o.type === 'list') {
               return (
-                (Object.keys(o).length === 1 ||
-                  (Object.keys(o).length === 2 && isNonEmptyStr(o.after)))
+                Object.keys(o).length === 1 ||
+                (Object.keys(o).length === 2 && isNonEmptyStr(o.after))
               );
             }
             if (o.type === 'configure') {
@@ -4026,7 +4042,9 @@ export async function startMobileSelfhostServer(
             }
             return v;
           };
-          if (JSON.stringify(canonicalize(body.intent)) !== JSON.stringify(canonicalize(entry.intent))) {
+          if (
+            JSON.stringify(canonicalize(body.intent)) !== JSON.stringify(canonicalize(entry.intent))
+          ) {
             sendJson(res, 403, { error: 'Intent mismatch' });
             return;
           }

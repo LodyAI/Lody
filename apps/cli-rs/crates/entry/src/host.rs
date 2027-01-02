@@ -451,7 +451,10 @@ macro_rules! open_standard_daemon_host {
                 automation_sandbox,
                 pr_poller_store,
                 github_poller: ::std::sync::Arc::new(
-                    lody_runtime::HttpGithubPollerClient::default()
+                    ctx.host_env
+                        .e2e_github_api_url()
+                        .map(lody_runtime::HttpGithubPollerClient::new)
+                        .unwrap_or_default()
                         .with_proxy_url(ctx.https_proxy.clone())
                         .with_ca_bundle(ctx.host_env.custom_ca_bundle_path.clone())
                         .with_clock(::std::sync::Arc::clone(&ctx.clock)),
