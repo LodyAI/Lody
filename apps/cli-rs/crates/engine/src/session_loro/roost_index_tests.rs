@@ -452,7 +452,7 @@ fn rpc_turn_lookup_indexed_tracks_user_and_completed_assistant_replies() {
         IndexedRpcTurnLookup::Found(ref e) if e["id"] == "u-2"
     ));
 
-    // Stale reply metadata falls back cleanly instead of returning a wrong Missing.
+    // Small stale reply metadata catches up inline and returns the exact entry instead of Missing.
     let stale_rm = encode_json_bytes(&RsReplyMeta {
         version: IDX_REPLY_VERSION,
         event_cursor: 0,
@@ -471,7 +471,30 @@ fn rpc_turn_lookup_indexed_tracks_user_and_completed_assistant_replies() {
     )
     .expect("write stale reply meta");
     assert!(matches!(
-        read_rpc_turn_lookup_indexed(&hub, &ws, &room, "u-2").expect("stale fallback"),
+        read_rpc_turn_lookup_indexed(&hub, &ws, &room, "u-2").expect("inline catchup"),
+        IndexedRpcTurnLookup::Found(ref e) if e["id"] == "u-2"
+    ));
+
+    // Ahead/inconsistent reply metadata still falls back cleanly instead of trusting it.
+    let ahead_rm = encode_json_bytes(&RsReplyMeta {
+        version: IDX_REPLY_VERSION,
+        event_cursor: u64::MAX,
+    })
+    .expect("ahead rm bytes");
+    cas_index(
+        &hub,
+        &ws,
+        &room,
+        Vec::new(),
+        vec![index_entry(
+            IDX_REPLY_TABLE,
+            IDX_REPLY_META_KEY,
+            Some(&ahead_rm),
+        )],
+    )
+    .expect("write ahead reply meta");
+    assert!(matches!(
+        read_rpc_turn_lookup_indexed(&hub, &ws, &room, "u-2").expect("ahead fallback"),
         IndexedRpcTurnLookup::Fallback
     ));
 }
@@ -1114,4 +1137,92 @@ fn reply_index_backfill_upgrades_v1_room_handles_concurrent_writes_and_resumes_r
         read_rpc_turn_lookup_indexed(&reopened, &ws, &room, "u-missing").expect("missing"),
         IndexedRpcTurnLookup::Missing
     ));
+}
+
+#[test]
+fn rpc_turn_state_catches_up_small_reply_index_lag_without_full_projection() {
+    let hub = LoroEngineHub::in_memory(lody_ports::MachineId("m-reply-lag".to_owned()));
+    let ws = WorkspaceId("ws-reply-lag".to_owned());
+    let sid = "s-reply-lag";
+    let room = canonical_roost_room(&ws, sid).expect("room");
+    crate::session_loro::write_session_meta_entry(
+        &hub,
+        &ws,
+        sid,
+        true,
+        &BTreeMap::from([("historyBackend".to_string(), json!("roost"))]),
+    )
+    .expect("meta");
+    roost_append_raw_entry_with_seal(
+        &hub,
+        &ws,
+        sid,
+        &json!({"id": "u-0", "role": "user", "status": "handled", "read": true}),
+        true,
+    )
+    .expect("u0");
+    assert!(matches!(
+        ensure_roost_index_caught_up(&hub, &ws, &room).expect("catchup0"),
+        IndexCatchupOutcome::Ready { .. }
+    ));
+    let rm_before = read_reply_meta(&hub, &ws, &room)
+        .expect("rm")
+        .expect("rm present");
+    let before_cursor = rm_before.event_cursor;
+    assert!(before_cursor > 0);
+
+    // Append 1 user turn + 1 completed assistant turn, then simulate reply index
+    // lagging behind lody_rs_meta_v1 by rewinding lody_rs_reply_v1/__meta__.
+    roost_append_raw_entry_with_seal(
+        &hub,
+        &ws,
+        sid,
+        &json!({"id": "u-lag", "role": "user", "status": "pending"}),
+        true,
+    )
+    .expect("u-lag");
+    roost_append_raw_entry_with_seal(
+        &hub,
+        &ws,
+        sid,
+        &json!({"id": "a-lag", "role": "assistant", "userTurnId": "u-lag", "finished": true}),
+        true,
+    )
+    .expect("a-lag");
+    assert!(matches!(
+        ensure_roost_index_caught_up(&hub, &ws, &room).expect("catchup1"),
+        IndexCatchupOutcome::Ready { .. }
+    ));
+    let expected_after_cursor = read_reply_meta(&hub, &ws, &room)
+        .expect("rm1")
+        .expect("rm1 present")
+        .event_cursor;
+    assert!(expected_after_cursor > before_cursor);
+    let old_rm_bytes = encode_json_bytes(&rm_before).expect("encode");
+    let u_lag_key = sha256_bytes(b"u-lag");
+    cas_index(
+        &hub,
+        &ws,
+        &room,
+        Vec::new(),
+        vec![
+            index_entry(IDX_REPLY_TABLE, IDX_REPLY_META_KEY, Some(&old_rm_bytes)),
+            index_entry(IDX_REPLY_TABLE, &u_lag_key, None),
+        ],
+    )
+    .expect("rewind reply meta");
+
+    roost_test_take_projection_count();
+    let state = crate::session_loro::admission::rpc_turn_state(&hub, &ws, sid, "u-lag")
+        .expect("rpc_turn_state");
+    assert_eq!(state, lody_ports::RpcTurnState::Retired);
+    assert_eq!(
+        roost_test_take_projection_count(),
+        0,
+        "small reply index lag must catch up inline without full room projection"
+    );
+    let rm_after = read_reply_meta(&hub, &ws, &room)
+        .expect("rm after")
+        .expect("rm after present");
+    assert_eq!(rm_after.event_cursor, expected_after_cursor);
 }

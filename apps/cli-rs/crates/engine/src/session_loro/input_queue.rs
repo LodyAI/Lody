@@ -30,7 +30,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 mod delivery;
-pub(super) use delivery::filter_pending;
+pub(super) use delivery::{filter_pending, filter_pending_entry};
 
 const ROWS: &str = "inputQueue";
 const RECEIPTS: &str = "inputQueueReceipts";
