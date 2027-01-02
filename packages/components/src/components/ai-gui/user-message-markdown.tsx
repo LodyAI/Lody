@@ -1,5 +1,6 @@
 import { sanitizeMessageTextSpans } from '@lody/shared';
 import type { ExtraProps } from 'react-markdown';
+import { userQuoteMarkdown } from '@/ui/mention/markdown-quotes';
 import { MessageTextWithChips } from '@/components/mentions/message-text-chips';
 
 type HastElement = NonNullable<ExtraProps['node']>;
@@ -111,5 +112,5 @@ export function prepareUserMessageMarkdown({
     );
   }
 
-  return { source, rehypeChips, ChipSpan };
+  return { source: userQuoteMarkdown(source), rehypeChips, ChipSpan };
 }

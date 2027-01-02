@@ -524,6 +524,11 @@ follow suppression; `markdown-renderer.tsx` holds selected prose presentation.
 Session data and action controls continue updating. This is independent of
 `message-selection.tsx`, which selects messages for image sharing.
 
+The [composer](../../ui/mention/README.md) and user bubble hide the `> ` prefix.
+The display source ends a quote at the first unmarked line so the following
+question stays outside it. Copy and search use the original Markdown. Typed
+quotes carry no source link.
+
 The chat quote action floats above the first visible selected line on desktop,
 centered on that line, and stays beneath modal backdrops and panels. It measures
 its rendered size, flips below the selection when there is no room above, and

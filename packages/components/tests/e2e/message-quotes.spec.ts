@@ -863,3 +863,158 @@ test('clicking a draft quote returns to its exact passage and flashes it', async
   await expect(page.getByRole('dialog')).toHaveCount(0);
   await expect(chips).toHaveCount(2);
 });
+
+test('typing a Markdown quote, continuing and leaving it preserves the prompt and groups sent lines', async ({
+  page,
+}) => {
+  await openQuoteStory(page);
+  const composer = input(page);
+  await composer.press('ControlOrMeta+a');
+  await page.keyboard.type('> ');
+  const lines = composer.locator('[data-markdown-quote]');
+  await expect(lines).toHaveText(['']);
+  await page.keyboard.insertText('第一行');
+  await expect(lines).toHaveText(['第一行']);
+  await expect(lines.first()).toHaveCSS('border-inline-start-style', 'solid');
+  await composer.press('Shift+Enter');
+  await page.keyboard.insertText('second line');
+  await composer.press('Shift+Enter');
+  await expectComposerText(composer, '第一行\nsecond line\n');
+  await composer.press('Shift+Enter');
+  await page.keyboard.insertText('What changed?');
+  await expectComposerText(composer, '第一行\nsecond line\nWhat changed?');
+  await expect(lines).toHaveCount(2);
+  await page.getByRole('button', { name: 'Send', exact: true }).click();
+  const bubble = page.locator('[data-user-message-bubble]').last();
+  await expect(bubble.locator('blockquote')).toHaveText('第一行\nsecond line');
+  await expect(bubble.locator('blockquote')).toHaveCSS('border-inline-start-style', 'solid');
+  const gap = await bubble
+    .locator('blockquote')
+    .evaluate(
+      (quote) =>
+        quote.nextElementSibling!.getBoundingClientRect().top - quote.getBoundingClientRect().bottom
+    );
+  expect(gap).toBeGreaterThanOrEqual(12);
+  await expect(bubble).toContainText('What changed?');
+  await expectComposerText(composer, '');
+});
+
+test('multiline text input separates prose from the quote without breaking the rail', async ({
+  page,
+}) => {
+  await openQuoteStory(page);
+  const composer = input(page);
+  await composer.click();
+  await composer.press('ControlOrMeta+a');
+  await expect
+    .poll(() => page.evaluate(() => window.getSelection()?.toString()))
+    .toContain('Explain this passage');
+  const text = 'Before\n> Line 1\n> Line 2\nAfter';
+  await page.keyboard.insertText(text);
+  const visible = 'Before\nLine 1\nLine 2\nAfter';
+  await expectComposerText(composer, visible);
+  const lines = composer.locator('[data-markdown-quote]');
+  await expect(lines).toHaveText(['Line 1', 'Line 2']);
+  const spacing = await lines.evaluateAll(([first, last]) => {
+    const before = first!.previousElementSibling!;
+    const after = last!.nextElementSibling!;
+    const textBox = (node: Element) => {
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      return range.getBoundingClientRect();
+    };
+    const top = first!.getBoundingClientRect();
+    const bottom = last!.getBoundingClientRect();
+    return {
+      before: top.top - textBox(before).bottom,
+      between: bottom.top - top.bottom,
+      after: textBox(after).top - bottom.bottom,
+    };
+  });
+  expect(spacing.before).toBeGreaterThanOrEqual(12);
+  expect(spacing.between).toBe(0);
+  expect(spacing.after).toBeGreaterThanOrEqual(12);
+  await page.keyboard.type('!');
+  await expectComposerText(composer, visible + '!');
+});
+
+test('pasted quotes leave fenced code and comparisons literal and retain a selected message chip', async ({
+  page,
+  context,
+  browserName,
+}) => {
+  test.skip(browserName !== 'chromium', 'Playwright clipboard permissions require Chromium');
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  await openQuoteStory(page);
+  const composer = input(page);
+  await composer.press('ControlOrMeta+a');
+  await page.keyboard.type('> Hello');
+  await expectComposerText(composer, 'Hello');
+  await composer.press('Shift+ArrowLeft');
+  await composer.press('Shift+ArrowLeft');
+  await composer.press('ControlOrMeta+c');
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('lo');
+  await composer.press('ControlOrMeta+a');
+  await composer.press('ControlOrMeta+x');
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('> Hello');
+  await expectComposerText(composer, '');
+  await expect(composer.locator('[data-markdown-quote]')).toHaveCount(0);
+  const text = 'a > b\n```sh\n> output\n```\n>= 2\n> quoted ';
+  await page.evaluate((value) => navigator.clipboard.writeText(value), text);
+  await composer.press('ControlOrMeta+a');
+  await composer.press('ControlOrMeta+v');
+  await expectComposerText(composer, text.replace('> quoted', 'quoted'));
+  await expect(composer.locator('[data-markdown-quote]')).toHaveText('quoted ');
+  await composer.press('ControlOrMeta+a');
+  await composer.press('ControlOrMeta+c');
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(text);
+  await composer.press('ArrowRight');
+  await selectPassage(page, 11);
+  await page.getByRole('button', { name: 'Quote', exact: true }).click();
+  await expect(composer.locator('[data-markdown-quote] [data-mention-value]')).toBeVisible();
+  await page.getByRole('button', { name: 'Send', exact: true }).click();
+  const bubble = page.locator('[data-user-message-bubble]').last();
+  await expect(bubble.locator('blockquote')).toHaveCount(1);
+  await expect(bubble).toContainText('> output');
+  await expect(bubble.locator('blockquote [data-message-quote-chip]')).toBeVisible();
+});
+
+test('removing and undoing a Markdown prefix changes only the affected line', async ({ page }) => {
+  await openQuoteStory(page);
+  const composer = input(page);
+  await composer.press('ControlOrMeta+a');
+  await page.keyboard.type('> first');
+  await composer.press('Shift+Enter');
+  await composer.press('Backspace');
+  await expectComposerText(composer, 'first\n');
+  await expect(composer.locator('[data-markdown-quote]')).toHaveCount(1);
+  await composer.press('ControlOrMeta+z');
+  await expect(composer.locator('[data-markdown-quote]')).toHaveCount(2);
+  await composer.press('ControlOrMeta+Shift+z');
+  await expect(composer.locator('[data-markdown-quote]')).toHaveCount(1);
+  await expectComposerText(composer, 'first\n');
+  await page.keyboard.type('>= 3');
+  await expectComposerText(composer, 'first\n>= 3');
+  await expect(composer.locator('[data-markdown-quote]')).toHaveCount(1);
+});
+
+test('a hidden Markdown prefix takes one backspace and is replaced with the full selection', async ({
+  page,
+}) => {
+  await openQuoteStory(page);
+  const composer = input(page);
+  const quote = composer.locator('[data-markdown-quote]');
+  await composer.press('ControlOrMeta+a');
+  await page.keyboard.type('> abc');
+  await expect(quote).toHaveText('abc');
+  for (let i = 0; i < 3; i++) await composer.press('ArrowLeft');
+  await composer.press('Backspace');
+  await expect(quote).toHaveCount(0);
+  await expectComposerText(composer, 'abc');
+  await composer.press('ControlOrMeta+z');
+  await expect(quote).toHaveText('abc');
+  await composer.press('ControlOrMeta+a');
+  await page.keyboard.type('plain');
+  await expect(quote).toHaveCount(0);
+  await expectComposerText(composer, 'plain');
+});

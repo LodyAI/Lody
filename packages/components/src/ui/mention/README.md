@@ -22,6 +22,15 @@ to the preceding line or the other side of the reference.
 `Chat/MessageQuotes/QuoteSelection` and `SelectedQuote` cover the interaction and
 selected appearance; browser tests also cover snapshot copying and replacement.
 
+Chat and edit/resend opt into Markdown quotes. A quoted draft uses a paragraph
+per line so the left border follows soft wraps, even beside chips. Lexical
+paragraph state stores the source prefix outside the editable text. It counts
+toward source offsets and full-line copies. Backspace at the first visible
+caret removes the quote and leaves the content. Prose next to a quote carries
+the paragraph gap as padding so it counts toward the editor height. Caret geometry uses each
+paragraph's own line grid. The editor handles continuation only when the owner's
+key handler allows a newline. An empty quote returns to ordinary text.
+
 ## Single History & Transaction Boundary
 
 `@lexical/history` (bounded by `COMPOSER_HISTORY_MAX_DEPTH = 100`) is the sole
@@ -49,6 +58,7 @@ undo/redo stack for composer text, mentions, quotes, and pasted-text chips:
 - `mention-input-core.ts`: text/range algebra for insertions and edits.
 - `mention-input.tsx`: the Lexical editor: mounting, owner sync, keys, IME, triggers, caret anchor.
 - `composer-document.ts`, `mention-node.ts`: the string/document boundary and the chip node.
+- `markdown-quotes.ts`: explicit quote lines shared with user bubbles, excluding fenced code and chip payloads.
 - `composer-input.ts`: the element API for text, caret and geometry.
 - `mention-content.tsx`: desktop floating listbox and input-width CSS variable;
   delegates mobile docking and drawer-safe portals to `mention-mobile-content.tsx`.
