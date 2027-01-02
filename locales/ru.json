@@ -10272,6 +10272,7 @@
   "bot.needsYouIsland.prev": "Назад",
   "bot.needsYouIsland.sendReply": "Отправить ответ",
   "bot.newConversation": "Новый чат",
+  "bot.newConversationTooltip": "Начать новый базовый диалог для этого ассистента",
   "bot.onboarding.agentLabel": "Lody Agent",
   "bot.onboarding.avatarLoadFailed": "Не удалось загрузить изображение.",
   "bot.onboarding.back": "Назад",

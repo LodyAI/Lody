@@ -10126,6 +10126,7 @@
   "bot.needsYouIsland.prev": "Précédent",
   "bot.needsYouIsland.sendReply": "Envoyer la réponse",
   "bot.newConversation": "Nouveau chat",
+  "bot.newConversationTooltip": "Démarrer une nouvelle conversation sous-jacente pour cet assistant",
   "bot.onboarding.agentLabel": "Lody Agent",
   "bot.onboarding.avatarLoadFailed": "Impossible de charger cette image.",
   "bot.onboarding.back": "Retour",

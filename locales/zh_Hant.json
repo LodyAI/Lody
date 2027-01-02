@@ -10126,6 +10126,7 @@
   "bot.needsYouIsland.prev": "上一個",
   "bot.needsYouIsland.sendReply": "傳送回覆",
   "bot.newConversation": "新建對話",
+  "bot.newConversationTooltip": "使用新的底層會話重啟助手對話（保留名稱、頭像、提示詞與設定）",
   "bot.onboarding.agentLabel": "Lody Agent",
   "bot.onboarding.avatarLoadFailed": "無法讀取該圖片，請重試。",
   "bot.onboarding.back": "上一步",

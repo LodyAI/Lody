@@ -10126,6 +10126,7 @@
   "bot.needsYouIsland.prev": "前へ",
   "bot.needsYouIsland.sendReply": "返信を送信",
   "bot.newConversation": "新規チャット",
+  "bot.newConversationTooltip": "このアシスタントの新しいベース会話を作成します",
   "bot.onboarding.agentLabel": "Lody Agent",
   "bot.onboarding.avatarLoadFailed": "画像を読み込めませんでした。",
   "bot.onboarding.back": "戻る",

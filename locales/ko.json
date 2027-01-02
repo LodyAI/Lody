@@ -10126,6 +10126,7 @@
   "bot.needsYouIsland.prev": "이전",
   "bot.needsYouIsland.sendReply": "답장 보내기",
   "bot.newConversation": "새 대화",
+  "bot.newConversationTooltip": "이 어시스턴트의 새 기반 대화를 시작합니다",
   "bot.onboarding.agentLabel": "Lody Agent",
   "bot.onboarding.avatarLoadFailed": "이미지를 불러올 수 없습니다.",
   "bot.onboarding.back": "이전",
