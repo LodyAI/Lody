@@ -21,18 +21,23 @@ import {
   ClientHostProvider,
   type ClientHostBindings,
   type ClientPluginRegistry,
+  type DraftItem,
   type MessageBlockRenderProps,
   type MatchedToolRenderProps,
 } from '@lody/plugin-sdk/client';
 import type { SurfaceFactory } from './workspace-plugin-registry';
 import { SurfaceErrorBoundary } from './surface-error-boundary';
 
+export type HostTranscriptBindings = ClientHostBindings & {
+  readonly appendToDraft?: (session: SessionRef, item: DraftItem) => void;
+};
+
 type Scope = Parameters<SurfaceFactory>[0];
 type BlockSlot = {
   entry: Scope;
   id: string;
   priority: number;
-  bindings: ClientHostBindings;
+  bindings: HostTranscriptBindings;
   kind: 'block';
   spec: Parameters<ClientPluginRegistry['messages']['renderBlock']>[0];
 };
@@ -40,7 +45,7 @@ type ToolSlot = {
   entry: Scope;
   id: string;
   priority: number;
-  bindings: ClientHostBindings;
+  bindings: HostTranscriptBindings;
 } & (
   | { kind: 'match'; spec: Parameters<ClientPluginRegistry['tools']['matchRender']>[0] }
   | { kind: 'own'; render: (props: MatchedToolRenderProps) => ReactNode }
@@ -117,7 +122,7 @@ export class TranscriptSurfaceRegistry {
   createSurfaces(
     entry: Scope,
     signal: AbortSignal,
-    bindings: ClientHostBindings,
+    bindings: HostTranscriptBindings,
     onEmpty?: () => void
   ): {
     tools: ClientPluginRegistry['tools'];
@@ -368,7 +373,7 @@ export function useTranscriptSlots(workspaceId?: string): readonly Slot[] {
 export function createTranscriptSurfaces(
   entry: Scope,
   signal: AbortSignal,
-  bindings: ClientHostBindings
+  bindings: HostTranscriptBindings
 ): {
   tools: ClientPluginRegistry['tools'];
   messages: Pick<ClientPluginRegistry['messages'], 'renderBlock'>;
@@ -465,7 +470,7 @@ export function fenceOrdinal(items: readonly MessageContent[], index: number): n
 }
 
 type Target = { session: SessionRef; project?: MessageBlockRenderProps['project'] };
-function BlockContent({
+function LegacyBlockContent({
   slot,
   props,
 }: {
@@ -475,6 +480,21 @@ function BlockContent({
   const nav = slot.bindings.useLody().drafts;
   const C = slot.spec.Component;
   return <C {...props} appendToDraft={(item) => nav.append(props.session, item)} />;
+}
+
+function BlockContent({
+  slot,
+  props,
+}: {
+  slot: BlockSlot;
+  props: Omit<MessageBlockRenderProps, 'appendToDraft'>;
+}) {
+  const append = slot.bindings.appendToDraft;
+  if (!append) {
+    return <LegacyBlockContent slot={slot} props={props} />;
+  }
+  const C = slot.spec.Component;
+  return <C {...props} appendToDraft={(item) => append(props.session, item)} />;
 }
 
 export function TranscriptMarkdown({
@@ -540,7 +560,7 @@ export function TranscriptMarkdown({
   return nodes;
 }
 
-function ToolContent({
+function LegacyToolContent({
   slot,
   target,
   call,
@@ -558,6 +578,39 @@ function ToolContent({
     ...target,
     call,
     appendToDraft: (item) => nav.append(target.session, item),
+    showRawOutput: showRaw,
+  };
+  if (slot.kind === 'own') return slot.render(props) ?? raw;
+  if (slot.kind === 'match') {
+    const C = slot.spec.Component;
+    return <C {...props} />;
+  }
+  return raw;
+}
+
+function ToolContent({
+  slot,
+  target,
+  call,
+  showRaw,
+  raw,
+}: {
+  slot: ToolSlot;
+  target: Target;
+  call: ObservedToolCall;
+  showRaw: () => void;
+  raw: ReactNode;
+}) {
+  const append = slot.bindings.appendToDraft;
+  if (!append) {
+    return (
+      <LegacyToolContent slot={slot} target={target} call={call} showRaw={showRaw} raw={raw} />
+    );
+  }
+  const props: MatchedToolRenderProps = {
+    ...target,
+    call,
+    appendToDraft: (item) => append(target.session, item),
     showRawOutput: showRaw,
   };
   if (slot.kind === 'own') return slot.render(props) ?? raw;

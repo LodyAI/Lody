@@ -3,14 +3,16 @@ import { createPluginAppearance } from './appearance';
 import { pluginStorageScopeKey } from './identity';
 import { createProductionSurfaces } from './surface-factory';
 
-import { useWorkspaceNavigation } from './workspace-navigation';
+import { appendPluginSessionDraft, useWorkspaceNavigation } from './workspace-navigation';
 import { usePluginCommandBindings } from '../commands/plugin-command-bindings';
 import type { WorkspacePluginReads } from './workspace-client';
 import { createPluginAssets } from './assets';
 import type {
   ProjectRef,
+  SessionRef,
   ClientPluginRegistry,
   ClientHostBindings,
+  DraftItem,
   ReadonlyJsonPrimitive,
 } from '@lody/plugin-sdk/client';
 import type { ClientCatalogInstallation, WorkspaceClientPlugins } from './client-host-provider';
@@ -35,6 +37,7 @@ export type SurfaceFactory = (
       port: PluginCallPort;
       resolveMachine: (machineId: string) => ClientCatalogInstallation;
       resolveMachineConfig?: (machineId: string) => ClientCatalogInstallation;
+      appendToDraft?: (session: SessionRef, item: DraftItem) => void;
       useNavigation: () => ReturnType<typeof useWorkspaceNavigation>;
       useExecute: () => ReturnType<typeof usePluginCommandBindings>['execute'];
       useLodyCommand: ClientHostBindings['useLodyCommand'];
@@ -103,6 +106,10 @@ export function createWorkspacePluginRegistry(
     const hooks = createPluginQueryBindings(queries, port, {
       workspaceId: entry.workspaceId,
       signal,
+      pluginId: entry.pluginId,
+      sourceKey: entry.sourceKey,
+      originMachineId: activeRecord.dev.machineId,
+      getQueryClient: () => owner.getQueryClient(),
     });
     const surfaces = createProductionSurfaces(
       activeRecord,
@@ -116,6 +123,8 @@ export function createWorkspacePluginRegistry(
         port,
         resolveMachine,
         resolveMachineConfig: (id) => resolveMachine(id, { allowDisabled: true }),
+        appendToDraft: (session, item) =>
+          appendPluginSessionDraft(entry.workspaceId, signal, owner, session, item),
         ...hooks,
         ...reads.bindings(
           signal,
@@ -127,7 +136,8 @@ export function createWorkspacePluginRegistry(
             entry.workspaceId,
             activeRecord.dev.machineId,
             signal,
-            entry.sourceKey
+            entry.sourceKey,
+            owner
           ),
         useExecute: () =>
           usePluginCommandBindings(

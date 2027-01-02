@@ -69,14 +69,13 @@ export function snapshotBindings(
       identity: readonly unknown[] | undefined;
     let dirty = true,
       inFlight = false,
-      epoch = 0;
+      closeEpoch = 0;
     const listeners = new Set<() => void>();
     const notify = () => {
       for (const fn of listeners) fn();
     };
     const invalidate = () => {
       dirty = true;
-      ++epoch;
       notify();
     };
     const close = () => {
@@ -85,7 +84,7 @@ export function snapshotBindings(
       slice?.release?.();
       slice = undefined;
       identity = undefined;
-      epoch++;
+      closeEpoch++;
       dirty = true;
       inFlight = false;
     };
@@ -98,7 +97,7 @@ export function snapshotBindings(
       if (!listeners.size || !dirty || inFlight) return result;
       dirty = false;
       inFlight = true;
-      const n = epoch;
+      const openedAtCloseEpoch = closeEpoch;
       const active = (controller ??= new AbortController());
       const req = AbortSignal.any([signal, active.signal]);
       void (async () => {
@@ -107,15 +106,16 @@ export function snapshotBindings(
           identity = src.identity(t);
           if (!slice) {
             const lease = await src.open(t, invalidate, req);
-            if (req.aborted) {
+            if (req.aborted || openedAtCloseEpoch !== closeEpoch) {
               lease.release?.();
               return;
             }
             slice = lease;
           }
-          if (n !== epoch) return;
+          if (req.aborted || openedAtCloseEpoch !== closeEpoch) return;
+          dirty = false;
           const raw = await slice.read();
-          if (req.aborted || n !== epoch) return;
+          if (req.aborted || openedAtCloseEpoch !== closeEpoch) return;
           guard(t, slice.identity);
           result = {
             status: 'ready',
@@ -129,11 +129,14 @@ export function snapshotBindings(
             refresh: invalidate,
           };
         } catch (e) {
-          if (!req.aborted && n === epoch) result = failure(e);
+          if (!req.aborted && openedAtCloseEpoch === closeEpoch) result = failure(e);
         } finally {
-          if (active === controller) {
+          if (active === controller && openedAtCloseEpoch === closeEpoch) {
             inFlight = false;
             notify();
+            if (dirty && listeners.size > 0 && !signal.aborted) {
+              get();
+            }
           }
         }
       })();
