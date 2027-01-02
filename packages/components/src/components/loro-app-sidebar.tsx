@@ -661,6 +661,7 @@ import {
   useNavigationView,
   type NavigationGroupBy,
   type NavigationList,
+  type NavSessionRow,
 } from '@/hooks/use-navigation-view';
 import {
   getCanonicalWorkspaceTransportProvider,

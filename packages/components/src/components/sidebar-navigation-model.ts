@@ -994,7 +994,7 @@ export function applyCanonicalSidebarSharing(
       }
       const sharing = sharingById.get(item.id);
       const navRow = projection.navRowById.get(item.id);
-      const machineId = item.machineId ?? navRow?.machineId;
+      const machineId = navRow?.machineId;
       const nextOffline =
         onlineMachineIds && machineId ? !onlineMachineIds.has(machineId) : item.isOffline;
       const liveStatus = liveSessionStatuses?.get(item.id);
