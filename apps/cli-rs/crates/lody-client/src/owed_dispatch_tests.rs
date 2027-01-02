@@ -119,7 +119,7 @@ pub(crate) fn spawn_mock_repo(
 ) -> (Arc<RepoClient>, tokio::task::JoinHandle<()>) {
     let (client_io, server_io) = duplex(512 * 1024);
     let ws_owned = ws_name.to_string();
-    let server = tokio::spawn(async move {
+    let server = lody_task_scope::spawn_tracked_named("test.mock_repo", async move {
         let (mut reader, mut writer) = tokio::io::split(server_io);
         let mut len_buf = [0u8; 4];
         while reader.read_exact(&mut len_buf).await.is_ok() {
