@@ -815,7 +815,7 @@ test('plain-cloud desktop schedules and scheduled messages (roost & loro): once 
           const evs = await readAcpEvents(ctx.acpEventLogPath)
           return countMarkerStarts(evs, roostSoloMsgLiveTok)
         },
-        { timeout: Math.max(45_000, t1 - Date.now() + 45_000), intervals: [500, 1000] }
+        { timeout: Math.max(10_000, t1 - Date.now() + 10_000), intervals: [500, 1000] }
       )
       .toBe(1)
     console.log(`[schedules] roostSoloLive delivered at t1+${Date.now() - t1}ms`)
