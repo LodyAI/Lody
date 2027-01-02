@@ -312,3 +312,108 @@ async fn rpc_offer_before_meta_becomes_visible_dispatches_once_after_meta_scan()
         .expect("runner shut down");
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owned_queue_enqueue_followed_by_stop_stays_paused_and_does_not_execute() -> PortResult<()>
+{
+    use lody_ports::input_queue::{QueueBody, QueueCommand, QueueRequest, QueueStep};
+    use std::sync::atomic::Ordering;
+
+    let sid = "s_enqueue_then_stop_paused";
+    let temp = tempfile::tempdir().unwrap();
+    let mid = MachineId("owner".into());
+    let mut gate = None;
+    let (_hub, runner, acp, mut prompts, _term, _sync, _meta, ws) =
+        setup_handoff_runner_with_dp(temp.path(), &mid, sid, |hub| {
+            let (dp, _, _) = GatedForeignMetaDp::new(Arc::clone(hub), "other".into());
+            gate = Some(Arc::clone(&dp));
+            dp
+        });
+    let gated = gate.unwrap();
+    let bound = Duration::from_secs(5);
+    let slot = runner.slot_for(&ws, sid);
+
+    assert_eq!(
+        runner.offer_rpc_turn(&ws, sid, make_rpc_turn("t_stop", "hold"))?,
+        "accepted"
+    );
+    tokio::time::timeout(bound, prompts.wait_for(|&n| n == 1))
+        .await
+        .expect("held turn started")
+        .expect("prompt watch");
+
+    // Enqueue is accepted FIRST, while the running turn is active.
+    let receipt = runner
+        .decide_queue_operation(
+            &ws,
+            &QueueRequest {
+                session_id: sid.to_string(),
+                machine_id: mid.0.clone(),
+                user_id: "u_host".to_string(),
+                operation_id: "op:t_before_stop".to_string(),
+                command: QueueCommand::Enqueue {
+                    input_id: "t_before_stop".to_string(),
+                    body: QueueBody {
+                        task: "before-stop".to_string(),
+                        acp_session_config: json!({ "prompt": "before-stop" }),
+                        user_name: None,
+                    },
+                },
+            },
+        )
+        .await?;
+    assert_eq!(receipt.state, "accepted");
+
+    // Stop AFTER Enqueue must pause the accepted row and keep it from executing.
+    let stop = tokio::time::timeout(
+        bound,
+        runner.apply_cancel_event_targeted(&ws, sid, None, true, None, false),
+    )
+    .await
+    .expect("Stop applied");
+    assert!(stop.paused_inbox);
+    acp.next_sink()
+        .on_acp_event(lody_ports::AcpInboundEvent::PromptFinished {
+            stop_reason: "cancelled".to_string(),
+        });
+
+    let mut active = slot.lock().drain_active_tx.subscribe();
+    tokio::time::timeout(bound, active.wait_for(|running| !*running))
+        .await
+        .expect("cancelled drain exited")
+        .expect("drain watch");
+
+    assert!(slot.lock().state.inbox.paused);
+    assert_eq!(*acp.prompts.lock(), vec!["hold".to_string()]);
+    assert_eq!(acp.launch_count.load(Ordering::SeqCst), 1);
+
+    // Even a subsequent drain wakeup must leave the paused row untouched.
+    let (release, entered) = gated.arm_pending_exit_gate();
+    runner.schedule_session_drain(ws.clone(), sid.to_owned());
+    tokio::time::timeout(bound, entered)
+        .await
+        .expect("rescan drain ran and reached trailing pending check")
+        .expect("pending exit gate");
+    release.send(()).expect("pending exit gate still waiting");
+    tokio::time::timeout(bound, active.wait_for(|running| !*running))
+        .await
+        .expect("rescan drain exited")
+        .expect("drain watch");
+
+    let lookup = runner.queue_step(
+        &ws,
+        sid,
+        "u_host",
+        QueueStep::Lookup {
+            input_id: "t_before_stop",
+        },
+    )?;
+    assert!(lookup.receipt.is_some(), "enqueued row must stay queued");
+    assert_eq!(*acp.prompts.lock(), vec!["hold".to_string()]);
+    assert_eq!(acp.launch_count.load(Ordering::SeqCst), 1);
+
+    tokio::time::timeout(bound, runner.shutdown())
+        .await
+        .expect("runner shut down");
+    Ok(())
+}

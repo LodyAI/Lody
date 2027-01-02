@@ -992,17 +992,16 @@ impl LoroSessionRunner {
                 }
                 self.clear_pending_evidence_backoff(&workspace_id, &session_id);
                 wake_guard.ran_any_turn = true;
-                let (was_cancelled, was_interrupt) = {
+                let (was_cancelled, was_interrupt, inbox_paused) = {
                     let mut guard = slot.lock();
                     let cancelled =
                         guard.state.live_snapshot().state == "idle" && guard.interrupt_cancel;
                     let cancel_sig = guard.turn_cancel.is_cancelled();
                     let interrupt = std::mem::take(&mut guard.interrupt_cancel);
-                    (cancel_sig || cancelled, interrupt)
+                    (cancel_sig || cancelled, interrupt, guard.state.inbox.paused)
                 };
                 // A message accepted after Stop has already lifted the pause.
-                skip_auto_promote =
-                    was_cancelled && !was_interrupt && slot.lock().state.inbox.paused;
+                skip_auto_promote = was_cancelled && !was_interrupt && inbox_paused;
                 if !skip_auto_promote
                     && !self.shutdown_token.is_cancelled()
                     && self
