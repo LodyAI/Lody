@@ -390,12 +390,18 @@ const detectedBuildMode = runDesktop
     (await detectElectronBuildMode(electronDir)))
   : 'unknown'
 const localElectronDir = values['local-electron-dir'] ? resolve(values['local-electron-dir']) : null
+const detectedLocalBuildMode =
+  runDesktop && localElectronDir ? await detectElectronBuildMode(localElectronDir) : 'unknown'
 if (runDesktop && detectedBuildMode !== 'unknown') {
   const modeMismatches = desktopSpecs
     .map((file) => {
       const entry = manifest.specs.find((s) => s.file === file)
       const required = entry?.buildMode ?? 'cloud'
-      return { file, required, actual: required === 'local' && localElectronDir ? 'local' : detectedBuildMode }
+      return {
+        file,
+        required,
+        actual: required === 'local' && localElectronDir ? detectedLocalBuildMode : detectedBuildMode
+      }
     })
     .filter((m) => m.required !== m.actual)
   if (modeMismatches.length > 0) {
@@ -429,6 +435,9 @@ if (runDesktop) {
         '--reporter=line,json',
         ...(values.grep ? ['--grep', values.grep] : [])
       ]
+      const specEntry = manifest.specs.find((s) => s.file === currentSpec)
+      const specElectronDir =
+        specEntry?.buildMode === 'local' && localElectronDir ? localElectronDir : electronDir
       const env: NodeJS.ProcessEnv = {
         ...process.env,
         LODY_ACCEPTANCE_SEED: seed,
@@ -453,7 +462,7 @@ if (runDesktop) {
         LODY_RUST_CLI_BIN: rustCliBin,
         LODY_PARITY_RUST_BIN: rustCliBin,
         LODY_SCRIPTED_ACP_BIN: scriptedAcpBin,
-        LODY_E2E_APP_DIR: electronDir,
+        LODY_E2E_APP_DIR: specElectronDir,
         PLAYWRIGHT_JSON_OUTPUT_FILE: reportPath,
         ...(replayFaultsPath ? { LODY_ACCEPTANCE_REPLAY_FAULTS: replayFaultsPath } : {}),
         ...(values['show-window'] ? { LODY_E2E_SHOW_WINDOW: '1' } : {})

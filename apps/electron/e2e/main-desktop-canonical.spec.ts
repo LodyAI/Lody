@@ -28,7 +28,8 @@ const execFileAsync = promisify(execFile)
 const executablePath = require('electron') as string
 const electronDir = resolve(__dirname, '..')
 const repoRoot = resolve(electronDir, '../..')
-const mainEntry = join(electronDir, 'out/main/index.js')
+const appDir = process.env.LODY_E2E_APP_DIR?.trim() || electronDir
+const mainEntry = join(appDir, 'out/main/index.js')
 const nextSeedScript = 'apps/cli-rs/parity-e2e/next-seed.mts'
 const tsResolveHook = './apps/electron/scripts/node-test-ts-resolve.mjs'
 
