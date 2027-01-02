@@ -13,11 +13,12 @@ import {
   text,
 } from '@lody/ui/tokens/scales.stylex';
 import { useTranslation } from 'react-i18next';
-import { ArrowLeft, ArrowRight, Check } from 'lucide-react';
+import { ArrowLeft, ArrowRight } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import type { ReactNode } from 'react';
 import lodyLogo from '@/assets/lody-icon.png';
 
+import { Alert } from '@lody/ui/alert';
 import { Button } from '@lody/ui/button';
 import { Card } from '@/ui/card';
 import { Input } from '@lody/ui/input';
@@ -27,12 +28,16 @@ import { SubscribeConsentNotice } from '../shared/subscribe-consent-notice';
 import { formatUsd } from '../settings/billing-setting-pure';
 import { resolveCheckoutOffer, type CheckoutReferralOffer } from '../settings/checkout-offer';
 import { CheckoutOfferNotice } from '../settings/referral-settings-pure';
+import { WorkspaceSlugHint } from './workspace-slug-hint';
+import { WorkspaceSlugStatus } from './workspace-slug-status';
 
 const layoutStyles = stylex.create({
   page: {
     boxSizing: 'border-box',
     height: { default: '100vh', '@supports (height: 100dvh)': '100dvh' },
     overflowY: 'auto',
+    // An error that makes the page scroll must not move the form sideways.
+    scrollbarGutter: 'stable',
     display: 'flex',
     flexDirection: 'column',
     alignItems: 'center',
@@ -44,13 +49,17 @@ const layoutStyles = stylex.create({
     width: '100%',
     maxWidth: '28rem',
     flexShrink: 0,
-    marginBlock: 'auto',
+    // Not centred: an error or the billing choice then adds room below, and the form stays.
+    marginTop: '12vh',
   },
 });
 
 const FOCUS_RING = `0 0 0 ${focus.ringWidth} ${colors.accent}`;
-const WORKSPACE_NAME_ERROR_ID = 'workspace-name-error';
 const WORKSPACE_SLUG_ERROR_ID = 'workspace-slug-error';
+
+/** In a short window the error below the button can start out of view. */
+const scrollIntoView = (element: HTMLElement | null) =>
+  element?.scrollIntoView?.({ block: 'nearest' });
 
 export interface CreateWorkspacePricing {
   monthlyAmountCents: number;
@@ -123,6 +132,17 @@ export function CreateWorkspacePage({
     !slugChecking &&
     !slugErrorType &&
     slugAvailable;
+  const slugStatusShown = Boolean(workspaceSlug) && !slugErrorType;
+  const description = movingLocalWorkspace
+    ? t(paidRequired ? 'localWorkspace.move.descriptionPaid' : 'localWorkspace.move.description')
+    : paidRequired
+      ? t(
+          'organization.createPlusWorkspaceDescription',
+          'Your free workspace limit is full. This workspace will activate after checkout.'
+        )
+      : hasExistingWorkspaces
+        ? null
+        : t('organization.welcomeDescription', "Let's create your first workspace to get started");
 
   return (
     <div data-testid="create-workspace-page" {...stylex.props(layoutStyles.page)}>
@@ -155,25 +175,11 @@ export function CreateWorkspacePage({
                     ? t('organization.createNewWorkspace', 'Create new workspace')
                     : t('organization.welcomeTitle', 'Welcome to Lody')}
             </Card.Title>
-            <Card.Description {...stylex.props(styles.description)}>
-              {movingLocalWorkspace
-                ? t(
-                    paidRequired
-                      ? 'localWorkspace.move.descriptionPaid'
-                      : 'localWorkspace.move.description'
-                  )
-                : paidRequired
-                  ? t(
-                      'organization.createPlusWorkspaceDescription',
-                      'Your free workspace limit is full. This workspace will activate after checkout.'
-                    )
-                  : hasExistingWorkspaces
-                    ? t('organization.createNewWorkspaceDescription')
-                    : t(
-                        'organization.welcomeDescription',
-                        "Let's create your first workspace to get started"
-                      )}
-            </Card.Description>
+            {description && (
+              <Card.Description {...stylex.props(styles.description)}>
+                {description}
+              </Card.Description>
+            )}
           </Card.Header>
           <Card.Content>
             <form
@@ -196,63 +202,21 @@ export function CreateWorkspacePage({
                   value={workspaceName}
                   onChange={(event) => onWorkspaceNameChange(event.target.value)}
                   disabled={creating}
-                  aria-invalid={Boolean(error) || undefined}
-                  aria-describedby={error ? WORKSPACE_NAME_ERROR_ID : undefined}
                 />
-                {error ? (
-                  <p id={WORKSPACE_NAME_ERROR_ID} role="alert" {...stylex.props(surface.error)}>
-                    {error}
-                  </p>
-                ) : null}
-                <p {...stylex.props(surface.hint)}>
-                  {t(
-                    'organization.workspaceNameHint',
-                    'You can change this name later in settings'
-                  )}
-                </p>
               </div>
 
               <div {...stylex.props(styles.fieldStack)}>
-                <div {...stylex.props(styles.between)}>
+                <div {...stylex.props(styles.labelRow)}>
                   <UiField.Label htmlFor="workspace-slug">
-                    {t('organization.workspaceSlug', 'Workspace slug')}
+                    {t('organization.workspaceSlug', 'Workspace handle')}
                   </UiField.Label>
-                  <div {...stylex.props(styles.row)}>
-                    {canResetSlug ? (
-                      <button
-                        type="button"
-                        {...stylex.props(styles.reset)}
-                        onClick={onResetWorkspaceSlug}
-                        disabled={creating}
-                      >
-                        {t('organization.workspaceSlugReset')}
-                      </button>
-                    ) : null}
-                    {workspaceSlug && !slugErrorType && (slugChecking || slugAvailable) ? (
-                      <span
-                        role="status"
-                        aria-live="polite"
-                        {...stylex.props(
-                          styles.slugStatus,
-                          slugAvailable && !slugChecking && styles.slugStatusAvailable
-                        )}
-                      >
-                        {slugChecking ? (
-                          <>
-                            <Spinner size="small" />
-                            {t('organization.workspaceSlugChecking', 'Checking availability…')}
-                          </>
-                        ) : (
-                          <>
-                            <Check size={13} strokeWidth={2} aria-hidden="true" />
-                            {t('organization.workspaceSlugAvailable', 'Slug available')}
-                          </>
-                        )}
-                      </span>
-                    ) : null}
-                  </div>
+                  <WorkspaceSlugStatus
+                    checking={slugStatusShown && slugChecking}
+                    available={slugStatusShown && slugAvailable}
+                    disabled={creating}
+                    onReset={canResetSlug ? onResetWorkspaceSlug : undefined}
+                  />
                 </div>
-
                 <Input
                   id="workspace-slug"
                   type="text"
@@ -261,24 +225,19 @@ export function CreateWorkspacePage({
                   onChange={(event) => onWorkspaceSlugChange(event.target.value)}
                   disabled={creating}
                   aria-invalid={Boolean(slugErrorType) || undefined}
-                  aria-describedby={slugErrorType ? WORKSPACE_SLUG_ERROR_ID : undefined}
+                  aria-describedby={WORKSPACE_SLUG_ERROR_ID}
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
                   xstyle={styles.slugInput}
                 />
-                {slugErrorType ? (
-                  <p
-                    id={WORKSPACE_SLUG_ERROR_ID}
-                    role="alert"
-                    {...stylex.props(surface.smallError)}
-                  >
-                    {t(`organization.workspaceSlugError.${slugErrorType}`)}
-                  </p>
-                ) : null}
+                <WorkspaceSlugHint id={WORKSPACE_SLUG_ERROR_ID} error={slugErrorType} />
               </div>
 
               {creationOptions}
 
               {paidRequired ? (
-                <div {...stylex.props(styles.fieldStack, styles.billing)}>
+                <div {...stylex.props(styles.fieldStack)}>
                   <div {...stylex.props(styles.billingHeading)}>
                     {t('organization.plusBillingInterval', 'Billing interval')}
                   </div>
@@ -363,28 +322,27 @@ export function CreateWorkspacePage({
                 disabled={!canSubmit}
                 xstyle={[surface.fullWidth, styles.submit]}
               >
-                {creating ? (
-                  <span {...stylex.props(surface.row)}>
-                    <Spinner
-                      diameter="calc(var(--spacing) * 4)"
-                      className={stylex.props(surface.spinnerMargin).className}
-                    />
-                    {creatingLabel ??
-                      (paidRequired
-                        ? t('billing.startingCheckout', 'Starting checkout…')
-                        : t('common.creating', 'Creating…'))}
-                  </span>
-                ) : (
-                  <span {...stylex.props(surface.row)}>
-                    {paidRequired
-                      ? t('organization.continueToCheckout', 'Continue to checkout')
-                      : t('organization.createWorkspace', 'Create workspace')}
-                    <ArrowRight {...stylex.props(surface.smallIcon, styles.trailingIcon)} />
-                  </span>
+                {creating && <Spinner size="small" />}
+                {creating
+                  ? (creatingLabel ??
+                    (paidRequired
+                      ? t('billing.startingCheckout', 'Starting checkout…')
+                      : t('common.creating', 'Creating…')))
+                  : paidRequired
+                    ? t('organization.continueToCheckout', 'Continue to checkout')
+                    : t('organization.createWorkspace', 'Create workspace')}
+                {!creating && (
+                  <ArrowRight {...stylex.props(surface.smallIcon)} aria-hidden="true" />
                 )}
               </Button>
 
               {paidRequired ? <SubscribeConsentNotice {...stylex.props(surface.center)} /> : null}
+
+              {error ? (
+                <Alert.Root ref={scrollIntoView} tone="danger">
+                  <Alert.Description>{error}</Alert.Description>
+                </Alert.Root>
+              ) : null}
             </form>
           </Card.Content>
         </Card.Root>
@@ -430,7 +388,7 @@ const styles = stylex.create({
   formStack: {
     display: 'flex',
     flexDirection: 'column',
-    gap: space[4],
+    gap: `calc(${space[4]} + ${space[1]})`,
   },
   fieldStack: {
     display: 'flex',
@@ -444,45 +402,11 @@ const styles = stylex.create({
     fontFamily: 'var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)',
   },
   back: { marginBottom: space[2], marginLeft: `calc(${space[2]} * -1)` },
-  between: {
+  labelRow: {
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: space[2],
-  },
-  row: { display: 'flex', alignItems: 'center', gap: space[2] },
-  slugStatus: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: space[1],
-    fontSize: text.footnoteSize,
-    lineHeight: text.footnoteLeading,
-    color: colors.secondaryLabel,
-  },
-  slugStatusAvailable: {
-    color: colors.success,
-  },
-  reset: {
-    padding: 0,
-    borderWidth: 0,
-    borderStyle: 'none',
-    backgroundColor: 'transparent',
-    borderRadius: radius.mini,
-    fontFamily: 'inherit',
-    fontSize: text.footnoteSize,
-    lineHeight: text.footnoteLeading,
-    color: { default: colors.secondaryLabel, ':hover': colors.label },
-    cursor: { default: 'pointer', ':disabled': 'default' },
-    opacity: { default: 1, ':disabled': control.disabledOpacity },
-    pointerEvents: { default: 'auto', ':disabled': 'none' },
-    outlineStyle: 'none',
-    boxShadow: { default: 'none', ':focus-visible': FOCUS_RING },
-  },
-  billing: {
-    borderTopWidth: '1px',
-    borderTopStyle: 'solid',
-    borderTopColor: colors.separator,
-    paddingTop: space[4],
   },
   billingHeading: {
     fontSize: text.subheadlineSize,
@@ -546,5 +470,4 @@ const styles = stylex.create({
     textWrap: 'balance',
     color: colors.secondaryLabel,
   },
-  trailingIcon: { marginLeft: space[2] },
 });
