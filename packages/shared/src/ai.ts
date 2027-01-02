@@ -1844,7 +1844,19 @@ export type SystemNoticeName =
   | 'agent_switched'
   | 'bot_trigger_receipt'
   | 'bot_collab_request'
+  | 'bot_chat_member_changed'
   | 'session_settled';
+
+/**
+ * Metadata for the quiet system notice persisted when a member joins or leaves a Bot group chat.
+ */
+export type BotChatMemberChangedMeta = {
+  readonly action: 'added' | 'left';
+  readonly actorUserId: string;
+  readonly actorName?: string;
+  readonly memberUserId: string;
+  readonly memberName?: string;
+};
 
 /**
  * Metadata for the agent_switched system notice emitted when a session switches to another agent.
@@ -2149,6 +2161,7 @@ export type SystemNoticeMeta = {
   agent_switched: AgentSwitchedMeta;
   bot_trigger_receipt: BotTriggerReceiptMeta;
   bot_collab_request: BotCollabRequestNoticeMeta;
+  bot_chat_member_changed: BotChatMemberChangedMeta;
   session_settled: SessionSettledMeta;
 };
 

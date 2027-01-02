@@ -1,24 +1,28 @@
 import {
   applyBotAvatarsFlockEvents,
   applyBotBoardFlockEvents,
+  applyBotChatFlockEvents,
   applyBotCollabHistoryFlockEvents,
   applyBotInboxCardFlockEvents,
   applyBotRequestsFlockEvents,
   applyBotTicketFlockEvents,
   applyBotWorkItemFlockEvents,
   getBotAvatarsFlockDocId,
+  getBotChatsFlockDocId,
   getBotInboxFlockDocId,
   getBotRequestsFlockDocId,
   getBotStateFlockDocId,
   readAllBotRequestsByBotFromFlock,
   readBotAvatarsFromFlock,
   readBotBoardsFromBotFlock,
+  readBotChatsFromFlock,
   readBotCollabHistoryFromBotFlock,
   readBotInboxCardsFromFlock,
   readBotTicketsFromBotFlock,
   readBotWorkItemsFromBotFlock,
   type BotAvatarRow,
   type BotBoardDoc,
+  type BotChatDoc,
   type BotCollabRequestDoc,
   type BotFlockReadable,
   type BotFlockScanRow,
@@ -226,6 +230,14 @@ const avatarsRooms = createKeyedSharedFlockRoomRegistry<Readonly<Record<string, 
 
 const EMPTY_BOT_BOARDS: Readonly<Record<string, BotBoardDoc>> = Object.freeze({});
 const EMPTY_BOT_TICKETS: Readonly<Record<string, BotTicketDoc>> = Object.freeze({});
+const EMPTY_BOT_CHATS: Readonly<Record<string, BotChatDoc>> = Object.freeze({});
+
+const botChatsRooms = createKeyedSharedFlockRoomRegistry<Readonly<Record<string, BotChatDoc>>>({
+  label: 'bot chats flock',
+  empty: EMPTY_BOT_CHATS,
+  read: readBotChatsFromFlock,
+  applyEvents: applyBotChatFlockEvents,
+});
 
 const boardsRooms = createKeyedSharedFlockRoomRegistry<Readonly<Record<string, BotBoardDoc>>>({
   label: 'bot boards flock',
@@ -357,4 +369,22 @@ export function acquireBotTicketsRoom(
     listener(ticketsRooms.peek(runtime, docId));
   });
   return { snapshot: ticketsRooms.peek(runtime, docId), release };
+}
+
+export function peekBotChatsRoom(
+  runtime: WorkspaceRuntime | null
+): Readonly<Record<string, BotChatDoc>> | null {
+  if (!runtime) return null;
+  return botChatsRooms.peek(runtime, getBotChatsFlockDocId(runtime.workspaceId));
+}
+
+export function acquireBotChatsRoom(
+  runtime: WorkspaceRuntime,
+  listener: (chats: Readonly<Record<string, BotChatDoc>>) => void
+) {
+  const docId = getBotChatsFlockDocId(runtime.workspaceId);
+  const release = botChatsRooms.subscribe(runtime, docId, () => {
+    listener(botChatsRooms.peek(runtime, docId));
+  });
+  return { snapshot: botChatsRooms.peek(runtime, docId), release };
 }

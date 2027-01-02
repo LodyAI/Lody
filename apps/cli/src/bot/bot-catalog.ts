@@ -5,9 +5,11 @@ import {
   BOT_INBOX_RETENTION_LIMIT,
   BOT_PROMISE_RETENTION_LIMIT,
   BOT_TRIGGER_WORK_ITEMS_RETENTION_LIMIT,
+  canAccessBotChat,
   canAccessBotSessionForUser,
   canManageWorkspaceBot,
   deleteBotBoardFromBotFlock,
+  deleteBotChatFromFlock,
   deleteBotChildWatchFromBotFlock,
   deleteBotInboxCardFromFlock,
   deleteBotPromiseFromBotFlock,
@@ -16,6 +18,7 @@ import {
   deleteBotWatchedPrFromBotFlock,
   deleteBotWorkItemFromBotFlock,
   findWorkspaceBotBySessionId,
+  getBotChatsFlockDocId,
   getBotInboxFlockDocId,
   getBotRequestsFlockDocId,
   getBotStateFlockDocId,
@@ -29,6 +32,7 @@ import {
   normalizeBotWorkItemsMap,
   readAllBotRequestsFromFlock,
   readBotBoardsFromBotFlock,
+  readBotChatsFromFlock,
   readBotChildWatchesFromBotFlock,
   readBotCollabHistoryFromBotFlock,
   readBotInboxCardsFromFlock,
@@ -45,7 +49,9 @@ import {
   readSessionBotKind,
   readWorkspaceBotFromFlock,
   readWorkspaceBotsFromFlock,
+  writeBotChatToFlock,
   writeBotTurnDigestToBotFlock,
+  type BotChatDoc,
   type BotTurnDigestPointer,
   resolveBotChildSessionScope,
   resolveBotWorkItemsFlockBotId,
@@ -138,6 +144,7 @@ type BotWritableFlockDoc = BotFlockWritable<BotStateWorkItemKey> &
   BotFlockWritable<BotStateTicketKey> &
   BotFlockWritable<BotStateWatchedPrKey> &
   BotFlockWritable<import('@lody/shared').BotStateTurnDigestKey> &
+  BotFlockWritable<import('@lody/shared').BotChatsFlockKey> &
   BotFlockWritable<BotRequestsFlockKey> &
   BotFlockWritable<BotInboxCardKey>;
 
@@ -907,6 +914,24 @@ export async function assertBotSessionExecutionAccess(
   }
   const verdict = canAccessBotSessionForUser(verifiedBot, meta, requesterUserId);
   if (!verdict.allowed) {
+    // Allow authorized group-chat members when a matching BotChatDoc backs this session.
+    if (
+      (verdict.reason === 'bot_private' || verdict.reason === 'bot_owner_only') &&
+      verifiedBot &&
+      workspaceId &&
+      requesterUserId
+    ) {
+      const chats = await readBotChatsFromRepo(repo, workspaceId);
+      const groupChat = Object.values(chats).find((c) => c.sessionId === meta.id);
+      if (groupChat && canAccessBotChat(groupChat, verifiedBot, requesterUserId)) {
+        if (!isBotRuntimeAgentAllowed(agent ?? meta)) {
+          throw new Error(
+            '[BOT_AGENT_UNSUPPORTED] Bots only run on Lody Agent. Start a new chat or update this Bot to Lody Agent.'
+          );
+        }
+        return verifiedBot;
+      }
+    }
     switch (verdict.reason) {
       case 'bot_archived':
         throw new Error('[BOT_ACCESS_REVOKED] This Bot has been archived by its owner.');
@@ -1036,6 +1061,38 @@ export async function patchSessionBotMarkerFresh(
     }
   }
 }
+
+export const readBotChatsFromRepo = (
+  repo: WorkspaceFlockRepoLike | null | undefined,
+  workspaceId: WorkspaceId
+): Promise<Record<string, BotChatDoc>> =>
+  withFlockDocRead(repo, getBotChatsFlockDocId(workspaceId), readBotChatsFromFlock, {});
+
+export const upsertBotChatInRepo = (
+  repo: WorkspaceFlockWritableRepoLike | null | undefined,
+  workspaceId: WorkspaceId,
+  chatId: string,
+  updater: (existing: BotChatDoc | undefined) => BotChatDoc | null
+): Promise<BotChatDoc | null> =>
+  withFlockDocWrite(repo, getBotChatsFlockDocId(workspaceId), (flock) => {
+    const current = readBotChatsFromFlock(flock);
+    const next = updater(current[chatId]);
+    if (!next) return null;
+    writeBotChatToFlock(flock, next);
+    return next;
+  });
+
+export const deleteBotChatInRepo = (
+  repo: WorkspaceFlockWritableRepoLike | null | undefined,
+  workspaceId: WorkspaceId,
+  chatId: string
+): Promise<boolean> =>
+  withFlockDocWrite(
+    repo,
+    getBotChatsFlockDocId(workspaceId),
+    (flock) => deleteBotChatFromFlock(flock, chatId),
+    { fallback: false, catchErrors: true }
+  );
 
 export const readBotTurnDigestFromRepo = (
   repo: WorkspaceFlockRepoLike | null | undefined,

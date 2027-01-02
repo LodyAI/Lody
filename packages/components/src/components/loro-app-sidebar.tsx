@@ -404,7 +404,7 @@ import { openAnnualReviewAtom } from '@/atoms/annual-review';
 import { isAnnualReviewSeason } from '@/lib/annual-review';
 import { archivedSessionListAtom, docMetaCacheScopeAtom } from '@/atoms/doc-meta';
 import { SidebarSpecialistBotsSection } from '@/components/bot/sidebar-specialist-bots-section';
-import { BotNavigationList } from '@/components/bot/bot-navigation-list';
+import { BotChatsHost } from '@/components/bot/bot-chats-host';
 import { useOpenBotConversation } from '@/components/bot/bot-hosted-session';
 import { useWorkspaceBots } from '@/components/bot/use-workspace-bots';
 import { useBotHostedSessions } from '@/hooks/use-bot-hosted-sessions';
@@ -4607,6 +4607,22 @@ export function LoroAppSidebar({
     },
     [closeMobileDrawer, router, workspaceSlug]
   );
+  const navigateToBotChat = useCallback(
+    (botId: string, chatId: string) => {
+      if (!workspaceSlug) return;
+      closeMobileDrawer();
+      void router.navigate({
+        to: '/$workspaceName/bots/$botId',
+        params: { workspaceName: workspaceSlug, botId },
+        search: { chatId },
+      });
+    },
+    [closeMobileDrawer, router, workspaceSlug]
+  );
+  const selectedBotChatId = useMemo(() => {
+    const raw = (location.search as { chatId?: unknown } | undefined)?.chatId;
+    return typeof raw === 'string' && raw.trim() ? raw.trim() : null;
+  }, [location.search]);
   const openBotConversation = useOpenBotConversation();
 
   const [navigationSection, setNavigationSection] = useAtom(navigationSectionAtom);
@@ -6098,7 +6114,7 @@ export function LoroAppSidebar({
                 onConnectFolder: isElectron && runtime ? handleImportLocalProject : undefined,
                 onConnectGithub: githubAvailable ? handleLinkRepoClicked : undefined,
                 botList: (
-                  <BotNavigationList
+                  <BotChatsHost
                     {...botNavigation}
                     selectedBotId={
                       selectedBotId ??
@@ -6106,8 +6122,11 @@ export function LoroAppSidebar({
                         ? (botHostedSessions.get(selectedSessionId) ?? null)
                         : null)
                     }
+                    selectedChatId={selectedBotChatId}
                     showConversations={overlay ? activeNav === 'today' : todayPinned}
+                    workspaceSlug={workspaceSlug}
                     onSelectBot={navigateToBot}
+                    onSelectChat={navigateToBotChat}
                     onEditBot={(botId) =>
                       setSpecialistBotDialog({ open: true, mode: 'edit', botId })
                     }

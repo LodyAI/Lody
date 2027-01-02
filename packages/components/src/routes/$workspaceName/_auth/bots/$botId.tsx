@@ -11,11 +11,17 @@ const styles = stylex.create({
 });
 
 export const Route = createFileRoute('/$workspaceName/_auth/bots/$botId')({
+  validateSearch: (search: Record<string, unknown>): { chatId?: string } => ({
+    ...(typeof search.chatId === 'string' && search.chatId.trim()
+      ? { chatId: search.chatId.trim() }
+      : {}),
+  }),
   component: BotDetailRoute,
 });
 
 function BotDetailRoute() {
   const { workspaceName, botId } = Route.useParams();
+  const { chatId } = Route.useSearch();
   const botModeEnabled = useAtomValue(botModeFeatureEnabledAtom);
 
   if (!botModeEnabled) {
@@ -25,7 +31,7 @@ function BotDetailRoute() {
   return (
     <AppThemeShell>
       <div {...stylex.props(styles.root)} data-window-workspace-ready={workspaceName}>
-        <BotDetail botId={botId as BotId} />
+        <BotDetail botId={botId as BotId} chatId={chatId} />
       </div>
     </AppThemeShell>
   );

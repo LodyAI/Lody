@@ -1,9 +1,11 @@
 import {
   BOT_AVATAR_ROW_VERSION,
   botAvatarsFlockKeys,
+  botChatsFlockKeys,
   botRequestsFlockKeys,
   botStateFlockKeys,
   getBotAvatarsFlockDocId,
+  getBotChatsFlockDocId,
   getBotRequestsFlockDocId,
   getBotStateFlockDocId,
   getMachineFlockDocId,
@@ -11,6 +13,7 @@ import {
   getWorkspaceFlockDocId,
   machineFlockKeys,
   normalizeBotAvatarRow,
+  normalizeBotChatDoc,
   normalizeMcpDefaultSelection,
   normalizeMemberGitIdentityPreference,
   normalizeBotCollabRequestDoc,
@@ -25,6 +28,7 @@ import {
   type AgentRole,
   type AgentRoleId,
   type BotCollabRequestDoc,
+  type BotChatDoc,
   type BotId,
   type BotTicketDoc,
   type BotWorkItemDoc,
@@ -186,6 +190,32 @@ export const writeWorkspaceBotTicket = (
     normalized,
     'Bot state flock'
   );
+};
+
+/** Write a Bot group chat / channel record (`['chat', chatId]`) in lazy `{workspaceId}:bc`. */
+export const writeWorkspaceBotChat = (
+  deps: WorkspaceCatalogWriteDeps,
+  chat: BotChatDoc
+): Promise<void> => {
+  const normalized = normalizeBotChatDoc(chat, chat.chatId);
+  if (!normalized) throw new Error('Invalid Bot Chat');
+  return putFlockRow(
+    deps,
+    getBotChatsFlockDocId(deps.workspaceId),
+    botChatsFlockKeys.chat(normalized.chatId),
+    normalized,
+    'Bot chats flock'
+  );
+};
+
+/** Delete a Bot group chat / channel record (`['chat', chatId]`) from lazy `{workspaceId}:bc`. */
+export const deleteWorkspaceBotChat = async (
+  deps: WorkspaceCatalogWriteDeps,
+  chatId: string
+): Promise<void> => {
+  const docId = getBotChatsFlockDocId(deps.workspaceId);
+  await deps.writer.flockRowDelete(docId, botChatsFlockKeys.chat(chatId));
+  void uploadFlockDoc(deps, docId, 'Bot chats flock');
 };
 
 /** Write a cross-member Bot collaboration request (`['request', toBotId, requestId]`) in `{workspaceId}:br`. */

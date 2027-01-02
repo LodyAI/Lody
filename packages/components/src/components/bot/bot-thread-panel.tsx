@@ -290,6 +290,8 @@ export interface BotThreadPanelProps {
   agentActivityLabel?: string | null;
   agentActivityTone?: AgentActivityTone;
   conversationFontSize?: ConversationFontSize;
+  showSenderIdentity?: boolean;
+  botMentionScope?: 'none' | 'direct' | 'all';
   isVisible?: boolean;
 }
 
@@ -314,6 +316,8 @@ export function BotThreadPanel({
   agentActivityLabel = null,
   agentActivityTone = 'primary',
   conversationFontSize = DEFAULT_CONVERSATION_FONT_SIZE,
+  showSenderIdentity = false,
+  botMentionScope = 'none',
   isVisible = true,
 }: BotThreadPanelProps) {
   const { t } = useTranslation();
@@ -781,6 +785,7 @@ export function BotThreadPanel({
                 agentActivityLabel={threadActivityLabel}
                 agentActivityTone={agentActivityTone}
                 conversationFontSize={conversationFontSize}
+                showSenderIdentity={showSenderIdentity}
                 onNavigateSession={onNavigateSession}
                 className={stylex.props(styles.fullHeight).className}
               />
@@ -796,6 +801,7 @@ export function BotThreadPanel({
                       tone={composerTone}
                       variant="session"
                       currentSessionId={coordinatorSessionId}
+                      botMentionScope={botMentionScope}
                       promptRef={promptRef}
                       promptValue={promptValue}
                       onPromptChange={setPromptValue}

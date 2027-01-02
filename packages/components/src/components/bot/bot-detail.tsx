@@ -1,5 +1,6 @@
 import * as stylex from '@stylexjs/stylex';
 import {
+  canAccessBotChat,
   canAccessBotSessionForUser,
   canDirectChatWorkspaceBot,
   canManageWorkspaceBot,
@@ -13,6 +14,7 @@ import {
   type SessionId,
   type SessionMeta,
   type SessionPullRequestView,
+  type WorkspaceBot,
 } from '@lody/shared';
 import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
 import { Button } from '@lody/ui/button';
@@ -128,6 +130,7 @@ import { BotNewChatButton, BotSessionTopBar } from './lody-bot-icon';
 import { SessionFileContentView } from '@/components/sessions/session-file-content-view';
 import { BotTaskBoard } from './bot-task-board';
 import { SpecialistBotDialog } from './specialist-bot-dialog';
+import { useBotChats } from './use-bot-chats';
 
 const styles = stylex.create({
   rootFill: {
@@ -284,9 +287,11 @@ function BotAccessGate({
 interface BotDetailProps {
   /** First-class `BotId` from `/$workspaceName/bots/$botId` (also falls back to `activeSessionId`). */
   botId: BotId | string;
+  /** Optional group chat / channel ID from `?chatId=<id>`. */
+  chatId?: string;
 }
 
-export function BotDetail({ botId }: BotDetailProps) {
+export function BotDetail({ botId, chatId }: BotDetailProps) {
   const { t } = useTranslation();
   const router = useRouter();
   const isMobile = useIsMobile();
@@ -351,7 +356,33 @@ export function BotDetail({ botId }: BotDetailProps) {
     [bot, isOwner, members]
   );
 
-  const botSessionId = (bot && canDirectChatBot ? bot.activeSessionId : '') as SessionId;
+  const botsById = useMemo(() => {
+    const map = new Map<BotId, WorkspaceBot>();
+    if (bot) map.set(bot.id, bot);
+    return map;
+  }, [bot]);
+  const botChatsState = useBotChats({
+    currentUserId,
+    botsById,
+    enabled: Boolean(chatId && bot),
+  });
+  const activeGroupChat = useMemo(
+    () =>
+      chatId && bot
+        ? (botChatsState.chats.find((c) => c.chatId === chatId && c.botId === bot.id) ?? null)
+        : null,
+    [bot, botChatsState.chats, chatId]
+  );
+  const canAccessActiveGroupChat = Boolean(
+    activeGroupChat && bot && canAccessBotChat(activeGroupChat, bot, currentUserId)
+  );
+  const botSessionId = (
+    canAccessActiveGroupChat && activeGroupChat
+      ? activeGroupChat.sessionId
+      : bot && canDirectChatBot
+        ? bot.activeSessionId
+        : ''
+  ) as SessionId;
   const activeSession = useAtomValue(
     sessionMetaAtomFamily(botSessionId ? getSessionRoomId(botSessionId) : '')
   );
@@ -889,13 +920,14 @@ export function BotDetail({ botId }: BotDetailProps) {
 
   const isSessionAccessDenied = Boolean(
     bot &&
+    !canAccessActiveGroupChat &&
     canDirectChatBot &&
     activeSession &&
     !canAccessBotSessionForUser(bot, activeSession, currentUserId).allowed
   );
 
   // Immediate UI revocation gate when the Bot owner switches a shared Bot back to private or archives it.
-  if (bot && (!canDiscoverBot || isSessionAccessDenied)) {
+  if (bot && ((!canDiscoverBot && !canAccessActiveGroupChat) || isSessionAccessDenied)) {
     return (
       <BotAccessGate
         testId="bot-access-revoked"
@@ -923,7 +955,7 @@ export function BotDetail({ botId }: BotDetailProps) {
   }
 
   // A colleague's Primary Bot opens the request conversation, never its private Session.
-  if (bot && canDiscoverBot && !canDirectChatBot) {
+  if (bot && canDiscoverBot && !canDirectChatBot && !canAccessActiveGroupChat) {
     const colleagueName = ownerDisplayName ?? bot.name;
     if (ownPrimaryBot) {
       return (
