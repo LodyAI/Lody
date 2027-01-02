@@ -1,6 +1,7 @@
 import { recoveryAvailabilityMessage } from '@/lib/e2ee-actionable-failure';
 import { isElectronRenderer } from '@/lib/electron';
 import { isWebAssemblyCryptoAvailable } from '@lody/e2ee-core/protocol';
+import { E2eePasswordField } from '../../e2ee/e2ee-password-field';
 import { E2eeWasmUnavailableCard } from '../../e2ee/e2ee-wasm-unavailable-card';
 import { useAtomValue } from 'jotai';
 import { useContext, useEffect, useRef, useState } from 'react';
@@ -23,14 +24,11 @@ import { Alert } from '@lody/ui/alert';
 import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
 import { Collapsible } from '@lody/ui/collapsible';
-import { Field } from '@lody/ui/field';
-import { Input } from '@lody/ui/input';
 import { Menu } from '@lody/ui/menu';
-import { PasswordInput } from '@lody/ui/password-input';
 import { Spinner } from '@lody/ui/spinner';
 import { AlertDialog } from '@/ui/dialog';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { duration, radius, space, text } from '@lody/ui/tokens/scales.stylex';
+import { duration, space, text } from '@lody/ui/tokens/scales.stylex';
 import { e2eeRecoveryVaultFeatureEnabledAtom } from '@/atoms/settings';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import { CompactRow, CompactSection } from '../compact-layout';
@@ -51,6 +49,8 @@ import {
   type RecoveryUnlockMethod,
   type RecoveryUnlockOptions,
 } from './recovery-port';
+import { RecoveryNewPasswordFields } from './recovery-new-password-fields';
+import { RecoveryPasskeyField } from './recovery-passkey-field';
 import {
   RecoverySwitchAddDialog,
   validRecoveryPasswordInput,
@@ -97,6 +97,7 @@ const styles = stylex.create({
     flexDirection: 'column',
     gap: space[2],
   },
+  dialogForm: { display: 'flex', flexDirection: 'column', gap: space[4] },
   actions: { display: 'flex', gap: space[2], flexWrap: 'wrap', alignItems: 'center' },
   methodRow: {
     display: 'flex',
@@ -157,17 +158,6 @@ const styles = stylex.create({
   },
   methodMetaSuccess: { color: colors.success },
   methodMetaWarning: { color: colors.warning },
-  // Said before the system's passkey sheets appear, so a second (or third) sheet reads
-  // as an expected step rather than a fault.
-  promptNote: {
-    margin: 0,
-    padding: space[3],
-    borderRadius: radius.medium,
-    backgroundColor: colors.secondaryBackground,
-    fontSize: text.subheadlineSize,
-    lineHeight: text.subheadlineLeading,
-    color: colors.secondaryLabel,
-  },
   methodNote: {
     margin: 0,
     fontSize: text.footnoteSize,
@@ -550,6 +540,9 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
   const [passkeyKnown, setPasskeyKnown] = useState(false);
   const [events, setEvents] = useState<readonly RecoverySecurityEvent[]>([]);
   const [naming, setNaming] = useState<PasskeyCreation & { mode: 'add' | 'create' }>();
+  /** What the naming dialog still says while it closes. */
+  const [lastNaming, setLastNaming] = useState(naming);
+  if (naming && naming !== lastNaming) setLastNaming(naming);
   const [passkeyFallback, setPasskeyFallback] = useState<PasskeyCreation>();
   const [passkeys, setPasskeys] = useState<readonly RecoveryPasskey[]>();
   const [pending, setPending] = useState<readonly RecoveryPasskey[]>([]);
@@ -1354,7 +1347,6 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
 
   const changeNeedsCurrentPassword =
     passwordDialog === 'change' && !(passkey && hasPasskey === true);
-  const passwordMismatch = confirmPassword.length > 0 && nextPassword !== confirmPassword;
   const canSubmitPasswordDialog =
     !busy &&
     validRecoveryPasswordInput(nextPassword) &&
@@ -1385,10 +1377,6 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
   const activePasskey = hasPasskey === true || (!hasFile && !hasPassword && hasPasskey !== false);
   const fileCanRestore = canRestore && (mode === 'failed' || hasFile);
   const passkeyCanRestore = passkey && canRestore && hasPasskey !== false;
-  const passwordLabels = {
-    show: t('e2ee.recovery.passwordShow'),
-    hide: t('e2ee.recovery.passwordHide'),
-  };
 
   const runSaveFileAction = async (
     unlockMethod?: RecoveryUnlockMethod,
@@ -2315,38 +2303,21 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
           if (!open) setNaming(undefined);
         }}
       >
-        <AlertDialog.Content>
+        <AlertDialog.Content width={440}>
           <AlertDialog.Header>
             <AlertDialog.Title>
               {t(
-                naming?.mode === 'create'
+                lastNaming?.mode === 'create'
                   ? 'e2ee.recovery.passkeyNameTitle'
                   : 'e2ee.recovery.passkeyAddNew'
               )}
             </AlertDialog.Title>
-            <AlertDialog.Description>
-              {t(
-                naming?.mode === 'create'
-                  ? 'e2ee.recovery.passkeyNameHelp'
-                  : 'e2ee.recovery.passkeyAddHelp'
-              )}
-            </AlertDialog.Description>
           </AlertDialog.Header>
-          <Input
-            aria-label={t('e2ee.recovery.passkeyNameLabel')}
-            value={naming?.label ?? ''}
-            maxLength={64}
-            onChange={(event) =>
-              setNaming((prev) => (prev ? { ...prev, label: event.target.value } : prev))
-            }
+          <RecoveryPasskeyField
+            adding={lastNaming?.mode !== 'create'}
+            label={lastNaming?.label ?? ''}
+            onChange={(label) => setNaming((prev) => (prev ? { ...prev, label } : prev))}
           />
-          <p data-testid="e2ee-passkey-prompts" {...stylex.props(styles.promptNote)}>
-            {t(
-              naming?.mode === 'create'
-                ? 'e2ee.recovery.passkeyPromptsCreate'
-                : 'e2ee.recovery.passkeyPromptsAdd'
-            )}
-          </p>
           <AlertDialog.Footer>
             <AlertDialog.Cancel>{t('common.cancel')}</AlertDialog.Cancel>
             <Button
@@ -2364,7 +2335,7 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
                 );
               }}
             >
-              {naming?.mode === 'create'
+              {lastNaming?.mode === 'create'
                 ? t('e2ee.recovery.createWithPasskey')
                 : t('e2ee.recovery.passkeyAddNew')}
             </Button>
@@ -2426,8 +2397,9 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
           if (!open) closePasswordDialog();
         }}
       >
-        <AlertDialog.Content>
+        <AlertDialog.Content width={440}>
           <form
+            {...stylex.props(styles.dialogForm)}
             onSubmit={(event) => {
               event.preventDefault();
               if (!canSubmitPasswordDialog) return;
@@ -2481,60 +2453,25 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
                     ? t('e2ee.recovery.passwordChangeTitle')
                     : t('e2ee.recovery.passwordSetTitle')}
               </AlertDialog.Title>
-              <AlertDialog.Description>
-                {passwordDialog === 'create'
-                  ? t('e2ee.recovery.passwordCreateHelp')
-                  : passwordDialog === 'change'
-                    ? t('e2ee.recovery.passwordChangeHelp')
-                    : t('e2ee.recovery.passwordSetHelp')}
-              </AlertDialog.Description>
             </AlertDialog.Header>
-            <div {...stylex.props(styles.dialogFields)}>
+            <div {...stylex.props(styles.dialogForm)}>
               {changeNeedsCurrentPassword && (
-                <Field.Root>
-                  <Field.Label>{t('e2ee.recovery.passwordCurrentLabel')}</Field.Label>
-                  <PasswordInput
-                    autoComplete="current-password"
-                    data-testid="e2ee-recovery-current-password"
-                    aria-label={t('e2ee.recovery.passwordCurrentLabel')}
-                    placeholder={t('e2ee.recovery.passwordCurrentLabel')}
-                    labels={passwordLabels}
-                    disabled={busy}
-                    value={currentPassword}
-                    onChange={(event) => setCurrentPassword(event.target.value)}
-                  />
-                </Field.Root>
+                <E2eePasswordField
+                  label={t('e2ee.recovery.passwordCurrentLabel')}
+                  autoComplete="current-password"
+                  data-testid="e2ee-recovery-current-password"
+                  disabled={busy}
+                  value={currentPassword}
+                  onChange={(event) => setCurrentPassword(event.target.value)}
+                />
               )}
-              <Field.Root>
-                <Field.Label>{t('e2ee.recovery.passwordLabel')}</Field.Label>
-                <PasswordInput
-                  autoComplete="new-password"
-                  data-testid="e2ee-recovery-new-password"
-                  aria-label={t('e2ee.recovery.passwordLabel')}
-                  placeholder={t('e2ee.recovery.passwordPlaceholder')}
-                  labels={passwordLabels}
-                  disabled={busy}
-                  value={nextPassword}
-                  onChange={(event) => setNextPassword(event.target.value)}
-                />
-                <Field.Description>{t('e2ee.recovery.passwordLengthHint')}</Field.Description>
-              </Field.Root>
-              <Field.Root invalid={passwordMismatch}>
-                <Field.Label>{t('e2ee.recovery.passwordConfirmLabel')}</Field.Label>
-                <PasswordInput
-                  autoComplete="new-password"
-                  data-testid="e2ee-recovery-confirm-password"
-                  aria-label={t('e2ee.recovery.passwordConfirmLabel')}
-                  placeholder={t('e2ee.recovery.passwordConfirmPlaceholder')}
-                  labels={passwordLabels}
-                  disabled={busy}
-                  value={confirmPassword}
-                  onChange={(event) => setConfirmPassword(event.target.value)}
-                />
-                {passwordMismatch && (
-                  <Field.Error>{t('e2ee.recovery.passwordMismatch')}</Field.Error>
-                )}
-              </Field.Root>
+              <RecoveryNewPasswordFields
+                password={nextPassword}
+                confirmPassword={confirmPassword}
+                setPassword={setNextPassword}
+                setConfirmPassword={setConfirmPassword}
+                busy={busy}
+              />
               {dialogError && (
                 <Alert.Root tone="danger">
                   <Alert.Description>{t(dialogError)}</Alert.Description>
@@ -2580,8 +2517,9 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
           if (!open) closeUnlockPrompt();
         }}
       >
-        <AlertDialog.Content>
+        <AlertDialog.Content width={440}>
           <form
+            {...stylex.props(styles.dialogForm)}
             onSubmit={(event) => {
               event.preventDefault();
               if (busy || !validRecoveryPasswordInput(unlockPassword) || !unlockPrompt) return;
@@ -2600,21 +2538,15 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
                 {t('e2ee.recovery.passwordUnlockHelp')}
               </AlertDialog.Description>
             </AlertDialog.Header>
-            <div {...stylex.props(styles.dialogFields)}>
-              <Field.Root>
-                <Field.Label>{t('e2ee.recovery.passwordLabel')}</Field.Label>
-                <PasswordInput
-                  autoComplete="current-password"
-                  data-testid="e2ee-recovery-unlock-password"
-                  aria-label={t('e2ee.recovery.passwordLabel')}
-                  placeholder={t('e2ee.recovery.passwordPlaceholder')}
-                  labels={passwordLabels}
-                  disabled={busy}
-                  value={unlockPassword}
-                  onChange={(event) => setUnlockPassword(event.target.value)}
-                />
-                <Field.Description>{t('e2ee.recovery.passwordLengthHint')}</Field.Description>
-              </Field.Root>
+            <div {...stylex.props(styles.dialogForm)}>
+              <E2eePasswordField
+                label={t('e2ee.recovery.passwordLabel')}
+                autoComplete="current-password"
+                data-testid="e2ee-recovery-unlock-password"
+                disabled={busy}
+                value={unlockPassword}
+                onChange={(event) => setUnlockPassword(event.target.value)}
+              />
               {dialogError && (
                 <Alert.Root tone="danger">
                   <Alert.Description>{t(dialogError)}</Alert.Description>
