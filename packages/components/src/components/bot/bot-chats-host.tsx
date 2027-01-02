@@ -1,0 +1,538 @@
+import * as stylex from '@stylexjs/stylex';
+import { colors } from '@lody/ui/tokens/colors.stylex';
+import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
+import {
+  formatBotChatDisplayTitle,
+  type BotChatDoc,
+  type BotChatLayout,
+  type BotId,
+  type WorkspaceBot,
+} from '@lody/shared';
+import { Check, Hash, MoreHorizontal, Plus } from 'lucide-react';
+import { useCallback, useMemo, useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import { v4 as uuid } from 'uuid';
+import { useSessionActions } from '@/hooks/use-session-actions';
+import { resolveBotAvatarUrl, useWorkspaceBotsCatalog } from '@/hooks/use-workspace-bots-catalog';
+import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
+import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
+import { toast } from '@/lib/toast';
+import { useWindowClipboard } from '@/lib/popup-window-context';
+import { resolveWorkspaceMemberDisplayName } from './bot-collab-request-send';
+import {
+  BotChatChannelIntroDialog,
+  BotChatCreateDialog,
+  BotChatSettingsDialog,
+  BotChatsSidebar,
+  type BotChatMemberInfo,
+} from './bot-chats-panel';
+import { BotNavigationList, type BotNavigationItem } from './bot-navigation-list';
+import { createBotSession } from './bot-session-lifecycle';
+import { useBotChats } from './use-bot-chats';
+
+const styles = stylex.create({
+  root: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[1.5],
+    minWidth: 0,
+  },
+  bar: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingInline: space[2],
+    minHeight: 24,
+    position: 'relative',
+  },
+  barLabel: {
+    margin: 0,
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    fontWeight: 600,
+    color: colors.tertiaryLabel,
+  },
+  barActions: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 2,
+    position: 'relative',
+  },
+  iconBtn: {
+    appearance: 'none',
+    borderWidth: 0,
+    backgroundColor: 'transparent',
+    color: colors.secondaryLabel,
+    cursor: 'pointer',
+    width: 22,
+    height: 22,
+    borderRadius: radius.small,
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    ':hover': {
+      backgroundColor: colors.secondaryBackground,
+      color: colors.label,
+    },
+  },
+  popover: {
+    position: 'absolute',
+    top: '100%',
+    right: 0,
+    zIndex: 50,
+    minWidth: 180,
+    marginTop: 4,
+    padding: 4,
+    borderRadius: radius.medium,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    backgroundColor: colors.background,
+    boxShadow: '0 8px 24px rgba(0,0,0,0.14)',
+    display: 'flex',
+    flexDirection: 'column',
+  },
+  menuItem: {
+    appearance: 'none',
+    borderWidth: 0,
+    backgroundColor: 'transparent',
+    width: '100%',
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[2],
+    paddingBlock: 6,
+    paddingInline: space[2],
+    borderRadius: radius.small,
+    cursor: 'pointer',
+    fontFamily: 'inherit',
+    fontSize: text.footnoteSize,
+    color: colors.label,
+    textAlign: 'start',
+    ':hover': {
+      backgroundColor: colors.secondaryBackground,
+    },
+  },
+  divider: {
+    height: 1,
+    marginBlock: 4,
+    marginInline: space[2],
+    backgroundColor: colors.separator,
+  },
+});
+
+const EMPTY_SET: ReadonlySet<string> = new Set();
+
+/**
+ * Unified Bot sidebar host replacing the bare `BotNavigationList` mount in `loro-app-sidebar.tsx`.
+ * Preserves the existing 10-dot orbit ring, Team Bots, `+ New Specialist Bot`, and Today drag rows
+ * while layering Devin's `bubbles` <-> `rows` (Channel view) switch, `{workspaceId}:bc` group chats,
+ * create/settings/intro modals, and leave/delete semantics on top.
+ */
+export function BotChatsHost({
+  primary,
+  personal,
+  team,
+  selectedBotId,
+  selectedChatId = null,
+  showConversations,
+  workspaceSlug,
+  onSelectBot,
+  onSelectChat,
+  onEditBot,
+  onOpenConversation,
+  onCreatePrimary,
+  onCreateBot,
+}: {
+  primary: BotNavigationItem | null;
+  personal: readonly BotNavigationItem[];
+  team: readonly BotNavigationItem[];
+  selectedBotId: string | null;
+  selectedChatId?: string | null;
+  showConversations: boolean;
+  workspaceSlug?: string | null;
+  onSelectBot: (botId: string) => void;
+  onSelectChat: (botId: string, chatId: string) => void;
+  onEditBot: (botId: string) => void;
+  onOpenConversation: (botId: string, sessionId: string) => void;
+  onCreatePrimary: () => void;
+  onCreateBot: (visibility: 'private' | 'workspace') => void;
+}) {
+  const { t } = useTranslation();
+  const currentUserId = useWorkspaceLocalAccountId() ?? '';
+  const { members } = useWorkspaceMembers();
+  const { createSession } = useSessionActions();
+  const { copyTextToClipboard } = useWindowClipboard();
+  const { primaryBot, specialistBots, sharedBots, avatarsByBotId } = useWorkspaceBotsCatalog();
+
+  const allBots = useMemo(
+    () => [...(primaryBot ? [primaryBot] : []), ...specialistBots, ...sharedBots],
+    [primaryBot, sharedBots, specialistBots]
+  );
+  const botsById = useMemo(() => {
+    const map = new Map<BotId, WorkspaceBot>();
+    for (const bot of allBots) map.set(bot.id, bot);
+    return map;
+  }, [allBots]);
+  const ownedBots = useMemo(
+    () => allBots.filter((bot) => !bot.isArchived && bot.ownerUserId === currentUserId),
+    [allBots, currentUserId]
+  );
+
+  const botChats = useBotChats({
+    currentUserId,
+    botsById,
+    enabled: allBots.length > 0,
+  });
+
+  // Synthesize virtual main-chat entries for existing Bots with no explicit `{workspaceId}:bc` row yet.
+  const combinedChats = useMemo<BotChatDoc[]>(() => {
+    const existingMainBotIds = new Set(
+      botChats.chats.filter((c) => Boolean(c.mainChatOf)).map((c) => c.mainChatOf!)
+    );
+    const virtualMains: BotChatDoc[] = allBots
+      .filter((bot) => !bot.isArchived && !existingMainBotIds.has(bot.id))
+      .map((bot) => ({
+        v: 1,
+        chatId: `main:${bot.id}`,
+        botId: bot.id,
+        sessionId: bot.activeSessionId,
+        mainChatOf: bot.id,
+        memberUserIds: [bot.ownerUserId],
+        createdBy: bot.ownerUserId,
+        createdAt: bot.createdAt,
+        updatedAt: bot.updatedAt,
+      }));
+    return [...virtualMains, ...botChats.chats];
+  }, [allBots, botChats.chats]);
+
+  const botAvatarUrlsById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const bot of allBots) {
+      const url = resolveBotAvatarUrl(bot, avatarsByBotId);
+      if (url) map.set(bot.id, url);
+    }
+    return map;
+  }, [allBots, avatarsByBotId]);
+
+  const memberInfoById = useMemo(() => {
+    const map = new Map<string, BotChatMemberInfo>();
+    for (const m of members) {
+      map.set(m.userId, {
+        userId: m.userId,
+        name: resolveWorkspaceMemberDisplayName([m], m.userId) || m.userId,
+        avatarUrl: m.image ?? null,
+      });
+    }
+    return map;
+  }, [members]);
+
+  const resolveMember = useCallback(
+    (userId: string): BotChatMemberInfo =>
+      memberInfoById.get(userId) ?? { userId, name: userId, avatarUrl: null },
+    [memberInfoById]
+  );
+
+  const eligibleMembers = useMemo(
+    () => Array.from(memberInfoById.values()).filter((m) => m.userId !== currentUserId),
+    [currentUserId, memberInfoById]
+  );
+
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [introOpen, setIntroOpen] = useState(false);
+  const [createState, setCreateState] = useState<{
+    open: boolean;
+    defaultBotId?: BotId;
+    botFixed?: boolean;
+  }>({ open: false });
+  const [settingsState, setSettingsState] = useState<{
+    open: boolean;
+    chatId: string | null;
+    rename?: boolean;
+  }>({ open: false, chatId: null });
+
+  const handleToggleLayout = useCallback(
+    (next: BotChatLayout) => {
+      botChats.setLayout(next);
+      if (next === 'rows' && !botChats.channelIntroSeen) {
+        setIntroOpen(true);
+      }
+    },
+    [botChats]
+  );
+
+  const handleCreateChat = useCallback(
+    async (input: {
+      readonly botId: BotId;
+      readonly title: string;
+      readonly memberUserIds: readonly string[];
+    }) => {
+      const bot = botsById.get(input.botId);
+      if (!bot || !currentUserId) return;
+      const chatId = `chat_${uuid().replace(/-/g, '').slice(0, 16)}`;
+      const sessionTitle = input.title || `${bot.name} group chat`;
+      const created = await createBotSession(createSession, {
+        userId: currentUserId,
+        machineId: bot.machineId,
+        botId: bot.id,
+        title: sessionTitle,
+        contextKey: `group:${chatId}`,
+        fallbackAgentConfigId: bot.agentConfigId,
+      });
+      await botChats.createChat({
+        chatId,
+        botId: bot.id,
+        sessionId: created.sessionId,
+        title: input.title || undefined,
+        memberUserIds: input.memberUserIds,
+      });
+      onSelectChat(bot.id, chatId);
+    },
+    [botChats, botsById, createSession, currentUserId, onSelectChat]
+  );
+
+  const handleSelectChat = useCallback(
+    (chatId: string) => {
+      const chat = combinedChats.find((c) => c.chatId === chatId);
+      if (!chat) return;
+      if (chat.mainChatOf) {
+        onSelectBot(chat.botId);
+        return;
+      }
+      onSelectChat(chat.botId, chat.chatId);
+    },
+    [combinedChats, onSelectBot, onSelectChat]
+  );
+
+  const handleCopyLink = useCallback(
+    (chatId: string) => {
+      const chat = combinedChats.find((c) => c.chatId === chatId);
+      if (!chat || !workspaceSlug) return;
+      const suffix = chat.mainChatOf ? '' : `?chatId=${encodeURIComponent(chat.chatId)}`;
+      const url = `${window.location.origin}/${encodeURIComponent(workspaceSlug)}/bots/${encodeURIComponent(chat.botId)}${suffix}`;
+      void copyTextToClipboard(url);
+      toast.success(t('common.copied', 'Copied link'));
+    },
+    [combinedChats, copyTextToClipboard, t, workspaceSlug]
+  );
+
+  const settingsChat = settingsState.chatId
+    ? (combinedChats.find((c) => c.chatId === settingsState.chatId) ?? null)
+    : null;
+  const settingsBot = settingsChat ? botsById.get(settingsChat.botId) : null;
+  const settingsMembers = settingsChat ? settingsChat.memberUserIds.map(resolveMember) : [];
+  const settingsAddable = settingsChat
+    ? eligibleMembers.filter((m) => !settingsChat.memberUserIds.includes(m.userId))
+    : [];
+
+  const isChannelView = botChats.layout === 'rows';
+  const hasGroupChats = botChats.chats.length > 0;
+  const effectiveSelectedChatId =
+    selectedChatId ?? (selectedBotId ? `main:${selectedBotId}` : null);
+
+  return (
+    <div {...stylex.props(styles.root)} data-bot-chats-host={botChats.layout}>
+      {allBots.length > 0 ? (
+        <div {...stylex.props(styles.bar)}>
+          <span {...stylex.props(styles.barLabel)}>
+            {isChannelView ? t('chats.title', 'Channels') : t('bot.navigation.title', 'Bots')}
+          </span>
+          <div {...stylex.props(styles.barActions)}>
+            {ownedBots.length > 0 ? (
+              <button
+                type="button"
+                title={
+                  isChannelView
+                    ? t('chats.newChannel', 'New channel')
+                    : t('chats.newChat', 'New chat')
+                }
+                aria-label={
+                  isChannelView
+                    ? t('chats.newChannel', 'New channel')
+                    : t('chats.newChat', 'New chat')
+                }
+                onClick={() => setCreateState({ open: true, defaultBotId: ownedBots[0]?.id })}
+                {...stylex.props(styles.iconBtn)}
+              >
+                <Plus size={14} aria-hidden="true" />
+              </button>
+            ) : null}
+            <button
+              type="button"
+              aria-label={t('chats.more', 'More options')}
+              onClick={() => setMenuOpen((v) => !v)}
+              {...stylex.props(styles.iconBtn)}
+            >
+              <MoreHorizontal size={14} aria-hidden="true" />
+            </button>
+            {menuOpen ? (
+              <div {...stylex.props(styles.popover)} role="menu">
+                <button
+                  type="button"
+                  role="menuitemcheckbox"
+                  aria-checked={isChannelView}
+                  onClick={() => {
+                    setMenuOpen(false);
+                    handleToggleLayout(isChannelView ? 'bubbles' : 'rows');
+                  }}
+                  {...stylex.props(styles.menuItem)}
+                >
+                  <Hash size={13} aria-hidden="true" />
+                  <span style={{ flex: 1 }}>{t('sidebar.channelView', 'Channel view')}</span>
+                  {isChannelView ? <Check size={13} aria-hidden="true" /> : null}
+                </button>
+              </div>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
+      {isChannelView ? (
+        <BotChatsSidebar
+          layout="rows"
+          chats={combinedChats}
+          botsById={botsById}
+          botAvatarsById={botAvatarUrlsById}
+          currentUserId={currentUserId}
+          selectedChatId={effectiveSelectedChatId}
+          pinnedChatIds={botChats.pinnedChatIds}
+          unreadChatIds={EMPTY_SET}
+          attentionChatIds={EMPTY_SET}
+          resolveMember={resolveMember}
+          onToggleLayout={handleToggleLayout}
+          onSelectChat={handleSelectChat}
+          onTogglePin={botChats.togglePin}
+          onMarkRead={() => {}}
+          onCopyLink={handleCopyLink}
+          onOpenCreate={(botId, botFixed) =>
+            setCreateState({ open: true, defaultBotId: botId ?? ownedBots[0]?.id, botFixed })
+          }
+          onOpenSettings={(chatId, rename) => setSettingsState({ open: true, chatId, rename })}
+          onOpenBotSettings={(botId) => onEditBot(botId)}
+          onRequestLeaveOrDelete={(chatId) => {
+            const target = combinedChats.find((c) => c.chatId === chatId);
+            if (!target || target.chatId.startsWith('main:')) return;
+            void botChats.leaveOrDeleteChat(target).then((res) => {
+              if (res.deleted || selectedChatId === chatId) onSelectBot(target.botId);
+            });
+          }}
+        />
+      ) : (
+        <>
+          <BotNavigationList
+            primary={primary}
+            personal={personal}
+            team={team}
+            selectedBotId={selectedBotId}
+            showConversations={showConversations}
+            onSelectBot={onSelectBot}
+            onEditBot={onEditBot}
+            onOpenConversation={onOpenConversation}
+            onCreatePrimary={onCreatePrimary}
+            onCreateBot={onCreateBot}
+          />
+          {hasGroupChats ? (
+            <>
+              <div {...stylex.props(styles.divider)} />
+              <BotChatsSidebar
+                layout="bubbles"
+                chats={botChats.chats}
+                botsById={botsById}
+                botAvatarsById={botAvatarUrlsById}
+                currentUserId={currentUserId}
+                selectedChatId={selectedChatId}
+                pinnedChatIds={botChats.pinnedChatIds}
+                unreadChatIds={EMPTY_SET}
+                attentionChatIds={EMPTY_SET}
+                resolveMember={resolveMember}
+                onToggleLayout={handleToggleLayout}
+                onSelectChat={handleSelectChat}
+                onTogglePin={botChats.togglePin}
+                onMarkRead={() => {}}
+                onCopyLink={handleCopyLink}
+                onOpenCreate={(botId, botFixed) =>
+                  setCreateState({
+                    open: true,
+                    defaultBotId: botId ?? ownedBots[0]?.id,
+                    botFixed,
+                  })
+                }
+                onOpenSettings={(chatId, rename) =>
+                  setSettingsState({ open: true, chatId, rename })
+                }
+                onOpenBotSettings={(botId) => onEditBot(botId)}
+                onRequestLeaveOrDelete={(chatId) => {
+                  const target = botChats.chats.find((c) => c.chatId === chatId);
+                  if (!target) return;
+                  void botChats.leaveOrDeleteChat(target).then((res) => {
+                    if (res.deleted || selectedChatId === chatId) onSelectBot(target.botId);
+                  });
+                }}
+              />
+            </>
+          ) : null}
+        </>
+      )}
+
+      <BotChatChannelIntroDialog
+        open={introOpen}
+        onClose={() => {
+          setIntroOpen(false);
+          botChats.markChannelIntroSeen();
+        }}
+      />
+
+      <BotChatCreateDialog
+        open={createState.open}
+        onOpenChange={(open) => setCreateState((prev) => ({ ...prev, open }))}
+        ownedBots={ownedBots}
+        eligibleMembers={eligibleMembers}
+        defaultBotId={createState.defaultBotId}
+        botFixed={createState.botFixed}
+        isChannelView={isChannelView}
+        onCreate={handleCreateChat}
+      />
+
+      {settingsChat ? (
+        <BotChatSettingsDialog
+          open={settingsState.open}
+          onOpenChange={(open) => setSettingsState((prev) => ({ ...prev, open }))}
+          chat={settingsChat}
+          bot={settingsBot}
+          currentUserId={currentUserId}
+          members={settingsMembers}
+          addableMembers={settingsAddable}
+          displayName={formatBotChatDisplayTitle({
+            chat: settingsChat,
+            botName: settingsBot?.name ?? 'Bot',
+            currentUserId,
+            resolveMemberName: (id) => resolveMember(id).name,
+            mode: botChats.layout,
+          })}
+          isChannelView={isChannelView}
+          initiallyEditingName={settingsState.rename}
+          onRename={async (nextTitle) => {
+            if (settingsChat.chatId.startsWith('main:')) return;
+            await botChats.renameChat(settingsChat, nextTitle);
+          }}
+          onAddPerson={async (userId) => {
+            if (settingsChat.chatId.startsWith('main:')) return;
+            await botChats.addMember(settingsChat, userId);
+            toast.success(
+              t('chats.memberAdded', '{{actor}} added {{member}}', {
+                actor: resolveMember(currentUserId).name,
+                member: resolveMember(userId).name,
+              })
+            );
+          }}
+          onLeaveOrDelete={async () => {
+            if (settingsChat.chatId.startsWith('main:')) return;
+            const res = await botChats.leaveOrDeleteChat(settingsChat);
+            if (res.deleted || selectedChatId === settingsChat.chatId) {
+              onSelectBot(settingsChat.botId);
+            }
+          }}
+        />
+      ) : null}
+    </div>
+  );
+}
