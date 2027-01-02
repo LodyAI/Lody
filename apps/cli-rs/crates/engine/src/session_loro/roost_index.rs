@@ -295,7 +295,11 @@ fn recompute_latest_sealed_primary(
             let verified = hdr
                 .get("body_verified")
                 .and_then(Value::as_bool)
-                .unwrap_or(true);
+                .unwrap_or(true)
+                && hdr
+                    .get("hash_verified")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
             if sealed
                 && verified
                 && let Some(hash) = hdr
@@ -2103,6 +2107,18 @@ fn read_sealed_hash_for_turn(
     else {
         return Ok(None);
     };
+    let header = val.pointer("/header");
+    let verified = header
+        .and_then(|h| h.get("body_verified"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+        && header
+            .and_then(|h| h.get("hash_verified"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+    if !verified {
+        return Ok(None);
+    }
     Ok(val
         .pointer("/header/sealed_hash")
         .and_then(Value::as_str)

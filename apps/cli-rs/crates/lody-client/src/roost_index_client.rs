@@ -1417,7 +1417,9 @@ fn check_step_cancelled(cancel: Option<&CancellationToken>) -> Result<(), RoostR
 /// - Handles `InvalidPatch` (`after > cursor`) by rebuilding only the 5 derived tables from
 ///   cursor 0, preserving `lody_mc_supp_v1`.
 /// - Deduplicates repeated `Event::Changed` turn IDs per batch.
-/// - Skips unverified sealed turns (`!body_verified || !hash_verified`).
+/// - Skips unverified sealed turns (`!body_verified`, and `!hash_verified` in encrypted mode or on
+///   root turns; plaintext partial-ancestor turns with `body_verified && !parents.is_empty()` are
+///   indexed while keeping `hash_verified = false`).
 /// - Handles out-of-order supersession via `McTurnKind::Tombstone` (`superseded: true`),
 ///   propagating to `biz.superseded_turn_ids` when the target primary arrives.
 /// - Chunks CAS writes to `<= 500` keys with `MAX_CAS_RETRIES = 8`.

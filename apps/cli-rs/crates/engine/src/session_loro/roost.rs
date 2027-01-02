@@ -1091,15 +1091,13 @@ fn decode_raw_turn_record(item: &Value, strict: bool) -> Result<Option<RawTurnRe
         })
         .unwrap_or(1);
     let sealed = turn.get("sealed").and_then(Value::as_bool).unwrap_or(false);
-    let sealed_hash = turn
-        .get("sealed_hash")
-        .and_then(Value::as_str)
+    let flag = |k| turn.get(k).and_then(Value::as_bool).unwrap_or(true);
+    let body_verified = flag("body_verified");
+    let sealed_hash = (sealed && body_verified && flag("hash_verified"))
+        .then(|| turn.get("sealed_hash").and_then(Value::as_str))
+        .flatten()
         .filter(|s| is_hex_bytes(s, 32))
         .map(ToOwned::to_owned);
-    let body_verified = turn
-        .get("body_verified")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
     let mut parents = Vec::new();
     if let Some(arr) = turn.get("parents").and_then(Value::as_array) {
         for p in arr {
