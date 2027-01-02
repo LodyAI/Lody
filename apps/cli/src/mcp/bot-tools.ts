@@ -599,7 +599,7 @@ const BotSendMessageInputSchema = z
       .max(60)
       .optional()
       .describe(
-        'terse sidebar status phrase (<= 60 chars, e.g. Review PR or Pick target) shown while blockOnUser is true'
+        'optional terse sidebar status phrase (<= 60 chars, e.g. Review PR or Pick target) ONLY when the user must make a decision or act to unblock work; omit for routine answers or wrap-ups'
       ),
     sleep: z
       .boolean()
@@ -1554,10 +1554,9 @@ export function registerBotTools(deps: BotToolsDeps): void {
             return { turnState: 'sleeping', userActionRequired: null };
           }
           if (output.blockOnUser) {
-            return {
-              turnState: 'blocked',
-              userActionRequired: userActionLabel ?? 'Waiting for response',
-            };
+            return userActionLabel
+              ? { turnState: 'blocked', userActionRequired: userActionLabel }
+              : { turnState: 'sleeping', userActionRequired: null };
           }
           // Non-blocking progress update must never clobber a concurrent 'blocked' state.
           if (current.turnState === 'blocked') return null;

@@ -43,8 +43,10 @@ Talking to the user
 - Background turns cap unprompted `lody_bot_send_message` bubbles at 3; refresh an earlier
   progress message with `replaces` instead of stacking new ones.
 - Turn ending contract (enforced at runtime):
-  - Set `blockOnUser: true` with a terse `userActionRequired` (<= 60 chars) when handing
-    the floor back because you owe an answer or need input.
+  - Set `blockOnUser: true` when handing the floor back. Only add a terse
+    `userActionRequired` (<= 60 chars) when the user genuinely must decide or take an
+    action before work can proceed; omit `userActionRequired` for routine answers or
+    wrap-ups so the sidebar stays calm.
   - Set `blockOnUser: false` when holding the floor with a non-blocking acknowledgment or
     progress line while work continues; once nothing remains in this turn, call
     `lody_bot_stop` and emit no trailing text.
