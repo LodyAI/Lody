@@ -313,3 +313,300 @@ it('surfaces missing configuration, startup failure, unfinished disable draining
     vi.useRealTimers();
   }
 });
+
+it('enforces strict clientDigest equality on plugin/query and plugin/mutate while allowing undefined for internal machine extensions', async () => {
+  const { onTestFinished } = await import('vitest');
+  const { defineMutation, defineQuery } = await import('@lody/plugin-sdk');
+  const { defineMachinePlugin } = await import('@lody/plugin-sdk/machine');
+  const { z } = await import('zod');
+  const { internalExtensions } = await import('./internal');
+
+  const pingQuery = defineQuery('machine', 'ping', {
+    input: z.object({}),
+    output: z.object({ ok: z.boolean() }),
+  });
+  const bumpMutation = defineMutation('machine', 'bump', {
+    input: z.object({}),
+    output: z.object({ bumped: z.boolean() }),
+  });
+  const machine = defineMachinePlugin((m) => {
+    m.query(pingQuery, async () => ({ ok: true }));
+    m.mutation(bumpMutation, async () => ({ bumped: true }));
+  });
+
+  const digest = 'a'.repeat(64);
+  const wrongDigest = 'b'.repeat(64);
+
+  const priorDigested = internalExtensions.get('digest-fenced-ext');
+  const priorInternal = internalExtensions.get('internal-only-ext');
+  onTestFinished(() => {
+    if (priorDigested) internalExtensions.set('digest-fenced-ext', priorDigested);
+    else internalExtensions.delete('digest-fenced-ext');
+    if (priorInternal) internalExtensions.set('internal-only-ext', priorInternal);
+    else internalExtensions.delete('internal-only-ext');
+  });
+
+  internalExtensions.set(
+    'digest-fenced-ext',
+    Object.assign(
+      {
+        manifest: {
+          id: 'digest-fenced-ext',
+          title: 'Digest Fenced Extension',
+          version: '1.0.0',
+          machine: 'internal',
+        },
+        roles: {},
+        skills: {},
+        machine,
+      },
+      { clientDigest: digest }
+    )
+  );
+  internalExtensions.set('internal-only-ext', {
+    manifest: {
+      id: 'internal-only-ext',
+      title: 'Internal Only Extension',
+      version: '1.0.0',
+      machine: 'internal',
+    },
+    roles: {},
+    skills: {},
+    machine,
+  });
+
+  const root = await mkdtemp(join(tmpdir(), 'digest-fence-registry-'));
+  const runtime = makePluginRuntime(root, 'ws-digest', 'm-digest', () => {});
+  const dispatch = (req: unknown) =>
+    runtime.runPromise(Effect.flatMap(Registry, (r) => r.dispatch(req)));
+  const rpc = (request: Parameters<typeof Registry.Service.machineRpc>[0]) =>
+    runtime.runPromise(
+      Effect.flatMap(Registry, (r) =>
+        r.machineRpc(request, { userId: 'owner-1', machineOwner: true })
+      )
+    );
+
+  try {
+    await dispatch({ action: 'enable', pluginId: 'digest-fenced-ext', changes: {} });
+    await dispatch({ action: 'enable', pluginId: 'internal-only-ext', changes: {} });
+    const target = { workspaceId: 'ws-digest', machineId: 'm-digest' };
+
+    // Omitting clientDigest when item.current.clientDigest is defined must reject on query and mutate.
+    await expect(
+      rpc({
+        method: 'plugin/query',
+        workspaceId: 'ws-digest',
+        machineId: 'm-digest',
+        params: {
+          pluginId: 'digest-fenced-ext',
+          descriptorId: 'ping',
+          scope: 'machine',
+          target,
+          input: {},
+        },
+      })
+    ).rejects.toThrow('Stale plugin generation');
+
+    await expect(
+      rpc({
+        method: 'plugin/mutate',
+        workspaceId: 'ws-digest',
+        machineId: 'm-digest',
+        params: {
+          pluginId: 'digest-fenced-ext',
+          descriptorId: 'bump',
+          scope: 'machine',
+          target,
+          input: {},
+        },
+      })
+    ).rejects.toThrow('Stale plugin generation');
+
+    await expect(
+      rpc({
+        method: 'plugin/query',
+        workspaceId: 'ws-digest',
+        machineId: 'm-digest',
+        params: {
+          pluginId: 'digest-fenced-ext',
+          descriptorId: 'ping',
+          clientDigest: wrongDigest,
+          scope: 'machine',
+          target,
+          input: {},
+        },
+      })
+    ).rejects.toThrow('Stale plugin generation');
+
+    // Exact matching clientDigest succeeds.
+    await expect(
+      rpc({
+        method: 'plugin/query',
+        workspaceId: 'ws-digest',
+        machineId: 'm-digest',
+        params: {
+          pluginId: 'digest-fenced-ext',
+          descriptorId: 'ping',
+          clientDigest: digest,
+          scope: 'machine',
+          target,
+          input: {},
+        },
+      })
+    ).resolves.toEqual({ type: 'plugin/query', data: { ok: true } });
+
+    await expect(
+      rpc({
+        method: 'plugin/mutate',
+        workspaceId: 'ws-digest',
+        machineId: 'm-digest',
+        params: {
+          pluginId: 'digest-fenced-ext',
+          descriptorId: 'bump',
+          clientDigest: digest,
+          scope: 'machine',
+          target,
+          input: {},
+        },
+      })
+    ).resolves.toEqual({ type: 'plugin/mutate', data: { bumped: true } });
+
+    // Bundled internal machine extensions without clientDigest allow undefined === undefined and reject stale/empty digests.
+    await expect(
+      rpc({
+        method: 'plugin/query',
+        workspaceId: 'ws-digest',
+        machineId: 'm-digest',
+        params: {
+          pluginId: 'internal-only-ext',
+          descriptorId: 'ping',
+          scope: 'machine',
+          target,
+          input: {},
+        },
+      })
+    ).resolves.toEqual({ type: 'plugin/query', data: { ok: true } });
+
+    await expect(
+      rpc({
+        method: 'plugin/mutate',
+        workspaceId: 'ws-digest',
+        machineId: 'm-digest',
+        params: {
+          pluginId: 'internal-only-ext',
+          descriptorId: 'bump',
+          scope: 'machine',
+          target,
+          input: {},
+        },
+      })
+    ).resolves.toEqual({ type: 'plugin/mutate', data: { bumped: true } });
+
+    await expect(
+      rpc({
+        method: 'plugin/query',
+        workspaceId: 'ws-digest',
+        machineId: 'm-digest',
+        params: {
+          pluginId: 'internal-only-ext',
+          descriptorId: 'ping',
+          clientDigest: '',
+          scope: 'machine',
+          target,
+          input: {},
+        },
+      })
+    ).rejects.toThrow('Stale plugin generation');
+  } finally {
+    await runtime.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('redacts secret values, summarizes changes keys, rejects oversized or bidi prompts, and gates concurrent/aborted dialogs in makePluginApproval', async () => {
+  const { makePluginApproval } = await import('./plugin-control-approval');
+  const prompts: string[] = [];
+  let pendingResolve:
+    | ((res: { code: number; signal: null; stdout: string; stderr: string }) => void)
+    | undefined;
+  let dialogEntered: (() => void) | undefined;
+
+  const approve = makePluginApproval(async (spec) => {
+    const rendered = [...(spec.args ?? []), spec.env?.LODY_PLUGIN_APPROVAL_TEXT ?? ''].join('\n');
+    prompts.push(rendered);
+    dialogEntered?.();
+    if (pendingResolve) {
+      return await new Promise<{ code: number; signal: null; stdout: string; stderr: string }>(
+        (resolve) => {
+          pendingResolve = resolve;
+        }
+      );
+    }
+    return { code: 0, signal: null, stdout: '', stderr: '' };
+  });
+
+  // 1. Secret `value` never appears in prompt text; `changes` values are reduced to keys only.
+  const secretOk = await approve({
+    method: 'plugin/control',
+    params: {
+      action: 'set-secret',
+      pluginId: 'instabox',
+      fieldKey: 'apiKey',
+      value: 'ibk_top_secret_token_999',
+      changes: {
+        templateId: 'secret-template-value',
+        bootstrapCommand: 'curl https://private.internal/bootstrap.sh',
+      },
+    },
+  });
+  expect(secretOk).toBe(true);
+  expect(prompts).toHaveLength(1);
+  expect(prompts[0]).not.toContain('ibk_top_secret_token_999');
+  expect(prompts[0]).not.toContain('secret-template-value');
+  expect(prompts[0]).not.toContain('https://private.internal/bootstrap.sh');
+  expect(prompts[0]).toContain('templateId');
+  expect(prompts[0]).toContain('bootstrapCommand');
+  expect(prompts[0]).toContain('Request SHA-256:');
+
+  // 2. Oversized (>4096 chars) and bidi-override (\u202e) inputs return false without spawning a dialog.
+  prompts.length = 0;
+  expect(
+    await approve({
+      action: 'enable',
+      pluginId: 'x'.repeat(5000),
+    })
+  ).toBe(false);
+  expect(
+    await approve({
+      action: 'enable',
+      pluginId: 'spoof\u202eplugin',
+    })
+  ).toBe(false);
+  expect(prompts).toHaveLength(0);
+
+  // 3. Concurrent calls while pending return false without spawning a second dialog, and aborting rejects approval.
+  const controller = new AbortController();
+  const entered = new Promise<void>((resolve) => {
+    dialogEntered = resolve;
+  });
+  pendingResolve = () => {};
+  const firstCall = approve({ action: 'disable', pluginId: 'instabox' }, controller.signal);
+  await entered;
+
+  expect(await approve({ action: 'reload', pluginId: 'instabox' })).toBe(false);
+  expect(prompts).toHaveLength(1);
+
+  controller.abort();
+  const finishDialog = pendingResolve;
+  pendingResolve = undefined;
+  dialogEntered = undefined;
+  finishDialog({ code: 0, signal: null, stdout: '', stderr: '' });
+  expect(await firstCall).toBe(false);
+
+  // Already-aborted signal returns false immediately without spawning a dialog.
+  prompts.length = 0;
+  expect(await approve({ action: 'enable', pluginId: 'instabox' }, AbortSignal.abort())).toBe(
+    false
+  );
+  expect(prompts).toHaveLength(0);
+});

@@ -22,7 +22,7 @@ export const pluginControlEnvelope = z.strictObject({
 export type PluginControlEnvelope = z.infer<typeof pluginControlEnvelope>;
 
 /** The native dialog belongs to the daemon. Nothing supplied by the socket caller is an approval. */
-export function makePluginApproval() {
+export function makePluginApproval(runDialog: typeof runCommandTextLegacy = runCommandTextLegacy) {
   let pending = false;
   return async (request: object, signal?: AbortSignal) => {
     if (pending || signal?.aborted) return false;
@@ -71,7 +71,7 @@ export function makePluginApproval() {
           env: { ...process.env, LODY_PLUGIN_APPROVAL_TEXT: text },
         };
       if (!spec) return false;
-      const result = await runCommandTextLegacy({
+      const result = await runDialog({
         ...spec,
         check: 'none',
         timeout: 45000,

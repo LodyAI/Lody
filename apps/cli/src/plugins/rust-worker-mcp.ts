@@ -1,5 +1,7 @@
 import { Effect } from 'effect';
 import type { ResolvedMcpServer } from '@lody/shared';
+import { formatErrorMessage } from '@/utils/format-error';
+import { rootLogger } from '@/utils/logger';
 import type { PluginRuntime } from './plugin-runtime';
 import { Registry } from './workflow/plugin-registry';
 import {
@@ -13,6 +15,7 @@ import {
   authorizeWorkflowChild,
   type WorkflowChildAuthorization,
 } from './rust-worker-workflow-auth';
+import { forgetPluginToolResults } from './tool-result-history';
 
 export type BindSessionMcpFrame = {
   id: number;
@@ -55,6 +58,17 @@ export function createSessionMcpManager(
 ) {
   const sessionBindings = new Map<string, Map<string, Promise<McpBinding>>>();
   const activeTurnKeys = new Map<string, string>();
+  const sessionRoots = new Map<string, string>();
+
+  const purgeToolResults = (repository: string, sessionId: string, turnId?: string) => {
+    try {
+      forgetPluginToolResults(repository, sessionId, turnId);
+    } catch (err) {
+      rootLogger.warn(
+        `Failed to purge plugin tool results for session ${sessionId}: ${formatErrorMessage(err)}`
+      );
+    }
+  };
 
   const sessionKey = (workspaceId: string, machineId: string, sessionId: string) =>
     `${workspaceId}\0${machineId}\0${sessionId}`;
@@ -122,6 +136,7 @@ export function createSessionMcpManager(
     }
 
     const sKey = sessionKey(frame.workspaceId, frame.machineId, frame.sessionId);
+    sessionRoots.set(sKey, root);
     const bindings = getOrCreateMap(sKey);
     const servers: ResolvedMcpServer[] = [];
 
@@ -170,10 +185,21 @@ export function createSessionMcpManager(
               if (!isCurrent()) throw new Error('Plugin turn ended');
             },
           })
-        ).catch((err) => {
-          if (bindings.get(turnKey) === created) bindings.delete(turnKey);
-          throw err;
-        });
+        )
+          .then((bound) => ({
+            ...bound,
+            release: async () => {
+              try {
+                await bound.release();
+              } finally {
+                purgeToolResults(root, frame.sessionId, turn.turnId);
+              }
+            },
+          }))
+          .catch((err) => {
+            if (bindings.get(turnKey) === created) bindings.delete(turnKey);
+            throw err;
+          });
         bindings.set(turnKey, created);
         binding = created;
       }
@@ -226,12 +252,9 @@ export function createSessionMcpManager(
   const releaseSessionMcp = async (frame: ReleaseSessionMcpFrame) => {
     const sKey = sessionKey(frame.workspaceId, frame.machineId, frame.sessionId);
     const bindings = sessionBindings.get(sKey);
-    if (!bindings) {
-      activeTurnKeys.delete(sKey);
-      return;
-    }
     if (frame.turnOnly) {
       activeTurnKeys.delete(sKey);
+      if (!bindings) return;
       const toRelease: Promise<McpBinding>[] = [];
       for (const [k, b] of bindings) {
         if (k.startsWith('lody-plugin-tools:')) {
@@ -252,14 +275,19 @@ export function createSessionMcpManager(
     }
     activeTurnKeys.delete(sKey);
     sessionBindings.delete(sKey);
-    await Promise.allSettled(
-      [...bindings.values()].map((b) =>
-        b.then(
-          (v) => v.release(),
-          () => {}
+    const savedRoot = sessionRoots.get(sKey);
+    sessionRoots.delete(sKey);
+    if (bindings) {
+      await Promise.allSettled(
+        [...bindings.values()].map((b) =>
+          b.then(
+            (v) => v.release(),
+            () => {}
+          )
         )
-      )
-    );
+      );
+    }
+    if (savedRoot) purgeToolResults(savedRoot, frame.sessionId);
   };
 
   const releaseWorkspaceMcp = async (workspaceId: string) => {
@@ -272,6 +300,14 @@ export function createSessionMcpManager(
         toRelease.push(...bindings.values());
       }
     }
+    const rootsToPurge: Array<{ root: string; sessionId: string }> = [];
+    for (const [sKey, savedRoot] of sessionRoots) {
+      if (sKey.startsWith(prefix)) {
+        sessionRoots.delete(sKey);
+        const sessionId = sKey.split('\0').slice(2).join('\0');
+        if (sessionId) rootsToPurge.push({ root: savedRoot, sessionId });
+      }
+    }
     await Promise.allSettled(
       toRelease.map((b) =>
         b.then(
@@ -280,6 +316,9 @@ export function createSessionMcpManager(
         )
       )
     );
+    for (const { root, sessionId } of rootsToPurge) {
+      purgeToolResults(root, sessionId);
+    }
   };
 
   const releaseAllMcp = async () => {
@@ -287,8 +326,14 @@ export function createSessionMcpManager(
     for (const bindings of sessionBindings.values()) {
       toRelease.push(...bindings.values());
     }
+    const rootsToPurge: Array<{ root: string; sessionId: string }> = [];
+    for (const [sKey, savedRoot] of sessionRoots) {
+      const sessionId = sKey.split('\0').slice(2).join('\0');
+      if (sessionId) rootsToPurge.push({ root: savedRoot, sessionId });
+    }
     sessionBindings.clear();
     activeTurnKeys.clear();
+    sessionRoots.clear();
     await Promise.allSettled(
       toRelease.map((b) =>
         b.then(
@@ -297,6 +342,9 @@ export function createSessionMcpManager(
         )
       )
     );
+    for (const { root, sessionId } of rootsToPurge) {
+      purgeToolResults(root, sessionId);
+    }
   };
 
   return {

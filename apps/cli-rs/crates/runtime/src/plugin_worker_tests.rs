@@ -528,4 +528,87 @@ rl.on('line', (line) => {{
         assert!(!enc_root.exists());
         sup.shutdown();
     }
+
+    #[cfg(unix)]
+    fn create_dir_symlink(target: &Path, link: &Path) {
+        std::os::unix::fs::symlink(target, link).expect("create unix dir symlink");
+    }
+
+    #[cfg(windows)]
+    fn create_dir_symlink(target: &Path, link: &Path) {
+        std::os::windows::fs::symlink_dir(target, link).expect("create windows dir symlink");
+    }
+
+    #[test]
+    fn validate_encrypted_plugin_root_enforces_positive_e2ee_containment_and_rejects_symlinks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().join("data");
+        let outside_dir = dir.path().join("outside");
+        let outside_plugins = outside_dir.join("plugins");
+        let plaintext_dir = data_dir.join("plugins");
+        fs::create_dir_all(&outside_plugins).expect("mkdir outside/plugins");
+        fs::create_dir_all(&plaintext_dir).expect("mkdir data/plugins");
+        fs::write(outside_dir.join("keep.txt"), "keep").expect("write outside marker");
+        fs::write(outside_plugins.join("keep.txt"), "keep").expect("write outside/plugins marker");
+        fs::write(plaintext_dir.join("keep.txt"), "keep").expect("write plaintext marker");
+
+        let e2ee_dir = data_dir.join("e2ee");
+        fs::create_dir_all(&e2ee_dir).expect("mkdir e2ee");
+
+        let symlink_identity = e2ee_dir.join("symlink-identity");
+        create_dir_symlink(&outside_dir, &symlink_identity);
+
+        let real_identity = e2ee_dir.join("real-identity");
+        fs::create_dir_all(&real_identity).expect("mkdir real-identity");
+        let symlink_leaf = real_identity.join("plugins");
+        create_dir_symlink(&plaintext_dir, &symlink_leaf);
+
+        let sep = std::path::MAIN_SEPARATOR;
+        let traversal_within = PathBuf::from(format!(
+            "{}{sep}..{sep}id-b{sep}plugins",
+            e2ee_dir.join("id-a").display()
+        ));
+        let traversal_escape = PathBuf::from(format!(
+            "{}{sep}..{sep}..{sep}..{sep}outside{sep}plugins",
+            e2ee_dir.join("id-a").join("plugins").display()
+        ));
+
+        let rejected = [
+            data_dir.clone(),
+            outside_dir.clone(),
+            outside_plugins.clone(),
+            e2ee_dir.clone(),
+            e2ee_dir.join("plugins"),
+            traversal_within,
+            traversal_escape,
+            symlink_identity.join("plugins"),
+            symlink_leaf,
+        ];
+
+        let sup = PluginWorkerSupervisor::default();
+        let ctx = test_ctx(&data_dir);
+        let ws = WorkspaceId("ws-enc-bounds".to_string());
+
+        for candidate in &rejected {
+            let err = validate_encrypted_plugin_root(&data_dir, candidate)
+                .expect_err(&format!("expected forbidden for {}", candidate.display()));
+            assert_eq!(err.kind, PortErrorKind::Forbidden);
+
+            let erase_err = sup
+                .erase_identity_plugins(&ctx, &ws, "u-1", candidate)
+                .expect_err(&format!("erase must refuse {}", candidate.display()));
+            assert_eq!(erase_err.kind, PortErrorKind::Forbidden);
+        }
+
+        assert!(!sup.is_running());
+        assert!(outside_dir.join("keep.txt").is_file());
+        assert!(outside_plugins.join("keep.txt").is_file());
+        assert!(plaintext_dir.join("keep.txt").is_file());
+
+        let valid = e2ee_dir.join("valid-identity").join("plugins");
+        assert_eq!(
+            validate_encrypted_plugin_root(&data_dir, &valid).expect("valid e2ee plugins path"),
+            valid
+        );
+    }
 }

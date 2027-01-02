@@ -152,20 +152,74 @@ fn workflow_grant_reply(
 }
 
 pub(crate) fn validate_encrypted_plugin_root(data_dir: &Path, root: &Path) -> PortResult<PathBuf> {
-    if !root.is_absolute() {
+    if !root.is_absolute()
+        || root
+            .as_os_str()
+            .to_string_lossy()
+            .split(['/', '\\'])
+            .any(|seg| seg == "." || seg == "..")
+        || root.components().any(|c| {
+            !matches!(
+                c,
+                std::path::Component::Prefix(_)
+                    | std::path::Component::RootDir
+                    | std::path::Component::Normal(_)
+            )
+        })
+    {
         return Err(PortError::new(
             PortErrorKind::Forbidden,
             "Encrypted plugin root required",
         ));
     }
-    let plaintext_base = data_dir.join("plugins");
-    if root == plaintext_base || root.starts_with(&plaintext_base) {
+    let e2ee_base = data_dir.join("e2ee");
+    let Ok(rel) = root.strip_prefix(&e2ee_base) else {
         return Err(PortError::new(
             PortErrorKind::Forbidden,
-            "Encrypted plugin root must not use plaintext plugin directory",
+            "Encrypted plugin root must reside under encrypted workspace directory",
+        ));
+    };
+    let mut rel_parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(part) => rel_parts.push(part),
+            _ => {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "Encrypted plugin root must not contain traversal segments",
+                ));
+            }
+        }
+    }
+    if rel_parts.len() < 2 || rel_parts.last().copied() != Some(std::ffi::OsStr::new("plugins")) {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "Encrypted plugin root must reside under e2ee/<identity>/plugins",
         ));
     }
-    Ok(root.to_path_buf())
+    let normalized = rel_parts.iter().fold(e2ee_base, |acc, part| acc.join(part));
+    let mut current = data_dir.to_path_buf();
+    for segment in std::iter::once(std::ffi::OsStr::new("e2ee")).chain(rel_parts) {
+        current.push(segment);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "Encrypted plugin root must not traverse symlinks",
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(_) => {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "Encrypted plugin root validation failed",
+                ));
+            }
+        }
+    }
+    Ok(normalized)
 }
 
 #[derive(Clone)]

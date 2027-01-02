@@ -460,3 +460,111 @@ it('distinguishes startup failure, cleanup still in progress, retryable cleanup 
     vi.useRealTimers();
   }
 });
+
+it('re-evaluates live broadcast admit and cross-restart readmit when draining cursor-resumed events', async () => {
+  const { ManagedRuntime } = await import('effect');
+  const observed: string[] = [];
+  let firstEntered!: () => void;
+  const enteredFirst = new Promise<void>((resolve) => {
+    firstEntered = resolve;
+  });
+  let releaseFirst!: () => void;
+  const firstGate = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+
+  const definition = registerTestExtension(
+    defineMachinePlugin((machine) => {
+      machine.events.on(
+        'session.turn.completed',
+        async (_ctx, event) => {
+          observed.push(event.turnId);
+          if (event.turnId === 't-1') {
+            firstEntered();
+            await firstGate;
+          }
+        },
+        { resumeFromCursor: true }
+      );
+    })
+  );
+
+  const root = await mkdtemp(join(tmpdir(), 'internal-host-readmit-'));
+  const state = new PluginStateStore(root);
+  let allowSecondLive = true;
+  let allowRestartReplay = false;
+
+  const runtime1 = ManagedRuntime.make(makePluginHostLayer(undefined, state));
+  const spec = {
+    pluginId: definition.manifest.id,
+    workspaceId: 'w-readmit',
+    machineId: 'm',
+    dataDir: root,
+    config: { featureEnabled: true },
+    manifest: definition.manifest,
+  };
+  const project = { workspaceId: 'w-readmit', machineId: 'm', projectId: 'p' };
+  const session = { ...project, sessionId: 's' };
+
+  try {
+    const host1 = await runtime1.runPromise(PluginHost);
+    await runtime1.runPromise(host1.reload(spec));
+
+    const firstBroadcast = runtime1.runPromise(
+      host1.broadcast(
+        {
+          type: 'event',
+          eventId: 'cursor-admit-1',
+          eventType: 'session.turn.completed',
+          payload: { project, session, turnId: 't-1', stopReason: 'end_turn' },
+        },
+        async () => true
+      )
+    );
+    await enteredFirst;
+
+    const secondBroadcast = runtime1.runPromise(
+      host1.broadcast(
+        {
+          type: 'event',
+          eventId: 'cursor-admit-2',
+          eventType: 'session.turn.completed',
+          payload: { project, session, turnId: 't-2', stopReason: 'end_turn' },
+        },
+        async () => allowSecondLive
+      )
+    );
+
+    // Withdraw admission while t-2 is queued behind t-1 on cursor drain.
+    allowSecondLive = false;
+    releaseFirst();
+    await Promise.all([firstBroadcast, secondBroadcast]);
+    expect(observed).toEqual(['t-1']);
+
+    await runtime1.dispose();
+
+    // Record an event while stopped while retaining the plugin's cursor, then verify cross-restart readmit.
+    state.record({
+      type: 'event',
+      eventId: 'cursor-admit-3',
+      eventType: 'session.turn.completed',
+      payload: { project, session, turnId: 't-3', stopReason: 'end_turn' },
+    });
+
+    const runtime2 = ManagedRuntime.make(
+      makePluginHostLayer(undefined, state, async () => allowRestartReplay)
+    );
+    try {
+      const host2 = await runtime2.runPromise(PluginHost);
+      await runtime2.runPromise(host2.reload(spec));
+      expect(observed).toEqual(['t-1']);
+    } finally {
+      await runtime2.dispose();
+    }
+  } finally {
+    releaseFirst();
+    await runtime1.dispose().catch(() => undefined);
+    state.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});

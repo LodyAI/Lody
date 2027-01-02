@@ -273,3 +273,94 @@ it('initializes Windows directory ACLs on new or empty dirs and verifies non-emp
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+it('does not let an overlapping unconfigured read reject a concurrent first-time write', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'plugin-config-concurrent-init-'));
+  try {
+    const identityRoot = join(dir, 'identity', 'plugins');
+    const seedKeys = new Map<string, string>();
+    await identityPluginVault(identityRoot, {
+      read: async (k) => seedKeys.get(k),
+      write: async (k, v) => {
+        seedKeys.set(k, v);
+      },
+    }).write('k1', '"stale"');
+
+    const keys = new Map<string, string>();
+    let keyWrites = 0;
+    let firstReadStarted!: () => void;
+    const enteredFirstRead = new Promise<void>((resolve) => {
+      firstReadStarted = resolve;
+    });
+    let releaseReads!: () => void;
+    const readGate = new Promise<void>((resolve) => {
+      releaseReads = resolve;
+    });
+    let readCalls = 0;
+
+    const delayedVault = {
+      read: async (k: string) => {
+        readCalls += 1;
+        if (readCalls === 1) firstReadStarted();
+        await readGate;
+        return keys.get(k);
+      },
+      write: async (k: string, v: string) => {
+        keyWrites += 1;
+        keys.set(k, v);
+      },
+    };
+
+    const vault = identityPluginVault(identityRoot, delayedVault);
+    const pendingRead = vault.read('k1');
+    await enteredFirstRead;
+    const pendingWrite = vault.write('k2', '"secret"');
+    releaseReads();
+
+    const [, readResult] = await Promise.all([pendingWrite, pendingRead]);
+    expect(readResult).toBeUndefined();
+    expect(keyWrites).toBe(1);
+    expect(await vault.read('k2')).toBe('"secret"');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it('treats undecryptable settings-v2 ciphertext after wrapping-key loss as unconfigured and recovers on write', async () => {
+  const { createHash } = await import('node:crypto');
+  const dir = await mkdtemp(join(tmpdir(), 'plugin-config-key-loss-'));
+  try {
+    const identityRoot = join(dir, 'identity', 'plugins');
+    const keys = new Map<string, string>();
+    const backing = {
+      read: async (k: string) => keys.get(k),
+      write: async (k: string, v: string) => {
+        keys.set(k, v);
+      },
+    };
+
+    const initial = identityPluginVault(identityRoot, backing);
+    await initial.write('k1', '"old-1"');
+    await initial.write('k2', '"old-2"');
+    await writeFile(
+      join(identityRoot, 'settings-v2', createHash('sha256').update('k3').digest('hex')),
+      Buffer.alloc(10, 0xaa),
+      { mode: 0o600 }
+    );
+    expect(await initial.read('k1')).toBe('"old-1"');
+
+    // Simulate backing keychain reset while settings-v2/ ciphertexts remain on disk.
+    keys.clear();
+
+    const recovered = identityPluginVault(identityRoot, backing);
+    expect(await recovered.read('k1')).toBeUndefined();
+    expect(await recovered.read('k3')).toBeUndefined();
+    await recovered.write('k1', '"new"');
+    expect(await recovered.read('k1')).toBe('"new"');
+    // Stale sibling ciphertext under the lost key and truncated files degrade to unconfigured.
+    expect(await recovered.read('k2')).toBeUndefined();
+    expect(await recovered.read('k3')).toBeUndefined();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
