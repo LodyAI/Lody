@@ -311,7 +311,6 @@ impl LoroSessionRunner {
         let end_ok = sink
             .end_assistant_turn(turn_id, assistant_id, now_ms, None)
             .await;
-        slot.lock().in_flight_turn_settled = true;
         sink.set_idle_meta_and_presence(now_ms, outcome_ok).await;
         let turn_ids = take_settled_turn_ids(slot, turn_id);
         if outcome_ok && end_ok {
@@ -355,7 +354,6 @@ impl LoroSessionRunner {
         let (workspace_id, session_id) = (&sink.workspace_id, sink.session_id.as_str());
         self.settle_execution_inputs(sink, slot, turn_id, assistant_id, TurnOutcome::Failed)
             .await;
-        slot.lock().in_flight_turn_settled = true;
         let persisted =
             finish_loro_simple_failure(sink, &self.deps.clock, turn_id, assistant_id, msg).await;
         let turn_ids = take_settled_turn_ids(slot, turn_id);
@@ -404,7 +402,6 @@ impl LoroSessionRunner {
                 self.record_terminal_turn(workspace_id, session_id, tid, "failed", true);
             }
         }
-        slot.lock().in_flight_turn_settled = true;
         self.emit_turn_settlement(LoroTurnSettlement::failed(
             workspace_id,
             session_id,

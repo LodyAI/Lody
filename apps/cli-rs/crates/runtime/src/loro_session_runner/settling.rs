@@ -286,7 +286,6 @@ impl LoroSessionRunner {
                             retire_ids.lock().push(agent_instance_id);
                         }
                     }
-                    guard.in_flight_turn_settled = true;
                     guard.sync_work_hold(&sid_owned);
                     let phase_after = guard.state.phase.name();
                     guard.resolve_cancel_waiters();
