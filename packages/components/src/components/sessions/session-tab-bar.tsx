@@ -442,6 +442,20 @@ function formatRelativeTime(
   return t('sessions.tabs.daysAgo', '{{count}}d ago', { count: days });
 }
 
+function middleClickCloseProps(id: string, onClose?: (id: string) => MaybePromiseVoid) {
+  return {
+    onMouseDown(event: React.MouseEvent) {
+      // Blurring the rename input would re-enable close before auxclick.
+      if (event.button === 1 && !(event.target instanceof HTMLInputElement)) event.preventDefault();
+    },
+    onAuxClick(event: React.MouseEvent) {
+      if (event.button !== 1 || !onClose) return;
+      event.preventDefault();
+      void onClose(id);
+    },
+  };
+}
+
 /** Shared tab content renderer (used by both parent tab and sortable child tabs). */
 function TabContent({
   session,
@@ -494,7 +508,7 @@ function TabContent({
   const label = getTabLabel(session, isParent, defaultTitle, t);
   // A lone tab has no close button: there is nothing to switch to, and closing
   // it would only swap the conversation for an empty draft.
-  const showClose = onTabClose && !isEditing && !solo;
+  const canClose = onTabClose && !solo;
   const tabId = `session-tab-${session.id}`;
   const agentConfig = useAtomValue(getAgentMetaByIdAtomFamily(session.agentConfigId));
   const iconEnv = agentConfig?.env ?? getSessionLaunchConfigLegacyFields(session)?.env;
@@ -527,6 +541,7 @@ function TabContent({
       onClick={() => {
         if (!isEditing) void onTabSelect(session.id);
       }}
+      {...(canClose && middleClickCloseProps(session.id, isEditing ? undefined : onTabClose))}
       onKeyDown={(event) => {
         if (event.target !== event.currentTarget) return;
         if (isEditing) return;
@@ -596,7 +611,7 @@ function TabContent({
       ) : (
         <span {...stylex.props(styles.truncate)}>{label}</span>
       )}
-      {showClose && (
+      {canClose && !isEditing && (
         <button
           type="button"
           {...stylex.props(
@@ -670,6 +685,7 @@ function DraftTabContent({
       onClick={() => {
         void onSelect(draft.id);
       }}
+      {...(showClose && middleClickCloseProps(draft.id, onClose))}
       onKeyDown={(event) => {
         if (event.target !== event.currentTarget) return;
         if (event.key === 'Enter' || event.key === ' ') {
@@ -754,6 +770,7 @@ function ViewerTabContent({
       onClick={() => {
         void onSelect(tab.id);
       }}
+      {...(showClose && middleClickCloseProps(tab.id, onClose))}
       onKeyDown={(event) => {
         if (event.target !== event.currentTarget) return;
         if (event.key === 'Enter' || event.key === ' ') {

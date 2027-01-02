@@ -54,7 +54,8 @@ this page is the full text of the rules summarised there.
     owns the experiment and empty-panel behavior. Session-detail registers a tab closer: focused side panel or
     conversation tab closes, including the parent when siblings remain. With only
     one conversation tab, the conversation region yields to window close without
-    changing shared tab state. Explicit tab × still closes the tab. Tab close writes shared `isTabClosed`,
+    changing shared tab state. Middle-clicking a tab with a close button runs its ×
+    action without selecting it first. Tab close writes shared `isTabClosed`,
     selects the next open neighbour (right then left), or enters a local draft.
     `?tab=empty` remains an entry sentinel: after hydration, reuse a local draft or
     create one and replace the URL. Mobile viewers remain active. With
