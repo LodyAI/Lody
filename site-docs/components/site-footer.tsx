@@ -7,7 +7,7 @@ import { GithubMark } from './github-mark';
 import { cookiePreferencesLabel } from './cookie-consent-banner';
 import { X_HANDLE, X_HREF, XIcon } from './x-mark';
 
-const DISCORD_HREF = 'https://discord.gg/E8mZtMu38s';
+const DISCORD_HREF = 'https://discord.com/invite/E8mZtMu38s';
 
 // Official Discord brand mark (simple-icons). Lucide dropped brand glyphs, so we
 // inline the path and fill with currentColor to inherit the link color.

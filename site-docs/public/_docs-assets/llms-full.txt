@@ -153,7 +153,7 @@ The recommended Lody workflow is to break work into small tasks, run independent
 
 ## External Context
 
-- Discord community: https://discord.gg/E8mZtMu38s
+- Discord community: https://discord.com/invite/E8mZtMu38s
 - X account: https://x.com/lody_ai
 - Loro: https://loro.dev
 - ACP Registry: https://agentclientprotocol.com/get-started/registry
