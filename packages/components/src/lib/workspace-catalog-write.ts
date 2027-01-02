@@ -14,6 +14,7 @@ import {
   normalizeMcpDefaultSelection,
   normalizeMemberGitIdentityPreference,
   normalizeBotCollabRequestDoc,
+  normalizeBotTicketDoc,
   normalizeBotWorkItemDoc,
   normalizePinSection,
   serializeAgentRoleRow,
@@ -25,6 +26,7 @@ import {
   type AgentRoleId,
   type BotCollabRequestDoc,
   type BotId,
+  type BotTicketDoc,
   type BotWorkItemDoc,
   type MachineId,
   type McpServerId,
@@ -164,6 +166,23 @@ export const writeWorkspaceBotWorkItem = (
     deps,
     getBotStateFlockDocId(deps.workspaceId, botId),
     botStateFlockKeys.workItem(normalized.id),
+    normalized,
+    'Bot state flock'
+  );
+};
+
+/** Write a Bot-owned task-board ticket (`['ticket', ticketId]`) in its lazy per-Bot state Flock. */
+export const writeWorkspaceBotTicket = (
+  deps: WorkspaceCatalogWriteDeps,
+  botId: BotId,
+  ticket: BotTicketDoc
+): Promise<void> => {
+  const normalized = normalizeBotTicketDoc(ticket, ticket.id);
+  if (!normalized) throw new Error('Invalid Bot Ticket');
+  return putFlockRow(
+    deps,
+    getBotStateFlockDocId(deps.workspaceId, botId),
+    botStateFlockKeys.ticket(normalized.id),
     normalized,
     'Bot state flock'
   );

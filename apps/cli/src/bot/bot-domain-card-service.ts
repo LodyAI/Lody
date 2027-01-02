@@ -1,12 +1,19 @@
 import { createHash } from 'node:crypto';
 import {
   BOT_INBOX_CARD_VERSION,
+  BOT_INBOX_RETENTION_LIMIT,
   buildPermissionSubjectRef,
   buildPrSubjectRef,
   canonicalInboxPrKey,
+  deleteBotInboxCardFromFlock,
   escalateInboxEffort,
   getServerNow,
   normalizeBotInboxCardDoc,
+  readBotInboxCardsFromFlock,
+  selectPrunableBotInboxCardIds,
+  writeBotInboxCardToFlock,
+  type BotId,
+  type BotInboxAttachment,
   type BotInboxCardDoc,
   type BotInboxEffort,
   type MachineId,
@@ -17,7 +24,13 @@ import {
 } from '@lody/shared';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 import type { Logger } from '@/utils/logger';
-import { readBotInboxCardsFromRepo, upsertBotInboxCardInRepo } from './bot-catalog';
+import {
+  readBotInboxCardsFromRepo,
+  readBotWatchedPrsFromRepo,
+  upsertBotInboxCardInRepo,
+  upsertBotWatchedPrInRepo,
+  withBotInboxFlockWrite,
+} from './bot-catalog';
 
 export interface BotDomainCardServiceDeps {
   readonly workspaceId: WorkspaceId;
@@ -31,8 +44,11 @@ export interface BotDomainCardServiceDeps {
 const permissionCardId = (sessionId: SessionId, interactionId: string): string =>
   `permission_${createHash('sha256').update(`${sessionId}:${interactionId}`).digest('hex').slice(0, 24)}`;
 
-const prCardId = (sessionId: SessionId, prUrl: string): string =>
-  `pr_${createHash('sha256').update(`${sessionId}:${prUrl.trim().toLowerCase()}`).digest('hex').slice(0, 24)}`;
+const prCardId = (sessionId: SessionId, prUrl: string): string => {
+  const canonical =
+    canonicalInboxPrKey({ subject: { kind: 'pr', url: prUrl } }) ?? prUrl.trim().toLowerCase();
+  return `pr_${createHash('sha256').update(`${sessionId}:${canonical}`).digest('hex').slice(0, 24)}`;
+};
 
 export class BotDomainCardService {
   private readonly deps: BotDomainCardServiceDeps;
@@ -115,17 +131,24 @@ export class BotDomainCardService {
     effort?: BotInboxEffort;
     mergeable?: boolean | null;
     mergeableState?: string;
+    conflictWithheldMerge?: boolean;
+    onlyUpdateExisting?: boolean;
+    expectedUpdatedAt?: number;
   }): Promise<BotInboxCardDoc | undefined> {
     const now = this.now();
     const id = prCardId(args.sessionId, args.prUrl);
     const subjectRef = buildPrSubjectRef(args.sessionId, args.prUrl);
     const hasConflict = args.mergeable === false || args.mergeableState === 'dirty';
     const rawActions = args.actions ? [...new Set(args.actions)] : undefined;
+    const strippedMerge = Boolean(hasConflict && rawActions?.includes('merge'));
     const effectiveActions = rawActions
       ? hasConflict
         ? rawActions.filter((action) => action !== 'merge')
         : rawActions
       : undefined;
+    const conflictWithheldMerge = hasConflict
+      ? strippedMerge || args.conflictWithheldMerge === true
+      : false;
     const subject = {
       kind: 'pr' as const,
       url: args.prUrl.trim(),
@@ -134,6 +157,7 @@ export class BotDomainCardService {
       ...(args.base ? { base: args.base } : {}),
       ...(args.mergeMethod ? { mergeMethod: args.mergeMethod } : {}),
       ...(effectiveActions && effectiveActions.length > 0 ? { actions: effectiveActions } : {}),
+      ...(conflictWithheldMerge ? { conflictWithheldMerge: true } : {}),
       ...(args.lineCount !== undefined && Number.isFinite(args.lineCount) && args.lineCount >= 0
         ? { lineCount: Math.floor(args.lineCount) }
         : {}),
@@ -172,14 +196,20 @@ export class BotDomainCardService {
     };
     const card = normalizeBotInboxCardDoc(raw, id);
     if (!card) return undefined;
-    return await upsertBotInboxCardInRepo(
+    let skipped = false;
+    const saved = await upsertBotInboxCardInRepo(
       this.deps.manager.repo,
       this.deps.workspaceId,
       this.deps.userId,
       id,
       (existing) => {
         if (existing) {
-          if (existing.status === 'resolved' || existing.status === 'closed') {
+          if (
+            existing.status === 'resolved' ||
+            existing.status === 'closed' ||
+            (args.expectedUpdatedAt !== undefined && existing.updatedAt !== args.expectedUpdatedAt)
+          ) {
+            if (args.onlyUpdateExisting) skipped = true;
             return existing;
           }
           return (
@@ -198,28 +228,213 @@ export class BotDomainCardService {
             ) ?? existing
           );
         }
+        if (args.onlyUpdateExisting) {
+          skipped = true;
+          throw new Error('PR inbox card no longer exists');
+        }
         return card;
+      }
+    ).catch((error) => {
+      if (args.onlyUpdateExisting) {
+        skipped = true;
+        return undefined;
+      }
+      throw error;
+    });
+    return skipped ? undefined : saved;
+  }
+
+  /**
+   * Creates or refreshes a head-pinned `pr_gate` merge-approval card for a PR
+   * proposed by `lody_bot_pr(action="merge")`. Atomically supersedes any prior
+   * open PR review card or stale-SHA merge card owned by the same Bot so every
+   * PR has at most one active Needs-you card, and refuses if another Bot owns
+   * an open card for the same PR.
+   */
+  async proposePrMergeCard(args: {
+    sessionId: SessionId;
+    botId: string;
+    prUrl: string;
+    title: string;
+    summary?: string;
+    details?: string;
+    headSha: string;
+    base: string;
+    mergeMethod: 'merge' | 'squash' | 'rebase';
+    lineCount?: number;
+    attachments?: readonly BotInboxAttachment[];
+  }): Promise<BotInboxCardDoc> {
+    const now = this.now();
+    const prKey = canonicalInboxPrKey({ subject: { kind: 'pr', url: args.prUrl } });
+    if (!prKey) throw new Error('Invalid GitHub pull request URL');
+    const id = prCardId(args.sessionId, args.prUrl);
+    const subjectRef = buildPrSubjectRef(args.sessionId, args.prUrl);
+    const subject = {
+      kind: 'pr' as const,
+      url: args.prUrl.trim(),
+      approvalLabel: args.title.trim().slice(0, 80),
+      headSha: args.headSha.trim(),
+      base: args.base.trim(),
+      mergeMethod: args.mergeMethod,
+      actions: ['merge' as const],
+      ...(args.lineCount !== undefined && Number.isFinite(args.lineCount) && args.lineCount >= 0
+        ? { lineCount: Math.floor(args.lineCount) }
+        : {}),
+    };
+    const effort = escalateInboxEffort({ kind: 'pr_gate', subject });
+    const summary =
+      args.summary?.trim() ||
+      `Approve a ${args.mergeMethod} merge into ${args.base.trim()} at ${args.headSha.trim().slice(0, 7)}.`;
+
+    return await withBotInboxFlockWrite(
+      this.deps.manager.repo,
+      this.deps.workspaceId,
+      this.deps.userId,
+      (flock) => {
+        const current = readBotInboxCardsFromFlock(flock);
+        const openForSamePr = Object.values(current).filter(
+          (card) =>
+            card.forUserId === this.deps.userId &&
+            (card.status === 'active' || card.status === 'snoozed') &&
+            canonicalInboxPrKey(card) === prKey
+        );
+        const otherBotCard = openForSamePr.find((card) => card.botId !== args.botId);
+        if (otherBotCard) {
+          throw new Error(
+            `Another Bot already holds an open Inbox card for this pull request: ${otherBotCard.id}`
+          );
+        }
+
+        // Reuse an identical open pr_gate card for the same pinned head & base.
+        const exactSameGate = openForSamePr.find(
+          (card) =>
+            card.kind === 'pr_gate' &&
+            card.subject?.headSha === subject.headSha &&
+            card.subject?.base === subject.base
+        );
+        if (exactSameGate) {
+          const refreshed = normalizeBotInboxCardDoc(
+            {
+              ...exactSameGate,
+              status: 'active',
+              snoozeUntil: undefined,
+              automaticallyHeld: undefined,
+              title: args.title.trim() || exactSameGate.title,
+              summary,
+              ...(args.details?.trim() ? { details: args.details.trim() } : {}),
+              ...(effort ? { effort } : {}),
+              ...(args.attachments?.length ? { attachments: args.attachments } : {}),
+              subject,
+              updatedAt: now,
+            },
+            exactSameGate.id
+          );
+          if (!refreshed) throw new Error('Invalid PR merge card');
+          writeBotInboxCardToFlock(flock, refreshed);
+          return refreshed;
+        }
+
+        // Supersede any existing open review or stale-SHA card for this PR,
+        // preserving attachments/details if not explicitly provided.
+        let inheritedAttachments: readonly BotInboxAttachment[] | undefined;
+        let inheritedDetails: string | undefined;
+        for (const prior of openForSamePr) {
+          if (!inheritedAttachments && prior.attachments?.length) {
+            inheritedAttachments = prior.attachments;
+          }
+          if (!inheritedDetails && prior.details) {
+            inheritedDetails = prior.details;
+          }
+          const superseded = normalizeBotInboxCardDoc(
+            {
+              ...prior,
+              status: 'closed',
+              snoozeUntil: undefined,
+              automaticallyHeld: undefined,
+              resolvedAt: now,
+              updatedAt: now,
+              resolution: {
+                settledBy: 'host',
+                outcome: 'unknown',
+                status: 'superseded',
+                note: 'Superseded by merge approval request',
+                resolvedAt: now,
+              },
+            },
+            prior.id
+          );
+          if (superseded) writeBotInboxCardToFlock(flock, superseded);
+        }
+
+        const existingSameId = current[id];
+        const cardId =
+          existingSameId &&
+          (existingSameId.status === 'resolved' || existingSameId.status === 'closed')
+            ? `${id}_${subject.headSha.slice(0, 8)}`
+            : id;
+        const created = normalizeBotInboxCardDoc(
+          {
+            v: BOT_INBOX_CARD_VERSION,
+            id: cardId,
+            forUserId: this.deps.userId,
+            botId: args.botId,
+            sourceSessionId: args.sessionId,
+            kind: 'pr_gate',
+            status: 'active',
+            priority: 10,
+            isBlocking: true,
+            urgency: 'blocking',
+            ...(effort ? { effort } : {}),
+            engagementSource: 'auto',
+            engagedAt: now,
+            title: args.title.trim() || 'Merge pull request',
+            summary,
+            ...(args.details?.trim() || inheritedDetails
+              ? { details: args.details?.trim() || inheritedDetails }
+              : {}),
+            ...(args.attachments?.length || inheritedAttachments
+              ? { attachments: args.attachments?.length ? args.attachments : inheritedAttachments }
+              : {}),
+            subjectRef,
+            subject,
+            createdAt: now,
+            updatedAt: now,
+          },
+          cardId
+        );
+        if (!created) throw new Error('Invalid PR merge card');
+        writeBotInboxCardToFlock(flock, created);
+        const prunable = selectPrunableBotInboxCardIds(
+          { ...current, [created.id]: created },
+          BOT_INBOX_RETENTION_LIMIT
+        );
+        for (const staleId of prunable) {
+          if (staleId !== created.id) deleteBotInboxCardFromFlock(flock, staleId);
+        }
+        return created;
       }
     );
   }
 
-  async settlePrCard(args: {
-    sessionId: SessionId;
-    prUrl: string;
-    outcome: 'merged' | 'closed' | 'conflict';
+  async settlePrCardById(args: {
+    cardId: string;
+    outcome: 'merged' | 'closed' | 'conflict' | 'stale_head' | 'draft';
     expectedHeadSha?: string;
+    settledBy?: 'human' | 'github' | 'host';
+    finalHeadSha?: string;
     note?: string;
   }): Promise<BotInboxCardDoc | undefined> {
     const now = this.now();
-    const id = prCardId(args.sessionId, args.prUrl);
-    const subjectRef = buildPrSubjectRef(args.sessionId, args.prUrl);
     return await upsertBotInboxCardInRepo(
       this.deps.manager.repo,
       this.deps.workspaceId,
       this.deps.userId,
-      id,
+      args.cardId,
       (existing) => {
         if (!existing) throw new Error('PR inbox card not found');
+        if (existing.status === 'resolved' || existing.status === 'closed') {
+          return existing;
+        }
         if (
           args.outcome === 'merged' &&
           args.expectedHeadSha &&
@@ -229,6 +444,10 @@ export class BotDomainCardService {
           throw new Error('PR head commit changed; refusing stale merge settlement');
         }
         const resolved = args.outcome === 'merged';
+        const nextSubject =
+          args.finalHeadSha && existing.subject
+            ? { ...existing.subject, headSha: args.finalHeadSha }
+            : existing.subject;
         const next = normalizeBotInboxCardDoc(
           {
             ...existing,
@@ -237,21 +456,41 @@ export class BotDomainCardService {
             automaticallyHeld: undefined,
             resolvedAt: now,
             updatedAt: now,
+            ...(nextSubject ? { subject: nextSubject } : {}),
             resolution: {
-              settledBy: resolved ? 'human' : 'host',
+              settledBy: args.settledBy ?? (resolved ? 'human' : 'host'),
               outcome: resolved ? 'succeeded' : 'unknown',
               status: args.outcome,
               ...(args.note ? { note: args.note } : {}),
               resolvedAt: now,
             },
-            subjectRef,
           },
-          id
+          args.cardId
         );
         if (!next) throw new Error('Invalid settled PR card');
         return next;
       }
     );
+  }
+
+  async settlePrCard(args: {
+    sessionId: SessionId;
+    prUrl: string;
+    outcome: 'merged' | 'closed' | 'conflict' | 'stale_head' | 'draft';
+    expectedHeadSha?: string;
+    settledBy?: 'human' | 'github' | 'host';
+    finalHeadSha?: string;
+    note?: string;
+  }): Promise<BotInboxCardDoc | undefined> {
+    const id = prCardId(args.sessionId, args.prUrl);
+    return await this.settlePrCardById({
+      cardId: id,
+      outcome: args.outcome,
+      ...(args.expectedHeadSha ? { expectedHeadSha: args.expectedHeadSha } : {}),
+      ...(args.settledBy ? { settledBy: args.settledBy } : {}),
+      ...(args.finalHeadSha ? { finalHeadSha: args.finalHeadSha } : {}),
+      ...(args.note ? { note: args.note } : {}),
+    });
   }
 
   async settlePermissionInteraction(args: {
@@ -270,6 +509,10 @@ export class BotDomainCardService {
       id,
       (existing) => {
         if (!existing) throw new Error('Permission inbox card not found');
+        // Settled permission cards are immutable; late cancellations must not overwrite approvals/rejections.
+        if (existing.status === 'resolved' || existing.status === 'closed') {
+          return existing;
+        }
         const resolved = args.outcome === 'approved' || args.outcome === 'rejected';
         const next = normalizeBotInboxCardDoc(
           {
@@ -302,10 +545,11 @@ export class BotDomainCardService {
   }
 
   /**
-   * Reconciles existing open `pr_gate` Inbox cards against live PR poller observations.
-   * Never creates unsolicited cards for PRs that do not already have an open card;
-   * settles merged/closed cards and updates conflict gating (`merge` stripped on dirty,
-   * restored when clean) on open cards.
+   * Reconciles all open PR Inbox cards (both `pr_gate` merge gates and review
+   * cards with `subject.kind === 'pr'`) against live PR poller observations.
+   * Never creates unsolicited cards; settles merged/closed cards, withdraws
+   * `pr_gate` merge cards on conflict/draft/head-drift so stale or conflicted
+   * heads can never be merged, and updates conflict state on PR review cards.
    */
   async syncPrObservations(args: {
     sessionId: SessionId;
@@ -323,98 +567,222 @@ export class BotDomainCardService {
       this.deps.workspaceId,
       this.deps.userId
     );
-    const openPrCards = new Map<string, BotInboxCardDoc>();
+    const openPrCards = new Map<string, BotInboxCardDoc[]>();
     for (const card of Object.values(allCards)) {
-      if (card.kind !== 'pr_gate') continue;
+      if (card.kind !== 'pr_gate' && card.subject?.kind !== 'pr') continue;
       if (card.status !== 'active' && card.status !== 'snoozed') continue;
       if (card.sourceSessionId !== args.sessionId && card.botId !== args.botId) continue;
       const key = canonicalInboxPrKey(card);
-      if (key) openPrCards.set(key, card);
+      if (!key) continue;
+      const list = openPrCards.get(key) ?? [];
+      list.push(card);
+      openPrCards.set(key, list);
     }
+
+    const now = this.now();
+    try {
+      const watched = await readBotWatchedPrsFromRepo(
+        this.deps.manager.repo,
+        this.deps.workspaceId,
+        args.botId as BotId
+      );
+      if (Object.keys(watched).length > 0) {
+        const watchedByUrl = new Map<string, string>();
+        for (const doc of Object.values(watched)) {
+          const urlKey = canonicalInboxPrKey({ subject: { kind: 'pr', url: doc.url } });
+          if (urlKey) watchedByUrl.set(urlKey, doc.key);
+        }
+        for (const obs of args.observations) {
+          const urlKey = canonicalInboxPrKey({ subject: { kind: 'pr', url: obs.url } });
+          const prKey = urlKey ? watchedByUrl.get(urlKey) : undefined;
+          if (!prKey) continue;
+          const prev = watched[prKey];
+          if (!prev) continue;
+          if (prev.status === obs.status && (!obs.headSha || prev.headSha === obs.headSha))
+            continue;
+          await upsertBotWatchedPrInRepo(
+            this.deps.manager.repo,
+            this.deps.workspaceId,
+            args.botId as BotId,
+            prKey,
+            (latest) => {
+              if (!latest) return null;
+              return {
+                ...latest,
+                status: obs.status,
+                ...(obs.headSha ? { headSha: obs.headSha } : {}),
+                updatedAt: now,
+              };
+            }
+          );
+        }
+      }
+    } catch (error) {
+      this.deps.logger.debug(
+        `[bot-domain-cards] watched PR sync skipped: ${
+          error instanceof Error ? error.message : String(error)
+        }`
+      );
+    }
+
     if (openPrCards.size === 0) return { updated: 0, settled: 0 };
 
     let updated = 0;
     let settled = 0;
+    const conflictSummary = 'Branch has merge conflicts. Rebase and re-run checks before merging.';
+
     for (const obs of args.observations) {
       const key = canonicalInboxPrKey({ subject: { kind: 'pr', url: obs.url } });
       if (!key) continue;
-      const existing = openPrCards.get(key);
-      if (!existing) continue;
-      const cardSessionId = existing.sourceSessionId as SessionId;
+      const matches = openPrCards.get(key);
+      if (!matches?.length) continue;
 
-      if (obs.status === 'merged') {
-        try {
-          await this.settlePrCard({
-            sessionId: cardSessionId,
-            prUrl: existing.subject?.url ?? obs.url,
-            outcome: 'merged',
-            ...(obs.headSha ? { expectedHeadSha: obs.headSha } : {}),
-          });
-          settled += 1;
-        } catch (error) {
-          this.deps.logger.debug(
-            `[bot-domain-cards] skipped PR merge settlement for ${existing.id}: ${
-              error instanceof Error ? error.message : String(error)
-            }`
-          );
+      for (const existing of matches) {
+        if (obs.status === 'merged' || obs.status === 'closed') {
+          try {
+            const settledCard = await this.settlePrCardById({
+              cardId: existing.id,
+              outcome: obs.status,
+              settledBy: 'github',
+              ...(obs.status === 'merged' && obs.headSha ? { finalHeadSha: obs.headSha } : {}),
+            });
+            if (settledCard?.resolution?.settledBy === 'github' && settledCard.resolvedAt === now) {
+              settled += 1;
+            }
+          } catch (error) {
+            this.deps.logger.debug(
+              `[bot-domain-cards] skipped PR ${obs.status} settlement for ${existing.id}: ${
+                error instanceof Error ? error.message : String(error)
+              }`
+            );
+          }
+          continue;
         }
-        continue;
+
+        const hasConflict = obs.mergeState === 'd';
+        const isClean = obs.mergeState === 'c';
+        const headChanged = Boolean(obs.headSha && obs.headSha !== existing.subject?.headSha);
+
+        // Head-pinned merge gates (`pr_gate`) must withdraw immediately on draft,
+        // merge conflict, or head SHA drift so stale/conflicted commits can never merge.
+        if (existing.kind === 'pr_gate') {
+          const withdrawReason: {
+            outcome: 'draft' | 'conflict' | 'stale_head';
+            note: string;
+          } | null =
+            obs.status === 'draft'
+              ? { outcome: 'draft', note: 'Pull request was converted to draft' }
+              : hasConflict
+                ? {
+                    outcome: 'conflict',
+                    note: 'Merge gate withheld while branch has merge conflicts',
+                  }
+                : headChanged && existing.subject?.headSha
+                  ? {
+                      outcome: 'stale_head',
+                      note: 'Pull request head changed; request merge approval again',
+                    }
+                  : null;
+          if (withdrawReason) {
+            try {
+              const withdrawn = await this.settlePrCardById({
+                cardId: existing.id,
+                outcome: withdrawReason.outcome,
+                settledBy: 'github',
+                note: withdrawReason.note,
+              });
+              if (withdrawn?.resolution?.settledBy === 'github' && withdrawn.resolvedAt === now) {
+                settled += 1;
+              }
+            } catch (error) {
+              this.deps.logger.debug(
+                `[bot-domain-cards] skipped pr_gate withdrawal for ${existing.id}: ${
+                  error instanceof Error ? error.message : String(error)
+                }`
+              );
+            }
+          }
+          continue;
+        }
+
+        if (obs.status !== 'open') continue;
+
+        // Non-pr_gate PR review cards (`subject.kind === 'pr'`): sync headSha and
+        // conflict state; only restore `merge` on confirmed clean (`'c'`), never on `'u'`/`null`.
+        const existingActions = existing.subject?.actions ?? [];
+        const hadMergeWithheld = existing.subject?.conflictWithheldMerge === true;
+        const shouldStripMerge = hasConflict && existingActions.includes('merge');
+        const shouldRestoreMerge = isClean && hadMergeWithheld;
+        const nextActions: readonly ('approve_pr' | 'merge')[] = hasConflict
+          ? existingActions.filter((action) => action !== 'merge')
+          : shouldRestoreMerge
+            ? [...new Set([...existingActions, 'merge' as const])]
+            : existingActions;
+        const nextUrgency = hasConflict
+          ? 'blocking'
+          : isClean && existing.urgency === 'blocking' && hadMergeWithheld
+            ? 'important'
+            : existing.urgency;
+        const nextConflictWithheld = hasConflict
+          ? shouldStripMerge || hadMergeWithheld
+          : isClean
+            ? false
+            : hadMergeWithheld;
+        const conflictChanged =
+          shouldStripMerge ||
+          shouldRestoreMerge ||
+          nextUrgency !== existing.urgency ||
+          nextConflictWithheld !== hadMergeWithheld;
+        if (!headChanged && !conflictChanged) continue;
+
+        const nextSummary = hasConflict
+          ? conflictSummary
+          : isClean && existing.summary === conflictSummary
+            ? 'Review the pull request before merging'
+            : existing.summary;
+        const updatedCard = await upsertBotInboxCardInRepo(
+          this.deps.manager.repo,
+          this.deps.workspaceId,
+          this.deps.userId,
+          existing.id,
+          (latest) => {
+            if (
+              !latest ||
+              latest.status === 'resolved' ||
+              latest.status === 'closed' ||
+              latest.updatedAt !== existing.updatedAt ||
+              latest.subject?.kind !== 'pr'
+            ) {
+              return latest ?? existing;
+            }
+            const nextSubject = {
+              ...latest.subject,
+              ...(obs.headSha ? { headSha: obs.headSha } : {}),
+              ...(nextActions.length > 0 ? { actions: nextActions } : {}),
+              ...(nextConflictWithheld ? { conflictWithheldMerge: true } : {}),
+            };
+            if (!nextConflictWithheld) {
+              delete (nextSubject as { conflictWithheldMerge?: boolean }).conflictWithheldMerge;
+            }
+            if (nextActions.length === 0) {
+              delete (nextSubject as { actions?: readonly ('approve_pr' | 'merge')[] }).actions;
+            }
+            return (
+              normalizeBotInboxCardDoc(
+                {
+                  ...latest,
+                  ...(nextSummary !== undefined ? { summary: nextSummary } : {}),
+                  urgency: nextUrgency,
+                  subject: nextSubject,
+                  updatedAt: now,
+                },
+                latest.id
+              ) ?? latest
+            );
+          }
+        ).catch(() => undefined);
+        if (updatedCard && updatedCard.updatedAt === now) updated += 1;
       }
-      if (obs.status === 'closed') {
-        await this.settlePrCard({
-          sessionId: cardSessionId,
-          prUrl: existing.subject?.url ?? obs.url,
-          outcome: 'closed',
-        });
-        settled += 1;
-        continue;
-      }
-      if (obs.status !== 'open') continue;
-
-      const hasConflict = obs.mergeState === 'd';
-      const mergeable = obs.mergeState === 'd' ? false : obs.mergeState === 'c' ? true : null;
-      const existingActions = existing.subject?.actions ?? [];
-      const baseActions: readonly ('approve_pr' | 'merge')[] =
-        existingActions.length > 0
-          ? hasConflict
-            ? existingActions
-            : [...new Set([...existingActions, 'merge' as const])]
-          : ['approve_pr', 'merge'];
-      const headChanged = Boolean(obs.headSha && obs.headSha !== existing.subject?.headSha);
-      const conflictChanged = hasConflict
-        ? existingActions.includes('merge') || existing.urgency !== 'blocking'
-        : existing.urgency === 'blocking' && mergeable === true;
-      if (!headChanged && !conflictChanged) continue;
-
-      const conflictSummary =
-        'Branch has merge conflicts. Rebase and re-run checks before merging.';
-      const nextSummary = hasConflict
-        ? conflictSummary
-        : existing.summary === conflictSummary
-          ? 'Review the pull request before merging'
-          : existing.summary;
-
-      await this.syncPrCard({
-        sessionId: cardSessionId,
-        botId: existing.botId || args.botId,
-        prUrl: existing.subject?.url ?? obs.url,
-        title: existing.title,
-        summary: nextSummary,
-        ...(existing.details ? { details: existing.details } : {}),
-        ...((obs.headSha ?? existing.subject?.headSha)
-          ? { headSha: obs.headSha ?? existing.subject?.headSha }
-          : {}),
-        ...(existing.subject?.base ? { base: existing.subject.base } : {}),
-        ...(existing.subject?.mergeMethod ? { mergeMethod: existing.subject.mergeMethod } : {}),
-        ...(existing.subject?.lineCount !== undefined
-          ? { lineCount: existing.subject.lineCount }
-          : {}),
-        ...(existing.effort ? { effort: existing.effort } : {}),
-        actions: baseActions,
-        mergeable,
-        ...(hasConflict ? { mergeableState: 'dirty' } : {}),
-      });
-      updated += 1;
     }
     return { updated, settled };
   }

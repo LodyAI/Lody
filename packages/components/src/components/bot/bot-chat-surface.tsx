@@ -132,6 +132,9 @@ import { toast } from '@/lib/toast';
 import { useResolvedTheme } from '@/theme-provider';
 import { BotConversationEmptyState } from './bot-conversation-empty-state';
 import { BotMessageStream, type BotMessageStreamHandle } from './bot-message-stream';
+import { Dialog } from '@lody/ui/dialog';
+import type { SessionFilePayload, SessionImagePayload } from '@lody/shared';
+import { ImageGroupBubble, SessionFileGroup } from '@/components/ai-gui/view';
 import { BotNeedsYouDeck } from './bot-needs-you-deck';
 import { BotQuestionEyebrow } from './bot-question-card';
 import { findLatestOpenBotQuestion } from './bot-stream-model';
@@ -190,6 +193,7 @@ interface BotChatSurfaceProps {
   onClearReplyDraft?: () => void;
   onOpenThread?: (threadRootId: string, previewHint?: string) => void;
   onNavigateSession?: (target: SessionNavigationTarget) => void;
+  onFilePathClick?: (filePath: string) => void;
   onRestoreSession?: () => void | Promise<void>;
   onThreadHostStateChange?: (state: BotThreadHostState) => void;
   /** Optional portal container in the top bar for `toolbarEndSlot`. */
@@ -354,6 +358,7 @@ export const BotChatSurface = memo(
       onClearReplyDraft,
       onOpenThread,
       onNavigateSession,
+      onFilePathClick,
       onRestoreSession,
       onThreadHostStateChange,
       toolbarContainer,
@@ -401,6 +406,21 @@ export const BotChatSurface = memo(
     const [connectorSetupRequest, setConnectorSetupRequest] =
       useState<GenuiConnectorSetupRequest | null>(null);
     const [inboxReplyCard, setInboxReplyCard] = useState<BotInboxCardDoc | null>(null);
+    const [previewAttachment, setPreviewAttachment] = useState<
+      | {
+          readonly label: string;
+          readonly ref: string;
+          readonly kind: 'image';
+          readonly image: SessionImagePayload;
+        }
+      | {
+          readonly label: string;
+          readonly ref: string;
+          readonly kind: 'file';
+          readonly file: SessionFilePayload;
+        }
+      | null
+    >(null);
     const [deckState, setDeckState] = useState<{ expanded: boolean; peeking: boolean }>({
       expanded: false,
       peeking: false,
@@ -429,6 +449,9 @@ export const BotChatSurface = memo(
       setColleagueTargetId(null);
       setColleagueSendMode('notify');
       setConnectorSetupRequest(null);
+      setInboxReplyCard(null);
+      setPreviewAttachment(null);
+      setDeckState({ expanded: false, peeking: false });
     }, [session.id]);
 
     const {
@@ -1163,6 +1186,72 @@ export const BotChatSurface = memo(
           onOpenThread={onOpenThread}
         />
       ) : null;
+    const sessionAttachmentLookup = useMemo(() => {
+      const map = new Map<
+        string,
+        | { readonly kind: 'image'; readonly label: string; readonly image: SessionImagePayload }
+        | { readonly kind: 'file'; readonly label: string; readonly file: SessionFilePayload }
+      >();
+      const registerImage = (img: SessionImagePayload) => {
+        if (!img.imageId) return;
+        const label = img.fileName?.trim() || `image:${img.imageId}`;
+        map.set(`image:${img.imageId}`, { kind: 'image', label, image: img });
+        if (img.localImageId && img.localImageId !== img.imageId) {
+          map.set(`image:${img.localImageId}`, { kind: 'image', label, image: img });
+        }
+      };
+      const registerFile = (file: SessionFilePayload) => {
+        if (!file.fileId) return;
+        const label = file.fileName?.trim() || `file:${file.fileId}`;
+        map.set(`file:${file.fileId}`, { kind: 'file', label, file });
+      };
+      for (const item of streamItems) {
+        if (item.type !== 'message') continue;
+        for (const content of item.message.items ?? []) {
+          if (content.type === 'bot_message') {
+            if (Array.isArray(content.images)) {
+              for (const img of content.images) registerImage(img);
+            }
+            if (Array.isArray(content.files)) {
+              for (const f of content.files) registerFile(f);
+            }
+          } else if (content.type === 'image_group' && Array.isArray(content.images)) {
+            for (const img of content.images) registerImage(img);
+          } else if (content.type === 'file') {
+            registerFile(content);
+          }
+        }
+      }
+      return map;
+    }, [streamItems]);
+    const resolvableAttachmentRefs = useMemo(
+      () => new Set(sessionAttachmentLookup.keys()),
+      [sessionAttachmentLookup]
+    );
+    const handleOpenDeckAttachment = useCallback(
+      (attachment: { ref: string; label: string }) => {
+        const resolved = sessionAttachmentLookup.get(attachment.ref);
+        if (!resolved) return false;
+        if (resolved.kind === 'image') {
+          setPreviewAttachment({
+            ref: attachment.ref,
+            label: attachment.label || resolved.label,
+            kind: 'image',
+            image: resolved.image,
+          });
+        } else {
+          setPreviewAttachment({
+            ref: attachment.ref,
+            label: attachment.label || resolved.label,
+            kind: 'file',
+            file: resolved.file,
+          });
+        }
+        return true;
+      },
+      [sessionAttachmentLookup]
+    );
+
     const openBotQuestion = useMemo(
       () => findLatestOpenBotQuestion(streamItems, session.id),
       [session.id, streamItems]
@@ -1348,6 +1437,7 @@ export const BotChatSurface = memo(
                 headerLeftXstyle={headerLeftXstyle}
                 headerRightXstyle={headerRightXstyle}
                 showWindowDragStrip={showWindowDragStrip}
+                hideIdentityHeader={isMobile}
                 onOpenBotSettings={onOpenBotSettings}
                 onExpandedChange={handleDeckExpandedChange}
                 onScrimWheel={(deltaX, deltaY) => streamRef.current?.scrollBy(deltaX, deltaY)}
@@ -1361,6 +1451,8 @@ export const BotChatSurface = memo(
                   setInboxReplyCard(card);
                   inputAreaRef.current?.focusInput();
                 }}
+                onOpenAttachment={handleOpenDeckAttachment}
+                resolvableAttachmentRefs={resolvableAttachmentRefs}
               />
             ) : null}
             <BotCollabApprovalBanner bot={bot} />
@@ -1370,7 +1462,9 @@ export const BotChatSurface = memo(
                 deckState.expanded && !deckState.peeking && styles.messageAreaBlurred
               )}
               style={
-                bot ? ({ '--conversation-top-inset': '96px' } as React.CSSProperties) : undefined
+                bot && !isMobile
+                  ? ({ '--conversation-top-inset': '96px' } as React.CSSProperties)
+                  : undefined
               }
             >
               <ErrorBoundary
@@ -1404,6 +1498,7 @@ export const BotChatSurface = memo(
                         trailingContent={pendingMessages.trailingContent}
                         localUserMessages={pendingMessages.localUserMessages}
                         onNavigateSession={onNavigateSession}
+                        onFilePathClick={onFilePathClick}
                         onVisibleTurnRangeChange={onVisibleTurnRangeChange}
                         conversationFontSize={conversationFontSize}
                         agentActivityLabel={agentActivityLabel}
@@ -1566,6 +1661,41 @@ export const BotChatSurface = memo(
               onNavigateSession ? (sessionId) => onNavigateSession({ sessionId }) : undefined
             }
           />
+        ) : null}
+        {previewAttachment ? (
+          <Dialog.Root
+            open
+            onOpenChange={(open) => {
+              if (!open) setPreviewAttachment(null);
+            }}
+          >
+            <Dialog.Content
+              padding="none"
+              gap="none"
+              style={{ width: 'min(80vw, 960px)', maxHeight: '85vh' }}
+            >
+              <Dialog.Header>
+                <Dialog.Title>{previewAttachment.label}</Dialog.Title>
+              </Dialog.Header>
+              <div style={{ padding: 16, overflow: 'auto', maxHeight: 'calc(85vh - 64px)' }}>
+                {previewAttachment.kind === 'image' ? (
+                  <ImageGroupBubble
+                    content={{ type: 'image_group', images: [previewAttachment.image] }}
+                    sessionId={session.id}
+                    messageId={`deck-preview:${previewAttachment.ref}`}
+                    itemIndex={0}
+                    align="start"
+                  />
+                ) : (
+                  <SessionFileGroup
+                    files={[previewAttachment.file]}
+                    sessionId={session.id}
+                    align="start"
+                  />
+                )}
+              </div>
+            </Dialog.Content>
+          </Dialog.Root>
         ) : null}
       </SessionLinkProvider>
     );

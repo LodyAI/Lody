@@ -85,6 +85,7 @@ import { resolveSessionLinkId } from '@lody/shared/session-link';
 import type { ChannelAttachment } from '@/automations/connectors/types';
 import {
   deleteBotInboxCardInRepo,
+  patchSessionBotMarkerFresh,
   readAllBotCollabRequestsFromRepo,
   readBotCollabRequestsFromRepo,
   readBotInboxCardsFromRepo,
@@ -124,6 +125,7 @@ import { getDaemonWorkspace, type DaemonWorkspace } from '@/lib/session-command-
 import { createSessionBackend } from '@/session/session-backend';
 import { getLogger } from '@/utils/logger';
 import { formatWorkspaceBotForMcp, registerBotManageTool } from './bot-manage';
+import { registerBotWorkflowTools } from './bot-workflow-tools';
 import type { BotToolsExposure } from './lody-mcp-http-protocol';
 import type { McpSessionContext } from './lody-mcp-server';
 import type { createSessionToolRegistrar } from './session-tool-router';
@@ -398,7 +400,7 @@ const BotSendMessageCardInputSchema = z
       .max(6)
       .optional()
       .describe(
-        "up to 6 screenshots, chaptered test recordings, or files the user explicitly requested that show the work behind this ask. A report or write-up of findings (yours or a child's) is never an attachment unless the user asked for the file, even when it already exists: put key findings in details and leave CI on the PR status bar. Pass [] on update to clear"
+        "up to 6 screenshots, recordings, or files the user explicitly requested that show the work behind this ask. A report or write-up of findings (yours or a child's) is never an attachment unless the user asked for the file, even when it already exists: put key findings in details and leave CI on the PR status bar"
       ),
   })
   .strict();
@@ -453,13 +455,13 @@ const BotInboxManageInputSchema = z
       .max(6)
       .optional()
       .describe(
-        "up to 6 screenshots, chaptered test recordings, or files the user explicitly requested that show the work behind this ask. A report or write-up of findings (yours or a child's) is never an attachment unless the user asked for the file, even when it already exists: put key findings in details and leave CI on the PR status bar. Pass [] on update to clear"
+        "up to 6 screenshots, recordings, or files the user explicitly requested that show the work behind this ask. A report or write-up of findings (yours or a child's) is never an attachment unless the user asked for the file, even when it already exists: put key findings in details and leave CI on the PR status bar. Pass [] on update to clear"
       ),
     connections: z
       .array(z.string().trim().min(1).max(240))
-      .max(20)
+      .max(8)
       .optional()
-      .describe('related work references; pass [] on update to clear'),
+      .describe('up to 8 related work references; pass [] on update to clear'),
     urgency: z
       .enum(['blocking', 'important', 'low'])
       .optional()
@@ -591,7 +593,7 @@ const BotSendMessageInputSchema = z
       .max(8)
       .optional()
       .describe(
-        'One ID or a list of global sequence IDs of live progress messages in this session to supersede; global sequences must be strings and stale or already-superseded IDs are rejected'
+        'list of bot_message IDs in this turn to supersede; unknown or already-superseded IDs are rejected'
       ),
     blockOnUser: z
       .boolean()
@@ -605,7 +607,7 @@ const BotSendMessageInputSchema = z
       .max(60)
       .optional()
       .describe(
-        'terse sidebar status phrase (<= 60 chars, e.g. Review PR or Pick target) shown while block_on_user is true'
+        'terse sidebar status phrase (<= 60 chars, e.g. Review PR or Pick target) shown while blockOnUser is true'
       ),
     sleep: z
       .boolean()
@@ -1182,9 +1184,10 @@ export function registerBotTools(deps: BotToolsDeps): void {
 
   if (botToolsExposure !== 'none' && botToolsExposure !== 'collab_request') {
     const applyBotTurnOutput = async (output: BotTurnOutputInput): Promise<CallToolResult> => {
-      const { ctx, daemon, workspaceId, sessionId, meta } = await resolveBotToolContext({
-        requireBotSession: true,
-      });
+      const { ctx, daemon, workspaceId, sessionId, meta, callerUserId } =
+        await resolveBotToolContext({
+          requireBotSession: true,
+        });
       const sessionDoc = await daemon.manager.getOrCreateSessionDoc(sessionId);
       const backend = await createSessionBackend(sessionDoc, meta);
       const now = getServerNow();
@@ -1234,8 +1237,18 @@ export function registerBotTools(deps: BotToolsDeps): void {
         throw new Error('userActionRequired must be at most 60 characters');
       }
       if (isBotBackgroundContextSession(meta)) {
-        const currentTurn = turnId ? await backend.history.readTurn(turnId) : null;
-        const turnItems = currentTurn?.state === 'ready' ? (currentTurn.turn.items ?? []) : [];
+        if (!turnId) {
+          throw new Error(
+            'cannot verify unprompted outbound message cap without an active background turn id'
+          );
+        }
+        const currentTurn = await backend.history.readTurn(turnId);
+        if (currentTurn?.state !== 'ready') {
+          throw new Error(
+            'cannot verify unprompted outbound message cap while background turn history is unavailable'
+          );
+        }
+        const turnItems = currentTurn.turn.items ?? [];
         const replacedInTurn = new Set<string>();
         for (const item of turnItems) {
           const rec = item as { type?: string; replaces?: string[] };
@@ -1259,10 +1272,14 @@ export function registerBotTools(deps: BotToolsDeps): void {
           );
         }
       }
+      const isOwnerCaller = !callerUserId || callerUserId === daemon.userId;
       const inboxItemIds = output.inboxItems?.length
         ? Array.from(new Set(output.inboxItems.map((id) => id.trim()).filter(Boolean)))
         : undefined;
       if (inboxItemIds?.length) {
+        if (!isOwnerCaller) {
+          throw new Error('inboxItems is only available on the Bot owner daemon');
+        }
         const cards = await readBotInboxCardsFromRepo(
           daemon.manager.repo,
           workspaceId,
@@ -1379,7 +1396,7 @@ export function registerBotTools(deps: BotToolsDeps): void {
       }
 
       let inboxCardId: string | undefined;
-      if (normalizedCard) {
+      if (normalizedCard && isOwnerCaller) {
         const metaBotId = readSessionBotId(meta) ?? (sessionId as unknown as BotId);
         const cardKind = normalizedCard.kind ?? 'next_step';
         const cardId = randomUUID();
@@ -1437,18 +1454,20 @@ export function registerBotTools(deps: BotToolsDeps): void {
         throw error;
       }
       if (meta.bot) {
-        const turnState = output.sleep ? 'sleeping' : output.blockOnUser ? 'blocked' : 'working';
-        const userActionRequired = output.blockOnUser
-          ? (userActionLabel ?? 'Waiting for response')
-          : null;
-        await daemon.manager.repo
-          .upsertDocMeta(getSessionRoomId(sessionId), {
-            bot: patchSessionBotMarker(meta.bot, {
-              turnState,
-              userActionRequired,
-            }),
-          })
-          .catch(() => {});
+        await patchSessionBotMarkerFresh(daemon.manager, sessionId, (current) => {
+          if (output.sleep) {
+            return { turnState: 'sleeping', userActionRequired: null };
+          }
+          if (output.blockOnUser) {
+            return {
+              turnState: 'blocked',
+              userActionRequired: userActionLabel ?? 'Waiting for response',
+            };
+          }
+          // Non-blocking progress update must never clobber a concurrent 'blocked' state.
+          if (current.turnState === 'blocked') return null;
+          return { turnState: 'working', userActionRequired: null };
+        });
       }
 
       await sessionDoc.setLastMessageAt(now);
@@ -1844,7 +1863,7 @@ export function registerBotTools(deps: BotToolsDeps): void {
           summary: 'Ask a persistent inline clickable-option question',
           title: 'Ask inline question',
           description:
-            'Ask an inline interactive clickable-option question directly in the conversation composer (single-select or multi-select, with optional freeform text reply). At most one inline question may be open per session at a time; use cancel_question if you resolve it autonomously.',
+            'Ask an inline interactive clickable-option question directly in the conversation composer (single-select or multi-select, with optional freeform text reply). At most one inline question may be open per session at a time; use lody_bot_question(action: "cancel") if you resolve it autonomously.',
           inputSchema: BotQuestionToolInputSchema,
           exemptFromHelp: true,
         },
@@ -2436,6 +2455,14 @@ export function registerBotTools(deps: BotToolsDeps): void {
       }
     );
   }
+
+  registerBotWorkflowTools({
+    registerSessionTool,
+    isToolAllowed,
+    resolveBotToolContext,
+    jsonTextResult,
+    mcpErrorResult,
+  });
 }
 
 export async function handleCatalogBots(

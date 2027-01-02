@@ -41,7 +41,9 @@ const names = [
   'userId',
 ] as const;
 const itemNames = [
+  'id',
   'type',
+  'questionId',
   'toolCallId',
   'taskId',
   'threadId',
@@ -301,6 +303,19 @@ export function selectHistoryActionRows(
           (row) =>
             row.role === 'assistant' && row.finished !== true && typeof row.endedAt !== 'number'
         );
+      break;
+    case 'bot-question-asked':
+      if (action.turnId) addWhere((row) => row.id === action.turnId && row.role === 'assistant');
+      else
+        last(
+          (row) =>
+            row.role === 'assistant' && row.finished !== true && typeof row.endedAt !== 'number'
+        );
+      break;
+    case 'bot-question-settled':
+      addWhere((row) =>
+        has(row, (item) => item.type === 'bot_question' && item.id === action.questionId)
+      );
       break;
     case 'assistant-items':
     case 'assistant-token-usage':

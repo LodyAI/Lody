@@ -14,6 +14,10 @@ import {
   buildSupersededBotCardKeys,
   formatBotBubbleKey,
 } from '../src/components/bot/bot-action-engine';
+import {
+  buildRefDisplayLabels,
+  parseBotMessageRefSegments,
+} from '../src/components/bot/bot-message-refs';
 import { toggleBotReadGroupExpanded } from '../src/components/bot/bot-read-bubbles';
 import {
   buildBotUserReactionsByTurnId,
@@ -848,5 +852,22 @@ describe('bot-stream-model', () => {
     expect(settledRows[0]?.type === 'assistant' && settledRows[0].content.kind).toBe(
       'bot_question'
     );
+  });
+
+  it('parses inline ref_file and ref_snippet tags with basename disambiguation and skips code blocks', () => {
+    const segments = parseBotMessageRefSegments(
+      'See <ref_file path="src/a/index.ts" lines="12-18" /> and `<ref_file path="ignored.ts" />` and\n```md\n<ref_file path="fenced.ts" />\n```\nand <ref_snippet path="src/b/index.ts" lines="3">const x = 1;</ref_snippet>'
+    );
+    expect(segments.map((s) => s.kind)).toEqual([
+      'markdown',
+      'ref_file',
+      'markdown',
+      'ref_snippet',
+    ]);
+    const labels = buildRefDisplayLabels(segments);
+    expect(labels.get('src/a/index.ts')).toBe('a/index.ts');
+    expect(labels.get('src/b/index.ts')).toBe('b/index.ts');
+    expect(labels.has('ignored.ts')).toBe(false);
+    expect(labels.has('fenced.ts')).toBe(false);
   });
 });

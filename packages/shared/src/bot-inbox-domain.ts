@@ -34,6 +34,21 @@ export const isGenericInboxSettleAllowed = (
   return parseBotInboxDomainRef(card.subjectRef) === null;
 };
 
+/**
+ * PR merge gates (`kind: 'pr_gate'`) support human defer (`snooze`/`unsnooze`),
+ * declining the merge proposal (`dismiss`), and executing a head-pinned merge
+ * (`approve_merge`), while still rejecting generic text `resolve`.
+ */
+export const isPrGateHumanActionAllowed = (
+  card: Pick<BotInboxCardDoc, 'kind'>,
+  actionKind: 'resolve' | 'dismiss' | 'snooze' | 'unsnooze' | 'approve_merge'
+): boolean =>
+  card.kind === 'pr_gate' &&
+  (actionKind === 'approve_merge' ||
+    actionKind === 'dismiss' ||
+    actionKind === 'snooze' ||
+    actionKind === 'unsnooze');
+
 export const buildPermissionSubjectRef = (sessionId: string, interactionId: string): string =>
   `interaction:${sessionId}:${interactionId}`;
 

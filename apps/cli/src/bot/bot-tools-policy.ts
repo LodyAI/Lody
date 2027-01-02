@@ -13,6 +13,11 @@ export const BOT_REACT_TOOL_NAME = 'lody_bot_react';
 export const BOT_WORK_ITEM_TOOL_NAME = 'lody_bot_work_item';
 export const BOT_INBOX_TOOL_NAME = 'lody_bot_inbox';
 export const BOT_QUESTION_TOOL_NAME = 'lody_bot_question';
+export const BOT_WATCH_CHILD_TOOL_NAME = 'lody_bot_watch_child';
+export const BOT_PROMISE_TOOL_NAME = 'lody_bot_promise';
+export const BOT_BOARD_TOOL_NAME = 'lody_bot_board';
+export const BOT_TICKET_TOOL_NAME = 'lody_bot_ticket';
+export const BOT_PR_TOOL_NAME = 'lody_bot_pr';
 export const BOT_TRIGGER_TOOL_NAME = 'lody_bot_trigger';
 export const BOT_CONNECTOR_TOOL_NAME = 'lody_bot_connector';
 export const BOT_MANAGE_TOOL_NAME = 'lody_bot_manage';
@@ -53,6 +58,7 @@ const BACKGROUND_BOT_TOOLS: ReadonlySet<string> = new Set([
   BOT_SEND_MESSAGE_TOOL_NAME,
   BOT_INBOX_TOOL_NAME,
   BOT_WORK_ITEM_TOOL_NAME,
+  BOT_PROMISE_TOOL_NAME,
 ]);
 
 const MEMBER_BOT_TOOLS: ReadonlySet<string> = new Set([
@@ -68,6 +74,11 @@ const OWNER_SPECIALIST_BOT_TOOLS: ReadonlySet<string> = new Set([
   BOT_REACT_TOOL_NAME,
   BOT_INBOX_TOOL_NAME,
   BOT_QUESTION_TOOL_NAME,
+  BOT_WATCH_CHILD_TOOL_NAME,
+  BOT_PROMISE_TOOL_NAME,
+  BOT_BOARD_TOOL_NAME,
+  BOT_TICKET_TOOL_NAME,
+  BOT_PR_TOOL_NAME,
   BOT_WORK_ITEM_TOOL_NAME,
   BOT_TRIGGER_TOOL_NAME,
   BOT_CONNECTOR_TOOL_NAME,
@@ -80,6 +91,11 @@ const OWNER_PRIMARY_BOT_TOOLS: ReadonlySet<string> = new Set([
   BOT_REACT_TOOL_NAME,
   BOT_INBOX_TOOL_NAME,
   BOT_QUESTION_TOOL_NAME,
+  BOT_WATCH_CHILD_TOOL_NAME,
+  BOT_PROMISE_TOOL_NAME,
+  BOT_BOARD_TOOL_NAME,
+  BOT_TICKET_TOOL_NAME,
+  BOT_PR_TOOL_NAME,
   BOT_WORK_ITEM_TOOL_NAME,
   BOT_TRIGGER_TOOL_NAME,
   BOT_CONNECTOR_TOOL_NAME,

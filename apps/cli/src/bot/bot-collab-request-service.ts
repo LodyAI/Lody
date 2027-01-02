@@ -1113,15 +1113,25 @@ export class BotCollabRequestService {
         const sourceSessionId = targetBot?.activeSessionId ?? req.fromSessionId;
         const isNotify = resolveBotCollabRequestKind(req) === 'notify';
         const sender = req.fromUserName?.trim() || req.fromUserId;
-        const title = isNotify ? `Notification from ${sender}` : `Request from ${sender}`;
+        const isDraftReady = req.status === 'draft_ready';
+        const title = isNotify
+          ? `Notification from ${sender}`
+          : isDraftReady
+            ? `Review draft for ${sender}`
+            : `Request from ${sender}`;
         const summary = req.prompt.trim().slice(0, 150);
         const options = isNotify
           ? [{ id: 'acknowledge', label: 'Got it', recommended: true }]
-          : [
-              { id: 'approve', label: 'Allow', recommended: true },
-              { id: 'draft', label: 'Draft first' },
-              { id: 'decline', label: 'Decline' },
-            ];
+          : isDraftReady
+            ? [
+                { id: 'approve', label: 'Send draft', recommended: true },
+                { id: 'decline', label: 'Cancel draft' },
+              ]
+            : [
+                { id: 'approve', label: 'Allow', recommended: true },
+                { id: 'draft', label: 'Draft first' },
+                { id: 'decline', label: 'Decline' },
+              ];
         const createdCard = existing
           ? undefined
           : createAgentInboxCardDoc({
@@ -1146,14 +1156,24 @@ export class BotCollabRequestService {
           cardId,
           (latest) => {
             if (latest) {
-              if (latest.status === 'resolved' || latest.status === 'closed') return latest;
+              // Allow reopening a card that transitioned through 'running' -> 'draft_ready',
+              // while keeping truly terminal settled requests immutable.
+              const reopenForDraft =
+                isDraftReady &&
+                latest.status === 'closed' &&
+                latest.resolution?.status === 'running';
+              if ((latest.status === 'resolved' || latest.status === 'closed') && !reopenForDraft) {
+                return latest;
+              }
               return (
                 normalizeBotInboxCardDoc(
                   {
                     ...latest,
-                    status: latest.status === 'snoozed' ? 'snoozed' : 'active',
+                    status: !reopenForDraft && latest.status === 'snoozed' ? 'snoozed' : 'active',
+                    ...(reopenForDraft ? { resolvedAt: undefined, resolution: undefined } : {}),
                     title,
                     summary,
+                    options,
                     updatedAt: this.now(),
                   },
                   cardId
@@ -1187,6 +1207,9 @@ export class BotCollabRequestService {
         if (card.status !== 'active' && card.status !== 'snoozed') continue;
         const requestId = card.subjectRef.slice('collab_request:'.length);
         const req = allRequests.find((candidate) => candidate.id === requestId);
+        // While a "Draft first" request is running to generate its draft, do not close
+        // the card prematurely; once the draft lands (`draft_ready`) it updates in place.
+        if (req?.status === 'running' && req.reviewBeforeSend) continue;
         const settledAt =
           (req && 'completedAt' in req ? req.completedAt : undefined) ??
           req?.updatedAt ??

@@ -3,6 +3,7 @@ import {
   canDirectChatWorkspaceBot,
   isSharedTeamBot,
   listColleaguePrimaryWorkspaceBots,
+  readSessionBotTurnState,
   resolveBotChildSessionScopeForUser,
   type BotCollabRequestDoc,
   type SessionMeta,
@@ -346,6 +347,10 @@ export function useWorkspaceBots({
         canAccessBotSessionForUser(bot, session, currentUserId).allowed
           ? session.id
           : undefined;
+      const activeMeta = bot?.activeSessionId
+        ? allActiveSessions.find((s) => s.id === bot.activeSessionId)
+        : undefined;
+      const botTurn = activeMeta ? readSessionBotTurnState(activeMeta) : null;
       return {
         previewSessionId,
         id: item.id,
@@ -355,6 +360,8 @@ export function useWorkspaceBots({
         ownerLabel: item.ownerLabel,
         canManage: item.canManage,
         badgeCount: item.badgeCount,
+        ...(botTurn?.turnState ? { turnState: botTurn.turnState } : {}),
+        ...(botTurn?.userActionRequired ? { userActionRequired: botTurn.userActionRequired } : {}),
         conversations: conversationsByBotId.get(item.id) ?? NO_CONVERSATIONS,
       };
     };
@@ -378,6 +385,7 @@ export function useWorkspaceBots({
       })),
     };
   }, [
+    allActiveSessions,
     avatarsByBotId,
     botsById,
     colleagueBotItems,

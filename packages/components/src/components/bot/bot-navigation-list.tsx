@@ -38,6 +38,8 @@ export type BotNavigationItem = {
   readonly ownerLabel?: string;
   readonly canManage?: boolean;
   readonly badgeCount?: number;
+  readonly turnState?: 'working' | 'blocked' | 'sleeping';
+  readonly userActionRequired?: string;
   /** Every conversation it hosts, most urgent first and finished ones last. */
   readonly conversations: readonly BotNavigationConversation[];
 };
@@ -209,7 +211,13 @@ function BotMessageTime({
   );
 }
 
-function BotRowLines({ item }: { item: BotNavigationItem }) {
+function BotRowLines({
+  item,
+  blockedHint,
+}: {
+  item: BotNavigationItem;
+  blockedHint?: string | null;
+}) {
   const sessionId = item.previewSessionId;
   const { t } = useTranslation();
   const ref = useRef<HTMLSpanElement>(null);
@@ -238,7 +246,7 @@ function BotRowLines({ item }: { item: BotNavigationItem }) {
         ) : null}
       </span>
       <span data-bot-message-preview="" {...stylex.props(styles.summary)}>
-        {preview}
+        {blockedHint ? <span {...stylex.props(styles.needsYou)}>{blockedHint}</span> : preview}
       </span>
     </span>
   );
@@ -254,6 +262,16 @@ function BotRow({
 }: { item: BotNavigationItem } & BotRowActions) {
   const { t } = useTranslation();
   const active = item.id === selectedBotId;
+  const needsYou = item.conversations.filter((row) => row.bucket === 'needsYou').length;
+  const working = item.conversations.filter((row) => row.bucket === 'working').length;
+  const orbitState =
+    needsYou > 0 || item.turnState === 'blocked'
+      ? 'blocked'
+      : (item.turnState ?? (working > 0 ? 'working' : 'sleeping'));
+  const blockedHint =
+    item.turnState === 'blocked' && item.userActionRequired?.trim()
+      ? item.userActionRequired.trim()
+      : null;
 
   return (
     <div data-bot-navigation-row={item.id}>
@@ -272,15 +290,47 @@ function BotRow({
           onClick={() => onSelectBot(item.id)}
           {...stylex.props(styles.main)}
         >
-          <span {...stylex.props(styles.avatar)}>
+          <span
+            data-bot-orbit-state={orbitState}
+            {...stylex.props(
+              styles.orbitWrap,
+              orbitState === 'blocked' && styles.orbitBlocked,
+              orbitState === 'working' && styles.orbitWorking
+            )}
+          >
+            <svg
+              width={36}
+              height={36}
+              viewBox="0 0 36 36"
+              aria-hidden="true"
+              {...stylex.props(styles.orbitRing, orbitState === 'working' && styles.orbitSpin)}
+            >
+              {Array.from({ length: 10 }, (_, i) => {
+                const angle = (i / 10) * Math.PI * 2 - Math.PI / 2;
+                const cx = 18 + Math.cos(angle) * 16.5;
+                const cy = 18 + Math.sin(angle) * 16.5;
+                const opacity =
+                  orbitState === 'working'
+                    ? 0.25 + ((i + 1) / 10) * 0.75
+                    : orbitState === 'blocked'
+                      ? 0.9
+                      : 0.28;
+                return (
+                  <circle key={i} cx={cx} cy={cy} r={1.15} opacity={opacity} fill="currentColor" />
+                );
+              })}
+            </svg>
             <BotSidebarAvatar avatarUrl={item.avatarUrl} active={active} size={36} />
+            {orbitState === 'blocked' ? (
+              <span aria-hidden="true" {...stylex.props(styles.orbitAttentionDot)} />
+            ) : null}
             {item.badgeCount && item.badgeCount > 0 ? (
               <span data-bot-navigation-badge={item.id} {...stylex.props(styles.badge)}>
                 {item.badgeCount > 99 ? '99+' : item.badgeCount}
               </span>
             ) : null}
           </span>
-          <BotRowLines key={item.previewSessionId} item={item} />
+          <BotRowLines key={item.previewSessionId} item={item} blockedHint={blockedHint} />
         </button>
         {item.canManage ? (
           <button
@@ -344,8 +394,54 @@ function BotRow({
   );
 }
 
+const orbitSpinKeyframes = stylex.keyframes({
+  '0%': { transform: 'rotate(0deg)' },
+  '100%': { transform: 'rotate(360deg)' },
+});
+
 const styles = stylex.create({
   root: { display: 'flex', flexDirection: 'column', gap: space[2] },
+  orbitWrap: {
+    position: 'relative',
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: 36,
+    height: 36,
+    flexShrink: 0,
+    color: colors.tertiaryLabel,
+  },
+  orbitRing: {
+    position: 'absolute',
+    inset: 0,
+    pointerEvents: 'none',
+  },
+  orbitSpin: {
+    animationName: orbitSpinKeyframes,
+    animationDuration: '1s',
+    animationTimingFunction: 'linear',
+    animationIterationCount: 'infinite',
+  },
+  needsYou: { color: colors.warning, fontWeight: 500 },
+  orbitBlocked: {
+    color: colors.warning,
+  },
+  orbitWorking: {
+    color: colors.accent,
+  },
+  orbitAttentionDot: {
+    position: 'absolute',
+    right: 2,
+    bottom: 2,
+    width: 6,
+    height: 6,
+    borderRadius: radius.full,
+    backgroundColor: colors.warning,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.elevatedBackground,
+    pointerEvents: 'none',
+  },
   groupHeader: {
     display: 'flex',
     alignItems: 'center',

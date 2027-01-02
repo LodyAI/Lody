@@ -3,8 +3,11 @@ import {
   DEFAULT_BOT_NAME,
   isGenericInboxSettleAllowed,
   parsePermissionSubjectRef,
+  sortBotInboxCards,
   type BotId,
+  type BotInboxAttachment,
   type BotInboxCardDoc,
+  type GitHubMergeMethod,
   type MachineId,
   type SessionId,
   type WorkspaceId,
@@ -895,6 +898,50 @@ const styles = stylex.create({
       cursor: 'default',
     },
   },
+  primarySplitPill: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    height: 32,
+    overflow: 'hidden',
+    borderRadius: radius.full,
+    cornerShape: corner.round,
+    backgroundColor: colors.label,
+    color: colors.elevatedBackground,
+  },
+  primarySplitMain: {
+    height: '100%',
+    paddingInline: 14,
+    borderWidth: 0,
+    backgroundColor: 'transparent',
+    color: 'inherit',
+    fontFamily: 'inherit',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    fontWeight: 500,
+    cursor: 'pointer',
+    ':disabled': {
+      opacity: 0.45,
+      cursor: 'default',
+    },
+  },
+  primarySplitCaret: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    height: '100%',
+    paddingInline: 8,
+    borderWidth: 0,
+    borderInlineStartWidth: 1,
+    borderInlineStartStyle: 'solid',
+    borderInlineStartColor: `color-mix(in oklab, ${colors.elevatedBackground} 22%, transparent)`,
+    backgroundColor: 'transparent',
+    color: 'inherit',
+    cursor: 'pointer',
+    ':disabled': {
+      opacity: 0.45,
+      cursor: 'default',
+    },
+  },
 });
 
 function KindMeta({ kind }: { kind: BotInboxCardDoc['kind'] }) {
@@ -1136,11 +1183,14 @@ export function BotNeedsYouDeck({
   headerLeftXstyle,
   headerRightXstyle,
   showWindowDragStrip = false,
+  hideIdentityHeader = false,
   onOpenBotSettings,
   onExpandedChange,
   onScrimWheel,
   onFixConflicts,
   onReplyInChat,
+  onOpenAttachment,
+  resolvableAttachmentRefs,
 }: {
   botId: BotId;
   botName?: string;
@@ -1153,11 +1203,14 @@ export function BotNeedsYouDeck({
   headerLeftXstyle?: stylex.StyleXStyles;
   headerRightXstyle?: stylex.StyleXStyles;
   showWindowDragStrip?: boolean;
+  hideIdentityHeader?: boolean;
   onOpenBotSettings?: () => void;
   onExpandedChange?: (expanded: boolean, peeking: boolean) => void;
   onScrimWheel?: (deltaX: number, deltaY: number) => void;
   onFixConflicts?: (prUrl: string, title?: string) => void;
   onReplyInChat: (card: BotInboxCardDoc) => void;
+  onOpenAttachment?: (attachment: BotInboxAttachment) => boolean;
+  resolvableAttachmentRefs?: ReadonlySet<string>;
 }) {
   const { t } = useTranslation();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
@@ -1168,6 +1221,7 @@ export function BotNeedsYouDeck({
   const [selection, setSelection] = useState<{ bucket: DeckBucket; cardId: string } | null>(null);
   const [holdPeeking, setHoldPeeking] = useState(false);
   const [decisionSelection, setDecisionSelection] = useState<Record<string, string>>({});
+  const [mergeMethodByCard, setMergeMethodByCard] = useState<Record<string, GitHubMergeMethod>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [retryFn, setRetryFn] = useState<(() => void) | null>(null);
@@ -1177,16 +1231,12 @@ export function BotNeedsYouDeck({
   const buckets = useMemo(() => {
     const mine = Object.values(cards).filter((card) => card.botId === botId);
     const todayStart = startOfLocalTodayMs();
-    const sortByPriority = (a: BotInboxCardDoc, b: BotInboxCardDoc) =>
-      (b.isBlocking ? 1 : 0) - (a.isBlocking ? 1 : 0) ||
-      b.priority - a.priority ||
-      (b.engagedAt || b.updatedAt) - (a.engagedAt || a.updatedAt);
     return {
-      active: mine.filter((c) => c.status === 'active').sort(sortByPriority),
-      held: mine.filter((c) => c.status === 'snoozed' && c.automaticallyHeld).sort(sortByPriority),
-      snoozed: mine
-        .filter((c) => c.status === 'snoozed' && !c.automaticallyHeld)
-        .sort(sortByPriority),
+      active: sortBotInboxCards(mine.filter((c) => c.status === 'active')),
+      held: sortBotInboxCards(mine.filter((c) => c.status === 'snoozed' && c.automaticallyHeld)),
+      snoozed: sortBotInboxCards(
+        mine.filter((c) => c.status === 'snoozed' && !c.automaticallyHeld)
+      ),
       resolved: mine
         .filter(
           (c) =>
@@ -1397,8 +1447,6 @@ export function BotNeedsYouDeck({
       setSelection({ bucket: 'held', cardId: buckets.held[0].id });
     } else if (buckets.snoozed[0]) {
       setSelection({ bucket: 'snoozed', cardId: buckets.snoozed[0].id });
-    } else if (buckets.resolved[0]) {
-      setSelection({ bucket: 'resolved', cardId: buckets.resolved[0].id });
     } else {
       onOpenBotSettings?.();
     }
@@ -1415,6 +1463,17 @@ export function BotNeedsYouDeck({
   const isDeferred = activeBucket === 'held' || activeBucket === 'snoozed';
   const isResolvedBucket = activeBucket === 'resolved';
   const genericSettleAllowed = item ? isGenericInboxSettleAllowed(item) : false;
+  const isPrGate = item?.kind === 'pr_gate';
+  const canDeferOrDismiss = genericSettleAllowed || isPrGate;
+  const activeMergeMethod: GitHubMergeMethod = item
+    ? (mergeMethodByCard[item.id] ?? item.subject?.mergeMethod ?? 'squash')
+    : 'squash';
+  const mergeMethodLabel = (method: GitHubMergeMethod) =>
+    method === 'merge'
+      ? t('inbox.bot.mergeCommit', 'Create a merge commit')
+      : method === 'rebase'
+        ? t('inbox.bot.mergeRebase', 'Rebase and merge')
+        : t('inbox.bot.mergeSquash', 'Squash and merge');
   const permissionRef = item ? parsePermissionSubjectRef(item.subjectRef) : null;
   const collabRequestId = item?.subjectRef?.startsWith('collab_request:')
     ? item.subjectRef.slice('collab_request:'.length)
@@ -1473,97 +1532,104 @@ export function BotNeedsYouDeck({
 
       {/* 2. Single Top Row: left controls + centered 52px avatar/pill + right actions */}
       {showWindowDragStrip ? <WindowDragStrip xstyle={styles.dragStrip} /> : null}
-      <div {...stylex.props(styles.headerIdentity)} data-bot-header-identity="">
-        <div {...stylex.props(styles.headerSide, styles.headerSideLeft, headerLeftXstyle)}>
-          {headerLeftSlot ? (
-            <div
-              className={cn(
-                stylex.props(styles.headerSideInteractive).className,
-                WINDOW_DRAG_EXEMPT_CLASS
-              )}
-            >
-              {headerLeftSlot}
-            </div>
-          ) : null}
-        </div>
-
-        <div {...stylex.props(styles.headerCenter)}>
-          <button
-            type="button"
-            aria-label={`${botName} settings`}
-            onClick={() => onOpenBotSettings?.()}
-            className={cn(stylex.props(styles.avatarBtn).className, WINDOW_DRAG_EXEMPT_CLASS)}
-          >
-            <img
-              src={avatarUrl || coordinatorIdleAvatarUrl}
-              alt=""
-              width={52}
-              height={52}
-              draggable={false}
-              {...stylex.props(styles.avatarImg)}
-            />
-          </button>
-
-          <AnimatePresence initial={false}>
-            {!isExpanded ? (
-              <motion.button
-                key="bot-identity-pill"
-                type="button"
-                data-bot-needs-you-pill=""
-                initial={{ opacity: 0, scale: 0.9, filter: 'blur(4px)' }}
-                animate={{ opacity: 1, scale: 1, filter: 'blur(0px)' }}
-                exit={{ opacity: 0, scale: 0.9, filter: 'blur(4px)' }}
-                transition={SPRING_FAST}
-                onClick={openCollapsed}
+      {!hideIdentityHeader || buckets.active.length > 0 || deferredCount > 0 ? (
+        <div {...stylex.props(styles.headerIdentity)} data-bot-header-identity="">
+          <div {...stylex.props(styles.headerSide, styles.headerSideLeft, headerLeftXstyle)}>
+            {headerLeftSlot ? (
+              <div
                 className={cn(
-                  stylex.props(styles.identityPill).className,
+                  stylex.props(styles.headerSideInteractive).className,
                   WINDOW_DRAG_EXEMPT_CLASS
                 )}
               >
-                <span {...stylex.props(styles.pillName)}>{botName}</span>
-                {buckets.active.length > 0 ? (
-                  <span {...stylex.props(styles.pillAttention)}>
-                    <span {...stylex.props(styles.pillDot)} aria-hidden="true" />
-                    <span>
-                      {buckets.active.length === 1
-                        ? t('inbox.bot.needYouOne', '1 needs you')
-                        : t('inbox.bot.needYouMany', '{{count}} need you', {
-                            count: buckets.active.length,
+                {headerLeftSlot}
+              </div>
+            ) : null}
+          </div>
+
+          <div {...stylex.props(styles.headerCenter)}>
+            {!hideIdentityHeader ? (
+              <button
+                type="button"
+                aria-label={`${botName} settings`}
+                onClick={() => onOpenBotSettings?.()}
+                className={cn(stylex.props(styles.avatarBtn).className, WINDOW_DRAG_EXEMPT_CLASS)}
+              >
+                <img
+                  src={avatarUrl || coordinatorIdleAvatarUrl}
+                  alt=""
+                  width={52}
+                  height={52}
+                  draggable={false}
+                  {...stylex.props(styles.avatarImg)}
+                />
+              </button>
+            ) : null}
+
+            <AnimatePresence initial={false}>
+              {!isExpanded &&
+              (!hideIdentityHeader || buckets.active.length > 0 || deferredCount > 0) ? (
+                <motion.button
+                  key="bot-identity-pill"
+                  type="button"
+                  data-bot-needs-you-pill=""
+                  initial={{ opacity: 0, scale: 0.9, filter: 'blur(4px)' }}
+                  animate={{ opacity: 1, scale: 1, filter: 'blur(0px)' }}
+                  exit={{ opacity: 0, scale: 0.9, filter: 'blur(4px)' }}
+                  transition={SPRING_FAST}
+                  onClick={openCollapsed}
+                  className={cn(
+                    stylex.props(styles.identityPill).className,
+                    WINDOW_DRAG_EXEMPT_CLASS
+                  )}
+                >
+                  {!hideIdentityHeader ? (
+                    <span {...stylex.props(styles.pillName)}>{botName}</span>
+                  ) : null}
+                  {buckets.active.length > 0 ? (
+                    <span {...stylex.props(styles.pillAttention)}>
+                      <span {...stylex.props(styles.pillDot)} aria-hidden="true" />
+                      <span>
+                        {buckets.active.length === 1
+                          ? t('inbox.bot.needYouOne', '1 needs you')
+                          : t('inbox.bot.needYouMany', '{{count}} need you', {
+                              count: buckets.active.length,
+                            })}
+                      </span>
+                      {deferredCount > 0 ? (
+                        <span {...stylex.props(styles.pillMuted)}>{`+${deferredCount}`}</span>
+                      ) : null}
+                    </span>
+                  ) : deferredCount > 0 ? (
+                    <span {...stylex.props(styles.pillMuted)}>
+                      {buckets.held.length > 0
+                        ? t('inbox.bot.onHoldCount', '{{count}} on hold', {
+                            count: buckets.held.length,
+                          })
+                        : t('inbox.bot.snoozedCount', '{{count}} snoozed', {
+                            count: buckets.snoozed.length,
                           })}
                     </span>
-                    {deferredCount > 0 ? (
-                      <span {...stylex.props(styles.pillMuted)}>{`+${deferredCount}`}</span>
-                    ) : null}
-                  </span>
-                ) : deferredCount > 0 ? (
-                  <span {...stylex.props(styles.pillMuted)}>
-                    {buckets.held.length > 0
-                      ? t('inbox.bot.onHoldCount', '{{count}} on hold', {
-                          count: buckets.held.length,
-                        })
-                      : t('inbox.bot.snoozedCount', '{{count}} snoozed', {
-                          count: buckets.snoozed.length,
-                        })}
-                  </span>
-                ) : null}
-              </motion.button>
-            ) : null}
-          </AnimatePresence>
-        </div>
+                  ) : null}
+                </motion.button>
+              ) : null}
+            </AnimatePresence>
+          </div>
 
-        <div {...stylex.props(styles.headerSide, styles.headerSideRight, headerRightXstyle)}>
-          {headerRightSlot ? (
-            <div
-              className={cn(
-                stylex.props(styles.headerSideInteractive).className,
-                WINDOW_DRAG_EXEMPT_CLASS
-              )}
-            >
-              {headerRightSlot}
-            </div>
-          ) : null}
+          <div {...stylex.props(styles.headerSide, styles.headerSideRight, headerRightXstyle)}>
+            {headerRightSlot ? (
+              <div
+                className={cn(
+                  stylex.props(styles.headerSideInteractive).className,
+                  WINDOW_DRAG_EXEMPT_CLASS
+                )}
+              >
+                {headerRightSlot}
+              </div>
+            ) : null}
+          </div>
         </div>
-      </div>
+      ) : null}
 
       {/* 3. Morphing Floating NeedsYouDeck Card (origin-top, blur + spring) */}
       <AnimatePresence>
@@ -1639,7 +1705,7 @@ export function BotNeedsYouDeck({
                       render={
                         <button
                           type="button"
-                          aria-label={t('inbox.bot.moreActions', 'More actions')}
+                          aria-label={t('inbox.bot.moreCardActions', 'Card options')}
                           {...stylex.props(styles.headerIconBtn)}
                         />
                       }
@@ -1661,7 +1727,7 @@ export function BotNeedsYouDeck({
                           {t('inbox.bot.openGithub', 'Open on GitHub')}
                         </Menu.Item>
                       ) : null}
-                      {genericSettleAllowed && activeBucket === 'active' ? (
+                      {canDeferOrDismiss && activeBucket === 'active' ? (
                         <>
                           <Menu.Separator />
                           <Menu.Item
@@ -1701,7 +1767,7 @@ export function BotNeedsYouDeck({
                             {t('inbox.bot.snoozeMonday', 'Next Monday (09:00)')}
                           </Menu.Item>
                         </>
-                      ) : genericSettleAllowed ? (
+                      ) : canDeferOrDismiss && isDeferred ? (
                         <>
                           <Menu.Separator />
                           <Menu.Item
@@ -1823,7 +1889,8 @@ export function BotNeedsYouDeck({
                             <BotAttachmentList
                               attachments={item.attachments}
                               sessionId={item.sourceSessionId as SessionId}
-                              showPreviews
+                              onOpenAttachment={onOpenAttachment}
+                              resolvableRefs={resolvableAttachmentRefs}
                             />
                           </dd>
                         </div>
@@ -1845,14 +1912,27 @@ export function BotNeedsYouDeck({
                       prUrl={prUrl}
                       workspaceId={workspaceId}
                       machineId={machineId}
-                      onFixConflicts={onFixConflicts}
+                      onFixConflicts={
+                        onFixConflicts
+                          ? (url, title) => {
+                              closeDeck();
+                              onFixConflicts(url, title);
+                            }
+                          : undefined
+                      }
                     />
                   ) : null}
 
                   {docSubject ? (
                     <button
                       type="button"
-                      onClick={() => setDocPreviewOpen(true)}
+                      onClick={() => {
+                        if (docSubject.url && isSafeHttpUrl(docSubject.url)) {
+                          void openExternalUrl(docSubject.url);
+                        } else {
+                          setDocPreviewOpen(true);
+                        }
+                      }}
                       {...stylex.props(styles.subjectCard)}
                     >
                       <span {...stylex.props(styles.docOpenRow)}>
@@ -1993,23 +2073,23 @@ export function BotNeedsYouDeck({
               </AnimatePresence>
 
               <footer {...stylex.props(styles.footer)} data-bot-needs-you-footer="">
-                {!isResolvedBucket && (permissionRef || genericSettleAllowed) ? (
+                {!isResolvedBucket && (permissionRef || canDeferOrDismiss) ? (
                   <div {...stylex.props(styles.splitPill)}>
                     <button
                       type="button"
                       disabled={busy}
                       onClick={() => {
-                        if (isDeferred && genericSettleAllowed) {
+                        if (isDeferred && canDeferOrDismiss) {
                           void runAction(item, { kind: 'unsnooze', cardId: item.id });
                         } else if (permissionRef) {
                           void answerPermission(item, 'reject_once');
-                        } else if (genericSettleAllowed) {
+                        } else if (canDeferOrDismiss) {
                           void runAction(item, { kind: 'dismiss', cardId: item.id });
                         }
                       }}
                       {...stylex.props(styles.splitMain)}
                     >
-                      {isDeferred && genericSettleAllowed
+                      {isDeferred && canDeferOrDismiss
                         ? item.automaticallyHeld
                           ? t('inbox.bot.bringBack', 'Bring back to Needs you')
                           : t('inbox.bot.returnToQueue', 'Return to queue')
@@ -2030,7 +2110,7 @@ export function BotNeedsYouDeck({
                         <ChevronDown size={13} aria-hidden="true" />
                       </Menu.Trigger>
                       <Menu.Content align="end">
-                        {genericSettleAllowed ? (
+                        {canDeferOrDismiss ? (
                           <>
                             <Menu.Item
                               icon={Clock}
@@ -2210,20 +2290,61 @@ export function BotNeedsYouDeck({
                   </button>
                 ) : null}
 
-                {(item.kind === 'pr_gate' || isDeferred) && prUrl ? (
+                {activeBucket === 'active' && isPrGate && prUrl ? (
+                  <div {...stylex.props(styles.primarySplitPill)}>
+                    <button
+                      ref={primaryRef}
+                      type="button"
+                      disabled={busy}
+                      onClick={() =>
+                        void runAction(item, {
+                          kind: 'approve_merge',
+                          cardId: item.id,
+                          mergeMethod: activeMergeMethod,
+                        })
+                      }
+                      {...stylex.props(styles.primarySplitMain)}
+                    >
+                      {busy
+                        ? t('inbox.bot.mergingPr', 'Merging…')
+                        : mergeMethodLabel(activeMergeMethod)}
+                    </button>
+                    <Menu.Root>
+                      <Menu.Trigger
+                        render={
+                          <button
+                            type="button"
+                            disabled={busy}
+                            aria-label={t('inbox.bot.chooseMergeMethod', 'Choose merge method')}
+                            {...stylex.props(styles.primarySplitCaret)}
+                          />
+                        }
+                      >
+                        <ChevronDown size={13} aria-hidden="true" />
+                      </Menu.Trigger>
+                      <Menu.Content align="end">
+                        {(['squash', 'merge', 'rebase'] as const).map((method) => (
+                          <Menu.Item
+                            key={method}
+                            onClick={() =>
+                              setMergeMethodByCard((prev) => ({ ...prev, [item.id]: method }))
+                            }
+                          >
+                            {mergeMethodLabel(method)}
+                          </Menu.Item>
+                        ))}
+                      </Menu.Content>
+                    </Menu.Root>
+                  </div>
+                ) : null}
+
+                {(isDeferred || isResolvedBucket) && prUrl ? (
                   <button
-                    ref={primaryRef}
                     type="button"
                     onClick={() => void openExternalUrl(prUrl)}
-                    {...stylex.props(styles.primaryPill)}
+                    {...stylex.props(styles.secondaryPill)}
                   >
-                    <span>
-                      {item.subject?.actions?.includes('merge')
-                        ? t('inbox.bot.mergePr', 'Merge PR')
-                        : item.subject?.actions?.includes('approve_pr')
-                          ? t('inbox.bot.approvePr', 'Approve PR')
-                          : t('inbox.bot.openPr', 'View PR')}
-                    </span>
+                    <span>{t('inbox.bot.openPr', 'View PR')}</span>
                   </button>
                 ) : null}
               </footer>

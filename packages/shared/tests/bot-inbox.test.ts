@@ -1,5 +1,21 @@
 import { describe, expect, it } from 'vitest';
 import { patchSessionBotMarker, readSessionBotTurnState } from '../src/bot-session';
+import { createBotPromiseDoc, rescheduleBotPromise } from '../src/bot-promises';
+import {
+  createDefaultBoardStatuses,
+  findUnresolvedTicketBlockers,
+  wouldCreateTicketDependencyCycle,
+  type BotBoardDoc,
+  type BotTicketDoc,
+} from '../src/bot-board';
+import {
+  groupWatchedPrStacks,
+  normalizeGitHubRepoFullName,
+  parseGitHubPrCoordinate,
+  type BotWatchedPrDoc,
+} from '../src/bot-watched-prs';
+import { selectHistoryActionRows } from '../src/session-data/history-selection';
+import type { BotId, SessionId } from '../src/ids';
 import {
   BOT_INBOX_RETENTION_LIMIT,
   applyAgentInboxMutation,
@@ -215,8 +231,67 @@ describe('bot inbox card contract', () => {
       applyHumanInboxAction(permission, { kind: 'resolve', optionId: 'allow' }, 2000)
     ).toThrow(/domain inbox cards/);
     expect(() => applyAgentInboxMutation(permission, { close: { reason: 'done' } }, 2000)).toThrow(
-      /cannot be closed by agent/
+      /cannot be mutated by agent/
     );
+    expect(() =>
+      applyAgentInboxMutation(permission, { title: 'Spoofed permission title' }, 2000)
+    ).toThrow(/cannot be mutated by agent/);
+
+    const collab = normalizeBotInboxCardDoc({
+      ...createCard(),
+      kind: 'approval',
+      subjectRef: 'collab_request:req-1',
+    })!;
+    expect(() => applyAgentInboxMutation(collab, { close: { reason: 'hide' } }, 2000)).toThrow(
+      /cannot be mutated by agent/
+    );
+
+    const prGate = normalizeBotInboxCardDoc({
+      ...createCard(),
+      kind: 'pr_gate',
+      subjectRef: 'pr:sess-1:https://github.com/LodyAI/Lody/pull/42',
+      subject: {
+        kind: 'pr',
+        url: 'https://github.com/LodyAI/Lody/pull/42',
+        headSha: 'abc1234',
+        base: 'main',
+        mergeMethod: 'squash',
+        actions: ['merge'],
+      },
+    })!;
+    expect(() => applyAgentInboxMutation(prGate, { title: 'Tampered PR' }, 2000)).toThrow(
+      /cannot be mutated by agent/
+    );
+    expect(() => applyHumanInboxAction(prGate, { kind: 'resolve', note: 'force' }, 2000)).toThrow(
+      /domain inbox cards/
+    );
+    const snoozedPrGate = applyHumanInboxAction(prGate, { kind: 'snooze', until: 9000 }, 2000);
+    expect(snoozedPrGate.status).toBe('snoozed');
+    const dismissedPrGate = applyHumanInboxAction(prGate, { kind: 'dismiss' }, 2000);
+    expect(dismissedPrGate.status).toBe('closed');
+  });
+
+  it('rejects GitHub repo traversal / injection and selects bot-question-settled rows', () => {
+    expect(normalizeGitHubRepoFullName('LodyAI/Lody')).toBe('LodyAI/Lody');
+    expect(normalizeGitHubRepoFullName('https://github.com/LodyAI/Lody.git/')).toBe('LodyAI/Lody');
+    expect(normalizeGitHubRepoFullName('../../repos/victim/repo#')).toBeNull();
+    expect(normalizeGitHubRepoFullName('owner/repo?foo=1')).toBeNull();
+    expect(normalizeGitHubRepoFullName('../repo')).toBeNull();
+    expect(parseGitHubPrCoordinate({ repo: '../../victim/repo#', prNumber: 1 })).toBeNull();
+    expect(parseGitHubPrCoordinate('https://github.com/../repo/pull/1')).toBeNull();
+
+    const rows = [
+      { id: 't1', role: 'assistant', items: [{ type: 'bot_message', id: 'm1' }] },
+      { id: 't2', role: 'assistant', items: [{ type: 'bot_question', id: 'q_123' }] },
+    ];
+    expect(
+      selectHistoryActionRows(rows, {
+        kind: 'bot-question-settled',
+        questionId: 'q_123',
+        status: 'answered',
+        settledAt: 1000,
+      })
+    ).toEqual([1]);
   });
 
   it('validates option answers and human snooze transitions', () => {
@@ -280,5 +355,87 @@ describe('bot inbox card contract', () => {
     const cards = { [resolved.id]: resolved, [closed.id]: closed, [high.id]: high };
     expect(selectPrunableBotInboxCardIds(cards, 1)).toEqual(['card_e']);
     expect(selectPrunableBotInboxCardIds(cards, BOT_INBOX_RETENTION_LIMIT)).toEqual([]);
+  });
+
+  it('enforces promise reschedule cap, ticket dependency cycles/blockers, and PR stack ordering', () => {
+    const botId = 'bot:primary:ws-1:alice' as BotId;
+    const sessionId = 'sess-1' as SessionId;
+    let promise = createBotPromiseDoc({
+      id: 'prm-1',
+      botId,
+      ownerUserId: 'alice',
+      sourceSessionId: sessionId,
+      outcome: 'Post release note',
+      dueAt: 5_000,
+      now: 1_000,
+    });
+    promise = rescheduleBotPromise(promise, 6_000, 2_000);
+    promise = rescheduleBotPromise(promise, 7_000, 3_000);
+    promise = rescheduleBotPromise(promise, 8_000, 4_000);
+    expect(promise.rescheduleCount).toBe(3);
+    expect(() => rescheduleBotPromise(promise, 9_000, 4_500)).toThrow(/limit/);
+
+    const board: BotBoardDoc = {
+      v: 1,
+      id: 'brd-1',
+      botId,
+      name: 'Launch',
+      statuses: createDefaultBoardStatuses(),
+      folders: [],
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const t1: BotTicketDoc = {
+      v: 1,
+      id: 't1',
+      boardId: 'brd-1',
+      botId,
+      statusId: 'todo',
+      title: 'Step 1',
+      description: '',
+      statusUpdates: [],
+      prerequisiteIds: [],
+      dispatchState: 'idle',
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const t2: BotTicketDoc = { ...t1, id: 't2', title: 'Step 2', prerequisiteIds: ['t1'] };
+    const tickets = { t1, t2 };
+    expect(findUnresolvedTicketBlockers(board, t2, tickets)).toEqual(['t1']);
+    expect(wouldCreateTicketDependencyCycle('t1', 't2', tickets)).toBe(true);
+    expect(
+      findUnresolvedTicketBlockers(board, t2, { t1: { ...t1, statusId: 'done' }, t2 })
+    ).toEqual([]);
+
+    expect(parseGitHubPrCoordinate('https://github.com/LodyAI/Lody/pull/42')).toEqual({
+      repoFullName: 'LodyAI/Lody',
+      prNumber: 42,
+      url: 'https://github.com/LodyAI/Lody/pull/42',
+    });
+    const basePr: BotWatchedPrDoc = {
+      v: 1,
+      key: 'lodyai/lody#10',
+      botId,
+      sourceSessionId: sessionId,
+      repoFullName: 'LodyAI/Lody',
+      prNumber: 10,
+      url: 'https://github.com/LodyAI/Lody/pull/10',
+      status: 'open',
+      baseRef: 'main',
+      headRef: 'feat/a',
+      watchedAt: 1,
+      updatedAt: 1,
+    };
+    const stackedPr: BotWatchedPrDoc = {
+      ...basePr,
+      key: 'lodyai/lody#11',
+      prNumber: 11,
+      url: 'https://github.com/LodyAI/Lody/pull/11',
+      baseRef: 'feat/a',
+      headRef: 'feat/b',
+    };
+    const stacks = groupWatchedPrStacks([stackedPr, basePr]);
+    expect(stacks).toHaveLength(1);
+    expect(stacks[0]!.prs.map((p) => p.prNumber)).toEqual([10, 11]);
   });
 });

@@ -505,6 +505,7 @@ import {
   type BotCollabAttachmentPort,
 } from '@/bot/bot-collab-attachments';
 import { BotRuntimeService } from '@/bot/bot-runtime-service';
+import { patchSessionBotMarkerFresh } from '@/bot/bot-catalog';
 import { BotDomainCardService } from '@/bot/bot-domain-card-service';
 import { MemoryRepoService } from '@/memory';
 import { readBotWorkItemsForSession, readWorkspaceBotForSession } from '@/bot/bot-catalog';
@@ -3609,9 +3610,15 @@ export class MessageHandler {
         authoredInputBlocks: args.authoredInputBlocks,
       }),
     ]);
-    const { replyContextHeader, projectFactsDeltaHeader, botMentionsHeader } = botPromptHeaders;
+    const {
+      replyContextHeader,
+      projectFactsDeltaHeader,
+      botMentionsHeader,
+      groupChatContextHeader,
+    } = botPromptHeaders;
     const prefixParts = [
       ...(senderHeader ? [senderHeader] : []),
+      ...(groupChatContextHeader ? [groupChatContextHeader] : []),
       ...(projectFactsDeltaHeader ? [projectFactsDeltaHeader] : []),
       ...(replyContextHeader ? [replyContextHeader] : []),
       ...(botMentionsHeader ? [botMentionsHeader] : []),
@@ -8279,11 +8286,11 @@ export class MessageHandler {
         !this.deletedSessionIds.has(sessionId) &&
         this.sessionManager.getSession(sessionId)?.hasLiveAgentProcess?.() !== false
       );
-      await this.botRuntime.maybeAppendTurnEndDigest({
-        sessionId,
-        turnId,
-        backend,
-      });
+      // Clear transient 'working' turnState at turn end while preserving explicit
+      // 'blocked' or 'sleeping' states so the sidebar orbit ring does not spin when idle.
+      await patchSessionBotMarkerFresh(this.workspaceDocument, sessionId, (current) =>
+        current.turnState === 'working' ? { turnState: null } : null
+      ).catch(() => undefined);
       const persisted = await backend.applyHistoryAction({
         kind: 'finish-assistant',
         turnId,
@@ -13628,17 +13635,11 @@ export class MessageHandler {
   ): Promise<void> {
     const { sessionId, userTurnId } = message;
     try {
-      const roomId = getSessionRoomId(sessionId);
-      const record = await this.workspaceDocument.repo.getDocMeta(roomId);
-      const meta = record?.meta as SessionMeta | undefined;
-      if (meta?.bot && (meta.bot.turnState || meta.bot.userActionRequired)) {
-        await this.workspaceDocument.repo.upsertDocMeta(roomId, {
-          bot: patchSessionBotMarker(meta.bot, {
-            turnState: 'working',
-            userActionRequired: null,
-          }),
-        });
-      }
+      await patchSessionBotMarkerFresh(this.workspaceDocument, sessionId, (current) =>
+        current.turnState || current.userActionRequired
+          ? { turnState: 'working', userActionRequired: null }
+          : null
+      );
     } catch (error) {
       this.logger.debug(
         `[${sessionId}] Failed to reset Bot turn state: ${formatErrorMessage(error)}`

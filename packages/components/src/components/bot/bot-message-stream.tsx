@@ -1682,6 +1682,7 @@ interface BotMessageStreamProps {
   xstyle?: stylex.StyleXStyles;
   showScrollToLatest?: boolean;
   onNavigateSession?: (target: SessionNavigationTarget) => void;
+  onFilePathClick?: (filePath: string) => void;
   onVisibleTurnRangeChange?: (range: VisibleTurnRange) => void;
 }
 
@@ -1711,6 +1712,7 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
       xstyle,
       showScrollToLatest = true,
       onNavigateSession,
+      onFilePathClick,
       onVisibleTurnRangeChange,
     },
     ref
@@ -2214,6 +2216,7 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
                 onToggleRead={handleBubbleToggleRead}
                 fallbackTimestamp={row.item.message.timestamp}
                 sessionId={sessionId}
+                onFilePathClick={onFilePathClick}
                 conversationFontSize={conversationFontSize}
               />
             ) : content.kind === 'bot_read_group_header' ? (

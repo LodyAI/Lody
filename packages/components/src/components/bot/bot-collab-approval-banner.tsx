@@ -540,12 +540,11 @@ export function BotCollabApprovalBanner({ bot }: BotCollabApprovalBannerProps) {
 
   const activeIncoming = useMemo(() => {
     if (!isOwner || !currentUserId) return [];
+    // Pending and draft_ready collab requests are surfaced in BotNeedsYouDeck;
+    // keep the inline banner strictly for in-flight 'running' draft executions
+    // so cards are never duplicated or obscured under the top floating avatar.
     return Object.values(requestsMap)
-      .filter(
-        (req) =>
-          req.toOwnerUserId === currentUserId &&
-          (req.status === 'pending' || req.status === 'running' || req.status === 'draft_ready')
-      )
+      .filter((req) => req.toOwnerUserId === currentUserId && req.status === 'running')
       .sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt);
   }, [currentUserId, isOwner, requestsMap]);
 

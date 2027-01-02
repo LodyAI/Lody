@@ -519,6 +519,19 @@ export class BotTriggerService {
     return this.connectionRuntime.listConnectedChannels(botId);
   }
 
+  /**
+   * Resolves a cached connector credential (e.g. GitHub App token with ambient
+   * `gh auth token` fallback) reusing the workspace's registered providers.
+   */
+  async resolveCredential(
+    authKind: ConnectorAuthKind,
+    scope: string
+  ): Promise<{ token: string; source?: string; raw?: unknown } | null> {
+    const provider = this.credentialProviders.get(authKind);
+    if (!provider) return null;
+    return await provider.resolve(scope);
+  }
+
   private async resolveOwnedBotId(
     botSessionId: SessionId,
     options?: { readonly actorUserId?: string }

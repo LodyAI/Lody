@@ -1,8 +1,17 @@
 import {
+  normalizeBotBoardDoc,
+  normalizeBotBoardEntityId,
+  normalizeBotTicketDoc,
+  type BotBoardDoc,
+  type BotTicketDoc,
+} from './bot-board';
+import { normalizeBotChildWatchDoc, type BotChildWatchDoc } from './bot-child-watch';
+import {
   isPlainRecord,
   normalizeBoundedText,
   normalizeNonNegativeTimestamp,
 } from './bot-normalize';
+import { normalizeBotPromiseDoc, normalizeBotPromiseId, type BotPromiseDoc } from './bot-promises';
 import {
   BOT_COLLAB_HISTORY_LIMIT,
   isTerminalBotCollabRequestStatus,
@@ -10,6 +19,7 @@ import {
   normalizeBotCollabRequestId,
   type BotCollabRequestDoc,
 } from './bot-requests';
+import { normalizeBotWatchedPrDoc, type BotWatchedPrDoc } from './bot-watched-prs';
 import {
   normalizeBotWorkItemDoc,
   normalizeWorkItemId,
@@ -198,11 +208,60 @@ const readExactRow = (
 
 export type BotStateWorkItemKey = ['workItem', string];
 export type BotStateCollabKey = ['collab', string];
+export type BotStateChildWatchKey = ['childWatch', string];
+export type BotStatePromiseKey = ['promise', string];
+export type BotStateBoardKey = ['board', string];
+export type BotStateTicketKey = ['ticket', string];
+export type BotStateWatchedPrKey = ['watchedPr', string];
+export type BotStateTurnDigestKey = ['turnDigest', string];
+export type BotStateFlockKey =
+  | BotStateWorkItemKey
+  | BotStateCollabKey
+  | BotStateChildWatchKey
+  | BotStatePromiseKey
+  | BotStateBoardKey
+  | BotStateTicketKey
+  | BotStateWatchedPrKey
+  | BotStateTurnDigestKey;
 
 export const botStateFlockKeys = {
   workItem: (workItemId: string): BotStateWorkItemKey => ['workItem', workItemId],
   collab: (requestId: string): BotStateCollabKey => ['collab', requestId],
+  childWatch: (childSessionId: string): BotStateChildWatchKey => ['childWatch', childSessionId],
+  promise: (promiseId: string): BotStatePromiseKey => ['promise', promiseId],
+  board: (boardId: string): BotStateBoardKey => ['board', boardId],
+  ticket: (ticketId: string): BotStateTicketKey => ['ticket', ticketId],
+  watchedPr: (prKey: string): BotStateWatchedPrKey => ['watchedPr', prKey],
+  turnDigest: (sessionId: string): BotStateTurnDigestKey => ['turnDigest', sessionId],
 } as const;
+
+export type BotTurnDigestPointer = {
+  readonly id: string;
+  readonly body: string;
+};
+
+export const readBotTurnDigestFromBotFlock = (
+  flock: BotFlockReadable,
+  sessionId: string
+): BotTurnDigestPointer | undefined => {
+  const row = readExactRow(flock, botStateFlockKeys.turnDigest(sessionId));
+  if (!row || !row.value || typeof row.value !== 'object') return undefined;
+  const rec = row.value as { id?: unknown; body?: unknown };
+  if (typeof rec.id !== 'string' || !rec.id || typeof rec.body !== 'string') return undefined;
+  return { id: rec.id, body: rec.body };
+};
+
+export const writeBotTurnDigestToBotFlock = (
+  flock: BotFlockWritable<BotStateTurnDigestKey>,
+  sessionId: string,
+  pointer: BotTurnDigestPointer
+): void => {
+  if (!sessionId || !pointer.id) return;
+  const key = botStateFlockKeys.turnDigest(sessionId);
+  const existing = readExactRow(flock, key);
+  if (existing && jsonEqual(existing.value, pointer)) return;
+  flock.set(key, { id: pointer.id, body: pointer.body });
+};
 
 const parseBotWorkItemRow = (
   key: readonly unknown[],
@@ -361,6 +420,275 @@ export const applyBotCollabHistoryFlockEvents = (
     normalizeBotCollabRequestId,
     parseBotCollabHistoryRow
   );
+
+// ---------------------------------------------------------------------------
+// 1b. Per-Bot State Flock — Child Watches, Promises, Boards, Tickets, Watched PRs
+// ---------------------------------------------------------------------------
+
+export const readBotChildWatchesFromBotFlock = (
+  flock: BotFlockReadable
+): Record<string, BotChildWatchDoc> => {
+  const out: Record<string, BotChildWatchDoc> = {};
+  for (const row of flock.scan({ prefix: ['childWatch'] })) {
+    if (row.key.length !== 2 || row.key[0] !== 'childWatch' || typeof row.key[1] !== 'string') {
+      continue;
+    }
+    const doc = normalizeBotChildWatchDoc(row.value, row.key[1]);
+    if (doc) out[doc.childSessionId] = doc;
+  }
+  return out;
+};
+
+export const writeBotChildWatchToBotFlock = (
+  flock: BotFlockWritable<BotStateChildWatchKey>,
+  watch: BotChildWatchDoc
+): boolean => {
+  const normalized = normalizeBotChildWatchDoc(watch, watch.childSessionId);
+  if (!normalized) return false;
+  const key = botStateFlockKeys.childWatch(normalized.childSessionId);
+  const existing = readExactRow(flock, key);
+  const prev = existing
+    ? normalizeBotChildWatchDoc(existing.value, normalized.childSessionId)
+    : undefined;
+  if (prev && jsonEqual(prev, normalized)) return false;
+  flock.set(key, normalized);
+  flock.commit();
+  return true;
+};
+
+export const deleteBotChildWatchFromBotFlock = (
+  flock: BotFlockWritable<BotStateChildWatchKey>,
+  childSessionId: string
+): boolean => {
+  const key = botStateFlockKeys.childWatch(childSessionId.trim());
+  if (!readExactRow(flock, key)) return false;
+  flock.delete(key);
+  flock.commit();
+  return true;
+};
+
+export const readBotPromisesFromBotFlock = (
+  flock: BotFlockReadable
+): Record<string, BotPromiseDoc> => {
+  const out: Record<string, BotPromiseDoc> = {};
+  for (const row of flock.scan({ prefix: ['promise'] })) {
+    if (row.key.length !== 2 || row.key[0] !== 'promise' || typeof row.key[1] !== 'string') {
+      continue;
+    }
+    const doc = normalizeBotPromiseDoc(row.value, row.key[1]);
+    if (doc) out[doc.id] = doc;
+  }
+  return out;
+};
+
+export const writeBotPromiseToBotFlock = (
+  flock: BotFlockWritable<BotStatePromiseKey>,
+  promise: BotPromiseDoc
+): boolean => {
+  const normalized = normalizeBotPromiseDoc(promise, promise.id);
+  if (!normalized) return false;
+  const key = botStateFlockKeys.promise(normalized.id);
+  const existing = readExactRow(flock, key);
+  const prev = existing ? normalizeBotPromiseDoc(existing.value, normalized.id) : undefined;
+  if (prev && jsonEqual(prev, normalized)) return false;
+  flock.set(key, normalized);
+  flock.commit();
+  return true;
+};
+
+export const deleteBotPromiseFromBotFlock = (
+  flock: BotFlockWritable<BotStatePromiseKey>,
+  promiseId: string
+): boolean => {
+  const id = normalizeBotPromiseId(promiseId);
+  if (!id) return false;
+  const key = botStateFlockKeys.promise(id);
+  if (!readExactRow(flock, key)) return false;
+  flock.delete(key);
+  flock.commit();
+  return true;
+};
+
+export const readBotBoardsFromBotFlock = (flock: BotFlockReadable): Record<string, BotBoardDoc> => {
+  const out: Record<string, BotBoardDoc> = {};
+  for (const row of flock.scan({ prefix: ['board'] })) {
+    if (row.key.length !== 2 || row.key[0] !== 'board' || typeof row.key[1] !== 'string') continue;
+    const doc = normalizeBotBoardDoc(row.value, row.key[1]);
+    if (doc) out[doc.id] = doc;
+  }
+  return out;
+};
+
+export const writeBotBoardToBotFlock = (
+  flock: BotFlockWritable<BotStateBoardKey>,
+  board: BotBoardDoc
+): boolean => {
+  const normalized = normalizeBotBoardDoc(board, board.id);
+  if (!normalized) return false;
+  const key = botStateFlockKeys.board(normalized.id);
+  const existing = readExactRow(flock, key);
+  const prev = existing ? normalizeBotBoardDoc(existing.value, normalized.id) : undefined;
+  if (prev && jsonEqual(prev, normalized)) return false;
+  flock.set(key, normalized);
+  flock.commit();
+  return true;
+};
+
+export const deleteBotBoardFromBotFlock = (
+  flock: BotFlockWritable<BotStateBoardKey>,
+  boardId: string
+): boolean => {
+  const id = normalizeBotBoardEntityId(boardId);
+  if (!id) return false;
+  const key = botStateFlockKeys.board(id);
+  if (!readExactRow(flock, key)) return false;
+  flock.delete(key);
+  flock.commit();
+  return true;
+};
+
+export const readBotTicketsFromBotFlock = (
+  flock: BotFlockReadable
+): Record<string, BotTicketDoc> => {
+  const out: Record<string, BotTicketDoc> = {};
+  for (const row of flock.scan({ prefix: ['ticket'] })) {
+    if (row.key.length !== 2 || row.key[0] !== 'ticket' || typeof row.key[1] !== 'string') continue;
+    const doc = normalizeBotTicketDoc(row.value, row.key[1]);
+    if (doc) out[doc.id] = doc;
+  }
+  return out;
+};
+
+export const writeBotTicketToBotFlock = (
+  flock: BotFlockWritable<BotStateTicketKey>,
+  ticket: BotTicketDoc
+): boolean => {
+  const normalized = normalizeBotTicketDoc(ticket, ticket.id);
+  if (!normalized) return false;
+  const key = botStateFlockKeys.ticket(normalized.id);
+  const existing = readExactRow(flock, key);
+  const prev = existing ? normalizeBotTicketDoc(existing.value, normalized.id) : undefined;
+  if (prev && jsonEqual(prev, normalized)) return false;
+  flock.set(key, normalized);
+  flock.commit();
+  return true;
+};
+
+export const deleteBotTicketFromBotFlock = (
+  flock: BotFlockWritable<BotStateTicketKey>,
+  ticketId: string
+): boolean => {
+  const id = normalizeBotBoardEntityId(ticketId);
+  if (!id) return false;
+  const key = botStateFlockKeys.ticket(id);
+  if (!readExactRow(flock, key)) return false;
+  flock.delete(key);
+  flock.commit();
+  return true;
+};
+
+export const applyBotBoardFlockEvents = (
+  previous: Readonly<Record<string, BotBoardDoc>>,
+  events: readonly BotFlockScanRow[]
+): Readonly<Record<string, BotBoardDoc>> => {
+  let next: Record<string, BotBoardDoc> | null = null;
+  const mutable = (): Record<string, BotBoardDoc> => {
+    next ??= { ...previous };
+    return next;
+  };
+  for (const event of events) {
+    if (event.key.length !== 2 || event.key[0] !== 'board' || typeof event.key[1] !== 'string') {
+      continue;
+    }
+    const boardId = normalizeBotBoardEntityId(event.key[1]);
+    if (!boardId) continue;
+    const current = next ?? previous;
+    const doc = event.value === undefined ? undefined : normalizeBotBoardDoc(event.value, boardId);
+    if (!doc) {
+      if (Object.prototype.hasOwnProperty.call(current, boardId)) {
+        delete mutable()[boardId];
+      }
+      continue;
+    }
+    if (!jsonEqual(current[boardId], doc)) {
+      mutable()[boardId] = doc;
+    }
+  }
+  return next ?? previous;
+};
+
+export const applyBotTicketFlockEvents = (
+  previous: Readonly<Record<string, BotTicketDoc>>,
+  events: readonly BotFlockScanRow[]
+): Readonly<Record<string, BotTicketDoc>> => {
+  let next: Record<string, BotTicketDoc> | null = null;
+  const mutable = (): Record<string, BotTicketDoc> => {
+    next ??= { ...previous };
+    return next;
+  };
+  for (const event of events) {
+    if (event.key.length !== 2 || event.key[0] !== 'ticket' || typeof event.key[1] !== 'string') {
+      continue;
+    }
+    const ticketId = normalizeBotBoardEntityId(event.key[1]);
+    if (!ticketId) continue;
+    const current = next ?? previous;
+    const doc =
+      event.value === undefined ? undefined : normalizeBotTicketDoc(event.value, ticketId);
+    if (!doc) {
+      if (Object.prototype.hasOwnProperty.call(current, ticketId)) {
+        delete mutable()[ticketId];
+      }
+      continue;
+    }
+    if (!jsonEqual(current[ticketId], doc)) {
+      mutable()[ticketId] = doc;
+    }
+  }
+  return next ?? previous;
+};
+
+export const readBotWatchedPrsFromBotFlock = (
+  flock: BotFlockReadable
+): Record<string, BotWatchedPrDoc> => {
+  const out: Record<string, BotWatchedPrDoc> = {};
+  for (const row of flock.scan({ prefix: ['watchedPr'] })) {
+    if (row.key.length !== 2 || row.key[0] !== 'watchedPr' || typeof row.key[1] !== 'string') {
+      continue;
+    }
+    const doc = normalizeBotWatchedPrDoc(row.value, row.key[1]);
+    if (doc) out[doc.key] = doc;
+  }
+  return out;
+};
+
+export const writeBotWatchedPrToBotFlock = (
+  flock: BotFlockWritable<BotStateWatchedPrKey>,
+  pr: BotWatchedPrDoc
+): boolean => {
+  const normalized = normalizeBotWatchedPrDoc(pr, pr.key);
+  if (!normalized) return false;
+  const key = botStateFlockKeys.watchedPr(normalized.key);
+  const existing = readExactRow(flock, key);
+  const prev = existing ? normalizeBotWatchedPrDoc(existing.value, normalized.key) : undefined;
+  if (prev && jsonEqual(prev, normalized)) return false;
+  flock.set(key, normalized);
+  flock.commit();
+  return true;
+};
+
+export const deleteBotWatchedPrFromBotFlock = (
+  flock: BotFlockWritable<BotStateWatchedPrKey>,
+  prKey: string
+): boolean => {
+  const trimmed = prKey.trim().toLowerCase();
+  if (!trimmed) return false;
+  const key = botStateFlockKeys.watchedPr(trimmed);
+  if (!readExactRow(flock, key)) return false;
+  flock.delete(key);
+  flock.commit();
+  return true;
+};
 
 // ---------------------------------------------------------------------------
 // 2. Workspace Bot Collaboration Requests Flock (`{workspaceId}:br`)

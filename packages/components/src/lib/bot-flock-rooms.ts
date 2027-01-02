@@ -1,8 +1,10 @@
 import {
   applyBotAvatarsFlockEvents,
+  applyBotBoardFlockEvents,
   applyBotCollabHistoryFlockEvents,
   applyBotInboxCardFlockEvents,
   applyBotRequestsFlockEvents,
+  applyBotTicketFlockEvents,
   applyBotWorkItemFlockEvents,
   getBotAvatarsFlockDocId,
   getBotInboxFlockDocId,
@@ -10,15 +12,19 @@ import {
   getBotStateFlockDocId,
   readAllBotRequestsByBotFromFlock,
   readBotAvatarsFromFlock,
+  readBotBoardsFromBotFlock,
   readBotCollabHistoryFromBotFlock,
   readBotInboxCardsFromFlock,
+  readBotTicketsFromBotFlock,
   readBotWorkItemsFromBotFlock,
   type BotAvatarRow,
+  type BotBoardDoc,
   type BotCollabRequestDoc,
   type BotFlockReadable,
   type BotFlockScanRow,
   type BotId,
   type BotInboxCardDoc,
+  type BotTicketDoc,
   type BotWorkItemDoc,
 } from '@lody/shared';
 import type { WorkspaceRuntime } from '@/atoms/runtime';
@@ -30,6 +36,7 @@ type SharedFlockRoomEntry<TSnapshot> = {
   retryTimer?: ReturnType<typeof setTimeout>;
   cancelled: boolean;
   loaded: boolean;
+  syncedWithRemote: boolean;
   snapshot: TSnapshot;
   listeners: Set<() => void>;
   teardown: Set<() => void>;
@@ -102,11 +109,13 @@ function createKeyedSharedFlockRoomRegistry<TSnapshot>(spec: SharedFlockRoomSpec
         await subscription.firstSyncedWithRemote;
         if (entry.cancelled) return;
 
+        entry.syncedWithRemote = true;
+        entry.retryDelay = 1_000;
         emit(entry, spec.read(handle.flock));
       } catch (error) {
         if (entry.cancelled) return;
         console.error(`Failed to sync ${spec.label} (${docId})`, error);
-        if (!entry.loaded) {
+        if (!entry.syncedWithRemote) {
           entry.retryTimer = setTimeout(() => start(runtime, docId, entry), entry.retryDelay);
           entry.retryDelay = Math.min(entry.retryDelay * 2, 30_000);
         }
@@ -131,6 +140,7 @@ function createKeyedSharedFlockRoomRegistry<TSnapshot>(spec: SharedFlockRoomSpec
           retryDelay: 1_000,
           cancelled: false,
           loaded: false,
+          syncedWithRemote: false,
           snapshot: spec.empty,
           listeners: new Set(),
           teardown: new Set(),
@@ -214,6 +224,23 @@ const avatarsRooms = createKeyedSharedFlockRoomRegistry<Readonly<Record<string, 
   applyEvents: applyBotAvatarsFlockEvents,
 });
 
+const EMPTY_BOT_BOARDS: Readonly<Record<string, BotBoardDoc>> = Object.freeze({});
+const EMPTY_BOT_TICKETS: Readonly<Record<string, BotTicketDoc>> = Object.freeze({});
+
+const boardsRooms = createKeyedSharedFlockRoomRegistry<Readonly<Record<string, BotBoardDoc>>>({
+  label: 'bot boards flock',
+  empty: EMPTY_BOT_BOARDS,
+  read: readBotBoardsFromBotFlock,
+  applyEvents: applyBotBoardFlockEvents,
+});
+
+const ticketsRooms = createKeyedSharedFlockRoomRegistry<Readonly<Record<string, BotTicketDoc>>>({
+  label: 'bot tickets flock',
+  empty: EMPTY_BOT_TICKETS,
+  read: readBotTicketsFromBotFlock,
+  applyEvents: applyBotTicketFlockEvents,
+});
+
 const inboxCardsRooms = createKeyedSharedFlockRoomRegistry<
   Readonly<Record<string, BotInboxCardDoc>>
 >({
@@ -291,3 +318,43 @@ export const botAvatarsRoom = (
     getSnapshot: () => avatarsRooms.peek(runtime, docId),
   };
 };
+
+export function peekBotBoardsRoom(
+  runtime: WorkspaceRuntime | null,
+  botId: BotId | null | undefined
+): Readonly<Record<string, BotBoardDoc>> | null {
+  if (!runtime || !botId) return null;
+  return boardsRooms.peek(runtime, getBotStateFlockDocId(runtime.workspaceId, botId));
+}
+
+export function acquireBotBoardsRoom(
+  runtime: WorkspaceRuntime,
+  botId: BotId,
+  listener: (boards: Readonly<Record<string, BotBoardDoc>>) => void
+) {
+  const docId = getBotStateFlockDocId(runtime.workspaceId, botId);
+  const release = boardsRooms.subscribe(runtime, docId, () => {
+    listener(boardsRooms.peek(runtime, docId));
+  });
+  return { snapshot: boardsRooms.peek(runtime, docId), release };
+}
+
+export function peekBotTicketsRoom(
+  runtime: WorkspaceRuntime | null,
+  botId: BotId | null | undefined
+): Readonly<Record<string, BotTicketDoc>> | null {
+  if (!runtime || !botId) return null;
+  return ticketsRooms.peek(runtime, getBotStateFlockDocId(runtime.workspaceId, botId));
+}
+
+export function acquireBotTicketsRoom(
+  runtime: WorkspaceRuntime,
+  botId: BotId,
+  listener: (tickets: Readonly<Record<string, BotTicketDoc>>) => void
+) {
+  const docId = getBotStateFlockDocId(runtime.workspaceId, botId);
+  const release = ticketsRooms.subscribe(runtime, docId, () => {
+    listener(ticketsRooms.peek(runtime, docId));
+  });
+  return { snapshot: ticketsRooms.peek(runtime, docId), release };
+}

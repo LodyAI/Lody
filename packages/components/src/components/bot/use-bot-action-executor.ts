@@ -214,12 +214,14 @@ export function useBotActionExecutor(options: {
               ? {
                   kind: 'resolve' as const,
                   cardId: inboxCardId,
+                  notifyAgent: false,
                   ...(resolution.summary ? { note: resolution.summary } : {}),
                 }
               : {
                   kind: 'resolve' as const,
                   cardId: inboxCardId,
                   optionId: actionId,
+                  notifyAgent: false,
                   ...(resolution.summary ? { note: resolution.summary } : {}),
                 };
         const settled = await sendBotInboxAction({

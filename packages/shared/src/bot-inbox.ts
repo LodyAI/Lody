@@ -149,6 +149,7 @@ export const BotInboxSubjectSchema = z
     headSha: z.string().trim().min(1).max(128).optional(),
     base: z.string().trim().min(1).max(128).optional(),
     mergeMethod: z.enum(['squash', 'merge', 'rebase']).optional(),
+    conflictWithheldMerge: z.boolean().optional(),
   })
   .strict();
 
@@ -174,6 +175,7 @@ export const BotInboxResolutionSchema = z
     botId: z.string().trim().min(1).max(200).optional(),
     prState: z.string().trim().min(1).max(64).optional(),
     status: z.string().trim().min(1).max(64).optional(),
+    notifyAgent: z.boolean().optional(),
     resolvedAt: z.number().finite().nonnegative(),
   })
   .strict();
@@ -279,10 +281,12 @@ export type BotInboxHumanAction =
       readonly optionId?: string;
       readonly note?: string;
       readonly outcome?: 'succeeded' | 'failed' | 'unknown';
+      readonly notifyAgent?: boolean;
     }
-  | { readonly kind: 'dismiss'; readonly reason?: string }
+  | { readonly kind: 'dismiss'; readonly reason?: string; readonly notifyAgent?: boolean }
   | { readonly kind: 'snooze'; readonly until: number }
-  | { readonly kind: 'unsnooze' };
+  | { readonly kind: 'unsnooze' }
+  | { readonly kind: 'approve_merge'; readonly mergeMethod?: 'merge' | 'squash' | 'rebase' };
 
 export const BotInboxHumanActionSchema = z.discriminatedUnion('kind', [
   z
@@ -314,6 +318,13 @@ export const BotInboxHumanActionSchema = z.discriminatedUnion('kind', [
     .object({
       kind: z.literal('unsnooze'),
       cardId: z.string().trim().min(1).max(128),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('approve_merge'),
+      cardId: z.string().trim().min(1).max(128),
+      mergeMethod: z.enum(['merge', 'squash', 'rebase']).optional(),
     })
     .strict(),
 ]);
@@ -493,8 +504,13 @@ const validateOptionAnswer = (
 ): void => {
   if (!optionId) return;
   assertValid(
-    card.kind === 'decision' || card.kind === 'approval' || card.kind === 'freeform',
-    'optionId is only valid for decision, approval, or freeform cards'
+    card.kind === 'decision' ||
+      card.kind === 'approval' ||
+      card.kind === 'freeform' ||
+      card.kind === 'next_step' ||
+      card.kind === 'review_ready' ||
+      card.kind === 'handoff',
+    'optionId is only valid for decision, approval, freeform, or legacy action cards'
   );
   assertValid(
     (card.options ?? []).some((option) => option.id === optionId),
@@ -729,6 +745,17 @@ export function applyAgentInboxMutation(
     existing.status !== 'resolved' && existing.status !== 'closed',
     'settled inbox cards are immutable'
   );
+  assertValid(
+    isGenericInboxSettleAllowed(existing),
+    'domain inbox cards cannot be mutated by agent'
+  );
+  assertValid(
+    !patch.close ||
+      (patch.status === undefined &&
+        patch.snoozeUntil === undefined &&
+        patch.automaticallyHeld === undefined),
+    'cannot combine close with status or snooze mutation'
+  );
   assertValid(Number.isFinite(now) && now >= 0, 'now must be a finite timestamp');
   const next: BotInboxCardDoc = { ...existing };
 
@@ -832,6 +859,10 @@ export function applyAgentInboxMutation(
       !isBotInboxDomainKind(existing.kind),
       'domain inbox cards cannot be closed by agent'
     );
+    assertValid(
+      !(existing.engagementSource === 'human' && existing.status === 'snoozed'),
+      'agent cannot close a human-snoozed inbox card'
+    );
     const reason = normalizeBoundedText(patch.close.reason, BOT_INBOX_RESOLUTION_NOTE_MAX_CHARS);
     assertValid(reason !== undefined, 'close reason is required');
     next.status = 'closed';
@@ -852,6 +883,10 @@ export function applyAgentInboxMutation(
     assertValid(
       isGenericInboxSettleAllowed(existing),
       'domain inbox cards cannot be snoozed or rescheduled by agent'
+    );
+    assertValid(
+      !(existing.engagementSource === 'human' && existing.status === 'snoozed'),
+      'agent cannot modify a human-snoozed inbox card'
     );
     const status = patch.status ?? next.status;
     assertValid(
@@ -920,7 +955,14 @@ export function applyHumanInboxAction(
 ): BotInboxCardDoc {
   assertValid(Number.isFinite(now) && now >= 0, 'now must be a finite timestamp');
   assertValid(
-    !isBotInboxDomainKind(existing.kind),
+    action.kind !== 'approve_merge',
+    'approve_merge requires GitHub execution via BotInboxService'
+  );
+  const prGateAllowed =
+    existing.kind === 'pr_gate' &&
+    (action.kind === 'dismiss' || action.kind === 'snooze' || action.kind === 'unsnooze');
+  assertValid(
+    isGenericInboxSettleAllowed(existing) || prGateAllowed,
     'domain inbox cards require their own settlement path'
   );
   const next: BotInboxCardDoc = { ...existing };
@@ -940,6 +982,7 @@ export function applyHumanInboxAction(
       ...(action.optionId ? { optionId: action.optionId } : {}),
       ...(note ? { note } : {}),
       ...(action.outcome ? { outcome: action.outcome } : {}),
+      ...(action.notifyAgent !== undefined ? { notifyAgent: action.notifyAgent } : {}),
       settledBy: 'human',
       resolvedAt: now,
     };
