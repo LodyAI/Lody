@@ -18,8 +18,25 @@ pub(super) fn open_runtime_with_hub(
     dir: &std::path::Path,
     mid: &str,
 ) -> (DaemonRuntime, Arc<LoroEngineHub>) {
+    let hub = LoroEngineHub::open_dir(dir, MachineId(mid.to_string())).expect("open hub");
+    runtime_over_hub(dir, mid, hub)
+}
+
+/// Restarts over a directory whose previous runtime was just dropped.
+async fn reopen_runtime_with_hub(
+    dir: &std::path::Path,
+    mid: &str,
+) -> (DaemonRuntime, Arc<LoroEngineHub>) {
+    let hub = reopen_hub(dir, MachineId(mid.to_string())).await;
+    runtime_over_hub(dir, mid, hub)
+}
+
+fn runtime_over_hub(
+    dir: &std::path::Path,
+    mid: &str,
+    hub: Arc<LoroEngineHub>,
+) -> (DaemonRuntime, Arc<LoroEngineHub>) {
     let machine_id = MachineId(mid.to_string());
-    let hub = LoroEngineHub::open_dir(dir, machine_id.clone()).expect("open hub");
     let deps = DaemonDependencies {
         engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
         history: Arc::new(MemoryHistory::default()),
@@ -1589,7 +1606,7 @@ async fn fresh_local_machine_registers_available_builtin_agents_once_and_restart
 
     // Second boot (restart) on the same data directory: adds no duplicates.
     {
-        let (rt2, _hub2) = open_runtime_with_hub(tmp.path(), mid);
+        let (rt2, _hub2) = reopen_runtime_with_hub(tmp.path(), mid).await;
         rt2.set_default_builtin_cli_types(vec![
             "claude".to_string(),
             "codex".to_string(),
@@ -1698,7 +1715,7 @@ async fn removed_default_builtin_agent_stays_removed_after_restart_and_readd_cle
 
     // 2. Restart: codex MUST stay removed; re-adding codex clears builtinAgentOptOut.
     {
-        let (rt2, hub2) = open_runtime_with_hub(tmp.path(), mid);
+        let (rt2, hub2) = reopen_runtime_with_hub(tmp.path(), mid).await;
         rt2.set_default_builtin_cli_types(vec!["claude".to_string(), "codex".to_string()]);
         rt2.attach_workspace(&local_ws, None)
             .expect("re-attach after restart");
@@ -2107,7 +2124,7 @@ async fn removed_default_deepseek_stays_removed_after_restart_and_readd_clears_o
     }
 
     {
-        let (rt2, hub2) = open_runtime_with_hub(tmp.path(), mid);
+        let (rt2, hub2) = reopen_runtime_with_hub(tmp.path(), mid).await;
         rt2.set_default_builtin_cli_types(vec!["deepseek".to_string()]);
         rt2.attach_workspace(&local_ws, None)
             .expect("re-attach local workspace");
