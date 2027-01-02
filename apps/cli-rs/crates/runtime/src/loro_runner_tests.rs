@@ -2374,6 +2374,119 @@ async fn new_owned_queue_enqueue_after_stop_drains_when_idle_while_prior_paused_
     run_enqueue_after_stop_case("s_enqueue_after_stop_idle", false).await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_after_idle_before_in_flight_guard_drops_reports_not_applied_and_new_message_runs_once()
+-> PortResult<()> {
+    use std::sync::atomic::Ordering;
+
+    let sid = "s_cancel_idle_before_drop";
+    let temp = tempfile::tempdir().unwrap();
+    let mid = MachineId("owner".into());
+    let (_hub, runner, acp, mut prompts, mut term_rx, _sync, _meta, ws) =
+        setup_handoff_runner(temp.path(), &mid, sid);
+    let bound = Duration::from_secs(5);
+    let slot = runner.slot_for(&ws, sid);
+
+    assert_eq!(
+        runner.offer_rpc_turn(&ws, sid, make_rpc_turn("t_stop", "hold"))?,
+        "accepted"
+    );
+    tokio::time::timeout(bound, prompts.wait_for(|&n| n == 1))
+        .await
+        .expect("held turn started")
+        .expect("prompt watch");
+
+    // Gate terminate() and mark the running agent RetireAfterTurn so the cancelled turn
+    // transitions to Idle (SettlingCompleted) and pauses inside retire_warm_agent_bounded
+    // BEFORE InFlightTurnGuard drops.
+    if let lody_kernel::SessionPhase::Running(running) = &mut slot.lock().state.phase {
+        running.agent.reuse_policy = lody_kernel::WarmAgentReusePolicy::RetireAfterTurn;
+    } else {
+        panic!("expected Running phase before cancel");
+    }
+    let gate_tx = acp.arm_terminate_gate();
+    let stop = tokio::time::timeout(
+        bound,
+        runner.apply_cancel_event_targeted(&ws, sid, None, false, None, false),
+    )
+    .await
+    .expect("first cancel applied");
+    assert!(stop.applied);
+    let sink = acp.next_sink();
+    sink.on_acp_event(lody_ports::AcpInboundEvent::PromptFinished {
+        stop_reason: "cancelled".to_string(),
+    });
+
+    tokio::time::timeout(bound, term_rx.wait_for(|&n| n >= 1))
+        .await
+        .expect("teardown entered terminate gate after SettlingCompleted")
+        .expect("terminate watch");
+
+    // At this exact point live status is already `idle`, while `in_flight_turn_id`
+    // is still held by InFlightTurnGuard during agent retirement.
+    assert_eq!(runner.live_status(&ws, sid, false).state, "idle");
+    {
+        let guard = slot.lock();
+        assert_eq!(guard.state.phase.name(), "idle");
+        assert_eq!(guard.in_flight_turn_id.as_deref(), Some("t_stop"));
+        assert!(guard.drain_active);
+    }
+
+    // Re-cancel in the idle-before-drop window must report `applied: false`.
+    let recancel = tokio::time::timeout(
+        bound,
+        runner.apply_cancel_event_targeted(&ws, sid, None, false, None, false),
+    )
+    .await
+    .expect("re-cancel returned");
+    assert!(
+        !recancel.applied,
+        "re-cancel after SettlingCompleted reported applied=true while InFlightTurnGuard was still dropping"
+    );
+
+    // Send a new human message during the exact same window; it must run exactly once.
+    let offer_disp = runner.offer_rpc_turn_with_verification(
+        &ws,
+        sid,
+        make_rpc_turn("t_after_idle", "after-idle"),
+        Some("human"),
+        crate::loro_session_runner::OfferAuthority::Unverified,
+    )?;
+    assert_eq!(offer_disp, "accepted");
+
+    gate_tx.send(()).expect("terminate gate still waiting");
+
+    tokio::time::timeout(bound, prompts.wait_for(|&n| n == 2))
+        .await
+        .expect("new message sent during idle-before-drop window must execute")
+        .expect("prompt watch");
+    assert_eq!(
+        *acp.prompts.lock(),
+        vec!["hold".to_string(), "after-idle".to_string()]
+    );
+    assert_eq!(acp.launch_count.load(Ordering::SeqCst), 2);
+
+    acp.next_sink()
+        .on_acp_event(lody_ports::AcpInboundEvent::PromptFinished {
+            stop_reason: "end_turn".to_string(),
+        });
+    let mut active = slot.lock().drain_active_tx.subscribe();
+    tokio::time::timeout(bound, active.wait_for(|running| !*running))
+        .await
+        .expect("drain exited after new message")
+        .expect("drain watch");
+    assert!(slot.lock().in_flight_turn_id.is_none());
+    assert_eq!(
+        *acp.prompts.lock(),
+        vec!["hold".to_string(), "after-idle".to_string()]
+    );
+
+    tokio::time::timeout(bound, runner.shutdown())
+        .await
+        .expect("runner shut down");
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "loro_runner_lifecycle_tests.rs"]
 mod lifecycle;
