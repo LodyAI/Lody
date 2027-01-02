@@ -6,6 +6,7 @@ import { text as textScale } from '@lody/ui/tokens/scales.stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space } from '@lody/ui/tokens/scales.stylex';
 import * as stylex from '@stylexjs/stylex';
+import { quoteStyles } from '@/ui/mention/markdown-quotes';
 import { withClassName } from '@/lib/stylex';
 import { conversation } from '@lody/views/conversation/tokens.stylex';
 import { conversationTextToken } from './conversation-font-size-classes';
@@ -1999,7 +2000,15 @@ const createMarkdownComponents = ({
   li: MarkdownListItem,
   input: MarkdownInput,
   blockquote: ({ node: _node, className, ...props }) => (
-    <blockquote {...props} {...withClassName(stylex.props(markdownStyles.quote), className)} />
+    <blockquote
+      {...props}
+      {...withClassName(
+        userMessage
+          ? stylex.props(quoteStyles.block, quoteStyles.sent)
+          : stylex.props(markdownStyles.quote),
+        className
+      )}
+    />
   ),
   strong: ({ node: _node, className, ...props }) => (
     <strong {...props} {...withClassName(stylex.props(markdownStyles.strong), className)} />

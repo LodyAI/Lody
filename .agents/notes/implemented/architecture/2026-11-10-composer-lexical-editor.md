@@ -17,7 +17,7 @@ one Lexical contenteditable that paints its own text, caret, selection, IME
 preedit and chips. Its external model is unchanged: a string plus UTF-16 ranges,
 the same wire format, the same drafts. The owner's requirement was that users
 notice nothing, so the editor reproduces the textarea's look and editing
-semantics. Composers without mention sources keep a plain textarea. It is
+semantics. Composers without mentions or quote styling keep a plain textarea. The editor is
 verified in Chromium, WebKit, the Electron app, and with system Chinese IMEs in
 iOS and Android simulators.
 
@@ -42,7 +42,10 @@ there" pins this; it fails on the textarea and passes on the editor.
 - **Editor.** Lexical core, `@lexical/plain-text` and `@lexical/history`, exact
   pinned at 0.53.0, without `@lexical/react`. Chips render through portals into
   each decorator node's DOM.
-- **Document.** One paragraph of text nodes, line breaks and `MentionDecoratorNode`s.
+- **Document.** Drafts start as one paragraph of text nodes, line breaks and
+  `MentionDecoratorNode`s. Chat drafts with Markdown quotes use a paragraph
+  per line to style the entire quote across soft wraps. Both a paragraph
+  boundary and a line break map to one newline in the source.
   A mention node's text content is exactly the text its range covered.
   `ui/mention/composer-document.ts` is the only place offsets are computed,
   between `{text, mentions}` and Lexical points, including live DOM points.

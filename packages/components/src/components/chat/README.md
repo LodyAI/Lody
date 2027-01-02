@@ -69,6 +69,8 @@ while the rest steps back (`home/focus-motion.ts`). [Why](../../../../../.agents
 
 ## Why the rules read the way they do
 
+- **Markdown quotes.** Landing and session prompts use the [mention editor](../../ui/mention/README.md)
+  for live quote styling and continuation. The draft and submission keep the original Markdown.
 - **Composer measurement outside layout.** `chat-composer.tsx` uses
   `textarea-measurement.ts` to measure a hidden fixed textarea with resolved text
   and box metrics. The live textarea receives its final height once. Resetting
