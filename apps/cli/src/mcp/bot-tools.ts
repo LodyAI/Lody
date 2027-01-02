@@ -79,6 +79,7 @@ import {
   readBotInboxCardsFromRepo,
   readOwnedWorkspaceBotStrict,
   readVerifiedWorkspaceBotByIdStrict,
+  readVerifiedWorkspaceBotForSessionOrChildStrict,
   readVerifiedWorkspaceBotForSessionStrict,
   readVerifiedWorkspaceBotsFromRepo,
   syncBotRequestsFlock,
@@ -895,6 +896,7 @@ type BotTurnOutputInput =
 interface BotToolContextOptions {
   toolName?: string;
   requireBotSession?: boolean;
+  allowBotChild?: boolean;
   requireInteractive?: boolean;
   requireOwner?: boolean;
   requireOwnPrimaryBot?: boolean;
@@ -983,13 +985,16 @@ const formatCollabRequestSummary = (req: BotCollabRequestDoc) => ({
 
 async function resolveVerifiedSessionBot(
   daemon: DaemonWorkspace,
-  meta: SessionMeta
+  meta: SessionMeta,
+  allowBotChild = false
 ): Promise<VerifiedWorkspaceBot | null> {
-  const read = await readVerifiedWorkspaceBotForSessionStrict(
-    daemon.manager.repo,
-    daemon.workspaceId,
-    meta
-  );
+  const read = allowBotChild
+    ? await readVerifiedWorkspaceBotForSessionOrChildStrict(
+        daemon.manager.repo,
+        daemon.workspaceId,
+        meta
+      )
+    : await readVerifiedWorkspaceBotForSessionStrict(daemon.manager.repo, daemon.workspaceId, meta);
   if (read.status === 'read_error') {
     throw new Error('Unable to verify Bot ownership from the workspace catalog');
   }
@@ -1159,9 +1164,12 @@ export function registerBotTools(deps: BotToolsDeps): void {
     const sessionId = ctx.sessionId;
     const meta = await getAliveDocMeta<SessionMeta>(daemon.manager, getSessionRoomId(sessionId));
     const isBackground = meta ? isBotBackgroundContextSession(meta) : false;
+    const isBotOrAllowedChild = Boolean(
+      meta && (isBotSession(meta) || (options.allowBotChild && Boolean(meta.openedByBotId?.trim())))
+    );
     if (
       !meta ||
-      (options.requireBotSession && !isBotSession(meta)) ||
+      (options.requireBotSession && !isBotOrAllowedChild) ||
       ((options.requireInteractive || options.requireOwnPrimaryBot) && isBackground)
     ) {
       if (options.requireOwnPrimaryBot) {
@@ -1180,8 +1188,11 @@ export function registerBotTools(deps: BotToolsDeps): void {
     const callerUserId = requesterUserId || meta.userId;
     const callerBot =
       options.resolveCallerBot || options.requireOwner || options.requireOwnPrimaryBot
-        ? await resolveVerifiedSessionBot(daemon, meta)
+        ? await resolveVerifiedSessionBot(daemon, meta, Boolean(options.allowBotChild))
         : null;
+    if (options.allowBotChild && !isBotSession(meta) && (!callerBot || callerBot.isArchived)) {
+      throw new Error('Owning Bot is unavailable or archived');
+    }
     if (options.requireOwner && callerBot && callerBot.ownerUserId !== requesterUserId) {
       throw new Error(
         `${toolLabel ?? BOT_TRIGGER_TOOL_NAME} is only available to the owner of this Bot`
@@ -1671,6 +1682,7 @@ export function registerBotTools(deps: BotToolsDeps): void {
           title: 'Manage Bot Inbox cards',
           description:
             'Manage Needs-you inbox cards across the full lifecycle (actions: list, create, update, adjust, snooze, close). ' +
+            'A child session started by a Bot acts on its owning Bot’s Inbox, and its writes are echoed to the parent Bot. ' +
             'Supports approval (single confirm button), decision (2 to 4 options with 1 recommended), freeform (0 to 3 quick-reply buttons), and fyi cards, typed pr/doc/change/preview subjects, auto-uploaded workspace attachments, and automatic effort escalation. File a PR card only when the human must act (lowest open PR for a stack); update an existing card rather than filing another. engagedAt may be backdated on create/adjust for auto cards; human engagement is sticky and read-only.',
           inputSchema: BotInboxManageInputSchema,
           exemptFromHelp: true,
@@ -1680,6 +1692,7 @@ export function registerBotTools(deps: BotToolsDeps): void {
             const context = await resolveBotToolContext({
               toolName: BOT_INBOX_TOOL_NAME,
               requireBotSession: true,
+              allowBotChild: true,
               resolveCallerBot: true,
             });
             if (context.callerUserId && context.callerUserId !== context.daemon.userId) {
@@ -1735,6 +1748,7 @@ export function registerBotTools(deps: BotToolsDeps): void {
               userId: context.daemon.userId,
               manager: context.daemon.manager,
               logger: getLogger('bot-inbox'),
+              enqueueSessionCheck: context.daemon.enqueueSessionCheck,
             });
             const result = await service.manage(manageRequest, {
               sessionId: context.sessionId,

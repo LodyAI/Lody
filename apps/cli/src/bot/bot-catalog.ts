@@ -429,6 +429,34 @@ export async function readVerifiedWorkspaceBotForSessionStrict(
   return { status: 'ok', bot: verified };
 }
 
+/**
+ * Resolves and verifies the `WorkspaceBot` backing either a Bot session or a
+ * child execution session carrying `openedByBotId`.
+ */
+export async function readVerifiedWorkspaceBotForSessionOrChildStrict(
+  repo: WorkspaceFlockRepoLike | null | undefined,
+  workspaceId: WorkspaceId | null | undefined,
+  meta: Pick<SessionMeta, 'id' | 'bot' | 'openedByBotId'> | null | undefined
+): Promise<StrictSessionBotReadResult> {
+  if (!meta) return { status: 'ok', bot: null };
+  if (readSessionBotKind(meta) === 'v1') {
+    return await readVerifiedWorkspaceBotForSessionStrict(repo, workspaceId, meta);
+  }
+  const openedByBotId = meta.openedByBotId?.trim() as BotId | undefined;
+  if (!openedByBotId) return { status: 'ok', bot: null };
+  const read = await readVerifiedWorkspaceBotByIdStrict(repo, workspaceId, openedByBotId);
+  switch (read.status) {
+    case 'ok':
+      return { status: 'ok', bot: read.bot };
+    case 'not_found':
+      return { status: 'missing_explicit' };
+    case 'unverified':
+      return { status: 'unverified' };
+    case 'read_error':
+      return { status: 'read_error', error: read.error };
+  }
+}
+
 /** Reads an ownership-verified Bot owned by `requesterUserId`, failing closed on every check. */
 export async function readOwnedWorkspaceBotStrict(args: {
   readonly repo: WorkspaceFlockRepoLike | null | undefined;
@@ -1526,7 +1554,7 @@ export function resolveEffectiveTurnMemoryBinding(options: {
 export async function resolveBotSessionBootstrap(
   repo: WorkspaceFlockRepoLike | null | undefined,
   workspaceId: WorkspaceId | null | undefined,
-  meta: Pick<SessionMeta, 'id' | 'userId' | 'bot'> | null | undefined,
+  meta: Pick<SessionMeta, 'id' | 'userId' | 'bot' | 'openedByBotId'> | null | undefined,
   options?: {
     readonly readMemoryBootstrap?: MemoryBootstrapReader;
     readonly listConnectedChannels?: BotConnectedChannelsReader;
@@ -1536,6 +1564,22 @@ export async function resolveBotSessionBootstrap(
 ): Promise<BotSessionBootstrap> {
   const botKind = readSessionBotKind(meta);
   if (botKind === 'none') {
+    if (meta?.openedByBotId?.trim()) {
+      const childBotRead = await readVerifiedWorkspaceBotForSessionOrChildStrict(
+        repo,
+        workspaceId,
+        meta
+      );
+      const owningBot = childBotRead.status === 'ok' ? childBotRead.bot : null;
+      const exposeBotTools = resolveBotToolsExposureForSession(
+        meta,
+        owningBot,
+        options?.requesterUserId
+      );
+      if (exposeBotTools !== 'none') {
+        return { ...ORDINARY_SESSION_BOOTSTRAP, exposeBotTools };
+      }
+    }
     return ORDINARY_SESSION_BOOTSTRAP;
   }
   if (botKind === 'unsupported') {

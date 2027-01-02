@@ -119,8 +119,14 @@ describe('project board', () => {
 
     expect(ids(result.needsYou).sort()).toEqual(['asks', 'permission']);
     expect(ids(result.working)).toEqual(['running']);
-    expect(ids(result.review)).toEqual(['reopened', 'settled-reopened', 'finished']);
-    expect(ids(result.accepted)).toEqual(['settled-by-bot', 'accepted']);
+    expect(result.review).toEqual([]);
+    expect(ids(result.accepted)).toEqual([
+      'reopened',
+      'settled-reopened',
+      'finished',
+      'settled-by-bot',
+      'accepted',
+    ]);
   });
 
   it('lists what a task opened when the Bot hosts it, and never the Bot chat', () => {
@@ -194,7 +200,8 @@ describe('project board', () => {
         },
       }),
     ]);
-    expect(withPr.review[0]?.pullRequest).toMatchObject({
+    expect(withPr.review).toEqual([]);
+    expect(withPr.accepted[0]?.pullRequest).toMatchObject({
       repoFullName: 'LodyAI/lody',
       number: 2631,
       status: 'open',
@@ -409,7 +416,7 @@ describe('project board', () => {
     expect(
       grouped.members.map((m) => ({ id: m.session.id, role: m.role, bucket: m.bucket }))
     ).toEqual([
-      { id: 'impl-lead', role: 'implement', bucket: 'review' },
+      { id: 'impl-lead', role: 'implement', bucket: 'accepted' },
       { id: 'review-partner', role: 'review', bucket: 'working' },
     ]);
     expect(grouped.pullRequests.map((pr) => `${pr.repoFullName}#${pr.number}`)).toEqual([
@@ -490,13 +497,15 @@ describe('project board', () => {
       session: null,
       pendingAction: 'Confirm whether to keep legacy cookie fallback.',
     });
-    expect(result.accepted).toHaveLength(1);
-    expect(result.accepted[0]).toMatchObject({
+    expect(result.review).toEqual([]);
+    expect(result.accepted).toHaveLength(2);
+    expect(result.accepted.find((row) => row.workItemId === 'wi-done')).toMatchObject({
       workItemId: 'wi-done',
       stage: 'done',
       isStandalone: true,
     });
-    expect(summarizeBotTaskBoardPullRequests(result.review[0]!.pullRequests)).toEqual({
+    const childRow = result.accepted.find((row) => row.workItemId === 'child-1')!;
+    expect(summarizeBotTaskBoardPullRequests(childRow.pullRequests)).toEqual({
       total: 2,
       mergeable: 1,
       merged: 0,
@@ -570,11 +579,12 @@ describe('project board', () => {
       'manual-review-1',
     ]);
     expect(result.needsYou[0]!.pullRequests.map((p) => p.number)).toEqual([3400]);
-    expect(result.accepted).toHaveLength(0);
-    expect(result.review[0]).toMatchObject({
+    expect(result.review).toEqual([]);
+    expect(result.accepted).toHaveLength(1);
+    expect(result.accepted[0]).toMatchObject({
       workItemId: 'reactivated-1',
-      bucket: 'review',
-      stage: 'review',
+      bucket: 'accepted',
+      stage: 'done',
     });
   });
 
@@ -956,7 +966,7 @@ describe('task tree', () => {
         openedBy('old', 'sibling', { lastMessageAt: 140 }),
         openedBy('child', 'grandchild', { lastMessageAt: 300 }),
       ])
-    ).toEqual({ review: 'old(child(grandchild) sibling) recent' });
+    ).toEqual({ accepted: 'old(child(grandchild) sibling) recent' });
   });
 
   it('follows the current parent, not the creator', () => {
@@ -967,7 +977,7 @@ describe('task tree', () => {
         openedBy('a', 'detached', { parentConversationId: null }),
         openedBy('a', 'moved', { parentConversationId: 'b' as SessionId }),
       ])
-    ).toEqual({ review: 'a b(moved) detached' });
+    ).toEqual({ accepted: 'a b(moved) detached' });
   });
 
   it('maps a Tab to its owner, passes over archived ancestors and never drops an orphan', () => {
@@ -986,7 +996,7 @@ describe('task tree', () => {
         ],
         hostedSessionIds: new Set(active.map((item) => item.id)),
       })
-    ).toEqual({ review: 'a(from-tab under-archived) orphan' });
+    ).toEqual({ accepted: 'a(from-tab under-archived) orphan' });
   });
 
   it('degrades a cycle to top-level tasks and keeps what hangs off it', () => {
@@ -996,10 +1006,10 @@ describe('task tree', () => {
         worker('b', { parentConversationId: 'a' as SessionId, lastMessageAt: 200 }),
         openedBy('b', 'child'),
       ])
-    ).toEqual({ review: 'a b(child)' });
+    ).toEqual({ accepted: 'a b(child)' });
   });
 
-  it('stands a tree in the section of its most urgent task without changing any task', () => {
+  it('keeps active sub-tasks in their live sections while completed parents settle into accepted', () => {
     const sessions = [
       worker('calm'),
       worker('busy', { lastMessageAt: 90 }),
@@ -1009,28 +1019,32 @@ describe('task tree', () => {
     ];
     const live = { running: RUNNING, asking: { type: 'requestPermission' } as SessionStatus };
     expect(sections(sessions, { live })).toEqual({
-      needsYou: 'asked(asking)',
-      working: 'busy(running)',
-      review: 'calm',
+      needsYou: 'asking',
+      working: 'running',
+      accepted: 'calm busy asked',
     });
     const flat = board([coordinator, ...sessions], {
       live,
       hostedSessionIds: new Set(sessions.map((item) => item.id)),
     });
-    expect(ids(flat.review)).toEqual(['calm', 'busy', 'asked']);
+    expect(flat.review).toEqual([]);
+    expect(ids(flat.accepted)).toEqual(['calm', 'busy', 'asked']);
   });
 
-  it('lists accepted tasks apart and lets their open sub-tasks stand on their own', () => {
+  it('keeps completed and archived tasks in accepted while active sub-tasks stay in working', () => {
     const accepted = { isArchived: true, botTaskAcceptedAt: 500 } as const;
     expect(
-      sections([
-        worker('open'),
-        openedBy('open', 'accepted-child', accepted),
-        worker('done', { ...accepted, lastMessageAt: 90 }),
-        openedBy('done', 'done-child', { ...accepted, lastMessageAt: 80 }),
-        openedBy('done', 'still-open', { lastMessageAt: 70 }),
-      ])
-    ).toEqual({ review: 'open still-open', accepted: 'accepted-child done(done-child)' });
+      sections(
+        [
+          worker('open'),
+          openedBy('open', 'accepted-child', accepted),
+          worker('done', { ...accepted, lastMessageAt: 90 }),
+          openedBy('done', 'done-child', { ...accepted, lastMessageAt: 80 }),
+          openedBy('done', 'still-running', { lastMessageAt: 70 }),
+        ],
+        { live: { 'still-running': RUNNING } }
+      )
+    ).toEqual({ working: 'still-running', accepted: 'open(accepted-child) done(done-child)' });
   });
 
   it('marks a failed turn until the user has seen it, as the Sidebar does', () => {
@@ -1039,7 +1053,7 @@ describe('task tree', () => {
       coordinator,
       worker('unseen', failed),
       worker('seen', { ...failed, lastSeenFailedUserMsgId: 'u1' }),
-    ]).review;
+    ]).accepted;
     expect(
       Object.fromEntries(rows.map((row) => [row.workItemId, row.members[0]!.hasUnseenFailedTurn]))
     ).toEqual({ unseen: true, seen: false });
@@ -1055,10 +1069,10 @@ describe('task tree', () => {
       openedBy('a', 'y1', { workItemId: 'same' }),
       openedBy('y1', 'y2', { workItemId: 'same' }),
     ];
-    expect(sections(sessions)).toEqual({ review: 'a(same) b mixed' });
+    expect(sections(sessions)).toEqual({ accepted: 'a(same) b mixed' });
     const same = board([coordinator, ...sessions], {
       hostedSessionIds: new Set(sessions.map((item) => item.id)),
-    }).review.find((row) => row.workItemId === 'same')!;
+    }).accepted.find((row) => row.workItemId === 'same')!;
     expect(
       buildBotTaskMemberTree(same.members).map(({ member, depth }) => [member.session.id, depth])
     ).toEqual([

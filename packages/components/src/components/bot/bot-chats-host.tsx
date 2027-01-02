@@ -3,18 +3,21 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import {
   formatBotChatDisplayTitle,
+  sortBotInboxCards,
   type BotChatDoc,
   type BotChatLayout,
   type BotId,
   type WorkspaceBot,
 } from '@lody/shared';
-import { useAtomValue } from 'jotai';
-import { Check, Hash, MoreHorizontal, Plus } from 'lucide-react';
+import { useAtom, useAtomValue } from 'jotai';
+import { Check, ChevronDown, ChevronRight, Flag, Hash, MoreHorizontal, Plus } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { v4 as uuid } from 'uuid';
 import { getAllAgentConfigAtom } from '@/atoms';
+import { useBotInboxCards } from '@/hooks/use-bot-inbox-cards';
 import { useSessionActions } from '@/hooks/use-session-actions';
+import { useStableNow } from '@/hooks/use-stable-now';
 import { resolveBotAvatarUrl, useWorkspaceBotsCatalog } from '@/hooks/use-workspace-bots-catalog';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
 import { getAppShareUrl } from '@/lib/app-location';
@@ -29,11 +32,13 @@ import {
   BotChatsSidebar,
   type BotChatMemberInfo,
 } from './bot-chats-panel';
+import { buildBotChatSharePath, findExistingBotChatForCreate } from './bot-chats-model';
 import {
-  buildBotChatSharePath,
-  findExistingBotChatForCreate,
-} from './bot-chats-model';
-import { BotNavigationList, type BotNavigationItem } from './bot-navigation-list';
+  BotNavigationList,
+  type BotNavigationConversation,
+  type BotNavigationItem,
+} from './bot-navigation-list';
+import { botNeedsYouDeckSelectionAtom } from './bot-needs-you-deck';
 import { resolveBotAgentConfig } from './bot-run-config';
 import { createBotSession } from './bot-session-lifecycle';
 import { useBotChats } from './use-bot-chats';
@@ -126,7 +131,393 @@ const styles = stylex.create({
     marginInline: space[2],
     backgroundColor: colors.separator,
   },
+  contextSection: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 2,
+    minWidth: 0,
+    marginTop: space[1],
+  },
+  sectionTrigger: {
+    appearance: 'none',
+    borderWidth: 0,
+    backgroundColor: 'transparent',
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[1],
+    width: '100%',
+    paddingBlock: 4,
+    paddingInline: space[2],
+    borderRadius: radius.small,
+    cursor: 'pointer',
+    fontFamily: 'inherit',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    fontWeight: 600,
+    color: colors.secondaryLabel,
+    textAlign: 'start',
+    ':hover': {
+      color: colors.label,
+    },
+  },
+  sectionCount: {
+    fontVariantNumeric: 'tabular-nums',
+    fontWeight: 500,
+    color: colors.tertiaryLabel,
+  },
+  sectionCountAttention: {
+    fontVariantNumeric: 'tabular-nums',
+    fontWeight: 600,
+    color: colors.warning,
+  },
+  sectionEmpty: {
+    paddingBlock: 4,
+    paddingInline: space[2],
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    color: colors.tertiaryLabel,
+  },
+  contextRow: {
+    appearance: 'none',
+    borderWidth: 0,
+    backgroundColor: 'transparent',
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[1.5],
+    width: '100%',
+    paddingBlock: 5,
+    paddingInline: space[2],
+    borderRadius: radius.small,
+    cursor: 'pointer',
+    fontFamily: 'inherit',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: colors.label,
+    textAlign: 'start',
+    minWidth: 0,
+    ':hover': {
+      backgroundColor: colors.secondaryBackground,
+    },
+  },
+  contextRowSelected: {
+    backgroundColor: colors.secondaryBackground,
+    fontWeight: 500,
+  },
+  contextRowMuted: {
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    color: colors.secondaryLabel,
+  },
+  contextRowTitle: {
+    flex: 1,
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  contextRowTime: {
+    flexShrink: 0,
+    fontVariantNumeric: 'tabular-nums',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    color: colors.tertiaryLabel,
+  },
+  dot: {
+    width: 6,
+    height: 6,
+    borderRadius: radius.full,
+    flexShrink: 0,
+    backgroundColor: colors.tertiaryLabel,
+  },
+  dotBlocking: {
+    backgroundColor: colors.warning,
+  },
+  dotWorking: {
+    backgroundColor: colors.accent,
+  },
+  subGroupList: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 1,
+    paddingLeft: space[2],
+  },
 });
+
+function formatCompactAge(timestampMs: number | undefined, nowMs: number): string {
+  if (!timestampMs || !Number.isFinite(timestampMs)) return '';
+  const sec = Math.max(0, Math.floor((nowMs - timestampMs) / 1000));
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `${hr}h`;
+  return `${Math.floor(hr / 24)}d`;
+}
+
+function startOfTodayMs(nowMs: number): number {
+  const d = new Date(nowMs);
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
+}
+
+function BotSidebarContextSections({
+  botId,
+  conversations,
+  onSelectBot,
+  onOpenConversation,
+}: {
+  readonly botId: BotId;
+  readonly conversations: readonly BotNavigationConversation[];
+  readonly onSelectBot: (botId: string) => void;
+  readonly onOpenConversation: (botId: string, sessionId: string) => void;
+}) {
+  const { t } = useTranslation();
+  const nowMs = useStableNow().getTime();
+  const { cards } = useBotInboxCards({ enabled: true });
+  const [deckSelection, setDeckSelection] = useAtom(botNeedsYouDeckSelectionAtom);
+  const [needsYouOpen, setNeedsYouOpen] = useState(true);
+  const [sessionsOpen, setSessionsOpen] = useState(true);
+  const [doneOpen, setDoneOpen] = useState(false);
+
+  const inboxBuckets = useMemo(() => {
+    const mine = Object.values(cards).filter((c) => c.botId === botId);
+    const todayStart = startOfTodayMs(nowMs);
+    return {
+      active: sortBotInboxCards(mine.filter((c) => c.status === 'active')),
+      held: sortBotInboxCards(mine.filter((c) => c.status === 'snoozed' && c.automaticallyHeld)),
+      snoozed: sortBotInboxCards(
+        mine.filter((c) => c.status === 'snoozed' && !c.automaticallyHeld)
+      ),
+      resolved: mine
+        .filter(
+          (c) =>
+            (c.status === 'resolved' || c.status === 'closed') &&
+            (c.resolvedAt ?? c.updatedAt) >= todayStart
+        )
+        .sort((a, b) => (b.resolvedAt ?? b.updatedAt) - (a.resolvedAt ?? a.updatedAt)),
+    };
+  }, [botId, cards, nowMs]);
+
+  const activeConversations = useMemo(
+    () => conversations.filter((c) => c.bucket === 'needsYou' || c.bucket === 'working'),
+    [conversations]
+  );
+  const doneConversations = useMemo(
+    () => conversations.filter((c) => c.bucket === 'accepted'),
+    [conversations]
+  );
+
+  const openDeckBucket = (bucket: 'active' | 'held' | 'snoozed' | 'resolved', cardId: string) => {
+    setDeckSelection({ botId, bucket, cardId });
+    onSelectBot(botId);
+  };
+
+  return (
+    <>
+      <div {...stylex.props(styles.divider)} />
+      <section
+        aria-label={t('inbox.bot.needsYou', 'Needs you')}
+        data-bot-sidebar-section="needs-you"
+        {...stylex.props(styles.contextSection)}
+      >
+        <button
+          type="button"
+          aria-expanded={needsYouOpen}
+          onClick={() => setNeedsYouOpen((v) => !v)}
+          {...stylex.props(styles.sectionTrigger)}
+        >
+          <span>{t('inbox.bot.needsYou', 'Needs you')}</span>
+          {inboxBuckets.active.length > 0 ? (
+            <span {...stylex.props(styles.sectionCountAttention)}>
+              {inboxBuckets.active.length}
+            </span>
+          ) : null}
+          {needsYouOpen ? (
+            <ChevronDown size={12} aria-hidden="true" />
+          ) : (
+            <ChevronRight size={12} aria-hidden="true" />
+          )}
+        </button>
+
+        {needsYouOpen ? (
+          <>
+            {inboxBuckets.active.length === 0 ? (
+              <div {...stylex.props(styles.sectionEmpty)}>
+                {t('inbox.bot.nothingWaiting', 'Nothing waiting on you')}
+              </div>
+            ) : (
+              inboxBuckets.active.map((card) => {
+                const isSelected =
+                  deckSelection?.botId === botId &&
+                  deckSelection.bucket === 'active' &&
+                  deckSelection.cardId === card.id;
+                return (
+                  <button
+                    key={card.id}
+                    type="button"
+                    data-bot-sidebar-inbox-card={card.id}
+                    onClick={() => openDeckBucket('active', card.id)}
+                    {...stylex.props(styles.contextRow, isSelected && styles.contextRowSelected)}
+                  >
+                    <span
+                      aria-hidden="true"
+                      {...stylex.props(styles.dot, card.isBlocking && styles.dotBlocking)}
+                    />
+                    <span {...stylex.props(styles.contextRowTitle)} title={card.title}>
+                      {card.title}
+                    </span>
+                    <span {...stylex.props(styles.contextRowTime)}>
+                      {formatCompactAge(card.engagedAt ?? card.updatedAt, nowMs)}
+                    </span>
+                  </button>
+                );
+              })
+            )}
+
+            {inboxBuckets.held.length > 0 ? (
+              <button
+                type="button"
+                data-bot-sidebar-inbox-bucket="held"
+                onClick={() => openDeckBucket('held', inboxBuckets.held[0]!.id)}
+                {...stylex.props(styles.contextRow, styles.contextRowMuted)}
+              >
+                <span>{t('inbox.bot.onHold', 'On hold')}</span>
+                <span {...stylex.props(styles.sectionCount)}>{inboxBuckets.held.length}</span>
+              </button>
+            ) : null}
+
+            {inboxBuckets.snoozed.length > 0 ? (
+              <button
+                type="button"
+                data-bot-sidebar-inbox-bucket="snoozed"
+                onClick={() => openDeckBucket('snoozed', inboxBuckets.snoozed[0]!.id)}
+                {...stylex.props(styles.contextRow, styles.contextRowMuted)}
+              >
+                <span>{t('inbox.bot.snoozed', 'Snoozed')}</span>
+                <span {...stylex.props(styles.sectionCount)}>{inboxBuckets.snoozed.length}</span>
+              </button>
+            ) : null}
+
+            {inboxBuckets.resolved.length > 0 ? (
+              <button
+                type="button"
+                data-bot-sidebar-inbox-bucket="resolved"
+                onClick={() => openDeckBucket('resolved', inboxBuckets.resolved[0]!.id)}
+                {...stylex.props(styles.contextRow, styles.contextRowMuted)}
+              >
+                <span>{t('inbox.bot.resolvedToday', 'Resolved today')}</span>
+                <span {...stylex.props(styles.sectionCount)}>{inboxBuckets.resolved.length}</span>
+              </button>
+            ) : null}
+          </>
+        ) : null}
+      </section>
+
+      <section
+        aria-label={t('bot.sidebar.sessions', 'Sessions')}
+        data-bot-sidebar-section="sessions"
+        {...stylex.props(styles.contextSection)}
+      >
+        <button
+          type="button"
+          aria-expanded={sessionsOpen}
+          onClick={() => setSessionsOpen((v) => !v)}
+          {...stylex.props(styles.sectionTrigger)}
+        >
+          <span>{t('bot.sidebar.sessions', 'Sessions')}</span>
+          {sessionsOpen ? (
+            <ChevronDown size={12} aria-hidden="true" />
+          ) : (
+            <ChevronRight size={12} aria-hidden="true" />
+          )}
+        </button>
+
+        {sessionsOpen ? (
+          <>
+            {activeConversations.length === 0 && doneConversations.length === 0 ? (
+              <div {...stylex.props(styles.sectionEmpty)}>
+                {t('bot.sidebar.noSessions', 'No delegated sessions yet')}
+              </div>
+            ) : null}
+
+            {activeConversations.map((conv) => (
+              <button
+                key={conv.id}
+                type="button"
+                data-bot-sidebar-session={conv.id}
+                onClick={() => onOpenConversation(botId, conv.id)}
+                {...stylex.props(styles.contextRow)}
+              >
+                <span
+                  aria-hidden="true"
+                  {...stylex.props(
+                    styles.dot,
+                    conv.bucket === 'needsYou' && styles.dotBlocking,
+                    conv.bucket === 'working' && styles.dotWorking
+                  )}
+                />
+                <span {...stylex.props(styles.contextRowTitle)} title={conv.title}>
+                  {conv.title}
+                </span>
+                {conv.latestMessageAt ? (
+                  <span {...stylex.props(styles.contextRowTime)}>
+                    {formatCompactAge(conv.latestMessageAt, nowMs)}
+                  </span>
+                ) : null}
+              </button>
+            ))}
+
+            {doneConversations.length > 0 ? (
+              <>
+                <button
+                  type="button"
+                  aria-expanded={doneOpen}
+                  data-bot-sidebar-sessions-done-toggle=""
+                  onClick={() => setDoneOpen((v) => !v)}
+                  {...stylex.props(styles.contextRow, styles.contextRowMuted)}
+                >
+                  {doneOpen ? (
+                    <ChevronDown size={12} aria-hidden="true" />
+                  ) : (
+                    <ChevronRight size={12} aria-hidden="true" />
+                  )}
+                  <Flag size={12} aria-hidden="true" />
+                  <span {...stylex.props(styles.contextRowTitle)}>
+                    {t('bot.board.done', 'Done')}
+                  </span>
+                  <span {...stylex.props(styles.sectionCount)}>{doneConversations.length}</span>
+                </button>
+                {doneOpen ? (
+                  <div {...stylex.props(styles.subGroupList)}>
+                    {doneConversations.map((conv) => (
+                      <button
+                        key={conv.id}
+                        type="button"
+                        data-bot-sidebar-session={conv.id}
+                        onClick={() => onOpenConversation(botId, conv.id)}
+                        {...stylex.props(styles.contextRow)}
+                      >
+                        <span aria-hidden="true" {...stylex.props(styles.dot)} />
+                        <span {...stylex.props(styles.contextRowTitle)} title={conv.title}>
+                          {conv.title}
+                        </span>
+                        {conv.latestMessageAt ? (
+                          <span {...stylex.props(styles.contextRowTime)}>
+                            {formatCompactAge(conv.latestMessageAt, nowMs)}
+                          </span>
+                        ) : null}
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+              </>
+            ) : null}
+          </>
+        ) : null}
+      </section>
+    </>
+  );
+}
 
 const EMPTY_SET: ReadonlySet<string> = new Set();
 
@@ -381,6 +772,18 @@ export function BotChatsHost({
   const hasGroupChats = botChats.chats.length > 0;
   const effectiveSelectedChatId =
     selectedChatId ?? (selectedBotId ? `main:${selectedBotId}` : null);
+  const allNavItems = useMemo(
+    () =>
+      [primary, ...personal, ...team].filter((item): item is BotNavigationItem => Boolean(item)),
+    [personal, primary, team]
+  );
+  const activeNavItem = useMemo(
+    () =>
+      (selectedBotId ? allNavItems.find((item) => item.id === selectedBotId) : undefined) ??
+      allNavItems[0] ??
+      null,
+    [allNavItems, selectedBotId]
+  );
 
   return (
     <div {...stylex.props(styles.root)} data-bot-chats-host={botChats.layout}>
@@ -486,6 +889,14 @@ export function BotChatsHost({
             onCreatePrimary={onCreatePrimary}
             onCreateBot={onCreateBot}
           />
+          {activeNavItem ? (
+            <BotSidebarContextSections
+              botId={activeNavItem.id as BotId}
+              conversations={activeNavItem.conversations}
+              onSelectBot={onSelectBot}
+              onOpenConversation={onOpenConversation}
+            />
+          ) : null}
           {hasGroupChats ? (
             <>
               <div {...stylex.props(styles.divider)} />

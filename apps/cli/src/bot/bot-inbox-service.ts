@@ -49,6 +49,7 @@ import type { Logger } from '@/utils/logger';
 import {
   patchSessionBotMarkerFresh,
   readBotInboxCardsFromRepo,
+  readVerifiedWorkspaceBotByIdStrict,
   upsertBotInboxCardInRepo,
   upsertBotWatchedPrInRepo,
   withBotInboxFlockWrite,
@@ -175,19 +176,93 @@ export class BotInboxService {
     sourceSessionId: SessionId;
     sourceTurnId?: string;
     botId: string;
+    isChildCaller: boolean;
   } {
     const metaOwner = context.meta.userId?.trim();
     if (metaOwner && metaOwner !== this.deps.userId) {
       throw new Error('lody_bot_inbox is only available on the Bot owner daemon');
     }
-    const botId = context.bot?.id ?? readSessionBotId(context.meta);
-    if (!botId) throw new Error('lody_bot_inbox requires a Bot session');
+    const isBot = isBotSession(context.meta);
+    const botId =
+      context.bot?.id ??
+      readSessionBotId(context.meta) ??
+      (!isBot ? context.meta.openedByBotId?.trim() : undefined);
+    if (!botId) throw new Error('lody_bot_inbox requires a Bot or Bot-child session');
+    if (!isBot) {
+      return {
+        sourceSessionId: context.sessionId,
+        sourceTurnId: context.turnId,
+        botId,
+        isChildCaller: true,
+      };
+    }
     const contextKind = readSessionBotContextKind(context.meta);
     const activeSessionId = context.bot?.activeSessionId;
     const sourceSessionId =
       contextKind === 'chat' ? context.sessionId : (activeSessionId ?? context.sessionId);
     const sourceTurnId = sourceSessionId === context.sessionId ? context.turnId : undefined;
-    return { sourceSessionId, sourceTurnId, botId };
+    return { sourceSessionId, sourceTurnId, botId, isChildCaller: false };
+  }
+
+  private async echoChildInboxWriteToParentBot(args: {
+    readonly action: Exclude<BotInboxManageRequest['action'], 'list'>;
+    readonly card: BotInboxCardDoc;
+    readonly context: BotInboxManageContext;
+    readonly botId: string;
+    readonly now: number;
+  }): Promise<void> {
+    try {
+      let parentSessionId = args.context.bot?.activeSessionId;
+      if (!parentSessionId) {
+        const read = await readVerifiedWorkspaceBotByIdStrict(
+          this.deps.manager.repo,
+          this.deps.workspaceId,
+          args.botId as BotId
+        );
+        if (read.status === 'ok' && !read.bot.isArchived) {
+          parentSessionId = read.bot.activeSessionId;
+        }
+      }
+      if (!parentSessionId || parentSessionId === args.context.sessionId) return;
+      const parentMeta = await this.readSessionMeta(parentSessionId);
+      if (!parentMeta || !isBotSession(parentMeta)) return;
+      const owner = parentMeta.userId?.trim();
+      if (owner && owner !== this.deps.userId) return;
+      const childTitle = args.context.meta.title?.trim() || 'Child session';
+      const subjectUrl =
+        args.card.subject?.kind === 'pr' ||
+        args.card.subject?.kind === 'doc' ||
+        args.card.subject?.kind === 'preview'
+          ? args.card.subject.url
+          : undefined;
+      const lines = [
+        `[Inbox child update: child "${childTitle}" (${args.context.sessionId}) performed "${args.action}" on card "${args.card.title}" (id: ${args.card.id})]`,
+        `kind: ${args.card.kind} | status: ${args.card.status}${subjectUrl ? ` | url: ${subjectUrl}` : ''}`,
+      ];
+      if (args.card.summary?.trim()) {
+        lines.push(`summary: ${args.card.summary.trim()}`);
+      }
+      await enqueueBotSessionTurn({
+        manager: this.deps.manager,
+        workspaceId: this.deps.workspaceId,
+        sessionId: parentSessionId,
+        machineId: this.deps.machineId,
+        meta: parentMeta,
+        userId: this.deps.userId,
+        prompt: lines.join('\n'),
+        operationId: `botInboxChildEcho:${args.card.id}:${args.action}:${args.now}`,
+        author: { v: 1, kind: 'system' },
+        now: args.now,
+        enqueueSessionCheck: this.deps.enqueueSessionCheck,
+      });
+      await patchSessionBotMarkerFresh(this.deps.manager, parentSessionId, (current) =>
+        current.turnState === 'sleeping' ? { turnState: 'working' } : null
+      );
+    } catch (error) {
+      this.deps.logger.debug(
+        `[bot-inbox] skipped child-write parent echo for ${args.card.id}: ${formatErrorMessage(error)}`
+      );
+    }
   }
 
   async manage(
@@ -195,7 +270,7 @@ export class BotInboxService {
     context: BotInboxManageContext
   ): Promise<BotInboxManageResult> {
     const now = this.now();
-    const { sourceSessionId, sourceTurnId, botId } = this.resolveContext(context);
+    const { sourceSessionId, sourceTurnId, botId, isChildCaller } = this.resolveContext(context);
     switch (input.action) {
       case 'list': {
         const state = input.state ?? 'open';
@@ -319,6 +394,15 @@ export class BotInboxService {
             return card;
           }
         );
+        if (isChildCaller) {
+          await this.echoChildInboxWriteToParentBot({
+            action: 'create',
+            card: saved,
+            context,
+            botId,
+            now,
+          });
+        }
         return { item: saved };
       }
       case 'update': {
@@ -354,6 +438,15 @@ export class BotInboxService {
             );
           }
         );
+        if (isChildCaller) {
+          await this.echoChildInboxWriteToParentBot({
+            action: 'update',
+            card: saved,
+            context,
+            botId,
+            now,
+          });
+        }
         return { item: saved };
       }
       case 'adjust': {
@@ -391,6 +484,15 @@ export class BotInboxService {
             return applyAgentInboxMutation(latest, patch, now);
           }
         );
+        if (isChildCaller) {
+          await this.echoChildInboxWriteToParentBot({
+            action: 'adjust',
+            card: saved,
+            context,
+            botId,
+            now,
+          });
+        }
         return { item: saved };
       }
       case 'snooze': {
@@ -416,6 +518,15 @@ export class BotInboxService {
             return applyAgentInboxMutation(latest, { status: 'snoozed', snoozeUntil: until }, now);
           }
         );
+        if (isChildCaller) {
+          await this.echoChildInboxWriteToParentBot({
+            action: 'snooze',
+            card: saved,
+            context,
+            botId,
+            now,
+          });
+        }
         return { item: saved };
       }
       case 'close': {
@@ -434,6 +545,15 @@ export class BotInboxService {
             return applyAgentInboxMutation(latest, { close: { reason } }, now);
           }
         );
+        if (isChildCaller) {
+          await this.echoChildInboxWriteToParentBot({
+            action: 'close',
+            card: saved,
+            context,
+            botId,
+            now,
+          });
+        }
         return { item: saved };
       }
     }
@@ -450,8 +570,20 @@ export class BotInboxService {
     promptLines: readonly string[],
     operationId: string
   ): Promise<void> {
-    const targetSessionId = card.sourceSessionId as SessionId;
-    const targetMeta = await this.readSessionMeta(targetSessionId);
+    let targetSessionId = card.sourceSessionId as SessionId;
+    let targetMeta = await this.readSessionMeta(targetSessionId);
+    if (!targetMeta || !isBotSession(targetMeta)) {
+      // Cards created by a child session resolve back to the owning Bot's active conversation.
+      const read = await readVerifiedWorkspaceBotByIdStrict(
+        this.deps.manager.repo,
+        this.deps.workspaceId,
+        card.botId as BotId
+      );
+      if (read.status === 'ok' && !read.bot.isArchived && read.bot.activeSessionId) {
+        targetSessionId = read.bot.activeSessionId;
+        targetMeta = await this.readSessionMeta(targetSessionId);
+      }
+    }
     if (!targetMeta) throw new Error('Inbox source session is unavailable');
     if (!isBotSession(targetMeta)) throw new Error('Inbox source session is not a Bot session');
     const owner = targetMeta.userId?.trim();

@@ -60,6 +60,9 @@ const BACKGROUND_BOT_TOOLS: ReadonlySet<string> = new Set([
   BOT_PROMISE_TOOL_NAME,
 ]);
 
+/** Child execution sessions started by a Bot act on the Bot's Inbox; writes echo to the parent Bot. */
+const BOT_CHILD_TOOLS: ReadonlySet<string> = new Set([BOT_INBOX_TOOL_NAME]);
+
 const MEMBER_BOT_TOOLS: ReadonlySet<string> = new Set([
   BOT_SEND_MESSAGE_TOOL_NAME,
   BOT_STOP_TOOL_NAME,
@@ -109,7 +112,7 @@ export function isToolAllowedForBotExposure(exposure: BotToolsExposure, toolName
     return COLLAB_REQUEST_ALLOWED_MCP_TOOLS.has(toolName);
   }
   if (isMemoryToolName(toolName)) {
-    return exposure !== 'none';
+    return exposure !== 'none' && exposure !== 'bot_child';
   }
   if (!toolName.startsWith(BOT_TOOL_PREFIX)) {
     return true;
@@ -117,6 +120,8 @@ export function isToolAllowedForBotExposure(exposure: BotToolsExposure, toolName
   switch (exposure) {
     case 'none':
       return false;
+    case 'bot_child':
+      return BOT_CHILD_TOOLS.has(toolName);
     case 'trigger':
     case 'channel':
       return BACKGROUND_BOT_TOOLS.has(toolName);
@@ -139,11 +144,26 @@ export function isToolAllowedForBotExposure(exposure: BotToolsExposure, toolName
  * because it is strictly narrower than `'none'`.
  */
 export function resolveBotToolsExposureForSession(
-  meta: Pick<SessionMeta, 'id' | 'userId' | 'bot'> | null | undefined,
+  meta: Pick<SessionMeta, 'id' | 'userId' | 'bot' | 'openedByBotId'> | null | undefined,
   bot: VerifiedWorkspaceBot | null | undefined,
   userId?: string | null
 ): BotToolsExposure {
-  if (!meta || readSessionBotKind(meta) !== 'v1') return 'none';
+  if (!meta) return 'none';
+  if (readSessionBotKind(meta) !== 'v1') {
+    const openedByBotId = meta.openedByBotId?.trim();
+    if (!openedByBotId || !bot || bot.isArchived || bot.id !== openedByBotId) {
+      return 'none';
+    }
+    const effectiveUserId = userId?.trim() || meta.userId?.trim() || undefined;
+    if (!effectiveUserId || bot.ownerUserId !== effectiveUserId) {
+      return 'none';
+    }
+    const metaUserId = meta.userId?.trim();
+    if (metaUserId && metaUserId !== bot.ownerUserId) {
+      return 'none';
+    }
+    return 'bot_child';
+  }
   const contextKind = readSessionBotContextKind(meta);
   if (contextKind === 'collab_request') return 'collab_request';
 

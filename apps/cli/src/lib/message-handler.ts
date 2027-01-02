@@ -9566,6 +9566,7 @@ export class MessageHandler {
           resolveUserDisplayName: (userId) => this.sessionUserResolver.resolveDisplayName(userId),
           ...(this.botRuntime.getTriggers() ? { botTriggers: this.botRuntime.getTriggers() } : {}),
           botTurnControl: this.botTurnController,
+          enqueueSessionCheck: (sessionId) => this.enqueueSessionCheck(sessionId),
           memoryRepos: this.memoryRepos,
           readSessionMemoryBinding: (sessionId) =>
             this.sessionManager.getSession(sessionId)?.getMemoryBinding?.(),
@@ -9597,6 +9598,7 @@ export class MessageHandler {
           resolveUserDisplayName: (userId) => this.sessionUserResolver.resolveDisplayName(userId),
           ...(this.botRuntime.getTriggers() ? { botTriggers: this.botRuntime.getTriggers() } : {}),
           botTurnControl: this.botTurnController,
+          enqueueSessionCheck: (sessionId) => this.enqueueSessionCheck(sessionId),
           memoryRepos: this.memoryRepos,
           readSessionMemoryBinding: (sessionId) =>
             this.sessionManager.getSession(sessionId)?.getMemoryBinding?.(),

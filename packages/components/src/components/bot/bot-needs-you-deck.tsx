@@ -17,7 +17,7 @@ import { Dialog } from '@lody/ui/dialog';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { AnimatePresence, motion, type Transition } from 'framer-motion';
-import { useAtomValue } from 'jotai';
+import { atom, useAtom, useAtomValue } from 'jotai';
 import {
   AlertCircle,
   CheckCircle2,
@@ -1158,6 +1158,15 @@ function DeckPrSubjectCard({
   );
 }
 
+export type BotNeedsYouDeckSelection = {
+  readonly botId: BotId;
+  readonly bucket: DeckBucket;
+  readonly cardId: string;
+};
+
+/** Shared deck selection so sidebar Needs-you rows can focus any card in the floating deck. */
+export const botNeedsYouDeckSelectionAtom = atom<BotNeedsYouDeckSelection | null>(null);
+
 export interface BotDeckPreviewTarget {
   readonly sessionId: SessionId;
   readonly previewKind: 'web' | 'ios_simulator';
@@ -1234,7 +1243,17 @@ export function BotNeedsYouDeck({
   const { cards } = useBotInboxCards({ enabled: true });
   const sendBotCollabAction = useSendBotCollabAction();
 
-  const [selection, setSelection] = useState<{ bucket: DeckBucket; cardId: string } | null>(null);
+  const [globalSelection, setGlobalSelection] = useAtom(botNeedsYouDeckSelectionAtom);
+  const selection =
+    globalSelection && globalSelection.botId === botId
+      ? { bucket: globalSelection.bucket, cardId: globalSelection.cardId }
+      : null;
+  const setSelection = useCallback(
+    (next: { bucket: DeckBucket; cardId: string } | null) => {
+      setGlobalSelection(next ? { botId, bucket: next.bucket, cardId: next.cardId } : null);
+    },
+    [botId, setGlobalSelection]
+  );
   const [holdPeeking, setHoldPeeking] = useState(false);
   const [decisionSelection, setDecisionSelection] = useState<Record<string, string>>({});
   const [mergeMethodByCard, setMergeMethodByCard] = useState<Record<string, GitHubMergeMethod>>({});
@@ -1280,7 +1299,7 @@ export function BotNeedsYouDeck({
     setError(null);
     setRetryFn(null);
     setDocPreviewOpen(false);
-  }, []);
+  }, [setSelection]);
 
   useEffect(() => {
     if (!selection || currentIndex >= 0) return;
@@ -1291,7 +1310,7 @@ export function BotNeedsYouDeck({
       setSelection(null);
       setHoldPeeking(false);
     }
-  }, [buckets, currentIndex, selection]);
+  }, [buckets, currentIndex, selection, setSelection]);
 
   useEffect(() => {
     if (!isExpanded) return;

@@ -25,6 +25,7 @@ export type BotNavigationConversation = {
   readonly id: string;
   readonly title: string;
   readonly bucket: BotTaskBoardBucket;
+  readonly latestMessageAt?: number;
 };
 
 export type BotNavigationItem = {

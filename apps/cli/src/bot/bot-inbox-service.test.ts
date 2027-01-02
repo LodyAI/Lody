@@ -8,6 +8,7 @@ import {
   writeBotInboxCardToFlock,
   writeWorkspaceBotToFlock,
   normalizeBotInboxCardDoc,
+  verifyWorkspaceBot,
   type MachineId,
   type SessionId,
   type SessionMeta,
@@ -18,7 +19,7 @@ import { SessionDocument, type LoroDocumentManager } from '@/lib/loro/doc';
 import type { Logger } from '@/utils/logger';
 import { composeTestSessionDoc } from '../../tests/session-doc-fixture';
 import { BotInboxService } from './bot-inbox-service';
-import { isToolAllowedForBotExposure } from './bot-tools-policy';
+import { isToolAllowedForBotExposure, resolveBotToolsExposureForSession } from './bot-tools-policy';
 import { resolveBotInboxAttachmentInputs } from '@/mcp/bot-tools';
 
 const noop = () => {};
@@ -668,5 +669,96 @@ describe('BotInboxService', () => {
         readDelegatedTurn: async () => undefined,
       })
     ).rejects.toThrow(/Unsupported attachment URL or scheme/i);
+  });
+
+  it('exposes only lody_bot_inbox to Bot child sessions, echoes child writes to the parent Bot, and wakes the parent Bot on human resolution', async () => {
+    const now = { value: 10_000 };
+    const h = await createHarness(now);
+    const { flock: wsFlock } = await h.repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+    const rawBot: WorkspaceBot = {
+      v: WORKSPACE_BOT_VERSION,
+      id: botId,
+      kind: 'primary',
+      ownerUserId: 'alice',
+      visibility: 'private',
+      name: 'Alice Bot',
+      activeSessionId: sessionId,
+      machineId,
+      createdAt: 100,
+      updatedAt: 100,
+      revision: 1,
+    };
+    writeWorkspaceBotToFlock(wsFlock, rawBot);
+    const verifiedBot = verifyWorkspaceBot(rawBot, workspaceId)!;
+
+    const childSessionId = 'sess-child-inbox-writer' as SessionId;
+    const childMeta: SessionMeta = {
+      id: childSessionId,
+      machineId,
+      userId: 'alice',
+      title: 'Implement dark mode settings',
+      openedByBotId: botId,
+      createdAt: '2026-12-20T00:00:00.000Z',
+      cliType: 'builtin',
+      agentType: 'sorbet',
+    };
+    await h.repo.upsertDocMeta(getSessionRoomId(childSessionId), childMeta as never);
+
+    // Policy: Bot child gets 'bot_child' with lody_bot_inbox only (no send_message, stop, memory).
+    expect(resolveBotToolsExposureForSession(childMeta, verifiedBot, 'alice')).toBe('bot_child');
+    expect(resolveBotToolsExposureForSession(childMeta, verifiedBot, 'bob')).toBe('none');
+    expect(
+      resolveBotToolsExposureForSession(childMeta, { ...verifiedBot, isArchived: true }, 'alice')
+    ).toBe('none');
+    expect(isToolAllowedForBotExposure('bot_child', 'lody_bot_inbox')).toBe(true);
+    expect(isToolAllowedForBotExposure('bot_child', 'lody_bot_send_message')).toBe(false);
+    expect(isToolAllowedForBotExposure('bot_child', 'lody_bot_stop')).toBe(false);
+    expect(isToolAllowedForBotExposure('bot_child', 'lody_memory_read')).toBe(false);
+
+    // Child creates a decision card directly on its owning Bot's Inbox -> echoed to parent Bot as system wake.
+    const created = await h.service.manage(
+      {
+        action: 'create',
+        kind: 'decision',
+        title: 'Pick default dark theme',
+        summary: 'Choose whether to follow system theme by default.',
+        options: [
+          { id: 'system', label: 'Follow system', recommended: true },
+          { id: 'dark', label: 'Always dark' },
+        ],
+      },
+      { sessionId: childSessionId, meta: childMeta, bot: verifiedBot }
+    );
+    expect(created.item).toMatchObject({
+      botId,
+      sourceSessionId: childSessionId,
+      status: 'active',
+      title: 'Pick default dark theme',
+    });
+
+    const queueAfterCreate = await h.readQueue();
+    expect(queueAfterCreate).toHaveLength(1);
+    expect(queueAfterCreate[0]).toMatchObject({
+      operationId: `botInboxChildEcho:${created.item!.id}:create:10000`,
+      author: { v: 1, kind: 'system' },
+    });
+    expect(queueAfterCreate[0]?.task).toContain('[Inbox child update:');
+    expect(queueAfterCreate[0]?.task).toContain('Implement dark mode settings');
+
+    // Human answers the child-created decision card -> wakes the parent Bot (never fails on child session).
+    now.value = 11_000;
+    const resolved = await h.service.handleAction(sessionId, {
+      kind: 'resolve',
+      cardId: created.item!.id,
+      optionId: 'system',
+    });
+    expect(resolved.ok).toBe(true);
+    expect(resolved.card?.status).toBe('resolved');
+    const queueAfterResolve = await h.readQueue();
+    expect(queueAfterResolve).toHaveLength(2);
+    expect(queueAfterResolve[1]).toMatchObject({
+      operationId: `botInboxResolve:${created.item!.id}`,
+      author: { v: 1, kind: 'system' },
+    });
   });
 });

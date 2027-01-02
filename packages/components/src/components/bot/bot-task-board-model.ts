@@ -349,16 +349,16 @@ export function hasMultiplePullRequestRepos(
 }
 
 /**
- * Task states, in the order the user should look at them. "Needs you" is a
- * pending permission or question, or an input that failed to send. A finished
- * task waits for the user's review ("To review") until the user accepts it; new
- * activity after acceptance sends it back to review.
+ * Objective session states for Bot child sessions:
+ * - `needsYou`: pending permission, question, or failed send
+ * - `working`: actively running or sending
+ * - `accepted`: finished / idle / archived ("Done" — no manual "To review" acceptance gate)
+ * `review` is retained in the union for schema compatibility only and stays empty.
  */
 export type BotTaskBoardBucket = 'needsYou' | 'working' | 'review' | 'accepted';
 export const BOT_TASK_BOARD_BUCKETS: readonly BotTaskBoardBucket[] = [
   'needsYou',
   'working',
-  'review',
   'accepted',
 ];
 
@@ -651,18 +651,6 @@ function isSessionBackedWorkItemIgnored(
   return typeof workItemDoc?.archivedAt === 'number' && workItemDoc.archivedAt >= latestMessageAt;
 }
 
-/** Accepted only while nothing happened in the task after the user or Bot settled it. */
-function isBotTaskAccepted(
-  session: Pick<SessionMeta, 'botTaskAcceptedAt' | 'settledAt'>,
-  latestMessageAt: number
-): boolean {
-  const acceptedAt = Math.max(
-    typeof session.botTaskAcceptedAt === 'number' ? session.botTaskAcceptedAt : -Infinity,
-    typeof session.settledAt === 'number' ? session.settledAt : -Infinity
-  );
-  return Number.isFinite(acceptedAt) && acceptedAt >= latestMessageAt;
-}
-
 export function resolveOwnerSessionForPullRequest(
   row: Pick<BotTaskBoardRow, 'session'> & Partial<Pick<BotTaskBoardRow, 'members'>>,
   prUrl: string
@@ -740,9 +728,7 @@ export function buildBotTaskBoard(options: {
         ? 'needsYou'
         : activity.isWorking || sendState === 'sending'
           ? 'working'
-          : isBotTaskAccepted(session, activity.latestMessageAt)
-            ? 'accepted'
-            : 'review';
+          : 'accepted';
     const memberPullRequests = resolveOrderedSessionPullRequests(session);
     const liveStatus = options.liveSessionStatuses.get(session.id) ?? null;
     const memberOrigin = resolveBotTaskOrigin(session, {
@@ -791,11 +777,13 @@ export function buildBotTaskBoard(options: {
       lead.liveStatus ??
       null;
 
-    const { bucket, stage } = deriveBotWorkItemState({
+    const derived = deriveBotWorkItemState({
       workItemDoc,
       memberBuckets: members.map((m) => m.bucket),
       latestMessageAt,
     });
+    const bucket: BotTaskBoardBucket = derived.bucket === 'review' ? 'accepted' : derived.bucket;
+    const stage = derived.bucket === 'review' ? 'done' : derived.stage;
 
     const pullRequests: SessionPullRequestView[] = [];
     const seenPrUrls = new Set<string>();
@@ -847,11 +835,14 @@ export function buildBotTaskBoard(options: {
     if (membersByWorkItem.has(workItemId)) continue;
     const isIgnored = typeof workItemDoc.archivedAt === 'number';
     const latestMessageAt = Math.max(workItemDoc.updatedAt || 0, workItemDoc.createdAt || 0);
-    const { bucket, stage } = deriveBotWorkItemState({
+    const derivedStandalone = deriveBotWorkItemState({
       workItemDoc,
       memberBuckets: [],
       latestMessageAt,
     });
+    const bucket: BotTaskBoardBucket =
+      derivedStandalone.bucket === 'review' ? 'accepted' : derivedStandalone.bucket;
+    const stage = derivedStandalone.bucket === 'review' ? 'done' : derivedStandalone.stage;
     const targetList = isIgnored ? board.ignored : board[bucket];
     targetList.push({
       workItemId,

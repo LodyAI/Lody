@@ -39,6 +39,7 @@ export interface SessionCommandHost {
   resolveUserDisplayName?(userId: string): Promise<string | undefined>;
   botTriggers?: import('@/automations/connectors/service').BotTriggerService;
   botTurnControl?: import('@/bot/bot-turn-controller').BotTurnController;
+  enqueueSessionCheck?: (sessionId: SessionId) => void;
   memoryRepos?: import('@/memory').MemoryRepoService;
   readSessionMemoryBinding?: (sessionId: SessionId) => MemoryBinding | undefined;
   /** Defer settling until the active turn finishes writing `lastMessageAt`, if one is running. */
@@ -120,6 +121,7 @@ export interface DaemonWorkspace {
   resolveUserDisplayName?(userId: string): Promise<string | undefined>;
   botTriggers?: import('@/automations/connectors/service').BotTriggerService;
   botTurnControl?: import('@/bot/bot-turn-controller').BotTurnController;
+  enqueueSessionCheck?: (sessionId: SessionId) => void;
   memoryRepos?: import('@/memory').MemoryRepoService;
   readSessionMemoryBinding?: (sessionId: SessionId) => MemoryBinding | undefined;
   readAccess?(): DaemonWorkspaceAccess;
@@ -319,6 +321,12 @@ export const getDaemonWorkspace = (): DaemonWorkspace | undefined => {
       : {}),
     ...(environment.host.botTriggers ? { botTriggers: environment.host.botTriggers } : {}),
     ...(environment.host.botTurnControl ? { botTurnControl: environment.host.botTurnControl } : {}),
+    ...(environment.host.enqueueSessionCheck
+      ? {
+          enqueueSessionCheck: (sessionId: SessionId) =>
+            environment.host.enqueueSessionCheck?.(sessionId),
+        }
+      : {}),
     ...(environment.host.memoryRepos ? { memoryRepos: environment.host.memoryRepos } : {}),
     ...(environment.host.readSessionMemoryBinding
       ? {

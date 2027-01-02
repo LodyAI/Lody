@@ -220,8 +220,8 @@ const styles = stylex.create({
 const BUCKET_LABELS: Record<BotTaskBoardBucket, [key: string, fallback: string]> = {
   needsYou: ['bot.board.needsYou', 'Needs you'],
   working: ['bot.board.working', 'In progress'],
-  review: ['bot.board.review', 'To review'],
-  accepted: ['bot.board.accepted', 'Accepted'],
+  review: ['bot.board.done', 'Done'],
+  accepted: ['bot.board.done', 'Done'],
 };
 
 function Disclosure({ collapsed }: { collapsed: boolean }) {
@@ -1266,17 +1266,6 @@ export function BotTaskBoardView({
         const collapsed = collapsible && collapsedByBucket[bucket];
         // A tree also brings calmer tasks along; the count leaves them out.
         const ownRows = rows.filter((row) => row.bucket === bucket);
-        const acceptable = bucket === 'review' ? ownRows : [];
-        const acceptableSessionIds = onAcceptTasks
-          ? acceptable.flatMap((row) => row.members.map((member) => member.session.id))
-          : [];
-        const completable = onCompleteStandalone
-          ? acceptable.filter((row) => row.members.length === 0 && row.isStandalone)
-          : [];
-        const acceptAll = () => {
-          if (acceptableSessionIds.length > 0) onAcceptTasks?.(acceptableSessionIds);
-          for (const row of completable) onCompleteStandalone?.(row.workItemId);
-        };
         const headingContent = (
           <>
             {collapsible ? (
@@ -1310,18 +1299,6 @@ export function BotTaskBoardView({
                   headingContent
                 )}
               </h3>
-              {acceptable.length > 1 && acceptableSessionIds.length + completable.length > 0 ? (
-                <Button
-                  size="mini"
-                  variant="ghost"
-                  title={t('bot.board.acceptAndArchive', 'Accept & archive chats')}
-                  data-bot-task-board-accept-all=""
-                  onClick={acceptAll}
-                >
-                  <CheckCheck size={12} aria-hidden="true" />
-                  {t('bot.board.acceptAll', 'Accept all')}
-                </Button>
-              ) : null}
             </div>
             {collapsed ? null : (
               <BotTaskBoardList>

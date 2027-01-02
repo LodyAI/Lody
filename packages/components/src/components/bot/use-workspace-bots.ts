@@ -333,12 +333,13 @@ export function useWorkspaceBots({
       });
       byBot.set(
         botId,
-        (['needsYou', 'working', 'review', 'accepted'] as const).flatMap((bucket) =>
+        (['needsYou', 'working', 'accepted'] as const).flatMap((bucket) =>
           board[bucket].flatMap((row) =>
-            row.members.map(({ session }) => ({
+            row.members.map(({ session, latestMessageAt }) => ({
               id: session.id,
               title: session.title?.trim() || untitledSession,
               bucket,
+              latestMessageAt,
             }))
           )
         )

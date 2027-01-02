@@ -13,7 +13,7 @@ import {
   type SessionMeta,
   type VerifiedWorkspaceBot,
 } from '@lody/shared';
-import { readVerifiedWorkspaceBotForSessionStrict } from '@/bot/bot-catalog';
+import { readVerifiedWorkspaceBotForSessionOrChildStrict } from '@/bot/bot-catalog';
 import {
   isToolAllowedForBotExposure,
   resolveBotToolsExposureForSession,
@@ -66,8 +66,8 @@ export async function executeDaemonSessionTool(
     throw new Error('Requester Session does not belong to this machine');
   const meta = row.meta as SessionMeta;
   let verifiedBot: VerifiedWorkspaceBot | null = null;
-  if (isBotSession(meta)) {
-    const read = await readVerifiedWorkspaceBotForSessionStrict(
+  if (isBotSession(meta) || Boolean(meta.openedByBotId?.trim())) {
+    const read = await readVerifiedWorkspaceBotForSessionOrChildStrict(
       daemon.manager.repo,
       daemon.workspaceId,
       meta
@@ -88,7 +88,12 @@ export async function executeDaemonSessionTool(
   if (!handler) throw new Error(`Unsupported daemon Session tool: ${name}`);
   const activeTurnId = daemon.readActiveAssistantTurnId?.(context.sessionId);
   const turnControl =
-    exposure !== 'none' && exposure !== 'collab_request' ? daemon.botTurnControl : undefined;
+    isBotSession(meta) &&
+    exposure !== 'none' &&
+    exposure !== 'collab_request' &&
+    exposure !== 'bot_child'
+      ? daemon.botTurnControl
+      : undefined;
   if (turnControl && activeTurnId) {
     const gate = turnControl.checkToolGate(context.sessionId, activeTurnId, name, args);
     if (!gate.allow) {

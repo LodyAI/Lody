@@ -71,8 +71,8 @@ import {
 const STATE_LABELS: Record<BotTaskBoardBucket, [key: string, fallback: string]> = {
   needsYou: ['bot.board.needsYou', 'Needs you'],
   working: ['bot.board.working', 'In progress'],
-  review: ['bot.board.review', 'To review'],
-  accepted: ['bot.board.accepted', 'Accepted'],
+  review: ['bot.board.done', 'Done'],
+  accepted: ['bot.board.done', 'Done'],
 };
 
 const styles = stylex.create({

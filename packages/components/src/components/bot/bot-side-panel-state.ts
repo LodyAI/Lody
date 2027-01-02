@@ -64,7 +64,7 @@ export type BotSidePanelState = {
 
 const createBotSidePanelState = (conversationId: string): BotSidePanelState => ({
   conversationId,
-  open: true,
+  open: false,
   activeTabId: BOT_TASK_BOARD_PANEL_TAB_ID,
   threads: [],
   sessionIds: [],

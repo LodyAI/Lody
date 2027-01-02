@@ -120,6 +120,7 @@ const HIDDEN_BOT_SYNTHETIC_WAKE_PATTERNS: readonly RegExp[] = [
   /^<bot_handover>\r?\n/i,
   /^\[Inline question (?:answered|skipped): /i,
   /^\[Inbox card (?:answered|due): /i,
+  /^\[Inbox child update: /i,
 ];
 
 /**
