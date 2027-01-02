@@ -809,7 +809,7 @@ fn remote_download_stays_in_workspace_when_security_mode_is_unknown() {
             &json!({ "mode": "unknown" }),
         )
         .unwrap();
-    assert_eq!(code_for(&outside).1, "path_not_allowed");
+    assert_eq!(code_for(&outside).1, "invalid_path");
     assert_eq!(code_for(Path::new("inside.txt")).0, "ok");
 }
 
