@@ -2688,6 +2688,123 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
     expect(disabledGroup?.getAttribute('aria-disabled')).toBe('true');
   });
 
+  it('controls bash tweaks in TweaksPanel via plugins.json entry config and disables cleanly without sorbetPlugins', async () => {
+    const calls: Array<{ method: string; params: unknown }> = [];
+    let currentConfig: Record<string, unknown> = {
+      entries: {
+        'builtin:sorbet.bash-tweaks': {
+          config: { macosHomeGuard: true, preferBuiltinTools: true },
+        },
+      },
+    };
+    mounted.machine = machine({
+      id: machineId,
+      name: 'MyMac',
+      protocolCapabilities: {
+        sorbetRemoteRpc: 1,
+        sorbetCredentials: 2,
+        sorbetProviders: 3,
+        sorbetHostSettings: 4,
+        sorbetPlugins: 1,
+      },
+    });
+    store.set(activeWorkspaceRuntimeAtom, {
+      ...runtime,
+      workspaceId: 'remote-ws-tweaks',
+      requestLocalSorbetPlugins: (
+        _id: string,
+        request: { method: string; params: Record<string, unknown> }
+      ) => {
+        calls.push(request);
+        if (request.method === 'sorbet/plugins-entry-configure') {
+          const entryId = String(request.params.entryId);
+          currentConfig = {
+            entries: {
+              [entryId]: { config: request.params.config },
+            },
+          };
+          return Promise.resolve({
+            type: 'sorbet/plugins-entry-configure',
+            config: currentConfig,
+          });
+        }
+        return Promise.resolve({
+          type: 'sorbet/plugins-config-get',
+          config: currentConfig,
+        });
+      },
+    } as never);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Provider store={store}>
+            <SorbetBridge>
+              <Settings stage="settings" page="tweaks" onPage={() => {}} onPair={() => {}} />
+            </SorbetBridge>
+          </Provider>
+        </QueryClientProvider>
+      );
+    });
+    for (let turn = 0; turn < 10; turn += 1) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+
+    const switches = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="switch"]'));
+    expect(switches).toHaveLength(2);
+    expect(switches[0]?.getAttribute('aria-checked')).toBe('true');
+    expect(switches[1]?.getAttribute('aria-checked')).toBe('true');
+
+    await act(async () => switches[0]?.click());
+    expect(calls[calls.length - 1]).toEqual({
+      method: 'sorbet/plugins-entry-configure',
+      params: {
+        entryId: 'builtin:sorbet.bash-tweaks',
+        config: { macosHomeGuard: false, preferBuiltinTools: true },
+      },
+    });
+    expect(switches[0]?.getAttribute('aria-checked')).toBe('false');
+    expect(switches[1]?.getAttribute('aria-checked')).toBe('true');
+
+    await act(async () => switches[1]?.click());
+    expect(calls[calls.length - 1]).toEqual({
+      method: 'sorbet/plugins-entry-configure',
+      params: {
+        entryId: 'builtin:sorbet.bash-tweaks',
+        config: { macosHomeGuard: false, preferBuiltinTools: false },
+      },
+    });
+    expect(switches[1]?.getAttribute('aria-checked')).toBe('false');
+
+    // Legacy daemon without sorbetPlugins disables tweaks controls cleanly.
+    mounted.machine = machine({
+      id: machineId,
+      name: 'MyMac',
+      protocolCapabilities: {
+        sorbetRemoteRpc: 1,
+        sorbetHostSettings: 4,
+      },
+    });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Provider store={store}>
+            <SorbetBridge>
+              <Settings stage="settings" page="tweaks" onPage={() => {}} onPair={() => {}} />
+            </SorbetBridge>
+          </Provider>
+        </QueryClientProvider>
+      );
+    });
+    const disabledSwitches = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('[role="switch"]')
+    );
+    expect(disabledSwitches).toHaveLength(2);
+    expect(disabledSwitches.every((sw) => sw.disabled)).toBe(true);
+  });
+
   it('renders External & Pi plugins in PluginsPanel with diagnostics, toggles, discovery settings, and legacy fallback', async () => {
     const calls: Array<{ method: string; params: unknown }> = [];
     let piUserDiscovery = true;

@@ -142,6 +142,8 @@ export const sorbetQueryKeys = {
     ] as const,
   pluginsScan: (workspaceId: string, machineId: string) =>
     [...machineRpcKeys.machine(workspaceId, machineId), 'sorbet', 'plugins-scan'] as const,
+  pluginsConfig: (workspaceId: string, machineId: string) =>
+    [...machineRpcKeys.machine(workspaceId, machineId), 'sorbet', 'plugins-config'] as const,
   pluginsMutate: (workspaceId: string, machineId: string) =>
     [...machineRpcKeys.machine(workspaceId, machineId), 'sorbet', 'plugins', 'mutate'] as const,
   store: (workspaceId: string, machineId: string, configId: AgentConfigId) =>
@@ -865,5 +867,179 @@ export function useSorbetPluginsQuery(args: {
       configureEntry,
     }),
     [configureEntry, effectiveScan, rescan, rescanning, saving, status, supported, updateConfig]
+  );
+}
+
+function applySorbetPluginConfigMutation(
+  base: SorbetPluginsConfig,
+  mutation: SorbetPluginsMutation
+): SorbetPluginsConfig {
+  if (mutation.kind === 'update-config') {
+    return {
+      ...base,
+      ...mutation.patch,
+      ...(mutation.patch.discovery
+        ? { discovery: { ...base.discovery, ...mutation.patch.discovery } }
+        : {}),
+    };
+  }
+  const { entryId, enabled, config, clearConfig } = mutation.input;
+  const currentEntry = base.entries?.[entryId] ?? {};
+  const nextEntry = { ...currentEntry };
+  if (enabled === null) delete nextEntry.enabled;
+  else if (enabled !== undefined) nextEntry.enabled = enabled;
+  if (clearConfig) delete nextEntry.config;
+  else if (config !== undefined) nextEntry.config = config;
+  return {
+    ...base,
+    entries: {
+      ...base.entries,
+      [entryId]: nextEntry,
+    },
+  };
+}
+
+export function sorbetPluginsConfigQueryOptions(args: {
+  runtime: WorkspaceRuntime | null;
+  workspaceId: string;
+  machineId: MachineId | null;
+  enabled: boolean;
+}) {
+  const { runtime, workspaceId, machineId, enabled } = args;
+  return queryOptions<SorbetPluginsConfig>({
+    queryKey: sorbetQueryKeys.pluginsConfig(workspaceId, machineId ?? ''),
+    enabled: Boolean(enabled && runtime?.requestLocalSorbetPlugins && machineId),
+    queryFn: async () => {
+      if (!runtime?.requestLocalSorbetPlugins || !machineId) {
+        throw new Error('Sorbet plugins unavailable');
+      }
+      const result = await runtime.requestLocalSorbetPlugins(machineId, {
+        method: 'sorbet/plugins-config-get',
+        params: {},
+      });
+      if (result.type !== 'sorbet/plugins-config-get') {
+        throw new Error('Unexpected plugins config response');
+      }
+      return result.config;
+    },
+  });
+}
+
+/**
+ * Lightweight `plugins.json` read/write hook for plugin-backed settings panels
+ * (such as Tweaks) without triggering a full filesystem/AST plugin scan.
+ */
+export function useSorbetPluginsConfigQuery(args: {
+  runtime: WorkspaceRuntime | null;
+  workspaceId: string;
+  machineId: MachineId | null;
+  effectiveLoading: boolean;
+  pluginsCapable: boolean;
+}) {
+  const { runtime, workspaceId, machineId, effectiveLoading, pluginsCapable } = args;
+  const queryClient = useQueryClient();
+  const canAsk =
+    !effectiveLoading && Boolean(runtime?.requestLocalSorbetPlugins && machineId && pluginsCapable);
+  const queryKey = sorbetQueryKeys.pluginsConfig(workspaceId, machineId ?? '');
+  const mutationKey = sorbetQueryKeys.pluginsMutate(workspaceId, machineId ?? '');
+
+  const query = useQuery(
+    sorbetPluginsConfigQueryOptions({
+      runtime,
+      workspaceId,
+      machineId,
+      enabled: canAsk,
+    })
+  );
+
+  const pendingMutations = useMutationState({
+    filters: { mutationKey, status: 'pending' },
+    select: (mutation) => mutation.state.variables as SorbetPluginsMutation,
+  });
+
+  const mutation = useMutation({
+    mutationKey,
+    scope: { id: `sorbet-plugins:${workspaceId}:${machineId ?? ''}` },
+    mutationFn: async (op: SorbetPluginsMutation) => {
+      if (!runtime?.requestLocalSorbetPlugins || !machineId || !pluginsCapable) {
+        throw new Error('This machine does not support plugin configuration');
+      }
+      const targetQueryKey = queryKey;
+      await queryClient.cancelQueries({ queryKey: targetQueryKey });
+      if (op.kind === 'update-config') {
+        const result = await runtime.requestLocalSorbetPlugins(machineId, {
+          method: 'sorbet/plugins-config-update',
+          params: { patch: op.patch },
+        });
+        if (result.type !== 'sorbet/plugins-config-update') {
+          throw new Error('Unexpected plugins config update response');
+        }
+        return { config: result.config, queryKey: targetQueryKey };
+      }
+      const result = await runtime.requestLocalSorbetPlugins(machineId, {
+        method: 'sorbet/plugins-entry-configure',
+        params: op.input,
+      });
+      if (result.type !== 'sorbet/plugins-entry-configure') {
+        throw new Error('Unexpected plugin entry configure response');
+      }
+      return { config: result.config, queryKey: targetQueryKey };
+    },
+    onSuccess: (settled) => {
+      queryClient.setQueryData<SorbetPluginsConfig>(settled.queryKey, settled.config);
+    },
+    onError: () => {
+      if (queryClient.isMutating({ mutationKey }) <= 1) {
+        void queryClient.invalidateQueries({ queryKey });
+      }
+    },
+  });
+
+  const effectiveConfig = useMemo<SorbetPluginsConfig | null>(() => {
+    if (!canAsk || query.data === undefined) return null;
+    if (pendingMutations.length === 0) return query.data;
+    return pendingMutations.reduce<SorbetPluginsConfig>(
+      (acc, op) => applySorbetPluginConfigMutation(acc, op),
+      query.data
+    );
+  }, [canAsk, pendingMutations, query.data]);
+
+  const status: SorbetPluginsStatus = effectiveLoading
+    ? 'loading'
+    : !canAsk
+      ? 'unsupported'
+      : query.data !== undefined
+        ? query.isError
+          ? 'error'
+          : 'ready'
+        : query.isError
+          ? 'error'
+          : 'loading';
+
+  const supported = !effectiveLoading && canAsk;
+  const mutateAsync = mutation.mutateAsync;
+  const refetch = query.refetch;
+
+  const configureEntry = useCallback(
+    (input: SorbetConfigurePluginEntryInput) =>
+      mutateAsync({ kind: 'configure-entry', input }).then(() => undefined),
+    [mutateAsync]
+  );
+  const retry = useCallback(() => {
+    if (canAsk) void refetch();
+  }, [canAsk, refetch]);
+
+  const saving = pendingMutations.length > 0;
+
+  return useMemo(
+    () => ({
+      config: effectiveConfig,
+      supported,
+      status,
+      saving,
+      retry,
+      configureEntry,
+    }),
+    [configureEntry, effectiveConfig, retry, saving, status, supported]
   );
 }

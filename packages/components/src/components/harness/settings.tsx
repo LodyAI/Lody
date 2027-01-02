@@ -22,9 +22,12 @@ import {
   MonitorSmartphone,
   Pencil,
   RefreshCw,
+  Shield,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
+  Wrench,
   type LucideIcon,
 } from 'lucide-react';
 import type { MachineId, MachineViewMeta } from '@lody/shared';
@@ -57,7 +60,7 @@ import {
   useSlidingSelection,
 } from './primitives';
 import { parts } from './parts';
-import { useHarnessMachine } from './sorbet';
+import { useHarnessMachine, useSorbetPluginsConfig } from './sorbet';
 import { harness } from './store';
 import { settingsStyles } from './settings.styles';
 import { useHarnessSavingToast } from './toast';
@@ -68,6 +71,7 @@ export type HarnessPage =
   | 'models'
   | 'plugins'
   | 'permissions'
+  | 'tweaks'
   | 'support';
 
 export interface NavItem {
@@ -111,6 +115,7 @@ export function Settings({
     { id: 'models', label: t('harness.nav.models', 'Models'), icon: Boxes },
     { id: 'plugins', label: t('harness.nav.plugins', 'Plugins'), icon: Blocks },
     { id: 'permissions', label: t('harness.nav.permissions', 'Permissions'), icon: ShieldCheck },
+    { id: 'tweaks', label: t('harness.nav.tweaks', 'Tweaks'), icon: SlidersHorizontal },
     { id: 'devices', label: t('harness.nav.devices', 'Devices'), icon: MonitorSmartphone },
     { id: 'support', label: t('harness.support.tab', 'Support'), icon: LifeBuoy },
   ];
@@ -198,6 +203,8 @@ export function Settings({
             </Section>
           ) : page === 'support' ? (
             <SupportPanel key={device?.id} />
+          ) : page === 'tweaks' ? (
+            <TweaksPanel key={device?.id} />
           ) : page === 'permissions' ? (
             <Section
               title={t('harness.nav.permissions', 'Permissions')}
@@ -212,6 +219,142 @@ export function Settings({
         </motion.div>
       </div>
     </div>
+  );
+}
+
+const BASH_TWEAKS_PLUGIN_ENTRY_ID = 'builtin:sorbet.bash-tweaks';
+
+function readBashTweaksEntryConfig(config: unknown): {
+  macosHomeGuard: boolean;
+  preferBuiltinTools: boolean;
+} {
+  const record =
+    typeof config === 'object' && config !== null && !Array.isArray(config)
+      ? (config as Record<string, unknown>)
+      : undefined;
+  return {
+    macosHomeGuard: typeof record?.macosHomeGuard === 'boolean' ? record.macosHomeGuard : true,
+    preferBuiltinTools:
+      typeof record?.preferBuiltinTools === 'boolean' ? record.preferBuiltinTools : true,
+  };
+}
+
+function TweaksPanel() {
+  const { t } = useTranslation();
+  const plugins = useSorbetPluginsConfig();
+  const [failed, setFailed] = useState(false);
+  useHarnessSavingToast(plugins.saving, failed);
+
+  const isLoading = plugins.status === 'loading';
+  const isReadError = plugins.status === 'error' && plugins.config === null;
+  const controlsDisabled = !plugins.supported || isLoading || !plugins.config;
+
+  const { macosHomeGuard, preferBuiltinTools } = readBashTweaksEntryConfig(
+    plugins.config?.entries?.[BASH_TWEAKS_PLUGIN_ENTRY_ID]?.config
+  );
+
+  const macosGuardLabel = t('harness.tweaks.macosHomeGuard', 'Block macOS home scans');
+  const preferBuiltinLabel = t('harness.tweaks.preferBuiltinTools', 'Prefer built-in tools');
+
+  async function updateBashTweaks(patch: {
+    macosHomeGuard?: boolean;
+    preferBuiltinTools?: boolean;
+  }) {
+    setFailed(false);
+    try {
+      await plugins.configureEntry({
+        entryId: BASH_TWEAKS_PLUGIN_ENTRY_ID,
+        config: {
+          macosHomeGuard: patch.macosHomeGuard ?? macosHomeGuard,
+          preferBuiltinTools: patch.preferBuiltinTools ?? preferBuiltinTools,
+        },
+      });
+    } catch {
+      setFailed(true);
+    }
+  }
+
+  const unsupportedBadge =
+    !plugins.supported && !isLoading ? (
+      <span {...stylex.props(parts.tag)}>
+        {t('harness.common.unsupportedByAgent', 'Not supported by Lody Agent yet')}
+      </span>
+    ) : undefined;
+
+  return (
+    <Section
+      title={t('harness.nav.tweaks', 'Tweaks')}
+      hint={t('harness.tweaks.hint', 'Applied per run. Changes take effect on the next run.')}
+    >
+      <div {...stylex.props(parts.panel)}>
+        <div {...stylex.props(parts.rows)}>
+          <Row
+            title={
+              <>
+                <Shield size={13} {...stylex.props(parts.rowTitleGlyph)} /> {macosGuardLabel}
+              </>
+            }
+            hint={t(
+              'harness.tweaks.macosHomeGuardHint',
+              'Block bash scans of ~ and privacy folders to prevent OS permission popups.'
+            )}
+            badge={
+              <>
+                <span {...stylex.props(parts.tag)}>macOS</span>
+                {unsupportedBadge}
+              </>
+            }
+          >
+            {isLoading ? <Spinner size={12} /> : null}
+            <Switch
+              label={macosGuardLabel}
+              checked={macosHomeGuard}
+              disabled={controlsDisabled}
+              onChange={(checked) => void updateBashTweaks({ macosHomeGuard: checked })}
+            />
+          </Row>
+          <div {...stylex.props(parts.listRuled)}>
+            <Row
+              title={
+                <>
+                  <Wrench size={13} {...stylex.props(parts.rowTitleGlyph)} /> {preferBuiltinLabel}
+                </>
+              }
+              hint={t(
+                'harness.tweaks.preferBuiltinToolsHint',
+                'Steer standalone cat, grep, find, and sed -i calls toward built-in file tools.'
+              )}
+              badge={unsupportedBadge}
+            >
+              {isLoading ? <Spinner size={12} /> : null}
+              <Switch
+                label={preferBuiltinLabel}
+                checked={preferBuiltinTools}
+                disabled={controlsDisabled}
+                onChange={(checked) => void updateBashTweaks({ preferBuiltinTools: checked })}
+              />
+            </Row>
+          </div>
+        </div>
+        {isReadError ? (
+          <NoticeBanner
+            tone="danger"
+            action={
+              <Button size="sm" variant="secondary" onClick={plugins.retry}>
+                <RefreshCw size={13} /> {t('common.retry', 'Retry')}
+              </Button>
+            }
+          >
+            {t('harness.support.readFailed', 'Could not read settings from this device.')}
+          </NoticeBanner>
+        ) : null}
+        {failed ? (
+          <NoticeBanner tone="danger" role="alert">
+            {t('harness.defaults.saveFailed', 'Could not save this setting.')}
+          </NoticeBanner>
+        ) : null}
+      </div>
+    </Section>
   );
 }
 

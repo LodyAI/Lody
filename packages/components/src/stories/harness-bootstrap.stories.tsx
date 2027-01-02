@@ -341,7 +341,20 @@ function Preview({ phase }: { phase: Phase }) {
           },
         };
       },
-      requestLocalSorbetPlugins: async (_id: MachineId, req: { method: string }) => {
+      requestLocalSorbetPlugins: async (
+        _id: MachineId,
+        req: { method: string; params?: Record<string, unknown> }
+      ) => {
+        if (req.method === 'sorbet/plugins-entry-configure') {
+          const entryId = String(req.params?.entryId ?? '');
+          const config = req.params?.config;
+          return {
+            type: 'sorbet/plugins-entry-configure',
+            config: {
+              entries: entryId ? { [entryId]: { ...(config !== undefined ? { config } : {}) } } : {},
+            },
+          };
+        }
         if (req.method === 'sorbet/plugins-scan') {
           return {
             type: 'sorbet/plugins-scan',
