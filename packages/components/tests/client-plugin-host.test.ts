@@ -2499,3 +2499,412 @@ it('runs composer.beforeSend transforms in descending priority order with plugin
     await owner.close();
   }
 });
+
+it('renders joined session-worktree rows without unknown lock noise, guards busy/waiting archival, and archives idle worktrees', async () => {
+  const { vi } = await import('vitest');
+  const { JSDOM } = await import('jsdom');
+  const { act, createElement, useState } = await import('react');
+  const { createRoot } = await import('react-dom/client');
+  const { ClientHostProvider, lodyCommands } = await import('@lody/plugin-sdk/client');
+  const { builtinClientCatalog } = await import('../src/plugins/builtins/catalog');
+  const { WorkspacePluginReads } = await import('../src/plugins/workspace-client');
+  const { createTestI18n, withTestI18n } = await import('./test-i18n');
+
+  const dom = new JSDOM('<!doctype html><html><body></body></html>', {
+    url: 'https://lody.test',
+  });
+  for (const key of [
+    'window',
+    'document',
+    'navigator',
+    'HTMLElement',
+    'HTMLButtonElement',
+    'Element',
+    'Node',
+    'Text',
+    'Event',
+    'MouseEvent',
+    'KeyboardEvent',
+    'FocusEvent',
+    'CustomEvent',
+    'MutationObserver',
+    'getComputedStyle',
+  ] as const) {
+    vi.stubGlobal(key, dom.window[key]);
+  }
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('BASE_UI_ANIMATIONS_DISABLED', true);
+  Object.defineProperty(dom.window.Element.prototype, 'getAnimations', {
+    configurable: true,
+    writable: true,
+    value: (): Animation[] => [],
+  });
+
+  const workspaceId = 'ws-worktrees-surface';
+  const machineId = 'm-worktrees';
+  const projectId = 'proj-lody';
+  const project: import('@lody/plugin-sdk').ProjectRef = {
+    workspaceId,
+    machineId,
+    projectId,
+  } as import('@lody/plugin-sdk').ProjectRef;
+  const workspace: import('@lody/plugin-sdk').WorkspaceRef = {
+    workspaceId,
+  } as import('@lody/plugin-sdk').WorkspaceRef;
+
+  const catalog = builtinClientCatalog(workspaceId, machineId, () => () => ({}) as never);
+  const worktreesEntry = catalog.find((entry) => entry.pluginId === 'worktrees');
+  expect(worktreesEntry).toBeDefined();
+  expect(worktreesEntry!.dev.manifest.permissions).toEqual(['sessions.write']);
+
+  let registeredPage:
+    | {
+        readonly id: string;
+        readonly title: string | (() => string);
+        readonly Component: import('react').ComponentType<
+          import('@lody/plugin-sdk/client').ProjectPageProps
+        >;
+      }
+    | undefined;
+  worktreesEntry!.definition!.register({
+    project: {
+      pages: {
+        add(spec) {
+          registeredPage = spec;
+        },
+      },
+    },
+  } as never);
+  expect(registeredPage?.id).toBe('worktrees');
+  expect(typeof registeredPage?.title).toBe('function');
+  const PageComponent = registeredPage!.Component;
+
+  const scope = new AbortController();
+  const reads = new WorkspacePluginReads(workspaceId);
+  const readBindings = reads.bindings(scope.signal, 'worktrees');
+
+  const openedSessions: import('@lody/plugin-sdk').SessionRef[] = [];
+  const toasts: string[] = [];
+  const executedCommands: Array<{
+    target: unknown;
+    command: unknown;
+    input: unknown;
+  }> = [];
+  let archiveGate: PromiseWithResolvers<void> | null = null;
+  let archiveError: Error | null = null;
+
+  const hostBindings = {
+    ...readBindings,
+    PluginSecretField: () => null,
+    PluginConfigForm: () => null,
+    SidebarRow: () => null,
+    SessionRow: () => null,
+    usePluginConfig: () => ({ values: {}, set: async () => {} }),
+    useHostCapabilities: () => ({
+      platform: 'desktop' as const,
+      formFactor: 'wide' as const,
+      containers: {
+        sidebarViews: true,
+        sessionPanels: true,
+        screens: true,
+        projectPages: true,
+      },
+    }),
+    useQuery: () => ({ status: 'loading' as const }),
+    useMutation: () => ({ pending: false, mutate: async () => undefined as never }),
+    useLodyCommand: ((target, command) => {
+      const [active, setActive] = useState(0);
+      return {
+        pending: active > 0,
+        mutate: async (input: unknown) => {
+          if (!worktreesEntry!.dev.manifest.permissions?.includes('sessions.write')) {
+            throw Object.assign(new Error('Undeclared plugin permission'), { code: 'forbidden' });
+          }
+          setActive((n) => n + 1);
+          try {
+            executedCommands.push({ target, command, input });
+            if (archiveGate) {
+              await archiveGate.promise;
+            }
+            if (archiveError) {
+              throw archiveError;
+            }
+            return undefined as never;
+          } finally {
+            setActive((n) => n - 1);
+          }
+        },
+      };
+    }) as import('@lody/plugin-sdk/client').ClientHostBindings['useLodyCommand'],
+    useLody: () =>
+      ({
+        sessions: {
+          open: (session: import('@lody/plugin-sdk').SessionRef) => {
+            openedSessions.push(session);
+          },
+        },
+        ui: {
+          toast: (message: string) => {
+            toasts.push(message);
+          },
+        },
+      }) as never,
+  } satisfies import('@lody/plugin-sdk/client').ClientHostBindings;
+
+  const makeSessionRef = (sessionId: string): import('@lody/plugin-sdk').SessionRef =>
+    ({
+      workspaceId,
+      machineId,
+      projectId,
+      sessionId,
+    }) as import('@lody/plugin-sdk').SessionRef;
+
+  const busyRef = makeSessionRef('sess-busy');
+  const waitingRef = makeSessionRef('sess-waiting');
+  const idleRef = makeSessionRef('sess-idle');
+
+  const worktreeEntries: readonly import('@lody/plugin-sdk').WorktreeEntry[] = [
+    {
+      branch: 'feat/query-cache',
+      path: '/repo/.worktrees/sess-busy',
+      locked: null,
+      rootSession: busyRef,
+    },
+    {
+      branch: 'fix/auth-prompt',
+      path: '/repo/.worktrees/sess-waiting',
+      locked: null,
+      rootSession: waitingRef,
+    },
+    {
+      branch: 'main',
+      path: '/repo/.worktrees/sess-idle',
+      locked: null,
+      rootSession: idleRef,
+    },
+  ];
+
+  const baseSession = {
+    machinePresence: 'online' as const,
+    isMine: true,
+    userId: 'user-1',
+    archived: false,
+    createdAt: 1_700_000_000_000,
+    project,
+    isWorktree: true,
+  };
+
+  const sessionSummaries: readonly import('@lody/plugin-sdk').SessionSummary[] = [
+    {
+      ...baseSession,
+      session: busyRef,
+      title: 'Refactor query cache',
+      status: 'busy',
+      updatedAt: 1_700_000_003_000,
+      branchName: 'feat/query-cache',
+      diffStats: { additions: 24, deletions: 5 },
+      pullRequests: [
+        {
+          url: 'https://github.com/LodyAI/lody/pull/108',
+          state: 'open',
+          draft: false,
+          project,
+        },
+      ],
+    },
+    {
+      ...baseSession,
+      session: waitingRef,
+      title: 'Fix approval prompt',
+      status: 'waiting',
+      updatedAt: 1_700_000_002_000,
+      branchName: 'fix/auth-prompt',
+      unpublishedChanges: true,
+      pullRequests: [],
+    },
+    {
+      ...baseSession,
+      session: idleRef,
+      title: 'Clean up release notes',
+      status: 'idle',
+      updatedAt: 1_700_000_001_000,
+      branchName: 'main',
+      failedLatestTurn: true,
+      pullRequests: [
+        {
+          url: 'https://github.com/LodyAI/lody/pull/99',
+          state: 'merged',
+          draft: false,
+          project,
+        },
+      ],
+    },
+  ];
+
+  const i18n = createTestI18n();
+  const container = dom.window.document.body.appendChild(dom.window.document.createElement('div'));
+  const root = createRoot(container);
+
+  const renderPage = async () => {
+    await act(async () => {
+      root.render(
+        withTestI18n(
+          createElement(
+            ClientHostProvider,
+            { value: hostBindings },
+            createElement(PageComponent, { workspace, project, params: {} })
+          ),
+          i18n
+        )
+      );
+    });
+  };
+
+  try {
+    // 1. Empty repository state renders neutral no-repository alert.
+    reads.publish({
+      projects: [
+        {
+          project,
+          name: 'Lody',
+          hasRepository: false,
+        } as import('@lody/plugin-sdk').ProjectSummary,
+      ],
+      machines: [
+        {
+          machine: { workspaceId, machineId } as import('@lody/plugin-sdk').MachineRef,
+          name: 'Dev Box',
+          presence: 'online',
+          agentConfigs: [],
+        },
+      ],
+      git: async () => ({
+        hasRepository: false,
+        branch: null,
+        baseBranch: null,
+        dirty: false,
+      }),
+      worktrees: [],
+      sessions: [],
+    });
+
+    await renderPage();
+    expect(container.textContent).toContain('This project has no Git repository attached.');
+
+    // 2. Joined session-worktree table rows with locked: null.
+    reads.publish({
+      projects: [
+        {
+          project,
+          name: 'Lody',
+          hasRepository: true,
+        } as import('@lody/plugin-sdk').ProjectSummary,
+      ],
+      machines: [
+        {
+          machine: { workspaceId, machineId } as import('@lody/plugin-sdk').MachineRef,
+          name: 'Dev Box',
+          presence: 'online',
+          agentConfigs: [],
+        },
+      ],
+      git: async () => ({
+        hasRepository: true,
+        branch: 'main',
+        baseBranch: 'main',
+        dirty: false,
+      }),
+      worktrees: worktreeEntries,
+      sessions: sessionSummaries,
+    });
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // Zero "unknown" lock badges render when locked === null.
+    expect(container.textContent?.toLowerCase()).not.toContain('unknown');
+
+    const bodyRows = [...container.querySelectorAll<HTMLTableRowElement>('tbody tr')];
+    expect(bodyRows).toHaveLength(3);
+
+    const [busyRow, waitingRow, idleRow] = bodyRows;
+    expect(busyRow?.textContent).toContain('feat/query-cache');
+    expect(busyRow?.textContent).toContain('Refactor query cache');
+    expect(busyRow?.textContent).toContain('Running');
+    expect(busyRow?.textContent).toContain('+24 / -5');
+    expect(busyRow?.textContent).toContain('PR #108 · Open');
+    expect(busyRow?.querySelector('[data-base-branch="true"]')).toBeNull();
+
+    expect(waitingRow?.textContent).toContain('fix/auth-prompt');
+    expect(waitingRow?.textContent).toContain('Fix approval prompt');
+    expect(waitingRow?.textContent).toContain('Waiting');
+    expect(waitingRow?.textContent).toContain('Unpublished');
+
+    expect(idleRow?.textContent).toContain('main');
+    expect(idleRow?.textContent).toContain('Clean up release notes');
+    expect(idleRow?.textContent).toContain('Idle');
+    expect(idleRow?.textContent).toContain('Failed');
+    expect(idleRow?.textContent).toContain('PR #99 · Merged');
+    expect(idleRow?.querySelector('[data-base-branch="true"]')?.textContent).toBe('main');
+
+    const findButton = (row: HTMLElement | undefined, label: string) =>
+      [...(row?.querySelectorAll<HTMLButtonElement>('button') ?? [])].find(
+        (btn) => btn.textContent?.trim() === label
+      );
+
+    const busyArchive = findButton(busyRow, 'Archive');
+    const waitingArchive = findButton(waitingRow, 'Archive');
+    const idleArchive = findButton(idleRow, 'Archive');
+    const busyOpen = findButton(busyRow, 'Open');
+
+    expect(busyArchive?.disabled).toBe(true);
+    expect(waitingArchive?.disabled).toBe(true);
+    expect(idleArchive?.disabled).toBe(false);
+
+    await act(async () => {
+      busyOpen?.click();
+      busyArchive?.click();
+      waitingArchive?.click();
+    });
+    expect(openedSessions).toEqual([busyRef]);
+    expect(executedCommands).toHaveLength(0);
+
+    // 3. Clicking Archive on the idle settled worktree invokes lodyCommands.sessionArchive with undefined
+    // and holds Archive disabled while in flight.
+    archiveGate = Promise.withResolvers<void>();
+    await act(async () => {
+      idleArchive?.click();
+    });
+    expect(executedCommands).toEqual([
+      {
+        target: idleRef,
+        command: lodyCommands.sessionArchive,
+        input: undefined,
+      },
+    ]);
+    expect(idleArchive?.disabled).toBe(true);
+
+    await act(async () => {
+      archiveGate?.resolve();
+      await archiveGate?.promise;
+    });
+    archiveGate = null;
+    expect(idleArchive?.disabled).toBe(false);
+
+    // Rejection surfaces via toast without leaving the button stuck disabled.
+    archiveError = new Error('Worktree cleanup blocked');
+    await act(async () => {
+      idleArchive?.click();
+    });
+    expect(toasts).toEqual(['Worktree cleanup blocked']);
+    expect(idleArchive?.disabled).toBe(false);
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    scope.abort();
+    dom.window.close();
+    vi.unstubAllGlobals();
+  }
+});

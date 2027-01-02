@@ -461,6 +461,7 @@ export function builtinClientCatalog(
           'Inspect and manage Git worktrees attached to visible Sessions across your projects.',
         author: { name: 'Lody', official: true },
         stage: 'internal',
+        permissions: ['sessions.write'],
       },
       { definition: worktrees }
     ),
