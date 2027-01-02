@@ -35,6 +35,7 @@ const RUST_LOG_FILTER =
 
 const ROUNDS_PER_FORMAT = Math.max(1, Number(process.env.LODY_QUEUE_DRAIN_ROUNDS || '10'))
 const PAUSED_CHECK_ROUNDS_PER_FORMAT = 2
+const QUEUE_ROW_CLEAR_TIMEOUT_MS = 10_000
 
 test.setTimeout(600000)
 
@@ -85,6 +86,7 @@ interface DrainRoundResult {
       marker: string
       state: MsgState
       acpStarts: number
+      queueRowClearMs?: number | null
       rows?: QueueRowMatch[]
       detail?: string
     }
@@ -169,6 +171,58 @@ function countMarkerStarts(events: AcpEvent[], marker: string): number {
   return events.filter(
     (e) => e.event === 'prompt-start' && e.mode !== 'title' && e.marker === marker
   ).length
+}
+
+/**
+ * Waits for every marker to reach ACP `prompt-start` (up to `startTimeoutMs`),
+ * then polls up to `QUEUE_ROW_CLEAR_TIMEOUT_MS` per marker (measured from that
+ * marker's first observed `prompt-start`) for its queue row to disappear.
+ * Returns `queueRowClearMs` per marker (`null` if still queued after timeout).
+ */
+async function waitForStartsAndQueueClear(
+  page: Page,
+  eventLogPath: string,
+  markers: string[],
+  startTimeoutMs = 25_000,
+  clearTimeoutMs = QUEUE_ROW_CLEAR_TIMEOUT_MS
+): Promise<Record<string, number | null>> {
+  const loopStartedAt = Date.now()
+  const startedAtMs: Record<string, number> = {}
+  const clearMs: Record<string, number | null> = Object.fromEntries(markers.map((m) => [m, null]))
+  const settled = new Set<string>()
+
+  while (settled.size < markers.length) {
+    const now = Date.now()
+    const evs = await readAcpEvents(eventLogPath)
+    const allRows = await readQueueRows(page)
+
+    for (const marker of markers) {
+      if (settled.has(marker)) continue
+      if (startedAtMs[marker] === undefined && countMarkerStarts(evs, marker) >= 1) {
+        startedAtMs[marker] = now
+      }
+      const started = startedAtMs[marker]
+      if (started === undefined) {
+        if (now - loopStartedAt >= startTimeoutMs) {
+          settled.add(marker)
+        }
+        continue
+      }
+      const hasRow = allRows.some((row) => row.text.includes(`[MARK:${marker}]`))
+      if (!hasRow) {
+        clearMs[marker] = now - started
+        settled.add(marker)
+      } else if (now - started >= clearTimeoutMs) {
+        clearMs[marker] = null
+        settled.add(marker)
+      }
+    }
+
+    if (settled.size < markers.length) {
+      await page.waitForTimeout(100)
+    }
+  }
+  return clearMs
 }
 
 async function readQueuePanelInfo(page: Page): Promise<{
@@ -632,17 +686,12 @@ async function runQueueDrainForFormat(format: SessionFormat): Promise<void> {
         timeout: 45000
       })
 
-      // Wait up to 25s for q2 and q3 to drain automatically.
-      await expect
-        .poll(
-          async () => {
-            const evs = await readAcpEvents(h.server.acpEventLogPath)
-            return countMarkerStarts(evs, q2Tok) >= 1 && countMarkerStarts(evs, q3Tok) >= 1
-          },
-          { timeout: 25000, intervals: [250, 500] }
-        )
-        .toBe(true)
-        .catch(() => undefined)
+      // Wait for q2 and q3 to reach prompt-start and for their queue rows to clear (10s cap).
+      const clearMs = await waitForStartsAndQueueClear(p, h.server.acpEventLogPath, [
+        q1Tok,
+        q2Tok,
+        q3Tok
+      ])
       await expect(stopBtn)
         .toBeHidden({ timeout: 20000 })
         .catch(() => undefined)
@@ -654,9 +703,21 @@ async function runQueueDrainForFormat(format: SessionFormat): Promise<void> {
         sessionId: sid,
         stopApplied: true,
         messages: {
-          q1: { marker: q1Tok, ...(await classifyMessage(p, h.server.acpEventLogPath, q1Tok)) },
-          q2: { marker: q2Tok, ...(await classifyMessage(p, h.server.acpEventLogPath, q2Tok)) },
-          q3: { marker: q3Tok, ...(await classifyMessage(p, h.server.acpEventLogPath, q3Tok)) }
+          q1: {
+            marker: q1Tok,
+            queueRowClearMs: clearMs[q1Tok] ?? null,
+            ...(await classifyMessage(p, h.server.acpEventLogPath, q1Tok))
+          },
+          q2: {
+            marker: q2Tok,
+            queueRowClearMs: clearMs[q2Tok] ?? null,
+            ...(await classifyMessage(p, h.server.acpEventLogPath, q2Tok))
+          },
+          q3: {
+            marker: q3Tok,
+            queueRowClearMs: clearMs[q3Tok] ?? null,
+            ...(await classifyMessage(p, h.server.acpEventLogPath, q3Tok))
+          }
         }
       })
     }
@@ -688,7 +749,7 @@ async function runQueueDrainForFormat(format: SessionFormat): Promise<void> {
       await sendBtn.click()
 
       // Only canonical roost sessions send queued prompts via input/submit; legacy loro
-      // sessions queue locally via addSessionHistory without emitting input/submit RPCs.
+      // sessions queue via session doc mq items (promoting from pending-queue-row to queue-row).
       if (format === 'roost') {
         await expect
           .poll(() => countCompletedInputSubmits(h.dataDir), {
@@ -696,6 +757,18 @@ async function runQueueDrainForFormat(format: SessionFormat): Promise<void> {
             intervals: [100, 250]
           })
           .toBeGreaterThanOrEqual(submitsBeforeQueue + 2)
+      } else {
+        await expect
+          .poll(
+            async () => {
+              const rows = await readQueueRows(p)
+              return [p1Tok, p2Tok].every((tok) =>
+                rows.some((r) => r.source === 'queue-row' && r.text.includes(`[MARK:${tok}]`))
+              )
+            },
+            { timeout: 30000, intervals: [100, 250] }
+          )
+          .toBe(true)
       }
       await pageWaitForQueueText(p, p1Tok, p2Tok)
       await expect(stopBtn).toBeVisible({ timeout: 15000 })
@@ -895,13 +968,7 @@ async function runQueueDrainForFormat(format: SessionFormat): Promise<void> {
         timeout: 45000
       })
 
-      await expect
-        .poll(async () => countMarkerStarts(await readAcpEvents(h.server.acpEventLogPath), q2Tok), {
-          timeout: 25000,
-          intervals: [250, 500]
-        })
-        .toBeGreaterThanOrEqual(1)
-        .catch(() => undefined)
+      const clearMs = await waitForStartsAndQueueClear(p, h.server.acpEventLogPath, [q1Tok, q2Tok])
       await expect(stopBtn)
         .toBeHidden({ timeout: 20000 })
         .catch(() => undefined)
@@ -913,8 +980,16 @@ async function runQueueDrainForFormat(format: SessionFormat): Promise<void> {
         sessionId: sid,
         stopApplied: true,
         messages: {
-          q1: { marker: q1Tok, ...(await classifyMessage(p, h.server.acpEventLogPath, q1Tok)) },
-          q2: { marker: q2Tok, ...(await classifyMessage(p, h.server.acpEventLogPath, q2Tok)) }
+          q1: {
+            marker: q1Tok,
+            queueRowClearMs: clearMs[q1Tok] ?? null,
+            ...(await classifyMessage(p, h.server.acpEventLogPath, q1Tok))
+          },
+          q2: {
+            marker: q2Tok,
+            queueRowClearMs: clearMs[q2Tok] ?? null,
+            ...(await classifyMessage(p, h.server.acpEventLogPath, q2Tok))
+          }
         }
       })
     }

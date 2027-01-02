@@ -2,6 +2,114 @@
 
 Shared fixtures and runner for `apps/electron/e2e/main-desktop-cloud*.spec.ts`.
 
+## Clean-machine build and full run
+
+Commands below are taken verbatim from the verified `85608e401e` build and `--spec all` run (`lody-acc-merged-r1`).
+
+### 0. Submodules and dependencies
+
+```bash
+git -c url."https://github.com/".insteadOf=git@github.com: submodule update --init \
+  packages/acp-extension-core \
+  packages/acp-extension-claude \
+  packages/acp-extension-codex \
+  packages/acp-extension-devin \
+  packages/acp-extension-dsh \
+  packages/acp-extension-grok \
+  packages/acp-extension-minimax-code
+
+pnpm install --frozen-lockfile --prefer-offline
+pnpm --filter @lody/acp-extension-core build
+```
+
+### 1. Rust binaries (`lody`, `lody-app-server`, `lody-scripted-acp`)
+
+Outputs land in `/tmp/lody-acceptance-target/debug/{lody,lody-app-server,lody-scripted-acp}`:
+
+```bash
+CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/tmp/lody-acceptance-target cargo build \
+  --manifest-path apps/cli-rs/Cargo.toml --locked \
+  --bin lody --bin lody-app-server --bin lody-scripted-acp \
+  --features "lody-app-server/desktop-next,lody-app-server/connected,lody-app-server/dev-custody"
+```
+
+### 2. Canonical Wasm (`lody_next_wasm`)
+
+Requires `wasm-bindgen 0.2.130` on `PATH` (in that run it was at `/tmp/next-real-backend/tools/wasm-bindgen`):
+
+```bash
+PATH="/tmp/next-real-backend/tools:$PATH" wasm-bindgen --version
+PATH="/tmp/next-real-backend/tools:$PATH" pnpm --dir apps/electron run build:next-wasm
+```
+
+### 3. Local Electron build (`/tmp/lody-electron-local`)
+
+Built first and moved out of `apps/electron/out` so the cloud build can occupy `apps/electron/out`:
+
+```bash
+env -u LODY_NEXT -u LODY_E2E_SELFHOST_URL \
+  VITE_LODY_PLATFORM=local \
+  LODY_PLATFORM=local \
+  LODY_DISABLE_SHELL_ENV=1 \
+  pnpm --dir apps/electron run build:e2e --force
+
+rm -rf /tmp/lody-electron-local
+mkdir -p /tmp/lody-electron-local
+mv apps/electron/out /tmp/lody-electron-local/out
+for item in package.json node_modules e2e src; do
+  ln -s "$(pwd)/apps/electron/$item" "/tmp/lody-electron-local/$item"
+done
+```
+
+### 4. Cloud Electron build (`apps/electron/out`)
+
+```bash
+env -u LODY_NEXT \
+  VITE_LODY_PLATFORM=cloud \
+  LODY_PLATFORM=cloud \
+  LODY_REQUIRE_CANONICAL_WASM=1 \
+  LODY_E2E_SELFHOST_URL=http://127.0.0.1:18443 \
+  LODY_DISABLE_SHELL_ENV=1 \
+  pnpm --dir apps/electron run build:e2e --force
+```
+
+### 5. Verify both Electron build modes
+
+```bash
+node --input-type=module -e '
+import { detectElectronBuildMode } from "./apps/electron/e2e/lib/preflight.mts";
+const cloud = await detectElectronBuildMode("./apps/electron");
+const local = await detectElectronBuildMode("/tmp/lody-electron-local");
+console.log({ cloud, local });
+if (cloud !== "cloud" || local !== "local") process.exit(1);
+'
+```
+
+### 6. Artifact layout
+
+- Cloud Electron: `<repo>/apps/electron` (built output in `apps/electron/out`)
+- Local Electron: `/tmp/lody-electron-local` (built output in `/tmp/lody-electron-local/out`, symlinks to `package.json`, `node_modules`, `e2e`, `src`)
+- Rust binaries: `/tmp/lody-acceptance-target/debug/{lody-app-server,lody,lody-scripted-acp}`
+
+### 7. Run `--spec all` (exact command from `85608e401e` round 1)
+
+```bash
+node apps/electron/e2e/run-cloud-acceptance.mts \
+  --suite desktop \
+  --spec all \
+  --repeat 1 \
+  --seed lody-verify-v1 \
+  --backend mock \
+  --electron-dir "$(pwd)/apps/electron" \
+  --local-electron-dir /tmp/lody-electron-local \
+  --app-server-bin /tmp/lody-acceptance-target/debug/lody-app-server \
+  --rust-cli-bin /tmp/lody-acceptance-target/debug/lody \
+  --scripted-acp-bin /tmp/lody-acceptance-target/debug/lody-scripted-acp \
+  --output-dir /tmp/lody-acc-merged-r1
+```
+
+(The `85608e401e` verification above used `--repeat 1 --seed lody-verify-v1`. For the default fixed seed `lody-acceptance-v1`, omit `--seed`.)
+
 ## Running
 
 ```bash

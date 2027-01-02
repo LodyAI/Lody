@@ -110,6 +110,12 @@
       "migrated": false,
       "expectedCases": 1,
       "lane": "scale"
+    },
+    {
+      "file": "main-desktop-cloud-in-session-search.spec.ts",
+      "migrated": false,
+      "expectedCases": 1,
+      "lane": "scale"
     }
   ],
   "paths": [
