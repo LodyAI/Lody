@@ -1,0 +1,190 @@
+---
+title: A CRDT Designed for Streaming Conversation Sync
+date: 2026-12-24
+author: Lody Team
+authorLink: https://lody.ai
+description: Why Lody uses CRDTs for multi-device agent sync, and how we designed Roost for streaming AI conversation history.
+tag: Engineering
+sidebar: false
+aside: false
+---
+
+import {
+  AcpCrdtLoopDiagram,
+  AcpWorkspaceDiagram,
+  CrdtFullHydrationDiagram,
+  DocVsChatDiagram,
+  E2eeBlobVsCrdtDiagram,
+  GitVsCrdtDiagram,
+  LinearVsBranchTreeDiagram,
+  LodyLayeredArchDiagram,
+  OfflineConflictDiagram,
+  RoostBenchmarkDiagram,
+  RoostDagTreeDiagram,
+  RoostPartialLoadDiagram,
+  RoostStorageTransportDiagram,
+  RoostTurnLifecycleDiagram,
+  TeamScenariosDiagram,
+} from '@site/components/blog-diagrams';
+
+[Lody](/docs/team) is a shared workspace for teams and coding agents ([Claude Code](https://claude.com/product/claude-code), [Codex](https://github.com/openai/codex), [Antigravity](https://antigravity.google), and more). An agent session running on your machine can sync to your phone, your other devices, or your teammates so everyone can see each other's agent conversations and collaborate on them.
+
+Lody uses [CRDTs](https://crdt.tech/) (Conflict-free Replicated Data Types) for multi-device sync. That choice centers on three long-term goals: **[local-first](https://www.inkandswitch.com/local-first/)**, **data ownership**, and **privacy**—we want users to genuinely own their data rather than locking it inside a central server. With CRDTs, the product can be **secure by default**: data can be [end-to-end encrypted (E2EE)](https://www.cloudflare.com/learning/privacy/what-is-end-to-end-encryption/) before syncing and travel over P2P connections, giving users real control over their conversation data. This post explains why we use CRDTs for multi-device agent sync and why we designed [Roost](https://github.com/loro-dev/roost) specifically for conversation history.
+
+## From Single-Machine Agents to Multi-Device Collaboration
+
+Coding agents like Claude Code, Codex, and Antigravity are built for a local setup where **one client process ↔ one local agent process** run on the same computer. If you only need to mirror output outward, syncing is straightforward: having the machine running the agent broadcast to other devices is almost all it takes.
+
+Inside a Lody team workspace, a conversation that used to stay between two local processes becomes shared state read and written concurrently across multiple devices and teammates. The local agent process still executes one turn at a time in order, while a permission approval from your phone, a follow-up prompt from a colleague, and a stop request from desktop can arrive at the same instant.
+
+<AcpWorkspaceDiagram locale="en" />
+
+## What a CRDT Is, and Why Lody Uses It
+
+In a conventional server-authoritative architecture, state merging and conflict resolution happen on the backend: clients submit edits, the server orders writes into a central database, and pushes the result back out. When multiple devices edit offline concurrently, merging runs into conflicts—just like [Git](https://git-scm.com/) halting with `<<<<<<<` markers until someone resolves it by hand.
+
+<OfflineConflictDiagram locale="en" />
+
+CRDTs build the merge rules directly into the data structure. Every device reads and writes locally and exchanges only incremental operations when syncing; regardless of delivery order, every peer computes the exact same state locally.
+
+<GitVsCrdtDiagram locale="en" />
+
+### Why Local-First Software
+
+Strictly speaking, Lody still relies on a server today to maintain sync state and relay or buffer updates across devices in different locations. Even so, CRDTs let Lody work as **local-first software**: reads and writes happen locally on each device first, while the network only syncs increments. That gives users concrete day-to-day benefits:
+
+- **Instant local speed.** Reads and writes hit the local replica directly—switching sessions, inspecting diffs, leaving comments, and queuing prompts happen without waiting on remote round trips or spinners, even on slow or cross-region links.
+- **Concurrent edits and offline resilience.** Project catalogs, prompt queues, diff comments, and tool approvals are updated simultaneously across devices. On a train, on a flight, switching between Wi-Fi and 5G, or while a dev machine is temporarily offline, each device keeps reading and writing locally and merges relayed increments automatically once connectivity returns.
+- **True data ownership.** A complete, mergeable replica stays on each user's own device rather than being locked inside a central database; even if the cloud relay is temporarily unreachable, local reading, inspection, and writing keep working.
+- **End-to-end encryption (E2EE) and P2P sync.** Because merging runs locally on each device, the cloud relay never needs to inspect packet payloads and only stores and forwards ciphertext increments; when the cloud relay is unavailable, devices can sync directly over P2P paths.
+
+<TeamScenariosDiagram locale="en" />
+
+To be clear, end-to-end encryption does not strictly require a CRDT—but a CRDT makes it far simpler in multi-device collaboration. If clients merely encrypt a whole payload and upload blobs to a conventional database, two devices editing offline will upload conflicting ciphertexts on reconnect; the server cannot decrypt them to merge changes, leaving it only able to overwrite earlier work with the last arriving blob or ban offline writes altogether. With a CRDT, clients upload encrypted incremental operations; the cloud relay never needs to understand packet payloads, and as long as every peer receives the same updates, deterministic local merging guarantees identical state.
+
+<E2eeBlobVsCrdtDiagram locale="en" />
+
+### How Agent Sessions Run on a CRDT
+
+For agent sessions specifically, Lody clients write prompts, follow-ups, stops, and permission responses into shared CRDT state. The [local daemon](/docs/cli) on the dev machine watches that state, pulls queued instructions in deterministic order to feed the local agent process, and writes streamed output, tool calls, file diffs, and permission requests back into shared state. Across flaky networks or disconnects, new instructions stay queued locally and resume once connectivity returns; on the dev machine itself, the desktop app syncs directly with the local daemon over a local data channel without a cloud round trip.
+
+<AcpCrdtLoopDiagram locale="en" />
+
+Lody's workspace sync layer builds on the CRDT engines we maintain: Flock for project catalogs, session lists, indexes, and shared config, and the open-source [Loro](https://loro.dev) engine for prompt queues, approvals, and diff comments.
+
+## Why We Do Not Store Conversations in a General CRDT
+
+As the creators and maintainers of Loro, reaching for our own engines first when building Lody was a given. Lightweight key-value state like project catalogs, session lists, and shared config lives in our LWW key-value CRDT (Flock), while rich concurrent collaborative state like prompt queues, approvals, and diff comments fits Loro well.
+
+At first, we stored AI agent conversation histories in Loro too—running everything on one engine would have been the simplest path. Once real coding sessions ran on it, we built sparse tail-write optimizations inside Loro to cut streaming write amplification, yet three structural mismatches with document CRDTs quickly surfaced.
+
+### Write-Once History Paying for Character-Level Metadata
+
+A document CRDT assumes any character anywhere could be inserted or deleted concurrently at the next instant, so it keeps a unique ID, ordering metadata, and deletion markers ([tombstones](https://en.wikipedia.org/wiki/Tombstone_(data_store))) for every character.
+
+AI conversations work the other way around: inside a turn, only the agent streams reasoning, command logs, stack traces, and code diffs, and once finished that turn becomes read-only with no in-place editing of past messages. Maintaining per-character merge metadata across tens of megabytes of immutable logs inflates memory usage, open latency, and sync bandwidth.
+
+<DocVsChatDiagram locale="en" />
+
+### Whole-Document Sync and Hydration, Without Partial Paging
+
+Because all historical edits in a document CRDT are woven into one shared state, syncing and opening operate on the whole document—you cannot fetch or read just a few turns.
+
+Across dozens of turns of terminal logs, file reads, and diffs, a single coding session quickly reaches tens of megabytes. Opening an older session on mobile or web usually means wanting only the latest page first and pulling older context as you scroll up; downloading and hydrating the full snapshot first slows down first paint and spikes memory.
+
+<CrdtFullHydrationDiagram locale="en" />
+
+### Turn-Level Branching Fits a Commit Tree
+
+Working with a coding agent regularly means reusing already-built context in parallel: keeping the main session moving on a feature while forking off to write tests, opening a side chat to check a detail, trying two implementations from the same point, or letting a teammate branch off your progress without disturbing the original thread.
+
+In our mental model for AI conversations, parallel branches should share the same prefix history, shaped like a Git commit tree. A document CRDT instead models a single linear document, so forking means copying tens of megabytes of prefix history all over again—multiplying storage and sync overhead with every branch.
+
+<LinearVsBranchTreeDiagram locale="en" />
+
+## How Roost Stores Conversation History
+
+So we wrote Roost, a data structure designed specifically for AI conversation history.
+
+Roost syncs across devices one full Turn at a time. Between turns, it preserves offline appends and conflict-free automatic merging; inside a single turn, a single bound writer streams updates while supporting live sync, compact storage, hash verification, and on-demand partial loading.
+
+### Create, Append, Seal
+
+If you stream a turn directly into a general CRDT, every chunk of assistant text or tool output lands as an edit operation in a shared container, carrying its own op ID, position, and ordering metadata. Even after the turn finishes, all that merge metadata stays attached to the history because a document CRDT keeps every offset open to future concurrent edits.
+
+In Roost, a conversation is a sequence of Turns: a user prompt is one turn, and the agent's reasoning, tool runs, and reply form the next. Each turn binds to a single writer at creation and moves through three stages:
+
+- **Create (`seq 0`)**: opens a new turn, recording its writer and the parent turn's hash;
+- **Append (`seq 1..n`)**: while the agent streams output, incremental chunks sync with strictly increasing `seq` numbers so colleagues and mobile clients watch progress live;
+- **Seal**: once the turn completes, Roost hashes the final payload together with the parent hash and signs the seal, collapsing it into an immutable read-only block storing only the final content.
+
+<RoostTurnLifecycleDiagram locale="en" />
+
+A single writer with monotonic `seq` handles flaky networks cleanly: duplicate chunks from retries deduplicate idempotently by `seq`, reconnecting peers resume right from the last received `seq`, and unsent batches stay pinned in a durable local outbox until connectivity returns. If a dev machine disconnects or crashes mid-turn before `Seal`, those unsealed streaming chunks stay strictly isolated as provisional state separate from the sealed hash chain—leaving committed history untouched so the conversation can continue cleanly off the last sealed turn.
+
+### A Git-Like Immutable Tree
+
+Because every sealed turn hashes its parent's hash, the entire session forms a [content-addressed](https://en.wikipedia.org/wiki/Content-addressable_storage) immutable tree ([Merkle-DAG](https://en.wikipedia.org/wiki/Merkle_tree))—very similar to Git commits.
+
+This is where Roost keeps conflict-free convergence: every sealed node is immutable and uniquely identified by hash, so syncing across devices reduces to taking the set union of immutable nodes—naturally commutative, associative, and idempotent. Normal back-and-forth grows linearly along the main branch. Forking to run parallel tests, ask a side question, or explore a second approach attaches a new child to that sealed parent turn: every branch shares the prefix history by hash with zero duplication, leaving the original branch untouched.
+
+If two offline devices both continue from the same historical turn, reconnecting hangs both new turns cleanly off the same tree. On flaky links where a child turn arrives before its parent, Roost buffers it in a pending-dependency queue and attaches it automatically once the parent arrives.
+
+Under a zero-knowledge cloud relay, that hash chain adds tamper protection directly: the relay cannot silently drop a turn, reorder history, or forge past output—client-side hash verification catches any discrepancy immediately.
+
+<RoostDagTreeDiagram locale="en" />
+
+### Tail-First Partial Loading
+
+Because each sealed turn is stored independently by hash, mobile and web clients can fetch just the latest page from the tail to render right away, then follow parent hashes backward page by page as you scroll into older context.
+
+That turns mobile and web clients into lightweight **partial replicas**: they cache only the recent active window and branch heads while still receiving live streaming turns, sending follow-ups, and creating branches, pulling older ancestors by hash only when scrolling back.
+
+<RoostPartialLoadDiagram locale="en" />
+
+### Storage Decoupled from Transport
+
+Roost's local store is self-contained: every write batch commits atomically inside local [SQLite](https://www.sqlite.org/) or [IndexedDB](https://developer.mozilla.org/en-US/docs/Web/API/IndexedDB_API) transactions together with its outbox and receive cursor, while syncing over a cloud relay, LAN/P2P, or multiple remotes is a transport choice on top. Paired with end-to-end encryption, data persists locally, ships encrypted, and decrypts and verifies hashes before merging into the peer's local tree.
+
+<RoostStorageTransportDiagram locale="en" />
+
+### Benchmark Numbers
+
+We measured Loro and Roost 0.5.0 side by side on the same Apple M4 machine with identical business payloads (SQLite WAL + FULL durability, `1 KiB` text + `16 KiB` tool output per assistant message, roughly `88 MB` raw content at `10,000` messages, process start RSS ~`342 MiB`):
+
+<RoostBenchmarkDiagram locale="en" />
+
+| Scale | Backend | Open | RSS growth | First dispatch | Append p95 |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| 100 msgs | Loro | 40 ms | +37 MiB | 3.1 ms | 10.4 ms |
+| 100 msgs | Roost | 146 ms | +61 MiB | 2.4 ms | 8.4 ms |
+| 1,000 msgs | Loro | 175 ms | +183 MiB | 11.8 ms | 16.8 ms |
+| 1,000 msgs | Roost | **93 ms** | **+62 MiB** | **2.3 ms** | **8.3 ms** |
+| 10,000 msgs | Loro | 2,466 ms | +1,355 MiB | 111.0 ms | 65.3 ms |
+| 10,000 msgs | Roost | **372 ms** | **+73 MiB** | **3.1 ms** | **10.5 ms** |
+
+As sessions grow from `100` to `10,000` messages, Loro's open latency and memory footprint climb linearly—reaching `2,466 ms` to open and `+1,355 MiB` RSS growth (`1.70 GiB` total RSS) at `10,000` messages. On the exact same `10,000`-message workload, Roost keeps open memory growth nearly flat (`+61 → +73 MiB`, `415 MiB` total RSS), opens **6.6× faster** (`372 ms`), cuts first-dispatch latency **35×** (`111.0 ms → 3.1 ms`), and holds append p95 at `10.5 ms`. Meanwhile, on compact state under `100` entries, Loro delivers `40 ms` opens and `+37 MiB` memory—each engine hits the exact read/write regime it was designed for.
+
+## How Flock, Loro, and Roost Fit Together
+
+In Lody, three CRDT layers split responsibilities by workload shape:
+
+- **Flock** owns lightweight key-value state: project catalogs, session lists, workspace indexes, and shared config.
+- **Loro** owns rich, concurrently edited collaborative state: prompt queues, tool approvals, and diff comments.
+- **Roost** owns large, branchable, tail-paged conversation histories.
+
+Even in a team workspace with hundreds of accumulated sessions, opening a client lets Flock and Loro sync lightweight catalogs, indexes, and active state in milliseconds so sidebars, queues, and approvals appear immediately. Past session bodies stay untouched in Roost until you open one—and even then only the latest page loads first.
+
+All three layers encrypt end to end before leaving a device so the cloud only relays ciphertext, while the execution environment that spawns agents, edits files, and runs tests always stays on each teammate's own dev machine.
+
+<LodyLayeredArchDiagram locale="en" />
+
+## Conclusion
+
+Lody's sync architecture is built around **local-first**, **data ownership**, and **privacy**. Matching each workload to the right CRDT—Flock for catalogs and config, Loro for rich collaborative state, and Roost for streaming conversation trees—keeps end-to-end encryption and local writes straightforward while letting cloud relay and P2P sync share the same data model. With Roost open-sourced, we hope this layered approach and Roost's design are useful to others building local-first or AI collaboration tools.
+
+Open-source repositories:
+
+- Lody: [github.com/LodyAI/Lody](https://github.com/LodyAI/Lody) · [Download Lody](/download)
+- Roost: [github.com/loro-dev/roost](https://github.com/loro-dev/roost)
+- Loro: [loro.dev](https://loro.dev)

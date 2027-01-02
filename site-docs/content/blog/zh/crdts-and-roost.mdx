@@ -1,0 +1,190 @@
+---
+title: 为流式对话同步设计的 CRDT
+date: 2026-12-24
+author: Lody 团队
+authorLink: https://lody.ai
+description: 介绍 Lody 为什么用 CRDT 同步多端 Agent 会话，以及专为 AI 对话历史设计的数据结构 Roost
+tag: 技术
+sidebar: false
+aside: false
+---
+
+import {
+  AcpCrdtLoopDiagram,
+  AcpWorkspaceDiagram,
+  CrdtFullHydrationDiagram,
+  DocVsChatDiagram,
+  E2eeBlobVsCrdtDiagram,
+  GitVsCrdtDiagram,
+  LinearVsBranchTreeDiagram,
+  LodyLayeredArchDiagram,
+  OfflineConflictDiagram,
+  RoostBenchmarkDiagram,
+  RoostDagTreeDiagram,
+  RoostPartialLoadDiagram,
+  RoostStorageTransportDiagram,
+  RoostTurnLifecycleDiagram,
+  TeamScenariosDiagram,
+} from '@site/components/blog-diagrams';
+
+[Lody](/zh/docs/team) 是面向团队和 Coding Agent（[Claude Code](https://claude.com/product/claude-code)、[Codex](https://github.com/openai/codex)、[Antigravity](https://antigravity.google) 等）的共享工作区。跑在你机器上的 Agent 会话可以同步到手机、其他设备或团队成员，让大家看到彼此的 Agent 对话并参与协作。
+
+Lody 采用了 [CRDT](https://crdt.tech/)（Conflict-free Replicated Data Type，无冲突复制数据类型）来做多端同步。我们的核心目标围绕 **[Local-first](https://www.inkandswitch.com/local-first/)**、**Data Ownership（数据所有权）**与 **Privacy（隐私）**：长期支持本地优先，让用户真正拥有自己的数据；借助 CRDT 让产品做到 **secure by default**，通过[端到端加密（E2EE）](https://www.cloudflare.com/learning/privacy/what-is-end-to-end-encryption/)和 P2P 连接，让用户真正控制自己的对话数据。这篇文章会介绍我们为什么用 CRDT 同步 Agent 会话，以及为什么单独设计了数据结构 [Roost](https://github.com/loro-dev/roost)。
+
+## 从单机 Agent 到多端协作
+
+Claude Code、Codex、Antigravity 这类 Coding Agent 本来面向本机场景，默认**一个客户端进程 ↔ 一个本地 Agent 进程**都在同一台电脑里。如果只需要把输出分享出去，同步其实很简单，把跑 Agent 的机器当作中心往其他设备广播即可。
+
+到了 Lody 的团队工作区中，原本只在本机进程间流转的对话变成了多台设备、多个成员同时读写的共享状态：本地 Agent 进程同一时刻只按顺序处理一轮任务，而手机上的权限确认、同事发来的补充指令、桌面端的中止操作随时可能同时到达。
+
+<AcpWorkspaceDiagram locale="zh" />
+
+## 什么是 CRDT，Lody 为什么用它
+
+在传统的中心化架构里，修改怎么合并、冲突听谁的，全在服务器上完成。客户端把改动发上去，服务器按顺序写进中心数据库，再把结果推给其他人。一旦多端离线改了同一份数据，合并就会出冲突，就像用 [Git](https://git-scm.com/) 时两个人离线改了同一处，合并时只能标出 `<<<<<<<` 停下来手动解决。
+
+<OfflineConflictDiagram locale="zh" />
+
+CRDT 把“怎么合并”的规则直接写进数据结构本身。每台设备都在本地直接读写，同步时只交换各自产生的增量操作；无论消息按什么顺序到达，各端在本地算出来的最终状态都一致。
+
+<GitVsCrdtDiagram locale="zh" />
+
+### 为什么做 Local-first 软件
+
+严格来说，Lody 目前依然通过服务端来维护同步状态，在不同地点的设备间中转和暂存数据。但引入 CRDT 后，Lody 可以按 **Local-first（本地优先）软件**的方式运行——数据优先在每台设备本地读写，网络只负责同步增量。Local-first 软件带来的好处很直接：
+
+- **本地瞬时响应**：所有读写直接发生在本地副本，切会话、翻 Diff、写评论、排队指令不用等远端接口往返转圈，跨洋或弱网下也是本地应用的速度。
+- **多人并发与离线照常工作**：工作区里的项目目录、指令队列、Diff 评论和权限审批随时会被多台设备同时修改；坐地铁、飞机、Wi-Fi 和 5G 间切网，或某台开发机短暂离线时，每台设备依然能在本地继续查看和写入，恢复联网后拉回增量自动合并。
+- **真正拥有数据（Data Ownership）**：完整可合并的副本留在用户自己的设备上，而不是只锁在中心数据库里；就算云端临时不可用，本地依然能打开、查看和继续记录。
+- **端到端加密（E2EE）与 P2P 同步**：因为合并全在各端本地完成，云端中继不需要理解具体包数据，只负责存储和转发密文增量；同时，当云端不可用时，设备之间可以直接走 P2P 线路继续同步。
+
+<TeamScenariosDiagram locale="zh" />
+
+就端到端加密来说，实现它本身并不一定需要 CRDT，但 CRDT 会让端到端加密简单很多。如果只是把整份数据加密后上传给传统数据库，一旦两台设备离线各自改了一部分再重连，服务器解不开密文，无法合并两边改动，只能拿后到达的那份直接覆盖前一份，或者干脆禁止离线写入。换成 CRDT 之后，客户端上传的是加密后的增量操作，云端中继不需要了解具体的包数据，只要保证各端收到一样的更新，就能保证各端状态一致。
+
+<E2eeBlobVsCrdtDiagram locale="zh" />
+
+### Agent 会话如何跑在 CRDT 之上
+
+具体到 Agent 会话，客户端把发送指令、补充插话、中止和权限答复写进共享的 CRDT 状态，开发机上的[本地 Daemon](/zh/docs/cli) 持续监听这份状态，按确定顺序取出待执行指令喂给本地 Agent 进程，再把流式输出、工具调用、文件 Diff 和权限请求写回共享状态。弱网或断网时，新指令留在本地和待执行队列里，网络恢复后继续执行；在本机上，桌面端和本地 Daemon 通过本机数据通道直连同步，可以绕开云端中转。
+
+<AcpCrdtLoopDiagram locale="zh" />
+
+Lody 的工作区同步层建立在我们自研的 CRDT 引擎之上：用 Flock 管理项目目录、会话列表、索引和共享配置，用开源的 [Loro](https://loro.dev) 管理待执行队列、权限审批和代码评论。
+
+## 为什么不用通用 CRDT 存对话
+
+我们是 Loro 的创始和维护团队，做 Lody 时最先用到的就是自己的引擎。项目目录、会话列表、共享配置这类轻量键值状态交给 LWW 键值 CRDT（Flock），指令队列、审批状态、Diff 评论这类需要富结构和细粒度并发合并的协作状态放在 Loro 里，各自都很合适。
+
+最初我们也直接把 AI Agent 的对话历史存进了 Loro，一套引擎管到底最省事。拿真实编码会话跑起来之后，我们先在 Loro 上做过局部尾部写入优化，缓解了流式输出时的写入开销，但很快发现文档型 CRDT 和对话历史在三个结构问题上对不上。
+
+### 写完即只读，却要维护字符级并发元数据
+
+文档型 CRDT 假设任意位置的字符下一秒都可能被多人同时增删，得给每个字符记下唯一编号、先后顺序和删除标记（[tombstone](https://en.wikipedia.org/wiki/Tombstone_(data_store))）。
+
+AI 对话则完全反过来，一轮内只由 Agent 单向流式输出思考过程、命令日志、报错堆栈和代码 Diff，写完就固定为只读，本身没有原地编辑历史消息的机制。继续为这些只读文本维护字符级合并元数据，内存占用、打开耗时和同步流量都会跟着膨胀。
+
+<DocVsChatDiagram locale="zh" />
+
+### 只能整份同步和加载，没法局部拉取和分页
+
+文档型 CRDT 的历史操作交织在同一份状态里，打开和同步都以整份文档为单位，没法只读取其中某几轮。
+
+Coding Agent 跑上几十轮，带上终端输出、文件读取和代码 Diff，单个会话很快就能到几十 MB。在手机或 Web 端打开老会话时，通常只想先看末尾最新一页，往上翻再加载更早的上下文；每次都先把整份快照下完并完整还原进内存，首屏会很慢，内存也会迅速涨起来。
+
+<CrdtFullHydrationDiagram locale="zh" />
+
+### 需要按轮分叉，结构更像提交树
+
+用 Coding Agent 干活时，经常要把前面已经铺好的上下文复用起来分头推进。比如主对话还在继续改功能，顺手从当前这一轮分叉出去并行补测试、开侧边对话追问细节，或者基于同一份上下文同时试两种方案、让同事分出一条自己的分支，几条线各跑各的互不干扰。
+
+在我们对 AI 对话的预期里，多条支线应该共用同一段前置历史，结构更像 Git 的提交树。但文档型 CRDT 维护的是单份文档的线性状态，一旦要分叉，只能把整份几十 MB 的历史原样复制一份另存，冗余存储和同步开销成倍放大。
+
+<LinearVsBranchTreeDiagram locale="zh" />
+
+## Roost 怎么存对话历史
+
+因此我们单独写了数据结构 Roost，专门用来存和同步 AI 对话历史。
+
+Roost 以一整轮对话（Turn）为单位做多端同步。轮与轮之间保留离线追加和无冲突自动合并，单轮内部则由单一写入者流式追加，同时支持实时同步、紧凑存储、哈希校验和按需局部加载。
+
+### 创建、追加、封存
+
+如果用通用 CRDT 存一轮流式输出，Agent 每生成一段文本或工具日志，都要作为共享容器的编辑操作写进去，记下每个操作的编号、位置和前后关系；就算这一轮结束，这些用于并发合并的元数据也得一直跟着历史存下来，因为文档 CRDT 默认任意位置之后还可能被多人同时修改。
+
+在 Roost 里，一段对话由一轮一轮的 Turn 组成，用户发一条指令是一个 Turn，Agent 思考、调工具并回复结果是下一个 Turn。每个 Turn 在创建时就绑定唯一的写入者，生命周期分三步：
+
+- **Create（`seq 0`）**：开启新一轮，记录写入者和上一轮的哈希；
+- **Append（`seq 1..n`）**：Agent 流式生成时，按严格递增的 `seq` 把增量同步给其他设备，同事和手机都能实时看到进度；
+- **Seal**：这一轮结束时，把整轮最终内容和上一轮哈希一起算出内容哈希并签名封存，定稿成一块只读数据，只存最终结果本身。
+
+<RoostTurnLifecycleDiagram locale="zh" />
+
+单写入者加递增 `seq` 能直接应对弱网环境。网络抖动导致的重复分片按 `seq` 幂等去重，切网重连后顺着最后一个收到的 `seq` 直接续传，尚未发出的批次留在本地持久化发件队列里等网络恢复后继续重发。如果开发机在生成到一半时突然断网或进程崩溃、没来得及 `Seal`，这批未封存的流式数据会作为临时状态和已封存的哈希链严格隔离开，不会污染历史节点，后续对话依然可以干净地接在上一轮有效封存节点之后继续往下跑。
+
+### 像 Git 一样的对话树
+
+每个封存的 Turn 都把上一轮的哈希算进了自己的哈希里，整段对话自然连成一棵[内容寻址](https://en.wikipedia.org/wiki/Content-addressable_storage)的不可变树（[Merkle-DAG](https://en.wikipedia.org/wiki/Merkle_tree)），结构和 Git commit 非常像。
+
+因为封存后的节点不可变且由哈希唯一标识，多端同步本质上是对不可变节点做并集，天然满足交换律、结合律和幂等性，在轮次这一层就能自动合并出完全一致的结果。正常一问一答沿着主干往下长；想复用当前上下文并行补测试、开侧边对话追问，或者分叉出去试另一种方案，只要以那个封存的 Turn 为父节点长出新分支，前面的历史通过哈希直接共享，不用复制整份对话，原分支也互不干扰。
+
+两台离线设备各自基于同一个历史节点继续往下聊，重连同步后两边的新轮次会自然挂在同一棵树下。弱网里如果某个子节点比父节点先一步到达，Roost 会先把它暂存在待依赖队列里，等父节点补齐后再自动接入树中。
+
+配合零知识云端中继时，这条哈希链还能顺带防篡改。云端中继只能按密文转发，连静默删掉中间某轮记录、调换顺序或伪造历史都做不到，客户端沿哈希链一验就能立刻发现异常。
+
+<RoostDagTreeDiagram locale="zh" />
+
+### 只拉最新一页，按需加载历史
+
+因为封存后的每个 Turn 都按哈希独立存储，打开长会话时，手机和 Web 端直接从末尾拉最新一页就能显示；往上翻看更早的内容时，再顺着父哈希一页一页往前加载。
+
+借助按需加载，移动端和 Web 端可以直接以**局部副本**的方式运行。本地只缓存最近活跃窗口和分支头节点，依然能实时接收新的流式输出、继续追问和创建分支，只有真正向上回溯历史时才按哈希补拉更早的节点。
+
+<RoostPartialLoadDiagram locale="zh" />
+
+### 存储和传输分开
+
+Roost 的本地存储是独立的，每批写入都在本地 [SQLite](https://www.sqlite.org/) 或 [IndexedDB](https://developer.mozilla.org/en-US/docs/Web/API/IndexedDB_API) 的事务里一起提交，同时记好待发队列和接收位置；同步走云端中继、局域网直连还是 P2P，或者同时备份到多个远端，全部由上层传输决定。配合端到端加密时，数据先存进本地、加密发出，对端解密并验完哈希后合进本地树。
+
+<RoostStorageTransportDiagram locale="zh" />
+
+### 实测数据
+
+我们在同一台 Apple M4 上用相同业务数据对比了 Loro 和 Roost 0.5.0（SQLite WAL + FULL 持久化，每条 Agent 回复含 `1 KiB` 文本和 `16 KiB` 工具输出，`10,000` 条约 `88 MB` 原始内容，进程启动基线约 `342 MiB`）：
+
+<RoostBenchmarkDiagram locale="zh" />
+
+| 规模 | 后端 | 打开耗时 | 内存净增（RSS） | 首次检索 | 追加 p95 |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| 100 条 | Loro | 40 ms | +37 MiB | 3.1 ms | 10.4 ms |
+| 100 条 | Roost | 146 ms | +61 MiB | 2.4 ms | 8.4 ms |
+| 1,000 条 | Loro | 175 ms | +183 MiB | 11.8 ms | 16.8 ms |
+| 1,000 条 | Roost | **93 ms** | **+62 MiB** | **2.3 ms** | **8.3 ms** |
+| 10,000 条 | Loro | 2,466 ms | +1,355 MiB | 111.0 ms | 65.3 ms |
+| 10,000 条 | Roost | **372 ms** | **+73 MiB** | **3.1 ms** | **10.5 ms** |
+
+随着会话从 `100` 条拉长到 `10,000` 条，Loro 的打开耗时和内存增量呈线性攀升，到达 `10,000` 条时本地打开耗时 `2,466 ms`、内存净增 `+1,355 MiB`（进程总 RSS `1.70 GiB`）。同样的 `10,000` 条数据上，Roost 的打开内存净增始终稳在一条几乎水平的线上（`+61 → +73 MiB`，总 RSS `415 MiB`），打开速度提升 **6.6 倍**（`372 ms`），首次检索快了 **35 倍**（`111.0 ms → 3.1 ms`），追加尾延迟保持在 `10.5 ms`。而在百条以内的轻量状态上，Loro 保持了 `40 ms` 打开和 `+37 MiB` 的轻巧表现，两套引擎各自命中自己最擅长的读写区间。
+
+## Flock、Loro 与 Roost 怎么配合
+
+在 Lody 里，三套 CRDT 按数据特征分工：
+
+- **Flock** 管项目目录、会话列表、工作区索引和共享配置这类轻量键值状态；
+- **Loro** 管待执行指令队列、权限审批和 Diff 评论这类需要富结构和并发编辑的协作状态；
+- **Roost** 管体量大、需要按轮分叉和倒序分页读取的对话历史。
+
+哪怕一个团队工作区里已经攒了几百条历史会话，打开客户端时 Flock 和 Loro 也只需同步轻量的目录、索引和活跃状态，侧边栏、任务队列和审批状态马上就能显示出来；历史会话的正文都留在 Roost 里，不点开就不占内存也不耗流量，点开之后也只先拉末尾最新一页。
+
+三层数据在离开设备前都做端到端加密，云端只中转密文；真正启动 Agent、读写代码和跑测试的运行环境，始终留在每个成员自己的开发机上。
+
+<LodyLayeredArchDiagram locale="zh" />
+
+## 结语
+
+Lody 围绕 **Local-first**、**Data Ownership** 和 **Privacy** 设计同步层。让不同的 CRDT 各司其职——Flock 管目录与配置、Loro 管富协作状态、Roost 管流式对话树——既让端到端加密和本地读写保持简洁，也让云端中继与 P2P 同步都能建立在同一套数据模型之上。随着 Roost 开源，希望这套分层设计和 Roost 的实现能给同样在做本地优先或 AI 协作工具的开发者提供参考。
+
+相关开源项目：
+
+- Lody：[github.com/LodyAI/Lody](https://github.com/LodyAI/Lody) · [下载试用](/zh/download)
+- Roost：[github.com/loro-dev/roost](https://github.com/loro-dev/roost)
+- Loro：[loro.dev](https://loro.dev)
