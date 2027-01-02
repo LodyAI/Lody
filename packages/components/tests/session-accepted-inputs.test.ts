@@ -6316,29 +6316,21 @@ describe('loro queued input deduplication after Stop pauses revisionId', () => {
 
   it('cleans up a paused enqueue row after restart without re-executing it', async () => {
     const s = await buildPausedScenario();
-    const first = s.makeRuntime().pending;
-    first.enqueue({
-      id: s.inputId,
-      workspaceId: s.workspaceId,
-      sessionId: s.sessionId,
-      targetMachineId: s.machineId,
-      historyBackend: 'loro',
-      delivery: { kind: 'queue' },
-      attachments: [],
-      entry: s.send.entry,
-      queue: s.send.queue,
+    const { runtime, pending: first } = s.makeRuntime();
+    await acceptSessionUserTurn(runtime, s.sessionId, s.send.entry, { kind: 'queue' }, undefined, {
+      task: s.taskText,
+      userTurnId: s.inputId,
+      acpSessionConfig: s.send.entry.inputConfig,
     });
-    await when(first, () => first.getSnapshot().some((r) => r.id === s.inputId));
-    await when(
-      first,
-      () =>
-        !first.hasSession(s.sessionId) ||
-        first.getSnapshot().some((r) => r.id === s.inputId && r.inputState === 'confirmed')
+    await when(first, () =>
+      first.getSnapshot().some((r) => r.id === s.inputId && r.inputState === 'confirmed')
     );
+    expect(s.requestCalls).toHaveLength(1);
     await first.dispose();
 
     const restored = s.makeRuntime().pending;
     await restored.resume?.();
+    expect(restored.has(s.inputId)).toBe(true);
     const items = projectedQueue(s.store.getState());
     const queuedTurnIds = indexQueuedTurnIds(items, sessionInputDocument(s.store.getState()));
     expect(selectPendingQueueSends(restored.getSnapshot(), s.sessionId, queuedTurnIds)).toEqual([]);
@@ -6350,6 +6342,59 @@ describe('loro queued input deduplication after Stop pauses revisionId', () => {
     } finally {
       await storage.close();
     }
-    expect(s.requestCalls).toEqual([]);
+    expect(s.requestCalls).toHaveLength(1);
+  });
+
+  it('retains pre-existing outbox residuals when causal pause/remove evidence is missing or mismatched', async () => {
+    const mismatchedSource = await buildPausedScenario();
+    mismatchedSource.doc.getMap('inputQueueReceipts').set(mismatchedSource.pausedOp, {
+      ...mismatchedSource.pausedReceipt,
+      sourceRevisionId: 'qr1:' + 'f'.repeat(64),
+    });
+    mismatchedSource.doc.commit();
+    expect(ownerInputVisible(mismatchedSource.send, mismatchedSource.store)).toBe(false);
+
+    const missingRemoveReceipt = await buildPausedScenario();
+    missingRemoveReceipt.doc.getList('inputQueue').delete(0, 1);
+    missingRemoveReceipt.doc.getMap('inputQueueHeads').set(missingRemoveReceipt.inputId, 'gone-op');
+    missingRemoveReceipt.doc.commit();
+    expect(ownerInputVisible(missingRemoveReceipt.send, missingRemoveReceipt.store)).toBe(false);
+
+    const missingPause = await buildPausedScenario();
+    missingPause.doc.getMap('inputQueueReceipts').delete(missingPause.pausedOp);
+    missingPause.doc.commit();
+    expect(ownerInputVisible(missingPause.send, missingPause.store)).toBe(false);
+
+    // Ensure acknowledgeLanded preserves the IndexedDB row when evidence is incomplete.
+    const { runtime, pending: first } = missingPause.makeRuntime();
+    await acceptSessionUserTurn(
+      runtime,
+      missingPause.sessionId,
+      missingPause.send.entry,
+      { kind: 'queue' },
+      undefined,
+      {
+        task: missingPause.taskText,
+        userTurnId: missingPause.inputId,
+        acpSessionConfig: missingPause.send.entry.inputConfig,
+      }
+    );
+    await when(first, () =>
+      first.getSnapshot().some((r) => r.id === missingPause.inputId && r.inputState === 'confirmed')
+    );
+    expect(missingPause.requestCalls).toHaveLength(1);
+    await first.dispose();
+
+    const restored = missingPause.makeRuntime().pending;
+    await restored.resume?.();
+    await restored.acknowledgeLanded?.([missingPause.inputId]);
+    expect(restored.has(missingPause.inputId)).toBe(true);
+    const storage = createSessionInputStorage(missingPause.userId, missingPause.workspaceId);
+    try {
+      expect(await storage.list()).toHaveLength(1);
+    } finally {
+      await storage.close();
+    }
+    expect(missingPause.requestCalls).toHaveLength(1);
   });
 });
