@@ -1459,6 +1459,7 @@ const AcpCapabilityCacheEntrySchema = z.object({
   authMethods: z.array(MachineAcpAuthMethodSummarySchema).optional(),
   sessionFork: z.boolean().optional(),
   acknowledgedSteer: z.boolean().optional(),
+  steerConfigPolicy: z.enum(['active', 'apply']).optional(),
   sessionTitle: z.boolean().optional(),
   systemPrompt: z.boolean().optional(),
   rateLimits: z.object({ version: z.literal(1), query: z.literal(true).optional() }).optional(),

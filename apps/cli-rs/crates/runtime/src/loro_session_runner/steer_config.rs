@@ -103,6 +103,21 @@ impl LoroSessionRunner {
         {
             return Err(reason.to_string());
         }
+        if self
+            .has_earlier_pending_history_turn(
+                workspace_id,
+                session_id,
+                &turn.turn_id,
+                &expected_active_turn_id,
+                meta,
+            )
+            .await
+        {
+            return Err(
+                "An earlier message is waiting for a new turn, so this message needs to wait in order."
+                    .to_string(),
+            );
+        }
 
         match policy {
             SteerConfigPolicy::Active => {
@@ -177,6 +192,101 @@ impl LoroSessionRunner {
         }
         Ok(())
     }
+
+    async fn has_earlier_pending_history_turn(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        incoming_turn_id: &str,
+        active_turn_id: &str,
+        meta: Option<&LoroMetaSessionInfo>,
+    ) -> bool {
+        let is_roost = meta.and_then(|m| m.history_backend.as_deref()) == Some("roost");
+        let (dp, ws, sid, incoming, active) = (
+            Arc::clone(&self.data_plane),
+            workspace_id.clone(),
+            session_id.to_owned(),
+            incoming_turn_id.to_owned(),
+            active_turn_id.to_owned(),
+        );
+        tokio::task::spawn_blocking(move || {
+            let fields = dp
+                .read_session_meta_fields_map(&ws, &sid)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let mut missing_ids: BTreeSet<&str> = fields
+                .get("lastMissingHistoryUserMsgId")
+                .and_then(Value::as_str)
+                .into_iter()
+                .collect();
+            if let Some(obj) = fields
+                .get("missingHistoryUserMsgIds")
+                .and_then(Value::as_object)
+            {
+                missing_ids.extend(
+                    obj.iter()
+                        .filter(|(_, v)| {
+                            v.as_bool() == Some(true) || v.is_number() || v.is_string()
+                        })
+                        .map(|(k, _)| k.as_str()),
+                );
+            }
+            let rows: Vec<(String, String)> = if is_roost {
+                dp.roost_read_raw_entries(&ws, &sid)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|e| e.get("role").and_then(Value::as_str) == Some("user"))
+                    .filter_map(|e| {
+                        let id = e.get("id")?.as_str()?.to_owned();
+                        let st = e
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        Some((id, st))
+                    })
+                    .collect()
+            } else {
+                dp.read_pending_loro_session_turns(&ws, &sid)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|t| (t.turn_id, t.status))
+                    .collect()
+            };
+            let seen_statuses: BTreeMap<&str, &str> = rows
+                .iter()
+                .map(|(id, st)| (id.as_str(), st.as_str()))
+                .collect();
+            for (id, st) in &rows {
+                if id == &incoming {
+                    break;
+                }
+                if id != &active
+                    && !missing_ids.contains(id.as_str())
+                    && matches!(st.as_str(), "pending" | "seen" | "prepared")
+                {
+                    return true;
+                }
+            }
+            fields
+                .get("steerTurnStatuses")
+                .and_then(Value::as_object)
+                .is_some_and(|statuses| {
+                    statuses.iter().any(|(id, st)| {
+                        st.as_str() == Some("pending")
+                            && id != &incoming
+                            && id != &active
+                            && !missing_ids.contains(id.as_str())
+                            && seen_statuses.get(id.as_str()).is_none_or(|h| {
+                                matches!(*h, "pending" | "seen" | "prepared" | "pending_apply")
+                            })
+                    })
+                })
+        })
+        .await
+        .unwrap_or(false)
+    }
 }
 
 fn values_match_for_config(config_id: &str, requested: &Value, candidate: &Value) -> bool {
@@ -226,9 +336,7 @@ fn check_steer_agent_or_mcp_change(
             return Some("The agent changed, so this message needs a new turn.");
         }
     }
-    if let Some(active) = active_turn_config
-        && (!turn.mcp_server_ids.is_empty() || !active.mcp_server_ids.is_empty())
-    {
+    if let Some(active) = active_turn_config {
         let same_mcp = turn.mcp_server_ids.len() == active.mcp_server_ids.len()
             && turn
                 .mcp_server_ids

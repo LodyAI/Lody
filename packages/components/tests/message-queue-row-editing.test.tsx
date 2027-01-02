@@ -236,6 +236,35 @@ describe('queued message editing commits', () => {
     expect(later!.querySelector('[aria-label*="Steer"]')).toBeNull();
   });
 
+  it('shows Send now on config-incompatible head rows and hides doomed Steer on incompatible later rows', async () => {
+    const firstIncompatible = { ...makeItem(), $cid: 'cid-0', userTurnId: 'turn-0', task: 'New mode' };
+    const secondCompatible = { ...makeItem(), $cid: 'cid-1', userTurnId: 'turn-1', task: 'Same mode' };
+    const thirdIncompatible = { ...makeItem(), $cid: 'cid-2', userTurnId: 'turn-2', task: 'Later new mode' };
+    const view = await renderQueue({
+      items: [firstIncompatible, secondCompatible, thirdIncompatible],
+      nativeSteerAvailable: true,
+      canSteerItem: (item) => item.$cid === 'cid-1',
+      sendWhileIdle: false,
+    });
+    const rows = view.querySelectorAll<HTMLElement>('[data-message-queue-row]');
+    expect(rows).toHaveLength(3);
+    expect(
+      rows[0]!.querySelector('[aria-label="Interrupt the active response and send this message"]')
+        ?.textContent
+    ).toBe('Send now');
+    expect(
+      rows[0]!.querySelector('[aria-label="Steer the active response with this message"]')
+    ).toBeNull();
+    expect(
+      rows[1]!.querySelector('[aria-label="Steer the active response with this message"]')
+        ?.textContent
+    ).toBe('Steer');
+    expect(rows[2]!.querySelector('[aria-label*="Steer"]')).toBeNull();
+    expect(
+      rows[2]!.querySelector('[aria-label="Interrupt the active response and send this message"]')
+    ).toBeNull();
+  });
+
   it('uses the interrupt-and-send label inside the touch More menu when steering falls back', async () => {
     await act(async () => {
       root?.render(

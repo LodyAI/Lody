@@ -134,10 +134,13 @@ import {
   X,
 } from 'lucide-react';
 import {
+  findSteerConfigMismatchBetweenTurns,
   getServerTimeOffset,
   isAgentIdentityDifferent,
+  resolveActiveTurnRunConfig,
   resolveSessionPresenceLastOutputAtMs,
   resolveSessionPullRequests,
+  type SteerTurnConfigSnapshot,
 } from '@lody/shared';
 import {
   buildLocalizedSnoozePresets,
@@ -3211,6 +3214,7 @@ export const SessionChatInterface = memo(
       modeOptions,
       modelOptions,
       nativeSteerSupport,
+      steerConfigPolicy,
       selectConfigOption: handleConfigOptionChange,
       selectMode: handleModeChange,
       selectModel: handleModelChange,
@@ -5369,6 +5373,60 @@ export const SessionChatInterface = memo(
       }, STOPPING_FEEDBACK_TIMEOUT_MS);
       return () => window.clearTimeout(timer);
     }, [stoppingTargetKey]);
+    const activeTurnRunConfig = useMemo(
+      () =>
+        resolveActiveTurnRunConfig({
+          history: sessionHistory,
+          activeAssistantTurnId,
+          acpRuntimeConfig: sessionDoc?.acpRuntimeConfig,
+          sessionAcpSessionId: session.acpSessionId,
+          sessionAgent: {
+            agentConfigId: session.agentConfigId,
+            cliType: session.cliType,
+            agentType: session.agentType,
+          },
+        }),
+      [
+        activeAssistantTurnId,
+        session.acpSessionId,
+        session.agentConfigId,
+        session.agentType,
+        session.cliType,
+        sessionDoc?.acpRuntimeConfig,
+        sessionHistory,
+      ]
+    );
+    const isConfigIncompatibleWithActiveTurn = useCallback(
+      (candidate: SteerTurnConfigSnapshot): boolean =>
+        findSteerConfigMismatchBetweenTurns({
+          candidate,
+          active: activeTurnRunConfig,
+          configPolicy: steerConfigPolicy,
+        }) !== null,
+      [activeTurnRunConfig, steerConfigPolicy]
+    );
+    const composerSteerBlockedByConfigChange = useMemo(() => {
+      if (switchesCommittedAgent) return true;
+      return isConfigIncompatibleWithActiveTurn({
+        agentConfigId: agentSwitch.activeTarget.agentConfigId,
+        cliType: agentSwitch.activeTarget.cliType,
+        agentType: agentSwitch.activeTarget.agentType,
+        modeId: selectedModeId,
+        modelId: selectedModelId,
+        configOptionValues,
+        mcpServerIds: mcpSelection.selectedIds,
+      });
+    }, [
+      agentSwitch.activeTarget.agentConfigId,
+      agentSwitch.activeTarget.agentType,
+      agentSwitch.activeTarget.cliType,
+      configOptionValues,
+      isConfigIncompatibleWithActiveTurn,
+      mcpSelection.selectedIds,
+      selectedModeId,
+      selectedModelId,
+      switchesCommittedAgent,
+    ]);
     const resolvedComposerBusyRoute = resolveSessionMessageSubmitRoute({
       forceDirect: false,
       forceQueue: false,
@@ -5377,12 +5435,16 @@ export const SessionChatInterface = memo(
       hasUnfinishedAssistantTurn: activeAssistantTurnId != null,
       queuedMessageBehavior,
       nativeSteerSupport: isSessionActive ? nativeSteerSupport : 'unknown',
+      steerBlockedByConfigChange: composerSteerBlockedByConfigChange,
       steerForceInterrupt,
     });
     const composerBusySubmitRoute =
       resolvedComposerBusyRoute.type === 'direct_dispatch' ? null : resolvedComposerBusyRoute.type;
     const canInvertBusySubmit =
-      isSessionActive && nativeSteerSupport === 'supported' && activeAssistantTurnId != null;
+      isSessionActive &&
+      nativeSteerSupport === 'supported' &&
+      !composerSteerBlockedByConfigChange &&
+      activeAssistantTurnId != null;
     const latestCompletedProposedPlan = useMemo(
       () => latestProposedPlanFromFacts(turnFacts.ordered),
       [turnFacts.ordered]
@@ -5707,6 +5769,23 @@ export const SessionChatInterface = memo(
         const turnModelId =
           options?.modelIdOverride !== undefined ? options.modelIdOverride : selectedModelId;
         const turnConfigOptionValues = options?.configOptionValuesOverride ?? configOptionValues;
+        const turnMcpServerIds =
+          options?.mcpServerIds !== undefined ? options.mcpServerIds : mcpSelection.selectedIds;
+        const turnSteerBlockedByConfigChange =
+          switchesCommittedAgent ||
+          isConfigIncompatibleWithActiveTurn({
+            agentConfigId:
+              options?.agentConfigOverride?.agentConfigId ??
+              agentSwitch.activeTarget.agentConfigId,
+            cliType:
+              options?.agentConfigOverride?.cliType ?? agentSwitch.activeTarget.cliType,
+            agentType:
+              options?.agentConfigOverride?.agentType ?? agentSwitch.activeTarget.agentType,
+            modeId: turnModeId,
+            modelId: turnModelId,
+            configOptionValues: turnConfigOptionValues,
+            mcpServerIds: turnMcpServerIds,
+          });
         const forceDirect = options?.forceDirect === true;
         const submitRoute = resolveSessionMessageSubmitRoute({
           forceDirect,
@@ -5717,6 +5796,7 @@ export const SessionChatInterface = memo(
           queuedMessageBehavior,
           // Dispatch optimism can require queuing, but cannot identify a live target.
           nativeSteerSupport: isSessionActive ? nativeSteerSupport : 'unknown',
+          steerBlockedByConfigChange: turnSteerBlockedByConfigChange,
           steerForceInterrupt,
         });
         const startedAtMs = getPerformanceNowMs();
@@ -5868,6 +5948,12 @@ export const SessionChatInterface = memo(
         selectedModeId,
         selectedModelId,
         steerForceInterrupt,
+        switchesCommittedAgent,
+        isConfigIncompatibleWithActiveTurn,
+        mcpSelection.selectedIds,
+        agentSwitch.activeTarget.agentConfigId,
+        agentSwitch.activeTarget.cliType,
+        agentSwitch.activeTarget.agentType,
         t,
       ]
     );
@@ -7769,6 +7855,16 @@ export const SessionChatInterface = memo(
       setInterruptingQueueItem(null);
     }
 
+    const canSteerQueuedItem = useCallback(
+      (item: MessageQueueItem): boolean => {
+        if (!isSessionActive || !nativeSteerAvailable) return false;
+        const cfg = normalizeSessionTurnInputConfig(item.acpSessionConfig);
+        if (!cfg) return false;
+        return !isConfigIncompatibleWithActiveTurn(cfg);
+      },
+      [isConfigIncompatibleWithActiveTurn, isSessionActive, nativeSteerAvailable]
+    );
+
     const handleSteerQueuedMessage = useCallback(
       async (item: MessageQueueItem, forceInterrupt = false) => {
         if (
@@ -7780,8 +7876,8 @@ export const SessionChatInterface = memo(
         }
         const targetTurnId = activeAssistantTurnId;
         if (!targetTurnId && isSessionWorking) return;
-        const guide = Boolean(
-          !forceInterrupt && isSessionActive && targetTurnId && nativeSteerAvailable
+        let guide = Boolean(
+          !forceInterrupt && isSessionActive && targetTurnId && canSteerQueuedItem(item)
         );
         if (targetTurnId && !guide && !item.paused && messageQueue[0]?.$cid !== item.$cid) return;
         steeringQueueItemIdsRef.current.add(item.$cid);
@@ -7795,7 +7891,12 @@ export const SessionChatInterface = memo(
             const current = await runtime.sendResources.withSessionStore(session.id, (store) => {
               const queue = projectedQueue(store.getState());
               const row = queue.find((candidate) => candidate.$cid === item.$cid);
-              if (targetTurnId && !guide && !row?.paused && queue[0]?.$cid !== item.$cid) return;
+              if (!row) return;
+              const currentGuide = Boolean(
+                !forceInterrupt && isSessionActive && targetTurnId && canSteerQueuedItem(row)
+              );
+              if (targetTurnId && !currentGuide && !row.paused && queue[0]?.$cid !== item.$cid)
+                return;
               return row;
             });
             if (!current) return;
@@ -7804,6 +7905,9 @@ export const SessionChatInterface = memo(
               return;
             }
             item = current;
+            guide = Boolean(
+              !forceInterrupt && isSessionActive && targetTurnId && canSteerQueuedItem(item)
+            );
           }
           if (isSessionQueueRevision(item.$cid)) {
             if (!runtime) throw new Error(t('sessions.sendError'));
@@ -7920,7 +8024,7 @@ export const SessionChatInterface = memo(
         isSessionActive,
         isSessionWorking,
         messageQueue,
-        nativeSteerAvailable,
+        canSteerQueuedItem,
         pendingSendQueueCid,
         removeMessageQueueItem,
         requestSessionCancel,
@@ -9801,6 +9905,7 @@ export const SessionChatInterface = memo(
                                 (Boolean(activeAssistantTurnId) || !isSessionWorking)
                               }
                               nativeSteerAvailable={isSessionActive && nativeSteerAvailable}
+                              canSteerItem={canSteerQueuedItem}
                               sendWhileIdle={queueSendWhileIdle}
                               pendingSendCid={pendingSendQueueCid}
                               pendingSendCids={steeringQueueItemIds}

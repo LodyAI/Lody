@@ -484,6 +484,7 @@ async fn local_provider_setup_save_fail_retry_ready_post_auth_and_restart_resume
                 available_commands: Vec::new(),
                 session_fork: false,
                 acknowledged_steer: false,
+                steer_config_policy: None,
                 session_title: false,
                 rate_limits_query: false,
                 goal_actions: Vec::new(),

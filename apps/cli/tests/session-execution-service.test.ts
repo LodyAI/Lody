@@ -1070,6 +1070,70 @@ describe('SessionExecutionService', () => {
     }
   );
 
+  it('blocks later steers when an earlier pending turn is waiting in history', async () => {
+    const historyRows = [
+      { id: 'user-1', role: 'user', status: 'processing', items: [], timestamp: '2026-07-11T00:00:00.000Z' },
+      { id: 'user-2', role: 'user', status: 'pending', items: [], timestamp: '2026-07-11T00:00:01.000Z' },
+    ];
+    const sessionDoc = withHistoryPort({
+      getHistory: () => historyRows as never,
+      updateHistory: vi.fn(async () => {}),
+    });
+    const service = new SessionExecutionService(
+      createBaseDeps({
+        workspaceDocument: {
+          repo: { upsertDocMeta: vi.fn(async () => {}), getDocMeta: vi.fn(async () => undefined) },
+          getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
+        } as unknown as LoroDocumentManager,
+      })
+    );
+    const sessionId = 'session-pending-order' as SessionId;
+    const steerPrompt = vi.fn();
+    registerTestTurnRuntime(service, sessionId, {
+      sessionId,
+      turnId: 'assistant:user-1',
+      userTurnId: 'user-1',
+      invocation: {
+        sourceTurnId: 'user-1',
+        requesterUserId: 'user-1',
+        inputConfig: { prompt: 'start', modeId: 'workspace-write' },
+      },
+      session: {
+        agentClient: {
+          getAcknowledgedSteerCapability: vi.fn(() => ({
+            transport: 'request' as const,
+            requestMethod: '_lody/session/steer',
+            appliedNotificationMethod: 'lody/session/steer_applied',
+            upstreamTurn: 'same' as const,
+            configPolicy: 'active' as const,
+          })),
+          findSteerConfigMismatch: vi.fn(() => null),
+          steerPrompt,
+          isCreated: () => true,
+        },
+        acpSessionId: 'acp-pending-order' as ACPSessionId,
+        getMcpServerIds: () => [],
+      },
+      promptInFlight: true,
+    });
+
+    await expect(
+      service.steerSession({
+        sessionId,
+        expectedTurnId: 'assistant:user-1',
+        userTurnId: 'user-3',
+        userId: 'user-1',
+        timestamp: '2026-07-11T00:00:02.000Z',
+        inputConfig: { prompt: 'steer with same config' },
+      })
+    ).resolves.toMatchObject({
+      applied: false,
+      disposition: 'unsupported',
+      error: expect.stringContaining('earlier message is waiting'),
+    });
+    expect(steerPrompt).not.toHaveBeenCalled();
+  });
+
   it('retires a degraded MCP mount only once its catalog becomes readable', async () => {
     const deps = createBaseDeps();
     let fingerprint: string | undefined;

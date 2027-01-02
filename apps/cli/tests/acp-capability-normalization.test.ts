@@ -174,13 +174,26 @@ describe('ACP capability normalization', () => {
     expect(capabilities.modelReasoningEfforts).toBeUndefined();
   });
 
-  it('preserves acknowledged steering support discovered from the live client', () => {
-    const capabilities = normalizeAcpSessionCapabilities(
+  it('preserves acknowledged steering support and config policy discovered from the live client', () => {
+    const activeCaps = normalizeAcpSessionCapabilities(
       { modes: { availableModes: [] } },
-      { acknowledgedSteer: true }
+      { acknowledgedSteer: true, steerConfigPolicy: 'active' }
     );
+    expect(activeCaps.acknowledgedSteer).toBe(true);
+    expect(activeCaps.steerConfigPolicy).toBe('active');
 
-    expect(capabilities.acknowledgedSteer).toBe(true);
+    const applyCaps = normalizeAcpSessionCapabilities(
+      { modes: { availableModes: [] } },
+      { acknowledgedSteer: true, steerConfigPolicy: 'apply' }
+    );
+    expect(applyCaps.steerConfigPolicy).toBe('apply');
+
+    const unsupportedCaps = normalizeAcpSessionCapabilities(
+      { modes: { availableModes: [] } },
+      { acknowledgedSteer: false, steerConfigPolicy: 'active' }
+    );
+    expect(unsupportedCaps.acknowledgedSteer).toBe(false);
+    expect(unsupportedCaps.steerConfigPolicy).toBeUndefined();
   });
 
   it('backfills legacy modes and modelReasoningEfforts for ACP v2 responses without top-level modes/models', () => {

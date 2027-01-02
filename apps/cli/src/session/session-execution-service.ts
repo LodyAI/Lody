@@ -981,6 +981,7 @@ export type SessionExecutionServiceDeps = {
     availableCommands?: AcpCommandSummary[];
     sessionFork: boolean;
     acknowledgedSteer: boolean;
+    steerConfigPolicy?: AcpCapabilityCacheEntry['steerConfigPolicy'];
     sessionTitle?: boolean;
     systemPrompt?: boolean;
     rateLimits?: LodyRateLimitsCapability;
@@ -2270,6 +2271,8 @@ export class SessionExecutionService {
     inputConfig: SessionTurnInputConfig;
   }): Promise<SessionSteerResponse | { response: Promise<SessionSteerResponse> }> {
     let preparedDoc: SessionDocument | undefined;
+    let preparedMeta: SessionMeta | undefined;
+    let preparedBackend: SessionBackend | undefined;
     const reject = (
       disposition: Exclude<SessionSteerResponse['disposition'], 'applied'>,
       error?: string
@@ -2425,10 +2428,12 @@ export class SessionExecutionService {
         this.deps.workspaceDocument.getOrCreateSessionDoc(options.sessionId)
       );
       const meta = await wait(this.getSessionMeta(options.sessionId));
+      preparedMeta = meta ?? undefined;
       if (preparedDoc.hasOwnedInput?.(options.userTurnId, meta)) {
         return reject('delivery-unknown', 'Input belongs to the Session host.');
       }
       const backend = await wait(createSessionBackend(preparedDoc, meta));
+      preparedBackend = backend;
       const previousOperation = await backend.getSteerOperationRecord(
         getSteerOperationId(options.userTurnId)
       );
@@ -2565,6 +2570,25 @@ export class SessionExecutionService {
           (await rejectAndPromote(
             'unsupported',
             'The MCP selection or configuration changed, so this message needs a new turn.'
+          ))
+        );
+      }
+      if (
+        await wait(
+          this.hasEarlierPendingHistoryTurn(
+            options.sessionId,
+            preparedBackend,
+            preparedMeta,
+            options.userTurnId,
+            runtime.userTurnId
+          )
+        )
+      ) {
+        return (
+          (await rejectBeforeProviderSubmission()) ??
+          (await rejectAndPromote(
+            'unsupported',
+            'An earlier message is waiting for a new turn, so this message needs to wait in order.'
           ))
         );
       }
@@ -3415,6 +3439,45 @@ export class SessionExecutionService {
     } finally {
       span.end({ outcome });
     }
+  }
+
+  private async hasEarlierPendingHistoryTurn(
+    sessionId: SessionId,
+    backend: SessionBackend | undefined,
+    meta: SessionMeta | undefined,
+    incomingUserTurnId: string,
+    activeUserTurnId: string | undefined
+  ): Promise<boolean> {
+    const entries = backend ? await backend.readDispatchHistory([], { repair: false }) : [];
+    const seen = new Map<string, string | undefined>();
+    const isIgnored = (id: string) =>
+      id === incomingUserTurnId ||
+      id === activeUserTurnId ||
+      isMissingHistoryUserTurn(meta, id) ||
+      this.isInboxInputCanceled(sessionId, id) ||
+      this.isInboxInputEnded(sessionId, id);
+    for (const e of entries) if (e.role === 'user') seen.set(e.id, e.status);
+    for (const e of entries) {
+      if (e.role !== 'user') continue;
+      if (e.id === incomingUserTurnId) break;
+      if (
+        !isIgnored(e.id) &&
+        (e.status === 'pending' || e.status === 'seen' || e.status === 'prepared')
+      ) {
+        return true;
+      }
+    }
+    return Object.entries(meta?.steerTurnStatuses ?? {}).some(([id, status]) => {
+      if (status !== 'pending' || isIgnored(id)) return false;
+      const hist = seen.get(id);
+      return (
+        hist === undefined ||
+        hist === 'pending' ||
+        hist === 'seen' ||
+        hist === 'prepared' ||
+        hist === 'pending_apply'
+      );
+    });
   }
 
   /**
@@ -11136,6 +11199,7 @@ export class SessionExecutionService {
         capabilities.acknowledgedSteer,
         capabilities.goalActions,
         {
+          steerConfigPolicy: capabilities.steerConfigPolicy,
           sessionTitle: capabilities.sessionTitle,
           systemPrompt: capabilities.systemPrompt,
           rateLimits: capabilities.rateLimits,
@@ -11743,6 +11807,7 @@ export class SessionExecutionService {
         availableCommands = [],
         sessionFork,
         acknowledgedSteer,
+        steerConfigPolicy,
         sessionTitle,
         systemPrompt,
         rateLimits,
@@ -11843,6 +11908,7 @@ export class SessionExecutionService {
         goalActions,
         {
           signal: options.signal,
+          steerConfigPolicy,
           sessionTitle,
           systemPrompt,
           rateLimits,

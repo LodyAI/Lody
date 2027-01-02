@@ -224,6 +224,8 @@ pub struct AcpCapabilityRefreshOutcome {
     pub available_commands: Vec<AcpCommandSummary>,
     pub session_fork: bool,
     pub acknowledged_steer: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steer_config_policy: Option<SteerConfigPolicy>,
     pub session_title: bool,
     pub goal_actions: Vec<String>,
     #[serde(default)]
@@ -245,6 +247,8 @@ pub struct AcpObservedSessionCapabilities {
     pub available_commands: Vec<AcpCommandSummary>,
     pub session_fork: bool,
     pub acknowledged_steer: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steer_config_policy: Option<SteerConfigPolicy>,
     pub session_title: bool,
     pub goal_actions: Vec<String>,
     #[serde(default)]
@@ -275,6 +279,7 @@ impl AcpObservedSessionCapabilities {
             available_commands: self.available_commands,
             session_fork: self.session_fork,
             acknowledged_steer: self.acknowledged_steer,
+            steer_config_policy: self.steer_config_policy,
             session_title: self.session_title,
             goal_actions: self.goal_actions,
             rate_limits_query: self.rate_limits_query,
@@ -677,6 +682,14 @@ impl SteerConfigPolicy {
             "active" => Some(Self::Active),
             "apply" => Some(Self::Apply),
             _ => None,
+        }
+    }
+
+    /// Returns the wire representation (`"active"` or `"apply"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Apply => "apply",
         }
     }
 }

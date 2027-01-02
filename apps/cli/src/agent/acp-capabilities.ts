@@ -361,6 +361,7 @@ export async function fetchAcpCapabilities(
         systemPrompt: client.supportsSystemPrompt(),
         rateLimits: client.getRateLimitsCapability(),
         acknowledgedSteer: client.supportsAcknowledgedSteer(),
+        steerConfigPolicy: client.getAcknowledgedSteerCapability()?.configPolicy,
         goalActions: client.getGoalCapability()?.actions.slice(),
         agent: { cliType, agentType },
       });

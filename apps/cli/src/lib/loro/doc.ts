@@ -7531,6 +7531,7 @@ type MachineMetaPatch = Partial<MachineMeta> & Pick<MachineMeta, 'id'>;
 
 export type AcpCapabilityWriteOptions = {
   signal?: AbortSignal;
+  steerConfigPolicy?: AcpCapabilityCacheEntry['steerConfigPolicy'];
   sessionTitle?: boolean;
   /** Runtime advertised standard ACP `sessionCapabilities.systemPrompt`. */
   systemPrompt?: boolean;
@@ -7576,6 +7577,7 @@ const serializeAcpCapabilityWithoutFetchTime = (entry: AcpCapabilityCacheEntry):
     authMethods: entry.authMethods,
     sessionFork: entry.sessionFork,
     acknowledgedSteer: entry.acknowledgedSteer,
+    steerConfigPolicy: entry.steerConfigPolicy,
     goalActions: entry.goalActions,
     sessionTitle: entry.sessionTitle,
     systemPrompt: entry.systemPrompt,
@@ -7748,6 +7750,9 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
       authMethods: options.authMethods,
       sessionFork,
       acknowledgedSteer,
+      ...(acknowledgedSteer && options.steerConfigPolicy
+        ? { steerConfigPolicy: options.steerConfigPolicy }
+        : {}),
       goalActions: goalActions?.length ? goalActions : undefined,
       sessionTitle: options.sessionTitle,
       systemPrompt: options.systemPrompt,

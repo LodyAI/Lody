@@ -41,6 +41,7 @@ export * from './bot-work-items';
 export * from './message-text-spans';
 export * from './deepseek-harness';
 export * from './acp-run-config';
+export * from './steer-config';
 export * from './acp-startup-budget';
 export * from './image-file-types';
 export * from './custom-acp-command';

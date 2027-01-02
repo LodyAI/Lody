@@ -6,6 +6,7 @@ import {
   type AcpModelControls,
   type AcpCommandSummary,
   type AcpConfigOptionSummary,
+  type AcpSteerConfigPolicy,
   type SessionGoalAction,
 } from '@lody/shared';
 import type {
@@ -23,6 +24,7 @@ export type AcpCapabilitiesResult = {
   availableCommands?: AcpCommandSummary[];
   sessionFork: boolean;
   acknowledgedSteer: boolean;
+  steerConfigPolicy?: AcpSteerConfigPolicy;
   sessionTitle?: boolean;
   /** Runtime advertised standard ACP `sessionCapabilities.systemPrompt`. */
   systemPrompt?: boolean;
@@ -268,6 +270,7 @@ export function normalizeAcpSessionCapabilities(
   lifecycleCapabilities: {
     sessionFork?: boolean;
     acknowledgedSteer?: boolean;
+    steerConfigPolicy?: AcpSteerConfigPolicy;
     sessionTitle?: boolean;
     systemPrompt?: boolean;
     rateLimits?: LodyRateLimitsCapability;
@@ -336,6 +339,9 @@ export function normalizeAcpSessionCapabilities(
     availableCommands,
     sessionFork: lifecycleCapabilities.sessionFork === true,
     acknowledgedSteer: lifecycleCapabilities.acknowledgedSteer === true,
+    ...(lifecycleCapabilities.acknowledgedSteer === true && lifecycleCapabilities.steerConfigPolicy
+      ? { steerConfigPolicy: lifecycleCapabilities.steerConfigPolicy }
+      : {}),
     sessionTitle: lifecycleCapabilities.sessionTitle === true,
     systemPrompt: lifecycleCapabilities.systemPrompt === true,
     rateLimits:
