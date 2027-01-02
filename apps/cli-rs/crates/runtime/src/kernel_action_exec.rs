@@ -816,6 +816,15 @@ pub(crate) async fn dispatch_loro_prompt_to_port(
 ) -> DispatchPromptOutcome {
     let workspace_id = &sink.workspace_id;
     let session_id = sink.session_id.as_str();
+    let turn_id = turn.turn_id.as_str();
+    lody_telemetry::tracing::debug!(
+        workspace_id = %workspace_id.0,
+        session_id,
+        turn_id,
+        generation = generation.0,
+        step = "dispatch_prompt_enter",
+        "turn_dispatch_step"
+    );
     let machine_owner_user_id =
         resolve_prompt_machine_owner(sink, meta, turn, workspace_encrypted).await;
     let send_res = match build_loro_prompt_blocks_with_decorations(
@@ -835,19 +844,47 @@ pub(crate) async fn dispatch_loro_prompt_to_port(
             if meta.acp_session_id.is_none()
                 && meta.parent_session_id.is_none()
                 && goal_control.is_none()
-                && let Ok(Some(run)) = crate::project_group::read_project_run(
+            {
+                lody_telemetry::tracing::debug!(
+                    workspace_id = %workspace_id.0,
+                    session_id,
+                    turn_id,
+                    generation = generation.0,
+                    step = "read_project_run_start",
+                    "turn_dispatch_step"
+                );
+                if let Ok(Some(run)) = crate::project_group::read_project_run(
                     &sink.data_plane,
                     workspace_id,
                     session_id,
                 )
                 .await
-            {
-                prompt_blocks.push(lody_ports::AcpPromptBlock::Text {
-                    text: run.prompt_context(),
-                });
+                {
+                    prompt_blocks.push(lody_ports::AcpPromptBlock::Text {
+                        text: run.prompt_context(),
+                    });
+                }
             }
+            lody_telemetry::tracing::debug!(
+                workspace_id = %workspace_id.0,
+                session_id,
+                turn_id,
+                generation = generation.0,
+                block_count = prompt_blocks.len(),
+                step = "apply_config_options_start",
+                "turn_dispatch_step"
+            );
             let rejected =
                 crate::turn_robustness::apply_turn_config_options_with_warnings(&port, turn).await;
+            lody_telemetry::tracing::debug!(
+                workspace_id = %workspace_id.0,
+                session_id,
+                turn_id,
+                generation = generation.0,
+                rejected_count = rejected.len(),
+                step = "apply_config_options_done",
+                "turn_dispatch_step"
+            );
             let effective_agent_type = turn
                 .agent_type
                 .as_deref()
@@ -869,18 +906,56 @@ pub(crate) async fn dispatch_loro_prompt_to_port(
             slot.lock().active_turn_config = Some(ActiveTurnConfig::from_turn(turn));
             let port_send = Arc::clone(&port);
             let goal_control_owned = goal_control.cloned();
+            let log_ws = workspace_id.0.clone();
+            let log_sid = session_id.to_owned();
+            let log_tid = turn_id.to_owned();
+            lody_telemetry::tracing::debug!(
+                workspace_id = %workspace_id.0,
+                session_id,
+                turn_id,
+                generation = generation.0,
+                has_input_guard = input_guard.is_some(),
+                step = "send_prompt_blocking_spawn",
+                "turn_dispatch_step"
+            );
             match tokio::task::spawn_blocking(move || {
                 if let Some(check) = input_guard {
+                    lody_telemetry::tracing::debug!(
+                        workspace_id = %log_ws,
+                        session_id = %log_sid,
+                        turn_id = %log_tid,
+                        generation = generation.0,
+                        step = "input_guard_check_start",
+                        "turn_dispatch_step"
+                    );
                     check()?;
                 }
-                Ok(match goal_control_owned.as_ref() {
+                lody_telemetry::tracing::debug!(
+                    workspace_id = %log_ws,
+                    session_id = %log_sid,
+                    turn_id = %log_tid,
+                    generation = generation.0,
+                    step = "send_prompt_blocks_start",
+                    "turn_dispatch_step"
+                );
+                let out = match goal_control_owned.as_ref() {
                     Some(control) => crate::session_goal::send_goal_prompt_to_port(
                         &port_send,
                         control,
                         &prompt_blocks,
                     ),
                     None => port_send.send_prompt_blocks(&prompt_blocks),
-                })
+                };
+                lody_telemetry::tracing::debug!(
+                    workspace_id = %log_ws,
+                    session_id = %log_sid,
+                    turn_id = %log_tid,
+                    generation = generation.0,
+                    ok = out.is_ok(),
+                    step = "send_prompt_blocks_done",
+                    "turn_dispatch_step"
+                );
+                Ok(out)
             })
             .await
             {
