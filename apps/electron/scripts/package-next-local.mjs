@@ -4,6 +4,7 @@ import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { resolvePnpmRunner } from '../../cli/pnpm-runner.mjs'
 import { nightlyVersionBase, resolveNightlyBuildProfile } from '../nightly-version.mjs'
+import { NEXT_TEST_CHANNEL, resolveNextTestBuildProfile } from '../next-test-identity.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 export const defaultElectronDir = path.resolve(__dirname, '..')
@@ -23,7 +24,7 @@ const TARGET_TO_BUILDER_ARGS = Object.freeze({
 })
 
 const USAGE =
-  'Usage: node scripts/package-next-local.mjs [--target <mac-arm64|linux|linux-arm64>] ' +
+  'Usage: node scripts/package-next-local.mjs [--test-identity] [--target <mac-arm64|linux|linux-arm64>] ' +
   '[--stage-dir <dir>] [--skip-rust] [--skip-cli] [--dir] [<extra electron-builder args...>]'
 
 export function resolveDefaultLocalNextTarget({
@@ -40,6 +41,7 @@ export function resolveDefaultLocalNextTarget({
 
 export function parseLocalNextPackagingArgs(argv) {
   const options = {
+    testIdentity: false,
     target: undefined,
     stageDir: undefined,
     skipRust: false,
@@ -49,7 +51,9 @@ export function parseLocalNextPackagingArgs(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]
     if (arg === '--') continue
-    if (arg === '--target') {
+    if (arg === '--test-identity') {
+      options.testIdentity = true
+    } else if (arg === '--target') {
       const value = argv[i + 1]
       if (!value) throw new Error(`Missing value for --target\n${USAGE}`)
       options.target = value.trim()
@@ -125,15 +129,46 @@ export function createLocalNextPackagingPlan({
     throw new Error('[package-next-local] apps/electron/package.json must contain a version')
   }
 
-  const buildNumber = env.LODY_NIGHTLY_BUILD_NUMBER?.trim() || '1'
-  const sourceSha = env.LODY_SOURCE_SHA?.trim() || gitHeadSha || readGitHeadSha(repoRoot)
-  const builtAt = env.LODY_BUILD_TIMESTAMP?.trim() || now.toISOString()
-  const runId = env.LODY_BUILD_RUN_ID?.trim() || '1'
+  const isTestIdentity = parsed.testIdentity
+  let existingCliBuild = null
+  if (parsed.skipCli) {
+    const cliBuildPath = path.join(electronDir, 'resources', 'cli', 'lody-desktop-build.json')
+    if (fsImpl.existsSync(cliBuildPath)) {
+      try {
+        const candidate = JSON.parse(fsImpl.readFileSync(cliBuildPath, 'utf8'))
+        const expectedChannel = isTestIdentity ? NEXT_TEST_CHANNEL : 'nightly'
+        if (candidate?.channel === expectedChannel) {
+          existingCliBuild = candidate
+        }
+      } catch {
+        // Ignore unreadable existing provenance; validation below handles mismatches.
+      }
+    }
+  }
+  const buildNumber = isTestIdentity
+    ? env.LODY_NEXT_TEST_BUILD_NUMBER?.trim() || existingCliBuild?.buildNumber || '1'
+    : env.LODY_NIGHTLY_BUILD_NUMBER?.trim() || existingCliBuild?.buildNumber || '1'
+  const sourceSha =
+    env.LODY_SOURCE_SHA?.trim() ||
+    existingCliBuild?.sourceSha ||
+    gitHeadSha ||
+    readGitHeadSha(repoRoot)
+  const builtAt = env.LODY_BUILD_TIMESTAMP?.trim() || existingCliBuild?.builtAt || now.toISOString()
+  const runId = env.LODY_BUILD_RUN_ID?.trim() || existingCliBuild?.runId || '1'
   const nightlyVersion =
     env.LODY_NIGHTLY_VERSION?.trim() || `${nightlyVersionBase(baseVersion)}-nightly.${buildNumber}`
+  const nextTestVersion =
+    env.LODY_NEXT_TEST_VERSION?.trim() ||
+    `${nightlyVersionBase(baseVersion)}-${NEXT_TEST_CHANNEL}.${buildNumber}`
   const siteOrigin = env.VITE_SITE_URL.trim().replace(/\/+$/u, '')
   const stageRoot =
-    parsed.stageDir ?? path.join(electronDir, '.cache', 'next-local-package-stage', target)
+    parsed.stageDir ??
+    path.join(
+      electronDir,
+      '.cache',
+      isTestIdentity ? 'next-test-local-package-stage' : 'next-local-package-stage',
+      target
+    )
   const rustCliStageDir = env.LODY_RUST_CLI_STAGE_DIR?.trim()
     ? path.resolve(env.LODY_RUST_CLI_STAGE_DIR.trim())
     : path.join(stageRoot, 'rust-cli')
@@ -147,15 +182,23 @@ export function createLocalNextPackagingPlan({
     LODY_PLATFORM: 'cloud',
     LODY_ENV: 'production',
     VITE_LODY_ENV: 'production',
-    LODY_RELEASE_CHANNEL: 'nightly',
-    LODY_NIGHTLY_VERSION: nightlyVersion,
-    LODY_NIGHTLY_BUILD_NUMBER: buildNumber,
+    LODY_RELEASE_CHANNEL: isTestIdentity ? NEXT_TEST_CHANNEL : 'nightly',
+    ...(isTestIdentity
+      ? {
+          LODY_LOCAL_TEST_BUILD: '1',
+          LODY_NEXT_TEST_VERSION: nextTestVersion,
+          LODY_NEXT_TEST_BUILD_NUMBER: buildNumber
+        }
+      : {
+          LODY_NIGHTLY_VERSION: nightlyVersion,
+          LODY_NIGHTLY_BUILD_NUMBER: buildNumber,
+          VITE_ELECTRON_UPDATE_CHANNEL: env.VITE_ELECTRON_UPDATE_CHANNEL?.trim() || 'nightly',
+          VITE_ELECTRON_UPDATE_URL:
+            env.VITE_ELECTRON_UPDATE_URL?.trim() || `${siteOrigin}/production/nightly`
+        }),
     LODY_SOURCE_SHA: sourceSha,
     LODY_BUILD_TIMESTAMP: builtAt,
     LODY_BUILD_RUN_ID: runId,
-    VITE_ELECTRON_UPDATE_CHANNEL: env.VITE_ELECTRON_UPDATE_CHANNEL?.trim() || 'nightly',
-    VITE_ELECTRON_UPDATE_URL:
-      env.VITE_ELECTRON_UPDATE_URL?.trim() || `${siteOrigin}/production/nightly`,
     LODY_LORO_STREAMS_WS_ENABLED: env.LODY_LORO_STREAMS_WS_ENABLED ?? '1',
     LODY_NEXT_PACKAGE: '1',
     LODY_REQUIRE_CANONICAL_WASM: '1',
@@ -165,13 +208,24 @@ export function createLocalNextPackagingPlan({
     LODY_APP_SERVER_STAGE_DIR: appServerStageDir,
     CSC_IDENTITY_AUTO_DISCOVERY: env.CSC_IDENTITY_AUTO_DISCOVERY ?? 'false'
   }
+  if (isTestIdentity) {
+    delete nextEnv.VITE_ELECTRON_UPDATE_URL
+    delete nextEnv.VITE_ELECTRON_UPDATE_CHANNEL
+    delete nextEnv.LODY_NIGHTLY_VERSION
+    delete nextEnv.LODY_NIGHTLY_BUILD_NUMBER
+    delete nextEnv.SPARKLE_APPCAST_URL
+    delete nextEnv.SPARKLE_ED_PUBLIC_KEY
+  }
 
-  // Validate the resolved Nightly profile before starting expensive Rust/Electron builds.
-  const profile = resolveNightlyBuildProfile(nextEnv)
+  // Validate the resolved profile before starting expensive Rust/Electron builds.
+  const profile = isTestIdentity
+    ? resolveNextTestBuildProfile(nextEnv, baseVersion)
+    : resolveNightlyBuildProfile(nextEnv)
   const extraArgs = parsed.builderArgs.length > 0 ? [...parsed.builderArgs] : ['--dir']
   const packageArgs = ['--production', ...targetBuilderArgs, '--publish', 'never', ...extraArgs]
 
   return {
+    testIdentity: isTestIdentity,
     target,
     packageArgs,
     profile,

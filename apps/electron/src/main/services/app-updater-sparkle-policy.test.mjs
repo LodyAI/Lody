@@ -27,6 +27,14 @@ void test('keeps OSS local updater off unless explicitly force-enabled', () => {
   assert.equal(shouldConstructUpdaterEnabled({ localPlatform: true, forceEnable: false }), false)
   assert.equal(shouldConstructUpdaterEnabled({ localPlatform: true, forceEnable: true }), true)
   assert.equal(shouldConstructUpdaterEnabled({ localPlatform: false, forceEnable: false }), true)
+  assert.equal(
+    shouldConstructUpdaterEnabled({
+      localPlatform: false,
+      forceEnable: true,
+      autoUpdateDisabled: true
+    }),
+    false
+  )
 })
 
 void test('uses Sparkle only for packaged macOS when the native bridge is available', () => {

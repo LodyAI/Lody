@@ -420,7 +420,13 @@ export function AboutSettingsComponent() {
   if (isMobile) return <MobileAboutSettings />;
 
   const buildFacts: ReactNode[] = [
-    ...(releaseChannel !== null ? [t(`settings.about.channel.${releaseChannel}`)] : []),
+    ...(releaseChannel !== null
+      ? [
+          releaseChannel === 'next-test'
+            ? 'Next Test (Local)'
+            : t(`settings.about.channel.${releaseChannel}`),
+        ]
+      : []),
     t('settings.about.builtAt', 'Built {{date}}', { date: formatBuildDate(buildDate) }),
     <span key="commit" {...stylex.props(styles.value)} title={gitCommit}>
       {gitCommit.slice(0, 8)}
@@ -440,7 +446,7 @@ export function AboutSettingsComponent() {
       {/* What is running is one fact: the version, and the build it came
         from as its detail; the update check acts on exactly that. */}
       <CompactSection>
-        <DefaultLinkHandlerSetting />
+        {releaseChannel !== 'next-test' ? <DefaultLinkHandlerSetting /> : null}
         <CompactRow
           label={
             displayVersion

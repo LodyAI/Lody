@@ -1,6 +1,7 @@
-import { screen, type BrowserWindow, type BrowserWindowConstructorOptions } from 'electron'
+import { app, screen, type BrowserWindow, type BrowserWindowConstructorOptions } from 'electron'
 import Conf from 'conf'
 import { createSettingsStoreWithFallback } from './settings-store-core'
+import { desktopInstallationProfile } from './platform'
 import { DESKTOP_WINDOW_MIN_WIDTH } from '@lody/shared/layout'
 import {
   MIN_VISIBLE_WINDOW_HEIGHT,
@@ -87,7 +88,12 @@ if (typeof ConfConstructor !== 'function') {
 const windowStateStore = createSettingsStoreWithFallback<WindowStateSchema>(
   () =>
     new ConfConstructor<WindowStateSchema>({
-      projectName: 'lody-desktop',
+      ...(desktopInstallationProfile.isolateLocalPreferencesToUserData
+        ? {
+            cwd: app.getPath('userData'),
+            projectName: desktopInstallationProfile.desktopIpcNamespace
+          }
+        : { projectName: 'lody-desktop' }),
       configName: 'window-state',
       defaults: {
         mainWindow: {

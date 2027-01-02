@@ -28,6 +28,10 @@ import {
   probePackagedCanonicalNextWasm
 } from './build-next-wasm.mjs'
 import {
+  NEXT_TEST_CHANNEL,
+  assertPackagedNextTestArtifactIsolation
+} from '../next-test-identity.mjs'
+import {
   assertPackagedRustCliBinary,
   defaultInheritEntitlementsPath,
   isRustCliPackagingRequired,
@@ -231,8 +235,13 @@ export default async function afterPack(context) {
     )
     resourcesDir = path.join(context.appOutDir, 'resources')
   }
+  const releaseChannel = resolveBuilderReleaseChannel(context.packager.config)
   const publicEdKey = process.env.SPARKLE_ED_PUBLIC_KEY
-  if (typeof publicEdKey === 'string' && shouldInjectSparklePublicKey({ platform, publicEdKey })) {
+  if (
+    releaseChannel !== NEXT_TEST_CHANNEL &&
+    typeof publicEdKey === 'string' &&
+    shouldInjectSparklePublicKey({ platform, publicEdKey })
+  ) {
     const plistPath = sparkleInfoPlistPath({
       appOutDir: context.appOutDir,
       productFilename
@@ -350,7 +359,6 @@ export default async function afterPack(context) {
   }
   console.log(`[embedded-cli] copied runtime node_modules into ${packedCliDir}`)
 
-  const releaseChannel = resolveBuilderReleaseChannel(context.packager.config)
   const rustCheck = prepareAndVerifyPackagedRustCli({
     packedCliDir,
     resourcesDir,
@@ -371,6 +379,17 @@ export default async function afterPack(context) {
   if (nextWasmCheck.present) {
     console.log(
       `[next-wasm] verified packaged app.asar assets: ${nextWasmCheck.jsFileName} + ${nextWasmCheck.wasmFileName} (${nextWasmCheck.wasmByteLength} bytes, no duplicate)`
+    )
+  }
+  if (releaseChannel === NEXT_TEST_CHANNEL) {
+    assertPackagedNextTestArtifactIsolation({
+      appOutDir: context.appOutDir,
+      resourcesDir,
+      productFilename,
+      platform
+    })
+    console.log(
+      `[next-test] verified isolated packaged artifact (${productFilename}, no URL schemes, no updater)`
     )
   }
 

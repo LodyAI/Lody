@@ -537,7 +537,11 @@ export class AuthService {
   ) {
     const loginSiteOrigin = options?.siteOrigin
     this.login = new DesktopLogin({
-      channel: desktopInstallationProfile.releaseChannel === 'nightly' ? 'nightly' : 'stable',
+      channel:
+        desktopInstallationProfile.releaseChannel === 'nightly' ||
+        desktopInstallationProfile.releaseChannel === 'next-test'
+          ? 'nightly'
+          : 'stable',
       openBrowser: async (query) => {
         // The exchange response stores its session cookie through safeStorage.
         // Fail before the browser round trip instead of after the one-time code

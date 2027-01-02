@@ -30,7 +30,30 @@ void test('Nightly separates desktop identity while retaining the shared CLI own
   assert.equal(nightly.namespace, cloud.namespace)
   assert.equal(nightly.localCliHostPort, cloud.localCliHostPort)
   assert.equal(nightly.dataDirectoryName, cloud.dataDirectoryName)
+  assert.equal(nightly.disableProtocolRegistration, false)
+  assert.equal(nightly.useCloudDesktopExclusionLock, true)
+  assert.equal(nightly.autoUpdateDisabled, false)
+  assert.equal(nightly.manualLoginCallbackEnabled, false)
   assert.equal(cloud.desktopProductName, 'Lody')
+})
+
+void test('Next Test isolates appId, productName, keychain, userData, dataDir, lock, updater, and protocols', () => {
+  const nextTest = resolveDesktopProfile(cloud, 'next-test')
+  assert.equal(nextTest.releaseChannel, 'next-test')
+  assert.equal(nextTest.desktopAppId, 'ai.lody.desktop.next-test')
+  assert.equal(nextTest.desktopProductName, 'Lody Next Test')
+  assert.equal(nextTest.desktopKeychainServiceName, 'Lody Next Test Safe Storage')
+  assert.equal(nextTest.desktopUserDataName, 'Lody Next Test')
+  assert.equal(nextTest.desktopDataDirName, 'Lody Next Test Data')
+  assert.equal(nextTest.desktopIpcNamespace, 'lody-next-test')
+  assert.equal(nextTest.desktopLinuxExecutableName, 'lodyNextTest')
+  assert.deepEqual(nextTest.registeredProtocols, [])
+  assert.equal(nextTest.disableProtocolRegistration, true)
+  assert.equal(nextTest.useCloudDesktopExclusionLock, false)
+  assert.equal(nextTest.autoUpdateDisabled, true)
+  assert.equal(nextTest.manualLoginCallbackEnabled, true)
+  const local = { ...cloud, platform: 'local', namespace: 'lody-oss', desktopProtocol: 'lody-oss' }
+  assert.throws(() => resolveDesktopProfile(local, 'next-test'))
 })
 
 void test('Stable preserves existing desktop paths and local builds reject cloud channels', () => {

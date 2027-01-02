@@ -312,18 +312,67 @@ export function redactNextCloudLoginState(state: ElectronLoginState): ElectronLo
 
 export function readDesktopLoginCallback(url: string, protocol = 'lody'): string | null {
   try {
+    if (url.length > 20_000) return null
     const parsed = new URL(url)
-    if (
-      parsed.protocol !== `${protocol.toLowerCase()}:` ||
-      parsed.hostname !== 'auth' ||
-      parsed.pathname.replace(/\/$/, '') !== '/callback' ||
-      parsed.search
-    )
+    if (parsed.username || parsed.password || parsed.port || parsed.search) {
       return null
-    return new URLSearchParams(parsed.hash.slice(1)).get('token')
+    }
+    if (parsed.protocol !== `${protocol.toLowerCase()}:`) {
+      return null
+    }
+    const routePath = `${parsed.hostname}${parsed.pathname}`.replace(/^\/+/, '').replace(/\/+$/, '')
+    if (routePath !== 'auth/callback') {
+      return null
+    }
+    const token = new URLSearchParams(parsed.hash.slice(1)).get('token')
+    return token && token.length > 0 ? token : null
   } catch {
     return null
   }
+}
+
+export type ManualLoginCallbackResult =
+  | { ok: true }
+  | { ok: false; error: 'invalid_url' | 'not_waiting' | 'state_mismatch' }
+
+export function parseManualLoginCallbackUrl(
+  rawInput: string,
+  protocols: readonly string[]
+): string | null {
+  const candidate = stripOptionalQuotes(rawInput)
+  if (!candidate) return null
+  for (const protocol of protocols) {
+    const token = readDesktopLoginCallback(candidate, protocol)
+    if (token !== null) return token
+  }
+  return null
+}
+
+/**
+ * Completes an active browser PKCE login from a manually pasted callback URL
+ * (`ai.lody.nightly://auth/callback#token=...`, etc.) when the local test build
+ * intentionally does not register any OS URL scheme handler.
+ */
+export async function submitManualLoginCallbackUrl(options: {
+  rawUrl: string
+  protocols: readonly string[]
+  getPhase: () => ElectronLoginState['phase']
+  complete: (token: string) => Promise<void>
+  focusWindow?: () => void
+}): Promise<ManualLoginCallbackResult> {
+  const token = parseManualLoginCallbackUrl(options.rawUrl, options.protocols)
+  if (token === null) {
+    return { ok: false, error: 'invalid_url' }
+  }
+  if (options.getPhase() !== 'waiting') {
+    return { ok: false, error: 'not_waiting' }
+  }
+  await options.complete(token)
+  if (options.getPhase() === 'waiting') {
+    return { ok: false, error: 'state_mismatch' }
+  }
+  options.focusWindow?.()
+  return { ok: true }
 }
 
 export function isSelftestAuthCallbackStdinEnabled(input: {

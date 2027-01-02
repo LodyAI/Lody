@@ -6,7 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 export const defaultRepoRoot = path.resolve(__dirname, '../../..')
 export const CANONICAL_WASM_FILES = Object.freeze(['lody_next_wasm.js', 'lody_next_wasm_bg.wasm'])
-export const CANONICAL_WASM_REQUIRED_CHANNELS = Object.freeze(['nightly', 'canary'])
+export const CANONICAL_WASM_REQUIRED_CHANNELS = Object.freeze(['nightly', 'canary', 'next-test'])
 export const CANONICAL_WASM_SOURCE_CRATES = Object.freeze([
   'lody-app-protocol',
   'lody-app-service',

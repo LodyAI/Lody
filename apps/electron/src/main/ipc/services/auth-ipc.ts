@@ -8,7 +8,14 @@ import {
   type ElectronDevEmailPasswordSignInInput
 } from '@lody/shared/electron-ipc'
 import type { NextSignOutOwner } from '../../services/auth-service'
-import { redactNextCloudLoginState } from '../../services/desktop-login'
+import {
+  redactNextCloudLoginState,
+  submitManualLoginCallbackUrl
+} from '../../services/desktop-login'
+import { desktopInstallationProfile } from '../../platform'
+import { focusMainWindow } from '../../window'
+import { getPreferredConversationWindow } from '../../window-state'
+import { NEXT_TEST_IDENTITY } from '../../../../next-test-identity.mjs'
 import { assertProductWindowSender } from '../assert-sender'
 import { getIpcServiceDeps } from '../ipc-service-deps'
 import {
@@ -74,6 +81,28 @@ export class AuthIpc extends ProductWindowIpcService {
     assertAuthSender()
     const state = getIpcServiceDeps().authService.login.getState()
     return isNextCloudBuild() ? redactNextCloudLoginState(state) : state
+  }
+
+  @IpcMethod()
+  async submitLoginCallbackUrl(rawUrl: string) {
+    assertAuthSender()
+    if (!desktopInstallationProfile.manualLoginCallbackEnabled) {
+      throw new Error('login_callback_unavailable')
+    }
+    if (typeof rawUrl !== 'string') {
+      return { ok: false as const, error: 'invalid_url' as const }
+    }
+    const { authService } = getIpcServiceDeps()
+    return await submitManualLoginCallbackUrl({
+      rawUrl,
+      protocols: NEXT_TEST_IDENTITY.manualLoginCallbackProtocols,
+      getPhase: () => authService.login.getState().phase,
+      complete: (token) => authService.login.complete(token),
+      focusWindow: () => {
+        const window = getPreferredConversationWindow()
+        if (window && !window.isDestroyed()) focusMainWindow(window)
+      }
+    })
   }
 
   @IpcMethod()

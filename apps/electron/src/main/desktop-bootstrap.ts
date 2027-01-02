@@ -3,6 +3,11 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { existsSync, mkdirSync, realpathSync } from 'node:fs'
 import { getInstallationProfile } from '@lody/shared/node/installation-profile'
 import { desktopInstallationProfile, isLocalPlatform } from './platform'
+import {
+  NEXT_TEST_CHANNEL,
+  assertNextTestRuntimeIsolation,
+  resolveNextTestIsolationPaths
+} from '../../next-test-identity.mjs'
 import { installDesktopLog } from './desktop-log'
 import { enableRendererHangStacks } from './renderer-hang-diagnostics'
 import { registerLocalFileResourceScheme } from './services/local-file-resource-protocol'
@@ -83,6 +88,53 @@ if (isNextBuild) {
   mkdirSync(profile, { recursive: true })
   app.setPath('userData', profile)
   app.setPath('sessionData', profile)
+} else if (desktopInstallationProfile.releaseChannel === NEXT_TEST_CHANNEL) {
+  try {
+    const homeDir = app.getPath('home')
+    const appDataDir = app.getPath('appData')
+    const { userDataDir, dataDir, xdgStateDir } = resolveNextTestIsolationPaths({
+      homeDir,
+      appDataDir,
+      env: process.env
+    })
+    app.setName(desktopInstallationProfile.desktopProductName)
+    const infoPlistPath =
+      app.isPackaged && process.platform === 'darwin'
+        ? resolve(dirname(process.execPath), '../Info.plist')
+        : undefined
+    assertNextTestRuntimeIsolation({
+      appId: desktopInstallationProfile.desktopAppId,
+      productName: desktopInstallationProfile.desktopProductName,
+      appName: app.getName(),
+      keychainServiceName: desktopInstallationProfile.desktopKeychainServiceName,
+      userDataDir,
+      dataDir,
+      homeDir,
+      appDataDir,
+      registeredProtocols: desktopInstallationProfile.registeredProtocols,
+      disableProtocolRegistration: desktopInstallationProfile.disableProtocolRegistration,
+      useCloudDesktopExclusionLock: desktopInstallationProfile.useCloudDesktopExclusionLock,
+      autoUpdateDisabled: desktopInstallationProfile.autoUpdateDisabled,
+      platform: process.platform,
+      isPackaged: app.isPackaged,
+      infoPlistPath
+    })
+    mkdirSync(userDataDir, { recursive: true })
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 })
+    mkdirSync(xdgStateDir, { recursive: true, mode: 0o700 })
+    app.setPath('userData', userDataDir)
+    app.setPath('sessionData', userDataDir)
+    app.setAppLogsPath?.(join(userDataDir, 'logs'))
+    process.env.LODY_DATA_DIR = dataDir
+    process.env.XDG_STATE_HOME = xdgStateDir
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    console.error(`[next-test] Refusing to start: ${message}`)
+    if (app.isPackaged) {
+      app.exit(1)
+    }
+    throw error
+  }
 } else if (!app.isPackaged && process.env.LODY_ELECTRON_USER_DATA_DIR?.trim()) {
   const userData = resolve(process.env.LODY_ELECTRON_USER_DATA_DIR.trim())
   mkdirSync(userData, { recursive: true })

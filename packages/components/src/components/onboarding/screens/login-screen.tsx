@@ -15,6 +15,7 @@ import {
   electronLoginPhaseAtom,
 } from '@/atoms';
 import { signInRequestStore } from '@/lib/app-composition';
+import { DesktopManualLoginCallbackForm } from '@/components/desktop-manual-login-callback';
 import { OnboardingBackButton, OnboardingShell } from '../onboarding-shell';
 import { useOnboardingAnalytics } from '../onboarding-analytics';
 import { onboardingSurface as surface } from './surface';
@@ -253,6 +254,7 @@ export function LoginScreen({
                     )}
           </p>
         )}
+        <DesktopManualLoginCallbackForm />
       </div>
     </OnboardingShell>
   );

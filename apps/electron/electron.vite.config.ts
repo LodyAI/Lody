@@ -94,7 +94,10 @@ export default defineConfig((context) => {
   const requireCanonicalWasm =
     isTruthyFlag(process.env.LODY_REQUIRE_CANONICAL_WASM) ||
     isTruthyFlag(process.env.LODY_NEXT_PACKAGE) ||
-    (platform === 'cloud' && (releaseChannel === 'nightly' || releaseChannel === 'canary'))
+    (platform === 'cloud' &&
+      (releaseChannel === 'nightly' ||
+        releaseChannel === 'canary' ||
+        releaseChannel === 'next-test'))
   const requireCanonicalWasmDefine = {
     __LODY_REQUIRE_CANONICAL_WASM__: JSON.stringify(requireCanonicalWasm)
   }

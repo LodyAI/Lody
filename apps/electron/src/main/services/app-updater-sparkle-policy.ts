@@ -14,7 +14,9 @@ function readNonEmptyString(value: unknown): string | undefined {
 export function shouldConstructUpdaterEnabled(input: {
   localPlatform: boolean
   forceEnable: boolean
+  autoUpdateDisabled?: boolean
 }): boolean {
+  if (input.autoUpdateDisabled) return false
   return input.forceEnable || !input.localPlatform
 }
 

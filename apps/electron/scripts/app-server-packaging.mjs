@@ -23,7 +23,7 @@ import {
  * builds never carry the binary. Windows is excluded until the app-server is built
  * and exercised there in CI.
  */
-export const APP_SERVER_PACKAGING_CHANNELS = Object.freeze(['nightly', 'canary'])
+export const APP_SERVER_PACKAGING_CHANNELS = Object.freeze(['nightly', 'canary', 'next-test'])
 export const APP_SERVER_PACKAGING_PLATFORMS = Object.freeze(['darwin', 'linux'])
 export const APP_SERVER_VERSION_FILE = 'lody-app-server.version'
 
@@ -36,6 +36,7 @@ export function resolveAppServerVersion({
   const explicit =
     version?.trim() ||
     env.LODY_APP_SERVER_VERSION?.trim() ||
+    env.LODY_NEXT_TEST_VERSION?.trim() ||
     env.LODY_NIGHTLY_VERSION?.trim() ||
     env.LODY_DAEMON_VERSION?.trim()
   if (explicit) return explicit
@@ -77,9 +78,12 @@ export function isAppServerPackagingRequired({ channel, platform }) {
 export function resolveBuilderReleaseChannel(packagerConfig, env = process.env) {
   const channel = packagerConfig?.extraMetadata?.lodyBuild?.channel
   const resolved = typeof channel === 'string' && channel ? channel : 'stable'
-  if (env.LODY_RELEASE_CHANNEL === 'nightly' && resolved !== 'nightly') {
+  if (
+    (env.LODY_RELEASE_CHANNEL === 'nightly' || env.LODY_RELEASE_CHANNEL === 'next-test') &&
+    resolved !== env.LODY_RELEASE_CHANNEL
+  ) {
     throw new Error(
-      `[app-server] LODY_RELEASE_CHANNEL=nightly but electron-builder is configured for ${resolved}; the Nightly profile is missing from its extraMetadata`
+      `[app-server] LODY_RELEASE_CHANNEL=${env.LODY_RELEASE_CHANNEL} but electron-builder is configured for ${resolved}; the build profile is missing from its extraMetadata`
     )
   }
   return resolved
