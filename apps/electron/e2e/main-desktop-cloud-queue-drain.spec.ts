@@ -11,6 +11,7 @@ import {
   type Page
 } from '../../../e2e/node_modules/@playwright/test'
 import { getCaseRng, resolveLocalCliHostEnv, selectProject } from './lib/host-endpoint.mts'
+import { closeDesktopApp } from './lib/cloud-fixture.mts'
 
 const electronDir = resolve(__dirname, '..')
 const repoRoot = resolve(electronDir, '../..')
@@ -85,16 +86,6 @@ function countMarkerStarts(events: AcpEvent[], marker: string): number {
   return events.filter(
     (e) => e.event === 'prompt-start' && e.mode !== 'title' && e.marker === marker
   ).length
-}
-
-async function closeDesktopApp(app: ElectronApplication, quitTimeoutMs = 20000): Promise<void> {
-  const child = app.process()
-  const timer = setTimeout(() => child.kill('SIGKILL'), quitTimeoutMs)
-  try {
-    await app.close()
-  } finally {
-    clearTimeout(timer)
-  }
 }
 
 async function readQueuePanelInfo(page: Page): Promise<{

@@ -11,6 +11,7 @@ import {
   type Page
 } from '../../../e2e/node_modules/@playwright/test'
 import { getCaseRng, resolveLocalCliHostEnv, selectProject } from './lib/host-endpoint.mts'
+import { closeDesktopApp } from './lib/cloud-fixture.mts'
 
 const electronDir = resolve(__dirname, '..')
 const repoRoot = resolve(electronDir, '../..')
@@ -33,16 +34,6 @@ const RUST_LOG_FILTER =
   'warn,lody_diagnostics::pipeline=debug,lody_app_server::router_dispatch=debug,lody_client::desktop_workspace=debug'
 
 test.setTimeout(360000)
-
-async function closeDesktopApp(app: ElectronApplication, quitTimeoutMs = 20000): Promise<void> {
-  const child = app.process()
-  const timer = setTimeout(() => child.kill('SIGKILL'), quitTimeoutMs)
-  try {
-    await app.close()
-  } finally {
-    clearTimeout(timer)
-  }
-}
 
 function routePath(page: Page): string {
   return new URL(page.url()).hash.slice(1).split('?')[0] ?? ''

@@ -185,10 +185,21 @@ async function copyLogsRedacted(srcDir: string, destDir: string): Promise<void> 
 
 export async function closeDesktopApp(
   app: ElectronApplication,
-  quitTimeoutMs = 20000
+  quitTimeoutMs = 20000,
+  options?: { assertCleanExit?: boolean }
 ): Promise<void> {
   const child = app.process()
+  let timedOut = false
   const killTimer = setTimeout(() => {
+    timedOut = true
+    if (process.platform !== 'win32' && child.pid) {
+      try {
+        process.kill(-child.pid, 'SIGKILL')
+        return
+      } catch {
+        // Fall through to killing the direct child pid.
+      }
+    }
     try {
       child.kill('SIGKILL')
     } catch {
@@ -197,7 +208,10 @@ export async function closeDesktopApp(
   }, quitTimeoutMs)
   let hardCapTimer: ReturnType<typeof setTimeout> | undefined
   const hardCap = new Promise<void>((resolveCap) => {
-    hardCapTimer = setTimeout(resolveCap, quitTimeoutMs + 5000)
+    hardCapTimer = setTimeout(() => {
+      timedOut = true
+      resolveCap()
+    }, quitTimeoutMs + 5000)
   })
   try {
     // Guard against Playwright app.close() hanging indefinitely when a child holds pipes open.
@@ -205,6 +219,11 @@ export async function closeDesktopApp(
   } finally {
     clearTimeout(killTimer)
     if (hardCapTimer) clearTimeout(hardCapTimer)
+  }
+  if (options?.assertCleanExit) {
+    expect(timedOut, `Desktop did not quit within ${quitTimeoutMs}ms`).toBe(false)
+    expect(child.signalCode).toBeNull()
+    expect(child.exitCode).toBe(0)
   }
 }
 

@@ -14,6 +14,7 @@ import {
   type Page
 } from '../../../e2e/node_modules/@playwright/test'
 import { getCaseRng, resolveLocalCliHostEnv } from './lib/host-endpoint.mts'
+import { closeDesktopApp as closeSharedDesktopApp } from './lib/cloud-fixture.mts'
 
 const electronDir = resolve(__dirname, '..')
 const mainEntry = join(electronDir, 'out', 'main', 'index.js')
@@ -201,19 +202,8 @@ function parseRpcCompleted(lines: string[]): Array<{ method: string; durationMs:
   return out
 }
 
-async function closeDesktopApp(app: ElectronApplication | undefined): Promise<void> {
-  if (!app) return
-  try {
-    await Promise.race([
-      app.close(),
-      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('close timeout')), 15000))
-    ])
-  } catch {
-    try {
-      app.process()?.kill('SIGKILL')
-    } catch {}
-  }
-}
+const closeDesktopApp = (app: ElectronApplication | undefined): Promise<void> =>
+  app ? closeSharedDesktopApp(app, 15000) : Promise.resolve()
 
 async function navigateToSession(page: Page, workspaceSlug: string, sessionId: string) {
   await page.evaluate(

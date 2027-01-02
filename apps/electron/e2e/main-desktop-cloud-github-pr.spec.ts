@@ -14,6 +14,7 @@ import {
   type Page
 } from '../../../e2e/node_modules/@playwright/test'
 import { selectProject } from './lib/host-endpoint.mts'
+import { closeDesktopApp } from './lib/cloud-fixture.mts'
 
 const electronDir = resolve(__dirname, '..')
 const repoRoot = resolve(electronDir, '../..')
@@ -182,16 +183,6 @@ async function startMockGithubServer(): Promise<{
     origin: `http://127.0.0.1:${addr.port}`,
     requests,
     close: () => new Promise<void>((resolveClose) => server.close(() => resolveClose()))
-  }
-}
-
-async function closeDesktopApp(app: ElectronApplication, quitTimeoutMs = 20000): Promise<void> {
-  const child = app.process()
-  const timer = setTimeout(() => child.kill('SIGKILL'), quitTimeoutMs)
-  try {
-    await app.close()
-  } finally {
-    clearTimeout(timer)
   }
 }
 

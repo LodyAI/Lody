@@ -15,6 +15,7 @@ import {
 } from '../../../e2e/node_modules/@playwright/test'
 import { getCaseRng, resolveLocalCliHostEnv } from './lib/host-endpoint.mts'
 import { createSeededRng, deriveCaseSeed, resolveRoundSeed } from './lib/rng.mts'
+import { closeDesktopApp } from './lib/cloud-fixture.mts'
 
 const electronDir = resolve(__dirname, '..')
 const repoRoot = resolve(electronDir, '../..')
@@ -122,16 +123,6 @@ interface CheckResult {
   status: 'ok' | 'fail' | 'skip'
   detail?: unknown
   error?: string
-}
-
-async function closeDesktopApp(app: ElectronApplication, quitTimeoutMs = 20000): Promise<void> {
-  const child = app.process()
-  const timer = setTimeout(() => child.kill('SIGKILL'), quitTimeoutMs)
-  try {
-    await app.close()
-  } finally {
-    clearTimeout(timer)
-  }
 }
 
 async function navigate(page: Page, path: string): Promise<void> {

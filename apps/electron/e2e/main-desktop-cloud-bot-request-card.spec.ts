@@ -11,6 +11,7 @@ import {
   type Page
 } from '../../../e2e/node_modules/@playwright/test'
 import { getCaseRng, resolveLocalCliHostEnv } from './lib/host-endpoint.mts'
+import { closeDesktopApp } from './lib/cloud-fixture.mts'
 
 const electronDir = resolve(__dirname, '..')
 const repoRoot = resolve(electronDir, '../..')
@@ -164,26 +165,6 @@ async function readAcpEvents(eventLogPath: string): Promise<AcpEvent[]> {
         return []
       }
     })
-}
-
-async function closeDesktopApp(app: ElectronApplication, quitTimeoutMs = 20000): Promise<void> {
-  const child = app.process()
-  const timer = setTimeout(() => {
-    if (process.platform !== 'win32' && child.pid) {
-      try {
-        process.kill(-child.pid, 'SIGKILL')
-        return
-      } catch {
-        // Fall through to killing the direct child pid.
-      }
-    }
-    child.kill('SIGKILL')
-  }, quitTimeoutMs)
-  try {
-    await app.close()
-  } finally {
-    clearTimeout(timer)
-  }
 }
 
 async function postJsonWithCookie(

@@ -16,6 +16,7 @@ import {
   type CloudAcceptanceFixture
 } from './lib/cloud-fixture.mts'
 import { selectProject } from './lib/host-endpoint.mts'
+import { closeDesktopApp as closeSharedDesktopApp } from './lib/cloud-fixture.mts'
 
 const SPEC_FILE = 'main-desktop-cloud.spec.ts'
 const electronDir = resolve(__dirname, '..')
@@ -192,30 +193,8 @@ async function readAcpEvents(eventLogPath: string): Promise<AcpEvent[]> {
     })
 }
 
-async function closeDesktopApp(app: ElectronApplication, quitTimeoutMs = 20000): Promise<void> {
-  const child = app.process()
-  let timedOut = false
-  const timer = setTimeout(() => {
-    timedOut = true
-    if (process.platform !== 'win32' && child.pid) {
-      try {
-        process.kill(-child.pid, 'SIGKILL')
-        return
-      } catch {
-        // Fall through to killing the direct child pid.
-      }
-    }
-    child.kill('SIGKILL')
-  }, quitTimeoutMs)
-  try {
-    await app.close()
-  } finally {
-    clearTimeout(timer)
-  }
-  expect(timedOut, `Desktop did not quit within ${quitTimeoutMs}ms`).toBe(false)
-  expect(child.signalCode).toBeNull()
-  expect(child.exitCode).toBe(0)
-}
+const closeDesktopApp = (app: ElectronApplication, quitTimeoutMs = 20000): Promise<void> =>
+  closeSharedDesktopApp(app, quitTimeoutMs, { assertCleanExit: true })
 
 function routePath(page: Page): string {
   return new URL(page.url()).hash.slice(1).split('?')[0] ?? ''

@@ -23,6 +23,7 @@ import {
   type Page
 } from '../../../e2e/node_modules/@playwright/test'
 import { getCaseRng, resolveLocalCliHostEnv } from './lib/host-endpoint.mts'
+import { closeDesktopApp as closeSharedDesktopApp } from './lib/cloud-fixture.mts'
 
 const execFileAsync = promisify(execFile)
 const executablePath = require('electron') as string
@@ -332,17 +333,8 @@ async function readWorkspaceSlug(page: Page, seedStdout: string): Promise<string
   return 'local'
 }
 
-async function closeDesktopApp(app: ElectronApplication, quitTimeoutMs = 20000): Promise<void> {
-  const child = app.process()
-  const timer = setTimeout(() => child.kill('SIGKILL'), quitTimeoutMs)
-  try {
-    await app.close()
-  } finally {
-    clearTimeout(timer)
-  }
-  expect(child.signalCode).toBeNull()
-  expect(child.exitCode).toBe(0)
-}
+const closeDesktopApp = (app: ElectronApplication, quitTimeoutMs = 20000): Promise<void> =>
+  closeSharedDesktopApp(app, quitTimeoutMs, { assertCleanExit: true })
 
 async function readRendererWorkingSetMiB(app: ElectronApplication): Promise<number | null> {
   const metrics = await app

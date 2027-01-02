@@ -11,6 +11,7 @@ import {
   type Page
 } from '../../../e2e/node_modules/@playwright/test'
 import { getCaseRng, resolveLocalCliHostEnv, selectProject } from './lib/host-endpoint.mts'
+import { closeDesktopApp } from './lib/cloud-fixture.mts'
 
 const electronDir = resolve(__dirname, '..')
 const repoRoot = resolve(electronDir, '../..')
@@ -65,16 +66,6 @@ async function readDaemonLines(dataDir: string): Promise<string[]> {
   const files = (await readdir(root)).filter((name) => /^daemon-.*\.jsonl$/.test(name)).sort()
   const parts = await Promise.all(files.map((name) => readFile(join(root, name), 'utf8')))
   return parts.join('').split('\n').filter(Boolean)
-}
-
-async function closeDesktopApp(app: ElectronApplication, quitTimeoutMs = 20000): Promise<void> {
-  const child = app.process()
-  const timer = setTimeout(() => child.kill('SIGKILL'), quitTimeoutMs)
-  try {
-    await app.close()
-  } finally {
-    clearTimeout(timer)
-  }
 }
 
 function routePath(page: Page): string {
