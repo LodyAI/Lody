@@ -1,15 +1,16 @@
 import { expect, test } from '../harness/fixtures.js';
+import { BotLlmSimulator } from '../harness/bot-llm-simulator.js';
 import type { AcpPromptAction } from '../harness/scripted-acp-server.js';
 import {
   botUrlPattern,
   enableBotMode,
+  expectBotHeaderName,
   navigationSection,
   openBotRoute,
 } from '../support/pages/bot-page.js';
 
 const CHILD_TASK_TITLE = 'Child placement task';
 const NESTED_TASK_TITLE = 'Nested placement task';
-const HANDED_OVER_TITLE = 'Release checklist follow-up';
 
 test(
   'keep a Bot child conversation with its Bot across lists, links and its full page, and drag it into Today',
@@ -65,9 +66,7 @@ test(
       agentConfigId: seededAgent.id,
     });
     await openBotRoute(desktop, bot.id);
-    await expect(desktop.page.getByTestId('bot-session-top-bar')).toContainText('Atlas Bot', {
-      timeout: 15_000,
-    });
+    await expectBotHeaderName(desktop.page, 'Atlas Bot');
     await desktop.sendPrompt('[BOT-PLACE-1] Start the audit.');
 
     const childCard = desktop.page
@@ -161,68 +160,94 @@ test(
 );
 
 test(
-  'keep a conversation the user started in the Session list after handing it to a Bot',
+  'hand a user-started Session to a Bot via Hand to Bot context action, wake coordinator with handover envelope, and keep Session in the Session list',
   {
     tag: ['@lody', '@essence', '@P1', '@runtime-simulator', '@isolated', '@LODY-BOT-008'],
   },
-  async ({ desktop, startAcp }) => {
-    let ownSessionId: string | null = null;
-    const acp = await startAcp({
-      capabilities: { systemPrompt: true, httpMcp: true, connectMcp: true },
-      onPrompt: (ctx): AcpPromptAction => {
-        if (!ctx.currentRequest.includes('[BOT-HANDOVER-1]') || !ownSessionId) {
-          return { type: 'reply', text: 'Ack.' };
-        }
-        return {
-          type: 'call-mcp',
-          emitToolCall: true,
-          calls: [
-            {
-              name: 'lody_bot_work_item',
-              arguments: { title: HANDED_OVER_TITLE, members: [{ sessionId: ownSessionId }] },
-            },
-          ],
-        };
-      },
-    });
-    const seededAgent = await desktop.seedAgent({ name: 'Bot MCP Scripted Agent', server: acp });
+  async ({ desktop, perf, startAcp }) => {
+    const simulator = new BotLlmSimulator();
+    const acp = await startAcp(simulator.toServerOptions());
+
+    const seededAgent = await desktop.seedAgent({ name: 'Bot Handover Simulator', server: acp });
     await desktop.waitForAgentConfig(seededAgent.id);
     await enableBotMode(desktop);
-    await desktop.returnHome();
-    await desktop.sendPrompt('My own release checklist.');
-    await expect(desktop.page).toHaveURL(/#\/[^/]+\/sessions\/[^?]+/u, { timeout: 20_000 });
-    ownSessionId = decodeURIComponent(/\/sessions\/([^?]+)/u.exec(desktop.page.url())?.[1] ?? '');
-    const ownRow = desktop.page.locator(`[data-sidebar-session-id="${ownSessionId}"]`).first();
-    await expect(ownRow).toBeVisible({ timeout: 15_000 });
 
     const bot = await desktop.seedBot({
       kind: 'primary',
       name: 'Atlas Bot',
       agentConfigId: seededAgent.id,
     });
-    await openBotRoute(desktop, bot.id);
-    await expect(desktop.page.getByTestId('bot-session-top-bar')).toContainText('Atlas Bot', {
-      timeout: 15_000,
-    });
-    await desktop.sendPrompt('[BOT-HANDOVER-1] Follow my release checklist.');
-    const card = desktop.page
-      .getByTestId('bot-task-board')
-      .locator(`[data-bot-task-board-session-id="${ownSessionId}"]`);
-    await expect(card).toContainText(HANDED_OVER_TITLE, { timeout: 30_000 });
-    await expect(card).toContainText('Created by you');
 
-    // Going back to Sessions restores the user's own conversation, which now names the Bot.
-    await navigationSection(desktop.page, 'session').click();
+    // User creates their own standalone Session first.
+    await desktop.returnHome();
+    await desktop.sendPrompt('My own release checklist.');
+    await expect(desktop.page).toHaveURL(/#\/[^/]+\/sessions\/[^?]+/u, { timeout: 20_000 });
+    const ownSessionId = decodeURIComponent(
+      /\/sessions\/([^?]+)/u.exec(desktop.page.url())?.[1] ?? ''
+    );
+    expect(ownSessionId).toBeTruthy();
+    const ownRow = desktop.page.locator(`[data-sidebar-session-id="${ownSessionId}"]`).first();
+    await expect(ownRow).toBeVisible({ timeout: 15_000 });
+
+    // Right-click the Session row and choose "Hand to Bot" (measures immediate menu close -> handover wake).
+    await perf.measure(
+      {
+        id: 'bot.handover.hand-to-bot',
+        namespace: 'bot-handover-and-placement',
+        action: 'Click Hand to Bot in session row context menu',
+        observableResponse:
+          'Menu closes immediately, coordinator receives <bot_handover>, and session stays followed',
+        acp,
+      },
+      async ({ markImmediate }) => {
+        await ownRow.click({ button: 'right' });
+        const handToBotItem = desktop.page.getByRole('menuitem', {
+          name: 'Hand to Bot',
+          exact: true,
+        });
+        await expect(handToBotItem).toBeVisible({ timeout: 10_000 });
+        await handToBotItem.click();
+        await expect(handToBotItem).toBeHidden({ timeout: 5_000 });
+        markImmediate();
+
+        // Coordinator receives the real <bot_handover> wake and responds via lody_bot_send_message.
+        await acp.waitForEvent(
+          (event) =>
+            event.event === 'prompt-start' &&
+            event.purpose === 'turn' &&
+            Boolean(event.promptText?.includes('<bot_handover>')),
+          30_000,
+          'coordinator <bot_handover> wake'
+        );
+        await acp.waitForEvent(
+          (event) => event.event === 'mcp-call' && event.name === 'lody_bot_send_message',
+          30_000,
+          'coordinator handover acknowledgement bubble'
+        );
+      }
+    );
+
+    // The user's own conversation stays in the Session list and shows "<Bot> is following".
     await expect(ownRow).toBeVisible({ timeout: 15_000 });
     const following = desktop.page.locator(`[data-bot-following="${bot.id}"]`);
     await expect(following).toHaveText('Atlas Bot is following', { timeout: 15_000 });
     await following.click();
     await expect(desktop.page).toHaveURL(botUrlPattern(bot.id), { timeout: 15_000 });
+    await expectBotHeaderName(desktop.page, 'Atlas Bot');
     await expect(
-      desktop.page.locator(
-        '[data-lody-side-panel-tab-list="true"] [role="tab"][aria-selected="true"]'
-      )
-    ).toContainText('Synthetic session title');
+      desktop.page
+        .locator('[data-coordinator-reply-bubble]')
+        .filter({ hasText: 'Picked up handover' })
+        .first()
+    ).toBeVisible({ timeout: 15_000 });
+
+    // Tasks tab shows the handed-over WorkItem marked "Created by you".
+    await desktop.page.getByRole('tab', { name: 'Tasks', exact: true }).click();
+    const card = desktop.page
+      .getByTestId('bot-task-board')
+      .locator(`[data-bot-task-board-session-id="${ownSessionId}"]`);
+    await expect(card).toBeVisible({ timeout: 15_000 });
+    await expect(card).toContainText('Created by you');
 
     await desktop.deleteAgentConfig(seededAgent.id);
   }

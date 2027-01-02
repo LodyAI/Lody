@@ -1,0 +1,288 @@
+{
+  "schemaVersion": 1,
+  "productScope": "LodyBot 16-PR Architecture (lodybot/inbox-store .. lodybot/deck-delivery-media)",
+  "namespaces": [
+    {
+      "id": "bot-inbox-deck",
+      "title": "First-Class Bot Inbox Store, BotNeedsYouDeck & Message Contract",
+      "disposition": "covered-e2e",
+      "stateOwners": [
+        {
+          "store": "Per-user Bot Inbox Flock ({workspaceId}:bi:{userKey})",
+          "files": [
+            "packages/shared/src/bot-inbox.ts",
+            "packages/shared/src/bot-inbox-flock.ts",
+            "packages/shared/src/bot-inbox-attention.ts",
+            "apps/cli/src/bot/bot-inbox-service.ts",
+            "apps/cli/src/bot/bot-inbox-sweep.ts"
+          ]
+        },
+        {
+          "store": "Session History & SessionMeta.bot (replaces, turnState, userActionRequired)",
+          "files": [
+            "packages/shared/src/session-data/history-actions.ts",
+            "packages/shared/src/bot-session.ts",
+            "apps/cli/src/mcp/bot-tools.ts",
+            "packages/components/src/components/bot/bot-needs-you-deck.tsx",
+            "packages/components/src/components/bot/bot-stream-model.ts"
+          ]
+        }
+      ],
+      "lifecycles": [
+        {
+          "entity": "BotInboxCardDoc",
+          "states": ["active", "snoozed(timed)", "snoozed(automaticallyHeld)", "resolved", "closed"],
+          "transitions": [
+            { "name": "create(decision/approval/fyi) -> active", "layers": ["vitest", "playwright-electron"] },
+            { "name": "human snooze -> snoozed(timed) + agent mutate rejected (isError)", "layers": ["vitest", "playwright-electron"] },
+            { "name": "reload persistence of active & snoozed buckets", "layers": ["playwright-electron"] },
+            { "name": "reply-in-chat eyebrow attaches & resolves card on send", "layers": ["playwright-electron"] },
+            { "name": "human resolve / dismiss -> resolved / closed + bucket transition", "layers": ["vitest", "playwright-electron"] },
+            { "name": "attention sweep pacing (>3 non-protected -> automaticallyHeld) & 24h priority reset", "layers": ["vitest"] }
+          ]
+        },
+        {
+          "entity": "BotMessageContract",
+          "states": ["working", "blocked", "sleeping"],
+          "transitions": [
+            { "name": "replaces supersedes progress bubble in stream", "layers": ["vitest", "playwright-electron"] },
+            { "name": "blockOnUser -> sidebar 10-dot orbit blocked state", "layers": ["playwright-electron"] },
+            { "name": "attachment auto-upload & <ref_file> opens side-panel SessionFileContentView", "layers": ["playwright-electron"] }
+          ]
+        }
+      ],
+      "journeyIds": ["LODY-BOT-002"],
+      "interactionIds": [
+        "bot.deck.open-from-pill",
+        "bot.deck.snooze-card",
+        "bot.deck.settle-card",
+        "bot.deck.reply-in-chat-settle"
+      ]
+    },
+    {
+      "id": "bot-inline-question",
+      "title": "Persistent Inline Questions (SessionDocument.botQuestion & Tucked Composer Eyebrow)",
+      "disposition": "covered-e2e",
+      "stateOwners": [
+        {
+          "store": "SessionDocument.botQuestion + session/bot-question RPC",
+          "files": [
+            "packages/shared/src/bot-question.ts",
+            "apps/cli/src/bot/bot-question-service.ts",
+            "packages/components/src/components/bot/bot-question-card.tsx",
+            "packages/components/src/components/chat/chat-composer.tsx"
+          ]
+        }
+      ],
+      "lifecycles": [
+        {
+          "entity": "BotQuestionDoc",
+          "states": ["open", "answered", "skipped", "withdrawn"],
+          "transitions": [
+            { "name": "ask -> open docked in tucked composer eyebrow + turnState=blocked", "layers": ["vitest", "playwright-electron"] },
+            { "name": "minimize / expand & survive reload while open", "layers": ["playwright-electron"] },
+            { "name": "multi-step answer -> bot_question_settled receipt + coordinator wake", "layers": ["vitest", "playwright-electron"] },
+            { "name": "max-1 open guard & duplicate retry idempotency", "layers": ["vitest"] }
+          ]
+        }
+      ],
+      "journeyIds": ["LODY-BOT-002"],
+      "interactionIds": ["bot.question.submit-eyebrow"]
+    },
+    {
+      "id": "bot-kanban-workflow",
+      "title": "Kanban Boards, Dependency DAG, Atomic Ticket Dispatch & Armed Child Watch",
+      "disposition": "covered-e2e",
+      "stateOwners": [
+        {
+          "store": "Per-Bot Lazy State Flock ({workspaceId}:bot:{botKey})",
+          "files": [
+            "packages/shared/src/bot-board.ts",
+            "packages/shared/src/bot-child-watch.ts",
+            "packages/shared/src/bot-promises.ts",
+            "apps/cli/src/mcp/bot-workflow-tools.ts",
+            "packages/components/src/components/bot/bot-kanban-section.tsx"
+          ]
+        }
+      ],
+      "lifecycles": [
+        {
+          "entity": "BotTicketDoc",
+          "states": ["idle", "pending_child", "claimed"],
+          "transitions": [
+            { "name": "dispatch blocked ticket -> rejected (isError) without side effects", "layers": ["vitest", "playwright-electron"] },
+            { "name": "atomic dispatch unblocked ticket -> child spawn + claimed + rollback on failure", "layers": ["vitest", "playwright-electron"] },
+            { "name": "move prerequisite to Done -> unblocks dependent ticket + persists across reload", "layers": ["playwright-electron"] },
+            { "name": "UI Release clears sessionId & resets dispatchState=idle", "layers": ["playwright-electron"] }
+          ]
+        },
+        {
+          "entity": "BotChildWatchDoc",
+          "states": ["armed", "notified", "cancelled"],
+          "transitions": [
+            { "name": "lody_session_chat(notifyOnResponse:true) arms watch and wakes parent on completion", "layers": ["vitest", "playwright-electron"] }
+          ]
+        }
+      ],
+      "journeyIds": ["LODY-BOT-009"],
+      "interactionIds": ["bot.kanban.move-and-unblock"]
+    },
+    {
+      "id": "bot-domain-gates-and-media",
+      "title": "Domain-Owned Permission Gates, Child Bypass Policy, PR Merge Gate & Media Delivery",
+      "disposition": "layered-with-gap",
+      "stateOwners": [
+        {
+          "store": "BotDomainCardService + WorkspaceBot.childPermissionPolicy + BotWatchedPrDoc",
+          "files": [
+            "packages/shared/src/bot-inbox-domain.ts",
+            "packages/shared/src/bot-watched-prs.ts",
+            "packages/shared/src/workspace-bot.ts",
+            "apps/cli/src/bot/bot-domain-card-service.ts",
+            "apps/cli/src/bot/bot-pr-actions.ts",
+            "packages/components/src/components/bot/bot-attachment-list.tsx"
+          ]
+        }
+      ],
+      "lifecycles": [
+        {
+          "entity": "ChildPermissionGate",
+          "states": ["bypass-default", "ask-pending", "approved", "rejected"],
+          "transitions": [
+            { "name": "childPermissionPolicy=bypass -> ACP session/set_mode(bypass-permissions) completes autonomously", "layers": ["vitest", "playwright-electron"] },
+            { "name": "childPermissionPolicy=ask -> ACP requestPermission -> domain permission card in BotNeedsYouDeck -> Approve settles child", "layers": ["playwright-electron"] },
+            { "name": "agent attempt to mutate domain permission card rejected", "layers": ["vitest"] }
+          ]
+        },
+        {
+          "entity": "BotPrGateAndWatchGuard",
+          "states": ["open", "draft", "paused(human_takeover|ci_conflict_cap|comment_cap)", "merged", "closed"],
+          "transitions": [
+            { "name": "4-layer watch guard & head-pinned merge SHA verification", "layers": ["vitest"] },
+            { "name": "DeckPrSubjectCard split merge approval & stale-head withdrawal in desktop E2E", "layers": ["playwright-electron(backlog:LODY-BOT-011)"] }
+          ]
+        }
+      ],
+      "journeyIds": ["LODY-BOT-009", "LODY-BOT-011"],
+      "interactionIds": ["bot.kanban.dispatch-and-permission-gate"]
+    },
+    {
+      "id": "bot-group-chats",
+      "title": "Bot Group Chats ({workspaceId}:bc) & Dual-View BotChatsHost",
+      "disposition": "covered-e2e",
+      "stateOwners": [
+        {
+          "store": "Workspace Bot Group Chats Flock ({workspaceId}:bc)",
+          "files": [
+            "packages/shared/src/bot-chats.ts",
+            "apps/cli/src/bot/bot-group-chat-context.ts",
+            "packages/components/src/components/bot/bot-chats-host.tsx",
+            "packages/components/src/components/bot/bot-chats-panel.tsx"
+          ]
+        }
+      ],
+      "lifecycles": [
+        {
+          "entity": "BotChatDoc",
+          "states": ["active", "pinned", "deleted"],
+          "transitions": [
+            { "name": "toggle bubbles <-> rows + one-time Welcome to Channel view dialog", "layers": ["playwright-electron"] },
+            { "name": "create group chat -> :bc write + ?chatId routing + <group_chat_members> ACP context injection", "layers": ["vitest", "playwright-electron"] },
+            { "name": "rename, pin, reload persistence, and DM history isolation", "layers": ["playwright-electron"] },
+            { "name": "destructive delete -> immediate route return to main Bot + sidebar/:bc removal", "layers": ["playwright-electron"] }
+          ]
+        }
+      ],
+      "journeyIds": ["LODY-BOT-010"],
+      "interactionIds": ["bot.group-chat.create-and-route", "bot.group-chat.delete"]
+    },
+    {
+      "id": "bot-handover-and-placement",
+      "title": "Bidirectional Handover (Hand to Bot), Child Placement & Workflow Rebinding",
+      "disposition": "covered-e2e",
+      "stateOwners": [
+        {
+          "store": "SessionMeta.openedByBotId + BotWorkItemDoc + rebindBotActiveSessionWorkflowsInFlock",
+          "files": [
+            "packages/shared/src/bot-envelope.ts",
+            "packages/shared/src/bot-flock.ts",
+            "packages/components/src/components/bot/bot-session-lifecycle.ts",
+            "packages/components/src/components/loro-app-sidebar.tsx"
+          ]
+        }
+      ],
+      "lifecycles": [
+        {
+          "entity": "HandoverAndPlacement",
+          "states": ["standalone", "handed-to-bot", "nested-child", "rebound-after-reset"],
+          "transitions": [
+            { "name": "sidebar Hand to Bot -> WorkItem Created by you + <bot_handover> wake + following chip", "layers": ["playwright-electron"] },
+            { "name": "nested child tree folding, redirect from /sessions/:id, Today drag", "layers": ["playwright-electron"] },
+            { "name": "Bot reset rotates activeSessionId while preserving WorkItem & rebinding workflows", "layers": ["vitest", "playwright-electron"] }
+          ]
+        }
+      ],
+      "journeyIds": ["LODY-BOT-005", "LODY-BOT-007", "LODY-BOT-008"],
+      "interactionIds": ["bot.handover.hand-to-bot"]
+    },
+    {
+      "id": "bot-preflight-and-resilience",
+      "title": "Zero-Token Trigger Preflight, Sweep Preset & AutomationWakeGate",
+      "disposition": "layered-with-gap",
+      "stateOwners": [
+        {
+          "store": "Automations SQLite (bot_triggers + bot_trigger_preflight_state) + AutomationWakeGate",
+          "files": [
+            "packages/shared/src/bot-triggers.ts",
+            "apps/cli/src/automations/connectors/preflight.ts",
+            "apps/cli/src/automations/connectors/service.ts",
+            "apps/cli/src/automations/wake-gate.ts",
+            "packages/components/src/components/bot/bot-triggers-panel.tsx"
+          ]
+        }
+      ],
+      "lifecycles": [
+        {
+          "entity": "TriggerPreflightAndWakeGate",
+          "states": ["idle", "preflight-skipped(0-token)", "preflight-dispatched", "preflight-error", "suspended"],
+          "transitions": [
+            { "name": "Sweep/Heartbeat preset + local preflight script returning run:false -> 0 ACP prompts", "layers": ["vitest", "playwright-electron"] },
+            { "name": "preflight novel items dispatch -> duplicate (id,version) deduplicated to 0 ACP prompts", "layers": ["vitest", "playwright-electron"] },
+            { "name": "failing preflight script preserves prior state non-destructively", "layers": ["vitest", "playwright-electron"] },
+            { "name": "Electron powerMonitor suspend/resume IPC gates AutomationWakeGate", "layers": ["vitest", "playwright-electron(backlog:LODY-BOT-012)"] }
+          ]
+        }
+      ],
+      "journeyIds": ["LODY-BOT-003", "LODY-BOT-012"],
+      "interactionIds": ["bot.trigger.preflight-zero-token"]
+    },
+    {
+      "id": "bot-collaboration-and-memory",
+      "title": "Cross-Member Collab Projection ({workspaceId}:br -> :bi), Team Bots & Lody Memory",
+      "disposition": "covered-e2e",
+      "stateOwners": [
+        {
+          "store": "Collab Flock ({workspaceId}:br) -> Bot Inbox Flock (:bi) + Git-backed Lody Memory",
+          "files": [
+            "apps/cli/src/bot/bot-collab-request-service.ts",
+            "packages/components/src/inbox/sources/bot-collab-inbox-source.tsx",
+            "packages/components/src/components/bot/bot-collab-approval-banner.tsx",
+            "packages/components/src/components/bot/bot-detail.tsx"
+          ]
+        }
+      ],
+      "lifecycles": [
+        {
+          "entity": "BotCollabAndMemory",
+          "states": ["pending(in-deck)", "running(in-banner)", "draft_ready(in-global-inbox)", "completed", "rejected"],
+          "transitions": [
+            { "name": "incoming pending collab request & notify project into BotNeedsYouDeck and settle cleanly", "layers": ["playwright-electron"] },
+            { "name": "SOUL.md edit -> ACP systemPrompt injection -> MCP memory write/search + Git commit + shared Bot read", "layers": ["playwright-electron"] }
+          ]
+        }
+      ],
+      "journeyIds": ["LODY-BOT-001", "LODY-BOT-004", "LODY-BOT-006"],
+      "interactionIds": []
+    }
+  ]
+}

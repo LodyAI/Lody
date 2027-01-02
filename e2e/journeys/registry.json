@@ -50,7 +50,10 @@
         "unsigned-in ordinary workspace remains editable after cold restart with another encrypted identity cleanup receipt",
         "ordinary cache and retained encrypted identity content remain in their own namespaces"
       ],
-      "cleanup": ["desktop process tree exits", "isolated endpoint can be rebound"],
+      "cleanup": [
+        "desktop process tree exits",
+        "isolated endpoint can be rebound"
+      ],
       "coverage": {
         "renderer": "Intro and local entry",
         "electronIpc": "Real window and invoke bridge",
@@ -106,7 +109,10 @@
         "ACP process exits after Stop",
         "Session disappears after permanent deletion"
       ],
-      "cleanup": ["ACP process exits", "Session durable state is deleted"],
+      "cleanup": [
+        "ACP process exits",
+        "Session durable state is deleted"
+      ],
       "coverage": {
         "renderer": "Session lifecycle",
         "electronIpc": "Real window and invoke bridge",
@@ -121,7 +127,9 @@
         "escapedDefect": false
       },
       "freshness": 5,
-      "scoutJourneys": ["session"],
+      "scoutJourneys": [
+        "session"
+      ],
       "blockedReason": null,
       "estimatedMinutes": 2
     },
@@ -171,7 +179,9 @@
         "the old sidebar binding stops while the shifted-digit physical key works immediately in both windows",
         "the user binding is restored in the secondary window after its renderer reload"
       ],
-      "cleanup": ["isolated desktop profile and shortcut overrides are deleted"],
+      "cleanup": [
+        "isolated desktop profile and shortcut overrides are deleted"
+      ],
       "coverage": {
         "renderer": "Two command hosts, settings recorder, sidebars, and secondary renderer reload",
         "electronIpc": "Real primary and auxiliary Electron windows through app.openWindow IPC",
@@ -222,14 +232,26 @@
         {
           "id": "shortcut.jumpToSidebarSession",
           "args": {
-            "positions": [1, 8, 9]
+            "positions": [
+              1,
+              8,
+              9
+            ]
           }
         },
         {
           "id": "shortcut.cycleSessionTabs",
           "args": {
-            "bindings": ["Mod+Shift+,", "Mod+Shift+."],
-            "positions": [2, 1, 3, 1]
+            "bindings": [
+              "Mod+Shift+,",
+              "Mod+Shift+."
+            ],
+            "positions": [
+              2,
+              1,
+              3,
+              1
+            ]
           }
         }
       ],
@@ -258,7 +280,9 @@
         "escapedDefect": false
       },
       "freshness": 5,
-      "scoutJourneys": ["session"],
+      "scoutJourneys": [
+        "session"
+      ],
       "blockedReason": null,
       "estimatedMinutes": 3
     },
@@ -302,7 +326,11 @@
         "Terminal command produces its marker",
         "worktree, ACP, and Terminal resources are released"
       ],
-      "cleanup": ["ACP process exits", "Terminal exits", "generated worktree is removed"],
+      "cleanup": [
+        "ACP process exits",
+        "Terminal exits",
+        "generated worktree is removed"
+      ],
       "coverage": {
         "renderer": "Work lifecycle",
         "electronIpc": "Real window, IPC, and Terminal",
@@ -317,7 +345,9 @@
         "escapedDefect": false
       },
       "freshness": 5,
-      "scoutJourneys": ["work"],
+      "scoutJourneys": [
+        "work"
+      ],
       "blockedReason": null,
       "estimatedMinutes": 3
     },
@@ -423,7 +453,10 @@
         "Review survives hide and restore",
         "Review state is released after Session deletion"
       ],
-      "cleanup": ["Review tabs close", "Session durable state is deleted"],
+      "cleanup": [
+        "Review tabs close",
+        "Session durable state is deleted"
+      ],
       "coverage": {
         "renderer": "Large diff Review lifecycle",
         "electronIpc": "Real window and diff RPC",
@@ -438,7 +471,9 @@
         "escapedDefect": false
       },
       "freshness": 5,
-      "scoutJourneys": ["review"],
+      "scoutJourneys": [
+        "review"
+      ],
       "blockedReason": null,
       "estimatedMinutes": 4
     },
@@ -481,7 +516,10 @@
         "driving turn carries the explicit MCP selection into ACP startup",
         "catalog entry is removed without changing prior turn input"
       ],
-      "cleanup": ["synthetic MCP process exits", "workspace MCP catalog entry is deleted"],
+      "cleanup": [
+        "synthetic MCP process exits",
+        "workspace MCP catalog entry is deleted"
+      ],
       "coverage": {
         "renderer": "MCP settings and composer selection",
         "electronIpc": "Real window and workspace RPC",
@@ -496,7 +534,9 @@
         "escapedDefect": false
       },
       "freshness": 4,
-      "scoutJourneys": ["session"],
+      "scoutJourneys": [
+        "session"
+      ],
       "blockedReason": null,
       "estimatedMinutes": 6
     },
@@ -561,7 +601,9 @@
         "escapedDefect": true
       },
       "freshness": 5,
-      "scoutJourneys": ["session"],
+      "scoutJourneys": [
+        "session"
+      ],
       "blockedReason": null,
       "estimatedMinutes": 6
     },
@@ -606,7 +648,10 @@
         "Session records Role id and revision",
         "later Role edits do not alter the accepted Session execution target"
       ],
-      "cleanup": ["Session is permanently deleted", "Agent Role catalog row is deleted"],
+      "cleanup": [
+        "Session is permanently deleted",
+        "Agent Role catalog row is deleted"
+      ],
       "coverage": {
         "renderer": "Agent Role settings and composer selection",
         "electronIpc": "Real window and workspace RPC",
@@ -621,7 +666,9 @@
         "escapedDefect": false
       },
       "freshness": 4,
-      "scoutJourneys": ["session"],
+      "scoutJourneys": [
+        "session"
+      ],
       "blockedReason": null,
       "estimatedMinutes": 7
     },
@@ -662,7 +709,10 @@
         "fork records its origin and owns an independent worktree",
         "source Session remains unchanged when the fork is deleted"
       ],
-      "cleanup": ["fork ACP process exits", "fork worktree and Session are deleted"],
+      "cleanup": [
+        "fork ACP process exits",
+        "fork worktree and Session are deleted"
+      ],
       "coverage": {
         "renderer": "Session fork destination and origin",
         "electronIpc": "Real window and Session RPC",
@@ -677,7 +727,10 @@
         "escapedDefect": true
       },
       "freshness": 4,
-      "scoutJourneys": ["session", "work"],
+      "scoutJourneys": [
+        "session",
+        "work"
+      ],
       "blockedReason": null,
       "estimatedMinutes": 8
     },
@@ -722,7 +775,10 @@
         "pin state is durable",
         "archived Session can be restored without losing history"
       ],
-      "cleanup": ["Session is permanently deleted", "owned ACP process exits"],
+      "cleanup": [
+        "Session is permanently deleted",
+        "owned ACP process exits"
+      ],
       "coverage": {
         "renderer": "Session metadata and Archive UI",
         "electronIpc": "Real window and Session RPC",
@@ -737,7 +793,9 @@
         "escapedDefect": false
       },
       "freshness": 3,
-      "scoutJourneys": ["session"],
+      "scoutJourneys": [
+        "session"
+      ],
       "blockedReason": null,
       "estimatedMinutes": 4
     },
@@ -811,7 +869,10 @@
         "escapedDefect": true
       },
       "freshness": 5,
-      "scoutJourneys": ["session", "work"],
+      "scoutJourneys": [
+        "session",
+        "work"
+      ],
       "blockedReason": null,
       "estimatedMinutes": 6
     },
@@ -853,7 +914,9 @@
         "project settings states that the original directory is preserved before deletion",
         "removed project disappears while its original files remain"
       ],
-      "cleanup": ["synthetic project fixture directory is deleted after verification"],
+      "cleanup": [
+        "synthetic project fixture directory is deleted after verification"
+      ],
       "coverage": {
         "renderer": "Project picker selection, Settings project deletion, and original-directory safety disclosure",
         "electronIpc": "Real window and local project control bridge",
@@ -868,7 +931,9 @@
         "escapedDefect": false
       },
       "freshness": 5,
-      "scoutJourneys": ["work"],
+      "scoutJourneys": [
+        "work"
+      ],
       "blockedReason": null,
       "estimatedMinutes": 3
     },
@@ -909,7 +974,9 @@
         "the removed follow-up never reaches the ACP provider",
         "the retained follow-up dispatches after the current Turn completes"
       ],
-      "cleanup": ["owned ACP process exits with the isolated desktop"],
+      "cleanup": [
+        "owned ACP process exits with the isolated desktop"
+      ],
       "coverage": {
         "renderer": "Queue controls and pending-message list",
         "electronIpc": "Real window and Session RPC",
@@ -924,7 +991,9 @@
         "escapedDefect": false
       },
       "freshness": 5,
-      "scoutJourneys": ["session"],
+      "scoutJourneys": [
+        "session"
+      ],
       "blockedReason": null,
       "estimatedMinutes": 4
     },
@@ -960,7 +1029,9 @@
         "follow-up dispatches automatically without pausing the inbox",
         "follow-up reply renders and no pending queue items remain"
       ],
-      "cleanup": ["owned ACP process exits with the isolated desktop"],
+      "cleanup": [
+        "owned ACP process exits with the isolated desktop"
+      ],
       "coverage": {
         "renderer": "Steer force-interrupt setting and composer interrupt-and-queue route",
         "electronIpc": "Real window, cancel RPC, and Session dispatch RPC",
@@ -975,7 +1046,9 @@
         "escapedDefect": false
       },
       "freshness": 5,
-      "scoutJourneys": ["session"],
+      "scoutJourneys": [
+        "session"
+      ],
       "blockedReason": null,
       "estimatedMinutes": 4
     },
@@ -1016,7 +1089,9 @@
         "edited fields and both toggle transitions are durable",
         "deletion leaves an empty catalog after settings reopen"
       ],
-      "cleanup": ["workspace MCP catalog entry is deleted"],
+      "cleanup": [
+        "workspace MCP catalog entry is deleted"
+      ],
       "coverage": {
         "renderer": "MCP catalog editor and enabled-state switch",
         "electronIpc": "Real window and workspace RPC",
@@ -1072,7 +1147,9 @@
         "duplicate add preserves each original local project id",
         "picker exposes exactly one option per project while empty projects stay out of the sidebar"
       ],
-      "cleanup": ["synthetic Git fixture directories are deleted after verification"],
+      "cleanup": [
+        "synthetic Git fixture directories are deleted after verification"
+      ],
       "coverage": {
         "renderer": "Project picker switching and empty sidebar group visibility",
         "electronIpc": "Real window and local project control bridge",
@@ -1087,7 +1164,9 @@
         "escapedDefect": false
       },
       "freshness": 5,
-      "scoutJourneys": ["work"],
+      "scoutJourneys": [
+        "work"
+      ],
       "blockedReason": null,
       "estimatedMinutes": 4
     },
@@ -1128,7 +1207,9 @@
         "dark preview changes the rendered theme without changing storage",
         "cancel restores the rendered and persisted light theme"
       ],
-      "cleanup": ["isolated Electron user data is deleted at teardown"],
+      "cleanup": [
+        "isolated Electron user data is deleted at teardown"
+      ],
       "coverage": {
         "renderer": "Appearance selector and live theme root",
         "electronIpc": "Real Electron window",
@@ -1185,7 +1266,10 @@
         "opening the unread Session restores its exact history",
         "visible read receipt clears the unread state"
       ],
-      "cleanup": ["both Sessions are permanently deleted", "owned ACP processes exit"],
+      "cleanup": [
+        "both Sessions are permanently deleted",
+        "owned ACP processes exit"
+      ],
       "coverage": {
         "renderer": "Session unread indicator, context menu, and sidebar navigation",
         "electronIpc": "Real window and Session RPC",
@@ -1200,7 +1284,9 @@
         "escapedDefect": false
       },
       "freshness": 5,
-      "scoutJourneys": ["session"],
+      "scoutJourneys": [
+        "session"
+      ],
       "blockedReason": null,
       "estimatedMinutes": 4
     },
@@ -1245,7 +1331,10 @@
         "the provider receives every prompt exactly once in send order",
         "no follow-up remains running after its reply"
       ],
-      "cleanup": ["ACP process exits", "Session durable state is deleted"],
+      "cleanup": [
+        "ACP process exits",
+        "Session durable state is deleted"
+      ],
       "coverage": {
         "renderer": "Composer local send and dispatch fast path",
         "electronIpc": "Real window and Session RPC",
@@ -1260,7 +1349,9 @@
         "escapedDefect": true
       },
       "freshness": 5,
-      "scoutJourneys": ["session"],
+      "scoutJourneys": [
+        "session"
+      ],
       "blockedReason": null,
       "estimatedMinutes": 2
     },
@@ -1315,7 +1406,10 @@
         "leaving and reopening through the sidebar preserves all titles and the rebuilt search index",
         "Archive and permanent deletion remove only the target while the similar active result remains searchable"
       ],
-      "cleanup": ["all three Sessions are permanently deleted", "owned ACP processes exit"],
+      "cleanup": [
+        "all three Sessions are permanently deleted",
+        "owned ACP processes exit"
+      ],
       "coverage": {
         "renderer": "Search palette queries, rename refresh, Session navigation, Archive, and UI revisit",
         "electronIpc": "Real window and Session RPC",
@@ -1330,7 +1424,9 @@
         "escapedDefect": false
       },
       "freshness": 5,
-      "scoutJourneys": ["session"],
+      "scoutJourneys": [
+        "session"
+      ],
       "blockedReason": null,
       "estimatedMinutes": 6
     },
@@ -1407,7 +1503,9 @@
         "escapedDefect": true
       },
       "freshness": 5,
-      "scoutJourneys": ["session"],
+      "scoutJourneys": [
+        "session"
+      ],
       "blockedReason": null,
       "estimatedMinutes": 6
     },
@@ -1465,7 +1563,10 @@
         "Resume carries goal metadata without visible command text and a sidebar reopen preserves the active updated snapshot",
         "pause-to-clear survives Archive restore with no illegal follow-up controls"
       ],
-      "cleanup": ["both Sessions are permanently deleted", "goal-capable ACP process exits"],
+      "cleanup": [
+        "both Sessions are permanently deleted",
+        "goal-capable ACP process exits"
+      ],
       "coverage": {
         "renderer": "Goal controls, unavailable actions, composer update, UI revisit, Archive, and two-Session isolation",
         "electronIpc": "Real window and Session RPC",
@@ -1480,7 +1581,9 @@
         "escapedDefect": false
       },
       "freshness": 5,
-      "scoutJourneys": ["session"],
+      "scoutJourneys": [
+        "session"
+      ],
       "blockedReason": null,
       "estimatedMinutes": 7
     },
@@ -1551,7 +1654,9 @@
         "escapedDefect": false
       },
       "freshness": 5,
-      "scoutJourneys": ["session"],
+      "scoutJourneys": [
+        "session"
+      ],
       "blockedReason": null,
       "estimatedMinutes": 8
     },
@@ -1612,7 +1717,10 @@
         "generating Session export includes the stream prefix and incomplete marker; after the user clicks Stop and sends a complete request, export includes the tail without that marker",
         "a second cancelled Session has ACP cancellation evidence and exports none of the primary Session history"
       ],
-      "cleanup": ["both Sessions are permanently deleted", "owned ACP process exits"],
+      "cleanup": [
+        "both Sessions are permanently deleted",
+        "owned ACP process exits"
+      ],
       "coverage": {
         "renderer": "User and assistant fork menus, streaming Stop, Session copy submenu, UI revisit, and clipboard isolation",
         "electronIpc": "Real Electron clipboard and Session RPC",
@@ -1627,7 +1735,9 @@
         "escapedDefect": false
       },
       "freshness": 5,
-      "scoutJourneys": ["session"],
+      "scoutJourneys": [
+        "session"
+      ],
       "blockedReason": null,
       "estimatedMinutes": 7
     },
@@ -1641,7 +1751,9 @@
       "fingerprint": "9840ff40f86dc622d834f8b4ef37ab91afa1b0ef0d3624eaa4651f7bcee85f89",
       "blockedReason": null,
       "freshness": 5,
-      "scoutJourneys": ["session"],
+      "scoutJourneys": [
+        "session"
+      ],
       "id": "LODY-TURN-001",
       "title": "Release a Turn after permission approval and an Agent crash, then recover in a new process",
       "ownerPaths": [
@@ -1669,7 +1781,9 @@
         "a provider exit during a prompt releases the Turn and the composer",
         "the follow-up dispatches once to a replacement provider process in order"
       ],
-      "cleanup": ["owned ACP processes exit with the isolated desktop"],
+      "cleanup": [
+        "owned ACP processes exit with the isolated desktop"
+      ],
       "coverage": {
         "renderer": "Floating permission request, Stop state, and composer release",
         "electronIpc": "Real window and Session RPC",
@@ -1695,7 +1809,9 @@
       "fingerprint": "8f2de5367388d2c5e6d48be34f771c922fcc8fe43b082073ffe9da7fee1f88de",
       "blockedReason": null,
       "freshness": 5,
-      "scoutJourneys": ["session"],
+      "scoutJourneys": [
+        "session"
+      ],
       "id": "LODY-TURN-002",
       "title": "Admit a follow-up to a reopened Session after a desktop cold restart",
       "ownerPaths": [
@@ -1722,7 +1838,9 @@
         "the follow-up reaches the provider exactly once after restart",
         "the follow-up user message renders before its reply"
       ],
-      "cleanup": ["owned ACP processes exit with the isolated desktop"],
+      "cleanup": [
+        "owned ACP processes exit with the isolated desktop"
+      ],
       "coverage": {
         "renderer": "Sidebar reopen, history, and composer after restart",
         "electronIpc": "Real window across a preserved-profile relaunch",
@@ -1748,7 +1866,9 @@
       "fingerprint": "47415e16e0746ae89fffd29b4e8e9ff1a723226eb1b6a210698b4117e20a0667",
       "blockedReason": null,
       "freshness": 5,
-      "scoutJourneys": ["session"],
+      "scoutJourneys": [
+        "session"
+      ],
       "id": "LODY-TURN-003",
       "title": "Continue a Turn interrupted by an orderly desktop restart",
       "ownerPaths": [
@@ -1772,7 +1892,9 @@
         "the original user request is not dispatched again",
         "the continuation is dispatched exactly once to a relaunched agent process"
       ],
-      "cleanup": ["owned ACP processes exit with the isolated desktop"],
+      "cleanup": [
+        "owned ACP processes exit with the isolated desktop"
+      ],
       "coverage": {
         "renderer": "Sidebar reopen, history, and composer after restart",
         "electronIpc": "Real window across an orderly quit and preserved-profile relaunch",
@@ -1798,7 +1920,9 @@
       "fingerprint": "ecad7c2d0cbbaebc38852bcf2eb0cb7e187a4f6bf8f024411bc733995d5e666c",
       "blockedReason": null,
       "freshness": 5,
-      "scoutJourneys": ["session"],
+      "scoutJourneys": [
+        "session"
+      ],
       "id": "LODY-TURN-004",
       "title": "Continue a Turn interrupted by killing the desktop process tree",
       "ownerPaths": [
@@ -1822,7 +1946,9 @@
         "the original user request is not dispatched again",
         "the continuation is dispatched exactly once to a relaunched agent process"
       ],
-      "cleanup": ["owned ACP processes exit with the isolated desktop"],
+      "cleanup": [
+        "owned ACP processes exit with the isolated desktop"
+      ],
       "coverage": {
         "renderer": "Sidebar reopen, history, and composer after restart",
         "electronIpc": "Real window across SIGKILL of Electron, CLI and agents and a preserved-profile relaunch",
@@ -1848,7 +1974,9 @@
       "fingerprint": "641597a0c8c82adbad6ec1a62ed2afe8174989ec3320813d2c50111ca10526cd",
       "blockedReason": null,
       "freshness": 5,
-      "scoutJourneys": ["session"],
+      "scoutJourneys": [
+        "session"
+      ],
       "id": "LODY-TURN-005",
       "title": "Keep a just-created Session listed after killing the desktop process tree",
       "ownerPaths": [
@@ -1874,7 +2002,9 @@
         "a Session created seconds before a hard kill is listed after relaunch",
         "its user request and streamed output open from disk"
       ],
-      "cleanup": ["owned ACP processes exit with the isolated desktop"],
+      "cleanup": [
+        "owned ACP processes exit with the isolated desktop"
+      ],
       "coverage": {
         "renderer": "Sidebar reopen, history, and composer after restart",
         "electronIpc": "Real window across SIGKILL of Electron, CLI and agents and a preserved-profile relaunch",
@@ -1947,7 +2077,9 @@
         "escapedDefect": false
       },
       "freshness": 5,
-      "scoutJourneys": ["session"],
+      "scoutJourneys": [
+        "session"
+      ],
       "blockedReason": null,
       "estimatedMinutes": 3
     },
@@ -2028,53 +2160,59 @@
       "state": "active",
       "priority": "P1",
       "runtime": "simulator",
-      "title": "Dispatch Bot reply bubbles, decision cards, child sessions, and resolve items in the Global Inbox Island",
+      "title": "Orchestrate Bot Inbox cards in BotNeedsYouDeck, message replaces and turnState, tucked inline questions, file refs, snooze guard enforcement, and reload persistence",
       "owner": "bot-mode",
       "feature": "src/specs/bot-dispatch-and-inbox.spec.ts",
-      "fixture": "scripted-acp-bot-mcp",
+      "fixture": "bot-llm-simulator-multi-step",
       "ownerPaths": [
-        "apps/cli/src/bot/",
+        "packages/shared/src/bot-inbox.ts",
+        "packages/shared/src/bot-question.ts",
+        "apps/cli/src/bot/bot-inbox-service.ts",
+        "apps/cli/src/bot/bot-question-service.ts",
         "apps/cli/src/mcp/bot-tools.ts",
-        "packages/components/src/components/bot/bot-chat-surface.tsx",
-        "packages/components/src/components/bot/bot-detail.tsx",
-        "packages/components/src/components/bot/bot-task-board.tsx",
-        "packages/components/src/inbox/global-inbox-island.tsx"
+        "packages/components/src/components/bot/bot-needs-you-deck.tsx",
+        "packages/components/src/components/bot/bot-question-card.tsx",
+        "packages/components/src/components/bot/bot-chat-surface.tsx"
       ],
       "actions": [
         {
-          "id": "bot.seedPrimaryWithScriptedAcp"
+          "id": "bot.seedPrimaryWithBotLlmSimulator"
         },
         {
-          "id": "bot.sendUserMessage"
+          "id": "acp.multiStepCreateInboxCardQuestionAndReplaceBubble"
         },
         {
-          "id": "acp.callBotSendMessageAndStatusAndSessionCreate"
+          "id": "bot.verifyOrbitBlockedFileRefAndDeckSnooze"
         },
         {
-          "id": "bot.verifyBubbleRenderedAndRawThoughtToolCallHidden"
+          "id": "bot.revisitVerifyQuestionAndSnoozedPersistence"
         },
         {
-          "id": "inbox.peekResolveAndDismissDecisionCard"
+          "id": "acp.attemptMutateHumanSnoozedCardAndObserveRejection"
         },
         {
-          "id": "bot.sendThreadReplyAndAcceptTask"
+          "id": "bot.answerInlineQuestionInComposerEyebrow"
+        },
+        {
+          "id": "bot.replyInChatSettleAndConfirmSnoozedCard"
         }
       ],
       "checkpoints": [
-        "CLI sends appended Bot system prompt and exposes owner_primary lody_bot_* MCP tools",
-        "lody_bot_send_message bubble and decision card render while raw agent_thought_chunk and tool_call updates remain hidden",
-        "Global Inbox Island displays decision card peek, resolves/dismisses it, and supports thread reply plus task acceptance"
+        "CLI exposes post-rewrite owner_primary MCP tools without deleted lody_bot_work_item",
+        "lody_bot_send_message replaces supersedes progress bubble, sets sidebar orbit blocked state, and hides internal thoughts/tool calls",
+        "BotNeedsYouDeck renders attachments, snoozes cards, enforces human-snooze mutation rejection, and persists across route revisit",
+        "Tucked composer eyebrow hosts persistent multi-step bot_question, submits answers, and settles reply-in-chat inbox cards"
       ],
       "cleanup": [
-        "Bot and child sessions archived and deleted",
+        "Active Bot Inbox cards and inline question settled",
         "Seeded Bot row and custom ACP agent config removed"
       ],
       "coverage": {
-        "renderer": "BotChatSurface, decision card actions, thread panel, BotTaskBoard, and GlobalInboxIsland",
-        "electronIpc": "Real window and Session RPC",
-        "bundledCli": "Bot session bootstrap, systemPrompt delivery, and lody_bot_* MCP tool execution",
-        "durableState": "Bot chat history, decision card resolution, WorkItem, and child session creation",
-        "externalWire": "Scripted ACP with systemPrompt capability calling lody MCP tools"
+        "renderer": "BotNeedsYouDeck, BotQuestionEyebrow, ChatComposer tucked eyebrow, BotMessageStream replaces, orbit ring",
+        "electronIpc": "Real window, session/bot-inbox and session/bot-question local session control RPCs",
+        "bundledCli": "BotInboxService, BotQuestionService, lody_bot_inbox/question/send_message MCP handlers",
+        "durableState": "Per-user {workspaceId}:bi Flock, SessionDocument.botQuestion, SessionMeta.bot turnState",
+        "externalWire": "Stateful multi-step BotLlmSimulator over ACP and HTTP MCP"
       },
       "signals": {
         "criticality": 5,
@@ -2086,54 +2224,55 @@
       "scoutJourneys": [],
       "blockedReason": null,
       "estimatedMinutes": 3,
-      "fingerprint": "ee740071a9fbf986382ec010d1eae0747fb848cd1de74d7d592e33a9d8965ceb"
+      "fingerprint": "28ebbe930f2a470fe3ddc55243ec17e1d799bf2ad09e70ea45877ff2d387e2cd"
     },
     {
       "id": "LODY-BOT-003",
       "state": "active",
       "priority": "P1",
       "runtime": "simulator",
-      "title": "Create a Notify-Only Schedule trigger in the Connectors panel, run manually, and inspect routine vs needs_decision receipts",
+      "title": "Create Schedule triggers with Sweep preset and zero-token local Preflight script, inspect routine vs needs_decision receipts, and verify deduplication",
       "owner": "bot-mode",
       "feature": "src/specs/bot-triggers-panel.spec.ts",
-      "fixture": "scripted-acp-bot-mcp",
+      "fixture": "bot-llm-simulator-trigger-preflight",
       "ownerPaths": [
-        "apps/cli/src/automations/connectors/",
-        "packages/components/src/components/bot/bot-triggers-panel.tsx",
-        "packages/components/src/components/bot/bot-trigger-receipt-row.tsx"
+        "packages/shared/src/bot-triggers.ts",
+        "apps/cli/src/automations/connectors/preflight.ts",
+        "apps/cli/src/automations/connectors/service.ts",
+        "packages/components/src/components/bot/bot-triggers-panel.tsx"
       ],
       "actions": [
         {
-          "id": "bot.seedPrimaryWithScriptedAcp"
+          "id": "bot.seedPrimaryWithBotLlmSimulator"
         },
         {
-          "id": "bot.openConnectorsSidePanel"
+          "id": "triggers.createNotifyOnlyScheduleAndRunRoutineAndDecision"
         },
         {
-          "id": "bot.createDefaultNotifyOnlyScheduleTrigger"
+          "id": "triggers.createSweepPresetWithLocalNodePreflight"
         },
         {
-          "id": "bot.runTriggerManuallyForRoutineAndNeedsDecision"
+          "id": "triggers.runPreflightZeroTokenSkipNovelAndDuplicateDedupe"
         },
         {
-          "id": "bot.verifyCollapsedRoutineAndExpandedDecisionReceipts"
+          "id": "triggers.deleteScheduleTriggers"
         }
       ],
       "checkpoints": [
-        "New Schedule trigger defaults to Notify-Only (summarize_and_notify) policy",
-        "Manual run with routine outcome renders a collapsed trigger receipt row",
-        "Manual run with needs_decision outcome renders an expanded trigger receipt row"
+        "Trigger session exposes restricted background allowlist (lody_bot_send_message, lody_bot_inbox, lody_bot_promise) without deleted lody_bot_work_item",
+        "Routine run renders collapsed completed receipt and decision run renders expanded needs_decision receipt",
+        "Local preflight script returning run:false invokes 0 ACP turns; novel items invoke 1 ACP turn; duplicate (id, version) deduplicates in SQLite to 0 ACP turns"
       ],
       "cleanup": [
-        "Created Schedule trigger deleted",
-        "Bot session, hidden trigger context sessions, and seeded Bot row removed"
+        "Both Schedule triggers deleted from automations SQLite",
+        "Seeded custom ACP agent config removed"
       ],
       "coverage": {
-        "renderer": "BotTriggersPanel, ScheduleConnectorForm, and BotTriggerReceiptRow",
+        "renderer": "BotTriggersPanel, PreflightCheckField, Sweep preset chip, BotTriggerReceiptRow",
         "electronIpc": "Real window and session/bot-triggers RPC",
-        "bundledCli": "Connector service schedule trigger persistence, manual run, and hidden trigger context dispatch",
-        "durableState": "Workspace Flock trigger row and Bot trigger receipt entries",
-        "externalWire": "Scripted ACP with systemPrompt capability executing trigger context turns"
+        "bundledCli": "BotTriggerService, zero-token preflight runner, SQLite bot_trigger_preflight_state dedupe",
+        "durableState": "Automations SQLite bot_triggers and bot_trigger_preflight_state tables",
+        "externalWire": "Stateful BotLlmSimulator + real local Node preflight subprocess"
       },
       "signals": {
         "criticality": 4,
@@ -2145,46 +2284,55 @@
       "scoutJourneys": [],
       "blockedReason": null,
       "estimatedMinutes": 3,
-      "fingerprint": "1e73711b1638553eb7c7dbfaa7472b7019f5f1c51688e072d6f472acf0f719ea"
+      "fingerprint": "4552e576494f9bd61db29c7961aff9383bbff5a33d6bd17b49d55a2805420ab8"
     },
     {
       "id": "LODY-BOT-004",
       "state": "active",
       "priority": "P1",
       "runtime": "simulator",
-      "title": "Review and act on cross-member Bot collaboration requests in the Bot UI and Global Inbox",
+      "title": "Review Team Bots shared thread and settle incoming cross-member Bot collaboration requests through BotNeedsYouDeck",
       "owner": "bot-mode",
       "feature": "src/specs/bot-collaboration-ui.spec.ts",
       "fixture": "scripted-acp-bot-collab",
       "ownerPaths": [
-        "apps/cli/src/bot/",
-        "packages/components/src/components/bot/bot-collab-request-card.tsx",
+        "apps/cli/src/bot/bot-collab-request-service.ts",
+        "packages/components/src/components/bot/bot-needs-you-deck.tsx",
         "packages/components/src/components/bot/bot-collab-approval-banner.tsx",
-        "packages/components/src/components/bot/colleague-bot-chat.tsx",
         "packages/components/src/inbox/sources/bot-collab-inbox-source.tsx"
       ],
       "actions": [
         {
-          "id": "bot.seedPrimaryAndCollabRequestInFlock"
+          "id": "bot.seedOwnAndColleagueBots"
         },
         {
-          "id": "bot.inspectCollabRequestInTaskBoardAndInbox"
+          "id": "bot.verifyTeamBotsIsolationAndColleagueChatWithdraw"
         },
         {
-          "id": "bot.approveOrDeclineCollabRequest"
+          "id": "bot.seedCollabOutgoingRunningAndIncomingPendingNotifyAndRequest"
+        },
+        {
+          "id": "bot.settleIncomingCollabCardsInBotNeedsYouDeck"
+        },
+        {
+          "id": "bot.clearCollabHistoryAndRevisit"
         }
       ],
       "checkpoints": [
-        "Seeded cross-member BotCollabRequestDoc renders in Bot collaboration UI and Global Inbox",
-        "Owner approval or decline updates request status in Workspace Flock and clears pending Inbox attention"
+        "Team Bots shared thread hides owner-only New chat and Connectors controls",
+        "Incoming pending collab requests and notifications project into BotNeedsYouDeck (not running-only banner or draft_ready-only GlobalInboxIsland)",
+        "Acknowledging notify and declining request from BotNeedsYouDeck settles collab history without spawning ACP turns"
       ],
-      "cleanup": ["Seeded Bot, collaboration request row, and custom ACP agent config removed"],
+      "cleanup": [
+        "Collab history confirmed and cleared",
+        "Seeded custom ACP agent config removed"
+      ],
       "coverage": {
-        "renderer": "BotCollabApprovalBanner, BotCollabRequestCard, BotTaskBoard collab section, and GlobalInboxIsland",
-        "electronIpc": "Real window and Workspace Flock writer IPC",
-        "bundledCli": "Cross-member collaboration request status handling",
-        "durableState": "Workspace Flock botRequest row updates",
-        "externalWire": "Scripted ACP with systemPrompt capability (when approved)"
+        "renderer": "BotNeedsYouDeck collab actions, ColleagueBotChat, BotTaskBoard collab history, Team Bots sidebar",
+        "electronIpc": "Real window, collab action RPC, and E2E bridge seeding",
+        "bundledCli": "BotCollabRequestService {workspaceId}:br -> :bi projection and decision handling",
+        "durableState": "Workspace {workspaceId}:br and per-user {workspaceId}:bi Flocks",
+        "externalWire": "Scripted ACP (0 turns spawned for acknowledge/decline)"
       },
       "signals": {
         "criticality": 3,
@@ -2196,7 +2344,7 @@
       "scoutJourneys": [],
       "blockedReason": null,
       "estimatedMinutes": 3,
-      "fingerprint": "00c49c9f3d139393c721c3971fe8ef3c9fc85f87aa02060588e0d3533ec1ea65"
+      "fingerprint": "974760faf6374336ec0b721d474905ffc5964edf4a6d397b0ad901811702cb7b"
     },
     {
       "id": "LODY-BOT-005",
@@ -2393,45 +2541,45 @@
       "state": "active",
       "priority": "P1",
       "runtime": "simulator",
-      "title": "Keep a conversation the user started in the Session list after handing it to a Bot",
+      "title": "Hand a user-started Session to a Bot via Hand to Bot context action, wake coordinator with handover envelope, and keep Session in the Session list",
       "owner": "bot-mode",
       "feature": "src/specs/bot-session-placement.spec.ts",
-      "fixture": "scripted-acp-bot-mcp",
+      "fixture": "bot-llm-simulator-handover",
       "ownerPaths": [
-        "packages/components/src/lib/bot-hosted-sessions.ts",
-        "packages/components/src/components/bot/bot-hosted-session.tsx",
-        "packages/components/src/components/bot/bot-task-board-model.ts",
-        "apps/cli/src/mcp/bot-tools.ts"
+        "packages/shared/src/bot-envelope.ts",
+        "packages/components/src/components/bot/bot-session-lifecycle.ts",
+        "packages/components/src/components/loro-app-sidebar.tsx",
+        "packages/components/src/components/session-list.tsx",
+        "packages/components/src/components/bot/bot-task-board-model.ts"
       ],
       "actions": [
         {
-          "id": "session.createOwn"
+          "id": "session.createOwnStandalone"
         },
         {
-          "id": "bot.seedPrimaryWithScriptedAcp"
+          "id": "sidebar.contextMenuHandToBot"
         },
         {
-          "id": "acp.addOwnSessionToWorkItem"
+          "id": "acp.verifyBotHandoverWakeAndAcknowledge"
         },
         {
-          "id": "session.openFollowingBot"
+          "id": "session.openFollowingBotAndInspectTasks"
         }
       ],
       "checkpoints": [
-        "The Bot's task card marks the conversation as created by the user",
-        "The conversation stays in the Session list",
-        "Its header names the following Bot and opens the same conversation as a tab on the Bot page"
+        "Right-clicking a user Session row and clicking Hand to Bot closes the menu immediately and wakes coordinator with <bot_handover>",
+        "The user Session stays in the Session list and displays the following Bot header chip",
+        "Clicking the following chip opens the Bot page where Tasks shows the handed-over item marked Created by you"
       ],
       "cleanup": [
-        "Bot and child sessions archived and deleted",
-        "Seeded Bot row and custom ACP agent config removed"
+        "Seeded custom ACP agent config removed"
       ],
       "coverage": {
-        "renderer": "BotTaskBoard handover mark, Session list placement, and BotFollowingButton",
-        "electronIpc": "Real window and Session RPC",
-        "bundledCli": "lody_bot_work_item MCP execution",
-        "durableState": "Work item membership stamped on the user's own Session",
-        "externalWire": "Scripted ACP with systemPrompt capability calling lody MCP tools"
+        "renderer": "SessionList context menu Hand to Bot, BotFollowingButton, BotTaskBoard handover card",
+        "electronIpc": "Real window, metadata/work-item write, and session dispatch RPC",
+        "bundledCli": "Coordinator <bot_handover> wake delivery and lody_bot_send_message execution",
+        "durableState": "SessionMeta.openedByBotId and BotWorkItemDoc in {workspaceId}:bot Flock",
+        "externalWire": "Stateful BotLlmSimulator over ACP and HTTP MCP"
       },
       "signals": {
         "criticality": 5,
@@ -2443,7 +2591,258 @@
       "scoutJourneys": [],
       "blockedReason": null,
       "estimatedMinutes": 2,
-      "fingerprint": "84c46e474cca2e17e1c1d608450855d8615da00ef2b2c6bd9ae7d5dedfb5fd73"
+      "fingerprint": "dd4a783ac3684109186211311cd3206381aaa6968512c176b0f47a089861c9af"
+    },
+    {
+      "id": "LODY-BOT-009",
+      "state": "active",
+      "priority": "P1",
+      "runtime": "simulator",
+      "title": "Enforce Kanban ticket dependency DAG, atomic dispatch under Bypass default vs Ask domain permission gate in BotNeedsYouDeck, child watch, reload persistence, and ticket release",
+      "owner": "bot-mode",
+      "feature": "src/specs/bot-kanban-and-child-gates.spec.ts",
+      "fixture": "bot-llm-simulator-kanban-and-permission-modes",
+      "ownerPaths": [
+        "packages/shared/src/bot-board.ts",
+        "packages/shared/src/workspace-bot.ts",
+        "apps/cli/src/mcp/bot-workflow-tools.ts",
+        "apps/cli/src/bot/bot-domain-card-service.ts",
+        "packages/components/src/components/bot/bot-kanban-section.tsx",
+        "packages/components/src/components/bot/bot-needs-you-deck.tsx",
+        "packages/components/src/components/settings/bot-setting.tsx"
+      ],
+      "actions": [
+        {
+          "id": "bot.seedPrimaryWithPermissionModeSimulator"
+        },
+        {
+          "id": "acp.createKanbanBoardFolderAndDependentTickets"
+        },
+        {
+          "id": "acp.probeBlockedTicketDispatchRejectionAndDispatchPrerequisite"
+        },
+        {
+          "id": "kanban.movePrerequisiteToDoneUnblockAndRevisit"
+        },
+        {
+          "id": "settings.switchChildPermissionPolicyToAsk"
+        },
+        {
+          "id": "kanban.dispatchDependentAndApproveDomainPermissionInDeck"
+        },
+        {
+          "id": "kanban.releaseClaimedTicket"
+        }
+      ],
+      "checkpoints": [
+        "lody_bot_ticket(dispatch) rejects blocked ticket with isError while atomic dispatch of unblocked ticket spawns child under Bypass default without permission prompts",
+        "BotKanbanSection renders folder filters, data-blocked badge, Blocks reverse dep badge, unblocks on Done move, and persists across route revisit",
+        "Switching Bot Settings to Ask causes child ACP requestPermission to project a domain permission card into BotNeedsYouDeck; approving settles child and writes workspace file",
+        "Kanban Release resets claimed ticket back to idle and restores Dispatch control"
+      ],
+      "cleanup": [
+        "Claimed ticket released",
+        "Seeded custom ACP agent config removed"
+      ],
+      "coverage": {
+        "renderer": "BotKanbanSection, BotSetting childPermissionPolicy toggle, BotNeedsYouDeck domain permission footer",
+        "electronIpc": "Real window, Flock ticket writes, and session interaction permission RPC",
+        "bundledCli": "lody_bot_board, lody_bot_ticket atomic dispatch, resolveBypassPermissionDispatchDefault, BotDomainCardService",
+        "durableState": "Per-Bot {workspaceId}:bot Flock (boards, tickets, childWatch) and per-user {workspaceId}:bi Flock",
+        "externalWire": "Stateful BotLlmSimulator advertising ACP permissionModes and handling session/set_mode + requestPermission"
+      },
+      "signals": {
+        "criticality": 5,
+        "boundaryRisk": 5,
+        "changeFrequency": 5,
+        "escapedDefect": false
+      },
+      "freshness": 5,
+      "scoutJourneys": [],
+      "blockedReason": null,
+      "estimatedMinutes": 3,
+      "fingerprint": "ad6b77cc97a1e89a633c42ce371a5b0587492052e42fcce6f1e248c20cf80443"
+    },
+    {
+      "id": "LODY-BOT-010",
+      "state": "active",
+      "priority": "P1",
+      "runtime": "simulator",
+      "title": "Switch BotChatsHost between Normal and Channel views, create a group chat with context envelope injection, rename, persist across revisit, and destructively delete",
+      "owner": "bot-mode",
+      "feature": "src/specs/bot-group-chats.spec.ts",
+      "fixture": "bot-llm-simulator-group-chats",
+      "ownerPaths": [
+        "packages/shared/src/bot-chats.ts",
+        "apps/cli/src/bot/bot-group-chat-context.ts",
+        "packages/components/src/components/bot/bot-chats-host.tsx",
+        "packages/components/src/components/bot/bot-chats-panel.tsx",
+        "packages/components/src/components/bot/use-bot-chats.ts"
+      ],
+      "actions": [
+        {
+          "id": "bot.seedPrimaryWithGroupChatSimulator"
+        },
+        {
+          "id": "sidebar.toggleChannelViewAndDismissIntroDialog"
+        },
+        {
+          "id": "groupChat.createChannelAndVerifyRoute"
+        },
+        {
+          "id": "groupChat.sendPromptVerifyContextEnvelopeAndDmIsolation"
+        },
+        {
+          "id": "groupChat.renameRevisitAndDestructivelyDelete"
+        }
+      ],
+      "checkpoints": [
+        "Switching to Channel view displays the one-time Welcome to Channel view dialog and persists rows layout",
+        "Creating a channel writes {workspaceId}:bc, routes to ?chatId=..., and injects <group_chat_members> into ACP prompts without leaking replies into main Bot DM",
+        "Renaming and revisiting preserves Channel view, channel title, and conversation history",
+        "Deleting the channel removes it from sidebar/:bc and immediately returns to main Bot route"
+      ],
+      "cleanup": [
+        "Group chat deleted and sidebar restored to Normal view",
+        "Seeded custom ACP agent config removed"
+      ],
+      "coverage": {
+        "renderer": "BotChatsHost, BotChatsSidebar, BotChatChannelIntroDialog, BotChatCreateDialog, BotChatSettingsDialog",
+        "electronIpc": "Real window, session creation, and :bc Flock writes",
+        "bundledCli": "BotRuntimeService <group_chat_members> context delta injection and group-chat access check",
+        "durableState": "Workspace {workspaceId}:bc Flock and localStorage layout/intro preferences",
+        "externalWire": "Stateful BotLlmSimulator parsing real <group_chat_members> envelopes"
+      },
+      "signals": {
+        "criticality": 4,
+        "boundaryRisk": 4,
+        "changeFrequency": 5,
+        "escapedDefect": false
+      },
+      "freshness": 5,
+      "scoutJourneys": [],
+      "blockedReason": null,
+      "estimatedMinutes": 2,
+      "fingerprint": "13ebbb3b803eb02081324e42a9a76a862b2e3f45f981c728f68fef503c9d5618"
+    },
+    {
+      "id": "LODY-BOT-011",
+      "state": "backlog",
+      "priority": "P1",
+      "runtime": "simulator",
+      "title": "Approve a head-pinned PR merge gate in BotNeedsYouDeck and verify stale-head withdrawal and 4-layer PR watch guard",
+      "owner": "bot-mode",
+      "fixture": "bot-llm-simulator-loopback-github-pr",
+      "ownerPaths": [
+        "packages/shared/src/bot-watched-prs.ts",
+        "apps/cli/src/bot/bot-pr-actions.ts",
+        "apps/cli/src/bot/bot-domain-card-service.ts",
+        "packages/components/src/components/bot/bot-needs-you-deck.tsx"
+      ],
+      "actions": [
+        {
+          "id": "github.startLoopbackPrWire"
+        },
+        {
+          "id": "acp.proposeHeadPinnedPrMergeGate"
+        },
+        {
+          "id": "deck.verifyPrSubjectCardAndStaleHeadWithdrawal"
+        },
+        {
+          "id": "deck.approveHeadPinnedSquashMerge"
+        }
+      ],
+      "checkpoints": [
+        "propose_merge creates a head-pinned pr_gate card rendered with DeckPrSubjectCard checks and split merge pill",
+        "External headSha drift or merge conflict withdraws pr_gate and triggers human_takeover watch guard",
+        "Approving merge passes pinned headSha to GitHub API and settles the card into Resolved today"
+      ],
+      "cleanup": [
+        "Loopback GitHub mock server closed",
+        "Seeded custom ACP agent config removed"
+      ],
+      "coverage": {
+        "renderer": "BotNeedsYouDeck DeckPrSubjectCard, conflict banner, split merge pill",
+        "electronIpc": "Real window and session/bot-inbox approve_merge RPC",
+        "bundledCli": "BotInboxService.handlePrMergeApproval, BotDomainCardService.syncPrObservations, lody_bot_pr",
+        "durableState": "Per-Bot watchedPr and per-user pr_gate card in :bi Flock",
+        "externalWire": "Loopback synthetic GitHub REST/GraphQL server + BotLlmSimulator"
+      },
+      "gap": "PR merge gate approval, stale-head withdrawal, and 4-layer PR watch guard are verified in Vitest unit tests but have no desktop E2E yet because bot-pr-actions.ts hardcodes https://api.github.com.",
+      "evidence": [
+        "apps/cli/src/bot/bot-pr-actions.ts",
+        "packages/shared/src/bot-watched-prs.ts",
+        "packages/components/src/components/bot/bot-needs-you-deck.tsx"
+      ],
+      "signals": {
+        "criticality": 5,
+        "boundaryRisk": 5,
+        "changeFrequency": 4,
+        "escapedDefect": false
+      },
+      "freshness": 5,
+      "scoutJourneys": [],
+      "blockedReason": "Requires an opt-in LODY_E2E=1 loopback GitHub API base URL override in apps/cli/src/bot/bot-pr-actions.ts and packages/shared GitHub PR helpers so desktop E2E never hits live api.github.com.",
+      "estimatedMinutes": 3,
+      "fingerprint": "cb431ff90889357c70a0b8ac4531dc25aed2047a9b61e6b723079aed892b7231"
+    },
+    {
+      "id": "LODY-BOT-012",
+      "state": "backlog",
+      "priority": "P1",
+      "runtime": "simulator",
+      "title": "Suspend and resume Electron powerMonitor to gate AutomationWakeGate sweeps and trigger passes without spurious wakes",
+      "owner": "bot-mode",
+      "fixture": "bot-llm-simulator-power-lifecycle",
+      "ownerPaths": [
+        "apps/electron/src/main/application.ts",
+        "apps/electron/src/main/services/cli-service.ts",
+        "apps/cli/src/automations/wake-gate.ts",
+        "apps/cli/src/lib/local-supervisor-control.ts"
+      ],
+      "actions": [
+        {
+          "id": "electron.emitSyntheticPowerSuspend"
+        },
+        {
+          "id": "cli.verifyWakeGateBlocksSweepAndTriggerPass"
+        },
+        {
+          "id": "electron.emitSyntheticPowerResumeAndVerifyCooldownRecovery"
+        }
+      ],
+      "checkpoints": [
+        "Electron powerMonitor suspend forwards authenticated lody/supervisor-power-state IPC to supervised CLI",
+        "AutomationWakeGate suppresses scheduled trigger passes and inbox sweeps while suspended and during post-resume settle cooldown",
+        "Normal passes resume cleanly after cooldown without dropping pending work"
+      ],
+      "cleanup": [
+        "Isolated Electron profile closed"
+      ],
+      "coverage": {
+        "renderer": "Desktop shell stays responsive across suspend/resume",
+        "electronIpc": "Electron main powerMonitor -> CliService -> supervised CLI IPC channel",
+        "bundledCli": "registerLocalSupervisorControl token verification + AutomationWakeGate",
+        "durableState": "Automations SQLite trigger state preserved without error corruption",
+        "externalWire": "BotLlmSimulator (0 turns while suspended)"
+      },
+      "gap": "AutomationWakeGate suspend/resume IPC bridge from Electron main to CLI daemon is covered by unit tests, not yet exercised end-to-end across the real Electron->CLI IPC boundary.",
+      "evidence": [
+        "apps/electron/src/main/services/cli-service.ts",
+        "apps/cli/src/automations/wake-gate.ts"
+      ],
+      "signals": {
+        "criticality": 4,
+        "boundaryRisk": 4,
+        "changeFrequency": 3,
+        "escapedDefect": false
+      },
+      "freshness": 5,
+      "scoutJourneys": [],
+      "blockedReason": "Requires an unpackaged LODY_E2E=1 Electron main-process hook to emit synthetic suspend/resume powerMonitor events deterministically without putting the host OS to sleep.",
+      "estimatedMinutes": 2,
+      "fingerprint": "5212fff21746ff28df3630bd1f4c62ff7ef0fa7e3c025d5b3051d3b179c68084"
     }
   ]
 }

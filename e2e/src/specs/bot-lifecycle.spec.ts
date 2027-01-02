@@ -2,9 +2,12 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, test } from '../harness/fixtures.js';
 import {
+  botHeaderIdentity,
+  botHeaderNewChatButton,
   botNavigationRow,
   botUrlPattern,
   enableBotMode,
+  expectBotHeaderName,
   navigationSection,
   openBotRoute,
 } from '../support/pages/bot-page.js';
@@ -196,8 +199,8 @@ test(
     });
 
     await openBotRoute(desktop, primaryBot.id);
-    const topBar = desktop.page.getByTestId('bot-session-top-bar');
-    await expect(topBar).toContainText(BOT_NAME, { timeout: 15_000 });
+    const headerIdentity = botHeaderIdentity(desktop.page);
+    await expectBotHeaderName(desktop.page, BOT_NAME);
     const workItemCard = desktop.page
       .getByTestId('bot-task-board')
       .locator(`[data-project-task-card="${workItem.id}"]`);
@@ -209,6 +212,14 @@ test(
     const settings = await desktop.openSettings('bot');
     const botSettings = settings.getByTestId('bot-settings');
     await expect(botSettings).toBeVisible({ timeout: 10_000 });
+    // Child task permissions default to Bypass and persist Ask toggle.
+    const bypassBtn = botSettings.locator('[data-bot-settings-child-perm-bypass]');
+    const askBtn = botSettings.locator('[data-bot-settings-child-perm-ask]');
+    await expect(bypassBtn).toHaveAttribute('aria-pressed', 'true', { timeout: 10_000 });
+    await askBtn.click();
+    await expect(askBtn).toHaveAttribute('aria-pressed', 'true', { timeout: 10_000 });
+    await bypassBtn.click();
+    await expect(bypassBtn).toHaveAttribute('aria-pressed', 'true', { timeout: 10_000 });
     const soulInput = botSettings.locator('[data-bot-settings-soul-input]');
     await expect(soulInput).toBeEnabled({ timeout: 15_000 });
     await expect(soulInput).toHaveValue(BOT_SOUL, { timeout: 15_000 });
@@ -237,7 +248,7 @@ test(
     await settings.locator('[data-bot-settings-open]').click();
     await expect(settings).toBeHidden({ timeout: 10_000 });
 
-    await expect(topBar).toContainText(updatedName, { timeout: 10_000 });
+    await expect(headerIdentity).toContainText(updatedName, { timeout: 10_000 });
     const primaryNav = botNavigationRow(desktop.page, primaryBot.id);
     await expect(primaryNav).toContainText(updatedName, { timeout: 10_000 });
 
@@ -264,13 +275,13 @@ test(
     await expect(specialistRow).toBeVisible({ timeout: 10_000 });
     await specialistRow.click();
     await expect(desktop.page).toHaveURL(botUrlPattern(specialistBot.id), { timeout: 15_000 });
-    await expect(topBar).toContainText('Release Bot', { timeout: 10_000 });
+    await expect(headerIdentity).toContainText('Release Bot', { timeout: 10_000 });
 
     await primaryNav.click();
     await expect(desktop.page).toHaveURL(botUrlPattern(primaryBot.id), { timeout: 15_000 });
-    await expect(topBar).toContainText(updatedName, { timeout: 10_000 });
+    await expect(headerIdentity).toContainText(updatedName, { timeout: 10_000 });
 
-    await expect(topBar.getByText('New chat', { exact: true })).toHaveCount(0);
+    await expect(botHeaderNewChatButton(desktop.page)).toBeVisible({ timeout: 10_000 });
     const resetSettings = await desktop.openSettings('bot');
     await resetSettings.locator('[data-bot-settings-new-chat]').click();
     await expect(resetSettings).toBeHidden();

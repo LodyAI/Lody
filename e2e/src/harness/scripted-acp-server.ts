@@ -10,12 +10,30 @@ const UNIFIED_ACP_SCRIPT = resolve(
   '../../fixtures/unified-acp.mjs'
 );
 
+export type AcpPermissionModeOption = {
+  id: string;
+  name: string;
+  description?: string;
+};
+
+export type AcpConfigOptionEntry = {
+  id: string;
+  name: string;
+  type: 'select';
+  category?: string;
+  currentValue: string;
+  options: Array<{ value: string; name: string; description?: string }>;
+};
+
 export type AcpCapabilitiesOption = {
   fork?: boolean;
   goal?: boolean;
   connectMcp?: boolean;
   httpMcp?: boolean;
   systemPrompt?: boolean;
+  permissionModes?: AcpPermissionModeOption[];
+  defaultModeId?: string;
+  configOptions?: AcpConfigOptionEntry[];
 };
 
 export type AcpMcpServerEntry = {
@@ -139,10 +157,66 @@ export type AcpEvent = {
   [key: string]: unknown;
 };
 
+export type AcpTurnStepHistoryEntry =
+  | { op: 'thought'; text: string }
+  | { op: 'text'; text: string }
+  | {
+      op: 'tool_call';
+      server: string;
+      name: string;
+      arguments: Record<string, unknown>;
+      isError: boolean;
+      text: string;
+      parsedJson: unknown;
+      result: unknown;
+    }
+  | { op: 'permission'; title: string; outcome: string; allowed: boolean }
+  | { op: 'write_file'; relativePath: string; ok: boolean }
+  | { op: 'hold'; reason: string };
+
+export type AcpTurnStepContext = {
+  pid: number;
+  variant: string;
+  sessionId: string;
+  cwd: string;
+  turnIndex: number;
+  stepIndex: number;
+  promptText: string;
+  currentRequest: string;
+  systemPrompt?: unknown;
+  currentModeId: string | null;
+  configOptionValues: Record<string, string>;
+  mcpServers: AcpMcpServerEntry[];
+  mcpTools: Record<string, string[]>;
+  history: AcpTurnStepHistoryEntry[];
+};
+
+export type AcpTurnStep =
+  | { op: 'thought'; text: string }
+  | { op: 'text'; text?: string; chunks?: string[]; turnId?: string }
+  | {
+      op: 'tool_call';
+      server?: string;
+      name: string;
+      arguments?: Record<string, unknown>;
+      emitToolCall?: boolean;
+    }
+  | {
+      op: 'permission';
+      title?: string;
+      kind?: string;
+      options?: Array<{ optionId: string; name: string; kind: string }>;
+    }
+  | { op: 'write_file'; relativePath: string; content: string }
+  | { op: 'hold'; holdKey?: string; finishOnCancel?: boolean }
+  | { op: 'crash'; prefix?: string; exitCode?: number }
+  | { op: 'finish'; stopReason?: 'end_turn' | 'cancelled' | 'refusal' };
+
 export type ScriptedAcpServerOptions = {
   capabilities?: AcpCapabilitiesOption;
   agentName?: string;
   onPrompt?: (ctx: AcpPromptContext) => AcpPromptAction | Promise<AcpPromptAction>;
+  onTurnStep?: (ctx: AcpTurnStepContext) => AcpTurnStep | Promise<AcpTurnStep>;
   onGoalControl?: (
     ctx: AcpGoalControlContext
   ) => AcpGoalControlResult | Promise<AcpGoalControlResult>;
@@ -359,6 +433,7 @@ export class ScriptedAcpServer {
       const variant = parsed.searchParams.get('variant') ?? 'default';
       sendJson(res, 200, {
         capabilities: this.options.capabilities ?? {},
+        interactiveTurns: Boolean(this.options.onTurnStep),
         agentInfo: {
           name: this.options.agentName ?? `Lody Unified E2E Agent (${variant})`,
           version: '1',
@@ -388,6 +463,24 @@ export class ScriptedAcpServer {
         sendJson(res, 200, { ...action, holdToken: holdKey });
       } else {
         sendJson(res, 200, action);
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && parsed.pathname === '/turn-step') {
+      const ctx = (await readJsonBody(req)) as unknown as AcpTurnStepContext;
+      if (typeof ctx.pid === 'number') this.observedPids.add(ctx.pid);
+      if (!this.options.onTurnStep) {
+        sendJson(res, 200, { op: 'finish', stopReason: 'end_turn' });
+        return;
+      }
+      const step = await this.options.onTurnStep(ctx);
+      if (step.op === 'hold') {
+        const holdKey = step.holdKey ?? 'default';
+        this.getOrCreateHold(holdKey);
+        sendJson(res, 200, { ...step, holdToken: holdKey });
+      } else {
+        sendJson(res, 200, step);
       }
       return;
     }

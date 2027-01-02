@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { dirname, join, relative, resolve as resolvePath } from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import * as acp from '@agentclientprotocol/sdk/unstable';
 import { Client as McpClient } from '@modelcontextprotocol/sdk/client/index.js';
@@ -155,6 +155,42 @@ function parseGoalControlParams(params) {
   return { sessionId: params.sessionId, action: params.action };
 }
 
+function extractToolResultText(result) {
+  if (typeof result === 'string') return result;
+  if (Array.isArray(result)) return result.map(extractToolResultText).join('\n');
+  if (result && typeof result === 'object') {
+    if (typeof result.text === 'string') return result.text;
+    if ('content' in result) return extractToolResultText(result.content);
+    return JSON.stringify(result);
+  }
+  return '';
+}
+
+function tryParseJson(text) {
+  const trimmed = typeof text === 'string' ? text.trim() : '';
+  if (!trimmed || (trimmed[0] !== '{' && trimmed[0] !== '[')) return null;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+}
+
+function resolveContainedPath(cwd, relativePath) {
+  if (typeof relativePath !== 'string' || relativePath.trim().length === 0) {
+    throw new Error('write_file requires a non-empty relativePath');
+  }
+  const base = resolvePath(cwd);
+  const target = resolvePath(base, relativePath);
+  const rel = relative(base, target);
+  if (rel.startsWith('..') || rel === '' || resolvePath(base, rel) !== target) {
+    throw new Error(`write_file path escapes session cwd: ${relativePath}`);
+  }
+  return target;
+}
+
+const MAX_INTERACTIVE_STEPS = 32;
+
 const agent = acp
   .agent({ name: 'lody-unified-e2e-agent' })
   .onRequest(acp.methods.agent.initialize, async () => {
@@ -211,18 +247,40 @@ const agent = acp
     const config = await getConfig();
     const sessionId = `${variant}-${randomUUID()}`;
     const purpose = process.env.LODY_TITLE_AGENT === '1' ? 'title' : 'turn';
+    const availableModes = Array.isArray(config.capabilities?.permissionModes)
+      ? config.capabilities.permissionModes
+      : [];
+    const defaultModeId =
+      typeof config.capabilities?.defaultModeId === 'string'
+        ? config.capabilities.defaultModeId
+        : (availableModes[0]?.id ?? null);
+    const configOptions = Array.isArray(config.capabilities?.configOptions)
+      ? config.capabilities.configOptions
+      : [];
+    const configOptionValues = Object.fromEntries(
+      configOptions
+        .filter((opt) => typeof opt?.id === 'string' && typeof opt?.currentValue === 'string')
+        .map((opt) => [opt.id, opt.currentValue])
+    );
     sessions.set(sessionId, {
       cwd: params.cwd,
       mcpServers: params.mcpServers ?? [],
+      systemPrompt: params.systemPrompt,
       revision: 0,
       sequence: 0,
+      turnIndex: 0,
       goal: null,
+      availableModes,
+      currentModeId: defaultModeId,
+      configOptions,
+      configOptionValues,
     });
     await record('session-new', {
       sessionId,
       cwd: params.cwd,
       mcpServers: params.mcpServers ?? [],
       purpose,
+      ...(defaultModeId ? { currentModeId: defaultModeId } : {}),
       ...(params.systemPrompt !== undefined ? { systemPrompt: params.systemPrompt } : {}),
     });
     if (config.capabilities?.connectMcp) {
@@ -268,7 +326,48 @@ const agent = acp
         mcpTools: Object.fromEntries(clients.map((entry) => [entry.name, entry.tools])),
       });
     }
-    return { sessionId };
+    const response = { sessionId };
+    if (availableModes.length > 0 && defaultModeId) {
+      response.modes = {
+        availableModes,
+        currentModeId: defaultModeId,
+      };
+    }
+    if (configOptions.length > 0) {
+      response.configOptions = configOptions;
+    }
+    return response;
+  })
+  .onRequest(acp.methods.agent.session.setMode, async ({ params, client }) => {
+    const session = sessions.get(params.sessionId);
+    if (!session) throw new Error(`Unknown scripted session: ${params.sessionId}`);
+    session.currentModeId = params.modeId;
+    await record('session-set-mode', {
+      sessionId: params.sessionId,
+      modeId: params.modeId,
+    });
+    await client.notify(acp.methods.client.session.update, {
+      sessionId: params.sessionId,
+      update: {
+        sessionUpdate: 'current_mode_update',
+        currentModeId: params.modeId,
+      },
+    });
+    return {};
+  })
+  .onRequest(acp.methods.agent.session.setConfigOption, async ({ params }) => {
+    const session = sessions.get(params.sessionId);
+    if (!session) throw new Error(`Unknown scripted session: ${params.sessionId}`);
+    session.configOptionValues[params.configId] = params.value;
+    session.configOptions = session.configOptions.map((opt) =>
+      opt.id === params.configId ? { ...opt, currentValue: params.value } : opt
+    );
+    await record('session-set-config-option', {
+      sessionId: params.sessionId,
+      configId: params.configId,
+      value: params.value,
+    });
+    return { configOptions: session.configOptions };
   })
   .onRequest(acp.methods.agent.session.prompt, async ({ params, client, signal }) => {
     const session = sessions.get(params.sessionId);
@@ -287,6 +386,252 @@ const agent = acp
       await emitText(client, sessionId, 'Synthetic session title');
       await record('prompt-end', { sessionId, purpose, mode: 'title', stopReason: 'end_turn' });
       return { stopReason: 'end_turn' };
+    }
+
+    const config = await getConfig();
+    if (config.interactiveTurns) {
+      session.turnIndex += 1;
+      const mode = 'interactive';
+      session.activeMode = mode;
+      const marker = /\[MARK:([\w-]+)\]/u.exec(currentRequest)?.[1];
+      await record('prompt-start', {
+        sessionId,
+        purpose,
+        mode,
+        promptText,
+        currentRequest,
+        currentModeId: session.currentModeId,
+        ...(marker ? { marker } : {}),
+        ...(goalControl ? { goalControl } : {}),
+      });
+
+      const entries = mcpClientsBySession.get(sessionId) ?? [];
+      const mcpTools = Object.fromEntries(entries.map((entry) => [entry.name, entry.tools]));
+      const history = [];
+      let stopReason = 'end_turn';
+
+      for (let stepIndex = 0; stepIndex < MAX_INTERACTIVE_STEPS; stepIndex += 1) {
+        if (signal?.aborted) {
+          stopReason = 'cancelled';
+          break;
+        }
+        const step = await postJson('/turn-step', {
+          pid: process.pid,
+          variant,
+          sessionId,
+          cwd: session.cwd,
+          turnIndex: session.turnIndex,
+          stepIndex,
+          promptText,
+          currentRequest,
+          systemPrompt: session.systemPrompt,
+          currentModeId: session.currentModeId,
+          configOptionValues: session.configOptionValues,
+          mcpServers: session.mcpServers,
+          mcpTools,
+          history,
+        });
+
+        if (step.op === 'finish') {
+          stopReason = step.stopReason ?? 'end_turn';
+          break;
+        }
+
+        if (step.op === 'thought') {
+          await client.notify(acp.methods.client.session.update, {
+            sessionId,
+            update: {
+              sessionUpdate: 'agent_thought_chunk',
+              content: { type: 'text', text: step.text ?? '' },
+            },
+          });
+          history.push({ op: 'thought', text: step.text ?? '' });
+          continue;
+        }
+
+        if (step.op === 'text') {
+          const chunks = Array.isArray(step.chunks) ? step.chunks : [step.text ?? ''];
+          const meta = step.turnId ? { lody: { turnId: step.turnId } } : undefined;
+          for (const chunk of chunks) {
+            if (signal?.aborted) break;
+            await emitText(client, sessionId, chunk, meta);
+          }
+          history.push({ op: 'text', text: chunks.join('') });
+          continue;
+        }
+
+        if (step.op === 'tool_call') {
+          const entry = step.server
+            ? entries.find((candidate) => candidate.name === step.server)
+            : entries.find((candidate) => candidate.tools.includes(step.name));
+          const args = step.arguments ?? {};
+          if (!entry) {
+            const available = entries.map((candidate) => candidate.name).join(', ') || 'none';
+            const errorText = `No connected MCP client matched ${step.server ? `server "${step.server}"` : `tool "${step.name}"`} (connected: ${available})`;
+            const errorResult = { isError: true, content: [{ type: 'text', text: errorText }] };
+            await record('mcp-call', {
+              sessionId,
+              server: step.server ?? 'unknown',
+              name: step.name,
+              arguments: args,
+              isError: true,
+              result: errorResult,
+            });
+            history.push({
+              op: 'tool_call',
+              server: step.server ?? 'unknown',
+              name: step.name,
+              arguments: args,
+              isError: true,
+              text: errorText,
+              parsedJson: null,
+              result: errorResult,
+            });
+            continue;
+          }
+          const toolCallId = step.emitToolCall === false ? null : `mcp-call-${randomUUID()}`;
+          if (toolCallId) {
+            await client.notify(acp.methods.client.session.update, {
+              sessionId,
+              update: {
+                sessionUpdate: 'tool_call',
+                toolCallId,
+                title: step.name,
+                kind: 'other',
+                status: 'pending',
+                rawInput: args,
+              },
+            });
+          }
+          let result;
+          let isError = false;
+          try {
+            result = await entry.client.callTool({ name: step.name, arguments: args });
+            isError = Boolean(result?.isError);
+          } catch (error) {
+            isError = true;
+            const message = error instanceof Error ? error.message : String(error);
+            result = { isError: true, content: [{ type: 'text', text: message }] };
+          }
+          if (toolCallId) {
+            await client.notify(acp.methods.client.session.update, {
+              sessionId,
+              update: {
+                sessionUpdate: 'tool_call_update',
+                toolCallId,
+                status: isError ? 'failed' : 'completed',
+              },
+            });
+          }
+          const text = extractToolResultText(result);
+          const parsedJson = tryParseJson(text);
+          await record('mcp-call', {
+            sessionId,
+            server: entry.name,
+            name: step.name,
+            arguments: args,
+            isError,
+            result,
+          });
+          history.push({
+            op: 'tool_call',
+            server: entry.name,
+            name: step.name,
+            arguments: args,
+            isError,
+            text,
+            parsedJson,
+            result,
+          });
+          continue;
+        }
+
+        if (step.op === 'permission') {
+          const toolCallId = `tool-${randomUUID()}`;
+          const toolCall = {
+            toolCallId,
+            title: step.title ?? 'Edit workspace file',
+            kind: step.kind ?? 'edit',
+            status: 'pending',
+          };
+          await client.notify(acp.methods.client.session.update, {
+            sessionId,
+            update: { sessionUpdate: 'tool_call', ...toolCall },
+          });
+          const permissionOptions = step.options ?? [
+            { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'allow-always', name: 'Allow always', kind: 'allow_always' },
+            { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+          ];
+          const response = await client.request(acp.methods.client.session.requestPermission, {
+            sessionId,
+            toolCall,
+            options: permissionOptions,
+          });
+          const outcome =
+            response.outcome.outcome === 'selected' ? response.outcome.optionId : 'cancelled';
+          const selectedOption = permissionOptions.find((item) => item.optionId === outcome);
+          const allowed =
+            selectedOption?.kind === 'allow_once' ||
+            selectedOption?.kind === 'allow_always' ||
+            outcome.startsWith('allow');
+          await record('permission-outcome', {
+            sessionId,
+            outcome,
+            allowed,
+            title: toolCall.title,
+          });
+          await client.notify(acp.methods.client.session.update, {
+            sessionId,
+            update: {
+              sessionUpdate: 'tool_call_update',
+              toolCallId,
+              status: allowed ? 'completed' : 'failed',
+            },
+          });
+          history.push({ op: 'permission', title: toolCall.title, outcome, allowed });
+          continue;
+        }
+
+        if (step.op === 'write_file') {
+          const fullPath = resolveContainedPath(session.cwd, step.relativePath);
+          mkdirSync(dirname(fullPath), { recursive: true });
+          writeFileSync(fullPath, String(step.content ?? ''), 'utf8');
+          await record('write-file', { sessionId, relativePath: step.relativePath });
+          history.push({ op: 'write_file', relativePath: step.relativePath, ok: true });
+          continue;
+        }
+
+        if (step.op === 'hold') {
+          const holdPromise = startHoldOrCancel(sessionId, step.holdToken, signal);
+          await record('hold-started', { sessionId, mode, holdKey: step.holdToken });
+          const holdResult = await holdPromise;
+          history.push({ op: 'hold', reason: holdResult.reason });
+          if (holdResult.reason === 'cancelled' && step.finishOnCancel !== false) {
+            stopReason = 'cancelled';
+            break;
+          }
+          continue;
+        }
+
+        if (step.op === 'crash') {
+          if (step.prefix) await emitText(client, sessionId, step.prefix);
+          await record('crash', { sessionId, mode, exitCode: step.exitCode ?? 17 });
+          await flushStdout();
+          process.exit(step.exitCode ?? 17);
+        }
+
+        throw new Error(`Unsupported interactive turn step op: ${String(step.op)}`);
+      }
+
+      await record('prompt-end', {
+        sessionId,
+        purpose,
+        mode,
+        stopReason,
+        ...(marker ? { marker } : {}),
+      });
+      return { stopReason };
     }
 
     const action = await postJson('/prompt', {
@@ -506,7 +851,6 @@ const agent = acp
       return { stopReason: 'end_turn' };
     }
 
-    const config = await getConfig();
     const turnId =
       action.turnId ?? (config.capabilities?.fork ? `fork-turn-${randomUUID()}` : undefined);
     await emitText(
@@ -541,7 +885,48 @@ const agent = acp
       sessionId,
       cwd: params.cwd,
     });
-    return { sessionId };
+    const response = { sessionId };
+    if (availableModes.length > 0 && defaultModeId) {
+      response.modes = {
+        availableModes,
+        currentModeId: defaultModeId,
+      };
+    }
+    if (configOptions.length > 0) {
+      response.configOptions = configOptions;
+    }
+    return response;
+  })
+  .onRequest(acp.methods.agent.session.setMode, async ({ params, client }) => {
+    const session = sessions.get(params.sessionId);
+    if (!session) throw new Error(`Unknown scripted session: ${params.sessionId}`);
+    session.currentModeId = params.modeId;
+    await record('session-set-mode', {
+      sessionId: params.sessionId,
+      modeId: params.modeId,
+    });
+    await client.notify(acp.methods.client.session.update, {
+      sessionId: params.sessionId,
+      update: {
+        sessionUpdate: 'current_mode_update',
+        currentModeId: params.modeId,
+      },
+    });
+    return {};
+  })
+  .onRequest(acp.methods.agent.session.setConfigOption, async ({ params }) => {
+    const session = sessions.get(params.sessionId);
+    if (!session) throw new Error(`Unknown scripted session: ${params.sessionId}`);
+    session.configOptionValues[params.configId] = params.value;
+    session.configOptions = session.configOptions.map((opt) =>
+      opt.id === params.configId ? { ...opt, currentValue: params.value } : opt
+    );
+    await record('session-set-config-option', {
+      sessionId: params.sessionId,
+      configId: params.configId,
+      value: params.value,
+    });
+    return { configOptions: session.configOptions };
   })
   .onRequest('_lody/session/goal', parseGoalControlParams, async ({ params, client }) => {
     const session = sessions.get(params.sessionId);

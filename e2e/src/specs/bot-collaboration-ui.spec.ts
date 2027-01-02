@@ -1,10 +1,16 @@
 import { expect, test } from '../harness/fixtures.js';
 import {
+  botHeaderIdentity,
+  botHeaderNewChatButton,
   botNavigationRow,
+  botNeedsYouDeck,
+  botNeedsYouPill,
   enableBotMode,
+  expectBotHeaderName,
   globalInboxAlertTrigger,
   navigationSection,
   openBotRoute,
+  openNeedsYouDeck,
 } from '../support/pages/bot-page.js';
 
 const COLLEAGUE_USER_ID = 'user-colleague-1';
@@ -16,7 +22,7 @@ const INCOMING_REQUEST_ID = 'req-in-004';
 const INCOMING_NOTIFY_ID = 'req-notify-004';
 
 test(
-  'review Team Bots shared thread and decline an incoming cross-member Bot collaboration request',
+  'review Team Bots shared thread and settle incoming cross-member Bot collaboration requests through BotNeedsYouDeck',
   {
     tag: ['@lody', '@essence', '@P1', '@runtime-simulator', '@isolated', '@LODY-BOT-004'],
   },
@@ -67,10 +73,8 @@ test(
     await expect(teamBotsSection.locator('[data-sidebar-edit-specialist-bot]')).toHaveCount(0);
 
     await sharedRow.click();
-    const sharedTopBar = desktop.page.getByTestId('bot-session-top-bar');
-    await expect(sharedTopBar).toContainText(COLLEAGUE_SPECIALIST_NAME, { timeout: 15_000 });
-    await expect(sharedTopBar.locator('[data-bot-topbar-settings]')).toHaveCount(0);
-    await expect(sharedTopBar.locator('[data-bot-topbar-new-chat]')).toHaveCount(0);
+    await expectBotHeaderName(desktop.page, COLLEAGUE_SPECIALIST_NAME);
+    await expect(botHeaderNewChatButton(desktop.page)).toHaveCount(0);
     await expect(desktop.page.locator('[data-keyboard-nav="composer"]')).toBeEditable({
       timeout: 15_000,
     });
@@ -95,9 +99,7 @@ test(
     ).toBeVisible({ timeout: 15_000 });
 
     await openBotRoute(desktop, ownPrimary.id);
-    await expect(desktop.page.getByTestId('bot-session-top-bar')).toContainText('Atlas Bot', {
-      timeout: 15_000,
-    });
+    await expectBotHeaderName(desktop.page, 'Atlas Bot');
 
     const now = Date.now();
     await desktop.seedBotCollabRequest({
@@ -150,35 +152,38 @@ test(
     await expect(
       collabSection.locator(`[data-bot-task-board-collab-id="${INCOMING_NOTIFY_ID}"]`)
     ).toContainText('New');
-    await expect(
-      collabSection.locator(`[data-bot-task-board-collab-dismiss="${INCOMING_REQUEST_ID}"]`)
-    ).toBeVisible();
 
-    const approvalCard = desktop.page.locator(
-      `[data-testid="bot-collab-approval-banner"] [data-testid="bot-collab-approval-card"][data-request-id="${INCOMING_REQUEST_ID}"]`
-    );
-    await expect(approvalCard).toBeVisible({ timeout: 15_000 });
-    await expect(approvalCard).toHaveAttribute('data-request-kind', 'request');
-    await expect(approvalCard).toHaveAttribute('data-request-status', 'pending');
-    await expect(approvalCard).not.toContainText(/isolated/i);
-    await expect(approvalCard.getByRole('button', { name: 'Allow', exact: true })).toBeVisible();
-    await expect(globalInboxAlertTrigger(desktop.page)).toBeVisible({ timeout: 15_000 });
+    // Incoming pending collab requests and notifications now project into BotNeedsYouDeck,
+    // NOT legacy BotCollabApprovalBanner (running-only) or GlobalInboxIsland (draft_ready-only).
+    await expect(desktop.page.getByTestId('bot-collab-approval-banner')).toHaveCount(0);
+    await expect(botNeedsYouPill(desktop.page)).toContainText('2 need you', { timeout: 20_000 });
 
-    const notifyCard = desktop.page.locator(
-      `[data-testid="bot-collab-approval-banner"] [data-testid="bot-collab-approval-card"][data-request-id="${INCOMING_NOTIFY_ID}"]`
-    );
-    await expect(notifyCard).toBeVisible({ timeout: 15_000 });
-    await expect(notifyCard).toHaveAttribute('data-request-kind', 'notify');
-    await expect(notifyCard.getByRole('button', { name: 'Allow', exact: true })).toHaveCount(0);
-    await expect(notifyCard.getByRole('button', { name: 'Decline', exact: true })).toHaveCount(0);
-    await expect(notifyCard.getByRole('button', { name: 'Reply', exact: true })).toBeVisible();
-    await notifyCard.getByRole('button', { name: 'Got it', exact: true }).click();
-    await expect(notifyCard).toHaveCount(0, { timeout: 15_000 });
+    const deck = await openNeedsYouDeck(desktop.page);
+    // Settle both projected cards via BotNeedsYouDeck footer actions (wait for each card to leave).
+    for (let i = 0; i < 2; i += 1) {
+      const deckText = await deck.textContent();
+      if (deckText?.includes('Release window moved to 4 PM.')) {
+        await expect(deck.getByRole('button', { name: 'Allow', exact: true })).toHaveCount(0);
+        await deck.getByRole('button', { name: 'Got it', exact: true }).click();
+        if (i === 0) {
+          await expect(deck).not.toContainText('Release window moved to 4 PM.', {
+            timeout: 15_000,
+          });
+        }
+      } else {
+        await expect(deck).toContainText('Can you confirm the staging freeze?');
+        await expect(deck.getByRole('button', { name: 'Allow', exact: true })).toBeVisible();
+        await deck.getByRole('button', { name: 'Decline', exact: true }).click();
+        if (i === 0) {
+          await expect(deck).not.toContainText('Can you confirm the staging freeze?', {
+            timeout: 15_000,
+          });
+        }
+      }
+    }
 
-    await approvalCard.getByRole('button', { name: 'Decline', exact: true }).click();
-    await expect(approvalCard.getByPlaceholder('Optional reason for declining…')).toBeVisible();
-    await approvalCard.getByRole('button', { name: 'Decline', exact: true }).click();
-    await expect(approvalCard).toHaveCount(0, { timeout: 15_000 });
+    await expect(botNeedsYouDeck(desktop.page)).toBeHidden({ timeout: 15_000 });
+    await expect(botNeedsYouPill(desktop.page)).not.toContainText('need you', { timeout: 15_000 });
 
     // Neither acknowledging a notification nor declining a request spawns an ACP turn.
     expect(acp.events.filter((event) => event.event === 'prompt-start')).toHaveLength(0);
@@ -219,14 +224,11 @@ test(
 
     // Navigate away and back to confirm cleared colleague messages stay hidden.
     await openBotRoute(desktop, colleagueSpecialist.id);
-    await expect(desktop.page.getByTestId('bot-session-top-bar')).toContainText(
-      COLLEAGUE_SPECIALIST_NAME,
-      { timeout: 15_000 }
-    );
-    await openBotRoute(desktop, ownPrimary.id);
-    await expect(desktop.page.getByTestId('bot-session-top-bar')).toContainText('Atlas Bot', {
+    await expect(botHeaderIdentity(desktop.page)).toContainText(COLLEAGUE_SPECIALIST_NAME, {
       timeout: 15_000,
     });
+    await openBotRoute(desktop, ownPrimary.id);
+    await expectBotHeaderName(desktop.page, 'Atlas Bot');
     await expect(collabSection).toHaveCount(0);
 
     await desktop.deleteAgentConfig(seededAgent.id);

@@ -1,6 +1,6 @@
 # Desktop E2E specs
 
-The active suite contains 40 scenarios: 6 `@P0` smoke journeys and 34 `@P1` deeper journeys.
+The active suite contains 42 scenarios: 6 `@P0` smoke journeys and 36 `@P1` deeper journeys.
 
 Every spec runs against the real built OSS Electron desktop and bundled CLI via Playwright Test ([`playwright.config.ts`](../../playwright.config.ts)). Non-onboarding scenarios enter the workspace directly (`forceOnboarding: false`) and seed prerequisite agents/projects through the unpackaged `LODY_E2E=1` bridge (`window.__LODY_E2E_BRIDGE__`) backed by production atoms/commands, while simulating only external ACP wires through [`ScriptedAcpServer`](../harness/scripted-acp-server.ts).
 
@@ -8,12 +8,14 @@ Every spec runs against the real built OSS Electron desktop and bundled CLI via 
 | -------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
 | [`agent-provider-lifecycle.spec.ts`](./agent-provider-lifecycle.spec.ts)   | `LODY-AGENT-001` custom command provider validation, CRUD, isolated dispatch, deletion                                                  |
 | [`agent-role.spec.ts`](./agent-role.spec.ts)                               | `LODY-ROLE-001` Agent Role target freezing into a Session and cleanup                                                                   |
-| [`bot-collaboration-ui.spec.ts`](./bot-collaboration-ui.spec.ts)           | `LODY-BOT-004` Team Bots isolation and cross-member collaboration request decline                                                       |
-| [`bot-dispatch-and-inbox.spec.ts`](./bot-dispatch-and-inbox.spec.ts)       | `LODY-BOT-002` Bot MCP dispatch, decision cards, Global Inbox, thread reply, task board                                                 |
-| [`bot-lifecycle.spec.ts`](./bot-lifecycle.spec.ts)                         | `LODY-BOT-001`, `LODY-BOT-005` Bot beta flags, filter, lists, settings, switching, reset                                                |
-| [`bot-memory.spec.ts`](./bot-memory.spec.ts)                               | `LODY-BOT-006` Lody Memory SOUL.md editing, MCP write/search, Git history, and sharing                                                  |
-| [`bot-session-placement.spec.ts`](./bot-session-placement.spec.ts)         | `LODY-BOT-007` Bot child conversation placement, links, full page, and drag into Today; `LODY-BOT-008` own conversation handed to a Bot |
-| [`bot-triggers-panel.spec.ts`](./bot-triggers-panel.spec.ts)               | `LODY-BOT-003` Schedule connector default policy, manual runs, and trigger receipt rows                                                 |
+| [`bot-collaboration-ui.spec.ts`](./bot-collaboration-ui.spec.ts)               | `LODY-BOT-004` Team Bots isolation and cross-member collaboration settlement in `BotNeedsYouDeck`                                       |
+| [`bot-dispatch-and-inbox.spec.ts`](./bot-dispatch-and-inbox.spec.ts)           | `LODY-BOT-002` Bot Inbox `BotNeedsYouDeck`, `replaces`/`turnState`, tucked inline questions, snooze guard, and reload persistence        |
+| [`bot-group-chats.spec.ts`](./bot-group-chats.spec.ts)                         | `LODY-BOT-010` Bot group chats (`{workspaceId}:bc`), dual-view `BotChatsHost`, `<group_chat_members>` injection, and destructive delete |
+| [`bot-kanban-and-child-gates.spec.ts`](./bot-kanban-and-child-gates.spec.ts)   | `LODY-BOT-009` Kanban dependency DAG, atomic dispatch, child Bypass default vs Ask domain permission gate, and ticket release           |
+| [`bot-lifecycle.spec.ts`](./bot-lifecycle.spec.ts)                             | `LODY-BOT-001`, `LODY-BOT-005` Bot beta flags, filter, lists, settings, switching, child permission policy, and reset                   |
+| [`bot-memory.spec.ts`](./bot-memory.spec.ts)                                   | `LODY-BOT-006` Lody Memory SOUL.md editing, MCP write/search, Git history, and sharing                                                  |
+| [`bot-session-placement.spec.ts`](./bot-session-placement.spec.ts)             | `LODY-BOT-007` Bot child placement, links, full page, Today drag; `LODY-BOT-008` `Hand to Bot` handover and coordinator wake            |
+| [`bot-triggers-panel.spec.ts`](./bot-triggers-panel.spec.ts)                   | `LODY-BOT-003` Schedule connector, Sweep preset, zero-token local Preflight deduplication, and routine vs decision receipts             |
 | [`conversation-context-copy.spec.ts`](./conversation-context-copy.spec.ts) | `LODY-CONTEXT-001` Markdown context export across message boundaries and streaming cancel                                               |
 | [`desktop-windows.spec.ts`](./desktop-windows.spec.ts)                     | `LODY-WINDOW-001` (`@P0`) multiple workspace windows sharing isolated sync caches                                                       |
 | [`lifecycle.spec.ts`](./lifecycle.spec.ts)                                 | `LODY-SESSION-001` (`@P0`), `LODY-REVIEW-001`, `LODY-WORK-001` (`@P0`) lifecycle & cleanup                                              |

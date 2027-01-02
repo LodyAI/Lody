@@ -320,4 +320,135 @@ void describe('scripted ACP fixture', () => {
       removeTempRoot(root);
     }
   });
+
+  void it('runs interactive multi-step turns with ACP permission modes, MCP error feedback, and contained file writes', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'lody-unified-interactive-test-'));
+    const stdioScript = join(root, 'stateful-mcp.mjs');
+    writeFileSync(
+      stdioScript,
+      [
+        "import { createInterface } from 'node:readline';",
+        'createInterface({ input: process.stdin }).on("line", (line) => {',
+        '  const req = JSON.parse(line);',
+        '  if (req.method === "initialize") {',
+        '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { protocolVersion: req.params?.protocolVersion ?? "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "stateful", version: "1" } } }) + "\\n");',
+        '  } else if (req.method === "tools/list") {',
+        '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { tools: [{ name: "create_item", inputSchema: { type: "object" } }, { name: "mutate_locked", inputSchema: { type: "object" } }] } }) + "\\n");',
+        '  } else if (req.method === "tools/call") {',
+        '    if (req.params?.name === "create_item") {',
+        '      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { content: [{ type: "text", text: JSON.stringify({ ok: true, cardId: "card-900" }) }] } }) + "\\n");',
+        '    } else {',
+        '      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { isError: true, content: [{ type: "text", text: "Card is human-snoozed" }] } }) + "\\n");',
+        '    }',
+        '  }',
+        '});',
+      ].join('\n'),
+      'utf8'
+    );
+
+    const observedModes: Array<string | null> = [];
+    const server = await ScriptedAcpServer.start({
+      capabilities: {
+        systemPrompt: true,
+        connectMcp: true,
+        permissionModes: [
+          { id: 'ask', name: 'Ask' },
+          { id: 'bypass-permissions', name: 'Bypass' },
+        ],
+        defaultModeId: 'ask',
+      },
+      onTurnStep: (ctx) => {
+        observedModes.push(ctx.currentModeId);
+        if (ctx.stepIndex === 0) {
+          return { op: 'tool_call', name: 'create_item', arguments: {} };
+        }
+        if (ctx.stepIndex === 1) {
+          const prev = ctx.history[0];
+          const cardId =
+            prev?.op === 'tool_call'
+              ? (prev.parsedJson as { cardId?: string } | null)?.cardId
+              : undefined;
+          return { op: 'tool_call', name: 'mutate_locked', arguments: { cardId } };
+        }
+        if (ctx.stepIndex === 2) {
+          const prev = ctx.history[1];
+          const errText = prev?.op === 'tool_call' && prev.isError ? prev.text : 'unexpected';
+          return {
+            op: 'write_file',
+            relativePath: 'out/result.txt',
+            content: `mode=${ctx.currentModeId};error=${errText}\n`,
+          };
+        }
+        if (ctx.stepIndex === 3) {
+          return { op: 'text', chunks: ['Done ', 'safely.'] };
+        }
+        return { op: 'finish', stopReason: 'end_turn' };
+      },
+    });
+
+    const spec = server.commandSpec('interactive');
+    const child = spawn(spec.command, spec.args, { cwd: root, stdio: ['pipe', 'pipe', 'pipe'] });
+    children.add(child);
+    const updates: acp.SessionNotification[] = [];
+    const client = acp
+      .client({ name: 'unified-interactive-test' })
+      .onNotification(acp.methods.client.session.update, ({ params }) => {
+        updates.push(params);
+      })
+      .connect(
+        acp.ndJsonStream(
+          Writable.toWeb(child.stdin!),
+          Readable.toWeb(child.stdout!) as ReadableStream<Uint8Array>
+        )
+      );
+
+    try {
+      await client.agent.request(acp.methods.agent.initialize, {
+        protocolVersion: 1,
+        clientCapabilities: {},
+      });
+      const created = (await client.agent.request(acp.methods.agent.session.new, {
+        cwd: root,
+        mcpServers: [{ name: 'lody', command: process.execPath, args: [stdioScript], env: [] }],
+      })) as acp.NewSessionResponse & {
+        modes?: { currentModeId: string; availableModes: Array<{ id: string }> };
+      };
+      assert.equal(created.modes?.currentModeId, 'ask');
+      assert.deepEqual(
+        created.modes?.availableModes.map((m) => m.id),
+        ['ask', 'bypass-permissions']
+      );
+
+      await client.agent.request(acp.methods.agent.session.setMode, {
+        sessionId: created.sessionId,
+        modeId: 'bypass-permissions',
+      });
+
+      const promptResult = await client.agent.request(acp.methods.agent.session.prompt, {
+        sessionId: created.sessionId,
+        prompt: [{ type: 'text', text: 'Run multi-step check' }],
+      });
+      assert.equal(promptResult.stopReason, 'end_turn');
+      assert.ok(observedModes.every((mode) => mode === 'bypass-permissions'));
+      assert.equal(
+        readFileSync(join(root, 'out', 'result.txt'), 'utf8'),
+        'mode=bypass-permissions;error=Card is human-snoozed\n'
+      );
+      const calls = server.events.filter((e) => e.event === 'mcp-call');
+      assert.equal(calls.length, 2);
+      assert.deepEqual(calls[1]?.arguments, { cardId: 'card-900' });
+      assert.equal(calls[1]?.isError, true);
+      assert.ok(
+        updates.some(
+          (n) =>
+            n.update.sessionUpdate === 'current_mode_update' &&
+            n.update.currentModeId === 'bypass-permissions'
+        )
+      );
+      await client.close();
+    } finally {
+      await server.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
