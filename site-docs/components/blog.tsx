@@ -280,7 +280,7 @@ function BlogCover({
   eager?: boolean;
 }) {
   const size = responsiveCovers[src];
-  const base = src.slice(0, -4);
+  const base = src.replace(/\.[^./]+$/u, '');
   return (
     <img
       alt={alt}
