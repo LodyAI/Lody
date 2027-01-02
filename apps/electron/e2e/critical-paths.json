@@ -373,19 +373,21 @@
             "spec": "main-desktop-cloud-roost-search.spec.ts",
             "case": "content search merges"
           },
-          "external": null
+          "external": {
+            "spec": "main-desktop-cloud-roost-search.spec.ts",
+            "case": "content search merges"
+          }
         },
         "loro": {
           "mock": {
             "spec": "main-desktop-cloud-roost-search.spec.ts",
             "case": "content search merges"
           },
-          "external": null
+          "external": {
+            "spec": "main-desktop-cloud-roost-search.spec.ts",
+            "case": "content search merges"
+          }
         }
-      },
-      "externalMissingInterface": {
-        "roost": "main-desktop-cloud-roost-search.spec.ts calls startMobileSelfhostServer directly instead of createCloudAcceptanceFixture",
-        "loro": "main-desktop-cloud-roost-search.spec.ts calls startMobileSelfhostServer directly instead of createCloudAcceptanceFixture"
       }
     },
     {

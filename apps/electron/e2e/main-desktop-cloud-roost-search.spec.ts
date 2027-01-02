@@ -1,37 +1,14 @@
-import { channel } from 'node:diagnostics_channel'
 import { existsSync } from 'node:fs'
-import { appendFile, cp, mkdir, rm, writeFile } from 'node:fs/promises'
-import type { IncomingMessage, ServerResponse } from 'node:http'
-import { dirname, join, resolve } from 'node:path'
+import { join } from 'node:path'
+import { test, expect, type Page, type TestInfo } from '../../../e2e/node_modules/@playwright/test'
 import {
-  test,
-  expect,
-  _electron,
-  type ElectronApplication,
-  type Page
-} from '../../../e2e/node_modules/@playwright/test'
-import { getCaseRng, resolveLocalCliHostEnv, selectProject } from './lib/host-endpoint.mts'
-import { closeDesktopApp } from './lib/cloud-fixture.mts'
+  COMPOSER_SELECTOR,
+  createCloudAcceptanceFixture,
+  type CloudAcceptanceFixture
+} from './lib/cloud-fixture.mts'
 
-const electronDir = resolve(__dirname, '..')
-const repoRoot = resolve(electronDir, '../..')
-const mainEntry = join(electronDir, 'out/main/index.js')
-const executablePath = require('electron') as string
-
-const defaultTargetBin = (name: string) =>
-  join(repoRoot, 'apps/cli-rs/target/main-desktop-cloud/debug', name)
-const appServerBin = process.env.LODY_APP_SERVER_BIN?.trim() || defaultTargetBin('lody-app-server')
-const rustCliBin =
-  process.env.LODY_PARITY_RUST_BIN?.trim() ||
-  process.env.LODY_RUST_CLI_BIN?.trim() ||
-  defaultTargetBin('lody')
-const scriptedAcpBin =
-  process.env.LODY_SCRIPTED_ACP_BIN?.trim() || join(dirname(appServerBin), 'lody-scripted-acp')
-
-const COMPOSER_SELECTOR = '#chat-prompt, [data-keyboard-nav="composer"]'
+const SPEC_FILE = 'main-desktop-cloud-roost-search.spec.ts'
 const VISIBLE_COMPOSER_SELECTOR = '#chat-prompt:visible, [data-keyboard-nav="composer"]:visible'
-const RUST_LOG_FILTER =
-  'warn,lody_diagnostics::pipeline=debug,lody_app_server::router_dispatch=debug,lody_client::desktop_workspace=debug'
 
 test.setTimeout(360000)
 
@@ -104,273 +81,50 @@ async function searchPaletteForGroup(
   return group
 }
 
-async function createSearchFixture() {
-  await import('../scripts/node-test-ts-resolve.mjs')
-  const { startMobileSelfhostServer } =
-    await import('../../cli-rs/parity-e2e/mobile-selfhost-server.mts')
-  const { createIsolatedE2eeSandbox } = await import('../../cli-rs/parity-e2e/e2ee-e2e-lib.mts')
+async function signOutAndSignBackIn(d: CloudAcceptanceFixture, roostDbPath: string, p: Page) {
+  await d.invoke('auth.signOut')
+  await expect
+    .poll(() => d.invoke<{ phase?: string }>('auth.getLoginState'), { timeout: 20000 })
+    .toMatchObject({ phase: expect.not.stringMatching(/^authenticated$/) })
+  await expect.poll(() => existsSync(roostDbPath), { timeout: 10000 }).toBe(false)
+  await expect.poll(() => existsSync(`${roostDbPath}-wal`), { timeout: 5000 }).toBe(false)
+  await expect.poll(() => existsSync(`${roostDbPath}-shm`), { timeout: 5000 }).toBe(false)
 
-  const server = await startMobileSelfhostServer({
-    port: 0,
-    httpOnly: true,
-    publicUrl: '',
-    startDaemon: false,
-    seedE2ee: false
+  await d.invoke('auth.signInWithDevEmailPassword', {
+    email: d.email,
+    password: d.password,
+    rememberMe: true
   })
-  const {
-    convexUrl: url,
-    workspaceId,
-    workspaceSlug,
-    testAccount: { email, password }
-  } = server.readyInfo
-
-  const box = createIsolatedE2eeSandbox()
-  box.own(server.close)
-  const tmpRoot = box.root
-  const dataDir = box.dataDir
-  const homeDir = join(tmpRoot, 'home')
-  const profileDir = join(tmpRoot, 'profile')
-  const xdgStateDir = join(tmpRoot, 'xdg-state')
-  const consoleLogPath = join(tmpRoot, 'console.log')
-  await mkdir(homeDir, { recursive: true })
-  await mkdir(profileDir, { recursive: true })
-  await mkdir(xdgStateDir, { recursive: true })
-  await writeFile(
-    join(profileDir, 'onboarding-state.json'),
-    JSON.stringify({ completed: true }, null, 2),
-    'utf8'
-  )
-
-  const requests = channel('http.server.request.start')
-  const observe = (event: unknown) => {
-    const { request, response } = event as { request: IncomingMessage; response: ServerResponse }
-    if (request.socket.localPort !== Number(new URL(url).port)) return
-    if (request.headers.origin === 'null' || request.headers.origin === 'file://') {
-      response.setHeader('Access-Control-Allow-Origin', request.headers.origin)
-      response.setHeader('Access-Control-Allow-Credentials', 'true')
-      response.setHeader(
-        'Access-Control-Allow-Methods',
-        'GET, POST, PUT, HEAD, PATCH, DELETE, OPTIONS'
-      )
-      response.setHeader(
-        'Access-Control-Allow-Headers',
-        request.headers['access-control-request-headers'] ?? 'Content-Type'
-      )
-      response.setHeader(
-        'Access-Control-Expose-Headers',
-        'Set-Better-Auth-Cookie, Stream-Next-Offset, Stream-Up-To-Date, Stream-End-Offset, Stream-Server-Time-Ms, Stream-SSE-Data-Encoding'
-      )
-    }
-  }
-  requests.subscribe(observe)
-  box.own(async () => {
-    requests.unsubscribe(observe)
-  })
-
-  const pageErrors: string[] = []
-  let app: ElectronApplication | undefined
-  let page: Page | undefined
-
-  const fixture = {
-    server,
-    tmpRoot,
-    dataDir,
-    workspaceId,
-    workspaceSlug,
-    pageErrors,
-    roostDbPath: join(
-      dataDir,
-      'native-repo',
-      'v1',
-      'roost-search',
-      `${Buffer.from(workspaceId).toString('hex')}.db`
-    ),
-    async launch(): Promise<Page> {
-      const env = box.env({
-        HOME: homeDir,
-        XDG_STATE_HOME: xdgStateDir,
-        LODY_PLATFORM: 'cloud',
-        LODY_DESKTOP_APP_SERVER: '1',
-        LODY_CLI_RUNTIME: 'rust-strict',
-        LODY_E2E: '1',
-        LODY_E2E_SHOW_WINDOW: '1',
-        ...resolveLocalCliHostEnv(),
-        LODY_E2E_SELFHOST_URL: url,
-        LODY_E2EE_DEV_CUSTODY: '1',
-        LODY_APP_SERVER_BIN: appServerBin,
-        LODY_RUST_CLI_BIN: rustCliBin,
-        LODY_PARITY_RUST_BIN: rustCliBin,
-        LODY_SCRIPTED_ACP_BIN: scriptedAcpBin,
-        LODY_ELECTRON_USER_DATA_DIR: profileDir,
-        LODY_ELECTRON_PLAINTEXT_AUTH_STORAGE: '1',
-        LODY_ELECTRON_DISABLE_SHELL_ENV: '1',
-        LODY_ELECTRON_DISABLE_SYSTEM_PROXY_ENV: '1',
-        RUST_LOG: RUST_LOG_FILTER
-      })
-      delete env.LODY_NEXT
-
-      app = await _electron.launch({
-        executablePath,
-        cwd: electronDir,
-        env,
-        args: [
-          ...(process.platform === 'linux' && (process.env.CI || process.getuid?.() === 0)
-            ? ['--no-sandbox', '--disable-dev-shm-usage']
-            : []),
-          mainEntry,
-          '--user-data-dir=' + profileDir,
-          '--lang=en-US',
-          '--disable-background-networking',
-          '--no-proxy-server',
-          '--use-mock-keychain',
-          '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1'
-        ],
-        timeout: 60000
-      })
-      const electronCtx = app.context()
-      electronCtx.on('weberror', (err) => {
-        pageErrors.push(err.error().message)
-      })
-      electronCtx.on('console', (msg) => {
-        void appendFile(consoleLogPath, `[${msg.type()}] ${msg.text()}\n`)
-      })
-
-      page = await app.firstWindow({ timeout: 60000 })
-      page.on('dialog', (dialog) => {
-        const action = dialog.type() === 'beforeunload' ? dialog.accept() : dialog.dismiss()
-        void action.catch(() => undefined)
-      })
-      await page.waitForFunction(() => !!Reflect.get(window, 'ipc'), undefined, { timeout: 30000 })
-      await expect
-        .poll(() => fixture.invoke('app.getAppServerBridgeStatus'), { timeout: 30000 })
-        .toMatchObject({ active: true, bridgeReady: true, ownership: 'spawned' })
-      return page
-    },
-    async closeApp() {
-      if (app) {
-        await closeDesktopApp(app).catch(() => undefined)
-        app = undefined
-        page = undefined
-      }
-    },
-    async invoke<T = unknown>(ipcChannel: string, ...args: unknown[]): Promise<T> {
-      await page!.waitForFunction(() => !!Reflect.get(window, 'ipc'))
-      return page!.evaluate(
-        ({ ipcChannel, args }) =>
-          (
-            window as unknown as {
-              ipc: { invoke: (c: string, ...a: unknown[]) => Promise<unknown> }
-            }
-          ).ipc.invoke(ipcChannel, ...args),
-        { ipcChannel, args }
-      ) as Promise<T>
-    },
-    async bridge<T = unknown>(method: string, ...args: unknown[]): Promise<T> {
-      return page!.evaluate(
-        ({ method, args }) =>
-          (
-            window as unknown as {
-              __LODY_E2E_BRIDGE__: Record<string, (...a: unknown[]) => unknown>
-            }
-          ).__LODY_E2E_BRIDGE__[method](...args),
-        { method, args }
-      ) as Promise<T>
-    },
-    async signInAndPickProject() {
-      const p = await fixture.launch()
-      await fixture.invoke('auth.signInWithDevEmailPassword', {
-        email,
-        password,
-        rememberMe: true
-      })
-      await fixture.invoke('auth.setActive', { organizationId: workspaceId })
-      await p.evaluate(() => {
-        localStorage.setItem('lody-language', JSON.stringify('en'))
-        localStorage.setItem('lody-developer-mode-enabled', 'true')
-        localStorage.setItem('lody-roost-history-enabled', 'false')
-      })
-      await p.reload()
-      await waitForRuntimeReady(p)
-      await fixture.bridge('navigate', `/${workspaceSlug}/chat`)
-      await expect
-        .poll(() => fixture.bridge('getState'), { timeout: 45000 })
-        .toMatchObject({ workspaceId, runtimeReady: true })
-      await expect.poll(() => fixture.bridge('isAgentStoreReady'), { timeout: 25000 }).toBe(true)
-      const project = await fixture.bridge<{ name: string }>('addLocalProject', server.projectDir)
-      await fixture.bridge('seedCustomAgent', {
-        name: 'Desktop Scripted ACP',
-        command: scriptedAcpBin,
-        args: ['--behave', 'next-options', '--event-log', server.acpEventLogPath]
-      })
-      await selectProject(p, project.name)
-      await expect(p.locator(COMPOSER_SELECTOR).first()).toBeEditable({ timeout: 30000 })
-      return p
-    },
-    async signOutAndSignBackIn(p: Page) {
-      await fixture.invoke('auth.signOut')
-      await expect
-        .poll(() => fixture.invoke<{ phase?: string }>('auth.getLoginState'), { timeout: 20000 })
-        .toMatchObject({ phase: expect.not.stringMatching(/^authenticated$/) })
-      await expect.poll(() => existsSync(fixture.roostDbPath), { timeout: 10000 }).toBe(false)
-      await expect
-        .poll(() => existsSync(`${fixture.roostDbPath}-wal`), { timeout: 5000 })
-        .toBe(false)
-      await expect
-        .poll(() => existsSync(`${fixture.roostDbPath}-shm`), { timeout: 5000 })
-        .toBe(false)
-
-      await fixture.invoke('auth.signInWithDevEmailPassword', {
-        email,
-        password,
-        rememberMe: true
-      })
-      await fixture.invoke('auth.setActive', { organizationId: workspaceId })
-      await p.evaluate(() => {
-        localStorage.setItem('lody-language', JSON.stringify('en'))
-        localStorage.setItem('lody-developer-mode-enabled', 'true')
-        localStorage.setItem('lody-roost-history-enabled', 'true')
-      })
-      await p.reload()
-      await waitForRuntimeReady(p)
-      await fixture.bridge('navigate', `/${workspaceSlug}/chat`)
-      await expect
-        .poll(() => fixture.bridge('getState'), { timeout: 45000 })
-        .toMatchObject({ workspaceId, runtimeReady: true })
-    },
-    async saveFailureArtifacts(prefix: string) {
-      for (const [index, win] of (app?.windows() ?? []).entries()) {
-        await win
-          .screenshot({ path: test.info().outputPath(`${prefix}-${index}.png`), timeout: 5000 })
-          .catch(() => undefined)
-      }
-      if (existsSync(join(dataDir, 'logs'))) {
-        await cp(join(dataDir, 'logs'), test.info().outputPath('logs'), {
-          recursive: true
-        }).catch(() => undefined)
-      }
-      if (existsSync(consoleLogPath)) {
-        await cp(consoleLogPath, test.info().outputPath('console.log')).catch(() => undefined)
-      }
-    },
-    async dispose(failed: boolean) {
-      await fixture.closeApp()
-      await box.close().catch(() => undefined)
-      if (!failed && process.env.LODY_E2E_KEEP_TMP !== '1') {
-        await rm(tmpRoot, { recursive: true, force: true }).catch(() => undefined)
-      }
-    }
-  }
-  return fixture
+  await d.invoke('auth.setActive', { organizationId: d.workspaceId })
+  await d.presetPage({ roost: true })
+  await waitForRuntimeReady(p)
+  await d.bridge('navigate', `/${d.workspaceSlug}/chat`)
+  await expect
+    .poll(() => d.bridge('getState'), { timeout: 45000 })
+    .toMatchObject({ workspaceId: d.workspaceId, runtimeReady: true })
 }
 
-test('roost and legacy loro content search merges in command palette, updates live, survives restart, and clears on disable', async () => {
-  const d = await createSearchFixture()
+test('roost and legacy loro content search merges in command palette, updates live, survives restart, and clears on disable', async ({}, testInfo: TestInfo) => {
+  const d = await createCloudAcceptanceFixture({
+    testInfo,
+    specFile: SPEC_FILE,
+    showWindow: process.env.LODY_E2E_SHOW_WINDOW === '1'
+  })
+  const roostDbPath = join(
+    d.dataDir,
+    'native-repo',
+    'v1',
+    'roost-search',
+    `${Buffer.from(d.workspaceId).toString('hex')}.db`
+  )
   let failed = false
   try {
-    const page = await d.signInAndPickProject()
+    const page = await d.signInAndOpenWorkspace({ roost: false })
+    await d.configure({ scriptedAcpArgs: ['--behave', 'next-options'] })
+    await expect(page.locator(COMPOSER_SELECTOR).first()).toBeEditable({ timeout: 30000 })
 
     // 1. Create a legacy `loro` session with distinctive body text.
-    const loroToken = `LOROBODY_${getCaseRng(test.info()).uuid().slice(0, 8)}`
+    const loroToken = d.rng.token('LOROBODY')
     await sendAndWaitEcho(page, loroToken)
     await expect
       .poll(() => routePath(page), { timeout: 30000 })
@@ -378,15 +132,12 @@ test('roost and legacy loro content search merges in command palette, updates li
     const loroSessionId = routePath(page).split('/').at(-1)!
 
     // 2. Switch to Roost mode and create a Roost session with distinctive body text.
-    await page.evaluate(() => {
-      localStorage.setItem('lody-roost-history-enabled', 'true')
-    })
-    await page.reload()
+    await d.presetPage({ roost: true })
     await waitForRuntimeReady(page)
     await d.bridge('navigate', `/${d.workspaceSlug}/chat`)
     await expect(page.locator(COMPOSER_SELECTOR).first()).toBeEditable({ timeout: 30000 })
 
-    const roostToken = `ROOSTBODY_${getCaseRng(test.info()).uuid().slice(0, 8)}`
+    const roostToken = d.rng.token('ROOSTBODY')
     await sendAndWaitEcho(page, roostToken)
     await expect
       .poll(() => routePath(page), { timeout: 30000 })
@@ -397,7 +148,7 @@ test('roost and legacy loro content search merges in command palette, updates li
     // 3. CommandPalette finds Roost body content (background index builds & populates DB).
     await d.bridge('navigate', `/${d.workspaceSlug}/chat`)
     const roostGroup = await searchPaletteForGroup(page, roostToken, roostSessionId, 20000)
-    expect(existsSync(d.roostDbPath)).toBe(true)
+    expect(existsSync(roostDbPath)).toBe(true)
     await roostGroup.locator('[cmdk-item]').first().click()
     await expect(page).toHaveURL(new RegExp(`#/[^/]+/sessions/${roostSessionId}(?:\\?.*)?$`, 'u'), {
       timeout: 20000
@@ -434,7 +185,7 @@ test('roost and legacy loro content search merges in command palette, updates li
     // 5. Sending a new message in Roost session becomes searchable within seconds.
     await d.bridge('navigate', `/${d.workspaceSlug}/sessions/${roostSessionId}`)
     await expect(page.locator(VISIBLE_COMPOSER_SELECTOR).first()).toBeEditable({ timeout: 20000 })
-    const liveToken = `ROOSTLIVE_${getCaseRng(test.info()).uuid().slice(0, 8)}`
+    const liveToken = d.rng.token('ROOSTLIVE')
     await sendAndWaitEcho(page, liveToken)
     await d.bridge('navigate', `/${d.workspaceSlug}/chat`)
     await searchPaletteForGroup(page, liveToken, roostSessionId, 12000)
@@ -449,9 +200,9 @@ test('roost and legacy loro content search merges in command palette, updates li
     await page2.keyboard.press('Escape')
 
     // 7. Sign out removes local Roost index files; signing back in rebuilds and searches again.
-    await d.signOutAndSignBackIn(page2)
+    await signOutAndSignBackIn(d, roostDbPath, page2)
     await searchPaletteForGroup(page2, roostToken, roostSessionId, 25000)
-    expect(existsSync(d.roostDbPath)).toBe(true)
+    expect(existsSync(roostDbPath)).toBe(true)
     await page2.keyboard.press('Escape')
 
     // 8. Turning off Conversation Content Search deletes the local Roost index file.
@@ -461,15 +212,21 @@ test('roost and legacy loro content search merges in command palette, updates li
     await expect(toggle).toBeChecked({ timeout: 10000 })
     await toggle.click()
     await expect(toggle).not.toBeChecked({ timeout: 10000 })
-    await expect.poll(() => existsSync(d.roostDbPath), { timeout: 10000 }).toBe(false)
-    await expect.poll(() => existsSync(`${d.roostDbPath}-wal`), { timeout: 5000 }).toBe(false)
-    await expect.poll(() => existsSync(`${d.roostDbPath}-shm`), { timeout: 5000 }).toBe(false)
+    await expect.poll(() => existsSync(roostDbPath), { timeout: 10000 }).toBe(false)
+    await expect.poll(() => existsSync(`${roostDbPath}-wal`), { timeout: 5000 }).toBe(false)
+    await expect.poll(() => existsSync(`${roostDbPath}-shm`), { timeout: 5000 }).toBe(false)
     expect(d.pageErrors).toEqual([])
   } catch (err) {
     failed = true
-    await d.saveFailureArtifacts('roost-search-failure')
+    await d.saveFailureArtifacts('roost-search-failure', err)
     throw err
   } finally {
-    await d.dispose(failed)
+    const { strayPids } = await d.dispose(failed)
+    if (!failed) {
+      expect(
+        strayPids,
+        `Stray processes remained after teardown: ${JSON.stringify(strayPids)}`
+      ).toEqual([])
+    }
   }
 })
