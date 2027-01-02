@@ -1,6 +1,8 @@
 import { selectPendingQueueEdits, selectPendingQueueSends } from '../src/lib/session-send-status';
 import vectors from '../../shared/src/session-input-vectors.json';
 import {
+  indexQueuedTurnIds,
+  ownerInputVisible,
   setOwnerEditing,
   prepareOwnerInput,
   sessionInputDocument,
@@ -6103,5 +6105,251 @@ describe('Phase 3C legacy IndexedDB outbox drain & reconciliation', () => {
     });
     expect(writeCalls).toBe(1);
     expect(lookupCalls).toBeGreaterThanOrEqual(1);
+  });
+});
+
+describe('loro queued input deduplication after Stop pauses revisionId', () => {
+  const neverLegacy = async () => {
+    throw new Error('Legacy acceptance must not own this version');
+  };
+
+  const buildPausedScenario = async () => {
+    const requestCalls: SessionQueueOperation[] = [];
+    let enqueueReceiptRef: Record<string, unknown> | undefined;
+    const fixture = await workspaceHarness({
+      accept: neverLegacy,
+      versioned: {
+        backend: 'loro',
+        request: async (op) => {
+          requestCalls.push(op);
+          return {
+            type: 'session/queue-operation_response' as const,
+            sessionId: op.sessionId,
+            receipt: enqueueReceiptRef as never,
+          };
+        },
+      },
+    });
+    const { doc, store, input, sessionId } = fixture;
+    const workspaceId = input.workspaceId;
+    const machineId = input.targetMachineId!;
+    const userId = 'source-user';
+    const inputId = 'p2-input-1';
+    const taskText = '[MARK:qpr-p2-loro-r1]';
+    const body = { task: taskText, acpSessionConfig: { prompt: taskText } };
+
+    const baseSend = prepareOwnerInput({
+      id: inputId,
+      workspaceId,
+      sessionId,
+      targetMachineId: machineId,
+      historyBackend: 'loro',
+      delivery: { kind: 'queue' },
+      attachments: [],
+      owner: { operationId: 'enqueue:' + inputId },
+      entry: {
+        id: inputId,
+        role: 'user',
+        userId,
+        timestamp: '2027-01-02T10:00:00.000Z',
+        items: [{ type: 'text', text: taskText }],
+        inputConfig: { prompt: taskText },
+      },
+      queue: {
+        task: taskText,
+        acpSessionConfig: { prompt: taskText },
+      },
+    } as Parameters<typeof prepareOwnerInput>[0]);
+    const op = baseSend.operation!;
+    const enqueueFp = sessionQueueFingerprint(workspaceId, 'loro', op);
+    const enqueueRev = 'qr1:' + enqueueFp;
+    const pausedOp = 'pause:' + enqueueRev;
+    const pausedFp = 'b'.repeat(64);
+    const pausedRev = 'qr1:' + pausedFp;
+    const enqueueReceipt = {
+      operationId: op.operationId,
+      action: 'enqueue' as const,
+      state: 'accepted' as const,
+      fingerprint: enqueueFp,
+      sourceFingerprint: enqueueFp,
+      inputId,
+      revisionId: enqueueRev,
+    };
+    enqueueReceiptRef = enqueueReceipt;
+    const pausedReceipt = {
+      operationId: pausedOp,
+      action: 'pause' as const,
+      state: 'accepted' as const,
+      fingerprint: pausedFp,
+      sourceFingerprint: enqueueFp,
+      sourceRevisionId: enqueueRev,
+      inputId,
+      revisionId: pausedRev,
+    };
+    const pausedRow = {
+      workspaceId,
+      sessionId,
+      machineId,
+      inputId,
+      revisionId: pausedRev,
+      userId,
+      timestamp: '2027-01-02T10:00:00.000Z',
+      paused: true,
+      body,
+    };
+    doc.getMap('inputQueueReceipts').set(op.operationId, enqueueReceipt);
+    doc.getMap('inputQueueReceipts').set(pausedOp, pausedReceipt);
+    doc.getMap('inputQueueHeads').set(inputId, pausedOp);
+    doc.getList('inputQueue').push(pausedRow);
+    doc.commit();
+
+    return {
+      ...fixture,
+      workspaceId,
+      sessionId,
+      machineId,
+      userId,
+      inputId,
+      taskText,
+      body,
+      requestCalls,
+      send: { ...baseSend, sequence: 1, persisted: true, inputState: 'confirmed' as const },
+      enqueueFp,
+      enqueueRev,
+      pausedOp,
+      pausedFp,
+      pausedRev,
+      enqueueReceipt,
+      pausedReceipt,
+      pausedRow,
+    };
+  };
+
+  it('matches and cleans up a paused enqueue row whose revisionId changed during Stop', async () => {
+    const s = await buildPausedScenario();
+    const items = projectedQueue(s.store.getState());
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({ $cid: s.pausedRev, userTurnId: s.inputId, paused: true });
+
+    const queuedTurnIds = indexQueuedTurnIds(items, sessionInputDocument(s.store.getState()));
+
+    expect(selectPendingQueueSends([s.send], s.sessionId, queuedTurnIds)).toEqual([]);
+    expect(ownerInputVisible(s.send, s.store)).toBe(true);
+  });
+
+  it('acknowledges a paused enqueue row after remove or manual resend moves past pause revision', async () => {
+    const removed = await buildPausedScenario();
+    const removeOp = 'remove-after-pause';
+    removed.doc.getList('inputQueue').delete(0, 1);
+    removed.doc.getMap('inputQueueReceipts').set(removeOp, {
+      operationId: removeOp,
+      action: 'remove',
+      state: 'accepted',
+      fingerprint: 'c'.repeat(64),
+      sourceFingerprint: removed.pausedFp,
+      sourceRevisionId: removed.pausedRev,
+      inputId: removed.inputId,
+      revisionId: removed.pausedRev,
+    });
+    removed.doc.getMap('inputQueueHeads').set(removed.inputId, removeOp);
+    removed.doc.commit();
+    expect(ownerInputVisible(removed.send, removed.store)).toBe(true);
+
+    const resent = await buildPausedScenario();
+    const resendOp = 'send-after-pause';
+    const destinationId = queueDestinationId(resent.inputId, true);
+    resent.doc.getList('inputQueue').delete(0, 1);
+    resent.doc.getMap('inputQueueClaims').set(resent.pausedRev, resendOp);
+    resent.doc.getMap('inputQueueHeads').set(resent.inputId, resendOp);
+    resent.doc.getMap('inputQueueReceipts').set(resendOp, {
+      operationId: resendOp,
+      action: 'send',
+      state: 'queue_consumed',
+      fingerprint: 'd'.repeat(64),
+      sourceFingerprint: resent.pausedFp,
+      sourceRevisionId: resent.pausedRev,
+      inputId: resent.inputId,
+      revisionId: resent.pausedRev,
+      destinationId,
+      delivery: { historyFingerprint: 'e'.repeat(64), phase: 'ready' },
+    });
+    await resent.owner.commands.appendTurn({
+      id: destinationId,
+      role: 'user',
+      userId: resent.userId,
+      timestamp: '2027-01-02T10:00:01.000Z',
+      queueRevisionId: resent.pausedRev,
+      items: [{ type: 'text', text: resent.taskText }],
+      inputConfig: { prompt: resent.taskText },
+    });
+    resent.doc.commit();
+    const release = await hydrateTurn(resent.store.history, destinationId);
+    try {
+      expect(ownerInputVisible(resent.send, resent.store)).toBe(true);
+    } finally {
+      release();
+    }
+  });
+
+  it('does not deduplicate distinct enqueue inputs that share identical text content', async () => {
+    const s = await buildPausedScenario();
+    const secondId = 'p2-input-2';
+    const secondSend = {
+      ...prepareOwnerInput({
+        ...s.send,
+        id: secondId,
+        owner: { operationId: 'enqueue:' + secondId },
+        operation: undefined,
+        entry: { ...s.send.entry, id: secondId },
+      }),
+      sequence: 2,
+      persisted: true,
+      inputState: 'confirmed' as const,
+    };
+    const items = projectedQueue(s.store.getState());
+    const queuedTurnIds = indexQueuedTurnIds(items, sessionInputDocument(s.store.getState()));
+
+    expect(selectPendingQueueSends([s.send, secondSend], s.sessionId, queuedTurnIds)).toEqual([
+      secondSend,
+    ]);
+  });
+
+  it('cleans up a paused enqueue row after restart without re-executing it', async () => {
+    const s = await buildPausedScenario();
+    const first = s.makeRuntime().pending;
+    first.enqueue({
+      id: s.inputId,
+      workspaceId: s.workspaceId,
+      sessionId: s.sessionId,
+      targetMachineId: s.machineId,
+      historyBackend: 'loro',
+      delivery: { kind: 'queue' },
+      attachments: [],
+      entry: s.send.entry,
+      queue: s.send.queue,
+    });
+    await when(first, () => first.getSnapshot().some((r) => r.id === s.inputId));
+    await when(
+      first,
+      () =>
+        !first.hasSession(s.sessionId) ||
+        first.getSnapshot().some((r) => r.id === s.inputId && r.inputState === 'confirmed')
+    );
+    await first.dispose();
+
+    const restored = s.makeRuntime().pending;
+    await restored.resume?.();
+    const items = projectedQueue(s.store.getState());
+    const queuedTurnIds = indexQueuedTurnIds(items, sessionInputDocument(s.store.getState()));
+    expect(selectPendingQueueSends(restored.getSnapshot(), s.sessionId, queuedTurnIds)).toEqual([]);
+    await restored.acknowledgeLanded?.([s.inputId]);
+    expect(restored.getSnapshot()).toEqual([]);
+    const storage = createSessionInputStorage(s.userId, s.workspaceId);
+    try {
+      expect(await storage.list()).toEqual([]);
+    } finally {
+      await storage.close();
+    }
+    expect(s.requestCalls).toEqual([]);
   });
 });
