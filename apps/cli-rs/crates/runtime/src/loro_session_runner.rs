@@ -2483,7 +2483,7 @@ impl LoroSessionRunner {
                                 options,
                                 meta,
                             } => {
-                                self.handle_inbound_permission(
+                                Box::pin(self.handle_inbound_permission(
                                     workspace_id,
                                     session_id,
                                     generation,
@@ -2499,7 +2499,7 @@ impl LoroSessionRunner {
                                     sink,
                                     &mut text_buf,
                                     &mut thought_buf,
-                                )
+                                ))
                                 .await;
                                 continue;
                             }

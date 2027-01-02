@@ -7,7 +7,7 @@ Translation: current
 
 ## 摘要
 
-共享 composer 原来是一个透明 `<textarea>` 叠在显示层 `<div>` 上：textarea 负责编辑和光标，显示层负责画文字和 mention chip。两者排版只要不同，光标就会落在和正在编辑的字不同的行上。2026-11-10 的报告里，经典滚动条只让 textarea 变窄，于是光标和输入法候选框掉到了文字下面一行。现在所有带 mention 的 composer 都在同一个 Lexical contenteditable 里编辑，文字、光标、选区、输入法预编辑和 chip 都由它自己画。对外模型不变：字符串加 UTF-16 区间，消息格式和草稿也不变。owner 要求用户完全无感知，所以编辑器复刻了 textarea 的外观和编辑语义。没有 mention 来源的 composer 仍保留普通 textarea。已在 Chromium、WebKit、Electron 应用，以及 iOS 和 Android 模拟器的系统中文输入法上验证。
+共享 composer 原来是一个透明 `<textarea>` 叠在显示层 `<div>` 上：textarea 负责编辑和光标，显示层负责画文字和 mention chip。两者排版只要不同，光标就会落在和正在编辑的字不同的行上。2026-11-10 的报告里，经典滚动条只让 textarea 变窄，于是光标和输入法候选框掉到了文字下面一行。现在所有带 mention 的 composer 都在同一个 Lexical contenteditable 里编辑，文字、光标、选区、输入法预编辑和 chip 都由它自己画。对外模型不变：字符串加 UTF-16 区间，消息格式和草稿也不变。owner 要求用户完全无感知，所以编辑器复刻了 textarea 的外观和编辑语义。不需要 mention 和引用样式的 composer 仍保留普通 textarea。编辑器已在 Chromium、WebKit、Electron 应用，以及 iOS 和 Android 模拟器的系统中文输入法上验证。
 
 ## 问题
 
@@ -18,7 +18,7 @@ Translation: current
 ## 决定
 
 - **编辑器**：Lexical core、`@lexical/plain-text`、`@lexical/history`，精确锁定 0.53.0，不用 `@lexical/react`。chip 通过 portal 渲染进各自装饰节点的 DOM。
-- **文档结构**：一个段落，由文本节点、换行节点和 `MentionDecoratorNode` 组成。mention 节点的文本内容正好是它的区间所覆盖的文字。`ui/mention/composer-document.ts` 是唯一计算偏移量的地方，负责 `{text, mentions}` 与 Lexical 位置（包括实时 DOM 位置）之间的换算。
+- **文档结构**：草稿初始为一个段落，由文本节点、换行节点和 `MentionDecoratorNode` 组成。含 Markdown 引用的聊天草稿每行一个段落，让引用样式覆盖自动折行的内容。段落边界和换行节点在原文中都对应一个换行符。mention 节点的文本内容正好是它的区间所覆盖的文字。`ui/mention/composer-document.ts` 是唯一计算偏移量的地方，负责 `{text, mentions}` 与 Lexical 位置（包括实时 DOM 位置）之间的换算。
 - **对外模型不变**：调用方仍持有字符串和区间。调用方的值与文档不同时就重建文档；就像给 textarea 赋值一样，光标随后到末尾，除非组件自身要求了特定光标；编辑器自带的撤销历史也随之清空，所以发送后被清空的草稿不能被撤销找回。写入的值成为下一次编辑撤销回去的基准：Lexical 清空历史时也会丢掉当前状态，曾导致提交 chip 之后输入的文字无法撤销。组字期间不写入调用方的值；调用方只在组字提交后才收到文字。
 - **编辑逻辑保留**：方向键跨 chip、Backspace/Delete 规则、菜单按键、触发符、历史快照和所有插入路径，都还是原来的字符串运算，没有改动。
 - **事件处理顺序**：调用方的 `onKeyDown`、`onPaste`、`onCopy`、`onCut`、`onBeforeInput` 先于 Lexical 执行；它们调用 `preventDefault` 时，跳过 Lexical 的默认处理。脚本派发的输入事件不会改动内容，和 textarea 一样。

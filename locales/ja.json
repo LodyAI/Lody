@@ -2462,6 +2462,7 @@
   "sessions.askQuestion.noteLabel": "補足コンテキスト（任意）",
   "sessions.askQuestion.continuing": "続行中",
   "sessions.askQuestion.counter": "質問 {{current}}/{{total}}",
+  "sessions.askQuestion.draftRecovered": "質問が閉じられたため、入力した内容をメッセージ入力欄に移しました。",
   "sessions.askQuestion.goToQuestion": "質問 {{n}} へ移動",
   "sessions.askQuestion.next": "次へ",
   "sessions.askQuestion.prev": "前へ",

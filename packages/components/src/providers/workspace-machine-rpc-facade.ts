@@ -2231,11 +2231,17 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     const request: LocalMachineRpcRequest =
       command.action === 'list'
         ? { ...target, method: 'session/list-interactions', params: { sessionId } }
-        : {
-            ...target,
-            method: 'session/respond-interaction',
-            params: { sessionId, reply: command.reply },
-          };
+        : command.action === 'hold'
+          ? {
+              ...target,
+              method: 'session/hold-interaction',
+              params: { sessionId, hold: command.hold },
+            }
+          : {
+              ...target,
+              method: 'session/respond-interaction',
+              params: { sessionId, reply: command.reply },
+            };
     let raw: unknown;
     const local = await canUseLocalMachineRpc(machineId);
     if (local || deps.protectedContent) {
@@ -2262,8 +2268,11 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       result.sessionId !== sessionId ||
       (command.action === 'list'
         ? result.type !== 'session/list-interactions_response'
-        : result.type !== 'session/respond-interaction_response' ||
-          result.responseId !== command.reply.responseId)
+        : command.action === 'hold'
+          ? result.type !== 'session/hold-interaction_response' ||
+            result.interactionId !== command.hold.interactionId
+          : result.type !== 'session/respond-interaction_response' ||
+            result.responseId !== command.reply.responseId)
     ) {
       throw new Error('Interaction response target mismatch');
     }

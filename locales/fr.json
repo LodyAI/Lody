@@ -2462,6 +2462,7 @@
   "sessions.askQuestion.noteLabel": "Contexte supplémentaire (facultatif)",
   "sessions.askQuestion.continuing": "Reprise en cours",
   "sessions.askQuestion.counter": "Question {{current}}/{{total}}",
+  "sessions.askQuestion.draftRecovered": "Question fermée : le texte saisi a été déplacé dans la zone de message.",
   "sessions.askQuestion.goToQuestion": "Aller à la question {{n}}",
   "sessions.askQuestion.next": "Suivant",
   "sessions.askQuestion.prev": "Préc.",

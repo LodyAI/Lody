@@ -502,6 +502,65 @@ describe('createWorkspaceMachineRpcFacade', () => {
     expect(plaintext).not.toHaveBeenCalled();
   });
 
+  it('dispatches session/hold-interaction and validates the held interactionId', async () => {
+    const interactionId = crypto.randomUUID();
+    const requestEncryptedFeature = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        result: {
+          type: 'session/hold-interaction_response',
+          sessionId,
+          interactionId,
+          disposition: 'held',
+        },
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        result: {
+          type: 'session/hold-interaction_response',
+          sessionId,
+          interactionId: crypto.randomUUID(),
+          disposition: 'held',
+        },
+      });
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      protectedContent: true,
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      getMachineRpcClient: vi.fn(),
+      requestEncryptedFeature,
+    });
+    const hold = { interactionId, turnId: 'turn-1', requestId: 'req-1' };
+    await expect(
+      facade.requestSessionInteractions(remoteMachineId, sessionId, 'user', {
+        action: 'hold',
+        hold,
+      })
+    ).resolves.toEqual({
+      type: 'session/hold-interaction_response',
+      sessionId,
+      interactionId,
+      disposition: 'held',
+    });
+    expect(requestEncryptedFeature).toHaveBeenCalledWith(
+      expect.objectContaining({
+        method: 'session/hold-interaction',
+        params: { sessionId, hold },
+      })
+    );
+    await expect(
+      facade.requestSessionInteractions(remoteMachineId, sessionId, 'user', {
+        action: 'hold',
+        hold,
+      })
+    ).rejects.toThrow('target mismatch');
+  });
+
   it('retrieves every remote wait page using a separately authorized cursor', async () => {
     const claims: unknown[] = [];
     const uninstall = installCloudHttpPort({

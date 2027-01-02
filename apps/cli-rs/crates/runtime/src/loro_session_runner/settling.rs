@@ -566,6 +566,11 @@ impl LoroSessionRunner {
         });
         let now_ms = self.deps.clock.now_epoch_ms().as_u64();
         let mut meta = meta;
+        let is_async = meta
+            .as_ref()
+            .and_then(|m| m.pointer("/codex/delivery"))
+            .and_then(Value::as_str)
+            == Some("async");
         crate::actor::materialize_elicitation_deadline(meta.as_mut(), now_ms);
         let auto_resolve_at_ms = extract_auto_resolve_at_ms(&options, meta.as_ref(), now_ms);
         let owner = PermissionOwner {
@@ -649,6 +654,59 @@ impl LoroSessionRunner {
             created_at: now_ms,
             tool_call: tool,
         };
+        if is_async {
+            let perm_meta = PendingPermMeta {
+                interaction,
+                owner,
+                tool_call_id: tool_call_id.clone(),
+                options,
+            };
+            let mut async_sink = sink.clone();
+            async_sink.writer = None;
+            let (registered, live_agent) = {
+                let mut guard = slot.lock();
+                if let Some(warm) = guard
+                    .warm
+                    .as_ref()
+                    .filter(|w| !w.exited.load(Ordering::SeqCst))
+                {
+                    let agent_instance_id = warm.instance_id.clone();
+                    let port = Arc::clone(&warm.port);
+                    guard.async_elicitations.insert(
+                        request_id.clone(),
+                        crate::session_history_sink::AsyncElicitationMeta {
+                            agent_instance_id,
+                            perm: perm_meta.clone(),
+                            port: Arc::clone(&port),
+                            sink: async_sink,
+                        },
+                    );
+                    (true, Some(port))
+                } else {
+                    (false, guard.warm.as_ref().map(|w| Arc::clone(&w.port)))
+                }
+            };
+            if !registered {
+                cancel_pending_permission_sink(
+                    sink,
+                    workspace_id,
+                    session_id,
+                    turn_id,
+                    assistant_id,
+                    request_id,
+                    Some(perm_meta),
+                    live_agent.as_ref(),
+                    self.deps.clock.now_epoch_ms().as_u64(),
+                )
+                .await;
+                return;
+            }
+            sink.notify_doc_room();
+            drop(publishing.take());
+            self.check_permission_replies(workspace_id, session_id)
+                .await;
+            return;
+        }
         let actions = {
             let mut guard = slot.lock();
             if !matches!(&guard.state.phase, SessionPhase::Running(running) if running.generation == generation && !running.cancelling)

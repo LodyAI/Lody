@@ -400,7 +400,7 @@ fn default_machine_protocol_capabilities() -> Value {
         "codeCollabAllChangesScope": 1,
         "codeCollabDiffBlobs": 1,
         "sessionLiveActivity": 1,
-        "pendingInteractions": 1,
+        "pendingInteractions": 2,
         "machineDiskStatus": 1,
         "sessionInputWithdraw": 1,
         "verifiedSessionControl": 1,

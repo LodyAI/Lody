@@ -33,9 +33,19 @@ export const InteractionReplySchema = z
   .strict();
 export type InteractionReply = z.infer<typeof InteractionReplySchema>;
 
+export const InteractionHoldSchema = z
+  .object({
+    interactionId: z.string().uuid(),
+    turnId: id,
+    requestId: id,
+  })
+  .strict();
+export type InteractionHold = z.infer<typeof InteractionHoldSchema>;
+
 export const InteractionCommandSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('list') }).strict(),
   z.object({ action: z.literal('respond'), reply: InteractionReplySchema }).strict(),
+  z.object({ action: z.literal('hold'), hold: InteractionHoldSchema }).strict(),
 ]);
 export type InteractionCommand = z.infer<typeof InteractionCommandSchema>;
 
@@ -53,6 +63,14 @@ export const InteractionResultSchema = z.discriminatedUnion('type', [
       sessionId: id,
       responseId: z.string().uuid(),
       disposition: z.enum(['accepted', 'stale', 'rejected']),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('session/hold-interaction_response'),
+      sessionId: id,
+      interactionId: z.string().uuid(),
+      disposition: z.enum(['held', 'stale']),
     })
     .strict(),
 ]);

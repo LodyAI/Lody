@@ -1074,6 +1074,15 @@ export class AgentClient {
     const legacyQuestionMeta = args.includeLegacyCompatMeta
       ? buildV1LegacyQuestionCompatMeta(this.options.agentConfig, elicitation, autoResolveAt)
       : {};
+    const existingCodexMeta =
+      typeof (legacyQuestionMeta as Record<string, unknown>).codex === 'object' &&
+      (legacyQuestionMeta as Record<string, unknown>).codex !== null
+        ? ((legacyQuestionMeta as Record<string, unknown>).codex as Record<string, unknown>)
+        : undefined;
+    const codexDeliveryMeta =
+      elicitation.delivery === 'async'
+        ? { codex: { ...existingCodexMeta, delivery: 'async' as const } }
+        : {};
 
     const syntheticRequest: acp.RequestPermissionRequest = {
       sessionId: (this.acpSessionId ?? args.sessionId) as acp.SessionId,
@@ -1092,6 +1101,7 @@ export class AgentClient {
         ...(!args.includeLegacyCompatMeta ? { 'ai.lody/elicitation': lodyElicitation } : {}),
         lody: { elicitation: lodyElicitation },
         ...legacyQuestionMeta,
+        ...codexDeliveryMeta,
       },
     };
 

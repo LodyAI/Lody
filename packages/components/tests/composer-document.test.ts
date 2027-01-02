@@ -6,12 +6,17 @@ import {
   createEditor,
   REDO_COMMAND,
   UNDO_COMMAND,
+  $getSelection,
+  $isRangeSelection,
+  DELETE_CHARACTER_COMMAND,
+  INSERT_LINE_BREAK_COMMAND,
   type LexicalEditor,
 } from 'lexical';
 import { describe, expect, it } from 'vitest';
 import {
   $domPointToOffset,
   $readComposerValue,
+  $readMentionOffsets,
   $readSelectionOffsets,
   $setSelectionOffsets,
   $writeComposerValue,
@@ -19,6 +24,7 @@ import {
   applyComposerTransaction,
   COMPOSER_HISTORY_MAX_DEPTH,
   rebaseComposerTransaction,
+  registerMarkdownQuotes,
   type ComposerMentionRange,
 } from '../src/ui/mention/composer-document';
 import { MentionDecoratorNode } from '../src/ui/mention/mention-node';
@@ -95,6 +101,73 @@ describe('composer document boundary', () => {
     expect(shape).toEqual([
       { type: 'paragraph', children: ['text', 'linebreak', 'text', 'linebreak'] },
     ]);
+  });
+
+  it('restores a quote without a prefix caret stop and backs out before the first chip', () => {
+    const editor = headlessEditor();
+    registerMarkdownQuotes(editor);
+    const text = '  >\t@file 👋';
+    const file = { start: 4, end: 9, value: 'file', kind: 'file' };
+    write(editor, text, [file]);
+    expect(read(editor)).toEqual({ text, mentions: [file] });
+    expect(editor.getEditorState().read(() => $getRoot().getTextContent())).toBe('@file 👋');
+    expect(Object.values(editor.getEditorState().read($readMentionOffsets))).toEqual([
+      { start: 4, end: 9 },
+    ]);
+    editor.update(() => $setSelectionOffsets(0), { discrete: true });
+    expect(editor.getEditorState().read($readSelectionOffsets)).toEqual({ start: 4, end: 4 });
+    editor.update(
+      () => {
+        editor.dispatchCommand(DELETE_CHARACTER_COMMAND, true);
+      },
+      { discrete: true }
+    );
+    expect(read(editor)).toEqual({
+      text: '@file 👋',
+      mentions: [{ ...file, start: 0, end: 5 }],
+    });
+    expect(editor.getEditorState().read($readSelectionOffsets)).toEqual({ start: 0, end: 0 });
+  });
+
+  it('splits a restored quote at the caret without changing chips, then leaves a blank quote', () => {
+    const editor = headlessEditor();
+    registerMarkdownQuotes(editor);
+    const text = 'Intro\n> 你好 👋@file\nAfter';
+    const start = text.indexOf('@file');
+    const file = { start, end: start + 5, value: 'file', kind: 'file' };
+    write(editor, text, [file]);
+    expect(read(editor)).toEqual({ text, mentions: [file] });
+    const newline = (at: number) => {
+      editor.update(
+        () => {
+          $setSelectionOffsets(at);
+          editor.dispatchCommand(INSERT_LINE_BREAK_COMMAND, false);
+        },
+        { discrete: true }
+      );
+    };
+    newline(start);
+    const split = 'Intro\n> 你好 👋\n> @file\nAfter';
+    expect(read(editor)).toEqual({
+      text: split,
+      mentions: [{ ...file, start: start + 3, end: start + 8 }],
+    });
+    expect(editor.getEditorState().read($readSelectionOffsets)).toEqual({
+      start: start + 3,
+      end: start + 3,
+    });
+    newline(start + 8);
+    expect(read(editor).text).toBe('Intro\n> 你好 👋\n> @file\n> \nAfter');
+    newline(start + 11);
+    expect(read(editor).text).toBe('Intro\n> 你好 👋\n> @file\n\nAfter');
+    editor.update(
+      () => {
+        const caret = $getSelection();
+        if ($isRangeSelection(caret)) caret.insertText('Question');
+      },
+      { discrete: true }
+    );
+    expect(read(editor).text).toBe('Intro\n> 你好 👋\n> @file\nQuestion\nAfter');
   });
 
   it('drops invalid and overlapping ranges the way persisted ranges are sanitized', () => {

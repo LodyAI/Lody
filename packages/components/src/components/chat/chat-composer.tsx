@@ -2190,6 +2190,7 @@ export function ChatComposer({
                 )}
               >
                 <CombinedMentionTextarea
+                  markdownQuotes
                   enablePromptShortcuts={shortcutsEnabled}
                   menuSide="top"
                   id={promptId}
@@ -2388,6 +2389,7 @@ export function ChatComposer({
         ) : (
           <>
             <CombinedMentionTextarea
+              markdownQuotes
               enablePromptShortcuts={shortcutsEnabled}
               id={promptId}
               ref={promptRef}

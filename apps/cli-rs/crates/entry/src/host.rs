@@ -1003,19 +1003,27 @@ pub async fn dispatch_machine_rpc_value(
                 }),
             }
         }
-        "session/list-interactions" | "session/respond-interaction" => {
+        "session/list-interactions"
+        | "session/respond-interaction"
+        | "session/hold-interaction" => {
             let sid = SessionId(extract_session_id(params, session_id_hint).ok_or_else(|| {
                 PortError::new(PortErrorKind::InvalidInput, "missing params.sessionId")
             })?);
-            let reply = if method == "session/respond-interaction" {
-                Some(params.get("reply").cloned().ok_or_else(|| {
-                    PortError::new(PortErrorKind::InvalidInput, "missing params.reply")
-                })?)
-            } else {
-                None
+            let command = match method {
+                "session/respond-interaction" => lody_app::SessionInteractionCommand::Respond(
+                    params.get("reply").cloned().ok_or_else(|| {
+                        PortError::new(PortErrorKind::InvalidInput, "missing params.reply")
+                    })?,
+                ),
+                "session/hold-interaction" => lody_app::SessionInteractionCommand::Hold(
+                    params.get("hold").cloned().ok_or_else(|| {
+                        PortError::new(PortErrorKind::InvalidInput, "missing params.hold")
+                    })?,
+                ),
+                _ => lody_app::SessionInteractionCommand::List,
             };
             tokio::task::spawn_blocking(move || {
-                service.session_interactions(&caller, &workspace_id, &sid, reply.as_ref())
+                service.session_interactions(&caller, &workspace_id, &sid, &command)
             })
             .await
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?

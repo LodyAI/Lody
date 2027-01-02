@@ -26,6 +26,7 @@ export interface ComposerController {
   getSelection(): ComposerSelection;
   setSelection(start: number, end?: number): void;
   isComposing(): boolean;
+  isInMarkdownQuote?(): boolean;
   /** Client rect of a zero-width caret at `offset`, one line high. */
   getCaretRect(offset: number): DOMRect;
   /** Client rects covering `start..end`, one per line box. */

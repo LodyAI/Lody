@@ -5333,6 +5333,8 @@ export const SessionChatInterface = memo(
       historyBackend: session.historyBackend,
       supported:
         !isArchivedSession && (sessionMachine?.protocolCapabilities?.pendingInteractions ?? 0) >= 1,
+      holdSupported:
+        !isArchivedSession && (sessionMachine?.protocolCapabilities?.pendingInteractions ?? 0) >= 2,
       visible: isVisible && !preparingWindow,
       connection: sessionMachineOnlineStatus,
       status: liveSessionStatus?.type,
@@ -9674,6 +9676,28 @@ export const SessionChatInterface = memo(
                       <FloatingPermissionRequest
                         onRespond={() => {
                           void ensureCloudMachineAwake(session.machineId, { reason: 'send' });
+                        }}
+                        onRecoveredDraft={(text) => {
+                          const restoredDraft = {
+                            text,
+                            mentions: [],
+                            images: [],
+                            files: [],
+                            commentReferences: [],
+                            visualAnnotationReferences: [],
+                          };
+                          const applied = inputAreaRef.current
+                            ? inputAreaRef.current.restorePendingSendDraft(restoredDraft)
+                            : false;
+                          if (!applied) {
+                            restorePendingSendDraftToSessionCaches(session.id, restoredDraft);
+                          }
+                          toast.info(
+                            t(
+                              'sessions.askQuestion.draftRecovered',
+                              'Question closed — your typed text was moved to the message box.'
+                            )
+                          );
                         }}
                         onResolved={(requestId, kind, outcome, turnId) => {
                           if (workspaceId) {

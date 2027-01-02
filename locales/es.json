@@ -2462,6 +2462,7 @@
   "sessions.askQuestion.noteLabel": "Contexto adicional (opcional)",
   "sessions.askQuestion.continuing": "Continuando",
   "sessions.askQuestion.counter": "Pregunta {{current}}/{{total}}",
+  "sessions.askQuestion.draftRecovered": "La pregunta se cerró: el texto escrito se movió al cuadro de mensaje.",
   "sessions.askQuestion.goToQuestion": "Ir a la pregunta {{n}}",
   "sessions.askQuestion.next": "Siguiente",
   "sessions.askQuestion.prev": "Anterior",

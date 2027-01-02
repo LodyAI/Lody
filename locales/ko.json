@@ -2462,6 +2462,7 @@
   "sessions.askQuestion.noteLabel": "추가 컨텍스트(선택 사항)",
   "sessions.askQuestion.continuing": "계속 진행 중",
   "sessions.askQuestion.counter": "질문 {{current}}/{{total}}",
+  "sessions.askQuestion.draftRecovered": "질문이 닫혀 입력한 내용을 메시지 입력창으로 옮겼습니다.",
   "sessions.askQuestion.goToQuestion": "{{n}}번 질문으로 이동",
   "sessions.askQuestion.next": "다음",
   "sessions.askQuestion.prev": "이전",
