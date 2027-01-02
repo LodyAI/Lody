@@ -1,4 +1,4 @@
-import { isReservedWorkspaceSlug, type Organization } from '@lody/shared';
+import { isReservedWorkspaceSlug, sha256Hex, type Organization } from '@lody/shared';
 
 const slugPattern = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const maxSlugLength = 40;
@@ -94,14 +94,19 @@ export const isUsableWorkspaceSlug = (slug: string): boolean => {
  * 根据工作空间名称生成推荐的 slug。
  */
 export const generateWorkspaceSlug = (name: string): string => {
-  if (!name.trim()) {
+  const trimmed = name.trim().normalize('NFC');
+  if (!trimmed) {
     return '';
   }
-  const normalized = normalizeWorkspaceSlug(name);
-  if (normalized) {
+  const normalized = normalizeWorkspaceSlug(trimmed).replace(/-$/, '');
+  // A short ASCII name is usually still being typed, so its handle must not flicker.
+  const isTooShort = normalized.length > 0 && normalized.length < minSlugLength;
+  if (isUsableWorkspaceSlug(normalized) || (isTooShort && /^[ -~]+$/.test(trimmed))) {
     return normalized;
   }
-  return 'workspace';
+  // Re-entering a name must find the same interrupted creation request.
+  const suffix = sha256Hex(new TextEncoder().encode(trimmed)).slice(0, 8);
+  return `${normalized || 'workspace'}-${suffix}`;
 };
 
 /**
