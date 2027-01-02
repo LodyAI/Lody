@@ -297,33 +297,55 @@ export function getIssuePrSuggestions(suggestions: ItemSuggestion[], term: strin
   return sorted.slice(0, MAX_ISSUE_PR_SUGGESTIONS).map((c) => c.item);
 }
 
-function hydrateIssuePrMentionsFromText(text: string, knownItems: Map<number, IssuePrKnownItem>) {
-  const mentions: HydratedMentions['mentions'] = [];
-  const values = new Set<string>();
-
-  for (let i = 0; i < text.length; i++) {
+/**
+ * Walk every `#<digits>` token in `text`. Shared by draft hydration and
+ * prompt extraction so both agree on exact token boundaries (for example
+ * `#5715，解决一下` or `#57,fix` matches `#5715`/`#57` without swallowing
+ * trailing punctuation/prose, while `#57abc` is rejected as an identifier).
+ */
+function forEachIssuePrNumberSpan(
+  text: string,
+  visit: (span: { start: number; end: number; number: number }) => void
+): void {
+  for (let i = 0; i < text.length; i += 1) {
     if (text[i] !== '#') continue;
-    const start = i;
     let j = i + 1;
     while (j < text.length) {
       const ch = text[j];
-      if (!ch) break;
-      if (ch === ' ' || ch === '\n' || ch === '\t' || ch === '#') break;
-      j++;
+      if (!ch || ch < '0' || ch > '9') break;
+      j += 1;
     }
-    const candidate = text.slice(i + 1, j);
-    if (!candidate) continue;
-    const num = parseInt(candidate, 10);
+    const digits = text.slice(i + 1, j);
+    if (!digits) continue;
+    const nextChar = text[j];
+    if (nextChar && /[A-Za-z_]/.test(nextChar)) {
+      i = j - 1;
+      continue;
+    }
+    const num = parseInt(digits, 10);
     if (Number.isNaN(num) || num <= 0) continue;
-    if (!knownItems.has(num)) continue;
+    visit({ start: i, end: j, number: num });
+    i = j - 1;
+  }
+}
+
+export function hydrateIssuePrMentionsFromText(
+  text: string,
+  knownItems: Map<number, IssuePrKnownItem>
+) {
+  const mentions: HydratedMentions['mentions'] = [];
+  const values = new Set<string>();
+
+  forEachIssuePrNumberSpan(text, ({ start, end, number: num }) => {
+    const info = knownItems.get(num);
+    if (!info) return;
     const value = `#${num}`;
     // Use the actual span end (supports inputs like "#0123" for issue #123).
     // The known item says whether this number is an issue or a PR; the text
     // does not, and the chip picks a different glyph for each.
-    mentions.push({ value, start, end: j, kind: knownItems.get(num)?.type ?? 'issue' });
+    mentions.push({ value, start, end, kind: info.type });
     values.add(value);
-    i = j - 1;
-  }
+  });
 
   return { mentions, values: Array.from(values) };
 }
@@ -342,32 +364,16 @@ export function extractIssuePRMentionsFromText(
   const mentions: IssuePRMention[] = [];
   const seen = new Set<string>();
 
-  for (let i = 0; i < text.length; i++) {
-    if (text[i] !== '#') continue;
-
-    let j = i + 1;
-    while (j < text.length) {
-      const ch = text[j];
-      if (!ch) break;
-      if (ch < '0' || ch > '9') break;
-      j++;
-    }
-
-    const digits = text.slice(i + 1, j);
-    if (!digits) continue;
-
-    const num = parseInt(digits, 10);
-    if (Number.isNaN(num) || num <= 0) continue;
-
+  forEachIssuePrNumberSpan(text, ({ number: num }) => {
     const info = knownItems.get(num);
-    if (!info) continue;
+    if (!info) return;
 
     const url =
       info.url ?? (repoFullName ? githubIssuePrUrl(repoFullName, info.type, num) : undefined);
-    if (!url) continue;
+    if (!url) return;
 
     const key = `${info.type}:${url}`;
-    if (seen.has(key)) continue;
+    if (seen.has(key)) return;
     seen.add(key);
 
     mentions.push({
@@ -376,9 +382,7 @@ export function extractIssuePRMentionsFromText(
       url,
       number: info.number,
     });
-
-    i = j - 1;
-  }
+  });
 
   return mentions;
 }

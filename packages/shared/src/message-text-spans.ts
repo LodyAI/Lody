@@ -282,12 +282,20 @@ export const reanchorMessageTextSpansForTrim = (
   if (!Array.isArray(spans) || spans.length === 0) return undefined;
 
   const leading = originalText.length - originalText.trimStart().length;
-  if (leading === 0) return sanitizeMessageTextSpans(trimmedText, spans);
-
-  const shifted = spans.map((span) =>
-    isRecord(span) && isOffset(span.start) && isOffset(span.end)
-      ? { ...span, start: span.start - leading, end: span.end - leading }
-      : span
-  );
+  const trimmedLen = trimmedText.length;
+  const shifted = spans.map((span) => {
+    if (
+      !isRecord(span) ||
+      !isOffset(span.start) ||
+      !isOffset(span.end) ||
+      span.end <= span.start ||
+      span.end > originalText.length
+    ) {
+      return span;
+    }
+    const start = Math.max(0, span.start - leading);
+    const end = Math.min(trimmedLen, span.end - leading);
+    return { ...span, start, end };
+  });
   return sanitizeMessageTextSpans(trimmedText, shifted);
 };

@@ -19,7 +19,8 @@ import {
 } from '@lody/shared';
 import { sessionMetaAtomFamily } from '@/atoms/doc-meta';
 import { useBotProfileForSession } from '@/hooks/use-workspace-bots-catalog';
-import { MessageTextWithChips } from '@/components/mentions/message-text-chips';
+import { MarkdownRenderer } from '@/components/ai-gui/markdown-renderer';
+import { prepareUserMessageMarkdown } from '@/components/ai-gui/user-message-markdown';
 import {
   BotAuthorAvatar,
   formatExternalAuthorOrigin,
@@ -150,6 +151,20 @@ function FadingMessage({ children }: { children: ReactNode }) {
 }
 
 /** Read-only details of one queued message: what it says and how it will run. */
+function QueuedMessageMarkdownBlock({
+  text,
+  spans,
+}: {
+  text: string;
+  spans?: Extract<SessionInputBlock, { type: 'text' }>['spans'];
+}) {
+  const userMarkdown = useMemo(
+    () => prepareUserMessageMarkdown({ text, spans, truncated: false }),
+    [spans, text]
+  );
+  return <MarkdownRenderer text={text} size="default" flush userMarkdown={userMarkdown} />;
+}
+
 export function QueuedMessageDetails({
   sessionId,
   item,
@@ -248,9 +263,9 @@ export function QueuedMessageDetails({
         <FadingMessage>
           {/* Mentions read as the conversation shows them: chips, not their expansions. */}
           {textBlocks.map((block, index) => (
-            <p key={index} {...stylex.props(styles.paragraph)}>
-              <MessageTextWithChips text={block.text} spans={block.spans} />
-            </p>
+            <div key={index} {...stylex.props(styles.paragraph)}>
+              <QueuedMessageMarkdownBlock text={block.text} spans={block.spans} />
+            </div>
           ))}
         </FadingMessage>
       ) : null}

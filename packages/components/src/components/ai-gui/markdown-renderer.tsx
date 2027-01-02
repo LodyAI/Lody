@@ -135,6 +135,7 @@ import {
   parseGitHubReferenceUrl,
   useGitHubReferenceChip,
 } from './github-reference-link';
+import { entityReferenceChipStyles } from '@/components/mentions/mention-chips';
 import { acquireMarkdownSelectionCopy, MARKDOWN_DOM } from './markdown-selection-copy';
 import { MarkdownTable } from './markdown-table';
 import { MermaidDiagramViewer } from './mermaid-diagram-viewer';
@@ -367,39 +368,6 @@ const markdownStyles = stylex.create({
     lineHeight: 'var(--markdown-inline-code-line-height)',
     color: 'inherit',
   },
-  /** The chip a session link wears inside prose. Its own colour lives in the
-   *  `markdown-reference-chip` rule, which is a descendant of the renderer. */
-  sessionChip: {
-    marginInline: '0.1em',
-    display: 'inline-flex',
-    maxWidth: '100%',
-    alignItems: 'center',
-    gap: '0.35em',
-    borderRadius: themeRadius.md,
-    paddingInline: '0.4em',
-    verticalAlign: '-0.12em',
-    fontSize: '0.92em',
-    lineHeight: '1.55',
-    transitionProperty:
-      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
-    transitionDuration: themeDuration[150],
-    transitionTimingFunction: themeEasing['in-out'],
-  },
-  sessionChipInteractive: { cursor: 'pointer' },
-  githubReference: {
-    marginInline: '0.1em',
-    display: 'inline-flex',
-    maxWidth: '100%',
-    alignItems: 'baseline',
-    borderRadius: 'var(--radius-md)',
-    paddingInline: '0.4em',
-    verticalAlign: 'baseline',
-    fontSize: '1em',
-    transitionProperty:
-      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
-    transitionDuration: 'var(--default-transition-duration)',
-    transitionTimingFunction: 'var(--default-transition-timing-function)',
-  },
   /** The file link inside prose: a button that reads as the link it stands for. */
   agentFileLink: {
     margin: 0,
@@ -428,7 +396,11 @@ const markdownStyles = stylex.create({
     transitionTimingFunction: themeEasing['in-out'],
   },
   fileLinkInk: {
-    color: { default: 'hsl(200 72% 34%)', ':is(.dark, .dark *)': 'hsl(200 69% 70%)' },
+    color: {
+      default: 'hsl(200 72% 34%)',
+      ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))':
+        'hsl(200 69% 70%)',
+    },
   },
   fileLinkInTable: {
     display: { default: 'inline-flex', ':is(th *, td *)': 'inline' },
@@ -450,7 +422,6 @@ const markdownStyles = stylex.create({
     display: { default: null, ':is(th *, td *)': 'inline-block' },
     verticalAlign: { default: null, ':is(th *, td *)': '-0.1em' },
   },
-  referenceLeading: { lineHeight: '1.55' },
   emGlyph: {
     width: '1.38em',
     height: '1.38em',
@@ -468,12 +439,6 @@ const markdownStyles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-  },
-  emLinkGlyph: {
-    width: '0.95em',
-    height: '0.95em',
-    flexShrink: 0,
-    alignSelf: 'center',
   },
   menuGlyph: {
     width: themeSpace[3.5],
@@ -900,8 +865,8 @@ function MarkdownGitHubReferenceLink({
         rest.className,
         MARKDOWN_DOM.referenceChipClass,
         stylex.props(
-          markdownStyles.githubReference,
-          markdownStyles.referenceLeading,
+          entityReferenceChipStyles.chip,
+          entityReferenceChipStyles.interactive,
           partStyles?.referenceChip
         ).className
       )}
@@ -933,8 +898,8 @@ function MarkdownResourceChip({
 }) {
   const body = (
     <>
-      <Icon {...stylex.props(markdownStyles.emLinkGlyph)} aria-hidden="true" />
-      <span {...stylex.props(markdownStyles.emText)}>{title}</span>
+      <Icon {...stylex.props(entityReferenceChipStyles.icon)} aria-hidden="true" />
+      <span {...stylex.props(entityReferenceChipStyles.label)}>{title}</span>
     </>
   );
   const inlineStyle = xstyle ? stylex.props(xstyle).style : undefined;
@@ -946,7 +911,7 @@ function MarkdownResourceChip({
         title={title}
         className={cn(
           SESSION_LINK_CHIP_CLASS_NAME,
-          stylex.props(markdownStyles.sessionChip, xstyle).className
+          stylex.props(entityReferenceChipStyles.chip, xstyle).className
         )}
       >
         {body}
@@ -961,7 +926,7 @@ function MarkdownResourceChip({
       title={title}
       className={cn(
         SESSION_LINK_CHIP_CLASS_NAME,
-        stylex.props(markdownStyles.sessionChip, markdownStyles.sessionChipInteractive, xstyle)
+        stylex.props(entityReferenceChipStyles.chip, entityReferenceChipStyles.interactive, xstyle)
           .className
       )}
       onClick={onClick}

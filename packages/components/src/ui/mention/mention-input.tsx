@@ -48,9 +48,12 @@ import {
   anchorComposerHistory,
   applyComposerTransaction,
   COMPOSER_HISTORY_MAX_DEPTH,
+  computeTransactionAppliedDeltas,
   rebaseComposerTransaction,
+  rebaseComposerTransactionAfterApplied,
   registerMarkdownQuotes,
   sanitizeComposerMentions,
+  type AppliedSpliceDelta,
   type ComposerTransaction,
 } from './composer-document';
 import {
@@ -747,6 +750,7 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
     if (isComposingNow() || pendingTransactionsRef.current.length === 0) return false;
     const queued = pendingTransactionsRef.current.splice(0);
     const postCompositionText = documentRef.current.text;
+    const appliedDeltas: AppliedSpliceDelta[] = [];
     let applied = false;
     for (const entry of queued) {
       let tx = rebaseComposerTransaction(
@@ -754,14 +758,13 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
         { preCompositionText: entry.preCompositionText, liveText: entry.liveText },
         postCompositionText
       );
-      if (tx && documentRef.current.text !== postCompositionText) {
-        tx = rebaseComposerTransaction(
-          tx,
-          { preCompositionText: postCompositionText, liveText: postCompositionText },
-          documentRef.current.text
-        );
+      if (tx && appliedDeltas.length > 0) {
+        tx = rebaseComposerTransactionAfterApplied(tx, appliedDeltas);
       }
-      if (tx && dispatchTransaction(tx, entry.options)) {
+      if (!tx) continue;
+      const deltas = computeTransactionAppliedDeltas(documentRef.current.text, tx);
+      if (dispatchTransaction(tx, entry.options)) {
+        appliedDeltas.push(...deltas);
         applied = true;
       }
     }

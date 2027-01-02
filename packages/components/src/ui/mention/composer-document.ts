@@ -734,6 +734,93 @@ export function rebaseComposerTransaction(
   return { ...tx, splices: rebasedSplices };
 }
 
+export type AppliedSpliceDelta = {
+  readonly replaceStart: number;
+  readonly replaceEnd: number;
+  readonly insertedLength: number;
+};
+
+/**
+ * Compute the exact edit deltas `tx` will apply to `textBefore`, so later
+ * queued transactions in the same flush can rebase without guessing via string diff.
+ */
+export function computeTransactionAppliedDeltas(
+  textBefore: string,
+  tx: Extract<ComposerTransaction, { kind: 'splice' | 'batch-splice' }>
+): AppliedSpliceDelta[] {
+  const edits = tx.kind === 'splice' ? [tx] : tx.splices;
+  const deltas: AppliedSpliceDelta[] = [];
+  let value = textBefore;
+  for (const edit of edits) {
+    const replaceStart = Math.max(0, Math.min(value.length, edit.replaceStart ?? value.length));
+    const replaceEnd = Math.max(
+      replaceStart,
+      Math.min(value.length, edit.replaceEnd ?? replaceStart)
+    );
+    const separator = resolveMentionInsertPrefix(value, replaceStart, edit.separate);
+    const inserted = `${separator}${edit.prefix ?? ''}${edit.text}${edit.suffix ?? ''}`;
+    deltas.push({ replaceStart, replaceEnd, insertedLength: inserted.length });
+    value = `${value.slice(0, replaceStart)}${inserted}${value.slice(replaceEnd)}`;
+  }
+  return deltas;
+}
+
+function rebaseSpliceEditAfterDelta(
+  edit: ComposerSpliceEdit,
+  applied: AppliedSpliceDelta
+): ComposerSpliceEdit | null {
+  if (edit.replaceStart === undefined) return edit;
+  const start = edit.replaceStart;
+  const end = edit.replaceEnd ?? start;
+  const delta = applied.insertedLength - (applied.replaceEnd - applied.replaceStart);
+
+  if (start === end) {
+    if (start < applied.replaceStart) return edit;
+    if (start >= applied.replaceEnd) {
+      return { ...edit, replaceStart: start + delta, replaceEnd: start + delta };
+    }
+    return null;
+  }
+
+  if (end <= applied.replaceStart) return edit;
+  if (start >= applied.replaceEnd) {
+    return { ...edit, replaceStart: start + delta, replaceEnd: end + delta };
+  }
+  return null;
+}
+
+/**
+ * Rebase a queued transaction after earlier transactions in the same flush
+ * have already been applied, preserving exact FIFO order at identical offsets.
+ */
+export function rebaseComposerTransactionAfterApplied(
+  tx: Extract<ComposerTransaction, { kind: 'splice' | 'batch-splice' }>,
+  appliedDeltas: readonly AppliedSpliceDelta[]
+): Extract<ComposerTransaction, { kind: 'splice' | 'batch-splice' }> | null {
+  if (appliedDeltas.length === 0) return tx;
+  const rebaseEdit = (edit: ComposerSpliceEdit): ComposerSpliceEdit | null => {
+    let current: ComposerSpliceEdit | null = edit;
+    for (const applied of appliedDeltas) {
+      if (!current) return null;
+      current = rebaseSpliceEditAfterDelta(current, applied);
+    }
+    return current;
+  };
+
+  if (tx.kind === 'splice') {
+    const rebased = rebaseEdit(tx);
+    return rebased ? { ...tx, ...rebased } : null;
+  }
+
+  const rebasedSplices: ComposerSpliceEdit[] = [];
+  for (const edit of tx.splices) {
+    const rebased = rebaseEdit(edit);
+    if (!rebased) return null;
+    rebasedSplices.push(rebased);
+  }
+  return { ...tx, splices: rebasedSplices };
+}
+
 // Native insertText can deliver several lines in one TextNode. A chip's
 // expanded text is opaque even if it contains line breaks.
 function hasEmbeddedBreak(node: LexicalNode): node is TextNode {

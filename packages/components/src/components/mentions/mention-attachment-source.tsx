@@ -234,9 +234,9 @@ export function getAttachmentMentionRemovalSpans<
     .sort((a, b) => a.start - b.start);
   if (targets.length === 0) return [];
 
-  const remaining = mentions.filter(
-    (mention) => !(mention.kind === 'attachment' && mention.value === attachmentId)
-  );
+  let liveRemaining = mentions
+    .filter((mention) => !(mention.kind === 'attachment' && mention.value === attachmentId))
+    .map((mention) => ({ start: mention.start, end: mention.end }));
   const cuts: Array<{ start: number; end: number }> = [];
   let nextText = text;
 
@@ -246,17 +246,28 @@ export function getAttachmentMentionRemovalSpans<
     let cutEnd = Math.max(cutStart, Math.min(target.end, nextText.length));
     const charBefore = cutStart > 0 ? nextText[cutStart - 1] : '';
     const charAfter = cutEnd < nextText.length ? nextText[cutEnd] : '';
-    if (charAfter === ' ' && (cutStart === 0 || charBefore === ' ' || charBefore === '\n')) {
+    if (
+      charAfter === ' ' &&
+      (cutStart === 0 || charBefore === ' ' || charBefore === '\n') &&
+      !liveRemaining.some((m) => m.start === cutEnd)
+    ) {
       cutEnd += 1;
     } else if (
       charBefore === ' ' &&
       (cutEnd === nextText.length || charAfter === '\n') &&
-      !remaining.some((m) => m.end === cutStart)
+      !liveRemaining.some((m) => m.end === cutStart)
     ) {
       cutStart -= 1;
     }
     cuts.push({ start: cutStart, end: cutEnd });
+    const removedLength = cutEnd - cutStart;
     nextText = `${nextText.slice(0, cutStart)}${nextText.slice(cutEnd)}`;
+    liveRemaining = liveRemaining.flatMap((m) => {
+      if (m.end <= cutStart) return [m];
+      if (m.start >= cutEnd)
+        return [{ start: m.start - removedLength, end: m.end - removedLength }];
+      return [];
+    });
   }
 
   return cuts;
@@ -290,16 +301,18 @@ export function removeAttachmentMentionsFromDraft<
   for (const { start: cutStart, end: cutEnd } of cuts) {
     const removedLength = cutEnd - cutStart;
     nextText = `${nextText.slice(0, cutStart)}${nextText.slice(cutEnd)}`;
-    nextMentions = nextMentions.map((mention) => {
-      if (mention.end <= cutStart) return mention;
+    nextMentions = nextMentions.flatMap((mention) => {
+      if (mention.end <= cutStart) return [mention];
       if (mention.start >= cutEnd) {
-        return {
-          ...mention,
-          start: mention.start - removedLength,
-          end: mention.end - removedLength,
-        };
+        return [
+          {
+            ...mention,
+            start: mention.start - removedLength,
+            end: mention.end - removedLength,
+          },
+        ];
       }
-      return mention;
+      return [];
     });
   }
 

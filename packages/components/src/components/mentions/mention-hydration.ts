@@ -40,6 +40,16 @@ export type HydratedMentions = {
 export const latchHydrationText = (latched: string, text: string): string => latched || text;
 
 /**
+ * Advance the hydration latch when a draft is cleared or while an earlier
+ * partial prefix (such as typing `#` before `#57`) produced no hydrated match.
+ */
+export const advanceHydrationLatch = (latched: string, text: string, hydrated: boolean): string => {
+  if (!text) return '';
+  if (hydrated) return latched;
+  return text;
+};
+
+/**
  * Whether the latched text is still the text on screen.
  *
  * Hydration computes offsets against a snapshot, so it may only apply while the
@@ -171,8 +181,17 @@ export function useMentionHydration(
   const hydratedRef = React.useRef(false);
 
   React.useEffect(() => {
+    if (!text) {
+      initialTextRef.current = '';
+      hydratedRef.current = false;
+      return;
+    }
     if (!enabled || hydratedRef.current) return;
-    initialTextRef.current = latchHydrationText(initialTextRef.current, text);
+    initialTextRef.current = advanceHydrationLatch(
+      initialTextRef.current,
+      text,
+      hydratedRef.current
+    );
     const initialText = initialTextRef.current;
     if (!shouldRunHydration(initialText, text, context.open)) return;
 

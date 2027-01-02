@@ -9,10 +9,15 @@ import { buildSessionMentionRewrites } from '../src/components/mentions/mention-
 import { buildPastedTextRewrites, type PastedTextDraft } from '../src/lib/pasted-text-draft';
 import type { Mention as MentionRange } from '../src/ui/mention/index';
 import {
+  advanceHydrationLatch,
   latchHydrationText,
   mergeHydratedMentions,
   shouldRunHydration,
 } from '../src/components/mentions/mention-hydration';
+import {
+  extractIssuePRMentionsFromText,
+  hydrateIssuePrMentionsFromText,
+} from '../src/components/mentions/issue-pr-hash-mention';
 import {
   sanitizeMentionRanges,
   toPersistedMentionRanges,
@@ -193,6 +198,32 @@ describe('mention-hydration', () => {
     it('waits while the mention menu is open, which is about to commit its own range', () => {
       expect(shouldRunHydration('see @src/a.ts', 'see @src/a.ts', true)).toBe(false);
     });
+
+    it('advances the hydration latch past a partial prefix and resets when cleared', () => {
+      let latched = advanceHydrationLatch('', '#', false);
+      expect(latched).toBe('#');
+      latched = advanceHydrationLatch(latched, '#57', false);
+      expect(latched).toBe('#57');
+      expect(shouldRunHydration(latched, '#57', false)).toBe(true);
+      // Once hydrated, later edits keep the latched snapshot until cleared.
+      expect(advanceHydrationLatch(latched, '#57 more', true)).toBe('#57');
+      expect(advanceHydrationLatch(latched, '', true)).toBe('');
+    });
+  });
+
+  describe('issue/PR hash token boundaries', () => {
+    const known = new Map([[5715, { number: 5715, title: 'Sidebar', type: 'issue' as const }]]);
+
+    it('stops at trailing CJK or punctuation and rejects identifier suffixes in both hydrator and extractor', () => {
+      const text = '#5715，解决一下 #5715,fix #5715abc';
+      const hydrated = hydrateIssuePrMentionsFromText(text, known);
+      expect(hydrated.mentions).toEqual([
+        { value: '#5715', start: 0, end: 5, kind: 'issue' },
+        { value: '#5715', start: 11, end: 16, kind: 'issue' },
+      ]);
+      expect(extractIssuePRMentionsFromText('#5715abc', known, 'LodyAI/Lody')).toEqual([]);
+      expect(extractIssuePRMentionsFromText(text, known, 'LodyAI/Lody')).toHaveLength(1);
+    });
   });
 
   describe('merging hydrated ranges', () => {
@@ -305,15 +336,17 @@ describe('inline attachment mention source and rewrite', () => {
       },
     ];
     expect(isPureAttachmentMentionDraft(pureText, pureMentions)).toBe(true);
-    expect(isPureAttachmentMentionDraft(`Compare ${pureText}`, [
-      { value: 'img-1', kind: 'attachment', start: 8, end: 8 + tokenA.length },
-      {
-        value: 'file-3',
-        kind: 'attachment',
-        start: 8 + tokenA.length + 1,
-        end: 8 + tokenA.length + 1 + tokenB.length,
-      },
-    ])).toBe(false);
+    expect(
+      isPureAttachmentMentionDraft(`Compare ${pureText}`, [
+        { value: 'img-1', kind: 'attachment', start: 8, end: 8 + tokenA.length },
+        {
+          value: 'file-3',
+          kind: 'attachment',
+          start: 8 + tokenA.length + 1,
+          end: 8 + tokenA.length + 1 + tokenB.length,
+        },
+      ])
+    ).toBe(false);
   });
 
   it('rewrites inline attachment tokens to positional references and reconstructs edit drafts', () => {
@@ -383,5 +416,18 @@ describe('inline attachment mention source and rewrite', () => {
     expect(
       afterRemoval.text.slice(afterRemoval.mentions[0]!.start, afterRemoval.mentions[0]!.end)
     ).toBe(token3);
+
+    // Removing a leading attachment must never eat into a space-prefixed adjacent mention.
+    const adjacent = removeAttachmentMentionsFromDraft({
+      text: '[A] f',
+      mentions: [
+        { start: 0, end: 3, value: 'att1', kind: 'attachment' },
+        { start: 3, end: 5, value: 'p1', kind: 'pasted_text' },
+      ],
+      attachmentId: 'att1',
+    });
+    expect(adjacent.text).toBe(' f');
+    expect(adjacent.mentions).toEqual([{ start: 0, end: 2, value: 'p1', kind: 'pasted_text' }]);
+    expect(adjacent.text.slice(adjacent.mentions[0]!.start, adjacent.mentions[0]!.end)).toBe(' f');
   });
 });

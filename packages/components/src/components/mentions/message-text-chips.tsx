@@ -31,11 +31,16 @@ import {
   truncateMiddleFileName,
 } from '@/components/mentions/mention-attachment-source';
 import {
+  entityReferenceChipStyles,
   getMentionKindIcon,
+  isEntityReferenceSpanKind,
   MENTION_CHIP_CLASS_NAME,
   MENTION_ICON_CLASS_NAME,
   MENTION_NEUTRAL_CHIP_CLASS_NAME,
 } from '@/components/mentions/mention-chips';
+import { MARKDOWN_DOM } from '@/components/ai-gui/markdown-selection-copy';
+import { parseGitHubReferenceUrl } from '@/components/ai-gui/github-reference-link';
+import { openExternalUrl } from '@/lib/native-browser';
 
 export type MessageInlineAttachmentChipItem = {
   kind: 'image' | 'file';
@@ -108,9 +113,6 @@ const styles = stylex.create({
     verticalAlign: 'baseline',
     gap: space[1],
     lineHeight: 1.15,
-  },
-  quoteButton: {
-    paddingRight: space[1.5],
   },
   pasteIcon: {
     display: 'inline-flex',
@@ -231,6 +233,7 @@ function MessageTextChip({
   label,
   customIcon,
   trailing,
+  readonly,
   onToggle,
   onActivate,
 }: {
@@ -239,29 +242,44 @@ function MessageTextChip({
   label: string;
   customIcon?: React.ReactNode;
   trailing?: React.ReactNode;
+  readonly?: boolean;
   /** Pasted text expands in place; quotes jump to origin or open a snapshot dialog. */
   onToggle?: () => void;
-  /** Session mentions navigate; inline attachments open their preview. */
+  /** Session mentions navigate; inline attachments open their preview; GitHub links open externally. */
   onActivate?: () => void;
 }) {
-  const isBoxed = Boolean(onToggle);
+  const isEntityRef = isEntityReferenceSpanKind(span.kind);
+  const isBoxed = isEntityRef || Boolean(onToggle);
+  const isInteractive = Boolean(onToggle || onActivate);
   const displayLabel = formatChipDisplayLabel(span.kind, label);
-  const chipProps = stylex.props(
-    !isBoxed && styles.chip,
-    onToggle && styles.toggle,
-    isBoxed && styles.pasteButton
-  );
-  const className = cn(
-    chipProps.className,
-    span.kind === 'pasted_text' ? MENTION_NEUTRAL_CHIP_CLASS_NAME : MENTION_CHIP_CLASS_NAME,
-    span.kind === 'message_quote' && 'text-markdown-link',
-    span.kind === 'message_quote' && stylex.props(styles.quoteButton).className,
-    (onToggle || onActivate) && stylex.props(styles.interactive).className
-  );
+  const chipProps = isEntityRef
+    ? stylex.props(
+        entityReferenceChipStyles.chip,
+        isInteractive && entityReferenceChipStyles.interactive
+      )
+    : stylex.props(
+        !isBoxed && styles.chip,
+        onToggle && styles.toggle,
+        isBoxed && styles.pasteButton
+      );
+  const className = isEntityRef
+    ? cn(MARKDOWN_DOM.referenceChipClass, chipProps.className)
+    : cn(
+        chipProps.className,
+        span.kind === 'pasted_text' ? MENTION_NEUTRAL_CHIP_CLASS_NAME : MENTION_CHIP_CLASS_NAME,
+        isInteractive && stylex.props(styles.interactive).className
+      );
   // A frozen mark (an Agent Role's emoji) or resolved attachment thumbnail stands
   // in for the kind's icon, so the bubble shows the same thing the composer did.
   const icon = customIcon ? (
-    <span aria-hidden="true" className={stylex.props(!isBoxed && styles.inlineIcon).className}>
+    <span
+      aria-hidden="true"
+      className={
+        isEntityRef
+          ? stylex.props(styles.pasteIcon).className
+          : stylex.props(!isBoxed && styles.inlineIcon).className
+      }
+    >
       {customIcon}
     </span>
   ) : span.mark ? (
@@ -274,7 +292,9 @@ function MessageTextChip({
   ) : (
     getMentionKindIcon(span.kind, {
       path: span.kind === 'attachment' ? label : span.target,
-      className: cn(MENTION_ICON_CLASS_NAME, stylex.props(!isBoxed && styles.inlineIcon).className),
+      className: isEntityRef
+        ? stylex.props(entityReferenceChipStyles.icon).className
+        : cn(MENTION_ICON_CLASS_NAME, stylex.props(!isBoxed && styles.inlineIcon).className),
     })
   );
   // Split by grapheme rather than code point so a surrogate pair, combining
@@ -285,7 +305,13 @@ function MessageTextChip({
   // Truncation belongs to the boxed form alone: a wrapping label has nowhere to
   // overflow to, and clipping it would put back the lost tail this chip exists
   // to keep.
-  const content = isBoxed ? (
+  const content = isEntityRef ? (
+    <>
+      {icon}
+      <span {...stylex.props(entityReferenceChipStyles.label)}>{displayLabel}</span>
+      {trailing}
+    </>
+  ) : isBoxed ? (
     <>
       <span {...stylex.props(styles.pasteIcon)}>{icon}</span>
       <span {...stylex.props(styles.label)}>{displayLabel}</span>
@@ -308,6 +334,7 @@ function MessageTextChip({
         type="button"
         {...chipProps}
         data-message-quote-chip={span.kind === 'message_quote' ? '' : undefined}
+        data-share-mention-kind={readonly ? span.kind : undefined}
         className={className}
         onClick={onToggle}
       >
@@ -315,9 +342,6 @@ function MessageTextChip({
       </button>
     );
   }
-  // The chip is ordinary inline content, so the link form stays a span: a
-  // <button> is an atomic box that could not wrap the way the comments above
-  // require. role="link" + Enter keeps it keyboard-reachable instead.
   if (onActivate) {
     return (
       <span
@@ -325,6 +349,7 @@ function MessageTextChip({
         tabIndex={0}
         data-session-link={span.kind === 'session' ? span.target : undefined}
         data-inline-attachment-index={span.kind === 'attachment' ? span.target : undefined}
+        data-share-mention-kind={readonly ? span.kind : undefined}
         className={className}
         onClick={onActivate}
         onKeyDown={(event) => {
@@ -341,6 +366,7 @@ function MessageTextChip({
   return (
     <span
       data-inline-attachment-index={span.kind === 'attachment' ? span.target : undefined}
+      data-share-mention-kind={readonly ? span.kind : undefined}
       className={className}
     >
       {content}
@@ -418,6 +444,13 @@ export function MessageTextWithChips({
       !readonly && navigateSession && span.kind === 'session'
         ? navigableSessionId(span.target)
         : undefined;
+    const githubUrl =
+      !readonly &&
+      (span.kind === 'issue' || span.kind === 'pr') &&
+      span.target &&
+      parseGitHubReferenceUrl(span.target)
+        ? span.target
+        : undefined;
     const attachmentIdx =
       span.kind === 'attachment' ? parseInlineAttachmentSpanIndex(span.target) : null;
     const attachmentItem =
@@ -438,6 +471,7 @@ export function MessageTextWithChips({
       <React.Fragment key={`s-${start}`}>
         <MessageTextChip
           span={span}
+          readonly={Boolean(readonly)}
           customIcon={attachmentItem?.icon}
           trailing={
             attachmentTrailingText ? (
@@ -447,9 +481,13 @@ export function MessageTextWithChips({
           onActivate={
             sessionId && navigateSession
               ? () => navigateSession({ sessionId })
-              : !readonly && attachmentItem?.onActivate
-                ? attachmentItem.onActivate
-                : undefined
+              : githubUrl
+                ? () => {
+                    void openExternalUrl(githubUrl);
+                  }
+                : !readonly && attachmentItem?.onActivate
+                  ? attachmentItem.onActivate
+                  : undefined
           }
           label={
             isExpanded

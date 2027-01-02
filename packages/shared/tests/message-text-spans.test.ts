@@ -176,6 +176,30 @@ describe('session input block plumbing', () => {
     });
   });
 
+  it('preserves spans whose own expanded text had leading or trailing whitespace after trim', () => {
+    const leadingPasted: SessionInputBlock = {
+      type: 'text',
+      text: '  BODY',
+      spans: [{ start: 0, end: 6, kind: 'pasted_text', label: '[Pasted]', target: 'd1' }],
+    };
+    expect(inputBlocksToHistoryItems([leadingPasted])[0]).toEqual({
+      type: 'text',
+      text: 'BODY',
+      spans: [{ start: 0, end: 4, kind: 'pasted_text', label: '[Pasted]', target: 'd1' }],
+    });
+
+    const trailingPasted: SessionInputBlock = {
+      type: 'text',
+      text: 'BODY  ',
+      spans: [{ start: 0, end: 6, kind: 'pasted_text', label: '[Pasted]', target: 'd1' }],
+    };
+    expect(inputBlocksToHistoryItems([trailingPasted])[0]).toEqual({
+      type: 'text',
+      text: 'BODY',
+      spans: [{ start: 0, end: 4, kind: 'pasted_text', label: '[Pasted]', target: 'd1' }],
+    });
+  });
+
   it('discards spans a peer wrote that do not fit the stored text', () => {
     // Straight off the session document's untyped catchall — never schema-checked.
     const fromPeer = [{ type: 'text', text: TEXT, spans: [{ start: 0, end: 999, kind: 'file' }] }];

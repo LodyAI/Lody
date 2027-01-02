@@ -7,7 +7,8 @@ import * as stylex from '@stylexjs/stylex';
 import type { CommentReferencePayload } from '@lody/shared';
 import { truncateCommentBody } from '@lody/shared';
 import { FileIcon } from '@/components/icons/file-icons';
-import { themeColors } from '../../style/theme-colors.stylex';
+import { colors } from '@lody/ui/tokens/colors.stylex';
+import { radius } from '@lody/ui/tokens/scales.stylex';
 import {
   themeFontSize,
   themeFontWeight,
@@ -38,10 +39,11 @@ const styles = stylex.create({
     flexDirection: 'column',
     gap: themeSpace[0.5],
     maxWidth: 'calc(var(--spacing) * 64)',
-    borderRadius: themeRadius.lg,
+    borderRadius: radius.medium,
     borderWidth: '1px',
     borderStyle: 'solid',
-    backgroundColor: 'hsl(var(--muted) / 0.5)',
+    borderColor: colors.separator,
+    backgroundColor: colors.wellBackground,
     paddingInline: themeSpace[2.5],
     paddingBlock: themeSpace[1.5],
     fontSize: themeFontSize.xs,
@@ -50,7 +52,7 @@ const styles = stylex.create({
   /** A chip that answers a click: the pointer's fill, and the colour move with it. */
   chipInteractive: {
     cursor: 'pointer',
-    backgroundColor: { default: 'hsl(var(--muted) / 0.5)', ':hover': themeColors.hover },
+    backgroundColor: { default: colors.wellBackground, ':hover': colors.hoverFill },
     transitionProperty:
       'color, background-color, border-color, text-decoration-color, fill, stroke',
     transitionDuration: '150ms',
@@ -60,7 +62,7 @@ const styles = stylex.create({
     display: 'flex',
     alignItems: 'center',
     gap: themeSpace[1.5],
-    color: themeColors.mutedForeground,
+    color: colors.secondaryLabel,
   },
   fileIcon: { width: themeSpace[3], height: themeSpace[3], flexShrink: 0 },
   fileName: {
@@ -78,10 +80,10 @@ const styles = stylex.create({
     alignItems: 'center',
     justifyContent: 'center',
     borderRadius: themeRadius.xs,
-    color: { default: 'hsl(var(--muted-foreground) / 0.6)', ':hover': themeColors.mutedForeground },
+    color: { default: colors.tertiaryLabel, ':hover': colors.secondaryLabel },
     backgroundColor: {
       default: 'transparent',
-      ':hover': 'hsl(var(--muted-foreground) / 0.2)',
+      ':hover': colors.hoverFill,
     },
     transitionProperty: 'opacity',
     transitionDuration: '150ms',
@@ -101,7 +103,7 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    color: 'hsl(var(--foreground) / 0.7)',
+    color: colors.label,
   },
 });
 

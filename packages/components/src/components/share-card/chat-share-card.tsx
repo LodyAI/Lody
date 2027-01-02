@@ -1,16 +1,13 @@
-import { Fragment, type CSSProperties, type ReactNode } from 'react';
+import { useMemo, type CSSProperties, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { readMessageQuote, sanitizeMessageTextSpans, type MessageTextSpan } from '@lody/shared';
 import { cn } from '@lody/views/lib/cn';
 import { MarkdownRenderer } from '@/components/ai-gui/markdown-renderer';
+import { SessionReadonlyContext } from '@/components/ai-gui/session-readonly-context';
+import { prepareUserMessageMarkdown } from '@/components/ai-gui/user-message-markdown';
 import { scopedConversationTheme } from '@lody/views/conversation/tokens.stylex';
 import { scopedThemeColors as scopedViewsThemeColors } from '@lody/views/tokens/theme-colors.stylex';
 import { scopedThemeSpace as scopedViewsThemeSpace } from '@lody/views/tokens/theme-scale.stylex';
-import {
-  getMentionKindIcon,
-  MENTION_CHIP_CLASS_NAME,
-  MENTION_ICON_CLASS_NAME,
-} from '@/components/mentions/mention-chips';
 import { productDarkPalette, productLightPalette } from '@/lib/vscode-theme/lody-ui-palette.stylex';
 import { ensureShareThemeScopes } from '@/components/share-theme-scope';
 import { scopedThemeColors, themeColors } from '../../style/theme-colors.stylex';
@@ -319,6 +316,8 @@ function splitSharePromptSegments(
   if (!valid?.length) return null;
 
   const quoteSpans = valid.filter((span) => span.kind === 'message_quote');
+  // Exported share cards are static images without click-to-expand, so pasted_text
+  // stays expanded for readability while every other mention renders as a chip.
   const mentionSpans = valid.filter(
     (span) => span.kind !== 'message_quote' && span.kind !== 'pasted_text'
   );
@@ -371,53 +370,33 @@ function splitSharePromptSegments(
   return segments.length > 0 ? segments : null;
 }
 
-function SharePromptTextWithMentions({
+const STATIC_SHARE_READONLY = {
+  renderImage: () => null,
+  renderFiles: () => null,
+};
+
+function SharePromptMarkdownBlock({
   text,
   spans,
 }: {
   text: string;
-  spans: readonly MessageTextSpan[];
+  spans?: readonly MessageTextSpan[];
 }) {
-  if (spans.length === 0) return <>{text}</>;
-  const nodes: ReactNode[] = [];
-  let cursor = 0;
-  for (const span of spans) {
-    if (span.start > cursor) {
-      nodes.push(<Fragment key={`t-${cursor}`}>{text.slice(cursor, span.start)}</Fragment>);
-    }
-    const icon = span.mark ? (
-      <span
-        aria-hidden="true"
-        className={stylex.props(styles.mentionMark, styles.mentionIcon).className}
-      >
-        {span.mark}
-      </span>
-    ) : (
-      getMentionKindIcon(span.kind, {
-        path: span.kind === 'attachment' ? span.label : span.target,
-        className: cn(MENTION_ICON_CLASS_NAME, stylex.props(styles.mentionIcon).className),
-      })
-    );
-    const displayLabel =
-      span.kind === 'attachment'
-        ? span.label.replace(/^\u2007?\[(.*)\]\u2007?$/, '$1')
-        : span.label;
-    nodes.push(
-      <span
-        key={`m-${span.start}`}
-        data-share-mention-kind={span.kind}
-        className={cn(stylex.props(styles.mentionChip).className, MENTION_CHIP_CLASS_NAME)}
-      >
-        {icon}
-        {displayLabel}
-      </span>
-    );
-    cursor = span.end;
-  }
-  if (cursor < text.length) {
-    nodes.push(<Fragment key="t-end">{text.slice(cursor)}</Fragment>);
-  }
-  return <>{nodes}</>;
+  const userMarkdown = useMemo(
+    () => prepareUserMessageMarkdown({ text, spans, truncated: false }),
+    [spans, text]
+  );
+  return (
+    <SessionReadonlyContext.Provider value={STATIC_SHARE_READONLY}>
+      <MarkdownRenderer
+        text={text}
+        size={BODY_FONT_SIZE}
+        isStreaming={false}
+        flush
+        userMarkdown={userMarkdown}
+      />
+    </SessionReadonlyContext.Provider>
+  );
 }
 
 function SharePromptContent({ text, spans }: { text: string; spans?: readonly MessageTextSpan[] }) {
@@ -428,7 +407,7 @@ function SharePromptContent({ text, spans }: { text: string; spans?: readonly Me
         className={stylex.props(styles.promptText).className}
         style={{ fontSize: BODY_FONT_SIZE }}
       >
-        {text}
+        <SharePromptMarkdownBlock text={text} />
       </div>
     );
   }
@@ -467,7 +446,7 @@ function SharePromptContent({ text, spans }: { text: string; spans?: readonly Me
             className={stylex.props(styles.promptText, gapStyle).className}
             style={{ fontSize: BODY_FONT_SIZE }}
           >
-            <SharePromptTextWithMentions text={segment.text} spans={segment.spans} />
+            <SharePromptMarkdownBlock text={segment.text} spans={segment.spans} />
           </div>
         );
       })}
@@ -769,18 +748,6 @@ const styles = stylex.create({
     minWidth: 0,
     flexGrow: 1,
     flexShrink: 1,
-  },
-  mentionChip: {
-    overflowWrap: 'anywhere',
-  },
-  mentionIcon: {
-    marginRight: 'calc(var(--spacing) * 1)',
-    display: 'inline-block',
-    verticalAlign: 'middle',
-  },
-  mentionMark: {
-    fontSize: '1.05em',
-    lineHeight: 1,
   },
   /** The caption band, camera-style: the runtime on the left, its parameters
       and the capture date on the right. */

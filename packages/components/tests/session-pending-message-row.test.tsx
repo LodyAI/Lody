@@ -397,6 +397,38 @@ describe('PendingMessageRow failure presentation', () => {
       container?.querySelector('button[aria-label="View profile for Maya Chen"]')
     ).not.toBeNull();
   });
+
+  it('renders GitHub reference chips and mention spans in unaccepted pending messages without raw text jump', async () => {
+    const prompt = 'https://github.com/LodyAI/Lody/issues/5715 check #5715';
+    const hashStart = prompt.indexOf('#5715');
+    const host = await render(
+      record({
+        attachments: [{ ...readyImage, ready: undefined, progress: 25 }],
+        entry: {
+          ...record().entry,
+          items: [
+            {
+              type: 'text',
+              text: prompt,
+              spans: [
+                {
+                  start: hashStart,
+                  end: hashStart + 5,
+                  kind: 'issue',
+                  label: '#5715',
+                  target: '#5715',
+                },
+              ],
+            },
+          ],
+        } as unknown as SessionHistory,
+      })
+    );
+    expect(host.querySelector('[data-github-reference="issue"]')?.textContent).toBe(
+      'LodyAI/Lody#5715'
+    );
+    expect(host.querySelectorAll('.markdown-reference-chip').length).toBeGreaterThanOrEqual(2);
+  });
 });
 
 // The write reaches the conversation view before the held send is removed; in
