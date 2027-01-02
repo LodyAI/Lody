@@ -2060,3 +2060,953 @@ it('replaces router history when opening or closing a plugin panel on the active
     container.remove();
   }
 });
+
+it('enforces receipt owner match, concurrent deduplication, existing-turn idempotency, and beforeSend cancellation in bindClientSessionCreate', async () => {
+  const { LoroDoc } = await import('loro-crdt');
+  const { createLoroSessionData } = await import('@lody/shared/session-data');
+  const { getSessionRoomId } = await import('@lody/shared');
+  const { bindClientSessionCreate } = await import('../src/plugins/client-session-create');
+  const { registerComposerTransform } = await import('../src/plugins/composer-before-send');
+
+  const workspaceId = 'ws-bind-create';
+  const machineId = 'm-create';
+  const userId = 'user-owner';
+  const sessionId = '00000000-0000-4000-8000-000000000099' as import('@lody/shared').SessionId;
+  const target = { workspaceId, machineId } as import('@lody/plugin-sdk').MachineRef;
+
+  const sessionData = createLoroSessionData({ sessionId, doc: new LoroDoc() });
+  const docState: { humanInputReceipts?: Record<string, { userId: string }> } = {};
+  const meta: Record<string, unknown> = {
+    id: sessionId,
+    machineId,
+    userId,
+    createdAt: '2027-01-01T00:00:00.000Z',
+    isArchived: false,
+  };
+  let appendGate: Promise<void> | null = null;
+  let appendCalls = 0;
+
+  const runtime = {
+    workspaceId,
+    contentMode: 'plaintext',
+    repo: {
+      getDocMeta: async (roomId: string) =>
+        roomId === getSessionRoomId(sessionId) ? { meta } : undefined,
+    },
+    sendResources: {
+      withSessionStore: async <T,>(
+        _id: string,
+        fn: (store: {
+          sessionData: typeof sessionData;
+          getState: () => typeof docState;
+          setState: (updater: (draft: typeof docState) => void) => void;
+          commit: () => Promise<void>;
+        }) => Promise<T> | T
+      ) =>
+        fn({
+          sessionData,
+          getState: () => docState,
+          setState: (updater) => updater(docState),
+          commit: async () => {},
+        }),
+    },
+    writer: {
+      appendSessionTurn: async (_id: string, entry: import('@lody/shared').SessionHistory) => {
+        appendCalls += 1;
+        if (appendGate) await appendGate;
+        await sessionData.commands.appendTurn(entry as never);
+        return 'direct' as const;
+      },
+      upsertDocMeta: async (_roomId: string, patch: Record<string, unknown>) => {
+        Object.assign(meta, patch);
+      },
+    },
+  } as unknown as import('../src/atoms/runtime').WorkspaceRuntime;
+
+  const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
+  try {
+    // 1. Receipt owner mismatch is rejected before touching history.
+    const mismatchCreate = bindClientSessionCreate(
+      runtime,
+      userId,
+      workspaceId,
+      machineId,
+      new AbortController().signal,
+      async () => ({
+        type: 'plugin/session-create',
+        sessionId,
+        userId: 'foreign-user',
+        cliType: 'builtin',
+        agentType: 'codex',
+        createdAt: '2027-01-01T00:00:00.000Z',
+        archived: false,
+      })
+    );
+    await expect(
+      mismatchCreate(target, { requestId: 'r-mismatch', prompt: 'Inspect logs' })
+    ).rejects.toThrow('Plugin session receipt owner mismatch');
+    expect(appendCalls).toBe(0);
+
+    // 2. beforeSend cancellation (user declines rewritten prompt) prevents initial turn write.
+    const cancelScope = new AbortController();
+    registerComposerTransform(workspaceId, cancelScope.signal, () => 'rewritten prompt');
+    const cancelledCreate = bindClientSessionCreate(
+      runtime,
+      userId,
+      workspaceId,
+      machineId,
+      new AbortController().signal,
+      async () => ({
+        type: 'plugin/session-create',
+        sessionId,
+        userId,
+        cliType: 'builtin',
+        agentType: 'codex',
+        createdAt: '2027-01-01T00:00:00.000Z',
+        archived: false,
+      })
+    );
+    await expect(
+      cancelledCreate(target, { requestId: 'r-cancel', prompt: 'Cancel me' })
+    ).rejects.toThrow('Session create cancelled');
+    cancelScope.abort();
+    expect(appendCalls).toBe(0);
+
+    // 3. Concurrent calls for the same sessionId deduplicate via pendingInitialTurns.
+    const holdAppend = Promise.withResolvers<void>();
+    appendGate = holdAppend.promise;
+    const create = bindClientSessionCreate(
+      runtime,
+      userId,
+      workspaceId,
+      machineId,
+      new AbortController().signal,
+      async () => ({
+        type: 'plugin/session-create',
+        sessionId,
+        userId,
+        cliType: 'builtin',
+        agentType: 'codex',
+        createdAt: '2027-01-01T00:00:00.000Z',
+        archived: false,
+      })
+    );
+    const first = create(target, { requestId: 'r-dedup', prompt: 'Run audit' });
+    const second = create(target, { requestId: 'r-dedup', prompt: 'Run audit' });
+    holdAppend.resolve();
+    const [res1, res2] = await Promise.all([first, second]);
+    appendGate = null;
+    expect(res1).toEqual({ workspaceId, machineId, sessionId });
+    expect(res2).toEqual({ workspaceId, machineId, sessionId });
+    expect(appendCalls).toBe(1);
+
+    // 4. Subsequent call sees ready `plugin-create:${sessionId}` turn and skips duplicate append.
+    const res3 = await create(target, { requestId: 'r-dedup', prompt: 'Run audit' });
+    expect(res3).toEqual({ workspaceId, machineId, sessionId });
+    expect(appendCalls).toBe(1);
+    const storedTurn = await sessionData.history.readTurn(`plugin-create:${sessionId}`);
+    expect(storedTurn.state).toBe('ready');
+  } finally {
+    confirmSpy.mockRestore();
+    sessionData.dispose();
+  }
+});
+
+it('executes sessionStop and sessionArchive from client-only extensions without a daemon machine half while keeping sessionCreate two-sided', async () => {
+  const { LoroDoc } = await import('loro-crdt');
+  const { createLoroSessionData } = await import('@lody/shared/session-data');
+  const {
+    CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+    getMachineRoomId,
+    getSessionRoomId,
+    readSessionOperationTargets,
+  } = await import('@lody/shared');
+  const { lodyCommands } = await import('@lody/plugin-sdk');
+  const { defineClientPlugin, useLody } = await import('@lody/plugin-sdk/client');
+  const { WorkspaceClientPlugins, WorkspaceClientPluginsContext } =
+    await import('../src/plugins/client-host-provider');
+  const { createWorkspacePluginRegistry } =
+    await import('../src/plugins/workspace-plugin-registry');
+  const { WorkspacePluginReads } = await import('../src/plugins/workspace-client');
+  const { RoutedSurface } = await import('../src/plugins/shell-surfaces');
+  const { SettingsStoryProviders, RoutedStory } =
+    await import('../src/stories/settings-story-shell');
+  const { AuthenticatedConvexContext } = await import('../src/hooks/use-authenticated-convex');
+  const { runtimeAtom } = await import('../src/atoms/runtime');
+  const { userAtom } = await import('../src/atoms');
+  const { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } =
+    await import('../src/atoms/workspace-context');
+  const { machineMetaCacheAtom } = await import('../src/atoms/doc-meta');
+  const { Provider, createStore } = await import('jotai');
+
+  const workspaceId = 'ws-client-only-commands';
+  const machineId = 'm-remote';
+  const userId = 'u-owner';
+  const runningId = '00000000-0000-4000-8000-000000000101' as import('@lody/shared').SessionId;
+  const idleId = '00000000-0000-4000-8000-000000000102' as import('@lody/shared').SessionId;
+
+  const runningData = createLoroSessionData({ sessionId: runningId, doc: new LoroDoc() });
+  const idleData = createLoroSessionData({ sessionId: idleId, doc: new LoroDoc() });
+  await runningData.commands.appendTurn({
+    id: 'turn-running-1',
+    role: 'assistant',
+    timestamp: '2027-01-01T00:00:00.000Z',
+    finished: false,
+    items: [],
+    fileDiff: [],
+  } as never);
+
+  const metas = new Map<string, Record<string, unknown>>([
+    [
+      getMachineRoomId(machineId as import('@lody/shared').MachineId),
+      {
+        id: machineId,
+        ownerUserId: userId,
+        protocolCapabilities: CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      },
+    ],
+    [
+      getSessionRoomId(runningId),
+      {
+        id: runningId,
+        machineId,
+        userId,
+        createdAt: '2027-01-01T00:00:00.000Z',
+        isArchived: false,
+        status: { type: 'running' },
+      },
+    ],
+    [
+      getSessionRoomId(idleId),
+      {
+        id: idleId,
+        machineId,
+        userId,
+        createdAt: '2027-01-01T00:00:00.000Z',
+        isArchived: false,
+        status: { type: 'idle' },
+      },
+    ],
+  ]);
+
+  const docStates = new Map<string, Record<string, unknown>>([
+    [runningId, {}],
+    [idleId, {}],
+  ]);
+
+  const repo = {
+    flush: async () => {},
+    getDocMeta: async (roomId: string) =>
+      metas.has(roomId) ? { meta: metas.get(roomId) } : undefined,
+    listDoc: async ({ prefix = '' }: { prefix?: string } = {}) =>
+      [...metas.entries()]
+        .filter(([k]) => k.startsWith(prefix))
+        .map(([docId, meta]) => ({ docId, meta })),
+    upsertDocMeta: async (roomId: string, patch: Record<string, unknown>) => {
+      metas.set(roomId, { ...(metas.get(roomId) ?? {}), ...patch });
+    },
+  } as unknown as import('../src/atoms/runtime').WorkspaceRuntime['repo'];
+
+  const runtime = {
+    accountId: userId,
+    workspaceId: workspaceId as import('@lody/shared').WorkspaceId,
+    workspaceSlug: 'lody',
+    contentMode: 'plaintext',
+    repo,
+    readSessionOperationTargets: (
+      id: import('@lody/shared').SessionId,
+      op: Parameters<typeof readSessionOperationTargets>[2]
+    ) => readSessionOperationTargets(repo, id, op),
+    ensureDocStream: async () => {},
+    releaseSessionStore: async () => {},
+    requestSessionCancelRpc: async () => undefined,
+    withSessionStore: async <T,>(
+      id: string,
+      fn: (store: Record<string, unknown>) => Promise<T> | T
+    ) => {
+      const state = docStates.get(id) ?? {};
+      docStates.set(id, state);
+      const sessionData = id === runningId ? runningData : idleData;
+      return fn({
+        sessionData,
+        getState: () => state,
+        setState: (updater: (draft: Record<string, unknown>) => void) => updater(state),
+        commit: async () => {},
+        waitUntilSynced: async () => {},
+      });
+    },
+    sendResources: {
+      withSessionStore: async <T,>(
+        id: string,
+        fn: (store: Record<string, unknown>) => Promise<T> | T
+      ) => runtime.withSessionStore(id as never, fn as never),
+    },
+    writer: {
+      modeForMachine: () => 'direct' as const,
+      modeForSession: async () => 'direct' as const,
+      upsertDocMeta: async (roomId: string, patch: Record<string, unknown>) => {
+        metas.set(roomId, { ...(metas.get(roomId) ?? {}), ...patch });
+      },
+      flockRowPut: async () => {},
+      flockRowDelete: async () => {},
+      deleteDoc: async (roomId: string) => {
+        metas.delete(roomId);
+      },
+    },
+  } as unknown as import('../src/atoms/runtime').WorkspaceRuntime;
+
+  const owner = new WorkspaceClientPlugins(workspaceId, 'client-only-cmd');
+  owner.setOnlineMachines([machineId]);
+  const reads = new WorkspacePluginReads(workspaceId);
+
+  let capturedLody: ReturnType<typeof useLody> | null = null;
+  let capturedNoPermLody: ReturnType<typeof useLody> | null = null;
+
+  const pulseLikePlugin = defineClientPlugin((lody) => {
+    lody.screens.add({
+      id: 'probe',
+      title: 'Probe',
+      Component: function Probe() {
+        capturedLody = useLody();
+        return <div data-testid="client-cmd-probe" />;
+      },
+    });
+  });
+  const noPermPlugin = defineClientPlugin((lody) => {
+    lody.screens.add({
+      id: 'probe',
+      title: 'NoPermProbe',
+      Component: function NoPermProbe() {
+        capturedNoPermLody = useLody();
+        return <div data-testid="noperm-cmd-probe" />;
+      },
+    });
+  });
+
+  const pulseLikeEntry: import('../src/plugins/client-host-provider').ClientCatalogInstallation = {
+    workspaceId,
+    machineId: 'm-local',
+    sourceKey: 'workspace',
+    pluginId: 'pulse-probe',
+    digest: 'builtin:pulse-probe:1',
+    enabled: true,
+    dev: {
+      workspaceId,
+      machineId: 'm-local',
+      owner: false,
+      manifest: {
+        id: 'pulse-probe',
+        title: 'Pulse Probe',
+        version: '0.1.0',
+        permissions: ['sessions.write'],
+      },
+    },
+    definition: pulseLikePlugin,
+    registry: (...args) => createWorkspacePluginRegistry(pulseLikeEntry, reads, owner)(...args),
+  };
+
+  const noPermEntry: import('../src/plugins/client-host-provider').ClientCatalogInstallation = {
+    workspaceId,
+    machineId: 'm-local',
+    sourceKey: 'workspace',
+    pluginId: 'noperm-probe',
+    digest: 'builtin:noperm-probe:1',
+    enabled: true,
+    dev: {
+      workspaceId,
+      machineId: 'm-local',
+      owner: false,
+      manifest: {
+        id: 'noperm-probe',
+        title: 'NoPerm Probe',
+        version: '0.1.0',
+      },
+    },
+    definition: noPermPlugin,
+    registry: (...args) => createWorkspacePluginRegistry(noPermEntry, reads, owner)(...args),
+  };
+
+  await owner.update([pulseLikeEntry, noPermEntry]);
+
+  const store = createStore();
+  store.set(userAtom, { id: userId, email: 'owner@lody.ai', name: 'Owner' } as never);
+  store.set(currentWorkspaceIdAtom, workspaceId as never);
+  store.set(currentWorkspaceSlugAtom, 'lody');
+  store.set(runtimeAtom, runtime);
+  store.set(machineMetaCacheAtom, {
+    [getMachineRoomId(machineId as import('@lody/shared').MachineId)]: metas.get(
+      getMachineRoomId(machineId as import('@lody/shared').MachineId)
+    ) as never,
+  });
+
+  const convexAuth = {
+    authSessionId: 'client-cmd-auth',
+    isAuthenticated: true,
+    isLoading: false,
+    isRecovering: false,
+    confirmedUnauthenticated: false,
+    claimAutomaticCommand: () => false,
+    requestAuthRecovery: () => {},
+  };
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+
+  try {
+    await act(async () => {
+      root.render(
+        <SettingsStoryProviders>
+          <AuthenticatedConvexContext.Provider value={convexAuth}>
+            <Provider store={store}>
+              <WorkspaceClientPluginsContext.Provider value={owner}>
+                <RoutedStory initialPath="/lody/p/pulse-probe/probe">
+                  <RoutedSurface
+                    workspaceId={workspaceId}
+                    pluginId="pulse-probe"
+                    kind="screen"
+                    id="probe"
+                    params={{}}
+                  />
+                  <RoutedSurface
+                    workspaceId={workspaceId}
+                    pluginId="noperm-probe"
+                    kind="screen"
+                    id="probe"
+                    params={{}}
+                  />
+                </RoutedStory>
+              </WorkspaceClientPluginsContext.Provider>
+            </Provider>
+          </AuthenticatedConvexContext.Provider>
+        </SettingsStoryProviders>
+      );
+    });
+
+    expect(capturedLody).not.toBeNull();
+    expect(capturedNoPermLody).not.toBeNull();
+    expect(() => owner.resolveMachine('pulse-probe', machineId)).toThrow(
+      /Extension unavailable on machine/
+    );
+
+    const runningRef = {
+      workspaceId,
+      machineId,
+      sessionId: runningId,
+    } as import('@lody/plugin-sdk').SessionRef;
+    const idleRef = {
+      workspaceId,
+      machineId,
+      sessionId: idleId,
+    } as import('@lody/plugin-sdk').SessionRef;
+
+    // Undeclared client permission is rejected even without a daemon machine half.
+    await expect(
+      capturedNoPermLody!.execute(idleRef, lodyCommands.sessionArchive)
+    ).rejects.toMatchObject({ code: 'forbidden' });
+
+    // Client-only extension with sessions.write stops and archives sessions across machines.
+    await act(async () => {
+      await capturedLody!.sessions.requestStop(runningRef);
+      await capturedLody!.sessions.requestArchive(idleRef);
+    });
+    expect(metas.get(getSessionRoomId(idleId))?.isArchived).toBe(true);
+    expect(
+      (docStates.get(runningId)?.cancelRequest as { turnId?: string } | undefined)?.turnId
+    ).toBe('turn-running-1');
+    expect(metas.get(getSessionRoomId(runningId))?.lastCanceledTurn).toEqual(expect.any(String));
+
+    // sessionCreate still strictly requires a daemon machine half declaring sessions.write.
+    await expect(
+      capturedLody!.sessions.create(
+        { workspaceId, machineId } as import('@lody/plugin-sdk').MachineRef,
+        { requestId: 'req-no-daemon', prompt: 'Hello' }
+      )
+    ).rejects.toMatchObject({ code: 'not_found' });
+  } finally {
+    runningData.dispose();
+    idleData.dispose();
+    await act(async () => root.unmount());
+    container.remove();
+    await owner.close();
+  }
+});
+
+it('renders notInstalled instead of wedging on resolving in PluginRoute when a screen slot does not exist after reconciliation', async () => {
+  const { PluginRoute } = await import('../src/plugins/plugin-route');
+  const { WorkspaceClientPlugins, WorkspaceClientPluginsContext } =
+    await import('../src/plugins/client-host-provider');
+  const { defineClientPlugin } = await import('@lody/plugin-sdk/client');
+  const { createWorkspacePluginRegistry } =
+    await import('../src/plugins/workspace-plugin-registry');
+  const { WorkspacePluginReads } = await import('../src/plugins/workspace-client');
+  const { developerModeEnabledAtom, internalExtensionsBetaEnabledAtom } =
+    await import('../src/atoms/settings');
+  const { RoutedStory } = await import('../src/stories/settings-story-shell');
+  const { createTestI18n, withTestI18n } = await import('./test-i18n');
+  const { Provider, createStore } = await import('jotai');
+
+  const workspaceId = 'ws-plugin-route-settled';
+  const owner = new WorkspaceClientPlugins(workspaceId, 'route-settled');
+  const reads = new WorkspacePluginReads(workspaceId);
+  const store = createStore();
+  store.set(developerModeEnabledAtom, true);
+  store.set(internalExtensionsBetaEnabledAtom, true);
+  const i18n = createTestI18n();
+
+  const entry: import('../src/plugins/client-host-provider').ClientCatalogInstallation = {
+    workspaceId,
+    machineId: 'm-1',
+    sourceKey: 'workspace',
+    pluginId: 'demo-app',
+    digest: 'v1',
+    enabled: true,
+    dev: {
+      workspaceId,
+      machineId: 'm-1',
+      owner: true,
+      manifest: { id: 'demo-app', title: 'Demo App', version: '1.0.0' },
+    },
+    definition: defineClientPlugin((lody) => {
+      lody.screens.add({
+        id: 'overview',
+        title: 'Overview',
+        Component: () => <div data-testid="demo-overview">Overview Ready</div>,
+      });
+    }),
+    registry: (...args) => createWorkspacePluginRegistry(entry, reads, owner)(...args),
+  };
+
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+
+  try {
+    // Before initial reconciliation (`revision === 0`), PluginRoute renders `plugins.route.resolving`.
+    await act(async () => {
+      root.render(
+        withTestI18n(
+          <Provider store={store}>
+            <WorkspaceClientPluginsContext.Provider value={owner}>
+              <RoutedStory initialPath="/acme/p/demo-app/missing">
+                <PluginRoute
+                  workspaceName="acme"
+                  pluginId="demo-app"
+                  kind="screen"
+                  id="missing"
+                  params={{}}
+                />
+              </RoutedStory>
+            </WorkspaceClientPluginsContext.Provider>
+          </Provider>,
+          i18n
+        )
+      );
+    });
+    expect(owner.snapshot()).toBe(0);
+    expect(container.querySelector('[role="status"]')?.textContent).toContain(
+      i18n.t('plugins.route.resolving')
+    );
+
+    // Once reconciliation settles (`revision > 0`), an unknown screen id renders `notInstalled` + Plugins link.
+    await act(async () => {
+      await owner.update([entry]);
+    });
+    expect(owner.snapshot()).toBeGreaterThan(0);
+    const statusText = container.querySelector('[role="status"]')?.textContent ?? '';
+    expect(statusText).toContain(i18n.t('plugins.route.notInstalled'));
+    expect(statusText).not.toContain(i18n.t('plugins.route.resolving'));
+    expect(container.querySelector('a[href="/acme/settings/plugins"]')).not.toBeNull();
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    await owner.close();
+  }
+});
+
+it('scopes InstaBox auto-wake state per manager machine and never wakes a suspended sandbox for unrelated local drafts', async () => {
+  const { WorkspaceClientPlugins } = await import('../src/plugins/client-host-provider');
+  const { builtinClientCatalog, setBuiltinClientPluginEnabled } =
+    await import('../src/plugins/builtins/catalog');
+  const { createWorkspacePluginRegistry } =
+    await import('../src/plugins/workspace-plugin-registry');
+  const { WorkspacePluginReads } = await import('../src/plugins/workspace-client');
+  const { PluginSidebar } = await import('../src/plugins/shell-surfaces');
+  const { clientPluginEvents } = await import('../src/plugins/client-events');
+  const { createTestI18n, withTestI18n } = await import('./test-i18n');
+
+  const workspace = 'ws-instabox-multimachine-wake';
+  setBuiltinClientPluginEnabled(workspace, 'instabox', true);
+  const owner = new WorkspaceClientPlugins(workspace, 'instabox-wake');
+  const reads = new WorkspacePluginReads(workspace);
+  const i18n = createTestI18n();
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  const wakeCalls: string[] = [];
+
+  vi.useFakeTimers();
+  try {
+    const builtins = builtinClientCatalog(workspace, 'm-manager-a', (entry) =>
+      createWorkspacePluginRegistry(entry, reads, owner)
+    );
+    const instaboxManifest = builtins.find((item) => item.pluginId === 'instabox')!.dev.manifest;
+
+    const managerAHalf = {
+      workspaceId: workspace,
+      sourceKey: 'machine:m-manager-a' as const,
+      machineId: 'm-manager-a',
+      pluginId: 'instabox',
+      digest: '',
+      enabled: true,
+      inspection: { preferences: {}, configured: ['apiKey'] },
+      machinePort: {
+        call: async (_method: string, descriptorId: string) => {
+          if (descriptorId === 'ensureAwake') {
+            wakeCalls.push('m-manager-a');
+            return {
+              configured: true,
+              sandbox: { sandboxId: 'sbx_a', name: 'alpha', state: 'resuming' },
+            };
+          }
+          return {
+            configured: true,
+            sandbox: { sandboxId: 'sbx_a', name: 'alpha', state: 'suspended' },
+          };
+        },
+      },
+      dev: {
+        workspaceId: workspace,
+        machineId: 'm-manager-a',
+        owner: true,
+        manifest: instaboxManifest,
+      },
+      registry: () => ({}) as never,
+    };
+
+    const managerBHalf = {
+      ...managerAHalf,
+      sourceKey: 'machine:m-manager-b' as const,
+      machineId: 'm-manager-b',
+      machinePort: {
+        call: async (_method: string, descriptorId: string) => {
+          if (descriptorId === 'ensureAwake') {
+            wakeCalls.push('m-manager-b');
+          }
+          return { configured: true, sandbox: null };
+        },
+      },
+      dev: {
+        ...managerAHalf.dev,
+        machineId: 'm-manager-b',
+      },
+    };
+
+    owner.setOnlineMachines(['m-manager-a', 'm-manager-b', 'local-mac']);
+    await owner.update([...builtins, managerAHalf as never, managerBHalf as never]);
+    reads.publish({
+      machines: [
+        {
+          machine: { workspaceId: workspace, machineId: 'm-manager-a' } as never,
+          name: 'Host A',
+          presence: 'online',
+          agentConfigs: [],
+        },
+        {
+          machine: { workspaceId: workspace, machineId: 'm-manager-b' } as never,
+          name: 'Host B',
+          presence: 'online',
+          agentConfigs: [],
+        },
+        {
+          machine: { workspaceId: workspace, machineId: 'box-1' } as never,
+          name: 'instabox-alpha',
+          presence: 'offline',
+          agentConfigs: [],
+        },
+        {
+          machine: { workspaceId: workspace, machineId: 'local-mac' } as never,
+          name: 'MacBook Local',
+          presence: 'online',
+          agentConfigs: [],
+        },
+      ],
+      plugins: [
+        {
+          pluginId: 'instabox',
+          title: 'InstaBox sandboxes',
+          version: '0.1.2',
+          enabled: true,
+          state: 'running',
+          clientDigest: '',
+          machine: { workspaceId: workspace, machineId: 'm-manager-a' } as never,
+        },
+        {
+          pluginId: 'instabox',
+          title: 'InstaBox sandboxes',
+          version: '0.1.2',
+          enabled: true,
+          state: 'running',
+          clientDigest: '',
+          machine: { workspaceId: workspace, machineId: 'm-manager-b' } as never,
+        },
+      ],
+    });
+
+    await act(async () => {
+      root.render(
+        withTestI18n(
+          <PluginSidebar workspaceId={workspace}>
+            <div />
+          </PluginSidebar>,
+          i18n
+        )
+      );
+    });
+    for (let i = 0; i < 4; i += 1) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+    expect(container.textContent).toContain('Suspended');
+
+    // Typing a draft (and even submitting) on an unrelated local machine must NOT wake Machine A's sandbox,
+    // even though Machine B also enabled InstaBox with no sandbox (`sandbox === null`).
+    await act(async () => {
+      clientPluginEvents.publish('ui.composer.draft', {
+        workspace: { workspaceId: workspace } as never,
+        session: {
+          workspaceId: workspace,
+          machineId: 'local-mac',
+          sessionId: 'sess-local',
+        } as never,
+        hasText: true,
+      });
+      await vi.advanceTimersByTimeAsync(2_600);
+    });
+    expect(wakeCalls).toEqual([]);
+
+    await act(async () => {
+      clientPluginEvents.publish('ui.message.submitted', {
+        workspace: { workspaceId: workspace } as never,
+        session: {
+          workspaceId: workspace,
+          machineId: 'local-mac',
+          sessionId: 'sess-local',
+        } as never,
+      });
+      await Promise.resolve();
+    });
+    expect(wakeCalls).toEqual([]);
+
+    // Typing a draft on `'box-1'` (Machine A's paired sandbox) DOES wake Machine A's sandbox.
+    await act(async () => {
+      clientPluginEvents.publish('ui.composer.draft', {
+        workspace: { workspaceId: workspace } as never,
+        session: {
+          workspaceId: workspace,
+          machineId: 'box-1',
+          sessionId: 'sess-sandbox',
+        } as never,
+        hasText: true,
+      });
+      await vi.advanceTimersByTimeAsync(2_600);
+    });
+    expect(wakeCalls).toEqual(['m-manager-a']);
+  } finally {
+    vi.useRealTimers();
+    setBuiltinClientPluginEnabled(workspace, 'instabox', false);
+    await act(async () => root.unmount());
+    container.remove();
+    await owner.close();
+  }
+});
+
+it('preserves child-tab ?tab=<childId> in panel navigation, opens desktop plugin settings without clobbering the active screen, and renders workspace-builtin own tools across machines', async () => {
+  const { z } = await import('zod');
+  const { defineTool } = await import('@lody/plugin-sdk');
+  const { getSessionRoomId } = await import('@lody/shared');
+  const { sessionMetaCacheAtom } = await import('../src/atoms/doc-meta');
+  const { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } =
+    await import('../src/atoms/workspace-context');
+  const {
+    settingsActiveTabAtom,
+    settingsDialogOpenAtom,
+    settingsPluginTargetAtom,
+  } = await import('../src/atoms/settings');
+  const { ForceDesktopLayoutProvider } = await import('../src/hooks/use-mobile');
+  const { SettingsStoryProviders } = await import('../src/stories/settings-story-shell');
+  const { AuthenticatedConvexContext } = await import('../src/hooks/use-authenticated-convex');
+  const { usePluginNavigation } = await import('../src/plugins/routed-navigation');
+  const { useWorkspaceNavigation } = await import('../src/plugins/workspace-navigation');
+  const {
+    createMemoryHistory,
+    createRootRoute,
+    createRoute,
+    createRouter,
+    Outlet,
+    RouterProvider,
+  } = await import('@tanstack/react-router');
+  const { Provider, createStore } = await import('jotai');
+
+  // 1. Workspace built-in `tools.render` (`kind === 'own'`, `sourceKey === 'workspace'`) matches sessions on ANY machine in the workspace.
+  const scope = new AbortController();
+  const toolDef = defineTool('upsert_card', {
+    title: 'Upsert triage card',
+    description: 'Upsert triage card',
+    input: z.object({ title: z.string() }),
+    output: z.object({ ok: z.boolean() }),
+  });
+  const { tools } = createTranscriptSurfaces(
+    {
+      workspaceId: 'ws-nav',
+      sourceKey: 'workspace',
+      dev: { machineId: 'm-origin' },
+      pluginId: 'feedback-triage',
+      digest: 'v1',
+    } as Parameters<typeof createTranscriptSurfaces>[0],
+    scope.signal,
+    { useLody: () => ({ drafts: {} }) } as Parameters<typeof createTranscriptSurfaces>[2]
+  );
+  tools.render(toolDef, ({ input }) => <div data-testid="triage-tool">{input.title}</div>);
+
+  const toolContainer = document.createElement('div');
+  const toolRoot = createRoot(toolContainer);
+
+  // 2. Child-tab panel navigation + desktop `openSettings` overlay state without route clobbering.
+  const store = createStore();
+  store.set(currentWorkspaceIdAtom, 'ws-nav' as never);
+  store.set(currentWorkspaceSlugAtom, 'acme');
+  store.set(sessionMetaCacheAtom, {
+    [getSessionRoomId('sess-root' as never)]: {
+      id: 'sess-root',
+      machineId: 'm-other',
+      createdAt: '2027-01-01T00:00:00.000Z',
+    } as never,
+    [getSessionRoomId('sess-child-tab' as never)]: {
+      id: 'sess-child-tab',
+      parentSessionId: 'sess-root',
+      machineId: 'm-other',
+      createdAt: '2027-01-01T00:01:00.000Z',
+    } as never,
+  });
+
+  let routePlugin: ReturnType<typeof usePluginNavigation> | null = null;
+  let workspaceNav: ReturnType<typeof useWorkspaceNavigation> | null = null;
+
+  const rootRoute = createRootRoute({ component: () => <Outlet /> });
+  const workspaceRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: '$workspaceName',
+    component: () => <Outlet />,
+  });
+  const deckRoute = createRoute({
+    getParentRoute: () => workspaceRoute,
+    path: 'p/$pluginId/$screenId',
+    component: function DeckProbe() {
+      routePlugin = usePluginNavigation();
+      workspaceNav = useWorkspaceNavigation('ws-nav', 'm-origin', scope.signal, 'workspace');
+      return <div data-testid="deck-probe" />;
+    },
+  });
+  const sessionRoute = createRoute({
+    getParentRoute: () => workspaceRoute,
+    path: 'sessions/$sessionId',
+    component: () => <div data-testid="session-route" />,
+  });
+  const routeTree = rootRoute.addChildren([
+    workspaceRoute.addChildren([deckRoute, sessionRoute]),
+  ]);
+  const history = createMemoryHistory({
+    initialEntries: ['/acme/p/feedback-triage/deck'],
+  });
+  const router = createRouter({ routeTree, history });
+  const navContainer = document.body.appendChild(document.createElement('div'));
+  const navRoot = createRoot(navContainer);
+
+  try {
+    act(() =>
+      toolRoot.render(
+        <TranscriptTool
+          target={{
+            session: {
+              workspaceId: 'ws-nav',
+              machineId: 'm-remote-box',
+              sessionId: 'sess-remote',
+            } as never,
+          }}
+          call={{
+            toolCallId: 'tc-1',
+            toolName: 'plugin__feedback-triage__upsert_card',
+            acpKind: 'other',
+            title: 'Upsert card',
+            status: 'completed',
+            rawInput: { title: 'Crash on cold open' },
+            rawOutput: { ok: true },
+            locations: [],
+          }}
+          raw={<pre>raw fallback</pre>}
+        />
+      )
+    );
+    expect(toolContainer.querySelector('[data-testid="triage-tool"]')?.textContent).toBe(
+      'Crash on cold open'
+    );
+
+    await act(async () => {
+      navRoot.render(
+        <SettingsStoryProviders>
+          <AuthenticatedConvexContext.Provider
+            value={{
+              authSessionId: 'nav-auth',
+              isAuthenticated: true,
+              isLoading: false,
+              isRecovering: false,
+              confirmedUnauthenticated: false,
+              claimAutomaticCommand: () => false,
+              requestAuthRecovery: () => {},
+            }}
+          >
+            <ForceDesktopLayoutProvider>
+              <Provider store={store}>
+                <RouterProvider router={router} />
+              </Provider>
+            </ForceDesktopLayoutProvider>
+          </AuthenticatedConvexContext.Provider>
+        </SettingsStoryProviders>
+      );
+      await router.load();
+    });
+
+    // Desktop openSettings opens the modal on Plugins -> feedback-triage WITHOUT leaving /p/feedback-triage/deck.
+    act(() => {
+      workspaceNav!.openSettings('feedback-triage', 'preferences');
+    });
+    expect(router.state.location.pathname).toBe('/acme/p/feedback-triage/deck');
+    expect(store.get(settingsDialogOpenAtom)).toBe(true);
+    expect(store.get(settingsActiveTabAtom)).toBe('plugins');
+    expect(store.get(settingsPluginTargetAtom)).toEqual({
+      pluginId: 'feedback-triage',
+      page: 'preferences',
+    });
+
+    // Opening a session panel on a child tab navigates to `/sessions/<parentId>?tab=<childId>&panel=...`.
+    await act(async () => {
+      routePlugin!(
+        'pulse',
+        'trace',
+        'panel',
+        {},
+        { machineId: 'm-other', sessionId: 'sess-child-tab' }
+      );
+      await router.load();
+    });
+    expect(router.state.location.pathname).toBe('/acme/sessions/sess-root');
+    const search = new URLSearchParams(router.state.location.searchStr);
+    expect(search.get('tab')).toBe('sess-child-tab');
+    expect(search.get('panel')).toBe('pulse:trace');
+  } finally {
+    scope.abort();
+    await act(async () => {
+      toolRoot.unmount();
+      navRoot.unmount();
+    });
+    navContainer.remove();
+  }
+});

@@ -59,7 +59,7 @@ import {
 import { CompactRow, CompactSection, SettingsEmptyList } from './compact-layout';
 import { Field, FormMessage } from './form-primitives';
 import { MachineSettingsLink } from './machine-settings-link';
-import { SettingsPageLead, useSettingsPane } from './settings-page-header';
+import { SettingsPageBreadcrumb, SettingsPageLead, useSettingsPane } from './settings-page-header';
 import {
   SETTINGS_EDITOR_DIALOG_WIDTH,
   settingsEditorDialogStyles,
@@ -2038,6 +2038,7 @@ function MachinePluginInspectorSection({
 function PluginDetailBody({
   row,
   page,
+  workspacePages = true,
   initialForm,
   inDialog = false,
   onToggleHost,
@@ -2045,6 +2046,7 @@ function PluginDetailBody({
 }: {
   row: ResolvedPluginRow;
   page?: string;
+  workspacePages?: boolean;
   initialForm?: 'enable' | 'configure';
   inDialog?: boolean;
   onToggleHost: (nextChecked: boolean) => void;
@@ -2157,7 +2159,12 @@ function PluginDetailBody({
       ) : null}
 
       {entry.enabled ? (
-        <PluginInstallationSettings entry={entry} page={page} hideSingleTitle={inDialog} />
+        <PluginInstallationSettings
+          entry={entry}
+          page={page}
+          workspacePages={workspacePages}
+          hideSingleTitle={inDialog}
+        />
       ) : null}
 
       {entry.workflowApproval ? (
@@ -2195,7 +2202,12 @@ function PluginDetailBody({
   );
 }
 
-type PluginsSettingsProps = { pluginId?: string; page?: string; machineId?: string };
+type PluginsSettingsProps = {
+  pluginId?: string;
+  page?: string;
+  machineId?: string;
+  onBack?: () => void;
+};
 export function PluginsSettings(props: PluginsSettingsProps = {}) {
   const owner = useWorkspaceClientPlugins();
   if (!owner) return null;
@@ -2206,6 +2218,7 @@ function WorkspacePluginsSettings({
   pluginId,
   page,
   machineId,
+  onBack,
   owner,
 }: PluginsSettingsProps & { owner: NonNullable<ReturnType<typeof useWorkspaceClientPlugins>> }) {
   const { t } = useTranslation();
@@ -2330,11 +2343,18 @@ function WorkspacePluginsSettings({
   if (pluginId) {
     return (
       <div {...stylex.props(styles.pageStack)}>
+        {onBack ? (
+          <SettingsPageBreadcrumb label={rows[0]?.manifest.title ?? pluginId} onBack={onBack} />
+        ) : null}
         {rows.map((row) => (
           <PluginDetailBody
             key={row.selectionId}
             row={row}
             page={page}
+            workspacePages={
+              row.entry.sourceKey === 'workspace' ||
+              !rows.some((r) => r.entry.sourceKey === 'workspace' && r.entry.enabled)
+            }
             onToggleHost={(next) => handleHostToggle(row, next)}
             toggleBusy={Boolean(busyIds[row.selectionId])}
           />

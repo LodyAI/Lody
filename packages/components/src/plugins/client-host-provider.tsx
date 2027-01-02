@@ -90,6 +90,16 @@ export class WorkspaceClientPlugins {
   installations() {
     return [...this.catalog];
   }
+  hasActiveInstallation(sourceKey: string, pluginId: string, digest: string): boolean {
+    return (
+      !this.disposed &&
+      !pluginSafeMode() &&
+      this.catalog.some(
+        (i) =>
+          i.enabled && i.sourceKey === sourceKey && i.pluginId === pluginId && i.digest === digest
+      )
+    );
+  }
   async setClientPluginEnabled(pluginId: string, enabled: boolean) {
     if (this.disposed || pluginSafeMode()) throw Error('Extension control unavailable');
     setBuiltinClientPluginEnabled(this.workspaceId, pluginId, enabled);
@@ -193,7 +203,7 @@ export class WorkspaceClientPlugins {
         if (
           this.disposed ||
           pluginSafeMode() ||
-          !this.catalog.includes(entry) ||
+          !this.hasActiveInstallation(entry.sourceKey, entry.pluginId, entry.digest) ||
           !this.projectWriter
         )
           throw Error('Project configuration unavailable');
@@ -202,15 +212,16 @@ export class WorkspaceClientPlugins {
     }
     const previous = this.catalog;
     this.catalog = next;
-    await Promise.all([
+    const tasks = [
       ...previous
         .filter(
           (entry) =>
             !next.some((n) => n.pluginId === entry.pluginId && n.sourceKey === entry.sourceKey)
         )
-        .map((entry) => this.host.reconcile(entry, null)),
-      ...next.map((entry) =>
-        this.host.reconcile(
+        .map((entry) => ({ entry, promise: this.host.reconcile(entry, null) })),
+      ...next.map((entry) => ({
+        entry,
+        promise: this.host.reconcile(
           entry,
           entry.enabled && (entry.definition || entry.sourceKey === 'workspace')
             ? {
@@ -228,10 +239,20 @@ export class WorkspaceClientPlugins {
                 ),
               }
             : null
-        )
-      ),
-    ]);
-    this.publish();
+        ),
+      })),
+    ];
+    const results = await Promise.allSettled(tasks.map((task) => task.promise));
+    results.forEach((result, index) => {
+      if (result.status === 'rejected') {
+        clientDiagnostics.report(
+          tasks[index]!.entry,
+          'registration_failed',
+          String(result.reason)
+        );
+      }
+    });
+    if (!this.disposed) this.publish();
   }
   async close() {
     this.disposed = true;

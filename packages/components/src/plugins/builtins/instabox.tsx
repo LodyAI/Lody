@@ -293,21 +293,14 @@ function formatTemplateHelper(template: InstaboxTemplate | undefined): string | 
   return template.description ?? (spec || null);
 }
 
-/**
- * What the status chip last read for the sandbox this extension owns. Event
- * handlers are not render contexts, so the wake path reads this snapshot instead
- * of calling a hook.
- */
-let managerSnapshot: { machine: MachineRef; state: InstaboxSandboxState } | null = null;
-
-/**
- * The Lody machine that is this sandbox. InstaBox sets the guest hostname to
- * `instabox-<name>` (or `<name>`), and the Lody daemon registers under its
- * hostname, so matching either maps the sandbox to its Lody machine.
- */
-let sandboxMachineId: string | null = null;
-let sandboxMachinePresence: 'online' | 'offline' | 'unknown' | null = null;
-let wakeInFlight: Promise<void> | null = null;
+type InstaboxManagerEntry = {
+  manager: MachineRef;
+  state: InstaboxSandboxState;
+  sandboxMachineId: string | null;
+  sandboxMachinePresence: 'online' | 'offline' | 'unknown' | null;
+  wakeInFlight: Promise<unknown> | null;
+};
+type InstaboxManagerMap = Map<string, InstaboxManagerEntry>;
 
 /** Resolves the sandbox's Lody machine from the machines the workspace lists. */
 function sandboxMachineFor<T extends { name: string }>(
@@ -330,7 +323,6 @@ function sandboxMachineFor<T extends { name: string }>(
  * Session, or typing a word and deleting it, must not start a sandbox.
  */
 const DRAFT_SETTLE_MS = 2_500;
-let draftSettleTimer: ReturnType<typeof setTimeout> | null = null;
 
 const BOOTING_STATES: ReadonlySet<InstaboxSandboxState> = new Set([
   'starting',
@@ -338,37 +330,39 @@ const BOOTING_STATES: ReadonlySet<InstaboxSandboxState> = new Set([
   'creating',
 ]);
 
-function cancelDraftSettle(): void {
-  if (draftSettleTimer !== null) clearTimeout(draftSettleTimer);
-  draftSettleTimer = null;
-}
-
-function wakeIfAsleep(lody: ClientPluginRegistry, targetMachineId?: string): void {
-  const snapshot = managerSnapshot;
-  if (!snapshot) return;
-  if (targetMachineId === snapshot.machine.machineId) return;
-  if (sandboxMachineId && targetMachineId && targetMachineId !== sandboxMachineId) return;
-  // Skip only while a boot is already in progress, or when both InstaBox state and live
-  // Lody presence confirm the sandbox is awake. InstaBox auto-suspends silently on idle, so
-  // a stale cached `running` state with an offline Lody machine must still trigger a wake.
-  if (BOOTING_STATES.has(snapshot.state)) return;
-  if (snapshot.state === 'running' && sandboxMachinePresence === 'online') return;
-  if (wakeInFlight) return;
-  const targetHost = snapshot.machine;
-  const pending = lody
-    .mutate(targetHost, ensureAwakeDescriptor, {})
-    .then((result) => {
-      if (managerSnapshot?.machine.machineId === targetHost.machineId) {
-        managerSnapshot = { machine: targetHost, state: result.sandbox.state };
-      }
-    })
-    .catch((error: unknown) => {
-      console.warn('[instabox] sandbox wake failed', error);
-    })
-    .finally(() => {
-      if (wakeInFlight === pending) wakeInFlight = null;
-    });
-  wakeInFlight = pending;
+function wakeIfAsleep(
+  lody: ClientPluginRegistry,
+  managers: InstaboxManagerMap,
+  sessionMachineId?: string
+): void {
+  if (!sessionMachineId) return;
+  for (const [key, entry] of managers.entries()) {
+    if (entry.sandboxMachineId === null || entry.sandboxMachineId !== sessionMachineId) continue;
+    if (entry.manager.machineId === sessionMachineId) continue;
+    // Skip only while a boot is already in progress, or when both InstaBox state and live
+    // Lody presence confirm the sandbox is awake. InstaBox auto-suspends silently on idle, so
+    // a stale cached `running` state with an offline Lody machine must still trigger a wake.
+    if (BOOTING_STATES.has(entry.state)) continue;
+    if (entry.state === 'running' && entry.sandboxMachinePresence === 'online') continue;
+    if (entry.wakeInFlight) continue;
+    const targetHost = entry.manager;
+    const pending = lody
+      .mutate(targetHost, ensureAwakeDescriptor, {})
+      .then((result) => {
+        const current = managers.get(key);
+        if (current && current.manager.machineId === targetHost.machineId) {
+          current.state = result.sandbox.state;
+        }
+      })
+      .catch((error: unknown) => {
+        console.warn('[instabox] sandbox wake failed', error);
+      })
+      .finally(() => {
+        const current = managers.get(key);
+        if (current?.wakeInFlight === pending) current.wakeInFlight = null;
+      });
+    entry.wakeInFlight = pending;
+  }
 }
 
 function InstaboxSettingsPage({ workspace }: Omit<MachineSettingsProps, 'machine'>) {
@@ -1146,9 +1140,11 @@ function InstaboxMachinePanel({
 function InstaboxStatusChip({
   machine,
   workspace,
+  managers,
 }: {
   machine: MachineRef;
   workspace: SidebarItemProps['workspace'];
+  managers: InstaboxManagerMap;
 }) {
   const { t } = useTranslation();
   const status = useQuery(machine, statusDescriptor, {});
@@ -1158,13 +1154,7 @@ function InstaboxStatusChip({
   const refreshedOfflineForSandboxRef = useRef<string | null>(null);
   const sandbox = status.status === 'ready' ? status.data.sandbox : null;
   const state = sandbox?.state;
-  useEffect(() => {
-    if (!sandbox || !state) return;
-    managerSnapshot = { machine, state };
-    return () => {
-      if (managerSnapshot?.machine.machineId === machine.machineId) managerSnapshot = null;
-    };
-  }, [machine, sandbox, state]);
+  const managerKey = `${workspace.workspaceId}:${machine.machineId}`;
   const sandboxMachine = useMemo(
     () =>
       sandbox && machines.status === 'ready'
@@ -1173,20 +1163,25 @@ function InstaboxStatusChip({
     [machines, sandbox]
   );
   useEffect(() => {
-    if (!sandbox) {
-      sandboxMachineId = null;
-      sandboxMachinePresence = null;
+    if (!sandbox || !state) {
+      managers.delete(managerKey);
       return;
     }
-    sandboxMachineId = sandboxMachine?.machine.machineId ?? null;
-    sandboxMachinePresence = sandboxMachine?.presence ?? null;
-    return () => {
-      if (sandboxMachineId === (sandboxMachine?.machine.machineId ?? null)) {
-        sandboxMachineId = null;
-        sandboxMachinePresence = null;
-      }
-    };
-  }, [sandbox, sandboxMachine]);
+    const existing = managers.get(managerKey);
+    managers.set(managerKey, {
+      manager: machine,
+      state,
+      sandboxMachineId: sandboxMachine?.machine.machineId ?? null,
+      sandboxMachinePresence: sandboxMachine?.presence ?? null,
+      wakeInFlight: existing?.wakeInFlight ?? null,
+    });
+  }, [machine, managerKey, managers, sandbox, sandboxMachine, state]);
+  useEffect(
+    () => () => {
+      managers.delete(managerKey);
+    },
+    [managerKey, managers]
+  );
 
   // Refresh once (read-only GET) when a previously online sandbox daemon drops offline while
   // cached status still says `running`, so idle auto-suspend is reflected without polling.
@@ -1221,33 +1216,52 @@ function InstaboxStatusChip({
  * Every machine that enabled the extension is a candidate: the sandbox belongs to one
  * daemon, and a chip for a machine that owns none renders nothing.
  */
-function InstaboxStatusBarItem({ workspace }: SidebarItemProps) {
+function InstaboxStatusBarItem({
+  workspace,
+  managers,
+}: Pick<SidebarItemProps, 'workspace'> & { managers: InstaboxManagerMap }) {
   const installed = useLodyQuery(workspace, lodyQueries.plugins);
   if (installed.status !== 'ready') return null;
   const targets = pluginMachineInstallations('instabox', installed.data.items).enabled;
   return (
     <>
       {[...targets.values()].map((machine) => (
-        <InstaboxStatusChip key={machine.machineId} machine={machine} workspace={workspace} />
+        <InstaboxStatusChip
+          key={machine.machineId}
+          machine={machine}
+          workspace={workspace}
+          managers={managers}
+        />
       ))}
     </>
   );
 }
 
 export default defineClientPlugin((lody) => {
+  const managers: InstaboxManagerMap = new Map();
+  let draftSettleTimer: ReturnType<typeof setTimeout> | null = null;
+  let draftSettleMachineId: string | null = null;
+  const cancelDraftSettle = () => {
+    if (draftSettleTimer !== null) clearTimeout(draftSettleTimer);
+    draftSettleTimer = null;
+    draftSettleMachineId = null;
+  };
   lody.events.on('ui.message.submitted', ({ session }) => {
     cancelDraftSettle();
-    wakeIfAsleep(lody, session.machineId);
+    wakeIfAsleep(lody, managers, session.machineId);
   });
   lody.events.on('ui.composer.draft', ({ session, hasText }) => {
     if (!hasText) {
       cancelDraftSettle();
       return;
     }
-    if (draftSettleTimer !== null) return;
+    if (draftSettleTimer !== null && draftSettleMachineId === session.machineId) return;
+    cancelDraftSettle();
+    draftSettleMachineId = session.machineId;
     draftSettleTimer = setTimeout(() => {
       draftSettleTimer = null;
-      wakeIfAsleep(lody, session.machineId);
+      draftSettleMachineId = null;
+      wakeIfAsleep(lody, managers, session.machineId);
     }, DRAFT_SETTLE_MS);
   });
   lody.settings.pages.add({
@@ -1256,12 +1270,14 @@ export default defineClientPlugin((lody) => {
     binding: 'workspace',
     Component: InstaboxSettingsPage,
   });
-  lody.statusBar.items.add({ id: 'instabox-status', Component: InstaboxStatusBarItem });
+  lody.statusBar.items.add({
+    id: 'instabox-status',
+    Component: ({ workspace }) => (
+      <InstaboxStatusBarItem workspace={workspace} managers={managers} />
+    ),
+  });
   return () => {
     cancelDraftSettle();
-    managerSnapshot = null;
-    sandboxMachineId = null;
-    sandboxMachinePresence = null;
-    wakeInFlight = null;
+    managers.clear();
   };
 });

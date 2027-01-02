@@ -1218,7 +1218,15 @@ export function PulseScreen({ workspace, activeSession, params }: ScreenProps) {
                                 <Button
                                   size="mini"
                                   variant="secondary"
-                                  onClick={() => void lody.sessions.requestArchive(s.session)}
+                                  onClick={() =>
+                                    void lody.sessions
+                                      .requestArchive(s.session)
+                                      .catch((err) =>
+                                        lody.ui.toast(
+                                          err instanceof Error ? err.message : String(err)
+                                        )
+                                      )
+                                  }
                                 >
                                   {copy.diagnostics.archiveWorktree}
                                 </Button>
@@ -1270,7 +1278,13 @@ export function PulseScreen({ workspace, activeSession, params }: ScreenProps) {
                           copy={copy}
                           onOpen={(s) => lody.sessions.open(s.session)}
                           onInspectTrace={inspectSessionTrace}
-                          onStop={(s) => void lody.sessions.requestStop(s.session)}
+                          onStop={(s) =>
+                            void lody.sessions
+                              .requestStop(s.session)
+                              .catch((err) =>
+                                lody.ui.toast(err instanceof Error ? err.message : String(err))
+                              )
+                          }
                         />
                       </div>
                     ))}

@@ -37,8 +37,10 @@ function EnabledPluginRoute(p: PluginRouteProps) {
           ? 'disabled'
           : entry.sourceKey !== 'workspace' && !owner.machineOnline(entry.dev.machineId)
             ? 'source_offline'
-            : 'resolving';
-  const fallback = (
+            : 'ready';
+  const renderFallback = (
+    status: 'safe_mode' | 'resolving' | 'not_installed' | 'disabled' | 'source_offline'
+  ) => (
     <section role="status">
       {t(
         (
@@ -49,16 +51,16 @@ function EnabledPluginRoute(p: PluginRouteProps) {
             disabled: 'plugins.route.disabled',
             source_offline: 'plugins.route.sourceOffline',
           } as const
-        )[state]
+        )[status]
       )}
-      {(state === 'disabled' || state === 'not_installed') && (
+      {(status === 'disabled' || status === 'not_installed') && (
         <Link to="/$workspaceName/settings/plugins" params={{ workspaceName: p.workspaceName }}>
           {t('settings.plugins.title', 'Plugins')}
         </Link>
       )}
     </section>
   );
-  if (!owner || state !== 'resolving') return fallback;
+  if (!owner || state !== 'ready') return renderFallback(state === 'ready' ? 'resolving' : state);
   return (
     <RoutedSurface
       {...p}
@@ -75,7 +77,7 @@ function EnabledPluginRoute(p: PluginRouteProps) {
             }
           : {})
       }
-      fallback={fallback}
+      fallback={renderFallback('not_installed')}
     />
   );
 }

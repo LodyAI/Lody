@@ -248,6 +248,7 @@ export function builtinClientCatalog(
           'Local execution trace waterfalls, live delegation fleet view, and weekly setup diagnostics.',
         author: { name: 'Lody', official: true },
         stage: 'beta',
+        permissions: ['sessions.write'],
       },
       { definition: pulse }
     ),

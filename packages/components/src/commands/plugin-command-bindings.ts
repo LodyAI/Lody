@@ -25,7 +25,11 @@ export function usePluginCommandBindings(
   resolveMachine: (
     machineId: string
   ) => import('../plugins/client-host-provider').ClientCatalogInstallation,
-  pluginId?: string
+  pluginId?: string,
+  caller?: {
+    sourceKey: import('../plugins/client-host-provider').ClientCatalogInstallation['sourceKey'];
+    isActive: () => boolean;
+  }
 ): Pick<LodyClient, 'execute'> & Pick<ClientHostBindings, 'useLodyCommand'> {
   const { executePluginSessionCommand } = useSessionActions();
   const ensureCloudMachineAwake = useEnsureCloudMachineAwake();
@@ -38,12 +42,16 @@ export function usePluginCommandBindings(
     if (target.workspaceId !== workspaceId)
       throw Object.assign(Error('Workspace mismatch'), { code: 'forbidden' });
     const machineId = 'machineId' in target ? target.machineId : originMachineId;
-    const destination = resolveMachine(machineId);
+    const needsMachineInstallation =
+      command.id === 'sessionCreate' || caller?.sourceKey !== 'workspace';
+    const destination = needsMachineInstallation ? resolveMachine(machineId) : undefined;
     const stillCurrent = () => {
       signal.throwIfAborted();
-      if (resolveMachine(machineId).digest !== destination.digest)
+      if (caller && !caller.isActive()) throw Error('Target plugin changed');
+      if (destination && resolveMachine(machineId).digest !== destination.digest)
         throw Error('Target plugin changed');
     };
+    stillCurrent();
     const permission =
       command.id === 'sessionRespondInteraction'
         ? 'sessions.approve'
@@ -60,7 +68,7 @@ export function usePluginCommandBindings(
     if (
       permission &&
       (!permissions.includes(permission) ||
-        !destination.dev.manifest.permissions?.includes(permission))
+        (destination && !destination.dev.manifest.permissions?.includes(permission)))
     )
       throw Object.assign(Error('Undeclared plugin permission'), { code: 'forbidden' });
     if (command.id === 'projectSetAnnotation') {
@@ -138,7 +146,7 @@ export function usePluginCommandBindings(
         workspaceId,
         machineId,
         signal,
-        destination.reserveSession,
+        destination?.reserveSession,
         check
       )(target, args[0] as CreateSessionRequest)) as never;
     }
