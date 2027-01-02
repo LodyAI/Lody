@@ -23,6 +23,7 @@ hyper-util.workspace = true
 lody-core.workspace = true
 lody-ports.workspace = true
 lody-telemetry.workspace = true
+lody-task-scope.workspace = true
 loro.workspace = true
 loro-e2ee.workspace = true
 loro-e2ee-core.workspace = true

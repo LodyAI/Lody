@@ -457,10 +457,10 @@ impl DesktopWindow {
         F: Future<Output = ()> + Send + 'static,
     {
         let cancel = guard.token().clone();
-        drop(tokio::spawn(async move {
+        lody_task_scope::spawn_named("desktop_workspace.observation", async move {
             let _guard = guard;
             cancel.run_until_cancelled(task).await;
-        }));
+        });
     }
 
     /// Like [`Self::spawn_observation`], but checks `allowed` again whenever workspace access

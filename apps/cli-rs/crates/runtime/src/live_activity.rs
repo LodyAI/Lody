@@ -665,7 +665,7 @@ impl LiveActivitySyncCoordinator {
             return;
         }
         let this = Arc::clone(self);
-        tokio::spawn(async move {
+        lody_task_scope::spawn_named("runtime.live_activity_sync", async move {
             drop(this.sync(&workspace_id, &user_id, urgent).await);
         });
     }
@@ -813,15 +813,18 @@ impl LiveActivitySyncCoordinator {
                                 let this = Arc::clone(self);
                                 let ws = workspace_id.clone();
                                 let uid = user_id.to_string();
-                                tokio::spawn(async move {
-                                    if remaining_ms > 0 {
-                                        tokio::time::sleep(std::time::Duration::from_millis(
-                                            remaining_ms,
-                                        ))
-                                        .await;
-                                    }
-                                    this.run_scheduled_flush(&ws, &uid).await;
-                                });
+                                lody_task_scope::spawn_named(
+                                    "runtime.live_activity_delayed_sync",
+                                    async move {
+                                        if remaining_ms > 0 {
+                                            tokio::time::sleep(std::time::Duration::from_millis(
+                                                remaining_ms,
+                                            ))
+                                            .await;
+                                        }
+                                        this.run_scheduled_flush(&ws, &uid).await;
+                                    },
+                                );
                             }
                             rx.await
                                 .unwrap_or_else(|_| LiveActivitySyncResult::not_sent("disposed"))
@@ -953,7 +956,7 @@ impl LiveActivitySyncCoordinator {
             let this = Arc::clone(self);
             let ws = workspace_id.clone();
             let uid = user_id.to_string();
-            tokio::spawn(async move {
+            lody_task_scope::spawn_named("runtime.live_activity_followup_sync", async move {
                 drop(this.sync(&ws, &uid, follow_up_urgent).await);
             });
         }

@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 use super::*;
 use crate::desktop_workspace::test_support::{spawn_drain_repo_client, spawn_duplex_repo_server};
 use crate::desktop_workspace::visibility::{

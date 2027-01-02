@@ -945,7 +945,7 @@ impl DesktopWindow {
         let ws = ws.clone();
         let sid = sid.clone();
         let mut access_rx = self.subscribe_access_changes();
-        drop(tokio::spawn(async move {
+        lody_task_scope::spawn_named("desktop_workspace.roost_next_watch", async move {
             let _roost = roost;
             loop {
                 tokio::select! {
@@ -987,7 +987,7 @@ impl DesktopWindow {
                     }
                 }
             }
-        }));
+        });
         Ok(())
     }
 

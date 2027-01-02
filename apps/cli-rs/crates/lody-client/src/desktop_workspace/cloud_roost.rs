@@ -279,7 +279,7 @@ impl DesktopWindow {
         // Coalesce changes while the first page is being authorized. A
         // dropped sender remains distinguishable from an actual new turn.
         let (notify, changes_rx) = watch::channel(());
-        drop(tokio::spawn(async move {
+        lody_task_scope::spawn_named("desktop_workspace.cloud_roost_watch", async move {
             let _roost = roost;
             loop {
                 tokio::select! {
@@ -293,7 +293,7 @@ impl DesktopWindow {
                     }
                 }
             }
-        }));
+        });
         Ok(changes_rx)
     }
 

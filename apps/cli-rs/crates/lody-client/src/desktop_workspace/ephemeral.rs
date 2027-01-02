@@ -200,11 +200,11 @@ async fn acquire_shared_remote_sync(
     drop(reg);
 
     let weak = Arc::downgrade(&shared);
-    drop(tokio::spawn(async move {
+    lody_task_scope::spawn_named("desktop_workspace.remote_sync_observe", async move {
         cancel
             .run_until_cancelled(run_remote_sync_observation(weak, obs))
             .await;
-    }));
+    });
     Some(shared)
 }
 
@@ -389,11 +389,11 @@ fn acquire_shared_ephemeral(
     let weak = Arc::downgrade(&shared);
     let ns_owned = ns.clone();
     let channel_owned = channel.to_owned();
-    drop(tokio::spawn(async move {
+    lody_task_scope::spawn_named("desktop_workspace.ephemeral_observe", async move {
         cancel
             .run_until_cancelled(run_ephemeral_observation(weak, ns_owned, channel_owned))
             .await;
-    }));
+    });
     shared
 }
 

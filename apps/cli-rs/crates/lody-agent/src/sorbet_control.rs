@@ -348,19 +348,22 @@ impl SorbetControlPort for NodeSorbetControl {
         sink: Arc<dyn StoreMirrorSink>,
     ) -> PortResult<StoreMirrorSubscription> {
         let control = self.clone();
-        let task = tokio::spawn(async move {
-            let mut ticks = tokio::time::interval(MIRROR_INTERVAL);
-            loop {
-                ticks.tick().await;
-                match control.read_store_mirror().await {
-                    Ok(Some(mirror)) => sink.on_store_mirror_changed(mirror),
-                    Ok(None) => {}
-                    Err(err) => {
-                        lody_telemetry::tracing::warn!(error = %err.message, "sorbet store mirror failed to read");
+        let task = lody_task_scope::spawn_tracked_named(
+            "lody_agent.sorbet_control_mirror",
+            async move {
+                let mut ticks = tokio::time::interval(MIRROR_INTERVAL);
+                loop {
+                    ticks.tick().await;
+                    match control.read_store_mirror().await {
+                        Ok(Some(mirror)) => sink.on_store_mirror_changed(mirror),
+                        Ok(None) => {}
+                        Err(err) => {
+                            lody_telemetry::tracing::warn!(error = %err.message, "sorbet store mirror failed to read");
+                        }
                     }
                 }
-            }
-        });
+            },
+        );
         Ok(StoreMirrorSubscription::from_unsubscribe(move || {
             task.abort();
         }))

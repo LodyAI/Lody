@@ -383,7 +383,7 @@ pub(crate) async fn resolve_project_group_workdir(
     };
     // Stopping the turn must not abandon half of the work or let a second turn start it again,
     // so it finishes on its own and the next turn waits for it.
-    tokio::spawn(async move {
+    lody_task_scope::spawn_tracked_named("runtime.project_group_sync", async move {
         let lock = session_lock(&group.session_id.0);
         let _guard = lock.lock().await;
         group.materialize().await

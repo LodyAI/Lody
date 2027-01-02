@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 use super::*;
 use crate::managed_profile::process_lease::{
     reconcile_profile_processes, register_profile_process,

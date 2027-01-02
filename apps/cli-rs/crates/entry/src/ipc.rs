@@ -1000,34 +1000,58 @@ async fn handle_session_control(
             let machine_id = st.machine_id.clone();
             if wants_ndjson(&headers) {
                 let (tx, rx) = mpsc::unbounded_channel::<Result<String, io::Error>>();
-                tokio::task::spawn_blocking(move || {
-                    let tx_progress = tx.clone();
-                    let mid_progress = machine_id.clone();
-                    let progress_cb = move |prog: AcpBinaryProgress| {
-                        let val = format_acp_binary_progress_response(&mid_progress, &prog);
-                        send_ndjson_response_frame(&tx_progress, &val);
-                    };
-                    match service.install_acp_binary(&caller, &agent_type, &progress_cb) {
-                        Ok(outcome) => {
-                            let val = format_acp_binary_install_response(&machine_id, &outcome);
-                            send_ndjson_response_frame(&tx, &val);
-                            tx.send(Ok("{\"kind\":\"complete\"}\n".to_string()))
-                                .log_trace_if_err("ipc.ndjson_complete_send");
-                        }
-                        Err(err) => {
-                            let val = json!({
-                                "type": "machine/acp-binary-install_response",
-                                "machineId": machine_id,
-                                "agentType": agent_type,
-                                "success": false,
-                                "error": err.to_string(),
-                            });
-                            send_ndjson_response_frame(&tx, &val);
-                            tx.send(Ok("{\"kind\":\"complete\"}\n".to_string()))
-                                .log_trace_if_err("ipc.ndjson_complete_send");
-                        }
-                    }
-                });
+                let shutdown = st.shutdown.clone();
+                drop(st.task_tracker.spawn(async move {
+                    shutdown
+                        .run_until_cancelled(async move {
+                            let res = tokio::task::spawn_blocking(move || {
+                                let tx_progress = tx.clone();
+                                let mid_progress = machine_id.clone();
+                                let progress_cb = move |prog: AcpBinaryProgress| {
+                                    let val = format_acp_binary_progress_response(
+                                        &mid_progress,
+                                        &prog,
+                                    );
+                                    send_ndjson_response_frame(&tx_progress, &val);
+                                };
+                                match service.install_acp_binary(
+                                    &caller,
+                                    &agent_type,
+                                    &progress_cb,
+                                ) {
+                                    Ok(outcome) => {
+                                        let val = format_acp_binary_install_response(
+                                            &machine_id,
+                                            &outcome,
+                                        );
+                                        send_ndjson_response_frame(&tx, &val);
+                                        tx.send(Ok("{\"kind\":\"complete\"}\n".to_string()))
+                                            .log_trace_if_err("ipc.ndjson_complete_send");
+                                    }
+                                    Err(err) => {
+                                        let val = json!({
+                                            "type": "machine/acp-binary-install_response",
+                                            "machineId": machine_id,
+                                            "agentType": agent_type,
+                                            "success": false,
+                                            "error": err.to_string(),
+                                        });
+                                        send_ndjson_response_frame(&tx, &val);
+                                        tx.send(Ok("{\"kind\":\"complete\"}\n".to_string()))
+                                            .log_trace_if_err("ipc.ndjson_complete_send");
+                                    }
+                                }
+                            })
+                            .await;
+                            if let Err(err) = res {
+                                lody_telemetry::tracing::error!(
+                                    error = %err,
+                                    "acp binary install task failed"
+                                );
+                            }
+                        })
+                        .await;
+                }));
                 (
                     StatusCode::OK,
                     [

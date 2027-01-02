@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 use crate::loro_session_runner::LoroSessionRunner;
 use crate::{DaemonDependencies, SystemClock, SystemIdGenerator};
 use lody_app::{MachineId, WorkspaceId};

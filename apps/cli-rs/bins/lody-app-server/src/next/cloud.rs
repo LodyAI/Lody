@@ -522,7 +522,7 @@ impl Directory {
         // the first window. No window, transport or document is held open.
         let directory = Arc::clone(self);
         let flight = Arc::clone(flight);
-        tokio::spawn(async move {
+        lody_task_scope::spawn_named("app_server.next_cloud_admission_check", async move {
             let check = async {
                 let result = directory.source.check(&session, &ws).await;
                 directory.confirm(&login).await?;

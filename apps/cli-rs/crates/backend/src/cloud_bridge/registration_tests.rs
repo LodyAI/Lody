@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 use crate::cloud_auth::{
     DaemonStartAuthPreflight, check_daemon_start_auth_preflight, login_with_credential_blocking,
     resolve_cloud_auth_endpoints,

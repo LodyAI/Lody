@@ -622,7 +622,7 @@ impl McpAuthService {
             AuthMode::Manual => "manual",
         });
 
-        drop(tokio::spawn(async move {
+        lody_task_scope::spawn_named("runtime.mcp_oauth_attempt", async move {
             let outcome = tokio::time::timeout(OAUTH_ATTEMPT_TIMEOUT, async {
                 let cb_res = tokio::select! {
                     _ = attempt_cancel.cancelled() => Err("cancelled"),
@@ -725,7 +725,7 @@ impl McpAuthService {
             if done_tx.send(true).is_err() {
                 // Receiver already dropped.
             }
-        }));
+        });
 
         Ok(waiting)
     }
@@ -2454,6 +2454,7 @@ fn collect_mcp_tools_page(
 }
 
 #[cfg(test)]
+#[expect(clippy::disallowed_methods, reason = "test helper task")]
 mod tests {
     use super::*;
     use lody_ports::VirtualClock;

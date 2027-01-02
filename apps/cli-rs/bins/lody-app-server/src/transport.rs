@@ -421,120 +421,123 @@ pub fn start_uds_server(
     let (fatal_tx, fatal_rx) = oneshot::channel::<String>();
     let owned_path = socket_path.to_path_buf();
     let accept_state = Arc::clone(&state);
-    let join_handle = tokio::spawn(async move {
-        let _held_lock = socket_lock;
-        let _fatal_guard = fatal_tx;
-        let mut listener = Some(listener);
-        let mut manual_shutdown = false;
-        let mut fatal_reason: Option<String> = None;
-        let mut backoff_ms = INITIAL_ACCEPT_BACKOFF_MS;
-        while let Some(active_listener) = listener.as_ref() {
-            tokio::select! {
-                _ = &mut shutdown_rx => {
-                    manual_shutdown = true;
-                    break;
-                }
-                _ = accept_state.shutdown.wait_draining_or_stopped() => {
-                    listener = None;
-                    break;
-                }
-                accepted = active_listener.accept() => {
-                    match accepted {
-                        Ok((stream, _addr)) => {
-                            backoff_ms = INITIAL_ACCEPT_BACKOFF_MS;
-                            match stream.peer_cred() {
-                                Ok(cred) => {
-                                    if cred.uid() != owner_uid {
-                                        lody_telemetry::tracing::warn!(
-                                            peer_uid = cred.uid(),
-                                            owner_uid,
-                                            "rejected UDS connection from foreign UID"
+    let join_handle = lody_task_scope::spawn_tracked_named(
+        "app_server.transport_listener",
+        async move {
+            let _held_lock = socket_lock;
+            let _fatal_guard = fatal_tx;
+            let mut listener = Some(listener);
+            let mut manual_shutdown = false;
+            let mut fatal_reason: Option<String> = None;
+            let mut backoff_ms = INITIAL_ACCEPT_BACKOFF_MS;
+            while let Some(active_listener) = listener.as_ref() {
+                tokio::select! {
+                    _ = &mut shutdown_rx => {
+                        manual_shutdown = true;
+                        break;
+                    }
+                    _ = accept_state.shutdown.wait_draining_or_stopped() => {
+                        listener = None;
+                        break;
+                    }
+                    accepted = active_listener.accept() => {
+                        match accepted {
+                            Ok((stream, _addr)) => {
+                                backoff_ms = INITIAL_ACCEPT_BACKOFF_MS;
+                                match stream.peer_cred() {
+                                    Ok(cred) => {
+                                        if cred.uid() != owner_uid {
+                                            lody_telemetry::tracing::warn!(
+                                                peer_uid = cred.uid(),
+                                                owner_uid,
+                                                "rejected UDS connection from foreign UID"
+                                            );
+                                            continue;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        // ENOTCONN / early disconnect must not terminate the accept loop.
+                                        lody_telemetry::tracing::debug!(
+                                            error = %err,
+                                            "peer_cred failed on UDS accept; closing connection"
                                         );
                                         continue;
                                     }
                                 }
-                                Err(err) => {
-                                    // ENOTCONN / early disconnect must not terminate the accept loop.
-                                    lody_telemetry::tracing::debug!(
-                                        error = %err,
-                                        "peer_cred failed on UDS accept; closing connection"
-                                    );
-                                    continue;
+                                let st = Arc::clone(&state);
+                                let conn_id = st.ports.ids.next_prefixed("pipe");
+                                accept_state.shutdown.spawner().spawn(async move {
+                                    if let Err(err) = Box::pin(serve_raw_pipe_stream(stream, st, conn_id)).await {
+                                        lody_telemetry::tracing::debug!(error = %err, "UDS pipe connection ended");
+                                    }
+                                });
+                            }
+                            Err(err) if is_transient_accept_error(&err) => {
+                                lody_telemetry::tracing::warn!(
+                                    error = %err,
+                                    backoff_ms,
+                                    "transient UDS listener accept error; backing off and retrying"
+                                );
+                                tokio::select! {
+                                    _ = &mut shutdown_rx => {
+                                        manual_shutdown = true;
+                                        break;
+                                    }
+                                    _ = accept_state.shutdown.wait_draining_or_stopped() => {
+                                        listener = None;
+                                        break;
+                                    }
+                                    _ = tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)) => {
+                                        backoff_ms = (backoff_ms * 2).min(MAX_ACCEPT_BACKOFF_MS);
+                                    }
                                 }
                             }
-                            let st = Arc::clone(&state);
-                            let conn_id = st.ports.ids.next_prefixed("pipe");
-                            accept_state.shutdown.spawner().spawn(async move {
-                                if let Err(err) = Box::pin(serve_raw_pipe_stream(stream, st, conn_id)).await {
-                                    lody_telemetry::tracing::debug!(error = %err, "UDS pipe connection ended");
-                                }
-                            });
-                        }
-                        Err(err) if is_transient_accept_error(&err) => {
-                            lody_telemetry::tracing::warn!(
-                                error = %err,
-                                backoff_ms,
-                                "transient UDS listener accept error; backing off and retrying"
-                            );
-                            tokio::select! {
-                                _ = &mut shutdown_rx => {
-                                    manual_shutdown = true;
-                                    break;
-                                }
-                                _ = accept_state.shutdown.wait_draining_or_stopped() => {
-                                    listener = None;
-                                    break;
-                                }
-                                _ = tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)) => {
-                                    backoff_ms = (backoff_ms * 2).min(MAX_ACCEPT_BACKOFF_MS);
-                                }
+                            Err(err) => {
+                                let reason = format!("fatal UDS listener accept error: {err}");
+                                lody_telemetry::tracing::error!(error = %err, "fatal UDS listener accept error; exiting listener");
+                                fatal_reason = Some(reason);
+                                break;
                             }
-                        }
-                        Err(err) => {
-                            let reason = format!("fatal UDS listener accept error: {err}");
-                            lody_telemetry::tracing::error!(error = %err, "fatal UDS listener accept error; exiting listener");
-                            fatal_reason = Some(reason);
-                            break;
                         }
                     }
                 }
             }
-        }
-        drop(listener);
-        if let Some(reason) = fatal_reason {
+            drop(listener);
+            if let Some(reason) = fatal_reason {
+                if fs::symlink_metadata(&owned_path).is_ok()
+                    && let Err(err) = std::fs::remove_file(&owned_path)
+                {
+                    lody_telemetry::tracing::debug!(
+                        path = %owned_path.display(),
+                        error = %err,
+                        "failed to remove UDS socket after fatal accept error"
+                    );
+                }
+                if _fatal_guard.send(reason).is_err() {
+                    lody_telemetry::tracing::debug!("fatal listener receiver already dropped");
+                }
+                return;
+            }
+            if !manual_shutdown {
+                tokio::select! {
+                    _ = &mut shutdown_rx => {}
+                    _ = accept_state.shutdown.drive_drain_to_stopped(
+                        &accept_state.diagnostics,
+                        accept_state.ports.clock.as_ref(),
+                    ) => {}
+                }
+            }
             if fs::symlink_metadata(&owned_path).is_ok()
                 && let Err(err) = std::fs::remove_file(&owned_path)
             {
                 lody_telemetry::tracing::debug!(
                     path = %owned_path.display(),
                     error = %err,
-                    "failed to remove UDS socket after fatal accept error"
+                    "failed to remove UDS socket on shutdown"
                 );
             }
-            if _fatal_guard.send(reason).is_err() {
-                lody_telemetry::tracing::debug!("fatal listener receiver already dropped");
-            }
-            return;
-        }
-        if !manual_shutdown {
-            tokio::select! {
-                _ = &mut shutdown_rx => {}
-                _ = accept_state.shutdown.drive_drain_to_stopped(
-                    &accept_state.diagnostics,
-                    accept_state.ports.clock.as_ref(),
-                ) => {}
-            }
-        }
-        if fs::symlink_metadata(&owned_path).is_ok()
-            && let Err(err) = std::fs::remove_file(&owned_path)
-        {
-            lody_telemetry::tracing::debug!(
-                path = %owned_path.display(),
-                error = %err,
-                "failed to remove UDS socket on shutdown"
-            );
-        }
-    });
+        },
+    );
 
     Ok(RunningAppServer {
         endpoint: ListenTarget::UnixSocket(socket_path.to_path_buf()),
@@ -588,110 +591,113 @@ pub fn start_named_pipe_server(
     let (fatal_tx, fatal_rx) = oneshot::channel::<String>();
     let pipe_owned = pipe_name.to_string();
     let accept_state = Arc::clone(&state);
-    let join_handle = tokio::spawn(async move {
-        let mut current = Some(first_server);
-        let mut manual_shutdown = false;
-        let mut fatal_reason: Option<String> = None;
-        let mut backoff_ms: u64 = 5;
-        let next_standby = |standby: &mut VecDeque<_>, pipe_owned: &str| {
-            if let Some(ready_standby) = standby.pop_front() {
-                if let Ok(replenish) = create_standby(pipe_owned) {
-                    standby.push_back(replenish);
+    let join_handle = lody_task_scope::spawn_tracked_named(
+        "app_server.transport_accept",
+        async move {
+            let mut current = Some(first_server);
+            let mut manual_shutdown = false;
+            let mut fatal_reason: Option<String> = None;
+            let mut backoff_ms: u64 = 5;
+            let next_standby = |standby: &mut VecDeque<_>, pipe_owned: &str| {
+                if let Some(ready_standby) = standby.pop_front() {
+                    if let Ok(replenish) = create_standby(pipe_owned) {
+                        standby.push_back(replenish);
+                    }
+                    Ok(ready_standby)
+                } else {
+                    create_standby(pipe_owned)
                 }
-                Ok(ready_standby)
-            } else {
-                create_standby(pipe_owned)
-            }
-        };
-        while let Some(active_pipe) = current.as_ref() {
-            tokio::select! {
-                _ = &mut shutdown_rx => {
-                    manual_shutdown = true;
-                    break;
-                }
-                _ = accept_state.shutdown.wait_draining_or_stopped() => {
-                    current = None;
-                    break;
-                }
-                res = active_pipe.connect() => {
-                    match res {
-                        Ok(()) => {
-                            backoff_ms = 5;
-                            let next = match next_standby(&mut standby, &pipe_owned) {
-                                Ok(inst) => inst,
-                                Err(err) => {
-                                    fatal_reason = Some(format!("failed to create next named pipe instance: {err}"));
-                                    lody_telemetry::tracing::error!(error = %err, "failed to create next named pipe instance");
-                                    break;
-                                }
-                            };
-                            if let Some(connected) = current.replace(next) {
-                                let st = Arc::clone(&state);
-                                let conn_id = st.ports.ids.next_prefixed("pipe");
-                                accept_state.shutdown.spawner().spawn(async move {
-                                    if let Err(err) = Box::pin(serve_raw_pipe_stream(connected, st, conn_id)).await {
-                                        lody_telemetry::tracing::debug!(error = %err, "Named Pipe connection ended");
+            };
+            while let Some(active_pipe) = current.as_ref() {
+                tokio::select! {
+                    _ = &mut shutdown_rx => {
+                        manual_shutdown = true;
+                        break;
+                    }
+                    _ = accept_state.shutdown.wait_draining_or_stopped() => {
+                        current = None;
+                        break;
+                    }
+                    res = active_pipe.connect() => {
+                        match res {
+                            Ok(()) => {
+                                backoff_ms = 5;
+                                let next = match next_standby(&mut standby, &pipe_owned) {
+                                    Ok(inst) => inst,
+                                    Err(err) => {
+                                        fatal_reason = Some(format!("failed to create next named pipe instance: {err}"));
+                                        lody_telemetry::tracing::error!(error = %err, "failed to create next named pipe instance");
+                                        break;
                                     }
-                                });
-                            }
-                        }
-                        Err(err) if is_transient_accept_error(&err) => {
-                            lody_telemetry::tracing::warn!(
-                                error = %err,
-                                backoff_ms,
-                                "transient named pipe connect error; rotating instance and retrying"
-                            );
-                            let next = match next_standby(&mut standby, &pipe_owned) {
-                                Ok(inst) => inst,
-                                Err(create_err) => {
-                                    fatal_reason = Some(format!("failed to replace named pipe instance: {create_err}"));
-                                    lody_telemetry::tracing::error!(error = %create_err, "failed to replace named pipe instance");
-                                    break;
-                                }
-                            };
-                            current = Some(next);
-                            tokio::select! {
-                                _ = &mut shutdown_rx => {
-                                    manual_shutdown = true;
-                                    break;
-                                }
-                                _ = accept_state.shutdown.wait_draining_or_stopped() => {
-                                    current = None;
-                                    break;
-                                }
-                                _ = tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)) => {
-                                    backoff_ms = (backoff_ms * 2).min(250);
+                                };
+                                if let Some(connected) = current.replace(next) {
+                                    let st = Arc::clone(&state);
+                                    let conn_id = st.ports.ids.next_prefixed("pipe");
+                                    accept_state.shutdown.spawner().spawn(async move {
+                                        if let Err(err) = Box::pin(serve_raw_pipe_stream(connected, st, conn_id)).await {
+                                            lody_telemetry::tracing::debug!(error = %err, "Named Pipe connection ended");
+                                        }
+                                    });
                                 }
                             }
-                        }
-                        Err(err) => {
-                            fatal_reason = Some(format!("fatal named pipe connect error: {err}"));
-                            lody_telemetry::tracing::error!(error = %err, "fatal named pipe connect failed");
-                            break;
+                            Err(err) if is_transient_accept_error(&err) => {
+                                lody_telemetry::tracing::warn!(
+                                    error = %err,
+                                    backoff_ms,
+                                    "transient named pipe connect error; rotating instance and retrying"
+                                );
+                                let next = match next_standby(&mut standby, &pipe_owned) {
+                                    Ok(inst) => inst,
+                                    Err(create_err) => {
+                                        fatal_reason = Some(format!("failed to replace named pipe instance: {create_err}"));
+                                        lody_telemetry::tracing::error!(error = %create_err, "failed to replace named pipe instance");
+                                        break;
+                                    }
+                                };
+                                current = Some(next);
+                                tokio::select! {
+                                    _ = &mut shutdown_rx => {
+                                        manual_shutdown = true;
+                                        break;
+                                    }
+                                    _ = accept_state.shutdown.wait_draining_or_stopped() => {
+                                        current = None;
+                                        break;
+                                    }
+                                    _ = tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)) => {
+                                        backoff_ms = (backoff_ms * 2).min(250);
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                fatal_reason = Some(format!("fatal named pipe connect error: {err}"));
+                                lody_telemetry::tracing::error!(error = %err, "fatal named pipe connect failed");
+                                break;
+                            }
                         }
                     }
                 }
             }
-        }
-        drop(current);
-        drop(standby);
-        if let Some(reason) = fatal_reason {
-            if fatal_tx.send(reason).is_err() {
-                lody_telemetry::tracing::debug!("fatal listener receiver already dropped");
+            drop(current);
+            drop(standby);
+            if let Some(reason) = fatal_reason {
+                if fatal_tx.send(reason).is_err() {
+                    lody_telemetry::tracing::debug!("fatal listener receiver already dropped");
+                }
+                return;
             }
-            return;
-        }
-        if !manual_shutdown {
-            tokio::select! {
-                _ = &mut shutdown_rx => {}
-                _ = accept_state.shutdown.drive_drain_to_stopped(
-                    &accept_state.diagnostics,
-                    accept_state.ports.clock.as_ref(),
-                ) => {}
+            if !manual_shutdown {
+                tokio::select! {
+                    _ = &mut shutdown_rx => {}
+                    _ = accept_state.shutdown.drive_drain_to_stopped(
+                        &accept_state.diagnostics,
+                        accept_state.ports.clock.as_ref(),
+                    ) => {}
+                }
             }
-        }
-        drop(fatal_tx);
-    });
+            drop(fatal_tx);
+        },
+    );
 
     Ok(RunningAppServer {
         endpoint: ListenTarget::NamedPipe(pipe_name.to_string()),

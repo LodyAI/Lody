@@ -1,6 +1,7 @@
 //! Room sync of a daemon through its engine, against a real Durable Streams server. Point `RIVERRUN_SQLITE_BIN` at `@loro-dev/sqlite-riverrun`'s binary and run
 //! with `--ignored`.
 
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 use async_trait::async_trait;
 use lody_client::room_sync::OwnedEngineRooms;
 use lody_core::{EngineRooms, WorkspaceRooms, WorkspaceToken, WorkspaceTokens};

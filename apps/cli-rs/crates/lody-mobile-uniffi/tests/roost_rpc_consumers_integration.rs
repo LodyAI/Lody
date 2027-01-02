@@ -19,6 +19,7 @@
 //! 4. Real-daemon `:meta`-vs-`:mf:` non-monotonic capability downgrade (`REQ-WRITE-12`) and
 //!    legacy `ClientCommand::Session` Roost rejection (`REQ-CONS-10`).
 
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 mod support;
 
 use std::collections::BTreeMap;

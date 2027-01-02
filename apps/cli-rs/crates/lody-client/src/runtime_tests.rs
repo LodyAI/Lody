@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 use super::*;
 use crate::e2ee::{ClientE2eeEngine, E2EE_REASON_PENDING_WIPE, E2eeStateV2};
 use crate::e2ee_runtime::{E2eeEventSink, E2eeRuntimeEventSink};

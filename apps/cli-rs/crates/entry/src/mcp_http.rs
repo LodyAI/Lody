@@ -2244,7 +2244,7 @@ pub async fn start_mcp_http_server_with_registry(
         expected_url: endpoint_url_for_clear,
     };
 
-    let task = tokio::spawn(async move {
+    let task = lody_task_scope::spawn_tracked_named("entry.mcp_http_server", async move {
         let _clear_guard = clear_guard;
         lody_telemetry::ResultObserveExt::log_warn_if_err(
             axum::serve(listener, app)

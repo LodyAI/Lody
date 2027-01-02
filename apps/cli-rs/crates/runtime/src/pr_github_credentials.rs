@@ -907,6 +907,7 @@ pub(crate) fn invalidate_github_poll_credential(
 }
 
 #[cfg(test)]
+#[expect(clippy::disallowed_methods, reason = "test helper task")]
 mod tests {
     use super::*;
     use crate::DaemonDependencies;

@@ -963,11 +963,11 @@ impl SharedWorkspaceMeta {
             progress_tx,
         });
         let weak = Arc::downgrade(&shared);
-        drop(tokio::spawn(async move {
+        lody_task_scope::spawn_named("desktop_workspace.meta_observe", async move {
             cancel
                 .run_until_cancelled(run_meta_observation(weak, repo_client, clock, ws, ns))
                 .await;
-        }));
+        });
         shared
     }
 
@@ -1370,9 +1370,9 @@ async fn observe_meta_once(
                             ));
                         }));
                     }
-                    drop(tokio::spawn(async move {
+                    lody_task_scope::spawn_named("desktop_workspace.meta_delete_session_doc", async move {
                         drop(ns_clone.doc(doc_id, None).delete().await);
-                    }));
+                    });
                 }
             }
             Observed::Invalidated => {

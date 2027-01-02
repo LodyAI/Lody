@@ -1562,6 +1562,7 @@ fn parse_json_envelopes_slice(bytes: &[u8]) -> PortResult<Vec<(E2eeRpcEnvelope, 
 }
 
 #[cfg(test)]
+#[expect(clippy::disallowed_methods, reason = "test helper task")]
 mod tests {
     use super::*;
 

@@ -214,14 +214,14 @@ impl DevicePreviewGateway {
         let server_done = CancellationToken::new();
         let st_loop = Arc::clone(&state);
         let done_loop = server_done.clone();
-        tokio::spawn(async move {
+        lody_task_scope::spawn_named("runtime.device_preview_gateway", async move {
             loop {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
                     res = listener.accept() => {
                         let Ok((stream, _)) = res else { break; };
                         let st = Arc::clone(&st_loop);
-                        tokio::spawn(async move {
+                        lody_task_scope::spawn_named("runtime.device_preview_conn", async move {
                             handle_connection(stream, st).await;
                         });
                     }

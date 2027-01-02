@@ -490,7 +490,7 @@ impl EverMeMemoryProvider {
 
         let run = Arc::clone(&self.run);
         let state = Arc::clone(&self.state);
-        tokio::spawn(async move {
+        lody_task_scope::spawn_named("runtime.everme_apply_targets", async move {
             let outcome = apply_agent_targets(&run, &targets, install_mode).await;
             let mut guard = state.lock();
             match outcome {
@@ -668,7 +668,7 @@ impl EverMeMemoryProvider {
         let run_install = Arc::clone(&self.run_install);
         let provision_node = Arc::clone(&self.provision_node);
         let state = Arc::clone(&self.state);
-        tokio::spawn(async move {
+        lody_task_scope::spawn_named("runtime.everme_install", async move {
             let args = ["install", "--global", EVERME_PACKAGE];
             let mut result = run_install.run(&args).await;
             let mut failure = if matches!(result.exit, CommandExit::Ok) {
@@ -789,7 +789,7 @@ impl EverMeMemoryProvider {
         let run = Arc::clone(&self.run);
         let run_install = Arc::clone(&self.run_install);
         let state = Arc::clone(&self.state);
-        tokio::spawn(async move {
+        lody_task_scope::spawn_named("runtime.everme_uninstall", async move {
             let result = run_install
                 .run(&["uninstall", "--global", EVERME_PACKAGE])
                 .await;

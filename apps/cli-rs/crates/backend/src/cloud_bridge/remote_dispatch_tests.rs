@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 use super::*;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;

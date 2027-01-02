@@ -793,7 +793,7 @@ pub(crate) async fn start_local_terminal_server_in_home(
             .uid();
 
         let sock_for_cleanup = socket_path.clone();
-        let task = tokio::spawn(async move {
+        let task = lody_task_scope::spawn_tracked_named("entry.terminal_uds_listener", async move {
             let tracker = TaskTracker::new();
 
             loop {
@@ -850,7 +850,7 @@ pub(crate) async fn start_local_terminal_server_in_home(
             PortError::from_source(PortErrorKind::Unavailable, "bind terminal named pipe", e)
         })?;
 
-        let task = tokio::spawn(async move {
+        let task = lody_task_scope::spawn_tracked_named("entry.terminal_pipe_listener", async move {
             let tracker = TaskTracker::new();
 
             loop {

@@ -331,6 +331,7 @@ fn live_session_meta(doc: &DocState) -> Option<Cow<'_, Map<String, Value>>> {
 }
 
 #[cfg(test)]
+#[expect(clippy::disallowed_methods, reason = "test helper task")]
 mod tests {
     use super::super::{MetaRegistryKey, meta_registry};
     use super::*;

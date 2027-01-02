@@ -1636,31 +1636,34 @@ impl WorkspaceCatalogCoordinator {
 
         // 1. Coalescing publisher loop
         let pub_coord = Arc::clone(self);
-        spawned.push(tokio::spawn(async move {
-            loop {
-                pub_coord.dirty_notify.notified().await;
-                while let Some(wait_ms) = pub_coord.compute_debounce_delay_ms() {
-                    if wait_ms > 0 {
-                        tokio::select! {
-                            () = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
-                            () = pub_coord.dirty_notify.notified() => continue,
+        spawned.push(lody_task_scope::spawn_tracked_named(
+            "catalog_sync.loop_1",
+            async move {
+                loop {
+                    pub_coord.dirty_notify.notified().await;
+                    while let Some(wait_ms) = pub_coord.compute_debounce_delay_ms() {
+                        if wait_ms > 0 {
+                            tokio::select! {
+                                () = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+                                () = pub_coord.dirty_notify.notified() => continue,
+                            }
                         }
+                        let _gate = pub_coord.publish_gate.lock().await;
+                        if pub_coord.data.lock().dirty {
+                            drop(pub_coord.publish_now(false, false));
+                        }
+                        break;
                     }
-                    let _gate = pub_coord.publish_gate.lock().await;
-                    if pub_coord.data.lock().dirty {
-                        drop(pub_coord.publish_now(false, false));
-                    }
-                    break;
                 }
-            }
-        }));
+            },
+        ));
 
         let ns = self.namespace();
 
         // 2. Meta Flock observer (`RoomKey::meta()`)
         let meta_coord = Arc::clone(self);
         let mut meta_obs = ns.meta().observe();
-        spawned.push(tokio::spawn(async move {
+        spawned.push(lody_task_scope::spawn_tracked_named("catalog_sync.recovery", async move {
             let mut recovery_deadline_ms: Option<u64> = None;
             let mut recovery_backoff_ms = META_RECOVERY_INITIAL_BACKOFF_MS;
             let arm_recovery = |clock: &dyn ClockPort, deadline_ms: &mut Option<u64>, backoff_ms: &mut u64| {
@@ -1786,222 +1789,241 @@ impl WorkspaceCatalogCoordinator {
         let mut ws_obs = ns
             .flock(workspace_flock_id(&self.workspace_id))
             .observe_state(vec![]);
-        spawned.push(tokio::spawn(async move {
-            while let Some(ev) = ws_obs.next().await {
-                match ev {
-                    Observed::Snapshot(snap) => {
-                        let mut rows = BTreeMap::new();
-                        if snap
-                            .entries
-                            .iter()
-                            .try_for_each(|e| apply_wire_row(&mut rows, &e.key, Some(&e.value)))
-                            .is_ok()
-                        {
+        spawned.push(lody_task_scope::spawn_tracked_named(
+            "catalog_sync.ws_obs",
+            async move {
+                while let Some(ev) = ws_obs.next().await {
+                    match ev {
+                        Observed::Snapshot(snap) => {
+                            let mut rows = BTreeMap::new();
+                            if snap
+                                .entries
+                                .iter()
+                                .try_for_each(|e| apply_wire_row(&mut rows, &e.key, Some(&e.value)))
+                                .is_ok()
+                            {
+                                let mut data = ws_coord.data.lock();
+                                data.workspace_rows = rows;
+                                data.workspace_synced = true;
+                                drop(data);
+                                ws_coord.mark_dirty();
+                            }
+                        }
+                        Observed::Delta(delta) => {
                             let mut data = ws_coord.data.lock();
-                            data.workspace_rows = rows;
-                            data.workspace_synced = true;
-                            drop(data);
+                            if delta
+                                .entries
+                                .iter()
+                                .try_for_each(|e| {
+                                    apply_wire_row(
+                                        &mut data.workspace_rows,
+                                        &e.key,
+                                        (!e.deleted).then_some(&e.value),
+                                    )
+                                })
+                                .is_ok()
+                            {
+                                data.workspace_synced = true;
+                                drop(data);
+                                ws_coord.mark_dirty();
+                            }
+                        }
+                        Observed::Invalidated => {
                             ws_coord.mark_dirty();
                         }
-                    }
-                    Observed::Delta(delta) => {
-                        let mut data = ws_coord.data.lock();
-                        if delta
-                            .entries
-                            .iter()
-                            .try_for_each(|e| {
-                                apply_wire_row(
-                                    &mut data.workspace_rows,
-                                    &e.key,
-                                    (!e.deleted).then_some(&e.value),
-                                )
-                            })
-                            .is_ok()
-                        {
-                            data.workspace_synced = true;
-                            drop(data);
-                            ws_coord.mark_dirty();
-                        }
-                    }
-                    Observed::Invalidated => {
-                        ws_coord.mark_dirty();
                     }
                 }
-            }
-        }));
+            },
+        ));
 
         // 4. Ephemeral machine presence observer (`RoomKey::meta()` / `"presence"`)
         let pres_coord = Arc::clone(self);
         let mut pres_obs = ns.ephemeral(RoomKey::meta(), "presence").observe();
-        spawned.push(tokio::spawn(async move {
-            let mut presence = crate::rooms::PresenceRows::default();
-            while let Some(ev) = pres_obs.next().await {
-                if matches!(ev, Observed::Invalidated) {
+        spawned.push(lody_task_scope::spawn_tracked_named(
+            "catalog_sync.presence",
+            async move {
+                let mut presence = crate::rooms::PresenceRows::default();
+                while let Some(ev) = pres_obs.next().await {
+                    if matches!(ev, Observed::Invalidated) {
+                        let now_ms = pres_coord.clock.now_epoch_ms().as_u64();
+                        let changed = {
+                            let mut data = pres_coord.data.lock();
+                            data.presence_live = false;
+                            data.recompute_presence(now_ms)
+                        };
+                        if let Some(p) = changed {
+                            pres_coord.emit_presence_if_changed(Some(p), false);
+                            pres_coord.mark_dirty();
+                        }
+                        continue;
+                    }
+                    let Some(entries) = presence.apply(ev) else {
+                        continue;
+                    };
                     let now_ms = pres_coord.clock.now_epoch_ms().as_u64();
                     let changed = {
                         let mut data = pres_coord.data.lock();
-                        data.presence_live = false;
+                        data.presence_entries = entries;
+                        data.presence_live = true;
+                        data.last_presence_activity_ms = Some(now_ms);
                         data.recompute_presence(now_ms)
                     };
                     if let Some(p) = changed {
                         pres_coord.emit_presence_if_changed(Some(p), false);
                         pres_coord.mark_dirty();
+                    } else {
+                        pres_coord.notify_session_observers();
                     }
-                    continue;
                 }
-                let Some(entries) = presence.apply(ev) else {
-                    continue;
-                };
-                let now_ms = pres_coord.clock.now_epoch_ms().as_u64();
-                let changed = {
-                    let mut data = pres_coord.data.lock();
-                    data.presence_entries = entries;
-                    data.presence_live = true;
-                    data.last_presence_activity_ms = Some(now_ms);
-                    data.recompute_presence(now_ms)
-                };
-                if let Some(p) = changed {
-                    pres_coord.emit_presence_if_changed(Some(p), false);
-                    pres_coord.mark_dirty();
-                } else {
-                    pres_coord.notify_session_observers();
-                }
-            }
-        }));
+            },
+        ));
 
         // 4c. Prompt suggestions the machines publish (`RoomKey::meta()` / `"prompt-suggestions"`)
         let sug_coord = Arc::clone(self);
         let mut sug_obs = ns
             .ephemeral(RoomKey::meta(), PROMPT_SUGGESTION_CHANNEL)
             .observe();
-        spawned.push(tokio::spawn(async move {
-            let mut rows = crate::rooms::PresenceRows::default();
-            let mut last = prompt_suggestions_payload(&[]);
-            while let Some(ev) = sug_obs.next().await {
-                let entries = rows.apply(ev).unwrap_or_default();
-                let next = prompt_suggestions_payload(&entries);
-                if next != last {
-                    sug_coord.emit_workspace_event("promptSuggestions", next.clone());
-                    last = next;
+        spawned.push(lody_task_scope::spawn_tracked_named(
+            "catalog_sync.presence_rows",
+            async move {
+                let mut rows = crate::rooms::PresenceRows::default();
+                let mut last = prompt_suggestions_payload(&[]);
+                while let Some(ev) = sug_obs.next().await {
+                    let entries = rows.apply(ev).unwrap_or_default();
+                    let next = prompt_suggestions_payload(&entries);
+                    if next != last {
+                        sug_coord.emit_workspace_event("promptSuggestions", next.clone());
+                        last = next;
+                    }
                 }
-            }
-        }));
+            },
+        ));
 
         // 4b. Periodic presence TTL expiry, remote connectivity probe, + StatusView sweep
         let sweep_coord = Arc::clone(self);
-        spawned.push(tokio::spawn(async move {
-            let mut ticker =
-                tokio::time::interval(Duration::from_secs(PRESENCE_TTL_SWEEP_INTERVAL_SECS));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            ticker.tick().await;
-            loop {
+        spawned.push(lody_task_scope::spawn_tracked_named(
+            "catalog_sync.ticker",
+            async move {
+                let mut ticker =
+                    tokio::time::interval(Duration::from_secs(PRESENCE_TTL_SWEEP_INTERVAL_SECS));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 ticker.tick().await;
-                let now_check_ms = sweep_coord.clock.now_epoch_ms().as_u64();
-                let probe_due = sweep_coord.remote_configured.load(Ordering::Acquire) && {
-                    let data = sweep_coord.data.lock();
-                    data.last_presence_activity_ms
-                        .is_none_or(|t| now_check_ms.saturating_sub(t) >= PRESENCE_PROBE_IDLE_MS)
-                };
-                if probe_due {
-                    let ns = sweep_coord.namespace();
-                    let probe = tokio::time::timeout(
-                        Duration::from_millis(PRESENCE_PROBE_TIMEOUT_MS),
-                        async {
-                            ns.meta().read(ReadMode::LocalOnly).await?;
-                            ns.sync_rooms(vec![RoomKey::meta()], Some(DEFAULT_REMOTE_ID), true)
-                                .await
-                        },
-                    )
-                    .await;
-                    let now_ms = sweep_coord.clock.now_epoch_ms().as_u64();
-                    match probe {
-                        Ok(Ok(_)) => {
-                            let refreshed = ns
-                                .ephemeral(RoomKey::meta(), "presence")
-                                .read()
-                                .await
-                                .ok()
-                                .map(|entries| {
-                                    crate::rooms::PresenceRows::from_wire_entries(&entries)
-                                });
-                            let changed = {
-                                let mut data = sweep_coord.data.lock();
-                                data.last_presence_activity_ms = Some(now_ms);
-                                if let Some(entries) = refreshed {
-                                    data.presence_entries = entries;
+                loop {
+                    ticker.tick().await;
+                    let now_check_ms = sweep_coord.clock.now_epoch_ms().as_u64();
+                    let probe_due = sweep_coord.remote_configured.load(Ordering::Acquire) && {
+                        let data = sweep_coord.data.lock();
+                        data.last_presence_activity_ms.is_none_or(|t| {
+                            now_check_ms.saturating_sub(t) >= PRESENCE_PROBE_IDLE_MS
+                        })
+                    };
+                    if probe_due {
+                        let ns = sweep_coord.namespace();
+                        let probe = tokio::time::timeout(
+                            Duration::from_millis(PRESENCE_PROBE_TIMEOUT_MS),
+                            async {
+                                ns.meta().read(ReadMode::LocalOnly).await?;
+                                ns.sync_rooms(vec![RoomKey::meta()], Some(DEFAULT_REMOTE_ID), true)
+                                    .await
+                            },
+                        )
+                        .await;
+                        let now_ms = sweep_coord.clock.now_epoch_ms().as_u64();
+                        match probe {
+                            Ok(Ok(_)) => {
+                                let refreshed = ns
+                                    .ephemeral(RoomKey::meta(), "presence")
+                                    .read()
+                                    .await
+                                    .ok()
+                                    .map(|entries| {
+                                        crate::rooms::PresenceRows::from_wire_entries(&entries)
+                                    });
+                                let changed = {
+                                    let mut data = sweep_coord.data.lock();
+                                    data.last_presence_activity_ms = Some(now_ms);
+                                    if let Some(entries) = refreshed {
+                                        data.presence_entries = entries;
+                                    }
+                                    data.presence_live = true;
+                                    data.recompute_presence(now_ms)
+                                };
+                                if let Some(p) = changed {
+                                    sweep_coord.emit_presence_if_changed(Some(p), false);
+                                    sweep_coord.mark_dirty();
                                 }
-                                data.presence_live = true;
-                                data.recompute_presence(now_ms)
-                            };
-                            if let Some(p) = changed {
-                                sweep_coord.emit_presence_if_changed(Some(p), false);
-                                sweep_coord.mark_dirty();
                             }
-                        }
-                        Ok(Err(_)) | Err(_) => {
-                            let changed = {
-                                let mut data = sweep_coord.data.lock();
-                                data.last_presence_activity_ms = Some(now_ms);
-                                data.presence_live = false;
-                                data.recompute_presence(now_ms)
-                            };
-                            if let Some(p) = changed {
-                                sweep_coord.emit_presence_if_changed(Some(p), false);
-                                sweep_coord.mark_dirty();
+                            Ok(Err(_)) | Err(_) => {
+                                let changed = {
+                                    let mut data = sweep_coord.data.lock();
+                                    data.last_presence_activity_ms = Some(now_ms);
+                                    data.presence_live = false;
+                                    data.recompute_presence(now_ms)
+                                };
+                                if let Some(p) = changed {
+                                    sweep_coord.emit_presence_if_changed(Some(p), false);
+                                    sweep_coord.mark_dirty();
+                                }
                             }
                         }
                     }
-                }
-                let now_ms = sweep_coord.clock.now_epoch_ms().as_u64();
-                let (changed_presence, status_transition) = {
-                    let mut data = sweep_coord.data.lock();
-                    let p = if data.presence_live {
-                        data.recompute_presence(now_ms)
-                    } else {
-                        None
+                    let now_ms = sweep_coord.clock.now_epoch_ms().as_u64();
+                    let (changed_presence, status_transition) = {
+                        let mut data = sweep_coord.data.lock();
+                        let p = if data.presence_live {
+                            data.recompute_presence(now_ms)
+                        } else {
+                            None
+                        };
+                        let sv_due = data.next_status_change_ms.is_some_and(|due| now_ms >= due);
+                        (p, sv_due)
                     };
-                    let sv_due = data.next_status_change_ms.is_some_and(|due| now_ms >= due);
-                    (p, sv_due)
-                };
-                if let Some(p) = changed_presence {
-                    sweep_coord.emit_presence_if_changed(Some(p), false);
-                    sweep_coord.mark_dirty();
-                } else if status_transition {
-                    sweep_coord.mark_dirty();
+                    if let Some(p) = changed_presence {
+                        sweep_coord.emit_presence_if_changed(Some(p), false);
+                        sweep_coord.mark_dirty();
+                    } else if status_transition {
+                        sweep_coord.mark_dirty();
+                    }
                 }
-            }
-        }));
+            },
+        ));
 
         // 5. Remote status observer (only when remote transport is configured)
         if remote_configured {
             let status_coord = Arc::clone(self);
-            spawned.push(tokio::spawn(async move {
-                let ns = status_coord.namespace();
-                let Ok(mut obs) = ns.subscribe_remote_status(None).await else {
-                    return;
-                };
-                while let Some(statuses) = obs.next().await {
-                    status_coord.handle_remote_statuses(&statuses);
-                }
-            }));
+            spawned.push(lody_task_scope::spawn_tracked_named(
+                "catalog_sync.status",
+                async move {
+                    let ns = status_coord.namespace();
+                    let Ok(mut obs) = ns.subscribe_remote_status(None).await else {
+                        return;
+                    };
+                    while let Some(statuses) = obs.next().await {
+                        status_coord.handle_remote_statuses(&statuses);
+                    }
+                },
+            ));
         }
 
         // 6. Initial background bootstrap scan when attached so catalog observers emit first baseline quickly.
         let init_coord = Arc::clone(self);
-        spawned.push(tokio::spawn(async move {
-            let _gate = init_coord.publish_gate.lock().await;
-            if init_coord.data.lock().has_published {
-                return;
-            }
-            if init_coord
-                .refresh_from_repo(remote_configured)
-                .await
-                .is_ok()
-            {
-                init_coord.reconcile_machine_observers();
-                init_coord.mark_dirty();
-            }
-        }));
+        spawned.push(lody_task_scope::spawn_tracked_named(
+            "catalog_sync.init_publish",
+            async move {
+                let _gate = init_coord.publish_gate.lock().await;
+                if init_coord.data.lock().has_published {
+                    return;
+                }
+                if init_coord
+                    .refresh_from_repo(remote_configured)
+                    .await
+                    .is_ok()
+                {
+                    init_coord.reconcile_machine_observers();
+                    init_coord.mark_dirty();
+                }
+            },
+        ));
 
         // 7. Bounded background purger for permanently deleted session rooms.
         let purge_ns_coord = Arc::clone(self);
@@ -2009,22 +2031,25 @@ impl WorkspaceCatalogCoordinator {
         let purger = Arc::clone(&self.deleted_purger);
         let purge_ws = self.workspace_id.clone();
         let purge_repo = Arc::clone(&self.repo_client);
-        spawned.push(tokio::spawn(async move {
-            purger
-                .run_worker(
-                    purge_ws,
-                    purge_repo,
-                    move || purge_ns_coord.namespace(),
-                    move || {
-                        purge_sess_coord
-                            .session_coord
-                            .read()
-                            .as_ref()
-                            .and_then(Weak::upgrade)
-                    },
-                )
-                .await;
-        }));
+        spawned.push(lody_task_scope::spawn_tracked_named(
+            "catalog_sync.purger",
+            async move {
+                purger
+                    .run_worker(
+                        purge_ws,
+                        purge_repo,
+                        move || purge_ns_coord.namespace(),
+                        move || {
+                            purge_sess_coord
+                                .session_coord
+                                .read()
+                                .as_ref()
+                                .and_then(Weak::upgrade)
+                        },
+                    )
+                    .await;
+            },
+        ));
 
         *self.tasks.lock() = spawned;
     }
@@ -2158,7 +2183,7 @@ impl WorkspaceCatalogCoordinator {
                     &MachineId(mid.clone()),
                 ))
                 .observe_state(vec![]);
-            let task = tokio::spawn(async move {
+            let task = lody_task_scope::spawn_tracked_named("catalog_sync.providers", async move {
                 let mut providers: Option<String> = None;
                 while let Some(ev) = obs.next().await {
                     let applied = match ev {

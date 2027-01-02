@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 use lody_app::{AppQuery, AppResponse, ApplicationService, McpSessionReadOutcome};
 use lody_engine::{LoroEngineHub, RepoEngineClient};
 use lody_entry::mcp_http::{McpDispatcher, McpRequestContext};

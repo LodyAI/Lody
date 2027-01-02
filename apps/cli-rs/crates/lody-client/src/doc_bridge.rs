@@ -506,60 +506,13 @@ impl LodyExternalDocBridge {
         let bus_clone = Arc::clone(&self.event_bus);
         let doc_label = raw_doc_id.to_string();
 
-        let forwarder_task = tokio::spawn(async move {
-            for delta in buffered_deltas {
-                for frame in delta.updates {
-                    match e2ee.open_inbound_bytes(&ws_clone, &frame).await {
-                        Ok(bytes) => {
-                            drop(tx_clone.send(bytes));
-                        }
-                        Err(err) => {
-                            drop(bus_clone.emit(ClientEventKind::E2ee(E2eeState::Locked {
-                                workspace_id: ws_clone.clone(),
-                            })));
-                            lody_telemetry::tracing::warn!(
-                                doc_id = %doc_label,
-                                error = %err,
-                                "blocked buffered external doc delta due to E2EE gate"
-                            );
-                            return;
-                        }
-                    }
-                }
-            }
-            let mut seen_initial = initial_tx_id.is_some();
-            let mut reload_pending = false;
-            while let Some(ev) = obs.next().await {
-                match ev {
-                    Observed::Invalidated => {
-                        reload_pending = true;
-                    }
-                    Observed::Snapshot(baseline) => {
-                        if !seen_initial && !reload_pending {
-                            seen_initial = true;
-                            if initial_tx_id.is_none()
-                                && !baseline.bytes.is_empty()
-                                && let Ok(bytes) =
-                                    e2ee.open_inbound_bytes(&ws_clone, &baseline.bytes).await
-                            {
-                                drop(tx_clone.send(bytes));
-                            }
-                            continue;
-                        }
-                        seen_initial = true;
-                        reload_pending = false;
-                        if baseline.bytes.is_empty() {
-                            continue;
-                        }
-                        match e2ee.open_inbound_bytes(&ws_clone, &baseline.bytes).await {
+        let forwarder_task =
+            lody_task_scope::spawn_tracked_named("doc_bridge.forwarder", async move {
+                for delta in buffered_deltas {
+                    for frame in delta.updates {
+                        match e2ee.open_inbound_bytes(&ws_clone, &frame).await {
                             Ok(bytes) => {
-                                if let Err(err) = tx_clone.send(bytes) {
-                                    lody_telemetry::tracing::debug!(
-                                        doc_id = %doc_label,
-                                        error = %err,
-                                        "no active external doc update subscribers"
-                                    );
-                                }
+                                drop(tx_clone.send(bytes));
                             }
                             Err(err) => {
                                 drop(bus_clone.emit(ClientEventKind::E2ee(E2eeState::Locked {
@@ -568,16 +521,38 @@ impl LodyExternalDocBridge {
                                 lody_telemetry::tracing::warn!(
                                     doc_id = %doc_label,
                                     error = %err,
-                                    "blocked external doc snapshot reload due to E2EE gate"
+                                    "blocked buffered external doc delta due to E2EE gate"
                                 );
-                                break;
+                                return;
                             }
                         }
                     }
-                    Observed::Delta(delta) => {
-                        seen_initial = true;
-                        for frame in delta.updates {
-                            match e2ee.open_inbound_bytes(&ws_clone, &frame).await {
+                }
+                let mut seen_initial = initial_tx_id.is_some();
+                let mut reload_pending = false;
+                while let Some(ev) = obs.next().await {
+                    match ev {
+                        Observed::Invalidated => {
+                            reload_pending = true;
+                        }
+                        Observed::Snapshot(baseline) => {
+                            if !seen_initial && !reload_pending {
+                                seen_initial = true;
+                                if initial_tx_id.is_none()
+                                    && !baseline.bytes.is_empty()
+                                    && let Ok(bytes) =
+                                        e2ee.open_inbound_bytes(&ws_clone, &baseline.bytes).await
+                                {
+                                    drop(tx_clone.send(bytes));
+                                }
+                                continue;
+                            }
+                            seen_initial = true;
+                            reload_pending = false;
+                            if baseline.bytes.is_empty() {
+                                continue;
+                            }
+                            match e2ee.open_inbound_bytes(&ws_clone, &baseline.bytes).await {
                                 Ok(bytes) => {
                                     if let Err(err) = tx_clone.send(bytes) {
                                         lody_telemetry::tracing::debug!(
@@ -596,16 +571,44 @@ impl LodyExternalDocBridge {
                                     lody_telemetry::tracing::warn!(
                                         doc_id = %doc_label,
                                         error = %err,
-                                        "blocked external doc delta due to E2EE gate"
+                                        "blocked external doc snapshot reload due to E2EE gate"
                                     );
-                                    return;
+                                    break;
+                                }
+                            }
+                        }
+                        Observed::Delta(delta) => {
+                            seen_initial = true;
+                            for frame in delta.updates {
+                                match e2ee.open_inbound_bytes(&ws_clone, &frame).await {
+                                    Ok(bytes) => {
+                                        if let Err(err) = tx_clone.send(bytes) {
+                                            lody_telemetry::tracing::debug!(
+                                                doc_id = %doc_label,
+                                                error = %err,
+                                                "no active external doc update subscribers"
+                                            );
+                                        }
+                                    }
+                                    Err(err) => {
+                                        drop(bus_clone.emit(ClientEventKind::E2ee(
+                                            E2eeState::Locked {
+                                                workspace_id: ws_clone.clone(),
+                                            },
+                                        )));
+                                        lody_telemetry::tracing::warn!(
+                                            doc_id = %doc_label,
+                                            error = %err,
+                                            "blocked external doc delta due to E2EE gate"
+                                        );
+                                        return;
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
-        });
+            });
 
         state.open_docs.insert(
             key.to_string(),

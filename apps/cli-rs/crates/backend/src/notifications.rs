@@ -219,6 +219,7 @@ pub(crate) async fn sync_live_activity_summary(
 }
 
 #[cfg(test)]
+#[expect(clippy::disallowed_methods, reason = "test helper task")]
 mod tests {
     use super::*;
     use crate::control_backend::{ControlBackendPortAdapter, ConvexControlBackend};

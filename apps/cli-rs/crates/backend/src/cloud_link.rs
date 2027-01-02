@@ -710,10 +710,10 @@ impl WorkspaceCloudLink {
         );
         // Shutdown, a revoked login and daemon exit all cancel the link; each must end the sync.
         let (ended, open_rooms) = (cancel.clone(), Arc::clone(&rooms));
-        drop(tokio::spawn(async move {
+        lody_task_scope::spawn_named("backend.cloud_link_close_watch", async move {
             ended.cancelled().await;
             open_rooms.close();
-        }));
+        });
         Arc::new(Self {
             workspace_id: ws,
             link_id,
@@ -763,6 +763,7 @@ pub(crate) fn no_refresher() -> Weak<dyn WorkspaceTokenRefresher> {
 }
 
 #[cfg(test)]
+#[expect(clippy::disallowed_methods, reason = "test helper task")]
 mod tests {
     use super::*;
     use lody_ports::VirtualClock;

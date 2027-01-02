@@ -242,8 +242,14 @@ where
     PF: Future<Output = io::Result<()>> + Send + 'static,
     CF: Future<Output = io::Result<()>> + Send + 'static,
 {
-    let mut probe_task = Some(tokio::spawn(probe_srv));
-    let mut control_task = Some(tokio::spawn(control_srv));
+    let mut probe_task = Some(lody_task_scope::spawn_tracked_named(
+        "entry.daemon_probe_server",
+        probe_srv,
+    ));
+    let mut control_task = Some(lody_task_scope::spawn_tracked_named(
+        "entry.daemon_control_server",
+        control_srv,
+    ));
     let mut unexpected_exit: Option<&'static str> = None;
 
     tokio::select! {
@@ -546,6 +552,7 @@ pub(crate) fn process_is_alive(pid: u32) -> bool {
 }
 
 #[cfg(test)]
+#[expect(clippy::disallowed_methods, reason = "test helper task")]
 mod tests {
     use super::*;
 

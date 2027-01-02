@@ -2798,69 +2798,71 @@ pub(crate) async fn start_local_loro_data_plane_server_with_limits(
             }
         });
 
-        let handle = tokio::spawn(async move {
-            #[cfg(unix)]
-            loop {
-                tokio::select! {
-                    _ = shutdown.cancelled() => break,
-                    accepted = listener.accept() => {
-                        let Ok((stream, _)) = accepted else { break; };
-                        match stream.peer_cred() {
-                            Ok(cred) if cred.uid() == owner_uid => {}
-                            Ok(cred) => {
-                                lody_telemetry::tracing::warn!(
-                                    peer_uid = cred.uid(),
-                                    owner_uid,
-                                    "rejected data_plane UDS connection from foreign UID"
-                                );
-                                continue;
+        let handle =
+            lody_task_scope::spawn_tracked_named("entry.data_plane_listener", async move {
+                #[cfg(unix)]
+                loop {
+                    tokio::select! {
+                        _ = shutdown.cancelled() => break,
+                        accepted = listener.accept() => {
+                            let Ok((stream, _)) = accepted else { break; };
+                            match stream.peer_cred() {
+                                Ok(cred) if cred.uid() == owner_uid => {}
+                                Ok(cred) => {
+                                    lody_telemetry::tracing::warn!(
+                                        peer_uid = cred.uid(),
+                                        owner_uid,
+                                        "rejected data_plane UDS connection from foreign UID"
+                                    );
+                                    continue;
+                                }
+                                Err(err) => {
+                                    lody_telemetry::tracing::debug!(
+                                        error = %err,
+                                        "data_plane peer_cred failed; closing connection"
+                                    );
+                                    continue;
+                                }
                             }
-                            Err(err) => {
-                                lody_telemetry::tracing::debug!(
-                                    error = %err,
-                                    "data_plane peer_cred failed; closing connection"
-                                );
-                                continue;
-                            }
+                            let conn_id = conn_seq.fetch_add(1, Ordering::Relaxed);
+                            spawn_data_plane_connection(
+                                stream,
+                                conn_id,
+                                Arc::clone(&hub),
+                                token.clone(),
+                                shutdown.child_token(),
+                                &conn_tracker,
+                            );
                         }
-                        let conn_id = conn_seq.fetch_add(1, Ordering::Relaxed);
-                        spawn_data_plane_connection(
-                            stream,
-                            conn_id,
-                            Arc::clone(&hub),
-                            token.clone(),
-                            shutdown.child_token(),
-                            &conn_tracker,
-                        );
                     }
                 }
-            }
-            #[cfg(windows)]
-            loop {
-                tokio::select! {
-                    _ = shutdown.cancelled() => break,
-                    accepted = pipe_listener.accept_stream() => {
-                        let Ok(stream) = accepted else { break; };
-                        let conn_id = conn_seq.fetch_add(1, Ordering::Relaxed);
-                        spawn_data_plane_connection(
-                            stream,
-                            conn_id,
-                            Arc::clone(&hub),
-                            token.clone(),
-                            shutdown.child_token(),
-                            &conn_tracker,
-                        );
+                #[cfg(windows)]
+                loop {
+                    tokio::select! {
+                        _ = shutdown.cancelled() => break,
+                        accepted = pipe_listener.accept_stream() => {
+                            let Ok(stream) = accepted else { break; };
+                            let conn_id = conn_seq.fetch_add(1, Ordering::Relaxed);
+                            spawn_data_plane_connection(
+                                stream,
+                                conn_id,
+                                Arc::clone(&hub),
+                                token.clone(),
+                                shutdown.child_token(),
+                                &conn_tracker,
+                            );
+                        }
                     }
                 }
-            }
-            heartbeat_task
-                .await
-                .log_debug_if_err("data_plane.heartbeat_task_join");
-            conn_tracker.close();
-            drop(tokio::time::timeout(Duration::from_secs(2), conn_tracker.wait()).await);
-            #[cfg(unix)]
-            fs::remove_file(&sock_for_cleanup).log_trace_if_err("data_plane.rm_socket_on_shutdown");
-        });
+                heartbeat_task
+                    .await
+                    .log_debug_if_err("data_plane.heartbeat_task_join");
+                conn_tracker.close();
+                drop(tokio::time::timeout(Duration::from_secs(2), conn_tracker.wait()).await);
+                #[cfg(unix)]
+                fs::remove_file(&sock_for_cleanup)
+                    .log_trace_if_err("data_plane.rm_socket_on_shutdown");
+            });
 
         Ok((socket_path, broadcaster, handle))
     }

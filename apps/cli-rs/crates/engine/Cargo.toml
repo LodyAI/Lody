@@ -13,6 +13,7 @@ flock-rs.workspace = true
 hex.workspace = true
 lody-ports.workspace = true
 lody-telemetry.workspace = true
+lody-task-scope.workspace = true
 loro.workspace = true
 ed25519-dalek.workspace = true
 loro-json-patch.workspace = true

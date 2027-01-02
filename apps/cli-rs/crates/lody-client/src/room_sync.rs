@@ -334,7 +334,9 @@ impl WorkspaceRooms for OwnedRooms {
         if self.is_current() {
             *self.remote.tokens.lock() = None;
             let remote = Arc::clone(&self.remote);
-            tokio::spawn(async move { remote.pause_if_closed().await });
+            lody_task_scope::spawn_named("room_sync.pause_if_closed", async move {
+                remote.pause_if_closed().await
+            });
         }
     }
 }

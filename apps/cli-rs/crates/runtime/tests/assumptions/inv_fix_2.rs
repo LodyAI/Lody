@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 use super::*;
 use crate::support::NoopArtifacts;
 use lody_app::ApplicationService as _;

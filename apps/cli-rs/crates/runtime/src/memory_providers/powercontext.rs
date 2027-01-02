@@ -324,7 +324,7 @@ impl PowerContextMemoryProvider {
                 let run = Arc::clone(&self.run);
                 let state = Arc::clone(&self.state);
                 let clock = Arc::clone(&self.clock);
-                tokio::spawn(async move {
+                lody_task_scope::spawn_named("runtime.powercontext_doctor", async move {
                     let status = match run_doctor(&run, ALL_HOSTS).await {
                         Err(_) => MemoryProviderStatus::Error,
                         Ok(None) => MemoryProviderStatus::NotInstalled,
@@ -442,7 +442,7 @@ impl PowerContextMemoryProvider {
         let run_setup = Arc::clone(&self.run_setup);
         let home_dir = self.home_dir.clone();
         let state = Arc::clone(&self.state);
-        tokio::spawn(async move {
+        lody_task_scope::spawn_named("runtime.powercontext_apply_targets", async move {
             let outcome = apply_powercontext_targets(
                 &run,
                 &run_setup,

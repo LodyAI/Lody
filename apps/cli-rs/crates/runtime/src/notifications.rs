@@ -647,7 +647,7 @@ impl NotificationDispatcher {
         interrupted: bool,
     ) {
         let this = Arc::clone(self);
-        tokio::spawn(async move {
+        lody_task_scope::spawn_named("runtime.notify_turn_outcome", async move {
             this.deliver_turn_outcome(
                 &workspace_id,
                 &session_id,
@@ -908,7 +908,7 @@ impl NotificationDispatcher {
         );
 
         let this = Arc::clone(self);
-        tokio::spawn(async move {
+        lody_task_scope::spawn_named("runtime.notify_permission_requested", async move {
             this.deliver_permission_requested(
                 &workspace_id,
                 &session_id,
@@ -1152,7 +1152,7 @@ impl NotificationDispatcher {
             })
         };
         let this = Arc::clone(self);
-        tokio::spawn(async move {
+        lody_task_scope::spawn_named("runtime.notify_wait", async move {
             if let Some(mut rx) = wait_rx
                 && !*rx.borrow()
                 && tokio::time::timeout(std::time::Duration::from_secs(10), rx.changed())

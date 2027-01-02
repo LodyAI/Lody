@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 use crate::loro_session_runner::LoroSessionRunner;
 use crate::worktree_archive::{ArchiveWorktreeOutcome, github_worktree_repo_key};
 use crate::{DaemonDependencies, SystemClock, SystemIdGenerator};

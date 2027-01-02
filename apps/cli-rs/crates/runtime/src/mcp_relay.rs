@@ -216,7 +216,7 @@ impl McpRelayRegistry {
             .with_state(state);
 
         let task_cancel = cancel.clone();
-        drop(tokio::spawn(async move {
+        lody_task_scope::spawn_named("runtime.mcp_loopback_relay", async move {
             let make_svc = app.into_make_service_with_connect_info::<SocketAddr>();
             let server = axum::serve(listener, make_svc);
             tokio::select! {
@@ -227,7 +227,7 @@ impl McpRelayRegistry {
                     }
                 }
             }
-        }));
+        });
 
         Ok(lease)
     }
@@ -570,6 +570,7 @@ async fn forward_once(
 }
 
 #[cfg(test)]
+#[expect(clippy::disallowed_methods, reason = "test helper task")]
 mod tests {
     use super::*;
     use crate::mcp_auth::McpAuthService;

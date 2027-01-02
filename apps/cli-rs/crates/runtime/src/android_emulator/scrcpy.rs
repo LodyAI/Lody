@@ -468,7 +468,7 @@ impl ScrcpySession {
 
         // Drain server shell stdout until cancelled.
         let c_srv = cancel.clone();
-        tokio::spawn(async move {
+        lody_task_scope::spawn_named("runtime.scrcpy_server_stdout", async move {
             let mut buf = [0u8; 1024];
             loop {
                 tokio::select! {
@@ -488,7 +488,7 @@ impl ScrcpySession {
 
         // Drain device->client control socket messages so TCP window never stalls.
         let c_ctrl = cancel.clone();
-        tokio::spawn(async move {
+        lody_task_scope::spawn_named("runtime.scrcpy_ctrl_drain", async move {
             let mut buf = [0u8; 1024];
             loop {
                 tokio::select! {
@@ -504,7 +504,7 @@ impl ScrcpySession {
 
         // Video pump task: reads framed scrcpy 3.3.3 Annex-B packets and converts to avcC/AVCC.
         let c_vid = cancel.clone();
-        tokio::spawn(async move {
+        lody_task_scope::spawn_named("runtime.scrcpy_video_pump", async move {
             let mut pkt_hdr = [0u8; 12];
             loop {
                 let read_hdr = tokio::select! {

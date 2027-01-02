@@ -1,6 +1,7 @@
 //! Real-`RepoEngine` + SQLite integration tests for local room purging of
 //! permanently deleted conversations (`["e", "session-<id>"] = false`).
 
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 mod support;
 
 use std::collections::BTreeMap;

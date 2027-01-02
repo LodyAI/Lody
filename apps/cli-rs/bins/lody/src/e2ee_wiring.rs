@@ -421,72 +421,82 @@ impl WiredE2eeBundle {
         let clock = Arc::clone(&self.clock);
         let machine_id = self.machine_id.clone();
 
-        Ok(tokio::spawn(async move {
-            let private_controller = Arc::clone(&controller);
-            let private_shutdown = sync_shutdown.clone();
-            let private_handle = tokio::spawn(async move {
-                let mut ticks = tokio::time::interval(std::time::Duration::from_secs(60));
-                ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                loop {
-                    tokio::select! {
-                        () = private_shutdown.cancelled() => break,
-                        _ = ticks.tick() => {
-                            for ws in private_controller.list_managed_workspace_ids() {
-                                let result = tokio::time::timeout(
-                                    std::time::Duration::from_secs(30),
-                                    private_controller.refresh_private_rooms(&ws),
-                                ).await;
-                                if !matches!(result, Ok(Ok(()))) {
-                                    lody_telemetry::tracing::debug!("private sharing refresh pending");
+        Ok(lody_task_scope::spawn_tracked_named(
+            "lody.e2ee_supervisor",
+            async move {
+                let private_controller = Arc::clone(&controller);
+                let private_shutdown = sync_shutdown.clone();
+                let private_handle = lody_task_scope::spawn_tracked_named(
+                    "lody.e2ee_private_refresh",
+                    async move {
+                        let mut ticks = tokio::time::interval(std::time::Duration::from_secs(60));
+                        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        loop {
+                            tokio::select! {
+                                () = private_shutdown.cancelled() => break,
+                                _ = ticks.tick() => {
+                                    for ws in private_controller.list_managed_workspace_ids() {
+                                        let result = tokio::time::timeout(
+                                            std::time::Duration::from_secs(30),
+                                            private_controller.refresh_private_rooms(&ws),
+                                        ).await;
+                                        if !matches!(result, Ok(Ok(()))) {
+                                            lody_telemetry::tracing::debug!("private sharing refresh pending");
+                                        }
+                                    }
                                 }
                             }
                         }
-                    }
-                }
-            });
-            let sync_handle = tokio::spawn(async move {
-                let mut interval = tokio::time::interval(std::time::Duration::from_millis(1500));
-                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                loop {
-                    tokio::select! {
-                        () = sync_shutdown.cancelled() => break,
-                        _ = interval.tick() => {
-                            let ws_ids = sync_controller.list_managed_workspace_ids();
-                            for ws_id in ws_ids {
-                                if sync_shutdown.is_cancelled() {
-                                    break;
-                                }
-                                let state = sync_controller.mount_state(&ws_id);
-                                if state.wants_periodic_sync()
-                                    && let Err(sync_err) = sync_controller.sync_workspace_e2ee(&ws_id).await
-                                {
-                                    lody_telemetry::tracing::debug!(workspace_id = %ws_id, error = %sync_err, "e2ee periodic workspace sync failed");
+                    },
+                );
+                let sync_handle = lody_task_scope::spawn_tracked_named(
+                    "lody.e2ee_periodic_sync",
+                    async move {
+                        let mut interval =
+                            tokio::time::interval(std::time::Duration::from_millis(1500));
+                        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        loop {
+                            tokio::select! {
+                                () = sync_shutdown.cancelled() => break,
+                                _ = interval.tick() => {
+                                    let ws_ids = sync_controller.list_managed_workspace_ids();
+                                    for ws_id in ws_ids {
+                                        if sync_shutdown.is_cancelled() {
+                                            break;
+                                        }
+                                        let state = sync_controller.mount_state(&ws_id);
+                                        if state.wants_periodic_sync()
+                                            && let Err(sync_err) = sync_controller.sync_workspace_e2ee(&ws_id).await
+                                        {
+                                            lody_telemetry::tracing::debug!(workspace_id = %ws_id, error = %sync_err, "e2ee periodic workspace sync failed");
+                                        }
+                                    }
                                 }
                             }
                         }
-                    }
+                    },
+                );
+                run_streams_supervisor(
+                    controller,
+                    CodeCollabV3Publisher {
+                        bridge: keyring_bridge,
+                        snapshot: e2ee_v3_snapshot,
+                        runtime: publisher_runtime,
+                    },
+                    transport,
+                    handler,
+                    clock,
+                    machine_id,
+                    live_mode,
+                    shutdown,
+                )
+                .await;
+                private_handle.abort();
+                if let Err(join_err) = sync_handle.await {
+                    lody_telemetry::tracing::debug!(error = %join_err, "e2ee workspace sync supervisor join failed");
                 }
-            });
-            run_streams_supervisor(
-                controller,
-                CodeCollabV3Publisher {
-                    bridge: keyring_bridge,
-                    snapshot: e2ee_v3_snapshot,
-                    runtime: publisher_runtime,
-                },
-                transport,
-                handler,
-                clock,
-                machine_id,
-                live_mode,
-                shutdown,
-            )
-            .await;
-            private_handle.abort();
-            if let Err(join_err) = sync_handle.await {
-                lody_telemetry::tracing::debug!(error = %join_err, "e2ee workspace sync supervisor join failed");
-            }
-        }))
+            },
+        ))
     }
 }
 
@@ -2535,17 +2545,18 @@ async fn reconcile_rpc_workers(
             worker_id,
             tx: exit_tx.clone(),
         };
-        let handle = tokio::spawn(async move {
-            let _exit_signal = exit_signal;
-            let _active_context = context;
-            if let Err(err) = tx.run_loop(&ws, &mid, live_mode, h, worker_token).await {
-                lody_telemetry::tracing::debug!(
-                    workspace_id = %ws,
-                    error = %err.message,
-                    "e2ee streams rpc loop exited"
-                );
-            }
-        });
+        let handle =
+            lody_task_scope::spawn_tracked_named("lody.e2ee_streams_rpc_worker", async move {
+                let _exit_signal = exit_signal;
+                let _active_context = context;
+                if let Err(err) = tx.run_loop(&ws, &mid, live_mode, h, worker_token).await {
+                    lody_telemetry::tracing::debug!(
+                        workspace_id = %ws,
+                        error = %err.message,
+                        "e2ee streams rpc loop exited"
+                    );
+                }
+            });
         workers.insert(
             ws_id,
             ManagedRpcWorker {
@@ -2559,6 +2570,7 @@ async fn reconcile_rpc_workers(
 }
 
 #[cfg(test)]
+#[expect(clippy::disallowed_methods, reason = "test helper task")]
 mod tests {
     use super::*;
 

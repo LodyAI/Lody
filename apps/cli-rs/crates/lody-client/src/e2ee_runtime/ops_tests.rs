@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 use super::super::pairing::MachineOfferLifecycle;
 use super::*;
 use crate::host_bridge::{ClientHostBridge, KekCustodyPort};

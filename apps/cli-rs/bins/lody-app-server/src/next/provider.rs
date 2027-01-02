@@ -426,7 +426,7 @@ impl Auth {
         });
         *active = Some(login.clone());
         let reply = json!({"ticket":login.ticket});
-        drop(tokio::spawn(login.run(local)));
+        lody_task_scope::spawn_named("app_server.next_provider_login", login.run(local));
         Ok(reply)
     }
 }

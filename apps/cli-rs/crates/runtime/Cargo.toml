@@ -30,6 +30,7 @@ lody-env.workspace = true
 lody-kernel.workspace = true
 lody-ports.workspace = true
 lody-telemetry.workspace = true
+lody-task-scope.workspace = true
 loro.workspace = true
 loro-e2ee-core.workspace = true
 parking_lot.workspace = true

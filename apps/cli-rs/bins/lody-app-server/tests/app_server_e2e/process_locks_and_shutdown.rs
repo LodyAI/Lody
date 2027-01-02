@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 #![forbid(unsafe_code)]
 
 use super::*;

@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 use super::backend::BaguetteGatewayBackend;
 use super::baguette::{
     BaguetteH264Parser, BaguetteProcess, ExteriorButton, ExteriorGeometry, ExteriorScreen,

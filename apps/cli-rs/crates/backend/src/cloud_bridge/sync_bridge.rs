@@ -660,9 +660,12 @@ impl CloudCoordinator {
                         && self.reserve_workspace_bootstrap(&ws_id)
                     {
                         let coord = Arc::clone(&self);
-                        tokio::spawn(async move {
-                            coord.bootstrap_workspace_reserved(ws_id).await;
-                        });
+                        lody_task_scope::spawn_named(
+                            "backend.bootstrap_workspace.sync_bridge",
+                            async move {
+                                coord.bootstrap_workspace_reserved(ws_id).await;
+                            },
+                        );
                     }
                 }
                 let linked_ws: Vec<String> = self.workspace_links.lock().keys().cloned().collect();

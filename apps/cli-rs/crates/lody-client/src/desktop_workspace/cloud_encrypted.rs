@@ -350,18 +350,21 @@ impl DesktopWindow {
         let meta = self.next_meta(ws).await?;
         let stopped = authorization.stopped();
         let watched = ws.clone();
-        drop(tokio::spawn(async move {
-            let _cancel = stopped.clone().drop_guard();
-            loop {
-                tokio::select! {
-                    () = stopped.cancelled() => return,
-                    result = closed.recv() => match result {
-                        Ok(other) if other != watched => {}
-                        Ok(_) | Err(_) => return,
+        lody_task_scope::spawn_named(
+            "desktop_workspace.cloud_encrypted_close_watch",
+            async move {
+                let _cancel = stopped.clone().drop_guard();
+                loop {
+                    tokio::select! {
+                        () = stopped.cancelled() => return,
+                        result = closed.recv() => match result {
+                            Ok(other) if other != watched => {}
+                            Ok(_) | Err(_) => return,
+                        }
                     }
                 }
-            }
-        }));
+            },
+        );
         let reader = NextCloudReader {
             window: Arc::downgrade(self),
             meta,

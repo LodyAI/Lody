@@ -151,7 +151,7 @@ impl MachineMonitorPlane {
         if should_spawn {
             let plane = Arc::clone(self);
             let ws_id = workspace_id.to_string();
-            tokio::spawn(async move {
+            lody_task_scope::spawn_named("entry.machine_monitor_sampler", async move {
                 plane.run_workspace_sampling_loop(ws_id, force_rx).await;
             });
         }
@@ -213,6 +213,19 @@ impl MachineMonitorPlane {
         workspace_id: String,
         mut force_rx: watch::Receiver<u64>,
     ) {
+        struct SamplerStopGuard {
+            plane: Arc<MachineMonitorPlane>,
+            workspace_id: String,
+        }
+        impl Drop for SamplerStopGuard {
+            fn drop(&mut self) {
+                self.plane.mark_sampler_stopped(&self.workspace_id);
+            }
+        }
+        let _stop_guard = SamplerStopGuard {
+            plane: Arc::clone(&self),
+            workspace_id: workspace_id.clone(),
+        };
         let span = lody_telemetry::monitor_span("local_sampling_loop", &self.machine_id);
         span.in_scope(|| {
             lody_telemetry::tracing::debug!(workspace_id = %workspace_id, "starting local monitor sampling loop");

@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 use super::{
     ApplyDiscoveryOutcome, DiscoveredPr, DiscoveryTarget, apply_discovery_results,
     discover_github_branches, discover_gitlab_branches, discovery_target_key,

@@ -1074,15 +1074,18 @@ impl CloudCoordinator {
                                 // so link teardown during a long `when-idle` wait does not cancel it.
                                 let waiter_owner = owner.clone();
                                 let waiter_cancel = owner.root_cancel.clone();
-                                drop(tokio::spawn(async move {
-                                    waiter_owner
-                                        .execute_prepared_upgrade_trigger(
-                                            &waiter_cancel,
-                                            trigger,
-                                            Duration::from_secs(1),
-                                        )
-                                        .await;
-                                }));
+                                lody_task_scope::spawn_named(
+                                    "backend.prepared_upgrade_trigger",
+                                    async move {
+                                        waiter_owner
+                                            .execute_prepared_upgrade_trigger(
+                                                &waiter_cancel,
+                                                trigger,
+                                                Duration::from_secs(1),
+                                            )
+                                            .await;
+                                    },
+                                );
                             }
                         });
                         continue;
@@ -1283,6 +1286,7 @@ impl CloudCoordinator {
 }
 
 #[cfg(test)]
+#[expect(clippy::disallowed_methods, reason = "test helper task")]
 mod tests {
     use super::{
         AgentPollOutcome, CloudCoordinator, DataPlaneRoom, Receiver, WorkspaceCloudLink,

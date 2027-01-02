@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 use super::RawPipeClient;
 use async_trait::async_trait;
 use lody_app_protocol::{

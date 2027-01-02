@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 use super::*;
 use loro_repo_client::loro_repo_types::{
     ClientEnvelope, ClientRequest, RpcResult, ServerMessage, decode_json_body,

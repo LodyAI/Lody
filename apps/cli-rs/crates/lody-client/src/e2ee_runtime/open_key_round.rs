@@ -499,11 +499,12 @@ impl LoroE2eeRuntimeEngine {
             workspaces: Arc::clone(&self.workspaces),
             logout_gen: Arc::clone(&self.logout_gen),
         };
-        drop(tokio::spawn(ctx.run()));
+        lody_task_scope::spawn_named("lody_client.open_key_round", ctx.run());
     }
 }
 
 #[cfg(test)]
+#[expect(clippy::disallowed_methods, reason = "test helper task")]
 mod tests {
     use super::*;
     use crate::e2ee::{ClientE2eeEngine, E2eeCloudRpcPort};

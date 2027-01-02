@@ -975,6 +975,7 @@ pub fn bootstrap_credentials_from_electron_session_blocking(
 }
 
 #[cfg(test)]
+#[expect(clippy::disallowed_methods, reason = "test helper task")]
 mod tests {
     use super::*;
 

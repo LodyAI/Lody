@@ -260,7 +260,7 @@ fn spawn_detached_emulator(emu: &Path, avd: &str) -> PortResult<()> {
     let mut child = cmd
         .spawn()
         .map_err(|e| PortError::new(PortErrorKind::Unavailable, format!("launch emulator: {e}")))?;
-    tokio::spawn(async move {
+    lody_task_scope::spawn_named("runtime.android_emulator_reap", async move {
         drop(child.wait().await);
     });
     Ok(())
@@ -1069,7 +1069,7 @@ impl AndroidEmulatorManager {
         let data_dir = self.data_dir.clone();
         let runtime_base_url = self.runtime_base_url.clone();
 
-        tokio::spawn(async move {
+        lody_task_scope::spawn_named("runtime.android_emulator_preview", async move {
             let mut capture: Option<AndroidOpenedCapture> = None;
             let mut gateway: Option<DevicePreviewGateway> = None;
 
@@ -1326,7 +1326,7 @@ fn spawn_remote_tunnel(
     path: String,
     tunnel_gen: u64,
 ) {
-    tokio::spawn(async move {
+    lody_task_scope::spawn_named("runtime.android_emulator_tunnel", async move {
         let h_closed = Arc::clone(&handle);
         let on_closed: Box<dyn FnOnce() + Send> = Box::new(move || {
             let mut g = h_closed.inner.lock();

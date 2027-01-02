@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 #![cfg(feature = "connected")]
 
 use axum::extract::{Path as AxumPath, RawQuery, State};

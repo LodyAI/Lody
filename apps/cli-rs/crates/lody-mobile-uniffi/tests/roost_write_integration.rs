@@ -4,6 +4,7 @@
 //! free of `rusqlite` while exercising the full `LodyClientRuntime` + `RepoEngine` +
 //! `lody-mobile-projection` stack and loopback HTTP 403/503 upload ordering.
 
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 mod support;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
