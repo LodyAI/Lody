@@ -1,4 +1,9 @@
 import type { CloudPort, CloudGithubTokenPort } from '@lody/platform';
+import {
+  selectSealedNotificationContent,
+  sealPushNotification,
+  type NotificationSealer,
+} from '@/lib/notifications/sealed-notification-content';
 
 /** Encrypted CLI keys cannot delegate another account's personal GitHub identity. */
 export function encryptedGithubTokenPort(
@@ -57,7 +62,11 @@ export function encryptedGithubTokenPort(
  *   ([decision](../../../../../.agents/notes/implemented/feature/2026-10-28-e2ee-file-preview-availability.md)).
  *   The ordinary cloud proof verifier and simulator relay stay closed.
  */
-export function encryptedRuntimeCloudPort(port: CloudPort, accountId?: string): CloudPort {
+export function encryptedRuntimeCloudPort(
+  port: CloudPort,
+  accountId?: string,
+  sealNotification?: NotificationSealer
+): CloudPort {
   const access = port.access;
   const notifications = port.notifications;
   const notificationAccountId = notifications ? port.identity.userId : undefined;
@@ -78,30 +87,72 @@ export function encryptedRuntimeCloudPort(port: CloudPort, accountId?: string): 
     notifications: notifications
       ? {
           notifySessionCompleted: async (input) => {
-            if (input.userId === notificationAccountId)
-              await notifications.notifySessionCompleted(input);
+            if (input.userId !== notificationAccountId || !sealNotification) return;
+            const sealed = await sealPushNotification({
+              sealer: sealNotification,
+              recipientUserId: input.userId,
+              eventId: `turn:${input.sessionId}:${input.occurrenceId}`,
+              content: selectSealedNotificationContent(
+                input.outcome ?? 'succeeded',
+                input.presentation
+              ),
+            });
+            await notifications.notifySessionCompleted({
+              sessionId: input.sessionId,
+              occurrenceId: input.occurrenceId,
+              outcome: input.outcome ?? 'succeeded',
+              workspaceId: input.workspaceId,
+              workspaceSlug: input.workspaceSlug,
+              userId: input.userId,
+              sealed,
+            });
           },
           notifyPermissionRequested: async (input) => {
-            if (input.userId === notificationAccountId)
-              await notifications.notifyPermissionRequested(input);
+            if (input.userId !== notificationAccountId || !sealNotification) return;
+            const sealed = await sealPushNotification({
+              sealer: sealNotification,
+              recipientUserId: input.userId,
+              eventId: `request:${input.sessionId}:${input.requestId}:${input.toolCallId}`,
+              content: selectSealedNotificationContent(
+                input.requestKind === 'ask_user_question' ? 'question' : 'permission',
+                input.presentation
+              ),
+            });
+            await notifications.notifyPermissionRequested({
+              sessionId: input.sessionId,
+              requestId: input.requestId,
+              toolCallId: input.toolCallId,
+              requestKind: input.requestKind,
+              workspaceId: input.workspaceId,
+              workspaceSlug: input.workspaceSlug,
+              userId: input.userId,
+              sealed,
+            });
           },
           recordPermissionRequested: async (input) => {
+            // The Inbox row keeps only kind, route/ids and timestamps; no titles or tool labels.
             if (input.userId === notificationAccountId)
-              await notifications.recordPermissionRequested(input);
+              await notifications.recordPermissionRequested({
+                sessionId: input.sessionId,
+                requestId: input.requestId,
+                toolCallId: input.toolCallId,
+                requestKind: input.requestKind,
+                workspaceId: input.workspaceId,
+                workspaceSlug: input.workspaceSlug,
+                userId: input.userId,
+              });
           },
           resolvePermissionRequested: async (input) => {
             if (input.userId === notificationAccountId)
-              await notifications.resolvePermissionRequested(input);
+              await notifications.resolvePermissionRequested({
+                sessionId: input.sessionId,
+                requestId: input.requestId,
+                toolCallId: input.toolCallId,
+                workspaceId: input.workspaceId,
+                userId: input.userId,
+              });
           },
-          syncLiveActivitySummary: async (input) => {
-            if (input.userId !== notificationAccountId)
-              return { sent: false, reason: 'different_recipient' };
-            return notifications.syncLiveActivitySummary({
-              ...input,
-              items: input.items.map(({ permissionRequestId: _requestId, ...item }) => item),
-              permissionAlert: undefined,
-            });
-          },
+          syncLiveActivitySummary: async () => ({ sent: false, reason: 'e2ee_unsupported' }),
         }
       : null,
     remotePreview: {
