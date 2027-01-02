@@ -34,6 +34,14 @@ def model_mutations(source,config):
   mutated=config.replace(key+' = FALSE',key+' = TRUE')
   mutated=re.sub(r'(?m)^INVARIANTS .*$',f'INVARIANTS TypeOK {prop}',mutated)
   yield prop,source,mutated
+ for prop,guard,broken in [
+  ('ReadHonorsClaim', 'bIntent /\\ ~readAck /\\ bBatch = "none"', 'bIntent /\\ ~readAck'),
+  ('EmptyHasEvidence', 'settledEmpty \\/ (CanPrepareB /\\ readAck)', 'settledEmpty \\/ CanPrepareB'),
+  ('RelaunchRespectsHold', '~bRunning /\\ ~retryHeld', '~bRunning'),
+ ]:
+  require(source.count(guard)==1,f'Scheduler guard moved for {prop}')
+  mutated=re.sub(r'(?m)^INVARIANTS .*$',f'INVARIANTS TypeOK {prop}',config)
+  yield prop,source.replace(guard,broken),mutated
  prop='ConsumedOnlyAfterStart'
  start=source.index('PrepareBatch ==');end=source.index('\n\n',start)
  part=source[start:end]
