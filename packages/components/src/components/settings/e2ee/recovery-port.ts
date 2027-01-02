@@ -221,7 +221,8 @@ export type RecoverySecurityEvent = {
   readonly occurredAt: number;
 };
 export type RecoveryWorkspaceStatus =
-  | { readonly kind: 'notSet' }
+  /** This device made no backup. `restored`: it opened the workspace with the current backup. */
+  | { readonly kind: 'notSet'; readonly restored?: true }
   | { readonly kind: 'saved' }
   | { readonly kind: 'verified'; readonly update: number }
   /** Its recovery device was revoked, so only replacing the whole backup covers it again. */

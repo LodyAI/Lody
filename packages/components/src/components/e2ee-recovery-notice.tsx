@@ -80,7 +80,7 @@ const styles = stylex.create({
   },
 });
 
-/** Dismissible card on the encrypted chat landing while no recovery backup is verified yet.
+/** Dismissible card on the encrypted chat landing while no recovery backup is known to work.
  * One prompt at a time: `children` is the next prompt, shown only while this one is not. */
 export function E2eeRecoveryNotice({
   workspaceId,

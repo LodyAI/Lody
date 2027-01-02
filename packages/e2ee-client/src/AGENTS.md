@@ -36,6 +36,8 @@ calling `finish`.
 `recoveryWorkspaceStatus` is the one plan status rule for every host. A workspace is
 `verified` only while the recovery device its journal names is active in the host's
 stored verified ledger; a revoked one is `revoked`, and an unreadable ledger is `unknown`.
+A workspace this device only restored stays `notSet`, with `restored` while the exact recovery
+device that admitted it is active; an unreadable ledger drops `restored`, so hosts still remind.
 Hosts read that ledger locally, so the plan adds no network round trip. Setup and restore
 retry their own `Conflict` a bounded number of times (`retryDisplacedOriginal`); core keeps
 one submission per call.

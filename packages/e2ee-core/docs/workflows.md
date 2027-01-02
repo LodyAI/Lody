@@ -388,7 +388,9 @@ current (setup, test, replace, skip) and performs a restore. A setup whose envel
 is overtaken by a record that revokes R or replaces the key returns `Pending`; only the
 caller's own membership check reports lost access. `readWorkspaceRecoveryProgress` returns
 R's transport key once setup saw R admitted, and a host counts the backup only while that
-device is active in its verified ledger. `revokeOtherRecoveryDevices`
+device is active in its verified ledger. For a workspace this device restored from the vault
+without a setup of its own, it returns stage `restored` and, in `restoredBy`, the deviceId of
+the R that admitted it, under the same condition. `revokeOtherRecoveryDevices`
 revokes every other recovery device of the membership from the verified ledger, for
 whole-vault replacement. A restore stops unless the
 ledger contains the package's `head` and `length` checkpoint. A recovery device

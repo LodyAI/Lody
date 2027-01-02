@@ -1,4 +1,4 @@
-import { Clock, Data, Effect, Exit, Result, Schema, Semaphore } from 'effect';
+import { Clock, Data, Effect, Exit, Option, Result, Schema, Semaphore } from 'effect';
 import * as Bytes from '../foundation/bytes';
 import { bytesEqual } from '../foundation/cbor';
 import { copyEpochKeyBytes, disposeEpochKey } from '../foundation/epoch-key';
@@ -1395,6 +1395,9 @@ export const memoryRecoveryEpochKeys = () => {
  * (empty, not canonical CBOR, or not a progress record) is reported with stage `unknown`
  * rather than failing the read: the journal persists, so one damaged row would otherwise
  * hide every workspace's state on this device for good. The row itself is left untouched.
+ * A workspace this device restored from this vault, without a setup of its own, has stage
+ * `restored` and names the recovery device that admitted it. That R may no longer be the
+ * vault's selected entry once a host offers the per-workspace `replace`; none does today.
  */
 export const readWorkspaceRecoveryProgress = Effect.fnUntraced(function* (
   local: RecoveryVaultLocalStore,
@@ -1404,17 +1407,41 @@ export const readWorkspaceRecoveryProgress = Effect.fnUntraced(function* (
   const progress: {
     readonly genesis: string;
     readonly membershipId: string;
-    readonly stage: typeof ProgressSchema.Type.stage | 'unknown';
+    readonly stage: typeof ProgressSchema.Type.stage | 'unknown' | 'restored';
     readonly testedEpoch: number | null;
     /** R's transport key once this device saw R admitted. The caller checks it is still active. */
     readonly recoveryDevice: string | null;
+    /** `restored` only: the deviceId of R that signed this device's admission. */
+    readonly restoredBy?: string;
   }[] = [];
+  const restored: typeof progress = [];
   const unreadable = { stage: 'unknown', testedEpoch: null, recoveryDevice: null } as const;
   for (const row of yield* local.list(prefix)) {
     const parts = row.key.slice(prefix.length).split('/');
-    if (parts.length !== 2) continue;
     const genesis = parts[0]!,
       membershipId = parts[1]!;
+    if (parts.length === 3 && parts[2] === 'restore') {
+      // An unreadable intent only loses the hint that this device restored from this vault.
+      const signer = yield* Effect.option(
+        attempt(() => {
+          const intent = Result.getOrThrow(
+            Schema.decodeUnknownResult(RestoreSchema)(parseCanonical(row.value))
+          );
+          return hex(Result.getOrThrow(decodeRecord(intent.record)).body.signer.toBytes());
+        })
+      );
+      if (Option.isSome(signer))
+        restored.push({
+          genesis,
+          membershipId,
+          stage: 'restored',
+          testedEpoch: null,
+          recoveryDevice: null,
+          restoredBy: signer.value,
+        });
+      continue;
+    }
+    if (parts.length !== 2) continue;
     let value: unknown;
     try {
       value = parseCanonical(row.value);
@@ -1436,5 +1463,11 @@ export const readWorkspaceRecoveryProgress = Effect.fnUntraced(function* (
       recoveryDevice: decoded.success.recoveryDevice ?? null,
     });
   }
+  // This device's own setup says more than the restore that preceded it.
+  for (const row of restored)
+    if (
+      !progress.some((own) => own.genesis === row.genesis && own.membershipId === row.membershipId)
+    )
+      progress.push(row);
   return progress;
 });

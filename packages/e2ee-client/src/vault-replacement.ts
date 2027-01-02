@@ -136,7 +136,9 @@ export const readVaultMethods = (input: {
   });
 
 export type RecoveryWorkspaceStatus =
-  | { readonly kind: 'notSet' }
+  /** This device made no backup. `restored`: it was admitted through the current backup,
+   * whose recovery device is still active, so the workspace has one all the same. */
+  | { readonly kind: 'notSet'; readonly restored?: true }
   | { readonly kind: 'saved' }
   | { readonly kind: 'verified'; readonly update: number }
   /** Its recovery device was revoked. This vault can never cover it again; a new one can. */
@@ -149,14 +151,23 @@ export const recoveryWorkspaceStatus = Effect.fnUntraced(function* (
   progress:
     | Pick<
         Effect.Success<ReturnType<typeof readWorkspaceRecoveryProgress>>[number],
-        'stage' | 'testedEpoch' | 'recoveryDevice'
+        'stage' | 'testedEpoch' | 'recoveryDevice' | 'restoredBy'
       >
     | undefined,
-  /** The workspace's devices in the verified ledger, by transport key. */
-  ledgerDevices: Effect.Effect<readonly { readonly key: string; readonly kind: string }[], unknown>
+  /** The workspace's devices in the verified ledger, by transport key and deviceId. */
+  ledgerDevices: Effect.Effect<
+    readonly { readonly key: string; readonly deviceId?: string; readonly kind: string }[],
+    unknown
+  >
 ): Effect.fn.Return<RecoveryWorkspaceStatus> {
   if (!progress) return { kind: 'notSet' };
   if (progress.stage === 'unknown') return { kind: 'unknown' };
+  if (progress.stage === 'restored') {
+    const active = yield* Effect.orElseSucceed(ledgerDevices, () => []);
+    return active.some((row) => row.kind === 'recovery' && row.deviceId === progress.restoredBy)
+      ? { kind: 'notSet', restored: true }
+      : { kind: 'notSet' };
+  }
   if (progress.recoveryDevice === null) return { kind: 'saved' };
   const devices = yield* Effect.exit(ledgerDevices);
   if (Exit.isFailure(devices)) return { kind: 'unknown' };

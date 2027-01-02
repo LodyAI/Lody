@@ -265,6 +265,39 @@ it('stops showing a workspace as backed up once its recovery device is revoked',
   expect(await status()).toEqual({ kind: 'revoked' });
 }, 60_000);
 
+it('knows a workspace was restored from the current backup only while that backup opens it', async () => {
+  const f = await load();
+  const status = async (id: string) =>
+    (await f.portPlan()).covered.find((row) => row.id === id)?.status;
+  // Another computer made the backup, so this one starts without its journal.
+  await new Promise((resolve, reject) => {
+    const request = indexedDB.deleteDatabase('lody-e2ee:web:recovery:v1:"abc"');
+    request.onsuccess = resolve;
+    request.onerror = reject;
+  });
+  await f.portRestore();
+  expect(await status('A')).toEqual({ kind: 'notSet', restored: true });
+  // This device's own backup replaces the hint.
+  await f.setupWorkspace('B');
+  expect(await status('B')).toEqual({ kind: 'verified', update: 0 });
+  await f.revokeRecoveryDevices('A');
+  expect(await f.openStatus('A')).toMatchObject({ hasCurrentKey: true });
+  expect(await status('A')).toEqual({ kind: 'notSet' });
+}, 60_000);
+
+it('does not count a restore from a backup that was since replaced', async () => {
+  const f = await load();
+  // Restores every workspace, then makes another vault current without covering them.
+  await f.admitted();
+  const devices = f.state().records.find((row) => row.id === 'A')!.devices;
+  expect(devices.some((row) => row.kind === 'recovery')).toBe(true);
+  expect((await f.portPlan()).covered.map((row) => row.status)).toEqual([
+    { kind: 'notSet' },
+    { kind: 'notSet' },
+    { kind: 'notSet' },
+  ]);
+}, 60_000);
+
 it('resumes the original an earlier attempt landed instead of resubmitting a fresh signature', async () => {
   const { Effect, Result } = await import('effect');
   const { importBrowserDevice } = await import('@lody/e2ee-core/adapters/browser-crypto');

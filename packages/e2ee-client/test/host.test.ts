@@ -662,6 +662,31 @@ describe('vault replacement resilience under per-workspace access loss', () => {
   });
 });
 
+describe('status of a workspace this device only restored', () => {
+  const restoredBy = 'aa';
+  const row = (deviceId: string, kind: string) => ({
+    key: `transport-${deviceId}`,
+    deviceId,
+    kind,
+  });
+  it.each([
+    ['its recovery device is active', [row('aa', 'recovery')], { kind: 'notSet', restored: true }],
+    // Another member's backup cannot open this account's workspace.
+    ['only another recovery device is active', [row('bb', 'recovery')], { kind: 'notSet' }],
+    ['the ledger cannot be read', null, { kind: 'notSet' }],
+  ])('when %s', async (_, devices, expected) => {
+    const { recoveryWorkspaceStatus } = await import('../src/vault-replacement');
+    const progress = {
+      stage: 'restored',
+      testedEpoch: null,
+      recoveryDevice: null,
+      restoredBy,
+    } as const;
+    const ledger = devices ? Effect.succeed(devices) : Effect.fail(new Error('locked'));
+    expect(await Effect.runPromise(recoveryWorkspaceStatus(progress, ledger))).toEqual(expected);
+  });
+});
+
 describe('remote round deadline', () => {
   const round = (remote: number, local: number) =>
     Effect.gen(function* () {

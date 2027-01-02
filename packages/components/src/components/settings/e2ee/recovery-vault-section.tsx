@@ -371,7 +371,7 @@ export function notifyWorkspaceRecoveryChanged(accountId?: string | null) {
   for (const listener of recoveryChangeListeners) listener(accountId);
 }
 
-/** `ready` needs a verified backup. `unknown` covers recovery that is off here or cannot be
+/** `ready` needs a backup verified here or one this device was restored from. `unknown` covers recovery that is off here or cannot be
  * read; `loading` only the first read of this account and workspace. */
 export type WorkspaceRecoveryReady = 'loading' | 'ready' | 'missing' | 'unknown';
 
@@ -408,7 +408,7 @@ export function useWorkspaceRecoveryReady(
             ? 'missing'
             : status === undefined || status.kind === 'unknown'
               ? 'unknown'
-              : status.kind === 'verified'
+              : status.kind === 'verified' || (status.kind === 'notSet' && status.restored)
                 ? 'ready'
                 : 'missing',
         });
