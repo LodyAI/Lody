@@ -22,6 +22,7 @@ import {
   type SessionHistorySubscription,
   type SessionHistorySubscriptionRequest,
   isBotBackgroundContextSession,
+  readSessionBotId,
   isBotWatchdogTurn,
   isContainedSession,
   resolveProjectFromSessionMeta,
@@ -3357,6 +3358,35 @@ export class MessageHandler {
     service: import('@/bot/bot-collab-request-service').BotCollabRequestService | undefined
   ): void {
     this.botRuntime.setCollabRequests(service);
+  }
+
+  async syncBotPrObservations(
+    meta: SessionMeta,
+    observations: readonly {
+      readonly url: string;
+      readonly status: import('@lody/shared').PrStatus;
+      readonly headSha?: string;
+      readonly mergeState: import('@lody/shared').SessionPullRequestMergeState | null;
+    }[],
+    members?: readonly SessionMeta[]
+  ): Promise<void> {
+    if (this.cleanedUp || observations.length === 0) return;
+    const seen = new Set<string>();
+    const candidates = [meta, ...(members ?? [])];
+    for (const candidate of candidates) {
+      if (!candidate.id) continue;
+      if (candidate.userId && candidate.userId !== this.userId) continue;
+      const botId = readSessionBotId(candidate) ?? candidate.openedByBotId?.trim();
+      if (!botId) continue;
+      const dedupeKey = `${candidate.id}:${botId}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      await this.botDomainCards.syncPrObservations({
+        sessionId: candidate.id,
+        botId,
+        observations,
+      });
+    }
   }
 
   enqueueSessionCheck(sessionId: SessionId): void {
@@ -8249,6 +8279,11 @@ export class MessageHandler {
         !this.deletedSessionIds.has(sessionId) &&
         this.sessionManager.getSession(sessionId)?.hasLiveAgentProcess?.() !== false
       );
+      await this.botRuntime.maybeAppendTurnEndDigest({
+        sessionId,
+        turnId,
+        backend,
+      });
       const persisted = await backend.applyHistoryAction({
         kind: 'finish-assistant',
         turnId,

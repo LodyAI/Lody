@@ -562,6 +562,19 @@ export class MachineRuntime {
     return this.handler?.createBotCollabAttachmentPort();
   }
 
+  async syncBotPrObservations(
+    meta: import('@lody/shared').SessionMeta,
+    observations: readonly {
+      readonly url: string;
+      readonly status: import('@lody/shared').PrStatus;
+      readonly headSha?: string;
+      readonly mergeState: import('@lody/shared').SessionPullRequestMergeState | null;
+    }[],
+    members?: readonly import('@lody/shared').SessionMeta[]
+  ): Promise<void> {
+    await this.handler?.syncBotPrObservations(meta, observations, members);
+  }
+
   enqueueSessionCheck(sessionId: SessionId): void {
     this.handler?.enqueueSessionCheck(sessionId);
   }

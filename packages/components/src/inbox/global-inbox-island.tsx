@@ -905,6 +905,7 @@ function InboxRowView({
 export interface GlobalInboxIslandViewProps {
   readonly controller: InboxController;
   readonly shortcutHint?: string | null;
+  readonly hideCollapsedPill?: boolean;
 }
 
 /**
@@ -912,7 +913,11 @@ export interface GlobalInboxIslandViewProps {
  * Decoupled from all domain sources: renders whatever InboxItems are
  * contributed into the active InboxController.
  */
-export function GlobalInboxIslandView({ controller, shortcutHint }: GlobalInboxIslandViewProps) {
+export function GlobalInboxIslandView({
+  controller,
+  shortcutHint,
+  hideCollapsedPill = false,
+}: GlobalInboxIslandViewProps) {
   const { t } = useTranslation();
   const rootRef = useRef<HTMLDivElement>(null);
   const [busyActionKey, setBusyActionKey] = useState<string | null>(null);
@@ -1022,6 +1027,7 @@ export function GlobalInboxIslandView({ controller, shortcutHint }: GlobalInboxI
   };
 
   if (!isOpen) {
+    if (hideCollapsedPill) return null;
     const darkIslandClasses = forcedThemeClassNames('dark');
     if (peekItem) {
       const extraCount = Math.max(0, actionCount - 1);
@@ -1467,10 +1473,16 @@ function useInboxToggleBinding(id: ShortcutCommandId): string | null {
 }
 
 /** Connected Global Inbox Dynamic Island mounted in the workspace shell. */
-export function GlobalInboxIsland() {
+export function GlobalInboxIsland({ hideCollapsedPill }: { hideCollapsedPill?: boolean } = {}) {
   const controller = useOptionalInbox();
   const binding = useInboxToggleBinding('inbox.toggle');
   if (!controller) return null;
   const shortcutHint = binding ? formatKeyBinding(binding) : null;
-  return <GlobalInboxIslandView controller={controller} shortcutHint={shortcutHint} />;
+  return (
+    <GlobalInboxIslandView
+      controller={controller}
+      shortcutHint={shortcutHint}
+      hideCollapsedPill={hideCollapsedPill}
+    />
+  );
 }

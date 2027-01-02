@@ -8,6 +8,7 @@ import {
   resolveActiveAssistantTurnId,
   resolveSessionConversationConfig,
   toBotProfile,
+  type BotInboxCardDoc,
   type BotReplyRef,
   type GenuiConnectorSetupRequest,
   type MessageQueueItem,
@@ -131,8 +132,12 @@ import { toast } from '@/lib/toast';
 import { useResolvedTheme } from '@/theme-provider';
 import { BotConversationEmptyState } from './bot-conversation-empty-state';
 import { BotMessageStream, type BotMessageStreamHandle } from './bot-message-stream';
-import { usePendingBotDecisions } from './use-pending-bot-decisions';
-import { useRegisterActiveBotInboxDecisions } from '../../inbox';
+import { BotNeedsYouDeck } from './bot-needs-you-deck';
+import { BotQuestionEyebrow } from './bot-question-card';
+import { findLatestOpenBotQuestion } from './bot-stream-model';
+import { sendBotInboxAction } from '@/lib/bot-inbox-client';
+import { Inbox, X as CloseIcon } from 'lucide-react';
+
 import {
   hydrateBotMentionsFromText,
   useBotMentionItems,
@@ -177,6 +182,8 @@ export interface BotChatSurfaceHandle {
 interface BotChatSurfaceProps {
   session: SessionMeta;
   bot?: WorkspaceBot | null;
+  botAvatarUrl?: string | null;
+  onOpenBotSettings?: () => void;
   isVisible?: boolean;
   syncEnabled?: boolean;
   replyDraft?: BotReplyRef | null;
@@ -189,6 +196,16 @@ interface BotChatSurfaceProps {
   toolbarContainer?: HTMLElement | null;
   /** Optional slot rendered at the end of the top bar toolbar (e.g. sidebar toggle). */
   toolbarEndSlot?: React.ReactNode;
+  /** Controls rendered on the left edge of the centered-avatar top row (desktop). */
+  headerLeftSlot?: React.ReactNode;
+  /** Controls rendered on the right edge of the centered-avatar top row (desktop). */
+  headerRightSlot?: React.ReactNode;
+  /** Window inset styles for the left edge of the centered-avatar top row. */
+  headerLeftXstyle?: stylex.StyleXStyles;
+  /** Window inset styles for the right edge of the centered-avatar top row. */
+  headerRightXstyle?: stylex.StyleXStyles;
+  /** Render the frameless Electron drag strip across the single top row. */
+  showWindowDragStrip?: boolean;
 }
 
 const styles = stylex.create({
@@ -214,6 +231,13 @@ const styles = stylex.create({
     position: 'relative',
     display: 'flex',
     flexDirection: 'column',
+    transitionProperty: 'opacity, filter',
+    transitionDuration: '200ms',
+    transitionTimingFunction: 'cubic-bezier(0.22, 1, 0.36, 1)',
+  },
+  messageAreaBlurred: {
+    opacity: 0.42,
+    filter: 'blur(2.5px)',
   },
   stream: {
     flex: 1,
@@ -229,6 +253,60 @@ const styles = stylex.create({
     display: 'inline-flex',
     alignItems: 'center',
     gap: space[1],
+  },
+  eyebrowStack: {
+    display: 'flex',
+    flexDirection: 'column',
+  },
+  eyebrowDivider: {
+    height: 1,
+    backgroundColor: colors.separator,
+    marginInline: space[2],
+    opacity: 0.7,
+  },
+  inboxReplyBanner: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
+    width: '100%',
+    boxSizing: 'border-box',
+    paddingBlock: 6,
+    paddingInline: 10,
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    color: colors.label,
+  },
+  inboxReplyLeft: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 6,
+    minWidth: 0,
+  },
+  inboxReplyIcon: {
+    flexShrink: 0,
+    color: colors.secondaryLabel,
+  },
+  inboxReplyText: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  inboxReplyPrefix: {
+    color: colors.secondaryLabel,
+  },
+  inboxReplyTitle: {
+    fontWeight: 500,
+  },
+  inboxReplyClose: {
+    flexShrink: 0,
+    borderWidth: 0,
+    backgroundColor: 'transparent',
+    padding: 2,
+    display: 'inline-flex',
+    cursor: 'pointer',
+    color: { default: colors.secondaryLabel, ':hover': colors.label },
   },
   dropOverlay: {
     position: 'absolute',
@@ -268,6 +346,8 @@ export const BotChatSurface = memo(
     {
       session,
       bot = null,
+      botAvatarUrl = null,
+      onOpenBotSettings,
       isVisible = true,
       syncEnabled = true,
       replyDraft = null,
@@ -278,6 +358,11 @@ export const BotChatSurface = memo(
       onThreadHostStateChange,
       toolbarContainer,
       toolbarEndSlot,
+      headerLeftSlot,
+      headerRightSlot,
+      headerLeftXstyle,
+      headerRightXstyle,
+      showWindowDragStrip = false,
     },
     ref
   ) {
@@ -315,6 +400,27 @@ export const BotChatSurface = memo(
     const authToken = useAtomValue(authTokenAtom);
     const [connectorSetupRequest, setConnectorSetupRequest] =
       useState<GenuiConnectorSetupRequest | null>(null);
+    const [inboxReplyCard, setInboxReplyCard] = useState<BotInboxCardDoc | null>(null);
+    const [deckState, setDeckState] = useState<{ expanded: boolean; peeking: boolean }>({
+      expanded: false,
+      peeking: false,
+    });
+    const footerRef = useRef<HTMLDivElement | null>(null);
+    const [footerHeight, setFooterHeight] = useState(148);
+    useEffect(() => {
+      const node = footerRef.current;
+      if (!node || typeof ResizeObserver === 'undefined') return;
+      const update = () => setFooterHeight(Math.round(node.getBoundingClientRect().height) || 148);
+      update();
+      const observer = new ResizeObserver(update);
+      observer.observe(node);
+      return () => observer.disconnect();
+    }, []);
+    const handleDeckExpandedChange = useCallback((expanded: boolean, peeking: boolean) => {
+      setDeckState((prev) =>
+        prev.expanded === expanded && prev.peeking === peeking ? prev : { expanded, peeking }
+      );
+    }, []);
 
     useEffect(() => {
       directDispatchInFlightRef.current = false;
@@ -895,7 +1001,8 @@ export const BotChatSurface = memo(
             return false;
           }
         }
-        return await mcpSelection.send(
+        const targetCard = inboxReplyCard;
+        const sent = await mcpSelection.send(
           session.id,
           options,
           (mcpServerIds) => dispatchInputBlocks(inputBlocks, { ...options, mcpServerIds }),
@@ -916,18 +1023,44 @@ export const BotChatSurface = memo(
             );
           }
         );
+        if (sent && targetCard && workspaceId) {
+          setInboxReplyCard(null);
+          const note = extractPromptPreviewFromInputBlocks(inputBlocks).trim();
+          if (
+            note &&
+            targetCard.kind !== 'permission' &&
+            targetCard.kind !== 'secret' &&
+            targetCard.kind !== 'pr_gate'
+          ) {
+            void sendBotInboxAction({
+              machineId: session.machineId,
+              workspaceId: workspaceId as WorkspaceId,
+              sessionId: targetCard.sourceSessionId as typeof session.id,
+              action: { kind: 'resolve', cardId: targetCard.id, note, notifyAgent: false },
+            }).then((result) => {
+              if (!result.ok) {
+                toast.error(t('inbox.bot.actionFailed', 'Could not update this card'), {
+                  description: result.error,
+                });
+              }
+            });
+          }
+        }
+        return sent;
       },
       [
         authToken,
         bot?.id,
         currentUser,
         dispatchInputBlocks,
+        inboxReplyCard,
         isOwnPrimaryBot,
         mcpSelection,
         pendingSender,
         pendingSenderUserId,
         runtime,
         session.id,
+        session.machineId,
         t,
         workspaceBots,
         workspaceId,
@@ -1029,6 +1162,67 @@ export const BotChatSurface = memo(
           onClear={onClearReplyDraft}
           onOpenThread={onOpenThread}
         />
+      ) : null;
+    const openBotQuestion = useMemo(
+      () => findLatestOpenBotQuestion(streamItems, session.id),
+      [session.id, streamItems]
+    );
+    const questionEyebrowNode = openBotQuestion ? (
+      <BotQuestionEyebrow
+        key={openBotQuestion.id}
+        question={openBotQuestion}
+        sessionId={session.id}
+      />
+    ) : null;
+    const inboxReplyBannerNode = inboxReplyCard ? (
+      <div data-bot-inbox-reply-target="" {...stylex.props(styles.inboxReplyBanner)}>
+        <div {...stylex.props(styles.inboxReplyLeft)}>
+          <Inbox size={13} aria-hidden="true" {...stylex.props(styles.inboxReplyIcon)} />
+          <span {...stylex.props(styles.inboxReplyText)}>
+            <span {...stylex.props(styles.inboxReplyPrefix)}>
+              {t('inbox.bot.replyingTo', 'Replying to')}{' '}
+            </span>
+            <span {...stylex.props(styles.inboxReplyTitle)}>{inboxReplyCard.title}</span>
+          </span>
+        </div>
+        <button
+          type="button"
+          aria-label={t('inbox.bot.detachReply', 'Detach inbox reply target')}
+          onClick={() => setInboxReplyCard(null)}
+          {...stylex.props(styles.inboxReplyClose)}
+        >
+          <CloseIcon size={13} aria-hidden="true" />
+        </button>
+      </div>
+    ) : null;
+    const queuedMessagesNode =
+      (queueItems.length > 0 || hasPendingQueue) && !shouldReplaceComposerWithPermission ? (
+        <MessageQueueDisplay
+          sessionId={session.id}
+          items={queueItems}
+          onRemove={handleRemoveQueueItem}
+          onReorder={reorderMessageQueueItem}
+          onEditStart={() => undefined}
+          onSteer={() => undefined}
+          showSteerAction={false}
+          roomy={isMobile}
+          footerPosition={isMobile ? 'inline' : 'below'}
+        />
+      ) : null;
+    const desktopTrayQueueNode = !isMobile ? queuedMessagesNode : null;
+    const eyebrowParts = [questionEyebrowNode, desktopTrayQueueNode, inboxReplyBannerNode].filter(
+      Boolean
+    );
+    const composerEyebrowNode =
+      eyebrowParts.length > 0 ? (
+        <div {...stylex.props(styles.eyebrowStack)}>
+          {eyebrowParts.map((part, idx) => (
+            <div key={idx}>
+              {idx > 0 ? <div {...stylex.props(styles.eyebrowDivider)} aria-hidden="true" /> : null}
+              {part}
+            </div>
+          ))}
+        </div>
       ) : null;
     const composerBannerNode =
       collabSendModeBannerNode || replyBannerNode ? (
@@ -1141,8 +1335,44 @@ export const BotChatSurface = memo(
             </div>
           ) : null}
           <div {...stylex.props(styles.body)}>
+            {bot && workspaceId ? (
+              <BotNeedsYouDeck
+                botId={bot.id}
+                botName={bot.name}
+                avatarUrl={botAvatarUrl}
+                workspaceId={workspaceId as WorkspaceId}
+                machineId={session.machineId}
+                bottomOffset={footerHeight + 12}
+                headerLeftSlot={headerLeftSlot}
+                headerRightSlot={headerRightSlot}
+                headerLeftXstyle={headerLeftXstyle}
+                headerRightXstyle={headerRightXstyle}
+                showWindowDragStrip={showWindowDragStrip}
+                onOpenBotSettings={onOpenBotSettings}
+                onExpandedChange={handleDeckExpandedChange}
+                onScrimWheel={(deltaX, deltaY) => streamRef.current?.scrollBy(deltaX, deltaY)}
+                onFixConflicts={(prUrl, prTitle) => {
+                  inputAreaRef.current?.setInputText(
+                    `Please rebase and resolve merge conflicts on ${prTitle ? `"${prTitle}" ` : ''}(${prUrl}), then re-run checks.`
+                  );
+                  inputAreaRef.current?.focusInput();
+                }}
+                onReplyInChat={(card) => {
+                  setInboxReplyCard(card);
+                  inputAreaRef.current?.focusInput();
+                }}
+              />
+            ) : null}
             <BotCollabApprovalBanner bot={bot} />
-            <div {...stylex.props(styles.messageArea)}>
+            <div
+              {...stylex.props(
+                styles.messageArea,
+                deckState.expanded && !deckState.peeking && styles.messageAreaBlurred
+              )}
+              style={
+                bot ? ({ '--conversation-top-inset': '96px' } as React.CSSProperties) : undefined
+              }
+            >
               <ErrorBoundary
                 name="BotMessageStream"
                 variant="section"
@@ -1185,7 +1415,7 @@ export const BotChatSurface = memo(
               </ErrorBoundary>
             </div>
 
-            <div {...stylex.props(styles.footer)}>
+            <div ref={footerRef} {...stylex.props(styles.footer)}>
               <FloatingPermissionRequest
                 onRespond={() => {
                   void ensureCloudMachineAwake(session.machineId, { reason: 'send' });
@@ -1251,22 +1481,7 @@ export const BotChatSurface = memo(
                         ? 'syncing'
                         : null
                 }
-                queue={
-                  (queueItems.length > 0 || hasPendingQueue) &&
-                  !shouldReplaceComposerWithPermission ? (
-                    <MessageQueueDisplay
-                      sessionId={session.id}
-                      items={queueItems}
-                      onRemove={handleRemoveQueueItem}
-                      onReorder={reorderMessageQueueItem}
-                      onEditStart={() => undefined}
-                      onSteer={() => undefined}
-                      showSteerAction={false}
-                      roomy={isMobile}
-                      footerPosition={isMobile ? 'inline' : 'below'}
-                    />
-                  ) : undefined
-                }
+                queue={isMobile ? (queuedMessagesNode ?? undefined) : undefined}
               />
 
               {!shouldReplaceComposerWithPermission ? (
@@ -1309,6 +1524,7 @@ export const BotChatSurface = memo(
                   composerAgent={composerAgent}
                   messageHistory={conversationView}
                   onInputValueChange={isOwnPrimaryBot ? handleComposerInputChange : undefined}
+                  eyebrow={composerEyebrowNode}
                   replyBanner={composerBannerNode}
                   replyTo={replyDraft}
                   onReplySubmitted={onClearReplyDraft}

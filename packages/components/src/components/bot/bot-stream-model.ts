@@ -4,9 +4,11 @@ import {
   parseBotCollabResultWakePrompt,
   parseBotTriggerWakePrompt,
   parseBotWatchdogWakePrompt,
+  type BotQuestionDoc,
   type MessageContent,
   type SessionHistory,
   type SessionHistoryParsed,
+  type SessionId,
 } from '@lody/shared';
 import type { ReactNode } from 'react';
 import type {
@@ -539,7 +541,7 @@ export function buildBotVirtualRows({
             });
             hasRunStart = true;
           }
-          if (entry.card) {
+          if (entry.card && !entry.inboxCardId) {
             coordinatorEntries.push({
               key: `assistant:${msg.id}:card:${entry.id ?? itemIndex}`,
               content: {
@@ -563,12 +565,13 @@ export function buildBotVirtualRows({
             (candidate): candidate is Extract<MessageContent, { type: 'bot_question_settled' }> =>
               candidate.type === 'bot_question_settled' && candidate.questionId === entry.id
           );
+          if (!settled) return;
           coordinatorEntries.push({
             key: `${msg.id}:question:${entry.id}:${itemIndex}`,
             content: {
               kind: 'bot_question',
               entry,
-              ...(settled ? { settled } : {}),
+              settled,
               itemIndex,
             },
           });
@@ -600,6 +603,43 @@ export function buildBotVirtualRows({
     );
   }
   return rows;
+}
+
+/**
+ * Finds the latest unsettled `bot_question` item in a Bot chat stream so
+ * `BotChatSurface` can dock it inside the composer tray (`BotQuestionEyebrow`)
+ * rather than leaving it inline inside the message transcript.
+ */
+export function findLatestOpenBotQuestion(
+  items: readonly ChatStreamItem[],
+  sessionId: SessionId
+): BotQuestionDoc | null {
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const item = items[i];
+    if (!item || item.type !== 'message' || item.message.role !== 'assistant') continue;
+    const msg = item.message;
+    for (let j = msg.items.length - 1; j >= 0; j -= 1) {
+      const entry = msg.items[j];
+      if (!entry || entry.type !== 'bot_question') continue;
+      const settled = msg.items.some(
+        (candidate) =>
+          candidate.type === 'bot_question_settled' && candidate.questionId === entry.id
+      );
+      if (settled) continue;
+      const createdAt = entry.createdAt ?? (Date.parse(msg.timestamp) || 0);
+      return {
+        v: 1,
+        id: entry.id,
+        sessionId,
+        status: 'open',
+        questions: entry.questions,
+        ...(entry.attachments?.length ? { attachments: entry.attachments } : {}),
+        createdAt,
+        updatedAt: createdAt,
+      };
+    }
+  }
+  return null;
 }
 
 export type ActiveBotStatus = {

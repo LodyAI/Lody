@@ -1022,6 +1022,8 @@ export interface SessionChatInputAreaProps {
   onVisualAnnotationReferencesSubmitted?: (
     references: VisualAnnotationReferencePayload[]
   ) => void | Promise<void>;
+  /** Optional eyebrow band docked inside a concentric outer wash tray above the composer card. */
+  eyebrow?: ReactNode;
   /** Optional banner rendered above the prompt input (e.g. a reply target chip). */
   replyBanner?: ReactNode;
   /** Optional reply reference forwarded into the submitted turn options. */
@@ -1170,6 +1172,7 @@ export const SessionChatInputArea = memo(
       onCommentReferencesChange,
       onVisualAnnotationReferencesChange,
       onVisualAnnotationReferencesSubmitted,
+      eyebrow = null,
       replyBanner = null,
       replyTo = null,
       onReplySubmitted,
@@ -4086,6 +4089,7 @@ export const SessionChatInputArea = memo(
         preservePromptFocus={usesMobileKeyboardAction && submissionPending && !isArchived}
         promptRows={2}
         promptEnterKeyHint={promptEnterKeyHint}
+        eyebrow={!submissionPending ? eyebrow : null}
         replyBanner={!submissionPending ? replyBanner : null}
         commentReferenceItems={submissionPending ? [] : commentReferences}
         onCommentReferenceRemove={

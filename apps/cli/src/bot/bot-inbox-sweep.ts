@@ -2,6 +2,7 @@ import {
   expireDueSnoozedCards,
   getServerNow,
   getSessionRoomId,
+  hasActionableInboxSweepOutcome,
   hasFailedLatestTurn,
   isBotSession,
   reconcilePacing,
@@ -39,9 +40,16 @@ export interface BotInboxSweepResult {
   readonly reset: number;
   readonly paced: number;
   readonly woken: number;
+  readonly hasActionableOutcome: boolean;
 }
 
-const EMPTY_RESULT: BotInboxSweepResult = { expired: 0, reset: 0, paced: 0, woken: 0 };
+const EMPTY_RESULT: BotInboxSweepResult = {
+  expired: 0,
+  reset: 0,
+  paced: 0,
+  woken: 0,
+  hasActionableOutcome: false,
+};
 
 export class BotInboxSweep {
   private readonly deps: BotInboxSweepDeps;
@@ -212,11 +220,15 @@ export class BotInboxSweep {
       }
     }
 
-    return {
+    const outcome = {
       expired: expiredResult.due.length,
       reset: resetResult.changed.length,
       paced: pacingResult.changedIds.length,
       woken,
+    };
+    return {
+      ...outcome,
+      hasActionableOutcome: hasActionableInboxSweepOutcome(outcome),
     };
   }
 }

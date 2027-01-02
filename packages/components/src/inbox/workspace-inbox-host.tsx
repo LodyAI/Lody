@@ -6,7 +6,6 @@ import { botModeFeatureEnabledAtom } from '@/atoms/settings';
 import { getCommandKeybindings, useCommand } from '@/lib/commands';
 import { InboxProvider, useInboxActions } from './inbox-context';
 import { BotCollabInboxSource } from './sources/bot-collab-inbox-source';
-import { BotInboxSource } from './sources/bot-inbox-source';
 import { BotChildAttentionSource } from './sources/bot-child-attention-source';
 import { BotConversationInboxSource } from './sources/bot-conversation-inbox-source';
 import { SessionInboxSource } from './sources/session-inbox-source';
@@ -50,7 +49,6 @@ export function WorkspaceInboxProvider({ children }: { children: ReactNode }) {
   return (
     <InboxProvider scopeKey={workspaceId ?? null}>
       <InboxCommandBridge />
-      <BotInboxSource />
       <BotChildAttentionSource />
       <BotConversationInboxSource />
       <BotCollabInboxSource />

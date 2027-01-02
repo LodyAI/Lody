@@ -1815,6 +1815,14 @@ export class LodyFleet {
           recordObservations: async (...args) => {
             const runtime = this.runtimes.get(workspace.id);
             await runtime?.automations?.recordObservations(...args);
+            const [meta, , observations, , members] = args;
+            await runtime?.lody
+              .syncBotPrObservations?.(meta, observations, members)
+              .catch((error) => {
+                workspaceLogger.debug(
+                  `[bot-domain-cards] PR observation sync skipped: ${formatErrorMessage(error)}`
+                );
+              });
           },
         }));
         // Scheduled automation: this machine runs the schedules it owns, so

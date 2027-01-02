@@ -152,6 +152,17 @@ describe('BotInboxSweep', () => {
     });
     const result = await sweep.scanOnce(2000);
     expect(result.reset).toBe(1);
+    expect(result.hasActionableOutcome).toBe(true);
+
+    // Subsequent scan with no changes gates heartbeat silently.
+    const quiet = await sweep.scanOnce(2001);
+    expect(quiet).toEqual({
+      expired: 0,
+      reset: 0,
+      paced: 0,
+      woken: 0,
+      hasActionableOutcome: false,
+    });
     await sweep.stop();
   });
 });

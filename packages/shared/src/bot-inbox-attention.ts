@@ -8,6 +8,79 @@ import type {
 
 export const BOT_INBOX_STALE_PRIORITY_MS = 24 * 60 * 60_000;
 export const BOT_INBOX_PACING_ACTIVE_NON_PROTECTED = 3;
+export const BOT_TURN_DIGEST_MESSAGE_PREFIX = 'bot-digest:';
+
+export interface BotTurnEndDigest {
+  readonly markdown: string;
+  readonly activeCount: number;
+  readonly heldCount: number;
+  readonly signature: string;
+}
+
+const digestOrder = (a: BotInboxCardDoc, b: BotInboxCardDoc): number => {
+  if (a.priority !== b.priority) return b.priority - a.priority;
+  if (a.isBlocking !== b.isBlocking) return a.isBlocking ? -1 : 1;
+  if (a.engagedAt !== b.engagedAt) return b.engagedAt - a.engagedAt;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+};
+
+/**
+ * Builds one replaceable turn-end Needs-you digest covering active items and a
+ * compact rollup of auto-paced (`automaticallyHeld`) items. Returns `null` when
+ * nothing requires attention or is held.
+ */
+export function buildBotTurnEndDigest(
+  cards: readonly BotInboxCardDoc[],
+  options?: { readonly maxListed?: number }
+): BotTurnEndDigest | null {
+  const maxListed = Math.max(1, Math.min(10, Math.floor(options?.maxListed ?? 5)));
+  const active = cards
+    .filter((card) => card.status === 'active' && card.automaticallyHeld !== true)
+    .sort(digestOrder);
+  const held = cards
+    .filter((card) => card.status === 'snoozed' && card.automaticallyHeld === true)
+    .sort(digestOrder);
+  if (active.length === 0 && held.length === 0) return null;
+
+  const lines: string[] = [];
+  if (active.length > 0) {
+    lines.push(`**Needs you (${active.length})**`);
+    for (const card of active.slice(0, maxListed)) {
+      const tag = card.isBlocking || card.urgency === 'blocking' ? '[blocking] ' : '';
+      lines.push(`- ${tag}${card.title}`);
+    }
+    if (active.length > maxListed) {
+      lines.push(`- +${active.length - maxListed} more open in Needs you`);
+    }
+  }
+  if (held.length > 0) {
+    const label = held.length === 1 ? '1 item' : `${held.length} items`;
+    lines.push(`On hold: ${label} deferred (auto-paced)`);
+  }
+
+  const signature = [
+    ...active.map(
+      (card) => `a:${card.id}:${card.priority}:${card.isBlocking ? 1 : 0}:${card.title}`
+    ),
+    ...held.map((card) => `h:${card.id}`),
+  ].join('|');
+
+  return {
+    markdown: lines.join('\n'),
+    activeCount: active.length,
+    heldCount: held.length,
+    signature,
+  };
+}
+
+export function hasActionableInboxSweepOutcome(outcome: {
+  readonly expired: number;
+  readonly reset: number;
+  readonly paced: number;
+  readonly woken: number;
+}): boolean {
+  return outcome.expired > 0 || outcome.reset > 0 || outcome.paced > 0 || outcome.woken > 0;
+}
 
 export const isProtectedFromPacing = (
   card: Pick<BotInboxCardDoc, 'isBlocking' | 'kind'>

@@ -1,3 +1,4 @@
+import { AnimatePresence, motion } from 'framer-motion';
 import { useWorkspaceFeature } from '@/hooks/use-workspace-feature';
 import {
   useEffect,
@@ -262,6 +263,29 @@ const styles = stylex.create({
   /* The dialog composer box, which has no container of its own. */
   dialogBox: { display: 'flex', width: '100%', flexDirection: 'column' },
   mentionSurface: { '--mention-chip-surface': card.background, '--mention-chip-overlay': 'none' },
+  /* Concentric DevinBot outer wash tray wrapping optional eyebrow above the core composer card. */
+  eyebrowTray: {
+    display: 'flex',
+    flexDirection: 'column',
+    width: '100%',
+    boxSizing: 'border-box',
+    padding: 6,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: `color-mix(in oklab, ${colors.separator} 52%, transparent)`,
+    borderRadius: 24,
+    cornerShape: corner.shape,
+    backgroundColor: colors.wellBackground,
+    boxShadow: shadow.raised,
+  },
+  eyebrowBand: {
+    overflow: 'hidden',
+  },
+  eyebrowInnerBox: {
+    borderRadius: 18,
+    cornerShape: corner.shape,
+    boxShadow: shadow.raised,
+  },
   boxDropping: { boxShadow: `0 0 0 2px ${colors.accent}, ${card.shadow}` },
   /* The attachment strips. */
   referenceStrip: {
@@ -840,6 +864,8 @@ export interface ChatComposerProps {
   visualAnnotationReferenceItems?: VisualAnnotationReferenceChipItem[];
   /** Remove a visual annotation reference by localId */
   onVisualAnnotationReferenceRemove?: (localId: string) => void;
+  /** Optional eyebrow band docked inside a concentric outer wash tray above the composer card. */
+  eyebrow?: ReactNode;
   /** Optional reply banner rendered at the top inside the composer container. */
   replyBanner?: ReactNode;
   /** Selector node displayed above the textarea (e.g., repo, agent) */
@@ -961,6 +987,7 @@ export function ChatComposer({
   revealCommentReferenceRemoveOnClick = false,
   visualAnnotationReferenceItems = [],
   onVisualAnnotationReferenceRemove,
+  eyebrow,
   replyBanner,
   topSelector,
   headerStrip,
@@ -1793,6 +1820,7 @@ export function ChatComposer({
   const secondaryButtonStyles: stylex.StyleXStyles = [styles.secondaryAction];
   const secondaryButtonSize = isDialog ? 'large' : isLanding ? 'mini' : 'small';
 
+  const hasEyebrow = Boolean(eyebrow);
   const boxStyle = isSheet
     ? stylex.props(
         styles.boxSheet,
@@ -1810,6 +1838,7 @@ export function ChatComposer({
           composerSurfaceStyles.sessionSurface,
           styles.mentionSurface,
           composerSurfaceStyles.composerElevation,
+          hasEyebrow && styles.eyebrowInnerBox,
           isImageDropActive && styles.boxDropping
         );
   const modalBoxStyle = isModal ? stylex.props(modalStyles.box, styles.mentionSurface) : undefined;
@@ -1823,6 +1852,7 @@ export function ChatComposer({
     .join(' ');
 
   const composerHasAttachments =
+    Boolean(eyebrow) ||
     Boolean(replyBanner) ||
     imageItems.length > 0 ||
     fileItems.length > 0 ||
@@ -1892,436 +1922,484 @@ export function ChatComposer({
               <div {...stylex.props(styles.topSelector)}>{topSelector}</div>
             ) : null}
             <div
-              ref={composerBoxRef}
-              data-mention-frame=""
-              /* The box's own landmark: the composer's classes are StyleX, so a
-                 test (and a reader) cannot find it by a utility class any
-                 more. */
-              data-lody-composer-box=""
-              className={boxClassName}
-              style={resolvedBoxStyle.style}
-              onDragEnter={canHandleAnyDrop ? handleImageDragEnter : undefined}
-              onDragOver={canHandleAnyDrop ? handleImageDragOver : undefined}
-              onDragLeave={canHandleAnyDrop ? handleImageDragLeave : undefined}
-              onDrop={canHandleAnyDrop ? handleImageDrop : undefined}
-              onDragEnd={canHandleAnyDrop ? resetImageDragState : undefined}
-              onClick={
-                focusOnContainerClick && !promptDisabled
-                  ? (event) => {
-                      const target = event.target as HTMLElement | null;
-                      if (!target) return;
-                      if (
-                        !event.currentTarget.contains(target) ||
-                        target.closest(
-                          'button, a, input, textarea, select, [role="button"], [role="menuitem"], [role="option"], [data-comment-ref], [data-visual-annotation-ref]'
-                        )
-                      ) {
-                        return;
-                      }
-                      const textarea =
-                        promptRef && typeof promptRef === 'object' && 'current' in promptRef
-                          ? promptRef.current
-                          : null;
-                      textarea?.focus();
-                    }
-                  : undefined
-              }
+              data-eyebrow-visible={hasEyebrow ? 'true' : 'false'}
+              {...stylex.props(hasEyebrow && styles.eyebrowTray)}
             >
-              {headerStrip ? (
-                <div {...stylex.props(isSheet && styles.sheetStripInset)}>{headerStrip}</div>
-              ) : null}
-              {replyBanner ? (
-                <div {...stylex.props(isSheet && styles.sheetStripInset)}>{replyBanner}</div>
-              ) : null}
-              {commentReferenceItems.length > 0 ? (
-                <div {...stylex.props(styles.referenceStrip, isSheet && styles.sheetStripInset)}>
-                  {commentReferenceItems.map((item) => (
-                    <CommentReferenceChip
-                      key={item.localId}
-                      item={item}
-                      onRemove={onCommentReferenceRemove}
-                      onClick={onCommentReferenceClick}
-                      revealRemoveOnClick={revealCommentReferenceRemoveOnClick}
-                    />
-                  ))}
-                </div>
-              ) : null}
-              {visualAnnotationReferenceItems.length > 0 ? (
-                <div {...stylex.props(styles.referenceStrip, isSheet && styles.sheetStripInset)}>
-                  {visualAnnotationReferenceItems.map((item) => (
-                    <VisualAnnotationReferenceChip
-                      key={item.localId}
-                      item={item}
-                      onRemove={onVisualAnnotationReferenceRemove}
-                      revealRemoveOnClick={revealCommentReferenceRemoveOnClick}
-                    />
-                  ))}
-                </div>
-              ) : null}
-              {imageItems.length > 0 || fileItems.length > 0 ? (
-                // Unified horizontal, scrollable attachment strip: image thumbnails
-                // and file cards scroll sideways together along the composer baseline.
-                <div
-                  className={[
-                    'input-scrollbar',
-                    stylex.props(styles.attachmentStrip, isSheet && styles.sheetStripInset)
-                      .className,
-                  ]
-                    .filter(Boolean)
-                    .join(' ')}
-                >
-                  {imageItems.map((image) => (
-                    <div
-                      key={image.id}
-                      draggable={inlineAttachmentsPolicy && !promptDisabled ? true : undefined}
-                      onDragStart={
-                        inlineAttachmentsPolicy && !promptDisabled
-                          ? (event) => writeComposerAttachmentDragData(event.dataTransfer, image.id)
-                          : undefined
-                      }
-                      title={
-                        image.status === 'failed' ? image.error || uploadFailedLabel : undefined
-                      }
-                      {...stylex.props(
-                        styles.imageCard,
-                        isMobile ? styles.imageCardMobile : styles.imageCardDesktop,
-                        image.status === 'failed' && styles.imageCardFailed,
-                        Boolean(inlineAttachmentsPolicy) &&
-                          !promptDisabled &&
-                          styles.draggableAttachment
-                      )}
-                    >
-                      <ComposerImagePeek
-                        src={image.previewUrl}
-                        name={image.name}
-                        alt={imagePreviewLabel}
-                        trigger={
-                          <button
-                            type="button"
-                            {...stylex.props(styles.imageButton)}
-                            aria-label={image.name}
-                          >
-                            {image.previewUrl ? (
-                              <img
-                                src={image.previewUrl}
-                                alt={image.name}
-                                {...stylex.props(styles.imagePreview)}
-                              />
-                            ) : (
-                              <ImageIcon
-                                className={stylex.props(styles.glyph12).className}
-                                aria-hidden="true"
-                              />
-                            )}
-                            {image.status === 'uploading' ? (
-                              <div
-                                {...stylex.props(styles.imageProgress)}
-                                style={{
-                                  clipPath: `inset(${Math.max(0, Math.min(100, image.progress))}% 0 0 0)`,
-                                }}
-                              />
-                            ) : null}
-                            {image.status === 'failed' ? (
-                              <div {...stylex.props(styles.imageScrim)} />
-                            ) : null}
-                          </button>
+              <AnimatePresence initial={false}>
+                {hasEyebrow ? (
+                  <motion.div
+                    key="composer-eyebrow"
+                    data-eyebrow-row="true"
+                    initial={{ opacity: 0, height: 0 }}
+                    animate={{ opacity: 1, height: 'auto' }}
+                    exit={{ opacity: 0, height: 0 }}
+                    transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+                    {...stylex.props(styles.eyebrowBand)}
+                  >
+                    {eyebrow}
+                  </motion.div>
+                ) : null}
+              </AnimatePresence>
+              <div
+                ref={composerBoxRef}
+                data-mention-frame=""
+                /* The box's own landmark: the composer's classes are StyleX, so a
+                   test (and a reader) cannot find it by a utility class any
+                   more. */
+                data-lody-composer-box=""
+                className={boxClassName}
+                style={resolvedBoxStyle.style}
+                onDragEnter={canHandleAnyDrop ? handleImageDragEnter : undefined}
+                onDragOver={canHandleAnyDrop ? handleImageDragOver : undefined}
+                onDragLeave={canHandleAnyDrop ? handleImageDragLeave : undefined}
+                onDrop={canHandleAnyDrop ? handleImageDrop : undefined}
+                onDragEnd={canHandleAnyDrop ? resetImageDragState : undefined}
+                onClick={
+                  focusOnContainerClick && !promptDisabled
+                    ? (event) => {
+                        const target = event.target as HTMLElement | null;
+                        if (!target) return;
+                        if (
+                          !event.currentTarget.contains(target) ||
+                          target.closest(
+                            'button, a, input, textarea, select, [role="button"], [role="menuitem"], [role="option"], [data-comment-ref], [data-visual-annotation-ref]'
+                          )
+                        ) {
+                          return;
                         }
+                        const textarea =
+                          promptRef && typeof promptRef === 'object' && 'current' in promptRef
+                            ? promptRef.current
+                            : null;
+                        textarea?.focus();
+                      }
+                    : undefined
+                }
+              >
+                {headerStrip ? (
+                  <div {...stylex.props(isSheet && styles.sheetStripInset)}>{headerStrip}</div>
+                ) : null}
+                {replyBanner ? (
+                  <div {...stylex.props(isSheet && styles.sheetStripInset)}>{replyBanner}</div>
+                ) : null}
+                {commentReferenceItems.length > 0 ? (
+                  <div {...stylex.props(styles.referenceStrip, isSheet && styles.sheetStripInset)}>
+                    {commentReferenceItems.map((item) => (
+                      <CommentReferenceChip
+                        key={item.localId}
+                        item={item}
+                        onRemove={onCommentReferenceRemove}
+                        onClick={onCommentReferenceClick}
+                        revealRemoveOnClick={revealCommentReferenceRemoveOnClick}
                       />
-                      <div {...stylex.props(styles.imageCorner)}>
-                        <Button
-                          type="button"
-                          variant="secondary"
-                          size="mini"
-                          icon
-                          onClick={() => handleImageRemoveWithInlineCleanup(image.id)}
-                          aria-label={removeImageLabel}
-                        >
-                          <X className={stylex.props(styles.glyph12).className} />
-                        </Button>
-                      </div>
-                      {image.status === 'draft' ? (
-                        <span {...stylex.props(styles.imageProgressBar, typography.caption)}>
-                          {t('sessions.attachmentDraft')}
-                        </span>
-                      ) : image.status === 'uploading' ? (
-                        <div {...stylex.props(styles.imageProgressBar, typography.caption)}>
-                          {image.progress}%
-                        </div>
-                      ) : null}
-                      {onImageAnnotate && image.status !== 'uploading' ? (
-                        <div {...stylex.props(typography.imageMarkup)}>
-                          <Button
-                            size="mini"
-                            icon
-                            variant="secondary"
-                            onClick={() => onImageAnnotate(image.id)}
-                            aria-label={t(
-                              'sessions.fileViewer.selection.markupNamedImage',
-                              'Mark up {{name}}',
-                              { name: image.name }
-                            )}
-                          >
-                            <Pencil size={14} aria-hidden />
-                          </Button>
-                        </div>
-                      ) : null}
-                      {image.status === 'failed' ? (
-                        <Button
-                          type="button"
-                          variant="secondary"
-                          size="mini"
-                          onClick={() => onImageRetry?.(image.id)}
-                          aria-label={retryUploadLabel}
-                          xstyle={[styles.imageFailure, typography.caption]}
-                        >
-                          <RefreshCw className={stylex.props(styles.glyph12).className} />
-                          <span {...stylex.props(styles.truncate)}>{uploadFailedShortLabel}</span>
-                        </Button>
-                      ) : null}
-                    </div>
-                  ))}
-                  {fileItems.map((file) => {
-                    if (file.forkedConversation) {
-                      return (
-                        <ForkedConversationCard
-                          key={file.id}
-                          item={{ ...file, forkedConversation: file.forkedConversation }}
-                          onRemove={onFileRemove && handleFileRemoveWithInlineCleanup}
-                        />
-                      );
-                    }
-                    const fileType = getFileTypeLabel(file.name);
-                    const isTransferring =
-                      file.status === 'preparing' ||
-                      file.status === 'uploading' ||
-                      file.status === 'verifying';
-                    const metaLabel =
-                      file.status === 'draft'
-                        ? [fileType, t('sessions.attachmentDraft')].filter(Boolean).join(' · ')
-                        : file.status === 'preparing'
-                          ? t('sessions.filePreparing', 'Preparing… {{progress}}%', {
-                              progress: file.progress,
-                            })
-                          : file.status === 'uploading'
-                            ? [fileType, `${file.progress}%`].filter(Boolean).join(' · ')
-                            : file.status === 'verifying'
-                              ? t('sessions.fileVerifying', 'Verifying…')
-                              : [fileType, file.sizeLabel].filter(Boolean).join(' · ');
-
-                    return (
+                    ))}
+                  </div>
+                ) : null}
+                {visualAnnotationReferenceItems.length > 0 ? (
+                  <div {...stylex.props(styles.referenceStrip, isSheet && styles.sheetStripInset)}>
+                    {visualAnnotationReferenceItems.map((item) => (
+                      <VisualAnnotationReferenceChip
+                        key={item.localId}
+                        item={item}
+                        onRemove={onVisualAnnotationReferenceRemove}
+                        revealRemoveOnClick={revealCommentReferenceRemoveOnClick}
+                      />
+                    ))}
+                  </div>
+                ) : null}
+                {imageItems.length > 0 || fileItems.length > 0 ? (
+                  // Unified horizontal, scrollable attachment strip: image thumbnails
+                  // and file cards scroll sideways together along the composer baseline.
+                  <div
+                    className={[
+                      'input-scrollbar',
+                      stylex.props(styles.attachmentStrip, isSheet && styles.sheetStripInset)
+                        .className,
+                    ]
+                      .filter(Boolean)
+                      .join(' ')}
+                  >
+                    {imageItems.map((image) => (
                       <div
-                        key={file.id}
+                        key={image.id}
                         draggable={inlineAttachmentsPolicy && !promptDisabled ? true : undefined}
                         onDragStart={
                           inlineAttachmentsPolicy && !promptDisabled
                             ? (event) =>
-                                writeComposerAttachmentDragData(event.dataTransfer, file.id)
+                                writeComposerAttachmentDragData(event.dataTransfer, image.id)
                             : undefined
                         }
                         title={
-                          file.status === 'failed' ? file.error || uploadFailedLabel : file.name
+                          image.status === 'failed' ? image.error || uploadFailedLabel : undefined
                         }
                         {...stylex.props(
-                          styles.fileCard,
-                          isMobile ? styles.fileCardMobile : styles.fileCardDesktop,
-                          file.status === 'failed' && styles.fileCardFailed,
+                          styles.imageCard,
+                          isMobile ? styles.imageCardMobile : styles.imageCardDesktop,
+                          image.status === 'failed' && styles.imageCardFailed,
                           Boolean(inlineAttachmentsPolicy) &&
                             !promptDisabled &&
                             styles.draggableAttachment
                         )}
                       >
-                        <FileSheet kind={getSessionFileKind(file.name)} muted={isTransferring} />
-                        <div {...stylex.props(styles.fileBody)}>
-                          <span {...stylex.props(styles.fileName, typography.helper)}>
-                            {file.name}
-                          </span>
-                          {file.status === 'failed' ? (
-                            <Button
+                        <ComposerImagePeek
+                          src={image.previewUrl}
+                          name={image.name}
+                          alt={imagePreviewLabel}
+                          trigger={
+                            <button
                               type="button"
-                              variant="secondary"
-                              size="mini"
-                              onClick={() => onFileRetry?.(file.id)}
-                              aria-label={retryUploadLabel}
-                              xstyle={[styles.fileRetry, typography.caption]}
+                              {...stylex.props(styles.imageButton)}
+                              aria-label={image.name}
                             >
-                              <RefreshCw className={stylex.props(styles.glyph12).className} />
-                              <span {...stylex.props(styles.truncate)}>
-                                {uploadFailedShortLabel}
-                              </span>
-                            </Button>
-                          ) : (
-                            <span {...stylex.props(styles.fileStatus, typography.caption)}>
-                              {metaLabel}
-                            </span>
-                          )}
-                        </div>
-                        <div {...stylex.props(styles.fileRemove)}>
+                              {image.previewUrl ? (
+                                <img
+                                  src={image.previewUrl}
+                                  alt={image.name}
+                                  {...stylex.props(styles.imagePreview)}
+                                />
+                              ) : (
+                                <ImageIcon
+                                  className={stylex.props(styles.glyph12).className}
+                                  aria-hidden="true"
+                                />
+                              )}
+                              {image.status === 'uploading' ? (
+                                <div
+                                  {...stylex.props(styles.imageProgress)}
+                                  style={{
+                                    clipPath: `inset(${Math.max(0, Math.min(100, image.progress))}% 0 0 0)`,
+                                  }}
+                                />
+                              ) : null}
+                              {image.status === 'failed' ? (
+                                <div {...stylex.props(styles.imageScrim)} />
+                              ) : null}
+                            </button>
+                          }
+                        />
+                        <div {...stylex.props(styles.imageCorner)}>
                           <Button
                             type="button"
-                            variant="ghost"
+                            variant="secondary"
                             size="mini"
                             icon
-                            onClick={() => handleFileRemoveWithInlineCleanup(file.id)}
-                            aria-label={removeAttachmentLabel}
+                            onClick={() => handleImageRemoveWithInlineCleanup(image.id)}
+                            aria-label={removeImageLabel}
                           >
                             <X className={stylex.props(styles.glyph12).className} />
                           </Button>
                         </div>
-                        {isTransferring ? (
-                          <div {...stylex.props(styles.fileProgressTrack)}>
-                            <div
-                              {...stylex.props(styles.fileProgressFill)}
-                              style={{
-                                width: `${Math.max(0, Math.min(100, file.progress))}%`,
-                              }}
-                            />
+                        {image.status === 'draft' ? (
+                          <span {...stylex.props(styles.imageProgressBar, typography.caption)}>
+                            {t('sessions.attachmentDraft')}
+                          </span>
+                        ) : image.status === 'uploading' ? (
+                          <div {...stylex.props(styles.imageProgressBar, typography.caption)}>
+                            {image.progress}%
                           </div>
                         ) : null}
+                        {onImageAnnotate && image.status !== 'uploading' ? (
+                          <div {...stylex.props(typography.imageMarkup)}>
+                            <Button
+                              size="mini"
+                              icon
+                              variant="secondary"
+                              onClick={() => onImageAnnotate(image.id)}
+                              aria-label={t(
+                                'sessions.fileViewer.selection.markupNamedImage',
+                                'Mark up {{name}}',
+                                { name: image.name }
+                              )}
+                            >
+                              <Pencil size={14} aria-hidden />
+                            </Button>
+                          </div>
+                        ) : null}
+                        {image.status === 'failed' ? (
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="mini"
+                            onClick={() => onImageRetry?.(image.id)}
+                            aria-label={retryUploadLabel}
+                            xstyle={[styles.imageFailure, typography.caption]}
+                          >
+                            <RefreshCw className={stylex.props(styles.glyph12).className} />
+                            <span {...stylex.props(styles.truncate)}>{uploadFailedShortLabel}</span>
+                          </Button>
+                        ) : null}
                       </div>
-                    );
-                  })}
-                </div>
-              ) : null}
+                    ))}
+                    {fileItems.map((file) => {
+                      if (file.forkedConversation) {
+                        return (
+                          <ForkedConversationCard
+                            key={file.id}
+                            item={{ ...file, forkedConversation: file.forkedConversation }}
+                            onRemove={onFileRemove && handleFileRemoveWithInlineCleanup}
+                          />
+                        );
+                      }
+                      const fileType = getFileTypeLabel(file.name);
+                      const isTransferring =
+                        file.status === 'preparing' ||
+                        file.status === 'uploading' ||
+                        file.status === 'verifying';
+                      const metaLabel =
+                        file.status === 'draft'
+                          ? [fileType, t('sessions.attachmentDraft')].filter(Boolean).join(' · ')
+                          : file.status === 'preparing'
+                            ? t('sessions.filePreparing', 'Preparing… {{progress}}%', {
+                                progress: file.progress,
+                              })
+                            : file.status === 'uploading'
+                              ? [fileType, `${file.progress}%`].filter(Boolean).join(' · ')
+                              : file.status === 'verifying'
+                                ? t('sessions.fileVerifying', 'Verifying…')
+                                : [fileType, file.sizeLabel].filter(Boolean).join(' · ');
 
-              <div
-                {...stylex.props(
-                  promptSuggestionStyles.anchor,
-                  isSheet && promptSuggestionStyles.anchorSheet
-                )}
-              >
-                <CombinedMentionTextarea
-                  markdownQuotes
-                  enablePromptShortcuts={shortcutsEnabled}
-                  menuSide="top"
-                  id={promptId}
-                  ref={promptRef}
-                  mentionSource={mentionSource}
-                  availableCommands={availableCommands}
-                  commandsEnabled={commandsEnabled}
-                  skillAgent={skillAgent}
-                  currentSessionId={currentSessionId}
-                  botMentionScope={botMentionScope}
-                  excludeBotId={excludeBotId}
-                  value={promptValue}
-                  {...promptInputProps}
-                  externalMentions={pastedTextMentions}
-                  onExternalMentionsChange={handlePastedTextMentionsChange}
-                  onMentionClick={handleMentionClick}
-                  getMentionChip={resolveDraftChip}
-                  onMentionRangesChange={handleMentionRangesChange}
-                  persistedMentions={persistedMentions}
-                  draftKey={draftKey}
-                  mentionActionsRef={composedMentionActionsRef}
-                  attachmentMentionItems={attachmentMentionItems}
-                  pinAttachmentsOnRoot={inlineAttachmentsPolicy?.atMenuMode !== 'category-only'}
-                  slashHub={!isMobile && !isSheet ? slashHub : undefined}
-                  onCopy={handlePromptCopy}
-                  rows={effectivePromptRows}
-                  enterKeyHint={promptEnterKeyHint}
-                  placeholder={
-                    visiblePromptSuggestion === null ? resolvedPromptPlaceholder : undefined
-                  }
-                  // While the ⌘L focus hint is shown the box is empty, so the (long)
-                  // placeholder would otherwise run under the top-right ⌘L chip. Reserve
-                  // room for it so the placeholder wraps before the chip; the padding is
-                  // dropped once the user types (showFocusHint → false → full width).
-                  className="input-scrollbar"
-                  appearance="bare"
-                  focusRing={false}
-                  xstyle={[
-                    boxTextareaStyles,
-                    showFocusHint && styles.textareaHint,
-                    promptDisabled && preservePromptFocus && styles.preservedDisabled,
-                  ]}
-                  fillHeight={isSheet}
-                  mentionPanelPlacement={isSheet ? 'bottom' : undefined}
-                  autoFocus={promptAutoFocus}
-                  data-testid="composer-input"
-                  data-keyboard-nav="composer"
-                />
-
-                {visiblePromptSuggestion !== null ? (
-                  <div
-                    {...stylex.props(
-                      promptSuggestionStyles.overlay,
-                      isLanding && promptSuggestionStyles.overlayLanding,
-                      isSheet && promptSuggestionStyles.overlaySheet
-                    )}
-                    data-prompt-suggestion=""
-                    ref={promptSuggestionRef}
-                  >
-                    {isMobile ? (
-                      <span
-                        {...stylex.props(
-                          promptSuggestionStyles.accept,
-                          promptSuggestionStyles.apply
-                        )}
-                      >
-                        <Button
-                          type="button"
-                          variant="secondary"
-                          size="mini"
-                          shape="pill"
-                          onClick={acceptPromptSuggestion}
-                          aria-label={t(
-                            'chat.composer.promptSuggestion.applyAria',
-                            'Apply prompt suggestion'
+                      return (
+                        <div
+                          key={file.id}
+                          draggable={inlineAttachmentsPolicy && !promptDisabled ? true : undefined}
+                          onDragStart={
+                            inlineAttachmentsPolicy && !promptDisabled
+                              ? (event) =>
+                                  writeComposerAttachmentDragData(event.dataTransfer, file.id)
+                              : undefined
+                          }
+                          title={
+                            file.status === 'failed' ? file.error || uploadFailedLabel : file.name
+                          }
+                          {...stylex.props(
+                            styles.fileCard,
+                            isMobile ? styles.fileCardMobile : styles.fileCardDesktop,
+                            file.status === 'failed' && styles.fileCardFailed,
+                            Boolean(inlineAttachmentsPolicy) &&
+                              !promptDisabled &&
+                              styles.draggableAttachment
                           )}
                         >
-                          {t('chat.composer.promptSuggestion.apply', 'Apply')}
-                        </Button>
-                      </span>
-                    ) : (
-                      <span {...stylex.props(promptSuggestionStyles.accept)}>
-                        {/* Literal "Tab": the shared binding formatter renders the
-                            Mac tab glyph, which is not the word this hint teaches. */}
-                        <KbdPrimitive>Tab</KbdPrimitive>
-                      </span>
-                    )}
-                    <span {...stylex.props(promptSuggestionStyles.text)}>
-                      {visiblePromptSuggestion}
-                    </span>
-                  </div>
-                ) : null}
-                {showFocusHint ? (
-                  <div
-                    {...stylex.props(styles.focusHint, isLanding && styles.focusHintLanding)}
-                    data-testid="composer-focus-hint"
-                    title={t('chat.composer.focusHint', {
-                      defaultValue: 'Press {{shortcut}} to focus',
-                      shortcut: formatKeyBinding(focusHintBinding!),
+                          <FileSheet kind={getSessionFileKind(file.name)} muted={isTransferring} />
+                          <div {...stylex.props(styles.fileBody)}>
+                            <span {...stylex.props(styles.fileName, typography.helper)}>
+                              {file.name}
+                            </span>
+                            {file.status === 'failed' ? (
+                              <Button
+                                type="button"
+                                variant="secondary"
+                                size="mini"
+                                onClick={() => onFileRetry?.(file.id)}
+                                aria-label={retryUploadLabel}
+                                xstyle={[styles.fileRetry, typography.caption]}
+                              >
+                                <RefreshCw className={stylex.props(styles.glyph12).className} />
+                                <span {...stylex.props(styles.truncate)}>
+                                  {uploadFailedShortLabel}
+                                </span>
+                              </Button>
+                            ) : (
+                              <span {...stylex.props(styles.fileStatus, typography.caption)}>
+                                {metaLabel}
+                              </span>
+                            )}
+                          </div>
+                          <div {...stylex.props(styles.fileRemove)}>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="mini"
+                              icon
+                              onClick={() => handleFileRemoveWithInlineCleanup(file.id)}
+                              aria-label={removeAttachmentLabel}
+                            >
+                              <X className={stylex.props(styles.glyph12).className} />
+                            </Button>
+                          </div>
+                          {isTransferring ? (
+                            <div {...stylex.props(styles.fileProgressTrack)}>
+                              <div
+                                {...stylex.props(styles.fileProgressFill)}
+                                style={{
+                                  width: `${Math.max(0, Math.min(100, file.progress))}%`,
+                                }}
+                              />
+                            </div>
+                          ) : null}
+                        </div>
+                      );
                     })}
-                    aria-hidden="true"
-                  >
-                    <Kbd binding={focusHintBinding!} />
                   </div>
                 ) : null}
-              </div>
 
-              {statusMessage ? (
                 <div
-                  role={statusTone === 'error' ? 'alert' : 'status'}
-                  aria-live={statusTone === 'error' ? 'assertive' : 'polite'}
-                  className={statusStyle.className}
+                  {...stylex.props(
+                    promptSuggestionStyles.anchor,
+                    isSheet && promptSuggestionStyles.anchorSheet
+                  )}
                 >
-                  <StatusGlyph {...statusMarkStyle} aria-hidden="true" />
-                  <span>{statusMessage}</span>
-                </div>
-              ) : null}
+                  <CombinedMentionTextarea
+                    markdownQuotes
+                    enablePromptShortcuts={shortcutsEnabled}
+                    menuSide="top"
+                    id={promptId}
+                    ref={promptRef}
+                    mentionSource={mentionSource}
+                    availableCommands={availableCommands}
+                    commandsEnabled={commandsEnabled}
+                    skillAgent={skillAgent}
+                    currentSessionId={currentSessionId}
+                    botMentionScope={botMentionScope}
+                    excludeBotId={excludeBotId}
+                    value={promptValue}
+                    {...promptInputProps}
+                    externalMentions={pastedTextMentions}
+                    onExternalMentionsChange={handlePastedTextMentionsChange}
+                    onMentionClick={handleMentionClick}
+                    getMentionChip={resolveDraftChip}
+                    onMentionRangesChange={handleMentionRangesChange}
+                    persistedMentions={persistedMentions}
+                    draftKey={draftKey}
+                    mentionActionsRef={composedMentionActionsRef}
+                    attachmentMentionItems={attachmentMentionItems}
+                    pinAttachmentsOnRoot={inlineAttachmentsPolicy?.atMenuMode !== 'category-only'}
+                    slashHub={!isMobile && !isSheet ? slashHub : undefined}
+                    onCopy={handlePromptCopy}
+                    rows={effectivePromptRows}
+                    enterKeyHint={promptEnterKeyHint}
+                    placeholder={
+                      visiblePromptSuggestion === null ? resolvedPromptPlaceholder : undefined
+                    }
+                    // While the ⌘L focus hint is shown the box is empty, so the (long)
+                    // placeholder would otherwise run under the top-right ⌘L chip. Reserve
+                    // room for it so the placeholder wraps before the chip; the padding is
+                    // dropped once the user types (showFocusHint → false → full width).
+                    className="input-scrollbar"
+                    appearance="bare"
+                    focusRing={false}
+                    xstyle={[
+                      boxTextareaStyles,
+                      showFocusHint && styles.textareaHint,
+                      promptDisabled && preservePromptFocus && styles.preservedDisabled,
+                    ]}
+                    fillHeight={isSheet}
+                    mentionPanelPlacement={isSheet ? 'bottom' : undefined}
+                    autoFocus={promptAutoFocus}
+                    data-testid="composer-input"
+                    data-keyboard-nav="composer"
+                  />
 
-              {isModal ? (
-                <>
-                  {topSelector || footerSelector ? (
-                    <div {...stylex.props(modalStyles.pills)}>
-                      {topSelector}
-                      {footerSelector ? (
-                        <div {...stylex.props(modalStyles.face)}>{footerSelector}</div>
-                      ) : null}
+                  {visiblePromptSuggestion !== null ? (
+                    <div
+                      {...stylex.props(
+                        promptSuggestionStyles.overlay,
+                        isLanding && promptSuggestionStyles.overlayLanding,
+                        isSheet && promptSuggestionStyles.overlaySheet
+                      )}
+                      data-prompt-suggestion=""
+                      ref={promptSuggestionRef}
+                    >
+                      {isMobile ? (
+                        <span
+                          {...stylex.props(
+                            promptSuggestionStyles.accept,
+                            promptSuggestionStyles.apply
+                          )}
+                        >
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="mini"
+                            shape="pill"
+                            onClick={acceptPromptSuggestion}
+                            aria-label={t(
+                              'chat.composer.promptSuggestion.applyAria',
+                              'Apply prompt suggestion'
+                            )}
+                          >
+                            {t('chat.composer.promptSuggestion.apply', 'Apply')}
+                          </Button>
+                        </span>
+                      ) : (
+                        <span {...stylex.props(promptSuggestionStyles.accept)}>
+                          {/* Literal "Tab": the shared binding formatter renders the
+                            Mac tab glyph, which is not the word this hint teaches. */}
+                          <KbdPrimitive>Tab</KbdPrimitive>
+                        </span>
+                      )}
+                      <span {...stylex.props(promptSuggestionStyles.text)}>
+                        {visiblePromptSuggestion}
+                      </span>
                     </div>
                   ) : null}
-                  <div {...stylex.props(modalStyles.footer)}>
+                  {showFocusHint ? (
+                    <div
+                      {...stylex.props(styles.focusHint, isLanding && styles.focusHintLanding)}
+                      data-testid="composer-focus-hint"
+                      title={t('chat.composer.focusHint', {
+                        defaultValue: 'Press {{shortcut}} to focus',
+                        shortcut: formatKeyBinding(focusHintBinding!),
+                      })}
+                      aria-hidden="true"
+                    >
+                      <Kbd binding={focusHintBinding!} />
+                    </div>
+                  ) : null}
+                </div>
+
+                {statusMessage ? (
+                  <div
+                    role={statusTone === 'error' ? 'alert' : 'status'}
+                    aria-live={statusTone === 'error' ? 'assertive' : 'polite'}
+                    className={statusStyle.className}
+                  >
+                    <StatusGlyph {...statusMarkStyle} aria-hidden="true" />
+                    <span>{statusMessage}</span>
+                  </div>
+                ) : null}
+
+                {isModal ? (
+                  <>
+                    {topSelector || footerSelector ? (
+                      <div {...stylex.props(modalStyles.pills)}>
+                        {topSelector}
+                        {footerSelector ? (
+                          <div {...stylex.props(modalStyles.face)}>{footerSelector}</div>
+                        ) : null}
+                      </div>
+                    ) : null}
+                    <div {...stylex.props(modalStyles.footer)}>
+                      <AttachmentAddMenu
+                        isMobile={isMobile}
+                        disabled={promptDisabled}
+                        onAddAttachment={onAttachmentAddClick}
+                        attachmentDisabled={attachmentAddDisabled}
+                        mcp={mcp}
+                        onScheduleSend={onScheduleSend}
+                        scheduleDisabledReason={scheduleDisabledReason}
+                      />
+                      <div {...stylex.props(modalStyles.actions)}>{primaryAction}</div>
+                    </div>
+                  </>
+                ) : (
+                  <div
+                    {...stylex.props(
+                      styles.footer,
+                      isSheet
+                        ? styles.footerSheet
+                        : isLanding
+                          ? styles.footerLanding
+                          : styles.footerSession
+                    )}
+                  >
+                    {/* Single bottom-left "+" attachment entry (replaces the old
+                    image + paperclip icons). Hidden when neither add callback
+                    is provided. */}
                     <AttachmentAddMenu
                       isMobile={isMobile}
+                      isLanding={isLanding}
+                      isSheet={isSheet}
                       disabled={promptDisabled}
                       onAddAttachment={onAttachmentAddClick}
                       attachmentDisabled={attachmentAddDisabled}
@@ -2329,60 +2407,33 @@ export function ChatComposer({
                       onScheduleSend={onScheduleSend}
                       scheduleDisabledReason={scheduleDisabledReason}
                     />
-                    <div {...stylex.props(modalStyles.actions)}>{primaryAction}</div>
-                  </div>
-                </>
-              ) : (
-                <div
-                  {...stylex.props(
-                    styles.footer,
-                    isSheet
-                      ? styles.footerSheet
-                      : isLanding
-                        ? styles.footerLanding
-                        : styles.footerSession
-                  )}
-                >
-                  {/* Single bottom-left "+" attachment entry (replaces the old
-                    image + paperclip icons). Hidden when neither add callback
-                    is provided. */}
-                  <AttachmentAddMenu
-                    isMobile={isMobile}
-                    isLanding={isLanding}
-                    isSheet={isSheet}
-                    disabled={promptDisabled}
-                    onAddAttachment={onAttachmentAddClick}
-                    attachmentDisabled={attachmentAddDisabled}
-                    mcp={mcp}
-                    onScheduleSend={onScheduleSend}
-                    scheduleDisabledReason={scheduleDisabledReason}
-                  />
 
-                  {/* Single row only: long model names must shrink/truncate inside
+                    {/* Single row only: long model names must shrink/truncate inside
                     the run-config face rather than wrapping config chips onto a
                     second line (especially on mobile). */}
-                  <div {...stylex.props(styles.footerFace)}>{footerSelector}</div>
+                    <div {...stylex.props(styles.footerFace)}>{footerSelector}</div>
 
-                  <div {...stylex.props(styles.footerActions)}>
-                    {secondaryAction ? (
-                      <Button
-                        type="button"
-                        variant={secondaryAction.variant ?? 'secondary'}
-                        size={secondaryButtonSize}
-                        onClick={() => {
-                          void secondaryAction.onClick();
-                        }}
-                        disabled={secondaryAction.disabled}
-                        className={secondaryAction.className}
-                        xstyle={[secondaryButtonStyles, secondaryAction.xstyle]}
-                      >
-                        {secondaryAction.label}
-                      </Button>
-                    ) : null}
-                    {primaryAction}
+                    <div {...stylex.props(styles.footerActions)}>
+                      {secondaryAction ? (
+                        <Button
+                          type="button"
+                          variant={secondaryAction.variant ?? 'secondary'}
+                          size={secondaryButtonSize}
+                          onClick={() => {
+                            void secondaryAction.onClick();
+                          }}
+                          disabled={secondaryAction.disabled}
+                          className={secondaryAction.className}
+                          xstyle={[secondaryButtonStyles, secondaryAction.xstyle]}
+                        >
+                          {secondaryAction.label}
+                        </Button>
+                      ) : null}
+                      {primaryAction}
+                    </div>
                   </div>
-                </div>
-              )}
+                )}
+              </div>
             </div>
             {bottomBar ? <div {...stylex.props(styles.bottomBar)}>{bottomBar}</div> : null}
           </div>

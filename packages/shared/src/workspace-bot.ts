@@ -25,6 +25,7 @@ export const BOT_LIST_MAX_ITEMS = 64;
 export const BOT_RUN_CONFIG_MODEL_ID_MAX_CHARS = 240;
 export const BOT_RUN_CONFIG_OPTION_VALUE_MAX_CHARS = 120;
 export const BOT_RUN_CONFIG_MAX_OPTIONS = 16;
+export const BOT_UNPROMPTED_MSG_CAP = 3;
 
 type BotKind = 'primary' | 'specialist';
 export type BotVisibility = 'private' | 'workspace';
@@ -410,9 +411,7 @@ export const serializeWorkspaceBotRow = (bot: WorkspaceBot): WorkspaceBot => {
 };
 
 /** True when `bot` is an active workspace-shared Specialist Bot (Team Bot). */
-export const isSharedTeamBot = <
-  T extends Pick<WorkspaceBot, 'kind' | 'visibility' | 'isArchived'>,
->(
+export const isSharedTeamBot = <T extends Pick<WorkspaceBot, 'kind' | 'visibility' | 'isArchived'>>(
   bot: T | null | undefined
 ): bot is T & { readonly kind: 'specialist'; readonly visibility: 'workspace' } =>
   Boolean(
@@ -445,11 +444,7 @@ export const isOwnedActivePrimaryBot = <
   userId: string | null | undefined
 ): bot is T & { readonly kind: 'primary' } =>
   Boolean(
-    bot &&
-    bot.isArchived !== true &&
-    bot.kind === 'primary' &&
-    userId &&
-    bot.ownerUserId === userId
+    bot && bot.isArchived !== true && bot.kind === 'primary' && userId && bot.ownerUserId === userId
   );
 
 /**
@@ -505,14 +500,17 @@ export const resolveBotChildSessionScopeForUser = (
   bot: Pick<WorkspaceBot, 'kind' | 'visibility' | 'isArchived'> | null | undefined,
   currentUserId: string | null | undefined
 ): BotChildSessionScope =>
-  isSharedTeamBot(bot) ? { kind: 'team_shared' } : { kind: 'owner_only', ownerUserId: currentUserId };
+  isSharedTeamBot(bot)
+    ? { kind: 'team_shared' }
+    : { kind: 'owner_only', ownerUserId: currentUserId };
 
 /** True when `child` falls within a coordinator's resolved child-session scope. */
 export const isChildSessionInBotScope = (
   child: Pick<SessionMeta, 'userId'>,
   scope: BotChildSessionScope
 ): boolean =>
-  scope.kind === 'team_shared' || (Boolean(scope.ownerUserId) && child.userId === scope.ownerUserId);
+  scope.kind === 'team_shared' ||
+  (Boolean(scope.ownerUserId) && child.userId === scope.ownerUserId);
 
 /** Whether `currentUserId` is allowed to discover and read this Bot in the workspace catalog. */
 export const canReadWorkspaceBot = (

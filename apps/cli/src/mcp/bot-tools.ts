@@ -14,6 +14,7 @@ import {
   BOT_COLLAB_REQUEST_KINDS,
   BOT_COLLAB_REQUEST_PROMPT_MAX_CHARS,
   BOT_LINKED_SESSIONS_MAX_COUNT,
+  BOT_UNPROMPTED_MSG_CAP,
   BOT_WORK_ITEMS_MAX_COUNT,
   BotActionIntentSchema,
   BotActionToneSchema,
@@ -473,6 +474,12 @@ const BotInboxManageInputSchema = z
       .union([z.string(), z.number()])
       .optional()
       .describe('future ISO-8601 deadline (<= 1 year) for snooze'),
+    engagedAt: z
+      .union([z.string(), z.number()])
+      .optional()
+      .describe(
+        'optional past ISO-8601 timestamp or epoch ms to backdate engagement on create or adjust (auto cards only; never overrides human engagement)'
+      ),
     title: z.string().trim().min(1).max(60).optional().describe('concise card title (<= 60 chars)'),
     summary: z.string().trim().max(150).optional().describe('one-sentence summary (<= 150 chars)'),
     details: z.string().trim().max(250).optional().describe('supporting context (<= 250 chars)'),
@@ -1228,15 +1235,27 @@ export function registerBotTools(deps: BotToolsDeps): void {
       }
       if (isBotBackgroundContextSession(meta)) {
         const currentTurn = turnId ? await backend.history.readTurn(turnId) : null;
-        const count =
-          currentTurn?.state === 'ready'
-            ? (currentTurn.turn.items ?? []).filter(
-                (item) => (item as { type?: string }).type === 'bot_message'
-              ).length
-            : 0;
-        if (count >= 3) {
+        const turnItems = currentTurn?.state === 'ready' ? (currentTurn.turn.items ?? []) : [];
+        const replacedInTurn = new Set<string>();
+        for (const item of turnItems) {
+          const rec = item as { type?: string; replaces?: string[] };
+          if (rec.type === 'bot_message' && Array.isArray(rec.replaces)) {
+            for (const target of rec.replaces) replacedInTurn.add(target);
+          }
+        }
+        const liveMessageIds = new Set<string>();
+        for (const item of turnItems) {
+          const rec = item as { type?: string; id?: string };
+          if (rec.type === 'bot_message' && rec.id && !replacedInTurn.has(rec.id)) {
+            liveMessageIds.add(rec.id);
+          }
+        }
+        const replacesLiveInTurn = Boolean(
+          output.replaces?.some((targetId) => liveMessageIds.has(targetId.trim()))
+        );
+        if (!replacesLiveInTurn && liveMessageIds.size >= BOT_UNPROMPTED_MSG_CAP) {
           throw new Error(
-            'unprompted outbound message cap (3) reached for this background turn; finish the turn or raise one concise Inbox card instead of sending more messages'
+            `unprompted outbound message cap (${BOT_UNPROMPTED_MSG_CAP}) reached for this background turn; use replaces to refresh an existing bubble, finish the turn, or raise one concise Inbox card instead`
           );
         }
       }
@@ -1741,7 +1760,7 @@ export function registerBotTools(deps: BotToolsDeps): void {
           title: 'Manage Bot Inbox cards',
           description:
             'Manage Needs-you inbox cards across the full lifecycle (actions: list, create, update, adjust, snooze, close). ' +
-            'Supports approval (single confirm button), decision (2 to 4 options with 1 recommended), freeform (0 to 3 quick-reply buttons), and fyi cards, typed pr/doc/change subjects, and automatic effort escalation. File a PR card only when the human must act; update an existing card rather than filing another. Engagement fields are read-only; only human actions can mark a card as human-engaged.',
+            'Supports approval (single confirm button), decision (2 to 4 options with 1 recommended), freeform (0 to 3 quick-reply buttons), and fyi cards, typed pr/doc/change subjects, and automatic effort escalation. File a PR card only when the human must act; update an existing card rather than filing another. engagedAt may be backdated on create/adjust for auto cards; human engagement is sticky and read-only.',
           inputSchema: BotInboxManageInputSchema,
           exemptFromHelp: true,
         },
@@ -1764,6 +1783,14 @@ export function registerBotTools(deps: BotToolsDeps): void {
                 throw new Error('until must be a future ISO-8601 deadline');
               }
             }
+            let engagedAt: number | undefined;
+            if (args.engagedAt !== undefined) {
+              engagedAt =
+                typeof args.engagedAt === 'number' ? args.engagedAt : Date.parse(args.engagedAt);
+              if (!Number.isFinite(engagedAt)) {
+                throw new Error('engagedAt must be a valid ISO-8601 timestamp or epoch ms');
+              }
+            }
             const manageRequest: BotInboxManageRequest = {
               action: args.action,
               ...(args.state !== undefined ? { state: args.state } : {}),
@@ -1775,6 +1802,7 @@ export function registerBotTools(deps: BotToolsDeps): void {
               ...(args.details !== undefined ? { details: args.details } : {}),
               ...(args.priority !== undefined ? { priority: args.priority } : {}),
               ...(args.delta !== undefined ? { delta: args.delta } : {}),
+              ...(engagedAt !== undefined ? { engagedAt } : {}),
               ...(args.urgency !== undefined ? { urgency: args.urgency } : {}),
               ...(args.isBlocking !== undefined ? { isBlocking: args.isBlocking } : {}),
               ...(args.effort !== undefined ? { effort: args.effort } : {}),
