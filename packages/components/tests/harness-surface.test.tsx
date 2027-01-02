@@ -1836,14 +1836,17 @@ describe('harness permissions and plugins pages', () => {
           />
           <ProviderMark provider={{ id: 'magpie', name: 'Magpie', mark: 'M', tint: '#64748b' }} />
           <ProviderMark
+            provider={{ id: 'astrlink', name: 'AstrLink', mark: 'A', tint: '#64748b' }}
+          />
+          <ProviderMark
             provider={{ id: 'custom-gateway', name: 'Gateway', mark: 'G', tint: '#64748b' }}
           />
         </>
       );
     });
     const marks = [...container.children].map((mark) => mark.textContent);
-    expect(marks).toEqual(['', '', 'G']);
-    expect(container.querySelectorAll('svg')).toHaveLength(2);
+    expect(marks).toEqual(['', '', '', 'G']);
+    expect(container.querySelectorAll('svg')).toHaveLength(3);
   });
 
   it('keeps overridden OAuth-only official providers visible and allows restoring even when overridden flag is omitted', async () => {

@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 import { SiGithubcopilot, SiGooglegemini, SiOllama, SiXiaomi } from 'react-icons/si';
 import { AnthropicIcon } from '@/components/icons/anthropic-icon';
+import { AstrLinkIcon } from '@/components/icons/astrlink-icon';
 import { DeepSeekIcon } from '@/components/icons/deepseek-icon';
 import { GlmIcon } from '@/components/icons/glm-icon';
 import { KimiIcon } from '@/components/icons/kimi-icon';
@@ -41,6 +42,7 @@ const icons: Record<string, (props: { className?: string }) => ReactNode> = {
   'llama-cpp': LlamaCppIcon,
   vllm: VllmIcon,
   magpie: MagpieIcon,
+  astrlink: AstrLinkIcon,
   litellm: LiteLlmIcon,
 };
 
@@ -63,6 +65,7 @@ const tints: Record<string, string> = {
   'llama-cpp': '#0f766e',
   vllm: '#2563eb',
   magpie: '#7c3aed',
+  astrlink: '#5b5bd6',
   cliproxy: '#0284c7',
   litellm: '#d97706',
   google: '#4285f4',
