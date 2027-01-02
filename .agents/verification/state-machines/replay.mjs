@@ -2,19 +2,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import { createRequire } from 'node:module';
+import { replayTools } from './replay-tools.mjs';
 import { pathToFileURL } from 'node:url';
 
 const root = path.resolve(process.argv[2]);
 const tools = path.resolve(process.argv[3] ?? '/tmp/lody-inbox-verification-tools');
 const variant = process.argv[4] ?? 'current';
 const faultMode = process.argv[5] ?? 'trigger';
-const require = createRequire(path.join(tools, 'package.json'));
-for (const [name, version] of Object.entries({effect:'4.0.2',zod:'4.3.6','better-sqlite3':'13.0.3',esbuild:'0.28.2'})) {
-  const installed = JSON.parse(await fs.readFile(path.join(tools,'node_modules',name,'package.json'),'utf8'));
-  assert.equal(installed.version, version, 'Verifier dependency version mismatch: '+name);
-}
-const { build } = require('esbuild');
+const { require, build } = replayTools(root, tools);
 const Database = require('better-sqlite3');
 const { Effect, Layer, ManagedRuntime, Deferred, Exit } = await import(pathToFileURL(require.resolve('effect')).href);
 const { TestClock } = await import(pathToFileURL(require.resolve('effect/testing')).href);
@@ -30,7 +25,6 @@ await build({
   stdin:{contents:['inbox/service','inbox/sqlite','inbox/execution-owner','platform/inbox-repository'].map(s=>'export * from '+JSON.stringify(path.join(root,'apps/cli/src/orchestration',s+'.ts'))+';').join('\n'),resolveDir:root,loader:'ts'},
   outfile,bundle:true,format:'esm',platform:'node',packages:'external',logLevel:'silent',
   plugins:[{name:'verification-boundary',setup(builder){
-    builder.onResolve({filter:/^(effect|zod|better-sqlite3)$/},args=>({path:require.resolve(args.path),external:true}));
     builder.onResolve({filter:/^@\/utils\/logger$/},()=>({path:'logger',namespace:'verification'}));
     builder.onLoad({filter:/.*/,namespace:'verification'},()=>({contents:'export const getLogger = () => ({ warn() {} });',loader:'js'}));
     builder.onLoad({filter:/\/inbox\/(service|sqlite)\.ts$/},async args=>{
@@ -41,7 +35,7 @@ await build({
         if(variant==='drop-retry')text=replaceOnce(text,'            settlements.set(batch.batchId, receipt);','            // Deliberately broken: forget the unconfirmed receipt.','drop unconfirmed settlement');
         if(variant==='unsafe-submit') {
           const start=text.indexOf('                  if (\n                    quiesced ||');
-          const end=text.indexOf('                  // Return a container:',start);
+          const end=text.indexOf('                  return yield* Effect.try({',start);
           assert.ok(start>=0&&end>start,'Submit refusal branch moved');
           text=text.slice(0,start)+text.slice(end);mutations.push('remove actual-start refusal branch');
         }
