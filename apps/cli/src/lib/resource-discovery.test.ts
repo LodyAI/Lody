@@ -9,7 +9,7 @@ import type {
   WorkspaceMcpServerMeta,
 } from '@lody/shared';
 import { ResourceDiscovery, type DiscoverySource } from './resource-discovery';
-import { OFFICIAL_MCP_TEMPLATES } from '@lody/shared';
+import { getOfficialMcpTemplates } from '@lody/shared';
 
 const machine = (id: string): MachineMeta => ({ id, name: id }) as MachineMeta;
 const config = (id: string, machineId = 'one'): AgentConfigMeta =>
@@ -510,20 +510,42 @@ describe('resource discovery across MCP and CLI', () => {
           authentication: 'local',
         },
       } as WorkspaceMcpServerMeta,
+      {
+        id: 'ga-entry',
+        name: 'Site Analytics',
+        transport: 'http',
+        connection: {
+          transport: 'http',
+          url: 'https://GA-MCP.LODY.AI/mcp/',
+          authentication: 'local',
+        },
+      } as WorkspaceMcpServerMeta,
     ];
     const discovery = new ResourceDiscovery(source({ mcpServers: async () => servers }));
+    const workspacePage = await discovery.list('mcp', { limit: 100 });
+    expect(workspacePage.items.find((item) => item.id === 'ga-entry')).toMatchObject({
+      name: 'Site Analytics',
+      description: 'Query Google Analytics 4 traffic, channels, UTM attribution and reports.',
+      transport: 'http',
+      configured: true,
+    });
+    expect(JSON.stringify(workspacePage)).not.toContain('ga-mcp.lody.ai');
+    expect(JSON.stringify(workspacePage)).not.toContain('https://');
+
     const page = await discovery.list('mcp', { source: 'official', limit: 100 });
-    expect(page.items).toHaveLength(OFFICIAL_MCP_TEMPLATES.length);
+    expect(page.items).toHaveLength(getOfficialMcpTemplates().length);
     expect(page.items.find((item) => item.id === 'official:linear')).toMatchObject({
       name: 'Linear',
       authentication: 'oauth',
       workspaceMcpServerIds: ['linear-entry'],
     });
+    expect(page.items.find((item) => item.id === 'official:google-analytics')).toBeUndefined();
     expect(page.items.find((item) => item.id === 'official:github')).toMatchObject({
       authentication: 'token',
       workspaceMcpServerIds: [],
     });
     expect(JSON.stringify(page)).not.toContain('https://');
+    expect(JSON.stringify(page)).not.toContain('ga-mcp.lody.ai');
     expect(JSON.stringify(page)).not.toContain('npx');
     const first = await discovery.list('mcp', { source: 'official', limit: 2 });
     await expect(discovery.list('mcp', { cursor: first.nextCursor, limit: 2 })).rejects.toThrow(

@@ -17,6 +17,7 @@ import {
   isVerifiedSpecialistBot,
   normalizeBotWorkItemsMap,
   readAllBotRequestsFromFlock,
+  readBotCollabHistoryFromBotFlock,
   readBotRequestFromFlock,
   readBotRequestsForBotFromFlock,
   readBotWorkItemsFromBotFlock,
@@ -27,6 +28,7 @@ import {
   readWorkspaceBotsFromFlock,
   resolveBotChildSessionScope,
   resolveBotWorkItemsFlockBotId,
+  saveBotCollabHistoryToBotFlock,
   selectPrunableCollabRequestIds,
   selectPrunableGeneralWorkItemIds,
   selectPrunableTriggerWorkItemIds,
@@ -43,6 +45,7 @@ import {
   type BotId,
   type BotProfile,
   type BotRequestsFlockKey,
+  type BotStateCollabKey,
   type BotStateWorkItemKey,
   type BotWorkItemDoc,
   type MachineId,
@@ -86,6 +89,7 @@ type WorkspaceFlockRepoLike = {
 };
 
 type BotWritableFlockDoc = BotFlockWritable<BotStateWorkItemKey> &
+  BotFlockWritable<BotStateCollabKey> &
   BotFlockWritable<BotRequestsFlockKey>;
 
 type WorkspaceFlockWritableRepoLike = {
@@ -1002,6 +1006,34 @@ export async function pruneSettledCollabRequestsInRepo(
         now
       ).filter((id) => deleteBotRequestFromFlock(flock, botId, id)),
     { fallback: [], catchErrors: true, shouldSync: (pruned) => pruned.length > 0 }
+  );
+}
+
+/** One person's own copy of settled requests, in their Primary Bot's private state Flock. */
+export async function readBotCollabHistoryFromRepo(
+  repo: WorkspaceFlockRepoLike | null | undefined,
+  workspaceId: WorkspaceId,
+  primaryBotId: BotId
+): Promise<BotCollabRequestDoc[]> {
+  return await withFlockDocRead(
+    repo,
+    getBotStateFlockDocId(workspaceId, primaryBotId),
+    (flock) => Object.values(readBotCollabHistoryFromBotFlock(flock)),
+    []
+  );
+}
+
+export async function saveBotCollabHistoryInRepo(
+  repo: WorkspaceFlockWritableRepoLike | null | undefined,
+  workspaceId: WorkspaceId,
+  primaryBotId: BotId,
+  requests: readonly BotCollabRequestDoc[]
+): Promise<boolean> {
+  return await withFlockDocWrite(
+    repo,
+    getBotStateFlockDocId(workspaceId, primaryBotId),
+    (flock) => saveBotCollabHistoryToBotFlock(flock, requests),
+    { fallback: false, shouldSync: (changed) => changed }
   );
 }
 

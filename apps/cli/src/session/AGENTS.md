@@ -28,7 +28,7 @@ and the isolation of Roost reads alongside authorization, execution, and handove
 ## Dispatch
 
 - Metadata reconciliation keeps four global slots and fills each free slot without waiting for siblings.
-- [Queue promotion](README.md#queue-promotion) preserves frozen fields and author; remove only after history+activation succeed.
+- [Queue promotion](README.md#queue-promotion) preserves frozen fields and author. Match the source fingerprint before history and removal. Confirm history and activation before removal. Exclude owner revisions, early owner markers and reserved IDs from promotion, RPC, Steer and continuation.
 - Queue dispatch uses the same normalized input config as history dispatch. JavaScript-only
   undefined fields must not make an unchanged encrypted original fail equality.
 - Encrypted promotion marks the row `queuedInput` and copies the queue item's signed
@@ -39,10 +39,9 @@ and the isolation of Roost reads alongside authorization, execution, and handove
   ([evidence](../../../../.agents/notes/implemented/architecture/2026-11-10-e2ee-signed-execution-intent.md)).
 - Encrypted requesters come from the verified signer; access is decided locally; row
   `userId` is display only ([decision](../../../../.agents/notes/implemented/bug-fix/2026-11-06-e2ee-verified-requester.md)).
-- Absent meta is unknown, not foreign: hold the TTL-bounded RPC stash until meta lands or
-  a definitive verdict.
-- Subscribe to RPC offers BEFORE awaiting Doc Room join/sync and never dispatch from the RPC
-  handler; history sync is the durable fallback.
+- Hold TTL-bounded RPC offers until metadata resolves ownership. Subscribe before
+  room join/sync. Never dispatch inside RPC handlers. History remains authoritative.
+- [ID-only handoff](README.md#why-the-pointer-write-is-bundled-with-the-history-append) requires original plaintext operations and the frozen human receipt.
 - Missing-history recovery never advances `lastHandledUserMsgId`: retain failed IDs in
   `missingHistoryUserMsgIds`, read legacy acknowledgements, and surface `chat_failed`.
 - Retire a terminal stale activation into `settledActivationUserMsgId`; never claim the

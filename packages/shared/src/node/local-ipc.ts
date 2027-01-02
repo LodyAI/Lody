@@ -483,8 +483,11 @@ function requestJsonOverSocket(
   timeoutMs: number,
   maxResponseBodyBytes = LOCAL_IPC_MAX_RESPONSE_BODY_BYTES
 ): Effect.Effect<{ response: HttpResponseLike; payload: unknown }, IpcError> {
+  // A status deadline interrupts its own GET, including a pending connection.
+  // A caller giving up on a control request must not cancel a dispatched write.
+  const stateProbe = init.method === 'GET' && requestPath === LOCAL_PROBE_STATE_PATH;
   return Effect.tryPromise({
-    try: () =>
+    try: (signal) =>
       new Promise<{ response: HttpResponseLike; payload: unknown }>((resolve, reject) => {
         let settled = false;
         let connected = false;
@@ -499,6 +502,7 @@ function requestJsonOverSocket(
             path: requestPath,
             method: init.method,
             headers: init.headers,
+            signal: stateProbe ? signal : undefined,
           },
           (response) => {
             const chunks: Buffer[] = [];
@@ -521,10 +525,18 @@ function requestJsonOverSocket(
               }
               chunks.push(buffer);
             });
-            // A connection dropped mid-body emits 'error' on the response
-            // stream only (never on the request), and Node swallows it when
-            // unhandled — without this listener the promise never settles.
-            response.on('error', (error) => settleWith(() => reject(error)));
+            // A reset mid-body can error only on the response. Node calls it
+            // "aborted", so classify it before the generic abort/timeout map.
+            response.on('error', (cause) => {
+              const error = stateProbe
+                ? new IpcConnectError({
+                    message: 'Probe response interrupted',
+                    beforeConnect: false,
+                    cause,
+                  })
+                : cause;
+              settleWith(() => reject(error));
+            });
             response.on('end', () => {
               const status = response.statusCode ?? 0;
               settleWith(() => {

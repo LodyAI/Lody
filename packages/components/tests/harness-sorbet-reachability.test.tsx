@@ -34,6 +34,7 @@ import type { AgentConfigMeta, AgentConfigId, MachineId, MachineViewMeta } from 
 
 import { localMachineIdAtom } from '../src/atoms/local-probe';
 import { activeWorkspaceRuntimeAtom } from '../src/atoms/runtime';
+import { userAtom } from '../src/atoms';
 import { Setup } from '../src/components/harness/setup';
 import { Settings } from '../src/components/harness/settings';
 import {
@@ -358,6 +359,7 @@ describe('an unreadable machine store', () => {
     mounted.rowsVersion = 0;
     getDefaultStore().set(activeWorkspaceRuntimeAtom, runtime);
     getDefaultStore().set(localMachineIdAtom, null);
+    getDefaultStore().set(userAtom, null);
     container = document.createElement('div');
     document.body.appendChild(container);
   });
@@ -442,6 +444,22 @@ describe('an unreadable machine store', () => {
     expect(observed.state?.status).toBe('ready');
     expect(mounted.calls).toContain('sorbet/credentials-list');
     expect(mounted.calls).toContain('sorbet/providers-list');
+  });
+
+  it('skips owner-only Sorbet RPCs when viewing another member’s encrypted machine', async () => {
+    getDefaultStore().set(userAtom, { id: 'viewer-2', email: 'v@test', name: 'Viewer' } as never);
+    mounted.machine = machine({
+      protocolCapabilities: ENCRYPTED_DAEMON,
+      ownerUserId: 'owner-1',
+    });
+    await render(
+      <SorbetBridge>
+        <SorbetProbe out={observed} />
+        <span>surface</span>
+      </SorbetBridge>
+    );
+    expect(observed.state?.status).toBe('unreachable');
+    expect(mounted.calls).toEqual([]);
   });
 
   it('reads a remote machine once the workspace advertises the remote capabilities', async () => {
@@ -934,6 +952,7 @@ describe('a machine that mirrors its Sorbet store', () => {
     mounted.rowsByMachineId = { [machineId]: publishedStore(mirroredAt) };
     getDefaultStore().set(activeWorkspaceRuntimeAtom, runtime);
     getDefaultStore().set(localMachineIdAtom, null);
+    getDefaultStore().set(userAtom, null);
     container = document.createElement('div');
     document.body.appendChild(container);
   });

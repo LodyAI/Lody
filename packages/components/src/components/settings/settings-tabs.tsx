@@ -48,15 +48,15 @@ export type SettingsSectionId =
 
 /**
  * Nav groups in order. Groups are by purpose and frequency, not by who owns the
- * setting: the headerless top holds the personal pages, the headerless bottom
- * holds About. A group with no visible entry is not drawn.
+ * setting: Personal holds the account entry and the personal pages, and the
+ * headerless bottom holds About. A group with no visible entry is not drawn.
  */
 export const SETTINGS_NAV_SECTIONS: Array<{
   id: Exclude<SettingsSectionId, 'account'>;
   headingKey: string | null;
   defaultHeading: string | null;
 }> = [
-  { id: 'personal', headingKey: null, defaultHeading: null },
+  { id: 'personal', headingKey: 'settings.sections.personal', defaultHeading: 'Personal' },
   { id: 'workspace', headingKey: 'settings.sections.workspace', defaultHeading: 'Workspace' },
   { id: 'agent', headingKey: 'settings.sections.agent', defaultHeading: 'Agent' },
   {

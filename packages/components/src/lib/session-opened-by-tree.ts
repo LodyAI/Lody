@@ -134,3 +134,71 @@ export function resolveSidebarRowOpenerRootId(row: SidebarRowRelationFields): st
     normalizeSessionRowId(row.openedByRowSessionId) ?? normalizeSessionRowId(row.openedBySessionId)
   );
 }
+
+export type NestedSessionTreeNode<T> = {
+  readonly item: T;
+  readonly id: string;
+  readonly children: readonly NestedSessionTreeNode<T>[];
+};
+
+/**
+ * The opened-by tree at its full depth, for a surface wide enough to draw one
+ * (the Bot task board). Relations and fallbacks match `buildOpenedBySessionTree`:
+ * a missing parent, a self-reference or a cycle leaves a row at top level, and
+ * every item appears exactly once. Only the depth cap differs: rows deeper than
+ * `maxDepth` join their ancestor's children there instead of the root's.
+ *
+ * Roots rank by the freshest member of their tree; children keep incoming order.
+ */
+export function buildNestedSessionTree<T>(
+  items: readonly T[],
+  options: {
+    getId: (item: T) => string;
+    getParentId: (item: T) => string | null | undefined;
+    rank: (item: T) => number;
+    maxDepth: number;
+  }
+): NestedSessionTreeNode<T>[] {
+  const { getId, getParentId, rank, maxDepth } = options;
+  const byId = new Map(items.map((item) => [getId(item), item]));
+  const visibleParentId = (id: string): string | null => {
+    const parentId = normalizeSessionRowId(getParentId(byId.get(id)!));
+    return parentId && byId.has(parentId) ? parentId : null;
+  };
+  const isOnCycle = (id: string): boolean => {
+    const seen = new Set<string>();
+    let cursor = visibleParentId(id);
+    while (cursor && !seen.has(cursor)) {
+      if (cursor === id) return true;
+      seen.add(cursor);
+      cursor = visibleParentId(cursor);
+    }
+    return false;
+  };
+  const parentById = new Map<string, string | null>();
+  for (const id of byId.keys()) parentById.set(id, isOnCycle(id) ? null : visibleParentId(id));
+  /** Root first, ending at the row itself. */
+  const pathOf = (id: string): string[] => {
+    const path: string[] = [];
+    let cursor: string | null = id;
+    while (cursor) {
+      path.unshift(cursor);
+      cursor = parentById.get(cursor) ?? null;
+    }
+    return path;
+  };
+
+  type MutableNode = { item: T; id: string; children: MutableNode[] };
+  const nodes = new Map<string, MutableNode>();
+  for (const [id, item] of byId) nodes.set(id, { item, id, children: [] });
+  const roots: MutableNode[] = [];
+  const rootRanks = new Map<string, number>();
+  for (const node of nodes.values()) {
+    const path = pathOf(node.id);
+    const rootId = path[0]!;
+    rootRanks.set(rootId, Math.max(rootRanks.get(rootId) ?? -Infinity, rank(node.item)));
+    if (path.length === 1) roots.push(node);
+    else nodes.get(path[Math.min(path.length - 2, maxDepth - 1)]!)!.children.push(node);
+  }
+  return roots.sort((a, b) => rootRanks.get(b.id)! - rootRanks.get(a.id)!);
+}

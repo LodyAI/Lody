@@ -217,6 +217,22 @@ the Native SQLite import; regular setup and recovery each keep a 30-second limit
 Vitest reports recovery's test-body duration separately from the file duration,
 which also includes setup. This is a scale regression test, not a network benchmark.
 
+## Daemon status
+
+For a supervised daemon, `lody daemon status` exits with code 0 while the daemon
+Host holds the lease. Check the Worker phase separately before relying on readiness.
+
+- `Phase: starting` means the current Worker reported startup. `Stage` names the
+  step or shows `unavailable` for an older response that omitted it.
+- `Phase: unknown` with `Probe: timeout (800 ms)` means the state read ran out
+  of time. Retry status and check `lody daemon logs` if it persists.
+- `Phase: unknown` with `Probe: instance mismatch` means the response did not
+  identify the same Host instance, PID and launch mode. The Host PID remains
+  visible. Status omits all unverified Worker details.
+
+The [probe and startup budgets](../../.agents/notes/implemented/bug-fix/2026-10-16-daemon-ready-timeout-slow-cold-start.md#observing-an-existing-host)
+are independent. A failed observation cannot authorize a restart.
+
 ## Daemon upgrades and autostart
 
 Two V8 OOM exits within thirty minutes pause automatic launches for ten minutes.

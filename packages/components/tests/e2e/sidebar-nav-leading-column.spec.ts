@@ -899,12 +899,13 @@ test('desktop navigation keeps the rail and a borderless rounded frame when the 
       expect(box.y + box.height / 2).toBe(edge!.y + 17);
     }
     if (!state.includes('collapsed')) {
-      await expect(
-        frame.locator('[data-rail-list]').getByRole('heading', { name: 'Sessions' })
-      ).toHaveCount(0);
-      await expect(
-        frame.locator('[data-rail-list]').getByRole('button', { name: 'New chat', exact: true })
-      ).toHaveCount(0);
+      const listPanel = frame.locator('[data-rail-list="session"]');
+      await expect(listPanel.getByRole('heading', { name: 'Sessions' })).toHaveCount(0);
+      const newChat = listPanel.getByRole('button', { name: 'New chat', exact: true });
+      await expect(newChat).toBeVisible();
+      const newChatBox = (await newChat.boundingBox())!;
+      expect(newChatBox.y).toBeGreaterThanOrEqual(edge!.y + 34);
+      expect(newChatBox.height).toBeCloseTo(28, 0);
     }
     await pane.hover();
     await expect(toolbar.locator('[data-sidebar-toggle]')).toHaveCSS('opacity', '1');

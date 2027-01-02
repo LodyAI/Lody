@@ -30,7 +30,6 @@ import { listAliveSessionMetas, sendDesktopSessionControl } from '@/lib/command-
 import type { DaemonWorkspaceAccess } from '@/lib/session-command-environment';
 import { TonboHoldManager } from '@/lib/tonbo-hold';
 import { retireSorbetAcpService } from '@/lib/sorbet-service-retire';
-import { migrateLegacySorbetDataDirectory } from '@/lib/sorbet-legacy-migration';
 import { watchTonboResume } from '@/lib/tonbo-resume';
 import type { CliE2eeRemoteActivation, CliE2eeWorkspaceLegacy } from '@/lib/e2ee/workspace-legacy';
 import {
@@ -413,16 +412,6 @@ export class LodyFleet {
 
   async start(): Promise<void> {
     this.tonboHold.markActivity('daemon-start');
-    // MIGRATION: remove with sorbet-legacy-migration.ts in the next release.
-    try {
-      if (await migrateLegacySorbetDataDirectory()) {
-        this.logger.info('[sorbet] Moved the legacy Sorbet store to Sorbet data directory');
-      }
-    } catch (error) {
-      this.logger.warn(
-        `[sorbet] Legacy Sorbet store migration failed: ${formatErrorMessage(error)}`
-      );
-    }
     if (process.platform === 'linux' && process.env.LODY_MACHINE_HOST_TYPE === 'cloud') {
       this.stopTonboResumeWatch ??= watchTonboResume(getLodyDataDir(), () => {
         if (this.stopped || this.invalidTokenReported) return;
@@ -1968,6 +1957,7 @@ export class LodyFleet {
             enqueueSessionCheck: (sessionId) => startedLody.enqueueSessionCheck?.(sessionId),
             resolveUserDisplayName: (targetUserId) =>
               collabUserResolver.resolveDisplayName(targetUserId),
+            attachments: startedLody.createBotCollabAttachmentPort?.(),
           });
           startedLody.setBotCollabRequests?.(botCollabRequests);
           stopBotCollabRequests = async () => {
@@ -2716,19 +2706,6 @@ export class LodyFleet {
               { sessionId: message.sessionId, action: message.action },
               { actorUserId: this.userId }
             );
-      options.onResponse?.(response);
-      return [response];
-    }
-
-    if (message.type === 'session/bot-requests') {
-      const response: LocalSessionControlResponse = runtime.botCollabRequests
-        ? await runtime.botCollabRequests.handleAction(message.sessionId, message.action)
-        : {
-            type: 'session/bot-requests_response',
-            sessionId: message.sessionId,
-            ok: false,
-            error: 'Bot collaboration request service unavailable',
-          };
       options.onResponse?.(response);
       return [response];
     }

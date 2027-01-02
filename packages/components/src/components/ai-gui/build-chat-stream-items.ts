@@ -88,6 +88,8 @@ function canReuseCachedMessageItem(
     cached.item.message.endedAt === entry.endedAt &&
     cached.item.message.permissionWaitMs === entry.permissionWaitMs &&
     cached.item.message.userId === entry.userId &&
+    cached.item.message.userTurnId === entry.userTurnId &&
+    cached.item.message.queueRevisionId === entry.queueRevisionId &&
     cached.item.message.author === entry.author &&
     cached.rawModelInfo === entry.modelInfo &&
     cached.item.message.tokenUsage === entry.tokenUsage &&
@@ -258,6 +260,8 @@ export function buildChatStreamItems(
       endedAt: entry.endedAt,
       permissionWaitMs: entry.permissionWaitMs,
       userId: entry.userId,
+      userTurnId: entry.userTurnId,
+      queueRevisionId: entry.queueRevisionId,
       author: entry.author,
       acpTurnId: entry.acpTurnId,
       modelInfo: entry.modelInfo,

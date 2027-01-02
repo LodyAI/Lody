@@ -3,6 +3,7 @@
 mod catalog;
 mod collab;
 mod guide_steer;
+mod owned_input;
 pub(crate) mod roost_access;
 mod roost_mq;
 pub(crate) mod roost_ops;

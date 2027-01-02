@@ -1,5 +1,7 @@
 import { createCipheriv, createHmac, randomBytes } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import vectors from '../../shared/src/session-input-vectors.json';
+import { SessionQueueOperationSchema } from '@lody/shared';
 import type {
   AgentConfigId,
   CodeCollabV2RpcContentEnvelope,
@@ -244,6 +246,77 @@ const createFakeStreamClient = () => {
 };
 
 describe('LoroStreamsMachineRpcClient', () => {
+  it('accepts only the exact Session owner operation after Streams response correlation', async () => {
+    const { workspaceId, ...request } = vectors.request;
+    const operation = SessionQueueOperationSchema.parse(request);
+    const receipt = { ...vectors.receipt, state: 'claimed' };
+    const accepted = {
+      type: 'session/queue-operation_response',
+      sessionId: operation.sessionId,
+      receipt,
+    };
+    let reply: unknown = accepted;
+    let dispatcher: LoroStreamsRpcResponseDispatcher;
+    const streamClient: LoroStreamsJsonStreamClient = {
+      ensureJsonStream: async () => {},
+      readJsonLive: async (_stream, _cursor, _onBatch, opts) => {
+        await new Promise<void>((resolve) =>
+          opts?.signal?.addEventListener('abort', () => resolve(), { once: true })
+        );
+        throw new Error('stopped');
+      },
+      appendJson: async (_stream, raw) => {
+        const wire = LoroStreamsRpcRequestSchema.parse(raw);
+        expect(wire.method).toBe('session/queue-operation');
+        expect(wire.params).toEqual(operation);
+        await dispatcher.acceptAuthenticatedResponse({
+          jsonrpc: '2.0',
+          rpcVersion: '1',
+          method: wire.method,
+          machineId: wire.machineId,
+          id: wire.id,
+          result: reply,
+        });
+        return 'next';
+      },
+    };
+    dispatcher = new LoroStreamsRpcResponseDispatcher({
+      workspaceId,
+      streamClient,
+      responseStreamId: workspaceId + ':rpc:res:a',
+    });
+    const client = new LoroStreamsMachineRpcClient({
+      workspaceId,
+      machineId: operation.machineId,
+      streamClient,
+      responseDispatcher: dispatcher,
+    });
+    try {
+      await client.start();
+      const send = () => client.requestSessionQueueOperation(operation, 'loro');
+      expect(await send()).toEqual(accepted);
+      for (const mismatched of [
+        { ...accepted, sessionId: 'next' },
+        { ...accepted, receipt: { ...receipt, operationId: 'dispatch:other' } },
+        {
+          ...accepted,
+          receipt: {
+            ...receipt,
+            revisionId: vectors.roostRevision,
+            fingerprint: vectors.roostRevision.slice(4),
+          },
+        },
+        { ...accepted, receipt: { ...receipt, expectedTurnId: 'successor' } },
+      ]) {
+        reply = mismatched;
+        expect(await send()).toBeNull();
+      }
+    } finally {
+      client.stop();
+      dispatcher.stop();
+    }
+  });
+
   describe('capability refresh force field', () => {
     // How a daemon without the acpCapabilityRefreshCache capability parses this
     // request: the same strict schema minus the params field that build never

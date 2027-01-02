@@ -3,6 +3,7 @@ import { expect, type Page } from '@playwright/test';
 import { SessionForkFixture } from '../fixtures/session-fork-fixture.js';
 import { isFixtureProcessAlive } from '../fixtures/process-liveness.js';
 import { openSidebarArchive } from './sidebar-footer.js';
+import { addFolderFromProjectMenu, type SystemFolderDialog } from './add-local-folder.js';
 
 const AGENT_NAME = 'Deterministic Session Fork Agent';
 const SOURCE_PROMPT = 'Create a completed source for deterministic Session fork coverage.';
@@ -31,7 +32,8 @@ export type AdditionalWorktreeFork = {
 export class SessionForkPage {
   constructor(
     private readonly page: Page,
-    private readonly fixture: SessionForkFixture
+    private readonly fixture: SessionForkFixture,
+    private readonly systemDialog: SystemFolderDialog
   ) {}
 
   async configureAgentFromSettings(): Promise<void> {
@@ -59,18 +61,10 @@ export class SessionForkPage {
 
   async addProjectAndSelectAgent(): Promise<void> {
     await this.page.getByRole('button', { name: /^(Select a project|选择项目)$/u }).click();
-    await this.page.getByRole('menuitem', { name: /^(Add a folder|添加文件夹)$/u }).click();
-    const dialog = this.page.getByRole('dialog', { name: /^(Add a folder|添加文件夹)$/u });
-    await expect(dialog).toBeVisible();
-    const editPath = dialog.getByTitle(/^(Edit path|编辑路径)$/u);
-    if (!(await editPath.isVisible())) await dialog.getByText(/^(Your machine|你的机器)$/u).click();
-    await editPath.click();
-    const pathInput = dialog.getByPlaceholder(/^(Type an absolute path|输入绝对路径)$/u);
-    await pathInput.fill(this.fixture.projectRoot);
-    await pathInput.press('Enter');
-    await expect(dialog.getByText(this.fixture.projectName, { exact: true })).toBeVisible();
-    await dialog.getByRole('button', { name: /^(Add|添加)$/u }).click();
-    await expect(dialog).toBeHidden();
+    await addFolderFromProjectMenu(this.page, this.systemDialog, this.fixture.projectRoot);
+    await expect(
+      this.page.getByRole('button', { name: this.fixture.projectName, exact: true })
+    ).toBeVisible();
 
     const runConfiguration = this.page.getByRole('button', {
       name: /^(Run configuration|运行设置)$/u,

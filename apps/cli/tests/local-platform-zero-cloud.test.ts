@@ -41,19 +41,7 @@ import {
 } from '../src/lib/cli-platform';
 import { LoroDocumentManager } from '../src/lib/loro/doc';
 import { makeLocalWorkspaceCatalog } from '../src/lib/local-workspace-catalog';
-import type { Logger } from '../src/utils/logger';
-
-const createSilentLogger = (): Logger => ({
-  info: () => {},
-  warn: () => {},
-  error: () => {},
-  success: () => {},
-  debug: () => {},
-  trace: () => {},
-  setLevel: () => {},
-  child: () => createSilentLogger(),
-  close: async () => {},
-});
+import { createLogger, type Logger } from '../src/utils/logger';
 
 describe('local platform zero-cloud integration', () => {
   let tempDir: string;
@@ -61,10 +49,12 @@ describe('local platform zero-cloud integration', () => {
   let cloudConnectionAttempts: number;
   let originalEnv: NodeJS.ProcessEnv;
 
+  let logger: Logger;
   let presenceApplication: ReturnType<typeof bindTestPresenceApplication>;
 
   beforeEach(async () => {
-    presenceApplication = bindTestPresenceApplication(createSilentLogger());
+    logger = createLogger({ level: 'silent' });
+    presenceApplication = bindTestPresenceApplication(logger);
     originalEnv = { ...process.env };
     tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lody-zero-cloud-'));
     cloudConnectionAttempts = 0;
@@ -94,6 +84,7 @@ describe('local platform zero-cloud integration', () => {
 
   afterEach(async () => {
     await presenceApplication.closeLegacy();
+    await logger.close();
     process.env = originalEnv;
     await new Promise<void>((resolve, reject) => {
       trapServer.close((error) => (error ? reject(error) : resolve()));
@@ -106,7 +97,7 @@ describe('local platform zero-cloud integration', () => {
     const workspaceId = 'lw_role_test' as WorkspaceId;
     const machineId = 'local-role-machine' as MachineId;
     const userId = 'local:role-test';
-    const manager = await LoroDocumentManager.create(workspaceId, userId, createSilentLogger());
+    const manager = await LoroDocumentManager.create(workspaceId, userId, logger);
     const dispatched: SessionId[] = [];
     try {
       await manager.registerMachine(machineId, {
@@ -165,12 +156,17 @@ describe('local platform zero-cloud integration', () => {
             },
           }),
           readLiveStatus: async (id) => ({
+            type: 'session/live-status_response',
+            success: true,
+            machineId,
             sessionId: id,
-            machineOnline: true,
-            fresh: true,
+            observedAtMs: Date.now(),
             state: 'idle',
           }),
           readActiveTurnId: () => undefined,
+          withdrawQueuedInput: async () => {
+            throw new Error('Unexpected withdrawal');
+          },
           steerSession: async () => {
             throw new Error('Unexpected steer');
           },
@@ -201,7 +197,7 @@ describe('local platform zero-cloud integration', () => {
       };
       const control = new LocalControlHandler({
         machineId,
-        logger: createSilentLogger(),
+        logger,
         dispatchSession: async () => {
           throw new Error('Unexpected session control');
         },
@@ -440,6 +436,8 @@ describe('local platform zero-cloud integration', () => {
         },
       });
 
+      const invocation = environment.host.readInvocation(sessionId);
+      if (!invocation.active) throw new Error('Expected an active invocation');
       await sourceDoc.sessionData.commands.appendTurn({
         id: 'source-turn',
         role: 'user',
@@ -449,7 +447,7 @@ describe('local platform zero-cloud integration', () => {
         items: [{ type: 'text', text: 'Continue the delegated review.' }],
         fileDiff: [],
         status: 'processing',
-        inputConfig: environment.host.readInvocation(sessionId).inputConfig,
+        inputConfig: invocation.inputConfig,
       });
       const continued = await call('lody_session_chat', {
         operationId: 'continue-with-selected-mcp',
@@ -525,7 +523,6 @@ describe('local platform zero-cloud integration', () => {
 
   it('bootstraps identity, workspace, and the local data plane without touching cloud endpoints', async () => {
     applyLocalPlatformEnv();
-    const logger = createSilentLogger();
     const identity = await loadOrCreateLocalIdentity(logger);
     const catalog = makeLocalWorkspaceCatalog({
       filePath: path.join(tempDir, '.lody-oss', 'workspace-catalog.json'),
@@ -566,7 +563,7 @@ describe('local platform zero-cloud integration', () => {
         cloudPort.access.verifyMachineAccess({
           workspaceId: workspace.id as WorkspaceId,
           requesterUserId: identity.userId,
-          machineId: 'local-machine',
+          machineId: 'local-machine' as MachineId,
         })
       ).resolves.toEqual({ allowed: true });
     } finally {

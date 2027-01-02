@@ -134,11 +134,22 @@ export * from './machine-protocol-capabilities';
 export * from './bot-session';
 export * from './bot-connectors';
 export * from './bot-triggers';
+export { escapeXmlTagNames } from './bot-envelope';
 export * from './bot-requests';
 export * from './bot-watchdog';
 export * from './pi-extensions';
 export * from './repo-doc-meta';
 export * from './session-input';
+export * from './session-queue';
+export {
+  queueDestinationId,
+  hostQueue as sessionHostQueue,
+  inputEvidence as sessionInputEvidence,
+  deliveryResult as sessionInputDeliveryResult,
+  hostRevision as isSessionQueueRevision,
+  hasHostOffer as hasSessionHostOffer,
+  type SessionInputDocument,
+} from './session-input-delivery';
 export * from './acp-config-option-sensitivity';
 export * from './session-bootstrap';
 export * from './goal';

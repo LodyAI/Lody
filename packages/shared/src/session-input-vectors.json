@@ -1,0 +1,341 @@
+{
+  "request": {
+    "workspaceId": "w1",
+    "sessionId": "s1",
+    "userId": "u1",
+    "machineId": "m1",
+    "operationId": "dispatch:turn",
+    "command": {
+      "action": "dispatch",
+      "inputId": "turn",
+      "historyBackend": "loro",
+      "expectedTurnId": "assistant-active",
+      "body": {
+        "task": "turn",
+        "acpSessionConfig": {
+          "prompt": "转向 🌏",
+          "inputBlocks": [
+            {
+              "type": "text",
+              "text": "转向 🌏"
+            }
+          ],
+          "configOptionValues": {
+            "2": "review",
+            "10": "build",
+            "🌎": false,
+            "Ａ": true
+          }
+        }
+      }
+    }
+  },
+  "roostRevision": "qr1:94024be33959e0f98ede6108a0324a1a6cd73a76f91192dc292666a76877a8cc",
+  "receipt": {
+    "operationId": "dispatch:turn",
+    "fingerprint": "5411c93f4ac8d81e94e0784ccf21f9db3a4e1a6d64333c3cbf8b2afb27a77d66",
+    "sourceFingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "revisionId": "qr1:5411c93f4ac8d81e94e0784ccf21f9db3a4e1a6d64333c3cbf8b2afb27a77d66",
+    "state": "queue_consumed",
+    "action": "dispatch",
+    "inputId": "turn",
+    "destinationId": "turn",
+    "expectedTurnId": "assistant-active"
+  },
+  "history": {
+    "role": "user",
+    "id": "turn",
+    "userId": "u1",
+    "status": "pending_apply",
+    "queueRevisionId": "qr1:5411c93f4ac8d81e94e0784ccf21f9db3a4e1a6d64333c3cbf8b2afb27a77d66",
+    "items": [
+      {
+        "type": "text",
+        "itemId": "text",
+        "text": "转向 🌏"
+      }
+    ]
+  },
+  "queued": {
+    "workspaceId": "w1",
+    "sessionId": "s1",
+    "userId": "u1",
+    "machineId": "m1",
+    "timestamp": "2026-12-01T00:00:00.000Z",
+    "revisionId": "qr1:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "inputId": "turn",
+    "paused": false,
+    "body": {
+      "task": "new",
+      "acpSessionConfig": {
+        "prompt": "new",
+        "inputBlocks": [
+          {
+            "type": "text",
+            "text": "new"
+          }
+        ]
+      }
+    }
+  },
+  "historyFingerprint": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "events": [
+    {
+      "name": "reply before control",
+      "missingReceipt": true,
+      "want": {
+        "inputResult": null,
+        "delivery": null,
+        "status": null,
+        "delivered": false
+      }
+    },
+    {
+      "name": "RPC only",
+      "state": "claimed",
+      "want": {
+        "inputResult": null,
+        "delivery": null,
+        "status": null,
+        "delivered": false
+      }
+    },
+    {
+      "name": "history without activation",
+      "state": "history_accepted",
+      "want": {
+        "inputResult": null,
+        "delivery": null,
+        "status": null,
+        "delivered": false
+      }
+    },
+    {
+      "name": "requested before claim is visible",
+      "missingClaim": true,
+      "outcome": "submitting",
+      "delivery": {
+        "phase": "steering",
+        "executionId": "assistant-active",
+        "generation": 7
+      },
+      "want": {
+        "inputResult": null,
+        "delivery": null,
+        "status": null,
+        "delivered": false
+      }
+    },
+    {
+      "name": "targeted Steer in flight",
+      "outcome": "submitting",
+      "delivery": {
+        "phase": "steering",
+        "executionId": "assistant-active",
+        "generation": 7
+      },
+      "want": {
+        "inputResult": "steer_confirming",
+        "delivery": "confirming",
+        "status": null,
+        "delivered": false
+      }
+    },
+    {
+      "name": "applied before reply",
+      "outcome": "applied",
+      "delivery": {
+        "phase": "applied",
+        "executionId": "assistant-active",
+        "generation": 7
+      },
+      "want": {
+        "inputResult": "steer_applied",
+        "delivery": "accepted",
+        "status": null,
+        "delivered": true
+      }
+    },
+    {
+      "name": "applied duplicate",
+      "outcome": "applied",
+      "delivery": {
+        "phase": "applied",
+        "executionId": "assistant-active",
+        "generation": 7
+      },
+      "want": {
+        "inputResult": "steer_applied",
+        "delivery": "accepted",
+        "status": null,
+        "delivered": true
+      }
+    },
+    {
+      "name": "applied on a different run",
+      "outcome": "applied",
+      "delivery": {
+        "phase": "applied",
+        "executionId": "assistant-next",
+        "generation": 7
+      },
+      "want": {
+        "inputResult": null,
+        "delivery": null,
+        "status": null,
+        "delivered": false
+      }
+    },
+    {
+      "name": "receipt for another head",
+      "missingHead": true,
+      "outcome": "applied",
+      "delivery": {
+        "phase": "applied",
+        "executionId": "assistant-active",
+        "generation": 7
+      },
+      "want": {
+        "inputResult": null,
+        "delivery": null,
+        "status": null,
+        "delivered": false
+      }
+    },
+    {
+      "name": "unrelated destination",
+      "destinationId": "other",
+      "outcome": "applied",
+      "delivery": {
+        "phase": "applied",
+        "executionId": "assistant-active",
+        "generation": 7
+      },
+      "want": {
+        "inputResult": null,
+        "delivery": null,
+        "status": null,
+        "delivered": false
+      }
+    },
+    {
+      "name": "lost provider receipt",
+      "outcome": "delivery-unknown",
+      "delivery": {
+        "phase": "unknown",
+        "executionId": "assistant-active",
+        "generation": 7
+      },
+      "want": {
+        "inputResult": "steer_unknown",
+        "delivery": "unknown",
+        "status": "delivery_unknown",
+        "delivered": false
+      }
+    },
+    {
+      "name": "delivery uncertain cannot settle",
+      "outcome": "delivery-unknown",
+      "delivery": {
+        "phase": "unknown",
+        "executionId": "assistant-active",
+        "generation": 7,
+        "terminal": "handled"
+      },
+      "want": {
+        "inputResult": null,
+        "delivery": null,
+        "status": null,
+        "delivered": false
+      }
+    },
+    {
+      "name": "definitive refusal",
+      "outcome": "not-applied",
+      "delivery": {
+        "phase": "ready"
+      },
+      "want": {
+        "inputResult": "steer_waiting",
+        "delivery": "waiting",
+        "status": null,
+        "delivered": false
+      }
+    },
+    {
+      "name": "preserved after cancellation",
+      "outcome": "preserved",
+      "delivery": {
+        "phase": "preserved"
+      },
+      "want": {
+        "inputResult": "steer_rejected",
+        "delivery": "rejected",
+        "status": null,
+        "delivered": false
+      }
+    },
+    {
+      "name": "ordinary follow-up uncertain",
+      "outcome": "not-applied",
+      "delivery": {
+        "phase": "unknown",
+        "executionId": "assistant-turn"
+      },
+      "want": {
+        "inputResult": "delivery_unknown",
+        "delivery": "unknown",
+        "status": "delivery_unknown",
+        "delivered": false
+      }
+    },
+    {
+      "name": "ordinary follow-up settled",
+      "outcome": "not-applied",
+      "delivery": {
+        "phase": "submitting",
+        "executionId": "assistant-turn",
+        "terminal": "failed"
+      },
+      "want": {
+        "inputResult": "settled",
+        "delivery": null,
+        "status": "failed",
+        "delivered": true
+      }
+    },
+    {
+      "name": "applied and settled",
+      "outcome": "applied",
+      "delivery": {
+        "phase": "applied",
+        "executionId": "assistant-active",
+        "generation": 7,
+        "terminal": "handled"
+      },
+      "want": {
+        "inputResult": "settled",
+        "delivery": null,
+        "status": "handled",
+        "delivered": true
+      }
+    },
+    {
+      "name": "previous generation cannot claim a later revision",
+      "changedRevision": true,
+      "outcome": "applied",
+      "delivery": {
+        "phase": "applied",
+        "executionId": "assistant-active",
+        "generation": 7,
+        "terminal": "handled"
+      },
+      "want": {
+        "inputResult": null,
+        "delivery": null,
+        "status": null,
+        "delivered": false
+      }
+    }
+  ]
+}

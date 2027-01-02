@@ -40,7 +40,26 @@ import {
   type SVGProps,
 } from 'react';
 import { GenuiChart } from './genui-chart';
-import { GenuiCodeBlock, GenuiDiff, GenuiLink } from './genui-content';
+import {
+  GenuiCarousel,
+  GenuiCodeBlock,
+  GenuiDiff,
+  GenuiFileRef,
+  GenuiImage,
+  GenuiLink,
+  GenuiSessionRef,
+  GenuiTodayRef,
+} from './genui-content';
+import {
+  GenuiAvatar,
+  GenuiAvatarGroup,
+  GenuiCitation,
+  GenuiKbd,
+  GenuiPopover,
+  GenuiSourceCard,
+  GenuiTooltip,
+} from './genui-entities';
+import { GenuiDateRangePicker, GenuiScheduleGrid } from './genui-schedule';
 import {
   GenuiBarChart,
   GenuiFlow,
@@ -145,9 +164,6 @@ const styles = stylex.create({
     cursor: 'pointer',
     transitionProperty: 'background-color, border-color, box-shadow, opacity',
     transitionDuration: '120ms',
-  },
-  selectedSurface: {
-    boxShadow: `0 0 0 1.5px ${colors.accent}`,
   },
   badgeButton: {
     display: 'inline-flex',
@@ -296,6 +312,7 @@ const styles = stylex.create({
     lineHeight: text.footnoteLeading,
     fontWeight: 500,
     color: colors.secondaryLabel,
+    textAlign: 'start',
   },
   checkLabel: {
     display: 'inline-flex',
@@ -1668,7 +1685,6 @@ function containerInlineStyle(props: GenuiProps): CSSProperties {
         : undefined,
     alignItems: flexAlign(props.align),
     justifyContent: flexJustify(props.justify),
-    textAlign: textAlignValue(props.align),
     flex:
       typeof props.flex === 'number' || typeof props.flex === 'string'
         ? props.flex
@@ -1847,7 +1863,7 @@ const BOX_TINTED_TONE = {
 } as const;
 
 function GenuiBox(props: GenuiProps) {
-  const { variant, tone, direction, selected, span, children } = props;
+  const { variant, tone, direction, span, children } = props;
   const hasCustomSurface =
     variant === 'plain' ||
     props.background !== undefined ||
@@ -1890,8 +1906,7 @@ function GenuiBox(props: GenuiProps) {
         styles.box,
         surfaceStyle,
         spanStyle && styles.gridSpan,
-        interactive && styles.interactiveSurface,
-        bool(selected) && styles.selectedSurface
+        interactive && styles.interactiveSurface
       )}
       style={inlineStyle}
       {...handlers}
@@ -1973,7 +1988,7 @@ function GenuiTabs({
 
 export const GENUI_CATALOG: Record<string, GenuiRenderer> = {
   Card: (props) => {
-    const { children, title, subtitle, caption, selected, span } = props;
+    const { children, title, subtitle, caption, span } = props;
     const titleText = str(title);
     const subtitleText = str(subtitle);
     const captionText = str(caption);
@@ -1983,8 +1998,7 @@ export const GENUI_CATALOG: Record<string, GenuiRenderer> = {
     const { interactive, handlers } = interactiveDivProps(props);
     const cardSx = stylex.props(
       spanStyle && styles.gridSpan,
-      interactive && styles.interactiveSurface,
-      bool(selected) && styles.selectedSurface
+      interactive && styles.interactiveSurface
     );
     return (
       <Card.Root
@@ -2024,7 +2038,7 @@ export const GENUI_CATALOG: Record<string, GenuiRenderer> = {
   },
   Box: (props) => <GenuiBox {...props} />,
   Row: (props) => {
-    const { children, wrap, selected, span } = props;
+    const { children, wrap, span } = props;
     const spanStyle = gridSpanInlineStyle(span);
     const { interactive, handlers } = interactiveDivProps(props);
     return (
@@ -2032,8 +2046,7 @@ export const GENUI_CATALOG: Record<string, GenuiRenderer> = {
         {...stylex.props(
           styles.row,
           spanStyle && styles.gridSpan,
-          interactive && styles.interactiveSurface,
-          bool(selected) && styles.selectedSurface
+          interactive && styles.interactiveSurface
         )}
         style={{
           ...containerInlineStyle(props),
@@ -2046,7 +2059,7 @@ export const GENUI_CATALOG: Record<string, GenuiRenderer> = {
     );
   },
   Column: (props) => {
-    const { children, selected, span } = props;
+    const { children, span } = props;
     const spanStyle = gridSpanInlineStyle(span);
     const { interactive, handlers } = interactiveDivProps(props);
     return (
@@ -2054,8 +2067,7 @@ export const GENUI_CATALOG: Record<string, GenuiRenderer> = {
         {...stylex.props(
           styles.column,
           spanStyle && styles.gridSpan,
-          interactive && styles.interactiveSurface,
-          bool(selected) && styles.selectedSurface
+          interactive && styles.interactiveSurface
         )}
         style={containerInlineStyle(props)}
         {...handlers}
@@ -2165,6 +2177,11 @@ export const GENUI_CATALOG: Record<string, GenuiRenderer> = {
   CodeBlock: (props) => <GenuiCodeBlock {...props} />,
   Diff: (props) => <GenuiDiff {...props} />,
   Link: (props) => <GenuiLink {...props} />,
+  Image: (props) => <GenuiImage {...props} />,
+  Carousel: (props) => <GenuiCarousel {...props} />,
+  FileRef: (props) => <GenuiFileRef {...props} />,
+  SessionRef: (props) => <GenuiSessionRef {...props} />,
+  TodayRef: (props) => <GenuiTodayRef {...props} />,
   Heading: ({ children, level, align }) => {
     const clamped = Math.min(Math.max(Math.round(num(level, 3)), 1), 6);
     const Tag = HEADING_TAGS[clamped - 1] ?? 'h3';
@@ -2411,6 +2428,15 @@ export const GENUI_CATALOG: Record<string, GenuiRenderer> = {
   RadioGroup: (props) => <GenuiRadioGroup {...props} />,
   Radio: (props) => <GenuiRadio {...props} />,
   Slider: (props) => <GenuiSlider {...props} />,
+  DateRangePicker: (props) => <GenuiDateRangePicker {...props} />,
+  ScheduleGrid: (props) => <GenuiScheduleGrid {...props} />,
+  Citation: (props) => <GenuiCitation {...props} />,
+  SourceCard: (props) => <GenuiSourceCard {...props} />,
+  Kbd: (props) => <GenuiKbd {...props} />,
+  Avatar: (props) => <GenuiAvatar {...props} />,
+  AvatarGroup: (props) => <GenuiAvatarGroup {...props} />,
+  Tooltip: (props) => <GenuiTooltip {...props} />,
+  Popover: (props) => <GenuiPopover {...props} />,
   Mock: (props) => <GenuiMock {...props} />,
   'Mock:Col': mockTag('col'),
   'Mock:Row': mockTag('row'),
@@ -2458,7 +2484,17 @@ export const GENUI_CATALOG: Record<string, GenuiRenderer> = {
  * Leaf tags allowed outside a `genui` fence as inline markdown elements
  * (self-closing or wrapping plain text, literal props only).
  */
-export const GENUI_INLINE_LEAF_TAGS: ReadonlySet<string> = new Set(['Icon', 'Badge', 'Progress']);
+export const GENUI_INLINE_LEAF_TAGS: ReadonlySet<string> = new Set([
+  'Icon',
+  'Badge',
+  'Progress',
+  'FileRef',
+  'SessionRef',
+  'TodayRef',
+  'Citation',
+  'Kbd',
+  'Avatar',
+]);
 
 /**
  * Container visual tags allowed inline in markdown prose and GFM table cells,

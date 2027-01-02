@@ -187,6 +187,16 @@ the reasoning behind those rules.
   [session-files-rendering.md](session-files-rendering.md) own attachment and
   image-preview rendering.
 
+## Queued inputs
+
+Queue badges and unread anchors share the loaded history index. A pending or seen
+input behind a running turn waits until an assistant claims its ID. Even an empty
+assistant row counts before the first token. Renderers can hide that row without
+losing its `userTurnId`. Keep Steer separate. For versioned inputs, preserve
+`queueRevisionId` and use the queue owner's delivery evidence for the badge.
+Static readers use the same rules on their supplied messages and placeholders.
+The lookup must never fetch older pages or hydrate message bodies.
+
 ## Spacing and themes
 
 Conversation spacing and colours use the semantic `conversation` StyleX variable
@@ -513,6 +523,11 @@ owns native range retention, history leases, and incomplete-copy protection.
 follow suppression; `markdown-renderer.tsx` holds selected prose presentation.
 Session data and action controls continue updating. This is independent of
 `message-selection.tsx`, which selects messages for image sharing.
+
+The [composer](../../ui/mention/README.md) and user bubble hide the `> ` prefix.
+The display source ends a quote at the first unmarked line so the following
+question stays outside it. Copy and search use the original Markdown. Typed
+quotes carry no source link.
 
 The chat quote action floats above the first visible selected line on desktop,
 centered on that line, and stays beneath modal backdrops and panels. It measures

@@ -134,6 +134,10 @@ lody daemon restart
 lody daemon stop
 ```
 
+对于受监护的守护进程，退出码 0 表示宿主进程仍在运行。`Phase: starting` 表示工作进程已确认正在启动。
+如果显示 `Phase: unknown`，请查看 `Probe`。`timeout` 表示未及时收到响应，`instance mismatch` 表示无法确认响应来自当前实例。
+可重试 `lody daemon status`，问题持续时查看日志。
+
 ## 升级与卸载
 
 ### `lody upgrade`

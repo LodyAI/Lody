@@ -1080,6 +1080,12 @@ export class Lody {
     this.runtime.setBotCollabRequests(service);
   }
 
+  createBotCollabAttachmentPort():
+    | import('@/bot/bot-collab-attachments').BotCollabAttachmentPort
+    | undefined {
+    return this.runtime.createBotCollabAttachmentPort();
+  }
+
   enqueueSessionCheck(sessionId: SessionId): void {
     this.runtime.enqueueSessionCheck(sessionId);
   }

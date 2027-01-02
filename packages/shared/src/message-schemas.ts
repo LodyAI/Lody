@@ -39,7 +39,12 @@ import {
   BotTriggerActionSchema,
   BotTriggerDocSchema,
 } from './bot-triggers';
-import { BOT_COLLAB_REQUEST_STATUSES, BotCollabRequestActionSchema } from './bot-requests';
+import {
+  BOT_COLLAB_ACTION_ERROR_CODES,
+  BOT_COLLAB_FAILURE_CODES,
+  BOT_COLLAB_REQUEST_STATUSES,
+  BotCollabAttachmentSchema,
+} from './bot-requests';
 import { BotExternalRefSchema } from './bot-work-items';
 import { AgentRoleSnapshotSchema } from './message-author';
 import {
@@ -156,15 +161,10 @@ export const BuiltinRuntimeOverridesSchema = z
     piPath: SharedOptionalStringSchema,
     piExtensions: z
       .array(
-        z
-          .string()
-          .trim()
-          .min(1)
-          .max(PI_EXTENSION_PATH_MAX_LENGTH)
-          .refine(isValidPiExtensionPath, {
-            message:
-              'Pi extension path must be an absolute path or start with ~/ without NUL bytes or leading -',
-          })
+        z.string().trim().min(1).max(PI_EXTENSION_PATH_MAX_LENGTH).refine(isValidPiExtensionPath, {
+          message:
+            'Pi extension path must be an absolute path or start with ~/ without NUL bytes or leading -',
+        })
       )
       .max(PI_EXTENSIONS_MAX_SELECTIONS)
       .optional(),
@@ -1153,6 +1153,24 @@ export function sessionGenerateTitleFailure(
     error: { code, message },
   };
 }
+
+/** Only the local IPC transport also accepts an ID-only history handoff. */
+export const SessionDispatchTurnPayloadSchema = z
+  .object({
+    sessionId: SessionIdSchema,
+    userTurnId: SharedTrimmedNonEmptyStringSchema,
+    userId: SharedTrimmedNonEmptyStringSchema,
+    timestamp: SharedTrimmedNonEmptyStringSchema,
+    inputOrigin: z.enum(['human', 'agent']).optional(),
+    // Each transport normalizes this opaque value before offering the turn.
+    inputConfig: z.record(SharedStringSchema, z.unknown()),
+  })
+  .strict();
+
+export type SessionDispatchTurnInput = Omit<
+  z.infer<typeof SessionDispatchTurnPayloadSchema>,
+  'inputConfig'
+> & { inputConfig: SessionTurnInputConfig };
 
 /**
  * Machine RPC fast-path dispatch of a user turn (`session/dispatch-turn`).
@@ -2741,16 +2759,21 @@ export const LocalSessionControlRequestSchema = z.discriminatedUnion('type', [
       action: BotTriggerActionSchema,
     })
     .strict(),
-  z
-    .object({
-      type: z.literal('session/bot-requests'),
-      machineId: MachineIdSchema,
-      workspaceId: WorkspaceIdSchema,
-      sessionId: SessionIdSchema,
-      action: BotCollabRequestActionSchema,
-    })
-    .strict(),
 ]);
+
+export const SessionBotRequestsResponseSchema = z
+  .object({
+    type: z.literal('session/bot-requests_response'),
+    sessionId: SessionIdSchema,
+    ok: z.boolean(),
+    error: z.string().optional(),
+    code: z.enum(BOT_COLLAB_ACTION_ERROR_CODES).optional(),
+    requestId: z.string().optional(),
+    status: z.enum(BOT_COLLAB_REQUEST_STATUSES).optional(),
+    draftReplyText: z.string().optional(),
+    draftTruncated: z.boolean().optional(),
+  })
+  .strict();
 
 export const SessionBotTriggersResponseSchema = z
   .object({
@@ -2885,17 +2908,6 @@ export const LocalSessionControlResponseSchema = z.discriminatedUnion('type', [
     })
     .strict(),
   SessionBotTriggersResponseSchema,
-  z
-    .object({
-      type: z.literal('session/bot-requests_response'),
-      sessionId: SessionIdSchema,
-      ok: z.boolean(),
-      error: z.string().optional(),
-      requestId: z.string().optional(),
-      status: z.enum(BOT_COLLAB_REQUEST_STATUSES).optional(),
-      draftReplyText: z.string().optional(),
-    })
-    .strict(),
 ]);
 
 const LocalProjectNameSchema = z
@@ -4661,10 +4673,15 @@ export const SystemNoticeSchema = z.discriminatedUnion('name', [
         fromUserId: SharedOptionalStringSchema,
         fromUserName: SharedOptionalStringSchema,
         prompt: SharedStringSchema,
+        attachments: z.array(BotCollabAttachmentSchema).optional(),
+        promptFileId: SharedOptionalStringSchema,
         status: z.enum(BOT_COLLAB_REQUEST_STATUSES).optional(),
         replyText: SharedOptionalStringSchema,
+        replyFile: BotCollabAttachmentSchema.optional(),
+        repliedByOwner: z.literal(true).optional(),
         rejectionReason: SharedOptionalStringSchema,
         error: SharedOptionalStringSchema,
+        errorCode: z.enum(BOT_COLLAB_FAILURE_CODES).optional(),
         createdAt: z.number(),
       })
       .strict()

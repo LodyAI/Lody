@@ -1177,7 +1177,7 @@ describe('composer edit of a queued message', () => {
     expect(current!.edit).toBeUndefined();
   });
 
-  it('offers Edit on a failed pending queue row and invokes onEditPendingSend', async () => {
+  it('separates an unconfirmed draft from a failed queue send and lets either return to the composer', async () => {
     const store = createStore();
     const failedSend = {
       id: 'failed-queued-turn',
@@ -1211,7 +1211,18 @@ describe('composer edit of a queued message', () => {
         fileDiff: [],
       },
     };
-    const snapshot = [failedSend];
+    const snapshot = [
+      failedSend,
+      {
+        ...failedSend,
+        id: 'retained',
+        persisted: true,
+        inputState: 'unknown',
+        queueReplace: { cid: 'removed' },
+        error: undefined,
+        attachments: [],
+      },
+    ];
     const pendingSends = {
       getSnapshot: () => snapshot,
       subscribe: () => () => {},
@@ -1252,7 +1263,18 @@ describe('composer edit of a queued message', () => {
       await act(async () => {
         editButton!.click();
       });
-      expect(edited).toEqual(['failed-queued-turn']);
+      const draft = host.querySelector<HTMLElement>('[data-pending-queue-row="retained"]')!;
+      expect(draft.querySelector('[role="alert"]')?.textContent).toContain('has not confirmed');
+      expect(draft.querySelectorAll('button')).toHaveLength(2);
+      expect(draft.querySelector('[aria-label="Discard this edit"]')).not.toBeNull();
+      await act(async () => {
+        draft.querySelector<HTMLButtonElement>('[aria-label="Edit"]')!.click();
+      });
+      expect(edited).toEqual(['failed-queued-turn', 'retained']);
+      const toggle = host.querySelector<HTMLButtonElement>('[data-message-queue-toggle]')!;
+      await act(async () => toggle.click());
+      expect(toggle.textContent).toContain('1 paused');
+      expect(toggle.querySelector('[role="status"]')?.textContent).toBe('1 not sent');
     } finally {
       await act(async () => hostRoot.unmount());
       host.remove();

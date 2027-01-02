@@ -12,7 +12,7 @@ PR: [#1525](https://github.com/LodyAI/Lody/pull/1525)
 
 ## 决策与职责
 
-会话文件查看器在支持 credentialless 的浏览器中保留现有 Managed Preview。移动端默认预览，桌面端文件标签页默认显示源码。`ReadOnlyHtmlPreview` 负责兼容 iframe，`buildReadOnlyHtmlPreviewDocument` 负责文档策略。移动端独立项目浏览器默认只读，在支持的引擎上，用户可以为当前文档选择“运行脚本”，无需会话批注上下文。
+会话文件查看器在支持 credentialless 的浏览器中保留现有 Managed Preview。移动端与桌面端会话文件标签页现在均默认预览（本记录最初落地时桌面端默认显示源码）。`ReadOnlyHtmlPreview` 负责兼容 iframe，`buildReadOnlyHtmlPreviewDocument` 负责文档策略。移动端独立项目浏览器默认只读，在支持的引擎上，用户可以为当前文档选择“运行脚本”，无需会话批注上下文。
 
 只读文档移除脚本、嵌套文档、模板、刷新标签、跳转属性和 SVG 属性修改。CSP 禁止脚本与网络资源，空 iframe 沙箱独立禁止脚本、表单、同源访问、弹窗和顶层跳转。没有采用直接移除可执行预览 credentialless 检查的方案，因为不透明来源本身不能隔离任意自导航请求的凭据。原有可执行路径及其限制见[浏览器行为](../../../docs/sessions-browser.md)。
 

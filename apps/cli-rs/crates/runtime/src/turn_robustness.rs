@@ -161,6 +161,64 @@ pub(crate) fn format_config_warning_message(rejected_keys: &[String]) -> String 
     )
 }
 
+fn suppresses_known_run_config_warnings(agent_type: &str) -> bool {
+    matches!(
+        agent_type.trim().to_ascii_lowercase().as_str(),
+        "codex" | "claude" | "sorbet"
+    )
+}
+
+fn is_known_run_config_option_key(config_id: &str) -> bool {
+    matches!(
+        config_id,
+        "thought_level"
+            | "reasoning_effort"
+            | "effort"
+            | "thinking"
+            | "fast_mode"
+            | "fast-mode"
+            | "fast"
+            | "plan_mode"
+            | "behavior:plan"
+            | "collaboration_mode"
+    )
+}
+
+/// Filters rejected config keys down to those that warrant a user-visible `configWarning`
+/// system notice, matching TS `applyAcpSessionRunConfig` (`acp-session-config-applier.ts`).
+pub(crate) fn filter_user_visible_config_warnings(
+    agent_type: &str,
+    turn: &LoroPendingUserTurn,
+    rejected_keys: &[String],
+) -> Vec<String> {
+    if !suppresses_known_run_config_warnings(agent_type) {
+        return rejected_keys.to_vec();
+    }
+    let requested_mode = turn
+        .mode_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            turn.config_option_values
+                .get("mode")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        });
+    rejected_keys
+        .iter()
+        .filter(|key| {
+            if is_known_run_config_option_key(key.as_str()) {
+                return false;
+            }
+            if key.as_str() == "mode" && requested_mode == Some("plan") {
+                return false;
+            }
+            true
+        })
+        .cloned()
+        .collect()
+}
+
 /// Records one deduplicated `agent_warning` system notice (`source: "configWarning"`) when
 /// the agent rejects any requested config options.
 pub(crate) async fn record_config_warning_notice(
@@ -446,10 +504,45 @@ pub(crate) fn is_quota_exhausted(message: &str, failure: Option<&AcpFailure>) ->
         {
             return true;
         }
+        if obj
+            .get("errorKind")
+            .and_then(Value::as_str)
+            .is_some_and(|c| c == "rate_limit")
+            && (read_positive_f64(obj, "resetAtEpochSeconds").is_some()
+                || read_positive_f64(obj, "resetsAtEpochSeconds").is_some()
+                || read_capacity_wait_meta(obj)
+                    .and_then(|cw| read_positive_f64(cw, "resumeAtEpochMs"))
+                    .is_some())
+        {
+            return true;
+        }
     }
     QUOTA_EXHAUSTION_REGEXES
         .iter()
         .any(|re| re.is_match(message).unwrap_or(false))
+}
+
+/// Returns `true` when structured RPC `data.errorKind` signals provider overload or a
+/// transient rate-limit without a quota-reset window, matching TS `acp-error-classification.ts`.
+pub(crate) fn is_structured_provider_overloaded(failure: Option<&AcpFailure>) -> bool {
+    let Some(AcpFailure::AgentRpc {
+        data: Some(Value::Object(obj)),
+        ..
+    }) = failure
+    else {
+        return false;
+    };
+    match obj.get("errorKind").and_then(Value::as_str) {
+        Some("overloaded") => true,
+        Some("rate_limit") => {
+            read_positive_f64(obj, "resetAtEpochSeconds").is_none()
+                && read_positive_f64(obj, "resetsAtEpochSeconds").is_none()
+                && read_capacity_wait_meta(obj)
+                    .and_then(|cw| read_positive_f64(cw, "resumeAtEpochMs"))
+                    .is_none()
+        }
+        _ => false,
+    }
 }
 
 /// Returns `true` ONLY when process spawn failed with one of TS's four transient OS resource
@@ -744,6 +837,74 @@ mod tests {
         };
         assert_eq!(meta2["reason"], "session_chat_failed");
         assert!(meta2.get("resetAt").is_none());
+
+        // Sorbet structured rate_limit with resetsAtEpochSeconds maps to acp_quota_exhausted + resetAt.
+        let sorbet_rate_limit_quota = AcpFailure::AgentRpc {
+            method: "session/prompt".to_owned(),
+            code: -32603,
+            message: "HTTP 429 rate limited".to_owned(),
+            data: Some(json!({
+                "code": "model_error",
+                "errorKind": "rate_limit",
+                "resetsAtEpochSeconds": 1_766_500_000_i64,
+            })),
+        };
+        assert!(is_quota_exhausted(
+            "HTTP 429 rate limited",
+            Some(&sorbet_rate_limit_quota)
+        ));
+        assert!(!is_structured_provider_overloaded(Some(
+            &sorbet_rate_limit_quota
+        )));
+
+        // Sorbet structured rate_limit without reset maps to provider overloaded, not quota exhausted.
+        let sorbet_rate_limit_transient = AcpFailure::AgentRpc {
+            method: "session/prompt".to_owned(),
+            code: -32603,
+            message: "HTTP 429 Too Many Requests".to_owned(),
+            data: Some(json!({
+                "code": "model_error",
+                "errorKind": "rate_limit",
+            })),
+        };
+        assert!(!is_quota_exhausted(
+            "HTTP 429 Too Many Requests",
+            Some(&sorbet_rate_limit_transient)
+        ));
+        assert!(is_structured_provider_overloaded(Some(
+            &sorbet_rate_limit_transient
+        )));
+
+        // Known run-config warnings (including thought_level) are suppressed for sorbet/codex/claude.
+        let sample_turn = LoroPendingUserTurn {
+            turn_id: "t-warn".to_owned(),
+            user_id: None,
+            prompt: "hi".to_owned(),
+            input_blocks: Vec::new(),
+            mcp_server_ids: Vec::new(),
+            agent_config_id: None,
+            cli_type: Some("builtin".to_owned()),
+            agent_type: Some("sorbet".to_owned()),
+            mode_id: Some("plan".to_owned()),
+            model_id: None,
+            config_option_values: BTreeMap::new(),
+            status: "pending".to_owned(),
+        };
+        let rejected = vec![
+            "model".to_owned(),
+            "thought_level".to_owned(),
+            "fast_mode".to_owned(),
+            "plan_mode".to_owned(),
+            "mode".to_owned(),
+        ];
+        assert_eq!(
+            filter_user_visible_config_warnings("sorbet", &sample_turn, &rejected),
+            vec!["model".to_owned()]
+        );
+        assert_eq!(
+            filter_user_visible_config_warnings("custom", &sample_turn, &rejected),
+            rejected
+        );
     }
 
     #[cfg(unix)]

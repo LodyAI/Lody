@@ -138,6 +138,14 @@ async fn read_roost_turn_for_replay(
     }) else {
         return Ok(RoostReplayTurnLookup::Absent);
     };
+    // A versioned Roost entry can lead its control records. Never revive
+    // legacy dispatch or Steer while those records are still in flight.
+    if matched.entry.get("queueRevisionId").is_some() {
+        return Err(RoostReadError::Port(lody_ports::PortError::new(
+            PortErrorKind::Conflict,
+            "input_owner_changed",
+        )));
+    }
     let status = matched
         .entry
         .get("status")
@@ -976,6 +984,7 @@ pub(super) async fn is_turn_already_sealed_locally(
                 if doc_has_mq_item(&root, tid)
                     || in_history
                     || doc_has_human_input_receipt(&root, tid)
+                    || super::owned_input::offered(&root, tid)
                 {
                     return true;
                 }

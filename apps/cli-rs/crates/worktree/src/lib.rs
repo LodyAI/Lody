@@ -46,7 +46,7 @@ pub use scan::{
     CODE_COLLAB_MAX_INDEX_ENTRIES, collect_project_file_paths, is_ignored_directory_name,
     scan_directory_parallel,
 };
-use std::fs;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
@@ -333,11 +333,8 @@ impl GitWorktreeManager {
         let sanitized_sid = sanitize_worktree_session_id(session_id)?;
         let restore_branch = validate_restore_branch_name(mode.restore_branch())?;
         let default_branch_name = format!("session/{sanitized_sid}");
-        let worktree_path = self
-            .repos_root
-            .join(&project_id.0)
-            .join("worktrees")
-            .join(&sanitized_sid);
+        let repo_dir = self.repos_root.join(&project_id.0);
+        let worktree_path = repo_dir.join("worktrees").join(&sanitized_sid);
 
         // Prune stale worktree registrations left behind by crashes before inspecting/creating (`P-07`).
         Command::new("git")
@@ -413,6 +410,17 @@ impl GitWorktreeManager {
             fs::create_dir_all(parent)
                 .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
         }
+        // For a remote-tracking base git also writes the upstream to the shared config, and
+        // fails instead of waiting when another session of the repository is doing the same.
+        let lock = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(repo_dir.join("worktree.lock"))
+            .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+        lock.lock()
+            .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
 
         let wt_str = worktree_path.to_string_lossy();
         let mut cmd = Command::new("git");

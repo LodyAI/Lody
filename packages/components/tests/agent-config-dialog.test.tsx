@@ -1109,7 +1109,7 @@ describe('AgentConfigDialog', () => {
     const mode: AgentConfigDialogMode = { kind: 'create' };
 
     await renderDialog(mode, createMachine('Workstation'));
-    expect(getSelectedOption()?.textContent).toContain('Kimi Code');
+    expect(getSelectedOption()?.textContent).toContain('Codex');
     expect(
       getOptionButtons()
         .slice(0, 11)
@@ -1152,6 +1152,53 @@ describe('AgentConfigDialog', () => {
 
     expect(getSelectedOption()?.textContent).toContain('Custom command');
     expect(document.body.querySelector('#custom-acp-command')).not.toBeNull();
+  });
+
+  it('opens a new provider on the first addable provider the machine does not have yet', async () => {
+    const machine = createMachine('Workstation');
+    const codex = createBuiltinConfig({
+      id: 'codex-config' as AgentConfigId,
+      name: 'Codex',
+      agentType: 'codex',
+    });
+    const claude = createBuiltinConfig({
+      id: 'claude-config' as AgentConfigId,
+      name: 'Claude',
+      agentType: 'claude',
+    });
+    const antigravity = createBuiltinConfig({
+      id: 'antigravity-config' as AgentConfigId,
+      name: 'Antigravity',
+      agentType: 'antigravity',
+    });
+    const mode: AgentConfigDialogMode = { kind: 'create' };
+    const renderCreate = (configs: AgentConfigMeta[]) =>
+      renderDialog(mode, machine, undefined, undefined, undefined, undefined, undefined, configs);
+
+    await renderCreate([codex, claude]);
+    expect(getSelectedOption()?.textContent).toContain('Antigravity');
+    expect(document.querySelector<HTMLInputElement>('#agent-config-name')?.value).toBe(
+      'Antigravity'
+    );
+
+    // A config list update while the dialog is open keeps the type it opened on.
+    await renderCreate([codex, claude, antigravity]);
+    expect(getSelectedOption()?.textContent).toContain('Antigravity');
+    expect(document.querySelector<HTMLInputElement>('#agent-config-name')?.value).toBe(
+      'Antigravity'
+    );
+
+    await renderDialog(
+      { kind: 'create' },
+      machine,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      [codex, claude, antigravity]
+    );
+    expect(getSelectedOption()?.textContent).toContain('Grok');
   });
 
   it('offers managed Antigravity without exposing its deprecated registry launcher', async () => {
@@ -1884,7 +1931,10 @@ describe('AgentConfigDialog', () => {
   it('shows the managed Kimi Node requirement before create', async () => {
     const onSubmit = vi.fn(async () => {});
     await renderDialog(
-      { kind: 'create', initialForm: { name: 'Kimi Code' } },
+      {
+        kind: 'create',
+        initialForm: { name: 'Kimi Code', cliType: 'builtin', agentType: 'kimi' },
+      },
       createMachine('Old Node workstation'),
       onSubmit,
       vi.fn(async () => ({

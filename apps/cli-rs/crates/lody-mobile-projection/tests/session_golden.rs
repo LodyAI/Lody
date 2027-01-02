@@ -766,3 +766,118 @@ fn overlapping_58b_message_quote_never_panics_and_standalone_permission_projects
     assert_eq!(detail.options.as_ref().map(Vec::len), Some(1));
     assert!(detail.outcome.is_none());
 }
+
+#[test]
+fn projects_the_same_receipts_and_queue_revisions_as_the_webviews() {
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../packages/shared/src/session-input-vectors.json"
+    ))
+    .unwrap();
+    let base = &vectors["receipt"];
+    let op = base["operationId"].as_str().unwrap();
+    let revision = base["revisionId"].as_str().unwrap();
+    for roost in [false, true] {
+        let mut tracker = SessionProjectionTracker::new();
+        for event in vectors["events"].as_array().unwrap() {
+            let name = &event["name"];
+            let mut receipt = base.clone();
+            for k in ["state", "destinationId", "outcome", "delivery"] {
+                if let Some(v) = event.get(k) {
+                    receipt[k] = v.clone();
+                }
+            }
+            if receipt.get("delivery").is_some() {
+                receipt["delivery"]["historyFingerprint"] = vectors["historyFingerprint"].clone();
+            }
+            let mut user = vectors["history"].clone();
+            if event["changedRevision"] == true {
+                user["queueRevisionId"] = vectors["queued"]["revisionId"].clone();
+            }
+            let reply = json!({"id":"assistant-active","role":"assistant","userTurnId":"turn","status":"handled","items":[],"finished":true});
+            let mut doc = json!({"inputQueue":[vectors["queued"]],"inputQueueClaims":{revision: if event["missingClaim"]==true{"other"}else{op}},
+              "inputQueueHeads":{"turn":if event["missingHead"]==true{"next"}else{op}}});
+            if event["missingReceipt"] != true {
+                doc["inputQueueReceipts"] = json!({op:receipt});
+            }
+            let mut roost_turns = Vec::new();
+            if roost {
+                for (i, entry) in [&user, &reply].into_iter().enumerate() {
+                    roost_turns.push(roost_turn_with_owner(
+                      &format!("{:032x}",i+1),&"a".repeat(64),i as u64+1,true,
+                      json!({"lodyHistory":{"version":"1","kind":"message","businessId":entry["id"],"segmentId":"primary"},"content":entry})
+                    ));
+                }
+            } else {
+                doc["history"] = json!([user, reply]);
+            }
+            let steer = HashMap::new();
+            let rpc_turns = HashSet::new();
+            let out = project_session_snapshot(
+                &mut tracker,
+                SessionProjectionInput {
+                    doc: Some(&doc),
+                    roost_turns: &roost_turns,
+                    roost_options: RoostProjectionOptions::default(),
+                    session_meta: None,
+                    presence_live_status: None,
+                    status: "live",
+                    reason: None,
+                    synced: true,
+                    history_loading: false,
+                    roost_has_more: None,
+                    roost_total_billable_user_turns: None,
+                    last_known_user_mcp_server_ids: None,
+                    history_sync: Some(RoostHistorySyncState {
+                        source: "streams".to_string(),
+                        phase: "ready".to_string(),
+                        http_status: None,
+                        write_blocked: None,
+                    }),
+                    history_start: None,
+                    history_anchor_id: None,
+                    steer_receipts: &steer,
+                    rpc_delivered_turns: &rpc_turns,
+                    context_window: Some((12_000, 200_000)),
+                    model_id: None,
+                    model_label: Some("Claude Sonnet 4".to_string()),
+                },
+            );
+
+            let row = out
+                .envelope
+                .entries
+                .iter()
+                .find(|row| row["id"] == "turn" && row["role"] == "user")
+                .unwrap();
+            let want = &event["want"];
+            assert_eq!(
+                row["inputRevision"], user["queueRevisionId"],
+                "{name} roost={roost}"
+            );
+            assert_eq!(
+                row["inputResult"], want["inputResult"],
+                "{name} roost={roost}"
+            );
+            assert_eq!(row["delivery"], want["delivery"], "{name} roost={roost}");
+            assert_eq!(
+                row["delivered"] == true,
+                want["delivered"],
+                "{name} roost={roost}"
+            );
+            assert_eq!(
+                row["status"],
+                want["status"].as_str().unwrap_or("pending_apply"),
+                "{name} roost={roost}"
+            );
+            assert_eq!(
+                row["inputTarget"].as_str(),
+                want["inputResult"].as_str().map(|_| "assistant-active"),
+                "{name} roost={roost}"
+            );
+            let queue = out.envelope.queued_messages.unwrap();
+            assert_eq!(queue.len(), 1);
+            assert_eq!(queue[0]["cid"], vectors["queued"]["revisionId"]);
+            assert_eq!(queue[0]["editText"], "new");
+        }
+    }
+}

@@ -29,7 +29,15 @@ function safeHref(rawUrl: string): string | undefined {
 const MONO = 'var(--font-mono, ui-monospace, monospace)';
 
 const styles = stylex.create({
-  root: { color: colors.label },
+  root: {
+    color: colors.label,
+    fontSize: uiText.footnoteSize,
+    lineHeight: 1.625,
+  },
+  reading: {
+    fontSize: uiText.subheadlineSize,
+    lineHeight: 1.6,
+  },
   /** Inline code is a film of ink over the prose, the way a badge is: no edge. */
   inlineCode: {
     paddingInline: space[1],
@@ -72,8 +80,8 @@ const styles = stylex.create({
   headingMinor: { marginTop: { default: space[3], ':first-child': 0 } },
   h1: { fontSize: '1.125em', lineHeight: 1.55 },
   h2: { fontSize: '1em', lineHeight: 1.5 },
-  h3: { fontSize: uiText.footnoteSize, lineHeight: 1.43 },
-  h4: { fontSize: uiText.footnoteSize, lineHeight: 1.43, color: colors.secondaryLabel },
+  h3: { fontSize: '1em', lineHeight: 1.43 },
+  h4: { fontSize: '1em', lineHeight: 1.43, color: colors.secondaryLabel },
   rule: {
     height: '1px',
     marginBlock: space[3],
@@ -87,14 +95,12 @@ const styles = stylex.create({
     marginInline: 0,
     paddingInlineStart: space[3],
     boxShadow: `inset 2px 0 0 ${colors.separator}`,
-    fontSize: uiText.footnoteSize,
     color: colors.secondaryLabel,
   },
   list: {
-    marginTop: space[2],
+    marginTop: { default: space[2], ':first-child': 0 },
     marginBottom: 0,
     paddingInlineStart: '20px',
-    fontSize: uiText.footnoteSize,
     color: colors.label,
   },
   bullets: { listStyleType: 'disc' },
@@ -103,8 +109,6 @@ const styles = stylex.create({
   paragraph: {
     marginTop: { default: space[2], ':first-child': 0 },
     marginBottom: 0,
-    fontSize: uiText.footnoteSize,
-    lineHeight: 1.625,
     color: colors.label,
   },
 });
@@ -205,8 +209,19 @@ function inlineText(nodes: React.ReactNode): string {
     .join('');
 }
 
-export function SkillMarkdownFallback({ content }: { content: string }) {
-  return renderSkillMarkdown(content, new GithubSlugger());
+export function SkillMarkdownFallback({
+  content,
+  size = 'compact',
+}: {
+  content: string;
+  /** `reading` sets prose one step up, for a surface whose job is reading it. */
+  size?: 'compact' | 'reading';
+}) {
+  return (
+    <div {...stylex.props(styles.root, size === 'reading' && styles.reading)}>
+      {renderSkillMarkdown(content, new GithubSlugger())}
+    </div>
+  );
 }
 
 function renderSkillMarkdown(content: string, slugger: GithubSlugger) {
@@ -342,5 +357,5 @@ function renderSkillMarkdown(content: string, slugger: GithubSlugger) {
     );
   }
 
-  return <div {...stylex.props(styles.root)}>{blocks}</div>;
+  return blocks;
 }

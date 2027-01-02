@@ -200,6 +200,66 @@ it("finalizes only the owning turn's unanswered requests through durable history
   }
 });
 
+it('preserves unanswered async AskUserQuestion requests on finish-assistant when requested', async () => {
+  const { doc } = createStoredTool('unknown');
+  await updateTestHistory(doc, (history) => {
+    history[0]?.items.push(
+      {
+        type: 'tool_call',
+        toolCallId: 'async-question',
+        status: 'pending',
+        permissionRequest: {
+          requestId: 'async-req',
+          options: [
+            { kind: 'allow_once', name: 'Submit answers', optionId: 'answer' },
+            { kind: 'reject_once', name: 'Cancel', optionId: 'cancel' },
+          ],
+          _meta: {
+            codex: { delivery: 'async' },
+            lody: {
+              elicitation: {
+                version: 1,
+                questions: [
+                  {
+                    id: 'next',
+                    header: 'Next',
+                    question: 'Which way?',
+                    options: [{ label: 'Left' }, { label: 'Right' }],
+                    multiSelect: false,
+                  },
+                ],
+              },
+            },
+          },
+        },
+      },
+      {
+        type: 'tool_call',
+        toolCallId: 'blocking-perm',
+        status: 'pending',
+        permissionRequest: {
+          requestId: 'blocking-req',
+          options: [{ kind: 'allow_once', name: 'Allow', optionId: 'allow' }],
+        },
+      }
+    );
+    return history;
+  });
+
+  await doc.sessionData.commands.applyHistoryAction({
+    kind: 'finish-assistant',
+    turnId: 'assistant-turn',
+    endedAt: 1000,
+    preserveAsyncQuestions: true,
+  });
+
+  const history = await doc.sessionData.history.readAll();
+  expect(findPermissionOutcomeInHistory(history, 'async-req')).toBeUndefined();
+  expect(findPermissionOutcomeInHistory(history, 'blocking-req')).toEqual({
+    outcome: 'cancelled',
+  });
+});
+
 describe.each(['unknown', 'malformed'] as const)(
   'permission enrichment over %s content',
   (payload) => {

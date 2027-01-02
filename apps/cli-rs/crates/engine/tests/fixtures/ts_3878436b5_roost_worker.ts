@@ -1,6 +1,6 @@
 /**
- * Isolated Vitest worker executed inside a clean detached checkout of TS baseline
- * `3878436b569d637749037c9a0eaf06d582f6c6ea` at `apps/cli/tests/__roost_3878436b5_interop__.test.ts`.
+ * The driver runs this worker first under the pinned TS baseline, then under
+ * the current CLI. Only their on-disk stream and fixture files are shared.
  *
  * Drives the real TS writers/readers:
  *   1. `apps/cli/src/session/roost-node-session.ts` (`createRoostNodeSessionBackendFactory`)
@@ -36,6 +36,7 @@ import {
 } from '../../../packages/shared/src/node/native-repo';
 import {
   RepoRoostNativeClient,
+  nativeRoostOwnerFromLegacySeed,
   roostRoomKey,
 } from '../../../packages/shared/src/node/native-roost-client';
 import { createNativeRoostSessionHandle } from '../../../packages/shared/src/node/native-roost-session';
@@ -441,7 +442,10 @@ async function assertForeignStateVisibleInFreshNodeBackend(
   const freshDir = await mkdtemp(join(tmpdir(), 'lody-roost-node-reopen-'));
   const freshDbPath = join(freshDir, 'reopen.db');
   const freshSeed = deterministicSeed(seedByte);
-  const freshOwner = await acquireRoostStreamsSyncOwner({ dbPath: freshDbPath, seed: freshSeed });
+  const freshOwner = await acquireRoostStreamsSyncOwner({
+    dbPath: freshDbPath,
+    legacySeed: freshSeed,
+  });
   let freshBackend: { dispose?: () => void | Promise<void> } | undefined;
   let closeFreshManager: (() => Promise<void>) | undefined;
   try {
@@ -451,7 +455,7 @@ async function assertForeignStateVisibleInFreshNodeBackend(
     }
     const freshFactory = createRoostNodeSessionBackendFactory({
       dbPath: freshDbPath,
-      seed: freshSeed,
+      legacySeed: freshSeed,
     });
     const opened = await openRealManager(workspaceId, freshFactory);
     closeFreshManager = opened.close;
@@ -481,8 +485,16 @@ async function verifyUnsealedForeignRejectedControl(): Promise<void> {
     await rm(hostDir, { recursive: true, force: true }).catch(() => undefined);
   });
 
-  const peerAdapter = new RepoRoostNativeClient(conn.client, ctrlWs, deterministicSeed(0x61));
-  const observerAdapter = new RepoRoostNativeClient(conn.client, ctrlWs, deterministicSeed(0x62));
+  const peerAdapter = new RepoRoostNativeClient(
+    conn.client,
+    ctrlWs,
+    nativeRoostOwnerFromLegacySeed(deterministicSeed(0x61))
+  );
+  const observerAdapter = new RepoRoostNativeClient(
+    conn.client,
+    ctrlWs,
+    nativeRoostOwnerFromLegacySeed(deterministicSeed(0x62))
+  );
   cleanups.push(async () => {
     await peerAdapter.closeAsync();
     await observerAdapter.closeAsync();
@@ -598,7 +610,11 @@ async function verifyUnsealedForeignRejectedControl(): Promise<void> {
   expect(ctrlAsst?.items).toEqual([{ type: 'text', text: 'streaming done' }]);
 }
 
-async function verifyRustFixture(inputPath: string): Promise<void> {
+async function verifyRustFixture(legacy: boolean): Promise<void> {
+  const inputPath = process.env.ROOST_INTEROP_INPUT;
+  const originalPath = process.env.ROOST_INTEROP_ORIGINAL;
+  const nodeDbPath = process.env.ROOST_INTEROP_DB;
+  if (!inputPath || !originalPath || !nodeDbPath) throw new Error('Missing upgrade fixture paths');
   const fixture = JSON.parse(await readFile(inputPath, 'utf8')) as {
     readonly workspaceId: WorkspaceId;
     readonly sessionId: SessionId;
@@ -611,17 +627,43 @@ async function verifyRustFixture(inputPath: string): Promise<void> {
   expect(fixture.firstUserId).toBeTruthy();
   const rawBatches = fixture.batches_b64.map((b64) => new Uint8Array(Buffer.from(b64, 'base64')));
 
-  const nodeDir = await mkdtemp(join(tmpdir(), 'lody-roost-node-verify-'));
-  cleanups.push(() => rm(nodeDir, { recursive: true, force: true }));
-  const nodeDbPath = join(nodeDir, 'verify.db');
-  const nodeSeed = deterministicSeed(0x51);
-  const nodeOwner = await acquireRoostStreamsSyncOwner({ dbPath: nodeDbPath, seed: nodeSeed });
+  const original = JSON.parse(await readFile(originalPath, 'utf8')) as {
+    sessions: Array<{ streamId: string; batches_b64: string[]; expectedVisible: unknown[] }>;
+  };
+  const session = original.sessions.find((s) => s.streamId === fixture.streamId);
+  if (!session) throw new Error('Missing original TS stream');
+  const oldBatches = new Set(session.batches_b64);
+  expect(oldBatches.size).toBeGreaterThan(0);
+  expect(fixture.batches_b64.length).toBeGreaterThan(oldBatches.size);
+  expect(fixture.batches_b64.filter((b) => oldBatches.has(b)).sort()).toEqual(
+    [...oldBatches].sort()
+  );
+
+  const seed = deterministicSeed(0x51);
+  const options = legacy ? { dbPath: nodeDbPath, seed } : { dbPath: nodeDbPath, legacySeed: seed };
+  const nodeOwner = await acquireRoostStreamsSyncOwner(options);
   cleanups.push(() => nodeOwner.release());
   const nodeStream = nodeOwner.client.stream(fixture.streamId);
-  for (const batch of rawBatches) {
-    await nodeStream.importBatch(batch);
+  // A fresh database would mask data loss during the SDK upgrade.
+  expect(await nodeStream.latestTurnHeaders(256n)).toHaveLength(legacy ? 0 : oldBatches.size);
+  for (const [index, batch] of rawBatches.entries()) {
+    const old = oldBatches.has(fixture.batches_b64[index]!);
+    const report = await nodeStream.importBatch(batch);
+    expect(report.statuses.length).toBeGreaterThan(0);
+    for (const status of report.statuses) {
+      if (legacy && !old) {
+        expect(status).toMatchObject({
+          kind: 'rejected',
+          reason: expect.stringContaining('unsupported wire version'),
+        });
+      } else if (!legacy && old) {
+        expect(status.kind).toBe('duplicate');
+      } else {
+        expect(status.kind).not.toBe('rejected');
+      }
+    }
   }
-  const factory = createRoostNodeSessionBackendFactory({ dbPath: nodeDbPath, seed: nodeSeed });
+  const factory = createRoostNodeSessionBackendFactory(options);
   const { manager, close: closeManager } = await openRealManager(fixture.workspaceId, factory);
   const sessionDoc = await manager.getOrCreateSessionDoc(fixture.sessionId, { skipAutoRead: true });
   const backend = await factory(sessionDoc, { historyBackend: 'roost' });
@@ -636,6 +678,10 @@ async function verifyRustFixture(inputPath: string): Promise<void> {
   const nodeActual = JSON.parse(JSON.stringify(await backend.readHistory())) as Array<
     Record<string, unknown>
   >;
+  if (legacy) {
+    expect(nodeActual).toEqual(session.expectedVisible);
+    return;
+  }
   expect(nodeActual).toEqual(fixture.expectedVisible);
   assertRustWrittenEntriesDecoded(nodeActual, fixture.firstUserId);
 
@@ -723,7 +769,7 @@ async function verifyRustFixture(inputPath: string): Promise<void> {
   const adapter = new RepoRoostNativeClient(
     conn.client,
     fixture.workspaceId,
-    deterministicSeed(0x52)
+    nativeRoostOwnerFromLegacySeed(deterministicSeed(0x52))
   );
   cleanups.push(() => adapter.closeAsync());
   await adapter.ensureRoom(fixture.streamId);
@@ -787,10 +833,8 @@ describe('TS 3878436b5 real Roost interop worker', () => {
       await generateFixture(outPath);
       return;
     }
-    if (mode === 'verify-rust') {
-      const inPath = process.env.ROOST_INTEROP_INPUT;
-      if (!inPath) throw new Error('ROOST_INTEROP_INPUT is required in verify-rust mode');
-      await verifyRustFixture(inPath);
+    if (mode === 'read-legacy' || mode === 'verify-rust') {
+      await verifyRustFixture(mode === 'read-legacy');
       return;
     }
     throw new Error(`Unsupported ROOST_INTEROP_MODE: ${String(mode)}`);

@@ -1,6 +1,7 @@
 import '@/lib/pdfjs-viewer-global';
 import * as stylex from '@stylexjs/stylex';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import {
   EventBus,
@@ -23,6 +24,7 @@ import {
   ChevronLeft,
   ChevronRight,
   PanelLeft,
+  Pencil,
   MoreHorizontal,
   RotateCcw,
   RotateCw,
@@ -42,6 +44,18 @@ import { radius, space } from '@lody/ui/tokens/scales.stylex';
 import { withClassName } from '@/lib/stylex';
 import type { SessionFileErrorActions } from '@/lib/session-file-actions';
 import { createLocalPdfRangeTransport, PDF_RANGE_CHUNK_BYTES } from '@/lib/pdf-file-preview';
+import { encodeSelectionImage, type DocumentSelection } from '@/lib/document-selection';
+import { toast } from '@/lib/toast';
+import {
+  UnifiedAnnotationSurface,
+  UnifiedAnnotationToolbar,
+  formatUnifiedAnnotationComment,
+  renderAnnotationsToCanvas,
+  sanitizeExportMetadata,
+  useUnifiedAnnotation,
+  type AnnotationPoint,
+  type ResolvedPinTarget,
+} from '@/components/annotation';
 import { SessionFileNoticeCard } from './session-file-error-state';
 import { SessionFilePdfThumbnails } from './session-file-pdf-thumbnails';
 
@@ -168,9 +182,19 @@ const styles = stylex.create({
 });
 
 interface SessionFilePdfPreviewProps {
+  readonly path?: string;
   readonly bytes?: Uint8Array;
   readonly url?: string;
   readonly fileActions?: SessionFileErrorActions;
+  readonly onAddSelectionToChat?: (selection: DocumentSelection) => boolean;
+}
+
+const PDF_LOGICAL_WIDTH = 1000;
+
+interface MountedPdfPageEntry {
+  readonly pageNumber: number;
+  readonly element: HTMLElement;
+  readonly logicalHeight: number;
 }
 
 interface PageChangingEvent {
@@ -194,7 +218,13 @@ interface FindControlStateEvent extends FindMatchesCountEvent {
   readonly state: number;
 }
 
-export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePdfPreviewProps) {
+export function SessionFilePdfPreview({
+  path,
+  bytes,
+  url,
+  fileActions,
+  onAddSelectionToChat,
+}: SessionFilePdfPreviewProps) {
   const { t } = useTranslation();
   const containerRef = useRef<HTMLDivElement>(null);
   const viewerElementRef = useRef<HTMLDivElement>(null);
@@ -214,9 +244,52 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
   const [searchNotFound, setSearchNotFound] = useState(false);
   const [matchesCount, setMatchesCount] = useState({ current: 0, total: 0 });
   const [loading, setLoading] = useState(true);
+  const [annotationActive, setAnnotationActive] = useState(false);
+  const [exportingAnnotations, setExportingAnnotations] = useState(false);
+  const [mountedPages, setMountedPages] = useState<readonly MountedPdfPageEntry[]>([]);
   const source = bytes ?? url;
   const [failedSource, setFailedSource] = useState<Uint8Array | string>();
   const loadError = source !== undefined && failedSource === source;
+  const annotationSurfaceKey = useMemo(
+    () => `pdf:${path ?? url ?? `bytes-${bytes?.byteLength ?? 0}`}`,
+    [bytes?.byteLength, path, url]
+  );
+  const annotationController = useUnifiedAnnotation(annotationSurfaceKey);
+
+  const syncMountedPages = useCallback(() => {
+    const viewerEl = viewerElementRef.current;
+    if (!viewerEl) {
+      setMountedPages([]);
+      return;
+    }
+    const nodes = Array.from(viewerEl.querySelectorAll<HTMLElement>('.page[data-page-number]'));
+    const next: MountedPdfPageEntry[] = [];
+    for (const element of nodes) {
+      const num = Number.parseInt(element.dataset.pageNumber ?? '', 10);
+      if (!Number.isFinite(num) || num <= 0) continue;
+      const box = element.getBoundingClientRect();
+      const aspect = box.width > 0 && box.height > 0 ? box.height / box.width : 792 / 612;
+      next.push({
+        pageNumber: num,
+        element,
+        logicalHeight: Math.max(100, Math.round(PDF_LOGICAL_WIDTH * aspect)),
+      });
+    }
+    setMountedPages((prev) => {
+      if (
+        prev.length === next.length &&
+        prev.every(
+          (item, i) =>
+            item.pageNumber === next[i]!.pageNumber &&
+            item.element === next[i]!.element &&
+            Math.abs(item.logicalHeight - next[i]!.logicalHeight) <= 1
+        )
+      ) {
+        return prev;
+      }
+      return next;
+    });
+  }, []);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -286,7 +359,13 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
     const handlePagesInit = () => {
       setPageCount(pdfViewer.pagesCount);
       fitToContainer();
+      syncMountedPages();
     };
+    const handlePageRendered = () => {
+      syncMountedPages();
+    };
+    const mutationObserver = new MutationObserver(() => syncMountedPages());
+    mutationObserver.observe(viewerElement, { childList: true });
     const handleFindMatchesCount = (event: FindMatchesCountEvent) => {
       setMatchesCount(event.matchesCount);
       if (event.matchesCount.total > 0) setSearchNotFound(false);
@@ -300,6 +379,7 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
     eventBus.on('scalechanging', handleScaleChanging);
     eventBus.on('rotationchanging', handleRotationChanging);
     eventBus.on('pagesinit', handlePagesInit);
+    eventBus.on('pagerendered', handlePageRendered);
     eventBus.on('updatefindmatchescount', handleFindMatchesCount);
     eventBus.on('updatefindcontrolstate', handleFindControlState);
 
@@ -358,10 +438,12 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
     return () => {
       disposed = true;
       resizeObserver.disconnect();
+      mutationObserver.disconnect();
       eventBus.off('pagechanging', handlePageChanging);
       eventBus.off('scalechanging', handleScaleChanging);
       eventBus.off('rotationchanging', handleRotationChanging);
       eventBus.off('pagesinit', handlePagesInit);
+      eventBus.off('pagerendered', handlePageRendered);
       eventBus.off('updatefindmatchescount', handleFindMatchesCount);
       eventBus.off('updatefindcontrolstate', handleFindControlState);
       // cleanup() only trims unfinished page renders. Clearing the document
@@ -449,6 +531,176 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
     setSearchOpen(false);
   };
 
+  const resolvePdfLineTarget = useCallback(
+    (
+      pageEntry: MountedPdfPageEntry,
+      _logicalPoint: AnnotationPoint,
+      clientPoint: AnnotationPoint
+    ): ResolvedPinTarget | null => {
+      const pageBox = pageEntry.element.getBoundingClientRect();
+      if (pageBox.width <= 0 || pageBox.height <= 0) return null;
+      const spans = Array.from(pageEntry.element.querySelectorAll<HTMLElement>('.textLayer span'));
+      const hitSpan = spans.find((span) => {
+        const text = span.textContent?.trim();
+        if (!text) return false;
+        const rect = span.getBoundingClientRect();
+        return (
+          clientPoint.x >= rect.left - 6 &&
+          clientPoint.x <= rect.right + 6 &&
+          clientPoint.y >= rect.top - 4 &&
+          clientPoint.y <= rect.bottom + 4
+        );
+      });
+      if (!hitSpan) return null;
+      const hitBox = hitSpan.getBoundingClientRect();
+      const hitMidY = (hitBox.top + hitBox.bottom) / 2;
+      // Group spans on the same visual line so clicking anywhere on a PDF line highlights the full line.
+      const lineSpans = spans.filter((span) => {
+        if (!span.textContent?.trim()) return false;
+        const box = span.getBoundingClientRect();
+        const midY = (box.top + box.bottom) / 2;
+        return Math.abs(midY - hitMidY) <= Math.max(8, hitBox.height * 0.6);
+      });
+      const boxes = (lineSpans.length > 0 ? lineSpans : [hitSpan]).map((s) =>
+        s.getBoundingClientRect()
+      );
+      const minLeft = Math.min(...boxes.map((b) => b.left));
+      const minTop = Math.min(...boxes.map((b) => b.top));
+      const maxRight = Math.max(...boxes.map((b) => b.right));
+      const maxBottom = Math.max(...boxes.map((b) => b.bottom));
+      const lineText = (lineSpans.length > 0 ? lineSpans : [hitSpan])
+        .map((s) => s.textContent?.trim() ?? '')
+        .filter(Boolean)
+        .join(' ');
+      const scaleX = PDF_LOGICAL_WIDTH / pageBox.width;
+      const scaleY = pageEntry.logicalHeight / pageBox.height;
+      return {
+        rect: {
+          x: Math.max(0, (minLeft - pageBox.left) * scaleX),
+          y: Math.max(0, (minTop - pageBox.top) * scaleY),
+          width: Math.max(12, (maxRight - minLeft) * scaleX),
+          height: Math.max(12, (maxBottom - minTop) * scaleY),
+        },
+        targetLabel: t('sessions.fileViewer.selection.page', 'Page {{page}}', {
+          page: pageEntry.pageNumber,
+        }),
+        targetText: lineText || undefined,
+      };
+    },
+    [t]
+  );
+
+  const exportPdfAnnotationsToChat = useCallback(async () => {
+    if (!onAddSelectionToChat || exportingAnnotations || !annotationController.hasUnsentChanges) {
+      return;
+    }
+    setExportingAnnotations(true);
+    try {
+      const { marks, pins } = annotationController.state;
+      const sanitized = sanitizeExportMetadata({ marks, pins });
+      const touchedPages = Array.from(
+        new Set<number>([
+          ...marks.map((m) => m.pageNumber ?? pageNumber),
+          ...pins.map((p) => p.pageNumber ?? pageNumber),
+        ])
+      ).sort((a, b) => a - b);
+      const targetPages = touchedPages.length > 0 ? touchedPages : [pageNumber];
+
+      // Composite whole annotated PDF page(s) so drawings, cover-ups, and numbered pins travel cleanly.
+      const pageCanvases: HTMLCanvasElement[] = [];
+      for (const pNum of targetPages) {
+        const entry = mountedPages.find((item) => item.pageNumber === pNum);
+        const sourceCanvas = entry?.element.querySelector<HTMLCanvasElement>('canvas');
+        const outCanvas = document.createElement('canvas');
+        const logicalH = entry?.logicalHeight ?? Math.round((PDF_LOGICAL_WIDTH * 792) / 612);
+        if (sourceCanvas && sourceCanvas.width > 0 && sourceCanvas.height > 0) {
+          outCanvas.width = sourceCanvas.width;
+          outCanvas.height = sourceCanvas.height;
+          const ctx = outCanvas.getContext('2d');
+          if (ctx) {
+            ctx.drawImage(sourceCanvas, 0, 0);
+            renderAnnotationsToCanvas(ctx, marks, sanitized.pins, {
+              scaleX: outCanvas.width / PDF_LOGICAL_WIDTH,
+              scaleY: outCanvas.height / logicalH,
+              pageNumber: pNum,
+            });
+          }
+        } else {
+          outCanvas.width = PDF_LOGICAL_WIDTH;
+          outCanvas.height = logicalH;
+          const ctx = outCanvas.getContext('2d');
+          if (ctx) {
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, outCanvas.width, outCanvas.height);
+            renderAnnotationsToCanvas(ctx, marks, sanitized.pins, {
+              scaleX: 1,
+              scaleY: 1,
+              pageNumber: pNum,
+            });
+          }
+        }
+        pageCanvases.push(outCanvas);
+      }
+
+      const finalCanvas =
+        pageCanvases.length === 1
+          ? pageCanvases[0]!
+          : (() => {
+              const width = Math.max(...pageCanvases.map((c) => c.width));
+              const gap = 16;
+              const height =
+                pageCanvases.reduce((sum, c) => sum + c.height, 0) +
+                gap * (pageCanvases.length - 1);
+              const stitched = document.createElement('canvas');
+              stitched.width = width;
+              stitched.height = height;
+              const ctx = stitched.getContext('2d');
+              if (ctx) {
+                ctx.fillStyle = '#f4f4f5';
+                ctx.fillRect(0, 0, width, height);
+                let y = 0;
+                for (const c of pageCanvases) {
+                  ctx.drawImage(c, Math.round((width - c.width) / 2), y);
+                  y += c.height + gap;
+                }
+              }
+              return stitched;
+            })();
+
+      const image = await encodeSelectionImage(finalCanvas, path ?? 'document.pdf', 'image/png');
+      const comment = formatUnifiedAnnotationComment({ marks, pins });
+      const location = targetPages
+        .map((p) => t('sessions.fileViewer.selection.page', 'Page {{page}}', { page: p }))
+        .join(', ');
+      const accepted = onAddSelectionToChat({
+        path: path ?? 'document.pdf',
+        location,
+        comment,
+        image,
+      });
+      if (!accepted) {
+        toast.error(t('sessions.annotation.exportRejected', 'Could not add annotations to chat'));
+        return;
+      }
+      annotationController.markExported();
+      toast.success(t('sessions.annotation.addedToChat', 'Annotations added to chat'));
+    } catch (error) {
+      toast.error(t('sessions.annotation.exportFailed', 'Could not export annotations'), {
+        description: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      setExportingAnnotations(false);
+    }
+  }, [
+    annotationController,
+    exportingAnnotations,
+    mountedPages,
+    onAddSelectionToChat,
+    pageNumber,
+    path,
+    t,
+  ]);
+
   if (source === undefined || loadError) {
     return (
       <SessionFileNoticeCard
@@ -493,185 +745,261 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
         }
       }}
     >
-      <div {...stylex.props(styles.toolbar)} data-document-toolbar>
-        <Button
-          type="button"
-          variant={pagesOpen ? 'secondary' : 'ghost'}
-          size="mini"
-          icon
-          aria-label={t('sessions.fileViewer.pdf.pagesSidebar', 'Pages sidebar')}
-          title={t('sessions.fileViewer.pdf.pagesSidebar', 'Pages sidebar')}
-          aria-pressed={pagesOpen}
-          disabled={pageCount === 0}
-          onClick={() => setPagesOpen((open) => !open)}
-        >
-          <PanelLeft size={16} aria-hidden />
-        </Button>
-        <span {...stylex.props(styles.divider)} aria-hidden="true" />
-        <div {...stylex.props(styles.group)}>
-          <Button
-            type="button"
-            variant="ghost"
-            size="mini"
-            icon
-            aria-label={t('sessions.fileViewer.pdf.previousPage', 'Previous page')}
-            title={t('sessions.fileViewer.pdf.previousPage', 'Previous page')}
-            disabled={pageCount === 0 || pageNumber <= 1}
-            onClick={() => {
-              if (viewerRef.current) viewerRef.current.currentPageNumber = pageNumber - 1;
-            }}
-          >
-            <ChevronLeft size={16} aria-hidden />
-          </Button>
-          <span {...stylex.props(styles.pageInputWell)}>
-            <Input
-              type="number"
-              size="small"
-              min={1}
-              max={pageCount || undefined}
-              xstyle={styles.pageInput}
-              value={pageInput}
-              disabled={pageCount === 0}
-              aria-label={t('sessions.fileViewer.pdf.pageNumber', 'Page number')}
-              onChange={(event) => setPageInput(event.currentTarget.value)}
-              onBlur={commitPageInput}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter') commitPageInput();
-              }}
-            />
-          </span>
-          <span {...stylex.props(styles.pageCount)} aria-live="polite">
-            {pageCount === 0
-              ? t('sessions.fileViewer.pdf.pageCountUnknown', 'of —')
-              : t('sessions.fileViewer.pdf.pageCount', 'of {{count}}', { count: pageCount })}
-          </span>
-          <Button
-            type="button"
-            variant="ghost"
-            size="mini"
-            icon
-            aria-label={t('sessions.fileViewer.pdf.nextPage', 'Next page')}
-            title={t('sessions.fileViewer.pdf.nextPage', 'Next page')}
-            disabled={pageCount === 0 || pageNumber >= pageCount}
-            onClick={() => {
-              if (viewerRef.current) viewerRef.current.currentPageNumber = pageNumber + 1;
-            }}
-          >
-            <ChevronRight size={16} aria-hidden />
-          </Button>
-        </div>
-        <span {...stylex.props(styles.divider)} aria-hidden="true" />
-        <div {...stylex.props(styles.group)}>
-          <span {...stylex.props(styles.zoomStep)}>
-            <Button
-              type="button"
-              variant="ghost"
-              size="mini"
-              icon
-              aria-label={t('sessions.fileViewer.pdf.zoomOut', 'Zoom out')}
-              title={t('sessions.fileViewer.pdf.zoomOut', 'Zoom out')}
-              disabled={zoom === null || zoom <= MIN_ZOOM}
-              onClick={() => changeZoom(-ZOOM_STEP)}
-            >
-              <ZoomOut size={16} aria-hidden />
-            </Button>
-          </span>
-          <span {...stylex.props(styles.zoomSelect)}>
-            <Select.Root
-              items={zoomOptions}
-              value={zoomValue}
-              disabled={zoom === null}
-              onValueChange={(value) => {
-                if (value != null) selectZoom(value);
-              }}
-            >
-              <Select.Trigger
-                size="small"
-                aria-label={t('sessions.fileViewer.pdf.zoomLevel', 'Zoom level')}
+      {annotationActive ? (
+        <UnifiedAnnotationToolbar
+          controller={annotationController}
+          leadingSlot={
+            <>
+              <Button
+                type="button"
+                variant="ghost"
+                size="mini"
+                icon
+                aria-label={t('sessions.fileViewer.pdf.previousPage', 'Previous page')}
+                disabled={pageCount === 0 || pageNumber <= 1}
+                onClick={() => {
+                  if (viewerRef.current) viewerRef.current.currentPageNumber = pageNumber - 1;
+                }}
               >
-                <Select.Value />
-              </Select.Trigger>
-              <Select.Content>
-                {zoomOptions.map((option) => (
-                  <Select.Item key={option.value} value={option.value}>
-                    {option.label}
-                  </Select.Item>
-                ))}
-              </Select.Content>
-            </Select.Root>
-          </span>
-          <span {...stylex.props(styles.zoomStep)}>
-            <Button
-              type="button"
-              variant="ghost"
-              size="mini"
-              icon
-              aria-label={t('sessions.fileViewer.pdf.zoomIn', 'Zoom in')}
-              title={t('sessions.fileViewer.pdf.zoomIn', 'Zoom in')}
-              disabled={zoom === null || zoom >= MAX_ZOOM}
-              onClick={() => changeZoom(ZOOM_STEP)}
-            >
-              <ZoomIn size={16} aria-hidden />
-            </Button>
-          </span>
-        </div>
-        <span {...stylex.props(styles.spacer)} />
-        <div {...stylex.props(styles.group)}>
-          <DocumentCaptureButton />
-          <Button
-            type="button"
-            variant={searchOpen ? 'secondary' : 'ghost'}
-            size="mini"
-            icon
-            aria-label={t('sessions.fileViewer.pdf.search', 'Search document')}
-            title={t('sessions.fileViewer.pdf.search', 'Search document')}
-            aria-expanded={searchOpen}
-            disabled={pageCount === 0}
-            onClick={() => (searchOpen ? closeSearch() : setSearchOpen(true))}
-          >
-            <Search size={16} aria-hidden />
-          </Button>
-          <Menu.Root>
-            <Menu.Trigger
-              render={
-                <Button
-                  type="button"
-                  size="mini"
-                  variant="ghost"
-                  icon
-                  aria-label={moreControlsLabel}
-                  title={moreControlsLabel}
-                />
-              }
-            >
-              <MoreHorizontal size={16} aria-hidden />
-            </Menu.Trigger>
-            <Menu.Content align="end">
-              <Menu.Item icon={RotateCcw} disabled={pageCount === 0} onClick={() => rotate(-90)}>
-                {t('sessions.fileViewer.pdf.rotateLeft', 'Rotate counterclockwise')}
-              </Menu.Item>
-              <Menu.Item icon={RotateCw} disabled={pageCount === 0} onClick={() => rotate(90)}>
-                {t('sessions.fileViewer.pdf.rotateRight', 'Rotate clockwise')}
-              </Menu.Item>
-              <Menu.Separator />
-              <Menu.Item
-                icon={ZoomOut}
+                <ChevronLeft size={15} aria-hidden />
+              </Button>
+              <span {...stylex.props(styles.pageCount)}>
+                {pageNumber}/{pageCount || '—'}
+              </span>
+              <Button
+                type="button"
+                variant="ghost"
+                size="mini"
+                icon
+                aria-label={t('sessions.fileViewer.pdf.nextPage', 'Next page')}
+                disabled={pageCount === 0 || pageNumber >= pageCount}
+                onClick={() => {
+                  if (viewerRef.current) viewerRef.current.currentPageNumber = pageNumber + 1;
+                }}
+              >
+                <ChevronRight size={15} aria-hidden />
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="mini"
+                icon
+                aria-label={t('sessions.fileViewer.pdf.zoomOut', 'Zoom out')}
                 disabled={zoom === null || zoom <= MIN_ZOOM}
                 onClick={() => changeZoom(-ZOOM_STEP)}
               >
-                {t('sessions.fileViewer.pdf.zoomOut', 'Zoom out')}
-              </Menu.Item>
-              <Menu.Item
-                icon={ZoomIn}
+                <ZoomOut size={15} aria-hidden />
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="mini"
+                icon
+                aria-label={t('sessions.fileViewer.pdf.zoomIn', 'Zoom in')}
                 disabled={zoom === null || zoom >= MAX_ZOOM}
                 onClick={() => changeZoom(ZOOM_STEP)}
               >
-                {t('sessions.fileViewer.pdf.zoomIn', 'Zoom in')}
-              </Menu.Item>
-            </Menu.Content>
-          </Menu.Root>
+                <ZoomIn size={15} aria-hidden />
+              </Button>
+            </>
+          }
+          onSubmit={onAddSelectionToChat ? exportPdfAnnotationsToChat : undefined}
+          submitting={exportingAnnotations}
+          onClose={() => setAnnotationActive(false)}
+        />
+      ) : (
+        <div {...stylex.props(styles.toolbar)} data-document-toolbar>
+          <Button
+            type="button"
+            variant={pagesOpen ? 'secondary' : 'ghost'}
+            size="mini"
+            icon
+            aria-label={t('sessions.fileViewer.pdf.pagesSidebar', 'Pages sidebar')}
+            title={t('sessions.fileViewer.pdf.pagesSidebar', 'Pages sidebar')}
+            aria-pressed={pagesOpen}
+            disabled={pageCount === 0}
+            onClick={() => setPagesOpen((open) => !open)}
+          >
+            <PanelLeft size={16} aria-hidden />
+          </Button>
+          <span {...stylex.props(styles.divider)} aria-hidden="true" />
+          <div {...stylex.props(styles.group)}>
+            <Button
+              type="button"
+              variant="ghost"
+              size="mini"
+              icon
+              aria-label={t('sessions.fileViewer.pdf.previousPage', 'Previous page')}
+              title={t('sessions.fileViewer.pdf.previousPage', 'Previous page')}
+              disabled={pageCount === 0 || pageNumber <= 1}
+              onClick={() => {
+                if (viewerRef.current) viewerRef.current.currentPageNumber = pageNumber - 1;
+              }}
+            >
+              <ChevronLeft size={16} aria-hidden />
+            </Button>
+            <span {...stylex.props(styles.pageInputWell)}>
+              <Input
+                type="number"
+                size="small"
+                min={1}
+                max={pageCount || undefined}
+                xstyle={styles.pageInput}
+                value={pageInput}
+                disabled={pageCount === 0}
+                aria-label={t('sessions.fileViewer.pdf.pageNumber', 'Page number')}
+                onChange={(event) => setPageInput(event.currentTarget.value)}
+                onBlur={commitPageInput}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') commitPageInput();
+                }}
+              />
+            </span>
+            <span {...stylex.props(styles.pageCount)} aria-live="polite">
+              {pageCount === 0
+                ? t('sessions.fileViewer.pdf.pageCountUnknown', 'of —')
+                : t('sessions.fileViewer.pdf.pageCount', 'of {{count}}', { count: pageCount })}
+            </span>
+            <Button
+              type="button"
+              variant="ghost"
+              size="mini"
+              icon
+              aria-label={t('sessions.fileViewer.pdf.nextPage', 'Next page')}
+              title={t('sessions.fileViewer.pdf.nextPage', 'Next page')}
+              disabled={pageCount === 0 || pageNumber >= pageCount}
+              onClick={() => {
+                if (viewerRef.current) viewerRef.current.currentPageNumber = pageNumber + 1;
+              }}
+            >
+              <ChevronRight size={16} aria-hidden />
+            </Button>
+          </div>
+          <span {...stylex.props(styles.divider)} aria-hidden="true" />
+          <div {...stylex.props(styles.group)}>
+            <span {...stylex.props(styles.zoomStep)}>
+              <Button
+                type="button"
+                variant="ghost"
+                size="mini"
+                icon
+                aria-label={t('sessions.fileViewer.pdf.zoomOut', 'Zoom out')}
+                title={t('sessions.fileViewer.pdf.zoomOut', 'Zoom out')}
+                disabled={zoom === null || zoom <= MIN_ZOOM}
+                onClick={() => changeZoom(-ZOOM_STEP)}
+              >
+                <ZoomOut size={16} aria-hidden />
+              </Button>
+            </span>
+            <span {...stylex.props(styles.zoomSelect)}>
+              <Select.Root
+                items={zoomOptions}
+                value={zoomValue}
+                disabled={zoom === null}
+                onValueChange={(value) => {
+                  if (value != null) selectZoom(value);
+                }}
+              >
+                <Select.Trigger
+                  size="small"
+                  aria-label={t('sessions.fileViewer.pdf.zoomLevel', 'Zoom level')}
+                >
+                  <Select.Value />
+                </Select.Trigger>
+                <Select.Content>
+                  {zoomOptions.map((option) => (
+                    <Select.Item key={option.value} value={option.value}>
+                      {option.label}
+                    </Select.Item>
+                  ))}
+                </Select.Content>
+              </Select.Root>
+            </span>
+            <span {...stylex.props(styles.zoomStep)}>
+              <Button
+                type="button"
+                variant="ghost"
+                size="mini"
+                icon
+                aria-label={t('sessions.fileViewer.pdf.zoomIn', 'Zoom in')}
+                title={t('sessions.fileViewer.pdf.zoomIn', 'Zoom in')}
+                disabled={zoom === null || zoom >= MAX_ZOOM}
+                onClick={() => changeZoom(ZOOM_STEP)}
+              >
+                <ZoomIn size={16} aria-hidden />
+              </Button>
+            </span>
+          </div>
+          <span {...stylex.props(styles.spacer)} />
+          <div {...stylex.props(styles.group)}>
+            <Button
+              type="button"
+              variant={annotationController.hasContent ? 'secondary' : 'ghost'}
+              size="mini"
+              icon
+              aria-label={t('sessions.annotation.annotatePdf', 'Draw and comment on PDF')}
+              title={t('sessions.annotation.annotatePdf', 'Draw and comment on PDF')}
+              disabled={pageCount === 0}
+              onClick={() => setAnnotationActive(true)}
+            >
+              <Pencil size={15} aria-hidden />
+            </Button>
+            <DocumentCaptureButton />
+            <Button
+              type="button"
+              variant={searchOpen ? 'secondary' : 'ghost'}
+              size="mini"
+              icon
+              aria-label={t('sessions.fileViewer.pdf.search', 'Search document')}
+              title={t('sessions.fileViewer.pdf.search', 'Search document')}
+              aria-expanded={searchOpen}
+              disabled={pageCount === 0}
+              onClick={() => (searchOpen ? closeSearch() : setSearchOpen(true))}
+            >
+              <Search size={16} aria-hidden />
+            </Button>
+            <Menu.Root>
+              <Menu.Trigger
+                render={
+                  <Button
+                    type="button"
+                    size="mini"
+                    variant="ghost"
+                    icon
+                    aria-label={moreControlsLabel}
+                    title={moreControlsLabel}
+                  />
+                }
+              >
+                <MoreHorizontal size={16} aria-hidden />
+              </Menu.Trigger>
+              <Menu.Content align="end">
+                <Menu.Item icon={RotateCcw} disabled={pageCount === 0} onClick={() => rotate(-90)}>
+                  {t('sessions.fileViewer.pdf.rotateLeft', 'Rotate counterclockwise')}
+                </Menu.Item>
+                <Menu.Item icon={RotateCw} disabled={pageCount === 0} onClick={() => rotate(90)}>
+                  {t('sessions.fileViewer.pdf.rotateRight', 'Rotate clockwise')}
+                </Menu.Item>
+                <Menu.Separator />
+                <Menu.Item
+                  icon={ZoomOut}
+                  disabled={zoom === null || zoom <= MIN_ZOOM}
+                  onClick={() => changeZoom(-ZOOM_STEP)}
+                >
+                  {t('sessions.fileViewer.pdf.zoomOut', 'Zoom out')}
+                </Menu.Item>
+                <Menu.Item
+                  icon={ZoomIn}
+                  disabled={zoom === null || zoom >= MAX_ZOOM}
+                  onClick={() => changeZoom(ZOOM_STEP)}
+                >
+                  {t('sessions.fileViewer.pdf.zoomIn', 'Zoom in')}
+                </Menu.Item>
+              </Menu.Content>
+            </Menu.Root>
+          </div>
         </div>
-      </div>
+      )}
       <div {...stylex.props(styles.body)}>
         {pagesOpen && pdfDocument && pageCount > 0 ? (
           <SessionFilePdfThumbnails
@@ -691,6 +1019,23 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
               {...withClassName(stylex.props(styles.viewer), 'pdfViewer')}
               data-text-selectable
             />
+            {mountedPages.map((entry) =>
+              createPortal(
+                <UnifiedAnnotationSurface
+                  key={`pdf-page-ann-${entry.pageNumber}`}
+                  controller={annotationController}
+                  active={annotationActive}
+                  showWhenInactive
+                  logicalWidth={PDF_LOGICAL_WIDTH}
+                  logicalHeight={entry.logicalHeight}
+                  pageNumber={entry.pageNumber}
+                  onResolveClickTarget={(logicalPt, clientPt) =>
+                    resolvePdfLineTarget(entry, logicalPt, clientPt)
+                  }
+                />,
+                entry.element
+              )
+            )}
           </div>
           {searchOpen ? (
             <form

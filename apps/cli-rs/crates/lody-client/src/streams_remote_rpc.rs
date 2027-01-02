@@ -61,6 +61,7 @@ pub const FEATURE_METHODS: &[&str] = &[
     "code-collab/open-all-changes-diff",
     "session/cancel",
     "session/steer",
+    "session/queue-operation",
     "session/dispatch-turn",
     "session/fork",
     "session/generate-title",
@@ -340,6 +341,11 @@ impl StreamsRemoteMachineRpc {
         let engine = self.engine.upgrade().ok_or_else(rejected)?;
         let ws = call.ws;
         let mode = engine.workspace_security_mode(ws);
+        if call.method == "session/queue-operation"
+            && !matches!(mode, WorkspaceSecurityMode::Plaintext)
+        {
+            return Err(rejected());
+        }
         let (grant, bucket) = match &mode {
             WorkspaceSecurityMode::Plaintext if !encrypted_only => (
                 engine

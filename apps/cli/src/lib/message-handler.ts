@@ -164,7 +164,7 @@ import {
   LoroStreamsRpcResponseDispatcher,
   LORO_STREAMS_RPC_RETENTION_SECONDS,
   LORO_STREAMS_RPC_VERSION,
-  verifyBotTriggersOwnerProof,
+  verifyBotOwnerProof,
   type LoroStreamsJsonStreamClient,
   type LocalProjectGitStateRpcResponse,
   type LocalProjectListBranchesRpcResponse,
@@ -228,6 +228,8 @@ import {
   formatVisualAnnotationReferenceForPrompt,
   ACPSessionId,
   type SessionContextWindowUsage,
+  isSessionHistoryStatusAwaitingStart,
+  type SessionDispatchTurnResponse,
   type SessionHistoryInput,
   type SessionHistoryReadResponse,
   type SessionHistoryReadQuery,
@@ -300,8 +302,10 @@ import {
   type AcpConfigOptionSummary,
   SESSION_IMAGE_MAX_COUNT,
   isAskUserQuestionPermissionRequest,
+  isAsyncAskUserQuestionPermissionRequest,
   getAskUserQuestionPermissionDisplayTitle,
   parseAskUserQuestionPermissionMeta,
+  stripAskUserQuestionAutoResolveMeta,
   isLoroRepoDocDeleted,
   LORO_STREAMS_BUCKET_ID,
   type MessageContent,
@@ -495,6 +499,10 @@ import {
 } from '@/session/session-edit-and-resend-service';
 import { TARGET_CATCH_UP_TIMEOUT_MS } from '@/orchestration/coordinator-ports';
 import { LodyOperationCoordinator } from '@/orchestration/operation-coordinator';
+import {
+  createBotCollabAttachmentPort,
+  type BotCollabAttachmentPort,
+} from '@/bot/bot-collab-attachments';
 import { BotRuntimeService } from '@/bot/bot-runtime-service';
 import { MemoryRepoService } from '@/memory';
 import { readBotWorkItemsForSession, readWorkspaceBotForSession } from '@/bot/bot-catalog';
@@ -611,6 +619,12 @@ import {
   isLocalProjectWorktreeConfigRequest,
 } from '@/session/worktree/worktree-setup-config-store';
 import { resolveSessionWorktreeCleanupConfig } from '@/session/worktree/worktree-config-resolver';
+
+type BotOwnerProofRequestMeta = {
+  readonly requestId: string;
+  readonly runtimeNonce: string;
+  readonly signal: AbortSignal;
+};
 
 type SessionHistoryReadRequest = Extract<
   LocalSessionControlRequestValidated,
@@ -981,7 +995,10 @@ export type MessageDispatchContext = {
 
 type ActiveInteraction = {
   interaction: PendingInteraction;
+  readonly isAsyncElicitation: boolean;
   respond: (reply: InteractionReply) => Promise<boolean>;
+  hold: () => boolean;
+  cancel: () => Promise<void>;
 };
 
 type ACPUpdateGroup = {
@@ -1069,6 +1086,24 @@ type WrappedMachineRpcHandlers = Omit<
   | 'onFatalAuthFailure'
   | 'subscribeSessionHistory'
 >;
+
+function dispatchReceipt(
+  { sessionId, userTurnId }: Pick<SessionDispatchTurnResponse, 'sessionId' | 'userTurnId'>,
+  disposition: SessionDispatchTurnResponse['disposition'],
+  error?: string
+): SessionDispatchTurnResponse {
+  return {
+    type: 'session/dispatch-turn_response',
+    sessionId,
+    userTurnId,
+    disposition,
+    accepted:
+      disposition === 'accepted' ||
+      disposition === 'duplicate' ||
+      disposition === 'already-terminal',
+    ...(error && { error }),
+  };
+}
 
 function wrapMachineRpcHandlers(
   tonboHold: TonboHoldHandle,
@@ -1216,6 +1251,21 @@ export class MessageHandler {
   private readonly interactionReceipts = new Map<string, string>();
   private readonly interactionResponses = new Map<string, Promise<boolean>>();
 
+  private hasBlockingPermissionRequest(sessionId: SessionId): boolean {
+    const pending = this.pendingPermissionRequests.get(sessionId);
+    if (!pending) return false;
+    for (const wait of pending.values()) {
+      if (!wait.isAsyncElicitation) return true;
+    }
+    return false;
+  }
+
+  private async cancelPendingInteractions(sessionId: SessionId): Promise<void> {
+    const waits = [...(this.pendingPermissionRequests.get(sessionId)?.values() ?? [])];
+    if (waits.length === 0) return;
+    await Promise.allSettled(waits.map((wait) => wait.cancel()));
+  }
+
   /** Same registry for RPC, history responses, provider deadlines and Stop. */
   async sessionInteractions(
     sessionId: SessionId,
@@ -1227,6 +1277,22 @@ export class MessageHandler {
         type: 'session/list-interactions_response',
         sessionId,
         pending: Array.from(pending?.values() ?? [], (wait) => wait.interaction),
+      };
+    }
+    if (command.action === 'hold') {
+      const { hold } = command;
+      const wait = pending?.get(hold.requestId);
+      const held = Boolean(
+        wait &&
+        wait.interaction.interactionId === hold.interactionId &&
+        wait.interaction.turnId === hold.turnId &&
+        wait.hold()
+      );
+      return {
+        type: 'session/hold-interaction_response',
+        sessionId,
+        interactionId: hold.interactionId,
+        disposition: held ? 'held' : 'stale',
       };
     }
     const { reply } = command;
@@ -2504,6 +2570,17 @@ export class MessageHandler {
         ? { token: () => this.workspaceDocument.getEncryptedAttachmentToken() }
         : undefined
     );
+  }
+
+  /** Encrypted manifests carry keys that may not leave protected history, so those get no port. */
+  createBotCollabAttachmentPort(): BotCollabAttachmentPort | undefined {
+    if (this.encryptedAttachments || !this.cloudPort.attachmentUpload) return undefined;
+    return createBotCollabAttachmentPort({
+      workspaceId: this.workspaceId,
+      serverBaseUrl: this.resolveServerBaseUrl(),
+      token: () => this.token,
+      transfer: () => this.attachmentTransfer(),
+    });
   }
 
   /** This workspace's settings for this machine, as a memory provider's job sees them. */
@@ -5070,6 +5147,11 @@ export class MessageHandler {
               ? undefined
               : (operation, meta) =>
                   this.verifyAndControlRemoteBotTriggers(operation, meta, authorize),
+          controlBotRequests:
+            this.encryptedAttachments || !authorize
+              ? undefined
+              : (operation, meta) =>
+                  this.verifyAndControlRemoteBotRequests(operation, meta, authorize),
           controlAgentConfig: this.encryptedAttachments
             ? undefined
             : async (operation) => this.controlMachineAgents(operation),
@@ -5258,33 +5340,8 @@ export class MessageHandler {
             await this.generateSessionTitleWithAccessCheck(args, undefined, options),
           editAndResendSession: async (args) =>
             await this.editAndResendSessionWithAccessCheck(args),
-          dispatchSessionTurn: async ({
-            sessionId,
-            userTurnId,
-            userId,
-            timestamp,
-            inputConfig,
-            inputOrigin,
-          }) => {
-            const disposition = await this.sessionDispatchWatcher.offerRpcTurn({
-              sessionId,
-              userTurnId,
-              userId,
-              timestamp,
-              inputOrigin,
-              inputConfig,
-            });
-            return {
-              type: 'session/dispatch-turn_response' as const,
-              sessionId,
-              userTurnId,
-              accepted:
-                disposition === 'accepted' ||
-                disposition === 'duplicate' ||
-                disposition === 'already-terminal',
-              disposition,
-            };
-          },
+          dispatchSessionTurn: async (offer) =>
+            dispatchReceipt(offer, await this.sessionDispatchWatcher.offerRpcTurn(offer)),
           resolveSessionHistoryOwnerSessionId: this.resolveSessionHistoryOwnerSessionId,
           authorizeSessionHistoryRead: async ({ sessionId, readProof }) => {
             if (
@@ -5513,7 +5570,7 @@ export class MessageHandler {
       userResolver: this.sessionUserResolver,
       workspaceDocument: this.workspaceDocument,
       executionService: this.executionService,
-      hasPendingPermissionRequest: (sessionId) => this.pendingPermissionRequests.has(sessionId),
+      hasPendingPermissionRequest: (sessionId) => this.hasBlockingPermissionRequest(sessionId),
       accessPolicy: makeSessionAccessPolicy(this.localWorkspaceCatalog),
       canUseMachine: async (args) => await this.verifyMachineAccess(args),
       ...(this.encryptedExecution
@@ -5914,6 +5971,7 @@ export class MessageHandler {
         this.logger.error(`[${event.sessionId}] Session error event received:`, event);
         const sessionId = event.sessionId;
         this.clearSessionActivePresence(sessionId);
+        await this.cancelPendingInteractions(sessionId);
         await this.finalizeACPState(sessionId);
         await this.flushSessionUsage(sessionId);
         const sessionDoc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
@@ -5933,6 +5991,7 @@ export class MessageHandler {
           return;
         }
         this.clearSessionActivePresence(sessionId);
+        await this.cancelPendingInteractions(sessionId);
         await this.finalizeACPState(sessionId);
         await this.flushSessionUsage(sessionId);
         const session = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
@@ -5954,6 +6013,7 @@ export class MessageHandler {
         }
         try {
           this.clearSessionActivePresence(sessionId);
+          await this.cancelPendingInteractions(sessionId);
           await this.finalizeACPState(sessionId);
           await this.flushSessionUsage(sessionId);
         } catch (error) {
@@ -6331,6 +6391,7 @@ export class MessageHandler {
       this.androidEmulatorService.closeSession(sessionId),
     ]);
     if (this.store.has(sessionId) || this.sessionManager.hasSession(sessionId)) {
+      await this.cancelPendingInteractions(sessionId);
       await this.finalizeACPState(sessionId);
     }
     await this.previewService.closeSessionPreviewForCleanup(sessionId, 'Session archived');
@@ -6719,6 +6780,7 @@ export class MessageHandler {
           this.iosSimulatorService.closeSession(childSessionId),
           this.androidEmulatorService.closeSession(childSessionId),
         ]);
+        await this.cancelPendingInteractions(childSessionId);
         await this.finalizeACPState(childSessionId);
         await this.previewService.closeSessionPreviewForCleanup(childSessionId, reason);
         await this.terminateSessionForRelease(childSessionId);
@@ -7617,6 +7679,7 @@ export class MessageHandler {
   private async flushAllACPUpdates(): Promise<void> {
     for (const sessionId of this.store.sessionIds()) {
       if (this.store.hasPendingTurnWork(sessionId)) {
+        await this.cancelPendingInteractions(sessionId);
         await this.finalizeACPState(sessionId);
       }
     }
@@ -8170,11 +8233,18 @@ export class MessageHandler {
       // than waiting for clearTurnState after the finalization tail. The captured
       // gate belongs to this finalization, never to a successor turn.
       gateToFinalize?.dispose();
+      const preserveAsyncQuestions = Boolean(
+        turnId &&
+        (stopReason === 'end_turn' || stopReason === 'max_tokens') &&
+        !this.deletedSessionIds.has(sessionId) &&
+        this.sessionManager.getSession(sessionId)?.hasLiveAgentProcess?.() !== false
+      );
       const persisted = await backend.applyHistoryAction({
         kind: 'finish-assistant',
         turnId,
         endedAt,
         permissionWaitMs,
+        ...(preserveAsyncQuestions ? { preserveAsyncQuestions: true } : {}),
       });
       historyFinalized = true;
       if (turnId && persisted.matched && finalizedTarget)
@@ -8342,13 +8412,26 @@ export class MessageHandler {
       return;
     }
     const { sessionDoc } = gateContext;
+    let checkedLocalHistory = false;
     state.turnHistoryGate = TurnHistoryGate.waitForUserTurn({
       logger: this.logger,
       sessionId,
       userTurnId,
-      hasUserTurn: async (id) => {
+      hasUserTurn: async (id, signal) => {
         const backend = await this.getSessionBackend(sessionDoc);
         const read = await backend.readTurn(id);
+        if (
+          read.state === 'missing' &&
+          !checkedLocalHistory &&
+          sessionDoc.historyBackend === 'loro'
+        ) {
+          // Older one-shot clients can offer the RPC before their document
+          // sync. A single durable lookup preserves the original gate timeout.
+          checkedLocalHistory = true;
+          return Boolean(
+            await this.workspaceDocument.recoverPersistedUserTurn(sessionDoc, id, signal)
+          );
+        }
         return read.state === 'ready' && read.turn.role === 'user';
       },
       subscribeHistory: (listener) => subscribeSessionChanges(sessionDoc, listener),
@@ -9354,6 +9437,8 @@ export class MessageHandler {
    */
   private withDaemonCommandScope<T>(run: () => T): T {
     const localSessionHost = {
+      readLiveStatus: (sessionId, includeActivity) =>
+        this.readSessionLiveStatus(sessionId, includeActivity),
       cancelSession: async (sessionId, turnId, mode) => {
         const targetTurnId =
           turnId ?? this.executionService.getExecutionSnapshot(sessionId).activeTurnId;
@@ -9424,22 +9509,6 @@ export class MessageHandler {
         userId: this.userId,
         host: {
           readInvocation: (sessionId) => this.readActiveInvocation(sessionId),
-          readLiveStatus: async (sessionId) => {
-            const live = resolveSessionLiveStatus({
-              presence: this.sessionActivePresence.getStatus(sessionId),
-              execution: this.executionService.getExecutionSnapshot(sessionId),
-              hasPendingDispatch: this.sessionDispatchWatcher.hasPendingDispatch(sessionId),
-            });
-            const activity = await this.readSessionLiveActivity(sessionId);
-            return {
-              sessionId,
-              machinePresence: 'online',
-              fresh: true,
-              state: live.state,
-              observedAt: getServerNow(),
-              ...(activity ? { activity } : {}),
-            };
-          },
           readActiveAssistantTurnId: (sessionId) => this.store.getTurnId(sessionId),
           resolveUserDisplayName: (userId) => this.sessionUserResolver.resolveDisplayName(userId),
           ...(this.botRuntime.getTriggers() ? { botTriggers: this.botRuntime.getTriggers() } : {}),
@@ -9613,47 +9682,56 @@ export class MessageHandler {
     });
   }
 
-  /** Ordinary Streams carries no caller auth: verify operation-bound owner proof before dispatch. */
+  private async controlBotRequests(
+    operation: import('@lody/shared').MachineBotRequestsOperation
+  ): Promise<import('@lody/shared').SessionBotRequestsResponse> {
+    return (
+      (await this.botRuntime
+        .getCollabRequests()
+        ?.handleAction(operation.sessionId, operation.action)) ?? {
+        type: 'session/bot-requests_response',
+        sessionId: operation.sessionId,
+        ok: false,
+        error: 'Bot collaboration request service unavailable',
+      }
+    );
+  }
+
+  private async verifyAndControlRemoteBotRequests(
+    operation: import('@lody/shared').MachineBotRequestsSealedOperation,
+    meta: BotOwnerProofRequestMeta,
+    authorize: import('@lody/loro-streams-rpc').BotOwnerAuthorizer
+  ): Promise<import('@lody/shared').SessionBotRequestsResponse> {
+    const verified = await this.verifyRemoteBotOwner(
+      { method: 'machine/bot-requests', operation },
+      meta,
+      authorize
+    );
+    if (!verified.ok) {
+      return {
+        type: 'session/bot-requests_response',
+        sessionId: operation.sessionId,
+        ok: false,
+        code: 'not_owner',
+        error: verified.error,
+      };
+    }
+    return await this.controlBotRequests({
+      sessionId: operation.sessionId,
+      action: operation.action,
+    });
+  }
+
   private async verifyAndControlRemoteBotTriggers(
     operation: import('@lody/shared').MachineBotTriggersSealedOperation,
-    meta: {
-      readonly requestId: string;
-      readonly runtimeNonce: string;
-      readonly signal: AbortSignal;
-    },
-    authorize: import('@lody/loro-streams-rpc').BotTriggersOwnerAuthorizer
+    meta: BotOwnerProofRequestMeta,
+    authorize: import('@lody/loro-streams-rpc').BotOwnerAuthorizer
   ): Promise<import('@lody/shared').SessionBotTriggersResponse> {
-    const sessionMeta = await this.resolveCodeCollabOwnerSessionMeta(operation.sessionId);
-    const parentId =
-      typeof sessionMeta?.parentSessionId === 'string'
-        ? (sessionMeta.parentSessionId as SessionId)
-        : undefined;
-    const parentMeta = parentId
-      ? await this.resolveCodeCollabOwnerSessionMeta(parentId)
-      : undefined;
-    const isChild =
-      parentId &&
-      parentMeta &&
-      sessionMeta &&
-      isContainedSession(
-        { ...sessionMeta, id: operation.sessionId },
-        { ...parentMeta, id: parentId }
-      );
-    const ownerMeta = isChild ? parentMeta : sessionMeta;
-    const verified = await verifyBotTriggersOwnerProof({
-      workspaceId: this.workspaceId,
-      machineId: this.machineId,
-      expectedOwnerUserId: this.userId,
-      requestId: meta.requestId,
-      runtimeNonce: meta.runtimeNonce,
-      ownerSessionId: isChild ? parentId : operation.sessionId,
-      localProjectId:
-        ownerMeta?.project?.kind === 'local' ? ownerMeta.project.localProjectId : undefined,
-      operation,
-      authorize,
-      signal: meta.signal,
-      now: getServerNow,
-    });
+    const verified = await this.verifyRemoteBotOwner(
+      { method: 'machine/bot-triggers', operation },
+      meta,
+      authorize
+    );
     if (!verified.ok) {
       return {
         type: 'session/bot-triggers_response',
@@ -9666,6 +9744,43 @@ export class MessageHandler {
       { sessionId: operation.sessionId, action: operation.action },
       verified.subjectUserId
     );
+  }
+
+  /** Ordinary Streams carries no caller auth: verify operation-bound owner proof before dispatch. */
+  private async verifyRemoteBotOwner(
+    call: import('@lody/loro-streams-rpc').BotOwnerSealedCall,
+    meta: BotOwnerProofRequestMeta,
+    authorize: import('@lody/loro-streams-rpc').BotOwnerAuthorizer
+  ) {
+    const { sessionId } = call.operation;
+    const sessionMeta = await this.resolveCodeCollabOwnerSessionMeta(sessionId);
+    const parentId =
+      typeof sessionMeta?.parentSessionId === 'string'
+        ? (sessionMeta.parentSessionId as SessionId)
+        : undefined;
+    const parentMeta = parentId
+      ? await this.resolveCodeCollabOwnerSessionMeta(parentId)
+      : undefined;
+    const isChild =
+      parentId &&
+      parentMeta &&
+      sessionMeta &&
+      isContainedSession({ ...sessionMeta, id: sessionId }, { ...parentMeta, id: parentId });
+    const ownerMeta = isChild ? parentMeta : sessionMeta;
+    return await verifyBotOwnerProof({
+      ...call,
+      workspaceId: this.workspaceId,
+      machineId: this.machineId,
+      expectedOwnerUserId: this.userId,
+      requestId: meta.requestId,
+      runtimeNonce: meta.runtimeNonce,
+      ownerSessionId: isChild ? parentId : sessionId,
+      localProjectId:
+        ownerMeta?.project?.kind === 'local' ? ownerMeta.project.localProjectId : undefined,
+      authorize,
+      signal: meta.signal,
+      now: getServerNow,
+    });
   }
 
   private controlMachineAgents(operation: AgentConfigControlOperation): AgentConfigControlResult {
@@ -10339,16 +10454,7 @@ export class MessageHandler {
           timestamp: input.timestamp,
           inputConfig,
         });
-    return {
-      type: 'session/dispatch-turn_response',
-      sessionId,
-      userTurnId: input.userTurnId,
-      accepted:
-        disposition === 'accepted' ||
-        disposition === 'duplicate' ||
-        disposition === 'already-terminal',
-      disposition,
-    };
+    return dispatchReceipt({ sessionId, userTurnId: input.userTurnId }, disposition);
   }
 
   private async readSessionLiveStatus(
@@ -10383,6 +10489,32 @@ export class MessageHandler {
     return await Effect.runPromise(
       gate.authorizeAgentControl(control.requesterDevice, control.localProjectIds)
     ).catch(() => false);
+  }
+
+  /** A local CLI sync miss carries IDs only. Recover the accepted row and its
+   * frozen human receipt before offering anything to the normal dispatch chain. */
+  private async readLocalDispatchInput(
+    sessionId: SessionId,
+    userTurnId: string,
+    signal?: AbortSignal
+  ) {
+    const meta = await this.workspaceDocument.getAliveDocMeta<SessionMeta>(
+      getSessionRoomId(sessionId)
+    );
+    if (!meta || meta.isArchived || meta.machineId !== this.machineId || signal?.aborted) return;
+    const doc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
+    const turn = await this.workspaceDocument.recoverPersistedUserTurn(doc, userTurnId, signal);
+    if (!turn || !isSessionHistoryStatusAwaitingStart(turn.status)) return;
+    const receipt = (await doc.getDocState())?.humanInputReceipts?.[userTurnId];
+    if (signal?.aborted || doc.isDestroyed || !receipt || receipt.userId !== this.userId) return;
+    // Check the live queue head after the final await. Only its owner can dispatch a revision.
+    if (turn.queueRevisionId || doc.hasOwnedInput(userTurnId, meta)) return;
+    return {
+      userId: receipt.userId,
+      timestamp: turn.timestamp,
+      inputOrigin: 'human' as const,
+      inputConfig: turn.inputConfig,
+    };
   }
 
   private async dispatchLocalMachineRpc(
@@ -10438,13 +10570,16 @@ export class MessageHandler {
         });
       case 'session/list-interactions':
       case 'session/respond-interaction':
+      case 'session/hold-interaction':
         if (request.machineId !== this.machineId || request.workspaceId !== this.workspaceId)
           throw new Error('Interaction target mismatch');
         return this.sessionInteractions(
           request.params.sessionId as SessionId,
           request.method === 'session/list-interactions'
             ? { action: 'list' }
-            : { action: 'respond', reply: request.params.reply }
+            : request.method === 'session/hold-interaction'
+              ? { action: 'hold', hold: request.params.hold }
+              : { action: 'respond', reply: request.params.reply }
         );
       case 'session/live-status':
         return await this.readSessionLiveStatus(
@@ -10506,6 +10641,18 @@ export class MessageHandler {
         )
           throw new Error('Sorbet credentials scope mismatch');
         if (!this.sorbetCredentials) throw new Error('Sorbet credentials unsupported');
+        const formatSorbetControlFailure = (prefix: string, cause: unknown): Error => {
+          const raw = cause instanceof Error ? cause.message.trim() : '';
+          const sanitized = raw
+            .replace(
+              /\b(?:Bearer|sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,})\b/gi,
+              '<redacted>'
+            )
+            .replace(/\s+/g, ' ')
+            .slice(0, 240);
+          this.logger.warn(`${prefix} (${request.method})${sanitized ? `: ${sanitized}` : ''}`);
+          return new Error(prefix);
+        };
         // Host settings and plugins are machine-wide; the rest resolve a builtin Sorbet config first.
         const isHostSettings =
           request.method === 'sorbet/host-settings-get' ||
@@ -10534,8 +10681,8 @@ export class MessageHandler {
                 { includeLocale: request.params.includeLocale === true }
               ),
             });
-          } catch {
-            throw new Error('Sorbet host settings operation failed');
+          } catch (cause) {
+            throw formatSorbetControlFailure('Sorbet host settings operation failed', cause);
           }
         }
         const isPlugins =
@@ -10571,8 +10718,8 @@ export class MessageHandler {
               type: 'sorbet/plugins-entry-configure',
               config: await this.sorbetCredentials.configurePluginEntry(request.params, signal),
             });
-          } catch {
-            throw new Error('Sorbet plugins operation failed');
+          } catch (cause) {
+            throw formatSorbetControlFailure('Sorbet plugins operation failed', cause);
           }
         }
         if (request.method === 'sorbet/local-providers-probe') {
@@ -10584,8 +10731,8 @@ export class MessageHandler {
               type: 'sorbet/local-providers-probe',
               results: await this.sorbetCredentials.probeLocalProviders(signal),
             });
-          } catch {
-            throw new Error('Sorbet local providers probe failed');
+          } catch (cause) {
+            throw formatSorbetControlFailure('Sorbet local providers probe failed', cause);
           }
         }
         if (
@@ -10629,8 +10776,8 @@ export class MessageHandler {
             );
             this.mirrorSorbetStoreAfterWrite();
             return { type: 'sorbet/provider-endpoints-reset' };
-          } catch {
-            throw new Error('Sorbet provider endpoints operation failed');
+          } catch (cause) {
+            throw formatSorbetControlFailure('Sorbet provider endpoints operation failed', cause);
           }
         }
         if (request.method === 'sorbet/credentials-list') {
@@ -10654,8 +10801,8 @@ export class MessageHandler {
               ...(await this.sorbetCredentials.catalog(signal)),
               credentials,
             });
-          } catch {
-            throw new Error('Sorbet credentials operation failed');
+          } catch (cause) {
+            throw formatSorbetControlFailure('Sorbet credentials operation failed', cause);
           }
         }
         const configId = request.params.configId as AgentConfigId;
@@ -10734,8 +10881,8 @@ export class MessageHandler {
               signal
             ),
           });
-        } catch {
-          throw new Error('Sorbet provider operation failed');
+        } catch (cause) {
+          throw formatSorbetControlFailure('Sorbet provider operation failed', cause);
         }
       }
       case 'mcp/list-tools':
@@ -10880,39 +11027,35 @@ export class MessageHandler {
           error: result.error,
         };
       }
+      case 'session/queue-operation':
+        // This host only supports mq. Never reinterpret a versioned operation
+        // as dispatch, including after a downgrade.
+        throw new Error('method_unavailable');
       case 'session/dispatch-turn': {
-        // Mirrors the Loro Streams Machine RPC path: normalize the opaque
-        // transport-level input config, then offer the turn to the dispatch
-        // watcher (ack-then-execute; idempotent by userTurnId).
-        const inputConfig = normalizeSessionTurnInputConfig(request.params.inputConfig);
-        if (!inputConfig) {
-          return {
-            type: 'session/dispatch-turn_response' as const,
-            sessionId: request.params.sessionId,
-            userTurnId: request.params.userTurnId,
-            accepted: false,
-            disposition: 'error' as const,
-            error: 'Dispatch turn input config could not be parsed.',
-          };
+        const { sessionId, userTurnId } = request.params;
+        const input =
+          'requireHistory' in request.params
+            ? await this.readLocalDispatchInput(sessionId, userTurnId, signal)
+            : request.params;
+        const inputConfig = normalizeSessionTurnInputConfig(input?.inputConfig);
+        if (!input || !inputConfig) {
+          return dispatchReceipt(
+            request.params,
+            'error',
+            input
+              ? 'Dispatch turn input config could not be parsed.'
+              : 'The original user turn is not available in local history yet.'
+          );
         }
         const disposition = await this.sessionDispatchWatcher.offerRpcTurn({
-          sessionId: request.params.sessionId,
-          userTurnId: request.params.userTurnId,
-          userId: request.params.userId,
-          timestamp: request.params.timestamp,
-          inputOrigin: request.params.inputOrigin,
+          sessionId,
+          userTurnId,
+          userId: input.userId,
+          timestamp: input.timestamp,
+          inputOrigin: input.inputOrigin,
           inputConfig,
         });
-        return {
-          type: 'session/dispatch-turn_response' as const,
-          sessionId: request.params.sessionId,
-          userTurnId: request.params.userTurnId,
-          accepted:
-            disposition === 'accepted' ||
-            disposition === 'duplicate' ||
-            disposition === 'already-terminal',
-          disposition,
-        };
+        return dispatchReceipt(request.params, disposition);
       }
       case 'ios-simulator/agent-control': {
         const sessionId = request.params.sessionId as SessionId;
@@ -11035,6 +11178,16 @@ export class MessageHandler {
           request.params,
           options?.verifiedActorUserId ?? this.userId
         );
+      }
+      case 'machine/bot-requests': {
+        if (
+          request.ownerSessionId ||
+          request.workspaceId !== this.workspaceId ||
+          request.machineId !== this.machineId
+        ) {
+          throw new Error('Bot request scope mismatch');
+        }
+        return await this.controlBotRequests(request.params);
       }
       case 'machine/pi-extensions':
         return await this.executionService.listMachinePiExtensions(
@@ -14027,10 +14180,13 @@ export class MessageHandler {
     };
     const initialOwner = readPermissionOwner();
     const permissionAssistantEntryId = initialOwner.historyTarget?.assistantEntryId;
+    const isAskUserQuestionRequest = isAskUserQuestionPermissionRequest(request);
+    const isAsyncAskUserQuestion = isAsyncAskUserQuestionPermissionRequest(request);
     // An adapter can finish the cancelled prompt without cancelling its permission RPC.
     // A late background request belongs to the finalized entry, never to its successor.
+    // Async questions outlive their turn until answered or the agent closes.
     const permissionHold =
-      initialOwner.acpTarget?.source === 'finalized_turn'
+      initialOwner.acpTarget?.source === 'finalized_turn' || isAsyncAskUserQuestion
         ? null
         : this.executionService.capturePermissionWaitHandle(sessionId);
     const stopSignal = permissionHold?.stopSignal;
@@ -14038,7 +14194,6 @@ export class MessageHandler {
       stopSignal && agentSignal
         ? AbortSignal.any([stopSignal, agentSignal])
         : (stopSignal ?? agentSignal);
-    const isAskUserQuestionRequest = isAskUserQuestionPermissionRequest(request);
     const askUserQuestionMeta = isAskUserQuestionRequest
       ? parseAskUserQuestionPermissionMeta(request._meta)
       : null;
@@ -14466,6 +14621,8 @@ export class MessageHandler {
           this.pendingPermissionRequests.get(sessionId) === pendingRequests
         ) {
           this.pendingPermissionRequests.delete(sessionId);
+        }
+        if (!isAsyncAskUserQuestion && !this.hasBlockingPermissionRequest(sessionId)) {
           try {
             await doc.clearAwaitingUser();
           } catch (error) {
@@ -14524,7 +14681,7 @@ export class MessageHandler {
           // presence is still owned locally. Out-of-turn permission prompts
           // (background continuations) clear durable `requestPermission` back to
           // `idle` while live presence follows native work.
-          if (!this.pendingPermissionRequests.has(sessionId)) {
+          if (!isAsyncAskUserQuestion && !this.hasBlockingPermissionRequest(sessionId)) {
             const nextStatus = resolveStatusAfterPermission({
               hasActivePresence: this.hasSessionActivePresence(sessionId),
               status: currentStatus,
@@ -14666,6 +14823,7 @@ export class MessageHandler {
 
       const wait: ActiveInteraction = {
         interaction: parsed.data,
+        isAsyncElicitation: isAsyncAskUserQuestion,
         respond: async ({ outcome }) => {
           if (
             outcome.outcome === 'selected' &&
@@ -14693,28 +14851,61 @@ export class MessageHandler {
             return false;
           return resolveWithOutcome(outcome as PermissionOutcome, true, true);
         },
+        hold: () => {
+          if (resolved || signal?.aborted) return false;
+          if (timeoutId) {
+            clearTimeout(timeoutId);
+            timeoutId = null;
+          }
+          const pr = wait.interaction.toolCall.permissionRequest;
+          const stripped = stripAskUserQuestionAutoResolveMeta(
+            pr._meta as Record<string, unknown> | undefined
+          );
+          if (stripped !== pr._meta) {
+            const nextPr = { ...pr };
+            if (stripped !== undefined) {
+              nextPr._meta = stripped;
+            } else {
+              delete nextPr._meta;
+            }
+            wait.interaction = {
+              ...wait.interaction,
+              toolCall: {
+                ...wait.interaction.toolCall,
+                permissionRequest: nextPr,
+              },
+            };
+          }
+          return true;
+        },
+        cancel: async () => {
+          await resolveWithOutcome({ outcome: 'cancelled' }, true);
+        },
       };
       pendingRequests.set(requestId, wait);
       this.pendingPermissionRequests.set(sessionId, pendingRequests);
       permissionHold?.beginPermissionWait(requestId);
-      const waitingStatus = (async () => {
-        try {
-          // The durable marker rides the same meta write as the status. Status is
-          // repaired to idle by the heartbeat TTL; this is not, because an offline
-          // machine mid-question is still waiting on the user.
-          await doc.setStatus(SessionStatusFactory.requestPermission(), {
-            awaitingUserSince: getServerNow(),
-          });
-          this.setSessionActivePresencePhase(sessionId, 'requestPermission');
-          releasePermissionPresence = this.sessionActivePresence?.beginPermissionWait?.(sessionId);
-        } catch (error) {
-          this.logger.error(
-            `[${sessionId}] Failed to mark session as waiting for permission: ${formatErrorMessage(
-              error
-            )}`
-          );
-        }
-      })();
+      const waitingStatus = isAsyncAskUserQuestion
+        ? Promise.resolve()
+        : (async () => {
+            try {
+              // The durable marker rides the same meta write as the status. Status is
+              // repaired to idle by the heartbeat TTL; this is not, because an offline
+              // machine mid-question is still waiting on the user.
+              await doc.setStatus(SessionStatusFactory.requestPermission(), {
+                awaitingUserSince: getServerNow(),
+              });
+              this.setSessionActivePresencePhase(sessionId, 'requestPermission');
+              releasePermissionPresence =
+                this.sessionActivePresence?.beginPermissionWait?.(sessionId);
+            } catch (error) {
+              this.logger.error(
+                `[${sessionId}] Failed to mark session as waiting for permission: ${formatErrorMessage(
+                  error
+                )}`
+              );
+            }
+          })();
       const permissionInboxRecordPromise = notificationService
         ? notificationService.recordPermissionRequested(notificationInput)
         : Promise.resolve();
@@ -16023,7 +16214,7 @@ export class MessageHandler {
     const liveStatuses = new Map<string, SessionStatus>();
     for (const meta of sessionMetas) {
       if (meta.status?.type === 'idle') continue;
-      if (this.pendingPermissionRequests.has(meta.id)) {
+      if (this.hasBlockingPermissionRequest(meta.id)) {
         liveStatuses.set(meta.id, SessionStatusFactory.requestPermission());
         continue;
       }
@@ -16343,7 +16534,7 @@ export class MessageHandler {
       execution.hasRewriteBarrier ||
       this.operationCoordinator.hasTurnWorkForRequester(sessionId) ||
       this.hasSessionActivePresence(sessionId) ||
-      this.pendingPermissionRequests.has(sessionId) ||
+      this.hasBlockingPermissionRequest(sessionId) ||
       this.sessionDispatchWatcher.hasPendingDispatch(sessionId)
     );
   }
@@ -16357,12 +16548,12 @@ export class MessageHandler {
       hasOtherWork: (sessionId) =>
         this.operationCoordinator.hasPendingWorkForRequester(sessionId) ||
         this.hasSessionActivePresence(sessionId) ||
-        this.pendingPermissionRequests.has(sessionId) ||
+        this.hasBlockingPermissionRequest(sessionId) ||
         this.sessionDispatchWatcher.hasPendingDispatch(sessionId),
       hasOtherWorkExcluding: (sessionId, turnId) =>
         this.operationCoordinator.hasPendingWorkForRequester(sessionId) ||
         this.hasSessionActivePresence(sessionId) ||
-        this.pendingPermissionRequests.has(sessionId) ||
+        this.hasBlockingPermissionRequest(sessionId) ||
         this.sessionDispatchWatcher.hasPendingDispatchOtherThan(sessionId, turnId),
       hasGoal: (sessionId) => this.hasActiveGoal(sessionId),
       nativeActivity: (sessionId) => {

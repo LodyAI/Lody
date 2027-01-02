@@ -64,6 +64,31 @@ describe('user message Markdown', () => {
     expect(html).not.toContain('0');
   });
 
+  it('ends an explicit quote before the next question and preserves literal comparisons and code', () => {
+    const root = document.createElement('div');
+    root.innerHTML = renderUserMessage(
+      [
+        '> **Latency**',
+        '> How high?',
+        'Which runs?',
+        '',
+        '>= 2 seconds',
+        '',
+        '~~~',
+        '> output',
+        '~~~',
+      ].join('\n')
+    );
+
+    expect(root.querySelectorAll('blockquote')).toHaveLength(1);
+    const quote = root.querySelector('blockquote');
+    expect(quote?.querySelector('strong')?.textContent).toBe('Latency');
+    expect(quote?.textContent).toContain('How high?');
+    expect(quote?.nextElementSibling?.textContent).toBe('Which runs?');
+    expect(root.textContent).toContain('>= 2 seconds');
+    expect(root.querySelector('pre code')?.textContent).toBe('> output\n');
+  });
+
   it('does not leave a link clickable when its URL is cut by the collapsed message preview', () => {
     const html = renderUserMessage('Read https://example.com/path-that-continues', undefined, true);
 

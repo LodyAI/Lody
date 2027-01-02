@@ -620,4 +620,70 @@ describe('ACP error classification', () => {
     ).toBe(false);
     expect(isAcpInitialSessionConfigRejection(new Error('socket closed'))).toBe(false);
   });
+
+  it('classifies HTTP 401 invalid API key failures as acp_auth_required and keeps Sorbet model_error processes alive', () => {
+    for (const details of [
+      '401 Incorrect API key provided: sk-test.',
+      '401 {"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}',
+      'Invalid API key',
+    ]) {
+      const parsed = parseACPError({
+        code: ACP_ERROR_CODES.INTERNAL_ERROR,
+        message: 'Internal error',
+        data: { code: 'model_error', details },
+      });
+      if (!parsed) throw new Error('expected ACP error to parse');
+      expect(isAuthenticationRequiredACPError(parsed)).toBe(true);
+      expect(mapACPErrorToFailureReason(parsed)).toBe('acp_auth_required');
+      expect(shouldTerminateOnACPError(parsed, 'acp_auth_required')).toBe(false);
+    }
+  });
+
+  it('classifies Sorbet structured rate_limit and model_error failures without terminating the daemon', () => {
+    const quotaRateLimit = parseACPError({
+      code: ACP_ERROR_CODES.INTERNAL_ERROR,
+      message: 'Too Many Requests',
+      data: {
+        code: 'model_error',
+        errorKind: 'rate_limit',
+        resetsAtEpochSeconds: 1_900_000_500,
+      },
+    });
+    const transientRateLimit = parseACPError({
+      code: ACP_ERROR_CODES.INTERNAL_ERROR,
+      message: 'Too Many Requests',
+      data: {
+        code: 'model_error',
+        errorKind: 'rate_limit',
+      },
+    });
+    const upstream503 = parseACPError({
+      code: ACP_ERROR_CODES.INTERNAL_ERROR,
+      message: '503 Service Unavailable',
+      data: { code: 'model_error' },
+    });
+    const model400 = parseACPError({
+      code: ACP_ERROR_CODES.INTERNAL_ERROR,
+      message: '400 invalid tool schema',
+      data: { code: 'model_error' },
+    });
+    if (!quotaRateLimit || !transientRateLimit || !upstream503 || !model400) {
+      throw new Error('expected ACP errors to parse');
+    }
+
+    expect(mapACPErrorToFailureReason(quotaRateLimit)).toBe('acp_quota_exhausted');
+    expect(extractCapacityResetAt(quotaRateLimit)).toBe(
+      new Date(1_900_000_500 * 1000).toISOString()
+    );
+    expect(shouldTerminateOnACPError(quotaRateLimit, 'acp_quota_exhausted')).toBe(false);
+
+    expect(mapACPErrorToFailureReason(transientRateLimit)).toBe('acp_provider_overloaded');
+    expect(shouldTerminateOnACPError(transientRateLimit, 'acp_provider_overloaded')).toBe(false);
+
+    expect(mapACPErrorToFailureReason(upstream503)).toBe('acp_upstream_api_error');
+    expect(shouldTerminateOnACPError(upstream503, 'acp_upstream_api_error')).toBe(false);
+
+    expect(mapACPErrorToFailureReason(model400)).toBe('acp_internal_error');
+    expect(shouldTerminateOnACPError(model400, 'acp_internal_error')).toBe(false);
+  });
 });

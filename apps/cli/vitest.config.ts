@@ -21,6 +21,8 @@ const isolatedFiles = new Set([
   'src/mcp/daemon-session-tools.test.ts',
   'src/session/roost-native-repo-adapter.test.ts',
   'tests/cli-platform.test.ts',
+  // The status client caches discovery for the lifetime of the CLI process.
+  'tests/local-ipc-socket-server.test.ts',
   'tests/local-platform-zero-cloud.test.ts',
   'tests/loro-doc-unload-data-plane-integration.test.ts',
   'tests/native-workspace-meta-daemon.test.ts',

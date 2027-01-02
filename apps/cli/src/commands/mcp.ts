@@ -5,9 +5,9 @@ import { isDeepStrictEqual } from 'node:util';
 import { v4 as uuidV4 } from 'uuid';
 import {
   ENV_VAR_NAME_PATTERN,
-  OFFICIAL_MCP_TEMPLATES,
   createMcpServerFromOfficialTemplate,
   getOfficialMcpTemplate,
+  getOfficialMcpTemplates,
   groupWorkspaceMcpServersByOfficialTemplate,
   getServerNow,
   type McpConnectionSpec,
@@ -435,7 +435,7 @@ const catalogCommand = addCommonOptions(
 ).action(async (options: McpCommandOptions) => {
   await withMcpCatalog(options, async ({ workspaceId, servers }) => {
     const groups = groupWorkspaceMcpServersByOfficialTemplate(servers);
-    const rows = OFFICIAL_MCP_TEMPLATES.map((template) => {
+    const rows = getOfficialMcpTemplates().map((template) => {
       const added = groups.get(template.id) ?? [];
       return {
         id: template.id,

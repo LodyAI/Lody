@@ -26,6 +26,8 @@ export type AskUserQuestionPermissionMeta = {
   questions: AskUserQuestion[];
   /** Absolute server-aligned time when the provider will continue without an answer. */
   autoResolveAt?: number;
+  /** Non-blocking question that remains answerable across normal turn completion. */
+  delivery?: 'async';
 };
 
 export type AskUserQuestionAnswerValue = LodyElicitationAnswer;
@@ -64,24 +66,107 @@ export const getLodyElicitationMeta = (meta: unknown): Record<string, unknown> |
   return isRecord(elicitation) && elicitation.version === 1 ? elicitation : null;
 };
 
+export function isAsyncAskUserQuestionPermissionMeta(meta: unknown): boolean {
+  return getCodexMeta(meta)?.delivery === 'async';
+}
+
+export function isAsyncAskUserQuestionPermissionRequest(
+  request: RequestPermissionRequest
+): boolean {
+  return isAsyncAskUserQuestionPermissionMeta((request as { _meta?: unknown })._meta);
+}
+
+/**
+ * Return a shallow-cloned permission `_meta` with all provider auto-resolve
+ * deadline fields removed, or the original reference when none are present.
+ */
+export function stripAskUserQuestionAutoResolveMeta(
+  meta: Record<string, unknown> | undefined
+): Record<string, unknown> | undefined {
+  if (!meta) return undefined;
+  let changed = false;
+  let next = meta;
+  const ensureCloned = () => {
+    if (!changed) {
+      next = { ...meta };
+      changed = true;
+    }
+  };
+  const stripKeys = (
+    container: Record<string, unknown>,
+    keys: readonly string[]
+  ): Record<string, unknown> => {
+    let containerChanged = false;
+    let cloned = container;
+    for (const key of keys) {
+      if (Object.hasOwn(cloned, key)) {
+        if (!containerChanged) {
+          cloned = { ...container };
+          containerChanged = true;
+        }
+        delete cloned[key];
+      }
+    }
+    return containerChanged ? cloned : container;
+  };
+  const deadlineKeys = [
+    'autoResolveAtEpochSeconds',
+    'autoResolveAt',
+    'autoResolveAfterSeconds',
+  ] as const;
+
+  const lody = getLodyMeta(next);
+  if (lody && isRecord(lody.elicitation)) {
+    const stripped = stripKeys(lody.elicitation, deadlineKeys);
+    if (stripped !== lody.elicitation) {
+      ensureCloned();
+      next.lody = { ...lody, elicitation: stripped };
+    }
+  }
+  const v2Elic = next['ai.lody/elicitation'];
+  if (isRecord(v2Elic)) {
+    const stripped = stripKeys(v2Elic, deadlineKeys);
+    if (stripped !== v2Elic) {
+      ensureCloned();
+      next['ai.lody/elicitation'] = stripped;
+    }
+  }
+  const codex = getCodexMeta(next);
+  if (codex && isRecord(codex.requestUserInput)) {
+    const stripped = stripKeys(codex.requestUserInput, deadlineKeys);
+    if (stripped !== codex.requestUserInput) {
+      ensureCloned();
+      next.codex = { ...codex, requestUserInput: stripped };
+    }
+  }
+  return changed ? next : meta;
+}
+
 export function parseAskUserQuestionPermissionMeta(
   meta: unknown
 ): AskUserQuestionPermissionMeta | null {
+  const withDelivery = (
+    parsed: AskUserQuestionPermissionMeta | null
+  ): AskUserQuestionPermissionMeta | null =>
+    parsed && isAsyncAskUserQuestionPermissionMeta(meta)
+      ? { ...parsed, delivery: 'async' }
+      : parsed;
+
   const lody = getLodyMeta(meta);
   if (lody) {
     const parsed = parseLodyElicitationPermissionMeta(lody);
-    if (parsed) return parsed;
+    if (parsed) return withDelivery(parsed);
     if (isRecord(lody.elicitation) && lody.elicitation.version === 1) return null;
   }
 
   const claudeCode = getClaudeCodeMeta(meta);
   if (claudeCode) {
-    return parseClaudeAskUserQuestionPermissionMeta(claudeCode);
+    return withDelivery(parseClaudeAskUserQuestionPermissionMeta(claudeCode));
   }
 
   const codex = getCodexMeta(meta);
   if (codex) {
-    return parseCodexRequestUserInputPermissionMeta(codex);
+    return withDelivery(parseCodexRequestUserInputPermissionMeta(codex));
   }
 
   return null;
@@ -496,6 +581,8 @@ export type AskUserQuestionElicitation = {
   /** Native agy also uses private IDs, but custom answers omit the selected field. */
   antigravityFields?: ElicitationChoiceField[];
   autoResolutionMs?: number | null;
+  /** Non-blocking question that remains answerable across normal turn completion. */
+  delivery?: 'async';
 };
 
 type EnumOptionLike = {
@@ -874,15 +961,19 @@ export function parseAskUserQuestionElicitationRequest(
 
   if (questions.length === 0) return null;
 
+  const isAsync = isAsyncAskUserQuestionPermissionMeta(request._meta);
+
   return {
     meta: {
       source: isLodyForm ? 'lody' : 'claude',
       version: 1,
       allowCustomAnswer,
       questions,
+      ...(isAsync ? { delivery: 'async' as const } : {}),
     },
     fieldKeys,
     ...(isLodyForm ? { customFieldKeys } : {}),
+    ...(isAsync ? { delivery: 'async' as const } : {}),
     ...(isLodyForm &&
     (typeof requestMeta?.autoResolveAfterSeconds === 'number' ||
       requestMeta?.autoResolveAfterSeconds === null)

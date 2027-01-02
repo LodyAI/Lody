@@ -11,7 +11,7 @@ The Settings nav had grown to 19 entries in three groups: Personal, Workspace (1
 entries mixing administration, machines, agent configuration, reports and
 inventories) and Other. The owner asked for fewer entries, progressive exposure of
 complexity in the manner of Linear, and search in the manner of VS Code. The nav is
-now an untitled top (account entry, Preferences), Workspace (General, Members,
+now Personal (account entry row, Preferences), Workspace (General, Members,
 Machines, Projects), Agent (AI Providers, Lody Agent behind its beta, MCP, Roles,
 Prompts, Memory), Usage & billing (AI Usage, Billing) and an untitled About.
 Keyboard shortcuts, GitHub connection, Shared links and Import & export are
@@ -28,6 +28,14 @@ and a "no Provider configured" dot are separate follow-up changes.
   workspace are frequent. A blanket "shared with the workspace" label on the Agent
   group was also rejected: Machines, Roles and Prompts can each be private, so the
   sharing state is shown per record instead.
+- **The personal group has a heading, and the account entry is a nav row.** Account
+  and Preferences are sibling pages: with the top group untitled, the avatar+name
+  account entry read as a profile header and Preferences, directly below it, as
+  its child. Desktop heads the group "Personal" and ends the account row with a
+  chevron (the mobile account card already had one); the mobile list keeps no
+  heading because its account card stands above the sections. Reordering alone
+  would not fix the reading: the account row would sit between Preferences and
+  the Workspace heading, appearing to belong to Workspace.
 - **No "Other" group.** The owner proposed putting About, AI Usage and Billing
   under "Other". The research below found no product with a catch-all settings
   group; leftovers get named groups. Billing and usage stay together as "Usage &

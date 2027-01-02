@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { FolderPlus } from 'lucide-react';
 import { Button } from '@lody/ui/button';
-import { Input } from '@lody/ui/input';
+import { Input, type InputProps } from '@lody/ui/input';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text } from '@lody/ui/tokens/scales.stylex';
 import { Spinner } from '@/ui/spinner';
@@ -63,7 +63,39 @@ export function RemoteDirectoryNewFolderAction({
   );
 }
 
-/** Shows the creation form only after the user invokes the compact action. */
+/** The name being typed: Escape leaves it, and a failed creation keeps the text. */
+export function NewFolderNameInput({
+  controller: c,
+  errorId,
+  ...rest
+}: {
+  controller: RemoteDirectoryPickerController;
+  errorId: string;
+} & Pick<InputProps, 'size' | 'controlHeight' | 'xstyle'>) {
+  const { t } = useTranslation();
+  return (
+    <Input
+      {...rest}
+      value={c.folderName}
+      onChange={(event) => c.setFolderName(event.target.value)}
+      onKeyDown={(event) => {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          event.stopPropagation();
+          c.cancelNewFolder();
+        }
+      }}
+      placeholder={t('localProjects.add.folderName', 'Folder name')}
+      aria-label={t('localProjects.add.folderName', 'Folder name')}
+      aria-invalid={!!c.createError}
+      aria-describedby={c.createError ? errorId : undefined}
+      autoFocus
+      disabled={c.creating}
+    />
+  );
+}
+
+/** Mobile's creation form, shown only after the user invokes the compact action. */
 export function RemoteDirectoryNewFolderControl({
   controller: c,
 }: {
@@ -88,25 +120,10 @@ export function RemoteDirectoryNewFolderControl({
         }}
       >
         <div {...stylex.props(styles.input)}>
-          <Input
-            value={c.folderName}
-            onChange={(event) => c.setFolderName(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'Escape') {
-                event.preventDefault();
-                event.stopPropagation();
-                c.cancelNewFolder();
-              }
-            }}
-            placeholder={t('localProjects.add.folderName', 'Folder name')}
-            aria-label={t('localProjects.add.folderName', 'Folder name')}
-            aria-invalid={!!c.createError}
-            aria-describedby={c.createError ? errorId : undefined}
-            autoFocus
-            disabled={c.creating}
-          />
+          <NewFolderNameInput controller={c} errorId={errorId} />
         </div>
-        <Button type="button" variant="secondary" onClick={c.cancelNewFolder} disabled={c.creating}>
+        {/* No outer edge, which would stand it taller than the field and Create. */}
+        <Button type="button" variant="ghost" onClick={c.cancelNewFolder} disabled={c.creating}>
           {t('common.cancel', 'Cancel')}
         </Button>
         <Button type="submit" disabled={!c.canCreateFolder || !c.folderName.trim()}>

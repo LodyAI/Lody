@@ -17,6 +17,8 @@ const styles = stylex.create({
    */
   railRow: { justifyContent: { default: null, [NAV_RAIL]: 'center' } },
   railLabel: { display: { default: null, [NAV_RAIL]: 'none' } },
+  /** The rail is icons only; a chevron beside a hidden label has nothing to lead from. */
+  railChevron: { display: { default: null, [NAV_RAIL]: 'none' } },
   /**
    * On mobile the entry is a card of its own above the settings list, and the
    * whole card is the row a person opens. It restates the card's fill under
@@ -142,6 +144,7 @@ export function SettingsAccountEntry({
         <UserAvatar user={user} size="medium" />
       </span>
       <span {...stylex.props(surface.listRowLabel, styles.railLabel)}>{name}</span>
+      <ChevronRight {...stylex.props(styles.chevron, styles.railChevron)} aria-hidden="true" />
     </button>
   );
 }

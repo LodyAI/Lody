@@ -417,6 +417,9 @@ pub enum KernelEvent {
         selected_option_id: Option<String>,
         cancelled: bool,
     },
+    HoldPendingPermission {
+        request_id: String,
+    },
     RequestSteer {
         invocation: FrozenTurnInvocation,
     },
@@ -1685,6 +1688,13 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
                 actions.push(KernelAction::PublishRunningPresence {
                     reason: PresencePublishReason::WaitingPermission,
                 });
+            }
+        }
+        KernelEvent::HoldPendingPermission { request_id } => {
+            if let SessionPhase::Running(running) = &mut state.phase
+                && let Some(req) = running.pending_permissions.get_mut(&request_id)
+            {
+                req.deadline_ms = None;
             }
         }
         KernelEvent::UserRepliedPermission {

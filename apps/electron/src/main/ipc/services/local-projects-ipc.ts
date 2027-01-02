@@ -343,11 +343,11 @@ export class LocalProjectsIpc extends ProductWindowIpcService {
   }
 
   @IpcMethod()
-  async selectDirectory() {
+  async selectDirectory(optionsArg?: { defaultPath?: string }) {
     const mainWindow = BrowserWindow.fromWebContents(getIpcContext().event.sender)
     const options: OpenDialogOptions = {
-      defaultPath: app.getPath('home'),
-      properties: ['openDirectory']
+      defaultPath: optionsArg?.defaultPath || app.getPath('home'),
+      properties: ['openDirectory', 'createDirectory']
     }
     const result =
       mainWindow && !mainWindow.isDestroyed()

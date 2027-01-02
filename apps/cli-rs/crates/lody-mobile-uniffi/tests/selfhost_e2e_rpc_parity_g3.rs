@@ -15,6 +15,10 @@
 //! `LODY_SCRIPTED_ACP_BIN` select prebuilt binaries.
 #![allow(clippy::disallowed_methods)]
 
+#[path = "support/selfhost.rs"]
+mod selfhost;
+use selfhost::{call, command, must, saved_config, send_turn, session_raw};
+
 use lody_mobile_uniffi::{
     MobileAuthBridge, MobileClientError, MobileClientEvent, MobileEventListener,
     MobileKekCustodyBridge, MobileLodyClient, MobileProductionConfig,
@@ -249,34 +253,6 @@ impl Checks {
             eprintln!("[rpc-parity-g3] BLOCKED (daemon) {label}: {detail}");
         }
     }
-}
-
-fn call(client: &MobileLodyClient, method: &str, params: Value) -> Result<Value, String> {
-    client
-        .runtime_call(method.into(), params.to_string())
-        .map(|raw| serde_json::from_str(&raw).expect("reply json"))
-        .map_err(|e| format!("{e:?}"))
-}
-
-fn must(client: &MobileLodyClient, method: &str, params: Value) -> Value {
-    call(client, method, params).unwrap_or_else(|e| panic!("{method} failed: {e}"))
-}
-
-fn command(client: &MobileLodyClient, cmd: Value) -> Result<Value, String> {
-    let raw = client
-        .execute_json(json!({ "schemaVersion": 1, "command": cmd }).to_string())
-        .map_err(|e| format!("{e:?}"))?;
-    Ok(serde_json::from_str::<Value>(&raw).expect("command reply")["reply"]["data"].clone())
-}
-
-/// The raw session document exactly as persisted in the Repo.
-fn session_raw(client: &MobileLodyClient, ws: &str, sid: &str) -> Value {
-    command(
-        client,
-        json!({ "domain": "session", "action": "get", "workspace_id": ws,
-                "session_id": sid, "payload": {} }),
-    )
-    .unwrap_or_else(|e| panic!("session get {sid}: {e}"))
 }
 
 /// `(entryId, itemId, meta)` of the notice entry `entry_id`, with the itemId the
@@ -811,13 +787,13 @@ fn rpc_parity_g3_journey() {
     if let Some(target) = proposed_schedule {
         let edit = json!({ "action": "propose_edit", "arguments": { "requestId": "g3edit1",
             "scheduleId": target, "title": "Edited digest", "prompt": "Collect merged PRs" } });
-        must(
+        send_turn(
             &client,
-            "sendTurn",
             json!({ "sessionId": sid_prop, "machineId": machine,
                     "id": "0a1b2c3d-4e5f-4a6b-8c7d-8e9f0a1b2c31",
                     "text": format!("[SCRIPTED:MCP_CALL:lody:lody_schedule:{edit}]") }),
-        );
+        )
+        .expect("submit the schedule edit");
         let card =
             events.try_wait(|| notice(&client, &ws, sid_prop, "schedule-edit-proposal-g3edit1"));
         checks.check(
@@ -857,13 +833,13 @@ fn rpc_parity_g3_journey() {
     let role_cmd = json!({ "action": "create", "arguments": { "requestId": "g3role1",
         "name": "G3 Proposed Role", "description": "From a proposal",
         "promptPrefix": "Be terse.", "machineId": machine, "agentConfigId": agent } });
-    must(
+    send_turn(
         &client,
-        "sendTurn",
         json!({ "sessionId": sid_prop, "machineId": machine,
                 "id": "0a1b2c3d-4e5f-4a6b-8c7d-8e9f0a1b2c32",
                 "text": format!("[SCRIPTED:MCP_CALL:lody:lody_agent_role:{role_cmd}]") }),
-    );
+    )
+    .expect("submit the proposed Role");
     let card = events.try_wait(|| notice(&client, &ws, sid_prop, "agent-role-proposal-g3role1"));
     checks.check(
         "the daemon publishes an Agent Role proposal notice",
@@ -950,27 +926,16 @@ fn rpc_parity_g3_journey() {
     );
     must(&client, "openSession", json!({ "sessionId": sid_mcp }));
     let turn_id = "0a1b2c3d-4e5f-4a6b-8c7d-8e9f0a1b2c33";
-    let sent = call(
+    let sent = send_turn(
         &client,
-        "sendTurn",
         json!({ "sessionId": sid_mcp, "machineId": machine, "id": turn_id, "text": "hi" }),
     );
     let selected = events.try_wait(|| {
         let raw = session_raw(&client, &ws, sid_mcp);
-        raw["doc"]["history"]
+        saved_config(&raw, turn_id)?["mcpServerIds"]
             .as_array()
-            .into_iter()
-            .flatten()
-            .chain(raw["doc"]["mq"].as_array().into_iter().flatten())
-            .find(|e| e["id"] == turn_id || e["userTurnId"] == turn_id)
-            .map(|e| {
-                e["inputConfig"]["mcpServerIds"]
-                    .as_array()
-                    .or_else(|| e["acpSessionConfig"]["mcpServerIds"].as_array())
-                    .cloned()
-                    .unwrap_or_default()
-            })
             .filter(|ids| !ids.is_empty())
+            .cloned()
     });
     checks.check(
         "sendTurn without mcpServerIds selects the project's default MCP servers",

@@ -99,6 +99,7 @@ import { MarkdownFileResources } from '../ai-gui/markdown-file-image';
 import { SessionLinkProvider } from '../ai-gui/session-link-context';
 import { isSvgPath } from '@/lib/image-file-preview';
 import { isPdfFilePath } from '@/lib/pdf-file-preview';
+import { getMediaMimeTypeForPath } from '@/lib/video-file-preview';
 import { logCodeCollabDebug } from '@/lib/code-collab-debug';
 import {
   decideCodeCollabLiveTextUpdate,
@@ -613,7 +614,7 @@ function SessionFileContentViewImpl({
   endLine,
   focusRequestSeq,
   htmlPreviewRequestSeq,
-  defaultHtmlPreview = false,
+  defaultHtmlPreview = true,
   defaultReadOnly = false,
   saveRequestSeq,
   copyMarkdownRequestSeq,
@@ -787,9 +788,9 @@ function SessionFileContentViewImpl({
   const [markdownRenderMode, setMarkdownRenderMode] = useState<'rendered' | 'code'>('rendered');
   const [csvRenderMode, setCsvRenderMode] = useState<'rendered' | 'code'>('rendered');
   const [htmlRenderMode, setHtmlRenderMode] = useState<'rendered' | 'code'>(
-    defaultHtmlPreview ? 'rendered' : 'code'
+    defaultHtmlPreview || htmlPreviewRequestSeq !== undefined ? 'rendered' : 'code'
   );
-  const handledHtmlPreviewRequestSeqRef = useRef<number | undefined>(undefined);
+  const handledHtmlPreviewRequestSeqRef = useRef<number | undefined>(htmlPreviewRequestSeq);
   const [htmlAnnotationEnabled, setHtmlAnnotationEnabled] = useState(false);
   const [htmlAnnotationAvailable, setHtmlAnnotationAvailable] = useState(false);
   const [htmlPreviewLoading, setHtmlPreviewLoading] = useState(false);
@@ -1889,7 +1890,11 @@ function SessionFileContentViewImpl({
       </SessionLinkProvider>
     </div>
   ) : isSvgTextFile && data.status === 'ready' && data.snapshot.kind === 'text' ? (
-    <SessionFileImagePreview path={normalizedPath} svgText={data.snapshot.text} />
+    <SessionFileImagePreview
+      path={normalizedPath}
+      svgText={data.snapshot.text}
+      onAddSelectionToChat={onAddSelectionToChat}
+    />
   ) : null;
   const fileContentRenderBranch = showProviderConnecting
     ? 'provider-connecting'
@@ -2064,6 +2069,8 @@ function SessionFileContentViewImpl({
           onNavigationRequest={handleHtmlNavigationRequest}
           onAddVisualAnnotationToChat={onAddVisualAnnotationToChat}
           onToggleVisualAnnotationInChat={onToggleVisualAnnotationInChat}
+          onAddSelectionToChat={onAddSelectionToChat}
+          onCloseAnnotation={() => setHtmlAnnotationEnabled(false)}
         />
         {htmlPreviewLoading ? (
           <div {...stylex.props(styles.previewLoading)}>
@@ -2216,8 +2223,9 @@ function SessionFileContentViewImpl({
     }
   }
 
-  // PDF and Office own their scrollports and need a definite height; the outer
-  // ScrollArea content wrapper sizes itself from its children instead.
+  // PDF, Office, and media previews own their layout and need a definite height
+  // (so PDF/Office scrollports and bottom-pinned video controls stay inside the
+  // pane); the outer ScrollArea content wrapper sizes itself from its children.
   const popupWindow = usePopupWindow();
   const scrollViewportRef = useRef<HTMLDivElement | null>(null);
   const restoredScrollKeyRef = useRef<string | null>(null);
@@ -2226,7 +2234,10 @@ function SessionFileContentViewImpl({
     (isTextFileReady && !showSvgRendered && !showMarkdownRendered) ||
     (data.status === 'ready' &&
       data.snapshot.kind === 'binary' &&
-      (isPdfFilePath(normalizedPath) || getOfficePreviewKind(normalizedPath) !== null));
+      (isPdfFilePath(normalizedPath) ||
+        getOfficePreviewKind(normalizedPath) !== null ||
+        (getMediaMimeTypeForPath(normalizedPath) !== undefined &&
+          (data.snapshot.url !== undefined || data.snapshot.bytes !== undefined))));
 
   useEffect(() => {
     if (bodyUsesNativeScrolling || data.status !== 'ready' || !effectiveWorkspaceId) {

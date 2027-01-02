@@ -37,6 +37,7 @@ Lody 的 **iOS** 与 **Android** 客户端现已全面升级为 **100% 原生应
 - **会话标签页、Fork 与中途切换 Agent：** 在会话内切换、左滑关闭与恢复**标签页（Tabs）**；点击输入框的 Agent 图标即可在同一台机器上中途切换其他 Provider；支持将任意回复 **Fork** 到新标签页或独立 Git Worktree（不支持原生 Fork 时可**复制上下文为 Markdown**）。
 - **后续提示建议与消息引用：** 一键套用输入框中的灰字后续建议（**Prompt suggestions**），或选中任意 Agent 回复中的文本点击**引用（Quote）**附带你的批注继续追问。
 - **排队消息管理面板：** Agent 仍在运行时可提前把后续指令排入队列，在输入框上方的折叠队列面板中支持**立即介入（Steer / Send now）**、回到主输入框**就地编辑**、调整顺序或删除。
+- 消息显示**发送失败**时，点按原消息即可重试。如果 iOS 上的 Steer 还没确认，可先选**核实投递结果**。iOS 的**另发一条**和 Android 恢复队列编辑时的**作为新消息发送**都会新建一条消息，原消息仍有可能送达。
 - **批复权限与回答提问：** 随时通过原生弹窗响应命令审批与 Agent 提问，不让后台任务干等。
 
 在 macOS、Windows 和 Linux 上并行运行多条 Git 分支，并希望从 iOS 或 Android 随时解除阻塞？请看[支持手机控制的 Conductor 替代方案：用 Git Worktree 并行运行 Coding Agent](/zh/blog/guides/mobile-conductor-alternative/)。

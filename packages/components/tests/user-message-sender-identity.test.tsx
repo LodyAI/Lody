@@ -38,11 +38,7 @@ vi.mock('../src/lib/bot-flock-rooms', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/lib/bot-flock-rooms')>();
   return {
     ...actual,
-    peekBotAvatarsRoom: () => testBotAvatars,
-    acquireBotAvatarsRoom: (_runtime: unknown, _listener: unknown) => ({
-      snapshot: testBotAvatars,
-      release: () => {},
-    }),
+    botAvatarsRoom: () => ({ subscribe: () => () => {}, getSnapshot: () => testBotAvatars }),
   };
 });
 

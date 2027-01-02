@@ -55,6 +55,16 @@ pub(super) struct ForkAcpState {
     /// Every prompt as `(ACP session id, text)`.
     pub(super) prompts: Mutex<Vec<(String, String)>>,
     pub(super) terminated: Mutex<Vec<String>>,
+    pub(super) held_events:
+        Mutex<Option<tokio::sync::mpsc::UnboundedSender<Arc<dyn AcpEventSink>>>>,
+    pub(super) steers: Mutex<Vec<String>>,
+    pub(super) steer_result: Mutex<Option<SteerVerdict>>,
+    pub(super) steer_gate: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            std::sync::mpsc::Receiver<()>,
+        )>,
+    >,
     /// While set, a prompt is accepted and never finishes.
     pub(super) hold_prompts: std::sync::atomic::AtomicBool,
     pub(super) fail_forks: std::sync::atomic::AtomicBool,
@@ -85,6 +95,9 @@ impl AcpSessionPort for ForkAcpSession {
             .expect("prompts")
             .push((self.acp_sid.clone(), prompt.to_string()));
         if self.state.hold_prompts.load(Ordering::SeqCst) {
+            if let Some(tx) = self.state.held_events.lock().unwrap().as_ref() {
+                assert!(tx.send(Arc::clone(&self.sink)).is_ok());
+            }
             return Ok(());
         }
         if let Some((request_id, tool_call_id)) = self
@@ -120,8 +133,20 @@ impl AcpSessionPort for ForkAcpSession {
         });
         Ok(())
     }
-    fn steer(&self, _prompt: &str) -> PortResult<SteerVerdict> {
-        Ok(SteerVerdict::Applied)
+    fn steer(&self, prompt: &str) -> PortResult<SteerVerdict> {
+        self.state.steers.lock().unwrap().push(prompt.into());
+        let gate = self.state.steer_gate.lock().unwrap().take();
+        if let Some((started, release)) = gate {
+            assert!(started.send(()).is_ok());
+            assert!(release.recv().is_ok());
+        }
+        Ok(self
+            .state
+            .steer_result
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or(SteerVerdict::Applied))
     }
     fn reply_permission(&self, decision: &PermissionDecision) -> PortResult<()> {
         self.state
@@ -259,7 +284,7 @@ fn init_repo(dir: &Path) {
 }
 
 pub(super) struct Fixture {
-    _temp: tempfile::TempDir,
+    _temp: Option<tempfile::TempDir>,
     pub(super) hub: Arc<LoroEngineHub>,
     pub(super) runtime: DaemonRuntime,
     pub(super) acp: Arc<ForkAcpState>,
@@ -279,13 +304,22 @@ impl Fixture {
 
     fn build(use_sqlite_inbox: bool) -> Self {
         let temp = tempfile::tempdir().expect("tempdir");
-        let data_dir = temp.path().join("data");
-        let repos_root = temp.path().join("repos");
-        let repo_root = temp.path().join("project");
-        let home = temp.path().join("home");
+        let mut fx = Self::open_at(temp.path(), use_sqlite_inbox);
+        fx._temp = Some(temp);
+        fx
+    }
+
+    /// Reopen the same engine and Inbox after the previous process exited.
+    pub(super) fn open_at(root: &Path, use_sqlite_inbox: bool) -> Self {
+        let data_dir = root.join("data");
+        let repos_root = root.join("repos");
+        let repo_root = root.join("project");
+        let home = root.join("home");
         std::fs::create_dir_all(&data_dir).expect("data");
         std::fs::create_dir_all(&home).expect("home");
-        init_repo(&repo_root);
+        if !repo_root.exists() {
+            init_repo(&repo_root);
+        }
         let hub = LoroEngineHub::open_dir(data_dir.join("engine"), MachineId(MID.to_string()))
             .expect("hub");
         let project = FlockProjectStore::local(Arc::clone(&hub))
@@ -337,7 +371,7 @@ impl Fixture {
         .with_data_dir(data_dir)
         .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
         Self {
-            _temp: temp,
+            _temp: None,
             hub,
             runtime,
             acp,

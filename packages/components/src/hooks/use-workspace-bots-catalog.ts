@@ -1,9 +1,11 @@
 import {
+  canManageWorkspaceBot,
   findPrimaryWorkspaceBot,
   findWorkspaceBotBySessionId,
   listAccessibleWorkspaceBots,
   listSharedSpecialistWorkspaceBots,
   listSpecialistWorkspaceBots,
+  mergeBotCollabRequests,
   readSessionBotId,
   toBotProfile,
   type BotAvatarRow,
@@ -16,24 +18,47 @@ import {
   type WorkspaceBot,
 } from '@lody/shared';
 import { useAtomValue } from 'jotai';
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { activeWorkspaceRuntimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
+import { useCallback, useMemo, useSyncExternalStore } from 'react';
+import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { useWorkspaceCatalogSelector } from '@/hooks/use-workspace-catalog';
 import {
-  acquireBotAvatarsRoom,
-  acquireBotRequestsRoom,
-  acquireBotWorkItemsRoom,
+  botAvatarsRoom,
+  botCollabHistoryRoom,
+  botRequestsRoom,
+  botWorkItemsRoom,
   EMPTY_BOT_AVATAR_ROWS,
+  EMPTY_BOT_REQUESTS,
   EMPTY_BOT_REQUESTS_BY_BOT,
   EMPTY_BOT_WORK_ITEMS,
-  peekBotAvatarsRoom,
-  peekBotRequestsRoom,
-  peekBotWorkItemsRoom,
+  type BotRoom,
 } from '@/lib/bot-flock-rooms';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { writeWorkspaceBot, writeWorkspaceBotWorkItem } from '@/lib/workspace-catalog-write';
 
-const EMPTY_BOT_REQUESTS: Readonly<Record<string, BotCollabRequestDoc>> = Object.freeze({});
+const subscribeToNothing = () => () => {};
+
+/** Opens `room` while mounted. `null` opens nothing; pass a memoized room. */
+function useBotRoom<T>(room: BotRoom<T> | null, empty: T): T {
+  const getSnapshot = () => (room ? room.getSnapshot() : empty);
+  // Messages are also rendered statically, which reads the second snapshot.
+  return useSyncExternalStore(room?.subscribe ?? subscribeToNothing, getSnapshot, getSnapshot);
+}
+
+/** Whether `sessionId` is the current user's own Primary Bot conversation. */
+export function isOwnPrimaryBotSession(
+  bot: WorkspaceBot | null | undefined,
+  sessionId: string | null | undefined,
+  currentUserId: string | null | undefined
+): boolean {
+  return Boolean(
+    bot &&
+    bot.kind === 'primary' &&
+    sessionId &&
+    sessionId === bot.activeSessionId &&
+    currentUserId &&
+    canManageWorkspaceBot(bot, currentUserId)
+  );
+}
 
 /** Resolves a Bot's custom avatar data URL from the lazy `{workspaceId}:ba` room map, matching `avatarRev`. */
 export function resolveBotAvatarUrl(
@@ -53,36 +78,11 @@ export function resolveBotAvatarUrl(
  */
 export function useWorkspaceBotAvatars(enabled: boolean): Readonly<Record<string, BotAvatarRow>> {
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
-  const [state, setState] = useState<{
-    runtime: WorkspaceRuntime | null;
-    avatars: Readonly<Record<string, BotAvatarRow>>;
-  }>(() => ({
-    runtime,
-    avatars: (enabled ? peekBotAvatarsRoom(runtime) : null) ?? EMPTY_BOT_AVATAR_ROWS,
-  }));
-
-  useEffect(() => {
-    if (!runtime || !enabled) {
-      setState((prev) =>
-        prev.runtime === null && prev.avatars === EMPTY_BOT_AVATAR_ROWS
-          ? prev
-          : { runtime: null, avatars: EMPTY_BOT_AVATAR_ROWS }
-      );
-      return undefined;
-    }
-    const lease = acquireBotAvatarsRoom(runtime, (avatars) => setState({ runtime, avatars }));
-    setState((prev) =>
-      prev.runtime === runtime && prev.avatars === lease.snapshot
-        ? prev
-        : { runtime, avatars: lease.snapshot }
-    );
-    return lease.release;
-  }, [enabled, runtime]);
-
-  if (!runtime || !enabled) return EMPTY_BOT_AVATAR_ROWS;
-  return state.runtime === runtime
-    ? state.avatars
-    : (peekBotAvatarsRoom(runtime) ?? EMPTY_BOT_AVATAR_ROWS);
+  const room = useMemo(
+    () => (runtime && enabled ? botAvatarsRoom(runtime) : null),
+    [enabled, runtime]
+  );
+  return useBotRoom(room, EMPTY_BOT_AVATAR_ROWS);
 }
 
 type WorkspaceBotsCatalogSnapshot = {
@@ -198,40 +198,11 @@ export function useWorkspaceBotWorkItems(
 ): Readonly<Record<string, BotWorkItemDoc>> {
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const targetBotId = (botId?.trim() || null) as BotId | null;
-  const [state, setState] = useState<{
-    runtime: WorkspaceRuntime | null;
-    botId: BotId | null;
-    items: Readonly<Record<string, BotWorkItemDoc>>;
-  }>(() => ({
-    runtime,
-    botId: targetBotId,
-    items: peekBotWorkItemsRoom(runtime, targetBotId) ?? EMPTY_BOT_WORK_ITEMS,
-  }));
-
-  useEffect(() => {
-    if (!runtime || !targetBotId) {
-      setState((prev) =>
-        prev.runtime === null && prev.botId === null && prev.items === EMPTY_BOT_WORK_ITEMS
-          ? prev
-          : { runtime: null, botId: null, items: EMPTY_BOT_WORK_ITEMS }
-      );
-      return undefined;
-    }
-    const lease = acquireBotWorkItemsRoom(runtime, targetBotId, (items) =>
-      setState({ runtime, botId: targetBotId, items })
-    );
-    setState((prev) =>
-      prev.runtime === runtime && prev.botId === targetBotId && prev.items === lease.snapshot
-        ? prev
-        : { runtime, botId: targetBotId, items: lease.snapshot }
-    );
-    return lease.release;
-  }, [runtime, targetBotId]);
-
-  if (!runtime || !targetBotId) return EMPTY_BOT_WORK_ITEMS;
-  return state.runtime === runtime && state.botId === targetBotId
-    ? state.items
-    : (peekBotWorkItemsRoom(runtime, targetBotId) ?? EMPTY_BOT_WORK_ITEMS);
+  const room = useMemo(
+    () => (runtime && targetBotId ? botWorkItemsRoom(runtime, targetBotId) : null),
+    [runtime, targetBotId]
+  );
+  return useBotRoom(room, EMPTY_BOT_WORK_ITEMS);
 }
 
 /**
@@ -242,38 +213,11 @@ export function useAllWorkspaceBotCollabRequests(
   enabled = true
 ): Readonly<Record<string, Readonly<Record<string, BotCollabRequestDoc>>>> {
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
-  const [state, setState] = useState<{
-    runtime: WorkspaceRuntime | null;
-    requestsByBot: Readonly<Record<string, Readonly<Record<string, BotCollabRequestDoc>>>>;
-  }>(() => ({
-    runtime,
-    requestsByBot: (enabled ? peekBotRequestsRoom(runtime) : null) ?? EMPTY_BOT_REQUESTS_BY_BOT,
-  }));
-
-  useEffect(() => {
-    if (!runtime || !enabled) {
-      setState((prev) =>
-        prev.runtime === null && prev.requestsByBot === EMPTY_BOT_REQUESTS_BY_BOT
-          ? prev
-          : { runtime: null, requestsByBot: EMPTY_BOT_REQUESTS_BY_BOT }
-      );
-      return undefined;
-    }
-    const lease = acquireBotRequestsRoom(runtime, (requestsByBot) =>
-      setState({ runtime, requestsByBot })
-    );
-    setState((prev) =>
-      prev.runtime === runtime && prev.requestsByBot === lease.snapshot
-        ? prev
-        : { runtime, requestsByBot: lease.snapshot }
-    );
-    return lease.release;
-  }, [enabled, runtime]);
-
-  if (!runtime || !enabled) return EMPTY_BOT_REQUESTS_BY_BOT;
-  return state.runtime === runtime
-    ? state.requestsByBot
-    : (peekBotRequestsRoom(runtime) ?? EMPTY_BOT_REQUESTS_BY_BOT);
+  const room = useMemo(
+    () => (runtime && enabled ? botRequestsRoom(runtime) : null),
+    [enabled, runtime]
+  );
+  return useBotRoom(room, EMPTY_BOT_REQUESTS_BY_BOT);
 }
 
 /** Reactive collaboration requests targeting `botId` in `{workspaceId}:br`. */
@@ -284,13 +228,41 @@ export function useWorkspaceBotCollabRequests(
   return (botId ? requestsByBot[botId] : undefined) ?? EMPTY_BOT_REQUESTS;
 }
 
-/** Reactive single collaboration request lookup by `(toBotId, requestId)`. */
+/** The current user's own copy of settled requests, kept after the shared rows expire. */
+export function useSavedBotCollabRequests(): Readonly<Record<string, BotCollabRequestDoc>> {
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const { primaryBot } = useWorkspaceBotsCatalog();
+  const primaryBotId = primaryBot?.id ?? null;
+  const room = useMemo(
+    () => (runtime && primaryBotId ? botCollabHistoryRoom(runtime, primaryBotId) : null),
+    [primaryBotId, runtime]
+  );
+  return useBotRoom(room, EMPTY_BOT_REQUESTS);
+}
+
+/** Every request the current user can still read: shared rows, then their saved copies. */
+export function useBotCollabRequestsWithHistory(): BotCollabRequestDoc[] {
+  const requestsByBot = useAllWorkspaceBotCollabRequests();
+  const saved = useSavedBotCollabRequests();
+  return useMemo(
+    () =>
+      mergeBotCollabRequests(
+        Object.values(requestsByBot).flatMap((rows) => Object.values(rows)),
+        Object.values(saved)
+      ),
+    [requestsByBot, saved]
+  );
+}
+
+/** One request by `(toBotId, requestId)`, from the shared row or the user's saved copy. */
 export function useWorkspaceBotCollabRequest(
   toBotId: BotId | string | null | undefined,
   requestId: string | null | undefined
 ): BotCollabRequestDoc | null {
   const requests = useWorkspaceBotCollabRequests(toBotId);
-  return (requestId ? requests[requestId] : undefined) ?? null;
+  const saved = useSavedBotCollabRequests();
+  if (!requestId) return null;
+  return requests[requestId] ?? saved[requestId] ?? null;
 }
 
 export function useWorkspaceBotWorkItemActions(): {

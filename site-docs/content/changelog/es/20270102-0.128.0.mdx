@@ -1,0 +1,29 @@
+---
+title: '20270102-0.128.0'
+version: 0.128.0
+date: 2027-01-02
+description: Añade herramientas unificadas de dibujo y pines de anotación en vistas previas web, PDF, imágenes y fotogramas de vídeo en pausa, selector nativo de carpetas locales con un gestor de archivos remoto rediseñado, vista previa Markdown en citas, pestañas HTML renderizadas por defecto en escritorio, nuevos componentes GenUI (multimedia, carrusel, agenda) y aviso para mover la app a Aplicaciones en macOS; refuerza la fiabilidad de envíos, Steer, preguntas interactivas y sincronización móvil.
+---
+
+Versión 0.128.0
+
+### ✨ Nuevas funciones
+
+- **Dibujo visual y pines de anotación unificados en vistas previas**: Las vistas previas web, PDF, imágenes (en línea y pantalla completa) y fotogramas de vídeo en pausa comparten ahora una barra de anotación unificada con pines de comentario numerados, lápiz libre, resaltador, flecha, línea, rectángulo, elipse, texto manuscrito, ocultación de privacidad y borrador parcial, conservando posiciones y borradores al hacer zoom, desplazarse o cambiar de vista previa.
+- **Selector nativo de carpetas y gestor de archivos remoto rediseñado**: Al añadir una carpeta de proyecto local se abre ahora el diálogo nativo del sistema operativo; para explorar carpetas en otras máquinas se estrena un gestor de archivos con favoritos, historial, barra de direcciones con autocompletado y control por teclado.
+- **Vista previa Markdown en citas y vista renderizada por defecto para HTML**: Los bloques citados en el chat muestran formato Markdown separados claramente del texto de seguimiento; en escritorio, las pestañas de archivos HTML se abren por defecto en vista renderizada con un botón para volver al código fuente.
+- **Ampliación de componentes GenUI**: Los componentes interactivos en el chat incorporan vistas multimedia, carruseles, agendas, citas de fuentes y chips de referencia de objetos del espacio de trabajo.
+- **Aviso para mover a Aplicaciones en macOS**: Al iniciar Lody Desktop en macOS desde Descargas o una imagen de disco, la app ofrece moverse automáticamente a la carpeta Aplicaciones.
+
+### 🛠️ Mejoras
+
+- **Pulido de interfaz y Ajustes**: La barra lateral de escritorio usa ahora transformaciones CSS puras para una transición más fluida; los controles del reproductor de vídeo permanecen fijos en la parte inferior sin desplazarse; Ajustes añade el encabezado «Personal» e indicador de navegación en la fila de cuenta; al añadir un nuevo proveedor se preselecciona el primer agente aún no añadido.
+- **Actualización de runtimes gestionados**: Se actualizan los runtimes gestionados de Antigravity a `1.6.7` y Grok a `1.0.122`.
+- **Mejoras en el primer inicio móvil (iOS y Android)**: Se perfecciona el inicio de sesión por correo electrónico y los detalles visuales del recorrido inicial, y se corrige el retorno al flujo inicial tras cerrar sesión, el estado vacío de Chats tras omitirlo y una etiqueta de máquina sobrante en la primera sesión.
+
+### 🐛 Correcciones
+
+- **Fiabilidad de envíos, Steer y colas (todas las plataformas)**: Se refuerza la recuperación de entradas, la supresión de repeticiones y el cierre de estado tras envíos, Steer y reinicios, manteniendo visibles en el historial de escritorio las entradas en cola de la CLI; se corrige que las conversaciones abiertas dejaran de actualizarse tras un error de lectura y que el editor de tareas programadas no cargara la configuración de agentes de la máquina al abrirse por primera vez.
+- **Protección de borradores y plazos en AskUserQuestion**: Escribir en una tarjeta de pregunta pausa automáticamente la cuenta atrás, recupera los borradores no sensibles en el editor si se cierra de forma inesperada y conserva las preguntas asíncronas hasta el cierre de la sesión.
+- **Estabilidad de CLI y sesiones**: Se corrige que el uso de la ventana de contexto de DSH dejara de actualizarse tras restaurar una sesión, se acotan las lecturas de sesiones ocupadas y se informan claramente los fallos de comprobación del daemon.
+- **Correcciones de sincronización móvil y navegación GenUI (iOS y Android)**: Se unifican la validación de espacio de trabajo y los avisos de error para la navegación GenUI `openSession` en móvil, y se corrige la visibilidad de mensajes y la recuperación de envíos y Steer ante reconexiones sin conexión, repeticiones y respuestas de gran tamaño en iOS y Android.

@@ -2,11 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { MachineId, MachineViewMeta, WorkspaceId } from '@lody/shared';
 
 import { buildAddLocalProjectMachineOptions } from '../src/components/local-projects/local-project-machine-options';
-import { formatTailPriorityPathParts } from '../src/components/local-projects/add-local-project-dialog';
-import {
-  splitBreadcrumbs,
-  splitPathForTailPriority,
-} from '../src/components/local-projects/use-remote-directory-picker';
+import { resolveAddFolderRoute } from '../src/components/local-projects/add-local-project-dialog-container';
 import type { WorkspaceSecurityContext } from '../src/lib/machine-access';
 import type { MachineVisibilityAccess } from '../src/lib/visible-machine-index';
 
@@ -188,42 +184,33 @@ describe('buildAddLocalProjectMachineOptions', () => {
   });
 });
 
-describe('formatTailPriorityPathParts', () => {
-  it('moves the trailing separator from head to tail so CSS ellipsis never swallows it', () => {
-    const deepPosix = '/Users/zoe/Workspaces/customer-platform/src/features/local-project-import';
-    const posixParts = formatTailPriorityPathParts(
-      splitPathForTailPriority(splitBreadcrumbs(deepPosix, '/'), '/'),
-      '/'
-    );
-    expect(posixParts).toEqual({
-      head: '/Users/zoe/Workspaces/customer-platform/src',
-      tail: '/features/local-project-import',
-    });
-    expect(posixParts.head + posixParts.tail).toBe(deepPosix);
+describe('resolveAddFolderRoute', () => {
+  const thisMac = {
+    id: 'this' as MachineId,
+    name: 'This Mac',
+    online: true,
+    ownership: { kind: 'own' as const },
+  };
+  const server = { ...thisMac, id: 'server' as MachineId, name: 'Server' };
+  const teammate = {
+    ...server,
+    id: 'teammate' as MachineId,
+    ownership: { kind: 'teammate' as const, ownerName: null },
+  };
 
-    const shortPosix = '/Users/zoe';
-    const shortParts = formatTailPriorityPathParts(
-      splitPathForTailPriority(splitBreadcrumbs(shortPosix, '/'), '/'),
-      '/'
-    );
-    expect(shortParts).toEqual({ head: '', tail: '/Users/zoe' });
-    expect(shortParts.head + shortParts.tail).toBe(shortPosix);
-
-    const rootPosix = formatTailPriorityPathParts(
-      splitPathForTailPriority(splitBreadcrumbs('/', '/'), '/'),
-      '/'
-    );
-    expect(rootPosix).toEqual({ head: '', tail: '/' });
-
-    const deepWin = 'C:\\Users\\OranL\\Workspaces\\project\\src';
-    const winParts = formatTailPriorityPathParts(
-      splitPathForTailPriority(splitBreadcrumbs(deepWin, '\\'), '\\'),
-      '\\'
-    );
-    expect(winParts).toEqual({
-      head: 'C:\\Users\\OranL\\Workspaces',
-      tail: '\\project\\src',
-    });
-    expect(winParts.head + winParts.tail).toBe(deepWin);
+  it('opens the system dialog only when the folder can only be on this computer', () => {
+    const route = (
+      machines: (typeof thisMac | typeof teammate)[],
+      initialMachineId: MachineId | null = null,
+      systemMachineId: MachineId | null = thisMac.id
+    ) => resolveAddFolderRoute({ machines, initialMachineId, systemMachineId });
+    expect(route([thisMac])).toBe('system');
+    expect(route([thisMac, teammate])).toBe('system');
+    expect(route([thisMac, server])).toBe('dialog');
+    expect(route([server])).toBe('dialog');
+    expect(route([thisMac, server], thisMac.id)).toBe('system');
+    expect(route([thisMac, server], server.id)).toBe('dialog');
+    // A browser has no system dialog for any machine.
+    expect(route([thisMac], thisMac.id, null)).toBe('dialog');
   });
 });

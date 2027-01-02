@@ -14,12 +14,14 @@ import { compressStream } from 'zstd-stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import claudePackageLock from '../../../../packages/acp-extension-claude/package-lock.json';
 import claudeSdkManifest from '../../../../packages/acp-extension-claude/node_modules/@anthropic-ai/claude-agent-sdk/manifest.json';
+import antigravityRuntimeManifestJson from './antigravity-runtime-manifest.json';
 import claudeRuntimeManifestJson from './claude-runtime-manifest.json';
 import kimiRuntimeManifestJson from './kimi-runtime-manifest.json';
 import piRuntimeManifestJson from './pi-runtime-manifest.json';
 import grokRuntimeManifest from '../../../../packages/acp-extension-grok/runtime-manifest.json';
 
 import {
+  ANTIGRAVITY_RUNTIME_VERSION,
   CLAUDE_AGENT_SDK_VERSION,
   CLAUDE_CODE_RUNTIME_VERSION,
   CODEX_RUNTIME_VERSION,
@@ -32,6 +34,7 @@ import {
   resetMuslLibcCacheForTests,
   ManagedAgentRuntimeManager,
   ManagedRuntimeIncompatibleHostError,
+  ManagedRuntimeUnsupportedPlatformError,
   ManagedRuntimeError,
   type FetchImpl,
   type ManagedRuntimeProgressEvent,
@@ -662,6 +665,78 @@ describe('ManagedAgentRuntimeManager', () => {
   it('matches the pinned Kimi runtime manifest and Node engine', () => {
     expect(KIMI_CODE_VERSION).toBe(kimiRuntimeManifestJson.version);
     expect(kimiRuntimeManifestJson.minNodeVersion).toBe(KIMI_CODE_MIN_NODE_VERSION);
+  });
+
+  it('pins Antigravity to its supported platforms and rejects Linux musl and macOS Intel without glibc fallback', async () => {
+    expect(ANTIGRAVITY_RUNTIME_VERSION).toBe(antigravityRuntimeManifestJson.version);
+    const baseManager = new ManagedAgentRuntimeManager({ rootDir });
+    expect(Object.keys(baseManager.getDefinition('antigravity').platforms).sort()).toEqual([
+      'darwin-arm64',
+      'linux-arm64',
+      'linux-x64',
+      'win32-arm64',
+      'win32-x64',
+    ]);
+
+    try {
+      resetMuslLibcCacheForTests(true);
+      for (const [arch, expectedPlatform] of [
+        ['x64', 'linux-x64-musl'],
+        ['arm64', 'linux-arm64-musl'],
+      ] as const) {
+        const fetchImpl = vi.fn();
+        const manager = new ManagedAgentRuntimeManager({
+          rootDir,
+          platform: 'linux',
+          arch,
+          runtimeBaseUrl: 'https://runtime.example.test',
+          fetchImpl,
+        });
+        await expect(manager.getRuntimeStatus('antigravity')).resolves.toEqual({
+          kind: 'unsupported-platform',
+          platformArch: expectedPlatform,
+        });
+        await expect(manager.ensureCurrentRuntime('antigravity')).rejects.toBeInstanceOf(
+          ManagedRuntimeUnsupportedPlatformError
+        );
+        expect(fetchImpl).not.toHaveBeenCalled();
+      }
+
+      const intelMacFetch = vi.fn();
+      const intelMacManager = new ManagedAgentRuntimeManager({
+        rootDir,
+        platform: 'darwin',
+        arch: 'x64',
+        runtimeBaseUrl: 'https://runtime.example.test',
+        fetchImpl: intelMacFetch,
+      });
+      await expect(intelMacManager.getRuntimeStatus('antigravity')).resolves.toEqual({
+        kind: 'unsupported-platform',
+        platformArch: 'darwin-x64',
+      });
+      await expect(intelMacManager.ensureCurrentRuntime('antigravity')).rejects.toBeInstanceOf(
+        ManagedRuntimeUnsupportedPlatformError
+      );
+      expect(intelMacFetch).not.toHaveBeenCalled();
+
+      resetMuslLibcCacheForTests(false);
+      for (const [platform, arch, expectedPlatform] of [
+        ['darwin', 'arm64', 'darwin-arm64'],
+        ['linux', 'x64', 'linux-x64'],
+        ['linux', 'arm64', 'linux-arm64'],
+        ['win32', 'x64', 'win32-x64'],
+        ['win32', 'arm64', 'win32-arm64'],
+      ] as const) {
+        const manager = new ManagedAgentRuntimeManager({ rootDir, platform, arch });
+        await expect(manager.getRuntimeStatus('antigravity')).resolves.toEqual({
+          kind: 'not-installed',
+          platformArch: expectedPlatform,
+          version: ANTIGRAVITY_RUNTIME_VERSION,
+        });
+      }
+    } finally {
+      resetMuslLibcCacheForTests();
+    }
   });
 
   it('classifies linux libc once and keeps claude-code musl archive selection', () => {

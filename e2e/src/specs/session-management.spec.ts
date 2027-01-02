@@ -103,7 +103,7 @@ test(
         dispose: () => repo.dispose(),
       } as unknown as SessionForkFixture;
 
-      const forkPage = new SessionForkPage(desktop.page, forkAdapter);
+      const forkPage = new SessionForkPage(desktop.page, forkAdapter, desktop.harness);
       const relationPage = new SessionRelationLifecyclePage(desktop.page);
 
       const firstFork = await forkPage.createCompletedSourceAndForkToWorktree();

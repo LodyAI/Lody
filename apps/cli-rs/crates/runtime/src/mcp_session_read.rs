@@ -18,6 +18,16 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+/// Both surfaces share authorization, snapshot selection and transcript rendering.
+/// Only the MCP surface has cursor, token and single-turn truncation semantics.
+pub(super) enum TranscriptRequest {
+    Mcp(McpSessionHistoryQuery),
+    Cli {
+        session_id: SessionId,
+        limit: Option<usize>,
+    },
+}
+
 enum HistoryRead {
     None,
     LocalList,
@@ -2018,12 +2028,23 @@ impl DaemonRuntime {
         Ok(ok_json(payload))
     }
 
-    pub(crate) async fn mcp_get_session_history(
+    pub(super) async fn get_session_history(
         &self,
         caller: &VerifiedPrincipal,
         workspace_id: WorkspaceId,
-        mut query: McpSessionHistoryQuery,
+        request: TranscriptRequest,
     ) -> PortResult<AppResponse> {
+        let (mut query, cli) = match request {
+            TranscriptRequest::Mcp(query) => (query, false),
+            TranscriptRequest::Cli { session_id, limit } => (
+                McpSessionHistoryQuery {
+                    session_id: Some(session_id.0),
+                    limit,
+                    ..Default::default()
+                },
+                true,
+            ),
+        };
         let (requester_user_id, caller_sid) =
             self.authorize_mcp_caller(caller, &workspace_id).await?;
         query.cursor = query
@@ -2059,7 +2080,7 @@ impl DaemonRuntime {
             }
         }
         if let Some(limit) = query.limit
-            && !(1..=MAX_MCP_SESSION_HISTORY_LIMIT).contains(&limit)
+            && (limit == 0 || (!cli && limit > MAX_MCP_SESSION_HISTORY_LIMIT))
         {
             return Ok(mcp_err(
                 "INVALID_INPUT",
@@ -2332,7 +2353,11 @@ impl DaemonRuntime {
                 }
             };
 
-            let limit = query.limit.unwrap_or(DEFAULT_MCP_SESSION_HISTORY_LIMIT);
+            let limit = query.limit.unwrap_or(if cli {
+                raw_entries.len()
+            } else {
+                DEFAULT_MCP_SESSION_HISTORY_LIMIT
+            });
             let max_tokens = query
                 .max_tokens
                 .unwrap_or(DEFAULT_MCP_SESSION_HISTORY_TOKENS);
@@ -2356,16 +2381,20 @@ impl DaemonRuntime {
             let mut has_older = false;
             let mut forward_next_pos = 0usize;
 
+            let mut visible_total = 0;
             if direction == "backward" {
                 let end = cursor_pos
                     .unwrap_or(raw_entries.len())
                     .min(raw_entries.len());
-                let mut idx = end;
-                while idx > 0 && selected_indices.len() < limit {
-                    idx -= 1;
-                    if let Some(text) = is_matching_visible(&raw_entries[idx]) {
-                        selected_indices.push((idx, text));
-                    }
+                let mut matches = raw_entries[..end]
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .filter_map(|(idx, entry)| is_matching_visible(entry).map(|text| (idx, text)));
+                selected_indices.extend(matches.by_ref().take(limit));
+                // Only CLI asks for the visible total. MCP must stop at the page boundary.
+                if cli {
+                    visible_total = selected_indices.len() + matches.count();
                 }
                 selected_indices.reverse();
                 has_older = selected_indices
@@ -2482,6 +2511,15 @@ impl DaemonRuntime {
                     Value::Object(obj)
                 })
                 .collect();
+
+            if cli {
+                return Ok(ok_json(json!({
+                    "sessionId": target_sid,
+                    "total": visible_total,
+                    "hasMore": visible_total > rows.len(),
+                    "items": rows,
+                })));
+            }
 
             let mut trimmed = false;
             let make_page = |cur_rows: &[Value], is_trimmed: bool| -> Value {

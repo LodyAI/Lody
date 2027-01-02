@@ -222,12 +222,11 @@ describe('mobile encrypted workspace sheet', () => {
       '[data-testid="mobile-create-workspace-encrypted"]'
     )!;
     expect(container.textContent).toContain('e2ee.create.encryptedPoint1');
-    expect(container.textContent).not.toContain('e2ee.create.lossWarning');
+    expect(container.textContent).toContain('e2ee.create.noRecovery');
     expect(container.textContent).not.toContain('organization.workspaceSlugError.required');
 
     await act(async () => encryptedChoice.click());
     expect(encryptedChoice.getAttribute('aria-checked')).toBe('true');
-    expect(container.textContent).toContain('e2ee.create.lossWarning');
 
     await typeInto(nameField(), '工作区');
     expect(container.textContent).toContain('organization.workspaceSlugError.required');

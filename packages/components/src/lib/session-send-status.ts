@@ -1,4 +1,16 @@
+import { historyValuesEqual } from '@lody/shared/history-writer';
+import { queuedInputEvidence, sessionQueueFingerprint, type MessageQueueItem } from '@lody/shared';
 import type { PendingSessionSend } from './session-pending-sends';
+
+/** The legacy queue has no host receipt. A persisted edit is for recovery only. */
+export const isSavedQueueEdit = (send: PendingSessionSend) =>
+  !!send.persisted && !!send.queueReplace && !send.owner;
+
+export function localInputRevision(send: PendingSessionSend) {
+  return send.operation && send.historyBackend
+    ? 'qr1:' + sessionQueueFingerprint(send.workspaceId, send.historyBackend, send.operation)
+    : undefined;
+}
 
 export type SessionSendState = 'sending' | 'failed';
 
@@ -76,6 +88,29 @@ export function isQueueBoundSend(send: PendingSessionSend): boolean {
   return Boolean(send.queue);
 }
 
+/** Compare the whole selected input. Lock renewal changes no authored fields. */
+export function sameQueueInput(current: MessageQueueItem, selected: MessageQueueItem) {
+  return historyValuesEqual(current, {
+    ...selected,
+    isEditing: current.isEditing,
+    editingStartedAt: current.editingStartedAt,
+  });
+}
+
+/** A CID survives an in-place edit. Only the copy of this particular input
+ * can be hidden or explicitly superseded with its row. */
+export function matchesSavedEdit(send: PendingSessionSend, item: MessageQueueItem): boolean {
+  if (
+    !isSavedQueueEdit(send) ||
+    send.queueReplace?.cid !== item.$cid ||
+    send.entry.id !== item.userTurnId ||
+    send.entry.userId !== item.userId
+  )
+    return false;
+  const evidence = queuedInputEvidence(send.entry.inputConfig);
+  return !!evidence && evidence === queuedInputEvidence(item.acpSessionConfig);
+}
+
 /**
  * The local rows the queue sheet draws below the real queue, in send order. A
  * send whose queue item is already in the synced queue is hidden, so the two
@@ -84,11 +119,19 @@ export function isQueueBoundSend(send: PendingSessionSend): boolean {
 export function selectPendingQueueSends(
   sends: readonly PendingSessionSend[],
   sessionId: string,
-  queuedTurnIds: ReadonlySet<string>
+  queuedTurnIds: ReadonlyMap<string, MessageQueueItem>
 ): PendingSessionSend[] {
-  return sends.filter(
-    (send) => send.sessionId === sessionId && isQueueBoundSend(send) && !queuedTurnIds.has(send.id)
-  );
+  return sends.filter((send) => {
+    if (send.sessionId !== sessionId || !isQueueBoundSend(send)) return false;
+    // Held edits use their original row while it exists. If another
+    // consumer wins, keep the unsaved replacement as a separate draft.
+    if (send.queueReplace) {
+      const item = queuedTurnIds.get(send.queueReplace.cid);
+      if (item) return isSavedQueueEdit(send) && !matchesSavedEdit(send, item);
+    }
+    if (send.owner && !send.operation) return true;
+    return !queuedTurnIds.has(localInputRevision(send) ?? send.id);
+  });
 }
 
 /** Held composer edits of existing rows in this conversation, by row `cid`. */
@@ -98,7 +141,8 @@ export function selectPendingQueueEdits(
 ): ReadonlyMap<string, PendingSessionSend> {
   const edits = new Map<string, PendingSessionSend>();
   for (const send of sends)
-    if (send.sessionId === sessionId && send.queueReplace) edits.set(send.queueReplace.cid, send);
+    if (send.sessionId === sessionId && send.queueReplace && !isSavedQueueEdit(send))
+      edits.set(send.queueReplace.cid, send);
   return edits;
 }
 

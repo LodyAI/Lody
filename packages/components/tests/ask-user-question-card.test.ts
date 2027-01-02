@@ -862,3 +862,163 @@ describe('AskUserQuestionCard pending read-only', () => {
     expect(getButton(container, 'Yes').getAttribute('aria-pressed')).toBe('true');
   });
 });
+
+describe('AskUserQuestionCard auto-resolve hold and draft restoration', () => {
+  let root: Root;
+  let container: HTMLDivElement;
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2027-01-01T00:00:00.000Z'));
+    await initI18n('en');
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+  afterEach(() => {
+    flushSync(() => root.unmount());
+    container.remove();
+    vi.useRealTimers();
+  });
+
+  const timedMeta = (autoResolveAt: number): AskUserQuestionPermissionMeta => ({
+    source: 'lody',
+    version: 1,
+    allowCustomAnswer: true,
+    autoResolveAt,
+    questions: [
+      {
+        id: 'plan',
+        header: 'Plan',
+        question: 'Which approach?',
+        options: [{ label: 'Alpha' }, { label: 'Beta' }],
+        multiSelect: false,
+        allowCustomAnswer: true,
+        note: { fieldId: 'plan_note', title: 'Notes' },
+      },
+      {
+        id: 'deploy',
+        header: 'Deploy',
+        question: 'Ship today?',
+        options: [{ label: 'Yes' }, { label: 'No' }],
+        multiSelect: false,
+      },
+    ],
+  });
+
+  it('expires and disables when untouched past autoResolveAt', () => {
+    const autoResolveAt = Date.now() + 5_000;
+    flushSync(() =>
+      root.render(
+        createElement(AskUserQuestionCard, {
+          meta: timedMeta(autoResolveAt),
+          mode: {
+            kind: 'interactive',
+            isReady: true,
+            disabled: false,
+            onSubmit: vi.fn(),
+            onCancel: vi.fn(),
+          },
+        })
+      )
+    );
+    const alpha = getButton(container, 'Alpha');
+    expect(alpha.getAttribute('aria-disabled')).toBeNull();
+
+    flushSync(() => {
+      vi.advanceTimersByTime(6_000);
+    });
+    expect(getButton(container, 'Alpha').getAttribute('aria-disabled')).toBe('true');
+  });
+
+  it('pauses countdown on user typing and keeps card submittable past autoResolveAt', () => {
+    const autoResolveAt = Date.now() + 5_000;
+    const onUserActivity = vi.fn();
+    const onDraftsChange = vi.fn();
+    const onSubmit = vi.fn();
+    flushSync(() =>
+      root.render(
+        createElement(AskUserQuestionCard, {
+          meta: timedMeta(autoResolveAt),
+          mode: {
+            kind: 'interactive',
+            isReady: true,
+            disabled: false,
+            onUserActivity,
+            onDraftsChange,
+            onSubmit,
+            onCancel: vi.fn(),
+          },
+        })
+      )
+    );
+    const input = container.querySelector<HTMLInputElement | HTMLTextAreaElement>(
+      'textarea[placeholder="Type a custom answer..."], input[placeholder="Type a custom answer..."]'
+    )!;
+    const setter = Object.getOwnPropertyDescriptor(
+      input instanceof HTMLTextAreaElement
+        ? HTMLTextAreaElement.prototype
+        : HTMLInputElement.prototype,
+      'value'
+    )!.set!;
+    flushSync(() => {
+      setter.call(input, 'My custom thought');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(onUserActivity).toHaveBeenCalled();
+    expect(onDraftsChange).toHaveBeenCalledWith(
+      expect.arrayContaining([
+        expect.objectContaining({ customAnswer: 'My custom thought' }),
+      ]),
+      0
+    );
+
+    flushSync(() => {
+      vi.advanceTimersByTime(10_000);
+    });
+    const customInput = container.querySelector<HTMLInputElement | HTMLTextAreaElement>(
+      'input[placeholder="Type a custom answer..."], textarea[placeholder="Type a custom answer..."]'
+    )!;
+    expect(customInput.disabled).toBe(false);
+    expect(customInput.value).toBe('My custom thought');
+  });
+
+  it('restores initialDrafts, initialPageIndex, and autoResolvePaused across remount', () => {
+    const autoResolveAt = Date.now() + 2_000;
+    const onSubmit = vi.fn();
+    flushSync(() =>
+      root.render(
+        createElement(AskUserQuestionCard, {
+          meta: timedMeta(autoResolveAt),
+          mode: {
+            kind: 'interactive',
+            isReady: true,
+            disabled: false,
+            autoResolvePaused: true,
+            initialPageIndex: 1,
+            initialDrafts: [
+              { selectedLabels: ['Alpha'], customAnswer: '', note: 'Keep note' },
+              { selectedLabels: ['Yes'], customAnswer: '', note: '' },
+            ],
+            onSubmit,
+            onCancel: vi.fn(),
+          },
+        })
+      )
+    );
+    expect(container.textContent).toContain('Ship today?');
+    expect(getButton(container, 'Yes').getAttribute('aria-pressed')).toBe('true');
+
+    flushSync(() => {
+      vi.advanceTimersByTime(10_000);
+    });
+    expect(getButton(container, 'Yes').getAttribute('aria-disabled')).toBeNull();
+    flushSync(() => {
+      getButton(container, 'Submit').click();
+    });
+    expect(onSubmit).toHaveBeenCalledWith({
+      plan: 'Alpha',
+      plan_note: 'Keep note',
+      deploy: 'Yes',
+    });
+  });
+});

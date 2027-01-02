@@ -1564,6 +1564,50 @@ describe('unstable_createElicitation (AskUserQuestion bridge)', () => {
     });
     expect(result).toEqual({ action: 'accept', content: { next_step__other: 'Custom path' } });
   });
+
+  it('preserves codex.delivery async metadata on bridged elicitations', async () => {
+    const { client, onRequestPermission } = createTestClient();
+    onRequestPermission.mockResolvedValueOnce({
+      outcome: {
+        outcome: 'selected',
+        optionId: 'answer',
+        _meta: {
+          lody: { elicitation: { version: 1, answers: { follow_up: 'Ship' } } },
+        },
+      },
+    } as unknown as Awaited<ReturnType<typeof onRequestPermission>>);
+
+    await client.unstable_createElicitation({
+      mode: 'form',
+      sessionId: 'acp-test',
+      toolCallId: 'codex-async-q',
+      message: 'Input requested',
+      requestedSchema: {
+        type: 'object',
+        properties: {
+          follow_up: {
+            type: 'string',
+            title: 'Follow up',
+            description: 'What next?',
+            oneOf: [{ const: 'Ship', title: 'Ship' }],
+            _meta: { lody: { elicitation: { version: 1, secret: false } } },
+          },
+        },
+      },
+      _meta: {
+        lody: { elicitation: { version: 1 } },
+        codex: { delivery: 'async' },
+      },
+    } as unknown as CreateElicitationRequest);
+
+    const request = (
+      onRequestPermission.mock.calls as unknown as [string, RequestPermissionRequest][]
+    ).at(0)?.[1];
+    expect(request?._meta).toMatchObject({
+      codex: { delivery: 'async' },
+    });
+    expect(parseAskUserQuestionPermissionMeta(request?._meta)?.delivery).toBe('async');
+  });
 });
 
 describe('AgentClient goal session info', () => {

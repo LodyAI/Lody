@@ -76,7 +76,7 @@ test(
       await desktop.seedAgent({ name: 'Worktree Lifecycle Agent', server: acp });
       await desktop.seedProject(repo.rootPath, { select: true });
 
-      const workPage = new WorkSessionPage(desktop.page);
+      const workPage = new WorkSessionPage(desktop.page, desktop.harness);
       await workPage.enableWorktree();
       await desktop.sendPrompt('Exercise Work lifecycle');
       await expect(desktop.page).toHaveURL(/#\/local\/sessions\/[^/?#]+(?:\?.*)?$/u, {

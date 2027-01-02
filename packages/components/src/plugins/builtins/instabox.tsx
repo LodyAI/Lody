@@ -51,6 +51,7 @@ import { activeWorkspaceRuntimeAtom, authTokenAtom } from '@/atoms/runtime';
 import { createMachinePairing } from '@/lib/cli-api-key';
 import { AlertDialog } from '@/ui/dialog';
 import { CompactRow, CompactSection } from '../../components/settings/compact-layout';
+import { pluginMachineInstallations, usePluginTargetMachine } from './plugin-machines';
 
 /**
  * Client half of the `instabox` extension: the Settings page (API key, template,
@@ -370,57 +371,16 @@ function wakeIfAsleep(lody: ClientPluginRegistry, targetMachineId?: string): voi
   wakeInFlight = pending;
 }
 
-function instaboxMachineInstallations(
-  items: ReadonlyArray<{
-    pluginId: string;
-    enabled: boolean;
-    clientDigest?: string;
-    machine?: MachineRef;
-  }>
-): { installed: Set<string>; enabled: Map<string, MachineRef> } {
-  const installed = new Set<string>();
-  const enabled = new Map<string, MachineRef>();
-  for (const item of items) {
-    if (
-      item.pluginId !== 'instabox' ||
-      !item.machine ||
-      item.clientDigest?.startsWith('builtin:')
-    ) {
-      continue;
-    }
-    installed.add(item.machine.machineId);
-    if (item.enabled) enabled.set(item.machine.machineId, item.machine);
-  }
-  return { installed, enabled };
-}
-
 function InstaboxSettingsPage({ workspace }: Omit<MachineSettingsProps, 'machine'>) {
   const { t } = useTranslation();
   const machineLabelId = useId();
-  const machines = useLodyQuery(workspace, lodyQueries.machines);
-  const installed = useLodyQuery(workspace, lodyQueries.plugins);
-  const rows = machines.status === 'ready' ? machines.data.items : [];
-  const { installed: installedMachines, enabled: enabledMachines } = useMemo(
-    () =>
-      installed.status === 'ready'
-        ? instaboxMachineInstallations(installed.data.items)
-        : { installed: new Set<string>(), enabled: new Map<string, MachineRef>() },
-    [installed]
-  );
   const [chosenMachine, setChosenMachine] = useState<string | null>(null);
-  const targetRow = useMemo(
-    () =>
-      rows.find((row) => row.machine.machineId === chosenMachine) ??
-      rows.find((row) => row.presence === 'online' && enabledMachines.has(row.machine.machineId)) ??
-      rows.find(
-        (row) => row.presence === 'online' && installedMachines.has(row.machine.machineId)
-      ) ??
-      rows.find((row) => row.presence === 'online') ??
-      rows[0] ??
-      null,
-    [chosenMachine, enabledMachines, installedMachines, rows]
+  const { loading, rows, installations, targetRow } = usePluginTargetMachine(
+    workspace,
+    'instabox',
+    chosenMachine
   );
-  if (machines.status === 'loading') return null;
+  if (loading) return null;
   if (!targetRow) {
     return (
       <Alert.Root tone="warning">
@@ -491,8 +451,8 @@ function InstaboxSettingsPage({ workspace }: Omit<MachineSettingsProps, 'machine
           workspace={workspace}
           machine={targetRow.machine}
           machineName={targetRow.name}
-          machineInstalled={installedMachines.has(targetRow.machine.machineId)}
-          machineEnabled={enabledMachines.has(targetRow.machine.machineId)}
+          machineInstalled={installations.installed.has(targetRow.machine.machineId)}
+          machineEnabled={installations.enabled.has(targetRow.machine.machineId)}
           workspaceMachines={rows}
         />
       )}
@@ -1264,7 +1224,7 @@ function InstaboxStatusChip({
 function InstaboxStatusBarItem({ workspace }: SidebarItemProps) {
   const installed = useLodyQuery(workspace, lodyQueries.plugins);
   if (installed.status !== 'ready') return null;
-  const targets = instaboxMachineInstallations(installed.data.items).enabled;
+  const targets = pluginMachineInstallations('instabox', installed.data.items).enabled;
   return (
     <>
       {[...targets.values()].map((machine) => (

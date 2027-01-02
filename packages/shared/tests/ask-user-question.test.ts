@@ -12,7 +12,10 @@ import {
   getAskUserQuestionAnswerKey,
   parseAskUserQuestionElicitationRequest,
   parseAskUserQuestionPermissionMeta,
+  stripAskUserQuestionAutoResolveMeta,
 } from '../src/acp/ask-user-question';
+import { markAssistantTurnFinished } from '../src/session-data/assistant-finalize';
+import type { SessionEntry } from '../src/session-data/domain';
 
 describe('AskUserQuestion permission metadata', () => {
   const meta = {
@@ -1031,5 +1034,165 @@ describe('Antigravity ask_question form', () => {
       'antigravity'
     );
     expect(core?.meta.questions[0]?.question).toBe('Which path?');
+  });
+});
+
+describe('AskUserQuestion async delivery and auto-resolve stripping', () => {
+  it('preserves codex.delivery async on elicitation and permission metadata', () => {
+    const elicitation = parseAskUserQuestionElicitationRequest({
+      mode: 'form',
+      message: 'Input requested',
+      _meta: {
+        lody: { elicitation: { version: 1 } },
+        codex: { delivery: 'async' },
+      },
+      requestedSchema: {
+        type: 'object',
+        properties: {
+          next: {
+            type: 'string',
+            title: 'Next',
+            description: 'Which step?',
+            oneOf: [
+              { const: 'a', title: 'A' },
+              { const: 'b', title: 'B' },
+            ],
+          },
+        },
+      },
+    } as unknown as CreateElicitationRequest);
+    expect(elicitation?.delivery).toBe('async');
+
+    const parsed = parseAskUserQuestionPermissionMeta({
+      lody: { elicitation: { version: 1, questions: elicitation!.meta.questions } },
+      codex: { delivery: 'async' },
+    });
+    expect(parsed?.delivery).toBe('async');
+  });
+
+  it('strips auto-resolve deadline fields while preserving codex.delivery and questions, returning same ref when unchanged', () => {
+    const untouched = {
+      codex: { delivery: 'async' },
+      lody: { elicitation: { version: 1, questions: [] } },
+    };
+    expect(stripAskUserQuestionAutoResolveMeta(untouched)).toBe(untouched);
+
+    const withDeadlines = {
+      lody: {
+        elicitation: {
+          version: 1,
+          autoResolveAtEpochSeconds: 123,
+          autoResolveAfterSeconds: 60,
+          questions: [{ question: 'Pick', header: 'Pick', options: [], multiSelect: false }],
+        },
+      },
+      'ai.lody/elicitation': {
+        version: 1,
+        autoResolveAtEpochSeconds: 123,
+        autoResolveAfterSeconds: 60,
+      },
+      codex: {
+        delivery: 'async',
+        requestUserInput: {
+          version: 1,
+          autoResolveAt: 123000,
+          autoResolveAfterSeconds: 60,
+          questions: [],
+        },
+      },
+    };
+    const stripped = stripAskUserQuestionAutoResolveMeta(withDeadlines)!;
+    expect(stripped).not.toBe(withDeadlines);
+    expect((stripped.lody as { elicitation: Record<string, unknown> }).elicitation).toEqual({
+      version: 1,
+      questions: [{ question: 'Pick', header: 'Pick', options: [], multiSelect: false }],
+    });
+    expect(stripped['ai.lody/elicitation']).toEqual({ version: 1 });
+    expect(stripped.codex).toEqual({
+      delivery: 'async',
+      requestUserInput: { version: 1, questions: [] },
+    });
+  });
+
+  it('preserves unanswered async questions only when preserveAsyncQuestions is true', () => {
+    const makeHistory = (): SessionEntry[] => [
+      {
+        id: 'assistant-1',
+        role: 'assistant',
+        timestamp: '2027-01-01T00:00:00.000Z',
+        items: [
+          {
+            type: 'tool_call',
+            toolCallId: 'async-q',
+            status: 'pending',
+            permissionRequest: {
+              requestId: 'req-async',
+              options: [
+                { kind: 'allow_once', name: 'Submit answers', optionId: 'answer' },
+                { kind: 'reject_once', name: 'Cancel', optionId: 'cancel' },
+              ],
+              _meta: {
+                codex: { delivery: 'async' },
+                lody: {
+                  elicitation: {
+                    version: 1,
+                    questions: [
+                      {
+                        id: 'q',
+                        header: 'Q',
+                        question: 'Pick one?',
+                        options: [{ label: 'One' }],
+                        multiSelect: false,
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          },
+          {
+            type: 'tool_call',
+            toolCallId: 'normal-perm',
+            status: 'pending',
+            permissionRequest: {
+              requestId: 'req-perm',
+              options: [{ kind: 'allow_once', name: 'Allow', optionId: 'allow' }],
+            },
+          },
+        ],
+      },
+    ];
+
+    const defaultClosed = markAssistantTurnFinished(makeHistory(), {
+      turnId: 'assistant-1',
+      endedAt: 1000,
+    });
+    expect(
+      (defaultClosed[0] as Extract<SessionEntry, { role: 'assistant' }>).items.map((item) =>
+        item.type === 'tool_call' ? item.permissionRequest?.outcome : undefined
+      )
+    ).toEqual([{ outcome: 'cancelled' }, { outcome: 'cancelled' }]);
+
+    const explicitFalse = markAssistantTurnFinished(makeHistory(), {
+      turnId: 'assistant-1',
+      endedAt: 1000,
+      preserveAsyncQuestions: false,
+    });
+    expect(
+      (explicitFalse[0] as Extract<SessionEntry, { role: 'assistant' }>).items.map((item) =>
+        item.type === 'tool_call' ? item.permissionRequest?.outcome : undefined
+      )
+    ).toEqual([{ outcome: 'cancelled' }, { outcome: 'cancelled' }]);
+
+    const preserved = markAssistantTurnFinished(makeHistory(), {
+      turnId: 'assistant-1',
+      endedAt: 1000,
+      preserveAsyncQuestions: true,
+    });
+    expect(
+      (preserved[0] as Extract<SessionEntry, { role: 'assistant' }>).items.map((item) =>
+        item.type === 'tool_call' ? item.permissionRequest?.outcome : undefined
+      )
+    ).toEqual([undefined, { outcome: 'cancelled' }]);
   });
 });

@@ -2,8 +2,8 @@ import { expect, type Locator } from '@playwright/test';
 
 /**
  * The composer's text, read in the page from either composer element: the
- * mention editor (one paragraph of text, line breaks and chips) or the plain
- * textarea a composer without mention sources renders.
+ * mention editor (paragraphs of text, line breaks and chips) or a plain
+ * textarea. Paragraph boundaries and inline breaks each count as one newline.
  */
 export function composerText(composer: Locator): Promise<string> {
   return composer.evaluate((element) => {

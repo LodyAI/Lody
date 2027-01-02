@@ -364,6 +364,9 @@ async fn edit_and_resend(
     )
     .map_err(|_| refusal("E2EE_SIGNATURE_UNAVAILABLE", "e2ee_signature_unavailable"))?;
 
+    runner
+        .record_input_cancel(workspace_id, session_id, expected, true)
+        .map_err(internal)?;
     runner.stop_session_runtime(workspace_id, session_id).await;
     let now_ms = runner.deps.clock.now_epoch_ms().as_i64();
     let meta_fields = BTreeMap::from([

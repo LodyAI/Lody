@@ -394,6 +394,8 @@ export const sessionHistorySchema = schema.LoroMap({
   /** Encrypted only: this machine wrote the row by promoting a queue item. The row's
    * signer is then not its author, so the start needs the input's own evidence. */
   queuedInput: schema.Boolean({ required: false }),
+  /** Original host-claimed queue revision, retained across status updates. */
+  queueRevisionId: schema.String({ required: false }),
   /** Encrypted only: the signed execution intent record, written in the same commit
    * as the content it covers. See `e2ee-execution-intent.ts`. */
   e2eeIntent: schema.String({ required: false }),
@@ -553,6 +555,19 @@ export const sessionDocSchema = schema({
   session: sessionSchema,
   history: schema.LoroList(sessionHistorySchema, (item) => item.id),
   mq: schema.LoroMovableList(messageQueueItemSchema, (item) => item.$cid, { required: false }),
+  // Only the Session owner mutates these immutable rows and decisions.
+  // Control projections can arrive independently of the history window.
+  inputQueue: schema.LoroList(schema.Any({ defaultLoroText: false }), undefined, {
+    required: false,
+  }),
+  inputQueueHeads: schema.LoroMap({}, { required: false }).catchall(schema.String()),
+  inputQueueClaims: schema.LoroMap({}, { required: false }).catchall(schema.String()),
+  inputQueueReceipts: schema
+    .LoroMap({}, { required: false })
+    .catchall(schema.Any({ defaultLoroText: false })),
+  inputQueueOffers: schema
+    .LoroMap({}, { required: false })
+    .catchall(schema.Any({ defaultLoroText: false })),
   /** Explicit human-send outbox. Never inferred from user role or Agent authors. */
   humanInputReceipts: schema
     .LoroMap({}, { required: false })

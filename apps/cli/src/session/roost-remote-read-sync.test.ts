@@ -1,3 +1,4 @@
+import { isSessionReplicaBusy } from './session-execution';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -27,6 +28,7 @@ import {
   ROOST_REMOTE_BACKWARD_STATE_TABLE,
   RoostRemoteReadSyncLegacy,
   acquireRoostRemoteReadClient,
+  type RoostRemoteReadRoomHandle,
   makeRoostRemoteReadSync,
   roostRemoteLocalStreamId,
 } from './roost-remote-read-sync';
@@ -1044,6 +1046,19 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
             idleUnsubscribeMs: 1_000,
           });
 
+          const count = async (h: RoostRemoteReadRoomHandle) =>
+            (await h.history.readVisiblePrimaries()).length;
+          // Rooms settle and close through real I/O, which the test clock does not
+          // wait for, so advance it in steps. Each list read comes before the idle
+          // deadline: one that renewed it would keep the room resident for good.
+          const expectIdleRoomsReleased = Effect.fnUntraced(function* (sessionId: SessionId) {
+            for (let step = 0; step < 100 && sync.activeRoomCount() > 0; step += 1) {
+              yield* TestClock.adjust(Duration.millis(800));
+              yield* sync.withRoom(sessionId, count, { list: 'replica' });
+            }
+            expect(sync.activeRoomCount()).toBe(0);
+          });
+
           const unsub1 = yield* sync.subscribe(s1, () => {});
           yield* sync.withRoom(s1, async (h) => h.history.countVisiblePrimaries(10));
           yield* TestClock.adjust(Duration.millis(200));
@@ -1058,11 +1073,26 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
           expect(sync.activeRoomCount()).toBe(1);
 
           unsub1();
-          yield* TestClock.adjust(Duration.millis(1_600));
-          expect(sync.activeRoomCount()).toBe(0);
+          yield* expectIdleRoomsReleased(s1);
 
           const headGate = Promise.withResolvers<void>();
           server.setHeadGate(headGate.promise);
+          const fromReplica = server.requests.length;
+          expect(yield* sync.withRoom(s1, count, { list: 'replica' })).toBe(1);
+          expect(sync.activeRoomCount()).toBe(0);
+          expect(server.requests).toHaveLength(fromReplica);
+
+          // Overlapping scans reuse pending work. While the network is held,
+          // neither the third session nor repeat reads may displace a room.
+          const counts = yield* Effect.all(
+            [s1, s2, s3, s1, s2, s3].map((id) => sync.withRoom(id, count, { list: 'refresh' })),
+            { concurrency: 'unbounded' }
+          );
+          expect(counts).toEqual([1, 1, 1, 1, 1, 1]);
+          yield* Effect.promise(() => vi.waitFor(() => expect(sync.activeRoomCount()).toBe(2)));
+          expect(
+            new Set(server.requests.slice(fromReplica).map((req) => req.path)).size
+          ).toBeLessThanOrEqual(2);
           const nonBlockingCount = yield* sync.withRoom(
             sSlow,
             async (h) => (await h.history.readVisiblePrimaries()).length,
@@ -1070,6 +1100,8 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
           );
           expect(nonBlockingCount).toBe(0);
           headGate.resolve();
+          yield* sync.withRoom(s3, count);
+          yield* expectIdleRoomsReleased(s3);
 
           yield* sync.close;
         })
@@ -1139,9 +1171,13 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
 
         const hangGate = Promise.withResolvers<void>();
         server.setHeadGate(hangGate.promise);
-        await expect(
-          sync.withRoom(sessionId, async () => 'unreachable', { timeoutMs: 120 })
-        ).rejects.toBeInstanceOf(RoostCloudHistoryTransportError);
+        // A late health event from the refused reconnect can fail the first
+        // waiter with 503 before the hung reconnect's timeout settles.
+        await vi.waitFor(async () => {
+          await expect(
+            sync.withRoom(sessionId, async () => 'unreachable', { timeoutMs: 120 })
+          ).rejects.toBeInstanceOf(RoostCloudHistoryTransportError);
+        });
         server.setHeadGate(null);
         hangGate.resolve();
 
@@ -1232,6 +1268,9 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
       const warmed = await backend.history.readLatestDirectoryPage!(20);
       expect(warmed.rows).toHaveLength(20);
       const backwardBeforeZero = server.requests.filter((r) => r.direction === 'backward').length;
+      // The already-open reader would normally backfill all 45 rows. A list
+      // may inspect the existing 40 but must not start the next backward read.
+      expect(await isSessionReplicaBusy(backend, { list: 'replica' })).toBe(false);
       const nonBlockingBackend = await factory(makeFakeSessionDoc(sessionId, 0), {
         historyBackend: 'roost',
       });

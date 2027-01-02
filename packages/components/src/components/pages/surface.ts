@@ -26,7 +26,6 @@ export const pageSurface = stylex.create({
   fullWidth: { width: '100%' },
   center: { textAlign: 'center' },
   centeredRow: { display: 'flex', justifyContent: 'center' },
-  row: { display: 'flex', alignItems: 'center' },
   field: { display: 'grid', gap: themeSpace[2] },
   form: { display: 'grid', gap: themeSpace[4] },
   stack1: {
@@ -49,19 +48,9 @@ export const pageSurface = stylex.create({
   heroIcon: { height: themeSpace[6], width: themeSpace[6], color: themeColors.primary },
   smallIcon: { height: themeSpace[4], width: themeSpace[4] },
   spinnerMargin: { marginRight: themeSpace[2] },
-  error: {
-    fontSize: themeFontSize.sm,
-    lineHeight: themeLineHeight.sm,
-    color: themeColors.destructive,
-  },
   hint: {
     fontSize: themeFontSize.xs,
     lineHeight: themeLineHeight.xs,
     color: themeColors.mutedForeground,
-  },
-  smallError: {
-    fontSize: themeFontSize.xs,
-    lineHeight: themeLineHeight.xs,
-    color: themeColors.destructive,
   },
 });

@@ -42,6 +42,7 @@ fn is_lifecycle_meta_field(field: &str) -> bool {
             | "latestUserMsgId"
             | "lastHandledUserMsgId"
             | "processingUserMsgId"
+            | "processingOwnedInputId"
             | "lastCanceledTurn"
             | "messageQueueUpdatedAt"
             | "acpSessionId"

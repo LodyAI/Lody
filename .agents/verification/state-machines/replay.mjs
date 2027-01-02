@@ -2,19 +2,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import { createRequire } from 'node:module';
+import { replayTools } from './replay-tools.mjs';
 import { pathToFileURL } from 'node:url';
 
 const root = path.resolve(process.argv[2]);
 const tools = path.resolve(process.argv[3] ?? '/tmp/lody-inbox-verification-tools');
 const variant = process.argv[4] ?? 'current';
 const faultMode = process.argv[5] ?? 'trigger';
-const require = createRequire(path.join(tools, 'package.json'));
-for (const [name, version] of Object.entries({effect:'4.0.2',zod:'4.3.6','better-sqlite3':'13.0.3',esbuild:'0.28.2'})) {
-  const installed = JSON.parse(await fs.readFile(path.join(tools,'node_modules',name,'package.json'),'utf8'));
-  assert.equal(installed.version, version, 'Verifier dependency version mismatch: '+name);
-}
-const { build } = require('esbuild');
+const { require, build } = replayTools(root, tools);
 const Database = require('better-sqlite3');
 const { Effect, Layer, ManagedRuntime, Deferred, Exit } = await import(pathToFileURL(require.resolve('effect')).href);
 const { TestClock } = await import(pathToFileURL(require.resolve('effect/testing')).href);
@@ -30,7 +25,6 @@ await build({
   stdin:{contents:['inbox/service','inbox/sqlite','inbox/execution-owner','platform/inbox-repository'].map(s=>'export * from '+JSON.stringify(path.join(root,'apps/cli/src/orchestration',s+'.ts'))+';').join('\n'),resolveDir:root,loader:'ts'},
   outfile,bundle:true,format:'esm',platform:'node',packages:'external',logLevel:'silent',
   plugins:[{name:'verification-boundary',setup(builder){
-    builder.onResolve({filter:/^(effect|zod|better-sqlite3)$/},args=>({path:require.resolve(args.path),external:true}));
     builder.onResolve({filter:/^@\/utils\/logger$/},()=>({path:'logger',namespace:'verification'}));
     builder.onLoad({filter:/.*/,namespace:'verification'},()=>({contents:'export const getLogger = () => ({ warn() {} });',loader:'js'}));
     builder.onLoad({filter:/\/inbox\/(service|sqlite)\.ts$/},async args=>{
@@ -41,7 +35,7 @@ await build({
         if(variant==='drop-retry')text=replaceOnce(text,'            settlements.set(batch.batchId, receipt);','            // Deliberately broken: forget the unconfirmed receipt.','drop unconfirmed settlement');
         if(variant==='unsafe-submit') {
           const start=text.indexOf('                  if (\n                    quiesced ||');
-          const end=text.indexOf('                  // Return a container:',start);
+          const end=text.indexOf('                  return yield* Effect.try({',start);
           assert.ok(start>=0&&end>start,'Submit refusal branch moved');
           text=text.slice(0,start)+text.slice(end);mutations.push('remove actual-start refusal branch');
         }
@@ -67,10 +61,14 @@ function fixture(disk=false) {
   const sql=new m.InboxSqlite(db,()=> '2026-11-09T00:00:00.000Z');
   sql.activate('w','owner');
   const input=(sessionId,id='human-'+sessionId)=>({workspaceId:'w',sessionId,userId:'u',inputId:id,kind:'human',config:{}});
-  const add=(sessionId,id='result-'+sessionId)=>db.transaction(()=>sql.indexCompletion({workspaceId:'w',requesterSessionId:sessionId,requesterUserId:'u',operationId:id,kind:'session_chat',frozenContinuationConfig:{inputConfig:{}},initiatorChainDepth:0,createdAt:'2026-11-09T00:00:00.000Z',finishedAt:'2026-11-09T00:00:00.000Z',completion:{type:'result',value:{items:[]}}})).immediate();
+  const add=(sessionId,id='result-'+sessionId,depth=0,items=[])=>db.transaction(()=>sql.indexCompletion({workspaceId:'w',requesterSessionId:sessionId,requesterUserId:'u',operationId:id,kind:'session_chat',frozenContinuationConfig:{inputConfig:{}},initiatorChainDepth:depth,createdAt:'2026-11-09T00:00:00.000Z',finishedAt:'2026-11-09T00:00:00.000Z',completion:{type:'result',value:{items}}})).immediate();
   let runtime;
   const startRuntime=async (ports,clockLayer)=>{
-    const deps=Layer.mergeAll(m.inboxRepositoryLayer(sql),Layer.succeed(m.ExecutionMembers,{members:b=>Effect.try(()=>sql.members(b))}),Layer.succeed(m.InboxExecution,{ready:()=>false,admit:()=>true,launch:()=>Effect.void,report:()=>Effect.void,...ports}));
+    const deps=Layer.mergeAll(m.inboxRepositoryLayer(sql),Layer.succeed(m.ExecutionMembers,{
+      members: b => Effect.try(() => sql.members(b)),
+      sources: b => Effect.try(() => sql.memberSources(b)),
+      narrow: (b, id, drop) => Effect.try(() => sql.narrow(b, id, drop)),
+    }),Layer.succeed(m.InboxExecution,{ready:()=>false,admit:()=>true,launch:()=>Effect.void,report:()=>Effect.void,...ports}));
     let layer=m.OperationInbox.layer('w','owner').pipe(Layer.provideMerge(deps));
     if(clockLayer)layer=layer.pipe(Layer.provideMerge(clockLayer));
     runtime=ManagedRuntime.make(layer);
@@ -195,6 +193,93 @@ try {
     assert.ok(f.sql.pending('w').some(x=>x.input.sessionId==='A'),'Failed A evidence must remain retryable');
     f.db.exec('DROP TRIGGER fail_prepare_A');
   });
+  if (variant === 'current' && faultMode === 'trigger') {
+    await safety('Only the current owner can narrow a prepared batch before submission', async f => {
+      const input = f.input('B');
+      f.sql.accept(input);
+      f.add('B', 'keep');
+      f.add('B', 'drop');
+      const {run} = await f.startRuntime();
+      const owner = await run(m.makeExecutionOwner(input, 'owner-B'));
+      const original = owner.batch;
+      const [keep, drop] = await run(owner.sources);
+      assert.equal(f.sql.acknowledgeOperation(input, 'keep'), false, 'ReadHonorsClaim: claimed row');
+      assert.equal(f.sql.narrow(original, 'stale', [drop.sequence]), undefined);
+      assert.equal(await run(owner.narrow([keep.sequence, drop.sequence])), false);
+      assert.equal(await run(owner.narrow([drop.sequence])), true);
+      assert.deepEqual((await run(owner.members)).map(x => x.operationId), ['keep']);
+      assert.deepEqual(f.sql.unreadCompleted(input).members.map(x => x.operationId), ['drop']);
+      assert.equal(f.sql.fence(original, 'owner-B'), false, 'Stale membership must not submit');
+      await run(owner.submit(() => Promise.resolve()));
+      assert.equal(await run(owner.narrow([keep.sequence])), false);
+      await run(owner.finish('normal'));
+      assert.deepEqual(f.sql.unreadCompleted(input).members.map(x => x.operationId), ['drop']);
+    });
+
+    await safety('Only eligible results can start an automatic continuation', async f => {
+      f.add('standalone', 'detached', 0, [{status: 'succeeded', standalone: true}]);
+      assert.deepEqual(f.sql.pending('w'), []);
+      for (const depth of [15, 16, 17]) {
+        const session = 'depth-' + depth;
+        f.add(session, 'result-' + depth, depth);
+        const item = f.sql.pending('w').find(x => x.input.sessionId === session);
+        const batch = f.sql.prepare(item.input, 'owner', item.intentId);
+        if (depth <= 16) assert.equal(batch.chainDepth, depth);
+        else {
+          assert.equal(batch, undefined);
+          assert.equal(f.sql.unreadCompleted(item.input).total, 1);
+          assert.equal(f.sql.depthLimitedIntents('w')[0].intentId, item.intentId);
+        }
+      }
+    });
+
+    await safety('An unconsumed launch retries the same batch on its own schedule', async f => {
+      const attempts = [];
+      const starts = [];
+      let service, ready = false;
+      const runtime = await f.startRuntime({
+        ready: () => true,
+        launch: batch => Effect.gen(function* () {
+          attempts.push(batch.batchId);
+          if (!ready) return;
+          assert.equal(yield* service.begin(batch, 'exec'), true);
+          yield* service.submit(batch, batch, 'exec', () => starts.push(batch.batchId));
+          yield* service.settle(batch, 'settled');
+          yield* service.release({...batch, executionId: 'exec', outcome: 'normal'});
+        }),
+      }, TestClock.layer());
+      service = runtime.service;
+      const advance = async ms => {
+        await runtime.run(TestClock.adjust(ms));
+        await runtime.run(TestClock.adjust(0));
+      };
+      f.add('B');
+      await runtime.run(service.wake);
+      await advance(0);
+      assert.equal(attempts.length, 1);
+      for (const delay of [1000, 2000, 4000, 8000, 16000, 30000, 30000]) {
+        const before = attempts.length;
+        await runtime.run(service.wake);
+        await advance(delay - 1);
+        assert.equal(attempts.length, before, 'RelaunchRespectsHold: wake bypassed the timer');
+        await advance(1);
+        assert.equal(attempts.length, before + 1, 'Unconsumed launch must retry');
+      }
+      ready = true;
+      const release = async sessionId => {
+        await runtime.run(service.release({...f.input(sessionId), executionId: 'other', outcome: 'normal'}));
+        await advance(0);
+      };
+      await release('A');
+      assert.deepEqual(starts, []);
+      await release('B');
+      assert.deepEqual(starts, [attempts[0]], 'Same-session release must unblock the held intent');
+      assert.deepEqual(f.sql.pending('w'), []);
+      await advance(60000);
+      assert.equal(new Set(attempts).size, 1);
+      assert.deepEqual(starts, [attempts[0]]);
+    });
+  }
   await safety('A synchronous launch exception cannot strand the running latch or later Inbox input',async f=>{
     f.add('B');let armed=false,rejectOnce=true,run;const starts=[];
     const rejected=Deferred.makeUnsafe(),done=Deferred.makeUnsafe();
@@ -268,13 +353,38 @@ try {
     else await run(ownerA.finish('normal'));
     if(variant!=='drop-retry') {armed=true;await run(runtime.service.wake);await run(Deferred.await(firstObserved));armed=false;}
     allowB=true;
+    // Keep the original unread B progress witness. First force the other order
+    // against the same failed A receipt, waiting for the actual prepare transaction.
+    let readSettlement;
+    if (variant === 'current' && faultMode === 'trigger') {
+      f.add('B', 'already-read');
+      const item = f.sql.pending('w').find(x => x.input.sessionId === 'B');
+      assert.equal(f.sql.acknowledgeOperation(item.input, 'already-read'), true);
+      const prepared = Deferred.makeUnsafe();
+      const original = f.sql.prepare;
+      f.sql.prepare = function (...args) {
+        const batch = original.apply(this, args);
+        if (args[2] === item.intentId) Deferred.doneUnsafe(prepared, Effect.void);
+        return batch;
+      };
+      try {
+        await run(runtime.service.wake);
+        await run(Deferred.await(prepared));
+      } finally {
+        f.sql.prepare = original;
+      }
+      readSettlement = f.db.prepare('SELECT state FROM inbox_intents WHERE intent_id=?').get(item.intentId).state;
+      assert.equal(readSettlement, 'settled_empty');
+      assert.equal(f.sql.pending('w').some(x => x.intentId === item.intentId), false);
+      assert.deepEqual(starts, [], 'ReadHonorsClaim: the acknowledged result started work');
+    }
     if(faultMode!=='sqlite-full') f.add('B');
     assert.ok(f.sql.pending('w').some(x=>x.input.sessionId==='B'));
     const retryObserved=Deferred.makeUnsafe();const port=await run(m.InboxExecution);
     port.report=()=>Effect.sync(()=>Deferred.doneUnsafe(retryObserved,Effect.void));
     await run(runtime.service.wake);
     if(variant==='blocked-scan')await run(Deferred.await(retryObserved));else await run(Deferred.await(launched));
-    result={faultMode,faultCodes:[...new Set(faultCodes)],property:'HealthySessionProgress',result:starts.includes('B')?'PASS':'FAIL',aSlotReleased:!f.sql.activeExecution('w','A'),bHasPendingIntent:f.sql.pending('w').some(x=>x.input.sessionId==='B'),startedBeforeRepair:[...starts],aBatchBeforeRepair:f.sql.getBatch(batch.batchId,a).state};
+    result={faultMode,readSettlement,faultCodes:[...new Set(faultCodes)],property:'HealthySessionProgress',result:starts.includes('B')?'PASS':'FAIL',aSlotReleased:!f.sql.activeExecution('w','A'),bHasPendingIntent:f.sql.pending('w').some(x=>x.input.sessionId==='B'),startedBeforeRepair:[...starts],aBatchBeforeRepair:f.sql.getBatch(batch.batchId,a).state};
     // New explicit input in A must remain usable too; a failed old settlement
     // is not a permanent fence on that conversation or its future Inbox results.
     f.add('A','fresh-result-A');const freshA=f.input('A','fresh-A-during-old-write-fault');

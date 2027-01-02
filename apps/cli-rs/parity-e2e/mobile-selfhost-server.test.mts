@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
 import { on, once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { get as getHttps } from 'node:https';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1317,6 +1318,93 @@ test('client creation publishes the verified workspace to both mobile directorie
     assert.equal(encrypted.length, 1);
     assert.equal(encrypted[0]!.name, 'Mobile creation');
     assert.equal(encrypted[0]!.genesisHash, vector.recordHashes[0]);
+  }
+});
+
+test('opt-in iOS WebView CORS admits only loopback HTTPS Streams without cookie authority', async (t) => {
+  const certDir = mkdtempSync(join(tmpdir(), 'lody-ios-cors-'));
+  t.after(() => rmSync(certDir, { recursive: true, force: true }));
+  const options = { certDir, port: 0, startDaemon: false, seedE2ee: false };
+  await assert.rejects(async () => {
+    const invalid = await startMobileSelfhostServer({
+      ...options,
+      iosWebView: true,
+      httpOnly: true,
+    });
+    await invalid.close();
+  }, /direct HTTPS/);
+  for (const iosWebView of [false, true]) {
+    const server = await startMobileSelfhostServer({ ...options, splitOrigins: true, iosWebView });
+    t.after(() => server.close());
+    const dispatcher = new Agent({ connect: { ca: readFileSync(server.caCertPath!, 'utf8') } });
+    t.after(() => dispatcher.close());
+    const { workerUrl, siteUrl, convexUrl } = server.readyInfo;
+    const stream = '/ds/lody/missing:meta/bootstrap';
+    const origin = 'https://lody.ai';
+    for (const [url, from, allowed] of [
+      [workerUrl + stream, origin, iosWebView],
+      [workerUrl + stream, origin + '.example', false],
+      [siteUrl + stream, origin, false],
+      [workerUrl + '/api/auth/sign-in/email', origin, false],
+      [convexUrl + '/__state', origin, false],
+    ] as const) {
+      const response = await undiciFetch(url, {
+        dispatcher,
+        method: 'OPTIONS',
+        headers: {
+          origin: from,
+          'access-control-request-method': 'GET',
+          'access-control-request-headers': 'authorization,x-loro-client,x-loro-context',
+        },
+      });
+      assert.equal(response.status, 204);
+      assert.equal(response.headers.get('access-control-allow-origin'), allowed ? origin : null);
+      if (allowed) {
+        const headers = response.headers
+          .get('access-control-allow-headers')
+          ?.toLowerCase()
+          .split(', ');
+        for (const name of ['authorization', 'x-loro-client', 'x-loro-context']) {
+          assert.ok(headers?.includes(name), name);
+        }
+      }
+      assert.equal(response.headers.get('access-control-allow-credentials'), null);
+    }
+  }
+});
+
+test('iOS peer discovery pins Streams to the selected test relay only', async (t) => {
+  const certDir = mkdtempSync(join(tmpdir(), 'lody-ios-peer-'));
+  t.after(() => rmSync(certDir, { recursive: true, force: true }));
+  const options = { certDir, port: 0, startDaemon: false, seedE2ee: false, iosPeerPort: 18445 };
+  await assert.rejects(startMobileSelfhostServer(options), /--ios-webview/);
+  const server = await startMobileSelfhostServer({ ...options, iosWebView: true });
+  t.after(() => server.close());
+  const { httpsOrigin, iosPeerPort } = server.readyInfo;
+  const peer = '127.0.0.1:' + iosPeerPort;
+  for (const host of [peer, 'attacker.invalid:18445', '127.0.0.1:1234']) {
+    const body = await new Promise<string>((resolve, reject) => {
+      getHttps(
+        httpsOrigin + '/.well-known/lody-configuration',
+        {
+          ca: readFileSync(server.caCertPath!),
+          servername: '',
+          headers: { host, 'x-lody-public-origin': 'https://untrusted.invalid' },
+        },
+        (res) => {
+          let data = '';
+          res.on('data', (chunk) => {
+            data += chunk;
+          });
+          res.on('error', reject);
+          res.on('end', () => resolve(data));
+        }
+      ).on('error', reject);
+    });
+    const config = JSON.parse(body);
+    const expected = host === peer ? 'https://' + peer : httpsOrigin;
+    assert.equal(config.controlApiUrl, expected);
+    assert.equal(config.streamsSyncUrl, expected);
   }
 });
 

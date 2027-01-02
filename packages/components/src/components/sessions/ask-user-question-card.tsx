@@ -4,12 +4,13 @@ import {
   AskUserQuestionCard as PureAskUserQuestionCard,
   type AskUserQuestionCardMode,
   type AskUserQuestionCardProps as PureAskUserQuestionCardProps,
+  type AskUserQuestionDraft,
 } from '@lody/views/ask-user-question-card';
 import { Dialog } from '@/ui/dialog';
 import { Tooltip } from '@/ui/armed-overlays';
 import { MarkdownRenderer } from '../ai-gui/markdown-renderer';
 
-export type { AskUserQuestionCardMode };
+export type { AskUserQuestionCardMode, AskUserQuestionDraft };
 
 export type AskUserQuestionCardProps = Pick<
   PureAskUserQuestionCardProps,

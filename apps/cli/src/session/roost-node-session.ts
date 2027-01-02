@@ -137,6 +137,7 @@ import {
 } from './roost-dispatch-index';
 import {
   dispatchEntry,
+  selectDispatchHistory,
   type SessionDispatchEntry,
   type SessionDispatchSelection,
   type SessionDispatchSelector,
@@ -1752,38 +1753,23 @@ const createNodeServicesForLease = async (
       latest = await readGoalProjection(historyHost, cursor, count).catch(() => undefined);
     return latest;
   };
-  const readGoalAtInspection: InspectionQuery<SessionGoalMessage | null> = async (
+  const readGoalAtInspection: InspectionQuery<RoostGoalProjection> = async (
     index,
     checkpoint,
     source
   ) => {
-    const cursor = BigInt(checkpoint.header.cursor);
-    let latest = await readCertifiedGoal(cursor, checkpoint.header.count);
-    if (latest === undefined) {
-      latest = null;
-      for (let end = checkpoint.header.count; end > 0; end -= 500) {
-        const rows = await index.range(checkpoint, Math.max(0, end - 500), end);
-        const goalCandidates = rows.filter((row) =>
-          Boolean(projectLatestGoal([{ id: row.entry.id, items: index.inspection(row).goals }]))
-        );
-        if (!goalCandidates.length) continue;
-        const eligibleCandidates = isEncryptedExecutionSession
-          ? await filterLocalOwnedDispatchRows(source, goalCandidates)
-          : goalCandidates;
-        for (let position = eligibleCandidates.length - 1; position >= 0; position--) {
-          const row = eligibleCandidates[position]!;
-          const complete = await readIndexedEntries(source, [row]);
-          latest = projectLatestGoal(complete, row.position);
-          if (latest) break;
-        }
-        if (latest) break;
+    for (let end = checkpoint.header.count; end > 0; end -= 500) {
+      const rows = await index.range(checkpoint, Math.max(0, end - 500), end);
+      const candidates = rows.filter((row) =>
+        Boolean(projectLatestGoal([{ id: row.entry.id, items: index.inspection(row).goals }]))
+      );
+      const eligible = await filterLocalOwnedDispatchRows(source, candidates);
+      for (const row of eligible.reverse()) {
+        const latest = projectLatestGoal(await readIndexedEntries(source, [row]), row.position);
+        if (latest) return latest;
       }
     }
-    if (operationCursor === undefined && cursor === knownCursor) {
-      goalProjection = latest;
-      goalCoveredStart = latest?.position ?? 0;
-    }
-    return latest ? clone(latest.goal) : null;
+    return null;
   };
   const rememberPageEntries = (start: number, projected: readonly SessionEntry[]): void => {
     for (const [offset, turn] of projected.entries()) {
@@ -2262,22 +2248,103 @@ const createNodeServicesForLease = async (
     },
   };
 
+  const enqueueOwner = <T>(query: () => Promise<T>): Promise<T> => {
+    const next = writeSerial.then(query);
+    writeSerial = next.then(
+      () => {},
+      () => {}
+    );
+    return next;
+  };
+
+  // Only a read or an uncommitted command may yield for a missing projection.
+  // Never keep the history writer behind a rebuild (including a repair started
+  // by a permission lookup). A retry makes a new cursor observation.
+  class MissingProjection {
+    readonly generation = readGeneration;
+    constructor(
+      readonly index: RoostDispatchIndex,
+      readonly cursor: bigint
+    ) {
+      index.forget();
+    }
+  }
+  let repair:
+    | {
+        request: MissingProjection;
+        controller: AbortController;
+        done: Promise<void>;
+      }
+    | undefined;
+  const repairDispatch = (request: MissingProjection) => {
+    const { index, cursor, generation } = request;
+    if (closing || disposed) throw new Error('Roost session backend is disposed');
+    if (generation !== readGeneration || cursor !== knownCursor || index !== dispatchIndex())
+      throw staleRead();
+    if (
+      repair?.request.index === index &&
+      repair.request.cursor === cursor &&
+      repair.request.generation === generation
+    )
+      return repair.done;
+    repair?.controller.abort(staleRead());
+    const controller = new AbortController();
+    const { signal } = controller;
+    const done = new Promise<void>((resolve, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      // The builder must not populate the writer's row cache after a cursor change.
+      void rebuildDispatchIndex(new RoostDispatchIndex(index.host, signal), cursor).then(
+        resolve,
+        reject
+      );
+    }).finally(() => {
+      if (repair?.controller === controller) repair = undefined;
+    });
+    repair = { request, controller, done };
+    return done;
+  };
+  const onOwner = async <T>(query: () => Promise<T>): Promise<T> => {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await enqueueOwner(query);
+      } catch (error) {
+        if (!(error instanceof MissingProjection)) throw error;
+        if (attempt >= 3) throw staleRead();
+        try {
+          await repairDispatch(error);
+        } catch (failure) {
+          if (!(failure instanceof Error && 'code' in failure && failure.code === 'stale'))
+            throw failure;
+        }
+      }
+    }
+  };
+
+  const dispatchRow = (
+    entry: SessionEntry,
+    { primary }: VisibleMessageEntry,
+    position: number
+  ): RoostDispatchRow => ({
+    position,
+    entry: dispatchEntry(entry),
+    inspection: inspectHistoryEntry(entry),
+    segments: [
+      {
+        turnId: bytesHex(primary.turnId),
+        segmentId: 'primary',
+        ...(primary.segmentId !== 'primary' ? { physicalSegmentId: primary.segmentId } : {}),
+      },
+    ],
+  });
+
   const rebuildDispatchIndex = async (index: RoostDispatchIndex, cursor: bigint) => {
     const count = totalHistoryCount;
     const source = roostHistory;
     const host = historyHost;
     const generation = readGeneration;
     const verify = async () => {
-      await historyGeneration.resolve();
-      if (
-        source !== historyGeneration.history ||
-        host !== historyGeneration.host ||
-        generation !== readGeneration ||
-        cursor !== (await source.observedEventCursor())
-      ) {
-        needsRefresh = true;
-        throw staleRead();
-      }
+      index.signal?.throwIfAborted();
+      await validateHistoryCursor(cursor, source, host, generation);
     };
     const duplicatePrimarySentinel = Symbol('duplicate-primary');
     const pages = async function* (): AsyncGenerator<readonly RoostDispatchRow[]> {
@@ -2302,21 +2369,7 @@ const createNodeServicesForLease = async (
         const selected = projected.map((entry, offset): RoostDispatchRow => {
           if (seen.has(entry.id)) throw duplicatePrimarySentinel;
           seen.add(entry.id);
-          const primary = page.entries[offset]!.primary;
-          return {
-            position: start + offset,
-            entry: dispatchEntry(entry),
-            inspection: inspectHistoryEntry(entry),
-            segments: [
-              {
-                turnId: bytesHex(primary.turnId),
-                segmentId: 'primary',
-                ...(primary.segmentId !== 'primary'
-                  ? { physicalSegmentId: primary.segmentId }
-                  : {}),
-              },
-            ],
-          };
+          return dispatchRow(entry, page.entries[offset]!, start + offset);
         });
         yield selected;
         end = start;
@@ -2335,7 +2388,7 @@ const createNodeServicesForLease = async (
       }
     };
     try {
-      await index.rebuild(cursor, count, pages(), verify);
+      await index.rebuild(cursor, count, pages(), () => enqueueOwner(verify));
     } catch (error) {
       if (error !== duplicatePrimarySentinel) throw error;
       const rawCount = await source.countVisiblePrimaries();
@@ -2360,115 +2413,101 @@ const createNodeServicesForLease = async (
       }
       const dedupedVisible = dedupeVisibleEntries(rawVisible);
       const projected = await projectVisibleEntries(source, dedupedVisible, false, false);
-      const dedupedRows: RoostDispatchRow[] = projected.map((entry, position) => {
-        const primary = dedupedVisible[position]!.primary;
-        return {
-          position,
-          entry: dispatchEntry(entry),
-          inspection: inspectHistoryEntry(entry),
-          segments: [
-            {
-              turnId: bytesHex(primary.turnId),
-              segmentId: 'primary',
-              ...(primary.segmentId !== 'primary' ? { physicalSegmentId: primary.segmentId } : {}),
-            },
-          ],
-        };
-      });
+      const dedupedRows = projected.map((entry, position) =>
+        dispatchRow(entry, dedupedVisible[position]!, position)
+      );
       const singleStream = async function* (): AsyncGenerator<readonly RoostDispatchRow[]> {
         for (let offset = 0; offset < dedupedRows.length; offset += branchPageSize) {
           yield dedupedRows.slice(offset, offset + branchPageSize);
         }
       };
-      await index.rebuild(cursor, dedupedRows.length, singleStream(), verify);
-      totalHistoryCount = dedupedRows.length;
-      dedupedCursorCount = { host, cursor, count: dedupedRows.length };
-      knownExcludedPrimaryCount = { host, excluded: Math.max(0, rawCount - dedupedRows.length) };
-      if (previousRawWindowState?.host === host && previousRawWindowState.rawCount !== rawCount) {
-        previousRawWindowState = undefined;
-      }
-      loadedStartPosition = Math.max(0, dedupedRows.length - entries.length);
-      pageEntries.clear();
-      pageIdsByPosition.clear();
-      fullEntriesCache = undefined;
-      if (
-        operationCursor === undefined &&
-        publication.current()?.historyCount !== dedupedRows.length
-      ) {
-        await publication.publish(
-          cursor,
-          dedupedRows.length,
-          { kind: 'structure', from: 0, to: dedupedRows.length },
-          []
-        );
-      }
+      await index.rebuild(cursor, dedupedRows.length, singleStream(), () => enqueueOwner(verify));
+      await enqueueOwner(async () => {
+        await verify();
+        totalHistoryCount = dedupedRows.length;
+        dedupedCursorCount = { host, cursor, count: dedupedRows.length };
+        knownExcludedPrimaryCount = { host, excluded: Math.max(0, rawCount - dedupedRows.length) };
+        if (previousRawWindowState?.host === host && previousRawWindowState.rawCount !== rawCount) {
+          previousRawWindowState = undefined;
+        }
+        loadedStartPosition = Math.max(0, dedupedRows.length - entries.length);
+        pageEntries.clear();
+        pageIdsByPosition.clear();
+        fullEntriesCache = undefined;
+        if (
+          operationCursor === undefined &&
+          publication.current()?.historyCount !== dedupedRows.length
+        ) {
+          await publication.publish(
+            cursor,
+            dedupedRows.length,
+            { kind: 'structure', from: 0, to: dedupedRows.length },
+            []
+          );
+        }
+      });
     }
   };
 
-  const inspectionCheckpoint = async (index: RoostDispatchIndex, cursor: bigint) => {
-    let checkpoint = await index.checkpoint(cursor, totalHistoryCount);
-    if (checkpoint?.header.inspectionVersion !== 2) {
-      await rebuildDispatchIndex(index, cursor);
-      checkpoint = await index.checkpoint(cursor, totalHistoryCount);
-    }
-    if (!checkpoint || checkpoint.header.inspectionVersion !== 2) throw staleRead();
-    return checkpoint;
-  };
-  const validateInspection = async (
-    index: RoostDispatchIndex,
-    checkpoint: RoostDispatchCheckpoint,
+  const validateHistoryCursor = async (
+    cursor: bigint,
     source: NodeLodyHistory,
     host: RoostNodeStream,
     generation: number
   ) => {
-    await index.validate(checkpoint);
     await historyGeneration.resolve();
     if (
       source !== historyGeneration.history ||
       host !== historyGeneration.host ||
       generation !== readGeneration ||
-      checkpoint.header.cursor !== (await source.observedEventCursor()).toString()
+      cursor !== (await source.observedEventCursor())
     ) {
       needsRefresh = true;
       throw staleRead();
     }
   };
+
   type InspectionQuery<T> = (
     index: RoostDispatchIndex,
     checkpoint: RoostDispatchCheckpoint,
     source: NodeLodyHistory
   ) => Promise<T>;
-  const inspectAtCursor = async <T>(cursor: bigint, query: InspectionQuery<T>): Promise<T> => {
+  const inspectAtCursor = async <T>(
+    cursor: bigint,
+    query: InspectionQuery<T>,
+    options?: { dispatchOnly?: boolean; fromMembers?: (source: NodeLodyHistory) => Promise<T> }
+  ): Promise<T> => {
     if (knownCursor !== cursor) await reloadBranch({ publish: true });
     const source = roostHistory,
       host = historyHost,
       generation = readGeneration;
     const index = dispatchIndex();
-    let checkpoint = await inspectionCheckpoint(index, cursor);
     let result: T;
     try {
+      const checkpoint =
+        options?.fromMembers && repair?.request.index === index
+          ? undefined
+          : await index.checkpoint(cursor, totalHistoryCount);
+      if (!checkpoint || (!options?.dispatchOnly && checkpoint.header.inspectionVersion !== 2))
+        throw new MissingProjection(index, cursor);
       result = await query(index, checkpoint, source);
+      await index.validate(checkpoint);
     } catch (error) {
-      if (
-        !(error instanceof z.ZodError) &&
-        !(error instanceof SyntaxError) &&
-        !(error instanceof RoostDispatchIndexCorrupt)
-      )
-        throw error;
-      await rebuildDispatchIndex(index, cursor);
-      checkpoint = await inspectionCheckpoint(index, cursor);
-      result = await query(index, checkpoint, source);
+      if (options?.fromMembers) {
+        // Finalization drains these notices. Read the same history directly,
+        // without yielding the command to a potentially blocked repair.
+        index.forget();
+        result = await options.fromMembers(source);
+      } else if (
+        error instanceof z.ZodError ||
+        error instanceof SyntaxError ||
+        error instanceof RoostDispatchIndexCorrupt
+      ) {
+        throw new MissingProjection(index, cursor);
+      } else throw error;
     }
-    await validateInspection(index, checkpoint, source, host, generation);
+    await validateHistoryCursor(cursor, source, host, generation);
     return result;
-  };
-  const onOwner = <T>(query: () => Promise<T>): Promise<T> => {
-    const next = writeSerial.then(query);
-    writeSerial = next.then(
-      () => {},
-      () => {}
-    );
-    return next;
   };
   const inspectHistory = <T>(query: InspectionQuery<T>): Promise<T> =>
     onOwner(() =>
@@ -2491,14 +2530,39 @@ const createNodeServicesForLease = async (
   };
   const inspectionToken = (rows: readonly HistoryQueryRow[]) =>
     createHash('sha256').update(jsonStringifyRoostSafe(rows)).digest('hex');
+  const readGoalFromMembers = async (source: NodeLodyHistory): Promise<RoostGoalProjection> => {
+    let end = totalHistoryCount;
+    let before: Uint8Array | undefined;
+    while (end > 0) {
+      if (closing || disposed) throw new Error('Roost session backend is disposed');
+      const { page } = await readLogicalVisiblePrimaryPage(
+        source,
+        before ? { before } : { latest: true },
+        'backward',
+        branchPageSize,
+        { alwaysFilterExternal: true }
+      );
+      end -= page.entries.length;
+      if (end < 0 || !page.entries.length || (end > 0 && (!page.hasMore || !page.oldestTurnId)))
+        throw staleRead();
+      const entries = await projectVisibleEntries(source, page.entries, false, false);
+      const latest = projectAuthoritativeGoalPage(entries, end, page.entries);
+      if (latest) return latest;
+      before = page.oldestTurnId ?? undefined;
+    }
+    return null;
+  };
   const readGoalDirect = async () => {
     const cursor = await roostHistory.observedEventCursor();
     if (cursor !== knownCursor) {
       needsRefresh = true;
       throw staleRead();
     }
-    const latest = await readCertifiedGoal(cursor, totalHistoryCount);
-    if (latest === undefined) return inspectAtCursor(cursor, readGoalAtInspection);
+    let latest = await readCertifiedGoal(cursor, totalHistoryCount);
+    if (latest === undefined)
+      latest = await inspectAtCursor(cursor, readGoalAtInspection, {
+        fromMembers: readGoalFromMembers,
+      });
     goalProjection = latest;
     goalCoveredStart = latest?.position ?? 0;
     return latest ? clone(latest.goal) : null;
@@ -2506,7 +2570,7 @@ const createNodeServicesForLease = async (
   const foldMemberHistory = async <T>(
     source: NodeLodyHistory,
     create: () => T,
-    visit: (state: T, entry: SessionHistoryInput) => void,
+    visit: (state: T, entry: SessionHistoryInput, member: VisibleMessageEntry) => void,
     excludeTurnId?: string
   ): Promise<T> => {
     const state = create();
@@ -2515,10 +2579,10 @@ const createNodeServicesForLease = async (
       if (closing || disposed) throw new Error('Roost session backend is disposed');
       const keepEntries = await filterLatestVisibleEntries(source, page.entries);
       const projected = await projectVisibleEntries(source, keepEntries, false, false);
-      for (const entry of projected) {
+      for (const [offset, entry] of projected.entries()) {
         if (closing || disposed) throw new Error('Roost session backend is disposed');
         if (entry.id === excludeTurnId) continue;
-        visit(state, entry as SessionHistoryInput);
+        visit(state, entry, keepEntries[offset]!);
       }
       if (!page.hasMore || !page.newestTurnId) break;
       page = await source.readVisiblePrimaryPage({
@@ -2549,16 +2613,7 @@ const createNodeServicesForLease = async (
           throw staleRead();
         }
         const result = await read();
-        await historyGeneration.resolve();
-        if (
-          source !== historyGeneration.history ||
-          host !== historyGeneration.host ||
-          generation !== readGeneration ||
-          cursor !== (await source.observedEventCursor())
-        ) {
-          needsRefresh = true;
-          throw staleRead();
-        }
+        await validateHistoryCursor(cursor, source, host, generation);
         return result;
       })
     );
@@ -2583,53 +2638,27 @@ const createNodeServicesForLease = async (
   ): Promise<SessionDispatchSelection> => {
     if (closing || disposed) return Promise.reject(new Error('Roost session backend is disposed'));
     const requested = [...includeTurnIds];
-    const next = writeSerial.then(() =>
-      readStable(async () => {
-        const cursor = await roostHistory.observedEventCursor();
-        if (knownCursor !== cursor) await reloadBranch({ publish: true });
-        const index = dispatchIndex();
-        let checkpoint = await index.checkpoint(cursor, totalHistoryCount);
-        if (!checkpoint) {
-          await rebuildDispatchIndex(index, cursor);
-          checkpoint = await index.checkpoint(cursor, totalHistoryCount);
-        }
-        if (!checkpoint) throw staleRead();
-        let result: SessionDispatchEntry[];
-        try {
-          result = await index.read(checkpoint, requested);
-        } catch (error) {
-          if (
-            !(error instanceof z.ZodError) &&
-            !(error instanceof SyntaxError) &&
-            !(error instanceof RoostDispatchIndexCorrupt)
-          ) {
-            index.forget();
-            throw error;
-          }
-          await rebuildDispatchIndex(index, cursor);
-          const repaired = await index.checkpoint(cursor, totalHistoryCount);
-          if (!repaired) throw staleRead();
-          checkpoint = repaired;
-          result = await index.read(repaired, requested);
-        }
-        const turnId = select?.(result);
-        const selected = turnId === undefined ? undefined : await index.row(turnId, checkpoint);
-        const [body] = selected ? await readIndexedEntries(roostHistory, [selected]) : [];
-        const turn =
-          turnId === undefined ? undefined : body ? readyTurn(body) : { state: 'missing' as const };
-        await index.validate(checkpoint);
-        if (cursor !== (await roostHistory.observedEventCursor())) {
-          needsRefresh = true;
-          throw staleRead();
-        }
-        return { history: result, turnId, turn };
-      })
+    return onOwner(() =>
+      readStable(async () =>
+        inspectAtCursor(
+          await roostHistory.observedEventCursor(),
+          async (index, checkpoint, source) => {
+            const result = await index.read(checkpoint, requested);
+            const turnId = select?.(result);
+            const selected = turnId === undefined ? undefined : await index.row(turnId, checkpoint);
+            const [body] = selected ? await readIndexedEntries(source, [selected]) : [];
+            const turn =
+              turnId === undefined
+                ? undefined
+                : body
+                  ? readyTurn(body)
+                  : { state: 'missing' as const };
+            return { history: result, turnId, turn };
+          },
+          { dispatchOnly: true }
+        )
+      )
     );
-    writeSerial = next.then(
-      () => {},
-      () => {}
-    );
-    return next;
   };
 
   if (totalHistoryCount === 0) {
@@ -2771,7 +2800,7 @@ const createNodeServicesForLease = async (
     idempotent?: { optimistic: boolean }
   ): Promise<void> => {
     if (closing || disposed) throw new Error('Roost session backend is disposed');
-    const next = writeSerial.then(async () => {
+    await onOwner(async () => {
       for (let attempt = 0; ; attempt += 1) {
         let evidence: ReturnType<RoostHistoryGeneration['trackWrites']> | undefined;
         let operationCompleted = false;
@@ -2798,7 +2827,11 @@ const createNodeServicesForLease = async (
           }
           operationCursor = cursor;
           dispatchMembershipKnown = true;
-          await dispatchIndex().checkpoint(cursor, totalHistoryCount);
+          // A projection is optional for primary writes. A repair owns its
+          // incomplete marker until publication, so skip it entirely here.
+          const index = dispatchIndex();
+          if (repair?.request.index === index) index.forget();
+          else await index.checkpoint(cursor, totalHistoryCount).catch(() => index.forget());
           evidence = historyGeneration.trackWrites(cursor);
           goalProjection =
             totalHistoryCount === 0
@@ -2832,6 +2865,10 @@ const createNodeServicesForLease = async (
           return;
         } catch (failure) {
           const committed = operationCompleted || Boolean(evidence?.hasCommitted());
+          if (failure instanceof MissingProjection) {
+            if (!committed) throw failure;
+            failure = staleRead();
+          }
           const error =
             committed && failure instanceof Error && 'code' in failure && failure.code === 'stale'
               ? Object.assign(
@@ -2866,8 +2903,6 @@ const createNodeServicesForLease = async (
         }
       }
     });
-    writeSerial = next.catch(() => {});
-    await next;
   };
 
   const prepareTurn = (
@@ -3060,19 +3095,39 @@ const createNodeServicesForLease = async (
     pendingModelSummary = true;
   };
 
-  const querySnapshot = (cursor = operationCursor!) =>
-    inspectAtCursor(cursor, async (index, checkpoint) => {
-      const rows: RoostDispatchRow[] = [];
-      for (let from = 0; from < checkpoint.header.count; from += 500)
-        rows.push(
-          ...(await index.range(checkpoint, from, Math.min(checkpoint.header.count, from + 500)))
-        );
+  const querySnapshot = (action?: HistoryAction) => {
+    const cursor = operationCursor!;
+    const notice =
+      action?.kind === 'agent-warning' ||
+      action?.kind === 'upsert-goal' ||
+      action?.kind === 'clear-goal' ||
+      (action?.kind === 'upsert-turn' &&
+        action.turn.role === 'system' &&
+        action.turn.items?.some(
+          (item) => item.type === 'system_notice' && item.name === 'agent_warning'
+        ));
+    const snapshot = (rows: RoostDispatchRow[]) => {
+      const index = dispatchIndex();
       return {
         cursor,
         rows,
         query: rows.map((row) => index.inspection(row).query as HistoryQueryRow),
       };
-    });
+    };
+    const fromMembers = async (source: NodeLodyHistory) =>
+      snapshot(
+        await foldMemberHistory(
+          source,
+          () => [] as RoostDispatchRow[],
+          (rows, entry, member) => rows.push(dispatchRow(entry, member, rows.length))
+        )
+      );
+    return inspectAtCursor(
+      cursor,
+      async (index, checkpoint) => snapshot(await inspectionRows(index, checkpoint)),
+      notice ? { fromMembers } : undefined
+    );
+  };
   const historyQueryRows = async (
     rows: readonly RoostDispatchRow[],
     index: RoostDispatchIndex,
@@ -3562,10 +3617,7 @@ const createNodeServicesForLease = async (
               0n
             );
       const dispatch = dispatchIndex();
-      const dispatchBase =
-        operationCursor === undefined
-          ? undefined
-          : await dispatch.checkpoint(operationCursor, totalHistoryCount);
+      const dispatchBase = dispatch.current();
       const dispatchUpdates = stagedPrepared.map((entry) => ({
         before: oldById.get(entry.id),
         after: dispatchEntry(entry),
@@ -3573,10 +3625,17 @@ const createNodeServicesForLease = async (
         position: positions.get(entry.id),
       }));
       const dispatchPlan =
-        dispatchBase && through !== undefined
-          ? await dispatch.plan(dispatchBase, through, totalHistoryCount, dispatchUpdates)
+        dispatchBase &&
+        dispatchBase.header.cursor === operationCursor?.toString() &&
+        dispatchBase.header.count === totalHistoryCount &&
+        through !== undefined
+          ? await dispatch
+              .plan(dispatchBase, through, totalHistoryCount, dispatchUpdates)
+              .catch(() => {
+                dispatch.forget();
+                return undefined;
+              })
           : undefined;
-      const dispatchPuts = dispatchPlan ? dispatch.derivedPuts(dispatchPlan) : undefined;
       const publicationChange =
         pendingChange?.kind === 'structure'
           ? pendingChange
@@ -3594,19 +3653,22 @@ const createNodeServicesForLease = async (
                 ? undefined
                 : publicationChange
             );
+      const derived = [
+        ...(stagedGoal !== undefined && through !== undefined
+          ? [goalProjectionPut(through, stagedGoal)]
+          : []),
+        ...(headPlan ? [headPlan.put] : []),
+      ];
+      const dispatchPuts = dispatchPlan
+        ? dispatch.derivedPuts(dispatchPlan, derived.length)
+        : undefined;
       const commit = await historyGeneration
         .commitPatches(
           patchWrites,
           patchReceipts,
           operationCursor,
           patchIds,
-          [
-            ...(stagedGoal !== undefined && through !== undefined
-              ? [goalProjectionPut(through, stagedGoal)]
-              : []),
-            ...(dispatchPuts ?? []),
-            ...(headPlan ? [headPlan.put] : []),
-          ],
+          [...derived, ...(dispatchPuts ?? [])],
           [
             ...(dispatchPlan && dispatchPuts ? [dispatch.expected(dispatchPlan)] : []),
             ...(headPlan ? [headPlan.expected] : []),
@@ -4693,7 +4755,7 @@ const createNodeServicesForLease = async (
             result.changes
           );
         }
-        const snapshot = await querySnapshot();
+        const snapshot = await querySnapshot(action);
         if (isEncryptedExecutionSession && LOCAL_OWNED_SWEEP_ACTIONS.has(action.kind)) {
           const localRows = await filterLocalOwnedDispatchRows(roostHistory, snapshot.rows);
           const localIdSet = new Set(localRows.map((row) => row.entry.id));
@@ -5859,16 +5921,7 @@ const createNodeServicesForLease = async (
                 });
         if (!history.getPublication) throw new Error('Native history publication is unavailable');
         const published = await history.getPublication();
-        await historyGeneration.resolve();
-        if (
-          source !== historyGeneration.history ||
-          host !== historyGeneration.host ||
-          generation !== readGeneration ||
-          cursor !== (await source.observedEventCursor())
-        ) {
-          needsRefresh = true;
-          throw staleRead();
-        }
+        await validateHistoryCursor(cursor, source, host, generation);
         return {
           type: 'session/history-read_response',
           sessionId: sessionDoc.sessionId,
@@ -5915,7 +5968,32 @@ const createNodeServicesForLease = async (
           })
         );
       }),
-    readDispatchHistory: async (ids) => (await readDispatch(ids)).history,
+    readDispatchHistory: async (ids, options) => {
+      if (options?.repair !== false) return (await readDispatch(ids)).history;
+      // A Stop cannot wait for repair. Prefer the warm index, then the loaded
+      // window, and page authoritative members only when neither is complete.
+      return readObservedHistory(async () => {
+        const index = dispatchIndex();
+        const checkpoint = index.current();
+        if (
+          checkpoint &&
+          checkpoint.header.cursor === knownCursor?.toString() &&
+          checkpoint.header.count === totalHistoryCount
+        ) {
+          const rows = await index.read(checkpoint, ids).catch(() => undefined);
+          if (rows) return rows;
+        }
+        const rows =
+          entries.length === totalHistoryCount
+            ? entries.map(dispatchEntry)
+            : await foldMemberHistory(
+                roostHistory,
+                () => [] as SessionDispatchEntry[],
+                (result, entry) => result.push(dispatchEntry(entry))
+              );
+        return selectDispatchHistory(rows, ids);
+      });
+    },
     readDispatchSelection: readDispatch,
     agentWrites,
     adoptPermissionOutcome,
@@ -5965,6 +6043,7 @@ const createNodeServicesForLease = async (
     dispose: () => {
       disposePromise ??= (async () => {
         closing = true;
+        repair?.controller.abort(new Error('Roost session backend is disposed'));
         historyCatchup.release(catchupOwner);
         for (const wake of checkpointObservers) wake();
         unsubscribeCommits();

@@ -1,3 +1,4 @@
+import inputEvents from '../../../../../packages/shared/src/session-input-vectors.json';
 import { updateTestHistory } from '../../../tests/history-port-fixture';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -46,6 +47,49 @@ const createDocument = () => {
   composeTestSessionDoc(doc, { history: [historyEntry('turn-1', 'user')] });
   return doc;
 };
+
+describe('SessionDocument versioned input', () => {
+  it('observes queue and ownership updates without admitting a host revision on the legacy queue', async () => {
+    const session = createDocument();
+    const doc = session.handle!.doc;
+    const { queued, receipt } = inputEvents;
+    const { operationId, inputId, revisionId } = receipt;
+    const offer = { machineId: queued.machineId, userId: queued.userId };
+    doc.getMap('inputQueueOffers').set(inputId, offer);
+    doc.getList('inputQueue').push(queued);
+    doc.getMap('inputQueueHeads').set(inputId, operationId);
+    doc.getMap('inputQueueClaims').set(revisionId, operationId);
+    doc.commit();
+    expect(session.hasOwnedInput(inputId)).toBe(true);
+    expect(await session.peekReadyMessageQueue()).toBeNull();
+    expect(await session.getDocState()).toMatchObject({
+      inputQueue: [queued],
+      inputQueueHeads: { [inputId]: operationId },
+      inputQueueOffers: { [inputId]: offer },
+      inputQueueClaims: { [revisionId]: operationId },
+    });
+    for (const event of inputEvents.events) {
+      const decisions = doc.getMap('inputQueueReceipts');
+      if (event.missingReceipt) decisions.delete(operationId);
+      else
+        decisions.set(operationId, {
+          ...receipt,
+          ...(event.destinationId && { destinationId: event.destinationId }),
+          ...(event.state && { state: event.state }),
+          ...(event.outcome && { outcome: event.outcome }),
+          ...(event.delivery && {
+            delivery: { historyFingerprint: inputEvents.historyFingerprint, ...event.delivery },
+          }),
+        });
+      doc.commit();
+      const state = await session.getDocState();
+      expect(state?.inputQueueReceipts?.[operationId], event.name).toEqual(
+        decisions.get(operationId)
+      );
+      expect(await session.getMessageQueue(), event.name).toEqual([]);
+    }
+  });
+});
 
 describe('SessionDocument ACP runtime config', () => {
   it('keeps commands within one runtime across turns, clears them, and replaces the runtime', async () => {

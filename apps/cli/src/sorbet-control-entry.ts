@@ -97,6 +97,17 @@ export async function runSorbetControlCommand(raw: {
   }
 }
 
+function sanitizeSorbetControlError(error: unknown): string {
+  if (!(error instanceof Error)) return 'Error';
+  const raw = error.message.trim();
+  if (!raw) return error.name || 'Error';
+  const redacted = raw
+    .replace(/\b(?:Bearer|sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,})\b/gi, '<redacted>')
+    .replace(/\s+/g, ' ')
+    .slice(0, 240);
+  return error.name && error.name !== 'Error' ? `${error.name}: ${redacted}` : redacted;
+}
+
 async function main() {
   // stdout carries only the reply.
   console.log = console.error;
@@ -108,7 +119,7 @@ async function main() {
       result: await runSorbetControlCommand(JSON.parse(await text(process.stdin))),
     };
   } catch (error) {
-    reply = { ok: false, error: error instanceof Error ? error.name : 'Error' };
+    reply = { ok: false, error: sanitizeSorbetControlError(error) };
   }
   // Provider clients may leave timers behind; the reply is the end of this process.
   process.stdout.write(`${JSON.stringify(reply)}\n`, () => process.exit(0));

@@ -117,9 +117,10 @@ Parent instructions apply. Background: [README.md](README.md).
 - `session_list` defaults to 20 (max 100) and `session_history` to 10 (max 50,
   8,000-token default, 128 KiB cap, optional `compact` format);
   keep the MCP surface bounded though the CLI retains `session history --all`. `session_list`
-  and `session_status_many` derive busy/idle from the same history, durable queue, presence, and
-  Machine RPC snapshot. Other Machines' Sessions use [transient reads](../lib/loro/AGENTS.md#opening-a-doc-pulls-its-stream);
-  an unreadable Session degrades only its own item.
+  and `session_status_many` share busy evidence. Fresh work suffices. Otherwise check the
+  durable queue and latest assistant, including archived Sessions. Only status asks for activity
+  and failure details. Keep [list reads](README.md#session-list-observations) bounded across batches.
+  An unreadable Session degrades only its own item.
   Operation rules: [orchestration/AGENTS.md](../orchestration/AGENTS.md).
 - `session_history` pages through `pageVisibleTranscript`, never `getHistory()`:
   `limit` counts displayable turns, the cursor is the raw position or opaque directory cursor from the previous page, and

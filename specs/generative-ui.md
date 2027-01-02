@@ -30,11 +30,12 @@ theme already in place.
   close, children stream into open elements, and the truncated tail waits
   offscreen — only closed constructs ever land.
 - **Inline tags**: presentational catalog tags (`GENUI_INLINE_TAGS`: leaf tags
-  `Icon`, `Badge`, and `Progress`, plus static visual subtrees `Mock` /
-  `Mock:*` and `svg` / SVG primitives) may also appear directly in ordinary
-  Markdown — inside a sentence or a GFM table cell — with literal props
-  (strings, numbers, booleans) and static children only; runtime expressions,
-  events, state, or non-allowlist tags leave the markup untouched. A remark
+  `Icon`, `Badge`, `Progress`, `Kbd`, `Avatar`, `Citation`, `FileRef`,
+  `SessionRef`, and `TodayRef`, plus
+  static visual subtrees `Mock` / `Mock:*` and `svg` / SVG primitives) may also
+  appear directly in ordinary Markdown — inside a sentence or a GFM table cell —
+  with literal props (strings, numbers, booleans) and static children only; runtime
+  expressions, events, state, or non-allowlist tags leave the markup untouched. A remark
   pass (`remarkGenuiInline`) rewrites qualifying nodes to the same
   `GENUI_CATALOG` renderers, and a tag or container commits only when its
   closing tag arrives, so half-streamed markup never mounts.
@@ -51,19 +52,26 @@ theme already in place.
   the uncommitted streaming tail is withheld, not shown as raw markup.
 - **The catalog**: the complete list of tags the model may use (plus local
   function components defined in the same surface). Unknown tags render as
-  diagnostics, not DOM. Layout, surface, feedback, data, content, disclosure,
-  and control tags wrap `@lody/ui` primitives (`Card`, responsive `Grid`,
-  composable `Box`/`Row`/`Column` with full safe sizing, surface, radius,
-  border, clipping, scrolling, positioning, allowlisted `transform`/`transition`,
-  and `onClick`/`onMouseEnter` props, `Text` (with `inline`) / `Span`, `List` /
+  diagnostics, not DOM. Layout, surface, media, reference, feedback, data,
+  content, disclosure, and control tags wrap `@lody/ui` primitives (`Card`,
+  responsive `Grid`, horizontal scroll-snap `Carousel`, composable
+  `Box`/`Row`/`Column` with full safe sizing, surface, radius, border, clipping,
+  scrolling, positioning, allowlisted `transform`/`transition`, and
+  `onClick`/`onMouseEnter` props, controlled `Image` with safe-scheme/share-readonly
+  enforcement and zoomable lightbox or custom `onClick`, workspace reference
+  chips `FileRef`/`SessionRef`/`TodayRef`, grounded external citation & entity
+  primitives `Citation`/`SourceCard` with anti-spoofing host derivation,
+  `Avatar`/`AvatarGroup`, `Kbd`, floating `Tooltip`/`Popover`, `Text` (with `inline`) / `Span`, `List` /
   `List:Item`, `Code`, `CodeBlock`, `Diff`, `Link`, `Progress`, `Alert`, `Tabs`,
   `Accordion`, `Table`, `SegmentedControl`, `RadioGroup`/`Radio`, `Select`,
   `Slider`, `NumberField`, `Input` (with Enter `onSubmit`), `Textarea`,
-  `Checkbox`, `Switch`, `Button`), sharing a uniform
+  `DateRangePicker`, `Checkbox`, `Switch`, `Button`), sharing a uniform
   controlled contract (`value`/`checked`, `onChange`, `options`, with legacy
   `onValueChange`/`onCheckedChange`/`items` accepted for historical messages).
   Zero-coordinate explanatory visuals (`Chart` for interactive `bar`/`line`/`pie`
-  with hover readout and `onSelect`, `Stat`, `BarChart`, `Timeline`, and `Flow`
+  with hover readout and `onSelect`, `Stat`, `BarChart`, `Timeline`, day/week
+  time-axis `ScheduleGrid` with confirmed-vs-proposed distinction and overlap
+  conflict detection, and `Flow`
   / `Flow:Node` / `Flow:Arrow` / `Flow:Split`) let the model declare metrics,
   data series, comparisons, schedules, and structured flows while the host
   computes alignment, axis ticks, and theme-aware tones. An SVG family (`svg`,
@@ -90,12 +98,15 @@ theme already in place.
   user-activated, rate-limited `window.lody.{copy,sendPrompt,fillPrompt,toast}`)
   requires exact `event.source` and per-instance random `nonce` verification.
 - **Catalog delivery**: the model learns the DSL through progressive
-  disclosure — a compact index (every tag, one line each: purpose and key
-  props) is always in context, while full prop tables and worked examples live
-  in per-family reference documents the model reads only for the component
-  families it uses. The skill and references live in
+  disclosure — concise behavioral and grounding boundaries, a minimal syntax
+  witness, and complete core prop/callback signatures live in the entry guide,
+  while exhaustive edge-case bounds, SVG attribute tables, and full TypeScript
+  interfaces live in per-family reference documents the model reads on demand.
+  The skill and references live in
   `apps/cli/src/mcp/skills/genui/` and reach agents through the Lody MCP
-  server's skills extension (`skill://genui/SKILL.md`). Delivery is static, not runtime-negotiated: the
+  server's skills extension (`skill://genui/SKILL.md`), advertised in MCP server
+  instructions and a single first-turn ACP resource pointer
+  ([discovery and exemplar-free contract](../.agents/notes/implemented/feature/2027-01-01-genui-first-turn-discovery.md)). Delivery is static, not runtime-negotiated: the
   catalog ships inside Lody's own prompt/skill documents, so the DSL the
   model sees is versioned with the release that renders it — no per-request
   injection, no prompt-cache breakage, no version skew between what the
@@ -140,9 +151,9 @@ const status = enabled ? `${value}%` : 'Paused'
   (passive render-time calls fail with an `eval` diagnostic). The capability set
   is static — documented in the skill and bound by the same Lody release, never
   negotiated per surface or per request — and currently ships `sendPrompt`,
-  `fillPrompt`, `copy`, `openFile`, `openSession`, `openToday`, `downloadText`,
-  and `toast`. A call to an absent member produces a diagnostic like any other
-  catalog violation.
+  `fillPrompt`, `copy`, `openFile`, `openSession`, `openToday`,
+  `openConnectorSetup`, `downloadText`, and `toast`. A call to an absent member
+  produces a diagnostic like any other catalog violation.
 
 ## Guarantees
 

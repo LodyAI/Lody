@@ -7,7 +7,7 @@ description: "Consultez la Politique de confidentialité de Lody : collecte, uti
 
 <CookiePreferences id="cookie-preferences" locale="fr" />
 
-Dernière mise à jour : 20 décembre 2026
+Dernière mise à jour : 1er janvier 2027
 
 La présente Politique de confidentialité explique comment LoroHub LLC (« Lody », « nous », « notre » ou « nos ») collecte, utilise, stocke et protège vos informations lorsque vous utilisez nos Services, notamment notre site web, notre application web, notre application de bureau, nos applications mobiles et notre CLI.
 
@@ -105,6 +105,37 @@ rapports peuvent rester stockés localement.
 pour entraîner des modèles.** Les prestataires que vous connectez peuvent avoir leurs propres règles
 de conservation et d’entraînement. Vérifiez leurs conditions et les paramètres de votre compte avant
 tout envoi.
+
+### 2.5 Services d’API Google et Google Analytics MCP
+
+- **Données consultées.** Uniquement lorsque vous choisissez d’autoriser et de connecter Google
+  Analytics MCP, Lody utilise l’autorisation en lecture seule
+  `https://www.googleapis.com/auth/analytics.readonly` (`analytics.readonly`) pour lire les
+  métadonnées des comptes et propriétés Google Analytics 4 (GA4) auxquels vous avez accès, ainsi
+  que les indicateurs de rapport que vous demandez (tels que le trafic, la source/support, les
+  pages de destination et l’attribution UTM). Lody ne demande ni ne détient aucune autorisation
+  d’écriture ou de modification.
+- **Finalité et utilisation.** Nous utilisons ces données uniquement pour répondre aux requêtes que
+  vous initiez dans vos sessions Lody et renvoyer les résultats demandés. Nous ne vendons pas les
+  données utilisateur Google et ne les utilisons pas à des fins publicitaires ou de ciblage
+  publicitaire.
+- **Partage et transfert.** Les résultats des requêtes sont renvoyés dans votre session Lody et,
+  selon votre configuration, transmis au modèle ou fournisseur d’IA que vous avez sélectionné pour
+  générer des réponses. En dehors de cela, nous ne partageons pas ces données avec des tiers non
+  liés.
+- **Stockage, conservation et révocation.** Les jetons OAuth servent uniquement à appeler l’API
+  Google Analytics en votre nom et ne sont conservés que tant que la connexion reste active. Vous
+  pouvez déconnecter Google Analytics MCP dans Lody à tout moment, révoquer l’accès depuis les
+  [autorisations de votre compte Google](https://myaccount.google.com/permissions) ou écrire à
+  [contact@lody.ai](mailto:contact@lody.ai) pour demander la suppression des données associées. En
+  dehors des enregistrements de session de votre espace de travail, Lody ne conserve pas séparément
+  vos données de rapports GA4.
+
+L’utilisation et le transfert par Lody des informations reçues des API Google respectent les
+[Règles relatives aux données utilisateur des services d’API Google](https://developers.google.com/terms/api-services-user-data-policy)
+(Google API Services User Data Policy), y compris les exigences d’utilisation limitée (Limited Use).
+Lody n’utilise pas les données utilisateur Google obtenues via les API Google pour développer,
+améliorer ou entraîner des modèles généralisés d’IA ou d’apprentissage automatique.
 
 ## 3. Finalités et bases légales
 

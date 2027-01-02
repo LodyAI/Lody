@@ -4,6 +4,7 @@ import { step } from './view.mjs';
 export { step };
 export const title = '会话 Inbox 完整模型状态诊断';
 const names = {
+  readAck:'B认领前已读',settledEmpty:'B空意图已结清',launchReady:'B启动条件就绪',retryHeld:'B等待重试',
   aAttempted:'A已尝试写入',aRetry:'A保留重试',aReleased:'A已归还执行权',aFailureObserved:'已观察到A重试失败',
   bArrived:'B结果已到达',bIntent:'B待执行意图',bBatch:'B批次阶段',bWorker:'B启动任务待接纳',bRunning:'B启动任务存活',
   bActive:'B持有执行权',bDispatch:'B提交次数',bConsumed:'B结果已消费',bReleased:'B已归还执行权',

@@ -277,6 +277,29 @@ describe('computer: add a phone', () => {
     expect(host.declined).toEqual(['request-1']);
   });
 
+  it('shows the same code as text, and a new one as a QR code again', async () => {
+    const host = approverHost();
+    host.request = null;
+    let codes = 0;
+    host.runtime.accountPairingCode = async () => {
+      codes += 1;
+      return { pairingString: CODE, expiresAt: Date.now() + 600_000 };
+    };
+    await show(host);
+    await click('e2ee-add-phone-switch-code');
+    expect(find('e2ee-add-phone-code')!.textContent).toBe(CODE);
+    expect(find('qr')).toBeNull();
+    await click('e2ee-add-phone-switch-code');
+    expect(find('qr')).not.toBeNull();
+    expect(codes).toBe(1);
+    await click('e2ee-add-phone-switch-code');
+    await show(host, false);
+    await show(host);
+    expect(codes).toBe(2);
+    expect(find('e2ee-add-phone-code')).toBeNull();
+    expect(find('qr')).not.toBeNull();
+  });
+
   it('ends at its deadline, on reuse and on an unverifiable request, then offers a new code', async () => {
     const host = approverHost();
     host.request = null;

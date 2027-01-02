@@ -31,12 +31,21 @@ import {
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AskUserQuestionCard } from '@/components/sessions/ask-user-question-card';
+import { restorePendingSendDraftToSessionCaches } from '@/components/sessions/session-chat-input-area';
 import { ConversationColumn } from '@/components/shared/conversation-column';
 import { useEnsureCloudMachineAwake } from '@/hooks/use-ensure-cloud-machine-awake';
 import { usePermissionResponse } from '@/hooks/use-permission-response';
 import { useSessionActions } from '@/hooks/use-session-actions';
 import { useSessionDoc } from '@/hooks/use-session-doc';
 import { useConversationTail } from '@/hooks/use-conversation-view';
+import {
+  clearAskUserQuestionDraft,
+  formatRecoveredQuestionDraftText,
+  getAskUserQuestionDraft,
+  hasRecoverableQuestionDraftText,
+  markAskUserQuestionDraftEngaged,
+  setAskUserQuestionDraft,
+} from '@/lib/ask-user-question-drafts';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { isImeComposingKeyboardEvent } from '@/lib/ime';
 import { isSyncingRoomSyncState } from '@/lib/room-sync-state';
@@ -811,12 +820,83 @@ export function LiveChildAttentionCard({
   const [replyText, setReplyText] = useState('');
   const [sendingReply, setSendingReply] = useState(false);
   const [dismissedKey, setDismissedKey] = useState<string | null>(null);
+  const resolvedChildQuestionIdsRef = useRef<Set<string>>(new Set());
+  const prevChildQuestionRef = useRef<{ sessionId: SessionId; requestId: string | null }>({
+    sessionId: childSessionId,
+    requestId: null,
+  });
 
   const pendingPermissions = useMemo(
     () => findPendingChildPermissions(availableTurns),
     [availableTurns]
   );
   const activePermission = pendingPermissions[0] ?? null;
+  const activeChildQuestionRequestId =
+    activePermission && activePermission.isAskUserQuestion
+      ? activePermission.permission.requestId
+      : null;
+
+  useEffect(() => {
+    const prev = prevChildQuestionRef.current;
+    if (prev.sessionId !== childSessionId) {
+      prevChildQuestionRef.current = {
+        sessionId: childSessionId,
+        requestId: activeChildQuestionRequestId,
+      };
+      return;
+    }
+    if (!ready || (!loadError && isSyncingRoomSyncState(syncState) && !activePermission)) {
+      return;
+    }
+    const prevReqId = prev.requestId;
+    if (prevReqId && prevReqId !== activeChildQuestionRequestId) {
+      const userKey = `${childSessionId}:${prevReqId}`;
+      const stillPending = pendingPermissions.some(
+        (entry) => entry.isAskUserQuestion && entry.permission.requestId === prevReqId
+      );
+      if (resolvedChildQuestionIdsRef.current.has(userKey)) {
+        resolvedChildQuestionIdsRef.current.delete(userKey);
+        clearAskUserQuestionDraft(childSessionId, prevReqId);
+      } else if (!stillPending) {
+        const stored = getAskUserQuestionDraft(childSessionId, prevReqId);
+        if (stored) {
+          clearAskUserQuestionDraft(childSessionId, prevReqId);
+          if (hasRecoverableQuestionDraftText(stored.meta, stored.drafts)) {
+            const text = formatRecoveredQuestionDraftText(stored.meta, stored.drafts);
+            if (text) {
+              restorePendingSendDraftToSessionCaches(childSessionId, {
+                text,
+                mentions: [],
+                images: [],
+                files: [],
+                commentReferences: [],
+                visualAnnotationReferences: [],
+              });
+              toast.info(
+                t(
+                  'sessions.askQuestion.draftRecovered',
+                  'Question closed — your typed text was moved to the message box.'
+                )
+              );
+            }
+          }
+        }
+      }
+    }
+    prevChildQuestionRef.current = {
+      sessionId: childSessionId,
+      requestId: activeChildQuestionRequestId,
+    };
+  }, [
+    activeChildQuestionRequestId,
+    activePermission,
+    childSessionId,
+    loadError,
+    pendingPermissions,
+    ready,
+    syncState,
+    t,
+  ]);
   const awaitingTextExcerpt = useMemo(
     () =>
       !activePermission && typeof session.awaitingUserSince === 'number'
@@ -880,6 +960,12 @@ export function LiveChildAttentionCard({
       options.find((opt) => opt.optionId !== answerOptionId)?.optionId ??
       null;
 
+    const storedDraft = getAskUserQuestionDraft(
+      childSessionId,
+      activePermission.permission.requestId
+    );
+    const childUserKey = `${childSessionId}:${activePermission.permission.requestId}`;
+
     return (
       <div {...stylex.props(styles.card)} data-coordinator-child-question-card="">
         <AttentionCardHeader
@@ -890,12 +976,33 @@ export function LiveChildAttentionCard({
           onDismiss={dismissAttention}
         />
         <AskUserQuestionCard
+          key={childUserKey}
           meta={meta}
           mode={{
             kind: 'interactive',
             isReady,
             disabled: false,
             error: questionError,
+            initialDrafts: storedDraft?.drafts,
+            initialPageIndex: storedDraft?.pageIndex,
+            autoResolvePaused: storedDraft?.engaged,
+            onDraftsChange: (drafts, pageIndex) => {
+              setAskUserQuestionDraft(childSessionId, activePermission.permission.requestId, {
+                sessionId: childSessionId,
+                requestId: activePermission.permission.requestId,
+                meta,
+                drafts: [...drafts],
+                pageIndex,
+                engaged: true,
+              });
+            },
+            onUserActivity: () => {
+              markAskUserQuestionDraftEngaged(
+                childSessionId,
+                activePermission.permission.requestId,
+                meta
+              );
+            },
             isPendingSubmit:
               questionSendingOptionId !== null && questionSendingOptionId === answerOptionId,
             isPendingCancel:
@@ -904,6 +1011,7 @@ export function LiveChildAttentionCard({
               if (!answerOptionId) return;
               setQuestionError(null);
               setQuestionSendingOptionId(answerOptionId);
+              resolvedChildQuestionIdsRef.current.add(childUserKey);
               void ensureCloudMachineAwake(session.machineId, { reason: 'send' });
               void respondToPermission(
                 childSessionId,
@@ -911,7 +1019,11 @@ export function LiveChildAttentionCard({
                 createAskUserQuestionPermissionOutcome(answerOptionId, answers, meta),
                 { turnId: activePermission.turnId }
               )
+                .then(() => {
+                  clearAskUserQuestionDraft(childSessionId, activePermission.permission.requestId);
+                })
                 .catch((err: unknown) => {
+                  resolvedChildQuestionIdsRef.current.delete(childUserKey);
                   setQuestionError(err instanceof Error ? err.message : String(err));
                 })
                 .finally(() => setQuestionSendingOptionId(null));
@@ -920,6 +1032,7 @@ export function LiveChildAttentionCard({
               if (!cancelOptionId) return;
               setQuestionError(null);
               setQuestionSendingOptionId(cancelOptionId);
+              resolvedChildQuestionIdsRef.current.add(childUserKey);
               void ensureCloudMachineAwake(session.machineId, { reason: 'send' });
               void respondToPermission(
                 childSessionId,
@@ -927,7 +1040,11 @@ export function LiveChildAttentionCard({
                 { outcome: 'selected', optionId: cancelOptionId },
                 { turnId: activePermission.turnId }
               )
+                .then(() => {
+                  clearAskUserQuestionDraft(childSessionId, activePermission.permission.requestId);
+                })
                 .catch((err: unknown) => {
+                  resolvedChildQuestionIdsRef.current.delete(childUserKey);
                   setQuestionError(err instanceof Error ? err.message : String(err));
                 })
                 .finally(() => setQuestionSendingOptionId(null));

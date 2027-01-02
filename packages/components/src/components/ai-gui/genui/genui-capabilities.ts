@@ -50,6 +50,7 @@ export interface GenuiCapabilitiesHost {
   readonly copiedLabel?: string;
   readonly copyFailedLabel?: string;
   readonly downloadTooLargeLabel?: string;
+  readonly sessionUnavailableLabel?: string;
 }
 
 export type GenuiCapabilities = {
@@ -218,9 +219,17 @@ export function createGenuiCapabilities(host: GenuiCapabilitiesHost): GenuiCapab
     },
 
     openSession(target) {
-      if (!host.openSession || typeof target !== 'string') return;
+      const notifyUnavailable = () =>
+        showToast?.(host.sessionUnavailableLabel ?? 'Unable to open this conversation.', 'danger');
+      if (!host.openSession || typeof target !== 'string') {
+        notifyUnavailable();
+        return;
+      }
       const trimmed = target.trim();
-      if (!trimmed) return;
+      if (!trimmed) {
+        notifyUnavailable();
+        return;
+      }
       const parsedLink = parseSessionLink(trimmed);
       if (parsedLink) {
         const workspaceId = parsedLink.workspaceId ?? host.workspaceId ?? undefined;
@@ -230,7 +239,10 @@ export function createGenuiCapabilities(host: GenuiCapabilitiesHost): GenuiCapab
         });
         return;
       }
-      if (!BARE_SESSION_ID_PATTERN.test(trimmed)) return;
+      if (trimmed === '.' || trimmed === '..' || !BARE_SESSION_ID_PATTERN.test(trimmed)) {
+        notifyUnavailable();
+        return;
+      }
       host.openSession({
         sessionId: trimmed as SessionId,
         ...(host.workspaceId ? { workspaceId: host.workspaceId } : {}),

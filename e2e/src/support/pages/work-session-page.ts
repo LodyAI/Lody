@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
 import { expect, type Page } from '@playwright/test';
 import { isFixtureProcessAlive } from '../fixtures/process-liveness.js';
+import { addFolderFromProjectMenu, type SystemFolderDialog } from './add-local-folder.js';
 import { openSidebarArchive } from './sidebar-footer.js';
 
 type TerminalSnapshot = {
@@ -16,34 +17,14 @@ export type WorkSessionResources = {
 };
 
 export class WorkSessionPage {
-  constructor(private readonly page: Page) {}
+  constructor(
+    private readonly page: Page,
+    private readonly systemDialog: SystemFolderDialog
+  ) {}
 
-  async addLocalProject(
-    rootPath: string,
-    projectName: string,
-    machineName?: string
-  ): Promise<void> {
+  async addLocalProject(rootPath: string, projectName: string): Promise<void> {
     await this.page.getByRole('button', { name: /^(Select a project|选择项目)$/u }).click();
-    await this.page.getByRole('menuitem', { name: /^(Add a folder|添加文件夹)$/u }).click();
-
-    const dialog = this.page.getByRole('dialog', { name: /^(Add a folder|添加文件夹)$/u });
-    await expect(dialog).toBeVisible();
-    const editPath = dialog.getByTitle(/^(Edit path|编辑路径)$/u);
-    if (!(await editPath.isVisible())) {
-      const machine = machineName
-        ? dialog.getByText(machineName, { exact: true })
-        : dialog.getByText(/^(Your machine|你的机器)$/u);
-      await machine.click();
-    }
-    await expect(editPath).toBeVisible();
-    await editPath.click();
-    const pathInput = dialog.getByPlaceholder(/^(Type an absolute path|输入绝对路径)$/u);
-    await pathInput.fill(rootPath);
-    await pathInput.press('Enter');
-
-    await expect(dialog.getByText(projectName, { exact: true })).toBeVisible();
-    await dialog.getByRole('button', { name: /^(Add|添加)$/u }).click();
-    await expect(dialog).toBeHidden();
+    await addFolderFromProjectMenu(this.page, this.systemDialog, rootPath);
     await expect(this.page.getByRole('button', { name: projectName, exact: true })).toBeVisible();
   }
 

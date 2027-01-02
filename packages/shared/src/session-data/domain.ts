@@ -48,6 +48,7 @@ export type SessionTurn = {
   readonly tokenUsage?: SessionTurnTokenUsage;
   readonly scheduleRun?: unknown;
   readonly derivedFrom?: unknown;
+  readonly queueRevisionId?: string;
   readonly queuedInput?: boolean;
   readonly e2eeIntent?: string;
   readonly fileDiff?: readonly unknown[];

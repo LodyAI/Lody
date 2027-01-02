@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { Spinner } from '@lody/ui/spinner';
@@ -12,6 +12,18 @@ import { toast } from '@/lib/toast';
 import { VisualAnnotationDraftComposer } from '@/components/preview/visual-annotation-draft-composer';
 import { VisualAnnotationCommentsOverlay } from '@/components/preview/visual-annotation-comments-overlay';
 import { getVisiblePreviewVisualComments } from '@/components/preview/preview-visual-comments';
+import {
+  UnifiedAnnotationSurface,
+  UnifiedAnnotationToolbar,
+  createAnnotationId,
+  formatUnifiedAnnotationComment,
+  renderAnnotationsToCanvas,
+  sanitizeExportMetadata,
+  useUnifiedAnnotation,
+  type AnnotationPoint,
+  type ResolvedPinTarget,
+} from '@/components/annotation';
+import { encodeSelectionImage, type DocumentSelection } from '@/lib/document-selection';
 import {
   EMPTY_VISUAL_ANNOTATION_REFERENCE_KEYS,
   getVisualAnnotationReferenceKey,
@@ -29,6 +41,13 @@ import {
 import { useManagedPreviewFocus, type DockedPreviewFocusTarget } from './use-managed-preview-focus';
 
 const s = stylex.create({
+  shell: {
+    display: 'flex',
+    flexDirection: 'column',
+    minHeight: 0,
+    flex: 1,
+    overflow: 'hidden',
+  },
   root: {
     position: 'relative',
     minHeight: 0,
@@ -52,7 +71,9 @@ const isFin = (v: unknown): v is number => typeof v === 'number' && Number.isFin
 const isStr = (v: unknown): v is string => typeof v === 'string';
 const errToast = (msg: string, e: unknown) =>
   toast.error(msg, { description: e instanceof Error ? e.message : String(e) });
-const isTargetMsg = (d: unknown): d is { payload: VA.VisualAnnotationInspectPayload } => {
+const isTargetMsg = (
+  d: unknown
+): d is { requestId?: string; payload: VA.VisualAnnotationInspectPayload } => {
   if (!isRec(d) || d.type !== VA.VISUAL_ANNOTATION_TARGET_MESSAGE_TYPE || !isRec(d.payload))
     return false;
   const { page: pg, target: t, click, ancestors, nearbyText, style } = d.payload;
@@ -66,6 +87,12 @@ const isTargetMsg = (d: unknown): d is { payload: VA.VisualAnnotationInspectPayl
     Array.isArray(ancestors)
   );
 };
+const isViewportMsg = (d: unknown): d is { payload: VA.ManagedBrowserViewportMessage['payload'] } =>
+  isRec(d) &&
+  d.type === VA.MANAGED_BROWSER_VIEWPORT_MESSAGE_TYPE &&
+  isRec(d.payload) &&
+  isFin(d.payload.scrollX) &&
+  isFin(d.payload.scrollY);
 const isResolvedMsg = (
   d: unknown
 ): d is { payload: { results: VA.VisualAnnotationResolvedAnchor[] } } =>
@@ -107,6 +134,8 @@ type Props = Omit<
   visualAnnotationReferenceKeys?: readonly string[];
   onAddVisualAnnotationToChat?: (r: VisualAnnotationReferencePayload) => boolean | void;
   onToggleVisualAnnotationInChat?: (r: VisualAnnotationReferencePayload) => boolean | void;
+  onAddSelectionToChat?: (selection: DocumentSelection) => boolean;
+  onCloseAnnotation?: () => void;
   focusCapture?: DockedPreviewFocusTarget;
 };
 
@@ -129,6 +158,16 @@ export function ManagedPreviewSurface(p: Props) {
     collapsed: [],
   });
   const [anchors, setAnchors] = useState<Record<string, VA.VisualAnnotationResolvedAnchor>>({});
+  const [pageScroll, setPageScroll] = useState<AnnotationPoint>({ x: 0, y: 0 });
+  const [exporting, setExporting] = useState(false);
+  const pendingInspectResolvers = useRef(
+    new Map<string, (payload: VA.VisualAnnotationInspectPayload | null) => void>()
+  );
+  const annotationSurfaceKey = useMemo(
+    () => `web:${p.session.id}:${getManagedPageKey(p.logicalUrl, p.logicalUrl)}`,
+    [p.logicalUrl, p.session.id]
+  );
+  const annotationController = useUnifiedAnnotation(annotationSurfaceKey);
   const commentUser = useMemo(
     () => (user?.id ? { id: user.id, name: user.name ?? user.email ?? undefined } : null),
     [user?.email, user?.id, user?.name]
@@ -180,6 +219,14 @@ export function ManagedPreviewSurface(p: Props) {
     onFrameExitFocus,
     onBrowserStateChange: (st) => (p.onBrowserStateChange?.(st), sendAnchors(tracked)),
     onRuntimeMessage: (data) => {
+      if (isViewportMsg(data)) {
+        const nextX = data.payload.scrollX;
+        const nextY = data.payload.scrollY;
+        setPageScroll((prev) =>
+          prev.x === nextX && prev.y === nextY ? prev : { x: nextX, y: nextY }
+        );
+        return;
+      }
       if (isResolvedMsg(data)) {
         const res = data.payload.results.filter((r) => trackedRef.current.has(r.commentId));
         return tx(() => setAnchors(Object.fromEntries(res.map((r) => [r.commentId, r]))));
@@ -188,8 +235,20 @@ export function ManagedPreviewSurface(p: Props) {
       try {
         const url = mapRuntimeUrl(data.payload.page.url);
         const page = { ...data.payload.page, url, pathname: new URL(url).pathname };
-        tx(() => setDraft({ target: { ...data.payload, page }, body: '', busy: false }));
+        const mappedPayload: VA.VisualAnnotationInspectPayload = { ...data.payload, page };
+        if (data.requestId && pendingInspectResolvers.current.has(data.requestId)) {
+          const resolve = pendingInspectResolvers.current.get(data.requestId)!;
+          pendingInspectResolvers.current.delete(data.requestId);
+          resolve(mappedPayload);
+          return;
+        }
+        tx(() => setDraft({ target: mappedPayload, body: '', busy: false }));
       } catch {
+        if (data.requestId && pendingInspectResolvers.current.has(data.requestId)) {
+          const resolve = pendingInspectResolvers.current.get(data.requestId)!;
+          pendingInspectResolvers.current.delete(data.requestId);
+          resolve(null);
+        }
         p.onRuntimeError?.(invalidUrlMsg);
       }
     },
@@ -255,7 +314,137 @@ export function ManagedPreviewSurface(p: Props) {
   const stagedIds = comments
     .filter((c) => refKeys.has(getVisualAnnotationReferenceKey(toRef(c))))
     .map((c) => c.id);
+  const resolveWebPinTarget = useCallback(
+    async (
+      _logicalPoint: AnnotationPoint,
+      clientPoint: AnnotationPoint
+    ): Promise<ResolvedPinTarget | null> => {
+      const box = surfRef.current?.getBoundingClientRect();
+      if (!box || !iframeLoaded) return null;
+      const clientX = clientPoint.x - box.left;
+      const clientY = clientPoint.y - box.top;
+      const requestId = createAnnotationId('inspect');
+      const payload = await new Promise<VA.VisualAnnotationInspectPayload | null>((resolve) => {
+        const timer = window.setTimeout(() => {
+          pendingInspectResolvers.current.delete(requestId);
+          resolve(null);
+        }, 450);
+        pendingInspectResolvers.current.set(requestId, (result) => {
+          window.clearTimeout(timer);
+          resolve(result);
+        });
+        postToPreview({
+          type: VA.VISUAL_ANNOTATION_INSPECT_POINT_MESSAGE_TYPE,
+          requestId,
+          clientX,
+          clientY,
+        });
+      });
+      if (!payload) return null;
+      const tEl = payload.target;
+      const sx = payload.page.viewport.scrollX;
+      const sy = payload.page.viewport.scrollY;
+      const targetLabel = `${tEl.tag.toLowerCase()}${tEl.id ? `#${tEl.id}` : ''}`;
+      return {
+        rect: {
+          x: tEl.rect.left + sx,
+          y: tEl.rect.top + sy,
+          width: tEl.rect.width,
+          height: tEl.rect.height,
+        },
+        targetLabel,
+        targetText: tEl.text?.trim() || undefined,
+        targetSelector: tEl.selector,
+        pageUrl: payload.page.url,
+      };
+    },
+    [iframeLoaded, postToPreview]
+  );
+
+  const exportWebAnnotationsToChat = useCallback(async () => {
+    if (exporting || !annotationController.hasUnsentChanges) return;
+    setExporting(true);
+    try {
+      const { marks, pins } = annotationController.state;
+      const sanitized = sanitizeExportMetadata({
+        pageUrl: p.logicalUrl,
+        marks,
+        pins,
+      });
+      const width = Math.max(1, Math.round(vp.width || 960));
+      const height = Math.max(1, Math.round(vp.height || 640));
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.round(width * dpr);
+      canvas.height = Math.round(height * dpr);
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        // Best-effort same-origin DOM rasterization (static HTML preview & local fixtures).
+        try {
+          const iframeDoc = iframeRef.current?.contentDocument;
+          if (iframeDoc?.documentElement) {
+            const { snapdom } = await import('@zumer/snapdom');
+            const snap = await snapdom.toCanvas(iframeDoc.documentElement, {
+              clip: { x: pageScroll.x, y: pageScroll.y, width, height },
+              scale: 1,
+              dpr,
+              compress: false,
+              cache: 'disabled',
+            });
+            ctx.drawImage(snap, 0, 0, canvas.width, canvas.height);
+          }
+        } catch {
+          // Cross-origin preview iframe: keep clean annotated canvas without failing export.
+        }
+        renderAnnotationsToCanvas(ctx, marks, sanitized.pins, {
+          scaleX: dpr,
+          scaleY: dpr,
+          offsetX: pageScroll.x,
+          offsetY: pageScroll.y,
+        });
+      }
+      const image = await encodeSelectionImage(canvas, sanitized.pageUrl || 'webpage', 'image/png');
+      const comment = formatUnifiedAnnotationComment({
+        pageUrl: p.logicalUrl,
+        marks,
+        pins,
+      });
+      const selection: DocumentSelection = {
+        path: sanitized.pageUrl || p.logicalUrl,
+        location: t('sessions.annotation.webPageLocation', 'Web page'),
+        comment,
+        image,
+      };
+      if (p.onAddSelectionToChat) {
+        const accepted = p.onAddSelectionToChat(selection);
+        if (!accepted) {
+          toast.error(t('sessions.annotation.exportRejected', 'Could not add annotations to chat'));
+          return;
+        }
+      }
+      annotationController.markExported();
+      toast.success(t('sessions.annotation.addedToChat', 'Annotations added to chat'));
+    } catch (error) {
+      errToast(t('sessions.annotation.exportFailed', 'Could not export annotations'), error);
+    } finally {
+      setExporting(false);
+    }
+  }, [
+    annotationController,
+    exporting,
+    iframeRef,
+    p,
+    pageScroll.x,
+    pageScroll.y,
+    t,
+    vp.height,
+    vp.width,
+  ]);
+
   const rootStyle = stylex.props(s.root);
+  const shellStyle = stylex.props(s.shell);
   const da = anchors[DRAFT_ID];
   const r = da?.rect;
   const inVp = !r || (r.right > 0 && r.bottom > 0 && r.left < vp.width && r.top < vp.height);
@@ -269,42 +458,73 @@ export function ManagedPreviewSurface(p: Props) {
     : undefined;
 
   return (
-    <div
-      ref={surfRef}
-      {...rootStyle}
-      className={[rootStyle.className, p.className].filter(Boolean).join(' ')}
-    >
-      {!iframeLoaded && (
-        <div {...stylex.props(s.spin, s.muted)}>
-          <Spinner size="medium" />
-        </div>
-      )}
-      <div ref={hostRef} {...stylex.props(s.host)} />
-      <VisualAnnotationCommentsOverlay
-        comments={comments}
-        viewport={vp}
-        collapsedCommentIds={cUi.collapsed.filter((id) => ids.has(id))}
-        activeCommentId={cUi.activeId && ids.has(cUi.activeId) ? cUi.activeId : null}
-        onSelectComment={(activeId) => setCUi((c) => ({ ...c, activeId }))}
-        onToggleCollapsed={onToggleCol}
-        onToggleResolved={onToggleRes}
-        onSendToChat={onSend}
-        stagedCommentIds={stagedIds}
-        resolvedAnchors={anchors}
-      />
-      {p.annotationEnabled && draft && draftVis && (
-        <VisualAnnotationDraftComposer
-          className={stylex.props(s.draft).className}
-          style={draftPos(draft.target, vp, da)}
-          targetLabel={label}
-          value={draft.body}
-          submitting={draft.busy}
-          onChange={(body) => setDraft((d) => d && { ...d, body })}
-          onCancel={() => setDraft(null)}
-          onSubmit={() => void submitDraft()}
-          autoFocus
+    <div {...shellStyle} className={[shellStyle.className, p.className].filter(Boolean).join(' ')}>
+      {p.annotationEnabled ? (
+        <UnifiedAnnotationToolbar
+          controller={annotationController}
+          onSubmit={p.onAddSelectionToChat ? exportWebAnnotationsToChat : undefined}
+          submitting={exporting}
+          onClose={() => p.onCloseAnnotation?.()}
         />
-      )}
+      ) : null}
+      <div
+        ref={surfRef}
+        {...rootStyle}
+        onWheel={
+          p.annotationEnabled
+            ? (event) => {
+                postToPreview({
+                  type: VA.MANAGED_BROWSER_SCROLL_MESSAGE_TYPE,
+                  deltaX: event.deltaX,
+                  deltaY: event.deltaY,
+                });
+              }
+            : undefined
+        }
+      >
+        {!iframeLoaded && (
+          <div {...stylex.props(s.spin, s.muted)}>
+            <Spinner size="medium" />
+          </div>
+        )}
+        <div ref={hostRef} {...stylex.props(s.host)} />
+        {vp.width > 0 && vp.height > 0 ? (
+          <UnifiedAnnotationSurface
+            controller={annotationController}
+            active={p.annotationEnabled}
+            showWhenInactive
+            logicalWidth={vp.width}
+            logicalHeight={vp.height}
+            scrollOffset={pageScroll}
+            onResolveClickTarget={resolveWebPinTarget}
+          />
+        ) : null}
+        <VisualAnnotationCommentsOverlay
+          comments={comments}
+          viewport={vp}
+          collapsedCommentIds={cUi.collapsed.filter((id) => ids.has(id))}
+          activeCommentId={cUi.activeId && ids.has(cUi.activeId) ? cUi.activeId : null}
+          onSelectComment={(activeId) => setCUi((c) => ({ ...c, activeId }))}
+          onToggleCollapsed={onToggleCol}
+          onToggleResolved={onToggleRes}
+          onSendToChat={onSend}
+          stagedCommentIds={stagedIds}
+          resolvedAnchors={anchors}
+        />
+        {p.annotationEnabled && draft && draftVis && (
+          <VisualAnnotationDraftComposer
+            className={stylex.props(s.draft).className}
+            style={draftPos(draft.target, vp, da)}
+            targetLabel={label}
+            value={draft.body}
+            submitting={draft.busy}
+            onChange={(body) => setDraft((d) => d && { ...d, body })}
+            onCancel={() => setDraft(null)}
+            onSubmit={() => void submitDraft()}
+            autoFocus
+          />
+        )}
+      </div>
     </div>
   );
 }

@@ -303,6 +303,16 @@ export const DeviceApprovalSeveralWorkspaces: Story = {
 export const DeviceApprovalSeveralWorkspacesOnPhone: Story = {
   args: { mode: 'approval', severalWorkspaces: true },
 };
+/** The code of the new device is checked, so its workspaces can be chosen. */
+export const DeviceApprovalCodeChecked: Story = {
+  ...DeviceApprovalSeveralWorkspaces,
+  play: async () => {
+    const body = within(document.body);
+    await userEvent.type(await body.findByTestId('e2ee-approval-code'), SYNTHETIC_PAIRING);
+    await userEvent.click(body.getByTestId('e2ee-approval-check'));
+    await expect(await body.findByTestId('e2ee-approval-authorize')).toBeVisible();
+  },
+};
 /** A phone browser: confirm this is your own device, then request access. */
 export const PhoneBrowserConsent: Story = { args: { mode: 'awaiting', browser: true } };
 /** The add-device card of Settings > Encryption. */

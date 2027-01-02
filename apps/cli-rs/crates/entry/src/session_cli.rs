@@ -8,10 +8,10 @@ use axum::response::Response;
 use clap::Args;
 use lody_app::{
     AppQuery, AppResponse, ApplicationService, ErrorCode, McpSessionArchiveScope,
-    McpSessionHistoryQuery, McpSessionListQuery, McpSessionReadOutcome, McpStructuredError,
+    McpSessionListQuery, McpSessionReadOutcome, McpSessionStatusesPayload, McpStructuredError,
     PortError, PortErrorKind, PortResult, SessionId, UserId, VerifiedPrincipal, WorkspaceId,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
@@ -97,11 +97,18 @@ pub struct SessionCreateArgs {
     pub json: bool,
 }
 
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryMode {
+    Queue,
+    Interrupt,
+    Steer,
+}
+
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
 pub struct SessionChatArgs {
     /// Queue normally, steer the active turn, or interrupt the observed turn after accepting this input.
-    #[arg(long, default_value = "queue", value_parser = ["queue", "interrupt", "steer"])]
-    pub delivery_mode: String,
+    #[arg(long, value_enum, default_value = "queue")]
+    pub delivery_mode: DeliveryMode,
     #[arg(long, value_name = "ID")]
     pub workspace: Option<String>,
     #[arg(long, value_name = "MODE")]
@@ -112,6 +119,9 @@ pub struct SessionChatArgs {
     pub mcp_server_ids: Option<String>,
     #[arg(long, value_name = "TEXT")]
     pub prompt: Option<String>,
+    /// Read the prompt from a UTF-8 file, or from standard input with "-".
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["prompt", "prompt_arg"])]
+    pub prompt_file: Option<String>,
     #[arg(value_name = "SESSION_ID")]
     pub session_id: String,
     #[arg(value_name = "PROMPT")]
@@ -150,6 +160,9 @@ pub struct SessionHistoryArgs {
     pub workspace: Option<String>,
     #[arg(long, value_name = "COUNT")]
     pub limit: Option<usize>,
+    /// Read the entire transcript instead of the most recent 50 entries.
+    #[arg(long, conflicts_with = "limit")]
+    pub all: bool,
     #[arg(long)]
     pub offline: bool,
     #[arg(value_name = "SESSION_ID")]
@@ -180,8 +193,7 @@ struct SessionCreateOutput<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SessionChatOutput<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    delivery: Option<&'static str>,
+    delivery: &'static str,
     ok: bool,
     session_id: &'a str,
     workspace_id: &'a str,
@@ -280,55 +292,46 @@ pub(crate) fn validate_create_args(args: &SessionCreateArgs) -> PortResult<()> {
     Ok(())
 }
 
-pub(crate) fn validate_chat_args(args: &SessionChatArgs) -> PortResult<()> {
-    if args.session_id.trim().is_empty() {
+pub(crate) fn validate_session_id(session_id: &str) -> PortResult<()> {
+    if session_id.trim().is_empty() {
         return Err(PortError::new(
             PortErrorKind::InvalidInput,
             "sessionId must not be empty",
         ));
     }
-    drop(resolve_prompt(
-        args.prompt.as_deref(),
-        args.prompt_arg.as_deref(),
-    )?);
+    Ok(())
+}
+
+pub(crate) fn validate_chat_args(args: &SessionChatArgs) -> PortResult<()> {
+    validate_session_id(&args.session_id)?;
+    if args.prompt_file.is_none() {
+        drop(resolve_prompt(
+            args.prompt.as_deref(),
+            args.prompt_arg.as_deref(),
+        )?);
+    }
     drop(parse_mcp_server_ids(args.mcp_server_ids.as_deref())?);
     Ok(())
 }
 
-pub(crate) fn validate_status_args(args: &SessionStatusArgs) -> PortResult<()> {
-    if args.session_id.trim().is_empty() {
-        return Err(PortError::new(
-            PortErrorKind::InvalidInput,
-            "sessionId must not be empty",
-        ));
-    }
-    Ok(())
+pub(crate) fn validate_history_args(args: &SessionHistoryArgs) -> PortResult<Option<usize>> {
+    validate_session_id(&args.session_id)?;
+    history_limit(args.all, args.limit)
 }
 
-pub(crate) fn validate_stop_args(args: &SessionStopArgs) -> PortResult<()> {
-    if args.session_id.trim().is_empty() {
-        return Err(PortError::new(
+fn history_limit(all: bool, limit: Option<usize>) -> PortResult<Option<usize>> {
+    match (all, limit) {
+        (true, Some(_)) => Err(PortError::new(
             PortErrorKind::InvalidInput,
-            "sessionId must not be empty",
-        ));
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_history_args(args: &SessionHistoryArgs) -> PortResult<()> {
-    if args.session_id.trim().is_empty() {
-        return Err(PortError::new(
-            PortErrorKind::InvalidInput,
-            "sessionId must not be empty",
-        ));
-    }
-    if args.limit == Some(0) {
-        return Err(PortError::new(
+            "Pass either --limit or --all, not both.",
+        )),
+        (_, Some(0)) => Err(PortError::new(
             PortErrorKind::InvalidInput,
             "--limit must be a positive integer",
-        ));
+        )),
+        (true, None) => Ok(None),
+        (false, limit) => Ok(Some(limit.unwrap_or(DEFAULT_CLI_HISTORY_LIMIT))),
     }
-    Ok(())
 }
 
 fn post_session_control(meta: &DaemonRunMetadata, req: &Value) -> PortResult<Value> {
@@ -401,13 +404,26 @@ fn resolve_cli_workspace(
     }
 }
 
+// An explicit local selector can resolve to a mounted local workspace or the
+// legacy store. Apply the same scope to candidates and older daemon replies.
+fn matches_session_workspace(requested: Option<&str>, actual: &str) -> bool {
+    match requested.map(str::trim).filter(|id| !id.is_empty()) {
+        Some("local") => actual == "local" || lody_ports::is_local_workspace_id(actual),
+        Some(id) => id == actual,
+        None => true,
+    }
+}
+
 fn candidate_cli_workspaces(
     service: &dyn ApplicationService,
     caller: &VerifiedPrincipal,
     requested: Option<&str>,
 ) -> PortResult<Vec<WorkspaceId>> {
-    if let Some(ws) = non_empty_trimmed(requested) {
-        let resolved = resolve_cli_workspace(service, caller, Some(&ws), false)?;
+    // "local" is a scope for existing sessions. Prefer mounted lw_* workspaces
+    // over the legacy "local" database, and never cross into a cloud workspace.
+    let requested = non_empty_trimmed(requested);
+    if let Some(ws) = requested.as_deref().filter(|id| *id != "local") {
+        let resolved = resolve_cli_workspace(service, caller, Some(ws), false)?;
         return Ok(vec![resolved]);
     }
     let mut candidates = Vec::new();
@@ -423,10 +439,9 @@ fn candidate_cli_workspaces(
             }
         }
     }
-    let local_ws = WorkspaceId("local".to_string());
-    if !candidates.contains(&local_ws) {
-        candidates.push(local_ws);
-    }
+    candidates
+        .retain(|ws| ws.0 != "local" && matches_session_workspace(requested.as_deref(), &ws.0));
+    candidates.push(WorkspaceId("local".to_string()));
     Ok(candidates)
 }
 
@@ -450,118 +465,91 @@ fn mcp_structured_error_to_port_error(err: &McpStructuredError) -> PortError {
     PortError::new(kind, err.message.clone())
 }
 
-fn mcp_payload_error(payload: &Value) -> PortError {
-    let err_obj = payload.get("error").unwrap_or(payload);
-    let code = err_obj.get("code").and_then(Value::as_str);
-    let message = err_obj
-        .get("message")
-        .and_then(Value::as_str)
-        .unwrap_or("session request failed");
-    let kind = match code {
-        Some("SESSION_NOT_FOUND" | "NOT_FOUND" | "TURN_NOT_FOUND") => {
-            return PortError::with_code(ErrorCode::SessionNotFound, message);
-        }
-        Some(
-            "FORBIDDEN"
-            | "SESSION_PERMISSION_DENIED"
-            | "SESSION_HISTORY_DENIED"
-            | "SESSION_MANAGEMENT_DENIED",
-        ) => PortErrorKind::Forbidden,
-        Some("CONFLICT" | "SESSION_ARCHIVED") => PortErrorKind::Conflict,
-        Some("INVALID_INPUT" | "CURSOR_INVALID" | "SESSION_AMBIGUOUS" | "SESSION_ID_AMBIGUOUS") => {
-            PortErrorKind::InvalidInput
-        }
-        Some("UNAVAILABLE" | "SYNC_UNAVAILABLE") => PortErrorKind::Unavailable,
-        Some("TIMEOUT") => PortErrorKind::Timeout,
-        _ => PortErrorKind::Internal,
+const DEFAULT_CLI_HISTORY_LIMIT: usize = 50;
+
+#[derive(Clone, Copy)]
+enum SessionRead {
+    Status,
+    History { limit: Option<usize> },
+}
+
+fn single_session_status(payload: Value, session_id: &str) -> PortResult<Value> {
+    let McpSessionStatusesPayload { items } =
+        serde_json::from_value(payload).map_err(ipc_json_err)?;
+    let Ok([item]) = <[_; 1]>::try_from(items) else {
+        return Err(PortError::new(
+            PortErrorKind::Internal,
+            "Expected one session status",
+        ));
     };
-    PortError::new(kind, message)
-}
-
-fn query_status_across_candidates(
-    service: &dyn ApplicationService,
-    caller: &VerifiedPrincipal,
-    candidates: Vec<WorkspaceId>,
-    session_id: &str,
-) -> PortResult<(WorkspaceId, Value)> {
-    let mut last_err: Option<PortError> = None;
-    for ws in candidates {
-        let resp = service.query(
-            caller,
-            AppQuery::McpGetSessionStatuses {
-                workspace_id: ws.clone(),
-                session_ids: vec![session_id.to_string()],
-            },
-        )?;
-        match resp {
-            AppResponse::McpSessionRead(McpSessionReadOutcome::Json { payload }) => {
-                if let Some(item) = payload
-                    .get("items")
-                    .and_then(Value::as_array)
-                    .and_then(|arr| arr.first())
-                {
-                    if item.get("ok").and_then(Value::as_bool) == Some(true)
-                        && let Some(val) = item.get("value")
-                    {
-                        return Ok((ws, val.clone()));
-                    }
-                    last_err = Some(mcp_payload_error(item));
-                }
-            }
-            AppResponse::McpSessionRead(McpSessionReadOutcome::Error { error }) => {
-                last_err = Some(mcp_structured_error_to_port_error(&error));
-            }
-            _ => {}
-        }
+    if let Some(error) = item.error {
+        return Err(mcp_structured_error_to_port_error(&error));
     }
-    Err(last_err.unwrap_or_else(|| {
-        PortError::with_code(
-            ErrorCode::SessionNotFound,
-            format!("session '{session_id}' not found"),
-        )
-    }))
+    if item.session_id != session_id {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "Use the full session ID to target an existing session.",
+        ));
+    }
+    item.value
+        .filter(|v| item.ok && v.is_object())
+        .ok_or_else(|| PortError::new(PortErrorKind::Internal, "Missing session status"))
 }
 
-fn query_history_across_candidates(
+// Both live and offline reads use the same search. Bind the account for each
+// candidate, and only a definitive miss may move the read to another workspace.
+fn read_session(
     service: &dyn ApplicationService,
-    caller: &VerifiedPrincipal,
-    requested_workspace: Option<&str>,
+    caller_for: impl Fn(Option<&str>) -> VerifiedPrincipal,
+    requested: Option<&str>,
     session_id: &str,
-    limit: Option<usize>,
+    read: SessionRead,
 ) -> PortResult<(WorkspaceId, Value)> {
-    let candidates = candidate_cli_workspaces(service, caller, requested_workspace)?;
-    let mut last_err: Option<PortError> = None;
+    let caller = caller_for(requested);
+    let candidates = candidate_cli_workspaces(service, &caller, requested)?;
+    let mut last_err = None;
     for ws in candidates {
-        let params = McpSessionHistoryQuery {
-            session_id: Some(session_id.to_string()),
-            limit,
-            ..Default::default()
+        let query = match read {
+            SessionRead::Status => AppQuery::McpGetSessionStatuses {
+                workspace_id: ws.clone(),
+                session_ids: vec![session_id.to_owned()],
+            },
+            SessionRead::History { limit } => AppQuery::GetCliSessionHistory {
+                workspace_id: ws.clone(),
+                session_id: SessionId(session_id.to_owned()),
+                limit,
+            },
         };
-        let resp = service.query(
-            caller,
-            AppQuery::McpGetSessionHistory {
-                workspace_id: ws.clone(),
-                params,
-            },
-        )?;
-        match resp {
-            AppResponse::McpSessionRead(McpSessionReadOutcome::Json { payload }) => {
-                return Ok((ws, payload));
-            }
-            AppResponse::McpSessionRead(McpSessionReadOutcome::Error { error }) => {
-                let err = mcp_structured_error_to_port_error(&error);
-                if err.kind != PortErrorKind::NotFound {
-                    return Err(err);
+        let result = match service.query(&caller_for(Some(&ws.0)), query) {
+            Ok(AppResponse::McpSessionRead(McpSessionReadOutcome::Json { payload })) => {
+                match read {
+                    SessionRead::Status => single_session_status(payload, session_id),
+                    SessionRead::History { .. } => Ok(payload),
                 }
-                last_err = Some(err);
             }
-            _ => {}
+            Ok(AppResponse::McpSessionRead(McpSessionReadOutcome::Error { error })) => {
+                Err(mcp_structured_error_to_port_error(&error))
+            }
+            Ok(_) => {
+                return Err(PortError::new(
+                    PortErrorKind::Internal,
+                    "Unexpected session read response",
+                ));
+            }
+            Err(err) => Err(err),
+        };
+        match result {
+            Ok(value) => return Ok((ws, value)),
+            Err(err) if err.kind == PortErrorKind::NotFound => last_err = Some(err),
+            Err(err) => return Err(err),
         }
     }
 
-    if non_empty_trimmed(requested_workspace).is_none()
+    // Older unscoped local sessions live only in the legacy turn store.
+    if let SessionRead::History { limit } = read
+        && non_empty_trimmed(requested).is_none()
         && let Ok(AppResponse::SessionHistory { turns }) = service.query(
-            caller,
+            &caller,
             AppQuery::GetSessionHistory {
                 workspace_id: WorkspaceId("*".to_string()),
                 session_id: SessionId(session_id.to_string()),
@@ -569,7 +557,14 @@ fn query_history_across_candidates(
         )
         && !turns.is_empty()
     {
-        let payload = crate::format_history_json(session_id, &turns);
+        let mut payload = crate::format_history_json(session_id, &turns);
+        if let Some(items) = payload["items"].as_array_mut() {
+            let total = items.len();
+            let skip = total.saturating_sub(limit.unwrap_or(total));
+            items.drain(..skip);
+            payload["total"] = total.into();
+            payload["hasMore"] = (skip > 0).into();
+        }
         return Ok((WorkspaceId(String::new()), payload));
     }
 
@@ -592,8 +587,9 @@ pub(crate) async fn try_handle_session_cli_control(
             Some(handle_resolve_workspace_control(st, headers, payload).await)
         }
         "session/list" => Some(handle_list_control(st, headers, payload).await),
-        "session/status" => Some(handle_status_control(st, headers, payload).await),
-        "session/cli-history" => Some(handle_cli_history_control(st, headers, payload).await),
+        "session/status" | "session/cli-history" => {
+            Some(handle_session_read(st, headers, req_type, payload).await)
+        }
         _ => None,
     }
 }
@@ -689,97 +685,83 @@ pub(crate) async fn handle_list_control(
     }
 }
 
-pub(crate) async fn handle_status_control(
-    st: &Arc<ServerState>,
-    headers: &HeaderMap,
-    payload: &Value,
-) -> Response {
-    let Some(session_id) = non_empty_trimmed(payload.get("sessionId").and_then(Value::as_str))
-    else {
-        return session_control_port_err(
-            headers,
-            &PortError::new(PortErrorKind::InvalidInput, "sessionId must not be empty"),
-        );
-    };
-    let requested = non_empty_trimmed(payload.get("workspaceId").and_then(Value::as_str));
-    let caller = local_host_caller(st, requested.as_deref());
-    let service = Arc::clone(&st.service);
-    let sid_resp = session_id.clone();
-    let res = tokio::task::spawn_blocking(move || -> PortResult<(WorkspaceId, Value)> {
-        let candidates = candidate_cli_workspaces(service.as_ref(), &caller, requested.as_deref())?;
-        query_status_across_candidates(service.as_ref(), &caller, candidates, &session_id)
-    })
-    .await;
-    match res {
-        Ok(Ok((ws, value))) => session_control_ok(
-            headers,
-            &[json!({
-                "type": "session/status_response",
-                "workspaceId": ws.0,
-                "sessionId": sid_resp,
-                "value": value,
-            })],
-        ),
-        Ok(Err(e)) => session_control_port_err(headers, &e),
-        Err(e) => session_control_port_err(
-            headers,
-            &PortError::new(PortErrorKind::Internal, e.to_string()),
-        ),
-    }
-}
-
-pub(crate) async fn handle_cli_history_control(
-    st: &Arc<ServerState>,
-    headers: &HeaderMap,
-    payload: &Value,
-) -> Response {
-    let Some(session_id) = non_empty_trimmed(payload.get("sessionId").and_then(Value::as_str))
-    else {
-        return session_control_port_err(
-            headers,
-            &PortError::new(PortErrorKind::InvalidInput, "sessionId must not be empty"),
-        );
-    };
-    let requested = non_empty_trimmed(payload.get("workspaceId").and_then(Value::as_str));
-    let limit = payload
-        .get("limit")
-        .and_then(Value::as_u64)
-        .and_then(|v| usize::try_from(v).ok());
-    if limit == Some(0) {
-        return session_control_port_err(
-            headers,
-            &PortError::new(
-                PortErrorKind::InvalidInput,
-                "--limit must be a positive integer",
-            ),
-        );
-    }
-    let caller = local_host_caller(st, requested.as_deref());
-    let service = Arc::clone(&st.service);
-    let res = tokio::task::spawn_blocking(move || -> PortResult<(WorkspaceId, Value)> {
-        query_history_across_candidates(
-            service.as_ref(),
-            &caller,
+async fn read_daemon_session(
+    state: &Arc<ServerState>,
+    requested: Option<String>,
+    session_id: String,
+    read: SessionRead,
+) -> PortResult<(WorkspaceId, Value)> {
+    let state = Arc::clone(state);
+    tokio::task::spawn_blocking(move || {
+        read_session(
+            state.service.as_ref(),
+            |ws| local_host_caller(&state, ws),
             requested.as_deref(),
             &session_id,
-            limit,
+            read,
         )
     })
-    .await;
-    match res {
-        Ok(Ok((ws, result))) => session_control_ok(
+    .await
+    .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))?
+}
+
+pub(crate) async fn local_session_workspace(
+    state: &Arc<ServerState>,
+    session_id: &str,
+) -> PortResult<WorkspaceId> {
+    let (ws, _) = read_daemon_session(
+        state,
+        Some("local".into()),
+        session_id.into(),
+        SessionRead::Status,
+    )
+    .await?;
+    Ok(ws)
+}
+
+async fn handle_session_read(
+    st: &Arc<ServerState>,
+    headers: &HeaderMap,
+    req_type: &str,
+    payload: &Value,
+) -> Response {
+    let Some(session_id) = non_empty_trimmed(payload["sessionId"].as_str()) else {
+        return session_control_port_err(
             headers,
-            &[json!({
-                "type": "session/cli-history_response",
-                "workspaceId": ws.0,
-                "result": result,
-            })],
-        ),
-        Ok(Err(e)) => session_control_port_err(headers, &e),
-        Err(e) => session_control_port_err(
-            headers,
-            &PortError::new(PortErrorKind::Internal, e.to_string()),
-        ),
+            &PortError::new(PortErrorKind::InvalidInput, "sessionId must not be empty"),
+        );
+    };
+    let requested = non_empty_trimmed(payload["workspaceId"].as_str())
+        .or_else(|| (payload["localOnly"] == true).then(|| "local".to_string()));
+    let read = if req_type == "session/cli-history" {
+        let limit = payload["limit"]
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok());
+        match history_limit(payload["all"] == true, limit) {
+            Ok(limit) => SessionRead::History { limit },
+            Err(err) => return session_control_port_err(headers, &err),
+        }
+    } else {
+        SessionRead::Status
+    };
+    match read_daemon_session(st, requested, session_id.clone(), read).await {
+        Ok((ws, value)) => {
+            let reply = match read {
+                SessionRead::Status => json!({
+                    "type": "session/status_response",
+                    "workspaceId": ws.0,
+                    "sessionId": session_id,
+                    "value": value,
+                }),
+                SessionRead::History { .. } => json!({
+                    "type": "session/cli-history_response",
+                    "workspaceId": ws.0,
+                    "result": value,
+                }),
+            };
+            session_control_ok(headers, &[reply])
+        }
+        Err(err) => session_control_port_err(headers, &err),
     }
 }
 
@@ -950,52 +932,155 @@ fn resolve_live_local_project_id(
     selector.to_string()
 }
 
-fn find_live_session_workspace(meta: &DaemonRunMetadata, session_id: &str) -> Option<String> {
-    let req = json!({
-        "type": "session/status",
-        "sessionId": session_id,
-    });
-    let resp = post_session_control(meta, &req).ok()?;
-    resp.get("workspaceId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
+// Only lookups accept a selector. Mutations are bound to the resolved
+// workspace and session, including the cancel following an accepted chat.
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all_fields = "camelCase")]
+enum SessionControl<'a> {
+    #[serde(rename = "session/status")]
+    Status {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        workspace_id: Option<&'a str>,
+        session_id: &'a str,
+    },
+    #[serde(rename = "session/cli-history")]
+    History {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        workspace_id: Option<&'a str>,
+        session_id: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+        all: bool,
+    },
+    #[serde(rename = "session/chat")]
+    Chat {
+        workspace_id: &'a str,
+        session_id: &'a str,
+        user_turn_id: &'a str,
+        acp_session_config: &'a Value,
+    },
+    #[serde(rename = "session/steer")]
+    Steer {
+        workspace_id: &'a str,
+        session_id: &'a str,
+        user_turn_id: &'a str,
+        prompt: &'a str,
+        input_config: &'a Value,
+    },
+    #[serde(rename = "session/cancel")]
+    Cancel {
+        workspace_id: &'a str,
+        session_id: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        turn_id: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pause_inbox: Option<bool>,
+    },
+}
+
+impl SessionControl<'_> {
+    fn send(self, meta: &DaemonRunMetadata) -> PortResult<Value> {
+        post_session_control(meta, &serde_json::to_value(self).map_err(ipc_json_err)?)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LiveSession {
+    workspace_id: String,
+    session_id: String,
+    value: Value,
+}
+
+impl LiveSession {
+    fn resolve(
+        meta: &DaemonRunMetadata,
+        requested: Option<&str>,
+        session_id: &str,
+    ) -> PortResult<Self> {
+        let reply = SessionControl::Status {
+            workspace_id: requested.map(str::trim).filter(|id| !id.is_empty()),
+            session_id,
+        }
+        .send(meta)?;
+        let session: Self = serde_json::from_value(reply).map_err(ipc_json_err)?;
+        // Older daemons echoed the selector in the envelope even on a prefix match.
+        if session.session_id != session_id
+            || session.workspace_id.trim().is_empty()
+            || !matches_session_workspace(requested, &session.workspace_id)
+            || !session.value.is_object()
+            || session.value["summary"]["id"]
+                .as_str()
+                .is_some_and(|id| id != session_id)
+        {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                "Session lookup did not confirm the requested session",
+            ));
+        }
+        Ok(session)
+    }
+}
+
+// Keep display and interrupt targeting on the same pre-admission snapshot.
+// The alternate field names come from previous daemon versions.
+fn execution_snapshot(status: &Value) -> (&str, Option<&str>) {
+    let execution = &status["execution"];
+    let state = [
+        &execution["executionState"],
+        &status["executionState"],
+        &status["summary"]["executionState"],
+        &status["state"],
+    ]
+    .into_iter()
+    .find_map(Value::as_str)
+    .unwrap_or("unknown");
+    let target = [
+        &execution["activeTurnId"],
+        &execution["activeAssistantTurnId"],
+        &status["activeTurnId"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_str)
+    .map(str::trim)
+    .find(|id| !id.is_empty());
+    (state, target)
 }
 
 fn format_history_output(
     workspace_id: &str,
     session_id: &str,
-    payload: &Value,
+    mut payload: Value,
+    limit: Option<usize>,
     json_mode: bool,
 ) -> PortResult<String> {
-    let mut obj = payload.as_object().cloned().unwrap_or_default();
-    let items = obj
-        .get("items")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let items = payload["items"].as_array().ok_or_else(|| {
+        PortError::new(PortErrorKind::Internal, "Invalid session history response")
+    })?;
+    let has_more = payload["hasMore"] == true || payload["nextCursor"].is_string();
+    if items.iter().any(|item| item["truncated"] == true)
+        || (has_more && limit.is_none_or(|n| items.len() < n))
+    {
+        return Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "Daemon returned a partial history page. Update and restart the daemon for complete CLI history.",
+        ));
+    }
     if json_mode {
-        obj.insert("ok".to_string(), Value::Bool(true));
-        if !workspace_id.trim().is_empty() && workspace_id.trim() != "*" {
-            obj.insert(
-                "workspaceId".to_string(),
-                Value::String(workspace_id.to_string()),
-            );
+        payload["ok"] = true.into();
+        if !workspace_id.trim().is_empty() && workspace_id != "*" {
+            payload["workspaceId"] = workspace_id.into();
         }
-        if !obj.contains_key("sessionId") {
-            obj.insert(
-                "sessionId".to_string(),
-                Value::String(session_id.to_string()),
-            );
+        if payload.get("sessionId").is_none() {
+            payload["sessionId"] = session_id.into();
         }
-        return serde_json::to_string_pretty(&Value::Object(obj)).map_err(ipc_json_err);
+        return serde_json::to_string_pretty(&payload).map_err(ipc_json_err);
     }
     if items.is_empty() {
         return Ok("No history entries found.".to_string());
     }
     let mut lines = Vec::with_capacity(items.len());
-    for item in &items {
+    for item in items {
         let id = item.get("id").and_then(Value::as_str).unwrap_or("-");
         let role = item
             .get("role")
@@ -1025,86 +1110,58 @@ fn format_history_output(
 fn format_status_output(
     workspace_id: &str,
     session_id: &str,
-    status_obj: &Value,
+    mut status: Value,
     json_mode: bool,
 ) -> PortResult<String> {
-    let mut obj = status_obj.as_object().cloned().unwrap_or_default();
-    let summary = obj.get("summary");
-    let execution = obj.get("execution");
-
-    let sid = obj
-        .get("sessionId")
-        .or_else(|| obj.get("id"))
-        .or_else(|| summary.and_then(|s| s.get("id")))
-        .and_then(Value::as_str)
-        .unwrap_or(session_id)
-        .to_string();
-    let exec_state = obj
-        .get("executionState")
-        .or_else(|| execution.and_then(|e| e.get("executionState")))
-        .or_else(|| obj.get("state"))
-        .and_then(Value::as_str)
-        .unwrap_or("unknown")
-        .to_string();
-    let phase = obj
-        .get("phase")
-        .or_else(|| execution.and_then(|e| e.get("phase")))
-        .or_else(|| obj.get("state"))
-        .and_then(Value::as_str)
-        .unwrap_or("unknown")
-        .to_string();
-    let archived = obj
-        .get("archived")
-        .or_else(|| summary.and_then(|s| s.get("archived")))
-        .and_then(Value::as_bool)
-        == Some(true);
-    let machine = obj
-        .get("machineId")
-        .or_else(|| summary.and_then(|s| s.get("machineId")))
-        .and_then(Value::as_str)
-        .unwrap_or("-")
-        .to_string();
-    let active_turn = obj
-        .get("activeTurnId")
-        .or_else(|| execution.and_then(|e| e.get("activeTurnId")))
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-
-    obj.insert("ok".to_string(), Value::Bool(true));
-    obj.insert(
-        "workspaceId".to_string(),
-        Value::String(workspace_id.to_string()),
-    );
-    obj.insert("sessionId".to_string(), Value::String(sid.clone()));
-    obj.insert(
-        "executionState".to_string(),
-        Value::String(exec_state.clone()),
-    );
-    obj.insert("phase".to_string(), Value::String(phase.clone()));
-    obj.insert("archived".to_string(), Value::Bool(archived));
-    if machine != "-" && !obj.contains_key("machineId") {
-        obj.insert("machineId".to_string(), Value::String(machine.clone()));
-    }
-    if let Some(ref tid) = active_turn
-        && !obj.contains_key("activeTurnId")
-    {
-        obj.insert("activeTurnId".to_string(), Value::String(tid.clone()));
-    }
-
-    if json_mode {
-        return serde_json::to_string_pretty(&Value::Object(obj)).map_err(ipc_json_err);
-    }
-    let active_turn_display = active_turn.as_deref().unwrap_or("-");
-    Ok([
-        format!("id: {sid}"),
-        format!("workspace: {workspace_id}"),
-        format!("machine: {machine}"),
-        format!("executionState: {exec_state}"),
-        format!("phase: {phase}"),
-        format!("archived: {}", if archived { "yes" } else { "no" }),
-        format!("activeTurn: {active_turn_display}"),
+    let summary = &status["summary"];
+    let (exec_state, active_turn) = execution_snapshot(&status);
+    let phase = [
+        &status["phase"],
+        &status["execution"]["phase"],
+        &status["state"],
     ]
-    .join("\n"))
+    .into_iter()
+    .find_map(Value::as_str)
+    .unwrap_or("unknown");
+    let archived = status["archived"]
+        .as_bool()
+        .or_else(|| summary["archived"].as_bool())
+        .unwrap_or(false);
+    let machine = status["machineId"]
+        .as_str()
+        .or_else(|| summary["machineId"].as_str());
+
+    if !json_mode {
+        return Ok([
+            format!("id: {session_id}"),
+            format!("workspace: {workspace_id}"),
+            format!("machine: {}", machine.unwrap_or("-")),
+            format!("executionState: {exec_state}"),
+            format!("phase: {phase}"),
+            format!("archived: {}", if archived { "yes" } else { "no" }),
+            format!("activeTurn: {}", active_turn.unwrap_or("-")),
+        ]
+        .join(
+            "
+",
+        ));
+    }
+    // Preserve daemon-specific fields without cloning the entire status payload.
+    let (exec_state, phase) = (Value::from(exec_state), Value::from(phase));
+    let (machine, active_turn) = (machine.map(Value::from), active_turn.map(Value::from));
+    status["ok"] = true.into();
+    status["workspaceId"] = workspace_id.into();
+    status["sessionId"] = session_id.into();
+    status["executionState"] = exec_state;
+    status["phase"] = phase;
+    status["archived"] = archived.into();
+    if let Some(id) = machine {
+        status["machineId"] = id;
+    }
+    if let Some(id) = active_turn {
+        status["activeTurnId"] = id;
+    }
+    serde_json::to_string_pretty(&status).map_err(ipc_json_err)
 }
 
 pub(crate) fn execute_live_list(
@@ -1239,106 +1296,91 @@ pub(crate) fn execute_live_create(
 /// Bind cancellation before admission, but send it only after the daemon
 /// accepts the new turn. Never retarget a successor or replay accepted input.
 fn submit_chat(
-    req: &Value,
-    delivery_mode: &str,
-    mut post: impl FnMut(&Value) -> PortResult<Value>,
-) -> PortResult<Option<&'static str>> {
-    if delivery_mode == "steer" {
-        let mut steer_req = Map::new();
-        steer_req.insert(
-            "type".to_string(),
-            Value::String("session/steer".to_string()),
-        );
-        steer_req.insert("workspaceId".to_string(), req["workspaceId"].clone());
-        steer_req.insert("sessionId".to_string(), req["sessionId"].clone());
-        steer_req.insert("userTurnId".to_string(), req["userTurnId"].clone());
-        if let Some(prompt) = req
-            .get("acpSessionConfig")
-            .and_then(|c| c.get("prompt"))
-            .and_then(Value::as_str)
-        {
-            steer_req.insert("prompt".to_string(), Value::String(prompt.to_string()));
+    session: &LiveSession,
+    mode: DeliveryMode,
+    user_turn_id: &str,
+    config: &Value,
+    mut post: impl FnMut(SessionControl<'_>) -> PortResult<Value>,
+) -> PortResult<&'static str> {
+    let workspace_id = session.workspace_id.as_str();
+    let session_id = session.session_id.as_str();
+    if mode == DeliveryMode::Steer {
+        let reply = post(SessionControl::Steer {
+            workspace_id,
+            session_id,
+            user_turn_id,
+            input_config: config,
+            prompt: config["prompt"].as_str().unwrap_or_default(),
+        })?;
+        if reply["applied"] == true {
+            return Ok("steered");
         }
-        if let Some(cfg) = req.get("acpSessionConfig").filter(|v| v.is_object()) {
-            steer_req.insert("inputConfig".to_string(), cfg.clone());
-        }
-        let reply = post(&Value::Object(steer_req))?;
-        if reply.get("applied").and_then(Value::as_bool) == Some(true) {
-            return Ok(Some("steered"));
-        }
-        let msg = reply
-            .get("error")
-            .and_then(Value::as_str)
+        let msg = reply["error"]
+            .as_str()
             .filter(|s| !s.trim().is_empty())
-            .or_else(|| reply.get("disposition").and_then(Value::as_str))
+            .or_else(|| reply["disposition"].as_str())
             .unwrap_or("Session steer was not applied");
         return Err(PortError::new(PortErrorKind::Conflict, msg));
     }
-    if delivery_mode != "interrupt" {
-        drop(post(req)?);
-        return Ok(None);
-    }
-    let ws = &req["workspaceId"];
-    let sid = &req["sessionId"];
-    #[derive(Serialize)]
-    #[serde(tag = "type", rename_all_fields = "camelCase")]
-    enum ChatControl<'a> {
-        #[serde(rename = "session/status")]
-        Status {
-            workspace_id: &'a Value,
-            session_id: &'a Value,
-        },
-        #[serde(rename = "session/cancel")]
-        Cancel {
-            workspace_id: &'a Value,
-            session_id: &'a Value,
-            turn_id: &'a str,
-            pause_inbox: bool,
-        },
-    }
-    let status = post(
-        &serde_json::to_value(ChatControl::Status {
-            workspace_id: ws,
-            session_id: sid,
-        })
-        .map_err(ipc_json_err)?,
-    )?;
-    let value = &status["value"];
-    let target = value["execution"]["activeTurnId"]
-        .as_str()
-        .or_else(|| value["activeTurnId"].as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let ack = post(req)?;
-    if ack["sessionId"] != *sid || ack["userTurnId"] != req["userTurnId"] || ack["success"] == false
+    let (state, target) = execution_snapshot(&session.value);
+    let ack = post(SessionControl::Chat {
+        workspace_id,
+        session_id,
+        user_turn_id,
+        acp_session_config: config,
+    })?;
+    if ack["sessionId"] != session_id
+        || ack["userTurnId"] != user_turn_id
+        || ack.get("workspaceId").is_some_and(|id| id != workspace_id)
+        || ack["success"] == false
     {
         return Err(PortError::new(
             PortErrorKind::Conflict,
             "Session chat admission unconfirmed",
         ));
     }
-    let Some(turn) = target else {
-        return Ok(Some("dispatched"));
-    };
-    let cancel = post(
-        &serde_json::to_value(ChatControl::Cancel {
-            workspace_id: ws,
-            session_id: sid,
-            turn_id: turn,
-            pause_inbox: false,
-        })
-        .map_err(ipc_json_err)?,
-    );
-    Ok(Some(match cancel {
-        Ok(reply)
-            if reply["sessionId"] == *sid
-                && reply["success"] == true
-                && reply["applied"] == true =>
+
+    if let (DeliveryMode::Interrupt, Some(turn_id)) = (mode, target) {
+        // The input is already admitted. A failed cancellation leaves it queued.
+        if let Ok(reply) = post(SessionControl::Cancel {
+            workspace_id,
+            session_id,
+            turn_id: Some(turn_id),
+            pause_inbox: Some(false),
+        }) && reply["sessionId"] == session_id
+            && reply["success"] == true
+            && reply["applied"] == true
         {
-            "interrupt_requested"
+            return Ok("interrupt_requested");
         }
-        _ => "queued",
-    }))
+    }
+    Ok(if target.is_some() || state == "busy" {
+        "queued"
+    } else {
+        "dispatched"
+    })
+}
+
+fn read_chat_prompt(args: &SessionChatArgs) -> PortResult<String> {
+    use std::io::Read;
+    let Some(path) = args.prompt_file.as_deref() else {
+        return resolve_prompt(args.prompt.as_deref(), args.prompt_arg.as_deref());
+    };
+    let content = if path == "-" {
+        let mut input = String::new();
+        std::io::stdin().read_to_string(&mut input).map(|_| input)
+    } else {
+        std::fs::read_to_string(path)
+    }
+    .map_err(|err| {
+        PortError::from_source(
+            PortErrorKind::InvalidInput,
+            format!("cannot read prompt from '{path}': {err}"),
+            err,
+        )
+    })?;
+    non_empty_trimmed(Some(&content))
+        .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "prompt input is empty"))
 }
 
 pub(crate) fn execute_live_chat(
@@ -1346,15 +1388,10 @@ pub(crate) fn execute_live_chat(
     args: &SessionChatArgs,
 ) -> PortResult<String> {
     validate_chat_args(args)?;
-    let prompt = resolve_prompt(args.prompt.as_deref(), args.prompt_arg.as_deref())?;
+    let prompt = read_chat_prompt(args)?;
     let mcp_server_ids = parse_mcp_server_ids(args.mcp_server_ids.as_deref())?;
-    let workspace_id = if args.workspace.is_some() {
-        resolve_live_workspace(meta, args.workspace.as_deref())?
-    } else if let Some(ws) = find_live_session_workspace(meta, &args.session_id) {
-        ws
-    } else {
-        resolve_live_workspace(meta, None)?
-    };
+    let session = LiveSession::resolve(meta, args.workspace.as_deref(), &args.session_id)?;
+    let workspace_id = &session.workspace_id;
     let user_turn_id = next_generated_id("turn");
 
     let acp_cfg = build_acp_session_config(
@@ -1364,29 +1401,12 @@ pub(crate) fn execute_live_chat(
         args.model.as_deref(),
         mcp_server_ids,
     );
-    let mut req = Map::new();
-    req.insert(
-        "type".to_string(),
-        Value::String("session/chat".to_string()),
-    );
-    req.insert(
-        "workspaceId".to_string(),
-        Value::String(workspace_id.clone()),
-    );
-    req.insert(
-        "sessionId".to_string(),
-        Value::String(args.session_id.clone()),
-    );
-    req.insert(
-        "userTurnId".to_string(),
-        Value::String(user_turn_id.clone()),
-    );
-    req.insert("acpSessionConfig".to_string(), acp_cfg);
-
     let delivery = submit_chat(
-        &Value::Object(req),
-        args.delivery_mode.as_str(),
-        |message| post_session_control(meta, message),
+        &session,
+        args.delivery_mode,
+        &user_turn_id,
+        &acp_cfg,
+        |request| request.send(meta),
     )?;
 
     if args.json {
@@ -1394,16 +1414,15 @@ pub(crate) fn execute_live_chat(
             delivery,
             ok: true,
             session_id: &args.session_id,
-            workspace_id: &workspace_id,
+            workspace_id,
             user_turn_id: &user_turn_id,
         })
         .map_err(ipc_json_err)
     } else {
-        let mut receipt = format!("Sent turn {user_turn_id} to session {}", args.session_id);
-        if let Some(mode) = delivery {
-            receipt.push_str(&format!("\ndelivery: {mode}"));
-        }
-        Ok(receipt)
+        Ok(format!(
+            "Sent turn {user_turn_id} to session {}\ndelivery: {delivery}",
+            args.session_id
+        ))
     }
 }
 
@@ -1411,31 +1430,14 @@ pub(crate) fn execute_live_status(
     meta: &DaemonRunMetadata,
     args: &SessionStatusArgs,
 ) -> PortResult<String> {
-    validate_status_args(args)?;
-    let mut req = Map::new();
-    req.insert(
-        "type".to_string(),
-        Value::String("session/status".to_string()),
-    );
-    req.insert(
-        "sessionId".to_string(),
-        Value::String(args.session_id.clone()),
-    );
-    if let Some(ws) = non_empty_trimmed(args.workspace.as_deref()) {
-        req.insert("workspaceId".to_string(), Value::String(ws));
-    }
-    let resp = post_session_control(meta, &Value::Object(req))?;
-    let ws = resp
-        .get("workspaceId")
-        .and_then(Value::as_str)
-        .unwrap_or("local");
-    let val = resp.get("value").ok_or_else(|| {
-        PortError::new(
-            PortErrorKind::Internal,
-            "missing value in session/status response",
-        )
-    })?;
-    format_status_output(ws, &args.session_id, val, args.json)
+    validate_session_id(&args.session_id)?;
+    let session = LiveSession::resolve(meta, args.workspace.as_deref(), &args.session_id)?;
+    format_status_output(
+        &session.workspace_id,
+        &session.session_id,
+        session.value,
+        args.json,
+    )
 }
 
 pub(crate) fn execute_offline_status(
@@ -1443,44 +1445,38 @@ pub(crate) fn execute_offline_status(
     caller: &VerifiedPrincipal,
     args: &SessionStatusArgs,
 ) -> PortResult<String> {
-    validate_status_args(args)?;
-    let candidates = candidate_cli_workspaces(service, caller, args.workspace.as_deref())?;
-    let (ws, val) = query_status_across_candidates(service, caller, candidates, &args.session_id)?;
-    format_status_output(&ws.0, &args.session_id, &val, args.json)
+    validate_session_id(&args.session_id)?;
+    let (ws, val) = read_session(
+        service,
+        |_| caller.clone(),
+        args.workspace.as_deref(),
+        &args.session_id,
+        SessionRead::Status,
+    )?;
+    format_status_output(&ws.0, &args.session_id, val, args.json)
 }
 
 pub(crate) fn execute_live_history(
     meta: &DaemonRunMetadata,
     args: &SessionHistoryArgs,
 ) -> PortResult<String> {
-    validate_history_args(args)?;
-    let mut req = Map::new();
-    req.insert(
-        "type".to_string(),
-        Value::String("session/cli-history".to_string()),
-    );
-    req.insert(
-        "sessionId".to_string(),
-        Value::String(args.session_id.clone()),
-    );
-    if let Some(ws) = non_empty_trimmed(args.workspace.as_deref()) {
-        req.insert("workspaceId".to_string(), Value::String(ws));
+    let limit = validate_history_args(args)?;
+    let mut resp = SessionControl::History {
+        workspace_id: args.workspace.as_deref(),
+        session_id: &args.session_id,
+        all: limit.is_none(),
+        limit,
     }
-    if let Some(limit) = args.limit {
-        req.insert("limit".to_string(), Value::Number((limit as u64).into()));
+    .send(meta)?;
+    let result = resp["result"].take();
+    let ws = resp["workspaceId"].as_str().unwrap_or("");
+    if !matches_session_workspace(args.workspace.as_deref(), ws) {
+        return Err(PortError::new(
+            PortErrorKind::Conflict,
+            "Session history came from a different workspace",
+        ));
     }
-    let resp = post_session_control(meta, &Value::Object(req))?;
-    let ws = resp
-        .get("workspaceId")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let result = resp.get("result").ok_or_else(|| {
-        PortError::new(
-            PortErrorKind::Internal,
-            "missing result in session/cli-history response",
-        )
-    })?;
-    format_history_output(ws, &args.session_id, result, args.json)
+    format_history_output(ws, &args.session_id, result, limit, args.json)
 }
 
 pub(crate) fn execute_offline_history(
@@ -1488,48 +1484,35 @@ pub(crate) fn execute_offline_history(
     caller: &VerifiedPrincipal,
     args: &SessionHistoryArgs,
 ) -> PortResult<String> {
-    validate_history_args(args)?;
-    let (ws, payload) = query_history_across_candidates(
+    let limit = validate_history_args(args)?;
+    let (ws, payload) = read_session(
         service,
-        caller,
+        |_| caller.clone(),
         args.workspace.as_deref(),
         &args.session_id,
-        args.limit,
+        SessionRead::History { limit },
     )?;
-    format_history_output(&ws.0, &args.session_id, &payload, args.json)
+    format_history_output(&ws.0, &args.session_id, payload, limit, args.json)
 }
 
 pub(crate) fn execute_live_stop(
     meta: &DaemonRunMetadata,
     args: &SessionStopArgs,
 ) -> PortResult<String> {
-    validate_stop_args(args)?;
-    let workspace_id = if args.workspace.is_some() {
-        resolve_live_workspace(meta, args.workspace.as_deref())?
-    } else if let Some(ws) = find_live_session_workspace(meta, &args.session_id) {
-        ws
-    } else {
-        resolve_live_workspace(meta, None)?
-    };
-
-    let mut req = Map::new();
-    req.insert(
-        "type".to_string(),
-        Value::String("session/cancel".to_string()),
-    );
-    req.insert(
-        "workspaceId".to_string(),
-        Value::String(workspace_id.clone()),
-    );
-    req.insert(
-        "sessionId".to_string(),
-        Value::String(args.session_id.clone()),
-    );
-    if let Some(turn_id) = non_empty_trimmed(args.turn_id.as_deref()) {
-        req.insert("turnId".to_string(), Value::String(turn_id));
+    validate_session_id(&args.session_id)?;
+    let session = LiveSession::resolve(meta, args.workspace.as_deref(), &args.session_id)?;
+    let workspace_id = &session.workspace_id;
+    let resp_val = SessionControl::Cancel {
+        workspace_id,
+        session_id: &session.session_id,
+        turn_id: args
+            .turn_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty()),
+        pause_inbox: None,
     }
-
-    let resp_val = post_session_control(meta, &Value::Object(req))?;
+    .send(meta)?;
     if resp_val.get("success").and_then(Value::as_bool) == Some(false) {
         let msg = resp_val
             .get("error")
@@ -1548,7 +1531,7 @@ pub(crate) fn execute_live_stop(
         serde_json::to_string_pretty(&SessionStopOutput {
             ok: true,
             session_id: &args.session_id,
-            workspace_id: &workspace_id,
+            workspace_id,
             stopped: applied,
             turn_id: args.turn_id.as_deref(),
         })
@@ -1590,40 +1573,50 @@ mod tests {
         .unwrap();
         assert!(
             matches!(plan, DispatchPlan::OneShot(OneShotAction::SessionChat(args))
-            if args.delivery_mode == "interrupt")
+            if args.delivery_mode == DeliveryMode::Interrupt)
         );
-        let req =
-            json!({"type":"session/chat","workspaceId":"w","sessionId":"s","userTurnId":"new"});
+        let session = LiveSession {
+            workspace_id: "w".into(),
+            session_id: "s".into(),
+            value: json!({"execution":{"activeTurnId":"old"}}),
+        };
         for admitted in [false, true] {
-            let mut calls = Vec::new();
-            let result = submit_chat(&req, "interrupt", |message| {
-                calls.push(message.clone());
-                match message["type"].as_str() {
-                    Some("session/status") => {
-                        Ok(json!({"value":{"execution":{"activeTurnId":"old"}}}))
-                    }
-                    Some("session/chat") => {
-                        Ok(json!({"sessionId":"s","userTurnId":"new","success":admitted}))
-                    }
-                    Some("session/cancel") => {
-                        Ok(json!({"sessionId":"s","success":true,"applied":true}))
+            let mut cancelled = None;
+            let result = submit_chat(
+                &session,
+                DeliveryMode::Interrupt,
+                "new",
+                &Value::Null,
+                |message| match message {
+                    SessionControl::Chat {
+                        session_id,
+                        user_turn_id,
+                        ..
+                    } => Ok(
+                        json!({"sessionId":session_id,"userTurnId":user_turn_id,"success":admitted}),
+                    ),
+                    SessionControl::Cancel {
+                        session_id,
+                        turn_id,
+                        pause_inbox,
+                        ..
+                    } => {
+                        cancelled = Some((turn_id.map(str::to_owned), pause_inbox));
+                        Ok(json!({"sessionId":session_id,"success":true,"applied":true}))
                     }
                     _ => unreachable!(),
-                }
-            });
-            assert_eq!(calls[1], req);
+                },
+            );
             if admitted {
-                assert_eq!(result.unwrap(), Some("interrupt_requested"));
-                assert_eq!(
-                    calls[2],
-                    json!({"type":"session/cancel","sessionId":"s","workspaceId":"w","turnId":"old","pauseInbox":false})
-                );
+                assert_eq!(result.unwrap(), "interrupt_requested");
+                assert_eq!(cancelled, Some((Some("old".into()), Some(false))));
             } else {
                 assert!(result.is_err());
-                assert_eq!(calls.len(), 2);
+                assert_eq!(cancelled, None);
             }
         }
     }
+
     #[test]
     fn parse_session_history_supports_workspace_limit_offline_and_json() {
         let plan = parse_cli_args(&[
@@ -1643,6 +1636,7 @@ mod tests {
             DispatchPlan::OneShot(OneShotAction::SessionHistory(SessionHistoryArgs {
                 workspace: Some("ws-cloud-1".into()),
                 limit: Some(5),
+                all: false,
                 offline: true,
                 session_id: "sess-123".into(),
                 json: true,
@@ -1655,6 +1649,7 @@ mod tests {
         let empty = SessionHistoryArgs {
             workspace: None,
             limit: None,
+            all: false,
             offline: false,
             session_id: "   ".into(),
             json: false,
@@ -1664,6 +1659,7 @@ mod tests {
         let zero_limit = SessionHistoryArgs {
             workspace: Some("ws-1".into()),
             limit: Some(0),
+            all: false,
             offline: false,
             session_id: "sess-1".into(),
             json: true,
@@ -1680,14 +1676,16 @@ mod tests {
             ],
             "hasMore": false
         });
-        let json_out = format_history_output("ws-cloud", "sess-1", &payload, true).expect("json");
+        let json_out =
+            format_history_output("ws-cloud", "sess-1", payload.clone(), None, true).expect("json");
         let parsed: Value = serde_json::from_str(&json_out).expect("valid json");
         assert_eq!(parsed["ok"], true);
         assert_eq!(parsed["workspaceId"], "ws-cloud");
         assert_eq!(parsed["sessionId"], "sess-1");
         assert_eq!(parsed["items"].as_array().map(Vec::len), Some(2));
 
-        let text_out = format_history_output("ws-cloud", "sess-1", &payload, false).expect("text");
+        let text_out =
+            format_history_output("ws-cloud", "sess-1", payload, None, false).expect("text");
         assert!(text_out.contains("[user] (t1) hello"));
         assert!(text_out.contains("[assistant] (t2) world"));
     }
@@ -1710,51 +1708,55 @@ mod tests {
         assert!(matches!(
             plan,
             DispatchPlan::OneShot(OneShotAction::SessionChat(ref args))
-                if args.delivery_mode == "steer"
+                if args.delivery_mode == DeliveryMode::Steer
                     && args.mode.as_deref() == Some("plan")
                     && args.model.as_deref() == Some("opus")
         ));
 
-        let req = json!({
-            "type": "session/chat",
-            "workspaceId": "w",
-            "sessionId": "s",
-            "userTurnId": "turn-steer-1",
-            "acpSessionConfig": {
-                "prompt": "redirect now",
-                "modeId": "plan",
-                "modelId": "opus"
-            }
-        });
-        let mut posted = Vec::new();
-        let ok = submit_chat(&req, "steer", |message| {
-            posted.push(message.clone());
-            Ok(json!({
-                "type": "session/steer_response",
-                "sessionId": "s",
-                "userTurnId": "turn-steer-1",
-                "applied": true,
-                "disposition": "applied"
-            }))
-        })
+        let session = LiveSession {
+            workspace_id: "w".into(),
+            session_id: "s".into(),
+            value: Value::Null,
+        };
+        let config =
+            build_acp_session_config("redirect now", None, Some("plan"), Some("opus"), None);
+        let ok = submit_chat(
+            &session,
+            DeliveryMode::Steer,
+            "turn-steer-1",
+            &config,
+            |message| {
+                let request = serde_json::to_value(message).unwrap();
+                assert_eq!(request["type"], "session/steer");
+                assert_eq!(request["prompt"], "redirect now");
+                assert_eq!(request["inputConfig"], config);
+                Ok(json!({
+                    "type": "session/steer_response",
+                    "sessionId": "s",
+                    "userTurnId": "turn-steer-1",
+                    "applied": true,
+                    "disposition": "applied"
+                }))
+            },
+        )
         .expect("steer applied");
-        assert_eq!(ok, Some("steered"));
-        assert_eq!(posted.len(), 1);
-        assert_eq!(posted[0]["type"], json!("session/steer"));
-        assert_eq!(posted[0]["prompt"], json!("redirect now"));
-        assert_eq!(posted[0]["inputConfig"]["modeId"], json!("plan"));
-        assert_eq!(posted[0]["inputConfig"]["modelId"], json!("opus"));
-
-        let err = submit_chat(&req, "steer", |_message| {
-            Ok(json!({
-                "type": "session/steer_response",
-                "sessionId": "s",
-                "userTurnId": "turn-steer-1",
-                "applied": false,
-                "disposition": "no-active-turn",
-                "error": "No active turn"
-            }))
-        })
+        assert_eq!(ok, "steered");
+        let err = submit_chat(
+            &session,
+            DeliveryMode::Steer,
+            "turn-steer-1",
+            &config,
+            |_| {
+                Ok(json!({
+                    "type": "session/steer_response",
+                    "sessionId": "s",
+                    "userTurnId": "turn-steer-1",
+                    "applied": false,
+                    "disposition": "no-active-turn",
+                    "error": "No active turn"
+                }))
+            },
+        )
         .expect_err("unapplied steer must return error");
         assert_eq!(err.kind, PortErrorKind::Conflict);
         assert!(err.message.contains("No active turn"));

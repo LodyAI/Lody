@@ -3,6 +3,7 @@ import type {
   ProjectReopenFixture,
   ProjectReopenFixtureProject,
 } from '../fixtures/project-reopen-fixture.js';
+import { addFolderFromProjectMenu, type SystemFolderDialog } from './add-local-folder.js';
 
 type RegisteredProject = {
   machineId: string;
@@ -30,7 +31,8 @@ export class ProjectReopenPage {
 
   constructor(
     private readonly page: Page,
-    private readonly fixture: ProjectReopenFixture
+    private readonly fixture: ProjectReopenFixture,
+    private readonly systemDialog: SystemFolderDialog
   ) {}
 
   async addFirstProject(): Promise<void> {
@@ -48,15 +50,16 @@ export class ProjectReopenPage {
   }
 
   async tryAddingFirstProjectAgain(): Promise<void> {
-    await this.openAddProjectDialog();
-    const dialog = this.addProjectDialog();
-    await this.navigateDialogTo(this.fixture.firstProject.rootPath);
-    await dialog.getByRole('button', { name: /^(Add|添加)$/u }).click();
+    await this.openProjectPicker();
+    await addFolderFromProjectMenu(
+      this.page,
+      this.systemDialog,
+      this.fixture.firstProject.rootPath
+    );
 
     await expect(
       this.page.getByText('This folder is already a project in this workspace.', { exact: true })
     ).toBeVisible();
-    await expect(dialog).toBeHidden();
     await expect(this.selectedProjectTrigger(this.fixture.firstProject)).toBeVisible();
   }
 
@@ -93,12 +96,8 @@ export class ProjectReopenPage {
   }
 
   private async addProjectThroughProductUi(project: ProjectReopenFixtureProject): Promise<void> {
-    await this.openAddProjectDialog();
-    const dialog = this.addProjectDialog();
-    await this.navigateDialogTo(project.rootPath);
-    await expect(dialog.getByText(project.name, { exact: true })).toBeVisible();
-    await dialog.getByRole('button', { name: /^(Add|添加)$/u }).click();
-    await expect(dialog).toBeHidden();
+    await this.openProjectPicker();
+    await addFolderFromProjectMenu(this.page, this.systemDialog, project.rootPath);
 
     await expect
       .poll(() => this.findRegisteredProject(project), {
@@ -119,32 +118,9 @@ export class ProjectReopenPage {
     await expect(this.selectedProjectTrigger(project)).toBeVisible();
   }
 
-  private async openAddProjectDialog(): Promise<void> {
-    await this.openProjectPicker();
-    await this.page.getByRole('menuitem', { name: /^(Add a folder|添加文件夹)$/u }).click();
-    await expect(this.addProjectDialog()).toBeVisible();
-  }
-
   private async openProjectPicker(): Promise<void> {
     await this.projectPickerTrigger().click();
     await expect(this.page.getByPlaceholder(/^(Search projects|搜索项目)$/u)).toBeVisible();
-  }
-
-  private async navigateDialogTo(rootPath: string): Promise<void> {
-    const dialog = this.addProjectDialog();
-    const editPath = dialog.getByTitle(/^(Edit path|编辑路径)$/u);
-    if (!(await editPath.isVisible())) {
-      await dialog.getByText(/^(Your machine|你的机器)$/u).click();
-    }
-    await expect(editPath).toBeVisible();
-    await editPath.click();
-    const pathInput = dialog.getByPlaceholder(/^(Type an absolute path|输入绝对路径)$/u);
-    await pathInput.fill(rootPath);
-    await pathInput.press('Enter');
-  }
-
-  private addProjectDialog(): Locator {
-    return this.page.getByRole('dialog', { name: /^(Add a folder|添加文件夹)$/u });
   }
 
   private projectPickerTrigger(): Locator {

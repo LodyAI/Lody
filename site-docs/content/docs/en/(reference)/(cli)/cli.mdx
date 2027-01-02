@@ -134,6 +134,12 @@ lody daemon restart
 lody daemon stop
 ```
 
+For a supervised daemon, exit code 0 means the daemon host is present.
+`Phase: starting` confirms the worker is starting. If `Phase: unknown` appears,
+check `Probe`. A `timeout` means the worker did not answer in time. An
+`instance mismatch` means the reply could not be tied to this host.
+Retry `lody daemon status` and check the logs if the problem persists.
+
 ## Upgrading & Uninstalling
 
 ### `lody upgrade`
