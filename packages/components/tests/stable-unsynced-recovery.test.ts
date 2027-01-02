@@ -183,11 +183,166 @@ describe('readStablePendingInputsReadOnly', () => {
 
     expect(result.status).toBe('found');
     expect(result.items.map((item) => [item.entryId, item.syncState, item.text])).toEqual([
-      ['i_queued', 'unsynced', 'still queued offline'],
       ['i_unknown', 'uncertain_execution', 'maybe executed'],
       ['i_started', 'uncertain_execution', 'started before crash'],
-      ['i_v2', 'unsynced', 'v2 owned queued message'],
+      ['i_v2', 'may_auto_send', 'v2 owned queued message'],
     ]);
+  });
+
+  it('excludes Next-owned queued rows by owner mode using app-server-input-owner rules', async () => {
+    const factory = new IDBFactory();
+    await seedPendingInput(
+      factory,
+      ACCOUNT_A,
+      WS,
+      makeSend('i_v1_roost_queued', 's1', ACCOUNT_A, 'legacy drain will send', {
+        timestamp: 1_700_000_001_000,
+      }),
+      { state: 'queued', deliveryStarted: false }
+    );
+    await seedPendingInput(
+      factory,
+      ACCOUNT_A,
+      WS,
+      makeSend('i_v2_queued', 's2', ACCOUNT_A, 'v2 hybrid owner will send', {
+        timestamp: 1_700_000_002_000,
+        withOperation: true,
+      }),
+      { state: 'queued', deliveryStarted: false }
+    );
+    await seedPendingInput(
+      factory,
+      ACCOUNT_A,
+      WS,
+      makeSend('i_v1_failed', 's3', ACCOUNT_A, 'failed requires manual retry', {
+        timestamp: 1_700_000_003_000,
+      }),
+      { state: 'failed', deliveryStarted: false }
+    );
+    await seedPendingInput(
+      factory,
+      ACCOUNT_A,
+      WS,
+      makeSend('i_v1_unknown', 's4', ACCOUNT_A, 'unknown never auto resent', {
+        timestamp: 1_700_000_004_000,
+      }),
+      { state: 'unknown', deliveryStarted: false }
+    );
+
+    const cloudHybrid = await readStablePendingInputsReadOnly({
+      accountId: ACCOUNT_A,
+      workspaceId: WS,
+      idbFactory: factory,
+      ownerMode: 'cloud_hybrid',
+    });
+    expect(cloudHybrid.items.map((item) => [item.entryId, item.syncState])).toEqual([
+      ['i_v1_failed', 'unsynced'],
+      ['i_v1_unknown', 'uncertain_execution'],
+    ]);
+
+    const localCanonical = await readStablePendingInputsReadOnly({
+      accountId: ACCOUNT_A,
+      workspaceId: WS,
+      idbFactory: factory,
+      ownerMode: 'local_canonical',
+    });
+    expect(localCanonical.items.map((item) => [item.entryId, item.syncState])).toEqual([
+      ['i_v2_queued', 'unsynced'],
+      ['i_v1_failed', 'unsynced'],
+      ['i_v1_unknown', 'uncertain_execution'],
+    ]);
+  });
+
+  it('hides banner completely when both stable DBs are absent or when only source errors exist', () => {
+    const absentServer: StableUnsyncedServerReport = {
+      workspaceId: WS,
+      accountId: ACCOUNT_A,
+      sources: {
+        loro: {
+          status: 'absent',
+          items: [],
+          skippedOtherAccount: 0,
+          skippedUnverifiedAccount: 0,
+          warnings: [],
+        },
+        roost: {
+          status: 'absent',
+          items: [],
+          skippedOtherAccount: 0,
+          skippedUnverifiedAccount: 0,
+          warnings: [],
+        },
+      },
+    };
+    const nextPending = {
+      status: 'found' as const,
+      items: [
+        {
+          source: 'pending_input' as const,
+          sessionId: 's_next',
+          entryId: 'next_1',
+          role: 'user',
+          timestampMs: 1_700_000_005_000,
+          text: 'next own offline queued message',
+          syncState: 'uncertain_execution' as const,
+        },
+      ],
+      skippedOtherAccount: 0,
+      skippedUnverifiedAccount: 0,
+      warnings: [],
+    };
+    const nextReplica = {
+      status: 'found' as const,
+      items: [
+        {
+          source: 'roost' as const,
+          sessionId: 's_next',
+          entryId: 'rep_1',
+          role: 'user',
+          timestampMs: 1_700_000_005_000,
+          text: 'next own roost replica turn',
+          syncState: 'may_auto_send' as const,
+        },
+      ],
+      skippedOtherAccount: 0,
+      skippedUnverifiedAccount: 0,
+      warnings: [],
+    };
+
+    const mergedAbsent = mergeStableUnsyncedSources(absentServer, nextPending, nextReplica);
+    expect(mergedAbsent.shouldShow).toBe(false);
+    expect(mergedAbsent.items).toEqual([]);
+
+    const errorOnlyServer: StableUnsyncedServerReport = {
+      workspaceId: WS,
+      accountId: ACCOUNT_A,
+      sources: {
+        loro: {
+          status: 'clean',
+          items: [],
+          skippedOtherAccount: 0,
+          skippedUnverifiedAccount: 0,
+          warnings: [],
+        },
+        roost: {
+          status: 'error',
+          items: [],
+          skippedOtherAccount: 0,
+          skippedUnverifiedAccount: 0,
+          warnings: [],
+          error: { code: 'corrupt', detail: 'bad header' },
+        },
+      },
+    };
+    const mergedErrorOnly = mergeStableUnsyncedSources(errorOnlyServer, {
+      status: 'absent',
+      items: [],
+      skippedOtherAccount: 0,
+      skippedUnverifiedAccount: 0,
+      warnings: [],
+    });
+    expect(mergedErrorOnly.shouldShow).toBe(false);
+    expect(mergedErrorOnly.sourceErrors).toHaveLength(1);
   });
 
   it('isolates corrupt rows without losing valid rows in the same scope', async () => {
@@ -196,7 +351,8 @@ describe('readStablePendingInputsReadOnly', () => {
       factory,
       ACCOUNT_A,
       WS,
-      makeSend('i_good', 's1', ACCOUNT_A, 'valid pending message')
+      makeSend('i_good', 's1', ACCOUNT_A, 'valid pending message'),
+      { state: 'unknown', deliveryStarted: false }
     );
     // Inject a corrupt record into the same scope.
     await new Promise<void>((resolve, reject) => {

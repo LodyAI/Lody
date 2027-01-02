@@ -51,6 +51,15 @@ const sampleResult: StableUnsyncedScanResult = {
       text: 'sent right before crash',
       syncState: 'uncertain_execution',
     },
+    {
+      source: 'roost',
+      sessionId: 'sess_3',
+      entryId: 'e_3',
+      role: 'user',
+      timestampMs: 1_700_000_003_000,
+      text: 'shared roost replica turn',
+      syncState: 'may_auto_send',
+    },
   ],
   sourceErrors: [{ source: 'roost', code: 'corrupt', detail: 'bad header' }],
   warnings: [],
@@ -126,7 +135,7 @@ describe('StableUnsyncedRecoveryBanner', () => {
     );
 
     const banner = document.querySelector('[data-testid="stable-unsynced-banner"]');
-    expect(banner?.textContent).toContain('发现 2 条未同步内容');
+    expect(banner?.textContent).toContain('发现 3 条未同步内容');
 
     await act(async () => {
       (document.querySelector('[data-testid="stable-unsynced-view"]') as HTMLButtonElement).click();
@@ -137,6 +146,7 @@ describe('StableUnsyncedRecoveryBanner', () => {
     expect(dialog?.textContent).toContain('saved while offline');
     expect(dialog?.textContent).toContain('sent right before crash');
     expect(dialog?.textContent).toContain('不确定是否已执行');
+    expect(dialog?.textContent).toContain('可能会自动发送');
     expect(dialog?.textContent).toContain('数据损坏');
 
     const bodyPre = dialog?.querySelector('pre');

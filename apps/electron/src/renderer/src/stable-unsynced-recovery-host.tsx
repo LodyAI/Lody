@@ -77,10 +77,16 @@ export function StableUnsyncedRecoveryHost() {
         setDismissedFp(null)
         return
       }
+      if (report.sources.loro.status === 'absent' && report.sources.roost.status === 'absent') {
+        setResult(null)
+        setDismissedFp(null)
+        return
+      }
       const [pendingInputs, roostReplica] = await Promise.all([
         readStablePendingInputsReadOnly({
           accountId: report.accountId,
-          workspaceId
+          workspaceId,
+          ownerMode: 'cloud_hybrid'
         }),
         readStableRoostReplicaReadOnly({
           accountId: report.accountId,
@@ -90,6 +96,12 @@ export function StableUnsyncedRecoveryHost() {
       if (!active) return
       const merged = mergeStableUnsyncedSources(report, pendingInputs, roostReplica)
       if (!merged.shouldShow) {
+        if (merged.sourceErrors.length > 0) {
+          console.warn('[stable-unsynced-recovery] source read errors with no recoverable items', {
+            workspaceId,
+            errors: merged.sourceErrors.map((err) => ({ source: err.source, code: err.code }))
+          })
+        }
         setResult(null)
         setDismissedFp(null)
         return

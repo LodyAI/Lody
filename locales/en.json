@@ -11064,6 +11064,7 @@
   "desktop.stableUnsynced.source.pending_input": "Pending input",
   "desktop.stableUnsynced.state.unsynced": "Unsynced",
   "desktop.stableUnsynced.state.uncertain_execution": "Uncertain if executed",
+  "desktop.stableUnsynced.state.may_auto_send": "May send automatically",
   "desktop.stableUnsynced.state.unknown": "Sync status unknown",
   "desktop.stableUnsynced.error.corrupt": "Corrupt data",
   "desktop.stableUnsynced.error.in_use": "File in use",

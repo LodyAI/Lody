@@ -1,9 +1,19 @@
 import { z } from 'zod';
-import { SESSION_INPUT_DATABASE, type StoredSessionInput } from './session-input-storage';
+import {
+  SESSION_INPUT_DATABASE,
+  isDeliverableStoredSessionInput,
+  type StoredSessionInput,
+} from './session-input-storage';
+import { legacyRecordSchema } from './app-server-input-owner';
 import { roostReplicaDbName } from './roost-replica/storage';
 
 export type StableRecoverySource = 'loro' | 'roost' | 'pending_input';
-export type StableRecoverySyncState = 'unsynced' | 'uncertain_execution' | 'unknown';
+export type StableRecoverySyncState =
+  | 'unsynced'
+  | 'uncertain_execution'
+  | 'may_auto_send'
+  | 'unknown';
+export type PendingInputOwnerMode = 'cloud_hybrid' | 'local_canonical' | 'unknown';
 export type StableSourceStatus = 'absent' | 'clean' | 'found' | 'skipped_encrypted' | 'error';
 
 export interface StableUnsyncedItem {
@@ -249,8 +259,9 @@ export async function readStablePendingInputsReadOnly(options: {
   readonly accountId: string;
   readonly workspaceId: string;
   readonly idbFactory?: IDBFactory;
+  readonly ownerMode?: PendingInputOwnerMode;
 }): Promise<StableSourceResult> {
-  const { accountId, workspaceId } = options;
+  const { accountId, workspaceId, ownerMode = 'unknown' } = options;
   if (!accountId.trim() || !workspaceId.trim()) {
     return emptySource('absent');
   }
@@ -349,10 +360,41 @@ export async function readStablePendingInputsReadOnly(options: {
       }
       seenIds.add(row.id);
 
-      const syncState: StableRecoverySyncState =
-        row.state === 'unknown' || row.deliveryStarted === true
-          ? 'uncertain_execution'
-          : 'unsynced';
+      let syncState: StableRecoverySyncState;
+      if (row.state === 'unknown' || row.deliveryStarted === true) {
+        syncState = 'uncertain_execution';
+      } else if (row.state === 'queued') {
+        const isV1Scope = !Array.isArray(row.workspaceId);
+        // Mirror `drainLegacySessionInputs` (`app-server-input-owner.ts`):
+        // it scans `[accountId, workspaceId]` with `legacyRecordSchema` and
+        // hydrates `queued && !deliveryStarted` rows with `markAttempted: false`
+        // before calling `resume()`, so Next takes them over and auto-delivers them.
+        const takenByLegacyDrain = isV1Scope && legacyRecordSchema.safeParse(raw).success;
+        if (takenByLegacyDrain) {
+          continue;
+        }
+        // Mirror `createSessionInputStorage` + `createAcceptedSessionInputs`:
+        // in plaintext cloud hybrid mode, Next's active `legacyOwner` scans both
+        // `[accountId, workspaceId]` and `[accountId, [workspaceId, 2]]` for
+        // deliverable (`!queueReplace || !!owner`) rows and auto-delivers `queued`.
+        const deliverableByLegacyOwner = isDeliverableStoredSessionInput(
+          raw,
+          accountId,
+          workspaceId
+        );
+        if (deliverableByLegacyOwner) {
+          if (ownerMode === 'cloud_hybrid') {
+            continue;
+          }
+          syncState = ownerMode === 'local_canonical' ? 'unsynced' : 'may_auto_send';
+        } else {
+          syncState = 'unsynced';
+        }
+      } else {
+        // `failed && !deliveryStarted`: neither `drainLegacySessionInputs` nor
+        // `createAcceptedSessionInputs` auto-retries `failed` rows on resume.
+        syncState = 'unsynced';
+      }
       const ts =
         parseTimestampMs(row.send.entry.timestamp) ?? parseTimestampMs(row.send.entry.createdAt);
       const entryId = row.send.entry.id ?? row.id;
@@ -572,7 +614,9 @@ export async function readStableRoostReplicaReadOnly(options: {
               });
             }
           }
-          syncState = 'unsynced';
+          // Plaintext `lody-roost-replica-v2` is also written by Next itself, so
+          // uncovered local turns cannot be guaranteed not to auto-sync.
+          syncState = 'may_auto_send';
         }
 
         const envelope = toApplicationJson(snap.turn.content) as Record<string, unknown> | null;
@@ -655,6 +699,22 @@ export function mergeStableUnsyncedSources(
     };
   }
 
+  const allSourcesAbsent =
+    server.sources.loro.status === 'absent' && server.sources.roost.status === 'absent';
+  if (allSourcesAbsent) {
+    return {
+      workspaceId: server.workspaceId,
+      accountId: server.accountId,
+      skippedEncrypted: false,
+      items: [],
+      sourceErrors: [],
+      warnings: [],
+      skippedOtherAccount: 0,
+      skippedUnverifiedAccount: 0,
+      shouldShow: false,
+    };
+  }
+
   const allSources: readonly (readonly [StableRecoverySource, StableSourceResult])[] = [
     ['loro', server.sources.loro],
     ['roost', server.sources.roost],
@@ -696,7 +756,7 @@ export function mergeStableUnsyncedSources(
     warnings,
     skippedOtherAccount,
     skippedUnverifiedAccount,
-    shouldShow: items.length > 0 || sourceErrors.length > 0,
+    shouldShow: items.length > 0,
   };
 }
 

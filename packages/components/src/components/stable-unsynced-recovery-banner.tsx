@@ -178,7 +178,9 @@ function stateLabelKey(state: StableRecoverySyncState): string {
 }
 
 function stateBadgeTone(state: StableRecoverySyncState): 'warning' | 'neutral' {
-  return state === 'uncertain_execution' || state === 'unknown' ? 'warning' : 'neutral';
+  return state === 'uncertain_execution' || state === 'may_auto_send' || state === 'unknown'
+    ? 'warning'
+    : 'neutral';
 }
 
 function errorLabelKey(code: string): string {

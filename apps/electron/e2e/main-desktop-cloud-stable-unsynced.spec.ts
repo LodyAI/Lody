@@ -1,9 +1,14 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { channel } from 'node:diagnostics_channel'
 import { existsSync } from 'node:fs'
 import { appendFile, mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
-import type { IncomingMessage, ServerResponse } from 'node:http'
-import { createServer } from 'node:net'
+import {
+  createServer as createHttpServer,
+  request as httpRequest,
+  type IncomingMessage,
+  type ServerResponse
+} from 'node:http'
+import { createConnection, createServer, type Socket } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 import Database from 'better-sqlite3'
 import { LoroDoc } from 'loro-crdt'
@@ -540,6 +545,437 @@ test('recovers unsynced stable content read-only without mutating files', async 
     expect(existsSync(join(dataDir, 'roost-history.sqlite3-shm'))).toBe(false)
   } finally {
     if (app) await closeDesktopApp(app).catch(() => undefined)
+    await box.close().catch(() => undefined)
+  }
+})
+
+interface FaultProxy {
+  readonly port: number
+  readonly url: string
+  setOffline(offline: boolean): void
+  close(): Promise<void>
+}
+
+async function createFaultProxy(listenPort: number, targetPort: () => number): Promise<FaultProxy> {
+  let offline = false
+  const sockets = new Set<Socket>()
+
+  const server = createHttpServer((req, res) => {
+    if (offline) {
+      req.socket.destroy()
+      return
+    }
+    const upstream = httpRequest(
+      {
+        host: '127.0.0.1',
+        port: targetPort(),
+        method: req.method,
+        path: req.url,
+        headers: req.headers
+      },
+      (upstreamRes) => {
+        res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers)
+        upstreamRes.pipe(res)
+      }
+    )
+    upstream.on('error', () => {
+      if (!res.headersSent) res.writeHead(502).end()
+      else res.destroy()
+    })
+    req.pipe(upstream)
+  })
+
+  server.on('upgrade', (req, clientSocket, head) => {
+    if (offline) {
+      clientSocket.destroy()
+      return
+    }
+    const upstream = createConnection({ host: '127.0.0.1', port: targetPort() }, () => {
+      const headers = [`${req.method} ${req.url} HTTP/${req.httpVersion}`]
+      for (let i = 0; i < req.rawHeaders.length; i += 2) {
+        headers.push(`${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}`)
+      }
+      upstream.write(`${headers.join('\r\n')}\r\n\r\n`)
+      if (head.length > 0) upstream.write(head)
+      clientSocket.pipe(upstream)
+      upstream.pipe(clientSocket)
+    })
+    sockets.add(clientSocket as Socket)
+    sockets.add(upstream)
+    const dropBoth = () => {
+      sockets.delete(clientSocket as Socket)
+      sockets.delete(upstream)
+      clientSocket.destroy()
+      upstream.destroy()
+    }
+    clientSocket.on('error', dropBoth)
+    upstream.on('error', dropBoth)
+    clientSocket.on('close', () => {
+      sockets.delete(clientSocket as Socket)
+      upstream.destroy()
+    })
+    upstream.on('close', () => {
+      sockets.delete(upstream)
+      clientSocket.destroy()
+    })
+  })
+
+  server.on('connection', (sock) => {
+    sockets.add(sock)
+    sock.on('close', () => sockets.delete(sock))
+  })
+
+  await new Promise<void>((resolveListen, reject) => {
+    server.once('error', reject)
+    server.listen(listenPort, '127.0.0.1', () => resolveListen())
+  })
+
+  return {
+    port: listenPort,
+    url: `http://127.0.0.1:${listenPort}`,
+    setOffline(next: boolean) {
+      offline = next
+      if (next) {
+        for (const sock of Array.from(sockets)) sock.destroy()
+        sockets.clear()
+      }
+    },
+    close() {
+      for (const sock of Array.from(sockets)) sock.destroy()
+      sockets.clear()
+      return new Promise<void>((resolveClose) => server.close(() => resolveClose()))
+    }
+  }
+}
+
+async function readAcpPromptCount(eventLogPath: string, marker: string): Promise<number> {
+  if (!existsSync(eventLogPath)) return 0
+  const raw = await readFile(eventLogPath, 'utf8')
+  let count = 0
+  for (const line of raw.split('\n')) {
+    if (!line) continue
+    try {
+      const ev = JSON.parse(line) as { event?: string; mode?: string; marker?: string }
+      if (ev.event === 'prompt-start' && ev.mode === 'reply' && ev.marker === marker) {
+        count += 1
+      }
+    } catch {
+      // Ignore partial lines.
+    }
+  }
+  return count
+}
+
+async function readIdbRowStates(
+  page: Page,
+  dbName: string
+): Promise<Array<{ id: string; state: string; deliveryStarted: boolean }>> {
+  return page.evaluate(async (name) => {
+    if (typeof indexedDB.databases !== 'function') return []
+    const list = await indexedDB.databases()
+    if (!list.some((d) => d.name === name)) return []
+    return await new Promise<Array<{ id: string; state: string; deliveryStarted: boolean }>>(
+      (resolveDone) => {
+        const req = indexedDB.open(name)
+        req.onerror = () => resolveDone([])
+        req.onsuccess = () => {
+          const db = req.result
+          if (!db.objectStoreNames.contains('inputs')) {
+            db.close()
+            resolveDone([])
+            return
+          }
+          const tx = db.transaction(['inputs'], 'readonly')
+          const getAll = tx.objectStore('inputs').getAll()
+          getAll.onsuccess = () => {
+            const rows = (getAll.result as Array<Record<string, unknown>>).map((row) => ({
+              id: String(row.id ?? ''),
+              state: String(row.state ?? ''),
+              deliveryStarted: Boolean(row.deliveryStarted)
+            }))
+            db.close()
+            resolveDone(rows)
+          }
+          getAll.onerror = () => {
+            db.close()
+            resolveDone([])
+          }
+        }
+      }
+    )
+  }, dbName)
+}
+
+test('does not show recovery banner for Next offline pending input across offline restart and delivers once', async () => {
+  await import('../scripts/node-test-ts-resolve.mjs')
+  const { startMobileSelfhostServer } =
+    await import('../../cli-rs/parity-e2e/mobile-selfhost-server.mts')
+  const { createIsolatedE2eeSandbox } = await import('../../cli-rs/parity-e2e/e2ee-e2e-lib.mts')
+
+  const proxyPort = await getFreePort()
+  const server = await startMobileSelfhostServer({
+    port: 0,
+    httpOnly: true,
+    publicUrl: `http://127.0.0.1:${proxyPort}`,
+    startDaemon: false,
+    seedE2ee: false
+  })
+  const upstreamPort = Number(new URL(server.internalHttpOrigin).port)
+  const proxy = await createFaultProxy(proxyPort, () => upstreamPort)
+
+  const {
+    workspaceId,
+    workspaceSlug,
+    testAccount: { email, password }
+  } = server.readyInfo
+
+  const box = createIsolatedE2eeSandbox()
+  box.own(async () => {
+    proxy.setOffline(false)
+    await proxy.close()
+  })
+  box.own(server.close)
+
+  const tmpRoot = box.root
+  const dataDir = box.dataDir
+  const homeDir = join(tmpRoot, 'home')
+  const profileDir = join(tmpRoot, 'profile')
+  const xdgStateDir = join(tmpRoot, 'xdg-state')
+  const consoleLogPath = join(tmpRoot, 'console-offline.log')
+  await mkdir(homeDir, { recursive: true })
+  await mkdir(profileDir, { recursive: true })
+  await mkdir(xdgStateDir, { recursive: true })
+  await writeFile(
+    join(profileDir, 'onboarding-state.json'),
+    JSON.stringify({ completed: true }, null, 2),
+    'utf8'
+  )
+
+  const requests = channel('http.server.request.start')
+  const observe = (event: unknown) => {
+    const { request, response } = event as { request: IncomingMessage; response: ServerResponse }
+    if (request.socket.localPort !== upstreamPort) return
+    if (request.headers.origin === 'null' || request.headers.origin === 'file://') {
+      response.setHeader('Access-Control-Allow-Origin', request.headers.origin)
+      response.setHeader('Access-Control-Allow-Credentials', 'true')
+      response.setHeader(
+        'Access-Control-Allow-Methods',
+        'GET, POST, PUT, HEAD, PATCH, DELETE, OPTIONS'
+      )
+      response.setHeader(
+        'Access-Control-Allow-Headers',
+        request.headers['access-control-request-headers'] ?? 'Content-Type'
+      )
+      response.setHeader(
+        'Access-Control-Expose-Headers',
+        'Set-Better-Auth-Cookie, Stream-Next-Offset, Stream-Up-To-Date, Stream-End-Offset, Stream-Server-Time-Ms, Stream-SSE-Data-Encoding'
+      )
+    }
+  }
+  requests.subscribe(observe)
+  box.own(async () => {
+    requests.unsubscribe(observe)
+  })
+
+  const localHostPort = await getFreePort()
+  const launchApp = async () => {
+    const env = box.env({
+      HOME: homeDir,
+      XDG_STATE_HOME: xdgStateDir,
+      LODY_PLATFORM: 'cloud',
+      LODY_DESKTOP_APP_SERVER: '1',
+      LODY_CLI_RUNTIME: 'rust-strict',
+      LODY_E2E: '1',
+      LODY_E2E_SHOW_WINDOW: '1',
+      LODY_E2E_LOCAL_CLI_HOST_PORT: String(localHostPort),
+      LODY_E2E_SELFHOST_URL: proxy.url,
+      LODY_E2EE_DEV_CUSTODY: '1',
+      LODY_APP_SERVER_BIN: appServerBin,
+      LODY_RUST_CLI_BIN: rustCliBin,
+      LODY_PARITY_RUST_BIN: rustCliBin,
+      LODY_SCRIPTED_ACP_BIN: scriptedAcpBin,
+      LODY_ELECTRON_USER_DATA_DIR: profileDir,
+      LODY_ELECTRON_PLAINTEXT_AUTH_STORAGE: '1',
+      LODY_ELECTRON_DISABLE_SHELL_ENV: '1',
+      LODY_ELECTRON_DISABLE_SYSTEM_PROXY_ENV: '1',
+      RUST_LOG: RUST_LOG_FILTER
+    })
+    delete env.LODY_NEXT
+    const launched = await _electron.launch({
+      executablePath,
+      cwd: electronDir,
+      env,
+      args: [
+        ...(process.platform === 'linux' && (process.env.CI || process.getuid?.() === 0)
+          ? ['--no-sandbox', '--disable-dev-shm-usage']
+          : []),
+        mainEntry,
+        '--user-data-dir=' + profileDir,
+        '--lang=en-US',
+        '--disable-background-networking',
+        '--no-proxy-server',
+        '--use-mock-keychain',
+        '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1'
+      ],
+      timeout: 60000
+    })
+    launched.context().on('console', (msg) => {
+      void appendFile(consoleLogPath, `[${msg.type()}] ${msg.text()}\n`)
+    })
+    const win = await launched.firstWindow({ timeout: 60000 })
+    await win.waitForFunction(() => !!Reflect.get(window, 'ipc'), undefined, { timeout: 30000 })
+    const invoke = <T = unknown>(c: string, ...args: unknown[]) =>
+      win.evaluate(
+        ({ c, args }) =>
+          (
+            window as unknown as {
+              ipc: { invoke: (ch: string, ...a: unknown[]) => Promise<unknown> }
+            }
+          ).ipc.invoke(c, ...args),
+        { c, args }
+      ) as Promise<T>
+    const bridge = <T = unknown>(method: string, ...args: unknown[]) =>
+      win.evaluate(
+        ({ method, args }) =>
+          (
+            window as unknown as {
+              __LODY_E2E_BRIDGE__: Record<string, (...a: unknown[]) => unknown>
+            }
+          ).__LODY_E2E_BRIDGE__[method](...args),
+        { method, args }
+      ) as Promise<T>
+    return { app: launched, page: win, invoke, bridge }
+  }
+
+  let currentApp: ElectronApplication | undefined
+  try {
+    const run1 = await launchApp()
+    currentApp = run1.app
+
+    await expect
+      .poll(() => run1.invoke('app.getAppServerBridgeStatus'), { timeout: 30000 })
+      .toMatchObject({ active: true, bridgeReady: true, ownership: 'spawned' })
+
+    await run1.invoke('auth.signInWithDevEmailPassword', { email, password, rememberMe: true })
+    await run1.invoke('auth.setActive', { organizationId: workspaceId })
+    await run1.page.evaluate(() => {
+      localStorage.setItem('lody-language', JSON.stringify('en'))
+      localStorage.setItem('lody-developer-mode-enabled', 'true')
+      localStorage.setItem('lody-roost-history-enabled', 'false')
+    })
+    await run1.page.reload()
+    await waitForRuntimeReady(run1.page)
+    await run1.bridge('navigate', `/${workspaceSlug}/chat`)
+    await expect
+      .poll(() => run1.bridge('getState'), { timeout: 45000 })
+      .toMatchObject({ workspaceId, runtimeReady: true })
+
+    await expect.poll(() => run1.bridge('isAgentStoreReady'), { timeout: 25000 }).toBe(true)
+    const project = await run1.bridge<{ name: string }>('addLocalProject', server.projectDir)
+    await run1.bridge('seedCustomAgent', {
+      name: 'Desktop Scripted ACP',
+      command: scriptedAcpBin,
+      args: ['--event-log', server.acpEventLogPath]
+    })
+    const pick = run1.page.getByRole('button', { name: 'Select a project' })
+    if (await pick.isVisible().catch(() => false)) {
+      await pick.click()
+      await run1.page.getByPlaceholder('Search projects').fill(project.name)
+      await run1.page.getByText(project.name, { exact: true }).first().click({ timeout: 5000 })
+    }
+    await expect(run1.page.getByRole('button', { name: project.name, exact: true })).toBeVisible({
+      timeout: 15000
+    })
+
+    // Create a Loro session online so `loro-repo/<ws>/repo.sqlite3` exists and Next uses `lody-session-inputs-v1`.
+    const composer1 = run1.page.locator(VISIBLE_COMPOSER_SELECTOR).first()
+    const sendBtn1 = run1.page.getByTestId('composer-send')
+    const initToken = `unsynced-init-${randomUUID().slice(0, 8)}`
+    await composer1.fill(`[MARK:${initToken}]`)
+    await expect(sendBtn1).toBeEnabled({ timeout: 15000 })
+    await sendBtn1.click()
+    await expect
+      .poll(() => run1.page.evaluate(() => window.location.hash.replace(/^#/, '')), {
+        timeout: 30000
+      })
+      .toMatch(new RegExp(`^/${workspaceSlug}/sessions/[^/]+$`, 'u'))
+    const sessionId = (await run1.page.evaluate(() => window.location.hash.replace(/^#/, '')))
+      .split('/')
+      .at(-1)!
+    const viewport1 = run1.page.locator('[data-conversation-scroll-engine]')
+    await expect(
+      viewport1.getByText(`Echo: [MARK:${initToken}]`, { exact: false }).first()
+    ).toBeVisible({ timeout: 30000 })
+    const dataDirEntries = await readdir(dataDir).catch(() => [])
+    console.log(
+      '[stable-unsynced-offline] dataDirEntries:',
+      JSON.stringify(dataDirEntries),
+      'hasStableLoro:',
+      existsSync(join(dataDir, 'loro-repo', workspaceId, 'repo.sqlite3')),
+      'hasStableRoost:',
+      existsSync(join(dataDir, 'roost-history.sqlite3'))
+    )
+
+    // Go offline and send a message via Next's own composer (lands in `lody-session-inputs-v1`).
+    const offlineToken = `next-offline-${randomUUID().slice(0, 8)}`
+    proxy.setOffline(true)
+    await composer1.fill(`[MARK:${offlineToken}]`)
+    await expect(sendBtn1).toBeEnabled({ timeout: 10000 })
+    await sendBtn1.click()
+    await expect
+      .poll(
+        async () => {
+          const rows = await readIdbRowStates(run1.page, 'lody-session-inputs-v1')
+          return rows.some((r) => r.state !== 'confirmed')
+        },
+        { timeout: 15000 }
+      )
+      .toBe(true)
+    const rowsBeforeQuit = await readIdbRowStates(run1.page, 'lody-session-inputs-v1')
+    const cloudRowsBeforeQuit = await readIdbRowStates(run1.page, 'lody-cloud-canonical-inputs-v1')
+    console.log(
+      '[stable-unsynced-offline] rowsBeforeQuit:',
+      JSON.stringify({ legacy: rowsBeforeQuit, cloudCanonical: cloudRowsBeforeQuit })
+    )
+
+    // Quit and restart while STILL offline.
+    await closeDesktopApp(run1.app)
+    currentApp = undefined
+
+    const run2 = await launchApp()
+    currentApp = run2.app
+    await expect
+      .poll(() => run2.invoke('app.getAppServerBridgeStatus'), { timeout: 30000 })
+      .toMatchObject({ active: true, bridgeReady: true, ownership: 'spawned' })
+    await waitForRuntimeReady(run2.page)
+    await run2.bridge('navigate', `/${workspaceSlug}/sessions/${sessionId}`)
+    await expect
+      .poll(() => run2.bridge('getState'), { timeout: 45000 })
+      .toMatchObject({ workspaceId, runtimeReady: true })
+
+    // Verify recovery scan completed without showing the banner while offline.
+    await run2.page.waitForFunction(
+      () => new Promise((r) => setTimeout(() => r(true), 2500)),
+      undefined,
+      { timeout: 10000 }
+    )
+    const rowsAfterRestart = await readIdbRowStates(run2.page, 'lody-session-inputs-v1')
+    console.log('[stable-unsynced-offline] rowsAfterRestart:', JSON.stringify(rowsAfterRestart))
+    await expect(run2.page.getByTestId('stable-unsynced-banner')).toHaveCount(0)
+
+    // Restore network and confirm the message is delivered exactly once.
+    proxy.setOffline(false)
+    const viewport2 = run2.page.locator('[data-conversation-scroll-engine]')
+    await expect(
+      viewport2.getByText(`Echo: [MARK:${offlineToken}]`, { exact: false }).first()
+    ).toBeVisible({ timeout: 45000 })
+    await expect
+      .poll(() => readAcpPromptCount(server.acpEventLogPath, offlineToken), { timeout: 15000 })
+      .toBe(1)
+    await expect(run2.page.getByTestId('stable-unsynced-banner')).toHaveCount(0)
+  } finally {
+    proxy.setOffline(false)
+    if (currentApp) await closeDesktopApp(currentApp).catch(() => undefined)
     await box.close().catch(() => undefined)
   }
 })

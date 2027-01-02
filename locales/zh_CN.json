@@ -11060,6 +11060,7 @@
   "desktop.stableUnsynced.source.pending_input": "待确认输入",
   "desktop.stableUnsynced.state.unsynced": "未同步",
   "desktop.stableUnsynced.state.uncertain_execution": "不确定是否已执行",
+  "desktop.stableUnsynced.state.may_auto_send": "可能会自动发送",
   "desktop.stableUnsynced.state.unknown": "无法判断是否已同步",
   "desktop.stableUnsynced.error.corrupt": "数据损坏",
   "desktop.stableUnsynced.error.in_use": "文件正在使用",
