@@ -846,6 +846,12 @@ fn selfhost_journey() {
         );
         assert_eq!(right.take_directory(other), Err(MobileNextError::Stale));
 
+        // Wait until the first Roost turn has settled (both items present,
+        // session idle) before opening the tail observation for cursor paging.
+        // Otherwise late turn-finalization writes to Roost or session metadata
+        // legitimately invalidate `current()` between tail and `before`.
+        observe_input(&events, &right, sid, 2, false);
+
         // Real ordinary-cloud history paging (Tail / before / after), ticket
         // isolation, cursor invalidation, and cross-scene/session refusal.
         let peer = open();
