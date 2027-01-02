@@ -11,7 +11,8 @@ import { withClassName } from '@/lib/stylex';
  * mark rather than as a separate status word beside it.
  *
  * - `cold` — nothing has been prepared yet: monochrome and dim.
- * - `arriving` — being prepared: still monochrome, and the mark carries a ring.
+ * - `arriving` — being prepared: still monochrome, and the mark carries a ring
+ *   and turns round so the ring encloses the whole mark.
  * - `ready` — full brand contrast, no ring. A ready agent says nothing at all,
  *   because a badge confirming success only advertises that failure exists.
  */
@@ -41,6 +42,7 @@ const styles = stylex.create({
     borderRadius: radius.full,
     backgroundColor: 'color-mix(in oklab, hsl(var(--muted)) 50%, transparent)',
   },
+  ringed: { borderRadius: radius.full },
   small: { width: '28px', height: '28px' },
   medium: { width: '40px', height: '40px' },
   large: { width: '56px', height: '56px' },
@@ -130,7 +132,12 @@ export function AgentReadinessMark({
   return (
     <span
       {...withClassName(
-        stylex.props(styles.mark, surface === 'avatar' && styles.avatar, box),
+        stylex.props(
+          styles.mark,
+          surface === 'avatar' && styles.avatar,
+          readiness === 'arriving' && styles.ringed,
+          box
+        ),
         className
       )}
       {...(ariaLabel ? { role: 'img', 'aria-label': ariaLabel } : {})}
