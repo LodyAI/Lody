@@ -2234,4 +2234,112 @@ describe('Machine Flock Phase 0 optimizations', () => {
     await mountProbe();
     expect(openFlockDoc).toHaveBeenCalledTimes(3);
   });
+
+  it('reopens canonical watchMachineFlock on recoverable closed(scope_rebound) and stops on invalidated', async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    vi.useFakeTimers();
+    const workspaceId = 'ws-canonical-mf-rebind' as WorkspaceId;
+    const machineId = 'machine-canon-rebind' as MachineId;
+    const callbacks: Array<(event: any) => void> = [];
+    let failNextOpen = false;
+    const watchMachineFlock = vi.fn(
+      async (_machineId: string, _families: unknown, onEvent: (event: any) => void) => {
+        if (failNextOpen) {
+          failNextOpen = false;
+          throw new Error('busy');
+        }
+        callbacks.push(onEvent);
+        const idx = callbacks.length;
+        onEvent({
+          kind: 'snapshot',
+          revision: idx,
+          consistency: 'live',
+          items: [
+            {
+              kind: 'dotlodyPath',
+              id: 'dotlodyPath',
+              machineId,
+              label: `rebound-${idx}`,
+              relativePath: `/rebound-${idx}/.lody`,
+              pathKind: 'dir',
+              exists: true,
+              revision: idx,
+            },
+          ],
+        });
+        return { close: vi.fn() };
+      }
+    );
+
+    setCanonicalWorkspaceTransportProvider({
+      createHistoryTransport: () => null,
+      createWorkspaceDataTransport: () => ({
+        readRuntimeState: async () => null,
+        watchWorkspaceCatalog: async () => ({ close: vi.fn() }),
+        watchMachineFlock,
+        watchSchedules: async () => ({ close: vi.fn() }),
+        watchBots: async () => ({ close: vi.fn() }),
+        watchInteractions: async () => ({ close: vi.fn() }),
+        readSessionMeta: async () => null,
+      }),
+    });
+
+    try {
+      const store = createStore();
+      store.set(runtimeAtom, {
+        workspaceId,
+        workspaceSlug: 'canonical-mf-rebind',
+        repo: { openFlockDoc: vi.fn() },
+      } as unknown as WorkspaceRuntime);
+
+      const snapshots: MachineFlockRowMap[] = [];
+      render(
+        createElement(
+          Provider,
+          { store },
+          createElement(RowsProbe, {
+            machineId,
+            families: ['dotlodyPath'],
+            syncRemote: false,
+            onRows: (rows) => snapshots.push(rows),
+          })
+        )
+      );
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const dotlodyKey = serializeMachineFlockKey(machineFlockKeys.dotlodyPath());
+      expect(watchMachineFlock).toHaveBeenCalledTimes(1);
+      expect(snapshots.at(-1)?.[dotlodyKey]?.value).toBe('/rebound-1/.lody');
+
+      // Recoverable close(scope_rebound) reopens watch and receives fresh rows.
+      await act(async () => {
+        callbacks[0]!({ kind: 'closed', reason: 'scope_rebound' });
+        await vi.advanceTimersByTimeAsync(1_000);
+      });
+      expect(watchMachineFlock).toHaveBeenCalledTimes(2);
+      expect(snapshots.at(-1)?.[dotlodyKey]?.value).toBe('/rebound-2/.lody');
+
+      // A reopen that fails while the backend is busy keeps retrying until it recovers.
+      failNextOpen = true;
+      await act(async () => {
+        callbacks[1]!({ kind: 'closed', reason: 'scope_rebound' });
+        await vi.advanceTimersByTimeAsync(10_000);
+      });
+      expect(snapshots.at(-1)?.[dotlodyKey]?.value).toBe('/rebound-3/.lody');
+      const opens = watchMachineFlock.mock.calls.length;
+
+      // Confirmed invalidated stops permanently without reopening.
+      await act(async () => {
+        callbacks[2]!({ kind: 'invalidated', scopeId: 11, reason: 'unauthorized' });
+        await vi.advanceTimersByTimeAsync(20_000);
+      });
+      expect(watchMachineFlock).toHaveBeenCalledTimes(opens);
+      unmountCurrentRoot();
+    } finally {
+      setCanonicalWorkspaceTransportProvider(null);
+      vi.useRealTimers();
+    }
+  });
 });

@@ -70,6 +70,7 @@ pub const METHOD_QUEUE_EDIT: &str = "queue/edit";
 pub const METHOD_QUEUE_PROMOTE: &str = "queue/promote";
 pub const METHOD_QUEUE_WITHDRAW: &str = "queue/withdraw";
 pub const METHOD_INTERACTION_RESPOND: &str = "interaction/respond";
+pub const METHOD_INTERACTION_HOLD: &str = "interaction/hold";
 pub const METHOD_DRAFT_SAVE: &str = "draft/save";
 pub const METHOD_DRAFT_CLEAR: &str = "draft/clear";
 pub const METHOD_TURN_STOP: &str = "turn/stop";
@@ -178,6 +179,7 @@ pub fn is_canonical_ui_method(method: &str) -> bool {
             | METHOD_QUEUE_PROMOTE
             | METHOD_QUEUE_WITHDRAW
             | METHOD_INTERACTION_RESPOND
+            | METHOD_INTERACTION_HOLD
             | METHOD_DRAFT_SAVE
             | METHOD_DRAFT_CLEAR
             | METHOD_TURN_STOP
@@ -753,6 +755,14 @@ pub const METHOD_CATALOG: &[MethodDescriptor] = &[
         params_type: "InteractionRespondParams",
         result_type: Some("InteractionRespondResult"),
         summary: "Answer a pending interaction request using an opaque server-issued binding token.",
+    },
+    MethodDescriptor {
+        method: METHOD_INTERACTION_HOLD,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "InteractionHoldParams",
+        result_type: Some("InteractionHoldResult"),
+        summary: "Pause auto-resolve countdown for a pending interaction using an opaque server-issued binding token.",
     },
     MethodDescriptor {
         method: METHOD_DRAFT_SAVE,

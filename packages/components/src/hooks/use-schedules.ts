@@ -150,11 +150,16 @@ export function useScheduleRegistrySync(): void {
               error: undefined,
             });
           };
+          let watchClosed = false;
+          const isUnauthorizedReason = (reason?: string) =>
+            typeof reason === 'string' &&
+            /\bunauthorized\b|\bforbidden\b|\boutside the window scope\b|\brevoked\b/i.test(reason);
           canonicalHandle = await dataTransport.watchSchedules((event) => {
-            if (disposed) return;
+            if (disposed || watchClosed) return;
             switch (event.kind) {
               case 'snapshot':
               case 'replace':
+                retries = 0;
                 byId.clear();
                 for (const item of event.items) byId.set(item.scheduleId, item);
                 synced = event.consistency === 'live';
@@ -168,8 +173,29 @@ export function useScheduleRegistrySync(): void {
                 for (const id of event.ids) byId.delete(id);
                 publishCanonical(true);
                 break;
-              case 'closed':
+              case 'closed': {
+                watchClosed = true;
+                releaseCanonical();
+                if (!isUnauthorizedReason(event.reason)) {
+                  const delay = event.reason === 'scope_rebound' ? 250 : retryDelays[retries++];
+                  if (delay !== undefined) {
+                    setSnapshot((current) => ({ ...current, retrying: true }));
+                    if (timer !== undefined) clearTimeout(timer);
+                    timer = setTimeout(() => void run(), delay);
+                    break;
+                  }
+                }
+                setSnapshot((current) => ({
+                  ...current,
+                  ready: true,
+                  retrying: false,
+                  error: 'REGISTRY_UNAVAILABLE',
+                }));
+                break;
+              }
               case 'invalidated':
+                watchClosed = true;
+                releaseCanonical();
                 setSnapshot((current) => ({
                   ...current,
                   ready: true,
@@ -179,7 +205,7 @@ export function useScheduleRegistrySync(): void {
                 break;
             }
           });
-          if (disposed) {
+          if (disposed || watchClosed) {
             releaseCanonical();
           }
           running = false;
@@ -203,8 +229,14 @@ export function useScheduleRegistrySync(): void {
               retrying: false,
               error: 'REGISTRY_UNAVAILABLE',
             }));
-            const delay = retryDelays[retries++];
-            if (delay !== undefined) timer = setTimeout(() => void run(), delay);
+            const code =
+              error && typeof error === 'object' ? (error as { code?: unknown }).code : undefined;
+            const unauthorized =
+              code === 'unauthorized' || code === 'forbidden' || code === -32006 || code === -32002;
+            if (!unauthorized) {
+              const delay = retryDelays[retries++];
+              if (delay !== undefined) timer = setTimeout(() => void run(), delay);
+            }
             running = false;
             return;
           }

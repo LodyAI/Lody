@@ -129,6 +129,8 @@ function PreviewStory({ page, publicBrowser, unavailable, remoteMachineName, ...
             onLoadingChange={fn()}
             onBrowserStateChange={fn()}
             onNavigationRequest={fn()}
+            onAddSelectionToChat={() => true}
+            onCloseAnnotation={props.toolbar.onToggleAnnotation}
           />
         </Provider>
       ) : null}

@@ -588,3 +588,34 @@ test('message send channel assertion rejects silent legacy fallbacks on plain te
   assert.equal(rich.status, 'allowed_legacy_rich')
   assert.ok(rich.reportTag?.includes('[LEGACY_CHANNEL_ALLOWED:quote]'))
 })
+
+test('merged timeline parses turn_dispatch_step and classifies memory_pressure_blocked as env_fault', () => {
+  const base = 1_700_000_000_000
+  const { diagnosis: okDiag } = buildMergedTimeline({
+    referenceTsMs: base + 10_000,
+    daemonLines: [
+      JSON.stringify({
+        timestamp: new Date(base + 100).toISOString(),
+        target: 'lody_runtime::kernel_action_exec',
+        message: 'turn_dispatch_step',
+        fields: { step: 'send_prompt_blocks_done', session_id: 's1', turn_id: 't1' }
+      })
+    ]
+  })
+  assert.equal(okDiag.envFaultReason, null)
+  assert.ok(okDiag.correlations.some((c) => c.stagesSeen.includes('acp_prompt_send')))
+
+  const { diagnosis: memDiag } = buildMergedTimeline({
+    referenceTsMs: base + 10_000,
+    daemonLines: [
+      JSON.stringify({
+        timestamp: new Date(base + 500).toISOString(),
+        target: 'lody_runtime::loro_session_runner',
+        message: 'turn_dispatch_step',
+        fields: { step: 'memory_pressure_blocked', session_id: 's1', turn_id: 't1' }
+      })
+    ]
+  })
+  assert.equal(memDiag.envFaultReason, 'memory_pressure_blocked')
+  assert.ok(memDiag.summary.includes('ENV_FAULT: memory_pressure_blocked'))
+})

@@ -33,7 +33,7 @@ export interface CanonicalMemoryBinding {
  */
 export interface CanonicalTurnRunConfig {
   readonly agentConfigId?: string;
-  readonly agentRoleId?: string;
+  readonly agentRoleId?: string | null;
   readonly agentRoleRevision?: number;
   readonly modeId?: string;
   readonly modelId?: string;
@@ -191,6 +191,19 @@ export interface CanonicalInteractionRespondResult {
   readonly outcome: CanonicalInteractionRespondOutcome;
 }
 
+export type CanonicalInteractionHoldOutcome = 'held' | 'stale' | 'unsupported';
+
+export interface CanonicalInteractionHoldParams {
+  readonly sessionId: string;
+  readonly requestId: string;
+  readonly bindingToken: string;
+}
+
+export interface CanonicalInteractionHoldResult {
+  readonly requestId: string;
+  readonly outcome: CanonicalInteractionHoldOutcome;
+}
+
 export interface CanonicalDraftSaveParams {
   readonly sessionId: string;
   readonly draftId: string;
@@ -308,6 +321,10 @@ export interface CanonicalWorkspaceInputTransport {
     params: CanonicalInteractionRespondParams,
     signal?: AbortSignal
   ): Promise<CanonicalInteractionRespondResult>;
+  holdInteraction?(
+    params: CanonicalInteractionHoldParams,
+    signal?: AbortSignal
+  ): Promise<CanonicalInteractionHoldResult>;
   saveDraft?(
     params: CanonicalDraftSaveParams,
     signal?: AbortSignal

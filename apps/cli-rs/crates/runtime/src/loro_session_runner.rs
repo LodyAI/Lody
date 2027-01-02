@@ -1630,6 +1630,15 @@ impl LoroSessionRunner {
                 .map(lody_ports::UserId);
         }
         let sink = sink.for_streaming_turn(workspace_encrypted);
+        let mark_detail = format!("owned={owned} is_roost={is_roost}");
+        log_turn_step(
+            &workspace_id.0,
+            session_id,
+            &turn_id,
+            None,
+            "mark_turn_processing_start",
+            Some(&mark_detail),
+        );
         if sink
             .mark_turn_processing_checked(
                 &turn_id,
@@ -1650,6 +1659,14 @@ impl LoroSessionRunner {
                 "user_turn_durable",
             ));
         }
+        log_turn_step(
+            &workspace_id.0,
+            session_id,
+            &turn_id,
+            None,
+            "mark_turn_processing_done",
+            None,
+        );
 
         let turn_input_cfg =
             crate::invocation_context::sanitize_loro_turn_input_config_with_provenance(
@@ -1758,6 +1775,13 @@ impl LoroSessionRunner {
         mut actions: VecDeque<KernelAction>,
     ) {
         let session_id = identity.session_id.as_str();
+        let ws_id = workspace_id.0.as_str();
+        let step_dbg = |step, g, detail: Option<&str>| {
+            log_turn_step(ws_id, session_id, turn_id, g, step, detail)
+        };
+        let step_warn = |step, tid: &str, g, detail: &str| {
+            log_turn_warn(ws_id, session_id, tid, g, step, detail)
+        };
         let git_identity_patch = crate::git_identity::resolve_session_git_identity_patch(
             &self.git_identity_cache,
             &self.deps.clock,
@@ -1800,6 +1824,12 @@ impl LoroSessionRunner {
                             .evict_for_memory_pressure_before_spawn(session_id)
                             .await
                         {
+                            step_warn(
+                                "memory_pressure_blocked",
+                                turn_id,
+                                Some(generation.0),
+                                &block_reason,
+                            );
                             actions.extend(self.step_slot(
                                 slot,
                                 session_id,
@@ -1858,6 +1888,17 @@ impl LoroSessionRunner {
                             })
                             .await
                         else {
+                            let detail = format!(
+                                "turn_cancel={} shutdown={}",
+                                slot.lock().turn_cancel.is_cancelled(),
+                                self.shutdown_token.is_cancelled()
+                            );
+                            step_warn(
+                                "prepare_agent_cancelled",
+                                turn_id,
+                                Some(generation.0),
+                                &detail,
+                            );
                             return;
                         };
                         match spawn_res {
@@ -1867,8 +1908,17 @@ impl LoroSessionRunner {
                                     SessionPhase::Preparing { generation: g, .. } if *g == generation
                                 );
                                 if !still_preparing {
+                                    let detail =
+                                        format!("phase={}", slot.lock().state.phase.name());
+                                    step_warn(
+                                        "prepare_agent_not_still_preparing",
+                                        turn_id,
+                                        Some(generation.0),
+                                        &detail,
+                                    );
                                     self.drop_warm_agent(slot).await;
                                 } else {
+                                    step_dbg("prepare_agent_ok", Some(generation.0), None);
                                     active_resume_handover = outcome.resume_handover;
                                     active_events_rx =
                                         slot.lock().warm.as_ref().map(|w| Arc::clone(&w.events_rx));
@@ -1884,6 +1934,12 @@ impl LoroSessionRunner {
                                 }
                             }
                             Err(err) => {
+                                step_warn(
+                                    "prepare_agent_failed",
+                                    turn_id,
+                                    Some(generation.0),
+                                    &err.to_string(),
+                                );
                                 actions.extend(self.step_slot(
                                     slot,
                                     session_id,
@@ -1952,6 +2008,8 @@ impl LoroSessionRunner {
                         self.detach_warm_agent_background(slot, &agent_instance_id);
                     }
                     LoroActionStep::PublishRunningPresence { reason } => {
+                        let detail = format!("reason={reason:?}");
+                        step_dbg("publish_running_presence_start", None, Some(&detail));
                         let switched = switching_agent.then_some(cfg);
                         publish_running_presence_for_slot(
                             sink,
@@ -1966,18 +2024,44 @@ impl LoroSessionRunner {
                         } else if let Some(resume_plan) = active_resume_handover.as_ref() {
                             commit_resume_handover_notice(sink, turn_id, Some(resume_plan)).await;
                         }
+                        step_dbg("publish_running_presence_done", None, None);
                     }
                     LoroActionStep::StartAgentPrompt { generation } => {
-                        if slot.lock().ownership_lost
-                            || slot.lock().state.is_archived()
-                            || self.shutdown_token.is_cancelled()
-                        {
+                        let (ownership_lost, is_archived, shutdown) = {
+                            let guard = slot.lock();
+                            (
+                                guard.ownership_lost,
+                                guard.state.is_archived(),
+                                self.shutdown_token.is_cancelled(),
+                            )
+                        };
+                        if ownership_lost || is_archived || shutdown {
+                            let detail = format!(
+                                "ownership_lost={ownership_lost} is_archived={is_archived} shutdown={shutdown}"
+                            );
+                            step_warn(
+                                "start_agent_prompt_aborted",
+                                turn_id,
+                                Some(generation.0),
+                                &detail,
+                            );
                             self.drop_warm_agent(slot).await;
                             return;
                         }
+                        step_dbg(
+                            "start_agent_prompt_lookup_meta_start",
+                            Some(generation.0),
+                            None,
+                        );
                         let fresh_meta = self
                             .lookup_owned_session_meta(workspace_id, session_id)
                             .await;
+                        let meta_detail = format!("meta_found={}", fresh_meta.is_some());
+                        step_dbg(
+                            "start_agent_prompt_lookup_meta_done",
+                            Some(generation.0),
+                            Some(&meta_detail),
+                        );
                         let current_owner = fresh_meta
                             .as_ref()
                             .and_then(|m| m.owner_user_id.as_deref())
@@ -2034,6 +2118,7 @@ impl LoroSessionRunner {
                             r.single_submission_only = true;
                         }
                         let e2ee_ctrl = self.local_e2ee_control.read().clone();
+                        step_dbg("materialize_turn_start", Some(generation.0), None);
                         let materialized = crate::attachments::materialize_turn_async(
                             self.deps.clone(),
                             self.attachments.clone(),
@@ -2059,6 +2144,7 @@ impl LoroSessionRunner {
                             .filter(|_| !lody_ports::is_local_workspace_id(&workspace_id.0))
                             .and_then(|b| b.control_plane().cached_authenticated_user_id())
                             .map(|u| u.0);
+                        step_dbg("resolve_decorations_start", Some(generation.0), None);
                         let decorations = crate::prompt_provenance::resolve_turn_prompt_decorations(
                             &sink.data_plane,
                             &self.deps.engine,
@@ -2071,6 +2157,7 @@ impl LoroSessionRunner {
                             prompt_owner_id.as_deref(),
                             workspace_encrypted,
                         );
+                        step_dbg("resolve_decorations_done", Some(generation.0), None);
                         match dispatch_loro_prompt_to_port(
                             port,
                             &self.attachments,
@@ -2102,6 +2189,12 @@ impl LoroSessionRunner {
                                 prepared_ready = true;
                             }
                             DispatchPromptOutcome::Withheld => {
+                                step_warn(
+                                    "dispatch_prompt_withheld",
+                                    turn_id,
+                                    Some(generation.0),
+                                    "",
+                                );
                                 // Retire this handle, retaining the durable input and
                                 // independent RPC offers. Only the owner may reconcile.
                                 slot.lock().ownership_lost = true;
@@ -2160,6 +2253,8 @@ impl LoroSessionRunner {
                         reason,
                         outcome,
                     } => {
+                        let detail = format!("reason={reason:?} outcome={outcome:?}");
+                        step_warn("finalize_turn_before_start", &tid, None, &detail);
                         self.finalize_turn_step(
                             &tid,
                             assistant_id,
@@ -2191,6 +2286,13 @@ impl LoroSessionRunner {
             }
 
             if !prepared_ready {
+                let detail = format!("phase={}", slot.lock().state.phase.name());
+                step_warn(
+                    "turn_exec_not_prepared_ready",
+                    turn_id,
+                    active_gen.map(|g| g.0),
+                    &detail,
+                );
                 return;
             }
             let Some(generation) = active_gen else {
@@ -2748,203 +2850,45 @@ impl LoroSessionRunner {
             }
         }
     }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn apply_running_actions_checking_exit(
-        &self,
-        workspace_id: &WorkspaceId,
-        session_id: &str,
-        assistant_id: &str,
-        slot: &Arc<Mutex<SessionSlot>>,
-        sink: &LoroHistorySink,
-        port_opt: Option<&Arc<dyn AcpSessionPort>>,
-        actions: Vec<KernelAction>,
-        text_buf: &mut String,
-        thought_buf: &mut String,
-    ) -> Option<LoroTurnLoopExit> {
-        let mut exit_decision: Option<LoroTurnLoopExit> = None;
-        let mut retry_actions = Vec::new();
-        for action in actions {
-            match action {
-                KernelAction::BeginSettling {
-                    turn_id: tid,
-                    generation: g,
-                    reason,
-                    outcome,
-                    finalization_ctx,
-                } => {
-                    exit_decision = Some(LoroTurnLoopExit::Settling {
-                        turn_id: tid,
-                        generation: g,
-                        reason,
-                        outcome,
-                        finalization_ctx,
-                        acp_already_ended: true,
-                    });
-                }
-                act @ KernelAction::PrepareNewAgent { .. } => {
-                    retry_actions.push(act);
-                }
-                other => {
-                    self.execute_running_action(
-                        workspace_id,
-                        session_id,
-                        assistant_id,
-                        slot,
-                        sink,
-                        port_opt,
-                        other,
-                        text_buf,
-                        thought_buf,
-                    )
-                    .await;
-                }
-            }
-        }
-        if !retry_actions.is_empty() && exit_decision.is_none() {
-            exit_decision = Some(LoroTurnLoopExit::RetryPrepare(retry_actions));
-        }
-        exit_decision
-    }
-
-    async fn drain_grok_always_approve_if_config(
-        &self,
-        slot: &Arc<Mutex<SessionSlot>>,
-        sink: &LoroHistorySink,
-        port_override: Option<&Arc<dyn AcpSessionPort>>,
-        opts: &Value,
-    ) {
-        let (to_resolve, warm_port) =
-            crate::kernel_action_exec::collect_grok_always_approve_permissions(slot, opts);
-        if to_resolve.is_empty() {
-            return;
-        }
-        let port = port_override.cloned().or(warm_port);
-        let now_ms = self.deps.clock.now_epoch_ms().as_u64();
-        let mut publish_reasons = Vec::new();
-        for item in to_resolve {
-            let kernel_actions = self.step_slot(
-                slot,
-                &sink.session_id,
-                KernelEvent::UserRepliedPermission {
-                    request_id: item.request_id.clone(),
-                    selected_option_id: item.selected_option_id.clone(),
-                    cancelled: item.cancelled,
-                },
-                "grok_always_approve",
-            );
-            for act in kernel_actions {
-                if let KernelAction::PublishRunningPresence { reason } = act {
-                    publish_reasons.push(reason);
-                }
-            }
-            let _replied = crate::kernel_action_exec::forward_loro_permission_reply(
-                sink,
-                &item.perm_meta,
-                port.as_ref(),
-                &sink.workspace_id,
-                &sink.session_id,
-                true,
-                item.request_id,
-                item.selected_option_id,
-                item.cancelled,
-                None,
-                None,
-                now_ms,
-            )
-            .await;
-        }
-        for reason in publish_reasons {
-            publish_running_presence_for_slot(sink, &self.deps.clock, slot, reason, None).await;
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn execute_running_action(
-        &self,
-        workspace_id: &WorkspaceId,
-        session_id: &str,
-        assistant_id: &str,
-        slot: &Arc<Mutex<SessionSlot>>,
-        sink: &LoroHistorySink,
-        port: Option<&Arc<dyn AcpSessionPort>>,
-        action: KernelAction,
-        text_buf: &mut String,
-        thought_buf: &mut String,
-    ) {
-        let config_opts = match &action {
-            KernelAction::PersistSessionRuntimeConfig {
-                config_options: Some(opts),
-                ..
-            } => Some(opts.clone()),
-            _ => None,
-        };
-        execute_running_loro_action(
-            &self.deps,
-            workspace_id,
-            session_id,
-            assistant_id,
-            slot,
-            sink,
-            port,
-            action,
-            text_buf,
-            thought_buf,
-        )
-        .await;
-        if let Some(opts) = config_opts {
-            self.drain_grok_always_approve_if_config(slot, sink, port, &opts)
-                .await;
-        }
-    }
-
-    async fn execute_background_or_config_action(
-        &self,
-        slot: &Arc<Mutex<SessionSlot>>,
-        sink: &LoroHistorySink,
-        action: &KernelAction,
-    ) {
-        let config_opts = match action {
-            KernelAction::PersistSessionRuntimeConfig {
-                config_options: Some(opts),
-                ..
-            } => Some(opts.clone()),
-            _ => None,
-        };
-        execute_background_or_config_loro_action(&self.deps, slot, sink, action).await;
-        if let Some(opts) = config_opts {
-            self.drain_grok_always_approve_if_config(slot, sink, None, &opts)
-                .await;
-        }
-        if let KernelAction::CompleteNativeBackgroundWork {
-            turn_id,
-            interrupted,
-        } = action
-        {
-            let pending = {
-                let mut guard = slot.lock();
-                if guard
-                    .pending_native_completion
-                    .as_ref()
-                    .is_some_and(|p| p.turn_id == *turn_id)
-                {
-                    guard.pending_native_completion.take()
-                } else {
-                    None
-                }
-            };
-            if let Some(pending) = pending {
-                self.notifications.spawn_turn_outcome(
-                    sink.workspace_id.clone(),
-                    sink.session_id.clone(),
-                    pending.turn_id,
-                    pending.assistant_id,
-                    pending.outcome,
-                    *interrupted,
-                );
-            }
-        }
-    }
 }
 
+fn log_turn_step(
+    ws: &str,
+    sid: &str,
+    tid: &str,
+    generation: Option<u64>,
+    step: &'static str,
+    detail: Option<&str>,
+) {
+    lody_telemetry::tracing::debug!(
+        workspace_id = ws,
+        session_id = sid,
+        turn_id = tid,
+        generation,
+        detail = detail.unwrap_or(""),
+        step,
+        "turn_dispatch_step"
+    );
+}
+
+fn log_turn_warn(
+    ws: &str,
+    sid: &str,
+    tid: &str,
+    generation: Option<u64>,
+    step: &'static str,
+    detail: &str,
+) {
+    lody_telemetry::tracing::warn!(
+        workspace_id = ws,
+        session_id = sid,
+        turn_id = tid,
+        generation,
+        detail,
+        step,
+        "turn_dispatch_step"
+    );
+}
+
+mod running_actions;
 mod settling;

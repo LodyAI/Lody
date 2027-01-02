@@ -14,7 +14,6 @@ import {
   FolderOpen,
   GitBranch,
   Laptop,
-  MessagesSquare,
   Pencil,
   Play,
   RotateCcw,
@@ -62,16 +61,6 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
   },
-  memberCount: {
-    display: { default: 'inline-flex', [NARROW_BOARD]: 'none' },
-    alignItems: 'center',
-    gap: 3,
-    fontSize: text.captionSize,
-    lineHeight: text.captionLeading,
-    fontVariantNumeric: 'tabular-nums',
-    color: colors.tertiaryLabel,
-  },
-  detailActions: { display: 'flex', justifyContent: 'flex-end', gap: space[1] },
   fullUpdate: {
     whiteSpace: 'pre-wrap',
     margin: 0,
@@ -125,8 +114,6 @@ const styles = stylex.create({
     textDecoration: 'none',
   },
   conversationLevel: (depth: number) => ({ paddingInlineStart: 10 + depth * 16 }),
-  // Fixed, so status marks above and below line up.
-  nestedTime: { minWidth: 28, textAlign: 'end' },
   conversationTitle: { flex: 1, fontWeight: 500 },
   role: { flexShrink: 0, maxWidth: '30%', color: colors.secondaryLabel },
   conversationMeta: {
@@ -316,15 +303,16 @@ export const ProjectTaskRow = memo(function ProjectTaskRow({
       origin?.label !== parentOrigin?.label ||
       origin?.detail !== parentOrigin?.detail
     : !update;
-  // A sub-task keeps to one line; ordinary progress waits in its details.
-  const rowUpdate = !nested || isError || needsYou ? update : null;
   const OriginIcon = origin ? ORIGIN_ICONS[origin.kind] : null;
   const originTooltip = origin?.detail ? `${origin.label} · ${origin.detail}` : origin?.label;
-  const linkedLabel =
+  const linked =
     row.members.length > 1
-      ? t('bot.board.linkedConversationsCount', 'Linked conversations ({{count}})', {
+      ? {
           count: row.members.length,
-        })
+          label: t('bot.board.linkedConversationsCount', 'Linked conversations ({{count}})', {
+            count: row.members.length,
+          }),
+        }
       : undefined;
 
   const proposed = !isIgnored && row.stage === 'proposed';
@@ -372,43 +360,60 @@ export const ProjectTaskRow = memo(function ProjectTaskRow({
       </Menu.Root>
     ) : null;
 
-  // Starting sends a prompt immediately. Accepting also archives every linked
-  // conversation. Show the full task and affected conversations before either.
-  let decision: ReactNode = null;
-  if (proposed && onSendCoordinatorPrompt) {
-    decision = (
-      <Popover.Close
-        render={<Button size="small" variant="secondary" />}
+  // The one next step a task offers, always in the same place on its row.
+  let actions: ReactNode = null;
+  if (isIgnored) {
+    actions = onRestoreTask ? (
+      <Button
+        size="mini"
+        variant="ghost"
+        data-bot-task-board-restore={row.workItemId}
+        onClick={() => onRestoreTask(row)}
+      >
+        <RotateCcw size={12} aria-hidden="true" />
+        {t('bot.board.restore', 'Restore')}
+      </Button>
+    ) : null;
+  } else if (proposed && onSendCoordinatorPrompt) {
+    actions = (
+      <Button
+        size="mini"
+        variant="secondary"
         onClick={() =>
           onSendCoordinatorPrompt(
             t('bot.board.confirmStartPrompt', 'Confirm and start {{task}}.', { task: taskRef })
           )
         }
       >
-        <Play size={14} aria-hidden="true" />
+        <Play size={12} aria-hidden="true" />
         {t('bot.board.confirmStart', 'Confirm & start')}
-      </Popover.Close>
+      </Button>
     );
-  } else if (!isIgnored && row.bucket === 'review') {
+  } else if (row.bucket === 'review') {
     if (row.members.length > 0 && onAcceptTasks) {
-      decision = (
-        <Popover.Close
-          render={<Button size="small" variant="secondary" />}
+      actions = (
+        <Button
+          size="mini"
+          variant="secondary"
+          title={t('bot.board.acceptAndArchive', 'Accept & archive chats')}
+          data-bot-task-board-accept={row.workItemId}
           onClick={() => onAcceptTasks(row.members.map((member) => member.session.id))}
         >
-          <Check size={14} aria-hidden="true" />
-          {t('bot.board.acceptAndArchive', 'Accept & archive chats')}
-        </Popover.Close>
+          <Check size={12} aria-hidden="true" />
+          {t('bot.board.accept', 'Accept')}
+        </Button>
       );
     } else if (row.isStandalone && onCompleteStandalone) {
-      decision = (
-        <Popover.Close
-          render={<Button size="small" variant="secondary" />}
+      actions = (
+        <Button
+          size="mini"
+          variant="secondary"
+          data-bot-task-board-accept={row.workItemId}
           onClick={() => onCompleteStandalone(row.workItemId)}
         >
-          <Check size={14} aria-hidden="true" />
+          <Check size={12} aria-hidden="true" />
           {t('bot.board.markDone', 'Done')}
-        </Popover.Close>
+        </Button>
       );
     }
   }
@@ -419,8 +424,12 @@ export const ProjectTaskRow = memo(function ProjectTaskRow({
   const isDirect = row.collaborationMode === 'direct';
   const hasRefs = isDirect || row.externalRefs.length > 0;
   const hasConversations = row.members.length > 0 || Boolean(row.contextSessionId);
+  // Opening the row shows its conversation, so details exist only for what that leaves out.
+  const hasOwnNotes = Boolean(
+    row.summary?.trim() || row.progressNote?.trim() || (needsYou && row.pendingAction?.trim())
+  );
   const details =
-    notes.length || hasRefs || hasConversations || decision ? (
+    hasRefs || hasOwnNotes || linked || (!primarySessionId && notes.length > 0) ? (
       <>
         {origin && OriginIcon ? (
           <span {...stylex.props(styles.origin)} title={originTooltip}>
@@ -496,7 +505,6 @@ export const ProjectTaskRow = memo(function ProjectTaskRow({
             ) : null}
           </div>
         ) : null}
-        {decision ? <div {...stylex.props(styles.detailActions)}>{decision}</div> : null}
       </>
     ) : null;
 
@@ -509,9 +517,7 @@ export const ProjectTaskRow = memo(function ProjectTaskRow({
   );
   const time =
     row.latestMessageAt > 0 ? (
-      <span {...stylex.props(nested && styles.nestedTime)}>
-        {formatCompactRelativeTime(row.latestMessageAt, now)}
-      </span>
+      <span>{formatCompactRelativeTime(row.latestMessageAt, now)}</span>
     ) : null;
 
   return (
@@ -527,18 +533,10 @@ export const ProjectTaskRow = memo(function ProjectTaskRow({
       onLocate={jumpTurnId && onJumpToMessage ? () => onJumpToMessage(jumpTurnId) : undefined}
       locateTurnId={jumpTurnId ?? undefined}
       status={
-        // The time starts a task's second line under its title; sub-tasks end on it instead.
-        nested ? (
-          <>
-            {statusMark}
-            {time}
-          </>
-        ) : (
-          <>
-            {time}
-            {statusMark}
-          </>
-        )
+        <>
+          {time}
+          {statusMark}
+        </>
       }
       context={
         showOrigin && origin && OriginIcon ? (
@@ -559,39 +557,15 @@ export const ProjectTaskRow = memo(function ProjectTaskRow({
           </span>
         ) : null
       }
-      update={rowUpdate}
+      update={update}
       updateTone={isIgnored ? 'default' : isError ? 'error' : needsYou ? 'strong' : 'default'}
       subEnd={
-        row.pullRequests.length > 0 || linkedLabel ? (
-          <>
-            {linkedLabel ? (
-              <span {...stylex.props(styles.memberCount)} title={linkedLabel}>
-                <MessagesSquare size={11} aria-hidden="true" />
-                {row.members.length}
-              </span>
-            ) : null}
-            {row.pullRequests.length > 0 ? (
-              <BotTaskBoardPrStack row={row} onOpenPr={onOpenPr} />
-            ) : null}
-          </>
-        ) : null
+        row.pullRequests.length > 0 ? <BotTaskBoardPrStack row={row} onOpenPr={onOpenPr} /> : null
       }
       more={more}
-      actions={
-        isIgnored && onRestoreTask ? (
-          <Button
-            size="mini"
-            variant="ghost"
-            data-bot-task-board-restore={row.workItemId}
-            onClick={() => onRestoreTask(row)}
-          >
-            <RotateCcw size={12} aria-hidden="true" />
-            {t('bot.board.restore', 'Restore')}
-          </Button>
-        ) : null
-      }
+      actions={actions}
       details={details}
-      detailsLabel={decision ? t('bot.board.reviewAction', 'Review') : undefined}
+      linked={linked}
       tree={tree}
     />
   );

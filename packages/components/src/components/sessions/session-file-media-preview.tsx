@@ -7,6 +7,7 @@ import { useResolvedTheme } from '@/theme-provider';
 import { useMediaSource } from '../shared/use-media-source';
 import { BinaryFileNotice } from './session-file-error-state';
 import type { SessionFileErrorActions } from '@/lib/session-file-actions';
+import type { DocumentSelection } from '@/lib/document-selection';
 import { VideoPlayer } from '../shared/video-player';
 
 interface SessionFileMediaPreviewProps {
@@ -15,6 +16,7 @@ interface SessionFileMediaPreviewProps {
   readonly source: Uint8Array | string;
   readonly active?: boolean;
   readonly fileActions?: SessionFileErrorActions;
+  readonly onAddSelectionToChat?: (selection: DocumentSelection) => boolean;
 }
 
 /** Only consumes provider-authorized sources; never resolves host file paths. */
@@ -24,6 +26,7 @@ export function SessionFileMediaPreview({
   source,
   active = true,
   fileActions,
+  onAddSelectionToChat,
 }: SessionFileMediaPreviewProps) {
   const [blob, setBlob] = useState<{ bytes: Uint8Array; mimeType: string; url: string }>();
   useEffect(() => {
@@ -53,7 +56,15 @@ export function SessionFileMediaPreview({
   if (mimeType.startsWith('audio/')) {
     return <AudioPreview key={src} path={path} src={src} fileActions={fileActions} />;
   }
-  return <VideoPlayer key={src} src={src} fileActions={fileActions} />;
+  return (
+    <VideoPlayer
+      key={src}
+      src={src}
+      path={path}
+      fileActions={fileActions}
+      onAddSelectionToChat={onAddSelectionToChat}
+    />
+  );
 }
 
 const styles = stylex.create({

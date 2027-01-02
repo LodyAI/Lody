@@ -54,7 +54,9 @@ import {
 import {
   RemoteWriteConflictError,
   RemoteWriteIndeterminateError,
+  type HistoryAction,
   type RemoteSessionDocPort,
+  type SessionActionResult,
   type SessionDataChange,
   type SessionEntry,
   type SessionHistoryDirectoryPage,
@@ -697,6 +699,7 @@ export interface RendererNativeRoostPort {
     outcome: PermissionOutcome,
     options?: { readonly turnId?: string }
   ): Promise<boolean>;
+  applyHistoryAction?(action: HistoryAction): Promise<SessionActionResult>;
   sync(options?: { readonly pullOnly?: boolean; readonly timeoutMs?: number }): Promise<boolean>;
   syncState(): Promise<RoostHistorySyncState>;
   observe(
@@ -854,6 +857,17 @@ export function createRendererNativeRoostPort(
           requestId,
           outcome: outcome as unknown as Record<string, unknown>,
           ...(options?.turnId ? { turnId: options.turnId } : {}),
+        });
+      } catch (error) {
+        rethrowRendererRoostError(error);
+      }
+    },
+    applyHistoryAction: async (action) => {
+      try {
+        return await api.roostApplyHistoryAction({
+          workspaceId,
+          sessionId,
+          action: action as unknown as Record<string, unknown>,
         });
       } catch (error) {
         rethrowRendererRoostError(error);

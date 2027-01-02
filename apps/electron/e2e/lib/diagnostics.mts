@@ -34,6 +34,7 @@ export interface DiagnosisReport {
   primaryStall: TimelineCorrelation | null
   lastAcpEvent: PipelineStageEvent | null
   lastProxyRequests: PipelineStageEvent[]
+  envFaultReason: string | null
   summary: string
 }
 
@@ -245,19 +246,26 @@ function extractDaemonPipelineEvents(
         : undefined
     const isPipeline = target === 'lody_diagnostics::pipeline'
     const message = typeof rec.message === 'string' ? rec.message : ''
+    const isTurnDispatchStep = message === 'turn_dispatch_step'
     const isRelevantDispatch =
       target.includes('router_dispatch') &&
       (message.includes('input/submit') ||
         String(rec.method ?? fields?.method ?? '') === 'input/submit')
-    if (!isPipeline && !isRelevantDispatch) continue
+    if (!isPipeline && !isTurnDispatchStep && !isRelevantDispatch) continue
     const tsMs = parseTimestampMs(rec.timestamp ?? rec.ts_ms ?? rec.ts ?? fields?.ts_ms)
     if (tsMs === null) continue
+    const rawStep =
+      typeof (fields?.step ?? rec.step) === 'string' ? String(fields?.step ?? rec.step) : ''
     const stage =
       typeof (fields?.stage ?? rec.stage) === 'string'
         ? String(fields?.stage ?? rec.stage)
-        : isRelevantDispatch
-          ? 'rpc_dispatch'
-          : message || 'daemon_event'
+        : isTurnDispatchStep
+          ? rawStep === 'send_prompt_blocks_done'
+            ? 'acp_prompt_send'
+            : rawStep || 'turn_dispatch_step'
+          : isRelevantDispatch
+            ? 'rpc_dispatch'
+            : message || 'daemon_event'
     const sessionId =
       typeof (fields?.session_id ?? rec.session_id ?? fields?.acp_session_id) === 'string'
         ? String(fields?.session_id ?? rec.session_id ?? fields?.acp_session_id)
@@ -445,8 +453,15 @@ export function buildMergedTimeline(input: {
   const lastAcpEvent = acpOnly.length > 0 ? acpOnly[acpOnly.length - 1]! : null
   const lastProxyRequests = events.filter((e) => e.source === 'proxy').slice(-10)
 
+  const envFaultEvent = events.find((e) => e.stage === 'memory_pressure_blocked')
+  const envFaultReason = envFaultEvent ? 'memory_pressure_blocked' : null
+
   let summary = 'No correlated pipeline events were captured.'
-  if (primaryStall) {
+  if (envFaultReason === 'memory_pressure_blocked') {
+    const stallMs =
+      envFaultEvent && envFaultEvent.tsMs > 0 ? Math.max(0, referenceTsMs - envFaultEvent.tsMs) : 0
+    summary = `[ENV_FAULT: memory_pressure_blocked] Turn dispatch refused due to memory pressure (stalled ${(stallMs / 1000).toFixed(1)}s). Not counted as product failure or pass.`
+  } else if (primaryStall) {
     const stallSec = (primaryStall.stalledMs / 1000).toFixed(1)
     summary = `Last reached stage: "${primaryStall.lastStage}" (key=${primaryStall.correlationKey}), stalled for ${stallSec}s (${primaryStall.stalledMs}ms). Missing downstream stages: ${primaryStall.missingStages.join(' -> ') || 'none'}.`
     if (lastAcpEvent) {
@@ -471,6 +486,7 @@ export function buildMergedTimeline(input: {
       primaryStall,
       lastAcpEvent,
       lastProxyRequests,
+      envFaultReason,
       summary
     }
   }

@@ -7764,7 +7764,6 @@ const SessionDetail = ({
         saveRequestSeq={viewerTabSaveStates[tab.id]?.saveRequestSeq ?? 0}
         copyMarkdownRequestSeq={viewerTabSaveStates[tab.id]?.copyMarkdownRequestSeq ?? 0}
         sessionLinksEnabled={!!handleNavigateSession}
-        defaultHtmlPreview={isMobile}
         defaultReadOnly={isMobile}
         preferNativeMarkdownSelection={isMobile}
         onAddSelectionToChat={
@@ -8834,6 +8833,18 @@ const SessionDetail = ({
                     onToggleVisualAnnotationInChat={(reference) =>
                       handleTogglePreviewAnnotationInChat(activeBrowserSession.id, reference)
                     }
+                    onAddSelectionToChat={
+                      activeBrowserSession.isArchived
+                        ? undefined
+                        : (selection) => {
+                            const chat = chatRefsMap.current.get(activeBrowserSession.id);
+                            return !closedConversationIds.has(activeBrowserSession.id) &&
+                              chat &&
+                              'addDocumentSelection' in chat
+                              ? chat.addDocumentSelection(selection)
+                              : false;
+                          }
+                    }
                     leadingSlot={
                       <Button
                         type="button"
@@ -9150,6 +9161,18 @@ const SessionDetail = ({
         }
         onToggleVisualAnnotationInChat={(reference) =>
           handleTogglePreviewAnnotationInChat(browserSession.id, reference)
+        }
+        onAddSelectionToChat={
+          browserSession.isArchived
+            ? undefined
+            : (selection) => {
+                const chat = chatRefsMap.current.get(browserSession.id);
+                return !closedConversationIds.has(browserSession.id) &&
+                  chat &&
+                  'addDocumentSelection' in chat
+                  ? chat.addDocumentSelection(selection)
+                  : false;
+              }
         }
       />
     );

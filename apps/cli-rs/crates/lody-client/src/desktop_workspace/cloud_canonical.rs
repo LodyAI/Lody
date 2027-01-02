@@ -1411,11 +1411,13 @@ impl DesktopWindow {
                             cfg.get("configOptionValues")
                                 .and_then(Value::as_object)
                                 .cloned(),
-                            cfg.get("agentRoleId").and_then(Value::as_str).map(|s| {
-                                ClearableString {
+                            match cfg.get("agentRoleId") {
+                                Some(Value::Null) => Some(ClearableString { value: None }),
+                                Some(Value::String(s)) => Some(ClearableString {
                                     value: Some(s.to_owned()),
-                                }
-                            }),
+                                }),
+                                _ => None,
+                            },
                         ),
                         None => (Some(false), None, None, None, None),
                     };
@@ -1498,7 +1500,9 @@ mod tests {
         parse_queue_enqueue_reply, session_cancel_params, should_use_owned_queue_enqueue,
         user_facing_cloud_input_error,
     };
-    use crate::desktop_workspace::cloud_canonical_interactions::respond_interaction_payload;
+    use crate::desktop_workspace::cloud_canonical_interactions::{
+        hold_interaction_payload, respond_interaction_payload,
+    };
     use crate::desktop_workspace::test_support::{
         StubControlBackend, TestAccess, spawn_duplex_repo_server, test_server_profile,
     };
@@ -1951,6 +1955,15 @@ mod tests {
                         "turn-1",
                         "req-1",
                         json!({ "outcome": "selected", "optionId": "allow-once" }),
+                    ),
+                },
+                {
+                    "method": "session/hold-interaction",
+                    "params": hold_interaction_payload(
+                        "sess-1",
+                        "44444444-4444-4444-8444-444444444444",
+                        "turn-1",
+                        "req-1",
                     ),
                 },
             ],

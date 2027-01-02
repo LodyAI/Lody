@@ -347,7 +347,8 @@ impl Host {
                     base_branch: create.base_branch,
                     use_worktree: create.use_worktree.unwrap_or(false),
                     agent_config_id,
-                    agent_role_id: run_config.and_then(|c| c.agent_role_id.clone()),
+                    agent_role_id: run_config
+                        .and_then(|c| c.agent_role_id.as_ref().and_then(Option::clone)),
                     agent_role_revision: run_config.and_then(|c| c.agent_role_revision),
                     composed_text: prompt,
                     input_config: Value::Object(cfg),

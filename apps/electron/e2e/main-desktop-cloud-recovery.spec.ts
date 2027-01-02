@@ -469,18 +469,17 @@ async function runRecoverySuite(mode: 'roost' | 'loro', testInfo: TestInfo) {
     await sendBtn.click()
     // Wait specifically for the sent message to appear in the viewport (NOT an unrelated
     // background proxy drop, which can fire immediately when offline).
-    await d
-      .waitFor(
-        `offline send for marker=${sigkillToken} to enter UI viewport before SIGKILL`,
-        async () => {
-          const inView = await viewport
-            .getByText(sigkillToken, { exact: false })
-            .count()
-            .catch(() => 0)
-          return inView > 0
-        },
-        { timeoutMs: 10000 }
-      )
+    await d.waitFor(
+      `offline send for marker=${sigkillToken} to enter UI viewport before SIGKILL`,
+      async () => {
+        const inView = await viewport
+          .getByText(sigkillToken, { exact: false })
+          .count()
+          .catch(() => 0)
+        return inView > 0
+      },
+      { timeoutMs: 10000 }
+    )
     await killElectronHard(d.app!)
     d.app = undefined
 
@@ -695,6 +694,7 @@ for (const cut of ['before', 'during'] as const) {
   test(`a new conversation started ${cut} a disconnect is delivered exactly once`, ({}, testInfo) =>
     withRoostDesktop(testInfo, async (d, page, send) => {
       const marker = d.rng.token('new-offline')
+      const traceBeforeCreate = (await d.readDaemonLines()).length
       const droppedBefore = d.proxy.getDroppedOrRejected()
       if (cut === 'before') d.proxy.setOffline(true, 'new-conv-before-send')
       await send(`[MARK:${marker}]`, marker)
@@ -739,6 +739,25 @@ for (const cut of ['before', 'during'] as const) {
         { timeoutMs: 20000 }
       )
       d.recordUiEvent('ui_reply_visible', { marker })
+      await d.assertSendChannel({
+        traceBefore: traceBeforeCreate,
+        kind: 'plain',
+        label: `new-conv-${cut}-roleless`
+      })
+      // Verify a subsequent turn on the existing role-less session also stays on canonical input/submit.
+      const followupMarker = d.rng.token('followup-roleless')
+      const traceBeforeFollowup = (await d.readDaemonLines()).length
+      await send(`[MARK:${followupMarker}]`, followupMarker)
+      await d.waitFor(
+        `ACP prompt-start count=1 for followup marker=${followupMarker}`,
+        async () => (await countPrompts(d, followupMarker)) === 1,
+        { timeoutMs: 60000 }
+      )
+      await d.assertSendChannel({
+        traceBefore: traceBeforeFollowup,
+        kind: 'plain',
+        label: `followup-${cut}-roleless`
+      })
       // Explicit absence window: verify no duplicate prompt fires after recovery settles.
       await observeAbsenceWindow(
         5000,
@@ -746,6 +765,7 @@ for (const cut of ['before', 'during'] as const) {
         (ev) => d.recordBackendEvent(ev.stage, ev.detail)
       )
       expect(await countPrompts(d, marker)).toBe(1)
+      expect(await countPrompts(d, followupMarker)).toBe(1)
     }))
 }
 

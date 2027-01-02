@@ -21,6 +21,7 @@ import {
   METHOD_INPUT_ABANDON,
   METHOD_INPUT_RETRY,
   METHOD_INPUT_SUBMIT,
+  METHOD_INTERACTION_HOLD,
   METHOD_INTERACTION_RESPOND,
   METHOD_PROJECT_ADD,
   METHOD_PROJECT_ARCHIVE,
@@ -2002,6 +2003,17 @@ test('Phase 3C canonical commands wire exact shapes, control lane on abandon, er
           outcome: 'accepted'
         })
         return
+      case METHOD_INTERACTION_HOLD:
+        srv.reply(msg.id, {
+          requestId: msg.params.requestId,
+          outcome:
+            msg.params.bindingToken === 'old-exec-token'
+              ? 'unsupported'
+              : msg.params.bindingToken === 'stale-token'
+                ? 'stale'
+                : 'held'
+        })
+        return
       case METHOD_DRAFT_SAVE:
         srv.reply(msg.id, {
           draftId: msg.params.draftId,
@@ -2253,6 +2265,38 @@ test('Phase 3C canonical commands wire exact shapes, control lane on abandon, er
     bindingToken: 'opaque-token-1',
     answer: { kind: 'select', optionIds: ['allow_once'] },
     notes: 'approved'
+  })
+
+  // 7b. interaction/hold (requires bindingToken, forwards opaque token only, supports held/stale/unsupported)
+  await assert.rejects(
+    () =>
+      input.holdInteraction({
+        sessionId: 's-1',
+        requestId: 'ir-1',
+        bindingToken: ''
+      }),
+    (err) => err instanceof CanonicalClientError && err.code === 'invalidRequest'
+  )
+  assert.deepEqual(
+    await input.holdInteraction({
+      sessionId: 's-1',
+      requestId: 'ir-1',
+      bindingToken: 'opaque-token-1'
+    }),
+    { requestId: 'ir-1', outcome: 'held' }
+  )
+  assert.deepEqual(
+    await input.holdInteraction({
+      sessionId: 's-1',
+      requestId: 'ir-1',
+      bindingToken: 'old-exec-token'
+    }),
+    { requestId: 'ir-1', outcome: 'unsupported' }
+  )
+  assert.deepEqual(received.filter((m) => m.method === METHOD_INTERACTION_HOLD)[0].params, {
+    target,
+    requestId: 'ir-1',
+    bindingToken: 'opaque-token-1'
   })
 
   // 8. draft/save & 9. draft/clear

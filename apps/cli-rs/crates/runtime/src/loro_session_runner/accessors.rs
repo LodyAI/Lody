@@ -90,6 +90,43 @@ pub(crate) fn resident_agents(
         .collect()
 }
 
+fn valid_local_permission_selection(
+    meta: &crate::session_history_sink::PendingPermMeta,
+    decision: &PermissionDecision,
+) -> bool {
+    if decision.cancelled {
+        return true;
+    }
+    let Some(opt_id) = decision
+        .selected_option_id
+        .as_deref()
+        .filter(|s| valid_perm_option_id(s))
+    else {
+        return false;
+    };
+    let (safe_options, options_valid) = sanitize_perm_options(&meta.options);
+    if !options_valid {
+        return false;
+    }
+    let Some(selected_kind) = safe_options.iter().find_map(|opt| {
+        (opt.get("optionId").and_then(Value::as_str) == Some(opt_id))
+            .then(|| opt.get("kind").and_then(Value::as_str))
+            .flatten()
+    }) else {
+        return false;
+    };
+    let is_allow = matches!(selected_kind, "allow_once" | "allow_always");
+    if !is_allow {
+        return true;
+    }
+    let has_ask_meta = meta
+        .interaction
+        .tool_call
+        .pointer("/permissionRequest/_meta")
+        .is_some();
+    crate::sanitize_perm_title(meta.title.as_deref()).is_some() || has_ask_meta
+}
+
 fn valid_perm_option_id(raw: &str) -> bool {
     !raw.is_empty() && raw.len() <= 256 && raw.trim() == raw && !raw.contains('\0')
 }
@@ -324,37 +361,100 @@ impl LoroSessionRunner {
         let mut items = Vec::new();
         for (_, slot) in self.existing_targets(workspace_id, session_id) {
             let guard = slot.lock();
-            let SessionPhase::Running(running) = &guard.state.phase else {
-                continue;
-            };
-            for (request_id, pending) in &running.pending_permissions {
-                if pending
-                    .deadline_ms
-                    .is_some_and(|deadline| now_ms >= deadline)
+            let mut seen_ids = std::collections::HashSet::new();
+            if let SessionPhase::Running(running) = &guard.state.phase {
+                for (request_id, pending) in &running.pending_permissions {
+                    if pending
+                        .deadline_ms
+                        .is_some_and(|deadline| now_ms >= deadline)
+                    {
+                        continue;
+                    }
+                    let Some(meta) = guard.pending_perm_meta.get(request_id) else {
+                        continue;
+                    };
+                    if meta.owner.generation != running.generation
+                        || meta.tool_call_id != pending.tool_call_id
+                    {
+                        continue;
+                    }
+                    let (options, options_valid) = sanitize_perm_options(&meta.options);
+                    let title = crate::sanitize_perm_title(meta.title.as_deref());
+                    let tool_kind = crate::sanitize_perm_kind(meta.tool_kind.as_deref());
+                    let has_ask_meta = meta
+                        .interaction
+                        .tool_call
+                        .pointer("/permissionRequest/_meta")
+                        .is_some();
+                    let context_complete = (title.is_some() || has_ask_meta) && options_valid;
+                    let mut entry = serde_json::json!({
+                        "requestId": request_id,
+                        "toolCallId": pending.tool_call_id,
+                        "userTurnId": meta.owner.user_turn_id,
+                        "assistantId": meta.owner.assistant_id,
+                        "turnId": meta.interaction.turn_id,
+                        "generation": meta.owner.generation.0,
+                        "requestedAtMs": pending.requested_at_ms,
+                        "deadlineMs": pending.deadline_ms,
+                        "contextComplete": context_complete,
+                        "options": options,
+                    });
+                    if let Some(obj) = entry.as_object_mut() {
+                        if let Some(t) = title {
+                            obj.insert("title".to_string(), Value::String(t));
+                        }
+                        if let Some(k) = tool_kind {
+                            obj.insert("kind".to_string(), Value::String(k));
+                        }
+                        if meta.interaction.tool_call.is_object() {
+                            obj.insert("toolCall".to_string(), meta.interaction.tool_call.clone());
+                        }
+                    }
+                    seen_ids.insert(request_id.clone());
+                    items.push((pending.requested_at_ms, request_id.clone(), entry));
+                }
+            }
+            let live_instance = guard
+                .warm
+                .as_ref()
+                .filter(|w| !w.exited.load(Ordering::SeqCst))
+                .map(|w| w.instance_id.as_str());
+            for (request_id, async_entry) in &guard.async_elicitations {
+                if live_instance != Some(async_entry.agent_instance_id.as_str())
+                    || seen_ids.contains(request_id)
                 {
                     continue;
                 }
-                let Some(meta) = guard.pending_perm_meta.get(request_id) else {
-                    continue;
-                };
-                if meta.owner.generation != running.generation
-                    || meta.tool_call_id != pending.tool_call_id
-                {
-                    continue;
-                }
+                let meta = &async_entry.perm;
                 let (options, options_valid) = sanitize_perm_options(&meta.options);
-                let title = crate::sanitize_perm_title(meta.title.as_deref());
-                let tool_kind = crate::sanitize_perm_kind(meta.tool_kind.as_deref());
-                let context_complete = title.is_some() && options_valid;
+                let title = crate::sanitize_perm_title(meta.title.as_deref().or_else(|| {
+                    meta.interaction
+                        .tool_call
+                        .get("title")
+                        .and_then(Value::as_str)
+                }));
+                let tool_kind =
+                    crate::sanitize_perm_kind(meta.tool_kind.as_deref().or_else(|| {
+                        meta.interaction
+                            .tool_call
+                            .get("kind")
+                            .and_then(Value::as_str)
+                    }));
+                let has_ask_meta = meta
+                    .interaction
+                    .tool_call
+                    .pointer("/permissionRequest/_meta")
+                    .is_some();
+                let context_complete = (title.is_some() || has_ask_meta) && options_valid;
                 let mut entry = serde_json::json!({
                     "requestId": request_id,
-                    "toolCallId": pending.tool_call_id,
+                    "toolCallId": meta.tool_call_id,
                     "userTurnId": meta.owner.user_turn_id,
                     "assistantId": meta.owner.assistant_id,
                     "turnId": meta.interaction.turn_id,
                     "generation": meta.owner.generation.0,
-                    "requestedAtMs": pending.requested_at_ms,
-                    "deadlineMs": pending.deadline_ms,
+                    "requestedAtMs": meta.interaction.created_at,
+                    "deadlineMs": Value::Null,
                     "contextComplete": context_complete,
                     "options": options,
                 });
@@ -369,7 +469,7 @@ impl LoroSessionRunner {
                         obj.insert("toolCall".to_string(), meta.interaction.tool_call.clone());
                     }
                 }
-                items.push((pending.requested_at_ms, request_id.clone(), entry));
+                items.push((meta.interaction.created_at, request_id.clone(), entry));
             }
         }
         items.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
@@ -378,6 +478,67 @@ impl LoroSessionRunner {
             .take(limit)
             .map(|(_, _, val)| val)
             .collect()
+    }
+
+    pub(crate) fn hold_local_permission(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        expected: (&PermissionOwner, &str),
+        request_id: &str,
+    ) -> bool {
+        let (expected_owner, expected_tool_call_id) = expected;
+        for (_, slot) in self.existing_targets(workspace_id, session_id) {
+            let mut guard = slot.lock();
+            let is_turn_scoped = matches!(
+                &guard.state.phase,
+                SessionPhase::Running(running)
+                    if !running.cancelling
+                        && running.generation == expected_owner.generation
+                        && running
+                            .pending_permissions
+                            .get(request_id)
+                            .is_some_and(|p| p.tool_call_id == expected_tool_call_id)
+            ) && guard.pending_perm_meta.get(request_id).is_some_and(|meta| {
+                meta.owner == *expected_owner && meta.tool_call_id == expected_tool_call_id
+            });
+            if is_turn_scoped {
+                if let Some(meta) = guard.pending_perm_meta.get_mut(request_id) {
+                    super::interactions::strip_auto_resolve_meta(&mut meta.interaction.tool_call);
+                }
+                drop(self.step_locked(
+                    &mut guard,
+                    session_id,
+                    KernelEvent::HoldPendingPermission {
+                        request_id: request_id.to_owned(),
+                    },
+                    "hold_pending_permission",
+                ));
+                return true;
+            }
+            let live_instance = guard
+                .warm
+                .as_ref()
+                .filter(|w| !w.exited.load(Ordering::SeqCst))
+                .map(|w| w.instance_id.as_str());
+            let is_async = guard
+                .async_elicitations
+                .get(request_id)
+                .is_some_and(|entry| {
+                    live_instance == Some(entry.agent_instance_id.as_str())
+                        && entry.perm.owner == *expected_owner
+                        && entry.perm.tool_call_id == expected_tool_call_id
+                });
+            if is_async {
+                if let Some(entry) = guard.async_elicitations.get_mut(request_id) {
+                    super::interactions::strip_auto_resolve_meta(
+                        &mut entry.perm.interaction.tool_call,
+                    );
+                }
+                return true;
+            }
+        }
+        false
     }
 
     pub(crate) async fn reply_permission(
@@ -481,6 +642,8 @@ impl LoroSessionRunner {
                                 && stored.is_none_or(|(owner, tool)| {
                                     owner == &entry.perm.owner && tool == entry.perm.tool_call_id
                                 })
+                                && (!check_option_and_deadline
+                                    || valid_local_permission_selection(&entry.perm, decision))
                         });
                     if matches {
                         guard
@@ -521,7 +684,7 @@ impl LoroSessionRunner {
                     Some(&port),
                     &ws,
                     session_id,
-                    stored.is_none() && direct.is_none(),
+                    persist && direct.is_none(),
                     decision.request_id.clone(),
                     decision.selected_option_id.clone().filter(|_| persisted),
                     decision.cancelled || !persisted,
@@ -590,35 +753,9 @@ impl LoroSessionRunner {
                     if pending
                         .deadline_ms
                         .is_some_and(|deadline| now_ms >= deadline)
+                        || !valid_local_permission_selection(meta, decision)
                     {
                         continue;
-                    }
-                    if !decision.cancelled {
-                        let Some(opt_id) = decision
-                            .selected_option_id
-                            .as_deref()
-                            .filter(|s| valid_perm_option_id(s))
-                        else {
-                            continue;
-                        };
-                        let (safe_options, options_valid) = sanitize_perm_options(&meta.options);
-                        if !options_valid {
-                            continue;
-                        }
-                        let Some(selected_kind) = safe_options.iter().find_map(|opt| {
-                            (opt.get("optionId").and_then(Value::as_str) == Some(opt_id))
-                                .then(|| opt.get("kind").and_then(Value::as_str))
-                                .flatten()
-                        }) else {
-                            continue;
-                        };
-                        // Grant options (`allow_once` / `allow_always`) require non-empty
-                        // permission context (title). Explicit `reject_*` options remain
-                        // usable when options are strictly valid.
-                        let is_allow = matches!(selected_kind, "allow_once" | "allow_always");
-                        if is_allow && crate::sanitize_perm_title(meta.title.as_deref()).is_none() {
-                            continue;
-                        }
                     }
                 }
                 let Some(perm_meta) = guard.pending_perm_meta.remove(&decision.request_id) else {

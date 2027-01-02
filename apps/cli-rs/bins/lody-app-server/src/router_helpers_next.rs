@@ -8,14 +8,17 @@ use lody_app_protocol::next::{
     Error, MESSAGE_BYTES, Quote, ScopeId, SessionId, Submit, check_size,
 };
 use lody_client::{MessageQuoteInput, append_message_quotes};
+#[cfg(test)]
+use lody_mobile_projection::next_interactions::validate_interaction_meta as proj_validate_meta;
 use lody_mobile_projection::next_interactions::{
     MAX_INTERACTION_LIST_ITEMS, project_cloud_pending_interactions, sanitize_interaction_options,
     sanitize_interaction_tool_call, sanitize_perm_kind, sanitize_perm_title,
     valid_interaction_id as proj_valid_interaction_id,
-    validate_interaction_meta as proj_validate_meta,
 };
+#[cfg(test)]
+use lody_ports::PermissionDecision;
 use lody_ports::data_plane::{LocalDraftEdit, LocalDraftSaveContent};
-use lody_ports::{PermissionDecision, PortError, PortErrorKind};
+use lody_ports::{PortError, PortErrorKind};
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -177,6 +180,7 @@ pub(crate) fn build_canonical_queue_edit(
 #[cfg(test)]
 pub(crate) const MAX_INTERACTION_ID_BYTES: usize =
     lody_mobile_projection::next_interactions::MAX_INTERACTION_ID_BYTES;
+#[cfg(test)]
 pub(crate) const MAX_INTERACTION_NOTES_BYTES: usize = 4096;
 #[cfg(test)]
 pub(crate) const MAX_INTERACTION_LIST_ITEMS_TEST: usize = MAX_INTERACTION_LIST_ITEMS;
@@ -405,7 +409,11 @@ pub(crate) fn sanitize_interaction_list(
                 kind.as_deref(),
             )
         });
-        let context_complete = title.is_some() && options_valid;
+        let has_ask_meta = sanitized_tool_call
+            .as_ref()
+            .and_then(|tc| tc.pointer("/permissionRequest/_meta"))
+            .is_some();
+        let context_complete = (title.is_some() || has_ask_meta) && options_valid;
         let mut safe_item = json!({
             "requestId": request_id,
             "toolCallId": tool_call_id,
@@ -500,10 +508,12 @@ pub(crate) fn sanitize_cloud_interaction_list(
     }))
 }
 
+#[cfg(test)]
 pub(crate) fn validate_interaction_meta(meta: Option<Value>) -> Result<Option<Value>, Error> {
     proj_validate_meta(meta).map_err(|_| Error::InvalidRequest)
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 pub(crate) struct ReplyInput {
     pub(crate) request_id: String,
@@ -517,6 +527,7 @@ pub(crate) struct ReplyInput {
     pub(crate) meta: Option<Value>,
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 pub(crate) struct ValidatedReply {
     pub(crate) user_turn_id: String,
@@ -526,6 +537,7 @@ pub(crate) struct ValidatedReply {
     pub(crate) decision: PermissionDecision,
 }
 
+#[cfg(test)]
 pub(crate) fn validate_interaction_reply(input: ReplyInput) -> Result<ValidatedReply, Error> {
     if !valid_interaction_id(&input.request_id)
         || !valid_interaction_id(&input.tool_call_id)
@@ -981,7 +993,7 @@ pub(crate) fn validate_submit_extensions(input: &Submit, is_cloud: bool) -> Resu
     if let Some(cfg) = &input.run_config {
         cfg.validate()?;
         if cfg.agent_role_revision.is_some()
-            && (cfg.agent_role_id.is_none() || cfg.agent_role_revision == Some(0))
+            && (!matches!(&cfg.agent_role_id, Some(Some(_))) || cfg.agent_role_revision == Some(0))
         {
             return Err(Error::InvalidRequest);
         }

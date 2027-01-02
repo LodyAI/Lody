@@ -159,10 +159,19 @@ into the neighbor the planner takes, for the sidebar and the Storybook playgroun
 
 ## Entry points and layout
 
+- Add folder on this computer opens the system's own dialog on desktop
+  (`local-projects/use-system-folder-picker.ts`), skipping the machine list when there is
+  no other machine to choose. Every other machine is browsed in
+  `local-projects/remote-file-explorer.tsx`: one click selects, two open, and Add takes
+  the selected folder or else the open one. Favorites are a preference of the device,
+  stored per machine (`atoms/folder-favorites.ts`); mobile shares them as chips.
+  `path-field.tsx` is its address bar as text: it completes folder names, reading other
+  folders through `listFolder` without moving the listing. The explorer claims its
+  shortcuts with `useKeyScope`, since the app binds the same keys to the page behind it.
 - Remote Add folder: `local-projects/use-remote-directory-picker.ts` owns navigation,
-  creation and registration state. Both layouts use `remote-directory-new-folder-control.tsx`
-  for a single-name form, shown only when the target advertises
-  `localProjectCreateDirectory`. Creation enters the new directory; Add registers it
+  creation and registration state. `remote-directory-new-folder-control.tsx` holds the
+  action and name field both layouts use: desktop names the folder in a list row, mobile
+  in a footer form, and only when the target advertises `localProjectCreateDirectory`. Creation enters the new directory; Add registers it
   separately. Errors preserve the name, and pending operations cannot be repeated.
   [Decision and verification](../../../../.agents/notes/implemented/feature/2026-10-14-remote-directory-creation.md).
 
@@ -193,7 +202,8 @@ into the neighbor the planner takes, for the sidebar and the Storybook playgroun
 - In desktop Bot mode, the fixed 66px navigation rail sits beside a secondary
   list that defaults to its 240px minimum width. The frame owns the 34px toolbar so Back
   and Forward stay put across pages and list transitions. The list toggle stays visible
-  in Bot and Sessions. The circled plus appears only with the list open and shares a menu across Bot and Sessions,
+  in Bot and Sessions. The Sessions list keeps its direct New chat row at the top; the
+  circled plus appears only with the list open and shares a menu across Bot and Sessions,
   including New chat, Bot and provider setup, folder import on desktop, and
   invitations and GitHub connections where supported. The bottom rail holds
   Search, Help and the workspace switcher with Archive and Settings. The current

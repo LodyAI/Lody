@@ -84,6 +84,13 @@ pub struct MemoryBinding {
     pub memory_id: String,
 }
 
+fn deserialize_nullable_string<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<String>::deserialize(deserializer)?))
+}
+
 /// Strictly allowlisted per-turn execution configuration (`specs/rust-app-server-protocol.md` §8.2).
 ///
 /// Clients may never supply `agentRoleSnapshot`, raw executable paths, commands,
@@ -93,8 +100,13 @@ pub struct MemoryBinding {
 pub struct TurnRunConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_config_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_role_id: Option<String>,
+    /// Absent (`None`) inherits the session Role; explicit `null` (`Some(None)`) clears it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_string"
+    )]
+    pub agent_role_id: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_role_revision: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -388,6 +400,35 @@ pub struct InteractionRespondResult {
     pub outcome: InteractionRespondOutcome,
 }
 
+/// Parameters for `interaction/hold`.
+///
+/// Carries an opaque server-issued `binding_token` so thin clients pause
+/// provider auto-resolve countdowns without learning internal `interactionId`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InteractionHoldParams {
+    pub target: Target,
+    pub request_id: String,
+    pub binding_token: String,
+}
+
+/// Outcome reported by `interaction/hold`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum InteractionHoldOutcome {
+    Held,
+    Stale,
+    Unsupported,
+}
+
+/// Result of `interaction/hold`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InteractionHoldResult {
+    pub request_id: String,
+    pub outcome: InteractionHoldOutcome,
+}
+
 /// Parameters for `draft/save` (`specs/rust-app-server-protocol.md` §3.5 / §10.3).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -485,7 +526,7 @@ impl TurnRunConfig {
     pub fn validate(&self) -> Result<(), Error> {
         for opt in [
             self.agent_config_id.as_deref(),
-            self.agent_role_id.as_deref(),
+            self.agent_role_id.as_ref().and_then(Option::as_deref),
             self.mode_id.as_deref(),
             self.model_id.as_deref(),
         ]
@@ -752,6 +793,14 @@ impl InteractionRespondParams {
     }
 }
 
+impl InteractionHoldParams {
+    pub fn validate(&self) -> Result<(), Error> {
+        validate_target(&self.target)?;
+        validate_id(&self.request_id, COMMANDS_MAX_ID_BYTES)?;
+        validate_id(&self.binding_token, COMMANDS_MAX_ID_BYTES)
+    }
+}
+
 impl DraftSaveParams {
     pub fn validate(&self) -> Result<(), Error> {
         validate_target(&self.target)?;
@@ -799,7 +848,7 @@ mod tests {
     fn turn_run_config_allowlist_rejects_role_snapshot_and_exec_paths() {
         let valid = TurnRunConfig {
             agent_config_id: Some("cfg-1".into()),
-            agent_role_id: Some("role-1".into()),
+            agent_role_id: Some(Some("role-1".into())),
             agent_role_revision: Some(4),
             mode_id: Some("plan".into()),
             model_id: Some("m-fast".into()),
@@ -832,6 +881,31 @@ mod tests {
         let mut dup_mcp = valid;
         dup_mcp.mcp_server_ids = Some(alloc::vec!["mcp-a".into(), "mcp-a".into()]);
         assert_eq!(dup_mcp.validate(), Err(Error::InvalidRequest));
+
+        // Tri-state agentRoleId: absent inherits (None), null clears (Some(None)), string sets (Some(Some)).
+        let inherited: TurnRunConfig = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(inherited.agent_role_id, None);
+        assert!(
+            serde_json::to_value(&inherited)
+                .unwrap()
+                .get("agentRoleId")
+                .is_none()
+        );
+        let cleared: TurnRunConfig =
+            serde_json::from_value(json!({ "agentRoleId": null })).unwrap();
+        assert_eq!(cleared.agent_role_id, Some(None));
+        assert_eq!(cleared.validate(), Ok(()));
+        assert_eq!(
+            serde_json::to_value(&cleared).unwrap().get("agentRoleId"),
+            Some(&Value::Null)
+        );
+        let selected: TurnRunConfig =
+            serde_json::from_value(json!({ "agentRoleId": "role-2" })).unwrap();
+        assert_eq!(selected.agent_role_id, Some(Some("role-2".into())));
+        assert_eq!(
+            serde_json::to_value(&selected).unwrap()["agentRoleId"],
+            json!("role-2")
+        );
     }
 
     #[test]
@@ -950,6 +1024,31 @@ mod tests {
             .unwrap()
             .remove("bindingToken");
         assert!(serde_json::from_value::<InteractionRespondParams>(missing_token).is_err());
+
+        let hold = InteractionHoldParams {
+            target: target.clone(),
+            request_id: "req-1".into(),
+            binding_token: "opaque-server-token".into(),
+        };
+        assert_eq!(hold.validate(), Ok(()));
+        let empty_hold = InteractionHoldParams {
+            binding_token: "".into(),
+            ..hold.clone()
+        };
+        assert_eq!(empty_hold.validate(), Err(Error::InvalidRequest));
+        let hold_res = InteractionHoldResult {
+            request_id: "req-1".into(),
+            outcome: InteractionHoldOutcome::Unsupported,
+        };
+        let hold_wire = serde_json::to_value(&hold_res).unwrap();
+        assert_eq!(
+            hold_wire,
+            json!({ "requestId": "req-1", "outcome": "unsupported" })
+        );
+        assert_eq!(
+            serde_json::from_value::<InteractionHoldResult>(hold_wire).unwrap(),
+            hold_res
+        );
 
         let create = CreateSessionParams {
             source: CreateSessionSource::ProjectGroup {

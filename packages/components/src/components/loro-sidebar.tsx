@@ -419,6 +419,7 @@ const shellStyles = stylex.create({
   /** The navigation rows' column. */
   navColumn: { display: 'flex', flexDirection: 'column', gap: '1px' },
   navColumnDesktop: { paddingInline: themeSpace[1.5] },
+  navColumnRail: { marginTop: themeSpace[1] },
   navColumnAboveFilter: { marginBottom: themeSpace[1.5] },
   navColumnMobile: {
     marginTop: themeSpace[2],
@@ -554,7 +555,6 @@ const shellStyles = stylex.create({
   repoAge: { flexShrink: 0, color: themeColors.sidebarForegroundMuted },
   /** The pinned section's own column. */
   pinnedStack: { paddingTop: themeSpace[1] },
-  firstPinnedStack: { paddingTop: 0 },
   pinnedStackCollapsed: { paddingTop: themeSpace[1], paddingBottom: themeSpace[1] },
   pinnedStackOpen: { paddingTop: themeSpace[1], paddingBottom: themeSpace[3] },
   /** The floating content's own box. */
@@ -2772,7 +2772,7 @@ export const LoroSidebar = memo(function LoroSidebar({
             ) : null}
           </div>
 
-          {rail ? null : (
+          {showsBots ? null : (
             <div
               className={cn(
                 // `gap-px` keeps navigation rows from painting as one fused block
@@ -2780,6 +2780,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                 stylex.props(
                   shellStyles.navColumn,
                   isMobile ? shellStyles.navColumnMobile : shellStyles.navColumnDesktop,
+                  !isMobile && Boolean(rail) && shellStyles.navColumnRail,
                   !isMobile && Boolean(desktopFilterBar) && shellStyles.navColumnAboveFilter
                 ).className
               )}
@@ -2795,7 +2796,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                   shortcut={newChatBinding}
                 />
               )}
-              {onBotClicked && !hiddenNavSet.has('bot')
+              {!rail && onBotClicked && !hiddenNavSet.has('bot')
                 ? wrapNavItem(
                     'bot',
                     <NavButton
@@ -2814,7 +2815,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                     />
                   )
                 : null}
-              {onTodayClicked && !isMobile && !hiddenNavSet.has('today')
+              {!rail && onTodayClicked && !isMobile && !hiddenNavSet.has('today')
                 ? wrapNavItem(
                     'today',
                     <NavButton
@@ -2831,7 +2832,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                     />
                   )
                 : null}
-              {onPullRequestsClicked && !hiddenNavSet.has('prs')
+              {!rail && onPullRequestsClicked && !hiddenNavSet.has('prs')
                 ? wrapNavItem(
                     'prs',
                     <NavButton
@@ -2848,7 +2849,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                     />
                   )
                 : null}
-              {onSchedulesClicked && schedulesAllowed && !hiddenNavSet.has('schedules')
+              {!rail && onSchedulesClicked && schedulesAllowed && !hiddenNavSet.has('schedules')
                 ? wrapNavItem(
                     'schedules',
                     <NavButton
@@ -2860,17 +2861,19 @@ export const LoroSidebar = memo(function LoroSidebar({
                     />
                   )
                 : null}
-              {wrapNavItem(
-                null,
-                <NavButton
-                  active={false}
-                  isMobile={isMobile}
-                  label={t('common.search', 'Search')}
-                  icon={<Search {...stylex.props(shellStyles.glyph16)} strokeWidth={1.5} />}
-                  onClick={() => setCommandPaletteOpen(true)}
-                  shortcut={searchBinding}
-                />
-              )}
+              {!rail
+                ? wrapNavItem(
+                    null,
+                    <NavButton
+                      active={false}
+                      isMobile={isMobile}
+                      label={t('common.search', 'Search')}
+                      icon={<Search {...stylex.props(shellStyles.glyph16)} strokeWidth={1.5} />}
+                      onClick={() => setCommandPaletteOpen(true)}
+                      shortcut={searchBinding}
+                    />
+                  )
+                : null}
             </div>
           )}
 
@@ -2882,7 +2885,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                 shellStyles.scrollColumn,
                 isMobile
                   ? shellStyles.scrollColumnMobile
-                  : rail
+                  : showsBots
                     ? shellStyles.railScrollColumn
                     : shellStyles.scrollColumnDesktop
               ).className
@@ -2915,8 +2918,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                         stylex.props(
                           pinnedSectionCollapsed
                             ? shellStyles.pinnedStackCollapsed
-                            : shellStyles.pinnedStackOpen,
-                          rail && shellStyles.firstPinnedStack
+                            : shellStyles.pinnedStackOpen
                         ).className
                       }
                     >

@@ -49,7 +49,8 @@ import {
 
 export const COMPOSER_SELECTOR = '#chat-prompt, [data-keyboard-nav="composer"]'
 export const DEFAULT_RUST_LOG_FILTER =
-  'warn,lody_diagnostics::pipeline=debug,lody_app_server::router_dispatch=debug,lody_app_server::next=debug,lody_client::desktop_workspace=debug,lody_client::roost_index_client=debug,lody_client::rpc::roost_write=debug,lody_engine::session_loro::roost=debug,lody_runtime::loro_session_runner=debug,lody_agent::session=debug'
+  process.env.LODY_RECOVERY_RUST_LOG?.trim() ||
+  'warn,lody_diagnostics::pipeline=debug,lody_app_server::router_dispatch=debug,lody_app_server::next=debug,lody_client::desktop_workspace=debug,lody_client::roost_index_client=debug,lody_client::rpc::roost_write=debug,lody_engine::session_loro::roost=debug,lody_runtime::loro_session_runner=debug,lody_runtime::loro_session_runner::input_queue=debug,lody_runtime::kernel_action_exec=debug,lody_runtime::acp_resume_handover=debug,lody_agent::session=debug'
 
 export interface AcpEvent {
   ts_ms?: number

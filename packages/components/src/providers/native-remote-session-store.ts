@@ -265,6 +265,12 @@ export async function createNativeRemoteSessionStore(options: {
             });
             return { matched: result.matched };
           }
+          if (isCloudWorkspace) {
+            const port = getFallbackRoostPort();
+            if (port.applyHistoryAction) {
+              return await port.applyHistoryAction(action);
+            }
+          }
           return unsupported('applyHistoryAction')();
         },
         appendTurn: unsupported('appendTurn'),
@@ -796,7 +802,10 @@ export async function createNativeRemoteSessionStore(options: {
       sessionId,
       history: reader,
       commands: {
-        applyHistoryAction: unsupported('applyHistoryAction'),
+        applyHistoryAction: (action) =>
+          roost.applyHistoryAction
+            ? roost.applyHistoryAction(action)
+            : unsupported('applyHistoryAction')(),
         appendTurn: unsupported('appendTurn'),
         replaceTurn: (turnId, turn) => roost.replaceTurn(turnId, turn),
         respondPermission: (requestId, outcome, commandOptions) =>

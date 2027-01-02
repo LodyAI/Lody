@@ -163,7 +163,6 @@ function hasUnsupportedCanonicalCloudInputConfig(inputConfig: unknown): boolean 
     return false;
   }
   const raw = inputConfig as Record<string, unknown>;
-  if (raw.agentRoleId === null) return true;
   if (raw.replyTo !== undefined && raw.replyTo !== null) return true;
   if (Array.isArray(raw.issuePRMentions) && raw.issuePRMentions.length > 0) return true;
   if (raw.customAcp !== undefined && raw.customAcp !== null) return true;
@@ -247,7 +246,7 @@ export function extractCanonicalTurnRunConfig(
     return trimmed.length > 0 ? trimmed : undefined;
   };
   const agentConfigId = nonEmpty(raw.agentConfigId);
-  const agentRoleId = nonEmpty(raw.agentRoleId);
+  const agentRoleId = raw.agentRoleId === null ? null : nonEmpty(raw.agentRoleId);
   const agentRoleRevision =
     typeof raw.agentRoleRevision === 'number' &&
     Number.isInteger(raw.agentRoleRevision) &&
@@ -438,6 +437,22 @@ export function createWorkspaceAcceptedInputs(args: {
       ? null
       : (getCanonicalWorkspaceTransportProvider()?.createInputTransport?.(args.workspaceId) ??
         null);
+
+  /** Most wire errors carry only a code word. Keep the code and any real reason. */
+  const formatReadableCloudError = (error: unknown): unknown => {
+    if (error instanceof SessionInputNotSentError || !(error instanceof Error)) return error;
+    const key = /^Bridge RPC '[^']+' timed out after \d+ms$/u.test(error.message)
+      ? 'sessions.inputOutcomeUnknown'
+      : isTransientCanonicalSendError(error)
+        ? 'sessions.inputWaitingToSend'
+        : (cloudInputRefusalI18nKey(error.message) ??
+          (isExplicitCanonicalRefusal(error) && !/\s/.test(error.message)
+            ? 'sessions.sendError'
+            : undefined));
+    if (!key) return error;
+    const code = (error as { code?: unknown }).code ?? 'busy';
+    return Object.assign(new Error(text(key), { cause: error }), { code });
+  };
 
   const buildCanonicalOwner = (
     transport: CanonicalWorkspaceInputTransport,
@@ -896,20 +911,7 @@ export function createWorkspaceAcceptedInputs(args: {
       }
     };
     /** Most wire errors carry only a code word. Keep the code and any real reason. */
-    const readable = (error: unknown): unknown => {
-      if (error instanceof SessionInputNotSentError || !(error instanceof Error)) return error;
-      const key = /^Bridge RPC '[^']+' timed out after \d+ms$/u.test(error.message)
-        ? 'sessions.inputOutcomeUnknown'
-        : isTransientCanonicalSendError(error)
-          ? 'sessions.inputWaitingToSend'
-          : (cloudInputRefusalI18nKey(error.message) ??
-            (isExplicitCanonicalRefusal(error) && !/\s/.test(error.message)
-              ? 'sessions.sendError'
-              : undefined));
-      if (!key) return error;
-      const code = (error as { code?: unknown }).code ?? 'busy';
-      return Object.assign(new Error(text(key), { cause: error }), { code });
-    };
+    const readable = formatReadableCloudError;
     const durableStorage = durableCloud
       ? createCloudCanonicalInputStorage(
           args.accountId,
@@ -1111,35 +1113,95 @@ export function createWorkspaceAcceptedInputs(args: {
       throw new SessionInputNotSentError(text('sessions.inputOwnerNeedsUpdate'));
     }
   };
-  const access = async (send: PendingSessionSend, signal: AbortSignal, inspect: boolean) => {
-    await validateTarget(send);
-    if (send.operation) return acceptOwnerInput(runtime, send, signal, inspect);
-    if (!inspect) {
-      await prepareUserTurnWrite(runtime, send, signal);
-      await persistHumanInputReceipt(runtime, send.sessionId, send.entry, signal);
-      throwIfSendAborted(signal);
+  const legacyRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const legacyRetryAttempts = new Map<string, number>();
+  let legacyDisposed = false;
+  let legacyInputOwnerRef: ReturnType<typeof createAcceptedSessionInputs> | undefined;
+  const clearLegacyRetryTimer = (id: string) => {
+    const timer = legacyRetryTimers.get(id);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      legacyRetryTimers.delete(id);
     }
-    return runtime.sendResources.withSessionStore(
-      send.sessionId,
-      async (store) => {
-        if (!store.sessionData.inputAcceptance)
-          throw new SessionInputNotSentError(text('sessions.inputOwnerNeedsUpdate'));
-        await validateTarget(send);
-        const port = store.sessionData.inputAcceptance;
-        if (port.targetMachineId !== send.targetMachineId)
-          throw new SessionInputNotSentError(text('sessions.inputTargetChanged'));
+  };
+  const clearAllLegacyRetryTimers = () => {
+    for (const timer of legacyRetryTimers.values()) clearTimeout(timer);
+    legacyRetryTimers.clear();
+    legacyRetryAttempts.clear();
+  };
+  const scheduleLegacyTransientRetry = (id: string) => {
+    if (!canonicalInput || legacyDisposed || legacyRetryTimers.has(id)) return;
+    const attempt = legacyRetryAttempts.get(id) ?? 0;
+    const delayMs = CLOUD_RETRY_BACKOFF_MS[Math.min(attempt, CLOUD_RETRY_BACKOFF_MS.length - 1)]!;
+    legacyRetryAttempts.set(id, attempt + 1);
+    const timer = setTimeout(() => {
+      legacyRetryTimers.delete(id);
+      if (legacyDisposed) return;
+      legacyInputOwnerRef?.retry(id);
+    }, delayMs);
+    legacyRetryTimers.set(id, timer);
+  };
+  const wakeLegacyTransientRetries = () => {
+    if (!canonicalInput || legacyDisposed) return;
+    const due = [...legacyRetryTimers.keys()];
+    for (const id of due) {
+      clearLegacyRetryTimer(id);
+      legacyRetryAttempts.set(id, 0);
+      legacyInputOwnerRef?.retry(id);
+    }
+  };
+  if (
+    canonicalInput &&
+    typeof window !== 'undefined' &&
+    typeof window.addEventListener === 'function'
+  ) {
+    window.addEventListener('online', wakeLegacyTransientRetries);
+  }
+  const access = async (send: PendingSessionSend, signal: AbortSignal, inspect: boolean) => {
+    try {
+      await validateTarget(send);
+      if (send.operation) {
+        const opResult = await acceptOwnerInput(runtime, send, signal, inspect);
+        clearLegacyRetryTimer(send.id);
+        legacyRetryAttempts.delete(send.id);
+        return opResult;
+      }
+      if (!inspect) {
+        await prepareUserTurnWrite(runtime, send, signal);
+        await persistHumanInputReceipt(runtime, send.sessionId, send.entry, signal);
         throwIfSendAborted(signal);
-        if (inspect) return port.lookup(send.entry);
-        if (send.delivery.kind !== 'dispatch') return port.accept(send.entry);
-        if (!port.acceptAndDispatch)
-          throw new SessionInputNotSentError(text('sessions.inputOwnerNeedsUpdate'));
-        const accepted = await port.acceptAndDispatch(send.entry);
-        return accepted.status === 'accepted' && accepted.localReplica
-          ? accepted
-          : { ...accepted, dispatchHandled: true };
-      },
-      signal
-    );
+      }
+      const result = await runtime.sendResources.withSessionStore(
+        send.sessionId,
+        async (store) => {
+          if (!store.sessionData.inputAcceptance)
+            throw new SessionInputNotSentError(text('sessions.inputOwnerNeedsUpdate'));
+          await validateTarget(send);
+          const port = store.sessionData.inputAcceptance;
+          if (port.targetMachineId !== send.targetMachineId)
+            throw new SessionInputNotSentError(text('sessions.inputTargetChanged'));
+          throwIfSendAborted(signal);
+          if (inspect) return port.lookup(send.entry);
+          if (send.delivery.kind !== 'dispatch') return port.accept(send.entry);
+          if (!port.acceptAndDispatch)
+            throw new SessionInputNotSentError(text('sessions.inputOwnerNeedsUpdate'));
+          const accepted = await port.acceptAndDispatch(send.entry);
+          return accepted.status === 'accepted' && accepted.localReplica
+            ? accepted
+            : { ...accepted, dispatchHandled: true };
+        },
+        signal
+      );
+      clearLegacyRetryTimer(send.id);
+      legacyRetryAttempts.delete(send.id);
+      return result;
+    } catch (error) {
+      if (canonicalInput && isTransientCanonicalSendError(error)) {
+        scheduleLegacyTransientRetry(send.id);
+        throw formatReadableCloudError(error);
+      }
+      throw error;
+    }
   };
   const inputOwner = createAcceptedSessionInputs({
     resources: runtime.sendResources,
@@ -1272,9 +1334,29 @@ export function createWorkspaceAcceptedInputs(args: {
   channel?.addEventListener('message', () => {
     void inputOwner.refresh().catch(() => {});
   });
+  legacyInputOwnerRef = inputOwner;
   const legacyOwner = {
     ...inputOwner,
+    retry(id: string) {
+      clearLegacyRetryTimer(id);
+      legacyRetryAttempts.delete(id);
+      inputOwner.retry(id);
+    },
+    async cancel(id: string) {
+      clearLegacyRetryTimer(id);
+      legacyRetryAttempts.delete(id);
+      await inputOwner.cancel(id);
+    },
     async dispose() {
+      legacyDisposed = true;
+      clearAllLegacyRetryTimers();
+      if (
+        canonicalInput &&
+        typeof window !== 'undefined' &&
+        typeof window.removeEventListener === 'function'
+      ) {
+        window.removeEventListener('online', wakeLegacyTransientRetries);
+      }
       channel?.close();
       await inputOwner.dispose();
     },

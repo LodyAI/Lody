@@ -20,7 +20,7 @@ export type AddLocalProjectResult = {
   inspection?: ProjectLocalMemberProbe;
 };
 
-type NativeLocalProjectDirectorySelection =
+export type NativeLocalProjectDirectorySelection =
   | { machineId: string; rootPath: string }
   | { errorCode: string; message: string; rootPath: string }
   | null;

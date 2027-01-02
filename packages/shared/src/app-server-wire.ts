@@ -158,6 +158,7 @@ export const METHOD_QUEUE_EDIT = 'queue/edit' as const;
 export const METHOD_QUEUE_PROMOTE = 'queue/promote' as const;
 export const METHOD_QUEUE_WITHDRAW = 'queue/withdraw' as const;
 export const METHOD_INTERACTION_RESPOND = 'interaction/respond' as const;
+export const METHOD_INTERACTION_HOLD = 'interaction/hold' as const;
 export const METHOD_DRAFT_SAVE = 'draft/save' as const;
 export const METHOD_DRAFT_CLEAR = 'draft/clear' as const;
 export const METHOD_TURN_STOP = 'turn/stop' as const;
@@ -257,6 +258,7 @@ export const CANONICAL_UI_REQUEST_METHODS: ReadonlySet<string> = new Set<string>
   METHOD_QUEUE_PROMOTE,
   METHOD_QUEUE_WITHDRAW,
   METHOD_INTERACTION_RESPOND,
+  METHOD_INTERACTION_HOLD,
   METHOD_DRAFT_SAVE,
   METHOD_DRAFT_CLEAR,
   METHOD_TURN_STOP,

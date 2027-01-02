@@ -6,6 +6,7 @@ import {
   METHOD_INPUT_ABANDON,
   METHOD_INPUT_RETRY,
   METHOD_INPUT_SUBMIT,
+  METHOD_INTERACTION_HOLD,
   METHOD_INTERACTION_RESPOND,
   METHOD_QUEUE_EDIT,
   METHOD_QUEUE_MOVE,
@@ -21,6 +22,8 @@ import type {
   CanonicalDraftSaveResult,
   CanonicalInputAbandonResult,
   CanonicalInputRetryResult,
+  CanonicalInteractionHoldOutcome,
+  CanonicalInteractionHoldResult,
   CanonicalInteractionRespondOutcome,
   CanonicalInteractionRespondResult,
   CanonicalQueueEditResult,
@@ -46,6 +49,7 @@ import {
   type CanonicalInputKey,
   type CanonicalInputRetryRequest,
   type CanonicalInputTransport,
+  type CanonicalInteractionHoldRequest,
   type CanonicalInteractionRespondRequest,
   type CanonicalQueueEditRequest,
   type CanonicalQueueMoveRequest,
@@ -75,6 +79,12 @@ const INTERACTION_RESPOND_OUTCOMES: ReadonlySet<string> = new Set<string>([
   'expired',
   'stale',
   'withdrawn'
+])
+
+const INTERACTION_HOLD_OUTCOMES: ReadonlySet<string> = new Set<string>([
+  'held',
+  'stale',
+  'unsupported'
 ])
 
 function parseStopOutcome(rawJson: string): CanonicalStopOutcome {
@@ -243,6 +253,21 @@ function parseInteractionRespondResult(raw: unknown): CanonicalInteractionRespon
   }
 }
 
+function parseInteractionHoldResult(raw: unknown): CanonicalInteractionHoldResult {
+  if (
+    !isPlainRecord(raw) ||
+    !isNonEmptyString(raw.requestId) ||
+    typeof raw.outcome !== 'string' ||
+    !INTERACTION_HOLD_OUTCOMES.has(raw.outcome)
+  ) {
+    throw new CanonicalClientError('invalidRequest', 'Malformed interaction/hold result')
+  }
+  return {
+    requestId: raw.requestId,
+    outcome: raw.outcome as CanonicalInteractionHoldOutcome
+  }
+}
+
 function parseDraftSaveResult(raw: unknown): CanonicalDraftSaveResult {
   if (
     !isPlainRecord(raw) ||
@@ -350,6 +375,10 @@ export interface CanonicalInputOperations {
     request: CanonicalInteractionRespondRequest,
     callOptions?: CanonicalCallOptions
   ): Promise<CanonicalInteractionRespondResult>
+  holdInteraction(
+    request: CanonicalInteractionHoldRequest,
+    callOptions?: CanonicalCallOptions
+  ): Promise<CanonicalInteractionHoldResult>
   saveDraft(
     request: CanonicalDraftSaveRequest,
     callOptions?: CanonicalCallOptions
@@ -766,6 +795,29 @@ export function createCanonicalInputOperations(
     )
   }
 
+  const holdInteraction = async (
+    request: CanonicalInteractionHoldRequest,
+    callOptions?: CanonicalCallOptions
+  ): Promise<CanonicalInteractionHoldResult> => {
+    assertTargetWorkspace(request.target)
+    if (!isNonEmptyString(request.bindingToken)) {
+      throw new CanonicalClientError(
+        'invalidRequest',
+        'interaction/hold requires a non-empty bindingToken'
+      )
+    }
+    return executeCanonicalCommand(
+      METHOD_INTERACTION_HOLD,
+      {
+        target: request.target,
+        requestId: request.requestId,
+        bindingToken: request.bindingToken
+      },
+      callOptions,
+      parseInteractionHoldResult
+    )
+  }
+
   const saveDraft = async (
     request: CanonicalDraftSaveRequest,
     callOptions?: CanonicalCallOptions
@@ -970,6 +1022,22 @@ export function createCanonicalInputOperations(
           signal ? { signal } : undefined
         )
       },
+      holdInteraction(params, signal) {
+        let target: CanonicalTarget
+        try {
+          target = resolveTarget(params.sessionId)
+        } catch (err) {
+          return Promise.reject(err)
+        }
+        return holdInteraction(
+          {
+            target,
+            requestId: params.requestId,
+            bindingToken: params.bindingToken
+          },
+          signal ? { signal } : undefined
+        )
+      },
       saveDraft(params, signal) {
         let target: CanonicalTarget
         try {
@@ -1026,6 +1094,7 @@ export function createCanonicalInputOperations(
     promoteQueuedItem,
     withdrawQueuedItem,
     respondInteraction,
+    holdInteraction,
     saveDraft,
     clearDraft,
     createInputTransport

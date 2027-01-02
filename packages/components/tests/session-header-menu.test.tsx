@@ -3,13 +3,18 @@ import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
 import { initI18n } from '../src/i18n';
 
 import { act, useState, type ComponentProps } from 'react';
+import { createPortal } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
 import { createStore, Provider } from 'jotai';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionId, SessionMeta } from '@lody/shared';
+import { Button } from '@lody/ui/button';
+import { PanelRight, SquareArrowOutUpRight } from 'lucide-react';
 
 import { experimentalFeaturesEnabledAtom } from '../src/atoms/settings';
 import { SessionHeaderMenu } from '../src/components/sessions/session-chat-interface';
+import { SessionSidePanelTabBar } from '../src/components/sessions/session-side-panel-tab-bar';
+import { WINDOW_DRAG_EXEMPT_CLASS } from '../src/ui/window-drag-region';
 
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -52,6 +57,7 @@ describe('SessionHeaderMenu', () => {
       configurable: true,
       value: TestPointerEvent,
     });
+    HTMLElement.prototype.scrollIntoView = vi.fn();
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -558,5 +564,157 @@ describe('SessionHeaderMenu', () => {
     );
     await openMenu();
     expect(document.querySelector('[role="menu"]')?.textContent).not.toContain('Move to Section');
+  });
+
+  it('portals cleanly into the Bot side-panel header to the left of Open as a full conversation in wide and narrow layouts', async () => {
+    const onOpenFull = vi.fn();
+    const onArchive = vi.fn();
+    const onRename = vi.fn();
+    const onOpenSearch = vi.fn();
+    const onShareAsImage = vi.fn();
+
+    function BotPanelHeaderHarness({
+      activeTabId,
+      narrow = false,
+    }: {
+      activeTabId: string;
+      narrow?: boolean;
+    }) {
+      const [menuHost, setMenuHost] = useState<HTMLElement | null>(null);
+      const isSessionActive = activeTabId === `session:${session.id}`;
+      return (
+        <>
+          <SessionSidePanelTabBar
+            scopeKey="bot-panel-header-test"
+            tabs={[
+              { id: 'bot-task-board', label: 'Tasks', kind: 'board', closeable: false, pinned: true },
+              {
+                id: 'bot-connectors',
+                label: 'Connectors',
+                kind: 'connectors',
+                closeable: false,
+                pinned: true,
+              },
+              { id: 'bot-memory', label: 'Memory', kind: 'memory', closeable: false, pinned: true },
+              {
+                id: `session:${session.id}`,
+                label: '更新 agy 绑定版本到最新',
+                kind: 'session',
+                closeable: true,
+              },
+            ]}
+            activeTabId={activeTabId}
+            onTabSelect={() => undefined}
+            onTabClose={() => undefined}
+            closeTabLabel={(label) => `Close ${label}`}
+            moreSlot={
+              isSessionActive ? (
+                <div data-bot-panel-session-actions="">
+                  <div ref={setMenuHost} data-bot-panel-session-menu-host="" />
+                  <Button
+                    icon
+                    size="small"
+                    variant="ghost"
+                    title="Open as a full conversation"
+                    aria-label="Open as a full conversation"
+                    onClick={onOpenFull}
+                  >
+                    <SquareArrowOutUpRight size={14} aria-hidden="true" />
+                  </Button>
+                </div>
+              ) : undefined
+            }
+            endSlot={
+              narrow ? null : (
+                <Button icon size="small" variant="ghost" title="Hide sidebar" aria-label="Hide sidebar">
+                  <PanelRight size={15} aria-hidden="true" />
+                </Button>
+              )
+            }
+          />
+          {isSessionActive && menuHost
+            ? createPortal(
+                <SessionHeaderMenu
+                  session={{
+                    ...session,
+                    project: { kind: 'github', repoFullName: 'acme/widgets', branch: 'main' },
+                    repoFullName: 'acme/widgets',
+                  }}
+                  workspacePath="/work/widgets"
+                  machineName="build-box"
+                  onRename={onRename}
+                  onOpenSearch={onOpenSearch}
+                  onFork={() => undefined}
+                  onForkAsText={() => undefined}
+                  onCopyConversationHistory={() => undefined}
+                  onCopyUrl={() => undefined}
+                  onCopyDeepLink={() => undefined}
+                  onShareAsImage={onShareAsImage}
+                  onSnooze={() => undefined}
+                  onSettle={() => undefined}
+                  onArchive={onArchive}
+                  t={translate}
+                />,
+                menuHost
+              )
+            : null}
+        </>
+      );
+    }
+
+    await act(async () =>
+      root?.render(<BotPanelHeaderHarness activeTabId={`session:${session.id}`} />)
+    );
+
+    const actionButtons = Array.from(container!.querySelectorAll<HTMLButtonElement>('button')).filter(
+      (button) =>
+        ['More actions', 'Open as a full conversation', 'Hide sidebar'].includes(
+          button.getAttribute('aria-label') ?? ''
+        )
+    );
+    expect(actionButtons.map((button) => button.getAttribute('aria-label'))).toEqual([
+      'More actions',
+      'Open as a full conversation',
+      'Hide sidebar',
+    ]);
+    expect(actionButtons[0]?.getAttribute('title')).toBe('More actions');
+    expect(actionButtons[0]?.className).toContain(WINDOW_DRAG_EXEMPT_CLASS);
+
+    await openMenu();
+    const menuText = document.querySelector('[role="menu"]')?.textContent ?? '';
+    expect(menuText).toContain('Session info');
+    expect(menuText).toContain('Full width');
+    expect(menuText).toContain('Rename Chat');
+    expect(menuText).toContain('Find in session');
+    expect(menuText).toContain('Fork session');
+    expect(menuText).toContain('Change status');
+    expect(menuText).toContain('Share');
+    expect(menuText).toContain('Copy');
+    expect(menuText).toContain('Archive session');
+
+    await act(async () => menuItem('Find in session').click());
+    expect(onOpenSearch).toHaveBeenCalledTimes(1);
+
+    // Narrow layout drops the sidebar toggle while keeping More left of Open as a full conversation.
+    await act(async () =>
+      root?.render(<BotPanelHeaderHarness activeTabId={`session:${session.id}`} narrow />)
+    );
+    const narrowButtons = Array.from(container!.querySelectorAll<HTMLButtonElement>('button')).filter(
+      (button) =>
+        ['More actions', 'Open as a full conversation', 'Hide sidebar'].includes(
+          button.getAttribute('aria-label') ?? ''
+        )
+    );
+    expect(narrowButtons.map((button) => button.getAttribute('aria-label'))).toEqual([
+      'More actions',
+      'Open as a full conversation',
+    ]);
+
+    // Switching back to Tasks removes both session-specific actions.
+    await act(async () => root?.render(<BotPanelHeaderHarness activeTabId="bot-task-board" />));
+    expect(container?.querySelector('button[aria-label="More actions"]')).toBeNull();
+    expect(
+      container?.querySelector('button[aria-label="Open as a full conversation"]')
+    ).toBeNull();
   });
 });

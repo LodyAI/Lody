@@ -360,9 +360,7 @@ test(
     const workItemCard = reviewBucket.locator(`[data-project-task-card="${WORK_ITEM_ID}"]`);
     await expect(workItemCard).toBeVisible({ timeout: 15_000 });
     await expect(workItemCard).toContainText(WORK_ITEM_TITLE);
-    await workItemCard.getByRole('button', { name: 'Review', exact: true }).click();
-    const workItemDetails = desktop.page.getByRole('dialog', { name: WORK_ITEM_TITLE });
-    await workItemDetails.getByRole('button', { name: 'Done', exact: true }).click();
+    await workItemCard.getByRole('button', { name: 'Done', exact: true }).click();
     await expect(workItemCard).toHaveCount(0, { timeout: 10_000 });
 
     const childCard = reviewBucket
@@ -383,10 +381,7 @@ test(
     await expect(childTab).toHaveCount(1);
     await expect(childTab).toHaveAttribute('aria-selected', 'true');
     await desktop.page.getByRole('tab', { name: 'Tasks', exact: true }).click();
-    await childCard.getByRole('button', { name: 'Review', exact: true }).click();
-    const childDetails = desktop.page.getByRole('dialog', { name: CHILD_TASK_TITLE });
-    await expect(childDetails.locator('[data-bot-task-board-linked-conversations]')).toBeVisible();
-    await childDetails.getByRole('button', { name: 'Accept & archive chats', exact: true }).click();
+    await childCard.getByRole('button', { name: 'Accept', exact: true }).click();
     await expect(childCard).toHaveCount(0, { timeout: 15_000 });
 
     await desktop.deleteAgentConfig(seededAgent.id);

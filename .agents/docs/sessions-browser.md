@@ -37,8 +37,8 @@ this page is the full text of the rules summarised there.
   messages to a file-path logical URL whose namespace distinguishes relative, POSIX-absolute,
   Windows-drive, and UNC paths. Same-document `#fragment` links stay inside the frame. Leave
   rendered mode on every other navigation request because local subresources/pages are not part of
-  the single-document contract. Desktop file tabs start in code mode. Mobile session opens
-  default to preview. Truncated documents never enter either HTML preview. The iframe is a
+  the single-document contract. Both desktop and mobile session file tabs default to rendered
+  HTML preview, with the preview toggle switching to source code. Truncated documents never enter either HTML preview. The iframe is a
   permission boundary, not a promised
   renderer-process/thread boundary; do not claim arbitrary user JS cannot consume the app renderer.
   On the web, the frame uses `srcdoc` with only `allow-scripts`. CSP governs the initial

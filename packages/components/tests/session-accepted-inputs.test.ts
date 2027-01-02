@@ -73,6 +73,7 @@ import {
   canUseCanonicalInputForSend,
   cloudInputRefusalI18nKey,
   createWorkspaceAcceptedInputs,
+  extractCanonicalTurnRunConfig,
 } from '../src/lib/workspace-accepted-inputs';
 import { createSessionSendResources } from '../src/lib/session-send-resources';
 import { initI18n } from '../src/i18n';
@@ -5691,16 +5692,47 @@ describe('Phase 3C legacy IndexedDB outbox drain & reconciliation', () => {
       })
     ).toBe(false);
 
-    // Explicit role clear (agentRoleId: null) must not drop null to undefined.
+    // Role-less or explicitly cleared role (agentRoleId: null) stays on canonical
+    // input/submit so create-on-send, existing turns, queue, guide, and interrupt
+    // keep the tri-state (omitted = inherit, null = clear, string = set).
+    for (const delivery of [
+      { kind: 'dispatch' as const },
+      { kind: 'queue' as const },
+      { kind: 'guide' as const, expectedTurnId: 'turn-1' },
+      { kind: 'dispatch' as const, interruptTurnId: 'turn-1' },
+    ]) {
+      expect(
+        canUseCanonicalInputForSend({
+          ...base,
+          delivery,
+          inputConfig: {
+            inputBlocks: [{ type: 'text', text: 'clear role' }],
+            agentRoleId: null,
+          },
+        })
+      ).toBe(true);
+    }
     expect(
       canUseCanonicalInputForSend({
         ...base,
+        creation: {
+          id: 'sess-roleless',
+          machineId: 'machine-1',
+          agentConfigId: 'agent-1',
+          project: { kind: 'local', localProjectId: 'proj-1' },
+        },
         inputConfig: {
-          inputBlocks: [{ type: 'text', text: 'clear role' }],
+          inputBlocks: [{ type: 'text', text: 'first turn without role' }],
           agentRoleId: null,
         },
       })
-    ).toBe(false);
+    ).toBe(true);
+    expect(extractCanonicalTurnRunConfig({ agentRoleId: null })).toEqual({ agentRoleId: null });
+    expect(extractCanonicalTurnRunConfig({ agentRoleId: undefined })).toBeUndefined();
+    expect(extractCanonicalTurnRunConfig({ agentRoleId: 'role-1', modelId: 'm-1' })).toEqual({
+      agentRoleId: 'role-1',
+      modelId: 'm-1',
+    });
 
     // Thread replyTo / issuePRMentions must not be stripped.
     expect(
@@ -5904,5 +5936,172 @@ describe('Phase 3C legacy IndexedDB outbox drain & reconciliation', () => {
       { kind: 'file', fileName: 'huge.png', mimeType: 'image/png' },
     ]);
     expect(submittedDescriptors).toEqual(stagedDescriptors);
+  });
+
+  it('treats cloud_visibility_unavailable on legacy rich-input fallback as readable transient error and auto-retries receipt-first once', async () => {
+    expect(isTransientCanonicalSendError(new Error('cloud_visibility_unavailable'))).toBe(true);
+
+    const fakeWindow = new EventTarget();
+    const factory = new IDBFactory();
+    vi.stubGlobal('window', fakeWindow);
+    vi.stubGlobal('indexedDB', factory);
+    vi.stubGlobal('IDBKeyRange', IDBKeyRange);
+    vi.stubGlobal('navigator', {
+      locks: {
+        request: async (
+          _name: string,
+          _opts: unknown,
+          fn: () => Promise<unknown>
+        ): Promise<unknown> => fn(),
+      },
+    });
+    cleanup.push(() => {
+      vi.unstubAllGlobals();
+    });
+
+    const resources = createSessionSendResources();
+    const sessionId = 'sess-legacy-vis' as PendingSessionSend['sessionId'];
+    const id = '66666666-6666-4666-8666-666666666666';
+    let offline = true;
+    let writeCalls = 0;
+    let lookupCalls = 0;
+    const deliveredIds: string[] = [];
+
+    const transport: CanonicalWorkspaceInputTransport = {
+      cloudDirectOnly: true,
+      submit: vi.fn(async () => 'accepted' as const),
+      lookupReceipt: vi.fn(async () => 'unknown' as const),
+      stopTurn: vi.fn(async () => 'applied' as const),
+      stageAttachments: vi.fn(async () => undefined),
+      cancelAttachmentStaging: vi.fn(async () => false),
+    };
+    setCanonicalWorkspaceTransportProvider({
+      createHistoryTransport: () => null,
+      createInputTransport: (wsId) => (wsId === 'ws-legacy-vis' ? transport : null),
+    });
+    cleanup.push(() => setCanonicalWorkspaceTransportProvider(null));
+
+    const owner = createWorkspaceAcceptedInputs({
+      runtime: {
+        contentMode: 'plaintext',
+        repo: {
+          getDocMeta: async (roomId: string) => {
+            if (offline && roomId === getSessionRoomId(sessionId)) {
+              throw new Error('cloud_visibility_unavailable');
+            }
+            if (roomId === getSessionRoomId(sessionId)) {
+              return {
+                meta: {
+                  id: sessionId,
+                  machineId: 'target-machine',
+                  historyBackend: 'roost',
+                },
+              };
+            }
+            if (
+              roomId ===
+              getMachineRoomId(
+                'target-machine' as NonNullable<PendingSessionSend['targetMachineId']>
+              )
+            ) {
+              return {
+                meta: {
+                  id: 'target-machine',
+                  protocolCapabilities: {
+                    ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+                  },
+                },
+              };
+            }
+            return undefined;
+          },
+        },
+        sendResources: {
+          ...resources,
+          withSessionStore: async (
+            _sid: PendingSessionSend['sessionId'],
+            work: (store: unknown) => Promise<unknown>
+          ) =>
+            work({
+              getState: () => ({ humanInputReceipts: { [id]: { userId: 'source-user' } } }),
+              sessionData: {
+                inputAcceptance: {
+                  targetMachineId: 'target-machine',
+                  lookup: async () => {
+                    lookupCalls += 1;
+                    if (offline) throw new Error('cloud_visibility_unavailable');
+                    return deliveredIds.length > 0
+                      ? { status: 'accepted', turnId: deliveredIds[0], active: true }
+                      : { status: 'unobserved' };
+                  },
+                  accept: async (entry: { id: string }) => {
+                    if (offline) throw new Error('cloud_visibility_unavailable');
+                    writeCalls += 1;
+                    deliveredIds.push(entry.id);
+                    return { status: 'accepted', turnId: entry.id, active: true };
+                  },
+                  acceptAndDispatch: async (entry: { id: string }) => {
+                    if (offline) throw new Error('cloud_visibility_unavailable');
+                    writeCalls += 1;
+                    deliveredIds.push(entry.id);
+                    return { status: 'accepted', turnId: entry.id, active: true };
+                  },
+                },
+                history: { readTurn: async () => ({ state: 'missing' }) },
+              },
+            }),
+        },
+      } as unknown as WorkspaceRuntime,
+      accountId: 'source-user',
+      workspaceId: 'ws-legacy-vis',
+      idbFactory: factory,
+      visible: async () => deliveredIds.length > 0,
+    });
+    cleanup.push(async () => {
+      await owner.dispose();
+      await resources.dispose();
+    });
+
+    owner.enqueue({
+      ...send(id, {
+        workspaceId: 'ws-legacy-vis',
+        sessionId,
+      }),
+      historyBackend: 'roost',
+      entry: {
+        ...send(id, { workspaceId: 'ws-legacy-vis', sessionId }).entry,
+        inputConfig: {
+          inputBlocks: [
+            {
+              type: 'comment_reference',
+              source: 'lody',
+              path: 'src/app.ts',
+              lineNumber: 1,
+              side: 'additions',
+              commentBody: 'fix',
+              authorName: 'Ada',
+            },
+            { type: 'text', text: 'please apply' },
+          ],
+        },
+      },
+    });
+
+    await vi.waitFor(() => {
+      const item = owner.getSnapshot().find((row) => row.id === id);
+      expect(item?.error).toBe(
+        'Not sent yet. It will be sent automatically once the connection is back.'
+      );
+      expect(item?.inputState).toBe('unknown');
+    });
+    expect(transport.submit).not.toHaveBeenCalled();
+
+    offline = false;
+    fakeWindow.dispatchEvent(new Event('online'));
+    await vi.waitFor(() => {
+      expect(deliveredIds).toEqual([id]);
+    });
+    expect(writeCalls).toBe(1);
+    expect(lookupCalls).toBeGreaterThanOrEqual(1);
   });
 });

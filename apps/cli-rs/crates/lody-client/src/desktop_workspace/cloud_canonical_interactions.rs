@@ -1,5 +1,5 @@
-//! Plaintext cloud canonical pending interactions (`session/list-interactions`
-//! and `session/respond-interaction`) on [`DesktopWindow`].
+//! Plaintext cloud canonical pending interactions (`session/list-interactions`,
+//! `session/respond-interaction`, and `session/hold-interaction`) on [`DesktopWindow`].
 //!
 //! Keeps encrypted cloud workspaces and legacy cloud `loro` sessions fenced
 //! behind `CapabilityUnavailable` (`Unsupported`) so they remain on their
@@ -7,7 +7,9 @@
 
 use super::{DesktopWindow, access::SessionAccess};
 use crate::rpc::{
-    best_effort_feature_rpc, load_session_meta_fields_cas, roost_access::is_roost_session,
+    best_effort_feature_rpc, load_meta_docs_cas_with_client, load_session_meta_fields_cas,
+    read_machine_rows,
+    roost_access::{is_roost_session, machine_fields_from_rows},
 };
 use lody_ports::{PortError, PortErrorKind, PortResult, SessionId, UserId, WorkspaceId};
 use serde_json::{Map, Value, json};
@@ -40,6 +42,23 @@ pub enum PlaintextCloudInteractionDisposition {
     Accepted,
     Stale,
     Rejected,
+}
+
+/// Canonical hold request forwarded to the remote machine's `session/hold-interaction`.
+#[derive(Debug, Clone)]
+pub struct PlaintextCloudInteractionHold {
+    pub expected_machine_id: String,
+    pub interaction_id: String,
+    pub turn_id: String,
+    pub request_id: String,
+}
+
+/// Disposition returned by `session/hold-interaction`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaintextCloudInteractionHoldDisposition {
+    Held,
+    Stale,
+    Unsupported,
 }
 
 fn forbidden(msg: &str) -> PortError {
@@ -93,6 +112,52 @@ pub(super) fn respond_interaction_payload(
             "outcome": outcome,
         },
     })
+}
+
+pub(super) fn hold_interaction_payload(
+    session_id: &str,
+    interaction_id: &str,
+    turn_id: &str,
+    request_id: &str,
+) -> Value {
+    // Both Rust (`e2ee_gateway_dispatch.rs`, `host.rs`) and Node CLI (`local-machine-rpc.ts`)
+    // strictly require `{ sessionId, hold: { interactionId, turnId, requestId } }`.
+    json!({
+        "sessionId": session_id,
+        "hold": {
+            "interactionId": interaction_id,
+            "turnId": turn_id,
+            "requestId": request_id,
+        },
+    })
+}
+
+async fn machine_explicitly_lacks_interaction_hold(
+    runtime: &crate::LodyClientRuntime,
+    ws: &WorkspaceId,
+    machine_id: &str,
+) -> bool {
+    let local_caps = read_machine_rows(runtime, ws, machine_id)
+        .await
+        .and_then(|rows| machine_fields_from_rows(&rows, machine_id))
+        .and_then(|fields| fields.get("protocolCapabilities").cloned());
+    let caps = match local_caps {
+        Some(caps) => Some(caps),
+        None => {
+            let machine_doc = format!("machine-{machine_id}");
+            load_meta_docs_cas_with_client(runtime.repo_client(), ws, &[machine_doc.as_str()])
+                .await
+                .ok()
+                .and_then(|(_, rows)| {
+                    machine_fields_from_rows(&rows, machine_id)
+                        .and_then(|fields| fields.get("protocolCapabilities").cloned())
+                })
+        }
+    };
+    caps.as_ref()
+        .and_then(|c| c.get("pendingInteractions"))
+        .and_then(Value::as_u64)
+        .is_some_and(|version| version < 2)
 }
 
 impl DesktopWindow {
@@ -256,12 +321,203 @@ impl DesktopWindow {
             )),
         }
     }
+
+    /// Forwards a canonical auto-resolve hold request to the remote machine
+    /// executing a plaintext cloud Roost session. Degrades quietly to
+    /// `Unsupported` when the target machine is an older executor without hold support.
+    pub async fn next_plaintext_cloud_hold_interaction(
+        self: &Arc<Self>,
+        ws: &WorkspaceId,
+        sid: &SessionId,
+        user: &UserId,
+        hold: PlaintextCloudInteractionHold,
+    ) -> PortResult<PlaintextCloudInteractionHoldDisposition> {
+        self.next_plaintext_cloud_verify(ws, user).await?;
+        let runtime = self.runtime();
+        if runtime.workspace_read_only_for(ws) {
+            return Err(forbidden("cloud workspace read only"));
+        }
+        self.authorize_workspace_write(ws).await?;
+        self.authorize_roost_session(ws.clone(), sid.clone(), SessionAccess::Write)
+            .await?;
+
+        let (_, fields) = load_session_meta_fields_cas(runtime, ws, sid).await?;
+        ensure_roost_not_deleted(&fields)?;
+        if fields.get("isArchived").is_some_and(|v| v == true) {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "cloud session archived",
+            ));
+        }
+        let target_machine_id = target_machine_from_meta(&fields)?.to_owned();
+        if target_machine_id != hold.expected_machine_id {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                "cloud interaction target machine changed",
+            ));
+        }
+        if machine_explicitly_lacks_interaction_hold(runtime, ws, &target_machine_id).await {
+            return Ok(PlaintextCloudInteractionHoldDisposition::Unsupported);
+        }
+
+        let payload = hold_interaction_payload(
+            &sid.0,
+            &hold.interaction_id,
+            &hold.turn_id,
+            &hold.request_id,
+        );
+        let raw = best_effort_feature_rpc(
+            runtime,
+            ws,
+            &target_machine_id,
+            "session/hold-interaction",
+            payload,
+        )
+        .await;
+        let response = match raw {
+            Ok(v) => v,
+            Err(err) if err.kind == PortErrorKind::CapabilityUnavailable => {
+                return Ok(PlaintextCloudInteractionHoldDisposition::Unsupported);
+            }
+            Err(err) if err.kind == PortErrorKind::Timeout => {
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "cloud interaction hold unconfirmed",
+                ));
+            }
+            Err(err) => return Err(err),
+        };
+        self.next_plaintext_cloud_verify(ws, user).await?;
+        let rtype = response.get("type").and_then(Value::as_str);
+        let rsid = response.get("sessionId").and_then(Value::as_str);
+        let riid = response.get("interactionId").and_then(Value::as_str);
+        if rtype != Some("session/hold-interaction_response")
+            || rsid != Some(&sid.0)
+            || riid != Some(&hold.interaction_id)
+        {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "invalid session/hold-interaction response",
+            ));
+        }
+        match response.get("disposition").and_then(Value::as_str) {
+            Some("held") => Ok(PlaintextCloudInteractionHoldDisposition::Held),
+            Some("stale") => Ok(PlaintextCloudInteractionHoldDisposition::Stale),
+            Some("unsupported") => Ok(PlaintextCloudInteractionHoldDisposition::Unsupported),
+            _ => Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "unknown interaction hold disposition",
+            )),
+        }
+    }
+
+    /// Executes a canonical cloud `interaction/respond` or `interaction/hold`
+    /// action and maps the remote disposition into a typed protocol result.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn next_plaintext_cloud_interaction_action(
+        self: &Arc<Self>,
+        ws: &WorkspaceId,
+        sid: &SessionId,
+        user: &UserId,
+        expected_machine_id: String,
+        interaction_id: String,
+        turn_id: String,
+        request_id: String,
+        action: lody_mobile_projection::next_interactions::InteractionAction,
+    ) -> PortResult<lody_mobile_projection::next_interactions::InteractionActionResult> {
+        use lody_mobile_projection::next_interactions::{
+            InteractionAction, InteractionActionResult, InteractionHoldOutcome,
+            InteractionHoldResult, InteractionRespondOutcome, InteractionRespondResult,
+        };
+        match action {
+            InteractionAction::Respond {
+                cancelled,
+                selected_option_id,
+                meta,
+                ..
+            } => {
+                let disp = self
+                    .next_plaintext_cloud_respond_interaction(
+                        ws,
+                        sid,
+                        user,
+                        PlaintextCloudInteractionReply {
+                            expected_machine_id,
+                            interaction_id,
+                            turn_id,
+                            request_id: request_id.clone(),
+                            cancelled,
+                            selected_option_id,
+                            meta,
+                        },
+                    )
+                    .await?;
+                let outcome = match disp {
+                    PlaintextCloudInteractionDisposition::Accepted => {
+                        InteractionRespondOutcome::Accepted
+                    }
+                    PlaintextCloudInteractionDisposition::Stale => InteractionRespondOutcome::Stale,
+                    PlaintextCloudInteractionDisposition::Rejected => {
+                        return Err(PortError::new(
+                            PortErrorKind::InvalidInput,
+                            "cloud interaction reply rejected",
+                        ));
+                    }
+                };
+                Ok(InteractionActionResult::Respond(InteractionRespondResult {
+                    request_id,
+                    outcome,
+                }))
+            }
+            InteractionAction::Hold => {
+                let disp = self
+                    .next_plaintext_cloud_hold_interaction(
+                        ws,
+                        sid,
+                        user,
+                        PlaintextCloudInteractionHold {
+                            expected_machine_id,
+                            interaction_id,
+                            turn_id,
+                            request_id: request_id.clone(),
+                        },
+                    )
+                    .await?;
+                let outcome = match disp {
+                    PlaintextCloudInteractionHoldDisposition::Held => InteractionHoldOutcome::Held,
+                    PlaintextCloudInteractionHoldDisposition::Stale => {
+                        InteractionHoldOutcome::Stale
+                    }
+                    PlaintextCloudInteractionHoldDisposition::Unsupported => {
+                        InteractionHoldOutcome::Unsupported
+                    }
+                };
+                Ok(InteractionActionResult::Hold(InteractionHoldResult {
+                    request_id,
+                    outcome,
+                }))
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::respond_interaction_payload;
+    use super::{hold_interaction_payload, respond_interaction_payload};
     use serde_json::json;
+
+    #[test]
+    fn hold_interaction_payload_wraps_hold_object() {
+        let payload = hold_interaction_payload("sess-1", "int-1", "turn-1", "req-1");
+        let obj = payload.as_object().expect("object");
+        assert_eq!(obj.len(), 2);
+        assert_eq!(obj["sessionId"], "sess-1");
+        let hold = obj["hold"].as_object().expect("nested hold");
+        assert_eq!(hold.len(), 3);
+        assert_eq!(hold["interactionId"], "int-1");
+        assert_eq!(hold["turnId"], "turn-1");
+        assert_eq!(hold["requestId"], "req-1");
+    }
 
     #[test]
     fn respond_interaction_payload_wraps_reply_object() {

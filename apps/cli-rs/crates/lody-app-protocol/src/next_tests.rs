@@ -1508,7 +1508,7 @@ fn submit_keeps_legacy_json_compat_and_validates_run_config_and_create_session()
     with_opts.run_config = Some(TurnRunConfig {
         model_id: Some("m-1".into()),
         mode_id: Some("plan".into()),
-        agent_role_id: Some("role-1".into()),
+        agent_role_id: Some(Some("role-1".into())),
         agent_role_revision: Some(2),
         ..TurnRunConfig::default()
     });

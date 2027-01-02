@@ -642,7 +642,10 @@ export function useNavigationView({
 
   const handleWatchClosed = useCallback(
     (reason?: string) => {
-      if (reason === 'unauthorized') {
+      if (
+        typeof reason === 'string' &&
+        /\bunauthorized\b|\bforbidden\b|\boutside the window scope\b|\brevoked\b/i.test(reason)
+      ) {
         handleInvalidated();
         return;
       }
@@ -650,7 +653,10 @@ export function useNavigationView({
         return;
       }
       const delays = [250, 750, 2_000, 5_000] as const;
-      const delayMs = delays[Math.min(reconnectAttemptRef.current, delays.length - 1)]!;
+      const delayMs =
+        reason === 'scope_rebound'
+          ? delays[0]
+          : delays[Math.min(reconnectAttemptRef.current, delays.length - 1)]!;
       reconnectAttemptRef.current += 1;
       reconnectTimerRef.current = setTimeout(() => {
         reconnectTimerRef.current = null;
@@ -849,6 +855,11 @@ export function useNavigationView({
       })
       .catch((err) => {
         if (!isLive()) return;
+        const code = err && typeof err === 'object' ? (err as { code?: unknown }).code : undefined;
+        if (code === 'unauthorized' || code === 'forbidden' || code === -32006 || code === -32002) {
+          handleInvalidated();
+          return;
+        }
         setError(err);
         setIsLoading(false);
       });

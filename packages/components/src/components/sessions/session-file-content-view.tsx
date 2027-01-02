@@ -614,7 +614,7 @@ function SessionFileContentViewImpl({
   endLine,
   focusRequestSeq,
   htmlPreviewRequestSeq,
-  defaultHtmlPreview = false,
+  defaultHtmlPreview = true,
   defaultReadOnly = false,
   saveRequestSeq,
   copyMarkdownRequestSeq,
@@ -788,9 +788,9 @@ function SessionFileContentViewImpl({
   const [markdownRenderMode, setMarkdownRenderMode] = useState<'rendered' | 'code'>('rendered');
   const [csvRenderMode, setCsvRenderMode] = useState<'rendered' | 'code'>('rendered');
   const [htmlRenderMode, setHtmlRenderMode] = useState<'rendered' | 'code'>(
-    defaultHtmlPreview ? 'rendered' : 'code'
+    defaultHtmlPreview || htmlPreviewRequestSeq !== undefined ? 'rendered' : 'code'
   );
-  const handledHtmlPreviewRequestSeqRef = useRef<number | undefined>(undefined);
+  const handledHtmlPreviewRequestSeqRef = useRef<number | undefined>(htmlPreviewRequestSeq);
   const [htmlAnnotationEnabled, setHtmlAnnotationEnabled] = useState(false);
   const [htmlAnnotationAvailable, setHtmlAnnotationAvailable] = useState(false);
   const [htmlPreviewLoading, setHtmlPreviewLoading] = useState(false);
@@ -1890,7 +1890,11 @@ function SessionFileContentViewImpl({
       </SessionLinkProvider>
     </div>
   ) : isSvgTextFile && data.status === 'ready' && data.snapshot.kind === 'text' ? (
-    <SessionFileImagePreview path={normalizedPath} svgText={data.snapshot.text} />
+    <SessionFileImagePreview
+      path={normalizedPath}
+      svgText={data.snapshot.text}
+      onAddSelectionToChat={onAddSelectionToChat}
+    />
   ) : null;
   const fileContentRenderBranch = showProviderConnecting
     ? 'provider-connecting'
@@ -2065,6 +2069,8 @@ function SessionFileContentViewImpl({
           onNavigationRequest={handleHtmlNavigationRequest}
           onAddVisualAnnotationToChat={onAddVisualAnnotationToChat}
           onToggleVisualAnnotationInChat={onToggleVisualAnnotationInChat}
+          onAddSelectionToChat={onAddSelectionToChat}
+          onCloseAnnotation={() => setHtmlAnnotationEnabled(false)}
         />
         {htmlPreviewLoading ? (
           <div {...stylex.props(styles.previewLoading)}>

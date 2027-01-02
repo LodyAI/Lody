@@ -234,20 +234,34 @@ impl Host {
             workspace_id,
             session_id,
         } = &request.query
-            && self.is_cloud()
         {
-            let (header_rev, meta) = self.view_session_header(session_id)?;
-            let backend = history_backend_for(true, &meta)?;
-            if backend != HistoryBackend::Roost {
-                return Err(Error::Unsupported);
+            if self.is_cloud() {
+                let (header_rev, meta) = self.view_session_header(session_id)?;
+                let backend = history_backend_for(true, &meta)?;
+                if backend != HistoryBackend::Roost {
+                    return Err(Error::Unsupported);
+                }
+                revision = header_rev;
+                let (tx, notices) = watch::channel(());
+                self.window
+                    .next_roost_watch(workspace_id, session_id, tx, cancel.clone())
+                    .await
+                    .map_err(port)?;
+                events = Some(notices);
+            } else if let Ok((header_rev, meta)) = self.session_header(session_id)
+                && history_backend_for(false, &meta).ok() == Some(HistoryBackend::Roost)
+            {
+                revision = header_rev;
+                let (tx, notices) = watch::channel(());
+                if self
+                    .window
+                    .next_roost_watch(workspace_id, session_id, tx, cancel.clone())
+                    .await
+                    .is_ok()
+                {
+                    events = Some(notices);
+                }
             }
-            revision = header_rev;
-            let (tx, notices) = watch::channel(());
-            self.window
-                .next_roost_watch(workspace_id, session_id, tx, cancel.clone())
-                .await
-                .map_err(port)?;
-            events = Some(notices);
         }
         let source = self
             .capture_with_backend(&request.query, &request.window, history_backend_kind)
@@ -431,8 +445,7 @@ impl Task<'_> {
             | Query::Bots { .. } => None,
         };
         let target_ref = target.as_deref();
-        let is_cloud_interactions =
-            self.host.is_cloud() && matches!(self.request.query, Query::Interactions { .. });
+        let is_interactions = matches!(self.request.query, Query::Interactions { .. });
         let events_suppress_meta = events.is_some()
             && target_ref.is_some()
             && !matches!(self.request.query, Query::Interactions { .. });
@@ -468,7 +481,7 @@ impl Task<'_> {
                     false
                 },
                 _ = async {
-                    if is_cloud_interactions {
+                    if is_interactions {
                         interaction_poll.tick().await;
                     } else {
                         std::future::pending::<()>().await;

@@ -1485,37 +1485,106 @@ export function useMachineFlockRowsByMachineIdsState(
               if (readLocal) markLocalLoad('loaded');
             };
 
-            const watchHandle = await dataTransport.watchMachineFlock(
-              machineId,
-              canonicalFamilies,
-              (event) => {
-                if (!isCurrent()) return;
-                switch (event.kind) {
-                  case 'snapshot':
-                  case 'replace':
-                    entriesByKey.clear();
-                    keysById.clear();
-                    for (const item of event.items) putEntry(item);
-                    publishCanonical(event.consistency === 'live');
-                    break;
-                  case 'upsert':
-                    for (const item of event.items) putEntry(item);
-                    publishCanonical(false);
-                    break;
-                  case 'remove':
-                    for (const id of event.ids) removeById(id);
-                    publishCanonical(false);
-                    break;
-                  case 'closed':
-                  case 'invalidated':
-                    if (readLocal) markLocalLoad('failed');
-                    break;
-                }
+            const canonicalRetryDelays = [250, 750, 2_000, 5_000] as const;
+            let canonicalRetryAttempt = 0;
+            let canonicalRetryTimer: ReturnType<typeof setTimeout> | null = null;
+            let activeWatchHandle: { close(): void | Promise<void> } | null = null;
+            const closeActiveWatch = () => {
+              const handle = activeWatchHandle;
+              activeWatchHandle = null;
+              if (handle) void handle.close();
+            };
+            const clearCanonicalRetry = () => {
+              if (canonicalRetryTimer !== null) {
+                clearTimeout(canonicalRetryTimer);
+                canonicalRetryTimer = null;
               }
-            );
+            };
             addCleanup(() => {
-              void watchHandle.close();
+              clearCanonicalRetry();
+              closeActiveWatch();
             });
+            const isUnauthorizedReason = (reason?: string) =>
+              typeof reason === 'string' &&
+              /\bunauthorized\b|\bforbidden\b|\boutside the window scope\b|\brevoked\b/i.test(
+                reason
+              );
+            const isPermanentOpenError = (error: unknown) => {
+              const code =
+                error && typeof error === 'object' ? (error as { code?: unknown }).code : undefined;
+              return (
+                code === 'unauthorized' ||
+                code === 'forbidden' ||
+                isCanonicalUnsupportedError(error) ||
+                (error instanceof Error && isUnauthorizedReason(error.message))
+              );
+            };
+            const scheduleCanonicalReopen = (immediate = false): void => {
+              const attempt = immediate
+                ? 0
+                : Math.min(canonicalRetryAttempt, canonicalRetryDelays.length - 1);
+              canonicalRetryAttempt += 1;
+              canonicalRetryTimer = setTimeout(() => {
+                canonicalRetryTimer = null;
+                void openCanonicalWatch().catch((error: unknown) => {
+                  if (!isCurrent()) return;
+                  if (readLocal) markLocalLoad('failed');
+                  if (!isPermanentOpenError(error)) scheduleCanonicalReopen();
+                });
+              }, canonicalRetryDelays[attempt]);
+            };
+            const openCanonicalWatch = async (): Promise<void> => {
+              if (!isCurrent()) return;
+              clearCanonicalRetry();
+              closeActiveWatch();
+              let watchClosed = false;
+              const watchHandle = await dataTransport.watchMachineFlock(
+                machineId,
+                canonicalFamilies,
+                (event) => {
+                  if (!isCurrent() || watchClosed) return;
+                  switch (event.kind) {
+                    case 'snapshot':
+                    case 'replace':
+                      canonicalRetryAttempt = 0;
+                      entriesByKey.clear();
+                      keysById.clear();
+                      for (const item of event.items) putEntry(item);
+                      publishCanonical(event.consistency === 'live');
+                      break;
+                    case 'upsert':
+                      for (const item of event.items) putEntry(item);
+                      publishCanonical(false);
+                      break;
+                    case 'remove':
+                      for (const id of event.ids) removeById(id);
+                      publishCanonical(false);
+                      break;
+                    case 'closed': {
+                      watchClosed = true;
+                      closeActiveWatch();
+                      if (isUnauthorizedReason(event.reason)) {
+                        if (readLocal) markLocalLoad('failed');
+                        break;
+                      }
+                      scheduleCanonicalReopen(event.reason === 'scope_rebound');
+                      break;
+                    }
+                    case 'invalidated':
+                      watchClosed = true;
+                      closeActiveWatch();
+                      if (readLocal) markLocalLoad('failed');
+                      break;
+                  }
+                }
+              );
+              if (!isCurrent() || watchClosed) {
+                void watchHandle.close();
+                return;
+              }
+              activeWatchHandle = watchHandle;
+            };
+            await openCanonicalWatch();
             return;
           } catch (error) {
             if (!isCurrent()) return;

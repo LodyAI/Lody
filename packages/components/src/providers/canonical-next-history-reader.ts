@@ -1104,6 +1104,7 @@ export function createCanonicalNextHistoryReader(
       rec.code === 'unauthorized' ||
       rec.code === 'forbidden' ||
       rec.code === -32006 ||
+      rec.code === -32002 ||
       isUnauthorizedReason(message)
     ) {
       return { unauthorized: true, reason: message ?? String(rec.code) };
@@ -1418,6 +1419,9 @@ export function createCanonicalNextHistoryReader(
         if (isUnauthorizedReason(event.reason)) {
           poisonScope(event.reason);
           return;
+        }
+        if (event.reason === 'scope_rebound') {
+          watchReconnectAttempts = 0;
         }
         const hadSnapshot = hasReceivedSnapshot;
         const pendingReject = rejectInitialPage;

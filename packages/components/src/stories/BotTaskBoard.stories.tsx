@@ -309,6 +309,76 @@ const treeBoard = buildBotTaskBoard({
   sendStates: {},
 });
 
+const pullRequest = (number: number, overrides: Record<string, unknown> = {}) => ({
+  url: `https://github.com/acme/web/pull/${number}`,
+  number,
+  status: 'merged',
+  ...overrides,
+});
+const reviewSessions: SessionMeta[] = [
+  sessions[0]!,
+  session('plain-merged', 60, {
+    title: '升级图表依赖到最新版本',
+    pullRequests: [pullRequest(101)],
+  } as unknown as Partial<SessionMeta>),
+  session('plain-failing', 62, {
+    title: '修复日历在窄屏上的换行',
+    pullRequests: [pullRequest(102, { status: 'open', ci: 'f' })],
+  } as unknown as Partial<SessionMeta>),
+  session('one-child', 840, { title: '梳理订单导出流程' }),
+  session('one-child-a', 960, {
+    ...openedBy('one-child'),
+    title: '核对导出字段说明',
+  }),
+  session('many', 842, { title: '接入 Acme 天气数据源' }),
+  session('many-a', 843, {
+    ...openedBy('many'),
+    title: 'Add the weather widget to the dashboard header',
+    pullRequests: [pullRequest(103)],
+  } as unknown as Partial<SessionMeta>),
+  session('many-b', 1080, {
+    ...openedBy('many'),
+    project: { kind: 'github', repoFullName: 'acme/docs', branch: 'main' },
+    title: '更新天气组件的使用文档',
+    pullRequests: [pullRequest(104)],
+  } as unknown as Partial<SessionMeta>),
+  session('many-c', 1082, { ...openedBy('many'), title: '整理天气图标素材' }),
+  session('plain-note', 1100, { title: '报表增加货币显示切换' }),
+  session('plain-prs', 1140, {
+    title: '拆分设置页的三个表单',
+    pullRequests: [1, 2, 3].map((n) =>
+      pullRequest(110 + n, { status: 'open', ci: 's', merge: 'c' })
+    ),
+  } as unknown as Partial<SessionMeta>),
+  session('plain', 2880, { title: '检查空状态文案' }),
+];
+
+/** Finished tasks with and without sub-tasks, pull requests and a source message share one layout. */
+export const ReviewMixed: Story = {
+  args: {
+    board: buildBotTaskBoard({
+      sessions: reviewSessions,
+      childSessionsByParent: buildChildSessionsByParent(reviewSessions),
+      coordinatorSessionId: coordinatorId,
+      hostedSessionIds: new Set(reviewSessions.map((item) => item.id)),
+      sessionScope: { kind: 'owner_only', ownerUserId: 'user-1' },
+      liveSessionStatuses: new Map(),
+      sendStates: {},
+    }),
+    taskContextByKey: new Map([
+      [
+        'plain-note',
+        {
+          turnId: 'turn-plain-note',
+          latestText: '货币切换已实现，支持 GBP、EUR、CNY 等币种，切换后图表同步更新。',
+        },
+      ],
+    ]),
+  },
+};
+
+export const ReviewMixedNarrow: Story = { args: ReviewMixed.args, render: Narrow.render };
+
 /** What a Worker opened stands under it, each with its own session status and acceptance. */
 export const WorkerTree: Story = {
   args: {

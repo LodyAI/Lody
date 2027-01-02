@@ -2228,8 +2228,10 @@ async fn cloud_canonical_plaintext_full_lifecycle_live_watch_fence_and_cold_rest
 struct MockCloudRemoteMachineRpc {
     pending: parking_lot::Mutex<std::collections::HashMap<String, Vec<Value>>>,
     recorded_replies: parking_lot::Mutex<Vec<(String, String, Value)>>,
+    recorded_holds: parking_lot::Mutex<Vec<(String, Value)>>,
     recorded_dispatches: parking_lot::Mutex<Vec<(String, Value)>>,
     force_reject_request_id: parking_lot::Mutex<Option<String>>,
+    force_unsupported_hold: std::sync::atomic::AtomicBool,
 }
 
 impl MockCloudRemoteMachineRpc {
@@ -2237,8 +2239,10 @@ impl MockCloudRemoteMachineRpc {
         Self {
             pending: parking_lot::Mutex::default(),
             recorded_replies: parking_lot::Mutex::default(),
+            recorded_holds: parking_lot::Mutex::default(),
             recorded_dispatches: parking_lot::Mutex::default(),
             force_reject_request_id: parking_lot::Mutex::default(),
+            force_unsupported_hold: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -2325,6 +2329,51 @@ impl lody_client::RemoteMachineRpcPort for MockCloudRemoteMachineRpc {
                     responder_device_id: machine_id.0.clone(),
                 })
             }
+            "session/hold-interaction" => {
+                // Real machines accept exactly `{ sessionId, hold }`.
+                assert_eq!(
+                    params.as_object().map(serde_json::Map::len),
+                    Some(2),
+                    "unexpected hold params: {params}"
+                );
+                if self
+                    .force_unsupported_hold
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err(lody_ports::PortError::new(
+                        lody_ports::PortErrorKind::CapabilityUnavailable,
+                        "unsupported_method",
+                    ));
+                }
+                let hold = &params["hold"];
+                let sid = params["sessionId"].as_str().unwrap_or_default().to_owned();
+                let interaction_id = hold["interactionId"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                let turn_id = hold["turnId"].as_str().unwrap_or_default().to_owned();
+                let request_id = hold["requestId"].as_str().unwrap_or_default().to_owned();
+                self.recorded_holds
+                    .lock()
+                    .push((machine_id.0.clone(), params.clone()));
+                let found = self.pending.lock().get(&sid).is_some_and(|list| {
+                    list.iter().any(|item| {
+                        item["interactionId"].as_str() == Some(interaction_id.as_str())
+                            && item["turnId"].as_str() == Some(turn_id.as_str())
+                            && item["toolCall"]["permissionRequest"]["requestId"].as_str()
+                                == Some(request_id.as_str())
+                    })
+                });
+                Ok(lody_client::RemoteFeatureRpcReply {
+                    result: json!({
+                        "type": "session/hold-interaction_response",
+                        "sessionId": sid,
+                        "interactionId": interaction_id,
+                        "disposition": if found { "held" } else { "stale" },
+                    }),
+                    responder_device_id: machine_id.0.clone(),
+                })
+            }
             "session/dispatch-turn" => {
                 self.recorded_dispatches
                     .lock()
@@ -2345,7 +2394,8 @@ impl lody_client::RemoteMachineRpcPort for MockCloudRemoteMachineRpc {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cloud_canonical_interactions_and_create_session_first_message_over_uds() {
     use lody_app_protocol::commands::{
-        CreateSessionParams, CreateSessionSource, InteractionAnswer, InteractionRespondOutcome,
+        CreateSessionParams, CreateSessionSource, InteractionAnswer, InteractionHoldOutcome,
+        InteractionHoldParams, InteractionHoldResult, InteractionRespondOutcome,
         InteractionRespondParams, InteractionRespondResult, TurnRunConfig,
     };
     use lody_app_protocol::next::{
@@ -2353,7 +2403,10 @@ async fn cloud_canonical_interactions_and_create_session_first_message_over_uds(
         PageRequest, PointQuery, PointRead, Projection, Push, Read, SendMode, SessionId, Submit,
         Target, Watch,
     };
-    use lody_app_protocol::{METHOD_INPUT_SUBMIT, METHOD_INTERACTION_RESPOND, METHOD_VIEW_CHANGED};
+    use lody_app_protocol::{
+        METHOD_INPUT_SUBMIT, METHOD_INTERACTION_HOLD, METHOD_INTERACTION_RESPOND,
+        METHOD_VIEW_CHANGED,
+    };
     use lody_client::ClientCommand;
     use lody_core::{VisibleMachineRecord, WorkspaceVisibilityFacts};
     use lody_engine::LoroEngineHub;
@@ -2857,6 +2910,97 @@ async fn cloud_canonical_interactions_and_create_session_first_message_over_uds(
         "mismatched machine_id must be rejected on plaintext cloud interaction/respond",
     );
 
+    // 2A.3b: interaction/hold resolves opaque bindingToken -> forwards exact
+    // (interactionId, turnId, requestId) to remote m_remote_a without leaking interactionId,
+    // rejects cross-machine mismatch with UNAUTHORIZED, and degrades quietly when the remote
+    // machine is an older executor without hold support.
+    let wrong_machine_hold = ui
+        .request(
+            136,
+            METHOD_INTERACTION_HOLD,
+            serde_json::to_value(InteractionHoldParams {
+                target: Target {
+                    workspace_id: ws_plain.clone(),
+                    session_id: sid_existing.clone(),
+                    machine_id: MachineId("m_remote_b".to_owned()),
+                },
+                request_id: "req-ask-2".to_owned(),
+                binding_token: ask_token.clone(),
+            })
+            .expect("wrong machine hold"),
+        )
+        .await;
+    assert_rpc_err(
+        &wrong_machine_hold,
+        error_codes::UNAUTHORIZED,
+        "unauthorized",
+        "mismatched machine_id must be rejected on plaintext cloud interaction/hold",
+    );
+
+    let hold_resp = ui
+        .request(
+            137,
+            METHOD_INTERACTION_HOLD,
+            serde_json::to_value(InteractionHoldParams {
+                target: Target {
+                    workspace_id: ws_plain.clone(),
+                    session_id: sid_existing.clone(),
+                    machine_id: MachineId("m_remote_a".to_owned()),
+                },
+                request_id: "req-ask-2".to_owned(),
+                binding_token: ask_token.clone(),
+            })
+            .expect("hold ask"),
+        )
+        .await;
+    assert!(hold_resp.get("error").is_none(), "{hold_resp}");
+    assert!(
+        !hold_resp.to_string().contains("int-ask-2"),
+        "interaction/hold response must not leak interactionId: {hold_resp}"
+    );
+    let hold_res: InteractionHoldResult =
+        serde_json::from_value(hold_resp["result"].clone()).expect("hold res");
+    assert_eq!(hold_res.request_id, "req-ask-2");
+    assert_eq!(hold_res.outcome, InteractionHoldOutcome::Held);
+    {
+        let holds = mock_rpc.recorded_holds.lock();
+        let last = holds.last().expect("hold rpc recorded");
+        assert_eq!(last.0, "m_remote_a");
+        assert_eq!(last.1["sessionId"], json!(sid_existing.0));
+        assert_eq!(last.1["hold"]["interactionId"], json!("int-ask-2"));
+        assert_eq!(last.1["hold"]["turnId"], json!("asst-turn-1"));
+        assert_eq!(last.1["hold"]["requestId"], json!("req-ask-2"));
+    }
+
+    // Old remote executor rejecting session/hold-interaction with CapabilityUnavailable
+    // degrades quietly to Outcome::Unsupported with NO JSON-RPC error.
+    mock_rpc
+        .force_unsupported_hold
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let old_exec_hold = ui
+        .request(
+            138,
+            METHOD_INTERACTION_HOLD,
+            serde_json::to_value(InteractionHoldParams {
+                target: Target {
+                    workspace_id: ws_plain.clone(),
+                    session_id: sid_existing.clone(),
+                    machine_id: MachineId("m_remote_a".to_owned()),
+                },
+                request_id: "req-ask-2".to_owned(),
+                binding_token: ask_token.clone(),
+            })
+            .expect("old exec hold"),
+        )
+        .await;
+    mock_rpc
+        .force_unsupported_hold
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(old_exec_hold.get("error").is_none(), "{old_exec_hold}");
+    let old_exec_res: InteractionHoldResult =
+        serde_json::from_value(old_exec_hold["result"].clone()).expect("old exec hold res");
+    assert_eq!(old_exec_res.outcome, InteractionHoldOutcome::Unsupported);
+
     // 2A.4: Reply to regular approval -> Accepted + forwarded to m_remote_a.
     let approve_resp = ui
         .request(
@@ -2896,7 +3040,7 @@ async fn cloud_canonical_interactions_and_create_session_first_message_over_uds(
                     machine_id: MachineId("m_remote_a".to_owned()),
                 },
                 request_id: "req-approve-1".to_owned(),
-                binding_token: approve_token,
+                binding_token: approve_token.clone(),
                 answer: InteractionAnswer::Select {
                     option_ids: vec!["allow_once".to_owned()],
                 },
@@ -2910,6 +3054,28 @@ async fn cloud_canonical_interactions_and_create_session_first_message_over_uds(
     let stale_res: InteractionRespondResult =
         serde_json::from_value(stale_resp["result"].clone()).expect("stale res");
     assert_eq!(stale_res.outcome, InteractionRespondOutcome::Stale);
+
+    // 2A.5b: Holding the already-cleared approval returns Stale quietly.
+    let stale_hold = ui
+        .request(
+            151,
+            METHOD_INTERACTION_HOLD,
+            serde_json::to_value(InteractionHoldParams {
+                target: Target {
+                    workspace_id: ws_plain.clone(),
+                    session_id: sid_existing.clone(),
+                    machine_id: MachineId("m_remote_a".to_owned()),
+                },
+                request_id: "req-approve-1".to_owned(),
+                binding_token: approve_token.clone(),
+            })
+            .expect("stale hold"),
+        )
+        .await;
+    assert!(stale_hold.get("error").is_none(), "{stale_hold}");
+    let stale_hold_res: InteractionHoldResult =
+        serde_json::from_value(stale_hold["result"].clone()).expect("stale hold res");
+    assert_eq!(stale_hold_res.outcome, InteractionHoldOutcome::Stale);
 
     // 2A.6: Reply to AskUserQuestion carrying structured _meta answers:
     // first simulate remote "rejected" disposition -> fails cleanly with InvalidRequest,
