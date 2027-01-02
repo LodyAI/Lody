@@ -1904,6 +1904,11 @@ function isWorkspaceResourceHref(href: string): boolean {
   }
 }
 
+function CodexAutomationFallback() {
+  const { t } = useTranslation();
+  return <span>{t('schedules.section.task', 'Scheduled task')}</span>;
+}
+
 const createMarkdownComponents = ({
   copyAgentFileLabel,
   openAgentFileLabel,
@@ -2176,6 +2181,7 @@ const createMarkdownComponents = ({
   source: () => null,
   picture: (props: MarkdownPictureProps) => <>{props.children}</>,
   ...({
+    'codex-automation': CodexAutomationFallback,
     'genui-inline': ({ node: hastNode }: { node?: { properties?: Record<string, unknown> } }) => {
       const renderTree = (
         item: InlineGenuiTree,
