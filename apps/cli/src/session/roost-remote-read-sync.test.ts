@@ -1164,9 +1164,13 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
 
         const hangGate = Promise.withResolvers<void>();
         server.setHeadGate(hangGate.promise);
-        await expect(
-          sync.withRoom(sessionId, async () => 'unreachable', { timeoutMs: 120 })
-        ).rejects.toBeInstanceOf(RoostCloudHistoryTransportError);
+        // A late health event from the refused reconnect can fail the first
+        // waiter with 503 before the hung reconnect's timeout settles.
+        await vi.waitFor(async () => {
+          await expect(
+            sync.withRoom(sessionId, async () => 'unreachable', { timeoutMs: 120 })
+          ).rejects.toBeInstanceOf(RoostCloudHistoryTransportError);
+        });
         server.setHeadGate(null);
         hangGate.resolve();
 
