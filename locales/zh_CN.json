@@ -11031,5 +11031,7 @@
   "sessions.messageQueue.pausedTitle": "已暂停草稿",
   "sessions.messageQueue.pausedCount": "{{count}} 条已暂停",
   "sessions.messageQueue.pausedTag": "已暂停",
-  "sessions.editPendingSendSavedToDraft": "已恢复到输入框草稿，关闭当前提示后即可编辑。"
+  "sessions.editPendingSendSavedToDraft": "已恢复到输入框草稿，关闭当前提示后即可编辑。",
+  "extensions.feedbackTriage.title": "反馈审阅",
+  "extensions.feedbackTriage.cardDescription": "面向 Agent 分析后的 GitHub Issue、PR 与用户反馈的左右滑卡片审阅台，支持注入 MCP 工具生成卡片及自定义派发动作。"
 }

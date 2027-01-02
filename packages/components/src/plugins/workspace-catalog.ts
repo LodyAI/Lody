@@ -132,7 +132,7 @@ export async function readPluginCatalog(
         : {}),
       workflowPrompts: row.workflowPrompts,
       async reserveSession(ref, input, signal) {
-        if (!row.clientDigest || ref.workspaceId !== workspaceId || ref.machineId !== target)
+        if (ref.workspaceId !== workspaceId || ref.machineId !== target)
           throw Error('Plugin create forbidden');
         const result = await request(
           target,
@@ -140,7 +140,7 @@ export async function readPluginCatalog(
             method: 'plugin/session-create',
             params: {
               pluginId,
-              clientDigest: row.clientDigest,
+              ...(row.clientDigest ? { clientDigest: row.clientDigest } : {}),
               target: ref,
               scope: 'projectId' in ref ? 'project' : 'machine',
               input: { ...input, skillIds: input.skillIds?.slice() },

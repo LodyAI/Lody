@@ -11206,5 +11206,7 @@
   "sessions.messageQueue.pausedTitle": "Приостановленные черновики",
   "sessions.messageQueue.pausedCount": "Приостановлено: {{count}}",
   "sessions.messageQueue.pausedTag": "Пауза",
-  "sessions.editPendingSendSavedToDraft": "Восстановлено в черновик поля ввода. Появится после закрытия запроса."
+  "sessions.editPendingSendSavedToDraft": "Восстановлено в черновик поля ввода. Появится после закрытия запроса.",
+  "extensions.feedbackTriage.title": "Разбор отзывов",
+  "extensions.feedbackTriage.cardDescription": "Колода карточек со свайпами для разбора GitHub Issues, PR и отзывов пользователей после анализа агентом, со встроенными MCP-инструментами и настраиваемыми действиями."
 }

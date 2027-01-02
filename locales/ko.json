@@ -11036,5 +11036,7 @@
   "sessions.messageQueue.pausedTitle": "일시 중지된 초안",
   "sessions.messageQueue.pausedCount": "{{count}}개 일시 중지됨",
   "sessions.messageQueue.pausedTag": "일시 중지됨",
-  "sessions.editPendingSendSavedToDraft": "입력창 초안으로 복원했습니다. 현재 프롬프트를 닫으면 표시됩니다."
+  "sessions.editPendingSendSavedToDraft": "입력창 초안으로 복원했습니다. 현재 프롬프트를 닫으면 표시됩니다.",
+  "extensions.feedbackTriage.title": "피드백 트리아지",
+  "extensions.feedbackTriage.cardDescription": "Agent가 분석한 GitHub 이슈, PR, 사용자 피드백을 스와이프로 검토하는 트리아지 덱. MCP 도구 주입과 사용자 지정 Agent 액션을 지원합니다."
 }

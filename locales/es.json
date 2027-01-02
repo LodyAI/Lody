@@ -11038,5 +11038,7 @@
   "sessions.messageQueue.pausedTitle": "Borradores en pausa",
   "sessions.messageQueue.pausedCount": "{{count}} en pausa",
   "sessions.messageQueue.pausedTag": "En pausa",
-  "sessions.editPendingSendSavedToDraft": "Restaurado al borrador del editor. Aparecerá al cerrar el aviso."
+  "sessions.editPendingSendSavedToDraft": "Restaurado al borrador del editor. Aparecerá al cerrar el aviso.",
+  "extensions.feedbackTriage.title": "Triaje de comentarios",
+  "extensions.feedbackTriage.cardDescription": "Mazo deslizable para revisar issues de GitHub, PRs y comentarios de usuarios analizados por agentes, con herramientas MCP inyectadas y acciones personalizables."
 }
