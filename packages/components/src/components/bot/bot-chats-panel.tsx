@@ -1321,8 +1321,8 @@ export function BotChatsSidebar({
                 <span>
                   {id === 'pin'
                     ? pinned
-                      ? t('sidebar.personalDevin.unpinFromTop', 'Unpin from top')
-                      : t('sidebar.personalDevin.pin', 'Pin to top')
+                      ? t('chats.unpinFromTop', 'Unpin from top')
+                      : t('chats.pinToTop', 'Pin to top')
                     : id === 'rename'
                       ? t('chats.rename', 'Rename')
                       : id === 'mark_read'
@@ -1551,7 +1551,7 @@ export function BotChatsSidebar({
             <section {...stylex.props(styles.group)}>
               <div {...stylex.props(styles.groupHeader)}>
                 <h4 {...stylex.props(styles.groupLabel)}>
-                  {t('sidebar.personalDevin.personalSection', 'Your Bots')}
+                  {t('chats.personalSection', 'Your Bots')}
                 </h4>
               </div>
               <ul {...stylex.props(styles.list)}>
@@ -1565,7 +1565,7 @@ export function BotChatsSidebar({
             <section {...stylex.props(styles.group)}>
               <div {...stylex.props(styles.groupHeader)}>
                 <h4 {...stylex.props(styles.groupLabel)}>
-                  {t('sidebar.personalDevin.teamSection', "Team's Bots")}
+                  {t('chats.teamSection', "Team's Bots")}
                 </h4>
               </div>
               <ul {...stylex.props(styles.list)}>
