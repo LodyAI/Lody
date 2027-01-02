@@ -1056,7 +1056,7 @@ export function applyHumanInboxAction(
     'secret actions require BotInboxService'
   );
   const prGateAllowed =
-    existing.kind === 'pr_gate' &&
+    (existing.kind === 'pr_gate' || existing.subject?.kind === 'pr') &&
     (action.kind === 'dismiss' || action.kind === 'snooze' || action.kind === 'unsnooze');
   const secretAllowed =
     existing.kind === 'secret' &&

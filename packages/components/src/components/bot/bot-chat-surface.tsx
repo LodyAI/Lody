@@ -223,6 +223,12 @@ interface BotChatSurfaceProps {
   headerRightXstyle?: stylex.StyleXStyles;
   /** Render the frameless Electron drag strip across the single top row. */
   showWindowDragStrip?: boolean;
+  /** Channel view (`rows`) mode: top-to-bottom Slack-like message rows without the centered floating Bot avatar header. */
+  channelView?: boolean;
+  /** Suppress the floating 52px Bot avatar identity header (e.g. mobile or Channel view breadcrumb header). */
+  hideIdentityHeader?: boolean;
+  /** Optional custom empty state (e.g. `BotChatEmptyChannelView` for empty custom channels). */
+  customEmptyState?: React.ReactNode;
 }
 
 const styles = stylex.create({
@@ -384,6 +390,9 @@ export const BotChatSurface = memo(
       headerLeftXstyle,
       headerRightXstyle,
       showWindowDragStrip = false,
+      channelView = false,
+      hideIdentityHeader = false,
+      customEmptyState,
     },
     ref
   ) {
@@ -1541,8 +1550,8 @@ export const BotChatSurface = memo(
                 headerRightSlot={headerRightSlot}
                 headerLeftXstyle={headerLeftXstyle}
                 headerRightXstyle={headerRightXstyle}
-                showWindowDragStrip={showWindowDragStrip}
-                hideIdentityHeader={isMobile}
+                showWindowDragStrip={showWindowDragStrip && !hideIdentityHeader}
+                hideIdentityHeader={isMobile || hideIdentityHeader}
                 onOpenBotSettings={onOpenBotSettings}
                 onExpandedChange={handleDeckExpandedChange}
                 onScrimWheel={(deltaX, deltaY) => streamRef.current?.scrollBy(deltaX, deltaY)}
@@ -1571,7 +1580,7 @@ export const BotChatSurface = memo(
                 deckState.expanded && !deckState.peeking && styles.messageAreaBlurred
               )}
               style={
-                bot && !isMobile
+                bot && !isMobile && !hideIdentityHeader
                   ? ({ '--conversation-top-inset': '96px' } as React.CSSProperties)
                   : undefined
               }
@@ -1595,14 +1604,16 @@ export const BotChatSurface = memo(
                         sessionId={session.id}
                         items={streamItems}
                         initialWindowReady={initialWindowReady}
-                        showSenderIdentity={isMultiMember}
+                        showSenderIdentity={isMultiMember || channelView}
+                        messageLayout={channelView ? 'rows' : 'bubbles'}
                         isVisible={isVisible}
                         unreadEntry={unreadEntry}
                         xstyle={styles.stream}
                         emptyState={
-                          botProfile ? (
+                          customEmptyState ??
+                          (botProfile ? (
                             <BotConversationEmptyState profile={botProfile} />
-                          ) : undefined
+                          ) : undefined)
                         }
                         trailingContent={pendingMessages.trailingContent}
                         localUserMessages={pendingMessages.localUserMessages}

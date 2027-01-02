@@ -655,7 +655,8 @@ export class BotInboxService {
     const pinnedHeadSha = existing.subject?.headSha?.trim();
     const pinnedBase = existing.subject?.base?.trim();
     const coord = prUrl ? parseGitHubPrCoordinate(prUrl) : null;
-    if (!coord || !pinnedHeadSha || !pinnedBase) {
+    const requirePinnedBase = existing.kind === 'pr_gate';
+    if (!coord || !pinnedHeadSha || (requirePinnedBase && !pinnedBase)) {
       return response(sessionId, {
         ok: false,
         error: 'Merge card is missing pinned PR head commit or base branch',
@@ -793,7 +794,7 @@ export class BotInboxService {
       return response(sessionId, { ok: false, error: note });
     }
 
-    if (live.headSha !== pinnedHeadSha || live.baseRef !== pinnedBase) {
+    if (live.headSha !== pinnedHeadSha || (pinnedBase && live.baseRef !== pinnedBase)) {
       const note =
         'Pull request head or base branch changed after this card was created; ask for merge approval again.';
       await upsertBotInboxCardInRepo(
@@ -1107,7 +1108,7 @@ export class BotInboxService {
       return await this.handleSecretAction(sessionId, existing, action);
     }
     if (action.kind === 'approve_merge') {
-      if (existing.kind !== 'pr_gate') {
+      if (existing.kind !== 'pr_gate' && existing.subject?.kind !== 'pr') {
         return response(sessionId, {
           ok: false,
           error: 'approve_merge is only valid for PR merge gate cards',

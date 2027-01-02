@@ -5,9 +5,12 @@ import {
   canDirectChatWorkspaceBot,
   canManageWorkspaceBot,
   canReadWorkspaceBot,
+  canRenameBotChat,
   DEFAULT_BOT_NAME,
+  formatBotChatDisplayTitle,
   getSessionRoomId,
   isLodyMemoryBinding,
+  parseBotAnchorId,
   parseBrowserAddress,
   type BotId,
   type BotReplyRef,
@@ -23,8 +26,21 @@ import { Spinner } from '@lody/ui/spinner';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { useRouter } from '@tanstack/react-router';
-import { useAtomValue, useSetAtom } from 'jotai';
-import { Brain, Lock, Menu, PanelRight, ShieldCheck, SquareArrowOutUpRight } from 'lucide-react';
+import { useAtom, useAtomValue, useSetAtom } from 'jotai';
+import {
+  Brain,
+  ChevronRight,
+  Hash,
+  Inbox,
+  Kanban,
+  Lock,
+  Menu,
+  MessageSquare,
+  PanelRight,
+  Settings,
+  ShieldCheck,
+  SquareArrowOutUpRight,
+} from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
@@ -132,11 +148,25 @@ import {
 import { getBotThreadPanelTabId, parseBotThreadPanelTabId } from './bot-thread-model';
 import { ConnectedBotThreadPanel } from './bot-thread-panel';
 import { BotConnectorsPanel } from './bot-triggers-panel';
-import { BotSessionTopBar } from './lody-bot-icon';
+import { BotSessionTopBar, BotSidebarAvatar } from './lody-bot-icon';
 import { SessionFileContentView } from '@/components/sessions/session-file-content-view';
 import { BotTaskBoard } from './bot-task-board';
 import { SpecialistBotDialog } from './specialist-bot-dialog';
-import { useBotChats } from './use-bot-chats';
+import {
+  BotChatAvatarStack,
+  BotChatEmptyChannelView,
+  type BotChatMemberInfo,
+} from './bot-chats-panel';
+import {
+  botActiveThreadAtom,
+  botChannelTabByChatIdAtom,
+  botChatSettingsRequestAtom,
+  botChatThreadsByChatIdAtom,
+  botOpenThreadRequestAtom,
+  useBotChats,
+  type BotChatThreadSummary,
+} from './use-bot-chats';
+import { getTextContentFromMessageItems } from './bot-stream-model';
 
 const styles = stylex.create({
   rootFill: {
@@ -258,6 +288,173 @@ const styles = stylex.create({
     display: 'inline-flex',
     alignItems: 'center',
     gap: space[1],
+  },
+  channelShell: {
+    display: 'flex',
+    flexDirection: 'column',
+    height: '100%',
+    width: '100%',
+    minHeight: 0,
+    minWidth: 0,
+    backgroundColor: colors.background,
+  },
+  channelHeader: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
+    minHeight: 44,
+    paddingInline: space[3],
+    flexShrink: 0,
+  },
+  channelBreadcrumb: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 4,
+    minWidth: 0,
+    flex: 1,
+    overflow: 'hidden',
+  },
+  channelCrumbBtn: {
+    appearance: 'none',
+    borderWidth: 0,
+    backgroundColor: 'transparent',
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 6,
+    height: 28,
+    paddingInline: 8,
+    borderRadius: radius.small,
+    cursor: 'pointer',
+    fontFamily: 'inherit',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: colors.label,
+    minWidth: 0,
+    maxWidth: 220,
+    ':hover': {
+      backgroundColor: colors.secondaryBackground,
+    },
+  },
+  channelCrumbStrong: {
+    fontWeight: 500,
+  },
+  channelCrumbText: {
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    minWidth: 0,
+  },
+  channelCrumbSep: {
+    color: colors.tertiaryLabel,
+    flexShrink: 0,
+  },
+  channelHeaderRight: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space[1.5],
+    flexShrink: 0,
+  },
+  channelNeedsYouPill: {
+    appearance: 'none',
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    backgroundColor: colors.secondaryBackground,
+    color: colors.label,
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 6,
+    height: 26,
+    paddingInline: 10,
+    borderRadius: radius.full,
+    cursor: 'pointer',
+    fontFamily: 'inherit',
+    fontSize: text.captionSize,
+    fontWeight: 500,
+    ':hover': {
+      backgroundColor: colors.elevatedBackground,
+    },
+  },
+  channelNeedsYouDot: {
+    width: 7,
+    height: 7,
+    borderRadius: radius.full,
+    backgroundColor: colors.warning,
+    flexShrink: 0,
+  },
+  channelBotSettingsBtn: {
+    appearance: 'none',
+    borderWidth: 0,
+    backgroundColor: 'transparent',
+    position: 'relative',
+    width: 28,
+    height: 28,
+    borderRadius: radius.small,
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    cursor: 'pointer',
+    ':hover': {
+      backgroundColor: colors.secondaryBackground,
+    },
+  },
+  channelBotGearBadge: {
+    position: 'absolute',
+    right: 1,
+    bottom: 1,
+    width: 13,
+    height: 13,
+    borderRadius: radius.full,
+    backgroundColor: colors.background,
+    color: colors.secondaryLabel,
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  channelTabsBar: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[2],
+    paddingInline: space[3],
+    borderBottomWidth: 1,
+    borderBottomStyle: 'solid',
+    borderBottomColor: colors.separator,
+    flexShrink: 0,
+  },
+  channelTabBtn: {
+    appearance: 'none',
+    borderWidth: 0,
+    borderBottomWidth: 2,
+    borderBottomStyle: 'solid',
+    borderBottomColor: 'transparent',
+    backgroundColor: 'transparent',
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 6,
+    paddingBlock: 8,
+    paddingInline: 8,
+    marginBottom: -1,
+    cursor: 'pointer',
+    fontFamily: 'inherit',
+    fontSize: text.footnoteSize,
+    fontWeight: 500,
+    color: colors.secondaryLabel,
+    ':hover': {
+      color: colors.label,
+    },
+  },
+  channelTabBtnActive: {
+    color: colors.label,
+    borderBottomColor: colors.label,
+  },
+  channelBody: {
+    position: 'relative',
+    flex: 1,
+    minHeight: 0,
+    minWidth: 0,
+    display: 'flex',
+    flexDirection: 'column',
   },
 });
 
@@ -408,14 +605,31 @@ export function BotDetail({ botId, chatId }: BotDetailProps) {
   const botChatsState = useBotChats({
     currentUserId,
     botsById,
-    enabled: Boolean(chatId && bot),
+    enabled: Boolean(bot),
   });
+  const isChannelView = botChatsState.layout === 'rows';
+  const [channelTabByChatId, setChannelTabByChatId] = useAtom(botChannelTabByChatIdAtom);
+  const setThreadsByChatId = useSetAtom(botChatThreadsByChatIdAtom);
+  const setActiveThreadAtom = useSetAtom(botActiveThreadAtom);
+  const [openThreadRequest, setOpenThreadRequest] = useAtom(botOpenThreadRequestAtom);
+  const setChatSettingsRequest = useSetAtom(botChatSettingsRequestAtom);
   const activeGroupChat = useMemo(
     () =>
       chatId && bot
         ? (botChatsState.chats.find((c) => c.chatId === chatId && c.botId === bot.id) ?? null)
         : null,
     [bot, botChatsState.chats, chatId]
+  );
+  const effectiveChatId = activeGroupChat ? activeGroupChat.chatId : bot ? `main:${bot.id}` : '';
+  const channelActiveTab = effectiveChatId
+    ? (channelTabByChatId[effectiveChatId] ?? 'chat')
+    : 'chat';
+  const setChannelActiveTab = useCallback(
+    (next: 'chat' | 'tasks') => {
+      if (!effectiveChatId) return;
+      setChannelTabByChatId((prev) => ({ ...prev, [effectiveChatId]: next }));
+    },
+    [effectiveChatId, setChannelTabByChatId]
   );
   const canAccessActiveGroupChat = Boolean(
     activeGroupChat && bot && canAccessBotChat(activeGroupChat, bot, currentUserId)
@@ -547,6 +761,82 @@ export function BotDetail({ botId, chatId }: BotDetailProps) {
     : null;
   const activeThreadRootId = parseBotThreadPanelTabId(activePanelTabId);
   const activeViewerTab = viewerTabs.find((tab) => tab.id === activePanelTabId) ?? null;
+
+  // Publish live reply threads for this chat/channel so the Channel View sidebar
+  // displays real folded thread trees under `# Main chat` and custom `# channels`.
+  useEffect(() => {
+    if (!effectiveChatId || !threadHostState) return;
+    const { threadIndex, conversationView } = threadHostState;
+    const summaries: BotChatThreadSummary[] = [];
+    for (const [rootId, turnIds] of threadIndex.turnIdsByRootId.entries()) {
+      const parsed = parseBotAnchorId(rootId);
+      let label = '';
+      if (parsed && parsed.kind !== 'inbox_card' && conversationView) {
+        const rootIdx = conversationView.indexOf(parsed.turnId);
+        const rootTurn = rootIdx >= 0 ? conversationView.turn(rootIdx) : undefined;
+        if (rootTurn?.items) {
+          if (parsed.kind === 'bot_bubble') {
+            const bubble = rootTurn.items.find(
+              (item) => item.type === 'bot_message' && item.id === parsed.bubbleId
+            );
+            if (bubble && bubble.type === 'bot_message') {
+              label = bubble.body.trim();
+            }
+          }
+          if (!label) {
+            label = getTextContentFromMessageItems(rootTurn.items).trim();
+          }
+        }
+      }
+      let lastActivityTs = 0;
+      if (conversationView) {
+        for (const tid of turnIds) {
+          const idx = conversationView.indexOf(tid);
+          const turn = idx >= 0 ? conversationView.turn(idx) : undefined;
+          const parsedTs = turn?.timestamp ? Date.parse(turn.timestamp) : 0;
+          if (Number.isFinite(parsedTs) && parsedTs > lastActivityTs) {
+            lastActivityTs = parsedTs;
+          }
+        }
+      }
+      const cleanLabel = label.replace(/\s+/gu, ' ').slice(0, 64);
+      summaries.push({
+        id: rootId,
+        label: cleanLabel || t('chats.thread', 'Thread'),
+        ...(lastActivityTs > 0 ? { lastActivityTs } : {}),
+      });
+    }
+    summaries.sort((a, b) => (b.lastActivityTs ?? 0) - (a.lastActivityTs ?? 0));
+    setThreadsByChatId((prev) => {
+      const next = new Map(prev);
+      next.set(effectiveChatId, summaries);
+      return next;
+    });
+  }, [effectiveChatId, setThreadsByChatId, t, threadHostState]);
+
+  useEffect(() => {
+    setActiveThreadAtom(
+      effectiveChatId && isPanelOpen && activeThreadRootId
+        ? { chatId: effectiveChatId, threadRootId: activeThreadRootId }
+        : null
+    );
+    return () => setActiveThreadAtom(null);
+  }, [activeThreadRootId, effectiveChatId, isPanelOpen, setActiveThreadAtom]);
+
+  useEffect(() => {
+    if (!openThreadRequest || !effectiveChatId) return;
+    if (openThreadRequest.chatId !== effectiveChatId) return;
+    updatePanel((state) =>
+      openBotPanelThread(state, openThreadRequest.threadRootId, openThreadRequest.label)
+    );
+    revealOverlay();
+    setOpenThreadRequest(null);
+  }, [effectiveChatId, openThreadRequest, revealOverlay, setOpenThreadRequest, updatePanel]);
+
+  useEffect(() => {
+    if (!effectiveChatId) return;
+    botChatsState.markChatRead(effectiveChatId, activeGroupChat?.updatedAt);
+  }, [activeGroupChat?.updatedAt, botChatsState.markChatRead, effectiveChatId]);
 
   const getChildChatRef = useCallback(
     (childSessionId: string) => childChatRefsMap.current.get(childSessionId) ?? null,
@@ -1130,6 +1420,50 @@ export function BotDetail({ botId, chatId }: BotDetailProps) {
   }
 
   const botName = bot.name ?? activeSession.title?.trim() ?? DEFAULT_BOT_NAME;
+  const openBotSettings = isOwner
+    ? () => {
+        if (bot.kind === 'specialist') {
+          setSpecialistSettingsOpen(true);
+          return;
+        }
+        openSettings('bot');
+      }
+    : undefined;
+
+  const activeBotInboxCards = Object.values(inboxCards).filter(
+    (c) => c.botId === bot.id && c.status === 'active'
+  );
+
+  const channelDisplayName = activeGroupChat
+    ? formatBotChatDisplayTitle({
+        chat: activeGroupChat,
+        botName,
+        currentUserId: currentUserId ?? '',
+        resolveMemberName: (id) => resolveWorkspaceMemberDisplayName(members, id) || id,
+        mode: 'rows',
+        labels: {
+          mainChat: t('chats.mainChat', 'Main chat'),
+          untitled: t('chats.untitled', 'Untitled channel'),
+        },
+      })
+    : t('chats.mainChat', 'Main chat');
+
+  const channelOtherMembers: BotChatMemberInfo[] = activeGroupChat
+    ? activeGroupChat.memberUserIds
+        .filter((id) => id !== currentUserId)
+        .map((id) => {
+          const m = members.find((candidate) => candidate.userId === id);
+          return {
+            userId: id,
+            name: resolveWorkspaceMemberDisplayName(members, id) || id,
+            avatarUrl: m?.image ?? null,
+          };
+        })
+    : [];
+
+  const activeThreadTab = activeThreadRootId
+    ? (openedThreadTabs.find((tab) => tab.threadRootId === activeThreadRootId) ?? null)
+    : null;
 
   const panelToggleLabel = isPanelOpen
     ? t('sessions.sidebar.hide', 'Hide sidebar')
@@ -1149,21 +1483,11 @@ export function BotDetail({ botId, chatId }: BotDetailProps) {
 
   const mobileTopBar = isMobile ? (
     <BotSessionTopBar
-      botName={botName}
+      botName={isChannelView ? `# ${channelDisplayName}` : botName}
       avatarUrl={botAvatarUrl}
       ownerLabel={sharedOwnerLabel}
       machineName={sessionMachine?.name ?? null}
-      onIdentityClick={
-        isOwner
-          ? () => {
-              if (bot.kind === 'specialist') {
-                setSpecialistSettingsOpen(true);
-                return;
-              }
-              openSettings('bot');
-            }
-          : undefined
-      }
+      onIdentityClick={openBotSettings}
       identityTitle={
         isOwner
           ? bot.kind === 'specialist'
@@ -1185,23 +1509,38 @@ export function BotDetail({ botId, chatId }: BotDetailProps) {
     />
   ) : null;
 
-  const chatSurface = (
+  const channelEmptyState =
+    isChannelView && activeGroupChat && !activeGroupChat.mainChatOf ? (
+      <BotChatEmptyChannelView
+        botName={botName}
+        botAvatarUrl={botAvatarUrl}
+        otherMembers={channelOtherMembers}
+        channelName={channelDisplayName}
+        canRename={canRenameBotChat(activeGroupChat, bot, currentUserId)}
+        onRename={() =>
+          setChatSettingsRequest({
+            chatId: activeGroupChat.chatId,
+            rename: true,
+            nonce: Date.now(),
+          })
+        }
+        onOpenSettings={() =>
+          setChatSettingsRequest({
+            chatId: activeGroupChat.chatId,
+            rename: false,
+            nonce: Date.now(),
+          })
+        }
+      />
+    ) : undefined;
+
+  const rawChatSurface = (
     <BotChatSurface
       ref={botChatRef}
       session={activeSession}
       bot={bot}
       botAvatarUrl={botAvatarUrl}
-      onOpenBotSettings={
-        isOwner
-          ? () => {
-              if (bot.kind === 'specialist') {
-                setSpecialistSettingsOpen(true);
-                return;
-              }
-              openSettings('bot');
-            }
-          : undefined
-      }
+      onOpenBotSettings={openBotSettings}
       isVisible={true}
       syncEnabled={true}
       replyDraft={replyDraft}
@@ -1216,9 +1555,12 @@ export function BotDetail({ botId, chatId }: BotDetailProps) {
       onThreadHostStateChange={setThreadHostState}
       toolbarContainer={isMobile ? toolbarContainer : null}
       toolbarEndSlot={isMobile ? panelToggleButton : null}
-      headerLeftSlot={!isMobile ? leftSlot : null}
+      channelView={isChannelView}
+      hideIdentityHeader={isMobile || isChannelView}
+      customEmptyState={channelEmptyState}
+      headerLeftSlot={!isMobile && !isChannelView ? leftSlot : null}
       headerLeftXstyle={
-        !isMobile
+        !isMobile && !isChannelView
           ? [
               isLeftSidebarHidden && hasMacOSTitlebarInset && styles.topBarMacInset,
               macTrafficLightRowPadStyle,
@@ -1226,9 +1568,9 @@ export function BotDetail({ botId, chatId }: BotDetailProps) {
             ]
           : undefined
       }
-      headerRightSlot={!isMobile && !isPanelOpen ? panelToggleButton : null}
+      headerRightSlot={!isMobile && !isChannelView && !isPanelOpen ? panelToggleButton : null}
       headerRightXstyle={
-        !isMobile
+        !isMobile && !isChannelView
           ? [
               macTrafficLightRowPadStyle,
               windowsCaptionRowPadStyle,
@@ -1236,9 +1578,207 @@ export function BotDetail({ botId, chatId }: BotDetailProps) {
             ]
           : undefined
       }
-      showWindowDragStrip={!isMobile}
+      showWindowDragStrip={!isMobile && !isChannelView}
     />
   );
+
+  const chatSurface =
+    isChannelView && !isMobile ? (
+      <div {...stylex.props(styles.channelShell)} data-bot-channel-view="">
+        <header
+          data-bot-channel-header=""
+          {...stylex.props(
+            styles.channelHeader,
+            headerStyle,
+            isLeftSidebarHidden && hasMacOSTitlebarInset && styles.topBarMacInset,
+            !isPanelOpen && windowsCaptionPadStyle
+          )}
+        >
+          <div {...stylex.props(styles.channelBreadcrumb)}>
+            {leftSlot}
+            <button
+              type="button"
+              onClick={openBotSettings}
+              disabled={!openBotSettings}
+              {...stylex.props(styles.channelCrumbBtn)}
+            >
+              <BotSidebarAvatar avatarUrl={botAvatarUrl} active size={16} />
+              <span {...stylex.props(styles.channelCrumbText)}>{botName}</span>
+            </button>
+            <ChevronRight size={13} aria-hidden="true" {...stylex.props(styles.channelCrumbSep)} />
+            <button
+              type="button"
+              onClick={() => {
+                if (activeThreadRootId && isPanelOpen) {
+                  updatePanel((state) => ({ ...state, open: false }));
+                  return;
+                }
+                if (activeGroupChat) {
+                  setChatSettingsRequest({
+                    chatId: activeGroupChat.chatId,
+                    rename: false,
+                    nonce: Date.now(),
+                  });
+                } else {
+                  openBotSettings?.();
+                }
+              }}
+              {...stylex.props(styles.channelCrumbBtn, styles.channelCrumbStrong)}
+            >
+              <Hash size={14} aria-hidden="true" style={{ flexShrink: 0 }} />
+              <span {...stylex.props(styles.channelCrumbText)}>{channelDisplayName}</span>
+            </button>
+            {activeThreadRootId && isPanelOpen ? (
+              <>
+                <ChevronRight
+                  size={13}
+                  aria-hidden="true"
+                  {...stylex.props(styles.channelCrumbSep)}
+                />
+                <span {...stylex.props(styles.channelCrumbBtn)}>
+                  <span {...stylex.props(styles.channelCrumbText)}>
+                    {activeThreadTab?.previewHint?.trim() || t('chats.thread', 'Thread')}
+                  </span>
+                </span>
+              </>
+            ) : null}
+          </div>
+
+          <div {...stylex.props(styles.channelHeaderRight)}>
+            {activeBotInboxCards.length > 0 ? (
+              <button
+                type="button"
+                data-bot-channel-needs-you=""
+                onClick={() =>
+                  setDeckSelection({
+                    botId: bot.id,
+                    bucket: 'active',
+                    cardId: activeBotInboxCards[0]!.id,
+                  })
+                }
+                {...stylex.props(styles.channelNeedsYouPill)}
+              >
+                <span aria-hidden="true" {...stylex.props(styles.channelNeedsYouDot)} />
+                <Inbox size={12} aria-hidden="true" />
+                <span>
+                  {activeBotInboxCards.length === 1
+                    ? t('inbox.bot.needYouOne', '1 needs you')
+                    : t('inbox.bot.needYouMany', '{{count}} need you', {
+                        count: activeBotInboxCards.length,
+                      })}
+                </span>
+              </button>
+            ) : null}
+
+            {activeGroupChat && channelOtherMembers.length > 0 ? (
+              <button
+                type="button"
+                aria-label={t('chats.settings_channels', 'Channel settings')}
+                onClick={() =>
+                  setChatSettingsRequest({
+                    chatId: activeGroupChat.chatId,
+                    rename: false,
+                    nonce: Date.now(),
+                  })
+                }
+                {...stylex.props(styles.channelBotSettingsBtn)}
+              >
+                <BotChatAvatarStack
+                  botAvatarUrl={botAvatarUrl}
+                  otherMembers={channelOtherMembers}
+                  size={22}
+                />
+              </button>
+            ) : null}
+
+            {openBotSettings ? (
+              <button
+                type="button"
+                aria-label={t('chats.botSettings', '{{botName}} settings', { botName })}
+                title={t('chats.botSettings', '{{botName}} settings', { botName })}
+                onClick={openBotSettings}
+                {...stylex.props(styles.channelBotSettingsBtn)}
+              >
+                <BotSidebarAvatar avatarUrl={botAvatarUrl} active size={16} />
+                <span aria-hidden="true" {...stylex.props(styles.channelBotGearBadge)}>
+                  <Settings size={9} aria-hidden="true" />
+                </span>
+              </button>
+            ) : null}
+
+            {!isPanelOpen ? panelToggleButton : null}
+          </div>
+        </header>
+
+        <nav
+          aria-label={t('chats.channelTabs', 'Channel views')}
+          data-bot-channel-tabs=""
+          {...stylex.props(styles.channelTabsBar)}
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={channelActiveTab === 'chat'}
+            data-bot-channel-tab="chat"
+            onClick={() => setChannelActiveTab('chat')}
+            {...stylex.props(
+              styles.channelTabBtn,
+              channelActiveTab === 'chat' && styles.channelTabBtnActive
+            )}
+          >
+            <MessageSquare size={14} aria-hidden="true" />
+            <span>{t('chats.chatTab', 'Chat')}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={channelActiveTab === 'tasks'}
+            data-bot-channel-tab="tasks"
+            onClick={() => setChannelActiveTab('tasks')}
+            {...stylex.props(
+              styles.channelTabBtn,
+              channelActiveTab === 'tasks' && styles.channelTabBtnActive
+            )}
+          >
+            <Kanban size={14} aria-hidden="true" />
+            <span>{t('chats.tasksTab', 'Tasks')}</span>
+          </button>
+        </nav>
+
+        <div {...stylex.props(styles.channelBody)}>
+          <div
+            {...stylex.props(styles.absoluteFill, channelActiveTab !== 'chat' && styles.hidden)}
+            aria-hidden={channelActiveTab !== 'chat'}
+          >
+            {rawChatSurface}
+          </div>
+          {channelActiveTab === 'tasks' ? (
+            <div {...stylex.props(styles.absoluteFill)}>
+              <BotTaskBoard
+                coordinatorSessionId={activeSession.id}
+                conversationView={threadHostState?.conversationView ?? null}
+                onOpenSession={handleOpenPanelSession}
+                onOpenPr={(ownerId, pr) => {
+                  handleOpenOwnedPrTab(ownerId as SessionId, pr);
+                }}
+                onJumpToMessage={(turnId) => {
+                  setChannelActiveTab('chat');
+                  requestAnimationFrame(() => botChatRef.current?.scrollToMessage(turnId));
+                }}
+                onSendCoordinatorPrompt={handleSendTaskCardPrompt}
+                onPrefillCoordinatorPrompt={(prompt) => {
+                  setChannelActiveTab('chat');
+                  handlePrefillTaskCardPrompt(prompt);
+                }}
+                hideTitle
+              />
+            </div>
+          ) : null}
+        </div>
+      </div>
+    ) : (
+      rawChatSurface
+    );
 
   const renderPanelContent = (visible: boolean) => (
     <>

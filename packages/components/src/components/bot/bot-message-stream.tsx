@@ -755,6 +755,19 @@ const styles = stylex.create({
   statusWarning: {
     color: colors.warning,
   },
+  channelUserRow: {
+    flexDirection: 'row',
+    justifyContent: 'flex-start',
+    alignItems: 'flex-start',
+    gap: 10,
+  },
+  channelUserStack: {
+    alignItems: 'flex-start',
+  },
+  channelUserRowEnd: {
+    flexDirection: 'row-reverse',
+    justifyContent: 'flex-end',
+  },
 });
 
 export function BotTriggerWakeBanner({
@@ -1304,6 +1317,7 @@ export const BotUserMessageRow = memo(function BotUserMessageRow({
   sessionId,
   user,
   showSenderIdentity = false,
+  messageLayout = 'bubbles',
   conversationFontSize = DEFAULT_CONVERSATION_FONT_SIZE,
   onNavigateSession,
 }: {
@@ -1311,6 +1325,7 @@ export const BotUserMessageRow = memo(function BotUserMessageRow({
   sessionId: SessionId;
   user?: SessionChatUser;
   showSenderIdentity?: boolean;
+  messageLayout?: 'bubbles' | 'rows';
   conversationFontSize?: ConversationFontSize;
   onNavigateSession?: (target: SessionNavigationTarget) => void;
 }) {
@@ -1426,20 +1441,25 @@ export const BotUserMessageRow = memo(function BotUserMessageRow({
     </Tooltip.Provider>
   );
 
+  const isChannelRow = messageLayout === 'rows';
+  const effectiveShowSender = showSenderIdentity || isChannelRow;
+
   return (
     <div
       {...stylex.props(
         conversationSurface.userRow,
         isMobile && conversationSurface.mobileUserRow,
+        isChannelRow && styles.channelUserRow,
         !isMobile && [desktopBubbleTheme, styles.bubbleProse]
       )}
       data-coordinator-anchor-id={userAnchorId}
+      data-bot-message-layout={messageLayout}
     >
       <UserMessageAuthorSlot
         author={message.author}
         user={resolvedUser}
         isMobile={isMobile}
-        showSenderIdentity={showSenderIdentity}
+        showSenderIdentity={effectiveShowSender}
         onNavigateSession={onNavigateSession}
       />
       <div
@@ -1447,7 +1467,8 @@ export const BotUserMessageRow = memo(function BotUserMessageRow({
         {...stylex.props(
           stylex.defaultMarker(),
           conversationSurface.userStack,
-          isMobile && conversationSurface.mobileUserStack
+          isMobile && conversationSurface.mobileUserStack,
+          isChannelRow && styles.channelUserStack
         )}
       >
         <div {...stylex.props(conversationSurface.metadata)} data-testid="user-message-metadata">
@@ -1455,7 +1476,7 @@ export const BotUserMessageRow = memo(function BotUserMessageRow({
             author={message.author}
             sessionId={sessionId}
             user={resolvedUser}
-            showSenderIdentity={showSenderIdentity}
+            showSenderIdentity={effectiveShowSender}
             isMobile={isMobile}
             onNavigateSession={onNavigateSession}
           />
@@ -1477,7 +1498,7 @@ export const BotUserMessageRow = memo(function BotUserMessageRow({
           </span>
         </div>
 
-        <div {...stylex.props(styles.userRowEnd)}>
+        <div {...stylex.props(styles.userRowEnd, isChannelRow && styles.channelUserRowEnd)}>
           {!isMobile ? <div {...stylex.props(styles.userCopySlot)}>{copyButton}</div> : null}
           <div {...stylex.props(styles.userBubbleStack)}>
             {userReplyTo?.target.kind === 'inbox_card' ? (
@@ -1808,6 +1829,7 @@ interface BotMessageStreamProps {
   trailingContent?: ReactNode;
   emptyState?: ReactNode;
   showSenderIdentity?: boolean;
+  messageLayout?: 'bubbles' | 'rows';
   agentActivityLabel?: string | null;
   agentActivityTone?: AgentActivityTone;
   conversationFontSize?: ConversationFontSize;
@@ -1838,6 +1860,7 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
       trailingContent,
       emptyState,
       showSenderIdentity = false,
+      messageLayout = 'bubbles',
       agentActivityLabel = null,
       agentActivityTone = 'primary',
       conversationFontSize = DEFAULT_CONVERSATION_FONT_SIZE,
@@ -1963,6 +1986,18 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
     ]);
 
     const defaultWorkingLabel = t('bot.coordinator.defaultStatus', 'Looking into it…');
+    const backgroundWorkingLabel = t(
+      'bot.coordinator.workingInBackground',
+      'Working in the background'
+    );
+    const activeChildCount = useMemo(() => {
+      if (coordinator?.activeThreadRootId || !coordinator?.tasks) return 0;
+      let count = 0;
+      for (const task of coordinator.tasks.values()) {
+        if (task.isWorking && !task.isIgnored) count += 1;
+      }
+      return count;
+    }, [coordinator?.activeThreadRootId, coordinator?.tasks]);
     const activeCoordinatorStatus = useMemo(
       () =>
         resolveActiveBotStatus({
@@ -1971,8 +2006,18 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
           agentActivityLabel,
           agentActivityTone,
           defaultWorkingLabel,
+          activeChildCount,
+          backgroundWorkingLabel,
         }),
-      [agentActivityLabel, agentActivityTone, defaultWorkingLabel, items, localUserMessages?.length]
+      [
+        activeChildCount,
+        agentActivityLabel,
+        agentActivityTone,
+        backgroundWorkingLabel,
+        defaultWorkingLabel,
+        items,
+        localUserMessages?.length,
+      ]
     );
 
     // Returning to an unread Bot IM conversation (e.g. from a notification or Needs-You toast)
@@ -2266,6 +2311,7 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
                     message={msg}
                     sessionId={sessionId}
                     showSenderIdentity={showSenderIdentity}
+                    messageLayout={messageLayout}
                     conversationFontSize={conversationFontSize}
                     onNavigateSession={onNavigateSession}
                   />

@@ -9,8 +9,8 @@ import {
   type BotId,
   type WorkspaceBot,
 } from '@lody/shared';
-import { useAtom, useAtomValue } from 'jotai';
-import { Check, ChevronDown, ChevronRight, Flag, Hash, MoreHorizontal, Plus } from 'lucide-react';
+import { useAtom, useAtomValue, useSetAtom } from 'jotai';
+import { ChevronDown, ChevronRight, Flag, Hash, MoreHorizontal, Plus, Rows3 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { v4 as uuid } from 'uuid';
@@ -31,9 +31,15 @@ import {
   BotChatCreateDialog,
   BotChatSettingsDialog,
   BotChatsSidebar,
+  MenuSwitch,
   type BotChatMemberInfo,
 } from './bot-chats-panel';
-import { buildBotChatSharePath, findExistingBotChatForCreate } from './bot-chats-model';
+import {
+  buildBotChatSharePath,
+  computeAttentionBotChatIds,
+  computeUnreadBotChatIds,
+  findExistingBotChatForCreate,
+} from './bot-chats-model';
 import {
   BotNavigationList,
   type BotNavigationConversation,
@@ -42,7 +48,13 @@ import {
 import { botNeedsYouDeckSelectionAtom } from './bot-needs-you-deck';
 import { resolveBotAgentConfig } from './bot-run-config';
 import { createBotSession } from './bot-session-lifecycle';
-import { useBotChats } from './use-bot-chats';
+import {
+  botActiveThreadAtom,
+  botChatSettingsRequestAtom,
+  botChatThreadsByChatIdAtom,
+  botOpenThreadRequestAtom,
+  useBotChats,
+} from './use-bot-chats';
 
 const styles = stylex.create({
   root: {
@@ -544,8 +556,6 @@ function BotSidebarContextSections({
   );
 }
 
-const EMPTY_SET: ReadonlySet<string> = new Set();
-
 /**
  * Unified Bot sidebar host replacing the bare `BotNavigationList` mount in `loro-app-sidebar.tsx`.
  * Preserves the existing 10-dot orbit ring, Team Bots, `+ New Specialist Bot`, and Today drag rows
@@ -590,6 +600,11 @@ export function BotChatsHost({
   const { createSession } = useSessionActions();
   const { copyTextToClipboard } = useWindowClipboard();
   const { primaryBot, specialistBots, sharedBots, avatarsByBotId } = useWorkspaceBotsCatalog();
+  const { cards: inboxCards } = useBotInboxCards({ enabled: true });
+  const threadsByChatId = useAtomValue(botChatThreadsByChatIdAtom);
+  const activeThread = useAtomValue(botActiveThreadAtom);
+  const setOpenThreadRequest = useSetAtom(botOpenThreadRequestAtom);
+  const [settingsRequest, setSettingsRequest] = useAtom(botChatSettingsRequestAtom);
 
   const allBots = useMemo(
     () => [...(primaryBot ? [primaryBot] : []), ...specialistBots, ...sharedBots],
@@ -676,6 +691,38 @@ export function BotChatsHost({
     chatId: string | null;
     rename?: boolean;
   }>({ open: false, chatId: null });
+
+  const isChannelView = botChats.layout === 'rows';
+  const hasGroupChats = botChats.chats.length > 0;
+  const effectiveSelectedChatId =
+    selectedChatId ?? (selectedBotId ? `main:${selectedBotId}` : null);
+
+  useEffect(() => {
+    if (!settingsRequest) return;
+    setSettingsState({
+      open: true,
+      chatId: settingsRequest.chatId,
+      rename: settingsRequest.rename,
+    });
+    setSettingsRequest(null);
+  }, [setSettingsRequest, settingsRequest]);
+
+  const unreadChatIds = useMemo(
+    () => computeUnreadBotChatIds(combinedChats, botChats.readAtByChatId),
+    [botChats.readAtByChatId, combinedChats]
+  );
+  const attentionChatIds = useMemo(
+    () => computeAttentionBotChatIds(combinedChats, inboxCards),
+    [combinedChats, inboxCards]
+  );
+
+  useEffect(() => {
+    if (!effectiveSelectedChatId) return;
+    const current = combinedChats.find((c) => c.chatId === effectiveSelectedChatId);
+    if (current) {
+      botChats.markChatRead(current.chatId, current.updatedAt);
+    }
+  }, [botChats.markChatRead, combinedChats, effectiveSelectedChatId]);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -765,13 +812,27 @@ export function BotChatsHost({
     (chatId: string) => {
       const chat = combinedChats.find((c) => c.chatId === chatId);
       if (!chat) return;
+      botChats.markChatRead(chat.chatId, chat.updatedAt);
       if (chat.mainChatOf) {
         onSelectBot(chat.botId);
         return;
       }
       onSelectChat(chat.botId, chat.chatId);
     },
-    [combinedChats, onSelectBot, onSelectChat]
+    [botChats, combinedChats, onSelectBot, onSelectChat]
+  );
+
+  const handleSelectThread = useCallback(
+    (chatId: string, threadRootId: string, label?: string) => {
+      handleSelectChat(chatId);
+      setOpenThreadRequest({
+        chatId,
+        threadRootId,
+        ...(label ? { label } : {}),
+        nonce: Date.now(),
+      });
+    },
+    [handleSelectChat, setOpenThreadRequest]
   );
 
   const handleCopyLink = useCallback(
@@ -786,6 +847,21 @@ export function BotChatsHost({
     [combinedChats, copyTextToClipboard, t, workspaceSlug]
   );
 
+  const handleCopyThreadLink = useCallback(
+    (chatId: string, threadRootId: string) => {
+      const chat = combinedChats.find((c) => c.chatId === chatId);
+      if (!chat || !workspaceSlug) return;
+      const basePath = buildBotChatSharePath(workspaceSlug, chat);
+      if (!basePath) return;
+      const sep = basePath.includes('?') ? '&' : '?';
+      void copyTextToClipboard(
+        getAppShareUrl(`${basePath}${sep}thread=${encodeURIComponent(threadRootId)}`)
+      );
+      toast.success(t('common.copied', 'Copied link'));
+    },
+    [combinedChats, copyTextToClipboard, t, workspaceSlug]
+  );
+
   const settingsChat = settingsState.chatId
     ? (combinedChats.find((c) => c.chatId === settingsState.chatId) ?? null)
     : null;
@@ -795,10 +871,6 @@ export function BotChatsHost({
     ? eligibleMembers.filter((m) => !settingsChat.memberUserIds.includes(m.userId))
     : [];
 
-  const isChannelView = botChats.layout === 'rows';
-  const hasGroupChats = botChats.chats.length > 0;
-  const effectiveSelectedChatId =
-    selectedChatId ?? (selectedBotId ? `main:${selectedBotId}` : null);
   const allNavItems = useMemo(
     () =>
       [primary, ...personal, ...team].filter((item): item is BotNavigationItem => Boolean(item)),
@@ -820,7 +892,7 @@ export function BotChatsHost({
             {isChannelView ? t('chats.title', 'Channels') : t('bot.navigation.title', 'Bots')}
           </span>
           <div {...stylex.props(styles.barActions)}>
-            {ownedBots.length > 0 ? (
+            {ownedBots.length > 0 && (!isChannelView || combinedChats.length === 0) ? (
               <button
                 type="button"
                 title={
@@ -862,7 +934,21 @@ export function BotChatsHost({
                 >
                   <Hash size={13} aria-hidden="true" />
                   <span style={{ flex: 1 }}>{t('sidebar.channelView', 'Channel view')}</span>
-                  {isChannelView ? <Check size={13} aria-hidden="true" /> : null}
+                  <MenuSwitch checked={isChannelView} />
+                </button>
+                <button
+                  type="button"
+                  role="menuitemcheckbox"
+                  aria-checked={botChats.compactView}
+                  onClick={() => {
+                    setMenuOpen(false);
+                    botChats.setCompactView(!botChats.compactView);
+                  }}
+                  {...stylex.props(styles.menuItem)}
+                >
+                  <Rows3 size={13} aria-hidden="true" />
+                  <span style={{ flex: 1 }}>{t('sidebar.compactView', 'Compact view')}</span>
+                  <MenuSwitch checked={botChats.compactView} />
                 </button>
               </div>
             ) : null}
@@ -873,19 +959,30 @@ export function BotChatsHost({
       {isChannelView ? (
         <BotChatsSidebar
           layout="rows"
+          compact={botChats.compactView}
+          hideHeader
           chats={combinedChats}
           botsById={botsById}
           botAvatarsById={botAvatarUrlsById}
           currentUserId={currentUserId}
           selectedChatId={effectiveSelectedChatId}
+          openThreadId={
+            activeThread && activeThread.chatId === effectiveSelectedChatId
+              ? activeThread.threadRootId
+              : null
+          }
           pinnedChatIds={botChats.pinnedChatIds}
-          unreadChatIds={EMPTY_SET}
-          attentionChatIds={EMPTY_SET}
+          unreadChatIds={unreadChatIds}
+          attentionChatIds={attentionChatIds}
+          threadsByChatId={threadsByChatId}
           resolveMember={resolveMember}
           onToggleLayout={handleToggleLayout}
+          onToggleCompact={botChats.setCompactView}
           onSelectChat={handleSelectChat}
+          onSelectThread={handleSelectThread}
+          onCopyThreadLink={handleCopyThreadLink}
           onTogglePin={botChats.togglePin}
-          onMarkRead={() => {}}
+          onMarkRead={(id) => botChats.markChatRead(id)}
           onCopyLink={handleCopyLink}
           onOpenCreate={(botId, botFixed) =>
             setCreateState({ open: true, defaultBotId: botId ?? ownedBots[0]?.id, botFixed })
@@ -931,19 +1028,22 @@ export function BotChatsHost({
               <div {...stylex.props(styles.divider)} />
               <BotChatsSidebar
                 layout="bubbles"
+                compact={botChats.compactView}
+                hideHeader
                 chats={botChats.chats}
                 botsById={botsById}
                 botAvatarsById={botAvatarUrlsById}
                 currentUserId={currentUserId}
                 selectedChatId={selectedChatId}
                 pinnedChatIds={botChats.pinnedChatIds}
-                unreadChatIds={EMPTY_SET}
-                attentionChatIds={EMPTY_SET}
+                unreadChatIds={unreadChatIds}
+                attentionChatIds={attentionChatIds}
                 resolveMember={resolveMember}
                 onToggleLayout={handleToggleLayout}
+                onToggleCompact={botChats.setCompactView}
                 onSelectChat={handleSelectChat}
                 onTogglePin={botChats.togglePin}
-                onMarkRead={() => {}}
+                onMarkRead={(id) => botChats.markChatRead(id)}
                 onCopyLink={handleCopyLink}
                 onOpenCreate={(botId, botFixed) =>
                   setCreateState({
@@ -996,6 +1096,7 @@ export function BotChatsHost({
           onOpenChange={(open) => setSettingsState((prev) => ({ ...prev, open }))}
           chat={settingsChat}
           bot={settingsBot}
+          botAvatarUrl={settingsBot ? botAvatarUrlsById.get(settingsBot.id) : null}
           currentUserId={currentUserId}
           members={settingsMembers}
           addableMembers={settingsAddable}
@@ -1008,6 +1109,7 @@ export function BotChatsHost({
           })}
           isChannelView={isChannelView}
           initiallyEditingName={settingsState.rename}
+          onOpenBotSettings={(id) => onEditBot(id)}
           onRename={async (nextTitle) => {
             if (settingsChat.chatId.startsWith('main:')) return;
             await botChats.renameChat(settingsChat, nextTitle);

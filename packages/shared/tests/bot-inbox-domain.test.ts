@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildPermissionSubjectRef,
+  buildPrSubjectRef,
   isGenericInboxSettleAllowed,
+  isPrGateHumanActionAllowed,
   parseBotInboxDomainRef,
   parsePermissionSubjectRef,
 } from '../src/bot-inbox-domain';
@@ -25,5 +27,20 @@ describe('Bot Inbox domain refs', () => {
       false
     );
     expect(isGenericInboxSettleAllowed({ kind: 'decision' })).toBe(true);
+
+    const autoPrCard = {
+      kind: 'freeform' as const,
+      subjectRef: buildPrSubjectRef('sess_child', 'https://github.com/LodyAI/Lody/pull/442'),
+      subject: {
+        kind: 'pr' as const,
+        url: 'https://github.com/LodyAI/Lody/pull/442',
+        headSha: '6feda94b',
+      },
+    };
+    expect(isGenericInboxSettleAllowed(autoPrCard)).toBe(false);
+    expect(isPrGateHumanActionAllowed(autoPrCard, 'approve_merge')).toBe(true);
+    expect(isPrGateHumanActionAllowed(autoPrCard, 'dismiss')).toBe(true);
+    expect(isPrGateHumanActionAllowed(autoPrCard, 'snooze')).toBe(true);
+    expect(isPrGateHumanActionAllowed(autoPrCard, 'resolve')).toBe(false);
   });
 });

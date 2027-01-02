@@ -610,15 +610,16 @@ export function resolveActiveBotStatus({
   agentActivityLabel,
   agentActivityTone = 'primary',
   defaultWorkingLabel,
-  botTurnState,
-  defaultBlockedLabel,
-  sleepingLabel,
+  activeChildCount = 0,
+  backgroundWorkingLabel,
 }: {
   items: readonly ChatStreamItem[];
   localUserMessagesCount?: number;
   agentActivityLabel?: string | null;
   agentActivityTone?: AgentActivityTone;
   defaultWorkingLabel: string;
+  activeChildCount?: number;
+  backgroundWorkingLabel?: string;
   botTurnState?: {
     readonly turnState?: 'working' | 'blocked' | 'sleeping';
     readonly userActionRequired?: string;
@@ -626,11 +627,19 @@ export function resolveActiveBotStatus({
   defaultBlockedLabel?: string;
   sleepingLabel?: string;
 }): ActiveBotStatus | null {
+  const backgroundFallback: ActiveBotStatus | null =
+    activeChildCount > 0
+      ? {
+          label: backgroundWorkingLabel || 'Working in the background',
+          tone: 'primary',
+        }
+      : null;
+
   if (agentActivityTone === 'warning' && agentActivityLabel) {
     return { label: agentActivityLabel, tone: 'warning' };
   }
   if (!agentActivityLabel) {
-    return null;
+    return backgroundFallback;
   }
   if (localUserMessagesCount > 0) {
     return { label: defaultWorkingLabel, tone: agentActivityTone };
@@ -667,7 +676,7 @@ export function resolveActiveBotStatus({
 
   if (!unfinishedAssistant) {
     if (sawFinishedAssistant && !sawWakeAfterFinishedAssistant) {
-      return null;
+      return backgroundFallback;
     }
     return { label: defaultWorkingLabel, tone: agentActivityTone };
   }
@@ -697,5 +706,5 @@ export function resolveActiveBotStatus({
   if (!hasVisibleCoordinatorMessage) {
     return { label: defaultWorkingLabel, tone: agentActivityTone };
   }
-  return null;
+  return backgroundFallback;
 }

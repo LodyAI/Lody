@@ -1032,6 +1032,7 @@ function DeckPrSubjectCard({
   machineId,
   onOpenPr,
   onFixConflicts,
+  onLivePrStatusChange,
 }: {
   item: BotInboxCardDoc;
   prUrl: string;
@@ -1042,6 +1043,7 @@ function DeckPrSubjectCard({
     pr: Pick<SessionPullRequestView, 'repoFullName' | 'number' | 'url'>
   ) => boolean | void;
   onFixConflicts?: (prUrl: string, title?: string) => void;
+  onLivePrStatusChange?: (cardId: string, state: 'open' | 'merged' | 'closed' | 'draft') => void;
 }) {
   const { t } = useTranslation();
   const prMeta = useMemo(() => parsePrRepoAndNumber(prUrl), [prUrl]);
@@ -1062,7 +1064,23 @@ function DeckPrSubjectCard({
 
   const livePr = details.data?.pullRequest ?? null;
   const checkRuns = details.data?.checkRuns;
-  const hasConflict = livePr?.mergeable === false || livePr?.mergeableState === 'dirty';
+  const livePrLifecycle: 'open' | 'merged' | 'closed' | 'draft' | null = livePr
+    ? livePr.merged
+      ? 'merged'
+      : livePr.state === 'closed'
+        ? 'closed'
+        : livePr.draft
+          ? 'draft'
+          : 'open'
+    : null;
+  useEffect(() => {
+    if (livePrLifecycle) {
+      onLivePrStatusChange?.(item.id, livePrLifecycle);
+    }
+  }, [item.id, livePrLifecycle, onLivePrStatusChange]);
+  const hasConflict =
+    livePrLifecycle === 'open' &&
+    (livePr?.mergeable === false || livePr?.mergeableState === 'dirty');
   const passedChecks = checkRuns
     ? checkRuns.runs.filter(
         (r) =>
@@ -1112,13 +1130,15 @@ function DeckPrSubjectCard({
           {livePr?.baseRef || item.subject?.base ? (
             <span>{`→ ${livePr?.baseRef || item.subject!.base}`}</span>
           ) : null}
-          {!hasConflict && item.subject?.actions?.includes('approve_pr') ? (
-            <span {...stylex.props(styles.effortBadge)}>
-              {t('inbox.bot.approvePr', 'Approve PR')}
+          {livePrLifecycle === 'merged' ? (
+            <span {...stylex.props(styles.ciOk)}>
+              <CheckCircle2 size={12} aria-hidden="true" />
+              <span>{t('inbox.bot.prMerged', 'Merged')}</span>
             </span>
-          ) : null}
-          {!hasConflict && item.subject?.actions?.includes('merge') ? (
-            <span {...stylex.props(styles.effortBadge)}>{t('inbox.bot.mergePr', 'Merge PR')}</span>
+          ) : livePrLifecycle === 'closed' ? (
+            <span {...stylex.props(styles.effortBadge)}>{t('inbox.bot.prClosed', 'Closed')}</span>
+          ) : livePrLifecycle === 'draft' ? (
+            <span {...stylex.props(styles.effortBadge)}>{t('inbox.bot.prDraft', 'Draft')}</span>
           ) : null}
           {!livePr && item.subject?.lineCount !== undefined ? (
             <span>
@@ -1301,6 +1321,17 @@ export function BotNeedsYouDeck({
   const [holdPeeking, setHoldPeeking] = useState(false);
   const [decisionSelection, setDecisionSelection] = useState<Record<string, string>>({});
   const [mergeMethodByCard, setMergeMethodByCard] = useState<Record<string, GitHubMergeMethod>>({});
+  const [livePrStateByCard, setLivePrStateByCard] = useState<
+    Record<string, 'open' | 'merged' | 'closed' | 'draft'>
+  >({});
+  const handleLivePrStatusChange = useCallback(
+    (cardId: string, state: 'open' | 'merged' | 'closed' | 'draft') => {
+      setLivePrStateByCard((prev) =>
+        prev[cardId] === state ? prev : { ...prev, [cardId]: state }
+      );
+    },
+    []
+  );
   const [secretInputByCard, setSecretInputByCard] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -1547,8 +1578,11 @@ export function BotNeedsYouDeck({
   const isDeferred = activeBucket === 'held' || activeBucket === 'snoozed';
   const isResolvedBucket = activeBucket === 'resolved';
   const genericSettleAllowed = item ? isGenericInboxSettleAllowed(item) : false;
-  const isPrGate = item?.kind === 'pr_gate';
-  const canDeferOrDismiss = genericSettleAllowed || isPrGate;
+  const isPrCard = Boolean(
+    item && (item.kind === 'pr_gate' || (item.subject?.kind === 'pr' && item.subject.url))
+  );
+  const livePrLifecycle = item ? livePrStateByCard[item.id] : undefined;
+  const canDeferOrDismiss = genericSettleAllowed || isPrCard;
   const activeMergeMethod: GitHubMergeMethod = item
     ? (mergeMethodByCard[item.id] ?? item.subject?.mergeMethod ?? 'squash')
     : 'squash';
@@ -1995,6 +2029,7 @@ export function BotNeedsYouDeck({
                       prUrl={prUrl}
                       workspaceId={workspaceId}
                       machineId={machineId}
+                      onLivePrStatusChange={handleLivePrStatusChange}
                       onOpenPr={
                         onOpenPr
                           ? (ownerId, pr) => {
@@ -2480,6 +2515,7 @@ export function BotNeedsYouDeck({
                 ) : null}
 
                 {activeBucket === 'active' &&
+                !isPrCard &&
                 (item.kind === 'freeform' ||
                   item.kind === 'review_ready' ||
                   item.kind === 'handoff' ||
@@ -2546,8 +2582,8 @@ export function BotNeedsYouDeck({
                   </button>
                 ) : null}
 
-                {activeBucket === 'active' && isPrGate && prUrl ? (
-                  <div {...stylex.props(styles.primarySplitPill)}>
+                {activeBucket === 'active' && isPrCard && prUrl ? (
+                  livePrLifecycle === 'merged' ? (
                     <button
                       ref={primaryRef}
                       type="button"
@@ -2559,39 +2595,73 @@ export function BotNeedsYouDeck({
                           mergeMethod: activeMergeMethod,
                         })
                       }
-                      {...stylex.props(styles.primarySplitMain)}
+                      {...stylex.props(styles.primaryPill)}
                     >
-                      {busy
-                        ? t('inbox.bot.mergingPr', 'Merging…')
-                        : mergeMethodLabel(activeMergeMethod)}
+                      {t('inbox.bot.markMergedDone', 'Mark resolved (merged)')}
                     </button>
-                    <Menu.Root>
-                      <Menu.Trigger
-                        render={
-                          <button
-                            type="button"
-                            disabled={busy}
-                            aria-label={t('inbox.bot.chooseMergeMethod', 'Choose merge method')}
-                            {...stylex.props(styles.primarySplitCaret)}
-                          />
+                  ) : livePrLifecycle === 'closed' ? (
+                    <button
+                      ref={primaryRef}
+                      type="button"
+                      disabled={busy}
+                      onClick={() =>
+                        void runAction(item, {
+                          kind: 'dismiss',
+                          cardId: item.id,
+                          reason: 'Pull request is closed on GitHub.',
+                        })
+                      }
+                      {...stylex.props(styles.primaryPill)}
+                    >
+                      {t('inbox.bot.dismiss', 'Dismiss')}
+                    </button>
+                  ) : (
+                    <div {...stylex.props(styles.primarySplitPill)}>
+                      <button
+                        ref={primaryRef}
+                        type="button"
+                        disabled={busy || livePrLifecycle === 'draft'}
+                        onClick={() =>
+                          void runAction(item, {
+                            kind: 'approve_merge',
+                            cardId: item.id,
+                            mergeMethod: activeMergeMethod,
+                          })
                         }
+                        {...stylex.props(styles.primarySplitMain)}
                       >
-                        <ChevronDown size={13} aria-hidden="true" />
-                      </Menu.Trigger>
-                      <Menu.Content align="end">
-                        {(['squash', 'merge', 'rebase'] as const).map((method) => (
-                          <Menu.Item
-                            key={method}
-                            onClick={() =>
-                              setMergeMethodByCard((prev) => ({ ...prev, [item.id]: method }))
-                            }
-                          >
-                            {mergeMethodLabel(method)}
-                          </Menu.Item>
-                        ))}
-                      </Menu.Content>
-                    </Menu.Root>
-                  </div>
+                        {busy
+                          ? t('inbox.bot.mergingPr', 'Merging…')
+                          : mergeMethodLabel(activeMergeMethod)}
+                      </button>
+                      <Menu.Root>
+                        <Menu.Trigger
+                          render={
+                            <button
+                              type="button"
+                              disabled={busy || livePrLifecycle === 'draft'}
+                              aria-label={t('inbox.bot.chooseMergeMethod', 'Choose merge method')}
+                              {...stylex.props(styles.primarySplitCaret)}
+                            />
+                          }
+                        >
+                          <ChevronDown size={13} aria-hidden="true" />
+                        </Menu.Trigger>
+                        <Menu.Content align="end">
+                          {(['squash', 'merge', 'rebase'] as const).map((method) => (
+                            <Menu.Item
+                              key={method}
+                              onClick={() =>
+                                setMergeMethodByCard((prev) => ({ ...prev, [item.id]: method }))
+                              }
+                            >
+                              {mergeMethodLabel(method)}
+                            </Menu.Item>
+                          ))}
+                        </Menu.Content>
+                      </Menu.Root>
+                    </div>
+                  )
                 ) : null}
 
                 {(isDeferred || isResolvedBucket) && prUrl ? (

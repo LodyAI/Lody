@@ -403,6 +403,22 @@ describe('bot-stream-model', () => {
         sleepingLabel: 'Sleeping',
       })
     ).toBeNull();
+    // DevinBot `isSidekickWorking`: when the Bot finishes its turn but live child
+    // sessions are still running, show primary (blue) working dots — never warning/orange.
+    expect(
+      resolve([userTurn, finishedTurn], {
+        agentActivityLabel: null,
+        activeChildCount: 2,
+        backgroundWorkingLabel: 'Working in the background',
+      })
+    ).toEqual({ label: 'Working in the background', tone: 'primary' });
+    expect(
+      resolve([userTurn, finishedTurn], {
+        agentActivityLabel: defaultWorkingLabel,
+        activeChildCount: 1,
+        backgroundWorkingLabel: 'Working in the background',
+      })
+    ).toEqual({ label: 'Working in the background', tone: 'primary' });
   });
 
   it('hides bot_message bubbles and cards superseded by replaces', () => {
