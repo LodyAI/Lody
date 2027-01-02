@@ -36,7 +36,7 @@ const scriptedAcpBin =
 const COMPOSER_SELECTOR = '#chat-prompt, [data-keyboard-nav="composer"]'
 const RUST_LOG_FILTER =
   process.env.LODY_RECOVERY_RUST_LOG?.trim() ||
-  'warn,lody_app_server::router_dispatch=debug,lody_app_server::next=debug,lody_client::desktop_workspace=debug,lody_client::roost_index_client=debug,lody_engine::session_loro::roost=debug,lody_runtime::loro_session_runner=debug,lody_runtime::kernel_action_exec=debug,lody_runtime::acp_resume_handover=debug'
+  'warn,lody_app_server::router_dispatch=debug,lody_app_server::next=debug,lody_client::desktop_workspace=debug,lody_client::roost_index_client=debug,lody_engine::session_loro::roost=debug,lody_runtime::loro_session_runner=debug,lody_runtime::kernel_action_exec=debug,lody_runtime::acp_resume_handover=debug,lody_agent::session=debug'
 
 test.setTimeout(300000)
 
