@@ -467,6 +467,7 @@ export class BotInboxService {
       userId: this.deps.userId,
       prompt: promptLines.join('\n'),
       operationId,
+      author: { v: 1, kind: 'system' },
       enqueueSessionCheck: this.deps.enqueueSessionCheck,
     });
     await patchSessionBotMarkerFresh(this.deps.manager, targetSessionId, (current) =>

@@ -3387,6 +3387,7 @@ export class MessageHandler {
       await this.botDomainCards.syncPrObservations({
         sessionId: candidate.id,
         botId,
+        sessionTitle: candidate.title,
         observations,
       });
     }
@@ -3612,13 +3613,19 @@ export class MessageHandler {
         authoredInputBlocks: args.authoredInputBlocks,
       }),
     ]);
-    const { replyContextHeader, botMentionsHeader, groupChatContextHeader, turnGuidanceHeader } =
-      botPromptHeaders;
+    const {
+      replyContextHeader,
+      botMentionsHeader,
+      groupChatContextHeader,
+      openInboxCardsHeader,
+      turnGuidanceHeader,
+    } = botPromptHeaders;
     const prefixParts = [
       ...(senderHeader ? [senderHeader] : []),
       ...(groupChatContextHeader ? [groupChatContextHeader] : []),
       ...(replyContextHeader ? [replyContextHeader] : []),
       ...(botMentionsHeader ? [botMentionsHeader] : []),
+      ...(openInboxCardsHeader ? [openInboxCardsHeader] : []),
       ...commentRefTexts,
       ...visualAnnotationRefTexts,
     ];

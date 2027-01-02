@@ -5,6 +5,7 @@ import {
   readSessionBotId,
   verifyWorkspaceBot,
   type MachineId,
+  type MessageAuthor,
   type SessionId,
   type SessionInputBlock,
   type SessionMeta,
@@ -35,6 +36,7 @@ export interface EnqueueBotSessionTurnOptions {
   readonly attachments?: readonly SessionInputAttachment[];
   readonly operationId: string;
   readonly userTurnId?: string;
+  readonly author?: MessageAuthor;
   readonly now?: number;
   readonly historyWindow?: number;
   readonly historySource?: {
@@ -193,6 +195,7 @@ export async function enqueueBotSessionTurn(
     editingStartedAt: undefined,
     project: meta.project,
     acpSessionConfig,
+    ...(options.author ? { author: options.author } : {}),
     e2eeIntent,
   });
   options.onEnqueued?.();

@@ -6,6 +6,7 @@ import {
   extractLinkedSessionIdsFromText,
   formatBotAnchorId,
   isBotCardStaleFromChildActivity,
+  isHiddenBotSyntheticWakePrompt,
   isHumanOrLegacyMessageAuthor,
   matchUserMessageToOpenBotCards,
   normalizeBotActionResolutions,
@@ -550,7 +551,8 @@ export function buildSupersededBotCardKeys(args: {
       if (
         parseBotWatchdogWakePrompt(userText) ||
         parseBotCollabResultWakePrompt(userText) ||
-        parseBotTriggerWakePrompt(userText)
+        parseBotTriggerWakePrompt(userText) ||
+        isHiddenBotSyntheticWakePrompt(userText)
       ) {
         continue;
       }

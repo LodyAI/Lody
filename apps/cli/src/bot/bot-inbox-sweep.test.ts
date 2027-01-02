@@ -130,7 +130,10 @@ describe('BotInboxSweep', () => {
     expect(result.woken).toBe(1);
     const doc = await h.manager.getOrCreateSessionDoc(sessionId);
     const queue = (await doc.getDocState())?.mq ?? [];
-    expect(queue[0]).toMatchObject({ operationId: 'botInboxSnooze:due:2000' });
+    expect(queue[0]).toMatchObject({
+      operationId: 'botInboxSnooze:due:2000',
+      author: { v: 1, kind: 'system' },
+    });
     await sweep.stop();
   });
 
@@ -269,6 +272,13 @@ describe('BotInboxSweep', () => {
     const watches = await readBotChildWatchesFromRepo(h.repo, workspaceId, botId);
     expect(watches[childId]?.status).toBe('notified');
 
+    const doc = await h.manager.getOrCreateSessionDoc(sessionId);
+    const queue = (await doc.getDocState())?.mq ?? [];
+    expect(queue.length).toBeGreaterThanOrEqual(3);
+    for (const entry of queue) {
+      expect(entry.author).toEqual({ v: 1, kind: 'system' });
+    }
+
     // Second immediate scan does NOT double-fire child watch or promise wake.
     const second = await sweep.scanOnce(11_000);
     expect(second.childWatchesWoken).toBe(0);
@@ -388,6 +398,69 @@ describe('BotInboxSweep', () => {
     expect(second.childWatchesWoken).toBe(0);
     watches = await readBotChildWatchesFromRepo(h.repo, workspaceId, botId);
     expect(watches[childId]?.status).toBe('armed');
+    await sweep.stop();
+  });
+
+  it('suppresses duplicate child-watch wake when the parent already ran after a direct child settled', async () => {
+    const h = await harness();
+    const botId = 'bot:primary:ws-sweep:alice' as BotId;
+    const { flock } = await h.repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+    const bot: WorkspaceBot = {
+      v: WORKSPACE_BOT_VERSION,
+      id: botId,
+      kind: 'primary',
+      ownerUserId: 'alice',
+      visibility: 'private',
+      name: 'Alice Bot',
+      activeSessionId: sessionId,
+      machineId,
+      createdAt: 100,
+      updatedAt: 100,
+      revision: 1,
+    };
+    writeWorkspaceBotToFlock(flock, bot);
+
+    await h.repo.upsertDocMeta(getSessionRoomId(sessionId), {
+      ...h.meta,
+      lastMessageAt: 5_000,
+    } as never);
+
+    const childId = 'sess-direct-child' as SessionId;
+    await h.repo.upsertDocMeta(getSessionRoomId(childId), {
+      ...h.meta,
+      id: childId,
+      title: 'Fix Windows EBUSY',
+      bot: undefined,
+      openedBySessionId: sessionId,
+      status: { type: 'idle' },
+      latestUserMsgId: 'u-1',
+      lastHandledUserMsgId: 'u-1',
+      lastMessageAt: 4_000,
+    } as never);
+    await upsertBotChildWatchInRepo(h.repo, workspaceId, botId, childId, () =>
+      createBotChildWatchDoc({
+        childSessionId: childId,
+        parentSessionId: sessionId,
+        botId,
+        ownerUserId: 'alice',
+        now: 1_000,
+      })
+    );
+
+    const sweep = new BotInboxSweep({
+      workspaceId,
+      machineId,
+      userId: 'alice',
+      manager: h.manager,
+      logger: silentLogger,
+      intervalMs: 60_000,
+    });
+    const result = await sweep.scanOnce(6_000);
+    expect(result.childWatchesWoken).toBe(0);
+    const watches = await readBotChildWatchesFromRepo(h.repo, workspaceId, botId);
+    expect(watches[childId]?.status).toBe('notified');
+    const doc = await h.manager.getOrCreateSessionDoc(sessionId);
+    expect((await doc.getDocState())?.mq ?? []).toEqual([]);
     await sweep.stop();
   });
 });

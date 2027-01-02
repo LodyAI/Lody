@@ -1451,6 +1451,7 @@ export class BotCollabRequestService {
         ...(req.status === 'completed' && req.replyFile ? { attachments: [req.replyFile] } : {}),
         operationId,
         userTurnId: wakeUserTurnId,
+        author: { v: 1, kind: 'system' },
         now: this.now(),
         isAborted: () => this.disposed,
         onEnqueued: () => this.rememberWokenResult(req.id),

@@ -95,6 +95,18 @@ describe('project board', () => {
           lastReadAt: 9,
           botTaskAcceptedAt: 6,
         }),
+        session('settled-by-bot', {
+          ...openedByCoord(),
+          lastMessageAt: 8,
+          lastReadAt: 8,
+          settledAt: 10,
+        }),
+        session('settled-reopened', {
+          ...openedByCoord(),
+          lastMessageAt: 25,
+          lastReadAt: 25,
+          settledAt: 10,
+        }),
         session('reopened', {
           ...openedByCoord(),
           lastMessageAt: 30,
@@ -107,8 +119,8 @@ describe('project board', () => {
 
     expect(ids(result.needsYou).sort()).toEqual(['asks', 'permission']);
     expect(ids(result.working)).toEqual(['running']);
-    expect(ids(result.review)).toEqual(['reopened', 'finished']);
-    expect(ids(result.accepted)).toEqual(['accepted']);
+    expect(ids(result.review)).toEqual(['reopened', 'settled-reopened', 'finished']);
+    expect(ids(result.accepted)).toEqual(['settled-by-bot', 'accepted']);
   });
 
   it('lists what a task opened when the Bot hosts it, and never the Bot chat', () => {

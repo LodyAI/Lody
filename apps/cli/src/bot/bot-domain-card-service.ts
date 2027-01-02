@@ -52,6 +52,13 @@ const prCardId = (sessionId: SessionId, prUrl: string): string => {
   return `pr_${createHash('sha256').update(`${sessionId}:${canonical}`).digest('hex').slice(0, 24)}`;
 };
 
+const formatAutoPrCardTitle = (prUrl: string, sessionTitle?: string): string => {
+  const trimmedTitle = sessionTitle?.trim();
+  if (trimmedTitle) return trimmedTitle.slice(0, 120);
+  const match = prUrl.match(/\/(?:pull|merge_requests)\/(\d+)/i);
+  return match ? `Review PR #${match[1]}` : 'Pull request ready';
+};
+
 export class BotDomainCardService {
   private readonly deps: BotDomainCardServiceDeps;
   private readonly now: () => number;
@@ -547,38 +554,48 @@ export class BotDomainCardService {
   }
 
   /**
-   * Reconciles all open PR Inbox cards (both `pr_gate` merge gates and review
-   * cards with `subject.kind === 'pr'`) against live PR poller observations.
-   * Never creates unsolicited cards; settles merged/closed cards, withdraws
-   * `pr_gate` merge cards on conflict/draft/head-drift so stale or conflicted
-   * heads can never be merged, and updates conflict state on PR review cards.
+   * Reconciles PR Inbox cards (both `pr_gate` merge gates and review cards with
+   * `subject.kind === 'pr'`) against live PR poller observations. Automatically
+   * opens a live PR review card when a Bot or its child opens a new non-draft
+   * PR with no existing card for that Bot, updates head SHA and conflict state
+   * in place, withdraws `pr_gate` merge cards on conflict/draft/head-drift, and
+   * settles cards automatically when the PR merges or closes on GitHub.
    */
   async syncPrObservations(args: {
     sessionId: SessionId;
     botId: string;
+    sessionTitle?: string;
     observations: readonly {
       readonly url: string;
       readonly status: PrStatus;
       readonly headSha?: string;
       readonly mergeState: SessionPullRequestMergeState | null;
     }[];
-  }): Promise<{ readonly updated: number; readonly settled: number }> {
-    if (args.observations.length === 0) return { updated: 0, settled: 0 };
+  }): Promise<{ readonly created: number; readonly updated: number; readonly settled: number }> {
+    if (args.observations.length === 0) return { created: 0, updated: 0, settled: 0 };
     const allCards = await readBotInboxCardsFromRepo(
       this.deps.manager.repo,
       this.deps.workspaceId,
       this.deps.userId
     );
     const openPrCards = new Map<string, BotInboxCardDoc[]>();
+    const knownPrKeys = new Set<string>();
     for (const card of Object.values(allCards)) {
       if (card.kind !== 'pr_gate' && card.subject?.kind !== 'pr') continue;
-      if (card.status !== 'active' && card.status !== 'snoozed') continue;
-      if (card.sourceSessionId !== args.sessionId && card.botId !== args.botId) continue;
       const key = canonicalInboxPrKey(card);
       if (!key) continue;
-      const list = openPrCards.get(key) ?? [];
-      list.push(card);
-      openPrCards.set(key, list);
+      const isOpen = card.status === 'active' || card.status === 'snoozed';
+      if (card.sourceSessionId === args.sessionId || card.botId === args.botId) {
+        knownPrKeys.add(key);
+        if (isOpen) {
+          const list = openPrCards.get(key) ?? [];
+          list.push(card);
+          openPrCards.set(key, list);
+        }
+      } else if (isOpen && card.forUserId === this.deps.userId) {
+        // Another Bot already holds an open Inbox card for this PR.
+        knownPrKeys.add(key);
+      }
     }
 
     const now = this.now();
@@ -659,8 +676,7 @@ export class BotDomainCardService {
       );
     }
 
-    if (openPrCards.size === 0) return { updated: 0, settled: 0 };
-
+    let created = 0;
     let updated = 0;
     let settled = 0;
     const conflictSummary = 'Branch has merge conflicts. Rebase and re-run checks before merging.';
@@ -669,7 +685,62 @@ export class BotDomainCardService {
       const key = canonicalInboxPrKey({ subject: { kind: 'pr', url: obs.url } });
       if (!key) continue;
       const matches = openPrCards.get(key);
-      if (!matches?.length) continue;
+      if (!matches?.length) {
+        if (obs.status !== 'open' || knownPrKeys.has(key)) continue;
+        const hasConflict = obs.mergeState === 'd';
+        const id = prCardId(args.sessionId, obs.url);
+        const title = formatAutoPrCardTitle(obs.url, args.sessionTitle);
+        const subject = {
+          kind: 'pr' as const,
+          url: obs.url.trim(),
+          approvalLabel: title.slice(0, 80),
+          ...(obs.headSha ? { headSha: obs.headSha } : {}),
+          actions: hasConflict ? (['approve_pr'] as const) : (['approve_pr', 'merge'] as const),
+          ...(hasConflict ? { conflictWithheldMerge: true } : {}),
+        };
+        const card = normalizeBotInboxCardDoc(
+          {
+            v: BOT_INBOX_CARD_VERSION,
+            id,
+            forUserId: this.deps.userId,
+            botId: args.botId,
+            sourceSessionId: args.sessionId,
+            kind: 'freeform',
+            status: 'active',
+            priority: 0,
+            isBlocking: false,
+            urgency: hasConflict ? 'blocking' : 'important',
+            engagementSource: 'auto',
+            engagedAt: now,
+            title,
+            summary: hasConflict ? conflictSummary : 'Review the pull request before merging',
+            subjectRef: buildPrSubjectRef(args.sessionId, obs.url),
+            subject,
+            createdAt: now,
+            updatedAt: now,
+          },
+          id
+        );
+        if (!card) continue;
+        let didCreate = false;
+        const saved = await upsertBotInboxCardInRepo(
+          this.deps.manager.repo,
+          this.deps.workspaceId,
+          this.deps.userId,
+          id,
+          (existing) => {
+            if (existing) return existing;
+            didCreate = true;
+            return card;
+          }
+        ).catch(() => undefined);
+        knownPrKeys.add(key);
+        if (didCreate && saved) {
+          created += 1;
+          openPrCards.set(key, [saved]);
+        }
+        continue;
+      }
 
       for (const existing of matches) {
         if (obs.status === 'merged' || obs.status === 'closed') {
@@ -818,6 +889,6 @@ export class BotDomainCardService {
         if (updatedCard && updatedCard.updatedAt === now) updated += 1;
       }
     }
-    return { updated, settled };
+    return { created, updated, settled };
   }
 }

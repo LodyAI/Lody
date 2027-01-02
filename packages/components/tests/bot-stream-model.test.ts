@@ -870,4 +870,83 @@ describe('bot-stream-model', () => {
     expect(labels.has('ignored.ts')).toBe(false);
     expect(labels.has('fenced.ts')).toBe(false);
   });
+
+  it('hides system-authored turns and legacy synthetic Bot wake prompts from stream, search, and card supersession', () => {
+    const humanMsg = makeMessage('u-human', 'user', [text('Ship it')], true, {
+      author: buildHumanMessageAuthor('alice', 'Alice'),
+    });
+    const systemWake = makeMessage('u-system', 'user', [text('Any internal wake prompt')], true, {
+      author: { v: 1, kind: 'system' },
+    });
+    const legacyChildWatch = makeMessage('u-legacy-watch', 'user', [
+      text(
+        '[Watched child completed: Fix Windows EBUSY (session: b17ea29e-6fed-496f-9a32-224a22d79b5b)]\nLatest update: status: idle'
+      ),
+    ]);
+    const legacyPromise = makeMessage('u-legacy-promise', 'user', [
+      text('[Promise due now: Share staging metrics]\nPromise ID: p-1'),
+    ]);
+    const legacyHandover = makeMessage('u-legacy-handover', 'user', [
+      text('<bot_handover>\nsession_id: s-1\n</bot_handover>'),
+    ]);
+    const legacyQuestion = makeMessage('u-legacy-question', 'user', [
+      text('[Inline question answered: q-1]'),
+    ]);
+    const legacyInbox = makeMessage('u-legacy-inbox', 'user', [
+      text('[Inbox card due: Merge PR #5705]'),
+    ]);
+    const cardTurn = makeMessage('a-card', 'assistant', [
+      makeBubble('b-card', 'Ready to deploy?', {
+        card: {
+          kind: 'decision',
+          title: 'Deploy now?',
+          actions: [{ id: 'go', label: 'Go', kind: 'prompt', prompt: 'Deploy' }],
+        },
+      }),
+    ]);
+
+    const items = [
+      wrap(cardTurn),
+      wrap(systemWake),
+      wrap(legacyChildWatch),
+      wrap(legacyPromise),
+      wrap(legacyHandover),
+      wrap(legacyQuestion),
+      wrap(legacyInbox),
+      wrap(humanMsg),
+    ];
+    const rows = buildBotVirtualRows({ items });
+    expect(rows.map((row) => row.key)).toEqual([
+      'assistant:a-card:bubble:b-card',
+      'assistant:a-card:card:b-card',
+      'u-human',
+    ]);
+
+    const supersededByWakesOnly = buildSupersededBotCardKeys({
+      items: [
+        wrap(cardTurn),
+        wrap(systemWake),
+        wrap(legacyChildWatch),
+        wrap(legacyPromise),
+        wrap(legacyHandover),
+        wrap(legacyQuestion),
+        wrap(legacyInbox),
+      ],
+    });
+    expect(supersededByWakesOnly.has(formatBotBubbleKey('a-card', 'b-card'))).toBe(false);
+
+    const searchBlocks = extractSessionSearchBlocks(
+      [
+        systemWake,
+        legacyChildWatch,
+        legacyPromise,
+        legacyHandover,
+        legacyQuestion,
+        legacyInbox,
+        humanMsg,
+      ] as unknown as SessionHistory[],
+      { bot: true }
+    );
+    expect(searchBlocks.map((block) => block.messageId)).toEqual(['u-human']);
+  });
 });

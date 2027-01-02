@@ -6,6 +6,7 @@ import {
   isBotSession,
   isFreshLodyPresenceState,
   readMessageAuthor,
+  readSessionBotId,
   type MachineId,
   type SessionId,
   type SessionInputBlock,
@@ -33,7 +34,11 @@ import type { LodyOperationCoordinator } from '@/orchestration/operation-coordin
 import { createSessionBackend } from '@/session/session-backend';
 import { formatErrorMessage } from '@/utils/format-error';
 import type { Logger } from '@/utils/logger';
-import { isBotRuntimeAgentAllowed, readBotCoordinatorWorkContext } from './bot-catalog';
+import {
+  isBotRuntimeAgentAllowed,
+  readBotCoordinatorWorkContext,
+  readBotInboxCardsFromRepo,
+} from './bot-catalog';
 import { BOT_HUMAN_TURN_GUIDANCE, BotTurnController } from './bot-turn-controller';
 
 const DAEMON_WAKE_TURN_PREFIXES = [
@@ -71,6 +76,7 @@ interface BotTurnPromptHeaders {
   readonly replyContextHeader?: string;
   readonly botMentionsHeader?: string;
   readonly groupChatContextHeader?: string;
+  readonly openInboxCardsHeader?: string;
   readonly turnGuidanceHeader?: string;
 }
 
@@ -186,6 +192,7 @@ export class BotRuntimeService {
           userId: coordinator.userId,
           prompt,
           operationId: botWatchdogTurnId(payload),
+          author: { v: 1, kind: 'system' },
           now: getServerNow(),
           enqueueSessionCheck: deps.enqueueSessionCheck,
         });
@@ -279,38 +286,102 @@ export class BotRuntimeService {
     const hasMentionsInput = Boolean(inputBlocks && inputBlocks.length > 0);
     if (!userTurnId && !hasMentionsInput) return {};
     const ownMeta = await this.readAliveSessionMeta(sessionId);
-    const [replyContextHeader, botMentionsHeader, groupChatContextHeader, turnGuidanceHeader] =
-      await Promise.all([
-        userTurnId
-          ? this.readReplyContextHeader(workspaceId, sessionId, userTurnId, ownMeta)
-          : undefined,
-        inputBlocks && hasMentionsInput
-          ? this.readBotMentionsHeader({
-              workspaceId,
-              sessionId,
-              ownMeta,
-              requesterUserId,
-              inputBlocks,
-              authoredInputBlocks,
-            })
-          : undefined,
-        resolveGroupChatContextHeader({
-          repo: this.deps.workspaceDocument.repo,
-          workspaceId,
-          sessionId,
-          ownMeta,
-          requesterUserId,
-          previousMembersBySession: this.groupChatMembersBySession,
-          resolveUserDisplayName: this.deps.resolveUserDisplayName,
-        }).catch(() => undefined),
-        userTurnId ? this.readTurnGuidanceHeader(sessionId, userTurnId, ownMeta) : undefined,
-      ]);
+    const [
+      replyContextHeader,
+      botMentionsHeader,
+      groupChatContextHeader,
+      openInboxCardsHeader,
+      turnGuidanceHeader,
+    ] = await Promise.all([
+      userTurnId
+        ? this.readReplyContextHeader(workspaceId, sessionId, userTurnId, ownMeta)
+        : undefined,
+      inputBlocks && hasMentionsInput
+        ? this.readBotMentionsHeader({
+            workspaceId,
+            sessionId,
+            ownMeta,
+            requesterUserId,
+            inputBlocks,
+            authoredInputBlocks,
+          })
+        : undefined,
+      resolveGroupChatContextHeader({
+        repo: this.deps.workspaceDocument.repo,
+        workspaceId,
+        sessionId,
+        ownMeta,
+        requesterUserId,
+        previousMembersBySession: this.groupChatMembersBySession,
+        resolveUserDisplayName: this.deps.resolveUserDisplayName,
+      }).catch(() => undefined),
+      this.readOpenInboxCardsHeader(workspaceId, ownMeta),
+      userTurnId ? this.readTurnGuidanceHeader(sessionId, userTurnId, ownMeta) : undefined,
+    ]);
     return {
       ...(replyContextHeader ? { replyContextHeader } : {}),
       ...(botMentionsHeader ? { botMentionsHeader } : {}),
       ...(groupChatContextHeader ? { groupChatContextHeader } : {}),
+      ...(openInboxCardsHeader ? { openInboxCardsHeader } : {}),
       ...(turnGuidanceHeader ? { turnGuidanceHeader } : {}),
     };
+  }
+
+  private async readOpenInboxCardsHeader(
+    workspaceId: WorkspaceId,
+    ownMeta: SessionMeta | undefined
+  ): Promise<string | undefined> {
+    try {
+      if (!ownMeta || !isBotSession(ownMeta) || isBotBackgroundContextSession(ownMeta)) {
+        return undefined;
+      }
+      const ownerUserId = this.deps.userId?.trim();
+      if (!ownerUserId || (ownMeta.userId && ownMeta.userId !== ownerUserId)) {
+        return undefined;
+      }
+      const botId = readSessionBotId(ownMeta);
+      if (!botId) return undefined;
+      const allCards = await readBotInboxCardsFromRepo(
+        this.deps.workspaceDocument.repo,
+        workspaceId,
+        ownerUserId
+      );
+      const openCards = Object.values(allCards)
+        .filter(
+          (card) => card.botId === botId && (card.status === 'active' || card.status === 'snoozed')
+        )
+        .sort((a, b) => b.priority - a.priority || b.updatedAt - a.updatedAt);
+      if (openCards.length === 0) return undefined;
+      const MAX_CARDS = 12;
+      const sanitize = (value: string) => value.replace(/\s+/g, ' ').replace(/</g, '&lt;').trim();
+      const lines = openCards.slice(0, MAX_CARDS).map((card) => {
+        const parts = [
+          `id=${card.id}`,
+          `kind=${card.kind}`,
+          `status=${card.status}`,
+          `title="${sanitize(card.title).replace(/"/g, "'")}"`,
+        ];
+        if (card.subject?.kind === 'pr' && card.subject.url) {
+          parts.push(`url=${sanitize(card.subject.url)}`);
+        } else if (card.subject?.kind === 'doc' && card.subject.url) {
+          parts.push(`url=${sanitize(card.subject.url)}`);
+        } else if (card.subject?.kind === 'preview' && card.subject.url) {
+          parts.push(`url=${sanitize(card.subject.url)}`);
+        }
+        return `- ${parts.join(' | ')}`;
+      });
+      if (openCards.length > MAX_CARDS) {
+        lines.push(
+          `- (+${openCards.length - MAX_CARDS} more open cards; call lody_bot_inbox list)`
+        );
+      }
+      return `<open_inbox_cards>\n${lines.join('\n')}\n</open_inbox_cards>`;
+    } catch (error) {
+      this.deps.logger.debug(
+        `[${ownMeta?.id ?? 'bot'}] Omitting open inbox cards header: ${formatErrorMessage(error)}`
+      );
+      return undefined;
+    }
   }
 
   private async readTurnGuidanceHeader(
@@ -319,7 +390,7 @@ export class BotRuntimeService {
     ownMeta: SessionMeta | undefined
   ): Promise<string | undefined> {
     try {
-      if (!isBotSession(ownMeta) || isBotBackgroundContextSession(ownMeta)) {
+      if (!ownMeta || !isBotSession(ownMeta) || isBotBackgroundContextSession(ownMeta)) {
         return undefined;
       }
       if (!isDirectHumanBotTurnId(userTurnId)) {

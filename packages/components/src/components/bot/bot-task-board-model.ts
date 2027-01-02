@@ -651,13 +651,16 @@ function isSessionBackedWorkItemIgnored(
   return typeof workItemDoc?.archivedAt === 'number' && workItemDoc.archivedAt >= latestMessageAt;
 }
 
-/** Accepted only while nothing happened in the task after the user accepted it. */
+/** Accepted only while nothing happened in the task after the user or Bot settled it. */
 function isBotTaskAccepted(
-  session: Pick<SessionMeta, 'botTaskAcceptedAt'>,
+  session: Pick<SessionMeta, 'botTaskAcceptedAt' | 'settledAt'>,
   latestMessageAt: number
 ): boolean {
-  const acceptedAt = session.botTaskAcceptedAt;
-  return typeof acceptedAt === 'number' && acceptedAt >= latestMessageAt;
+  const acceptedAt = Math.max(
+    typeof session.botTaskAcceptedAt === 'number' ? session.botTaskAcceptedAt : -Infinity,
+    typeof session.settledAt === 'number' ? session.settledAt : -Infinity
+  );
+  return Number.isFinite(acceptedAt) && acceptedAt >= latestMessageAt;
 }
 
 export function resolveOwnerSessionForPullRequest(
@@ -721,6 +724,7 @@ export function buildBotTaskBoard(options: {
     const isAcceptedArchive =
       Boolean(session.isArchived) &&
       (typeof session.botTaskAcceptedAt === 'number' ||
+        typeof session.settledAt === 'number' ||
         typeof workItemDoc?.acceptedAt === 'number');
     if (session.isArchived && !isAcceptedArchive && !options.includeArchived) continue;
     const activity = getEffectiveSessionActivitySummary(

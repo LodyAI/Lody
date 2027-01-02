@@ -1,5 +1,6 @@
 import {
   hasBotBubbleBody,
+  isHiddenBotSyntheticWakePrompt,
   isHumanOrLegacyMessageAuthor,
   parseBotCollabResultWakePrompt,
   parseBotTriggerWakePrompt,
@@ -37,7 +38,9 @@ export const getTextContentFromMessageItems = (items: readonly MessageContent[])
     .join('\n');
 
 export const isHiddenBotWakePrompt = (text: string): boolean =>
-  Boolean(parseBotWatchdogWakePrompt(text)) || Boolean(parseBotCollabResultWakePrompt(text));
+  Boolean(parseBotWatchdogWakePrompt(text)) ||
+  Boolean(parseBotCollabResultWakePrompt(text)) ||
+  isHiddenBotSyntheticWakePrompt(text);
 
 /**
  * True when a `role: 'user'` turn in a Bot conversation was NOT written by a
