@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.128.0](https://github.com/LodyAI/Lody/compare/lody-cli-v0.127.0...lody-cli-v0.128.0) (2027-01-02)
+
+
+### Features
+
+* **genui:** add media, carousel, schedule, citation, ref chips & micro-primitives and refine skill contracts ([#5648](https://github.com/LodyAI/Lody/issues/5648)) ([7294ff3](https://github.com/LodyAI/Lody/commit/7294ff37a4ccca254000a1d1cb835b145b267ccb))
+* **mcp:** add Google Analytics official Streamable HTTP MCP template behind Beta MCP gate ([#5643](https://github.com/LodyAI/Lody/issues/5643)) ([231d929](https://github.com/LodyAI/Lody/commit/231d9299901e749aef63fc1c020d6bfe9dd6eb46))
+* **plugins:** add feedback-triage internal extension with MCP card tools ([#5592](https://github.com/LodyAI/Lody/issues/5592)) ([0ea10de](https://github.com/LodyAI/Lody/commit/0ea10de610eb809cec1f73d6a8c07acd8e995e5c))
+* talk to a colleague's Bot as a conversation ([#5628](https://github.com/LodyAI/Lody/issues/5628)) ([2421c2f](https://github.com/LodyAI/Lody/commit/2421c2f4e44d146f3af936771eb4b20bc08bf631))
+
+
+### Bug Fixes
+
+* **acp:** reclaim builtin Sorbet session title ownership in Lody ([#5649](https://github.com/LodyAI/Lody/issues/5649)) ([b396ad1](https://github.com/LodyAI/Lody/commit/b396ad10a4e18e7354423ae921b6911dc9dd62eb))
+* **bot:** one-click accept and one row layout for the Bot task list ([#5678](https://github.com/LodyAI/Lody/issues/5678)) ([a7f7171](https://github.com/LodyAI/Lody/commit/a7f71715db50f40c9fc1412eee29273d5c0fc9c9))
+* **cli,cli-rs,components:** quiet Sorbet hot-path warnings, preserve warm sessions, and add settings preflight hints ([#5661](https://github.com/LodyAI/Lody/issues/5661)) ([a2916ba](https://github.com/LodyAI/Lody/commit/a2916baf8cf6976a11f1feed7c200aee6c8122d7))
+* **cli:** bound busy session reads and report daemon probe failures ([#5650](https://github.com/LodyAI/Lody/issues/5650)) ([243235f](https://github.com/LodyAI/Lody/commit/243235fe58fb3d9f8f96dd21d3b138d1a7c4be21))
+* **components:** default new provider to the first unadded agent ([#5681](https://github.com/LodyAI/Lody/issues/5681)) ([1abb9c4](https://github.com/LodyAI/Lody/commit/1abb9c44a47aeec21d0ecadbda76692ec625d76a))
+* keep Session inputs recoverable across send, Steer and restart ([#5558](https://github.com/LodyAI/Lody/issues/5558)) ([bf017e2](https://github.com/LodyAI/Lody/commit/bf017e29197aa4a1419d66e7fe8e16ae04ed635c))
+* **session:** bound Roost index writes and keep Stop available during repair ([#5552](https://github.com/LodyAI/Lody/issues/5552)) ([f4f1318](https://github.com/LodyAI/Lody/commit/f4f13188bb95ffbda16ce69ac2f501f2618329d0))
+* **session:** hold AskUserQuestion deadlines on input, recover drafts, and preserve async questions ([#5664](https://github.com/LodyAI/Lody/issues/5664)) ([1a389b9](https://github.com/LodyAI/Lody/commit/1a389b9a7ad412797f12965ab0b209ac7ee9f358))
+* **session:** keep queued CLI inputs visible in desktop history ([#5638](https://github.com/LodyAI/Lody/issues/5638)) ([27c2264](https://github.com/LodyAI/Lody/commit/27c22641a8cf7d682046f21e771b5d2784c2f2b2))
+
 ## [0.127.0](https://github.com/LodyAI/Lody/compare/lody-cli-v0.126.1...lody-cli-v0.127.0) (2026-12-31)
 
 
