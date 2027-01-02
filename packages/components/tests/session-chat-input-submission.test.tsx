@@ -895,6 +895,125 @@ describe('SessionChatInputArea submission feedback', () => {
     }
   );
 
+  it.each([
+    ['codex', 'antigravity'],
+    ['antigravity', 'codex'],
+  ])('round-trips a selected skill from %s to %s through plain text', async (from, to) => {
+    const store = getDefaultStore();
+    const workspaceId = `workspace-paste-${from}`;
+    store.set(userAtom, { id: 'user-1' } as never);
+    store.set(currentWorkspaceIdAtom, workspaceId as never);
+    const relativePath = '.agents/skills/style-check/SKILL.md';
+    const group = {
+      scope: 'project',
+      dir: '.agents/skills',
+      truncated: false,
+      skills: [{ id: 'style-check', name: 'style-check', relativePath, isSymlink: false }],
+    };
+    store.set(runtimeAtom, {
+      workspaceId,
+      sendResources: resources,
+      requestLocalProjectControl: async ({ type }: { type: string }) => ({
+        ok: true,
+        type,
+        result: {
+          groups: type === 'local-project/list-skills' ? [group] : [],
+          contentFingerprint: type,
+        },
+      }),
+    } as never);
+    const submitted: SessionInputBlock[][] = [];
+    const open = (agentType: string, initialInputText: string) => {
+      const sessionId = `paste-${agentType}-${++nextSession}`;
+      return renderComposer({
+        sessionId,
+        onSendMessage: async (blocks) => {
+          submitted.push(blocks);
+          return true;
+        },
+        overrides: {
+          initialInputText,
+          session: {
+            id: sessionId,
+            userId: 'user-1',
+            machineId: 'machine-1',
+            cliType: 'builtin',
+            agentType,
+            status: { type: 'idle' },
+            isArchived: false,
+            createdAt: '2026-09-05T00:00:00.000Z',
+            project: { kind: 'local', localProjectId: 'demo', branch: 'main' },
+          } as SessionMeta,
+        },
+      });
+    };
+    const source = await open(from, '');
+    source.focus();
+    await act(async () => source.type('$style'));
+    await act(async () => {
+      source.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+      );
+    });
+    await act(async () => source.type('Review the intro.'));
+    expect(source.value).toBe('$style-check Review the intro.');
+    source.select();
+    const data = new Map<string, string>();
+    const copy = new Event('copy', { bubbles: true, cancelable: true });
+    Object.defineProperty(copy, 'clipboardData', { value: { setData: data.set.bind(data) } });
+    await act(async () => {
+      source.dispatchEvent(copy);
+    });
+    const expanded = `use /style-check [Skill Path](${relativePath})`;
+    expect(data.get('text/plain')).toBe(`${expanded} Review the intro.`);
+
+    const destination = await open(to, 'Draft: replace me please.');
+    destination.focus();
+    destination.setSelectionRange(7, 17);
+    const clipboard = data.get('text/plain')!;
+    const plainShortcut = { key: 'V', shiftKey: true, metaKey: true, bubbles: true };
+    // Lexical checks the event class before inserting plain text in jsdom.
+    vi.stubGlobal('ClipboardEvent', Event);
+    try {
+      await act(async () => {
+        destination.dispatchEvent(new KeyboardEvent('keydown', plainShortcut));
+        destination.dispatchEvent(createPasteEvent(clipboard));
+      });
+      expect(destination.value).toBe(`Draft: ${clipboard} please.`);
+      expect(destination.element.querySelector('[data-mention-kind="skill"]')).toBeNull();
+
+      // A canceled shortcut must not disable a later paste from the Edit menu.
+      destination.setSelectionRange(7, 7 + clipboard.length);
+      await act(async () => {
+        destination.dispatchEvent(new KeyboardEvent('keydown', plainShortcut));
+        destination.dispatchEvent(new KeyboardEvent('keyup', plainShortcut));
+        destination.dispatchEvent(createPasteEvent(clipboard));
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(destination.value).toBe('Draft: $style-check Review the intro. please.');
+    expect(destination.selectionStart).toBe('Draft: $style-check Review the intro.'.length);
+    expect(
+      destination.element
+        .querySelector('[data-mention-kind="skill"]')
+        ?.getAttribute('data-mention-value')
+    ).toBe('style-check');
+    await submit('button');
+    expect(submitted[0]?.[0]).toMatchObject({
+      type: 'text',
+      text: `Draft: ${expanded} Review the intro. please.`,
+      spans: [
+        expect.objectContaining({
+          kind: 'skill',
+          target: 'style-check',
+          start: 7,
+          end: 7 + expanded.length,
+        }),
+      ],
+    });
+  });
+
   it('keeps a no-project session free of project skill scans', async () => {
     const store = getDefaultStore();
     const workspaceId = 'workspace-no-project-skills';

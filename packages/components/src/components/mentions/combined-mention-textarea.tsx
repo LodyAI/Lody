@@ -74,6 +74,7 @@ import {
   SkillMentionHydrator,
   getAllowedSkillMentionDirs,
   hasProjectSkillSource,
+  preparePastedSkillMentions,
   type SkillMentionAgent,
   type SkillMentionItem,
   useMentionProjectSkills,
@@ -86,7 +87,13 @@ import type {
   PreparedMention,
 } from '@/ui/mention/index';
 import { Textarea, type TextareaProps } from '@lody/ui/textarea';
-import type { ComposerInputElement } from '@/ui/mention/composer-input';
+import { isPlainLinkPasteShortcut } from '@/lib/session-app-url';
+import {
+  getComposerSelection,
+  getComposerText,
+  isComposerComposing,
+  type ComposerInputElement,
+} from '@/ui/mention/composer-input';
 import { parseMentionNamespaceSearch } from '@/ui/mention/mention-trigger';
 import { getCommandKeybindings, useCommand } from '@/lib/commands';
 import type { PromptShortcutScope } from '@lody/shared/prompt-shortcuts';
@@ -1366,6 +1373,8 @@ export const CombinedMentionTextarea = React.forwardRef<
       },
       [mentionActionsRef]
     );
+    // Chromium exposes the modifiers on keydown, but can omit them on paste.
+    const plainPasteRef = React.useRef(false);
     const [promptElement, setPromptElement] = React.useState<ComposerInputElement | null>(null);
     const composedInputRef = React.useCallback(
       (node: ComposerInputElement | null) => {
@@ -1542,7 +1551,7 @@ export const CombinedMentionTextarea = React.forwardRef<
             items={botItems}
             enabled={enableBotMentions}
           />
-          {mentionActionsRef || enableDesktopSlashHub ? (
+          {mentionActionsRef || enableDesktopSlashHub || enableSkillMentions ? (
             <MentionActionsBridge
               actionsRef={composedActionsBridgeRef}
               items={sessionItems}
@@ -1591,7 +1600,36 @@ export const CombinedMentionTextarea = React.forwardRef<
           focusRing={focusRing}
           xstyle={[styles.input, fillHeight && styles.fillHeight, xstyle]}
           {...(props as Omit<React.ComponentProps<typeof MentionInput>, 'ref'>)}
+          onPaste={(event) => {
+            const plainPaste = plainPasteRef.current || isPlainLinkPasteShortcut(event);
+            plainPasteRef.current = false;
+            // Let the owning composer handle session links, files and large pastes first.
+            props.onPaste?.(event);
+            if (
+              event.defaultPrevented ||
+              !enableSkillMentions ||
+              templateScope ||
+              skillState.status !== 'ready' ||
+              isComposerComposing(event.currentTarget) ||
+              plainPaste
+            ) {
+              return;
+            }
+            const { start, end } = getComposerSelection(event.currentTarget);
+            const prepared = preparePastedSkillMentions(
+              event.clipboardData.getData('text/plain'),
+              skillItems,
+              allowedSkillDirs,
+              getComposerText(event.currentTarget).slice(end)
+            );
+            if (prepared && handleInsertPreparedPrompt(prepared, start, end)) {
+              event.preventDefault();
+            }
+          }}
           onKeyDown={(event) => {
+            plainPasteRef.current =
+              (event.code === 'KeyV' || event.key.toLowerCase() === 'v') &&
+              isPlainLinkPasteShortcut(event);
             if (enableDesktopSlashHub && slashHubRef.current?.handleKeyDown(event)) {
               return;
             }
@@ -1609,7 +1647,12 @@ export const CombinedMentionTextarea = React.forwardRef<
               slashHubRef.current?.syncSelection();
             }
           }}
+          onBlur={(event) => {
+            plainPasteRef.current = false;
+            props.onBlur?.(event);
+          }}
           onKeyUp={(event) => {
+            plainPasteRef.current = false;
             (props as { onKeyUp?: React.KeyboardEventHandler<HTMLDivElement> }).onKeyUp?.(event);
             if (enableDesktopSlashHub) {
               slashHubRef.current?.syncSelection();

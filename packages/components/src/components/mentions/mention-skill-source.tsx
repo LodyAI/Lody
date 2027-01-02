@@ -15,6 +15,7 @@ import {
   type ProjectSkillScope,
   type TextRewrite,
 } from '@lody/shared';
+import type { PreparedMention } from '@/ui/mention/index';
 import { currentWorkspaceIdAtom } from '@/atoms';
 import {
   useProjectSkills,
@@ -266,6 +267,43 @@ function buildSkillMentionPathByToken(
     pathByToken.set(item.token, getSkillMentionReferencePath(item));
   }
   return pathByToken;
+}
+
+/** Only undo an expansion the destination picker would send back unchanged. */
+export function preparePastedSkillMentions(
+  text: string,
+  items: readonly SkillMentionItem[],
+  allowedDirs: ReadonlySet<string> | null,
+  followingText: string
+): PreparedMention | null {
+  if (!text.includes('use /') || items.length === 0) return null;
+
+  const pathByToken = buildSkillMentionPathByToken(items, allowedDirs);
+  const combined = text + followingText;
+  const mentions: PreparedMention['mentions'] = [];
+  let output = '';
+  let cursor = 0;
+  for (const match of text.matchAll(/(^|\s)use \/(\S+) /gu)) {
+    const [, space, token] = match;
+    const offset = match.index + space.length;
+    const path = pathByToken.get(token);
+    if (!path || offset < cursor) continue;
+
+    // Compare the writer's exact spelling, including escaped path characters.
+    const expanded = formatSkillMentionPrompt(token, path);
+    if (!text.startsWith(expanded, offset)) continue;
+    const end = offset + expanded.length;
+    const tail = combined.slice(end);
+    // A joined word or an existing path annotation would suppress re-expansion.
+    if (tail && (!/^[ \t\n]/u.test(tail) || SKILL_MENTION_PATH_ANNOTATION_RE.test(tail))) continue;
+
+    output += text.slice(cursor, offset);
+    const start = output.length;
+    output += SKILL_MENTION_TRIGGER + token;
+    mentions.push({ kind: 'skill', value: token, start, end: output.length });
+    cursor = end;
+  }
+  return mentions.length ? { text: output + text.slice(cursor), mentions } : null;
 }
 
 /** Walk every `$<token>` span in `text` (whitespace-free, the shared skill

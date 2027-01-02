@@ -98,6 +98,7 @@ Pipeline background: [ui-mentions.md](../../../../../.agents/docs/ui-mentions.md
   skills with their project-relative `SKILL.md` path, home-scoped (`global` +
   `system`) skills with the CLI-provided absolute path — ordered project →
   global → system (`compareProjectSkillScope`).
+- Paste restores only exact expansions from the destination picker.
 - `$` candidates come from `useProjectSkills`, not Codex's runtime registry. One
   CLI `list-global-skills` home scan returns the `global` and `system` scopes,
   each filtered by the provider's `getRegisteredGlobalSkillDirs` /

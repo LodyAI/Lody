@@ -6,6 +6,7 @@ import {
   getAllowedSkillMentionDirs,
   hasProjectSkillSource,
   mergeMentionSkillState,
+  preparePastedSkillMentions,
   selectSkillMentionCandidates,
 } from '../src/components/mentions/mention-skill-source';
 import { resolveLinkedWorkspaceGitHubRepo } from '../src/lib/session-repo';
@@ -314,6 +315,52 @@ describe('buildSkillMentionRewrites', () => {
     const result = expandInText('run $code-review', items, new Set(['.claude/skills']));
 
     expect(result).toBe('run use /code-review [Skill Path](.claude/skills/code-review/SKILL.md)');
+  });
+
+  it('leaves unknown, filtered, shadowed and partial skill paths in the pasted text', () => {
+    const allowed = getAllowedSkillMentionDirs({ cliType: 'builtin', agentType: 'codex' });
+    const valid = 'use /code-review [Skill Path](.agents/skills/code-review/SKILL.md)';
+    const mismatches = [
+      valid.replace('/code-review ', '/unknown '),
+      valid.replace('code-review/SKILL', 'other/SKILL'),
+      valid.replace('.agents/', '.claude/'),
+      valid.slice(0, -1),
+      'reuse /code-review [Skill Path](.agents/skills/code-review/SKILL.md)',
+      'use /claude-only [Skill Path](.claude/skills/claude-only/SKILL.md)',
+    ].join('\n');
+    expect(preparePastedSkillMentions(mismatches, items, allowed, '')).toBeNull();
+    expect(preparePastedSkillMentions(valid, [], allowed, '')).toBeNull();
+    expect(preparePastedSkillMentions(valid, items, allowed, 'suffix')).toBeNull();
+    const shadowed = valid.replace('.agents/', '.claude/');
+    expect(preparePastedSkillMentions(valid + '\n' + shadowed, items, null, '')).toEqual({
+      text: '$code-review\n' + shadowed,
+      mentions: [{ kind: 'skill', value: 'code-review', start: 0, end: 12 }],
+    });
+  });
+
+  it('round-trips repeated home skills with escaped paths and preserves surrounding text', () => {
+    const home = buildSkillMentionItems([
+      {
+        scope: 'global',
+        dir: '~/.agents/skills',
+        skills: [
+          skill({
+            name: 'review',
+            relativePath: 'review/SKILL.md',
+            absolutePath: 'C:\\Demo (team)\\review\\SKILL.md',
+          }),
+        ],
+      },
+    ]);
+    const text = '📝 $review\nand $review now';
+    const copy = expandInText(text, home, null);
+    expect(preparePastedSkillMentions(copy, home, null, '')).toEqual({
+      text,
+      mentions: [
+        { kind: 'skill', value: 'review', start: 3, end: 10 },
+        { kind: 'skill', value: 'review', start: 15, end: 22 },
+      ],
+    });
   });
 
   it('does not expand an already annotated skill token again', () => {
