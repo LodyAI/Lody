@@ -14,6 +14,7 @@ import {
 } from '../../../e2e/node_modules/@playwright/test'
 import { DEFAULT_RUST_LOG_FILTER } from './lib/cloud-fixture.mts'
 import { collectEnvironmentInfo, readGitInfo } from './lib/diagnostics.mts'
+import { selectProject as selectProjectShared } from './lib/host-endpoint.mts'
 import { redactText } from './lib/redact.mts'
 import { createSeededRng, deriveCaseSeed, resolveRoundSeed } from './lib/rng.mts'
 
@@ -552,15 +553,7 @@ async function createDesktopClient(ctx: SelfhostContext, label: string): Promise
 }
 
 async function selectProject(page: Page, projectName: string): Promise<void> {
-  const pick = page.getByRole('button', { name: 'Select a project' })
-  if (await pick.isVisible().catch(() => false)) {
-    await pick.click()
-    await page.getByPlaceholder('Search projects').fill(projectName)
-    await page.getByText(projectName, { exact: true }).first().click({ timeout: 5000 })
-  }
-  await expect(page.getByRole('button', { name: projectName, exact: true })).toBeVisible({
-    timeout: 15000
-  })
+  await selectProjectShared(page, projectName)
 }
 
 async function navigateToSession(
@@ -788,23 +781,38 @@ test('workspace switch & sign-out/sign-in: no data leak, releases old views, res
       timeout: 15000
     })
 
-    // Create a second plaintext workspace for the same user.
+    // Create a second plaintext workspace through the UI flow so refetchOrganizationState() stays in sync.
     const ws2Slug = `ws-second-${currentCaseRng().uuid().slice(0, 6)}`
-    const createRes = await d.invoke<{ data?: { id?: string; slug?: string } }>(
-      'auth.createOrganization',
-      { name: 'Second Workspace', slug: ws2Slug }
-    )
-    const ws2Id = createRes?.data?.id
-    expect(typeof ws2Id).toBe('string')
-
+    const ws2Name = 'Second Workspace'
     const traceBeforeSwitch = (await readDaemonTrace(d.dataDir)).length
 
-    // Switch to Workspace 2.
-    await d.invoke('auth.setActive', { organizationId: ws2Id })
-    await d.bridge('navigate', `/${ws2Slug}/chat`)
+    await d.bridge('navigate', '/workspace/create?allowExisting=true')
+    await expect(page.getByTestId('create-workspace-page')).toBeVisible({ timeout: 20000 })
+    await page.locator('#workspace-name').fill(ws2Name)
+    await page.locator('#workspace-slug').fill(ws2Slug)
+    const createWsBtn = page.getByRole('button', { name: /Create workspace/i }).first()
+    await expect(createWsBtn).toBeEnabled({ timeout: 15000 })
+    await createWsBtn.click()
+
     await expect
-      .poll(() => d.bridge('getState'), { timeout: 45000 })
-      .toMatchObject({ workspaceId: ws2Id, runtimeReady: true })
+      .poll(
+        async () => {
+          const state = (await d.bridge('getState')) as {
+            workspaceId?: string
+            runtimeReady?: boolean
+          }
+          return (
+            state.runtimeReady === true &&
+            Boolean(state.workspaceId) &&
+            state.workspaceId !== ctx.workspaceId
+          )
+        },
+        { timeout: 45000 }
+      )
+      .toBe(true)
+    const ws2Id = ((await d.bridge('getState')) as { workspaceId: string }).workspaceId
+    expect(typeof ws2Id).toBe('string')
+    expect(ws2Id).not.toBe(ctx.workspaceId)
 
     // WS1 sessions must NOT leak into WS2 sidebar.
     await expect(page.locator(`[data-sidebar-session-id="${roostWs1}"]`)).toHaveCount(0, {
@@ -1290,26 +1298,7 @@ for (const format of ['roost', 'loro'] as const) {
       // Select the remote daemon's machine/project/agent (NOT Desktop's embedded local daemon).
       const remoteProjectName = ctx.projectDir.split('/').at(-1)!
       console.log(`[multi:remote-${format}] 4. selecting remote project ${remoteProjectName}`)
-      await expect
-        .poll(
-          async () => {
-            const pick = page.getByRole('button', { name: 'Select a project' })
-            if (await pick.isVisible().catch(() => false)) {
-              await pick.click()
-              await page.getByPlaceholder('Search projects').fill(remoteProjectName)
-              const item = page.getByText(remoteProjectName, { exact: true }).first()
-              if (await item.isVisible({ timeout: 2000 }).catch(() => false)) {
-                await item.click()
-                return true
-              }
-              await page.keyboard.press('Escape')
-              return false
-            }
-            return page.getByRole('button', { name: remoteProjectName, exact: true }).isVisible()
-          },
-          { timeout: 35000, intervals: [500, 1000] }
-        )
-        .toBe(true)
+      await selectProjectShared(page, remoteProjectName, { timeoutMs: 35000 })
       console.log(`[multi:remote-${format}] 5. remote project selected`)
 
       const composer = page.locator(COMPOSER_SELECTOR).first()

@@ -10,7 +10,11 @@ import {
   type ElectronApplication,
   type Page
 } from '../../../e2e/node_modules/@playwright/test'
-import { getCaseRng, resolveLocalCliHostEnv } from './lib/host-endpoint.mts'
+import {
+  getCaseRng,
+  resolveLocalCliHostEnv,
+  selectProject as selectProjectShared
+} from './lib/host-endpoint.mts'
 
 const electronDir = resolve(__dirname, '..')
 const repoRoot = resolve(electronDir, '../..')
@@ -404,15 +408,7 @@ async function createDesktopClient(ctx: Awaited<ReturnType<typeof startSharedSel
 }
 
 async function selectProject(page: Page, projectName: string): Promise<void> {
-  const pick = page.getByRole('button', { name: 'Select a project' })
-  if (await pick.isVisible().catch(() => false)) {
-    await pick.click()
-    await page.getByPlaceholder('Search projects').fill(projectName)
-    await page.getByText(projectName, { exact: true }).first().click({ timeout: 5000 })
-  }
-  await expect(page.getByRole('button', { name: projectName, exact: true })).toBeVisible({
-    timeout: 15000
-  })
+  await selectProjectShared(page, projectName)
 }
 
 async function navigateToSession(
@@ -557,12 +553,7 @@ async function createOneTimeSchedule(
       await expect(machinePlaceholder).toBeHidden({ timeout: 15000 })
     }
     if (args.projectName) {
-      const pickProj = dialog.getByRole('button', { name: 'Select a project' }).first()
-      if (await pickProj.isVisible().catch(() => false)) {
-        await pickProj.click()
-        await page.getByPlaceholder('Search projects').fill(args.projectName)
-        await page.getByText(args.projectName, { exact: true }).first().click({ timeout: 5000 })
-      }
+      await selectProjectShared(page, args.projectName, { scope: dialog })
     }
   }
 

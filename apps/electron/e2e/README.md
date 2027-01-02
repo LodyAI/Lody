@@ -19,7 +19,7 @@ Key flags:
 - `--cargo-target-dir <path>`: Cargo target dir for `--suite rust` (default `CARGO_TARGET_DIR` or `apps/cli-rs/target/acceptance`).
 - `--seed <value>`: Round seed (default `lody-acceptance-v1`, also via `LODY_ACCEPTANCE_SEED`). Each case derives its own seed from `sha256(roundSeed + "\0" + caseName)` so running one case alone produces the same synthetic data and tokens as running the full round.
 - `--repeat <N>`: Run `N` independent rounds and report per-case `passed/total` counts in `summary.json`. Retries are fixed at `0`.
-- `--backend <mock|external>`: Use the in-process `mobile-selfhost-server` (`mock`, default) or an external self-hosted HTTPS stack (`external`, requires `--external-config <path>` / `LODY_ACCEPTANCE_EXTERNAL_CONFIG`).
+- `--backend <mock|external>`: Use the in-process `mobile-selfhost-server` (`mock`, default) or an external self-hosted HTTPS stack (`external`, requires `--external-config <path>`, `LODY_ACCEPTANCE_EXTERNAL_CONFIG`, or `LODY_E2E_CLOUD_BACKEND_FILE`).
 - `--external-config <path>`: JSON config for `--backend external` containing `web`, `convex`, `auth`, `streams`, `worker`, `caFile`, and `accountCommand` (argument array printing `{"email","password"}` on stdout; fixed `email`/`password` are fallback only).
   - Sets `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, and `LODY_E2E_CA_CERT` before Playwright launches and on Electron/child processes.
   - Starts 4 kernel-assigned pure TCP passthrough proxies (TLS untouched) for `convex`, `auth`, `streams`, and `worker` wired into `LODY_E2E_SELFHOST_URL`, `LODY_E2E_SELFHOST_SITE_URL`, `LODY_E2E_SELFHOST_STREAMS_URL`, and `LODY_E2E_SELFHOST_WORKER_URL`, controlled by one `setOffline` switch.

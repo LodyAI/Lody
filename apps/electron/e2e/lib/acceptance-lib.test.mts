@@ -7,10 +7,12 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { buildMergedTimeline, formatRerunCommand, waitForCondition } from './diagnostics.mts'
 import { evaluateCriticalPathCoverage, loadCriticalPathManifest } from './critical-paths.mts'
+import { assertMessageSendChannel, evaluateMessageSendChannel } from './channel-assertions.mts'
 import {
   createExternalTunnelProxyGroup,
   loadExternalBackendConfig,
   provisionExternalAccount,
+  resolveExternalBackendConfigPath,
   signInAndResolvePlaintextWorkspace
 } from './external-backend.mts'
 import { createFaultProxy } from './fault-proxy.mts'
@@ -510,4 +512,79 @@ test('critical-path manifest reports coverage gaps and spec count mismatches', (
   assert.deepEqual(report.specCountMismatches, [
     { file: 'main-desktop-cloud-recovery.spec.ts', expected: 6, actual: 2 }
   ])
+})
+
+test('resolveExternalBackendConfigPath honors explicit flag, LODY_ACCEPTANCE_EXTERNAL_CONFIG, and LODY_E2E_CLOUD_BACKEND_FILE', () => {
+  assert.equal(resolveExternalBackendConfigPath('/explicit.json', {}), '/explicit.json')
+  assert.equal(
+    resolveExternalBackendConfigPath(undefined, { LODY_ACCEPTANCE_EXTERNAL_CONFIG: '/acc.json' }),
+    '/acc.json'
+  )
+  assert.equal(
+    resolveExternalBackendConfigPath(undefined, { LODY_E2E_CLOUD_BACKEND_FILE: '/real.json' }),
+    '/real.json'
+  )
+  assert.equal(resolveExternalBackendConfigPath(undefined, {}), undefined)
+})
+
+test('message send channel assertion rejects silent legacy fallbacks on plain text and tags allowed rich fallbacks', () => {
+  const rpcLine = (method: string, op = '', sessionId = 's1') =>
+    JSON.stringify({
+      target: 'lody_app_server::router_dispatch',
+      message: 'rpc completed',
+      method,
+      session_id: sessionId,
+      fields: op ? { op } : {}
+    })
+
+  // Plain-text send using input/submit passes even alongside unrelated metadata desktopWorkspace.commit.
+  const ok = assertMessageSendChannel({
+    daemonLines: [
+      rpcLine('client/execute', 'desktopWorkspace.commit', ''),
+      rpcLine('input/submit', '', 's1')
+    ],
+    sessionId: 's1',
+    kind: 'plain',
+    label: 'plain-ok'
+  })
+  assert.equal(ok.status, 'ok')
+  assert.equal(ok.usedInputSubmit, true)
+
+  // Plain-text send that skips input/submit and commits via desktopWorkspace.commit must fail.
+  assert.throws(
+    () =>
+      assertMessageSendChannel({
+        daemonLines: [rpcLine('client/execute', 'desktopWorkspace.commit', 's1')],
+        sessionId: 's1',
+        kind: 'plain',
+        label: 'no-role-regression'
+      }),
+    /no-role-regression.*desktopWorkspace\.commit/
+  )
+
+  // Plain-text send calling roostAcceptUserTurn must fail even if input/submit also appeared.
+  assert.throws(
+    () =>
+      assertMessageSendChannel({
+        daemonLines: [
+          rpcLine('input/submit', '', 's1'),
+          rpcLine('client/execute', 'desktopWorkspace.roostAcceptUserTurn', 's1')
+        ],
+        sessionId: 's1',
+        kind: 'plain',
+        label: 'legacy-roost-accept'
+      }),
+    /roostAcceptUserTurn/
+  )
+
+  // Rich message with quote/annotation/mention is allowed to fall back, and MUST carry a report tag.
+  const rich = evaluateMessageSendChannel({
+    daemonLines: [rpcLine('client/execute', 'desktopWorkspace.commit', 's1')],
+    sessionId: 's1',
+    kind: 'rich',
+    richReason: 'quote',
+    label: 'quoted-msg'
+  })
+  assert.equal(rich.status, 'allowed_legacy_rich')
+  assert.ok(rich.reportTag?.includes('[LEGACY_CHANNEL_ALLOWED:quote]'))
 })

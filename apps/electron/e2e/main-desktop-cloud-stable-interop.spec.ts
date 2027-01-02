@@ -13,7 +13,11 @@ import {
   type ElectronApplication,
   type Page
 } from '../../../e2e/node_modules/@playwright/test'
-import { getCaseRng, resolveLocalCliHostEnv } from './lib/host-endpoint.mts'
+import {
+  getCaseRng,
+  resolveLocalCliHostEnv,
+  selectProject as selectProjectShared
+} from './lib/host-endpoint.mts'
 
 const electronDir = resolve(__dirname, '..')
 const repoRoot = resolve(electronDir, '../..')
@@ -566,26 +570,7 @@ async function createDesktopClient(
 }
 
 async function selectProject(page: Page, projectName: string): Promise<void> {
-  await expect
-    .poll(
-      async () => {
-        const pick = page.getByRole('button', { name: 'Select a project' })
-        if (await pick.isVisible().catch(() => false)) {
-          await pick.click()
-          await page.getByPlaceholder('Search projects').fill(projectName)
-          const item = page.getByText(projectName, { exact: true }).first()
-          if (await item.isVisible({ timeout: 2000 }).catch(() => false)) {
-            await item.click()
-            return true
-          }
-          await page.keyboard.press('Escape')
-          return false
-        }
-        return page.getByRole('button', { name: projectName, exact: true }).isVisible()
-      },
-      { timeout: 40000, intervals: [500, 1000] }
-    )
-    .toBe(true)
+  await selectProjectShared(page, projectName, { timeoutMs: 40000 })
 }
 
 async function navigateToSession(

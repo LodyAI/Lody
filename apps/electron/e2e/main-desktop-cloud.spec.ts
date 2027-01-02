@@ -15,6 +15,7 @@ import {
   createCloudAcceptanceFixture,
   type CloudAcceptanceFixture
 } from './lib/cloud-fixture.mts'
+import { selectProject } from './lib/host-endpoint.mts'
 
 const SPEC_FILE = 'main-desktop-cloud.spec.ts'
 const electronDir = resolve(__dirname, '..')
@@ -622,15 +623,7 @@ test('main desktop cloud: legacy historyBackend=loro session coexists with Roost
       .poll(() => d.bridge('getState'), { timeout: 45000 })
       .toMatchObject({ workspaceId: d.workspaceId, runtimeReady: true })
 
-    const pick = page.getByRole('button', { name: 'Select a project' })
-    if (await pick.isVisible().catch(() => false)) {
-      await pick.click()
-      await page.getByPlaceholder('Search projects').fill(projectName)
-      await page.getByText(projectName, { exact: true }).first().click({ timeout: 5000 })
-    }
-    await expect(page.getByRole('button', { name: projectName, exact: true })).toBeVisible({
-      timeout: 15000
-    })
+    await selectProject(page, projectName)
 
     const legacyFirstToken = `cloud-legacy-loro-first-${d.rng.uuid()}`
     await expect(composer).toBeEditable({ timeout: 20000 })

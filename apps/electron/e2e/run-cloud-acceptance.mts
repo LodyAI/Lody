@@ -5,7 +5,11 @@ import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { collectEnvironmentInfo, formatRerunCommand, readGitInfo } from './lib/diagnostics.mts'
 import { evaluateCriticalPathCoverage, loadCriticalPathManifest } from './lib/critical-paths.mts'
-import { loadExternalBackendConfig, type ExternalBackendConfig } from './lib/external-backend.mts'
+import {
+  loadExternalBackendConfig,
+  resolveExternalBackendConfigPath,
+  type ExternalBackendConfig
+} from './lib/external-backend.mts'
 import {
   checkBackendLiveness,
   checkSystemResources,
@@ -84,16 +88,12 @@ if (values.backend !== 'mock' && values.backend !== 'external') {
 const backend: 'mock' | 'external' = values.backend
 const minFreeMemMb = Number(values['min-free-mem-mb'] ?? '2048')
 const minFreeDiskMb = Number(values['min-free-disk-mb'] ?? '2048')
-const externalConfigPath = values['external-config']
-  ? resolve(values['external-config'])
-  : process.env.LODY_ACCEPTANCE_EXTERNAL_CONFIG?.trim()
-    ? resolve(process.env.LODY_ACCEPTANCE_EXTERNAL_CONFIG.trim())
-    : undefined
+const externalConfigPath = resolveExternalBackendConfigPath(values['external-config'])
 let externalConfig: ExternalBackendConfig | undefined
 if (backend === 'external') {
   if (!externalConfigPath) {
     throw new Error(
-      '--external-config (or LODY_ACCEPTANCE_EXTERNAL_CONFIG) is required when --backend external'
+      '--external-config (or LODY_ACCEPTANCE_EXTERNAL_CONFIG / LODY_E2E_CLOUD_BACKEND_FILE) is required when --backend external'
     )
   }
   externalConfig = loadExternalBackendConfig(externalConfigPath)
@@ -396,7 +396,12 @@ if (runDesktop) {
         ...process.env,
         LODY_ACCEPTANCE_SEED: seed,
         LODY_ACCEPTANCE_BACKEND: backend,
-        ...(externalConfigPath ? { LODY_ACCEPTANCE_EXTERNAL_CONFIG: externalConfigPath } : {}),
+        ...(externalConfigPath
+          ? {
+              LODY_ACCEPTANCE_EXTERNAL_CONFIG: externalConfigPath,
+              LODY_E2E_CLOUD_BACKEND_FILE: externalConfigPath
+            }
+          : {}),
         ...(externalConfig
           ? {
               // Playwright process itself must trust the external CA before launch.

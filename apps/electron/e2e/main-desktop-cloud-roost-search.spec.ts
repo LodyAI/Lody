@@ -10,7 +10,7 @@ import {
   type ElectronApplication,
   type Page
 } from '../../../e2e/node_modules/@playwright/test'
-import { getCaseRng, resolveLocalCliHostEnv } from './lib/host-endpoint.mts'
+import { getCaseRng, resolveLocalCliHostEnv, selectProject } from './lib/host-endpoint.mts'
 
 const electronDir = resolve(__dirname, '..')
 const repoRoot = resolve(electronDir, '../..')
@@ -311,15 +311,7 @@ async function createSearchFixture() {
         command: scriptedAcpBin,
         args: ['--behave', 'next-options', '--event-log', server.acpEventLogPath]
       })
-      const pick = p.getByRole('button', { name: 'Select a project' })
-      if (await pick.isVisible().catch(() => false)) {
-        await pick.click()
-        await p.getByPlaceholder('Search projects').fill(project.name)
-        await p.getByText(project.name, { exact: true }).first().click({ timeout: 5000 })
-      }
-      await expect(p.getByRole('button', { name: project.name, exact: true })).toBeVisible({
-        timeout: 15000
-      })
+      await selectProject(p, project.name)
       await expect(p.locator(COMPOSER_SELECTOR).first()).toBeEditable({ timeout: 30000 })
       return p
     },

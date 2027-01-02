@@ -12,6 +12,12 @@ import {
   type TestInfo
 } from '../../../../e2e/node_modules/@playwright/test'
 import {
+  assertMessageSendChannel,
+  type MessageChannelCheckResult,
+  type MessageSendKind,
+  type RichMessageReason
+} from './channel-assertions.mts'
+import {
   buildMergedTimeline,
   collectEnvironmentInfo,
   formatRerunCommand,
@@ -24,11 +30,13 @@ import {
   createExternalTunnelProxyGroup,
   loadExternalBackendConfig,
   provisionExternalAccount,
+  resolveExternalBackendConfigPath,
   signInAndResolvePlaintextWorkspace,
   type ExternalBackendConfig,
   type ExternalTunnelProxyGroup
 } from './external-backend.mts'
 import { createFaultProxy, type FaultProxy, type FaultReplayFile } from './fault-proxy.mts'
+import { selectProject } from './host-endpoint.mts'
 import { checkBackendLiveness } from './preflight.mts'
 import { redactText, redactValue } from './redact.mts'
 import {
@@ -130,6 +138,14 @@ export interface CloudAcceptanceFixture {
     options: { timeoutMs: number; pollMs?: number; isDone?: (value: T) => boolean }
   ): Promise<T>
   readAcpEvents(): Promise<AcpEvent[]>
+  readDaemonLines(): Promise<string[]>
+  assertSendChannel(options: {
+    traceBefore: number
+    sessionId?: string
+    kind: MessageSendKind
+    richReason?: RichMessageReason
+    label?: string
+  }): Promise<MessageChannelCheckResult>
   readAppServerPid(): Promise<number | null>
   trackPid(label: string, pid: number | null | undefined): void
   getStateSnapshot(): Promise<Record<string, unknown>>
@@ -245,8 +261,7 @@ export async function createCloudAcceptanceFixture(
   const envBackend = process.env.LODY_ACCEPTANCE_BACKEND?.trim()
   const backend: AcceptanceBackendMode =
     options.backend ?? (envBackend === 'external' ? 'external' : 'mock')
-  const externalConfigPath =
-    options.externalConfigPath ?? process.env.LODY_ACCEPTANCE_EXTERNAL_CONFIG?.trim()
+  const externalConfigPath = resolveExternalBackendConfigPath(options.externalConfigPath)
 
   const artifactBase = process.env.LODY_ACCEPTANCE_ROUND_DIR?.trim() || options.testInfo.outputDir
   const repeatLabel = process.env.LODY_ACCEPTANCE_REPEAT_INDEX?.trim() || '1'
@@ -425,6 +440,7 @@ export async function createCloudAcceptanceFixture(
 
   const uiEvents: PipelineStageEvent[] = []
   const backendEvents: PipelineStageEvent[] = []
+  const channelChecks: MessageChannelCheckResult[] = []
   const trackedPids = new Map<string, number>()
 
   const trackPid = (label: string, pid: number | null | undefined) => {
@@ -780,15 +796,7 @@ export async function createCloudAcceptanceFixture(
         command: scriptedAcpBin,
         args: [...(configOpts?.scriptedAcpArgs ?? []), '--event-log', acpEventLogPath]
       })
-      const pick = page.getByRole('button', { name: 'Select a project' })
-      if (await pick.isVisible().catch(() => false)) {
-        await pick.click()
-        await page.getByPlaceholder('Search projects').fill(project.name)
-        await page.getByText(project.name, { exact: true }).first().click({ timeout: 5000 })
-      }
-      await expect(page.getByRole('button', { name: project.name, exact: true })).toBeVisible({
-        timeout: 15000
-      })
+      await selectProject(page, project.name)
       return { projectName: project.name }
     },
     async signInAndOpenWorkspace({ roost }) {
@@ -827,6 +835,28 @@ export async function createCloudAcceptanceFixture(
       )
       await expect(page.locator(COMPOSER_SELECTOR).first()).toBeEditable({ timeout: 30000 })
       return page
+    },
+    async readDaemonLines() {
+      return readJsonlFiles(join(dataDir, 'logs'), /^daemon-.*\.jsonl$/)
+    },
+    async assertSendChannel(checkOpts) {
+      const slice = (await fixture.readDaemonLines()).slice(checkOpts.traceBefore)
+      const result = assertMessageSendChannel({
+        daemonLines: slice,
+        sessionId: checkOpts.sessionId,
+        kind: checkOpts.kind,
+        richReason: checkOpts.richReason,
+        label: checkOpts.label
+      })
+      channelChecks.push(result)
+      if (result.reportTag) {
+        options.testInfo.annotations.push({
+          type: result.status === 'allowed_legacy_rich' ? 'legacy-channel-allowed' : 'send-channel',
+          description: result.reportTag
+        })
+        console.log(`[send-channel] ${result.reportTag}`)
+      }
+      return result
     },
     async saveFailureArtifacts(prefix: string) {
       await mkdir(artifactDir, { recursive: true })
@@ -883,6 +913,13 @@ export async function createCloudAcceptanceFixture(
         }
       }
 
+      if (channelChecks.length > 0) {
+        await writeFile(
+          join(artifactDir, 'channel-report.json'),
+          `${JSON.stringify(channelChecks, null, 2)}\n`,
+          'utf8'
+        ).catch(() => undefined)
+      }
       // Copy main-process + local app-server logs (redacted).
       await copyLogsRedacted(join(dataDir, 'logs'), join(artifactDir, 'logs'))
       await copyLogsRedacted(join(profileDir, 'logs'), join(artifactDir, 'main-process-logs'))

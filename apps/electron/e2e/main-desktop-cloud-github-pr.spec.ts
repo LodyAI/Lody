@@ -13,6 +13,7 @@ import {
   type ElectronApplication,
   type Page
 } from '../../../e2e/node_modules/@playwright/test'
+import { selectProject } from './lib/host-endpoint.mts'
 
 const electronDir = resolve(__dirname, '..')
 const repoRoot = resolve(electronDir, '../..')
@@ -416,15 +417,7 @@ test('managed GitHub credential: private repo PR status & CI render without loca
       args: ['--behave', 'next-options', '--event-log', server.acpEventLogPath]
     })
 
-    const pick = page.getByRole('button', { name: 'Select a project' })
-    if (await pick.isVisible().catch(() => false)) {
-      await pick.click()
-      await page.getByPlaceholder('Search projects').fill(project.name)
-      await page.getByText(project.name, { exact: true }).first().click({ timeout: 5000 })
-    }
-    await expect(page.getByRole('button', { name: project.name, exact: true })).toBeVisible({
-      timeout: 15000
-    })
+    await selectProject(page, project.name)
 
     // Enable worktree mode so the new session gets a git branchName for PR discovery.
     const worktreeCheckbox = page

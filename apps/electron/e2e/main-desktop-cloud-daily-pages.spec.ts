@@ -333,11 +333,13 @@ test('main desktop cloud daily pages: Today, Schedules (+proposal), Projects, Ag
     workspaceId,
     workspaceSlug,
     machineId: primaryMachineId,
+    machineName: rawMachineName,
     localProjectId,
     agentConfigId,
     agentType,
     testAccount: { email, password, userId }
   } = server.readyInfo
+  const machineName = rawMachineName || primaryMachineId
   if (!localProjectId) throw new Error('Expected localProjectId when startDaemon=true')
 
   const box = createIsolatedE2eeSandbox()
@@ -939,11 +941,11 @@ test('main desktop cloud daily pages: Today, Schedules (+proposal), Projects, Ag
       await expect(folderItem).toBeVisible({ timeout: 5000 })
       await folderItem.click()
       await page!.waitForTimeout(600)
-      // Step 1 of wizard: Choose a machine -> Lody Selfhost Dev Machine.
+      // Step 1 of wizard: Choose a machine -> backend-reported machineName.
       const chooseMachineDialog = page!.getByRole('dialog').last()
       await shot(page!, '03-projects-choose-machine')
       const remoteMachineChoice = chooseMachineDialog
-        .getByText('Lody Selfhost Dev Machine', { exact: false })
+        .getByText(machineName, { exact: false })
         .first()
       if (await remoteMachineChoice.isVisible({ timeout: 4000 }).catch(() => false)) {
         await remoteMachineChoice.click()
@@ -1042,7 +1044,7 @@ test('main desktop cloud daily pages: Today, Schedules (+proposal), Projects, Ag
       const remoteTab = page!
         .getByRole('dialog')
         .first()
-        .getByText('Lody Selfhost Dev Machine', { exact: false })
+        .getByText(machineName, { exact: false })
         .first()
       if (await remoteTab.isVisible().catch(() => false)) {
         await remoteTab.click()
@@ -1599,7 +1601,7 @@ test('main desktop cloud daily pages: Today, Schedules (+proposal), Projects, Ag
       const remoteTab = page!
         .getByRole('dialog')
         .first()
-        .getByText('Lody Selfhost Dev Machine', { exact: false })
+        .getByText(machineName, { exact: false })
         .first()
       if (await remoteTab.isVisible().catch(() => false)) {
         await remoteTab.click()
@@ -1812,7 +1814,7 @@ test('main desktop cloud daily pages: Today, Schedules (+proposal), Projects, Ag
       const remoteTab = page!
         .getByRole('dialog')
         .first()
-        .getByText('Lody Selfhost Dev Machine', { exact: false })
+        .getByText(machineName, { exact: false })
         .first()
       if (await remoteTab.isVisible().catch(() => false)) {
         await remoteTab.click()

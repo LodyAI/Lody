@@ -10,7 +10,7 @@ import {
   type ElectronApplication,
   type Page
 } from '../../../e2e/node_modules/@playwright/test'
-import { getCaseRng, resolveLocalCliHostEnv } from './lib/host-endpoint.mts'
+import { getCaseRng, resolveLocalCliHostEnv, selectProject } from './lib/host-endpoint.mts'
 
 const electronDir = resolve(__dirname, '..')
 const repoRoot = resolve(electronDir, '../..')
@@ -448,15 +448,7 @@ test('main desktop cloud: #5648 GenUI media, carousel, schedule, citations, refs
       command: scriptedAcpBin,
       args: ['--event-log', server.acpEventLogPath]
     })
-    const pick = page!.getByRole('button', { name: 'Select a project' })
-    if (await pick.isVisible().catch(() => false)) {
-      await pick.click()
-      await page!.getByPlaceholder('Search projects').fill(project.name)
-      await page!.getByText(project.name, { exact: true }).first().click({ timeout: 5000 })
-    }
-    await expect(page!.getByRole('button', { name: project.name, exact: true })).toBeVisible({
-      timeout: 15000
-    })
+    await selectProject(page!, project.name)
 
     // 1. Submit turn 1 that renders all #5648 GenUI primitives + inline leaf tags.
     const composer = page!.locator(COMPOSER_SELECTOR).first()

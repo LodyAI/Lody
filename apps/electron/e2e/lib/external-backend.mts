@@ -70,6 +70,17 @@ function assertHttpsLoopbackUrl(name: string, raw: unknown): string {
   return raw.replace(/\/+$/, '')
 }
 
+export function resolveExternalBackendConfigPath(
+  explicitPath?: string,
+  env: NodeJS.ProcessEnv = process.env
+): string | undefined {
+  const raw =
+    explicitPath?.trim() ||
+    env.LODY_ACCEPTANCE_EXTERNAL_CONFIG?.trim() ||
+    env.LODY_E2E_CLOUD_BACKEND_FILE?.trim()
+  return raw ? resolve(raw) : undefined
+}
+
 export function loadExternalBackendConfig(configPath: string): ExternalBackendConfig {
   const abs = resolve(configPath)
   const raw = JSON.parse(readFileSync(abs, 'utf8')) as Record<string, unknown>

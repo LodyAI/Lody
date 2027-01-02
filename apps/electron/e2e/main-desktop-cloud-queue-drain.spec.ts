@@ -10,7 +10,7 @@ import {
   type ElectronApplication,
   type Page
 } from '../../../e2e/node_modules/@playwright/test'
-import { getCaseRng, resolveLocalCliHostEnv } from './lib/host-endpoint.mts'
+import { getCaseRng, resolveLocalCliHostEnv, selectProject } from './lib/host-endpoint.mts'
 
 const electronDir = resolve(__dirname, '..')
 const repoRoot = resolve(electronDir, '../..')
@@ -386,15 +386,7 @@ async function createHarness() {
     async createSession(format: SessionFormat, projectName: string): Promise<string> {
       const p = page!
       await h.bridge('navigate', `/${workspaceSlug}/chat`)
-      const pick = p.getByRole('button', { name: 'Select a project' })
-      if (await pick.isVisible().catch(() => false)) {
-        await pick.click()
-        await p.getByPlaceholder('Search projects').fill(projectName)
-        await p.getByText(projectName, { exact: true }).first().click({ timeout: 5000 })
-      }
-      await expect(p.getByRole('button', { name: projectName, exact: true })).toBeVisible({
-        timeout: 15000
-      })
+      await selectProject(p, projectName)
       const initMarker = `init-${format}-${getCaseRng(test.info()).uuid().slice(0, 8)}`
       await p.locator(COMPOSER_SELECTOR).first().fill(`[MARK:${initMarker}]`)
       await expect(p.getByTestId('composer-send').first()).toBeEnabled({ timeout: 20000 })

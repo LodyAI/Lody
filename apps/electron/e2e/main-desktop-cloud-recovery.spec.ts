@@ -62,6 +62,7 @@ async function runRecoverySuite(mode: 'roost' | 'loro', testInfo: TestInfo) {
     const sendBtn = page.getByTestId('composer-send')
     const stopBtn = page.getByTestId('composer-stop')
     const initToken = d.rng.token(`${mode}-init`)
+    const traceBeforeInit = (await d.readDaemonLines()).length
     await composer.fill(`[MARK:${initToken}]`)
     await expect(sendBtn).toBeEnabled({ timeout: 15000 })
     d.recordUiEvent('ui_send_click', { marker: initToken })
@@ -85,6 +86,12 @@ async function runRecoverySuite(mode: 'roost' | 'loro', testInfo: TestInfo) {
       { timeoutMs: 30000 }
     )
     d.recordUiEvent('ui_reply_visible', { sessionId, marker: initToken })
+    await d.assertSendChannel({
+      traceBefore: traceBeforeInit,
+      sessionId,
+      kind: 'plain',
+      label: `${mode}-init`
+    })
     console.log(tag, 'created session:', sessionId)
 
     // ------------------------------------------------------------------
@@ -455,6 +462,7 @@ async function runRecoverySuite(mode: 'roost' | 'loro', testInfo: TestInfo) {
     // Scenario 4: Force-close app (SIGKILL) right after clicking Send while offline
     // ------------------------------------------------------------------
     const sigkillToken = d.rng.token(`${mode}-sigkill`)
+    const droppedBeforeS4 = d.proxy.getDroppedOrRejected()
     d.proxy.setOffline(true, 'sigkill-offline')
     await composer.fill(`[MARK:${sigkillToken}]`)
     await expect(sendBtn).toBeEnabled({ timeout: 10000 })
@@ -468,7 +476,7 @@ async function runRecoverySuite(mode: 'roost' | 'loro', testInfo: TestInfo) {
             .getByText(sigkillToken, { exact: false })
             .count()
             .catch(() => 0)
-          return inView > 0 || d.proxy.getDroppedOrRejected() > 0
+          return inView > 0 || d.proxy.getDroppedOrRejected() > droppedBeforeS4
         },
         { timeoutMs: 5000 }
       )
@@ -505,11 +513,54 @@ async function runRecoverySuite(mode: 'roost' | 'loro', testInfo: TestInfo) {
             .catch(() => 0)
           return inComp || inView > 0
         },
-        { timeoutMs: 10000 }
+        { timeoutMs: 30000 }
       )
       .catch(() => undefined)
     const s4InComposer = (await readComposerText(page2)).includes(sigkillToken)
     const s4InViewport = await viewport2.getByText(sigkillToken, { exact: false }).count()
+    let s4ScrollState: {
+      scrollTop: number
+      scrollHeight: number
+      clientHeight: number
+      distanceFromBottom: number
+      atBottom: boolean
+    } | null = null
+    if (s4InViewport > 0) {
+      s4ScrollState = await d
+        .waitFor(
+          `viewport scrolled to bottom for marker=${sigkillToken} after SIGKILL restart`,
+          async () => {
+            const metrics = await viewport2
+              .evaluate((el) => {
+                const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight
+                return {
+                  scrollTop: el.scrollTop,
+                  scrollHeight: el.scrollHeight,
+                  clientHeight: el.clientHeight,
+                  distanceFromBottom,
+                  atBottom: distanceFromBottom <= 48
+                }
+              })
+              .catch(() => null)
+            return metrics && metrics.atBottom ? metrics : null
+          },
+          { timeoutMs: 15000 }
+        )
+        .catch(async () =>
+          viewport2
+            .evaluate((el) => {
+              const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight
+              return {
+                scrollTop: el.scrollTop,
+                scrollHeight: el.scrollHeight,
+                clientHeight: el.clientHeight,
+                distanceFromBottom,
+                atBottom: distanceFromBottom <= 48
+              }
+            })
+            .catch(() => null)
+        )
+    }
     const s4AcpMatches = (await d.readAcpEvents()).filter(
       (ev) => ev.event === 'prompt-start' && ev.mode === 'reply' && ev.marker === sigkillToken
     )
@@ -519,7 +570,8 @@ async function runRecoverySuite(mode: 'roost' | 'loro', testInfo: TestInfo) {
       JSON.stringify({
         inComposer: s4InComposer,
         inViewportCount: s4InViewport,
-        acpPromptCount: s4AcpMatches.length
+        acpPromptCount: s4AcpMatches.length,
+        scroll: s4ScrollState
       })
     )
 
