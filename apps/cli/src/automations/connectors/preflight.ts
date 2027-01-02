@@ -1,7 +1,8 @@
-import { execFile } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { Duration, Effect } from 'effect';
+import { processLayer, runCommand } from '@lody/shared/node/process';
 import {
   BOT_TRIGGER_PREFLIGHT_MAX_ITEMS,
   BOT_TRIGGER_PREFLIGHT_MAX_STATE_BYTES,
@@ -130,33 +131,39 @@ function scriptFilename(runtime: BotTriggerPreflight['runtime']): string {
   }
 }
 
-function execPreflightScript(args: {
+async function execPreflightScript(args: {
   readonly command: string;
   readonly commandArgs: readonly string[];
   readonly cwd?: string;
   readonly env: NodeJS.ProcessEnv;
   readonly timeoutMs: number;
 }): Promise<{ readonly stdout: string; readonly stderr: string }> {
-  return new Promise((resolve, reject) => {
-    execFile(
-      args.command,
-      [...args.commandArgs],
-      {
-        cwd: args.cwd,
-        env: args.env,
-        timeout: args.timeoutMs,
-        maxBuffer: 256 * 1024,
-      },
-      (error, stdout, stderr) => {
-        if (error) {
-          const detail = stderr?.trim() || error.message;
-          reject(new Error(`Preflight script failed: ${detail.slice(0, 300)}`));
-          return;
-        }
-        resolve({ stdout, stderr });
-      }
+  try {
+    const result = await Effect.runPromise(
+      Effect.provide(
+        runCommand({
+          command: args.command,
+          args: [...args.commandArgs],
+          ...(args.cwd ? { cwd: args.cwd } : {}),
+          env: args.env,
+          timeout: Duration.millis(args.timeoutMs),
+          maxOutputBytes: 256 * 1024,
+        }),
+        processLayer({})
+      )
     );
-  });
+    const stdout = result.stdout.toString('utf8');
+    const stderr = result.stderr.toString('utf8');
+    if (result.code !== 0) {
+      const detail = stderr.trim() || `exit code ${result.code ?? result.signal ?? 'unknown'}`;
+      throw new Error(`Preflight script failed: ${detail.slice(0, 300)}`);
+    }
+    return { stdout, stderr };
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith('Preflight script failed')) throw error;
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(`Preflight script failed: ${detail.slice(0, 300)}`);
+  }
 }
 
 /**
