@@ -15,6 +15,11 @@ import {
   useTurnRange,
 } from '../src/hooks/use-conversation-view';
 import { useIncrementalSearchBlocks } from '../src/hooks/use-incremental-search-blocks';
+import { useRoostInSessionSearch } from '../src/hooks/use-roost-in-session-search';
+import {
+  getElectronIpcBridgeOverride,
+  setElectronIpcBridgeOverride,
+} from '../src/lib/electron-ipc-client';
 import {
   createConversationSession,
   createConversationViewFromReader,
@@ -605,6 +610,870 @@ describe('conversation view React readers', () => {
     expect(acquired).toEqual([[loadedFrom, view.turnCount]]);
     expect(blocks.every((block) => block.messageIndex >= loadedFrom)).toBe(true);
     await act(async () => root.render(null));
+  });
+
+  it('acquires only newly prepended ranges on structure updates without releasing existing leases', async () => {
+    const makeTurn = (id: string, text: string): SessionHistory => ({
+      id,
+      role: 'user',
+      timestamp: '2026-12-10T00:00:00.000Z',
+      items: [{ type: 'text', text }],
+    });
+    const initialTurns = [makeTurn('t-3', 'newest message'), makeTurn('t-4', 'tail reply')];
+    const allTurns = [
+      makeTurn('t-1', 'older match'),
+      makeTurn('t-2', 'older reply'),
+      ...initialTurns,
+    ];
+    let currentTurns = initialTurns;
+    let listeners = new Set<(change: { kind: 'structure'; from: number; to: number }) => void>();
+    const acquired: Array<{ ids: string[]; released: boolean }> = [];
+    const mockView: ConversationView = {
+      sessionId: 'sess-no-churn' as never,
+      get turnCount() {
+        return currentTurns.length;
+      },
+      version: 1,
+      structureVersion: 1,
+      lastUpdateAt: null,
+      ready: Promise.resolve(),
+      index: (i) => {
+        const t = currentTurns[i];
+        return t ? { id: t.id, role: t.role, itemCount: 1 } : undefined;
+      },
+      indexOf: (id) => currentTurns.findIndex((t) => t.id === id),
+      readAll: async () => currentTurns,
+      readMetadata: async () => [],
+      turn: (i) => currentTurns[i],
+      isHydrated: () => true,
+      acquireDirectory: () => ({ ready: Promise.resolve(), release: () => undefined }),
+      acquireRange: (from, to) => {
+        const record = {
+          ids: currentTurns.slice(from, to).map((t) => t.id),
+          released: false,
+        };
+        acquired.push(record);
+        return {
+          ready: Promise.resolve(),
+          release: () => {
+            record.released = true;
+          },
+        };
+      },
+      subscribe: (listener) => {
+        listeners.add(listener as never);
+        return () => listeners.delete(listener as never);
+      },
+      dispose: () => undefined,
+    };
+
+    function Probe() {
+      useIncrementalSearchBlocks(mockView, true);
+      return null;
+    }
+    await act(async () => root.render(<Probe />));
+    await flush();
+    expect(acquired).toEqual([{ ids: ['t-3', 't-4'], released: false }]);
+
+    // Prepend two older turns: only ['t-1', 't-2'] is acquired and the first lease stays alive.
+    currentTurns = allTurns;
+    await act(async () => {
+      for (const listener of listeners) listener({ kind: 'structure', from: 0, to: 4 });
+    });
+    await flush();
+    expect(acquired).toEqual([
+      { ids: ['t-3', 't-4'], released: false },
+      { ids: ['t-1', 't-2'], released: false },
+    ]);
+
+    // Unmount releases both leases.
+    await act(async () => root.render(null));
+    expect(acquired.every((entry) => entry.released)).toBe(true);
+  });
+});
+
+describe('useRoostInSessionSearch', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    vi.useRealTimers();
+  });
+
+  it('stays searching while indexing, then returns exact chronological verified matches with tail merge', async () => {
+    vi.useFakeTimers();
+    const prev = getElectronIpcBridgeOverride();
+    let callCount = 0;
+    setElectronIpcBridgeOverride({
+      nativeWorkspaceMeta: true,
+      invoke: async (channel) => {
+        if (channel !== 'nativeWorkspaceMeta.searchSessionMessages') return null;
+        callCount += 1;
+        if (callCount === 1) {
+          return { status: 'indexing', matches: [], truncated: false };
+        }
+        return {
+          status: 'ready',
+          matches: [
+            { messageId: 'm-1', timeMs: 1_000 },
+            // False positive from NFKC/fast2s folding — UI exact matcher must exclude it.
+            { messageId: 'm-false-pos', timeMs: 2_000 },
+            { messageId: 'm-3', timeMs: 3_000 },
+          ],
+          truncated: false,
+        };
+      },
+    });
+
+    const makeAssistantTurn = (id: string, text: string): SessionHistory => ({
+      id,
+      role: 'assistant',
+      timestamp: '2026-12-10T00:00:00.000Z',
+      items: [{ type: 'text', text }],
+    });
+    const tailTurn = makeAssistantTurn('m-tail', 'Tail unsynced NEEDLE 中文');
+    const fetchedMap = new Map<string, SessionHistory>([
+      ['m-1', makeAssistantTurn('m-1', 'Earliest needle 中文')],
+      ['m-false-pos', makeAssistantTurn('m-false-pos', '繁體字 only no needle here')],
+      ['m-3', makeAssistantTurn('m-3', 'Middle **needle** 中文')],
+    ]);
+    const readTurnsById = vi.fn(async (ids: readonly string[]) => {
+      const out = new Map<string, SessionHistory>();
+      for (const id of ids) {
+        const hit = fetchedMap.get(id);
+        if (hit) out.set(id, hit);
+      }
+      return out;
+    });
+    const mockView: ConversationView = {
+      sessionId: 's-roost' as never,
+      turnCount: 1,
+      version: 1,
+      structureVersion: 1,
+      lastUpdateAt: null,
+      ready: Promise.resolve(),
+      index: (i) => (i === 0 ? { id: tailTurn.id, role: tailTurn.role, itemCount: 1 } : undefined),
+      indexOf: (id) => (id === tailTurn.id ? 0 : -1),
+      readAll: async () => [tailTurn],
+      readMetadata: async () => [],
+      turn: (i) => (i === 0 ? tailTurn : undefined),
+      isHydrated: () => true,
+      readTurnsById,
+      acquireRange: () => ({ ready: Promise.resolve(), release: () => undefined }),
+      subscribe: () => () => undefined,
+      dispose: () => undefined,
+    };
+
+    let latest: ReturnType<typeof useRoostInSessionSearch> | undefined;
+    function Harness() {
+      latest = useRoostInSessionSearch({
+        enabled: true,
+        isSearchOpen: true,
+        workspaceId: 'ws-1',
+        sessionId: 's-roost',
+        view: mockView,
+        normalizedQuery: 'needle',
+      });
+      return null;
+    }
+
+    try {
+      await act(async () => root.render(<Harness />));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(latest?.isSearching).toBe(true);
+      expect(latest?.fallbackToFullScan).toBe(false);
+
+      await act(async () => {
+        vi.advanceTimersByTime(300);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(latest?.isSearching).toBe(false);
+      expect(latest?.fallbackToFullScan).toBe(false);
+      expect(readTurnsById).toHaveBeenCalledWith(['m-1', 'm-false-pos', 'm-3']);
+      expect(latest?.blocks.map((b) => b.messageId)).toEqual([
+        'm-1',
+        'm-false-pos',
+        'm-3',
+        'm-tail',
+      ]);
+      // Exact UI markdown stripping turned "**needle**" into "needle" for m-3.
+      expect(latest?.blocks.find((b) => b.messageId === 'm-3')?.text).toBe('Middle needle 中文');
+    } finally {
+      setElectronIpcBridgeOverride(prev);
+    }
+  });
+
+  it('retries transient busy errors from readTurnsById instead of falling back to full scan', async () => {
+    vi.useFakeTimers();
+    const prev = getElectronIpcBridgeOverride();
+    setElectronIpcBridgeOverride({
+      nativeWorkspaceMeta: true,
+      invoke: async (channel) => {
+        if (channel !== 'nativeWorkspaceMeta.searchSessionMessages') return null;
+        return {
+          status: 'ready',
+          matches: [{ messageId: 'm-1', timeMs: 1_000 }],
+          truncated: false,
+        };
+      },
+    });
+    const turn: SessionHistory = {
+      id: 'm-1',
+      role: 'user',
+      timestamp: '2026-12-10T00:00:00.000Z',
+      items: [{ type: 'text', text: 'Earliest needle' }],
+    };
+    let readAttempts = 0;
+    const readTurnsById = vi.fn(async () => {
+      readAttempts += 1;
+      if (readAttempts === 1) {
+        throw Object.assign(new Error('busy'), { code: -32001 });
+      }
+      return new Map<string, SessionHistory>([['m-1', turn]]);
+    });
+    const mockView: ConversationView = {
+      sessionId: 's-roost' as never,
+      turnCount: 0,
+      version: 1,
+      structureVersion: 1,
+      lastUpdateAt: null,
+      ready: Promise.resolve(),
+      index: () => undefined,
+      indexOf: () => -1,
+      readAll: async () => [],
+      readMetadata: async () => [],
+      turn: () => undefined,
+      isHydrated: () => false,
+      readTurnsById,
+      acquireRange: () => ({ ready: Promise.resolve(), release: () => undefined }),
+      subscribe: () => () => undefined,
+      dispose: () => undefined,
+    };
+
+    let latest: ReturnType<typeof useRoostInSessionSearch> | undefined;
+    function Harness() {
+      latest = useRoostInSessionSearch({
+        enabled: true,
+        isSearchOpen: true,
+        workspaceId: 'ws-1',
+        sessionId: 's-roost',
+        view: mockView,
+        normalizedQuery: 'needle',
+      });
+      return null;
+    }
+
+    try {
+      await act(async () => root.render(<Harness />));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(readAttempts).toBe(1);
+      expect(latest?.isSearching).toBe(true);
+      expect(latest?.fallbackToFullScan).toBe(false);
+
+      await act(async () => {
+        vi.advanceTimersByTime(150);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(readAttempts).toBe(2);
+      expect(latest?.isSearching).toBe(false);
+      expect(latest?.fallbackToFullScan).toBe(false);
+      expect(latest?.blocks.map((b) => b.messageId)).toEqual(['m-1']);
+    } finally {
+      setElectronIpcBridgeOverride(prev);
+    }
+  });
+
+  it('falls back to incremental scan when backend reports disabled', async () => {
+    const prev = getElectronIpcBridgeOverride();
+    setElectronIpcBridgeOverride({
+      nativeWorkspaceMeta: true,
+      invoke: async () => ({ status: 'disabled', matches: [], truncated: false }),
+    });
+    const mockView: ConversationView = {
+      sessionId: 's-roost' as never,
+      turnCount: 0,
+      version: 1,
+      structureVersion: 1,
+      lastUpdateAt: null,
+      ready: Promise.resolve(),
+      index: () => undefined,
+      indexOf: () => -1,
+      readAll: async () => [],
+      readMetadata: async () => [],
+      turn: () => undefined,
+      isHydrated: () => false,
+      readTurnsById: async () => new Map(),
+      acquireRange: () => ({ ready: Promise.resolve(), release: () => undefined }),
+      subscribe: () => () => undefined,
+      dispose: () => undefined,
+    };
+    let latest: ReturnType<typeof useRoostInSessionSearch> | undefined;
+    function Harness() {
+      latest = useRoostInSessionSearch({
+        enabled: true,
+        isSearchOpen: true,
+        workspaceId: 'ws-1',
+        sessionId: 's-roost',
+        view: mockView,
+        normalizedQuery: 'needle',
+      });
+      return null;
+    }
+    try {
+      await act(async () => root.render(<Harness />));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(latest?.fallbackToFullScan).toBe(true);
+      expect(latest?.isSearching).toBe(false);
+    } finally {
+      setElectronIpcBridgeOverride(prev);
+    }
+  });
+
+  it('shows existing hits and stays searching on stale status until ready catches up', async () => {
+    vi.useFakeTimers();
+    const prev = getElectronIpcBridgeOverride();
+    let calls = 0;
+    setElectronIpcBridgeOverride({
+      nativeWorkspaceMeta: true,
+      invoke: async () => {
+        calls += 1;
+        if (calls === 1) {
+          return {
+            status: 'stale',
+            matches: [{ messageId: 'm-old', timeMs: 1_000 }],
+            truncated: false,
+          };
+        }
+        return {
+          status: 'ready',
+          matches: [
+            { messageId: 'm-old', timeMs: 1_000 },
+            { messageId: 'm-new', timeMs: 2_000 },
+          ],
+          truncated: false,
+        };
+      },
+    });
+    const turns = new Map<string, SessionHistory>([
+      [
+        'm-old',
+        { id: 'm-old', role: 'user', timestamp: '', items: [{ type: 'text', text: 'old needle' }] },
+      ],
+      [
+        'm-new',
+        { id: 'm-new', role: 'user', timestamp: '', items: [{ type: 'text', text: 'new needle' }] },
+      ],
+    ]);
+    const mockView: ConversationView = {
+      sessionId: 's-roost' as never,
+      turnCount: 0,
+      version: 1,
+      structureVersion: 1,
+      lastUpdateAt: null,
+      ready: Promise.resolve(),
+      index: () => undefined,
+      indexOf: () => -1,
+      readAll: async () => [],
+      readMetadata: async () => [],
+      turn: () => undefined,
+      isHydrated: () => false,
+      readTurnsById: async (ids) => {
+        const out = new Map<string, SessionHistory>();
+        for (const id of ids) {
+          const hit = turns.get(id);
+          if (hit) out.set(id, hit);
+        }
+        return out;
+      },
+      acquireRange: () => ({ ready: Promise.resolve(), release: () => undefined }),
+      subscribe: () => () => undefined,
+      dispose: () => undefined,
+    };
+    let latest: ReturnType<typeof useRoostInSessionSearch> | undefined;
+    function Harness() {
+      latest = useRoostInSessionSearch({
+        enabled: true,
+        isSearchOpen: true,
+        workspaceId: 'ws-1',
+        sessionId: 's-roost',
+        view: mockView,
+        normalizedQuery: 'needle',
+      });
+      return null;
+    }
+    try {
+      await act(async () => root.render(<Harness />));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(latest?.isSearching).toBe(true);
+      expect(latest?.fallbackToFullScan).toBe(false);
+      expect(latest?.blocks.map((b) => b.messageId)).toEqual(['m-old']);
+
+      await act(async () => {
+        vi.advanceTimersByTime(300);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(latest?.isSearching).toBe(false);
+      expect(latest?.fallbackToFullScan).toBe(false);
+      expect(latest?.blocks.map((b) => b.messageId)).toEqual(['m-old', 'm-new']);
+    } finally {
+      setElectronIpcBridgeOverride(prev);
+    }
+  });
+
+  it('falls back to full scan when backend reports truncated results', async () => {
+    const prev = getElectronIpcBridgeOverride();
+    setElectronIpcBridgeOverride({
+      nativeWorkspaceMeta: true,
+      invoke: async () => ({
+        status: 'ready',
+        matches: [{ messageId: 'm-1', timeMs: 1_000 }],
+        truncated: true,
+      }),
+    });
+    const mockView: ConversationView = {
+      sessionId: 's-roost' as never,
+      turnCount: 0,
+      version: 1,
+      structureVersion: 1,
+      lastUpdateAt: null,
+      ready: Promise.resolve(),
+      index: () => undefined,
+      indexOf: () => -1,
+      readAll: async () => [],
+      readMetadata: async () => [],
+      turn: () => undefined,
+      isHydrated: () => false,
+      readTurnsById: async () => new Map(),
+      acquireRange: () => ({ ready: Promise.resolve(), release: () => undefined }),
+      subscribe: () => () => undefined,
+      dispose: () => undefined,
+    };
+    let latest: ReturnType<typeof useRoostInSessionSearch> | undefined;
+    function Harness() {
+      latest = useRoostInSessionSearch({
+        enabled: true,
+        isSearchOpen: true,
+        workspaceId: 'ws-1',
+        sessionId: 's-roost',
+        view: mockView,
+        normalizedQuery: 'common',
+      });
+      return null;
+    }
+    try {
+      await act(async () => root.render(<Harness />));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(latest?.fallbackToFullScan).toBe(true);
+      expect(latest?.isSearching).toBe(false);
+    } finally {
+      setElectronIpcBridgeOverride(prev);
+    }
+  });
+
+  it('updates live on streaming content changes and rechecks backend on structure appends', async () => {
+    vi.useFakeTimers();
+    const prev = getElectronIpcBridgeOverride();
+    let backendCalls = 0;
+    setElectronIpcBridgeOverride({
+      nativeWorkspaceMeta: true,
+      invoke: async () => {
+        backendCalls += 1;
+        return {
+          status: 'ready',
+          matches: [],
+          truncated: false,
+        };
+      },
+    });
+    const listeners = new Set<Parameters<ConversationView['subscribe']>[0]>();
+    let tailTurns: SessionHistory[] = [
+      { id: 't-1', role: 'assistant', timestamp: '', items: [{ type: 'text', text: 'initial' }] },
+    ];
+    const mockView: ConversationView = {
+      sessionId: 's-roost' as never,
+      get turnCount() {
+        return tailTurns.length;
+      },
+      version: 1,
+      structureVersion: 1,
+      lastUpdateAt: null,
+      ready: Promise.resolve(),
+      index: (i) => (tailTurns[i] ? { id: tailTurns[i]!.id, role: tailTurns[i]!.role } : undefined),
+      indexOf: (id) => tailTurns.findIndex((t) => t.id === id),
+      readAll: async () => tailTurns,
+      readMetadata: async () => [],
+      turn: (i) => tailTurns[i],
+      isHydrated: () => true,
+      readTurnsById: async () => new Map(),
+      acquireRange: () => ({ ready: Promise.resolve(), release: () => undefined }),
+      subscribe: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      dispose: () => undefined,
+    };
+    let latest: ReturnType<typeof useRoostInSessionSearch> | undefined;
+    function Harness() {
+      latest = useRoostInSessionSearch({
+        enabled: true,
+        isSearchOpen: true,
+        workspaceId: 'ws-1',
+        sessionId: 's-roost',
+        view: mockView,
+        normalizedQuery: 'streamed',
+      });
+      return null;
+    }
+    try {
+      await act(async () => root.render(<Harness />));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(backendCalls).toBe(1);
+      expect(latest?.blocks.map((b) => b.text)).toEqual(['initial']);
+
+      // Streaming content update reaches blocks live with zero extra backend calls.
+      tailTurns = [
+        {
+          id: 't-1',
+          role: 'assistant',
+          timestamp: '',
+          items: [{ type: 'text', text: 'streamed needle arrived' }],
+        },
+      ];
+      await act(async () => {
+        for (const l of listeners) l({ kind: 'content', id: 't-1' } as never);
+        vi.advanceTimersByTime(32);
+        await Promise.resolve();
+      });
+      expect(latest?.blocks.map((b) => b.text)).toEqual(['streamed needle arrived']);
+      expect(backendCalls).toBe(1);
+
+      // Structure change schedules a debounced backend recheck.
+      tailTurns = [
+        ...tailTurns,
+        { id: 't-2', role: 'user', timestamp: '', items: [{ type: 'text', text: 'follow up' }] },
+      ];
+      await act(async () => {
+        for (const l of listeners) l({ kind: 'structure', from: 0, to: tailTurns.length });
+        vi.advanceTimersByTime(300);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(backendCalls).toBe(2);
+      expect(latest?.blocks.map((b) => b.messageId)).toEqual(['t-1', 't-2']);
+    } finally {
+      setElectronIpcBridgeOverride(prev);
+    }
+  });
+
+  it('falls back to full scan after bounded retries when indexing never finishes', async () => {
+    vi.useFakeTimers();
+    const prev = getElectronIpcBridgeOverride();
+    let calls = 0;
+    setElectronIpcBridgeOverride({
+      nativeWorkspaceMeta: true,
+      invoke: async () => {
+        calls += 1;
+        return { status: 'indexing', matches: [], truncated: false };
+      },
+    });
+    const mockView: ConversationView = {
+      sessionId: 's-roost' as never,
+      turnCount: 0,
+      version: 1,
+      structureVersion: 1,
+      lastUpdateAt: null,
+      ready: Promise.resolve(),
+      index: () => undefined,
+      indexOf: () => -1,
+      readAll: async () => [],
+      readMetadata: async () => [],
+      turn: () => undefined,
+      isHydrated: () => false,
+      readTurnsById: async () => new Map(),
+      acquireRange: () => ({ ready: Promise.resolve(), release: () => undefined }),
+      subscribe: () => () => undefined,
+      dispose: () => undefined,
+    };
+    let latest: ReturnType<typeof useRoostInSessionSearch> | undefined;
+    function Harness() {
+      latest = useRoostInSessionSearch({
+        enabled: true,
+        isSearchOpen: true,
+        workspaceId: 'ws-1',
+        sessionId: 's-roost',
+        view: mockView,
+        normalizedQuery: 'needle',
+      });
+      return null;
+    }
+    try {
+      await act(async () => root.render(<Harness />));
+      for (let step = 0; step < 15; step += 1) {
+        await act(async () => {
+          vi.advanceTimersByTime(2_100);
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+      }
+      expect(calls).toBe(13);
+      expect(latest?.fallbackToFullScan).toBe(true);
+      expect(latest?.isSearching).toBe(false);
+    } finally {
+      setElectronIpcBridgeOverride(prev);
+    }
+  });
+
+  it('keeps using the index and clears Searching during a 60s streaming reply while cursors advance', async () => {
+    vi.useFakeTimers();
+    const prev = getElectronIpcBridgeOverride();
+    let calls = 0;
+    let indexed = 10_000;
+    let target = 10_001;
+    setElectronIpcBridgeOverride({
+      nativeWorkspaceMeta: true,
+      invoke: async () => {
+        calls += 1;
+        const res = {
+          status: 'stale' as const,
+          matches: [{ messageId: 'm-old', timeMs: 1_000 }],
+          truncated: false,
+          indexedCursor: indexed,
+          supplementalCursor: indexed,
+          targetCursor: target,
+        };
+        // Simulate index continuously advancing while a long streaming reply pushes target ahead.
+        indexed += 1;
+        target += 1;
+        return res;
+      },
+    });
+    const readTurnsById = vi.fn(
+      async () =>
+        new Map<string, SessionHistory>([
+          [
+            'm-old',
+            {
+              id: 'm-old',
+              role: 'user',
+              timestamp: '',
+              items: [{ type: 'text', text: 'old needle' }],
+            },
+          ],
+        ])
+    );
+    const mockView: ConversationView = {
+      sessionId: 's-roost' as never,
+      turnCount: 0,
+      version: 1,
+      structureVersion: 1,
+      lastUpdateAt: null,
+      ready: Promise.resolve(),
+      index: () => undefined,
+      indexOf: () => -1,
+      readAll: async () => [],
+      readMetadata: async () => [],
+      turn: () => undefined,
+      isHydrated: () => false,
+      readTurnsById,
+      acquireRange: () => ({ ready: Promise.resolve(), release: () => undefined }),
+      subscribe: () => () => undefined,
+      dispose: () => undefined,
+    };
+    let latest: ReturnType<typeof useRoostInSessionSearch> | undefined;
+    function Harness() {
+      latest = useRoostInSessionSearch({
+        enabled: true,
+        isSearchOpen: true,
+        workspaceId: 'ws-1',
+        sessionId: 's-roost',
+        view: mockView,
+        normalizedQuery: 'needle',
+      });
+      return null;
+    }
+    try {
+      await act(async () => root.render(<Harness />));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(latest?.blocks.map((b) => b.messageId)).toEqual(['m-old']);
+      expect(latest?.isSearching).toBe(true);
+      expect(latest?.fallbackToFullScan).toBe(false);
+
+      // Poll 30+ times (well past MAX_INDEX_RETRY_ATTEMPTS = 12): index advances each time.
+      for (let step = 0; step < 30; step += 1) {
+        await act(async () => {
+          vi.advanceTimersByTime(300);
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+      }
+      expect(calls).toBeGreaterThan(25);
+      expect(latest?.fallbackToFullScan).toBe(false);
+      expect(latest?.isSearching).toBe(false);
+      expect(latest?.blocks.map((b) => b.messageId)).toEqual(['m-old']);
+      // Old cached message is fetched only once across all streaming polls.
+      expect(readTurnsById).toHaveBeenCalledTimes(1);
+    } finally {
+      setElectronIpcBridgeOverride(prev);
+    }
+  });
+
+  it('evicts cached unhydrated ids removed or edited out after recheck', async () => {
+    vi.useFakeTimers();
+    const prev = getElectronIpcBridgeOverride();
+    let call = 0;
+    setElectronIpcBridgeOverride({
+      nativeWorkspaceMeta: true,
+      invoke: async () => {
+        call += 1;
+        if (call === 1) {
+          return {
+            status: 'ready',
+            matches: [
+              { messageId: 'm-1', timeMs: 1_000 },
+              { messageId: 'm-2', timeMs: 2_000 },
+            ],
+            truncated: false,
+            indexedCursor: 10,
+            supplementalCursor: 10,
+            targetCursor: 10,
+          };
+        }
+        if (call === 2) {
+          // m-1 was recalled/edited so it is no longer returned by backend.
+          return {
+            status: 'ready',
+            matches: [{ messageId: 'm-2', timeMs: 2_000 }],
+            truncated: false,
+            indexedCursor: 11,
+            supplementalCursor: 11,
+            targetCursor: 11,
+          };
+        }
+        // Even a stale response with empty matches must clear previously cached ids.
+        return {
+          status: 'stale',
+          matches: [],
+          truncated: false,
+          indexedCursor: 12,
+          supplementalCursor: 12,
+          targetCursor: 13,
+        };
+      },
+    });
+    const listeners = new Set<Parameters<ConversationView['subscribe']>[0]>();
+    const turns = new Map<string, SessionHistory>([
+      [
+        'm-1',
+        { id: 'm-1', role: 'user', timestamp: '', items: [{ type: 'text', text: 'first needle' }] },
+      ],
+      [
+        'm-2',
+        {
+          id: 'm-2',
+          role: 'user',
+          timestamp: '',
+          items: [{ type: 'text', text: 'second needle' }],
+        },
+      ],
+    ]);
+    const mockView: ConversationView = {
+      sessionId: 's-roost' as never,
+      turnCount: 0,
+      version: 1,
+      structureVersion: 1,
+      lastUpdateAt: null,
+      ready: Promise.resolve(),
+      index: () => undefined,
+      indexOf: () => -1,
+      readAll: async () => [],
+      readMetadata: async () => [],
+      turn: () => undefined,
+      isHydrated: () => false,
+      readTurnsById: async (ids) => {
+        const out = new Map<string, SessionHistory>();
+        for (const id of ids) {
+          const hit = turns.get(id);
+          if (hit) out.set(id, hit);
+        }
+        return out;
+      },
+      acquireRange: () => ({ ready: Promise.resolve(), release: () => undefined }),
+      subscribe: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      dispose: () => undefined,
+    };
+    let latest: ReturnType<typeof useRoostInSessionSearch> | undefined;
+    function Harness() {
+      latest = useRoostInSessionSearch({
+        enabled: true,
+        isSearchOpen: true,
+        workspaceId: 'ws-1',
+        sessionId: 's-roost',
+        view: mockView,
+        normalizedQuery: 'needle',
+      });
+      return null;
+    }
+    try {
+      await act(async () => root.render(<Harness />));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(latest?.blocks.map((b) => b.messageId)).toEqual(['m-1', 'm-2']);
+
+      await act(async () => {
+        for (const l of listeners) l({ kind: 'structure', from: 0, to: 1 });
+        vi.advanceTimersByTime(300);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(latest?.blocks.map((b) => b.messageId)).toEqual(['m-2']);
+
+      await act(async () => {
+        for (const l of listeners) l({ kind: 'structure', from: 0, to: 1 });
+        vi.advanceTimersByTime(300);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(latest?.blocks.map((b) => b.messageId)).toEqual([]);
+    } finally {
+      setElectronIpcBridgeOverride(prev);
+    }
   });
 });
 

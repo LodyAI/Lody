@@ -184,6 +184,8 @@ export interface ConversationView {
       readonly isCancelled?: () => boolean;
     }
   ): Promise<{ bodies: ReadonlyMap<string, SessionHistory>; stale: boolean }>;
+  /** Optional O(k) targeted read of specific turns by business id (no pinning/eviction churn). */
+  readTurnsById?(turnIds: readonly string[]): Promise<ReadonlyMap<string, SessionHistory>>;
   /** Prepends one older directory page when the backend supports paging. */
   loadOlder?(): Promise<boolean>;
   /** Load the complete directory, or stop once a requested turn is found.

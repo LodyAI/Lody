@@ -2090,6 +2090,121 @@ export function createConversationViewFromReader(
     return wrapped;
   };
 
+  /**
+   * Walks backward across cursor-addressed pages until `throughTurnId` is found
+   * (or the start of history is reached), then applies all accumulated pages in
+   * one single `structure` update so targeted jumps avoid per-page O(N^2)
+   * rebuilds and background derivation bursts.
+   */
+  const loadOlderThrough = async (
+    throughTurnId: string,
+    limit: number,
+    isCancelled: () => boolean
+  ): Promise<boolean> => {
+    if (!pagedReader || disposed || !cursorAddressed || !hasMoreOlder || !olderCursor) {
+      return false;
+    }
+    if (olderPageRequest) {
+      await olderPageRequest;
+      if (disposed || isCancelled() || indexById.has(throughTurnId)) {
+        return indexById.has(throughTurnId);
+      }
+      if (!hasMoreOlder || !olderCursor) return false;
+    }
+    const boundedLimit = clampDirectoryPageLimit(limit);
+    const structureBefore = structureEpoch;
+    const seen = new Set(indexById.keys());
+    const collectedPages: SessionHistoryDirectoryPage[] = [];
+    let currentCursor: string | null = olderCursor;
+    let nextHasMore: boolean = hasMoreOlder;
+    let found = false;
+    let readErr: unknown;
+    const request = (async () => {
+      while (
+        !disposed &&
+        !isCancelled() &&
+        structureEpoch === structureBefore &&
+        nextHasMore &&
+        currentCursor !== null
+      ) {
+        let page: SessionHistoryDirectoryPage;
+        try {
+          page = await pagedReader.readOlder(currentCursor, boundedLimit);
+          validatePage(page);
+        } catch (error) {
+          if (!disposed && structureEpoch === structureBefore && !isCancelled()) {
+            const code =
+              error && typeof error === 'object' ? (error as { code?: unknown }).code : undefined;
+            if (code !== 'busy') {
+              rebasePending = true;
+              rebaseEpoch += 1;
+              mergeDirty(0, Math.max(ids.length, DIRECTORY_PAGE_SIZE));
+              scheduleFlushRetry();
+            }
+          }
+          readErr = error;
+          break;
+        }
+        if (disposed || structureEpoch !== structureBefore || isCancelled()) break;
+        if (isPositionalPage(page)) {
+          await applyPagedWindow(page, { expectedStructureEpoch: structureBefore });
+          return true;
+        }
+        let added = 0;
+        for (const [offset, entry] of page.rows.entries()) {
+          const rowId = rowFromDirectory(entry, offset).id;
+          if (seen.has(rowId)) continue;
+          seen.add(rowId);
+          added += 1;
+          if (rowId === throughTurnId) found = true;
+        }
+        if (added > 0) collectedPages.unshift(page);
+        const pageCursor = page.hasMoreOlder ? page.cursor : null;
+        const pageHasMore = page.hasMoreOlder && pageCursor !== null;
+        if (!pageHasMore || pageCursor === currentCursor) {
+          nextHasMore = false;
+          currentCursor = null;
+          break;
+        }
+        currentCursor = pageCursor;
+        nextHasMore = pageHasMore;
+        if (found) break;
+      }
+      if (disposed || structureEpoch !== structureBefore) return false;
+      if (collectedPages.length === 0) {
+        if (readErr !== undefined) throw readErr;
+        if (!nextHasMore && hasMoreOlder) {
+          hasMoreOlder = false;
+          olderCursor = null;
+          structureEpoch += 1;
+          bump();
+          emit({ kind: 'structure', from: 0, to: ids.length });
+          wakeDirectoryLeases();
+          return true;
+        }
+        return false;
+      }
+      const mergedRows: SessionDirectoryRow[] = [];
+      for (const page of collectedPages) {
+        for (const row of page.rows) mergedRows.push(row);
+      }
+      const merged: SessionHistoryDirectoryPage = {
+        rows: mergedRows,
+        hasMoreOlder: nextHasMore,
+        cursor: nextHasMore ? currentCursor : null,
+      };
+      const applied = applyCursorOlderPage(merged, structureBefore);
+      if (readErr !== undefined) throw readErr;
+      return applied;
+    })();
+    let wrapped: Promise<boolean>;
+    wrapped = request.finally(() => {
+      if (olderPageRequest === wrapped) olderPageRequest = undefined;
+    });
+    olderPageRequest = wrapped;
+    return wrapped;
+  };
+
   const readDetached = async (
     positions: readonly number[],
     options: {
@@ -2239,7 +2354,11 @@ export function createConversationViewFromReader(
             continue;
           }
           try {
-            const progressed = readyNow && (await loadOlder(pageSize));
+            const progressed =
+              readyNow &&
+              (throughTurnId !== undefined && cursorAddressed
+                ? await loadOlderThrough(throughTurnId, maxLeasePageSize, () => released)
+                : await loadOlder(pageSize));
             if (released || disposed) return;
             if (progressed) {
               retryDelay = 50;
@@ -2386,6 +2505,23 @@ export function createConversationViewFromReader(
     },
     loadOlder: () => loadOlder(),
     readDetached,
+    ...(reader.readTurns
+      ? {
+          readTurnsById: async (turnIds: readonly string[]) => {
+            const out = new Map<string, SessionHistory>();
+            if (disposed || turnIds.length === 0) return out;
+            const reads = await reader.readTurns!(turnIds);
+            if (disposed) return out;
+            turnIds.forEach((id, idx) => {
+              const entry = reads[idx];
+              if (entry && entry.state === 'ready') {
+                out.set(id, entry.turn as unknown as SessionHistory);
+              }
+            });
+            return out;
+          },
+        }
+      : {}),
     acquireDirectory,
     ...(reader.readSessionFacts
       ? {
