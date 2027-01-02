@@ -66,7 +66,7 @@ converted into a task in one step.
   stored; across time zones this differs by at most one day).
 - The stream scrolls vertically: today on top, then earlier non-empty dates downward, each with a date header.
   Today always shows, even when empty. Empty dates are skipped; a registered date whose content was cleared is
-  not shown and its document is not deleted.
+  not shown and its document is not deleted. Pending moves retain a separate recovery entry in the calendar.
 - Future dates are not part of the stream. The calendar entry jumps to any past or future date (even empty); the
   stream re-anchors with that date on top, followed by earlier non-empty dates. Registered dates carry a mark in
   the calendar (documents are not loaded to decide emptiness). Away from today a "Back to today" button floats.
@@ -164,7 +164,7 @@ User decisions (2026-12-17); the shared data and protocol contract is
 - A node can be a multi-line code block (monospace, language label, copy button, horizontal scroll, long code
   folded to 20 lines) or a table (rendered as a grid with horizontal scroll inside its row; desktop and Web edit
   cells in place and insert, delete, move and align rows and columns). Two people editing one table at once,
-  including adding columns or rows, always end with a well-formed table. Typing ` ``` ` and Enter in an empty node
+  including adding columns or rows, always end with a well-formed table. Preserve unapplied edits as actionable conflicts during concurrent cell creation or first upgrades across versions. Typing ` ``` ` and Enter in an empty node
   starts a code block; a `$$` block pastes as a math code block.
 - Any text node can hold one image below its text, inserted by paste, drop or the node menu on desktop and Web.
   Images are always uploaded, never stored in the page: to storage separate from conversation attachments that
@@ -429,8 +429,7 @@ switching, live conversation mentions and Convert to task capabilities, adapted 
 - One Loro `UndoManager` per page, with Lexical's own history disabled. Split, merge, multi-line paste and
   conversion are each one undo step; undo and redo restore the node and caret. A move between dates (a drag or
   Move to today) is one step on each page, joined: one undo or redo on either page steps both pages, as long as
-  neither page changed since (by this client or a peer); after that each page undoes on its own. A cut and paste
-  across dates stays one step on each page, with no linked undo.
+  neither page changed since (by this client or a peer). Later ordinary edits undo independently. Under the [independent plugin proposal](workspace-plugins.md), undo or redo of the move requires complete restoration on the other side and a recoverable original. Stop at that step otherwise. Concurrent deletion is recoverable from the source date. Cut and paste across dates stays one step on each page, with no linked undo.
 - The stream lazy-loads on scroll and releases documents far out of view; a date holding focus, a selection or a
   drag source is never released.
 - Performance target (user decision): a single day of 30,000 nodes, 7 levels deep and about a million characters

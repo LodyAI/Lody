@@ -147,7 +147,9 @@ and owner acceptance. Same-input retries preserve ID and content, including when
 a response was lost; a missing receipt is not proof of non-delivery. Removed owner
 history never revives. Control queues keep their Loro writer and wait behind prior
 accepted input under the same session lease. Only confirmed owner history permits
-dispatch or guide handoff. Storage and reconciliation responsibilities are recorded
+dispatch or guide handoff. If handoff remains unknown after submission, the original sender can stop waiting under the [app-server protocol](rust-app-server-protocol.md) and let later sends proceed. Preparation cancellation applies only before writing. Stopping the wait cannot confirm remote withdrawal. For an abandoned first input retain only the creation identity and parameters for later sends. Confirm creation before handing off the next input under its own ID.
+
+Storage and reconciliation responsibilities are recorded
 in the [owning proposal](../.agents/notes/implemented/architecture/2026-10-13-backend-independent-send-acceptance.md).
 
 Local acceptance, synchronization and daemon execution are distinct facts. UI must not present local acceptance as daemon receipt.
@@ -186,7 +188,7 @@ Held sends live only in renderer memory, per workspace runtime. They are never w
 
 Archive and delete never throw about pending messages. They cancel the held sends of their targets, including held child creations whose parent is a target. They join any in-flight write, so a canceled send never writes afterwards. Archiving a conversation that exists only as a held creation cancels it and writes nothing. Written history may synchronize with archive state but must not launch work in an archived conversation.
 
-Cancellation or writing releases the held send's source data once no preview still uses it. Committed attachment storage keeps its existing lifecycle. Upload cancellation promises not to write the message, not immediate deletion of temporary remote bytes.
+Cancellation or writing releases the held send's source data once no preview or unsaved input depends on it. Committed attachment storage keeps its existing lifecycle. Upload cancellation promises not to write the message, not immediate deletion of temporary remote bytes.
 
 Clearing the local cache deletes the retired `lody-session-send-v1` database. For one release, forced-clear flags written by older builds are still honored.
 
