@@ -5,8 +5,14 @@ import Markdown, { defaultUrlTransform, type Components } from 'react-markdown';
 import { describe, expect, it } from 'vitest';
 
 import type { MessageTextSpan } from '@lody/shared';
+import {
+  isGitHubReferenceLabel,
+  parseGitHubReferenceUrl,
+} from '../src/components/ai-gui/github-reference-link';
 import { USER_MARKDOWN_REMARK_PLUGINS } from '../src/components/ai-gui/markdown-renderer';
 import { prepareUserMessageMarkdown } from '../src/components/ai-gui/user-message-markdown';
+import { getComposerMentionChip } from '../src/components/mentions/mention-chips';
+import { MessageTextWithChips } from '../src/components/mentions/message-text-chips';
 
 function renderUserMessage(text: string, spans?: MessageTextSpan[], truncated = false) {
   const { source, rehypeChips } = prepareUserMessageMarkdown({ text, spans, truncated });
@@ -113,5 +119,66 @@ describe('user message Markdown', () => {
 
     expect(html).toContain('data-message-chip="-1"');
     expect(html).not.toContain('href="https://example.com/');
+  });
+
+  it('rejects GitHub chip replacement when link text names a different repo or kind', () => {
+    const issueRef = parseGitHubReferenceUrl('https://github.com/LodyAI/Lody/issues/5715')!;
+    expect(isGitHubReferenceLabel('#5715', issueRef)).toBe(true);
+    expect(isGitHubReferenceLabel('LodyAI/Lody#5715', issueRef)).toBe(true);
+    expect(isGitHubReferenceLabel('Issue #5715', issueRef)).toBe(true);
+    expect(isGitHubReferenceLabel('https://github.com/LodyAI/Lody/issues/5715', issueRef)).toBe(
+      true
+    );
+
+    expect(isGitHubReferenceLabel('other/repo#5715', issueRef)).toBe(false);
+    expect(isGitHubReferenceLabel('PR #5715', issueRef)).toBe(false);
+    expect(isGitHubReferenceLabel('https://github.com/other/repo/issues/5715', issueRef)).toBe(
+      false
+    );
+    expect(isGitHubReferenceLabel('https://github.com/LodyAI/Lody/pull/5715', issueRef)).toBe(
+      false
+    );
+  });
+
+  it('unifies Tier-2 entity reference chips and keeps Tier-1 inline tokens background-less', () => {
+    const issueChip = getComposerMentionChip(
+      { start: 0, end: 5, value: '#5715', kind: 'issue' },
+      '#5715'
+    );
+    expect(issueChip?.icon).toBeTruthy();
+    expect(issueChip?.textPrefixLength).toBe(0);
+
+    const text = 'Check @src/a.ts and #5715 and [@Fix](lody://session/s1)';
+    const fileStart = text.indexOf('@src/a.ts');
+    const issueStart = text.indexOf('#5715');
+    const sessionStart = text.indexOf('[@Fix]');
+    const html = renderToStaticMarkup(
+      createElement(MessageTextWithChips, {
+        text,
+        spans: [
+          {
+            start: fileStart,
+            end: fileStart + 9,
+            kind: 'file',
+            label: '@src/a.ts',
+            target: 'src/a.ts',
+          },
+          {
+            start: issueStart,
+            end: issueStart + 5,
+            kind: 'issue',
+            label: '#5715',
+            target: '#5715',
+          },
+          { start: sessionStart, end: text.length, kind: 'session', label: 'Fix', target: 's1' },
+        ],
+      })
+    );
+    const root = document.createElement('div');
+    root.innerHTML = html;
+    const refChips = Array.from(root.querySelectorAll('.markdown-reference-chip'));
+    expect(refChips.map((el) => el.textContent)).toEqual(['#5715', 'Fix']);
+    // File mention stays a Tier-1 inline token without `.markdown-reference-chip`.
+    expect(refChips.some((el) => el.textContent?.includes('src/a.ts'))).toBe(false);
   });
 });

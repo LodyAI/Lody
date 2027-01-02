@@ -88,27 +88,53 @@ export function applyMentionSplice(
   const shifted = applyTextEditToMentions(mentions, replaceStart, replaceEnd, delta);
   const rangeStart = replaceStart + prefix.length;
 
+  let nextMentions: Mention[];
+  if (splice.commitRange) {
+    nextMentions =
+      splice.text.length > 0
+        ? [
+            ...shifted,
+            {
+              value: splice.value,
+              start: rangeStart,
+              end: rangeStart + splice.text.length,
+              kind: splice.kind ?? 'mention',
+              ...(splice.meta === undefined ? {} : { meta: splice.meta }),
+            },
+          ].sort((a, b) => a.start - b.start)
+        : shifted;
+  } else {
+    const validIncoming = (splice.mentions ?? [])
+      .filter(
+        (mention) =>
+          Number.isInteger(mention.start) &&
+          Number.isInteger(mention.end) &&
+          mention.start >= 0 &&
+          mention.end > mention.start &&
+          mention.end <= splice.text.length
+      )
+      .map((mention) => ({
+        ...mention,
+        start: rangeStart + mention.start,
+        end: rangeStart + mention.end,
+      }))
+      .sort((a, b) => a.start - b.start || a.end - b.end);
+
+    const combined = [...shifted];
+    for (const incoming of validIncoming) {
+      if (
+        combined.some((existing) => incoming.start < existing.end && incoming.end > existing.start)
+      ) {
+        continue;
+      }
+      combined.push(incoming);
+    }
+    nextMentions = combined.sort((a, b) => a.start - b.start);
+  }
+
   return {
     value: nextValue,
-    mentions: splice.commitRange
-      ? [
-          ...shifted,
-          {
-            value: splice.value,
-            start: rangeStart,
-            end: rangeStart + splice.text.length,
-            kind: splice.kind ?? 'mention',
-            ...(splice.meta === undefined ? {} : { meta: splice.meta }),
-          },
-        ].sort((a, b) => a.start - b.start)
-      : [
-          ...shifted,
-          ...(splice.mentions ?? []).map((mention) => ({
-            ...mention,
-            start: rangeStart + mention.start,
-            end: rangeStart + mention.end,
-          })),
-        ].sort((a, b) => a.start - b.start),
+    mentions: nextMentions,
     caret: replaceStart + inserted.length,
   };
 }

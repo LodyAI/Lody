@@ -20,6 +20,13 @@ import {
 import { useTranslation } from 'react-i18next';
 import type { MessageQueueItem, SessionId, SessionInputBlock } from '@lody/shared';
 import { MessageTextWithChips } from '@/components/mentions/message-text-chips';
+import { entityReferenceChipStyles } from '@/components/mentions/mention-chips';
+import {
+  parseGitHubReferenceUrl,
+  useGitHubReferenceChip,
+  type GitHubReference,
+} from '@/components/ai-gui/github-reference-link';
+import { MARKDOWN_DOM } from '@/components/ai-gui/markdown-selection-copy';
 import { formatExternalAuthorOrigin } from '@/components/ai-gui/message-author-identity';
 import { normalizeSessionInputBlocks, readMessageAuthor } from '@lody/shared';
 import { Button } from '@lody/ui/button';
@@ -675,7 +682,65 @@ function CompactHeldStatus({ props }: { props: MessageQueueRowProps }) {
   );
 }
 
-/** The row's preview; a single mentioned text shows its mentions as chips. */
+const INLINE_GITHUB_URL_PATTERN =
+  /https?:\/\/(?:www\.)?github\.com\/[\w.-]+\/[\w.-]+\/(?:pull|issues)\/\d+(?:[^\s<]*)?/giu;
+
+function QueuedGitHubReferenceChip({ reference }: { reference: GitHubReference }) {
+  const { ariaLabel, content } = useGitHubReferenceChip(reference);
+  return (
+    <span
+      aria-label={ariaLabel}
+      className={cn(
+        MARKDOWN_DOM.referenceChipClass,
+        stylex.props(entityReferenceChipStyles.chip).className
+      )}
+    >
+      {content}
+    </span>
+  );
+}
+
+function QueuedPlainTextWithGitHubChips({ value }: { value: string }) {
+  const parts = useMemo(() => {
+    const out: Array<
+      { kind: 'text'; value: string } | { kind: 'github'; reference: GitHubReference }
+    > = [];
+    let cursor = 0;
+    for (const match of value.matchAll(INLINE_GITHUB_URL_PATTERN)) {
+      const raw = match[0];
+      const start = match.index;
+      const cleaned = raw.replace(/[)\].,:;!?，。、）「」…]+$/u, '');
+      const ref = parseGitHubReferenceUrl(cleaned);
+      if (!ref) continue;
+      if (start > cursor) {
+        out.push({ kind: 'text', value: value.slice(cursor, start) });
+      }
+      out.push({ kind: 'github', reference: ref });
+      cursor = start + cleaned.length;
+    }
+    if (cursor < value.length) {
+      out.push({ kind: 'text', value: value.slice(cursor) });
+    }
+    return out;
+  }, [value]);
+
+  if (parts.length === 0 || (parts.length === 1 && parts[0]?.kind === 'text')) {
+    return <>{value}</>;
+  }
+  return (
+    <>
+      {parts.map((part, index) =>
+        part.kind === 'github' ? (
+          <QueuedGitHubReferenceChip key={`gh-${index}`} reference={part.reference} />
+        ) : (
+          <span key={`t-${index}`}>{part.value}</span>
+        )
+      )}
+    </>
+  );
+}
+
+/** The row's preview; a single mentioned text shows its mentions and GitHub links as chips. */
 function QueuedRowText({ item }: { item: MessageQueueItem }) {
   const text = useMemo(() => {
     const blocks = normalizeSessionInputBlocks(item.acpSessionConfig?.inputBlocks, '');
@@ -685,7 +750,7 @@ function QueuedRowText({ item }: { item: MessageQueueItem }) {
     const only = texts.length === 1 ? texts[0] : undefined;
     return only?.spans?.length && only.text.trim() === item.task.trim() ? only : undefined;
   }, [item.acpSessionConfig?.inputBlocks, item.task]);
-  if (!text) return <>{item.task}</>;
+  if (!text) return <QueuedPlainTextWithGitHubChips value={item.task} />;
   return <MessageTextWithChips text={text.text} spans={text.spans} />;
 }
 

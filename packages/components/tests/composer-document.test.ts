@@ -23,10 +23,13 @@ import {
   anchorComposerHistory,
   applyComposerTransaction,
   COMPOSER_HISTORY_MAX_DEPTH,
+  computeTransactionAppliedDeltas,
   rebaseComposerTransaction,
+  rebaseComposerTransactionAfterApplied,
   registerMarkdownQuotes,
   type ComposerMentionRange,
 } from '../src/ui/mention/composer-document';
+import { applyMentionSplice } from '../src/ui/mention/mention-input-core';
 import { MentionDecoratorNode } from '../src/ui/mention/mention-node';
 
 // The composer's owner keeps a string plus UTF-16 ranges; the editor keeps a
@@ -629,5 +632,55 @@ describe('composer transactions and single Lexical history', () => {
     const { editor: e4, history: h4 } = setupWithHistory('ab 你好');
     expect(applyComposerTransaction(e4, h4, prefixInsert!)).toBe(true);
     expect(read(e4).text).toBe('[img] ab 你好');
+  });
+
+  it('never emits zero-length mentions from applyMentionSplice and keeps queued IME inserts in strict FIFO order', () => {
+    const emptyCommit = applyMentionSplice('a', [], {
+      replaceStart: 0,
+      replaceEnd: 0,
+      text: '',
+      value: 'f1',
+      kind: 'file',
+      commitRange: true,
+    });
+    expect(emptyCommit.mentions).toEqual([]);
+
+    // Two identical-prefix inserts queued at offset 0 during IME composition on `a` -> `aa`
+    const q1 = {
+      kind: 'splice' as const,
+      replaceStart: 0,
+      replaceEnd: 0,
+      text: 'a',
+      commitMention: { value: 'q1', kind: 'file' as const },
+      history: 'push' as const,
+    };
+    const q2 = {
+      kind: 'splice' as const,
+      replaceStart: 0,
+      replaceEnd: 0,
+      text: 'a',
+      commitMention: { value: 'q2', kind: 'file' as const },
+      history: 'push' as const,
+    };
+    const { editor, history } = setupWithHistory('aa');
+    const r1 = rebaseComposerTransaction(q1, { preCompositionText: 'a', liveText: 'aa' }, 'aa')!;
+    const deltas = computeTransactionAppliedDeltas(read(editor).text, r1);
+    expect(applyComposerTransaction(editor, history, r1)).toBe(true);
+
+    const r2Stage1 = rebaseComposerTransaction(
+      q2,
+      { preCompositionText: 'a', liveText: 'aa' },
+      'aa'
+    )!;
+    const r2Stage2 = rebaseComposerTransactionAfterApplied(r2Stage1, deltas)!;
+    expect(applyComposerTransaction(editor, history, r2Stage2)).toBe(true);
+
+    expect(read(editor)).toEqual({
+      text: 'aaaa',
+      mentions: [
+        { start: 0, end: 1, value: 'q1', kind: 'file' },
+        { start: 1, end: 2, value: 'q2', kind: 'file' },
+      ],
+    });
   });
 });

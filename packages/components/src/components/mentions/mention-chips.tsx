@@ -2,22 +2,46 @@ import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import * as React from 'react';
 
-import { Bot, ClipboardList, MessagesSquare, Paperclip, UserRoundCog, Quote } from 'lucide-react';
+import {
+  Bot,
+  CircleDot,
+  ClipboardList,
+  GitPullRequest,
+  MessagesSquare,
+  Paperclip,
+  Quote,
+  UserRoundCog,
+} from 'lucide-react';
 
 import { MonochromeFileIcon, MonochromeFolderIcon } from '@/components/icons/file-icons';
 import type { Mention, MentionChip, MentionChipResolver } from '@/ui/mention/index';
+import { themeDuration, themeEasing, themeRadius } from '../../style/theme-scale.stylex';
 
 /**
- * Product appearance for atomic Lexical mentions. Icons and labels participate
- * in normal layout; the canonical string's delimiters never buy visual space.
- * Saved pasted-text labels retain their figure-space/bracket format, so the
- * resolver removes that prefix/suffix from presentation only.
+ * Product appearance for atomic Lexical mentions and unified two-tier inline chips:
+ *
+ * - Tier 1 (Inline Token): `file`, `dir`, `skill`, `command`, `agent_role`, `bot`,
+ *   `pasted_text` — background-less link blue (or `secondaryLabel` for collapsed
+ *   pasted text) so prose and long paths wrap naturally.
+ * - Tier 2 (Entity Reference Chip): `issue`, `pr`, `session`, `message_quote`,
+ *   `attachment`, plus Markdown GitHub/Session/Today/Action references — a
+ *   unified link-blue tinted pill (`12%` fill, `18%` on hover, `1em`, `baseline`
+ *   alignment, `0.95em` icon) signalling an interactive/navigable entity.
  */
+const DARK_SCOPE =
+  ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))';
+const LINK_BLUE_LIGHT = 'hsl(200 72% 34%)';
+const LINK_BLUE_DARK = 'hsl(200 69% 70%)';
+const LINK_BLUE_TINT_LIGHT = 'hsl(200 72% 34% / 0.12)';
+const LINK_BLUE_TINT_DARK = 'hsl(200 69% 70% / 0.12)';
+const LINK_BLUE_TINT_HOVER_LIGHT = 'hsl(200 72% 34% / 0.18)';
+const LINK_BLUE_TINT_HOVER_DARK = 'hsl(200 69% 70% / 0.18)';
+
 const CHIP_PAD = '\u2007';
 const quoteStyles = stylex.create({
   quote: {
     marginInline: 1,
-    color: colors.accent,
+    color: { default: LINK_BLUE_LIGHT, [DARK_SCOPE]: LINK_BLUE_DARK },
   },
 });
 export const wrapPastedTextChipLabel = (label: string) => `${CHIP_PAD}${label}${CHIP_PAD}`;
@@ -27,7 +51,7 @@ export const wrapPastedTextChipLabel = (label: string) => `${CHIP_PAD}${label}${
  */
 const styles = stylex.create({
   icon: { width: '1.05em', height: '1.05em', flexShrink: 0 },
-  chip: { color: colors.accent },
+  chip: { color: { default: LINK_BLUE_LIGHT, [DARK_SCOPE]: LINK_BLUE_DARK } },
   neutralChip: { color: colors.secondaryLabel },
   emoji: {
     display: 'inline-flex',
@@ -39,17 +63,72 @@ const styles = stylex.create({
   },
 });
 
+export const entityReferenceChipStyles = stylex.create({
+  chip: {
+    marginInline: '0.1em',
+    display: 'inline-flex',
+    maxWidth: '100%',
+    alignItems: 'baseline',
+    gap: '0.35em',
+    borderRadius: themeRadius.md,
+    paddingInline: '0.4em',
+    verticalAlign: 'baseline',
+    fontSize: '1em',
+    lineHeight: '1.55',
+    color: { default: LINK_BLUE_LIGHT, [DARK_SCOPE]: LINK_BLUE_DARK },
+    backgroundColor: { default: LINK_BLUE_TINT_LIGHT, [DARK_SCOPE]: LINK_BLUE_TINT_DARK },
+    textDecorationLine: 'none',
+    transitionProperty:
+      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing['in-out'],
+  },
+  interactive: {
+    cursor: 'pointer',
+    backgroundColor: {
+      default: LINK_BLUE_TINT_LIGHT,
+      ':hover': LINK_BLUE_TINT_HOVER_LIGHT,
+      [DARK_SCOPE]: {
+        default: LINK_BLUE_TINT_DARK,
+        ':hover': LINK_BLUE_TINT_HOVER_DARK,
+      },
+    },
+    textDecorationLine: { default: 'none', ':hover': 'none' },
+  },
+  icon: {
+    width: '0.95em',
+    height: '0.95em',
+    flexShrink: 0,
+    alignSelf: 'center',
+  },
+  label: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+});
+
+export const ENTITY_REFERENCE_SPAN_KINDS: ReadonlySet<string> = new Set([
+  'issue',
+  'pr',
+  'session',
+  'message_quote',
+  'attachment',
+]);
+
+export function isEntityReferenceSpanKind(kind: string): boolean {
+  return ENTITY_REFERENCE_SPAN_KINDS.has(kind);
+}
+
 export const MENTION_ICON_CLASS_NAME = stylex.props(styles.icon).className;
 
 /**
  * Colour is the whole signal — a decorated range has no visible background — so
- * these are text colours and nothing else. Pulled slightly toward the
- * foreground rather than sitting on raw `--primary`, which reads as neon
- * against prose once a sentence carries three mentions.
+ * these are text colours and nothing else.
  *
- * Exported because the transcript's chips are the same object after send and
- * must not re-derive the colour: two copies of one `color-mix` drift apart the
- * first time either is tuned.
+ * Exported because the transcript's inline token chips are the same object after
+ * send and must not re-derive the colour.
  */
 export const MENTION_CHIP_CLASS_NAME = stylex.props(styles.chip).className;
 export const MENTION_NEUTRAL_CHIP_CLASS_NAME = stylex.props(styles.neutralChip).className;
@@ -77,14 +156,10 @@ const CHIP_KINDS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * The glyph for a kind, or `null` where the text already names the type.
+ * The glyph for a kind, or `null` where the sigil itself names the type (`$skill`, `/cmd`).
  *
- * One table for both chip surfaces, so a `@file` looks like the same thing
- * before and after it is sent. `#482` and `$review-diff` keep their sigils and
- * get nothing; a session's text is a bare slug and pasted text has no sigil at
- * all, so those two need a glyph to say what they are; files and directories
- * earn one for a different reason — the glyph carries which KIND of file it is,
- * which the path does not.
+ * One table for both composer and transcript chips, so every entity carries its
+ * own recognizable mark from input through sent bubble.
  */
 export function getMentionKindIcon(
   kind: string,
@@ -92,6 +167,8 @@ export function getMentionKindIcon(
 ): React.ReactNode {
   if (kind === 'dir') return <MonochromeFolderIcon folderPath={path ?? ''} className={className} />;
   if (kind === 'file') return <MonochromeFileIcon filePath={path ?? ''} className={className} />;
+  if (kind === 'issue') return <CircleDot className={className} aria-hidden="true" />;
+  if (kind === 'pr') return <GitPullRequest className={className} aria-hidden="true" />;
   if (kind === 'session') return <MessagesSquare className={className} />;
   // Same reason as a session: the committed text is a bare `@<slug>`, so
   // nothing in it says the token is a Role rather than a path.
@@ -153,12 +230,13 @@ export const getComposerMentionChip: MentionChipResolver = (mention: Mention, te
   if (!CHIP_KINDS.has(kind)) return null;
 
   const icon = getMentionKindIcon(kind, { path: getMentionPath(mention, text) });
-  // No glyph means the range keeps its own sigil visible and is coloured,
-  // nothing more, without removing any prefix.
+  // Issue/PR chips keep their `#` sigil beside the glyph (`⊙ #5715`), while
+  // `@`-prefixed tokens drop `@` once their glyph replaces it.
+  const keepSigil = !icon || kind === 'issue' || kind === 'pr';
   return {
     icon: icon ?? undefined,
     className: MENTION_CHIP_CLASS_NAME,
-    textPrefixLength: icon ? 1 : 0,
+    textPrefixLength: keepSigil ? 0 : 1,
   };
 };
 

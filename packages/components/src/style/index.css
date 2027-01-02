@@ -178,21 +178,11 @@ pre {
     margin-block-end: 0;
   }
 
-  /* A link rendered as a reference label (GitHub PR / issue): a link-blue
-     tinted chip (no border) instead of the prose underline, so it reads as
-     clickable at a glance. The hue is the prose link's (`.text-markdown-link`). Outranks the
-     renderer's `[&_a]:` link variants in this same layer. */
-  .markdown-renderer :is(a, button, span).markdown-reference-chip {
-    --reference-chip-hue: 200 72% 34%;
-    color: hsl(var(--reference-chip-hue));
-    background-color: hsl(var(--reference-chip-hue) / 0.12);
+  /* Suppress prose link underlines on unified Entity Reference Chips; colour
+     and tint live on `entityReferenceChipStyles` (brand link blue). */
+  .markdown-renderer :is(a, button, span).markdown-reference-chip,
+  .markdown-renderer :is(a, button, span).markdown-reference-chip:hover {
     text-decoration: none;
-  }
-  .markdown-renderer :is(a, button).markdown-reference-chip:hover {
-    background-color: hsl(var(--reference-chip-hue) / 0.18);
-  }
-  .dark .markdown-renderer :is(a, button, span).markdown-reference-chip {
-    --reference-chip-hue: 200 69% 70%;
   }
 }
 

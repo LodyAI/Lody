@@ -948,11 +948,15 @@ const MentionRoot = React.forwardRef<RootElement, MentionRootProps>((props, forw
           { suppressMenuUpdate: true }
         );
       }
+      const input = inputRef.current;
+      const currentText = input ? getComposerText(input) : inputValue;
+      if (currentText !== expectedText) return false;
       setMentions((prev) => {
         const kept = [...prev];
         const covers = (start: number, end: number) =>
           kept.some((range) => start < range.end && end > range.start);
         for (const mention of [...hydratedMentions].sort((a, b) => a.start - b.start)) {
+          if (mention.end <= mention.start || mention.end > currentText.length) continue;
           if (covers(mention.start, mention.end)) continue;
           kept.push(mention);
         }
@@ -961,7 +965,7 @@ const MentionRoot = React.forwardRef<RootElement, MentionRootProps>((props, forw
       setValue((prev) => Array.from(new Set([...(prev ?? []), ...hydratedValues])));
       return true;
     },
-    [setMentions, setValue]
+    [inputValue, setMentions, setValue]
   );
 
   const onNavigateBack = React.useCallback(

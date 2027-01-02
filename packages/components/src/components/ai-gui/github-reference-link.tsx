@@ -71,11 +71,26 @@ export function isGitHubReferenceLabel(label: string, reference: GitHubReference
   if (!text) return false;
   const bareUrl = text.replace(/^https?:\/\/(?:www\.)?/i, '').replace(/\/$/, '');
   if (/^github\.com\//i.test(bareUrl)) {
-    return parseGitHubReferenceUrl(`https://${bareUrl}`)?.number === reference.number;
+    const parsed = parseGitHubReferenceUrl(`https://${bareUrl}`);
+    return (
+      parsed !== null &&
+      parsed.number === reference.number &&
+      parsed.kind === reference.kind &&
+      parsed.owner.toLowerCase() === reference.owner.toLowerCase() &&
+      parsed.repo.toLowerCase() === reference.repo.toLowerCase()
+    );
   }
   const match =
-    /^(?:(?:pr|pull request|issue)\s*)?(?:(?:[\w.-]+\/)?[\w.-]+)?#(\d+)$/i.exec(text) ?? null;
-  return match !== null && Number(match[1]) === reference.number;
+    /^(?:(pr|pull request|issue)\s*)?(?:(?:([\w.-]+)\/)?([\w.-]+))?#(\d+)$/i.exec(text) ?? null;
+  if (!match || Number(match[4]) !== reference.number) return false;
+  const [, kindWord, owner, repo] = match;
+  if (kindWord) {
+    const labelKind = kindWord.toLowerCase() === 'issue' ? 'issue' : 'pull';
+    if (labelKind !== reference.kind) return false;
+  }
+  if (owner && owner.toLowerCase() !== reference.owner.toLowerCase()) return false;
+  if (repo && repo.toLowerCase() !== reference.repo.toLowerCase()) return false;
+  return true;
 }
 
 /** The plain text of a markdown link's children. */

@@ -14,12 +14,14 @@ import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { useTranslation } from 'react-i18next';
-import { getServerNow, type SessionId, type WorkspaceId } from '@lody/shared';
+import { getServerNow, type MessageTextSpan, type SessionId, type WorkspaceId } from '@lody/shared';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { getRpcDeliveredTurnKey, rpcDeliveredTurnsAtom } from '@/atoms/session-dispatch-delivery';
 import { UNSTARTED_TRAILING_USER_TURN_TIMEOUT_MS } from '@/lib/session-dispatch-state';
 import { DEFAULT_CONVERSATION_FONT_SIZE, type ConversationFontSize } from '@/atoms/settings';
-import { conversationTextFontSizeStyle } from '@/components/ai-gui/conversation-font-size-classes';
+import { conversationReadingFontSizeStyle } from '@/components/ai-gui/conversation-font-size-classes';
+import { MarkdownRenderer } from '@/components/ai-gui/markdown-renderer';
+import { prepareUserMessageMarkdown } from '@/components/ai-gui/user-message-markdown';
 import { useIsMessageSendingVisible } from '@/components/ai-gui/message-send-status-context';
 import {
   formatSessionFileMeta,
@@ -544,6 +546,48 @@ function PendingFileAttachment({
  * mirrors the delivered `UserMessageRowView`: when the turn commits, that row
  * takes this one's place and only the status beside the timestamp changes.
  */
+function PendingUserMessageTextBlock({
+  text,
+  spans,
+  conversationFontSize,
+}: {
+  text: string;
+  spans?: MessageTextSpan[];
+  conversationFontSize: ConversationFontSize;
+}) {
+  const userMarkdown = useMemo(
+    () =>
+      prepareUserMessageMarkdown({
+        text,
+        spans,
+        truncated: false,
+      }),
+    [spans, text]
+  );
+  return (
+    <div {...stylex.props(conversationSurface.userBubbleSlot)}>
+      <div {...stylex.props(conversationSurface.userBubbleFrame)}>
+        <div {...stylex.props(conversationSurface.bubbleRow)}>
+          <div {...stylex.props(conversationSurface.bubble)} data-user-message-bubble="">
+            <div
+              {...stylex.props(conversationSurface.userText)}
+              style={conversationReadingFontSizeStyle(conversationFontSize)}
+              data-text-selectable
+            >
+              <MarkdownRenderer
+                text={text}
+                size={conversationFontSize}
+                flush
+                userMarkdown={userMarkdown}
+              />
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function PendingMessageRow({
   record,
   user,
@@ -573,9 +617,15 @@ export function PendingMessageRow({
     const timer = setTimeout(() => setRetrying(false), RETRY_FEEDBACK_MS);
     return () => clearTimeout(timer);
   }, [retrying]);
-  const text = record.entry.items
-    ?.flatMap((item) => (item.type === 'text' ? [item.text] : []))
-    .join('\n');
+  const textItems = useMemo(
+    () =>
+      (record.entry.items ?? []).flatMap((item) =>
+        item.type === 'text' && item.text
+          ? [{ text: item.text, spans: (item as { spans?: MessageTextSpan[] }).spans }]
+          : []
+      ),
+    [record.entry.items]
+  );
   const timestampLabel = formatConversationTimestamp(record.entry.timestamp, {
     locale: toIntlLocale(i18n?.resolvedLanguage ?? i18n?.language),
   });
@@ -718,26 +768,14 @@ export function PendingMessageRow({
                   ))}
                 </SessionFileCardList>
               ) : null}
-              {text ? (
-                <div {...stylex.props(conversationSurface.userBubbleSlot)}>
-                  <div {...stylex.props(conversationSurface.userBubbleFrame)}>
-                    <div {...stylex.props(conversationSurface.bubbleRow)}>
-                      <div
-                        {...stylex.props(conversationSurface.bubble)}
-                        data-user-message-bubble=""
-                      >
-                        <div
-                          {...stylex.props(conversationSurface.userText)}
-                          style={conversationTextFontSizeStyle(conversationFontSize)}
-                          data-text-selectable
-                        >
-                          {text}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              ) : null}
+              {textItems.map((item, index) => (
+                <PendingUserMessageTextBlock
+                  key={`pending-text-${index}`}
+                  text={item.text}
+                  spans={item.spans}
+                  conversationFontSize={conversationFontSize}
+                />
+              ))}
             </div>
           )}
           {failed && !reasonOnACard ? <PendingFailureNotice reason={record.error!} clamp /> : null}

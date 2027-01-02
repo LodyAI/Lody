@@ -351,12 +351,13 @@ import {
 } from './session-file-attachment';
 import { getMachineMetaByIdAtomFamily } from '@/atoms/machines';
 import { formatFileSize, isHtmlSessionFile } from '@/lib/session-file-presentation';
-import type {
-  MachineId,
-  MessageTextSpan,
-  SessionFilePayload,
-  ScheduleEditProposalMeta,
-  ScheduleProposalMeta,
+import {
+  sanitizeMessageTextSpans,
+  type MachineId,
+  type MessageTextSpan,
+  type SessionFilePayload,
+  type ScheduleEditProposalMeta,
+  type ScheduleProposalMeta,
 } from '@lody/shared';
 import type { ComposerInlineAttachmentChipDetail } from '@lody/plugin-sdk/client';
 import type { MessageInlineAttachmentChipItem } from '@/components/mentions/message-text-chips';
@@ -437,6 +438,7 @@ import {
   useSessionSearchBlock,
   useSessionSearchBlockPrefix,
 } from '@/components/sessions/session-search-context';
+import { findSessionSearchOccurrences } from '@/lib/session-chat-search';
 import {
   collectSessionImageGalleryEntries,
   createSessionImageGalleryEntry,
@@ -11547,6 +11549,7 @@ const UserMessageTextBlock = ({
     setLastQuoteJumpId(quoteExpandedTarget.jumpId);
     if (!isExpanded) setIsExpanded(true);
   }
+  const search = useSessionSearch();
   const searchMatch = useSessionSearchBlock(searchBlockId ?? '');
   const isSearchActive = Boolean(searchMatch?.activeResultId);
   const isFullTextVisible = !isLong || isExpanded || isSearchActive;
@@ -11555,6 +11558,30 @@ const UserMessageTextBlock = ({
   // the originals.
   const renderedSpans = isFullTextVisible ? spans : renderSlice.spans;
   const truncated = !isFullTextVisible && /\S/u.test(text[renderedText.length] ?? '');
+  const needsRawSearchFallback = useMemo(() => {
+    if (!searchBlockId || !searchMatch?.resultIds.length) return false;
+    const query = search?.isOpen ? search.query.trim() : '';
+    if (!query) return false;
+    const resolved = sanitizeMessageTextSpans(renderedText, renderedSpans) ?? [];
+    if (resolved.length === 0) return false;
+    const occurrences = findSessionSearchOccurrences(renderedText, query);
+    // Fall back to raw text only when a match lands inside a rewritten/collapsed
+    // span whose raw text is hidden behind its chip label.
+    return occurrences.some((match) =>
+      resolved.some((span) => {
+        if (match.start >= span.end || match.end <= span.start) return false;
+        const rawSlice = renderedText.slice(span.start, span.end);
+        return rawSlice !== span.label;
+      })
+    );
+  }, [
+    renderedSpans,
+    renderedText,
+    search?.isOpen,
+    search?.query,
+    searchBlockId,
+    searchMatch?.resultIds.length,
+  ]);
   const userMarkdown = useMemo(
     () =>
       prepareUserMessageMarkdown({
@@ -11595,14 +11622,15 @@ const UserMessageTextBlock = ({
           data-search-block-id={searchBlockId}
           data-message-quote-text=""
         >
-          {/* The search index uses the original text, including Markdown syntax and rewrites. */}
-          {searchBlockId && searchMatch?.resultIds.length ? (
+          {/* Keep rendered chips/Markdown during search unless a match lives inside hidden rewritten text. */}
+          {needsRawSearchFallback && searchBlockId ? (
             <SearchHighlightedText blockId={searchBlockId} text={renderedText} />
           ) : (
             <MarkdownRenderer
               text={renderedText}
               size={fontSize}
               flush
+              searchBlockId={searchBlockId}
               userMarkdown={userMarkdown}
             />
           )}
