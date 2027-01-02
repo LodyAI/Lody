@@ -241,11 +241,8 @@
         },
         "loro": {
           "mock": { "spec": "main-desktop-cloud-queue-drain.spec.ts", "case": "queue drain" },
-          "external": null
+          "external": { "spec": "main-desktop-cloud-queue-drain.spec.ts", "case": "queue drain" }
         }
-      },
-      "externalMissingInterface": {
-        "loro": "main-desktop-cloud-queue-drain.spec.ts calls startMobileSelfhostServer directly instead of createCloudAcceptanceFixture"
       }
     },
     {
@@ -345,19 +342,23 @@
       "matrix": {
         "roost": {
           "mock": { "spec": "main-desktop-cloud-fork-and-errors.spec.ts", "case": "roost session" },
-          "external": null
+          "external": {
+            "spec": "main-desktop-cloud-fork-and-errors.spec.ts",
+            "case": "roost session",
+            "note": "4a checkoutPending clear is marked not_applicable on external; 4b/4c require controlCommands.setMemberRole/tombstoneSessionInMeta (inspectRiverrunState optional)"
+          }
         },
         "loro": {
           "mock": {
             "spec": "main-desktop-cloud-fork-and-errors.spec.ts",
             "case": "legacy loro session"
           },
-          "external": null
+          "external": {
+            "spec": "main-desktop-cloud-fork-and-errors.spec.ts",
+            "case": "legacy loro session",
+            "note": "4b uses streams TLS proxy space_read_only injection (tlsProxyCertFile/tlsProxyKeyFile); readSessionDocJson/inspectRiverrunState/tombstoneSessionInMeta use external controlCommands"
+          }
         }
-      },
-      "externalMissingInterface": {
-        "roost": "calls startMobileSelfhostServer and d.server.setBillingEntitlement/setMemberRole directly (not migrated to createCloudAcceptanceFixture/controlCommand)",
-        "loro": "calls startMobileSelfhostServer and d.server.setBillingEntitlement/setMemberRole directly (not migrated to createCloudAcceptanceFixture/controlCommand)"
       }
     },
     {
@@ -369,19 +370,21 @@
             "spec": "main-desktop-cloud-roost-search.spec.ts",
             "case": "content search merges"
           },
-          "external": null
+          "external": {
+            "spec": "main-desktop-cloud-roost-search.spec.ts",
+            "case": "content search merges"
+          }
         },
         "loro": {
           "mock": {
             "spec": "main-desktop-cloud-roost-search.spec.ts",
             "case": "content search merges"
           },
-          "external": null
+          "external": {
+            "spec": "main-desktop-cloud-roost-search.spec.ts",
+            "case": "content search merges"
+          }
         }
-      },
-      "externalMissingInterface": {
-        "roost": "main-desktop-cloud-roost-search.spec.ts calls startMobileSelfhostServer directly instead of createCloudAcceptanceFixture",
-        "loro": "main-desktop-cloud-roost-search.spec.ts calls startMobileSelfhostServer directly instead of createCloudAcceptanceFixture"
       }
     },
     {
@@ -393,19 +396,21 @@
             "spec": "main-desktop-cloud-schedules.spec.ts",
             "case": "schedules and scheduled messages"
           },
-          "external": null
+          "external": {
+            "spec": "main-desktop-cloud-schedules.spec.ts",
+            "case": "schedules and scheduled messages"
+          }
         },
         "loro": {
           "mock": {
             "spec": "main-desktop-cloud-schedules.spec.ts",
             "case": "schedules and scheduled messages"
           },
-          "external": null
+          "external": {
+            "spec": "main-desktop-cloud-schedules.spec.ts",
+            "case": "schedules and scheduled messages"
+          }
         }
-      },
-      "externalMissingInterface": {
-        "roost": "main-desktop-cloud-schedules.spec.ts calls startMobileSelfhostServer directly instead of createCloudAcceptanceFixture",
-        "loro": "main-desktop-cloud-schedules.spec.ts calls startMobileSelfhostServer directly instead of createCloudAcceptanceFixture"
       }
     },
     {

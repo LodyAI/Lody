@@ -420,7 +420,56 @@ async function runSessionFlowsSuite(mode: 'roost' | 'loro', testInfo: TestInfo) 
       'command palette search:',
       JSON.stringify({ paletteTitleFound, paletteFoundContent, snippet: paletteText.slice(0, 240) })
     )
+    const paletteDialog = page2.locator('[role="dialog"], [cmdk-root]')
     await page2.keyboard.press('Escape')
+    let escapePresses = 1
+    let clearedQueryOnFirstEscape = false
+    const closedOnFirstEscape = await paletteDialog
+      .first()
+      .waitFor({ state: 'hidden', timeout: 3000 })
+      .then(() => true)
+      .catch(() => false)
+    if (!closedOnFirstEscape) {
+      const valueAfterFirstEscape = await paletteInput.inputValue().catch(() => null)
+      clearedQueryOnFirstEscape = valueAfterFirstEscape === ''
+      console.log(
+        tag,
+        'command palette remained open after 1st Escape:',
+        JSON.stringify({ valueAfterFirstEscape, clearedQueryOnFirstEscape })
+      )
+      await page2.keyboard.press('Escape')
+      escapePresses = 2
+    }
+    const closeReason = clearedQueryOnFirstEscape
+      ? 'first Escape cleared the search query and second Escape closed the palette'
+      : `${escapePresses} Escape press(es) closed the palette`
+    await expect(
+      paletteDialog,
+      `Command palette dialog must close before sending (${closeReason})`
+    ).toBeHidden({ timeout: 5000 })
+    await expect
+      .poll(
+        () =>
+          page2.evaluate(() => {
+            const overlays = Array.from(
+              document.querySelectorAll<HTMLElement>('[style*="z-command-palette"]')
+            )
+            return overlays.filter((el) => {
+              const cs = getComputedStyle(el)
+              return (
+                cs.display !== 'none' &&
+                cs.visibility !== 'hidden' &&
+                Number(cs.opacity) > 0 &&
+                cs.pointerEvents !== 'none'
+              )
+            }).length
+          }),
+        {
+          timeout: 5000,
+          message: `Command palette backdrop/overlay must dismiss before clicking composer send (${closeReason})`
+        }
+      )
+      .toBe(0)
 
     // ------------------------------------------------------------------
     // 3. Send failure user paths (entitlement denied, guest role, archived)

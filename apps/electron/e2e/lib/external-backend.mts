@@ -26,6 +26,16 @@ export type ExternalControlCommandName =
   | 'setMemberRole'
   | 'setBillingEntitlement'
   | 'tombstoneSessionInMeta'
+  | 'inspectRiverrunState'
+  | 'readSessionDocJson'
+
+export interface StreamsReadOnlyRejection {
+  method: string
+  url: string
+  workspaceId: string
+  userId: string
+  role: string
+}
 
 export type ExternalControlCommands = Partial<Record<ExternalControlCommandName, string[]>>
 
@@ -73,6 +83,8 @@ export interface TcpTunnelRule {
 export interface ExternalTunnelProxyOptions {
   /** Opt-in: terminate TLS on the local convex endpoint so /api/query 503 faults can be injected. */
   terminateTlsConvex?: boolean
+  /** Opt-in: terminate TLS on the local streams gateway so 403 space_read_only faults can be injected and gatewayBaseUrl rewritten. */
+  terminateTlsStreams?: boolean
   tlsProxyCertFile?: string
   tlsProxyKeyFile?: string
   upstreamCaFile?: string
@@ -82,10 +94,14 @@ export interface ExternalTunnelProxyGroup {
   readonly urls: Record<ExternalEndpointKey, string>
   readonly ports: Record<ExternalEndpointKey, number>
   readonly terminatesTlsConvex: boolean
+  readonly terminatesTlsStreams: boolean
   setOffline(offline: boolean, reason?: string): void
   isOffline(): boolean
   setBlockVisibility(block: boolean): void
   getBlockedVisibilityHits(): number
+  setStreamsReadOnly(readOnly: boolean): void
+  getStreamsReadOnlyRejections(): StreamsReadOnlyRejection[]
+  clearStreamsReadOnlyRejections(): void
   getDroppedOrRejected(): number
   getTrafficBytes(): number
   getOpenCount(): number
@@ -166,7 +182,9 @@ export function loadExternalBackendConfig(configPath: string): ExternalBackendCo
     const allowed: ExternalControlCommandName[] = [
       'setMemberRole',
       'setBillingEntitlement',
-      'tombstoneSessionInMeta'
+      'tombstoneSessionInMeta',
+      'inspectRiverrunState',
+      'readSessionDocJson'
     ]
     for (const key of allowed) {
       if (obj[key] === undefined) continue
@@ -218,6 +236,8 @@ export async function createExternalTunnelProxyGroup(
   let offline = false
   let blockVisibility = false
   let blockedVisibilityHits = 0
+  let streamsReadOnly = false
+  const streamsReadOnlyRejections: StreamsReadOnlyRejection[] = []
   let droppedOrRejected = 0
   let connSeq = 0
   let httpSeq = 0
@@ -231,6 +251,44 @@ export async function createExternalTunnelProxyGroup(
   const terminatesTlsConvex = Boolean(
     options.terminateTlsConvex && tlsCertFile && tlsKeyFile && config.convex.startsWith('https://')
   )
+  const terminatesTlsStreams = Boolean(
+    options.terminateTlsStreams &&
+    tlsCertFile &&
+    tlsKeyFile &&
+    config.streams.startsWith('https://')
+  )
+  const upstreamStreamsOrigin = config.streams.replace(/\/+$/, '')
+
+  const rewriteGatewayBaseUrlJson = (bodyText: string, localStreamsUrl: string): string => {
+    if (!localStreamsUrl || !bodyText.includes('gatewayBaseUrl')) return bodyText
+    try {
+      const parsed = JSON.parse(bodyText) as unknown
+      let changed = false
+      const walk = (node: unknown) => {
+        if (!node || typeof node !== 'object') return
+        if (Array.isArray(node)) {
+          for (const item of node) walk(item)
+          return
+        }
+        const rec = node as Record<string, unknown>
+        for (const [k, v] of Object.entries(rec)) {
+          if (k === 'gatewayBaseUrl' && typeof v === 'string') {
+            const normalized = v.replace(/\/+$/, '')
+            if (normalized === upstreamStreamsOrigin) {
+              rec[k] = localStreamsUrl
+              changed = true
+            }
+          } else {
+            walk(v)
+          }
+        }
+      }
+      walk(parsed)
+      return changed ? JSON.stringify(parsed) : bodyText
+    } catch {
+      return bodyText
+    }
+  }
 
   const activeSockets = new Set<Socket>()
   const servers: Array<Server | HttpsServer> = []
@@ -287,12 +345,17 @@ export async function createExternalTunnelProxyGroup(
     return undefined
   }
 
-  for (const key of keys) {
+  // Order streams before convex so urls.streams is known before convex starts rewriting gatewayBaseUrl.
+  const orderedKeys: ExternalEndpointKey[] = ['streams', 'convex', 'auth', 'worker']
+  for (const key of orderedKeys) {
     const targetUrl = new URL(config[key])
     const targetHost = targetUrl.hostname
     const targetPort = Number(targetUrl.port || (targetUrl.protocol === 'https:' ? 443 : 80))
 
-    if (key === 'convex' && terminatesTlsConvex) {
+    const useTlsTermination =
+      (key === 'convex' && terminatesTlsConvex) || (key === 'streams' && terminatesTlsStreams)
+
+    if (useTlsTermination) {
       const upstreamCa = upstreamCaFile ? readFileSync(upstreamCaFile) : undefined
       const httpsServer = createHttpsServer(
         {
@@ -339,17 +402,121 @@ export async function createExternalTunnelProxyGroup(
             return
           }
 
+          // Inject HTTP 403 space_read_only on mutating /ds/lody/ streams requests when armed.
+          if (
+            key === 'streams' &&
+            streamsReadOnly &&
+            ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method.toUpperCase())
+          ) {
+            const pathname = (req.url ?? '/').split('?')[0] ?? ''
+            if (pathname.startsWith('/ds/lody/')) {
+              const rawStreamId = pathname.slice('/ds/lody/'.length)
+              let decodedStreamId = rawStreamId
+              try {
+                decodedStreamId = decodeURIComponent(rawStreamId)
+              } catch {
+                // Keep raw stream id if malformed percent encoding.
+              }
+              const colonIdx = decodedStreamId.indexOf(':')
+              const wsId = colonIdx > 0 ? decodedStreamId.slice(0, colonIdx) : ''
+              streamsReadOnlyRejections.push({
+                method: method.toUpperCase(),
+                url: safePath,
+                workspaceId: wsId,
+                userId: 'external',
+                role: 'guest'
+              })
+              recordFault({
+                kind: 'streams_read_only_hit',
+                ruleId: 'streams-read-only',
+                action: 'http_403',
+                method,
+                path: safePath,
+                matchCount: streamsReadOnlyRejections.length
+              })
+              recordHttp(
+                {
+                  method,
+                  path: safePath,
+                  status: 403,
+                  durationMs: Date.now() - startedMs,
+                  kind: 'http',
+                  faultAction: 'streams_read_only_403'
+                },
+                startedMs
+              )
+              res
+                .writeHead(403, {
+                  'content-type': 'application/json',
+                  'stream-error-code': 'space_read_only'
+                })
+                .end(
+                  JSON.stringify({
+                    error: 'space_read_only',
+                    message: 'Workspace is read-only'
+                  })
+                )
+              return
+            }
+          }
+
+          const shouldRewriteGateway =
+            key === 'convex' && terminatesTlsStreams && Boolean(urls.streams)
           const forward = (body?: Buffer) => {
+            const reqHeaders: Record<string, string | string[] | undefined> = {
+              ...req.headers,
+              host: `${targetHost}:${targetPort}`
+            }
+            if (shouldRewriteGateway) {
+              reqHeaders['accept-encoding'] = 'identity'
+            }
             const upstreamReq = httpsRequest(
               {
                 hostname: targetHost,
                 port: targetPort,
                 path: req.url ?? '/',
                 method,
-                headers: { ...req.headers, host: `${targetHost}:${targetPort}` },
+                headers: reqHeaders,
                 ...(upstreamCa ? { ca: upstreamCa } : {})
               },
               (upstreamRes) => {
+                const contentType = String(upstreamRes.headers['content-type'] ?? '')
+                const contentEncoding = String(upstreamRes.headers['content-encoding'] ?? '')
+                const bufferForRewrite =
+                  shouldRewriteGateway &&
+                  contentType.includes('json') &&
+                  (!contentEncoding || contentEncoding === 'identity')
+                if (bufferForRewrite) {
+                  const resChunks: Buffer[] = []
+                  upstreamRes.on('data', (chunk: Buffer) => {
+                    trafficBytes += chunk.length
+                    resChunks.push(chunk)
+                  })
+                  upstreamRes.once('end', () => {
+                    const original = Buffer.concat(resChunks).toString('utf8')
+                    const rewritten = rewriteGatewayBaseUrlJson(original, urls.streams)
+                    const outBuf = Buffer.from(rewritten, 'utf8')
+                    const outHeaders = { ...upstreamRes.headers }
+                    delete outHeaders['transfer-encoding']
+                    outHeaders['content-length'] = String(outBuf.length)
+                    res.writeHead(upstreamRes.statusCode ?? 502, outHeaders)
+                    res.end(outBuf)
+                    recordHttp(
+                      {
+                        method,
+                        path: safePath,
+                        status: upstreamRes.statusCode ?? null,
+                        durationMs: Date.now() - startedMs,
+                        kind: 'http',
+                        ...(rewritten !== original
+                          ? { faultAction: 'rewrite_gateway_base_url' }
+                          : {})
+                      },
+                      startedMs
+                    )
+                  })
+                  return
+                }
                 res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers)
                 upstreamRes.on('data', (chunk: Buffer) => {
                   trafficBytes += chunk.length
@@ -398,7 +565,12 @@ export async function createExternalTunnelProxyGroup(
             }
           }
 
-          if (blockVisibility && method === 'POST' && safePath.startsWith('/api/query')) {
+          if (
+            key === 'convex' &&
+            blockVisibility &&
+            method === 'POST' &&
+            safePath.startsWith('/api/query')
+          ) {
             const chunks: Buffer[] = []
             req.on('data', (chunk: Buffer) => chunks.push(chunk))
             req.on('end', () => {
@@ -673,6 +845,7 @@ export async function createExternalTunnelProxyGroup(
     urls,
     ports,
     terminatesTlsConvex,
+    terminatesTlsStreams,
     setOffline(next: boolean, reason?: string) {
       offline = next
       let droppedSockets = 0
@@ -710,6 +883,25 @@ export async function createExternalTunnelProxyGroup(
     },
     getBlockedVisibilityHits() {
       return blockedVisibilityHits
+    },
+    setStreamsReadOnly(next: boolean) {
+      if (next && !terminatesTlsStreams) {
+        throw new Error(
+          'streams space_read_only injection requires tlsProxyCertFile/tlsProxyKeyFile and terminateTlsStreams=true on external backend'
+        )
+      }
+      streamsReadOnly = next
+      recordFault({
+        kind: 'streams_read_only_toggle',
+        ruleId: 'streams-read-only',
+        action: next ? 'streams_read_only_on' : 'streams_read_only_off'
+      })
+    },
+    getStreamsReadOnlyRejections() {
+      return [...streamsReadOnlyRejections]
+    },
+    clearStreamsReadOnlyRejections() {
+      streamsReadOnlyRejections.length = 0
     },
     getDroppedOrRejected() {
       return droppedOrRejected
@@ -749,13 +941,21 @@ export async function createExternalTunnelProxyGroup(
     },
     getStateSummary() {
       return {
-        mode: terminatesTlsConvex
-          ? 'external-convex-tls-terminating-plus-tcp'
-          : 'external-tcp-passthrough',
+        mode:
+          terminatesTlsConvex && terminatesTlsStreams
+            ? 'external-convex-and-streams-tls-terminating-plus-tcp'
+            : terminatesTlsConvex
+              ? 'external-convex-tls-terminating-plus-tcp'
+              : terminatesTlsStreams
+                ? 'external-streams-tls-terminating-plus-tcp'
+                : 'external-tcp-passthrough',
         terminatesTlsConvex,
+        terminatesTlsStreams,
         offline,
         blockVisibility,
         blockedVisibilityHits,
+        streamsReadOnly,
+        streamsReadOnlyRejections: streamsReadOnlyRejections.length,
         ports,
         droppedOrRejected,
         openCount,

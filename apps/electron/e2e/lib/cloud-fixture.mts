@@ -37,7 +37,8 @@ import {
   signInAndResolvePlaintextWorkspace,
   type ExternalBackendConfig,
   type ExternalControlCommandName,
-  type ExternalTunnelProxyGroup
+  type ExternalTunnelProxyGroup,
+  type StreamsReadOnlyRejection
 } from './external-backend.mts'
 import { createFaultProxy, type FaultProxy, type FaultReplayFile } from './fault-proxy.mts'
 import { selectProject } from './host-endpoint.mts'
@@ -89,6 +90,8 @@ export interface CloudFixtureOptions {
   showWindow?: boolean
   /** Opt-in: terminate TLS on the external convex endpoint for /api/query 503 injection. */
   terminateTlsConvex?: boolean
+  /** Opt-in: terminate TLS on the external streams gateway for 403 space_read_only injection and gatewayBaseUrl rewrite. */
+  terminateTlsStreams?: boolean
 }
 
 export interface SharedAcceptanceBackend {
@@ -133,6 +136,7 @@ export interface CloudAcceptanceFixture {
   readonly projectDir: string
   readonly email: string
   readonly password: string
+  readonly streamsUrl: string
   readonly proxy: FaultProxy
   readonly ports: Record<string, number>
   readonly pageErrors: string[]
@@ -143,6 +147,13 @@ export interface CloudAcceptanceFixture {
     setBillingEntitlement?: (workspaceId: string, val: unknown) => void
     setMemberRole?: (workspaceId: string, userId: string, role: string) => void
     tombstoneSessionInMeta?: (workspaceId: string, sessionId: string) => Promise<unknown>
+    inspectRiverrunState?: () => Promise<{
+      metaOnline: boolean
+      sessions: Array<Record<string, unknown>>
+    }>
+    readSessionDocJson?: (sessionId: string, workspaceId?: string) => Promise<unknown>
+    getStreamsReadOnlyRejections?: () => StreamsReadOnlyRejection[]
+    clearStreamsReadOnlyRejections?: () => void
     reset?: (hard?: boolean) => Promise<unknown>
     stopDaemon?: () => Promise<void>
     restartDaemon?: () => Promise<number>
@@ -150,6 +161,10 @@ export interface CloudAcceptanceFixture {
   app?: ElectronApplication
   page?: Page
   hasVisibilityBlockSupport(): boolean
+  hasStreamsReadOnlySupport(): boolean
+  setStreamsReadOnly(enabled: boolean): void
+  getStreamsReadOnlyRejections(): StreamsReadOnlyRejection[]
+  clearStreamsReadOnlyRejections(): void
   getTrafficBytes(): number
   hasControl(name: ExternalControlCommandName): boolean
   invokeControl(
@@ -918,7 +933,8 @@ export async function createCloudAcceptanceFixture(
     }
 
     externalTunnel = await createExternalTunnelProxyGroup(externalConfig, {
-      terminateTlsConvex: options.terminateTlsConvex
+      terminateTlsConvex: options.terminateTlsConvex,
+      terminateTlsStreams: options.terminateTlsStreams
     })
     portsMap = { ...externalTunnel.ports }
     proxy = {
@@ -1134,6 +1150,7 @@ export async function createCloudAcceptanceFixture(
     projectDir,
     email,
     password,
+    streamsUrl: backend === 'external' ? externalTunnel!.urls.streams : proxy.url,
     proxy,
     ports: portsMap,
     pageErrors: [],
@@ -1142,6 +1159,29 @@ export async function createCloudAcceptanceFixture(
     mockServer: server as CloudAcceptanceFixture['mockServer'],
     hasVisibilityBlockSupport() {
       return backend === 'mock' || Boolean(externalTunnel?.terminatesTlsConvex)
+    },
+    hasStreamsReadOnlySupport() {
+      return backend === 'mock' || Boolean(externalTunnel?.terminatesTlsStreams)
+    },
+    setStreamsReadOnly(enabled) {
+      if (backend === 'external') {
+        externalTunnel?.setStreamsReadOnly(enabled)
+      }
+    },
+    getStreamsReadOnlyRejections() {
+      if (backend === 'external') {
+        return externalTunnel?.getStreamsReadOnlyRejections() ?? []
+      }
+      return (
+        (server as CloudAcceptanceFixture['mockServer'])?.getStreamsReadOnlyRejections?.() ?? []
+      )
+    },
+    clearStreamsReadOnlyRejections() {
+      if (backend === 'external') {
+        externalTunnel?.clearStreamsReadOnlyRejections()
+        return
+      }
+      ;(server as CloudAcceptanceFixture['mockServer'])?.clearStreamsReadOnlyRejections?.()
     },
     getTrafficBytes() {
       return externalTunnel ? externalTunnel.getTrafficBytes() : 0
@@ -1182,6 +1222,21 @@ export async function createCloudAcceptanceFixture(
           return mock.tombstoneSessionInMeta(
             String(payload.workspaceId ?? workspaceId),
             String(payload.sessionId)
+          )
+        }
+        if (name === 'inspectRiverrunState') {
+          if (typeof mock?.inspectRiverrunState !== 'function') {
+            throw new Error('mockServer.inspectRiverrunState is unavailable')
+          }
+          return mock.inspectRiverrunState()
+        }
+        if (name === 'readSessionDocJson') {
+          if (typeof mock?.readSessionDocJson !== 'function') {
+            throw new Error('mockServer.readSessionDocJson is unavailable')
+          }
+          return mock.readSessionDocJson(
+            String(payload.sessionId),
+            typeof payload.workspaceId === 'string' ? payload.workspaceId : workspaceId
           )
         }
       }
@@ -1572,6 +1627,11 @@ export async function createCloudAcceptanceFixture(
         events: faultEvents
       }
       await writeFile(faultReplayPath, `${JSON.stringify(replayPayload, null, 2)}\n`, 'utf8')
+      await writeFile(
+        join(artifactDir, 'fault-replay.json'),
+        `${JSON.stringify({ ...replayPayload, passed: false, faultCount: faultEvents.length }, null, 2)}\n`,
+        'utf8'
+      )
 
       const rerunCommand = formatRerunCommand({
         seed: roundSeed,
@@ -1736,6 +1796,25 @@ export async function createCloudAcceptanceFixture(
       if (testDidNotPass && !artifactsSaved) {
         // Ensure artifacts are archived even when Playwright hard-times-out and skips catch blocks.
         await fixture.saveFailureArtifacts('teardown-failure').catch(() => undefined)
+      }
+      if (!artifactsSaved) {
+        // Persist fault-replay.json on passed cases too so reviewers can verify faults actually fired.
+        const faultEvents = proxy.getFaultLog()
+        const replayPayload: FaultReplayFile & { passed: boolean; faultCount: number } = {
+          schemaVersion: 1,
+          recordedAt: new Date().toISOString(),
+          seed: roundSeed,
+          caseName,
+          events: faultEvents,
+          passed: !testDidNotPass,
+          faultCount: faultEvents.length
+        }
+        await mkdir(artifactDir, { recursive: true }).catch(() => undefined)
+        await writeFile(
+          join(artifactDir, 'fault-replay.json'),
+          `${JSON.stringify(replayPayload, null, 2)}\n`,
+          'utf8'
+        ).catch(() => undefined)
       }
       proxy.setOffline(false, 'dispose')
       if (fixture.app) {
