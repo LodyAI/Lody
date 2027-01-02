@@ -2992,3 +2992,7 @@ async fn local_pending_permissions_includes_async_elicitations_after_idle_and_ho
 #[cfg(test)]
 #[path = "loro_runner_lifecycle_tests.rs"]
 mod lifecycle;
+
+#[cfg(test)]
+#[path = "loro_runner_memory_pressure_tests.rs"]
+mod memory_pressure;

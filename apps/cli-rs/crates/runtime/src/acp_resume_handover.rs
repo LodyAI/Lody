@@ -1015,6 +1015,10 @@ pub(crate) async fn run_cancellable_prepare_agent_spawn(
         .flatten();
     let turn_cancel_child = turn_cancel.clone();
 
+    let log_ws = args.workspace_id.0.clone();
+    let log_sid = args.identity.session_id.clone();
+    let log_tid = args.turn_id.clone();
+    let log_gen = args.generation.0;
     let mut spawn_task = tokio::spawn(async move {
         let spawn_res = spawn_or_resume_acp_agent(
             WarmAgentSpawnRequest {
@@ -1058,6 +1062,14 @@ pub(crate) async fn run_cancellable_prepare_agent_spawn(
         if let Ok(ref outcome) = spawn_res
             && let Some(observed) = outcome.startup_health.publishable_capabilities().cloned()
         {
+            lody_telemetry::tracing::debug!(
+                workspace_id = %args.workspace_id.0,
+                session_id = %args.identity.session_id,
+                turn_id = %args.turn_id,
+                generation = args.generation.0,
+                step = "write_live_acp_capabilities_start",
+                "turn_dispatch_step"
+            );
             let write_deps = Arc::clone(&args.deps);
             let write_dp = Arc::clone(&args.data_plane);
             let write_ws = args.workspace_id.clone();
@@ -1084,14 +1096,43 @@ pub(crate) async fn run_cancellable_prepare_agent_spawn(
                     },
                 );
             }
+            lody_telemetry::tracing::debug!(
+                workspace_id = %args.workspace_id.0,
+                session_id = %args.identity.session_id,
+                turn_id = %args.turn_id,
+                generation = args.generation.0,
+                updated,
+                step = "write_live_acp_capabilities_done",
+                "turn_dispatch_step"
+            );
         }
         spawn_res
     });
 
     tokio::select! {
         biased;
-        _ = turn_cancel.cancelled() => None,
-        _ = shutdown_token.cancelled() => None,
+        _ = turn_cancel.cancelled() => {
+            lody_telemetry::tracing::warn!(
+                workspace_id = %log_ws,
+                session_id = %log_sid,
+                turn_id = %log_tid,
+                generation = log_gen,
+                step = "prepare_agent_select_turn_cancel",
+                "turn_dispatch_step"
+            );
+            None
+        }
+        _ = shutdown_token.cancelled() => {
+            lody_telemetry::tracing::warn!(
+                workspace_id = %log_ws,
+                session_id = %log_sid,
+                turn_id = %log_tid,
+                generation = log_gen,
+                step = "prepare_agent_select_shutdown",
+                "turn_dispatch_step"
+            );
+            None
+        }
         res = &mut spawn_task => {
             Some(match res {
                 Ok(inner) => inner,

@@ -125,19 +125,42 @@ impl LoroSessionRunner {
         let slot = slot.clone();
         let owner = slot.lock().input_owner.clone();
         move || {
-            let (execution_id, user) = owner.as_ref().ok_or(InputCallDenied::Unverified)?;
-            let check = runner
-                .queue_step(
-                    &ws,
-                    &sid,
-                    user,
-                    QueueStep::VerifySubmission {
-                        input_id: &input_id,
-                        execution_id,
-                        generation,
-                    },
-                )
-                .map_err(|_| InputCallDenied::Unverified)?;
+            let Some((execution_id, user)) = owner.as_ref() else {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %ws.0,
+                    session_id = %sid,
+                    turn_id = %input_id,
+                    reason = "missing_input_owner",
+                    step = "input_guard_denied",
+                    "turn_dispatch_step"
+                );
+                return Err(InputCallDenied::Unverified);
+            };
+            let check = match runner.queue_step(
+                &ws,
+                &sid,
+                user,
+                QueueStep::VerifySubmission {
+                    input_id: &input_id,
+                    execution_id,
+                    generation,
+                },
+            ) {
+                Ok(check) => check,
+                Err(err) => {
+                    lody_telemetry::tracing::warn!(
+                        workspace_id = %ws.0,
+                        session_id = %sid,
+                        turn_id = %input_id,
+                        execution_id = %execution_id,
+                        error = %err,
+                        reason = "verify_submission_error",
+                        step = "input_guard_denied",
+                        "turn_dispatch_step"
+                    );
+                    return Err(InputCallDenied::Unverified);
+                }
+            };
             let s = slot.lock();
             if check.receipt.is_none()
                 || runner.shutdown_token.is_cancelled()
@@ -148,10 +171,37 @@ impl LoroSessionRunner {
                 || !matches!(&s.state.phase, lody_kernel::SessionPhase::Running(r)
                     if generation.is_none_or(|g| r.generation.0 == g))
             {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %ws.0,
+                    session_id = %sid,
+                    turn_id = %input_id,
+                    execution_id = %execution_id,
+                    has_receipt = check.receipt.is_some(),
+                    shutdown = runner.shutdown_token.is_cancelled(),
+                    ownership_lost = s.ownership_lost,
+                    stopping = s.stopping,
+                    owner_changed = s.input_owner != owner,
+                    assistant_changed = s.active_assistant_id.as_ref() != Some(execution_id),
+                    phase = s.state.phase.name(),
+                    reason = "slot_or_receipt_mismatch",
+                    step = "input_guard_denied",
+                    "turn_dispatch_step"
+                );
                 return Err(InputCallDenied::Unverified);
             }
             if check.submission_canceled || s.turn_cancel.is_cancelled() || s.state.is_cancelling()
             {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %ws.0,
+                    session_id = %sid,
+                    turn_id = %input_id,
+                    submission_canceled = check.submission_canceled,
+                    turn_cancel = s.turn_cancel.is_cancelled(),
+                    phase_cancelling = s.state.is_cancelling(),
+                    reason = "canceled",
+                    step = "input_guard_denied",
+                    "turn_dispatch_step"
+                );
                 return Err(InputCallDenied::Canceled);
             }
             Ok(())
