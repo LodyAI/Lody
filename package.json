@@ -63,6 +63,7 @@
     "check:operation-inbox-boundary": "node scripts/check-operation-inbox-boundary.mjs",
     "check:legacy-cloud-access": "node scripts/check-legacy-cloud-access.mjs",
     "check:external-boundary-decode": "node scripts/check-external-boundary-decode.mjs",
+    "check:rust-no-panic": "bash apps/cli-rs/scripts/check-no-panic.sh",
     "check:affected": "node scripts/run-local-check.mjs --affected"
   },
   "keywords": [

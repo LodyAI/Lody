@@ -2450,3 +2450,40 @@ fn app_server_router_helpers_prod_loc_does_not_exceed_ratchet() {
          Do not grow router_helpers; move domain logic into lody-app-service, lody-mobile-projection, or lody-client instead."
     );
 }
+
+#[test]
+fn panic_safety_deny_attributes_stay_enabled() {
+    let root = workspace_root();
+    let required_lints = [
+        "clippy::unwrap_used",
+        "clippy::expect_used",
+        "clippy::panic",
+        "clippy::unreachable",
+        "clippy::todo",
+        "clippy::unimplemented",
+        "clippy::indexing_slicing",
+        "clippy::string_slice",
+        "clippy::get_unwrap",
+        "clippy::unwrap_in_result",
+        "clippy::panic_in_result_fn",
+    ];
+    for rel in [
+        "bins/lody-app-server/src/lib.rs",
+        "bins/lody-app-server/src/main.rs",
+        "crates/lody-client/src/lib.rs",
+    ] {
+        let content = fs::read_to_string(root.join(rel))
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        let compact: String = content.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(
+            compact.contains("#![cfg_attr(not(test),deny("),
+            "{rel} must keep #![cfg_attr(not(test), deny(...))] for panic-safety lints"
+        );
+        for lint in required_lints {
+            assert!(
+                compact.contains(lint),
+                "{rel} is missing required panic-safety deny lint {lint}"
+            );
+        }
+    }
+}
