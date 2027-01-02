@@ -40,6 +40,9 @@ fn build_scripted_acp_binary() -> std::path::PathBuf {
                 if profile_dir.file_name().and_then(|n| n.to_str()) == Some("release") {
                     cmd.arg("--release");
                 }
+                if let Some(target_dir) = profile_dir.parent() {
+                    cmd.arg("--target-dir").arg(target_dir);
+                }
                 let status = cmd.status().expect("cargo build lody-scripted-acp");
                 assert!(status.success());
             }

@@ -1062,7 +1062,7 @@ async fn encrypted_workspace_private_agent_store_blocks_shared_rows_migrates_pla
     let damaged_store_path = files.next().expect("device-bound store").unwrap().path();
     assert!(files.next().is_none());
     fs::write(&damaged_store_path, b"{\"version\":1,").unwrap();
-    let (damaged_rt, damaged_hub) = open_runtime_with_hub(damaged_dir.path(), mid);
+    let (damaged_rt, damaged_hub) = reopen_runtime_with_hub(damaged_dir.path(), mid).await;
     damaged_hub
         .configure_workspace_e2ee(&damaged_ws, [0x41; 32], [0x42; 32], &[])
         .expect("configure damaged e2ee");
@@ -1178,7 +1178,7 @@ async fn encrypted_workspace_locked_at_attach_migrates_and_resumes_setup_after_u
 
     queue_encrypted_provider_setup(tmp.path(), &ws, mid, [0x61; 32], [0x62; 32]);
 
-    let (rt, hub) = open_runtime_with_hub(tmp.path(), mid);
+    let (rt, hub) = reopen_runtime_with_hub(tmp.path(), mid).await;
     let probe_calls = Arc::new(AtomicUsize::new(0));
     let probe_cb = Arc::clone(&probe_calls);
     rt.set_provider_setup_checker(Arc::new(move |_ws, _params| {
