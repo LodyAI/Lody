@@ -712,4 +712,178 @@ describe('usePendingInteractions canonical plaintext cloud flow', () => {
       })
     );
   });
+
+  it('sends canonical interaction/hold with bindingToken (never interactionId), dedupes across token rotation, and quietly degrades when unsupported', async () => {
+    const legacySend = vi.fn();
+    let emitEvent: ((ev: unknown) => void) | null = null;
+    const holdInteraction = vi
+      .fn<
+        (params: {
+          sessionId: string;
+          requestId: string;
+          bindingToken: string;
+        }) => Promise<{ requestId: string; outcome: 'held' | 'stale' | 'unsupported' }>
+      >()
+      .mockRejectedValueOnce(new Error('transient_network_drop'))
+      .mockResolvedValueOnce({ requestId: 'req-hold-1', outcome: 'held' })
+      .mockRejectedValueOnce(Object.assign(new Error('Unsupported'), { code: -32601 }));
+
+    setCanonicalWorkspaceTransportProvider({
+      createHistoryTransport: () => null,
+      createInputTransport: () =>
+        ({
+          respondInteraction: vi.fn(async () => ({
+            requestId: 'req-hold-1',
+            outcome: 'accepted' as const,
+          })),
+          holdInteraction,
+        }) as never,
+      createWorkspaceDataTransport: () =>
+        ({
+          watchInteractions: async (_sessionId: string, onEvent: (ev: unknown) => void) => {
+            emitEvent = onEvent;
+            onEvent({
+              kind: 'snapshot',
+              revision: 1,
+              consistency: 'live',
+              items: [
+                {
+                  requestId: 'req-hold-1',
+                  bindingToken: 'bt_hold_token_v1',
+                  turnId: 'turn-1',
+                  title: 'Ask user',
+                  options: [{ optionId: 'answer', name: 'Submit', kind: 'allow_once' }],
+                  requestedAtMs: 1,
+                  deadlineMs: 60_000,
+                  contextComplete: true,
+                },
+                {
+                  requestId: 'req-hold-old-server',
+                  bindingToken: 'bt_hold_old_server',
+                  turnId: 'turn-1',
+                  title: 'Ask user 2',
+                  options: [{ optionId: 'answer', name: 'Submit', kind: 'allow_once' }],
+                  requestedAtMs: 2,
+                  deadlineMs: 60_000,
+                  contextComplete: true,
+                },
+              ],
+            });
+            return { close: () => {} };
+          },
+        }) as never,
+    });
+
+    const runtime = {
+      workspaceId: 'jx7plaincloud' as WorkspaceId,
+      contentMode: 'plaintext',
+      requestSessionInteractions: legacySend,
+    } as unknown as WorkspaceRuntime;
+
+    let queue: InteractionQueue | undefined;
+    const Probe = ({ holdSupported }: { holdSupported: boolean }) => {
+      queue = usePendingInteractions({
+        runtime,
+        machineId: 'm_remote_a' as MachineId,
+        sessionId: 's-hold' as SessionId,
+        userId: 'cloud-user-1',
+        historyBackend: 'roost',
+        supported: true,
+        holdSupported,
+        visible: true,
+        connection: 'online',
+        status: 'requestPermission',
+      });
+      return null;
+    };
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => root!.render(createElement(Probe, { holdSupported: true })));
+    expect(queue?.pending).toHaveLength(2);
+
+    // First hold hits transient error -> clears in-flight dedupe so a subsequent keystroke retries.
+    await act(async () => {
+      queue!.hold(queue!.pending[0]!);
+      await Promise.resolve();
+    });
+    expect(holdInteraction).toHaveBeenCalledTimes(1);
+    expect(holdInteraction).toHaveBeenLastCalledWith({
+      sessionId: 's-hold',
+      requestId: 'req-hold-1',
+      bindingToken: 'bt_hold_token_v1',
+    });
+    expect(queue!.isHeld(queue!.pending[0]!)).toBe(true);
+    expect(legacySend).not.toHaveBeenCalled();
+
+    // Retry succeeds with 'held'.
+    await act(async () => {
+      queue!.hold(queue!.pending[0]!);
+      await Promise.resolve();
+    });
+    expect(holdInteraction).toHaveBeenCalledTimes(2);
+
+    // Watch reconnect rotates bindingToken for the same requestId: must stay held and NOT re-send.
+    await act(async () => {
+      emitEvent?.({
+        kind: 'replace',
+        revision: 2,
+        consistency: 'live',
+        items: [
+          {
+            requestId: 'req-hold-1',
+            bindingToken: 'bt_hold_token_v2',
+            turnId: 'turn-1',
+            title: 'Ask user',
+            options: [{ optionId: 'answer', name: 'Submit', kind: 'allow_once' }],
+            requestedAtMs: 1,
+            deadlineMs: null,
+            contextComplete: true,
+          },
+          {
+            requestId: 'req-hold-old-server',
+            bindingToken: 'bt_hold_old_server',
+            turnId: 'turn-1',
+            title: 'Ask user 2',
+            options: [{ optionId: 'answer', name: 'Submit', kind: 'allow_once' }],
+            requestedAtMs: 2,
+            deadlineMs: 60_000,
+            contextComplete: true,
+          },
+        ],
+      });
+    });
+    expect(queue!.isHeld(queue!.pending[0]!)).toBe(true);
+    await act(async () => {
+      queue!.hold(queue!.pending[0]!);
+      await Promise.resolve();
+    });
+    expect(holdInteraction).toHaveBeenCalledTimes(2);
+
+    // Old server/executor returning -32601 degrades quietly without error or re-sending.
+    await act(async () => {
+      queue!.hold(queue!.pending[1]!);
+      await Promise.resolve();
+    });
+    expect(holdInteraction).toHaveBeenCalledTimes(3);
+    await act(async () => {
+      queue!.hold(queue!.pending[1]!);
+      await Promise.resolve();
+    });
+    expect(holdInteraction).toHaveBeenCalledTimes(3);
+
+    // When holdSupported is false (old remote machine capability), hold stays local-only.
+    await act(async () => root!.render(createElement(Probe, { holdSupported: false })));
+    await act(async () => {
+      queue!.hold({
+        ...queue!.pending[1]!,
+        permission: { ...queue!.pending[1]!.permission, requestId: 'req-old-cap' },
+        bindingToken: 'bt_old_cap',
+      });
+      await Promise.resolve();
+    });
+    expect(holdInteraction).toHaveBeenCalledTimes(3);
+    expect(legacySend).not.toHaveBeenCalled();
+  });
 });

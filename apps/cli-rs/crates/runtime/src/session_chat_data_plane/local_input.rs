@@ -668,6 +668,87 @@ impl DaemonRuntime {
             .reply_local_permission(ws, &sid.0, (&owner, &tool_call_id), &decision)
             .await)
     }
+
+    /// Cancels auto-resolve countdown on one live local permission or async elicitation
+    /// after verifying caller ownership, turn, generation, and tool call under the slot lock.
+    #[allow(clippy::too_many_arguments)]
+    pub fn local_roost_hold_permission(
+        &self,
+        caller: &VerifiedPrincipal,
+        machine: &MachineId,
+        ws: &WorkspaceId,
+        sid: &SessionId,
+        user_turn_id: String,
+        assistant_id: String,
+        generation: u64,
+        tool_call_id: String,
+        request_id: String,
+    ) -> PortResult<bool> {
+        let session = self.local_input_session(caller, machine, ws, sid)?;
+        let owner = crate::session_history_sink::PermissionOwner {
+            generation: lody_kernel::Generation(generation),
+            user_turn_id,
+            assistant_id,
+        };
+        let held =
+            session
+                .runner
+                .hold_local_permission(ws, &sid.0, (&owner, &tool_call_id), &request_id);
+        if held {
+            self.roost_history.notify_external_change(ws, sid);
+        }
+        Ok(held)
+    }
+
+    /// Executes either a local permission reply (`Some(decision)`) or auto-resolve hold (`None`).
+    pub async fn local_roost_interaction_action(
+        self: &Arc<Self>,
+        caller: &VerifiedPrincipal,
+        machine: &MachineId,
+        ws: &WorkspaceId,
+        sid: &SessionId,
+        target: (String, String, u64, String, String),
+        decision: Option<lody_ports::PermissionDecision>,
+    ) -> PortResult<bool> {
+        let (user_turn_id, assistant_id, generation, tool_call_id, request_id) = target;
+        if let Some(decision) = decision {
+            self.local_roost_reply_permission(
+                caller,
+                machine,
+                ws,
+                sid,
+                user_turn_id,
+                assistant_id,
+                generation,
+                tool_call_id,
+                decision,
+            )
+            .await
+        } else {
+            let (rt, caller, machine, ws, sid) = (
+                Arc::clone(self),
+                caller.clone(),
+                machine.clone(),
+                ws.clone(),
+                sid.clone(),
+            );
+            tokio::task::spawn_blocking(move || {
+                rt.local_roost_hold_permission(
+                    &caller,
+                    &machine,
+                    &ws,
+                    &sid,
+                    user_turn_id,
+                    assistant_id,
+                    generation,
+                    tool_call_id,
+                    request_id,
+                )
+            })
+            .await
+            .map_err(|_| PortError::new(PortErrorKind::Unavailable, "local_hold_join_failed"))?
+        }
+    }
 }
 
 impl Session<'_> {

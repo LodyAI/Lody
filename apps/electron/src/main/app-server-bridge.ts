@@ -60,6 +60,7 @@ import {
   METHOD_INPUT_ABANDON,
   METHOD_INPUT_RETRY,
   METHOD_INPUT_SUBMIT,
+  METHOD_INTERACTION_HOLD,
   METHOD_INTERACTION_RESPOND,
   METHOD_LEDGER_AUDIT,
   METHOD_LEDGER_COMPARE,
@@ -771,6 +772,7 @@ export function authorizeUiClientRpc(
     normalized === METHOD_QUEUE_PROMOTE ||
     normalized === METHOD_QUEUE_WITHDRAW ||
     normalized === METHOD_INTERACTION_RESPOND ||
+    normalized === METHOD_INTERACTION_HOLD ||
     normalized === METHOD_DRAFT_SAVE ||
     normalized === METHOD_DRAFT_CLEAR ||
     normalized === METHOD_TURN_STOP

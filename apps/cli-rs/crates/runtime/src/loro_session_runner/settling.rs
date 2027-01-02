@@ -660,6 +660,8 @@ impl LoroSessionRunner {
                 owner,
                 tool_call_id: tool_call_id.clone(),
                 options,
+                title: crate::sanitize_perm_title(Some(&title)),
+                tool_kind: crate::sanitize_perm_kind(kind.as_deref()),
             };
             let mut async_sink = sink.clone();
             async_sink.writer = None;

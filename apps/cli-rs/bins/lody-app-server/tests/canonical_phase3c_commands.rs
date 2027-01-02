@@ -10,10 +10,10 @@ use lody_app_protocol::{
     APP_PROTOCOL_VERSION, ClientRole, DaemonStartParams, InitializeParams, InitializeResult,
     InitializedNotification, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
     METHOD_DRAFT_CLEAR, METHOD_DRAFT_SAVE, METHOD_INITIALIZE, METHOD_INITIALIZED,
-    METHOD_INPUT_ABANDON, METHOD_INPUT_RETRY, METHOD_INPUT_SUBMIT, METHOD_INTERACTION_RESPOND,
-    METHOD_QUEUE_EDIT, METHOD_QUEUE_MOVE, METHOD_QUEUE_PROMOTE, METHOD_QUEUE_WITHDRAW,
-    METHOD_WORKSPACE_ATTACH, RequestId, WireFrame, WireFrameKind, WireFrameReassembler,
-    error_codes, split_into_wire_chunks,
+    METHOD_INPUT_ABANDON, METHOD_INPUT_RETRY, METHOD_INPUT_SUBMIT, METHOD_INTERACTION_HOLD,
+    METHOD_INTERACTION_RESPOND, METHOD_QUEUE_EDIT, METHOD_QUEUE_MOVE, METHOD_QUEUE_PROMOTE,
+    METHOD_QUEUE_WITHDRAW, METHOD_WORKSPACE_ATTACH, RequestId, WireFrame, WireFrameKind,
+    WireFrameReassembler, error_codes, split_into_wire_chunks,
 };
 use lody_app_server::transport::start_uds_server;
 use lody_app_server::{AppServerAssemblyConfig, build_assembled_server_state};
@@ -702,6 +702,33 @@ async fn phase3c_canonical_commands_roundtrip_over_uds_with_real_jsonrpc_errors(
         )
         .await;
     assert_eq!(empty_token["error"]["code"], error_codes::INVALID_PARAMS);
+
+    // interaction/hold rejects forged bindingToken with CONFLICT and empty token with INVALID_PARAMS.
+    let forged_hold = ui
+        .request(
+            52,
+            METHOD_INTERACTION_HOLD,
+            json!({
+                "target": target,
+                "requestId": "perm-1",
+                "bindingToken": "bt_0000000000000000000000000000000000000000000000000000000000000000",
+            }),
+        )
+        .await;
+    assert_eq!(forged_hold["error"]["code"], error_codes::CONFLICT);
+
+    let empty_hold = ui
+        .request(
+            53,
+            METHOD_INTERACTION_HOLD,
+            json!({
+                "target": target,
+                "requestId": "perm-1",
+                "bindingToken": "",
+            }),
+        )
+        .await;
+    assert_eq!(empty_hold["error"]["code"], error_codes::INVALID_PARAMS);
 
     // input/submit with allowlisted per-turn runConfig overrides succeeds and retries idempotently.
     let override_input_id = uuid::Uuid::from_u128(0x201).to_string();

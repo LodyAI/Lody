@@ -1,8 +1,156 @@
 //! Pure sanitization and projection for live pending interactions (approvals
 //! and AskUserQuestion prompts) across local and plaintext cloud Roost sessions.
 
+pub use lody_app_protocol::commands::{
+    InteractionAnswer, InteractionHoldOutcome, InteractionHoldResult, InteractionRespondOutcome,
+    InteractionRespondParams, InteractionRespondResult,
+};
+use lody_app_protocol::next::Error as NextError;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
+
+/// Parsed canonical interaction action (`interaction/respond` or `interaction/hold`).
+#[derive(Debug)]
+pub enum InteractionAction {
+    Respond {
+        cancelled: bool,
+        selected_option_id: Option<String>,
+        notes: Option<String>,
+        meta: Option<Value>,
+    },
+    Hold,
+}
+
+/// Typed result for a canonical interaction command.
+#[derive(Debug)]
+pub enum InteractionActionResult {
+    Respond(InteractionRespondResult),
+    Hold(InteractionHoldResult),
+}
+
+pub fn prepare_respond_action(
+    params: &mut InteractionRespondParams,
+    is_cloud: bool,
+) -> Result<InteractionAction, NextError> {
+    params.validate()?;
+    let (cancelled, selected_option_id) =
+        match std::mem::replace(&mut params.answer, InteractionAnswer::Cancel {}) {
+            InteractionAnswer::Select { mut option_ids } => {
+                if option_ids.len() != 1 {
+                    return Err(NextError::Unsupported);
+                }
+                (false, option_ids.pop())
+            }
+            InteractionAnswer::Cancel {} | InteractionAnswer::Decline {} => (true, None),
+        };
+    let meta = if is_cloud {
+        if cancelled && params.meta.is_some() {
+            return Err(NextError::InvalidRequest);
+        }
+        validate_interaction_meta(params.meta.take()).map_err(|_| NextError::InvalidRequest)?
+    } else {
+        params.meta.take()
+    };
+    Ok(InteractionAction::Respond {
+        cancelled,
+        selected_option_id,
+        notes: params.notes.take(),
+        meta,
+    })
+}
+
+pub fn map_local_respond_result(request_id: String, accepted: bool) -> InteractionActionResult {
+    InteractionActionResult::Respond(InteractionRespondResult {
+        request_id,
+        outcome: if accepted {
+            InteractionRespondOutcome::Accepted
+        } else {
+            InteractionRespondOutcome::Stale
+        },
+    })
+}
+
+pub fn map_local_hold_result(request_id: String, held: bool) -> InteractionActionResult {
+    InteractionActionResult::Hold(InteractionHoldResult {
+        request_id,
+        outcome: if held {
+            InteractionHoldOutcome::Held
+        } else {
+            InteractionHoldOutcome::Stale
+        },
+    })
+}
+
+pub const MAX_INTERACTION_NOTES_BYTES: usize = 4096;
+
+/// Validates a local `interaction/respond` or `interaction/hold` action against
+/// the bound local target and returns `(request_id, target_tuple, optional_decision)`.
+#[allow(clippy::type_complexity)]
+pub fn prepare_local_interaction_action(
+    request_id: String,
+    tool_call_id: String,
+    user_turn_id: String,
+    assistant_id: String,
+    generation: u64,
+    action: InteractionAction,
+) -> Result<
+    (
+        String,
+        (String, String, u64, String, String),
+        Option<lody_ports::PermissionDecision>,
+    ),
+    NextError,
+> {
+    if !valid_interaction_id(&request_id)
+        || !valid_interaction_id(&tool_call_id)
+        || !valid_interaction_id(&user_turn_id)
+        || !valid_interaction_id(&assistant_id)
+    {
+        return Err(NextError::InvalidRequest);
+    }
+    let decision = match action {
+        InteractionAction::Respond {
+            cancelled,
+            selected_option_id,
+            notes,
+            meta,
+        } => {
+            if cancelled {
+                if selected_option_id.is_some() || meta.is_some() {
+                    return Err(NextError::InvalidRequest);
+                }
+            } else if !selected_option_id
+                .as_deref()
+                .is_some_and(valid_interaction_id)
+            {
+                return Err(NextError::InvalidRequest);
+            }
+            if let Some(ref text) = notes
+                && (text.len() > MAX_INTERACTION_NOTES_BYTES || text.contains('\0'))
+            {
+                return Err(NextError::InvalidRequest);
+            }
+            let validated_meta =
+                validate_interaction_meta(meta).map_err(|_| NextError::InvalidRequest)?;
+            Some(lody_ports::PermissionDecision {
+                request_id: request_id.clone(),
+                selected_option_id,
+                cancelled,
+                notes,
+                meta: validated_meta,
+            })
+        }
+        InteractionAction::Hold => None,
+    };
+    let target = (
+        user_turn_id,
+        assistant_id,
+        generation,
+        tool_call_id,
+        request_id.clone(),
+    );
+    Ok((request_id, target, decision))
+}
 
 pub const MAX_INTERACTION_ID_BYTES: usize = 256;
 pub const MAX_INTERACTION_LIST_ITEMS: usize = 32;

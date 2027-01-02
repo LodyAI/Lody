@@ -388,6 +388,35 @@ pub struct InteractionRespondResult {
     pub outcome: InteractionRespondOutcome,
 }
 
+/// Parameters for `interaction/hold`.
+///
+/// Carries an opaque server-issued `binding_token` so thin clients pause
+/// provider auto-resolve countdowns without learning internal `interactionId`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InteractionHoldParams {
+    pub target: Target,
+    pub request_id: String,
+    pub binding_token: String,
+}
+
+/// Outcome reported by `interaction/hold`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum InteractionHoldOutcome {
+    Held,
+    Stale,
+    Unsupported,
+}
+
+/// Result of `interaction/hold`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InteractionHoldResult {
+    pub request_id: String,
+    pub outcome: InteractionHoldOutcome,
+}
+
 /// Parameters for `draft/save` (`specs/rust-app-server-protocol.md` §3.5 / §10.3).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -752,6 +781,14 @@ impl InteractionRespondParams {
     }
 }
 
+impl InteractionHoldParams {
+    pub fn validate(&self) -> Result<(), Error> {
+        validate_target(&self.target)?;
+        validate_id(&self.request_id, COMMANDS_MAX_ID_BYTES)?;
+        validate_id(&self.binding_token, COMMANDS_MAX_ID_BYTES)
+    }
+}
+
 impl DraftSaveParams {
     pub fn validate(&self) -> Result<(), Error> {
         validate_target(&self.target)?;
@@ -950,6 +987,31 @@ mod tests {
             .unwrap()
             .remove("bindingToken");
         assert!(serde_json::from_value::<InteractionRespondParams>(missing_token).is_err());
+
+        let hold = InteractionHoldParams {
+            target: target.clone(),
+            request_id: "req-1".into(),
+            binding_token: "opaque-server-token".into(),
+        };
+        assert_eq!(hold.validate(), Ok(()));
+        let empty_hold = InteractionHoldParams {
+            binding_token: "".into(),
+            ..hold.clone()
+        };
+        assert_eq!(empty_hold.validate(), Err(Error::InvalidRequest));
+        let hold_res = InteractionHoldResult {
+            request_id: "req-1".into(),
+            outcome: InteractionHoldOutcome::Unsupported,
+        };
+        let hold_wire = serde_json::to_value(&hold_res).unwrap();
+        assert_eq!(
+            hold_wire,
+            json!({ "requestId": "req-1", "outcome": "unsupported" })
+        );
+        assert_eq!(
+            serde_json::from_value::<InteractionHoldResult>(hold_wire).unwrap(),
+            hold_res
+        );
 
         let create = CreateSessionParams {
             source: CreateSessionSource::ProjectGroup {

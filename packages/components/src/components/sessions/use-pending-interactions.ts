@@ -362,8 +362,27 @@ export function usePendingInteractions({
         next.add(key);
         return { scopeKey, keys: next };
       });
+      if (!holdSupported) return;
+      if (canonicalTarget && entry.bindingToken && canonicalTarget.inputTransport.holdInteraction) {
+        const sent = holdSentRef.current;
+        if (sent.ids.has(key)) return;
+        sent.ids.add(key);
+        void canonicalTarget.inputTransport
+          .holdInteraction({
+            sessionId: canonicalTarget.sessionId,
+            requestId: entry.permission.requestId,
+            bindingToken: entry.bindingToken,
+          })
+          .catch((error: unknown) => {
+            if (isCanonicalUnsupportedError(error)) return;
+            if (holdSentRef.current.scopeKey === scopeKey) {
+              holdSentRef.current.ids.delete(key);
+            }
+          });
+        return;
+      }
       const requestSend = sendRef.current;
-      if (!holdSupported || !legacyTarget || !requestSend || !entry.interactionId) return;
+      if (!legacyTarget || !requestSend || !entry.interactionId) return;
       const interactionId = entry.interactionId;
       const sent = holdSentRef.current;
       if (sent.ids.has(interactionId)) return;
@@ -381,7 +400,7 @@ export function usePendingInteractions({
         }
       });
     },
-    [holdSupported, scopeKey, legacyTarget]
+    [canonicalTarget, holdSupported, scopeKey, legacyTarget]
   );
 
   const isHeld = useCallback(

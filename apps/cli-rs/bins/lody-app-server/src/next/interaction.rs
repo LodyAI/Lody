@@ -1,28 +1,29 @@
 //! Single-session live interaction handler (`Query::Interactions` and canonical
-//! `interaction/respond`) for authorized local and plaintext cloud Desktop Next
-//! Roost sessions.
+//! `interaction/respond` / `interaction/hold`) for authorized local and plaintext
+//! cloud Desktop Next Roost sessions.
 
 #[cfg(test)]
 use super::parse;
 use super::{Host, port};
 use crate::next::source::{HistoryBackend, history_backend_for};
 use crate::router_helpers::next_commands::{
-    BindingTarget, ReplyInput, lookup_binding, sanitize_cloud_interaction_list,
-    sanitize_interaction_list, valid_interaction_id as valid_id, validate_interaction_meta,
-    validate_interaction_reply as validate_reply,
+    BindingEntry, BindingTarget, lookup_binding, sanitize_cloud_interaction_list,
+    sanitize_interaction_list, valid_interaction_id as valid_id,
 };
 #[cfg(test)]
 use crate::router_helpers::next_commands::{
     MAX_INTERACTION_ID_BYTES as MAX_ID_BYTES, MAX_INTERACTION_LIST_ITEMS_TEST as MAX_LIST_ITEMS,
-    MAX_INTERACTION_NOTES_BYTES as MAX_NOTES_BYTES,
+    MAX_INTERACTION_NOTES_BYTES as MAX_NOTES_BYTES, ReplyInput,
+    validate_interaction_reply as validate_reply,
 };
 use lody_app_protocol::commands::{
-    InteractionAnswer, InteractionRespondOutcome, InteractionRespondParams,
+    InteractionHoldParams, InteractionHoldResult, InteractionRespondParams,
     InteractionRespondResult,
 };
-use lody_app_protocol::next::{Error, InteractionRow, SessionId};
-use lody_client::desktop_workspace::{
-    PlaintextCloudInteractionDisposition, PlaintextCloudInteractionReply,
+use lody_app_protocol::next::{Error, InteractionRow, SessionId, Target};
+use lody_mobile_projection::next_interactions::{
+    InteractionAction, InteractionActionResult, map_local_hold_result, map_local_respond_result,
+    prepare_local_interaction_action, prepare_respond_action,
 };
 #[cfg(test)]
 use lody_runtime::MAX_PERM_TITLE_BYTES;
@@ -71,24 +72,18 @@ fn sanitize_list_response(page: Value, expected_session_id: &str) -> Result<Valu
 }
 
 impl super::Connection {
-    pub(crate) async fn interaction_respond_canonical(
+    async fn run_interaction_action(
         &self,
-        params: InteractionRespondParams,
-    ) -> Result<InteractionRespondResult, Error> {
+        target: Target,
+        request_id: String,
+        binding_token: String,
+        action: InteractionAction,
+    ) -> Result<InteractionActionResult, Error> {
         let host = self.require_host()?;
-        params.validate()?;
-        host.check_target(&params.target)?;
-        let sid = params.target.session_id;
-        let (cancelled, selected_option_id) = match params.answer {
-            InteractionAnswer::Select { mut option_ids } => {
-                if option_ids.len() != 1 {
-                    return Err(Error::Unsupported);
-                }
-                (false, option_ids.pop())
-            }
-            InteractionAnswer::Cancel {} | InteractionAnswer::Decline {} => (true, None),
-        };
-        if host.is_cloud() {
+        host.check_target(&target)?;
+        let sid = target.session_id;
+        let is_cloud = host.is_cloud();
+        if is_cloud {
             let (_, meta) = host.view_session_header(&sid)?;
             if history_backend_for(true, &meta)? != HistoryBackend::Roost {
                 return Err(Error::Unsupported);
@@ -96,30 +91,9 @@ impl super::Connection {
             if lody_app::local_roost::archived(&meta) {
                 return Err(Error::InvalidRequest);
             }
-            if cancelled && params.meta.is_some() {
-                return Err(Error::InvalidRequest);
-            }
-            let validated_meta = validate_interaction_meta(params.meta)?;
-            let entry = match lookup_binding(
-                &host.connection_id,
-                host.scope,
-                &sid.0,
-                &params.request_id,
-                &params.binding_token,
-            ) {
-                Some(found) => found,
-                None => {
-                    drop(host.list_interactions_sanitized_cloud(&sid).await?);
-                    lookup_binding(
-                        &host.connection_id,
-                        host.scope,
-                        &sid.0,
-                        &params.request_id,
-                        &params.binding_token,
-                    )
-                    .ok_or(Error::Stale)?
-                }
-            };
+            let entry = host
+                .resolve_binding(&sid, &request_id, &binding_token, true)
+                .await?;
             let BindingTarget::Cloud {
                 interaction_id,
                 turn_id,
@@ -129,42 +103,28 @@ impl super::Connection {
             else {
                 return Err(Error::Stale);
             };
-            if params.target.machine_id.0 != machine_id {
+            if target.machine_id.0 != machine_id {
                 return Err(Error::Unauthorized);
             }
             host.verify().await?;
             host.session(&sid)?;
-            let disposition = host
+            let out = host
                 .window
-                .next_plaintext_cloud_respond_interaction(
+                .next_plaintext_cloud_interaction_action(
                     &host.owner.ws,
                     &sid,
                     &host.owner.user,
-                    PlaintextCloudInteractionReply {
-                        expected_machine_id: machine_id,
-                        interaction_id,
-                        turn_id,
-                        request_id: entry.request_id.clone(),
-                        cancelled,
-                        selected_option_id,
-                        meta: validated_meta,
-                    },
+                    machine_id,
+                    interaction_id,
+                    turn_id,
+                    entry.request_id,
+                    action,
                 )
                 .await
                 .map_err(port)?;
             host.verify().await?;
             host.session(&sid)?;
-            return match disposition {
-                PlaintextCloudInteractionDisposition::Accepted => Ok(InteractionRespondResult {
-                    request_id: entry.request_id,
-                    outcome: InteractionRespondOutcome::Accepted,
-                }),
-                PlaintextCloudInteractionDisposition::Stale => Ok(InteractionRespondResult {
-                    request_id: entry.request_id,
-                    outcome: InteractionRespondOutcome::Stale,
-                }),
-                PlaintextCloudInteractionDisposition::Rejected => Err(Error::InvalidRequest),
-            };
+            return Ok(out);
         }
 
         if lody_app::local_roost::archived(&host.session(&sid)?) {
@@ -175,42 +135,9 @@ impl super::Connection {
             .agent_subsystem
             .active_runtime()
             .ok_or(Error::Busy)?;
-        let entry = match lookup_binding(
-            &host.connection_id,
-            host.scope,
-            &sid.0,
-            &params.request_id,
-            &params.binding_token,
-        ) {
-            Some(found) => found,
-            None => {
-                let (caller, owner, session, rt) = (
-                    host.caller(),
-                    host.owner.clone(),
-                    sid.clone(),
-                    Arc::clone(&runtime),
-                );
-                let page = tokio::task::spawn_blocking(move || {
-                    rt.local_roost_pending_permissions(&caller, &owner.machine, &owner.ws, &session)
-                })
-                .await
-                .map_err(|_| Error::Unconfirmed)?
-                .map_err(port)?;
-                drop(sanitize_interaction_list(
-                    page,
-                    &sid.0,
-                    Some((&host.connection_id, host.scope)),
-                )?);
-                lookup_binding(
-                    &host.connection_id,
-                    host.scope,
-                    &sid.0,
-                    &params.request_id,
-                    &params.binding_token,
-                )
-                .ok_or(Error::Stale)?
-            }
-        };
+        let entry = host
+            .resolve_binding(&sid, &request_id, &binding_token, false)
+            .await?;
         let BindingTarget::Local {
             tool_call_id,
             user_turn_id,
@@ -220,18 +147,15 @@ impl super::Connection {
         else {
             return Err(Error::Stale);
         };
-        let validated = validate_reply(ReplyInput {
-            request_id: entry.request_id,
+        let (req_echo, target_tuple, decision) = prepare_local_interaction_action(
+            entry.request_id,
             tool_call_id,
             user_turn_id,
             assistant_id,
             generation,
-            cancelled,
-            selected_option_id,
-            notes: params.notes,
-            meta: params.meta,
-        })?;
-        let req_id_echo = validated.decision.request_id.clone();
+            action,
+        )?;
+        let is_reply = decision.is_some();
         host.verify().await?;
         host.session(&sid)?;
         if host
@@ -242,58 +166,124 @@ impl super::Connection {
         {
             return Err(Error::Busy);
         }
-        let accepted = runtime
-            .local_roost_reply_permission(
+        let applied = runtime
+            .local_roost_interaction_action(
                 &host.caller(),
                 &host.owner.machine,
                 &host.owner.ws,
                 &sid,
-                validated.user_turn_id,
-                validated.assistant_id,
-                validated.generation,
-                validated.tool_call_id,
-                validated.decision,
+                target_tuple,
+                decision,
             )
             .await
             .map_err(port)?;
         host.verify().await?;
         host.session(&sid)?;
-        Ok(InteractionRespondResult {
-            request_id: req_id_echo,
-            outcome: if accepted {
-                InteractionRespondOutcome::Accepted
-            } else {
-                InteractionRespondOutcome::Stale
-            },
+        Ok(if is_reply {
+            map_local_respond_result(req_echo, applied)
+        } else {
+            map_local_hold_result(req_echo, applied)
         })
+    }
+
+    pub(crate) async fn interaction_respond_canonical(
+        &self,
+        mut params: InteractionRespondParams,
+    ) -> Result<InteractionRespondResult, Error> {
+        let action = prepare_respond_action(&mut params, self.require_host()?.is_cloud())?;
+        match self
+            .run_interaction_action(
+                params.target,
+                params.request_id,
+                params.binding_token,
+                action,
+            )
+            .await?
+        {
+            InteractionActionResult::Respond(res) => Ok(res),
+            InteractionActionResult::Hold(_) => Err(Error::Unconfirmed),
+        }
+    }
+
+    pub(crate) async fn interaction_hold_canonical(
+        &self,
+        params: InteractionHoldParams,
+    ) -> Result<InteractionHoldResult, Error> {
+        params.validate()?;
+        match self
+            .run_interaction_action(
+                params.target,
+                params.request_id,
+                params.binding_token,
+                InteractionAction::Hold,
+            )
+            .await?
+        {
+            InteractionActionResult::Hold(res) => Ok(res),
+            InteractionActionResult::Respond(_) => Err(Error::Unconfirmed),
+        }
     }
 }
 
 impl Host {
-    async fn list_interactions_sanitized_cloud(&self, sid: &SessionId) -> Result<Value, Error> {
-        let page = self
-            .window
-            .next_plaintext_cloud_list_interactions(&self.owner.ws, sid, &self.owner.user)
-            .await
-            .map_err(port)?;
-        self.verify().await?;
-        self.session(sid)?;
-        sanitize_cloud_interaction_list(
-            &page.session_id,
-            &page.machine_id,
-            page.pending,
-            (&self.connection_id, self.scope),
+    async fn resolve_binding(
+        &self,
+        sid: &SessionId,
+        request_id: &str,
+        binding_token: &str,
+        cloud: bool,
+    ) -> Result<BindingEntry, Error> {
+        if let Some(found) = lookup_binding(
+            &self.connection_id,
+            self.scope,
+            &sid.0,
+            request_id,
+            binding_token,
+        ) {
+            return Ok(found);
+        }
+        drop(self.list_interactions_sanitized_for(sid, cloud).await?);
+        lookup_binding(
+            &self.connection_id,
+            self.scope,
+            &sid.0,
+            request_id,
+            binding_token,
         )
+        .ok_or(Error::Stale)
     }
 
-    async fn list_interactions_sanitized(&self, sid: &SessionId) -> Result<Value, Error> {
+    async fn list_interactions_sanitized_for(
+        &self,
+        sid: &SessionId,
+        cloud: bool,
+    ) -> Result<Value, Error> {
+        if cloud {
+            let page = self
+                .window
+                .next_plaintext_cloud_list_interactions(&self.owner.ws, sid, &self.owner.user)
+                .await
+                .map_err(port)?;
+            self.verify().await?;
+            self.session(sid)?;
+            return sanitize_cloud_interaction_list(
+                &page.session_id,
+                &page.machine_id,
+                page.pending,
+                (&self.connection_id, self.scope),
+            );
+        }
         let runtime = self
             .server
             .agent_subsystem
             .active_runtime()
             .ok_or(Error::Busy)?;
-        let caller = self.caller();
-        let (owner, session, rt) = (self.owner.clone(), sid.clone(), Arc::clone(&runtime));
+        let (caller, owner, session, rt) = (
+            self.caller(),
+            self.owner.clone(),
+            sid.clone(),
+            Arc::clone(&runtime),
+        );
         let page = tokio::task::spawn_blocking(move || {
             rt.local_roost_pending_permissions(&caller, &owner.machine, &owner.ws, &session)
         })
@@ -320,7 +310,8 @@ impl Host {
         if !valid_id(&sid.0) {
             return Err(Error::InvalidRequest);
         }
-        if self.is_cloud() {
+        let cloud = self.is_cloud();
+        if cloud {
             let (_, meta) = self.view_session_header(sid)?;
             if history_backend_for(true, &meta)? != HistoryBackend::Roost {
                 return Err(Error::Unsupported);
@@ -328,14 +319,12 @@ impl Host {
             if lody_app::local_roost::archived(&meta) {
                 return Ok(Vec::new());
             }
-            let sanitized = self.list_interactions_sanitized_cloud(sid).await?;
-            return InteractionRow::list_from_sanitized(&sanitized);
-        }
-        if lody_app::local_roost::archived(&self.session(sid)?) {
+        } else if lody_app::local_roost::archived(&self.session(sid)?) {
             return Ok(Vec::new());
         }
-        let sanitized = self.list_interactions_sanitized(sid).await?;
-        InteractionRow::list_from_sanitized(&sanitized)
+        InteractionRow::list_from_sanitized(
+            &self.list_interactions_sanitized_for(sid, cloud).await?,
+        )
     }
 }
 

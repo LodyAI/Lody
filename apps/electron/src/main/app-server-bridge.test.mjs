@@ -52,6 +52,7 @@ import {
   METHOD_INPUT_ABANDON,
   METHOD_INPUT_RETRY,
   METHOD_INPUT_SUBMIT,
+  METHOD_INTERACTION_HOLD,
   METHOD_INTERACTION_RESPOND,
   METHOD_LEDGER_AUDIT,
   METHOD_LEDGER_COMPARE,
@@ -3616,6 +3617,7 @@ void test('Phase 1C: canonical wire constants and strict fail-closed auth matrix
     'input/abandon',
     'input/retry',
     'input/submit',
+    'interaction/hold',
     'interaction/respond',
     'ledger/audit',
     'ledger/compare',
@@ -3962,6 +3964,7 @@ void test('Phase 1C: canonical wire constants and strict fail-closed auth matrix
       METHOD_QUEUE_PROMOTE,
       METHOD_QUEUE_WITHDRAW,
       METHOD_INTERACTION_RESPOND,
+      METHOD_INTERACTION_HOLD,
       METHOD_DRAFT_SAVE,
       METHOD_DRAFT_CLEAR
     ]) {

@@ -103,6 +103,17 @@
         },
         "sessionId": "sess-1"
       }
+    },
+    {
+      "method": "session/hold-interaction",
+      "params": {
+        "hold": {
+          "interactionId": "44444444-4444-4444-8444-444444444444",
+          "requestId": "req-1",
+          "turnId": "turn-1"
+        },
+        "sessionId": "sess-1"
+      }
     }
   ]
 }

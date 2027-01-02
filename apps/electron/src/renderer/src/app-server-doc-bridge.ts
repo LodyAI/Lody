@@ -1041,6 +1041,17 @@ export function createCanonicalWorkspaceClientRegistry(options: {
           signal ? { signal } : undefined
         )
       },
+      async holdInteraction(params, signal) {
+        const { wsClient, target } = await requireTarget(params.sessionId, signal)
+        return await wsClient.holdInteraction(
+          {
+            target,
+            requestId: params.requestId,
+            bindingToken: params.bindingToken
+          },
+          signal ? { signal } : undefined
+        )
+      },
       async saveDraft(params, signal) {
         const { wsClient, target } = await requireTarget(params.sessionId, signal)
         return await wsClient.saveDraft(
