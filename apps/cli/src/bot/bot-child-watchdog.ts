@@ -24,6 +24,7 @@ const DEFAULT_WATCHDOG_STALL_TIMEOUT_MS = 5 * 60_000;
 const DEFAULT_WATCHDOG_PERMISSION_TIMEOUT_MS = 5 * 60_000;
 const DEFAULT_WATCHDOG_WAKE_COOLDOWN_MS = 10 * 60_000;
 const DEFAULT_WATCHDOG_MAX_WAKES_PER_TURN = 2;
+const DEFAULT_WATCHDOG_CIRCUIT_BREAKER_THRESHOLD = 3;
 
 export type WatchdogMachinePresence = 'online' | 'offline' | 'unknown';
 
@@ -49,6 +50,12 @@ export type BotChildWatchdogPorts = {
     machineId: MachineId
   ) => Promise<WatchdogMachinePresence> | WatchdogMachinePresence;
   readonly isOwnerViewingSession: (sessionId: SessionId, userId: string) => boolean;
+  /**
+   * Optional probe returning `true` when the child session is deliberately
+   * waiting on an active sub-operation, schedule, or managed run so the
+   * watchdog does not emit a false `stalled` wake.
+   */
+  readonly hasIntentionalWait?: (sessionId: SessionId) => Promise<boolean> | boolean;
   readonly readChildTurnSnapshot: (
     sessionId: SessionId,
     userTurnId: string,
@@ -69,6 +76,7 @@ export type BotChildWatchdogOptions = {
   readonly permissionTimeoutMs?: number;
   readonly wakeCooldownMs?: number;
   readonly maxWakesPerTurn?: number;
+  readonly circuitBreakerThreshold?: number;
 };
 
 type WatchdogConfig = Required<BotChildWatchdogOptions>;
@@ -184,6 +192,8 @@ function resolveWatchdogConfig(options: BotChildWatchdogOptions = {}): WatchdogC
     permissionTimeoutMs: options.permissionTimeoutMs ?? DEFAULT_WATCHDOG_PERMISSION_TIMEOUT_MS,
     wakeCooldownMs: options.wakeCooldownMs ?? DEFAULT_WATCHDOG_WAKE_COOLDOWN_MS,
     maxWakesPerTurn: options.maxWakesPerTurn ?? DEFAULT_WATCHDOG_MAX_WAKES_PER_TURN,
+    circuitBreakerThreshold:
+      options.circuitBreakerThreshold ?? DEFAULT_WATCHDOG_CIRCUIT_BREAKER_THRESHOLD,
   };
 }
 
@@ -255,10 +265,15 @@ export const makeBotChildWatchdog = Effect.fnUntraced(function* (
     : Clock.currentTimeMillis;
 
   const tracked = yield* Ref.make<ReadonlyMap<string, TrackedChildTurnState>>(new Map());
+  const consecutiveFailuresByChild = yield* Ref.make<ReadonlyMap<SessionId, number>>(new Map());
   const scanGate = yield* Semaphore.make(1);
   const startedRef = yield* Ref.make(false);
 
-  yield* Effect.addFinalizer(() => Ref.set(tracked, new Map()));
+  yield* Effect.addFinalizer(() =>
+    Effect.all([Ref.set(tracked, new Map()), Ref.set(consecutiveFailuresByChild, new Map())], {
+      discard: true,
+    })
+  );
 
   const setTracked = (key: string, state: TrackedChildTurnState) =>
     Ref.update(tracked, (map) => {
@@ -353,6 +368,12 @@ export const makeBotChildWatchdog = Effect.fnUntraced(function* (
     );
     if (snapshot?.finished) {
       yield* deleteTracked(key);
+      yield* Ref.update(consecutiveFailuresByChild, (map) => {
+        if (!map.has(child.id)) return map;
+        const next = new Map(map);
+        next.delete(child.id);
+        return next;
+      });
       return;
     }
 
@@ -377,7 +398,17 @@ export const makeBotChildWatchdog = Effect.fnUntraced(function* (
             trigger = { reason: 'permission_timeout', silentMs: elapsed };
           }
         } else if (elapsed >= config.stallTimeoutMs && !state.firedReasons.has('stalled')) {
-          trigger = { reason: 'stalled', silentMs: elapsed };
+          const intentionallyWaiting = ports.hasIntentionalWait
+            ? yield* callPort(() => ports.hasIntentionalWait!(child.id)).pipe(
+                Effect.catch(() => Effect.succeed(false))
+              )
+            : false;
+          if (intentionallyWaiting) {
+            state = { ...state, lastProgressAt: now };
+            yield* setTracked(key, state);
+          } else {
+            trigger = { reason: 'stalled', silentMs: elapsed };
+          }
         }
       }
     }
@@ -394,6 +425,14 @@ export const makeBotChildWatchdog = Effect.fnUntraced(function* (
       return;
     }
 
+    const consecutiveFailures = yield* Ref.modify(consecutiveFailuresByChild, (map) => {
+      const nextCount = (map.get(child.id) ?? 0) + 1;
+      const next = new Map(map);
+      next.set(child.id, nextCount);
+      return [nextCount, next] as const;
+    });
+    const circuitBreakerTripped = consecutiveFailures >= config.circuitBreakerThreshold;
+
     const payload: BotWatchdogWakePayload = {
       childSessionId: child.id,
       ...(latestChildMeta.title?.trim() ? { childTitle: latestChildMeta.title.trim() } : {}),
@@ -402,6 +441,7 @@ export const makeBotChildWatchdog = Effect.fnUntraced(function* (
       silentMs: trigger.silentMs,
       ...(latestChildMeta.machineId ? { machineId: latestChildMeta.machineId } : {}),
       ...(lastActivitySummary ? { lastActivitySummary } : {}),
+      ...(circuitBreakerTripped ? { consecutiveFailures, circuitBreakerTripped: true } : {}),
     };
     const prompt = formatBotWatchdogWakePrompt(payload);
 

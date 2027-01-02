@@ -528,4 +528,56 @@ describe('BotChildWatchdog', () => {
     expect(teamShared.wakes).toHaveLength(1);
     expect(teamShared.wakes[0]?.payload.childSessionId).toBe(CHILD_ID);
   });
+
+  it('suppresses stalled false wakes during intentional wait and trips circuit breaker after 3 consecutive wakes', async () => {
+    let now = 1_000_000;
+    let intentionallyWaiting = true;
+    let turnNumber = 1;
+    const coordinator = makeMeta({
+      id: COORD_ID,
+      userId: 'user-owner',
+      bot: { version: 1 },
+    });
+    const currentChild = () =>
+      makeMeta({
+        id: CHILD_ID,
+        userId: 'user-owner',
+        openedBySessionId: COORD_ID,
+        processingUserMsgId: `turn-${turnNumber}`,
+      });
+
+    const { watchdog, wakes } = createWatchdog(
+      {
+        now: () => now,
+        listSessionMetas: async () => [coordinator, currentChild()],
+        readSessionMeta: async () => currentChild(),
+        hasLocalActiveTurn: () => true,
+        hasIntentionalWait: () => intentionallyWaiting,
+        readChildTurnSnapshot: async (_sid, _tid, meta) =>
+          buildChildTurnWatchdogSnapshot(undefined, meta),
+      },
+      { stallTimeoutMs: 60_000, wakeCooldownMs: 0, circuitBreakerThreshold: 3 }
+    );
+
+    // First scan initializes tracking; 70s later with intentional wait active -> NO wake.
+    await watchdog.scanOnce();
+    now += 70_000;
+    await watchdog.scanOnce();
+    expect(wakes).toHaveLength(0);
+
+    // Once intentional wait ends, consecutive stalled turns accumulate and trip circuit breaker at 3.
+    intentionallyWaiting = false;
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      turnNumber = attempt;
+      await watchdog.scanOnce();
+      now += 70_000;
+      await watchdog.scanOnce();
+    }
+    expect(wakes).toHaveLength(3);
+    expect(wakes[0]?.payload.circuitBreakerTripped).toBeUndefined();
+    expect(wakes[1]?.payload.circuitBreakerTripped).toBeUndefined();
+    expect(wakes[2]?.payload.circuitBreakerTripped).toBe(true);
+    expect(wakes[2]?.payload.consecutiveFailures).toBe(3);
+    expect(wakes[2]?.prompt).toContain('circuit_breaker: tripped');
+  });
 });

@@ -39,6 +39,7 @@ import {
 } from './sidebar-status-snooze-dialog';
 import {
   Archive,
+  Bot,
   CheckCircle2,
   Trash2,
   ChevronDown,
@@ -751,6 +752,8 @@ export type SessionListProps = {
   onCopySessionUrl?: (sessionId: string) => void;
   /** Open the share-with-team confirmation for a private session. */
   onShareSessionWithTeam?: (sessionId: string) => void;
+  /** Hand an active standalone session over to the workspace's Bot. */
+  onHandSessionToBot?: (sessionId: string) => void;
   onNew?: (repoFullName?: string) => void;
   onMoveRepo?: (move: SessionListRepoMove) => void;
   onOpenPullRequest?: (request: SessionListPullRequestOpen) => void;
@@ -1151,6 +1154,7 @@ type SessionGroupSectionProps = {
   pinSectionMenu?: SidebarPinSectionMenu;
   onCopySessionUrl?: (sessionId: string) => void;
   onShareSessionWithTeam?: (sessionId: string) => void;
+  onHandSessionToBot?: (sessionId: string) => void;
   onNew?: (repoFullName?: string) => void;
   onNavigateToNewSession?: (target?: SessionRepoNavigationTarget) => void;
   onOpenPullRequest?: (request: SessionListPullRequestOpen) => void;
@@ -1194,6 +1198,7 @@ export type ContextMenuLabels = {
   loadingSharing: string;
   copyBranch: string;
   goToOpenerSession: string;
+  handToBot: string;
 };
 
 type SessionGroupRowProps = Pick<
@@ -1210,6 +1215,7 @@ type SessionGroupRowProps = Pick<
   | 'pinSectionMenu'
   | 'onCopySessionUrl'
   | 'onShareSessionWithTeam'
+  | 'onHandSessionToBot'
   | 'onOpenPullRequest'
   | 'onToggleOpenedBySessions'
   | 'onPrefetchSession'
@@ -1309,6 +1315,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
   pinSectionMenu,
   onCopySessionUrl,
   onShareSessionWithTeam,
+  onHandSessionToBot,
   onOpenPullRequest,
   onToggleOpenedBySessions,
   onPrefetchSession,
@@ -2010,6 +2017,16 @@ const SessionGroupRow = memo(function SessionGroupRow({
                   : contextMenuLabels.loadingSharing}
           </ContextMenu.Item>
         ) : null}
+        {onHandSessionToBot ? (
+          <ContextMenu.Item
+            icon={Bot}
+            onClick={() => {
+              onHandSessionToBot(session.sessionId);
+            }}
+          >
+            {contextMenuLabels.handToBot}
+          </ContextMenu.Item>
+        ) : null}
         {(openedByOpener ||
           canTogglePin ||
           canMoveToSection ||
@@ -2426,6 +2443,7 @@ const SessionGroupSection = memo(function SessionGroupSection({
   pinSectionMenu,
   onCopySessionUrl,
   onShareSessionWithTeam,
+  onHandSessionToBot,
   onNew,
   onNavigateToNewSession,
   onOpenPullRequest,
@@ -2877,6 +2895,7 @@ const SessionGroupSection = memo(function SessionGroupSection({
                 pinSectionMenu={pinSectionMenu}
                 onCopySessionUrl={onCopySessionUrl}
                 onShareSessionWithTeam={onShareSessionWithTeam}
+                onHandSessionToBot={onHandSessionToBot}
                 onOpenPullRequest={onOpenPullRequest}
                 onToggleOpenedBySessions={onToggleOpenedBySessions}
                 onPrefetchSession={onPrefetchSession}
@@ -3109,6 +3128,7 @@ export const SessionList = memo(function SessionList({
   pinSectionMenu,
   onCopySessionUrl,
   onShareSessionWithTeam,
+  onHandSessionToBot,
   onNew,
   onMoveRepo,
   onOpenPullRequest,
@@ -3161,6 +3181,7 @@ export const SessionList = memo(function SessionList({
       loadingSharing: t('sessions.sharing.loadingAction', 'Checking sharing…'),
       copyBranch: t('sessions.contextMenu.copyBranch', 'Copy Current Branch'),
       goToOpenerSession: t('sessions.contextMenu.goToOpenerSession', 'Go to Opener Session'),
+      handToBot: t('bot.handover.action', 'Hand to Bot'),
     }),
     [t]
   );
@@ -3336,6 +3357,7 @@ export const SessionList = memo(function SessionList({
                     pinSectionMenu={pinSectionMenu}
                     onCopySessionUrl={onCopySessionUrl}
                     onShareSessionWithTeam={onShareSessionWithTeam}
+                    onHandSessionToBot={onHandSessionToBot}
                     onNew={onNew}
                     onNavigateToNewSession={onNavigateToNewSession}
                     onOpenPullRequest={onOpenPullRequest}
@@ -3388,6 +3410,7 @@ export const SessionList = memo(function SessionList({
                   pinSectionMenu={pinSectionMenu}
                   onCopySessionUrl={onCopySessionUrl}
                   onShareSessionWithTeam={onShareSessionWithTeam}
+                  onHandSessionToBot={onHandSessionToBot}
                   onNew={onNew}
                   onNavigateToNewSession={onNavigateToNewSession}
                   onOpenPullRequest={onOpenPullRequest}

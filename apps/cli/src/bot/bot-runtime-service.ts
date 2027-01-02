@@ -118,6 +118,8 @@ export class BotRuntimeService {
         }
         return false;
       },
+      hasIntentionalWait: (sessionId) =>
+        deps.operationCoordinator.hasPendingWorkForRequester(sessionId),
       readChildTurnSnapshot: async (sessionId, userTurnId, meta) => {
         if (meta.machineId !== deps.machineId) {
           return undefined;

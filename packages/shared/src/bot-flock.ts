@@ -25,7 +25,7 @@ import {
   normalizeWorkItemId,
   type BotWorkItemDoc,
 } from './bot-work-items';
-import type { BotId, WorkspaceId } from './ids';
+import type { BotId, SessionId, WorkspaceId } from './ids';
 import { isValidLoroStreamsResourceId, isValidLoroStreamsSpaceId } from './loro-streams-routing';
 import { BOT_AVATAR_REV_MAX_CHARS, BOT_AVATAR_URL_MAX_CHARS } from './workspace-bot';
 
@@ -688,6 +688,78 @@ export const deleteBotWatchedPrFromBotFlock = (
   flock.delete(key);
   flock.commit();
   return true;
+};
+
+export interface BotWorkflowRebindCounts {
+  readonly promises: number;
+  readonly childWatches: number;
+  readonly watchedPrs: number;
+}
+
+/**
+ * Rebinds open workflow pointers (pending promises, armed child watches, and
+ * open watched PRs) in a Bot's state Flock from `previousSessionId` to
+ * `nextSessionId` during Bot conversation reset or machine switch so pending
+ * commitments and PR/child notifications never strand on the archived shell.
+ */
+export const rebindBotActiveSessionWorkflowsInFlock = (
+  flock: BotFlockReadable &
+    BotFlockWritable<BotStatePromiseKey | BotStateChildWatchKey | BotStateWatchedPrKey>,
+  previousSessionId: SessionId,
+  nextSessionId: SessionId,
+  now: number
+): BotWorkflowRebindCounts => {
+  if (!previousSessionId || !nextSessionId || previousSessionId === nextSessionId) {
+    return { promises: 0, childWatches: 0, watchedPrs: 0 };
+  }
+  let promises = 0;
+  let childWatches = 0;
+  let watchedPrs = 0;
+  let dirty = false;
+
+  for (const promise of Object.values(readBotPromisesFromBotFlock(flock))) {
+    if (promise.status !== 'pending' || promise.sourceSessionId !== previousSessionId) continue;
+    flock.set(botStateFlockKeys.promise(promise.id), {
+      ...promise,
+      sourceSessionId: nextSessionId,
+      updatedAt: Math.max(promise.updatedAt, now),
+    });
+    promises += 1;
+    dirty = true;
+  }
+
+  for (const watch of Object.values(readBotChildWatchesFromBotFlock(flock))) {
+    if (watch.status !== 'armed' || watch.parentSessionId !== previousSessionId) continue;
+    flock.set(botStateFlockKeys.childWatch(watch.childSessionId), {
+      ...watch,
+      parentSessionId: nextSessionId,
+      updatedAt: Math.max(watch.updatedAt, now),
+    });
+    childWatches += 1;
+    dirty = true;
+  }
+
+  for (const pr of Object.values(readBotWatchedPrsFromBotFlock(flock))) {
+    if (
+      pr.status === 'merged' ||
+      pr.status === 'closed' ||
+      pr.sourceSessionId !== previousSessionId
+    ) {
+      continue;
+    }
+    flock.set(botStateFlockKeys.watchedPr(pr.key), {
+      ...pr,
+      sourceSessionId: nextSessionId,
+      updatedAt: Math.max(pr.updatedAt, now),
+    });
+    watchedPrs += 1;
+    dirty = true;
+  }
+
+  if (dirty) {
+    flock.commit();
+  }
+  return { promises, childWatches, watchedPrs };
 };
 
 // ---------------------------------------------------------------------------

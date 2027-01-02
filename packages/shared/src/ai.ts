@@ -1394,6 +1394,97 @@ export function classifyPermissionModeFace(modeId: string | null | undefined): P
   }
 }
 
+const BYPASS_PERMISSION_PREFERENCE_ORDER = [
+  'bypasspermissions',
+  'bypass-permissions',
+  'agent-full-access',
+  'danger-full-access',
+  'always-approve',
+  'yolo',
+  'full-access',
+] as const;
+
+const bypassPermissionOptionRank = (rawId: string): number => {
+  const normalized = normalizePermissionModeId(rawId).toLowerCase();
+  const idx = BYPASS_PERMISSION_PREFERENCE_ORDER.indexOf(
+    normalized as (typeof BYPASS_PERMISSION_PREFERENCE_ORDER)[number]
+  );
+  if (idx >= 0) return idx;
+  return classifyPermissionModeFace(rawId).kind === 'full-access' ? 50 : Number.POSITIVE_INFINITY;
+};
+
+/**
+ * Resolves the target agent's native full-access / bypass permission selector
+ * (`modeId` or `_permission` / `permission_mode` config option) for Bot-spawned
+ * child sessions when `WorkspaceBot.childPermissionPolicy` resolves to `'bypass'`.
+ *
+ * Returns `undefined` when the agent advertises no bypass/full-access mode so
+ * callers fall back safely to the agent's default interactive mode.
+ */
+export function resolveBypassPermissionDispatchDefault(
+  agent: {
+    readonly cliType?: AgentConfigCliType | null;
+    readonly agentType?: AgentType | null;
+    readonly runtimeOverrides?: BuiltinRuntimeOverrides;
+  },
+  capability?: {
+    readonly modes?: readonly { readonly id: string }[];
+    readonly configOptions?: readonly AcpConfigOptionSummary[];
+  } | null
+):
+  | {
+      readonly modeId?: string;
+      readonly configOptionValues?: Readonly<Record<string, string>>;
+    }
+  | undefined {
+  const staticCaps = getStaticBuiltinAcpCapabilities(
+    agent.cliType,
+    agent.agentType,
+    agent.runtimeOverrides
+  );
+  const configOptions =
+    capability?.configOptions && capability.configOptions.length > 0
+      ? capability.configOptions
+      : staticCaps?.configOptions;
+  if (configOptions) {
+    for (const opt of configOptions) {
+      if (opt.type !== 'select') continue;
+      if (opt.category !== '_permission' && opt.id !== 'permission_mode') continue;
+      let bestValue: string | undefined;
+      let bestRank = Number.POSITIVE_INFINITY;
+      for (const candidate of opt.options) {
+        const rank = bypassPermissionOptionRank(candidate.value);
+        if (rank < bestRank) {
+          bestRank = rank;
+          bestValue = candidate.value;
+        }
+      }
+      if (bestValue !== undefined) {
+        return { configOptionValues: { [opt.id]: bestValue } };
+      }
+    }
+  }
+
+  const modes =
+    capability?.modes && capability.modes.length > 0 ? capability.modes : staticCaps?.modes;
+  if (modes) {
+    let bestModeId: string | undefined;
+    let bestRank = Number.POSITIVE_INFINITY;
+    for (const mode of modes) {
+      const rank = bypassPermissionOptionRank(mode.id);
+      if (rank < bestRank) {
+        bestRank = rank;
+        bestModeId = mode.id;
+      }
+    }
+    if (bestModeId !== undefined) {
+      return { modeId: bestModeId };
+    }
+  }
+
+  return undefined;
+}
+
 const CLAUDE_STATIC_MODELS: StaticBuiltinAcpCapabilities['models'] = [
   {
     modelId: 'default',

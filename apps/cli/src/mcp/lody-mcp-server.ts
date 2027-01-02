@@ -6865,6 +6865,81 @@ export function buildSessionToolServer(
     tryCreateCommandAttachmentTransfer,
     readCallerAttachmentHistory,
     readDelegatedAttachmentTurn,
+    dispatchChildSession: async (spawnInput) => {
+      const parsedArgs = SessionCreateRuntimeInputSchema.parse({
+        operationId: `ticket_dispatch_${randomUUID()}`,
+        title: spawnInput.title,
+        prompt: spawnInput.prompt,
+        ...(spawnInput.machineId ? { machineId: spawnInput.machineId } : {}),
+        ...(spawnInput.agentConfigId ? { agentConfigId: spawnInput.agentConfigId } : {}),
+        ...(spawnInput.agentRoleId ? { agentRoleId: spawnInput.agentRoleId } : {}),
+        ...(spawnInput.modeId ? { modeId: spawnInput.modeId } : {}),
+        ...(spawnInput.modelId ? { modelId: spawnInput.modelId } : {}),
+        ...(spawnInput.workContext ? { workContext: spawnInput.workContext } : {}),
+      });
+      if (parsedArgs.resume === true) {
+        throw new Error('Ticket dispatch does not support resume mode');
+      }
+      const args = parsedArgs;
+      await assertTriggerTurnDelegationAllowed({
+        requestedCount: 1,
+        requestedRoleIds: args.agentRoleId ? [args.agentRoleId] : [],
+      });
+      const ctx = getSessionContext();
+      const auth = getCliAuthContextOrThrow('mcp');
+      const workspace = await resolveWorkspaceOrThrow(auth, getMcpWorkspaceId(ctx));
+      return await withWorkspaceManager(auth, workspace, 'mcp-ticket-dispatch', async (manager) => {
+        await syncWorkspaceMetaForRead(manager, `mcp.ticket_dispatch:${ctx.sessionId}:current`);
+        const currentSession = await readCurrentSessionMeta(manager, ctx.sessionId as SessionId);
+        if (!currentSession) {
+          throw new Error(`Session not found: ${ctx.sessionId}`);
+        }
+        const invoking = await resolveInvokingTurnContext(currentSession, manager, 'dispatch');
+        const placementConflict = findCreatePlacementConflict(args);
+        if (placementConflict) {
+          throw new LodyOperationStoreError(
+            'COMMAND_REJECTED',
+            `${placementConflict.message}.`,
+            false
+          );
+        }
+        const roleCatalog = args.agentRoleId
+          ? await loadWorkspaceAgentRoleCatalog(manager, workspace.id as WorkspaceId)
+          : undefined;
+        const catalogRole = args.agentRoleId ? roleCatalog?.get(args.agentRoleId) : undefined;
+        const resolved = resolveMcpSessionCreate(
+          args,
+          invoking,
+          currentSession,
+          catalogRole,
+          await resolveRoleCloneableRepo(
+            auth,
+            workspace.id as WorkspaceId,
+            currentSession,
+            invoking.identity.userId,
+            roleRunsElsewhere(catalogRole, currentSession.machineId)
+          )
+        );
+        await freezeInvokingAuthor(manager, currentSession, invoking);
+        const options = buildMcpCreateOptions(resolved.input, ctx);
+        bindMcpCreateContext(options, invoking.identity, currentSession);
+        bindAgentRoleCreateOptions(options, resolved.role);
+        options.workspaceMetaPrewriteSatisfied = true;
+        const created = await createSessionResult(
+          auth,
+          workspace,
+          manager,
+          resolved.prompt,
+          options,
+          resolved.dispatchConfig
+        );
+        return {
+          sessionId: created.sessionId,
+          machineId: created.machineId,
+          userTurnId: created.userTurnId,
+        };
+      });
+    },
   });
 
   registerMemoryTools({

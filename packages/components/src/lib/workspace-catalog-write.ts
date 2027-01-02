@@ -20,6 +20,9 @@ import {
   normalizeBotTicketDoc,
   normalizeBotWorkItemDoc,
   normalizePinSection,
+  readBotChildWatchesFromBotFlock,
+  readBotPromisesFromBotFlock,
+  readBotWatchedPrsFromBotFlock,
   serializeAgentRoleRow,
   serializeMemberGitIdentityRow,
   serializeWorkspaceBotRow,
@@ -38,6 +41,7 @@ import {
   type PinSection,
   type ProjectId,
   type ProjectRef,
+  type SessionId,
   type WorkspaceBot,
   type WorkspaceId,
   type WorkspaceMcpServerMeta,
@@ -190,6 +194,64 @@ export const writeWorkspaceBotTicket = (
     normalized,
     'Bot state flock'
   );
+};
+
+/**
+ * Rebinds open workflow pointers (pending promises, armed child watches, and
+ * open watched PRs) in a Bot's state Flock from `previousSessionId` to
+ * `nextSessionId` after Bot conversation reset or machine switch.
+ */
+export const rebindWorkspaceBotWorkflows = async (
+  deps: WorkspaceCatalogWriteDeps,
+  botId: BotId,
+  previousSessionId: SessionId,
+  nextSessionId: SessionId,
+  now: number
+): Promise<void> => {
+  if (!previousSessionId || !nextSessionId || previousSessionId === nextSessionId) return;
+  const docId = getBotStateFlockDocId(deps.workspaceId, botId);
+  const handle = await deps.repo.openFlockDoc(docId);
+  let dirty = false;
+
+  for (const promise of Object.values(readBotPromisesFromBotFlock(handle.flock))) {
+    if (promise.status !== 'pending' || promise.sourceSessionId !== previousSessionId) continue;
+    await deps.writer.flockRowPut(docId, botStateFlockKeys.promise(promise.id), {
+      ...promise,
+      sourceSessionId: nextSessionId,
+      updatedAt: Math.max(promise.updatedAt, now),
+    });
+    dirty = true;
+  }
+
+  for (const watch of Object.values(readBotChildWatchesFromBotFlock(handle.flock))) {
+    if (watch.status !== 'armed' || watch.parentSessionId !== previousSessionId) continue;
+    await deps.writer.flockRowPut(docId, botStateFlockKeys.childWatch(watch.childSessionId), {
+      ...watch,
+      parentSessionId: nextSessionId,
+      updatedAt: Math.max(watch.updatedAt, now),
+    });
+    dirty = true;
+  }
+
+  for (const pr of Object.values(readBotWatchedPrsFromBotFlock(handle.flock))) {
+    if (
+      pr.status === 'merged' ||
+      pr.status === 'closed' ||
+      pr.sourceSessionId !== previousSessionId
+    ) {
+      continue;
+    }
+    await deps.writer.flockRowPut(docId, botStateFlockKeys.watchedPr(pr.key), {
+      ...pr,
+      sourceSessionId: nextSessionId,
+      updatedAt: Math.max(pr.updatedAt, now),
+    });
+    dirty = true;
+  }
+
+  if (dirty) {
+    void uploadFlockDoc(deps, docId, 'Bot state flock');
+  }
 };
 
 /** Write a Bot group chat / channel record (`['chat', chatId]`) in lazy `{workspaceId}:bc`. */
