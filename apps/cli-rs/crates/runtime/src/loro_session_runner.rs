@@ -771,7 +771,28 @@ impl LoroSessionRunner {
                     );
                     break;
                 }
-                Ok(None) | Err(_) => break,
+                Ok(None) => {
+                    log_turn_warn(
+                        &workspace_id.0,
+                        &session_id,
+                        "",
+                        None,
+                        "drain_meta_missing",
+                        "",
+                    );
+                    break;
+                }
+                Err(err) => {
+                    log_turn_warn(
+                        &workspace_id.0,
+                        &session_id,
+                        "",
+                        None,
+                        "drain_meta_read_failed",
+                        &err.to_string(),
+                    );
+                    break;
+                }
             };
             if meta.is_deleted {
                 self.mark_slot_ownership_lost(&workspace_id, &session_id, &slot, pre_meta_read_seq);
@@ -1546,9 +1567,29 @@ impl LoroSessionRunner {
                 }
                 meta
             }
-            Ok(None) | Err(_) => {
+            Ok(None) => {
+                log_turn_warn(
+                    &workspace_id.0,
+                    session_id,
+                    &turn_id,
+                    None,
+                    "fresh_meta_missing",
+                    "",
+                );
                 roost_steer::clear_slot_active_assistant_id(slot);
                 return TurnExecOutcome::Completed;
+            }
+            Err(err) => {
+                log_turn_warn(
+                    &workspace_id.0,
+                    session_id,
+                    &turn_id,
+                    None,
+                    "fresh_meta_read_failed",
+                    &err.to_string(),
+                );
+                roost_steer::clear_slot_active_assistant_id(slot);
+                return TurnExecOutcome::PendingEvidence;
             }
         };
         if slot.lock().ownership_lost

@@ -698,6 +698,18 @@ where
     Ok(exit_code)
 }
 
+fn session_new_mode(cwd: &Path) -> Option<String> {
+    if std::env::var_os("LODY_TITLE_AGENT").is_some_and(|v| v == "1")
+        || cwd.to_string_lossy().contains("lody-title-agent-")
+    {
+        return Some("title".to_string());
+    }
+    if cwd.to_string_lossy().contains("lody-acp-capabilities-") {
+        return Some("probe".to_string());
+    }
+    Some("session".to_string())
+}
+
 fn wire_reply_id(id: &Value, behave: BehaveMode) -> Value {
     if behave == BehaveMode::StringRpcId && !id.is_string() {
         return Value::String(id.to_string());
@@ -923,7 +935,7 @@ fn process_requests<W: Write + Send + 'static>(
                     .get("mcpServers")
                     .cloned()
                     .unwrap_or_else(|| json!([]));
-                let state = SessionState::new(cwd, mcp_servers);
+                let state = SessionState::new(cwd.clone(), mcp_servers);
                 let models_val = state.models_json();
                 let config_val = state.config_options_json();
                 sessions.lock().unwrap().insert(session_id.clone(), state);
@@ -931,7 +943,7 @@ fn process_requests<W: Write + Send + 'static>(
                     pid,
                     event: "session-new".to_string(),
                     session_id: Some(session_id.clone()),
-                    mode: None,
+                    mode: session_new_mode(&cwd),
                     marker: None,
                     outcome: None,
                     stop_reason: None,
