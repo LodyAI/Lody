@@ -3,17 +3,21 @@
 use lody_core::{EngineRooms, WorkspaceRooms, WorkspaceTokens};
 use lody_ports::{DataPlaneRoom, PortError, PortErrorKind, PortResult, WorkspaceId};
 use parking_lot::Mutex;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use tokio::sync::{broadcast, watch};
 
 #[derive(Clone)]
 pub struct FakeRooms(Arc<Shared>);
 
+type ScriptedPullMap = BTreeMap<(String, DataPlaneRoom), VecDeque<PortResult<()>>>;
+
 struct Shared {
     log: watch::Sender<Log>,
     changes: broadcast::Sender<(String, DataPlaneRoom)>,
     tokens: Mutex<Vec<(String, Arc<dyn WorkspaceTokens>)>>,
     forbidden: Mutex<Vec<(String, DataPlaneRoom)>>,
+    scripted_pulls: Mutex<ScriptedPullMap>,
 }
 
 /// What the daemon asked for so far, as `(workspace, room)`.
@@ -32,12 +36,27 @@ impl Default for FakeRooms {
             changes: broadcast::Sender::new(64),
             tokens: Mutex::default(),
             forbidden: Mutex::default(),
+            scripted_pulls: Mutex::default(),
         }))
     }
 }
 
 #[allow(dead_code)]
 impl FakeRooms {
+    /// Queues deterministic per-attempt `pull` outcomes for `(workspace_id, room)`.
+    pub fn script_pulls(
+        &self,
+        workspace_id: &str,
+        room: DataPlaneRoom,
+        outcomes: impl IntoIterator<Item = PortResult<()>>,
+    ) {
+        self.0
+            .scripted_pulls
+            .lock()
+            .entry((workspace_id.to_string(), room))
+            .or_default()
+            .extend(outcomes);
+    }
     pub fn log(&self) -> Log {
         self.0.log.borrow().clone()
     }
@@ -89,8 +108,18 @@ struct FakeWorkspace(FakeRooms, String);
 impl WorkspaceRooms for FakeWorkspace {
     async fn pull(&self, room: &DataPlaneRoom) -> PortResult<()> {
         let entry = (self.1.clone(), room.clone());
+        let scripted = self
+            .0
+            .0
+            .scripted_pulls
+            .lock()
+            .get_mut(&entry)
+            .and_then(VecDeque::pop_front);
         let forbidden = self.0.0.forbidden.lock().contains(&entry);
         self.0.0.log.send_modify(|log| log.pulled.push(entry));
+        if let Some(outcome) = scripted {
+            return outcome;
+        }
         if forbidden {
             return Err(PortError::new(PortErrorKind::Forbidden, "refused"));
         }

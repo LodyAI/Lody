@@ -2611,3 +2611,265 @@ async fn item54_bootstrap_inflight_reservation_releases_on_abort_or_drop() {
     );
     coord.root_cancel.cancel();
 }
+
+#[tokio::test(start_paused = true)]
+async fn item55_observed_session_retries_past_three_transient_bootstrap_failures_and_succeeds_on_fifth()
+ {
+    use crate::cloud_bridge::SessionWatcherDemand;
+    use crate::cloud_link::{SecretString, TokenSnapshot};
+    use lody_ports::PortError;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sync_port = Arc::new(TrackingSyncPort::default());
+    let room = DataPlaneRoom::Doc {
+        doc_id: "session-s-obs".to_string(),
+    };
+    sync_port.rooms.script_pulls(
+        "ws_obs",
+        room.clone(),
+        [
+            Err(PortError::retryable("transient 1", Some(100))),
+            Err(PortError::retryable("transient 2", Some(100))),
+            Err(PortError::retryable("transient 3", Some(100))),
+            Err(PortError::retryable("transient 4", Some(100))),
+            Ok(()),
+        ],
+    );
+    let (coord, _handle) = make_coordinator(
+        "https://127.0.0.1:1",
+        tmp.path(),
+        "synthetic",
+        &["ws_obs"],
+        Arc::clone(&sync_port),
+    );
+    let link = coord.get_or_create_workspace_link(
+        "ws_obs",
+        TokenSnapshot {
+            token: SecretString::new("synthetic"),
+            gateway_base_url: "https://127.0.0.1:1".into(),
+            generation: 1,
+            exp_ms: u64::MAX,
+        },
+    );
+
+    let watcher = coord
+        .request_session_watcher(
+            Arc::clone(&link),
+            "s-obs".to_string(),
+            SessionWatcherDemand::RetainObserver,
+        )
+        .expect("observed session watcher created");
+
+    for _ in 0..80 {
+        tokio::time::advance(Duration::from_millis(500)).await;
+        tokio::task::yield_now().await;
+        if sync_port
+            .rooms
+            .log()
+            .watched
+            .contains(&("ws_obs".to_string(), room.clone()))
+        {
+            break;
+        }
+    }
+
+    let log = sync_port.rooms.log();
+    let pulls = log
+        .pulled
+        .iter()
+        .filter(|(ws, r)| ws == "ws_obs" && r == &room)
+        .count();
+    assert_eq!(
+        pulls, 5,
+        "observed session must keep retrying past 3 transient failures and succeed on 5th pull"
+    );
+    assert!(
+        matches!(watcher.boot_signal.0.lock().as_ref(), Some(Ok(()))),
+        "observed session boot_signal must resolve Ok after 5th attempt"
+    );
+    assert!(
+        !watcher.cancel.is_cancelled(),
+        "observed session watcher must stay alive after bootstrap succeeds"
+    );
+    assert!(
+        log.watched.contains(&("ws_obs".to_string(), room)),
+        "observed session must transition into live watch after bootstrap succeeds"
+    );
+
+    link.shutdown();
+    link.wait_closed().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn item55_unobserved_session_gives_up_after_three_transient_bootstrap_failures_and_revocation_stops_immediately()
+ {
+    use crate::cloud_bridge::SessionWatcherDemand;
+    use crate::cloud_link::{SecretString, TokenSnapshot};
+    use lody_ports::{PortError, PortErrorKind};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sync_port = Arc::new(TrackingSyncPort::default());
+    let idle_room = DataPlaneRoom::Doc {
+        doc_id: "session-s-idle".to_string(),
+    };
+    let forbidden_room = DataPlaneRoom::Doc {
+        doc_id: "session-s-forbidden".to_string(),
+    };
+    let revoked_room = DataPlaneRoom::Doc {
+        doc_id: "session-s-revoked".to_string(),
+    };
+    let removed_room = DataPlaneRoom::Doc {
+        doc_id: "session-s-removed".to_string(),
+    };
+    sync_port.rooms.script_pulls(
+        "ws_perm",
+        idle_room.clone(),
+        [
+            Err(PortError::retryable("idle transient 1", Some(100))),
+            Err(PortError::retryable("idle transient 2", Some(100))),
+            Err(PortError::retryable("idle transient 3", Some(100))),
+            Ok(()),
+        ],
+    );
+    sync_port.rooms.script_pulls(
+        "ws_perm",
+        forbidden_room.clone(),
+        [
+            Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "member removed 403",
+            )),
+            Ok(()),
+        ],
+    );
+    sync_port.rooms.script_pulls(
+        "ws_perm",
+        revoked_room.clone(),
+        [Err(PortError::auth_revoked("device revoked")), Ok(())],
+    );
+    sync_port.rooms.script_pulls(
+        "ws_perm",
+        removed_room.clone(),
+        [
+            Err(PortError::retryable(
+                "transient before removal",
+                Some(5_000),
+            )),
+            Err(PortError::retryable("must never run", Some(5_000))),
+        ],
+    );
+
+    let (coord, _handle) = make_coordinator(
+        "https://127.0.0.1:1",
+        tmp.path(),
+        "synthetic",
+        &["ws_perm"],
+        Arc::clone(&sync_port),
+    );
+    let link = coord.get_or_create_workspace_link(
+        "ws_perm",
+        TokenSnapshot {
+            token: SecretString::new("synthetic"),
+            gateway_base_url: "https://127.0.0.1:1".into(),
+            generation: 1,
+            exp_ms: u64::MAX,
+        },
+    );
+
+    // 1. Unobserved session (TransientRead, local_observers == 0) still gives up after 3 failures.
+    let idle_watcher = coord
+        .request_session_watcher(
+            Arc::clone(&link),
+            "s-idle".to_string(),
+            SessionWatcherDemand::TransientRead { retain_ms: 120_000 },
+        )
+        .expect("idle watcher");
+
+    // 2. Observed session hitting 403 Forbidden disconnects immediately without retrying.
+    let forbidden_watcher = coord
+        .request_session_watcher(
+            Arc::clone(&link),
+            "s-forbidden".to_string(),
+            SessionWatcherDemand::RetainObserver,
+        )
+        .expect("forbidden watcher");
+
+    // 3. Observed session hitting AuthRevoked disconnects immediately without retrying.
+    let revoked_watcher = coord
+        .request_session_watcher(
+            Arc::clone(&link),
+            "s-revoked".to_string(),
+            SessionWatcherDemand::RetainObserver,
+        )
+        .expect("revoked watcher");
+
+    // 4. Observed session waiting in transient backoff stops immediately when workspace is removed.
+    let removed_watcher = coord
+        .request_session_watcher(
+            Arc::clone(&link),
+            "s-removed".to_string(),
+            SessionWatcherDemand::RetainObserver,
+        )
+        .expect("removed watcher");
+
+    for _ in 0..40 {
+        tokio::time::advance(Duration::from_millis(100)).await;
+        tokio::task::yield_now().await;
+    }
+
+    let count_pulls = |room: &DataPlaneRoom| {
+        sync_port
+            .rooms
+            .log()
+            .pulled
+            .iter()
+            .filter(|(ws, r)| ws == "ws_perm" && r == room)
+            .count()
+    };
+
+    assert_eq!(
+        count_pulls(&idle_room),
+        3,
+        "unobserved session must stop after 3 transient failures"
+    );
+    assert!(idle_watcher.cancel.is_cancelled());
+
+    assert_eq!(
+        count_pulls(&forbidden_room),
+        1,
+        "403 Forbidden must not retry even when observed"
+    );
+    assert!(forbidden_watcher.cancel.is_cancelled());
+    assert!(matches!(
+        forbidden_watcher.boot_signal.0.lock().as_ref(),
+        Some(Err(err)) if err.kind == PortErrorKind::Forbidden
+    ));
+
+    assert_eq!(
+        count_pulls(&revoked_room),
+        1,
+        "AuthRevoked must not retry even when observed"
+    );
+    assert!(revoked_watcher.cancel.is_cancelled());
+    assert!(matches!(
+        revoked_watcher.boot_signal.0.lock().as_ref(),
+        Some(Err(err)) if err.disposition.is_auth_revoked()
+    ));
+
+    // Remove workspace while `s-removed` is sleeping in backoff -> must disconnect immediately.
+    let pulls_before_remove = count_pulls(&removed_room);
+    assert_eq!(pulls_before_remove, 1);
+    coord.remove_workspace("ws_perm");
+    for _ in 0..20 {
+        tokio::time::advance(Duration::from_secs(5)).await;
+        tokio::task::yield_now().await;
+    }
+    assert!(removed_watcher.cancel.is_cancelled());
+    assert_eq!(
+        count_pulls(&removed_room),
+        pulls_before_remove,
+        "workspace removal must immediately cancel observed session retries"
+    );
+
+    link.wait_closed().await;
+}

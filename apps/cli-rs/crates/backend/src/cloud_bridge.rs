@@ -790,6 +790,8 @@ impl CloudCoordinator {
                                     return;
                                 }
                             }
+                        } else if watcher.local_observers.load(Ordering::SeqCst) > 0 {
+                            idle_retries = 0;
                         } else {
                             idle_retries += 1;
                             if idle_retries >= 3 {
