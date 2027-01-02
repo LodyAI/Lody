@@ -6,7 +6,10 @@ import type {
 
 // The workspace is part of dispatch, not a predicate supplied by plugin code.
 export class ClientPluginEvents {
-  private readonly target = new EventTarget();
+  private readonly byWorkspace = new Map<
+    string,
+    Map<ClientHostEventType, Set<(payload: unknown) => void>>
+  >();
   private readonly lifetime = new AbortController();
   private readonly draftHasTextBySession = new Map<string, boolean>();
   private activeSubscriptions = 0;
@@ -33,7 +36,11 @@ export class ClientPluginEvents {
 
   publish<K extends ClientHostEventType>(type: K, detail: ClientHostEventMap[K]): void {
     if (this.lifetime.signal.aborted) return;
-    this.target.dispatchEvent(new CustomEvent(type, { detail }));
+    const listeners = this.byWorkspace.get(detail.workspace.workspaceId)?.get(type);
+    if (!listeners || listeners.size === 0) return;
+    for (const receive of [...listeners]) {
+      receive(detail);
+    }
   }
 
   subscribe(
@@ -50,40 +57,59 @@ export class ClientPluginEvents {
         if (signal.aborted || this.lifetime.signal.aborted) return () => {};
         let active = true;
         this.activeSubscriptions++;
-        const releaseCount = () => {
+        const receive = (payload: unknown) => {
+          queueMicrotask(() => {
+            if (!active || signal.aborted || this.lifetime.signal.aborted) return;
+            try {
+              void Promise.resolve(
+                handler(structuredClone(payload) as ClientHostEventMap[K])
+              ).catch(report);
+            } catch (error) {
+              report(error);
+            }
+          });
+        };
+        let byType = this.byWorkspace.get(workspaceId);
+        if (!byType) {
+          byType = new Map();
+          this.byWorkspace.set(workspaceId, byType);
+        }
+        let set = byType.get(type);
+        if (!set) {
+          set = new Set();
+          byType.set(type, set);
+        }
+        set.add(receive);
+
+        const cleanup = () => {
           if (!active) return;
           active = false;
+          signal.removeEventListener('abort', cleanup);
+          this.lifetime.signal.removeEventListener('abort', cleanup);
+          const currentByType = this.byWorkspace.get(workspaceId);
+          const currentSet = currentByType?.get(type);
+          if (currentSet) {
+            currentSet.delete(receive);
+            if (currentSet.size === 0) {
+              currentByType!.delete(type);
+              if (currentByType!.size === 0) {
+                this.byWorkspace.delete(workspaceId);
+              }
+            }
+          }
           this.activeSubscriptions = Math.max(0, this.activeSubscriptions - 1);
           onEmpty?.();
         };
-        const receive = (event: Event) => {
-          const payload = (event as CustomEvent<ClientHostEventMap[K]>).detail;
-          if (payload.workspace.workspaceId !== workspaceId) return;
-          queueMicrotask(() => {
-            if (!active || signal.aborted || this.lifetime.signal.aborted) return;
-            void Promise.resolve()
-              .then(() => {
-                if (active && !signal.aborted && !this.lifetime.signal.aborted) {
-                  return handler(structuredClone(payload));
-                }
-              })
-              .catch(report);
-          });
-        };
-        const combined = AbortSignal.any([signal, this.lifetime.signal]);
-        this.target.addEventListener(type, receive, { signal: combined });
-        combined.addEventListener('abort', releaseCount, { once: true });
-        return () => {
-          combined.removeEventListener('abort', releaseCount);
-          releaseCount();
-          this.target.removeEventListener(type, receive);
-        };
+        signal.addEventListener('abort', cleanup, { once: true });
+        this.lifetime.signal.addEventListener('abort', cleanup, { once: true });
+        return cleanup;
       },
     };
   }
 
   dispose(): void {
     this.lifetime.abort();
+    this.byWorkspace.clear();
     this.draftHasTextBySession.clear();
     this.activeSubscriptions = 0;
     this.owner = null;

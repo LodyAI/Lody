@@ -701,19 +701,68 @@ export function PulseScreen({ workspace, activeSession, params }: ScreenProps) {
     }
   }, [allSessions, selectedSessionId]);
 
-  const selectedTraceSummary = useMemo(
-    () => allSessions.find((s) => s.session.sessionId === selectedSessionId) ?? allSessions[0],
+  const missingSelectedSessionId = useMemo(
+    () =>
+      selectedSessionId && !allSessions.some((s) => s.session.sessionId === selectedSessionId)
+        ? selectedSessionId
+        : null,
     [allSessions, selectedSessionId]
   );
 
-  const sessionPickerItems = useMemo(
-    () =>
-      allSessions.slice(0, 60).map((s) => ({
-        value: s.session.sessionId,
-        label: s.title || s.session.sessionId.slice(0, 8),
-      })),
-    [allSessions]
+  const targetedTraceSessionsQuery = useLodyQuery(
+    workspace,
+    lodyQueries.sessions,
+    missingSelectedSessionId
+      ? { rootSessionId: missingSelectedSessionId, limit: 50 }
+      : { sessionIds: [], limit: 1 }
   );
+
+  const traceSessions = useMemo(() => {
+    if (
+      !missingSelectedSessionId ||
+      targetedTraceSessionsQuery.status !== 'ready' ||
+      targetedTraceSessionsQuery.data.items.length === 0
+    ) {
+      return allSessions;
+    }
+    const seen = new Set<string>();
+    const merged: SessionSummary[] = [];
+    for (const item of [...allSessions, ...targetedTraceSessionsQuery.data.items]) {
+      if (seen.has(item.session.sessionId)) continue;
+      seen.add(item.session.sessionId);
+      merged.push(item);
+    }
+    return merged;
+  }, [allSessions, missingSelectedSessionId, targetedTraceSessionsQuery]);
+
+  const selectedTraceSummary = useMemo(() => {
+    if (!selectedSessionId) return allSessions[0];
+    const exact = traceSessions.find((s) => s.session.sessionId === selectedSessionId);
+    if (exact) return exact;
+    if (missingSelectedSessionId && targetedTraceSessionsQuery.status === 'loading') {
+      return undefined;
+    }
+    return allSessions[0];
+  }, [
+    allSessions,
+    missingSelectedSessionId,
+    selectedSessionId,
+    targetedTraceSessionsQuery.status,
+    traceSessions,
+  ]);
+
+  const sessionPickerItems = useMemo(() => {
+    const base = allSessions.slice(0, 60);
+    const list =
+      selectedTraceSummary &&
+      !base.some((s) => s.session.sessionId === selectedTraceSummary.session.sessionId)
+        ? [selectedTraceSummary, ...base]
+        : base;
+    return list.map((s) => ({
+      value: s.session.sessionId,
+      label: s.title || s.session.sessionId.slice(0, 8),
+    }));
+  }, [allSessions, selectedTraceSummary]);
 
   const hoursFigure = formatHoursHeadline(model.headline.agentHoursMs);
   const liveFleetCount = allSessions.filter(
@@ -1331,7 +1380,7 @@ export function PulseScreen({ workspace, activeSession, params }: ScreenProps) {
                 <TraceInspector
                   session={selectedTraceSummary.session}
                   summary={selectedTraceSummary}
-                  allSessions={allSessions}
+                  allSessions={traceSessions}
                   copy={copy}
                   locale={locale}
                   nowMs={nowMs}
