@@ -167,26 +167,78 @@ void test('loader rejects missing partial bundle when required and does not cach
 })
 
 void test('loader clears cached failure when initialization rejects so retry can succeed', async () => {
-  let failOnce = true
+  let attempt = 0
   const initCalls = []
+  const fetchedUrls = []
   const rawMod = makeFakeWasmModule(initCalls)
   const loader = createCanonicalWasmLoader({
     loadJs: async () => rawMod,
-    loadWasm: async () => ({
-      default: failOnce
-        ? 'not-a-data-url'
-        : `data:application/wasm;base64,${Buffer.from([1, 2, 3]).toString('base64')}`
-    })
+    loadWasm: async () => {
+      attempt += 1
+      if (attempt === 1) return { default: 'data:application/wasm,not-base64' }
+      if (attempt === 2) return { default: 'not-a-valid-url' }
+      return {
+        default:
+          'file:///app/Contents/Resources/app.asar/out/renderer/assets/lody_next_wasm_bg-abc.wasm'
+      }
+    },
+    fetchBytes: async (url) => {
+      fetchedUrls.push(url)
+      return new Uint8Array([0x00, 0x61, 0x73, 0x6d])
+    }
   })
 
   await assert.rejects(() => loader({ required: true }), {
     message: 'canonical_wasm_invalid_data_url'
   })
+  await assert.rejects(() => loader({ required: true }), {
+    message: 'canonical_wasm_invalid_url'
+  })
 
-  failOnce = false
   const loaded = await loader({ required: true })
   assert.ok(loaded)
-  assert.deepEqual(Array.from(initCalls[0].module_or_path), [1, 2, 3])
+  assert.deepEqual(fetchedUrls, [
+    'file:///app/Contents/Resources/app.asar/out/renderer/assets/lody_next_wasm_bg-abc.wasm'
+  ])
+  assert.deepEqual(Array.from(initCalls[0].module_or_path), [0x00, 0x61, 0x73, 0x6d])
+})
+
+void test('loader fetches packaged asset URL via default fetch and clears cache on HTTP failure', async () => {
+  const originalFetch = globalThis.fetch
+  let failOnce = true
+  const initCalls = []
+  const rawMod = makeFakeWasmModule(initCalls)
+  globalThis.fetch = async (url) => {
+    assert.equal(
+      url,
+      'file:///app/Resources/app.asar/out/renderer/assets/lody_next_wasm_bg-1234.wasm'
+    )
+    if (failOnce) {
+      failOnce = false
+      return { ok: false, status: 404 }
+    }
+    return {
+      ok: true,
+      status: 200,
+      arrayBuffer: async () => Uint8Array.from([0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0]).buffer
+    }
+  }
+  try {
+    const loader = createCanonicalWasmLoader({
+      loadJs: async () => rawMod,
+      loadWasm: async () => ({
+        default: 'file:///app/Resources/app.asar/out/renderer/assets/lody_next_wasm_bg-1234.wasm'
+      })
+    })
+    await assert.rejects(() => loader({ required: true }), {
+      message: 'canonical_wasm_fetch_failed:404'
+    })
+    const loaded = await loader({ required: true })
+    assert.ok(loaded)
+    assert.deepEqual(Array.from(initCalls[0].module_or_path), [0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0])
+  } finally {
+    globalThis.fetch = originalFetch
+  }
 })
 
 void test('default loadCanonicalWasmModule handles missing Vite glob safely in Node', async () => {

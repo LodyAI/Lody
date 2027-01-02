@@ -19,6 +19,7 @@ export interface CanonicalWasmLoaderDeps {
   readonly loadJs?: (() => Promise<RawWasmModule>) | undefined
   readonly loadWasm?: (() => Promise<{ default: string }>) | undefined
   readonly decodeBytes?: (dataUrl: string) => Uint8Array
+  readonly fetchBytes?: (url: string) => Promise<Uint8Array>
 }
 
 function getDefaultWasmLoaders(): CanonicalWasmLoaderDeps {
@@ -28,7 +29,7 @@ function getDefaultWasmLoaders(): CanonicalWasmLoaderDeps {
     wasmJsModules = import.meta.glob<RawWasmModule>('./generated/lody-next-wasm/lody_next_wasm.js')
     wasmBinaryUrls = import.meta.glob<{ default: string }>(
       './generated/lody-next-wasm/lody_next_wasm_bg.wasm',
-      { query: '?url&inline' }
+      { query: '?url' }
     )
   } catch {
     return {}
@@ -45,6 +46,34 @@ function decodeDataUrlBytes(dataUrl: string): Uint8Array {
     throw new Error('canonical_wasm_invalid_data_url')
   }
   return base64ToBytes(dataUrl.slice(comma + 1))
+}
+
+async function fetchWasmAssetBytes(url: string): Promise<Uint8Array> {
+  const response = await fetch(url)
+  if (!response.ok) {
+    throw new Error(`canonical_wasm_fetch_failed:${response.status}`)
+  }
+  return new Uint8Array(await response.arrayBuffer())
+}
+
+const SUPPORTED_WASM_FETCH_URL_PATTERN = /^(?:file:|https?:|blob:|lody-resource:|\/|\.\.?\/)/iu
+
+async function resolveWasmAssetBytes(
+  assetUrl: string,
+  decodeBytes: (dataUrl: string) => Uint8Array,
+  fetchBytes: (url: string) => Promise<Uint8Array>
+): Promise<Uint8Array> {
+  const trimmed = typeof assetUrl === 'string' ? assetUrl.trim() : ''
+  if (!trimmed) {
+    throw new Error('canonical_wasm_invalid_url')
+  }
+  if (trimmed.startsWith('data:')) {
+    return decodeBytes(trimmed)
+  }
+  if (!SUPPORTED_WASM_FETCH_URL_PATTERN.test(trimmed)) {
+    throw new Error('canonical_wasm_invalid_url')
+  }
+  return fetchBytes(trimmed)
 }
 
 function wrapClient(raw: InstanceType<RawWasmModule['NextClient']>): CanonicalWasmClientLike {
@@ -125,9 +154,10 @@ export function createCanonicalWasmLoader(
       return Promise.resolve(null)
     }
     const decodeBytes = resolved.decodeBytes ?? decodeDataUrlBytes
+    const fetchBytes = resolved.fetchBytes ?? fetchWasmAssetBytes
     cachedPromise = (async () => {
       const [mod, wasmAsset] = await Promise.all([loadJs(), loadWasm()])
-      const bytes = decodeBytes(wasmAsset.default)
+      const bytes = await resolveWasmAssetBytes(wasmAsset.default, decodeBytes, fetchBytes)
       await mod.default({ module_or_path: bytes })
       const adapted: CanonicalWasmModuleLike = {
         createClient(scopeId: number, capabilities: CanonicalAttachCapabilities) {
