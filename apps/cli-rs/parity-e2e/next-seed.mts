@@ -13,6 +13,7 @@
 // Then shuts the daemon down cleanly while preserving dataDir, homeDir, repoDir and event log.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   type DaemonHandle,
@@ -392,6 +393,51 @@ async function main(): Promise<void> {
         return JSON.stringify(bundle).includes(sentinelDocId);
       };
 
+      const findStorageFiles = (root: string): string[] => {
+        const out: string[] = [];
+        const walk = (dir: string) => {
+          let entries: fs.Dirent[];
+          try {
+            entries = fs.readdirSync(dir, { withFileTypes: true });
+          } catch {
+            return;
+          }
+          for (const entry of entries) {
+            const full = path.join(dir, entry.name);
+            if (entry.isDirectory()) walk(full);
+            else if (/\.sqlite3(-wal)?$/.test(entry.name)) out.push(full);
+          }
+        };
+        walk(root);
+        return out;
+      };
+
+      const snapshotStorage = (files: string[]): string =>
+        files
+          .map((f) => {
+            try {
+              const st = fs.statSync(f);
+              return `${f}:${st.size}:${st.mtimeMs}`;
+            } catch {
+              return `${f}:missing`;
+            }
+          })
+          .join('|');
+
+      const storageFiles = IS_MANY_SESSIONS
+        ? findStorageFiles(dataDir).flatMap((f) => (f.endsWith('-wal') ? [f] : [f, `${f}-wal`]))
+        : [];
+      const batchTimings: Array<{
+        batch: number;
+        sentinel: string;
+        bytes: number;
+        sendMs: number;
+        persistMs: number | null;
+        broadcastMs: number;
+        metaUpdatesSeen: number;
+        load1m: number;
+      }> = [];
+
       const flushMetaBatch = async (
         batchFlock: Flock,
         batchIndex: number,
@@ -403,18 +449,25 @@ async function main(): Promise<void> {
           ? observer.messages.filter((m) => m.type === 'error').length
           : 0;
         const beforeCount = observer ? observer.messages.length : 0;
-        const startedAt = Date.now();
+        const bundle = batchFlock.exportJson();
+        const bytes = JSON.stringify(bundle).length;
+        const storageBefore = snapshotStorage(storageFiles);
+        const sendEpochMs = Date.now();
+        let persistEpochMs: number | null = null;
         dp.sendUpdate(
           scoped.workspaceId,
           metaPeer,
           { scope: 'meta' },
-          { kind: 'flock-json', bundle: batchFlock.exportJson() }
+          { kind: 'flock-json', bundle }
         );
         if (observer) {
           let metaUpdatesSeen = 0;
           try {
             await waitUntil(
               () => {
+                if (persistEpochMs === null && snapshotStorage(storageFiles) !== storageBefore) {
+                  persistEpochMs = Date.now();
+                }
                 const newDpErrors = dp.messages
                   .filter((m) => m.type === 'error')
                   .slice(dpErrorsBefore);
@@ -443,13 +496,29 @@ async function main(): Promise<void> {
               },
               `meta batch ${batchIndex} sentinel ${sentinelDocId} persisted and broadcast`,
               30_000,
-              25
+              10
             );
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
+            const persistMs = persistEpochMs !== null ? persistEpochMs - sendEpochMs : null;
             throw new Error(
-              `${msg} (metaUpdatesSeen=${metaUpdatesSeen}, elapsedMs=${Date.now() - startedAt})`
+              `${msg} (metaUpdatesSeen=${metaUpdatesSeen}, persistMs=${persistMs}, elapsedMs=${Date.now() - sendEpochMs})`
             );
+          }
+          const broadcastEpochMs = Date.now();
+          const entry = {
+            batch: batchIndex,
+            sentinel: sentinelDocId,
+            bytes,
+            sendMs: sendEpochMs,
+            persistMs: persistEpochMs !== null ? persistEpochMs - sendEpochMs : null,
+            broadcastMs: broadcastEpochMs - sendEpochMs,
+            metaUpdatesSeen,
+            load1m: Number(os.loadavg()[0].toFixed(2)),
+          };
+          batchTimings.push(entry);
+          if (process.env.LODY_SEED_TIMING_LOG === '1') {
+            process.stderr.write(`[next-seed-batch] ${JSON.stringify(entry)}\n`);
           }
           observer.messages.length = 0;
         }

@@ -15,7 +15,7 @@ import {
   resolveLocalCliHostEnv,
   selectProject as selectProjectShared
 } from './lib/host-endpoint.mts'
-import { closeDesktopApp } from './lib/cloud-fixture.mts'
+import { archiveDesktopFailureBundle, closeDesktopApp } from './lib/cloud-fixture.mts'
 
 const electronDir = resolve(__dirname, '..')
 const repoRoot = resolve(electronDir, '../..')
@@ -193,6 +193,7 @@ async function createDesktopClient(ctx: Awaited<ReturnType<typeof startSharedSel
   const pageErrors: string[] = []
   const reactErrors: string[] = []
 
+  let artifactsSaved = false
   const client = {
     tmpRoot,
     dataDir,
@@ -352,31 +353,36 @@ async function createDesktopClient(ctx: Awaited<ReturnType<typeof startSharedSel
       await selectProject(page, project.name)
       return { projectName: project.name }
     },
-    async saveFailureArtifacts(prefix: string) {
-      for (const [index, win] of (client.app?.windows() ?? []).entries()) {
-        const shotPath = test.info().outputPath(`${prefix}-${index}.png`)
-        await win
-          .screenshot({ path: shotPath, timeout: 5000 })
-          .then(() =>
-            test.info().attach(`${prefix}-${index}.png`, {
-              path: shotPath,
-              contentType: 'image/png'
-            })
-          )
-          .catch(() => undefined)
-      }
-      if (existsSync(join(dataDir, 'logs'))) {
-        await cp(join(dataDir, 'logs'), test.info().outputPath('logs-desktop'), {
-          recursive: true
-        }).catch(() => undefined)
-      }
-      if (existsSync(consoleLogPath)) {
-        await cp(consoleLogPath, test.info().outputPath('console-desktop.log')).catch(
-          () => undefined
-        )
-      }
+    async saveFailureArtifacts(prefix: string, error?: unknown) {
+      artifactsSaved = true
+      await archiveDesktopFailureBundle({
+        testInfo: test.info(),
+        specFile: 'main-desktop-cloud-schedules.spec.ts',
+        prefix,
+        error,
+        app: client.app,
+        dataDir,
+        profileDir,
+        consoleLogPath,
+        acpEventLogPath: ctx.acpEventLogPath,
+        remoteDataDir: ctx.server.dataDir,
+        pageErrors,
+        reactErrors,
+        electronDir,
+        repoRoot,
+        appServerBin,
+        rustCliBin,
+        scriptedAcpBin,
+        ports: { convex: Number(new URL(ctx.url).port) || 0 }
+      })
     },
     async dispose(failed: boolean) {
+      const testDidNotPass =
+        failed ||
+        (test.info().status !== undefined && test.info().status !== test.info().expectedStatus)
+      if (testDidNotPass && !artifactsSaved) {
+        await client.saveFailureArtifacts('teardown-failure').catch(() => undefined)
+      }
       if (client.app) {
         await closeDesktopApp(client.app).catch((closeError) => {
           if (!failed) throw closeError
@@ -388,7 +394,7 @@ async function createDesktopClient(ctx: Awaited<ReturnType<typeof startSharedSel
       } catch (closeError) {
         if (!failed) throw closeError
       }
-      if (failed) {
+      if (failed || testDidNotPass) {
         console.log('[main-desktop-cloud-schedules] preserved temp root:', tmpRoot)
       } else {
         await rm(tmpRoot, { recursive: true, force: true }).catch(() => undefined)
@@ -957,7 +963,7 @@ test('plain-cloud desktop schedules and scheduled messages (roost & loro): once 
     expect(d.reactErrors).toEqual([])
   } catch (error) {
     failed = true
-    await d.saveFailureArtifacts('failure-schedules')
+    await d.saveFailureArtifacts('failure-schedules', error)
     throw error
   } finally {
     await d.dispose(failed)

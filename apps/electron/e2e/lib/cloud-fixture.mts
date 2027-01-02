@@ -222,6 +222,260 @@ async function copyLogsRedacted(srcDir: string, destDir: string): Promise<void> 
   }
 }
 
+export interface DesktopFailureBundleOptions {
+  testInfo: TestInfo
+  specFile: string
+  prefix: string
+  error?: unknown
+  app?: ElectronApplication
+  dataDir: string
+  profileDir: string
+  consoleLogPath: string
+  acpEventLogPath?: string
+  remoteDataDir?: string | null
+  backendLogPath?: string
+  pageErrors?: string[]
+  reactErrors?: string[]
+  ports?: Record<string, number>
+  electronDir?: string
+  repoRoot?: string
+  appServerBin?: string
+  rustCliBin?: string
+  scriptedAcpBin?: string
+  backend?: AcceptanceBackendMode
+  roundSeed?: string
+  extraPageState?: Record<string, unknown>
+}
+
+export async function archiveDesktopFailureBundle(
+  opts: DesktopFailureBundleOptions
+): Promise<string> {
+  const electronDir = resolve(
+    opts.electronDir ?? process.env.LODY_E2E_APP_DIR ?? join(__dirname, '../..')
+  )
+  const repoRoot = resolve(opts.repoRoot ?? join(electronDir, '../..'))
+  const roundSeed = opts.roundSeed ?? resolveRoundSeed()
+  const caseName = opts.testInfo.title
+  const caseSeed = deriveCaseSeed(roundSeed, caseName)
+  const repeatLabel = process.env.LODY_ACCEPTANCE_REPEAT_INDEX?.trim() || '1'
+  const artifactBase = process.env.LODY_ACCEPTANCE_ROUND_DIR?.trim() || opts.testInfo.outputDir
+  const artifactDir = join(artifactBase, `${caseSlug(caseName)}-r${repeatLabel}`)
+  await mkdir(artifactDir, { recursive: true })
+
+  const envBackend = process.env.LODY_ACCEPTANCE_BACKEND?.trim()
+  const backend: AcceptanceBackendMode =
+    opts.backend ?? (envBackend === 'external' ? 'external' : 'mock')
+  const appServerBin = defaultBin(
+    repoRoot,
+    'lody-app-server',
+    opts.appServerBin ?? process.env.LODY_APP_SERVER_BIN
+  )
+  const rustCliBin = defaultBin(
+    repoRoot,
+    'lody',
+    opts.rustCliBin ?? (process.env.LODY_PARITY_RUST_BIN || process.env.LODY_RUST_CLI_BIN)
+  )
+  const scriptedAcpBin =
+    opts.scriptedAcpBin?.trim() ||
+    process.env.LODY_SCRIPTED_ACP_BIN?.trim() ||
+    join(dirname(appServerBin), 'lody-scripted-acp')
+
+  const resolvedErr = opts.error ?? opts.testInfo.error
+  const failureError =
+    resolvedErr instanceof Error
+      ? resolvedErr.stack || resolvedErr.message
+      : resolvedErr && typeof resolvedErr === 'object' && 'message' in resolvedErr
+        ? String(
+            (resolvedErr as { stack?: unknown; message?: unknown }).stack ??
+              (resolvedErr as { message?: unknown }).message
+          )
+        : resolvedErr !== undefined && resolvedErr !== null
+          ? String(resolvedErr)
+          : null
+
+  const git = readGitInfo(repoRoot)
+  const rerunCommand = formatRerunCommand({
+    seed: roundSeed,
+    backend,
+    spec: opts.specFile,
+    grep: caseName,
+    appServerBin,
+    rustCliBin,
+    scriptedAcpBin,
+    electronDir,
+    commit: git.commit
+  })
+  await writeFile(join(artifactDir, 'repro.txt'), `${rerunCommand}\n`, 'utf8')
+
+  const windowStates: Array<Record<string, unknown>> = []
+  for (const [index, win] of (opts.app?.windows() ?? []).entries()) {
+    await win
+      .screenshot({ path: join(artifactDir, `${opts.prefix}-${index}.png`), timeout: 5000 })
+      .catch(() => undefined)
+    const html = await win.content().catch(() => '')
+    if (html) {
+      await writeFile(
+        join(artifactDir, `${opts.prefix}-${index}-dom.html`),
+        redactText(html),
+        'utf8'
+      ).catch(() => undefined)
+    }
+    const text = await win
+      .locator('body')
+      .innerText({ timeout: 3000 })
+      .catch(() => '')
+    if (text) {
+      await writeFile(
+        join(artifactDir, `${opts.prefix}-${index}-text.txt`),
+        redactText(text),
+        'utf8'
+      ).catch(() => undefined)
+    }
+    const snap = await win
+      .evaluate(() => {
+        const composer = document.querySelector('#chat-prompt, [data-keyboard-nav="composer"]')
+        const composerValue =
+          composer instanceof HTMLInputElement || composer instanceof HTMLTextAreaElement
+            ? composer.value
+            : (composer?.textContent ?? null)
+        const composerDisabled =
+          composer instanceof HTMLInputElement || composer instanceof HTMLTextAreaElement
+            ? composer.disabled
+            : composer?.getAttribute('aria-disabled')
+        const sendBtn = document.querySelector('[data-testid="composer-send"]')
+        const sendDisabled = sendBtn instanceof HTMLButtonElement ? sendBtn.disabled : null
+        const bridge = (window as unknown as { __LODY_E2E_BRIDGE__?: { getState?: () => unknown } })
+          .__LODY_E2E_BRIDGE__
+        return {
+          url: window.location.href,
+          composerValue,
+          composerDisabled,
+          sendDisabled,
+          toasts: Array.from(document.querySelectorAll('[data-sonner-toast], [role="status"]')).map(
+            (el) => (el.textContent ?? '').slice(0, 300)
+          ),
+          bridgeState: bridge?.getState?.() ?? null
+        }
+      })
+      .catch((err) => ({ evalError: err instanceof Error ? err.message : String(err) }))
+    windowStates.push({ index, ...snap })
+  }
+
+  await writeFile(
+    join(artifactDir, 'page-state.json'),
+    `${JSON.stringify(
+      redactValue({ windows: windowStates, extra: opts.extraPageState ?? null }),
+      null,
+      2
+    )}\n`,
+    'utf8'
+  ).catch(() => undefined)
+
+  await copyLogsRedacted(join(opts.dataDir, 'logs'), join(artifactDir, 'logs'))
+  await copyLogsRedacted(join(opts.profileDir, 'logs'), join(artifactDir, 'main-process-logs'))
+  if (opts.remoteDataDir) {
+    await copyLogsRedacted(
+      join(opts.remoteDataDir, 'logs'),
+      join(artifactDir, 'remote-daemon-logs')
+    )
+  }
+  if (existsSync(opts.consoleLogPath)) {
+    const raw = await readFile(opts.consoleLogPath, 'utf8').catch(() => '')
+    await writeFile(join(artifactDir, 'console.log'), redactText(raw), 'utf8').catch(
+      () => undefined
+    )
+  }
+  await writeFile(
+    join(artifactDir, 'page-errors.json'),
+    `${JSON.stringify(
+      {
+        pageErrors: (opts.pageErrors ?? []).map(redactText),
+        reactErrors: (opts.reactErrors ?? []).map(redactText)
+      },
+      null,
+      2
+    )}\n`,
+    'utf8'
+  )
+
+  let acpRaw: Record<string, unknown>[] = []
+  if (opts.acpEventLogPath && existsSync(opts.acpEventLogPath)) {
+    const raw = await readFile(opts.acpEventLogPath, 'utf8').catch(() => '')
+    await writeFile(join(artifactDir, 'acp-events.jsonl'), redactText(raw), 'utf8').catch(
+      () => undefined
+    )
+    acpRaw = raw
+      .split('\n')
+      .filter(Boolean)
+      .flatMap((line) => {
+        try {
+          return [JSON.parse(line) as Record<string, unknown>]
+        } catch {
+          return []
+        }
+      })
+  }
+  if (opts.backendLogPath && existsSync(opts.backendLogPath)) {
+    const raw = await readFile(opts.backendLogPath, 'utf8').catch(() => '')
+    await writeFile(join(artifactDir, 'backend.log'), redactText(raw), 'utf8').catch(
+      () => undefined
+    )
+  }
+
+  const envInfo = collectEnvironmentInfo({
+    roundSeed,
+    caseSeed,
+    caseName,
+    repeatIndex: Number(repeatLabel),
+    backend,
+    git,
+    ports: opts.ports ?? {},
+    binaries: { appServerBin, rustCliBin, scriptedAcpBin, electronDir },
+    rerunCommand
+  })
+  await writeFile(
+    join(artifactDir, 'environment.json'),
+    `${JSON.stringify(envInfo, null, 2)}\n`,
+    'utf8'
+  )
+
+  const daemonLines = await readJsonlFiles(join(opts.dataDir, 'logs'), /^daemon-.*\.jsonl$/)
+  const remoteDaemonLines = opts.remoteDataDir
+    ? await readJsonlFiles(join(opts.remoteDataDir, 'logs'), /^daemon-.*\.jsonl$/)
+    : []
+  const { events, diagnosis } = buildMergedTimeline({
+    uiEvents: [],
+    daemonLines,
+    remoteDaemonLines,
+    acpEvents: acpRaw,
+    proxyRequests: [],
+    faultEvents: [],
+    backendEvents: [],
+    failureError
+  })
+  await writeFile(
+    join(artifactDir, 'timeline.jsonl'),
+    `${events.map((e) => JSON.stringify(redactValue(e))).join('\n')}${events.length ? '\n' : ''}`,
+    'utf8'
+  )
+  await writeFile(
+    join(artifactDir, 'diagnosis.json'),
+    `${JSON.stringify(redactValue(diagnosis), null, 2)}\n`,
+    'utf8'
+  )
+  await writeFile(
+    join(artifactDir, 'diagnosis.md'),
+    redactText(renderDiagnosisMarkdown(diagnosis, rerunCommand)),
+    'utf8'
+  )
+
+  console.error(`\n[acceptance-failure] ${caseName}`)
+  console.error(`[acceptance-failure] Artifacts: ${artifactDir}`)
+  console.error(`[acceptance-failure] Diagnosis: ${diagnosis.summary}`)
+  console.error(`[acceptance-failure] Rerun: ${rerunCommand}\n`)
+  return artifactDir
+}
+
 export async function closeDesktopApp(
   app: ElectronApplication,
   quitTimeoutMs = 20000,
