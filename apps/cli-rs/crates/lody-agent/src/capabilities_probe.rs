@@ -281,6 +281,7 @@ pub(crate) fn extract_observed_session_capabilities(
         available_commands,
         session_fork: negotiated.session_fork,
         acknowledged_steer: negotiated.acknowledged_steer,
+        steer_config_policy: negotiated.steer_config_policy(),
         session_title: negotiated.session_set_title,
         goal_actions: negotiated.goal_actions.clone(),
         rate_limits_query: negotiated.rate_limits_query,
@@ -456,6 +457,7 @@ pub(crate) fn probe_acp_capabilities(
                     available_commands: vec![],
                     session_fork: false,
                     acknowledged_steer: false,
+                    steer_config_policy: None,
                     session_title: false,
                     goal_actions: vec![],
                     rate_limits_query: false,
@@ -536,6 +538,7 @@ pub(crate) fn probe_acp_capabilities(
         Ok(val) => val,
         Err(AcpFailure::AuthRequired { detail, .. }) => {
             rpc.shutdown();
+            let steer_config_policy = negotiated.steer_config_policy();
             let auth_methods = if negotiated.auth_methods.is_empty() {
                 builtin_fallback_auth_methods(&config.cli_type, &config.agent_type)
             } else {
@@ -553,6 +556,7 @@ pub(crate) fn probe_acp_capabilities(
                 available_commands: Vec::new(),
                 session_fork: negotiated.session_fork,
                 acknowledged_steer: negotiated.acknowledged_steer,
+                steer_config_policy,
                 session_title: negotiated.session_set_title,
                 goal_actions: negotiated.goal_actions,
                 rate_limits_query: negotiated.rate_limits_query
@@ -569,6 +573,7 @@ pub(crate) fn probe_acp_capabilities(
             ..
         }) => {
             rpc.shutdown();
+            let steer_config_policy = negotiated.steer_config_policy();
             let auth_methods = if negotiated.auth_methods.is_empty() {
                 builtin_fallback_auth_methods(&config.cli_type, &config.agent_type)
             } else {
@@ -586,6 +591,7 @@ pub(crate) fn probe_acp_capabilities(
                 available_commands: Vec::new(),
                 session_fork: negotiated.session_fork,
                 acknowledged_steer: negotiated.acknowledged_steer,
+                steer_config_policy,
                 session_title: negotiated.session_set_title,
                 goal_actions: negotiated.goal_actions,
                 rate_limits_query: negotiated.rate_limits_query
@@ -616,6 +622,7 @@ pub(crate) fn probe_acp_capabilities(
                 available_commands: Vec::new(),
                 session_fork: negotiated.session_fork,
                 acknowledged_steer: negotiated.acknowledged_steer,
+                steer_config_policy: negotiated.steer_config_policy(),
                 session_title: negotiated.session_set_title,
                 goal_actions: negotiated.goal_actions,
                 rate_limits_query: negotiated.rate_limits_query

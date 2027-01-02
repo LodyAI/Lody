@@ -399,6 +399,11 @@ pub(crate) fn build_acp_capability_cache_entry(
         "acknowledgedSteer".to_string(),
         json!(outcome.acknowledged_steer),
     );
+    if outcome.acknowledged_steer
+        && let Some(policy) = outcome.steer_config_policy
+    {
+        entry.insert("steerConfigPolicy".to_string(), json!(policy.as_str()));
+    }
     if !outcome.goal_actions.is_empty() {
         entry.insert("goalActions".to_string(), json!(outcome.goal_actions));
     }
@@ -965,6 +970,7 @@ mod tests {
             session_fork: false,
             session_title: false,
             acknowledged_steer: false,
+            steer_config_policy: None,
             goal_actions: Vec::new(),
             rate_limits_query: false,
             error: None,
@@ -978,11 +984,29 @@ mod tests {
             "unsupported steer must publish explicit false so desktop force-interrupt activates"
         );
         outcome.acknowledged_steer = true;
-        let supported = build_acp_capability_cache_entry(&outcome, 1_000);
+        outcome.steer_config_policy = Some(lody_ports::SteerConfigPolicy::Active);
+        let supported_active = build_acp_capability_cache_entry(&outcome, 1_000);
         assert_eq!(
-            supported.get("acknowledgedSteer").and_then(Value::as_bool),
+            supported_active
+                .get("acknowledgedSteer")
+                .and_then(Value::as_bool),
             Some(true)
         );
+        assert_eq!(
+            supported_active
+                .get("steerConfigPolicy")
+                .and_then(Value::as_str),
+            Some("active")
+        );
+        outcome.steer_config_policy = Some(lody_ports::SteerConfigPolicy::Apply);
+        let supported_apply = build_acp_capability_cache_entry(&outcome, 1_000);
+        assert_eq!(
+            supported_apply
+                .get("steerConfigPolicy")
+                .and_then(Value::as_str),
+            Some("apply")
+        );
+        assert!(unsupported.get("steerConfigPolicy").is_none());
         assert!(unsupported.get("sessionForkWorktree").is_none());
         outcome.session_fork = true;
         let forkable = build_acp_capability_cache_entry(&outcome, 1_000);

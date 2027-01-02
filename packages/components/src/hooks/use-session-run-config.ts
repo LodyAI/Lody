@@ -1,5 +1,6 @@
 import {
   getAcpCapabilityCacheKey,
+  resolveEffectiveSteerConfigPolicy,
   resolveSessionAcpRuntimeConfig,
   resolveSessionConversationConfig,
   resolveSessionConversationSourceFence,
@@ -250,6 +251,11 @@ export function useSessionRunConfig({
     allowNativeSteer,
     switchesCommittedAgent,
   });
+  const steerConfigPolicy = resolveEffectiveSteerConfigPolicy(
+    effectiveAgentConfigId
+      ? sessionMachine?.acpCapabilities?.[getAcpCapabilityCacheKey(effectiveAgentConfigId)]
+      : undefined
+  );
 
   const {
     selectedModeId,
@@ -276,6 +282,7 @@ export function useSessionRunConfig({
     modeOptions,
     modelOptions,
     nativeSteerSupport,
+    steerConfigPolicy,
     selectConfigOption,
     selectMode,
     selectModel,

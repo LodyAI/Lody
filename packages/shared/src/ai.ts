@@ -527,6 +527,8 @@ export type AcpCapabilityAuthority =
   /** Probe succeeded but advertised a model selector with zero choices. */
   | 'degraded';
 
+export type AcpSteerConfigPolicy = 'active' | 'apply';
+
 export type AcpCapabilityCacheEntry = {
   cliType: AgentConfigCliType;
   agentType: AgentType;
@@ -592,6 +594,8 @@ export type AcpCapabilityCacheEntry = {
   rateLimits?: LodyRateLimitsCapability;
   /** True only when the runtime advertised Lody's acknowledged steering extension. */
   acknowledgedSteer?: boolean;
+  /** Mid-turn config policy advertised for acknowledged steer (`'active'` locks active turn config; `'apply'` updates live config first). */
+  steerConfigPolicy?: AcpSteerConfigPolicy;
   /**
    * Goal actions the runtime advertised, on any transport. Absent means the
    * runtime has no goal extension, which is what keeps the goal controls hidden

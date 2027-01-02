@@ -198,4 +198,54 @@ describe('resolveSessionMessageSubmitRoute', () => {
       })
     ).toEqual({ type: 'queue', reason: 'forced' });
   });
+
+  it('queues or force-interrupts when run config differs from the active turn under steer', () => {
+    expect(
+      resolve({
+        isPromptBusy: true,
+        hasUnfinishedAssistantTurn: true,
+        queuedMessageBehavior: 'guide',
+        nativeSteerSupport: 'supported',
+        steerBlockedByConfigChange: true,
+        steerForceInterrupt: false,
+      })
+    ).toEqual({ type: 'queue', reason: 'config_changed' });
+
+    expect(
+      resolve({
+        isPromptBusy: true,
+        hasUnfinishedAssistantTurn: true,
+        queuedMessageBehavior: 'guide',
+        nativeSteerSupport: 'supported',
+        steerBlockedByConfigChange: true,
+        steerForceInterrupt: true,
+      })
+    ).toEqual({ type: 'interrupt_and_queue' });
+
+    // Inverted guide submission (explicit queue) must not force-interrupt.
+    expect(
+      resolve({
+        isPromptBusy: true,
+        hasUnfinishedAssistantTurn: true,
+        queuedMessageBehavior: 'guide',
+        invertBehavior: true,
+        nativeSteerSupport: 'supported',
+        steerBlockedByConfigChange: true,
+        steerForceInterrupt: true,
+      })
+    ).toEqual({ type: 'queue', reason: 'prompt_busy' });
+
+    // Inverted queue submission (attempting one-off steer) queues cleanly instead of attempting doomed steer.
+    expect(
+      resolve({
+        isPromptBusy: true,
+        hasUnfinishedAssistantTurn: true,
+        queuedMessageBehavior: 'queue',
+        invertBehavior: true,
+        nativeSteerSupport: 'supported',
+        steerBlockedByConfigChange: true,
+        steerForceInterrupt: true,
+      })
+    ).toEqual({ type: 'queue', reason: 'config_changed' });
+  });
 });

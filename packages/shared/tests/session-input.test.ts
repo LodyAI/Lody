@@ -15,6 +15,11 @@ import {
   stripInlineAttachmentSpansFromInputBlocks,
 } from '../src/session-input';
 import {
+  findSteerConfigMismatchBetweenTurns,
+  resolveActiveTurnRunConfig,
+  resolveEffectiveSteerConfigPolicy,
+} from '../src/steer-config';
+import {
   CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
   machineSupportsInlineAttachments,
 } from '../src/machine-protocol-capabilities';
@@ -753,5 +758,107 @@ describe('session MCP selection CRDT round-trip', () => {
         },
       ])
     ).toEqual([{ type: 'text', text: '[File #1: report.pdf]' }]);
+  });
+
+  it('tracks active turn run config independently of pending turns and detects Codex steer mismatches', () => {
+    expect(resolveEffectiveSteerConfigPolicy(undefined)).toBe('active');
+    expect(resolveEffectiveSteerConfigPolicy({ steerConfigPolicy: 'active' })).toBe('active');
+    expect(resolveEffectiveSteerConfigPolicy({ steerConfigPolicy: 'apply' })).toBe('apply');
+
+    // Active turn is running in workspace-write while a newer pending turn requests agent-full-access.
+    const active = resolveActiveTurnRunConfig({
+      history: [
+        {
+          id: 'u-1',
+          role: 'user',
+          status: 'processing',
+          inputConfig: {
+            prompt: 'Start task',
+            modeId: 'workspace-write',
+            modelId: 'gpt-5.4',
+            configOptionValues: { reasoning_effort: 'high', 'fast-mode': 'off' },
+            mcpServerIds: ['srv-a'],
+          },
+        },
+        {
+          id: 'a-1',
+          role: 'assistant',
+          userTurnId: 'u-1',
+        },
+        {
+          id: 'u-2',
+          role: 'user',
+          status: 'pending',
+          inputConfig: {
+            prompt: 'Switch mode',
+            modeId: 'agent-full-access',
+            modelId: 'gpt-5.4',
+          },
+        },
+      ],
+      activeAssistantTurnId: 'a-1',
+      acpRuntimeConfig: {
+        acpSessionId: 'acp-1' as never,
+        basedOnUserTurnId: 'u-1',
+        revision: 1,
+        modeId: 'workspace-write',
+        modelId: 'gpt-5.4',
+        configOptionValues: { reasoning_effort: 'high', 'fast-mode': 'off' },
+      },
+      sessionAcpSessionId: 'acp-1',
+    });
+
+    expect(active?.modeId).toBe('workspace-write');
+    expect(active?.mcpServerIds).toEqual(['srv-a']);
+
+    expect(
+      findSteerConfigMismatchBetweenTurns({
+        candidate: {
+          modeId: 'agent-full-access',
+          modelId: 'gpt-5.4',
+          configOptionValues: { reasoning_effort: 'high', 'fast-mode': false },
+          mcpServerIds: ['srv-a'],
+        },
+        active,
+        configPolicy: 'active',
+      })
+    ).toContain('mode requested agent-full-access, active workspace-write');
+
+    // Matching mode + equivalent fast-mode representation (`false` === `'off'`) is steer-compatible.
+    expect(
+      findSteerConfigMismatchBetweenTurns({
+        candidate: {
+          modeId: 'workspace-write',
+          modelId: 'gpt-5.4',
+          configOptionValues: { reasoning_effort: 'high', 'fast-mode': false },
+          mcpServerIds: ['srv-a'],
+        },
+        active,
+        configPolicy: 'active',
+      })
+    ).toBeNull();
+
+    // Under `apply` policy, mode/model changes are allowed, but MCP/agent changes still fail closed.
+    expect(
+      findSteerConfigMismatchBetweenTurns({
+        candidate: {
+          modeId: 'agent-full-access',
+          modelId: 'claude-sonnet',
+          mcpServerIds: ['srv-a'],
+        },
+        active,
+        configPolicy: 'apply',
+      })
+    ).toBeNull();
+    expect(
+      findSteerConfigMismatchBetweenTurns({
+        candidate: {
+          modeId: 'workspace-write',
+          mcpServerIds: [],
+        },
+        active,
+        configPolicy: 'apply',
+      })
+    ).toContain('MCP');
   });
 });

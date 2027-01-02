@@ -75,6 +75,8 @@ export type MessageQueueDisplayProps = {
   showSteerAction?: boolean;
   /** Native acknowledged steer: lets every queued row steer, not just the first. */
   nativeSteerAvailable?: boolean;
+  /** Optional per-row steer eligibility (for example, false when a row's config differs from the active turn). */
+  canSteerItem?: (item: MessageQueueItem) => boolean;
   sendWhileIdle?: boolean;
   /** Row currently handing off to the execution owner (interrupting / finalizing). */
   pendingSendCid?: string | null;
@@ -252,6 +254,7 @@ export function MessageQueueDisplay({
   onSteer,
   showSteerAction = false,
   nativeSteerAvailable = false,
+  canSteerItem,
   sendWhileIdle = false,
   pendingSendCid = null,
   pendingSendCids,
@@ -367,7 +370,7 @@ export function MessageQueueDisplay({
         index={index}
         isFirst={index === 0}
         showSteerAction={showSteerAction}
-        nativeSteerAvailable={nativeSteerAvailable}
+        nativeSteerAvailable={canSteerItem ? canSteerItem(item) : nativeSteerAvailable}
         sendWhileIdle={sendWhileIdle}
         sending={pendingSendCid === item.$cid || Boolean(pendingSendCids?.has(item.$cid))}
         canReorder={canReorder}

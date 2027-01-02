@@ -4,7 +4,10 @@ export type SessionMessageSubmitRoute =
   | { type: 'direct_dispatch' }
   | { type: 'guide' }
   | { type: 'interrupt_and_queue' }
-  | { type: 'queue'; reason: 'forced' | 'prompt_busy' | 'unfinished_assistant_turn' };
+  | {
+      type: 'queue';
+      reason: 'forced' | 'prompt_busy' | 'unfinished_assistant_turn' | 'config_changed';
+    };
 
 export type SessionMessageSubmitRouteInput = {
   forceDirect: boolean;
@@ -12,6 +15,8 @@ export type SessionMessageSubmitRouteInput = {
   /** Swaps the configured busy-send behavior for this one submission only. */
   invertBehavior: boolean;
   nativeSteerSupport: NativeSteerSupport;
+  /** True when the submission's run config differs from the active turn and cannot be steered. */
+  steerBlockedByConfigChange?: boolean;
   isPromptBusy: boolean;
   hasUnfinishedAssistantTurn: boolean;
   queuedMessageBehavior: 'queue' | 'guide';
@@ -29,7 +34,8 @@ export type SessionMessageSubmitRouteInput = {
  *
  * `invertBehavior` flips `queuedMessageBehavior` for this submission — a queue
  * default steers, a guide default queues — while keeping every other guard
- * (steering requires authoritative support and positive live prompt activity).
+ * (steering requires authoritative support, compatible run config, and positive
+ * live prompt activity).
  */
 export function resolveSessionMessageSubmitRoute({
   forceDirect,
@@ -37,6 +43,7 @@ export function resolveSessionMessageSubmitRoute({
   invertBehavior,
   isPromptBusy,
   nativeSteerSupport,
+  steerBlockedByConfigChange = false,
   hasUnfinishedAssistantTurn,
   queuedMessageBehavior,
   steerForceInterrupt = false,
@@ -51,6 +58,7 @@ export function resolveSessionMessageSubmitRoute({
     : queuedMessageBehavior;
   if (
     !forceQueue &&
+    !steerBlockedByConfigChange &&
     nativeSteerSupport === 'supported' &&
     isPromptBusy &&
     effectiveBehavior === 'guide' &&
@@ -63,7 +71,8 @@ export function resolveSessionMessageSubmitRoute({
     !invertBehavior &&
     queuedMessageBehavior === 'guide' &&
     steerForceInterrupt &&
-    nativeSteerSupport === 'unsupported' &&
+    (nativeSteerSupport === 'unsupported' ||
+      (nativeSteerSupport === 'supported' && steerBlockedByConfigChange)) &&
     isPromptBusy &&
     hasUnfinishedAssistantTurn
   ) {
@@ -71,6 +80,14 @@ export function resolveSessionMessageSubmitRoute({
   }
   if (forceQueue) {
     return { type: 'queue', reason: 'forced' };
+  }
+  if (
+    steerBlockedByConfigChange &&
+    effectiveBehavior === 'guide' &&
+    isPromptBusy &&
+    hasUnfinishedAssistantTurn
+  ) {
+    return { type: 'queue', reason: 'config_changed' };
   }
   if (isPromptBusy) {
     return { type: 'queue', reason: 'prompt_busy' };

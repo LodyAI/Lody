@@ -50,6 +50,23 @@ pub struct NegotiatedAcpCapabilities {
     pub raw_init_result: Value,
 }
 
+impl NegotiatedAcpCapabilities {
+    /// Effective mid-turn steer configuration policy; fails closed to `Active` on ACP v2
+    /// unless `ai.lody/steering` or `lody.steering` explicitly advertises `apply`.
+    pub fn steer_config_policy(&self) -> Option<lody_ports::SteerConfigPolicy> {
+        if self.protocol_version == AcpProtocolVersion::V2 {
+            Some(
+                self.steer_capability
+                    .as_ref()
+                    .map(|cap| cap.config_policy)
+                    .unwrap_or(lody_ports::SteerConfigPolicy::Active),
+            )
+        } else {
+            self.steer_capability.as_ref().map(|cap| cap.config_policy)
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct NegotiateOptions<'a> {
     pub include_auth_elicitation: bool,

@@ -581,3 +581,103 @@ async fn legacy_steer_replay_before_history_cannot_reach_the_agent_twice() {
         runtime.shutdown().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn earlier_pending_history_turn_blocks_later_steer_from_jumping_ahead() {
+    use lody_app::ApplicationService as _;
+
+    for is_roost in [false, true] {
+        let session = active_session(is_roost).await;
+        let ActiveSession {
+            dp,
+            ws,
+            sid,
+            acp,
+            runtime,
+            sink,
+            ..
+        } = &session;
+        let caller = VerifiedPrincipal::LocalHost {
+            caller_pid: None,
+            account_id: Some(UserId("local-host".into())),
+        };
+        let steer = |id: &str, config: serde_json::Value| {
+            runtime
+                .verified_session_control(
+                    &caller,
+                    ws,
+                    "session/steer",
+                    json!({
+                        "sessionId": sid.0,
+                        "expectedTurnId": "assistant-active",
+                        "userTurnId": id,
+                        "userId": "local-host",
+                        "timestamp": "2026-12-01T00:00:00Z",
+                        "inputConfig": config,
+                    }),
+                )
+                .unwrap()
+        };
+
+        if is_roost {
+            let rpc = runtime.session_history_rpc().expect("roost rpc");
+            for (id, cfg) in [
+                (
+                    "mismatched-earlier",
+                    json!({"prompt": "needs new mode", "mcpServerIds": ["mcp-extra"]}),
+                ),
+                ("later-compatible", json!({"prompt": "follow-up"})),
+            ] {
+                rpc.write_history(
+                    ws,
+                    sid,
+                    "append",
+                    &json!({
+                        "entry": {
+                            "id": id, "role": "user", "userId": "local-host",
+                            "timestamp": "2026-12-01T00:00:01Z", "status": "pending_apply",
+                            "read": false, "inputConfig": cfg,
+                        }
+                    }),
+                )
+                .unwrap();
+            }
+            let first = steer(
+                "mismatched-earlier",
+                json!({"prompt": "needs new mode", "mcpServerIds": ["mcp-extra"]}),
+            );
+            assert_eq!(first["disposition"], "unsupported");
+            assert_eq!(first["recoveryOwned"], true);
+        } else {
+            dp.mutate_loro_session_doc(
+                ws,
+                &sid.0,
+                false,
+                &lody_ports::LoroSessionDocMutation::AppendInterruptedContinuation {
+                    interrupted_turn_id: "active".into(),
+                    continuation_turn_id: "mismatched-earlier".into(),
+                    user_id: Some("local-host".into()),
+                    text: "needs new mode".into(),
+                    timestamp: "2026-12-01T00:00:01Z".into(),
+                },
+            )
+            .unwrap();
+        }
+
+        let second = steer("later-compatible", json!({"prompt": "follow-up"}));
+        assert_eq!(second["applied"], false);
+        assert_eq!(second["disposition"], "unsupported");
+        assert!(
+            acp.actions
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|a| !a.starts_with("steer:"))
+        );
+
+        sink.on_acp_event(AcpInboundEvent::PromptFinished {
+            stop_reason: "end_turn".into(),
+        });
+        runtime.shutdown().await;
+    }
+}
