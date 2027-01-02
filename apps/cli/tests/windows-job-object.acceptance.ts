@@ -1,18 +1,26 @@
-import { describe, expect, it } from 'vitest';
-import { Effect } from 'effect';
+import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { Effect } from 'effect';
 import {
   createWindowsJobOwner,
   isPidAliveSyncLegacy,
   nodeProcessLive,
   processLayer,
   spawnProcess,
-} from '@lody/shared/node/process';
+} from '../../../packages/shared/src/node/process.ts';
+
+if (process.platform !== 'win32') {
+  console.log('Windows Job Object acceptance skipped on non-Windows host');
+  process.exit(0);
+}
 
 // Resolve the CLI's pinned koffi binding from its package root, like the built
 // bundle does from `dist/`; source tests in packages/shared have no koffi link.
-const requireFromCli = createRequire(fileURLToPath(new URL('../package.json', import.meta.url)));
+const requireFromCli = createRequire(
+  path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'package.json')
+);
 const windowsJobOwner = createWindowsJobOwner(() =>
   (requireFromCli as (id: string) => unknown)('koffi')
 );
@@ -76,48 +84,41 @@ const spawnRoot = (exitAfterSpawn: boolean) =>
 const startGrandchild = (exitAfterSpawn: boolean) =>
   Effect.gen(function* () {
     const managed = yield* spawnRoot(exitAfterSpawn);
-    expect(yield* Effect.promise(() => readLine(managed.child.stdout))).toBe('ready');
+    assert.equal(yield* Effect.promise(() => readLine(managed.child.stdout)), 'ready');
     managed.child.stdin?.write('go\n');
     const childLine = yield* Effect.promise(() => readLine(managed.child.stdout));
     const grandchild = Number(childLine.slice('child:'.length));
-    expect(grandchild).toBeGreaterThan(0);
+    assert.ok(grandchild > 0, `expected a grandchild pid, got ${childLine}`);
     return { managed, grandchild };
   });
 
-describe.skipIf(process.platform !== 'win32')('Windows Job Object (real kernel32)', () => {
-  it(
-    'terminates a live root tree through the job and taskkill fallback',
-    { timeout: 20_000 },
-    async () => {
-      await Effect.runPromise(
-        Effect.scoped(
-          Effect.gen(function* () {
-            const { managed, grandchild } = yield* startGrandchild(false);
-            expect(isPidAliveSyncLegacy(grandchild)).toBe(true);
+async function main() {
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { managed, grandchild } = yield* startGrandchild(false);
+        assert.equal(isPidAliveSyncLegacy(grandchild), true);
 
-            yield* managed.terminate({ graceMs: 0, killWaitMs: 5_000 });
+        yield* managed.terminate({ graceMs: 0, killWaitMs: 5_000 });
 
-            expect(isPidAliveSyncLegacy(grandchild)).toBe(false);
-          })
-        )
-      );
-    }
+        assert.equal(isPidAliveSyncLegacy(grandchild), false);
+      })
+    )
   );
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { managed, grandchild } = yield* startGrandchild(true);
+        yield* managed.exited;
 
-  it(
-    'ends descendants when the root exits without an explicit terminate',
-    { timeout: 20_000 },
-    async () => {
-      await Effect.runPromise(
-        Effect.scoped(
-          Effect.gen(function* () {
-            const { managed, grandchild } = yield* startGrandchild(true);
-            yield* managed.exited;
-
-            expect(yield* waitPidGone(grandchild)).toBe(true);
-          })
-        )
-      );
-    }
+        assert.equal(yield* waitPidGone(grandchild), true);
+      })
+    )
   );
+  console.log('Windows Job Object acceptance passed');
+}
+
+main().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
 });

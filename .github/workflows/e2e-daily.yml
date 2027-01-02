@@ -56,7 +56,7 @@ jobs:
 
       - name: Run Windows Job Object process tests
         if: runner.os == 'Windows'
-        run: pnpm --dir apps/cli exec vitest run windows-job-object
+        run: pnpm --dir apps/cli exec tsx tests/windows-job-object.acceptance.ts
 
       - name: Run desktop journeys (Linux under Xvfb)
         if: runner.os == 'Linux'
