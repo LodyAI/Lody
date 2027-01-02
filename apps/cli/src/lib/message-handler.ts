@@ -10902,14 +10902,7 @@ export class MessageHandler {
             await resumeAwaitingSorbetSetupIfReady();
             return { type: 'sorbet/providers-refresh' };
           }
-          return SorbetProvidersResultSchema.parse({
-            type: 'sorbet/models-list',
-            models: await this.sorbetCredentials.listModels(
-              configId,
-              request.params.providerId,
-              signal
-            ),
-          });
+          throw new Error('Unsupported Sorbet provider operation');
         } catch (cause) {
           throw formatSorbetControlFailure('Sorbet provider operation failed', cause);
         }
