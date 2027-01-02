@@ -6,6 +6,7 @@ members = [
   "crates/arch-check",
   "crates/env",
   "crates/telemetry",
+  "crates/task-scope",
   "crates/ports",
   "crates/wire",
   "crates/kernel",
@@ -55,6 +56,7 @@ unimplemented = "deny"
 [workspace.dependencies]
 lody-env = { path = "crates/env" }
 lody-telemetry = { path = "crates/telemetry" }
+lody-task-scope = { path = "crates/task-scope" }
 lody-ports = { path = "crates/ports" }
 lody-wire = { path = "crates/wire" }
 lody-kernel = { path = "crates/kernel" }

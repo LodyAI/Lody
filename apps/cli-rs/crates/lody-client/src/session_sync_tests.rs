@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 use super::*;
 use crate::rooms::DEFAULT_REMOTE_ID;
 use crate::session_sync_recovery::{RoostWindowMergeOutcome, merge_latest_roost_turns_into};

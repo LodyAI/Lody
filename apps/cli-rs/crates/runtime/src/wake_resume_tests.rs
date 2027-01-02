@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 #[cfg(test)]
 mod tests {
     use crate::wake_resume::{SleepWakeDetector, TonboResumeTracker};

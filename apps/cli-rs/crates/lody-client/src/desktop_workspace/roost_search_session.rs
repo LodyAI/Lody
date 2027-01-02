@@ -295,7 +295,7 @@ pub(in crate::desktop_workspace) fn kick_single_session_sync(
     let dir = data_dir.to_owned();
     let ws = WorkspaceId(workspace_id.to_owned());
     let sid = session_id.to_owned();
-    tokio::spawn(async move {
+    lody_task_scope::spawn_named("desktop_workspace.roost_search_session_sync", async move {
         let _inflight_guard = inflight_guard;
         let st_read = Arc::clone(&state);
         let dir_read = dir.clone();

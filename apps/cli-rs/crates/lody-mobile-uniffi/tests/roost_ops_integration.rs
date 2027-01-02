@@ -8,6 +8,7 @@
 //!   pull failure error propagation) & `forgetPendingInput` (`#202`)
 //! - Workspace revocation `drop_namespace` SQLite Roost cleanup preserving `roost_writer_seed.bin`.
 
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 mod support;
 
 use std::collections::BTreeMap;

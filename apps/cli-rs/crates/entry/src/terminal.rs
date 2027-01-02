@@ -9,18 +9,19 @@ use lody_app::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 const MAX_TERMINAL_LINE_BUFFER_BYTES: usize = 1024 * 1024;
+const MAX_TERMINAL_OUTBOUND_QUEUE_BYTES: usize = MAX_TERMINAL_LINE_BUFFER_BYTES;
 
 static NEXT_TERMINAL_SINK_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -71,22 +72,345 @@ enum TerminalClientMessage {
     },
 }
 
+const TERMINAL_TRIM_RESET: &str = "\u{001b}c";
+const MAX_ESCAPE_LOOKBACK_BYTES: usize = 256;
+
+fn is_csi_final(byte: u8) -> bool {
+    (0x40..=0x7E).contains(&byte)
+}
+
+fn find_st_end(bytes: &[u8], from: usize) -> Option<usize> {
+    let mut i = from;
+    while let Some(&b) = bytes.get(i) {
+        if b == 0x1B && bytes.get(i.saturating_add(1)) == Some(&b'\\') {
+            return Some(i.saturating_add(2));
+        }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
+fn find_osc_end(bytes: &[u8], from: usize) -> Option<usize> {
+    let mut i = from;
+    while let Some(&b) = bytes.get(i) {
+        if b == 0x07 {
+            return Some(i.saturating_add(1));
+        }
+        if b == 0x1B && bytes.get(i.saturating_add(1)) == Some(&b'\\') {
+            return Some(i.saturating_add(2));
+        }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
+/// Advances `start` past any UTF-8 continuation bytes and past the end of any ANSI escape
+/// sequence that began before `start` so truncated terminal output never renders partial
+/// escape garbage.
+fn advance_past_incomplete_escape(s: &str, mut start: usize) -> usize {
+    let bytes = s.as_bytes();
+    while start < bytes.len() && !s.is_char_boundary(start) {
+        start = start.saturating_add(1);
+    }
+    let lookback_start = start.saturating_sub(MAX_ESCAPE_LOOKBACK_BYTES);
+    let mut esc_pos = None;
+    let mut i = start;
+    while i > lookback_start {
+        i = i.saturating_sub(1);
+        if bytes.get(i) == Some(&0x1B) {
+            esc_pos = Some(i);
+            break;
+        }
+    }
+    if let Some(esc) = esc_pos {
+        let next = bytes.get(esc.saturating_add(1)).copied();
+        let body_start = esc.saturating_add(2);
+        let skip_to = match next {
+            Some(b'[') => {
+                let mut closed = false;
+                let mut j = body_start;
+                while j < start {
+                    if bytes.get(j).copied().is_some_and(is_csi_final) {
+                        closed = true;
+                        break;
+                    }
+                    j = j.saturating_add(1);
+                }
+                if closed {
+                    None
+                } else {
+                    let mut k = start;
+                    let mut end = bytes.len();
+                    while let Some(&b) = bytes.get(k) {
+                        if is_csi_final(b) {
+                            end = k.saturating_add(1);
+                            break;
+                        }
+                        k = k.saturating_add(1);
+                    }
+                    Some(end)
+                }
+            }
+            Some(b']') => {
+                let mut closed = false;
+                let mut j = body_start;
+                while j < start {
+                    if bytes.get(j) == Some(&0x07) {
+                        closed = true;
+                        break;
+                    }
+                    if bytes.get(j) == Some(&0x1B) && bytes.get(j.saturating_add(1)) == Some(&b'\\')
+                    {
+                        closed = true;
+                        break;
+                    }
+                    j = j.saturating_add(1);
+                }
+                if closed {
+                    None
+                } else {
+                    Some(find_osc_end(bytes, start).unwrap_or(bytes.len()))
+                }
+            }
+            Some(b'P' | b'X' | b'^' | b'_') => {
+                let mut closed = false;
+                let mut j = body_start;
+                while j < start {
+                    if bytes.get(j) == Some(&0x1B) && bytes.get(j.saturating_add(1)) == Some(&b'\\')
+                    {
+                        closed = true;
+                        break;
+                    }
+                    j = j.saturating_add(1);
+                }
+                if closed {
+                    None
+                } else {
+                    Some(find_st_end(bytes, start).unwrap_or(bytes.len()))
+                }
+            }
+            Some(_) if start == esc.saturating_add(1) => Some(body_start),
+            _ => None,
+        };
+        if let Some(next_start) = skip_to {
+            start = next_start.min(bytes.len());
+        }
+    }
+    while start < bytes.len() && !s.is_char_boundary(start) {
+        start = start.saturating_add(1);
+    }
+    start
+}
+
+fn utf8_tail_within_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let start = advance_past_incomplete_escape(s, s.len().saturating_sub(max_bytes));
+    s.get(start..).unwrap_or("")
+}
+
+struct TerminalOutboundQueueState {
+    queue: VecDeque<TerminalOutboundEvent>,
+    pending_bytes: usize,
+    max_bytes: usize,
+    /// Subscribed terminals whose older queued `Data` chunks were trimmed on overflow so the
+    /// consumer marks the next delivered chunk with `replay: true` instead of disconnecting.
+    trimmed_terminals: HashSet<String>,
+    closed: bool,
+}
+
+enum TerminalQueueRecv {
+    Event(TerminalOutboundEvent),
+    Closed,
+}
+
+/// Bounded outbound terminal queue that:
+/// - filters out unsubscribed terminals before enqueueing so they never consume budget;
+/// - coalesces adjacent same-terminal, same-`replay` `Data` chunks preserving latest `seq`;
+/// - on overflow, evicts only the overflowing terminal's oldest queued `Data` chunks, keeps the
+///   tail bytes (UTF-8 aligned), preserves all `Title`/`Exit` events and all other terminals'
+///   output, and marks the next delivered `Data` frame for that terminal with `replay: true`.
+struct TerminalOutboundQueue {
+    state: parking_lot::Mutex<TerminalOutboundQueueState>,
+    subscribed: Arc<parking_lot::Mutex<HashSet<String>>>,
+    notify: Notify,
+}
+
+impl TerminalOutboundQueue {
+    fn new(max_bytes: usize, subscribed: Arc<parking_lot::Mutex<HashSet<String>>>) -> Arc<Self> {
+        Arc::new(Self {
+            state: parking_lot::Mutex::new(TerminalOutboundQueueState {
+                queue: VecDeque::new(),
+                pending_bytes: 0,
+                max_bytes,
+                trimmed_terminals: HashSet::new(),
+                closed: false,
+            }),
+            subscribed,
+            notify: Notify::new(),
+        })
+    }
+
+    fn evict_oldest_data_for(&self, st: &mut TerminalOutboundQueueState, tid: &str, need: usize) {
+        if st.pending_bytes.saturating_add(need) <= st.max_bytes {
+            return;
+        }
+        let mut removed_any = false;
+        let mut kept = VecDeque::with_capacity(st.queue.len());
+        let mut remaining_bytes = 0usize;
+        while let Some(ev) = st.queue.pop_front() {
+            match ev {
+                TerminalOutboundEvent::Data {
+                    terminal_id,
+                    ref data,
+                    ..
+                } if terminal_id == tid && st.pending_bytes.saturating_add(need) > st.max_bytes => {
+                    st.pending_bytes = st.pending_bytes.saturating_sub(data.len());
+                    removed_any = true;
+                }
+                other => {
+                    if let TerminalOutboundEvent::Data { ref data, .. } = other {
+                        remaining_bytes = remaining_bytes.saturating_add(data.len());
+                    }
+                    kept.push_back(other);
+                }
+            }
+        }
+        st.queue = kept;
+        st.pending_bytes = remaining_bytes;
+        if removed_any {
+            st.trimmed_terminals.insert(tid.to_owned());
+        }
+    }
+
+    fn push(&self, event: TerminalOutboundEvent) {
+        let tid = event_terminal_id(&event);
+        if !self.subscribed.lock().contains(tid) {
+            return;
+        }
+        {
+            let mut st = self.state.lock();
+            if st.closed {
+                return;
+            }
+            match event {
+                TerminalOutboundEvent::Data {
+                    terminal_id,
+                    mut data,
+                    mut replay,
+                    seq,
+                } => {
+                    if data.len() > st.max_bytes {
+                        data = utf8_tail_within_bytes(&data, st.max_bytes).to_owned();
+                        st.trimmed_terminals.insert(terminal_id.clone());
+                    }
+                    self.evict_oldest_data_for(&mut st, &terminal_id, data.len());
+                    // If other terminals still fill the budget after evicting all of this
+                    // terminal's queued data, keep only its tail bytes rather than disconnecting.
+                    if st.pending_bytes.saturating_add(data.len()) > st.max_bytes {
+                        st.trimmed_terminals.insert(terminal_id.clone());
+                        let room = st.max_bytes.saturating_sub(st.pending_bytes);
+                        if room == 0 {
+                            self.notify.notify_one();
+                            return;
+                        }
+                        data = utf8_tail_within_bytes(&data, room).to_owned();
+                    }
+                    if st.trimmed_terminals.contains(&terminal_id) {
+                        replay = Some(true);
+                    }
+                    let next_bytes = st.pending_bytes.saturating_add(data.len());
+                    if let Some(TerminalOutboundEvent::Data {
+                        terminal_id: prev_id,
+                        data: prev_data,
+                        replay: prev_replay,
+                        seq: prev_seq,
+                    }) = st.queue.back_mut()
+                        && prev_id == &terminal_id
+                        && prev_replay == &replay
+                    {
+                        prev_data.push_str(&data);
+                        *prev_seq = seq;
+                        st.pending_bytes = next_bytes;
+                    } else {
+                        st.pending_bytes = next_bytes;
+                        st.queue.push_back(TerminalOutboundEvent::Data {
+                            terminal_id,
+                            data,
+                            replay,
+                            seq,
+                        });
+                    }
+                }
+                control => {
+                    st.queue.push_back(control);
+                }
+            }
+        }
+        self.notify.notify_one();
+    }
+
+    fn close(&self) {
+        self.state.lock().closed = true;
+        self.notify.notify_one();
+    }
+
+    async fn recv(&self) -> TerminalQueueRecv {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut st = self.state.lock();
+                if let Some(mut ev) = st.queue.pop_front() {
+                    if let TerminalOutboundEvent::Data {
+                        ref terminal_id,
+                        ref mut data,
+                        ref mut replay,
+                        ..
+                    } = ev
+                    {
+                        st.pending_bytes = st.pending_bytes.saturating_sub(data.len());
+                        if st.trimmed_terminals.remove(terminal_id) {
+                            *replay = Some(true);
+                            if !data.starts_with(TERMINAL_TRIM_RESET) {
+                                data.insert_str(0, TERMINAL_TRIM_RESET);
+                            }
+                        }
+                    }
+                    return TerminalQueueRecv::Event(ev);
+                }
+                if st.closed {
+                    return TerminalQueueRecv::Closed;
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+struct TerminalOutboundRxGuard(Arc<TerminalOutboundQueue>);
+
+impl Drop for TerminalOutboundRxGuard {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
 struct SocketSinkForwarder {
-    tx: mpsc::UnboundedSender<TerminalOutboundEvent>,
+    tx: Arc<TerminalOutboundQueue>,
 }
 
 impl TerminalEventSink for SocketSinkForwarder {
     fn on_terminal_event(&self, event: TerminalOutboundEvent) {
-        lody_telemetry::ResultObserveExt::log_trace_if_err(
-            self.tx.send(event),
-            "terminal.outbound_event_send",
-        );
+        self.tx.push(event);
     }
 }
 
 #[derive(Default)]
 struct ConnectionReplayState {
-    subscribed: HashSet<String>,
+    subscribed: Arc<parking_lot::Mutex<HashSet<String>>>,
     replaying: HashSet<String>,
     replay_buffers: HashMap<String, Vec<Value>>,
 }
@@ -393,7 +717,7 @@ async fn handle_client_message<W: AsyncWriteExt + Unpin>(
                 )
                 .await;
             }
-            state.subscribed.insert(terminal_id.clone());
+            state.subscribed.lock().insert(terminal_id.clone());
             state.replaying.insert(terminal_id.clone());
             state.replay_buffers.insert(terminal_id.clone(), Vec::new());
 
@@ -447,7 +771,7 @@ async fn handle_client_message<W: AsyncWriteExt + Unpin>(
                                 return false;
                             }
                             if is_exit {
-                                state.subscribed.remove(&terminal_id);
+                                state.subscribed.lock().remove(&terminal_id);
                             }
                         }
                     }
@@ -456,7 +780,7 @@ async fn handle_client_message<W: AsyncWriteExt + Unpin>(
                 Ok(Err(err)) => {
                     state.replaying.remove(&terminal_id);
                     state.replay_buffers.remove(&terminal_id);
-                    state.subscribed.remove(&terminal_id);
+                    state.subscribed.lock().remove(&terminal_id);
                     let (code, message) = classify_terminal_error(&err);
                     write_ndjson_frame(
                         writer,
@@ -472,7 +796,7 @@ async fn handle_client_message<W: AsyncWriteExt + Unpin>(
                 _ => {
                     state.replaying.remove(&terminal_id);
                     state.replay_buffers.remove(&terminal_id);
-                    state.subscribed.remove(&terminal_id);
+                    state.subscribed.lock().remove(&terminal_id);
                     write_ndjson_frame(
                         writer,
                         &build_error_frame(
@@ -620,11 +944,20 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let sink_id = NEXT_TERMINAL_SINK_ID.fetch_add(1, Ordering::SeqCst);
-    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<TerminalOutboundEvent>();
-    service.register_terminal_sink(sink_id, Arc::new(SocketSinkForwarder { tx: ev_tx }));
+    let mut state = ConnectionReplayState::default();
+    let ev_queue = TerminalOutboundQueue::new(
+        MAX_TERMINAL_OUTBOUND_QUEUE_BYTES,
+        Arc::clone(&state.subscribed),
+    );
+    let _ev_guard = TerminalOutboundRxGuard(Arc::clone(&ev_queue));
+    service.register_terminal_sink(
+        sink_id,
+        Arc::new(SocketSinkForwarder {
+            tx: Arc::clone(&ev_queue),
+        }),
+    );
 
     let (mut reader, mut writer) = tokio::io::split(stream);
-    let mut state = ConnectionReplayState::default();
     let mut read_buf = [0u8; 4096];
     let mut utf8_pending = Vec::with_capacity(4);
     let mut line_buffer = String::new();
@@ -632,10 +965,13 @@ where
     loop {
         tokio::select! {
             biased;
-            maybe_ev = ev_rx.recv() => {
-                let Some(ev) = maybe_ev else { break };
+            recv = ev_queue.recv() => {
+                let ev = match recv {
+                    TerminalQueueRecv::Event(ev) => ev,
+                    TerminalQueueRecv::Closed => break,
+                };
                 let tid = event_terminal_id(&ev).to_string();
-                if !state.subscribed.contains(&tid) {
+                if !state.subscribed.lock().contains(&tid) {
                     continue;
                 }
                 let frame = outbound_event_to_json(&ev);
@@ -648,7 +984,7 @@ where
                     break;
                 }
                 if is_exit {
-                    state.subscribed.remove(&tid);
+                    state.subscribed.lock().remove(&tid);
                 }
             }
             read_res = reader.read(&mut read_buf) => {
@@ -793,52 +1129,55 @@ pub(crate) async fn start_local_terminal_server_in_home(
             .uid();
 
         let sock_for_cleanup = socket_path.clone();
-        let task = tokio::spawn(async move {
-            let tracker = TaskTracker::new();
+        let task = lody_task_scope::spawn_tracked_named(
+            "entry.terminal_uds_listener",
+            async move {
+                let tracker = TaskTracker::new();
 
-            loop {
-                tokio::select! {
-                    _ = shutdown.cancelled() => {
-                        break;
-                    }
-                    accept_res = listener.accept() => {
-                        let Ok((stream, _)) = accept_res else { continue };
-                        match stream.peer_cred() {
-                            Ok(cred) if cred.uid() == owner_uid => {}
-                            Ok(cred) => {
-                                lody_telemetry::tracing::warn!(
-                                    peer_uid = cred.uid(),
-                                    owner_uid,
-                                    "rejected terminal UDS connection from foreign UID"
-                                );
-                                continue;
-                            }
-                            Err(err) => {
-                                lody_telemetry::tracing::debug!(
-                                    error = %err,
-                                    "terminal peer_cred failed; closing connection"
-                                );
-                                continue;
-                            }
+                loop {
+                    tokio::select! {
+                        _ = shutdown.cancelled() => {
+                            break;
                         }
-                        let svc = Arc::clone(&service);
-                        let conn_cancel = shutdown.clone();
-                        drop(tracker.spawn(async move {
-                            conn_cancel
-                                .run_until_cancelled(run_single_terminal_connection(stream, svc))
-                                .await;
-                        }));
+                        accept_res = listener.accept() => {
+                            let Ok((stream, _)) = accept_res else { continue };
+                            match stream.peer_cred() {
+                                Ok(cred) if cred.uid() == owner_uid => {}
+                                Ok(cred) => {
+                                    lody_telemetry::tracing::warn!(
+                                        peer_uid = cred.uid(),
+                                        owner_uid,
+                                        "rejected terminal UDS connection from foreign UID"
+                                    );
+                                    continue;
+                                }
+                                Err(err) => {
+                                    lody_telemetry::tracing::debug!(
+                                        error = %err,
+                                        "terminal peer_cred failed; closing connection"
+                                    );
+                                    continue;
+                                }
+                            }
+                            let svc = Arc::clone(&service);
+                            let conn_cancel = shutdown.clone();
+                            drop(tracker.spawn(async move {
+                                conn_cancel
+                                    .run_until_cancelled(run_single_terminal_connection(stream, svc))
+                                    .await;
+                            }));
+                        }
                     }
                 }
-            }
 
-            tracker.close();
-            drop(tokio::time::timeout(std::time::Duration::from_secs(2), tracker.wait()).await);
-            lody_telemetry::ResultObserveExt::log_trace_if_err(
-                fs::remove_file(&sock_for_cleanup),
-                "terminal.remove_socket_on_shutdown",
-            );
-        });
+                tracker.close();
+                drop(tokio::time::timeout(std::time::Duration::from_secs(2), tracker.wait()).await);
+                lody_telemetry::ResultObserveExt::log_trace_if_err(
+                    fs::remove_file(&sock_for_cleanup),
+                    "terminal.remove_socket_on_shutdown",
+                );
+            },
+        );
 
         Ok((socket_path, task))
     }
@@ -850,30 +1189,33 @@ pub(crate) async fn start_local_terminal_server_in_home(
             PortError::from_source(PortErrorKind::Unavailable, "bind terminal named pipe", e)
         })?;
 
-        let task = tokio::spawn(async move {
-            let tracker = TaskTracker::new();
+        let task = lody_task_scope::spawn_tracked_named(
+            "entry.terminal_pipe_listener",
+            async move {
+                let tracker = TaskTracker::new();
 
-            loop {
-                tokio::select! {
-                    _ = shutdown.cancelled() => {
-                        break;
-                    }
-                    accept_res = listener.accept_stream() => {
-                        let Ok(stream) = accept_res else { continue };
-                        let svc = Arc::clone(&service);
-                        let conn_cancel = shutdown.clone();
-                        drop(tracker.spawn(async move {
-                            conn_cancel
-                                .run_until_cancelled(run_single_terminal_connection(stream, svc))
-                                .await;
-                        }));
+                loop {
+                    tokio::select! {
+                        _ = shutdown.cancelled() => {
+                            break;
+                        }
+                        accept_res = listener.accept_stream() => {
+                            let Ok(stream) = accept_res else { continue };
+                            let svc = Arc::clone(&service);
+                            let conn_cancel = shutdown.clone();
+                            drop(tracker.spawn(async move {
+                                conn_cancel
+                                    .run_until_cancelled(run_single_terminal_connection(stream, svc))
+                                    .await;
+                            }));
+                        }
                     }
                 }
-            }
 
-            tracker.close();
-            drop(tokio::time::timeout(std::time::Duration::from_secs(2), tracker.wait()).await);
-        });
+                tracker.close();
+                drop(tokio::time::timeout(std::time::Duration::from_secs(2), tracker.wait()).await);
+            },
+        );
 
         Ok((socket_path, task))
     }
@@ -1065,5 +1407,195 @@ mod tests {
             .expect("fit t.sock inside existing run dir");
             assert_eq!(sock_mid, mid_data_dir.join("run").join("t.sock"));
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn terminal_outbound_queue_coalesces_filters_unsubscribed_and_keeps_tail_on_10mb_burst() {
+        let subscribed = Arc::new(parking_lot::Mutex::new(HashSet::from([
+            "t1".to_owned(),
+            "t2".to_owned(),
+        ])));
+        let q = TerminalOutboundQueue::new(1024, Arc::clone(&subscribed));
+
+        // Unsubscribed terminal output must not enter the queue or consume budget.
+        q.push(TerminalOutboundEvent::Data {
+            terminal_id: "unsubscribed".into(),
+            data: "X".repeat(2048),
+            replay: None,
+            seq: 1,
+        });
+        assert_eq!(q.state.lock().pending_bytes, 0);
+
+        // Coalescing preserves sequence and control ordering.
+        q.push(TerminalOutboundEvent::Data {
+            terminal_id: "t1".into(),
+            data: "abc".into(),
+            replay: None,
+            seq: 1,
+        });
+        q.push(TerminalOutboundEvent::Data {
+            terminal_id: "t1".into(),
+            data: "def".into(),
+            replay: None,
+            seq: 2,
+        });
+        q.push(TerminalOutboundEvent::Title {
+            terminal_id: "t1".into(),
+            title: "sh".into(),
+        });
+        q.push(TerminalOutboundEvent::Data {
+            terminal_id: "t2".into(),
+            data: "keep-t2".into(),
+            replay: None,
+            seq: 1,
+        });
+
+        match q.recv().await {
+            TerminalQueueRecv::Event(TerminalOutboundEvent::Data { data, seq, .. }) => {
+                assert_eq!(data, "abcdef");
+                assert_eq!(seq, 2);
+            }
+            other => assert!(
+                matches!(
+                    other,
+                    TerminalQueueRecv::Event(TerminalOutboundEvent::Data { .. })
+                ),
+                "expected coalesced data event"
+            ),
+        }
+        assert!(matches!(
+            q.recv().await,
+            TerminalQueueRecv::Event(TerminalOutboundEvent::Title { .. })
+        ));
+
+        // Simulate >10 MB burst on t1 while reader has not drained yet.
+        let chunk = "A".repeat(64 * 1024);
+        for seq in 10..175 {
+            q.push(TerminalOutboundEvent::Data {
+                terminal_id: "t1".into(),
+                data: chunk.clone(),
+                replay: None,
+                seq,
+            });
+        }
+        q.push(TerminalOutboundEvent::Data {
+            terminal_id: "t1".into(),
+            data: "TAIL-SENTINEL".into(),
+            replay: None,
+            seq: 175,
+        });
+        q.push(TerminalOutboundEvent::Exit {
+            terminal_id: "t1".into(),
+            exit_code: 0,
+            signal: None,
+        });
+        assert!(q.state.lock().pending_bytes <= 1024);
+
+        let mut saw_t2 = false;
+        let mut saw_tail_replay = false;
+        let mut saw_exit = false;
+        q.close();
+        while let TerminalQueueRecv::Event(ev) = q.recv().await {
+            match ev {
+                TerminalOutboundEvent::Data {
+                    terminal_id,
+                    data,
+                    replay,
+                    ..
+                } if terminal_id == "t2" => {
+                    assert_eq!(data, "keep-t2");
+                    saw_t2 = true;
+                }
+                TerminalOutboundEvent::Data {
+                    terminal_id,
+                    data,
+                    replay,
+                    ..
+                } if terminal_id == "t1" && data.ends_with("TAIL-SENTINEL") => {
+                    assert_eq!(replay, Some(true));
+                    assert!(
+                        data.starts_with(TERMINAL_TRIM_RESET),
+                        "trimmed replay frame must prepend terminal reset"
+                    );
+                    saw_tail_replay = true;
+                }
+                TerminalOutboundEvent::Exit { terminal_id, .. } if terminal_id == "t1" => {
+                    saw_exit = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_t2, "other terminal output must not be evicted");
+        assert!(
+            saw_tail_replay,
+            "tail sentinel must be delivered with replay=true"
+        );
+        assert!(saw_exit, "exit event must be preserved");
+    }
+
+    #[test]
+    fn terminal_trim_starts_at_safe_escape_boundary_and_subsequent_output_is_clean() {
+        // Mid-CSI sequence: cutting inside `\x1b[38;5;196m` must skip to `ok`.
+        let csi = "prefix-\u{001b}[38;5;196mok";
+        assert_eq!(utf8_tail_within_bytes(csi, 8), "ok");
+
+        // Mid-OSC sequence terminated by BEL.
+        let osc = "p\u{001b}]0;title-text\u{0007}after";
+        assert_eq!(utf8_tail_within_bytes(osc, 12), "after");
+
+        // Mid-DCS sequence terminated by ST.
+        let dcs = "p\u{001b}Ppayload\u{001b}\\done";
+        assert_eq!(utf8_tail_within_bytes(dcs, 10), "done");
+
+        // Mid-UTF-8 multibyte character.
+        assert_eq!(utf8_tail_within_bytes("aé", 1), "");
+        assert_eq!(utf8_tail_within_bytes("abé", 2), "é");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let subscribed = Arc::new(parking_lot::Mutex::new(HashSet::from(["t1".to_string()])));
+            let q = TerminalOutboundQueue::new(14, subscribed);
+
+            // Push an oversized chunk whose cut lands inside `\x1b[38;5;196m` (64 + 11 + 7 - 14 = 68).
+            let burst = format!("{}\u{001b}[38;5;196mTAIL-OK", "X".repeat(64));
+            q.push(TerminalOutboundEvent::Data {
+                terminal_id: "t1".into(),
+                data: burst,
+                replay: None,
+                seq: 1,
+            });
+            let first = q.recv().await;
+            assert!(matches!(
+                &first,
+                TerminalQueueRecv::Event(TerminalOutboundEvent::Data { .. })
+            ));
+            if let TerminalQueueRecv::Event(TerminalOutboundEvent::Data { data, replay, .. }) =
+                first
+            {
+                assert_eq!(replay, Some(true));
+                assert_eq!(data, format!("{TERMINAL_TRIM_RESET}TAIL-OK"));
+            }
+
+            // Follow-up normal output must arrive without replay flag or reset prefix.
+            q.push(TerminalOutboundEvent::Data {
+                terminal_id: "t1".into(),
+                data: "NEXT-NORMAL\r\n".into(),
+                replay: None,
+                seq: 2,
+            });
+            let second = q.recv().await;
+            assert!(matches!(
+                &second,
+                TerminalQueueRecv::Event(TerminalOutboundEvent::Data { .. })
+            ));
+            if let TerminalQueueRecv::Event(TerminalOutboundEvent::Data { data, replay, .. }) =
+                second
+            {
+                assert_eq!(replay, None);
+                assert_eq!(data, "NEXT-NORMAL\r\n");
+            }
+        });
     }
 }

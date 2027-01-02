@@ -632,14 +632,15 @@ async fn run_watcher_connection(
     mut cmd_rx: mpsc::UnboundedReceiver<WatcherCmd>,
 ) {
     let (client_stream, server_stream) = tokio::io::duplex(IN_PROCESS_DUPLEX_BUF_BYTES);
-    let server_task = tokio::spawn(async move {
-        lody_telemetry::ResultObserveExt::log_debug_if_err(
-            engine
-                .serve_stream_with_limit(server_stream, IN_PROCESS_MAX_FRAME_BYTES)
-                .await,
-            "engine.flock_sync_watcher_stream",
-        );
-    });
+    let server_task =
+        lody_task_scope::spawn_tracked_named("engine.flock_sync_watcher_stream", async move {
+            lody_telemetry::ResultObserveExt::log_debug_if_err(
+                engine
+                    .serve_stream_with_limit(server_stream, IN_PROCESS_MAX_FRAME_BYTES)
+                    .await,
+                "engine.flock_sync_watcher_stream",
+            );
+        });
 
     let (mut read, mut write) = tokio::io::split(client_stream);
     let mut next_req_id = 1_u64;

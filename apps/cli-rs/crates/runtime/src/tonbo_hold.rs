@@ -876,6 +876,7 @@ async fn send_unix_http_request(
 mod runtime_tests;
 
 #[cfg(test)]
+#[expect(clippy::disallowed_methods, reason = "test helper task")]
 pub(crate) mod test_support {
     use super::*;
     use lody_ports::{EpochMs, MonotonicMs};

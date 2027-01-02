@@ -783,6 +783,7 @@ pub(super) fn inline_copy(image: &TodayImageRef, bytes: &[u8]) -> Option<(String
 }
 
 #[cfg(test)]
+#[expect(clippy::disallowed_methods, reason = "test helper task")]
 mod tests {
     use super::*;
 

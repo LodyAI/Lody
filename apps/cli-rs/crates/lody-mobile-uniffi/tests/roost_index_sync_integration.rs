@@ -9,6 +9,7 @@
 //!   and reporting `billableTurnCount: None` while `hasMore: true`.
 //! - `MobileLodyClient::set_workspace_read_only_for` per-workspace isolation and `start()` replay.
 
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 mod support;
 
 use std::collections::BTreeMap;

@@ -198,8 +198,14 @@ impl ScriptShell {
             return Err(failed("missing pipes"));
         };
         let (tx, output) = mpsc::channel(64);
-        tokio::spawn(forward(Stream::Out, stdout, tx.clone()));
-        tokio::spawn(forward(Stream::Err, stderr, tx));
+        lody_task_scope::spawn_named(
+            "runtime.worktree_script_stdout",
+            forward(Stream::Out, stdout, tx.clone()),
+        );
+        lody_task_scope::spawn_named(
+            "runtime.worktree_script_stderr",
+            forward(Stream::Err, stderr, tx),
+        );
         Ok(Self {
             pid: child.id(),
             child,
@@ -488,7 +494,7 @@ impl ScriptHistory {
         let id = format!("worktree-script-{phase}-{}", uuid::Uuid::new_v4());
         let (latest, mut updates) = watch::channel(Value::Null);
         let finished = CancellationToken::new();
-        let writer = tokio::spawn({
+        let writer = lody_task_scope::spawn_tracked_named("runtime.worktree_script_writer", {
             let sink = sink.clone();
             let before_turn_id = script.before_turn_id.map(str::to_owned);
             let finished = finished.clone();

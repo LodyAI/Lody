@@ -139,6 +139,7 @@ impl SimWorld {
 }
 
 #[cfg(test)]
+#[expect(clippy::disallowed_methods, reason = "test helper task")]
 mod tests {
     use super::*;
     use lody_client::ClientE2eeEngine;

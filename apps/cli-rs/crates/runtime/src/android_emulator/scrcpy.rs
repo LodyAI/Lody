@@ -147,13 +147,23 @@ pub async fn ensure_scrcpy_server(data_dir: &Path, runtime_base_url: &str) -> Po
     let installed = root.join("server");
     let binary = installed.join("scrcpy-server");
     if binary.is_file() {
-        let bytes = fs::read(&binary).map_err(|_| {
+        let verify_path = binary.clone();
+        tokio::task::spawn_blocking(move || {
+            let bytes = fs::read(&verify_path).map_err(|_| {
+                PortError::new(
+                    PortErrorKind::Unavailable,
+                    "scrcpy server integrity check failed",
+                )
+            })?;
+            verify_scrcpy_bytes(&bytes)
+        })
+        .await
+        .map_err(|e| {
             PortError::new(
-                PortErrorKind::Unavailable,
-                "scrcpy server integrity check failed",
+                PortErrorKind::Internal,
+                format!("scrcpy integrity check join failed: {e}"),
             )
-        })?;
-        verify_scrcpy_bytes(&bytes)?;
+        })??;
         return Ok(binary);
     }
 
@@ -378,13 +388,23 @@ impl ScrcpySession {
         serial: String,
         quality: AndroidQuality,
     ) -> PortResult<Arc<Self>> {
-        let bytes = fs::read(scrcpy_jar).map_err(|_| {
+        let verify_path = scrcpy_jar.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let bytes = fs::read(&verify_path).map_err(|_| {
+                PortError::new(
+                    PortErrorKind::Unavailable,
+                    "scrcpy server integrity check failed",
+                )
+            })?;
+            verify_scrcpy_bytes(&bytes)
+        })
+        .await
+        .map_err(|e| {
             PortError::new(
-                PortErrorKind::Unavailable,
-                "scrcpy server integrity check failed",
+                PortErrorKind::Internal,
+                format!("scrcpy integrity check join failed: {e}"),
             )
-        })?;
-        verify_scrcpy_bytes(&bytes)?;
+        })??;
 
         // Ensure adb server is running and push the verified scrcpy-server jar to /data/local/tmp.
         let jar_str = scrcpy_jar.to_str().ok_or_else(|| {
@@ -468,7 +488,7 @@ impl ScrcpySession {
 
         // Drain server shell stdout until cancelled.
         let c_srv = cancel.clone();
-        tokio::spawn(async move {
+        lody_task_scope::spawn_named("runtime.scrcpy_server_stdout", async move {
             let mut buf = [0u8; 1024];
             loop {
                 tokio::select! {
@@ -488,7 +508,7 @@ impl ScrcpySession {
 
         // Drain device->client control socket messages so TCP window never stalls.
         let c_ctrl = cancel.clone();
-        tokio::spawn(async move {
+        lody_task_scope::spawn_named("runtime.scrcpy_ctrl_drain", async move {
             let mut buf = [0u8; 1024];
             loop {
                 tokio::select! {
@@ -504,7 +524,7 @@ impl ScrcpySession {
 
         // Video pump task: reads framed scrcpy 3.3.3 Annex-B packets and converts to avcC/AVCC.
         let c_vid = cancel.clone();
-        tokio::spawn(async move {
+        lody_task_scope::spawn_named("runtime.scrcpy_video_pump", async move {
             let mut pkt_hdr = [0u8; 12];
             loop {
                 let read_hdr = tokio::select! {

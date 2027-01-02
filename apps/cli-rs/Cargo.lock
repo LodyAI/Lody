@@ -2486,6 +2486,7 @@ dependencies = [
  "lody-runtime",
  "lody-sandbox",
  "lody-sqlite",
+ "lody-task-scope",
  "lody-telemetry",
  "lody-win-pipe-acl",
  "lody-worktree",
@@ -2513,6 +2514,7 @@ dependencies = [
  "fd-lock",
  "hex",
  "lody-ports",
+ "lody-task-scope",
  "lody-telemetry",
  "lody-win-pipe-acl",
  "parking_lot",
@@ -2576,6 +2578,7 @@ dependencies = [
  "lody-runtime",
  "lody-sandbox",
  "lody-sqlite",
+ "lody-task-scope",
  "lody-telemetry",
  "lody-win-pipe-acl",
  "lody-worktree",
@@ -2633,6 +2636,7 @@ dependencies = [
  "hyper-util",
  "lody-core",
  "lody-ports",
+ "lody-task-scope",
  "lody-telemetry",
  "loro",
  "loro-e2ee",
@@ -2666,6 +2670,7 @@ dependencies = [
  "lody-core",
  "lody-mobile-projection",
  "lody-ports",
+ "lody-task-scope",
  "lody-telemetry",
  "loro",
  "loro-e2ee",
@@ -2759,6 +2764,7 @@ dependencies = [
  "flock-rs",
  "hex",
  "lody-ports",
+ "lody-task-scope",
  "lody-telemetry",
  "loro",
  "loro-json-patch",
@@ -2789,6 +2795,7 @@ dependencies = [
  "lody-app",
  "lody-env",
  "lody-ports",
+ "lody-task-scope",
  "lody-telemetry",
  "lody-win-pipe-acl",
  "lody-wire",
@@ -2927,6 +2934,7 @@ dependencies = [
  "lody-kernel",
  "lody-ports",
  "lody-sqlite",
+ "lody-task-scope",
  "lody-telemetry",
  "lody-worktree",
  "loro",
@@ -3021,6 +3029,16 @@ dependencies = [
  "sha2 0.11.1",
  "tempfile",
  "uuid",
+]
+
+[[package]]
+name = "lody-task-scope"
+version = "0.1.0"
+dependencies = [
+ "lody-telemetry",
+ "tokio",
+ "tokio-util",
+ "tracing-subscriber",
 ]
 
 [[package]]

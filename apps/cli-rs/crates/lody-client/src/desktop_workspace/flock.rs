@@ -745,7 +745,7 @@ impl DesktopWindow {
             res = obs.ready() => res.map_err(map_client_err)?,
         }
         let weak_win = Arc::downgrade(self);
-        drop(tokio::spawn(async move {
+        lody_task_scope::spawn_named("desktop_workspace.pin_sections_watch", async move {
             let mut delivered_first = false;
             loop {
                 tokio::select! {
@@ -781,7 +781,7 @@ impl DesktopWindow {
                     }
                 }
             }
-        }));
+        });
         Ok(())
     }
 }

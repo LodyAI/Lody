@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 use super::*;
 use crate::rpc::roost_access::{
     RoostReadSync, find_latest_roost_user_turn, find_roost_turn_by_id, read_full_roost_history,

@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 #![allow(dead_code)]
 
 //! Unified loopback HTTP mock server for `lody-app-server` unit tests.

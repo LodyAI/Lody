@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 use super::*;
 use crate::support::StaticBackend;
 use crate::support::UserOneControlPlane;

@@ -1019,95 +1019,96 @@ pub(crate) async fn run_cancellable_prepare_agent_spawn(
     let log_sid = args.identity.session_id.clone();
     let log_tid = args.turn_id.clone();
     let log_gen = args.generation.0;
-    let mut spawn_task = tokio::spawn(async move {
-        let spawn_res = spawn_or_resume_acp_agent(
-            WarmAgentSpawnRequest {
-                deps: &args.deps,
-                mcp_endpoint: &args.mcp_endpoint,
-                mcp_stdio_mount_builder: args.mcp_stdio_mount_builder.as_ref(),
-                warm_agent_seq: &args.warm_agent_seq,
-                shutdown_token: &args.shutdown_token,
-                workspace_id: &args.workspace_id,
-                identity: &args.identity,
-                cfg: &args.cfg,
-                managed_profile: args.managed_profile.as_ref(),
-                cwd: &args.cwd,
-                fingerprint: &args.fingerprint,
-                external_mcp_mounts: &args.external_mcp_mounts,
-                mcp_relay_leases: args.mcp_relay_leases,
-                mcp_selection_digest: &args.mcp_selection_digest,
-                gitlab_config_entries: &args.gitlab_config_entries,
-                git_identity_patch: &args.git_identity_patch,
-                github_cred_launch: args.github_cred_launch.as_ref(),
-                credential_owner_user_id: args
-                    .github_cred_launch
-                    .as_ref()
-                    .and_then(|g| g.bound_owner_user_id.as_deref()),
-                resume_session_id: resume_owned.as_deref(),
-                session_config: args.session_config.clone(),
-                generation: args.generation,
-                slot: &args.slot,
-            },
-            &args.data_plane,
-            &args.sink,
-            &args.meta,
-            &args.turn_id,
-            &now_iso,
-            args.switching_agent,
-            args.history_sync_timeout,
-            args.degraded_retry_delay,
-            &turn_cancel_child,
-        )
-        .await;
-        if let Ok(ref outcome) = spawn_res
-            && let Some(observed) = outcome.startup_health.publishable_capabilities().cloned()
-        {
-            lody_telemetry::tracing::debug!(
-                workspace_id = %args.workspace_id.0,
-                session_id = %args.identity.session_id,
-                turn_id = %args.turn_id,
-                generation = args.generation.0,
-                step = "write_live_acp_capabilities_start",
-                "turn_dispatch_step"
-            );
-            let write_deps = Arc::clone(&args.deps);
-            let write_dp = Arc::clone(&args.data_plane);
-            let write_ws = args.workspace_id.clone();
-            let write_cfg = args.cfg.clone();
-            let updated = tokio::task::spawn_blocking(move || {
-                crate::acp_helpers::write_live_acp_capabilities_if_missing(
-                    &write_deps,
-                    write_dp.as_ref(),
-                    &write_ws,
-                    &write_cfg,
-                    observed,
-                )
-            })
-            .await
-            .unwrap_or(false);
-            if updated && let Some(push_sink) = args.push_sink {
-                push_sink.notify_room_updated(
-                    &args.workspace_id.0,
-                    DataPlaneRoom::FlockDoc {
-                        flock_doc_id: format!(
-                            "{}:mf:{}",
-                            args.workspace_id.0, args.deps.machine_id.0
-                        ),
-                    },
+    let mut spawn_task =
+        lody_task_scope::spawn_tracked_named("runtime.acp_spawn_or_resume", async move {
+            let spawn_res = spawn_or_resume_acp_agent(
+                WarmAgentSpawnRequest {
+                    deps: &args.deps,
+                    mcp_endpoint: &args.mcp_endpoint,
+                    mcp_stdio_mount_builder: args.mcp_stdio_mount_builder.as_ref(),
+                    warm_agent_seq: &args.warm_agent_seq,
+                    shutdown_token: &args.shutdown_token,
+                    workspace_id: &args.workspace_id,
+                    identity: &args.identity,
+                    cfg: &args.cfg,
+                    managed_profile: args.managed_profile.as_ref(),
+                    cwd: &args.cwd,
+                    fingerprint: &args.fingerprint,
+                    external_mcp_mounts: &args.external_mcp_mounts,
+                    mcp_relay_leases: args.mcp_relay_leases,
+                    mcp_selection_digest: &args.mcp_selection_digest,
+                    gitlab_config_entries: &args.gitlab_config_entries,
+                    git_identity_patch: &args.git_identity_patch,
+                    github_cred_launch: args.github_cred_launch.as_ref(),
+                    credential_owner_user_id: args
+                        .github_cred_launch
+                        .as_ref()
+                        .and_then(|g| g.bound_owner_user_id.as_deref()),
+                    resume_session_id: resume_owned.as_deref(),
+                    session_config: args.session_config.clone(),
+                    generation: args.generation,
+                    slot: &args.slot,
+                },
+                &args.data_plane,
+                &args.sink,
+                &args.meta,
+                &args.turn_id,
+                &now_iso,
+                args.switching_agent,
+                args.history_sync_timeout,
+                args.degraded_retry_delay,
+                &turn_cancel_child,
+            )
+            .await;
+            if let Ok(ref outcome) = spawn_res
+                && let Some(observed) = outcome.startup_health.publishable_capabilities().cloned()
+            {
+                lody_telemetry::tracing::debug!(
+                    workspace_id = %args.workspace_id.0,
+                    session_id = %args.identity.session_id,
+                    turn_id = %args.turn_id,
+                    generation = args.generation.0,
+                    step = "write_live_acp_capabilities_start",
+                    "turn_dispatch_step"
+                );
+                let write_deps = Arc::clone(&args.deps);
+                let write_dp = Arc::clone(&args.data_plane);
+                let write_ws = args.workspace_id.clone();
+                let write_cfg = args.cfg.clone();
+                let updated = tokio::task::spawn_blocking(move || {
+                    crate::acp_helpers::write_live_acp_capabilities_if_missing(
+                        &write_deps,
+                        write_dp.as_ref(),
+                        &write_ws,
+                        &write_cfg,
+                        observed,
+                    )
+                })
+                .await
+                .unwrap_or(false);
+                if updated && let Some(push_sink) = args.push_sink {
+                    push_sink.notify_room_updated(
+                        &args.workspace_id.0,
+                        DataPlaneRoom::FlockDoc {
+                            flock_doc_id: format!(
+                                "{}:mf:{}",
+                                args.workspace_id.0, args.deps.machine_id.0
+                            ),
+                        },
+                    );
+                }
+                lody_telemetry::tracing::debug!(
+                    workspace_id = %args.workspace_id.0,
+                    session_id = %args.identity.session_id,
+                    turn_id = %args.turn_id,
+                    generation = args.generation.0,
+                    updated,
+                    step = "write_live_acp_capabilities_done",
+                    "turn_dispatch_step"
                 );
             }
-            lody_telemetry::tracing::debug!(
-                workspace_id = %args.workspace_id.0,
-                session_id = %args.identity.session_id,
-                turn_id = %args.turn_id,
-                generation = args.generation.0,
-                updated,
-                step = "write_live_acp_capabilities_done",
-                "turn_dispatch_step"
-            );
-        }
-        spawn_res
-    });
+            spawn_res
+        });
 
     tokio::select! {
         biased;
@@ -1163,6 +1164,7 @@ pub(crate) async fn commit_resume_handover_notice(
 }
 
 #[cfg(test)]
+#[expect(clippy::disallowed_methods, reason = "test helper task")]
 mod tests {
     use super::*;
 

@@ -1576,6 +1576,7 @@ fn is_draining_allowed_method(method: &str) -> bool {
 }
 
 #[cfg(test)]
+#[expect(clippy::disallowed_methods, reason = "test helper task")]
 mod tests {
     use super::*;
     use crate::queue::OutboundQueueConfig;

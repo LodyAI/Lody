@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 use super::*;
 #[cfg(feature = "connected")]
 use crate::mock_convex_server::{MockConvexServer, MockHttpResponse};

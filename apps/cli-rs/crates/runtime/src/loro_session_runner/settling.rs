@@ -494,7 +494,7 @@ impl LoroSessionRunner {
             let runner = self.clone();
             let ws = workspace_id.clone();
             let sid = session_id.clone();
-            tokio::spawn(async move {
+            lody_task_scope::spawn_named("runtime.loro_completion_sink", async move {
                 let sink = runner.history_sink_for(&ws, &sid, is_roost);
                 crate::session_history_sink::execute_native_completion_sink(
                     &sink,
@@ -522,7 +522,7 @@ impl LoroSessionRunner {
         let stop_wait = Arc::clone(&stop_notify);
         let runner = self.clone();
         let slot_for_task = Arc::clone(&slot);
-        let join = tokio::spawn(async move {
+        let join = lody_task_scope::spawn_tracked_named("runtime.loro_idle_pump", async move {
             runner
                 .run_idle_pump_loop(
                     workspace_id,

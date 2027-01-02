@@ -39,6 +39,7 @@ lody-runtime.workspace = true
 lody-sandbox.workspace = true
 lody-sqlite.workspace = true
 lody-telemetry.workspace = true
+lody-task-scope.workspace = true
 lody-win-pipe-acl.workspace = true
 lody-worktree.workspace = true
 loro-e2ee.workspace = true

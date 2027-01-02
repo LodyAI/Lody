@@ -78,7 +78,7 @@ impl DesktopWindow {
         let weak_win = Arc::downgrade(self);
         let ws = ws.clone();
         let mut access_rx = self.subscribe_access_changes();
-        drop(tokio::spawn(async move {
+        lody_task_scope::spawn_named("desktop_workspace.docs_history_watch", async move {
             let _handle = handle;
             loop {
                 tokio::select! {
@@ -120,7 +120,7 @@ impl DesktopWindow {
                     }
                 }
             }
-        }));
+        });
         Ok(())
     }
 }

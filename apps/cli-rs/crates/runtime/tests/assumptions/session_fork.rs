@@ -2,6 +2,7 @@
 //! first turn opens the agent with native `session/fork` at the source turn boundary in
 //! its own worktree, and deleting the opener never removes an opened fork or its worktree.
 
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 use super::*;
 use lody_app::ApplicationService as _;
 use lody_engine::{FlockProjectStore, LoroEngineHub, RepoEngineClient};

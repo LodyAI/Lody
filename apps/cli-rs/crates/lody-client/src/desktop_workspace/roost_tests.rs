@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 use super::*;
 use crate::desktop_workspace::test_support::{
     StubControlBackend, StubHostBridge, spawn_duplex_repo_server, test_server_profile,

@@ -692,10 +692,10 @@ impl SessionUsageCoordinator {
         let backend_owned = Arc::clone(backend_arc);
         let ws_key = workspace_id.0.clone();
         let sid_owned = session_id.to_owned();
-        drop(tokio::spawn(async move {
+        lody_task_scope::spawn_named("runtime.session_usage_drain", async move {
             this.drain_cloud_key(&backend_owned, &ws_key, &sid_owned, &key)
                 .await;
-        }));
+        });
     }
 
     /// Retries any unacknowledged or staged cloud usage reports for `workspace_id`
@@ -981,6 +981,7 @@ fn flush_turn_tokens_blocking(
 }
 
 #[cfg(test)]
+#[expect(clippy::disallowed_methods, reason = "test helper task")]
 mod tests {
     use super::*;
     use lody_ports::{

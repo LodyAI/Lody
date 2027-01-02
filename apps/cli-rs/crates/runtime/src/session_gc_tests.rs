@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 use crate::kernel_action_exec::WarmLoroAgent;
 use crate::loro_session_runner::LoroSessionRunner;
 use crate::session_gc::{

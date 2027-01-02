@@ -692,7 +692,7 @@ impl EncryptedRpcChannel {
         mut readers_closed_rx: Option<tokio::sync::broadcast::Receiver<WorkspaceId>>,
     ) {
         let channel = Arc::clone(self);
-        drop(tokio::spawn(async move {
+        lody_task_scope::spawn_named("desktop_workspace.e2ee_rpc_lifecycle", async move {
             loop {
                 tokio::select! {
                     () = channel.cancel.cancelled() => return,
@@ -761,12 +761,21 @@ impl EncryptedRpcChannel {
                     }
                 }
             }
-        }));
+        });
     }
 
     fn spawn_reader(self: &Arc<Self>, initial_offset: String) {
         let channel = Arc::clone(self);
-        drop(tokio::spawn(async move {
+        lody_task_scope::spawn_named("desktop_workspace.e2ee_rpc_reader", async move {
+            struct ReaderExitGuard(Arc<EncryptedRpcChannel>);
+            impl Drop for ReaderExitGuard {
+                fn drop(&mut self) {
+                    if !self.0.cancel.is_cancelled() {
+                        self.0.kill("e2ee_rpc_closed");
+                    }
+                }
+            }
+            let _exit_guard = ReaderExitGuard(Arc::clone(&channel));
             let res_stream_id = channel.response_stream_id();
             let mut offset = initial_offset;
             let mut rejected: Option<Zeroizing<String>> = None;
@@ -899,7 +908,7 @@ impl EncryptedRpcChannel {
                     }
                 }
             }
-        }));
+        });
     }
 
     async fn append_envelope(

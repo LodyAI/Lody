@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 use super::*;
 use crate::session_sync_recovery::merge_latest_roost_turns_into;
 use std::sync::atomic::AtomicUsize;

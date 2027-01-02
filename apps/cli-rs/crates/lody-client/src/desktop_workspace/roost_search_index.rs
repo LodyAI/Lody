@@ -2091,7 +2091,10 @@ pub(super) async fn kick_background_sync_and_read_status(
             let dir = data_dir.to_owned();
             let ws = workspace_id.to_owned();
             let c = cancel.clone();
-            let join = tokio::spawn(run_background_worker(st, dir, ws, id, c));
+            let join = lody_task_scope::spawn_tracked_named(
+                "desktop_workspace.roost_search_index_worker",
+                run_background_worker(st, dir, ws, id, c),
+            );
             *worker = Some(WorkerHandle { id, cancel, join });
         }
     }

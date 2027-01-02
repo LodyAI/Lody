@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 use super::*;
 use lody_app::ClockPort;
 use lody_kernel::{pull_request_checkpoint_id, workflow_checkpoint_id};

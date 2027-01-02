@@ -2,6 +2,7 @@
 //! one Session's agent and nothing else; an edit replaces the last user message and what
 //! followed it, and the agent continues from the point before that message.
 
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 use super::session_fork::{Fixture, MID};
 use super::*;
 use lody_app::ApplicationService as _;

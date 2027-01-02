@@ -122,6 +122,7 @@ async fn request_retire(registration: &AcpServiceRegistration) -> bool {
 }
 
 #[cfg(test)]
+#[expect(clippy::disallowed_methods, reason = "test helper task")]
 mod tests {
     use super::*;
     use std::fs;

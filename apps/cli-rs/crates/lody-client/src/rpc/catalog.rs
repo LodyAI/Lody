@@ -2719,7 +2719,7 @@ pub(super) async fn handle_agent_provider_auth(
             let machine_id = target.machine_id.clone();
             let agent_type = target.config["agentType"].clone();
             let coord = Arc::clone(&target.coord);
-            tokio::spawn(async move {
+            lody_task_scope::spawn_named("rpc_catalog.remote_machine_rpc", async move {
                 let reply = match rpc.remote_machine_rpc() {
                     Some(port) => match crate::util::random_uuid_v4() {
                         Ok(req) => port

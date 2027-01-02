@@ -24,6 +24,7 @@
 //!    local cache, while a Guest with sticky `WriteDenied` hitting transient GET 503 still returns
 //!    `Unavailable` (never false `Forbidden`).
 
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 mod support;
 
 use std::collections::BTreeMap;

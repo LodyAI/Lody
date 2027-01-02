@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 use super::*;
 use crate::cloud_bridge::CloudSessionRuntime;
 use crate::cloud_bridge::agent_rpc::response_target_for_test;

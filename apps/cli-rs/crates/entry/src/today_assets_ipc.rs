@@ -309,6 +309,7 @@ pub(crate) async fn handle_today_asset_resolve_local(
 }
 
 #[cfg(test)]
+#[expect(clippy::disallowed_methods, reason = "test helper task")]
 #[cfg(unix)]
 mod tests {
     use super::*;

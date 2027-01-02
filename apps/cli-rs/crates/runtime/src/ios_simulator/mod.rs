@@ -847,7 +847,7 @@ impl IosSimulatorManager {
         let data_dir = self.data_dir.clone();
         let runtime_base_url = self.runtime_base_url.clone();
 
-        tokio::spawn(async move {
+        lody_task_scope::spawn_named("runtime.ios_simulator_preview", async move {
             let mut baguette_proc: Option<BaguetteProcess> = None;
             let mut gateway: Option<DevicePreviewGateway> = None;
 
@@ -1100,7 +1100,7 @@ fn spawn_remote_tunnel(
     path: String,
     tunnel_gen: u64,
 ) {
-    tokio::spawn(async move {
+    lody_task_scope::spawn_named("runtime.ios_simulator_tunnel", async move {
         let h_closed = Arc::clone(&handle);
         let on_closed: Box<dyn FnOnce() + Send> = Box::new(move || {
             let mut g = h_closed.inner.lock();

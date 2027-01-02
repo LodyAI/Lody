@@ -431,7 +431,10 @@ impl WorkspaceSessionCoordinator {
         let coord = Arc::clone(self);
         let ns = self.namespace();
         let cancel = self.current_namespace_cancel();
-        let handle = tokio::spawn(run_remote_status_observer(coord, ns, cancel));
+        let handle = lody_task_scope::spawn_tracked_named(
+            "session_sync.remote_status_observer",
+            run_remote_status_observer(coord, ns, cancel),
+        );
         *self.remote_status_task.lock() = Some(handle);
     }
 
@@ -850,21 +853,24 @@ impl WorkspaceSessionCoordinator {
             Decision::DeferMs(wait_ms) => {
                 let coord = Arc::clone(self);
                 let sid = session_id.clone();
-                let handle = tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-                    let still_dirty = {
-                        let mut store = coord.store.lock();
-                        if let Some(st) = store.sessions.get_mut(&sid) {
-                            st.flush_task = None;
-                            st.dirty
-                        } else {
-                            false
+                let handle = lody_task_scope::spawn_tracked_named(
+                    "session_sync.delayed_retry",
+                    async move {
+                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                        let still_dirty = {
+                            let mut store = coord.store.lock();
+                            if let Some(st) = store.sessions.get_mut(&sid) {
+                                st.flush_task = None;
+                                st.dirty
+                            } else {
+                                false
+                            }
+                        };
+                        if still_dirty {
+                            coord.flush_session_now(&sid);
                         }
-                    };
-                    if still_dirty {
-                        coord.flush_session_now(&sid);
-                    }
-                });
+                    },
+                );
                 let mut store = self.store.lock();
                 if let Some(st) = store.sessions.get_mut(session_id) {
                     st.flush_task = Some(handle);
@@ -1717,12 +1723,10 @@ impl WorkspaceSessionCoordinator {
         // 1. Session Doc observer (`session-{sid}`)
         let handle = session_doc(&ns, session_id);
         let events = handle.observe_paths();
-        spawned.push(tokio::spawn(Arc::clone(self).observe_display(
-            session_id.clone(),
-            handle,
-            events,
-            cancel.clone(),
-        )));
+        spawned.push(lody_task_scope::spawn_tracked_named(
+            "session_sync.observe_display",
+            Arc::clone(self).observe_display(session_id.clone(), handle, events, cancel.clone()),
+        ));
 
         // 2. Roost History observer (`{ws}:sh:{sid}`): watermark-based (NEVER drops initial
         // `Observed::Snapshot`, `REQ-SYNC-03`).
@@ -1732,111 +1736,115 @@ impl WorkspaceSessionCoordinator {
         let mut roost_obs = ns
             .roost(session_roost_id(&self.workspace_id, session_id))
             .observe(RoostQuery::Changes, true);
-        spawned.push(tokio::spawn(async move {
-            loop {
-                let next_ev = tokio::select! {
-                    () = roost_cancel.cancelled() => break,
-                    ev = roost_obs.next() => ev,
-                };
-                let Some(ev) = next_ev else {
-                    break;
-                };
-                let observed_cursor = match &ev {
-                    Observed::Snapshot(v) | Observed::Delta(v) => {
-                        json_from_wire_value(WireValue(v.clone()))
-                            .ok()
-                            .as_ref()
-                            .and_then(parse_roost_obs_cursor_value)
-                    }
-                    Observed::Invalidated => None,
-                };
-                let obs_gen = {
-                    let s = roost_coord.store.lock();
-                    if s.workspace_e2ee_halt.is_some() {
-                        None
-                    } else {
-                        s.sessions.get(&roost_sid).and_then(|st| {
-                            if st.e2ee_halted {
-                                return None;
-                            }
-                            let should_apply =
-                                match (observed_cursor, st.last_applied_roost_watermark) {
-                                    (None, _) => true,
-                                    (Some(cur), Some(prev)) => cur > prev || !st.synced,
-                                    (Some(cur), None) => cur > 0 || !st.synced,
-                                };
-                            should_apply.then(|| {
-                                (
-                                    roost_coord.workspace_halt_gen.load(Ordering::Acquire),
-                                    st.halt_gen,
-                                )
-                            })
-                        })
-                    }
-                };
-                let Some((obs_ws_gen, obs_st_gen)) = obs_gen else {
-                    continue;
-                };
-                let empty_set = HashSet::new();
-                match roost_coord
-                    .read_roost_page(
-                        &roost_sid,
-                        None,
-                        DEFAULT_ROOST_WINDOW,
-                        ReadMode::LocalOnly,
-                        &empty_set,
-                        &empty_set,
-                    )
-                    .await
-                {
-                    Ok(page) => {
-                        // The first Roost page can replace or reorder Loro rows.
-                        // Rebuild both inputs locally before projecting mixed history.
-                        if page.non_empty
-                            && roost_coord
-                                .store
-                                .lock()
-                                .sessions
-                                .get(&roost_sid)
-                                .is_some_and(|st| st.display.indexed && st.has_loro_history())
-                        {
-                            drop(roost_coord.refresh_session(&roost_sid, false, true).await);
-                            continue;
-                        }
-                        let applied = {
-                            let mut s = roost_coord.store.lock();
-                            if s.workspace_e2ee_halt.is_none()
-                                && let Some(st) = s.sessions.get_mut(&roost_sid)
-                                && !st.e2ee_halted
-                                && roost_coord.workspace_halt_gen.load(Ordering::Acquire)
-                                    == obs_ws_gen
-                                && st.halt_gen == obs_st_gen
-                                && st.merge_roost_head(page, observed_cursor)
-                            {
-                                let prev_working = st.is_working;
-                                let roost_opts = roost_coord.roost_projection_options_for_state(st);
-                                let next_working = doc_or_roost_is_working_quick(
-                                    st.doc_value.as_ref(),
-                                    &st.roost_turns,
-                                    &roost_opts,
-                                );
-                                Some(prev_working && !next_working)
-                            } else {
-                                None
-                            }
-                        };
-                        if let Some(edge_flip) = applied {
-                            roost_coord.schedule_session_emit(&roost_sid, edge_flip);
-                        }
-                    }
-                    Err(RoostReadError::ReceiveHalted) => {
-                        drop(roost_coord.handle_receive_halted(&roost_sid, true).await);
+        spawned.push(lody_task_scope::spawn_tracked_named(
+            "session_sync.events",
+            async move {
+                loop {
+                    let next_ev = tokio::select! {
+                        () = roost_cancel.cancelled() => break,
+                        ev = roost_obs.next() => ev,
+                    };
+                    let Some(ev) = next_ev else {
                         break;
+                    };
+                    let observed_cursor = match &ev {
+                        Observed::Snapshot(v) | Observed::Delta(v) => {
+                            json_from_wire_value(WireValue(v.clone()))
+                                .ok()
+                                .as_ref()
+                                .and_then(parse_roost_obs_cursor_value)
+                        }
+                        Observed::Invalidated => None,
+                    };
+                    let obs_gen = {
+                        let s = roost_coord.store.lock();
+                        if s.workspace_e2ee_halt.is_some() {
+                            None
+                        } else {
+                            s.sessions.get(&roost_sid).and_then(|st| {
+                                if st.e2ee_halted {
+                                    return None;
+                                }
+                                let should_apply =
+                                    match (observed_cursor, st.last_applied_roost_watermark) {
+                                        (None, _) => true,
+                                        (Some(cur), Some(prev)) => cur > prev || !st.synced,
+                                        (Some(cur), None) => cur > 0 || !st.synced,
+                                    };
+                                should_apply.then(|| {
+                                    (
+                                        roost_coord.workspace_halt_gen.load(Ordering::Acquire),
+                                        st.halt_gen,
+                                    )
+                                })
+                            })
+                        }
+                    };
+                    let Some((obs_ws_gen, obs_st_gen)) = obs_gen else {
+                        continue;
+                    };
+                    let empty_set = HashSet::new();
+                    match roost_coord
+                        .read_roost_page(
+                            &roost_sid,
+                            None,
+                            DEFAULT_ROOST_WINDOW,
+                            ReadMode::LocalOnly,
+                            &empty_set,
+                            &empty_set,
+                        )
+                        .await
+                    {
+                        Ok(page) => {
+                            // The first Roost page can replace or reorder Loro rows.
+                            // Rebuild both inputs locally before projecting mixed history.
+                            if page.non_empty
+                                && roost_coord
+                                    .store
+                                    .lock()
+                                    .sessions
+                                    .get(&roost_sid)
+                                    .is_some_and(|st| st.display.indexed && st.has_loro_history())
+                            {
+                                drop(roost_coord.refresh_session(&roost_sid, false, true).await);
+                                continue;
+                            }
+                            let applied = {
+                                let mut s = roost_coord.store.lock();
+                                if s.workspace_e2ee_halt.is_none()
+                                    && let Some(st) = s.sessions.get_mut(&roost_sid)
+                                    && !st.e2ee_halted
+                                    && roost_coord.workspace_halt_gen.load(Ordering::Acquire)
+                                        == obs_ws_gen
+                                    && st.halt_gen == obs_st_gen
+                                    && st.merge_roost_head(page, observed_cursor)
+                                {
+                                    let prev_working = st.is_working;
+                                    let roost_opts =
+                                        roost_coord.roost_projection_options_for_state(st);
+                                    let next_working = doc_or_roost_is_working_quick(
+                                        st.doc_value.as_ref(),
+                                        &st.roost_turns,
+                                        &roost_opts,
+                                    );
+                                    Some(prev_working && !next_working)
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(edge_flip) = applied {
+                                roost_coord.schedule_session_emit(&roost_sid, edge_flip);
+                            }
+                        }
+                        Err(RoostReadError::ReceiveHalted) => {
+                            drop(roost_coord.handle_receive_halted(&roost_sid, true).await);
+                            break;
+                        }
+                        Err(RoostReadError::Port(_)) => {}
                     }
-                    Err(RoostReadError::Port(_)) => {}
                 }
-            }
-        }));
+            },
+        ));
 
         // 3. Session ephemeral presence observer (`session-{sid}` "presence")
         let ephem_coord = Arc::clone(self);
@@ -1845,35 +1853,38 @@ impl WorkspaceSessionCoordinator {
         let mut ephem_obs = ns
             .ephemeral(session_presence_room(session_id), "presence")
             .observe();
-        spawned.push(tokio::spawn(async move {
-            let mut presence = crate::rooms::PresenceRows::default();
-            loop {
-                let next_ev = tokio::select! {
-                    () = ephem_cancel.cancelled() => break,
-                    ev = ephem_obs.next() => ev,
-                };
-                let Some(ev) = next_ev else {
-                    break;
-                };
-                if let Some(converted) = presence.apply(ev) {
-                    let applied = {
-                        let mut s = ephem_coord.store.lock();
-                        if s.workspace_e2ee_halt.is_none()
-                            && let Some(st) = s.sessions.get_mut(&ephem_sid)
-                            && !st.e2ee_halted
-                        {
-                            st.presence_entries = converted;
-                            true
-                        } else {
-                            false
-                        }
+        spawned.push(lody_task_scope::spawn_tracked_named(
+            "session_sync.presence",
+            async move {
+                let mut presence = crate::rooms::PresenceRows::default();
+                loop {
+                    let next_ev = tokio::select! {
+                        () = ephem_cancel.cancelled() => break,
+                        ev = ephem_obs.next() => ev,
                     };
-                    if applied {
-                        ephem_coord.schedule_session_emit(&ephem_sid, true);
+                    let Some(ev) = next_ev else {
+                        break;
+                    };
+                    if let Some(converted) = presence.apply(ev) {
+                        let applied = {
+                            let mut s = ephem_coord.store.lock();
+                            if s.workspace_e2ee_halt.is_none()
+                                && let Some(st) = s.sessions.get_mut(&ephem_sid)
+                                && !st.e2ee_halted
+                            {
+                                st.presence_entries = converted;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if applied {
+                            ephem_coord.schedule_session_emit(&ephem_sid, true);
+                        }
                     }
                 }
-            }
-        }));
+            },
+        ));
 
         // An agent that exits without clearing presence sends no further
         // events. Wake only at the current heartbeat deadline, then re-read
@@ -1882,7 +1893,7 @@ impl WorkspaceSessionCoordinator {
         let expiry_coord = Arc::clone(self);
         let expiry_sid = session_id.clone();
         let expiry_cancel = cancel.clone();
-        spawned.push(tokio::spawn(async move {
+        spawned.push(lody_task_scope::spawn_tracked_named("session_sync.expiry", async move {
             loop {
                 let deadline = *expiry.borrow_and_update();
                 let wait = async {
@@ -1916,38 +1927,41 @@ impl WorkspaceSessionCoordinator {
             let cat_coord = Arc::clone(self);
             let cat_sid = session_id.clone();
             let cat_cancel = cancel;
-            spawned.push(tokio::spawn(async move {
-                loop {
-                    let changed = tokio::select! {
-                        () = cat_cancel.cancelled() => break,
-                        res = rx.changed() => res.is_ok(),
-                    };
-                    if !changed {
-                        break;
-                    }
-                    if cat.is_session_explicitly_deleted(&cat_sid.0) {
-                        cat_coord.evict_deleted_session(&cat_sid);
-                        break;
-                    }
-                    let (tracked, active) = {
-                        let s = cat_coord.store.lock();
-                        if s.workspace_e2ee_halt.is_some() {
-                            (s.sessions.contains_key(&cat_sid), false)
-                        } else {
-                            match s.sessions.get(&cat_sid) {
-                                Some(st) => (true, !st.e2ee_halted),
-                                None => (false, false),
-                            }
+            spawned.push(lody_task_scope::spawn_tracked_named(
+                "session_sync.loop_3",
+                async move {
+                    loop {
+                        let changed = tokio::select! {
+                            () = cat_cancel.cancelled() => break,
+                            res = rx.changed() => res.is_ok(),
+                        };
+                        if !changed {
+                            break;
                         }
-                    };
-                    if !tracked {
-                        break;
+                        if cat.is_session_explicitly_deleted(&cat_sid.0) {
+                            cat_coord.evict_deleted_session(&cat_sid);
+                            break;
+                        }
+                        let (tracked, active) = {
+                            let s = cat_coord.store.lock();
+                            if s.workspace_e2ee_halt.is_some() {
+                                (s.sessions.contains_key(&cat_sid), false)
+                            } else {
+                                match s.sessions.get(&cat_sid) {
+                                    Some(st) => (true, !st.e2ee_halted),
+                                    None => (false, false),
+                                }
+                            }
+                        };
+                        if !tracked {
+                            break;
+                        }
+                        if active {
+                            cat_coord.schedule_session_emit(&cat_sid, false);
+                        }
                     }
-                    if active {
-                        cat_coord.schedule_session_emit(&cat_sid, false);
-                    }
-                }
-            }));
+                },
+            ));
         }
 
         st.tasks = spawned;

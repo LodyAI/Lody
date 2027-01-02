@@ -137,7 +137,7 @@ impl Slot {
         *self.active.lock() = Some(current);
         // Do not retain the code after expiry even when the window never
         // checks again. The redacted tombstone can still answer "expired".
-        tokio::spawn(async move {
+        lody_task_scope::spawn_named("app_server.next_cloud_pairing_expiry", async move {
             tokio::select! {
                 () = stop.cancelled() => return,
                 () = host.cancelled() => {}

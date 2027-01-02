@@ -348,7 +348,7 @@ impl Selection {
         let flight = flight.clone();
         // Keep no window or reader alive here. Another window may discover
         // a lost role even while this one is idle.
-        tokio::spawn(async move {
+        lody_task_scope::spawn_named("app_server.next_cloud_open_watch", async move {
             loop {
                 if encrypted {
                     tokio::select! {

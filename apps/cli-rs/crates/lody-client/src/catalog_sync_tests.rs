@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 use std::sync::atomic::AtomicUsize;
 
 use super::*;

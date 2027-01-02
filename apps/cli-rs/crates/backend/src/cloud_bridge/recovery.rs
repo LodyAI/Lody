@@ -250,7 +250,7 @@ impl CloudCoordinator {
             );
             if self.workspace_link_for(&ws).is_none() && self.reserve_workspace_bootstrap(&ws) {
                 let coord = Arc::clone(self);
-                tokio::spawn(async move {
+                lody_task_scope::spawn_named("backend.bootstrap_workspace.recovery", async move {
                     coord.bootstrap_workspace_reserved(ws).await;
                 });
             }

@@ -266,9 +266,14 @@ pub(crate) async fn download_and_install_node(
                     .bytes()
                     .await
                     .map_err(|e| format!("read {url} body failed: {e}"))?;
-                fs::write(&archive_path, &bytes)
-                    .map_err(|e| format!("write archive failed: {e}"))?;
-                let actual = sha256_file(&archive_path)?;
+                let archive_for_io = archive_path.clone();
+                let actual = tokio::task::spawn_blocking(move || {
+                    fs::write(&archive_for_io, &bytes)
+                        .map_err(|e| format!("write archive failed: {e}"))?;
+                    sha256_file(&archive_for_io)
+                })
+                .await
+                .map_err(|e| format!("archive write join failed: {e}"))??;
                 if actual != expected_sha256 {
                     return Err(format!(
                         "{} from {mirror} does not match the pinned checksum",

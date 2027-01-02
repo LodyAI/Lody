@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 #[path = "ipc_session_controls.rs"]
 mod session_controls;
 

@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 #[cfg(test)]
 mod unit {
     use super::super::*;

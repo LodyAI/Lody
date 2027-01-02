@@ -579,10 +579,13 @@ pub async fn discover_gitlab_host_candidates_with_budget(
     let budget_cancel = CancellationToken::new();
     let budget_timer = if probe {
         let cancel = budget_cancel.clone();
-        Some(tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(total_budget_ms)).await;
-            cancel.cancel();
-        }))
+        Some(lody_task_scope::spawn_tracked_named(
+            "runtime.git_host_discovery_budget",
+            async move {
+                tokio::time::sleep(Duration::from_millis(total_budget_ms)).await;
+                cancel.cancel();
+            },
+        ))
     } else {
         None
     };

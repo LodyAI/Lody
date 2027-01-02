@@ -520,7 +520,7 @@ async fn serve(mut listener: HostListener, line: std::sync::Arc<[u8]>) {
         match listener.accept().await {
             Ok(mut stream) => {
                 let line = std::sync::Arc::clone(&line);
-                drop(tokio::spawn(async move {
+                lody_task_scope::spawn_named("entry.host_lease_probe_reply", async move {
                     let sent = async {
                         stream.write_all(&line).await?;
                         stream.shutdown().await
@@ -530,7 +530,7 @@ async fn serve(mut listener: HostListener, line: std::sync::Arc<[u8]>) {
                         Ok(sent) => sent.log_debug_if_err("host_lease.answer"),
                         Err(_) => lody_telemetry::tracing::debug!("Host prober did not read"),
                     }
-                }));
+                });
             }
             Err(err) => {
                 lody_telemetry::tracing::warn!(error = %err, "Host endpoint accept failed");

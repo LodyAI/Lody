@@ -243,7 +243,7 @@ impl super::CloudCoordinator {
                 && self.reserve_workspace_bootstrap(&workspace_id)
             {
                 let coord = Arc::clone(self);
-                tokio::spawn(async move {
+                lody_task_scope::spawn_named("backend.bootstrap_workspace.catalog", async move {
                     coord.bootstrap_workspace_reserved(workspace_id).await;
                 });
             }

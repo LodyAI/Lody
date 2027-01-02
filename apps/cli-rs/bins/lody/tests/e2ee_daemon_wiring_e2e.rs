@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 #![cfg(all(feature = "connected", feature = "dev-custody"))]
 #![forbid(unsafe_code)]
 

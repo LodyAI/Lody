@@ -123,25 +123,165 @@ pub(crate) fn wants_ndjson(headers: &HeaderMap) -> bool {
         .unwrap_or(false)
 }
 
+use parking_lot::Mutex;
+use std::collections::VecDeque;
+use std::task::Waker;
+
+const MAX_AUTH_NDJSON_FRAMES: usize = 1024;
+const MAX_BINARY_PROGRESS_NDJSON_FRAMES: usize = 256;
+
+#[derive(Default)]
+struct NdjsonProgressState {
+    /// Queued intermediate frames: `(coalesceable, ndjson_line)`.
+    /// Only binary `"downloading"` frames set `coalesceable = true`.
+    progress: VecDeque<(bool, String)>,
+    terminal: VecDeque<Result<String, io::Error>>,
+    max_progress_frames: usize,
+    allow_downloading_coalesce: bool,
+    overflowed: bool,
+    active_senders: usize,
+    waker: Option<Waker>,
+}
+
+/// Bounded FIFO sender for NDJSON streaming responses.
+///
+/// - Auth streams (`ndjson_auth_channel`) preserve every event in order and emit an explicit
+///   `io::Error` if the cap is exceeded (never silently dropping URLs, user codes, forms, or output).
+/// - Binary progress streams (`ndjson_binary_progress_channel`) coalesce only adjacent
+///   `status == "downloading"` frames and preserve all status transitions, final responses, and
+///   completion frames in order.
+pub(crate) struct NdjsonProgressSender {
+    state: Arc<Mutex<NdjsonProgressState>>,
+}
+
+impl Clone for NdjsonProgressSender {
+    fn clone(&self) -> Self {
+        self.state.lock().active_senders += 1;
+        Self {
+            state: Arc::clone(&self.state),
+        }
+    }
+}
+
+impl Drop for NdjsonProgressSender {
+    fn drop(&mut self) {
+        let waker = {
+            let mut st = self.state.lock();
+            st.active_senders = st.active_senders.saturating_sub(1);
+            if st.active_senders == 0 {
+                st.waker.take()
+            } else {
+                None
+            }
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+}
+
+impl NdjsonProgressSender {
+    pub(crate) fn send_progress(&self, resp: &Value) {
+        if let Ok(mut line) = serde_json::to_string(&lody_wire::NdjsonResponseFrame::response(resp))
+        {
+            line.push('\n');
+            let waker = {
+                let mut st = self.state.lock();
+                if st.overflowed {
+                    return;
+                }
+                let is_downloading = st.allow_downloading_coalesce
+                    && resp.get("status").and_then(Value::as_str) == Some("downloading");
+                if is_downloading
+                    && let Some((prev_coalesceable, prev_line)) = st.progress.back_mut()
+                    && *prev_coalesceable
+                {
+                    *prev_line = line;
+                } else if st.progress.len() >= st.max_progress_frames {
+                    st.overflowed = true;
+                    st.terminal.push_back(Err(io::Error::other(
+                        "progress stream exceeded buffer limit",
+                    )));
+                } else {
+                    st.progress.push_back((is_downloading, line));
+                }
+                st.waker.take()
+            };
+            if let Some(w) = waker {
+                w.wake();
+            }
+        }
+    }
+
+    pub(crate) fn send_final_line(&self, line: String) {
+        let waker = {
+            let mut st = self.state.lock();
+            if st.overflowed {
+                return;
+            }
+            st.terminal.push_back(Ok(line));
+            st.waker.take()
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+
+    pub(crate) fn send_final_response(&self, resp: &Value) {
+        if let Ok(mut line) = serde_json::to_string(&lody_wire::NdjsonResponseFrame::response(resp))
+        {
+            line.push('\n');
+            self.send_final_line(line);
+        }
+    }
+}
+
+fn ndjson_channel_with_policy(
+    max_progress_frames: usize,
+    allow_downloading_coalesce: bool,
+) -> (NdjsonProgressSender, NdjsonChannelStream) {
+    let state = Arc::new(Mutex::new(NdjsonProgressState {
+        max_progress_frames,
+        allow_downloading_coalesce,
+        active_senders: 1,
+        ..NdjsonProgressState::default()
+    }));
+    (
+        NdjsonProgressSender {
+            state: Arc::clone(&state),
+        },
+        NdjsonChannelStream { state },
+    )
+}
+
+pub(crate) fn ndjson_auth_channel() -> (NdjsonProgressSender, NdjsonChannelStream) {
+    ndjson_channel_with_policy(MAX_AUTH_NDJSON_FRAMES, false)
+}
+
+pub(crate) fn ndjson_binary_progress_channel() -> (NdjsonProgressSender, NdjsonChannelStream) {
+    ndjson_channel_with_policy(MAX_BINARY_PROGRESS_NDJSON_FRAMES, true)
+}
+
 pub(crate) struct NdjsonChannelStream {
-    pub(crate) rx: mpsc::UnboundedReceiver<Result<String, io::Error>>,
+    state: Arc<Mutex<NdjsonProgressState>>,
 }
 
 impl Stream for NdjsonChannelStream {
     type Item = Result<String, io::Error>;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.rx.poll_recv(cx)
-    }
-}
-
-pub(crate) fn send_ndjson_response_frame(
-    tx: &mpsc::UnboundedSender<Result<String, io::Error>>,
-    resp: &Value,
-) {
-    if let Ok(mut line) = serde_json::to_string(&lody_wire::NdjsonResponseFrame::response(resp)) {
-        line.push('\n');
-        tx.send(Ok(line)).log_trace_if_err("ipc.ndjson_frame_send");
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let mut st = self.state.lock();
+        if let Some((_, line)) = st.progress.pop_front() {
+            return Poll::Ready(Some(Ok(line)));
+        }
+        if let Some(item) = st.terminal.pop_front() {
+            return Poll::Ready(Some(item));
+        }
+        if st.active_senders == 0 {
+            return Poll::Ready(None);
+        }
+        st.waker = Some(cx.waker().clone());
+        Poll::Pending
     }
 }
 
@@ -430,5 +570,111 @@ pub(super) fn read_local_machine_data_plane_config(
         defer_initial_registration: false,
         clock,
         ids,
+    }
+}
+
+#[cfg(test)]
+mod ndjson_progress_tests {
+    use super::*;
+    use serde_json::json;
+
+    async fn drain_stream(mut rx: NdjsonChannelStream) -> Vec<Result<String, io::Error>> {
+        let mut frames = Vec::new();
+        while let Some(item) = std::future::poll_fn(|cx| Pin::new(&mut rx).poll_next(cx)).await {
+            frames.push(item);
+        }
+        frames
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn binary_progress_coalesces_only_downloading_and_preserves_transitions() {
+        let (tx, rx) = ndjson_binary_progress_channel();
+        tx.send_progress(&json!({ "status": "unsupported-platform", "platformArch": "arm64" }));
+        for pct in 1..=100 {
+            tx.send_progress(&json!({ "status": "downloading", "percent": pct }));
+        }
+        tx.send_progress(&json!({ "status": "error", "error": "checksum mismatch" }));
+        tx.send_final_response(&json!({ "success": false }));
+        tx.send_final_line("{\"kind\":\"complete\"}\n".to_string());
+        drop(tx);
+
+        let frames: Vec<String> = drain_stream(rx)
+            .await
+            .into_iter()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(frames.len(), 5, "unexpected frames: {frames:?}");
+        assert!(
+            frames
+                .first()
+                .is_some_and(|f| f.contains("unsupported-platform"))
+        );
+        assert!(frames.get(1).is_some_and(|f| f.contains("\"percent\":100")));
+        assert!(
+            frames
+                .get(2)
+                .is_some_and(|f| f.contains("checksum mismatch"))
+        );
+        assert!(
+            frames
+                .get(3)
+                .is_some_and(|f| f.contains("\"success\":false"))
+        );
+        assert!(
+            frames
+                .get(4)
+                .is_some_and(|f| f.contains("\"kind\":\"complete\""))
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn auth_stream_preserves_all_events_in_order_and_errors_on_overflow() {
+        let (tx, rx) = ndjson_auth_channel();
+        tx.send_progress(&json!({
+            "status": "awaiting-user",
+            "authorizationUrl": "https://example.test/device",
+            "userCode": "ABCD-1234",
+            "interactionId": "int-1"
+        }));
+        tx.send_progress(&json!({ "status": "output", "stream": "stdout", "output": "line 1\n" }));
+        tx.send_progress(&json!({
+            "status": "form",
+            "interactionId": "int-2",
+            "form": { "fields": ["code"] }
+        }));
+        tx.send_progress(&json!({ "status": "output", "stream": "stderr", "output": "line 2\n" }));
+        tx.send_final_response(&json!({ "success": true }));
+        tx.send_final_line("{\"kind\":\"complete\"}\n".to_string());
+        drop(tx);
+
+        let frames: Vec<String> = drain_stream(rx)
+            .await
+            .into_iter()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(frames.len(), 6, "unexpected auth frames: {frames:?}");
+        assert!(frames.first().is_some_and(|f| f.contains("ABCD-1234")));
+        assert!(frames.get(1).is_some_and(|f| f.contains("line 1")));
+        assert!(frames.get(2).is_some_and(|f| f.contains("int-2")));
+        assert!(frames.get(3).is_some_and(|f| f.contains("line 2")));
+        assert!(
+            frames
+                .get(4)
+                .is_some_and(|f| f.contains("\"success\":true"))
+        );
+        assert!(
+            frames
+                .get(5)
+                .is_some_and(|f| f.contains("\"kind\":\"complete\""))
+        );
+
+        let (tx2, rx2) = ndjson_channel_with_policy(2, false);
+        tx2.send_progress(&json!({ "status": "output", "output": "a" }));
+        tx2.send_progress(&json!({ "status": "output", "output": "b" }));
+        tx2.send_progress(&json!({ "status": "output", "output": "c" }));
+        drop(tx2);
+        let items = drain_stream(rx2).await;
+        assert_eq!(items.len(), 3);
+        assert!(items.get(2).is_some_and(Result::is_err));
     }
 }

@@ -140,6 +140,7 @@ pub fn spawn_server_clock_sync(
 }
 
 #[cfg(test)]
+#[expect(clippy::disallowed_methods, reason = "test helper task")]
 mod tests {
     use super::*;
     use serde_json::json;

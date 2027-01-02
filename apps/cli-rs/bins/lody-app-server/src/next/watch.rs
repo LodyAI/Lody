@@ -278,7 +278,7 @@ impl Host {
         }
         let (start_tx, start_rx) = oneshot::channel();
         let host = Arc::clone(self);
-        drop(tokio::spawn(async move {
+        lody_task_scope::spawn_named("app_server.next_watch", async move {
             let _slot = slot;
             let mut task = Task {
                 host: &host,
@@ -302,7 +302,7 @@ impl Host {
                     host.notify_canonical(Notice::Changed(closed));
                 }
             }
-        }));
+        });
         Ok((reply.result, start_tx))
     }
 }

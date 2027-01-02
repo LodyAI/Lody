@@ -2089,6 +2089,7 @@ async fn evaluate_claimed_managed_run(
 }
 
 #[cfg(test)]
+#[expect(clippy::disallowed_methods, reason = "test helper task")]
 mod tests {
     use super::*;
 

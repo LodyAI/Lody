@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 use axum::{Json, Router, routing::post};
 use lody_backend::{ControlBackendPortAdapter, ConvexControlBackend, ServerProfile};
 use lody_ports::{PortErrorKind, UserId, VirtualClock, WorkspaceId};

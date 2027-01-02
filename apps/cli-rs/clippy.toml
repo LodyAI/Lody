@@ -12,4 +12,6 @@ disallowed-methods = [
   { path = "chrono::Utc::now", reason = "Read wall clock exclusively through injected ClockPort", allow-invalid = true },
   { path = "tokio::time::Instant::now", reason = "Read monotonic clock exclusively through injected ClockPort", allow-invalid = true },
   { path = "tokio::sync::Notify::notify_waiters", reason = "Use level-triggered tokio::sync::watch or CancellationToken instead of edge-triggered Notify::notify_waiters", allow-invalid = true },
+  { path = "tokio::spawn", reason = "Spawn background tasks through lody_task_scope (TaskSpawner, spawn_named, or spawn_tracked_named) so every task has a name and logs panics", allow-invalid = true },
+  { path = "tokio::task::spawn", reason = "Spawn background tasks through lody_task_scope (TaskSpawner, spawn_named, or spawn_tracked_named) so every task has a name and logs panics", allow-invalid = true },
 ]

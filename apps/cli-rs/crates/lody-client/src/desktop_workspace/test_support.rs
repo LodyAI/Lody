@@ -1,5 +1,6 @@
 //! In-process temporary engine harness for `desktop_workspace` unit tests.
 
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 use super::access::SessionAccess;
 use super::{DesktopEvent, DesktopWindow};
 use crate::e2ee::PlaintextStubE2eeEngine;

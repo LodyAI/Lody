@@ -559,7 +559,7 @@ impl GitCredentialBroker {
         });
 
         let task_cancel = cancel.clone();
-        tokio::spawn(async move {
+        lody_task_scope::spawn_named("runtime.git_credential_broker", async move {
             loop {
                 tokio::select! {
                     _ = task_cancel.cancelled() => break,
@@ -568,7 +568,7 @@ impl GitCredentialBroker {
                             continue;
                         };
                         let st = Arc::clone(&state);
-                        tokio::spawn(async move {
+                        lody_task_scope::spawn_named("runtime.git_credential_conn", async move {
                             drop(handle_connection(stream, st).await);
                         });
                     }
@@ -1037,6 +1037,7 @@ async fn handle_connection(
 }
 
 #[cfg(test)]
+#[expect(clippy::disallowed_methods, reason = "test helper task")]
 mod tests {
     use super::*;
     use crate::gh_shim::{ensure_gh_shim_and_git_transport, resolve_executable_in_path};

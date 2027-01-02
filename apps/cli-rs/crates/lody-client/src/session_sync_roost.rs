@@ -953,6 +953,7 @@ pub(crate) async fn read_visible_roost_page(
 }
 
 #[cfg(test)]
+#[expect(clippy::disallowed_methods, reason = "test helper task")]
 mod tests {
     use super::*;
     use lody_mobile_projection::reconstruct_roost_entries;

@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 use super::*;
 use crate::cloud_bridge::{CloudCoordinator, CloudSyncHandle};
 use crate::cloud_config::{CloudCredentials, CloudEnvConfig, CloudSessionConfig};

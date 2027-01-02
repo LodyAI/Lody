@@ -1563,7 +1563,7 @@ impl SessionActor {
                         return false;
                     }
                     let port = self.live_agent.as_ref().map(|slot| Arc::clone(&slot.port));
-                    tokio::spawn(async move {
+                    lody_task_scope::spawn_named("runtime.actor_subagent_cancel", async move {
                         let res = execute_subagent_cancel(port, task_id).await;
                         reply
                             .send(res)

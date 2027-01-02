@@ -967,6 +967,7 @@ pub fn apply_github_session_env(
 }
 
 #[cfg(test)]
+#[expect(clippy::disallowed_methods, reason = "test helper task")]
 mod tests {
     use super::*;
 

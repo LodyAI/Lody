@@ -664,20 +664,21 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
                 cloud_sync_settled_tx: Some(cloud_settled_tx),
             };
             runtime.tonbo_hold().mark_activity("daemon-start");
-            let mut task = tokio::spawn(async move {
-                Box::pin(lody_entry::serve_local_daemon(
-                    &data_dir,
-                    &home_dir,
-                    &namespace,
-                    crate::APP_SERVER_VERSION,
-                    enable_mcp_http,
-                    service,
-                    data_plane,
-                    remote_sync,
-                    options,
-                ))
-                .await
-            });
+            let mut task =
+                lody_task_scope::spawn_tracked_named("app_server.embedded_daemon", async move {
+                    Box::pin(lody_entry::serve_local_daemon(
+                        &data_dir,
+                        &home_dir,
+                        &namespace,
+                        crate::APP_SERVER_VERSION,
+                        enable_mcp_http,
+                        service,
+                        data_plane,
+                        remote_sync,
+                        options,
+                    ))
+                    .await
+                });
 
             enum ReadyOutcome {
                 Ready,

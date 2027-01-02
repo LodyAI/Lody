@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 use super::*;
 use lody_app::{ApplicationService as _, McpSessionReadOutcome};
 use lody_engine::{FlockProjectStore, LoroEngineHub, RepoEngineClient};

@@ -506,7 +506,7 @@ impl SimulatorControls {
             let udid = self.udid.clone();
             let gb = std::sync::Arc::clone(&self.guest_buttons);
             let timeout = self.guest_button_timeout;
-            tokio::spawn(async move {
+            lody_task_scope::spawn_named("runtime.ios_sim_control", async move {
                 drop(
                     tokio::task::spawn_blocking(move || {
                         run_xcrun(&[

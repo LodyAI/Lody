@@ -201,10 +201,10 @@ impl DiffStatsCoordinator {
         let guard = TaskCounterGuard {
             coordinator: Arc::clone(&coordinator),
         };
-        drop(tokio::spawn(async move {
+        lody_task_scope::spawn_named("runtime.turn_diff_stats_trigger", async move {
             let _task_guard = guard;
             coordinator.process_session_trigger(ws, sid).await;
-        }));
+        });
     }
 
     #[cfg(test)]

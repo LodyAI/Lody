@@ -134,7 +134,7 @@ impl E2eeMachineLifecycleController {
         let waiting = self.ledger_authority.begin_read(&id, genesis);
         let before = self.ledger_authority.finished_reads(&id, genesis);
         // Runs detached: a caller that gives up must not cut a ledger sync short.
-        let read = tokio::spawn({
+        let read = lody_task_scope::spawn_tracked_named("backend.e2ee_latest_read", {
             let controller = Arc::clone(self);
             let id = id.clone();
             async move {

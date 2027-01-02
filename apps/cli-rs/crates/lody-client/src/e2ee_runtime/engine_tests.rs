@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 use super::*;
 
 /// Frozen cross-language vectors shared with `packages/e2ee-core/test/foundation.test.ts`.

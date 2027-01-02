@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 use super::*;
 use lody_app::{ApplicationService, ClockPort};
 use lody_engine::{LoroEngineHub, RepoEngineClient};

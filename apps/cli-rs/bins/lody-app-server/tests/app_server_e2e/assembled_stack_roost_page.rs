@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

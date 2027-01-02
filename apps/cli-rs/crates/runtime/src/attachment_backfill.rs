@@ -328,7 +328,7 @@ async fn scan_and_enqueue_workspace(
             let cancel_c = cancel.clone();
             let ctx_c = ctx.clone();
             let sid_c = session_id.clone();
-            drop(tokio::spawn(async move {
+            lody_task_scope::spawn_named("runtime.attachment_file_backfill", async move {
                 run_file_backfill_loop(
                     Arc::clone(&workspaces_c),
                     sem_c,
@@ -344,7 +344,7 @@ async fn scan_and_enqueue_workspace(
                 if let Some(st) = workspaces_c.lock().get_mut(&ws_key_c) {
                     st.in_flight_files.remove(&(sid_c, file_id));
                 }
-            }));
+            });
         }
 
         for (local_image_id, image_path) in sess_images {
@@ -384,7 +384,7 @@ async fn scan_and_enqueue_workspace(
             let cancel_c = cancel.clone();
             let ctx_c = ctx.clone();
             let sid_c = session_id.clone();
-            drop(tokio::spawn(async move {
+            lody_task_scope::spawn_named("runtime.attachment_image_backfill", async move {
                 let succeeded = run_image_backfill_loop(
                     Arc::clone(&workspaces_c),
                     sem_c,
@@ -404,7 +404,7 @@ async fn scan_and_enqueue_workspace(
                         st.completed_images.insert((sid_c, local_image_id));
                     }
                 }
-            }));
+            });
         }
     }
 }

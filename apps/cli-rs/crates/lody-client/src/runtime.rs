@@ -2429,6 +2429,7 @@ fn is_read_only_blocked_command(command: &ClientCommand) -> bool {
 }
 
 #[cfg(test)]
+#[expect(clippy::disallowed_methods, reason = "test helper task")]
 mod tests {
     use super::*;
     use crate::host_bridge::ClientHostBridge;

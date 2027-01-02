@@ -236,6 +236,7 @@ fn allowed_internal_map() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
     allowed_internal.insert("lody-ports", BTreeSet::new());
     allowed_internal.insert("lody-env", BTreeSet::new());
     allowed_internal.insert("lody-telemetry", BTreeSet::new());
+    allowed_internal.insert("lody-task-scope", BTreeSet::from(["lody-telemetry"]));
     allowed_internal.insert("lody-wire", BTreeSet::from(["lody-ports"]));
     allowed_internal.insert("lody-app-protocol", BTreeSet::from(["lody-ports"]));
     for layer in PORTABLE_APP_LAYERS {
@@ -256,6 +257,7 @@ fn allowed_internal_map() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
             "lody-core",
             "lody-mobile-projection",
             "lody-ports",
+            "lody-task-scope",
             "lody-telemetry",
         ]),
     );
@@ -290,6 +292,7 @@ fn allowed_internal_map() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
             "lody-env",
             "lody-kernel",
             "lody-ports",
+            "lody-task-scope",
             "lody-telemetry",
         ]),
     );
@@ -299,6 +302,7 @@ fn allowed_internal_map() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
             "lody-app",
             "lody-ports",
             "lody-env",
+            "lody-task-scope",
             "lody-telemetry",
             "lody-win-pipe-acl",
             "lody-wire",
@@ -306,7 +310,12 @@ fn allowed_internal_map() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
     );
     allowed_internal.insert(
         "lody-agent",
-        BTreeSet::from(["lody-ports", "lody-telemetry", "lody-win-pipe-acl"]),
+        BTreeSet::from([
+            "lody-ports",
+            "lody-task-scope",
+            "lody-telemetry",
+            "lody-win-pipe-acl",
+        ]),
     );
     for leaf in [
         "lody-sqlite",
@@ -314,11 +323,19 @@ fn allowed_internal_map() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
         "lody-worktree",
         "lody-engine",
     ] {
-        allowed_internal.insert(leaf, BTreeSet::from(["lody-ports", "lody-telemetry"]));
+        allowed_internal.insert(
+            leaf,
+            BTreeSet::from(["lody-ports", "lody-task-scope", "lody-telemetry"]),
+        );
     }
     allowed_internal.insert(
         "lody-backend",
-        BTreeSet::from(["lody-core", "lody-ports", "lody-telemetry"]),
+        BTreeSet::from([
+            "lody-core",
+            "lody-ports",
+            "lody-task-scope",
+            "lody-telemetry",
+        ]),
     );
     allowed_internal
 }

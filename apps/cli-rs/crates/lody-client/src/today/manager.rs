@@ -1954,50 +1954,52 @@ impl TodayManager {
         let date_out = parsed_date.as_str().to_string();
         let handle_out = handle.clone();
         let e2ee_out = e2ee_engine.clone();
-        let outbound_task = tokio::spawn(async move {
-            while let Some(msg) = local_rx.recv().await {
-                let raw_bytes = match msg {
-                    OutboundMsg::Update(b) => b,
-                    OutboundMsg::Barrier(tx) => {
-                        let _sent = tx.send(());
-                        continue;
-                    }
-                };
-                if raw_bytes.is_empty() {
-                    continue;
-                }
-                let frame = match e2ee_out {
-                    Some(ref e2ee) => match e2ee.seal_outbound_bytes(&ws_out, &raw_bytes).await {
-                        Ok(b) => b,
-                        Err(_) => {
-                            drop(mgr_out.set_sync_state(
-                                &ws_out.0,
-                                &uid_out,
-                                &date_out,
-                                TodaySyncState::Offline,
-                            ));
+        let outbound_task =
+            lody_task_scope::spawn_tracked_named("today.page_outbound", async move {
+                while let Some(msg) = local_rx.recv().await {
+                    let raw_bytes = match msg {
+                        OutboundMsg::Update(b) => b,
+                        OutboundMsg::Barrier(tx) => {
+                            let _sent = tx.send(());
                             continue;
                         }
-                    },
-                    None => raw_bytes,
-                };
-                if handle_out.import_raw(&frame).await.is_err() {
-                    drop(mgr_out.set_sync_state(
-                        &ws_out.0,
-                        &uid_out,
-                        &date_out,
-                        TodaySyncState::Offline,
-                    ));
-                } else if !mgr_out.is_remote_offline_for(&ws_out.0) {
-                    drop(mgr_out.set_sync_state(
-                        &ws_out.0,
-                        &uid_out,
-                        &date_out,
-                        TodaySyncState::Live,
-                    ));
+                    };
+                    if raw_bytes.is_empty() {
+                        continue;
+                    }
+                    let frame = match e2ee_out {
+                        Some(ref e2ee) => match e2ee.seal_outbound_bytes(&ws_out, &raw_bytes).await
+                        {
+                            Ok(b) => b,
+                            Err(_) => {
+                                drop(mgr_out.set_sync_state(
+                                    &ws_out.0,
+                                    &uid_out,
+                                    &date_out,
+                                    TodaySyncState::Offline,
+                                ));
+                                continue;
+                            }
+                        },
+                        None => raw_bytes,
+                    };
+                    if handle_out.import_raw(&frame).await.is_err() {
+                        drop(mgr_out.set_sync_state(
+                            &ws_out.0,
+                            &uid_out,
+                            &date_out,
+                            TodaySyncState::Offline,
+                        ));
+                    } else if !mgr_out.is_remote_offline_for(&ws_out.0) {
+                        drop(mgr_out.set_sync_state(
+                            &ws_out.0,
+                            &uid_out,
+                            &date_out,
+                            TodaySyncState::Live,
+                        ));
+                    }
                 }
-            }
-        });
+            });
 
         let mgr_in = Arc::clone(self);
         let ws_in = ws.clone();
@@ -2007,7 +2009,7 @@ impl TodayManager {
         let remote_id_st = remote_id.clone();
         let doc_room_st = doc_room.clone();
         let e2ee_in = e2ee_engine;
-        let inbound_task = tokio::spawn(async move {
+        let inbound_task = lody_task_scope::spawn_tracked_named("today.page_inbound", async move {
             while let Some(ev) = obs.next().await {
                 match ev {
                     Observed::Invalidated => {
@@ -2077,92 +2079,95 @@ impl TodayManager {
             let uid_st = user_id.to_string();
             let date_st = parsed_date.as_str().to_string();
             let ns_st = ns.clone();
-            Some(tokio::spawn(async move {
-                let Ok(mut status_obs) = ns_st.subscribe_remote_status(None).await else {
-                    return;
-                };
-                while let Some(statuses) = status_obs.next().await {
-                    let relevant: Vec<_> =
-                        statuses.iter().filter(|s| s.namespace == ws_st.0).collect();
-                    if relevant.is_empty() {
-                        continue;
-                    }
-                    let disconnected = relevant.iter().any(|s| {
-                        s.paused
-                            || matches!(
+            Some(lody_task_scope::spawn_tracked_named(
+                "today.page_remote_status",
+                async move {
+                    let Ok(mut status_obs) = ns_st.subscribe_remote_status(None).await else {
+                        return;
+                    };
+                    while let Some(statuses) = status_obs.next().await {
+                        let relevant: Vec<_> =
+                            statuses.iter().filter(|s| s.namespace == ws_st.0).collect();
+                        if relevant.is_empty() {
+                            continue;
+                        }
+                        let disconnected = relevant.iter().any(|s| {
+                            s.paused
+                                || matches!(
+                                    s.health,
+                                    RemoteHealthState::AuthRequired
+                                        | RemoteHealthState::WriteDenied
+                                        | RemoteHealthState::ProtectionBlocked
+                                        | RemoteHealthState::Retrying
+                                        | RemoteHealthState::Paused
+                                )
+                        });
+                        if disconnected {
+                            mgr_st.set_remote_offline_for(&ws_st.0, true);
+                            drop(mgr_st.set_sync_state(
+                                &ws_st.0,
+                                &uid_st,
+                                &date_st,
+                                TodaySyncState::Offline,
+                            ));
+                        } else if relevant.iter().all(|s| {
+                            matches!(
                                 s.health,
-                                RemoteHealthState::AuthRequired
-                                    | RemoteHealthState::WriteDenied
-                                    | RemoteHealthState::ProtectionBlocked
-                                    | RemoteHealthState::Retrying
-                                    | RemoteHealthState::Paused
+                                RemoteHealthState::Current | RemoteHealthState::Idle
                             )
-                    });
-                    if disconnected {
-                        mgr_st.set_remote_offline_for(&ws_st.0, true);
-                        drop(mgr_st.set_sync_state(
-                            &ws_st.0,
-                            &uid_st,
-                            &date_st,
-                            TodaySyncState::Offline,
-                        ));
-                    } else if relevant.iter().all(|s| {
-                        matches!(
-                            s.health,
-                            RemoteHealthState::Current | RemoteHealthState::Idle
-                        )
-                    }) {
-                        mgr_st.set_remote_offline_for(&ws_st.0, false);
-                        drop(mgr_st.set_sync_state(
-                            &ws_st.0,
-                            &uid_st,
-                            &date_st,
-                            TodaySyncState::Live,
-                        ));
-                    }
-                    if let Some(ref e2ee) = e2ee_st
-                        && matches!(
-                            e2ee.workspace_security_mode(&ws_st),
-                            WorkspaceSecurityMode::Encrypted { .. }
-                        )
-                        && !ns_st.is_receive_halted()
-                        && is_refreshable_today_protection_block(
-                            &ws_st,
-                            &doc_room_st,
-                            remote_id_st.as_deref(),
-                            &statuses,
-                        )
-                        && !matches!(
-                            e2ee.state_v2(&ws_st).await,
-                            Ok(Some(ref st)) if classify_terminal_e2ee_state_v2(st).is_some()
-                        )
-                    {
-                        let outcome = mgr_st
-                            .try_bounded_e2ee_refresh(&ws_st, e2ee.as_ref(), true)
-                            .await;
-                        if let TodayE2eeRefreshOutcome::Refreshed(refresh_err) = outcome
-                            && refresh_err
-                                .as_ref()
-                                .is_none_or(|e| e.kind != PortErrorKind::Forbidden)
-                            && e2ee.open_inbound_bytes(&ws_st, &[]).await.is_ok()
-                            && !ns_st.is_receive_halted()
-                            && let Ok(Ok(report)) = tokio::time::timeout(
-                                Duration::from_millis(1_500),
-                                ns_st.sync_rooms(
-                                    vec![doc_room_st.clone()],
-                                    remote_id_st.as_deref(),
-                                    true,
-                                ),
+                        }) {
+                            mgr_st.set_remote_offline_for(&ws_st.0, false);
+                            drop(mgr_st.set_sync_state(
+                                &ws_st.0,
+                                &uid_st,
+                                &date_st,
+                                TodaySyncState::Live,
+                            ));
+                        }
+                        if let Some(ref e2ee) = e2ee_st
+                            && matches!(
+                                e2ee.workspace_security_mode(&ws_st),
+                                WorkspaceSecurityMode::Encrypted { .. }
                             )
-                            .await
-                            && report.blocked_rooms == 0
                             && !ns_st.is_receive_halted()
+                            && is_refreshable_today_protection_block(
+                                &ws_st,
+                                &doc_room_st,
+                                remote_id_st.as_deref(),
+                                &statuses,
+                            )
+                            && !matches!(
+                                e2ee.state_v2(&ws_st).await,
+                                Ok(Some(ref st)) if classify_terminal_e2ee_state_v2(st).is_some()
+                            )
                         {
-                            mgr_st.clear_e2ee_refresh_cooldown(&ws_st.0);
+                            let outcome = mgr_st
+                                .try_bounded_e2ee_refresh(&ws_st, e2ee.as_ref(), true)
+                                .await;
+                            if let TodayE2eeRefreshOutcome::Refreshed(refresh_err) = outcome
+                                && refresh_err
+                                    .as_ref()
+                                    .is_none_or(|e| e.kind != PortErrorKind::Forbidden)
+                                && e2ee.open_inbound_bytes(&ws_st, &[]).await.is_ok()
+                                && !ns_st.is_receive_halted()
+                                && let Ok(Ok(report)) = tokio::time::timeout(
+                                    Duration::from_millis(1_500),
+                                    ns_st.sync_rooms(
+                                        vec![doc_room_st.clone()],
+                                        remote_id_st.as_deref(),
+                                        true,
+                                    ),
+                                )
+                                .await
+                                && report.blocked_rooms == 0
+                                && !ns_st.is_receive_halted()
+                            {
+                                mgr_st.clear_e2ee_refresh_cooldown(&ws_st.0);
+                            }
                         }
                     }
-                }
-            }))
+                },
+            ))
         } else {
             None
         };

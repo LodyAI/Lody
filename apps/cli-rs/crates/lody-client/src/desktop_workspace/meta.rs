@@ -19,12 +19,14 @@ use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{Map, Number, Value, json};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::Bound;
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
+
+const MAX_META_SUBSCRIBER_PENDING_DELTAS: usize = 256;
 
 const READ_BUDGET: FlockReadBudget = FlockReadBudget {
     max_rows: 4096,
@@ -420,7 +422,7 @@ async fn open_inner(
     }
 
     let wait_ready_ms = elapsed_ms(wait_start_ms, clock.now_epoch_ms().as_i64());
-    let (sub_id, snapshot, mut rx) = shared.subscribe();
+    let (sub_id, snapshot, rx) = shared.subscribe();
     let docs_count = snapshot
         .get("docs")
         .and_then(Value::as_array)
@@ -451,7 +453,7 @@ async fn open_inner(
 
     window.spawn_observation(guard, async move {
         let _guard = subscriber;
-        while let Some(update) = rx.recv().await {
+        while let Some(update) = rx.recv(&_guard.shared).await {
             let mut event = Map::new();
             event.insert("update".to_owned(), Arc::unwrap_or_clone(update));
             window_for_task.push(DesktopChannel::Update, obs_id.as_str(), event);
@@ -860,6 +862,122 @@ impl NextChangeLog {
 }
 
 #[derive(Default)]
+struct MetaSubscriberInner {
+    deltas: VecDeque<Arc<Value>>,
+    pending_resync: bool,
+    sender_closed: bool,
+}
+
+struct MetaSubscriberQueue {
+    inner: Mutex<MetaSubscriberInner>,
+    notify: Notify,
+    closed: CancellationToken,
+}
+
+impl MetaSubscriberQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(MetaSubscriberInner::default()),
+            notify: Notify::new(),
+            closed: CancellationToken::new(),
+        })
+    }
+
+    fn send(&self, update: Arc<Value>) -> bool {
+        if self.closed.is_cancelled() {
+            return false;
+        }
+        {
+            let mut st = self.inner.lock();
+            if st.pending_resync {
+                return true;
+            }
+            if st.deltas.len() >= MAX_META_SUBSCRIBER_PENDING_DELTAS {
+                st.deltas.clear();
+                st.pending_resync = true;
+            } else {
+                st.deltas.push_back(update);
+            }
+        }
+        self.notify.notify_one();
+        true
+    }
+
+    #[cfg(test)]
+    async fn closed(&self) {
+        self.closed.cancelled().await;
+    }
+}
+
+#[derive(Clone)]
+struct MetaSubscriberTx(Arc<MetaSubscriberQueue>);
+
+impl MetaSubscriberTx {
+    fn send(&self, update: Arc<Value>) -> bool {
+        self.0.send(update)
+    }
+
+    #[cfg(test)]
+    async fn closed(&self) {
+        self.0.closed().await;
+    }
+}
+
+impl Drop for MetaSubscriberTx {
+    fn drop(&mut self) {
+        self.0.inner.lock().sender_closed = true;
+        self.0.notify.notify_one();
+    }
+}
+
+struct MetaSubscriberRx(Arc<MetaSubscriberQueue>);
+
+impl Drop for MetaSubscriberRx {
+    fn drop(&mut self) {
+        self.0.closed.cancel();
+    }
+}
+
+impl MetaSubscriberRx {
+    async fn recv(&self, shared: &SharedWorkspaceMeta) -> Option<Arc<Value>> {
+        loop {
+            let notified = self.0.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                // Strict lock order matches producers: `shared.state` -> `queue.inner`.
+                // Capturing the resync snapshot and clearing queued deltas while holding both
+                // locks guarantees no older delta can be delivered after a newer snapshot.
+                let st = shared.state.lock();
+                let mut inner = self.0.inner.lock();
+                if inner.pending_resync {
+                    inner.deltas.clear();
+                    inner.pending_resync = false;
+                    return Some(Arc::new(json!({
+                        "kind": "snapshot",
+                        "snapshot": st.projection.snapshot(st.revision),
+                        "by": "live",
+                    })));
+                }
+                if let Some(update) = inner.deltas.pop_front() {
+                    return Some(update);
+                }
+                if inner.sender_closed {
+                    return None;
+                }
+            }
+            if shared.cancel.is_cancelled() {
+                return None;
+            }
+            tokio::select! {
+                () = notified => {}
+                () = shared.cancel.cancelled() => return None,
+            }
+        }
+    }
+}
+
+#[derive(Default)]
 struct SharedMetaState {
     projection: MetaProjection,
     revision: u64,
@@ -868,7 +986,7 @@ struct SharedMetaState {
     initialized: bool,
     failed: Option<String>,
     next_sub_id: u64,
-    subscribers: HashMap<u64, mpsc::UnboundedSender<Arc<Value>>>,
+    subscribers: HashMap<u64, MetaSubscriberTx>,
     next_log: Weak<Mutex<NextChangeLog>>,
 }
 
@@ -963,11 +1081,11 @@ impl SharedWorkspaceMeta {
             progress_tx,
         });
         let weak = Arc::downgrade(&shared);
-        drop(tokio::spawn(async move {
+        lody_task_scope::spawn_named("desktop_workspace.meta_observe", async move {
             cancel
                 .run_until_cancelled(run_meta_observation(weak, repo_client, clock, ws, ns))
                 .await;
-        }));
+        });
         shared
     }
 
@@ -1028,8 +1146,10 @@ impl SharedWorkspaceMeta {
 
     /// Atomically registers a subscriber and captures the matching snapshot so no
     /// change between snapshot and subsequent deltas can be lost.
-    fn subscribe(&self) -> (u64, Value, mpsc::UnboundedReceiver<Arc<Value>>) {
-        let (tx, rx) = mpsc::unbounded_channel();
+    fn subscribe(&self) -> (u64, Value, MetaSubscriberRx) {
+        let queue = MetaSubscriberQueue::new();
+        let rx = MetaSubscriberRx(Arc::clone(&queue));
+        let tx = MetaSubscriberTx(queue);
         let mut st = self.state.lock();
         st.next_sub_id = st.next_sub_id.wrapping_add(1);
         let sub_id = st.next_sub_id;
@@ -1219,8 +1339,7 @@ async fn observe_meta_once(
                         "snapshot": st.projection.snapshot(st.revision),
                         "by": "live",
                     }));
-                    st.subscribers
-                        .retain(|_, tx| tx.send(Arc::clone(&update)).is_ok());
+                    st.subscribers.retain(|_, tx| tx.send(Arc::clone(&update)));
                 }
                 drop(st);
                 lody_telemetry::tracing::debug!(
@@ -1328,8 +1447,7 @@ async fn observe_meta_once(
                                 },
                                 "by": by,
                             }));
-                            st.subscribers
-                                .retain(|_, tx| tx.send(Arc::clone(&update)).is_ok());
+                            st.subscribers.retain(|_, tx| tx.send(Arc::clone(&update)));
                         }
                         delta_summary = Some((
                             changed_docs,
@@ -1370,9 +1488,12 @@ async fn observe_meta_once(
                             ));
                         }));
                     }
-                    drop(tokio::spawn(async move {
-                        drop(ns_clone.doc(doc_id, None).delete().await);
-                    }));
+                    lody_task_scope::spawn_named(
+                        "desktop_workspace.meta_delete_session_doc",
+                        async move {
+                            drop(ns_clone.doc(doc_id, None).delete().await);
+                        },
+                    );
                 }
             }
             Observed::Invalidated => {
@@ -1895,5 +2016,32 @@ mod snapshot_diff_tests {
         assert!(!st.can_diff_snapshot());
         st.apply_snapshot_and_advance(&snap, BTreeMap::new());
         assert!(log.lock().since(rev_fail, st.revision).is_none());
+    }
+
+    #[test]
+    fn meta_subscriber_queue_bounds_deltas_and_marks_resync_on_overflow() {
+        let q = MetaSubscriberQueue::new();
+        for i in 0..MAX_META_SUBSCRIBER_PENDING_DELTAS {
+            assert!(q.send(Arc::new(json!({ "seq": i }))));
+        }
+        assert!(!q.inner.lock().pending_resync);
+        assert_eq!(
+            q.inner.lock().deltas.len(),
+            MAX_META_SUBSCRIBER_PENDING_DELTAS
+        );
+
+        // One more delta switches to full-snapshot resync instead of growing unboundedly.
+        assert!(q.send(Arc::new(
+            json!({ "seq": MAX_META_SUBSCRIBER_PENDING_DELTAS })
+        )));
+        let inner = q.inner.lock();
+        assert!(inner.pending_resync);
+        assert!(inner.deltas.is_empty());
+        drop(inner);
+
+        // Dropping the sender closes the receiver even if `shared.cancel` has not fired.
+        let tx = MetaSubscriberTx(Arc::clone(&q));
+        drop(tx);
+        assert!(q.inner.lock().sender_closed);
     }
 }

@@ -622,6 +622,7 @@ pub(super) async fn resolve_and_stage_rust_daemon_release_inner(
 }
 
 #[cfg(test)]
+#[expect(clippy::disallowed_methods, reason = "test helper task")]
 mod tests {
     use super::*;
     use axum::Router;

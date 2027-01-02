@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 use super::{
     collect_workspace_gitlab_mr_poll_targets, parse_gitlab_mr_url, parse_graphql_mr_node,
     parse_rest_mr_item, poll_gitlab_targets,

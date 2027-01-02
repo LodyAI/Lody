@@ -705,6 +705,7 @@ impl ConvexJwtBroker {
 }
 
 #[cfg(test)]
+#[expect(clippy::disallowed_methods, reason = "test helper task")]
 mod tests {
     use super::*;
     use crate::ConvexE2eeBackend;

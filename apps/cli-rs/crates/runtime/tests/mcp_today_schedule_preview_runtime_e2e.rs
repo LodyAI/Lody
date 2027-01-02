@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 mod support;
 
 use crate::support::DisabledInbox;

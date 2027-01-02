@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 #![cfg(feature = "desktop-next")]
 #![forbid(unsafe_code)]
 
