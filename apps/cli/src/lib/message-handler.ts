@@ -8286,11 +8286,6 @@ export class MessageHandler {
         !this.deletedSessionIds.has(sessionId) &&
         this.sessionManager.getSession(sessionId)?.hasLiveAgentProcess?.() !== false
       );
-      await this.botRuntime.maybeAppendTurnEndDigest({
-        sessionId,
-        turnId,
-        backend,
-      });
       // Clear transient 'working' turnState at turn end while preserving explicit
       // 'blocked' or 'sleeping' states so the sidebar orbit ring does not spin when idle.
       await patchSessionBotMarkerFresh(this.workspaceDocument, sessionId, (current) =>
