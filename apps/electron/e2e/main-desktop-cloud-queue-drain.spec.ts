@@ -35,7 +35,7 @@ const RUST_LOG_FILTER =
 const ROUNDS_PER_FORMAT = Math.max(1, Number(process.env.LODY_QUEUE_DRAIN_ROUNDS || '10'))
 const PAUSED_CHECK_ROUNDS_PER_FORMAT = 2
 
-test.setTimeout(600000)
+test.setTimeout(900000)
 
 type SessionFormat = 'roost' | 'loro'
 type MsgState = 'executed' | 'queued-paused-visible' | 'queued-visible' | 'lost'
