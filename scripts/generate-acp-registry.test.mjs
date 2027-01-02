@@ -90,6 +90,7 @@ void it('excludes builtin duplicates without reintroducing local Kimi fallbacks'
     'kimi',
     'kimi-code',
     'minimax-code',
+    'omp',
     'third-party',
   ].map((id) => ({
     id,
@@ -99,7 +100,7 @@ void it('excludes builtin duplicates without reintroducing local Kimi fallbacks'
   }));
   const ids = normalizeRegistryAgents(agents).map(({ id }) => id);
   assert.ok(ids.includes('third-party'));
-  for (const id of ['antigravity-acp', 'devin', 'dimcode', 'kimi', 'kimi-code', 'minimax-code'])
+  for (const id of ['antigravity-acp', 'devin', 'dimcode', 'kimi', 'kimi-code', 'minimax-code', 'omp'])
     assert.ok(!ids.includes(id));
   const fallbackIds = normalizeRegistryAgents([]).map(({ id }) => id);
   assert.ok(!fallbackIds.includes('kimi'));
@@ -118,7 +119,7 @@ void describe('ACP launch single source of truth (--check)', () => {
     const builtinRaw = JSON.parse(
       await readFile('packages/shared/src/acp/builtin-acp-launch.json', 'utf8')
     );
-    assert.equal(builtinRaw.builtins.length, 12);
+    assert.equal(builtinRaw.builtins.length, 13);
   });
 
   void it('detects drift when registry-generated.ts or builtin-acp-launch.json diverges', async () => {
@@ -146,22 +147,22 @@ void describe('ACP launch single source of truth (--check)', () => {
         await readFile('packages/shared/src/acp/builtin-acp-launch.json', 'utf8')
       );
 
-      await verifyAcpLaunchSingleSourceOfTruth({
-        registryJsonPath: regJson,
-        registryTsPath: regTs,
-        builtinPath: builtinJson,
-      });
+      const verify = () =>
+        verifyAcpLaunchSingleSourceOfTruth({
+          registryJsonPath: regJson,
+          registryTsPath: regTs,
+          builtinPath: builtinJson,
+        });
+      await verify();
 
       await writeFile(regTs, '// drifted\n');
-      await assert.rejects(
-        () =>
-          verifyAcpLaunchSingleSourceOfTruth({
-            registryJsonPath: regJson,
-            registryTsPath: regTs,
-            builtinPath: builtinJson,
-          }),
-        /drifted/
-      );
+      await assert.rejects(verify, /drifted/);
+
+      await writeFile(regTs, renderRegistryTsWrapper());
+      const catalog = JSON.parse(await readFile(builtinJson, 'utf8'));
+      catalog.builtins = catalog.builtins.filter((entry) => entry.agentType !== 'omp');
+      await writeFile(builtinJson, JSON.stringify(catalog));
+      await assert.rejects(verify, /missing required builtin 'omp'/);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
