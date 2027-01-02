@@ -17,6 +17,7 @@ const WORKSPACES = [
 ];
 
 type View =
+  | 'computer-preparing'
   | 'computer-code'
   | 'computer-request'
   | 'computer-expired'
@@ -56,6 +57,7 @@ function Preview({ view }: { view: View }) {
     };
     return {
       accountPairingCode: async () => {
+        if (view === 'computer-preparing') return new Promise(() => {});
         if (view === 'computer-expired')
           throw Object.assign(new Error('e2ee_pairing-expired'), { code: 'pairing-expired' });
         return { pairingString: CODE, expiresAt };
@@ -136,6 +138,17 @@ const enterCode: Story['play'] = async () => {
 };
 
 export const ComputerShowsCode: Story = { args: { view: 'computer-code' } };
+/** The same code as text, for a phone that cannot scan. */
+export const ComputerShowsTextCode: Story = {
+  args: { view: 'computer-code' },
+  play: async () => {
+    const body = within(document.body);
+    await userEvent.click(await body.findByRole('button', { name: 'Show text code' }));
+    await expect(await body.findByTestId('e2ee-add-phone-code')).toBeVisible();
+  },
+};
+/** The code is still being made. */
+export const ComputerPreparesCode: Story = { args: { view: 'computer-preparing' } };
 /** The request arrives about three seconds after the code. */
 export const ComputerAsksToAllow: Story = { args: { view: 'computer-request' } };
 /** The phone opened the workspace first; the code to scan leads, typing is the fallback. */

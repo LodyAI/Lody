@@ -18,9 +18,9 @@ import { requestFailureCode } from '@/lib/e2ee-actionable-failure';
 import { rememberE2eeDeviceApproval } from '@/lib/e2ee-device-notes';
 import { Dialog } from '@/ui/dialog';
 import { E2eeRequestedAt, useRequestedDeviceName } from '../e2ee/e2ee-device-note';
-import { CopyCodeButton, failureKey, qrPayload } from './e2ee-account-pairing';
-import { LedgerQrCode } from './e2ee-ledger-verification';
-import { clock, PrivatePairingSurface, useSecondsLeft } from './e2ee-pairing-shared';
+import { failureKey } from './e2ee-account-pairing';
+import { E2eeAddPhoneCode } from './e2ee-add-phone-code';
+import { PrivatePairingSurface, useSecondsLeft } from './e2ee-pairing-shared';
 
 export type AddPhoneRuntime = Pick<
   E2eeWorkspaceRuntime,
@@ -313,6 +313,9 @@ export function E2eeAddPhoneDialog(props: {
   );
 }
 
+/** How to use the code, as a QR code and as text. */
+const CODE_HELP = ['e2ee.addPhone.show.help', 'e2ee.addPhone.show.manualHelp'];
+
 function AddPhoneContent(props: Parameters<typeof E2eeAddPhoneDialog>[0]) {
   const { onOpenChange, alternatives } = props;
   const { t } = useTranslation();
@@ -320,6 +323,9 @@ function AddPhoneContent(props: Parameters<typeof E2eeAddPhoneDialog>[0]) {
   const { phase, busy, error, excluded, refused, secondsLeft, begin, allow, refuse, toggle } =
     useAddPhone(props);
   const panel = useRef<HTMLDivElement>(null);
+  /** The code shown as text. A new one starts as a QR code again. */
+  const [typedOffer, setTypedOffer] = useState<Offer | null>(null);
+  const asText = phase.kind === 'showing' && phase.offer === typedOffer;
   const complete =
     phase.kind === 'done' && phase.result.workspaces.every((item) => item.outcome === 'admitted');
   const title =
@@ -345,7 +351,9 @@ function AddPhoneContent(props: Parameters<typeof E2eeAddPhoneDialog>[0]) {
           ? 'e2ee.addPhone.declined.help'
           : phase.kind === 'ended'
             ? phase.reason
-            : 'e2ee.addPhone.show.help';
+            : asText
+              ? 'e2ee.addPhone.show.manualHelp'
+              : 'e2ee.addPhone.show.help';
   const close = () => onOpenChange(false);
   const chosen =
     phase.kind === 'confirm'
@@ -366,46 +374,37 @@ function AddPhoneContent(props: Parameters<typeof E2eeAddPhoneDialog>[0]) {
       <PrivatePairingSurface>
         <Dialog.Header>
           <Dialog.Title>{t(title)}</Dialog.Title>
-          <Dialog.Description aria-live="polite">{t(description)}</Dialog.Description>
+          <Dialog.Description aria-live="polite">
+            {phase.kind === 'creating' || phase.kind === 'showing' ? (
+              <span {...stylex.props(styles.codeHelp)}>
+                {CODE_HELP.map((key) => (
+                  <span
+                    key={key}
+                    aria-hidden={key !== description || undefined}
+                    {...stylex.props(
+                      styles.codeHelpText,
+                      key !== description && styles.codeHelpHidden
+                    )}
+                  >
+                    {t(key)}
+                  </span>
+                ))}
+              </span>
+            ) : (
+              t(description)
+            )}
+          </Dialog.Description>
         </Dialog.Header>
         {(phase.kind === 'creating' || phase.kind === 'showing') && (
-          <div {...stylex.props(styles.show)}>
-            <div {...stylex.props(styles.qr)}>
-              {phase.kind === 'showing' ? (
-                <LedgerQrCode
-                  payload={qrPayload(phase.offer.pairingString)}
-                  size={208}
-                  label={t('e2ee.addPhone.qrLabel')}
-                />
-              ) : (
-                <Spinner />
-              )}
-            </div>
-            <p {...stylex.props(styles.note)}>
-              {secondsLeft === null
-                ? t('e2ee.addPhone.show.next')
-                : `${t('e2ee.addPhone.show.next')} ${t('e2ee.auto.expiresIn', {
-                    time: clock(secondsLeft),
-                  })}`}
-            </p>
-            {phase.kind === 'showing' && (
-              <details {...stylex.props(styles.manual)}>
-                <summary {...stylex.props(styles.summary)}>
-                  {t('e2ee.addPhone.show.manual')}
-                </summary>
-                <p {...stylex.props(styles.note)}>{t('e2ee.addPhone.show.manualHelp')}</p>
-                <p
-                  data-testid="e2ee-add-phone-code"
-                  data-text-selectable=""
-                  {...stylex.props(styles.code)}
-                >
-                  {phase.offer.pairingString}
-                </p>
-                <CopyCodeButton value={phase.offer.pairingString} />
-              </details>
-            )}
+          <E2eeAddPhoneCode
+            code={phase.kind === 'showing' ? phase.offer.pairingString : null}
+            asText={asText}
+            secondsLeft={secondsLeft}
+            onSwitch={() => setTypedOffer(phase.kind === 'showing' && !asText ? phase.offer : null)}
+            onCancel={close}
+          >
             {alternatives}
-          </div>
+          </E2eeAddPhoneCode>
         )}
         {phase.kind === 'confirm' && (
           <div {...stylex.props(styles.request)}>
@@ -495,13 +494,8 @@ function AddPhoneContent(props: Parameters<typeof E2eeAddPhoneDialog>[0]) {
             {t(error)}
           </p>
         )}
-        {phase.kind !== 'showing' && (
+        {phase.kind !== 'creating' && phase.kind !== 'showing' && (
           <Dialog.Footer>
-            {phase.kind === 'creating' && (
-              <Button variant="secondary" data-testid="e2ee-add-phone-cancel" onClick={close}>
-                {t('common.cancel')}
-              </Button>
-            )}
             {phase.kind === 'confirm' && (
               <>
                 <Button
@@ -553,42 +547,15 @@ function AddPhoneContent(props: Parameters<typeof E2eeAddPhoneDialog>[0]) {
 }
 
 const styles = stylex.create({
-  show: { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: space[3] },
-  // Scanners need dark modules on a light field in every theme.
-  qr: {
-    boxSizing: 'border-box',
-    display: 'grid',
-    placeItems: 'center',
-    width: 240,
-    height: 240,
-    padding: space[4],
-    borderRadius: radius.large,
-    cornerShape: corner.shape,
-    backgroundColor: '#ffffff',
-    color: '#000000',
-  },
+  // Both instructions share one cell, so the longer one sets the height and switching moves nothing.
+  codeHelp: { display: 'grid' },
+  codeHelpText: { gridArea: '1 / 1' },
+  codeHelpHidden: { visibility: 'hidden' },
   note: {
     margin: 0,
     fontSize: text.subheadlineSize,
     lineHeight: text.subheadlineLeading,
     color: colors.secondaryLabel,
-  },
-  manual: { width: '100%', textAlign: 'center' },
-  summary: {
-    cursor: 'pointer',
-    fontSize: text.subheadlineSize,
-    lineHeight: text.subheadlineLeading,
-    color: colors.secondaryLabel,
-  },
-  code: {
-    marginBlock: space[3],
-    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
-    fontSize: text.bodySize,
-    fontWeight: 600,
-    letterSpacing: '0.04em',
-    overflowWrap: 'anywhere',
-    userSelect: 'all',
-    color: colors.label,
   },
   request: {
     display: 'flex',
