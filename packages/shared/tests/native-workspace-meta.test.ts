@@ -1711,7 +1711,13 @@ describe('remote Session writes', () => {
 
   it('skips duplicate pre-ready reset reload in createRemoteControlState while honoring live resets', async () => {
     const readPaths: string[] = [];
-    let emit: ((event: { kind: 'reset' } | { kind: 'changes'; changes: readonly { path: readonly (string | number)[] }[] }) => void) | null = null;
+    let emit:
+      | ((
+          event:
+            | { kind: 'reset' }
+            | { kind: 'changes'; changes: readonly { path: readonly (string | number)[] }[] }
+        ) => void)
+      | null = null;
     let resolveReady!: () => void;
     const readyPromise = new Promise<void>((resolve) => {
       resolveReady = resolve;
@@ -1753,6 +1759,54 @@ describe('remote Session writes', () => {
     emit?.({ kind: 'reset' });
     await until(() => control.getState().session?.v === 2);
     expect(readPaths).toEqual(['session', 'control', 'session', 'control']);
+    control.close();
+  });
+
+  it('delivers the first live reset to createRemoteLoroHistoryReader behind shareObservation', async () => {
+    let emit:
+      | ((
+          event:
+            | { kind: 'reset' }
+            | { kind: 'changes'; changes: readonly { path: readonly (string | number)[] }[] }
+        ) => void)
+      | null = null;
+    let resolveReady!: () => void;
+    const readyPromise = new Promise<void>((resolve) => {
+      resolveReady = resolve;
+    });
+    const basePort = {
+      readPathAt: async () => ({ value: {}, roomTxId: 1 }),
+      readPath: async () => ({}),
+      applyPatch: async () => ({ frontiers: [] }),
+      readListFields: async () => ({ len: 0, start: 0, rows: [], roomTxId: 0 }),
+      observePaths: (listener: typeof emit) => {
+        emit = listener;
+        // Baseline reset emitted before ready, consumed by the first subscriber (`control`).
+        listener?.({ kind: 'reset' });
+        return { ready: readyPromise, close: () => {} };
+      },
+    };
+    const sharedPort = shareObservation(basePort as never);
+    const control = createRemoteControlState<{ session?: Record<string, unknown> }>(
+      sharedPort,
+      ['session'],
+      {}
+    );
+    resolveReady();
+    await control.ready;
+
+    const reader = createRemoteLoroHistoryReader(sharedPort);
+    const events: string[] = [];
+    const sub = reader.observe((change) => events.push(change.kind));
+    await sub.initial;
+
+    // Wait for ready microtasks, then emit the FIRST live reconnect reset.
+    await Promise.resolve();
+    emit?.({ kind: 'reset' });
+    for (let i = 0; i < 4; i += 1) await Promise.resolve();
+
+    expect(events).toEqual(['structure']);
+    sub.unsubscribe();
     control.close();
   });
 
