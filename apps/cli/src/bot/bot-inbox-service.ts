@@ -4,7 +4,10 @@ import {
   BOT_INBOX_PRIORITY_MIN,
   applyAgentInboxMutation,
   applyHumanInboxAction,
+  canonicalInboxPrKey,
   createAgentInboxCardDoc,
+  escalateInboxEffort,
+  findOpenPrCardConflict,
   getServerNow,
   getSessionRoomId,
   isBotSession,
@@ -186,6 +189,101 @@ export class BotInboxService {
         if (!input.title?.trim()) throw new Error('title is required for create');
         const { sourceSessionId, sourceTurnId, botId } = this.resolveContext(context);
         const cardId = randomUUID();
+        const prKey = input.subject ? canonicalInboxPrKey({ subject: input.subject }) : null;
+        if (prKey) {
+          const existingCards = await readBotInboxCardsFromRepo(
+            this.deps.manager.repo,
+            this.deps.workspaceId,
+            this.deps.userId
+          );
+          const allCards = Object.values(existingCards);
+          const conflict = findOpenPrCardConflict(allCards, {
+            id: cardId,
+            forUserId: this.deps.userId,
+            botId,
+            subject: input.subject,
+          });
+          if (conflict) {
+            throw new Error(
+              `a conflicting open Inbox card already exists for this pull request: ${conflict.id}`
+            );
+          }
+          const sameIdentity = allCards.find(
+            (card) =>
+              card.forUserId === this.deps.userId &&
+              (card.status === 'active' || card.status === 'snoozed') &&
+              canonicalInboxPrKey(card) === prKey
+          );
+          if (sameIdentity) {
+            const effort = escalateInboxEffort({
+              kind: sameIdentity.kind,
+              effort: input.effort ?? sameIdentity.effort,
+              subject: input.subject ?? sameIdentity.subject,
+              options: input.options ?? sameIdentity.options,
+            });
+            const updated = applyAgentInboxMutation(
+              sameIdentity,
+              {
+                title: input.title,
+                ...(input.summary !== undefined ? { summary: input.summary } : {}),
+                ...(input.details !== undefined ? { details: input.details } : {}),
+                ...(input.options !== undefined ? { options: input.options } : {}),
+                ...(input.subject !== undefined ? { subject: input.subject } : {}),
+                ...(input.attachments !== undefined ? { attachments: input.attachments } : {}),
+                ...(input.tickets !== undefined ? { tickets: input.tickets } : {}),
+                ...(input.connections !== undefined ? { connections: input.connections } : {}),
+                ...(input.priority !== undefined ? { priority: input.priority } : {}),
+                ...(input.isBlocking !== undefined ? { isBlocking: input.isBlocking } : {}),
+                ...(input.urgency !== undefined ? { urgency: input.urgency } : {}),
+                ...(effort !== undefined ? { effort } : {}),
+              },
+              now
+            );
+            const saved = await upsertBotInboxCardInRepo(
+              this.deps.manager.repo,
+              this.deps.workspaceId,
+              this.deps.userId,
+              sameIdentity.id,
+              (latest) => {
+                if (!latest) return updated;
+                if (latest.status === 'resolved' || latest.status === 'closed') {
+                  throw new Error('settled inbox cards are immutable');
+                }
+                const nextEffort = escalateInboxEffort({
+                  kind: latest.kind,
+                  effort: input.effort ?? latest.effort,
+                  subject: input.subject ?? latest.subject,
+                  options: input.options ?? latest.options,
+                });
+                return applyAgentInboxMutation(
+                  latest,
+                  {
+                    title: input.title,
+                    ...(input.summary !== undefined ? { summary: input.summary } : {}),
+                    ...(input.details !== undefined ? { details: input.details } : {}),
+                    ...(input.options !== undefined ? { options: input.options } : {}),
+                    ...(input.subject !== undefined ? { subject: input.subject } : {}),
+                    ...(input.attachments !== undefined ? { attachments: input.attachments } : {}),
+                    ...(input.tickets !== undefined ? { tickets: input.tickets } : {}),
+                    ...(input.connections !== undefined ? { connections: input.connections } : {}),
+                    ...(input.priority !== undefined ? { priority: input.priority } : {}),
+                    ...(input.isBlocking !== undefined ? { isBlocking: input.isBlocking } : {}),
+                    ...(input.urgency !== undefined ? { urgency: input.urgency } : {}),
+                    ...(nextEffort !== undefined ? { effort: nextEffort } : {}),
+                  },
+                  now
+                );
+              }
+            );
+            return { item: saved };
+          }
+        }
+        const effort = escalateInboxEffort({
+          kind: input.kind,
+          effort: input.effort,
+          subject: input.subject,
+          options: input.options,
+        });
         const card = createAgentInboxCardDoc({
           id: cardId,
           forUserId: this.deps.userId,
@@ -200,7 +298,7 @@ export class BotInboxService {
           ...(input.priority !== undefined ? { priority: input.priority } : {}),
           ...(input.isBlocking !== undefined ? { isBlocking: input.isBlocking } : {}),
           ...(input.urgency !== undefined ? { urgency: input.urgency } : {}),
-          ...(input.effort !== undefined ? { effort: input.effort } : {}),
+          ...(effort !== undefined ? { effort } : {}),
           ...(input.options !== undefined ? { options: input.options } : {}),
           ...(input.subject !== undefined ? { subject: input.subject } : {}),
           ...(input.attachments !== undefined ? { attachments: input.attachments } : {}),
@@ -221,32 +319,32 @@ export class BotInboxService {
       case 'update': {
         const itemId = input.itemId?.trim();
         if (!itemId) throw new Error('itemId is required for update');
-        const existing = await this.readCard(itemId);
-        if (!existing) throw new Error('Inbox card not found');
-        const next = applyAgentInboxMutation(
-          existing,
-          {
-            ...(input.title !== undefined ? { title: input.title } : {}),
-            ...(input.summary !== undefined ? { summary: input.summary } : {}),
-            ...(input.details !== undefined ? { details: input.details } : {}),
-            ...(input.options !== undefined ? { options: input.options } : {}),
-            ...(input.subject !== undefined ? { subject: input.subject } : {}),
-            ...(input.attachments !== undefined ? { attachments: input.attachments } : {}),
-            ...(input.tickets !== undefined ? { tickets: input.tickets } : {}),
-            ...(input.connections !== undefined ? { connections: input.connections } : {}),
-            ...(input.priority !== undefined ? { priority: input.priority } : {}),
-            ...(input.isBlocking !== undefined ? { isBlocking: input.isBlocking } : {}),
-            ...(input.urgency !== undefined ? { urgency: input.urgency } : {}),
-            ...(input.effort !== undefined ? { effort: input.effort } : {}),
-          },
-          now
-        );
         const saved = await upsertBotInboxCardInRepo(
           this.deps.manager.repo,
           this.deps.workspaceId,
           this.deps.userId,
           itemId,
-          () => next
+          (latest) => {
+            if (!latest) throw new Error('Inbox card not found');
+            return applyAgentInboxMutation(
+              latest,
+              {
+                ...(input.title !== undefined ? { title: input.title } : {}),
+                ...(input.summary !== undefined ? { summary: input.summary } : {}),
+                ...(input.details !== undefined ? { details: input.details } : {}),
+                ...(input.options !== undefined ? { options: input.options } : {}),
+                ...(input.subject !== undefined ? { subject: input.subject } : {}),
+                ...(input.attachments !== undefined ? { attachments: input.attachments } : {}),
+                ...(input.tickets !== undefined ? { tickets: input.tickets } : {}),
+                ...(input.connections !== undefined ? { connections: input.connections } : {}),
+                ...(input.priority !== undefined ? { priority: input.priority } : {}),
+                ...(input.isBlocking !== undefined ? { isBlocking: input.isBlocking } : {}),
+                ...(input.urgency !== undefined ? { urgency: input.urgency } : {}),
+                ...(input.effort !== undefined ? { effort: input.effort } : {}),
+              },
+              now
+            );
+          }
         );
         return { item: saved };
       }
@@ -256,21 +354,21 @@ export class BotInboxService {
         if (input.priority === undefined && input.delta === undefined) {
           throw new Error('priority or delta is required for adjust');
         }
-        const existing = await this.readCard(itemId);
-        if (!existing) throw new Error('Inbox card not found');
-        const rawPriority =
-          input.priority !== undefined ? input.priority : existing.priority + (input.delta ?? 0);
-        const priority = Math.min(
-          BOT_INBOX_PRIORITY_MAX,
-          Math.max(BOT_INBOX_PRIORITY_MIN, rawPriority)
-        );
-        const next = applyAgentInboxMutation(existing, { priority }, now);
         const saved = await upsertBotInboxCardInRepo(
           this.deps.manager.repo,
           this.deps.workspaceId,
           this.deps.userId,
           itemId,
-          () => next
+          (latest) => {
+            if (!latest) throw new Error('Inbox card not found');
+            const rawPriority =
+              input.priority !== undefined ? input.priority : latest.priority + (input.delta ?? 0);
+            const priority = Math.min(
+              BOT_INBOX_PRIORITY_MAX,
+              Math.max(BOT_INBOX_PRIORITY_MIN, rawPriority)
+            );
+            return applyAgentInboxMutation(latest, { priority }, now);
+          }
         );
         return { item: saved };
       }
@@ -286,19 +384,15 @@ export class BotInboxService {
         ) {
           throw new Error('until must be a future timestamp within one year');
         }
-        const existing = await this.readCard(itemId);
-        if (!existing) throw new Error('Inbox card not found');
-        const next = applyAgentInboxMutation(
-          existing,
-          { status: 'snoozed', snoozeUntil: until },
-          now
-        );
         const saved = await upsertBotInboxCardInRepo(
           this.deps.manager.repo,
           this.deps.workspaceId,
           this.deps.userId,
           itemId,
-          () => next
+          (latest) => {
+            if (!latest) throw new Error('Inbox card not found');
+            return applyAgentInboxMutation(latest, { status: 'snoozed', snoozeUntil: until }, now);
+          }
         );
         return { item: saved };
       }
@@ -307,15 +401,15 @@ export class BotInboxService {
         if (!itemId) throw new Error('itemId is required for close');
         const reason = input.reason?.trim();
         if (!reason) throw new Error('reason is required for close');
-        const existing = await this.readCard(itemId);
-        if (!existing) throw new Error('Inbox card not found');
-        const next = applyAgentInboxMutation(existing, { close: { reason } }, now);
         const saved = await upsertBotInboxCardInRepo(
           this.deps.manager.repo,
           this.deps.workspaceId,
           this.deps.userId,
           itemId,
-          () => next
+          (latest) => {
+            if (!latest) throw new Error('Inbox card not found');
+            return applyAgentInboxMutation(latest, { close: { reason } }, now);
+          }
         );
         return { item: saved };
       }
@@ -434,12 +528,6 @@ export class BotInboxService {
     }
 
     const now = this.now();
-    let next: BotInboxCardDoc;
-    try {
-      next = applyHumanInboxAction(existing, toHumanAction(action), now);
-    } catch (error) {
-      return response(sessionId, { ok: false, error: formatErrorMessage(error) });
-    }
     let saved: BotInboxCardDoc;
     try {
       saved = await upsertBotInboxCardInRepo(
@@ -447,7 +535,35 @@ export class BotInboxService {
         this.deps.workspaceId,
         this.deps.userId,
         action.cardId,
-        () => next
+        (latest) => {
+          if (!latest) throw new Error('Inbox card not found');
+          if (latest.forUserId !== this.deps.userId) throw new Error('Inbox card access denied');
+          if (!isGenericInboxSettleAllowed(latest)) {
+            throw new Error('Domain inbox cards require their own settlement path');
+          }
+          if (sessionBotId && latest.botId !== sessionBotId) {
+            throw new Error('Inbox card belongs to another Bot');
+          }
+          if (latest.status === 'resolved' || latest.status === 'closed') {
+            if (latest.status === 'resolved' && action.kind === 'resolve') {
+              const sameOption =
+                (latest.resolution?.optionId ?? undefined) === (action.optionId ?? undefined);
+              const sameNote =
+                normalizeNote(latest.resolution?.note) === normalizeNote(action.note);
+              if (sameOption && sameNote) return latest;
+            }
+            if (latest.status === 'closed' && action.kind === 'dismiss') return latest;
+            throw new Error('Inbox card is already settled');
+          }
+          if (
+            action.kind === 'snooze' &&
+            latest.status === 'snoozed' &&
+            latest.snoozeUntil === action.until
+          ) {
+            return latest;
+          }
+          return applyHumanInboxAction(latest, toHumanAction(action), now);
+        }
       );
     } catch (error) {
       this.deps.logger.debug(`[bot-inbox] persist failed: ${formatErrorMessage(error)}`);

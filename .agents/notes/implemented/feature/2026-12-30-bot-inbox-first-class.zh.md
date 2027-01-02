@@ -16,6 +16,7 @@ Bot 交互卡片此前分散在三套互不对齐的机制里：`SessionMeta.bot
 - **统一生产者**：`lody_bot_send_message` 创建并关联 `inboxCardId`，`BotCollabRequestService` 将收到的 `pending` 同事请求同步至接收方的 Inbox 存储。`BotCollabInboxSource` 仅保留外发通知以及本地私有的 `draft_ready` 草稿审阅（共享 `dedupeKey: bot-collab:<requestId>`，避免重复卡片且绝不把草稿正文同步进 Flock）。
 - **领域归属保护**：领域卡片（`permission`、`secret`、`pr_gate`、`question`）及带领域 `subjectRef` 前缀的卡片拒绝通用 `resolve`/`dismiss`。权限卡走实时 ACP 交互响应，行内问题存于 `SessionDoc.botQuestion`（`botQuestionAnswer:<questionId>`），PR 门禁保留 GitHub `headSha` 校验。
 - **注意力生命周期**：daemon 后台扫描（`BotInboxSweep`）到期恢复 snooze 卡片并确定性唤醒（`botInboxSnooze:<cardId>:<snoozeUntil>`），在 24 小时过期、Bot 归档或会话树失败时重置非零优先级，维护非保护类活跃卡片的前 3 席自动 pacing，按真实对象规模自动升级 `effort`，并防止打开冲突的重复 PR 卡。
+- **系统提示词纪律（2026-12-31 负责人批准）**：`bot-system-prompt.md` 直接移植 DevinBot `bot_main` 的通信规则、文风与去噪音规范、Needs you 建卡卫生、双向门/单向门授权边界及尺度示例（仅替换成 Lody 实际工具名）；内置 Bot skills（含 `bot-onboarding`）暂缓。
 
 ## 否决的方案
 

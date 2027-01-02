@@ -115,9 +115,20 @@ describe('BotDomainCardService', () => {
       outcome: 'failed',
       status: 'rejected',
     });
+
+    now.value = 3_000;
+    const afterSettle = await domain.syncPermissionRequest({
+      sessionId,
+      botId,
+      interactionId: 'perm-1',
+      title: 'Stale title after settle',
+      summary: 'Should not mutate',
+    });
+    expect(afterSettle?.status).toBe('resolved');
+    expect(afterSettle?.title).toBe('Run pnpm check');
   });
 
-  it('guards PR card settlement by expectedHeadSha and closes on conflict', async () => {
+  it('guards PR card settlement by expectedHeadSha, closes on conflict, and never reopens settled cards', async () => {
     const now = { value: 1_000 };
     const { domain, inbox } = await createHarness(now);
     const prUrl = 'https://github.com/LodyAI/Lody/pull/42';
@@ -152,5 +163,17 @@ describe('BotDomainCardService', () => {
     });
     expect(conflict?.status).toBe('closed');
     expect(conflict?.resolution?.status).toBe('conflict');
+
+    now.value = 2_000;
+    const resynced = await domain.syncPrCard({
+      sessionId,
+      botId,
+      prUrl,
+      title: 'Reopen attempt',
+      headSha: 'def67890',
+      base: 'main',
+    });
+    expect(resynced?.status).toBe('closed');
+    expect(resynced?.title).toBe('Merge PR #42');
   });
 });

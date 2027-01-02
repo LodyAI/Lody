@@ -122,13 +122,18 @@ export class BotQuestionService {
     }
     const settled = settleBotQuestionDoc(current, { status: 'withdrawn' }, this.now());
     doc.setBotQuestion(settled);
-    const backend = await createSessionBackend(doc, args.meta);
-    await backend.applyHistoryAction({
-      kind: 'bot-question-settled',
-      questionId: settled.id,
-      status: settled.status === 'open' ? 'withdrawn' : settled.status,
-      settledAt: settled.settledAt ?? this.now(),
-    });
+    try {
+      const backend = await createSessionBackend(doc, args.meta);
+      await backend.applyHistoryAction({
+        kind: 'bot-question-settled',
+        questionId: settled.id,
+        status: settled.status === 'open' ? 'withdrawn' : settled.status,
+        settledAt: settled.settledAt ?? this.now(),
+      });
+    } catch (error) {
+      doc.setBotQuestion(current);
+      throw error;
+    }
     await this.setTurnState(args.sessionId, args.meta, false);
     return settled;
   }
@@ -240,6 +245,7 @@ export class BotQuestionService {
         settledAt: settled.settledAt ?? this.now(),
       });
     } catch (error) {
+      doc.setBotQuestion(current);
       return response(sessionId, { ok: false, error: formatErrorMessage(error) });
     }
     await this.setTurnState(sessionId, meta, false);
