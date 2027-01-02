@@ -175,7 +175,19 @@ fn maps_port_errors_without_leaking_internals() {
     );
     assert_eq!(
         map_automation_error(PortError::new(PortErrorKind::Internal, "unknown")),
+        Error::Internal
+    );
+    assert_eq!(
+        map_automation_write_error(PortError::new(PortErrorKind::Internal, "unknown")),
         Error::Unconfirmed
+    );
+    assert_eq!(
+        map_automation_write_error(PortError::new(PortErrorKind::Timeout, "timed out")),
+        Error::Unconfirmed
+    );
+    assert_eq!(
+        map_automation_read_error(PortError::new(PortErrorKind::Timeout, "timed out")),
+        Error::Busy
     );
     assert_eq!(
         map_automation_error(PortError::new(PortErrorKind::InvalidInput, "bad")),

@@ -989,7 +989,8 @@ mod tests {
             prepare_rpc(save_req).expect("prepare save"),
         )
         .expect_err("dropped save reply");
-        assert_eq!(err, Error::Busy);
+        // A dropped save reply has an unknown write outcome and must stay non-retryable Unconfirmed.
+        assert_eq!(err, Error::Unconfirmed);
         assert_eq!(calls.lock().saves.len(), 1);
         match &calls.lock().saves[0] {
             CodeCollabV3SaveRequest::Single {

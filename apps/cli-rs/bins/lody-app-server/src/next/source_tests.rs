@@ -375,9 +375,21 @@ fn badge_revision_is_monotonic_and_suppresses_unchanged_counts() {
 
 #[test]
 fn history_page_error_maps_catching_up_only_for_bounded_unavailable() {
-    let catching_up = || PortError::new(PortErrorKind::Unavailable, "next_roost_catching_up");
+    let catching_up = || {
+        PortError::with_code(
+            lody_ports::ErrorCode::RoostCatchingUp,
+            "next_roost_catching_up",
+        )
+    };
     assert_eq!(history_page_error(true, catching_up()), Error::CatchingUp);
     assert_eq!(history_page_error(false, catching_up()), Error::Busy);
+    assert_eq!(
+        history_page_error(
+            true,
+            PortError::new(PortErrorKind::Unavailable, "next_roost_catching_up"),
+        ),
+        Error::Busy
+    );
     assert_eq!(
         history_page_error(
             true,
@@ -390,7 +402,7 @@ fn history_page_error_maps_catching_up_only_for_bounded_unavailable() {
             true,
             PortError::new(PortErrorKind::Conflict, "next_roost_catching_up"),
         ),
-        Error::Busy
+        Error::Stale
     );
     assert_eq!(
         history_page_error(
@@ -824,8 +836,8 @@ async fn loro_history_narrows_reverse_truncation_and_marks_oversized_row_unavail
                     truncated: false,
                 });
             }
-            Err(PortError::new(
-                PortErrorKind::Unavailable,
+            Err(PortError::with_code(
+                lody_ports::ErrorCode::HistoryBudgetExceeded,
                 "next_loro_history_budget_exceeded",
             ))
         }
@@ -955,8 +967,8 @@ async fn initial_loro_tail_narrowing_maps_known_revision_conflict_to_stale() {
                 2 => {
                     assert_eq!(req.limit, 1);
                     assert_eq!(req.expected_room_tx_id, Some(7));
-                    Err(PortError::new(
-                        PortErrorKind::Unavailable,
+                    Err(PortError::with_code(
+                        lody_ports::ErrorCode::HistoryBudgetExceeded,
                         "next_loro_history_budget_exceeded",
                     ))
                 }

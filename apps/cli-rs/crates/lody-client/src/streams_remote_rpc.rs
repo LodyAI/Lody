@@ -105,8 +105,27 @@ fn invalid() -> PortError {
     PortError::new(PortErrorKind::Unavailable, "invalid_remote_rpc_response")
 }
 
+fn parse_remote_error_code(raw: &str) -> lody_ports::ErrorCode {
+    match raw {
+        "permission_denied" | "forbidden" | "e2ee_rpc_denied" => lody_ports::ErrorCode::Forbidden,
+        "peer_denied" => lody_ports::ErrorCode::PeerDenied,
+        "e2ee_workspace_locked" => lody_ports::ErrorCode::E2eeWorkspaceLocked,
+        "e2ee_peer_missing" => lody_ports::ErrorCode::E2eePeerMissing,
+        "invalid_params" | "invalid_request" => lody_ports::ErrorCode::InvalidInput,
+        "not_found" => lody_ports::ErrorCode::NotFound,
+        "unsupported_method" | "method_not_found" => lody_ports::ErrorCode::CapabilityUnavailable,
+        "rpc_pre_send_timeout" => lody_ports::ErrorCode::RpcPreSendTimeout,
+        "timeout" | "rpc_timeout" => lody_ports::ErrorCode::Timeout,
+        "conflict" => lody_ports::ErrorCode::Conflict,
+        "machine_unavailable" => lody_ports::ErrorCode::MachineUnavailable,
+        "machine_offline" => lody_ports::ErrorCode::MachineOffline,
+        "rpc_unavailable" => lody_ports::ErrorCode::RpcUnavailable,
+        _ => lody_ports::ErrorCode::UpstreamUnavailable,
+    }
+}
+
 fn remote_error(code: Option<&str>) -> PortError {
-    let code = code
+    let raw = code
         .filter(|s| {
             !s.is_empty()
                 && s.len() <= 64
@@ -114,16 +133,7 @@ fn remote_error(code: Option<&str>) -> PortError {
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
         })
         .unwrap_or("remote_rpc_failed");
-    let kind = match code {
-        "permission_denied" | "forbidden" | "e2ee_rpc_denied" => PortErrorKind::Forbidden,
-        "invalid_params" | "invalid_request" => PortErrorKind::InvalidInput,
-        "not_found" => PortErrorKind::NotFound,
-        "unsupported_method" | "method_not_found" => PortErrorKind::CapabilityUnavailable,
-        "timeout" | "rpc_timeout" | "rpc_pre_send_timeout" => PortErrorKind::Timeout,
-        "conflict" => PortErrorKind::Conflict,
-        _ => PortErrorKind::Unavailable,
-    };
-    PortError::new(kind, code)
+    PortError::with_code(parse_remote_error_code(raw), raw)
 }
 
 fn map_post_send_transport_err(err: PortError) -> PortError {
@@ -760,8 +770,8 @@ impl RemoteMachineRpcPort for StreamsRemoteMachineRpc {
                             if let Some(engine) = self.engine.upgrade() {
                                 match engine.workspace_security_mode(ws) {
                                     WorkspaceSecurityMode::Unknown => {
-                                        return Err(PortError::new(
-                                            PortErrorKind::Forbidden,
+                                        return Err(PortError::with_code(
+                                            lody_ports::ErrorCode::E2eeWorkspaceLocked,
                                             "e2ee_workspace_locked",
                                         ));
                                     }
@@ -810,14 +820,22 @@ impl RemoteMachineRpcPort for StreamsRemoteMachineRpc {
                                     WorkspaceSecurityMode::Plaintext => {}
                                 }
                             }
-                            let msg = match err.message.as_str() {
-                                "machine_unavailable"
-                                | "machine_offline"
-                                | "e2ee_peer_missing"
-                                | "rpc_unavailable" => err.message,
-                                _ => "rpc_unavailable".to_string(),
+                            let (code, msg) = match err.code() {
+                                lody_ports::ErrorCode::MachineUnavailable => {
+                                    (lody_ports::ErrorCode::MachineUnavailable, err.message)
+                                }
+                                lody_ports::ErrorCode::MachineOffline => {
+                                    (lody_ports::ErrorCode::MachineOffline, err.message)
+                                }
+                                lody_ports::ErrorCode::E2eePeerMissing => {
+                                    (lody_ports::ErrorCode::E2eePeerMissing, err.message)
+                                }
+                                _ => (
+                                    lody_ports::ErrorCode::RpcUnavailable,
+                                    "rpc_unavailable".to_string(),
+                                ),
                             };
-                            Err(PortError::new(PortErrorKind::Unavailable, msg))
+                            Err(PortError::with_code(code, msg))
                         }
                         _ => Err(err),
                     }

@@ -257,7 +257,7 @@ fn dispatch_bounds_errors_and_titles_and_isolates_port_failures() {
             &stub,
             meta,
         ),
-        Err(Error::Busy)
+        Err(Error::Unconfirmed)
     );
 
     *stub.title_reply.lock() = Some(Ok(SessionGenerateTitleOutcome::ok("s-1", "   \n\t  ")));

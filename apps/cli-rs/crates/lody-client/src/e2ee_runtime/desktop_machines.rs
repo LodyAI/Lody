@@ -257,7 +257,7 @@ impl LoroE2eeRuntimeEngine {
         let gid = custody.scope.group_id;
         let ledger = match self.load_verified_ledger_view_for_desktop(ws, gid).await {
             Ok(ledger) => ledger,
-            Err(err) if err.message == "e2ee_upgrade-required" => {
+            Err(err) if err.code() == lody_ports::ErrorCode::E2eeUpgradeRequired => {
                 return Ok(DesktopEncryptedWorkspaceState {
                     membership_id: None,
                     may_write: false,

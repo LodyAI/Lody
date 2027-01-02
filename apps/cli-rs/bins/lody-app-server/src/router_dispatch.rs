@@ -577,7 +577,7 @@ impl PendingRequestWork {
                         .await;
                     }
                     ClientRole::UiClient => {
-                        ctx.dispatch_ui_client(
+                        let ui_call = ctx.dispatch_ui_client(
                             RpcCall {
                                 id,
                                 req_id_str: &req_id_str,
@@ -591,8 +591,20 @@ impl PendingRequestWork {
                             next_cancel,
                             #[cfg(feature = "desktop-next")]
                             cancel_accepted,
-                        )
-                        .await;
+                        );
+                        #[cfg(feature = "desktop-next")]
+                        {
+                            crate::router_helpers::next_wire::scope_next_request_log_context(
+                                &method,
+                                &req_id_str,
+                                ui_call,
+                            )
+                            .await;
+                        }
+                        #[cfg(not(feature = "desktop-next"))]
+                        {
+                            ui_call.await;
+                        }
                     }
                     ClientRole::AgentRunner => {
                         ctx.dispatch_agent_runner(

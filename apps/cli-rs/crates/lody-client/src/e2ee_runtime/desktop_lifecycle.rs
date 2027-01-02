@@ -209,12 +209,17 @@ pub(super) fn wipe_reason_code(reason: WipeReason) -> &'static str {
 
 pub(super) fn map_desktop_runtime_err(err: &RuntimeError) -> PortError {
     match err {
-        RuntimeError::PendingWipe { reason } => {
-            PortError::new(PortErrorKind::Forbidden, wipe_reason_code(*reason))
-        }
-        RuntimeError::UpgradeRequired { .. } => {
-            PortError::new(PortErrorKind::Forbidden, "e2ee_upgrade-required")
-        }
+        RuntimeError::PendingWipe { reason } => PortError::with_code(
+            match reason {
+                WipeReason::DeviceRevoked => lody_ports::ErrorCode::E2eeDeviceRevoked,
+                WipeReason::MemberRemoved => lody_ports::ErrorCode::E2eeMemberRemoved,
+            },
+            wipe_reason_code(*reason),
+        ),
+        RuntimeError::UpgradeRequired { .. } => PortError::with_code(
+            lody_ports::ErrorCode::E2eeUpgradeRequired,
+            "e2ee_upgrade-required",
+        ),
         other => map_runtime_err(other),
     }
 }
@@ -536,16 +541,24 @@ impl LoroE2eeRuntimeEngine {
             .load(&scope)
             .await
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
-            .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "e2ee_missing-binding"))?;
+            .ok_or_else(|| {
+                PortError::with_code(
+                    lody_ports::ErrorCode::E2eeMissingBinding,
+                    "e2ee_missing-binding",
+                )
+            })?;
         if let Some(wipe) = stored.safety_flags.effective_wipe_reason() {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
+            return Err(PortError::with_code(
+                match wipe {
+                    WipeReason::DeviceRevoked => lody_ports::ErrorCode::E2eeDeviceRevoked,
+                    WipeReason::MemberRemoved => lody_ports::ErrorCode::E2eeMemberRemoved,
+                },
                 wipe_reason_code(wipe),
             ));
         }
         if stored.custody_blob.is_empty() {
-            return Err(PortError::new(
-                PortErrorKind::NotFound,
+            return Err(PortError::with_code(
+                lody_ports::ErrorCode::E2eeMissingBinding,
                 "e2ee_missing-binding",
             ));
         }
@@ -553,8 +566,8 @@ impl LoroE2eeRuntimeEngine {
         let container = CustodyContainer::decode(&stored.custody_blob)
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
         if container.wiped {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
+            return Err(PortError::with_code(
+                lody_ports::ErrorCode::E2eeDeviceRevoked,
                 "e2ee_device_revoked",
             ));
         }
@@ -972,10 +985,12 @@ impl LoroE2eeRuntimeEngine {
         let ws_lock = self.desktop_workspace_lock(&real_ws);
         let _ws_guard = ws_lock.lock().await;
         let fresh_entries = self.load_creations_map().await?;
-        let entry = fresh_entries
-            .get(&entry_key)
-            .cloned()
-            .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "e2ee_missing-binding"))?;
+        let entry = fresh_entries.get(&entry_key).cloned().ok_or_else(|| {
+            PortError::with_code(
+                lody_ports::ErrorCode::E2eeMissingBinding,
+                "e2ee_missing-binding",
+            )
+        })?;
         if entry.genesis_hash_hex != genesis_hash {
             return Err(PortError::new(PortErrorKind::Conflict, "e2ee_conflict"));
         }
@@ -1185,7 +1200,10 @@ impl LoroE2eeRuntimeEngine {
                     reason = "missing_store_row",
                     "e2ee desktop_open missing binding"
                 );
-                PortError::new(PortErrorKind::NotFound, "e2ee_missing-binding")
+                PortError::with_code(
+                    lody_ports::ErrorCode::E2eeMissingBinding,
+                    "e2ee_missing-binding",
+                )
             })?;
         if let Some(wipe) = stored.safety_flags.effective_wipe_reason() {
             return Err(PortError::new(
@@ -1449,9 +1467,10 @@ impl LoroE2eeRuntimeEngine {
             self.has_matching_desktop_reader(workspace_id, expected_account, &acct_res);
         if !has_matching_reader {
             return match self.pinned_mode(workspace_id) {
-                Some(WorkspaceSecurityMode::Encrypted { .. }) => {
-                    Err(PortError::new(PortErrorKind::Unavailable, "e2ee_not_open"))
-                }
+                Some(WorkspaceSecurityMode::Encrypted { .. }) => Err(PortError::with_code(
+                    lody_ports::ErrorCode::E2eeNotOpen,
+                    "e2ee_not_open",
+                )),
                 _ => Err(PortError::new(
                     PortErrorKind::NotFound,
                     "e2ee_missing-binding",
@@ -1511,7 +1530,10 @@ impl LoroE2eeRuntimeEngine {
                     wipe_reason_code(wipe),
                 ));
             }
-            return Err(PortError::new(PortErrorKind::Unavailable, "e2ee_not_open"));
+            return Err(PortError::with_code(
+                lody_ports::ErrorCode::E2eeNotOpen,
+                "e2ee_not_open",
+            ));
         }
 
         let rt = self
@@ -1527,7 +1549,10 @@ impl LoroE2eeRuntimeEngine {
                     wipe_reason_code(wipe),
                 ));
             }
-            return Err(PortError::new(PortErrorKind::Unavailable, "e2ee_not_open"));
+            return Err(PortError::with_code(
+                lody_ports::ErrorCode::E2eeNotOpen,
+                "e2ee_not_open",
+            ));
         }
 
         let ledger_start_ms = self.clock.now_epoch_ms().as_i64();
@@ -1552,7 +1577,10 @@ impl LoroE2eeRuntimeEngine {
             }
             Err(err @ (RuntimeError::Locked | RuntimeError::NotInitialized)) => {
                 drop(self.handle_runtime_err(workspace_id, err));
-                return Err(PortError::new(PortErrorKind::Unavailable, "e2ee_not_open"));
+                return Err(PortError::with_code(
+                    lody_ports::ErrorCode::E2eeNotOpen,
+                    "e2ee_not_open",
+                ));
             }
             Err(err) => {
                 lody_telemetry::tracing::warn!(
@@ -1594,7 +1622,10 @@ impl LoroE2eeRuntimeEngine {
                 }
                 Err(err @ (RuntimeError::Locked | RuntimeError::NotInitialized)) => {
                     drop(self.handle_runtime_err(workspace_id, err));
-                    return Err(PortError::new(PortErrorKind::Unavailable, "e2ee_not_open"));
+                    return Err(PortError::with_code(
+                        lody_ports::ErrorCode::E2eeNotOpen,
+                        "e2ee_not_open",
+                    ));
                 }
                 Err(err) => {
                     lody_telemetry::tracing::warn!(
@@ -1677,7 +1708,12 @@ impl LoroE2eeRuntimeEngine {
             .load(&scope)
             .await
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
-            .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "e2ee_missing-binding"))?;
+            .ok_or_else(|| {
+                PortError::with_code(
+                    lody_ports::ErrorCode::E2eeMissingBinding,
+                    "e2ee_missing-binding",
+                )
+            })?;
         if stored.custody_blob.is_empty() || stored.safety_flags.effective_wipe_reason().is_some() {
             return Err(PortError::new(
                 PortErrorKind::NotFound,
@@ -1720,7 +1756,12 @@ impl LoroE2eeRuntimeEngine {
             .load(&scope)
             .await
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
-            .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "e2ee_missing-binding"))?;
+            .ok_or_else(|| {
+                PortError::with_code(
+                    lody_ports::ErrorCode::E2eeMissingBinding,
+                    "e2ee_missing-binding",
+                )
+            })?;
         if !stored.custody_blob.is_empty()
             && let Ok(container) = CustodyContainer::decode(&stored.custody_blob)
         {
@@ -1849,7 +1890,12 @@ impl LoroE2eeRuntimeEngine {
             .load(&scope)
             .await
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
-            .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "e2ee_missing-binding"))?;
+            .ok_or_else(|| {
+                PortError::with_code(
+                    lody_ports::ErrorCode::E2eeMissingBinding,
+                    "e2ee_missing-binding",
+                )
+            })?;
         if stored.ledger_checkpoint_cbor.is_empty() {
             return Err(PortError::new(
                 PortErrorKind::NotFound,
@@ -2024,9 +2070,12 @@ impl LoroE2eeRuntimeEngine {
         let status = self
             .build_desktop_runtime_status(workspace_id, None, None, None)
             .await?;
-        let genesis_hash = status["genesisHash"]
-            .as_str()
-            .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "e2ee_missing-binding"))?;
+        let genesis_hash = status["genesisHash"].as_str().ok_or_else(|| {
+            PortError::with_code(
+                lody_ports::ErrorCode::E2eeMissingBinding,
+                "e2ee_missing-binding",
+            )
+        })?;
         let gid = decode_hex_32(genesis_hash, "genesisHash")?;
         let scope = self.custody_scope(gid);
         let stored = self
@@ -2034,7 +2083,12 @@ impl LoroE2eeRuntimeEngine {
             .load(&scope)
             .await
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
-            .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "e2ee_missing-binding"))?;
+            .ok_or_else(|| {
+                PortError::with_code(
+                    lody_ports::ErrorCode::E2eeMissingBinding,
+                    "e2ee_missing-binding",
+                )
+            })?;
         let ckpt = LedgerCheckpointPayload::decode(&stored.ledger_checkpoint_cbor)
             .map_err(|e| map_desktop_runtime_err(&e))?;
         let (records, _) = self.load_workspace_records_and_position(workspace_id);

@@ -1051,10 +1051,7 @@ fn project_snapshot(snap: TerminalSnapshot, attached: bool) -> Value {
 }
 
 fn map_terminal_err(err: lody_ports::PortError) -> Error {
-    match err.kind {
-        PortErrorKind::NotFound => Error::Stale,
-        _ => port(err),
-    }
+    crate::router_helpers::next_wire::port_stale_write("terminal", err)
 }
 
 impl Host {

@@ -152,14 +152,24 @@ impl SessionHandle {
         self.event_tx
             .send(ActorEvent::WakeInbox)
             .await
-            .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor closed"))
+            .map_err(|_| {
+                PortError::with_code(
+                    lody_ports::ErrorCode::SessionActorClosed,
+                    "session actor closed",
+                )
+            })
     }
 
     pub async fn send_event(&self, event: KernelEvent) -> PortResult<()> {
         self.event_tx
             .send(ActorEvent::Kernel(event))
             .await
-            .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor closed"))
+            .map_err(|_| {
+                PortError::with_code(
+                    lody_ports::ErrorCode::SessionActorClosed,
+                    "session actor closed",
+                )
+            })
     }
 
     pub fn try_send_event(&self, event: KernelEvent) -> PortResult<()> {
@@ -190,7 +200,12 @@ impl SessionHandle {
                 reply: tx,
             })
             .await
-            .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor closed"))?;
+            .map_err(|_| {
+                PortError::with_code(
+                    lody_ports::ErrorCode::SessionActorClosed,
+                    "session actor closed",
+                )
+            })?;
         match rx.await {
             Ok(res) => res,
             Err(_) => Ok(CancelOutcome::default()),
@@ -205,7 +220,12 @@ impl SessionHandle {
                 reply: tx,
             })
             .await
-            .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor closed"))?;
+            .map_err(|_| {
+                PortError::with_code(
+                    lody_ports::ErrorCode::SessionActorClosed,
+                    "session actor closed",
+                )
+            })?;
         rx.await.log_trace_if_err("actor.reply_permission_ack");
         Ok(())
     }
@@ -218,7 +238,12 @@ impl SessionHandle {
                 reply: tx,
             })
             .await
-            .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor closed"))?;
+            .map_err(|_| {
+                PortError::with_code(
+                    lody_ports::ErrorCode::SessionActorClosed,
+                    "session actor closed",
+                )
+            })?;
         rx.await.map_err(|_| {
             PortError::new(PortErrorKind::Unavailable, "session actor dropped reply")
         })?
@@ -229,7 +254,12 @@ impl SessionHandle {
         self.control_tx
             .send(ControlCommand::Archive { reply: tx })
             .await
-            .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor closed"))?;
+            .map_err(|_| {
+                PortError::with_code(
+                    lody_ports::ErrorCode::SessionActorClosed,
+                    "session actor closed",
+                )
+            })?;
         rx.await.map_err(|_| {
             PortError::new(PortErrorKind::Unavailable, "session actor dropped reply")
         })?
@@ -240,7 +270,12 @@ impl SessionHandle {
         self.control_tx
             .send(ControlCommand::InspectPhase { reply: tx })
             .await
-            .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor closed"))?;
+            .map_err(|_| {
+                PortError::with_code(
+                    lody_ports::ErrorCode::SessionActorClosed,
+                    "session actor closed",
+                )
+            })?;
         rx.await
             .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor dropped reply"))
     }
@@ -250,7 +285,12 @@ impl SessionHandle {
         self.control_tx
             .send(ControlCommand::InspectStatus { now_ms, reply: tx })
             .await
-            .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor closed"))?;
+            .map_err(|_| {
+                PortError::with_code(
+                    lody_ports::ErrorCode::SessionActorClosed,
+                    "session actor closed",
+                )
+            })?;
         rx.await
             .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor dropped reply"))
     }
@@ -260,7 +300,12 @@ impl SessionHandle {
         self.control_tx
             .send(ControlCommand::InspectWorkdir { reply: tx })
             .await
-            .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor closed"))?;
+            .map_err(|_| {
+                PortError::with_code(
+                    lody_ports::ErrorCode::SessionActorClosed,
+                    "session actor closed",
+                )
+            })?;
         rx.await
             .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor dropped reply"))
     }
@@ -270,7 +315,12 @@ impl SessionHandle {
         self.control_tx
             .send(ControlCommand::InspectDrivingUser { reply: tx })
             .await
-            .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor closed"))?;
+            .map_err(|_| {
+                PortError::with_code(
+                    lody_ports::ErrorCode::SessionActorClosed,
+                    "session actor closed",
+                )
+            })?;
         rx.await
             .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor dropped reply"))
     }
@@ -280,7 +330,12 @@ impl SessionHandle {
         self.control_tx
             .send(ControlCommand::InspectInboxPaused { reply: tx })
             .await
-            .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor closed"))?;
+            .map_err(|_| {
+                PortError::with_code(
+                    lody_ports::ErrorCode::SessionActorClosed,
+                    "session actor closed",
+                )
+            })?;
         rx.await
             .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor dropped reply"))
     }
@@ -292,7 +347,12 @@ impl SessionHandle {
         self.control_tx
             .send(ControlCommand::InspectActiveInvocation { reply: tx })
             .await
-            .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor closed"))?;
+            .map_err(|_| {
+                PortError::with_code(
+                    lody_ports::ErrorCode::SessionActorClosed,
+                    "session actor closed",
+                )
+            })?;
         rx.await
             .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor dropped reply"))
     }
@@ -302,7 +362,12 @@ impl SessionHandle {
         self.control_tx
             .send(ControlCommand::InspectLiveAgentPid { reply: tx })
             .await
-            .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor closed"))?;
+            .map_err(|_| {
+                PortError::with_code(
+                    lody_ports::ErrorCode::SessionActorClosed,
+                    "session actor closed",
+                )
+            })?;
         rx.await
             .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor dropped reply"))
     }

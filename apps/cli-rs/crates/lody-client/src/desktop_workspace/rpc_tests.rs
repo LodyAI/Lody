@@ -331,8 +331,8 @@ impl ClientE2eeEngine for FakeE2ee {
             }
             "desktop_content_streams_token" => {
                 if self.access_lost.load(Ordering::Relaxed) {
-                    return Err(PortError::new(
-                        PortErrorKind::Forbidden,
+                    return Err(PortError::with_code(
+                        lody_ports::ErrorCode::E2eeDeviceRevoked,
                         "e2ee_device_revoked",
                     ));
                 }
@@ -1211,7 +1211,7 @@ async fn append_envelope_cancel_aborts_transient_retry_sleep_immediately() {
     });
     wait_for_count(&h.http.append_calls_tx, 1).await;
     tokio::task::yield_now().await;
-    ch_cancel.kill("e2ee_rpc_closed");
+    ch_cancel.kill(lody_ports::ErrorCode::E2eeRpcClosed, "e2ee_rpc_closed");
     // Must complete without advancing fake time past the 150ms retry sleep.
     let err = tokio::time::timeout(Duration::from_millis(50), append_task)
         .await
@@ -1265,15 +1265,15 @@ async fn register_pending_rejects_duplicate_and_drop_only_clears_owned_slot() {
 
 #[tokio::test]
 async fn spawn_reader_exits_on_terminal_locked_and_upgrade_required_token_errors() {
-    for (ws_id, err_kind, err_msg) in [
+    for (ws_id, err_code, err_msg) in [
         (
             "ws-rpc-term-lock",
-            PortErrorKind::Forbidden,
+            lody_ports::ErrorCode::E2eeNotOpen,
             "e2ee_not_open",
         ),
         (
             "ws-rpc-term-upg",
-            PortErrorKind::Forbidden,
+            lody_ports::ErrorCode::E2eeUpgradeRequired,
             "e2ee_upgrade-required",
         ),
     ] {
@@ -1294,7 +1294,7 @@ async fn spawn_reader_exits_on_terminal_locked_and_upgrade_required_token_errors
 
         // Initial warm succeeds; the 401 read invalidates the cached token, causing
         // spawn_reader's next get_token() call to hit the terminal error.
-        *h.e2ee.content_token_err.lock() = Some(PortError::new(err_kind, err_msg));
+        *h.e2ee.content_token_err.lock() = Some(PortError::with_code(err_code, err_msg));
         tokio::time::timeout(Duration::from_secs(2), channel.cancel.cancelled())
             .await
             .expect("spawn_reader must terminate channel on terminal get_token error");

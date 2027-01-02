@@ -516,14 +516,14 @@ impl LoroE2eeRuntimeEngine {
                 (genesis_hash, pinned_gid)
             }
             Some(WorkspaceSecurityMode::Plaintext | WorkspaceSecurityMode::Unknown) => {
-                return Err(PortError::new(
-                    PortErrorKind::Forbidden,
+                return Err(PortError::with_code(
+                    lody_ports::ErrorCode::E2eeNotEncrypted,
                     "e2ee workspace is not in encrypted mode",
                 ));
             }
             None => {
-                return Err(PortError::new(
-                    PortErrorKind::NotFound,
+                return Err(PortError::with_code(
+                    lody_ports::ErrorCode::E2eeNotPinned,
                     "e2ee workspace is not pinned yet",
                 ));
             }
@@ -538,8 +538,12 @@ impl LoroE2eeRuntimeEngine {
             }
         };
         if let Some(reason) = revoked_reason {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
+            let code = match reason {
+                loro_e2ee::WipeReason::DeviceRevoked => lody_ports::ErrorCode::E2eeDeviceRevoked,
+                loro_e2ee::WipeReason::MemberRemoved => lody_ports::ErrorCode::E2eeMemberRemoved,
+            };
+            return Err(PortError::with_code(
+                code,
                 format!("{E2EE_REASON_REVOKED}{}", reason.as_str()),
             ));
         }
@@ -567,34 +571,38 @@ impl LoroE2eeRuntimeEngine {
             .await
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
             .ok_or_else(|| {
-                PortError::new(
-                    PortErrorKind::NotFound,
+                PortError::with_code(
+                    lody_ports::ErrorCode::E2eeCustodyNotInitialized,
                     "e2ee workspace custody not initialized",
                 )
             })?;
 
         if let Some(wipe) = loaded.safety_flags.effective_wipe_reason() {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
+            let code = match wipe {
+                loro_e2ee::WipeReason::DeviceRevoked => lody_ports::ErrorCode::E2eeDeviceRevoked,
+                loro_e2ee::WipeReason::MemberRemoved => lody_ports::ErrorCode::E2eeMemberRemoved,
+            };
+            return Err(PortError::with_code(
+                code,
                 format!("{E2EE_REASON_PENDING_WIPE}{}", wipe.as_str()),
             ));
         }
         if loaded.upgrade_required || !loaded.safety_flags.upgrade_halts.is_empty() {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
+            return Err(PortError::with_code(
+                lody_ports::ErrorCode::E2eeUpgradeRequired,
                 format!("{E2EE_REASON_UPGRADE_REQUIRED}workspace upgrade required"),
             ));
         }
         if loaded.custody_blob.is_empty() {
-            return Err(PortError::new(
-                PortErrorKind::NotFound,
+            return Err(PortError::with_code(
+                lody_ports::ErrorCode::E2eeCustodyEmpty,
                 "e2ee workspace custody blob is empty",
             ));
         }
         if !is_unlocked {
-            return Err(PortError::new(
-                PortErrorKind::Unavailable,
-                "e2ee workspace is locked; unlock before accessing device credential",
+            return Err(PortError::with_code(
+                lody_ports::ErrorCode::E2eeWorkspaceLocked,
+                "e2ee_workspace_locked",
             ));
         }
 

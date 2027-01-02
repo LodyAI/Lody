@@ -19,8 +19,8 @@ fn existing_user_status(entry: &Value, turn_id: &str, text: &str) -> PortResult<
         .or_else(|| entry["text"].as_str())
         .unwrap_or_default();
     if saved != text {
-        return Err(PortError::new(
-            PortErrorKind::Conflict,
+        return Err(PortError::with_code(
+            lody_ports::ErrorCode::RoostIdentityConflict,
             format!("User turn '{turn_id}' already exists with different content"),
         ));
     }

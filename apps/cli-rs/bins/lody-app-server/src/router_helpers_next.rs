@@ -17,8 +17,8 @@ use lody_mobile_projection::next_interactions::{
 };
 #[cfg(test)]
 use lody_ports::PermissionDecision;
+use lody_ports::PortError;
 use lody_ports::data_plane::{LocalDraftEdit, LocalDraftSaveContent};
-use lody_ports::{PortError, PortErrorKind};
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -75,15 +75,13 @@ pub(crate) fn parse_wire_edit_token(bound: &str) -> Result<(String, u64), Error>
 }
 
 pub(crate) fn map_edit_err(err: PortError, is_start: bool) -> Error {
-    match err.kind {
-        PortErrorKind::NotFound => Error::Stale,
-        PortErrorKind::Conflict if is_start => Error::Busy,
-        PortErrorKind::Conflict => Error::Stale,
-        PortErrorKind::CapabilityUnavailable => Error::Unsupported,
-        PortErrorKind::InvalidInput => Error::InvalidRequest,
-        PortErrorKind::Forbidden => Error::Unauthorized,
-        _ => crate::router_helpers::next_wire::port(err),
-    }
+    use crate::router_helpers::next_wire::{DomainConflictPolicy as P, OpAccess::Write, port_op};
+    let (op, policy) = if is_start {
+        ("queue.edit_start", P::EditStart)
+    } else {
+        ("queue.edit", P::StaleOnNotFound)
+    };
+    port_op(op, Write, policy, err)
 }
 
 pub(crate) fn build_canonical_queue_edit(

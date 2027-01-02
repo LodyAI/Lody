@@ -24,14 +24,14 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-/// Maps a `PortErrorKind` from local Flock/engine reads to canonical `NextError`.
-pub(super) fn map_flock_err(err_kind: PortErrorKind) -> NextError {
-    match err_kind {
-        PortErrorKind::Forbidden => NextError::Unauthorized,
-        PortErrorKind::InvalidInput => NextError::InvalidRequest,
-        PortErrorKind::Unavailable | PortErrorKind::Conflict => NextError::Busy,
-        _ => NextError::Unconfirmed,
-    }
+/// Maps a `PortError` from local Flock/engine reads to canonical `NextError`.
+pub(super) fn map_flock_err(err: lody_ports::PortError) -> NextError {
+    crate::router_helpers::next_wire::port_op(
+        "workspace.flock_read",
+        crate::router_helpers::next_wire::OpAccess::Read,
+        crate::router_helpers::next_wire::DomainConflictPolicy::Default,
+        err,
+    )
 }
 
 pub(super) fn scan_room_prefixes(
@@ -56,7 +56,7 @@ pub(super) fn scan_room_prefixes(
         ) {
             Ok(batch) => batch,
             Err(err) if err.kind == PortErrorKind::NotFound => continue,
-            Err(err) => return Err(map_flock_err(err.kind)),
+            Err(err) => return Err(map_flock_err(err)),
         };
         for (k, v) in batch {
             let approx_bytes = serde_json::to_vec(&v).map(|b| b.len()).unwrap_or(0);
@@ -229,7 +229,7 @@ async fn capture_schedules(
             },
         )
         .await
-        .map_err(|err| map_flock_err(err.kind))?;
+        .map_err(map_flock_err)?;
     let AppResponse::SchedulesListed { result } = response else {
         return Err(NextError::Unconfirmed);
     };
@@ -327,10 +327,13 @@ pub(super) async fn load_schedule_meta(
     let view = runtime
         .get_local_schedule_definition(caller, ws.clone(), schedule_id.to_owned())
         .await
-        .map_err(|err| match err.kind {
-            PortErrorKind::NotFound => NextError::Stale,
-            PortErrorKind::Forbidden => NextError::Unauthorized,
-            other => map_flock_err(other),
+        .map_err(|err| {
+            crate::router_helpers::next_wire::port_op(
+                "workspace.schedule_meta",
+                crate::router_helpers::next_wire::OpAccess::Read,
+                crate::router_helpers::next_wire::DomainConflictPolicy::StaleOnNotFound,
+                err,
+            )
         })?;
     let Some(view) = view else {
         return Ok(None);

@@ -2489,8 +2489,8 @@ fn append_with_projection(
                 entry: existing.entry.clone(),
             });
         }
-        return Err(PortError::new(
-            PortErrorKind::Conflict,
+        return Err(PortError::with_code(
+            lody_ports::ErrorCode::RoostIdentityConflict,
             format!("Roost turn '{tid}' already exists with different content"),
         ));
     }

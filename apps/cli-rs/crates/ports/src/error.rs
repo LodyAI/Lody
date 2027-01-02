@@ -43,8 +43,33 @@ pub enum ErrorCode {
     MachineSigningUnavailable,
     EntitlementReadOnly,
     Timeout,
+    RpcPreSendTimeout,
     UpstreamUnavailable,
+    RpcUnavailable,
+    MachineUnavailable,
+    MachineOffline,
+    RoostCatchingUp,
+    HistoryBudgetExceeded,
+    SessionActorClosed,
     RateLimited,
+    E2eeDeviceRevoked,
+    E2eeMemberRemoved,
+    E2eeNotOpen,
+    E2eeWorkspaceLocked,
+    E2eeRpcClosed,
+    E2eeUpgradeRequired,
+    E2eeMissingBinding,
+    E2eeNotEncrypted,
+    E2eeNotPinned,
+    E2eeCustodyNotInitialized,
+    E2eeCustodyEmpty,
+    E2eeMachineBindingConflict,
+    E2eeMachineIdentityLost,
+    E2eeLocalAgentPending,
+    E2eePeerMissing,
+    RoostIdentityConflict,
+    RoostPatchConflict,
+    PeerDenied,
     Internal,
 }
 
@@ -70,8 +95,33 @@ impl ErrorCode {
         Self::MachineSigningUnavailable,
         Self::EntitlementReadOnly,
         Self::Timeout,
+        Self::RpcPreSendTimeout,
         Self::UpstreamUnavailable,
+        Self::RpcUnavailable,
+        Self::MachineUnavailable,
+        Self::MachineOffline,
+        Self::RoostCatchingUp,
+        Self::HistoryBudgetExceeded,
+        Self::SessionActorClosed,
         Self::RateLimited,
+        Self::E2eeDeviceRevoked,
+        Self::E2eeMemberRemoved,
+        Self::E2eeNotOpen,
+        Self::E2eeWorkspaceLocked,
+        Self::E2eeRpcClosed,
+        Self::E2eeUpgradeRequired,
+        Self::E2eeMissingBinding,
+        Self::E2eeNotEncrypted,
+        Self::E2eeNotPinned,
+        Self::E2eeCustodyNotInitialized,
+        Self::E2eeCustodyEmpty,
+        Self::E2eeMachineBindingConflict,
+        Self::E2eeMachineIdentityLost,
+        Self::E2eeLocalAgentPending,
+        Self::E2eePeerMissing,
+        Self::RoostIdentityConflict,
+        Self::RoostPatchConflict,
+        Self::PeerDenied,
         Self::Internal,
     ];
 
@@ -97,8 +147,33 @@ impl ErrorCode {
             Self::MachineSigningUnavailable => "machine_signing_unavailable",
             Self::EntitlementReadOnly => "entitlement_read_only",
             Self::Timeout => "timeout",
+            Self::RpcPreSendTimeout => "rpc_pre_send_timeout",
             Self::UpstreamUnavailable => "upstream_unavailable",
+            Self::RpcUnavailable => "rpc_unavailable",
+            Self::MachineUnavailable => "machine_unavailable",
+            Self::MachineOffline => "machine_offline",
+            Self::RoostCatchingUp => "roost_catching_up",
+            Self::HistoryBudgetExceeded => "history_budget_exceeded",
+            Self::SessionActorClosed => "session_actor_closed",
             Self::RateLimited => "rate_limited",
+            Self::E2eeDeviceRevoked => "e2ee_device_revoked",
+            Self::E2eeMemberRemoved => "e2ee_member_removed",
+            Self::E2eeNotOpen => "e2ee_not_open",
+            Self::E2eeWorkspaceLocked => "e2ee_workspace_locked",
+            Self::E2eeRpcClosed => "e2ee_rpc_closed",
+            Self::E2eeUpgradeRequired => "e2ee_upgrade_required",
+            Self::E2eeMissingBinding => "e2ee_missing_binding",
+            Self::E2eeNotEncrypted => "e2ee_not_encrypted",
+            Self::E2eeNotPinned => "e2ee_not_pinned",
+            Self::E2eeCustodyNotInitialized => "e2ee_custody_not_initialized",
+            Self::E2eeCustodyEmpty => "e2ee_custody_empty",
+            Self::E2eeMachineBindingConflict => "e2ee_machine_binding_conflict",
+            Self::E2eeMachineIdentityLost => "e2ee_machine_identity_lost",
+            Self::E2eeLocalAgentPending => "e2ee_local_agent_pending",
+            Self::E2eePeerMissing => "e2ee_peer_missing",
+            Self::RoostIdentityConflict => "roost_identity_conflict",
+            Self::RoostPatchConflict => "roost_patch_conflict",
+            Self::PeerDenied => "peer_denied",
             Self::Internal => "internal",
         }
     }
@@ -110,21 +185,45 @@ impl ErrorCode {
             | Self::SessionParentCycle
             | Self::SessionAmbiguous => PortErrorKind::InvalidInput,
             Self::Unauthorized | Self::AuthExpired => PortErrorKind::Unauthorized,
-            Self::Forbidden => PortErrorKind::Forbidden,
+            Self::Forbidden
+            | Self::E2eeDeviceRevoked
+            | Self::E2eeMemberRemoved
+            | Self::E2eeWorkspaceLocked
+            | Self::E2eeNotEncrypted
+            | Self::PeerDenied => PortErrorKind::Forbidden,
             Self::MachineIdMismatch
             | Self::Conflict
             | Self::SessionArchived
-            | Self::TerminalLimitExceeded => PortErrorKind::Conflict,
+            | Self::TerminalLimitExceeded
+            | Self::E2eeUpgradeRequired
+            | Self::E2eeMachineBindingConflict
+            | Self::E2eeMachineIdentityLost
+            | Self::RoostIdentityConflict
+            | Self::RoostPatchConflict => PortErrorKind::Conflict,
             Self::NotFound
             | Self::SessionNotFound
             | Self::TerminalNotFound
-            | Self::SessionDeleted => PortErrorKind::NotFound,
+            | Self::SessionDeleted
+            | Self::E2eeMissingBinding
+            | Self::E2eeNotPinned
+            | Self::E2eeCustodyNotInitialized
+            | Self::E2eeCustodyEmpty => PortErrorKind::NotFound,
             Self::CapabilityUnavailable => PortErrorKind::CapabilityUnavailable,
             Self::EntitlementReadOnly => PortErrorKind::EntitlementReadOnly,
-            Self::Timeout => PortErrorKind::Timeout,
+            Self::Timeout | Self::RpcPreSendTimeout => PortErrorKind::Timeout,
             Self::WorkdirUnavailable
             | Self::MachineSigningUnavailable
             | Self::UpstreamUnavailable
+            | Self::RpcUnavailable
+            | Self::MachineUnavailable
+            | Self::MachineOffline
+            | Self::RoostCatchingUp
+            | Self::HistoryBudgetExceeded
+            | Self::SessionActorClosed
+            | Self::E2eeNotOpen
+            | Self::E2eeRpcClosed
+            | Self::E2eeLocalAgentPending
+            | Self::E2eePeerMissing
             | Self::RateLimited => PortErrorKind::Unavailable,
             Self::Internal => PortErrorKind::Internal,
         }
@@ -141,17 +240,43 @@ impl ErrorCode {
             | Self::SessionParentCycle
             | Self::SessionAmbiguous
             | Self::Forbidden
+            | Self::E2eeWorkspaceLocked
+            | Self::E2eeNotEncrypted
+            | Self::E2eeMissingBinding
+            | Self::E2eeNotPinned
+            | Self::E2eeCustodyNotInitialized
+            | Self::E2eeCustodyEmpty
+            | Self::PeerDenied
             | Self::EntitlementReadOnly => ErrorDisposition::ClientInvalid,
-            Self::Unauthorized => ErrorDisposition::AuthRevoked,
+            Self::Unauthorized | Self::E2eeDeviceRevoked | Self::E2eeMemberRemoved => {
+                ErrorDisposition::AuthRevoked
+            }
             Self::AuthExpired => ErrorDisposition::AuthExpired,
             Self::MachineIdMismatch
             | Self::Conflict
             | Self::SessionArchived
-            | Self::TerminalLimitExceeded => ErrorDisposition::Conflict,
-            Self::CapabilityUnavailable | Self::WorkdirUnavailable => ErrorDisposition::Unavailable,
+            | Self::TerminalLimitExceeded
+            | Self::E2eeUpgradeRequired
+            | Self::E2eeMachineBindingConflict
+            | Self::E2eeMachineIdentityLost
+            | Self::RoostIdentityConflict
+            | Self::RoostPatchConflict => ErrorDisposition::Conflict,
+            Self::CapabilityUnavailable
+            | Self::WorkdirUnavailable
+            | Self::HistoryBudgetExceeded
+            | Self::SessionActorClosed
+            | Self::E2eeNotOpen
+            | Self::E2eeRpcClosed => ErrorDisposition::Unavailable,
             Self::Timeout
+            | Self::RpcPreSendTimeout
             | Self::UpstreamUnavailable
+            | Self::RpcUnavailable
+            | Self::MachineUnavailable
+            | Self::MachineOffline
+            | Self::RoostCatchingUp
             | Self::RateLimited
+            | Self::E2eeLocalAgentPending
+            | Self::E2eePeerMissing
             | Self::MachineSigningUnavailable => ErrorDisposition::Retryable {
                 retry_after_ms: None,
             },

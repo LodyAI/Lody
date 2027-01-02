@@ -336,6 +336,7 @@ pub enum Error {
     Gap,
     Cancelled,
     NotFound,
+    Internal,
 }
 
 impl Error {
@@ -350,6 +351,7 @@ impl Error {
             Self::Stale | Self::Closed | Self::Gap => error_codes::CONFLICT,
             Self::Cancelled => error_codes::CANCELLED,
             Self::NotFound => error_codes::NOT_FOUND,
+            Self::Internal => error_codes::INTERNAL_ERROR,
         }
     }
 
@@ -368,15 +370,24 @@ impl Error {
             Self::Gap => "gap",
             Self::Cancelled => "cancelled",
             Self::NotFound => "notFound",
+            Self::Internal => "internal",
         }
     }
 
     /// Only transient pre-execution rejections may retry automatically.
-    /// `Unconfirmed` is intentionally non-retryable per Protocol §4.4.
+    /// `Unconfirmed` and `Internal` are intentionally non-retryable per Protocol §4.4.
     pub const fn is_retryable(self) -> bool {
         matches!(self, Self::Busy | Self::CatchingUp)
     }
 }
+
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.wire_code())
+    }
+}
+
+impl std::error::Error for Error {}
 
 /// Intersection supplied by the trusted connection. These facts must never
 /// be deserialized from individual requests.

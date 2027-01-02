@@ -1303,8 +1303,12 @@ pub(crate) async fn respond_roost_permission(
                 }),
             )
             .await?;
-        let intent = trimmed_str(reply.get("e2eeIntent"))
-            .ok_or_else(|| PortError::new(PortErrorKind::Forbidden, "e2ee_workspace_locked"))?;
+        let intent = trimmed_str(reply.get("e2eeIntent")).ok_or_else(|| {
+            PortError::with_code(
+                lody_ports::ErrorCode::E2eeWorkspaceLocked,
+                "e2ee_workspace_locked",
+            )
+        })?;
         signed_outcome["e2eeIntent"] = json!(intent);
     }
 

@@ -25,7 +25,10 @@ fn access_changed() -> PortError {
 }
 
 fn index_catching_up() -> PortError {
-    PortError::new(PortErrorKind::Unavailable, "cloud_roost_catching_up")
+    PortError::with_code(
+        lody_ports::ErrorCode::RoostCatchingUp,
+        "cloud_roost_catching_up",
+    )
 }
 
 fn index_busy() -> PortError {

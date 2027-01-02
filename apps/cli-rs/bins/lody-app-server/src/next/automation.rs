@@ -256,16 +256,15 @@ fn project_configured_settings(
     Ok(out)
 }
 
+fn map_automation_read_error(err: PortError) -> Error {
+    crate::router_helpers::next_wire::port_stale_read("automation.read", err)
+}
+fn map_automation_write_error(err: PortError) -> Error {
+    crate::router_helpers::next_wire::port_stale_write("automation.write", err)
+}
+#[cfg(test)]
 fn map_automation_error(err: PortError) -> Error {
-    lody_telemetry::tracing::debug!(kind = ?err.kind, "Next local automation operation failed");
-    match err.kind {
-        PortErrorKind::Forbidden => Error::Unauthorized,
-        PortErrorKind::InvalidInput => Error::InvalidRequest,
-        PortErrorKind::NotFound | PortErrorKind::Conflict => Error::Stale,
-        PortErrorKind::CapabilityUnavailable => Error::Unsupported,
-        PortErrorKind::Unavailable => Error::Busy,
-        _ => Error::Unconfirmed,
-    }
+    map_automation_read_error(err)
 }
 
 /// Drops executable `program`/`run` specs, `causal`, `result`, `reads`, `evidence`,
@@ -386,7 +385,7 @@ async fn execute_automation(
                     },
                 )
                 .await
-                .map_err(map_automation_error)?;
+                .map_err(map_automation_read_error)?;
             let AppResponse::AutomationResult { payload } = resp else {
                 return Err(Error::Unconfirmed);
             };
@@ -417,7 +416,7 @@ async fn execute_automation(
                     },
                 )
                 .await
-                .map_err(map_automation_error)?;
+                .map_err(map_automation_read_error)?;
             let AppResponse::AutomationResult { payload } = resp else {
                 return Err(Error::Unconfirmed);
             };
@@ -431,7 +430,7 @@ async fn execute_automation(
             let payload = runtime
                 .local_automation_settings(caller, &owner.machine, &owner.ws, &session_id)
                 .await
-                .map_err(map_automation_error)?;
+                .map_err(map_automation_read_error)?;
             project_settings_response(&session_id, payload).map(|(out, _, _)| out)
         }
         AutomationRequest::Configure {
@@ -452,7 +451,7 @@ async fn execute_automation(
                     expected_revision,
                 )
                 .await
-                .map_err(map_automation_error)?;
+                .map_err(map_automation_write_error)?;
             project_configured_settings(&session_id, key, enabled, expected_revision, payload)
         }
         AutomationRequest::Cancel {
@@ -476,7 +475,7 @@ async fn execute_automation(
                     },
                 )
                 .await
-                .map_err(map_automation_error)?;
+                .map_err(map_automation_write_error)?;
             let item = project_wait_public(&payload, owner)?;
             if item.get("id").and_then(Value::as_str) != Some(item_id.as_str())
                 || item.get("sessionId").and_then(Value::as_str) != Some(session_id.0.as_str())

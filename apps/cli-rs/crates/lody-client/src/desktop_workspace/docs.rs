@@ -1009,8 +1009,8 @@ fn unpack_next_loro_rows(raw: Value, requested_len: u64) -> PortResult<(Vec<Valu
         // Never exceed the window byte budget: the engine pushes a row before checking `max_bytes`.
         let Some(next_remaining) = json_fits_remaining(&entry, remaining)? else {
             if rows.is_empty() {
-                return Err(PortError::new(
-                    PortErrorKind::Unavailable,
+                return Err(PortError::with_code(
+                    lody_ports::ErrorCode::HistoryBudgetExceeded,
                     "next_loro_history_budget_exceeded",
                 ));
             }

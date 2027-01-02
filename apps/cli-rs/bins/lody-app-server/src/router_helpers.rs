@@ -89,6 +89,22 @@ pub(crate) fn canonical_next_sink(outbound: Arc<OutboundQueue>) -> CanonicalNext
 }
 
 #[cfg(feature = "desktop-next")]
+fn read_identity_file(path: &std::path::Path) -> Result<Value, NextError> {
+    let bytes = std::fs::read(path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            NextError::Unauthorized
+        } else {
+            lody_telemetry::tracing::warn!(io_kind = ?err.kind(), "Next identity read failed");
+            NextError::Internal
+        }
+    })?;
+    serde_json::from_slice(&bytes).map_err(|err| {
+        lody_telemetry::tracing::warn!(category = ?err.classify(), "Next identity parse failed");
+        NextError::Internal
+    })
+}
+
+#[cfg(feature = "desktop-next")]
 pub(crate) fn resolve_workspace_user_id(
     dir: &std::path::Path,
     machine: &str,
@@ -99,10 +115,7 @@ pub(crate) fn resolve_workspace_user_id(
     {
         return Ok(user);
     }
-    let catalog_bytes =
-        std::fs::read(dir.join("workspace-catalog.json")).map_err(|_| NextError::Unauthorized)?;
-    let catalog: Value =
-        serde_json::from_slice(&catalog_bytes).map_err(|_| NextError::Unauthorized)?;
+    let catalog = read_identity_file(&dir.join("workspace-catalog.json"))?;
     let entry = catalog
         .get("workspaces")
         .and_then(Value::as_array)
@@ -118,9 +131,7 @@ pub(crate) fn resolve_workspace_user_id(
     {
         return Err(NextError::Unauthorized);
     }
-    let bytes =
-        std::fs::read(dir.join("local-identity.json")).map_err(|_| NextError::Unauthorized)?;
-    let doc: Value = serde_json::from_slice(&bytes).map_err(|_| NextError::Unauthorized)?;
+    let doc = read_identity_file(&dir.join("local-identity.json"))?;
     let id = lody_ports::local_identity_user_id(&doc).ok_or(NextError::Unauthorized)?;
     if let Some(owner_id) = entry
         .pointer("/accessSnapshot/ownerUserId")
@@ -249,29 +260,53 @@ pub(crate) fn next_key_json<T: serde::Serialize>(value: &T) -> Option<Value> {
 
 #[cfg(feature = "desktop-next")]
 pub(crate) mod next_wire {
+    pub(crate) use crate::next_error_log::{port_op, scope_next_request_log_context};
     use lody_app_protocol::next::{Error, MESSAGE_BYTES, check_size};
-    use lody_ports::{PortError, PortErrorKind};
+    pub(crate) use lody_app_protocol::next_error_map::{DomainConflictPolicy, OpAccess};
+    use lody_ports::PortError;
     use serde::{Serialize, de::DeserializeOwned};
     use serde_json::Value;
 
     pub(crate) fn parse<T: DeserializeOwned>(v: Value) -> Result<T, Error> {
         serde_json::from_value(v).map_err(|_| Error::InvalidRequest)
     }
-
     pub(crate) fn wire(v: impl Serialize) -> Result<Value, Error> {
         check_size(&v, MESSAGE_BYTES)?;
         serde_json::to_value(v).map_err(|_| Error::InvalidRequest)
     }
-
+    pub(crate) fn port_read(e: PortError) -> Error {
+        port_op(
+            "next.read",
+            OpAccess::Read,
+            DomainConflictPolicy::Default,
+            e,
+        )
+    }
+    pub(crate) fn port_write(e: PortError) -> Error {
+        port_op(
+            "next.write",
+            OpAccess::Write,
+            DomainConflictPolicy::Default,
+            e,
+        )
+    }
+    pub(crate) fn port_stale_read(op: &'static str, e: PortError) -> Error {
+        port_op(op, OpAccess::Read, DomainConflictPolicy::StaleOnNotFound, e)
+    }
+    pub(crate) fn port_stale_write(op: &'static str, e: PortError) -> Error {
+        port_op(
+            op,
+            OpAccess::Write,
+            DomainConflictPolicy::StaleOnNotFound,
+            e,
+        )
+    }
+    pub(crate) fn port_hidden_read(op: &'static str, e: PortError) -> Error {
+        use DomainConflictPolicy::HideNotFoundAsUnauthorized as H;
+        port_op(op, OpAccess::Read, H, e)
+    }
     pub(crate) fn port(e: PortError) -> Error {
-        lody_telemetry::tracing::debug!(kind = ?e.kind, reason = %e.message, "Next local storage operation failed");
-        match e.kind {
-            PortErrorKind::Forbidden => Error::Unauthorized,
-            PortErrorKind::InvalidInput => Error::InvalidRequest,
-            PortErrorKind::CapabilityUnavailable => Error::Unsupported,
-            PortErrorKind::Unavailable | PortErrorKind::Conflict => Error::Busy,
-            _ => Error::Unconfirmed,
-        }
+        port_write(e)
     }
 }
 

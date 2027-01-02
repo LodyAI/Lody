@@ -850,6 +850,37 @@ fn canonical_error_codes_retryability_and_new_variants_round_trip() {
 }
 
 #[test]
+fn next_error_implements_display_std_error_and_internal_code() {
+    let err: Error = Error::Internal;
+    assert_eq!(err.to_jsonrpc_code(), error_codes::INTERNAL_ERROR);
+    assert_eq!(err.wire_code(), "internal");
+    assert!(!err.is_retryable());
+    assert_eq!(err.to_string(), "internal");
+    let std_err: &dyn std::error::Error = &err;
+    assert!(std_err.source().is_none());
+    let encoded = encode(&err, MESSAGE_BYTES).unwrap();
+    assert_eq!(encoded, br#""internal""#);
+    assert_eq!(decode::<Error>(&encoded, MESSAGE_BYTES).unwrap(), err);
+    for variant in [
+        Error::Unauthorized,
+        Error::Unconfirmed,
+        Error::InvalidRequest,
+        Error::Unsupported,
+        Error::BudgetTooSmall,
+        Error::Busy,
+        Error::CatchingUp,
+        Error::Stale,
+        Error::Closed,
+        Error::Gap,
+        Error::Cancelled,
+        Error::NotFound,
+        Error::Internal,
+    ] {
+        assert_eq!(variant.to_string(), variant.wire_code());
+    }
+}
+
+#[test]
 fn canonical_attach_control_range_refresh_and_turn_detail_round_trip() {
     let caps = submit_caps();
 

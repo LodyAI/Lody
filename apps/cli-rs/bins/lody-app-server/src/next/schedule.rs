@@ -632,15 +632,12 @@ fn project_safe_editable_draft(
     }
 }
 
-fn map_schedule_error(err: PortError) -> Error {
-    lody_telemetry::tracing::debug!(kind = ?err.kind, "Next local schedule operation failed");
-    match err.kind {
-        PortErrorKind::Forbidden => Error::Unauthorized,
-        PortErrorKind::InvalidInput => Error::InvalidRequest,
-        PortErrorKind::NotFound | PortErrorKind::Conflict => Error::Stale,
-        PortErrorKind::Unavailable => Error::Busy,
-        _ => Error::Unconfirmed,
-    }
+fn map_schedule_read_error(err: PortError) -> Error {
+    crate::router_helpers::next_wire::port_stale_read("schedule.read", err)
+}
+
+fn map_schedule_write_error(err: PortError) -> Error {
+    crate::router_helpers::next_wire::port_stale_write("schedule.write", err)
 }
 
 fn filter_owned_page(
@@ -684,7 +681,7 @@ async fn load_owned_schedule(
             },
         )
         .await
-        .map_err(map_schedule_error)?;
+        .map_err(map_schedule_read_error)?;
     let AppResponse::ScheduleRead { schedule } = response else {
         return Err(Error::Unconfirmed);
     };
@@ -703,7 +700,7 @@ async fn load_owned_definition(
     let view = runtime
         .get_local_schedule_definition(caller, owner.ws.clone(), schedule_id.to_owned())
         .await
-        .map_err(map_schedule_error)?;
+        .map_err(map_schedule_read_error)?;
     if let Some(ref inner) = view {
         ensure_owned_record(&inner.record, owner)?;
     }
@@ -734,7 +731,7 @@ async fn execute_schedule_op(
                     },
                 )
                 .await
-                .map_err(map_schedule_error)?;
+                .map_err(map_schedule_read_error)?;
             let AppResponse::SchedulesListed { result } = response else {
                 return Err(Error::Unconfirmed);
             };
@@ -797,7 +794,7 @@ async fn execute_schedule_op(
                     },
                 )
                 .await
-                .map_err(map_schedule_error)?;
+                .map_err(map_schedule_write_error)?;
             match response {
                 AppResponse::ScheduleMutated { schedule_id: saved } => Ok(json!({
                     "op": "create",
@@ -836,7 +833,7 @@ async fn execute_schedule_op(
                     expected_version.to_expectation(),
                 )
                 .await
-                .map_err(map_schedule_error)?;
+                .map_err(map_schedule_write_error)?;
             match response {
                 AppResponse::ScheduleMutated { schedule_id: saved } => Ok(json!({
                     "op": "edit",
@@ -865,7 +862,7 @@ async fn execute_schedule_op(
                     },
                 )
                 .await
-                .map_err(map_schedule_error)?;
+                .map_err(map_schedule_write_error)?;
             match response {
                 AppResponse::SchedulePaused {
                     schedule_id: paused_id,
@@ -898,7 +895,7 @@ async fn execute_schedule_op(
                     },
                 )
                 .await
-                .map_err(map_schedule_error)?;
+                .map_err(map_schedule_write_error)?;
             match response {
                 AppResponse::ScheduleMutated {
                     schedule_id: resumed_id,
@@ -929,7 +926,7 @@ async fn execute_schedule_op(
                     },
                 )
                 .await
-                .map_err(map_schedule_error)?;
+                .map_err(map_schedule_write_error)?;
             match response {
                 // `RunSchedule` only persists the manual-run intent in `:sr`; it
                 // never proves the scheduled Turn has started or completed.
@@ -958,7 +955,7 @@ async fn execute_schedule_op(
                     },
                 )
                 .await
-                .map_err(map_schedule_error)?;
+                .map_err(map_schedule_write_error)?;
             match response {
                 AppResponse::ScheduleMutated {
                     schedule_id: deleted_id,

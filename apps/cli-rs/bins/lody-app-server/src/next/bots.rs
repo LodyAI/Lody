@@ -519,7 +519,7 @@ where
     ) {
         Ok(rows) => rows,
         Err(err) if err.kind == PortErrorKind::NotFound => Vec::new(),
-        Err(err) => return Err(port(err)),
+        Err(err) => return Err(super::port_read(err)),
     };
 
     let mut eligible = BTreeMap::new();
@@ -586,7 +586,7 @@ where
         Ok(Some(value)) => value,
         Ok(None) => return Err(Error::Stale),
         Err(err) if err.kind == PortErrorKind::NotFound => return Err(Error::Stale),
-        Err(err) => return Err(port(err)),
+        Err(err) => return Err(super::port_read(err)),
     };
     let bot = normalize_bot(bot_id, &raw).ok_or(Error::Unauthorized)?;
     if !verify_bot_ownership(&bot, &ws.0) || bot.machine_id != machine_id {

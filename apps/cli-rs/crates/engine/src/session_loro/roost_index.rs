@@ -2410,8 +2410,8 @@ fn append_indexed_entry_inner(
                 entry: existing.entry,
             });
         }
-        return Err(PortError::new(
-            PortErrorKind::Conflict,
+        return Err(PortError::with_code(
+            lody_ports::ErrorCode::RoostIdentityConflict,
             format!("Roost turn '{tid}' already exists with different content"),
         ));
     }

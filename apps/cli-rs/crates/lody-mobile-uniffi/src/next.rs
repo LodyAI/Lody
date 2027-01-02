@@ -40,7 +40,7 @@ impl From<Error> for MobileNextError {
     fn from(error: Error) -> Self {
         match error {
             Error::Unauthorized => Self::Unauthorized,
-            Error::Unconfirmed => Self::Unconfirmed,
+            Error::Unconfirmed | Error::Internal => Self::Unconfirmed,
             Error::InvalidRequest => Self::InvalidRequest,
             Error::Unsupported => Self::Unsupported,
             Error::BudgetTooSmall => Self::BudgetTooSmall,

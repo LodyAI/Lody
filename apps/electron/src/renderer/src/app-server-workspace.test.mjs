@@ -634,6 +634,19 @@ void test('BUSY backoff aborts immediately on disconnect, observation release, a
   await assert.rejects(wsPromise, /in-flight request limit exceeded/)
 })
 
+void test('disconnect wrapper ignores untyped errors that only mimic app_server_disconnected text', async () => {
+  const connection = fakeConnection(() => {
+    throw new Error('app_server_disconnected')
+  })
+  const workspace = createAppServerWorkspace({ client: connection.client })
+  connection.ready()
+
+  await assert.rejects(
+    call(workspace, 'roostRead', { workspaceId: 'ws' }),
+    (error) => error instanceof Error && error.message === 'app_server_disconnected'
+  )
+})
+
 void test('reopen caps concurrent reobserve calls at 16 and retries transient BUSY without losing observations', async () => {
   const sleep = async () => {}
   let inFlight = 0

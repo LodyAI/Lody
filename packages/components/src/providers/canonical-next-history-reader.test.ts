@@ -2116,4 +2116,65 @@ describe('createCanonicalNextHistoryReader', () => {
     obs.unsubscribe();
     reader.dispose();
   });
+
+  it('ignores message-only unauthorized and stale text when structured error codes are absent', async () => {
+    vi.useFakeTimers();
+    try {
+      let watchCalls = 0;
+      let rangeCalls = 0;
+      const transport: CanonicalHistoryTransport = {
+        async watchHistory(_req, onEvent) {
+          watchCalls += 1;
+          if (watchCalls === 1) {
+            onEvent({
+              kind: 'snapshot',
+              page: {
+                revision: 1,
+                items: [
+                  makeTurnRow('u-msg', 1, 'hello', {
+                    role: 'user',
+                    truncated: true,
+                  }),
+                ],
+                info: defaultInfo({ before: null, after: null, sync: 'local' }),
+              },
+            });
+            return { close() {} };
+          }
+          throw new Error('unauthorized revoked token');
+        },
+        async readHistoryPage() {
+          return {
+            revision: 1,
+            items: [],
+            info: defaultInfo({ before: null, after: null, sync: 'local' }),
+          };
+        },
+        async readRange() {
+          rangeCalls += 1;
+          throw new Error('stale cache hint');
+        },
+        async readTurnOrder() {
+          return 'unknown';
+        },
+        async readSessionFacts() {
+          return null;
+        },
+      };
+      const reader = createCanonicalNextHistoryReader({
+        workspaceId: WORKSPACE_ID,
+        sessionId: SESSION_ID,
+        transport,
+      });
+      const obs = reader.observe(() => {});
+      await obs.initialPage;
+      const loaded = await reader.readTurn('u-msg');
+      expect(loaded.state).not.toBe('unauthorized');
+      expect(rangeCalls).toBe(1);
+      obs.unsubscribe();
+      reader.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

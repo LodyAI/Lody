@@ -222,9 +222,7 @@ impl DaemonRuntime {
                 Ok(()) => {}
                 // The actor may already have observed the archive tombstone recorded above
                 // and exited cleanly before receiving ControlCommand::Archive.
-                Err(err)
-                    if err.kind == lody_ports::PortErrorKind::Unavailable
-                        && err.message == "session actor closed" => {}
+                Err(err) if err.code() == lody_ports::ErrorCode::SessionActorClosed => {}
                 Err(err) => return Err(err),
             }
         }

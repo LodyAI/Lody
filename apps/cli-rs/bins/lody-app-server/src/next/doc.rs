@@ -152,11 +152,7 @@ impl Lease {
 }
 
 fn map_error(error: PortError) -> Error {
-    match error.kind {
-        PortErrorKind::Conflict => Error::Stale,
-        PortErrorKind::Unauthorized | PortErrorKind::EntitlementReadOnly => Error::Unauthorized,
-        _ => port(error),
-    }
+    crate::router_helpers::next_wire::port_read(error)
 }
 
 impl Host {

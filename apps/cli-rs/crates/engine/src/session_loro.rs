@@ -1709,8 +1709,8 @@ fn mutate_roost_session_entries_locked(
                                 == Some(id)
                         }) {
                             if prepared_entry_conflicts(prior, entry) {
-                                return Err(PortError::new(
-                                    PortErrorKind::Conflict,
+                                return Err(PortError::with_code(
+                                    lody_ports::ErrorCode::RoostIdentityConflict,
                                     "Prepared Session Turn identity conflict",
                                 ));
                             }
@@ -2603,8 +2603,8 @@ pub(crate) fn mutate_loro_session_doc(
                 if let Some(existing) = find_history_entry_map(&history, id) {
                     let stored = loro_to_json(&existing.get_deep_value());
                     if prepared_entry_conflicts(&stored, entry) {
-                        return Err(PortError::new(
-                            PortErrorKind::Conflict,
+                        return Err(PortError::with_code(
+                            lody_ports::ErrorCode::RoostIdentityConflict,
                             "Prepared Session Turn identity conflict",
                         ));
                     }

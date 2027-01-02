@@ -166,11 +166,15 @@ fn parse_request(data: Value) -> Result<ProjectRequest, Error> {
     Ok(req)
 }
 
+fn project_port_read(e: PortError) -> Error {
+    crate::router_helpers::next_wire::port_stale_read("projects.read", e)
+}
+fn project_port_write(e: PortError) -> Error {
+    crate::router_helpers::next_wire::port_stale_write("projects.write", e)
+}
+#[cfg(test)]
 fn project_port(e: PortError) -> Error {
-    if matches!(e.kind, PortErrorKind::NotFound | PortErrorKind::Conflict) {
-        return Error::Stale;
-    }
-    port(e)
+    project_port_read(e)
 }
 
 fn capabilities() -> Value {
@@ -210,7 +214,7 @@ impl Host {
             if cancel.is_cancelled() {
                 return Err(Error::Closed);
             }
-            op(&runtime, &caller, &machine, &ws).map_err(project_port)
+            op(&runtime, &caller, &machine, &ws).map_err(project_port_write)
         })
         .await
         .map_err(|_| Error::Unconfirmed)??;
@@ -235,7 +239,7 @@ impl Host {
                 let status = runtime
                     .query_async(&self.caller(), AppQuery::DaemonStatus)
                     .await
-                    .map_err(project_port)?;
+                    .map_err(project_port_read)?;
                 let AppResponse::DaemonStatus(view) = status else {
                     return Err(Error::Unconfirmed);
                 };

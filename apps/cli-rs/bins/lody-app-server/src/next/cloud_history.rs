@@ -73,8 +73,7 @@ pub(in crate::next::cloud) enum Request {
 }
 
 fn is_catching_up_error(error: &lody_ports::PortError) -> bool {
-    error.kind == lody_ports::PortErrorKind::Unavailable
-        && error.message == "cloud_roost_catching_up"
+    error.code() == lody_ports::ErrorCode::RoostCatchingUp
 }
 
 #[derive(Debug, PartialEq)]
@@ -747,8 +746,12 @@ mod tests {
 
     #[test]
     fn only_cloud_roost_catching_up_keeps_observation_alive() {
-        use lody_ports::{PortError, PortErrorKind};
-        assert!(super::is_catching_up_error(&PortError::new(
+        use lody_ports::{ErrorCode, PortError, PortErrorKind};
+        assert!(super::is_catching_up_error(&PortError::with_code(
+            ErrorCode::RoostCatchingUp,
+            "cloud_roost_catching_up"
+        )));
+        assert!(!super::is_catching_up_error(&PortError::new(
             PortErrorKind::Unavailable,
             "cloud_roost_catching_up"
         )));

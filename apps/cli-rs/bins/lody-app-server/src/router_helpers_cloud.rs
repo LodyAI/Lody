@@ -47,7 +47,7 @@ use lody_client::desktop_workspace::DesktopWindow;
 #[cfg(feature = "connected")]
 use lody_client::{ClientCommand, ClientReply};
 #[cfg(feature = "connected")]
-use lody_ports::{PortError, PortErrorKind};
+use lody_ports::PortError;
 use lody_ports::{WorkspaceId, names_local_workspace};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -66,15 +66,12 @@ fn to_value<T: Serialize>(value: &T) -> Result<Value, NextError> {
 
 #[cfg(feature = "connected")]
 fn port_err_to_next(err: PortError) -> NextError {
-    match err.kind {
-        PortErrorKind::Unauthorized | PortErrorKind::Forbidden => NextError::Unauthorized,
-        PortErrorKind::InvalidInput => NextError::InvalidRequest,
-        PortErrorKind::NotFound => NextError::NotFound,
-        PortErrorKind::Conflict => NextError::Stale,
-        PortErrorKind::CapabilityUnavailable | PortErrorKind::Unavailable => NextError::Unsupported,
-        PortErrorKind::EntitlementReadOnly => NextError::Unauthorized,
-        PortErrorKind::Timeout | PortErrorKind::Internal => NextError::Unconfirmed,
-    }
+    crate::router_helpers::next_wire::port_op(
+        "cloud.e2ee",
+        crate::router_helpers::next_wire::OpAccess::Write,
+        crate::router_helpers::next_wire::DomainConflictPolicy::Default,
+        err,
+    )
 }
 
 async fn verify_local_workspace_access(
