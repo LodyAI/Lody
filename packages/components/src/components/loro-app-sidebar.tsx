@@ -555,6 +555,7 @@ import {
 } from './sidebar-status-snooze-dialog';
 import {
   Archive,
+  Bot,
   CheckCircle2,
   ChevronDown,
   Clock3,
@@ -827,6 +828,7 @@ type LocalProjectSessionItemProps = {
   followsParent?: boolean;
   onCopyUrl?: (sessionId: string) => void;
   onShareWithTeam?: (sessionId: string) => void;
+  onHandToBot?: (sessionId: string) => void;
   /**
    * Session that opened this one (`SessionMeta.openedBySessionId`). Present on
    * MCP-created independent Sessions; drives the row's "go back to the opener"
@@ -873,6 +875,7 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
   followsParent = false,
   onCopyUrl,
   onShareWithTeam,
+  onHandToBot,
   openerSessionId,
   openerRootSessionId,
   openedByTree: baseOpenedByTree,
@@ -1253,6 +1256,16 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
                   : contextMenuLabels.loadingSharing}
           </ContextMenu.Item>
         ) : null}
+        {onHandToBot ? (
+          <ContextMenu.Item
+            icon={Bot}
+            onClick={() => {
+              onHandToBot(session.id);
+            }}
+          >
+            {t('bot.handover.action', 'Hand to Bot')}
+          </ContextMenu.Item>
+        ) : null}
         {(openedByOpener ||
           canTogglePinned ||
           canMoveToSection ||
@@ -1260,7 +1273,8 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
           canRename ||
           canSetParent ||
           canCopyUrl ||
-          shareMenuState) &&
+          shareMenuState ||
+          onHandToBot) &&
         (openerSessionId || isElectronRenderer()) ? (
           <ContextMenu.Separator />
         ) : null}
@@ -1445,6 +1459,7 @@ export type LocalProjectItemProps = {
   followingSessionIds?: ReadonlySet<string>;
   onCopySessionUrl?: (sessionId: string) => void;
   onShareSessionWithTeam?: (sessionId: string) => void;
+  onHandSessionToBot?: (sessionId: string) => void;
   sessionSharingById?: ReadonlyMap<string, SessionSharingState>;
   /** Opener session ids whose MCP-opened Sessions are collapsed in this list. */
   collapsedOpenedBySessionIds: Record<string, boolean>;
@@ -1549,6 +1564,7 @@ export const LocalProjectItem = memo(function LocalProjectItem({
   followingSessionIds,
   onCopySessionUrl,
   onShareSessionWithTeam,
+  onHandSessionToBot,
   sessionSharingById = EMPTY_SESSION_SHARING_BY_ID,
   collapsedOpenedBySessionIds,
   onToggleOpenedBySessions,
@@ -2022,6 +2038,7 @@ export const LocalProjectItem = memo(function LocalProjectItem({
                   pinSectionMenu={pinSectionMenu}
                   onCopyUrl={onCopySessionUrl}
                   onShareWithTeam={onShareSessionWithTeam}
+                  onHandToBot={onHandSessionToBot}
                   openerSessionId={session.openedBySessionId ?? null}
                   openerRootSessionId={resolveSidebarOpenerProvenanceRootId(
                     session,
@@ -5250,6 +5267,7 @@ export function LoroAppSidebar({
                               followingSessionIds={followingSessionIds}
                               onCopySessionUrl={handleCopySessionUrl}
                               onShareSessionWithTeam={handleRequestShareSession}
+                              onHandSessionToBot={handleHandSessionToBot}
                               sessionSharingById={sidebarRowSharingById}
                               collapsedOpenedBySessionIds={collapsedOpenedBySessionIds}
                               onToggleOpenedBySessions={handleToggleOpenedBySessions}
