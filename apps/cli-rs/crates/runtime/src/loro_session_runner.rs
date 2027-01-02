@@ -1053,9 +1053,9 @@ impl LoroSessionRunner {
                         || pending_read == Some(true)
                         || self.has_rpc_pending_turn(&workspace_id.0, &session_id)
                     {
-                        // A Stop during the read can pause an idle slot without a
-                        // cancelled turn. A late rescan must not run an unrelated draft.
-                        skip_auto_promote |= guard.state.inbox.paused;
+                        // Mirror current inbox pause state so Stop still blocks
+                        // unrelated drafts, while an accepted new enqueue can drain.
+                        skip_auto_promote = guard.state.inbox.paused;
                         guard.drain_rescan_requested = false;
                         continue 'drain;
                     }
