@@ -29,6 +29,8 @@ When you sign in to Lody Desktop, it automatically starts its bundled local daem
   If you prefer to run agents exclusively on remote servers or team-shared machines, open **Settings → Preferences → This computer** and turn off **Run local agent**. Your laptop will stop running local agents while remaining a full client for other machines in the workspace.
 </Callout>
 
+By default, agents on this computer stop when you quit Lody. On macOS and Linux, turn on **Settings → Preferences → This computer → Keep agents running after quitting** to run them in a separate background process. They then keep working while Lody is closed, restarting or updating. The background process updates itself once your agents are idle, and does not start by itself after you restart the computer.
+
 ## 2. Standalone remote server CLI
 
 Connect headless Linux servers, remote macOS build boxes, or Windows workstations without installing the desktop app.

@@ -1136,6 +1136,10 @@ export class Lody {
     return this.runtime.getActiveSessionCount();
   }
 
+  hasNativeWork(): boolean {
+    return this.runtime.hasNativeWork();
+  }
+
   isMachineIdentityRestoreIdle(): boolean {
     return this.runtime.isMachineIdentityRestoreIdle();
   }

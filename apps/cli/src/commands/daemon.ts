@@ -3,6 +3,7 @@ import {
   daemonUpdateStatusCommand,
   daemonUpgradeCommand,
 } from './daemon-install';
+import { daemonEnsureCommand } from './daemon-ensure';
 import { Command } from 'commander';
 import chalk from 'chalk';
 import { Effect } from 'effect';
@@ -399,6 +400,7 @@ export const daemonCommand = new Command('daemon')
   .addCommand(daemonInstallCommand)
   .addCommand(daemonUpdateStatusCommand)
   .addCommand(daemonUpgradeCommand)
+  .addCommand(daemonEnsureCommand, { hidden: true })
   .description('Run lody as a background daemon service')
   .addCommand(
     addDaemonStartOptions(

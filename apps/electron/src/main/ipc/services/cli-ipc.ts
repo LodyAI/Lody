@@ -83,6 +83,36 @@ export class CliIpc extends ProductWindowIpcService {
   }
 
   @IpcMethod()
+  async getKeepAgentsRunning() {
+    const { cliService, appServerRuntime } = getIpcServiceDeps()
+    return {
+      supported:
+        !appServerRuntime?.isHostControlActive && cliService.isKeepAgentsRunningSupported(),
+      enabled: cliService.getKeepAgentsRunning()
+    }
+  }
+
+  @IpcMethod()
+  async setKeepAgentsRunning(enabledRaw: boolean) {
+    const { event } = getIpcContext()
+    const { cliService, appServerRuntime } = getIpcServiceDeps()
+    if (typeof enabledRaw !== 'boolean' || appServerRuntime?.isHostControlActive) {
+      return { ok: false, enabled: cliService.getKeepAgentsRunning() }
+    }
+    cliService.attachCliStateSender(event.sender)
+    try {
+      await cliService.setKeepAgentsRunning(enabledRaw)
+      return { ok: true, enabled: cliService.getKeepAgentsRunning() }
+    } catch (error) {
+      return {
+        ok: false,
+        enabled: cliService.getKeepAgentsRunning(),
+        error: error instanceof Error ? error.message : String(error)
+      }
+    }
+  }
+
+  @IpcMethod()
   async getIncompatibleE2eeWorkspaces() {
     const { event } = getIpcContext()
     const { cliService, appServerRuntime } = getIpcServiceDeps()

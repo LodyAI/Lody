@@ -1,11 +1,15 @@
-import { test } from '../harness/fixtures.js';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { expect, test } from '../harness/fixtures.js';
 import type { AcpPromptAction, ScriptedAcpServer } from '../harness/scripted-acp-server.js';
 import type {
   TurnAcpEvent,
   TurnLifecycleFixture,
   TurnPromptMode,
 } from '../support/fixtures/turn-lifecycle-fixture.js';
+import { ElectronHarness } from '../support/electron-harness.js';
 import { TurnLifecyclePage } from '../support/pages/turn-lifecycle-page.js';
+import { reserveTcpPort } from '../support/world-utils.js';
 
 const HOLD_OUTPUT = 'Synthetic long-running work started.';
 const JOURNEY_MODES: ReadonlySet<string> = new Set([
@@ -227,5 +231,62 @@ test(
 
     const afterPage = new TurnLifecyclePage(desktop.page, adapter);
     await afterPage.expectSessionListedWithHistory(sessionId);
+  }
+);
+
+test(
+  'a Turn keeps running in the daemon across a desktop restart when agents are kept running',
+  {
+    tag: ['@lody', '@essence', '@P1', '@runtime-simulator', '@isolated', '@LODY-TURN-006'],
+  },
+  async ({ desktop, harness, startAcp }) => {
+    test.skip(process.platform === 'win32', 'the desktop does not use the daemon on Windows');
+    const root = harness.getIsolatedRoot();
+    await harness.close({ preserveRoot: true });
+    writeFileSync(
+      join(root, 'lody-data', 'electron-settings.json'),
+      JSON.stringify({ keepAgentsRunning: true })
+    );
+    const daemonPort = await reserveTcpPort();
+    const launch = async () => {
+      // The setting needs a daemon release source, which a running daemon never contacts.
+      const extraEnv = { LODY_RUNTIME_BASE_URL: 'http://127.0.0.1:9' };
+      await harness.launch({ reuseRoot: root, daemonPort, extraEnv });
+      await desktop.waitForWorkspaceReady();
+    };
+    const acp = await startAcp({ onPrompt: ({ promptText }) => handleTurnPrompt(promptText) });
+    const adapter = createTurnFixtureAdapter(acp);
+    ElectronHarness.runDaemonCommand(root, daemonPort, 'start', '--skip-auth-check');
+    try {
+      await launch();
+      await desktop.seedAgent({
+        name: 'Deterministic Turn Lifecycle Agent',
+        server: acp,
+        select: true,
+      });
+      const sessionId = await new TurnLifecyclePage(
+        desktop.page,
+        adapter
+      ).startSessionAwaitingPermission();
+
+      await harness.close({ preserveRoot: true });
+      const [turn] = adapter.journeyPromptStarts();
+      expect(() => process.kill(turn!.pid, 0), 'the agent outlives the desktop').not.toThrow();
+
+      await launch();
+      const afterPage = new TurnLifecyclePage(desktop.page, adapter);
+      await afterPage.openSession(sessionId);
+      await afterPage.approvePermission();
+      expect(adapter.journeyPromptStarts(), 'nothing was re-sent or continued').toEqual([turn]);
+
+      const settings = await desktop.openSettings('preferences');
+      await settings.getByRole('switch', { name: 'Keep agents running after quitting' }).click();
+      await expect(
+        () => expect(() => process.kill(turn!.pid, 0)).toThrow(),
+        'turning the setting off stops the daemon and its agents'
+      ).toPass({ timeout: 30_000 });
+    } finally {
+      ElectronHarness.runDaemonCommand(root, daemonPort, 'stop');
+    }
   }
 );
