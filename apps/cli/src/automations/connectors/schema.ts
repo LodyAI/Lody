@@ -362,6 +362,14 @@ const BOT_CONNECTOR_DDL = `
     ON bot_channel_card_actions(card_group_id);
   CREATE INDEX IF NOT EXISTS bot_channel_card_actions_conn
     ON bot_channel_card_actions(connection_id, created_at);
+
+  CREATE TABLE IF NOT EXISTS bot_trigger_preflight_state (
+    trigger_id TEXT PRIMARY KEY,
+    state_json TEXT NOT NULL DEFAULT '{}',
+    seen_items_json TEXT NOT NULL DEFAULT '[]',
+    updated_at INTEGER NOT NULL,
+    FOREIGN KEY (trigger_id) REFERENCES bot_triggers(id) ON DELETE CASCADE
+  );
 `;
 
 const CONNECTION_CHILD_TABLES = [

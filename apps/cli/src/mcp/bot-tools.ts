@@ -14,6 +14,7 @@ import {
   BOT_COLLAB_REQUEST_KINDS,
   BOT_COLLAB_REQUEST_PROMPT_MAX_CHARS,
   BOT_LINKED_SESSIONS_MAX_COUNT,
+  BOT_SWEEP_DEFAULT_INSTRUCTION,
   BOT_UNPROMPTED_MSG_CAP,
   BOT_WORK_ITEMS_MAX_COUNT,
   BotActionIntentSchema,
@@ -29,9 +30,11 @@ import {
   BotCollaborationModeSchema,
   BotExternalRefSchema,
   BotTriggerPolicyModeSchema,
+  BotTriggerPreflightSchema,
   BotWorkItemStageSchema,
   ConnectorPluginIdSchema,
   ConnectorTriggerConfigSchema,
+  createBotSweepScheduleTriggerConfig,
   GitHubTriggerEventKindSchema,
   SESSION_FILE_MAX_COUNT,
   WORK_ITEM_EXTERNAL_REFS_MAX_COUNT,
@@ -842,6 +845,15 @@ const BotTriggerToolInputSchema = z
     policyMode: BotTriggerPolicyModeSchema.optional().describe(
       'Recommended permission mode: default to "summarize_and_notify" (Notify Only) unless the user explicitly asked to automatically create child conversations ("auto_delegate").'
     ),
+    preflight: BotTriggerPreflightSchema.optional().describe(
+      'Optional zero-token local preflight script executed before spawning an LLM session.'
+    ),
+    preset: z
+      .enum(['sweep'])
+      .optional()
+      .describe(
+        'Optional preset for action="propose". "sweep" proposes an opt-in 4h Sweep / Heartbeat read-only schedule trigger.'
+      ),
     allowedRoleIds: z
       .array(z.string().trim().min(1).max(128))
       .max(16)
@@ -1999,7 +2011,12 @@ export function registerBotTools(deps: BotToolsDeps): void {
               return jsonTextResult({ ok: true, triggerId: args.triggerId, enabled: false });
             }
 
-            if (!args.title || !args.instruction) {
+            const effectiveTitle =
+              args.title?.trim() || (args.preset === 'sweep' ? 'Sweep / Heartbeat' : undefined);
+            const effectiveInstruction =
+              args.instruction?.trim() ||
+              (args.preset === 'sweep' ? BOT_SWEEP_DEFAULT_INSTRUCTION : undefined);
+            if (!effectiveTitle || !effectiveInstruction) {
               throw new Error('title and instruction are required when proposing a Bot trigger');
             }
             const shorthandRepos = [
@@ -2009,6 +2026,8 @@ export function registerBotTools(deps: BotToolsDeps): void {
             let config: ConnectorTriggerConfig;
             if (args.config) {
               config = args.config;
+            } else if (args.preset === 'sweep') {
+              config = createBotSweepScheduleTriggerConfig();
             } else if (shorthandRepos.length > 0 && args.events?.length) {
               const repos = resolveGitHubTriggerRepos({ repoFullNames: shorthandRepos });
               if (repos.length === 0) {
@@ -2036,13 +2055,14 @@ export function registerBotTools(deps: BotToolsDeps): void {
             const recommendedMode = args.policyMode ?? 'summarize_and_notify';
             const basePayload: BotTriggerUpsertPayload = {
               triggerId,
-              title: args.title,
+              title: effectiveTitle,
               enabled: true,
               config,
-              instruction: args.instruction,
+              instruction: effectiveInstruction,
               policy: {
                 mode: 'summarize_and_notify',
                 maxChildrenPerRun: 2,
+                ...(args.preflight ? { preflight: args.preflight } : {}),
               },
             };
             const delegatePayload: BotTriggerUpsertPayload = {
@@ -2051,9 +2071,10 @@ export function registerBotTools(deps: BotToolsDeps): void {
                 mode: 'auto_delegate',
                 ...(args.allowedRoleIds?.length ? { allowedRoleIds: args.allowedRoleIds } : {}),
                 maxChildrenPerRun: 2,
+                ...(args.preflight ? { preflight: args.preflight } : {}),
               },
             };
-            const summaryLine = `${formatConnectorTriggerSummary(config)} · ${args.instruction.slice(0, 160)}`;
+            const summaryLine = `${formatConnectorTriggerSummary(config)} · ${effectiveInstruction.slice(0, 160)}`;
             const connectorNoun =
               config.pluginId === 'schedule'
                 ? 'scheduled trigger'
@@ -2088,7 +2109,7 @@ export function registerBotTools(deps: BotToolsDeps): void {
               markdown: args.markdown ?? '',
               card: {
                 kind: 'decision',
-                title: args.title,
+                title: effectiveTitle,
                 summary: summaryLine,
                 actions,
               },

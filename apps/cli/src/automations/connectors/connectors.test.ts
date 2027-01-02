@@ -1356,4 +1356,139 @@ describe('BotTriggerService & pluggable connectors', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('runBotTriggerPreflight executes zero-token script_check with persistent state, id+version item dedup, and fail-safe errors', async () => {
+    const { runBotTriggerPreflight } = await import('./preflight');
+
+    // 1. Script returns { run: false } and updates persistent state -> 0-token skip.
+    const skipRes = await runBotTriggerPreflight({
+      triggerId: 'trg_pf_1',
+      preflight: {
+        kind: 'script',
+        runtime: 'node',
+        timeoutMs: 10_000,
+        script: `
+          import { readFileSync, writeFileSync } from 'node:fs';
+          const state = JSON.parse(readFileSync(process.env.LODY_STATE_FILE, 'utf8'));
+          writeFileSync(process.env.LODY_STATE_FILE, JSON.stringify({ count: (state.count ?? 0) + 1 }));
+          writeFileSync(process.env.LODY_OUTPUT_FILE, JSON.stringify({ run: false }));
+        `,
+      },
+      events: [],
+      prevStateJson: '{}',
+      prevSeenItems: [],
+      now: 10_000,
+    });
+    expect(skipRes.shouldRun).toBe(false);
+    expect(JSON.parse(skipRes.nextStateJson)).toEqual({ count: 1 });
+
+    // 2. Script emits items -> novel items wake, identical (id, version) skips, bumped version wakes again.
+    const itemScript = `
+      import { readFileSync, writeFileSync } from 'node:fs';
+      const state = JSON.parse(readFileSync(process.env.LODY_STATE_FILE, 'utf8'));
+      writeFileSync(process.env.LODY_OUTPUT_FILE, JSON.stringify({
+        items: [{ id: 'pr-99', version: state.ver ?? 'v1', title: 'CI failed on #99', body: 'lint red' }]
+      }));
+    `;
+    const firstItems = await runBotTriggerPreflight({
+      triggerId: 'trg_pf_2',
+      preflight: { kind: 'script', runtime: 'node', timeoutMs: 10_000, script: itemScript },
+      events: [],
+      prevStateJson: JSON.stringify({ ver: 'v1' }),
+      prevSeenItems: [],
+      now: 20_000,
+    });
+    expect(firstItems.shouldRun).toBe(true);
+    expect(firstItems.events).toHaveLength(1);
+    expect(firstItems.events?.[0]?.subjectKey).toBe('item:pr-99');
+
+    const dupItems = await runBotTriggerPreflight({
+      triggerId: 'trg_pf_2',
+      preflight: { kind: 'script', runtime: 'node', timeoutMs: 10_000, script: itemScript },
+      events: [],
+      prevStateJson: JSON.stringify({ ver: 'v1' }),
+      prevSeenItems: firstItems.nextSeenItems,
+      now: 21_000,
+    });
+    expect(dupItems.shouldRun).toBe(false);
+
+    const bumpedItems = await runBotTriggerPreflight({
+      triggerId: 'trg_pf_2',
+      preflight: { kind: 'script', runtime: 'node', timeoutMs: 10_000, script: itemScript },
+      events: [],
+      prevStateJson: JSON.stringify({ ver: 'v2' }),
+      prevSeenItems: dupItems.nextSeenItems,
+      now: 22_000,
+    });
+    expect(bumpedItems.shouldRun).toBe(true);
+    expect(bumpedItems.events?.[0]?.dedupKey).toBe('preflight:trg_pf_2:pr-99:v2');
+
+    // 3. Failing script fails safe without waking LLM and preserves prior state.
+    const failed = await runBotTriggerPreflight({
+      triggerId: 'trg_pf_3',
+      preflight: {
+        kind: 'script',
+        runtime: 'node',
+        timeoutMs: 10_000,
+        script: 'process.exit(1);',
+      },
+      events: [],
+      prevStateJson: JSON.stringify({ safe: true }),
+      prevSeenItems: [],
+      now: 30_000,
+    });
+    expect(failed.shouldRun).toBe(false);
+    expect(failed.error).toContain('Preflight script failed');
+    expect(JSON.parse(failed.nextStateJson)).toEqual({ safe: true });
+  });
+
+  it('AutomationWakeGate defers triggers during suspend and macOS Power Nap sleep jumps, and Sweep preset builds valid schedule config', async () => {
+    const { AutomationWakeGate } = await import('../wake-gate');
+    const { createBotSweepScheduleTriggerConfig } = await import('@lody/shared');
+
+    const sweep = createBotSweepScheduleTriggerConfig();
+    expect(sweep.pluginId).toBe('schedule');
+    expect(sweep.trigger.kind).toBe('interval');
+
+    let wall = 1_000_000;
+    let mono = 10_000;
+    const gate = new AutomationWakeGate({
+      wallNow: () => wall,
+      monotonicNow: () => mono,
+      sleepJumpThresholdMs: 60_000,
+      resumeSettleMs: 15_000,
+      suspendedRetryMs: 30_000,
+    });
+
+    expect(gate.evaluate()).toEqual({ allowed: true });
+
+    // Explicit suspend blocks immediately.
+    gate.markSuspended();
+    expect(gate.evaluate()).toEqual({
+      allowed: false,
+      reason: 'suspended',
+      retryAfterMs: 30_000,
+    });
+
+    // Resume enforces settle cooldown.
+    gate.markResumed(wall);
+    const settling = gate.evaluate(wall);
+    expect(settling.allowed).toBe(false);
+    if (!settling.allowed) expect(settling.reason).toBe('resume_settling');
+
+    wall += 15_000;
+    mono += 15_000;
+    expect(gate.evaluate(wall)).toEqual({ allowed: true });
+
+    // Implicit macOS Power Nap / sleep jump: wall jumps +5 min while monotonic only moves 1s.
+    wall += 300_000;
+    mono += 1_000;
+    const nap = gate.evaluate(wall);
+    expect(nap.allowed).toBe(false);
+    if (!nap.allowed) expect(nap.reason).toBe('resume_settling');
+
+    wall += 15_000;
+    mono += 15_000;
+    expect(gate.evaluate(wall)).toEqual({ allowed: true });
+  });
 });

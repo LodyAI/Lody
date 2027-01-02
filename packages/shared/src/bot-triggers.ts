@@ -362,6 +362,72 @@ export const BotTriggerPrimaryChatDeliverySchema = z.enum([
 ]);
 export type BotTriggerPrimaryChatDelivery = z.infer<typeof BotTriggerPrimaryChatDeliverySchema>;
 
+export const BOT_TRIGGER_PREFLIGHT_MAX_STATE_BYTES = 64 * 1024;
+export const BOT_TRIGGER_PREFLIGHT_DEFAULT_TIMEOUT_MS = 15_000;
+export const BOT_TRIGGER_PREFLIGHT_MAX_TIMEOUT_MS = 60_000;
+export const BOT_TRIGGER_PREFLIGHT_MAX_ITEMS = 25;
+
+/**
+ * Zero-token preflight check executed locally before spawning an LLM session
+ * for a Bot trigger. Mirrors DevinBot's Preflight `script_check` contract:
+ * receives `LODY_EVENT_FILE`, persistent `LODY_STATE_FILE` (<= 64 KB),
+ * `LODY_LAST_RUN_FILE`, and writes `{ run: false }` or `{ run: true, items }`
+ * to `LODY_OUTPUT_FILE`.
+ */
+export const BotTriggerPreflightSchema = z
+  .object({
+    kind: z.literal('script'),
+    runtime: z.enum(['bash', 'node', 'python3']).default('bash'),
+    script: z.string().trim().min(1).max(16_384),
+    cwd: z.string().trim().min(1).max(512).optional(),
+    timeoutMs: z
+      .number()
+      .int()
+      .min(500)
+      .max(BOT_TRIGGER_PREFLIGHT_MAX_TIMEOUT_MS)
+      .default(BOT_TRIGGER_PREFLIGHT_DEFAULT_TIMEOUT_MS),
+  })
+  .strict();
+export type BotTriggerPreflight = z.infer<typeof BotTriggerPreflightSchema>;
+
+export const BOT_SWEEP_DEFAULT_INTERVAL_MS = 4 * 60 * 60_000;
+
+export const BOT_SWEEP_DEFAULT_INSTRUCTION =
+  'Run a quiet read-only Sweep / Heartbeat check across open PRs, pending promises, and stale tasks. Stay silent if nothing needs the human; report only actionable findings via lody_bot_inbox with engagementSource="auto".';
+
+export function createBotSweepScheduleTriggerConfig(options?: {
+  readonly everyMs?: number;
+  readonly anchorAt?: string;
+  readonly cron?: string;
+  readonly timeZone?: string;
+  readonly now?: number;
+}): ScheduleTriggerConfig {
+  if (options?.cron?.trim()) {
+    return {
+      pluginId: 'schedule',
+      trigger: {
+        kind: 'cron',
+        expression: options.cron.trim(),
+        timeZone: options.timeZone?.trim() || 'UTC',
+      },
+    };
+  }
+  const everyMs =
+    typeof options?.everyMs === 'number' &&
+    Number.isFinite(options.everyMs) &&
+    options.everyMs >= 60_000
+      ? Math.floor(options.everyMs)
+      : BOT_SWEEP_DEFAULT_INTERVAL_MS;
+  return {
+    pluginId: 'schedule',
+    trigger: {
+      kind: 'interval',
+      everyMs,
+      anchorAt: options?.anchorAt?.trim() || new Date(options?.now ?? Date.now()).toISOString(),
+    },
+  };
+}
+
 export const BotTriggerPolicySchema = z
   .object({
     mode: BotTriggerPolicyModeSchema.default('summarize_and_notify'),
@@ -369,6 +435,7 @@ export const BotTriggerPolicySchema = z
     maxChildrenPerRun: z.number().int().min(1).max(10).default(2),
     deliveryTargets: z.array(BotTriggerDeliveryTargetSchema).max(8).optional(),
     primaryChatDelivery: BotTriggerPrimaryChatDeliverySchema.optional(),
+    preflight: BotTriggerPreflightSchema.optional(),
   })
   .strict();
 export type BotTriggerPolicy = z.infer<typeof BotTriggerPolicySchema>;
