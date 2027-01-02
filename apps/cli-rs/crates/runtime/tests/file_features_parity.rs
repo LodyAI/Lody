@@ -904,7 +904,8 @@ fn fifo_returns_not_a_file_without_blocking_on_remote_local_and_encrypted_paths(
         let h = Arc::clone(&h);
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(h.call(&caller, "file/download-chunk", params));
+            tx.send(h.call(&caller, "file/download-chunk", params))
+                .expect("test is waiting for the result");
         });
         let res = rx
             .recv_timeout(Duration::from_secs(5))

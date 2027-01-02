@@ -977,27 +977,9 @@ mod tests {
         );
 
         // Verify persistence across reopen (restart).
-        // `loro-repo`'s `DirFiles` relies on `close()` rather than explicit `unlock()`, so a
-        // sibling test's pre-exec fork can briefly hold `files.lock` after `drop(hub)`.
         drop(repo_client);
         drop(hub);
-        let reopen_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let reopened = loop {
-            match LoroEngineHub::open_dir(tmp.path(), MachineId("m1".to_string())) {
-                Err(err)
-                    if err
-                        .message()
-                        .contains("in use by another engine (files.lock is locked)") =>
-                {
-                    assert!(
-                        std::time::Instant::now() < reopen_deadline,
-                        "files.lock remained held past 5s after hub drop: {err}"
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                opened => break opened.unwrap(),
-            }
-        };
+        let reopened = LoroEngineHub::open_dir(tmp.path(), MachineId("m1".to_string())).unwrap();
         let remaining = list_stored_rooms_if_meta_present(&db_path).unwrap();
         for gone in [
             (ROOM_KIND_LORO_DOC, "session-del-tomb"),
