@@ -48,6 +48,56 @@ export interface UseConversationSearchResult {
 
 const DEFAULT_DEBOUNCE_MS = 150;
 const STATUS_POLL_INTERVAL_MS = 2000;
+const AUTO_REFRESH_MIN_INTERVAL_MS = 2000;
+
+interface IndexingProgressSnapshot {
+  readonly indexedSessions: number;
+  readonly pendingSessions: number;
+  readonly building: boolean;
+}
+
+function snapshotProgress(status: ConversationSearchStatus): IndexingProgressSnapshot {
+  return {
+    indexedSessions: status.indexedSessions,
+    pendingSessions: status.pendingSessions,
+    building: status.building,
+  };
+}
+
+function hasIndexingProgressed(
+  prev: IndexingProgressSnapshot | null,
+  next: ConversationSearchStatus
+): boolean {
+  if (!prev) return false;
+  if (next.indexedSessions !== prev.indexedSessions) return true;
+  if (next.pendingSessions < prev.pendingSessions) return true;
+  if (prev.building && !next.building) return true;
+  if (prev.pendingSessions > 0 && next.pendingSessions === 0) return true;
+  return false;
+}
+
+function findMatchingHitIndex(
+  groups: readonly ConversationSearchGroup[],
+  target: FlatConversationSearchHit | null
+): number {
+  if (!target) return -1;
+  let flatIdx = 0;
+  for (const group of groups) {
+    const visibleHits = group.hits.slice(0, 2);
+    for (let hitIndex = 0; hitIndex < visibleHits.length; hitIndex += 1) {
+      const hit = visibleHits[hitIndex]!;
+      if (
+        group.sessionId === target.sessionId &&
+        hit.messageId === target.messageId &&
+        hitIndex === target.hitIndex
+      ) {
+        return flatIdx;
+      }
+      flatIdx += 1;
+    }
+  }
+  return -1;
+}
 
 let queryCounter = 0;
 const nextQueryId = () => `cs-${Date.now()}-${++queryCounter}`;
@@ -76,6 +126,11 @@ export function useConversationSearch({
   const latestRequestIdRef = useRef<string | null>(null);
   const lastWorkspaceIdRef = useRef<string | null>(null);
   const lastQueriedTextRef = useRef<string>('');
+  const lastQueriedProgressRef = useRef<IndexingProgressSnapshot | null>(null);
+  const lastSearchAtRef = useRef<number>(0);
+  const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const activeHitRef = useRef<FlatConversationSearchHit | null>(null);
+  const hasLoadedMoreRef = useRef(false);
   const availabilityCheckRef = useRef<{
     readonly workspaceId: string;
     readonly promise: Promise<boolean>;
@@ -90,6 +145,13 @@ export function useConversationSearch({
       : true;
   const available = bridgeAvailable && workspaceAvailable;
 
+  const clearRefreshTimer = useCallback(() => {
+    if (refreshTimerRef.current !== null) {
+      clearTimeout(refreshTimerRef.current);
+      refreshTimerRef.current = null;
+    }
+  }, []);
+
   const cancelInFlight = useCallback((wsId: string | null | undefined) => {
     const prevId = inFlightQueryIdRef.current;
     if (!prevId) return;
@@ -103,6 +165,7 @@ export function useConversationSearch({
   useEffect(() => {
     if (!bridgeAvailable || !open || !workspaceId) {
       if (!open) {
+        clearRefreshTimer();
         cancelInFlight(lastWorkspaceIdRef.current);
         setGroups([]);
         setNextCursor(undefined);
@@ -110,6 +173,8 @@ export function useConversationSearch({
         setLoadingMore(false);
         setActiveHitIndex(-1);
         lastQueriedTextRef.current = '';
+        lastQueriedProgressRef.current = null;
+        hasLoadedMoreRef.current = false;
       }
       return undefined;
     }
@@ -138,7 +203,7 @@ export function useConversationSearch({
     return () => {
       active = false;
     };
-  }, [bridgeAvailable, open, workspaceId, cancelInFlight]);
+  }, [bridgeAvailable, open, workspaceId, cancelInFlight, clearRefreshTimer]);
 
   // Live-refresh indexing coverage while the palette is open and background indexing is active.
   const isIndexing = Boolean(status?.enabled && (status.building || status.pendingSessions > 0));
@@ -161,10 +226,13 @@ export function useConversationSearch({
   // Debounced, cancellable search query.
   useEffect(() => {
     if (!available || !open || !workspaceId) return undefined;
+    clearRefreshTimer();
     if (!trimmedQuery) {
       cancelInFlight(workspaceId);
       latestRequestIdRef.current = null;
       lastQueriedTextRef.current = '';
+      lastQueriedProgressRef.current = null;
+      hasLoadedMoreRef.current = false;
       setGroups([]);
       setNextCursor(undefined);
       setLoading(false);
@@ -179,6 +247,7 @@ export function useConversationSearch({
     const delay = isQueryTypingChange ? debounceMs : 0;
 
     cancelInFlight(workspaceId);
+    hasLoadedMoreRef.current = false;
     const requestId = nextQueryId();
     latestRequestIdRef.current = requestId;
     setLoading(true);
@@ -188,6 +257,7 @@ export function useConversationSearch({
       const execute = () => {
         if (latestRequestIdRef.current !== requestId) return;
         inFlightQueryIdRef.current = requestId;
+        lastSearchAtRef.current = Date.now();
         void searchWorkspaceConversations({
           workspaceId,
           query: trimmedQuery,
@@ -203,6 +273,7 @@ export function useConversationSearch({
             if (latestRequestIdRef.current !== requestId) return;
             setLoading(false);
             if (!result) return;
+            lastQueriedProgressRef.current = snapshotProgress(result.status);
             setStatus(result.status);
             if (result.cancelled) return;
             setGroups(result.groups);
@@ -245,7 +316,81 @@ export function useConversationSearch({
         cancelInFlight(workspaceId);
       }
     };
-  }, [available, open, workspaceId, trimmedQuery, order, debounceMs, cancelInFlight]);
+  }, [
+    available,
+    open,
+    workspaceId,
+    trimmedQuery,
+    order,
+    debounceMs,
+    cancelInFlight,
+    clearRefreshTimer,
+  ]);
+
+  // Quietly refresh open results when background indexing advances, throttled
+  // and preserving the currently selected hit.
+  useEffect(() => {
+    if (!available || !open || !workspaceId || !trimmedQuery || !status?.enabled) {
+      return undefined;
+    }
+    if (!hasIndexingProgressed(lastQueriedProgressRef.current, status)) {
+      return undefined;
+    }
+    if (inFlightQueryIdRef.current !== null || loadingMore || hasLoadedMoreRef.current) {
+      return undefined;
+    }
+    clearRefreshTimer();
+    const waitMs = Math.max(
+      0,
+      AUTO_REFRESH_MIN_INTERVAL_MS - (Date.now() - lastSearchAtRef.current)
+    );
+    const expectedQuery = trimmedQuery;
+    const expectedOrder = order;
+    const expectedWorkspace = workspaceId;
+
+    const runRefresh = () => {
+      refreshTimerRef.current = null;
+      if (inFlightQueryIdRef.current !== null) return;
+      if (lastQueriedTextRef.current !== expectedQuery) return;
+      const requestId = nextQueryId();
+      latestRequestIdRef.current = requestId;
+      inFlightQueryIdRef.current = requestId;
+      lastSearchAtRef.current = Date.now();
+      void searchWorkspaceConversations({
+        workspaceId: expectedWorkspace,
+        query: expectedQuery,
+        queryId: requestId,
+        order: expectedOrder,
+        typing: false,
+        snippetsPerSession: 2,
+      })
+        .then((result) => {
+          if (inFlightQueryIdRef.current === requestId) {
+            inFlightQueryIdRef.current = null;
+          }
+          if (latestRequestIdRef.current !== requestId) return;
+          if (!result) return;
+          lastQueriedProgressRef.current = snapshotProgress(result.status);
+          setStatus(result.status);
+          if (result.cancelled) return;
+          setGroups(result.groups);
+          setNextCursor(result.nextCursor);
+          setActiveHitIndex(findMatchingHitIndex(result.groups, activeHitRef.current));
+        })
+        .catch(() => {
+          if (inFlightQueryIdRef.current === requestId) {
+            inFlightQueryIdRef.current = null;
+          }
+        });
+    };
+
+    if (waitMs === 0) {
+      runRefresh();
+      return undefined;
+    }
+    refreshTimerRef.current = setTimeout(runRefresh, waitMs);
+    return clearRefreshTimer;
+  }, [available, open, workspaceId, trimmedQuery, order, status, loadingMore, clearRefreshTimer]);
 
   const loadMore = useCallback(() => {
     if (
@@ -260,6 +405,7 @@ export function useConversationSearch({
       return;
     }
     const requestId = nextQueryId();
+    hasLoadedMoreRef.current = true;
     latestRequestIdRef.current = requestId;
     inFlightQueryIdRef.current = requestId;
     setLoadingMore(true);
@@ -314,6 +460,7 @@ export function useConversationSearch({
   }, [groups]);
 
   const activeHit = activeHitIndex >= 0 ? (flatHits[activeHitIndex] ?? null) : null;
+  activeHitRef.current = activeHit;
 
   const selectHit = useCallback(
     (sessionId: string, messageId: string, hitIndex?: number) => {

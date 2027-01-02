@@ -840,6 +840,61 @@ export function CommandPaletteView({
     }
   }, [listNode, open, trimmedQuery]);
 
+  // Keep the active row visually anchored when background indexing inserts rows above it.
+  const prevAnchorRef = useRef<{
+    query: string;
+    activeKey: string;
+    offsetTop: number;
+    keysSignature: string;
+  } | null>(null);
+  const allKeysSignature = allKeys.join('\0');
+  useLayoutEffect(() => {
+    if (!open || !listNode || !active) {
+      prevAnchorRef.current = null;
+      return;
+    }
+    const items = listNode.querySelectorAll<HTMLElement>('[cmdk-item]');
+    let activeEl: HTMLElement | null = null;
+    for (const el of items) {
+      if (el.getAttribute('data-value') === active) {
+        activeEl = el;
+        break;
+      }
+    }
+    const listTop = listNode.getBoundingClientRect().top;
+    const currentOffset = activeEl ? activeEl.getBoundingClientRect().top - listTop : null;
+    const prev = prevAnchorRef.current;
+    if (
+      prev &&
+      prev.query === trimmedQuery &&
+      prev.activeKey === active &&
+      prev.keysSignature !== allKeysSignature &&
+      currentOffset !== null &&
+      listNode.scrollTop > 0
+    ) {
+      const delta = currentOffset - prev.offsetTop;
+      if (Math.abs(delta) > 1) {
+        listNode.scrollTop += delta;
+      }
+    }
+    prevAnchorRef.current =
+      currentOffset !== null
+        ? {
+            query: trimmedQuery,
+            activeKey: active,
+            offsetTop:
+              prev &&
+              prev.query === trimmedQuery &&
+              prev.activeKey === active &&
+              prev.keysSignature !== allKeysSignature &&
+              listNode.scrollTop > 0
+                ? prev.offsetTop
+                : currentOffset,
+            keysSignature: allKeysSignature,
+          }
+        : null;
+  }, [active, allKeysSignature, listNode, open, trimmedQuery]);
+
   const updateListOverflow = useCallback(() => {
     const next =
       open && !showEmpty && listNode ? readScrollEdgeOverflow(listNode) : NO_SCROLL_EDGE_OVERFLOW;
@@ -876,6 +931,19 @@ export function CommandPaletteView({
     selectedResultRef.current = true;
     run();
   }, []);
+
+  const handleListScroll = useCallback(() => {
+    updateListOverflow();
+    if (!listNode || !prevAnchorRef.current) return;
+    const items = listNode.querySelectorAll<HTMLElement>('[cmdk-item]');
+    for (const el of items) {
+      if (el.getAttribute('data-value') === prevAnchorRef.current.activeKey) {
+        prevAnchorRef.current.offsetTop =
+          el.getBoundingClientRect().top - listNode.getBoundingClientRect().top;
+        break;
+      }
+    }
+  }, [listNode, updateListOverflow]);
 
   const listMaskImage = showEmpty
     ? undefined
@@ -1042,7 +1110,7 @@ export function CommandPaletteView({
 
           <Cmdk.List
             ref={setListNode}
-            onScroll={updateListOverflow}
+            onScroll={handleListScroll}
             data-overflow-above={overflow.top || undefined}
             data-overflow-below={overflow.bottom || undefined}
             className={listProps.className}
