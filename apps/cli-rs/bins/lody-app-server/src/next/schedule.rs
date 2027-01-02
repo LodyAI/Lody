@@ -633,16 +633,11 @@ fn project_safe_editable_draft(
 }
 
 fn map_schedule_read_error(err: PortError) -> Error {
-    use crate::router_helpers::next_wire::{
-        DomainConflictPolicy::StaleOnNotFound, OpAccess::Read, port_op,
-    };
-    port_op("schedule.read", Read, StaleOnNotFound, err)
+    crate::router_helpers::next_wire::port_stale_read("schedule.read", err)
 }
+
 fn map_schedule_write_error(err: PortError) -> Error {
-    use crate::router_helpers::next_wire::{
-        DomainConflictPolicy::StaleOnNotFound, OpAccess::Write, port_op,
-    };
-    port_op("schedule.write", Write, StaleOnNotFound, err)
+    crate::router_helpers::next_wire::port_stale_write("schedule.write", err)
 }
 
 fn filter_owned_page(

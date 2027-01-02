@@ -138,6 +138,35 @@ pub fn map_port_error_code(
     }
 }
 
+/// Structured, secret-free diagnostic projection of a mapped [`PortError`].
+#[derive(Clone, Debug)]
+pub struct MappedPortError {
+    pub error: Error,
+    pub port_code: &'static str,
+    pub disposition: ErrorDisposition,
+    pub retry_after_ms: Option<u64>,
+    pub cause_chain: String,
+    pub deferred: bool,
+}
+
+/// Maps a [`PortError`] and builds its safe structured diagnostic record.
+pub fn map_port_error(
+    e: &PortError,
+    access: OpAccess,
+    policy: DomainConflictPolicy,
+) -> MappedPortError {
+    let (code, disposition, retry_after_ms) = (e.code(), e.disposition(), e.retry_after_ms());
+    let error = map_port_error_code(code, disposition, access, policy);
+    MappedPortError {
+        error,
+        port_code: code.as_str(),
+        disposition,
+        retry_after_ms,
+        cause_chain: format_cause_chain(e),
+        deferred: matches!(error, Error::Busy | Error::CatchingUp),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

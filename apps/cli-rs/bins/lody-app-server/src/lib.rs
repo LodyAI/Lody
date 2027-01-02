@@ -18,6 +18,8 @@ mod host_lifecycle;
 mod mock_convex_server;
 #[cfg(feature = "desktop-next")]
 mod next;
+#[cfg(feature = "desktop-next")]
+mod next_error_log;
 pub mod ports;
 pub mod queue;
 #[cfg(feature = "connected")]

@@ -152,10 +152,7 @@ impl Lease {
 }
 
 fn map_error(error: PortError) -> Error {
-    use crate::router_helpers::next_wire::{
-        DomainConflictPolicy::Default, OpAccess::Read, port_op,
-    };
-    port_op("doc.open", Read, Default, error)
+    crate::router_helpers::next_wire::port_read(error)
 }
 
 impl Host {

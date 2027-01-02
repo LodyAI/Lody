@@ -89,6 +89,22 @@ pub(crate) fn canonical_next_sink(outbound: Arc<OutboundQueue>) -> CanonicalNext
 }
 
 #[cfg(feature = "desktop-next")]
+fn read_identity_file(path: &std::path::Path) -> Result<Value, NextError> {
+    let bytes = std::fs::read(path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            NextError::Unauthorized
+        } else {
+            lody_telemetry::tracing::warn!(io_kind = ?err.kind(), "Next identity read failed");
+            NextError::Internal
+        }
+    })?;
+    serde_json::from_slice(&bytes).map_err(|err| {
+        lody_telemetry::tracing::warn!(category = ?err.classify(), "Next identity parse failed");
+        NextError::Internal
+    })
+}
+
+#[cfg(feature = "desktop-next")]
 pub(crate) fn resolve_workspace_user_id(
     dir: &std::path::Path,
     machine: &str,
@@ -99,10 +115,7 @@ pub(crate) fn resolve_workspace_user_id(
     {
         return Ok(user);
     }
-    let catalog_bytes =
-        std::fs::read(dir.join("workspace-catalog.json")).map_err(|_| NextError::Unauthorized)?;
-    let catalog: Value =
-        serde_json::from_slice(&catalog_bytes).map_err(|_| NextError::Unauthorized)?;
+    let catalog = read_identity_file(&dir.join("workspace-catalog.json"))?;
     let entry = catalog
         .get("workspaces")
         .and_then(Value::as_array)
@@ -118,9 +131,7 @@ pub(crate) fn resolve_workspace_user_id(
     {
         return Err(NextError::Unauthorized);
     }
-    let bytes =
-        std::fs::read(dir.join("local-identity.json")).map_err(|_| NextError::Unauthorized)?;
-    let doc: Value = serde_json::from_slice(&bytes).map_err(|_| NextError::Unauthorized)?;
+    let doc = read_identity_file(&dir.join("local-identity.json"))?;
     let id = lody_ports::local_identity_user_id(&doc).ok_or(NextError::Unauthorized)?;
     if let Some(owner_id) = entry
         .pointer("/accessSnapshot/ownerUserId")
@@ -249,67 +260,12 @@ pub(crate) fn next_key_json<T: serde::Serialize>(value: &T) -> Option<Value> {
 
 #[cfg(feature = "desktop-next")]
 pub(crate) mod next_wire {
+    pub(crate) use crate::next_error_log::{port_op, scope_next_request_log_context};
     use lody_app_protocol::next::{Error, MESSAGE_BYTES, check_size};
-    pub(crate) use lody_app_protocol::next_error_map::{
-        DomainConflictPolicy, OpAccess, format_cause_chain, map_port_error_code,
-    };
+    pub(crate) use lody_app_protocol::next_error_map::{DomainConflictPolicy, OpAccess};
     use lody_ports::PortError;
     use serde::{Serialize, de::DeserializeOwned};
     use serde_json::Value;
-
-    #[derive(Clone, Debug)]
-    pub(crate) struct NextRequestLogContext {
-        pub(crate) method: String,
-        pub(crate) req_id: String,
-    }
-
-    tokio::task_local! {
-        static NEXT_LOG_CTX: NextRequestLogContext;
-    }
-
-    pub(crate) async fn scope_next_request_log_context<F: std::future::Future>(
-        method: &str,
-        req_id: &str,
-        fut: F,
-    ) -> F::Output {
-        NEXT_LOG_CTX
-            .scope(
-                NextRequestLogContext {
-                    method: method.to_owned(),
-                    req_id: req_id.to_owned(),
-                },
-                fut,
-            )
-            .await
-    }
-
-    pub(crate) fn port_op(
-        op: &'static str,
-        access: OpAccess,
-        policy: DomainConflictPolicy,
-        e: PortError,
-    ) -> Error {
-        let (code, disp, retry_after_ms) = (e.code(), e.disposition(), e.retry_after_ms());
-        let mapped = map_port_error_code(code, disp, access, policy);
-        let (method, req_id) = NEXT_LOG_CTX
-            .try_with(|c| (c.method.clone(), c.req_id.clone()))
-            .unwrap_or_default();
-        let cause = format_cause_chain(&e);
-        if matches!(mapped, Error::Busy | Error::CatchingUp) {
-            lody_telemetry::tracing::debug!(
-                op, %method, %req_id, ?access, port_code = code.as_str(),
-                disposition = ?disp, retry_after_ms, next_code = mapped.wire_code(),
-                cause_chain = %cause, "Next port operation deferred"
-            );
-        } else {
-            lody_telemetry::tracing::warn!(
-                op, %method, %req_id, ?access, port_code = code.as_str(),
-                disposition = ?disp, retry_after_ms, next_code = mapped.wire_code(),
-                cause_chain = %cause, "Next port operation failed"
-            );
-        }
-        mapped
-    }
 
     pub(crate) fn parse<T: DeserializeOwned>(v: Value) -> Result<T, Error> {
         serde_json::from_value(v).map_err(|_| Error::InvalidRequest)
@@ -333,6 +289,21 @@ pub(crate) mod next_wire {
             DomainConflictPolicy::Default,
             e,
         )
+    }
+    pub(crate) fn port_stale_read(op: &'static str, e: PortError) -> Error {
+        port_op(op, OpAccess::Read, DomainConflictPolicy::StaleOnNotFound, e)
+    }
+    pub(crate) fn port_stale_write(op: &'static str, e: PortError) -> Error {
+        port_op(
+            op,
+            OpAccess::Write,
+            DomainConflictPolicy::StaleOnNotFound,
+            e,
+        )
+    }
+    pub(crate) fn port_hidden_read(op: &'static str, e: PortError) -> Error {
+        use DomainConflictPolicy::HideNotFoundAsUnauthorized as H;
+        port_op(op, OpAccess::Read, H, e)
     }
     pub(crate) fn port(e: PortError) -> Error {
         port_write(e)

@@ -309,21 +309,10 @@ fn validate_title(raw: &Value) -> Result<Value, Error> {
 }
 
 fn pref_port(err: PortError) -> Error {
-    use crate::router_helpers::next_wire::{
-        DomainConflictPolicy::StaleOnNotFound, OpAccess::Write, port_op,
-    };
-    port_op("preferences", Write, StaleOnNotFound, err)
+    crate::router_helpers::next_wire::port_stale_write("preferences", err)
 }
 fn project_query_error(err: PortError) -> Error {
-    use crate::router_helpers::next_wire::{
-        DomainConflictPolicy::HideNotFoundAsUnauthorized, OpAccess::Read, port_op,
-    };
-    port_op(
-        "preferences.project_query",
-        Read,
-        HideNotFoundAsUnauthorized,
-        err,
-    )
+    crate::router_helpers::next_wire::port_hidden_read("preferences.project_query", err)
 }
 
 fn verify_local_namespace_loaded(hub: &LoroEngineHub, ws: &WorkspaceId) -> Result<(), Error> {

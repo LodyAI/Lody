@@ -167,16 +167,10 @@ fn parse_request(data: Value) -> Result<ProjectRequest, Error> {
 }
 
 fn project_port_read(e: PortError) -> Error {
-    use crate::router_helpers::next_wire::{
-        DomainConflictPolicy::StaleOnNotFound, OpAccess::Read, port_op,
-    };
-    port_op("projects.read", Read, StaleOnNotFound, e)
+    crate::router_helpers::next_wire::port_stale_read("projects.read", e)
 }
 fn project_port_write(e: PortError) -> Error {
-    use crate::router_helpers::next_wire::{
-        DomainConflictPolicy::StaleOnNotFound, OpAccess::Write, port_op,
-    };
-    port_op("projects.write", Write, StaleOnNotFound, e)
+    crate::router_helpers::next_wire::port_stale_write("projects.write", e)
 }
 #[cfg(test)]
 fn project_port(e: PortError) -> Error {

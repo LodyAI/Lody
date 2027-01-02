@@ -257,16 +257,10 @@ fn project_configured_settings(
 }
 
 fn map_automation_read_error(err: PortError) -> Error {
-    use crate::router_helpers::next_wire::{
-        DomainConflictPolicy::StaleOnNotFound, OpAccess::Read, port_op,
-    };
-    port_op("automation.read", Read, StaleOnNotFound, err)
+    crate::router_helpers::next_wire::port_stale_read("automation.read", err)
 }
 fn map_automation_write_error(err: PortError) -> Error {
-    use crate::router_helpers::next_wire::{
-        DomainConflictPolicy::StaleOnNotFound, OpAccess::Write, port_op,
-    };
-    port_op("automation.write", Write, StaleOnNotFound, err)
+    crate::router_helpers::next_wire::port_stale_write("automation.write", err)
 }
 #[cfg(test)]
 fn map_automation_error(err: PortError) -> Error {

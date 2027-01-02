@@ -190,7 +190,7 @@ impl Owner {
             })
         })
         .await
-        .map_err(|_| Error::Unconfirmed)?
+        .map_err(|_| Error::Internal)?
     }
     async fn resolve_for_workspace(
         server: &AppServerState,
@@ -213,7 +213,7 @@ impl Owner {
             resolve_workspace_user_id(&dir, &machine_cloned, &ws_cloned)
         })
         .await
-        .map_err(|_| Error::Unconfirmed)??;
+        .map_err(|_| Error::Internal)??;
         Ok((
             Self {
                 ws: ws.clone(),
@@ -577,11 +577,11 @@ impl Host {
             }
             return match res {
                 Ok(()) => Ok(()),
-                Err(e @ (Error::Busy | Error::Unconfirmed)) => Err(e),
-                Err(_) => {
+                Err(Error::Unauthorized) => {
                     self.revoke_owner_group();
                     Err(Error::Unauthorized)
                 }
+                Err(err) => Err(err),
             };
         }
         let resolved = Owner::resolve_for_workspace(
@@ -590,27 +590,34 @@ impl Host {
         )
         .await
         .map(|(owner, _)| owner);
-        if resolved.is_ok() && self.explicit_workspace {
-            self.window
-                .execute("available", json!({"workspaceId": self.owner.ws}))
-                .await
-                .map_err(port_read)?;
-        }
         if self.cancel.is_cancelled() {
             return Err(Error::Closed);
         }
-        match resolved {
-            Ok(owner) if owner == self.owner => Ok(()),
-            Err(e @ (Error::Busy | Error::Unconfirmed)) => Err(e),
+        let owner = match resolved {
+            Ok(owner) if owner == self.owner => owner,
             Ok(_) | Err(Error::Unauthorized) => {
                 self.revoke_owner_group();
-                Err(Error::Unauthorized)
+                return Err(Error::Unauthorized);
             }
-            Err(_) => {
-                self.revoke();
-                Err(Error::Unauthorized)
+            Err(err) => return Err(err),
+        };
+        if self.explicit_workspace {
+            let avail = self
+                .window
+                .execute("available", json!({"workspaceId": owner.ws}))
+                .await
+                .map_err(port_read);
+            if self.cancel.is_cancelled() {
+                return Err(Error::Closed);
+            }
+            if let Err(err) = avail {
+                if err == Error::Unauthorized {
+                    self.revoke_owner_group();
+                }
+                return Err(err);
             }
         }
+        Ok(())
     }
 
     fn session(&self, id: &SessionId) -> Result<serde_json::Map<String, Value>, Error> {
@@ -1015,8 +1022,8 @@ impl Authority for Host {
                 session_id,
             } if workspace_id == &self.owner.ws => match self.view_session_header(session_id) {
                 Ok(_) => Access::Allowed(self.scope),
-                Err(Error::Busy | Error::Unconfirmed) => Access::Unconfirmed,
-                Err(_) => Access::Denied,
+                Err(Error::Unauthorized | Error::NotFound | Error::Closed) => Access::Denied,
+                Err(_) => Access::Unconfirmed,
             },
             _ => Access::Denied,
         }
@@ -1082,6 +1089,171 @@ mod tests {
                 assert!(!launch("local", Some(&alias)));
                 assert!(!launch_cloud("cloud", Some(&alias)));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_and_authority_fail_closed_without_revoking_unexpected_errors() {
+        use super::{Error, ScopeKind, test_support};
+        use lody_app_protocol::next::{Notice, Projection, Query, SessionId};
+        use lody_app_service::{Access, Authority};
+        use std::sync::{Arc, Mutex};
+
+        let home = tempfile::tempdir().expect("home");
+        let dir = home.path().join("d");
+        let state = test_support::server(home.path()).await;
+        let ws = test_support::seed_session(&state, "s-verify");
+        let invalidations = Arc::new(Mutex::new(0usize));
+        let inv_sink = invalidations.clone();
+        let window = state
+            .ports
+            .client_port
+            .clone()
+            .open_desktop_window(Arc::new(|_| {}))
+            .expect("window");
+        let conn = super::Connection::default();
+        let host = conn
+            .attach_host(
+                &state,
+                window.clone(),
+                Arc::new(move |n| {
+                    if matches!(n, Notice::Invalidated(_)) {
+                        *inv_sink.lock().expect("lock") += 1;
+                    }
+                }),
+                "conn-verify",
+                Some(&ws),
+            )
+            .await
+            .expect("attach host");
+        assert_eq!(host.kind, ScopeKind::Local);
+
+        // Corrupt JSON during identity read fails closed with Internal and preserves grant.
+        let orig_identity = std::fs::read(dir.join("local-identity.json")).expect("read id");
+        std::fs::write(dir.join("local-identity.json"), b"{corrupt").expect("corrupt id");
+        assert_eq!(host.verify().await, Err(Error::Internal));
+        assert!(!host.cancel.is_cancelled());
+        assert_eq!(*invalidations.lock().expect("lock"), 0);
+
+        // Recovery succeeds without re-attaching.
+        std::fs::write(dir.join("local-identity.json"), &orig_identity).expect("restore id");
+        assert_eq!(host.verify().await, Ok(()));
+        assert!(!host.cancel.is_cancelled());
+
+        // Missing session returns Access::Denied.
+        assert_eq!(
+            host.check(&Query::History {
+                workspace_id: ws.clone(),
+                session_id: SessionId("s-missing".into()),
+                projection: Projection::Messages,
+            }),
+            Access::Denied
+        );
+        // Existing session is allowed while healthy.
+        assert_eq!(
+            host.check(&Query::History {
+                workspace_id: ws.clone(),
+                session_id: SessionId("s-verify".into()),
+                projection: Projection::Messages,
+            }),
+            Access::Allowed(host.scope)
+        );
+
+        // Reverse test: switching account revokes immediately and emits Invalidation.
+        std::fs::write(
+            dir.join("local-identity.json"),
+            br#"{"userId":"local:other-user"}"#,
+        )
+        .expect("switch account");
+        assert_eq!(host.verify().await, Err(Error::Unauthorized));
+        assert!(host.cancel.is_cancelled());
+        assert_eq!(*invalidations.lock().expect("lock"), 1);
+        conn.close();
+        window.close();
+
+        // Reverse test: signing out (deleting local-identity.json) revokes immediately.
+        std::fs::write(dir.join("local-identity.json"), &orig_identity).expect("restore id");
+        let invalidations2 = Arc::new(Mutex::new(0usize));
+        let inv_sink2 = invalidations2.clone();
+        let window2 = state
+            .ports
+            .client_port
+            .clone()
+            .open_desktop_window(Arc::new(|_| {}))
+            .expect("window2");
+        let conn2 = super::Connection::default();
+        let host2 = conn2
+            .attach_host(
+                &state,
+                window2.clone(),
+                Arc::new(move |n| {
+                    if matches!(n, Notice::Invalidated(_)) {
+                        *inv_sink2.lock().expect("lock") += 1;
+                    }
+                }),
+                "conn-verify-2",
+                Some(&ws),
+            )
+            .await
+            .expect("attach host2");
+        std::fs::remove_file(dir.join("local-identity.json")).expect("sign out");
+        assert_eq!(host2.verify().await, Err(Error::Unauthorized));
+        assert!(host2.cancel.is_cancelled());
+        assert_eq!(*invalidations2.lock().expect("lock"), 1);
+        conn2.close();
+        window2.close();
+    }
+
+    #[test]
+    fn cloud_verify_revokes_only_on_explicit_auth_or_revocation_errors() {
+        use super::{Error, port_read};
+        use lody_ports::{ErrorCode, PortError, PortErrorKind};
+        let should_revoke = |err: PortError| port_read(err) == Error::Unauthorized;
+
+        // Reverse cases: member removed, device revoked, signed out, switched account MUST revoke.
+        assert!(should_revoke(PortError::with_code(
+            ErrorCode::E2eeMemberRemoved,
+            "e2ee_member_removed"
+        )));
+        assert!(should_revoke(PortError::with_code(
+            ErrorCode::E2eeDeviceRevoked,
+            "e2ee_device_revoked"
+        )));
+        assert!(should_revoke(PortError::new(
+            PortErrorKind::Unauthorized,
+            "signed_out"
+        )));
+        assert!(should_revoke(PortError::new(
+            PortErrorKind::Forbidden,
+            "cloud user identity changed"
+        )));
+
+        // Non-auth/unexpected errors MUST NOT revoke (fail closed with original error).
+        for (err, expected) in [
+            (
+                PortError::new(PortErrorKind::Internal, "boom"),
+                Error::Internal,
+            ),
+            (
+                PortError::new(PortErrorKind::Timeout, "timeout"),
+                Error::Busy,
+            ),
+            (
+                PortError::new(PortErrorKind::Unavailable, "offline"),
+                Error::Busy,
+            ),
+            (
+                PortError::new(PortErrorKind::NotFound, "missing"),
+                Error::NotFound,
+            ),
+            (
+                PortError::new(PortErrorKind::Conflict, "conflict"),
+                Error::Stale,
+            ),
+        ] {
+            let mapped = port_read(err);
+            assert_eq!(mapped, expected);
+            assert_ne!(mapped, Error::Unauthorized);
         }
     }
 }
