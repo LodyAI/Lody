@@ -14,12 +14,16 @@
 //!   writes can never resurrect a dropped workspace or deleted session.
 //! - Logs carry counts and durations only — never queries or snippets.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(feature = "sqlite-store")]
+use std::collections::BTreeMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use lody_ports::{PortError, PortErrorKind, PortResult, SessionId, WorkspaceId};
+#[cfg(feature = "sqlite-store")]
+use lody_ports::{PortError, SessionId};
+use lody_ports::{PortErrorKind, PortResult, WorkspaceId};
 use loro_repo_client::loro_repo_types::{
     ClientRequest, RepoError, RoomKey, RoomKind, RoostQuery, RpcResult, WireValue,
 };
@@ -33,12 +37,19 @@ use unicode_normalization::UnicodeNormalization as _;
 #[cfg(feature = "sqlite-store")]
 use rusqlite::{Connection, OpenFlags, params};
 
-use super::search::{atomic_write_json, remove_file_if_present};
+use super::search::atomic_write_json;
+#[cfg(feature = "sqlite-store")]
+use super::search::remove_file_if_present;
 use crate::error::map_client_err;
-use crate::rooms::{json_from_wire_value, session_roost_id};
+use crate::rooms::json_from_wire_value;
+#[cfg(feature = "sqlite-store")]
+use crate::rooms::session_roost_id;
+#[cfg(feature = "sqlite-store")]
 use crate::roost_index_client::next_suppressed;
+use lody_mobile_projection::roost_history::RawRoostTurn;
+#[cfg(feature = "sqlite-store")]
 use lody_mobile_projection::roost_history::{
-    RawRoostTurn, RoostProjectionOptions, reconstruct_roost_entries_detailed_with_options,
+    RoostProjectionOptions, reconstruct_roost_entries_detailed_with_options,
 };
 
 const ROOST_SEARCH_DIR: &str = "roost-search";
@@ -99,10 +110,9 @@ pub(super) use session::{
     RoostSessionSearchHit, RoostSessionSearchState, kick_single_session_sync,
     query_roost_session_messages, read_session_event_cursor,
 };
-use supplemental::{
-    IncrementalSuppUpdate, SessionSupplementalCache, build_session_supplemental_from_projected,
-    extract_supplemental_entries,
-};
+use supplemental::{IncrementalSuppUpdate, SessionSupplementalCache};
+#[cfg(feature = "sqlite-store")]
+use supplemental::{build_session_supplemental_from_projected, extract_supplemental_entries};
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct RoostSearchStatus {
@@ -2147,6 +2157,7 @@ pub(super) async fn query_roost_search(
 /// Cancels any background indexing worker for `workspace_id` without deleting its DB
 /// (used on ordinary workspace detach so cold restart preserves the index).
 pub(crate) fn stop_workspace_worker(data_dir: &Path, workspace_id: &str) {
+    super::search_cache::clear_searchable_sessions_cache(data_dir, workspace_id);
     let state = workspace_state(data_dir, workspace_id);
     state.epoch.fetch_add(1, Ordering::AcqRel);
     *state.snapshot.lock() = None;
@@ -2163,6 +2174,7 @@ pub(crate) fn stop_workspace_worker(data_dir: &Path, workspace_id: &str) {
 /// workspace's SQLite DB + WAL/SHM files. Safe against concurrent in-flight writes.
 #[cfg(feature = "sqlite-store")]
 pub(crate) async fn stop_and_drop_roost_search_workspace(data_dir: &Path, workspace_id: &str) {
+    super::search_cache::clear_searchable_sessions_cache(data_dir, workspace_id);
     let state = workspace_state(data_dir, workspace_id);
     state.disabled.store(true, Ordering::Release);
     state.epoch.fetch_add(1, Ordering::AcqRel);
@@ -2195,6 +2207,7 @@ pub(crate) async fn stop_and_drop_roost_search_workspace(data_dir: &Path, worksp
 
 #[cfg(feature = "sqlite-store")]
 pub(super) async fn stop_and_drop_all_roost_search(data_dir: &Path, extra_ws_ids: &[String]) {
+    super::search_cache::clear_all_searchable_sessions_caches(data_dir);
     let mut ids: HashSet<String> = list_tracked_roost_search_workspaces(data_dir)
         .into_iter()
         .collect();
@@ -2218,6 +2231,7 @@ pub(super) fn delete_roost_search_session(
     workspace_id: &str,
     session_id: &str,
 ) -> PortResult<()> {
+    super::search_cache::clear_searchable_sessions_cache(data_dir, workspace_id);
     let state = workspace_state(data_dir, workspace_id);
     sqlite_impl::delete_session_guarded_sync(&state, data_dir, workspace_id, session_id)
 }
@@ -2284,17 +2298,22 @@ pub(super) async fn query_roost_search(
 }
 
 #[cfg(not(feature = "sqlite-store"))]
-pub(crate) async fn stop_and_drop_roost_search_workspace(_data_dir: &Path, _workspace_id: &str) {}
+pub(crate) async fn stop_and_drop_roost_search_workspace(data_dir: &Path, workspace_id: &str) {
+    super::search_cache::clear_searchable_sessions_cache(data_dir, workspace_id);
+}
 
 #[cfg(not(feature = "sqlite-store"))]
-pub(super) async fn stop_and_drop_all_roost_search(_data_dir: &Path, _extra_ws_ids: &[String]) {}
+pub(super) async fn stop_and_drop_all_roost_search(data_dir: &Path, _extra_ws_ids: &[String]) {
+    super::search_cache::clear_all_searchable_sessions_caches(data_dir);
+}
 
 #[cfg(not(feature = "sqlite-store"))]
 pub(super) fn delete_roost_search_session(
-    _data_dir: &Path,
-    _workspace_id: &str,
+    data_dir: &Path,
+    workspace_id: &str,
     _session_id: &str,
 ) -> PortResult<()> {
+    super::search_cache::clear_searchable_sessions_cache(data_dir, workspace_id);
     Ok(())
 }
 
@@ -2304,6 +2323,33 @@ pub(super) fn sweep_pending_roost_drops(_data_dir: &Path) {}
 #[cfg(all(test, feature = "sqlite-store"))]
 #[path = "roost_search_session_tests.rs"]
 mod session_tests;
+#[cfg(all(test, feature = "sqlite-store"))]
+pub(super) fn seed_session_for_bench(
+    data_dir: &Path,
+    workspace_id: &str,
+    session_id: &str,
+    event_cursor: u64,
+    last_time_ms: u64,
+    indexed_at_ms: u64,
+    entries: &[SearchableEntry],
+) -> PortResult<bool> {
+    let state = workspace_state(data_dir, workspace_id);
+    let epoch = state.current_epoch();
+    sqlite_impl::replace_session_guarded(
+        &state,
+        data_dir,
+        workspace_id,
+        session_id,
+        event_cursor,
+        last_time_ms,
+        indexed_at_ms,
+        entries,
+        &[],
+        epoch,
+        0,
+    )
+}
+
 #[cfg(all(test, feature = "sqlite-store"))]
 #[path = "roost_search_index_tests.rs"]
 mod tests;

@@ -894,6 +894,7 @@ impl MetaScanAccum {
 }
 
 struct MetaWorkspaceScan {
+    room_tx_id: u64,
     sessions_by_id: HashMap<String, SessionMachineRecord>,
     machines_in_meta: HashSet<String>,
     roost_session_ids: HashSet<String>,
@@ -927,6 +928,18 @@ fn parse_meta_activity_ms(fields: &serde_json::Map<String, Value>) -> u64 {
         }
     }
     0
+}
+
+#[cfg(all(test, feature = "sqlite-store"))]
+pub(super) async fn scan_all_meta_sessions_and_machines_for_bench(
+    repo_client: &RepoClient,
+    workspace_id: &WorkspaceId,
+) -> PortResult<HashMap<String, SessionMachineRecord>> {
+    Ok(
+        scan_all_meta_sessions_and_machines(repo_client, workspace_id)
+            .await?
+            .sessions_by_id,
+    )
 }
 
 async fn scan_all_meta_sessions_and_machines(
@@ -1009,6 +1022,7 @@ async fn scan_all_meta_sessions_and_machines(
     }
 
     Ok(MetaWorkspaceScan {
+        room_tx_id: snap.room_tx_id.0,
         sessions_by_id,
         machines_in_meta,
         roost_session_ids,
@@ -1853,10 +1867,10 @@ impl DesktopWindow {
 
     /// Ids of readable legacy and Roost Sessions for `workspace_id`, computed from a single
     /// `:meta` scan without re-reading the room.
-    pub(super) async fn readable_sessions_for_search(
+    pub(super) async fn readable_sessions_for_search_with_tx(
         &self,
         workspace_id: &WorkspaceId,
-    ) -> PortResult<Option<SplitSearchSessions>> {
+    ) -> PortResult<Option<(SplitSearchSessions, u64)>> {
         #[cfg(test)]
         if self.test_access.is_some() {
             return Ok(None);
@@ -1871,14 +1885,18 @@ impl DesktopWindow {
             {
                 Ok(res) => res,
                 Err(err) if err.kind == PortErrorKind::NotFound => {
-                    return Ok(Some(SplitSearchSessions {
-                        legacy: HashSet::new(),
-                        roost: HashSet::new(),
-                        roost_times: HashMap::new(),
-                    }));
+                    return Ok(Some((
+                        SplitSearchSessions {
+                            legacy: HashSet::new(),
+                            roost: HashSet::new(),
+                            roost_times: HashMap::new(),
+                        },
+                        0,
+                    )));
                 }
                 Err(err) => return Err(err),
             };
+        let room_tx_id = scan.room_tx_id;
         let sessions: Vec<SessionMachineRecord> = scan.sessions_by_id.values().cloned().collect();
         let allowed = self
             .filter_readable_sessions_with_options(
@@ -1902,11 +1920,14 @@ impl DesktopWindow {
                 legacy.insert(sid);
             }
         }
-        Ok(Some(SplitSearchSessions {
-            legacy,
-            roost,
-            roost_times,
-        }))
+        Ok(Some((
+            SplitSearchSessions {
+                legacy,
+                roost,
+                roost_times,
+            },
+            room_tx_id,
+        )))
     }
 
     pub(super) async fn readable_session_ids_with_options(

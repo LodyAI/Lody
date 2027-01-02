@@ -702,8 +702,6 @@ pub(super) fn query_sync(
         }
     }
 
-    let mut allowed_vec: Vec<&str> = allowed.iter().map(String::as_str).collect();
-    allowed_vec.sort_unstable();
     let mut sql = String::new();
     let mut bind_values: Vec<rusqlite::types::Value> = Vec::new();
 
@@ -732,20 +730,10 @@ pub(super) fn query_sync(
         sql.push_str(&format!(" AND instr(e.folded_text, ?{idx}) > 0"));
     }
 
-    let placeholders: Vec<String> = allowed_vec
-        .iter()
-        .map(|sid| {
-            bind_values.push(rusqlite::types::Value::Text((*sid).to_owned()));
-            format!("?{}", bind_values.len())
-        })
-        .collect();
-    sql.push_str(&format!(
-        " AND e.session_id IN ({})",
-        placeholders.join(",")
-    ));
-    sql.push_str(" ORDER BY e.time_ms DESC");
-
-    let mut stmt = conn.prepare(&sql).map_err(internal)?;
+    // Filter `allowed` in Rust rather than binding thousands of session IDs into
+    // `IN (?2, ..., ?N)`, allowing `prepare_cached` to reuse the compiled FTS plan.
+    // Hits and groups are sorted in Rust below, so no SQL ORDER BY temp sort is needed.
+    let mut stmt = conn.prepare_cached(&sql).map_err(internal)?;
     let rows = stmt
         .query_map(rusqlite::params_from_iter(bind_values), |row| {
             Ok((
@@ -774,6 +762,9 @@ pub(super) fn query_sync(
         }
         let (rowid, session_id, message_id, source_raw, time_ms, raw_bm25) =
             row.map_err(internal)?;
+        if !allowed.contains(&session_id) {
+            continue;
+        }
         let source: &'static str = match source_raw.as_str() {
             "user" => "user",
             "plan" => "plan",

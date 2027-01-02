@@ -26,6 +26,7 @@ mod roost;
 mod roost_search_index;
 mod rpc;
 mod search;
+mod search_cache;
 #[cfg(test)]
 #[path = "test_support.rs"]
 mod test_support;
@@ -62,6 +63,7 @@ pub(crate) fn evict_workspace_search_and_drop_ns(
 ) {
     let search_dir = base_dir.map(|b| b.join("native-repo").join("v1"));
     if let Some(ref dir) = search_dir {
+        search_cache::clear_searchable_sessions_cache(dir, &ws_name);
         if revoked {
             persist_pending_text_index_drop(dir, &ws_name);
             persist_pending_roost_drop(dir, &ws_name);

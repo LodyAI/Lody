@@ -6,6 +6,10 @@ use super::roost_search_index::{
     self, RoostSearchCancelRegistry, RoostSearchGroup, RoostSearchOrder, RoostSearchStatus,
     RoostSessionSearchState,
 };
+use super::search_cache::{
+    self, CacheStamp, CachedSearchSessions, SearchModeKey, build_cached_sessions,
+    clear_all_searchable_sessions_caches, clear_searchable_sessions_cache,
+};
 use super::{DesktopWindow, params, unsupported};
 use crate::error::map_client_err;
 use crate::rooms::SESSION_DOC_PREFIX;
@@ -39,6 +43,7 @@ const MAX_SNIPPETS_PER_SESSION: u32 = 10;
 const DEFAULT_SNIPPETS_PER_SESSION: u32 = 2;
 const SNIPPET_MAX_CHARS: u32 = 160;
 const MAX_SESSION_SEARCH_MATCHES: usize = 2_000;
+const MAX_CONCURRENT_HIT_AUTH: usize = 16;
 
 pub(super) async fn execute(
     window: &Arc<DesktopWindow>,
@@ -536,14 +541,55 @@ fn project_status(
     }
 }
 
-/// Returns readable legacy and Roost Session IDs for `ws` from a single `:meta` scan.
-async fn readable_sessions_split(
+/// Returns readable legacy and Roost Session IDs for `ws` (plus pre-formatted sorted
+/// legacy room IDs). Uses `search_cache` only when `data_dir` and `mode_key` are known,
+/// validating mode, access generation, TTL, and `:meta` `room_tx_id` on every lookup.
+async fn readable_sessions_split_cached(
     window: &DesktopWindow,
     ns: &Namespace,
     ws: &WorkspaceId,
-) -> PortResult<SplitSearchSessions> {
-    if let Some(split) = window.readable_sessions_for_search(ws).await? {
-        return Ok(split);
+    data_dir: Option<&Path>,
+    mode_key: Option<&SearchModeKey>,
+    now_ms: u64,
+) -> PortResult<CachedSearchSessions> {
+    if let (Some(dir), Some(key)) = (data_dir, mode_key) {
+        let access_gen = *window.subscribe_access_changes().borrow();
+        let probe_tx = search_cache::read_meta_room_tx_id(window.runtime().repo_client(), ws).await;
+        if let Some(tx_id) = probe_tx
+            && let Some(hit) = search_cache::lookup(dir, &ws.0, key, access_gen, tx_id, now_ms)
+        {
+            return Ok(hit);
+        }
+        if probe_tx.is_none() {
+            clear_searchable_sessions_cache(dir, &ws.0);
+        }
+        let expected_epoch = search_cache::current_epoch(dir, &ws.0);
+        if let Some((split, room_tx_id)) = window.readable_sessions_for_search_with_tx(ws).await? {
+            let cached = build_cached_sessions(split);
+            if probe_tx.is_some()
+                && !search_cache::store_if_current(
+                    dir,
+                    &ws.0,
+                    CacheStamp {
+                        expected_epoch,
+                        mode_key: key.clone(),
+                        access_gen,
+                        meta_room_tx_id: room_tx_id,
+                        now_ms,
+                    },
+                    cached.clone(),
+                )
+            {
+                lody_telemetry::tracing::debug!(
+                    workspace_id = %ws.0,
+                    expected_epoch,
+                    "discarded stale searchable-sessions cache populate after invalidation"
+                );
+            }
+            return Ok(cached);
+        }
+    } else if let Some((split, _)) = window.readable_sessions_for_search_with_tx(ws).await? {
+        return Ok(build_cached_sessions(split));
     }
     let mut legacy = window.readable_session_ids(ws).await?;
     let mut roost = HashSet::new();
@@ -575,11 +621,64 @@ async fn readable_sessions_split(
         });
         roost.extend(to_roost);
     }
-    Ok(SplitSearchSessions {
+    Ok(build_cached_sessions(SplitSearchSessions {
         legacy,
         roost,
         roost_times: HashMap::new(),
-    })
+    }))
+}
+
+async fn filter_authorized_groups(
+    window: &Arc<DesktopWindow>,
+    ws: &WorkspaceId,
+    candidates: Vec<WireGroup>,
+) -> Vec<WireGroup> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let mut allowed = vec![false; candidates.len()];
+    let mut join_set = tokio::task::JoinSet::new();
+    let mut next_idx = 0usize;
+
+    let spawn_one =
+        |set: &mut tokio::task::JoinSet<(usize, bool)>, idx: usize, session_id: &str| {
+            let win = Arc::clone(window);
+            let ws_id = ws.clone();
+            let doc_id = format!("{SESSION_DOC_PREFIX}{session_id}");
+            set.spawn(async move {
+                let ok = win
+                    .authorize_session(&ws_id, &doc_id, SessionAccess::Read)
+                    .await
+                    .is_ok();
+                (idx, ok)
+            });
+        };
+
+    while next_idx < candidates.len() && join_set.len() < MAX_CONCURRENT_HIT_AUTH {
+        if let Some(group) = candidates.get(next_idx) {
+            spawn_one(&mut join_set, next_idx, &group.session_id);
+        }
+        next_idx += 1;
+    }
+    while let Some(res) = join_set.join_next().await {
+        if let Ok((idx, ok)) = res
+            && let Some(slot) = allowed.get_mut(idx)
+        {
+            *slot = ok;
+        }
+        if next_idx < candidates.len() {
+            if let Some(group) = candidates.get(next_idx) {
+                spawn_one(&mut join_set, next_idx, &group.session_id);
+            }
+            next_idx += 1;
+        }
+    }
+
+    candidates
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, group)| allowed.get(idx).copied().unwrap_or(false).then_some(group))
+        .collect()
 }
 
 fn project_roost_group(group: RoostSearchGroup) -> WireGroup {
@@ -670,10 +769,10 @@ pub(super) struct RoostSearchMode {
 /// unlocked encrypted workspace without `upgrade_required`. Resolution errors,
 /// locked encrypted workspaces, and halted workspaces MUST NOT create, write,
 /// or query the Roost SQLite index.
-pub(super) async fn resolve_roost_search_mode(
+pub(super) async fn resolve_search_mode_context(
     window: &DesktopWindow,
     ws: &WorkspaceId,
-) -> Option<RoostSearchMode> {
+) -> Option<(RoostSearchMode, SearchModeKey)> {
     #[cfg(test)]
     if let Some(hook) = &window.test_access
         && hook.should_fail_mode_resolution()
@@ -681,14 +780,25 @@ pub(super) async fn resolve_roost_search_mode(
         return None;
     }
     match window.resolve_workspace_access_mode(ws).await {
-        Ok(WorkspaceAccessMode::LocalOnly | WorkspaceAccessMode::PlaintextCloud { .. }) => {
-            Some(RoostSearchMode {
+        Ok(WorkspaceAccessMode::LocalOnly) => Some((
+            RoostSearchMode {
                 encrypted: false,
                 local_owner_hex: None,
-            })
-        }
+            },
+            SearchModeKey::LocalOnly,
+        )),
+        Ok(WorkspaceAccessMode::PlaintextCloud { account_id, .. }) => Some((
+            RoostSearchMode {
+                encrypted: false,
+                local_owner_hex: None,
+            },
+            SearchModeKey::PlaintextCloud { account_id },
+        )),
         Ok(WorkspaceAccessMode::Encrypted {
+            account_id,
+            membership_id,
             upgrade_required: false,
+            ledger_head_hex,
             ..
         }) => {
             if !window.runtime().e2ee_engine().is_workspace_unlocked(ws) {
@@ -699,10 +809,17 @@ pub(super) async fn resolve_roost_search_mode(
                     .await
                     .ok()
                     .map(|(_, hex)| hex);
-            Some(RoostSearchMode {
-                encrypted: true,
-                local_owner_hex,
-            })
+            Some((
+                RoostSearchMode {
+                    encrypted: true,
+                    local_owner_hex,
+                },
+                SearchModeKey::Encrypted {
+                    account_id,
+                    membership_id,
+                    ledger_head_hex,
+                },
+            ))
         }
         Ok(WorkspaceAccessMode::Encrypted {
             upgrade_required: true,
@@ -710,6 +827,16 @@ pub(super) async fn resolve_roost_search_mode(
         })
         | Err(_) => None,
     }
+}
+
+#[cfg(test)]
+pub(super) async fn resolve_roost_search_mode(
+    window: &DesktopWindow,
+    ws: &WorkspaceId,
+) -> Option<RoostSearchMode> {
+    resolve_search_mode_context(window, ws)
+        .await
+        .map(|(mode, _)| mode)
 }
 
 // ---------------------------------------------------------------------------
@@ -751,7 +878,10 @@ async fn search_session_messages(
     let _authorized = window
         .authorize_roost_session(ws.clone(), sid.clone(), SessionAccess::Read)
         .await?;
-    let Some(mode) = resolve_roost_search_mode(window, &ws).await else {
+    let Some((mode, mode_key)) = resolve_search_mode_context(window, &ws).await else {
+        if let Some(dir) = native_repo_data_dir(window) {
+            clear_searchable_sessions_cache(&dir, &ws.0);
+        }
         return Ok(json!({ "status": "unsupported", "matches": [], "truncated": false }));
     };
     if mode.encrypted {
@@ -798,11 +928,20 @@ async fn search_session_messages(
     match result.state {
         RoostSessionSearchState::Indexing => {
             let ns = window.runtime().open_namespace(&ws).await?;
-            let split = readable_sessions_split(window, &ns, &ws).await?;
+            let now_ms = window.runtime().clock().now_epoch_ms().as_u64();
+            let cached = readable_sessions_split_cached(
+                window,
+                &ns,
+                &ws,
+                Some(&data_dir),
+                Some(&mode_key),
+                now_ms,
+            )
+            .await?;
+            let split = &cached.split;
             if !split.roost.contains(&sid.0) {
                 return Ok(json!({ "status": "unsupported", "matches": [], "truncated": false }));
             }
-            let now_ms = window.runtime().clock().now_epoch_ms().as_u64();
             let sync_status = roost_search_index::kick_background_sync_and_read_status(
                 window.runtime().repo_client(),
                 &ns,
@@ -904,12 +1043,27 @@ async fn search_conversations(
         roost_search_index::sweep_pending_roost_drops(dir);
     }
     let ns = window.runtime().open_namespace(&ws).await?;
-    let split = readable_sessions_split(window, &ns, &ws).await?;
-    let roost_mode = resolve_roost_search_mode(window, &ws).await;
+    let now_ms = window.runtime().clock().now_epoch_ms().as_u64();
+    let mode_ctx = resolve_search_mode_context(window, &ws).await;
+    if mode_ctx.is_none()
+        && let Some(dir) = data_dir.as_deref()
+    {
+        clear_searchable_sessions_cache(dir, &ws.0);
+    }
+    let cached = readable_sessions_split_cached(
+        window,
+        &ns,
+        &ws,
+        data_dir.as_deref(),
+        mode_ctx.as_ref().map(|(_, key)| key),
+        now_ms,
+    )
+    .await?;
+    let split = &cached.split;
+    let roost_mode = mode_ctx.as_ref().map(|(mode, _)| mode);
     let use_roost = roost_mode.is_some() && !split.roost.is_empty();
     let total_legacy = split.legacy.len();
     let enabled = data_dir.as_deref().is_none_or(read_enabled_from_dir);
-    let now_ms = window.runtime().clock().now_epoch_ms().as_u64();
     if !enabled {
         let roost_disabled = use_roost.then(|| RoostSearchStatus {
             total_readable_sessions: split.roost.len() as u64,
@@ -1006,12 +1160,7 @@ async fn search_conversations(
                 .map_err(map_client_err)?;
             (Vec::new(), None, raw, false)
         } else {
-            let mut rooms: Vec<String> = split
-                .legacy
-                .iter()
-                .map(|sid| format!("{SESSION_DOC_PREFIX}{sid}"))
-                .collect();
-            rooms.sort();
+            let rooms = (*cached.legacy_rooms_sorted).clone();
             let opts = TextIndexQueryOpts {
                 query_id: input.query_id.clone(),
                 typing: input.typing.unwrap_or(false),
@@ -1099,17 +1248,7 @@ async fn search_conversations(
     }
 
     // Re-verify read access for every hit before replying (Spec guarantee).
-    let mut verified_groups = Vec::with_capacity(candidates.len());
-    for group in candidates {
-        let doc_id = format!("{SESSION_DOC_PREFIX}{}", group.session_id);
-        if window
-            .authorize_session(&ws, &doc_id, SessionAccess::Read)
-            .await
-            .is_ok()
-        {
-            verified_groups.push(group);
-        }
-    }
+    let verified_groups = filter_authorized_groups(window, &ws, candidates).await;
 
     let (page_groups, next_cursor) = if use_roost {
         let total = verified_groups.len();
@@ -1172,8 +1311,24 @@ async fn conversation_search_status(
         roost_search_index::sweep_pending_roost_drops(dir);
     }
     let ns = window.runtime().open_namespace(&ws).await?;
-    let split = readable_sessions_split(window, &ns, &ws).await?;
-    let roost_mode = resolve_roost_search_mode(window, &ws).await;
+    let now_ms = window.runtime().clock().now_epoch_ms().as_u64();
+    let mode_ctx = resolve_search_mode_context(window, &ws).await;
+    if mode_ctx.is_none()
+        && let Some(dir) = data_dir.as_deref()
+    {
+        clear_searchable_sessions_cache(dir, &ws.0);
+    }
+    let cached = readable_sessions_split_cached(
+        window,
+        &ns,
+        &ws,
+        data_dir.as_deref(),
+        mode_ctx.as_ref().map(|(_, key)| key),
+        now_ms,
+    )
+    .await?;
+    let split = &cached.split;
+    let roost_mode = mode_ctx.as_ref().map(|(mode, _)| mode);
     let use_roost = roost_mode.is_some() && !split.roost.is_empty();
     let enabled = data_dir.as_deref().is_none_or(read_enabled_from_dir);
     if !enabled {
@@ -1189,7 +1344,6 @@ async fn conversation_search_status(
         .map_err(|err| PortError::from_source(PortErrorKind::Internal, err.to_string(), err));
     }
     ensure_index(&ns, data_dir.as_deref(), &ws.0).await?;
-    let now_ms = window.runtime().clock().now_epoch_ms().as_u64();
     let roost_status = if let Some(mode) = roost_mode.as_ref().filter(|_| use_roost)
         && let Some(dir) = data_dir.as_deref()
     {
@@ -1242,6 +1396,7 @@ async fn set_conversation_search_enabled(
     )?;
 
     if !input.enabled {
+        clear_all_searchable_sessions_caches(&data_dir);
         drop_all_indices_for_window(window, &data_dir).await;
     }
 
@@ -1297,6 +1452,14 @@ async fn drop_all_conversation_search(window: &Arc<DesktopWindow>) -> PortResult
     }
     Ok(json!({ "dropped": true }))
 }
+
+#[cfg(all(test, feature = "sqlite-store"))]
+#[path = "search_perf_tests.rs"]
+mod perf_tests;
+
+#[cfg(test)]
+#[path = "search_cache_tests.rs"]
+mod cache_tests;
 
 #[cfg(test)]
 mod tests {
