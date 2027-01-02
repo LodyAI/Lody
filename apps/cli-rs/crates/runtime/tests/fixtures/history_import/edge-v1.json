@@ -1292,12 +1292,12 @@
     }
    },
    {
-    "id": "custom:edge:edge-1:turn:3:55169c7bb5a5ce1d",
+    "id": "custom:edge:edge-1:turn:3:f7cfc5125fb5dca6",
     "role": "assistant",
     "items": [
      {
       "type": "text",
-      "text": "Hello world, short, shortThis sentence is comfortably longer than forty-eight characters, on purpose. And then some more text follows.line\n\n"
+      "text": "HelloHello world, short, shortThis sentence is comfortably longer than forty-eight characters, on purpose.This sentence is comfortably longer than forty-eight characters, on purpose.comfortably longer than forty-eight characters, on purpose. And then some more text follows.line\nline\n\n"
      },
      {
       "type": "thought",
@@ -1872,11 +1872,11 @@
    "b8da42dca0f6f39222be128f53807f4e8ede8a540b555eab34b8cef9d2bf2d96",
    "c9038bc43ac1ea9d3707d818e9978cb5788ec8b42065aadc846d3f287e6be7a6",
    "0b8546dca0e889a493ddb438d0e1b8fb56e36704a0c1d32c25bd57256a1a3284",
-   "55169c7bb5a5ce1d55f2a69005426cd91a397702f52c14a89871ae0d9fde0e96",
+   "f7cfc5125fb5dca6d6cd6170d10e879afec1235cf56fca0efe52474577783811",
    "57ff132e66cafd2cdbd9e6cc58a755485aa6c0ab99d84f0d52b7c527d7d57cd5",
    "f822ae8b840bb3b8eb9233f2f0dc4f4d46aaa2d6a54282d801505f90d7c3b89b"
   ],
-  "replayDigest": "e015359b68c0e3f65c47a08a3d38e960b00606e235264bcf7ddc6e2a790c0212",
+  "replayDigest": "ca2bb5e2d9fd501d852d949170cb8316ae0c1a7ec39c2ad94c910bcd943fbaac",
   "incomplete": true,
   "hashVersion": 2
  }

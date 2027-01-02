@@ -72,20 +72,6 @@ fn after_overlap<'a>(current: &str, incoming: &'a str) -> Option<&'a str> {
     Some(&incoming[end..])
 }
 
-/// What a streamed chunk adds: agents may send snapshots or repeat a chunk after reconnecting.
-pub(super) fn stream_suffix<'a>(current: &str, incoming: &'a str) -> &'a str {
-    if let Some(rest) = incoming.strip_prefix(current) {
-        return rest;
-    }
-    if !may_dedupe(incoming) {
-        return incoming;
-    }
-    if current.ends_with(incoming) {
-        return "";
-    }
-    after_overlap(current, incoming).unwrap_or(incoming)
-}
-
 /// Merges terminal output that agents resend as a growing snapshot.
 pub(super) fn merge_terminal_snapshot(current: &str, incoming: &str) -> String {
     if incoming.is_empty() {

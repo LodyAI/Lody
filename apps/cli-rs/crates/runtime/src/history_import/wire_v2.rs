@@ -335,12 +335,10 @@ impl V2Reader {
             return Vec::new();
         };
         let message = self.messages.entry(id).or_default();
-        let before = (
-            message.speaker.clone(),
-            message.phase,
-            message.meta.clone(),
-            plain_text(&message.blocks),
-        );
+        let same_speaker = message.speaker == speaker;
+        let previous_phase = message.phase;
+        let previous_text = plain_text(&message.blocks);
+        let user_meta = (speaker == "user_message").then(|| message.meta.clone());
         speaker.clone_into(&mut message.speaker);
         patch_meta(&mut message.meta, update.get("_meta"));
         message.phase = if speaker == "agent_message" {
@@ -351,18 +349,21 @@ impl V2Reader {
         if let Some(content) = update.get("content") {
             message.blocks = stored_blocks(content).unwrap_or_default();
         }
-        // Agents repeat a streamed message as a whole once it is complete.
-        let text = plain_text(&message.blocks);
-        let repeated = text.is_some()
-            && before
-                == (
-                    message.speaker.clone(),
-                    message.phase,
-                    message.meta.clone(),
-                    text,
-                );
-        if repeated {
-            return Vec::new();
+        // Only a whole update for the same message can cover already streamed text.
+        if same_speaker
+            && previous_phase == message.phase
+            && let (Some(previous), Some(text)) = (previous_text, plain_text(&message.blocks))
+        {
+            if let Some(meta) = user_meta {
+                if meta == message.meta && previous == text {
+                    return Vec::new();
+                }
+            } else if let Some(suffix) = text.strip_prefix(&previous) {
+                if suffix.is_empty() {
+                    return Vec::new();
+                }
+                return message.emit(&[json!({"type": "text", "text": suffix})]);
+            }
         }
         message.emit(&message.blocks)
     }

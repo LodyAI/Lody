@@ -8,7 +8,6 @@ import { Immer, enablePatches, type Patch } from 'immer';
 import {
   mergeHistoryStreamText as mergeStreamText,
   hasAssistantTextTags,
-  shouldDedupeHistoryChunk as shouldDedupeChunk,
 } from '../history-stream-text';
 
 import { parseCodexTerminalCommand, parseCodexTerminalOutput } from './codex-raw';
@@ -754,7 +753,7 @@ const mergeTerminalOutputSnapshot = (current: string, incoming: string): string 
   mergeBoundedTerminalOutputSnapshot(current, incoming, {
     maxWindow: 4096,
     minOverlap: 24,
-    shouldDedupeSuffix: shouldDedupeChunk,
+    shouldDedupeSuffix: (chunk) => chunk.length >= 48 || chunk.includes('\n'),
   });
 
 export type AgentHistoryTextAppend = {

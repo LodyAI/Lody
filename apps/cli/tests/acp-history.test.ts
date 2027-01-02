@@ -4,6 +4,13 @@ import { updateTestHistory, withHistoryPort } from './history-port-fixture';
 import { composeTestSessionDoc } from './session-doc-fixture';
 import { describe, expect, it, vi } from 'vitest';
 
+import {
+  applyDomainEventToEntityStore,
+  asAgentWireSessionId,
+  createAcpEntityStore,
+  rootSessionScope,
+} from '@lody/shared/agent-domain';
+import { projectEntityTransitionsToLegacyNotifications } from '../src/agent/drivers/v2/v2-legacy-compat';
 import { LoroRepo } from 'loro-repo';
 import { v4 as uuidv4 } from 'uuid';
 
@@ -202,38 +209,46 @@ describe('acp history batch', () => {
     expect(thought.text).toBe(' a b');
   });
 
-  it('dedupes replayed thought chunks (retry/reconnect)', () => {
-    const repeated = [
-      'Creating PR and posting data\n',
-      '\n',
-      'I plan to use the command gh pr create --fill, but I also need to specify a body for it.\n',
-      "After that, I'll retrieve the PR's URL, number, and branch.\n",
-    ].join('');
+  it.each(['text', 'thought'] as const)(
+    'appends identical, prefix-like and overlapping %s deltas',
+    (type) => {
+      const long = 'a sufficiently long line to exercise the old overlap window\n';
+      const chunks = ['a', 'a', 'aab', long, long, long.slice(5) + 'end', '\n', '\n'];
+      let history: SessionHistoryInput[] = [];
+      for (const text of chunks) history = applyMessageContentsBatch(history, [{ type, text }]);
+      expect(history[0]?.items).toEqual([{ type, text: chunks.join('') }]);
+    }
+  );
 
-    const history: SessionHistoryInput[] = [];
-    const first = applyMessageContentsBatch(history, [{ type: 'thought', text: repeated }]);
-    const second = applyMessageContentsBatch(first, [{ type: 'thought', text: repeated }]);
-
-    const parsed = (second[0]!.items ?? []) as MessageContent[];
-    const thought = parsed.find((m) => m.type === 'thought') as Extract<
-      MessageContent,
-      { type: 'thought' }
-    >;
-    expect(thought.text).toBe(repeated);
-  });
-
-  it('supports snapshot-style thought chunks (prefix snapshots)', () => {
-    const history: SessionHistoryInput[] = [];
-    const first = applyMessageContentsBatch(history, [{ type: 'thought', text: 'Hello' }]);
-    const second = applyMessageContentsBatch(first, [{ type: 'thought', text: 'Hello world' }]);
-
-    const parsed = (second[0]!.items ?? []) as MessageContent[];
-    const thought = parsed.find((m) => m.type === 'thought') as Extract<
-      MessageContent,
-      { type: 'thought' }
-    >;
-    expect(thought.text).toBe('Hello world');
-  });
+  it.each(['assistant', 'thought'] as const)(
+    'projects cumulative %s snapshots only within one message',
+    (role) => {
+      const store = createAcpEntityStore();
+      const scope = rootSessionScope(asAgentWireSessionId('wire'));
+      const snapshot = (messageId: string, ...parts: string[]) =>
+        applyDomainEventToEntityStore(store, {
+          kind: 'message_upserted',
+          scope,
+          role,
+          messageId,
+          content: parts.map((text) => ({ type: 'text', text })),
+        });
+      const transitions = [
+        snapshot('one', 'Hello'),
+        snapshot('one', 'Hel', 'lo world'),
+        snapshot('one', 'Hello world'),
+        snapshot('two', 'Hello world'),
+      ];
+      const notifications = projectEntityTransitionsToLegacyNotifications(
+        transitions,
+        scope.sessionId
+      );
+      const history = applyNotificationOnHistory([], notifications);
+      expect(history[0]?.items).toEqual([
+        { type: role === 'thought' ? 'thought' : 'text', text: 'Hello worldHello world' },
+      ]);
+    }
+  );
 
   it('keeps a single assistant entry for tool calls within a turn', () => {
     const history: SessionHistoryInput[] = [

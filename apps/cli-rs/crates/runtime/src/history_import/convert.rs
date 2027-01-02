@@ -1,6 +1,6 @@
 //! Turns replayed updates into history turns, as `history-replay-import.ts` does.
 
-use super::js_text::{bound_tool_text, next_tag_block, stream_suffix, strip_internal_prompt};
+use super::js_text::{bound_tool_text, next_tag_block, strip_internal_prompt};
 use super::tasks::{Task, devin_owner, has_other_devin_marker, merge_task, tasks_of};
 use super::tools::apply_tool_update;
 use super::wire::{ReplayUpdate, UpdateKind};
@@ -244,7 +244,7 @@ impl Converter<'_> {
         if let Some(last) = items.last_mut().filter(|last| same_run(last, &incoming)) {
             if let Some(Value::String(current)) = last.get_mut("text") {
                 let clean = current.len();
-                current.push_str(stream_suffix(current, &text));
+                current.push_str(&text);
                 strip_internal_prompt(current, clean);
                 if current.is_empty() {
                     items.pop();
