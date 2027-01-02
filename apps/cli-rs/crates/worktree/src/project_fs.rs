@@ -93,6 +93,7 @@ const KNOWN_GLOBAL_SKILL_DIRS: &[&str] = &[
     "~/.qwen/skills",
     "~/.reasonix/skills",
     "~/.roo/skills",
+    "~/.rovo/skills",
     "~/.rovodev/skills",
     "~/.snowflake/cortex/skills",
     "~/.tabnine/agent/skills",
