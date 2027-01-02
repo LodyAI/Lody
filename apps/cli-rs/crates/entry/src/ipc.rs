@@ -305,8 +305,8 @@ use crate::remote_attach::{RemoteAttach, start_bridge};
 pub(crate) use ipc_helpers::resolve_host_os_name;
 use ipc_helpers::*;
 pub(crate) use ipc_helpers::{
-    derive_local_hex_id, ndjson_progress_channel, session_control_err, session_control_ok,
-    session_control_port_err, wants_ndjson,
+    derive_local_hex_id, ndjson_auth_channel, ndjson_binary_progress_channel, session_control_err,
+    session_control_ok, session_control_port_err, wants_ndjson,
 };
 pub use ipc_helpers::{format_history_json, resolve_local_machine_name};
 
@@ -998,7 +998,7 @@ async fn handle_session_control(
             }
             let machine_id = st.machine_id.clone();
             if wants_ndjson(&headers) {
-                let (tx, rx) = ndjson_progress_channel();
+                let (tx, rx) = ndjson_binary_progress_channel();
                 let shutdown = st.shutdown.clone();
                 drop(st.task_tracker.spawn(async move {
                     shutdown
@@ -1114,7 +1114,7 @@ async fn handle_session_control(
                 read_model_options,
             };
             if wants_ndjson(&headers) {
-                let (tx, rx) = ndjson_progress_channel();
+                let (tx, rx) = ndjson_binary_progress_channel();
                 let shutdown = st.shutdown.clone();
                 drop(st.task_tracker.spawn(async move {
                     shutdown
@@ -1336,7 +1336,7 @@ async fn handle_session_control(
                 action,
             };
             if wants_ndjson(&headers) {
-                let (tx, rx) = ndjson_progress_channel();
+                let (tx, rx) = ndjson_auth_channel();
                 let shutdown = st.shutdown.clone();
                 drop(st.task_tracker.spawn(async move {
                     shutdown

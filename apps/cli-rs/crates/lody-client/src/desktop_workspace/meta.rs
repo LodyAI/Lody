@@ -865,6 +865,7 @@ impl NextChangeLog {
 struct MetaSubscriberInner {
     deltas: VecDeque<Arc<Value>>,
     pending_resync: bool,
+    sender_closed: bool,
 }
 
 struct MetaSubscriberQueue {
@@ -908,6 +909,27 @@ impl MetaSubscriberQueue {
     }
 }
 
+#[derive(Clone)]
+struct MetaSubscriberTx(Arc<MetaSubscriberQueue>);
+
+impl MetaSubscriberTx {
+    fn send(&self, update: Arc<Value>) -> bool {
+        self.0.send(update)
+    }
+
+    #[cfg(test)]
+    async fn closed(&self) {
+        self.0.closed().await;
+    }
+}
+
+impl Drop for MetaSubscriberTx {
+    fn drop(&mut self) {
+        self.0.inner.lock().sender_closed = true;
+        self.0.notify.notify_one();
+    }
+}
+
 struct MetaSubscriberRx(Arc<MetaSubscriberQueue>);
 
 impl Drop for MetaSubscriberRx {
@@ -922,22 +944,27 @@ impl MetaSubscriberRx {
             let notified = self.0.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let next = {
+            {
+                // Strict lock order matches producers: `shared.state` -> `queue.inner`.
+                // Capturing the resync snapshot and clearing queued deltas while holding both
+                // locks guarantees no older delta can be delivered after a newer snapshot.
+                let st = shared.state.lock();
                 let mut inner = self.0.inner.lock();
                 if inner.pending_resync {
+                    inner.deltas.clear();
                     inner.pending_resync = false;
-                    drop(inner);
-                    let st = shared.state.lock();
                     return Some(Arc::new(json!({
                         "kind": "snapshot",
                         "snapshot": st.projection.snapshot(st.revision),
                         "by": "live",
                     })));
                 }
-                inner.deltas.pop_front()
-            };
-            if let Some(update) = next {
-                return Some(update);
+                if let Some(update) = inner.deltas.pop_front() {
+                    return Some(update);
+                }
+                if inner.sender_closed {
+                    return None;
+                }
             }
             if shared.cancel.is_cancelled() {
                 return None;
@@ -959,7 +986,7 @@ struct SharedMetaState {
     initialized: bool,
     failed: Option<String>,
     next_sub_id: u64,
-    subscribers: HashMap<u64, Arc<MetaSubscriberQueue>>,
+    subscribers: HashMap<u64, MetaSubscriberTx>,
     next_log: Weak<Mutex<NextChangeLog>>,
 }
 
@@ -1120,8 +1147,9 @@ impl SharedWorkspaceMeta {
     /// Atomically registers a subscriber and captures the matching snapshot so no
     /// change between snapshot and subsequent deltas can be lost.
     fn subscribe(&self) -> (u64, Value, MetaSubscriberRx) {
-        let tx = MetaSubscriberQueue::new();
-        let rx = MetaSubscriberRx(Arc::clone(&tx));
+        let queue = MetaSubscriberQueue::new();
+        let rx = MetaSubscriberRx(Arc::clone(&queue));
+        let tx = MetaSubscriberTx(queue);
         let mut st = self.state.lock();
         st.next_sub_id = st.next_sub_id.wrapping_add(1);
         let sub_id = st.next_sub_id;
@@ -2009,5 +2037,11 @@ mod snapshot_diff_tests {
         let inner = q.inner.lock();
         assert!(inner.pending_resync);
         assert!(inner.deltas.is_empty());
+        drop(inner);
+
+        // Dropping the sender closes the receiver even if `shared.cancel` has not fired.
+        let tx = MetaSubscriberTx(Arc::clone(&q));
+        drop(tx);
+        assert!(q.inner.lock().sender_closed);
     }
 }

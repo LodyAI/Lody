@@ -1,4 +1,5 @@
 #[cfg(test)]
+#[expect(clippy::disallowed_methods, reason = "test helper task")]
 mod suite {
     use super::super::supplemental::*;
     use super::super::*;
