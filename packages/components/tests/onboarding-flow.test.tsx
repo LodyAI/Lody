@@ -102,6 +102,7 @@ import {
 import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
 import { recordWorkspaceModeRejection } from '../src/lib/e2ee-workspace-storage';
 import {
+  agentConfigMetaCacheAtom,
   desktopOnboardingPhaseAtom,
   developerModeEnabledAtom,
   electronLoginErrorAtom,
@@ -1100,9 +1101,8 @@ describe('desktop onboarding flow', () => {
     });
   });
 
-  it('routes onboarding Set up Lody Agent CTA and showcase chip into the Harness wizard instead of AgentConfigDialog', async () => {
-    store.set(developerModeEnabledAtom, true);
-    store.set(lodyAgentBetaEnabledAtom, true);
+  it('keeps Set up Lody Agent CTA visible alongside auto-detected CLIs and advances through ProjectsScreen before completing into Settings -> Lody Agent', async () => {
+    store.set(developerModeEnabledAtom, false);
     store.set(lodyAgentSpotlightSeenAtom, false);
     store.set(desktopOnboardingPhaseAtom, 'providers');
     store.set(localProbeResultAtom, { ok: true, machineId } as never);
@@ -1114,6 +1114,17 @@ describe('desktop onboarding flow', () => {
         hostType: 'local',
         ownerUserId: 'account',
       } as never,
+    });
+    // Simulate an existing user whose `~/.claude` was auto-detected (`configs.length > 0`).
+    store.set(agentConfigMetaCacheAtom, {
+      'agent-config:claude-detected': {
+        id: 'claude-detected' as AgentConfigId,
+        machineId,
+        name: 'Claude Code',
+        cliType: 'builtin',
+        agentType: 'claude',
+        env: {},
+      },
     });
     const onCompleted = vi.fn().mockResolvedValue(true);
 
@@ -1127,42 +1138,39 @@ describe('desktop onboarding flow', () => {
       );
     });
 
+    // Even with Claude Code already detected, Set up Lody Agent CTA stays visible!
     await act(async () => {
       findButton(container, 'Set up Lody Agent').click();
     });
 
+    // Project selection is NOT skipped when no project was selected yet!
     expect(document.body.querySelector('[data-lody-dialog-content]')).toBeNull();
     expect(store.get(lodyAgentSpotlightSeenAtom)).toBe(true);
-    expect(onCompleted).toHaveBeenCalledWith(
-      expect.objectContaining({
-        entryPoint: 'lody_agent_setup',
-        sourceStep: 'providers',
-        openSettings: { tab: 'lody-agent', machineId },
-      })
-    );
+    expect(store.get(desktopOnboardingPhaseAtom)).toBe('projects');
+    expect(onCompleted).not.toHaveBeenCalled();
 
-    // Showcase chip routes through the same Harness setup handoff rather than AgentConfigDialog.
-    onCompleted.mockClear();
-    const showcaseChip = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
-      (button) => button.getAttribute('title') === 'Lody Agent'
-    );
-    expect(showcaseChip).toBeDefined();
-
+    // Let AnimatePresence mode="wait" finish transitioning onto ProjectsScreen.
     await act(async () => {
-      showcaseChip!.click();
+      await new Promise((resolve) => setTimeout(resolve, 400));
+    });
+    const projectsForm = container.querySelector<HTMLElement>('[data-onboarding-form="projects"]');
+    expect(projectsForm).not.toBeNull();
+
+    // Skipping or completing project selection then finishes onboarding and opens Settings -> Lody Agent.
+    await act(async () => {
+      findButton(projectsForm!, 'Skip for now').click();
     });
 
-    expect(document.body.querySelector('[data-lody-dialog-content]')).toBeNull();
     expect(onCompleted).toHaveBeenCalledWith(
       expect.objectContaining({
         entryPoint: 'lody_agent_setup',
-        sourceStep: 'providers',
+        sourceStep: 'projects',
         openSettings: { tab: 'lody-agent', machineId },
       })
     );
   });
 
-  it('completes the onboarding route and opens Settings -> Lody Agent for the local machine', async () => {
+  it('completes the onboarding route after ProjectsScreen and opens Settings -> Lody Agent for the local machine', async () => {
     const completeOnboarding = vi.fn().mockResolvedValue({ ok: true });
     Object.defineProperty(window, 'ipc', {
       configurable: true,
@@ -1179,8 +1187,7 @@ describe('desktop onboarding flow', () => {
         send: () => {},
       },
     });
-    store.set(developerModeEnabledAtom, true);
-    store.set(lodyAgentBetaEnabledAtom, true);
+    store.set(developerModeEnabledAtom, false);
     store.set(lodyAgentSpotlightSeenAtom, false);
     store.set(desktopOnboardingPhaseAtom, 'providers');
     store.set(localProbeResultAtom, { ok: true, machineId } as never);
@@ -1227,6 +1234,15 @@ describe('desktop onboarding flow', () => {
 
     await act(async () => {
       findButton(container, 'Set up Lody Agent').click();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 400));
+    });
+    const projectsForm = container.querySelector<HTMLElement>('[data-onboarding-form="projects"]');
+    expect(projectsForm).not.toBeNull();
+
+    await act(async () => {
+      findButton(projectsForm!, 'Skip for now').click();
       await Promise.resolve();
     });
 
@@ -1239,9 +1255,8 @@ describe('desktop onboarding flow', () => {
     expect(completeOnboarding).toHaveBeenCalledOnce();
   });
 
-  it('marks Lody Agent spotlight seen on onboarding completion only when Beta spotlight is enabled', async () => {
+  it('marks Lody Agent spotlight seen on onboarding completion by default', async () => {
     store.set(developerModeEnabledAtom, false);
-    store.set(lodyAgentBetaEnabledAtom, false);
     store.set(lodyAgentSpotlightSeenAtom, false);
     store.set(desktopOnboardingPhaseAtom, 'summary');
     const onCompleted = vi.fn().mockResolvedValue(true);
@@ -1254,20 +1269,6 @@ describe('desktop onboarding flow', () => {
           </Provider>
         </TestCloudPlatformProvider>
       );
-    });
-
-    await act(async () => {
-      findButton(container, 'Enter Lody').click();
-    });
-
-    expect(onCompleted).toHaveBeenCalledOnce();
-    expect(store.get(lodyAgentSpotlightSeenAtom)).toBe(false);
-
-    // When both Developer mode and Lody Agent Beta are opted in, onboarding marks spotlight seen.
-    onCompleted.mockClear();
-    await act(async () => {
-      store.set(developerModeEnabledAtom, true);
-      store.set(lodyAgentBetaEnabledAtom, true);
     });
 
     await act(async () => {

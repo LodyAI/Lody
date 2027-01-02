@@ -399,6 +399,8 @@ export type MachineProvidersSectionProps = {
   bare?: boolean;
   /** Opens the add dialog straight on one provider, from the "available" list. */
   onAddProvider?: (initialForm: Partial<AgentConfigFormData>) => void;
+  /** Quiet action opening Lody Agent setup when not yet configured on this machine. */
+  onSetupLodyAgent?: () => void;
 };
 
 /** "Agent Provider" list + add button — shared by the mobile detail pane and the
@@ -417,6 +419,7 @@ function SupportedMachineProvidersSection({
   variant = 'default',
   bare = false,
   onAddProvider,
+  onSetupLodyAgent,
 }: MachineProvidersSectionProps) {
   const { t } = useTranslation();
   const usageByConfig = useProviderUsage(machine.id, bare);
@@ -444,6 +447,36 @@ function SupportedMachineProvidersSection({
       />
       <Tooltip.Content>{t('settings.agent.provider.addProvider', 'Add provider')}</Tooltip.Content>
     </Tooltip.Root>
+  );
+  const hasSorbet =
+    configs.some((config) => config.cliType === 'builtin' && config.agentType === 'sorbet') ||
+    setups.some(
+      (setup) => setup.config.cliType === 'builtin' && setup.config.agentType === 'sorbet'
+    );
+  const setupLodyAgentButton =
+    onSetupLodyAgent && !hasSorbet ? (
+      <Button
+        type="button"
+        variant="ghost"
+        size="small"
+        data-testid="machine-providers-setup-lody-agent"
+        onClick={onSetupLodyAgent}
+      >
+        <AgentIcon
+          cliType="builtin"
+          agentType="sorbet"
+          className={stylex.props(styles.icon14).className}
+        />
+        {t('chat.cliHint.setupLodyAgent', 'Set up Lody Agent')}
+      </Button>
+    ) : null;
+  const headerActions = setupLodyAgentButton ? (
+    <>
+      {setupLodyAgentButton}
+      {addButton}
+    </>
+  ) : (
+    addButton
   );
 
   // A setup publishes its config under the same id, and the two briefly coexist
@@ -484,7 +517,17 @@ function SupportedMachineProvidersSection({
         <AvailableProviders
           machineName={machine.name || machine.id}
           configs={configs}
-          onAdd={onAddProvider}
+          onAdd={(initialForm) => {
+            if (
+              initialForm.cliType === 'builtin' &&
+              initialForm.agentType === 'sorbet' &&
+              onSetupLodyAgent
+            ) {
+              onSetupLodyAgent();
+              return;
+            }
+            onAddProvider(initialForm);
+          }}
         />
       ) : (
         <SettingsEmptyList>
@@ -507,7 +550,7 @@ function SupportedMachineProvidersSection({
     return (
       <MobileSettingsSection
         title={t('settings.agent.provider.title', 'Agent Provider')}
-        actions={addButton}
+        actions={headerActions}
       >
         {configs.length === 0 && setups.length === 0 ? (
           <EmptyProviders onAdd={onAddConfig} />
@@ -528,7 +571,7 @@ function SupportedMachineProvidersSection({
     <div {...stylex.props(!flush && styles.inset)}>
       <CompactSection
         title={t('settings.agent.provider.title', 'Agent Provider')}
-        actions={addButton}
+        actions={headerActions}
         boxed
       >
         {configs.length === 0 && setups.length === 0 ? (

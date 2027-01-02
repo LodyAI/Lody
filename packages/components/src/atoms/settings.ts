@@ -510,9 +510,8 @@ export const lodyAgentBetaEnabledAtom = atomWithStorage<boolean>(
   { getOnInit: true }
 );
 
-export const lodyAgentFeatureEnabledAtom = atom(
-  (get) => get(developerModeEnabledAtom) && get(lodyAgentBetaEnabledAtom)
-);
+/** Graduated to GA: Lody Agent is enabled by default for all users. */
+export const lodyAgentFeatureEnabledAtom = atom(() => true);
 
 export const BOT_MODE_BETA_STORAGE_KEY = 'lody-bot-mode-beta-enabled';
 

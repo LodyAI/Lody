@@ -122,6 +122,8 @@ import {
   bugReportDialogOpenAtom,
   chatLandingSessionStateAtomFamily,
   cmdPatchAgentConfigAtom,
+  getAllAgentConfigAtom,
+  getAllProviderSetupsAtom,
   getRunnableAgentConfigsAtom,
   inboxFeatureEnabledAtom,
   lodyAgentFeatureEnabledAtom,
@@ -5609,6 +5611,35 @@ function WorkspaceChatLanding({
     </ErrorBoundary>
   );
 
+  const lodyAgentEnabled = useAtomValue(lodyAgentFeatureEnabledAtom);
+  const allAgentConfigsForSetup = useAtomValue(getAllAgentConfigAtom);
+  const allProviderSetups = useAtomValue(getAllProviderSetupsAtom);
+  const composerSetupTargetMachineId = useMemo(() => {
+    const candidate =
+      scopedMachineId ??
+      defaultMcpMachineId ??
+      [...reachableMachines.keys()].find(isOwnVisibleMachine) ??
+      null;
+    return candidate && isOwnVisibleMachine(candidate) ? candidate : null;
+  }, [defaultMcpMachineId, isOwnVisibleMachine, reachableMachines, scopedMachineId]);
+  const canOfferComposerLodyAgentSetup = useMemo(() => {
+    if (!lodyAgentEnabled || !composerSetupTargetMachineId) return false;
+    const hasPublishedSorbet = allAgentConfigsForSetup.some(
+      (cfg) =>
+        cfg.machineId === composerSetupTargetMachineId &&
+        cfg.cliType === 'builtin' &&
+        cfg.agentType === 'sorbet'
+    );
+    if (hasPublishedSorbet) return false;
+    const hasPendingSorbet = allProviderSetups.some(
+      (setup) =>
+        setup.machineId === composerSetupTargetMachineId &&
+        setup.config.cliType === 'builtin' &&
+        setup.config.agentType === 'sorbet'
+    );
+    return !hasPendingSorbet;
+  }, [allAgentConfigsForSetup, allProviderSetups, composerSetupTargetMachineId, lodyAgentEnabled]);
+
   const footerRunConfigControls = (
     <>
       <DesktopRunConfigMenu
@@ -5627,6 +5658,11 @@ function WorkspaceChatLanding({
         }}
         onAgentConfigChange={setSelectedAgent}
         offerAgentRefresh
+        onSetupLodyAgent={
+          canOfferComposerLodyAgentSetup && composerSetupTargetMachineId
+            ? () => openSettings('lody-agent', { machineId: composerSetupTargetMachineId })
+            : undefined
+        }
         modelOptions={modelOptions}
         selectedModelId={selectedModelId}
         onModelChange={setSelectedModelName}
@@ -6370,7 +6406,6 @@ function WorkspaceChatLanding({
     const ownMachineId = [...reachableMachines.keys()].find(isOwnVisibleMachine);
     openSettings('lody-agent', { machineId: defaultMcpMachineId ?? ownMachineId });
   };
-  const lodyAgentEnabled = useAtomValue(lodyAgentFeatureEnabledAtom);
 
   const linkedSelectedRepo = useMemo(
     () => resolveLinkedWorkspaceGitHubRepo(selectedRepo, freshRepositories),

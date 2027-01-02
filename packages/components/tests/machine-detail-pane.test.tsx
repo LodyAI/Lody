@@ -1903,4 +1903,40 @@ describe('MachineExecutionApprovals', () => {
     expect(alert).not.toBeNull();
     expect(alert?.textContent).toBeTruthy();
   });
+
+  it('renders a quiet Set up Lody Agent entry in MachineProvidersSection when Lody Agent is not yet configured', async () => {
+    const onSetupLodyAgent = vi.fn();
+    const scoped = createStore();
+    scoped.set(localProbeResultAtom, { ok: true, machineId: machine.id });
+    await act(async () => {
+      root.render(
+        <Provider store={scoped}>
+          <Tooltip.Provider>
+            <MachineProvidersSection
+              machine={{ ...machine, protocolCapabilities: { machineAgentConfig: 1 } }}
+              configs={[
+                {
+                  id: 'claude-1' as AgentConfigId,
+                  name: 'Claude Code',
+                  cliType: 'builtin',
+                  agentType: 'claude',
+                  machineId: machine.id,
+                  env: {},
+                },
+              ]}
+              onAddConfig={() => {}}
+              onEditConfig={() => {}}
+              onSetupLodyAgent={onSetupLodyAgent}
+            />
+          </Tooltip.Provider>
+        </Provider>
+      );
+    });
+    const setupButton = container.querySelector<HTMLButtonElement>(
+      '[data-testid="machine-providers-setup-lody-agent"]'
+    );
+    expect(setupButton?.textContent).toContain('Set up Lody Agent');
+    await click(setupButton!);
+    expect(onSetupLodyAgent).toHaveBeenCalledOnce();
+  });
 });

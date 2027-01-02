@@ -796,7 +796,7 @@ describe('an unreadable machine store', () => {
     }
   );
 
-  it('does not render WorkspaceHarness when Lody Agent is disabled', async () => {
+  it('renders WorkspaceHarness by default without Developer mode', async () => {
     const store = getDefaultStore();
     store.set(developerModeEnabledAtom, false);
     store.set(lodyAgentBetaEnabledAtom, false);
@@ -805,7 +805,7 @@ describe('an unreadable machine store', () => {
     const router = createRouter({ history, routeTree: rootRoute });
     await router.load();
     await render(<RouterProvider router={router} />);
-    expect(container.textContent).toBe('');
+    expect(container.textContent).not.toBe('');
   });
   it('recovers an invalid persisted wizard step', async () => {
     harness.step(-3);

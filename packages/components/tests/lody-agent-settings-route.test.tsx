@@ -87,32 +87,10 @@ describe('LodyAgentSettingsRoute', () => {
     container.remove();
   });
 
-  it.each([
-    ['default off', false, false],
-    ['developer mode only', true, false],
-    ['beta opt-in without developer mode', false, true],
-  ])('redirects direct /settings/lody-agent visits to agents when %s', (_label, devMode, beta) => {
+  it('renders WorkspaceHarness on direct /settings/lody-agent visits by default without Developer mode', () => {
     const store = createStore();
-    store.set(developerModeEnabledAtom, devMode);
-    store.set(lodyAgentBetaEnabledAtom, beta);
-
-    act(() =>
-      root.render(createElement(Provider, { store }, createElement(LodyAgentSettingsRoute)))
-    );
-
-    expect(container.textContent).toBe('redirect:/$workspaceName/settings/agents');
-    expect(routerState.navigateProps).toEqual({
-      to: '/$workspaceName/settings/agents',
-      params: { workspaceName: 'acme' },
-      search: expect.any(Function),
-      replace: true,
-    });
-  });
-
-  it('renders WorkspaceHarness when Lody Agent is enabled', () => {
-    const store = createStore();
-    store.set(developerModeEnabledAtom, true);
-    store.set(lodyAgentBetaEnabledAtom, true);
+    store.set(developerModeEnabledAtom, false);
+    store.set(lodyAgentBetaEnabledAtom, false);
 
     act(() =>
       root.render(createElement(Provider, { store }, createElement(LodyAgentSettingsRoute)))
@@ -122,34 +100,11 @@ describe('LodyAgentSettingsRoute', () => {
     expect(routerState.navigateProps).toBeNull();
   });
 
-  it('redirects desktop direct /settings/lody-agent visits to the Agents modal tab when disabled', () => {
+  it('opens the Lody Agent modal tab on desktop direct /settings/lody-agent visits by default', () => {
     routerState.isMobile = false;
     const store = createStore();
     store.set(developerModeEnabledAtom, false);
     store.set(lodyAgentBetaEnabledAtom, false);
-    store.set(settingsDialogOpenAtom, false);
-    store.set(settingsActiveTabAtom, 'preferences');
-
-    act(() =>
-      root.render(createElement(Provider, { store }, createElement(SettingsLayoutComponent)))
-    );
-
-    expect(store.get(settingsDialogOpenAtom)).toBe(true);
-    expect(store.get(settingsActiveTabAtom)).toBe('agents');
-    expect(routerState.navigateMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        to: '/$workspaceName/chat',
-        params: { workspaceName: 'acme' },
-        replace: true,
-      })
-    );
-  });
-
-  it('opens the Lody Agent modal tab on desktop direct /settings/lody-agent visits when enabled', () => {
-    routerState.isMobile = false;
-    const store = createStore();
-    store.set(developerModeEnabledAtom, true);
-    store.set(lodyAgentBetaEnabledAtom, true);
     store.set(settingsDialogOpenAtom, false);
     store.set(settingsActiveTabAtom, 'preferences');
 

@@ -9,7 +9,6 @@ import {
   internalExtensionsBetaEnabledAtom,
   e2eeWorkspaceCreationEnabledAtom,
   inboxBetaEnabledAtom,
-  lodyAgentBetaEnabledAtom,
   roostHistoryExperimentEnabledAtom,
   rustDaemonBetaEnabledAtom,
   semanticShortcutsBetaEnabledAtom,
@@ -43,7 +42,6 @@ export function BetaFeaturesSection() {
   const visibleTabs = useVisibleSettingsTabs();
   const [internalExtensions, setInternalExtensions] = useAtom(internalExtensionsBetaEnabledAtom);
   const developerModeEnabled = useAtomValue(developerModeEnabledAtom);
-  const [lodyAgentEnabled, setLodyAgentEnabled] = useAtom(lodyAgentBetaEnabledAtom);
   const [botModeEnabled, setBotModeEnabled] = useAtom(botModeBetaEnabledAtom);
   const [inboxBetaEnabled, setInboxBetaEnabled] = useAtom(inboxBetaEnabledAtom);
   const [e2eeCreationEnabled, setE2eeCreationEnabled] = useAtom(e2eeWorkspaceCreationEnabledAtom);
@@ -74,22 +72,6 @@ export function BetaFeaturesSection() {
             to="open"
             label={t('settings.beta.openPlugins', 'Open Plugins')}
             onClick={() => openSettings('plugins')}
-          />
-        ) : null}
-      </div>
-      <div>
-        <CompactRow label={t('settings.beta.lodyAgent', 'Lody Agent')}>
-          <Switch
-            checked={lodyAgentEnabled}
-            onCheckedChange={setLodyAgentEnabled}
-            aria-label={t('settings.beta.lodyAgent', 'Lody Agent')}
-          />
-        </CompactRow>
-        {lodyAgentEnabled && visibleTabs.some((tab) => tab.id === 'lody-agent') ? (
-          <CompactLinkRow
-            to="open"
-            label={t('settings.beta.openLodyAgent', 'Open Lody Agent')}
-            onClick={() => openSettings('lody-agent')}
           />
         ) : null}
       </div>

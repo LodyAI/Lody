@@ -85,6 +85,28 @@ export function resolveDesktopOnboardingSummaryAgent(
       ? { state: 'ready', name: publishedConfig.name }
       : { state: 'missing', name: provider.agentName };
   }
+  if (provider?.kind === 'lodyAgentSetup') {
+    const publishedSorbet = agentConfigs.find(
+      (config) =>
+        config.cliType === 'builtin' &&
+        config.agentType === 'sorbet' &&
+        (!provider.machineId || config.machineId === provider.machineId)
+    );
+    if (publishedSorbet) return { state: 'ready', name: publishedSorbet.name };
+    const pendingSorbet = providerSetups.find(
+      (setup) =>
+        setup.config.cliType === 'builtin' &&
+        setup.config.agentType === 'sorbet' &&
+        (!provider.machineId || setup.machineId === provider.machineId)
+    );
+    if (pendingSorbet) {
+      return {
+        state: pendingSorbet.status === 'failed' ? 'failed' : 'preparing',
+        name: provider.agentName,
+      };
+    }
+    return { state: 'preparing', name: provider.agentName };
+  }
   if (provider?.kind !== 'providerSetup') return { state: 'missing', name: undefined };
 
   const publishedConfig = agentConfigs.find((config) => config.id === provider.providerSetupId);
@@ -171,7 +193,9 @@ export function OnboardingOverlay({
   });
   const visibleSteps = useMemo(
     () =>
-      phase === 'summary' || draft.provider?.kind === 'providerSetup'
+      phase === 'summary' ||
+      draft.provider?.kind === 'providerSetup' ||
+      draft.provider?.kind === 'lodyAgentSetup'
         ? steps.map((step) => (step === 'firstTask' ? 'summary' : step))
         : steps,
     [draft.provider?.kind, phase, steps]
@@ -436,6 +460,15 @@ export function OnboardingOverlay({
           advanceTo('projects', 'continue', { provider_selection_kind: provider.kind });
         }}
         onSetupLodyAgent={(machineId) => {
+          setLodyAgentSpotlightSeen(true);
+          if (draft.project === null) {
+            setDraft({
+              provider: { kind: 'lodyAgentSetup', machineId, agentName: 'Lody Agent' },
+              project: null,
+            });
+            advanceTo('projects', 'continue', { provider_selection_kind: 'lodyAgentSetup' });
+            return;
+          }
           void completeOnboarding('lody_agent_setup', {
             openSettings: { tab: 'lody-agent', machineId },
           });
@@ -448,10 +481,22 @@ export function OnboardingOverlay({
         onBack={() => advanceTo('providers', 'back')}
         onSkip={() => {
           setDraft((previous) => ({ ...previous, project: null }));
+          if (draft.provider?.kind === 'lodyAgentSetup') {
+            void completeOnboarding('lody_agent_setup', {
+              openSettings: { tab: 'lody-agent', machineId: draft.provider.machineId },
+            });
+            return;
+          }
           advanceTo('summary', 'skip', { project_kind: 'none' });
         }}
         onComplete={(project) => {
           setDraft((previous) => ({ ...previous, project }));
+          if (draft.provider?.kind === 'lodyAgentSetup') {
+            void completeOnboarding('lody_agent_setup', {
+              openSettings: { tab: 'lody-agent', machineId: draft.provider.machineId },
+            });
+            return;
+          }
           advanceTo(
             project.kind === 'local' && draft.provider?.kind === 'agentConfig'
               ? 'firstTask'

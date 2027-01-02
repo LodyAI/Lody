@@ -391,43 +391,10 @@ it('opts into Internal extensions through the Beta switch without enabling other
   expect(store.get(internalExtensionsFeatureEnabledAtom)).toBe(false);
 });
 
-it('toggles Lody Agent from Mobile Beta features and keeps the opt-in across Developer mode toggles', () => {
+it('exposes Lody Agent settings tab by default without Developer mode', () => {
   const store = createStore();
-  render(store);
-
-  for (let i = 0; i < 7; i += 1) act(() => revealRow().click());
-  expect(switchLabelled('Lody Agent')).toBeNull();
-
-  act(() => switchLabelled('Developer mode')?.click());
-  const toggle = switchLabelled('Lody Agent');
-  expect(toggle).not.toBeNull();
-  expect(store.get(lodyAgentBetaEnabledAtom)).toBe(false);
-  expect(store.get(lodyAgentFeatureEnabledAtom)).toBe(false);
-
-  act(() => toggle?.click());
-  expect(store.get(lodyAgentBetaEnabledAtom)).toBe(true);
+  expect(store.get(developerModeEnabledAtom)).toBe(false);
   expect(store.get(lodyAgentFeatureEnabledAtom)).toBe(true);
-  expect(toggle?.getAttribute('aria-checked')).toBe('true');
-
-  // Turning Developer mode off disables the feature while preserving the opt-in.
-  act(() => switchLabelled('Developer mode')?.click());
-  expect(store.get(lodyAgentBetaEnabledAtom)).toBe(true);
-  expect(store.get(lodyAgentFeatureEnabledAtom)).toBe(false);
-  expect(switchLabelled('Lody Agent')).toBeNull();
-
-  // Re-enabling Developer mode restores Lody Agent availability and switch state.
-  for (let i = 0; i < 7; i += 1) act(() => revealRow().click());
-  act(() => switchLabelled('Developer mode')?.click());
-  expect(store.get(lodyAgentFeatureEnabledAtom)).toBe(true);
-  expect(switchLabelled('Lody Agent')?.getAttribute('aria-checked')).toBe('true');
-
-  act(() => switchLabelled('Lody Agent')?.click());
-  expect(store.get(lodyAgentBetaEnabledAtom)).toBe(false);
-  expect(store.get(lodyAgentFeatureEnabledAtom)).toBe(false);
-});
-
-it('requires both Developer mode and Lody Agent Beta opt-in to expose the Lody Agent settings tab', () => {
-  const store = createStore();
   function Entries() {
     return (
       <>
@@ -446,12 +413,5 @@ it('requires both Developer mode and Lody Agent Beta opt-in to expose the Lody A
       </TestCloudPlatformProvider>
     )
   );
-  expect(container.textContent).not.toContain('lody-agent');
-  act(() => store.set(developerModeEnabledAtom, true));
-  expect(container.textContent).not.toContain('lody-agent');
-  act(() => store.set(lodyAgentBetaEnabledAtom, true));
   expect(container.textContent).toContain('lody-agent');
-  act(() => store.set(developerModeEnabledAtom, false));
-  expect(container.textContent).not.toContain('lody-agent');
-  expect(store.get(lodyAgentBetaEnabledAtom)).toBe(true);
 });
