@@ -1394,9 +1394,11 @@ mod deleted_row_cleanup_tests {
         (dir, runner)
     }
 
+    // Sleeping (unlike `advance`) parks the paused runtime, and Tokio does not auto-advance
+    // while a `spawn_blocking` step runs, so the worker re-arms before virtual time moves on.
     async fn advance_both(clock: &lody_ports::VirtualClock, dur: Duration) {
         clock.advance_ms(dur.as_millis() as u64);
-        tokio::time::advance(dur).await;
+        tokio::time::sleep(dur).await;
     }
 
     async fn wait_for_calls(
@@ -1405,15 +1407,10 @@ mod deleted_row_cleanup_tests {
         expected: usize,
     ) {
         for _ in 0..100 {
+            advance_both(clock, Duration::from_millis(1)).await;
             if dp.calls.load(Ordering::SeqCst) >= expected {
-                // Allow the worker task to resume from `spawn_blocking` and arm its next sleep.
-                for _ in 0..10 {
-                    tokio::task::yield_now().await;
-                }
                 return;
             }
-            tokio::task::yield_now().await;
-            advance_both(clock, Duration::from_millis(1)).await;
         }
     }
 

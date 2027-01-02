@@ -998,8 +998,11 @@ async fn refresh_workspace_rows_local_updates_snapshot_after_remote_pulled() {
                 continue;
             };
             let data = match env.request {
-                ClientRequest::SyncRooms { .. } => {
-                    sync_rooms_srv.fetch_add(1, Ordering::SeqCst);
+                ClientRequest::SyncRooms { rooms, .. } => {
+                    // The coordinator also syncs `:meta` in the background; count only this room.
+                    if rooms.contains(&wf_room_srv) {
+                        sync_rooms_srv.fetch_add(1, Ordering::SeqCst);
+                    }
                     RpcResult::SyncReport {
                         tx_id: TxId(0),
                         pushed_frames: 0,
