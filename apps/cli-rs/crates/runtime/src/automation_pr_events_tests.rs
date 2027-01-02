@@ -149,6 +149,19 @@ async fn archive_after_merge_emits_event_waits_for_contained_group_and_archives_
     engine
         .upsert_session_meta(&session_snapshot(&ws, &child, &uid, &mid, 1, Vec::new()))
         .unwrap();
+    let idle = SessionId("independent".into());
+    let waiting = SessionId("waiting".into());
+    for sid in [&idle, &waiting] {
+        engine
+            .upsert_session_meta(&session_snapshot(&ws, sid, &uid, &mid, 0, Vec::new()))
+            .unwrap();
+        let fields = BTreeMap::from([
+            ("openedBySessionId".into(), json!(child.0)),
+            ("lastMessageAt".into(), json!(100)),
+        ]);
+        hub.update_loro_session_meta_fields(&ws, &sid.0, &fields)
+            .unwrap();
+    }
     let mut parent_patch = BTreeMap::new();
     parent_patch.insert("parentSessionId".to_string(), json!(root.0));
     DataPlaneSyncPort::update_loro_session_meta_fields(&*hub, &ws, &child.0, &parent_patch)
@@ -162,6 +175,16 @@ async fn archive_after_merge_emits_event_waits_for_contained_group_and_archives_
         machine_id: mid.clone(),
         workspace_id: ws.clone(),
     };
+    let wait = lody_ports::AutomationRegistrationInput {
+        program: "false".into(),
+        key: None,
+        reason: None,
+        interval_ms: 1000,
+        expires_at: None,
+    };
+    store
+        .register_wait(&scope, &waiting, &uid, &wait, 1_000)
+        .unwrap();
     store
         .configure_session_settings(
             &scope,
@@ -184,7 +207,18 @@ async fn archive_after_merge_emits_event_waits_for_contained_group_and_archives_
         pr_store,
         gh,
     );
-    *runtime.data_plane_slot.write() = Some(hub as Arc<dyn DataPlaneSyncPort>);
+    *runtime.data_plane_slot.write() = Some(hub.clone() as Arc<dyn DataPlaneSyncPort>);
+
+    // A partial or unconfirmed archive must leave independent work visible.
+    runtime
+        .settle_after_archive(&ws, &root.0, std::slice::from_ref(&child.0))
+        .await;
+    assert!(
+        !hub.read_session_meta_fields_map(&ws, &idle.0)
+            .unwrap()
+            .unwrap()
+            .contains_key("settledAt")
+    );
 
     let spec = PrPollTargetSpec {
         workspace_id: ws.clone(),
@@ -292,6 +326,11 @@ async fn archive_after_merge_emits_event_waits_for_contained_group_and_archives_
             .status,
         SessionRunStatus::Archived
     );
+    let fields = |id| hub.read_session_meta_fields_map(&ws, id).unwrap().unwrap();
+    assert!(!fields(&waiting.0).contains_key("settledAt"));
+    let completed = fields(&idle.0);
+    assert!(completed["settledAt"].as_i64().unwrap() >= 100);
+    assert_ne!(completed.get("isArchived"), Some(&json!(true)));
     runtime.shutdown().await;
 }
 

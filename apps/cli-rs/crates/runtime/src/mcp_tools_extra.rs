@@ -1802,6 +1802,8 @@ impl DaemonRuntime {
                 .await
                 .map_err(map_port_err)?;
         }
+        self.settle_after_archive(workspace_id, target_sid, &children)
+            .await;
         Ok(json!({
             "ok": true,
             "sessionId": target_sid,

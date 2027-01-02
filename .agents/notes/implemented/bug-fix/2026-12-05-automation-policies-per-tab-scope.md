@@ -14,8 +14,7 @@ PR events were scoped only to the owner — while compaction and automation
 archive waited on the whole `archive-tree`, so sibling or parent activity
 blocked a Tab's own independent work. Settings now bind exactly the Session
 they were configured on: PR facts are republished per member Session, readers
-resolve linkage through the owner meta, and every automation action settles
-and acts on containment only.
+resolve linkage through the owner meta, and only containment gates archive and compaction.
 
 ## Problem
 
@@ -52,12 +51,17 @@ and acts on containment only.
   `configureSessionPolicies`' current-merge admission) resolve them through
   the owner meta when the Session itself carries none, mirroring
   `resolveWorkspaceSessionContext`'s owner fallback.
-- **Containment is the single settle/act scope.** `session.group.settled`
+- **Containment defines the archive barrier.** `session.group.settled`
   always evaluates `contained` (the target Session plus its own Tabs), and
   `authority.archive` scans the same set it mutates: the settle scan, the
   rewrite barriers, and the archived targets are one group. Sessions merely
   opened by the tree are independent work with their own lifecycle and never
   gate or join a neighbor's automation.
+- **Completion follows commit.** When the opener leaves Focus, idle descendants
+  can reappear as top-level rows. [#5455](https://github.com/LodyAI/Lody/issues/5455)
+  addresses this with a reversible Status change after archive. A visible working,
+  open-PR or snoozed parent protects its branch. Only local evidence is used,
+  so a missed update can leave a row in Focus without delaying archive.
 - **Delivery demand folds into owner polling.** `deliveryObservationOwners`
   returns raw rule Session ids; the poller's target builder folds member
   demand into the owner entry because polling enumerates owners.

@@ -92,8 +92,9 @@
   [Decision](../../../../.agents/notes/implemented/architecture/2026-11-21-automation-ledger-query-columns.md).
 - Session policies bind exactly one Session, including a child Tab: rules and
   grants never expand to ancestors or siblings, pull-request facts operate per member
-  Session with linkage resolved through the owner meta, and automation archive and
-  settlement cover containment only.
+  Session using owner linkage, and archive waits and writes cover containment only.
+  After commit, best-effort completion of idle logical descendants follows
+  [Session relations](../../../../specs/session-relations.md#completion-after-non-interactive-archive).
   [Decision](../../../../.agents/notes/implemented/bug-fix/2026-12-05-automation-policies-per-tab-scope.md).
 - Auto delivery sends only quick-action text and undiscoverable facts after the
   Session and its Tabs settle and the PR head is rechecked.

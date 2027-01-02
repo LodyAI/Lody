@@ -3,8 +3,13 @@
 //! PR/MR lifecycle event emission and `session.archive` automation execution.
 
 use crate::automation_runner::{DISPATCH_RECONCILE_DELAY_MS, unwrap_source_checkpoint};
+use crate::mcp_session_read_helpers::{
+    NormalizedSessionMeta, normalize_meta_from_fields, parse_timestamp_ms,
+};
+use crate::session_cleanup::resolve_tree_parent_id;
 use crate::{DaemonDependencies, DaemonRuntime};
 use lody_app::{PortError, PortErrorKind, PortResult, SessionId, UserId, WorkspaceId};
+use lody_kernel::session::policy::{ArchiveDescendant, ArchiveStep};
 use lody_kernel::{automation_identity, parse_github_pr_url, pull_request_checkpoint_id};
 use lody_ports::{
     AutomationReceiptPatch, AutomationReceiptRecord, AutomationReceiptState,
@@ -402,7 +407,7 @@ fn retains_session_archive_grant(
     })
 }
 
-fn collect_contained_session_ids(
+pub(crate) fn collect_contained_session_ids(
     runtime: &DaemonRuntime,
     workspace_id: &WorkspaceId,
     root_id: &str,
@@ -844,9 +849,9 @@ pub(crate) async fn execute_archive_receipt(
         }
     }
 
-    for sid in archive_order {
+    for sid in &archive_order {
         runtime
-            .archive_single_session(&scope.workspace_id, &SessionId(sid))
+            .archive_single_session(&scope.workspace_id, &SessionId(sid.clone()))
             .await?;
     }
 
@@ -859,5 +864,219 @@ pub(crate) async fn execute_archive_receipt(
         None,
         now_ms,
     )
-    .await
+    .await?;
+    runtime
+        .settle_after_archive(&scope.workspace_id, &target_sid, &archive_order)
+        .await;
+    Ok(())
+}
+
+impl DaemonRuntime {
+    /// The archive (including its receipt) has committed. Never wait for independent
+    /// work to finish, and only descend through a successful write or a hidden row.
+    pub(crate) async fn settle_after_archive(
+        &self,
+        ws: &WorkspaceId,
+        root: &str,
+        archived: &[String],
+    ) {
+        let Some(dp) = self.data_plane_slot.read().clone() else {
+            return;
+        };
+        let Some(rows) = dp
+            .list_workspace_session_meta_fields(ws)
+            .warn_on_err("archive.list_descendants")
+        else {
+            return;
+        };
+        let Some((_, fields)) = rows.iter().find(|(id, _)| id == root) else {
+            return;
+        };
+        let owner = normalize_meta_from_fields(root, fields, 0);
+        let scope = AutomationWorkspaceScope {
+            workspace_id: ws.clone(),
+            machine_id: self.deps.machine_id.clone(),
+        };
+        if owner.machine_id != self.deps.machine_id.0
+            || fields.get("isDeleted") == Some(&Value::Bool(true))
+            || fields.get("deletedAt").is_some_and(|v| !v.is_null())
+        {
+            return;
+        }
+        let Some(receipts) = self
+            .deps
+            .automation_store
+            .actionable_receipts(&scope, i64::MAX, 256)
+            .warn_on_err("archive.read_receipts")
+        else {
+            return;
+        };
+        // SQLite caps this query. A full page cannot establish absence of work.
+        if receipts.len() == 256 {
+            return;
+        }
+        let now = self.deps.clock.now_server_epoch_ms().as_i64();
+        let mut tabs = BTreeMap::<String, Vec<String>>::new();
+        let mut children = BTreeMap::<String, Vec<String>>::new();
+        let mut seen: BTreeSet<_> = archived.iter().cloned().collect();
+        seen.insert(root.to_owned());
+        let mut hidden = BTreeSet::new();
+        for (id, fields) in rows {
+            if fields.get("isArchived") == Some(&Value::Bool(true)) {
+                hidden.insert(id.clone());
+            }
+            if seen.contains(&id) {
+                continue;
+            }
+            if let Some(parent) = crate::text::non_empty_str(fields.get("parentSessionId")) {
+                tabs.entry(parent.to_owned()).or_default().push(id);
+            } else if let Some(parent) = resolve_tree_parent_id(&fields) {
+                children.entry(parent).or_default().push(id);
+            }
+        }
+        // Archive tombstones can be in-memory only after a failed metadata write.
+        if !seen.is_subset(&hidden) {
+            return;
+        }
+        let mut stack: Vec<_> = seen.iter().cloned().collect();
+        while let Some(parent) = stack.pop() {
+            'branch: for id in children.remove(&parent).unwrap_or_default() {
+                let archived_root = hidden.contains(&id);
+                let mut group = vec![(SessionId(id), parent.clone())];
+                let mut index = 0;
+                while index < group.len() {
+                    let sid = &group[index].0;
+                    if !seen.insert(sid.0.clone()) {
+                        continue 'branch;
+                    }
+                    if !hidden.contains(&sid.0)
+                        && let Some(handle) = self.session_handle(ws, sid)
+                        && !matches!(
+                            tokio::time::timeout(
+                                std::time::Duration::from_millis(100),
+                                handle.inspect_status(self.deps.clock.now_epoch_ms().as_u64())
+                            )
+                            .await,
+                            Ok(Ok((lody_kernel::SessionPhase::Idle { .. }, false)))
+                        )
+                    {
+                        continue 'branch;
+                    }
+                    let member = sid.0.clone();
+                    for tab in tabs.remove(&member).unwrap_or_default() {
+                        if !archived_root || hidden.contains(&tab) {
+                            group.push((SessionId(tab), member.clone()));
+                        }
+                    }
+                    index += 1;
+                }
+                let descend =
+                    self.settle_archive_child(dp.as_ref(), &scope, &owner, &group, &receipts, now);
+                if descend.warn_on_err("archive.settle_child") == Some(true) {
+                    stack.extend(group.into_iter().map(|(sid, _)| sid.0));
+                }
+            }
+        }
+    }
+
+    fn settle_archive_child(
+        &self,
+        dp: &dyn lody_ports::DataPlaneSyncPort,
+        scope: &AutomationWorkspaceScope,
+        owner: &NormalizedSessionMeta,
+        group: &[(SessionId, String)],
+        receipts: &[AutomationReceiptRecord],
+        now: i64,
+    ) -> PortResult<bool> {
+        let ws = &scope.workspace_id;
+        let mut aggregate: Option<ArchiveDescendant> = None;
+        for (sid, parent) in group {
+            let id = &sid.0;
+            let Some(raw) = dp.read_session_meta_fields_map(ws, id)? else {
+                return Ok(false);
+            };
+            let Some(state) = self.deps.engine.read_session_meta(ws, sid)? else {
+                return Ok(false);
+            };
+            let meta = normalize_meta_from_fields(id, &raw, 0);
+            if state.deleted
+                || raw.get("isDeleted") == Some(&Value::Bool(true))
+                || raw.get("deletedAt").is_some_and(|v| !v.is_null())
+                || resolve_tree_parent_id(&raw).as_deref() != Some(parent.as_str())
+                || meta.parent_session_id.is_some() != aggregate.is_some()
+            {
+                return Ok(false);
+            }
+            // The engine honors explicit isArchived=false over a stale archived status.
+            let hidden = state.status == SessionRunStatus::Archived;
+            if !hidden
+                && (meta.machine_id != owner.machine_id
+                    || meta.execution_context != owner.execution_context
+                    || (meta.has_explicit_owner, &meta.owner_user_id)
+                        != (owner.has_explicit_owner, &owner.owner_user_id)
+                    || aggregate.is_some_and(|root| root.hidden))
+            {
+                return Ok(false);
+            }
+            let waiting = || match self
+                .deps
+                .automation_store
+                .list_waits(scope, None, Some(sid))
+            {
+                Ok(waits) => Ok(waits.iter().any(|w| !w.state.is_terminal())),
+                Err(err) => crate::ignore_unwired(Err(err)).map(|()| false),
+            };
+            let status = raw
+                .get("status")
+                .and_then(|s| s.get("type").unwrap_or(s).as_str());
+            let row = ArchiveDescendant {
+                hidden,
+                busy: !hidden
+                    && (status.is_some_and(|s| s != "idle")
+                        || state.status != SessionRunStatus::Idle
+                        || meta
+                            .processing_user_msg_id
+                            .as_ref()
+                            .is_some_and(|id| !meta.retired_user_turns.contains(id))
+                        || meta.steer_turn_statuses.iter().any(|(id, status)| {
+                            status == "pending" && !meta.retired_user_turns.contains(id)
+                        })
+                        || receipts
+                            .iter()
+                            .any(|r| r.session_id.as_ref() == Some(sid) && !r.state.is_terminal())
+                        || check_target_settled(self, scope, id, "", receipts).is_some()
+                        || dp.has_session_mq_rows(ws, id)?
+                        || waiting()?),
+                open_pr: state
+                    .linked_pull_requests
+                    .iter()
+                    .any(|pr| matches!(pr.status.as_str(), "open" | "draft")),
+                snoozed_until: parse_timestamp_ms(raw.get("snoozedUntil")),
+                settled_at: meta.settled_at_ms,
+                activity_at: meta
+                    .created_at_ms
+                    .max(parse_timestamp_ms(raw.get("lastMessageAt")).unwrap_or(0))
+                    .max(parse_timestamp_ms(raw.get("activityAt")).unwrap_or(0)),
+            };
+            aggregate = Some(aggregate.map_or(row, |root| root.with_tab(row)));
+        }
+        let (Some(row), Some((root, _))) = (aggregate, group.first()) else {
+            return Ok(false);
+        };
+        match row.step(now) {
+            ArchiveStep::Prune => Ok(false),
+            ArchiveStep::Descend => Ok(true),
+            ArchiveStep::Settle(at) => {
+                dp.update_loro_session_meta_fields(
+                    ws,
+                    &root.0,
+                    &BTreeMap::from([
+                        ("settledAt".into(), json!(at)),
+                        ("snoozedUntil".into(), Value::Null),
+                    ]),
+                )?;
+                Ok(true)
+            }
+        }
+    }
 }

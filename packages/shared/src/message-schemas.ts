@@ -2712,7 +2712,15 @@ export const SessionHistoryWriteResponseSchema = z
     }
   });
 
+export const ArchiveCompletionSchema = z.strictObject({
+  type: z.literal('session/settle-after-archive'),
+  machineId: MachineIdSchema,
+  workspaceId: WorkspaceIdSchema,
+  sessionId: SessionIdSchema,
+  userId: z.string().min(1),
+});
 export const LocalSessionControlRequestSchema = z.discriminatedUnion('type', [
+  ArchiveCompletionSchema,
   z.object({ type: z.literal('machine/dsh-providers'), machineId: MachineIdSchema }).strict(),
   SessionCreateRequestSchema,
   SessionChatRequestSchema,

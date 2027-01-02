@@ -10,7 +10,7 @@ import {
 } from '@lody/shared';
 import type { AutomationOrigin, ConditionObservation } from '@lody/shared/automations';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
-import { buildSessionArchiveMetaPatch } from '@/commands/session';
+import { buildSessionArchiveMetaPatch, settleAfterArchive } from '@/commands/session';
 import { createSessionBackend } from './session-backend';
 import type { SessionExecutionService } from './session-execution-service';
 
@@ -278,6 +278,20 @@ export class SessionAutomationAuthority {
     const targets = await readSessionOperationTargets(this.deps.manager.repo, rootId, 'archive');
     return targets.every((meta) => meta.isArchived);
   }
+  hasArchiveWork(id: SessionId): boolean {
+    const execution = this.deps.execution.getExecutionSnapshot(id);
+    return Boolean(
+      execution.hasActiveTurn ||
+      execution.hasBlockingPendingCreate ||
+      execution.hasRewriteBarrier ||
+      execution.releaseBlocked ||
+      this.deps.execution.hasBlockedAutomationExecution(id) ||
+      this.deps.hasOtherWork(id) ||
+      this.deps.nativeActivity(id) !== 'idle' ||
+      this.pendingAutomationWork?.(id, undefined, 'settlement')
+    );
+  }
+
   /** Settle scan, barriers and mutation targets are one containment group. */
   async archive(
     rootId: SessionId,
@@ -286,7 +300,7 @@ export class SessionAutomationAuthority {
     excludingInvocationId?: string
   ): Promise<ConditionObservation> {
     const group = await readSessionOperationTargets(this.deps.manager.repo, rootId, 'archive');
-    return this.deps.execution.guardAutomationAction(
+    const result = await this.deps.execution.guardAutomationAction<ConditionObservation>(
       group.map((meta) => meta.id),
       userId,
       async () => {
@@ -373,5 +387,11 @@ export class SessionAutomationAuthority {
         }
       }
     );
+    if (result.value === 'yes') {
+      void settleAfterArchive(this.deps.manager, group, this.deps.machineId, (id) =>
+        this.hasArchiveWork(id)
+      );
+    }
+    return result;
   }
 }

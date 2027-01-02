@@ -19,6 +19,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   BOT_CARD_DISMISSED_ACTION_ID,
   getSessionRoomId,
+  parseLocalSessionControlRequest,
   getMachineFlockDocId,
   getMachineRoomId,
   getMachineFlockAgentConfigs,
@@ -1997,6 +1998,58 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     });
   });
 
+  it('routes standalone CLI archive completion only to the owning daemon', async () => {
+    const { AuthClient } = await import('@/lib/auth');
+    const { MessageHandler } = await import('@/lib/message-handler');
+    const { repo } = manager;
+    const room = getSessionRoomId(await manager.createSession(machineId, 'custom', 'claude'));
+    const status = SessionStatusFactory.idle();
+    await repo.upsertDocMeta(room, { openedBySessionId: sessionId, status });
+    const handler = Object.assign(Object.create(MessageHandler.prototype), {
+      ...daemon,
+      logger,
+      workspaceDocument: manager,
+      getAutomationSessionAuthority: () => ({ hasArchiveWork: () => false }),
+    });
+    vi.spyOn(commandRuntime, 'syncCommandTime').mockResolvedValue();
+    vi.spyOn(commandRuntime, 'listWorkspaceCandidates').mockResolvedValue([
+      { id: workspaceId, name: 'ws', slug: null, role: 'owner' },
+    ]);
+    vi.spyOn(commandRuntime, 'withWorkspaceManager').mockImplementation((_a, _w, _n, run) =>
+      run(manager)
+    );
+    vi.spyOn(workspaceApi, 'canRequestMachineForCliToken').mockResolvedValue({ allowed: true });
+    const ipc = vi.spyOn(commandRuntime, 'dispatchLocalControl');
+    ipc.mockRejectedValueOnce(new Error('offline')).mockImplementation(async (request) => {
+      const msg = parseLocalSessionControlRequest(JSON.stringify(request));
+      vi.spyOn(repo, 'flush').mockRejectedValueOnce(new Error('settlement flush failed'));
+      await handler.handleMessage(msg, { source: 'local' });
+      return [];
+    });
+    vi.spyOn(manager, 'syncMetaOrThrow').mockResolvedValue();
+    vi.spyOn(manager, 'waitUntilMetaSynced').mockResolvedValue(true);
+    const auth = vi.spyOn(AuthClient.prototype, 'getAuthInfo');
+    const user = { id: ownerUserId, email: 'u@example.org' };
+    const exit = process.exitCode;
+    try {
+      for (const id of [machineId, 'remote', machineId]) {
+        expect((await repo.getDocMeta(room))?.meta.settledAt).toBeUndefined();
+        handler.machineId = id;
+        const machine = { machineId: id, machineName: 'test' };
+        auth.mockReturnValue({ token: 't', user, machine });
+        await sessionCommands.sessionCommand.parseAsync(['archive', sessionId], { from: 'user' });
+        expect(process.exitCode).toBe(0);
+        expect(ipc.mock.lastCall?.[1]?.timeoutMs).toBe(1500);
+      }
+      expect((await repo.getDocMeta(room))?.meta).toMatchObject({
+        isArchived: false,
+        settledAt: expect.any(Number),
+      });
+    } finally {
+      process.exitCode = exit;
+    }
+  });
+
   it.each(['local', 'cloud'] as const)(
     'archives only contained Tabs through the %s daemon MCP entrypoint',
     async (composition) => {
@@ -2015,6 +2068,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       const openedByTab = {
         ...opened,
         id: 'archive-opened-by-tab' as SessionId,
+        status: SessionStatusFactory.idle(),
         openedBySessionId: tab.id,
         openedByRootSessionId: sessionId,
       };
@@ -2023,7 +2077,12 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         id: 'archive-independent-tab' as SessionId,
         parentSessionId: openedByTab.id,
       };
-      const independentSessions = [opened, openedByTab, independentTab];
+      const leaf = {
+        ...openedByTab,
+        id: 'leaf' as SessionId,
+        openedBySessionId: independentTab.id,
+      };
+      const independentSessions = [opened, openedByTab, independentTab, leaf];
       const sessions = [root, tab, ...independentSessions];
       for (const session of sessions)
         await manager.repo.upsertDocMeta(getSessionRoomId(session.id), session);
@@ -2033,6 +2092,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
           throw new Error('Archive must not dispatch a Session');
         },
       });
+      daemon.host = environment.host;
       if (composition === 'cloud') {
         admitSharedMachineManagement();
         vi.spyOn(commandRuntime, 'getAuthContextOrThrow').mockImplementation(createAuth);
@@ -2064,7 +2124,30 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         );
 
       sync.mockResolvedValue();
-      // Repeated archive is idempotent and must not reach independently opened work.
+      expect((await archive()).isError).not.toBe(true);
+      for (const session of [openedByTab, leaf])
+        expect((await manager.repo.getDocMeta(getSessionRoomId(session.id)))?.meta).toEqual(
+          session
+        );
+      independentTab.status = SessionStatusFactory.idle();
+      await manager.repo.upsertDocMeta(getSessionRoomId(independentTab.id), independentTab);
+      // A Tab retiring during the goal read protects its entire branch until retry.
+      const owner = await manager.getOrCreateSessionDoc(independentTab.id, { skipAutoRead: true });
+      const backend = await createSessionBackend(owner);
+      const readGoal = backend.readLatestGoal.bind(backend);
+      vi.spyOn(backend, 'readLatestGoal').mockImplementationOnce(async () => {
+        const goal = await readGoal();
+        await manager.cleanSessionDoc(independentTab.id);
+        return goal;
+      });
+      const rooms = await holdRemoteRooms(openedByTab.id, leaf.id);
+      expect((await archive()).isError).not.toBe(true);
+      for (const session of [openedByTab, leaf])
+        expect((await manager.repo.getDocMeta(getSessionRoomId(session.id)))?.meta).toEqual(
+          session
+        );
+      // Independent work keeps its resources. A retry preserves its completion time.
+      let firstStamp: unknown;
       for (let attempt = 0; attempt < 2; attempt += 1) {
         const result = await archive();
         expect(result.isError, JSON.stringify(result)).not.toBe(true);
@@ -2073,7 +2156,13 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
           sessionId,
           archivedChildSessionIds: [tab.id],
         });
+        const stamp = (await manager.repo.getDocMeta(getSessionRoomId(openedByTab.id)))?.meta
+          .settledAt;
+        expect(stamp).toEqual(expect.any(Number));
+        if (!attempt) firstStamp = stamp;
+        else expect(stamp).toBe(firstStamp);
       }
+      expect(rooms).toEqual([]);
       for (const session of [root, tab])
         expect((await manager.repo.getDocMeta(getSessionRoomId(session.id)))?.meta).toMatchObject({
           isArchived: true,
@@ -2081,7 +2170,9 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         });
       for (const session of independentSessions)
         expect((await manager.repo.getDocMeta(getSessionRoomId(session.id)))?.meta).toEqual(
-          session
+          session === openedByTab || session === leaf
+            ? { ...session, settledAt: firstStamp }
+            : session
         );
     }
   );

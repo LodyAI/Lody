@@ -2147,6 +2147,11 @@ impl DataPlaneSyncPort for LoroEngineHub {
         crate::session_loro::has_ready_mq_entry(self, workspace_id, session_id)
     }
 
+    fn has_session_mq_rows(&self, ws: &WorkspaceId, id: &str) -> PortResult<bool> {
+        Ok(crate::session_loro::read_session_doc_mq_rows(self, ws, id)?
+            .is_some_and(|rows| !rows.is_empty()))
+    }
+
     fn read_loro_session_mq_entries(
         &self,
         workspace_id: &WorkspaceId,

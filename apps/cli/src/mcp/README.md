@@ -485,8 +485,9 @@ choice as `--mcp-server-ids '<JSON array>'`. See the
 `{"sessionIds":["SESSION_A","SESSION_B"]}`. Batch input contains 1-20 unique ids.
 Single input retains its existing response; batch input returns `items` in input
 order, each with `sessionId`, `ok`, and either `archivedChildSessionIds` or `error`.
-Each item uses the same daemon archive path, including contained child Tabs and
-excluding independently opened Sessions. Item failures do not undo successful
+Only contained Tabs join the archive. After success, Lody tries to mark idle
+logical descendants completed, skipping branches with ongoing work, a locally
+known open PR or a future snooze. Independent conversations stay unarchived. Item failures do not undo successful
 archives or prevent later items from running. Repeating an archive is safe.
 
 ## Bounded collaboration

@@ -85,6 +85,7 @@ mod cases {
         assert_eq!(promote().as_deref(), Some("queued"));
         assert_eq!(state("queued"), RpcTurnState::InHistory);
         assert_eq!(state("draft"), RpcTurnState::Queued);
+        assert!(lody_ports::DataPlaneSyncPort::has_session_mq_rows(&hub, &ws, sid).unwrap());
         assert_eq!(pending(), ["legacy", "seen", "prepared", "queued"]);
         assert_eq!(promote(), None);
     }
@@ -2631,6 +2632,7 @@ mod cases {
         assert_ne!(switch_snap.status, lody_ports::SessionRunStatus::Archived);
 
         // read_loro_session_control & has_ready_mq_entry must NOT materialize missing session doc room.
+        use lody_ports::DataPlaneSyncPort as _;
         let sid_missing = "never-materialized";
         let missing_room = RoomKey::doc(format!("session-{sid_missing}"));
         assert!(hub.doc_version(&ws, &missing_room).is_err());
@@ -2639,6 +2641,7 @@ mod cases {
         assert_eq!(ctrl_missing.cancel_turn_id, None);
         assert!(!ctrl_missing.has_queued_drafts);
         assert!(!has_ready_mq_entry(&hub, &ws, sid_missing).unwrap());
+        assert!(!hub.has_session_mq_rows(&ws, sid_missing).unwrap());
         assert!(
             hub.doc_version(&ws, &missing_room).is_err(),
             "reading control/mq of missing session must not create the room"

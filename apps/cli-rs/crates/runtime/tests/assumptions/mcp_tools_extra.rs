@@ -871,6 +871,50 @@ fn mcp_session_manage_and_operation_cancel_contracts() {
     );
 
     // 7. archive cascades to child tabs (sess-tab under sess-target).
+    let target = "sess-target";
+    let latest = json!(1_760_000_009_000_i64);
+    let url = "https://github.com/org/repo/pull/1";
+    let pr = |status: &str| ("pullRequests", json!([{"url":url,"status":status}]));
+    let message = json!(1_760_000_008_000_i64);
+    let later = json!(1_760_000_006_000_i64);
+    let active = json!({"status":"active"});
+    let permission = json!({"type": "requestPermission"});
+    for (id, parent, extra) in [
+        ("idle", "sess-tab", ("snoozedUntil", json!(1))),
+        ("done", "idle", ("settledAt", json!(50))),
+        ("leaf", "done", ("lastMessageAt", message.clone())),
+        ("busy", target, ("status", permission)),
+        ("open", target, pr("open")),
+        ("draft", target, pr("draft")),
+        ("later", target, ("snoozedUntil", later)),
+        ("detached", target, ("parentConversationId", Value::Null)),
+        ("foreign", target, ("ownerUserId", json!("user-2"))),
+        ("group", target, ("settledAt", json!(10))),
+        ("group-tab", "group", ("latestGoal", active)),
+        ("protected", "group-tab", ("createdAt", json!(1))),
+        ("idle-tab", "idle", ("lastMessageAt", latest.clone())),
+        ("from-idle", "idle-tab", ("userId", json!("user-1"))),
+        ("queue", target, ("queuedCount", json!(1))),
+        ("blocked", "busy", ("createdAt", json!(1))),
+    ] {
+        let edge = if id.ends_with("-tab") {
+            "parentSessionId"
+        } else {
+            "openedBySessionId"
+        };
+        seed_extra_session(
+            &hub,
+            &ws,
+            id,
+            vec![
+                ("machineId", json!(mid)),
+                ("ownerUserId", json!("user-1")),
+                ("createdAt", json!(1)),
+                (edge, json!(parent)),
+                extra,
+            ],
+        );
+    }
     let archive_req = parse_lody_session_manage_call(
         ws.clone(),
         SessionId("sess-root".to_string()),
@@ -883,6 +927,28 @@ fn mcp_session_manage_and_operation_cancel_contracts() {
             .expect("archive"),
     );
     assert_eq!(archived["archivedChildSessionIds"], json!(["sess-tab"]));
+    let fields = |id| hub.read_session_meta_fields_map(&ws, id).unwrap().unwrap();
+    assert_eq!(fields("idle")["settledAt"], latest);
+    assert_eq!(
+        fields("from-idle")["settledAt"],
+        json!(1_760_000_005_000_i64)
+    );
+    assert_eq!(fields("group")["settledAt"], json!(10));
+    assert_ne!(fields("idle").get("isArchived"), Some(&json!(true)));
+    assert!(
+        fields("idle")
+            .get("snoozedUntil")
+            .is_none_or(Value::is_null)
+    );
+    assert_eq!(fields("done")["settledAt"], json!(50));
+    assert_eq!(fields("leaf")["settledAt"], message);
+    let protected = ["busy", "open", "later", "detached", "queue", "blocked"];
+    for id in protected
+        .into_iter()
+        .chain(["protected", "foreign", "draft", "idle-tab"])
+    {
+        assert!(!fields(id).contains_key("settledAt"), "{id}");
+    }
     assert!(
         DataPlaneSyncPort::read_session_meta_entry(&*hub, &ws, "sess-target")
             .expect("read target meta")
@@ -895,4 +961,39 @@ fn mcp_session_manage_and_operation_cancel_contracts() {
             .expect("tab meta exists")
             .is_archived
     );
+
+    for (sid, field, parent) in [
+        ("ipc-root", "parentConversationId", Value::Null),
+        ("ipc-tab", "parentSessionId", json!("ipc-root")),
+        ("ipc-worker", "openedBySessionId", json!("ipc-tab")),
+    ] {
+        seed_extra_session(
+            &hub,
+            &ws,
+            sid,
+            vec![
+                ("machineId", json!(mid)),
+                ("userId", json!("user-1")),
+                (field, parent),
+            ],
+        );
+    }
+    runtime
+        .execute(
+            &VerifiedPrincipal::LocalHost {
+                caller_pid: Some(1),
+                account_id: None,
+            },
+            AppCommand::ArchiveSession {
+                workspace_id: ws.clone(),
+                session_id: SessionId("ipc-root".into()),
+            },
+        )
+        .expect("IPC archive");
+    assert_eq!(fields("ipc-tab")["isArchived"], json!(true));
+    assert_eq!(
+        fields("ipc-worker")["settledAt"],
+        json!(1_760_000_005_000_i64)
+    );
+    assert_ne!(fields("ipc-worker").get("isArchived"), Some(&json!(true)));
 }

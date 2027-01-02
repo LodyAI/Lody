@@ -431,7 +431,7 @@ async fn is_session_collaboration_stopped(
     .unwrap_or(false)
 }
 
-fn resolve_tree_parent_id(fields: &serde_json::Map<String, Value>) -> Option<String> {
+pub(crate) fn resolve_tree_parent_id(fields: &serde_json::Map<String, Value>) -> Option<String> {
     if let Some(parent) = non_empty_str(fields.get("parentSessionId")) {
         return Some(parent.to_owned());
     }

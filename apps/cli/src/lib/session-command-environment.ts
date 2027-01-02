@@ -32,6 +32,8 @@ export interface SessionCommandHost {
     userTurnId: string;
     requesterSessionId: SessionId;
   }): Promise<SessionWithdrawInputResponse>;
+  /** Work known to the daemon that keeps a descendant in Focus after archive. */
+  hasArchiveWork?(sessionId: SessionId): boolean;
   /** The running turn an Agent chat may steer; undefined unless it runs on this daemon. */
   readActiveTurnId(sessionId: SessionId): string | undefined;
   /** The open assistant history entry owned by this daemon's active turn, if any. */
@@ -107,7 +109,7 @@ export type DaemonLocalSessionHost = Pick<
   SessionCommandHost,
   'readActiveTurnId' | 'markTurnSettleOnCompletion' | 'steerSession' | 'dispatchSession'
 > &
-  Partial<Pick<SessionCommandHost, 'cancelSession' | 'readLiveStatus'>>;
+  Partial<Pick<SessionCommandHost, 'cancelSession' | 'hasArchiveWork' | 'readLiveStatus'>>;
 
 export interface DaemonWorkspace {
   workspaceId: WorkspaceId;

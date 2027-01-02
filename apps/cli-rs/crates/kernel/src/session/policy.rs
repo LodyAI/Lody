@@ -63,3 +63,52 @@ pub fn can_accept_steer(
     }
     Ok(())
 }
+
+/// Local facts for one descendant after containment archive has committed.
+#[derive(Clone, Copy)]
+pub struct ArchiveDescendant {
+    /// Only archived members are transparent to settlement.
+    pub hidden: bool,
+    pub busy: bool,
+    pub open_pr: bool,
+    pub snoozed_until: Option<i64>,
+    pub settled_at: Option<i64>,
+    pub activity_at: i64,
+}
+
+/// Only a successful settle allows traversal below a newly completed row.
+#[derive(Debug, Eq, PartialEq)]
+pub enum ArchiveStep {
+    Prune,
+    Descend,
+    Settle(i64),
+}
+
+impl ArchiveDescendant {
+    /// Fold physical activity into the owning Status row, retaining its completion time.
+    pub fn with_tab(mut self, tab: Self) -> Self {
+        if !tab.hidden {
+            self.busy |= tab.busy;
+            self.open_pr |= tab.open_pr;
+            self.activity_at = self.activity_at.max(tab.activity_at);
+            self.snoozed_until = self.snoozed_until.max(tab.snoozed_until);
+        }
+        self
+    }
+
+    /// Match Status tiering, including the return to Focus at snooze expiry.
+    pub fn step(self, now_ms: i64) -> ArchiveStep {
+        if self.hidden {
+            ArchiveStep::Descend
+        } else if self.busy || self.open_pr || self.snoozed_until.is_some_and(|at| at > now_ms) {
+            ArchiveStep::Prune
+        } else if self
+            .settled_at
+            .is_some_and(|at| at > 0 && at >= self.activity_at.max(self.snoozed_until.unwrap_or(0)))
+        {
+            ArchiveStep::Descend
+        } else {
+            ArchiveStep::Settle(now_ms.max(self.activity_at))
+        }
+    }
+}

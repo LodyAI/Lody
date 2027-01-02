@@ -1041,6 +1041,7 @@ export type DshProvidersResponse = {
 };
 
 export type LocalSessionControlRequest =
+  | import('zod').infer<typeof import('./message-schemas').ArchiveCompletionSchema>
   | DshProvidersRequest
   | SessionCreateRequest
   | SessionChatRequest

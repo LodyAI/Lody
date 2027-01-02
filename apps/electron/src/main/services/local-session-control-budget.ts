@@ -55,6 +55,7 @@ export function resolveLocalSessionControlTimeoutMs(message: LocalSessionControl
     case 'session/create':
     case 'session/chat':
     case 'session/cancel':
+    case 'session/settle-after-archive':
     case 'session/steer':
     case 'machine/status':
     case 'machine/ping':
