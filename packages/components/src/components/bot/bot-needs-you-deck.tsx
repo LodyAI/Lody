@@ -1426,7 +1426,9 @@ export function BotNeedsYouDeck({
         }>;
       };
       const pending = listed.pending?.find(
-        (entry) => entry.interactionId === permissionRef.interactionId
+        (entry) =>
+          entry.interactionId === permissionRef.interactionId ||
+          entry.toolCall?.permissionRequest?.requestId === permissionRef.interactionId
       );
       const request = pending?.toolCall?.permissionRequest;
       if (!pending?.interactionId || !pending.turnId || !request?.requestId) {
@@ -2281,33 +2283,59 @@ export function BotNeedsYouDeck({
                 ) : null}
 
                 {activeBucket === 'active' && item.kind === 'approval' && !permissionRef ? (
-                  <button
-                    ref={primaryRef}
-                    type="button"
-                    disabled={busy}
-                    onClick={() => {
-                      const opt = item.options?.[0];
-                      if (collabRequestId) {
-                        void runCollab(item, opt?.id ?? 'approve');
-                        return;
-                      }
-                      const label =
-                        item.subject?.approvalLabel ||
-                        opt?.label ||
-                        t('inbox.bot.approve', 'Approve');
-                      void runAction(item, {
-                        kind: 'resolve',
-                        cardId: item.id,
-                        ...(opt?.id ? { optionId: opt.id } : {}),
-                        note: label,
-                      });
-                    }}
-                    {...stylex.props(styles.primaryPill)}
-                  >
-                    {item.subject?.approvalLabel ||
-                      item.options?.[0]?.label ||
-                      t('inbox.bot.approve', 'Approve')}
-                  </button>
+                  collabRequestId && item.options && item.options.length > 1 ? (
+                    <>
+                      {[...item.options]
+                        .sort(
+                          (a, b) => Number(Boolean(a.recommended)) - Number(Boolean(b.recommended))
+                        )
+                        .map((opt, idx, arr) => {
+                          const isPrimary = Boolean(opt.recommended) || idx === arr.length - 1;
+                          return (
+                            <button
+                              key={opt.id}
+                              ref={isPrimary ? primaryRef : undefined}
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void runCollab(item, opt.id)}
+                              {...stylex.props(
+                                isPrimary ? styles.primaryPill : styles.secondaryPill
+                              )}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                    </>
+                  ) : (
+                    <button
+                      ref={primaryRef}
+                      type="button"
+                      disabled={busy}
+                      onClick={() => {
+                        const opt = item.options?.[0];
+                        if (collabRequestId) {
+                          void runCollab(item, opt?.id ?? 'approve');
+                          return;
+                        }
+                        const label =
+                          item.subject?.approvalLabel ||
+                          opt?.label ||
+                          t('inbox.bot.approve', 'Approve');
+                        void runAction(item, {
+                          kind: 'resolve',
+                          cardId: item.id,
+                          ...(opt?.id ? { optionId: opt.id } : {}),
+                          note: label,
+                        });
+                      }}
+                      {...stylex.props(styles.primaryPill)}
+                    >
+                      {item.subject?.approvalLabel ||
+                        item.options?.[0]?.label ||
+                        t('inbox.bot.approve', 'Approve')}
+                    </button>
+                  )
                 ) : null}
 
                 {activeBucket === 'active' &&
@@ -2357,15 +2385,23 @@ export function BotNeedsYouDeck({
                   )
                 ) : null}
 
-                {activeBucket === 'active' && item.kind === 'fyi' && genericSettleAllowed ? (
+                {activeBucket === 'active' &&
+                item.kind === 'fyi' &&
+                (genericSettleAllowed || Boolean(collabRequestId)) ? (
                   <button
                     ref={primaryRef}
                     type="button"
                     disabled={busy}
-                    onClick={() => void runAction(item, { kind: 'dismiss', cardId: item.id })}
+                    onClick={() => {
+                      if (collabRequestId) {
+                        void runCollab(item, item.options?.[0]?.id ?? 'acknowledge');
+                        return;
+                      }
+                      void runAction(item, { kind: 'dismiss', cardId: item.id });
+                    }}
                     {...stylex.props(styles.primaryPill)}
                   >
-                    {t('inbox.bot.gotIt', 'Got it')}
+                    {item.options?.[0]?.label || t('inbox.bot.gotIt', 'Got it')}
                   </button>
                 ) : null}
 
