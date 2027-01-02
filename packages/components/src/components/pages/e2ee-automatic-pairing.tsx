@@ -22,8 +22,6 @@ import {
 import { useTranslation } from 'react-i18next';
 import { Camera, ChevronDown, ChevronLeft, CircleCheck, Smartphone } from 'lucide-react';
 import { Button } from '@lody/ui/button';
-import { Checkbox } from '@lody/ui/checkbox';
-import { field } from '@lody/ui/field/field.tokens.stylex';
 import { Input } from '@lody/ui/input';
 import { accountPairingErrorCode } from '@lody/platform';
 import type {
