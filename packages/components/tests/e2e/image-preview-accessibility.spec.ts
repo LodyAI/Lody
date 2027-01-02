@@ -3,6 +3,14 @@ import { test, expect } from '@playwright/test';
 test('markup starts with the selected image in the gallery', async ({ page }) => {
   await page.goto('/iframe.html?id=shared-zoomableimageviewer--annotate-gallery&viewMode=story');
   const dialog = page.getByRole('dialog', { name: 'Image preview' });
+  expect(
+    await dialog.evaluate((node) => ({
+      dialog: getComputedStyle(node).getPropertyValue('-webkit-app-region'),
+      banner: getComputedStyle(
+        node.querySelector('.PhotoView-Slider__BannerWrap')!
+      ).getPropertyValue('-webkit-app-region'),
+    }))
+  ).toEqual({ dialog: 'no-drag', banner: 'no-drag' });
   await dialog.getByRole('button', { name: 'Next image' }).click();
   await dialog.getByRole('button', { name: 'Mark up image' }).click();
   await expect(dialog).toHaveCount(0);

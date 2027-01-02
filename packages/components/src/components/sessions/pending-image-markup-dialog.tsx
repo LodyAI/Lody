@@ -19,6 +19,9 @@ const styles = stylex.create({
     position: 'fixed',
     inset: 0,
     zIndex: 'var(--z-image-viewer, 95)',
+    // Portalled over Electron's titlebar drag strips; keep top-edge pointer
+    // interactions in the markup surface instead of starting a window drag.
+    WebkitAppRegion: 'no-drag',
     backgroundColor: 'rgba(0, 0, 0, 0.86)',
     backdropFilter: 'blur(16px)',
     color: colors.label,

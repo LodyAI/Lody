@@ -124,6 +124,9 @@ const styles = stylex.create({
     left: 0,
     display: 'flex',
     flexDirection: 'column',
+    // Portalled over Electron's titlebar drag strips; keep top-edge zoom and
+    // close controls clickable and diagram panning unobstructed.
+    WebkitAppRegion: 'no-drag',
     backgroundColor: 'hsl(var(--background) / 0.95)',
     backdropFilter: 'blur(4px)',
   },
@@ -140,6 +143,7 @@ const styles = stylex.create({
     alignItems: 'center',
     justifyContent: 'flex-end',
     gap: themeSpace[1],
+    WebkitAppRegion: 'no-drag',
   },
   glyph: {
     width: themeSpace[5],
