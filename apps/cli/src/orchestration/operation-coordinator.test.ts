@@ -2066,6 +2066,88 @@ describe('LodyOperationCoordinator', () => {
       }
     };
 
+    const interruptedTarget = async (state: {
+      claimed: boolean;
+      status: SessionHistoryInput['status'];
+      continuation?: { status: SessionHistoryInput['status']; reply?: string };
+    }) => {
+      const harness = await makeHarness();
+      const at = '2026-07-20T00:00:00.500Z';
+      const turn = (
+        id: string,
+        role: 'user' | 'assistant',
+        extra: Partial<SessionHistoryInput>
+      ): SessionHistoryInput => ({ id, role, timestamp: at, items: [], fileDiff: [], ...extra });
+      const continuation = state.continuation;
+      harness.histories.set(harness.targetSessionId, [
+        turn('turn-1', 'user', { status: state.status }),
+        turn('assistant:turn-1', 'assistant', { userTurnId: 'turn-1', finished: true }),
+        ...(continuation
+          ? [turn('lody-continue-turn-1', 'user', { status: continuation.status })]
+          : []),
+        ...(continuation?.reply
+          ? [
+              turn('assistant:lody-continue-turn-1', 'assistant', {
+                userTurnId: 'lody-continue-turn-1',
+                items: [{ type: 'text', text: continuation.reply }],
+                finished: true,
+              }),
+            ]
+          : []),
+      ]);
+      harness.metas.set(harness.targetSessionId, {
+        ...harness.metas.get(harness.targetSessionId)!,
+        processingUserMsgId: state.claimed ? 'turn-1' : undefined,
+      });
+      harness.coordinator.start();
+      await harness.coordinator.idle();
+      await harness.coordinator.stop();
+      const store = new LodyOperationStore(harness.storePath, () => TEST_NOW_MS);
+      try {
+        return store.get(harness.requesterSessionId, 'review-round-1');
+      } finally {
+        store.close();
+      }
+    };
+
+    it.each([
+      ['restart has not settled it yet', { claimed: true, status: 'processing' as const }],
+      [
+        'its continuation is still running',
+        {
+          claimed: false,
+          status: 'canceled' as const,
+          continuation: { status: 'processing' as const },
+        },
+      ],
+    ])('keeps an interrupted target active while %s', async (_name, state) => {
+      expect(await interruptedTarget(state)).toMatchObject({ state: 'active' });
+    });
+
+    it('completes an interrupted target with the reply of its continuation', async () => {
+      expect(
+        await interruptedTarget({
+          claimed: false,
+          status: 'canceled',
+          continuation: { status: 'handled', reply: 'finished after restart' },
+        })
+      ).toMatchObject({
+        state: 'finished',
+        completion: {
+          value: {
+            items: [{ status: 'succeeded', output: { text: 'finished after restart' } }],
+          },
+        },
+      });
+    });
+
+    it('still reports a cancelled target that was not continued', async () => {
+      expect(await interruptedTarget({ claimed: false, status: 'canceled' })).toMatchObject({
+        state: 'finished',
+        completion: { value: { items: [{ status: 'cancelled' }] } },
+      });
+    });
+
     it('completes a steered-away target with the successor final reply', async () => {
       expect(await steerHandoff({ status: 'handled' }, true)).toMatchObject({
         state: 'finished',
