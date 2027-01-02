@@ -429,6 +429,61 @@ impl TonboHoldManager {
     }
 
     #[cfg(test)]
+    pub(crate) fn is_quiescent(&self) -> bool {
+        if !self.inner.is_enabled || self.inner.worker_started.lock().is_none() {
+            return true;
+        }
+        let target = self.inner.state.lock().target_epoch;
+        *self.inner.quiescent_tx.borrow() >= target
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_for_idle_window(&self) {
+        let mut settled = self.inner.quiescent_tx.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let epoch = *settled.borrow_and_update();
+                {
+                    let state = self.inner.state.lock();
+                    if epoch == state.target_epoch
+                        && matches!(state.hold_state, HoldState::HoldingIdleWindow { .. })
+                    {
+                        return;
+                    }
+                }
+                settled.changed().await.expect("hold worker stopped");
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "work did not release into the idle window; snap={}",
+                self.debug_snapshot()
+            )
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_snapshot(&self) -> String {
+        let now_ms = self.inner.clock.now_monotonic_ms().as_u64();
+        let guard = self.inner.state.lock();
+        let mut active: Vec<&String> = guard.active_work_ids.iter().collect();
+        active.sort();
+        let quiescent = *self.inner.quiescent_tx.borrow();
+        let wait_gen = *self.inner.wait_gen_tx.borrow();
+        format!(
+            "now_ms={now_ms} hold_state={:?} remote_hold={:?} active_work_ids={active:?} next_renew_at_ms={:?} reconcile_needed={} force_renew={} in_flight_http={} target_epoch={} quiescent={quiescent} wait_gen={wait_gen}",
+            guard.hold_state,
+            guard.remote_hold,
+            guard.next_renew_at_ms,
+            guard.reconcile_needed,
+            guard.force_renew,
+            guard.in_flight_http,
+            guard.target_epoch,
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) async fn wait_until_next_wait(&self, prev_gen: u64) {
         if !self.inner.is_enabled || self.inner.worker_started.lock().is_none() {
             return;
@@ -690,6 +745,11 @@ impl SharedInner {
                         self.sleep_driver.sleep_ms(remaining)
                     });
                     if !wake_rx.has_changed().unwrap_or(false) {
+                        // Publish wait_gen before quiescent so flush() guarantees the
+                        // worker has already incremented wait_gen for this wait cycle;
+                        // otherwise advance_by() can read a stale prev_gen and unblock
+                        // early before this iteration's timer fires.
+                        self.wait_gen_tx.send_modify(|g| *g = g.wrapping_add(1));
                         self.quiescent_tx.send_if_modified(|q| {
                             if *q < epoch {
                                 *q = epoch;
@@ -698,7 +758,6 @@ impl SharedInner {
                                 false
                             }
                         });
-                        self.wait_gen_tx.send_modify(|g| *g = g.wrapping_add(1));
                     }
                     match sleep_fut {
                         Some(sleep) => {
@@ -870,6 +929,10 @@ pub(crate) mod test_support {
                     earliest_idx.map(|idx| guard.remove(idx))
                 };
                 let Some(mut waiter) = next else {
+                    if !manager.is_quiescent() {
+                        manager.flush().await;
+                        continue;
+                    }
                     self.now_ms.store(target_ms, Ordering::SeqCst);
                     return;
                 };

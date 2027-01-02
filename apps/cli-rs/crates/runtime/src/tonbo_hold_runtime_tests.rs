@@ -435,23 +435,7 @@ async fn wait_for_permission_reply_count(state: &ControlledAcpState, count: usiz
 // Live status can become idle before InFlightTurnGuard drops. Wait for
 // the hold worker to arm the idle timer before advancing its fake clock.
 async fn wait_for_idle_window(hold: &TonboHoldManager) {
-    let mut settled = hold.inner.quiescent_tx.subscribe();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let epoch = *settled.borrow_and_update();
-            {
-                let state = hold.inner.state.lock();
-                if epoch == state.target_epoch
-                    && matches!(state.hold_state, super::HoldState::HoldingIdleWindow { .. })
-                {
-                    return;
-                }
-            }
-            settled.changed().await.expect("hold worker stopped");
-        }
-    })
-    .await
-    .expect("work did not release into the idle window");
+    hold.wait_for_idle_window().await;
 }
 
 async fn wait_for_live_state(
@@ -661,7 +645,14 @@ async fn real_loro_session_turn_and_permission_wait_releases_and_reacquires_hold
     timers.advance_by(&hold, 1_000).await;
     assert_eq!(
         server.snapshot().last().map(|r| r.method.as_str()),
-        Some("DELETE")
+        Some("DELETE"),
+        "expected DELETE after late-update idle window expired; snap={} requests={:?}",
+        hold.debug_snapshot(),
+        server
+            .snapshot()
+            .iter()
+            .map(|r| r.method.as_str())
+            .collect::<Vec<_>>(),
     );
 
     runtime.shutdown().await;
@@ -827,7 +818,14 @@ async fn session_actor_concurrent_managed_run_holds_until_both_finish() {
     timers.advance_by(&hold, 1_000).await;
     assert_eq!(
         server.snapshot().last().map(|r| r.method.as_str()),
-        Some("DELETE")
+        Some("DELETE"),
+        "expected DELETE after late-update idle window expired; snap={} requests={:?}",
+        hold.debug_snapshot(),
+        server
+            .snapshot()
+            .iter()
+            .map(|r| r.method.as_str())
+            .collect::<Vec<_>>(),
     );
 
     scope.shutdown(Duration::from_secs(2)).await;
@@ -1075,7 +1073,14 @@ async fn loro_session_keeps_hold_across_post_turn_native_work_and_reacquires_on_
     timers.advance_by(&hold, 1_000).await;
     assert_eq!(
         server.snapshot().last().map(|r| r.method.as_str()),
-        Some("DELETE")
+        Some("DELETE"),
+        "expected DELETE after late-update idle window expired; snap={} requests={:?}",
+        hold.debug_snapshot(),
+        server
+            .snapshot()
+            .iter()
+            .map(|r| r.method.as_str())
+            .collect::<Vec<_>>(),
     );
 
     // Resuming native running work immediately re-acquires PUT, then finishing sleeps cleanly.
@@ -1105,7 +1110,14 @@ async fn loro_session_keeps_hold_across_post_turn_native_work_and_reacquires_on_
     timers.advance_by(&hold, 1_000).await;
     assert_eq!(
         server.snapshot().last().map(|r| r.method.as_str()),
-        Some("DELETE")
+        Some("DELETE"),
+        "expected DELETE after late-update idle window expired; snap={} requests={:?}",
+        hold.debug_snapshot(),
+        server
+            .snapshot()
+            .iter()
+            .map(|r| r.method.as_str())
+            .collect::<Vec<_>>(),
     );
 
     // --- Part 2: Late ACP update after turn finished re-activates hold ---
@@ -1158,7 +1170,14 @@ async fn loro_session_keeps_hold_across_post_turn_native_work_and_reacquires_on_
     timers.advance_by(&hold, 1_000).await;
     assert_eq!(
         server.snapshot().last().map(|r| r.method.as_str()),
-        Some("DELETE")
+        Some("DELETE"),
+        "expected DELETE after late-update idle window expired; snap={} requests={:?}",
+        hold.debug_snapshot(),
+        server
+            .snapshot()
+            .iter()
+            .map(|r| r.method.as_str())
+            .collect::<Vec<_>>(),
     );
 
     // --- Part 3: Late ToolCallDetail restores working state, and an early-failing next turn
@@ -1185,6 +1204,9 @@ async fn loro_session_keeps_hold_across_post_turn_native_work_and_reacquires_on_
     );
 
     // Dispatch a follow-up turn referencing a missing agent config -> execute_turn fails early.
+    let runner = runtime.loro_runner.as_ref().unwrap();
+    let late_slot = runner.slot_for(&ws, &sid_late.0);
+    let mut late_draining = late_slot.lock().drain_active_tx.subscribe();
     let mut bad_turn = make_turn("turn-late-bad-cfg");
     bad_turn.agent_config_id = Some("deleted-cfg-missing".to_string());
     assert_eq!(
@@ -1193,8 +1215,20 @@ async fn loro_session_keeps_hold_across_post_turn_native_work_and_reacquires_on_
             .expect("dispatch bad-cfg turn"),
         "accepted"
     );
-    // Allow the early-failing turn to run and reconcile_post_turn_idle_pump to restore the idle pump.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Wait for the early-failing turn's drain to finish and reconcile_post_turn_idle_pump to restore the idle pump.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let active = *late_draining.borrow_and_update();
+            let pending = runner.has_rpc_pending_turn(&ws.0, &sid_late.0);
+            let pump_alive = late_slot.lock().idle_pump.is_some();
+            if !active && !pending && pump_alive {
+                return;
+            }
+            late_draining.changed().await.expect("drain signal");
+        }
+    })
+    .await
+    .expect("early-failing turn did not settle with restored idle pump");
     // Advance past the 30s late-activity window: the restored idle pump must expire it and release the hold.
     timers.advance_by(&hold, 30_000).await;
     wait_for_live_state(&runtime, &caller, &ws, &sid_late, "idle").await;

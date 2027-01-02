@@ -969,8 +969,19 @@ async fn real_worker_full_lifecycle_local_http_ws_teammate_stop_tunnel_recovery_
         )
         .expect("endpoint release");
     assert_eq!(released["success"], true);
+    hold.wait_for_idle_window().await;
     timers.advance_by(&hold, 180_000).await;
-    assert_eq!(hold_server.snapshot().last().unwrap().method, "DELETE");
+    assert_eq!(
+        hold_server.snapshot().last().unwrap().method,
+        "DELETE",
+        "expected DELETE after preview endpoint release; snap={} requests={:?}",
+        hold.debug_snapshot(),
+        hold_server
+            .snapshot()
+            .iter()
+            .map(|r| r.method.as_str())
+            .collect::<Vec<_>>(),
+    );
 
     // 2. Partial failure recovery: unseeded cloudflared + 503 runtime server fails cleanly without leaking Tonbo hold.
     let teammate_ok = VerifiedPrincipal::ConnectedMember {
@@ -1027,7 +1038,17 @@ async fn real_worker_full_lifecycle_local_http_ws_teammate_stop_tunnel_recovery_
         "failed"
     );
     timers.advance_by(&hold, 180_000).await;
-    assert_eq!(hold_server.snapshot().last().unwrap().method, "DELETE");
+    assert_eq!(
+        hold_server.snapshot().last().unwrap().method,
+        "DELETE",
+        "expected DELETE after preview endpoint release; snap={} requests={:?}",
+        hold.debug_snapshot(),
+        hold_server
+            .snapshot()
+            .iter()
+            .map(|r| r.method.as_str())
+            .collect::<Vec<_>>(),
+    );
 
     // 3. Seed isolated mock cloudflared, create tunnel as cloud teammate, proxy HTTP + WS through local tunnel.
     seed_mock_cloudflared_binary(&data_dir, &cert_path, &key_path, &cf_state_path);
@@ -1114,7 +1135,17 @@ async fn real_worker_full_lifecycle_local_http_ws_teammate_stop_tunnel_recovery_
     }
     assert!(saw_failed, "tunnel crash must mark Loro preview failed");
     timers.advance_by(&hold, 180_000).await;
-    assert_eq!(hold_server.snapshot().last().unwrap().method, "DELETE");
+    assert_eq!(
+        hold_server.snapshot().last().unwrap().method,
+        "DELETE",
+        "expected DELETE after preview endpoint release; snap={} requests={:?}",
+        hold.debug_snapshot(),
+        hold_server
+            .snapshot()
+            .iter()
+            .map(|r| r.method.as_str())
+            .collect::<Vec<_>>(),
+    );
 
     let recovered = runtime
         .request_preview(
