@@ -258,7 +258,7 @@ export const parts = stylex.create({
   },
   noticeSticky: {
     position: 'sticky',
-    top: '0px',
+    top: '12px',
     zIndex: 3,
     boxShadow: `${hx.float}, inset 0 0 0 1px color-mix(in oklab, ${hx.err} 28%, ${hx.lineSoft})`,
   },
