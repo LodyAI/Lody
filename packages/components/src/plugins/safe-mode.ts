@@ -5,3 +5,6 @@ let active = requested();
 export function pluginSafeMode(): boolean {
   return (active ||= requested());
 }
+export function resetPluginSafeModeForTests(): void {
+  active = false;
+}
