@@ -3,7 +3,7 @@
 Status: implemented
 Translation: current
 
-[中文](2027-01-02-builtin-omp.zh.md)
+[中文](2027-01-02-builtin-omp.zh.md) · [Lody #5701](https://github.com/LodyAI/Lody/pull/5701) · [Pinned adapter](https://github.com/LodyAI/acp-extension-omp/tree/aa4e4e779262c13cda11a421bdbc9d5326bee71b)
 
 ## Abstract
 
@@ -21,4 +21,4 @@ The [workspace Zod update](2026-11-21-daemon-memory-footprint.md) remains in eff
 
 ## Verification
 
-The published CLI smoke checks the adapter identity with an empty PATH. The launcher and setup tests cover missing executables and retry. The adapter's `smoke`, `contract` and `capability-probe` runners exercised the CLI bundle and decompressed Rust asset against official OMP 19.9.1 and 19.9.2 on macOS arm64 with isolated profiles and a loopback model. This leaves other platforms, external model credentials and later OMP releases unverified.
+The published CLI smoke checks the adapter’s Zod dependency and verifies its identity with an empty PATH. In the desktop, adding the Provider without OMP showed the install guide. Retry discovered the configured model after installation. The standalone Rust daemon also completed a turn and read back its history. The adapter's `smoke`, `contract` and `capability-probe` runners exercised the CLI bundle and decompressed Rust asset against official OMP 19.9.1 and 19.9.2 on macOS arm64 with isolated profiles and a loopback model. This leaves other platforms, external model credentials and later OMP releases unverified.
