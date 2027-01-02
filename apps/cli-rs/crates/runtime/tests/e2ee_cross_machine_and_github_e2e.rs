@@ -1308,7 +1308,7 @@ async fn github_workcontext_local_and_remote_session_create_and_first_execution_
         "feature-commit"
     );
 
-    // 5. Batch remote create with explicit branch="HEAD" resolves remote HEAD ("trunk") on target execution.
+    // 5. Batch remote create with omitted branch resolves remote HEAD ("trunk") on target execution.
     let mut batch_req = make_req(
         "op-gh-remote-batch",
         None,
@@ -1317,7 +1317,7 @@ async fn github_workcontext_local_and_remote_session_create_and_first_execution_
         Some(Value::Array(vec![json!({
             "machineId": "machine-remote",
             "prompt": "batch remote default branch",
-            "workContext": { "kind": "github", "repo": "Org/Repo", "branch": "HEAD" },
+            "workContext": { "kind": "github", "repo": "Org/Repo" },
             "agentConfigId": "cfg-1"
         })])),
     );
