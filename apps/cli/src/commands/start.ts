@@ -81,6 +81,7 @@ import {
   scrubLocalSupervisorCapabilityEnv,
   toRuntimeSupervisorIdentity,
 } from '@/lib/local-supervisor-control';
+import { notifyProcessPowerState } from '@/automations/wake-gate';
 import {
   acquireLocalCliHostLease,
   type LocalCliHostLease,
@@ -904,6 +905,7 @@ async function startAgentService(
     shutdown: (reason) => {
       void shutdownController.shutdown({ reason });
     },
+    onPowerState: notifyProcessPowerState,
   });
 
   triggerFatalAuthShutdown = (error) => {

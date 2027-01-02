@@ -29,6 +29,7 @@ import { resolveBotPromptReplyHeader } from '@/bot/bot-reply-context';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 import { getAliveDocMeta } from '@/lib/loro/repo-existence';
 import { reportIfWasmFault } from '@/lib/loro/wasm-runtime-health';
+import { AutomationWakeGate } from '@/automations/wake-gate';
 import { buildChildTurnWatchdogSnapshot, BotChildWatchdog } from '@/bot/bot-child-watchdog';
 import { BotInboxSweep } from '@/bot/bot-inbox-sweep';
 import type { LodyOperationCoordinator } from '@/orchestration/operation-coordinator';
@@ -65,6 +66,10 @@ interface BotRuntimeServiceDeps {
  */
 export class BotRuntimeService {
   private readonly deps: BotRuntimeServiceDeps;
+  private readonly wakeGate = new AutomationWakeGate({
+    wallNow: getServerNow,
+    followProcessPowerState: true,
+  });
   private readonly childWatchdog: BotChildWatchdog;
   private inboxSweep?: BotInboxSweep;
   private triggerService?: BotTriggerService;
@@ -80,6 +85,7 @@ export class BotRuntimeService {
         userId: deps.userId,
         manager: deps.workspaceDocument,
         logger: deps.logger,
+        wakeGate: this.wakeGate,
         enqueueSessionCheck: deps.enqueueSessionCheck,
       });
     }
@@ -161,6 +167,7 @@ export class BotRuntimeService {
   }
 
   async stop(): Promise<void> {
+    this.wakeGate.dispose();
     await Promise.all([this.childWatchdog.stop(), this.inboxSweep?.stop()]);
   }
 

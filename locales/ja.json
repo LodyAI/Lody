@@ -11257,5 +11257,15 @@
   "bot.handover.failedToast": "セッションを Bot に引き継げませんでした。",
   "settings.bot.childPermissionsLabel": "子タスクの権限",
   "settings.bot.childPermissionsBypass": "自動許可",
-  "settings.bot.childPermissionsAsk": "毎回確認"
+  "settings.bot.childPermissionsAsk": "毎回確認",
+  "bot.triggers.preflight.add": "プリフライトチェックを追加",
+  "bot.triggers.preflight.title": "プリフライトチェック",
+  "bot.triggers.preflight.runtime": "ランタイム",
+  "bot.triggers.preflight.remove": "ステップを削除",
+  "bot.triggers.preflight.scriptLabel": "スクリプト",
+  "bot.triggers.preflight.timeout": "タイムアウト（秒）",
+  "bot.triggers.preflight.cwd": "作業ディレクトリ",
+  "bot.triggers.preflight.invalid": "保存する前にプリフライトチェックを修正してください。",
+  "bot.triggers.schedule.sweepPresetTitle": "Sweep / Heartbeat",
+  "bot.triggers.schedule.sweepPresetChip": "Sweep / Heartbeat（4時間ごと）"
 }

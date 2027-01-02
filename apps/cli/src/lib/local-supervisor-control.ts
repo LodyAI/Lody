@@ -1,11 +1,13 @@
 import { z } from 'zod';
 import {
+  isLocalCliSupervisorPowerStateMessage,
   isLocalCliSupervisorShutdownMessage,
   LOCAL_CLI_SUPERVISOR_CONTRACT_VERSION,
   LODY_SUPERVISOR_CONTRACT_ENV,
   LODY_SUPERVISOR_INSTANCE_ID_ENV,
   LODY_SUPERVISOR_PID_ENV,
   LODY_SUPERVISOR_TOKEN_ENV,
+  type LocalCliSupervisorPowerState,
 } from '@lody/shared/node/local-cli-supervisor';
 import type { CliRuntimeState } from '@lody/shared';
 import type { Logger } from '@/utils/logger';
@@ -89,6 +91,7 @@ export function registerLocalSupervisorControl(options: {
   identity: LocalSupervisorIdentity | null;
   logger: Logger;
   shutdown: (reason: string) => void;
+  onPowerState?: (state: LocalCliSupervisorPowerState) => void;
   messageSource?: {
     on: (event: 'message' | 'disconnect', listener: (message?: unknown) => void) => unknown;
     off: (event: 'message' | 'disconnect', listener: (message?: unknown) => void) => unknown;
@@ -121,6 +124,11 @@ export function registerLocalSupervisorControl(options: {
     options.shutdown(reason);
   };
   const onMessage = (message: unknown) => {
+    if (isLocalCliSupervisorPowerStateMessage(message)) {
+      if (message.instanceId !== identity.instanceId || message.token !== identity.token) return;
+      options.onPowerState?.(message.state);
+      return;
+    }
     if (!isLocalCliSupervisorShutdownMessage(message)) return;
     if (message.instanceId !== identity.instanceId || message.token !== identity.token) return;
     requestShutdown('Supervisor requested graceful shutdown over the private IPC channel.');

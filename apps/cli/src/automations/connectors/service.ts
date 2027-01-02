@@ -54,7 +54,9 @@ import { createSessionBackend } from '@/session/session-backend';
 import { formatErrorMessage } from '@/utils/format-error';
 import type { Logger } from '@/utils/logger';
 import { automationIdentity } from '../storage/ledger';
+import { AutomationWakeGate } from '../wake-gate';
 import { BotConnectionRuntime } from './connection-runtime';
+import { parsePreflightSeenItemsJson, runBotTriggerPreflight } from './preflight';
 import {
   LifecycleController,
   archiveSessionBestEffort,
@@ -308,6 +310,7 @@ function toTriggerDoc(
     ...(policy.deliveryTargets?.length && policy.primaryChatDelivery
       ? { primaryChatDelivery: policy.primaryChatDelivery }
       : {}),
+    ...(policy.preflight ? { preflight: policy.preflight } : {}),
     ...(includeLastCheckAt && row.last_check_at !== null ? { lastCheckAt: row.last_check_at } : {}),
     ...(row.last_triggered_at !== null ? { lastTriggeredAt: row.last_triggered_at } : {}),
     ...(row.last_error ? { lastError: row.last_error } : {}),
@@ -347,6 +350,10 @@ export interface BotTriggerServiceDeps {
   maxConcurrentContextsPerTrigger?: number;
   /** Max retained idle per-subject context sessions per trigger before archiving oldest (default 24). */
   maxIdleContextsPerTrigger?: number;
+  /** Optional desktop sleep/Power Nap wake gate. */
+  wakeGate?: AutomationWakeGate;
+  /** Optional zero-token preflight runner override for deterministic tests. */
+  runPreflight?: typeof runBotTriggerPreflight;
 }
 
 type TickSchedulerState =
@@ -371,11 +378,22 @@ export class BotTriggerService {
   private readonly triggerWorkItemRetentionLimit: number;
   private readonly maxConcurrentContextsPerTrigger: number;
   private readonly maxIdleContextsPerTrigger: number;
+  private readonly wakeGate: AutomationWakeGate;
+  private readonly ownsWakeGate: boolean;
+  private readonly runPreflight: typeof runBotTriggerPreflight;
   private tickState: TickSchedulerState = { _tag: 'idle' };
 
   constructor(private readonly deps: BotTriggerServiceDeps) {
     this.now = deps.nowMs ?? getServerNow;
     this.registry = deps.registry ?? createDefaultConnectorRegistry();
+    this.ownsWakeGate = !deps.wakeGate;
+    this.wakeGate =
+      deps.wakeGate ??
+      new AutomationWakeGate({
+        wallNow: this.now,
+        ...(deps.nowMs ? { monotonicNow: this.now } : { followProcessPowerState: true }),
+      });
+    this.runPreflight = deps.runPreflight ?? runBotTriggerPreflight;
     this.triggerContextMaxTurns = Math.max(
       1,
       Math.floor(deps.triggerContextMaxTurns ?? DEFAULT_TRIGGER_CONTEXT_MAX_TURNS)
@@ -467,6 +485,9 @@ export class BotTriggerService {
 
   dispose(): Promise<void> {
     return this.lifecycle.dispose(async () => {
+      if (this.ownsWakeGate) {
+        this.wakeGate.dispose();
+      }
       if (this.tickState._tag === 'scheduled') {
         clearTimeout(this.tickState.timer);
       }
@@ -1328,6 +1349,10 @@ export class BotTriggerService {
     this.tickState = { _tag: 'scheduled', timer, targetAt };
   }
 
+  getWakeGate(): AutomationWakeGate {
+    return this.wakeGate;
+  }
+
   async runPass(): Promise<void> {
     if (this.lifecycle.isDisposingOrDisposed) return;
     if (this.tickState._tag === 'running') {
@@ -1342,9 +1367,15 @@ export class BotTriggerService {
       dirty: false,
     };
     this.tickState = runState;
+    let deferredWakeDelayMs: number | undefined;
     await this.lifecycle.track(
       (async () => {
         try {
+          const gate = this.wakeGate.evaluate(this.now());
+          if (!gate.allowed) {
+            deferredWakeDelayMs = gate.retryAfterMs;
+            return;
+          }
           for (let pass = 0; pass < 2; pass += 1) {
             runState.dirty = false;
             const now = this.now();
@@ -1392,7 +1423,7 @@ export class BotTriggerService {
             this.tickState = { _tag: 'idle' };
           }
           if (this.lifecycle.isRunning) {
-            this.scheduleNextTick(remainingDirty ? 250 : undefined);
+            this.scheduleNextTick(deferredWakeDelayMs ?? (remainingDirty ? 250 : undefined));
           }
         }
       })()
@@ -1788,8 +1819,53 @@ export class BotTriggerService {
     const runtime = getTriggerPlugin(this.registry, pluginId);
     const ephemeral = Boolean(runtime?.ephemeralContext);
 
+    let effectivePending: readonly NormalizedTriggerEvent[] = pending;
+    if (policy.preflight) {
+      const preflightNow = this.now();
+      const prevRow = this.connection.raw
+        .prepare(
+          `SELECT state_json, seen_items_json FROM bot_trigger_preflight_state WHERE trigger_id = ?`
+        )
+        .get(row.id) as { state_json: string; seen_items_json: string } | undefined;
+      const pf = await this.runPreflight({
+        triggerId: row.id,
+        preflight: policy.preflight,
+        events: pending,
+        prevStateJson: prevRow?.state_json ?? '{}',
+        prevSeenItems: parsePreflightSeenItemsJson(prevRow?.seen_items_json),
+        now: preflightNow,
+      });
+      this.connection.withImmediate(() => {
+        this.connection.raw
+          .prepare(
+            `INSERT INTO bot_trigger_preflight_state (trigger_id, state_json, seen_items_json, updated_at)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(trigger_id) DO UPDATE SET
+               state_json = excluded.state_json,
+               seen_items_json = excluded.seen_items_json,
+               updated_at = excluded.updated_at`
+          )
+          .run(row.id, pf.nextStateJson, JSON.stringify(pf.nextSeenItems), preflightNow);
+      });
+      if (!pf.shouldRun) {
+        this.connection.withImmediate(() => {
+          this.connection.raw
+            .prepare(
+              `UPDATE bot_triggers
+               SET pending_events_json = '[]', coalesce_due_at = 0, last_error = ?, updated_at = ?
+               WHERE id = ?`
+            )
+            .run(pf.error ? pf.error.slice(0, 500) : null, preflightNow, row.id);
+        });
+        return;
+      }
+      if (pf.events) {
+        effectivePending = pf.events;
+      }
+    }
+
     const groupedBySubject = new Map<string, NormalizedTriggerEvent[]>();
-    for (const ev of pending) {
+    for (const ev of effectivePending) {
       const subjectKey = ev.subjectKey?.trim() || DEFAULT_SUBJECT_KEY;
       const list = groupedBySubject.get(subjectKey);
       if (list) list.push(ev);

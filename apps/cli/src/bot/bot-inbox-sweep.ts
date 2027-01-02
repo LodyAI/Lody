@@ -18,6 +18,7 @@ import {
   type MachineId,
   type WorkspaceId,
 } from '@lody/shared';
+import { AutomationWakeGate } from '@/automations/wake-gate';
 import { listAliveSessionMetas } from '@/lib/command-runtime';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 import { getAliveDocMeta } from '@/lib/loro/repo-existence';
@@ -43,6 +44,7 @@ export interface BotInboxSweepDeps {
   readonly logger: Logger;
   readonly now?: () => number;
   readonly intervalMs?: number;
+  readonly wakeGate?: AutomationWakeGate;
   readonly enqueueSessionCheck?: (sessionId: SessionId) => void;
 }
 
@@ -69,6 +71,7 @@ export class BotInboxSweep {
   private readonly deps: BotInboxSweepDeps;
   private readonly now: () => number;
   private readonly intervalMs: number;
+  private readonly wakeGate?: AutomationWakeGate;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private active: Promise<BotInboxSweepResult> | null = null;
   private disposed = false;
@@ -77,6 +80,7 @@ export class BotInboxSweep {
     this.deps = deps;
     this.now = deps.now ?? getServerNow;
     this.intervalMs = deps.intervalMs ?? 60_000;
+    this.wakeGate = deps.wakeGate;
   }
 
   start(): void {
@@ -93,17 +97,22 @@ export class BotInboxSweep {
     if (this.active) await this.active.catch(() => undefined);
   }
 
-  private schedule(): void {
+  private schedule(delayMs: number = this.intervalMs): void {
     if (this.disposed) return;
     this.timer = setTimeout(() => {
       this.timer = null;
       if (this.disposed) return;
+      const gate = this.wakeGate?.evaluate(this.now());
+      if (gate && !gate.allowed) {
+        this.schedule(gate.retryAfterMs);
+        return;
+      }
       void this.scanOnce()
         .catch((error) =>
           this.deps.logger.debug(`[bot-inbox-sweep] scan failed: ${formatErrorMessage(error)}`)
         )
         .finally(() => this.schedule());
-    }, this.intervalMs);
+    }, delayMs);
     this.timer.unref?.();
   }
 
