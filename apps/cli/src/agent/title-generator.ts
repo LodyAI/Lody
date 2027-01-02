@@ -19,6 +19,7 @@ import {
   computeTitleGenerationDefaults,
   redactSensitiveTokens,
   sanitizeLodyInternalInstructions,
+  stripAssistantDirectives,
 } from '@lody/shared';
 import type { Logger } from '@/utils/logger';
 import type { TerminalManager } from '@/session/terminal-manager';
@@ -93,7 +94,8 @@ const extractTitleHistoryTurnText = (entry: SessionHistoryInput): string | null 
     return null;
   }
   const combined = parts.join('\n').trim();
-  const withoutThinking = entry.role === 'assistant' ? stripThinkingBlocks(combined) : combined;
+  const withoutThinking =
+    entry.role === 'assistant' ? stripThinkingBlocks(stripAssistantDirectives(combined)) : combined;
   const sanitized = redactSensitiveTokens(sanitizeLodyInternalInstructions(withoutThinking))
     .replace(/\r\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
@@ -341,7 +343,9 @@ export const sanitizeGeneratedTitle = (candidate?: string | null): string | null
   if (!candidate) {
     return null;
   }
-  const withoutInternalInstructions = sanitizeLodyInternalInstructions(candidate);
+  const withoutInternalInstructions = stripAssistantDirectives(
+    sanitizeLodyInternalInstructions(candidate)
+  );
   if (
     !withoutInternalInstructions ||
     looksLikeProviderControlPayload(withoutInternalInstructions)

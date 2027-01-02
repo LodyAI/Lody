@@ -13,6 +13,7 @@ import {
   normalizePermissionModeId,
   readToolImageReference,
   readMessageAuthor,
+  stripAssistantDirectives,
   type AgentSwitchedMeta,
   type BotProfile,
   type SessionLocalAttachment,
@@ -2712,7 +2713,7 @@ const shouldRenderAssistantFooter = ({
   if (message.finished !== true) return false;
   const visibleContentItems = renderEntries.map((entry) => entry.content);
   return (
-    hasCopyableProse(visibleContentItems) ||
+    hasCopyableProse(visibleContentItems, { stripDirectives: true }) ||
     fileDiffs.length > 0 ||
     hasAssistantTurnConfigInfo(message) ||
     (typeof message.endedAt === 'number' && Number.isFinite(message.endedAt)) ||
@@ -8734,15 +8735,18 @@ export const SubagentRunHistory = ({
       renderActivityHeader={(props) => <ActivityGroupHeader {...props} />}
       renderItem={(item, streaming) => {
         switch (item.type) {
-          case 'text':
+          case 'text': {
+            const text = stripAssistantDirectives(item.text);
+            if (!text.trim()) return null;
             return (
               <MarkdownBlock
-                text={item.text}
+                text={text}
                 size={fontSize}
                 isStreaming={streaming}
                 onFilePathClick={onFilePathClick}
               />
             );
+          }
           case 'thought':
             return (
               <ActivityProcessStep>
@@ -9118,7 +9122,10 @@ export const AssistantTurnFooter = ({
   const mobileActionsRevealed = useMobileMessageActionsRevealed(message.id);
   const [didCopy, setDidCopy] = useState(false);
   const ownerWindow = usePopupWindow()?.ownerWindow;
-  const hasCopyableText = useMemo(() => hasCopyableProse(message.items), [message.items]);
+  const hasCopyableText = useMemo(
+    () => hasCopyableProse(message.items, { stripDirectives: true }),
+    [message.items]
+  );
   const copyWorkspaceId = useSessionCopyWorkspaceId();
   const fileDiffs = fileDiffOverride ?? message.fileDiff ?? EMPTY_EDITED_FILE_ENTRIES;
   const durationUnitLabels = getDurationUnitLabels(t);
@@ -9160,11 +9167,12 @@ export const AssistantTurnFooter = ({
     if (!hasCopyableText) return;
     const items = buildAssistantMessageRenderItems(message.items).map((entry) => entry.content);
     const normalize = (value: string) => normalizeSessionLinksForExport(value, copyWorkspaceId);
-    const immediate = () => normalize(getTextContentFromMessageItems(items));
+    const immediate = () =>
+      normalize(getTextContentFromMessageItems(items, { stripDirectives: true }));
     const ok =
       message.items.length > 128 || displayRevision(message.items)
         ? await writePreparedTextToClipboard(
-            () => collectReplyText(items).then(normalize),
+            () => collectReplyText(items, { stripDirectives: true }).then(normalize),
             immediate,
             ownerWindow
           )
@@ -10257,7 +10265,7 @@ const renderAssistantContent = (
           turnId={messageId}
           sessionId={sessionId}
           ordinal={options?.ordinal ?? 0}
-          text={content.text}
+          text={stripAssistantDirectives(content.text)}
           size={conversationFontSize}
           isStreaming={options?.isStreaming}
           onFilePathClick={options?.onFilePathClick}

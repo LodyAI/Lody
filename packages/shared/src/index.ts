@@ -154,6 +154,7 @@ export {
 export * from './acp-config-option-sensitivity';
 export * from './session-bootstrap';
 export * from './goal';
+export * from './assistant-directives';
 export * from './comment-reference-format';
 export * from './session-comment-types';
 export * from './preview-comment-types';

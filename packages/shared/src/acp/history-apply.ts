@@ -3,6 +3,7 @@ import type { MessageContent, ModelInfo, SubagentRunItem } from '../ai';
 import { isLodySubagentEvent, type LodySubagentEvent } from 'acp-extension-core';
 import type { SessionHistoryInput, SessionPlanEntry } from '../schema';
 import type { AgentHistoryTargets } from '../history-agent-window';
+import { stripAssistantDirectives } from '../assistant-directives';
 import { sanitizeLodyInternalInstructions } from '../goal';
 import { Immer, enablePatches, type Patch } from 'immer';
 import {
@@ -711,14 +712,19 @@ const compactToolCallContentForHistory = (
   return dedupeAdjacentToolCallContent(compacted);
 };
 
+const sanitizeAssistantText = (text: string): string =>
+  stripAssistantDirectives(sanitizeLodyInternalInstructions(text));
+
 const compactAdjacentTextAndThought = (items: MessageContent[]): MessageContent[] => {
   if (items.length === 0) return items;
   const compacted: MessageContent[] = [];
   for (const item of items) {
     const nextItem =
-      item.type === 'text' || item.type === 'thought'
-        ? ({ ...item, text: sanitizeLodyInternalInstructions(item.text) } as MessageContent)
-        : item;
+      item.type === 'text'
+        ? ({ ...item, text: sanitizeAssistantText(item.text) } as MessageContent)
+        : item.type === 'thought'
+          ? ({ ...item, text: sanitizeLodyInternalInstructions(item.text) } as MessageContent)
+          : item;
     if (
       (nextItem.type === 'text' && !nextItem.text) ||
       (nextItem.type === 'thought' && !nextItem.text.trim())
@@ -737,7 +743,10 @@ const compactAdjacentTextAndThought = (items: MessageContent[]): MessageContent[
     ) {
       const existing = last as Extract<MessageContent, { type: 'text' | 'thought' }>;
       const next = nextItem as Extract<MessageContent, { type: 'text' | 'thought' }>;
-      const text = sanitizeLodyInternalInstructions(existing.text + next.text);
+      const text =
+        nextItem.type === 'text'
+          ? sanitizeAssistantText(existing.text + next.text)
+          : sanitizeLodyInternalInstructions(existing.text + next.text);
       if (nextItem.type === 'thought' ? text.trim() : text) {
         compacted[compacted.length - 1] = { ...existing, text };
       } else {
@@ -1703,15 +1712,22 @@ class NotificationOnHistoryApplier {
             last.nativeTurnId === identity.nativeTurnId &&
             last.messageId === identity.messageId &&
             (last.type !== 'text' || last.messagePhase === messagePhase)
-          )
-            run.items[run.items.length - 1] = { ...last, text: last.text + update.content.text };
-          else if (type !== 'thought' || update.content.text.trim().length > 0)
-            run.items.push({
-              type,
-              text: update.content.text,
-              ...identity,
-              ...(messagePhase ? { messagePhase } : {}),
-            });
+          ) {
+            const combined = last.text + update.content.text;
+            const text = type === 'text' ? sanitizeAssistantText(combined) : combined;
+            if (text) run.items[run.items.length - 1] = { ...last, text };
+            else run.items.pop();
+          } else {
+            const text =
+              type === 'text' ? sanitizeAssistantText(update.content.text) : update.content.text;
+            if (type === 'thought' ? text.trim().length > 0 : text.length > 0)
+              run.items.push({
+                type,
+                text,
+                ...identity,
+                ...(messagePhase ? { messagePhase } : {}),
+              });
+          }
         }
       } else {
         const index = run.items.findIndex(
@@ -1902,7 +1918,7 @@ class NotificationOnHistoryApplier {
   private applyMessageContent(message: MessageContent, replaceContent = false) {
     switch (message.type) {
       case 'text': {
-        const text = sanitizeLodyInternalInstructions(message.text);
+        const text = sanitizeAssistantText(message.text);
         if (!text) return;
         const entryIndex = this.ensureActiveAssistantEntry();
         this.appendOrMergeAdjacentText(entryIndex, 'text', text, message.messagePhase);
@@ -2484,7 +2500,7 @@ export const applyMessageContentsBatch = (
   for (const message of messages) {
     switch (message.type) {
       case 'text': {
-        const text = sanitizeLodyInternalInstructions(message.text);
+        const text = sanitizeAssistantText(message.text);
         if (!text) break;
         const entryIndex = ensureActiveAssistantEntry();
         appendOrMergeAdjacentText(entryIndex, 'text', text, message.messagePhase);
