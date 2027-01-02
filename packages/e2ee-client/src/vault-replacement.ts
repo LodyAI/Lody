@@ -117,9 +117,12 @@ export const readVaultMethods = (input: {
         hasPasskey: summary.hasPasskey,
       };
     }
-    const hasPassword =
+    const hasPasswordWrap =
       firstWraps.length > 0 ||
       (yield* readLatestPasswordWraps(input.store, input.vaultId, remoteRevision, 1, 8)).length > 0;
+    // A password unlocks only a wrap the index lists. One without an index is a creation that
+    // stopped halfway: no password opens it, and only replacing the vault helps.
+    const hasPassword = hasPasswordWrap && remoteIndex !== null;
     if (input.isReplacing) {
       if (!hasFile && remoteIndex === null) {
         return { hasFile: false, hasPassword: false, hasPasskey: false };
@@ -131,7 +134,8 @@ export const readVaultMethods = (input: {
     return {
       hasFile,
       hasPassword,
-      hasPasskey: summary?.hasPasskey ?? null,
+      hasPasskey:
+        summary?.hasPasskey ?? (!hasFile && hasPasswordWrap && !hasPassword ? false : null),
     };
   });
 

@@ -1278,6 +1278,36 @@ describe('recovery vault settings actions', () => {
     }
   });
 
+  it.each(['e2ee.recovery.passwordSet', 'e2ee.recovery.passkeyAdd', 'e2ee.recovery.saveFile'])(
+    'only replaces a backup that nothing can open (%s)',
+    async (action) => {
+      const view = await mount(
+        {
+          hasVault: true,
+          replaceable: true,
+          replacing: false,
+          methods: { hasFile: false, hasPassword: false, hasPasskey: false },
+          covered: [workspace('a', { kind: 'notSet' })],
+          uncovered: [],
+        },
+        {},
+        undefined,
+        { workspaceId: 'a' }
+      );
+      try {
+        expect(view.text).not.toContain('e2ee.recovery.here.notIncluded');
+        expect(view.text).not.toContain('e2ee.recovery.methodSaved');
+        expect(view.labels).not.toContain('e2ee.recovery.backup');
+        await view.click(action);
+        for (let tick = 0; tick < 5; tick++) await act(async () => {});
+        expect(dialogButton('e2ee.recovery.switchReplaceSubmit')).toBeDefined();
+        expect(document.querySelector('[data-testid="e2ee-recovery-choice-add"]')).toBeNull();
+      } finally {
+        view.done();
+      }
+    }
+  );
+
   it('backs up This workspace inside the passkey creation when the host can, with no separate setup prompt', async () => {
     let planState: RecoveryPlan = {
       hasVault: false,

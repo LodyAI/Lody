@@ -775,6 +775,9 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
   const preferredUnlock = preferredRecoveryUnlock(methods, passkey);
   const canUnlockOnDevice =
     !methods || methods.hasFile || methods.hasPassword || (passkey && methods.hasPasskey !== false);
+  // Its creation stopped before any way to open it was saved.
+  const nothingOpensBackup =
+    methods !== undefined && !hasFile && !hasPassword && hasPasskey === false;
   const passkeyOnlyUnavailable =
     mode === 'ready' && passkeyKnown && !canUnlockOnDevice && methods?.hasPasskey !== false;
 
@@ -1633,7 +1636,7 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
       variant: 'secondary',
       onClick: () => {
         if (!activePasskey && replacement) {
-          openSwitchAdd('passkey');
+          openSwitchAdd('passkey', canUnlockOnDevice ? undefined : { replaceOnly: true });
           return;
         }
         openPasskeyAdd();
@@ -1923,7 +1926,7 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
                   : // The ways below can already open the backup; say that this workspace is
                     // what is missing, so a saved passkey does not read as "backed up".
                     t(
-                      mode === 'ready' && here.state === 'missing'
+                      mode === 'ready' && here.state === 'missing' && !nothingOpensBackup
                         ? 'e2ee.recovery.here.notIncluded'
                         : 'e2ee.recovery.here.help'
                     )}
