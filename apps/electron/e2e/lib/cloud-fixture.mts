@@ -537,6 +537,229 @@ export async function killElectronHard(app: ElectronApplication): Promise<void> 
   await exited
 }
 
+export interface ViewportScrollMetrics {
+  scrollTop: number
+  scrollHeight: number
+  clientHeight: number
+}
+
+export interface OrderedMarkerSweepResult {
+  markers: string[]
+  reachedTop: boolean
+  reachedBottom: boolean
+  stalledDirection: 'up' | 'down' | null
+  topScroll: ViewportScrollMetrics | null
+  finalScroll: ViewportScrollMetrics
+  upSteps: number
+  downSteps: number
+  stalledError?: string
+}
+
+/**
+ * Sweeps a virtualized conversation viewport from top to bottom using real wheel input
+ * and collects capture-group-1 matches of `pattern` in first-seen DOM order.
+ *
+ * Unlike a single-wait `scrollTop === prevTop` check, this helper:
+ * - detects top (`scrollTop <= 2`) and bottom (`scrollTop + clientHeight >= scrollHeight - 2`)
+ *   strictly from geometry,
+ * - accounts for older-message pagination growing `scrollHeight` while scrolling up,
+ * - waits for animation frames / metric change after each wheel event, and
+ * - reports `stalledDirection` and exact position/dimensions after `maxStallSteps` consecutive
+ *   unchanged attempts instead of silently returning a partial sweep.
+ */
+export async function collectOrderedViewportMarkers(
+  page: Page,
+  pattern: string,
+  options?: {
+    selector?: string
+    maxUpSteps?: number
+    maxDownSteps?: number
+    maxStallSteps?: number
+    settleTimeoutMs?: number
+    throwOnStall?: boolean
+  }
+): Promise<OrderedMarkerSweepResult> {
+  const selector = options?.selector ?? '[data-conversation-scroll-engine]'
+  const maxUpSteps = options?.maxUpSteps ?? 80
+  const maxDownSteps = options?.maxDownSteps ?? 120
+  const maxStallSteps = options?.maxStallSteps ?? 8
+  const settleTimeoutMs = options?.settleTimeoutMs ?? 200
+  const viewport = page.locator(selector).first()
+  const box = await viewport.boundingBox()
+  if (!box) {
+    const empty: OrderedMarkerSweepResult = {
+      markers: [],
+      reachedTop: false,
+      reachedBottom: false,
+      stalledDirection: 'up',
+      topScroll: null,
+      finalScroll: { scrollTop: 0, scrollHeight: 0, clientHeight: 0 },
+      upSteps: 0,
+      downSteps: 0,
+      stalledError: `Viewport ${selector} has no boundingBox`
+    }
+    if (options?.throwOnStall) throw new Error(empty.stalledError)
+    return empty
+  }
+
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
+
+  const readScroll = (): Promise<ViewportScrollMetrics> =>
+    viewport.evaluate((el) => ({
+      scrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight
+    }))
+
+  const waitForScrollChange = async (
+    before: ViewportScrollMetrics
+  ): Promise<ViewportScrollMetrics> => {
+    const deadline = Date.now() + settleTimeoutMs
+    let cur = await readScroll()
+    while (
+      Date.now() < deadline &&
+      cur.scrollTop === before.scrollTop &&
+      cur.scrollHeight === before.scrollHeight
+    ) {
+      await page.evaluate(
+        () =>
+          new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())))
+      )
+      cur = await readScroll()
+    }
+    return cur
+  }
+
+  // Phase 1: Scroll up to the real top (`scrollTop <= 2`), tolerating pagination growth.
+  let upSteps = 0
+  let upStalls = 0
+  let topPaginationChecks = 0
+  let reachedTop = false
+  let cur = await readScroll()
+  while (upSteps < maxUpSteps) {
+    if (cur.scrollTop <= 2) {
+      // Wait briefly in case older-message pagination expands scrollHeight right at the top.
+      const settled = await waitForScrollChange(cur)
+      if (settled.scrollTop <= 2 && settled.scrollHeight === cur.scrollHeight) {
+        cur = settled
+        reachedTop = true
+        break
+      }
+      topPaginationChecks += 1
+      if (topPaginationChecks >= maxUpSteps) {
+        cur = settled
+        break
+      }
+      cur = settled
+      upStalls = 0
+      continue
+    }
+    upSteps += 1
+    const delta = -Math.max(800, cur.clientHeight * 2)
+    await page.mouse.wheel(0, delta)
+    const next = await waitForScrollChange(cur)
+    if (next.scrollTop === cur.scrollTop && next.scrollHeight === cur.scrollHeight) {
+      upStalls += 1
+      if (upStalls >= maxStallSteps) {
+        cur = next
+        break
+      }
+    } else {
+      upStalls = 0
+    }
+    cur = next
+  }
+
+  const topScroll = { ...cur }
+  if (!reachedTop) {
+    const stalledError = `Scroll up stalled before top after ${upSteps} steps (${upStalls} consecutive unchanged): scrollTop=${cur.scrollTop}, scrollHeight=${cur.scrollHeight}, clientHeight=${cur.clientHeight}`
+    const result: OrderedMarkerSweepResult = {
+      markers: [],
+      reachedTop: false,
+      reachedBottom: false,
+      stalledDirection: 'up',
+      topScroll,
+      finalScroll: cur,
+      upSteps,
+      downSteps: 0,
+      stalledError
+    }
+    if (options?.throwOnStall) throw new Error(stalledError)
+    return result
+  }
+
+  // Phase 2: Sweep down to the real bottom (`scrollTop + clientHeight >= scrollHeight - 2`).
+  const seen: string[] = []
+  const seenSet = new Set<string>()
+  const collectMounted = async () => {
+    const found = await viewport.evaluate((el, source) => {
+      const re = new RegExp(source, 'gu')
+      return [...(el.textContent ?? '').matchAll(re)].map((m) => m[1]!)
+    }, pattern)
+    for (const marker of found) {
+      if (!seenSet.has(marker)) {
+        seenSet.add(marker)
+        seen.push(marker)
+      }
+    }
+  }
+
+  let downSteps = 0
+  let downStalls = 0
+  let reachedBottom = false
+  cur = await readScroll()
+  while (downSteps < maxDownSteps) {
+    await collectMounted()
+    if (cur.scrollTop + cur.clientHeight >= cur.scrollHeight - 2) {
+      reachedBottom = true
+      break
+    }
+    downSteps += 1
+    const delta = Math.max(250, Math.floor(cur.clientHeight * 0.6))
+    await page.mouse.wheel(0, delta)
+    const next = await waitForScrollChange(cur)
+    if (next.scrollTop === cur.scrollTop && next.scrollHeight === cur.scrollHeight) {
+      downStalls += 1
+      if (downStalls >= maxStallSteps) {
+        cur = next
+        break
+      }
+    } else {
+      downStalls = 0
+    }
+    cur = next
+  }
+  await collectMounted()
+
+  if (!reachedBottom) {
+    const stalledError = `Scroll down stalled before bottom after ${downSteps} steps (${downStalls} consecutive unchanged): scrollTop=${cur.scrollTop}, scrollHeight=${cur.scrollHeight}, clientHeight=${cur.clientHeight}, collected=${seen.length}`
+    const result: OrderedMarkerSweepResult = {
+      markers: seen,
+      reachedTop: true,
+      reachedBottom: false,
+      stalledDirection: 'down',
+      topScroll,
+      finalScroll: cur,
+      upSteps,
+      downSteps,
+      stalledError
+    }
+    if (options?.throwOnStall) throw new Error(stalledError)
+    return result
+  }
+
+  return {
+    markers: seen,
+    reachedTop: true,
+    reachedBottom: true,
+    stalledDirection: null,
+    topScroll,
+    finalScroll: cur,
+    upSteps,
+    downSteps
+  }
+}
+
 function isPidAlive(pid: number): boolean {
   try {
     process.kill(pid, 0)

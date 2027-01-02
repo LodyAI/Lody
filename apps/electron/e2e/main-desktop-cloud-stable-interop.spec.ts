@@ -18,7 +18,10 @@ import {
   resolveLocalCliHostEnv,
   selectProject as selectProjectShared
 } from './lib/host-endpoint.mts'
-import { closeDesktopApp as closeSharedDesktopApp } from './lib/cloud-fixture.mts'
+import {
+  closeDesktopApp as closeSharedDesktopApp,
+  collectOrderedViewportMarkers
+} from './lib/cloud-fixture.mts'
 
 const electronDir = resolve(__dirname, '..')
 const repoRoot = resolve(electronDir, '../..')
@@ -665,58 +668,6 @@ async function readAttachmentJsonFromViewport(
   }
 }
 
-async function collectOrderedMarkers(page: Page, pattern: string): Promise<string[]> {
-  const viewport = page.locator('[data-conversation-scroll-engine]').first()
-  const box = await viewport.boundingBox()
-  if (!box) return []
-  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
-
-  const scrollInfo = () =>
-    viewport.evaluate((el) => ({
-      scrollTop: el.scrollTop,
-      scrollHeight: el.scrollHeight,
-      clientHeight: el.clientHeight
-    }))
-
-  let prevTop = -1
-  for (let i = 0; i < 40; i += 1) {
-    const info = await scrollInfo()
-    if (info.scrollTop <= 2 || info.scrollTop === prevTop) break
-    prevTop = info.scrollTop
-    await page.mouse.wheel(0, -Math.max(800, info.clientHeight * 2))
-    await page.waitForTimeout(80)
-  }
-
-  const seen: string[] = []
-  const seenSet = new Set<string>()
-  const collectMounted = async () => {
-    const found = await viewport.evaluate((el, source) => {
-      const re = new RegExp(source, 'gu')
-      return [...(el.textContent ?? '').matchAll(re)].map((m) => m[1]!)
-    }, pattern)
-    for (const marker of found) {
-      if (!seenSet.has(marker)) {
-        seenSet.add(marker)
-        seen.push(marker)
-      }
-    }
-  }
-
-  prevTop = -1
-  for (let i = 0; i < 60; i += 1) {
-    await collectMounted()
-    const info = await scrollInfo()
-    if (info.scrollTop + info.clientHeight >= info.scrollHeight - 2 || info.scrollTop === prevTop) {
-      break
-    }
-    prevTop = info.scrollTop
-    await page.mouse.wheel(0, Math.max(250, Math.floor(info.clientHeight * 0.6)))
-    await page.waitForTimeout(80)
-  }
-  await collectMounted()
-  return seen
-}
-
 async function verifyApprovalsAndAskUser(
   page: Page,
   ctx: SelfhostContext,
@@ -1243,11 +1194,19 @@ for (const format of ['roost', 'loro'] as const) {
       await expect
         .poll(
           async () => {
-            const ordN = await collectOrderedMarkers(pageN, pattern)
-            const ordS = await collectOrderedMarkers(pageS, pattern)
+            const resN = await collectOrderedViewportMarkers(pageN, pattern)
+            const resS = await collectOrderedViewportMarkers(pageS, pattern)
+            const ordN = resN.markers
+            const ordS = resS.markers
             const missingN = expected.filter((m) => !ordN.includes(m))
             const missingS = expected.filter((m) => !ordS.includes(m))
             if (
+              resN.reachedTop &&
+              resN.reachedBottom &&
+              resS.reachedTop &&
+              resS.reachedBottom &&
+              !resN.stalledDirection &&
+              !resS.stalledDirection &&
               missingN.length === 0 &&
               missingS.length === 0 &&
               ordN.length === expected.length &&
@@ -1256,7 +1215,28 @@ for (const format of ['roost', 'loro'] as const) {
             ) {
               return 'match'
             }
-            return { nLen: ordN.length, sLen: ordS.length, missingN, missingS, ordN, ordS }
+            return {
+              n: {
+                len: ordN.length,
+                missing: missingN,
+                markers: ordN,
+                reachedTop: resN.reachedTop,
+                reachedBottom: resN.reachedBottom,
+                stalledDirection: resN.stalledDirection,
+                finalScroll: resN.finalScroll,
+                stalledError: resN.stalledError
+              },
+              s: {
+                len: ordS.length,
+                missing: missingS,
+                markers: ordS,
+                reachedTop: resS.reachedTop,
+                reachedBottom: resS.reachedBottom,
+                stalledDirection: resS.stalledDirection,
+                finalScroll: resS.finalScroll,
+                stalledError: resS.stalledError
+              }
+            }
           },
           { timeout: 60000 }
         )

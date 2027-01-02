@@ -13,7 +13,9 @@ import {
 import {
   DEFAULT_RUST_LOG_FILTER,
   closeDesktopApp as closeSharedDesktopApp,
+  collectOrderedViewportMarkers,
   createSharedAcceptanceBackend,
+  type OrderedMarkerSweepResult,
   type SharedAcceptanceBackend
 } from './lib/cloud-fixture.mts'
 import {
@@ -1100,106 +1102,91 @@ for (const format of ['roost', 'loro'] as const) {
         .toEqual([])
       // Sweep the virtualized conversation viewport from top to bottom with real wheel
       // input so the scroll engine unpins from bottom and mounts every reply row in order.
-      const collectOrderedRaceMarkers = async (page: Page): Promise<string[]> => {
-        const pattern = `Echo: \\[MARK:(dual-race-[ab]-${format}-r\\d+-[a-f0-9]+)\\]`
-        const viewport = page.locator('[data-conversation-scroll-engine]').first()
-        const box = await viewport.boundingBox()
-        if (!box) return []
-        const cx = box.x + box.width / 2
-        const cy = box.y + box.height / 2
-        await page.mouse.move(cx, cy)
-
-        const scrollInfo = () =>
-          viewport.evaluate((el) => ({
-            scrollTop: el.scrollTop,
-            scrollHeight: el.scrollHeight,
-            clientHeight: el.clientHeight
-          }))
-
-        // Scroll to the very top first to release follow-bottom pinning.
-        let prevTop = -1
-        for (let i = 0; i < 40; i += 1) {
-          const info = await scrollInfo()
-          if (info.scrollTop <= 2 || info.scrollTop === prevTop) break
-          prevTop = info.scrollTop
-          await page.mouse.wheel(0, -Math.max(800, info.clientHeight * 2))
-          await page.waitForTimeout(80)
-        }
-
-        const seen: string[] = []
-        const seenSet = new Set<string>()
-        const collectMounted = async () => {
-          const found = await viewport.evaluate((el, source) => {
-            const re = new RegExp(source, 'gu')
-            return [...(el.textContent ?? '').matchAll(re)].map((m) => m[1]!)
-          }, pattern)
-          for (const marker of found) {
-            if (!seenSet.has(marker)) {
-              seenSet.add(marker)
-              seen.push(marker)
-            }
-          }
-        }
-
-        prevTop = -1
-        for (let i = 0; i < 60; i += 1) {
-          await collectMounted()
-          const info = await scrollInfo()
-          if (
-            info.scrollTop + info.clientHeight >= info.scrollHeight - 2 ||
-            info.scrollTop === prevTop
-          ) {
-            break
-          }
-          prevTop = info.scrollTop
-          await page.mouse.wheel(0, Math.max(250, Math.floor(info.clientHeight * 0.6)))
-          await page.waitForTimeout(80)
-        }
-        await collectMounted()
-        return seen
-      }
+      // Reuse the exact sweep results that passed completeness for the order comparison
+      // instead of running a 3rd and 4th sweep.
+      const racePattern = `Echo: \\[MARK:(dual-race-[ab]-${format}-r\\d+-[a-f0-9]+)\\]`
       const expectedRaceMarkers = raceTokens.flatMap(({ tokA, tokB }) => [tokA, tokB]).sort()
+      let lastResA: OrderedMarkerSweepResult | null = null
+      let lastResB: OrderedMarkerSweepResult | null = null
+      const summarizeSweep = (res: OrderedMarkerSweepResult | null) =>
+        res
+          ? {
+              count: res.markers.length,
+              markers: res.markers,
+              reachedTop: res.reachedTop,
+              reachedBottom: res.reachedBottom,
+              stalledDirection: res.stalledDirection,
+              topScroll: res.topScroll,
+              finalScroll: res.finalScroll,
+              upSteps: res.upSteps,
+              downSteps: res.downSteps,
+              stalledError: res.stalledError
+            }
+          : null
+
       await expect
         .poll(
           async () => {
-            const ordA = await collectOrderedRaceMarkers(pageA)
-            const sortedA = [...ordA].sort()
+            lastResA = await collectOrderedViewportMarkers(pageA, racePattern)
+            const sortedA = [...lastResA.markers].sort()
             return {
+              reachedTop: lastResA.reachedTop,
+              reachedBottom: lastResA.reachedBottom,
+              stalledDirection: lastResA.stalledDirection,
+              stalledError: lastResA.stalledError ?? null,
               missing: expectedRaceMarkers.filter((m) => !sortedA.includes(m)),
               extra: sortedA.filter((m) => !expectedRaceMarkers.includes(m))
             }
           },
           { timeout: 60000 }
         )
-        .toEqual({ missing: [], extra: [] })
+        .toEqual({
+          reachedTop: true,
+          reachedBottom: true,
+          stalledDirection: null,
+          stalledError: null,
+          missing: [],
+          extra: []
+        })
       await expect
         .poll(
           async () => {
-            const ordB = await collectOrderedRaceMarkers(pageB)
-            const sortedB = [...ordB].sort()
+            lastResB = await collectOrderedViewportMarkers(pageB, racePattern)
+            const sortedB = [...lastResB.markers].sort()
             return {
+              reachedTop: lastResB.reachedTop,
+              reachedBottom: lastResB.reachedBottom,
+              stalledDirection: lastResB.stalledDirection,
+              stalledError: lastResB.stalledError ?? null,
               missing: expectedRaceMarkers.filter((m) => !sortedB.includes(m)),
               extra: sortedB.filter((m) => !expectedRaceMarkers.includes(m))
             }
           },
           { timeout: 60000 }
         )
-        .toEqual({ missing: [], extra: [] })
-      // Confirm both desktops converged to the exact same ordered sequence of replies.
-      await expect
-        .poll(
-          async () => {
-            const ordA = await collectOrderedRaceMarkers(pageA)
-            const ordB = await collectOrderedRaceMarkers(pageB)
-            return ordA.length === expectedRaceMarkers.length &&
-              ordB.length === expectedRaceMarkers.length &&
-              JSON.stringify(ordA) === JSON.stringify(ordB)
-              ? 'match'
-              : { a: ordA.length, b: ordB.length, expected: expectedRaceMarkers.length }
-          },
-          { timeout: 30000 }
-        )
-        .toBe('match')
+        .toEqual({
+          reachedTop: true,
+          reachedBottom: true,
+          stalledDirection: null,
+          stalledError: null,
+          missing: [],
+          extra: []
+        })
+      // Confirm both desktops converged to the exact same ordered sequence of replies,
+      // reusing lastResA and lastResB directly (no 3rd/4th scroll sweep).
+      expect(
+        {
+          a: summarizeSweep(lastResA),
+          b: summarizeSweep(lastResB),
+          orderMatches:
+            lastResA !== null &&
+            lastResB !== null &&
+            lastResA.markers.length === expectedRaceMarkers.length &&
+            lastResB.markers.length === expectedRaceMarkers.length &&
+            JSON.stringify(lastResA.markers) === JSON.stringify(lastResB.markers)
+        },
+        `Expected desktop A and B to converge to the same ordered sequence of ${expectedRaceMarkers.length} replies`
+      ).toMatchObject({ orderMatches: true })
 
       // Simultaneous stop from A and B on a held turn.
       const holdBarrier = join(a.tmpRoot, `dual-stop-${format}-${currentCaseRng().uuid()}`)
