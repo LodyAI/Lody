@@ -9,6 +9,7 @@ import { atom, useAtomValue } from 'jotai';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { sessionMetaAtomFamily } from '@/atoms/doc-meta';
+import { optimisticForkRegistryAtom } from '@/lib/optimistic-session-fork';
 import { parseGitHubReferenceUrl } from '@/components/ai-gui/github-reference-link';
 import { PublicBrowserSurface } from '@/components/sessions/public-browser-surface';
 import { SessionBrowserPanelView } from '@/components/sessions/session-browser-panel-view';
@@ -25,8 +26,11 @@ export function usePanelSessionMetas(sessionIds: readonly SessionId[]): SessionM
     const ids = key ? (key.split('\n') as SessionId[]) : [];
     let previous: SessionMeta[] = [];
     return atom((get) => {
+      const optimisticRegistry = get(optimisticForkRegistryAtom);
       const next = ids.flatMap((id) => {
-        const meta = get(sessionMetaAtomFamily(getSessionRoomId(id)));
+        const meta =
+          get(sessionMetaAtomFamily(getSessionRoomId(id))) ??
+          optimisticRegistry.active[id]?.optimisticMeta;
         return meta ? [meta] : [];
       });
       if (next.length === previous.length && next.every((meta, i) => meta === previous[i])) {
@@ -37,6 +41,31 @@ export function usePanelSessionMetas(sessionIds: readonly SessionId[]): SessionM
     });
   }, [key]);
   return useAtomValue(metasAtom);
+}
+
+/** Real (non-optimistic) Session IDs currently present in metadata cache for the panel. */
+export function usePanelSessionRealMetaIds(
+  sessionIds: readonly SessionId[]
+): ReadonlySet<SessionId> {
+  const key = sessionIds.join('\n');
+  const realIdsAtom = useMemo(() => {
+    const ids = key ? (key.split('\n') as SessionId[]) : [];
+    let previous = new Set<SessionId>();
+    return atom((get) => {
+      const next = new Set<SessionId>();
+      for (const id of ids) {
+        if (get(sessionMetaAtomFamily(getSessionRoomId(id)))) {
+          next.add(id);
+        }
+      }
+      if (next.size === previous.size && [...next].every((id) => previous.has(id))) {
+        return previous;
+      }
+      previous = next;
+      return next;
+    });
+  }, [key]);
+  return useAtomValue(realIdsAtom);
 }
 
 const noop = () => {};
