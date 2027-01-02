@@ -611,4 +611,333 @@ rl.on('line', (line) => {{
             valid
         );
     }
+
+    #[test]
+    fn routes_plugin_session_create_through_host_session_reservation_and_returns_receipt() {
+        use lody_engine::LoroEngineHub;
+        use lody_ports::{DataPlaneRoom, DataPlaneSyncPort, MachineId};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().join("data");
+        fs::create_dir_all(&data_dir).expect("mkdir data");
+        let (node, worker_script) = bundle_real_plugin_worker(dir.path());
+
+        let machine_id = "m-triage";
+        let ws = WorkspaceId("ws-triage-rust".to_string());
+        let hub = LoroEngineHub::in_memory(MachineId(machine_id.to_string()));
+        let cfg = json!({
+            "id": "cfg-claude",
+            "machineId": machine_id,
+            "name": "Claude",
+            "cliType": "builtin",
+            "agentType": "claude",
+            "env": {},
+        });
+        hub.flock_put_batch(
+            &ws,
+            &DataPlaneRoom::FlockDoc {
+                flock_doc_id: format!("{}:mf:{machine_id}", ws.0),
+            },
+            &[(&["agentConfig", "cfg-claude"], &cfg)],
+        )
+        .expect("seed agentConfig");
+        let role = json!({
+            "v": 1,
+            "id": "role-triage",
+            "ownerUserId": "u-owner",
+            "visibility": "workspace",
+            "name": "Triage Reviewer",
+            "emoji": "🔎",
+            "machineId": machine_id,
+            "agentConfigId": "cfg-claude",
+            "promptPrefix": "Follow triage checklist.",
+            "runConfig": { "modeId": "plan" },
+            "revision": 2,
+        });
+        hub.flock_put_batch(
+            &ws,
+            &DataPlaneRoom::FlockDoc {
+                flock_doc_id: format!("{}:wf:workspace", ws.0),
+            },
+            &[(&["agentRole", "role-triage"], &role)],
+        )
+        .expect("seed agentRole");
+
+        let dp = Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>;
+        let mut ctx = test_ctx(&data_dir);
+        ctx.data_plane = Some(Arc::clone(&dp));
+
+        let sup = PluginWorkerSupervisor::default();
+        sup.set_worker_override_for_test(node, worker_script);
+
+        // Enable `feedback-triage` on the machine.
+        let enabled = sup
+            .call_machine_rpc(
+                &ctx,
+                &ws,
+                machine_id,
+                "u-owner",
+                true,
+                None,
+                "plugin/control",
+                &json!({ "action": "enable", "pluginId": "feedback-triage" }),
+            )
+            .expect("enable feedback-triage");
+        assert_eq!(enabled["type"], "plugin/control");
+
+        // 1. Non-owner machine-scoped reservation is rejected before creating any session.
+        let non_owner_err = sup
+            .call_machine_rpc(
+                &ctx,
+                &ws,
+                machine_id,
+                "u-member",
+                false,
+                None,
+                "plugin/session-create",
+                &json!({
+                    "pluginId": "feedback-triage",
+                    "scope": "machine",
+                    "target": { "workspaceId": ws.0, "machineId": machine_id },
+                    "input": { "requestId": "req-denied-machine", "prompt": "hi" }
+                }),
+            )
+            .expect_err("non-owner machine scope must fail");
+        assert_eq!(non_owner_err.kind, PortErrorKind::Forbidden);
+
+        // 2. Non-owner project-scoped reservation with mismatched scopeGrant is rejected.
+        let bad_grant_err = sup
+            .call_machine_rpc(
+                &ctx,
+                &ws,
+                machine_id,
+                "u-member",
+                false,
+                Some(json!({ "projectId": "proj-allowed" })),
+                "plugin/session-create",
+                &json!({
+                    "pluginId": "feedback-triage",
+                    "scope": "project",
+                    "target": {
+                        "workspaceId": ws.0,
+                        "machineId": machine_id,
+                        "projectId": "proj-other"
+                    },
+                    "input": { "requestId": "req-denied-proj", "prompt": "hi" }
+                }),
+            )
+            .expect_err("mismatched project scopeGrant must fail");
+        assert_eq!(bad_grant_err.kind, PortErrorKind::Forbidden);
+
+        // 3. Owner reservation reserves SessionMeta without dispatching an initial turn.
+        let params = json!({
+            "pluginId": "feedback-triage",
+            "scope": "machine",
+            "target": { "workspaceId": ws.0, "machineId": machine_id },
+            "input": {
+                "requestId": "req-triage-1",
+                "businessKey": "github:issue:LodyAI/lody#99",
+                "prompt": "Triage issue #99",
+                "roleId": "role-triage",
+                "skillIds": ["plugin:feedback-triage:feedback-triage"],
+                "pullRequestUrl": "https://github.com/LodyAI/lody/pull/99"
+            }
+        });
+        let created = sup
+            .call_machine_rpc(
+                &ctx,
+                &ws,
+                machine_id,
+                "u-owner",
+                true,
+                None,
+                "plugin/session-create",
+                &params,
+            )
+            .expect("plugin/session-create succeeds");
+        assert_eq!(created["type"], "plugin/session-create");
+        assert_eq!(created["userId"], "u-owner");
+        assert_eq!(created["cliType"], "builtin");
+        assert_eq!(created["agentType"], "claude");
+        assert_eq!(created["archived"], false);
+        assert_eq!(created["role"]["snapshot"]["id"], "role-triage");
+        assert_eq!(created["role"]["snapshot"]["revision"], 2);
+        assert_eq!(created["role"]["prefix"], "Follow triage checklist.");
+        assert_eq!(created["role"]["modeId"], "plan");
+        assert!(
+            created["skillPrompt"]
+                .as_str()
+                .is_some_and(|s| s.contains("plugin__feedback-triage__list_cards")),
+            "expected bundled feedback-triage skillPrompt, got: {created}"
+        );
+
+        let sid = created["sessionId"].as_str().expect("sessionId");
+        let meta = dp
+            .read_session_meta_fields_map(&ws, sid)
+            .expect("read meta")
+            .expect("reserved session meta exists");
+        assert_eq!(meta.get("userId"), Some(&json!("u-owner")));
+        assert_eq!(meta.get("machineId"), Some(&json!(machine_id)));
+        assert_eq!(meta.get("agentConfigId"), Some(&json!("cfg-claude")));
+        assert_eq!(meta.get("agentRoleId"), Some(&json!("role-triage")));
+        assert_eq!(meta.get("agentRoleRevision"), Some(&json!(2)));
+        assert_eq!(
+            meta.get("createdByPluginId"),
+            Some(&json!("feedback-triage"))
+        );
+        assert_eq!(
+            meta.get("businessKey"),
+            Some(&json!("github:issue:LodyAI/lody#99"))
+        );
+        assert_eq!(meta.get("historyBackend"), Some(&json!("loro")));
+        assert!(
+            meta.contains_key("prLink:https://github.com/lodyai/lody/pull/99"),
+            "expected canonical PR link field in meta: {meta:?}"
+        );
+        assert!(
+            !meta.contains_key("latestUserMsgId"),
+            "reservation must not dispatch an initial turn on the daemon: {meta:?}"
+        );
+        let history = dp
+            .read_loro_session_history_entries(&ws, sid)
+            .expect("read history");
+        assert!(
+            history.is_empty(),
+            "reserved session history must remain empty for client-authored plugin-create turn"
+        );
+
+        // 4. Idempotent replay returns identical sessionId.
+        let replayed = sup
+            .call_machine_rpc(
+                &ctx,
+                &ws,
+                machine_id,
+                "u-owner",
+                true,
+                None,
+                "plugin/session-create",
+                &params,
+            )
+            .expect("idempotent replay succeeds");
+        assert_eq!(replayed["sessionId"], json!(sid));
+
+        // 5. Active businessKey conflicts until archived, then re-reserves cleanly.
+        let conflict_params = json!({
+            "pluginId": "feedback-triage",
+            "scope": "machine",
+            "target": { "workspaceId": ws.0, "machineId": machine_id },
+            "input": {
+                "requestId": "req-triage-2",
+                "businessKey": "github:issue:LodyAI/lody#99",
+                "prompt": "Triage issue #99 retry"
+            }
+        });
+        let conflict_err = sup
+            .call_machine_rpc(
+                &ctx,
+                &ws,
+                machine_id,
+                "u-owner",
+                true,
+                None,
+                "plugin/session-create",
+                &conflict_params,
+            )
+            .expect_err("active businessKey must conflict");
+        assert!(
+            conflict_err.message.contains("business_key_conflict"),
+            "unexpected error: {conflict_err}"
+        );
+
+        dp.update_loro_session_meta_fields(
+            &ws,
+            sid,
+            &BTreeMap::from([("isArchived".to_string(), json!(true))]),
+        )
+        .expect("archive first session");
+
+        let re_reserved = sup
+            .call_machine_rpc(
+                &ctx,
+                &ws,
+                machine_id,
+                "u-owner",
+                true,
+                None,
+                "plugin/session-create",
+                &conflict_params,
+            )
+            .expect("archived businessKey re-reservation succeeds");
+        let sid2 = re_reserved["sessionId"].as_str().expect("sid2");
+        assert_ne!(sid2, sid);
+
+        // 6. Authorized project-scoped member reservation writes local project binding.
+        let member_created = sup
+            .call_machine_rpc(
+                &ctx,
+                &ws,
+                machine_id,
+                "u-member",
+                false,
+                Some(json!({ "projectId": "proj-shared" })),
+                "plugin/session-create",
+                &json!({
+                    "pluginId": "feedback-triage",
+                    "scope": "project",
+                    "target": {
+                        "workspaceId": ws.0,
+                        "machineId": machine_id,
+                        "projectId": "proj-shared"
+                    },
+                    "input": {
+                        "requestId": "req-member-proj-1",
+                        "prompt": "Shared project triage",
+                        "parentSession": {
+                            "workspaceId": ws.0,
+                            "machineId": machine_id,
+                            "sessionId": sid2
+                        }
+                    }
+                }),
+            )
+            .expect_err("member cannot reference non-project parent session");
+        assert_eq!(member_created.kind, PortErrorKind::Forbidden);
+
+        let member_ok = sup
+            .call_machine_rpc(
+                &ctx,
+                &ws,
+                machine_id,
+                "u-member",
+                false,
+                Some(json!({ "projectId": "proj-shared" })),
+                "plugin/session-create",
+                &json!({
+                    "pluginId": "feedback-triage",
+                    "scope": "project",
+                    "target": {
+                        "workspaceId": ws.0,
+                        "machineId": machine_id,
+                        "projectId": "proj-shared"
+                    },
+                    "input": {
+                        "requestId": "req-member-proj-2",
+                        "prompt": "Shared project triage"
+                    }
+                }),
+            )
+            .expect("authorized project-scoped member reservation succeeds");
+        let member_sid = member_ok["sessionId"].as_str().expect("member_sid");
+        let member_meta = dp
+            .read_session_meta_fields_map(&ws, member_sid)
+            .expect("read member meta")
+            .expect("member meta exists");
+        assert_eq!(member_meta.get("userId"), Some(&json!("u-member")));
+        assert_eq!(
+            member_meta.get("project"),
+            Some(&json!({ "kind": "local", "localProjectId": "proj-shared" }))
+        );
+
+        sup.shutdown();
+    }
 }

@@ -6,17 +6,19 @@
 //! `plugin-config` vault without format drift.
 
 use crate::DaemonRuntime;
+use crate::e2ee_gateway::ContinuationSourceTurn;
 use lody_ports::{
-    DataPlaneSyncPort, ManagedArtifactSource, PortError, PortErrorKind, PortResult, WorkspaceId,
+    ClockPort, DataPlaneRoom, DataPlaneSyncPort, LocalProjectId, ManagedArtifactSource, PortError,
+    PortErrorKind, PortResult, WorkspaceId, format_iso_millis,
 };
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{
-    Arc,
+    Arc, Weak,
     atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc,
 };
@@ -222,6 +224,12 @@ pub(crate) fn validate_encrypted_plugin_root(data_dir: &Path, root: &Path) -> Po
     Ok(normalized)
 }
 
+#[derive(Clone, Default)]
+struct PluginHostDeps {
+    deps: Weak<crate::DaemonDependencies>,
+    e2ee_gateway: Weak<crate::e2ee_gateway::E2eeRemoteRpcGateway>,
+}
+
 #[derive(Clone)]
 pub(crate) struct PluginLaunchContext {
     pub(crate) project_catalog_data_dir: Option<PathBuf>,
@@ -232,6 +240,10 @@ pub(crate) struct PluginLaunchContext {
 
 impl PluginLaunchContext {
     pub(crate) fn from_runtime(rt: &DaemonRuntime) -> Self {
+        rt.plugin_worker.set_host_deps(PluginHostDeps {
+            deps: Arc::downgrade(&rt.deps),
+            e2ee_gateway: Arc::downgrade(&rt.e2ee_gateway),
+        });
         Self {
             project_catalog_data_dir: rt.project_catalog_data_dir.clone(),
             artifact_source: rt.deps.artifacts.source().clone(),
@@ -250,6 +262,7 @@ impl PluginLaunchContext {
 
 struct ActiveWorker {
     owner_key: (String, PathBuf),
+    ctx: Arc<RwLock<PluginLaunchContext>>,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     child: Arc<Mutex<Option<Child>>>,
     pending: PendingMap,
@@ -332,6 +345,7 @@ pub(crate) struct PluginWorkerSupervisor {
     script_override: Mutex<Option<(PathBuf, PathBuf)>>,
     provider_revoke_hook: RwLock<Option<WorkflowProviderRevokeHook>>,
     encrypted_root_resolver: Arc<RwLock<Option<Arc<dyn EncryptedPluginRootResolver>>>>,
+    host_deps: Arc<RwLock<PluginHostDeps>>,
 }
 
 impl Drop for PluginWorkerSupervisor {
@@ -400,11 +414,565 @@ fn resolve_worker_binary_and_script(
     ))
 }
 
-fn handle_host_rpc_request(
+fn non_empty_trimmed_str(val: Option<&Value>) -> Option<&str> {
+    val.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn current_now_ms(host_deps: &PluginHostDeps) -> i64 {
+    if let Some(deps) = host_deps.deps.upgrade() {
+        return deps.clock.now_epoch_ms().as_i64();
+    }
+    crate::system_effects::SystemClock::new()
+        .now_epoch_ms()
+        .as_i64()
+}
+
+fn handle_plugin_session_status(
     dp: Option<&Arc<dyn DataPlaneSyncPort>>,
+    params: &Value,
+) -> Result<Value, String> {
+    let Some(dp) = dp else {
+        return Err("Workspace session service unavailable".to_string());
+    };
+    let workspace_id =
+        non_empty_trimmed_str(params.get("workspaceId")).ok_or("Missing workspaceId")?;
+    let session_id = non_empty_trimmed_str(params.get("sessionId")).ok_or("Missing sessionId")?;
+    let ws = WorkspaceId(workspace_id.to_owned());
+    let room_id = format!("session-{session_id}");
+    let is_deleted = dp
+        .is_meta_doc_deleted(&ws, &room_id)
+        .map_err(|e| e.message)?;
+    let fields = dp
+        .read_session_meta_fields_map(&ws, session_id)
+        .map_err(|e| e.message)?;
+    let is_archived = is_deleted
+        || fields
+            .as_ref()
+            .and_then(|f| f.get("isArchived"))
+            .and_then(Value::as_bool)
+            == Some(true);
+    let exists = is_deleted || fields.is_some();
+    Ok(json!({
+        "exists": exists,
+        "archived": is_archived,
+    }))
+}
+
+fn verify_encrypted_origin_turn(
+    host_deps: &PluginHostDeps,
+    workspace_id: &WorkspaceId,
+    origin_session_id: &str,
+    origin_turn_id: &str,
+) -> Result<(), String> {
+    let deps = host_deps
+        .deps
+        .upgrade()
+        .ok_or_else(|| "Signed turn origin unavailable".to_string())?;
+    let gateway = host_deps
+        .e2ee_gateway
+        .upgrade()
+        .ok_or_else(|| "Signed turn origin unavailable".to_string())?;
+    let trust = gateway.trust_port();
+    let trust_state = trust
+        .workspace_trust(workspace_id)
+        .map_err(|_| "Signed turn origin unavailable".to_string())?
+        .ok_or_else(|| "Signed turn origin unavailable".to_string())?;
+    let quota = gateway
+        .member_derivation_quota()
+        .ok_or_else(|| "Signed turn origin unavailable".to_string())?;
+    let source = ContinuationSourceTurn {
+        session_id: origin_session_id.to_owned(),
+        turn_id: origin_turn_id.to_owned(),
+    };
+    let root = quota
+        .resolve_human_root(workspace_id, &source)
+        .map_err(|_| "Signed turn origin forbidden".to_string())?
+        .ok_or_else(|| "Signed turn origin forbidden".to_string())?;
+    if root.workspace_id != *workspace_id
+        || root.genesis != trust_state.genesis
+        || root.target_machine_id != deps.machine_id
+        || root.session_id != origin_session_id
+        || root.turn_id != origin_turn_id
+    {
+        return Err("Signed turn origin forbidden".to_string());
+    }
+    Ok(())
+}
+
+fn resolve_workspace_flock_role(
+    dp: &dyn DataPlaneSyncPort,
+    workspace_id: &WorkspaceId,
+    machine_id: &str,
+    user_id: &str,
+    role_id: &str,
+) -> Result<(Value, String, u64, String), String> {
+    let wf_room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:wf:workspace", workspace_id.0),
+    };
+    let rows = dp
+        .flock_scan_prefix(workspace_id, &wf_room, &["agentRole"])
+        .map_err(|e| e.message)?;
+    let mut matched = None;
+    for (key, raw) in rows {
+        if key.len() != 2 || key[1].trim().is_empty() {
+            continue;
+        }
+        let Some(parsed) = crate::mcp_catalog_helpers::parse_agent_role(&key[1], &raw) else {
+            continue;
+        };
+        if parsed.id == role_id {
+            matched = Some(parsed);
+            break;
+        }
+    }
+    let Some(parsed) = matched else {
+        return Err("Plugin role unavailable".to_string());
+    };
+    if !crate::mcp_catalog_helpers::can_read_agent_role(&parsed, user_id) {
+        return Err("Plugin role unavailable".to_string());
+    }
+    let Some(target) = parsed.targets.iter().find(|t| t.machine_id == machine_id) else {
+        return Err("Plugin role unavailable".to_string());
+    };
+    let mut role_map = serde_json::Map::new();
+    role_map.insert(
+        "snapshot".to_string(),
+        json!({
+            "id": parsed.id,
+            "revision": parsed.revision,
+            "name": parsed.name,
+            "emoji": parsed.emoji,
+        }),
+    );
+    if let Some(prefix) = parsed.prompt_prefix.as_ref().filter(|s| !s.is_empty()) {
+        role_map.insert("prefix".to_string(), json!(prefix));
+    }
+    if let Some(rc) = target.run_config.as_object() {
+        for key in ["modeId", "modelId", "memory", "configOptionValues"] {
+            if let Some(val) = rc.get(key) {
+                role_map.insert(key.to_string(), val.clone());
+            }
+        }
+    }
+    Ok((
+        Value::Object(role_map),
+        parsed.id,
+        parsed.revision,
+        target.agent_config_id.clone(),
+    ))
+}
+
+fn select_plugin_agent_config(
+    dp: &dyn DataPlaneSyncPort,
+    workspace_id: &WorkspaceId,
+    machine_id: &str,
+    requested_provider_id: Option<&str>,
+    resolved_workflow_provider: Option<&Value>,
+) -> Result<(String, String, String), String> {
+    if let Some(wf_prov) = resolved_workflow_provider.and_then(Value::as_object)
+        && let (Some(id), Some(cli_type), Some(agent_type)) = (
+            non_empty_trimmed_str(wf_prov.get("id")),
+            non_empty_trimmed_str(wf_prov.get("cliType")),
+            non_empty_trimmed_str(wf_prov.get("agentType")),
+        )
+        && requested_provider_id.is_none_or(|req| req == id)
+    {
+        return Ok((id.to_owned(), cli_type.to_owned(), agent_type.to_owned()));
+    }
+
+    let extract_valid =
+        |cfg: &Value, fallback_id: Option<&str>| -> Option<(String, String, String)> {
+            let cfg_mid = non_empty_trimmed_str(cfg.get("machineId")).unwrap_or(machine_id);
+            if cfg_mid != machine_id {
+                return None;
+            }
+            let id = non_empty_trimmed_str(cfg.get("id")).or(fallback_id)?;
+            let cli_type = non_empty_trimmed_str(cfg.get("cliType"))?;
+            if !matches!(cli_type, "builtin" | "custom" | "registry") {
+                return None;
+            }
+            let agent_type = non_empty_trimmed_str(cfg.get("agentType"))?;
+            Some((id.to_owned(), cli_type.to_owned(), agent_type.to_owned()))
+        };
+
+    if let Some(pid) = requested_provider_id
+        && let Ok(Some(exact)) = dp.read_agent_config(workspace_id, machine_id, pid)
+        && let Some(found) = extract_valid(&exact, Some(pid))
+    {
+        return Ok(found);
+    }
+
+    let configs = dp
+        .list_machine_agent_configs(workspace_id, machine_id)
+        .map_err(|e| e.message)?;
+    for cfg in &configs {
+        let Some((id, cli_type, agent_type)) = extract_valid(cfg, None) else {
+            continue;
+        };
+        if requested_provider_id.is_none_or(|pid| pid == id) {
+            return Ok((id, cli_type, agent_type));
+        }
+    }
+
+    Err("No matching agent configuration".to_string())
+}
+
+fn handle_plugin_session_create(
+    ctx: &PluginLaunchContext,
+    host_deps: &PluginHostDeps,
+    params: &Value,
+) -> Result<Value, String> {
+    let dp = ctx
+        .resolve_data_plane()
+        .ok_or_else(|| "Workspace session service unavailable".to_string())?;
+    let workspace_id_str =
+        non_empty_trimmed_str(params.get("workspaceId")).ok_or("Invalid plugin target")?;
+    let machine_id =
+        non_empty_trimmed_str(params.get("machineId")).ok_or("Invalid plugin target")?;
+    let user_id = non_empty_trimmed_str(params.get("userId")).ok_or("Invalid plugin target")?;
+    let session_id =
+        non_empty_trimmed_str(params.get("sessionId")).ok_or("Missing reserved sessionId")?;
+    let plugin_id =
+        non_empty_trimmed_str(params.get("pluginId")).ok_or("Invalid plugin session input")?;
+    let scope = non_empty_trimmed_str(params.get("scope")).ok_or("Plugin create forbidden")?;
+    let machine_owner = params
+        .get("machineOwner")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let encrypted = params
+        .get("encrypted")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let scope_grant_project = params
+        .get("scopeGrant")
+        .and_then(|g| non_empty_trimmed_str(g.get("projectId")));
+    let target = params
+        .get("target")
+        .and_then(Value::as_object)
+        .ok_or("Plugin create forbidden")?;
+    let input = params
+        .get("input")
+        .and_then(Value::as_object)
+        .ok_or("Invalid plugin session input")?;
+
+    let target_ws = non_empty_trimmed_str(target.get("workspaceId"));
+    let target_mid = non_empty_trimmed_str(target.get("machineId"));
+    let target_pid = non_empty_trimmed_str(target.get("projectId"));
+    let has_target_sid = target.get("sessionId").is_some_and(|v| !v.is_null());
+    if target_ws != Some(workspace_id_str) || target_mid != Some(machine_id) || has_target_sid {
+        return Err("Plugin create forbidden".to_string());
+    }
+    match scope {
+        "machine" => {
+            if !machine_owner || target_pid.is_some() {
+                return Err("Plugin create forbidden".to_string());
+            }
+        }
+        "project" => {
+            if target_pid.is_none() || scope_grant_project != target_pid {
+                return Err("Plugin create forbidden".to_string());
+            }
+        }
+        _ => return Err("Plugin create forbidden".to_string()),
+    }
+
+    let ws = WorkspaceId(workspace_id_str.to_owned());
+
+    let validate_session_ref =
+        |ref_val: &Value| -> Result<(String, serde_json::Map<String, Value>), String> {
+            let ref_obj = ref_val
+                .as_object()
+                .ok_or_else(|| "Plugin session reference forbidden".to_string())?;
+            let ref_ws = non_empty_trimmed_str(ref_obj.get("workspaceId"));
+            let ref_mid = non_empty_trimmed_str(ref_obj.get("machineId"));
+            let ref_sid = non_empty_trimmed_str(ref_obj.get("sessionId"))
+                .ok_or_else(|| "Plugin session reference forbidden".to_string())?;
+            let ref_pid = non_empty_trimmed_str(ref_obj.get("projectId"));
+            if ref_ws != Some(workspace_id_str)
+                || ref_mid != Some(machine_id)
+                || (!machine_owner && ref_pid != scope_grant_project)
+            {
+                return Err("Plugin session reference forbidden".to_string());
+            }
+            let meta = dp
+                .read_session_meta_fields_map(&ws, ref_sid)
+                .map_err(|e| e.message)?
+                .ok_or_else(|| "Plugin session reference forbidden".to_string())?;
+            if non_empty_trimmed_str(meta.get("machineId")) != Some(machine_id) {
+                return Err("Plugin session reference forbidden".to_string());
+            }
+            if let Some(req_pid) = ref_pid {
+                let actual_pid = meta
+                    .get("project")
+                    .and_then(Value::as_object)
+                    .filter(|p| p.get("kind").and_then(Value::as_str) == Some("local"))
+                    .and_then(|p| non_empty_trimmed_str(p.get("localProjectId")));
+                if actual_pid != Some(req_pid) {
+                    return Err("Plugin session reference forbidden".to_string());
+                }
+            }
+            if !machine_owner {
+                let touched = crate::machine_input_intent::extract_touched_local_project_ids(
+                    Some(&meta),
+                    None,
+                );
+                if touched.is_empty()
+                    || !touched
+                        .iter()
+                        .all(|p| Some(p.0.as_str()) == scope_grant_project)
+                {
+                    return Err("Plugin session reference forbidden".to_string());
+                }
+            }
+            Ok((ref_sid.to_owned(), meta))
+        };
+
+    let parent_session = match input.get("parentSession").filter(|v| !v.is_null()) {
+        Some(parent_ref) => Some(validate_session_ref(parent_ref)?),
+        None => None,
+    };
+
+    let origin_turn = if let Some(origin_val) = input.get("originTurn").filter(|v| !v.is_null()) {
+        let origin_obj = origin_val
+            .as_object()
+            .ok_or_else(|| "Signed turn origin forbidden".to_string())?;
+        let origin_sess = origin_obj
+            .get("session")
+            .ok_or_else(|| "Signed turn origin forbidden".to_string())?;
+        let origin_tid = non_empty_trimmed_str(origin_obj.get("userTurnId"))
+            .ok_or_else(|| "Signed turn origin forbidden".to_string())?;
+        let (origin_sid, _) = validate_session_ref(origin_sess)?;
+        if !encrypted {
+            return Err("Signed turn origin unavailable".to_string());
+        }
+        verify_encrypted_origin_turn(host_deps, &ws, &origin_sid, origin_tid)?;
+        Some((origin_sid, origin_tid.to_owned()))
+    } else {
+        None
+    };
+
+    if let Some(non_plugin_skills) = params
+        .get("nonPluginSkillIds")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+    {
+        let deps = host_deps
+            .deps
+            .upgrade()
+            .ok_or_else(|| "Plugin skill unavailable".to_string())?;
+        let host_env = resolve_worker_host_env(ctx.project_catalog_data_dir.as_deref())
+            .map_err(|e| e.message)?;
+        let mut available_skills: HashSet<String> = HashSet::new();
+        if let Some(ref home_dir) = host_env.home_dir {
+            let global_listing = deps
+                .worktree
+                .list_global_skills(home_dir, None, Some(&host_env.data_dir), None, false)
+                .map_err(|e| e.message)?;
+            for g in global_listing.groups {
+                for s in g.skills {
+                    available_skills.insert(s.id);
+                }
+            }
+        }
+
+        if let Some(pid) = target_pid {
+            let root_from_dp = dp
+                .read_local_project_entry(&ws, machine_id, pid)
+                .ok()
+                .flatten()
+                .and_then(|entry| non_empty_trimmed_str(entry.get("rootPath")).map(PathBuf::from));
+            let project_root = match root_from_dp {
+                Some(p) => p,
+                None => crate::project_ops::with_project_store(&deps, &ws, |store| {
+                    store.get_project(&LocalProjectId(pid.to_owned()))
+                })
+                .ok()
+                .flatten()
+                .map(|rec| rec.root_path)
+                .ok_or_else(|| "Plugin project unavailable".to_string())?,
+            };
+            let skill_dirs: Vec<String> = params
+                .get("skillScanDirs")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            let project_listing = deps
+                .worktree
+                .list_project_skills(&project_root, &skill_dirs, None, false)
+                .map_err(|e| e.message)?;
+            for g in project_listing.groups {
+                for s in g.skills {
+                    available_skills.insert(s.id);
+                }
+            }
+        }
+
+        for req_skill in non_plugin_skills {
+            let Some(sid) = non_empty_trimmed_str(Some(req_skill)) else {
+                return Err("Plugin skill unavailable".to_string());
+            };
+            if !available_skills.contains(sid) {
+                return Err("Plugin skill unavailable".to_string());
+            }
+        }
+    }
+
+    let (effective_role, role_meta, role_provider_id) = if let Some(wf_role) =
+        params.get("resolvedRole").filter(|v| !v.is_null())
+    {
+        let rid = wf_role
+            .pointer("/snapshot/id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let rrev = wf_role
+            .pointer("/snapshot/revision")
+            .and_then(Value::as_u64)
+            .unwrap_or(1);
+        let role_prov = non_empty_trimmed_str(params.get("roleDefaultProvider"))
+            .map(str::to_owned)
+            .or_else(|| {
+                params
+                    .get("resolvedProvider")
+                    .and_then(|p| non_empty_trimmed_str(p.get("id")))
+                    .map(str::to_owned)
+            });
+        (Some(wf_role.clone()), rid.map(|id| (id, rrev)), role_prov)
+    } else if let Some(requested_role_id) = non_empty_trimmed_str(input.get("roleId")) {
+        let (role_val, rid, rrev, cid) =
+            resolve_workspace_flock_role(dp.as_ref(), &ws, machine_id, user_id, requested_role_id)?;
+        (Some(role_val), Some((rid, rrev)), Some(cid))
+    } else {
+        (None, None, None)
+    };
+
+    let requested_provider_id = role_provider_id
+        .or_else(|| non_empty_trimmed_str(input.get("providerId")).map(str::to_owned));
+    let (config_id, cli_type, agent_type) = select_plugin_agent_config(
+        dp.as_ref(),
+        &ws,
+        machine_id,
+        requested_provider_id.as_deref(),
+        params.get("resolvedProvider"),
+    )?;
+
+    let mut provenance = BTreeMap::from([("createdByPluginId".to_string(), json!(plugin_id))]);
+    if let Some(bk) = non_empty_trimmed_str(input.get("businessKey")) {
+        provenance.insert("businessKey".to_string(), json!(bk));
+    }
+
+    let existing = dp
+        .read_session_meta_fields_map(&ws, session_id)
+        .map_err(|e| e.message)?;
+    if let Some(ref saved) = existing {
+        if !saved.contains_key("createdByPluginId")
+            && non_empty_trimmed_str(saved.get("userId")) == Some(user_id)
+            && non_empty_trimmed_str(saved.get("machineId")) == Some(machine_id)
+        {
+            dp.update_loro_session_meta_fields(&ws, session_id, &provenance)
+                .map_err(|e| e.message)?;
+        }
+    } else {
+        let created_at = format_iso_millis(current_now_ms(host_deps));
+        let mut meta_fields = BTreeMap::from([
+            ("id".to_string(), json!(session_id)),
+            ("userId".to_string(), json!(user_id)),
+            ("machineId".to_string(), json!(machine_id)),
+            ("createdAt".to_string(), json!(created_at)),
+            ("agentConfigId".to_string(), json!(config_id)),
+            ("cliType".to_string(), json!(cli_type)),
+            ("agentType".to_string(), json!(agent_type)),
+            ("historyBackend".to_string(), json!("loro")),
+        ]);
+        meta_fields.extend(provenance);
+        if let Some(pr_obj) = params.get("prLink").and_then(Value::as_object)
+            && let (Some(field), Some(val)) = (
+                non_empty_trimmed_str(pr_obj.get("field")),
+                pr_obj.get("value"),
+            )
+        {
+            meta_fields.insert(field.to_owned(), val.clone());
+        }
+        if let Some((rid, rrev)) = role_meta {
+            meta_fields.insert("agentRoleId".to_string(), json!(rid));
+            meta_fields.insert("agentRoleRevision".to_string(), json!(rrev));
+        }
+        if let Some((parent_sid, parent_meta)) = parent_session {
+            meta_fields.insert("openedBySessionId".to_string(), json!(parent_sid));
+            if let Some(root_sid) = non_empty_trimmed_str(parent_meta.get("parentSessionId")) {
+                meta_fields.insert("openedByRootSessionId".to_string(), json!(root_sid));
+            }
+        }
+        if let Some((origin_sid, origin_tid)) = origin_turn {
+            meta_fields.insert(
+                "pluginOriginTurn".to_string(),
+                json!({
+                    "sessionId": origin_sid,
+                    "userTurnId": origin_tid,
+                }),
+            );
+        }
+        if let Some(pid) = target_pid {
+            meta_fields.insert(
+                "project".to_string(),
+                json!({
+                    "kind": "local",
+                    "localProjectId": pid,
+                }),
+            );
+        }
+        dp.create_loro_session_meta(&ws, session_id, &meta_fields)
+            .map_err(|e| e.message)?;
+    }
+
+    let stored = dp
+        .read_session_meta_fields_map(&ws, session_id)
+        .map_err(|e| e.message)?
+        .ok_or_else(|| "Session receipt mismatch".to_string())?;
+    if non_empty_trimmed_str(stored.get("userId")) != Some(user_id)
+        || non_empty_trimmed_str(stored.get("machineId")) != Some(machine_id)
+    {
+        return Err("Session receipt mismatch".to_string());
+    }
+    let stored_created_at = non_empty_trimmed_str(stored.get("createdAt"))
+        .ok_or_else(|| "Session receipt mismatch".to_string())?;
+    let stored_cli_type = non_empty_trimmed_str(stored.get("cliType"))
+        .ok_or_else(|| "Session receipt mismatch".to_string())?;
+    let stored_agent_type = non_empty_trimmed_str(stored.get("agentType"))
+        .ok_or_else(|| "Session receipt mismatch".to_string())?;
+    let archived = stored
+        .get("isArchived")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let mut out = serde_json::Map::from_iter([
+        ("sessionId".to_string(), json!(session_id)),
+        ("userId".to_string(), json!(user_id)),
+        ("createdAt".to_string(), json!(stored_created_at)),
+        ("cliType".to_string(), json!(stored_cli_type)),
+        ("agentType".to_string(), json!(stored_agent_type)),
+        ("archived".to_string(), json!(archived)),
+    ]);
+    if let Some(role_val) = effective_role {
+        out.insert("role".to_string(), role_val);
+    }
+    if let Some(skill_prompt) = non_empty_trimmed_str(params.get("resolvedSkillPrompt")) {
+        out.insert("skillPrompt".to_string(), json!(skill_prompt));
+    }
+    Ok(Value::Object(out))
+}
+
+fn handle_host_rpc_request(
+    ctx: &PluginLaunchContext,
+    host_deps: &PluginHostDeps,
     method: &str,
     params: &Value,
 ) -> Result<Value, String> {
+    let dp = ctx.resolve_data_plane();
     match method {
         "project-config" => {
             if dp.is_none() {
@@ -417,6 +985,8 @@ fn handle_host_rpc_request(
             // return an empty object cleanly for reads until Flock project-config writes are needed.
             Ok(json!({}))
         }
+        "plugin-session-status" => handle_plugin_session_status(dp.as_ref(), params),
+        "plugin-session-create" => handle_plugin_session_create(ctx, host_deps, params),
         other => Err(format!("Unsupported plugin host RPC method: {other}")),
     }
 }
@@ -429,6 +999,10 @@ impl PluginWorkerSupervisor {
 
     pub(crate) fn set_workflow_provider_revoke_hook(&self, hook: WorkflowProviderRevokeHook) {
         *self.provider_revoke_hook.write() = Some(hook);
+    }
+
+    fn set_host_deps(&self, deps: PluginHostDeps) {
+        *self.host_deps.write() = deps;
     }
 
     pub(crate) fn set_encrypted_root_resolver(
@@ -471,6 +1045,7 @@ impl PluginWorkerSupervisor {
             && w.owner_key == owner_key
             && w.is_alive()
         {
+            *w.ctx.write() = ctx.clone();
             return Ok((Arc::clone(&w.stdin), Arc::clone(&w.pending)));
         }
         if let Some(old) = guard.take() {
@@ -573,10 +1148,12 @@ impl PluginWorkerSupervisor {
             }
         });
 
+        let ctx_slot = Arc::new(RwLock::new(ctx.clone()));
         let pending_reader = Arc::clone(&pending);
         let stdin_reader = Arc::clone(&stdin_slot);
         let alive_reader = Arc::clone(&alive);
-        let dp_reader = ctx.resolve_data_plane();
+        let ctx_reader = Arc::clone(&ctx_slot);
+        let host_deps_reader = Arc::clone(&self.host_deps);
         let revoke_reader = self.provider_revoke_hook.read().clone();
         let enc_resolver_reader = Arc::clone(&self.encrypted_root_resolver);
         let reader = std::thread::spawn(move || {
@@ -606,6 +1183,35 @@ impl PluginWorkerSupervisor {
                         });
                         continue;
                     }
+                    if matches!(method, "plugin-session-create" | "plugin-session-status") {
+                        let ctx_snapshot = ctx_reader.read().clone();
+                        let deps_snapshot = host_deps_reader.read().clone();
+                        let stdin = Arc::clone(&stdin_reader);
+                        let req_id = req_id.to_owned();
+                        let method = method.to_owned();
+                        let params = params.clone();
+                        std::thread::spawn(move || {
+                            let reply = match handle_host_rpc_request(
+                                &ctx_snapshot,
+                                &deps_snapshot,
+                                &method,
+                                &params,
+                            ) {
+                                Ok(result) => json!({
+                                    "type": "host-rpc-response",
+                                    "id": req_id,
+                                    "result": result,
+                                }),
+                                Err(err) => json!({
+                                    "type": "host-rpc-response",
+                                    "id": req_id,
+                                    "error": err,
+                                }),
+                            };
+                            write_host_rpc_reply(&stdin, &reply);
+                        });
+                        continue;
+                    }
                     let reply = if method == "workflow-provider-revoke" {
                         let lease_id = params.get("leaseId").and_then(Value::as_str).unwrap_or("");
                         let workspace_id = params
@@ -625,7 +1231,10 @@ impl PluginWorkerSupervisor {
                             "result": { "revoked": true },
                         })
                     } else {
-                        match handle_host_rpc_request(dp_reader.as_ref(), method, params) {
+                        let ctx_snapshot = ctx_reader.read().clone();
+                        let deps_snapshot = host_deps_reader.read().clone();
+                        match handle_host_rpc_request(&ctx_snapshot, &deps_snapshot, method, params)
+                        {
                             Ok(result) => json!({
                                 "type": "host-rpc-response",
                                 "id": req_id,
@@ -669,6 +1278,7 @@ impl PluginWorkerSupervisor {
 
         let worker = ActiveWorker {
             owner_key,
+            ctx: ctx_slot,
             stdin: Arc::clone(&stdin_slot),
             child: child_slot,
             pending: Arc::clone(&pending),
@@ -737,12 +1347,6 @@ impl PluginWorkerSupervisor {
         method: &str,
         params: &Value,
     ) -> PortResult<Value> {
-        if method == "plugin/session-create" {
-            return Err(PortError::new(
-                PortErrorKind::CapabilityUnavailable,
-                "plugin_session_create_unavailable",
-            ));
-        }
         if method == "plugin/control"
             && params.get("action").and_then(Value::as_str) == Some("manage-workflow-grant")
         {
@@ -810,12 +1414,6 @@ impl PluginWorkerSupervisor {
         method: &str,
         params: &Value,
     ) -> PortResult<Value> {
-        if method == "plugin/session-create" {
-            return Err(PortError::new(
-                PortErrorKind::CapabilityUnavailable,
-                "plugin_session_create_unavailable",
-            ));
-        }
         let is_manage_workflow_grant = method == "plugin/control"
             && params.get("action").and_then(Value::as_str) == Some("manage-workflow-grant");
         if is_manage_workflow_grant

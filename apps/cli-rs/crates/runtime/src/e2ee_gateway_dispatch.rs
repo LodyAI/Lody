@@ -543,6 +543,7 @@ fn dispatch(
         }
         "plugin/catalog"
         | "plugin/control"
+        | "plugin/session-create"
         | "plugin/query"
         | "plugin/mutate"
         | "plugin/attachment-search"
@@ -639,10 +640,6 @@ fn dispatch(
                 params,
             )
         }
-        "plugin/session-create" => Err(PortError::new(
-            PortErrorKind::CapabilityUnavailable,
-            "plugin_session_create_unavailable",
-        )),
         "file/preview"
         | "file/download-chunk"
         | "code-collab/open-current-diff"
@@ -2069,5 +2066,108 @@ mod tests {
         )
         .expect_err("manage-workflow-grant must stay forbidden");
         assert_eq!(grant_err.kind, PortErrorKind::Forbidden);
+    }
+
+    #[test]
+    fn encrypted_plugin_session_create_enforces_owner_for_machine_scope_and_forwards_project_grant()
+    {
+        struct RecordingPluginService;
+        impl lody_app::ApplicationService for RecordingPluginService {
+            fn query(
+                &self,
+                _caller: &VerifiedPrincipal,
+                _query: AppQuery,
+            ) -> PortResult<AppResponse> {
+                unreachable!()
+            }
+            fn execute(
+                &self,
+                _caller: &VerifiedPrincipal,
+                _command: AppCommand,
+            ) -> PortResult<AppResponse> {
+                unreachable!()
+            }
+            fn plugin_machine_rpc_encrypted(
+                &self,
+                _caller: &VerifiedPrincipal,
+                workspace_id: &WorkspaceId,
+                machine_owner: bool,
+                scope_grant: Option<Value>,
+                _workflow_ctx: Option<&lody_app::EncryptedPluginWorkflowContext>,
+                method: &str,
+                _params: &Value,
+            ) -> PortResult<Value> {
+                Ok(json!({
+                    "type": method,
+                    "workspaceId": workspace_id.0,
+                    "machineOwner": machine_owner,
+                    "scopeGrant": scope_grant,
+                }))
+            }
+        }
+
+        let make_ctx = || DispatchContext {
+            service: Arc::new(RecordingPluginService),
+            code_collab: None,
+            local_project_control: None,
+            agent_config_exchanges: Arc::new(ext::AgentConfigExchangeStore::default()),
+            acp_interactions: Arc::new(
+                crate::e2ee_acp_interaction::E2eeAcpInteractionStore::default(),
+            ),
+            envelope_request_id: None,
+            requester_transport_key_hex: None,
+            workflow_grant_signature: None,
+            trust: None,
+            machine_id: MachineId("m_1".to_string()),
+            data_dir: None,
+        };
+        let principal = VerifiedPrincipal::EncryptedMember {
+            profile_id: ProfileId::local_default(),
+            account_id: UserId("u_1".to_string()),
+            execution_user_id: UserId("u_1".to_string()),
+            device_pubkey_hex: "ab".repeat(32),
+        };
+        let ws = WorkspaceId("ws_enc".to_string());
+
+        // Non-owner machine-scoped plugin/session-create must be rejected.
+        let machine_denied = dispatch(
+            make_ctx(),
+            &principal,
+            CodeCollabAccess::Member,
+            None,
+            &ws,
+            "plugin/session-create",
+            &json!({
+                "pluginId": "feedback-triage",
+                "scope": "machine",
+                "target": { "workspaceId": "ws_enc", "machineId": "m_1" },
+                "input": { "requestId": "req-1", "prompt": "hi" }
+            }),
+        )
+        .expect_err("non-owner machine scope must be forbidden");
+        assert_eq!(machine_denied.kind, PortErrorKind::Forbidden);
+
+        // Authorized shared member with project scopeGrant routes into plugin_machine_rpc_encrypted.
+        let member_project = dispatch(
+            make_ctx(),
+            &principal,
+            CodeCollabAccess::Member,
+            Some(json!({ "projectId": "proj-1" })),
+            &ws,
+            "plugin/session-create",
+            &json!({
+                "pluginId": "feedback-triage",
+                "scope": "project",
+                "target": { "workspaceId": "ws_enc", "machineId": "m_1", "projectId": "proj-1" },
+                "input": { "requestId": "req-2", "prompt": "hi" }
+            }),
+        )
+        .expect("project-scoped member plugin/session-create routes cleanly");
+        assert_eq!(member_project["type"], "plugin/session-create");
+        assert_eq!(member_project["machineOwner"], false);
+        assert_eq!(
+            member_project["scopeGrant"],
+            json!({ "projectId": "proj-1" })
+        );
     }
 }

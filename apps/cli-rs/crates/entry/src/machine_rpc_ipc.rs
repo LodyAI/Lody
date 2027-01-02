@@ -435,9 +435,9 @@ async fn dispatch_local_machine_rpc_payload(
                 Err(err) => rpc_port_err(&PortError::new(PortErrorKind::Internal, err.to_string())),
             }
         }
-        "plugin/session-create" => rpc_err_200("plugin_session_create_unavailable"),
         "plugin/catalog"
         | "plugin/control"
+        | "plugin/session-create"
         | "plugin/query"
         | "plugin/mutate"
         | "plugin/attachment-search"
@@ -475,7 +475,7 @@ async fn dispatch_local_machine_rpc_payload(
                     };
                     Some(serde_json::json!({ "projectId": pid }))
                 }
-                Some("session") => {
+                Some("session") if method != "plugin/session-create" => {
                     let sid = params
                         .get("target")
                         .and_then(|t| t.get("sessionId"))
@@ -501,7 +501,13 @@ async fn dispatch_local_machine_rpc_payload(
                     }
                     Some(Value::Object(obj))
                 }
-                _ => None,
+                None | Some("machine") => None,
+                _ => {
+                    return rpc_port_err(&PortError::new(
+                        PortErrorKind::Forbidden,
+                        "Unknown plugin scope",
+                    ));
+                }
             };
             let service = Arc::clone(&st.service);
             let method_owned = method.clone();

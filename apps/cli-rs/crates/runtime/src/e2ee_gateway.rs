@@ -2052,6 +2052,7 @@ impl E2eeRemoteRpcGateway {
         let plugin_allows_shared_member = matches!(
             request.method.as_str(),
             "plugin/catalog"
+                | "plugin/session-create"
                 | "plugin/query"
                 | "plugin/mutate"
                 | "plugin/attachment-search"
@@ -2157,10 +2158,9 @@ impl E2eeRemoteRpcGateway {
         params: &Value,
     ) -> PortResult<Option<(E2eeFeatureTarget, Option<Value>)>> {
         match method {
-            "plugin/catalog" | "plugin/control" | "plugin/session-create" => {
-                Ok(Some((E2eeFeatureTarget::Machine, None)))
-            }
-            "plugin/query"
+            "plugin/catalog" | "plugin/control" => Ok(Some((E2eeFeatureTarget::Machine, None))),
+            "plugin/session-create"
+            | "plugin/query"
             | "plugin/mutate"
             | "plugin/attachment-search"
             | "plugin/attachment-resolve" => match params.get("scope").and_then(Value::as_str) {
@@ -2192,7 +2192,7 @@ impl E2eeRemoteRpcGateway {
                         Some(json!({ "projectId": pid })),
                     )))
                 }
-                Some("session") => {
+                Some("session") if method != "plugin/session-create" => {
                     let sid = params
                         .get("target")
                         .and_then(|t| t.get("sessionId"))
