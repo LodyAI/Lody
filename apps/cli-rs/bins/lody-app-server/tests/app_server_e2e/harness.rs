@@ -116,10 +116,15 @@ impl RawPipeClient {
                 }
                 return Some(frame);
             }
-            let n = tokio::time::timeout(Duration::from_secs(3), self.stream.read(&mut scratch))
+            let read = tokio::time::timeout(Duration::from_secs(3), self.stream.read(&mut scratch))
                 .await
-                .expect("timeout reading raw wire frame")
-                .expect("read UDS stream");
+                .expect("timeout reading raw wire frame");
+            let n = match read {
+                Ok(n) => n,
+                // A server that closes with unread client bytes resets the socket instead of EOF.
+                Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => 0,
+                Err(err) => panic!("read UDS stream: {err:?}"),
+            };
             if n == 0 {
                 return None;
             }
