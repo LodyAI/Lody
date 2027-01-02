@@ -43,6 +43,10 @@ import {
   stripMutableUserTurnFields,
   type RoostPermissionResponseRecord,
 } from '../session-data/roost-message-state';
+import {
+  applyHistoryAction as reduceHistoryAction,
+  type HistoryAction,
+} from '../session-data/history-actions';
 import { readSessionHistoryMetadata, selectTurnOutput } from '../session-data/read';
 import type {
   SessionDirectoryRow,
@@ -51,7 +55,11 @@ import type {
   SessionTurn,
   SessionTurnRead,
 } from '../session-data/domain';
-import type { SessionDataChange, SessionHistoryDirectoryPage } from '../session-data/types';
+import type {
+  SessionActionResult,
+  SessionDataChange,
+  SessionHistoryDirectoryPage,
+} from '../session-data/types';
 import {
   type NativeRoostOwner,
   isNativeNamespaceReceiveHalted,
@@ -243,6 +251,7 @@ export interface NativeRoostSessionHandle {
     outcome: PermissionOutcome,
     options?: { readonly turnId?: string }
   ): Promise<boolean>;
+  applyHistoryAction(action: HistoryAction): Promise<SessionActionResult>;
   sync(options?: { readonly pullOnly?: boolean; readonly timeoutMs?: number }): Promise<boolean>;
   getSyncState(): Promise<RoostHistorySyncState>;
   observe(listener: (change: SessionDataChange) => void): {
@@ -891,6 +900,78 @@ export function createNativeRoostSessionHandle(
     return { status: 'unobserved' };
   };
 
+  const writeTurnReplacement = async (
+    turnId: string,
+    turn: SessionTurn,
+    latest: VisibleMessageEntry,
+    existing: SessionEntry
+  ): Promise<void> => {
+    if (
+      !turn ||
+      typeof turn !== 'object' ||
+      Array.isArray(turn) ||
+      hasUnsafePrototypeOrProtoKey(turn)
+    ) {
+      throw new Error(`Invalid Roost turn replacement for ${turnId}`);
+    }
+    if (turn.id !== turnId) throw new Error(`Cannot change Roost turn id ${turnId}`);
+    if (typeof turn.timestamp !== 'string') {
+      throw new Error(`Roost turn ${turnId} must include a timestamp`);
+    }
+    if (existing.role !== turn.role) {
+      throw new Error(`Cannot change Roost turn role for ${turnId}`);
+    }
+    const isOwnPrimary = bytesHex(latest.primary.owner) === localOwnerHex;
+    if (!latest.primary.sealed && !isOwnPrimary) {
+      throw new Error(`Cannot replace unsealed foreign Roost turn ${turnId}`);
+    }
+    const normalizedEntry = toStorageJson(turn);
+    if (isEncrypted()) {
+      if (
+        normalizedEntry === null ||
+        typeof normalizedEntry !== 'object' ||
+        Array.isArray(normalizedEntry)
+      ) {
+        throw new Error(`Invalid Roost turn replacement for ${turnId}`);
+      }
+      const primaryContent = toApplicationJson(latest.primary.content);
+      const sanitized = sanitizeInheritedInvalidRoostFields(
+        primaryContent,
+        normalizedEntry as Record<string, unknown>
+      );
+      if (!isValidRoostDispatchScalars(sanitized)) {
+        throw new Error(`Invalid Roost turn scalar fields for ${turnId}`);
+      }
+      if (turn.role === 'assistant') {
+        if (!isOwnPrimary) {
+          throw new Error(`Cannot replace foreign encrypted assistant Roost turn ${turnId}`);
+        }
+      } else if (turn.role === 'user') {
+        if (!isOwnPrimary) {
+          throw new Error(`Cannot replace foreign encrypted user Roost turn ${turnId}`);
+        }
+        if (!preservesImmutableEncryptedUserFields(primaryContent, sanitized)) {
+          throw new Error(`Cannot modify immutable encrypted user fields for ${turnId}`);
+        }
+      } else if (turn.role === 'system') {
+        if (!isOwnPrimary && !isValidEncryptedProposalOutcomeUpdate(primaryContent, sanitized)) {
+          throw new Error(`Cannot modify immutable encrypted system fields for ${turnId}`);
+        }
+      } else if (!isOwnPrimary) {
+        throw new Error(`Cannot replace foreign encrypted Roost turn ${turnId}`);
+      }
+    }
+    assertOpen();
+    await history.acceptState({
+      businessId: turnId,
+      primaryTurnId: latest.primary.turnId,
+      suffix: randomUUID(),
+      content: fromApplicationJson(normalizedEntry),
+      parents: [],
+      seal: true,
+    });
+  };
+
   const replaceTurn = (turnId: string, turn: SessionTurn): Promise<void> =>
     serializeWrite(async () => {
       assertOpen();
@@ -912,58 +993,118 @@ export function createNativeRoostSessionHandle(
       if (!latest) throw new Error(`Roost turn ${turnId} not found`);
       const [existing] = await projectVisibleEntries([latest]);
       if (!existing) throw new Error(`Roost turn ${turnId} not found`);
-      if (existing.role !== turn.role) {
-        throw new Error(`Cannot change Roost turn role for ${turnId}`);
-      }
-      const isOwnPrimary = bytesHex(latest.primary.owner) === localOwnerHex;
-      if (!latest.primary.sealed && !isOwnPrimary) {
-        throw new Error(`Cannot replace unsealed foreign Roost turn ${turnId}`);
-      }
-      const normalizedEntry = toStorageJson(turn);
-      if (isEncrypted()) {
-        if (
-          normalizedEntry === null ||
-          typeof normalizedEntry !== 'object' ||
-          Array.isArray(normalizedEntry)
-        ) {
-          throw new Error(`Invalid Roost turn replacement for ${turnId}`);
-        }
-        const primaryContent = toApplicationJson(latest.primary.content);
-        const sanitized = sanitizeInheritedInvalidRoostFields(
-          primaryContent,
-          normalizedEntry as Record<string, unknown>
-        );
-        if (!isValidRoostDispatchScalars(sanitized)) {
-          throw new Error(`Invalid Roost turn scalar fields for ${turnId}`);
-        }
-        if (turn.role === 'assistant') {
-          if (!isOwnPrimary) {
-            throw new Error(`Cannot replace foreign encrypted assistant Roost turn ${turnId}`);
-          }
-        } else if (turn.role === 'user') {
-          if (!isOwnPrimary) {
-            throw new Error(`Cannot replace foreign encrypted user Roost turn ${turnId}`);
-          }
-          if (!preservesImmutableEncryptedUserFields(primaryContent, sanitized)) {
-            throw new Error(`Cannot modify immutable encrypted user fields for ${turnId}`);
-          }
-        } else if (turn.role === 'system') {
-          if (!isOwnPrimary && !isValidEncryptedProposalOutcomeUpdate(primaryContent, sanitized)) {
-            throw new Error(`Cannot modify immutable encrypted system fields for ${turnId}`);
-          }
-        } else if (!isOwnPrimary) {
-          throw new Error(`Cannot replace foreign encrypted Roost turn ${turnId}`);
-        }
-      }
+      await writeTurnReplacement(turnId, turn, latest, existing);
+    });
+
+  const applyHistoryAction = (action: HistoryAction): Promise<SessionActionResult> =>
+    serializeWrite(async () => {
       assertOpen();
-      await history.acceptState({
-        businessId: turnId,
-        primaryTurnId: latest.primary.turnId,
-        suffix: randomUUID(),
-        content: fromApplicationJson(normalizedEntry),
-        parents: [],
-        seal: true,
-      });
+      if (
+        !action ||
+        typeof action !== 'object' ||
+        Array.isArray(action) ||
+        hasUnsafePrototypeOrProtoKey(action)
+      ) {
+        throw new Error('Invalid Roost history action');
+      }
+      await ensureReady();
+      if (action.kind === 'bot-action-resolved' || action.kind === 'user-status') {
+        const visible = await history.readVisibleByBusinessId(action.turnId);
+        const latest = selectAuthoritativeVisibleEntry(visible);
+        if (!latest) return { matched: false };
+        const [existing] = await projectVisibleEntries([latest]);
+        if (!existing) return { matched: false };
+        const reduced = reduceHistoryAction([clone(existing)], action);
+        if (!reduced.matched || !reduced.turns[0]) return { matched: false };
+        const updated = reduced.turns[0];
+        if (jsonValueEqual(toStorageJson(existing), toStorageJson(updated))) {
+          return { matched: true };
+        }
+        await writeTurnReplacement(action.turnId, updated, latest, existing);
+        return { matched: true };
+      }
+      if (action.kind === 'bot-output') {
+        let targetId = action.turnId;
+        if (!targetId) {
+          const all = await readSnapshot();
+          for (let i = all.length - 1; i >= 0; i -= 1) {
+            const candidate = all[i]!;
+            if (
+              candidate.role === 'assistant' &&
+              candidate.finished !== true &&
+              candidate.endedAt === undefined
+            ) {
+              targetId = candidate.id;
+              break;
+            }
+          }
+        }
+        if (!targetId) return { matched: false };
+        const visible = await history.readVisibleByBusinessId(targetId);
+        const latest = selectAuthoritativeVisibleEntry(visible);
+        if (!latest) return { matched: false };
+        const [existing] = await projectVisibleEntries([latest]);
+        if (!existing) return { matched: false };
+        const reduced = reduceHistoryAction([clone(existing)], action);
+        if (!reduced.matched || !reduced.turns[0]) return { matched: false };
+        const updated = reduced.turns[0];
+        if (jsonValueEqual(toStorageJson(existing), toStorageJson(updated))) {
+          return { matched: true };
+        }
+        await writeTurnReplacement(targetId, updated, latest, existing);
+        return { matched: true };
+      }
+      if (action.kind === 'upsert-turn') {
+        const turn = action.turn;
+        if (
+          !turn ||
+          typeof turn !== 'object' ||
+          Array.isArray(turn) ||
+          hasUnsafePrototypeOrProtoKey(turn) ||
+          typeof turn.id !== 'string' ||
+          turn.id.trim().length === 0 ||
+          turn.id.trim() !== turn.id ||
+          typeof turn.timestamp !== 'string' ||
+          turn.timestamp.trim().length === 0
+        ) {
+          throw new Error('upsert-turn requires a valid turn');
+        }
+        const visible = await history.readVisibleByBusinessId(turn.id);
+        const latest = selectAuthoritativeVisibleEntry(visible);
+        if (latest) {
+          const [existing] = await projectVisibleEntries([latest]);
+          if (existing) {
+            if (jsonValueEqual(toStorageJson(existing), toStorageJson(turn))) {
+              return { matched: true };
+            }
+            await writeTurnReplacement(turn.id, turn, latest, existing);
+            return { matched: true };
+          }
+        }
+        if (
+          isEncrypted() &&
+          turn.role === 'user' &&
+          (!Object.hasOwn(turn, 'e2eeIntent') ||
+            decodeE2eeIntentRecord((turn as { e2eeIntent?: unknown }).e2eeIntent)?.kind !==
+              E2EE_INTENT_KIND.memberInput)
+        ) {
+          throw new Error('Encrypted user turn requires a signed e2eeIntent');
+        }
+        const latestPrimary = await history.latestSealedTurn();
+        assertOpen();
+        await history.accept(
+          {
+            kind: 'message',
+            businessId: turn.id,
+            segmentId: 'primary',
+            parents: latestPrimary ? [latestPrimary] : [],
+            content: fromApplicationJson(toStorageJson(turn)),
+          },
+          { seal: true }
+        );
+        return { matched: true };
+      }
+      throw new Error(`native_roost_history_action_unsupported:${action.kind}`);
     });
 
   const respondPermission = (
@@ -1429,6 +1570,7 @@ export function createNativeRoostSessionHandle(
     lookupUserTurn,
     replaceTurn,
     respondPermission,
+    applyHistoryAction,
     sync,
     getSyncState,
     observe,

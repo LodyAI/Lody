@@ -686,3 +686,50 @@ void test('reopen caps concurrent reobserve calls at 16 and retries transient BU
   assert.equal(reopened.length, count)
   assert.deepEqual(lostEvents, [])
 })
+
+void test('roostApplyHistoryAction routes to desktopWorkspace and is treated as SEND_ONCE', async () => {
+  let failOnSend = false
+  const connection = fakeConnection(({ action, payload }) => {
+    if (failOnSend) throw lost()
+    assert.equal(action, 'roostApplyHistoryAction')
+    return { matched: Boolean(payload?.action) }
+  })
+  const workspace = createAppServerWorkspace({ client: connection.client })
+  connection.ready()
+
+  const action = {
+    kind: 'bot-action-resolved',
+    turnId: 'a-1',
+    bubbleId: 'b-1',
+    actionId: 'act-1',
+    resolution: { status: 'executed', summary: 'done', resolvedAt: 1 }
+  }
+  assert.deepEqual(
+    await call(workspace, 'roostApplyHistoryAction', {
+      workspaceId: 'ws-cloud',
+      sessionId: 'sess-1',
+      action
+    }),
+    { matched: true }
+  )
+  assert.equal(connection.calls.length, 1)
+
+  // SEND_ONCE: post-execution BUSY must NOT be retried, and mid-request disconnect must fail closed.
+  assert.equal(
+    isRetryableBusyError(
+      'roostApplyHistoryAction',
+      new BridgeRpcClientError({ code: JSONRPC_ERROR_CODES.BUSY, message: 'outbound full' })
+    ),
+    false
+  )
+  failOnSend = true
+  await assert.rejects(
+    call(workspace, 'roostApplyHistoryAction', {
+      workspaceId: 'ws-cloud',
+      sessionId: 'sess-1',
+      action
+    }),
+    /native_roost_transport_unavailable/
+  )
+  assert.equal(connection.calls.length, 2)
+})
