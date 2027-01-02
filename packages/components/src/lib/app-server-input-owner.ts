@@ -560,7 +560,7 @@ const legacySendSchema = z
     }
   });
 
-const legacyRecordSchema = z
+export const legacyRecordSchema = z
   .object({
     version: z.literal(1),
     accountId: z.string().min(1),

@@ -1884,6 +1884,9 @@ impl ReadySessionContext {
         next: Option<DesktopNextAction>,
         payload: Value,
     ) -> PortResult<ClientReply> {
+        if action == "scanStableUnsynced" {
+            return self.execute_scan_stable_unsynced(payload).await;
+        }
         let window = self
             .desktop_window()
             .ok_or_else(|| PortError::capability_unavailable(DESKTOP_WORKSPACE_NAMESPACE))?;
@@ -1925,6 +1928,42 @@ impl ReadySessionContext {
             window.track_e2ee_workspace(&WorkspaceId(ws.to_owned()));
         }
         let data = window.execute(action, payload).await?;
+        Ok(ClientReply::Json {
+            schema_version: 1,
+            data,
+        })
+    }
+
+    async fn execute_scan_stable_unsynced(&self, payload: Value) -> PortResult<ClientReply> {
+        if self.role != ClientRole::UiClient {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "scanStableUnsynced requires UiClient",
+            ));
+        }
+        let ws = payload
+            .get("workspaceId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| lody_engine::stable_unsynced::is_valid_recovery_workspace_id(s))
+            .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "invalid workspaceId"))?
+            .to_owned();
+        let window = self
+            .desktop_window()
+            .ok_or_else(|| PortError::capability_unavailable(DESKTOP_WORKSPACE_NAMESPACE))?;
+        let user_id = window
+            .acting_user_id(&WorkspaceId(ws.clone()))
+            .await
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| PortError::new(PortErrorKind::Forbidden, "authentication required"))?;
+        let data_dir = self.server.data_dir.clone();
+        let report = tokio::task::spawn_blocking(move || {
+            lody_engine::stable_unsynced::scan_stable_unsynced(&data_dir, &ws, &user_id)
+        })
+        .await
+        .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))?;
+        let data = serde_json::to_value(report)
+            .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))?;
         Ok(ClientReply::Json {
             schema_version: 1,
             data,
