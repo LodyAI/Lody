@@ -28,6 +28,7 @@ pub mod keys {
     pub const LODY_E2E: &str = "LODY_E2E";
     pub const LODY_E2E_LOCAL_CLI_HOST_PORT: &str = "LODY_E2E_LOCAL_CLI_HOST_PORT";
     pub const LODY_E2E_LOCAL_CLI_HOST_PIPE: &str = "LODY_E2E_LOCAL_CLI_HOST_PIPE";
+    pub const LODY_E2E_GITHUB_API_URL: &str = "LODY_E2E_GITHUB_API_URL";
     pub const LODY_PLATFORM: &str = "LODY_PLATFORM";
     pub const LODY_RUNTIME_BASE_URL: &str = "LODY_RUNTIME_BASE_URL";
     pub const LODY_LOG_LEVEL: &str = "LODY_LOG_LEVEL";
@@ -679,6 +680,8 @@ impl HostEnv {
             keys::NO_PROXY,
             keys::NO_PROXY_LOWER,
             keys::SORBET_DATA_DIR,
+            keys::LODY_E2E,
+            keys::LODY_E2E_GITHUB_API_URL,
         ] {
             if let Some(val) = lookup(key) {
                 inherited_env.insert(key.to_string(), val);
@@ -873,6 +876,15 @@ impl HostEnv {
     pub fn e2e_host_pipe(&self) -> Option<String> {
         self.e2e_override(keys::LODY_E2E_LOCAL_CLI_HOST_PIPE)
             .filter(|pipe| pipe.starts_with(r"\\.\pipe\lody-e2e-"))
+    }
+
+    /// Loopback HTTP base URL replacing `https://api.github.com` in isolated E2E runs.
+    pub fn e2e_github_api_url(&self) -> Option<String> {
+        self.e2e_override(keys::LODY_E2E_GITHUB_API_URL)
+            .filter(|url| {
+                let lower = url.to_ascii_lowercase();
+                lower.starts_with("http://127.0.0.1:") || lower.starts_with("http://[::1]:")
+            })
     }
 
     /// Input of the Windows Host pipe suffix, matching Node's `os.userInfo()` and `os.homedir()`:
@@ -1879,6 +1891,50 @@ mod tests {
         assert_eq!(
             overridden.sorbet_data_dir(),
             PathBuf::from("/custom/sorbet")
+        );
+    }
+
+    #[test]
+    fn e2e_github_api_url_requires_e2e_flag_and_loopback_http() {
+        let lookup = |entries: &[(&str, &str)]| {
+            HostEnv::from_lookup(|key| {
+                entries
+                    .iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| (*value).to_string())
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            lookup(&[(keys::LODY_E2E_GITHUB_API_URL, "http://127.0.0.1:4321")])
+                .e2e_github_api_url(),
+            None
+        );
+        assert_eq!(
+            lookup(&[
+                (keys::LODY_E2E, "1"),
+                (keys::LODY_E2E_GITHUB_API_URL, "https://evil.example.com"),
+            ])
+            .e2e_github_api_url(),
+            None
+        );
+        assert_eq!(
+            lookup(&[
+                (keys::LODY_E2E, "1"),
+                (keys::LODY_E2E_GITHUB_API_URL, "http://127.0.0.1:4321"),
+            ])
+            .e2e_github_api_url()
+            .as_deref(),
+            Some("http://127.0.0.1:4321")
+        );
+        assert_eq!(
+            lookup(&[
+                (keys::LODY_E2E, "1"),
+                (keys::LODY_E2E_GITHUB_API_URL, "http://[::1]:4321"),
+            ])
+            .e2e_github_api_url()
+            .as_deref(),
+            Some("http://[::1]:4321")
         );
     }
 }
