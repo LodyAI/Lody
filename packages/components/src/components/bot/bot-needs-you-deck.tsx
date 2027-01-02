@@ -10,6 +10,7 @@ import {
   type GitHubMergeMethod,
   type MachineId,
   type SessionId,
+  type SessionPullRequestView,
   type WorkspaceId,
 } from '@lody/shared';
 import { Dialog } from '@lody/ui/dialog';
@@ -1015,12 +1016,17 @@ function DeckPrSubjectCard({
   prUrl,
   workspaceId,
   machineId,
+  onOpenPr,
   onFixConflicts,
 }: {
   item: BotInboxCardDoc;
   prUrl: string;
   workspaceId: WorkspaceId;
   machineId: MachineId;
+  onOpenPr?: (
+    ownerSessionId: SessionId | null,
+    pr: Pick<SessionPullRequestView, 'repoFullName' | 'number' | 'url'>
+  ) => boolean | void;
   onFixConflicts?: (prUrl: string, title?: string) => void;
 }) {
   const { t } = useTranslation();
@@ -1063,7 +1069,17 @@ function DeckPrSubjectCard({
     <>
       <button
         type="button"
-        onClick={() => void openExternalUrl(prUrl)}
+        onClick={() => {
+          if (onOpenPr && repoFullName && prNumber !== null) {
+            const opened = onOpenPr(item.sourceSessionId as SessionId, {
+              repoFullName,
+              number: prNumber,
+              url: prUrl,
+            });
+            if (opened !== false) return;
+          }
+          void openExternalUrl(prUrl);
+        }}
         {...stylex.props(styles.subjectCard)}
       >
         <span {...stylex.props(styles.subjectCardTitle)}>
@@ -1173,6 +1189,7 @@ function DeckPrSubjectCard({
  */
 export function BotNeedsYouDeck({
   botId,
+  botSessionId,
   botName = DEFAULT_BOT_NAME,
   avatarUrl,
   workspaceId,
@@ -1188,11 +1205,14 @@ export function BotNeedsYouDeck({
   onExpandedChange,
   onScrimWheel,
   onFixConflicts,
+  onOpenPr,
+  onOpenSession,
   onReplyInChat,
   onOpenAttachment,
   resolvableAttachmentRefs,
 }: {
   botId: BotId;
+  botSessionId?: SessionId;
   botName?: string;
   avatarUrl?: string | null;
   workspaceId: WorkspaceId;
@@ -1208,6 +1228,11 @@ export function BotNeedsYouDeck({
   onExpandedChange?: (expanded: boolean, peeking: boolean) => void;
   onScrimWheel?: (deltaX: number, deltaY: number) => void;
   onFixConflicts?: (prUrl: string, title?: string) => void;
+  onOpenPr?: (
+    ownerSessionId: SessionId | null,
+    pr: Pick<SessionPullRequestView, 'repoFullName' | 'number' | 'url'>
+  ) => boolean | void;
+  onOpenSession?: (sessionId: SessionId) => void;
   onReplyInChat: (card: BotInboxCardDoc) => void;
   onOpenAttachment?: (attachment: BotInboxAttachment) => boolean;
   resolvableAttachmentRefs?: ReadonlySet<string>;
@@ -1722,6 +1747,19 @@ export function BotNeedsYouDeck({
                       >
                         {t('inbox.bot.replyInChat', 'Reply in chat')}
                       </Menu.Item>
+                      {item.sourceSessionId &&
+                      item.sourceSessionId !== botSessionId &&
+                      onOpenSession ? (
+                        <Menu.Item
+                          icon={ClipboardList}
+                          onClick={() => {
+                            closeDeck();
+                            onOpenSession(item.sourceSessionId as SessionId);
+                          }}
+                        >
+                          {t('bot.actions.openTask', 'Open task')}
+                        </Menu.Item>
+                      ) : null}
                       {prUrl ? (
                         <Menu.Item icon={ExternalLink} onClick={() => void openExternalUrl(prUrl)}>
                           {t('inbox.bot.openGithub', 'Open on GitHub')}
@@ -1912,6 +1950,15 @@ export function BotNeedsYouDeck({
                       prUrl={prUrl}
                       workspaceId={workspaceId}
                       machineId={machineId}
+                      onOpenPr={
+                        onOpenPr
+                          ? (ownerId, pr) => {
+                              const opened = onOpenPr(ownerId, pr);
+                              if (opened !== false) closeDeck();
+                              return opened;
+                            }
+                          : undefined
+                      }
                       onFixConflicts={
                         onFixConflicts
                           ? (url, title) => {
@@ -2341,7 +2388,21 @@ export function BotNeedsYouDeck({
                 {(isDeferred || isResolvedBucket) && prUrl ? (
                   <button
                     type="button"
-                    onClick={() => void openExternalUrl(prUrl)}
+                    onClick={() => {
+                      const parsed = parseGitHubReferenceUrl(prUrl);
+                      if (onOpenPr && parsed?.kind === 'pull') {
+                        const opened = onOpenPr(item.sourceSessionId as SessionId, {
+                          repoFullName: `${parsed.owner}/${parsed.repo}`,
+                          number: parsed.number,
+                          url: prUrl,
+                        });
+                        if (opened !== false) {
+                          closeDeck();
+                          return;
+                        }
+                      }
+                      void openExternalUrl(prUrl);
+                    }}
                     {...stylex.props(styles.secondaryPill)}
                   >
                     <span>{t('inbox.bot.openPr', 'View PR')}</span>

@@ -5,8 +5,10 @@ import {
   buildPermissionSubjectRef,
   buildPrSubjectRef,
   canonicalInboxPrKey,
+  createDefaultBotPrWatchGuard,
   deleteBotInboxCardFromFlock,
   escalateInboxEffort,
+  evaluateBotPrWatchObservation,
   getServerNow,
   normalizeBotInboxCardDoc,
   readBotInboxCardsFromFlock,
@@ -598,8 +600,30 @@ export class BotDomainCardService {
           if (!prKey) continue;
           const prev = watched[prKey];
           if (!prev) continue;
-          if (prev.status === obs.status && (!obs.headSha || prev.headSha === obs.headSha))
+          const prevGuard = prev.watchGuard ?? createDefaultBotPrWatchGuard();
+          const hasConflict = obs.mergeState === 'd';
+          const evaluation = evaluateBotPrWatchObservation(
+            prev,
+            {
+              status: obs.status,
+              headSha: obs.headSha,
+              hasConflict,
+            },
+            now
+          );
+          const guardChanged =
+            prevGuard.enabled !== evaluation.nextGuard.enabled ||
+            prevGuard.pausedReason !== evaluation.nextGuard.pausedReason ||
+            prevGuard.awaitingPush !== evaluation.nextGuard.awaitingPush ||
+            prevGuard.ciConflictCyclesUsed !== evaluation.nextGuard.ciConflictCyclesUsed ||
+            prevGuard.commentWakesUsed !== evaluation.nextGuard.commentWakesUsed;
+          if (
+            prev.status === obs.status &&
+            (!obs.headSha || prev.headSha === obs.headSha) &&
+            !guardChanged
+          ) {
             continue;
+          }
           await upsertBotWatchedPrInRepo(
             this.deps.manager.repo,
             this.deps.workspaceId,
@@ -607,10 +631,20 @@ export class BotDomainCardService {
             prKey,
             (latest) => {
               if (!latest) return null;
+              const nextEval = evaluateBotPrWatchObservation(
+                latest,
+                {
+                  status: obs.status,
+                  headSha: obs.headSha,
+                  hasConflict,
+                },
+                now
+              );
               return {
                 ...latest,
                 status: obs.status,
                 ...(obs.headSha ? { headSha: obs.headSha } : {}),
+                watchGuard: nextEval.nextGuard,
                 updatedAt: now,
               };
             }

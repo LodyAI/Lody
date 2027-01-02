@@ -11252,5 +11252,12 @@
   "chats.pinned": "Fijados",
   "chats.personalSection": "Tus Bots",
   "chats.teamSection": "Bots del equipo",
-  "chats.sectionChannels": "Canales"
+  "chats.sectionChannels": "Canales",
+  "bot.actions.openTask": "Abrir tarea",
+  "bot.handover.action": "Entregar al Bot",
+  "bot.handover.handedToast": "Sesión entregada a {{botName}}",
+  "bot.handover.failedToast": "No se pudo entregar la sesión al Bot.",
+  "settings.bot.childPermissionsLabel": "Permisos de subtareas",
+  "settings.bot.childPermissionsBypass": "Omitir",
+  "settings.bot.childPermissionsAsk": "Preguntar"
 }

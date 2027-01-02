@@ -1309,4 +1309,51 @@ describe('BotTriggerService & pluggable connectors', () => {
         ?.enabled
     ).toBe(false);
   });
+
+  it('SystemConnectorSecretStore binds credentials to scope+connectionId, seals with AES-256-GCM, and reads legacy v1', async () => {
+    const { mkdtempSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { randomBytes } = await import('node:crypto');
+    const { PrivateSecretStore } = await import('@/lib/private-secret-store');
+    const { SystemConnectorSecretStore } = await import('./secret-store');
+
+    const dir = mkdtempSync(join(tmpdir(), 'lody-secret-store-'));
+    try {
+      const rawBacking = new PrivateSecretStore(dir);
+      const sealKey = randomBytes(32);
+      const sealedStore = new SystemConnectorSecretStore({
+        machineId: 'machine-1',
+        workspaceId: 'ws-a',
+        directory: dir,
+        sealKey,
+      });
+      await sealedStore.set('conn-1', { token: 'secret-token-1' });
+      expect(await sealedStore.get('conn-1')).toEqual({ token: 'secret-token-1' });
+
+      // Wrong key fails closed cleanly.
+      const wrongKeyStore = new SystemConnectorSecretStore({
+        machineId: 'machine-1',
+        workspaceId: 'ws-a',
+        directory: dir,
+        sealKey: randomBytes(32),
+      });
+      expect(await wrongKeyStore.get('conn-1')).toBeNull();
+
+      // Cross-connection file swap tampering fails closed.
+      const rawPayload = await rawBacking.read('machine-1:ws-a:conn-1');
+      expect(rawPayload).toBeTruthy();
+      await rawBacking.write('machine-1:ws-a:conn-2', rawPayload!);
+      expect(await sealedStore.get('conn-2')).toBeNull();
+
+      // Legacy v1 plain JSON remains readable on upgrade.
+      await rawBacking.write(
+        'machine-1:ws-a:conn-legacy',
+        JSON.stringify({ apiKey: 'legacy-123' })
+      );
+      expect(await sealedStore.get('conn-legacy')).toEqual({ apiKey: 'legacy-123' });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

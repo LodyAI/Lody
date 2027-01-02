@@ -3,6 +3,45 @@ export const escapeJsonForXmlTag = (json: string): string => json.replace(/</g, 
 export const escapeXmlTagNames = (text: string, tagPattern: RegExp): string =>
   text.replace(tagPattern, '&lt;$1$2');
 
+/**
+ * Strips ANSI terminal escape sequences, bidirectional override characters, and
+ * invisible control characters from untrusted external text so payloads cannot
+ * visually spoof headers or smuggle hidden prompt-injection text.
+ */
+// eslint-disable-next-line no-control-regex
+const ANSI_ESCAPE_RE =
+  /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)|[@-Z\\-_])/g;
+// eslint-disable-next-line no-control-regex
+const UNSAFE_DISPLAY_CHARS_RE =
+  /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g;
+
+export const stripUnsafeDisplayCharacters = (text: string): string =>
+  text.replace(ANSI_ESCAPE_RE, '').replace(UNSAFE_DISPLAY_CHARS_RE, '');
+
+/**
+ * Wraps untrusted external text in a mathematically unclosable angle-bracket
+ * fence (`<<<...>>>`) whose delimiter length strictly exceeds the longest
+ * contiguous run of `<` or `>` inside the text.
+ */
+export function fenceUntrustedText(text: string, label?: string): string {
+  const cleaned = stripUnsafeDisplayCharacters(text);
+  let longestRun = 0;
+  let currentRun = 0;
+  for (let i = 0; i < cleaned.length; i += 1) {
+    const ch = cleaned[i];
+    if (ch === '<' || ch === '>') {
+      currentRun += 1;
+      if (currentRun > longestRun) longestRun = currentRun;
+    } else {
+      currentRun = 0;
+    }
+  }
+  const width = Math.max(3, longestRun + 1);
+  const open = label ? `${'<'.repeat(width)} ${label}` : '<'.repeat(width);
+  const close = label ? `${label} ${'>'.repeat(width)}` : '>'.repeat(width);
+  return `${open}\n${cleaned}\n${close}`;
+}
+
 export const sanitizeEnvelopeHeaderLine = (
   value: string | undefined,
   maxLen: number
@@ -42,4 +81,53 @@ export function parseKvTagHeader(block: string): Map<string, string> {
     if (key && val) fields.set(key, val);
   }
   return fields;
+}
+
+export interface BotHandoverWakePayload {
+  readonly sessionId: string;
+  readonly sessionTitle?: string;
+  readonly machineId?: string;
+  readonly branchName?: string;
+  readonly prUrl?: string;
+  readonly goal?: string;
+}
+
+export const botHandoverTurnId = (sessionId: string, now: number): string =>
+  `botHandover:${sessionId}:${now}`;
+
+export function formatBotHandoverWakePrompt(payload: BotHandoverWakePayload): string {
+  const title = sanitizeEnvelopeHeaderLine(payload.sessionTitle, 160);
+  const branchName = sanitizeEnvelopeHeaderLine(payload.branchName, 120);
+  const prUrl = sanitizeEnvelopeHeaderLine(payload.prUrl, 300);
+  const goal = sanitizeEnvelopeHeaderLine(payload.goal, 400);
+  const lines = [
+    '<bot_handover>',
+    `session_id: ${payload.sessionId}`,
+    ...(title ? [`session_title: ${title}`] : []),
+    ...(payload.machineId ? [`machine_id: ${payload.machineId}`] : []),
+    ...(branchName ? [`branch: ${branchName}`] : []),
+    ...(prUrl ? [`pr_url: ${prUrl}`] : []),
+    ...(goal ? [`goal: ${goal}`] : []),
+    '</bot_handover>',
+    `The human handed over an active session (${title ? `"${title}" ` : ''}lody://session/${payload.sessionId}) for you to supervise and follow through without restarting its current work.${goal ? ` Goal: ${goal}` : ''}`,
+  ];
+  return lines.join('\n');
+}
+
+export function formatBotActiveThreadWorkHint(args: {
+  readonly childSessionId: string;
+  readonly title?: string;
+  readonly stage?: string;
+  readonly status?: string;
+}): string {
+  const title = sanitizeEnvelopeHeaderLine(args.title, 120);
+  const stage = sanitizeEnvelopeHeaderLine(args.stage, 40);
+  const status = sanitizeEnvelopeHeaderLine(args.status, 40);
+  const parts = [
+    `session_id=${args.childSessionId}`,
+    ...(title ? [`title="${title}"`] : []),
+    ...(stage ? [`stage=${stage}`] : []),
+    ...(status ? [`status=${status}`] : []),
+  ];
+  return `<active_thread_work ${parts.join(' ')} />`;
 }

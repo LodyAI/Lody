@@ -11250,5 +11250,12 @@
   "chats.pinned": "고정됨",
   "chats.personalSection": "내 Bots",
   "chats.teamSection": "팀 Bots",
-  "chats.sectionChannels": "채널"
+  "chats.sectionChannels": "채널",
+  "bot.actions.openTask": "작업 열기",
+  "bot.handover.action": "Bot에 넘기기",
+  "bot.handover.handedToast": "세션을 {{botName}}에 넘겼습니다",
+  "bot.handover.failedToast": "세션을 Bot에 넘길 수 없습니다.",
+  "settings.bot.childPermissionsLabel": "하위 작업 권한",
+  "settings.bot.childPermissionsBypass": "자동 허용",
+  "settings.bot.childPermissionsAsk": "매번 확인"
 }

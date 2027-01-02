@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { makeMcpAuthenticationIO } from './io';
+import { boundedMcpFetch, isPublicIpAddress, makeMcpAuthenticationIO } from './io';
 
 const listeners = vi.hoisted(() => ({
   handlers: [] as Array<(request: IncomingMessage, response: ServerResponse) => void>,
@@ -135,4 +135,48 @@ it('rejects missing capabilities, browser origins and foreign Linux peers before
   expect(own.result.status).toBe(200);
   await endpoint.close();
   expect(listeners.closed.has(0)).toBe(true);
+});
+
+it('blocks private, metadata, loopback, and IPv4-mapped SSRF targets in isPublicIpAddress and boundedMcpFetch', async () => {
+  for (const blocked of [
+    '127.0.0.1',
+    '10.0.0.1',
+    '172.16.0.1',
+    '192.168.1.5',
+    '169.254.169.254',
+    '100.64.0.1',
+    '0.0.0.0',
+    '::1',
+    'fe80::1',
+    'fd12:3456::1',
+    '::ffff:169.254.169.254',
+    '::ffff:10.0.0.8',
+  ]) {
+    expect(isPublicIpAddress(blocked), blocked).toBe(false);
+  }
+  expect(isPublicIpAddress('93.184.216.34')).toBe(true);
+  expect(isPublicIpAddress('2606:2800:220:1:248:1893:25c8:1946')).toBe(true);
+
+  let fetchCalled = false;
+  const mockFetch = (async () => {
+    fetchCalled = true;
+    return new Response('ok', { status: 200 });
+  }) as unknown as typeof fetch;
+
+  // DNS rebinding to AWS metadata IP must fail closed before fetch runs.
+  const rebindFetch = boundedMcpFetch(mockFetch, new AbortController().signal, {
+    dnsLookup: async () => [{ address: '169.254.169.254', family: 4 }],
+  });
+  await expect(rebindFetch('https://rebind.example/token', { method: 'GET' })).rejects.toThrow(
+    /non-public IP/
+  );
+  expect(fetchCalled).toBe(false);
+
+  // Public DNS resolution succeeds.
+  const publicFetch = boundedMcpFetch(mockFetch, new AbortController().signal, {
+    dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+  });
+  const res = await publicFetch('https://public.example/token', { method: 'GET' });
+  expect(res.status).toBe(200);
+  expect(fetchCalled).toBe(true);
 });

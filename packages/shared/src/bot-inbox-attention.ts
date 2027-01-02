@@ -270,3 +270,79 @@ export function findOpenPrCardConflict(
   });
   return conflict ?? null;
 }
+
+export interface BotAttentionSummary {
+  readonly totalNeedsYou: number;
+  readonly activeInboxCount: number;
+  readonly uncoveredBlockedChildCount: number;
+  readonly uncoveredCollabCount: number;
+  readonly hasBlocking: boolean;
+}
+
+/**
+ * Single source of truth unifying a Bot's Needs-you count across the top
+ * `BotNeedsYouDeck`, right-hand `BotTaskBoard`, and left `BotNavigationList`.
+ * Deduplicates blocked child sessions and pending collab requests already
+ * represented by an active Inbox card so counts never drift or double-count.
+ */
+export function projectBotAttentionSummary(args: {
+  readonly botId: string;
+  readonly forUserId: string | null | undefined;
+  readonly inboxCards?: readonly BotInboxCardDoc[];
+  readonly blockedChildSessionIds?: readonly string[];
+  readonly pendingCollabRequestIds?: readonly string[];
+}): BotAttentionSummary {
+  const activeInboxCards = (args.inboxCards ?? []).filter(
+    (card) =>
+      card.botId === args.botId &&
+      card.status === 'active' &&
+      card.automaticallyHeld !== true &&
+      (!args.forUserId || card.forUserId === args.forUserId)
+  );
+
+  const coveredSessionIds = new Set<string>();
+  const coveredCollabRequestIds = new Set<string>();
+  let hasBlocking = false;
+
+  for (const card of activeInboxCards) {
+    if (card.isBlocking || card.urgency === 'blocking' || card.kind === 'permission') {
+      hasBlocking = true;
+    }
+    if (card.kind === 'permission' || card.kind === 'pr_gate' || card.subject?.kind === 'pr') {
+      if (card.sourceSessionId) coveredSessionIds.add(card.sourceSessionId);
+    }
+    if (card.subjectRef?.startsWith('collab_request:')) {
+      const reqId = card.subjectRef.slice('collab_request:'.length).trim();
+      if (reqId) coveredCollabRequestIds.add(reqId);
+    }
+  }
+
+  let uncoveredBlockedChildCount = 0;
+  const seenBlockedSessions = new Set<string>();
+  for (const sessionId of args.blockedChildSessionIds ?? []) {
+    if (!sessionId || seenBlockedSessions.has(sessionId) || coveredSessionIds.has(sessionId)) {
+      continue;
+    }
+    seenBlockedSessions.add(sessionId);
+    uncoveredBlockedChildCount += 1;
+    hasBlocking = true;
+  }
+
+  let uncoveredCollabCount = 0;
+  const seenCollabIds = new Set<string>();
+  for (const reqId of args.pendingCollabRequestIds ?? []) {
+    if (!reqId || seenCollabIds.has(reqId) || coveredCollabRequestIds.has(reqId)) {
+      continue;
+    }
+    seenCollabIds.add(reqId);
+    uncoveredCollabCount += 1;
+  }
+
+  return {
+    totalNeedsYou: activeInboxCards.length + uncoveredBlockedChildCount + uncoveredCollabCount,
+    activeInboxCount: activeInboxCards.length,
+    uncoveredBlockedChildCount,
+    uncoveredCollabCount,
+    hasBlocking,
+  };
+}

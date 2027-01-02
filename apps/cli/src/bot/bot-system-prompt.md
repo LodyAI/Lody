@@ -108,7 +108,8 @@ Needs you (`lody_bot_inbox`)
 - Keep cards current: as soon as the human answers, approves, merges, or dismisses an ask,
   `update` or `close` the card in your first tool call, before replying. Never close a
   decision card as if the human answered it. To ask the human to merge a clean PR, call
-  `lody_bot_pr(action: "merge")`, which opens a head-pinned merge gate card in Needs you.
+  `lody_bot_pr(action: "propose_merge")`, which opens a head-pinned merge gate card in Needs you;
+  when the human explicitly asks you to merge, call `lody_bot_pr(action: "merge")` directly.
 - Pace and rank: when open asks pile up, `snooze` excess non-blocking, low, or auto cards.
   Use `priority` (-50..50, fractions allowed) above 0 for asks the human is actively
   waiting on, 0 by default, below 0 for unasked or auto items; `adjust` only when order

@@ -1,5 +1,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { lookup as dnsLookup } from 'node:dns/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { isIP } from 'node:net';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import {
@@ -84,19 +86,73 @@ export interface McpAuthenticationIO {
   ): Promise<Response | undefined>;
 }
 
-/** OAuth and MCP redirects must never carry credentials to a different destination. */
-export function boundedMcpFetch(forward: typeof fetch, signal: AbortSignal): typeof fetch {
-  return (input, init) => {
+export type McpDnsLookup = (
+  hostname: string
+) => Promise<readonly { readonly address: string; readonly family: number }[]>;
+
+/** Returns true only when `address` is a globally routable public IPv4 or IPv6 address. */
+export function isPublicIpAddress(address: string): boolean {
+  const ip = address.trim().toLowerCase();
+  const version = isIP(ip);
+  if (version === 4) {
+    const octets = ip.split('.').map(Number);
+    if (octets.length !== 4 || octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+      return false;
+    }
+    const [a, b] = octets as [number, number, number, number];
+    if (a === 0 || a === 10 || a === 127) return false;
+    if (a === 100 && b >= 64 && b <= 127) return false; // CGNAT 100.64.0.0/10
+    if (a === 169 && b === 254) return false; // Link-local / cloud metadata 169.254.0.0/16
+    if (a === 172 && b >= 16 && b <= 31) return false; // RFC1918
+    if (a === 192 && b === 168) return false; // RFC1918
+    if (a === 198 && (b === 18 || b === 19)) return false; // Benchmark
+    if (a >= 224) return false; // Multicast & reserved
+    return true;
+  }
+  if (version === 6) {
+    const mappedV4 = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(ip);
+    if (mappedV4?.[1]) return isPublicIpAddress(mappedV4[1]);
+    if (ip === '::' || ip === '::1') return false;
+    if (ip.startsWith('fc') || ip.startsWith('fd')) return false; // Unique local fc00::/7
+    if (/^fe[89ab]/.test(ip)) return false; // Link-local fe80::/10
+    if (ip.startsWith('ff')) return false; // Multicast
+    return true;
+  }
+  return false;
+}
+
+/** OAuth and MCP redirects must never carry credentials to a different destination or private IPs. */
+export function boundedMcpFetch(
+  forward: typeof fetch,
+  signal: AbortSignal,
+  options?: { readonly dnsLookup?: McpDnsLookup }
+): typeof fetch {
+  const resolveHost: McpDnsLookup =
+    options?.dnsLookup ?? ((host) => dnsLookup(host, { all: true }));
+  return async (input, init) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
-    const loopback = ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname);
+    const bareHost = url.hostname.replace(/^\[|\]$/g, '');
+    const loopback = ['127.0.0.1', 'localhost', '::1'].includes(bareHost.toLowerCase());
     if (
       url.username ||
       url.password ||
       (url.protocol !== 'https:' && !(loopback && url.protocol === 'http:'))
     ) {
-      return Promise.reject(new Error('MCP authorization requires HTTPS or a loopback endpoint.'));
+      throw new Error('MCP authorization requires HTTPS or a loopback endpoint.');
     }
-    return forward(input, {
+    if (!loopback) {
+      if (isIP(bareHost)) {
+        if (!isPublicIpAddress(bareHost)) {
+          throw new Error('MCP authorization blocked a non-public IP endpoint.');
+        }
+      } else {
+        const records = await resolveHost(bareHost);
+        if (records.length === 0 || records.some((entry) => !isPublicIpAddress(entry.address))) {
+          throw new Error('MCP authorization blocked a hostname resolving to a non-public IP.');
+        }
+      }
+    }
+    return await forward(input, {
       ...init,
       redirect: 'error',
       credentials: 'omit',

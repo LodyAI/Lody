@@ -11252,5 +11252,12 @@
   "chats.pinned": "Épinglés",
   "chats.personalSection": "Vos Bots",
   "chats.teamSection": "Bots de l’équipe",
-  "chats.sectionChannels": "Canaux"
+  "chats.sectionChannels": "Canaux",
+  "bot.actions.openTask": "Ouvrir la tâche",
+  "bot.handover.action": "Confier au Bot",
+  "bot.handover.handedToast": "Session confiée à {{botName}}",
+  "bot.handover.failedToast": "Impossible de confier la session au Bot.",
+  "settings.bot.childPermissionsLabel": "Autorisations des sous-tâches",
+  "settings.bot.childPermissionsBypass": "Automatique",
+  "settings.bot.childPermissionsAsk": "Demander"
 }

@@ -12,8 +12,10 @@ import {
   type BotReplyRef,
   type GenuiConnectorSetupRequest,
   type MessageQueueItem,
+  type SessionId,
   type SessionInputBlock,
   type SessionMeta,
+  type SessionPullRequestView,
   type SessionStatus,
   type WorkspaceBot,
   type WorkspaceId,
@@ -192,6 +194,11 @@ interface BotChatSurfaceProps {
   replyDraft?: BotReplyRef | null;
   onClearReplyDraft?: () => void;
   onOpenThread?: (threadRootId: string, previewHint?: string) => void;
+  onOpenPr?: (
+    ownerSessionId: SessionId | null,
+    pr: Pick<SessionPullRequestView, 'repoFullName' | 'number' | 'url'>
+  ) => boolean | void;
+  onOpenSession?: (sessionId: SessionId) => void;
   onNavigateSession?: (target: SessionNavigationTarget) => void;
   onFilePathClick?: (filePath: string) => void;
   onRestoreSession?: () => void | Promise<void>;
@@ -357,6 +364,8 @@ export const BotChatSurface = memo(
       replyDraft = null,
       onClearReplyDraft,
       onOpenThread,
+      onOpenPr,
+      onOpenSession,
       onNavigateSession,
       onFilePathClick,
       onRestoreSession,
@@ -1427,6 +1436,7 @@ export const BotChatSurface = memo(
             {bot && workspaceId ? (
               <BotNeedsYouDeck
                 botId={bot.id}
+                botSessionId={session.id}
                 botName={bot.name}
                 avatarUrl={botAvatarUrl}
                 workspaceId={workspaceId as WorkspaceId}
@@ -1441,6 +1451,8 @@ export const BotChatSurface = memo(
                 onOpenBotSettings={onOpenBotSettings}
                 onExpandedChange={handleDeckExpandedChange}
                 onScrimWheel={(deltaX, deltaY) => streamRef.current?.scrollBy(deltaX, deltaY)}
+                onOpenPr={onOpenPr}
+                onOpenSession={onOpenSession}
                 onFixConflicts={(prUrl, prTitle) => {
                   inputAreaRef.current?.setInputText(
                     `Please rebase and resolve merge conflicts on ${prTitle ? `"${prTitle}" ` : ''}(${prUrl}), then re-run checks.`

@@ -1,7 +1,11 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { LoroRepo } from 'loro-repo';
 import {
+  buildWatchedPrKey,
+  createDefaultBotPrWatchGuard,
   getSessionRoomId,
+  type BotId,
+  type BotWatchedPrDoc,
   type MachineId,
   type SessionId,
   type SessionMeta,
@@ -9,6 +13,7 @@ import {
 } from '@lody/shared';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 import type { Logger } from '@/utils/logger';
+import { readBotWatchedPrsFromRepo, upsertBotWatchedPrInRepo } from './bot-catalog';
 import { BotDomainCardService } from './bot-domain-card-service';
 import { BotInboxService } from './bot-inbox-service';
 
@@ -71,7 +76,7 @@ async function createHarness(now: { value: number }) {
     logger: silentLogger,
     now: () => now.value,
   });
-  return { domain, inbox };
+  return { domain, inbox, manager };
 }
 
 describe('BotDomainCardService', () => {
@@ -405,5 +410,61 @@ describe('BotDomainCardService', () => {
     expect(afterMergedObs?.status).toBe('closed');
     expect(afterMergedObs?.resolution?.status).toBe('conflict');
     expect(afterMergedObs?.resolvedAt).toBe(closedConflict?.resolvedAt);
+  });
+
+  it('syncPrObservations trips human_takeover on external push and clears awaitingPush on expected push', async () => {
+    const now = { value: 10_000 };
+    const { domain, manager } = await createHarness(now);
+    const prUrl = 'https://github.com/LodyAI/Lody/pull/310';
+    const prKey = buildWatchedPrKey('LodyAI/Lody', 310);
+
+    await upsertBotWatchedPrInRepo(
+      manager.repo,
+      workspaceId,
+      botId as BotId,
+      prKey,
+      (): BotWatchedPrDoc => ({
+        v: 1,
+        key: prKey,
+        botId: botId as BotId,
+        sourceSessionId: sessionId,
+        repoFullName: 'LodyAI/Lody',
+        prNumber: 310,
+        url: prUrl,
+        status: 'open',
+        headSha: 'aaa1111',
+        watchGuard: createDefaultBotPrWatchGuard({ awaitingPush: true }),
+        watchedAt: 1000,
+        updatedAt: 1000,
+      })
+    );
+
+    // Expected push clears awaitingPush while keeping watch active.
+    now.value = 11_000;
+    await domain.syncPrObservations({
+      sessionId,
+      botId,
+      observations: [{ url: prUrl, status: 'open', headSha: 'bbb2222', mergeState: 'c' }],
+    });
+    const afterExpected = (
+      await readBotWatchedPrsFromRepo(manager.repo, workspaceId, botId as BotId)
+    )[prKey];
+    expect(afterExpected?.headSha).toBe('bbb2222');
+    expect(afterExpected?.watchGuard?.enabled).toBe(true);
+    expect(afterExpected?.watchGuard?.awaitingPush).toBe(false);
+
+    // Unexpected external push trips human_takeover pause.
+    now.value = 12_000;
+    await domain.syncPrObservations({
+      sessionId,
+      botId,
+      observations: [{ url: prUrl, status: 'open', headSha: 'ccc3333', mergeState: 'c' }],
+    });
+    const afterHumanPush = (
+      await readBotWatchedPrsFromRepo(manager.repo, workspaceId, botId as BotId)
+    )[prKey];
+    expect(afterHumanPush?.headSha).toBe('ccc3333');
+    expect(afterHumanPush?.watchGuard?.enabled).toBe(false);
+    expect(afterHumanPush?.watchGuard?.pausedReason).toBe('human_takeover');
   });
 });

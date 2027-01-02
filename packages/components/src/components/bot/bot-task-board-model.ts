@@ -111,7 +111,7 @@ function isBotTaskSessionNeedsYou(
 }
 
 /** Count of active Bot child tasks currently waiting on the user's attention. */
-export function countBotNeedsYouTasks(options: {
+export function collectBotNeedsYouTaskSessionIds(options: {
   sessions: readonly SessionMeta[];
   childSessionsByParent: Map<string, SessionMeta[]>;
   botSessionId: string | null;
@@ -121,11 +121,11 @@ export function countBotNeedsYouTasks(options: {
   sessionScope: BotChildSessionScope;
   liveSessionStatuses: ReadonlyMap<string, SessionStatus>;
   sendStates: Readonly<Record<string, SessionSendState>>;
-}): number {
+}): string[] {
   const { botSessionId, botId, workItems } = options;
-  if (!botSessionId && !botId) return 0;
+  if (!botSessionId && !botId) return [];
   const normalizedWorkItems = workItems ? normalizeBotWorkItemsMap(workItems) : undefined;
-  let count = 0;
+  const ids: string[] = [];
   for (const session of options.sessions) {
     if (session.isArchived) continue;
     if (!isChildSessionInBotScope(session, options.sessionScope)) continue;
@@ -152,10 +152,24 @@ export function countBotNeedsYouTasks(options: {
     }
     const sendState = options.sendStates[session.id] ?? null;
     if (isBotTaskSessionNeedsYou(session, activity, sendState)) {
-      count += 1;
+      ids.push(session.id);
     }
   }
-  return count;
+  return ids;
+}
+
+export function countBotNeedsYouTasks(options: {
+  sessions: readonly SessionMeta[];
+  childSessionsByParent: Map<string, SessionMeta[]>;
+  botSessionId: string | null;
+  botId?: BotId | null;
+  hostedSessionIds?: ReadonlySet<string>;
+  workItems?: Readonly<Record<string, BotWorkItemDoc>> | null;
+  sessionScope: BotChildSessionScope;
+  liveSessionStatuses: ReadonlyMap<string, SessionStatus>;
+  sendStates: Readonly<Record<string, SessionSendState>>;
+}): number {
+  return collectBotNeedsYouTaskSessionIds(options).length;
 }
 
 export type BotUnreadTrackerState = {
